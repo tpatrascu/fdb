@@ -189,6 +189,8 @@ pub struct ExecutionStats {
     pub spill_files_created: u64,
     /// Spine compactions performed during this statement or transaction commit.
     pub spine_compactions: u64,
+    pub grace_hash_builds: u64,
+    pub ram_hash_builds: u64,
 }
 
 /// Thread-safe execution telemetry accumulator updated by parallel pipeline workers.
@@ -201,6 +203,8 @@ pub struct AtomicExecutionStats {
     bytes_spilled: AtomicU64,
     spill_files_created: AtomicU64,
     spine_compactions: AtomicU64,
+    grace_hash_builds: AtomicU64,
+    ram_hash_builds: AtomicU64,
     query_mem: Arc<QueryMemoryAccount>,
 }
 
@@ -214,6 +218,8 @@ impl Default for AtomicExecutionStats {
             bytes_spilled: AtomicU64::new(0),
             spill_files_created: AtomicU64::new(0),
             spine_compactions: AtomicU64::new(0),
+            grace_hash_builds: AtomicU64::new(0),
+            ram_hash_builds: AtomicU64::new(0),
             query_mem: Arc::new(QueryMemoryAccount::new()),
         }
     }
@@ -229,6 +235,8 @@ impl AtomicExecutionStats {
             bytes_spilled: AtomicU64::new(stats.bytes_spilled),
             spill_files_created: AtomicU64::new(stats.spill_files_created),
             spine_compactions: AtomicU64::new(stats.spine_compactions),
+            grace_hash_builds: AtomicU64::new(stats.grace_hash_builds),
+            ram_hash_builds: AtomicU64::new(stats.ram_hash_builds),
             query_mem: Arc::new(QueryMemoryAccount::new()),
         }
     }
@@ -250,6 +258,15 @@ impl AtomicExecutionStats {
     }
 
     #[inline]
+    pub(crate) fn record_hash_build(&self, spilled: bool) {
+        let counter = if spilled {
+            &self.grace_hash_builds
+        } else {
+            &self.ram_hash_builds
+        };
+        counter.fetch_add(1, Ordering::Relaxed);
+    }
+
     pub fn inc_pipelines_executed(&self) {
         self.pipelines_executed.fetch_add(1, Ordering::Relaxed);
     }
@@ -299,6 +316,8 @@ impl AtomicExecutionStats {
             bytes_spilled: self.bytes_spilled.load(Ordering::Relaxed),
             spill_files_created: self.spill_files_created.load(Ordering::Relaxed),
             spine_compactions: self.spine_compactions.load(Ordering::Relaxed),
+            grace_hash_builds: self.grace_hash_builds.load(Ordering::Relaxed),
+            ram_hash_builds: self.ram_hash_builds.load(Ordering::Relaxed),
         }
     }
 }
@@ -1886,6 +1905,8 @@ mod tests {
                 bytes_spilled: 1024,
                 spill_files_created: 1,
                 spine_compactions: 1,
+                grace_hash_builds: 0,
+                ram_hash_builds: 0,
             }
         );
     }

@@ -510,6 +510,13 @@ impl SpillWorkspace {
         }
     }
 
+    /// Move `bytes` of the unlent balance into a workspace of its own, for one consumer to keep.
+    /// The charge never returns to the manager in between. `None` when the balance is short.
+    pub(crate) fn split_off(&self, bytes: usize, label: &'static str) -> Option<SpillWorkspace> {
+        let pool = self.pool.split_off(bytes, label)?;
+        Some(SpillWorkspace { pool })
+    }
+
     /// Run `drain` with this workspace lent to every refused admission on the current thread.
     pub(crate) fn drain<T>(&self, drain: impl FnOnce() -> T) -> T {
         let _loan = push_loan(&self.pool, None);
@@ -554,6 +561,33 @@ mod tests {
             "{:?}",
             mgr.trace().snapshot()
         );
+    }
+
+    /// Splitting moves charge without freeing it, and loans made before it still come home.
+    #[test]
+    fn a_split_share_is_never_free_and_leaves_earlier_loans_intact() {
+        let mgr = Arc::new(MemoryManager::new(1000, 1.0));
+        let account = Arc::new(QueryMemoryAccount::new());
+        let template = mgr.reserve("stage", Some(Arc::clone(&account)));
+        let mut ws = SpillWorkspace::new(&template, "ws");
+        assert!(ws.ensure(600).unwrap());
+        let mut competitor = mgr.reserve("competitor", None);
+        competitor.try_grow(400).unwrap();
+        let mut borrower = mgr.reserve("borrower", None);
+        ws.drain(|| borrower.try_grow(100)).unwrap();
+        assert!(ws.split_off(501, "share").is_none());
+        let share = ws.split_off(450, "share").unwrap();
+        assert_eq!((ws.protected_bytes(), share.protected_bytes()), (50, 450));
+        assert!(competitor.try_grow(1).is_err(), "the split freed memory");
+        assert_eq!(mgr.used_bytes(), 1000);
+        drop(borrower);
+        assert_eq!((ws.protected_bytes(), ws.required_bytes()), (150, 150));
+        assert_eq!(mgr.used_bytes(), 1000);
+        drop(share);
+        assert_eq!(mgr.used_bytes(), 550);
+        drop((ws, competitor));
+        assert_eq!((mgr.used_bytes(), account.used_bytes()), (0, 0));
+        assert_no_invariant_violations(&mgr);
     }
 
     #[test]

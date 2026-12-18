@@ -949,6 +949,27 @@ impl LoanPool {
         moved
     }
 
+    /// Move `bytes` of the balance, and of the target, into a new pool charged alike.
+    pub(crate) fn split_off(&self, bytes: usize, label: &'static str) -> Option<Arc<Self>> {
+        if !self.try_take(bytes) {
+            return None;
+        }
+        // Outstanding loans still return here, up to what remains of the target.
+        let _ = self
+            .target
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |target| {
+                Some(target.saturating_sub(bytes))
+            });
+        Some(Arc::new(Self {
+            mgr: Arc::clone(&self.mgr),
+            query_account: self.query_account.clone(),
+            kind: self.kind,
+            label,
+            balance: AtomicUsize::new(bytes),
+            target: AtomicUsize::new(bytes),
+        }))
+    }
+
     /// Admit `bytes` from the manager into the balance (no ceiling).
     pub(crate) fn fund(&self, bytes: usize) -> Result<()> {
         self.mgr
@@ -1194,6 +1215,8 @@ pub fn exec_batch_memory_bytes(batch: &ExecBatch) -> usize {
 struct AdmissionInjection {
     /// Nonzero admissions on this thread still to pass before the injected refusal.
     remaining: Option<usize>,
+    /// Count only admissions with this label towards `remaining`.
+    only: Option<&'static str>,
     /// The label of the refused admission, once it fired.
     fired: Option<&'static str>,
     /// Every nonzero admission on this thread, when recording.
@@ -1249,6 +1272,9 @@ fn injected_refusal(label: &'static str) -> bool {
             state.denied += 1;
             return true;
         }
+        if state.only.is_some_and(|only| only != label) {
+            return false;
+        }
         match state.remaining {
             Some(0) => {
                 state.remaining = None;
@@ -1302,6 +1328,23 @@ pub(crate) fn refuse_nth_admission<T>(
     };
     let (value, state) = with_admission_injection(injection, run);
     (value, state.fired)
+}
+
+/// Like [`refuse_nth_admission`], counting only admissions labelled `label`. Returns whether
+/// the refusal fired. Partition seeds can move other admissions between runs of one query.
+#[cfg(test)]
+pub(crate) fn refuse_nth_labelled<T>(
+    label: &'static str,
+    nth: usize,
+    run: impl FnOnce() -> T,
+) -> (T, bool) {
+    let injection = AdmissionInjection {
+        remaining: Some(nth),
+        only: Some(label),
+        ..AdmissionInjection::default()
+    };
+    let (value, state) = with_admission_injection(injection, run);
+    (value, state.fired.is_some())
 }
 
 /// Outcome of [`deny_from_label`].

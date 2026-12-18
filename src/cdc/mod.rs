@@ -263,6 +263,8 @@ pub struct CdcStats {
     /// GC-eligible as soon as it is flushed. An ad-hoc `CdcReader` pins nothing.
     pub min_pinned_commit_ts: Option<u64>,
     pub total_batches_appended: u64,
+    /// Frame bytes, headers included, appended during this session.
+    pub total_bytes_appended: u64,
     pub segments_gc_deleted: u64,
     /// Segments GC dropped from the manifest whose `.clog` file could not be unlinked. The log
     /// stays consistent -- nothing references them -- but their bytes are leaked and still count

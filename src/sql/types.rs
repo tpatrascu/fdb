@@ -146,6 +146,7 @@ pub fn sql_data_type_to_fdb(dt: &ast::DataType) -> Result<DataType> {
         }
         ast::DataType::BigIntUnsigned(_)
         | ast::DataType::Int8Unsigned(_)
+        | ast::DataType::UBigInt
         | ast::DataType::UInt64 => Ok(DataType::UInt64),
         ast::DataType::Float(_)
         | ast::DataType::Real

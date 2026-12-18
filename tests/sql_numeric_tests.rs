@@ -395,3 +395,42 @@ fn substring_intersects_the_signed_window_and_checks_length() {
     drop(s);
     std::fs::remove_dir_all(path).unwrap();
 }
+
+#[test]
+fn unsigned_bigint_aliases_preserve_the_full_range() {
+    let (path, mut s) = session("unsigned_aliases");
+    for (i, ty) in [
+        "BIGINT UNSIGNED",
+        "UBIGINT",
+        "UINT64",
+        "U64",
+        "INT8 UNSIGNED",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        s.execute(&format!("CREATE TABLE t{i} (u {ty})")).unwrap();
+        s.execute(&format!("INSERT INTO t{i} VALUES (18446744073709551615)"))
+            .unwrap();
+        assert_eq!(
+            query(
+                &mut s,
+                &format!("SELECT u, CAST('9223372036854775808' AS {ty}) FROM t{i}")
+            ),
+            vec![vec![Value::UInt64(u64::MAX), Value::UInt64(1 << 63)]],
+            "{ty}"
+        );
+        for invalid in ["-1", "'18446744073709551616'"] {
+            assert!(
+                s.execute(&format!("SELECT CAST({invalid} AS {ty})"))
+                    .is_err()
+            );
+            assert!(
+                s.execute(&format!("INSERT INTO t{i} VALUES ({invalid})"))
+                    .is_err()
+            );
+        }
+    }
+    drop(s);
+    std::fs::remove_dir_all(path).unwrap();
+}

@@ -32,11 +32,11 @@
 
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
-use std::io::{Seek, SeekFrom, Write};
+use std::io::{Seek, Write};
 use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 use arrow_array::{Array, BinaryViewArray, Int64Array, RecordBatch, StringViewArray, make_array};
 use arrow_buffer::{BooleanBuffer, Buffer, NullBuffer};
@@ -55,8 +55,8 @@ use crate::exec::spill::memory::{
     MemoryManager, MemoryReservation, ReservationKind, exec_batch_memory_bytes,
 };
 use crate::exec::spill::run_index::{
-    self, AnchorSampler, BlockLocation, Fence, IndexSpool, IndexStream, PagedLoc, anchor_budget,
-    compare_fence, paged_index_bytes, resident_index_budget,
+    self, AnchorSampler, BlockLocation, Fence, IndexSpool, IndexStream, Locations, PagedLoc,
+    anchor_budget, compare_fence, paged_index_bytes, resident_index_budget,
 };
 use crate::exec::spill::{map_spill_read_error, spill_corrupt as corrupt};
 use crate::index::key::{TAG_NON_NULL, TAG_NULL, TAG_NULL_FIRST, prefix_successor};
@@ -122,6 +122,22 @@ pub(crate) fn pause_run_writes<T>(pause: impl Fn() + 'static, run: impl FnOnce()
     run()
 }
 
+/// Count one write to a run, its temporary index or its location file, failing it when due.
+#[cfg(test)]
+pub(super) fn injected_run_write() -> std::io::Result<()> {
+    let due = RUN_WRITES_BEFORE_FAILURE.with(|counter| {
+        let Some(left) = counter.get() else {
+            return false;
+        };
+        counter.set(Some(left.saturating_sub(1)));
+        left == 0
+    });
+    if due {
+        return Err(std::io::Error::other("injected run write failure"));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 pub(crate) fn fail_run_write_after<T>(writes: usize, run: impl FnOnce() -> T) -> T {
     struct Restore(Option<usize>);
@@ -146,13 +162,18 @@ pub(crate) fn count_run_writes<T>(run: impl FnOnce() -> T) -> (T, usize) {
     })
 }
 
+/// Retained descriptor plus the run-list slots, including Vec's minimum
+/// growth and overlap while transferring a run between worker and shared lists.
+pub(crate) const RUN_FIXED_BYTES: usize =
+    size_of::<RunFileReader>() + size_of::<SpillFile>() + 4 * size_of::<Arc<RunFileReader>>();
+
 /// Default maximum number of concurrently cached open run file descriptors per [`RunFdPool`].
 pub const DEFAULT_MAX_OPEN_RUN_FDS: usize = 64;
 
 static NEXT_RUN_UID: AtomicU64 = AtomicU64::new(1);
 
 #[inline]
-fn next_run_uid() -> u64 {
+pub(super) fn next_run_uid() -> u64 {
     NEXT_RUN_UID.fetch_add(1, Ordering::Relaxed)
 }
 
@@ -168,11 +189,88 @@ pub struct RunFdPoolStats {
     pub blocks_decoded: u64,
 }
 
+/// A permit travels with the open file, including after LRU eviction. The
+/// file field closes before the permit wakes an opener.
+#[derive(Debug)]
+pub(super) struct LeasedFile {
+    file: File,
+    _permit: FdPermit,
+}
+
+impl std::ops::Deref for LeasedFile {
+    type Target = File;
+    fn deref(&self) -> &File {
+        &self.file
+    }
+}
+
+#[derive(Default, Debug)]
+struct FdBudget {
+    live: Mutex<usize>,
+    changed: Condvar,
+}
+
+#[derive(Debug)]
+struct FdPermit(Arc<FdBudget>);
+
+impl Drop for FdPermit {
+    fn drop(&mut self) {
+        *self.0.live.lock().unwrap() -= 1;
+        self.0.changed.notify_one();
+    }
+}
+
+/// A new file together with the permit taken before it was opened.
+pub(super) struct PermittedFile {
+    file: File,
+    permit: FdPermit,
+}
+
+/// A distinct cache key for the write phase. Never shared with a reader.
+#[derive(Debug)]
+pub(super) struct WritableRun {
+    uid: u64,
+    pool: Arc<RunFdPool>,
+    identity: FileIdentity,
+}
+
+impl WritableRun {
+    pub(super) fn new(pool: &Arc<RunFdPool>, file: PermittedFile) -> std::io::Result<Self> {
+        let identity = FileIdentity::of(&file.file)?;
+        let uid = next_run_uid();
+        pool.insert(uid, identity, file);
+        Ok(Self {
+            uid,
+            pool: Arc::clone(pool),
+            identity,
+        })
+    }
+
+    pub(super) fn lease(&self, path: &Path) -> std::io::Result<Arc<LeasedFile>> {
+        self.pool.open_mode(self.uid, path, self.identity, true)
+    }
+
+    /// Hand the cached handle, with its permit, to the sealed reader `uid`. When it was evicted
+    /// the reader opens the file on first use.
+    fn rename_to(&self, uid: u64) {
+        let cached = self.pool.inner.lock().unwrap().remove_uid(self.uid);
+        if let Some(file) = cached {
+            self.pool.insert_leased(uid, self.identity, file);
+        }
+    }
+}
+
+impl Drop for WritableRun {
+    fn drop(&mut self) {
+        self.pool.evict(self.uid);
+    }
+}
+
 #[derive(Debug)]
 struct FdLruNode {
     run_uid: u64,
     identity: FileIdentity,
-    file: Arc<File>,
+    file: Arc<LeasedFile>,
     prev: Option<usize>,
     next: Option<usize>,
 }
@@ -235,7 +333,7 @@ impl FdPoolInner {
         self.head = Some(slot);
     }
 
-    fn pop_lru(&mut self) -> Option<Arc<File>> {
+    fn pop_lru(&mut self) -> Option<Arc<LeasedFile>> {
         let slot = self.tail?;
         self.detach(slot);
         let node = self.entries[slot].take().expect("valid tail slot");
@@ -244,7 +342,7 @@ impl FdPoolInner {
         Some(node.file)
     }
 
-    fn remove_uid(&mut self, run_uid: u64) -> Option<Arc<File>> {
+    fn remove_uid(&mut self, run_uid: u64) -> Option<Arc<LeasedFile>> {
         let slot = self.map.remove(&run_uid)?;
         self.detach(slot);
         let node = self.entries[slot].take().expect("valid mapped slot");
@@ -256,8 +354,8 @@ impl FdPoolInner {
         &mut self,
         run_uid: u64,
         identity: FileIdentity,
-        file: Arc<File>,
-    ) -> Option<Arc<File>> {
+        file: Arc<LeasedFile>,
+    ) -> Option<Arc<LeasedFile>> {
         if let Some(&slot) = self.map.get(&run_uid) {
             let old_file = {
                 let node = self.entries[slot].as_mut().expect("valid mapped slot");
@@ -300,10 +398,11 @@ impl FdPoolInner {
 /// Bounded O(1) LRU cache of open `.run` / `.spine` file descriptors.
 ///
 /// Shared across all sealed and reopened [`RunFileReader`]s in a database or standalone pool so
-/// concurrent readers perform lock-free positional `pread` on cached `Arc<File>` handles without
+/// concurrent readers perform lock-free positional `pread` on cached `Arc<LeasedFile>` handles without
 /// exceeding the OS file-descriptor cap or suffering per-block `open(2)` churn.
 #[derive(Debug)]
 pub struct RunFdPool {
+    budget: Arc<FdBudget>,
     inner: Mutex<FdPoolInner>,
     hits: AtomicU64,
     misses: AtomicU64,
@@ -323,6 +422,7 @@ impl RunFdPool {
     pub fn new(capacity: usize) -> Self {
         Self {
             inner: Mutex::new(FdPoolInner::new(capacity)),
+            budget: Arc::new(FdBudget::default()),
             hits: AtomicU64::new(0),
             misses: AtomicU64::new(0),
             evictions: AtomicU64::new(0),
@@ -376,30 +476,63 @@ impl RunFdPool {
         }
     }
 
-    /// Evict one LRU entry ahead of opening a new descriptor if the pool is at capacity,
-    /// ensuring live OS descriptors never transiently exceed `capacity`.
-    fn prepare_open_slot(&self) {
-        let evicted = {
-            let mut g = self.inner.lock().unwrap();
-            if g.map.len() >= g.capacity {
-                g.pop_lru()
-            } else {
-                None
+    /// Open a new file under a permit taken first, so live handles never exceed `capacity`.
+    ///
+    /// The caller must not hold a lease: waiting for a second one could deadlock a full pool.
+    pub(super) fn open_new<T>(
+        &self,
+        open: impl FnOnce() -> Result<(T, File)>,
+    ) -> Result<(T, PermittedFile)> {
+        let permit = self.permit();
+        let (value, file) = open()?;
+        Ok((value, PermittedFile { file, permit }))
+    }
+
+    /// Wait for a free handle. Same rule as [`Self::open_new`]: hold no lease while calling.
+    fn permit(&self) -> FdPermit {
+        let mut live = self.budget.live.lock().unwrap();
+        loop {
+            let mut inner = self.inner.lock().unwrap();
+            if *live < inner.capacity {
+                *live += 1;
+                return FdPermit(Arc::clone(&self.budget));
             }
-        };
-        if evicted.is_some() {
-            self.evictions.fetch_add(1, Ordering::Relaxed);
-            drop(evicted);
+            let evicted = inner.pop_lru();
+            drop(inner);
+            if let Some(file) = evicted {
+                self.evictions.fetch_add(1, Ordering::Relaxed);
+                drop(live);
+                drop(file);
+                live = self.budget.live.lock().unwrap();
+            } else {
+                live = self.budget.changed.wait(live).unwrap();
+            }
         }
     }
 
-    fn insert(&self, run_uid: u64, identity: FileIdentity, file: Arc<File>) {
+    fn notify_insert(&self) {
+        // A waiter may now evict the new entry even if all permits are in use.
+        let _live = self.budget.live.lock().unwrap();
+        self.budget.changed.notify_one();
+    }
+
+    fn insert(&self, run_uid: u64, identity: FileIdentity, file: PermittedFile) {
+        let file = Arc::new(LeasedFile {
+            file: file.file,
+            _permit: file.permit,
+        });
+        self.insert_leased(run_uid, identity, file);
+    }
+
+    fn insert_leased(&self, run_uid: u64, identity: FileIdentity, file: Arc<LeasedFile>) {
         let evicted = {
             let mut g = self.inner.lock().unwrap();
             let was_present = g.map.contains_key(&run_uid);
             let ev = g.insert(run_uid, identity, file);
-            (!was_present && ev.is_some()).then_some(ev).flatten()
+            debug_assert!(!was_present);
+            ev
         };
+        self.notify_insert();
         if evicted.is_some() {
             self.evictions.fetch_add(1, Ordering::Relaxed);
             drop(evicted);
@@ -419,8 +552,18 @@ impl RunFdPool {
         run_uid: u64,
         path: &Path,
         identity: FileIdentity,
-    ) -> std::io::Result<Arc<File>> {
-        // Fast path: O(1) hit in LRU cache; clone Arc<File> and perform pread lock-free.
+    ) -> std::io::Result<Arc<LeasedFile>> {
+        self.open_mode(run_uid, path, identity, false)
+    }
+
+    fn open_mode(
+        &self,
+        run_uid: u64,
+        path: &Path,
+        identity: FileIdentity,
+        write: bool,
+    ) -> std::io::Result<Arc<LeasedFile>> {
+        // Fast path: O(1) hit in LRU cache; clone Arc<LeasedFile> and perform pread lock-free.
         let evicted_before_open = {
             let mut g = self.inner.lock().unwrap();
             if let Some(&slot) = g.map.get(&run_uid) {
@@ -434,8 +577,7 @@ impl RunFdPool {
                     self.hits.fetch_add(1, Ordering::Relaxed);
                     return Ok(file);
                 }
-                let stale = g.remove_uid(run_uid);
-                drop(stale);
+                return Err(std::io::Error::other("run identity changed"));
             }
             if g.map.len() >= g.capacity {
                 g.pop_lru()
@@ -450,7 +592,11 @@ impl RunFdPool {
         self.misses.fetch_add(1, Ordering::Relaxed);
 
         // Slow path: reopen outside the pool mutex with FileIdentity verification.
-        let reopened = Arc::new(identity.reopen(path, false)?);
+        let permit = self.permit();
+        let reopened = Arc::new(LeasedFile {
+            file: identity.reopen(path, write)?,
+            _permit: permit,
+        });
         self.reopens.fetch_add(1, Ordering::Relaxed);
 
         let (result, evicted_after_insert) = {
@@ -475,7 +621,53 @@ impl RunFdPool {
             self.evictions.fetch_add(1, Ordering::Relaxed);
         }
         drop(evicted_after_insert);
+        self.notify_insert();
         Ok(result)
+    }
+}
+
+/// Append-style access to a run being sealed. Each operation takes its own lease, so copying
+/// between two files never holds two handles. A standalone writer uses its caller's handle.
+struct SealFile<'a> {
+    standalone: Option<File>,
+    run: Option<&'a WritableRun>,
+    path: &'a Path,
+    pos: u64,
+}
+
+impl SealFile<'_> {
+    fn with<T>(&self, run: impl FnOnce(&File) -> std::io::Result<T>) -> std::io::Result<T> {
+        match &self.standalone {
+            Some(file) => run(file),
+            None => run(&*self.run.expect("managed writer").lease(self.path)?),
+        }
+    }
+}
+
+impl Write for SealFile<'_> {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        let n = self.with(|file| file.write_at(bytes, self.pos))?;
+        self.pos += n as u64;
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Evicts a reopened run from the pool unless opening it succeeded.
+struct OpenGuard<'a> {
+    pool: &'a RunFdPool,
+    uid: u64,
+    armed: bool,
+}
+
+impl Drop for OpenGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.pool.evict(self.uid);
+        }
     }
 }
 
@@ -504,10 +696,12 @@ impl Drop for PendingFileGuard {
     }
 }
 
-fn sync_parent_dir(path: &Path) -> std::io::Result<()> {
+/// The caller must hold no lease of `pool`.
+fn sync_parent_dir(path: &Path, pool: &RunFdPool) -> std::io::Result<()> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
+        let _permit = pool.permit();
         File::open(parent)?.sync_all()?;
     }
     Ok(())
@@ -847,7 +1041,7 @@ impl BlockedBloomFilter {
         true
     }
 
-    fn write_to(&self, out: &mut File) -> std::io::Result<u64> {
+    fn write_to(&self, out: &mut impl Write) -> std::io::Result<u64> {
         let mut header = [0; 12];
         header[..4].copy_from_slice(&self.num_blocks.to_le_bytes());
         header[4..].copy_from_slice(&self.hash_seed.to_le_bytes());
@@ -952,6 +1146,14 @@ impl FileIdentity {
             device: metadata.dev(),
             inode: metadata.ino(),
         })
+    }
+
+    fn check_path(self, path: &Path) -> std::io::Result<()> {
+        let metadata = std::fs::symlink_metadata(path)?;
+        if metadata.dev() != self.device || metadata.ino() != self.inode {
+            return Err(std::io::Error::other("managed spill path changed"));
+        }
+        Ok(())
     }
 
     fn reopen(self, path: &Path, write: bool) -> std::io::Result<File> {
@@ -1336,7 +1538,8 @@ pub struct RunFileWriter {
     write_path: PathBuf,
     /// RAII cleanup guard for durable `.tmp` staging files (disarmed on atomic rename).
     pending_guard: Option<PendingFileGuard>,
-    /// Managed spill/spine files stay closed between appends. Standalone callers supply their handle.
+    /// Managed writable leases can be evicted between positional appends.
+    writable: Option<WritableRun>,
     file: Option<File>,
     identity: FileIdentity,
     standalone_handle: bool,
@@ -1378,7 +1581,7 @@ pub struct RunFileWriter {
 /// holding every serialized entry.
 struct PagedWriterIndex {
     spool: IndexSpool,
-    locs: Vec<PagedLoc>,
+    locs: Locations,
     sampler: AnchorSampler,
 }
 
@@ -1476,7 +1679,9 @@ impl RunFileWriter {
         reservation: Option<MemoryReservation>,
         workspace: Option<&mut MemoryReservation>,
     ) -> Result<Self> {
-        let (spill_file, file) = spill_mgr.create_spill_file(query_id, stats)?;
+        let (spill_file, file) = spill_mgr
+            .fd_pool()
+            .open_new(|| spill_mgr.create_spill_file(query_id, stats))?;
         let path = spill_file.path().to_path_buf();
         Self::new_inner(
             Some(spill_file),
@@ -1485,8 +1690,8 @@ impl RunFileWriter {
             path.clone(),
             path,
             None,
-            file,
-            false,
+            file.file,
+            Some(file.permit),
             schema,
             options,
             Some(stats),
@@ -1504,7 +1709,9 @@ impl RunFileWriter {
         options: RunWriteOptions,
         reservation: MemoryReservation,
     ) -> Result<Self> {
-        let (spill_file, file) = spill_mgr.create_spine_file(spine_id, run_id)?;
+        let (spill_file, file) = spill_mgr
+            .fd_pool()
+            .open_new(|| spill_mgr.create_spine_file(spine_id, run_id))?;
         let path = spill_file.path().to_path_buf();
         Self::new_inner(
             Some(spill_file),
@@ -1513,8 +1720,8 @@ impl RunFileWriter {
             path.clone(),
             path,
             None,
-            file,
-            false,
+            file.file,
+            Some(file.permit),
             schema,
             options,
             None,
@@ -1553,12 +1760,11 @@ impl RunFileWriter {
             std::fs::create_dir_all(parent)?;
         }
         let tmp_path = staging_tmp_path(&path);
-        fd_pool.prepare_open_slot();
         let mut open = OpenOptions::new();
         open.read(true).write(true).create_new(true);
         #[cfg(unix)]
         open.mode(0o600);
-        let file = open.open(&tmp_path)?;
+        let ((), file) = fd_pool.open_new(|| Ok(((), open.open(&tmp_path)?)))?;
         let pending_guard = PendingFileGuard::new(tmp_path.clone());
         Self::new_inner(
             None,
@@ -1567,8 +1773,8 @@ impl RunFileWriter {
             path,
             tmp_path,
             Some(pending_guard),
-            file,
-            false,
+            file.file,
+            Some(file.permit),
             schema,
             options,
             None,
@@ -1604,7 +1810,7 @@ impl RunFileWriter {
             path,
             None,
             file,
-            true,
+            None,
             schema,
             options,
             None,
@@ -1622,7 +1828,7 @@ impl RunFileWriter {
         write_path: PathBuf,
         pending_guard: Option<PendingFileGuard>,
         mut file: File,
-        standalone_handle: bool,
+        permit: Option<FdPermit>,
         schema: SchemaRef,
         options: RunWriteOptions,
         stats: Option<&AtomicExecutionStats>,
@@ -1682,7 +1888,15 @@ impl RunFileWriter {
             None
         };
         let identity = FileIdentity::of(&file)?;
-        let file = standalone_handle.then_some(file);
+        // A standalone writer keeps its caller's handle, which no pool opened.
+        let standalone_handle = permit.is_none();
+        let (file, writable) = match permit {
+            None => (Some(file), None),
+            Some(permit) => {
+                let file = PermittedFile { file, permit };
+                (None, Some(WritableRun::new(&fd_pool, file)?))
+            }
+        };
         let is_sorted = options.sorted;
         let limit = reservation.as_ref().map(MemoryReservation::limit_bytes);
         let index_budget = resident_index_budget(limit);
@@ -1693,6 +1907,7 @@ impl RunFileWriter {
             final_path,
             write_path,
             pending_guard,
+            writable,
             file,
             identity,
             standalone_handle,
@@ -2092,11 +2307,65 @@ impl RunFileWriter {
         {
             self.page_index()?;
         }
+        if let Some(compact) = &self.compact_index
+            && compact
+                .len()
+                .saturating_add(1)
+                .saturating_mul(size_of::<BlockLocation>())
+                > self.index_budget
+        {
+            // Compact unsorted blocks have no fences. Stream both directories
+            // before relinquishing any of the original location charge.
+            let mut grant =
+                self.reserve_write_scratch("spill_location_page", Locations::PAGE_CHARGE)?;
+            let compact = self.compact_index.as_ref().unwrap();
+            let mut spool =
+                IndexSpool::create(self.spill_mgr.as_ref(), &self.write_path, &self.fd_pool)?;
+            let mut locs = Locations::default();
+            locs.page(self.spill_mgr.as_ref(), &self.write_path, &self.fd_pool)?;
+            for &loc in compact {
+                let entry_offset =
+                    spool.append(loc.file_offset, loc.block_len, loc.row_count, &[], &[])?;
+                locs.push(PagedLoc { loc, entry_offset })?;
+            }
+            let old = compact.capacity() * size_of::<BlockLocation>();
+            self.compact_index = None;
+            if let (Some(res), Some(grant)) = (&mut self.reservation, &mut grant) {
+                res.absorb(grant);
+                res.shrink(old);
+            }
+            self.index_charge = Locations::PAGE_CHARGE;
+            self.paged = Some(PagedWriterIndex {
+                spool,
+                locs,
+                sampler: AnchorSampler::new(0),
+            });
+        }
+        if self.paged.as_ref().is_some_and(|p| {
+            !p.locs.on_disk()
+                && (p.locs.len() + 1).saturating_mul(size_of::<PagedLoc>()) > self.index_budget
+        }) {
+            let mut grant =
+                self.reserve_write_scratch("spill_location_page", Locations::PAGE_CHARGE)?;
+            let locs = &mut self.paged.as_mut().unwrap().locs;
+            let old = locs.capacity() * size_of::<PagedLoc>();
+            locs.page(self.spill_mgr.as_ref(), &self.write_path, &self.fd_pool)?;
+            if let (Some(res), Some(grant)) = (&mut self.reservation, &mut grant) {
+                res.absorb(grant);
+                res.shrink(old);
+            }
+            self.index_charge = self.index_charge.saturating_sub(old) + Locations::PAGE_CHARGE;
+        }
         if let Some(paged) = &self.paged {
             let len = paged.locs.len();
             let capacity = paged.locs.capacity();
             let key_growth = max_key_len.saturating_sub(self.prev_max_key.capacity());
-            let mut extra = if len == capacity { len.max(1) } else { 0 };
+            let mut extra = if len == capacity && !paged.locs.on_disk() {
+                len.max(1)
+                    .min(self.index_budget / size_of::<PagedLoc>() - len)
+            } else {
+                0
+            };
             if self.reservation.is_some() {
                 let mut admit = |entries: usize| {
                     let bytes =
@@ -2197,8 +2466,10 @@ impl RunFileWriter {
             }
             None => None,
         };
-        let mut spool = IndexSpool::create(self.spill_mgr.as_ref(), &self.write_path)?;
-        let mut locs = Vec::with_capacity(n + 1);
+        let mut spool =
+            IndexSpool::create(self.spill_mgr.as_ref(), &self.write_path, &self.fd_pool)?;
+        let mut locs = Locations::default();
+        locs.reserve_exact(n + 1);
         for entry in &self.index {
             let entry_offset = spool.append(
                 entry.file_offset,
@@ -2214,7 +2485,7 @@ impl RunFileWriter {
                     row_count: entry.row_count,
                 },
                 entry_offset,
-            });
+            })?;
         }
         let mut sampler = AnchorSampler::new(self.anchor_budget);
         let old_charge = self.resident_index_charge();
@@ -2310,10 +2581,13 @@ impl RunFileWriter {
         }
         let write = || match &self.file {
             Some(file) => file.write_all_at(&scratch, file_offset),
-            None => self
-                .identity
-                .reopen(&self.write_path, true)
-                .and_then(|file| file.write_all_at(&scratch, file_offset)),
+            None => (if self.pending_guard.is_some() {
+                self.identity.check_path(&self.write_path)
+            } else {
+                Ok(())
+            })
+            .and_then(|_| self.writable.as_ref().unwrap().lease(&self.write_path))
+            .and_then(|file| file.write_all_at(&scratch, file_offset)),
         };
         #[cfg(not(test))]
         let write = write();
@@ -2324,17 +2598,7 @@ impl RunFileWriter {
             }
         });
         #[cfg(test)]
-        let write = if RUN_WRITES_BEFORE_FAILURE.with(|counter| {
-            let Some(left) = counter.get() else {
-                return false;
-            };
-            counter.set(Some(left.saturating_sub(1)));
-            left == 0
-        }) {
-            Err(std::io::Error::other("injected run write failure"))
-        } else {
-            write()
-        };
+        let write = injected_run_write().and_then(|()| write());
         if let Err(error) = write {
             self.poisoned = true;
             if !paged && let Some(reservation) = self.reservation.as_mut() {
@@ -2412,14 +2676,17 @@ impl RunFileWriter {
         }
         if let Some(index) = &mut self.paged {
             let block = index.locs.len();
-            index.locs.push(PagedLoc {
-                loc: BlockLocation {
-                    file_offset,
-                    block_len,
-                    row_count: row_count_u32,
-                },
-                entry_offset: entry_offset.unwrap(),
-            });
+            index
+                .locs
+                .push(PagedLoc {
+                    loc: BlockLocation {
+                        file_offset,
+                        block_len,
+                        row_count: row_count_u32,
+                    },
+                    entry_offset: entry_offset.unwrap(),
+                })
+                .inspect_err(|_| self.poisoned = true)?;
             self.prev_max_key.clear();
             self.prev_max_key.extend_from_slice(max_key);
             // Anchors are optional: keep one only when its bytes are independently affordable.
@@ -2512,24 +2779,26 @@ impl RunFileWriter {
         let block_count = u32::try_from(entries)
             .map_err(|_| Error::Unsupported("run file block count exceeds u32::MAX".into()))?;
 
-        let mut file = match self.file.take() {
-            Some(file) => file,
-            None => {
-                self.fd_pool.prepare_open_slot();
-                self.identity.reopen(&self.write_path, true)?
-            }
-        };
+        if self.writable.is_some() {
+            self.identity.check_path(&self.write_path)?;
+        }
         let index_offset = self.write_offset;
-        file.seek(SeekFrom::Start(index_offset))?;
+        let writable = self.writable.take();
+        let write_path = self.write_path.clone();
+        let mut file = SealFile {
+            standalone: self.file.take(),
+            run: writable.as_ref(),
+            path: &write_path,
+            pos: index_offset,
+        };
         let count = block_count.to_le_bytes();
         let mut idx_crc = crc32c(&count);
         file.write_all(&count)?;
         self.write_offset += count.len() as u64;
         if let Some(paged) = &self.paged {
             // Copy the paged entries in their serialized order instead of rebuilding them.
-            idx_crc = paged.spool.copy_into(&file, self.write_offset, idx_crc)?;
+            idx_crc = paged.spool.copy_into(&mut file, idx_crc)?;
             self.write_offset += paged.spool.len();
-            file.seek(SeekFrom::Start(self.write_offset))?;
         }
         let index = self
             .index
@@ -2616,7 +2885,7 @@ impl RunFileWriter {
         let schema_crc32c = crc32c_update(self.schema_prefix_crc, &stats_trailer);
         let trailer_offset =
             RUN_HEADER_LEN as u64 + u64::from(self.schema_len) - RUN_STATS_TRAILER_LEN as u64;
-        file.seek(SeekFrom::Start(trailer_offset))?;
+        file.pos = trailer_offset;
         file.write_all(&stats_trailer)?;
 
         // Patch the 64-byte header at offset 0.
@@ -2635,13 +2904,12 @@ impl RunFileWriter {
         let header_crc = crc32c(&header[4..60]);
         header[60..64].copy_from_slice(&header_crc.to_le_bytes());
 
-        file.seek(SeekFrom::Start(0))?;
+        file.pos = 0;
         file.write_all(&header)?;
-        file.flush()?;
         if sync_data {
-            file.sync_data()?;
+            file.with(File::sync_data)?;
         }
-        if self.standalone_handle && file.metadata()?.len() != self.write_offset {
+        if self.standalone_handle && file.with(|file| file.metadata())?.len() != self.write_offset {
             return Err(Error::InvalidSchema(
                 "RunFileWriter file length changed while sealing; use an exclusive non-append handle"
                     .into(),
@@ -2653,7 +2921,7 @@ impl RunFileWriter {
             std::fs::rename(&self.write_path, &self.final_path)?;
             guard.disarm();
             if sync_data {
-                sync_parent_dir(&self.final_path)?;
+                sync_parent_dir(&self.final_path, &self.fd_pool)?;
             }
         }
 
@@ -2666,9 +2934,7 @@ impl RunFileWriter {
                 sampler,
             } = paged;
             drop(spool);
-            for loc in &mut locs {
-                loc.entry_offset += body;
-            }
+            locs.base = body;
             let anchors = sampler.finish();
             let live = paged_index_bytes(locs.capacity(), &anchors);
             if let Some(res) = reservation.as_mut() {
@@ -2693,7 +2959,16 @@ impl RunFileWriter {
         };
 
         let run_uid = next_run_uid();
-        self.fd_pool.insert(run_uid, self.identity, Arc::new(file));
+        let standalone = file.standalone.take();
+        match (standalone, &writable) {
+            (Some(file), _) => {
+                let permit = self.fd_pool.permit();
+                let file = PermittedFile { file, permit };
+                self.fd_pool.insert(run_uid, self.identity, file);
+            }
+            (None, Some(writable)) => writable.rename_to(run_uid),
+            (None, None) => unreachable!("a writer has one of the two"),
+        }
 
         Ok(Arc::new(RunFileReader {
             _spill_file: self.spill_file,
@@ -2739,7 +3014,7 @@ enum RunIndex {
     /// Large indexes: 24-byte locations carrying each entry's absolute offset in the sealed
     /// index, plus budgeted anchors. Exact fences are read from the run file on demand.
     Paged {
-        locs: Vec<PagedLoc>,
+        locs: Locations,
         anchors: Vec<(usize, Vec<u8>, Vec<u8>)>,
     },
 }
@@ -2819,16 +3094,16 @@ impl RunIndex {
     }
 
     #[inline]
-    fn loc(&self, block_idx: usize) -> Option<BlockLocation> {
-        match self {
+    fn loc(&self, block_idx: usize) -> Result<Option<BlockLocation>> {
+        Ok(match self {
             RunIndex::FullFences(v) => v.get(block_idx).map(|e| BlockLocation {
                 file_offset: e.file_offset,
                 block_len: e.block_len,
                 row_count: e.row_count,
             }),
             RunIndex::CompactSampled { locs, .. } => locs.get(block_idx).copied(),
-            RunIndex::Paged { locs, .. } => locs.get(block_idx).map(|paged| paged.loc),
-        }
+            RunIndex::Paged { locs, .. } => locs.get(block_idx)?.map(|paged| paged.loc),
+        })
     }
 
     #[inline]
@@ -3033,7 +3308,7 @@ impl RunIndex {
                 .max()
                 .unwrap_or(0),
             RunIndex::CompactSampled { locs, .. } => locs.iter().copied().map(f).max().unwrap_or(0),
-            RunIndex::Paged { locs, .. } => locs.iter().map(|p| f(p.loc)).max().unwrap_or(0),
+            RunIndex::Paged { locs, .. } => locs.max_metric(f),
         }
     }
 }
@@ -3169,8 +3444,7 @@ impl RunFileReader {
     /// Open and validate an existing `.run` or `.spine` file sharing an explicit bounded
     /// [`RunFdPool`].
     pub fn open_path_in_pool(path: PathBuf, fd_pool: &Arc<RunFdPool>) -> Result<Arc<Self>> {
-        fd_pool.prepare_open_slot();
-        let file = File::open(&path)?;
+        let ((), file) = fd_pool.open_new(|| Ok(((), File::open(&path)?)))?;
         Self::open_inner(None, path, file, None, Arc::clone(fd_pool))
     }
 
@@ -3181,8 +3455,7 @@ impl RunFileReader {
         memory: &Arc<MemoryManager>,
         fd_pool: &Arc<RunFdPool>,
     ) -> Result<Arc<Self>> {
-        fd_pool.prepare_open_slot();
-        let file = File::open(&path)?;
+        let ((), file) = fd_pool.open_new(|| Ok(((), File::open(&path)?)))?;
         Self::open_inner(None, path, file, Some(memory), Arc::clone(fd_pool))
     }
 
@@ -3193,24 +3466,31 @@ impl RunFileReader {
         path: PathBuf,
         file: File,
     ) -> Result<Arc<Self>> {
-        Self::open_inner(
-            spill_file,
-            path,
-            file,
-            None,
-            Arc::clone(RunFdPool::global()),
-        )
+        let pool = RunFdPool::global();
+        let permit = pool.permit();
+        let file = PermittedFile { file, permit };
+        Self::open_inner(spill_file, path, file, None, Arc::clone(pool))
     }
 
     fn open_inner(
         spill_file: Option<Arc<SpillFile>>,
         path: PathBuf,
-        file: File,
+        file: PermittedFile,
         memory: Option<&Arc<MemoryManager>>,
         fd_pool: Arc<RunFdPool>,
     ) -> Result<Arc<Self>> {
-        let identity = FileIdentity::of(&file)?;
-        let file_bytes = file.metadata()?.len();
+        let identity = FileIdentity::of(&file.file)?;
+        let file_bytes = file.file.metadata()?.len();
+        // Cached from here on, and leased per read: a large index also writes a location file,
+        // and holding two handles at once could exhaust the pool.
+        let run_uid = next_run_uid();
+        fd_pool.insert(run_uid, identity, file);
+        let mut guard = OpenGuard {
+            pool: &fd_pool,
+            uid: run_uid,
+            armed: true,
+        };
+        let lease = || fd_pool.get_or_open(run_uid, &path, identity);
         let min_len = (RUN_HEADER_LEN + RUN_FOOTER_LEN) as u64;
         if file_bytes < min_len {
             return Err(corrupt(
@@ -3221,7 +3501,7 @@ impl RunFileReader {
 
         // 1. Validate 16B Footer first.
         let footer = read_exact_at(
-            &file,
+            &*lease()?,
             &path,
             file_bytes - RUN_FOOTER_LEN as u64,
             RUN_FOOTER_LEN,
@@ -3245,7 +3525,7 @@ impl RunFileReader {
         let footer_index_offset = u64::from_le_bytes(footer[0..8].try_into().unwrap());
 
         // 2. Validate 64B Header.
-        let header = read_exact_at(&file, &path, 0, RUN_HEADER_LEN)?;
+        let header = read_exact_at(&*lease()?, &path, 0, RUN_HEADER_LEN)?;
         if header[0..4] != RUN_MAGIC {
             return Err(corrupt(
                 &path,
@@ -3342,7 +3622,7 @@ impl RunFileReader {
         if let Some(ref mut sc) = scratch_res {
             sc.resize(schema_len_usize)?;
         }
-        let schema_bytes = read_exact_at(&file, &path, schema_offset, schema_len_usize)?;
+        let schema_bytes = read_exact_at(&*lease()?, &path, schema_offset, schema_len_usize)?;
         let actual_schema_crc = crc32c(&schema_bytes);
         if actual_schema_crc != expected_schema_crc {
             return Err(corrupt(
@@ -3393,9 +3673,9 @@ impl RunFileReader {
         }
         // Verify the checksum first in a bounded pass, so damage is reported as a CRC failure
         // before any entry is interpreted.
-        let crc_raw = read_exact_at(&file, &path, body_end, 4)?;
+        let crc_raw = read_exact_at(&*lease()?, &path, body_end, 4)?;
         let expected_idx_crc = u32::from_le_bytes(crc_raw[..4].try_into().unwrap());
-        let mut stream = IndexStream::new(&file, &path, index_offset, body_end, chunk);
+        let mut stream = IndexStream::new(&lease, &path, index_offset, body_end, chunk);
         let actual_idx_crc = stream.checksum_rest()?;
         if actual_idx_crc != expected_idx_crc {
             return Err(corrupt(
@@ -3427,11 +3707,16 @@ impl RunFileReader {
                     .saturating_sub(idx_count.saturating_mul(run_index::MIN_ENTRY_LEN)),
             );
         let paged = resident_estimate > resident_index_budget(limit);
+        let location_bytes = idx_count.saturating_mul(size_of::<PagedLoc>());
+        let disk_locations = location_bytes > resident_index_budget(limit);
         if let Some(ref mut mr) = meta_res {
             let est_index_bytes = if paged {
-                idx_count
-                    .saturating_mul(size_of::<PagedLoc>())
-                    .saturating_add(anchor_budget(limit))
+                (if disk_locations {
+                    Locations::PAGE_CHARGE
+                } else {
+                    location_bytes
+                })
+                .saturating_add(anchor_budget(limit))
             } else {
                 idx_count
                     .saturating_mul(size_of::<BlockIndexEntry>())
@@ -3444,8 +3729,10 @@ impl RunFileReader {
             mr.try_grow(est_index_bytes)?;
         }
         let mut index: Vec<BlockIndexEntry> = Vec::new();
-        let mut locs: Vec<PagedLoc> = Vec::new();
-        if paged {
+        let mut locs = Locations::default();
+        if disk_locations {
+            locs.page(None, &path, &fd_pool)?;
+        } else if paged {
             locs.reserve_exact(idx_count);
         } else {
             index.reserve_exact(idx_count);
@@ -3486,7 +3773,7 @@ impl RunFileReader {
                         row_count: b_rows,
                     },
                     entry_offset,
-                });
+                })?;
                 if sorted {
                     sampler.offer(block, &min_buf, &max_buf, || {
                         (min_buf.clone(), max_buf.clone())
@@ -3549,7 +3836,7 @@ impl RunFileReader {
             if let Some(ref mut mr) = meta_res {
                 mr.try_grow(bloom_len)?;
             }
-            let bloom_raw = read_exact_at(&file, &path, bloom_offset, bloom_len)?;
+            let bloom_raw = read_exact_at(&*lease()?, &path, bloom_offset, bloom_len)?;
             let decoded = BlockedBloomFilter::decode(&bloom_raw, &path)?;
             drop(bloom_raw);
             if let Some(ref mut sc) = scratch_res {
@@ -3581,9 +3868,8 @@ impl RunFileReader {
             mr.resize(live)?;
         }
 
-        let run_uid = next_run_uid();
-        fd_pool.insert(run_uid, identity, Arc::new(file));
-
+        guard.armed = false;
+        drop(guard);
         Ok(Arc::new(Self {
             _spill_file: spill_file,
             run_uid,
@@ -3668,8 +3954,8 @@ impl RunFileReader {
     }
 
     #[inline]
-    pub fn block_row_count(&self, block_idx: usize) -> Option<u32> {
-        self.index.loc(block_idx).map(|loc| loc.row_count)
+    pub fn block_row_count(&self, block_idx: usize) -> Result<Option<u32>> {
+        Ok(self.index.loc(block_idx)?.map(|loc| loc.row_count))
     }
 
     #[inline]
@@ -3710,10 +3996,11 @@ impl RunFileReader {
 
     /// Location of block `block_idx`: `(file_offset, block_len, row_count)`.
     #[inline]
-    pub fn block_location(&self, block_idx: usize) -> Option<(u64, u32, u32)> {
-        self.index
-            .loc(block_idx)
-            .map(|loc| (loc.file_offset, loc.block_len, loc.row_count))
+    pub fn block_location(&self, block_idx: usize) -> Result<Option<(u64, u32, u32)>> {
+        Ok(self
+            .index
+            .loc(block_idx)?
+            .map(|loc| (loc.file_offset, loc.block_len, loc.row_count)))
     }
 
     /// Whether the block index is paged (exact fences read from the sealed index on demand).
@@ -3735,7 +4022,7 @@ impl RunFileReader {
             RunIndex::FullFences(v) => Ok(v.get(block_idx).cloned()),
             RunIndex::CompactSampled { .. } => Ok(None),
             RunIndex::Paged { locs, .. } => {
-                let Some(paged) = locs.get(block_idx) else {
+                let Some(paged) = locs.get(block_idx)? else {
                     return Ok(None);
                 };
                 let file = self
@@ -3759,15 +4046,20 @@ impl RunFileReader {
     /// Compare block `block_idx`'s exact fence with `key` from the sealed index.
     fn paged_fence_cmp(
         &self,
-        locs: &[PagedLoc],
+        locs: &Locations,
         block_idx: usize,
         fence: Fence,
         key: &[u8],
     ) -> Result<std::cmp::Ordering> {
+        // Release the location lease before acquiring the run, even for
+        // a single-descriptor pool.
+        let entry = locs
+            .get(block_idx)?
+            .ok_or_else(|| corrupt(&self.path, "missing location"))?;
         let file = self
             .fd_pool
             .get_or_open(self.run_uid, &self.path, self.identity)?;
-        compare_fence(&file, &self.path, locs[block_idx].entry_offset, fence, key)
+        compare_fence(&file, &self.path, entry.entry_offset, fence, key)
     }
 
     /// True when block `block_idx` is provably wholly `>= hi`. Paged indexes consult the exact
@@ -3876,20 +4168,22 @@ impl RunFileReader {
             .max_loc_metric(|loc| self.retained_block_headroom_loc(loc, 0))
     }
 
-    pub(crate) fn retained_block_read_bytes(&self, block_idx: usize) -> Option<usize> {
-        self.index
-            .loc(block_idx)
-            .map(|loc| self.retained_block_headroom_loc(loc, 0))
+    pub(crate) fn retained_block_read_bytes(&self, block_idx: usize) -> Result<Option<usize>> {
+        Ok(self
+            .index
+            .loc(block_idx)?
+            .map(|loc| self.retained_block_headroom_loc(loc, 0)))
     }
 
     pub(crate) fn retained_block_headroom_at(
         &self,
         block_idx: usize,
         after_read: usize,
-    ) -> Option<usize> {
-        self.index
-            .loc(block_idx)
-            .map(|loc| self.retained_block_headroom_loc(loc, after_read))
+    ) -> Result<Option<usize>> {
+        Ok(self
+            .index
+            .loc(block_idx)?
+            .map(|loc| self.retained_block_headroom_loc(loc, after_read)))
     }
 
     fn retained_block_headroom_loc(&self, loc: BlockLocation, after_read: usize) -> usize {
@@ -3900,10 +4194,11 @@ impl RunFileReader {
             .saturating_add((loc.block_len as usize).max(after_read))
     }
 
-    pub(crate) fn block_gather_row_bound_at(&self, block_idx: usize) -> Option<usize> {
-        self.index
-            .loc(block_idx)
-            .map(|loc| self.block_gather_row_bound_loc(loc))
+    pub(crate) fn block_gather_row_bound_at(&self, block_idx: usize) -> Result<Option<usize>> {
+        Ok(self
+            .index
+            .loc(block_idx)?
+            .map(|loc| self.block_gather_row_bound_loc(loc)))
     }
 
     fn block_gather_row_bound_loc(&self, loc: BlockLocation) -> usize {
@@ -4034,7 +4329,7 @@ impl RunFileReader {
     }
 
     fn block_loc(&self, block_idx: usize) -> Result<BlockLocation> {
-        self.index.loc(block_idx).ok_or_else(|| {
+        self.index.loc(block_idx)?.ok_or_else(|| {
             corrupt(
                 &self.path,
                 format!(
@@ -5004,7 +5299,7 @@ mod tests {
         let path = handle.path().to_path_buf();
         let (schema, batch, _) = sample_all_types_batch();
         let options = RunWriteOptions::unsorted(true);
-        file.seek(SeekFrom::Start(1)).unwrap();
+        file.seek(std::io::SeekFrom::Start(1)).unwrap();
         assert!(matches!(
             RunFileWriter::create_file(path.clone(), file, Arc::clone(&schema), options.clone()),
             Err(Error::InvalidSchema(_))
@@ -6133,6 +6428,65 @@ mod paged_index_tests {
     }
 
     #[test]
+    fn one_fd_pages_sorted_locations_without_anchors_and_reuses_writer() {
+        let pool = Arc::new(RunFdPool::new(1));
+        let spill = Arc::new(SpillManager::ephemeral_with_fd_pool(Arc::clone(&pool)));
+        let memory = Arc::new(MemoryManager::new(MIB, 0.75));
+        let stats = AtomicExecutionStats::default();
+        let schema = schema();
+        let mut writer = RunFileWriter::create_budgeted_spill(
+            &spill,
+            1,
+            Arc::clone(&schema),
+            RunWriteOptions::sorted(vec![], true),
+            &stats,
+            memory.reserve("test_index", None),
+        )
+        .unwrap();
+        writer.anchor_budget = 0;
+        let reference = fences(1024, 110, 128);
+        for (i, (min, max)) in reference.iter().enumerate() {
+            let (batch, keys) = keyed_block(&schema, &[min.clone(), max.clone()]);
+            writer
+                .append_block(&batch, Some(&keys), Some(&stats))
+                .unwrap();
+            if i == 99 {
+                assert_eq!(pool.stats().reopens, 0);
+                assert!(pool.stats().hits >= 100);
+            }
+        }
+        assert!(writer.paged.as_ref().unwrap().locs.on_disk());
+        let reader = writer.finish(Some(&stats)).unwrap();
+        assert_eq!(index_spool_files(&spill), 1);
+        let reopened =
+            RunFileReader::open_managed(reader.path().to_path_buf(), &memory, &pool).unwrap();
+        for (min, max) in reference.iter().rev() {
+            for target in [min, max] {
+                let expected = expected_seek(&reference, target);
+                assert_eq!(reader.seek_block(target).unwrap(), expected);
+                assert_eq!(reopened.seek_block(target).unwrap(), expected);
+            }
+        }
+        assert!(pool.stats().evictions > 1024);
+        drop(reopened);
+        // Evict the location lease with a data read and remove its file.
+        // An out-of-range block stays absent, a missing page must fail.
+        reader.read_block(0).unwrap();
+        let loc = std::fs::read_dir(spill.dir())
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|path| path.extension().is_some_and(|ext| ext == "idx"))
+            .unwrap();
+        std::fs::remove_file(loc).unwrap();
+        assert!(reader.block_location(1024).unwrap().is_none());
+        assert!(reader.block_location(1023).is_err());
+        drop(reader);
+        assert_eq!(pool.open_count(), 0);
+        assert_eq!(spill.active_file_count(), 0);
+        assert_eq!(memory.used_bytes(), 0);
+    }
+
+    #[test]
     fn wide_sorted_run_pages_its_index_bounds_metadata_and_seeks_exactly() {
         for enable_bloom in [false, true] {
             let spill = Arc::new(SpillManager::ephemeral());
@@ -6398,11 +6752,13 @@ mod paged_index_tests {
             memory.reserve("test_index", None),
         )
         .unwrap();
-        let blocks = resident_index_budget(Some(MIB)) / size_of::<BlockIndexEntry>() + 10;
+        let blocks = 3 * resident_index_budget(Some(MIB)) / size_of::<PagedLoc>() + 10;
         for _ in 0..blocks {
             let (batch, _) = keyed_block(&schema, &[Vec::new()]);
             writer.append_block(&batch, None, Some(&stats)).unwrap();
         }
+        assert!(writer.paged.as_ref().unwrap().locs.on_disk());
+        assert!(writer.index_charge <= Locations::PAGE_CHARGE);
         assert!(writer.paged.is_some());
         let reader = writer.finish(Some(&stats)).unwrap();
         assert!(reader.has_paged_index());
@@ -6416,7 +6772,191 @@ mod paged_index_tests {
                 .unwrap();
         assert!(reopened.has_paged_index());
         assert_eq!(reopened.block_count(), blocks);
+        for b in (0..blocks).rev() {
+            assert_eq!(
+                reader.block_location(b).unwrap(),
+                reopened.block_location(b).unwrap()
+            );
+        }
+        assert_eq!(reader.block_location(blocks).unwrap(), None);
         drop((reader, reopened));
         assert_eq!(memory.used_bytes(), 0);
+    }
+
+    /// Budget-sized run with `blocks` one-row blocks, enough to page its location directory.
+    fn location_run(
+        spill: &Arc<SpillManager>,
+        memory: &Arc<MemoryManager>,
+        blocks: usize,
+    ) -> Result<Arc<RunFileReader>> {
+        let stats = AtomicExecutionStats::default();
+        let schema = schema();
+        let mut writer = RunFileWriter::create_budgeted_spill(
+            spill,
+            1,
+            Arc::clone(&schema),
+            RunWriteOptions::sorted(vec![], true),
+            &stats,
+            memory.reserve("test_index", None),
+        )?;
+        for (min, max) in fences(blocks, blocks, 8) {
+            let (batch, keys) = keyed_block(&schema, &[min, max]);
+            writer.append_block(&batch, Some(&keys), Some(&stats))?;
+        }
+        writer.finish(Some(&stats))
+    }
+
+    /// Handles this process really has open on files below `dir`, from two scans that agree. A
+    /// single scan is not a snapshot and could count a handle closed before the next one opened.
+    #[cfg(target_os = "linux")]
+    fn open_run_handles(dir: &Path) -> Option<usize> {
+        let scan = || -> Vec<(std::ffi::OsString, PathBuf)> {
+            let mut open: Vec<_> = std::fs::read_dir("/proc/self/fd")
+                .unwrap()
+                .flatten()
+                .filter_map(|fd| Some((fd.file_name(), std::fs::read_link(fd.path()).ok()?)))
+                .filter(|(_, path)| {
+                    path.starts_with(dir) && !path.to_string_lossy().contains(".lock")
+                })
+                .collect();
+            open.sort();
+            open
+        };
+        let first = scan();
+        (first == scan()).then_some(first.len())
+    }
+
+    /// Threads create, page, seal, reopen and read runs through a pool far smaller than the
+    /// files they touch. Every handle needs a permit, so the kernel never sees more than the
+    /// pool allows, and no thread can wait for a second handle while it holds one.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn creating_sealing_and_reopening_stay_within_the_handle_pool() {
+        const THREADS: usize = 4;
+        for capacity in [1, 2] {
+            let pool = Arc::new(RunFdPool::new(capacity));
+            let spill = Arc::new(SpillManager::ephemeral_with_fd_pool(Arc::clone(&pool)));
+            let blocks = resident_index_budget(Some(MIB)) / size_of::<PagedLoc>() + 40;
+            let (done, finished) = std::sync::mpsc::channel();
+            for _ in 0..THREADS {
+                let spill = Arc::clone(&spill);
+                let done = done.clone();
+                std::thread::spawn(move || {
+                    let memory = Arc::new(MemoryManager::new(MIB, 0.75));
+                    let reader = location_run(&spill, &memory, blocks).unwrap();
+                    let path = reader.path().to_path_buf();
+                    let again =
+                        RunFileReader::open_managed(path, &memory, spill.fd_pool()).unwrap();
+                    for block in [0, blocks / 2, blocks - 1] {
+                        let (a, _) = reader.read_block(block).unwrap();
+                        let (b, _) = again.read_block(block).unwrap();
+                        assert_eq!(a.batch, b.batch);
+                    }
+                    drop((reader, again));
+                    assert_eq!(memory.used_bytes(), 0);
+                    done.send(()).unwrap();
+                });
+            }
+            drop(done);
+            let started = std::time::Instant::now();
+            let (mut peak, mut samples, mut completed) = (0, 0, 0);
+            while completed < THREADS {
+                if let Some(open) = open_run_handles(spill.dir()) {
+                    peak = peak.max(open);
+                    samples += 1;
+                }
+                match finished.try_recv() {
+                    Ok(()) => completed += 1,
+                    Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                    Err(error) => panic!("a worker failed: {error}"),
+                }
+                assert!(
+                    started.elapsed() < std::time::Duration::from_secs(90),
+                    "stuck with {completed} of {THREADS} threads done"
+                );
+            }
+            eprintln!("capacity={capacity} peak={peak} samples={samples}");
+            assert!(peak <= capacity, "{peak} handles for a pool of {capacity}");
+            assert!(samples > 0);
+            assert_eq!(open_run_handles(spill.dir()), Some(0));
+            assert_eq!(*pool.budget.live.lock().unwrap(), 0);
+            assert_eq!(spill.active_file_count(), 0);
+        }
+    }
+
+    /// Damage one field of one entry at a time and recompute the index CRC, so only the
+    /// structural checks can catch it. Reopening streams locations to a temporary file.
+    #[test]
+    fn disk_location_reopen_rejects_resealed_entries_and_removes_its_file() {
+        let spill = Arc::new(SpillManager::ephemeral());
+        let memory = Arc::new(MemoryManager::new(MIB, 0.75));
+        let blocks = resident_index_budget(Some(MIB)) / size_of::<PagedLoc>() + 40;
+        let reader = location_run(&spill, &memory, blocks).unwrap();
+        let retained = memory.used_bytes();
+        let reopen =
+            |path: &Path| RunFileReader::open_managed(path.to_path_buf(), &memory, spill.fd_pool());
+        let reopened = reopen(reader.path()).unwrap();
+        let RunIndex::Paged { locs, .. } = &reopened.index else {
+            panic!("the reopened index must page")
+        };
+        let side_file = locs.path().unwrap().to_path_buf();
+        assert!(side_file.exists());
+        drop(reopened);
+        assert!(!side_file.exists());
+
+        let orig = std::fs::read(reader.path()).unwrap();
+        let index_offset = u64::from_le_bytes(orig[24..32].try_into().unwrap()) as usize;
+        let crc_at = orig.len() - RUN_FOOTER_LEN - 4;
+        let entry = |block: usize| index_offset + 4 + block * run_index::serialized_entry_len(8, 8);
+        let stats = AtomicExecutionStats::default();
+        for block in [0, blocks / 2, blocks - 1] {
+            // file_offset, block_len, row_count, then the key lengths' low bytes.
+            for (field, at) in [("offset", 0), ("length", 8), ("rows", 12), ("min key", 16)] {
+                let mut bytes = orig.clone();
+                let at = entry(block) + at;
+                bytes[at] = bytes[at].wrapping_add(1);
+                let crc = crc32c(&bytes[index_offset..crc_at]);
+                bytes[crc_at..crc_at + 4].copy_from_slice(&crc.to_le_bytes());
+                let (handle, file) = spill.create_spill_file(1, &stats).unwrap();
+                drop(file);
+                std::fs::write(handle.path(), bytes).unwrap();
+                match reopen(handle.path()) {
+                    Err(Error::SpillCorrupt { .. }) => {}
+                    other => panic!("{field} of block {block}: {:?}", other.map(|_| ())),
+                }
+                assert_eq!(memory.used_bytes(), retained, "{field} of block {block}");
+            }
+        }
+        drop(reader);
+        assert_eq!(memory.used_bytes(), 0);
+        assert_eq!(spill.active_file_count(), 0);
+    }
+
+    /// Fail sampled writes across the run, its temporary index and its location file. No
+    /// charge, managed file or descriptor survives, and the pool still serves a later run.
+    #[test]
+    fn failed_index_and_location_writes_leave_nothing_behind() {
+        let pool = Arc::new(RunFdPool::new(2));
+        let spill = Arc::new(SpillManager::ephemeral_with_fd_pool(Arc::clone(&pool)));
+        let memory = Arc::new(MemoryManager::new(MIB, 0.75));
+        let blocks = resident_index_budget(Some(MIB)) / size_of::<PagedLoc>() + 40;
+        let (reader, writes) = count_run_writes(|| location_run(&spill, &memory, blocks).unwrap());
+        drop(reader);
+        // A block, its index entry and its location are separate writes once paged.
+        assert!(writes > 2 * blocks, "{writes} writes for {blocks} blocks");
+        for step in 0..24 {
+            let nth = step * (writes - 1) / 23;
+            let result = fail_run_write_after(nth, || location_run(&spill, &memory, blocks));
+            let error = result.map(|_| ()).unwrap_err().to_string();
+            assert!(
+                error.contains("injected run write failure"),
+                "{nth}: {error}"
+            );
+            assert_eq!(memory.used_bytes(), 0, "write {nth}");
+            assert_eq!(spill.active_file_count(), 0, "write {nth}");
+            assert_eq!(index_spool_files(&spill), 0, "write {nth}");
+            assert_eq!(pool.open_count(), 0, "write {nth}");
+        }
+        assert!(location_run(&spill, &memory, blocks).is_ok());
     }
 }

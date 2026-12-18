@@ -13,7 +13,6 @@ use arrow_array::{
     RecordBatch, StringViewArray, TimestampMicrosecondArray, UInt64Array,
 };
 use arrow_schema::SchemaRef;
-use arrow_select::concat::concat;
 use arrow_select::interleave::interleave;
 
 use crate::cdc::codec::EncodedKeys;
@@ -26,7 +25,7 @@ use crate::exec::spill::memory::{
     record_batch_memory_bytes,
 };
 use crate::exec::spill::run_file::{
-    DecodedRunBlock, RunFileReader, RunFileWriter, RunWriteOptions, SortKeyDir,
+    DecodedRunBlock, RUN_FIXED_BYTES, RunFileReader, RunFileWriter, RunWriteOptions, SortKeyDir,
     spill_gather_row_bytes, spill_schema_bytes, spill_write_row_headroom,
 };
 use crate::exec::spill::workspace::{SpillWorkspace, admission_scope};
@@ -816,10 +815,12 @@ impl MergeCursor {
         readers: &[Arc<RunFileReader>],
         target_batch_size: usize,
         reservation: MemoryReservation,
+        granted: Option<SpillWorkspace>,
     ) -> Result<Self> {
         let _scope = admission_scope("merge", "raw_open");
         let budget = MergePassBudget::for_readers(readers);
-        let mut workspace = SpillWorkspace::new(&reservation, "merge_raw_workspace");
+        let mut workspace =
+            granted.unwrap_or_else(|| SpillWorkspace::new(&reservation, "merge_raw_workspace"));
         let required = budget.required(&schema, false, false);
         if !workspace.ensure(required)? {
             return Err(merge_refusal(&reservation, required));
@@ -1077,7 +1078,7 @@ impl MergeCursor {
         }
     }
 
-    pub(crate) fn next_raw_batch_headroom(&self) -> usize {
+    pub(crate) fn next_raw_batch_headroom(&self) -> Result<usize> {
         let loaded_row = self
             .heap
             .peek()
@@ -1088,7 +1089,7 @@ impl MergeCursor {
                 next_block_idx,
                 ..
             } = &self.runs[run_idx].source
-            && let Some(row_bound) = reader.block_gather_row_bound_at(*next_block_idx)
+            && let Some(row_bound) = reader.block_gather_row_bound_at(*next_block_idx)?
         {
             // Either the replacement block or the smallest already loaded head can supply
             // the first output row after the refill.
@@ -1096,13 +1097,13 @@ impl MergeCursor {
             let gather = self
                 .raw_gather_metadata_bytes()
                 .saturating_add(pending_row.max(loaded_row.unwrap_or_default()));
-            return reader
-                .retained_block_headroom_at(*next_block_idx, gather)
-                .unwrap_or(0);
+            return Ok(reader
+                .retained_block_headroom_at(*next_block_idx, gather)?
+                .unwrap_or(0));
         }
-        loaded_row.map_or(0, |row| {
+        Ok(loaded_row.map_or(0, |row| {
             self.raw_gather_metadata_bytes().saturating_add(row)
-        })
+        }))
     }
 
     pub(crate) fn next_payload_batch(
@@ -2363,38 +2364,6 @@ fn view_selection_scratch(batch: &RecordBatch) -> usize {
         .saturating_mul(size_of::<u32>())
 }
 
-/// Rows below which a range copy saves nothing over `interleave`.
-const MIN_RANGE_WINNERS: usize = 64;
-/// Ranges a gather may copy. It also bounds the slices and buffer lists that `concat` holds.
-const MAX_WINNER_RANGES: usize = 8;
-
-/// Split `picks` into `(batch, start, len)` ranges when a few long ranges cover them, as when
-/// runs barely overlap or one run is left. The rows are then copied as blocks. The output is
-/// still owned, so a decoded block is never kept alive by a slice of it.
-fn contiguous_winners(picks: &[(usize, usize)]) -> Option<Vec<(usize, usize, usize)>> {
-    #[cfg(test)]
-    if crate::exec::profile::reference() {
-        return None;
-    }
-    if picks.len() < MIN_RANGE_WINNERS {
-        return None;
-    }
-    let mut ranges: Vec<(usize, usize, usize)> = Vec::with_capacity(MAX_WINNER_RANGES);
-    for &(batch, row) in picks {
-        if let Some((b, start, len)) = ranges.last_mut()
-            && *b == batch
-            && *start + *len == row
-        {
-            *len += 1;
-        } else if ranges.len() == MAX_WINNER_RANGES {
-            return None;
-        } else {
-            ranges.push((batch, row, 1));
-        }
-    }
-    Some(ranges)
-}
-
 /// Interleave rows `(batch_idx, row_idx)` from `batches` into a single compact `RecordBatch`.
 fn gather_interleaved(
     schema: &SchemaRef,
@@ -2406,27 +2375,6 @@ fn gather_interleaved(
     }
     let num_cols = schema.fields().len();
     let mut cols = Vec::with_capacity(num_cols);
-    if let Some(ranges) = contiguous_winners(picks) {
-        #[cfg(test)]
-        crate::exec::profile::event("merge_ranges", picks.len());
-        // `concat` of one array returns a slice of it, which would keep the decoded block alive
-        // after its charge is gone.
-        if let [(b, start, len)] = ranges[..] {
-            let rows = ExecBatch::new(batches[b].clone()).detach_rows_direct(start, len)?;
-            let cols = rows.batch.columns().to_vec();
-            return Ok(RecordBatch::try_new(Arc::clone(schema), cols)?);
-        }
-        for c in 0..num_cols {
-            let parts = ranges
-                .iter()
-                .map(|&(b, start, len)| batches[b].column(c).slice(start, len))
-                .collect::<Vec<_>>();
-            let parts = parts.iter().map(|a| a.as_ref()).collect::<Vec<_>>();
-            cols.push(concat(&parts)?);
-        }
-        let rb = RecordBatch::try_new(Arc::clone(schema), cols)?;
-        return compact_owned_byte_view_record_batch(rb);
-    }
     let mut col_refs: Vec<&dyn Array> = Vec::with_capacity(batches.len());
     for c in 0..num_cols {
         col_refs.clear();
@@ -2505,6 +2453,7 @@ impl MergePassBudget {
             spill_write_row_headroom(schema.fields().len(), self.row.saturating_add(self.key))
                 .saturating_add(self.key.saturating_mul(3))
                 .saturating_add(spill_schema_bytes(schema))
+                .saturating_add(RUN_FIXED_BYTES)
                 .saturating_add(2048)
         } else {
             0
@@ -2514,6 +2463,12 @@ impl MergePassBudget {
             .saturating_add(self.runs.saturating_mul(size_of::<MergeRunSource>()))
             .saturating_add(self.io.max(gather.saturating_add(writer)))
     }
+}
+
+/// Bytes a raw disk merge over `readers` needs to produce its first row: one decoded head per
+/// run, the cursor's own bookkeeping and the larger of one block read and one output row.
+pub(crate) fn raw_merge_read_bytes(readers: &[Arc<RunFileReader>], schema: &SchemaRef) -> usize {
+    MergePassBudget::for_readers(readers).required(schema, false, false)
 }
 
 /// Points in [`reduce_sorted_runs`] where a test can change memory pressure and
@@ -2698,13 +2653,15 @@ pub fn reduce_sorted_runs(
                 // contain canceling weights for the same key.
                 cursor.split_zset_overflow = matches!(mode, MergeMode::ZSetConsolidate);
                 let weighted = budget.weighted || mode != MergeMode::RawSort;
+                let mut metadata = template.sibling("merge_run_index");
+                metadata.try_grow(RUN_FIXED_BYTES)?;
                 let mut writer = RunFileWriter::create_budgeted_spill(
                     spill,
                     query_id,
                     Arc::clone(schema),
                     RunWriteOptions::sorted(sort_dirs.to_vec(), weighted),
                     stats,
-                    template.sibling("merge_run_index"),
+                    metadata,
                 )?;
                 loop {
                     cursor.load_pending_run(cancelled)?;
@@ -2738,59 +2695,6 @@ mod tests {
 
     use super::*;
     use crate::index::key::encode_sort_key_column;
-
-    /// Block copies of contiguous winners equal the row-by-row gather, at both range limits, and
-    /// keep no decoded block alive.
-    #[test]
-    fn contiguous_winners_match_interleaved_rows() {
-        let batch = |base: i64| {
-            let text =
-                |i: i64| (i % 4 != 0).then(|| format!("{i}-{}", "t".repeat(i as usize % 40)));
-            let keys = Int64Array::from_iter((0..200).map(|i| (i % 3 != 0).then_some(base + i)));
-            let texts = StringViewArray::from_iter((0..200).map(|i| text(base + i)));
-            RecordBatch::try_from_iter_with_nullable([
-                ("k", Arc::new(keys) as Arc<dyn Array>, true),
-                ("s", Arc::new(texts) as Arc<dyn Array>, true),
-            ])
-            .unwrap()
-        };
-        let batches = [batch(0), batch(1_000)];
-        let schema = batches[0].schema();
-        let picks = |ranges: &[(usize, usize, usize)]| -> Vec<(usize, usize)> {
-            let rows = |&(b, start, len): &(usize, usize, usize)| {
-                (start..start + len).map(move |row| (b, row))
-            };
-            ranges.iter().flat_map(rows).collect()
-        };
-        let spread = |n: usize| (0..n).map(|i| (i % 2, i * 11 + 1, 9)).collect::<Vec<_>>();
-        for (ranges, blocks) in [
-            (vec![(0, 0, 200)], true),
-            (vec![(1, 17, 64)], true),
-            (vec![(0, 3, 63)], false),
-            (vec![(0, 190, 10), (1, 0, 150), (0, 0, 5)], true),
-            (spread(8), true),
-            (spread(9), false),
-        ] {
-            let picks = picks(&ranges);
-            let found = contiguous_winners(&picks);
-            assert_eq!(found, blocks.then(|| ranges.clone()), "{ranges:?}");
-            let got = gather_interleaved(&schema, &batches, &picks).unwrap();
-            let (want, _) = crate::exec::profile::measure(true, || {
-                gather_interleaved(&schema, &batches, &picks).unwrap()
-            });
-            assert_eq!(got, want, "{ranges:?}");
-            let values = |b: &RecordBatch| b.column(0).to_data().buffers()[0].as_ptr();
-            assert!(batches.iter().all(|b| {
-                let block = values(b) as usize;
-                !(block..block + 1_600).contains(&(values(&got) as usize))
-            }));
-            let texts = got.column(1).as_any().downcast_ref::<StringViewArray>();
-            assert!(
-                texts.unwrap().data_buffers().len() <= 1,
-                "payload is compacted"
-            );
-        }
-    }
 
     fn make_sorted_batch(
         schema: &SchemaRef,
@@ -2995,7 +2899,7 @@ mod tests {
                 let mut actual = Vec::new();
                 loop {
                     competing.release_all();
-                    let headroom = cursor.next_raw_batch_headroom();
+                    let headroom = cursor.next_raw_batch_headroom().unwrap();
                     competing
                         .try_grow(memory.available_bytes().saturating_sub(headroom))
                         .unwrap();
@@ -3223,7 +3127,7 @@ mod tests {
         .unwrap();
         let mut competing = memory.reserve("test_competing", None);
         competing
-            .try_grow(memory.available_bytes() - cursor.next_raw_batch_headroom())
+            .try_grow(memory.available_bytes() - cursor.next_raw_batch_headroom().unwrap())
             .unwrap();
         for expected in [1, 2, 3] {
             let batch = cursor.next_payload_batch(&cancelled).unwrap().unwrap();
@@ -3303,7 +3207,7 @@ mod tests {
 
             let mut competing = memory.reserve("test_competing", None);
             competing
-                .try_grow(memory.available_bytes() - cursor.next_raw_batch_headroom())
+                .try_grow(memory.available_bytes() - cursor.next_raw_batch_headroom().unwrap())
                 .unwrap();
             let second = cursor.next_payload_batch(&cancelled).unwrap().unwrap();
             let values = second
@@ -4031,6 +3935,7 @@ mod tests {
                 &readers,
                 64,
                 memory.reserve("spool_sorted_merge", None),
+                None,
             );
             if funded {
                 let mut cursor = cursor.unwrap();

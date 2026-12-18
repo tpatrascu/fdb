@@ -545,6 +545,28 @@ impl ViewCdcSubscription {
         self.position
     }
 
+    /// A Sync publisher enqueues before advancing the database publication
+    /// frontier. The caller samples that frontier before looking at any queue.
+    pub(crate) fn seed_head(&self, through: u64) -> Result<Option<(u64, SpineSnapshot)>> {
+        let hub = self.hub.inner.lock().unwrap();
+        let sub = hub
+            .subscribers
+            .get(&self.sub_id)
+            .ok_or_else(|| Error::SqlPlan("stale upstream materialized view".into()))?;
+        if sub.expired {
+            return Err(Error::CdcSlotExpired {
+                slot: format!("view:{}", self.view_name),
+                requested_ts: sub.expired_requested_ts,
+                min_available_ts: sub.expired_min_avail_ts,
+            });
+        }
+        Ok(sub
+            .queue
+            .front()
+            .filter(|item| item.commit_ts <= through)
+            .map(|item| (item.commit_ts, item.delta.clone())))
+    }
+
     /// Pop the next queued event, or report expiration or the worker's terminal error once the
     /// queue is drained. `None` means nothing is available yet.
     fn poll_locked(&mut self, inner: &mut ViewCdcHubInner) -> Option<Result<Option<CdcBatch>>> {
@@ -703,6 +725,15 @@ struct ViewReservationState {
     /// it and optimistic writers fall back, so no step prepared against the pre-flush runs can
     /// install over the flushed ones (F-025).
     flush_in_progress: bool,
+    /// Exclusive admissions share a FIFO. Publication never waits for a ticket.
+    next_ticket: u64,
+    serving: u64,
+    /// Optimistic reservations admitted, and how many were ever admitted between one
+    /// exclusive ticket being taken and served.
+    #[cfg(test)]
+    optimistic_admitted: u64,
+    #[cfg(test)]
+    max_overtaken: u64,
     in_flight: usize,
     pending_l0_slots: usize,
     pending_mem_bytes: usize,
@@ -756,6 +787,8 @@ pub struct MaterializedView {
     /// worker's stop flag. Set by DROP and database shutdown; every operator, spine scan,
     /// compaction and window replay of this view then returns [`Error::Cancelled`].
     cancel: Arc<AtomicBool>,
+    /// Irreversible intent for this registration alone, set under the registry lock.
+    dropping: AtomicBool,
 
     // Lock order: `reservations` -> `circuit` -> `output_snapshot` -> `progress` -> `cdc_hub`.
     /// Serializes Tier-2 exact commits of this view across their WAL sync. Commits take the
@@ -840,6 +873,7 @@ impl MaterializedView {
             memory,
             target_batch_size,
             cancel,
+            dropping: AtomicBool::new(false),
             fallback_lock: Mutex::new(()),
             reservations: Mutex::new(ViewReservationState::default()),
             reservations_cv: Condvar::new(),
@@ -1112,16 +1146,54 @@ impl MaterializedView {
         result
     }
 
-    /// Admit a flush: wait for every in-flight step to publish or abort, then exclude new ones.
-    fn begin_flush(&self) -> FlushInProgress<'_> {
+    /// Queue behind earlier flushes and exact writers before waiting for
+    /// optimistic work. No fallible work occurs until the marker owns the slot.
+    fn admit_exclusive(&self) -> MutexGuard<'_, ViewReservationState> {
         let mut res = self.reservations.lock().unwrap();
-        while res.in_flight > 0 || res.exact_in_progress || res.flush_in_progress {
+        let ticket = res.next_ticket;
+        res.next_ticket = ticket.wrapping_add(1);
+        #[cfg(test)]
+        let admitted = res.optimistic_admitted;
+        #[cfg(test)]
+        self.reservations_cv.notify_all();
+        while ticket != res.serving
+            || res.in_flight > 0
+            || res.exact_in_progress
+            || res.flush_in_progress
+        {
             res = self.reservations_cv.wait(res).unwrap();
         }
-        res.flush_in_progress = true;
+        res.serving = ticket.wrapping_add(1);
+        #[cfg(test)]
+        {
+            res.max_overtaken = res.max_overtaken.max(res.optimistic_admitted - admitted);
+        }
+        res
+    }
+
+    /// `(optimistic reservations, exclusive tickets, most reservations that overtook a ticket)`.
+    #[cfg(test)]
+    pub(crate) fn admission_counts(&self) -> (u64, u64, u64) {
+        let res = self.reservations.lock().unwrap();
+        (res.optimistic_admitted, res.serving, res.max_overtaken)
+    }
+
+    fn begin_flush(&self) -> FlushInProgress<'_> {
+        self.admit_exclusive().flush_in_progress = true;
         FlushInProgress { view: self }
     }
 
+    #[cfg(test)]
+    pub(crate) fn wait_for_exclusive_queue(&self, n: u64) {
+        let res = self.reservations.lock().unwrap();
+        let (res, _) = self
+            .reservations_cv
+            .wait_timeout_while(res, Duration::from_secs(10), |r| {
+                r.next_ticket.wrapping_sub(r.serving) < n
+            })
+            .unwrap();
+        assert!(res.next_ticket.wrapping_sub(res.serving) >= n);
+    }
 
     /// Wait until this view has applied `target_commit_ts`, returning `Ok(true)` if reached,
     /// `Ok(false)` if timed out or dropped, or `Err` if the async worker recorded a runtime error.
@@ -1430,7 +1502,7 @@ impl MaterializedView {
 
         // Check admission under `reservations` -> `circuit`.
         let mut res = self.reservations.lock().unwrap();
-        if res.exact_in_progress || res.flush_in_progress {
+        if res.next_ticket != res.serving || res.exact_in_progress || res.flush_in_progress {
             // An exact step for this view is between preparation and publication, or a flush
             // is rewriting its spines; fall back so this writer serializes behind it on the
             // view's fallback lock.
@@ -1481,6 +1553,10 @@ impl MaterializedView {
         );
 
         res.in_flight += 1;
+        #[cfg(test)]
+        {
+            res.optimistic_admitted += 1;
+        }
         res.pending_l0_slots += 1;
         res.pending_mem_bytes = res.pending_mem_bytes.saturating_add(run_mem_bytes);
         res.pending_abs_weight = res.pending_abs_weight.saturating_add(run_max_abs);
@@ -1509,12 +1585,7 @@ impl MaterializedView {
         // RELEASE the mutex: it must not be held across the WAL sync (F-023). The marker keeps
         // new optimistic reservations out until Stage-3 install or abort, so `circuit` cannot
         // change underneath the prepared step.
-        let mut res = self.reservations.lock().unwrap();
-        while res.in_flight > 0 || res.exact_in_progress || res.flush_in_progress {
-            res = self.reservations_cv.wait(res).unwrap();
-        }
-        res.exact_in_progress = true;
-        drop(res);
+        self.admit_exclusive().exact_in_progress = true;
         // Cleared on every exit from here: preparation error, WAL abort or after publication.
         let marker = ExactInProgress { view: self };
         let step = {
@@ -1698,10 +1769,94 @@ const ASYNC_COALESCE_MAX_ROWS: usize = 16_384;
 
 /// Spawn a background worker thread `fdb-view-<name>` tailing `reader` and incrementally
 /// maintaining `view` asynchronously.
+/// How long a commit refused memory waits for async workers to finish their current steps.
+const ASYNC_PAUSE_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// Lets a commit that was refused memory borrow what async workers hold. A worker can replay
+/// its frames later, while a refused commit fails its transaction.
+///
+/// Workers never take a lock that a preparing commit holds, so a commit may wait for them. The
+/// wait is bounded anyway, because one step over a large burst can be long.
+#[derive(Default)]
+pub(crate) struct AsyncStepGate {
+    state: Mutex<AsyncGateState>,
+    cv: Condvar,
+}
+
+#[derive(Default)]
+struct AsyncGateState {
+    /// Workers that may hold frames or step workspace.
+    running: usize,
+    /// Commits keeping workers out.
+    pauses: usize,
+}
+
+/// Held by a worker from reading a frame until it holds no frame or step workspace.
+struct AsyncStep<'a>(&'a AsyncStepGate);
+
+/// Held by a commit while it retries. Workers stay idle until it drops.
+pub(crate) struct AsyncPause<'a>(&'a AsyncStepGate);
+
+impl AsyncStepGate {
+    fn lock(&self) -> MutexGuard<'_, AsyncGateState> {
+        self.state.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    pub(crate) fn is_paused(&self) -> bool {
+        self.lock().pauses > 0
+    }
+
+    /// Wait until no commit keeps workers out. `None` when `stop` was set first.
+    fn enter(&self, stop: &AtomicBool) -> Option<AsyncStep<'_>> {
+        let mut state = self.lock();
+        while state.pauses > 0 {
+            if stop.load(Ordering::Acquire) {
+                return None;
+            }
+            // `stop` does not signal `cv`.
+            state = self
+                .cv
+                .wait_timeout(state, Duration::from_millis(20))
+                .unwrap_or_else(|p| p.into_inner())
+                .0;
+        }
+        state.running += 1;
+        Some(AsyncStep(self))
+    }
+
+    /// Keep workers out, then wait for running steps to end or for `timeout`.
+    fn pause(&self, timeout: Duration) -> AsyncPause<'_> {
+        let mut state = self.lock();
+        state.pauses += 1;
+        let pause = AsyncPause(self);
+        drop(
+            self.cv
+                .wait_timeout_while(state, timeout, |s| s.running > 0)
+                .unwrap_or_else(|p| p.into_inner()),
+        );
+        pause
+    }
+}
+
+impl Drop for AsyncStep<'_> {
+    fn drop(&mut self) {
+        self.0.lock().running -= 1;
+        self.0.cv.notify_all();
+    }
+}
+
+impl Drop for AsyncPause<'_> {
+    fn drop(&mut self) {
+        self.0.lock().pauses -= 1;
+        self.0.cv.notify_all();
+    }
+}
+
 pub(crate) fn spawn_async_view_worker(
     view: Arc<MaterializedView>,
     cdc: Arc<CdcLog>,
     reader: CdcReader,
+    gate: Arc<AsyncStepGate>,
 ) -> Result<()> {
     // The worker's stop flag is the view's cancellation token, so stopping the worker also
     // cancels any step it is preparing.
@@ -1712,7 +1867,7 @@ pub(crate) fn spawn_async_view_worker(
     let handle = std::thread::Builder::new()
         .name(thread_name)
         .spawn(move || {
-            async_view_worker_loop(view_worker, cdc, reader, stop_worker);
+            async_view_worker_loop(view_worker, cdc, reader, stop_worker, &gate);
         })?;
     view.attach_async_worker(stop, handle);
     Ok(())
@@ -1723,7 +1878,10 @@ fn async_view_worker_loop(
     cdc: Arc<CdcLog>,
     mut reader: CdcReader,
     stop: Arc<AtomicBool>,
+    gate: &AsyncStepGate,
 ) {
+    // Declared before everything that holds frames, so it is released after them on every exit.
+    let mut step: Option<AsyncStep<'_>> = None;
     // Pending admitted frames retain their exact `MemoryReservation`s alongside commit boundaries.
     // On pressure, unapplied frames are dropped and `reader` rewinds to the first unapplied
     // `commit_ts` (protected from Phase-1 GC by `cdc.view_watermarks[view_id]`).
@@ -1748,6 +1906,21 @@ fn async_view_worker_loop(
     };
 
     while !stop.load(Ordering::Acquire) {
+        // A commit short of memory waits for this worker: give back unapplied frames first.
+        if gate.is_paused() {
+            if let Some(next) = pending_frames.front() {
+                reader.rewind_to(next.batch.commit_ts);
+                pending_frames.clear();
+            }
+            step = None;
+        }
+        if step.is_none() {
+            step = gate.enter(&stop);
+            if step.is_none() {
+                break;
+            }
+        }
+
         // 1. Obtain the first admitted frame (from `pending_frames` or bounded CDC read).
         let first = if let Some(admitted) = pending_frames.pop_front() {
             admitted
@@ -1789,6 +1962,7 @@ fn async_view_worker_loop(
                     if cdc.is_closed() || stop.load(Ordering::Acquire) {
                         break;
                     }
+                    step = None;
                     let target = caught_up_ts.max(view.applied_commit_ts()).saturating_add(1);
                     let _ = cdc.wait_for_observed_commit_ts_or_stop(
                         target,
@@ -1828,6 +2002,7 @@ fn async_view_worker_loop(
                         view.record_async_error(&Error::MemoryLimitExceeded { requested, limit });
                         break;
                     }
+                    step = None;
                     let wait_from = observed_used.min(view.memory.used_bytes()).max(1);
                     view.memory
                         .wait_for_view_memory(wait_from, Duration::from_millis(20), &stop);
@@ -1858,9 +2033,7 @@ fn async_view_worker_loop(
         };
         let can_coalesce = coalesce_guard.is_some();
 
-        let burst_byte_cap = (view.memory.limit_bytes() / 8)
-            .clamp(32 * 1024, 4 * 1024 * 1024)
-            .min((view.memory.limit_bytes() / 4).max(1));
+        let burst_byte_cap = cdc_burst_byte_cap(&view.memory);
 
         let mut burst: Vec<AdmittedCdcBatch> = Vec::new();
         let mut schema_versions: HashMap<TableId, u32> = HashMap::new();
@@ -2035,6 +2208,7 @@ fn async_view_worker_loop(
                         view.record_async_error(&Error::MemoryLimitExceeded { requested, limit });
                         break;
                     }
+                    step = None;
                     view.memory.wait_for_view_memory(
                         view.memory.used_bytes().max(1),
                         Duration::from_millis(20),
@@ -2102,6 +2276,7 @@ fn async_view_worker_loop(
                     continue;
                 }
                 retried_single_after_flush = false;
+                step = None;
                 view.memory.wait_for_view_memory(
                     observed_used.min(view.memory.used_bytes()).max(1),
                     Duration::from_millis(20),
@@ -2125,7 +2300,13 @@ fn cdc_batch_has_zset_deltas(batch: &CdcBatch) -> bool {
     })
 }
 
-fn count_cdc_batch_rows(batch: &CdcBatch) -> usize {
+pub(crate) fn cdc_burst_byte_cap(memory: &MemoryManager) -> usize {
+    (memory.limit_bytes() / 8)
+        .clamp(32 * 1024, 4 * 1024 * 1024)
+        .min((memory.limit_bytes() / 4).max(1))
+}
+
+pub(crate) fn count_cdc_batch_rows(batch: &CdcBatch) -> usize {
     batch
         .entries
         .iter()
@@ -2205,7 +2386,7 @@ fn estimate_burst_concat_bytes_inner(
     peak
 }
 
-fn estimate_burst_concat_bytes(burst: &[AdmittedCdcBatch]) -> usize {
+pub(crate) fn estimate_burst_concat_bytes(burst: &[AdmittedCdcBatch]) -> usize {
     estimate_burst_concat_bytes_inner(burst, None)
 }
 
@@ -2216,44 +2397,7 @@ fn estimate_burst_concat_bytes_with(burst: &[AdmittedCdcBatch], extra: &Admitted
 /// Move all `ZSetDelta` entries out of `burst` (zero cloning) and assemble per-table `ExecBatch`es
 /// covered by one unified `MemoryReservation`, using the pre-admitted `concat_res` whenever a
 /// table spans multiple frames.
-/// Concatenate each table's deltas into one weighted batch, in order. Used by view seeding to
-/// coalesce replayed CDC frames into one circuit step.
-pub(crate) fn concat_table_deltas(
-    per_table: HashMap<TableId, Vec<ExecBatch>>,
-) -> Result<HashMap<TableId, ExecBatch>> {
-    let mut out = HashMap::with_capacity(per_table.len());
-    for (tid, mut batches) in per_table {
-        if batches.len() <= 1 {
-            if let Some(b) = batches.pop() {
-                out.insert(tid, b);
-            }
-            continue;
-        }
-        let schema = batches[0].schema();
-        let total_rows: usize = batches.iter().map(ExecBatch::num_rows).sum();
-        let mut rbs = Vec::with_capacity(batches.len());
-        let mut weights = Vec::with_capacity(total_rows);
-        for b in batches {
-            let n = b.num_rows();
-            if let Some(ws) = b.weights_slice() {
-                weights.extend_from_slice(ws);
-            } else {
-                weights.resize(weights.len() + n, 1);
-            }
-            rbs.push(b.batch);
-        }
-        let rb = if schema.fields().is_empty() {
-            zero_col_record_batch(schema, weights.len())?
-        } else {
-            let c = arrow_select::concat::concat_batches(&schema, &rbs)?;
-            compact_owned_byte_view_record_batch(c)?
-        };
-        out.insert(tid, ExecBatch::with_weights(rb, Int64Array::from(weights))?);
-    }
-    Ok(out)
-}
-
-fn build_burst_table_deltas(
+pub(crate) fn build_burst_table_deltas(
     burst: Vec<AdmittedCdcBatch>,
     concat_res: Option<MemoryReservation>,
     memory: &Arc<MemoryManager>,
@@ -2438,6 +2582,7 @@ impl ViewRegistryInner {
 #[derive(Default)]
 pub struct ViewRegistry {
     inner: RwLock<ViewRegistryInner>,
+    async_gate: Arc<AsyncStepGate>,
     #[cfg(test)]
     test_after_fallback_locks_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
@@ -2447,14 +2592,29 @@ impl ViewRegistry {
         Self::default()
     }
 
+    pub(crate) fn async_gate(&self) -> &Arc<AsyncStepGate> {
+        &self.async_gate
+    }
+
+    fn has_async_views(&self) -> bool {
+        let guard = self.inner.read().unwrap();
+        guard
+            .views_by_id
+            .values()
+            .any(|v| v.refresh_mode() == ViewRefreshMode::Async)
+    }
+
     /// Register `view`. Rejects a duplicate name or a duplicate [`ViewId`] before mutating
     /// either map, so a failed registration leaves the registry unchanged (F-034). Also rejects
     /// a view over an upstream view that [`Self::begin_drop`] has committed to dropping.
     pub fn register(&self, view: Arc<MaterializedView>) -> Result<()> {
         let mut guard = self.inner.write().unwrap();
+        if view.dropping.load(Ordering::Acquire) {
+            return Err(Error::Cancelled);
+        }
         for upstream in view.source_view_ids() {
             if let Some(u) = guard.views_by_id.get(upstream)
-                && u.is_cancelled()
+                && u.dropping.load(Ordering::Acquire)
             {
                 return Err(Error::SqlPlan(format!(
                     "stale upstream materialized view: '{}' is being dropped",
@@ -2499,6 +2659,7 @@ impl ViewRegistry {
             return Ok(None);
         };
         guard.check_no_dependents(name, target.view_id())?;
+        target.dropping.store(true, Ordering::Release);
         target.cancel();
         Ok(Some(Arc::clone(target)))
     }
@@ -2518,10 +2679,28 @@ impl ViewRegistry {
     /// Returns `Ok(None)` if not found, `Err(Error::SqlExec)` if dependent views exist, or
     /// `Ok(Some(view))` so the caller can stop any async worker & clean up CDC outside locks.
     pub fn drop_view(&self, name: &str) -> Result<Option<Arc<MaterializedView>>> {
+        self.remove_registration(name, None)
+    }
+
+    pub(crate) fn finish_drop(
+        &self,
+        expected: &Arc<MaterializedView>,
+    ) -> Result<Option<Arc<MaterializedView>>> {
+        self.remove_registration(expected.name(), Some(expected))
+    }
+
+    fn remove_registration(
+        &self,
+        name: &str,
+        expected: Option<&Arc<MaterializedView>>,
+    ) -> Result<Option<Arc<MaterializedView>>> {
         let mut guard = self.inner.write().unwrap();
         let Some(target) = guard.views.get(name) else {
             return Ok(None);
         };
+        if expected.is_some_and(|view| !Arc::ptr_eq(view, target)) {
+            return Ok(None);
+        }
         let target_id = target.view_id();
         guard.check_no_dependents(name, target_id)?;
         let removed = guard.views.remove(name).unwrap();
@@ -2607,7 +2786,9 @@ impl ViewRegistry {
             let mut list = Vec::new();
             for &vid in &guard.topo_order {
                 let view = &guard.views_by_id[&vid];
-                if view.refresh_mode() != ViewRefreshMode::Sync {
+                if view.refresh_mode() != ViewRefreshMode::Sync
+                    || view.dropping.load(Ordering::Acquire)
+                {
                     continue;
                 }
                 let direct_hit = view
@@ -2616,6 +2797,12 @@ impl ViewRegistry {
                     .any(|tid| deltas.contains_key(tid));
                 if !direct_hit {
                     continue;
+                }
+                if view.is_cancelled() {
+                    if view.dropping.load(Ordering::Acquire) {
+                        continue;
+                    }
+                    return Err(Error::Cancelled);
                 }
                 if view.commit_mode() != CircuitCommitMode::OptimisticLinear
                     || guard.has_sync_dependents(vid)
@@ -2688,6 +2875,7 @@ impl ViewRegistry {
         let mut propagated_view_deltas: HashMap<ViewId, SpineSnapshot> = HashMap::new();
         let mut touched_view_ids: HashSet<ViewId> = HashSet::new();
         let mut prepared: Vec<PreparedExactViewDelta<'_>> = Vec::new();
+        let mut pause = None;
 
         for view in &ordered_sync_views {
             let hit_table = view
@@ -2701,11 +2889,27 @@ impl ViewRegistry {
             if !hit_table && !hit_view {
                 continue;
             }
-            let prep = match view.prepare_exact(deltas, &propagated_view_deltas) {
+            if view.is_cancelled() {
+                if view.dropping.load(Ordering::Acquire) {
+                    continue;
+                }
+                return Err(Error::Cancelled);
+            }
+            let mut attempt = view.prepare_exact(deltas, &propagated_view_deltas);
+            if matches!(attempt, Err(Error::MemoryLimitExceeded { .. }))
+                && pause.is_none()
+                && self.has_async_views()
+            {
+                // Preparation is private and published nothing, so it can run again. Workers
+                // stay out until every view of this commit is prepared.
+                pause = Some(self.async_gate.pause(ASYNC_PAUSE_TIMEOUT));
+                attempt = view.prepare_exact(deltas, &propagated_view_deltas);
+            }
+            let prep = match attempt {
                 Ok(prep) => prep,
                 // `begin_drop` cancelled the view mid-step. The drop can no longer fail and no
                 // view depends on it, so this commit simply skips it.
-                Err(Error::Cancelled) if view.is_cancelled() => continue,
+                Err(Error::Cancelled) if view.dropping.load(Ordering::Acquire) => continue,
                 Err(err) => return Err(err),
             };
             if !prep.out_delta().is_physically_empty() {
@@ -2714,6 +2918,7 @@ impl ViewRegistry {
             }
             prepared.push(prep);
         }
+        drop(pause);
 
         let compactions: u64 = prepared
             .iter()
@@ -2745,8 +2950,7 @@ impl ViewRegistry {
             let Some(v) = guard.views_by_id.get(vid) else {
                 continue;
             };
-            // A cancelled view is being dropped (see `ViewRegistry::begin_drop`).
-            if v.refresh_mode() != ViewRefreshMode::Sync || v.is_cancelled() {
+            if v.refresh_mode() != ViewRefreshMode::Sync || v.dropping.load(Ordering::Acquire) {
                 continue;
             }
             let hit = v.source_table_ids().iter().any(|t| deltas.contains_key(t))

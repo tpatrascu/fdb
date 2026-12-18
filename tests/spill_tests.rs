@@ -74,11 +74,27 @@ fn open_db_with_batch_size(
     worker_threads: usize,
     target_batch_size: usize,
 ) -> Arc<Database> {
+    open_db_with_ratio(
+        dir,
+        memory_limit_bytes,
+        worker_threads,
+        target_batch_size,
+        0.75,
+    )
+}
+
+fn open_db_with_ratio(
+    dir: &Path,
+    memory_limit_bytes: usize,
+    worker_threads: usize,
+    target_batch_size: usize,
+    spill_trigger_ratio: f64,
+) -> Arc<Database> {
     let cfg = DbConfig {
         sync_on_commit: false,
         exec: ExecutionConfig {
             memory_limit_bytes,
-            spill_trigger_ratio: 0.75,
+            spill_trigger_ratio,
             worker_threads,
             target_batch_size,
             ..ExecutionConfig::default()
@@ -319,11 +335,24 @@ fn grace_hash_join_all_kinds_chained_streaming_and_nlj_match_in_memory_at_256_ki
 }
 
 fn grace_join_fixture_matches_in_memory(limit_bytes: usize) {
+    join_fixture(limit_bytes, 2, 0.75, false);
+}
+
+#[test]
+fn correlated_in_isolated_across_worker_counts_and_trigger_ratios() {
+    for threads in [1, 2, 4] {
+        for ratio in [0.75, 1.0] {
+            join_fixture(128 * 1024, threads, ratio, true);
+        }
+    }
+}
+
+fn join_fixture(limit_bytes: usize, threads: usize, ratio: f64, isolated: bool) {
     let dir_ram = TestDir::new("join_ram");
     let dir_spill = TestDir::new("join_spill");
 
     let db_ram = open_db(dir_ram.path(), RAM_LIMIT, 2);
-    let db_spill = open_db(dir_spill.path(), limit_bytes, 2);
+    let db_spill = open_db_with_ratio(dir_spill.path(), limit_bytes, threads, 512, ratio);
 
     let cols_a = vec![
         ColumnDef::new("id", DataType::Int64, false),
@@ -391,8 +420,22 @@ fn grace_join_fixture_matches_in_memory(limit_bytes: usize) {
     let mut s_ram = SqlSession::new(Arc::clone(&db_ram));
     let mut s_spill = SqlSession::new(Arc::clone(&db_spill));
 
+    let correlated_in = "SELECT a.id FROM a WHERE a.k IN (SELECT b.k FROM b WHERE b.tag <= 3 AND (b.pad > '' OR a.id < 0))";
     let narrow_in =
         "SELECT a.id FROM a WHERE a.k IN (SELECT b.k FROM b WHERE b.tag <= 3 AND b.pad > '')";
+    if isolated {
+        let expected = query_rows(&mut s_ram, correlated_in);
+        let actual = query_rows(&mut s_spill, correlated_in);
+        assert_rows_exact_unordered(&actual, &expected, correlated_in);
+        let stats = s_spill.last_exec_stats();
+        assert_eq!(
+            stats.grace_hash_builds, 2,
+            "{threads} workers, ratio {ratio}, {stats:?}"
+        );
+        assert_clean_resources(&db_spill);
+        assert_clean_resources(&db_ram);
+        return;
+    }
     let queries = [
         // INNER + cross-table residual so build side is never pruned before HashJoinBuildSink
         "SELECT a.id, b.id, b.tag, b.pad FROM a INNER JOIN b ON a.k = b.k AND b.tag < 3 AND (a.id + b.id) >= 0",
@@ -405,6 +448,7 @@ fn grace_join_fixture_matches_in_memory(limit_bytes: usize) {
         // WHERE IN is lowered to a semi join. Its build keeps only the key, so the integer key
         // fits in a typed RAM table and the wide one needs Grace.
         narrow_in,
+        correlated_in,
         "SELECT b.id FROM b WHERE b.pad IN (SELECT x.pad FROM b x WHERE x.tag <= 3)",
         // SINGLE (scalar subquery against unique `c`)
         "SELECT a.id, (SELECT c.label FROM c WHERE c.k = a.k) AS lbl FROM a WHERE a.id < 400",
@@ -417,6 +461,12 @@ fn grace_join_fixture_matches_in_memory(limit_bytes: usize) {
         let actual = query_rows(&mut s_spill, q);
         assert_rows_exact_unordered(&actual, &expected, q);
         let st = s_spill.last_exec_stats();
+        if q == narrow_in {
+            assert_eq!(st.ram_hash_builds, 1, "{st:?}");
+        }
+        if q == correlated_in {
+            assert_eq!(st.grace_hash_builds, 2, "{st:?}");
+        }
         if limit_bytes == 128 * 1024 && q != narrow_in {
             assert!(
                 st.bytes_spilled > 0 && st.spill_files_created > 0,

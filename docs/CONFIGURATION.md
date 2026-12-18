@@ -136,7 +136,7 @@ Defined in [`exec/mod.rs`](../src/exec/mod.rs) and re-exported as `fdb::Executio
   - `spill_trigger_bytes = ((memory_limit_bytes as f64) * ratio).floor().clamp(1.0, memory_limit_bytes as f64) as usize`.
   - Global reservation pressure starts when tracked bytes exceed `spill_trigger_bytes`. Operators can also spill when the remaining capacity under `memory_limit_bytes` cannot accommodate their working set. If a reservation cannot fit even after spilling, execution fails with `Error::MemoryLimitExceeded { requested, limit }`.
   - Several spill structures are sized from `memory_limit_bytes`. None of them is a separate knob:
-    - Each run writer keeps its sparse block index resident up to `memory_limit_bytes / 64` (clamped to 16 KiB–1 MiB) and pages it to a temporary `x_<seq>.idx` file beyond that. Its in-memory seek anchors are capped at `memory_limit_bytes / 256` (clamped to 2–16 KiB).
+    - Each run writer keeps its sparse block index resident up to `memory_limit_bytes / 64` (clamped to 4 KiB–1 MiB) and pages it to a temporary `x_<seq>.idx` file beyond that. The same size threshold pages the location directory, which then caches 32 records. Its in-memory seek anchors are capped at `memory_limit_bytes / 256` (clamped to 2–16 KiB).
     - Sequential spills (spools, window partitions, stage queue overflow, nested-loop join builds) write blocks of `memory_limit_bytes / 32` (clamped to 1–64 KiB, or one row when a row is wider). They protect that much write scratch, plus per-column and fixed charges, before retaining data.
     - Sort and top-k protect `3 × widest row + 8 × widest sort key` of flush scratch per sink, plus schema and per-column overhead.
     - DISTINCT workers protect a progress credit of `memory_limit_bytes / 64` (2–16 KiB). Aggregate DISTINCT raises it to `4 × widest row + 1 KiB`. SELECT DISTINCT and EXCEPT use `7 × widest row` plus gather metadata and 2 KiB.
@@ -149,7 +149,7 @@ Defined in [`exec/mod.rs`](../src/exec/mod.rs) and re-exported as `fdb::Executio
 - **`spill_dir`**:
   - When `None`, temporary spill runs (`q_<query_id>_<seq>.run`) live directly under `<db_dir>/tmp_spill`.
   - When `Some(root)`, `SpillManager::open_for_database` canonicalizes `db_dir` and creates a database-private child directory `<root>/fdb-spill-<fnv1a_64_hex>` with `0o700` permissions on Unix and an advisory lock file `.fdb-spill.lock`. This lets multiple databases safely share a fast scratch mount (such as a local NVMe SSD or `/var/tmp`) without colliding.
-  - The directory is created lazily on the first actual spill (if it already exists at open, `open_for_database` locks it immediately and sweeps any orphaned `q_<query_id>_<seq>.run` and `x_<seq>.idx` files left by a prior crash).
+  - The directory is created lazily on the first actual spill (if it already exists at open, `open_for_database` locks it immediately and sweeps any orphaned `q_<query_id>_<seq>.run`, `x_<seq>.idx` and `l_<pid>_<seq>.loc` files left by a prior crash).
   - Spill files are never `fsync`ed and unlink automatically when their `Arc<SpillFile>` drops.
 - **`worker_threads`**:
   - Upper bound on threads used per parallel pipeline stage (the coordinator thread itself participates as one worker, so `worker_threads = 1` runs completely inline with no worker thread spawns).

@@ -28,7 +28,7 @@ fn main() -> fdb::Result<()> {
     let num_rows = 20_000usize;
 
     for &page_size in &[16_384usize, 32_768usize, 65_536usize] {
-        let dir = PathBuf::from(format!("/tmp/fdb_bench_{page_size}"));
+        let dir = std::env::temp_dir().join(format!("fdb_bench_{page_size}"));
         let _ = std::fs::remove_dir_all(&dir);
         run_suite_for_page_size(&dir, page_size, num_rows)?;
         if !(keep_sample && page_size == 32_768) {
@@ -58,7 +58,7 @@ fn run_group_commit_benchmark() -> fdb::Result<()> {
                     label: &str,
                     group_commit: GroupCommitConfig|
      -> fdb::Result<(f64, fdb::WalStats)> {
-        let dir = PathBuf::from(format!("/tmp/fdb_bench_group_commit_{slug}"));
+        let dir = std::env::temp_dir().join(format!("fdb_bench_group_commit_{slug}"));
         let _ = std::fs::remove_dir_all(&dir);
         let cfg = DbConfig {
             page_size: 32_768,

@@ -24,6 +24,10 @@ use std::path::Path;
 /// Describe a removed design in prose instead (see the banner in `docs/IMPLEMENTATION_PLAN.md`).
 const FORBIDDEN_IDENTIFIERS: &[(&str, &str)] = &[
     (
+        "concat_table_deltas",
+        "seed replay uses admitted CDC bursts",
+    ),
+    (
         "I256",
         "A3 uses arrow_buffer::i256 for exact integer accumulation",
     ),

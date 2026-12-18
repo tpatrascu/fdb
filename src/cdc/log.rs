@@ -58,6 +58,7 @@ struct CdcLogInner {
     // commits after that may carry deltas without frames (F-038). It is persisted when set, so
     // a reopen before the first frame keeps it; `CdcLog::open` clears it when nothing records.
     total_batches_appended: u64,
+    total_bytes_appended: u64,
     segments_gc_deleted: u64,
     /// Segments GC unlinked from the manifest whose file could not actually be removed. The log
     /// stays consistent (nothing references them) but the bytes are leaked, so the count has to
@@ -478,6 +479,7 @@ impl CdcLog {
                 lost_frames: None,
                 reserved_bytes: 0,
                 total_batches_appended: 0,
+                total_bytes_appended: 0,
                 segments_gc_deleted: 0,
                 segments_gc_unlink_failures: 0,
                 view_watermarks: HashMap::new(),
@@ -1001,6 +1003,7 @@ impl CdcLog {
             };
         }
         guard.total_batches_appended += 1;
+        guard.total_bytes_appended += frame_bytes;
         Ok(())
     }
 
@@ -1309,6 +1312,11 @@ impl CdcLog {
         self.lock_inner().degradation.is_some()
     }
 
+    /// Frame bytes appended through this handle, which retention never reduces.
+    pub(crate) fn bytes_appended(&self) -> u64 {
+        self.lock_inner().total_bytes_appended
+    }
+
     /// Snapshot current operational statistics.
     pub fn stats(&self) -> CdcStats {
         let guard = self.lock_inner();
@@ -1321,6 +1329,7 @@ impl CdcLog {
             min_available_commit_ts: guard.manifest.min_available_commit_ts,
             min_pinned_commit_ts,
             total_batches_appended: guard.total_batches_appended,
+            total_bytes_appended: guard.total_bytes_appended,
             segments_gc_deleted: guard.segments_gc_deleted,
             segments_gc_unlink_failures: guard.segments_gc_unlink_failures,
             degraded: guard.degradation.is_some(),

@@ -3581,6 +3581,61 @@ mod tests {
         assert!(charge - alone.total_backing_bytes <= 64 * batch.num_columns().max(1) * 2);
     }
 
+    #[test]
+    fn aliased_backing_scratch_and_unused_credit_reconcile_after_a_loan() {
+        use crate::exec::spill::memory::{
+            MemoryManager, QueryMemoryAccount, ReservationKind, inspect_live_allocations,
+        };
+        use crate::exec::spill::workspace::SpillWorkspace;
+        let batch = view_batch(b'r');
+        let backing = inspect_live_allocations(&[&batch], &[]).total_backing_bytes;
+        let charge = exec_batch_memory_bytes(&batch);
+        let overhead = charge.checked_sub(backing).unwrap();
+        let limit = charge + 1234 + 97;
+        let mgr = Arc::new(MemoryManager::new(limit, 1.0));
+        let producer = Arc::new(QueryMemoryAccount::new());
+        let consumer = Arc::new(QueryMemoryAccount::new());
+        let template = mgr.reserve("operator", Some(Arc::clone(&producer)));
+        let mut ws = SpillWorkspace::new(&template, "protected");
+        assert!(ws.ensure(limit).unwrap());
+        let last = ws.drain(|| {
+            let mut input = template.sibling("input");
+            input.try_grow(charge).unwrap();
+            let mut reader = mgr.reserve_with_kind(
+                "reader",
+                ReservationKind::Spine,
+                Some(Arc::clone(&consumer)),
+            );
+            reader.absorb(&mut input);
+            let batch = batch.attach_reservation(reader);
+            let slice = batch.slice(1, 900);
+            let live = inspect_live_allocations(&[&batch, &slice], &[]);
+            assert_eq!(live.total_backing_bytes, backing);
+            let mut scratch = template.sibling("scratch");
+            scratch.try_grow(1234).unwrap();
+            assert_eq!(ws.protected_bytes(), 97);
+            assert_eq!(
+                mgr.used_bytes(),
+                live.total_backing_bytes + overhead + scratch.reserved() + ws.protected_bytes()
+            );
+            assert_eq!(mgr.spine_used_bytes(), consumer.used_bytes());
+            assert_eq!(mgr.olap_used_bytes(), producer.used_bytes());
+            assert_eq!(
+                mgr.used_bytes(),
+                consumer.used_bytes() + producer.used_bytes()
+            );
+            slice
+        });
+        let empty = last.slice(1, 0);
+        assert_eq!(ws.protected_bytes(), limit - charge);
+        drop(last);
+        assert_eq!(consumer.used_bytes(), 0);
+        assert_eq!(ws.protected_bytes(), limit);
+        drop(ws);
+        assert_eq!(empty.num_rows(), 0);
+        assert_eq!((mgr.used_bytes(), producer.used_bytes()), (0, 0));
+    }
+
     /// Stage `batch` strictly into `dst`, returning it uncharged with its bytes absorbed by `dst`.
     fn stage_into(
         batch: ExecBatch,

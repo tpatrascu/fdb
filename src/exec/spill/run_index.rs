@@ -8,8 +8,8 @@
 //!   following entries stream to a managed temporary file in serialized order. Seal copies that
 //!   file into the run at the normal index offset with an incremental CRC; the temporary file is
 //!   then discarded, so a sealed run reopens independently.
-//! - Readers of large indexes retain 24 bytes per block (location plus the entry's offset in the
-//!   serialized index) and a budgeted sample of fence anchors. Exact fence comparisons read the
+//! - Large directories page fixed-width records into a temporary file with one cached page
+//!   and a budgeted sample of fence anchors. Exact fence comparisons read the
 //!   sealed index itself through bounded stack scratch.
 //! - Reopen streams the index through a bounded chunk buffer and validates every entry before
 //!   exposing the reader.
@@ -21,6 +21,7 @@ use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use super::run_file::{LeasedFile, RunFdPool, WritableRun};
 use crate::checksum::crc32c_update;
 use crate::error::{Error, Result};
 use crate::exec::spill::manager::{SpillFile, SpillManager};
@@ -32,11 +33,12 @@ pub(crate) const ENTRY_PREFIX_LEN: usize = 20;
 /// Smallest serialized entry (two empty fences).
 pub(crate) const MIN_ENTRY_LEN: usize = ENTRY_PREFIX_LEN + 4;
 
-/// Resident full-entry budget before a writer or reader pages its index.
+/// Resident full-entry budget before a writer or reader pages its index. Every retained run holds
+/// this much, so under a small limit a larger floor lets wide fences starve the next flush.
 #[inline]
 pub(crate) fn resident_index_budget(limit_bytes: Option<usize>) -> usize {
     limit_bytes.map_or(1024 * 1024, |limit| {
-        (limit / 64).clamp(16 * 1024, 1024 * 1024)
+        (limit / 64).clamp(4 * 1024, 1024 * 1024)
     })
 }
 
@@ -53,6 +55,16 @@ pub(crate) fn serialized_entry_len(min_len: usize, max_len: usize) -> usize {
         .saturating_add(max_len)
 }
 
+const UNMANAGED_PREFIX: &str = "l_";
+const UNMANAGED_SUFFIX: &str = ".loc";
+
+/// The process id and sequence of an unmanaged [`IndexSpool`] file name.
+pub(super) fn parse_unmanaged_file_name(name: &str) -> Option<(&str, &str)> {
+    name.strip_prefix(UNMANAGED_PREFIX)?
+        .strip_suffix(UNMANAGED_SUFFIX)?
+        .split_once('_')
+}
+
 /// One block's location in the data section.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct BlockLocation {
@@ -67,6 +79,163 @@ pub(crate) struct BlockLocation {
 pub(crate) struct PagedLoc {
     pub(crate) loc: BlockLocation,
     pub(crate) entry_offset: u64,
+}
+
+/// Once the location vector would outgrow its independent budget, write
+/// fixed-width records. All clones of the reader share one charged page.
+/// The on-disk V1 index remains the only source of truth on reopen.
+#[derive(Debug, Default)]
+pub(super) struct Locations {
+    resident: Vec<PagedLoc>,
+    storage: Option<Box<LocationFile>>,
+    count: usize,
+    max_rows: u32,
+    max_len: u32,
+    pub(super) base: u64,
+}
+
+const LOCATION_BYTES: usize = 24;
+const PAGE_RECORDS: usize = 32;
+
+#[derive(Debug)]
+struct LocationFile {
+    spool: IndexSpool,
+    page: std::sync::Mutex<(Option<usize>, [u8; LOCATION_BYTES * PAGE_RECORDS])>,
+}
+
+impl Locations {
+    pub(super) const PAGE_CHARGE: usize =
+        size_of::<LocationFile>().div_ceil(LOCATION_BYTES) * LOCATION_BYTES;
+
+    pub(super) fn len(&self) -> usize {
+        self.count
+    }
+
+    pub(super) fn capacity(&self) -> usize {
+        if self.storage.is_some() {
+            Self::PAGE_CHARGE / LOCATION_BYTES
+        } else {
+            self.resident.capacity()
+        }
+    }
+
+    pub(super) fn on_disk(&self) -> bool {
+        self.storage.is_some()
+    }
+
+    pub(super) fn reserve_exact(&mut self, n: usize) {
+        if !self.on_disk() {
+            self.resident.reserve_exact(n);
+        }
+    }
+
+    pub(super) fn page(
+        &mut self,
+        mgr: Option<&Arc<SpillManager>>,
+        run_path: &Path,
+        pool: &Arc<RunFdPool>,
+    ) -> Result<()> {
+        let mut spool = IndexSpool::create(mgr, run_path, pool)?;
+        for entry in &self.resident {
+            Self::append(&mut spool, *entry)?;
+        }
+        self.resident = Vec::new();
+        self.storage = Some(Box::new(LocationFile {
+            spool,
+            page: std::sync::Mutex::new((None, [0; LOCATION_BYTES * PAGE_RECORDS])),
+        }));
+        Ok(())
+    }
+
+    /// Path of the temporary location file, once the directory is paged.
+    #[cfg(test)]
+    pub(super) fn path(&self) -> Option<&Path> {
+        self.storage.as_ref().map(|file| file.spool.path.as_path())
+    }
+
+    fn append(spool: &mut IndexSpool, entry: PagedLoc) -> Result<()> {
+        #[cfg(test)]
+        super::run_file::injected_run_write()?;
+        let mut bytes = [0; LOCATION_BYTES];
+        bytes[..8].copy_from_slice(&entry.loc.file_offset.to_le_bytes());
+        bytes[8..12].copy_from_slice(&entry.loc.block_len.to_le_bytes());
+        bytes[12..16].copy_from_slice(&entry.loc.row_count.to_le_bytes());
+        bytes[16..].copy_from_slice(&entry.entry_offset.to_le_bytes());
+        spool
+            .file
+            .lease(&spool.path)?
+            .write_all_at(&bytes, spool.len)?;
+        spool.len += LOCATION_BYTES as u64;
+        Ok(())
+    }
+
+    pub(super) fn push(&mut self, entry: PagedLoc) -> Result<()> {
+        match &mut self.storage {
+            Some(storage) => Self::append(&mut storage.spool, entry)?,
+            None => self.resident.push(entry),
+        }
+        self.count += 1;
+        self.max_rows = self.max_rows.max(entry.loc.row_count);
+        self.max_len = self.max_len.max(entry.loc.block_len);
+        Ok(())
+    }
+
+    pub(super) fn get(&self, block: usize) -> Result<Option<PagedLoc>> {
+        if block >= self.count {
+            return Ok(None);
+        }
+        let mut entry = if let Some(storage) = &self.storage {
+            let start = block / PAGE_RECORDS * PAGE_RECORDS;
+            let mut page = storage.page.lock().unwrap();
+            if page.0 != Some(start) {
+                let spool = &storage.spool;
+                let len = (self.count - start).min(PAGE_RECORDS) * LOCATION_BYTES;
+                page.0 = None;
+                let offset = start as u64 * LOCATION_BYTES as u64;
+                spool
+                    .file
+                    .lease(&spool.path)?
+                    .read_exact_at(&mut page.1[..len], offset)
+                    .map_err(|err| {
+                        map_spill_read_error(
+                            &spool.path,
+                            format_args!("location page at {offset}"),
+                            err,
+                        )
+                    })?;
+                page.0 = Some(start);
+            }
+            let bytes = &page.1[(block - start) * LOCATION_BYTES..];
+            PagedLoc {
+                loc: BlockLocation {
+                    file_offset: u64::from_le_bytes(bytes[..8].try_into().unwrap()),
+                    block_len: u32::from_le_bytes(bytes[8..12].try_into().unwrap()),
+                    row_count: u32::from_le_bytes(bytes[12..16].try_into().unwrap()),
+                },
+                entry_offset: u64::from_le_bytes(bytes[16..24].try_into().unwrap()),
+            }
+        } else {
+            self.resident[block]
+        };
+        entry.entry_offset = entry
+            .entry_offset
+            .checked_add(self.base)
+            .ok_or_else(|| Error::InvalidSchema("location offset overflow".into()))?;
+        Ok(Some(entry))
+    }
+
+    /// The bounds used in fan-in planning are monotone in both dimensions.
+    pub(super) fn max_metric(&self, f: impl Fn(BlockLocation) -> usize) -> usize {
+        if self.on_disk() {
+            f(BlockLocation {
+                file_offset: 0,
+                block_len: self.max_len,
+                row_count: self.max_rows,
+            })
+        } else {
+            self.resident.iter().map(|p| f(p.loc)).max().unwrap_or(0)
+        }
+    }
 }
 
 pub(crate) type Anchor = (usize, Vec<u8>, Vec<u8>);
@@ -128,6 +297,7 @@ impl AnchorSampler {
                 }
                 keep
             });
+            self.anchors.shrink_to_fit();
             self.bytes = bytes;
         }
         if !block.is_multiple_of(self.stride) {
@@ -135,6 +305,7 @@ impl AnchorSampler {
         }
         let (min, max) = take();
         self.bytes = self.bytes.saturating_add(cost);
+        self.anchors.reserve_exact(1);
         self.anchors.push((block, min, max));
     }
 
@@ -175,7 +346,7 @@ impl AnchorBytes for [Anchor] {
 /// Managed temporary file holding serialized index entries for one writer. Unlinked on drop.
 #[derive(Debug)]
 pub(crate) struct IndexSpool {
-    file: File,
+    file: WritableRun,
     path: PathBuf,
     _spill_file: Option<Arc<SpillFile>>,
     unmanaged: bool,
@@ -192,28 +363,38 @@ impl Drop for IndexSpool {
 
 impl IndexSpool {
     /// Create the temporary index file under `spill_mgr` (swept as an orphan after a crash), or
-    /// beside `write_path` for unmanaged writers.
-    pub(crate) fn create(spill_mgr: Option<&Arc<SpillManager>>, write_path: &Path) -> Result<Self> {
+    /// beside `run_path` without one. A spill directory sweeps both after a crash.
+    pub(crate) fn create(
+        spill_mgr: Option<&Arc<SpillManager>>,
+        run_path: &Path,
+        pool: &Arc<RunFdPool>,
+    ) -> Result<Self> {
         match spill_mgr {
             Some(mgr) => {
-                let (handle, file) = mgr.create_index_file()?;
+                let (handle, file) = pool.open_new(|| mgr.create_index_file())?;
                 Ok(Self {
                     path: handle.path().to_path_buf(),
-                    file,
+                    file: WritableRun::new(pool, file)?,
                     _spill_file: Some(handle),
                     unmanaged: false,
                     len: 0,
                 })
             }
             None => {
-                let mut name = write_path.as_os_str().to_owned();
-                name.push(".fidx");
-                let path = PathBuf::from(name);
+                // Unique, since one run may be open several times.
+                let path = run_path.with_file_name(format!(
+                    "{UNMANAGED_PREFIX}{}_{}{UNMANAGED_SUFFIX}",
+                    std::process::id(),
+                    super::run_file::next_run_uid(),
+                ));
                 let mut options = std::fs::OpenOptions::new();
                 options.read(true).write(true).create_new(true);
                 #[cfg(unix)]
                 std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-                let file = options.open(&path)?;
+                let ((), file) = pool.open_new(|| Ok(((), options.open(&path)?)))?;
+                let file = WritableRun::new(pool, file).inspect_err(|_| {
+                    let _ = std::fs::remove_file(&path);
+                })?;
                 Ok(Self {
                     file,
                     path,
@@ -250,26 +431,30 @@ impl IndexSpool {
         prefix[16..20].copy_from_slice(&min_len.to_le_bytes());
         let start = self.len;
         let mut at = start;
+        #[cfg(test)]
+        super::run_file::injected_run_write()?;
+        let file = self.file.lease(&self.path)?;
         for bytes in [&prefix[..], min_key, &max_len.to_le_bytes(), max_key] {
-            self.file.write_all_at(bytes, at)?;
+            file.write_all_at(bytes, at)?;
             at += bytes.len() as u64;
         }
         self.len = at;
         Ok(start)
     }
 
-    /// Copy every entry to `out` starting at `out_offset`, updating `crc`. Uses stack scratch.
-    pub(crate) fn copy_into(&self, out: &File, out_offset: u64, mut crc: u32) -> Result<u32> {
+    /// Copy every entry to `out`, updating `crc`. Uses stack scratch, and releases its lease
+    /// before each write, so `out` may lease from the same pool.
+    pub(crate) fn copy_into(&self, out: &mut impl std::io::Write, mut crc: u32) -> Result<u32> {
         let mut buf = [0u8; 8192];
         let mut pos = 0u64;
         while pos < self.len {
             let n = (self.len - pos).min(buf.len() as u64) as usize;
-            self.file
-                .read_exact_at(&mut buf[..n], pos)
-                .map_err(|error| {
-                    map_spill_read_error(&self.path, format_args!("copying index at {pos}"), error)
-                })?;
-            out.write_all_at(&buf[..n], out_offset + pos)?;
+            let file = self.file.lease(&self.path)?;
+            file.read_exact_at(&mut buf[..n], pos).map_err(|error| {
+                map_spill_read_error(&self.path, format_args!("copying index at {pos}"), error)
+            })?;
+            drop(file);
+            out.write_all(&buf[..n])?;
             crc = crc32c_update(crc, &buf[..n]);
             pos += n as u64;
         }
@@ -359,7 +544,7 @@ pub(crate) fn compare_fence(
 
 /// Bounded sequential reader over the serialized index body with an incremental CRC.
 pub(crate) struct IndexStream<'a> {
-    file: &'a File,
+    lease: &'a dyn Fn() -> std::io::Result<Arc<LeasedFile>>,
     path: &'a Path,
     /// Absolute file position of the next unread byte.
     pos: u64,
@@ -373,9 +558,15 @@ pub(crate) struct IndexStream<'a> {
 
 impl<'a> IndexStream<'a> {
     /// `chunk` bytes of scratch must already be admitted by the caller.
-    pub(crate) fn new(file: &'a File, path: &'a Path, start: u64, end: u64, chunk: usize) -> Self {
+    pub(super) fn new(
+        lease: &'a dyn Fn() -> std::io::Result<Arc<LeasedFile>>,
+        path: &'a Path,
+        start: u64,
+        end: u64,
+        chunk: usize,
+    ) -> Self {
         Self {
-            file,
+            lease,
             path,
             pos: start,
             end,
@@ -409,7 +600,7 @@ impl<'a> IndexStream<'a> {
             return Err(corrupt(self.path, "sparse block index truncated"));
         }
         let at = self.pos;
-        self.file
+        (self.lease)()?
             .read_exact_at(&mut self.buf[..n], at)
             .map_err(|error| {
                 map_spill_read_error(self.path, format_args!("reading index at {at}"), error)

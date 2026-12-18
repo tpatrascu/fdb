@@ -432,6 +432,15 @@ impl TxnManager {
             .unwrap_or(st.next_commit_ts)
     }
 
+    pub(crate) fn has_active_except(&self, excluded: &HashSet<TxnId>) -> bool {
+        self.state
+            .read()
+            .unwrap()
+            .active
+            .keys()
+            .any(|id| !excluded.contains(id))
+    }
+
     pub fn has_active_txns(&self) -> bool {
         !self.state.read().unwrap().active.is_empty()
     }

@@ -19,6 +19,11 @@ pub(super) struct DistinctAggregateKeys {
 }
 
 impl DistinctAggregateKeys {
+    #[cfg(test)]
+    pub(super) fn take_drain_credit(&mut self) -> Option<MemoryReservation> {
+        self.spill_memory.take()
+    }
+
     pub(super) fn len(&self) -> usize {
         self.keys.len()
     }

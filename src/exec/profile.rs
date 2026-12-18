@@ -1,5 +1,5 @@
-//! Test-only, per-worker probes. Run structural SQL fixtures inline so unrelated
-//! tests and asynchronous workers cannot contribute to this thread's counts.
+//! Test-only probes. Parallel stages merge scoped helper counters after joining.
+//! Unrelated queries and asynchronous jobs cannot contribute to this query.
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 
@@ -42,6 +42,80 @@ pub(crate) fn measure<T>(reference: bool, f: impl FnOnce() -> T) -> (T, Profile)
     let _reset = Reset;
     REFERENCE.set(reference);
     (f(), PROFILE.take().unwrap())
+}
+
+/// A query's caller is already profiled. Only pooled helpers need a fresh scope.
+pub(crate) struct HelperProfiles {
+    mode: Option<bool>,
+    samples: std::sync::Mutex<Vec<Profile>>,
+}
+
+impl HelperProfiles {
+    pub fn capture() -> Self {
+        Self {
+            mode: PROFILE.with_borrow(|p| p.is_some().then(reference)),
+            samples: Default::default(),
+        }
+    }
+
+    pub fn run<T>(&self, f: impl FnOnce() -> T) -> T {
+        let Some(mode) = self.mode else { return f() };
+        let (output, sample) = measure(mode, f);
+        self.samples.lock().unwrap().push(sample);
+        output
+    }
+
+    pub fn finish(self) {
+        observe(|p| {
+            for sample in self.samples.into_inner().unwrap() {
+                for (key, n) in sample.calls {
+                    *p.calls.entry(key).or_default() += n;
+                }
+                for (key, n) in sample.bytes {
+                    *p.bytes.entry(key).or_default() += n;
+                }
+                p.input += sample.input;
+                p.active += sample.active;
+                p.reused += sample.reused;
+                p.overflow_reads += sample.overflow_reads;
+                p.encoded_rows += sample.encoded_rows;
+                p.typed_rows += sample.typed_rows;
+                p.reservations += sample.reservations;
+                // Shared query high-water marks must not be summed.
+                p.peak = p.peak.max(sample.peak);
+                p.protected = p.protected.max(sample.protected);
+                p.spilled = p.spilled.max(sample.spilled);
+            }
+        });
+    }
+}
+
+#[test]
+fn pooled_query_profiles_are_scoped_and_count_each_worker_once() {
+    let pool = crate::exec::pipeline::ExecThreadPool::new(2);
+    for (mode, bytes) in [(true, 73), (false, 13)] {
+        let (_, profile) = measure(mode, || {
+            let helpers = HelperProfiles::capture();
+            let (_, jobs) = pool.scope(
+                std::iter::once(|| {
+                    helpers.run(|| {
+                        assert_eq!(reference(), mode);
+                        event("copy", bytes);
+                        observe(|p| {
+                            p.reservations += 3;
+                            p.typed_rows += 2;
+                        });
+                    })
+                }),
+                || event("copy", 10),
+            );
+            jobs.into_iter().next().unwrap().unwrap();
+            helpers.finish();
+        });
+        assert_eq!(profile.calls["copy"], 2);
+        assert_eq!(profile.bytes["copy"], bytes + 10);
+        assert_eq!((profile.reservations, profile.typed_rows), (3, 2));
+    }
 }
 
 pub(crate) fn observe(f: impl FnOnce(&mut Profile)) {

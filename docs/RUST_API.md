@@ -126,7 +126,7 @@ See [CONFIGURATION.md](CONFIGURATION.md) for validation rules and workload tunin
 | `visibility_slow_path_scans` | `u64` | Leaves requiring per-slot MVCC visibility evaluation. |
 | `hint_sweeper` | `HintSweeperStats` | `pages_inspected`, `pages_hinted`, `slots_hinted`, `quiet_read_pages_hinted`, `vacuum_pages_hinted`, `bg_pages_hinted`, `explicit_pages_hinted`, `skipped_busy_pages` ([hint_sweeper.rs](../src/mvcc/hint_sweeper.rs)). |
 | `wal` | `WalStats` | `records_appended`, `bytes_written`, `write_flushes`, `sync_epochs`, `sync_epoch_errors`, `synced_commits`, `max_commits_per_sync`, `synced_waiters`, `piggybacked_waiters`, `fast_path_syncs`, `max_waiters_per_sync` ([manager.rs](../src/wal/manager.rs)). |
-| `cdc` | `CdcStats` | `segments`, `bytes_retained`, `last_commit_ts`, `min_available_commit_ts`, `min_pinned_commit_ts`, `total_batches_appended`, `segments_gc_deleted`, `segments_gc_unlink_failures`, `degraded`, `degraded_retryable` ([cdc/mod.rs](../src/cdc/mod.rs)). |
+| `cdc` | `CdcStats` | `segments`, `bytes_retained`, `last_commit_ts`, `min_available_commit_ts`, `min_pinned_commit_ts`, `total_batches_appended`, `total_bytes_appended`, `segments_gc_deleted`, `segments_gc_unlink_failures`, `degraded`, `degraded_retryable` ([cdc/mod.rs](../src/cdc/mod.rs)). |
 
 #### Maintenance APIs ([db.rs](../src/db.rs))
 

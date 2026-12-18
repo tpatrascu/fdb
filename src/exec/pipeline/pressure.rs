@@ -374,7 +374,7 @@ fn current_worker<'a>(ctx: &'a ExecContext<'_>) -> Option<std::mem::ManuallyDrop
 
 /// Read a spilled block for a pipeline source, asking this worker's sink and then its sibling
 /// workers for relief when the read's admission is refused. A refused read retains nothing, so
-/// it is retried as is. The request estimate is the block's encoded length.
+/// it is retried as is. Admission covers encoded bytes and decoded buffers at their simultaneous peak.
 pub(crate) fn read_block_with_relief(
     reader: &crate::exec::spill::RunFileReader,
     block_idx: usize,
@@ -382,9 +382,7 @@ pub(crate) fn read_block_with_relief(
     ctx: &ExecContext<'_>,
 ) -> Result<crate::exec::batch::ExecBatch> {
     let _scope = crate::exec::spill::workspace::admission_scope("source", "block_read");
-    let bytes = reader
-        .block_location(block_idx)
-        .map_or(1, |(_, len, _)| (len as usize).max(1));
+    let bytes = reader.retained_block_read_bytes(block_idx)?.unwrap_or(1);
     admit_with_relief(ctx, label, bytes, || {
         reader.read_batch_retained(block_idx, ctx.reserve_memory(label))
     })
@@ -501,6 +499,48 @@ mod tests {
         });
         assert!(panicked.is_err());
         assert_eq!(relieve_local_pressure().unwrap(), 0);
+    }
+
+    #[test]
+    fn reused_helper_forgets_relief_and_worker_after_panic_and_cancellation() {
+        let pool = crate::exec::pipeline::ExecThreadPool::new(2);
+        for panic in [true, false] {
+            with_context(|ctx| {
+                let (_, jobs) = pool.scope(
+                    std::iter::once(|| {
+                        let worker = ctx.relief_registry().register(0);
+                        with_worker(Some(&worker), || {
+                            with_relief(&|| Ok(7), || {
+                                assert_eq!(relieve_local_pressure().unwrap(), 7);
+                                if panic {
+                                    panic!("aborted query");
+                                }
+                                ctx.cancel();
+                                assert!(matches!(
+                                    admit_with_relief(ctx, "cancel", 1, || Ok(())),
+                                    Err(Error::Cancelled)
+                                ));
+                            })
+                        })
+                    }),
+                    || (),
+                );
+                assert_eq!(jobs.into_iter().next().unwrap().is_err(), panic);
+            });
+            with_context(|ctx| {
+                let (_, jobs) = pool.scope(
+                    std::iter::once(|| {
+                        assert!(WORKER.with(Cell::get).is_none());
+                        assert!(current_worker(ctx).is_none());
+                        assert_eq!(relieve_local_pressure().unwrap(), 0);
+                        assert!(!ctx.is_cancelled());
+                    }),
+                    || (),
+                );
+                jobs.into_iter().next().unwrap().unwrap();
+            });
+        }
+        assert_eq!(pool.thread_count(), 1);
     }
 
     fn wait_for_post(registry: &ReliefRegistry, requester: usize, responder: usize) {

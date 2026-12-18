@@ -473,6 +473,7 @@ stateDiagram-v2
 | `min_available_commit_ts` | `u64` | Inclusive lower bound of history the log can serve (`0` if no frames have ever been appended). Reads below this return `Error::CdcSlotExpired`. |
 | `min_pinned_commit_ts` | `Option<u64>` | Lowest `acked_commit_ts` across all durable slots and view watermarks, or `None` when nothing pins the log. |
 | `total_batches_appended` | `u64` | Batches appended during this `Database` session (resets to `0` on reopen). |
+| `total_bytes_appended` | `u64` | Frame bytes, headers included, appended during this session. Retention does not reduce it. |
 | `segments_gc_deleted` | `u64` | Segments dropped from the manifest whose files were unlinked (or already absent) during this session. |
 | `segments_gc_unlink_failures` | `u64` | Segments dropped from the manifest whose `remove_file` failed with a non-`NotFound` I/O error. Non-zero means disk space is leaking and requires operator intervention. |
 | `degraded` | `bool` | `true` once `CdcLog` has recorded a [`CdcDegradation`](#diagnose-and-clear-cdc-degradation-states). |

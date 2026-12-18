@@ -14,15 +14,17 @@ use crate::error::{Error, Result};
 use crate::exec::batch::{
     ExecBatch, PrepareStage, StagedBatch, uncovered_batch_bytes, zero_col_record_batch,
 };
+use crate::exec::pipeline::join::HashJoinState;
 use crate::exec::pipeline::{ExecContext, PipelineSink, PipelineSource, VectorizedOp};
 use crate::exec::spill::memory::ReservationKind;
+use crate::exec::spill::merge::raw_merge_read_bytes;
 use crate::exec::spill::run_file::{
-    spill_schema_bytes, spill_write_row_headroom, spool_max_row_bytes,
+    RUN_FIXED_BYTES, spill_schema_bytes, spill_write_row_headroom, spool_max_row_bytes,
 };
 use crate::exec::spill::workspace::{AdmissionOutcome, RefusalCause, SpillWorkspace};
 use crate::exec::spill::{
     MemoryPressure, MemoryReservation, MergeCursor, RunFileReader, RunFileWriter, RunWriteOptions,
-    SpillFile, memory::logical_array_bytes,
+    memory::logical_array_bytes,
 };
 use crate::exec::vec_expr::VecExpr;
 use crate::sql::types::append_record_batch_rows;
@@ -120,17 +122,26 @@ fn spool_block_target(limit_bytes: usize) -> usize {
 /// the widest row) with its per-column slices and codec scratch, the first run's fixed charges
 /// and its run-list slot, its schema scratch and the mandatory first index entry.
 pub(super) fn spool_write_workspace_bytes(batch: &ExecBatch, limit_bytes: usize) -> usize {
-    let block = spool_block_target(limit_bytes).max(spool_max_row_bytes(batch));
-    spill_write_row_headroom(batch.num_columns(), block)
-        .saturating_add(batch.num_columns().saturating_mul(3))
-        .saturating_add(spill_schema_bytes(batch.batch.schema_ref()))
-        .saturating_add(SEQUENTIAL_RUN_FIXED_BYTES)
-        .saturating_add(1024)
+    write_workspace_bytes(
+        batch.batch.schema_ref(),
+        spool_block_target(limit_bytes).max(spool_max_row_bytes(batch)),
+    )
 }
 
-/// Charge a sequential run keeps with its reader after sealing, including its run-list slot.
-const SEQUENTIAL_RUN_FIXED_BYTES: usize =
-    size_of::<RunFileReader>() + size_of::<SpillFile>() + 4 * size_of::<Arc<RunFileReader>>();
+/// [`spool_write_workspace_bytes`] for any batch of `schema` whose rows fit one target block,
+/// with one spare column for weights. Known before the first batch exists.
+pub(super) fn spool_schema_workspace_bytes(schema: &SchemaRef, limit_bytes: usize) -> usize {
+    write_workspace_bytes(schema, spool_block_target(limit_bytes)).saturating_add(1024)
+}
+
+fn write_workspace_bytes(schema: &SchemaRef, block: usize) -> usize {
+    let columns = schema.fields().len();
+    spill_write_row_headroom(columns, block)
+        .saturating_add(columns.saturating_mul(3))
+        .saturating_add(spill_schema_bytes(schema))
+        .saturating_add(RUN_FIXED_BYTES)
+        .saturating_add(1024)
+}
 
 /// A sequence of unsorted runs whose combined replay preserves input batch order.
 /// Each run has one schema and weight mode, so changes start a new run.
@@ -250,7 +261,7 @@ impl SequentialSpillRuns {
             let mut reservation = ctx.reserve_memory(index_label);
             // Keep the charge with the reader after sealing, including its slot in the
             // run list. Block indexes and the spool lookup table are charged separately.
-            reservation.try_grow(SEQUENTIAL_RUN_FIXED_BYTES)?;
+            reservation.try_grow(RUN_FIXED_BYTES)?;
             let writer = RunFileWriter::create_budgeted_spill(
                 ctx.spill_manager(),
                 ctx.query_id(),
@@ -279,11 +290,39 @@ impl SequentialSpillRuns {
 
     /// Seal the open run under the workspace and release the workspace.
     pub(super) fn finish(mut self, ctx: &ExecContext<'_>) -> Result<Vec<Arc<RunFileReader>>> {
+        self.seal(ctx)
+    }
+
+    /// Seal the open run under the workspace, which stays funded for later appends.
+    pub(super) fn seal(&mut self, ctx: &ExecContext<'_>) -> Result<Vec<Arc<RunFileReader>>> {
         match self.workspace.take() {
-            Some(workspace) => workspace.drain(|| self.finish_active(ctx))?,
+            Some(mut workspace) => {
+                workspace.drain(|| self.finish_active(ctx))?;
+                // A failed restore is reported by the next `ensure_for`.
+                let _ = workspace.restore()?;
+                self.workspace = Some(workspace);
+            }
             None => self.finish_active(ctx)?,
         }
         Ok(std::mem::take(&mut self.readers))
+    }
+
+    pub(super) fn has_workspace(&self) -> bool {
+        self.workspace.is_some()
+    }
+
+    /// Start with a workspace that is already funded instead of asking the manager.
+    pub(super) fn adopt_workspace(&mut self, workspace: SpillWorkspace) {
+        debug_assert!(self.workspace.is_none());
+        self.workspace = Some(workspace);
+    }
+
+    /// Lend the idle workspace to `run`, for reading back blocks this sequence wrote.
+    pub(super) fn lend<T>(&self, run: impl FnOnce() -> T) -> T {
+        match &self.workspace {
+            Some(workspace) => workspace.drain(run),
+            None => run(),
+        }
     }
 
     #[cfg(test)]
@@ -393,6 +432,38 @@ impl SpoolBuffer {
             staged: Mutex::new(SpoolStaging::new()),
             finalized: OnceLock::new(),
         }
+    }
+
+    /// A RAM spool already owns its buffers. A spilled pull must admit one whole
+    /// serialized block and its decoded buffers before it can return any rows. A lazy merge
+    /// keeps one decoded head per run for as long as it is read. `None` before sealing.
+    pub(super) fn probe_read_bytes(&self) -> Option<usize> {
+        match self.finalized.get()? {
+            SealedSpool::InMemory { .. } => Some(0),
+            SealedSpool::SpilledRuns(spilled) => Some(
+                spilled
+                    .runs
+                    .iter()
+                    .map(|r| r.max_retained_block_read_bytes())
+                    .max()
+                    .unwrap_or(0),
+            ),
+            SealedSpool::SortedMerge {
+                schema,
+                runs,
+                limit,
+                ..
+            } => Some(if runs.is_empty() || *limit == Some(0) {
+                0
+            } else {
+                raw_merge_read_bytes(runs, schema)
+            }),
+        }
+    }
+
+    /// Sealed as a lazy sorted merge, which one worker reads in order.
+    pub(super) fn is_lazy_merge(&self) -> bool {
+        matches!(self.finalized.get(), Some(SealedSpool::SortedMerge { .. }))
     }
 
     /// Whether a producer has published the spool's final contents.
@@ -751,6 +822,8 @@ pub struct SpoolSource {
     buffer: Arc<SpoolBuffer>,
     next_idx: AtomicUsize,
     ordered: bool,
+    /// The join this source probes, whose handoff already funds a lazy merge.
+    grant: Option<Arc<HashJoinState>>,
 }
 
 impl SpoolSource {
@@ -759,6 +832,7 @@ impl SpoolSource {
             buffer,
             next_idx: AtomicUsize::new(0),
             ordered: false,
+            grant: None,
         }
     }
 
@@ -768,7 +842,13 @@ impl SpoolSource {
             buffer,
             next_idx: AtomicUsize::new(0),
             ordered: true,
+            grant: None,
         }
+    }
+
+    pub(super) fn with_grant(mut self, join: Option<&Arc<HashJoinState>>) -> Self {
+        self.grant = join.cloned();
+        self
     }
 
     /// Construct a standalone `SpoolSource` pre-loaded with `batches`.
@@ -798,11 +878,18 @@ impl PipelineSource for SpoolSource {
                         take_remaining: Some(0),
                     });
                 }
+                let granted = self.grant.as_ref().and_then(|join| {
+                    join.split_probe_grant(
+                        raw_merge_read_bytes(runs, schema),
+                        "merge_raw_workspace",
+                    )
+                });
                 let cursor = MergeCursor::new_raw_disk(
                     Arc::clone(schema),
                     runs,
                     ctx.target_batch_size(),
                     ctx.reserve_memory("spool_sorted_merge"),
+                    granted,
                 )?;
                 Ok(SpoolSourceLocal::SortedMerge {
                     cursor: Some(cursor),

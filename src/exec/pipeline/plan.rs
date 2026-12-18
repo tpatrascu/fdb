@@ -18,12 +18,12 @@ use crate::exec::pipeline::scan::{
     eval_usize_limit,
 };
 use crate::exec::pipeline::scheduler::{
-    Pipeline, PipelineBatchIter, StageStepperState, execute_pipeline,
+    Pipeline, PipelineBatchIter, QueueGrant, StageStepperState, execute_pipeline,
 };
 use crate::exec::pipeline::sort::{SortKeySpec, SortSink, TopKSink};
 use crate::exec::pipeline::spool::{
     CteSpoolSink, FilterOp, LimitOffsetOp, NegateOp, ProjectOp, ResultBuffer, ResultSink,
-    RowResultSink, SpoolBuffer, SpoolSource,
+    RowResultSink, SpoolBuffer, SpoolSource, spool_schema_workspace_bytes,
 };
 use crate::exec::pipeline::window::{VecWindowFunc, WindowSink};
 use crate::exec::pipeline::{
@@ -33,6 +33,7 @@ use crate::exec::vec_expr::VecExpr;
 use crate::sql::binder::JoinKind;
 use crate::sql::expr::BoundExpr;
 use crate::sql::opt::access_path::AccessCost;
+use crate::sql::opt::stats::{TableStatsProvider, estimate_type_bytes};
 use crate::sql::planner::RowIdBounds;
 use crate::types::{DataType, IndexId, TableId, Value};
 
@@ -120,6 +121,9 @@ pub enum SourceDesc {
         limit_hint: Option<BoundExpr>,
         /// Cost comparison that chose the index. `None` when the fixed ranking chose it.
         cost: Option<AccessCost>,
+        /// PAX alternative for a costed parameterized range. Both paths apply
+        /// the complete filter list using the same projected column slots.
+        range_scan: Option<Box<(Vec<DataType>, RowIdBounds)>>,
     },
     ViewScan {
         view_name: String,
@@ -461,13 +465,17 @@ impl PipelinePlan {
 struct StageAsSource {
     source: BoxedSource,
     ops: Vec<BoxedOp>,
+    grant: Option<QueueGrant>,
 }
 
 impl PipelineSource for StageAsSource {
     type LocalState = StageStepperState;
 
     fn init_local(&self, ctx: &ExecContext<'_>) -> Result<Self::LocalState> {
-        StageStepperState::init_eager(self.source.0.as_ref(), &self.ops, ctx)
+        Ok(
+            StageStepperState::init_eager(self.source.0.as_ref(), &self.ops, ctx)?
+                .with_grant(self.grant.clone()),
+        )
     }
 
     fn next_batch(
@@ -502,10 +510,48 @@ impl PipelineSource for StageAsSource {
 // Runtime Compilation & Execution
 // =========================================================================
 
+/// The final source can be built before its join is finalized. Look up the
+/// published grant at pull time, on the actual worker (including lazy streams).
+struct ProbeSource {
+    source: BoxedSource,
+    join: Arc<HashJoinState>,
+}
+
+impl PipelineSource for ProbeSource {
+    type LocalState = super::LocalStateBox;
+
+    fn init_local(&self, ctx: &ExecContext<'_>) -> Result<Self::LocalState> {
+        self.join
+            .with_probe_credit(|| self.source.0.init_local_dyn(ctx))
+    }
+
+    fn next_batch(
+        &self,
+        local: &mut Self::LocalState,
+        ctx: &ExecContext<'_>,
+    ) -> Result<Option<ExecBatch>> {
+        self.join
+            .with_probe_credit(|| self.source.0.next_batch_dyn(local, ctx))
+    }
+
+    fn max_parallelism(&self, ctx: &ExecContext<'_>) -> usize {
+        self.source.0.max_parallelism_dyn(ctx)
+    }
+}
+
+#[derive(Default, Clone)]
+struct ProbeBudget {
+    spools: Vec<usize>,
+    /// Some pull reads a table, index or view rather than a spool.
+    other_sources: bool,
+    work: usize,
+}
+
 struct RequiredProducers {
     spools: Vec<bool>,
     hash_joins: Vec<usize>,
     hash_join_fallbacks: Vec<bool>,
+    probes: Vec<ProbeBudget>,
     nljs: Vec<bool>,
 }
 
@@ -515,6 +561,7 @@ impl RequiredProducers {
             spools: vec![false; plan.num_spools],
             hash_joins: vec![0; plan.num_hash_joins],
             hash_join_fallbacks: vec![false; plan.num_hash_joins],
+            probes: vec![ProbeBudget::default(); plan.num_hash_joins],
             nljs: vec![false; plan.num_nljs],
         }
     }
@@ -569,6 +616,24 @@ fn eval_topk_bounds(
         eval_usize_limit(limit, ctx.params, "LIMIT")?,
         eval_offset(offset, ctx)?,
     ))
+}
+
+/// Overflow workspace for the output queue of a stage ending in `ops`, which start at its first
+/// join. Covers every schema from there on, since a projection may follow the join.
+fn queue_overflow_bytes(ops: &[OpDesc], ctx: &ExecContext<'_>) -> usize {
+    let limit = ctx.memory_manager().limit_bytes();
+    ops.iter()
+        .filter_map(|op| match op {
+            OpDesc::HashJoinProbe { output_schema, .. }
+            | OpDesc::NestedLoopJoinProbe { output_schema, .. }
+            | OpDesc::IndexNestedLoopJoin { output_schema, .. }
+            | OpDesc::Project { output_schema, .. } => {
+                Some(spool_schema_workspace_bytes(output_schema, limit))
+            }
+            _ => None,
+        })
+        .max()
+        .unwrap_or(0)
 }
 
 struct RuntimeState {
@@ -667,9 +732,11 @@ impl RuntimeState {
     /// Purely descriptor-level: it builds nothing, so requirement discovery can run over the
     /// whole plan before the first pipeline is constructed. It mirrors [`Self::build_stage`]
     /// exactly, including the `LIMIT 0` short-circuit that makes a stage consume nothing.
+    /// `stepped` stages queue their outputs between pulls and need room for that queue.
     fn mark_required(
         &self,
         desc: &StreamingStageDesc,
+        stepped: bool,
         ctx: &ExecContext<'_>,
         required: &mut RequiredProducers,
     ) -> Result<()> {
@@ -680,11 +747,51 @@ impl RuntimeState {
             // `build_stage` substitutes `empty_input` here and never builds the source.
             return Ok(());
         }
-        for op in &desc.ops {
+        let mut stepped = stepped;
+        for (i, op) in desc.ops.iter().enumerate() {
             match op {
                 OpDesc::HashJoinProbe {
-                    join_id, left_keys, ..
+                    join_id,
+                    left_keys,
+                    combined_schema,
+                    output_schema,
+                    residual_on,
+                    ..
                 } => {
+                    let budget = &mut required.probes[*join_id];
+                    budget.other_sources |= desc.source.collect_spools(&mut budget.spools);
+                    // One bounded tile of match state, key slots, residual gather,
+                    // output descriptors and a downstream selection/projection.
+                    let cols = output_schema.fields().len();
+                    let combined = combined_schema.fields().len();
+                    let rows = ctx.target_batch_size();
+                    let tile = |columns: usize| {
+                        columns.saturating_mul(384).saturating_add(
+                            rows.saturating_mul(columns.saturating_mul(17))
+                                .min(ctx.op_context().chunk_budget_bytes(4)),
+                        )
+                    };
+                    let residual = if residual_on.is_some() {
+                        tile(combined)
+                    } else {
+                        0
+                    };
+                    // The queue keeps its head output, the rest of a split input and an
+                    // overflow writer. Only the stage's first join funds it.
+                    let queue = if std::mem::take(&mut stepped) {
+                        tile(cols)
+                            .saturating_add(tile(combined))
+                            .saturating_add(queue_overflow_bytes(&desc.ops[i..], ctx))
+                    } else {
+                        0
+                    };
+                    let work = tile(cols)
+                        .saturating_add(queue)
+                        .saturating_add(residual)
+                        .saturating_add(rows.saturating_mul(8 + 5))
+                        .saturating_add(left_keys.len().saturating_mul(96))
+                        .saturating_add(1024);
+                    budget.work = budget.work.max(work);
                     required.hash_joins[*join_id] += 1;
                     let build = self.hash_joins[*join_id].as_ref().unwrap();
                     required.hash_join_fallbacks[*join_id] |=
@@ -708,7 +815,7 @@ impl RuntimeState {
             SourceDesc::Spool { spool_id, .. } => required.spools[*spool_id] = true,
             SourceDesc::Concat { branches } => {
                 for br in branches {
-                    self.mark_required(br, ctx, required)?;
+                    self.mark_required(br, !br.ops.is_empty(), ctx, required)?;
                 }
             }
             SourceDesc::Empty
@@ -720,10 +827,26 @@ impl RuntimeState {
         Ok(())
     }
 
+    /// The handoff share for the output queue of a stage stepped pull by pull: its first join,
+    /// which also funds the stage's source.
+    fn queue_grant(&self, desc: &StreamingStageDesc, ctx: &ExecContext<'_>) -> Option<QueueGrant> {
+        let (first, join) = desc.ops.iter().enumerate().find_map(|(i, op)| match op {
+            OpDesc::HashJoinProbe { join_id, .. } => {
+                self.hash_joins[*join_id].as_ref().map(|join| (i, join))
+            }
+            _ => None,
+        })?;
+        Some(QueueGrant {
+            join: Arc::clone(join),
+            overflow_bytes: queue_overflow_bytes(&desc.ops[first..], ctx),
+        })
+    }
+
     fn build_stage(
         &self,
         desc: &StreamingStageDesc,
         ctx: &ExecContext<'_>,
+        outer_join: Option<&Arc<HashJoinState>>,
     ) -> Result<(BoxedSource, Vec<BoxedOp>)> {
         // Check bounds from downstream to upstream before building anything.
         let limits = match Self::eval_stage_limits(desc, ctx)? {
@@ -731,7 +854,20 @@ impl RuntimeState {
             StageLimits::ZeroLimit(op) => return Ok(empty_input(op)),
         };
         let mut remaining = desc.ops.as_slice();
-        let source = self.build_source(&desc.source, ctx, &mut remaining)?;
+        let own_join = remaining.iter().find_map(|op| match op {
+            OpDesc::HashJoinProbe { join_id, .. } => self.hash_joins[*join_id].as_ref(),
+            _ => None,
+        });
+        let grant = own_join.or(outer_join);
+        let source = self.build_source(&desc.source, ctx, &mut remaining, grant)?;
+        let source = if let Some(join) = own_join {
+            BoxedSource::new(ProbeSource {
+                source,
+                join: Arc::clone(join),
+            })
+        } else {
+            source
+        };
         let ops = self.build_ops(remaining, limits);
         Ok((source, ops))
     }
@@ -741,6 +877,7 @@ impl RuntimeState {
         desc: &SourceDesc,
         ctx: &ExecContext<'_>,
         remaining: &mut &[OpDesc],
+        join: Option<&Arc<HashJoinState>>,
     ) -> Result<BoxedSource> {
         Ok(match desc {
             SourceDesc::Empty => BoxedSource::new(EmptySource),
@@ -750,11 +887,12 @@ impl RuntimeState {
             } => BoxedSource::new(ValuesSource::build(rows, output_schema, ctx)?),
             SourceDesc::Spool { spool_id, ordered } => {
                 let buf = Arc::clone(&self.spools[*spool_id]);
-                if *ordered {
-                    BoxedSource::new(SpoolSource::new_ordered(buf))
+                let source = if *ordered {
+                    SpoolSource::new_ordered(buf)
                 } else {
-                    BoxedSource::new(SpoolSource::new(buf))
-                }
+                    SpoolSource::new(buf)
+                };
+                BoxedSource::new(source.with_grant(join))
             }
             SourceDesc::PaxScan {
                 table_id,
@@ -800,21 +938,64 @@ impl RuntimeState {
                 include_row_id,
                 filters,
                 limit_hint,
+                range_scan,
+                cost,
                 ..
-            } => BoxedSource::new(IndexScanSource::new(
-                *table_id,
-                *index_id,
-                Arc::clone(output_schema),
-                key_col_types,
-                eq_prefix,
-                range_lower.as_ref(),
-                range_upper.as_ref(),
-                projection.clone(),
-                *include_row_id,
-                filters,
-                limit_hint.as_ref(),
-                ctx.params,
-            )?),
+            } => {
+                if let Some(alternative) = range_scan {
+                    let (types, bounds) = alternative.as_ref();
+                    let db = ctx.db()?;
+                    // An unavailable estimate or a non-coercible binding leaves
+                    // the original plan (and its error behavior) in place.
+                    let concrete = super::scan::index_key_bounds(
+                        key_col_types,
+                        eq_prefix,
+                        range_lower.as_ref(),
+                        range_upper.as_ref(),
+                        ctx.params,
+                    )
+                    .ok()
+                    .and_then(|range| {
+                        let matches = match range {
+                            None => 0.0,
+                            Some((lower, upper)) => db
+                                .estimate_index_range(*index_id, &lower, upper.as_deref())
+                                .ok()?,
+                        };
+                        let stats = db.table_stats(*table_id)?;
+                        let projected = types.iter().map(|&ty| estimate_type_bytes(ty)).sum();
+                        let count = usize::from(bounds.lower.is_some())
+                            + usize::from(bounds.upper.is_some());
+                        Some(AccessCost::new(matches, &stats, projected, count))
+                    });
+                    if concrete.or(*cost).is_some_and(|c| !c.prefers_index()) {
+                        return Ok(BoxedSource::new(PaxMorselSource::new(
+                            *table_id,
+                            projection.clone(),
+                            *include_row_id,
+                            types,
+                            bounds,
+                            filters,
+                            limit_hint.as_ref(),
+                            ctx,
+                        )?));
+                    }
+                }
+                BoxedSource::new(IndexScanSource::new(
+                    *table_id,
+                    *index_id,
+                    Arc::clone(output_schema),
+                    key_col_types,
+                    eq_prefix,
+                    range_lower.as_ref(),
+                    range_upper.as_ref(),
+                    projection.clone(),
+                    *include_row_id,
+                    filters,
+                    limit_hint.as_ref(),
+                    ctx.params,
+                )?)
+            }
             SourceDesc::ViewScan {
                 view_name,
                 registration_id,
@@ -831,11 +1012,15 @@ impl RuntimeState {
             SourceDesc::Concat { branches } => {
                 let mut sources = Vec::with_capacity(branches.len());
                 for br in branches {
-                    let (source, ops) = self.build_stage(br, ctx)?;
+                    let (source, ops) = self.build_stage(br, ctx, join)?;
                     if ops.is_empty() {
                         sources.push(source);
                     } else {
-                        sources.push(BoxedSource::new(StageAsSource { source, ops }));
+                        sources.push(BoxedSource::new(StageAsSource {
+                            source,
+                            ops,
+                            grant: self.queue_grant(br, ctx),
+                        }));
                     }
                 }
                 BoxedSource::new(ConcatSource::new(sources))
@@ -970,11 +1155,26 @@ impl RuntimeState {
             // runs on one worker and acquires readers once. The last acquisition can
             // take ownership from the build.
             SinkDesc::HashJoinBuild { join_id, .. } => {
-                BoxedSink::new(HashJoinBuildSink::new_for_plan(
-                    Arc::clone(self.hash_joins[*join_id].as_ref().unwrap()),
-                    required.hash_joins[*join_id],
-                    required.hash_join_fallbacks[*join_id],
-                ))
+                let budget = &required.probes[*join_id];
+                let serial = !budget.other_sources
+                    && budget
+                        .spools
+                        .iter()
+                        .all(|&id| self.spools[id].is_lazy_merge());
+                let read = budget
+                    .spools
+                    .iter()
+                    .map(|&id| self.spools[id].probe_read_bytes().unwrap_or(usize::MAX))
+                    .max()
+                    .unwrap_or(0);
+                BoxedSink::new(
+                    HashJoinBuildSink::new_for_plan(
+                        Arc::clone(self.hash_joins[*join_id].as_ref().unwrap()),
+                        required.hash_joins[*join_id],
+                        required.hash_join_fallbacks[*join_id],
+                    )
+                    .with_probe_bytes(budget.work.saturating_add(read), serial),
+                )
             }
             SinkDesc::NestedLoopJoinBuild { nlj_id, .. } => BoxedSink::new(
                 NestedLoopJoinBuildSink::new(Arc::clone(self.nljs[*nlj_id].as_ref().unwrap())),
@@ -1044,6 +1244,7 @@ impl RuntimeState {
     fn prepare_final_stage(
         &self,
         plan: &PipelinePlan,
+        streamed: bool,
         ctx: &ExecContext<'_>,
     ) -> Result<(BoxedSource, Vec<BoxedOp>)> {
         if ctx.is_cancelled() {
@@ -1052,8 +1253,8 @@ impl RuntimeState {
         let mut required = RequiredProducers::new(plan);
         // Built before anything else so that an invalid `LIMIT`/`OFFSET` parameter of the
         // final stage is still reported before any upstream stage runs.
-        let final_stage = self.build_stage(&plan.final_stage, ctx)?;
-        self.mark_required(&plan.final_stage, ctx, &mut required)?;
+        let final_stage = self.build_stage(&plan.final_stage, ctx, None)?;
+        self.mark_required(&plan.final_stage, streamed, ctx, &mut required)?;
 
         // A live consumer marks its producer. Walking backwards ensures all consumers of
         // a shared producer have been considered before deciding whether to run it. This
@@ -1072,7 +1273,7 @@ impl RuntimeState {
             {
                 continue;
             }
-            self.mark_required(&st.stage, ctx, &mut required)?;
+            self.mark_required(&st.stage, false, ctx, &mut required)?;
         }
 
         // Run the required stages in topological order, building each pipeline immediately
@@ -1104,7 +1305,7 @@ impl RuntimeState {
         let (sink, zero_limit) = self.build_sink(&st.sink, required, ctx)?;
         let (source, ops) = match zero_limit {
             Some(limit) => empty_input(limit),
-            None => self.build_stage(&st.stage, ctx)?,
+            None => self.build_stage(&st.stage, ctx, None)?,
         };
         let pipe = Pipeline::new(st.name.clone(), source, ops, sink).with_serial(serial);
         execute_pipeline(&pipe, ctx)
@@ -1138,7 +1339,7 @@ fn execute_pipeline_plan_with_sink(
     sink: BoxedSink,
 ) -> Result<()> {
     let runtime = RuntimeState::new(plan);
-    let (source, ops) = runtime.prepare_final_stage(plan, ctx)?;
+    let (source, ops) = runtime.prepare_final_stage(plan, false, ctx)?;
     let final_pipe = Pipeline::new("final", source, ops, sink).with_serial(plan.serial);
     execute_pipeline(&final_pipe, ctx)
 }
@@ -1150,7 +1351,7 @@ pub fn open_pipeline_plan_stream(
     ctx: &ExecContext<'_>,
 ) -> Result<PipelineBatchIter> {
     let rt = RuntimeState::new(plan);
-    let (source, ops) = rt.prepare_final_stage(plan, ctx)?;
+    let (source, ops) = rt.prepare_final_stage(plan, true, ctx)?;
     // `PipelineBatchIter` pulls the final stage on the calling thread only, so it already
     // satisfies `plan.serial` without any worker-count adjustment.
     //
@@ -1158,7 +1359,7 @@ pub fn open_pipeline_plan_stream(
     // dropping it unpolled reports the same `pipelines_executed` as `execute_pipeline_plan`
     // over the identical plan.
     ctx.stats.inc_pipelines_executed();
-    Ok(PipelineBatchIter::new(source, ops))
+    Ok(PipelineBatchIter::new(source, ops).with_grant(rt.queue_grant(&plan.final_stage, ctx)))
 }
 
 // =========================================================================
@@ -1229,6 +1430,21 @@ fn fmt_bound_interval(
 }
 
 impl SourceDesc {
+    /// Collect the spools a pull on this source can read, through every `Concat` branch.
+    /// Returns whether it can also read anything else.
+    fn collect_spools(&self, out: &mut Vec<usize>) -> bool {
+        match self {
+            SourceDesc::Spool { spool_id, .. } => {
+                out.push(*spool_id);
+                false
+            }
+            SourceDesc::Concat { branches } => branches
+                .iter()
+                .fold(false, |other, b| b.source.collect_spools(out) | other),
+            _ => true,
+        }
+    }
+
     fn fmt_explain(&self, out: &mut String, indent: usize) {
         let pad = "  ".repeat(indent);
         match self {
@@ -1287,8 +1503,37 @@ impl SourceDesc {
                 filters,
                 limit_hint,
                 cost,
+                range_scan,
                 ..
             } => {
+                if let Some(alternative) = range_scan
+                    && let Some(cost) = cost
+                    && !cost.prefers_index()
+                {
+                    let row_id_bounds = &alternative.1;
+                    let _ = write!(
+                        out,
+                        "{pad}PaxMorselSource [table={table_name}, projection={projection:?}, row_id={include_row_id}"
+                    );
+                    if let Some(bounds) = fmt_bound_interval(
+                        row_id_bounds.lower.as_ref(),
+                        row_id_bounds.upper.as_ref(),
+                    ) {
+                        let _ = write!(out, ", row_id_bounds={bounds}");
+                    }
+                    if !filters.is_empty() {
+                        let fs: Vec<String> = filters.iter().map(ToString::to_string).collect();
+                        let _ = write!(out, ", filters=[{}]", fs.join(" AND "));
+                    }
+                    if let Some(lim) = limit_hint {
+                        let _ = write!(out, ", limit_hint={lim}");
+                    }
+                    let _ = write!(
+                        out,
+                        ", rejected_index={index_name}({cost}), recheck_at_bind]"
+                    );
+                    return;
+                }
                 let _ = write!(
                     out,
                     "{pad}IndexScan [table={table_name}, index={index_name}, unique={is_unique}"
@@ -1311,6 +1556,9 @@ impl SourceDesc {
                 }
                 if let Some(cost) = cost {
                     let _ = write!(out, ", {cost}");
+                }
+                if range_scan.is_some() {
+                    out.push_str(", recheck_at_bind");
                 }
                 out.push(']');
             }
@@ -1812,7 +2060,7 @@ mod tests {
             // The smaller typed table fits at 128 KiB. Force the original
             // representation to keep the Grace replay coverage at this cap.
             let (rt, _) = crate::exec::profile::measure(true, || RuntimeState::new(&plan));
-            let (_source, _ops) = rt.prepare_final_stage(&plan, &ctx).unwrap();
+            let (_source, _ops) = rt.prepare_final_stage(&plan, false, &ctx).unwrap();
             let build = rt.hash_joins[0].as_ref().unwrap();
             assert!(build.is_spilled());
             assert_eq!(build.has_ordered_build_run(), uncertain);
@@ -1853,7 +2101,7 @@ mod tests {
         let ctx = ExecContext::for_test(&[], &cfg, &stats, &cancelled);
 
         let rt = RuntimeState::new(&plan);
-        let (source, ops) = rt.prepare_final_stage(&plan, &ctx).unwrap();
+        let (source, ops) = rt.prepare_final_stage(&plan, false, &ctx).unwrap();
         for (i, spool) in rt.spools.iter().enumerate() {
             assert_eq!(
                 spool_values(spool),
@@ -2300,6 +2548,7 @@ mod tests {
                     .unwrap(),
                 ),
                 ops: vec![BoxedOp::new(FanOutOp)],
+                grant: None,
             };
             let mut local = adapter.init_local(&ctx).unwrap();
             let mut peak = local.buffered_len();

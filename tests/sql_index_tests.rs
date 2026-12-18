@@ -1544,6 +1544,23 @@ fn access_path_follows_selectivity_skew_and_table_growth() {
         assert_eq!(delete.contains("IndexScan"), index.is_some(), "{delete}");
     }
 
+    let range = s.prepare("SELECT COUNT(*) FROM a WHERE k > $1").unwrap();
+    assert!(range.plan.explain().contains("recheck_at_bind"));
+    for (bound, selective) in [(19990, true), (-1, false), (19999, true), (50, false)] {
+        let expected = query_rows(
+            s.execute(&format!("SELECT COUNT(*) FROM a WHERE k + 0 > {bound}"))
+                .unwrap(),
+        );
+        let actual = query_rows(s.execute_prepared(&range, &[Value::Int64(bound)]).unwrap());
+        assert_eq!(actual, expected);
+        let scanned = s.last_exec_stats().rows_scanned;
+        assert_eq!(
+            scanned < 20,
+            selective,
+            "k > {bound}, rows scanned {scanned}"
+        );
+    }
+
     // Parameters have no value at planning time, so the sampled distinct values decide.
     for (sql, indexed) in [
         ("SELECT v FROM a WHERE k = $1", true),

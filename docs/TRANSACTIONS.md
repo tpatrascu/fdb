@@ -218,7 +218,7 @@ Assume `published_commit_ts = 9`, `publish_cursor = 9`. `T10` and `T11` call `co
 
 ### Historical snapshots (`TxnManager::snapshot_at`)
 
-Internal consumers such as index backfill (and the gated seeding of a `Sync` view over other `Sync` views, [db.rs](../src/db.rs)) create a historical snapshot via `TxnManager::snapshot_at(at_ts)`. Off-gate view seeding instead opens a read-only transaction with `TxnManager::begin`, so the snapshot holds the GC horizon (and makes `drop_table` and index DDL refuse) while the scan runs without `commit_ddl_gate`:
+Index backfill and exceptional gated reseeds use `TxnManager::snapshot_at(at_ts)`. Ordinary view creation opens a read-only transaction with `TxnManager::begin`. Its internal pin holds the GC horizon while the scan runs outside the commit gate.
 
 ```rust
 Snapshot {
@@ -643,7 +643,7 @@ Note that CDC slot lag is governed separately by CDC segment retention ([CDC.md]
 
 ### Active-transaction checks in DDL
 
-`Database::drop_table`, `Database::drop_index`, and `Database::create_index` acquire `checkpoint_gate.write()` + `commit_ddl_gate.write()` + `catalog_persist_lock` and reject with `Error::SqlExec` if `txn_mgr.has_active_txns()` is `true`. Remember that an unconsumed `SqlBatchStream` counts as an active transaction until drained, cancelled, or dropped.
+`Database::drop_table`, `Database::drop_index` and `Database::create_index` queue before acquiring the checkpoint and commit gates for writing. When only internal view scans block DDL, the caller releases both gates, waits for their pins to drain, then reacquires the gates in order and rechecks admission. New seeds wait behind queued DDL. Active user transactions still cause `Error::SqlExec`, including an unconsumed `SqlBatchStream` until it is drained, cancelled or dropped.
 
 ---
 

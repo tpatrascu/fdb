@@ -25,8 +25,8 @@ use crate::exec::pipeline::pressure::{
 use crate::exec::pipeline::spool::SpoolBuffer;
 use crate::exec::pipeline::{ExecContext, PipelineSink};
 use crate::exec::spill::run_file::{
-    max_view_row_payload_bytes, spill_gather_max_row_bytes, spill_gather_row_bytes,
-    spill_schema_bytes,
+    RUN_FIXED_BYTES, max_view_row_payload_bytes, spill_gather_max_row_bytes,
+    spill_gather_row_bytes, spill_schema_bytes,
 };
 #[cfg(test)]
 use crate::exec::spill::workspace::AdmissionOutcome;
@@ -659,6 +659,7 @@ impl SortRunKeys<'_> {
             runs,
             ctx.target_batch_size(),
             ctx.reserve_memory("sort_validate_merge"),
+            None,
         )?;
         // Validate the entire input before a lazy consumer starts or applies a LIMIT.
         while let Some(batch) = cursor.next_payload_batch(ctx.cancelled)? {
@@ -826,6 +827,8 @@ fn flush_sorted_run(
     let chunk = ctx.target_batch_size();
     let has_weights = full.weights.is_some();
 
+    let mut metadata = ctx.reserve_memory("sort_run_index");
+    metadata.try_grow(RUN_FIXED_BYTES)?;
     if keys.is_empty() {
         let opts = RunWriteOptions::unsorted(has_weights);
         let mut writer = RunFileWriter::create_budgeted_spill(
@@ -834,7 +837,7 @@ fn flush_sorted_run(
             Arc::clone(schema),
             opts,
             ctx.stats,
-            ctx.reserve_memory("sort_run_index"),
+            metadata,
         )?;
         let mut offset = 0usize;
         while offset < n {
@@ -866,7 +869,7 @@ fn flush_sorted_run(
         Arc::clone(schema),
         opts,
         ctx.stats,
-        ctx.reserve_memory("sort_run_index"),
+        metadata,
     )?;
 
     let mut offset = 0;
@@ -961,6 +964,46 @@ pub(crate) fn concat_staged_batches(
     concat_exec_batches(schema, &raw)
 }
 
+/// Keep the sorted run list bounded during ingestion. Reduce in original
+/// run order so equal-key ties remain stable. The reducer admits the two-way
+/// merge including writer and index space before fetching either head.
+/// Unsorted streams instead retain append order and never enter a key merge.
+///
+/// The bound is housekeeping, so a refused merge must not fail a sort that can still finish:
+/// the original runs stay in place, and the next attempt waits for a few more of them. Past
+/// four times the threshold the refusal is final.
+fn reduce_live_runs(
+    schema: &SchemaRef,
+    keys: &SortRunKeys<'_>,
+    runs: &mut Vec<Arc<RunFileReader>>,
+    ctx: &ExecContext<'_>,
+) -> Result<()> {
+    let cap = (ctx.memory_manager().limit_bytes() / (16 * RUN_FIXED_BYTES)).clamp(4, 64);
+    let overflow = runs.len().checked_sub(cap);
+    let due = overflow.is_some_and(|over| over >= 3 * cap || over.is_multiple_of(cap / 4));
+    if !due || keys.is_empty() {
+        return Ok(());
+    }
+    match reduce_sorted_runs(
+        runs.clone(),
+        schema,
+        &keys.dirs(),
+        MergeMode::RawSort,
+        cap / 2,
+        ctx.target_batch_size(),
+        ctx.query_id(),
+        ctx.memory_manager(),
+        ctx.spill_manager(),
+        ctx.stats,
+        ctx.cancelled,
+    ) {
+        Ok(reduced) => *runs = reduced,
+        Err(Error::MemoryLimitExceeded { .. }) if runs.len() < 4 * cap => {}
+        Err(error) => return Err(error),
+    }
+    Ok(())
+}
+
 fn flush_staged_runs_or_split(
     schema: &SchemaRef,
     keys: &SortRunKeys<'_>,
@@ -1007,7 +1050,7 @@ fn flush_staged_runs_or_split(
             runs.extend(run);
             drop(raw);
             drop(staged);
-            Ok(())
+            reduce_live_runs(schema, keys, runs, ctx)
         }
         Err(Error::MemoryLimitExceeded { .. }) if staged.len() > 1 => {
             drop(raw);
@@ -1049,7 +1092,10 @@ fn flush_run_or_split(
     ctx: &ExecContext<'_>,
 ) -> Result<()> {
     match flush_sorted_run(schema, keys, batches, ctx) {
-        Ok(run) => runs.extend(run),
+        Ok(run) => {
+            runs.extend(run);
+            reduce_live_runs(schema, keys, runs, ctx)?;
+        }
         Err(Error::MemoryLimitExceeded { .. }) if batches.len() > 1 => {
             let (left, right) = batches.split_at(batches.len() / 2);
             flush_run_or_split(schema, keys, left, runs, ctx)?;
@@ -1126,6 +1172,7 @@ fn sort_single_row_flush_headroom(
         .saturating_add(max_key.saturating_mul(8))
         .saturating_add(batch.num_columns().saturating_add(1).saturating_mul(1024))
         .saturating_add(spill_schema_bytes(schema))
+        .saturating_add(RUN_FIXED_BYTES)
         .saturating_add(1024)
 }
 
@@ -1519,6 +1566,7 @@ impl SortShared {
         ctx: &ExecContext<'_>,
     ) -> Result<()> {
         self.spilled_runs.extend(local.spilled_runs);
+        reduce_live_runs(schema, keys, &mut self.spilled_runs, ctx)?;
         if local.batches.is_empty() {
             return Ok(());
         }
@@ -2319,7 +2367,7 @@ impl PipelineSink for TopKSink {
                             break;
                         }
                         let mut eb =
-                            r.read_batch_retained(b, ctx.reserve_memory("topk_run_read"))?;
+                            super::pressure::read_block_with_relief(r, b, "topk_run_read", ctx)?;
                         let n = eb.num_rows();
                         if skipped + n <= self.offset {
                             skipped += n;
@@ -3550,6 +3598,86 @@ mod tests {
             matches!(topk_err, Error::SqlExec(_)),
             "expected SqlExec error from TopKSink, got {topk_err:?}"
         );
+    }
+
+    /// An unordered top-k replays spilled runs through `topk_run_read`, which no SQL plan
+    /// reaches. Refuse the read at its first, second, middle and last block, with and without
+    /// an OFFSET. Each run returns the same rows or a clean refusal.
+    #[test]
+    fn unordered_topk_replay_reads_are_exact_or_refused_cleanly() {
+        use crate::exec::spill::memory::{record_admission_labels, refuse_nth_labelled};
+        let schema = arrow_schema_from_types(&[
+            ("k", DataType::Int64, false),
+            ("pad", DataType::VarChar, false),
+        ]);
+        let cfg = ExecutionConfig {
+            memory_limit_bytes: 128 * 1024,
+            worker_threads: 1,
+            target_batch_size: 64,
+            ..ExecutionConfig::default()
+        };
+        for (limit, offset) in [(900, 0), (700, 150)] {
+            let run = || {
+                let stats = AtomicExecutionStats::default();
+                let cancelled = AtomicBool::new(false);
+                let ctx = ExecContext::for_test(&[], &cfg, &stats, &cancelled);
+                let batches = (0..1_000i64)
+                    .collect::<Vec<_>>()
+                    .chunks(50)
+                    .map(|ids| {
+                        let rows: Vec<Vec<Value>> = ids
+                            .iter()
+                            .map(|id| vec![Value::Int64(*id), Value::VarChar("p".repeat(400))])
+                            .collect();
+                        ExecBatch::new(rows_to_record_batch(&schema, &rows).unwrap())
+                    })
+                    .collect();
+                let out = Arc::new(SpoolBuffer::new());
+                let pipe = Pipeline::new(
+                    "unordered_topk",
+                    crate::exec::pipeline::BoxedSource::new(SpoolSource::from_batches(batches)),
+                    vec![],
+                    crate::exec::pipeline::BoxedSink::new(TopKSink::new(
+                        Arc::clone(&schema),
+                        vec![],
+                        limit,
+                        offset,
+                        Arc::clone(&out),
+                    )),
+                );
+                let result = execute_pipeline(&pipe, &ctx).and_then(|()| {
+                    let source = SpoolSource::new_ordered(Arc::clone(&out));
+                    let mut local = source.init_local(&ctx)?;
+                    let mut ids = Vec::new();
+                    while let Some(batch) = source.next_batch(&mut local, &ctx)? {
+                        let mut rows = Vec::new();
+                        batch.append_rows(&mut rows)?;
+                        ids.extend(rows.into_iter().map(|row| row[0].clone()));
+                    }
+                    Ok(ids)
+                });
+                drop((pipe, out));
+                assert_eq!(ctx.memory_manager().used_bytes(), 0);
+                assert_eq!(ctx.spill_manager().active_file_count(), 0);
+                result
+            };
+            let (expected, labels) = record_admission_labels(run);
+            let expected = expected.unwrap();
+            assert_eq!(expected.len(), limit);
+            let reads = labels.iter().filter(|&&l| l == "topk_run_read").count();
+            assert!(reads > 2, "{labels:?}");
+            let mut positions = vec![0, 1, reads / 2, reads - 1];
+            positions.dedup();
+            for nth in positions {
+                let (result, fired) = refuse_nth_labelled("topk_run_read", nth, run);
+                assert!(fired, "read {nth}/{reads}");
+                match result {
+                    Ok(ids) => assert_eq!(ids, expected, "read {nth}"),
+                    Err(Error::MemoryLimitExceeded { .. }) => {}
+                    Err(error) => panic!("read {nth}: {error}"),
+                }
+            }
+        }
     }
 
     #[test]
@@ -5192,6 +5320,85 @@ mod tests {
             drop(spill);
             let _ = std::fs::remove_dir_all(&spill_dir);
         }
+    }
+
+    #[test]
+    fn tiny_sorted_runs_bound_descriptors_before_final_merge() {
+        let (order_by, schema, make_batch, config) = retained_staging_fixture(1024 * 1024);
+        let stats = AtomicExecutionStats::default();
+        let cancelled = AtomicBool::new(false);
+        let ctx = ExecContext::for_test(&[], &config, &stats, &cancelled);
+        let families = Mutex::new(SpillKeyFamilies::new(1));
+        let keys = SortRunKeys {
+            partition_by: &[],
+            order_by: &order_by,
+            order_families: &families,
+        };
+        let mut runs = Vec::new();
+        for i in 0..192 {
+            flush_run_or_split(&schema, &keys, &[make_batch(i, 1)], &mut runs, &ctx).unwrap();
+            assert!(runs.len() < 64);
+            assert!(ctx.memory_manager().used_bytes() >= runs.len() * RUN_FIXED_BYTES);
+        }
+        assert_eq!(runs.iter().map(|r| r.row_count()).sum::<u64>(), 192);
+        drop(runs);
+        assert_eq!(ctx.memory_manager().used_bytes(), 0);
+        assert_eq!(ctx.spill_manager().active_file_count(), 0);
+    }
+
+    /// Bounding the live runs is optional. While a competitor refuses the merge, every run
+    /// stays in place, and the next attempt after the release reduces them.
+    #[test]
+    fn a_refused_live_reduction_keeps_every_run_and_retries_later() {
+        let (order_by, schema, make_batch, config) = retained_staging_fixture(1024 * 1024);
+        let stats = AtomicExecutionStats::default();
+        let cancelled = AtomicBool::new(false);
+        let ctx = ExecContext::for_test(&[], &config, &stats, &cancelled);
+        let families = Mutex::new(SpillKeyFamilies::new(1));
+        let keys = SortRunKeys {
+            partition_by: &[],
+            order_by: &order_by,
+            order_families: &families,
+        };
+        let mut runs = Vec::new();
+        let flush = |i: i64, runs: &mut Vec<_>| {
+            flush_run_or_split(&schema, &keys, &[make_batch(i, 1)], runs, &ctx).unwrap();
+        };
+        while runs.len() < 63 {
+            flush(runs.len() as i64, &mut runs);
+        }
+        let total = |runs: &[Arc<RunFileReader>]| runs.iter().map(|r| r.row_count()).sum::<u64>();
+        // The 64th run is due for a merge. Take every free byte as the merge starts.
+        let mem = Arc::clone(ctx.memory_manager());
+        let mut last = Vec::new();
+        assert!(
+            flush_sorted_run(&schema, &keys, &[make_batch(63, 1)], &ctx)
+                .map(|run| last.extend(run))
+                .is_ok()
+        );
+        runs.append(&mut last);
+        let mut competitor = mem.reserve("competitor", None);
+        competitor.try_grow(mem.available_bytes()).unwrap();
+        let files = ctx.spill_manager().active_file_count();
+        reduce_live_runs(&schema, &keys, &mut runs, &ctx).unwrap();
+        assert_eq!((runs.len(), total(&runs)), (64, 64));
+        assert_eq!(ctx.spill_manager().active_file_count(), files);
+        drop(competitor);
+        for i in 64..80 {
+            flush(i, &mut runs);
+        }
+        assert!(runs.len() <= 64, "{} runs after the release", runs.len());
+        assert_eq!(total(&runs), 80);
+        // Past four times the threshold the refusal surfaces, still without losing a run.
+        let mut many: Vec<_> = runs.iter().cycle().take(256).cloned().collect();
+        let mut competitor = mem.reserve("competitor", None);
+        competitor.try_grow(mem.available_bytes()).unwrap();
+        let result = reduce_live_runs(&schema, &keys, &mut many, &ctx);
+        assert!(matches!(result, Err(Error::MemoryLimitExceeded { .. })));
+        assert_eq!(many.len(), 256);
+        drop((many, competitor, runs));
+        assert_eq!(mem.used_bytes(), 0);
+        assert_eq!(ctx.spill_manager().active_file_count(), 0);
     }
 
     #[test]

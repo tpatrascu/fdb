@@ -121,8 +121,17 @@ impl CdcReader {
         &mut self,
         memory: &Arc<MemoryManager>,
     ) -> Result<AdmittedReadOutcome> {
+        self.next_batch_through(memory, u64::MAX)
+    }
+
+    /// Check the cut before reading the body, even when skipping unrelated commits.
+    pub(crate) fn next_batch_through(
+        &mut self,
+        memory: &Arc<MemoryManager>,
+        through: u64,
+    ) -> Result<AdmittedReadOutcome> {
         match &mut self.inner {
-            CdcReaderInner::Log(r) => r.next_batch_admitted(memory),
+            CdcReaderInner::Log(r) => r.next_batch_admitted(memory, through),
             CdcReaderInner::View(_) => Err(Error::Unsupported(
                 "next_batch_admitted is only supported for log-backed CdcReader".into(),
             )),
@@ -222,11 +231,18 @@ impl LogCdcReader {
         }
     }
 
-    fn next_batch_admitted(&mut self, memory: &Arc<MemoryManager>) -> Result<AdmittedReadOutcome> {
+    fn next_batch_admitted(
+        &mut self,
+        memory: &Arc<MemoryManager>,
+        through: u64,
+    ) -> Result<AdmittedReadOutcome> {
         loop {
             let Some(hdr) = self.peek_next_frame_header()? else {
                 return Ok(AdmittedReadOutcome::Empty);
             };
+            if hdr.commit_ts > through {
+                return Ok(AdmittedReadOutcome::Empty);
+            }
             if hdr.commit_ts < self.next_commit_ts {
                 if let Some(seg) = self.current_seg.as_mut() {
                     seg.skip_frame(&hdr);
@@ -320,13 +336,14 @@ impl LogCdcReader {
                 continue;
             }
 
-            let retained_bytes: usize = filtered
+            let retained_bytes = filtered
                 .iter()
                 .map(|e| match e {
                     CdcEntry::ZSetDelta { delta, .. } => exec_batch_memory_bytes(delta),
                     CdcEntry::Ddl(_) | CdcEntry::ViewZSetDelta { .. } => 0,
                 })
-                .sum();
+                .sum::<usize>()
+                .saturating_add(filtered.capacity().saturating_mul(size_of::<CdcEntry>()));
             if frame_res.reserved() > retained_bytes {
                 frame_res.shrink(frame_res.reserved() - retained_bytes);
             } else if retained_bytes > frame_res.reserved() {

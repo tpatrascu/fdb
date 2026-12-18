@@ -656,6 +656,8 @@ In the logical plan, `index=idx_cat_price(eq=1, range=(true,true))` shows 1 equa
 
 `execute_prepared(&stmt, params)` validates these stamps in place and executes with zero re-parsing or re-planning. If a referenced table is altered (`ALTER TABLE`) or dropped (`DROP TABLE`), a referenced index is dropped (`DROP INDEX`), or a referenced materialized view is dropped or recreated, `execute_prepared` returns `Error::SqlExec` instead of reading stale metadata. Incremental row changes to tables or views preserve the binding.
 
+For a costed parameterized index range, `EXPLAIN` marks the provisional choice with `recheck_at_bind`. After stamp validation, execution estimates the concrete index bounds against current table statistics and chooses between the index and a PAX scan. Both retain the residual filters. If estimates are unavailable, execution keeps the planned choice.
+
 ### Diagnosing prepared statement invalidation
 
 When `execute_prepared` returns `Error::SqlExec`, check whether the message begins with `prepared statement invalidated:` (stale table, index, or view binding) or `prepared statement belongs to a different database handle` (including a database reopened at the same path). Re-prepare the SQL against the current catalog and adjust the query if the schema changed.

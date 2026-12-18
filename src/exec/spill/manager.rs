@@ -470,7 +470,9 @@ fn is_spill_file_name(name: &str) -> bool {
         .strip_prefix("x_")
         .and_then(|name| name.strip_suffix(".idx"))
         .is_some_and(is_spill_number);
-    query_run || spine_run || index_spool
+    let unmanaged = super::run_index::parse_unmanaged_file_name(name)
+        .is_some_and(|(pid, uid)| [pid, uid].into_iter().all(is_spill_number));
+    query_run || spine_run || index_spool || unmanaged
 }
 
 fn is_spill_number(number: &str) -> bool {
@@ -533,6 +535,8 @@ mod tests {
         std::fs::write(&orphan, b"stale").unwrap();
         std::fs::write(&orphan_spine, b"stale spine").unwrap();
         std::fs::write(&orphan_index, b"stale index").unwrap();
+        let orphan_locations = tmp.join("l_4242_7.loc");
+        std::fs::write(&orphan_locations, b"stale locations").unwrap();
         std::fs::write(&keep, b"important").unwrap();
         std::fs::create_dir_all(&keep_dir).unwrap();
         let checkpoint_spine = keep_dir.join("run_1.spine");
@@ -548,6 +552,7 @@ mod tests {
             !orphan_index.exists(),
             "orphan x_*.idx should be swept on open"
         );
+        assert!(!orphan_locations.exists(), "orphan l_*.loc should be swept");
         assert!(keep.exists(), "unrelated file must not be touched");
         assert!(
             checkpoint_spine.exists(),

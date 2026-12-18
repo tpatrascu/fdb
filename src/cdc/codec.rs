@@ -1219,6 +1219,11 @@ where
         )));
     }
 
+    // Raw and coalesced entry vectors overlap. The group vector starts
+    // with one slot and may grow geometrically while both are alive.
+    let metadata = count.saturating_mul(2 * size_of::<CdcEntry>() + 2 * size_of::<ExecBatch>());
+    *peak_frame_needed = (*peak_frame_needed).max(reservation.reserved().saturating_add(metadata));
+    reservation.try_grow(metadata)?;
     let mut raw_entries: Vec<CdcEntry> = Vec::with_capacity(count);
     for _ in 0..count {
         let tag = read_u8(&mut cur)?;

@@ -21,6 +21,7 @@ use crate::btree::{
 };
 use crate::cdc::codec::{encode_cdc_entry, pack_frame_entries};
 use crate::cdc::log::CdcAppendTicket;
+use crate::cdc::reader::{AdmittedCdcBatch, AdmittedReadOutcome};
 use crate::cdc::{
     CdcConfig, CdcDdlEvent, CdcDegradation, CdcEntry, CdcLog, CdcReader, CdcSlot, CdcStats,
     MAX_FRAME_PAYLOAD_LEN, consolidate_pending_deltas,
@@ -30,13 +31,14 @@ use crate::dbsp::circuit::{
 };
 use crate::dbsp::ops::SpineFactory;
 use crate::dbsp::view::{
-    MaterializedView, RetiredViewResources, ViewRegistry, concat_table_deltas,
-    spawn_async_view_worker,
+    MaterializedView, RetiredViewResources, ViewCdcSubscription, ViewRegistry,
+    build_burst_table_deltas, cdc_burst_byte_cap, count_cdc_batch_rows,
+    estimate_burst_concat_bytes, spawn_async_view_worker,
 };
 use crate::error::{Error, Result};
 use crate::exec::batch::ExecBatch;
 use crate::exec::pipeline::ExecThreadPool;
-use crate::exec::spill::{RunFdPool, SpineSnapshot};
+use crate::exec::spill::{ReservationKind, RunFdPool, SpineSnapshot};
 use crate::exec::{
     ArrowPaxBatch, AtomicExecutionStats, ExecutionConfig, MemoryManager, OwnedPaxCursor,
     PaxCursorTable, PaxRangeCursor, PaxScanConfig, SpillManager,
@@ -126,6 +128,48 @@ impl Default for DbConfig {
     }
 }
 
+/// Cumulative view creation work on this database handle. Times are summed
+/// across attempts, so concurrent scans may overlap. Replay bytes count the
+/// admitted frames and metadata consumed, including work on discarded seeds.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct ViewSeedStats {
+    pub gate_time: Duration,
+    /// Longest single hold of the write gate, and so the longest stall a writer can see.
+    pub max_gate_time: Duration,
+    pub off_gate_time: Duration,
+    pub max_commit_lag: u64,
+    /// Most CDC frame bytes appended but not yet replayed when a catch-up round began.
+    pub max_lag_bytes: u64,
+    pub replay_bytes: usize,
+    pub replay_frames: usize,
+    pub pressure_retries: u64,
+    pub fresh_snapshots: u64,
+    /// Tails replayed under the gate: short ones, and ones that writers kept from shrinking.
+    pub gated_tail_replays: u64,
+    pub gated_enrollment_failures: u64,
+    pub gated_history_gaps: u64,
+    pub gated_long_tails: u64,
+}
+
+struct SeedTimer<'a> {
+    stats: &'a Mutex<ViewSeedStats>,
+    start: Instant,
+    gated: bool,
+}
+
+impl Drop for SeedTimer<'_> {
+    fn drop(&mut self) {
+        let elapsed = self.start.elapsed();
+        let mut stats = self.stats.lock().unwrap();
+        if self.gated {
+            stats.gate_time += elapsed;
+            stats.max_gate_time = stats.max_gate_time.max(elapsed);
+        } else {
+            stats.off_gate_time += elapsed;
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct DatabaseStats {
     pub page_size: usize,
@@ -140,6 +184,7 @@ pub struct DatabaseStats {
     pub wal: WalStats,
     pub cdc: CdcStats,
     pub spine_compactions: u64,
+    pub view_seeds: ViewSeedStats,
 }
 
 struct CommitPublishState {
@@ -179,6 +224,9 @@ pub struct Database {
     /// Shared read lock held by concurrent commits; exclusive write lock held by DDL and view
     /// registration/drop to drain in-flight commits cleanly.
     commit_ddl_gate: RwLock<()>,
+    seed_admission: Mutex<SeedAdmission>,
+    seed_changed: Condvar,
+    view_seeds: Mutex<ViewSeedStats>,
     /// Stage 1 lock: assigns monotonic `commit_ts` and appends `WalRecord::TxnCommit` in order.
     commit_assign_lock: Mutex<()>,
     /// Stage 3 sequencer: publishes `TxnStatus::Committed` and applies DBSP views in strict `commit_ts` order.
@@ -230,6 +278,16 @@ pub struct Database {
     /// the snapshot scan.
     #[cfg(test)]
     test_view_seed_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// Called by each seed just before it takes the gates to register, with the zero-based
+    /// call number.
+    #[cfg(test)]
+    #[allow(clippy::type_complexity)]
+    test_seed_register_hook: Mutex<Option<Box<dyn FnMut(usize) + Send>>>,
+    #[cfg(test)]
+    test_seed_register_calls: std::sync::atomic::AtomicUsize,
+    /// Cancellation flag of the last circuit lowered for a view.
+    #[cfg(test)]
+    test_seed_cancel: Mutex<Option<Arc<std::sync::atomic::AtomicBool>>>,
     /// Runs once before the next DDL CDC append with `(published_frontier, ddl_ts)`.
     #[cfg(test)]
     test_before_ddl_cdc_append_hook: Mutex<Option<BeforeDdlCdcAppendHook>>,
@@ -309,14 +367,21 @@ impl Drop for PendingDdlFrame<'_> {
     }
 }
 
-/// Rounds of unlocked CDC replay a seeding `Sync` view runs before taking the gate for the
-/// final tail.
-const VIEW_SEED_CATCH_UP_ROUNDS: usize = 8;
-/// A round that replays at most this many frames ends unlocked replay: the rest is replayed
-/// under the gate.
-const VIEW_SEED_GATED_TAIL_FRAMES: usize = 16;
+/// Limit unlocked retries under memory pressure per snapshot.
+const VIEW_SEED_PRESSURE_ROUNDS: usize = 8;
+/// Unlocked catch-up rounds that may fail to shrink the lag by a quarter before the rest of
+/// the tail is replayed under the gate. Rounds that do shrink it are free for writers.
+const VIEW_SEED_STALLED_ROUNDS: usize = 2;
+/// Every unlocked catch-up round of one snapshot, shrinking or not.
+const VIEW_SEED_CATCH_UP_ROUNDS: usize = 64;
 /// Frames coalesced into one seeding replay step.
 const VIEW_SEED_STEP_FRAMES: usize = 256;
+
+#[derive(Default)]
+struct SeedAdmission {
+    pins: HashSet<TxnId>,
+    waiting_ddl: usize,
+}
 
 /// History a view under construction pins while it seeds without `commit_ddl_gate`: the
 /// read-only MVCC transaction its snapshot belongs to, and the CDC view watermark that keeps
@@ -331,7 +396,10 @@ struct ViewSeedPin<'a> {
 impl ViewSeedPin<'_> {
     fn finish_txn(&mut self) {
         if let Some(txn) = self.txn.take() {
+            let mut admission = self.db.seed_admission.lock().unwrap();
             self.db.txn_mgr.finish_readonly(txn);
+            admission.pins.remove(&txn);
+            self.db.seed_changed.notify_all();
         }
     }
 }
@@ -610,6 +678,9 @@ impl Database {
             catalog_persist_lock: Mutex::new(()),
             checkpoint_gate,
             commit_ddl_gate: RwLock::new(()),
+            seed_admission: Mutex::new(SeedAdmission::default()),
+            seed_changed: Condvar::new(),
+            view_seeds: Mutex::default(),
             commit_assign_lock: Mutex::new(()),
             commit_publish_state: Mutex::new(CommitPublishState { next_publish_ts }),
             commit_publish_cv: Condvar::new(),
@@ -627,6 +698,12 @@ impl Database {
             test_async_worker_start_hook: Mutex::new(None),
             #[cfg(test)]
             test_view_seed_hook: Mutex::new(None),
+            #[cfg(test)]
+            test_seed_register_hook: Mutex::new(None),
+            #[cfg(test)]
+            test_seed_register_calls: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(test)]
+            test_seed_cancel: Mutex::new(None),
             #[cfg(test)]
             test_before_ddl_cdc_append_hook: Mutex::new(None),
             #[cfg(test)]
@@ -949,6 +1026,7 @@ impl Database {
             wal: self.wal.stats(),
             cdc: self.cdc.stats(),
             spine_compactions: self.spine_compactions.load(AtomicOrdering::Relaxed),
+            view_seeds: *self.view_seeds.lock().unwrap(),
         }
     }
 
@@ -1204,8 +1282,7 @@ impl Database {
         unique: bool,
         is_primary: bool,
     ) -> Result<IndexId> {
-        let _checkpoint = self.checkpoint_gate.write().unwrap();
-        let _commit_order = self.commit_ddl_gate.write().unwrap();
+        let (_checkpoint, _commit_order) = self.ddl_after_seeds();
         let _persist = self.catalog_persist_lock.lock().unwrap();
         let name = name.into();
         if self.txn_mgr.has_active_txns() {
@@ -1353,8 +1430,7 @@ impl Database {
     /// Drop a secondary index, persist the updated catalog, and reclaim all its B+ tree pages.
     /// Rejects dropping while any transaction is active or if the index backs a PRIMARY KEY.
     pub fn drop_index(&self, name: &str) -> Result<()> {
-        let _checkpoint = self.checkpoint_gate.write().unwrap();
-        let _commit_order = self.commit_ddl_gate.write().unwrap();
+        let (_checkpoint, _commit_order) = self.ddl_after_seeds();
         let _persist = self.catalog_persist_lock.lock().unwrap();
         if self.txn_mgr.has_active_txns() {
             return Err(Error::SqlExec(format!(
@@ -1567,13 +1643,66 @@ impl Database {
             .contains_key(name)
     }
 
+    /// Queue before taking either gate. Leave user transaction refusal to the
+    /// caller. If only seeds remain, release both gates before parking so their
+    /// scans and unrelated commits can finish. Recheck under both gates.
+    fn ddl_after_seeds(
+        &self,
+    ) -> (
+        std::sync::RwLockWriteGuard<'_, ()>,
+        std::sync::RwLockWriteGuard<'_, ()>,
+    ) {
+        self.seed_admission.lock().unwrap().waiting_ddl += 1;
+        loop {
+            let checkpoint = self.checkpoint_gate.write().unwrap();
+            let order = self.commit_ddl_gate.write().unwrap();
+            let mut admission = self.seed_admission.lock().unwrap();
+            if admission.pins.is_empty() || self.txn_mgr.has_active_except(&admission.pins) {
+                admission.waiting_ddl -= 1;
+                self.seed_changed.notify_all();
+                return (checkpoint, order);
+            }
+            drop(order);
+            drop(checkpoint);
+            #[cfg(test)]
+            self.seed_changed.notify_all();
+            drop(
+                self.seed_changed
+                    .wait_while(admission, |a| !a.pins.is_empty())
+                    .unwrap(),
+            );
+        }
+    }
+
+    fn begin_seed(
+        &self,
+    ) -> (
+        std::sync::RwLockReadGuard<'_, ()>,
+        std::sync::RwLockWriteGuard<'_, ()>,
+    ) {
+        loop {
+            let checkpoint = self.checkpoint_gate.read().unwrap();
+            let order = self.commit_ddl_gate.write().unwrap();
+            let admission = self.seed_admission.lock().unwrap();
+            if admission.waiting_ddl == 0 {
+                return (checkpoint, order);
+            }
+            drop(order);
+            drop(checkpoint);
+            drop(
+                self.seed_changed
+                    .wait_while(admission, |a| a.waiting_ddl != 0)
+                    .unwrap(),
+            );
+        }
+    }
+
     /// Drop a table, persist the updated catalog, and reclaim its B+ tree and overflow pages.
     /// Rejects dropping while any transaction is active or while DBSP materialized views depend on it.
     pub fn drop_table(&self, name: &str) -> Result<()> {
         // Exclude transaction admission, commits and abort cleanup, as well as
         // standalone scans and maintenance, through physical reclamation.
-        let _checkpoint = self.checkpoint_gate.write().unwrap();
-        let _commit_order = self.commit_ddl_gate.write().unwrap();
+        let (_checkpoint, _commit_order) = self.ddl_after_seeds();
         let _persist = self.catalog_persist_lock.lock().unwrap();
         if self.txn_mgr.has_active_txns() {
             return Err(Error::SqlExec(format!(
@@ -1681,12 +1810,12 @@ impl Database {
         // worker may be deep in a step. Commit to the drop and cancel the view first, so the
         // exclusive gate below does not wait for a long step: in-flight commits skip the view
         // and the worker abandons its step unpublished.
-        if self.views.begin_drop(name)?.is_none() {
+        let Some(target) = self.views.begin_drop(name)? else {
             return Ok(false);
-        }
+        };
         let removed = {
             let _commit_order = self.commit_ddl_gate.write().unwrap();
-            self.views.drop_view(name)?
+            self.views.finish_drop(&target)?
         };
         if let Some(view) = removed {
             view.mark_dropped_and_close_cdc();
@@ -1903,19 +2032,16 @@ impl Database {
     ///
     /// * **Phase A** (`commit_ddl_gate.write()`, brief): validate the name and plan stamps, lower
     ///   the circuit, arm delta recording, open a read-only MVCC transaction at the latest
-    ///   published commit `seed_ts` (it pins MVCC history and makes `drop_table` and index DDL
-    ///   refuse until the scan ends), and pin the CDC log at `seed_ts` with a view watermark, so
+    ///   published commit `seed_ts` (it pins MVCC history until the scan ends), and pin the CDC log at `seed_ts` with a view watermark, so
     ///   every later commit over a source table records a frame that GC cannot reclaim.
-    /// * **Phase B** (no gate): bootstrap the circuit from the `seed_ts` snapshot. A `Sync`
-    ///   view then replays the CDC frames committed meanwhile, in a few bounded rounds, so the
-    ///   final gated tail stays short.
-    /// * **Phase C** (`commit_ddl_gate.write()`): re-validate the name and stamps, replay the
-    ///   last frames up to the latest commit (a `Sync` view) or start the worker from
-    ///   `seed_ts + 1` (an `Async` view), and register. If the CDC tail cannot be proven
-    ///   gap-free (a lost frame or a degraded log), the view is re-seeded here, under the gate.
+    /// * **Phase B** (no gate): bootstrap once per snapshot, replaying complete
+    ///   commits through a sampled publication frontier for Sync views.
+    /// * **Phase C** (`commit_ddl_gate.write()`): recheck the name, stamps and
+    ///   continuity. A new tail sends us back to B. On lost history, retry
+    ///   one fresh snapshot if healthy, then reseed under the gate. Async
+    ///   views start their worker from `seed_ts + 1` before registration.
     ///
-    /// A `Sync` view over other `Sync` views is seeded entirely under the gate: its upstream
-    /// views publish inside commits and have no replayable history.
+    /// Chained Sync inputs enroll snapshot-plus-delta readers at the same cut.
     pub(crate) fn create_materialized_view_from_graph(
         &self,
         name: &str,
@@ -1933,8 +2059,13 @@ impl Database {
         let direct_source_view_ids = view_stamps.keys().copied().collect::<Vec<_>>();
 
         // ---- Phase A ----
-        let checkpoint = self.checkpoint_gate.read().unwrap();
-        let commit_lock = self.commit_ddl_gate.write().unwrap();
+        let timer = |gated| SeedTimer {
+            stats: &self.view_seeds,
+            start: Instant::now(),
+            gated,
+        };
+        let (checkpoint, commit_lock) = self.begin_seed();
+        let mut setup = timer(true);
         if let Some(existing) = self.check_new_view_name(name, if_not_exists)? {
             return Ok(existing);
         }
@@ -1950,145 +2081,315 @@ impl Database {
             self.lower_view_circuit(&effective_graph, &meta, refresh_mode, &table_stamps)?;
         let view_id = self.allocate_view_id()?;
 
-        if refresh_mode == ViewRefreshMode::Sync && !circuit.source_view_ids().is_empty() {
-            let seed_ts = self.seed_view_circuit_locked(&mut circuit)?;
-            let view = self.new_materialized_view(
-                view_id,
-                name,
-                sql_definition,
-                refresh_mode,
-                direct_source_view_ids,
-                effective_graph,
-                circuit,
-                seed_ts,
-                stats,
-            );
-            self.arm_delta_recording();
-            self.views.register(Arc::clone(&view))?;
-            return Ok(view);
-        }
-
-        self.arm_delta_recording();
-        let snapshot = {
-            let _pub_st = self.lock_commit_publish_state();
-            self.txn_mgr.begin()
-        };
-        let seed_ts = snapshot.read_ts;
-        let mut pin = ViewSeedPin {
-            db: self,
-            txn: Some(snapshot.own_txn_id),
-            watermark: Some(view_id),
-        };
-        self.cdc.update_view_watermark(view_id, seed_ts);
-        // `commit_ddl_gate.write()` is held and `seed_ts` is the latest published commit, so a
-        // frameless commit right after the seed is not lost history (F-003).
-        self.cdc.note_recording_armed_at(seed_ts)?;
-        let source_tables = circuit.source_table_ids().to_vec();
-        let mut reader = CdcReader::new(
-            Arc::clone(&self.cdc),
-            seed_ts.saturating_add(1),
-            Some(format!("view:{name}")),
-            Some(source_tables),
-        )?;
-        drop(commit_lock);
-        drop(checkpoint);
-
-        // ---- Phase B ----
-        #[cfg(test)]
-        {
-            // Bound first: the guard must not be held while the hook re-enters `self`.
-            let hook = self.test_view_seed_hook.lock().unwrap().take();
-            if let Some(hook) = hook {
-                hook();
+        let mut retries = 0;
+        let mut gates = (checkpoint, commit_lock);
+        'snapshot: loop {
+            let (checkpoint, commit_lock) = gates;
+            let mut upstream = HashMap::new();
+            let mut subscriptions = HashMap::new();
+            for id in circuit.source_view_ids() {
+                let view = self
+                    .views
+                    .get_view_by_id(*id)
+                    .ok_or_else(|| Error::SqlPlan("stale upstream materialized view".into()))?;
+                let (sub, snap) = match view.open_cdc_subscription_with_snapshot() {
+                    Ok(pair) => pair,
+                    Err(Error::MemoryLimitExceeded { .. }) => {
+                        drop((upstream, subscriptions));
+                        self.view_seeds.lock().unwrap().gated_enrollment_failures += 1;
+                        let seed_ts = self.seed_view_circuit_locked(&mut circuit)?;
+                        let view = self.new_materialized_view(
+                            view_id,
+                            name,
+                            sql_definition,
+                            refresh_mode,
+                            direct_source_view_ids,
+                            effective_graph,
+                            circuit,
+                            seed_ts,
+                            stats,
+                        );
+                        self.arm_delta_recording();
+                        self.views.register(Arc::clone(&view))?;
+                        return Ok(view);
+                    }
+                    Err(err) => return Err(err),
+                };
+                upstream.insert(*id, snap);
+                subscriptions.insert(*id, sub);
             }
-        }
-        self.bootstrap_view_circuit(&mut circuit, &snapshot, &HashMap::new())?;
-        // The scan is done: let DDL that refuses while transactions are active proceed. The CDC
-        // watermark keeps pinning the tail.
-        pin.finish_txn();
-        if refresh_mode == ViewRefreshMode::Sync {
-            for _ in 0..VIEW_SEED_CATCH_UP_ROUNDS {
-                let applied =
-                    self.replay_view_seed_tail(&mut circuit, &mut reader, &table_stamps)?;
-                if applied <= VIEW_SEED_GATED_TAIL_FRAMES {
-                    break;
+            self.arm_delta_recording();
+            let snapshot = {
+                let _pub_st = self.lock_commit_publish_state();
+                self.txn_mgr.begin()
+            };
+            let seed_ts = snapshot.read_ts;
+            self.seed_admission
+                .lock()
+                .unwrap()
+                .pins
+                .insert(snapshot.own_txn_id);
+            let mut pin = ViewSeedPin {
+                db: self,
+                txn: Some(snapshot.own_txn_id),
+                watermark: Some(view_id),
+            };
+            self.cdc.update_view_watermark(view_id, seed_ts);
+            let mut applied_bytes = self.cdc.bytes_appended();
+            // `commit_ddl_gate.write()` is held and `seed_ts` is the latest published commit, so a
+            // frameless commit right after the seed is not lost history (F-003).
+            self.cdc.note_recording_armed_at(seed_ts)?;
+            let source_tables = circuit.source_table_ids().to_vec();
+            let mut reader = CdcReader::new(
+                Arc::clone(&self.cdc),
+                seed_ts.saturating_add(1),
+                Some(format!("view:{name}")),
+                Some(source_tables),
+            )?;
+            drop(commit_lock);
+            drop(checkpoint);
+
+            drop(setup);
+            let mut work = timer(false);
+            // ---- Phase B ----
+            #[cfg(test)]
+            {
+                // Bound first: the guard must not be held while the hook re-enters `self`.
+                let hook = self.test_view_seed_hook.lock().unwrap().take();
+                if let Some(hook) = hook {
+                    hook();
                 }
             }
-        }
+            self.bootstrap_view_circuit(&mut circuit, &snapshot, &upstream)?;
+            drop(upstream);
+            pin.finish_txn();
+            let mut complete = true;
+            let (mut rounds, mut stalled, mut pressure_rounds) = (0, 0, 0);
+            let mut last_lag = u64::MAX;
+            let mut applied_ts = seed_ts;
+            let mut previous_pressure = None;
+            loop {
+                // Publication includes all Sync queues, even those with no matching event.
+                // Read only to this cut. The cursor may skip unrelated commits.
+                if refresh_mode == ViewRefreshMode::Sync {
+                    // Sampled before the cut, so a frame that lands in between still counts
+                    // as lag in the next round.
+                    let logged_bytes = self.cdc.bytes_appended();
+                    let cut = self.published_view_frontier();
+                    {
+                        let mut stats = self.view_seeds.lock().unwrap();
+                        stats.max_lag_bytes = stats
+                            .max_lag_bytes
+                            .max(logged_bytes.saturating_sub(applied_bytes));
+                        stats.max_commit_lag =
+                            stats.max_commit_lag.max(cut.saturating_sub(applied_ts));
+                    }
+                    let (_, gap) = self.cdc.observed_frontier().resolve(applied_ts);
+                    complete = gap.is_none() && !self.cdc.is_degraded();
+                    if complete {
+                        match self.replay_view_seed_tail(
+                            &mut circuit,
+                            &mut reader,
+                            &table_stamps,
+                            cut,
+                            &mut subscriptions,
+                        ) {
+                            Ok(_) => {
+                                applied_ts = cut;
+                                applied_bytes = logged_bytes;
+                                previous_pressure = None;
+                            }
+                            Err(Error::CdcSlotExpired { .. }) => complete = false,
+                            Err(err @ Error::MemoryLimitExceeded { .. })
+                                if pressure_rounds < VIEW_SEED_PRESSURE_ROUNDS =>
+                            {
+                                let used = self.memory_mgr.used_bytes();
+                                // Retry the untouched boundary once before parking. The
+                                // blocker may have released between denial and this sample.
+                                if previous_pressure.replace(reader.position())
+                                    == Some(reader.position())
+                                    && (used == 0
+                                        || !self.memory_mgr.wait_for_view_memory(
+                                            used,
+                                            Duration::from_millis(100),
+                                            circuit.cancellation(),
+                                        ))
+                                {
+                                    return Err(err);
+                                }
+                                self.view_seeds.lock().unwrap().pressure_retries += 1;
+                                pressure_rounds += 1;
+                                continue;
+                            }
+                            Err(err) => return Err(err),
+                        }
+                    }
+                }
 
-        // ---- Phase C ----
-        let _checkpoint = self.checkpoint_gate.read().unwrap();
-        let _commit_lock = self.commit_ddl_gate.write().unwrap();
-        if let Some(existing) = self.check_new_view_name(name, if_not_exists)? {
-            return Ok(existing);
-        }
-        self.validate_view_plan_stamps(&table_stamps, &view_stamps)?;
+                drop(work);
+                #[cfg(test)]
+                {
+                    // Taken out while it runs, so commits it makes can re-enter `self`.
+                    let hook = self.test_seed_register_hook.lock().unwrap().take();
+                    if let Some(mut hook) = hook {
+                        hook(
+                            self.test_seed_register_calls
+                                .fetch_add(1, AtomicOrdering::Relaxed),
+                        );
+                        *self.test_seed_register_hook.lock().unwrap() = Some(hook);
+                    }
+                }
+                // ---- Phase C ----
+                let _checkpoint = self.checkpoint_gate.read().unwrap();
+                let _commit_lock = self.commit_ddl_gate.write().unwrap();
+                let registration = timer(true);
+                if let Some(existing) = self.check_new_view_name(name, if_not_exists)? {
+                    return Ok(existing);
+                }
+                self.validate_view_plan_stamps(&table_stamps, &view_stamps)?;
 
-        if refresh_mode == ViewRefreshMode::Async {
-            let view = self.new_materialized_view(
-                view_id,
-                name,
-                sql_definition,
-                refresh_mode,
-                direct_source_view_ids,
-                effective_graph,
-                circuit,
-                seed_ts,
-                stats,
-            );
-            // The watermark pinned at `seed_ts` now belongs to the worker.
-            pin.watermark = None;
-            #[cfg(test)]
-            if let Some(hook) = self.test_async_worker_start_hook.lock().unwrap().take() {
-                view.set_test_async_start_hook(hook);
-            }
-            if let Err(e) =
-                spawn_async_view_worker(Arc::clone(&view), Arc::clone(&self.cdc), reader)
-            {
-                self.cdc.remove_view_watermark(view_id);
-                return Err(e);
-            }
-            if let Err(e) = self.views.register(Arc::clone(&view)) {
-                view.mark_dropped_and_close_cdc();
-                view.stop_and_join_async_worker(&self.cdc);
-                self.cdc.remove_view_watermark(view_id);
-                return Err(e);
-            }
-            return Ok(view);
-        }
+                if refresh_mode == ViewRefreshMode::Async {
+                    let view = self.new_materialized_view(
+                        view_id,
+                        name,
+                        sql_definition,
+                        refresh_mode,
+                        direct_source_view_ids,
+                        effective_graph,
+                        circuit,
+                        seed_ts,
+                        stats,
+                    );
+                    // The watermark pinned at `seed_ts` now belongs to the worker.
+                    pin.watermark = None;
+                    #[cfg(test)]
+                    if let Some(hook) = self.test_async_worker_start_hook.lock().unwrap().take() {
+                        view.set_test_async_start_hook(hook);
+                    }
+                    if let Err(e) = spawn_async_view_worker(
+                        Arc::clone(&view),
+                        Arc::clone(&self.cdc),
+                        reader,
+                        Arc::clone(self.views.async_gate()),
+                    ) {
+                        self.cdc.remove_view_watermark(view_id);
+                        return Err(e);
+                    }
+                    if let Err(e) = self.views.register(Arc::clone(&view)) {
+                        view.mark_dropped_and_close_cdc();
+                        view.stop_and_join_async_worker(&self.cdc);
+                        self.cdc.remove_view_watermark(view_id);
+                        return Err(e);
+                    }
+                    return Ok(view);
+                }
 
-        // Every commit is published and has appended its frame: replay the rest, then prove the
-        // replayed tail gap-free up to the latest commit.
-        self.replay_view_seed_tail(&mut circuit, &mut reader, &table_stamps)?;
-        let latest = self.latest_commit_ts();
-        let (caught_up, gap) = self.cdc.observed_frontier().resolve(reader.position());
-        // A degraded log may have refused frames without recording them as lost: re-seed.
-        let complete =
-            gap.is_none() && caught_up.max(reader.position()) >= latest && !self.cdc.is_degraded();
-        let seeded_at = if complete {
-            latest
-        } else {
-            circuit =
-                self.lower_view_circuit(&effective_graph, &meta, refresh_mode, &table_stamps)?;
-            self.seed_view_circuit_locked(&mut circuit)?
-        };
-        drop(reader);
-        let view = self.new_materialized_view(
-            view_id,
-            name,
-            sql_definition,
-            refresh_mode,
-            direct_source_view_ids,
-            effective_graph,
-            circuit,
-            seeded_at,
-            stats,
-        );
-        self.views.register(Arc::clone(&view))?;
-        // Registered: later commits step the view synchronously. `pin` drops the temporary
-        // watermark while the gate is still held.
-        drop(pin);
-        Ok(view)
+                let latest = self.latest_commit_ts();
+                if complete && latest > applied_ts {
+                    let lag = latest - applied_ts;
+                    let lag_bytes = self.cdc.bytes_appended().saturating_sub(applied_bytes);
+                    let short = lag <= VIEW_SEED_STEP_FRAMES as u64
+                        && lag_bytes <= cdc_burst_byte_cap(&self.memory_mgr) as u64;
+                    {
+                        let mut stats = self.view_seeds.lock().unwrap();
+                        stats.max_commit_lag = stats.max_commit_lag.max(lag);
+                        stats.max_lag_bytes = stats.max_lag_bytes.max(lag_bytes);
+                    }
+                    rounds += 1;
+                    if lag.saturating_mul(4) > last_lag.saturating_mul(3) {
+                        stalled += 1;
+                    }
+                    last_lag = lag;
+                    if !short
+                        && stalled < VIEW_SEED_STALLED_ROUNDS
+                        && rounds < VIEW_SEED_CATCH_UP_ROUNDS
+                    {
+                        drop(_commit_lock);
+                        drop(_checkpoint);
+                        drop(registration);
+                        work = timer(false);
+                        continue;
+                    }
+                    // The tail is one burst, or writers keep pace with the replay. Finish it
+                    // under the gate in bounded bursts: it holds only the commits of the last
+                    // round, while the fallback rescans whole tables. Nothing waits for memory
+                    // here, and a refusal leaves the private circuit to the paths below.
+                    match self.replay_view_seed_tail(
+                        &mut circuit,
+                        &mut reader,
+                        &table_stamps,
+                        latest,
+                        &mut subscriptions,
+                    ) {
+                        Ok(_) => {
+                            applied_ts = latest;
+                            self.view_seeds.lock().unwrap().gated_tail_replays += 1;
+                        }
+                        Err(Error::CdcSlotExpired { .. }) => complete = false,
+                        Err(Error::MemoryLimitExceeded { .. }) => {}
+                        Err(err) => return Err(err),
+                    }
+                }
+                let long_tail = complete && latest > applied_ts;
+                let (caught_up, gap) = self.cdc.observed_frontier().resolve(reader.position());
+                complete &= latest == applied_ts
+                    && gap.is_none()
+                    && caught_up >= latest
+                    && !self.cdc.is_degraded();
+                drop((reader, subscriptions));
+                let seeded_at = if complete {
+                    latest
+                } else {
+                    drop(circuit);
+                    drop(pin);
+                    if retries == 0 && !self.cdc.is_degraded() {
+                        retries += 1;
+                        drop(_commit_lock);
+                        drop(_checkpoint);
+                        drop(registration);
+                        self.view_seeds.lock().unwrap().fresh_snapshots += 1;
+                        gates = self.begin_seed();
+                        setup = timer(true);
+                        if let Some(existing) = self.check_new_view_name(name, if_not_exists)? {
+                            return Ok(existing);
+                        }
+                        self.validate_view_plan_stamps(&table_stamps, &view_stamps)?;
+                        circuit = self.lower_view_circuit(
+                            &effective_graph,
+                            &meta,
+                            refresh_mode,
+                            &table_stamps,
+                        )?;
+                        continue 'snapshot;
+                    }
+                    if long_tail {
+                        self.view_seeds.lock().unwrap().gated_long_tails += 1;
+                    } else {
+                        self.view_seeds.lock().unwrap().gated_history_gaps += 1;
+                    }
+                    circuit = self.lower_view_circuit(
+                        &effective_graph,
+                        &meta,
+                        refresh_mode,
+                        &table_stamps,
+                    )?;
+                    self.seed_view_circuit_locked(&mut circuit)?
+                };
+                let view = self.new_materialized_view(
+                    view_id,
+                    name,
+                    sql_definition,
+                    refresh_mode,
+                    direct_source_view_ids,
+                    effective_graph,
+                    circuit,
+                    seeded_at,
+                    stats,
+                );
+                self.views.register(Arc::clone(&view))?;
+                return Ok(view);
+            }
+        }
     }
 
     /// `Some(existing)` when `if_not_exists` and a view named `name` already exists; an error
@@ -2161,6 +2462,10 @@ impl Database {
         };
         let mut circuit = lower_plan_graph_to_circuit(graph, meta, self, refresh_mode, factory)?;
         circuit.retain_dependencies(tables.keys().copied());
+        #[cfg(test)]
+        {
+            *self.test_seed_cancel.lock().unwrap() = Some(Arc::clone(circuit.cancellation()));
+        }
         Ok(circuit)
     }
 
@@ -2221,62 +2526,162 @@ impl Database {
         )
     }
 
-    /// Apply every CDC frame `reader` can return now to a seeding `circuit`, coalescing frames
-    /// into bounded steps. Returns the number of frames applied. A frame stamped with another
-    /// schema version of a source table makes the view stale.
+    /// One sampled frontier per round. Between bursts the cursor is always the last
+    /// applied boundary. No lookahead or private output survives a failed preparation.
     fn replay_view_seed_tail(
         &self,
         circuit: &mut DbspCircuit,
         reader: &mut CdcReader,
         tables: &BTreeMap<TableId, u32>,
+        through: u64,
+        subscriptions: &mut HashMap<ViewId, ViewCdcSubscription>,
     ) -> Result<usize> {
-        let mut applied = 0usize;
-        let mut pending: HashMap<TableId, Vec<ExecBatch>> = HashMap::new();
-        let mut pending_rows = 0usize;
-        let mut pending_frames = 0usize;
+        let memory = &self.memory_mgr;
+        let byte_cap = cdc_burst_byte_cap(memory);
         let row_cap = self.config.exec.target_batch_size.max(1).saturating_mul(16);
-        loop {
-            let batch = reader.next_batch()?;
-            let end = batch.is_none();
-            if let Some(batch) = batch {
-                applied += 1;
-                pending_frames += 1;
-                for entry in batch.entries {
-                    let CdcEntry::ZSetDelta {
+        let mut applied = 0;
+        let mut frame_cap = VIEW_SEED_STEP_FRAMES;
+        while reader.position() < through {
+            let start = reader.position().saturating_add(1);
+            let mut metadata =
+                memory.reserve_with_kind("seed_metadata", ReservationKind::ViewCdc, None);
+            metadata.try_grow(
+                subscriptions
+                    .len()
+                    .saturating_mul(4 * size_of::<(ViewId, SpineSnapshot)>()),
+            )?;
+            let mut deltas_by_view = HashMap::new();
+            let mut boundary = through;
+            for (&id, sub) in subscriptions.iter() {
+                if let Some((ts, delta)) = sub.seed_head(boundary)? {
+                    if ts < boundary {
+                        deltas_by_view.clear();
+                        boundary = ts;
+                    }
+                    deltas_by_view.insert(id, delta);
+                }
+            }
+            // Do not coalesce a base-only prefix with an upstream commit.
+            let prefix = !deltas_by_view.is_empty() && start < boundary;
+            if prefix {
+                boundary -= 1;
+                deltas_by_view.clear();
+            }
+            let mut burst = Vec::new();
+            let mut rows = 0usize;
+            let mut bytes = 0usize;
+            while reader.position() < boundary
+                && burst.len() < frame_cap
+                && rows < row_cap
+                && bytes < byte_cap
+            {
+                if circuit.cancellation().load(AtomicOrdering::Acquire) {
+                    return Err(Error::Cancelled);
+                }
+                let next = reader.position().saturating_add(1);
+                let frame = match reader.next_batch_through(memory, boundary)? {
+                    AdmittedReadOutcome::Batch(frame) => frame,
+                    AdmittedReadOutcome::Empty => break,
+                    AdmittedReadOutcome::TemporaryPressure { .. } if !burst.is_empty() => break,
+                    AdmittedReadOutcome::TemporaryPressure {
+                        needed,
+                        observed_used,
+                    } => {
+                        return Err(Error::MemoryLimitExceeded {
+                            requested: observed_used.saturating_add(needed),
+                            limit: memory.limit_bytes(),
+                        });
+                    }
+                    AdmittedReadOutcome::PermanentlyOversized { needed, limit } => {
+                        return Err(Error::MemoryLimitExceeded {
+                            requested: needed,
+                            limit,
+                        });
+                    }
+                };
+                for entry in &frame.batch.entries {
+                    if let CdcEntry::ZSetDelta {
                         table_id,
                         schema_version,
-                        delta,
+                        ..
                     } = entry
-                    else {
-                        continue;
-                    };
-                    if tables.get(&table_id) != Some(&schema_version) {
+                        && tables.get(table_id) != Some(schema_version)
+                    {
                         return Err(Error::SqlPlan(
                             "stale materialized view table schema".into(),
                         ));
                     }
-                    if !delta.is_empty() {
-                        pending_rows = pending_rows.saturating_add(delta.num_rows());
-                        pending.entry(table_id).or_default().push(delta);
+                }
+                let retained = frame.reservation.reserved();
+                // Allow for Vec growth, entry storage, per-table input lists, the
+                // estimator and output maps, and temporary RecordBatch descriptors.
+                let overhead = (4 * size_of::<AdmittedCdcBatch>()).saturating_add(
+                    frame
+                        .batch
+                        .entries
+                        .capacity()
+                        .saturating_mul(8 * size_of::<ExecBatch>() + 256),
+                );
+                if !burst.is_empty() && bytes.saturating_add(retained) > byte_cap {
+                    reader.rewind_to(next);
+                    break;
+                }
+                if let Err(err) = metadata.try_grow(overhead) {
+                    reader.rewind_to(next);
+                    if burst.is_empty() || !matches!(err, Error::MemoryLimitExceeded { .. }) {
+                        return Err(err);
+                    }
+                    break;
+                }
+                bytes = bytes.saturating_add(retained).saturating_add(overhead);
+                rows = rows.saturating_add(count_cdc_batch_rows(&frame.batch));
+                burst.push(frame);
+            }
+            if burst.is_empty() && deltas_by_view.is_empty() {
+                if prefix {
+                    reader.advance_past_empty(boundary);
+                    continue;
+                }
+                break;
+            }
+            let count = burst.len();
+            let result = (|| {
+                let mut concat =
+                    memory.reserve_with_kind("seed_concat", ReservationKind::ViewCdc, None);
+                concat.try_grow(estimate_burst_concat_bytes(&burst))?;
+                let (deltas, charge) = build_burst_table_deltas(burst, Some(concat), memory)?;
+                if !deltas.is_empty() || !deltas_by_view.is_empty() {
+                    let step = circuit.prepare_step(&deltas, &deltas_by_view)?;
+                    drop(deltas);
+                    drop(charge);
+                    drop(circuit.apply_prepared(step));
+                }
+                Ok(())
+            })();
+            if let Err(err) = result {
+                reader.rewind_to(start);
+                if count > 1 && matches!(err, Error::MemoryLimitExceeded { .. }) {
+                    frame_cap = count / 2;
+                    continue;
+                }
+                return Err(err);
+            }
+            if !deltas_by_view.is_empty() {
+                for id in deltas_by_view.keys() {
+                    let sub = subscriptions.get_mut(id).unwrap();
+                    let event = sub.next_batch()?;
+                    if event.is_none_or(|b| b.commit_ts != boundary) {
+                        return Err(Error::SqlPlan("upstream seed discontinuity".into()));
                     }
                 }
+                reader.advance_past_empty(boundary);
             }
-            if !pending.is_empty()
-                && (end || pending_rows >= row_cap || pending_frames >= VIEW_SEED_STEP_FRAMES)
-            {
-                let deltas = concat_table_deltas(std::mem::take(&mut pending))?;
-                let step = circuit.prepare_step(&deltas, &HashMap::new())?;
-                drop(deltas);
-                let (out_delta, retired) = circuit.apply_prepared(step);
-                drop(out_delta);
-                drop(retired);
-                pending_rows = 0;
-                pending_frames = 0;
-            }
-            if end {
-                return Ok(applied);
-            }
+            let mut stats = self.view_seeds.lock().unwrap();
+            stats.replay_frames = stats.replay_frames.saturating_add(count);
+            stats.replay_bytes = stats.replay_bytes.saturating_add(bytes);
+            applied += count;
         }
+        Ok(applied)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -8768,6 +9173,812 @@ mod tests {
         a4_cleanup(dir, db);
     }
 
+    #[test]
+    fn chained_sync_seed_merges_mixed_commit_once_and_recovers_from_eviction() {
+        for evict in [false, true] {
+            let (dir, db, a, b) = a4_db(&format!("seed_chain_{evict}"));
+            let upstream = db
+                .create_materialized_view("u", "SELECT k, v FROM a", ViewRefreshMode::Sync)
+                .unwrap();
+            if evict {
+                upstream.set_cdc_buffer_limits(1, 1);
+            }
+            let writer = Arc::clone(&db);
+            *db.test_view_seed_hook.lock().unwrap() = Some(Box::new(move || {
+                let mut txn = writer.begin_txn();
+                txn.insert(a, vec![Value::Int64(8), Value::Int64(81)])
+                    .unwrap();
+                txn.insert(b, vec![Value::Int64(8), Value::Int64(82)])
+                    .unwrap();
+                txn.commit().unwrap();
+                // No upstream publication for this base-only commit.
+                let mut txn = writer.begin_txn();
+                txn.insert(b, vec![Value::Int64(8), Value::Int64(83)])
+                    .unwrap();
+                txn.commit().unwrap();
+            }));
+            let joined = db
+                .create_materialized_view(
+                    "j",
+                    "SELECT u.v, b.w FROM u JOIN b ON u.k = b.k",
+                    ViewRefreshMode::Sync,
+                )
+                .unwrap();
+            assert_eq!(snapshot_weight_total(&joined.snapshot_output()), 42);
+            assert_eq!(joined.applied_commit_ts(), db.latest_commit_ts());
+            let stats = db.stats().view_seeds;
+            assert_eq!(stats.fresh_snapshots, u64::from(evict));
+            assert_eq!(
+                stats.gated_enrollment_failures + stats.gated_history_gaps + stats.gated_long_tails,
+                0
+            );
+            assert!(stats.max_commit_lag >= 2);
+            if !evict {
+                assert!(stats.replay_bytes > 0);
+                assert_eq!(stats.replay_frames, 2);
+            }
+            assert!(!db.txn_mgr.has_active_txns());
+            assert_eq!(db.memory_manager().view_cdc_used_bytes(), 0);
+            drop((joined, upstream));
+            a4_cleanup(dir, db);
+        }
+    }
+
+    #[test]
+    fn ddl_waits_for_internal_seed_without_holding_commit_gates() {
+        for op in 0..3 {
+            let (dir, db, a, b) = a4_db(&format!("seed_ddl_{op}"));
+            if op == 1 {
+                db.create_index("idx", b, vec![0], false).unwrap();
+            }
+            let (start, ready) = std::sync::mpsc::channel();
+            let (release, resume) = std::sync::mpsc::channel();
+            *db.test_view_seed_hook.lock().unwrap() = Some(Box::new(move || {
+                start.send(()).unwrap();
+                resume.recv_timeout(Duration::from_secs(10)).unwrap();
+            }));
+            std::thread::scope(|scope| {
+                let seed = scope.spawn(|| {
+                    db.create_materialized_view("v", "SELECT k FROM a", ViewRefreshMode::Sync)
+                });
+                ready.recv_timeout(Duration::from_secs(10)).unwrap();
+                let ddl = scope.spawn(|| match op {
+                    0 => db.create_index("idx", b, vec![0], false).map(|_| ()),
+                    1 => db.drop_index("idx"),
+                    _ => db.drop_table("b"),
+                });
+                let (guard, _) = db
+                    .seed_changed
+                    .wait_timeout_while(
+                        db.seed_admission.lock().unwrap(),
+                        Duration::from_secs(5),
+                        |a| a.waiting_ddl == 0,
+                    )
+                    .unwrap();
+                assert_eq!(guard.waiting_ddl, 1);
+                drop(guard);
+                let mut txn = db.begin_txn();
+                txn.insert(a, vec![Value::Int64(8), Value::Int64(9)])
+                    .unwrap();
+                txn.commit().unwrap();
+                release.send(()).unwrap();
+                ddl.join().unwrap().unwrap();
+                let view = seed.join().unwrap().unwrap();
+                assert_eq!(snapshot_weight_total(&view.snapshot_output()), 41);
+            });
+            assert!(!db.txn_mgr.has_active_txns());
+            a4_cleanup(dir, db);
+        }
+    }
+
+    #[test]
+    fn sync_seed_retries_first_frame_lookahead_concat_and_prepare_once() {
+        use crate::exec::spill::memory::{record_admission_labels, refuse_nth_admission};
+        let run = |inject: Option<usize>| {
+            let (dir, db, a, _) = a4_db("seed_admission");
+            let writer = Arc::clone(&db);
+            *db.test_view_seed_hook.lock().unwrap() = Some(Box::new(move || {
+                for i in 1..=3 {
+                    let mut txn = writer.begin_txn();
+                    txn.insert(a, vec![Value::Int64(8), Value::Int64(i)])
+                        .unwrap();
+                    txn.commit().unwrap();
+                }
+            }));
+            let create =
+                || db.create_materialized_view("v", "SELECT k, v FROM a", ViewRefreshMode::Sync);
+            let (v, labels) = match inject {
+                None => record_admission_labels(create),
+                Some(n) => {
+                    let (result, label) = refuse_nth_admission(n, create);
+                    (result, vec![label.unwrap()])
+                }
+            };
+            let view = v.unwrap();
+            assert_eq!(snapshot_weight_total(&view.snapshot_output()), 43);
+            assert_eq!(view.applied_commit_ts(), db.latest_commit_ts());
+            assert_eq!(db.stats().view_seeds.replay_frames, 3);
+            assert!(db.seed_admission.lock().unwrap().pins.is_empty());
+            assert!(!db.txn_mgr.has_active_txns());
+            assert_eq!(db.memory_manager().view_cdc_used_bytes(), 0);
+            assert_eq!(db.cdc.test_view_watermark(view.view_id()), None);
+            drop(view);
+            a4_cleanup(dir, db);
+            labels
+        };
+        let labels = run(None);
+        let first = labels
+            .iter()
+            .position(|&l| l == "async_view_cdc_decode")
+            .unwrap();
+        let metadata = labels.iter().position(|&l| l == "seed_metadata").unwrap();
+        let lookahead = metadata + 1;
+        assert_eq!(labels[lookahead], "async_view_cdc_decode");
+        let concat = labels.iter().position(|&l| l == "seed_concat").unwrap();
+        for n in [first, metadata, lookahead, concat, concat + 1] {
+            assert_eq!(run(Some(n)), [labels[n]]);
+        }
+    }
+
+    /// Refuse every admission a chained seed makes, one per run: tables, an upstream view, a
+    /// mixed commit, an empty commit and a base-only commit. Each run registers the exact view
+    /// or fails with `MemoryLimitExceeded`, and never leaks a pin, charge or registration.
+    #[test]
+    fn every_refused_seed_admission_is_exact_or_clean() {
+        use crate::exec::spill::memory::{record_admission_labels, refuse_nth_admission};
+        let (dir, db, a, b) = a4_db("seed_sweep");
+        let upstream = db
+            .create_materialized_view("u", "SELECT k, v FROM a", ViewRefreshMode::Sync)
+            .unwrap();
+        let upstream_rows = snapshot_weight_total(&upstream.snapshot_output());
+        let sql = "SELECT u.v, b.w FROM u JOIN b ON u.k = b.k";
+        let baseline = db.memory_manager().used_bytes();
+        // Each attempt commits a matching pair under its own key, so `expected` grows by one.
+        let attempt = |round: i64, inject: Option<usize>| {
+            let writer = Arc::clone(&db);
+            // Injection is per thread, so commits on another one leave only the seed to refuse.
+            *db.test_view_seed_hook.lock().unwrap() = Some(Box::new(move || {
+                let commits = move || {
+                    let key = Value::Int64(100 + round);
+                    let mut txn = writer.begin_txn();
+                    txn.insert(a, vec![key.clone(), Value::Int64(1)]).unwrap();
+                    txn.insert(b, vec![key, Value::Int64(1)]).unwrap();
+                    txn.commit().unwrap();
+                    writer.begin_txn().commit().unwrap();
+                    // Two base-only commits coalesce into one burst.
+                    for value in 1..=2 {
+                        let mut txn = writer.begin_txn();
+                        txn.insert(b, vec![Value::Int64(-1 - round), Value::Int64(value)])
+                            .unwrap();
+                        txn.commit().unwrap();
+                    }
+                };
+                std::thread::spawn(commits).join().unwrap();
+            }));
+            let create = || db.create_materialized_view("j", sql, ViewRefreshMode::Sync);
+            let (result, labels) = match inject {
+                None => record_admission_labels(create),
+                Some(n) => {
+                    let (result, label) = refuse_nth_admission(n, create);
+                    (result, label.into_iter().collect())
+                }
+            };
+            // A refusal in phase A returns before the hook runs.
+            let ran = db.test_view_seed_hook.lock().unwrap().take().is_none();
+            assert!(db.seed_admission.lock().unwrap().pins.is_empty());
+            assert!(!db.txn_mgr.has_active_txns());
+            (result, labels, ran)
+        };
+        let mut expected = 40;
+        let (view, labels, _) = attempt(0, None);
+        expected += 1;
+        assert_eq!(
+            snapshot_weight_total(&view.unwrap().snapshot_output()),
+            expected
+        );
+        assert!(db.drop_view("j").unwrap());
+        for needed in ["async_view_cdc_decode", "seed_metadata", "seed_concat"] {
+            assert!(labels.contains(&needed), "{needed} missing in {labels:?}");
+        }
+        let mut refused = 0;
+        for n in 0..labels.len() {
+            let (result, fired, ran) = attempt(n as i64 + 1, Some(n));
+            expected += i64::from(ran);
+            match result {
+                Ok(view) => {
+                    assert_eq!(
+                        snapshot_weight_total(&view.snapshot_output()),
+                        expected,
+                        "admission {n} {fired:?}"
+                    );
+                    assert_eq!(view.applied_commit_ts(), db.latest_commit_ts());
+                    drop(view);
+                    assert!(db.drop_view("j").unwrap());
+                }
+                Err(Error::MemoryLimitExceeded { .. }) => {
+                    refused += 1;
+                    assert!(db.views.get_view("j").is_none());
+                }
+                Err(error) => panic!("admission {n} {fired:?}: {error}"),
+            }
+            assert_eq!(db.memory_manager().view_cdc_used_bytes(), 0, "{fired:?}");
+        }
+        eprintln!("seed admissions={} refused={refused}", labels.len());
+        assert!(refused < labels.len());
+        // Every hook committed exactly one row to the upstream's table.
+        assert_eq!(
+            snapshot_weight_total(&upstream.snapshot_output()),
+            upstream_rows + (expected - 40)
+        );
+        // Only the upstream state, which grew with the commits, remains charged.
+        assert!(db.memory_manager().used_bytes() >= baseline);
+        assert!(db.drop_view("u").unwrap());
+        drop(upstream);
+        assert_eq!(db.memory_manager().used_bytes(), 0);
+        a4_cleanup(dir, db);
+    }
+
+    /// Nothing a seed pinned or charged may outlive it, whatever its outcome.
+    fn assert_seed_released(db: &Database, context: &str) {
+        assert!(
+            db.seed_admission.lock().unwrap().pins.is_empty(),
+            "{context}"
+        );
+        assert!(!db.txn_mgr.has_active_txns(), "{context}");
+        assert_eq!(db.memory_manager().view_cdc_used_bytes(), 0, "{context}");
+    }
+
+    fn commit_pair(db: &Database, table: TableId, k: i64, v: i64) {
+        let mut txn = db.begin_txn();
+        txn.insert(table, vec![Value::Int64(k), Value::Int64(v)])
+            .unwrap();
+        txn.commit().unwrap();
+    }
+
+    /// A writer that commits before every registration attempt leaves a short tail each time.
+    /// It is replayed under the gate from one snapshot, not chased or rescanned.
+    #[test]
+    fn steady_writers_get_a_short_gated_replay_instead_of_a_gated_scan() {
+        let (dir, db, a, _) = a4_db("seed_steady");
+        let writer = Arc::downgrade(&db);
+        *db.test_seed_register_hook.lock().unwrap() = Some(Box::new(move |call| {
+            commit_pair(&writer.upgrade().unwrap(), a, 9, call as i64);
+        }));
+        let view = db
+            .create_materialized_view("v", "SELECT k, v FROM a", ViewRefreshMode::Sync)
+            .unwrap();
+        let calls = db.test_seed_register_calls.load(AtomicOrdering::Relaxed);
+        assert_eq!(calls, 1);
+        assert_eq!(
+            snapshot_weight_total(&view.snapshot_output()),
+            40 + calls as i64
+        );
+        assert_eq!(view.applied_commit_ts(), db.latest_commit_ts());
+        let stats = db.stats().view_seeds;
+        assert_eq!(stats.gated_tail_replays, 1);
+        assert_eq!(stats.replay_frames, calls);
+        assert_eq!(stats.fresh_snapshots + stats.gated_long_tails, 0);
+        assert!(stats.max_lag_bytes > 0);
+        assert!(stats.max_gate_time <= stats.gate_time);
+        // The registered view keeps stepping with later commits.
+        *db.test_seed_register_hook.lock().unwrap() = None;
+        commit_pair(&db, a, 9, -1);
+        assert_eq!(
+            snapshot_weight_total(&view.snapshot_output()),
+            41 + calls as i64
+        );
+        assert_seed_released(&db, "steady");
+        drop(view);
+        a4_cleanup(dir, db);
+    }
+
+    /// A tail wider than one burst is chased off the gate until it stops shrinking, then
+    /// finished under it without a rescan.
+    #[test]
+    fn wide_steady_writers_are_chased_then_finished_under_the_gate() {
+        let dir = a4_dir("seed_wide_steady");
+        let mut config = DbConfig::default();
+        config.exec.memory_limit_bytes = 1024 * 1024;
+        config.sync_on_commit = false;
+        let db = Arc::new(Database::open(&dir, config).unwrap());
+        let wide = db
+            .create_table(
+                "wide",
+                vec![
+                    ColumnDef::new("k", crate::DataType::Int64, false),
+                    ColumnDef::new("pad", crate::DataType::VarChar, false),
+                ],
+            )
+            .unwrap();
+        let writer = Arc::downgrade(&db);
+        *db.test_seed_register_hook.lock().unwrap() = Some(Box::new(move |_| {
+            let db = writer.upgrade().unwrap();
+            for _ in 0..3 {
+                let mut txn = db.begin_txn();
+                for k in 0..20 {
+                    txn.insert(
+                        wide,
+                        vec![Value::Int64(k), Value::VarChar("x".repeat(3_000))],
+                    )
+                    .unwrap();
+                }
+                txn.commit().unwrap();
+            }
+        }));
+        let view = db
+            .create_materialized_view("v", "SELECT k FROM wide", ViewRefreshMode::Sync)
+            .unwrap();
+        let calls = db.test_seed_register_calls.load(AtomicOrdering::Relaxed);
+        assert_eq!(
+            snapshot_weight_total(&view.snapshot_output()),
+            60 * calls as i64
+        );
+        let stats = db.stats().view_seeds;
+        assert!(stats.max_lag_bytes > cdc_burst_byte_cap(db.memory_manager()) as u64);
+        assert_eq!(
+            (
+                stats.gated_tail_replays,
+                stats.fresh_snapshots,
+                stats.gated_long_tails
+            ),
+            (1, 0, 0)
+        );
+        // The first lag is measured against nothing; the next ones do not shrink.
+        assert_eq!(calls, VIEW_SEED_STALLED_ROUNDS + 1);
+        assert_seed_released(&db, "wide");
+        drop(view);
+        a4_cleanup(dir, db);
+    }
+
+    /// Refuse each admission of the gated tail replay. The seed must fall back to another
+    /// path and stay exact, or fail cleanly.
+    #[test]
+    fn refused_gated_tail_replay_is_exact_or_clean() {
+        use crate::exec::spill::memory::{record_admission_labels, refuse_nth_admission};
+        let attempt = |inject: Option<usize>| {
+            let (dir, db, a, _) = a4_db("seed_gated_refusal");
+            let writer = Arc::downgrade(&db);
+            *db.test_seed_register_hook.lock().unwrap() = Some(Box::new(move |call| {
+                let db = writer.upgrade().unwrap();
+                // Injection is per thread, so only the seed can be refused.
+                std::thread::spawn(move || commit_pair(&db, a, 9, call as i64))
+                    .join()
+                    .unwrap();
+            }));
+            let create =
+                || db.create_materialized_view("v", "SELECT k, v FROM a", ViewRefreshMode::Sync);
+            let (result, labels) = match inject {
+                None => record_admission_labels(create),
+                Some(n) => {
+                    let (result, label) = refuse_nth_admission(n, create);
+                    (result, label.into_iter().collect())
+                }
+            };
+            let calls = db.test_seed_register_calls.load(AtomicOrdering::Relaxed);
+            match &result {
+                Ok(view) => {
+                    assert_eq!(
+                        snapshot_weight_total(&view.snapshot_output()),
+                        40 + calls as i64
+                    );
+                    assert_eq!(view.applied_commit_ts(), db.latest_commit_ts());
+                }
+                Err(Error::MemoryLimitExceeded { .. }) => {
+                    assert!(db.views.get_view("v").is_none());
+                }
+                Err(error) => panic!("{inject:?}: {error}"),
+            }
+            assert_seed_released(&db, &format!("{inject:?}"));
+            let stats = db.stats().view_seeds;
+            drop(result);
+            a4_cleanup(dir, db);
+            (labels, stats)
+        };
+        let (labels, stats) = attempt(None);
+        assert_eq!(stats.gated_tail_replays, 1);
+        // The last decode starts the gated replay; everything after it belongs to it.
+        let gated = labels
+            .iter()
+            .rposition(|&l| l == "async_view_cdc_decode")
+            .unwrap();
+        let mut fell_back = 0;
+        for (n, &label) in labels.iter().enumerate().skip(gated) {
+            let (fired, stats) = attempt(Some(n));
+            assert_eq!(fired, [label]);
+            fell_back += stats.fresh_snapshots;
+        }
+        assert!(fell_back > 0, "no refusal reached the fallback: {labels:?}");
+    }
+
+    /// Cancel a chained seed at every admission it makes, then refuse that same admission.
+    /// Cancellation ends with `Cancelled`, or with the exact view once no check remains.
+    #[test]
+    fn cancelled_seed_under_pressure_is_exact_or_clean() {
+        use crate::exec::spill::memory::{act_at_nth_admission, record_admission_labels};
+        let (dir, db, a, b) = a4_db("seed_cancel");
+        let upstream = db
+            .create_materialized_view("u", "SELECT k, v FROM a", ViewRefreshMode::Sync)
+            .unwrap();
+        let create = || {
+            db.create_materialized_view(
+                "j",
+                "SELECT u.v, b.w FROM u JOIN b ON u.k = b.k",
+                ViewRefreshMode::Sync,
+            )
+        };
+        let hook = |round: i64| {
+            let writer = Arc::clone(&db);
+            *db.test_view_seed_hook.lock().unwrap() = Some(Box::new(move || {
+                let commits = move || {
+                    commit_pair(&writer, a, 100 + round, 1);
+                    commit_pair(&writer, b, 100 + round, 1);
+                };
+                std::thread::spawn(commits).join().unwrap();
+            }));
+        };
+        let mut expected = 40;
+        hook(0);
+        let (view, labels) = record_admission_labels(create);
+        expected += 1;
+        assert_eq!(
+            snapshot_weight_total(&view.unwrap().snapshot_output()),
+            expected
+        );
+        assert!(db.drop_view("j").unwrap());
+        // A hog that takes every free byte at the cancelled admission makes it fail as well.
+        for hog in [false, true] {
+            let mut cancelled = 0;
+            for n in 0..labels.len() {
+                hook(n as i64 + 1 + if hog { 1_000 } else { 0 });
+                let held = Arc::new(Mutex::new(None));
+                let action = {
+                    let (db, held) = (Arc::clone(&db), Arc::clone(&held));
+                    move || {
+                        if let Some(flag) = db.test_seed_cancel.lock().unwrap().as_ref() {
+                            flag.store(true, AtomicOrdering::Release);
+                        }
+                        if hog {
+                            // Another thread, so the hog's admission is not the one observed.
+                            let memory = Arc::clone(db.memory_manager());
+                            let charge = std::thread::spawn(move || {
+                                let mut charge = memory.reserve("hog", None);
+                                let free = memory.limit_bytes() - memory.used_bytes();
+                                charge.try_grow(free).unwrap();
+                                charge
+                            });
+                            *held.lock().unwrap() = Some(charge.join().unwrap());
+                        }
+                    }
+                };
+                let (result, fired) = act_at_nth_admission(n, action, create);
+                held.lock().unwrap().take();
+                let ran = db.test_view_seed_hook.lock().unwrap().take().is_none();
+                expected += i64::from(ran);
+                let context = format!("hog={hog} admission {n} {fired:?}");
+                match result {
+                    Ok(view) => {
+                        assert_eq!(
+                            snapshot_weight_total(&view.snapshot_output()),
+                            expected,
+                            "{context}"
+                        );
+                        drop(view);
+                        assert!(db.drop_view("j").unwrap());
+                    }
+                    Err(Error::Cancelled) => cancelled += 1,
+                    Err(Error::MemoryLimitExceeded { .. }) if hog => {}
+                    Err(error) => panic!("{context}: {error}"),
+                }
+                assert!(db.views.get_view("j").is_none(), "{context}");
+                assert_seed_released(&db, &context);
+            }
+            eprintln!(
+                "cancel hog={hog} admissions={} cancelled={cancelled}",
+                labels.len()
+            );
+            assert!(hog || cancelled > 0);
+        }
+        assert!(db.drop_view("u").unwrap());
+        drop(upstream);
+        assert_eq!(db.memory_manager().used_bytes(), 0);
+        a4_cleanup(dir, db);
+    }
+
+    /// Measure a seed's live heap with the test allocator, which knows nothing of the memory
+    /// manager, and check that the tracked peak accounts for it.
+    #[test]
+    fn seed_heap_peak_is_covered_by_the_tracked_peak() {
+        for (label, sql) in [
+            ("project", "SELECT k, v FROM a"),
+            ("group", "SELECT v, COUNT(*), SUM(k) FROM a GROUP BY v"),
+        ] {
+            let (dir, db, a, _) = a4_db("seed_peak");
+            let mut txn = db.begin_txn();
+            for i in 0..8_000 {
+                txn.insert(a, vec![Value::Int64(i % 13), Value::Int64(1_000 + i)])
+                    .unwrap();
+            }
+            txn.commit().unwrap();
+            let writer = Arc::clone(&db);
+            *db.test_view_seed_hook.lock().unwrap() = Some(Box::new(move || {
+                let commits = move || {
+                    for chunk in 0..3 {
+                        let mut txn = writer.begin_txn();
+                        for i in 0..2_000 {
+                            let v = 100_000 + chunk * 2_000 + i;
+                            txn.insert(a, vec![Value::Int64(i % 13), Value::Int64(v)])
+                                .unwrap();
+                        }
+                        txn.commit().unwrap();
+                    }
+                };
+                std::thread::spawn(commits).join().unwrap();
+            }));
+            // Load the scanned pages first, so the buffer pool is not counted as seed memory.
+            let warm = db
+                .create_materialized_view("warm", "SELECT k FROM b", ViewRefreshMode::Sync)
+                .unwrap();
+            assert!(db.drop_view("warm").unwrap());
+            drop(warm);
+            assert_eq!(db.memory_manager().used_bytes(), 0);
+            let scope = crate::test_alloc::AllocScope::start();
+            let view = db
+                .create_materialized_view("v", sql, ViewRefreshMode::Sync)
+                .unwrap();
+            let heap = scope.snapshot().peak_net_bytes as usize;
+            drop(scope);
+            let tracked = db.memory_manager().peak_bytes();
+            eprintln!("seed peak {label}: heap={heap} tracked={tracked}");
+            // Catalog clones, plan nodes and other fixed-size state are not charged.
+            assert!(
+                heap <= tracked + 256 * 1024,
+                "{label}: heap={heap} tracked={tracked}"
+            );
+            assert!(
+                heap > 256 * 1024,
+                "{label}: heap={heap} is too small to judge"
+            );
+            drop(view);
+            a4_cleanup(dir, db);
+        }
+    }
+
+    /// DDL queued behind a seed while the seed is refused memory: the DDL always completes,
+    /// and the view is exact or cleanly refused.
+    #[test]
+    fn ddl_crossed_with_seed_pressure_completes_without_deadlock() {
+        use crate::exec::spill::memory::{record_admission_labels, refuse_nth_admission};
+        let attempt = |op: usize, inject: Option<usize>| {
+            let (dir, db, a, b) = a4_db("seed_ddl_pressure");
+            let (sent, ddl) = std::sync::mpsc::channel();
+            let other = Arc::clone(&db);
+            *db.test_view_seed_hook.lock().unwrap() = Some(Box::new(move || {
+                let queued = Arc::clone(&other);
+                let handle = std::thread::spawn(move || match op {
+                    0 => queued.create_index("idx", b, vec![0], false).map(|_| ()),
+                    1 => queued.drop_table("b"),
+                    _ => queued.create_index("idx", a, vec![0], false).map(|_| ()),
+                });
+                let (guard, timeout) = other
+                    .seed_changed
+                    .wait_timeout_while(
+                        other.seed_admission.lock().unwrap(),
+                        Duration::from_secs(10),
+                        |s| s.waiting_ddl == 0,
+                    )
+                    .unwrap();
+                assert!(!timeout.timed_out());
+                drop(guard);
+                let writer = Arc::clone(&other);
+                std::thread::spawn(move || commit_pair(&writer, a, 8, 1))
+                    .join()
+                    .unwrap();
+                sent.send(handle).unwrap();
+            }));
+            let create = || {
+                db.create_materialized_view(
+                    "v",
+                    "SELECT k, SUM(v) FROM a GROUP BY k",
+                    ViewRefreshMode::Sync,
+                )
+            };
+            let (result, labels) = match inject {
+                None => record_admission_labels(create),
+                Some(n) => {
+                    let (result, label) = refuse_nth_admission(n, create);
+                    (result, label.into_iter().collect())
+                }
+            };
+            let context = format!("op={op} {inject:?} {labels:?}");
+            match &result {
+                // Four groups and the one committed while the DDL waited.
+                Ok(view) => assert_eq!(
+                    snapshot_weight_total(&view.snapshot_output()),
+                    5,
+                    "{context}"
+                ),
+                Err(Error::MemoryLimitExceeded { .. }) => {}
+                Err(error) => panic!("{context}: {error}"),
+            }
+            if let Ok(handle) = ddl.try_recv() {
+                let deadline = Instant::now() + Duration::from_secs(10);
+                while !handle.is_finished() {
+                    assert!(Instant::now() < deadline, "DDL stuck: {context}");
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                handle.join().unwrap().unwrap();
+            }
+            assert_seed_released(&db, &context);
+            let refused = result.is_err();
+            drop(result);
+            a4_cleanup(dir, db);
+            (labels, refused)
+        };
+        for op in 0..3 {
+            let (labels, _) = attempt(op, None);
+            let refused = (0..labels.len())
+                .filter(|&n| attempt(op, Some(n)).1)
+                .count();
+            eprintln!("ddl op={op} admissions={} refused={refused}", labels.len());
+            assert!(refused < labels.len());
+        }
+    }
+
+    /// A view over three upstreams, one of them idle and two fed by the same commits, and a
+    /// table. Same-commit changes merge once and the idle queue holds nothing back.
+    #[test]
+    fn fan_in_seed_merges_shared_commits_and_ignores_an_idle_upstream() {
+        let (dir, db, a, b) = a4_db("seed_fan_in");
+        let idle = db
+            .create_table(
+                "idle",
+                vec![
+                    ColumnDef::new("k", crate::DataType::Int64, false),
+                    ColumnDef::new("x", crate::DataType::Int64, false),
+                ],
+            )
+            .unwrap();
+        for k in 0..10 {
+            commit_pair(&db, idle, k, k);
+        }
+        for (name, sql) in [
+            ("ua", "SELECT k, v FROM a"),
+            ("uc", "SELECT k, COUNT(*) AS c FROM a GROUP BY k"),
+            ("ui", "SELECT k, x FROM idle"),
+        ] {
+            db.create_materialized_view(name, sql, ViewRefreshMode::Sync)
+                .unwrap();
+        }
+        let writer = Arc::clone(&db);
+        *db.test_view_seed_hook.lock().unwrap() = Some(Box::new(move || {
+            for round in 0..3 {
+                let mut txn = writer.begin_txn();
+                txn.insert(a, vec![Value::Int64(round), Value::Int64(500 + round)])
+                    .unwrap();
+                txn.insert(b, vec![Value::Int64(7), Value::Int64(round)])
+                    .unwrap();
+                txn.commit().unwrap();
+                commit_pair(&writer, b, round, 1_000 + round);
+            }
+            commit_pair(&writer, a, 7, 700);
+        }));
+        let sql = "SELECT ua.v, uc.c, ui.x, b.w FROM ua JOIN uc ON ua.k = uc.k \
+                   JOIN ui ON ua.k = ui.k JOIN b ON ua.k = b.k";
+        db.create_materialized_view("j", sql, ViewRefreshMode::Sync)
+            .unwrap();
+        let rows = |db: &Arc<Database>, sql: &str| {
+            let mut session = crate::SqlSession::new(Arc::clone(db));
+            let mut rows: Vec<String> = match session.execute(sql).unwrap() {
+                crate::SqlResult::Query { rows, .. } => {
+                    rows.iter().map(|row| format!("{row:?}")).collect()
+                }
+                other => panic!("{other:?}"),
+            };
+            rows.sort();
+            rows
+        };
+        let base = "SELECT a.v, c.c, idle.x, b.w FROM a \
+                    JOIN (SELECT k, COUNT(*) AS c FROM a GROUP BY k) c ON a.k = c.k \
+                    JOIN idle ON a.k = idle.k JOIN b ON a.k = b.k";
+        let expected = rows(&db, base);
+        assert!(expected.len() > 40);
+        assert_eq!(rows(&db, "SELECT * FROM j"), expected);
+        // The idle upstream is live, not skipped.
+        commit_pair(&db, idle, 7, 70);
+        assert_eq!(rows(&db, "SELECT * FROM j"), rows(&db, base));
+        let stats = db.stats().view_seeds;
+        assert_eq!(stats.fresh_snapshots + stats.gated_history_gaps, 0);
+        assert_seed_released(&db, "fan-in");
+        a4_cleanup(dir, db);
+    }
+
+    /// An upstream dropped and recreated during the scan makes the dependent stale, and a
+    /// racing creation wins under `IF NOT EXISTS`.
+    #[test]
+    fn seed_rejects_a_recreated_upstream_and_if_not_exists_returns_the_winner() {
+        let (dir, db, a, _) = a4_db("seed_recreate");
+        db.create_materialized_view("u", "SELECT k, v FROM a", ViewRefreshMode::Sync)
+            .unwrap();
+        let other = Arc::clone(&db);
+        *db.test_view_seed_hook.lock().unwrap() = Some(Box::new(move || {
+            assert!(other.drop_view("u").unwrap());
+            commit_pair(&other, a, 8, 8);
+            other
+                .create_materialized_view("u", "SELECT k, v FROM a", ViewRefreshMode::Sync)
+                .unwrap();
+        }));
+        let error = db
+            .create_materialized_view("j", "SELECT v FROM u", ViewRefreshMode::Sync)
+            .err()
+            .unwrap();
+        assert!(error.to_string().contains("stale"), "{error}");
+        assert!(db.views.get_view("j").is_none());
+        assert_seed_released(&db, "recreated");
+        let view = db
+            .create_materialized_view("j", "SELECT v FROM u", ViewRefreshMode::Sync)
+            .unwrap();
+        assert_eq!(snapshot_weight_total(&view.snapshot_output()), 41);
+
+        let other = Arc::clone(&db);
+        *db.test_view_seed_hook.lock().unwrap() = Some(Box::new(move || {
+            other
+                .create_materialized_view("w", "SELECT k FROM a", ViewRefreshMode::Sync)
+                .unwrap();
+        }));
+        let mut session = crate::SqlSession::new(Arc::clone(&db));
+        session
+            .execute("CREATE MATERIALIZED VIEW IF NOT EXISTS w REFRESH SYNC AS SELECT k, v FROM a")
+            .unwrap();
+        let winner = db.views.get_view("w").unwrap();
+        assert_eq!(winner.output_schema().fields().len(), 1);
+        assert_seed_released(&db, "if not exists");
+        drop((session, winner, view));
+        a4_cleanup(dir, db);
+    }
+
+    #[test]
+    fn sync_seed_rejects_an_oversized_commit_and_releases_pins() {
+        let dir = a4_dir("seed_oversized");
+        let mut config = DbConfig::default();
+        config.exec.memory_limit_bytes = 128 * 1024;
+        config.sync_on_commit = false;
+        let db = Arc::new(Database::open(&dir, config).unwrap());
+        let id = db
+            .create_table(
+                "wide",
+                vec![
+                    ColumnDef::new("k", crate::DataType::Int64, false),
+                    ColumnDef::new("pad", crate::DataType::VarChar, false),
+                ],
+            )
+            .unwrap();
+        let writer = Arc::clone(&db);
+        *db.test_view_seed_hook.lock().unwrap() = Some(Box::new(move || {
+            let mut txn = writer.begin_txn();
+            for k in 0..48 {
+                txn.insert(id, vec![Value::Int64(k), Value::VarChar("x".repeat(4096))])
+                    .unwrap();
+            }
+            txn.commit().unwrap();
+        }));
+        let result = db.create_materialized_view("v", "SELECT k FROM wide", ViewRefreshMode::Sync);
+        assert!(
+            matches!(result, Err(Error::MemoryLimitExceeded { requested, limit }) if requested > limit && limit == 128 * 1024),
+            "{:?}",
+            result.err()
+        );
+        assert!(db.views.get_view("v").is_none());
+        assert!(!db.txn_mgr.has_active_txns());
+        assert!(!db.cdc.should_record());
+        assert_eq!(db.memory_manager().used_bytes(), 0);
+        let view = db
+            .create_materialized_view("v", "SELECT k FROM wide", ViewRefreshMode::Sync)
+            .unwrap();
+        assert_eq!(snapshot_weight_total(&view.snapshot_output()), 48);
+        drop(view);
+        a4_cleanup(dir, db);
+    }
+
     /// A4: view creation does not hold `commit_ddl_gate` across the snapshot scan; a commit
     /// that lands during seeding is caught up exactly once.
     #[test]
@@ -9016,6 +10227,398 @@ mod tests {
     /// flushes the published state; nothing the commit installed is lost, and the pre-flush
     /// in-memory runs are released by the flush itself.
     #[test]
+    fn cancellation_without_drop_aborts_before_wal_and_stale_drop_cannot_remove_replacement() {
+        let (dir, db, a, _) = a4_db("cancel_keeps_view");
+        let view = db
+            .create_materialized_view("v", "SELECT k FROM a", ViewRefreshMode::Sync)
+            .unwrap();
+        let before = db.latest_commit_ts();
+        view.cancel();
+        let mut txn = db.begin_txn();
+        txn.insert(a, vec![Value::Int64(9), Value::Int64(9)])
+            .unwrap();
+        assert!(matches!(txn.commit(), Err(Error::Cancelled)));
+        assert_eq!(db.latest_commit_ts(), before);
+        assert_eq!(snapshot_weight_total(&view.snapshot_output()), 40);
+        let pending = db.views.begin_drop("v").unwrap().unwrap();
+        assert!(db.drop_view("v").unwrap());
+        let next = db
+            .create_materialized_view("v", "SELECT k FROM a", ViewRefreshMode::Sync)
+            .unwrap();
+        assert!(db.views.finish_drop(&pending).unwrap().is_none());
+        assert!(Arc::ptr_eq(&db.views.get_view("v").unwrap(), &next));
+        assert_eq!(snapshot_weight_total(&next.snapshot_output()), 40);
+        drop((pending, view, next));
+        a4_cleanup(dir, db);
+    }
+
+    #[test]
+    fn queued_flush_failure_releases_optimistic_writers_and_old_snapshot() {
+        let (dir, db, a, _) = a4_db("flush_optimistic");
+        let view = db
+            .create_materialized_view("v", "SELECT k, v FROM a", ViewRefreshMode::Sync)
+            .unwrap();
+        let old = view.snapshot_output();
+        let (paused, waiting) = std::sync::mpsc::channel();
+        let (resume, go) = std::sync::mpsc::channel();
+        *db.test_before_publish_hook.lock().unwrap() = Some(Box::new(move |_| {
+            paused.send(()).unwrap();
+            go.recv_timeout(Duration::from_secs(10)).unwrap();
+        }));
+        let write = |v| {
+            let mut txn = db.begin_txn();
+            txn.insert(a, vec![Value::Int64(0), Value::Int64(v)])
+                .unwrap();
+            txn.commit().unwrap()
+        };
+        std::thread::scope(|scope| {
+            let first = scope.spawn(|| write(41));
+            waiting.recv_timeout(Duration::from_secs(10)).unwrap();
+            assert_eq!(view.in_flight_reservations(), 1);
+            let failed = scope.spawn(|| {
+                crate::exec::spill::run_file::fail_run_write_after(0, || {
+                    view.flush_all_spines_to_disk(false)
+                })
+            });
+            view.wait_for_exclusive_queue(1);
+            let flush = scope.spawn(|| view.flush_all_spines_to_disk(false));
+            view.wait_for_exclusive_queue(2);
+            let writer = scope.spawn(|| {
+                for i in 42..=61 {
+                    write(i);
+                }
+            });
+            view.wait_for_exclusive_queue(3);
+            resume.send(()).unwrap();
+            first.join().unwrap();
+            assert!(failed.join().unwrap().is_err());
+            flush.join().unwrap().unwrap();
+            writer.join().unwrap();
+        });
+        assert_eq!(snapshot_weight_total(&old), 40);
+        drop(old);
+        assert_eq!(snapshot_weight_total(&view.snapshot_output()), 61);
+        assert_eq!(view.in_flight_reservations(), 0);
+        assert!(!view.exact_in_progress());
+        drop(view);
+        a4_cleanup(dir, db);
+    }
+
+    /// Fail the test instead of hanging when `handles` do not finish in time.
+    fn join_within(handles: Vec<std::thread::JoinHandle<()>>, limit: Duration, context: &str) {
+        let deadline = Instant::now() + limit;
+        for handle in handles {
+            while !handle.is_finished() {
+                assert!(Instant::now() < deadline, "{context}: a thread is stuck");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            handle.join().unwrap();
+        }
+    }
+
+    /// Refuse each admission of a commit's exact preparation while an async view exists. The
+    /// commit pauses the worker, prepares again and succeeds.
+    #[test]
+    fn commit_refused_memory_pauses_async_workers_and_retries() {
+        use crate::exec::spill::memory::{record_admission_labels, refuse_nth_admission};
+        let (dir, db, a, _) = a4_db("commit_pause");
+        let sql = "SELECT k, COUNT(*), SUM(v) FROM a GROUP BY k";
+        let sync = db
+            .create_materialized_view("s", sql, ViewRefreshMode::Sync)
+            .unwrap();
+        let lagging = db
+            .create_materialized_view("l", sql, ViewRefreshMode::Async)
+            .unwrap();
+        let write = |k| {
+            let mut txn = db.begin_txn();
+            txn.insert(a, vec![Value::Int64(k), Value::Int64(1)])
+                .unwrap();
+            txn.commit()
+        };
+        let (first, labels) = record_admission_labels(|| write(100));
+        first.unwrap();
+        let mut groups = 5;
+        let mut refused = Vec::new();
+        for n in 0..labels.len() {
+            let (result, label) = refuse_nth_admission(n, || write(200 + n as i64));
+            match result {
+                Ok(_) => groups += 1,
+                Err(Error::MemoryLimitExceeded { .. }) => refused.push(label.unwrap()),
+                Err(error) => panic!("{n} {label:?}: {error}"),
+            }
+            assert_eq!(snapshot_weight_total(&sync.snapshot_output()), groups);
+            assert!(!db.views.async_gate().is_paused());
+        }
+        eprintln!("commit admissions={labels:?} refused={refused:?}");
+        assert!(refused.is_empty(), "{refused:?}");
+        let last = db.latest_commit_ts();
+        assert!(
+            lagging
+                .wait_for_commit_ts(last, Some(Duration::from_secs(10)))
+                .unwrap()
+        );
+        assert_eq!(snapshot_weight_total(&lagging.snapshot_output()), groups);
+        drop((sync, lagging));
+        a4_cleanup(dir, db);
+    }
+
+    /// An async step holds nearly all memory until a commit asks for it. The commit waits for
+    /// that step instead of failing.
+    #[test]
+    fn commit_waits_for_the_memory_of_a_running_async_step() {
+        let (dir, db, a, _) = a4_db("commit_borrow");
+        let sql = "SELECT k, COUNT(*), SUM(v) FROM a GROUP BY k";
+        let sync = db
+            .create_materialized_view("s", sql, ViewRefreshMode::Sync)
+            .unwrap();
+        let lagging = db
+            .create_materialized_view("l", sql, ViewRefreshMode::Async)
+            .unwrap();
+        let (held, holding) = std::sync::mpsc::channel();
+        let worker_db = Arc::downgrade(&db);
+        lagging.set_test_async_step_hook(Box::new(move |_| {
+            let db = worker_db.upgrade().unwrap();
+            let memory = Arc::clone(db.memory_manager());
+            let mut hog = memory.reserve("hog", None);
+            hog.try_grow(memory.available_bytes()).unwrap();
+            held.send(()).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !db.views.async_gate().is_paused() && Instant::now() < deadline {
+                std::thread::yield_now();
+            }
+        }));
+        commit_pair(&db, a, 50, 1);
+        holding.recv_timeout(Duration::from_secs(10)).unwrap();
+        commit_pair(&db, a, 51, 1);
+        assert_eq!(snapshot_weight_total(&sync.snapshot_output()), 6);
+        let last = db.latest_commit_ts();
+        assert!(
+            lagging
+                .wait_for_commit_ts(last, Some(Duration::from_secs(10)))
+                .unwrap()
+        );
+        assert_eq!(snapshot_weight_total(&lagging.snapshot_output()), 6);
+        drop((sync, lagging));
+        a4_cleanup(dir, db);
+    }
+
+    /// Three writers stream optimistic commits while a fourth commits exact ones and two
+    /// threads flush, one of them with injected write failures. No optimistic reservation may
+    /// overtake a queued flush or exact writer, and every commit must reach the view.
+    #[test]
+    fn sustained_optimistic_stream_never_overtakes_queued_flushes() {
+        const FLUSHES: usize = 25;
+        let (dir, db, a, _) = a4_db("flush_stream");
+        let view = db
+            .create_materialized_view("v", "SELECT k, v FROM a", ViewRefreshMode::Sync)
+            .unwrap();
+        let old = view.snapshot_output();
+        let stop = Arc::new(AtomicBool::new(false));
+        let rows = Arc::new(std::sync::atomic::AtomicI64::new(40));
+        let mut writers = Vec::new();
+        for w in 0..4i64 {
+            let (db, stop, rows) = (Arc::clone(&db), Arc::clone(&stop), Arc::clone(&rows));
+            writers.push(std::thread::spawn(move || {
+                // Writer 3 commits a duplicate-heavy batch, so run weights vary.
+                let batch = if w == 3 { 64 } else { 1 };
+                let mut i = 0;
+                while !stop.load(AtomicOrdering::Acquire) {
+                    let mut txn = db.begin_txn();
+                    for j in 0..batch {
+                        let v = if w == 3 { j % 4 } else { i };
+                        txn.insert(a, vec![Value::Int64(10 + w), Value::Int64(v)])
+                            .unwrap();
+                    }
+                    txn.commit().unwrap();
+                    rows.fetch_add(batch, AtomicOrdering::Relaxed);
+                    i += 1;
+                }
+            }));
+        }
+        let mut flushers = Vec::new();
+        for failing in [false, true] {
+            let view = Arc::clone(&view);
+            flushers.push(std::thread::spawn(move || {
+                for i in 0..FLUSHES {
+                    // Let the stream resume first, or back-to-back flushes keep it out.
+                    let seen = view.admission_counts().0;
+                    let deadline = Instant::now() + Duration::from_secs(10);
+                    while view.admission_counts().0 < seen + 2 {
+                        assert!(Instant::now() < deadline, "the optimistic stream stalled");
+                        std::thread::yield_now();
+                    }
+                    if failing && i % 2 == 0 {
+                        // Fails unless a flush just before it left nothing in memory.
+                        let _ = crate::exec::spill::run_file::fail_run_write_after(0, || {
+                            view.flush_all_spines_to_disk(false)
+                        });
+                    } else {
+                        view.flush_all_spines_to_disk(false).unwrap();
+                    }
+                }
+            }));
+        }
+        join_within(flushers, Duration::from_secs(60), "flushes");
+        stop.store(true, AtomicOrdering::Release);
+        join_within(writers, Duration::from_secs(60), "writers");
+        let (optimistic, exclusive, overtaken) = view.admission_counts();
+        eprintln!("stream optimistic={optimistic} exclusive={exclusive} overtaken={overtaken}");
+        assert!(optimistic >= 2 * FLUSHES as u64);
+        assert!(exclusive >= 2 * FLUSHES as u64);
+        assert_eq!(overtaken, 0, "a reservation overtook a queued ticket");
+        assert_eq!(
+            snapshot_weight_total(&old),
+            40,
+            "an old snapshot must not move"
+        );
+        drop(old);
+        let expected = rows.load(AtomicOrdering::Relaxed);
+        assert_eq!(snapshot_weight_total(&view.snapshot_output()), expected);
+        assert_eq!(view.applied_commit_ts(), db.latest_commit_ts());
+        assert_eq!(view.in_flight_reservations(), 0);
+        view.flush_all_spines_to_disk(false).unwrap();
+        assert_eq!(view.spine_stats().mem_runs, 0);
+        commit_pair(&db, a, 1, 1);
+        assert_eq!(snapshot_weight_total(&view.snapshot_output()), expected + 1);
+        drop(view);
+        a4_cleanup(dir, db);
+    }
+
+    /// Two threads drop and recreate one view by name while writers commit and a third view
+    /// depends on a survivor. The survivor misses nothing and its drop stays rejected.
+    #[test]
+    fn racing_drops_and_replacements_lose_no_delta_of_a_survivor() {
+        let (dir, db, a, _) = a4_db("drop_race");
+        let survivor = db
+            .create_materialized_view("s", "SELECT k, v FROM a", ViewRefreshMode::Sync)
+            .unwrap();
+        let dependent = db
+            .create_materialized_view(
+                "d",
+                "SELECT k, COUNT(*) AS c FROM s GROUP BY k",
+                ViewRefreshMode::Sync,
+            )
+            .unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let rows = Arc::new(std::sync::atomic::AtomicI64::new(40));
+        let mut writers = Vec::new();
+        for w in 0..2i64 {
+            let (db, stop, rows) = (Arc::clone(&db), Arc::clone(&stop), Arc::clone(&rows));
+            writers.push(std::thread::spawn(move || {
+                let mut i = 0;
+                while !stop.load(AtomicOrdering::Acquire) {
+                    commit_pair(&db, a, i % 4, 100 + w);
+                    rows.fetch_add(1, AtomicOrdering::Relaxed);
+                    i += 1;
+                }
+            }));
+        }
+        let dropped = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut droppers = Vec::new();
+        for _ in 0..2 {
+            let (db, dropped) = (Arc::clone(&db), Arc::clone(&dropped));
+            droppers.push(std::thread::spawn(move || {
+                for _ in 0..10 {
+                    match db.create_materialized_view(
+                        "v",
+                        "SELECT v, COUNT(*) FROM a GROUP BY v",
+                        ViewRefreshMode::Sync,
+                    ) {
+                        Ok(_) => {}
+                        Err(error) => {
+                            assert!(error.to_string().contains("already exists"), "{error}");
+                        }
+                    }
+                    if db.drop_view("v").unwrap() {
+                        dropped.fetch_add(1, AtomicOrdering::Relaxed);
+                    }
+                    let error = db.drop_view("s").unwrap_err();
+                    assert!(matches!(error, Error::SqlExec(_)), "{error}");
+                }
+            }));
+        }
+        join_within(droppers, Duration::from_secs(60), "drops");
+        stop.store(true, AtomicOrdering::Release);
+        join_within(writers, Duration::from_secs(60), "writers");
+        assert!(dropped.load(AtomicOrdering::Relaxed) >= 10);
+        let expected = rows.load(AtomicOrdering::Relaxed);
+        assert_eq!(snapshot_weight_total(&survivor.snapshot_output()), expected);
+        for view in [&survivor, &dependent] {
+            assert_eq!(view.applied_commit_ts(), db.latest_commit_ts());
+        }
+        assert_eq!(snapshot_weight_total(&dependent.snapshot_output()), 4);
+        assert_seed_released(&db, "drop race");
+        drop((survivor, dependent));
+        a4_cleanup(dir, db);
+    }
+
+    /// Drop the database while views it handed out are being flushed, scanned and waited on.
+    /// Every thread returns, and a reopened database holds every commit.
+    #[test]
+    fn shutdown_races_flushes_readers_and_waiters_without_hanging() {
+        for round in 0..6 {
+            let (dir, db, a, _) = a4_db("shutdown_race");
+            let mut threads = Vec::new();
+            for mode in [ViewRefreshMode::Sync, ViewRefreshMode::Async] {
+                let view = db
+                    .create_materialized_view(
+                        &format!("v{mode:?}"),
+                        "SELECT k, COUNT(*), SUM(v) FROM a GROUP BY k",
+                        mode,
+                    )
+                    .unwrap();
+                for role in 0..3 {
+                    let view = Arc::clone(&view);
+                    threads.push(std::thread::spawn(move || match role {
+                        0 => {
+                            for _ in 0..20 {
+                                // Shutdown cancels an async view, so its flush may stop early.
+                                match view.flush_all_spines_to_disk(false) {
+                                    Ok(()) | Err(Error::Cancelled) => {}
+                                    Err(error) => panic!("{error}"),
+                                }
+                            }
+                        }
+                        1 => {
+                            for _ in 0..20 {
+                                assert!(snapshot_weight_total(&view.snapshot_output()) <= 5);
+                            }
+                        }
+                        // Never reached: only shutdown or the deadline can end this wait.
+                        _ => {
+                            let wait =
+                                view.wait_for_commit_ts(u64::MAX, Some(Duration::from_secs(20)));
+                            assert!(!matches!(wait, Ok(true)));
+                        }
+                    }));
+                }
+            }
+            for i in 0..round * 4 {
+                commit_pair(&db, a, 9, i);
+            }
+            let started = Instant::now();
+            drop(db);
+            let stopped = started.elapsed();
+            join_within(threads, Duration::from_secs(30), "shutdown");
+            eprintln!(
+                "shutdown round={round} drop={stopped:?} all={:?}",
+                started.elapsed()
+            );
+            assert!(stopped < Duration::from_secs(10));
+            let db = Arc::new(Database::open(&dir, DbConfig::default()).unwrap());
+            let view = db
+                .create_materialized_view("v", "SELECT k, v FROM a", ViewRefreshMode::Sync)
+                .unwrap();
+            assert_eq!(
+                snapshot_weight_total(&view.snapshot_output()),
+                40 + round * 4
+            );
+            drop(view);
+            a4_cleanup(dir, db);
+        }
+    }
+
+    #[test]
     fn view_flush_waits_for_an_in_flight_exact_commit() {
         let (dir, db, a, _) = a4_db("f025_flush");
         let view = db
@@ -9051,14 +10654,18 @@ mod tests {
                 view.flush_all_spines_to_disk(false).unwrap();
                 flushed_tx.send(()).unwrap();
             });
+            view.wait_for_exclusive_queue(1);
+            let second = scope.spawn(move || view.flush_all_spines_to_disk(false).unwrap());
+            view.wait_for_exclusive_queue(2);
             assert!(
-                flushed_rx.recv_timeout(Duration::from_millis(200)).is_err(),
+                flushed_rx.try_recv().is_err(),
                 "flush ran while an exact step sat between preparation and publication"
             );
             resume_tx.send(()).unwrap();
             committer.join().unwrap();
             flushed_rx.recv_timeout(Duration::from_secs(10)).unwrap();
             flusher.join().unwrap();
+            second.join().unwrap();
         });
         assert_eq!(view.spine_stats().mem_runs, 0, "flush left in-memory runs");
         // The flush republished the output: readers no longer pin the pre-flush runs.

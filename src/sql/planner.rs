@@ -895,9 +895,16 @@ impl<'a> PhysicalLowerer<'a> {
                 // conjunct they came from, so `filters` below still enforces the predicate.
                 // Any change to that contract in `opt::access_path` must revisit this branch
                 // and the inner-scan destructure in `try_build_inlj`.
+                let recheck = index_hint.as_ref().is_some_and(|idx| {
+                    idx.cost.is_some()
+                        && [&idx.range_lower, &idx.range_upper]
+                            .into_iter()
+                            .flatten()
+                            .any(|(expr, _)| expr.has_params())
+                });
                 let source = if self.optimize_enabled
                     && let Some(idx) = index_hint
-                    && idx.is_chosen()
+                    && (idx.is_chosen() || recheck)
                 {
                     push_index_stamp(self.index_stamps, idx.index_id, *table_id);
                     let eq_prefix = idx
@@ -942,6 +949,16 @@ impl<'a> PhysicalLowerer<'a> {
                         filters,
                         limit_hint,
                         cost: idx.cost,
+                        range_scan: if recheck {
+                            let bounds = row_id_range
+                                .as_ref()
+                                .map(|rr| lower_row_id_bounds(rr, &self.graph.cols))
+                                .transpose()?
+                                .unwrap_or_default();
+                            Some(Box::new((batch_col_types, bounds)))
+                        } else {
+                            None
+                        },
                     }
                 } else {
                     let row_id_bounds = match row_id_range {
@@ -2162,7 +2179,14 @@ fn build_mapped_scan_for_dml(
         });
     let (choice, cost) = picked.map_or((None, None), |(path, cost)| (Some(path), cost));
     let use_index = cost.is_none_or(|cost| cost.prefers_index());
-    let source = if let Some(choice) = choice.as_ref().filter(|_| use_index) {
+    let recheck = cost.is_some()
+        && choice.as_ref().is_some_and(|idx| {
+            [&idx.range_lower, &idx.range_upper]
+                .into_iter()
+                .flatten()
+                .any(|(expr, _)| expr.has_params())
+        });
+    let source = if let Some(choice) = choice.as_ref().filter(|_| use_index || recheck) {
         push_index_stamp(index_stamps, choice.index_id, table_id);
         SourceDesc::IndexScan {
             table_id,
@@ -2180,6 +2204,7 @@ fn build_mapped_scan_for_dml(
             filters,
             limit_hint: None,
             cost,
+            range_scan: recheck.then(|| Box::new((batch_col_types, bounds))),
         }
     } else {
         SourceDesc::PaxScan {

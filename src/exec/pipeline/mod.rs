@@ -633,6 +633,9 @@ impl<T: PipelineSink> DynPipelineSink for T {
 }
 
 #[cfg(test)]
+mod read_sweep_tests;
+
+#[cfg(test)]
 mod tests {
     use std::sync::atomic::AtomicBool;
 

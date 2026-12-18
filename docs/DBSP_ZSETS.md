@@ -106,7 +106,7 @@ The diagram below traces a view from registration through commit-time maintenanc
 
 ```mermaid
 flowchart TB
-    CREATE["Create & Populate\nDatabase::create_materialized_view / CREATE MATERIALIZED VIEW\nPhase A (commit_ddl_gate.write, brief): validate name + stamps,\n   lower circuit, arm delta_recording_armed, open read-only txn at seed_ts,\n   pin CDC view_watermark at seed_ts\nPhase B (no gate): bootstrap from the seed_ts snapshot; Sync views replay\n   CDC frames committed meanwhile in bounded rounds\nPhase C (commit_ddl_gate.write): re-validate name + stamps, replay the\n   last frames (Sync; re-seed under the gate if the tail has a gap) or spawn\n   the Async worker from seed_ts+1, register in ViewRegistry\n(Sync views over Sync views seed entirely under the gate)"]
+    CREATE["Create and populate a materialized view\nPhase A under the write gate validates stamps, pins a snapshot and CDC watermark,\nand enrolls Sync upstream subscriptions at that cut.\nPhase B scans and replays bounded CDC bursts outside the gate.\nPhase C rechecks continuity and stamps, starts any Async worker and registers."]
 
     LIVE["Live Spine-Backed State in ViewRegistry\nQueryable lock-free via SELECT ... FROM view_name (SpineScanSource)\nStreamable via open_view_cdc_reader[_with_snapshot]\nProtected from DROP TABLE and dependent DROP VIEW (Error::SqlExec);\nALTER TABLE ADD COLUMN allowed"]
 
@@ -134,11 +134,18 @@ flowchart TB
 Key behavioral details verified in [`db.rs`](../src/db.rs) and [`view.rs`](../src/dbsp/view.rs):
 
 - **Read-your-writes consistency (`Sync`):** Synchronous views swap their pre-prepared spine updates inside `CommitSlotGuard::finish_ok` under `commit_publish_state` in strict `commit_ts` order immediately after MVCC commit publication and CDC append. Retired `.spine` runs and evicted CDC handles are dropped strictly *after* releasing `commit_publish_state`.
+- **Commits come before async refresh under memory pressure:** If preparing a synchronous view is refused memory while an async view exists, the commit pauses the async workers, waits up to one second for their current steps to end and prepares that view once more. Paused workers give back unapplied frames and replay them from the CDC log. Nothing is published before the retry. A second refusal still fails the commit.
 - **Panic safety:** `apply_views` runs inside `catch_unwind` after `*finished = true`, so a panic during view application never undoes an already-committed transaction and never poisons `commit_publish_state`.
 - **Schema evolution safety:** `DbspCircuit`'s `Scan` operators bind explicit column indices and defaults at creation time, so later `ALTER TABLE ADD COLUMN` operations widen base-table deltas while existing views continue projecting their original columns cleanly.
 - **Drop protection:** `Database::drop_table` checks `self.views.has_views_for_table(table_id)` and `Database::drop_view` checks for dependent materialized views, rejecting either with `Error::SqlExec`.
 
 ---
+
+A synchronous seed samples the publication frontier after all synchronous swaps, including commits with no matching upstream delta. It merges base and upstream changes at the same commit timestamp. The private circuit admits frame decoding, retained data, table bookkeeping and concatenation through prepare. Under pressure it can prepare a smaller prefix of complete commits and rewind to the first unapplied frame. An oversized commit fails before registration. A tail found at registration is replayed at once under the gate when it fits one burst: at most 256 commits and an eighth of the memory limit, capped at 4 MiB. A longer tail sends the seed back outside the gates for as long as each round shrinks the lag by a quarter. If writers keep pace for two rounds, the rest of the tail is replayed under the gate in bounded bursts. `ViewSeedStats` reports the lag in commits and log bytes, and `max_gate_time`, the longest single hold of the write gate.
+
+If an upstream queue expires, history is lost or the gated replay is refused memory, a healthy log allows one fresh off-gate snapshot. Persistent discontinuity, repeated refusal, degraded recording or insufficient space for upstream enrollment can still force a **full scan under the write gate**. Writers can stall for that scan. The seed retains direct dependencies and rechecks registration identities before publication.
+
+A flush queues with exact writers before waiting for existing reservations. New optimistic writers cannot overtake the queue. DROP binds removal intent to a single registration after checking dependents. Commit preparation may skip that registration. Other cancellation errors propagate before WAL.
 
 ## Use materialized views from Rust and SQL
 

@@ -48,7 +48,12 @@ pub struct AccessCost {
 impl AccessCost {
     /// `projected_bytes` is the fixed width of the scanned columns. `row_id_bounds` counts the
     /// `_row_id` bounds that narrow a PAX scan.
-    fn new(matches: f64, stats: &TableStats, projected_bytes: usize, row_id_bounds: usize) -> Self {
+    pub(crate) fn new(
+        matches: f64,
+        stats: &TableStats,
+        projected_bytes: usize,
+        row_id_bounds: usize,
+    ) -> Self {
         let missing = 1.0 - stats.cached_share;
         let share = match row_id_bounds {
             0 => 1.0,

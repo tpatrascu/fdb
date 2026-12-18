@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use crate::error::{Error, Result};
 use crate::exec::batch::{BatchRowSizer, ExecBatch, PrepareStage, StagedBatch};
+use crate::exec::pipeline::join::HashJoinState;
 use crate::exec::pipeline::{
     BoxedOp, BoxedSink, BoxedSource, DynPipelineSource, ExecContext, FlushStatus, LocalStateBox,
 };
@@ -484,11 +485,20 @@ pub fn execute_pipeline(pipeline: &Pipeline, ctx: &ExecContext<'_>) -> Result<()
         .collect::<Vec<_>>()
         .into_iter();
     let inline_ticket = tickets.next().expect("a parallel stage has workers");
+    #[cfg(test)]
+    let profiles = crate::exec::profile::HelperProfiles::capture();
+    #[cfg(test)]
+    let run_helper = |ticket| profiles.run(|| run(ticket));
+    #[cfg(not(test))]
+    let run_helper = run;
+    let run_helper = &run_helper;
     let (inline, helpers) = ctx
         .exec_pool()
-        .scope(tickets.map(|ticket| move || run(ticket)), || {
+        .scope(tickets.map(|ticket| move || run_helper(ticket)), || {
             run(inline_ticket)
         });
+    #[cfg(test)]
+    profiles.finish();
     let mut results = Vec::with_capacity(helpers.len() + 1);
     let mut panicked = None;
     for outcome in std::iter::once(inline).chain(helpers) {
@@ -609,6 +619,24 @@ struct StageOutputQueue {
     overflowing: bool,
     overflow_readers: VecDeque<(Arc<RunFileReader>, usize)>,
     template: Option<MemoryReservation>,
+    grant: Option<QueueGrant>,
+}
+
+/// The join whose handoff funds a stage's queue, and the overflow workspace set aside in it for
+/// each worker. Planned before the join publishes its table, so the queue never has to find
+/// memory once probing has started.
+#[derive(Clone)]
+pub(super) struct QueueGrant {
+    pub(super) join: Arc<HashJoinState>,
+    pub(super) overflow_bytes: usize,
+}
+
+/// Run `f` with the join's handoff lent to the queue's own admissions.
+fn with_grant<T>(grant: &Option<QueueGrant>, f: impl FnOnce() -> T) -> T {
+    match grant {
+        Some(grant) => grant.join.with_probe_credit(f),
+        None => f(),
+    }
 }
 
 impl StageOutputQueue {
@@ -620,15 +648,36 @@ impl StageOutputQueue {
             .max(16 * 1024)
     }
 
+    /// Take the overflow workspace out of the handoff the first time it is needed. Without one
+    /// the workspace is funded from free memory.
+    fn adopt_grant(&mut self) {
+        if !self.overflow.has_workspace()
+            && let Some(grant) = &self.grant
+            && let Some(workspace) = grant
+                .join
+                .split_probe_grant(grant.overflow_bytes, "sequential_spill_workspace")
+        {
+            self.overflow.adopt_workspace(workspace);
+        }
+    }
+
     fn push(&mut self, out: ExecBatch, ctx: &ExecContext<'_>) -> Result<()> {
+        let grant = self.grant.clone();
+        with_grant(&grant, || self.push_funded(out, ctx))
+    }
+
+    fn push_funded(&mut self, out: ExecBatch, ctx: &ExecContext<'_>) -> Result<()> {
         // Once outputs overflow to disk, later ones follow them there to keep FIFO order.
         if self.overflowing || !self.overflow_readers.is_empty() {
             return self.spill(&out, ctx);
         }
         // Only the head may be retained without a funded way to drain it: every later output
         // needs a protected write workspace before it is held in RAM or on disk.
-        if !self.buffered.is_empty() && !self.overflow.ensure_for(&out, ctx)? {
-            return Err(self.overflow.refusal(&out, ctx));
+        if !self.buffered.is_empty() {
+            self.adopt_grant();
+            if !self.overflow.ensure_for(&out, ctx)? {
+                return Err(self.overflow.refusal(&out, ctx));
+            }
         }
         let template = self
             .template
@@ -664,6 +713,7 @@ impl StageOutputQueue {
 
     fn spill(&mut self, batch: &ExecBatch, ctx: &ExecContext<'_>) -> Result<()> {
         self.overflowing = true;
+        self.adopt_grant();
         self.overflow
             .append(batch, "stage_stepper_overflow_index", ctx)
     }
@@ -672,8 +722,13 @@ impl StageOutputQueue {
         pressure::acknowledge_current(ctx)?;
         if let Some(staged) = self.buffered.pop_front() {
             self.buffered_bytes -= staged.reserved_bytes();
-            if self.buffered.is_empty() && !self.overflowing && self.overflow_readers.is_empty() {
-                // Drained without overflowing: release the protected write workspace.
+            if self.buffered.is_empty()
+                && !self.overflowing
+                && self.overflow_readers.is_empty()
+                && self.grant.is_none()
+            {
+                // Drained without overflowing: release the protected write workspace. A granted
+                // one is kept, since a later overflow could not fund it again.
                 self.overflow = SequentialSpillRuns::default();
             }
             // The caller receives the batch together with its exact reservation.
@@ -681,21 +736,22 @@ impl StageOutputQueue {
         }
         if self.overflowing {
             self.overflowing = false;
-            let spill = std::mem::take(&mut self.overflow);
+            let readers = if self.grant.is_some() {
+                self.overflow.seal(ctx)?
+            } else {
+                std::mem::take(&mut self.overflow).finish(ctx)?
+            };
             self.overflow_readers
-                .extend(spill.finish(ctx)?.into_iter().map(|reader| (reader, 0)));
+                .extend(readers.into_iter().map(|reader| (reader, 0)));
         }
         while let Some((reader, next)) = self.overflow_readers.front_mut() {
             if *next >= reader.block_count() {
                 self.overflow_readers.pop_front();
                 continue;
             }
-            let block = pressure::read_block_with_relief(
-                reader,
-                *next,
-                "stage_stepper_overflow_block",
-                ctx,
-            )?;
+            let block = self.overflow.lend(|| {
+                pressure::read_block_with_relief(reader, *next, "stage_stepper_overflow_block", ctx)
+            })?;
             *next += 1;
             return Ok(Some(block));
         }
@@ -752,6 +808,12 @@ impl StageStepperState {
             initialized: false,
             done: false,
         }
+    }
+
+    /// Fund the output queue from a join's handoff.
+    pub(super) fn with_grant(mut self, grant: Option<QueueGrant>) -> Self {
+        self.queue.grant = grant;
+        self
     }
 
     pub(crate) fn init_eager(
@@ -869,7 +931,9 @@ impl StageStepperState {
             if !self.initialized {
                 // The caller accounts for the pipeline when opening it, including streams
                 // dropped before their first poll.
-                *self = Self::init_eager(resources.source()?, resources.remaining_ops(0), ctx)?;
+                let grant = self.queue.grant.take();
+                *self = Self::init_eager(resources.source()?, resources.remaining_ops(0), ctx)?
+                    .with_grant(grant);
                 if self.done {
                     self.finish(resources);
                     return Ok(None);
@@ -953,7 +1017,9 @@ impl StageStepperState {
                 if take < total {
                     // Charge the batch before holding its remainder across polls (`F-010`).
                     let template = ctx.reserve_memory("stage_stepper_pending_input");
-                    let (staged, _) = StagedBatch::prepare_strict(batch, &template)?;
+                    let (staged, _) = with_grant(&self.queue.grant, || {
+                        StagedBatch::prepare_strict(batch, &template)
+                    })?;
                     let batch = staged.into_charged_batch();
                     let slice = batch.slice(0, take);
                     self.pending_input = Some((batch, take));
@@ -1028,6 +1094,11 @@ impl PipelineBatchIter {
             ops: ops.into(),
             state: StageStepperState::new(),
         }
+    }
+
+    pub(super) fn with_grant(mut self, grant: Option<QueueGrant>) -> Self {
+        self.state = self.state.with_grant(grant);
+        self
     }
 
     /// Pull the next output `ExecBatch`, lazily advancing the underlying source and operators.

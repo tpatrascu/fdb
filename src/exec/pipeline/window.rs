@@ -771,10 +771,11 @@ impl WindowSink {
             for r in runs {
                 for b_idx in 0..r.block_count() {
                     partition.spill_before_read(
-                        r.retained_block_read_bytes(b_idx).unwrap_or_default(),
+                        r.retained_block_read_bytes(b_idx)?.unwrap_or_default(),
                         ctx,
                     )?;
-                    let eb = r.read_batch_retained(b_idx, ctx.reserve_memory("window_run_read"))?;
+                    let eb =
+                        super::pressure::read_block_with_relief(&r, b_idx, "window_run_read", ctx)?;
                     partition.push(eb, ctx)?;
                 }
             }
@@ -817,7 +818,7 @@ impl WindowSink {
         let mut partition = WindowPartition::new(ctx);
 
         loop {
-            partition.spill_before_read(cursor.next_raw_batch_headroom(), ctx)?;
+            partition.spill_before_read(cursor.next_raw_batch_headroom()?, ctx)?;
             let (eb, encoded) = if self.partition_by.is_empty() || key_validator.is_some() {
                 let Some(eb) = cursor.next_payload_batch(ctx.cancelled)? else {
                     break;
@@ -1315,7 +1316,7 @@ impl<'a> SpilledWindowRows<'a> {
             let mut end = 0;
             for reader in readers {
                 for block_idx in 0..reader.block_count() {
-                    end += reader.block_row_count(block_idx).unwrap_or_default() as usize;
+                    end += reader.block_row_count(block_idx)?.unwrap_or_default() as usize;
                     blocks.push(WindowReplayBlock {
                         reader,
                         block_idx,

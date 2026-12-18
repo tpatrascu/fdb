@@ -215,7 +215,7 @@ pub use cdc::{
     DEFAULT_CDC_MAX_TXN_DELTA_ROWS, DEFAULT_CDC_SEGMENT_SIZE_BYTES, DEFAULT_CDC_WAL_CHUNK_BYTES,
     DEFAULT_CDC_WAL_CHUNK_ROWS, MAX_FRAME_PAYLOAD_LEN, MIN_CDC_WAL_CHUNK_BYTES,
 };
-pub use db::{Database, DatabaseStats, DbConfig, OwnedTransaction, Transaction};
+pub use db::{Database, DatabaseStats, DbConfig, OwnedTransaction, Transaction, ViewSeedStats};
 pub use dbsp::AbelianGroup;
 pub use dbsp::circuit::{DbspCircuit, ViewSpineStats};
 pub use dbsp::operator::{

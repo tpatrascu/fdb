@@ -26,6 +26,7 @@ use crate::exec::batch::{
 };
 use crate::exec::group_index::{FixedKey, KeyHash};
 use crate::exec::keys::{JoinKeys, direct_fixed};
+use crate::exec::pipeline::pressure::read_block_with_relief;
 use crate::exec::pipeline::scan::coerce_index_eq_value;
 use crate::exec::pipeline::sort::{cloned_value_heap_bytes, owned_column_bytes};
 use crate::exec::pipeline::spool::SequentialSpillRuns;
@@ -685,6 +686,8 @@ impl GraceBuildReaderStorage {
 enum HashJoinMode {
     InMemory {
         table: Box<HashJoinTable>,
+        probe: SpillWorkspace,
+        parallel: bool,
         _reservation: MemoryReservation,
     },
     Spilled {
@@ -792,6 +795,45 @@ impl StagedBuild {
 }
 
 impl HashJoinState {
+    /// Only mandatory operations can draw on the handoff. Optional staging
+    /// and unrelated queries cannot consume the grant. Loans follow outputs.
+    pub(super) fn with_probe_credit<T>(&self, f: impl FnOnce() -> T) -> T {
+        if let Some(HashJoinMode::InMemory { probe, .. }) = self.mode.get() {
+            probe.drain_for(
+                &[
+                    "spool_read_block",
+                    "selection_mask",
+                    "selection",
+                    "project_output",
+                    "join_output",
+                    "join_mark_output",
+                    "join_single_output",
+                    "join_left_padded_output",
+                    "result_buffer",
+                    "stage_stepper_queue",
+                    "stage_stepper_pending_input",
+                ],
+                f,
+            )
+        } else {
+            f()
+        }
+    }
+
+    /// Hand one consumer its share of the probe grant. A lazy sorted merge keeps its heads, and
+    /// a stage queue its write workspace, for the whole probe, so they own these bytes instead
+    /// of borrowing them pull by pull.
+    pub(super) fn split_probe_grant(
+        &self,
+        bytes: usize,
+        label: &'static str,
+    ) -> Option<SpillWorkspace> {
+        match self.mode.get() {
+            Some(HashJoinMode::InMemory { probe, .. }) => probe.split_off(bytes, label),
+            _ => None,
+        }
+    }
+
     fn ram_bytes(&self, raw: usize, rows: usize, batches: usize) -> usize {
         match self.strategy {
             JoinKeys::Encoded => estimate_hash_table_bytes(raw, rows, self.right_keys.len()),
@@ -1010,6 +1052,9 @@ pub struct HashJoinBuildSink {
     state: Arc<HashJoinState>,
     planned_probes: Option<usize>,
     keep_build_order: bool,
+    probe_bytes: usize,
+    /// No probe source can feed more than one worker, so one grant is enough.
+    serial_probe: bool,
 }
 
 impl HashJoinBuildSink {
@@ -1017,6 +1062,8 @@ impl HashJoinBuildSink {
         Self {
             state,
             planned_probes: None,
+            probe_bytes: 0,
+            serial_probe: false,
             keep_build_order: true,
         }
     }
@@ -1029,8 +1076,16 @@ impl HashJoinBuildSink {
         Self {
             state,
             planned_probes: Some(probe_count),
+            probe_bytes: 0,
+            serial_probe: false,
             keep_build_order,
         }
+    }
+
+    pub(super) fn with_probe_bytes(mut self, bytes: usize, serial: bool) -> Self {
+        self.probe_bytes = bytes;
+        self.serial_probe = serial;
+        self
     }
 
     fn spill_build_batches(&self, batches: &[RecordBatch], ctx: &ExecContext<'_>) -> Result<()> {
@@ -1237,10 +1292,25 @@ impl PipelineSink for HashJoinBuildSink {
                     }
                     Ok::<_, Error>(table)
                 });
+                drop(grant);
+                // Grow the existing drain in place after actual table growth. A
+                // refused grow leaves the staged input and drain intact for Grace.
+                let mut parallel = false;
+                let table = table.and_then(|table| {
+                    let probe = shared.workspace.get_or_insert_with(|| {
+                        SpillWorkspace::new(&table_res, "hash_join_probe_handoff")
+                    });
+                    parallel = !self.serial_probe
+                        && probe.ensure(self.probe_bytes.saturating_mul(ctx.worker_threads()))?;
+                    if !parallel && !probe.ensure(self.probe_bytes)? {
+                        return Err(grace_workspace_refusal(self.probe_bytes, ctx));
+                    }
+                    Ok(table)
+                });
                 match table {
                     Ok(mut table) => {
                         let staged = shared.take();
-                        shared.workspace = None;
+                        let probe = shared.workspace.take().unwrap();
                         if concat_bytes == 0 {
                             for batch in staged {
                                 batch.absorb_into(&mut table_res);
@@ -1257,11 +1327,14 @@ impl PipelineSink for HashJoinBuildSink {
                             .mode
                             .set(HashJoinMode::InMemory {
                                 table: Box::new(table),
+                                parallel,
+                                probe,
                                 _reservation: table_res,
                             })
                             .map_err(|_| {
                                 Error::SqlExec("HashJoinState already finalized".into())
                             })?;
+                        ctx.stats.record_hash_build(false);
                         return Ok(());
                     }
                     Err(Error::MemoryLimitExceeded { .. }) => {}
@@ -1324,6 +1397,7 @@ impl PipelineSink for HashJoinBuildSink {
             .mode
             .set(mode)
             .map_err(|_| Error::SqlExec("HashJoinState already finalized".into()))?;
+        ctx.stats.record_hash_build(true);
         Ok(())
     }
 }
@@ -1400,7 +1474,7 @@ fn grace_probe_headroom(
     reader: &RunFileReader,
     build: &RecordBatch,
     ctx: &ExecContext<'_>,
-) -> usize {
+) -> Result<usize> {
     let columns = reader
         .schema()
         .fields()
@@ -1426,22 +1500,22 @@ fn grace_probe_headroom(
         .map(|row| spill_gather_row_bytes(build, row))
         .max()
         .unwrap_or_default();
-    let per_block = (0..reader.block_count())
-        .map(|b_idx| {
-            let joined_row = build_row
-                .saturating_add(reader.block_gather_row_bound_at(b_idx).unwrap_or_default());
-            let write_row = spill_write_row_headroom(columns, joined_row).max(schema_bytes);
-            let scatter = routing
-                .saturating_add(array_metadata.saturating_mul(2))
-                .saturating_add(joined_row)
-                .saturating_add(write_row);
+    let mut per_block = 0usize;
+    for b_idx in 0..reader.block_count() {
+        let joined_row =
+            build_row.saturating_add(reader.block_gather_row_bound_at(b_idx)?.unwrap_or_default());
+        let write_row = spill_write_row_headroom(columns, joined_row).max(schema_bytes);
+        let scatter = routing
+            .saturating_add(array_metadata.saturating_mul(2))
+            .saturating_add(joined_row)
+            .saturating_add(write_row);
+        per_block = per_block.max(
             reader
-                .retained_block_headroom_at(b_idx, scatter)
-                .unwrap_or_default()
-        })
-        .max()
-        .unwrap_or_default();
-    per_block.saturating_add(index_growth)
+                .retained_block_headroom_at(b_idx, scatter)?
+                .unwrap_or_default(),
+        );
+    }
+    Ok(per_block.saturating_add(index_growth))
 }
 
 /// Reads at most one slice at a time, retaining a partially consumed physical block and its
@@ -1461,7 +1535,7 @@ impl GraceProbeInput {
         ctx: &ExecContext<'_>,
     ) -> Result<Option<(ExecBatch, usize)>> {
         self.next_with(reader, max_rows, |index| {
-            reader.read_batch_retained(index, ctx.reserve_memory("grace_probe_read"))
+            read_block_with_relief(reader, index, "grace_probe_read", ctx)
         })
     }
 
@@ -1756,13 +1830,13 @@ struct GraceBuildPosition {
 }
 
 impl GraceSkewSingleChunk {
-    fn locate(&self, row: u32, reader: &RunFileReader) -> SpilledSingleMatch {
+    fn locate(&self, row: u32, reader: &RunFileReader) -> Result<SpilledSingleMatch> {
         // The hash table preserves run order. Only first qualifying matches need a lookup.
         let mut row = row + self.first.row as u32;
         for block in self.first.block..reader.block_count() {
-            let rows = reader.block_row_count(block).unwrap_or_default();
+            let rows = reader.block_row_count(block)?.unwrap_or_default();
             if row < rows {
-                return SpilledSingleMatch { block, row };
+                return Ok(SpilledSingleMatch { block, row });
             }
             row -= rows;
         }
@@ -2138,9 +2212,11 @@ impl HashJoinProbeOp {
             let Some((left, _)) =
                 task.input
                     .next_with(&task.probe_reader, chunk_size, |index| {
-                        task.probe_reader.read_batch_retained(
+                        read_block_with_relief(
+                            &task.probe_reader,
                             index,
-                            ctx.reserve_memory("grace_skew_single_probe_block"),
+                            "grace_skew_single_probe_block",
+                            ctx,
                         )
                     })?
             else {
@@ -2512,12 +2588,13 @@ impl HashJoinProbeOp {
                 .read_batch_retained(b_idx, ctx.reserve_memory("grace_repartition_build_read"))
             {
                 Ok(eb) => eb,
-                Err(Error::MemoryLimitExceeded { .. })
-                    if build_pw.flush_all_staged(ctx.stats)? =>
-                {
-                    task.build_reader.read_batch_retained(
+                Err(Error::MemoryLimitExceeded { .. }) => {
+                    build_pw.flush_all_staged(ctx.stats)?;
+                    read_block_with_relief(
+                        &task.build_reader,
                         b_idx,
-                        ctx.reserve_memory("grace_repartition_build_read"),
+                        "grace_repartition_build_read",
+                        ctx,
                     )?
                 }
                 Err(error) => return Err(error),
@@ -2659,12 +2736,13 @@ impl HashJoinProbeOp {
                 ctx.reserve_memory("grace_repartition_probe_read"),
             ) {
                 Ok(batch) => batch,
-                Err(Error::MemoryLimitExceeded { .. })
-                    if task.probe_writer.flush_all_staged(ctx.stats)? =>
-                {
-                    task.probe_reader.read_batch_retained(
+                Err(Error::MemoryLimitExceeded { .. }) => {
+                    task.probe_writer.flush_all_staged(ctx.stats)?;
+                    read_block_with_relief(
+                        &task.probe_reader,
                         task.next_probe_block,
-                        ctx.reserve_memory("grace_repartition_probe_read"),
+                        "grace_repartition_probe_read",
+                        ctx,
                     )?
                 }
                 Err(error) => return Err(error),
@@ -2741,9 +2819,11 @@ impl HashJoinProbeOp {
             let Some((left, _)) =
                 task.input
                     .next_with(&task.probe_reader, chunk_size, |index| {
-                        task.probe_reader.read_batch_retained(
+                        read_block_with_relief(
+                            &task.probe_reader,
                             index,
-                            ctx.reserve_memory("hash_join_fallback_probe_block"),
+                            "hash_join_fallback_probe_block",
+                            ctx,
                         )
                     })?
             else {
@@ -2912,7 +2992,7 @@ impl HashJoinProbeOp {
         index: usize,
         ctx: &ExecContext<'_>,
     ) -> Result<ExecBatch> {
-        reader.read_batch_retained(index, ctx.reserve_memory("hash_join_fallback_build_block"))
+        read_block_with_relief(reader, index, "hash_join_fallback_build_block", ctx)
     }
 
     fn fallback_evaluator<'a, 'c>(
@@ -3064,7 +3144,10 @@ impl VectorizedOp for HashJoinProbeOp {
     }
 
     fn supports_parallel(&self) -> bool {
-        !self.state.is_spilled()
+        matches!(
+            self.state.mode.get(),
+            None | Some(HashJoinMode::InMemory { parallel: true, .. })
+        )
     }
 
     fn process(
@@ -3090,9 +3173,9 @@ impl VectorizedOp for HashJoinProbeOp {
         }
 
         match mode {
-            HashJoinMode::InMemory { table, .. } => {
-                self.probe_batch_against_table(&batch, table, ctx, emit)
-            }
+            HashJoinMode::InMemory { table, .. } => self
+                .state
+                .with_probe_credit(|| self.probe_batch_against_table(&batch, table, ctx, emit)),
             HashJoinMode::Spilled {
                 hasher,
                 readers,
@@ -3351,7 +3434,7 @@ impl HashJoinProbeOp {
         if let Some(probe) = probe {
             table_res
                 .sibling("grace_probe_headroom")
-                .try_grow(grace_probe_headroom(probe, &table.right_batch, ctx))?;
+                .try_grow(grace_probe_headroom(probe, &table.right_batch, ctx)?)?;
         }
         table.attach_right_reservation(&mut table_res);
         Ok((table, table_res))
@@ -3365,7 +3448,7 @@ impl HashJoinProbeOp {
         probe: Option<&RunFileReader>,
         ctx: &ExecContext<'_>,
     ) -> Result<(HashJoinTable, MemoryReservation)> {
-        let rows = reader.block_row_count(position.block).unwrap_or_default() as usize;
+        let rows = reader.block_row_count(position.block)?.unwrap_or_default() as usize;
         let mut len = rows - position.row;
         loop {
             if ctx.is_cancelled() {
@@ -3412,7 +3495,7 @@ impl HashJoinProbeOp {
                 if let Some(probe) = probe {
                     memory
                         .sibling("grace_probe_headroom")
-                        .try_grow(grace_probe_headroom(probe, &table.right_batch, ctx))?;
+                        .try_grow(grace_probe_headroom(probe, &table.right_batch, ctx)?)?;
                 }
                 table.attach_right_reservation(&mut memory);
                 Ok((table, memory))
@@ -3453,13 +3536,13 @@ impl HashJoinProbeOp {
         let mut chunk_rows = 0usize;
         let mut count = 0;
         for index in position.block..build_reader.block_count() {
-            let row_count = build_reader.block_row_count(index).unwrap_or_default();
+            let row_count = build_reader.block_row_count(index)?.unwrap_or_default();
             if ctx.is_cancelled() {
                 return Err(Error::Cancelled);
             }
             chunk_bytes = chunk_bytes.saturating_add(
                 build_reader
-                    .retained_block_read_bytes(index)
+                    .retained_block_read_bytes(index)?
                     .unwrap_or_default(),
             );
             chunk_rows = chunk_rows.saturating_add(row_count as usize);
@@ -4180,7 +4263,7 @@ impl NestedLoopJoinProbeOp {
                         self.on.as_ref(),
                         &self.combined_schema,
                         ctx,
-                        |row| SpilledSingleMatch { block, row },
+                        |row| Ok(SpilledSingleMatch { block, row }),
                     )
                 };
                 for l in 0..n_left_u32 {
@@ -4293,8 +4376,8 @@ impl VectorizedOp for NestedLoopJoinProbeOp {
                         if ctx.is_cancelled() {
                             return Err(Error::Cancelled);
                         }
-                        let r_eb = right_reader
-                            .read_batch_retained(b_idx, ctx.reserve_memory("nlj_build_block"))?;
+                        let r_eb =
+                            read_block_with_relief(right_reader, b_idx, "nlj_build_block", ctx)?;
                         let right_batch = &r_eb.batch;
                         let left_sizer = BatchRowSizer::from_exec_batch(&sub_left);
                         let right_sizer = BatchRowSizer::from_exec_batch(&r_eb);
@@ -4627,7 +4710,7 @@ impl SpilledSingleMatches {
         on: Option<&VecExpr>,
         combined_schema: &SchemaRef,
         ctx: &ExecContext<'_>,
-        locate: impl Fn(u32) -> SpilledSingleMatch,
+        locate: impl Fn(u32) -> Result<SpilledSingleMatch>,
     ) -> Result<()> {
         if self.cand_l.is_empty() {
             return Ok(());
@@ -4650,7 +4733,7 @@ impl SpilledSingleMatches {
                         "scalar subquery produced more than one row".into(),
                     ));
                 }
-                *slot = Some(locate(r));
+                *slot = Some(locate(r)?);
             }
         }
         self.cand_l.clear();
@@ -4720,7 +4803,7 @@ fn read_spilled_single_build(
     block: usize,
     ctx: &ExecContext<'_>,
 ) -> Result<ExecBatch> {
-    reader.read_batch_retained(block, ctx.reserve_memory("spilled_single_build_block"))
+    read_block_with_relief(reader, block, "spilled_single_build_block", ctx)
 }
 
 enum JoinAccState {
@@ -6414,6 +6497,68 @@ mod tests {
     }
 
     #[test]
+    fn ram_build_protects_the_first_probe_or_spills_before_publication() {
+        for ratio in [0.75, 1.0] {
+            for short in [false, true] {
+                let config = ExecutionConfig {
+                    memory_limit_bytes: 128 * 1024,
+                    spill_trigger_ratio: ratio,
+                    worker_threads: 4,
+                    ..ExecutionConfig::default()
+                };
+                let stats = AtomicExecutionStats::default();
+                let cancelled = AtomicBool::new(false);
+                let ctx = ExecContext::for_test(&[], &config, &stats, &cancelled);
+                let schema = arrow_schema_from_types(&[("k", DataType::Int64, false)]);
+                let state = Arc::new(HashJoinState::new(
+                    schema,
+                    vec![grace_test_key(DataType::Int64)],
+                    vec![false],
+                ));
+                // An empty build still has to pull its probe (e.g. LEFT).
+                let bytes = 32 * 1024;
+                let sink = HashJoinBuildSink::new_for_plan(Arc::clone(&state), 1, false)
+                    .with_probe_bytes(bytes, false);
+                let mut competitor = ctx.memory_manager().reserve("competitor", None);
+                let table_bytes = {
+                    let control = Arc::new(HashJoinState::new(
+                        Arc::clone(&state.right_schema),
+                        state.right_keys.clone(),
+                        vec![false],
+                    ));
+                    HashJoinBuildSink::new(Arc::clone(&control))
+                        .finalize(&ctx)
+                        .unwrap();
+                    ctx.memory_manager().used_bytes()
+                };
+                competitor
+                    .try_grow(
+                        competitor.available_bytes() - bytes - table_bytes + usize::from(short),
+                    )
+                    .unwrap();
+                sink.finalize(&ctx).unwrap();
+                assert_eq!(state.is_spilled(), short);
+                if !short {
+                    competitor.try_grow(competitor.available_bytes()).unwrap();
+                    assert!(competitor.try_grow(1).is_err());
+                    let mut source = ctx.reserve_memory("spool_read_block");
+                    let mut output = ctx.reserve_memory("join_output");
+                    state.with_probe_credit(|| {
+                        assert!(competitor.try_grow(1).is_err());
+                        source.try_grow(bytes / 2).unwrap();
+                        output.try_grow(bytes / 2).unwrap();
+                    });
+                    ctx.cancel();
+                    drop((source, output));
+                }
+                drop((state, sink, competitor));
+                assert_eq!(ctx.memory_manager().used_bytes(), 0);
+                assert_eq!(ctx.spill_manager().active_file_count(), 0);
+            }
+        }
+    }
+
+    #[test]
     fn hash_build_spills_untouched_rows_when_actual_key_growth_is_refused() {
         let config = ExecutionConfig {
             memory_limit_bytes: 128 * 1024,
@@ -7717,7 +7862,7 @@ mod tests {
                         assert!(reader.block_count() > build.len());
                         for block in 0..reader.block_count() {
                             assert!(
-                                reader.retained_block_read_bytes(block).unwrap()
+                                reader.retained_block_read_bytes(block).unwrap().unwrap()
                                     <= ctx.memory_manager().limit_bytes()
                             );
                         }

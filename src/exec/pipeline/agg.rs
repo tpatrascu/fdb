@@ -1466,18 +1466,14 @@ fn aggregate_split_bytes(
     schema: &SchemaRef,
     key_kind: AggregateSpillKey,
     partitions: usize,
-) -> usize {
-    let blocks = 0..reader.block_count();
-    let rows = blocks
-        .clone()
-        .filter_map(|block| reader.block_row_count(block))
-        .max()
-        .unwrap_or(0) as usize;
-    let row = blocks
-        .filter_map(|block| reader.block_gather_row_bound_at(block))
-        .max()
-        .unwrap_or(0)
-        .saturating_add(8);
+) -> Result<usize> {
+    let mut rows = 0;
+    let mut row = 0;
+    for block in 0..reader.block_count() {
+        rows = rows.max(reader.block_row_count(block)?.unwrap_or_default() as usize);
+        row = row.max(reader.block_gather_row_bound_at(block)?.unwrap_or_default());
+    }
+    let row = row.saturating_add(8);
     let key_columns = match key_kind {
         AggregateSpillKey::Columns(columns) => columns,
         AggregateSpillKey::EncodedValue => 1,
@@ -1489,7 +1485,7 @@ fn aggregate_split_bytes(
         .saturating_add(row.saturating_mul(2))
         .saturating_add(96);
     let columns = schema.fields().len();
-    reader
+    Ok(reader
         .max_block_read_bytes()
         .saturating_add(rows.saturating_mul(size_of::<u16>()))
         .saturating_add(key.saturating_mul(2))
@@ -1500,7 +1496,7 @@ fn aggregate_split_bytes(
         .saturating_add(
             partitions.saturating_mul(size_of::<BlockIndexEntry>() + size_of::<Vec<u32>>() + 16),
         )
-        .saturating_add(1024)
+        .saturating_add(1024))
 }
 
 /// Points in a replay split where a test can change memory pressure.
@@ -1549,7 +1545,7 @@ fn aggregate_spill_children(
         }
     };
     let _phase = crate::exec::spill::workspace::phase_scope("replay_split");
-    let required = aggregate_split_bytes(reader, schema, key_kind, partitions);
+    let required = aggregate_split_bytes(reader, schema, key_kind, partitions)?;
     let mut workspace = SpillWorkspace::new(&table_memory, "aggregate_split_workspace");
     #[cfg(test)]
     let required = if WITHHOLD_SPLIT_FUNDING.with(std::cell::Cell::get) {
@@ -5213,6 +5209,135 @@ mod tests {
                     .map(|g| vec![Value::Int64(g), Value::Int64(6)])
                     .collect::<Vec<_>>()
             );
+            drop((input, source, sink));
+            assert_eq!(mem.used_bytes(), 0);
+            assert_eq!(ctx.spill_manager().active_file_count(), 0);
+        }
+    }
+
+    #[test]
+    fn mixed_distinct_first_chunk_requires_the_worker_loan() {
+        for with_credit in [false, true] {
+            let cfg = ExecutionConfig {
+                memory_limit_bytes: 256 * 1024,
+                ..ExecutionConfig::default()
+            };
+            let stats = AtomicExecutionStats::default();
+            let cancelled = AtomicBool::new(false);
+            let ctx = ExecContext::for_test(&[], &cfg, &stats, &cancelled);
+            let output = Arc::new(SpoolBuffer::new());
+            let input_schema = arrow_schema_from_types(&[
+                ("g", DataType::VarChar, false),
+                ("v", DataType::Int64, false),
+            ]);
+            let column = |index: usize, name: &str, data_type| {
+                VecExpr::from_bound(&BoundExpr::ColumnRef {
+                    index,
+                    name: name.into(),
+                    data_type,
+                })
+            };
+            let mut sink = HashAggregateSink::new(
+                vec![column(0, "g", DataType::VarChar)],
+                vec![DataType::VarChar],
+                vec![
+                    VecAggSpec {
+                        kind: AggKind::Count,
+                        arg: Some(column(1, "v", DataType::Int64)),
+                        distinct: true,
+                        output_type: DataType::Int64,
+                    },
+                    VecAggSpec {
+                        kind: AggKind::Count,
+                        arg: Some(column(1, "v", DataType::Int64)),
+                        distinct: false,
+                        output_type: DataType::Int64,
+                    },
+                ],
+                arrow_schema_from_types(&[
+                    ("g", DataType::VarChar, false),
+                    ("n", DataType::Int64, false),
+                    ("total", DataType::Int64, false),
+                ]),
+                Arc::clone(&output),
+            );
+            sink.hasher = PartitionHasher::from_seed(41);
+            let group = |i: i64| format!("g{:02}_{}", i % 8, "k".repeat(96));
+            let mut local = sink.init_local(&ctx).unwrap();
+            let rows = 64i64;
+            let batch = RecordBatch::try_new(
+                Arc::clone(&input_schema),
+                vec![
+                    Arc::new(StringViewArray::from_iter_values((0..rows).map(group))),
+                    Arc::new(Int64Array::from_iter_values((0..rows).map(|i| i % 16))),
+                ],
+            )
+            .unwrap();
+            sink.consume(ExecBatch::new(batch), &mut local, &ctx)
+                .unwrap();
+            assert!(!sink.spilled.load(AtomicOrdering::Acquire));
+            assert!(local.table.num_groups > 0);
+            // A sibling takes every free byte. Relief must still drain this
+            // worker, from its first key chunk through the radix writer setup.
+            let mem = Arc::clone(ctx.memory_manager());
+            // A previous writer still holds the first-key credit. Keep its charge
+            // live, and withhold the worker loan in the negative control only.
+            let prior = local.table.distinct.take_drain_credit();
+            let withheld = if with_credit {
+                None
+            } else {
+                local.progress.take()
+            };
+            let barrier = std::sync::Barrier::new(2);
+            let result = std::thread::scope(|scope| {
+                let competitor = scope.spawn(|| {
+                    let mut sibling = ctx.reserve_memory("test_sibling_worker");
+                    sibling.try_grow(mem.available_bytes()).unwrap();
+                    barrier.wait();
+                    barrier.wait();
+                    drop(sibling);
+                });
+                barrier.wait();
+                let result = sink.relieve_pressure(&mut local, &ctx);
+                barrier.wait();
+                competitor.join().unwrap();
+                result
+            });
+            drop((prior, withheld));
+            assert!(
+                mem.admission_trace()
+                    .iter()
+                    .any(|e| e.label == "hash_agg_distinct_drain"
+                        && e.outcome
+                            == if with_credit {
+                                AdmissionOutcome::Loaned
+                            } else {
+                                AdmissionOutcome::Refused
+                            })
+            );
+            if !with_credit {
+                assert!(matches!(result, Err(Error::MemoryLimitExceeded { .. })));
+                drop((local, output, sink));
+                assert_eq!(mem.used_bytes(), 0);
+                assert_eq!(ctx.spill_manager().active_file_count(), 0);
+                continue;
+            }
+            result.unwrap();
+            assert!(mem.peak_bytes() <= mem.limit_bytes());
+            sink.combine(local, &ctx).unwrap();
+            sink.finalize(&ctx).unwrap();
+            let source = SpoolSource::new(output);
+            let mut input = source.init_local(&ctx).unwrap();
+            let mut out = Vec::new();
+            while let Some(batch) = source.next_batch(&mut input, &ctx).unwrap() {
+                batch.append_rows(&mut out).unwrap();
+            }
+            out.sort_by(|a, b| format!("{:?}", a[0]).cmp(&format!("{:?}", b[0])));
+            // Group i % 8 sees v in {i % 16}: two distinct values each.
+            let expected: Vec<_> = (0..8)
+                .map(|g| vec![Value::VarChar(group(g)), Value::Int64(2), Value::Int64(8)])
+                .collect();
+            assert_eq!(out, expected);
             drop((input, source, sink));
             assert_eq!(mem.used_bytes(), 0);
             assert_eq!(ctx.spill_manager().active_file_count(), 0);
