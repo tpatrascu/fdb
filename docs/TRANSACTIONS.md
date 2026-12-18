@@ -4,23 +4,23 @@
 
 | Topic | Audience | Key source files |
 | --- | --- | --- |
-| Transaction handles & read-only lifecycle | Embedders | [db.rs](../src/db.rs), [executor.rs](../src/sql/executor.rs) |
+| Transaction handles & read-only lifecycle | Embedders | [db.rs](../src/db/mod.rs), [executor.rs](../src/sql/executor.rs) |
 | Snapshot Isolation rules & timelines | Embedders & contributors | [txn.rs](../src/mvcc/txn.rs) |
 | In-page MVCC version chains | Contributors | [pax_leaf.rs](../src/page/pax_leaf.rs), [btree/mod.rs](../src/btree/mod.rs) |
-| Conflicts, `TxnNeedsAbort`, and rollback | Embedders & contributors | [txn.rs](../src/mvcc/txn.rs), [db.rs](../src/db.rs), [btree/mod.rs](../src/btree/mod.rs) |
+| Conflicts, `TxnNeedsAbort`, and rollback | Embedders & contributors | [txn.rs](../src/mvcc/txn.rs), [db.rs](../src/db/mod.rs), [btree/mod.rs](../src/btree/mod.rs) |
 | Visibility hint bits & background sweeper | Operators & contributors | [hint_sweeper.rs](../src/mvcc/hint_sweeper.rs), [txn.rs](../src/mvcc/txn.rs) |
-| Three-stage commit & group commit WAL | Operators & contributors | [db.rs](../src/db.rs), [manager.rs](../src/wal/manager.rs) |
-| Ambiguous & degraded commit outcomes | Embedders & operators | [db.rs](../src/db.rs), [error.rs](../src/error.rs) |
-| Crash recovery phases | Operators & contributors | [recovery.rs](../src/wal/recovery.rs), [db.rs](../src/db.rs) |
-| Checkpoints, vacuum, and GC horizons | Operators & contributors | [db.rs](../src/db.rs), [btree/mod.rs](../src/btree/mod.rs), [txn.rs](../src/mvcc/txn.rs) |
+| Three-stage commit & group commit WAL | Operators & contributors | [db.rs](../src/db/mod.rs), [manager.rs](../src/wal/manager.rs) |
+| Ambiguous & degraded commit outcomes | Embedders & operators | [db.rs](../src/db/mod.rs), [error.rs](../src/error.rs) |
+| Crash recovery phases | Operators & contributors | [recovery.rs](../src/wal/recovery.rs), [db.rs](../src/db/mod.rs) |
+| Checkpoints, vacuum, and GC horizons | Operators & contributors | [db.rs](../src/db/mod.rs), [btree/mod.rs](../src/btree/mod.rs), [txn.rs](../src/mvcc/txn.rs) |
 | Buffer pool CoW, pinning, and WAL-before-data | Contributors | [buffer_pool.rs](../src/storage/buffer_pool.rs), [page/mod.rs](../src/page/mod.rs) |
-| Internal latching & lock ordering | Contributors | [btree/mod.rs](../src/btree/mod.rs), [db.rs](../src/db.rs), [manager.rs](../src/wal/manager.rs) |
+| Internal latching & lock ordering | Contributors | [btree/mod.rs](../src/btree/mod.rs), [db.rs](../src/db/mod.rs), [manager.rs](../src/wal/manager.rs) |
 
 ---
 
 ## Choose the right transaction handle
 
-`Database` exposes two transaction handles backed by the same internal `TxnState` ([db.rs](../src/db.rs)). Both take a Snapshot Isolation view on creation, see their own writes, and attempt rollback in `Drop` if left unfinished.
+`Database` exposes two transaction handles backed by the same internal `TxnState` ([db.rs](../src/db/mod.rs)). Both take a Snapshot Isolation view on creation, see their own writes, and attempt rollback in `Drop` if left unfinished.
 
 | Capability | `Transaction<'db>` (`Database::begin_txn`) | `OwnedTransaction` (`Database::begin_owned_txn`) |
 | --- | --- | --- |
@@ -309,7 +309,7 @@ Note that `NULL` key components do not conflict under SQL unique semantics (`row
 
 ### Recoverable errors vs. `TxnNeedsAbort`
 
-`TxnState` maintains an `abort_only: bool` flag ([db.rs](../src/db.rs)). Once set, `TxnState::ensure_active()` rejects every subsequent read, write, scan, or `commit()` with `Error::TxnNeedsAbort(txn_id)`. In an explicit SQL transaction, `execute_plan` ([executor.rs](../src/sql/executor.rs)) calls `txn.ensure_active()?` before every statement **except** `ROLLBACK`, so the only legal exit is `ROLLBACK` (or `abort()` / dropping the handle in Rust).
+`TxnState` maintains an `abort_only: bool` flag ([db.rs](../src/db/mod.rs)). Once set, `TxnState::ensure_active()` rejects every subsequent read, write, scan, or `commit()` with `Error::TxnNeedsAbort(txn_id)`. In an explicit SQL transaction, `execute_plan` ([executor.rs](../src/sql/executor.rs)) calls `txn.ensure_active()?` before every statement **except** `ROLLBACK`, so the only legal exit is `ROLLBACK` (or `abort()` / dropping the handle in Rust).
 
 | Trigger | Where | Sets `abort_only`? | Why |
 | --- | --- | :---: | --- |
@@ -400,7 +400,7 @@ Monitor effectiveness via `Database::stats()`: compare `visibility_fast_path_hit
 
 ## Commit protocol and group commit pipeline
 
-`TxnState::commit` ([db.rs](../src/db.rs)) executes a pre-commit preparation phase followed by a three-stage pipelined commit (`Database::execute_commit_stages`) that batches `fdatasync` syscalls across concurrent transactions while preserving strict `commit_ts` publication order for MVCC visibility, the logical CDC log, and synchronous DBSP materialized views.
+`TxnState::commit` ([db.rs](../src/db/mod.rs)) executes a pre-commit preparation phase followed by a three-stage pipelined commit (`Database::execute_commit_stages`) that batches `fdatasync` syscalls across concurrent transactions while preserving strict `commit_ts` publication order for MVCC visibility, the logical CDC log, and synchronous DBSP materialized views.
 
 ### Pre-commit phase (under `checkpoint_gate.read()` + `commit_ddl_gate.read()`)
 
@@ -485,7 +485,7 @@ sequenceDiagram
 
 ## Handle ambiguous and degraded commit outcomes
 
-Three specialized errors report partial or ambiguous commit states ([error.rs](../src/error.rs), [db.rs](../src/db.rs)):
+Three specialized errors report partial or ambiguous commit states ([error.rs](../src/error.rs), [db.rs](../src/db/mod.rs)):
 
 ### `Error::CommitOutcomeUnknown`
 
@@ -526,7 +526,7 @@ Returned pre-commit when a transaction began with `delta_recording_armed == fals
 
 ## Crash recovery phases
 
-Whenever `Database::open` opens an existing database directory ([db.rs](../src/db.rs)), it acquires an exclusive OS lock on `fdb.lock`, opens and sanitizes `<db_dir>/cdc/`, runs `wal::recovery::recover` ([recovery.rs](../src/wal/recovery.rs)) before initializing `BufferPool`, projects any unprojected WAL logical tail into `CdcLog`, and restores table `next_row_id` counters.
+Whenever `Database::open` opens an existing database directory ([db.rs](../src/db/mod.rs)), it acquires an exclusive OS lock on `fdb.lock`, opens and sanitizes `<db_dir>/cdc/`, runs `wal::recovery::recover` ([recovery.rs](../src/wal/recovery.rs)) before initializing `BufferPool`, projects any unprojected WAL logical tail into `CdcLog`, and restores table `next_row_id` counters.
 
 ```mermaid
 flowchart TD
@@ -591,7 +591,7 @@ Redo uses a local `page_cache: HashMap<PageId, PageBuf>` and runs in **two passe
 
 ### Checkpoint semantics (`Database::checkpoint`)
 
-`Database::checkpoint()` ([db.rs](../src/db.rs)) runs under `checkpoint_gate.write()`, excluding new transactions, writes, commits, aborts, vacuum, hint sweeps, and DDL:
+`Database::checkpoint()` ([db.rs](../src/db/mod.rs)) runs under `checkpoint_gate.write()`, excluding new transactions, writes, commits, aborts, vacuum, hint sweeps, and DDL:
 
 1. Verifies no table has `incomplete_drop` or `structure_failed` (returns `Error::RecoveryRequired` otherwise).
 2. **CDC-first flush:** Calls `self.cdc.flush_and_sync()?` to obtain `cdc_flushed_commit_ts` so logical frames are durable in `<db_dir>/cdc/` before any WAL truncation.
@@ -629,7 +629,7 @@ Note that CDC slot lag is governed separately by CDC segment retention ([CDC.md]
 
 ### Vacuum execution (`Database::vacuum`)
 
-`Database::vacuum(table_id)` ([db.rs](../src/db.rs)) runs under `checkpoint_gate.read()` in two phases:
+`Database::vacuum(table_id)` ([db.rs](../src/db/mod.rs)) runs under `checkpoint_gate.read()` in two phases:
 
 1. **Clustered PAX table vacuum (`vacuum_table_with_sweeper`, [btree/mod.rs](../src/btree/mod.rs)):**
    - Acquires `table.smo_lock.write()`, computes `gc_horizon = txn_mgr.oldest_active_read_ts()`, and walks every leaf via `next_leaf`.
@@ -747,9 +747,9 @@ flowchart LR
 | Chain | Exact lock order (outermost -> innermost) | Source & key invariant |
 | --- | --- | --- |
 | **Storage & DML** | `checkpoint_gate` (R) -> `TableHandle::index_maintenance_lock` (R for writers, W for index vacuum batches) -> `TableHandle::unique_lock` -> `TableHandle::smo_lock` (R for point ops/non-splitting writes, W for compaction/split/vacuum/undo) -> `IndexHandle::smo_lock` -> `Frame::data` page latches | [btree/mod.rs](../src/btree/mod.rs). Optimistic latch coupling upgrades to `smo_lock.write()` only after releasing `smo_lock.read()` and page latches. During leaf split, `left_guard` and `next_guard` stay write-latched from snapshot through installation so a racing `HintSweeper` cannot be overwritten by a stale image. |
-| **DDL & Catalog** | `checkpoint_gate` (R or W) -> `commit_ddl_gate` (W) -> `catalog_persist_lock` -> `Database::catalog` -> `TableHandle::schema` | [btree/mod.rs](../src/btree/mod.rs), [db.rs](../src/db.rs). `create_table`, `create_table_with_indexes`, and `alter_table_add_column` take `checkpoint_gate.read()`; `create_index`, `drop_index`, and `drop_table` take `checkpoint_gate.write()`. `drop_view` takes `commit_ddl_gate.write()`. |
+| **DDL & Catalog** | `checkpoint_gate` (R or W) -> `commit_ddl_gate` (W) -> `catalog_persist_lock` -> `Database::catalog` -> `TableHandle::schema` | [btree/mod.rs](../src/btree/mod.rs), [db.rs](../src/db/mod.rs). `create_table`, `create_table_with_indexes`, and `alter_table_add_column` take `checkpoint_gate.read()`; `create_index`, `drop_index`, and `drop_table` take `checkpoint_gate.write()`. `drop_view` takes `commit_ddl_gate.write()`. |
 | **DML / DDL overlap (why no cycle)** | Writers holding `index_maintenance_lock` call `persist_catalog()` (`catalog_persist_lock`) after a B+ tree or index root split, while DDL holds `catalog_persist_lock` and descends into SMO locks. | [btree/mod.rs](../src/btree/mod.rs). Deadlock-free because **every** `catalog_persist_lock` holder that touches an SMO lock (`create_index`, `drop_index`, `drop_table`, `checkpoint`) also holds `checkpoint_gate.write()`, excluding all writers and vacuum outright. The one DDL path taking `checkpoint_gate.read()` + `catalog_persist_lock` on an existing table (`alter_table_add_column`) never takes `index_maintenance_lock`, `unique_lock`, or any `smo_lock`. |
-| **Commit pipeline** | `checkpoint_gate` (R) -> `commit_ddl_gate` (R) -> optional per-view `MaterializedView::fallback_lock`s (ascending `ViewId`) -> Stage 1 (`commit_assign_lock` -> `TxnManager::state`, `WalManager::append_buf`) -> Stage 2 (`WalManager` chain) -> Stage 3 (`commit_publish_state` -> `TxnManager::state`, `CdcLog::inner`, `ViewRegistry` -> `View::reservations` -> `View::inner`) | [db.rs](../src/db.rs), [view.rs](../src/dbsp/view.rs), [cdc/log.rs](../src/cdc/log.rs). `CdcLog::prepare_append` runs before Stage 1 with only `checkpoint_gate.read()` + `commit_ddl_gate.read()`, keeping `CdcLog::inner` a leaf. `reserve_ddl_commit_ts_locked` takes `commit_publish_state` before `TxnManager::state`, matching Stage 3. |
+| **Commit pipeline** | `checkpoint_gate` (R) -> `commit_ddl_gate` (R) -> optional per-view `MaterializedView::fallback_lock`s (ascending `ViewId`) -> Stage 1 (`commit_assign_lock` -> `TxnManager::state`, `WalManager::append_buf`) -> Stage 2 (`WalManager` chain) -> Stage 3 (`commit_publish_state` -> `TxnManager::state`, `CdcLog::inner`, `ViewRegistry` -> `View::reservations` -> `View::inner`) | [db.rs](../src/db/mod.rs), [view.rs](../src/dbsp/view.rs), [cdc/log.rs](../src/cdc/log.rs). `CdcLog::prepare_append` runs before Stage 1 with only `checkpoint_gate.read()` + `commit_ddl_gate.read()`, keeping `CdcLog::inner` a leaf. `reserve_ddl_commit_ts_locked` takes `commit_publish_state` before `TxnManager::state`, matching Stage 3. |
 | **WAL manager** | `sync_coord` -> `io_file` -> `append_buf` | [manager.rs](../src/wal/manager.rs). `sync_coord` is **never** held across disk I/O (`write_all` / `sync_data`). `append_buf` is a nanosecond leaf lock swapped with `spare` during drains. |
 | **Buffer pool** | Normal fetches: `PoolState` is released before acquiring `Frame::data` and never held across disk I/O. Reclamation (`free_pages_with_wal`, `collect_overflow_chain`): holds `PoolState` -> `ensure_unpinned` -> `Frame::data` / `DiskManager::alloc`. | [buffer_pool.rs](../src/storage/buffer_pool.rs). `ensure_unpinned` guarantees no pin holder can hold `Frame::data` while re-entering `PoolState` (e.g., for overflow allocation). |
 | **Hint sweeper** | `checkpoint_gate.try_read()` -> `PoolState::try_lock()` -> `Frame::data::try_write()` -> `TxnManager::state.read()` | [hint_sweeper.rs](../src/mvcc/hint_sweeper.rs), [buffer_pool.rs](../src/storage/buffer_pool.rs). Never blocks while holding `PoolState` (try-locks only) and never takes `smo_lock`, preventing any inversion with writers, flushers, or eviction. |

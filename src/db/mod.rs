@@ -198,6 +198,8 @@ struct CatalogState {
     indexes_by_id: HashMap<IndexId, Arc<IndexHandle>>,
     index_ids_by_name: HashMap<String, IndexId>,
     table_indexes: HashMap<TableId, Vec<IndexId>>,
+    // Preserve reserved Phase 6 catalog entries when rewriting the catalog. Live views
+    // belong to ViewRegistry and are neither registered here nor recovered from these entries.
     views_catalog: Vec<ViewCatalogEntry>,
 }
 
@@ -670,6 +672,8 @@ impl Database {
                 indexes_by_id,
                 index_ids_by_name,
                 table_indexes,
+                // Preserve reserved Phase 6 catalog entries when rewriting the catalog. Live views
+                // belong to ViewRegistry and are neither registered here nor recovered from these entries.
                 views_catalog: catalog_data.views,
             }),
             catalog_persist_lock: Mutex::new(()),
@@ -966,7 +970,9 @@ mod commit;
 mod views;
 use commit::*;
 mod txn;
-pub use txn::*;
+pub(crate) use txn::OwnedIndexScan;
+use txn::TxnState;
+pub use txn::{OwnedTransaction, Transaction};
 mod checkpoint;
 use crate::sql::ir::inline::inline_single_view_scan;
 #[cfg(test)]

@@ -4,6 +4,7 @@ use std::collections::HashMap;
 
 use sqlparser::ast::{self, Expr as AstExpr, Statement as AstStmt, Value as AstValue};
 use sqlparser::dialect::PostgreSqlDialect;
+use sqlparser::keywords::Keyword;
 use sqlparser::parser::Parser;
 use sqlparser::tokenizer::{Location, Token, Tokenizer};
 

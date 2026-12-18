@@ -532,6 +532,10 @@ impl HirExpr {
 
     /// Convert a pure scalar, depth-0 `HirExpr` (no subqueries or windows) to `BoundExpr`.
     pub fn to_bound_expr(&self) -> Result<BoundExpr> {
+        crate::stack::guarded(|| self.to_bound_node())
+    }
+
+    fn to_bound_node(&self) -> Result<BoundExpr> {
         Ok(match self {
             HirExpr::ColumnRef {
                 depth: 0,
@@ -792,14 +796,16 @@ pub struct BoundQuery {
 
 impl BoundQuery {
     pub fn references_outer_depth(&self, depth: usize) -> bool {
-        self.ctes
-            .iter()
-            .any(|c| c.query.references_outer_depth(depth))
-            || self.body.references_outer_depth(depth)
-            || self
-                .order_by
+        crate::stack::guarded(|| {
+            self.ctes
                 .iter()
-                .any(|o| o.expr.references_outer_depth(depth))
+                .any(|c| c.query.references_outer_depth(depth))
+                || self.body.references_outer_depth(depth)
+                || self
+                    .order_by
+                    .iter()
+                    .any(|o| o.expr.references_outer_depth(depth))
+        })
     }
 }
 

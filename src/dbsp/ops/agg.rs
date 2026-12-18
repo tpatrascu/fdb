@@ -765,7 +765,7 @@ pub struct SpineGroupByOp {
 }
 
 impl SpineGroupByOp {
-    pub fn new(
+    pub(crate) fn new(
         input_schema: SchemaRef,
         output_schema: SchemaRef,
         group_by: Vec<VecExpr>,

@@ -22,7 +22,7 @@ The crate root [lib.rs](../src/lib.rs) re-exports the engine surface across nine
 
 | Area | Root re-exports (`fdb::*`) | Source module |
 | --- | --- | --- |
-| Database & transactions | `Database`, `DbConfig`, `DatabaseStats`, `Transaction`, `OwnedTransaction` | [db.rs](../src/db.rs) |
+| Database & transactions | `Database`, `DbConfig`, `DatabaseStats`, `Transaction`, `OwnedTransaction` | [db.rs](../src/db/mod.rs) |
 | Schema & values | `TableId`, `IndexId`, `ViewId`, `RowId`, `TxnId`, `PageId`, `Lsn`, `Weight`, `DataType`, `ColumnDef`, `TableSchema`, `IndexDef`, `Value`, `OrdValue`, `Row`, `RowTuple`, `values_to_tuple` | [types.rs](../src/types.rs) |
 | Errors | `Error`, `Result` | [error.rs](../src/error.rs) |
 | Storage, WAL & hints | `DEFAULT_PAGE_SIZE`, `BufferPoolStats`, `FetchHint`, `GroupCommitConfig`, `WalStats`, `HintSweeperConfig`, `HintSweeperStats`, `HintSweepResult`, `VacuumStats`, `TableMorselPlan`, `ViewRefreshMode` | [page/mod.rs](../src/page/mod.rs), [buffer_pool.rs](../src/storage/buffer_pool.rs), [manager.rs](../src/wal/manager.rs), [hint_sweeper.rs](../src/mvcc/hint_sweeper.rs), [btree/mod.rs](../src/btree/mod.rs), [meta.rs](../src/page/meta.rs) |
@@ -30,7 +30,7 @@ The crate root [lib.rs](../src/lib.rs) re-exports the engine surface across nine
 | Vectorized pipelines & spill | `ExecBatch`, `ExecBatchCoalescer`, `ExecContext`, `ExecutionConfig`, `ExecutionStats`, `AtomicExecutionStats`, `Pipeline`, `PipelineBatchIter`, `PipelineSource`, `VectorizedOp`, `PipelineSink`, `BoxedSource`, `BoxedOp`, `BoxedSink`, `execute_pipeline`, `execute_pipelines`, `VecExpr`, `ColumnarValue`, `MemoryManager`, `MemoryReservation`, `SpillManager`, `MergeCursor`, `MergeMode`, `DEFAULT_MEMORY_LIMIT_BYTES`, `DEFAULT_SPILL_TRIGGER_RATIO`, `DEFAULT_SPINE_MEM_BUDGET_BYTES`, `MAX_WORKER_THREADS` | [exec/mod.rs](../src/exec/mod.rs), [batch.rs](../src/exec/batch.rs), [pipeline/mod.rs](../src/exec/pipeline/mod.rs), [spill/mod.rs](../src/exec/spill/mod.rs) |
 | SQL engine | `SqlSession`, `SqlResult`, `SqlBatchStream`, `PreparedStatement`, `ColumnMeta`, `CancelToken`, `ReadOnlyGuard` | [sql/mod.rs](../src/sql/mod.rs), [executor.rs](../src/sql/executor.rs), [planner.rs](../src/sql/planner.rs), [sql/types.rs](../src/sql/types.rs) |
 | Logical CDC | `CdcConfig`, `CdcLog`, `CdcReader`, `CdcBatch`, `CdcEntry`, `CdcDdlEvent`, `CdcSlot`, `CdcStats`, `CdcDegradation`, `DEFAULT_CDC_SEGMENT_SIZE_BYTES`, `DEFAULT_CDC_MAX_RETENTION_BYTES`, `DEFAULT_CDC_WAL_CHUNK_ROWS`, `DEFAULT_CDC_WAL_CHUNK_BYTES`, `MIN_CDC_WAL_CHUNK_BYTES`, `DEFAULT_CDC_MAX_TXN_DELTA_ROWS`, `DEFAULT_CDC_MAX_TXN_DELTA_BYTES`, `MAX_FRAME_PAYLOAD_LEN` | [cdc/mod.rs](../src/cdc/mod.rs), [cdc/log.rs](../src/cdc/log.rs), [cdc/reader.rs](../src/cdc/reader.rs) |
-| DBSP, spines & live views | `AbelianGroup`, `ZSet`, `IndexedZSet`, `ArrowZSetBatch`, `Delay`, `Integrate`, `Differentiate`, `IncrementalFilter`, `IncrementalMap`, `IncrementalDistinct`, `IncrementalGroupBy`, `IncrementalJoin`, `AggSpec`, `AggValue`, `ColumnarSpine`, `SpineKeySpec`, `SpineSnapshot`, `SpineStats`, `DbspCircuit`, `MaterializedView`, `ViewSpineStats` | [dbsp/mod.rs](../src/dbsp/mod.rs), [zset.rs](../src/dbsp/zset.rs), [operator.rs](../src/dbsp/operator.rs), [circuit.rs](../src/dbsp/circuit.rs), [view.rs](../src/dbsp/view.rs), [spine.rs](../src/exec/spill/spine.rs) |
+| DBSP, spines & live views | `AbelianGroup`, `ZSet`, `IndexedZSet`, `ArrowZSetBatch`, `Delay`, `Integrate`, `Differentiate`, `IncrementalFilter`, `IncrementalMap`, `IncrementalDistinct`, `IncrementalGroupBy`, `IncrementalJoin`, `AggSpec`, `AggValue`, `ColumnarSpine`, `SpineKeySpec`, `SpineSnapshot`, `SpineStats`, `DbspCircuit`, `MaterializedView`, `ViewSpineStats` | [dbsp/mod.rs](../src/dbsp/mod.rs), [zset.rs](../src/dbsp/zset.rs), [operator.rs](../src/dbsp/operator.rs), [circuit.rs](../src/dbsp/circuit/mod.rs), [view.rs](../src/dbsp/view.rs), [spine.rs](../src/exec/spill/spine/mod.rs) |
 
 Two useful types are public in submodules rather than re-exported at the crate root:
 
@@ -41,7 +41,7 @@ Two useful types are public in submodules rather than re-exported at the crate r
 
 ## Opening and configuring a `Database`
 
-`Database::open(dir, config)` ([db.rs](../src/db.rs)) creates a fresh database directory or recovers
+`Database::open(dir, config)` ([db.rs](../src/db/mod.rs)) creates a fresh database directory or recovers
 an existing one. Open it once and share an `Arc<Database>` across threads, sessions, and owned
 transactions.
 
@@ -77,7 +77,7 @@ Key behaviors of `Database::open`:
 
 ### `DbConfig` overview
 
-`DbConfig` ([db.rs](../src/db.rs)) collects all engine settings in one struct implementing `Default`:
+`DbConfig` ([db.rs](../src/db/mod.rs)) collects all engine settings in one struct implementing `Default`:
 
 | Field | Type | Default | Role |
 | --- | --- | --- | --- |
@@ -94,7 +94,7 @@ See [CONFIGURATION.md](CONFIGURATION.md) for validation rules and workload tunin
 
 ### `Database` introspection, maintenance, and DDL methods
 
-#### Introspection and telemetry ([db.rs](../src/db.rs))
+#### Introspection and telemetry ([db.rs](../src/db/mod.rs))
 
 | Method | Signature | Description |
 | --- | --- | --- |
@@ -110,7 +110,7 @@ See [CONFIGURATION.md](CONFIGURATION.md) for validation rules and workload tunin
 | `cdc_degradation` | `(&self) -> Option<CdcDegradation>` | First recorded CDC stream degradation cause, if degraded. |
 | `stats` | `(&self) -> DatabaseStats` | Combined snapshot of storage, buffer pool, MVCC visibility, sweeper, WAL, and CDC counters. |
 
-#### `DatabaseStats` reference ([db.rs](../src/db.rs))
+#### `DatabaseStats` reference ([db.rs](../src/db/mod.rs))
 
 `Database::stats()` returns a point-in-time `DatabaseStats` snapshot combining all subsystem metrics:
 
@@ -128,7 +128,7 @@ See [CONFIGURATION.md](CONFIGURATION.md) for validation rules and workload tunin
 | `wal` | `WalStats` | `records_appended`, `bytes_written`, `write_flushes`, `sync_epochs`, `sync_epoch_errors`, `synced_commits`, `max_commits_per_sync`, `synced_waiters`, `piggybacked_waiters`, `fast_path_syncs`, `max_waiters_per_sync` ([manager.rs](../src/wal/manager.rs)). |
 | `cdc` | `CdcStats` | `segments`, `bytes_retained`, `last_commit_ts`, `min_available_commit_ts`, `min_pinned_commit_ts`, `total_batches_appended`, `total_bytes_appended`, `segments_gc_deleted`, `segments_gc_unlink_failures`, `degraded`, `degraded_retryable` ([cdc/mod.rs](../src/cdc/mod.rs)). |
 
-#### Maintenance APIs ([db.rs](../src/db.rs))
+#### Maintenance APIs ([db.rs](../src/db/mod.rs))
 
 | Method | Signature | Behavior |
 | --- | --- | --- |
@@ -137,7 +137,7 @@ See [CONFIGURATION.md](CONFIGURATION.md) for validation rules and workload tunin
 | `sweep_hints` | `(&self, table_id: TableId) -> Result<HintSweepResult>` | Synchronously stamps `xmin_committed_hint` and leaf `max_commit_ts` on all PAX leaves of `table_id` without writing WAL records. Returns `HintSweepResult` (`pages_scanned`, `pages_hinted`, `slots_hinted`). |
 | `sweep_all_hints` | `(&self) -> Result<HintSweepResult>` | Runs `sweep_hints` across every table currently in the catalog and sums the results. |
 
-#### Table and index DDL APIs ([db.rs](../src/db.rs))
+#### Table and index DDL APIs ([db.rs](../src/db/mod.rs))
 
 All DDL operations take `commit_ddl_gate.write()` and `catalog_persist_lock` to serialize catalog
 updates with commits. Operations that rebuild or reclaim trees (`create_index`, `drop_index`,
@@ -213,7 +213,7 @@ stateDiagram-v2
     FinishedReadOnly --> [*]
 ```
 
-### Transaction methods ([db.rs](../src/db.rs))
+### Transaction methods ([db.rs](../src/db/mod.rs))
 
 Both `Transaction<'db>` and `OwnedTransaction` expose the same core methods (plus `db()` and
 `finish_readonly()` on `OwnedTransaction` only):
@@ -306,7 +306,7 @@ dead versions, `checkpoint()` to truncate `wal.log`, and DDL (`create_index`, `d
 ## Arrow batch scans, cursors, and morsel parallelism
 
 Both `Transaction<'db>` and `OwnedTransaction` expose four Arrow-native scan methods over
-half-open `Range<RowId>` ranges ([db.rs](../src/db.rs), [exec/mod.rs](../src/exec/mod.rs)):
+half-open `Range<RowId>` ranges ([db.rs](../src/db/mod.rs), [exec/mod.rs](../src/exec/mod.rs)):
 
 | Method | Return type | When to use |
 | --- | --- | --- |
@@ -350,7 +350,7 @@ across `&[ArrowPaxBatch]` with optional `ColumnPredicate` pushdown.
 
 ### Morsel-parallel Arrow scans (`Database::split_table_morsels`)
 
-`Database::split_table_morsels(table_id, range, target_morsels)` ([db.rs](../src/db.rs),
+`Database::split_table_morsels(table_id, range, target_morsels)` ([db.rs](../src/db/mod.rs),
 [btree/mod.rs](../src/btree/mod.rs)) partitions `range` into disjoint half-open `Range<RowId>`
 morsels by walking only internal B+ tree nodes (zero leaf I/O for trees of height ≥ 2), returning a
 `TableMorselPlan`:
@@ -574,7 +574,7 @@ Layer 2 of `fdb` writes commit-ordered, consolidated pure Z-set deltas (`ExecBat
 `Int64Array` weights) and schema DDL events into `<db_dir>/cdc/`. See [CDC.md](CDC.md) for the
 retention model, degradation semantics, and on-disk segment lifecycle.
 
-### `Database` CDC methods ([db.rs](../src/db.rs))
+### `Database` CDC methods ([db.rs](../src/db/mod.rs))
 
 | Method | Signature | Behavior |
 | --- | --- | --- |
@@ -661,11 +661,11 @@ fn main() -> fdb::Result<()> {
 ## Live DBSP materialized views (`src/dbsp/view.rs`)
 
 `Database` maintains live incremental materialized views synchronously in Stage 3 commit order
-([db.rs](../src/db.rs), [view.rs](../src/dbsp/view.rs)). Registering a view drains in-flight
+([db.rs](../src/db/mod.rs), [view.rs](../src/dbsp/view.rs)). Registering a view drains in-flight
 commits, validates columns and optional `ColumnPredicate`s, seeds the view from the current
 committed snapshot, and arms logical delta recording.
 
-### `Database` view management methods ([db.rs](../src/db.rs))
+### `Database` view management methods ([db.rs](../src/db/mod.rs))
 
 | Method | Signature | Description |
 | --- | --- | --- |
@@ -683,7 +683,7 @@ committed snapshot, and arms logical delta recording.
 - **Metadata:** `name()`, `view_id()`, `registration_id()`, `refresh_mode()`, `sql_definition()`, `output_columns()`, `output_schema()`, `source_table_ids()`, `source_view_ids()`, `commit_mode()`, `explain_dbsp()`.
 - **Lock-free reads & telemetry:** `snapshot_output() -> SpineSnapshot`, `materialize_rows() -> Result<Vec<Vec<Value>>>`, `last_delta() -> Option<SpineSnapshot>`, `steps() -> u64`, `applied_commit_ts() -> u64`, `last_error() -> Option<String>`, `spine_stats() -> ViewSpineStats`, `wait_for_commit_ts(target_ts, timeout)`, `set_cdc_buffer_limits(max_batches, max_bytes)`.
 
-Important lifecycle notes verified in [db.rs](../src/db.rs) and [view.rs](../src/dbsp/view.rs):
+Important lifecycle notes verified in [db.rs](../src/db/mod.rs) and [view.rs](../src/dbsp/view.rs):
 
 - **Session-scoped registry (Phase 5):** Views registered through `create_materialized_view` (and SQL `CREATE MATERIALIZED VIEW`) spill out-of-core to `tmp_spill/*.spine` during execution, but are not yet restored across `Database::open` (durable view catalog & checkpoints arrive in Phase 6). Drop any external `Arc<MaterializedView>` handles before dropping and reopening `Database` on the same directory so the spill namespace lock is released.
 - **Table & view drop protection:** `Database::drop_table` fails with `Error::SqlExec` while any registered view references that table, and `Database::drop_view` fails with `Error::SqlExec` while another view depends on it.
@@ -789,9 +789,9 @@ unnecessary recovery work:
 
 | Type | What `Drop` does | Recommended practice |
 | --- | --- | --- |
-| `Database` ([db.rs](../src/db.rs)) | Calls `self.cdc.close()` (waking blocked `CdcReader::next_batch_blocking` calls), then stops and joins the `HintSweeper` background thread (declared as the first field so it exits before storage handles close), then releases `fdb.lock`. **Does NOT run `checkpoint()` or flush dirty buffer pool pages.** | Call `db.checkpoint()?` before shutting down if you want dirty pages flushed to `data.pax` and `wal.log` truncated; otherwise the next `Database::open` recovers committed transactions from `wal.log`. |
-| `Transaction<'db>` ([db.rs](../src/db.rs)) | If not already committed or aborted, runs `abort_internal` (writes `WalRecord::TxnAbort` and undoes writes), discarding any rollback error. | Call `commit()` or `abort()` explicitly when you need to observe errors. Prefer `OwnedTransaction::finish_readonly()` over dropping a read-only `Transaction<'db>` to avoid writing a `TxnAbort` WAL frame. |
-| `OwnedTransaction` ([db.rs](../src/db.rs)) | Same as `Transaction<'db>`: if unfinished, runs `abort_internal` (logs `TxnAbort` and undoes writes) and discards any error. | Call `finish_readonly()?` for read-only snapshots, `commit()?` for writes, or `abort()?` to observe rollback errors. |
+| `Database` ([db.rs](../src/db/mod.rs)) | Calls `self.cdc.close()` (waking blocked `CdcReader::next_batch_blocking` calls), then stops and joins the `HintSweeper` background thread (declared as the first field so it exits before storage handles close), then releases `fdb.lock`. **Does NOT run `checkpoint()` or flush dirty buffer pool pages.** | Call `db.checkpoint()?` before shutting down if you want dirty pages flushed to `data.pax` and `wal.log` truncated; otherwise the next `Database::open` recovers committed transactions from `wal.log`. |
+| `Transaction<'db>` ([db.rs](../src/db/mod.rs)) | If not already committed or aborted, runs `abort_internal` (writes `WalRecord::TxnAbort` and undoes writes), discarding any rollback error. | Call `commit()` or `abort()` explicitly when you need to observe errors. Prefer `OwnedTransaction::finish_readonly()` over dropping a read-only `Transaction<'db>` to avoid writing a `TxnAbort` WAL frame. |
+| `OwnedTransaction` ([db.rs](../src/db/mod.rs)) | Same as `Transaction<'db>`: if unfinished, runs `abort_internal` (logs `TxnAbort` and undoes writes) and discards any error. | Call `finish_readonly()?` for read-only snapshots, `commit()?` for writes, or `abort()?` to observe rollback errors. |
 | `ReadOnlyGuard` ([executor.rs](../src/sql/executor.rs)) | Releases its `OwnedTransaction` via `finish_readonly()` (discarding any error). | Call `guard.finish()?` on normal exit paths to propagate errors; rely on `Drop` for unwind/early-return cleanup. |
 | `SqlSession` ([sql/mod.rs](../src/sql/mod.rs)) | Drops `active_txn: Option<OwnedTransaction>`, rolling back any uncommitted explicit `BEGIN` transaction. | Issue explicit `COMMIT` or `ROLLBACK` before dropping a session in a transaction. |
 | `SqlBatchStream<'a>` ([executor.rs](../src/sql/executor.rs)) | Drops its `StreamInner` (releasing PAX cursors and buffers) **before** dropping `StreamTxn`, which drops any owned `ReadOnlyGuard` and unpins the autocommit snapshot. | Drain, `cancel()`, or drop streams promptly so GC and DDL are not blocked. |

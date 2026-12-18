@@ -238,6 +238,8 @@ pub(crate) struct ViewCdcHub {
     max_batches: AtomicUsize,
     max_bytes: AtomicUsize,
     subscriber_count: AtomicUsize,
+    #[cfg(test)]
+    waiting: Mutex<Option<std::sync::mpsc::Sender<()>>>,
     inner: Mutex<ViewCdcHubInner>,
     cv: Condvar,
 }
@@ -270,6 +272,8 @@ impl ViewCdcHub {
             max_batches: AtomicUsize::new(max_batches.max(1)),
             max_bytes: AtomicUsize::new(max_bytes.max(1)),
             subscriber_count: AtomicUsize::new(0),
+            #[cfg(test)]
+            waiting: Mutex::new(None),
             inner: Mutex::new(ViewCdcHubInner {
                 next_sub_id: 1,
                 closed: false,
@@ -367,6 +371,8 @@ impl ViewCdcHub {
     pub(crate) fn begin_enrollment(self: &Arc<Self>) -> EnrollmentGuard<'_> {
         let mut guard = self.inner.lock().unwrap();
         guard.pending_enrollments += 1;
+        #[cfg(test)]
+        self.cv.notify_all();
         while guard.coalescing && !guard.closed {
             guard = self.cv.wait(guard).unwrap();
         }
@@ -640,6 +646,10 @@ impl ViewCdcSubscription {
             }
             match deadline {
                 None => {
+                    #[cfg(test)]
+                    if let Some(tx) = hub.waiting.lock().unwrap().take() {
+                        tx.send(()).unwrap();
+                    }
                     guard = hub.cv.wait(guard).unwrap();
                 }
                 Some(dl) => {
@@ -968,6 +978,11 @@ impl MaterializedView {
     }
 
     #[cfg(test)]
+    pub(crate) fn notify_on_cdc_wait(&self, tx: std::sync::mpsc::Sender<()>) {
+        *self.cdc_hub.waiting.lock().unwrap() = Some(tx);
+    }
+
+    #[cfg(test)]
     pub(crate) fn set_test_publication_hook(&self, hook: Box<dyn FnOnce() + Send>) {
         *self.test_publication_hook.lock().unwrap() = Some(hook);
     }
@@ -1279,6 +1294,16 @@ impl MaterializedView {
     #[cfg(test)]
     pub(crate) fn set_test_enrollment_hook(&self, hook: Box<dyn FnOnce() + Send>) {
         *self.test_enrollment_hook.lock().unwrap() = Some(hook);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn wait_for_pending_enrollment(&self) {
+        let hub = &self.cdc_hub;
+        drop(
+            hub.cv
+                .wait_while(hub.inner.lock().unwrap(), |g| g.pending_enrollments == 0)
+                .unwrap(),
+        );
     }
 
     #[cfg(test)]

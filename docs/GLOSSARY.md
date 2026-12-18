@@ -58,12 +58,12 @@ Dedicated metadata page at `PageId::CATALOG` (`PageId(1)`) storing the serialize
 
 ### CDC slot (`CdcSlot`)
 Named, durable consumer bookmark persisted in `<db_dir>/cdc/manifest.current` recording `name`, `acked_commit_ts`, and an optional `table_filter: Option<Vec<TableId>>`. Durable slots pin sealed `.clog` segments past their `acked_commit_ts` until acknowledged (`Database::ack_cdc_slot`) or evicted by `CdcConfig::max_retention_bytes` (which raises `Error::CdcSlotExpired`). Calling `Database::create_cdc_slot_with_snapshot` atomically aligns a slot with an MVCC `OwnedTransaction` snapshot so `snap.read_ts() == slot.acked_commit_ts`.
-- **Code:** [src/cdc/mod.rs](../src/cdc/mod.rs) (`CdcSlot`), [src/cdc/manifest.rs](../src/cdc/manifest.rs), [src/db.rs](../src/db.rs) (`create_cdc_slot`, `create_cdc_slot_with_snapshot`, `open_cdc_slot`, `ack_cdc_slot`)
+- **Code:** [src/cdc/mod.rs](../src/cdc/mod.rs) (`CdcSlot`), [src/cdc/manifest.rs](../src/cdc/manifest.rs), [src/db/mod.rs](../src/db/mod.rs) (`create_cdc_slot`, `create_cdc_slot_with_snapshot`, `open_cdc_slot`, `ack_cdc_slot`)
 - **Docs:** [CDC.md](CDC.md), [STORAGE_FORMAT.md](STORAGE_FORMAT.md)
 
 ### Checkpoint
 Coordinated durability barrier (`Database::checkpoint`, SQL `CHECKPOINT`, or `.checkpoint` in `fdb-sql`) executed under `checkpoint_gate.write()`. It flushes and syncs the CDC log (`cdc.flush_and_sync()`) before persisting the catalog, syncing the WAL, flushing all dirty buffer-pool pages to `data.pax`, writing a `WalRecord::Checkpoint` record, and updating `MetaPage`. When no active transactions or retryable CDC degradation hold back the tail, checkpoint replaces `wal.log` so subsequent recovery starts from the new checkpoint LSN.
-- **Code:** [src/db.rs](../src/db.rs) (`Database::checkpoint`), [src/wal/recovery.rs](../src/wal/recovery.rs), [src/wal/record.rs](../src/wal/record.rs) (`WalRecord::Checkpoint`)
+- **Code:** [src/db/mod.rs](../src/db/mod.rs) (`Database::checkpoint`), [src/wal/recovery.rs](../src/wal/recovery.rs), [src/wal/record.rs](../src/wal/record.rs) (`WalRecord::Checkpoint`)
 - **Docs:** [OPERATIONS.md](OPERATIONS.md), [TRANSACTIONS.md](TRANSACTIONS.md), [STORAGE_FORMAT.md](STORAGE_FORMAT.md)
 
 ### `ColumnarBlock`
@@ -73,12 +73,12 @@ Self-describing, CRC32C-checksummed columnar wire frame (`BLOCK_MAGIC = b"FDBB"`
 
 ### `commit_ts`
 Monotonically increasing `u64` logical commit timestamp assigned during Stage 1 of transaction commit (`commit_assign_lock`) and published in strict order during Stage 3 (`publish_cursor` / `published_commit_ts`). Every MVCC snapshot reads at a fixed `read_ts`, every `PaxLeaf` tracks `max_commit_ts` for its visibility fast path, and the logical CDC log emits committed transactions and DDL events in strict `commit_ts` order.
-- **Code:** [src/mvcc/txn.rs](../src/mvcc/txn.rs) (`TxnManager`, `TxnStatus::Committed`), [src/db.rs](../src/db.rs)
+- **Code:** [src/mvcc/txn.rs](../src/mvcc/txn.rs) (`TxnManager`, `TxnStatus::Committed`), [src/db/mod.rs](../src/db/mod.rs)
 - **Docs:** [TRANSACTIONS.md](TRANSACTIONS.md), [CDC.md](CDC.md)
 
 ### Consolidation
 Algebraic folding of multiple Z-set delta rows with identical tuple values into a single row with their summed `i64` weight (checked against overflow), eliminating any tuple whose net weight reaches `0`. On transaction commit, `consolidate_pending_deltas` pads any `ALTER TABLE ADD COLUMN` defaults, folds identical tuples using `OrdValue` total ordering (`total_cmp` floats and exact `NULL` equality), and drops zero-weight self-cancellations so a no-op insert+delete emits no CDC delta. Streaming k-way consolidation is also implemented by `MergeCursor` in `MergeMode::ZSetConsolidate`.
-- **Code:** [src/cdc/mod.rs](../src/cdc/mod.rs) (`consolidate_pending_deltas`), [src/dbsp/zset.rs](../src/dbsp/zset.rs) (`ZSet`), [src/exec/spill/merge.rs](../src/exec/spill/merge.rs) (`MergeMode::ZSetConsolidate`)
+- **Code:** [src/cdc/mod.rs](../src/cdc/mod.rs) (`consolidate_pending_deltas`), [src/dbsp/zset.rs](../src/dbsp/zset.rs) (`ZSet`), [src/exec/spill/merge/mod.rs](../src/exec/spill/merge/mod.rs) (`MergeMode::ZSetConsolidate`)
 - **Docs:** [CDC.md](CDC.md), [DBSP_ZSETS.md](DBSP_ZSETS.md)
 
 ### CoW frame
@@ -97,7 +97,7 @@ Phase 1 optimizer pass implementing Neumann & Kemper `Apply` subquery unnesting 
 
 ### `DbspCircuit`
 Composable topological incremental query DAG compiled from any incrementalizable optimizer `PlanGraph` by `lower_plan_graph_to_circuit`. Combines stateless Arrow operators (`Scan`, `ViewScan`, `Filter`, `Project`, `UnionAll`, `Negate`, `Values`, `Empty`) with out-of-core `ColumnarSpine`-backed stateful DBSP operators (`SpineDistinctOp`, `SpineBilinearJoinOp`, `SpineOuterJoinOp`, `SpineSemiJoinOp`, `SpineGroupByOp`, `SpineWindowOp`, `SpineTopKOp`) feeding a canonical `FullRow` output `ColumnarSpine`.
-- **Code:** [src/dbsp/circuit.rs](../src/dbsp/circuit.rs) (`DbspCircuit`, `validate_dbsp_plan`, `lower_plan_graph_to_circuit`), [src/dbsp/ops/](../src/dbsp/ops/)
+- **Code:** [src/dbsp/circuit/mod.rs](../src/dbsp/circuit/mod.rs) (`DbspCircuit`, `validate_dbsp_plan`, `lower_plan_graph_to_circuit`), [src/dbsp/ops/](../src/dbsp/ops/)
 - **Docs:** [DBSP_ZSETS.md](DBSP_ZSETS.md), [SQL.md](SQL.md)
 
 ---
@@ -136,7 +136,7 @@ Page type (`PageType::Free = 5`) forming a singly-linked on-disk list of reclaim
 
 ### Grace hash join
 Out-of-core hash-join spill strategy implemented by `HashJoinBuildSink` and `HashJoinProbeOp` for all 7 `JoinKind`s (`Inner`, `Left`, `Semi`, `Anti`, `Cross`, `Single`, `Mark`). When the build side crosses `MemoryManager`'s spill pressure threshold, both build and probe inputs are radix-partitioned (`RadixPartitionWriter`) into ephemeral `.run` files using a per-execution seeded `PartitionHasher`, then joined partition-by-partition in memory. Oversized partitions recursively re-partition up to `MAX_GRACE_DEPTH = 4` using `PartitionHasher::next_depth`, falling back gracefully on extreme single-key skew.
-- **Code:** [src/exec/pipeline/join.rs](../src/exec/pipeline/join.rs) (`HashJoinBuildSink`, `HashJoinProbeOp`, `MAX_GRACE_DEPTH`), [src/exec/spill/hash_part.rs](../src/exec/spill/hash_part.rs)
+- **Code:** [src/exec/pipeline/join/mod.rs](../src/exec/pipeline/join/mod.rs) (`HashJoinBuildSink`, `HashJoinProbeOp`, `MAX_GRACE_DEPTH`), [src/exec/spill/hash_part.rs](../src/exec/spill/hash_part.rs)
 - **Docs:** [EXECUTION.md](EXECUTION.md)
 
 ### Group commit
@@ -159,8 +159,8 @@ Subcomponent (`HintSweeper`, configured by `HintSweeperConfig`) that lazily stam
 - **Docs:** [TRANSACTIONS.md](TRANSACTIONS.md), [CONFIGURATION.md](CONFIGURATION.md), [OPERATIONS.md](OPERATIONS.md)
 
 ### HIR (High-level Intermediate Representation)
-Typed semantic AST (`BoundStatement`, `BoundQuery`, `BoundSelect`, `HirExpr`, `BoundExpr`) produced by the SQL binder from `sqlparser::ast::Statement` using `PostgreSqlDialect`. Binding resolves table, column, index, view, and CTE names, performs type promotion and coercion, and enforces relational recursion budgets (`MAX_RELATION_NESTING_DEPTH = 16`, `MAX_SET_OP_BRANCHES = 32`) before lowering queries into `PlanGraph`.
-- **Code:** [src/sql/binder.rs](../src/sql/binder.rs) (`parse_and_bind`, `BoundStatement`, `BoundQuery`, `HirExpr`)
+Typed semantic AST (`BoundStatement`, `BoundQuery`, `BoundSelect`, `HirExpr`, `BoundExpr`) produced by the SQL binder from `sqlparser::ast::Statement` using `PostgreSqlDialect`. Binding resolves table, column, index, view, and CTE names, performs type promotion and coercion, and enforces relational recursion budgets (`MAX_RELATION_NESTING_DEPTH = 64`, `MAX_SET_OP_BRANCHES = 65`) before lowering queries into `PlanGraph`.
+- **Code:** [src/sql/binder/mod.rs](../src/sql/binder/mod.rs) (`parse_and_bind`, `BoundStatement`, `BoundQuery`, `HirExpr`)
 - **Docs:** [SQL_INTERNALS.md](SQL_INTERNALS.md)
 
 ### Horizon (GC / reclamation horizon)
@@ -174,7 +174,7 @@ Oldest timestamp still needed by any live transaction snapshot or non-transactio
 
 ### Index Nested-Loop Join (INLJ)
 Streaming join operator (`IndexNestedLoopJoinOp`) selected when a join can probe a secondary B+ tree index on the inner table using keys from each outer `ExecBatch`. Unlike `HashJoin`, INLJ requires no build-side pipeline breaker and streams matching inner rows via secondary-index lookups followed by MVCC snapshot recheck and residual predicate evaluation.
-- **Code:** [src/exec/pipeline/join.rs](../src/exec/pipeline/join.rs) (`IndexNestedLoopJoinOp`), [src/sql/planner.rs](../src/sql/planner.rs)
+- **Code:** [src/exec/pipeline/join/mod.rs](../src/exec/pipeline/join/mod.rs) (`IndexNestedLoopJoinOp`), [src/sql/planner.rs](../src/sql/planner.rs)
 - **Docs:** [INDEXES.md](INDEXES.md), [EXECUTION.md](EXECUTION.md), [SQL_INTERNALS.md](SQL_INTERNALS.md)
 
 ---
@@ -207,7 +207,7 @@ CRC32C-checksummed CDC metadata file (`MANIFEST_MAGIC = b"FDBM"`, `MANIFEST_FORM
 
 ### Materialized view (`MaterializedView`)
 Unified live incremental view backed by a composable `DbspCircuit` and out-of-core size-tiered `ColumnarSpine`s. Supports `ViewRefreshMode::Sync` (updated inline in strict `commit_ts` order at Stage 3, including cascading `Sync -> Sync` views) and `ViewRefreshMode::Async` (maintained by a background worker tailing `CdcReader` while pinning `CdcLog` view watermarks), lock-free streaming SQL queries via `SpineScanSource`, and view delta streaming via `open_view_cdc_reader`. Created via `Database::create_materialized_view` or SQL `CREATE MATERIALIZED VIEW ... [REFRESH SYNC | ASYNC] AS <query>`. Durable catalog persistence and view checkpoints arrive in Phase 6.
-- **Code:** [src/dbsp/view.rs](../src/dbsp/view.rs) (`MaterializedView`, `ViewRegistry`), [src/dbsp/circuit.rs](../src/dbsp/circuit.rs) (`DbspCircuit`), [src/exec/spill/spine.rs](../src/exec/spill/spine.rs) (`ColumnarSpine`), [src/sql/views.rs](../src/sql/views.rs), [src/page/meta.rs](../src/page/meta.rs) (`ViewCatalogEntry`, `ViewRefreshMode`)
+- **Code:** [src/dbsp/view.rs](../src/dbsp/view.rs) (`MaterializedView`, `ViewRegistry`), [src/dbsp/circuit/mod.rs](../src/dbsp/circuit/mod.rs) (`DbspCircuit`), [src/exec/spill/spine/mod.rs](../src/exec/spill/spine/mod.rs) (`ColumnarSpine`), [src/sql/views.rs](../src/sql/views.rs), [src/page/meta.rs](../src/page/meta.rs) (`ViewCatalogEntry`, `ViewRefreshMode`)
 - **Docs:** [DBSP_ZSETS.md](DBSP_ZSETS.md), [SQL.md](SQL.md)
 
 ### `MemoryManager` / `MemoryReservation`
@@ -217,7 +217,7 @@ Lock-free database-wide execution memory budget tracker (`MemoryManager`, defaul
 
 ### `MergeCursor`
 Reusable streaming k-way heap merge over any mix of in-memory sorted `ExecBatch` runs and on-disk `.run` files (`MergeRunSource`). Supports `MergeMode::RawSort` for OLAP external merge sort, window sorting, and bounded `TopK`, and `MergeMode::ZSetConsolidate` for summing adjacent equal-key `i64` weights and dropping net-zero rows; also provides $O(\log B)$ `seek` via sparse block indexes and multi-pass fan-in reduction (`reduce_sorted_runs`).
-- **Code:** [src/exec/spill/merge.rs](../src/exec/spill/merge.rs) (`MergeCursor`, `MergeMode`, `MergeRunSource`, `reduce_sorted_runs`)
+- **Code:** [src/exec/spill/merge/mod.rs](../src/exec/spill/merge/mod.rs) (`MergeCursor`, `MergeMode`, `MergeRunSource`, `reduce_sorted_runs`)
 - **Docs:** [EXECUTION.md](EXECUTION.md), [STORAGE_FORMAT.md](STORAGE_FORMAT.md)
 
 ### `MetaPage`
@@ -227,7 +227,7 @@ Bootstrap page at `PageId::META` (`PageId(0)`) storing file identity (`FILE_MAGI
 
 ### Morsel (`TableMorselPlan`)
 Disjoint, contiguous half-open `Range<RowId>` work partition scheduled across worker threads in `fdb`'s morsel-driven push pipelines. `TableMorselPlan` partitions a table's `RowId` range using internal B+ tree separator keys (also returning lightweight `est_leaf_count`, `est_row_count`, and `tree_height` estimates without leaf I/O for trees of height $\ge 2$), allowing `PaxMorselSource` and the pipeline scheduler to fan out across `ExecThreadPool` workers with no async runtime.
-- **Code:** [src/btree/mod.rs](../src/btree/mod.rs) (`TableMorselPlan`), [src/exec/pipeline/scan.rs](../src/exec/pipeline/scan.rs) (`PaxMorselSource`), [src/exec/pipeline/scheduler.rs](../src/exec/pipeline/scheduler.rs)
+- **Code:** [src/btree/mod.rs](../src/btree/mod.rs) (`TableMorselPlan`), [src/exec/pipeline/scan.rs](../src/exec/pipeline/scan.rs) (`PaxMorselSource`), [src/exec/pipeline/scheduler/mod.rs](../src/exec/pipeline/scheduler/mod.rs)
 - **Docs:** [EXECUTION.md](EXECUTION.md), [ARCHITECTURE.md](ARCHITECTURE.md)
 
 ### MVCC (Multi-Version Concurrency Control)
@@ -304,7 +304,7 @@ Stable, monotonically allocated `u64` primary clustered key (`RowId(pub u64)`) a
 
 ### Run file (`.run`)
 Ephemeral columnar spill file (`RUN_MAGIC = b"FDBR"`, `RUN_VERSION = 1`) written sequentially without `fsync` by `RunFileWriter` and read lock-free via positional `pread` by `RunFileReader`. Its layout comprises a 64-byte CRC32C-checked header, schema/sort descriptor, zero or more `ColumnarBlock` (`"FDBB"`) frames, a CRC32C-checked sparse block index (`BlockIndexEntry`) for $O(\log B)$ seeks, an optional cache-line-aligned `BlockedBloomFilter`, and a 16-byte footer. Files are named `q_<query_id>_<seq>.run` and automatically unlinked when their last `SpillFile` handle drops.
-- **Code:** [src/exec/spill/run_file.rs](../src/exec/spill/run_file.rs) (`RunFileWriter`, `RunFileReader`, `RUN_MAGIC`, `RUN_VERSION`, `BlockIndexEntry`, `BlockedBloomFilter`)
+- **Code:** [src/exec/spill/run_file/mod.rs](../src/exec/spill/run_file/mod.rs) (`RunFileWriter`, `RunFileReader`, `RUN_MAGIC`, `RUN_VERSION`, `BlockIndexEntry`, `BlockedBloomFilter`)
 - **Docs:** [STORAGE_FORMAT.md](STORAGE_FORMAT.md), [EXECUTION.md](EXECUTION.md)
 
 ---
@@ -313,7 +313,7 @@ Ephemeral columnar spill file (`RUN_MAGIC = b"FDBR"`, `RUN_VERSION = 1`) written
 
 ### Schema evolution (`schema_version`)
 Lazy, non-rewriting `ALTER TABLE ADD COLUMN` mechanism tracked by `TableSchema::version` (`u32`) and stamped onto every `PaxLeaf` page header (`PageHeader::schema_version`). Newly initialized leaves store the added columns directly, while older leaves with a lower `schema_version` are read seamlessly by padding missing trailing columns with their column default (or `NULL`); `PreparedStatement::schema_stamps` invalidates cached SQL plans whenever a referenced table's version changes.
-- **Code:** [src/page/pax_leaf.rs](../src/page/pax_leaf.rs), [src/db.rs](../src/db.rs) (`Database::alter_table_add_column`), [src/sql/planner.rs](../src/sql/planner.rs) (`PreparedStatement`)
+- **Code:** [src/page/pax_leaf.rs](../src/page/pax_leaf.rs), [src/db/mod.rs](../src/db/mod.rs) (`Database::alter_table_add_column`), [src/sql/planner.rs](../src/sql/planner.rs) (`PreparedStatement`)
 - **Docs:** [STORAGE_FORMAT.md](STORAGE_FORMAT.md), [SQL.md](SQL.md)
 
 ### Secondary index
@@ -333,7 +333,7 @@ Any B+ tree mutation that alters page structure, sibling links, or parent routin
 
 ### Snapshot
 Point-in-time MVCC visibility view (`Snapshot`) acquired at transaction start (`Database::begin_txn` / `begin_owned_txn`), recording `own_txn_id`, `read_ts`, `all_visible_ts`, and the set of concurrently `active_txns`. A transaction sees its own uncommitted writes plus all transactions committed at or before `read_ts` that were not active when the snapshot was taken, preventing dirty reads and non-repeatable reads. While a snapshot remains open it holds back `oldest_active_read_ts()`.
-- **Code:** [src/mvcc/txn.rs](../src/mvcc/txn.rs) (`Snapshot`, `TxnManager`), [src/db.rs](../src/db.rs) (`Transaction`, `OwnedTransaction`)
+- **Code:** [src/mvcc/txn.rs](../src/mvcc/txn.rs) (`Snapshot`, `TxnManager`), [src/db/mod.rs](../src/db/mod.rs) (`Transaction`, `OwnedTransaction`)
 - **Docs:** [TRANSACTIONS.md](TRANSACTIONS.md), [RUST_API.md](RUST_API.md)
 
 ### Spill (`SpillManager`)
@@ -342,8 +342,8 @@ Out-of-core temporary file manager (`SpillManager`) that creates, tracks, and cl
 - **Docs:** [EXECUTION.md](EXECUTION.md), [CONFIGURATION.md](CONFIGURATION.md), [STORAGE_FORMAT.md](STORAGE_FORMAT.md)
 
 ### Spine (`.spine`)
-Planned Phase 5 multi-level sorted columnar trace format (`ColumnarSpine`) intended to back large persistent DBSP view state using the same `"FDBR"` run-file layout and `MergeCursor` (`MergeMode::ZSetConsolidate`) already built for ephemeral `.run` spills. In the current codebase, `ColumnarSpine` itself is not yet implemented as a storage structure: [src/exec/mod.rs](../src/exec/mod.rs) exposes the configuration knob `ExecutionConfig::spine_mem_budget_bytes` (`DEFAULT_SPINE_MEM_BUDGET_BYTES = 32 MiB`) and the telemetry counter `ExecutionStats::spine_compactions` (currently `0` for SQL), while [src/exec/spill/run_file.rs](../src/exec/spill/run_file.rs) notes that durable `.spine` adoption requires a future run format version that checksums the schema and sort descriptor.
-- **Code:** [src/exec/mod.rs](../src/exec/mod.rs) (`DEFAULT_SPINE_MEM_BUDGET_BYTES`, `ExecutionConfig::spine_mem_budget_bytes`, `ExecutionStats::spine_compactions`), [src/exec/spill/run_file.rs](../src/exec/spill/run_file.rs), [src/exec/spill/merge.rs](../src/exec/spill/merge.rs)
+A `ColumnarSpine` maintains sorted, weighted runs for DBSP operators and live view output. Runs spill to ephemeral `.spine` files and compact across levels. They share the checksummed FDBR v1 descriptor with `.run` files. A snapshot retains the runs it reads until its last owner releases them.
+- **Code:** [src/exec/mod.rs](../src/exec/mod.rs) (`DEFAULT_SPINE_MEM_BUDGET_BYTES`, `ExecutionConfig::spine_mem_budget_bytes`, `ExecutionStats::spine_compactions`), [src/exec/spill/run_file/mod.rs](../src/exec/spill/run_file/mod.rs), [src/exec/spill/merge/mod.rs](../src/exec/spill/merge/mod.rs)
 - **Docs:** [STORAGE_FORMAT.md](STORAGE_FORMAT.md), [CONFIGURATION.md](CONFIGURATION.md)
 
 ### Spool (`SpoolBuffer`)
@@ -371,7 +371,7 @@ Monotonically allocated `u64` transaction identifier (`TxnId(0)` is `TxnId::NONE
 
 ### Vacuum (`VacuumStats`)
 Table maintenance pass (`Database::vacuum`, `Database::vacuum_all`, or SQL `VACUUM [<table>]`) that scans a table's `PaxLeaf` pages to reclaim dead MVCC slots whose creator aborted or whose deletion committed before `oldest_active_read_ts()`, clears aborted `xmax` markers, compacts fragmented leaf heaps and frees abandoned overflow chains, stamps `xmin_committed_hint` bits, and prunes stale secondary-index entries under `index_maintenance_lock.write()`. Reports work done in `VacuumStats`.
-- **Code:** [src/btree/mod.rs](../src/btree/mod.rs) (`VacuumStats`), [src/db.rs](../src/db.rs) (`Database::vacuum`, `Database::vacuum_all`), [src/mvcc/txn.rs](../src/mvcc/txn.rs) (`VacuumLeafPlan`)
+- **Code:** [src/btree/mod.rs](../src/btree/mod.rs) (`VacuumStats`), [src/db/mod.rs](../src/db/mod.rs) (`Database::vacuum`, `Database::vacuum_all`), [src/mvcc/txn.rs](../src/mvcc/txn.rs) (`VacuumLeafPlan`)
 - **Docs:** [OPERATIONS.md](OPERATIONS.md), [TRANSACTIONS.md](TRANSACTIONS.md)
 
 ### `VarSlot`

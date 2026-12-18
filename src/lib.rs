@@ -20,6 +20,7 @@ pub mod index;
 pub mod mvcc;
 pub mod page;
 pub mod sql;
+mod stack;
 pub mod storage;
 pub mod types;
 pub mod wal;

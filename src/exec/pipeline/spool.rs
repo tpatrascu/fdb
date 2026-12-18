@@ -810,7 +810,7 @@ impl PipelineSink for CteSpoolSink {
 pub enum SpoolSourceLocal {
     Direct,
     SortedMerge {
-        cursor: Option<MergeCursor>,
+        cursor: Option<Box<MergeCursor>>,
         skip_remaining: usize,
         take_remaining: Option<usize>,
     },
@@ -892,7 +892,7 @@ impl PipelineSource for SpoolSource {
                     granted,
                 )?;
                 Ok(SpoolSourceLocal::SortedMerge {
-                    cursor: Some(cursor),
+                    cursor: Some(Box::new(cursor)),
                     skip_remaining: *offset,
                     take_remaining: *limit,
                 })
@@ -1554,12 +1554,12 @@ impl LimitOffsetOp {
         if n == 0 {
             return Ok(true);
         }
-        // Reserve `min(n, remaining)` rows. `fetch_update` fails only when the closure
+        // Reserve `min(n, remaining)` rows. `try_update` fails only when the closure
         // returns `None`, i.e. the budget is already exhausted.
         let reserved =
             match budget
                 .remaining
-                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |rem| {
+                .try_update(Ordering::AcqRel, Ordering::Acquire, |rem| {
                     (rem > 0).then(|| rem - rem.min(n))
                 }) {
                 Ok(prev) => prev.min(n),

@@ -821,6 +821,14 @@ impl<'a> PhysicalLowerer<'a> {
         id: NodeId,
         limit_hint: Option<BoundExpr>,
     ) -> Result<(StreamingStageDesc, Vec<ColId>)> {
+        crate::stack::guarded(|| self.lower_node_uncached_inner(id, limit_hint))
+    }
+
+    fn lower_node_uncached_inner(
+        &mut self,
+        id: NodeId,
+        limit_hint: Option<BoundExpr>,
+    ) -> Result<(StreamingStageDesc, Vec<ColId>)> {
         match self.graph.node(id) {
             RelNode::Empty { cols } => Ok((
                 StreamingStageDesc::from_source(SourceDesc::Empty),

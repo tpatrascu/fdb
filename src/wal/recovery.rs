@@ -248,9 +248,9 @@ pub fn recover(
     // Any transaction that wrote WAL records without a Commit/Abort record crashed in-flight.
     let mut uncommitted_txns: HashSet<TxnId> = HashSet::new();
     for &tid in &seen_txns {
-        if !txn_statuses.contains_key(&tid) {
+        if let std::collections::hash_map::Entry::Vacant(slot) = txn_statuses.entry(tid) {
             uncommitted_txns.insert(tid);
-            txn_statuses.insert(tid, RecoveredTxnStatus::Aborted);
+            slot.insert(RecoveredTxnStatus::Aborted);
         }
     }
 

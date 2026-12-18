@@ -319,6 +319,8 @@ impl RunFdPool {
         &self,
         open: impl FnOnce() -> Result<(T, File)>,
     ) -> Result<(T, PermittedFile)> {
+        #[cfg(test)]
+        MANAGED_RUN_ACCESSES.set(MANAGED_RUN_ACCESSES.get() + 1);
         let permit = self.permit();
         let (value, file) = open()?;
         Ok((value, PermittedFile { file, permit }))
@@ -399,6 +401,8 @@ impl RunFdPool {
         identity: FileIdentity,
         write: bool,
     ) -> std::io::Result<Arc<LeasedFile>> {
+        #[cfg(test)]
+        MANAGED_RUN_ACCESSES.set(MANAGED_RUN_ACCESSES.get() + 1);
         // Fast path: O(1) hit in LRU cache; clone Arc<LeasedFile> and perform pread lock-free.
         let evicted_before_open = {
             let mut g = self.inner.lock().unwrap();

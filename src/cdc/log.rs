@@ -351,8 +351,7 @@ impl CdcLog {
         let mut active_writer: Option<SegmentWriter> = None;
         let seg_count = manifest.segments.len();
         let mut prev_max_ts = manifest.min_available_commit_ts.saturating_sub(1);
-        for idx in 0..seg_count {
-            let seg = &mut manifest.segments[idx];
+        for (idx, seg) in manifest.segments.iter_mut().enumerate() {
             if seg.sealed {
                 prev_max_ts = prev_max_ts.max(seg.max_commit_ts);
                 continue;

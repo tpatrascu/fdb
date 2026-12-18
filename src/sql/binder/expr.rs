@@ -30,6 +30,23 @@ pub(super) fn bind_hir_expr_inner(
     outer_scopes: &[&Scope<'_>],
     flags: ExprFlags,
 ) -> Result<HirExpr> {
+    if let Some(ctx) = ctx {
+        ctx.enter_expr()?;
+    }
+    let bound = crate::stack::guarded(|| bind_hir_expr_node(ctx, expr, scope, outer_scopes, flags));
+    if let Some(ctx) = ctx {
+        ctx.leave_expr();
+    }
+    bound
+}
+
+fn bind_hir_expr_node(
+    ctx: &mut Option<&mut BinderCtx<'_>>,
+    expr: &AstExpr,
+    scope: &Scope<'_>,
+    outer_scopes: &[&Scope<'_>],
+    flags: ExprFlags,
+) -> Result<HirExpr> {
     match expr {
         AstExpr::Identifier(ident) => {
             let name = normalize_ident(ident);
@@ -384,7 +401,7 @@ fn decode_hex_bytes(hex: &str) -> Result<Vec<u8>> {
         )));
     }
     let mut out = Vec::with_capacity(s.len() / 2);
-    for pair in s.as_bytes().chunks_exact(2) {
+    for pair in s.as_bytes().as_chunks::<2>().0 {
         let pair_str = std::str::from_utf8(pair)
             .map_err(|_| Error::SqlParse(format!("invalid hex literal '{hex}'")))?;
         let b = u8::from_str_radix(pair_str, 16)

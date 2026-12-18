@@ -93,6 +93,9 @@ const KNOWN_META_FLAGS: u8 = META_FLAG_HAS_SPLIT_PIECES | META_FLAG_HAS_DISTINCT
 
 #[cfg(test)]
 thread_local! {
+    // Per-thread so a concurrent OLAP reader cannot contaminate the publisher's probe.
+    pub(crate) static MANAGED_RUN_ACCESSES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    pub(crate) static READ_ONLY_SPINE_WRITE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static RUN_WRITES_BEFORE_FAILURE: std::cell::Cell<Option<usize>> = const {
         std::cell::Cell::new(None)
     };

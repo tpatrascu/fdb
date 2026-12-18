@@ -156,111 +156,58 @@ pub(crate) fn fold_balanced_mir(mut items: Vec<MirExpr>, op: BinaryOp) -> MirExp
 
 impl MirExpr {
     pub fn collect_cols(&self, out: &mut BTreeSet<ColId>) {
-        match self {
-            MirExpr::Col(c) => {
+        self.any(|e| {
+            if let Self::Col(c) = e {
                 out.insert(*c);
             }
-            MirExpr::Param { .. } | MirExpr::Literal(_) => {}
-            MirExpr::Unary { expr, .. }
-            | MirExpr::IsNull(expr)
-            | MirExpr::IsNotNull(expr)
-            | MirExpr::Cast { expr, .. } => expr.collect_cols(out),
-            MirExpr::Binary {
-                left,
-                op: op @ (BinaryOp::And | BinaryOp::Or),
-                right,
-            } => {
-                for item in collect_mir_chain(left, right, *op) {
-                    item.collect_cols(out);
-                }
-            }
-            MirExpr::Binary { left, right, .. } => {
-                left.collect_cols(out);
-                right.collect_cols(out);
-            }
-            MirExpr::Between {
-                expr, low, high, ..
-            } => {
-                expr.collect_cols(out);
-                low.collect_cols(out);
-                high.collect_cols(out);
-            }
-            MirExpr::InList { expr, list, .. } => {
-                expr.collect_cols(out);
-                for item in list {
-                    item.collect_cols(out);
-                }
-            }
-            MirExpr::Like { expr, pattern, .. } => {
-                expr.collect_cols(out);
-                pattern.collect_cols(out);
-            }
-            MirExpr::Case {
-                operand,
-                when_then,
-                else_expr,
-            } => {
-                if let Some(op) = operand {
-                    op.collect_cols(out);
-                }
-                for (w, t) in when_then {
-                    w.collect_cols(out);
-                    t.collect_cols(out);
-                }
-                if let Some(e) = else_expr {
-                    e.collect_cols(out);
-                }
-            }
-            MirExpr::ScalarFunc { args, .. } => {
-                for a in args {
-                    a.collect_cols(out);
-                }
-            }
-        }
+            false
+        });
     }
 
     pub fn has_params(&self) -> bool {
-        match self {
-            MirExpr::Param { .. } => true,
-            MirExpr::Col(_) | MirExpr::Literal(_) => false,
-            MirExpr::Unary { expr, .. }
-            | MirExpr::IsNull(expr)
-            | MirExpr::IsNotNull(expr)
-            | MirExpr::Cast { expr, .. } => expr.has_params(),
-            MirExpr::Binary {
-                left,
-                op: op @ (BinaryOp::And | BinaryOp::Or),
-                right,
-            } => collect_mir_chain(left, right, *op)
-                .into_iter()
-                .any(MirExpr::has_params),
-            MirExpr::Binary { left, right, .. } => left.has_params() || right.has_params(),
-            MirExpr::Between {
-                expr, low, high, ..
-            } => expr.has_params() || low.has_params() || high.has_params(),
-            MirExpr::InList { expr, list, .. } => {
-                expr.has_params() || list.iter().any(MirExpr::has_params)
+        self.any(|e| matches!(e, Self::Param { .. }))
+    }
+
+    fn any(&self, mut test: impl FnMut(&Self) -> bool) -> bool {
+        let mut stack = vec![self];
+        while let Some(e) = stack.pop() {
+            if test(e) {
+                return true;
             }
-            MirExpr::Like { expr, pattern, .. } => expr.has_params() || pattern.has_params(),
-            MirExpr::Case {
-                operand,
-                when_then,
-                else_expr,
-            } => {
-                operand.as_deref().is_some_and(MirExpr::has_params)
-                    || when_then
-                        .iter()
-                        .any(|(w, t)| w.has_params() || t.has_params())
-                    || else_expr.as_deref().is_some_and(MirExpr::has_params)
+            match e {
+                Self::Col(_) | Self::Literal(_) | Self::Param { .. } => {}
+                Self::Unary { expr, .. }
+                | Self::IsNull(expr)
+                | Self::IsNotNull(expr)
+                | Self::Cast { expr, .. } => stack.push(expr),
+                Self::Binary { left, right, .. } => stack.extend([left.as_ref(), right.as_ref()]),
+                Self::Between {
+                    expr, low, high, ..
+                } => stack.extend([expr.as_ref(), low.as_ref(), high.as_ref()]),
+                Self::InList { expr, list, .. } => {
+                    stack.push(expr);
+                    stack.extend(list);
+                }
+                Self::Like { expr, pattern, .. } => stack.extend([expr.as_ref(), pattern.as_ref()]),
+                Self::Case {
+                    operand,
+                    when_then,
+                    else_expr,
+                } => {
+                    stack.extend(operand.as_deref());
+                    for (w, t) in when_then {
+                        stack.extend([w, t]);
+                    }
+                    stack.extend(else_expr.as_deref());
+                }
+                Self::ScalarFunc { args, .. } => stack.extend(args),
             }
-            MirExpr::ScalarFunc { args, .. } => args.iter().any(MirExpr::has_params),
         }
+        false
     }
 
     pub fn has_cols(&self) -> bool {
-        let mut s = BTreeSet::new();
-        self.collect_cols(&mut s);
-        !s.is_empty()
+        self.any(|e| matches!(e, Self::Col(_)))
     }
 
     pub fn inferred_type(&self, cols: &[ColInfo]) -> Option<DataType> {
@@ -296,6 +243,10 @@ impl MirExpr {
     }
 
     pub fn remap_cols(&self, map: &BTreeMap<ColId, ColId>) -> MirExpr {
+        crate::stack::guarded(|| self.remap_cols_node(map))
+    }
+
+    fn remap_cols_node(&self, map: &BTreeMap<ColId, ColId>) -> MirExpr {
         match self {
             MirExpr::Col(c) => MirExpr::Col(map.get(c).copied().unwrap_or(*c)),
             MirExpr::Param { index } => MirExpr::Param { index: *index },
@@ -377,6 +328,10 @@ impl MirExpr {
     }
 
     pub fn substitute(&self, map: &BTreeMap<ColId, MirExpr>) -> MirExpr {
+        crate::stack::guarded(|| self.substitute_node(map))
+    }
+
+    fn substitute_node(&self, map: &BTreeMap<ColId, MirExpr>) -> MirExpr {
         match self {
             MirExpr::Col(c) => map.get(c).cloned().unwrap_or(MirExpr::Col(*c)),
             MirExpr::Param { index } => MirExpr::Param { index: *index },
@@ -459,6 +414,14 @@ impl MirExpr {
 
     /// Lower a `MirExpr` to a positional `BoundExpr` using `col_slots` (`ColId -> slot`).
     pub fn to_bound_expr(
+        &self,
+        col_slots: &BTreeMap<ColId, usize>,
+        cols: &[ColInfo],
+    ) -> Result<BoundExpr> {
+        crate::stack::guarded(|| self.to_bound_node(col_slots, cols))
+    }
+
+    fn to_bound_node(
         &self,
         col_slots: &BTreeMap<ColId, usize>,
         cols: &[ColInfo],
@@ -585,6 +548,10 @@ impl MirExpr {
     }
 
     pub fn from_bound_expr_no_cols(expr: &BoundExpr) -> Result<MirExpr> {
+        crate::stack::guarded(|| Self::from_bound_node(expr))
+    }
+
+    fn from_bound_node(expr: &BoundExpr) -> Result<MirExpr> {
         Ok(match expr {
             BoundExpr::ColumnRef { name, .. } => {
                 return Err(Error::SqlPlan(format!(
@@ -725,6 +692,10 @@ impl MirExpr {
     }
 
     pub fn fmt_with_cols(&self, cols: &[ColInfo]) -> String {
+        crate::stack::guarded(|| self.fmt_expr_node(cols))
+    }
+
+    fn fmt_expr_node(&self, cols: &[ColInfo]) -> String {
         match self {
             MirExpr::Col(c) => {
                 if let Some(ci) = cols.get(c.0 as usize) {
@@ -1210,37 +1181,37 @@ impl PlanGraph {
         let mut state = vec![0u8; n];
         let mut order = Vec::with_capacity(n);
 
-        fn dfs(
-            graph: &PlanGraph,
-            u: NodeId,
-            state: &mut [u8],
-            order: &mut Vec<NodeId>,
-        ) -> Result<()> {
-            let idx = u.0 as usize;
-            if idx >= graph.nodes.len() {
+        let mut work = vec![(self.root, false)];
+        while let Some((id, exit)) = work.pop() {
+            let idx = id.0 as usize;
+            let Some(color) = state.get_mut(idx) else {
                 return Err(Error::SqlPlan(format!(
-                    "PlanGraph node {u} out of bounds (len={})",
-                    graph.nodes.len()
+                    "PlanGraph node {id} out of bounds (len={n})"
                 )));
+            };
+            if exit {
+                *color = 2;
+                order.push(id);
+                continue;
             }
-            if state[idx] == 1 {
-                return Err(Error::SqlPlan(format!(
-                    "PlanGraph contains a cycle involving node {u}"
-                )));
+            match *color {
+                2 => continue,
+                1 => {
+                    return Err(Error::SqlPlan(format!(
+                        "PlanGraph contains a cycle involving node {id}"
+                    )));
+                }
+                _ => *color = 1,
             }
-            if state[idx] == 2 {
-                return Ok(());
-            }
-            state[idx] = 1;
-            for child in graph.nodes[idx].children() {
-                dfs(graph, child, state, order)?;
-            }
-            state[idx] = 2;
-            order.push(u);
-            Ok(())
+            work.push((id, true));
+            work.extend(
+                self.nodes[idx]
+                    .children()
+                    .into_iter()
+                    .rev()
+                    .map(|child| (child, false)),
+            );
         }
-
-        dfs(self, self.root, &mut state, &mut order)?;
         Ok(order)
     }
 
@@ -1401,6 +1372,20 @@ impl PlanGraph {
     }
 
     fn fmt_node(
+        &self,
+        out: &mut String,
+        id: NodeId,
+        indent: usize,
+        meta: Option<&PlanMeta>,
+        ref_counts: &[u32],
+        printed_shared: &mut BTreeSet<NodeId>,
+    ) {
+        crate::stack::guarded(|| {
+            self.fmt_rel_node(out, id, indent, meta, ref_counts, printed_shared)
+        })
+    }
+
+    fn fmt_rel_node(
         &self,
         out: &mut String,
         id: NodeId,

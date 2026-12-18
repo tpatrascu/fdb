@@ -92,7 +92,7 @@ impl Drop for RestorePageBuffer<'_> {
 impl PageBuf {
     /// Allocate a zeroed, 64-byte aligned Arrow-backed page buffer of length `page_size`.
     pub fn new(page_size: usize) -> Self {
-        debug_assert!(page_size >= 64 && page_size % 64 == 0);
+        debug_assert!(page_size >= 64 && page_size.is_multiple_of(64));
         let mb = MutableBuffer::from_len_zeroed(page_size);
         Self {
             inner: Buffer::from(mb),
@@ -233,7 +233,7 @@ pub fn aligned_slice<T: Pod>(buf: &[u8], byte_offset: usize, count: usize) -> &[
     );
     let ptr = unsafe { buf.as_ptr().add(byte_offset) };
     assert!(
-        (ptr as usize) % std::mem::align_of::<T>() == 0,
+        (ptr as usize).is_multiple_of(std::mem::align_of::<T>()),
         "unaligned slice access for {} at offset {byte_offset}",
         std::any::type_name::<T>()
     );
@@ -260,7 +260,7 @@ pub fn aligned_slice_mut<T: Pod>(buf: &mut [u8], byte_offset: usize, count: usiz
     );
     let ptr = unsafe { buf.as_mut_ptr().add(byte_offset) };
     assert!(
-        (ptr as usize) % std::mem::align_of::<T>() == 0,
+        (ptr as usize).is_multiple_of(std::mem::align_of::<T>()),
         "unaligned mutable slice access for {} at offset {byte_offset}",
         std::any::type_name::<T>()
     );

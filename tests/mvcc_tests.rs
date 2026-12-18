@@ -126,8 +126,8 @@ fn aborted_txn_cleans_up_immediately_and_unblocks_writers() {
     let r2 = {
         let mut t2 = db.begin_txn();
         assert!(t2.delete(tid, r1).unwrap());
-        let r2 = t2.insert(tid, vec![Value::Int64(20)]).unwrap();
-        r2
+
+        t2.insert(tid, vec![Value::Int64(20)]).unwrap()
     };
 
     // T3 should see r1 intact, NOT see r2, and be able to update r1 with no conflict!

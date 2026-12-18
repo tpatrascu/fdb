@@ -741,7 +741,7 @@ impl SegmentReader {
             let mut raw_idx = vec![0u8; count * 16];
             file.read_exact(&mut raw_idx)?;
             let mut idx = Vec::with_capacity(count);
-            for chunk in raw_idx.chunks_exact(16) {
+            for chunk in raw_idx.as_chunks::<16>().0 {
                 let ts = u64::from_le_bytes(chunk[0..8].try_into().unwrap());
                 let off = u64::from_le_bytes(chunk[8..16].try_into().unwrap());
                 idx.push((ts, off));

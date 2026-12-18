@@ -590,7 +590,7 @@ pub struct DeltaConsolidator {
 }
 
 impl DeltaConsolidator {
-    pub fn new(schema: SchemaRef, factory: &SpineFactory) -> Self {
+    pub(crate) fn new(schema: SchemaRef, factory: &SpineFactory) -> Self {
         let backing = SpineBacking::ephemeral(Arc::clone(&factory.spill));
         let mut spine = ColumnarSpine::new(
             Arc::clone(&schema),

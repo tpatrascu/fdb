@@ -19,7 +19,7 @@ For related topics, see:
 
 The SQL CLI (`fdb-sql`) accepts `--page-size <8192|16384|32768|65536>` when creating a database
 ([`fdb-sql.rs`](../src/bin/fdb-sql.rs)). Embedded Rust applications configure
-[`DbConfig`](../src/db.rs) before calling `Database::open`.
+[`DbConfig`](../src/db/mod.rs) before calling `Database::open`.
 
 | Setting | Default | Validation / Constraint | What it controls |
 | --- | --- | --- | --- |
@@ -46,12 +46,12 @@ page_size: 8192 B | pages_allocated: 5 | tables: 1 | commit_ts: 3 | lsn: 30
 buffer_pool: resident=1/512 hits=0 misses=1 inplace_mutations=0 cow_clones=0 evictions=0
 ```
 
-Embedded Rust applications inspect the full telemetry surface through [`Database`](../src/db.rs),
+Embedded Rust applications inspect the full telemetry surface through [`Database`](../src/db/mod.rs),
 [`SqlSession`](../src/sql/mod.rs), and [`SpillManager`](../src/exec/spill/manager.rs):
 
 | Entry point | Return type | Scope |
 | --- | --- | --- |
-| `Database::stats()` | [`DatabaseStats`](../src/db.rs) | Database high-water marks, `BufferPoolStats`, MVCC visibility fast/slow counts, `HintSweeperStats`, `WalStats`, and `CdcStats`. |
+| `Database::stats()` | [`DatabaseStats`](../src/db/mod.rs) | Database high-water marks, `BufferPoolStats`, MVCC visibility fast/slow counts, `HintSweeperStats`, `WalStats`, and `CdcStats`. |
 | `Database::wal_stats()` | [`WalStats`](../src/wal/manager.rs) | WAL append volume, write flushes, group-commit sync epochs, piggybacking, and sync errors. |
 | `Database::cdc_stats()` | [`CdcStats`](../src/cdc/mod.rs) | Retained `.clog` segments/bytes, watermark floors, GC deletions/unlink failures, and degradation flags. |
 | `Database::cdc_degradation()` | `Option<CdcDegradation>` ([`cdc/mod.rs`](../src/cdc/mod.rs)) | First degradation reason, `at_commit_ts`, and whether it is `retryable`. |
@@ -79,7 +79,7 @@ Embedded Rust applications inspect the full telemetry surface through [`Database
 ### Checkpoint (`CHECKPOINT;` / `Database::checkpoint()`)
 
 `fdb` does **not** run automatic background checkpoints, and dropping `Database` does **not**
-trigger a checkpoint ([`db.rs`](../src/db.rs)). Operators and embedded applications must schedule
+trigger a checkpoint ([`db.rs`](../src/db/mod.rs)). Operators and embedded applications must schedule
 checkpoints explicitly via:
 - SQL: `CHECKPOINT;` (must run outside an explicit `BEGIN ... COMMIT` transaction)
 - REPL: `.checkpoint`
@@ -101,7 +101,7 @@ flowchart TD
     APPEND --> META
 ```
 
-Key operational properties verified in [`Database::checkpoint`](../src/db.rs) and
+Key operational properties verified in [`Database::checkpoint`](../src/db/mod.rs) and
 [`WalManager::reset_with_checkpoint`](../src/wal/manager.rs):
 - **CDC is synced before WAL truncation.** `cdc.flush_and_sync()` completes before `wal.log` can be
   replaced, and the resulting `cdc_flushed_commit_ts` is stamped into both the `Checkpoint` WAL
@@ -126,7 +126,7 @@ VACUUM (pages=1, reclaimed=1, compacted=1)
 CHECKPOINT (lsn=34)
 ```
 
-What `Database::vacuum` actually does ([`db.rs`](../src/db.rs), [`btree/mod.rs`](../src/btree/mod.rs)):
+What `Database::vacuum` actually does ([`db.rs`](../src/db/mod.rs), [`btree/mod.rs`](../src/btree/mod.rs)):
 1. Computes `gc_horizon = txn_mgr.oldest_active_read_ts()`. Any long-lived read transaction or
    unconsumed `SqlBatchStream` holds `gc_horizon` back; dead versions deleted at `commit_ts >=
    gc_horizon` are not yet reclaimable.
@@ -197,7 +197,7 @@ An `fdb` database directory contains four storage areas with distinct growth and
 ## Backup, copy, and restore safely
 
 `fdb` does **not** provide a built-in online hot-backup API. Only the procedures below are
-guaranteed safe by the current implementation in [`db.rs`](../src/db.rs),
+guaranteed safe by the current implementation in [`db.rs`](../src/db/mod.rs),
 [`disk.rs`](../src/storage/disk.rs), [`wal/manager.rs`](../src/wal/manager.rs), and
 [`cdc/log.rs`](../src/cdc/log.rs).
 
@@ -542,7 +542,7 @@ Recommended operator workflow after a crash:
 
 | Symptom / Error | Root cause (verified in `src/`) | Resolution |
 | --- | --- | --- |
-| `Error::Io` (`WouldBlock`) on `Database::open` | Another process or an un-dropped `Arc<Database>` (including a `SqlSession`, `OwnedTransaction`, or `SqlBatchStream`) holds `fdb.lock`, or another `SpillManager`/`SpillFile` holds `.fdb-spill.lock`. Note: `acquire_directory_lock` ([`db.rs`](../src/db.rs)) already retries 50 × 10 ms (500 ms) to ride out unrelated `fork`/`exec` fd inheritance. | Identify and stop the holding process or release all `Arc<Database>` / `SpillFile` handles, then retry. Do **not** delete `fdb.lock` while a holder is alive. |
+| `Error::Io` (`WouldBlock`) on `Database::open` | Another process or an un-dropped `Arc<Database>` (including a `SqlSession`, `OwnedTransaction`, or `SqlBatchStream`) holds `fdb.lock`, or another `SpillManager`/`SpillFile` holds `.fdb-spill.lock`. Note: `acquire_directory_lock` ([`db.rs`](../src/db/mod.rs)) already retries 50 × 10 ms (500 ms) to ride out unrelated `fork`/`exec` fd inheritance. | Identify and stop the holding process or release all `Arc<Database>` / `SpillFile` handles, then retry. Do **not** delete `fdb.lock` while a holder is alive. |
 | `Error::UnsupportedFileFormat { found, expected }` | `MetaPage` carries a legacy magic (e.g., `"PAXDB001"` instead of `"PAXDB002"`). Checked before `wal.log` is touched, so files remain untouched ([`recovery.rs`](../src/wal/recovery.rs)). | There is no in-place migration. Export data with a build supporting the legacy format and reload into a fresh directory. See [STORAGE_FORMAT.md](STORAGE_FORMAT.md). |
 | `Error::UnsupportedFormatVersion { found, expected }` | `MetaPage::format_version`, `CatalogPage::schema_version`, `cdc/manifest.current` version, or `.clog` segment version differs from `1`. | Use a build matching the stored format version. Check `pax-inspect <db_dir> summary` to inspect the version. |
 | `Error::InvalidConfig` on `Database::open` | Invalid `page_size`, `exec.*` (`memory_limit_bytes == 0`, `spill_trigger_ratio` outside `(0.0, 1.0]`, `worker_threads` outside `1..=256`, zero batch/chunk/spine sizes), or `cdc.*` (`segment_size_bytes < 512`, `max_retention_bytes < segment_size_bytes`, `wal_chunk_bytes < 64 KiB` or `> 256 MiB`, `max_txn_frame_bytes == 0` or `> 256 MiB`). | Fix the offending `DbConfig` field per the validation message and retry. |
@@ -551,10 +551,10 @@ Recommended operator workflow after a crash:
 
 | Symptom / Error | Root cause (verified in `src/`) | Resolution |
 | --- | --- | --- |
-| `Error::CommitOutcomeUnknown { txn_id, commit_error, abort_error }` and/or rising `wal.sync_epoch_errors` | Stage 2 WAL durability failed (e.g., `ENOSPC`, `EIO`, or leader panic) **and** logging `TxnAbort` also failed, so whether the commit reached disk is unknown ([`db.rs`](../src/db.rs)). | Check disk space and OS I/O logs (`dmesg`). Drop the `Database` handle, reopen to run WAL recovery, and verify application state before deciding whether to retry (use an application-level idempotency key). |
-| `Error::CommittedWithDegradedCdc { txn_id, commit_ts, source }` | The transaction **is durably committed** in `wal.log` and published at `commit_ts`, but Stage 3 failed to append its frame to `cdc/seg_*.clog` (e.g., `ENOSPC` or poisoned `SegmentWriter`). The CDC log marks itself degraded and refuses further live frames to prevent silent mid-stream gaps ([`db.rs`](../src/db.rs), [`cdc/log.rs`](../src/cdc/log.rs)). | **Do NOT retry the transaction.** Fix the underlying disk/filesystem issue, then close and reopen the database: `Database::open` re-projects the unprojected WAL tail into `cdc/` and clears a retryable degradation. |
-| `wal.log` keeps growing even after `CHECKPOINT;` | Either (a) an active transaction or unconsumed `SqlBatchStream` keeps `oldest_active_read_ts() < next_commit_ts`, or (b) `cdc_stats().degraded_retryable == true`, both of which force `Database::checkpoint()` onto the non-truncating branch ([`db.rs`](../src/db.rs)). | Check `db.cdc_degradation()`. If retryably degraded, resolve the I/O issue and reopen to heal CDC projection. Otherwise locate and finish/drop long-lived transactions and `SqlBatchStream`s, then rerun `CHECKPOINT;`. |
-| `Error::CdcConsumerRaced { txn }` | A durable CDC slot or materialized view was registered after `txn` began while `cdc.enabled == false` and had already skipped buffering deltas ([`db.rs`](../src/db.rs)). | Nothing was committed or made durable. Abort and retry the transaction; the retry will record deltas because `delta_recording_armed` is now monotonically set. |
+| `Error::CommitOutcomeUnknown { txn_id, commit_error, abort_error }` and/or rising `wal.sync_epoch_errors` | Stage 2 WAL durability failed (e.g., `ENOSPC`, `EIO`, or leader panic) **and** logging `TxnAbort` also failed, so whether the commit reached disk is unknown ([`db.rs`](../src/db/mod.rs)). | Check disk space and OS I/O logs (`dmesg`). Drop the `Database` handle, reopen to run WAL recovery, and verify application state before deciding whether to retry (use an application-level idempotency key). |
+| `Error::CommittedWithDegradedCdc { txn_id, commit_ts, source }` | The transaction **is durably committed** in `wal.log` and published at `commit_ts`, but Stage 3 failed to append its frame to `cdc/seg_*.clog` (e.g., `ENOSPC` or poisoned `SegmentWriter`). The CDC log marks itself degraded and refuses further live frames to prevent silent mid-stream gaps ([`db.rs`](../src/db/mod.rs), [`cdc/log.rs`](../src/cdc/log.rs)). | **Do NOT retry the transaction.** Fix the underlying disk/filesystem issue, then close and reopen the database: `Database::open` re-projects the unprojected WAL tail into `cdc/` and clears a retryable degradation. |
+| `wal.log` keeps growing even after `CHECKPOINT;` | Either (a) an active transaction or unconsumed `SqlBatchStream` keeps `oldest_active_read_ts() < next_commit_ts`, or (b) `cdc_stats().degraded_retryable == true`, both of which force `Database::checkpoint()` onto the non-truncating branch ([`db.rs`](../src/db/mod.rs)). | Check `db.cdc_degradation()`. If retryably degraded, resolve the I/O issue and reopen to heal CDC projection. Otherwise locate and finish/drop long-lived transactions and `SqlBatchStream`s, then rerun `CHECKPOINT;`. |
+| `Error::CdcConsumerRaced { txn }` | A durable CDC slot or materialized view was registered after `txn` began while `cdc.enabled == false` and had already skipped buffering deltas ([`db.rs`](../src/db/mod.rs)). | Nothing was committed or made durable. Abort and retry the transaction; the retry will record deltas because `delta_recording_armed` is now monotonically set. |
 | `Error::CdcSlotExpired { slot, requested_ts, min_available_ts }` | Retention GC evicted sealed segments past the slot's `acked_commit_ts` because `max_retention_bytes` was exceeded. | Re-bootstrap the consumer using `Database::create_cdc_slot_with_snapshot`, drop the expired slot, and ensure consumers call `ack_cdc_slot` promptly or increase `cdc.max_retention_bytes`. |
 | `cdc.segments_gc_unlink_failures > 0` | GC removed obsolete segments from `manifest.current`, but `std::fs::remove_file` failed ([`cdc/log.rs`](../src/cdc/log.rs)). Disk space is leaking. | Check filesystem mount status and permissions on `<db_dir>/cdc/`. Once writable, reopen the database (or manually remove unreferenced `.clog` files reported by `pax-inspect verify` while the DB is closed). |
 | `Error::Unsupported` during bulk write or commit mentioning CDC frame / delta limits | A single transaction exceeded `cdc.max_txn_delta_rows` (default 8 Mi), `cdc.max_txn_delta_bytes` (default 1 GiB), or `cdc.max_txn_frame_bytes` (default 256 MiB, hard max `MAX_FRAME_PAYLOAD_LEN`). | Split the bulk write into smaller committed batches. Raising `max_txn_delta_*` helps only if consolidation cancels rows below `max_txn_frame_bytes`. |
@@ -567,7 +567,7 @@ Recommended operator workflow after a crash:
 | High `buffer_pool.misses` & `evictions` while `resident_pages == capacity_pages` | Hot working set exceeds `buffer_pool_pages * page_size`. | Increase `buffer_pool_pages` (or choose a smaller `page_size` on a new DB if point lookups dominate and rows are narrow). |
 | High `buffer_pool.cow_clones` relative to `inplace_mutations` | Heavy OLTP writes hitting the exact same leaf pages held by long-running Arrow scans. | Drain streaming Arrow scans (`PaxRangeCursor`, `SqlBatchStream`) promptly so shared `arrow_buffer::Buffer` refcounts drop back to 1. Consider smaller `exec.cursor_chunk_leaves` if scans hold too many leaf snapshots at once. |
 | `Error::PagePinned(page_id)` on `DROP TABLE` / `DROP INDEX` | A page being retired is still pinned by a concurrent reader or operation ([`buffer_pool.rs`](../src/storage/buffer_pool.rs)). | Drain active scans/transactions on that table or index and retry the drop. |
-| `Error::RecoveryRequired(table_id)` | An earlier structural modification (split/drop) left an in-memory tree or drop state requiring recovery ([`db.rs`](../src/db.rs), [`btree/mod.rs`](../src/btree/mod.rs), [`index/mod.rs`](../src/index/mod.rs)). | Stop writing, close all `Arc<Database>` handles, and reopen the database so WAL recovery restores consistent structure. |
+| `Error::RecoveryRequired(table_id)` | An earlier structural modification (split/drop) left an in-memory tree or drop state requiring recovery ([`db.rs`](../src/db/mod.rs), [`btree/mod.rs`](../src/btree/mod.rs), [`index/mod.rs`](../src/index/mod.rs)). | Stop writing, close all `Arc<Database>` handles, and reopen the database so WAL recovery restores consistent structure. |
 | `Error::PageVersionChainFull { page_id, row_id }` | All slots on a `PaxLeaf` belong to a single `row_id`'s MVCC version chain, so the leaf cannot split into two distinct `RowId` ranges ([`pax_leaf.rs`](../src/page/pax_leaf.rs)). | End any long-lived snapshot holding back `gc_horizon` and run `VACUUM <table>;` to reclaim superseded versions of that row. |
 | `Error::IndexKeyTooLarge { len, max }` | Encoded secondary index entry `(col_0 || ... || row_id)` exceeded `(page_size - 128) / 4` (2016 B on 8 KiB pages, 8160 B on 32 KiB pages; [`index/key.rs`](../src/index/key.rs)). | Shorten the indexed column value, avoid indexing very long `VarChar`/`VarBytes` columns, or recreate the database with a larger `page_size` (up to 64 KiB -> max key 16,352 B). |
 | `Error::WriteConflict { row_id, holder }` / `Error::TxnNeedsAbort(txn)` | First-Updater-Wins MVCC conflict on `row_id`, or a previous failed write marked the transaction abort-only. | Issue `ROLLBACK` / `txn.abort()`, start a fresh snapshot, and retry if application logic permits. |

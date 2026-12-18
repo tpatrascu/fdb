@@ -81,7 +81,7 @@ Embedders using the storage layer directly can scan PAX tables outside the SQL p
 
 ## Compile and Evaluate Vectorized Expressions (`VecExpr`)
 
-`VecExpr` ([vec_expr.rs](../src/exec/vec_expr.rs)) evaluates SQL scalar expressions column-at-a-time over Arrow `RecordBatch`es while preserving 1-for-1 parity with `fdb`'s row-oriented SQL evaluator ([expr.rs](../src/sql/expr.rs)).
+`VecExpr` ([vec_expr.rs](../src/exec/vec_expr/mod.rs)) evaluates SQL scalar expressions column-at-a-time over Arrow `RecordBatch`es while preserving 1-for-1 parity with `fdb`'s row-oriented SQL evaluator ([expr.rs](../src/sql/expr.rs)).
 
 ### Lowering and Static Property Analysis
 
@@ -353,7 +353,7 @@ Streaming operators implement `VectorizedOp` ([pipeline/mod.rs](../src/exec/pipe
 
 ## Join Execution (Hash, Grace, Nested-Loop, and Index Nested-Loop)
 
-All three join implementations live in [join.rs](../src/exec/pipeline/join.rs) and support `fdb`'s 7 `JoinKind` variants (except `IndexNestedLoopJoinOp`, which rejects `Mark { is_in: true }`). None of the join operators accept weighted Z-set batches (`weights.is_some()` returns `Error::Unsupported`).
+All three join implementations live in [join.rs](../src/exec/pipeline/join/mod.rs) and support `fdb`'s 7 `JoinKind` variants (except `IndexNestedLoopJoinOp`, which rejects `Mark { is_in: true }`). None of the join operators accept weighted Z-set batches (`weights.is_some()` returns `Error::Unsupported`).
 
 ### Join Kinds and Bounded-Chunk Candidate Evaluation (`JoinStreamEvaluator`)
 
@@ -464,7 +464,7 @@ Every breaker sink implements `PipelineSink` ([pipeline/mod.rs](../src/exec/pipe
 | `CteSpool` | `CteSpoolSink` | Preserved | Sequential `.run` file in `SpoolBuffer` (`SealedSpool::SpilledRuns`) |
 | *(final)* | `ResultSink` / `RowResultSink` | Preserved / dropped on row conversion | In-memory final collection (`execute_pipeline_plan` / `execute_pipeline_plan_to_rows`) |
 
-### `HashAggregateSink` ([agg.rs](../src/exec/pipeline/agg.rs))
+### `HashAggregateSink` ([agg.rs](../src/exec/pipeline/agg/mod.rs))
 
 - **Key index ([`GroupIndex`](../src/exec/group_index.rs))**: Maps group keys to dense group IDs `0..num_groups`, in first-seen order. `DISTINCT` aggregate arguments use the same index.
   - A single Int32, Int64 or UInt64 key keeps its native values. Lookups hash the value with a per-table seed and compare integers.
@@ -492,7 +492,7 @@ Every breaker sink implements `PipelineSink` ([pipeline/mod.rs](../src/exec/pipe
   - Unsorted aggregate spill streams retain a 16-byte location per block in memory. Their files use the same Format v1 index layout as other runs.
   - Oversized replay partitions use up to `MAX_AGG_SPILL_DEPTH` (4) radix splits, then isolate keys if needed to fit the budget. The replay table's charge funds each split: it moves into the split's workspace when the table is dropped, before the partition is read, so a competing query cannot take it in between.
 
-### `DistinctSink` in Z-Set Mode ([agg.rs](../src/exec/pipeline/agg.rs))
+### `DistinctSink` in Z-Set Mode ([agg.rs](../src/exec/pipeline/agg/mod.rs))
 
 `DistinctSink` unifies `SELECT DISTINCT` and set difference (`EXCEPT`) using `ExecBatch.weights`:
 
@@ -521,7 +521,7 @@ FinalPipeline:
   SpoolSource [spool=#2, ordered=false]
 ```
 
-### `SortSink` and `TopKSink` ([sort.rs](../src/exec/pipeline/sort.rs))
+### `SortSink` and `TopKSink` ([sort.rs](../src/exec/pipeline/sort/mod.rs))
 
 Both sinks sort using order-preserving byte keys (`encode_columnar_sort_key`, respecting each `SortKeySpec { expr, asc, nulls_first }`) and fall back to a stable, fallible merge sort (`try_sort_by` + `compare_sort_values` / `sql_compare`) if any sort key evaluates to `ColumnarValue::Dynamic`.
 
@@ -537,7 +537,7 @@ Both sinks sort using order-preserving byte keys (`encode_columnar_sort_key`, re
     - If the compacted heap still faces global spill pressure or needs more hard-limit headroom, `switch_to_spilled_mode` flushes it as a sorted `.run` file and switches the worker to external merge sort. `finalize()` calls `reduce_sorted_runs` and seals `SealedSpool::SortedMerge` with `(offset, Some(limit))`.
     - If a key yields `ColumnarValue::Dynamic` or changes concrete non-null `DataType` across batches, `switch_to_fallback` compacts prior heap survivors and falls back to full sort in `finalize()`.
 
-### `WindowSink` ([window.rs](../src/exec/pipeline/window.rs))
+### `WindowSink` ([window.rs](../src/exec/pipeline/window/mod.rs))
 
 `WindowSink` appends `[window_cols...]` to `[input_cols...]` for all 13 `WindowFuncKind`s: `RowNumber`, `Rank`, `DenseRank`, `Lag`, `Lead`, `FirstValue`, `LastValue`, `CountStar`, `Count`, `Sum`, `Avg`, `Min`, and `Max`.
 
@@ -576,13 +576,13 @@ Both sinks sort using order-preserving byte keys (`encode_columnar_sort_key`, re
 2. **`SpilledRuns`**: One or more sequential `.run` `Arc<RunFileReader>`s; `SpoolSource` maps a flat atomic block counter across runs and reads blocks lock-free via `pread` (`read_batch_retained`), capping parallelism by `available_bytes / (2 * max_block_read_bytes)`.
 3. **`SortedMerge`**: Sorted `.run` readers plus `(offset, limit)`; `SpoolSource` opens a lazy single-threaded `MergeCursor` (`MergeMode::RawSort`) in `init_local()` and applies `offset`/`limit` on the fly.
 
-> **Recursive CTEs are not supported:** `WITH RECURSIVE` is rejected at SQL bind time in [binder.rs](../src/sql/binder.rs) (`Error::SqlPlan("WITH RECURSIVE is not yet supported (scheduled for Phase 7)")`). `spool.rs` implements non-recursive shared CTE spooling only.
+> **Recursive CTEs are not supported:** `WITH RECURSIVE` is rejected at SQL bind time in [binder.rs](../src/sql/binder/mod.rs) (`Error::SqlPlan("WITH RECURSIVE is not yet supported (scheduled for Phase 7)")`). `spool.rs` implements non-recursive shared CTE spooling only.
 
 ---
 
 ## Scheduling, Parallelism, Cancellation, and Result Streaming
 
-### Threading Model and Worker Fan-Out ([scheduler.rs](../src/exec/pipeline/scheduler.rs))
+### Threading Model and Worker Fan-Out ([scheduler.rs](../src/exec/pipeline/scheduler/mod.rs))
 
 `fdb` uses no async runtime. `execute_pipeline(pipeline, ctx)` computes the worker count via `Pipeline::effective_workers(ctx)`:
 
@@ -629,7 +629,7 @@ Contributors implementing custom sources, operators, or sinks must satisfy this 
 
 ### Lazy Result Streaming (`PipelineBatchIter`, `StageStepperState`, `SqlBatchStream`)
 
-Materializing an entire result set is avoided by `SqlSession::execute_stream*` ([sql/mod.rs](../src/sql/mod.rs), [sql/executor.rs](../src/sql/executor.rs)), backed by `PipelineBatchIter` and `StageStepperState` ([scheduler.rs](../src/exec/pipeline/scheduler.rs)):
+Materializing an entire result set is avoided by `SqlSession::execute_stream*` ([sql/mod.rs](../src/sql/mod.rs), [sql/executor.rs](../src/sql/executor.rs)), backed by `PipelineBatchIter` and `StageStepperState` ([scheduler.rs](../src/exec/pipeline/scheduler/mod.rs)):
 
 1. **Eager upstream breakers, lazy final stage**: `open_pipeline_plan_stream` executes all required upstream breaker stages first (honoring a caller-supplied `CancelToken` during that phase), then returns a single-threaded `PipelineBatchIter` over `final_stage`.
 2. **Adaptive input sub-slicing for amplifying operators**: If any operator in the streaming stage reports `can_amplify() == true`, `StageStepperState` initializes `input_chunk_rows = INITIAL_AMPLIFYING_CHUNK_ROWS` (`16`). Incoming batches larger than `input_chunk_rows` are sliced and held in `pending_input`:
@@ -672,7 +672,7 @@ fn stream_orders(db: Arc<Database>, min_amount: i64) -> fdb::Result<()> {
 
 ## Manage Memory and Out-of-Core Spill
 
-All bounded-memory primitives live in [src/exec/spill/](../src/exec/spill/mod.rs) and are shared by every pipeline breaker (as well as future DBSP spine levels).
+All bounded-memory primitives live in [src/exec/spill/](../src/exec/spill/mod.rs) and are shared by every pipeline breaker and live DBSP spine.
 
 ### Lock-Free `MemoryManager` and RAII `MemoryReservation` ([memory.rs](../src/exec/spill/memory.rs))
 
@@ -709,7 +709,7 @@ flowchart LR
 **Batch sizing and buffer-attached reservations**:
 
 - `record_batch_memory_bytes` / `exec_batch_memory_bytes` sum `Array::get_array_memory_size()` across payload columns (and optional `weights`), applying a small floor (`max(num_rows * 8, 64)`) for non-empty 0-column batches.
-- `retain_batch_reservation` / `retain_shared_batch_reservation` ([run_file.rs](../src/exec/spill/run_file.rs)) wrap Arrow `Buffer`s via `Buffer::from_custom_allocation` holding an `Arc<MemoryReservation>`. This ensures blocks read back from spilled spools or `MergeCursor` stay charged against the memory budget for as long as downstream slices or projections retain their buffers.
+- `retain_batch_reservation` / `retain_shared_batch_reservation` ([run_file.rs](../src/exec/spill/run_file/mod.rs)) wrap Arrow `Buffer`s via `Buffer::from_custom_allocation` holding an `Arc<MemoryReservation>`. This ensures blocks read back from spilled spools or `MergeCursor` stay charged against the memory budget for as long as downstream slices or projections retain their buffers.
 
 ### Protected Drain Workspaces, Loans, and the Admission Trace ([workspace.rs](../src/exec/spill/workspace.rs))
 
@@ -766,9 +766,9 @@ Shared by Grace `HashJoin`, spilled `HashAggregate`, and spilled `Distinct`:
   - `write_batch_by_partitions` processes rows in chunks of up to 4,096 rows (halving chunk size or flushing the largest partition on memory pressure), skipping rows tagged `u16::MAX`, compacting gathered views, and lazily creating `.run` files only for non-empty partitions.
   - `finish(stats)` flushes all non-empty partitions and returns `Vec<Option<Arc<RunFileReader>>>` (`None` for empty partitions).
 
-### Columnar Run Files and K-Way Merging ([run_file.rs](../src/exec/spill/run_file.rs), [merge.rs](../src/exec/spill/merge.rs))
+### Columnar Run Files and K-Way Merging ([run_file.rs](../src/exec/spill/run_file/mod.rs), [merge.rs](../src/exec/spill/merge/mod.rs))
 
-For the exact `"FDBR"` Format v1 binary specification (64-byte header, schema/sort descriptor, `ColumnarBlock` data blocks, sparse block index, optional blocked Bloom filter, and 16-byte footer), see [STORAGE_FORMAT.md](STORAGE_FORMAT.md). At the behavioural level:
+For the exact `"FDBR"` Format v1 binary specification (64-byte header, checksummed schema, sort, Bloom policy and run statistics descriptor, `ColumnarBlock` data blocks, sparse block index, optional blocked Bloom filter, and 16-byte footer), see [STORAGE_FORMAT.md](STORAGE_FORMAT.md). At the behavioural level:
 
 - **`RunFileWriter`**:
   - Validates column types, nullability, weight presence, and monotonic non-decreasing key order on sorted runs.

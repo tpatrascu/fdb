@@ -14,7 +14,7 @@ For operational procedures (inspecting files with `pax-inspect`, backups, and re
 
 ## 0. Database Directory Layout
 
-A database is a directory. `Database::open` ([`db.rs`](../src/db.rs)) creates or opens `fdb.lock`,
+A database is a directory. `Database::open` ([`db.rs`](../src/db/mod.rs)) creates or opens `fdb.lock`,
 `data.pax`, `wal.log`, and (when CDC is enabled) `cdc/`; `tmp_spill/` is created lazily on the
 first query spill. Nothing else belongs in the directory:
 
@@ -76,11 +76,11 @@ Every checksum in `fdb` uses **CRC32C (Castagnoli)** implemented in pure Rust in
 | CDC `.clog` sealed footer | `cdc/seg_*.clog` | `[32..36]` (EOF − 4) | `[0..32]` (`index_offset \|\| min_commit_ts \|\| max_commit_ts \|\| frame_count \|\| magic`) | `footer_crc32c` (`[32..36]`) | `SegmentWriter::seal_and_sync` in [`cdc/segment.rs`](../src/cdc/segment.rs) |
 | `ColumnarBlock` | `.clog`, `wal.log`, `.run`, `.spine` | `[20..24]` | `[4..20] \|\| [24..24 + payload_len]` (`row_count \|\| col_count \|\| flags \|\| payload_len \|\| payload`) | `magic` (`[0..4]`) and `crc32c` (`[20..24]`) | `block_crc` in [`cdc/codec.rs`](../src/cdc/codec.rs) |
 | CDC manifest | `cdc/manifest.current` | `[8..12]` | `[12..EOF]` (entire manifest body) | `magic` (`[0..4]`), `format_version` (`[4..8]`), and `body_crc32c` (`[8..12]`) | `CdcManifest::encode` / `decode` in [`cdc/manifest.rs`](../src/cdc/manifest.rs) |
-| Run file header | `*.run` / `*.spine` | `[60..64]` | `[4..60]` (`version..reserved`, including `schema_crc32c` at `[52..56]`) | `magic` (`[0..4]`) and `header_crc32c` (`[60..64]`) | `RunFileWriter::finish` in [`run_file.rs`](../src/exec/spill/run_file.rs) |
-| Run file schema descriptor | `*.run` / `*.spine` | Header `[52..56]` (`schema_crc32c`) | `[64..64 + schema_len]` (schema, sort keys, and Bloom key policy) | Checked before use when `RUN_FLAG_HAS_DESCRIPTOR_CRC` (mandatory in v1) is set | `encode_schema_descriptor` / `RunFileWriter::finish` in [`run_file.rs`](../src/exec/spill/run_file.rs) |
-| Run file sparse block index | `*.run` / `*.spine` | Trailing 4 B | `entry_count \|\| entries...` up to trailing CRC | Trailing `index_crc32c` | `RunFileWriter::finish` in [`run_file.rs`](../src/exec/spill/run_file.rs) |
-| Run file Bloom filter | `*.run` / `*.spine` | Trailing 4 B | `num_blocks \|\| hash_seed \|\| data` | Trailing `bloom_crc32c` | `BlockedBloomFilter::write_to` in [`run_file.rs`](../src/exec/spill/run_file.rs) |
-| Run file footer | `*.run` / `*.spine` | `[12..16]` (EOF − 4) | `[0..12]` (`index_offset \|\| magic`) | `footer_crc32c` (`[12..16]`) | `RunFileWriter::finish` in [`run_file.rs`](../src/exec/spill/run_file.rs) |
+| Run file header | `*.run` / `*.spine` | `[60..64]` | `[4..60]` (`version..reserved`, including `schema_crc32c` at `[52..56]`) | `magic` (`[0..4]`) and `header_crc32c` (`[60..64]`) | `RunFileWriter::finish` in [`run_file.rs`](../src/exec/spill/run_file/mod.rs) |
+| Run file schema descriptor | `*.run` / `*.spine` | Header `[52..56]` (`schema_crc32c`) | `[64..64 + schema_len]` (schema, sort keys, and Bloom key policy) | Checked before use when `RUN_FLAG_HAS_DESCRIPTOR_CRC` (mandatory in v1) is set | `encode_schema_descriptor` / `RunFileWriter::finish` in [`run_file.rs`](../src/exec/spill/run_file/mod.rs) |
+| Run file sparse block index | `*.run` / `*.spine` | Trailing 4 B | `entry_count \|\| entries...` up to trailing CRC | Trailing `index_crc32c` | `RunFileWriter::finish` in [`run_file.rs`](../src/exec/spill/run_file/mod.rs) |
+| Run file Bloom filter | `*.run` / `*.spine` | Trailing 4 B | `num_blocks \|\| hash_seed \|\| data` | Trailing `bloom_crc32c` | `BlockedBloomFilter::write_to` in [`run_file.rs`](../src/exec/spill/run_file/mod.rs) |
+| Run file footer | `*.run` / `*.spine` | `[12..16]` (EOF − 4) | `[0..12]` (`index_offset \|\| magic`) | `footer_crc32c` (`[12..16]`) | `RunFileWriter::finish` in [`run_file.rs`](../src/exec/spill/run_file/mod.rs) |
 
 ---
 
@@ -185,7 +185,7 @@ and `IndexDef::encode` in [`types.rs`](../src/types.rs):
      - `IndexDef`: `index_id: u32`, `table_id: u32`, `name` (`u32` len + UTF-8), `col_count: u16`, `[col_idx: u16; col_count]`, `unique: u8`, `is_primary: u8`.
   3. `view_count: u32`, followed by `ViewCatalogEntry` records (`view_id: u32`, `name_len: u32` + `name` UTF-8 bytes, `sql_definition_len: u32` + `sql_definition` UTF-8 bytes, `refresh_mode: u8` [`0 = Sync`, `1 = Async`], `source_table_count: u32` followed by that many `table_id: u32`, `created_at_commit_ts: u64`)
      - `created_at_commit_ts` is the `commit_ts` at which the view was **created**; it is not a refresh or checkpoint watermark.
-     - This record is **reserved format headroom**: materialized views are currently maintained in memory only, nothing writes a `ViewCatalogEntry`, and `refresh_mode = Async` has no behaviour attached. A Format v1 catalog therefore encodes `view_count = 0` in practice, and a reader must still handle a non-zero count.
+     - The catalog preserves any reserved view records across rewrites. Live registrations belong to `ViewRegistry` and do not populate this section. Sync views publish at commit, and Async workers consume the CDC log. Both can spill state to ephemeral `.spine` files. Reopening recovers base tables and CDC history only. Durable view registration and recovery are deferred to Phase 6.
      - `table_count`, `index_count`, `view_count`, and `source_table_count` are all bounded against the bytes remaining before anything is reserved for them, so a corrupt count reports `Error::CorruptPage` (top-level counts) or `Error::InvalidSchema` (`source_table_count`) instead of attempting a huge allocation.
 
 ---
@@ -640,9 +640,9 @@ Each **`CdcSlot`** is variable-length:
 
 ## 8.5 Columnar Run Files (`.run` / `.spine`, `"FDBR"` Format v1)
 
-Implemented in [`exec/spill/run_file.rs`](../src/exec/spill/run_file.rs),
+Implemented in [`exec/spill/run_file.rs`](../src/exec/spill/run_file/mod.rs),
 [`exec/spill/manager.rs`](../src/exec/spill/manager.rs), and
-[`exec/spill/spine.rs`](../src/exec/spill/spine.rs). Both ephemeral OLAP query spills (`.run`) and
+[`exec/spill/spine.rs`](../src/exec/spill/spine/mod.rs). Both ephemeral OLAP query spills (`.run`) and
 out-of-core DBSP `ColumnarSpine` LSM runs (`.spine`) use `"FDBR"` Format v1 with mandatory
 descriptor checksums and persisted Bloom key policies.
 

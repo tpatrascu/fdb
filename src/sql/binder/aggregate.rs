@@ -249,6 +249,14 @@ fn remap_post_agg_hir_expr(
     group_by: &[HirExpr],
     target_depth: usize,
 ) -> Result<()> {
+    crate::stack::guarded(|| remap_post_agg_hir_node(expr, group_by, target_depth))
+}
+
+fn remap_post_agg_hir_node(
+    expr: &mut HirExpr,
+    group_by: &[HirExpr],
+    target_depth: usize,
+) -> Result<()> {
     if expr.references_outer_depth(target_depth)
         && let Some(gpos) = group_by
             .iter()
@@ -398,6 +406,32 @@ pub(super) fn bind_post_agg_expr(
 
 #[allow(clippy::too_many_arguments)]
 fn bind_post_agg_expr_inner(
+    ctx: &mut BinderCtx<'_>,
+    expr: &AstExpr,
+    scope: &Scope<'_>,
+    outer_scopes: &[&Scope<'_>],
+    group_by: &[HirExpr],
+    aggregates: &mut Vec<HirAggregate>,
+    allow_windows: bool,
+) -> Result<HirExpr> {
+    ctx.enter_expr()?;
+    let bound = crate::stack::guarded(|| {
+        bind_post_agg_expr_node(
+            ctx,
+            expr,
+            scope,
+            outer_scopes,
+            group_by,
+            aggregates,
+            allow_windows,
+        )
+    });
+    ctx.leave_expr();
+    bound
+}
+
+#[allow(clippy::too_many_arguments)]
+fn bind_post_agg_expr_node(
     ctx: &mut BinderCtx<'_>,
     expr: &AstExpr,
     scope: &Scope<'_>,

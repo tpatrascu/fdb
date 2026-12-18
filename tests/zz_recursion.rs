@@ -120,13 +120,13 @@ fn stage_recursion_one_shot() {
 // ---------------------------------------------------------------------------------------------
 // `F-030`: relational-nesting shapes and the two budgets that bound them.
 //
-// `src/sql/binder.rs` budgets two dimensions independently along each path of the relational
+// `src/sql/binder/budget.rs` budgets two dimensions independently along each path of the relational
 // tree, because a set-op branch costs far less stack than a nesting level. Keep these mirrored
 // with those constants.
 // ---------------------------------------------------------------------------------------------
 
-const MAX_RELATION_NESTING_DEPTH: usize = 16;
-const MAX_SET_OP_BRANCHES: usize = 32;
+const MAX_RELATION_NESTING_DEPTH: usize = 64;
+const MAX_SET_OP_BRANCHES: usize = 65;
 
 /// `SELECT ... UNION ALL SELECT ... UNION ALL ...` with `n` branches (depth `n - 1`).
 ///
@@ -148,7 +148,7 @@ fn derived_nesting(n: usize) -> String {
     q
 }
 
-/// `n` levels of nested `IN (SELECT ...)`. sqlparser rejects this shape itself at ~40 levels.
+/// `n` levels of nested `IN (SELECT ...)`. Includes an expression subquery at each level.
 fn in_subquery_chain(n: usize) -> String {
     let mut q = String::from("SELECT k FROM t1 WHERE k = 1");
     for _ in 0..n {
@@ -252,11 +252,11 @@ fn relational_nesting_past_its_budget_is_rejected_instead_of_overflowing_the_sta
         "unexpected error: {err}"
     );
 
-    // Well past sqlparser's own ~24-level subquery cap, either guard may fire first; what is
+    // Well past sqlparser's own subquery cap, either guard may fire first; what is
     // pinned is that it stays a clean error rather than a process abort.
     let err = run_on_stack(
         "very_deep_nesting",
-        derived_nesting(60),
+        derived_nesting(160),
         MIN_SUPPORTED_STACK,
     )
     .expect_err("very deep nesting must be an error, not an abort");
@@ -292,7 +292,7 @@ fn combined_frontier_at_both_budgets_never_overflows() {
             let mut session = SqlSession::new(db);
             let mut cases: Vec<(usize, usize)> = Vec::new();
             // Max set-op width at every allowed nesting depth.
-            for levels in 1..=MAX_RELATION_NESTING_DEPTH {
+            for levels in [1, 16, 19, 20, 21, 32, 63, MAX_RELATION_NESTING_DEPTH] {
                 cases.push((levels, MAX_SET_OP_BRANCHES));
             }
             // Max nesting depth across a range of widths, including the far corner.
@@ -319,7 +319,7 @@ fn set_op_branches_accumulate_across_nesting_on_the_same_path() {
     // The counters are cumulative per path, so a chain whose *deepest* branch nests another
     // chain is rejected: those frames really do stack. The same nesting in the chain's last
     // branch is shallow (a left-nested chain's last branch sits at the top) and must still run.
-    let inner = nested_wrapping_union(12, 20);
+    let inner = nested_wrapping_union(12, 49);
     let tail = " UNION ALL SELECT k FROM t1 WHERE k = 1".repeat(19);
 
     let err = run_on_stack(
@@ -340,4 +340,236 @@ fn set_op_branches_accumulate_across_nesting_on_the_same_path() {
         MIN_SUPPORTED_STACK,
     )
     .expect("the same nesting in the shallow last branch must still execute");
+}
+
+#[test]
+fn nested_subqueries_and_unions_execute_on_two_mib() {
+    for (name, sql, rows) in [
+        ("in64", in_subquery_chain(64), 1),
+        ("derived64", nested_wrapping_union(64, 2), 1),
+        ("union64", union_all_chain(65), 2),
+    ] {
+        let result = run_on_stack(name, sql, MIN_SUPPORTED_STACK).unwrap();
+        assert_eq!(query_row_count(result), rows, "{name}");
+    }
+}
+
+/// `n` nested copies of `template`, whose `{q}` is the next inner query and `{i}` the level.
+fn nest(n: usize, template: &str) -> String {
+    let mut q = String::from("SELECT k FROM t1 WHERE k = 1");
+    for i in 0..n {
+        q = template.replace("{i}", &i.to_string()).replace("{q}", &q);
+    }
+    q
+}
+
+#[test]
+fn every_subquery_position_nests_to_the_budget_on_two_mib() {
+    // `JOIN ON` and `ORDER BY` subqueries lower recursively, and a subquery in `LEFT JOIN ON`
+    // is also rewritten at every level above it. Expressions around the subquery multiply the
+    // frames per level.
+    let cases = [
+        (
+            "order_by",
+            64,
+            "SELECT k FROM t1 WHERE k = 1 ORDER BY ({q}), k LIMIT 1",
+        ),
+        (
+            "join_on",
+            64,
+            "SELECT a{i}.k FROM t1 a{i} JOIN t1 b{i} ON a{i}.k = b{i}.k AND a{i}.k IN ({q})",
+        ),
+        (
+            "join_on_exists",
+            64,
+            "SELECT a{i}.k FROM t1 a{i} JOIN t1 b{i} ON a{i}.k = b{i}.k AND a{i}.k = 1 AND EXISTS ({q})",
+        ),
+        (
+            "left_join_on",
+            32,
+            "SELECT a{i}.k FROM t1 a{i} LEFT JOIN t1 b{i} ON a{i}.k = b{i}.k \
+             AND abs(abs(1 + (1 + (CASE WHEN b{i}.k IN ({q}) THEN 1 ELSE 0 END)))) > 0 \
+             WHERE a{i}.k = 1",
+        ),
+        ("select_list", 64, "SELECT ({q}) + 0 + 0 + 0 + 0 + 0 AS k"),
+        (
+            "having",
+            64,
+            "SELECT max(k) AS k FROM t1 GROUP BY g HAVING max(k) > ({q})",
+        ),
+        (
+            "correlated",
+            64,
+            "SELECT c{i}.k FROM t1 c{i} WHERE c{i}.k = 1 \
+             AND EXISTS (SELECT 1 FROM ({q}) d{i} WHERE d{i}.k <= c{i}.k)",
+        ),
+        ("cte", 64, "WITH c{i} AS ({q}) SELECT k FROM c{i}"),
+    ];
+    let db = setup("positions");
+    std::thread::Builder::new()
+        .stack_size(MIN_SUPPORTED_STACK)
+        .spawn(move || {
+            let mut session = SqlSession::new(db);
+            for (name, levels, template) in cases {
+                let sql = nest(levels, template);
+                // The only group has `max(k) = 2`, so the second HAVING level is already empty.
+                let rows = query_row_count(
+                    session
+                        .execute(&sql)
+                        .unwrap_or_else(|e| panic!("{name}: {e}")),
+                );
+                assert_eq!(rows, usize::from(name != "having"), "{name}");
+                session
+                    .execute(&format!("EXPLAIN {sql}"))
+                    .unwrap_or_else(|e| panic!("EXPLAIN {name}: {e}"));
+            }
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+#[test]
+fn expression_depth_is_bounded_with_and_without_parentheses_on_two_mib() {
+    let nested = |open: &str, n: usize, close: &str| {
+        format!(
+            "SELECT {}k{} FROM t1 WHERE k = 1",
+            open.repeat(n),
+            close.repeat(n)
+        )
+    };
+    let chain = |n: usize, sep: &str| format!("SELECT {} FROM t1", vec!["1"; n].join(sep));
+    let intersect = |n: usize| vec!["SELECT k FROM t1"; n].join(" INTERSECT ");
+    let joins = |n: usize| {
+        format!(
+            "SELECT 1 FROM t1 {}{}",
+            "JOIN t1 ".repeat(n),
+            "ON true ".repeat(n)
+        )
+    };
+    let db = setup("expressions");
+    std::thread::Builder::new()
+        .stack_size(MIN_SUPPORTED_STACK)
+        .spawn(move || {
+            let mut session = SqlSession::new(db);
+            for (sql, rows) in [
+                (nested("- ", 120, ""), 1),
+                (nested("abs(", 120, ")"), 1),
+                (nested("CASE WHEN k = 1 THEN ", 120, " ELSE 2 END"), 1),
+                (
+                    format!("SELECT k FROM t1 WHERE {}k = 1", "NOT ".repeat(120)),
+                    1,
+                ),
+                // Two semi joins per level of the same pipeline.
+                (intersect(MAX_SET_OP_BRANCHES), 2),
+            ] {
+                let result = session.execute(&sql);
+                assert_eq!(query_row_count(result.unwrap()), rows, "{:.60}", sql);
+            }
+            for (sql, expected) in [
+                (nested("- ", 300, ""), "expression nesting too deep"),
+                (chain(8_000, " + "), "expression nesting too deep"),
+                // Long enough that dropping the syntax tree alone overflowed.
+                (chain(50_000, " + "), "statement syntax too deep"),
+                (intersect(50_000), "set operation chain too long"),
+                // The parser does not count these against its own limit.
+                (joins(2_000), "query nesting too deep"),
+                // Each expression is within its own budget, the path is not.
+                (
+                    nest(16, &format!("SELECT ({{q}}){} AS k", " + 1".repeat(100))),
+                    "expression nesting too deep",
+                ),
+            ] {
+                let err = session.execute(&sql).expect_err(expected).to_string();
+                assert!(err.contains(expected), "{sql:.60}: {err}");
+            }
+            // Width is not depth. A bulk insert has far more tokens than the syntax limit.
+            let rows: Vec<_> = (10..20_010).map(|k| format!("({k}, 1, -1, 'x')")).collect();
+            session
+                .execute(&format!("INSERT INTO t1 VALUES {}", rows.join(",")))
+                .unwrap();
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+#[test]
+fn lowered_subqueries_resolve_every_enclosing_scope() {
+    // Subqueries in WHERE, GROUP BY, HAVING and SELECT are lowered ahead of the expression
+    // that uses them. Each case reads columns from more than one enclosing query, where a
+    // wrong scope would pick another column of the same type and return different rows.
+    let db = setup("scopes");
+    let mut session = SqlSession::new(db);
+    session
+        .execute("CREATE TABLE a(k INT PRIMARY KEY, x INT, y INT)")
+        .unwrap();
+    session
+        .execute("CREATE TABLE b(k INT PRIMARY KEY, x INT, y INT)")
+        .unwrap();
+    session
+        .execute("INSERT INTO a VALUES (1,10,100),(2,20,200),(3,20,300)")
+        .unwrap();
+    session
+        .execute("INSERT INTO b VALUES (1,10,7),(2,10,8),(3,20,9),(4,30,1)")
+        .unwrap();
+    for (sql, expected) in [
+        // Two levels up, below another correlated level.
+        (
+            "SELECT a.k FROM a WHERE EXISTS (SELECT 1 FROM b WHERE b.x = a.x AND EXISTS \
+             (SELECT 1 FROM b c WHERE c.k > b.k AND c.x = a.x)) ORDER BY 1",
+            "1",
+        ),
+        // Through a derived table that itself holds the correlated subquery.
+        (
+            "SELECT a.k FROM a WHERE a.k IN (SELECT d.k FROM (SELECT b.k FROM b WHERE b.k < 4) d \
+             WHERE EXISTS (SELECT 1 FROM b e WHERE e.k = d.k AND e.x = a.x)) ORDER BY 1",
+            "1 3",
+        ),
+        // Before aggregation, after aggregation and in HAVING of the same SELECT.
+        (
+            "SELECT a.x, sum(a.y), (SELECT count(*) FROM b WHERE b.x = a.x) FROM a \
+             WHERE EXISTS (SELECT 1 FROM b WHERE b.x = a.x) GROUP BY a.x \
+             HAVING sum(a.y) > (SELECT min(b.y) FROM b WHERE b.x = a.x) ORDER BY 1",
+            "10,100,2 20,500,1",
+        ),
+        // A mark column from the first subquery must not shift the scope of the second.
+        (
+            "SELECT a.k, CASE WHEN a.x IN (SELECT b.x FROM b WHERE b.k = a.k) THEN 1 ELSE 0 END, \
+             (SELECT max(b.y) FROM b WHERE b.x = a.x) FROM a ORDER BY 1",
+            "1,1,8 2,0,9 3,1,9",
+        ),
+        // JOIN ON, with the left side one scope out after the rewrite.
+        (
+            "SELECT a.k, b.k FROM a LEFT JOIN b ON a.x = b.x AND EXISTS \
+             (SELECT 1 FROM b c WHERE c.x = a.x AND c.k > b.k) ORDER BY 1, 2",
+            "1,1 2,NULL 3,NULL",
+        ),
+        (
+            "SELECT a.k FROM a ORDER BY (SELECT max(b.y) FROM b WHERE b.x = a.x) DESC, a.k DESC",
+            "3 2 1",
+        ),
+    ] {
+        let unoptimized = session.prepare_unoptimized(sql).unwrap();
+        for result in [
+            session.execute(sql),
+            session.execute_prepared(&unoptimized, &[]),
+        ] {
+            let fdb::SqlResult::Query { rows, .. } =
+                result.unwrap_or_else(|e| panic!("{sql}: {e}"))
+            else {
+                panic!("{sql}: expected rows")
+            };
+            let rows: Vec<String> = rows
+                .iter()
+                .map(|r| {
+                    r.iter()
+                        .map(fdb::sql::types::format_value)
+                        .collect::<Vec<_>>()
+                        .join(",")
+                })
+                .collect();
+            assert_eq!(rows.join(" "), expected, "{sql}");
+        }
+    }
 }

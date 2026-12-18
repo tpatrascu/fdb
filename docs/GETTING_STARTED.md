@@ -333,7 +333,7 @@ out by `HAVING SUM(o.qty * i.price) >= 50`.
 
 In the `EXPLAIN` output, notice how column pruning keeps projections narrow (`items` reads only
 columns `[0, 2]` — `id` and `price`, skipping `category` — and `orders` reads only `[1, 2, 3]`,
-skipping `order_id`), and how the scheduler ([scheduler.rs](../src/exec/pipeline/scheduler.rs))
+skipping `order_id`), and how the scheduler ([scheduler.rs](../src/exec/pipeline/scheduler/mod.rs))
 splits the query at pipeline breakers (`HashJoinBuildSink`, `HashAggregate`, `Sort`):
 
 ```mermaid
@@ -408,7 +408,7 @@ Captured output:
 
 Compare this plan with the earlier unbounded `ORDER BY id`: instead of sorting the entire table
 with `Sort`, target lowering ([planner.rs](../src/sql/planner.rs)) emits `TopK` (`TopKSink` in
-[sort.rs](../src/exec/pipeline/sort.rs)), which maintains only the top `limit + offset` rows rather
+[sort.rs](../src/exec/pipeline/sort/mod.rs)), which maintains only the top `limit + offset` rows rather
 than buffering every row in the input.
 
 ---
@@ -416,7 +416,7 @@ than buffering every row in the input.
 ## Run an explicit multi-statement transaction (commit and rollback)
 
 Explicit transactions (`BEGIN` ... `COMMIT` / `ROLLBACK`) group multiple reads and writes across
-any number of tables into one atomic Snapshot Isolation unit ([db.rs](../src/db.rs),
+any number of tables into one atomic Snapshot Isolation unit ([db.rs](../src/db/mod.rs),
 [executor.rs](../src/sql/executor.rs)):
 
 - Either **all** statements in the block become visible together at a single `commit_ts` on
@@ -527,13 +527,13 @@ Keep two rules in mind when using explicit transactions in `fdb`:
 
 `CREATE MATERIALIZED VIEW [IF NOT EXISTS] <name> [REFRESH SYNC | ASYNC] AS <select>` compiles any
 incrementalizable SQL query through the optimizer into a live spine-backed DBSP `MaterializedView`
-([view.rs](../src/dbsp/view.rs), [circuit.rs](../src/dbsp/circuit.rs), and [views.rs](../src/sql/views.rs)).
+([view.rs](../src/dbsp/view.rs), [circuit.rs](../src/dbsp/circuit/mod.rs), and [views.rs](../src/sql/views.rs)).
 When the view is created, `fdb` seeds it from the current table state; after that, every committed
 `INSERT`, `UPDATE`, and `DELETE` pushes consolidated Z-set deltas into the view in commit-timestamp
 order (`REFRESH SYNC`, default) or through a background worker tailing CDC (`REFRESH ASYNC`).
 
 > **Important:** Materialized views in `fdb` are currently **in-memory** (`ViewRegistry` in
-> [db.rs](../src/db.rs)) and do not persist across process restarts. Run the view creation,
+> [db.rs](../src/db/mod.rs)) and do not persist across process restarts. Run the view creation,
 > mutations, and reads inside one `fdb-sql` session (or one embedded `Database` handle), and
 > recreate views after reopening.
 
@@ -672,7 +672,7 @@ Inside `$db_dir`, `fdb` maintains a small, self-contained set of files:
 | `wal.log` | Write-ahead log frames protected by CRC32C checksums ([wal/manager.rs](../src/wal/manager.rs)) |
 | `cdc/manifest.current` | Present once CDC recording is active: atomic manifest listing sealed/active `.clog` segments and durable CDC slots ([cdc/manifest.rs](../src/cdc/manifest.rs)) |
 | `cdc/seg_*.clog` | Present once CDC frames are written: commit-ordered logical Z-set delta segments ([cdc/segment.rs](../src/cdc/segment.rs)) |
-| `fdb.lock` | Exclusive advisory lock file preventing concurrent writable opens (may remain on disk after close; [db.rs](../src/db.rs)) |
+| `fdb.lock` | Exclusive advisory lock file preventing concurrent writable opens (may remain on disk after close; [db.rs](../src/db/mod.rs)) |
 | `tmp_spill/` | Created on demand for bounded-memory spill runs when a query exceeds its spill threshold ([exec/spill/mod.rs](../src/exec/spill/mod.rs)) |
 
 ### Database summary
@@ -805,7 +805,7 @@ Verification PASSED.
 ```
 
 Because no transactions were active during `CHECKPOINT`, `Database::checkpoint`
-([db.rs](../src/db.rs)) replaced the older WAL frames with a fresh `Checkpoint` record
+([db.rs](../src/db/mod.rs)) replaced the older WAL frames with a fresh `Checkpoint` record
 plus a `PageImage` of `Page 0` (`MetaPage`).
 
 ---
@@ -841,7 +841,7 @@ dot-commands:
 
 ### Embed `fdb` directly in your application
 
-Open a directory once into an `Arc<Database>` ([db.rs](../src/db.rs)) and share it across
+Open a directory once into an `Arc<Database>` ([db.rs](../src/db/mod.rs)) and share it across
 `SqlSession` instances ([mod.rs](../src/sql/mod.rs)) or direct transactional Rust calls
 (`begin_txn` / `begin_owned_txn`):
 
@@ -872,7 +872,7 @@ See [RUST_API.md](RUST_API.md) for direct `Transaction` / `OwnedTransaction` CRU
 
 Logical CDC is disabled by default (`CdcConfig::enabled = false` in [cdc/mod.rs](../src/cdc/mod.rs)),
 which is why `pax-inspect verify` above reported no CDC log. Use
-`Database::create_cdc_slot_with_snapshot` ([db.rs](../src/db.rs)) to align an initial MVCC
+`Database::create_cdc_slot_with_snapshot` ([db.rs](../src/db/mod.rs)) to align an initial MVCC
 snapshot with a durable slot (`snap.read_ts() == slot.acked_commit_ts`), then tail every
 subsequent commit without gaps or duplicates using `CdcReader` ([reader.rs](../src/cdc/reader.rs)):
 

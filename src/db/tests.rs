@@ -1,4 +1,5 @@
 use super::*;
+mod adversarial;
 
 #[test]
 fn historical_cursor_retains_overflow_versions_between_chunks() {
@@ -2254,7 +2255,10 @@ fn view_cdc_enrollment_during_publication_has_no_duplicate_or_gap() {
         let enroll_db = Arc::clone(&db);
         let enroller =
             std::thread::spawn(move || enroll_db.open_view_cdc_reader_with_snapshot("v"));
-        std::thread::sleep(Duration::from_millis(50));
+        // The async worker may still hold the coalescing guard at the swap.
+        // Observe the announcement before enrollment waits on that guard.
+        view.wait_for_pending_enrollment();
+        assert!(!enroller.is_finished());
         release_tx.send(()).unwrap();
         let commit_ts = writer.join().unwrap();
         let (mut reader, snap) = enroller.join().unwrap().unwrap();
@@ -2394,7 +2398,7 @@ fn view_cdc_enrollment_waits_for_coalesced_async_step() {
     assert_eq!(step_rx.recv_timeout(Duration::from_secs(10)).unwrap(), 2);
     std::thread::scope(|scope| {
         let enroller = scope.spawn(|| db.open_view_cdc_reader_with_snapshot("v").unwrap());
-        std::thread::sleep(Duration::from_millis(50));
+        view.wait_for_pending_enrollment();
         assert!(
             !enroller.is_finished(),
             "enrollment waits for the coalesced step"

@@ -224,6 +224,7 @@ dependencies = [
  "arrow-schema",
  "arrow-select",
  "sqlparser",
+ "stacker",
 ]
 
 [[package]]

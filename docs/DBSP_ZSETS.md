@@ -68,9 +68,9 @@ Every operator in [`operator.rs`](../src/dbsp/operator.rs) and live view wrapper
 | `Min { col }` | `multiset: BTreeMap<OrdValue, i128>` | $O(\|U_g\|)$ | $O(\log \|U_g\|)$ (ignores `NULL`; removes entry at `0`) | `AggValue::Min(Option<OrdValue>)` — first entry with `weight > 0` ($O(1)$ amortized when all weights $> 0$, $O(\|U_g\|)$ worst case if negative weights exist); `None` (`NULL`) if none. |
 | `Max { col }` | `multiset: BTreeMap<OrdValue, i128>` | $O(\|U_g\|)$ | $O(\log \|U_g\|)$ (ignores `NULL`; removes entry at `0`) | `AggValue::Max(Option<OrdValue>)` — last entry with `weight > 0` (`iter().rev().find(...)`); `None` (`NULL`) if none. |
 
-### Live spine-backed operators and `MaterializedView` ([`src/dbsp/ops/`](../src/dbsp/ops/), [`circuit.rs`](../src/dbsp/circuit.rs), [`view.rs`](../src/dbsp/view.rs))
+### Live spine-backed operators and `MaterializedView` ([`src/dbsp/ops/`](../src/dbsp/ops/), [`circuit.rs`](../src/dbsp/circuit/mod.rs), [`view.rs`](../src/dbsp/view.rs))
 
-Live materialized views compile any incrementalizable optimizer `PlanGraph` into a topological `DbspCircuit` whose stateful operators store integrated state in out-of-core size-tiered `ColumnarSpine`s ([`spine.rs`](../src/exec/spill/spine.rs)) bounded by `ExecutionConfig::spine_mem_budget_bytes` (default 32 MiB) and the shared `MemoryManager`:
+Live materialized views compile any incrementalizable optimizer `PlanGraph` into a topological `DbspCircuit` whose stateful operators store integrated state in out-of-core size-tiered `ColumnarSpine`s ([`spine.rs`](../src/exec/spill/spine/mod.rs)) bounded by `ExecutionConfig::spine_mem_budget_bytes` (default 32 MiB) and the shared `MemoryManager`:
 
 | Component | Spine key layout | Role & out-of-core behavior |
 | --- | --- | --- |
@@ -89,20 +89,20 @@ Join keys use the [shared comparison rules](../src/exec/join_core.rs). Ordinary 
 
 ## Check spine and durable run status
 
-Live materialized views are backed by **out-of-core `ColumnarSpine`s** ([`src/exec/spill/spine.rs`](../src/exec/spill/spine.rs)) writing checksummed `"FDBR"` Format v1 `.spine` runs (with mandatory `RUN_FLAG_HAS_DESCRIPTOR_CRC`, `schema_crc32c`, persisted Bloom policies, and bounded FD caching) under `<db_dir>/tmp_spill/`.
+Live materialized views are backed by **out-of-core `ColumnarSpine`s** ([`src/exec/spill/spine/mod.rs`](../src/exec/spill/spine/mod.rs)) writing checksummed `"FDBR"` Format v1 `.spine` runs (with mandatory `RUN_FLAG_HAS_DESCRIPTOR_CRC`, `schema_crc32c`, persisted Bloom policies, and bounded FD caching) under `<db_dir>/tmp_spill/`.
 
 | Component | Location | Current status in `fdb` |
 | --- | --- | --- |
-| `ColumnarSpine`, `SpineSnapshot`, `ExecutionConfig::spine_mem_budget_bytes` & `DatabaseStats::spine_compactions` | [`spine.rs`](../src/exec/spill/spine.rs), [`db.rs`](../src/db.rs) | Active for all materialized views: L0–Lk size-tiered compaction, prefix-bounded `MergeMode::SpineConsolidate`, Bloom prefix pruning, and orphan `.spine` sweeping on open. |
-| `ColumnarBlock` (`FLAG_HAS_WEIGHTS`, `FLAG_HAS_KEYS`) & `"FDBR"` Format v1 `RunFileWriter` / `RunFileReader` | [`codec.rs`](../src/cdc/codec.rs), [`run_file.rs`](../src/exec/spill/run_file.rs) | Active for both `.run` spills and `.spine` runs with mandatory `RUN_FLAG_HAS_DESCRIPTOR_CRC` and persisted `BloomKeyExtractor` policies. |
+| `ColumnarSpine`, `SpineSnapshot`, `ExecutionConfig::spine_mem_budget_bytes` & `DatabaseStats::spine_compactions` | [`spine.rs`](../src/exec/spill/spine/mod.rs), [`db.rs`](../src/db/mod.rs) | Active for all materialized views: L0–Lk size-tiered compaction, prefix-bounded `MergeMode::SpineConsolidate`, Bloom prefix pruning, and orphan `.spine` sweeping on open. |
+| `ColumnarBlock` (`FLAG_HAS_WEIGHTS`, `FLAG_HAS_KEYS`) & `"FDBR"` Format v1 `RunFileWriter` / `RunFileReader` | [`codec.rs`](../src/cdc/codec.rs), [`run_file.rs`](../src/exec/spill/run_file/mod.rs) | Active for both `.run` spills and `.spine` runs with mandatory `RUN_FLAG_HAS_DESCRIPTOR_CRC` and persisted `BloomKeyExtractor` policies. |
 | `ViewRefreshMode::{Sync, Async}` & `CdcLog::update_view_watermark` | [`view.rs`](../src/dbsp/view.rs), [`log.rs`](../src/cdc/log.rs) | Active: `REFRESH ASYNC` spawns a background worker tailing `CdcReader` and pinning `CdcLog` view watermarks even when `CdcConfig::enabled == false`. |
-| Durable `CatalogData::views` & `views/v_<id>/manifest.current` checkpoints | [`meta.rs`](../src/page/meta.rs), [`spine.rs`](../src/exec/spill/spine.rs) | Phase 6 hooks (`SpineBacking::Directory`, `flush_all_spines_to_disk`, `view_id`, `sql_definition`, `refresh_mode`) are in place; durable persistence & reload across `Database::open` remain Phase 6. |
+| Durable `CatalogData::views` & `views/v_<id>/manifest.current` checkpoints | [`meta.rs`](../src/page/meta.rs), [`spine.rs`](../src/exec/spill/spine/mod.rs) | Phase 6 hooks (`SpineBacking::Directory`, `flush_all_spines_to_disk`, `view_id`, `sql_definition`, `refresh_mode`) are in place; durable persistence & reload across `Database::open` remain Phase 6. |
 
 ---
 
 ## Trace the materialized view lifecycle
 
-The diagram below traces a view from registration through commit-time maintenance, querying, drop, and database reopen ([`db.rs`](../src/db.rs), [`view.rs`](../src/dbsp/view.rs)).
+The diagram below traces a view from registration through commit-time maintenance, querying, drop, and database reopen ([`db.rs`](../src/db/mod.rs), [`view.rs`](../src/dbsp/view.rs)).
 
 ```mermaid
 flowchart TB
@@ -131,7 +131,7 @@ flowchart TB
     LIVE --> REOPEN
 ```
 
-Key behavioral details verified in [`db.rs`](../src/db.rs) and [`view.rs`](../src/dbsp/view.rs):
+Key behavioral details verified in [`db.rs`](../src/db/mod.rs) and [`view.rs`](../src/dbsp/view.rs):
 
 - **Read-your-writes consistency (`Sync`):** Synchronous views swap their pre-prepared spine updates inside `CommitSlotGuard::finish_ok` under `commit_publish_state` in strict `commit_ts` order immediately after MVCC commit publication and CDC append. Retired `.spine` runs and evicted CDC handles are dropped strictly *after* releasing `commit_publish_state`.
 - **Commits come before async refresh under memory pressure:** If preparing a synchronous view is refused memory while an async view exists, the commit pauses the async workers, waits up to one second for their current steps to end and prepares that view once more. Paused workers give back unapplied frames and replay them from the CDC log. Nothing is published before the retry. A second refusal still fails the commit.
@@ -149,7 +149,7 @@ A flush queues with exact writers before waiting for existing reservations. New 
 
 ## Use materialized views from Rust and SQL
 
-### Rust API example ([`view.rs`](../src/dbsp/view.rs), [`db.rs`](../src/db.rs))
+### Rust API example ([`view.rs`](../src/dbsp/view.rs), [`db.rs`](../src/db/mod.rs))
 
 ```rust
 use fdb::{ColumnDef, DataType, Database, DbConfig, Value, ViewRefreshMode};
@@ -196,13 +196,13 @@ assert_eq!(view.steps(), 2);
 assert!(view.last_delta().is_some());
 ```
 
-Key `Database` methods ([`db.rs`](../src/db.rs)):
+Key `Database` methods ([`db.rs`](../src/db/mod.rs)):
 - `create_materialized_view(name, sql_query, refresh_mode) -> Result<Arc<MaterializedView>>`
 - `get_view(name) -> Option<Arc<MaterializedView>>`, `list_views() -> Vec<String>`, `drop_view(name) -> Result<bool>`
 - `view_applied_commit_ts(name) -> Result<u64>`, `wait_for_view_commit_ts(name, target_ts, timeout) -> Result<bool>`
 - `open_view_cdc_reader(name) -> Result<CdcReader>`, `open_view_cdc_reader_with_snapshot(name) -> Result<(CdcReader, SpineSnapshot)>`
 
-### Accepted and rejected SQL shapes ([`views.rs`](../src/sql/views.rs), [`circuit.rs`](../src/dbsp/circuit.rs))
+### Accepted and rejected SQL shapes ([`views.rs`](../src/sql/views.rs), [`circuit.rs`](../src/dbsp/circuit/mod.rs))
 
 `CREATE MATERIALIZED VIEW [IF NOT EXISTS] <name> [(column, ...)] [REFRESH SYNC | ASYNC] AS <query>` must run outside an explicit `BEGIN` transaction block. Any query whose optimized `PlanGraph` contains no `DbspCompat::BatchOnly` nodes is accepted (including projections, filters, expressions, `DISTINCT`, multi-way `INNER`/`CROSS`/`LEFT`/`SEMI`/`ANTI` joins, `GROUP BY` + `HAVING` + all aggregates including `DISTINCT` and `SUM(UINT64)`, `WINDOW` functions, `ORDER BY ... LIMIT K [OFFSET M]`, `UNION`/`UNION ALL`/`INTERSECT`/`EXCEPT`, `WITH` CTEs, and views over views).
 

@@ -1,5 +1,7 @@
 //! HIR (`BoundQuery`) -> Logical IR (`PlanGraph`) lowering.
 
+mod work;
+
 use std::collections::{BTreeSet, HashMap};
 
 use crate::error::{Error, Result};
@@ -22,35 +24,30 @@ pub fn lower_query(query: &BoundQuery) -> Result<PlanGraph> {
     let mut lowerer = Lowerer {
         graph: PlanGraph::new(),
         cte_map: HashMap::new(),
+        ready: HashMap::new(),
     };
     let (root, out_cols) = lowerer.lower_query_inner(query, &[])?;
+    // `ready` is keyed by address. A leftover entry could match a later temporary.
+    debug_assert!(lowerer.ready.is_empty());
     lowerer.graph.root = root;
     lowerer.graph.output_cols = out_cols;
     Ok(lowerer.graph)
 }
 
+type Lowered = (NodeId, Vec<ColId>);
 struct Lowerer {
+    ready: HashMap<*const BoundQuery, Lowered>,
     graph: PlanGraph,
     cte_map: HashMap<CteId, (NodeId, Vec<ColId>)>,
 }
 
 impl Lowerer {
-    fn lower_query_inner(
+    fn lower_tail(
         &mut self,
         query: &BoundQuery,
+        (mut node, mut cols): Lowered,
         outer_scopes: &[&[ColId]],
-    ) -> Result<(NodeId, Vec<ColId>)> {
-        for cte in &query.ctes {
-            let (cte_node, cte_cols) = self.lower_query_inner(&cte.query, outer_scopes)?;
-            // Update column names on minted CTE outputs if explicit CTE aliases were specified.
-            for (c, meta) in cte_cols.iter().zip(cte.query.output_columns.iter()) {
-                self.graph.cols[c.0 as usize].name.clone_from(&meta.name);
-            }
-            self.cte_map.insert(cte.id, (cte_node, cte_cols));
-        }
-
-        let (mut node, mut cols) = self.lower_set_expr(&query.body, outer_scopes)?;
-
+    ) -> Result<Lowered> {
         // Apply ORDER BY / LIMIT / OFFSET if present.
         if !query.order_by.is_empty() || query.limit.is_some() || query.offset.is_some() {
             let mut order_keys = Vec::with_capacity(query.order_by.len());
@@ -97,11 +94,13 @@ impl Lowerer {
     fn lower_set_expr(
         &mut self,
         expr: &BoundSetExpr,
+        results: &mut Vec<Lowered>,
         outer_scopes: &[&[ColId]],
     ) -> Result<(NodeId, Vec<ColId>)> {
         match expr {
-            BoundSetExpr::Select(sel) => self.lower_select(sel, outer_scopes),
-            BoundSetExpr::Query(q) => self.lower_query_inner(q, outer_scopes),
+            BoundSetExpr::Select(_) | BoundSetExpr::Query(_) => {
+                unreachable!("separate lowering task")
+            }
             BoundSetExpr::Values {
                 rows,
                 output_columns,
@@ -136,13 +135,11 @@ impl Lowerer {
             BoundSetExpr::SetOperation {
                 op,
                 all,
-                left,
-                right,
                 output_columns,
+                ..
             } => {
-                let (mut l_node, mut l_cols) = self.lower_set_expr(left, outer_scopes)?;
-                let (mut r_node, mut r_cols) = self.lower_set_expr(right, outer_scopes)?;
-
+                let (mut r_node, mut r_cols) = results.pop().unwrap();
+                let (mut l_node, mut l_cols) = results.pop().unwrap();
                 // Insert coercing CASTs if branch types differ from the unified set-op schema.
                 l_node = self.coerce_branch(l_node, &mut l_cols, output_columns);
                 r_node = self.coerce_branch(r_node, &mut r_cols, output_columns);
@@ -258,48 +255,13 @@ impl Lowerer {
         self.graph.add_node(RelNode::Project { input: node, exprs })
     }
 
-    fn lower_select(
+    fn lower_projection(
         &mut self,
         sel: &BoundSelect,
+        mut cur_node: NodeId,
+        mut cur_cols: Vec<ColId>,
         outer_scopes: &[&[ColId]],
-    ) -> Result<(NodeId, Vec<ColId>)> {
-        // 1. Lower FROM / JOINs
-        let (mut cur_node, mut cur_cols) = match &sel.from {
-            None => {
-                // Single empty row: 1-row, 0-column Values node.
-                let n = self.graph.add_node(RelNode::Values {
-                    cols: Vec::new(),
-                    rows: vec![Vec::new()],
-                });
-                (n, Vec::new())
-            }
-            Some(from) => self.lower_from(from, outer_scopes)?,
-        };
-
-        // 2. Lower WHERE (converting top-level EXISTS/IN/NOT IN into Apply(Semi/Anti)
-        //    and expression-position subqueries into Apply(Single/Mark)).
-        if let Some(ref filter) = sel.filter {
-            cur_node = self.lower_where_filter(filter, cur_node, &mut cur_cols, outer_scopes)?;
-        }
-
-        // 3. Lower GROUP BY + Aggregates + HAVING (if grouped)
-        if sel.is_grouped() {
-            let (agg_node, agg_cols) = self.lower_group_by_and_agg(
-                cur_node,
-                &mut cur_cols,
-                &sel.group_by,
-                &sel.aggregates,
-                outer_scopes,
-            )?;
-            cur_node = agg_node;
-            cur_cols = agg_cols;
-
-            if let Some(ref having) = sel.having {
-                cur_node =
-                    self.lower_where_filter(having, cur_node, &mut cur_cols, outer_scopes)?;
-            }
-        }
-
+    ) -> Result<Lowered> {
         // 4. Lower Window functions & subqueries inside SELECT expressions
         let mut projected_exprs: Vec<MirExpr> = Vec::with_capacity(sel.select_exprs.len());
         let mut raw_windows: Vec<(Vec<MirExpr>, Vec<OrderKey>, ColId, MirWindowExpr)> = Vec::new();
@@ -847,6 +809,19 @@ impl Lowerer {
         outer_scopes: &[&[ColId]],
         windows: &mut Vec<(Vec<MirExpr>, Vec<OrderKey>, ColId, MirWindowExpr)>,
     ) -> Result<MirExpr> {
+        crate::stack::guarded(|| {
+            self.lower_select_node(expr, cur_node, cur_cols, outer_scopes, windows)
+        })
+    }
+
+    fn lower_select_node(
+        &mut self,
+        expr: &HirExpr,
+        cur_node: &mut NodeId,
+        cur_cols: &mut Vec<ColId>,
+        outer_scopes: &[&[ColId]],
+        windows: &mut Vec<(Vec<MirExpr>, Vec<OrderKey>, ColId, MirWindowExpr)>,
+    ) -> Result<MirExpr> {
         match expr {
             HirExpr::Window(w) => {
                 let mut mir_args = Vec::with_capacity(w.args.len());
@@ -1120,6 +1095,16 @@ impl Lowerer {
     }
 
     fn lower_expr_with_subqueries(
+        &mut self,
+        expr: &HirExpr,
+        cur_node: &mut NodeId,
+        cur_cols: &mut Vec<ColId>,
+        outer_scopes: &[&[ColId]],
+    ) -> Result<MirExpr> {
+        crate::stack::guarded(|| self.lower_expr_node(expr, cur_node, cur_cols, outer_scopes))
+    }
+
+    fn lower_expr_node(
         &mut self,
         expr: &HirExpr,
         cur_node: &mut NodeId,
@@ -1411,6 +1396,15 @@ impl Lowerer {
         cur_cols: &[ColId],
         outer_scopes: &[&[ColId]],
     ) -> Result<MirExpr> {
+        crate::stack::guarded(|| self.lower_pure_node(expr, cur_cols, outer_scopes))
+    }
+
+    fn lower_pure_node(
+        &self,
+        expr: &HirExpr,
+        cur_cols: &[ColId],
+        outer_scopes: &[&[ColId]],
+    ) -> Result<MirExpr> {
         match expr {
             HirExpr::ColumnRef { depth, index, .. } => Ok(MirExpr::Col(self.resolve_col(
                 *depth,
@@ -1588,128 +1582,130 @@ pub(crate) fn collect_subtree_col_refs(
     visited: &mut BTreeSet<NodeId>,
     out: &mut BTreeSet<ColId>,
 ) {
-    if !visited.insert(node_id) {
-        return;
-    }
-    match graph.node(node_id) {
-        RelNode::Scan { pushed_filters, .. } => {
-            for f in pushed_filters {
-                f.collect_cols(out);
-            }
+    let mut work = vec![node_id];
+    while let Some(node_id) = work.pop() {
+        if !visited.insert(node_id) {
+            continue;
         }
-        RelNode::ViewScan { .. } | RelNode::Empty { .. } => {}
-        RelNode::Values { rows, .. } => {
-            for r in rows {
-                for e in r {
-                    e.collect_cols(out);
+        match graph.node(node_id) {
+            RelNode::Scan { pushed_filters, .. } => {
+                for f in pushed_filters {
+                    f.collect_cols(out);
                 }
             }
-        }
-        RelNode::Filter { input, predicates } => {
-            for p in predicates {
-                p.collect_cols(out);
+            RelNode::ViewScan { .. } | RelNode::Empty { .. } => {}
+            RelNode::Values { rows, .. } => {
+                for r in rows {
+                    for e in r {
+                        e.collect_cols(out);
+                    }
+                }
             }
-            collect_subtree_col_refs(graph, *input, visited, out);
-        }
-        RelNode::Project { input, exprs } => {
-            for (_, e) in exprs {
-                e.collect_cols(out);
+            RelNode::Filter { input, predicates } => {
+                for p in predicates {
+                    p.collect_cols(out);
+                }
+                work.push(*input);
             }
-            collect_subtree_col_refs(graph, *input, visited, out);
-        }
-        RelNode::UnionAll { inputs, .. } => {
-            for &child in inputs {
-                collect_subtree_col_refs(graph, child, visited, out);
+            RelNode::Project { input, exprs } => {
+                for (_, e) in exprs {
+                    e.collect_cols(out);
+                }
+                work.push(*input);
             }
-        }
-        RelNode::Negate { input } | RelNode::Distinct { input } => {
-            collect_subtree_col_refs(graph, *input, visited, out);
-        }
-        RelNode::Join {
-            left,
-            right,
-            eq_keys,
-            residual,
-            ..
-        } => {
-            for k in eq_keys {
-                k.left.collect_cols(out);
-                k.right.collect_cols(out);
+            RelNode::UnionAll { inputs, .. } => {
+                for &child in inputs {
+                    work.push(child);
+                }
             }
-            for r in residual {
-                r.collect_cols(out);
+            RelNode::Negate { input } | RelNode::Distinct { input } => {
+                work.push(*input);
             }
-            collect_subtree_col_refs(graph, *left, visited, out);
-            collect_subtree_col_refs(graph, *right, visited, out);
-        }
-        RelNode::Aggregate {
-            input,
-            group_by,
-            aggs,
-        } => {
-            for &g in group_by {
-                out.insert(g);
+            RelNode::Join {
+                left,
+                right,
+                eq_keys,
+                residual,
+                ..
+            } => {
+                for k in eq_keys {
+                    k.left.collect_cols(out);
+                    k.right.collect_cols(out);
+                }
+                for r in residual {
+                    r.collect_cols(out);
+                }
+                work.push(*left);
+                work.push(*right);
             }
-            for (_, a) in aggs {
-                a.collect_cols(out);
+            RelNode::Aggregate {
+                input,
+                group_by,
+                aggs,
+            } => {
+                for &g in group_by {
+                    out.insert(g);
+                }
+                for (_, a) in aggs {
+                    a.collect_cols(out);
+                }
+                work.push(*input);
             }
-            collect_subtree_col_refs(graph, *input, visited, out);
-        }
-        RelNode::Window {
-            input,
-            partition_by,
-            order_by,
-            funcs,
-        } => {
-            for p in partition_by {
-                p.collect_cols(out);
+            RelNode::Window {
+                input,
+                partition_by,
+                order_by,
+                funcs,
+            } => {
+                for p in partition_by {
+                    p.collect_cols(out);
+                }
+                for o in order_by {
+                    o.collect_cols(out);
+                }
+                for (_, f) in funcs {
+                    f.collect_cols(out);
+                }
+                work.push(*input);
             }
-            for o in order_by {
-                o.collect_cols(out);
+            RelNode::TopK {
+                input,
+                order_by,
+                limit,
+                offset,
+            } => {
+                for o in order_by {
+                    o.collect_cols(out);
+                }
+                if let Some(l) = limit {
+                    l.collect_cols(out);
+                }
+                if let Some(o) = offset {
+                    o.collect_cols(out);
+                }
+                work.push(*input);
             }
-            for (_, f) in funcs {
-                f.collect_cols(out);
+            RelNode::Apply {
+                outer,
+                inner,
+                kind,
+                correlated_cols,
+            } => {
+                for &c in correlated_cols {
+                    out.insert(c);
+                }
+                if let ApplyKind::Mark {
+                    predicate: Some(p), ..
+                } = kind
+                {
+                    p.collect_cols(out);
+                }
+                work.push(*outer);
+                work.push(*inner);
             }
-            collect_subtree_col_refs(graph, *input, visited, out);
-        }
-        RelNode::TopK {
-            input,
-            order_by,
-            limit,
-            offset,
-        } => {
-            for o in order_by {
-                o.collect_cols(out);
-            }
-            if let Some(l) = limit {
-                l.collect_cols(out);
-            }
-            if let Some(o) = offset {
-                o.collect_cols(out);
-            }
-            collect_subtree_col_refs(graph, *input, visited, out);
-        }
-        RelNode::Apply {
-            outer,
-            inner,
-            kind,
-            correlated_cols,
-        } => {
-            for &c in correlated_cols {
-                out.insert(c);
-            }
-            if let ApplyKind::Mark {
-                predicate: Some(p), ..
-            } = kind
-            {
-                p.collect_cols(out);
-            }
-            collect_subtree_col_refs(graph, *outer, visited, out);
-            collect_subtree_col_refs(graph, *inner, visited, out);
         }
     }
 }
-
 pub(crate) fn try_extract_join_eq_key(
     pred: &MirExpr,
     left_set: &BTreeSet<ColId>,
@@ -1769,50 +1765,51 @@ fn split_hir_conjuncts<'a>(expr: &'a HirExpr, out: &mut Vec<&'a HirExpr>) {
 }
 
 fn hir_contains_subquery(expr: &HirExpr) -> bool {
-    match expr {
-        HirExpr::ScalarSubquery(_) | HirExpr::Exists { .. } | HirExpr::InSubquery { .. } => true,
-        HirExpr::ColumnRef { .. } | HirExpr::Param { .. } | HirExpr::Literal(_) => false,
-        HirExpr::Unary { expr, .. }
-        | HirExpr::IsNull(expr)
-        | HirExpr::IsNotNull(expr)
-        | HirExpr::Cast { expr, .. } => hir_contains_subquery(expr),
-        HirExpr::Binary {
-            left,
-            op: op @ (BinaryOp::And | BinaryOp::Or),
-            right,
-        } => collect_hir_chain(left, right, *op)
-            .into_iter()
-            .any(hir_contains_subquery),
-        HirExpr::Binary { left, right, .. } => {
-            hir_contains_subquery(left) || hir_contains_subquery(right)
-        }
-        HirExpr::Between {
-            expr, low, high, ..
-        } => {
-            hir_contains_subquery(expr) || hir_contains_subquery(low) || hir_contains_subquery(high)
-        }
-        HirExpr::InList { expr, list, .. } => {
-            hir_contains_subquery(expr) || list.iter().any(hir_contains_subquery)
-        }
-        HirExpr::Like { expr, pattern, .. } => {
-            hir_contains_subquery(expr) || hir_contains_subquery(pattern)
-        }
-        HirExpr::Case {
-            operand,
-            when_then,
-            else_expr,
-        } => {
-            operand.as_deref().is_some_and(hir_contains_subquery)
-                || when_then
-                    .iter()
-                    .any(|(w, t)| hir_contains_subquery(w) || hir_contains_subquery(t))
-                || else_expr.as_deref().is_some_and(hir_contains_subquery)
-        }
-        HirExpr::ScalarFunc { args, .. } => args.iter().any(hir_contains_subquery),
-        HirExpr::Window(w) => {
-            w.args.iter().any(hir_contains_subquery)
-                || w.partition_by.iter().any(hir_contains_subquery)
-                || w.order_by.iter().any(|o| hir_contains_subquery(&o.expr))
+    let mut found = false;
+    visit_subqueries(expr, |_| found = true);
+    found
+}
+
+fn visit_subqueries<'a>(expr: &'a HirExpr, mut visit: impl FnMut(&'a BoundQuery)) {
+    use HirExpr::*;
+    let mut stack = vec![expr];
+    while let Some(e) = stack.pop() {
+        match e {
+            ScalarSubquery(q) | Exists { subquery: q, .. } => visit(q),
+            InSubquery { expr, subquery, .. } => {
+                visit(subquery);
+                stack.push(expr);
+            }
+            ColumnRef { .. } | Param { .. } | Literal(_) => {}
+            Unary { expr, .. } | IsNull(expr) | IsNotNull(expr) | Cast { expr, .. } => {
+                stack.push(expr)
+            }
+            Binary { left, right, .. } => stack.extend([left.as_ref(), right.as_ref()]),
+            Between {
+                expr, low, high, ..
+            } => stack.extend([expr.as_ref(), low.as_ref(), high.as_ref()]),
+            InList { expr, list, .. } => {
+                stack.push(expr);
+                stack.extend(list);
+            }
+            Like { expr, pattern, .. } => stack.extend([expr.as_ref(), pattern.as_ref()]),
+            Case {
+                operand,
+                when_then,
+                else_expr,
+            } => {
+                stack.extend(operand.as_deref());
+                for (w, t) in when_then {
+                    stack.extend([w, t]);
+                }
+                stack.extend(else_expr.as_deref());
+            }
+            ScalarFunc { args, .. } => stack.extend(args),
+            Window(w) => {
+                stack.extend(&w.args);
+                stack.extend(&w.partition_by);
+                stack.extend(w.order_by.iter().map(|o| &o.expr));
+            }
         }
     }
 }
@@ -1821,6 +1818,10 @@ fn hir_contains_subquery(expr: &HirExpr) -> bool {
 /// becomes the local depth-0 scope and `A` (`index < left_len`) is inserted as a depth-1 outer
 /// scope (shifting any pre-existing outer references by `+1`).
 fn shift_on_hir_for_left_apply(expr: &HirExpr, left_len: usize, cur_depth: usize) -> HirExpr {
+    crate::stack::guarded(|| shift_hir_node(expr, left_len, cur_depth))
+}
+
+fn shift_hir_node(expr: &HirExpr, left_len: usize, cur_depth: usize) -> HirExpr {
     match expr {
         HirExpr::ColumnRef {
             depth,

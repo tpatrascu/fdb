@@ -41,6 +41,14 @@ pub(super) fn bind_query_ctx(
     query: ast::Query,
     outer_scopes: &[&Scope<'_>],
 ) -> Result<BoundQuery> {
+    crate::stack::guarded(|| bind_query_ctx_inner(ctx, query, outer_scopes))
+}
+
+fn bind_query_ctx_inner(
+    ctx: &mut BinderCtx<'_>,
+    query: ast::Query,
+    outer_scopes: &[&Scope<'_>],
+) -> Result<BoundQuery> {
     if let Some(with) = query.with {
         if with.recursive {
             return Err(Error::SqlPlan(
@@ -236,6 +244,14 @@ fn bind_output_only_order_by(
 }
 
 pub(super) fn bind_set_expr(
+    ctx: &mut BinderCtx<'_>,
+    expr: ast::SetExpr,
+    outer_scopes: &[&Scope<'_>],
+) -> Result<BoundSetExpr> {
+    crate::stack::guarded(|| bind_set_expr_inner(ctx, expr, outer_scopes))
+}
+
+fn bind_set_expr_inner(
     ctx: &mut BinderCtx<'_>,
     expr: ast::SetExpr,
     outer_scopes: &[&Scope<'_>],

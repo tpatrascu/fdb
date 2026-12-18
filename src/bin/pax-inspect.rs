@@ -475,9 +475,9 @@ fn cmd_page(db_dir: &Path, page_id: PageId) -> fdb::Result<()> {
                         continue;
                     }
                     let vs = leaf.var_slots(c);
-                    for s in 0..leaf.slot_capacity() {
+                    for (s, slot) in vs.iter().enumerate().take(leaf.slot_capacity()) {
                         if leaf.is_occupied(s) && !leaf.is_null(c, s) {
-                            match vs[s].kind() {
+                            match slot.kind() {
                                 VarKind::Inline => inline_cnt += 1,
                                 VarKind::Heap => heap_cnt += 1,
                                 VarKind::Overflow => ovf_cnt += 1,
@@ -1188,9 +1188,9 @@ fn verify_tree_node(
                 });
             }
             let rids = leaf.row_ids();
-            for s in 0..leaf.slot_capacity() {
+            for (s, &rid) in rids.iter().enumerate().take(leaf.slot_capacity()) {
                 if leaf.is_occupied(s) {
-                    let k = RowId(rids[s]);
+                    let k = RowId(rid);
                     if k < expected_min || k >= expected_max {
                         return Err(fdb::Error::CorruptPage {
                             page_id,

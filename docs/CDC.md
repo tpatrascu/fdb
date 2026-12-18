@@ -24,14 +24,14 @@ flowchart LR
 
 ## Follow a write through the commit and CDC pipeline
 
-Every read/write transaction latches `record_deltas` once when it begins (`TxnState::new` in [`db.rs`](../src/db.rs)) from the database-wide monotonic atomic latch `Database::delta_recording_armed`. With the default `CdcConfig::enabled = false`, that latch starts `false` unless a durable slot exists in `cdc/manifest.current`, a view watermark is registered, or a live materialized view is registered; creating a slot or view arms the latch permanently for the lifetime of the `Database` handle.
+Every read/write transaction latches `record_deltas` once when it begins (`TxnState::new` in [`db.rs`](../src/db/mod.rs)) from the database-wide monotonic atomic latch `Database::delta_recording_armed`. With the default `CdcConfig::enabled = false`, that latch starts `false` unless a durable slot exists in `cdc/manifest.current`, a view watermark is registered, or a live materialized view is registered; creating a slot or view arms the latch permanently for the lifetime of the `Database` handle.
 
 While a transaction runs:
 
-- `TxnState::push_delta` ([`db.rs`](../src/db.rs)) buffers `(Vec<Value>, Weight)` entries per `TableId` in `pending_deltas` and enforces both `CdcConfig::max_txn_delta_rows` and `CdcConfig::max_txn_delta_bytes`. Exceeding either cap fails the mutation immediately with `Error::Unsupported` and marks the transaction `abort_only` (nothing is durable).
+- `TxnState::push_delta` ([`db.rs`](../src/db/mod.rs)) buffers `(Vec<Value>, Weight)` entries per `TableId` in `pending_deltas` and enforces both `CdcConfig::max_txn_delta_rows` and `CdcConfig::max_txn_delta_bytes`. Exceeding either cap fails the mutation immediately with `Error::Unsupported` and marks the transaction `abort_only` (nothing is durable).
 - If `record_deltas` was `false` when the transaction started, mutations set `dropped_deltas = true` without copying rows. If a CDC slot or subscribed view is registered before this transaction commits, `TxnState::commit` fails closed with `Error::CdcConsumerRaced` so the transaction never commits a silent hole.
 
-At `TxnState::commit` ([`db.rs`](../src/db.rs)):
+At `TxnState::commit` ([`db.rs`](../src/db/mod.rs)):
 
 ```mermaid
 flowchart TB
@@ -46,8 +46,8 @@ flowchart TB
 Key invariants of the commit pipeline:
 
 1. **Per-table consolidation (`consolidate_pending_deltas` in [`mod.rs`](../src/cdc/mod.rs)):** Tables are processed in ascending `TableId` order. Rows written prior to an `ALTER TABLE ADD COLUMN` are padded with the added column's default (or `Value::Null`). Identical tuples are folded in a `BTreeMap<RowTuple, Weight>` using `OrdValue` total ordering (IEEE-754 `total_cmp` for floats, so `-0.0` and `+0.0` stay distinct and identical `NaN` bit patterns fold together; `Value::Null == Value::Null`) with checked `i64` addition. Every row whose net weight cancels to `0` is removed.
-2. **Dual-bounded WAL chunking (`prepare_commit_deltas` in [`db.rs`](../src/db.rs)):** Each consolidated table delta is encoded as one or more `WalRecord::LogicalDeltaChunk` records bounded by **both** `CdcConfig::wal_chunk_rows` and `CdcConfig::wal_chunk_bytes` (halving the slice until it fits `wal_chunk_bytes`, down to a minimum of 1 row).
-3. **Pre-commit frame size check (`check_cdc_frame_fits` in [`db.rs`](../src/db.rs)):** The packed `.clog` frame payload is checked against `min(CdcConfig::max_txn_frame_bytes, MAX_FRAME_PAYLOAD_LEN)` **before** entering Stage 1. An oversized transaction aborts cleanly pre-commit with `Error::Unsupported` rather than committing durably with an unwritable CDC frame.
+2. **Dual-bounded WAL chunking (`prepare_commit_deltas` in [`db.rs`](../src/db/mod.rs)):** Each consolidated table delta is encoded as one or more `WalRecord::LogicalDeltaChunk` records bounded by **both** `CdcConfig::wal_chunk_rows` and `CdcConfig::wal_chunk_bytes` (halving the slice until it fits `wal_chunk_bytes`, down to a minimum of 1 row).
+3. **Pre-commit frame size check (`check_cdc_frame_fits` in [`db.rs`](../src/db/mod.rs)):** The packed `.clog` frame payload is checked against `min(CdcConfig::max_txn_frame_bytes, MAX_FRAME_PAYLOAD_LEN)` **before** entering Stage 1. An oversized transaction aborts cleanly pre-commit with `Error::Unsupported` rather than committing durably with an unwritable CDC frame.
 4. **Off-sequencer rotation (`CdcLog::prepare_append` in [`log.rs`](../src/cdc/log.rs)):** Before acquiring `commit_assign_lock`, the commit path checks whether the frame would push the active segment past `segment_size_bytes` and rotates early so `seal_and_sync` / `SegmentWriter::create` / `write_manifest_atomic` fsyncs do not stall `commit_publish_state`. `append_locked` retains the same check as a correctness backstop.
 
 ---
@@ -98,7 +98,7 @@ pub struct CdcSlot {
 
 | Element | Semantics verified in source |
 | --- | --- |
-| `CdcBatch` | Represents **one atomic committed transaction** (`txn_id != TxnId::NONE`, `commit_ts >= 1`) or **one DDL event** (`txn_id == TxnId::NONE`, allocated a system `commit_ts` via `Database::reserve_ddl_commit_ts_locked` in [`db.rs`](../src/db.rs)). Delivered in strictly increasing `commit_ts` order. |
+| `CdcBatch` | Represents **one atomic committed transaction** (`txn_id != TxnId::NONE`, `commit_ts >= 1`) or **one DDL event** (`txn_id == TxnId::NONE`, allocated a system `commit_ts` via `Database::reserve_ddl_commit_ts_locked` in [`db.rs`](../src/db/mod.rs)). Delivered in strictly increasing `commit_ts` order. |
 | `CdcEntry::ZSetDelta` | Pure Feldera-style Z-set delta: `delta` is an [`ExecBatch`](../src/exec/batch.rs) containing **only user columns** (no `_row_id`, no before/after envelope) plus an explicit `Int64Array` of **strictly non-zero weights** (`delta.weights_slice()`). Zero-weight rows are rejected on both encode (`encode_cdc_entry`) and decode (`decode_cdc_entry`) in [`codec.rs`](../src/cdc/codec.rs). |
 | Chunk coalescing | A large transaction may be split into multiple `LogicalDeltaChunk`s in `wal.log` and in the `.clog` frame payload, but `unpack_frame_entries` ([`codec.rs`](../src/cdc/codec.rs)) coalesces consecutive `ZSetDelta` chunks with the same `(table_id, schema_version)` back into a **single** `CdcEntry::ZSetDelta` per table per `CdcBatch`, ordered by ascending `TableId`. |
 | Column name resolution | Because `ColumnarBlock` embeds column types and nullability (but not names), `CdcReader` ([`reader.rs`](../src/cdc/reader.rs)) resolves Arrow field names in priority order: (1) `local_col_names` tracked from `CreateTable` / `AddColumn` events seen by that reader, (2) `CdcLog::table_column_names(table_id)` populated from the live catalog on `Database::open` / DDL, (3) synthetic fallback names `c0`, `c1`, ... (for example, when replaying history of a table dropped before reopen without having read its `CreateTable` event). |
@@ -111,7 +111,7 @@ pub struct CdcSlot {
 
 ## Check what is logged for every DML and DDL operation
 
-All row mutations go through `TxnState::{insert, update, delete}` ([`db.rs`](../src/db.rs)) and SQL dispatch in [`executor.rs`](../src/sql/executor.rs). All DDL goes through [`db.rs`](../src/db.rs) (outside any explicit SQL transaction).
+All row mutations go through `TxnState::{insert, update, delete}` ([`db.rs`](../src/db/mod.rs)) and SQL dispatch in [`executor.rs`](../src/sql/executor.rs). All DDL goes through [`db.rs`](../src/db/mod.rs) (outside any explicit SQL transaction).
 
 | Operation (SQL or Rust API) | Buffered in `pending_deltas` | Emitted in CDC stream on commit |
 | --- | --- | --- |
@@ -126,7 +126,7 @@ All row mutations go through `TxnState::{insert, update, delete}` ([`db.rs`](../
 | `INSERT ... ON CONFLICT DO UPDATE` (conflict hit, `WHERE` false or null) | Nothing | **Nothing logged** for the skipped row. |
 | `INSERT ... ON CONFLICT DO UPDATE` (conflict hit, `WHERE` true or omitted) | `(old_values, -1)` and `(new_values, +1)` via `txn.update` | Same as `UPDATE` (including zero-weight cancellation if values are unchanged). |
 | `CREATE TABLE` (`create_table` / `create_table_with_indexes`) | N/A (DDL) | Single-entry `CdcBatch` with `txn_id = TxnId::NONE`, `CdcEntry::Ddl(CdcDdlEvent::CreateTable { table_id, schema })` when `cdc.should_record()` is `true`. `IF NOT EXISTS` on an existing table emits nothing. |
-| `ALTER TABLE ... ADD COLUMN` (`alter_table_add_column`) | N/A (DDL; only `ADD COLUMN` is supported by `bind_alter_table` in [`binder.rs`](../src/sql/binder.rs)) | Single-entry `CdcBatch` with `txn_id = TxnId::NONE`, `CdcEntry::Ddl(CdcDdlEvent::AddColumn { table_id, schema_version, column })`. |
+| `ALTER TABLE ... ADD COLUMN` (`alter_table_add_column`) | N/A (DDL; only `ADD COLUMN` is supported by `bind_alter_table` in [`binder.rs`](../src/sql/binder/mod.rs)) | Single-entry `CdcBatch` with `txn_id = TxnId::NONE`, `CdcEntry::Ddl(CdcDdlEvent::AddColumn { table_id, schema_version, column })`. |
 | `DROP TABLE` (`drop_table`) | N/A (DDL) | Single-entry `CdcBatch` with `txn_id = TxnId::NONE`, `CdcEntry::Ddl(CdcDdlEvent::DropTable { table_id })`. **No `-1` row retractions.** `IF EXISTS` on a missing table emits nothing. |
 | `CREATE INDEX`, `DROP INDEX`, `CREATE MATERIALIZED VIEW`, `DROP MATERIALIZED VIEW` | N/A | **Not logged** to the CDC stream. |
 | Rolled-back / aborted / read-only transaction | Cleared on abort (`abort_internal`) | **Nothing logged.** |
@@ -135,7 +135,7 @@ All row mutations go through `TxnState::{insert, update, delete}` ([`db.rs`](../
 
 ## Use the public CDC API
 
-### Slot and log management on `Database` ([`db.rs`](../src/db.rs))
+### Slot and log management on `Database` ([`db.rs`](../src/db/mod.rs))
 
 | Method | Signature summary & behavior |
 | --- | --- |
@@ -486,11 +486,11 @@ stateDiagram-v2
 `cdc/` is deliberately **not** independently synced per commit (`sync_on_append = false` by default). `wal.log` is the durable source of truth for committed frames not yet flushed to `cdc/`:
 
 1. **Commit atomicity:** Stage 1 buffers `[LogicalDeltaChunk..., TxnCommit]` (or `[LogicalDdl, PageImage(CATALOG)]` / `[LogicalDdl, DropTable]`) into `wal.log`, and Stage 2 fsyncs before Stage 3 appends to `cdc/seg_*.clog`. A crash between Stage 2 and Stage 3 leaves the transaction durably committed in `wal.log` and absent from `cdc/`.
-2. **Recovery and WAL-tail projection (`Database::open` in [`db.rs`](../src/db.rs)):**
+2. **Recovery and WAL-tail projection (`Database::open` in [`db.rs`](../src/db/mod.rs)):**
    - First opens and sanitizes `<db_dir>/cdc/` (`CdcLog::open`): loads `manifest.current` (falling back to the newest CRC-valid `manifest.<seq>.tmp` before sweeping `.tmp` files, or rebuilding from on-disk `.clog` segments if no manifest decodes), reconciles any missing/short segment tail, seals any non-final unsealed segment, and truncates any torn active tail via `sanitize_active_segment`.
    - Next runs WAL recovery (`recover(&disk, &wal, cdc_last_ts)` in [`recovery.rs`](../src/wal/recovery.rs)), collecting all committed transactions' `LogicalDeltaChunk`s (validating contiguous `seq` and `is_last`) and committed `LogicalDdl`s (discarding any `LogicalDdl` whose immediately following catalog/drop commit frame was torn) sorted by `commit_ts`.
    - Projects every `RecoveredCdcFrame` with `commit_ts > cdc_last_ts` into `CdcLog` via `append_recovered`, then calls `cdc.flush_and_sync()` if at least one frame was projected.
-3. **Checkpoint interlock (`Database::checkpoint` in [`db.rs`](../src/db.rs)):**
+3. **Checkpoint interlock (`Database::checkpoint` in [`db.rs`](../src/db/mod.rs)):**
    - Calls `self.cdc.flush_and_sync()` **before** resetting/truncating `wal.log`, recording the returned `cdc_flushed_commit_ts` into both `WalRecord::Checkpoint` and `MetaPageData`.
    - Takes the **non-truncating** WAL checkpoint branch whenever `self.cdc.degradation().is_some_and(|d| d.retryable)` is `true` (or when active transactions exist), preserving unprojected logical WAL records until reopen heals the stream.
 
@@ -518,10 +518,10 @@ Internally, `CdcLogInner` tracks two orthogonal flags:
 | Cause (source location) | `retryable` | `appends_blocked` | Effect on live commits & `checkpoint()` | How it clears |
 | --- | --- | --- | --- | --- |
 | Live `CdcLog::append_committed` fails with `Error::Io` (e.g. ENOSPC, EIO) ([`log.rs`](../src/cdc/log.rs)) | `true` | `true` | Commit returns `CommittedWithDegradedCdc` (txn **is** committed); `active_writer` is dropped; later commits also return `CommittedWithDegradedCdc`; `checkpoint()` **skips** WAL truncation. | Fix the underlying I/O fault (e.g. free disk space) and **reopen** `Database`: `CdcLog::open` starts undegraded and `Database::open` re-projects `(cdc_last_ts, wal_latest_ts]` from `wal.log`. |
-| Live `CdcLog::append_committed` fails with a non-I/O error, Stage 3 CDC append panics ([`db.rs`](../src/db.rs)), or `CdcLog::inner` mutex is poisoned ([`log.rs`](../src/cdc/log.rs)) | `false` | `true` | Live appends are refused (`CommittedWithDegradedCdc`) so frames stay in `wal.log`. **Caution:** because `retryable` is `false`, calling `checkpoint()` before reopening will truncate `wal.log` if no transactions are active. | **Reopen without checkpointing** so WAL-tail projection replays the unprojected frames into a fresh `CdcLog` (clearing `degradation`). If WAL was truncated, consumers must re-bootstrap. |
-| DDL catalog install fails after `LogicalDdl` was queued (`degrade_cdc_for_failed_ddl_install` in [`db.rs`](../src/db.rs)) | `matches!(err, Error::Io(_))` | `true` | Returns the install error; later commits return `CommittedWithDegradedCdc`. `checkpoint()` preserves WAL when `retryable == true`. | Reopen `Database` so WAL recovery decides whether the catalog/DDL committed and projects `LogicalDdl` if present. |
-| `Database::open` WAL-tail projection fails with `Error::Io` ([`db.rs`](../src/db.rs)) | `true` | `true` | Projection loop **stops immediately** so remaining frames stay in `wal.log`; `open()` still succeeds; live commits return `CommittedWithDegradedCdc`; `checkpoint()` preserves WAL. | Resolve the I/O issue and reopen `Database`; the next open re-projects the remaining tail cleanly. |
-| `Database::open` WAL-tail projection fails with a non-I/O per-frame error (e.g. corrupt payload or oversized frame) ([`db.rs`](../src/db.rs)) | `false` | `false` | **Skips** only the defective frame and keeps projecting later frames; live commits continue normally (not wedged); `checkpoint()` may truncate WAL. | The skipped frame is a permanent gap; reopen clears the in-memory `CdcDegradation` once the WAL is past it. Affected consumers should re-bootstrap. |
+| Live `CdcLog::append_committed` fails with a non-I/O error, Stage 3 CDC append panics ([`db.rs`](../src/db/mod.rs)), or `CdcLog::inner` mutex is poisoned ([`log.rs`](../src/cdc/log.rs)) | `false` | `true` | Live appends are refused (`CommittedWithDegradedCdc`) so frames stay in `wal.log`. **Caution:** because `retryable` is `false`, calling `checkpoint()` before reopening will truncate `wal.log` if no transactions are active. | **Reopen without checkpointing** so WAL-tail projection replays the unprojected frames into a fresh `CdcLog` (clearing `degradation`). If WAL was truncated, consumers must re-bootstrap. |
+| DDL catalog install fails after `LogicalDdl` was queued (`degrade_cdc_for_failed_ddl_install` in [`db.rs`](../src/db/mod.rs)) | `matches!(err, Error::Io(_))` | `true` | Returns the install error; later commits return `CommittedWithDegradedCdc`. `checkpoint()` preserves WAL when `retryable == true`. | Reopen `Database` so WAL recovery decides whether the catalog/DDL committed and projects `LogicalDdl` if present. |
+| `Database::open` WAL-tail projection fails with `Error::Io` ([`db.rs`](../src/db/mod.rs)) | `true` | `true` | Projection loop **stops immediately** so remaining frames stay in `wal.log`; `open()` still succeeds; live commits return `CommittedWithDegradedCdc`; `checkpoint()` preserves WAL. | Resolve the I/O issue and reopen `Database`; the next open re-projects the remaining tail cleanly. |
+| `Database::open` WAL-tail projection fails with a non-I/O per-frame error (e.g. corrupt payload or oversized frame) ([`db.rs`](../src/db/mod.rs)) | `false` | `false` | **Skips** only the defective frame and keeps projecting later frames; live commits continue normally (not wedged); `checkpoint()` may truncate WAL. | The skipped frame is a permanent gap; reopen clears the in-memory `CdcDegradation` once the WAL is past it. Affected consumers should re-bootstrap. |
 | `CdcLog::open` fails to seal a non-final unsealed segment ([`log.rs`](../src/cdc/log.rs)) | `matches!(err, Error::Io(_))` | `retryable` | Retention GC Phase 2 stays stalled behind the unsealed segment. | Resolve the I/O issue and reopen so `CdcLog::open` retries `seal_and_sync`. |
 | `CdcLog::open` adopts a `manifest.<seq>.tmp` (corrupt/missing `manifest.current`) ([`log.rs`](../src/cdc/log.rs)) | `false` | `false` | Promoted to `manifest.current`; live commits continue; durable slot watermarks may be stale by one manifest write. | Cleared on the next clean reopen; verify consumer slot watermarks (idempotent receipts handle redelivery). |
 | `CdcLog::open` rebuilds manifest by scanning `.clog` segments (no valid manifest or `.tmp`) ([`log.rs`](../src/cdc/log.rs)) | `false` | `false` | Segment history survives, but **all durable slot state was lost** (`slots` is empty); live commits continue. | Recreate/re-bootstrap all durable CDC slots; the degradation flag clears on the next reopen once the rebuilt manifest is persisted. |

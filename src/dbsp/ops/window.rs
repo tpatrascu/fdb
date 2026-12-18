@@ -63,7 +63,7 @@ pub struct SpineWindowOp {
 }
 
 impl SpineWindowOp {
-    pub fn new(
+    pub(crate) fn new(
         input_schema: SchemaRef,
         output_schema: SchemaRef,
         partition_by: Vec<VecExpr>,

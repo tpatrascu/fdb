@@ -287,8 +287,8 @@ fn run_suite_for_page_size(dir: &PathBuf, page_size: usize, num_rows: usize) -> 
     let t0 = Instant::now();
     {
         let mut txn = db.begin_txn();
-        for i in 0..10 {
-            txn.update(tid, row_ids[i], &[(2, Value::Float64(1234.5))])?;
+        for &rid in &row_ids[..10] {
+            txn.update(tid, rid, &[(2, Value::Float64(1234.5))])?;
         }
         txn.commit()?;
     }

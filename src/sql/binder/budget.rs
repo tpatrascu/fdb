@@ -3,44 +3,111 @@ use super::*;
 const MAX_EXPR_DEPTH: usize = 128;
 const MAX_EXPR_NODES: usize = 8192;
 
-/// Maximum *relational nesting* depth of a query: one unit per derived table, parenthesized
-/// subquery, CTE, or nested join along a path from the root.
-///
-/// Binding a relation recurses (`bind_query_ctx` -> `bind_set_expr` -> `bind_select` ->
-/// `bind_table_factor_query` -> ...), and so does every later stage that walks the result
-/// (`lower::lower_query`, `PlanGraph::topological_order`, `planner::lower_node_uncached`, and
-/// pipeline construction). Without a budget, a deep enough relation aborts the whole process on
-/// a stack overflow instead of returning an error.
-///
-/// Budgeted separately from [`MAX_SET_OP_BRANCHES`] because the two cost very different amounts
-/// of stack per level, and a single counter would have to cap the cheap dimension at the
-/// expensive one's limit.
-///
-/// Calibrated by measurement, not from a per-level cost model, because **stack usage here is not
-/// monotonic in nesting depth**. Sweeping nesting depth x set-op branches through a full
-/// `SqlSession::execute` on a 2 MiB stack (Rust's default for a spawned thread; the main thread
-/// gets 8 MiB) found a sharp, fully deterministic spike at *exactly* 20 nesting levels combined
-/// with >= 2 set-op branches -- it overflowed 5/5 runs while 19 and 21 levels passed 5/5, for
-/// every branch count tried, and it disappears with a 64 MiB stack. The cause is not a
-/// hard-coded threshold in the optimizer (searched) and remains unexplained; it is tracked as a
-/// defect in its own right. Because depth therefore cannot *prove* a stack bound, this budget
-/// sits four levels below that spike rather than just under it.
-const MAX_RELATION_NESTING_DEPTH: usize = 16;
+/// Expression levels on one path, summed over the expressions that enclose a subquery.
+/// [`MAX_EXPR_DEPTH`] restarts in every subquery, and operator chains do not count
+/// against the parser's recursion limit, so the two limits alone allow their product.
+pub(super) const MAX_PATH_EXPR_DEPTH: usize = 512;
 
-/// Maximum number of branches in one set-operation chain (`A UNION ALL B UNION ALL ...`) along
-/// a path.
+/// Independent per-path work limits. A depth-64 set tree has up to 65
+/// branches on a single left-associated path. Flat chains bypass the parser
+/// recursion counter, so they still need a separate bound.
+const MAX_RELATION_NESTING_DEPTH: usize = 64;
+const MAX_SET_OP_BRANCHES: usize = 65;
+
+/// Limit for the bound returned by [`check_token_budget`]. The exact budgets below are
+/// much tighter but need an AST, and dropping the AST of a long enough flat chain already
+/// exhausts the stack.
+const MAX_SYNTAX_LEVELS: usize = 64 * 1024;
+
+/// Tokens of one open bracket group. A run is the part since the last comma.
+#[derive(Default)]
+struct Group {
+    run: usize,
+    /// Deepest bracket group inside the current run.
+    run_child: usize,
+    deepest_run: usize,
+    /// Set operations and statement separators, which chain across commas.
+    chained: usize,
+    /// Joins still waiting for their `ON` or `USING`.
+    open_joins: usize,
+}
+
+impl Group {
+    fn end_run(&mut self) {
+        self.deepest_run = self.deepest_run.max(self.run + self.run_child);
+        (self.run, self.run_child) = (0, 0);
+    }
+
+    fn levels(mut self) -> usize {
+        self.end_run();
+        self.deepest_run + self.chained
+    }
+}
+
+/// Bound the depth of the AST the parser can build, before it recurses over `tokens`.
 ///
-/// This is the only shape that is unbounded without a budget here: sqlparser parses a flat
-/// chain in a loop rather than recursively, so its own recursion counter never trips and a
-/// 5000-branch chain used to abort the process. Nested derived tables and nested
-/// `IN (SELECT ...)` are already rejected by that counter (at depth ~24 and ~40).
+/// Within a run, a tree gains at most one level per token on top of the deepest bracket
+/// group in that run, whichever comes first in the text. Wide lists and bulk `VALUES`
+/// stay shallow because every comma starts a new run.
 ///
-/// A set-op branch is far cheaper than a nesting level, so it gets its own, much larger budget.
-/// Measured on a 2 MiB stack: a chain alone is safe to 36 branches and aborts at 37; combined
-/// with the full [`MAX_RELATION_NESTING_DEPTH`] it is safe to 35 and aborts at 36. 32 leaves
-/// four branches of headroom in that worst combination (verified 5/5 at 16 x 32) while keeping
-/// ordinary SQL -- a union over two dozen monthly or regional partition tables -- working.
-const MAX_SET_OP_BRANCHES: usize = 32;
+/// Also limits `a JOIN b JOIN c ON .. ON ..`. The parser nests those joins without
+/// counting them against its own recursion limit.
+pub(super) fn check_token_budget<'a>(tokens: impl Iterator<Item = &'a Token>) -> Result<usize> {
+    let mut groups = vec![Group::default()];
+    let mut open_joins = 0usize;
+    let mut unconditional_join = false;
+    for token in tokens {
+        if matches!(token, Token::Whitespace(_)) {
+            continue;
+        }
+        let keyword = match token {
+            Token::Word(w) => w.keyword,
+            _ => Keyword::NoKeyword,
+        };
+        let nested = groups.len() > 1;
+        let group = groups.last_mut().expect("the outermost group stays open");
+        match (token, keyword) {
+            (Token::Comma, _) => group.end_run(),
+            (Token::SemiColon, _)
+            | (_, Keyword::UNION | Keyword::EXCEPT | Keyword::MINUS | Keyword::INTERSECT) => {
+                group.end_run();
+                group.chained += 1;
+            }
+            (Token::RParen | Token::RBracket | Token::RBrace, _) if nested => {
+                let closed = groups.pop().expect("more than one group is open");
+                open_joins -= closed.open_joins;
+                let parent = groups.last_mut().expect("the outermost group stays open");
+                parent.run_child = parent.run_child.max(closed.levels());
+            }
+            _ => {
+                group.run += 1;
+                if keyword == Keyword::JOIN && !unconditional_join {
+                    group.open_joins += 1;
+                    open_joins += 1;
+                } else if matches!(keyword, Keyword::ON | Keyword::USING) && group.open_joins > 0 {
+                    group.open_joins -= 1;
+                    open_joins -= 1;
+                }
+                if matches!(token, Token::LParen | Token::LBracket | Token::LBrace) {
+                    groups.push(Group::default());
+                }
+            }
+        }
+        unconditional_join = matches!(keyword, Keyword::CROSS | Keyword::NATURAL);
+        if open_joins > MAX_RELATION_NESTING_DEPTH {
+            return Err(Error::SqlPlan("query nesting too deep".into()));
+        }
+    }
+    // Unclosed groups are a syntax error, but the parser recurses into them first.
+    let levels = groups
+        .into_iter()
+        .rev()
+        .fold(0, |child, group| group.levels() + child);
+    if levels > MAX_SYNTAX_LEVELS {
+        return Err(Error::SqlPlan("statement syntax too deep".into()));
+    }
+    Ok(levels)
+}
 
 /// One node of the relational AST, for the iterative [`check_ast_query_budget`] walk.
 enum RelRef<'a> {
@@ -57,17 +124,8 @@ enum RelRef<'a> {
 /// Called once from [`bind_query`] -- the outermost, non-recursive entry point -- so the walk is
 /// a single `O(nodes)` pass rather than one per nesting level.
 ///
-/// Both counters accumulate along a path and are never reset at a query-block boundary,
-/// because the frames really do stack up: a 31-branch chain whose branch contains 16 levels of
-/// nesting wrapping another 31-branch chain puts all of it on one stack. Carrying the counters
-/// **per path** is what keeps that honest without over-restricting siblings -- a derived table
-/// beside a union chain (`FROM (a UNION b), (SELECT ...)`) never sees that chain's branch count,
-/// while one nested *inside* a branch does.
-///
-/// Subqueries in *expression* position (`IN (SELECT ...)`, `EXISTS (...)`, a scalar
-/// `(SELECT ...)`) are deliberately not crossed into: sqlparser's own recursion counter rejects
-/// those shapes well below these budgets, and both were measured safe to that cap on a 2 MiB
-/// stack. Only the relational spine needs bounding here.
+/// Counters accumulate across derived tables and CTEs on the same path.
+/// Expression subqueries also pass through the parser recursion counter.
 pub(super) fn check_ast_query_budget(root: &ast::Query) -> Result<()> {
     // (node, relational nesting depth, set-operation branches seen on this path)
     let mut stack: Vec<(RelRef<'_>, usize, usize)> = vec![(RelRef::Query(root), 0, 1)];

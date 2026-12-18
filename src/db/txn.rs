@@ -757,13 +757,6 @@ impl TxnState {
                     )
                 })?
         } else if let Some(prepared) = db.views.prepare_for_group_commit(&view_deltas)? {
-            #[cfg(test)]
-            {
-                let hook = db.test_after_view_prepare_hook.lock().unwrap().take();
-                if let Some(hook) = hook {
-                    hook();
-                }
-            }
             db.execute_commit_stages(
                 txn_id,
                 false,
@@ -843,12 +836,17 @@ impl TxnState {
 }
 
 /// Snapshot Isolation read/write transaction handle. Automatically aborts on `Drop` if uncommitted.
-pub struct Transaction<'db> {
-    pub(super) db: &'db Database,
+pub type Transaction<'db> = TxnOps<&'db Database>;
+/// Owned snapshot isolation transaction for stateful sessions. Aborts on drop if uncommitted.
+pub type OwnedTransaction = TxnOps<Arc<Database>>;
+
+/// Both handles use the same transaction state and cleanup, differing only in database ownership.
+pub struct TxnOps<D: std::ops::Deref<Target = Database>> {
+    pub(super) db: D,
     pub(super) inner: TxnState,
 }
 
-impl<'db> Transaction<'db> {
+impl<D: std::ops::Deref<Target = Database>> TxnOps<D> {
     #[inline]
     pub fn txn_id(&self) -> TxnId {
         self.inner.snapshot.own_txn_id
@@ -861,7 +859,7 @@ impl<'db> Transaction<'db> {
 
     /// Insert a new row and return its stable clustered `RowId`.
     pub fn insert(&mut self, table_id: TableId, values: Vec<Value>) -> Result<RowId> {
-        self.inner.insert(self.db, table_id, values)
+        self.inner.insert(&self.db, table_id, values)
     }
 
     /// Point lookup by stable `RowId`.
@@ -877,7 +875,7 @@ impl<'db> Transaction<'db> {
         projection: Option<&[usize]>,
     ) -> Result<Option<Row>> {
         self.inner
-            .get_projected(self.db, table_id, row_id, projection)
+            .get_projected(&self.db, table_id, row_id, projection)
     }
 
     /// Point update of one or more columns on `row_id`.
@@ -889,12 +887,12 @@ impl<'db> Transaction<'db> {
         row_id: RowId,
         updates: &[(usize, Value)],
     ) -> Result<bool> {
-        self.inner.update(self.db, table_id, row_id, updates)
+        self.inner.update(&self.db, table_id, row_id, updates)
     }
 
     /// Logically delete `row_id` under MVCC without moving data.
     pub fn delete(&mut self, table_id: TableId, row_id: RowId) -> Result<bool> {
-        self.inner.delete(self.db, table_id, row_id)
+        self.inner.delete(&self.db, table_id, row_id)
     }
 
     /// Open an Arrow cursor over the half-open row ID range using this transaction's snapshot.
@@ -920,7 +918,7 @@ impl<'db> Transaction<'db> {
         include_row_id: bool,
     ) -> Result<PaxRangeCursor<'_>> {
         self.inner
-            .pax_cursor(self.db, table_id, range, projection, include_row_id)
+            .pax_cursor(&self.db, table_id, range, projection, include_row_id)
     }
 
     /// Apache Arrow vectorized scan of visible rows over `range`.
@@ -932,7 +930,7 @@ impl<'db> Transaction<'db> {
         include_row_id: bool,
     ) -> Result<Vec<ArrowPaxBatch>> {
         self.inner
-            .scan_arrow(self.db, table_id, range, projection, include_row_id)
+            .scan_arrow(&self.db, table_id, range, projection, include_row_id)
     }
 
     /// Stream coalesced Arrow batches over `range`; return `Ok(false)` to stop early.
@@ -945,7 +943,7 @@ impl<'db> Transaction<'db> {
         on_batch: impl FnMut(ArrowPaxBatch) -> Result<bool>,
     ) -> Result<()> {
         self.inner.scan_arrow_streaming(
-            self.db,
+            &self.db,
             table_id,
             range,
             projection,
@@ -975,12 +973,12 @@ impl<'db> Transaction<'db> {
         on_row_id: impl FnMut(RowId) -> Result<bool>,
     ) -> Result<()> {
         self.inner
-            .index_scan_range(self.db, index_id, lower, upper, on_row_id)
+            .index_scan_range(&self.db, index_id, lower, upper, on_row_id)
     }
 
     /// Lookup candidate `RowId`s matching an exact key (or leading prefix) in a secondary index.
     pub fn index_get(&self, index_id: IndexId, key_values: &[Value]) -> Result<Vec<RowId>> {
-        self.inner.index_get(self.db, index_id, key_values)
+        self.inner.index_get(&self.db, index_id, key_values)
     }
 
     /// Check whether a unique index already has a visible conflicting row for `key_values`.
@@ -990,40 +988,33 @@ impl<'db> Transaction<'db> {
         key_values: &[Value],
     ) -> Result<Option<RowId>> {
         self.inner
-            .find_unique_conflict(self.db, index_id, key_values)
+            .find_unique_conflict(&self.db, index_id, key_values)
     }
 
     /// Commit the transaction durably to WAL and dispatch consolidated `ArrowZSetBatch` deltas
     /// to all registered DBSP materialized views in commit timestamp order.
     pub fn commit(mut self) -> Result<u64> {
-        self.inner.commit(self.db)
+        self.inner.commit(&self.db)
     }
 
     /// Commit the transaction and credit any synchronous DBSP spine compactions applied during
     /// Stage 3 into `stats`.
     pub fn commit_with_stats(mut self, stats: &AtomicExecutionStats) -> Result<u64> {
-        self.inner.commit_with_stats(self.db, Some(stats))
+        self.inner.commit_with_stats(&self.db, Some(stats))
     }
 
     /// Abort the transaction, immediately undoing all in-page writes and logging `TxnAbort`.
     pub fn abort(mut self) -> Result<()> {
-        self.inner.abort_internal(self.db)
+        self.inner.abort_internal(&self.db)
     }
 }
 
-impl Drop for Transaction<'_> {
+impl<D: std::ops::Deref<Target = Database>> Drop for TxnOps<D> {
     fn drop(&mut self) {
         if !self.inner.finished {
-            let _ = self.inner.abort_internal(self.db);
+            let _ = self.inner.abort_internal(&self.db);
         }
     }
-}
-
-/// Owned Snapshot Isolation transaction handle holding `Arc<Database>` (for stateful sessions).
-/// Automatically aborts on `Drop` if uncommitted.
-pub struct OwnedTransaction {
-    pub(super) db: Arc<Database>,
-    pub(super) inner: TxnState,
 }
 
 pub(crate) struct OwnedIndexScan {
@@ -1060,62 +1051,8 @@ impl OwnedTransaction {
     }
 
     #[inline]
-    pub fn txn_id(&self) -> TxnId {
-        self.inner.snapshot.own_txn_id
-    }
-
-    #[inline]
-    pub fn read_ts(&self) -> u64 {
-        self.inner.snapshot.read_ts
-    }
-
-    #[inline]
     pub fn db(&self) -> &Arc<Database> {
         &self.db
-    }
-
-    pub fn insert(&mut self, table_id: TableId, values: Vec<Value>) -> Result<RowId> {
-        self.inner.insert(&self.db, table_id, values)
-    }
-
-    pub fn get(&self, table_id: TableId, row_id: RowId) -> Result<Option<Row>> {
-        self.get_projected(table_id, row_id, None)
-    }
-
-    pub fn get_projected(
-        &self,
-        table_id: TableId,
-        row_id: RowId,
-        projection: Option<&[usize]>,
-    ) -> Result<Option<Row>> {
-        self.inner
-            .get_projected(&self.db, table_id, row_id, projection)
-    }
-
-    pub fn update(
-        &mut self,
-        table_id: TableId,
-        row_id: RowId,
-        updates: &[(usize, Value)],
-    ) -> Result<bool> {
-        self.inner.update(&self.db, table_id, row_id, updates)
-    }
-
-    pub fn delete(&mut self, table_id: TableId, row_id: RowId) -> Result<bool> {
-        self.inner.delete(&self.db, table_id, row_id)
-    }
-
-    /// Open an Arrow cursor over the half-open row ID range using this transaction's snapshot.
-    /// See [`Transaction::pax_cursor`] for projection and batching behavior.
-    pub fn pax_cursor(
-        &self,
-        table_id: TableId,
-        range: Range<RowId>,
-        projection: Option<&[usize]>,
-        include_row_id: bool,
-    ) -> Result<PaxRangeCursor<'_>> {
-        self.inner
-            .pax_cursor(&self.db, table_id, range, projection, include_row_id)
     }
 
     pub(crate) fn open_owned_pax_cursor(
@@ -1163,64 +1100,6 @@ impl OwnedTransaction {
             leaf_only,
             filter,
         )
-    }
-
-    pub fn scan_arrow(
-        &self,
-        table_id: TableId,
-        range: Range<RowId>,
-        projection: Option<&[usize]>,
-        include_row_id: bool,
-    ) -> Result<Vec<ArrowPaxBatch>> {
-        self.inner
-            .scan_arrow(&self.db, table_id, range, projection, include_row_id)
-    }
-
-    pub fn scan_arrow_streaming(
-        &self,
-        table_id: TableId,
-        range: Range<RowId>,
-        projection: Option<&[usize]>,
-        include_row_id: bool,
-        on_batch: impl FnMut(ArrowPaxBatch) -> Result<bool>,
-    ) -> Result<()> {
-        self.scan_arrow_streaming_with_limit(
-            table_id,
-            range,
-            projection,
-            include_row_id,
-            None,
-            on_batch,
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn scan_arrow_streaming_with_limit(
-        &self,
-        table_id: TableId,
-        range: Range<RowId>,
-        projection: Option<&[usize]>,
-        include_row_id: bool,
-        max_rows: Option<usize>,
-        on_batch: impl FnMut(ArrowPaxBatch) -> Result<bool>,
-    ) -> Result<()> {
-        self.inner.scan_arrow_streaming(
-            &self.db,
-            table_id,
-            range,
-            projection,
-            include_row_id,
-            max_rows,
-            on_batch,
-        )
-    }
-
-    pub fn scan_all_arrow(
-        &self,
-        table_id: TableId,
-        projection: Option<&[usize]>,
-    ) -> Result<Vec<ArrowPaxBatch>> {
-        self.scan_arrow(table_id, RowId(0)..RowId(u64::MAX), projection, false)
     }
 
     pub(crate) fn open_owned_index_scan(
@@ -1325,45 +1204,6 @@ impl OwnedTransaction {
         Ok(Some(rows))
     }
 
-    /// Stream candidate `RowId`s in `[lower, upper)`, invoking callbacks outside index locks.
-    pub fn index_scan_range(
-        &self,
-        index_id: IndexId,
-        lower: &[u8],
-        upper: Option<&[u8]>,
-        on_row_id: impl FnMut(RowId) -> Result<bool>,
-    ) -> Result<()> {
-        self.inner
-            .index_scan_range(&self.db, index_id, lower, upper, on_row_id)
-    }
-
-    pub fn index_get(&self, index_id: IndexId, key_values: &[Value]) -> Result<Vec<RowId>> {
-        self.inner.index_get(&self.db, index_id, key_values)
-    }
-
-    pub fn find_unique_conflict(
-        &self,
-        index_id: IndexId,
-        key_values: &[Value],
-    ) -> Result<Option<RowId>> {
-        self.inner
-            .find_unique_conflict(&self.db, index_id, key_values)
-    }
-
-    pub fn commit(mut self) -> Result<u64> {
-        self.inner.commit(&self.db)
-    }
-
-    /// Commit the transaction and credit any synchronous DBSP spine compactions applied during
-    /// Stage 3 into `stats`.
-    pub fn commit_with_stats(mut self, stats: &AtomicExecutionStats) -> Result<u64> {
-        self.inner.commit_with_stats(&self.db, Some(stats))
-    }
-
-    pub fn abort(mut self) -> Result<()> {
-        self.inner.abort_internal(&self.db)
-    }
-
     /// Finish a read-only transaction without writing a WAL record.
     /// Falls back to normal abort if any writes were performed.
     pub fn finish_readonly(mut self) -> Result<()> {
@@ -1378,13 +1218,5 @@ impl OwnedTransaction {
             .txn_mgr
             .finish_readonly(self.inner.snapshot.own_txn_id);
         Ok(())
-    }
-}
-
-impl Drop for OwnedTransaction {
-    fn drop(&mut self) {
-        if !self.inner.finished {
-            let _ = self.inner.abort_internal(&self.db);
-        }
     }
 }

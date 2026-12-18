@@ -45,7 +45,7 @@ pub struct SpineTopKOp {
 }
 
 impl SpineTopKOp {
-    pub fn new(
+    pub(crate) fn new(
         schema: SchemaRef,
         order_by: Vec<SortKeySpec>,
         limit: usize,

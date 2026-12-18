@@ -159,6 +159,20 @@ fn push_through_ops(
     pipeline_stop: Option<&PipelineStop>,
     sink_fn: &mut dyn FnMut(ExecBatch) -> Result<bool>,
 ) -> Result<Option<StopPosition>> {
+    crate::stack::guarded(|| {
+        push_through_op(batch, ops, op_locals, op_idx, ctx, pipeline_stop, sink_fn)
+    })
+}
+
+fn push_through_op(
+    batch: ExecBatch,
+    ops: &[BoxedOp],
+    op_locals: &mut [LocalStateBox],
+    op_idx: usize,
+    ctx: &ExecContext<'_>,
+    pipeline_stop: Option<&PipelineStop>,
+    sink_fn: &mut dyn FnMut(ExecBatch) -> Result<bool>,
+) -> Result<Option<StopPosition>> {
     if let Some(stop) = stop_before(op_idx, ctx, pipeline_stop) {
         return Ok(Some(stop));
     }

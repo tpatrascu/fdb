@@ -12,9 +12,9 @@ Every SQL statement compiles synchronously on the caller's thread with no async 
 
 ```mermaid
 flowchart TB
-    SQL["SQL text + optional params ($1, $2, ...)"] --> TOK["Tokenizer & Pre-Parser\nsrc/sql/binder.rs (parse_and_bind)"]
+    SQL["SQL text + optional params ($1, $2, ...)"] --> TOK["Tokenizer & Pre-Parser\nsrc/sql/binder/mod.rs (parse_and_bind)"]
     TOK --> PARSE["sqlparser PostgreSqlDialect\nAST Statement"]
-    PARSE --> BIND["Semantic Binder -> HIR\nsrc/sql/binder.rs (BoundStatement, HirExpr)"]
+    PARSE --> BIND["Semantic Binder -> HIR\nsrc/sql/binder/mod.rs (BoundStatement, HirExpr)"]
 
     BIND -- "Query / INSERT..SELECT" --> LOWER["HIR -> Logical IR\nsrc/sql/ir/lower.rs (lower_query -> PlanGraph)"]
     BIND -- "VALUES INSERT / UPDATE / DELETE / DDL / TXN" --> PLAN
@@ -39,48 +39,55 @@ As a query moves through the compiler, column references change representation t
 
 | Stage | Plan Type | Expression Type | Column Addressing | Source Module |
 | :--- | :--- | :--- | :--- | :--- |
-| Parse | `sqlparser::ast::Statement` | `sqlparser::ast::Expr` | Unresolved `Ident` / `CompoundIdentifier` | [`binder.rs`](../src/sql/binder.rs) |
-| Bind (HIR) | `BoundStatement`, `BoundQuery`, `BoundSelect` | `HirExpr` (queries), `BoundExpr` (DML/limits) | `(depth, index)` positional slots in `Scope` (`0` = current, `>= 1` = outer) | [`binder.rs`](../src/sql/binder.rs), [`expr.rs`](../src/sql/expr.rs) |
+| Parse | `sqlparser::ast::Statement` | `sqlparser::ast::Expr` | Unresolved `Ident` / `CompoundIdentifier` | [`binder.rs`](../src/sql/binder/mod.rs) |
+| Bind (HIR) | `BoundStatement`, `BoundQuery`, `BoundSelect` | `HirExpr` (queries), `BoundExpr` (DML/limits) | `(depth, index)` positional slots in `Scope` (`0` = current, `>= 1` = outer) | [`binder.rs`](../src/sql/binder/mod.rs), [`expr.rs`](../src/sql/expr.rs) |
 | Logical IR & Optimizer | `PlanGraph` (DAG of `RelNode` indexed by `NodeId`) | `MirExpr` | Globally unique SSA `ColId` (`c0`, `c1`, ...) | [`ir/mod.rs`](../src/sql/ir/mod.rs), [`ir/lower.rs`](../src/sql/ir/lower.rs) |
-| Physical Plan | `PhysicalPlan`, `PipelinePlan` (`SourceDesc` / `OpDesc` / `SinkDesc`) | `BoundExpr` (OLTP/scan/bounds), `VecExpr` (vectorized ops) | Dense 0-based positional batch/row slot index | [`planner.rs`](../src/sql/planner.rs), [`vec_expr.rs`](../src/exec/vec_expr.rs) |
+| Physical Plan | `PhysicalPlan`, `PipelinePlan` (`SourceDesc` / `OpDesc` / `SinkDesc`) | `BoundExpr` (OLTP/scan/bounds), `VecExpr` (vectorized ops) | Dense 0-based positional batch/row slot index | [`planner.rs`](../src/sql/planner.rs), [`vec_expr.rs`](../src/exec/vec_expr/mod.rs) |
 
 ---
 
-## 2. Parsing and Semantic Binding (`src/sql/binder.rs`)
+## 2. Parsing and Semantic Binding (`src/sql/binder/mod.rs`)
 
 ### Tokenization, Multi-Statement Splitting, and Pre-Parser Interception
 
-[`parse_and_bind`](../src/sql/binder.rs) tokenizes input with `sqlparser::tokenizer::Tokenizer` under `PostgreSqlDialect`. Before invoking `sqlparser::parser::Parser`, it inspects the significant token stream (skipping `Whitespace` and `SemiColon`) to handle statements that `PostgreSqlDialect` does not natively parse or that need custom handling:
+[`parse_and_bind`](../src/sql/binder/mod.rs) tokenizes input with `sqlparser::tokenizer::Tokenizer` under `PostgreSqlDialect`. Before invoking `sqlparser::parser::Parser`, it inspects the significant token stream (skipping `Whitespace` and `SemiColon`) to handle statements that `PostgreSqlDialect` does not natively parse or that need custom handling:
 
 - `CHECKPOINT` -> `BoundStatement::Checkpoint`.
 - `SHOW INDEXES [ON | FROM <table>]` -> `BoundStatement::ShowIndexes`.
 - Nested `EXPLAIN EXPLAIN ...` or `EXPLAIN LOGICAL EXPLAIN ...` -> rejected immediately with `Error::SqlPlan`.
 - `EXPLAIN LOGICAL <statement>` -> strips the first two significant tokens, parses the remaining token slice as a single statement, binds it, and wraps it in `BoundStatement::Explain { mode: ExplainMode::Logical, .. }`.
 
-Everything else passes to `Parser::new(&dialect).with_tokens_with_locations(tokens).parse_statements()`, requiring exactly one statement per `SqlSession::execute` or `prepare` call. Multi-statement scripts (`SqlSession::execute_batch` and `fdb-sql`) split text via [`parse_sql_statements`](../src/sql/binder.rs), which maps `Token::SemiColon` locations back to UTF-8 byte offsets without reserializing literals or identifiers and leaves any trailing lexical error in the final slice so earlier complete statements still execute in order. The REPL uses [`statement_buffer_complete`](../src/sql/binder.rs) to detect complete semicolon-terminated input.
+Everything else passes to `Parser::new(&dialect).with_recursion_limit(384).with_tokens_with_locations(tokens).parse_statements()`, requiring exactly one statement per `SqlSession::execute` or `prepare` call. Multi-statement scripts (`SqlSession::execute_batch` and `fdb-sql`) split text via [`parse_sql_statements`](../src/sql/binder/mod.rs), which maps `Token::SemiColon` locations back to UTF-8 byte offsets without reserializing literals or identifiers and leaves any trailing lexical error in the final slice so earlier complete statements still execute in order. The REPL uses [`statement_buffer_complete`](../src/sql/binder/mod.rs) to detect complete semicolon-terminated input.
 
-`EXPLAIN` modifiers that `fdb` does not execute (`ANALYZE`, `VERBOSE`, `QUERY PLAN`, `ESTIMATE`, `FORMAT ...`, and parenthesized `EXPLAIN (...)` options) are rejected in [`bind_statement`](../src/sql/binder.rs) rather than ignored. Likewise, table modifiers (`TABLESAMPLE`, `WITH` hints, `PARTITION`, time-travel `version`, `WITH ORDINALITY`, `ONLY`/`*`, index directives, JSON path, table-valued function args) are rejected by [`reject_unsupported_table_modifiers`](../src/sql/binder.rs), `WITH RECURSIVE` is rejected in [`bind_query_ctx`](../src/sql/binder.rs), and `LATERAL` derived tables are rejected in [`bind_table_factor_query`](../src/sql/binder.rs).
+`EXPLAIN` modifiers that `fdb` does not execute (`ANALYZE`, `VERBOSE`, `QUERY PLAN`, `ESTIMATE`, `FORMAT ...`, and parenthesized `EXPLAIN (...)` options) are rejected in [`bind_statement`](../src/sql/binder/mod.rs) rather than ignored. Likewise, table modifiers (`TABLESAMPLE`, `WITH` hints, `PARTITION`, time-travel `version`, `WITH ORDINALITY`, `ONLY`/`*`, index directives, JSON path, table-valued function args) are rejected by [`reject_unsupported_table_modifiers`](../src/sql/binder/mod.rs), `WITH RECURSIVE` is rejected in [`bind_query_ctx`](../src/sql/binder/mod.rs), and `LATERAL` derived tables are rejected in [`bind_table_factor_query`](../src/sql/binder/mod.rs).
 
 ### Adversarial AST Complexity Budgets
 
-Before recursing into query or expression ASTs, the binder runs two iterative budget walks so deeply nested or pathological queries fail cleanly with `Error::SqlPlan` instead of overflowing the Rust stack:
+Deeply nested or pathological queries fail with `Error::SqlPlan` instead of overflowing the stack. One budget runs over the tokens before parsing, since the parser itself recurses. Two iterative walks check the AST before the binder descends into it:
 
 | Guard Function | Constant | Limit | Behavior |
 | :--- | :--- | :--- | :--- |
-| [`check_ast_query_budget`](../src/sql/binder.rs) | `MAX_RELATION_NESTING_DEPTH` | `16` | Counts CTEs, parenthesized subqueries, derived tables, and nested joins per path (never reset across query-block boundaries). |
-| [`check_ast_query_budget`](../src/sql/binder.rs) | `MAX_SET_OP_BRANCHES` | `32` | Counts set-operation branches (`UNION`/`INTERSECT`/`EXCEPT`) accumulated along any path. |
-| [`check_ast_expr_budget`](../src/sql/binder.rs) | `MAX_EXPR_DEPTH` | `128` | Counts expression nesting depth. Contiguous flat chains of the same `AND` or `OR` operator do **not** increment depth because [`collect_ast_chain`](../src/sql/binder.rs) + [`fold_balanced_hir`](../src/sql/binder.rs) fold them iteratively into balanced binary trees of height `ceil(log2(N))`. |
-| [`check_ast_expr_budget`](../src/sql/binder.rs) | `MAX_EXPR_NODES` | `8192` | Caps total AST expression nodes per expression root. |
+| [`check_token_budget`](../src/sql/binder/budget.rs) | `MAX_SYNTAX_LEVELS` | `65536` | Bounds the AST depth from the token stream. Commas start a new expression, so bulk `VALUES` and long lists are unaffected. Also applies `MAX_RELATION_NESTING_DEPTH` to joins still waiting for their `ON`, which the parser nests without a limit of its own. |
+| [`check_ast_query_budget`](../src/sql/binder/budget.rs) | `MAX_RELATION_NESTING_DEPTH` | `64` | Counts CTEs, parenthesized subqueries, derived tables, and nested joins per path (never reset across query-block boundaries). |
+| [`check_ast_query_budget`](../src/sql/binder/budget.rs) | `MAX_SET_OP_BRANCHES` | `65` | Counts set-operation branches (`UNION`/`INTERSECT`/`EXCEPT`) accumulated along any path. |
+| [`check_ast_expr_budget`](../src/sql/binder/budget.rs) | `MAX_EXPR_DEPTH` | `128` | Counts expression nesting depth. Contiguous flat chains of the same `AND` or `OR` operator do **not** increment depth because [`collect_ast_chain`](../src/sql/binder/mod.rs) + [`fold_balanced_hir`](../src/sql/binder/mod.rs) fold them iteratively into balanced binary trees of height `ceil(log2(N))`. |
+| [`check_ast_expr_budget`](../src/sql/binder/budget.rs) | `MAX_EXPR_NODES` | `8192` | Caps total AST expression nodes per expression root. |
+| [`BinderCtx::enter_expr`](../src/sql/binder/scope.rs) | `MAX_PATH_EXPR_DEPTH` | `512` | Sums expression depth over all expressions that enclose a subquery. `MAX_EXPR_DEPTH` restarts in each subquery. |
+
+The budgets do not fit every caller's stack, so two mechanisms cover the recursion that remains:
+
+- **Work lists.** Lowering schedules CTEs, derived tables, set operations and expression subqueries on an explicit stack, resolving correlations against the input or grouped columns as appropriate. Topological ordering, validation and dependent join expansion do the same.
+- **Stack segments ([src/stack.rs](../src/stack.rs)).** Parsing and binding run with headroom sized from the token bound. Recursive walks over expressions, subqueries in `JOIN ON` and `ORDER BY`, physical planning and the operator push loop check the remaining stack at every level, and continue on a temporary segment when less than 512 KiB is left. These segments are outside `memory_limit_bytes`.
 
 ### Lexical Scopes, Relations, and `_row_id`
 
-`BinderCtx` tracks a stack of CTE scopes (`cte_scopes: Vec<HashMap<String, CteEntry>>`) and monotonically allocates `CteId` values. When binding a table reference in `FROM`, [`bind_table_factor_query`](../src/sql/binder.rs) checks `ctx.lookup_cte` from innermost to outermost scope before calling [`bind_relation`](../src/sql/binder.rs), which checks base tables (`db.table_id`) and then live materialized views (`db.get_view`).
+`BinderCtx` tracks a stack of CTE scopes (`cte_scopes: Vec<HashMap<String, CteEntry>>`) and monotonically allocates `CteId` values. When binding a table reference in `FROM`, [`bind_table_factor_query`](../src/sql/binder/mod.rs) checks `ctx.lookup_cte` from innermost to outermost scope before calling [`bind_relation`](../src/sql/binder/mod.rs), which checks base tables (`db.table_id`) and then live materialized views (`db.get_view`).
 
 For each base table, `bind_relation` constructs a `BoundRelation` of width `user_col_count + 1`, appending a virtual system column `_row_id` (`DataType::UInt64`, `nullable: false`, `is_system: true`) at local index `user_col_count`. Views, CTEs, and derived tables do not carry `_row_id`. Wildcards (`SELECT *` and `SELECT alias.*`) skip `is_system` columns, and DDL/DML target column lists reject `_row_id`.
 
-Within a `FROM` clause, [`bind_select`](../src/sql/binder.rs) assigns each relation a contiguous `offset` in the combined row. Explicit aliases shadow the underlying table name (`BoundRelation::matches_qualifier` matches only `self.alias`). For `LEFT [OUTER] JOIN`, after binding the `ON` predicate, every column on the right relation is marked `nullable = true` in the scope so downstream clauses and the optimizer know right-side columns can be `NULL`. Comma-separated `FROM` items become `JoinKind::Cross`; mixing comma-joins with explicit `JOIN` clauses on subsequent items is rejected.
+Within a `FROM` clause, [`bind_select`](../src/sql/binder/mod.rs) assigns each relation a contiguous `offset` in the combined row. Explicit aliases shadow the underlying table name (`BoundRelation::matches_qualifier` matches only `self.alias`). For `LEFT [OUTER] JOIN`, after binding the `ON` predicate, every column on the right relation is marked `nullable = true` in the scope so downstream clauses and the optimizer know right-side columns can be `NULL`. Comma-separated `FROM` items become `JoinKind::Cross`; mixing comma-joins with explicit `JOIN` clauses on subsequent items is rejected.
 
-Column lookups walk lexical scopes via [`resolve_unqualified_chain`](../src/sql/binder.rs) and [`resolve_qualified_chain`](../src/sql/binder.rs):
+Column lookups walk lexical scopes via [`resolve_unqualified_chain`](../src/sql/binder/mod.rs) and [`resolve_qualified_chain`](../src/sql/binder/mod.rs):
 
 - Depth `0` searches the current `Scope`; depth `1..=outers.len()` searches enclosing query scopes from innermost outward, producing `HirExpr::ColumnRef { depth, index, name, data_type }`.
 - An ambiguity at any scope level immediately returns an error rather than falling through to an outer scope. A matched table qualifier with a missing column also errors immediately.
@@ -88,12 +95,12 @@ Column lookups walk lexical scopes via [`resolve_unqualified_chain`](../src/sql/
 
 ### Aggregates, Windows, `HAVING`, `ORDER BY`, and Set Operations
 
-`bind_select` determines `is_grouped = has_aggregates || !group_by.is_empty()`, where `has_aggregates` is true if `HAVING` is present or any non-windowed aggregate call appears in `SELECT` or `ORDER BY` (detected by [`expr_contains_aggregate`](../src/sql/binder.rs), which ignores `OVER (...)` functions).
+`bind_select` determines `is_grouped = has_aggregates || !group_by.is_empty()`, where `has_aggregates` is true if `HAVING` is present or any non-windowed aggregate call appears in `SELECT` or `ORDER BY` (detected by [`expr_contains_aggregate`](../src/sql/binder/mod.rs), which ignores `OVER (...)` functions).
 
-- **Post-aggregate binding ([`bind_post_agg_expr`](../src/sql/binder.rs)):** When `is_grouped` is true, `SELECT`, `HAVING`, and `ORDER BY` expressions are bound against the synthetic post-aggregate slot layout `[group_by_0, ..., group_by_{g-1}, __agg_0, ..., __agg_{a-1}]`. Identical `HirAggregate` calls are deduplicated via [`push_or_find_agg`](../src/sql/binder.rs) (so `SELECT SUM(x)` and `HAVING SUM(x) >= 100` share a single aggregate slot). Subqueries inside post-aggregate expressions are bound against the `FROM` scope and then rewritten by [`remap_post_agg_subquery_depth1`](../src/sql/binder.rs) so depth-1 outer references point to matching `group_by` slots (non-grouped outer column references are rejected).
-- **Window functions:** Allowed only when `ExprFlags::allow_windows` is true (`SELECT` and `ORDER BY`, never `WHERE`, `GROUP BY`, `HAVING`, or nested inside another window). Post-aggregate windows such as `RANK() OVER (ORDER BY SUM(amount) DESC)` are bound by [`bind_window_function_post_agg`](../src/sql/binder.rs).
-- **`ORDER BY` resolution:** On `SELECT`, each item tries a 1-based output ordinal ([`try_order_by_ordinal`](../src/sql/binder.rs)), then an output column alias ([`try_order_by_alias`](../src/sql/binder.rs)), and otherwise binds as an expression against the post-aggregate or `FROM` scope. If the expression is not already in `select_exprs[..output_columns.len()]`, it is rejected on `SELECT DISTINCT` and otherwise appended as a hidden sort column at the tail of `select_exprs` (trimmed later in `ir/lower.rs`). Default null ordering follows PostgreSQL: `ASC` defaults to `NULLS LAST` (`nulls_first = false`), `DESC` defaults to `NULLS FIRST` (`nulls_first = true`).
-- **Set operations ([`bind_set_expr`](../src/sql/binder.rs)):** Supports `UNION`, `UNION ALL`, `INTERSECT`, and `EXCEPT`/`MINUS` (`INTERSECT ALL` and `EXCEPT ALL` are rejected). Both branches must have equal column counts; column types are unified pairwise via [`unify_column_types`](../src/sql/binder.rs) (resolving untyped `NULL`s against the typed branch, promoting numeric pairs, and unifying `Timestamp` + `VarChar` -> `Timestamp`), while output column names come from the left branch.
+- **Post-aggregate binding ([`bind_post_agg_expr`](../src/sql/binder/mod.rs)):** When `is_grouped` is true, `SELECT`, `HAVING`, and `ORDER BY` expressions are bound against the synthetic post-aggregate slot layout `[group_by_0, ..., group_by_{g-1}, __agg_0, ..., __agg_{a-1}]`. Identical `HirAggregate` calls are deduplicated via [`push_or_find_agg`](../src/sql/binder/mod.rs) (so `SELECT SUM(x)` and `HAVING SUM(x) >= 100` share a single aggregate slot). Subqueries inside post-aggregate expressions are bound against the `FROM` scope and then rewritten by [`remap_post_agg_subquery_depth1`](../src/sql/binder/mod.rs) so depth-1 outer references point to matching `group_by` slots (non-grouped outer column references are rejected).
+- **Window functions:** Allowed only when `ExprFlags::allow_windows` is true (`SELECT` and `ORDER BY`, never `WHERE`, `GROUP BY`, `HAVING`, or nested inside another window). Post-aggregate windows such as `RANK() OVER (ORDER BY SUM(amount) DESC)` are bound by [`bind_window_function_post_agg`](../src/sql/binder/mod.rs).
+- **`ORDER BY` resolution:** On `SELECT`, each item tries a 1-based output ordinal ([`try_order_by_ordinal`](../src/sql/binder/mod.rs)), then an output column alias ([`try_order_by_alias`](../src/sql/binder/mod.rs)), and otherwise binds as an expression against the post-aggregate or `FROM` scope. If the expression is not already in `select_exprs[..output_columns.len()]`, it is rejected on `SELECT DISTINCT` and otherwise appended as a hidden sort column at the tail of `select_exprs` (trimmed later in `ir/lower.rs`). Default null ordering follows PostgreSQL: `ASC` defaults to `NULLS LAST` (`nulls_first = false`), `DESC` defaults to `NULLS FIRST` (`nulls_first = true`).
+- **Set operations ([`bind_set_expr`](../src/sql/binder/mod.rs)):** Supports `UNION`, `UNION ALL`, `INTERSECT`, and `EXCEPT`/`MINUS` (`INTERSECT ALL` and `EXCEPT ALL` are rejected). Both branches must have equal column counts; column types are unified pairwise via [`unify_column_types`](../src/sql/binder/mod.rs) (resolving untyped `NULL`s against the typed branch, promoting numeric pairs, and unifying `Timestamp` + `VarChar` -> `Timestamp`), while output column names come from the left branch.
 - **Materialized views ([`src/sql/views.rs`](../src/sql/views.rs)):** `CREATE MATERIALIZED VIEW [IF NOT EXISTS] <name> [REFRESH SYNC | ASYNC] AS <query>` binds its query to `BoundQuery` (HIR), lowers it into `PlanGraph`, optimizes it through the stratified optimizer (with `enable_access_paths = false`), validates DBSP incrementalizability (`validate_dbsp_plan`), and compiles it via `lower_plan_graph_to_circuit` into a live spine-backed `MaterializedView` (`DbspCircuit`). `EXPLAIN DBSP <query>` runs the same lowering and prints the compiled `DbspCircuit` topology without registering a view.
 
 ---
@@ -104,7 +111,7 @@ Column lookups walk lexical scopes via [`resolve_unqualified_chain`](../src/sql/
 
 [`sql_data_type_to_fdb`](../src/sql/types.rs) maps parsed SQL types (including `Custom` type names) into the nine `fdb::DataType` variants (`Bool`, `Int32`, `Int64`, `UInt64`, `Float32`, `Float64`, `Timestamp`, `VarChar`, `VarBytes`). Identifiers are folded with [`normalize_ident`](../src/sql/types.rs) (unquoted -> ASCII lowercase; quoted -> exact case).
 
-Numeric literals in [`bind_literal_value_hir`](../src/sql/binder.rs) are typed by trying `i64::parse`, then `u64::parse`, then `f64::parse`. Hex literals (`X'...'`) decode to `Value::VarBytes`. Typed string literals (`TIMESTAMP '...'`, `INT '...'`, etc.) are coerced at bind time via [`coerce_value`](../src/sql/types.rs). Positional parameters `$1`, `$2`, ... bind to 0-based `Param { index: n - 1 }` with `inferred_type() == None` (resolved dynamically at runtime).
+Numeric literals in [`bind_literal_value_hir`](../src/sql/binder/mod.rs) are typed by trying `i64::parse`, then `u64::parse`, then `f64::parse`. Hex literals (`X'...'`) decode to `Value::VarBytes`. Typed string literals (`TIMESTAMP '...'`, `INT '...'`, etc.) are coerced at bind time via [`coerce_value`](../src/sql/types.rs). Positional parameters `$1`, `$2`, ... bind to 0-based `Param { index: n - 1 }` with `inferred_type() == None` (resolved dynamically at runtime).
 
 ### Numeric Promotion (`promote_numeric_type`)
 
@@ -202,7 +209,7 @@ pub struct PlanGraph {
    - `UNION` -> `Distinct(UnionAll([A, B]))`
    - `EXCEPT` -> Z-set algebra `Distinct(UnionAll([Distinct(A), Negate(Distinct(B))]))`
    - `INTERSECT` -> `Project(Distinct(Join(Semi, A, B, eq_keys = all cols with null_safe = true)))`
-3. **`SELECT` pipeline (`lower_select`):**
+3. **`SELECT` pipeline ([`lower/work.rs`](../src/sql/ir/lower/work.rs)):**
    - `FROM` / `JOIN` (`lower_from`): Lowers base tables with all user columns plus `_row_id` (dead columns are pruned in Phase 2). Extracts immediate equi-join keys via [`try_extract_join_eq_key`](../src/sql/ir/lower.rs). Subqueries inside `INNER`/`CROSS JOIN ... ON` split pure conjuncts into `Join` and run subquery conjuncts on top via `lower_where_filter` + a trimming `Project`; subqueries inside `LEFT JOIN ... ON` rewrite `A LEFT JOIN B ON P(a, b)` into `Apply(Left, A, Filter(P'(a, b), B))` using [`shift_on_hir_for_left_apply`](../src/sql/ir/lower.rs).
    - `WHERE` / `HAVING` (`lower_where_filter`): Splits top-level `AND` conjuncts. Top-level `[NOT] EXISTS` becomes `Apply(Semi)` / `Apply(Anti)`. Top-level `lhs [NOT] IN (subq)` becomes `Apply(Semi)` / `Apply(Anti)` with a filter on `inner`: for `IN`, `lhs = rhs`; for `NOT IN`, null-aware `lhs = rhs OR lhs IS NULL OR rhs IS NULL` (omitting `IS NULL` disjuncts when the respective side is statically non-nullable). Subqueries inside arbitrary expressions (`OR`, `CASE`, `SELECT`, `ORDER BY`, aggregate args) are extracted by `lower_expr_with_subqueries` into `Apply(Single { out_col })` (scalar subquery) or `Apply(Mark { out_col, is_in, predicate })` (`EXISTS`/`IN` in expression position), replacing the subquery expression with `MirExpr::Col(out_col)`.
    - `GROUP BY` & `Aggregate` (`lower_group_by_and_agg`): Non-column `GROUP BY` expressions are computed in a pre-Aggregate `Project` so `Aggregate::group_by` contains only `ColId`s.
@@ -215,7 +222,7 @@ pub struct PlanGraph {
 [`validate(graph, allow_apply)`](../src/sql/ir/validate.rs) enforces five invariants and runs after **every** individual optimizer sub-pass by default (`OptimizeConfig::validate_each_pass = true`):
 
 1. **Acyclicity & bounds:** `graph.topological_order()` succeeds (no cycles, all `NodeId`s in bounds) and every `ColId` in every node schema and `graph.output_cols` is in bounds and produced by `graph.root`.
-2. **Lexical scope check (`validate_scope_rec`):** Walks top-down, propagating enclosing `Apply::correlated_cols` into inner subtrees. Every `ColId` referenced in any expression must be in the node's child schema(s) or in `enclosing_corr`; for `Join`, `eq_keys[i].left` may reference only `left` (or `enclosing_corr`) and `eq_keys[i].right` only `right` (or `enclosing_corr`).
+2. **Lexical scope check (`validate_scope`):** Walks top-down, propagating enclosing `Apply::correlated_cols` into inner subtrees. Every `ColId` referenced in any expression must be in the node's child schema(s) or in `enclosing_corr`; for `Join`, `eq_keys[i].left` may reference only `left` (or `enclosing_corr`) and `eq_keys[i].right` only `right` (or `enclosing_corr`).
 3. **SSA single-definition uniqueness & disjoint join schemas:** No node may output duplicate `ColId`s; no newly minted `ColId` (not passed through from a child) may be defined by more than one reachable node; binary `Join` children must have strictly disjoint output `ColId` sets.
 4. **Arity & type consistency:** Every `Values` row length equals `cols.len()`; every `UnionAll` child has the exact column count and `DataType` sequence of `output_cols`; every `JoinKind::Mark` has `mark_col.is_some()`.
 5. **`Apply` elimination:** When `allow_apply == false` (every check after Phase 1 decorrelation), any remaining `RelNode::Apply` fails validation.
@@ -271,9 +278,9 @@ flowchart LR
 | Correlated `Window` inside subquery | Handled (Case 3) | Prepends `D` columns to `Window::partition_by`. |
 | Correlated `ORDER BY` with `LIMIT` and/or `OFFSET` | Handled (Case 3) | Rewrites per-outer-row slicing to `Window(ROW_NUMBER() OVER (PARTITION BY D ORDER BY ...))` -> `Filter(rn > offset AND rn <= offset + limit)` -> `Project` dropping `rn`. Unbounded correlated `ORDER BY` (no `LIMIT`/`OFFSET`) drops the `TopK`. |
 | Correlated `VALUES` inside subquery | Handled (Case 3) | 0 rows -> `Empty`; 1 row -> `Project` over `D`; > 1 rows -> `UnionAll` of `Project`s over `D`. |
-| `LATERAL` derived tables in `FROM` | Rejected at bind time | `Error::SqlPlan("LATERAL derived tables are not yet supported")` ([`binder.rs`](../src/sql/binder.rs)). |
-| Subqueries in `VALUES`, `GROUP BY`, `LIMIT`/`OFFSET`, DML scalar targets, or set-op `ORDER BY` | Rejected at bind time | Disallowed by `ExprFlags::VALUES` / `ExprFlags::SCALAR_ONLY` / `bind_expr_no_scope` ([`binder.rs`](../src/sql/binder.rs)). |
-| Multi-column scalar or `IN (SELECT ...)` subqueries | Rejected at bind time | Must return exactly 1 column ([`binder.rs`](../src/sql/binder.rs)). |
+| `LATERAL` derived tables in `FROM` | Rejected at bind time | `Error::SqlPlan("LATERAL derived tables are not yet supported")` ([`binder.rs`](../src/sql/binder/mod.rs)). |
+| Subqueries in `VALUES`, `GROUP BY`, `LIMIT`/`OFFSET`, DML scalar targets, or set-op `ORDER BY` | Rejected at bind time | Disallowed by `ExprFlags::VALUES` / `ExprFlags::SCALAR_ONLY` / `bind_expr_no_scope` ([`binder.rs`](../src/sql/binder/mod.rs)). |
+| Multi-column scalar or `IN (SELECT ...)` subqueries | Rejected at bind time | Must return exactly 1 column ([`binder.rs`](../src/sql/binder/mod.rs)). |
 | Correlated reference inside a node with no pushdown rule (e.g., `Scan` carrying an outer ref directly, `ViewScan`, `Empty`, or residual `Apply`) | Rejected in decorrelator | `Error::SqlPlan("cannot decorrelate subquery containing ...")` ([`decorrelate.rs`](../src/sql/opt/decorrelate.rs)). Under normal lowering, `Scan` filters start in a parent `Filter` node so this catch-all is defensive. |
 
 ---
@@ -557,7 +564,7 @@ ORDER BY total_spend DESC;
 
 ### Stage-by-Stage Trace
 
-1. **Parse & Bind ([`binder.rs`](../src/sql/binder.rs)):**
+1. **Parse & Bind ([`binder.rs`](../src/sql/binder/mod.rs)):**
    - `parse_and_bind` parses a single `ast::Statement::Query` under `PostgreSqlDialect`.
    - `bind_select` binds `customers` (alias `c`, offset `0`, width `4`: `[id, region, tier, _row_id]`) joined (`JoinKind::Inner`) to `orders` (alias `o`, offset `4`, width `5`: `[order_id, customer_id, status, amount, _row_id]`).
    - `ON c.id = o.customer_id` binds to `ColumnRef(0, 0) = ColumnRef(0, 5)`.

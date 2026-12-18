@@ -12,6 +12,7 @@ arrow-ord = "60"
 arrow-schema = "60"
 arrow-select = "60"
 sqlparser = "0.64"
+stacker = "0.1"
 
 [lib]
 name = "fdb"

@@ -1617,6 +1617,7 @@ fn drain_cdc_stream(
     }
     out
 }
+type CdcHistory = Vec<(u64, Option<ZSet<RowTuple>>)>;
 
 /// A database with `rows` single-row transactions in a rotating multi-segment CDC log, flushed
 /// and checkpointed so the frames live *only* in `cdc/` and no WAL tail can refill them.
@@ -1625,10 +1626,7 @@ fn drain_cdc_stream(
 /// history: with no slot and no subscribed view nothing pins the log, so segment GC reclaims
 /// each sealed segment as soon as `checkpoint()` flushes it, and this fixture would hand back an
 /// already-expired stream.
-fn cdc_history_fixture(
-    dir: &Path,
-    rows: i64,
-) -> (DbConfig, TableId, Vec<(u64, Option<ZSet<RowTuple>>)>) {
+fn cdc_history_fixture(dir: &Path, rows: i64) -> (DbConfig, TableId, CdcHistory) {
     let cfg = DbConfig {
         page_size: 8192,
         sync_on_commit: true,

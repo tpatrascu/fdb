@@ -8,7 +8,7 @@ For error handling when validation fails, see the [error reference](ERRORS.md). 
 
 ## Configuration Hierarchy and Open-Time Lifecycle
 
-Embedded callers pass a [`DbConfig`](../src/db.rs) to `Database::open(dir, config)`. `DbConfig` embeds four subsystem structs:
+Embedded callers pass a [`DbConfig`](../src/db/mod.rs) to `Database::open(dir, config)`. `DbConfig` embeds four subsystem structs:
 
 - [`GroupCommitConfig`](../src/wal/manager.rs) (`DbConfig::group_commit`) — WAL sync coalescing and write-only auto-spill thresholds.
 - [`HintSweeperConfig`](../src/mvcc/hint_sweeper.rs) (`DbConfig::hint_sweeper`) — quiet-read and background MVCC visibility hint stamping.
@@ -19,7 +19,7 @@ Two additional lower-level config structs exist for direct API and contributor u
 
 ### Validation, Persistence Override, and Clamping Order
 
-When `Database::open` executes in [`db.rs`](../src/db.rs), settings are validated, overridden from disk (if reopening), and clamped by individual subsystems in a strict order:
+When `Database::open` executes in [`db.rs`](../src/db/mod.rs), settings are validated, overridden from disk (if reopening), and clamped by individual subsystems in a strict order:
 
 ```mermaid
 flowchart TD
@@ -45,7 +45,7 @@ flowchart TD
 
 ---
 
-## Top-Level `DbConfig` ([`db.rs`](../src/db.rs))
+## Top-Level `DbConfig` ([`db.rs`](../src/db/mod.rs))
 
 Re-exported at the crate root as `fdb::DbConfig` ([`lib.rs`](../src/lib.rs)).
 
@@ -83,7 +83,7 @@ Defined in [`wal/manager.rs`](../src/wal/manager.rs) and re-exported as `fdb::Gr
 ### Behavioral Details and Tuning
 
 - **`enabled`**:
-  - When `true` (default), `Database::execute_commit_stages` ([`db.rs`](../src/db.rs)) releases `commit_assign_lock` immediately after buffering `LogicalDeltaChunk` + `TxnCommit` records (Stage 1), allowing concurrent committers to share a single `fdatasync` epoch in `WalManager::sync_up_to_impl` (Stage 2).
+  - When `true` (default), `Database::execute_commit_stages` ([`db.rs`](../src/db/mod.rs)) releases `commit_assign_lock` immediately after buffering `LogicalDeltaChunk` + `TxnCommit` records (Stage 1), allowing concurrent committers to share a single `fdatasync` epoch in `WalManager::sync_up_to_impl` (Stage 2).
   - When `false`, `serialize_sync = true` holds `commit_assign_lock` across Stage 2, bypasses `WalManager`'s leader/follower epoch coordinator, and takes the serialized view fallback path when materialized views are updated. Primarily useful for A/B latency benchmarking or strict deterministic commit serialization.
 - **`max_delay_us` and `max_batch_size`**:
   - With `max_delay_us = 0`, single-threaded commits incur zero intentional delay; concurrent commits still piggyback on any in-flight `fdatasync` epoch naturally.

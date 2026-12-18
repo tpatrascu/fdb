@@ -328,12 +328,11 @@ pub(crate) fn splitmix64(mut x: u64) -> u64 {
 #[inline]
 pub(crate) fn hash_bytes_seeded(bytes: &[u8], seed: u64) -> u64 {
     let mut h = seed ^ ((bytes.len() as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
-    let mut chunks = bytes.chunks_exact(8);
-    for chunk in &mut chunks {
-        let v = u64::from_le_bytes(chunk.try_into().unwrap());
+    let (chunks, rem) = bytes.as_chunks::<8>();
+    for &chunk in chunks {
+        let v = u64::from_le_bytes(chunk);
         h = splitmix64(h ^ v);
     }
-    let rem = chunks.remainder();
     if !rem.is_empty() {
         let mut tail = 0u64;
         for (i, &b) in rem.iter().enumerate() {

@@ -476,599 +476,602 @@ fn push_dependent_join(
     node_id: NodeId,
     memo: &mut DependentJoinMemo,
 ) -> Result<DependentJoinResult> {
-    let orig_out_cols = orig_schemas[node_id.0 as usize].clone();
-
-    // Memoization hit on a shared DAG node (e.g., correlated CTE referenced multiple times,
-    // or a correlated inner Apply's outer/domain subgraph): clone its output schema via a
-    // single renaming Project so the shared decorrelated subgraph stays SSA-valid.
-    if let Some((memo_node, memo_d, memo_out)) = memo.get(&node_id).cloned() {
-        let fresh_d: Vec<ColId> = memo_d
-            .iter()
-            .map(|&dc| {
-                let info = graph.col_info(dc).clone();
-                graph.mint_col(info.name, info.data_type, info.nullable)
-            })
-            .collect();
-        let fresh_out: Vec<ColId> = memo_out
-            .iter()
-            .map(|&oc| {
-                let info = graph.col_info(oc).clone();
-                graph.mint_col(info.name, info.data_type, info.nullable)
-            })
-            .collect();
-        let mut exprs: Vec<(ColId, MirExpr)> = fresh_d
-            .iter()
-            .zip(memo_d.iter())
-            .map(|(&fc, &mc)| (fc, MirExpr::Col(mc)))
-            .collect();
-        exprs.extend(
-            fresh_out
-                .iter()
-                .zip(memo_out.iter())
-                .map(|(&fc, &mc)| (fc, MirExpr::Col(mc))),
-        );
-        let proj = graph.add_node(RelNode::Project {
-            input: memo_node,
-            exprs,
-        });
-        let out_remap: BTreeMap<ColId, ColId> = orig_out_cols
-            .iter()
-            .copied()
-            .zip(fresh_out.iter().copied())
-            .collect();
-        return Ok((proj, fresh_d, fresh_out, out_remap));
+    // Decide which children need a domain at entry, before a shared child
+    // can change the memo. Finish frames consume results in original input order.
+    #[derive(PartialEq)]
+    enum Side {
+        Both,
+        Left,
+        Right,
     }
-
-    let corr_keys: BTreeSet<ColId> = corr_map.keys().copied().collect();
-
-    // Base case: subtree has zero references to correlated outer columns.
-    if !subtree_uses_any(graph, node_id, &corr_keys) {
-        let (d_ref, d_fresh) = clone_domain_ref(graph, d_node, d_cols);
-        let joined = graph.add_node(RelNode::Join {
-            left: d_ref,
-            right: node_id,
-            kind: JoinKind::Cross,
-            mark_col: None,
-            eq_keys: Vec::new(),
-            residual: Vec::new(),
-        });
-        memo.insert(node_id, (joined, d_fresh.clone(), orig_out_cols.clone()));
-        return Ok((joined, d_fresh, orig_out_cols, BTreeMap::new()));
+    enum Task {
+        Visit(NodeId),
+        Finish(NodeId, usize, Side),
     }
+    let corr_keys: BTreeSet<_> = corr_map.keys().copied().collect();
+    let mut work = vec![Task::Visit(node_id)];
+    let mut built = Vec::new();
+    while let Some(task) = work.pop() {
+        let (node_id, start, side) = match task {
+            Task::Finish(id, start, side) => (id, start, side),
+            Task::Visit(node_id) => {
+                let orig_out_cols = orig_schemas[node_id.0 as usize].clone();
 
-    let (res_node, res_d, res_out, res_remap) = match graph.node(node_id).clone() {
-        RelNode::Filter { input, predicates } => {
-            if !subtree_uses_any(graph, input, &corr_keys) && !memo.contains_key(&input) {
-                // Directly join `D` with `input` using the remapped filter predicates!
-                let (d_ref, d_fresh) = clone_domain_ref(graph, d_node, d_cols);
-                let local_map: BTreeMap<ColId, ColId> = corr_map
-                    .keys()
-                    .copied()
-                    .zip(d_fresh.iter().copied())
-                    .collect();
-                let remapped: Vec<MirExpr> = predicates
-                    .iter()
-                    .map(|p| p.remap_cols(&local_map))
-                    .collect();
-                let left_set: BTreeSet<ColId> = d_fresh.iter().copied().collect();
-                let right_set: BTreeSet<ColId> =
-                    orig_schemas[input.0 as usize].iter().copied().collect();
-                let (eq_keys, residual) = split_join_preds(remapped, &left_set, &right_set);
-                let joined = graph.add_node(RelNode::Join {
-                    left: d_ref,
-                    right: input,
-                    kind: JoinKind::Inner,
-                    mark_col: None,
-                    eq_keys,
-                    residual,
-                });
-                (joined, d_fresh, orig_out_cols, BTreeMap::new())
-            } else {
-                let (child, cur_d, child_cols, child_remap) = push_dependent_join(
-                    graph,
-                    orig_schemas,
-                    d_node,
-                    d_cols,
-                    corr_map,
-                    input,
-                    memo,
-                )?;
-                let local_map = build_local_map(corr_map, &cur_d, &child_remap);
-                let remapped: Vec<MirExpr> = predicates
-                    .iter()
-                    .map(|p| p.remap_cols(&local_map))
-                    .collect();
-                let filt = graph.add_node(RelNode::Filter {
-                    input: child,
-                    predicates: remapped,
-                });
-                (filt, cur_d, child_cols, child_remap)
-            }
-        }
-        RelNode::Project { input, exprs } => {
-            let (child, cur_d, _, child_remap) =
-                push_dependent_join(graph, orig_schemas, d_node, d_cols, corr_map, input, memo)?;
-            let local_map = build_local_map(corr_map, &cur_d, &child_remap);
-            let mut new_exprs: Vec<(ColId, MirExpr)> =
-                cur_d.iter().map(|&dc| (dc, MirExpr::Col(dc))).collect();
-            let mut out_cols = Vec::with_capacity(exprs.len());
-            let mut out_remap = BTreeMap::new();
-            let mut used_passthru = BTreeSet::new();
-            for (c, e) in exprs {
-                let remapped_e = e.remap_cols(&local_map);
-                let out_c = if let Some(&remapped_c) = child_remap.get(&c) {
-                    if matches!(&remapped_e, MirExpr::Col(rc) if *rc == remapped_c)
-                        && used_passthru.insert(remapped_c)
-                    {
-                        out_remap.insert(c, remapped_c);
-                        remapped_c
-                    } else {
-                        let info = graph.col_info(c).clone();
-                        let fc = graph.mint_col(info.name, info.data_type, info.nullable);
-                        out_remap.insert(c, fc);
-                        fc
-                    }
-                } else {
-                    c
-                };
-                out_cols.push(out_c);
-                new_exprs.push((out_c, remapped_e));
-            }
-            let proj = graph.add_node(RelNode::Project {
-                input: child,
-                exprs: new_exprs,
-            });
-            (proj, cur_d, out_cols, out_remap)
-        }
-        RelNode::Aggregate {
-            input,
-            group_by,
-            aggs,
-        } => {
-            let (child, cur_d, _, child_remap) =
-                push_dependent_join(graph, orig_schemas, d_node, d_cols, corr_map, input, memo)?;
-            let local_map = build_local_map(corr_map, &cur_d, &child_remap);
-
-            let remapped_group_by: Vec<ColId> = group_by
-                .iter()
-                .map(|g| child_remap.get(g).copied().unwrap_or(*g))
-                .collect();
-            let mut new_group_by = cur_d.clone();
-            new_group_by.extend_from_slice(&remapped_group_by);
-
-            if group_by.is_empty() {
-                // Ungrouped scalar aggregate: preserve exact SQL empty-group defaults
-                // (`COUNT`/`COUNT(*)` -> 0, others -> NULL) by left-joining `D` with the grouped aggregate.
-                let mut raw_aggs = Vec::with_capacity(aggs.len());
-                let mut post_proj_exprs = Vec::new();
-                let mut agg_out_cols = Vec::with_capacity(aggs.len());
-                for (orig_cid, a) in aggs {
-                    let remapped = a.remap_cols(&local_map);
-                    agg_out_cols.push(orig_cid);
-                    if matches!(remapped.kind, AggKind::CountStar | AggKind::Count) {
-                        let raw_cid = graph.mint_col(
-                            format!("__raw_{}", graph.col_info(orig_cid).name),
-                            remapped.output_type,
-                            true,
-                        );
-                        raw_aggs.push((raw_cid, remapped));
-                        post_proj_exprs.push((
-                            orig_cid,
-                            MirExpr::ScalarFunc {
-                                func: ScalarFunc::Coalesce,
-                                args: vec![
-                                    MirExpr::Col(raw_cid),
-                                    MirExpr::Literal(Value::Int64(0)),
-                                ],
-                            },
-                        ));
-                    } else {
-                        raw_aggs.push((orig_cid, remapped));
-                        post_proj_exprs.push((orig_cid, MirExpr::Col(orig_cid)));
-                    }
-                }
-                let agg_node = graph.add_node(RelNode::Aggregate {
-                    input: child,
-                    group_by: new_group_by,
-                    aggs: raw_aggs,
-                });
-                let (d_left, d_left_cols) = clone_domain_ref(graph, d_node, d_cols);
-                let eq_keys: Vec<JoinEqKey> = d_left_cols
-                    .iter()
-                    .zip(cur_d.iter())
-                    .map(|(&l, &r)| JoinEqKey {
-                        left: MirExpr::Col(l),
-                        right: MirExpr::Col(r),
-                        null_safe: true,
-                    })
-                    .collect();
-                let lj = graph.add_node(RelNode::Join {
-                    left: d_left,
-                    right: agg_node,
-                    kind: JoinKind::Left,
-                    mark_col: None,
-                    eq_keys,
-                    residual: Vec::new(),
-                });
-                let mut final_proj: Vec<(ColId, MirExpr)> = d_left_cols
-                    .iter()
-                    .map(|&dc| (dc, MirExpr::Col(dc)))
-                    .collect();
-                final_proj.extend(post_proj_exprs);
-                let proj = graph.add_node(RelNode::Project {
-                    input: lj,
-                    exprs: final_proj,
-                });
-                (proj, d_left_cols, agg_out_cols, BTreeMap::new())
-            } else {
-                let remapped_aggs: Vec<_> = aggs
-                    .into_iter()
-                    .map(|(c, a)| (c, a.remap_cols(&local_map)))
-                    .collect();
-                let mut out_cols = remapped_group_by.clone();
-                out_cols.extend(remapped_aggs.iter().map(|(c, _)| *c));
-                let mut out_remap = BTreeMap::new();
-                for (&orig_g, &new_g) in group_by.iter().zip(remapped_group_by.iter()) {
-                    if orig_g != new_g {
-                        out_remap.insert(orig_g, new_g);
-                    }
-                }
-                let agg_node = graph.add_node(RelNode::Aggregate {
-                    input: child,
-                    group_by: new_group_by,
-                    aggs: remapped_aggs,
-                });
-                (agg_node, cur_d, out_cols, out_remap)
-            }
-        }
-        RelNode::Distinct { input } => {
-            let (child, cur_d, child_cols, child_remap) =
-                push_dependent_join(graph, orig_schemas, d_node, d_cols, corr_map, input, memo)?;
-            let dist = graph.add_node(RelNode::Distinct { input: child });
-            (dist, cur_d, child_cols, child_remap)
-        }
-        RelNode::Negate { input } => {
-            let (child, cur_d, child_cols, child_remap) =
-                push_dependent_join(graph, orig_schemas, d_node, d_cols, corr_map, input, memo)?;
-            let neg = graph.add_node(RelNode::Negate { input: child });
-            (neg, cur_d, child_cols, child_remap)
-        }
-        RelNode::UnionAll {
-            inputs,
-            output_cols,
-        } => {
-            let mut new_inputs = Vec::with_capacity(inputs.len());
-            for branch in inputs {
-                let (nb, _, _, _) = push_dependent_join(
-                    graph,
-                    orig_schemas,
-                    d_node,
-                    d_cols,
-                    corr_map,
-                    branch,
-                    memo,
-                )?;
-                new_inputs.push(nb);
-            }
-            let u_d_cols: Vec<ColId> = d_cols
-                .iter()
-                .map(|&dc| {
-                    let info = graph.col_info(dc).clone();
-                    graph.mint_col(info.name, info.data_type, info.nullable)
-                })
-                .collect();
-            let mut new_out = u_d_cols.clone();
-            new_out.extend_from_slice(&output_cols);
-            let u = graph.add_node(RelNode::UnionAll {
-                inputs: new_inputs,
-                output_cols: new_out,
-            });
-            (u, u_d_cols, output_cols, BTreeMap::new())
-        }
-        RelNode::Join {
-            left,
-            right,
-            kind,
-            mark_col,
-            eq_keys,
-            residual,
-        } => {
-            let l_corr = subtree_uses_any(graph, left, &corr_keys);
-            let r_corr = subtree_uses_any(graph, right, &corr_keys);
-            let eq_left_corr = eq_keys.iter().any(|k| expr_uses_any(&k.left, &corr_keys));
-            let eq_right_corr = eq_keys.iter().any(|k| expr_uses_any(&k.right, &corr_keys));
-            if l_corr && !r_corr && !eq_right_corr && !memo.contains_key(&right) {
-                let (nl, dl, _, l_remap) =
-                    push_dependent_join(graph, orig_schemas, d_node, d_cols, corr_map, left, memo)?;
-                let local_map = build_local_map(corr_map, &dl, &l_remap);
-                let new_eq: Vec<JoinEqKey> = eq_keys
-                    .into_iter()
-                    .map(|k| JoinEqKey {
-                        left: k.left.remap_cols(&local_map),
-                        right: k.right,
-                        null_safe: k.null_safe,
-                    })
-                    .collect();
-                let new_res: Vec<MirExpr> = residual
-                    .into_iter()
-                    .map(|r| r.remap_cols(&local_map))
-                    .collect();
-                let out_cols: Vec<ColId> = orig_out_cols
-                    .iter()
-                    .map(|c| l_remap.get(c).copied().unwrap_or(*c))
-                    .collect();
-                let j = graph.add_node(RelNode::Join {
-                    left: nl,
-                    right,
-                    kind,
-                    mark_col,
-                    eq_keys: new_eq,
-                    residual: new_res,
-                });
-                (j, dl, out_cols, l_remap)
-            } else if !l_corr
-                && r_corr
-                && matches!(kind, JoinKind::Inner | JoinKind::Cross)
-                && !eq_left_corr
-                && !memo.contains_key(&left)
-            {
-                let (nr, dr, _, r_remap) = push_dependent_join(
-                    graph,
-                    orig_schemas,
-                    d_node,
-                    d_cols,
-                    corr_map,
-                    right,
-                    memo,
-                )?;
-                let local_map = build_local_map(corr_map, &dr, &r_remap);
-                let new_eq: Vec<JoinEqKey> = eq_keys
-                    .into_iter()
-                    .map(|k| JoinEqKey {
-                        left: k.left,
-                        right: k.right.remap_cols(&local_map),
-                        null_safe: k.null_safe,
-                    })
-                    .collect();
-                let new_res: Vec<MirExpr> = residual
-                    .into_iter()
-                    .map(|r| r.remap_cols(&local_map))
-                    .collect();
-                let out_cols: Vec<ColId> = orig_out_cols
-                    .iter()
-                    .map(|c| r_remap.get(c).copied().unwrap_or(*c))
-                    .collect();
-                let j = graph.add_node(RelNode::Join {
-                    left,
-                    right: nr,
-                    kind,
-                    mark_col,
-                    eq_keys: new_eq,
-                    residual: new_res,
-                });
-                // Reorder output columns so domain columns `dr` are strictly at the front
-                // (`dr ++ out_cols`), preserving positional alignment under `UnionAll`.
-                let mut proj_exprs: Vec<(ColId, MirExpr)> =
-                    dr.iter().map(|&dc| (dc, MirExpr::Col(dc))).collect();
-                proj_exprs.extend(out_cols.iter().map(|&c| (c, MirExpr::Col(c))));
-                let proj = graph.add_node(RelNode::Project {
-                    input: j,
-                    exprs: proj_exprs,
-                });
-                (proj, dr, out_cols, r_remap)
-            } else {
-                // Push D into both sides and equate their domain columns (null-safe).
-                let (nl, dl, _, l_remap) =
-                    push_dependent_join(graph, orig_schemas, d_node, d_cols, corr_map, left, memo)?;
-                let (nr, dr, _, r_remap) = push_dependent_join(
-                    graph,
-                    orig_schemas,
-                    d_node,
-                    d_cols,
-                    corr_map,
-                    right,
-                    memo,
-                )?;
-                let dl_map = build_local_map(corr_map, &dl, &l_remap);
-                let dr_map = build_local_map(corr_map, &dr, &r_remap);
-                let mut both_map = dl_map.clone();
-                for (&old, &new) in &r_remap {
-                    both_map.insert(old, new);
-                }
-                let mut new_eq: Vec<JoinEqKey> = dl
-                    .iter()
-                    .zip(dr.iter())
-                    .map(|(&l, &r)| JoinEqKey {
-                        left: MirExpr::Col(l),
-                        right: MirExpr::Col(r),
-                        null_safe: true,
-                    })
-                    .collect();
-                for k in eq_keys {
-                    new_eq.push(JoinEqKey {
-                        left: k.left.remap_cols(&dl_map),
-                        right: k.right.remap_cols(&dr_map),
-                        null_safe: k.null_safe,
+                // Memoization hit on a shared DAG node (e.g., correlated CTE referenced multiple times,
+                // or a correlated inner Apply's outer/domain subgraph): clone its output schema via a
+                // single renaming Project so the shared decorrelated subgraph stays SSA-valid.
+                if let Some((memo_node, memo_d, memo_out)) = memo.get(&node_id).cloned() {
+                    let fresh_d: Vec<ColId> = memo_d
+                        .iter()
+                        .map(|&dc| {
+                            let info = graph.col_info(dc).clone();
+                            graph.mint_col(info.name, info.data_type, info.nullable)
+                        })
+                        .collect();
+                    let fresh_out: Vec<ColId> = memo_out
+                        .iter()
+                        .map(|&oc| {
+                            let info = graph.col_info(oc).clone();
+                            graph.mint_col(info.name, info.data_type, info.nullable)
+                        })
+                        .collect();
+                    let mut exprs: Vec<(ColId, MirExpr)> = fresh_d
+                        .iter()
+                        .zip(memo_d.iter())
+                        .map(|(&fc, &mc)| (fc, MirExpr::Col(mc)))
+                        .collect();
+                    exprs.extend(
+                        fresh_out
+                            .iter()
+                            .zip(memo_out.iter())
+                            .map(|(&fc, &mc)| (fc, MirExpr::Col(mc))),
+                    );
+                    let proj = graph.add_node(RelNode::Project {
+                        input: memo_node,
+                        exprs,
                     });
+                    let out_remap: BTreeMap<ColId, ColId> = orig_out_cols
+                        .iter()
+                        .copied()
+                        .zip(fresh_out.iter().copied())
+                        .collect();
+                    built.push((proj, fresh_d, fresh_out, out_remap));
+                    continue;
                 }
-                let new_res: Vec<MirExpr> = residual
-                    .into_iter()
-                    .map(|r| r.remap_cols(&both_map))
-                    .collect();
-                let mut out_remap = BTreeMap::new();
-                let mut out_cols = Vec::with_capacity(orig_out_cols.len());
-                for &c in &orig_out_cols {
-                    if let Some(&nc) = l_remap.get(&c).or_else(|| r_remap.get(&c)) {
-                        out_remap.insert(c, nc);
-                        out_cols.push(nc);
-                    } else {
-                        out_cols.push(c);
+
+                // Base case: subtree has zero references to correlated outer columns.
+                if !subtree_uses_any(graph, node_id, &corr_keys) {
+                    let (d_ref, d_fresh) = clone_domain_ref(graph, d_node, d_cols);
+                    let joined = graph.add_node(RelNode::Join {
+                        left: d_ref,
+                        right: node_id,
+                        kind: JoinKind::Cross,
+                        mark_col: None,
+                        eq_keys: Vec::new(),
+                        residual: Vec::new(),
+                    });
+                    memo.insert(node_id, (joined, d_fresh.clone(), orig_out_cols.clone()));
+                    built.push((joined, d_fresh, orig_out_cols, BTreeMap::new()));
+                    continue;
+                }
+
+                let node = graph.node(node_id);
+                let mut side = Side::Both;
+                let mut inputs = node.children();
+                match node {
+                    RelNode::Filter { input, .. }
+                        if !subtree_uses_any(graph, *input, &corr_keys)
+                            && !memo.contains_key(input) =>
+                    {
+                        inputs.clear()
                     }
+                    RelNode::Join {
+                        left,
+                        right,
+                        kind,
+                        eq_keys,
+                        ..
+                    } => {
+                        let l_corr = subtree_uses_any(graph, *left, &corr_keys);
+                        let r_corr = subtree_uses_any(graph, *right, &corr_keys);
+                        if l_corr
+                            && !r_corr
+                            && !eq_keys.iter().any(|k| expr_uses_any(&k.right, &corr_keys))
+                            && !memo.contains_key(right)
+                        {
+                            side = Side::Left;
+                            inputs.truncate(1);
+                        } else if !l_corr
+                            && r_corr
+                            && matches!(kind, JoinKind::Inner | JoinKind::Cross)
+                            && !eq_keys.iter().any(|k| expr_uses_any(&k.left, &corr_keys))
+                            && !memo.contains_key(left)
+                        {
+                            side = Side::Right;
+                            inputs.remove(0);
+                        }
+                    }
+                    _ => {}
                 }
-                let eff_kind = if kind == JoinKind::Cross && !new_eq.is_empty() {
-                    JoinKind::Inner
+                work.push(Task::Finish(node_id, built.len(), side));
+                work.extend(inputs.into_iter().rev().map(Task::Visit));
+                continue;
+            }
+        };
+        let orig_out_cols = orig_schemas[node_id.0 as usize].clone();
+        let mut children = built.drain(start..);
+        let (res_node, res_d, res_out, res_remap) = match graph.node(node_id).clone() {
+            RelNode::Filter { input, predicates } => {
+                if children.len() == 0 {
+                    // Directly join `D` with `input` using the remapped filter predicates!
+                    let (d_ref, d_fresh) = clone_domain_ref(graph, d_node, d_cols);
+                    let local_map: BTreeMap<ColId, ColId> = corr_map
+                        .keys()
+                        .copied()
+                        .zip(d_fresh.iter().copied())
+                        .collect();
+                    let remapped: Vec<MirExpr> = predicates
+                        .iter()
+                        .map(|p| p.remap_cols(&local_map))
+                        .collect();
+                    let left_set: BTreeSet<ColId> = d_fresh.iter().copied().collect();
+                    let right_set: BTreeSet<ColId> =
+                        orig_schemas[input.0 as usize].iter().copied().collect();
+                    let (eq_keys, residual) = split_join_preds(remapped, &left_set, &right_set);
+                    let joined = graph.add_node(RelNode::Join {
+                        left: d_ref,
+                        right: input,
+                        kind: JoinKind::Inner,
+                        mark_col: None,
+                        eq_keys,
+                        residual,
+                    });
+                    (joined, d_fresh, orig_out_cols, BTreeMap::new())
                 } else {
-                    kind
-                };
-                let j = graph.add_node(RelNode::Join {
-                    left: nl,
-                    right: nr,
-                    kind: eff_kind,
-                    mark_col,
-                    eq_keys: new_eq,
-                    residual: new_res,
+                    let (child, cur_d, child_cols, child_remap) =
+                        children.next().expect("scheduled dependent input");
+                    let local_map = build_local_map(corr_map, &cur_d, &child_remap);
+                    let remapped: Vec<MirExpr> = predicates
+                        .iter()
+                        .map(|p| p.remap_cols(&local_map))
+                        .collect();
+                    let filt = graph.add_node(RelNode::Filter {
+                        input: child,
+                        predicates: remapped,
+                    });
+                    (filt, cur_d, child_cols, child_remap)
+                }
+            }
+            RelNode::Project { input: _, exprs } => {
+                let (child, cur_d, _, child_remap) =
+                    children.next().expect("scheduled dependent input");
+                let local_map = build_local_map(corr_map, &cur_d, &child_remap);
+                let mut new_exprs: Vec<(ColId, MirExpr)> =
+                    cur_d.iter().map(|&dc| (dc, MirExpr::Col(dc))).collect();
+                let mut out_cols = Vec::with_capacity(exprs.len());
+                let mut out_remap = BTreeMap::new();
+                let mut used_passthru = BTreeSet::new();
+                for (c, e) in exprs {
+                    let remapped_e = e.remap_cols(&local_map);
+                    let out_c = if let Some(&remapped_c) = child_remap.get(&c) {
+                        if matches!(&remapped_e, MirExpr::Col(rc) if *rc == remapped_c)
+                            && used_passthru.insert(remapped_c)
+                        {
+                            out_remap.insert(c, remapped_c);
+                            remapped_c
+                        } else {
+                            let info = graph.col_info(c).clone();
+                            let fc = graph.mint_col(info.name, info.data_type, info.nullable);
+                            out_remap.insert(c, fc);
+                            fc
+                        }
+                    } else {
+                        c
+                    };
+                    out_cols.push(out_c);
+                    new_exprs.push((out_c, remapped_e));
+                }
+                let proj = graph.add_node(RelNode::Project {
+                    input: child,
+                    exprs: new_exprs,
                 });
-                if matches!(
-                    eff_kind,
-                    JoinKind::Semi | JoinKind::Anti | JoinKind::Mark { .. }
-                ) {
-                    (j, dl, out_cols, out_remap)
+                (proj, cur_d, out_cols, out_remap)
+            }
+            RelNode::Aggregate {
+                input: _,
+                group_by,
+                aggs,
+            } => {
+                let (child, cur_d, _, child_remap) =
+                    children.next().expect("scheduled dependent input");
+                let local_map = build_local_map(corr_map, &cur_d, &child_remap);
+
+                let remapped_group_by: Vec<ColId> = group_by
+                    .iter()
+                    .map(|g| child_remap.get(g).copied().unwrap_or(*g))
+                    .collect();
+                let mut new_group_by = cur_d.clone();
+                new_group_by.extend_from_slice(&remapped_group_by);
+
+                if group_by.is_empty() {
+                    // Ungrouped scalar aggregate: preserve exact SQL empty-group defaults
+                    // (`COUNT`/`COUNT(*)` -> 0, others -> NULL) by left-joining `D` with the grouped aggregate.
+                    let mut raw_aggs = Vec::with_capacity(aggs.len());
+                    let mut post_proj_exprs = Vec::new();
+                    let mut agg_out_cols = Vec::with_capacity(aggs.len());
+                    for (orig_cid, a) in aggs {
+                        let remapped = a.remap_cols(&local_map);
+                        agg_out_cols.push(orig_cid);
+                        if matches!(remapped.kind, AggKind::CountStar | AggKind::Count) {
+                            let raw_cid = graph.mint_col(
+                                format!("__raw_{}", graph.col_info(orig_cid).name),
+                                remapped.output_type,
+                                true,
+                            );
+                            raw_aggs.push((raw_cid, remapped));
+                            post_proj_exprs.push((
+                                orig_cid,
+                                MirExpr::ScalarFunc {
+                                    func: ScalarFunc::Coalesce,
+                                    args: vec![
+                                        MirExpr::Col(raw_cid),
+                                        MirExpr::Literal(Value::Int64(0)),
+                                    ],
+                                },
+                            ));
+                        } else {
+                            raw_aggs.push((orig_cid, remapped));
+                            post_proj_exprs.push((orig_cid, MirExpr::Col(orig_cid)));
+                        }
+                    }
+                    let agg_node = graph.add_node(RelNode::Aggregate {
+                        input: child,
+                        group_by: new_group_by,
+                        aggs: raw_aggs,
+                    });
+                    let (d_left, d_left_cols) = clone_domain_ref(graph, d_node, d_cols);
+                    let eq_keys: Vec<JoinEqKey> = d_left_cols
+                        .iter()
+                        .zip(cur_d.iter())
+                        .map(|(&l, &r)| JoinEqKey {
+                            left: MirExpr::Col(l),
+                            right: MirExpr::Col(r),
+                            null_safe: true,
+                        })
+                        .collect();
+                    let lj = graph.add_node(RelNode::Join {
+                        left: d_left,
+                        right: agg_node,
+                        kind: JoinKind::Left,
+                        mark_col: None,
+                        eq_keys,
+                        residual: Vec::new(),
+                    });
+                    let mut final_proj: Vec<(ColId, MirExpr)> = d_left_cols
+                        .iter()
+                        .map(|&dc| (dc, MirExpr::Col(dc)))
+                        .collect();
+                    final_proj.extend(post_proj_exprs);
+                    let proj = graph.add_node(RelNode::Project {
+                        input: lj,
+                        exprs: final_proj,
+                    });
+                    (proj, d_left_cols, agg_out_cols, BTreeMap::new())
                 } else {
-                    // Drop duplicate `dr` columns from the output.
+                    let remapped_aggs: Vec<_> = aggs
+                        .into_iter()
+                        .map(|(c, a)| (c, a.remap_cols(&local_map)))
+                        .collect();
+                    let mut out_cols = remapped_group_by.clone();
+                    out_cols.extend(remapped_aggs.iter().map(|(c, _)| *c));
+                    let mut out_remap = BTreeMap::new();
+                    for (&orig_g, &new_g) in group_by.iter().zip(remapped_group_by.iter()) {
+                        if orig_g != new_g {
+                            out_remap.insert(orig_g, new_g);
+                        }
+                    }
+                    let agg_node = graph.add_node(RelNode::Aggregate {
+                        input: child,
+                        group_by: new_group_by,
+                        aggs: remapped_aggs,
+                    });
+                    (agg_node, cur_d, out_cols, out_remap)
+                }
+            }
+            RelNode::Distinct { .. } => {
+                let (child, cur_d, child_cols, child_remap) =
+                    children.next().expect("scheduled dependent input");
+                let dist = graph.add_node(RelNode::Distinct { input: child });
+                (dist, cur_d, child_cols, child_remap)
+            }
+            RelNode::Negate { .. } => {
+                let (child, cur_d, child_cols, child_remap) =
+                    children.next().expect("scheduled dependent input");
+                let neg = graph.add_node(RelNode::Negate { input: child });
+                (neg, cur_d, child_cols, child_remap)
+            }
+            RelNode::UnionAll {
+                inputs,
+                output_cols,
+            } => {
+                let mut new_inputs = Vec::with_capacity(inputs.len());
+                for _ in inputs {
+                    let (nb, _, _, _) = children.next().expect("scheduled dependent input");
+                    new_inputs.push(nb);
+                }
+                let u_d_cols: Vec<ColId> = d_cols
+                    .iter()
+                    .map(|&dc| {
+                        let info = graph.col_info(dc).clone();
+                        graph.mint_col(info.name, info.data_type, info.nullable)
+                    })
+                    .collect();
+                let mut new_out = u_d_cols.clone();
+                new_out.extend_from_slice(&output_cols);
+                let u = graph.add_node(RelNode::UnionAll {
+                    inputs: new_inputs,
+                    output_cols: new_out,
+                });
+                (u, u_d_cols, output_cols, BTreeMap::new())
+            }
+            RelNode::Join {
+                left,
+                right,
+                kind,
+                mark_col,
+                eq_keys,
+                residual,
+            } => {
+                if side == Side::Left {
+                    let (nl, dl, _, l_remap) = children.next().expect("scheduled dependent input");
+                    let local_map = build_local_map(corr_map, &dl, &l_remap);
+                    let new_eq: Vec<JoinEqKey> = eq_keys
+                        .into_iter()
+                        .map(|k| JoinEqKey {
+                            left: k.left.remap_cols(&local_map),
+                            right: k.right,
+                            null_safe: k.null_safe,
+                        })
+                        .collect();
+                    let new_res: Vec<MirExpr> = residual
+                        .into_iter()
+                        .map(|r| r.remap_cols(&local_map))
+                        .collect();
+                    let out_cols: Vec<ColId> = orig_out_cols
+                        .iter()
+                        .map(|c| l_remap.get(c).copied().unwrap_or(*c))
+                        .collect();
+                    let j = graph.add_node(RelNode::Join {
+                        left: nl,
+                        right,
+                        kind,
+                        mark_col,
+                        eq_keys: new_eq,
+                        residual: new_res,
+                    });
+                    (j, dl, out_cols, l_remap)
+                } else if side == Side::Right {
+                    let (nr, dr, _, r_remap) = children.next().expect("scheduled dependent input");
+                    let local_map = build_local_map(corr_map, &dr, &r_remap);
+                    let new_eq: Vec<JoinEqKey> = eq_keys
+                        .into_iter()
+                        .map(|k| JoinEqKey {
+                            left: k.left,
+                            right: k.right.remap_cols(&local_map),
+                            null_safe: k.null_safe,
+                        })
+                        .collect();
+                    let new_res: Vec<MirExpr> = residual
+                        .into_iter()
+                        .map(|r| r.remap_cols(&local_map))
+                        .collect();
+                    let out_cols: Vec<ColId> = orig_out_cols
+                        .iter()
+                        .map(|c| r_remap.get(c).copied().unwrap_or(*c))
+                        .collect();
+                    let j = graph.add_node(RelNode::Join {
+                        left,
+                        right: nr,
+                        kind,
+                        mark_col,
+                        eq_keys: new_eq,
+                        residual: new_res,
+                    });
+                    // Reorder output columns so domain columns `dr` are strictly at the front
+                    // (`dr ++ out_cols`), preserving positional alignment under `UnionAll`.
                     let mut proj_exprs: Vec<(ColId, MirExpr)> =
-                        dl.iter().map(|&dc| (dc, MirExpr::Col(dc))).collect();
+                        dr.iter().map(|&dc| (dc, MirExpr::Col(dc))).collect();
                     proj_exprs.extend(out_cols.iter().map(|&c| (c, MirExpr::Col(c))));
-                    let p = graph.add_node(RelNode::Project {
+                    let proj = graph.add_node(RelNode::Project {
                         input: j,
                         exprs: proj_exprs,
                     });
-                    (p, dl, out_cols, out_remap)
+                    (proj, dr, out_cols, r_remap)
+                } else {
+                    // Push D into both sides and equate their domain columns (null-safe).
+                    let (nl, dl, _, l_remap) = children.next().expect("scheduled dependent input");
+                    let (nr, dr, _, r_remap) = children.next().expect("scheduled dependent input");
+                    let dl_map = build_local_map(corr_map, &dl, &l_remap);
+                    let dr_map = build_local_map(corr_map, &dr, &r_remap);
+                    let mut both_map = dl_map.clone();
+                    for (&old, &new) in &r_remap {
+                        both_map.insert(old, new);
+                    }
+                    let mut new_eq: Vec<JoinEqKey> = dl
+                        .iter()
+                        .zip(dr.iter())
+                        .map(|(&l, &r)| JoinEqKey {
+                            left: MirExpr::Col(l),
+                            right: MirExpr::Col(r),
+                            null_safe: true,
+                        })
+                        .collect();
+                    for k in eq_keys {
+                        new_eq.push(JoinEqKey {
+                            left: k.left.remap_cols(&dl_map),
+                            right: k.right.remap_cols(&dr_map),
+                            null_safe: k.null_safe,
+                        });
+                    }
+                    let new_res: Vec<MirExpr> = residual
+                        .into_iter()
+                        .map(|r| r.remap_cols(&both_map))
+                        .collect();
+                    let mut out_remap = BTreeMap::new();
+                    let mut out_cols = Vec::with_capacity(orig_out_cols.len());
+                    for &c in &orig_out_cols {
+                        if let Some(&nc) = l_remap.get(&c).or_else(|| r_remap.get(&c)) {
+                            out_remap.insert(c, nc);
+                            out_cols.push(nc);
+                        } else {
+                            out_cols.push(c);
+                        }
+                    }
+                    let eff_kind = if kind == JoinKind::Cross && !new_eq.is_empty() {
+                        JoinKind::Inner
+                    } else {
+                        kind
+                    };
+                    let j = graph.add_node(RelNode::Join {
+                        left: nl,
+                        right: nr,
+                        kind: eff_kind,
+                        mark_col,
+                        eq_keys: new_eq,
+                        residual: new_res,
+                    });
+                    if matches!(
+                        eff_kind,
+                        JoinKind::Semi | JoinKind::Anti | JoinKind::Mark { .. }
+                    ) {
+                        (j, dl, out_cols, out_remap)
+                    } else {
+                        // Drop duplicate `dr` columns from the output.
+                        let mut proj_exprs: Vec<(ColId, MirExpr)> =
+                            dl.iter().map(|&dc| (dc, MirExpr::Col(dc))).collect();
+                        proj_exprs.extend(out_cols.iter().map(|&c| (c, MirExpr::Col(c))));
+                        let p = graph.add_node(RelNode::Project {
+                            input: j,
+                            exprs: proj_exprs,
+                        });
+                        (p, dl, out_cols, out_remap)
+                    }
                 }
             }
-        }
-        RelNode::Window {
-            input,
-            partition_by,
-            order_by,
-            funcs,
-        } => {
-            let (child, cur_d, child_cols, child_remap) =
-                push_dependent_join(graph, orig_schemas, d_node, d_cols, corr_map, input, memo)?;
-            let local_map = build_local_map(corr_map, &cur_d, &child_remap);
-            let mut new_part: Vec<MirExpr> = cur_d.iter().map(|&dc| MirExpr::Col(dc)).collect();
-            new_part.extend(partition_by.iter().map(|p| p.remap_cols(&local_map)));
-            let new_ord: Vec<OrderKey> =
-                order_by.iter().map(|o| o.remap_cols(&local_map)).collect();
-            let mut out_cols = child_cols;
-            let new_funcs: Vec<_> = funcs
-                .into_iter()
-                .map(|(c, f)| {
-                    out_cols.push(c);
-                    (c, f.remap_cols(&local_map))
-                })
-                .collect();
-            let win = graph.add_node(RelNode::Window {
-                input: child,
-                partition_by: new_part,
-                order_by: new_ord,
-                funcs: new_funcs,
-            });
-            (win, cur_d, out_cols, child_remap)
-        }
-        RelNode::TopK {
-            input,
-            order_by,
-            limit,
-            offset,
-        } => {
-            let (child, cur_d, child_cols, child_remap) =
-                push_dependent_join(graph, orig_schemas, d_node, d_cols, corr_map, input, memo)?;
-            let local_map = build_local_map(corr_map, &cur_d, &child_remap);
-            if limit.is_none() && offset.is_none() {
-                // Unbounded ORDER BY inside correlated subquery: preserve partition-local ordering.
-                (child, cur_d, child_cols, child_remap)
-            } else {
-                // Rewrite per-outer-row LIMIT/OFFSET using ROW_NUMBER() OVER (PARTITION BY cur_d ORDER BY ...).
-                let rn_col = graph.mint_col("__corr_rn", DataType::Int64, false);
-                let part: Vec<MirExpr> = cur_d.iter().map(|&dc| MirExpr::Col(dc)).collect();
-                let ord: Vec<OrderKey> =
+            RelNode::Window {
+                input: _,
+                partition_by,
+                order_by,
+                funcs,
+            } => {
+                let (child, cur_d, child_cols, child_remap) =
+                    children.next().expect("scheduled dependent input");
+                let local_map = build_local_map(corr_map, &cur_d, &child_remap);
+                let mut new_part: Vec<MirExpr> = cur_d.iter().map(|&dc| MirExpr::Col(dc)).collect();
+                new_part.extend(partition_by.iter().map(|p| p.remap_cols(&local_map)));
+                let new_ord: Vec<OrderKey> =
                     order_by.iter().map(|o| o.remap_cols(&local_map)).collect();
+                let mut out_cols = child_cols;
+                let new_funcs: Vec<_> = funcs
+                    .into_iter()
+                    .map(|(c, f)| {
+                        out_cols.push(c);
+                        (c, f.remap_cols(&local_map))
+                    })
+                    .collect();
                 let win = graph.add_node(RelNode::Window {
                     input: child,
-                    partition_by: part,
-                    order_by: ord,
-                    funcs: vec![(
-                        rn_col,
-                        crate::sql::ir::MirWindowExpr {
-                            func: WindowFuncKind::RowNumber,
-                            args: Vec::new(),
-                            frame: WindowFrameSpec {
-                                units: WindowFrameUnits::Rows,
-                                start: WindowFrameBoundSpec::UnboundedPreceding,
-                                end: WindowFrameBoundSpec::CurrentRow,
-                            },
-                            output_type: DataType::Int64,
-                            nullable: false,
-                        },
-                    )],
+                    partition_by: new_part,
+                    order_by: new_ord,
+                    funcs: new_funcs,
                 });
-                let mut preds = Vec::new();
-                let off_expr = offset.map(|o| o.remap_cols(&local_map));
-                if let Some(ref off) = off_expr {
-                    preds.push(MirExpr::Binary {
-                        left: Box::new(MirExpr::Col(rn_col)),
-                        op: BinaryOp::Gt,
-                        right: Box::new(off.clone()),
-                    });
-                }
-                if let Some(lim) = limit {
-                    let lim_m = lim.remap_cols(&local_map);
-                    let upper = match off_expr {
-                        Some(off) => MirExpr::Binary {
-                            left: Box::new(off),
-                            op: BinaryOp::Add,
-                            right: Box::new(lim_m),
-                        },
-                        None => lim_m,
-                    };
-                    preds.push(MirExpr::Binary {
-                        left: Box::new(MirExpr::Col(rn_col)),
-                        op: BinaryOp::Le,
-                        right: Box::new(upper),
-                    });
-                }
-                let filt = graph.add_node(RelNode::Filter {
-                    input: win,
-                    predicates: preds,
-                });
-                let mut proj_exprs: Vec<(ColId, MirExpr)> =
-                    cur_d.iter().map(|&dc| (dc, MirExpr::Col(dc))).collect();
-                proj_exprs.extend(child_cols.iter().map(|&c| (c, MirExpr::Col(c))));
-                let proj = graph.add_node(RelNode::Project {
-                    input: filt,
-                    exprs: proj_exprs,
-                });
-                (proj, cur_d, child_cols, child_remap)
+                (win, cur_d, out_cols, child_remap)
             }
-        }
-        RelNode::Values { cols, rows } => {
-            if rows.is_empty() {
-                let (d_ref, d_fresh) = clone_domain_ref(graph, d_node, d_cols);
-                let mut empty_cols = d_fresh.clone();
-                empty_cols.extend_from_slice(&cols);
-                let _ = d_ref;
-                let emp = graph.add_node(RelNode::Empty { cols: empty_cols });
-                (emp, d_fresh, cols, BTreeMap::new())
-            } else if rows.len() == 1 {
-                let (d_ref, d_fresh) = clone_domain_ref(graph, d_node, d_cols);
-                let local_map: BTreeMap<ColId, ColId> = corr_map
-                    .keys()
-                    .copied()
-                    .zip(d_fresh.iter().copied())
-                    .collect();
-                let mut exprs: Vec<(ColId, MirExpr)> =
-                    d_fresh.iter().map(|&dc| (dc, MirExpr::Col(dc))).collect();
-                for (&c, e) in cols.iter().zip(rows[0].iter()) {
-                    exprs.push((c, e.remap_cols(&local_map)));
+            RelNode::TopK {
+                input: _,
+                order_by,
+                limit,
+                offset,
+            } => {
+                let (child, cur_d, child_cols, child_remap) =
+                    children.next().expect("scheduled dependent input");
+                let local_map = build_local_map(corr_map, &cur_d, &child_remap);
+                if limit.is_none() && offset.is_none() {
+                    // Unbounded ORDER BY inside correlated subquery: preserve partition-local ordering.
+                    (child, cur_d, child_cols, child_remap)
+                } else {
+                    // Rewrite per-outer-row LIMIT/OFFSET using ROW_NUMBER() OVER (PARTITION BY cur_d ORDER BY ...).
+                    let rn_col = graph.mint_col("__corr_rn", DataType::Int64, false);
+                    let part: Vec<MirExpr> = cur_d.iter().map(|&dc| MirExpr::Col(dc)).collect();
+                    let ord: Vec<OrderKey> =
+                        order_by.iter().map(|o| o.remap_cols(&local_map)).collect();
+                    let win = graph.add_node(RelNode::Window {
+                        input: child,
+                        partition_by: part,
+                        order_by: ord,
+                        funcs: vec![(
+                            rn_col,
+                            crate::sql::ir::MirWindowExpr {
+                                func: WindowFuncKind::RowNumber,
+                                args: Vec::new(),
+                                frame: WindowFrameSpec {
+                                    units: WindowFrameUnits::Rows,
+                                    start: WindowFrameBoundSpec::UnboundedPreceding,
+                                    end: WindowFrameBoundSpec::CurrentRow,
+                                },
+                                output_type: DataType::Int64,
+                                nullable: false,
+                            },
+                        )],
+                    });
+                    let mut preds = Vec::new();
+                    let off_expr = offset.map(|o| o.remap_cols(&local_map));
+                    if let Some(ref off) = off_expr {
+                        preds.push(MirExpr::Binary {
+                            left: Box::new(MirExpr::Col(rn_col)),
+                            op: BinaryOp::Gt,
+                            right: Box::new(off.clone()),
+                        });
+                    }
+                    if let Some(lim) = limit {
+                        let lim_m = lim.remap_cols(&local_map);
+                        let upper = match off_expr {
+                            Some(off) => MirExpr::Binary {
+                                left: Box::new(off),
+                                op: BinaryOp::Add,
+                                right: Box::new(lim_m),
+                            },
+                            None => lim_m,
+                        };
+                        preds.push(MirExpr::Binary {
+                            left: Box::new(MirExpr::Col(rn_col)),
+                            op: BinaryOp::Le,
+                            right: Box::new(upper),
+                        });
+                    }
+                    let filt = graph.add_node(RelNode::Filter {
+                        input: win,
+                        predicates: preds,
+                    });
+                    let mut proj_exprs: Vec<(ColId, MirExpr)> =
+                        cur_d.iter().map(|&dc| (dc, MirExpr::Col(dc))).collect();
+                    proj_exprs.extend(child_cols.iter().map(|&c| (c, MirExpr::Col(c))));
+                    let proj = graph.add_node(RelNode::Project {
+                        input: filt,
+                        exprs: proj_exprs,
+                    });
+                    (proj, cur_d, child_cols, child_remap)
                 }
-                let p = graph.add_node(RelNode::Project {
-                    input: d_ref,
-                    exprs,
-                });
-                (p, d_fresh, cols, BTreeMap::new())
-            } else {
-                let mut branches = Vec::with_capacity(rows.len());
-                for r in rows {
+            }
+            RelNode::Values { cols, rows } => {
+                if rows.is_empty() {
+                    let (d_ref, d_fresh) = clone_domain_ref(graph, d_node, d_cols);
+                    let mut empty_cols = d_fresh.clone();
+                    empty_cols.extend_from_slice(&cols);
+                    let _ = d_ref;
+                    let emp = graph.add_node(RelNode::Empty { cols: empty_cols });
+                    (emp, d_fresh, cols, BTreeMap::new())
+                } else if rows.len() == 1 {
                     let (d_ref, d_fresh) = clone_domain_ref(graph, d_node, d_cols);
                     let local_map: BTreeMap<ColId, ColId> = corr_map
                         .keys()
@@ -1077,41 +1080,64 @@ fn push_dependent_join(
                         .collect();
                     let mut exprs: Vec<(ColId, MirExpr)> =
                         d_fresh.iter().map(|&dc| (dc, MirExpr::Col(dc))).collect();
-                    for (&c, e) in cols.iter().zip(r.iter()) {
-                        let ci = graph.col_info(c).clone();
-                        let fc = graph.mint_col(ci.name, ci.data_type, ci.nullable);
-                        exprs.push((fc, e.remap_cols(&local_map)));
+                    for (&c, e) in cols.iter().zip(rows[0].iter()) {
+                        exprs.push((c, e.remap_cols(&local_map)));
                     }
-                    branches.push(graph.add_node(RelNode::Project {
+                    let p = graph.add_node(RelNode::Project {
                         input: d_ref,
                         exprs,
-                    }));
+                    });
+                    (p, d_fresh, cols, BTreeMap::new())
+                } else {
+                    let mut branches = Vec::with_capacity(rows.len());
+                    for r in rows {
+                        let (d_ref, d_fresh) = clone_domain_ref(graph, d_node, d_cols);
+                        let local_map: BTreeMap<ColId, ColId> = corr_map
+                            .keys()
+                            .copied()
+                            .zip(d_fresh.iter().copied())
+                            .collect();
+                        let mut exprs: Vec<(ColId, MirExpr)> =
+                            d_fresh.iter().map(|&dc| (dc, MirExpr::Col(dc))).collect();
+                        for (&c, e) in cols.iter().zip(r.iter()) {
+                            let ci = graph.col_info(c).clone();
+                            let fc = graph.mint_col(ci.name, ci.data_type, ci.nullable);
+                            exprs.push((fc, e.remap_cols(&local_map)));
+                        }
+                        branches.push(graph.add_node(RelNode::Project {
+                            input: d_ref,
+                            exprs,
+                        }));
+                    }
+                    let u_d: Vec<ColId> = d_cols
+                        .iter()
+                        .map(|&dc| {
+                            let info = graph.col_info(dc).clone();
+                            graph.mint_col(info.name, info.data_type, info.nullable)
+                        })
+                        .collect();
+                    let mut out = u_d.clone();
+                    out.extend_from_slice(&cols);
+                    let u = graph.add_node(RelNode::UnionAll {
+                        inputs: branches,
+                        output_cols: out,
+                    });
+                    (u, u_d, cols, BTreeMap::new())
                 }
-                let u_d: Vec<ColId> = d_cols
-                    .iter()
-                    .map(|&dc| {
-                        let info = graph.col_info(dc).clone();
-                        graph.mint_col(info.name, info.data_type, info.nullable)
-                    })
-                    .collect();
-                let mut out = u_d.clone();
-                out.extend_from_slice(&cols);
-                let u = graph.add_node(RelNode::UnionAll {
-                    inputs: branches,
-                    output_cols: out,
-                });
-                (u, u_d, cols, BTreeMap::new())
             }
-        }
-        other => {
-            return Err(Error::SqlPlan(format!(
-                "cannot decorrelate subquery containing {other:?}"
-            )));
-        }
-    };
+            other => {
+                return Err(Error::SqlPlan(format!(
+                    "cannot decorrelate subquery containing {other:?}"
+                )));
+            }
+        };
 
-    memo.insert(node_id, (res_node, res_d.clone(), res_out.clone()));
-    Ok((res_node, res_d, res_out, res_remap))
+        memo.insert(node_id, (res_node, res_d.clone(), res_out.clone()));
+        debug_assert!(children.next().is_none());
+        drop(children);
+        built.push((res_node, res_d, res_out, res_remap));
+    }
+    Ok(built.pop().expect("dependent join root"))
 }
 
 fn subtree_uses_any(graph: &PlanGraph, node_id: NodeId, target_cols: &BTreeSet<ColId>) -> bool {

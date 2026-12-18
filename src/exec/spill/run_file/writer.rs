@@ -1071,7 +1071,17 @@ impl RunFileWriter {
             }
         });
         #[cfg(test)]
-        let write = injected_run_write().and_then(|()| write());
+        let write = if self
+            .final_path
+            .extension()
+            .is_some_and(|ext| ext == "spine")
+            && READ_ONLY_SPINE_WRITE.replace(false)
+        {
+            // Exercise the real positional write and cleanup path on a read-only descriptor.
+            File::open(&self.write_path).and_then(|f| f.write_all_at(&scratch, file_offset))
+        } else {
+            injected_run_write().and_then(|()| write())
+        };
         if let Err(error) = write {
             self.poisoned = true;
             if !paged && let Some(reservation) = self.reservation.as_mut() {

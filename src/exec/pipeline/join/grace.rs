@@ -384,7 +384,7 @@ impl GraceSkewSingleChunk {
 enum ActiveGraceTask {
     /// Build partition fits in memory: probe its table incrementally.
     InMemoryBuild {
-        table: HashJoinTable,
+        table: Box<HashJoinTable>,
         _table_res: MemoryReservation,
         probe_reader: Arc<RunFileReader>,
         probe: GraceTableProbe,
@@ -765,7 +765,7 @@ impl HashJoinProbeOp {
                     ) {
                         Ok((table, table_res)) => {
                             grace.active_task = Some(ActiveGraceTask::InMemoryBuild {
-                                table,
+                                table: Box::new(table),
                                 _table_res: table_res,
                                 probe_reader: Arc::clone(&task.probe_reader),
                                 probe: GraceTableProbe::default(),

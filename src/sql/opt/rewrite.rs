@@ -207,6 +207,10 @@ pub fn simplify_expr_in_place(expr: &mut MirExpr, cols: &[ColInfo]) -> bool {
 }
 
 fn simplify_expr(expr: MirExpr, cols: &[ColInfo]) -> MirExpr {
+    crate::stack::guarded(|| simplify_expr_node(expr, cols))
+}
+
+fn simplify_expr_node(expr: MirExpr, cols: &[ColInfo]) -> MirExpr {
     // Bottom-up simplify children first.
     let simplified = match expr {
         MirExpr::Col(_) | MirExpr::Param { .. } | MirExpr::Literal(_) => return expr,

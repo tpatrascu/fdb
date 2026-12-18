@@ -171,38 +171,40 @@ fn collect_inner_hypergraph(
     preds: &mut Vec<JoinPred>,
     internal_joins: &mut Vec<NodeId>,
 ) {
-    // Shared join nodes (`ref_count > 1`) act as reordering barriers unless it's the root.
-    if !is_root
-        && meta
-            .ref_counts
-            .get(node_id.0 as usize)
-            .copied()
-            .unwrap_or(1)
-            > 1
-    {
-        leaves.push(node_id);
-        return;
-    }
-    if let RelNode::Join {
-        left,
-        right,
-        kind: JoinKind::Inner | JoinKind::Cross,
-        eq_keys,
-        residual,
-        ..
-    } = graph.node(node_id)
-    {
-        internal_joins.push(node_id);
-        for k in eq_keys {
-            preds.push(JoinPred::Eq(k.clone()));
+    let mut work = vec![(node_id, is_root)];
+    while let Some((node_id, is_root)) = work.pop() {
+        // Shared join nodes (`ref_count > 1`) act as reordering barriers unless it's the root.
+        if !is_root
+            && meta
+                .ref_counts
+                .get(node_id.0 as usize)
+                .copied()
+                .unwrap_or(1)
+                > 1
+        {
+            leaves.push(node_id);
+            continue;
         }
-        for r in residual {
-            preds.push(JoinPred::Residual(r.clone()));
+        if let RelNode::Join {
+            left,
+            right,
+            kind: JoinKind::Inner | JoinKind::Cross,
+            eq_keys,
+            residual,
+            ..
+        } = graph.node(node_id)
+        {
+            internal_joins.push(node_id);
+            for k in eq_keys {
+                preds.push(JoinPred::Eq(k.clone()));
+            }
+            for r in residual {
+                preds.push(JoinPred::Residual(r.clone()));
+            }
+            work.extend([(*right, false), (*left, false)]);
+        } else {
+            leaves.push(node_id);
         }
-        collect_inner_hypergraph(graph, meta, *left, false, leaves, preds, internal_joins);
-        collect_inner_hypergraph(graph, meta, *right, false, leaves, preds, internal_joins);
-    } else {
-        leaves.push(node_id);
     }
 }
 
@@ -534,109 +536,102 @@ fn materialize_join_tree(
     preds: &[IndexedPred],
     consumed_preds: &mut BTreeSet<usize>,
 ) -> NodeId {
-    match tree {
-        JoinPlanTree::Leaf(i) => leaves[*i],
-        JoinPlanTree::Join { left, right } => {
-            let l_node =
-                materialize_join_tree(graph, left, leaves, leaf_cols, preds, consumed_preds);
-            let r_node =
-                materialize_join_tree(graph, right, leaves, leaf_cols, preds, consumed_preds);
-
-            let l_cols = collect_tree_cols(left, leaf_cols);
-            let r_cols = collect_tree_cols(right, leaf_cols);
-            let mut both_cols = l_cols.clone();
-            both_cols.extend(&r_cols);
-
-            let mut eq_keys = Vec::new();
-            let mut residual = Vec::new();
-
-            for (idx, p) in preds.iter().enumerate() {
-                if consumed_preds.contains(&idx) {
-                    continue;
-                }
-                let mut refs = BTreeSet::new();
-                match &p.pred {
-                    JoinPred::Eq(k) => {
-                        k.left.collect_cols(&mut refs);
-                        k.right.collect_cols(&mut refs);
-                    }
-                    JoinPred::Residual(e) => {
-                        e.collect_cols(&mut refs);
-                    }
-                }
-                if !refs.iter().all(|c| both_cols.contains(c)) {
-                    continue;
-                }
-                consumed_preds.insert(idx);
-                match &p.pred {
-                    JoinPred::Eq(k) => {
-                        let mut k_l = BTreeSet::new();
-                        let mut k_r = BTreeSet::new();
-                        k.left.collect_cols(&mut k_l);
-                        k.right.collect_cols(&mut k_r);
-                        let kl_in_l = k_l.iter().all(|c| l_cols.contains(c));
-                        let kr_in_r = k_r.iter().all(|c| r_cols.contains(c));
-                        let kl_in_r = k_l.iter().all(|c| r_cols.contains(c));
-                        let kr_in_l = k_r.iter().all(|c| l_cols.contains(c));
-                        if kl_in_l && kr_in_r {
-                            eq_keys.push(k.clone());
-                        } else if kl_in_r && kr_in_l {
-                            eq_keys.push(JoinEqKey {
-                                left: k.right.clone(),
-                                right: k.left.clone(),
-                                null_safe: k.null_safe,
-                            });
-                        } else {
-                            // Predicate spans multiple leaves on one side after reordering:
-                            // keep as residual equality.
-                            residual.push(MirExpr::Binary {
-                                left: Box::new(k.left.clone()),
-                                op: if k.null_safe {
-                                    crate::sql::expr::BinaryOp::IsNotDistinctFrom
-                                } else {
-                                    crate::sql::expr::BinaryOp::Eq
-                                },
-                                right: Box::new(k.right.clone()),
-                            });
-                        }
-                    }
-                    JoinPred::Residual(e) => {
-                        if let Some(key) = try_extract_join_eq_key(e, &l_cols, &r_cols) {
-                            eq_keys.push(key);
-                        } else {
-                            residual.push(e.clone());
-                        }
-                    }
-                }
+    let mut work = vec![(tree, false)];
+    let mut built = Vec::new();
+    while let Some((tree, exit)) = work.pop() {
+        match tree {
+            JoinPlanTree::Leaf(i) => built.push((leaves[*i], leaf_cols[*i].clone())),
+            JoinPlanTree::Join { left, right } if !exit => {
+                work.extend([(tree, true), (right, false), (left, false)])
             }
+            JoinPlanTree::Join { .. } => {
+                let (r_node, r_cols) = built.pop().unwrap();
+                let (l_node, l_cols) = built.pop().unwrap();
+                let mut both_cols = l_cols.clone();
+                both_cols.extend(&r_cols);
 
-            let kind = if eq_keys.is_empty() && residual.is_empty() {
-                JoinKind::Cross
-            } else {
-                JoinKind::Inner
-            };
+                let mut eq_keys = Vec::new();
+                let mut residual = Vec::new();
 
-            graph.add_node(RelNode::Join {
-                left: l_node,
-                right: r_node,
-                kind,
-                mark_col: None,
-                eq_keys,
-                residual,
-            })
+                for (idx, p) in preds.iter().enumerate() {
+                    if consumed_preds.contains(&idx) {
+                        continue;
+                    }
+                    let mut refs = BTreeSet::new();
+                    match &p.pred {
+                        JoinPred::Eq(k) => {
+                            k.left.collect_cols(&mut refs);
+                            k.right.collect_cols(&mut refs);
+                        }
+                        JoinPred::Residual(e) => {
+                            e.collect_cols(&mut refs);
+                        }
+                    }
+                    if !refs.iter().all(|c| both_cols.contains(c)) {
+                        continue;
+                    }
+                    consumed_preds.insert(idx);
+                    match &p.pred {
+                        JoinPred::Eq(k) => {
+                            let mut k_l = BTreeSet::new();
+                            let mut k_r = BTreeSet::new();
+                            k.left.collect_cols(&mut k_l);
+                            k.right.collect_cols(&mut k_r);
+                            let kl_in_l = k_l.iter().all(|c| l_cols.contains(c));
+                            let kr_in_r = k_r.iter().all(|c| r_cols.contains(c));
+                            let kl_in_r = k_l.iter().all(|c| r_cols.contains(c));
+                            let kr_in_l = k_r.iter().all(|c| l_cols.contains(c));
+                            if kl_in_l && kr_in_r {
+                                eq_keys.push(k.clone());
+                            } else if kl_in_r && kr_in_l {
+                                eq_keys.push(JoinEqKey {
+                                    left: k.right.clone(),
+                                    right: k.left.clone(),
+                                    null_safe: k.null_safe,
+                                });
+                            } else {
+                                // Predicate spans multiple leaves on one side after reordering:
+                                // keep as residual equality.
+                                residual.push(MirExpr::Binary {
+                                    left: Box::new(k.left.clone()),
+                                    op: if k.null_safe {
+                                        crate::sql::expr::BinaryOp::IsNotDistinctFrom
+                                    } else {
+                                        crate::sql::expr::BinaryOp::Eq
+                                    },
+                                    right: Box::new(k.right.clone()),
+                                });
+                            }
+                        }
+                        JoinPred::Residual(e) => {
+                            if let Some(key) = try_extract_join_eq_key(e, &l_cols, &r_cols) {
+                                eq_keys.push(key);
+                            } else {
+                                residual.push(e.clone());
+                            }
+                        }
+                    }
+                }
+
+                let kind = if eq_keys.is_empty() && residual.is_empty() {
+                    JoinKind::Cross
+                } else {
+                    JoinKind::Inner
+                };
+
+                let id = graph.add_node(RelNode::Join {
+                    left: l_node,
+                    right: r_node,
+                    kind,
+                    mark_col: None,
+                    eq_keys,
+                    residual,
+                });
+                built.push((id, both_cols));
+            }
         }
     }
-}
-
-fn collect_tree_cols(tree: &JoinPlanTree, leaf_cols: &[BTreeSet<ColId>]) -> BTreeSet<ColId> {
-    match tree {
-        JoinPlanTree::Leaf(i) => leaf_cols[*i].clone(),
-        JoinPlanTree::Join { left, right } => {
-            let mut out = collect_tree_cols(left, leaf_cols);
-            out.extend(collect_tree_cols(right, leaf_cols));
-            out
-        }
-    }
+    built.pop().unwrap().0
 }
 
 #[cfg(test)]

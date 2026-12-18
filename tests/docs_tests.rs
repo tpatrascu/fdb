@@ -24,6 +24,10 @@ use std::path::Path;
 /// Describe a removed design in prose instead (see the banner in `docs/IMPLEMENTATION_PLAN.md`).
 const FORBIDDEN_IDENTIFIERS: &[(&str, &str)] = &[
     (
+        "scan_arrow_streaming_with_limit",
+        "both transaction handles stream through TxnState",
+    ),
+    (
         "concat_table_deltas",
         "seed replay uses admitted CDC bursts",
     ),

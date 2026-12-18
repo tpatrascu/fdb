@@ -291,17 +291,24 @@ fn parse_and_bind_tokens(
 ) -> Result<BoundStatement> {
     let dialect = PostgreSqlDialect {};
     let (clean_tokens, mv_meta) = preprocess_create_mv_tokens(sql, tokens)?;
-    let mut stmts = Parser::new(&dialect)
-        .with_tokens_with_locations(clean_tokens)
-        .parse_statements()
-        .map_err(|e| Error::SqlParse(e.to_string()))?;
-    if stmts.is_empty() {
-        return Err(Error::SqlParse(empty_msg.into()));
-    }
-    if stmts.len() > 1 {
-        return Err(Error::SqlParse(multi_msg.into()));
-    }
-    let mut bound = bind_statement(db, stmts.remove(0))?;
+    let levels = check_token_budget(clean_tokens.iter().map(|t| &t.token))?;
+    // sqlparser grows the stack itself, but its debug frames can cross the 128 KiB
+    // it keeps free. Reserve the stack up front, and bind inside so that the AST
+    // is cloned and dropped there as well.
+    let mut bound = crate::stack::with_syntax_headroom(levels, || {
+        let mut stmts = Parser::new(&dialect)
+            .with_recursion_limit(384)
+            .with_tokens_with_locations(clean_tokens)
+            .parse_statements()
+            .map_err(|e| Error::SqlParse(e.to_string()))?;
+        if stmts.is_empty() {
+            return Err(Error::SqlParse(empty_msg.into()));
+        }
+        if stmts.len() > 1 {
+            return Err(Error::SqlParse(multi_msg.into()));
+        }
+        bind_statement(db, stmts.remove(0))
+    })?;
     if let (
         BoundStatement::CreateMaterializedView {
             refresh_mode,

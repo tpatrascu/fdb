@@ -66,7 +66,7 @@ fn vectorized_arrow_scans_predicates_aggregations_and_range_trim() {
             } else {
                 format!("prod-us-east-node-{i:04}") // heap > 12B
             };
-            if ok && i >= 100 && i < 450 {
+            if ok && (100..450).contains(&i) {
                 if let Value::Int64(b) = bytes {
                     expected_count += 1;
                     expected_sum_bytes += b;

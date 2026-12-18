@@ -620,6 +620,14 @@ impl VecExpr {
         col_slots: &BTreeMap<ColId, usize>,
         cols: &[ColInfo],
     ) -> Result<Self> {
+        crate::stack::guarded(|| Self::from_mir_node(expr, col_slots, cols))
+    }
+
+    fn from_mir_node(
+        expr: &MirExpr,
+        col_slots: &BTreeMap<ColId, usize>,
+        cols: &[ColInfo],
+    ) -> Result<Self> {
         lower_vec_expr!(expr, MirExpr, collect_mir_chain, |child: &MirExpr| Self::from_mir(child, col_slots, cols),
             MirExpr::Col(c) => {
                 let Some(&index) = col_slots.get(c) else {
@@ -667,6 +675,10 @@ impl VecExpr {
     }
 
     fn compile_in_place(&mut self) {
+        crate::stack::guarded(|| self.compile_node())
+    }
+
+    fn compile_node(&mut self) {
         match self {
             Self::Compiled(_) | Self::Column { .. } | Self::Param { .. } | Self::Literal(_) => {
                 return;
@@ -942,6 +954,10 @@ impl VecExpr {
     }
 
     fn analyze(&self) -> ExprProperties {
+        crate::stack::guarded(|| self.analyze_node())
+    }
+
+    fn analyze_node(&self) -> ExprProperties {
         use RuntimeType::{Fixed, Null, Unknown};
 
         let mut child_fallible = false;
@@ -1230,6 +1246,15 @@ impl VecExpr {
     }
 
     fn eval_with_branch_types(
+        &self,
+        batch: &RecordBatch,
+        params: &[Value],
+        branch_types: BranchTypes,
+    ) -> Result<ColumnarValue> {
+        crate::stack::guarded(|| self.eval_node(batch, params, branch_types))
+    }
+
+    fn eval_node(
         &self,
         batch: &RecordBatch,
         params: &[Value],

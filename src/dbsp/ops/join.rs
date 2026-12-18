@@ -1098,7 +1098,7 @@ pub struct SpineBilinearJoinOp {
 }
 
 impl SpineBilinearJoinOp {
-    pub fn new(
+    pub(crate) fn new(
         kind: JoinKind,
         left_schema: SchemaRef,
         right_schema: SchemaRef,
@@ -1705,7 +1705,7 @@ pub struct SpineOuterJoinOp {
 }
 
 impl SpineOuterJoinOp {
-    pub fn new(
+    pub(crate) fn new(
         left_schema: SchemaRef,
         right_schema: SchemaRef,
         keys: JoinKeySpec,
@@ -1828,7 +1828,7 @@ pub struct SpineSemiJoinOp {
 }
 
 impl SpineSemiJoinOp {
-    pub fn new(
+    pub(crate) fn new(
         kind: JoinKind,
         left_schema: SchemaRef,
         right_schema: SchemaRef,

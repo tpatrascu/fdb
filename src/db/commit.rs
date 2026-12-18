@@ -49,6 +49,13 @@ impl Database {
         finished: &mut bool,
         apply_views: impl FnOnce(u64, TxnId) -> RetiredViewResources,
     ) -> Result<CommitStagesOk> {
+        #[cfg(test)]
+        {
+            let hook = self.test_after_view_prepare_hook.lock().unwrap().take();
+            if let Some(hook) = hook {
+                hook();
+            }
+        }
         let mut assign_guard = Some(self.commit_assign_lock.lock().unwrap());
         let commit_ts = self.txn_mgr.reserve_commit_ts(txn_id)?;
         let mut slot_guard = CommitSlotGuard {

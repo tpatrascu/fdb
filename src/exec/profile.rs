@@ -769,3 +769,75 @@ fn vector_profile_leaf_rebinds_defaults_and_range_before_split_binary_payloads()
     drop((s, db));
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+/// Companion to differential_matrix_tests. Reference switches and buffer probes
+/// stay test-only, including when a pool helper participates in execution.
+#[test]
+fn differential_matrix_selection_keys_and_errors_across_chunk_boundaries() {
+    use crate::{Database, DbConfig, ExecutionConfig, SqlResult, SqlSession, Value};
+    for chunk in [17, 128] {
+        let dir =
+            std::env::temp_dir().join(format!("fdb_matrix_modes_{}_{chunk}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let db = std::sync::Arc::new(
+            Database::open(
+                &dir,
+                DbConfig {
+                    sync_on_commit: false,
+                    exec: ExecutionConfig {
+                        worker_threads: 1,
+                        target_batch_size: chunk,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            )
+            .unwrap(),
+        );
+        let mut s = SqlSession::new(db.clone());
+        s.execute("CREATE TABLE t(n BIGINT NOT NULL)").unwrap();
+        let tid = db.table_id("t").unwrap();
+        let mut tx = db.begin_txn();
+        for n in 0..513 {
+            tx.insert(tid, vec![Value::Int64(n)]).unwrap();
+        }
+        tx.commit().unwrap();
+        for dense in [true, false] {
+            let (result, p) = measure(dense, || {
+                s.execute("SELECT a.n FROM t a JOIN t b ON a.n=b.n WHERE a.n<257")
+                    .unwrap()
+            });
+            let SqlResult::Query { rows, .. } = result else {
+                panic!()
+            };
+            let mut ids = rows
+                .into_iter()
+                .map(|r| match r[0] {
+                    Value::Int64(n) => n,
+                    _ => panic!(),
+                })
+                .collect::<Vec<_>>();
+            ids.sort_unstable();
+            assert_eq!(ids, (0..257).collect::<Vec<_>>());
+            assert!(p.calls["arrow_cmp"] > 0);
+            if dense {
+                assert!(p.encoded_rows > 0 && p.typed_rows == 0);
+                assert!(p.bytes["scan_filter"] > 0);
+            } else {
+                assert!(p.typed_rows > 0 && p.encoded_rows == 0);
+                assert!(p.calls["leaf_predicate"] > 0);
+                assert!(!p.bytes.contains_key("scan_filter"));
+            }
+            let (error, _) = measure(dense, || {
+                s.execute("SELECT 1/(n-256) FROM t WHERE n<257")
+                    .unwrap_err()
+            });
+            assert!(
+                matches!(error,crate::Error::SqlExec(ref msg) if msg.contains("division by zero")),
+                "{error:?}"
+            );
+        }
+        drop((s, db));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}

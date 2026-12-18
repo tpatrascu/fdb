@@ -15,7 +15,7 @@ See also: [On-disk storage format](STORAGE_FORMAT.md), [SQL reference](SQL.md), 
 
 ### 1.1 SQL syntax and auto-naming
 
-Secondary B+ tree indexes are created either inline with `CREATE TABLE` (`PRIMARY KEY` / `UNIQUE`) or on an existing table with `CREATE [UNIQUE] INDEX` ([`src/sql/binder.rs`](../src/sql/binder.rs)):
+Secondary B+ tree indexes are created either inline with `CREATE TABLE` (`PRIMARY KEY` / `UNIQUE`) or on an existing table with `CREATE [UNIQUE] INDEX` ([`src/sql/binder/mod.rs`](../src/sql/binder/mod.rs)):
 
 ```sql
 CREATE TABLE users (
@@ -73,7 +73,7 @@ Example output from `SHOW INDEXES` on the schema above:
 
 ### 1.2 Supported vs. rejected index clauses
 
-`fdb` rejects clauses it cannot honor rather than silently ignoring them ([`src/sql/binder.rs`](../src/sql/binder.rs), [`IndexDef::validate`](../src/types.rs)):
+`fdb` rejects clauses it cannot honor rather than silently ignoring them ([`src/sql/binder/mod.rs`](../src/sql/binder/mod.rs), [`IndexDef::validate`](../src/types.rs)):
 
 | Feature / clause | Status | Behavior / error |
 | :--- | :--- | :--- |
@@ -97,13 +97,13 @@ Example output from `SHOW INDEXES` on the schema above:
 ### 1.3 Operational and concurrency rules for index DDL
 
 - **No open explicit transaction:** `CREATE INDEX` and `DROP INDEX` write directly to the catalog page and commit immediately, so the SQL executor rejects them inside `BEGIN ... COMMIT` ([`src/sql/executor.rs`](../src/sql/executor.rs)).
-- **Quiesced database required:** Both `Database::create_index` and `Database::drop_index` acquire `checkpoint_gate.write()`, `commit_ddl_gate.write()`, and `catalog_persist_lock`, and fail with `Error::SqlExec` if `txn_mgr.has_active_txns()` is true ([`src/db.rs`](../src/db.rs)).
+- **Quiesced database required:** Both `Database::create_index` and `Database::drop_index` acquire `checkpoint_gate.write()`, `commit_ddl_gate.write()`, and `catalog_persist_lock`, and fail with `Error::SqlExec` if `txn_mgr.has_active_txns()` is true ([`src/db/mod.rs`](../src/db/mod.rs)).
 - **Backfill on `CREATE INDEX`:** `create_index_with_kind` takes a snapshot at `txn_mgr.latest_commit_ts()`, scans all visible rows across all PAX leaves (filling defaults for any lazily added columns), checks uniqueness if `unique`, and inserts every encoded entry. If any row violates `UNIQUE` (`Error::UniqueViolation`) or exceeds the key size limit (`Error::IndexKeyTooLarge`), the build is abandoned, all allocated index pages are returned to the free list via `abandon_index_build`, and the catalog is never updated.
 - **Prepared statement invalidation:** Every `PreparedStatement` records `(IndexId, TableId)` stamps for indexes referenced by `IndexScan`, `IndexNestedLoopJoin`, and `ON CONFLICT` ([`src/sql/planner.rs`](../src/sql/planner.rs), [`src/sql/executor.rs`](../src/sql/executor.rs)). Dropping a referenced index causes `execute_prepared` to return `Error::SqlExec("prepared statement invalidated: ...")` rather than reading stale metadata.
 
 ### 1.4 Rust API
 
-Embedders can manage and query secondary indexes directly via `Database`, `Transaction`, and `OwnedTransaction` ([`src/db.rs`](../src/db.rs), [`src/lib.rs`](../src/lib.rs)):
+Embedders can manage and query secondary indexes directly via `Database`, `Transaction`, and `OwnedTransaction` ([`src/db/mod.rs`](../src/db/mod.rs), [`src/lib.rs`](../src/lib.rs)):
 
 - **Catalog & DDL on `Database`:** `create_table_with_indexes`, `create_index`, `drop_index`, `index_exists`, `index_by_name`, `index_def`, `list_indexes`, `all_indexes`, `vacuum`.
 - **Lookups on `Transaction` / `OwnedTransaction`:** `index_get`, `index_scan_range`, `find_unique_conflict`.
@@ -392,7 +392,7 @@ Because older snapshots may still need to see a row's previous indexed values wh
 ### 4.2 Candidate recheck and deduplication on reads
 
 The SQL engine enforces exact MVCC semantics in two ways:
-1. **`IndexScanSource` -> `OwnedTransaction::next_owned_index_rows`** ([`src/db.rs`](../src/db.rs), [`src/exec/pipeline/scan.rs`](../src/exec/pipeline/scan.rs)):
+1. **`IndexScanSource` -> `OwnedTransaction::next_owned_index_rows`** ([`src/db/mod.rs`](../src/db/mod.rs), [`src/exec/pipeline/scan.rs`](../src/exec/pipeline/scan.rs)):
    - `open_owned_index_scan` appends any unprojected indexed columns to `fetch_projection` strictly for recheck.
    - For each candidate `(key_prefix || row_id)` returned by `IndexRangeCursor`, `next_owned_index_rows` calls `point_get_with_sweeper` under the transaction's `Snapshot` and checks:
      ```rust
@@ -400,12 +400,12 @@ The SQL engine enforces exact MVCC semantics in two ways:
      ```
    - Because each visible row has **at most one** visible version in a snapshot, its current visible indexed columns match **at most one** key prefix in the index. Stale entries (pointing to deleted rows or old versions with a different key prefix) are discarded immediately, and a range scan covering both old and new keys emits the row **at most once** without needing a `HashSet<RowId>`.
    - After truncating recheck-only columns, `IndexScanSource` still evaluates the full `filters` list vectorially on the resulting `ExecBatch`.
-2. **`IndexNestedLoopJoinOp`** ([`src/exec/pipeline/join.rs`](../src/exec/pipeline/join.rs)):
+2. **`IndexNestedLoopJoinOp`** ([`src/exec/pipeline/join/mod.rs`](../src/exec/pipeline/join/mod.rs)):
    - Probes via `txn.index_scan_range`, deduplicates candidate `RowId`s per outer row with a local `seen_rids: HashSet<RowId>`, fetches the visible right row via `txn.get_projected`, and evaluates `right_filters` plus `residual_on` (which `try_build_inlj` populates with **all** join equality predicates `eq_keys` specifically for MVCC key recheck).
 
 ### 4.3 Rollback (`abort_internal`)
 
-When a transaction aborts ([`src/db.rs`](../src/db.rs)):
+When a transaction aborts ([`src/db/mod.rs`](../src/db/mod.rs)):
 1. `txn_mgr.abort` logs `TxnAbort` and marks the transaction aborted.
 2. `undo_row` clears slots created by this transaction and clears `xmax` on rows it deleted.
 3. For each entry recorded in `self.written_index_entries`, `abort_internal` calls `index_delete` **only if `self.inserted_rows.contains(&(table_id, row_id))`**.
@@ -424,7 +424,7 @@ When a transaction aborts ([`src/db.rs`](../src/db.rs)):
 | `UPDATE` (indexed cols changed) | `update_row` | Validates unique indexes whose prefix changed (excluding `row_id`), then inserts `(new_prefix || row_id)` into changed indexes; old `(old_prefix || row_id)` stays until `VACUUM` | `checkpoint_gate.read()` -> `index_maintenance_lock.read()` -> `unique_lock` (if any unique index) -> `table.smo_lock` -> `index.smo_lock` |
 | `DELETE` | `delete_row` stamps `xmax` on PAX slot | **None:** index entries remain for concurrent snapshots until `VACUUM` | `checkpoint_gate.read()` -> `table.smo_lock` (no `index_maintenance_lock` or `unique_lock`) |
 
-If any `insert_row`, `update_row`, or `index_insert` changes a B+ tree root page (`root_changed == true`), the writer immediately calls `db.persist_catalog()` before releasing its locks ([`src/db.rs`](../src/db.rs)).
+If any `insert_row`, `update_row`, or `index_insert` changes a B+ tree root page (`root_changed == true`), the writer immediately calls `db.persist_catalog()` before releasing its locks ([`src/db/mod.rs`](../src/db/mod.rs)).
 
 ```mermaid
 sequenceDiagram
@@ -486,7 +486,7 @@ A writer holding `index_maintenance_lock` descends into `catalog_persist_lock` w
 
 ## 6. Unique constraint enforcement under concurrency
 
-Unique constraints (`PRIMARY KEY`, `UNIQUE`, and `CREATE UNIQUE INDEX`) are enforced **immediately on every `INSERT` and `UPDATE`** using Snapshot Isolation plus First-Updater-Wins conflict detection ([`src/db.rs`](../src/db.rs), [`src/btree/mod.rs`](../src/btree/mod.rs), [`src/mvcc/txn.rs`](../src/mvcc/txn.rs)).
+Unique constraints (`PRIMARY KEY`, `UNIQUE`, and `CREATE UNIQUE INDEX`) are enforced **immediately on every `INSERT` and `UPDATE`** using Snapshot Isolation plus First-Updater-Wins conflict detection ([`src/db/mod.rs`](../src/db/mod.rs), [`src/btree/mod.rs`](../src/btree/mod.rs), [`src/mvcc/txn.rs`](../src/mvcc/txn.rs)).
 
 ### 6.1 Serialization and slot classification
 
@@ -516,7 +516,7 @@ For `INSERT ... ON CONFLICT [(cols) | ON CONSTRAINT name] DO NOTHING | DO UPDATE
 
 ## 7. `VACUUM` pruning of stale index entries
 
-Because `UPDATE`, `DELETE`, and aborted `UPDATE`s do not remove old entries from secondary indexes, `Database::vacuum(table_id)` ([`src/db.rs`](../src/db.rs)) prunes dead index entries after reclaiming dead PAX versions.
+Because `UPDATE`, `DELETE`, and aborted `UPDATE`s do not remove old entries from secondary indexes, `Database::vacuum(table_id)` ([`src/db/mod.rs`](../src/db/mod.rs)) prunes dead index entries after reclaiming dead PAX versions.
 
 ```mermaid
 flowchart TD
@@ -611,7 +611,7 @@ During join lowering (`lower_join` and `try_build_inlj` in [`src/sql/planner.rs`
 - **Probe prefix & gating:** `try_build_inlj` combines outer join keys (`eq_keys`) and constant equality predicates from the inner scan's `pushed_filters` into a leading equality prefix on an inner index (requiring at least one column from `eq_keys`).
   - **Selectivity gate:** An index is accepted only if `exact_unique` (full equality match on a `PRIMARY KEY` or `UNIQUE` index) **or** `outer_selective` (`node_is_filtered_or_selective`: filtered scan, `Values`, `Empty`, `Aggregate`, `Distinct`, `TopK` with `LIMIT`, `Semi`/`Anti` join, or `UnionAll` where every branch is selective). Otherwise the planner falls back to `HashJoin`.
   - **Scoring (`JoinScore`):** `(exact_unique, probe_exprs.len(), idx.unique, usize::MAX - idx.column_indices.len(), u32::MAX - idx.index_id.0)`.
-- **Execution (`IndexNestedLoopJoinOp` in [`src/exec/pipeline/join.rs`](../src/exec/pipeline/join.rs)):**
+- **Execution (`IndexNestedLoopJoinOp` in [`src/exec/pipeline/join/mod.rs`](../src/exec/pipeline/join/mod.rs)):**
   - Processes outer batches in tiles of `target_batch_size`, coerces each outer row's probe expressions with `coerce_index_eq_value`, probes `txn.index_scan_range` with exact prefix bounds, deduplicates candidate `RowId`s in `seen_rids`, fetches minimal projected right columns with `txn.get_projected`, and applies `right_filters` plus full `residual_on` (rechecking all `eq_keys` against the MVCC-visible right row).
   - Handles `Inner`, `Left` (NULL-padding unmatched outer rows), `Semi`, and `Anti` (and at the operator level also `Single` and `Mark { is_in: false }`, rejecting `Mark { is_in: true }` and weighted Z-set batches).
 

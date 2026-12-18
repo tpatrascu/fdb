@@ -41,7 +41,7 @@ pub struct SpineDistinctOp {
 }
 
 impl SpineDistinctOp {
-    pub fn new(schema: SchemaRef, factory: &SpineFactory) -> Self {
+    pub(crate) fn new(schema: SchemaRef, factory: &SpineFactory) -> Self {
         let spine = factory
             .create_spine(Arc::clone(&schema), SpineKeySpec::FullRow)
             .expect("FullRow SpineKeySpec is always valid");

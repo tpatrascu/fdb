@@ -802,8 +802,8 @@ fn decode_exec_batch_inner(
                     })?,
                 )?;
                 let mut vals = Vec::with_capacity(row_count);
-                for chunk in raw.chunks_exact(4) {
-                    vals.push(i32::from_le_bytes(chunk.try_into().unwrap()));
+                for &chunk in raw.as_chunks::<4>().0 {
+                    vals.push(i32::from_le_bytes(chunk));
                 }
                 Arc::new(Int32Array::new(ScalarBuffer::from(vals), nulls))
             }
@@ -815,8 +815,8 @@ fn decode_exec_batch_inner(
                     })?,
                 )?;
                 let mut vals = Vec::with_capacity(row_count);
-                for chunk in raw.chunks_exact(8) {
-                    vals.push(i64::from_le_bytes(chunk.try_into().unwrap()));
+                for &chunk in raw.as_chunks::<8>().0 {
+                    vals.push(i64::from_le_bytes(chunk));
                 }
                 Arc::new(Int64Array::new(ScalarBuffer::from(vals), nulls))
             }
@@ -828,8 +828,8 @@ fn decode_exec_batch_inner(
                     })?,
                 )?;
                 let mut vals = Vec::with_capacity(row_count);
-                for chunk in raw.chunks_exact(8) {
-                    vals.push(u64::from_le_bytes(chunk.try_into().unwrap()));
+                for &chunk in raw.as_chunks::<8>().0 {
+                    vals.push(u64::from_le_bytes(chunk));
                 }
                 Arc::new(UInt64Array::new(ScalarBuffer::from(vals), nulls))
             }
@@ -841,10 +841,8 @@ fn decode_exec_batch_inner(
                     })?,
                 )?;
                 let mut vals = Vec::with_capacity(row_count);
-                for chunk in raw.chunks_exact(4) {
-                    vals.push(f32::from_bits(u32::from_le_bytes(
-                        chunk.try_into().unwrap(),
-                    )));
+                for &chunk in raw.as_chunks::<4>().0 {
+                    vals.push(f32::from_bits(u32::from_le_bytes(chunk)));
                 }
                 Arc::new(Float32Array::new(ScalarBuffer::from(vals), nulls))
             }
@@ -856,10 +854,8 @@ fn decode_exec_batch_inner(
                     })?,
                 )?;
                 let mut vals = Vec::with_capacity(row_count);
-                for chunk in raw.chunks_exact(8) {
-                    vals.push(f64::from_bits(u64::from_le_bytes(
-                        chunk.try_into().unwrap(),
-                    )));
+                for &chunk in raw.as_chunks::<8>().0 {
+                    vals.push(f64::from_bits(u64::from_le_bytes(chunk)));
                 }
                 Arc::new(Float64Array::new(ScalarBuffer::from(vals), nulls))
             }
@@ -871,8 +867,8 @@ fn decode_exec_batch_inner(
                     })?,
                 )?;
                 let mut vals = Vec::with_capacity(row_count);
-                for chunk in raw.chunks_exact(8) {
-                    vals.push(i64::from_le_bytes(chunk.try_into().unwrap()));
+                for &chunk in raw.as_chunks::<8>().0 {
+                    vals.push(i64::from_le_bytes(chunk));
                 }
                 Arc::new(TimestampMicrosecondArray::new(
                     ScalarBuffer::from(vals),

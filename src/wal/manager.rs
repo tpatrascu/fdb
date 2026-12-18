@@ -875,7 +875,7 @@ impl WalManager {
     }
 
     /// Read WAL file frames from a path without modifying it (used by `pax-inspect`).
-    pub fn inspect_file(path: impl AsRef<Path>) -> Result<(Vec<WalFrame>, Option<(u64, String)>)> {
+    pub fn inspect_file(path: impl AsRef<Path>) -> Result<WalInspection> {
         let mut iter = WalFrameIter::open(path)?;
         let mut frames = Vec::new();
         while let Some(frame) = iter.next_frame()? {
@@ -884,6 +884,9 @@ impl WalManager {
         Ok((frames, iter.tail_error().cloned()))
     }
 }
+
+/// Valid frames and the optional offset and reason for a damaged tail.
+pub type WalInspection = (Vec<WalFrame>, Option<(u64, String)>);
 
 /// Read-buffer size for [`WalFrameIter`].
 const WAL_READ_BUFFER_BYTES: usize = 64 * 1024;

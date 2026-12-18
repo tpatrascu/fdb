@@ -129,7 +129,7 @@ impl TableHandle {
         let sample = live_rows as u64 * (OCCUPANCY_SCALE * 3 / 4) + 1;
         let _ = self
             .est_rows_per_leaf
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |prev| {
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |prev| {
                 Some(if prev == 0 {
                     sample
                 } else {
@@ -1563,8 +1563,8 @@ pub(crate) fn collect_table_pages(bp: &BufferPool, table: &TableHandle) -> Resul
                 if leaf.overflow_ref_count() > 0 {
                     let n_cols = leaf.num_columns().min(schema.columns.len());
                     let cap = leaf.slot_capacity();
-                    for col_idx in 0..n_cols {
-                        if !schema.columns[col_idx].data_type.is_varlen() {
+                    for (col_idx, column) in schema.columns.iter().enumerate().take(n_cols) {
+                        if !column.data_type.is_varlen() {
                             continue;
                         }
                         let slots = leaf.var_slots(col_idx);

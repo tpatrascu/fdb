@@ -10,6 +10,8 @@ pub(super) struct BinderCtx<'db> {
     db: &'db Database,
     pub(super) cte_scopes: Vec<HashMap<String, CteEntry>>,
     next_cte_id: u32,
+    /// Expression levels open on the current path, see [`MAX_PATH_EXPR_DEPTH`].
+    expr_depth: usize,
 }
 
 impl<'db> BinderCtx<'db> {
@@ -18,7 +20,21 @@ impl<'db> BinderCtx<'db> {
             db,
             cte_scopes: Vec::new(),
             next_cte_id: 0,
+            expr_depth: 0,
         }
+    }
+
+    /// Enter one expression level. Pair with [`Self::leave_expr`].
+    pub(super) fn enter_expr(&mut self) -> Result<()> {
+        if self.expr_depth >= MAX_PATH_EXPR_DEPTH {
+            return Err(Error::SqlPlan("expression nesting too deep".into()));
+        }
+        self.expr_depth += 1;
+        Ok(())
+    }
+
+    pub(super) fn leave_expr(&mut self) {
+        self.expr_depth -= 1;
     }
 
     pub(super) fn alloc_cte_id(&mut self) -> CteId {

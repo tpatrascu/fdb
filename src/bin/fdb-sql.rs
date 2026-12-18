@@ -219,10 +219,12 @@ fn handle_dot_command(session: &mut SqlSession, cmd: &str, show_timing: &mut boo
                  \x20 .quit / .exit     Exit REPL\n\
                  \n\
                  SQL statements end with ';'. Supports CREATE/ALTER/DROP TABLE (PRIMARY KEY, UNIQUE),\n\
-                 CREATE [UNIQUE] INDEX, DROP INDEX, CREATE/DROP MATERIALIZED VIEW [REFRESH SYNC|ASYNC],\n\
+                 CREATE [UNIQUE] INDEX, DROP INDEX,\n\
+                 CREATE MATERIALIZED VIEW [IF NOT EXISTS] name [REFRESH SYNC | REFRESH ASYNC] AS query,\n\
+                 DROP [MATERIALIZED] VIEW [IF EXISTS] name,\n\
                  INSERT [... ON CONFLICT DO NOTHING/UPDATE] / UPDATE / DELETE [RETURNING],\n\
                  SELECT (JOIN, GROUP BY, HAVING, WINDOW, CTE, SET OPS, ORDER BY, LIMIT/OFFSET, DISTINCT),\n\
-                 BEGIN/COMMIT/ROLLBACK, EXPLAIN [LOGICAL|OPTIMIZED|PHYSICAL|DBSP], SHOW TABLES/INDEXES,\n\
+                 BEGIN/COMMIT/ROLLBACK, EXPLAIN [LOGICAL | DBSP], SHOW TABLES/INDEXES,\n\
                  DESCRIBE, VACUUM, CHECKPOINT."
             );
         }
