@@ -2137,3 +2137,123 @@ fn scoped_slots_never_cross_a_permanently_skipped_frame() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn view_output_verifies_committed_extents_and_repairs_only_unpublished_suffix() {
+    use fdb::{CdcReadEvent, Error, ViewRefreshMode};
+    let dir = test_dir("view_output_extent");
+    let mut cfg = DbConfig::default();
+    cfg.exec.target_batch_size = 4;
+    cfg.exec.view_checkpoint_delta_bytes = 0;
+    let db = Database::open(&dir, cfg.clone()).unwrap();
+    let t = db
+        .create_table("t", vec![ColumnDef::new("x", DataType::Int64, false)])
+        .unwrap();
+    let id = db
+        .create_materialized_view("v", "SELECT x FROM t", ViewRefreshMode::Sync)
+        .unwrap()
+        .view_id();
+    let (slot, snapshot) = db.create_view_cdc_slot_with_snapshot("s", "v").unwrap();
+    snapshot.scan(|_| panic!()).unwrap().complete().unwrap();
+    let epoch = dir.join(format!("views/v_{}/cdc/e_{}", id.0, slot.generation));
+    let manifest = epoch.join("manifest.current");
+    let initial = std::fs::read(&manifest).unwrap();
+    let mut tx = db.begin_txn();
+    for i in 0..100 {
+        tx.insert(t, vec![Value::Int64(i)]).unwrap();
+    }
+    let ts = tx.commit().unwrap();
+    let mut reader = db.open_cdc_slot("s").unwrap();
+    assert!(
+        matches!(reader.next_event_blocking(Some(std::time::Duration::from_secs(5))).unwrap(),Some(CdcReadEvent::Batch(b)) if b.commit_ts==ts)
+    );
+    assert!(reader.stats().blocks_decoded > 1);
+    let path = epoch.join(format!("seg_{ts}.vclog"));
+    let bytes = std::fs::read(&path).unwrap();
+    let mut damaged = bytes.clone();
+    *damaged.last_mut().unwrap() ^= 1;
+    std::fs::write(&path, &damaged).unwrap();
+    let mut retry = db.open_cdc_slot("s").unwrap();
+    assert!(matches!(retry.next_event(), Err(Error::CdcCorrupt { .. })));
+    assert_eq!(retry.position(), slot.acked_commit_ts);
+    std::fs::write(&path, &bytes).unwrap();
+    assert!(matches!(retry.next_event().unwrap(),Some(CdcReadEvent::Batch(b)) if b.commit_ts==ts));
+    drop(db);
+    OpenOptions::new()
+        .append(true)
+        .open(&path)
+        .unwrap()
+        .write_all(b"torn next commit")
+        .unwrap();
+    let db = Database::open(&dir, cfg.clone()).unwrap();
+    assert_eq!(std::fs::read(&path).unwrap(), bytes);
+    drop(db);
+    std::fs::write(&path, &damaged[..damaged.len() - 1]).unwrap();
+    assert!(matches!(
+        Database::open(&dir, cfg.clone()),
+        Err(Error::CdcCorrupt { .. })
+    ));
+    assert_eq!(
+        std::fs::metadata(&path).unwrap().len(),
+        bytes.len() as u64 - 1
+    );
+    // Crash before rename. Even a complete newer temp manifest cannot promote
+    // the torn file. The checkpoint and base log reproduce the original delta.
+    std::fs::rename(&manifest, epoch.join("manifest.tmp")).unwrap();
+    std::fs::write(&manifest, initial).unwrap();
+    for _ in 0..2 {
+        let db = Database::open(&dir, cfg.clone()).unwrap();
+        assert_eq!(db.stats().view_recovery.base_scans, 0);
+        let mut reader = db.open_cdc_slot("s").unwrap();
+        assert!(
+            matches!(reader.next_event().unwrap(),Some(CdcReadEvent::Batch(b)) if b.commit_ts==ts)
+        );
+        assert!(reader.next_event().unwrap().is_none());
+    }
+    let db = Database::open(&dir, cfg.clone()).unwrap();
+    db.checkpoint().unwrap();
+    drop(db);
+    std::fs::remove_file(manifest).unwrap();
+    assert!(matches!(
+        Database::open(&dir, cfg),
+        Err(Error::CdcCorrupt { .. })
+    ));
+}
+
+#[test]
+fn missing_view_checkpoint_expires_unproven_cancelling_history() {
+    use fdb::{Error, ViewRefreshMode};
+    let dir = test_dir("view_output_missing_checkpoint");
+    let mut cfg = DbConfig::default();
+    cfg.exec.view_checkpoint_delta_bytes = 0;
+    let db = Database::open(&dir, cfg.clone()).unwrap();
+    let t = db
+        .create_table("t", vec![ColumnDef::new("x", DataType::Int64, false)])
+        .unwrap();
+    let id = db
+        .create_materialized_view("v", "SELECT x FROM t", ViewRefreshMode::Sync)
+        .unwrap()
+        .view_id();
+    let (slot, snapshot) = db.create_view_cdc_slot_with_snapshot("s", "v").unwrap();
+    snapshot.scan(|_| panic!()).unwrap().complete().unwrap();
+    let root = dir.join(format!("views/v_{}", id.0));
+    let manifest = root.join(format!("cdc/e_{}/manifest.current", slot.generation));
+    let initial = std::fs::read(&manifest).unwrap();
+    let mut tx = db.begin_txn();
+    let id = tx.insert(t, vec![Value::Int64(8)]).unwrap();
+    tx.commit().unwrap();
+    let mut tx = db.begin_txn();
+    tx.delete(t, id).unwrap();
+    tx.commit().unwrap();
+    drop(db);
+    std::fs::write(&manifest, initial).unwrap();
+    std::fs::remove_file(root.join("manifest.current")).unwrap();
+    for _ in 0..2 {
+        let db = Database::open(&dir, cfg.clone()).unwrap();
+        assert!(matches!(
+            db.open_cdc_slot("s"),
+            Err(Error::CdcSlotExpired { .. })
+        ));
+        assert!(db.drop_view("v").is_err());
+    }
+}

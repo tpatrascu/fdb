@@ -895,7 +895,11 @@ fn enough_new_changes_start_a_background_checkpoint() {
         .unwrap();
     }
     let deadline = Instant::now() + Duration::from_secs(20);
-    while durable(&s, "g") == start || durable(&s, "h") == start {
+    // A checkpoint is visible an instant before it is counted.
+    while durable(&s, "g") == start
+        || durable(&s, "h") == start
+        || s.db().stats().view_checkpoints.published < 4
+    {
         assert!(Instant::now() < deadline, "{:?}", s.db().stats());
         std::thread::sleep(Duration::from_millis(20));
     }

@@ -2236,3 +2236,56 @@ fn a3_exact_window_frames_agree_in_ram_spill_and_incremental_replay() {
         ss.execute("DROP MATERIALIZED VIEW w").unwrap();
     }
 }
+
+#[test]
+fn durable_view_cascade_delivers_child_differences_across_checkpoint_cuts() {
+    let dir = TestDir::new("durable_cascade");
+    let cfg = DbConfig::default();
+    let db = Arc::new(Database::open(dir.path(), cfg.clone()).unwrap());
+    let mut sql = SqlSession::new(db.clone());
+    sql.execute_batch(
+        "CREATE TABLE t(k BIGINT, v BIGINT);
+        CREATE MATERIALIZED VIEW p AS SELECT k, SUM(v) AS total FROM t GROUP BY k;
+        CREATE MATERIALIZED VIEW c AS SELECT total FROM p WHERE total > 2",
+    )
+    .unwrap();
+    for name in ["c", "p"] {
+        db.create_view_cdc_slot_with_snapshot(name, name)
+            .unwrap()
+            .1
+            .scan(|_| panic!())
+            .unwrap()
+            .complete()
+            .unwrap();
+    }
+    sql.execute("INSERT INTO t VALUES (1,5),(2,5),(3,NULL)")
+        .unwrap();
+    let first = db.checkpoint_view("c").unwrap();
+    assert!(db.view_checkpoint_commit_ts("p").unwrap().unwrap() < first);
+    sql.execute("UPDATE t SET v=2 WHERE k=1").unwrap();
+    let second = db.latest_commit_ts();
+    drop(sql);
+    drop(db);
+    let db = Database::open(dir.path(), cfg).unwrap();
+    let mut r = db.open_cdc_slot("c").unwrap();
+    for (ts, w) in [(first, 2), (second, -1)] {
+        let Some(fdb::CdcReadEvent::Batch(b)) = r.next_event().unwrap() else {
+            panic!()
+        };
+        assert_eq!(b.commit_ts, ts);
+        let [
+            CdcEntry::ViewZSetDelta {
+                view_name, delta, ..
+            },
+        ] = b.entries.as_slice()
+        else {
+            panic!()
+        };
+        assert_eq!(view_name, "c");
+        assert_eq!(
+            snapshot_to_zset(delta),
+            ZSet::from_pairs([(values_to_tuple(&[Value::Int64(5)]), w)])
+        );
+    }
+    assert_eq!(db.stats().view_recovery.base_scans, 0);
+}

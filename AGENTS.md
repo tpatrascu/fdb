@@ -4,7 +4,7 @@
 
 `fdb` is a Rust 2024 storage engine. `src/lib.rs` exposes the library API, and `src/db/mod.rs` coordinates databases and transactions. `src/page/`, `src/storage/`, and `src/btree/` implement the PAX page layout, disk and buffer pool, and clustered index, with secondary indexes in `src/index/`. Transaction visibility lives in `src/mvcc/`, logging and recovery in `src/wal/`, and the logical Z-set CDC log in `src/cdc/`. Arrow scans are in `src/exec/`, the morsel-driven pipeline operators in `src/exec/pipeline/`, the out-of-core spill layer in `src/exec/spill/`, and incremental views in `src/dbsp/`. The synchronous SQL engine is in `src/sql/`, with its logical IR in `src/sql/ir/` and the cost-based optimizer in `src/sql/opt/`.
 
-Integration tests live in `tests/`. The `pax-inspect`, `pax-bench`, and `fdb-sql` binaries are in `src/bin/`. See `docs/ARCHITECTURE.md` for design context, `docs/SQL.md` for the SQL engine and CLI reference, `docs/CDC.md` for the logical Z-set CDC log, and `docs/STORAGE_FORMAT.md` before changing persisted page, WAL, or CDC layouts.
+Integration tests live in `tests/`. The `pax-inspect`, `pax-bench`, `view-cdc-bench`, and `fdb-sql` binaries are in `src/bin/`. See `docs/ARCHITECTURE.md` for design context, `docs/SQL.md` for the SQL engine and CLI reference, `docs/CDC.md` for the logical Z-set CDC log, and `docs/STORAGE_FORMAT.md` before changing persisted page, WAL, or CDC layouts.
 
 `tests/docs_tests.rs` gates `README.md`, `AGENTS.md`, and `docs/*.md` against identifiers that have been deleted from `src/`. When you remove a public name, add it to `FORBIDDEN_IDENTIFIERS` there and fix the prose the failure names.
 
@@ -20,6 +20,7 @@ This project is in the research and development state, do not preserve backwards
 - `cargo run --locked --bin fdb-sql -- /path/to/db` opens the interactive SQL REPL (or pass `-c "<sql>"` for one-off commands).
 - `cargo run --bin pax-inspect -- /path/to/db verify` checks an existing database’s on-disk pages.
 - `cargo run --release --bin pax-bench` compares 16, 32, and 64 KiB pages. It replaces its fixed `/tmp/fdb_bench_*` directories.
+- `cargo run --release --bin view-cdc-bench` measures durable view subscriptions in a temporary directory. Set `TMPDIR` to a local disk.
 
 ## Coding Style and Naming
 

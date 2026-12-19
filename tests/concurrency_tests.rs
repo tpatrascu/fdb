@@ -1669,3 +1669,245 @@ fn view_checkpoints_race_commits_ddl_and_vacuum() {
     }
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn durable_view_bootstrap_allows_commits_and_drop_wakes_waiters() {
+    use std::time::Duration;
+    let dir = test_dir("view_enroll");
+    let db = Arc::new(Database::open(&dir, DbConfig::default()).unwrap());
+    let t = db
+        .create_table("t", vec![ColumnDef::new("x", DataType::Int64, false)])
+        .unwrap();
+    let mut tx = db.begin_txn();
+    tx.insert(t, vec![Value::Int64(1)]).unwrap();
+    tx.commit().unwrap();
+    db.create_materialized_view("v", "SELECT x FROM t", ViewRefreshMode::Sync)
+        .unwrap();
+    let (slot, snap) = db.create_view_cdc_slot_with_snapshot("s", "v").unwrap();
+    let mut ts = 0;
+    snap.scan(|b| {
+        assert_eq!(b.num_rows(), 1);
+        let db = db.clone();
+        ts = thread::spawn(move || {
+            assert!(db.drop_view("v").is_err());
+            let mut tx = db.begin_txn();
+            tx.insert(t, vec![Value::Int64(2)]).unwrap();
+            let ts = tx.commit().unwrap();
+            assert_eq!(db.checkpoint_view("v").unwrap(), ts);
+            ts
+        })
+        .join()
+        .unwrap();
+        Ok(())
+    })
+    .unwrap()
+    .complete()
+    .unwrap();
+    let mut r = db.open_cdc_slot("s").unwrap();
+    assert!(matches!(r.next_event().unwrap(),Some(fdb::CdcReadEvent::Batch(b)) if b.commit_ts==ts));
+    r.ack(ts).unwrap();
+    let waiter = thread::spawn(move || r.next_event_blocking(Some(Duration::from_secs(3))));
+    db.drop_cdc_slot("s", slot.generation).unwrap();
+    let (new, snap) = db.create_view_cdc_slot_with_snapshot("s", "v").unwrap();
+    assert!(new.generation > slot.generation);
+    assert!(matches!(
+        waiter.join().unwrap(),
+        Err(fdb::Error::CdcStaleGeneration(_))
+    ));
+    snap.scan(|_| Ok(())).unwrap().complete().unwrap();
+    let mut reader = db.open_cdc_slot("s").unwrap();
+    let waiter = thread::spawn(move || reader.next_event_blocking(None));
+    drop(db);
+    assert!(waiter.join().unwrap().unwrap().is_none());
+}
+
+/// A reader blocked without a timeout learns at once that its slot was dropped, although the
+/// output goes on for another slot, and that the database was closed.
+#[test]
+fn dropping_one_of_two_view_slots_wakes_its_blocked_reader() {
+    use std::time::{Duration, Instant};
+    for mode in [ViewRefreshMode::Sync, ViewRefreshMode::Async] {
+        let dir = test_dir(&format!("view_sibling_{mode:?}"));
+        let db = Arc::new(Database::open(&dir, DbConfig::default()).unwrap());
+        let t = db
+            .create_table("t", vec![ColumnDef::new("x", DataType::Int64, false)])
+            .unwrap();
+        db.create_materialized_view("v", "SELECT x FROM t", mode)
+            .unwrap();
+        let slot = |name| {
+            let (slot, snapshot) = db.create_view_cdc_slot_with_snapshot(name, "v").unwrap();
+            snapshot.scan(|_| Ok(())).unwrap().complete().unwrap();
+            slot
+        };
+        let gone = slot("gone");
+        slot("stays");
+        let block = |name: &str| {
+            let mut r = db.open_cdc_slot(name).unwrap();
+            thread::spawn(move || {
+                loop {
+                    match r.next_event_blocking(None) {
+                        Ok(Some(_)) => {}
+                        end => return (end.map(|e| e.is_none()), Instant::now()),
+                    }
+                }
+            })
+        };
+        let first = block("gone");
+        let second = block("stays");
+        thread::sleep(Duration::from_millis(200));
+        let start = Instant::now();
+        db.drop_cdc_slot("gone", gone.generation).unwrap();
+        let (end, at) = first.join().unwrap();
+        assert!(matches!(end, Err(fdb::Error::CdcStaleGeneration(_))));
+        assert!(at - start < Duration::from_millis(500));
+        let mut txn = db.begin_txn();
+        txn.insert(t, vec![Value::Int64(1)]).unwrap();
+        let ts = txn.commit().unwrap();
+        let mut r = db.open_cdc_slot("stays").unwrap();
+        while r.position() < ts {
+            r.next_event_blocking(Some(Duration::from_secs(5)))
+                .unwrap()
+                .unwrap();
+        }
+        assert!(!second.is_finished());
+        drop(r);
+        let start = Instant::now();
+        drop(db);
+        let (end, at) = second.join().unwrap();
+        assert!(end.unwrap());
+        assert!(at - start < Duration::from_secs(2));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+/// Writers, checkpoints, consumers and slots that come and go, all at once. Every consumer ends
+/// with the state of the view.
+#[test]
+fn view_slots_stay_exact_under_concurrent_commits_checkpoints_and_enrollment() {
+    use std::time::Duration;
+    for mode in [ViewRefreshMode::Sync, ViewRefreshMode::Async] {
+        let dir = test_dir(&format!("view_slot_storm_{mode:?}"));
+        let mut cfg = DbConfig {
+            sync_on_commit: false,
+            ..Default::default()
+        };
+        cfg.cdc.segment_size_bytes = 4096;
+        cfg.cdc.view_max_retention_bytes = 64 << 20;
+        let db = Arc::new(Database::open(&dir, cfg.clone()).unwrap());
+        let columns = ["k", "v"].map(|c| ColumnDef::new(c, DataType::Int64, false));
+        let t = db.create_table("t", columns.to_vec()).unwrap();
+        db.create_materialized_view("v", "SELECT k, SUM(v) AS s FROM t GROUP BY k", mode)
+            .unwrap();
+        let done = Arc::new(AtomicBool::new(false));
+        let writers: Vec<_> = (0..3)
+            .map(|w| {
+                let db = db.clone();
+                thread::spawn(move || {
+                    let mut ids = Vec::new();
+                    for i in 0..250i64 {
+                        let mut txn = db.begin_txn();
+                        if i % 3 == 2 {
+                            txn.delete(t, ids.pop().unwrap()).unwrap();
+                        } else {
+                            let row = vec![Value::Int64(w), Value::Int64(i + 1)];
+                            ids.push(txn.insert(t, row).unwrap());
+                        }
+                        txn.commit().unwrap();
+                    }
+                })
+            })
+            .collect();
+        let checkpoints = {
+            let (db, done) = (db.clone(), done.clone());
+            thread::spawn(move || {
+                while !done.load(Ordering::Acquire) {
+                    db.checkpoint().unwrap();
+                    thread::sleep(Duration::from_millis(5));
+                }
+            })
+        };
+        let consumers: Vec<_> = (0..3)
+            .map(|c| {
+                let (db, done) = (db.clone(), done.clone());
+                thread::spawn(move || {
+                    let name = format!("c{c}");
+                    let mut rounds = 0;
+                    loop {
+                        let last = done.load(Ordering::Acquire);
+                        let head = db.latest_commit_ts();
+                        let (slot, snapshot) =
+                            db.create_view_cdc_slot_with_snapshot(&name, "v").unwrap();
+                        let mut state = BTreeMap::new();
+                        let apply = |state: &mut BTreeMap<RowTuple, i64>, b: &fdb::ExecBatch| {
+                            let mut rows = Vec::new();
+                            fdb::sql::types::append_record_batch_rows(&b.batch, &mut rows).unwrap();
+                            for (row, w) in rows.iter().zip(b.weights_slice().unwrap()) {
+                                let row = fdb::values_to_tuple(row);
+                                *state.entry(row).or_default() += w;
+                            }
+                        };
+                        snapshot
+                            .scan(|b| {
+                                apply(&mut state, &b);
+                                Ok(())
+                            })
+                            .unwrap()
+                            .complete()
+                            .unwrap();
+                        let mut r = db.open_cdc_slot(&name).unwrap();
+                        let through = if last { head } else { r.position() + 40 };
+                        while r.position() < through && (last || !done.load(Ordering::Acquire)) {
+                            let event = r.next_event_blocking(Some(Duration::from_millis(50)));
+                            let Some(fdb::CdcReadEvent::Batch(b)) = event.unwrap() else {
+                                continue;
+                            };
+                            let fdb::CdcEntry::ViewZSetDelta { delta, .. } = &b.entries[0] else {
+                                panic!()
+                            };
+                            let stop = AtomicBool::new(false);
+                            let mut scan = delta.scan_all(&stop).unwrap();
+                            while let Some(b) = scan.next_payload_batch().unwrap() {
+                                apply(&mut state, &b);
+                            }
+                            r.ack(b.commit_ts).unwrap();
+                        }
+                        // Whatever the cut, a sum has one row per group and no leftovers.
+                        state.retain(|_, w| *w != 0);
+                        assert!(
+                            state.len() <= 3 && state.values().all(|w| *w == 1),
+                            "{state:?}"
+                        );
+                        db.drop_cdc_slot(&name, slot.generation).unwrap();
+                        rounds += 1;
+                        if last {
+                            return (state, rounds);
+                        }
+                    }
+                })
+            })
+            .collect();
+        for w in writers {
+            w.join().unwrap();
+        }
+        done.store(true, Ordering::Release);
+        checkpoints.join().unwrap();
+        let mut want = BTreeMap::new();
+        for w in 0..3 {
+            // 250 steps push two and pop the newer, and end with one push.
+            let sum: i64 = (0..250).step_by(3).map(|i| i + 1).sum();
+            want.insert(
+                fdb::values_to_tuple(&[Value::Int64(w), Value::Int64(sum)]),
+                1,
+            );
+        }
+        for c in consumers {
+            let (state, rounds) = c.join().unwrap();
+            assert_eq!(state, want, "{mode:?}");
+            assert!(rounds > 1);
+        }
+        assert!(db.view_cdc_stats("v").unwrap().is_none());
+        drop(Arc::into_inner(db).unwrap());
+        Database::open(&dir, cfg).unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}

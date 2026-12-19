@@ -215,8 +215,9 @@ pub use cdc::{
     CdcReader, CdcSlot, CdcSlotReader, CdcSlotReaderStats, CdcSnapshot, CdcStats, CdcSubscription,
     CdcTableSubscription, DEFAULT_CDC_MAX_RETENTION_BYTES, DEFAULT_CDC_MAX_TXN_DELTA_BYTES,
     DEFAULT_CDC_MAX_TXN_DELTA_ROWS, DEFAULT_CDC_SEGMENT_SIZE_BYTES, DEFAULT_CDC_WAL_CHUNK_BYTES,
-    DEFAULT_CDC_WAL_CHUNK_ROWS, MAX_FRAME_PAYLOAD_LEN, MIN_CDC_WAL_CHUNK_BYTES,
+    DEFAULT_CDC_WAL_CHUNK_ROWS, MAX_FRAME_PAYLOAD_LEN, MIN_CDC_WAL_CHUNK_BYTES, ViewCdcStats,
 };
+pub use db::CdcViewSnapshot;
 pub use db::{
     Database, DatabaseStats, DbConfig, OwnedTransaction, Transaction, ViewCheckpointStats,
     ViewRecoveryStats, ViewSeedStats,

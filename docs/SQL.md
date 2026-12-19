@@ -297,7 +297,7 @@ DROP [MATERIALIZED] VIEW [IF EXISTS] view_name;
 
 - Compiles any incrementalizable SQL query through the optimizer (`PlanGraph -> DbspCircuit`) into a unified out-of-core spine-backed `MaterializedView` (`REFRESH SYNC` by default; `REFRESH ASYNC` spawns a background worker tailing CDC). See [§9](#9-sql--live-dbsp-materialized-views) for the exact supported constructs and `Error::ViewNotIncremental` rules.
 - Both statements are durable when they return. The view's text is stored in the catalog page, which all tables, indexes and views share. If it does not fit, the statement fails with `Error::PageFull`.
-- `DROP VIEW` is accepted as an alias for `DROP MATERIALIZED VIEW`. Dropping a view referenced by another view fails with `Error::SqlExec`.
+- `DROP VIEW` is accepted as an alias for `DROP MATERIALIZED VIEW`. Dropping a view referenced by another view, or named by a [durable subscription](CDC.md#durable-view-subscriptions), fails with `Error::SqlExec`.
 
 #### Introspection & Maintenance
 

@@ -173,6 +173,7 @@ Durable base subscriptions force recording even for predicates that never match.
 | `enabled` | `bool` | `false` | Any `bool`. No validation error. | Per-open (persisted durable slots and materialized views still enable recording; see below) |
 | `segment_size_bytes` | `usize` | `67_108_864` (`DEFAULT_CDC_SEGMENT_SIZE_BYTES`, 64 MiB) | Must be `>= 512`. Otherwise `Error::InvalidConfig("cdc.segment_size_bytes must be >= 512")`. | Per-open |
 | `max_retention_bytes` | `usize` | `4_294_967_296` (`DEFAULT_CDC_MAX_RETENTION_BYTES`, 4 GiB) | Must be `>= segment_size_bytes`. Otherwise `Error::InvalidConfig("cdc.max_retention_bytes must be >= cdc.segment_size_bytes")`. | Per-open |
+| `view_max_retention_bytes` | `usize` | `4_294_967_296` (4 GiB) | Must be `> 0`. Otherwise `Error::InvalidConfig("cdc.view_max_retention_bytes must be positive")`. | Per-open |
 | `wal_chunk_rows` | `usize` | `4096` (`DEFAULT_CDC_WAL_CHUNK_ROWS`) | Must be `> 0`. Otherwise `Error::InvalidConfig("cdc.wal_chunk_rows must be > 0")`. | Per-open |
 | `wal_chunk_bytes` | `usize` | `8_388_608` (`DEFAULT_CDC_WAL_CHUNK_BYTES`, 8 MiB) | Must be in `65_536..=268_435_456` (`MIN_CDC_WAL_CHUNK_BYTES..=MAX_FRAME_PAYLOAD_LEN`, 64 KiB..=256 MiB). Below min returns `Error::InvalidConfig("cdc.wal_chunk_bytes must be >= 65536")`; above max returns `Error::InvalidConfig("cdc.wal_chunk_bytes must be <= 268435456")`. | Per-open |
 | `max_txn_frame_bytes` | `usize` | `268_435_456` (`MAX_FRAME_PAYLOAD_LEN`, 256 MiB) | Must be in `1..=268_435_456` (`1..=MAX_FRAME_PAYLOAD_LEN`). `0` returns `Error::InvalidConfig("cdc.max_txn_frame_bytes must be > 0")`; above max returns `Error::InvalidConfig("cdc.max_txn_frame_bytes must be <= 268435456")`. | Per-open |
@@ -190,6 +191,10 @@ Durable base subscriptions force recording even for predicates that never match.
 - **`segment_size_bytes` and `max_retention_bytes`**:
   - A segment rotates and seals when appending the next frame would push the active segment past `segment_size_bytes`. Smaller segments (e.g., 4–16 MiB) make retention GC more granular; larger segments (64–256 MiB) reduce rotation and manifest-write frequency under high throughput.
   - `max_retention_bytes` is the hard eviction backstop when a durable slot lags behind: oldest sealed segments are evicted even if pinned, causing the lagging consumer to fail with `Error::CdcSlotExpired` on its next read. Set `max_retention_bytes` large enough to absorb your worst-case consumer outage window.
+- **`view_max_retention_bytes`**:
+  - Limits the output log of each view with a [durable subscription](CDC.md#durable-view-subscriptions), separately per view and from `max_retention_bytes`. To stay below it, the slots furthest behind expire. A single commit whose output is larger than the limit expires every slot that needs it. Committing itself never fails because of it.
+  - Output is kept in segments of `segment_size_bytes`, but at most 1/8 and at least 1/65536 of the limit, and deleted by whole segments.
+  - Opening the database reads and checks all retained output once. Keep the limit at what your disk reads in an acceptable time.
 - **`wal_chunk_rows` and `wal_chunk_bytes`**:
   - Both limits are enforced simultaneously when encoding `WalRecord::LogicalDeltaChunk` frames during commit; whichever binds first determines the slice size. Wide rows (`VarChar`/`VarBytes`) cause the chunker to halve the row slice until the encoded chunk fits `wal_chunk_bytes` (a single row larger than `wal_chunk_bytes` is emitted alone and checked against `max_txn_frame_bytes`).
 - **`max_txn_frame_bytes`, `max_txn_delta_rows`, and `max_txn_delta_bytes`**:

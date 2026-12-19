@@ -132,7 +132,7 @@ impl ViewTerminalError {
     }
 
     /// Rebuild a fresh typed [`Error`] for one consumer of the failed view `view_name`.
-    fn to_error(&self, view_name: &str) -> Error {
+    pub(crate) fn to_error(&self, view_name: &str) -> Error {
         match &self.kind {
             ViewTerminalErrorKind::CdcSlotExpired {
                 slot,
@@ -222,6 +222,7 @@ struct ViewCdcHubInner {
     /// Set while the async worker applies a multi-commit coalesced step. Enrollment waits for it
     /// to clear so a new subscriber never receives one event spanning several source commits.
     coalescing: bool,
+    epoch: Option<Arc<crate::cdc::view_log::Epoch>>,
     /// Enrollments that have announced themselves but not yet subscribed. A pending enrollment
     /// prevents the async worker from starting a new coalesced step.
     pending_enrollments: usize,
@@ -280,6 +281,7 @@ impl ViewCdcHub {
                 closed: false,
                 subscribers: HashMap::new(),
                 coalescing: false,
+                epoch: None,
                 pending_enrollments: 0,
                 terminal: None,
             }),
@@ -392,7 +394,11 @@ impl ViewCdcHub {
     /// guard lives, enrollment waits, so subscribers only ever observe per-commit events.
     fn try_begin_coalesce(self: &Arc<Self>) -> Option<CoalesceGuard> {
         let mut guard = self.inner.lock().unwrap();
-        if guard.closed || !guard.subscribers.is_empty() || guard.pending_enrollments > 0 {
+        if guard.closed
+            || !guard.subscribers.is_empty()
+            || guard.pending_enrollments > 0
+            || guard.epoch.as_ref().is_some_and(|e| !e.stopped())
+        {
             return None;
         }
         guard.coalescing = true;
@@ -412,6 +418,9 @@ impl ViewCdcHub {
         }
         let delta_bytes = delta.total_bytes_estimate();
         let mut guard = self.inner.lock().unwrap();
+        if let Some(epoch) = &guard.epoch {
+            epoch.enqueue(commit_ts, txn_id, delta);
+        }
         if guard.closed || guard.subscribers.is_empty() {
             return;
         }
@@ -482,6 +491,9 @@ impl ViewCdcHub {
     /// terminal error wins.
     fn fail(&self, err: &ViewTerminalError) {
         let mut guard = self.inner.lock().unwrap();
+        if let Some(epoch) = &guard.epoch {
+            epoch.terminal(err.clone());
+        }
         if guard.terminal.is_none() {
             guard.terminal = Some(err.clone());
         }
@@ -812,8 +824,10 @@ pub struct MaterializedView {
     output_snapshot: RwLock<SpineSnapshot>,
     progress: Mutex<ViewProgress>,
     progress_cv: Condvar,
-    cdc_hub: Arc<ViewCdcHub>,
+    pub(crate) cdc_hub: Arc<ViewCdcHub>,
     async_worker: Mutex<Option<AsyncWorkerHandle>>,
+    /// Serializes creating and removing durable slots. Taken before any database lock.
+    enrollment: Mutex<()>,
     /// Durable state of this view. Unset for a view that only lives in memory, as in tests.
     store: OnceLock<Arc<ViewStore>>,
     /// Runs once inside the next publication boundary, after the snapshot swap and before the
@@ -905,6 +919,7 @@ impl MaterializedView {
             progress_cv: Condvar::new(),
             cdc_hub,
             async_worker: Mutex::new(None),
+            enrollment: Mutex::new(()),
             store: OnceLock::new(),
             #[cfg(test)]
             test_publication_hook: Mutex::new(None),
@@ -1326,6 +1341,40 @@ impl MaterializedView {
         self.cdc_hub.set_limits(max_batches, max_bytes);
     }
 
+    pub(crate) fn epoch(&self) -> Option<Arc<crate::cdc::view_log::Epoch>> {
+        self.cdc_hub
+            .inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .epoch
+            .clone()
+    }
+    pub(crate) fn lock_enrollment(&self) -> MutexGuard<'_, ()> {
+        self.enrollment.lock().unwrap_or_else(|e| e.into_inner())
+    }
+    pub(crate) fn set_epoch(&self, epoch: Option<Arc<crate::cdc::view_log::Epoch>>) {
+        let mut guard = self.cdc_hub.inner.lock().unwrap_or_else(|e| e.into_inner());
+        match (guard.epoch.is_some(), epoch.is_some()) {
+            (true, false) => {
+                self.cdc_hub.subscriber_count.fetch_sub(1, Ordering::AcqRel);
+            }
+            (false, true) => {
+                self.cdc_hub
+                    .subscriber_count
+                    .fetch_add(1, Ordering::Release);
+            }
+            _ => {}
+        }
+        let old = std::mem::replace(&mut guard.epoch, epoch);
+        drop(guard);
+        drop(old);
+    }
+    /// Serialize with a publication, including empty async progress.
+    pub(crate) fn at_output<T>(&self, f: impl FnOnce(u64, SpineSnapshot) -> T) -> T {
+        let snap = self.output_snapshot.read().unwrap();
+        let progress = self.progress.lock().unwrap();
+        f(progress.applied_commit_ts, snap.clone())
+    }
     pub(crate) fn attach_store(&self, store: Arc<ViewStore>) {
         let _ = self.store.set(store);
     }
@@ -1344,6 +1393,9 @@ impl MaterializedView {
     /// `sync_cut`, the latest commit, which the caller holds still with `commit_ddl_gate`. An
     /// `Async` view is copied at whatever its worker has applied.
     pub(crate) fn capture(&self, sync_cut: u64) -> Result<ViewCapture> {
+        self.capture_output(sync_cut).map(|p| p.0)
+    }
+    pub(crate) fn capture_output(&self, sync_cut: u64) -> Result<(ViewCapture, SpineSnapshot)> {
         // Publication changes the circuit and the progress under this lock. The worker's empty
         // advances change only the progress, and mean the circuit is already current there.
         let st = self.circuit.lock().unwrap();
@@ -1360,10 +1412,13 @@ impl MaterializedView {
                 ViewRefreshMode::Async => progress.applied_commit_ts,
             }
         };
-        Ok(ViewCapture {
-            checkpoint_ts,
-            slots: st.circuit.capture_slots()?,
-        })
+        Ok((
+            ViewCapture {
+                checkpoint_ts,
+                slots: st.circuit.capture_slots()?,
+            },
+            st.circuit.snapshot_output(),
+        ))
     }
 
     pub(crate) fn has_failed(&self) -> bool {
@@ -2798,6 +2853,19 @@ impl ViewRegistry {
         self.get_view_by_id(view.view_id())
             .is_some_and(|v| Arc::ptr_eq(&v, view))
             && !view.dropping.load(Ordering::Acquire)
+    }
+
+    /// Applying commit `ts` panicked, so any of the `Sync` views may not have handed off its
+    /// output. Called before the commit counts as published.
+    pub(crate) fn mark_output_gap(&self, ts: u64) {
+        let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        for view in guard.views_by_id.values() {
+            if view.refresh_mode() == ViewRefreshMode::Sync
+                && let Some(epoch) = view.epoch()
+            {
+                epoch.mark_missing(ts);
+            }
+        }
     }
 
     /// `Sync` views that read `id` directly and are not being dropped.

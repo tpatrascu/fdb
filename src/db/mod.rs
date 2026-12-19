@@ -238,7 +238,7 @@ pub struct Database {
     /// has completed. Updated under `commit_publish_state` (lock order: `commit_publish_state`
     /// then `published_frontier`) and read by view barriers without the sequencer lock, so a
     /// barrier never waits behind an in-progress Stage 3.
-    published_frontier: Mutex<u64>,
+    published_frontier: Arc<Mutex<u64>>,
     published_frontier_cv: Condvar,
     views: Arc<ViewRegistry>,
     view_checkpoints: Arc<ViewCheckpointer>,
@@ -329,6 +329,12 @@ pub struct Database {
 impl Drop for Database {
     fn drop(&mut self) {
         self.cdc.close();
+        for v in self.views.views_in_order() {
+            if let Some(e) = v.epoch() {
+                e.shutdown();
+                v.set_epoch(None);
+            }
+        }
         // Cancels every view, which also ends a checkpoint being written.
         self.views.stop_all_async_workers(&self.cdc);
         self.view_checkpoints.stop();
@@ -710,7 +716,7 @@ impl Database {
             commit_assign_lock: Mutex::new(()),
             commit_publish_state: Mutex::new(CommitPublishState { next_publish_ts }),
             commit_publish_cv: Condvar::new(),
-            published_frontier: Mutex::new(committed_head),
+            published_frontier: Arc::new(Mutex::new(committed_head)),
             published_frontier_cv: Condvar::new(),
             views,
             view_checkpoints,
@@ -748,6 +754,10 @@ impl Database {
             test_stage3_view_applies: std::sync::atomic::AtomicU64::new(0),
             directory_lock: Arc::new(directory_lock),
         };
+        // What durable consumers were or are about to be given must not be lost after them.
+        if !db.cdc.list_slots().is_empty() {
+            db.wal.sync_recovered()?;
+        }
         db.recover_views()?;
         Ok(db)
     }
@@ -999,8 +1009,10 @@ use cdc::*;
 mod catalog;
 mod commit;
 mod view_checkpoint;
+mod view_replication;
 pub use view_checkpoint::ViewCheckpointStats;
 use view_checkpoint::ViewCheckpointer;
+pub use view_replication::CdcViewSnapshot;
 mod view_recovery;
 pub use view_recovery::ViewRecoveryStats;
 mod views;

@@ -54,6 +54,7 @@ Embedded Rust applications inspect the full telemetry surface through [`Database
 | `Database::stats()` | [`DatabaseStats`](../src/db/mod.rs) | Database high-water marks, `BufferPoolStats`, MVCC visibility fast/slow counts, `HintSweeperStats`, `WalStats`, `CdcStats`, `ViewRecoveryStats` (what this open did for the views), and `ViewCheckpointStats`. |
 | `Database::wal_stats()` | [`WalStats`](../src/wal/manager.rs) | WAL append volume, write flushes, group-commit sync epochs, piggybacking, and sync errors. |
 | `Database::cdc_stats()` | [`CdcStats`](../src/cdc/mod.rs) | Retained `.clog` segments/bytes, watermark floors, GC deletions/unlink failures, and degradation flags. |
+| `Database::view_cdc_stats(name)` | `Option<ViewCdcStats>` ([`view_log/mod.rs`](../src/cdc/view_log/mod.rs)) | Lag, retained output, repairs and failures of one durably subscribed view. |
 | `Database::cdc_degradation()` | `Option<CdcDegradation>` ([`cdc/mod.rs`](../src/cdc/mod.rs)) | First degradation reason, `at_commit_ts`, and whether it is `retryable`. |
 | `Database::hint_sweeper_stats()` | [`HintSweeperStats`](../src/mvcc/hint_sweeper.rs) | Pages inspected/hinted by source (quiet read, vacuum, background, explicit) and skipped busy pages. |
 | `Database::last_recovery()` | `Option<&RecoveryResult>` ([`recovery.rs`](../src/wal/recovery.rs)) | Crash-recovery summary from `Database::open` (`replayed_records`, `undone_txns`, `truncated_corrupt_tail`, recovered watermarks). `None` for a newly created database. |
@@ -70,6 +71,7 @@ Embedded Rust applications inspect the full telemetry surface through [`Database
 | **Hint sweeper** (`HintSweeperStats`) | `pages_hinted`, `slots_hinted`, `bg_pages_hinted`, `quiet_read_pages_hinted`, `vacuum_pages_hinted`, `skipped_busy_pages` | Rising `skipped_busy_pages` means pages are under active write contention or shared with Arrow snapshots (the sweeper skips them rather than forcing a CoW clone). |
 | **WAL & group commit** (`WalStats`) | `records_appended`, `bytes_written`, `sync_epochs`, `synced_commits`, `max_commits_per_sync`, `piggybacked_waiters`, `fast_path_syncs`, `sync_epoch_errors` | `synced_commits / sync_epochs` measures group-commit batching efficiency. Any increment in `sync_epoch_errors` indicates disk/filesystem durability failures during `write_all` or `fdatasync`. |
 | **CDC log** (`CdcStats`) | `segments`, `bytes_retained`, `min_available_commit_ts`, `min_pinned_commit_ts`, `segments_gc_unlink_failures`, `degraded`, `degraded_retryable` | `min_pinned_commit_ts == None` means nothing pins history (sealed segments are GC-eligible immediately after flush). `segments_gc_unlink_failures > 0` means files were dropped from the manifest but could not be unlinked on disk. `degraded_retryable == true` keeps `wal.log` un-truncated across checkpoints until reopen heals the stream. |
+| **View replication** (`ViewCdcStats`) | `applied_commit_ts - durable_commit_ts`, `durable_commit_ts - min_acked_commit_ts`, `retained_bytes`, `last_error`, `queue_overflows`, `expired_slots` | The first difference is the lag of the writer, the second that of the slowest consumer. `last_error` set means no output is being written and checkpoints of the view fail. Growing `queue_overflows` means the disk is too slow for the commit rate. |
 | **Query execution** (`ExecutionStats`) | `peak_memory_bytes`, `bytes_spilled`, `spill_files_created` | Non-zero `bytes_spilled` means a sort, hash aggregation, hash join, or window operator crossed `memory_limit_bytes * spill_trigger_ratio` and wrote temporary `.run` files. Inspect the physical plan with `EXPLAIN`. |
 
 ---
@@ -170,7 +172,7 @@ An `fdb` database directory contains five storage areas with distinct growth and
 | `data.pax` | Yes | Allocated pages (`MetaPage`, `CatalogPage`, `PaxLeaf`, `BTreeInternal`, `IndexLeaf`, `IndexInternal`, `Overflow`). File size is `next_page_id * page_size`. | **Never shrinks on disk.** [`DiskManager`](../src/storage/disk.rs) never truncates `data.pax`. Freed pages (`DROP TABLE`, `DROP INDEX`, and abandoned `Overflow` chains freed by `LeafCompaction` / `VACUUM`) are linked onto `free_list_head` (`PageType::Free`) and reused by future `allocate_page()` calls. |
 | `wal.log` | Yes | Every write mutation, full `PageImage` on splits/compactions/catalog updates, `LogicalDeltaChunk`s when CDC recording is armed, and `TxnCommit`/`TxnAbort`/`Checkpoint` frames. | Replaced (shrunk to 2 frames: `Checkpoint` + `PageImage(META)`) **only** when `Database::checkpoint()` runs with no active transactions and `!cdc_retryably_degraded`. While replacing, `wal.checkpoint.<pid>.<id>` briefly exists alongside `wal.log` before atomic rename. |
 | `cdc/` (`seg_*.clog`, `manifest.current`) | Yes | Committed logical Z-set deltas + DDL events when `cdc.enabled == true` (disabled by default) or a durable slot or materialized view exists. Segments rotate at `cdc.segment_size_bytes` (default 64 MiB). | **Unpinned log:** sealed segments are deleted immediately on rotation or `checkpoint()`/`flush_and_sync()`, keeping steady-state size near ~1 active segment (`<= 64 MiB`). **Pinned by slot/view:** retained until all slots have acknowledged, and all view checkpoints cover, `max_commit_ts`, capped at `cdc.max_retention_bytes` (default 4 GiB) via oldest-first eviction of sealed segments (active segment is never evicted). |
-| `views/` | Yes | One checkpoint per materialized view: its output and all operator state, about the size of that state after compaction. | The files of the previous checkpoint are deleted once a new one is current, so both exist for a moment. `DROP MATERIALIZED VIEW` deletes the directory. Files still being read go when the reader closes. |
+| `views/` | Yes | One checkpoint per materialized view: its output and all operator state, about the size of that state after compaction. | The files of the previous checkpoint are deleted once a new one is current, so both exist for a moment. `DROP MATERIALIZED VIEW` deletes the directory. Files still being read go when the reader closes. With [durable view subscriptions](CDC.md#durable-view-subscriptions) also `v_<id>/cdc/`, the output since the slowest slot's acknowledgement, up to `cdc.view_max_retention_bytes` (4 GiB by default) per view. |
 | `tmp_spill/` (or `<exec.spill_dir>/fdb-spill-<hash>/`) | No | Queries whose sort, hash join, hash aggregate, or window operator exceeds `memory_limit_bytes * spill_trigger_ratio`. Files named `q_<query_id>_<seq>.run`. | Created lazily on first spill (Unix mode `0700` dir, `0600` files, locked via `.fdb-spill.lock`). Unlinked immediately when the last `Arc<SpillFile>` drops (including on early `LIMIT`, cancel, error, or panic). Crash orphans are swept on next `Database::open`. Never `fsync`ed. |
 | `fdb.lock` | No | 0-byte advisory exclusive lock file. | Remains on disk (0 bytes) after clean close. Never delete it while a process may hold it. |
 
@@ -557,6 +559,18 @@ nothing was changed or deleted. With every process that uses the database stoppe
 2. Restore the named file from a copy of the same checkpoint, if there is one.
 3. Otherwise move `views/v_<id>/manifest.current` of that view out of the directory. The next open
    computes the view from its base tables. Sync views that read from it may be computed again too.
+
+---
+
+### Replicate a materialized view
+
+Watch `db.view_cdc_stats(name)` and `db.list_cdc_slots()` for each view with durable slots.
+
+- **A consumer is gone for good.** Drop its slot. Otherwise the output is kept up to `cdc.view_max_retention_bytes`, and the view cannot be dropped.
+- **A slot has expired** (`expired_at` is set). Its destination misses changes. Drop the slot, create it again and replace the destination's contents with the new snapshot. If it happens again, raise `cdc.view_max_retention_bytes` or acknowledge more often.
+- **`last_error` is set.** The writer repeats its work by itself once the cause is gone, usually a full disk. Commits continue meanwhile. If it cannot catch up before `cdc.max_retention_bytes` evicts the base changes it needs, the slots expire.
+- **`Error::CdcCorrupt` for a file below `views/`** while opening. Nothing was changed or deleted. Restore the file from a copy of the directory. There is no way to repair the log in place.
+- **Acknowledge in groups.** Each `ack` rewrites and syncs the slot directory, and commits wait for that. Acknowledging every few hundred commits is enough.
 
 ---
 

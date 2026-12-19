@@ -18,10 +18,12 @@ pub mod manifest;
 pub mod reader;
 pub mod segment;
 pub(crate) mod subscription;
+pub mod view_log;
 pub use reader::{CdcSlotReader, CdcSlotReaderStats};
 pub use subscription::{
     CdcBootstrap, CdcReadEvent, CdcSnapshot, CdcSubscription, CdcTableSubscription,
 };
+pub use view_log::ViewCdcStats;
 
 use std::collections::BTreeMap;
 
@@ -69,6 +71,8 @@ pub struct CdcConfig {
     /// consumer whose slot falls behind far enough to be evicted receives
     /// [`crate::Error::CdcSlotExpired`].
     pub max_retention_bytes: usize,
+    /// Separate retained output limit per durably subscribed view.
+    pub view_max_retention_bytes: usize,
     /// Maximum consolidated rows per `WalRecord::LogicalDeltaChunk` frame (default: 4096).
     ///
     /// `wal_chunk_rows` and [`CdcConfig::wal_chunk_bytes`] are **both** enforced; whichever
@@ -135,6 +139,7 @@ impl Default for CdcConfig {
             enabled: false,
             segment_size_bytes: DEFAULT_CDC_SEGMENT_SIZE_BYTES,
             max_retention_bytes: DEFAULT_CDC_MAX_RETENTION_BYTES,
+            view_max_retention_bytes: DEFAULT_CDC_MAX_RETENTION_BYTES,
             wal_chunk_rows: DEFAULT_CDC_WAL_CHUNK_ROWS,
             wal_chunk_bytes: DEFAULT_CDC_WAL_CHUNK_BYTES,
             max_txn_frame_bytes: MAX_FRAME_PAYLOAD_LEN,
@@ -147,6 +152,11 @@ impl Default for CdcConfig {
 
 impl CdcConfig {
     pub fn validate(&self) -> Result<()> {
+        if self.view_max_retention_bytes == 0 {
+            return Err(Error::InvalidConfig(
+                "cdc.view_max_retention_bytes must be positive".into(),
+            ));
+        }
         if self.segment_size_bytes < 512 {
             return Err(Error::InvalidConfig(
                 "cdc.segment_size_bytes must be >= 512".into(),
@@ -253,6 +263,11 @@ pub struct CdcSlot {
     pub generation: u64,
     pub subscription: CdcSubscription,
     pub bootstrap_pending: bool,
+    /// The shared view output epoch, independent of the slot generation.
+    pub view_epoch: Option<u64>,
+    /// A tombstone records the first available position after forced eviction.
+    pub expired_at: Option<u64>,
+    pub(crate) definition: Vec<u8>,
     pub(crate) schemas: Vec<TableSchema>,
 }
 

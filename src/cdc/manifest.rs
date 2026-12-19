@@ -1,5 +1,6 @@
 //! Atomic, checksummed manifest persistence for the logical CDC log (`cdc/manifest.current`).
 
+use super::view_log::fault::{Step, reached};
 use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -102,6 +103,17 @@ impl CdcManifest {
             body.push(slot.bootstrap_pending as u8);
             match &slot.subscription {
                 CdcSubscription::AllTables => body.push(0),
+                CdcSubscription::View { predicate, .. } => {
+                    body.push(2);
+                    body.extend_from_slice(&slot.view_epoch.unwrap().to_le_bytes());
+                    body.extend_from_slice(&slot.expired_at.unwrap_or(0).to_le_bytes());
+                    body.extend_from_slice(&slot.definition);
+                    slot.schemas[0].encode(&mut body);
+                    body.push(predicate.is_some() as u8);
+                    if let Some(sql) = predicate {
+                        encode_str(sql, &mut body);
+                    }
+                }
                 CdcSubscription::Tables(tables) => {
                     body.push(1);
                     body.extend_from_slice(&(tables.len() as u32).to_le_bytes());
@@ -257,6 +269,9 @@ impl CdcManifest {
             }
             let mut schemas = Vec::new();
             let at = cur;
+            let mut view_epoch = None;
+            let mut expired_at = None;
+            let mut definition = Vec::new();
             let subscription = match read_u8(&mut cur).map_err(|e| corrupt(cur, e.to_string()))? {
                 0 => CdcSubscription::AllTables,
                 1 => {
@@ -306,6 +321,51 @@ impl CdcManifest {
                     }
                     CdcSubscription::Tables(tables)
                 }
+                2 => {
+                    let epoch = read_u64(&mut cur).map_err(|e| corrupt(at, e.to_string()))?;
+                    let floor = read_u64(&mut cur).map_err(|e| corrupt(at, e.to_string()))?;
+                    view_epoch = Some(epoch);
+                    expired_at = (floor != 0).then_some(floor);
+                    let start = cur;
+                    let entry = crate::page::meta::ViewCatalogEntry::decode(&mut cur)
+                        .map_err(|e| corrupt(at, e.to_string()))?;
+                    entry.encode(&mut definition);
+                    let view_id = entry.view_id;
+                    let schema =
+                        TableSchema::decode(&mut cur).map_err(|e| corrupt(at, e.to_string()))?;
+                    let mut canonical = definition.clone();
+                    schema.encode(&mut canonical);
+                    if epoch == 0
+                        || epoch > generation
+                        || view_id.0 == 0
+                        || schema.table_id.0 != view_id.0
+                        || schema.version != 1
+                        || schema.name != entry.name
+                        || !start.starts_with(&canonical)
+                        || !schema
+                            .columns
+                            .iter()
+                            .map(|c| &c.name)
+                            .eq(&entry.output_names)
+                        || (floor != 0 && floor <= acked_commit_ts + 1)
+                    {
+                        return Err(corrupt(at, "invalid view slot binding".into()));
+                    }
+                    schemas.push(schema);
+                    let predicate =
+                        match read_u8(&mut cur).map_err(|e| corrupt(at, e.to_string()))? {
+                            0 => None,
+                            1 => Some(
+                                decode_bounded_str(&mut cur, MAX_PREDICATE_LEN)
+                                    .map_err(|e| corrupt(at, e.to_string()))?,
+                            ),
+                            _ => return Err(corrupt(at, "invalid predicate tag".into())),
+                        };
+                    if predicate.as_ref().is_some_and(|p| p.trim().is_empty()) {
+                        return Err(corrupt(at, "empty view predicate".into()));
+                    }
+                    CdcSubscription::View { view_id, predicate }
+                }
                 tag => return Err(corrupt(at, format!("invalid subscription tag {tag}"))),
             };
             slots.push(CdcSlot {
@@ -314,6 +374,9 @@ impl CdcManifest {
                 generation,
                 bootstrap_pending: pending != 0,
                 subscription,
+                view_epoch,
+                expired_at,
+                definition,
                 schemas,
             });
         }
@@ -391,6 +454,7 @@ pub fn write_manifest_atomic(cdc_dir: &Path, manifest: &mut CdcManifest) -> Resu
     let tmp_path = cdc_dir.join(format!("manifest.{}.tmp", manifest.seq));
     let current_path = cdc_dir.join(MANIFEST_CURRENT_FILE);
 
+    reached(cdc_dir, Step::SlotsWrite)?;
     {
         let mut f = OpenOptions::new()
             .create(true)
@@ -400,7 +464,9 @@ pub fn write_manifest_atomic(cdc_dir: &Path, manifest: &mut CdcManifest) -> Resu
         f.write_all(&bytes)?;
         f.sync_all()?;
     }
+    reached(cdc_dir, Step::SlotsRename)?;
     std::fs::rename(&tmp_path, &current_path)?;
+    reached(cdc_dir, Step::SlotsDirSync)?;
     sync_dir(cdc_dir)?;
     Ok(())
 }
@@ -631,6 +697,9 @@ mod tests {
         m.slots.push(CdcSlot {
             generation: 1,
             bootstrap_pending: false,
+            view_epoch: None,
+            expired_at: None,
+            definition: Vec::new(),
             schemas: vec![],
             name: "s".into(),
             acked_commit_ts: 4,
@@ -760,6 +829,9 @@ mod tests {
         m.slots.push(CdcSlot {
             generation: 1,
             bootstrap_pending: false,
+            view_epoch: None,
+            expired_at: None,
+            definition: Vec::new(),
             schemas: vec![],
             name: "s".into(),
             acked_commit_ts: 4,
@@ -803,6 +875,9 @@ mod tests {
         m.slots.push(CdcSlot {
             generation: 1,
             bootstrap_pending: false,
+            view_epoch: None,
+            expired_at: None,
+            definition: Vec::new(),
             schemas: vec![],
             name: "downstream".into(),
             acked_commit_ts: 25,
@@ -987,8 +1062,7 @@ mod tests {
             (slot(b"s", 0, 0, &[0]), "slot metadata"),
             (slot(b"s", 2, 0, &[0]), "slot metadata"),
             (slot(b"s", 1, 2, &[0]), "slot metadata"),
-            // Tag 2 is reserved for view output slots, which this version does not support.
-            (slot(b"s", 1, 0, &[2]), "invalid subscription tag 2"),
+            (slot(b"s", 1, 0, &[3]), "invalid subscription tag 3"),
             (slot(b"s", 1, 0, &empty_scope), "table filter count 0"),
             (slot(b"s", 1, 0, &table(&[2])), "invalid predicate tag"),
             (slot(b"s", 1, 0, &table(&text(b" "))), "predicate length"),
@@ -1004,6 +1078,102 @@ mod tests {
                 }
                 other => panic!("expected {want}, got {other:?}"),
             }
+        }
+    }
+
+    /// A view slot carries its epoch, expiry, definition, output schema and predicate.
+    #[test]
+    fn decode_rejects_malformed_view_slots() {
+        use crate::page::meta::{ViewCatalogEntry, ViewRefreshMode, ViewTableBinding};
+        let path = std::path::Path::new("crafted/manifest.current");
+        let entry = ViewCatalogEntry {
+            view_id: crate::ViewId(4),
+            name: "v".into(),
+            sql_definition: "SELECT x FROM t".into(),
+            refresh_mode: ViewRefreshMode::Sync,
+            source_table_ids: vec![crate::TableId(1)],
+            created_at_commit_ts: 3,
+            output_names: vec!["x".into()],
+            source_view_ids: vec![],
+            table_bindings: vec![ViewTableBinding {
+                table_id: crate::TableId(1),
+                schema_version: 1,
+                visible_columns: 1,
+            }],
+        };
+        let mut definition = Vec::new();
+        entry.encode(&mut definition);
+        let schema = TableSchema {
+            table_id: crate::TableId(4),
+            version: 1,
+            name: "v".into(),
+            columns: vec![crate::ColumnDef::new("x", crate::DataType::Int64, true)],
+        };
+        let good = CdcSlot {
+            name: "s".into(),
+            acked_commit_ts: 7,
+            generation: 2,
+            bootstrap_pending: false,
+            subscription: CdcSubscription::View {
+                view_id: crate::ViewId(4),
+                predicate: Some("x > 1".into()),
+            },
+            view_epoch: Some(1),
+            expired_at: Some(9),
+            definition,
+            schemas: vec![schema],
+        };
+        let decode = |change: &dyn Fn(&mut CdcSlot)| {
+            let mut slot = good.clone();
+            change(&mut slot);
+            let mut m = CdcManifest::initial();
+            m.next_generation = 3;
+            m.slots.push(slot);
+            CdcManifest::decode(&m.encode(), path).map(|m| m.slots)
+        };
+        assert_eq!(decode(&|_| {}).unwrap(), std::slice::from_ref(&good));
+        assert!(decode(&|s| s.view_epoch = Some(2)).is_ok());
+        assert!(decode(&|s| s.expired_at = None).is_ok());
+        type Change = &'static dyn Fn(&mut CdcSlot);
+        let bad: [(&str, Change); 10] = [
+            ("no epoch", &|s| s.view_epoch = Some(0)),
+            ("an epoch of a later slot", &|s| s.view_epoch = Some(3)),
+            ("nothing expired", &|s| s.expired_at = Some(8)),
+            ("another table", &|s| {
+                s.schemas[0].table_id = crate::TableId(5)
+            }),
+            ("another version", &|s| s.schemas[0].version = 2),
+            ("another name", &|s| s.schemas[0].name = "w".into()),
+            ("another column", &|s| {
+                s.schemas[0].columns[0].name = "y".into()
+            }),
+            ("no columns", &|s| s.schemas[0].columns.clear()),
+            ("a blank predicate", &|s| {
+                s.subscription = CdcSubscription::View {
+                    view_id: crate::ViewId(4),
+                    predicate: Some(" ".into()),
+                }
+            }),
+            ("a cut definition", &|s| {
+                s.definition.pop();
+            }),
+        ];
+        for (what, change) in bad {
+            assert!(
+                matches!(decode(change), Err(Error::CdcCorrupt { .. })),
+                "{what}"
+            );
+        }
+        // Cut anywhere, with a correct checksum, it is rejected without a panic.
+        let mut m = CdcManifest::initial();
+        m.next_generation = 3;
+        m.slots.push(good);
+        let bytes = m.encode();
+        let start = bytes.len() - 4;
+        for n in 0..start {
+            let mut cut = bytes[..n].to_vec();
+            cut.extend(crc32c(&cut).to_le_bytes());
+            assert!(CdcManifest::decode(&cut, path).is_err(), "{n}");
         }
     }
 }

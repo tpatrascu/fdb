@@ -1,5 +1,6 @@
 //! Thread-safe logical CDC log coordinator (`CdcLog`) managing `<db_dir>/cdc/`.
 
+use super::view_log::fault::{Step, reached};
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -93,6 +94,7 @@ struct CdcLogInner {
     segments_gc_unlink_failures: u64,
     /// In memory only: a reopen installs them again from the catalog and the view manifests.
     view_pins: ViewPins,
+    enrolling: HashMap<String, ViewId>,
     /// Table column names keyed by `TableId` for readable Arrow schemas during CDC decode.
     table_column_names: HashMap<TableId, Vec<String>>,
     /// First (and only recorded) reason the logical stream is no longer known to be complete.
@@ -246,6 +248,11 @@ impl CdcLog {
     pub fn open(cdc_dir: PathBuf, config: CdcConfig) -> Result<Self> {
         config.validate()?;
         std::fs::create_dir_all(&cdc_dir)?;
+
+        // The last rename may not have been synced before a crash. Slots must not go back behind
+        // what is done from here on because of what this manifest says.
+        reached(&cdc_dir, Step::SlotsDirSync)?;
+        sync_dir(&cdc_dir)?;
 
         let mut manifest_dirty = false;
         let mut degradation: Option<CdcDegradation> = None;
@@ -535,6 +542,7 @@ impl CdcLog {
                 segments_gc_deleted: 0,
                 segments_gc_unlink_failures: 0,
                 view_pins: ViewPins::default(),
+                enrolling: HashMap::new(),
                 table_column_names: HashMap::new(),
                 degradation,
                 appends_blocked,
@@ -687,10 +695,11 @@ impl CdcLog {
         let lost_slots: Vec<String> = m
             .slots
             .iter()
-            .filter(|s| s.acked_commit_ts > head)
+            .filter(|s| s.view_epoch.is_none() && s.acked_commit_ts > head)
             .map(|s| s.name.clone())
             .collect();
-        m.slots.retain(|s| s.acked_commit_ts <= head);
+        m.slots
+            .retain(|s| s.view_epoch.is_some() || s.acked_commit_ts <= head);
         // Timestamps above `head` start over, so no bound may lie past the next commit.
         m.flushed_commit_ts = m.flushed_commit_ts.min(head);
         m.min_available_commit_ts = m.min_available_commit_ts.min(head.saturating_add(1));
@@ -1271,7 +1280,9 @@ impl CdcLog {
 
     pub(crate) fn create_slot_acked(&self, mut slot: CdcSlot, latest: u64) -> Result<CdcSlot> {
         let mut guard = self.lock_inner();
-        if slot.name.is_empty()
+        if slot.view_epoch.is_some()
+            || matches!(slot.subscription, super::CdcSubscription::View { .. })
+            || slot.name.is_empty()
             || slot.name.len() > super::manifest::MAX_SLOT_NAME_LEN
             || slot.acked_commit_ts > latest
             || slot.acked_commit_ts == u64::MAX
@@ -1281,7 +1292,9 @@ impl CdcLog {
             ));
         }
         let mut candidate = guard.manifest.clone();
-        if candidate.slots.iter().any(|s| s.name == slot.name) {
+        if guard.enrolling.contains_key(&slot.name)
+            || candidate.slots.iter().any(|s| s.name == slot.name)
+        {
             return Err(Error::CdcSlotAlreadyExists(slot.name));
         }
         if candidate.recording_complete_from == 0 {
@@ -1301,6 +1314,93 @@ impl CdcLog {
         self.write_manifest_checked(&mut candidate)?;
         guard.manifest = candidate;
         Ok(slot)
+    }
+
+    pub(crate) fn references_view(&self, id: ViewId) -> bool {
+        let g = self.lock_inner();
+        g.enrolling.values().any(|&v| v == id)
+            || g.manifest.slots.iter().any(|s| s.view_id() == Some(id))
+    }
+
+    /// Reserve the ID on disk before even creating a private output directory.
+    pub(crate) fn reserve_view_slot(&self, name: &str, id: ViewId) -> Result<u64> {
+        let mut g = self.lock_inner();
+        if name.is_empty() || name.len() > super::manifest::MAX_SLOT_NAME_LEN {
+            return Err(Error::CdcInvalidSubscription("invalid slot name".into()));
+        }
+        if g.enrolling.contains_key(name) || g.manifest.slots.iter().any(|s| s.name == name) {
+            return Err(Error::CdcSlotAlreadyExists(name.into()));
+        }
+        let generation = g.manifest.next_generation;
+        let next = generation
+            .checked_add(1)
+            .ok_or_else(|| Error::CdcInvalidSubscription("generation exhausted".into()))?;
+        super::manifest::reserve_generation(&self.cdc_dir, next)?;
+        g.manifest.next_generation = next;
+        g.enrolling.insert(name.into(), id);
+        Ok(generation)
+    }
+
+    pub(crate) fn release_view_slot(&self, name: &str) {
+        self.lock_inner().enrolling.remove(name);
+    }
+
+    pub(crate) fn install_view_slot(&self, slot: &CdcSlot) -> Result<()> {
+        let mut g = self.lock_inner();
+        if g.enrolling.get(&slot.name).copied() != slot.view_id() || slot.view_epoch.is_none() {
+            return Err(Error::CdcStaleGeneration(slot.name.clone()));
+        }
+        let mut m = g.manifest.clone();
+        m.slots.push(slot.clone());
+        if let Err(e) = self.write_manifest_checked(&mut m) {
+            // Unless the directory provably lacks the slot, a reopen may find it. Keep the
+            // epoch and the checkpoint fence for that case. The caller sees a pending slot,
+            // which it can drop.
+            let path = self.cdc_dir.join(MANIFEST_CURRENT_FILE);
+            let absent = std::fs::read(&path)
+                .map_err(Error::from)
+                .and_then(|bytes| CdcManifest::decode(&bytes, &path))
+                .is_ok_and(|disk| disk.slots.iter().all(|s| s.generation != slot.generation));
+            if !absent {
+                g.manifest = m;
+            }
+            return Err(e);
+        }
+        g.manifest = m;
+        Ok(())
+    }
+
+    /// Called under the epoch retention interlock. Re-read acknowledgements so a
+    /// concurrently advanced consumer is never expired by a stale GC plan.
+    pub(crate) fn expire_view_slots(&self, epoch: u64, floor: u64) -> Result<usize> {
+        let mut g = self.lock_inner();
+        let mut m = g.manifest.clone();
+        let mut count = 0;
+        for s in &mut m.slots {
+            if s.view_epoch == Some(epoch)
+                && s.expired_at.is_none()
+                && s.acked_commit_ts + 1 < floor
+            {
+                s.expired_at = Some(floor);
+                count += 1;
+            }
+        }
+        if count > 0 {
+            self.write_manifest_checked(&mut m)?;
+            g.manifest = m;
+            self.notify_cv.notify_all();
+        }
+        Ok(count)
+    }
+
+    pub(crate) fn view_pin(&self, epoch: u64) -> Option<u64> {
+        self.lock_inner()
+            .manifest
+            .slots
+            .iter()
+            .filter(|s| s.view_epoch == Some(epoch) && s.expired_at.is_none())
+            .map(|s| s.acked_commit_ts)
+            .min()
     }
 
     fn check_coverage(m: &CdcManifest, name: &str, next: u64) -> Result<()> {
@@ -1325,7 +1425,19 @@ impl CdcLog {
             .iter()
             .find(|s| s.name == handle.name && s.generation == handle.generation)
             .ok_or_else(|| Error::CdcStaleGeneration(handle.name.clone()))?;
-        Self::check_coverage(&guard.manifest, &slot.name, slot.acked_commit_ts + 1)?;
+        if slot.view_epoch != handle.view_epoch {
+            return Err(Error::CdcStaleGeneration(handle.name.clone()));
+        }
+        if let Some(floor) = slot.expired_at {
+            return Err(Error::CdcSlotExpired {
+                slot: slot.name.clone(),
+                requested_ts: slot.acked_commit_ts + 1,
+                min_available_ts: floor,
+            });
+        }
+        if slot.view_epoch.is_none() {
+            Self::check_coverage(&guard.manifest, &slot.name, slot.acked_commit_ts + 1)?;
+        }
         Ok(slot)
     }
 
@@ -1335,7 +1447,9 @@ impl CdcLog {
 
     pub(crate) fn complete_bootstrap(&self, handle: &CdcSlot) -> Result<()> {
         let mut guard = self.lock_inner();
-        self.check_projection(&guard)?;
+        if handle.view_epoch.is_none() {
+            self.check_projection(&guard)?;
+        }
         self.validate_slot(&guard, handle)?;
         if self.is_closed() {
             return Err(Error::CdcStaleGeneration(handle.name.clone()));
@@ -1378,6 +1492,11 @@ impl CdcLog {
             .find(|s| s.generation == handle.generation)
             .unwrap()
             .acked_commit_ts = commit_ts;
+        if slot.view_epoch.is_some() {
+            self.write_manifest_checked(&mut candidate)?;
+            guard.manifest = candidate;
+            return Ok(());
+        }
         let plan = self.plan_gc(candidate, &guard.view_pins);
         self.commit_gc_plan_locked(&mut guard, plan)
     }
@@ -1667,6 +1786,7 @@ impl CdcLog {
         manifest
             .slots
             .iter()
+            .filter(|s| s.view_epoch.is_none())
             .map(|s| s.acked_commit_ts)
             .chain(view_pins.min())
             .min()
@@ -2390,6 +2510,9 @@ mod tests {
             generation: 0,
             acked_commit_ts,
             subscription: crate::CdcSubscription::AllTables,
+            view_epoch: None,
+            expired_at: None,
+            definition: Vec::new(),
             schemas: vec![],
             bootstrap_pending: false,
         }

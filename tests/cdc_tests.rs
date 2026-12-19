@@ -1016,6 +1016,7 @@ fn segment_rotation_sparse_seek_vacuum_decoupling_gc_and_slot_expiration() {
         page_size: 8192,
         sync_on_commit: false,
         cdc: CdcConfig {
+            view_max_retention_bytes: CdcConfig::default().view_max_retention_bytes,
             enabled: true,
             segment_size_bytes: 2048,
             max_retention_bytes: 40_960,
@@ -4071,5 +4072,600 @@ fn a_slot_that_never_matches_releases_segments_by_acknowledging_progress() {
     assert_eq!(reader.position(), acked);
     assert!(reader.next_event().unwrap().is_none());
     drop((reader, db));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+fn view_event(r: &mut fdb::CdcSlotReader, name: &str) -> (u64, fdb::TxnId, ZSet<RowTuple>) {
+    let event = r
+        .next_event_blocking(Some(Duration::from_secs(8)))
+        .unwrap()
+        .expect("view output stalled");
+    let fdb::CdcReadEvent::Batch(b) = event else {
+        panic!("unexpected progress {event:?}")
+    };
+    let [
+        CdcEntry::ViewZSetDelta {
+            view_name, delta, ..
+        },
+    ] = b.entries.as_slice()
+    else {
+        panic!("mixed scopes")
+    };
+    assert_eq!(view_name, name);
+    let cancel = AtomicBool::new(false);
+    let mut scan = delta.scan_all(&cancel).unwrap();
+    let mut z = ZSet::new();
+    while let Some(b) = scan.next_payload_batch().unwrap() {
+        z.add_assign(&delta_to_zset(&b));
+    }
+    (b.commit_ts, b.txn_id, z)
+}
+
+#[test]
+fn durable_view_disconnected_replacements_survive_replay() {
+    for mode in [ViewRefreshMode::Sync, ViewRefreshMode::Async] {
+        let dir = test_dir(&format!("tenant_sales_{mode:?}"));
+        let mut cfg = DbConfig {
+            sync_on_commit: false,
+            ..Default::default()
+        };
+        cfg.exec.view_checkpoint_delta_bytes = 0;
+        let db = Database::open(&dir, cfg.clone()).unwrap();
+        let orders = db
+            .create_table(
+                "orders",
+                vec![
+                    ColumnDef::new("tenant_id", DataType::Int64, false),
+                    ColumnDef::new("amount", DataType::Int64, false),
+                ],
+            )
+            .unwrap();
+        let row = |amount| vec![Value::Int64(42), Value::Int64(amount)];
+        let mut tx = db.begin_txn();
+        tx.insert(orders, row(100)).unwrap();
+        tx.commit().unwrap();
+        let v = db
+            .create_materialized_view(
+                "tenant_sales",
+                "SELECT tenant_id, SUM(amount) AS total FROM orders GROUP BY tenant_id",
+                mode,
+            )
+            .unwrap();
+        db.create_materialized_view("other", "SELECT amount FROM orders", mode)
+            .unwrap();
+        let (a, snap) = db
+            .create_view_cdc_slot_with_snapshot("all", "tenant_sales")
+            .unwrap();
+        let mut z = ZSet::new();
+        snap.scan(|b| {
+            z.add_assign(&delta_to_zset(&b));
+            Ok(())
+        })
+        .unwrap()
+        .complete()
+        .unwrap();
+        assert_eq!(z, ZSet::from_pairs([(values_to_tuple(&row(100)), 1)]));
+        let (b, snap) = db
+            .create_filtered_view_cdc_slot_with_snapshot(
+                "filtered",
+                "tenant_sales",
+                "tenant_id = 42 AND total >= 125",
+            )
+            .unwrap();
+        assert_eq!(a.view_epoch, Some(a.generation));
+        assert_eq!(a.view_epoch, b.view_epoch);
+        snap.scan(|_| panic!("filtered initial state"))
+            .unwrap()
+            .complete()
+            .unwrap();
+        assert!(db.drop_view("tenant_sales").is_err());
+        assert!(
+            db.create_cdc_slot(
+                "all",
+                a.acked_commit_ts + 1,
+                fdb::CdcSubscription::AllTables
+            )
+            .is_err()
+        );
+        assert!(
+            db.create_cdc_slot("base", a.acked_commit_ts + 1, a.subscription.clone())
+                .is_err()
+        );
+        let mut tx = db.begin_txn();
+        let id = tx.insert(orders, row(50)).unwrap();
+        let t1 = tx.txn_id();
+        let first = tx.commit().unwrap();
+        let mut tx = db.begin_txn();
+        tx.delete(orders, id).unwrap();
+        let t2 = tx.txn_id();
+        let second = tx.commit().unwrap();
+        assert_eq!(
+            db.view_checkpoint_commit_ts("tenant_sales").unwrap(),
+            Some(a.acked_commit_ts)
+        );
+        drop(v);
+        drop(db);
+        let db = Database::open(&dir, cfg.clone()).unwrap();
+        assert_eq!(db.stats().view_recovery.base_scans, 0);
+        let mut full = db.open_cdc_slot("all").unwrap();
+        let mut subset = db.open_cdc_slot("filtered").unwrap();
+        for (ts, txn, sign) in [(first, t1, 1), (second, t2, -1)] {
+            let change = ZSet::from_pairs([
+                (values_to_tuple(&row(100)), -sign),
+                (values_to_tuple(&row(150)), sign),
+            ]);
+            assert_eq!(view_event(&mut full, "tenant_sales"), (ts, txn, change));
+            assert_eq!(
+                view_event(&mut subset, "tenant_sales"),
+                (
+                    ts,
+                    txn,
+                    ZSet::from_pairs([(values_to_tuple(&row(150)), sign)])
+                )
+            );
+            subset.ack(ts).unwrap();
+        }
+        let history = db
+            .create_view_cdc_slot("history", "tenant_sales", first, None)
+            .unwrap();
+        db.drop_cdc_slot("all", a.generation).unwrap();
+        assert!(full.ack(second).is_err());
+        db.checkpoint().unwrap();
+        drop(db);
+        let db = Database::open(&dir, cfg).unwrap();
+        let mut hist = db.open_cdc_slot("history").unwrap();
+        assert_eq!(view_event(&mut hist, "tenant_sales").0, first);
+        assert_eq!(view_event(&mut hist, "tenant_sales").0, second);
+        hist.ack(second).unwrap();
+        assert_eq!(history.view_epoch, b.view_epoch);
+        db.create_table(
+            "ddl_only",
+            vec![ColumnDef::new("x", DataType::Int64, false)],
+        )
+        .unwrap();
+        let mut r = db.open_cdc_slot("filtered").unwrap();
+        let head = db.latest_commit_ts();
+        assert!(
+            matches!(r.next_event_blocking(Some(Duration::from_secs(5))).unwrap(),Some(fdb::CdcReadEvent::Progress{through_commit_ts}) if through_commit_ts==head)
+        );
+        r.ack(head).unwrap();
+        db.drop_cdc_slot("history", history.generation).unwrap();
+        db.drop_cdc_slot("filtered", b.generation).unwrap();
+        assert!(db.drop_view("tenant_sales").unwrap());
+    }
+}
+
+#[test]
+fn durable_view_retention_expires_only_overtaken_generations() {
+    let dir = test_dir("view_retention");
+    let mut cfg = DbConfig::default();
+    cfg.cdc.view_max_retention_bytes = 150;
+    let db = Database::open(&dir, cfg.clone()).unwrap();
+    let t = db
+        .create_table("t", vec![ColumnDef::new("x", DataType::Int64, true)])
+        .unwrap();
+    db.create_materialized_view("v", "SELECT x FROM t", ViewRefreshMode::Sync)
+        .unwrap();
+    db.create_materialized_view(
+        "u",
+        "SELECT x FROM t WHERE x IS NULL",
+        ViewRefreshMode::Sync,
+    )
+    .unwrap();
+    let base = db
+        .create_cdc_slot(
+            "base",
+            db.latest_commit_ts() + 1,
+            fdb::CdcSubscription::AllTables,
+        )
+        .unwrap();
+    let (other, _) = db.create_view_cdc_slot_with_snapshot("other", "u").unwrap();
+    let (slow, old) = db.create_view_cdc_slot_with_snapshot("slow", "v").unwrap();
+    let pending = old.scan(|_| panic!()).unwrap();
+    let (fast, s) = db.create_view_cdc_slot_with_snapshot("fast", "v").unwrap();
+    s.scan(|_| panic!()).unwrap().complete().unwrap();
+    let mut reader = db.open_cdc_slot("fast").unwrap();
+    for i in 0..3 {
+        let mut tx = db.begin_txn();
+        tx.insert(t, vec![Value::Int64(i)]).unwrap();
+        let ts = tx.commit().unwrap();
+        assert_eq!(view_event(&mut reader, "v").0, ts);
+        if i == 1 {
+            assert!(db.create_view_cdc_slot("early", "v", ts - 1, None).is_err());
+            let h = db
+                .create_view_cdc_slot("from_floor", "v", ts, None)
+                .unwrap();
+            db.drop_cdc_slot("from_floor", h.generation).unwrap();
+        }
+        reader.ack(ts).unwrap();
+    }
+    assert!(matches!(
+        pending.complete(),
+        Err(Error::CdcSlotExpired { .. })
+    ));
+    db.checkpoint().unwrap();
+    drop(db);
+    let db = Database::open(&dir, cfg.clone()).unwrap();
+    assert!(matches!(
+        db.open_cdc_slot("slow"),
+        Err(Error::CdcSlotExpired { .. })
+    ));
+    assert!(matches!(
+        db.open_cdc_slot("other"),
+        Err(Error::CdcBootstrapPending(_))
+    ));
+    assert!(db.open_cdc_slot("base").is_ok());
+    db.drop_cdc_slot("fast", fast.generation).unwrap();
+    assert!(db.drop_view("v").is_err());
+    let (fresh, s) = db.create_view_cdc_slot_with_snapshot("fresh", "v").unwrap();
+    assert_ne!(fresh.view_epoch, slow.view_epoch);
+    let mut count = 0;
+    s.scan(|b| {
+        count += b.num_rows();
+        Ok(())
+    })
+    .unwrap()
+    .complete()
+    .unwrap();
+    assert_eq!(count, 3);
+    let mut tx = db.begin_txn();
+    for i in 10..110 {
+        tx.insert(t, vec![Value::Int64(i)]).unwrap();
+    }
+    tx.commit().unwrap();
+    db.checkpoint().unwrap();
+    assert!(matches!(
+        db.open_cdc_slot("fresh"),
+        Err(Error::CdcSlotExpired { .. })
+    ));
+    for slot in [base, other, slow, fresh] {
+        db.drop_cdc_slot(&slot.name, slot.generation).unwrap();
+    }
+    assert!(db.drop_view("v").unwrap());
+}
+
+/// A destination that commits changes and receipts together, as docs/CDC.md asks for.
+#[derive(Default)]
+struct Destination {
+    state: ZSet<RowTuple>,
+    receipts: std::collections::HashSet<(String, u64, u64)>,
+}
+
+impl Destination {
+    fn apply(&mut self, r: &fdb::CdcSlotReader, slot: &str, ts: u64, change: &ZSet<RowTuple>) {
+        if self.receipts.insert((slot.into(), r.generation(), ts)) {
+            self.state.add_assign(change);
+        }
+    }
+}
+
+/// Everything through the last commit, checked for leaked rows, with one acknowledgement at the
+/// end if asked.
+fn view_tail(db: &Database, slot: &str, ack: bool) -> Vec<(u64, ZSet<RowTuple>)> {
+    let mut r = db.open_cdc_slot(slot).unwrap();
+    let mut out = Vec::new();
+    while r.position() < db.latest_commit_ts() {
+        let event = r.next_event_blocking(Some(Duration::from_secs(8))).unwrap();
+        if let fdb::CdcReadEvent::Batch(b) = event.expect("view output stalled") {
+            let CdcEntry::ViewZSetDelta { delta, .. } = &b.entries[0] else {
+                panic!("not a view change")
+            };
+            let cancel = AtomicBool::new(false);
+            let mut scan = delta.scan_all(&cancel).unwrap();
+            let mut z = ZSet::new();
+            while let Some(b) = scan.next_payload_batch().unwrap() {
+                if slot != "all" {
+                    assert_no_sentinel(&b);
+                }
+                z.add_assign(&delta_to_zset(&b));
+            }
+            out.push((b.commit_ts, z));
+        }
+    }
+    if ack {
+        r.ack(r.position()).unwrap();
+    }
+    out
+}
+
+/// `P(V[S])` plus the selected changes is `P(V[t])` at every commit, with duplicates, NULLs and
+/// rows that enter or leave the selection.
+#[test]
+fn durable_view_filter_selects_signed_rows_at_every_cut() {
+    for mode in [ViewRefreshMode::Sync, ViewRefreshMode::Async] {
+        let dir = test_dir(&format!("view_filter_{mode:?}"));
+        let cfg = DbConfig::default();
+        let db = Arc::new(Database::open(&dir, cfg.clone()).unwrap());
+        let mut sql = fdb::SqlSession::new(db.clone());
+        sql.execute_batch(
+            "CREATE TABLE t(id BIGINT NOT NULL, s VARCHAR, n BIGINT);
+             INSERT INTO t VALUES (1, 'kept by the filter', 10), (2, 'EXCLUDED for being small', 1),
+                (3, NULL, 50), (4, 'kept by the filter', 10), (5, 'EXCLUDED for being NULL', NULL)",
+        )
+        .unwrap();
+        let v = db
+            .create_materialized_view("v", "SELECT s, n FROM t", mode)
+            .unwrap();
+        db.wait_for_view_commit_ts("v", db.latest_commit_ts(), None)
+            .unwrap();
+        let predicate = "n >= 10 AND COALESCE(s, 'x') <> 'skip'";
+        let (_, snapshot) = db
+            .create_filtered_view_cdc_slot_with_snapshot("some", "v", predicate)
+            .unwrap();
+        let mut some = Destination::default();
+        snapshot
+            .scan(|b| {
+                assert_no_sentinel(&b);
+                some.state.add_assign(&delta_to_zset(&b));
+                Ok(())
+            })
+            .unwrap()
+            .complete()
+            .unwrap();
+        let (_, snapshot) = db.create_view_cdc_slot_with_snapshot("all", "v").unwrap();
+        snapshot.scan(|_| Ok(())).unwrap().complete().unwrap();
+        let want = |sql: &mut fdb::SqlSession| {
+            let query = format!("SELECT s, n FROM t WHERE {predicate}");
+            let fdb::SqlResult::Query { rows, .. } = sql.execute(&query).unwrap() else {
+                panic!()
+            };
+            let mut z = ZSet::new();
+            for row in rows {
+                z.add_assign(&ZSet::from_pairs([(values_to_tuple(&row), 1)]));
+            }
+            z
+        };
+        assert_eq!(some.state, want(&mut sql));
+        let mut cuts = Vec::new();
+        // Where a row enters or leaves the selection, its other image must not be delivered.
+        for statement in [
+            "INSERT INTO t VALUES (6, 'kept by the filter', 10), (7, 'EXCLUDED too', 2)",
+            "UPDATE t SET s = 'large enough now', n = 30 WHERE id = 2",
+            "UPDATE t SET s = 'renamed, still in the selection' WHERE id = 2",
+            "UPDATE t SET n = NULL WHERE id = 1",
+            "UPDATE t SET n = n WHERE id = 4",
+            "UPDATE t SET id = 40 WHERE id = 4",
+            "UPDATE t SET s = 'EXCLUDED and not selected' WHERE id = 5",
+            "UPDATE t SET s = 'skip' WHERE id = 3",
+            "DELETE FROM t WHERE id = 6",
+            "DELETE FROM t",
+        ] {
+            sql.execute(statement).unwrap();
+            cuts.push((db.latest_commit_ts(), want(&mut sql)));
+        }
+        drop((sql, v));
+        drop(Arc::into_inner(db).unwrap());
+        let db = Database::open(&dir, cfg).unwrap();
+        let reader = db.open_cdc_slot("some").unwrap();
+        let mut tail = view_tail(&db, "some", false).into_iter().peekable();
+        for (ts, want) in cuts {
+            while let Some((at, change)) = tail.next_if(|(at, _)| *at <= ts) {
+                some.apply(&reader, "some", at, &change);
+            }
+            assert_eq!(some.state, want, "{mode:?} at {ts}");
+        }
+        // The source did not hear of any of it. The receipts make the repetition harmless.
+        for (ts, change) in view_tail(&db, "some", true) {
+            some.apply(&reader, "some", ts, &change);
+        }
+        assert_eq!(some.state, ZSet::new());
+        assert!(view_tail(&db, "some", false).is_empty());
+        assert!(view_tail(&db, "all", true).len() >= 8);
+    }
+}
+
+/// An expression that fails on the last block delivers nothing of the commit, keeps no memory
+/// and fails again the same way. Other slots are not concerned.
+#[test]
+fn durable_view_filter_failure_leaves_the_commit_undelivered() {
+    let dir = test_dir("view_late_failure");
+    let mut cfg = DbConfig::default();
+    cfg.exec.target_batch_size = 64;
+    let db = Arc::new(Database::open(&dir, cfg).unwrap());
+    let mut sql = fdb::SqlSession::new(db.clone());
+    sql.execute_batch(
+        "CREATE TABLE t(n BIGINT);
+         CREATE MATERIALIZED VIEW v AS SELECT n FROM t",
+    )
+    .unwrap();
+    for (name, predicate) in [("bad", "100 / (n - 999) < 1"), ("good", "n >= 998")] {
+        let (_, snapshot) = db
+            .create_filtered_view_cdc_slot_with_snapshot(name, "v", predicate)
+            .unwrap();
+        snapshot.scan(|_| Ok(())).unwrap().complete().unwrap();
+    }
+    sql.execute("INSERT INTO t VALUES (1)").unwrap();
+    let before = db.latest_commit_ts();
+    let values: Vec<_> = (0..1000).map(|n| format!("({n})")).collect();
+    sql.execute(&format!("INSERT INTO t VALUES {}", values.join(",")))
+        .unwrap();
+    assert_eq!(view_tail(&db, "good", true).len(), 1);
+    let mut r = db.open_cdc_slot("bad").unwrap();
+    while r.position() < before {
+        r.next_event_blocking(Some(Duration::from_secs(5)))
+            .unwrap()
+            .unwrap();
+    }
+    let mut used = None;
+    for _ in 0..3 {
+        let blocks = r.stats().blocks_decoded;
+        assert!(r.next_event().is_err());
+        assert_eq!(r.position(), before);
+        assert_eq!(r.stats().blocks_decoded, blocks, "a failure is not counted");
+        let now = db.memory_manager().used_bytes();
+        assert_eq!(*used.get_or_insert(now), now);
+    }
+    assert!(r.ack(before + 1).is_err());
+    r.ack(before).unwrap();
+}
+
+/// Handles belong to one generation, and names are shared with base slots.
+#[test]
+fn durable_view_handles_do_not_outlive_their_generation() {
+    let dir = test_dir("view_handles");
+    let cfg = DbConfig::default();
+    let db = Arc::new(Database::open(&dir, cfg.clone()).unwrap());
+    let mut sql = fdb::SqlSession::new(db.clone());
+    sql.execute_batch(
+        "CREATE TABLE t(n BIGINT);
+         CREATE MATERIALIZED VIEW v AS SELECT n FROM t;
+         CREATE MATERIALIZED VIEW w AS SELECT n FROM t",
+    )
+    .unwrap();
+    let insert = |n: i64| {
+        fdb::SqlSession::new(db.clone())
+            .execute(&format!("INSERT INTO t VALUES ({n})"))
+            .unwrap();
+        db.latest_commit_ts()
+    };
+    insert(1);
+    let (old, snapshot) = db.create_view_cdc_slot_with_snapshot("s", "v").unwrap();
+    let stale = snapshot.scan(|_| Ok(())).unwrap();
+    assert!(matches!(
+        db.open_cdc_slot("s"),
+        Err(Error::CdcBootstrapPending(_))
+    ));
+    // Same name and view, then another view, then a base slot.
+    db.drop_cdc_slot("s", old.generation).unwrap();
+    let (new, snapshot) = db.create_view_cdc_slot_with_snapshot("s", "v").unwrap();
+    assert!(matches!(
+        stale.complete(),
+        Err(Error::CdcStaleGeneration(_))
+    ));
+    assert!(matches!(
+        db.open_cdc_slot("s"),
+        Err(Error::CdcBootstrapPending(_))
+    ));
+    assert!(db.drop_cdc_slot("s", old.generation).is_err());
+    snapshot.scan(|_| Ok(())).unwrap().complete().unwrap();
+    let ts = insert(2);
+    let mut reader = db.open_cdc_slot("s").unwrap();
+    assert_eq!(view_event(&mut reader, "v").0, ts);
+    db.drop_cdc_slot("s", new.generation).unwrap();
+    let (other, snapshot) = db.create_view_cdc_slot_with_snapshot("s", "w").unwrap();
+    assert!(other.view_epoch > new.view_epoch);
+    assert!(matches!(reader.ack(ts), Err(Error::CdcStaleGeneration(_))));
+    assert!(matches!(
+        reader.next_event(),
+        Err(Error::CdcStaleGeneration(_))
+    ));
+    drop(snapshot);
+    db.drop_cdc_slot("s", other.generation).unwrap();
+    let base = db
+        .create_cdc_slot("s", ts + 1, fdb::CdcSubscription::AllTables)
+        .unwrap();
+    assert!(matches!(
+        db.create_view_cdc_slot_with_snapshot("s", "v"),
+        Err(Error::CdcSlotAlreadyExists(_))
+    ));
+    assert!(matches!(reader.ack(ts), Err(Error::CdcStaleGeneration(_))));
+    db.drop_cdc_slot("s", base.generation).unwrap();
+    // Neither a missing view nor a bad predicate leaves anything behind.
+    for (view, predicate) in [("t", "n > 1"), ("v", "m > 1"), ("v", "n"), ("v", " ")] {
+        assert!(
+            db.create_filtered_view_cdc_slot_with_snapshot("s", view, predicate)
+                .is_err(),
+            "{view} {predicate}"
+        );
+    }
+    assert!(db.list_cdc_slots().is_empty());
+    assert!(db.create_view_cdc_slot("s", "v", ts, None).is_err());
+    assert!(db.view_cdc_stats("v").unwrap().is_none());
+    // Once the last slot is gone, the view goes back to maintaining no output at all.
+    insert(3);
+    assert!(db.drop_view("v").unwrap());
+    drop((reader, sql));
+    drop(db);
+    let db = Database::open(&dir, cfg).unwrap();
+    assert!(db.view_cdc_stats("w").unwrap().is_none());
+}
+
+/// Commits that do not concern a slot still move it, in bounded steps, across a reopen.
+#[test]
+fn durable_view_progress_can_be_acknowledged_and_resumed() {
+    let dir = test_dir("view_progress");
+    let cfg = DbConfig {
+        sync_on_commit: false,
+        ..Default::default()
+    };
+    let db = Arc::new(Database::open(&dir, cfg.clone()).unwrap());
+    let mut sql = fdb::SqlSession::new(db.clone());
+    sql.execute_batch(
+        "CREATE TABLE t(n BIGINT); CREATE TABLE unrelated(n BIGINT);
+         CREATE MATERIALIZED VIEW v AS SELECT n FROM t",
+    )
+    .unwrap();
+    let (_, snapshot) = db
+        .create_filtered_view_cdc_slot_with_snapshot("s", "v", "n < 0")
+        .unwrap();
+    snapshot.scan(|_| Ok(())).unwrap().complete().unwrap();
+    for n in 0..200 {
+        sql.execute(&format!("INSERT INTO t VALUES ({n})")).unwrap();
+    }
+    let mut r = db.open_cdc_slot("s").unwrap();
+    let start = r.position();
+    // The writer may still be busy. What one call examines is bounded either way.
+    db.checkpoint().unwrap();
+    let Some(fdb::CdcReadEvent::Progress { through_commit_ts }) = r.next_event().unwrap() else {
+        panic!("nothing matches")
+    };
+    assert_eq!(through_commit_ts, start + 64);
+    assert!(r.ack(through_commit_ts + 1).is_err());
+    r.ack(through_commit_ts).unwrap();
+    drop((r, sql));
+    drop(Arc::into_inner(db).unwrap());
+    let db = Arc::new(Database::open(&dir, cfg).unwrap());
+    let r = db.open_cdc_slot("s").unwrap();
+    assert_eq!(r.position(), through_commit_ts);
+    assert!(view_tail(&db, "s", true).is_empty());
+    let mut sql = fdb::SqlSession::new(db.clone());
+    for n in 0..5 {
+        sql.execute(&format!("INSERT INTO unrelated VALUES ({n})"))
+            .unwrap();
+    }
+    sql.execute("INSERT INTO t VALUES (-1)").unwrap();
+    assert_eq!(view_tail(&db, "s", true).len(), 1);
+}
+
+/// `pax-inspect verify` reads the output of subscribed views, and damage in it is an error.
+#[test]
+fn durable_view_output_is_checked_by_pax_inspect() {
+    let dir = test_dir("view_inspect");
+    let db = Arc::new(Database::open(&dir, DbConfig::default()).unwrap());
+    let mut sql = fdb::SqlSession::new(db.clone());
+    sql.execute_batch(
+        "CREATE TABLE t(n BIGINT);
+         CREATE MATERIALIZED VIEW v AS SELECT n FROM t",
+    )
+    .unwrap();
+    let (slot, snapshot) = db.create_view_cdc_slot_with_snapshot("s", "v").unwrap();
+    let view = snapshot.view_id().0;
+    snapshot.scan(|_| Ok(())).unwrap().complete().unwrap();
+    sql.execute("INSERT INTO t VALUES (1), (2), (3)").unwrap();
+    let ts = db.latest_commit_ts();
+    assert_eq!(view_tail(&db, "s", false).len(), 1);
+    drop((sql, db));
+    let verify = || {
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_pax-inspect"))
+            .arg(&dir)
+            .arg("verify")
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&out.stdout) + String::from_utf8_lossy(&out.stderr);
+        (out.status.success(), text.into_owned())
+    };
+    let (ok, text) = verify();
+    assert!(ok, "{text}");
+    assert!(text.contains(&format!("durable through {ts}")), "{text}");
+    let segment = dir.join(format!(
+        "views/v_{view}/cdc/e_{}/seg_{ts}.vclog",
+        slot.view_epoch.unwrap()
+    ));
+    let mut bytes = std::fs::read(&segment).unwrap();
+    let middle = bytes.len() / 2;
+    bytes[middle] ^= 1;
+    std::fs::write(&segment, bytes).unwrap();
+    let (ok, text) = verify();
+    assert!(!ok && text.contains(".vclog"), "{text}");
     std::fs::remove_dir_all(dir).unwrap();
 }

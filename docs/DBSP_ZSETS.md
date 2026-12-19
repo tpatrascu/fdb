@@ -178,6 +178,15 @@ A view is computed from its tables again, at the latest commit, when
 
 `DatabaseStats::view_recovery` counts restored views, replayed frames, these four reasons and the rows scanned for them. A damaged checkpoint is not one of the reasons: `open` fails with `Error::ViewCheckpointCorrupt` and changes nothing. See [Operations](OPERATIONS.md#restore-or-rebuild-a-materialized-view).
 
+### Replicate a view
+
+`create_view_cdc_slot_with_snapshot` copies a view to another system and keeps the copy current across restarts and disconnections. See [durable view subscriptions](CDC.md#durable-view-subscriptions) for the API and the consumer's duties. For the view this means:
+
+- Its output is written to `views/v_<id>/cdc/` by one background thread per view, once for all slots.
+- A checkpoint is published only when the output is durable through the same commit. Otherwise a restart could not compute the missing output. A writer that cannot write, for example on a full disk, therefore makes `CHECKPOINT` of the view fail, and the WAL and the CDC log keep their history.
+- `Database::open` continues the output log where it ended, and computes only the rest. If a view has to be computed from its tables again, changes are lost, and the slots that missed them expire first.
+- An async view normally combines commits that queue up while its worker is busy. With a usable slot it applies them one by one, so it can fall behind a fast writer. Check `view_cdc_stats`, use a sync view, or drop the slot.
+
 An async view whose worker failed, for example on integer overflow, keeps its last checkpoint and fails again at the same commit after a reopen. Until it is dropped, it holds back CDC retention.
 
 ## Use materialized views from Rust and SQL
@@ -233,7 +242,8 @@ Key `Database` methods ([`db.rs`](../src/db/mod.rs)):
 - `create_materialized_view(name, sql_query, refresh_mode) -> Result<Arc<MaterializedView>>`
 - `get_view(name) -> Option<Arc<MaterializedView>>`, `list_views() -> Vec<String>`, `drop_view(name) -> Result<bool>`
 - `view_applied_commit_ts(name) -> Result<u64>`, `wait_for_view_commit_ts(name, target_ts, timeout) -> Result<bool>`
-- `open_view_cdc_reader(name) -> Result<CdcReader>`, `open_view_cdc_reader_with_snapshot(name) -> Result<(CdcReader, SpineSnapshot)>`
+- `open_view_cdc_reader(name) -> Result<CdcReader>`, `open_view_cdc_reader_with_snapshot(name) -> Result<(CdcReader, SpineSnapshot)>` for changes while the process runs
+- `create_view_cdc_slot_with_snapshot(slot, name)` and [others](CDC.md#durable-view-subscriptions) for changes across restarts
 
 ### Accepted and rejected SQL shapes ([`views.rs`](../src/sql/views.rs), [`circuit.rs`](../src/dbsp/circuit/mod.rs))
 

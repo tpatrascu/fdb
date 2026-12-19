@@ -848,6 +848,7 @@ pub(crate) fn sweep_dropped_views(db_dir: &Path, live: &HashSet<ViewId>) -> Resu
             continue;
         }
         let dir = entry.path();
+        crate::cdc::view_log::sweep_epochs(&dir.join("cdc"), None)?;
         for file in std::fs::read_dir(&dir)? {
             let file = file?;
             let Ok(name) = file.file_name().into_string() else {

@@ -1005,10 +1005,21 @@ fn verify_cdc_log(db_dir: &Path) -> fdb::Result<()> {
             slot.acked_commit_ts,
             slot.bootstrap_pending,
             match &slot.subscription {
+                fdb::CdcSubscription::View { view_id, .. } => format!(
+                    "view {} epoch {:?} expired_at={:?}",
+                    view_id.0, slot.view_epoch, slot.expired_at
+                ),
                 fdb::CdcSubscription::AllTables => "all tables".to_string(),
                 fdb::CdcSubscription::Tables(t) => format!("{} tables", t.len()),
             }
         );
+        if slot.view_epoch.is_some() {
+            if slot.expired_at.is_none() {
+                let (floor, durable) = fdb::cdc::view_log::verify(db_dir, slot)?;
+                println!("    View output floor {floor}, durable through {durable}");
+            }
+            continue;
+        }
         if manifest.pending_gap || slot.acked_commit_ts.saturating_add(1) < floor {
             println!(
                 "  [WARN] {}: slot '{}' is acked through {} but history below \

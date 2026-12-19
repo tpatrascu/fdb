@@ -1,0 +1,696 @@
+use super::codec::Sink;
+use super::*;
+use crate::cdc::CdcConfig;
+
+/// Commits a queue can hold, whatever their size.
+pub(crate) const RING: usize = 256;
+const FIRST_BACKOFF: Duration = Duration::from_millis(10);
+const MAX_BACKOFF: Duration = Duration::from_secs(2);
+/// How often an idle writer looks for progress that had no output.
+const IDLE: Duration = Duration::from_millis(100);
+
+/// Output retained for a snapshot that has no slot yet. The caller holds the enrollment lock
+/// of the view, so there is one at a time.
+pub(crate) struct Provision<'a>(&'a Epoch);
+
+impl Provision<'_> {
+    /// The pin starts at a cut the epoch still covers and only moves up.
+    pub(crate) fn raise(&self, cut: u64) {
+        let mut st = lock(&self.0.state);
+        debug_assert!(st.provisional.is_some_and(|old| old <= cut));
+        st.provisional = Some(cut);
+    }
+}
+
+impl Drop for Provision<'_> {
+    fn drop(&mut self) {
+        lock(&self.0.state).provisional = None;
+    }
+}
+
+impl Epoch {
+    pub(crate) fn prepare(
+        root: &Path,
+        slot: &CdcSlot,
+        log: Arc<CdcLog>,
+        factory: SpineFactory,
+        config: &CdcConfig,
+        recover: bool,
+    ) -> Result<Arc<Self>> {
+        let binding = Binding::new(
+            root,
+            slot,
+            factory.memory.clone(),
+            factory.spill.fd_pool().clone(),
+        );
+        let current = if recover {
+            binding.load(false)?
+        } else {
+            Manifest {
+                initial: 0,
+                floor: 1,
+                durable: 0,
+                segments: vec![],
+            }
+        };
+        let metadata = binding.charge(current.metadata_bytes())?;
+        let queue = Queue {
+            items: VecDeque::with_capacity(RING),
+            bytes: 0,
+            limit: (factory.memory.limit_bytes() / 8).clamp(64 * 1024, 64 * 1024 * 1024),
+            missing: None,
+            replay: None,
+            poked: false,
+            high_water: (0, 0),
+            charge: binding.charge(2 * RING * size_of::<Output>())?,
+        };
+        let cap = config.view_max_retention_bytes as u64;
+        Ok(Arc::new(Self {
+            covered: AtomicU64::new(current.durable),
+            binding,
+            log,
+            factory,
+            cap,
+            // Retention drops whole segments. Keep them well below the cap, but few.
+            target: (config.segment_size_bytes as u64)
+                .min(cap / 8)
+                .max(cap / 65_536),
+            state: Mutex::new(State {
+                current,
+                pending: None,
+                metadata,
+                provisional: None,
+                attempts: 0,
+                failure: None,
+                terminal: None,
+                ended: false,
+            }),
+            changed: Condvar::new(),
+            retired: AtomicBool::new(false),
+            stop: AtomicBool::new(false),
+            queue: Mutex::new(queue),
+            wake: Condvar::new(),
+            thread: Mutex::new(None),
+            counters: Counters::default(),
+        }))
+    }
+
+    pub(crate) fn id(&self) -> u64 {
+        self.binding.epoch
+    }
+
+    pub(crate) fn durable(&self) -> u64 {
+        self.covered.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn stopped(&self) -> bool {
+        self.stop.load(Ordering::Acquire)
+    }
+
+    /// Queue bytes a replay may hold before it has to write them.
+    pub(crate) fn backlog_limit(&self) -> usize {
+        lock(&self.queue).limit
+    }
+
+    pub(crate) fn validate(
+        &self,
+        slot: &CdcSlot,
+        checkpoint: Option<u64>,
+        head: u64,
+    ) -> Result<()> {
+        let st = lock(&self.state);
+        let m = &st.current;
+        if slot.view_epoch != Some(self.id())
+            || m.check(slot).is_err()
+            || m.durable > head
+            || checkpoint.is_some_and(|c| c > m.durable || c < m.initial)
+        {
+            return Err(corrupt(
+                &self.binding.current(),
+                0,
+                format!(
+                    "inconsistent cuts: slot '{}' acknowledged {}, checkpoint {checkpoint:?}, \
+                     output {}..={}, committed head {head}",
+                    slot.name, slot.acked_commit_ts, m.floor, m.durable
+                ),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Remove what a crash left beyond the manifest, and settle which manifest that is: the
+    /// rename that made it current may not have been synced. Only while the database opens.
+    pub(crate) fn clean_tail(&self) -> Result<()> {
+        let st = lock(&self.state);
+        for seg in &st.current.segments {
+            if fs::metadata(&seg.file.path)?.len() > seg.bytes {
+                self.binding.pool.with_permit(|| {
+                    OpenOptions::new()
+                        .write(true)
+                        .open(&seg.file.path)?
+                        .set_len(seg.bytes)?;
+                    Ok(())
+                })?;
+            }
+        }
+        manifest::sweep_segments(&self.binding.dir, &st.current.segments)?;
+        reached(&self.binding.dir, Step::ManifestDirSync)?;
+        sync_dir(&self.binding.dir)
+    }
+
+    /// Create the files of a new epoch that covers nothing but its first snapshot.
+    pub(crate) fn initialize(&self, slot: &CdcSlot) -> Result<()> {
+        let dir = &self.binding.dir;
+        let root = dir.parent().unwrap();
+        fs::create_dir_all(dir)?;
+        if !root.symlink_metadata()?.is_dir() {
+            return Err(corrupt(root, 0, "invalid output directory"));
+        }
+        sync_dir(root.parent().unwrap())?;
+        sync_dir(root)?;
+        let mut st = lock(&self.state);
+        let cut = slot.acked_commit_ts;
+        let m = Manifest {
+            initial: cut,
+            floor: cut + 1,
+            durable: cut,
+            segments: vec![],
+        };
+        self.binding.publish(&m)?;
+        st.current = m;
+        self.covered.store(cut, Ordering::Release);
+        Ok(())
+    }
+
+    pub(crate) fn enroll(&self, slot: &CdcSlot) -> Result<()> {
+        let mut st = lock(&self.state);
+        if self.stopped() || slot.view_epoch != Some(self.id()) {
+            return Err(Error::CdcInvalidSubscription(
+                "the view output was retired during enrollment, retry".into(),
+            ));
+        }
+        self.settle(&mut st)?;
+        st.current.check(slot)?;
+        self.log.install_view_slot(slot)
+    }
+
+    /// Keep all output after the current durable cut, until the guard is dropped or a slot
+    /// takes over. Returns that cut. A snapshot must not be older.
+    pub(crate) fn provision(&self) -> (u64, Provision<'_>) {
+        let mut st = lock(&self.state);
+        let cut = st.current.durable;
+        st.provisional = Some(cut);
+        (cut, Provision(self))
+    }
+
+    pub(crate) fn terminal(&self, error: crate::dbsp::view::ViewTerminalError) {
+        lock(&self.state).terminal = Some(error);
+        self.poke();
+    }
+
+    /// Have the writer run a step now, even if it is backing off.
+    fn poke(&self) {
+        lock(&self.queue).poked = true;
+        self.wake.notify_all();
+    }
+
+    /// Wake blocked readers so that they look at their slot again. Going through the state
+    /// lock means none can be between its check and its wait.
+    pub(crate) fn wake_readers(&self) {
+        drop(lock(&self.state));
+        self.changed.notify_all();
+    }
+
+    /// Wait until output is durable through `cut`. Fails once a step that began after the call
+    /// has failed. `Ok` after the epoch is retired, since no slot needs the output then.
+    pub(crate) fn fence(&self, cut: u64) -> Result<()> {
+        if self.durable() >= cut {
+            return Ok(());
+        }
+        let start = Instant::now();
+        let mut st = lock(&self.state);
+        let before = st.attempts;
+        drop(st);
+        self.poke();
+        st = lock(&self.state);
+        let result = loop {
+            if st.current.durable >= cut || self.retired.load(Ordering::Acquire) {
+                break Ok(());
+            }
+            if self.log.is_closed() || self.stopped() {
+                break Err(Error::Cancelled);
+            }
+            if let Some((attempt, reason)) = &st.failure
+                && *attempt > before
+            {
+                break Err(Error::CdcRepairRequired {
+                    at_commit_ts: st.current.durable + 1,
+                    reason: reason.clone(),
+                });
+            }
+            st = self
+                .changed
+                .wait_timeout(st, IDLE)
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
+        };
+        drop(st);
+        let c = &self.counters;
+        c.waits.fetch_add(1, Ordering::Relaxed);
+        c.wait_ns
+            .fetch_add(start.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        result
+    }
+
+    /// Stage 3 handoff. Neither allocates nor waits for anything but the queue lock, under
+    /// which nothing else is done than moving entries.
+    pub(crate) fn enqueue(&self, ts: u64, txn: TxnId, delta: &SpineSnapshot) {
+        let n = delta.total_bytes_estimate();
+        let mut q = lock(&self.queue);
+        // A recovering async view passes through output that is already durable.
+        if self.stopped() || ts <= self.durable() || q.missing.is_some() {
+            return;
+        }
+        if q.items.len() == RING || n > q.limit.saturating_sub(q.bytes) {
+            q.missing = Some(ts);
+            self.counters.overflows.fetch_add(1, Ordering::Relaxed);
+        } else {
+            q.bytes += n;
+            q.items.push_back(Output {
+                ts,
+                txn,
+                delta: delta.clone(),
+            });
+            q.high_water.0 = q.high_water.0.max(q.items.len());
+            q.high_water.1 = q.high_water.1.max(q.bytes);
+        }
+        drop(q);
+        self.wake.notify_one();
+    }
+
+    /// The output of commit `ts` may not have been handed off.
+    pub(crate) fn mark_missing(&self, ts: u64) {
+        let mut q = lock(&self.queue);
+        q.missing = Some(q.missing.map_or(ts, |old| old.min(ts)));
+    }
+
+    /// Settle a manifest whose publication had an unknown outcome by publishing it again.
+    fn settle(&self, st: &mut State) -> Result<()> {
+        let Some(m) = &st.pending else {
+            return Ok(());
+        };
+        self.binding.publish(m)?;
+        let m = st.pending.take().unwrap();
+        for s in &st.current.segments {
+            if s.last < m.floor {
+                s.file.retire(s.bytes);
+            }
+        }
+        let _ = st.metadata.resize(m.metadata_bytes());
+        self.covered.store(m.durable, Ordering::Release);
+        st.current = m;
+        self.counters.groups.fetch_add(1, Ordering::Relaxed);
+        self.changed.notify_all();
+        Ok(())
+    }
+
+    /// Reclaim what `m` need not retain and make it current. Slots that retention overtakes are
+    /// durably expired before anything they need can go.
+    fn publish(&self, st: &mut State, mut m: Manifest) -> Result<()> {
+        debug_assert!(st.pending.is_none());
+        let Some(slots) = self.log.view_pin(self.id()) else {
+            self.retire_locked(st);
+            return Ok(());
+        };
+        let pin = st.provisional.map_or(slots, |p| p.min(slots));
+        let mut retained = m.bytes();
+        let mut removed = 0;
+        for (i, seg) in m.segments.iter().enumerate() {
+            let acknowledged = seg.last <= pin && i + 1 < m.segments.len();
+            if !acknowledged && retained <= self.cap {
+                break;
+            }
+            retained -= seg.bytes;
+            m.floor = seg.last + 1;
+            removed += 1;
+        }
+        m.segments.drain(..removed);
+        if m.floor > slots + 1 {
+            self.expire_slots(m.floor)?;
+            if self.log.view_pin(self.id()).is_none() {
+                self.retire_locked(st);
+                return Ok(());
+            }
+        }
+        st.metadata
+            .resize(m.metadata_bytes().max(st.current.metadata_bytes()))?;
+        for s in &m.segments {
+            s.file.keep();
+        }
+        st.pending = Some(m);
+        self.settle(st)
+    }
+
+    /// Apply acknowledgements and removed slots to retention.
+    pub(crate) fn collect(&self) -> Result<()> {
+        let mut st = lock(&self.state);
+        if self.stopped() {
+            return Ok(());
+        }
+        let Some(pin) = self.log.view_pin(self.id()) else {
+            self.retire_locked(&mut st);
+            return Ok(());
+        };
+        self.settle(&mut st)?;
+        let m = &st.current;
+        if m.bytes() <= self.cap && (m.segments.len() < 2 || m.segments[0].last > pin) {
+            return Ok(());
+        }
+        let m = m.clone();
+        self.publish(&mut st, m)
+    }
+
+    fn expire_slots(&self, floor: u64) -> Result<()> {
+        let n = self.log.expire_view_slots(self.id(), floor)?;
+        self.counters.expired.fetch_add(n as u64, Ordering::Relaxed);
+        self.changed.notify_all();
+        Ok(())
+    }
+
+    /// The output of some commit at or before `through` is lost for good.
+    pub(crate) fn expire(&self, through: u64) -> Result<()> {
+        let mut st = lock(&self.state);
+        if self.stopped() {
+            return Ok(());
+        }
+        self.expire_slots(through.saturating_add(1))?;
+        self.retire_locked(&mut st);
+        Ok(())
+    }
+
+    /// Remove an epoch whose first slot was never installed.
+    pub(crate) fn discard(&self) {
+        self.retire_locked(&mut lock(&self.state));
+    }
+
+    /// The slot directory has no usable slot of this epoch any more, so nothing refers to its
+    /// files but readers that still hold them.
+    fn retire_locked(&self, st: &mut State) {
+        self.retired.store(true, Ordering::Release);
+        self.stop.store(true, Ordering::Release);
+        let old = {
+            let mut q = lock(&self.queue);
+            q.bytes = 0;
+            q.charge.shrink(usize::MAX);
+            std::mem::take(&mut q.items)
+        };
+        drop(old);
+        st.metadata.shrink(usize::MAX);
+        let _ = fs::remove_file(self.binding.current());
+        let _ = fs::remove_file(self.binding.dir.join("manifest.tmp"));
+        let pending = st.pending.take().map_or(Vec::new(), |m| m.segments);
+        let current = std::mem::take(&mut st.current.segments);
+        let listed = current.len();
+        for (i, seg) in current.iter().chain(&pending).enumerate() {
+            if i < listed || !current.iter().any(|s| Arc::ptr_eq(&s.file, &seg.file)) {
+                seg.file.retire(seg.bytes);
+            }
+        }
+        drop((current, pending));
+        manifest::remove_empty_dirs(&self.binding.dir);
+        self.changed.notify_all();
+        self.wake.notify_all();
+    }
+
+    /// Write `items` in order and certify everything through `through`. There is one producer,
+    /// the writer thread or recovery before it starts. Data is staged without the state lock,
+    /// then merged into what acknowledgements have left meanwhile. After an error the durable
+    /// prefix stands, and the caller offers the rest again.
+    pub(crate) fn append(&self, items: &[Output], through: u64) -> Result<()> {
+        let mut rest = items;
+        while self.durable() < through && !self.stopped() {
+            let (mut seg, mut cut) = {
+                let mut st = lock(&self.state);
+                self.settle(&mut st)?;
+                (st.current.segments.last().cloned(), st.current.durable)
+            };
+            while let Some((item, tail)) = rest.split_first()
+                && item.ts <= cut
+            {
+                rest = tail;
+            }
+            let old = seg.as_ref().map(|s| s.file.clone());
+            let mut sink: Option<Sink> = None;
+            let mut added = 0;
+            let staged = self.stage(&mut rest, &mut seg, &mut sink, &mut cut, &mut added);
+            self.counters.staged.store(0, Ordering::Relaxed);
+            if let Some(lost) = staged? {
+                drop(sink);
+                return self.expire(lost);
+            }
+            if rest.is_empty() {
+                cut = cut.max(through);
+            }
+            let commits = match (&seg, sink) {
+                (Some(s), Some(sink)) if added > 0 => {
+                    sink.finish()?;
+                    self.counters.syncs.fetch_add(1, Ordering::Relaxed);
+                    if old.as_ref().is_none_or(|old| !Arc::ptr_eq(old, &s.file)) {
+                        reached(&self.binding.dir, Step::SegmentDirSync)?;
+                        sync_dir(&self.binding.dir)?;
+                    }
+                    added
+                }
+                _ => 0,
+            };
+            let mut st = lock(&self.state);
+            if self.stopped() {
+                return Ok(());
+            }
+            self.settle(&mut st)?;
+            let mut m = st.current.clone();
+            let mut grown = 0;
+            if let Some(s) = seg.filter(|_| commits > 0) {
+                grown = s.bytes;
+                match m.segments.last_mut() {
+                    Some(last) if Arc::ptr_eq(&last.file, &s.file) => {
+                        grown -= last.bytes;
+                        *last = s;
+                    }
+                    _ => m.segments.push(s),
+                }
+            }
+            m.durable = cut;
+            self.publish(&mut st, m)?;
+            self.counters.commits.fetch_add(commits, Ordering::Relaxed);
+            self.counters.bytes.fetch_add(grown, Ordering::Relaxed);
+        }
+        Ok(())
+    }
+
+    /// Append items to one segment, the active one or a new one, until it is full. Returns the
+    /// timestamp of a commit that exceeds the retention limit by itself.
+    fn stage<'a>(
+        &'a self,
+        rest: &mut &[Output],
+        seg: &mut Option<Segment>,
+        sink: &mut Option<Sink<'a>>,
+        cut: &mut u64,
+        added: &mut u64,
+    ) -> Result<Option<u64>> {
+        while let Some((item, tail)) = rest.split_first() {
+            let expected = item.delta.total_bytes_estimate() as u64;
+            if seg
+                .as_ref()
+                .is_some_and(|s| s.bytes > 0 && s.bytes.saturating_add(expected) > self.target)
+            {
+                if *added > 0 {
+                    break;
+                }
+                *sink = None;
+                *seg = None;
+            }
+            let s = seg.get_or_insert_with(|| Segment::new(&self.binding, item.ts));
+            if sink.is_none() {
+                *sink = Some(Sink::new(&self.binding, s.file.path.clone(), s.bytes)?);
+            }
+            let out = sink.as_mut().unwrap();
+            match out.commit(item, self.cap.saturating_sub(s.bytes), &self.stop)? {
+                Some(0) if s.commits == 0 => {
+                    // Named after a commit without output. The next one gets its own.
+                    *sink = None;
+                    *seg = None;
+                }
+                Some(0) => {}
+                Some(len) => {
+                    s.push(item.ts, len);
+                    *added += 1;
+                    self.counters.staged.fetch_add(len, Ordering::Relaxed);
+                }
+                None if s.bytes == 0 => return Ok(Some(item.ts)),
+                None => {
+                    out.rewind(s.bytes);
+                    if *added > 0 {
+                        break;
+                    }
+                    *sink = None;
+                    *seg = None;
+                    continue;
+                }
+            }
+            *rest = tail;
+            *cut = item.ts;
+        }
+        Ok(None)
+    }
+
+    pub(crate) fn shutdown(&self) {
+        self.stop.store(true, Ordering::Release);
+        self.wake_readers();
+        self.poke();
+        if let Some(handle) = lock(&self.thread).take() {
+            let _ = handle.join();
+        }
+    }
+
+    /// Run `step` in the background, whenever there can be something to write, until shutdown.
+    /// It returns the error of a view that has
+    /// stopped for good, once all output from before that is durable.
+    pub(crate) fn start(
+        self: &Arc<Self>,
+        mut step: impl FnMut(&Self) -> Result<Option<String>> + Send + 'static,
+    ) -> Result<()> {
+        let this = self.clone();
+        let thread = std::thread::Builder::new()
+            .name("fdb-view-output".into())
+            .spawn(move || {
+                let mut backoff = FIRST_BACKOFF;
+                while !this.stopped() && !this.log.is_closed() {
+                    let attempt = {
+                        let mut st = lock(&this.state);
+                        st.attempts += 1;
+                        st.attempts
+                    };
+                    lock(&this.queue).poked = false;
+                    let result =
+                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| step(&this)))
+                            .unwrap_or_else(|panic| {
+                                let reason = panic
+                                    .downcast_ref::<String>()
+                                    .map(String::as_str)
+                                    .or_else(|| panic.downcast_ref::<&str>().copied())
+                                    .unwrap_or("unknown reason");
+                                Err(Error::SqlExec(format!("view output panicked: {reason}")))
+                            });
+                    let ended = matches!(result, Ok(Some(_)));
+                    let error = match result {
+                        Ok(reason) => reason,
+                        Err(e) => Some(e.to_string()),
+                    }
+                    .map(|reason| (attempt, reason));
+                    let failed = error.is_some();
+                    {
+                        let mut st = lock(&this.state);
+                        if failed || st.failure.is_some() {
+                            this.changed.notify_all();
+                        }
+                        st.failure = error;
+                        st.ended = ended;
+                    }
+                    let mut q = lock(&this.queue);
+                    let delay = if failed {
+                        this.counters.failures.fetch_add(1, Ordering::Relaxed);
+                        backoff = (backoff * 2).min(MAX_BACKOFF);
+                        backoff
+                    } else {
+                        backoff = FIRST_BACKOFF;
+                        // The handoff precedes the publication of its commit by an instant.
+                        if q.items.is_empty() {
+                            IDLE
+                        } else {
+                            Duration::from_millis(1)
+                        }
+                    };
+                    let until = Instant::now() + delay;
+                    while !q.poked && !this.stopped() {
+                        let now = Instant::now();
+                        // New output does not cut a backoff short. A fence does.
+                        if now >= until || (!failed && delay == IDLE && !q.items.is_empty()) {
+                            break;
+                        }
+                        q = this
+                            .wake
+                            .wait_timeout(q, until - now)
+                            .unwrap_or_else(|e| e.into_inner())
+                            .0;
+                    }
+                }
+            })?;
+        *lock(&self.thread) = Some(thread);
+        Ok(())
+    }
+
+    /// Write the queue through `through`, a published cut sampled BEFORE this call: every
+    /// commit up to it was handed off or latched as missing. Returns whether some output can
+    /// only come from a replay. Entries leave the queue once they are durable, so a failed
+    /// write is simply tried again.
+    pub(crate) fn drain(&self, through: u64) -> Result<bool> {
+        self.forget_durable();
+        let (batch, safe) = {
+            let q = lock(&self.queue);
+            if q.replay.is_some() {
+                return Ok(true);
+            }
+            let safe = q.missing.map_or(through, |gap| through.min(gap - 1));
+            let batch: Vec<_> = q
+                .items
+                .iter()
+                .take_while(|item| item.ts <= safe)
+                .cloned()
+                .collect();
+            (batch, safe)
+        };
+        self.append(&batch, safe)?;
+        drop(batch);
+        self.forget_durable();
+        Ok(safe < through)
+    }
+
+    fn forget_durable(&self) {
+        let durable = self.durable();
+        let mut done = Vec::with_capacity(RING);
+        let mut q = lock(&self.queue);
+        while q.items.front().is_some_and(|item| item.ts <= durable) {
+            let item = q.items.pop_front().unwrap();
+            q.bytes -= item.delta.total_bytes_estimate();
+            done.push(item);
+        }
+        if q.replay.is_some_and(|through| through <= durable) {
+            q.replay = None;
+        }
+        drop(q);
+        // The last owner of a spilled run deletes it. Not under the lock a commit needs.
+        drop(done);
+    }
+
+    pub(crate) fn needs_replay(&self) -> bool {
+        lock(&self.queue).missing.is_some()
+    }
+
+    /// Accept handoffs again. `cut` runs `boundary` at a publication boundary with no publisher
+    /// in flight, and returns what `boundary` was given. The replay then owes everything
+    /// through that cut, and the queue has everything after it.
+    pub(crate) fn rearm(&self, cut: impl FnOnce(&mut dyn FnMut(u64))) -> u64 {
+        let mut fresh = VecDeque::with_capacity(RING);
+        let mut through = 0;
+        cut(&mut |ts| {
+            let mut q = lock(&self.queue);
+            std::mem::swap(&mut q.items, &mut fresh);
+            q.bytes = 0;
+            q.missing = None;
+            q.replay = Some(ts.max(q.replay.unwrap_or(0)));
+            through = ts;
+        });
+        through
+    }
+}

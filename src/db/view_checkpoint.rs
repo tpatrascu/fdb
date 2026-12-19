@@ -57,6 +57,9 @@ pub(super) struct ViewCheckpointer {
     threshold_bytes: u64,
     /// Held for a whole pass. Never acquired with a gate held.
     pass: Mutex<()>,
+    /// Private replay leases the checkpoint runs and their existing base pins.
+    /// Always taken after the output fence, never around a wait for the writer.
+    pub(super) replay: Arc<RwLock<()>>,
     /// Held while a manifest becomes current, and by CREATE and DROP while a view joins or
     /// leaves the registry, so that neither sees the other half done. It covers one rename and
     /// one directory sync at most. Order: `pass`, a view's store, `publish`, the registry.
@@ -100,6 +103,7 @@ impl ViewCheckpointer {
             commit_ddl_gate,
             threshold_bytes,
             pass: Mutex::new(()),
+            replay: Arc::default(),
             publish: Mutex::new(()),
             control: Mutex::default(),
             wake: Condvar::new(),
@@ -274,6 +278,45 @@ impl ViewCheckpointer {
         }
     }
 
+    /// One capture for the first output generation and its checkpoint. The
+    /// caller already armed the ring and holds the pass until slot publication.
+    pub(super) fn initial_output(
+        &self,
+        view: &Arc<MaterializedView>,
+        frontier: &Mutex<u64>,
+    ) -> Result<(u64, SpineSnapshot)> {
+        let (capture, snapshot, mut children) = if view.refresh_mode() == ViewRefreshMode::Sync {
+            let _checkpoint = self.checkpoint_gate.read().unwrap();
+            let _order = self.commit_ddl_gate.write().unwrap();
+            let cut = (*frontier.lock().unwrap()).min(self.txn_mgr.latest_commit_ts());
+            let mut children = Vec::new();
+            for child in self.views.sync_closure(&HashSet::from([view.view_id()])) {
+                if child.view_id() != view.view_id() {
+                    children.push((child.clone(), child.capture(cut)?));
+                }
+            }
+            let (capture, snapshot) = view.capture_output(cut)?;
+            (capture, snapshot, children)
+        } else {
+            let (capture, snapshot) = view.capture_output(0)?;
+            (capture, snapshot, Vec::new())
+        };
+        let cut = capture.checkpoint_ts;
+        self.wal.flush_sync()?;
+        children.reverse();
+        for (v, c) in children
+            .into_iter()
+            .chain(std::iter::once((view.clone(), capture)))
+        {
+            if matches!(self.write_view(&v, c, cut)?, Published::DependentsChanged) {
+                return Err(Error::SqlExec(
+                    "dependent views changed during enrollment, retry".into(),
+                ));
+            }
+        }
+        Ok((cut, snapshot))
+    }
+
     fn write_view(
         &self,
         view: &Arc<MaterializedView>,
@@ -287,6 +330,12 @@ impl ViewCheckpointer {
         if store.durable_ts() == Some(cut) {
             return Ok(Published::Done);
         }
+        if let Some(epoch) = view.epoch()
+            && self.cdc.view_pin(epoch.id()).is_some()
+        {
+            epoch.fence(cut)?;
+        }
+        let _replace = self.replay.write().unwrap();
         let published = self.write(store, capture, |staged| {
             let _publish = self.lock_publish();
             if !self.views.is_registered(view) {

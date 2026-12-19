@@ -103,6 +103,7 @@ impl Database {
         let _ddl_gate = self.commit_ddl_gate.write().unwrap();
         slot.verify_schema(self)?;
         let mut tables = match slot.subscription {
+            CdcSubscription::View { .. } => unreachable!("rejected by prepare"),
             CdcSubscription::Tables(_) => slot.schemas.clone(),
             CdcSubscription::AllTables => self
                 .list_tables()
@@ -164,7 +165,11 @@ impl Database {
     /// Open a logical Z-set CDC reader resuming from a durable slot's `acked_commit_ts + 1`.
     pub fn open_cdc_slot(&self, name: &str) -> Result<CdcSlotReader> {
         let slot = self.cdc.get_slot(name)?;
-        for original in &slot.schemas {
+        let epoch = slot
+            .view_id()
+            .and_then(|id| self.views.get_view_by_id(id))
+            .and_then(|view| view.epoch());
+        for original in slot.schemas.iter().filter(|_| slot.view_epoch.is_none()) {
             // A dropped ID can still be decoded from its saved binding.
             if let Ok(current) = self.table_schema(original.table_id) {
                 original.check_prefix(&current)?;
@@ -175,11 +180,31 @@ impl Database {
             self.memory_mgr.clone(),
             slot,
             (!self.config.sync_on_commit).then(|| Arc::downgrade(&self.wal)),
+            epoch,
         )
     }
 
     /// Remove exactly one durable generation and wake blocked readers.
     pub fn drop_cdc_slot(&self, name: &str, generation: u64) -> Result<()> {
+        let slot = self.cdc.get_slot(name)?;
+        if let Some(id) = slot.view_id() {
+            let view = self.views.get_view_by_id(id);
+            let _enroll = view.as_ref().map(|view| view.lock_enrollment());
+            self.cdc.drop_slot(name, generation)?;
+            if let Some(view) = &view
+                && let Some(epoch) = view.epoch()
+                && slot.view_epoch == Some(epoch.id())
+            {
+                // The slot is gone for good. If reclaiming fails, the next output tries again.
+                let _ = epoch.collect();
+                epoch.wake_readers();
+                if epoch.stopped() {
+                    view.set_epoch(None);
+                    epoch.shutdown();
+                }
+            }
+            return Ok(());
+        }
         self.cdc.drop_slot(name, generation)
     }
 

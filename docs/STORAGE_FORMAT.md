@@ -24,7 +24,7 @@ first query spill. Nothing else belongs in the directory:
 | `data.pax` | The paged heap: meta page, catalog page, PAX leaves, B+ tree internals, overflow pages, free pages, and secondary index pages. | [§1](#1-common-page-header-32-bytes-offset-032)–[§6](#6-secondary-index-b-tree-pages-pagetypeindexinternal--6-pagetypeindexleaf--7) |
 | `wal.log` | Write-ahead log; the source of truth for both page state and logical deltas. Replaced atomically via transient `wal.checkpoint.<pid>.<id>` during truncating checkpoints ([`wal/manager.rs`](../src/wal/manager.rs)). | [§7](#7-write-ahead-log-wallog-framing) |
 | `cdc/` | Logical Z-set CDC log: `seg_<16-digit-id>.clog` segments plus `generation.floor` and `manifest.current` (atomically staged via `manifest.<seq>.tmp`). Frames are recorded when `cdc.enabled` is set or a durable slot or materialized view exists. | [§8](#8-logical-z-set-cdc-log-db_dircdc) |
-| `views/` | Checkpoints of materialized views: one directory `v_<view_id>/` each, with `manifest.current` and the `.spine` runs it names. | [§8.6](#86-view-checkpoints-viewsv_id) |
+| `views/` | Checkpoints of materialized views: one directory `v_<view_id>/` each, with `manifest.current` and the `.spine` runs it names. `cdc/` in there holds the [output log](#87-view-output-logs-viewsv_idcdce_epoch) of a durably subscribed view. | [§8.6](#86-view-checkpoints-viewsv_id) |
 | `tmp_spill/` | Default namespace for ephemeral query spill files (`q_<query_id>_<seq>.run`), temporary paged run indexes (`x_<seq>.idx`) and their advisory lock (`.fdb-spill.lock`). `exec.spill_dir` selects a configured root instead. | [§8.5](#85-columnar-run-files-run--spine-fdbr-format-v1) |
 
 Only `data.pax`, `wal.log`, `cdc/`, and `views/` carry durable state. See [`docs/CDC.md`](CDC.md) for how
@@ -77,6 +77,9 @@ Every checksum in `fdb` uses **CRC32C (Castagnoli)** implemented in pure Rust in
 | CDC `.clog` sealed footer | `cdc/seg_*.clog` | `[32..36]` (EOF − 4) | `[0..32]` (`index_offset \|\| min_commit_ts \|\| max_commit_ts \|\| frame_count \|\| magic`) | `footer_crc32c` (`[32..36]`) | `SegmentWriter::seal_and_sync` in [`cdc/segment.rs`](../src/cdc/segment.rs) |
 | `ColumnarBlock` | `.clog`, `wal.log`, `.run`, `.spine` | `[20..24]` | `[4..20] \|\| [24..24 + payload_len]` (`row_count \|\| col_count \|\| flags \|\| payload_len \|\| payload`) | `magic` (`[0..4]`) and `crc32c` (`[20..24]`) | `block_crc` in [`cdc/codec.rs`](../src/cdc/codec.rs) |
 | CDC manifest | `cdc/manifest.current` | `[8..12]` | `[12..EOF]` (entire manifest body) | `magic` (`[0..4]`), `format_version` (`[4..8]`), and `body_crc32c` (`[8..12]`) | `CdcManifest::encode` / `decode` in [`cdc/manifest.rs`](../src/cdc/manifest.rs) |
+| View output commit header | `seg_*.vclog` | `[48..52]` | `[0..48]` | Only the checksum itself | `Sink::commit` in [`view_log/codec.rs`](../src/cdc/view_log/codec.rs) |
+| View output commit body | `seg_*.vclog` | Trailing 4 B | All blocks with their length prefixes, the trailer's count and length, then the header | — | `Sink::commit` in [`view_log/codec.rs`](../src/cdc/view_log/codec.rs) |
+| View output manifest | `views/v_*/cdc/e_*/manifest.current` | Trailing 4 B | Everything before it | — | `Binding::publish` in [`view_log/manifest.rs`](../src/cdc/view_log/manifest.rs) |
 | Run file header | `*.run` / `*.spine` | `[60..64]` | `[4..60]` (`version..reserved`, including `schema_crc32c` at `[52..56]`) | `magic` (`[0..4]`) and `header_crc32c` (`[60..64]`) | `RunFileWriter::finish` in [`run_file.rs`](../src/exec/spill/run_file/mod.rs) |
 | Run file schema descriptor | `*.run` / `*.spine` | Header `[52..56]` (`schema_crc32c`) | `[64..64 + schema_len]` (schema, sort keys, and Bloom key policy) | Checked before use when `RUN_FLAG_HAS_DESCRIPTOR_CRC` (mandatory in v1) is set | `encode_schema_descriptor` / `RunFileWriter::finish` in [`run_file.rs`](../src/exec/spill/run_file/mod.rs) |
 | Run file sparse block index | `*.run` / `*.spine` | Trailing 4 B | `entry_count \|\| entries...` up to trailing CRC | Trailing `index_crc32c` | `RunFileWriter::finish` in [`run_file.rs`](../src/exec/spill/run_file/mod.rs) |
@@ -626,9 +629,10 @@ Each **`CdcSlot`** is variable-length:
 | 8 | `acked_commit_ts: u64` |
 | 8 | `generation: u64` — unique, nonzero and below `next_generation` |
 | 1 | `bootstrap_pending: u8` — zero or one |
-| 1 | `scope: u8` — zero for all base tables or one for a fixed set |
+| 1 | `scope: u8` — zero for all base tables, one for a fixed set, two for a view |
 | 4 | Fixed set only, nonzero `table_count: u32` |
 | variable | Per selected ID in ascending order, a full `TableSchema` with ID, version, name and ordered column definitions including defaults, then `has_predicate: u8` and, if set, a length-prefixed UTF-8 expression |
+| variable | View only: `view_epoch: u64`, `expired_at: u64` (zero while usable, else the first position still available when it expired), the view's `ViewCatalogEntry` record, its output as a `TableSchema`, then `has_predicate: u8` and the expression as above |
 
 Slot names are limited to 1024 bytes and predicates to 1 MiB. Before publishing a new generation the engine syncs `cdc/generation.tmp`, renames it to `cdc/generation.floor` and syncs the directory. This file holds a little-endian u64 next-generation floor followed by its CRC32C. It prevents ID reuse when the manifest must be rebuilt from segments. If only the floor is damaged, it is rewritten from the verified manifest. If the manifest is lost too, the open fails, because unused generations can no longer be told apart. A temporary manifest supplies only segment metadata during salvage. Recreate subscriptions after loss of the authoritative directory.
 
@@ -743,6 +747,64 @@ Opening compares the definition and the layout byte for byte with what the curre
 the catalog, and checks each run's length, row count, schema and checksummed metadata. Any difference
 is `Error::ViewCheckpointCorrupt`. Data blocks are checked when they are first read.
 
+### 8.7 View output logs (`views/v_<id>/cdc/e_<epoch>/`)
+
+The output of a view with [durable subscriptions](CDC.md#durable-view-subscriptions), one log for all its
+slots ([`src/cdc/view_log/`](../src/cdc/view_log/)). `<epoch>` is the generation of the first slot and is
+never reused. The slots themselves are in [`cdc/manifest.current`](#82-manifest-cdcmanifestcurrent).
+
+| File | Contents |
+| --- | --- |
+| `manifest.current` | What is committed: the available range, and the length of each segment. Replaced atomically. |
+| `seg_<first_commit_ts>.vclog` | Commits, in ascending order. Bytes past the length in the manifest are not part of the log and are cut off at the next open. |
+| `manifest.tmp` | Staged manifest. Never read. |
+
+All numbers are little-endian. The manifest and every commit begin with the same **identity** (24 B):
+
+| Offset | Field |
+| :-- | :-- |
+| `[0..4]` | `magic` = `"FVDM"` for the manifest, `"FVCM"` for a commit |
+| `[4..8]` | `version: u32` (`1`) |
+| `[8..12]` | `view_id: u32` |
+| `[12..20]` | `epoch: u64` |
+| `[20..24]` | `fingerprint: u32`, CRC32C of the view's catalog record and output schema |
+
+**Manifest**
+
+| Offset | Field |
+| :-- | :-- |
+| `[0..24]` | identity |
+| `[24..32]` | `initial: u64`, the cut the log began after |
+| `[32..40]` | `floor: u64`, oldest commit still available |
+| `[40..48]` | `durable: u64`. The log is complete through this commit. Commits in the range that have no record changed nothing in the view. |
+| `[48..52]` | `segment_count: u32` |
+| 32 each | `first_commit_ts`, `last_commit_ts`, `commit_count`, `byte_len`, all `u64`, oldest first |
+| last 4 | CRC32C over everything before it |
+
+**Commit**
+
+| Size | Field |
+| --: | :-- |
+| 24 | identity |
+| 8, 8 | `commit_ts: u64`, `txn_id: u64` |
+| 8 | `total_len: u64`, header and trailer included |
+| 4 | CRC32C over the 48 bytes before it |
+| variable | Blocks, each `len: u32` and a [`ColumnarBlock`](#columnarblock-24-b-header--payload) with nonzero weights, at most 256 MiB |
+| 4, 8 | `block_count: u32`, `total_len: u64` again |
+| 4 | CRC32C over blocks with their lengths, the 12 bytes before it and the header, in this order |
+
+A commit is never split across segments and may be larger than the segment size. It is written before its
+length is known, so the header stays zero until the last block is in the file.
+
+Publication order: sync `wal.log` through the last commit of the group, write and sync the segments,
+sync the directory if a segment is new, write and sync `manifest.tmp`, rename it, sync the directory. Only
+then do readers and checkpoints see the group. If the last sync fails, the same manifest is published
+again before anything else is written. Expired slots are recorded in `cdc/manifest.current` before the
+floor moves, and files are deleted after that, once their last reader is done.
+
+Opening checks the identity, the framing and every checksum of the committed range. Damage there is
+`Error::CdcCorrupt`, and nothing is deleted. Logs that no usable slot refers to are removed.
+
 ---
 
 ## 9. Format versions and compatibility
@@ -754,7 +816,7 @@ database between versions.
 
 | Version | Scope |
 |--------:|-------|
-| 1 | Clean-slate Format v1: relational Arrow-native PAX leaves (no per-slot `weights[]`), secondary B+ trees with IEEE-754 `total_cmp` float keys, `CatalogData` tables + indexes + views, WAL records `1..=18` with `LogicalDeltaChunk` and `LogicalDdl`, the `<db_dir>/cdc/` Z-set CDC log, and the `<db_dir>/views/` view checkpoints. |
+| 1 | Clean-slate Format v1: relational Arrow-native PAX leaves (no per-slot `weights[]`), secondary B+ trees with IEEE-754 `total_cmp` float keys, `CatalogData` tables + indexes + views, WAL records `1..=18` with `LogicalDeltaChunk` and `LogicalDdl`, the `<db_dir>/cdc/` Z-set CDC log, and the `<db_dir>/views/` view checkpoints and output logs. |
 
 Opening a database whose `MetaPage::format_version` differs from `1` fails immediately with
 `Error::UnsupportedFormatVersion { found, expected }` without modifying `data.pax` or `wal.log`

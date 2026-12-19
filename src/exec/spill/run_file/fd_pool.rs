@@ -327,6 +327,11 @@ impl RunFdPool {
     }
 
     /// Wait for a free handle. Same rule as [`Self::open_new`]: hold no lease while calling.
+    pub(crate) fn with_permit<T>(&self, work: impl FnOnce() -> Result<T>) -> Result<T> {
+        let _permit = self.permit();
+        work()
+    }
+
     pub(super) fn permit(&self) -> FdPermit {
         let mut live = self.budget.live.lock().unwrap();
         loop {

@@ -6,7 +6,9 @@
 //! commit. `Async` views start their worker after `C`. Only a view without a usable checkpoint,
 //! or whose history is gone, is computed from its base tables again.
 
+use super::view_replication::Backlog;
 use super::*;
+use crate::cdc::view_log::Output;
 use crate::dbsp::checkpoint::{ViewManifest, ViewStore, sweep_dropped_views};
 use crate::page::meta::ViewTableBinding;
 use crate::sql::binder::{SavedCatalog, bind_view_definition};
@@ -178,8 +180,20 @@ impl Database {
     /// Runs last in `open`, on a database nobody else can see yet.
     pub(super) fn recover_views(&self) -> Result<()> {
         let mut entries = self.catalog.read().unwrap().views_catalog.clone();
-        sweep_dropped_views(&self.dir, &entries.iter().map(|e| e.view_id).collect())?;
+        let slots = self.cdc.list_slots();
+        for slot in &slots {
+            if let Some(id) = slot.view_id()
+                && !entries.iter().any(|e| e.view_id == id)
+            {
+                return Err(Error::CdcCorrupt {
+                    path: self.cdc.cdc_dir().join("manifest.current"),
+                    offset: 0,
+                    reason: format!("missing registered view for slot {}", slot.name),
+                });
+            }
+        }
         if entries.is_empty() {
+            sweep_dropped_views(&self.dir, &HashSet::new())?;
             return Ok(());
         }
         // A view can only name views that existed before it, so IDs order the dependencies.
@@ -192,7 +206,64 @@ impl Database {
         for entry in &entries {
             views.push(self.replan_view(entry, head)?);
         }
+        // Resolve all referenced epochs before deleting any private files or
+        // allowing a reseed to replace the only replay baseline.
+        for (v, entry) in views.iter().zip(&entries) {
+            let mut definition = Vec::new();
+            entry.encode(&mut definition);
+            for slot in slots.iter().filter(|s| s.view_id() == Some(entry.view_id)) {
+                if slot.definition != definition
+                    || slot.schemas != [super::view_replication::output_binding(&v.view)]
+                {
+                    return Err(Error::CdcCorrupt {
+                        path: self.cdc.cdc_dir().join("manifest.current"),
+                        offset: 0,
+                        reason: format!("view binding mismatch for slot {}", slot.name),
+                    });
+                }
+                crate::stack::preparing(&self.memory_mgr, || {
+                    crate::cdc::subscription::Predicates::compile(slot)
+                })?;
+                if slot.expired_at.is_some() {
+                    continue;
+                }
+                let epoch = match v.view.epoch() {
+                    Some(e) => e,
+                    None => self.prepare_epoch(&v.view, slot, true)?,
+                };
+                epoch.validate(slot, v.cut(), head)?;
+                v.view.set_epoch(Some(epoch));
+            }
+        }
         self.choose_reseeds(&mut views, head);
+        for v in &views {
+            if let Some(epoch) = v.view.epoch() {
+                // A seed at `head` needs no history if the output already got there.
+                let behind = epoch.durable() < head;
+                if behind && matches!(v.reseed, Some(Reseed::UnprojectedWal)) {
+                    return Err(Error::CdcRepairRequired {
+                        at_commit_ts: v.cut().unwrap_or(0) + 1,
+                        reason: "cannot replay view while WAL projection is incomplete".into(),
+                    });
+                }
+                if v.reseed.is_some() && behind {
+                    epoch.expire(head)?;
+                    v.view.set_epoch(None);
+                }
+            }
+        }
+        sweep_dropped_views(&self.dir, &entries.iter().map(|e| e.view_id).collect())?;
+        for v in &views {
+            let epoch = v.view.epoch();
+            crate::cdc::view_log::sweep_epochs(
+                &v.store.dir().join("cdc"),
+                epoch.as_ref().map(|e| e.id()),
+            )?;
+            if let Some(epoch) = epoch {
+                epoch.clean_tail()?;
+                epoch.collect()?;
+            }
+        }
         for v in views.iter().filter(|v| v.reseed.is_none()) {
             self.restore_view(v)?;
         }
@@ -391,6 +462,7 @@ impl Database {
             Some(tables),
         )?;
         let mut stats = *self.view_recovery.lock().unwrap();
+        let mut backlogs: HashMap<ViewId, Backlog> = HashMap::new();
         loop {
             let frame = match reader.next_batch_through(&self.memory_mgr, head)? {
                 AdmittedReadOutcome::Batch(frame) => frame,
@@ -412,6 +484,7 @@ impl Database {
                 }
             };
             let ts = frame.batch.commit_ts;
+            let txn = frame.batch.txn_id;
             stats.replayed_frames += 1;
             stats.replayed_bytes += reader.last_frame_bytes();
             let versions: HashMap<TableId, u32> = frame
@@ -462,11 +535,26 @@ impl Database {
                 })?;
                 stats.replay_steps += 1;
                 if !output.is_physically_empty() {
+                    if let Some(epoch) = view.epoch() {
+                        let delta = output.clone();
+                        backlogs
+                            .entry(view.view_id())
+                            .or_default()
+                            .push(&epoch, Output { ts, txn, delta })?;
+                    }
                     outputs.insert(view.view_id(), output);
                 }
             }
             drop(deltas);
             drop(charge);
+        }
+        for &(view, ..) in &behind {
+            if let Some(epoch) = view.epoch() {
+                backlogs
+                    .remove(&view.view_id())
+                    .unwrap_or_default()
+                    .flush(&epoch, head)?;
+            }
         }
         self.view_checkpoints.note_replayed(stats.replayed_bytes);
         *self.view_recovery.lock().unwrap() = stats;
@@ -498,6 +586,18 @@ impl Database {
     }
 
     fn start_recovered_views(&self, views: &[RecoveringView], head: u64) -> Result<()> {
+        for v in views {
+            if let Some(epoch) = v.view.epoch() {
+                if v.is_sync() {
+                    epoch.append(&[], head)?;
+                }
+                if epoch.stopped() {
+                    v.view.set_epoch(None);
+                } else {
+                    self.start_output(&v.view, &epoch)?;
+                }
+            }
+        }
         for v in views.iter().filter(|v| !v.is_sync()) {
             let position = v.view.applied_commit_ts();
             self.cdc.update_view_watermark(v.view.view_id(), position);

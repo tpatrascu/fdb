@@ -32,7 +32,7 @@ Direct runtime dependencies in [Cargo.toml](../Cargo.toml) are intentionally sma
 | [src/dbsp/](../src/dbsp/) | `AbelianGroup`, `ZSet`, `IndexedZSet`, `ArrowZSetBatch`, out-of-core spine operators (`ops/`), `DbspCircuit`, unified `MaterializedView` (`Sync` / `Async`), `ViewRegistry` | [DBSP_ZSETS.md](DBSP_ZSETS.md) |
 | [src/exec/](../src/exec/) | `ExecBatch`, `ArrowPaxBatch`, `PaxRangeCursor`, `VecExpr`, morsel-driven push pipelines (`pipeline/`), bounded-memory spill layer (`spill/`) | [EXECUTION.md](EXECUTION.md), [CONFIGURATION.md](CONFIGURATION.md) |
 | [src/sql/](../src/sql/) | SQL binder/HIR, `PlanGraph` logical IR (`ir/`), 4-phase stratified optimizer (`opt/`), physical planner, `SqlSession`, `SqlBatchStream`, SQL views | [SQL.md](SQL.md), [SQL_INTERNALS.md](SQL_INTERNALS.md) |
-| [src/bin/](../src/bin/) | `fdb-sql` REPL/script CLI, `pax-inspect` on-disk verifier/inspector, `pax-bench` benchmark suite | [SQL.md](SQL.md), [OPERATIONS.md](OPERATIONS.md) |
+| [src/bin/](../src/bin/) | `fdb-sql` REPL/script CLI, `pax-inspect` on-disk verifier/inspector, `pax-bench` benchmark suite, `view-cdc-bench` for durable view subscriptions | [SQL.md](SQL.md), [OPERATIONS.md](OPERATIONS.md) |
 | [tests/](../tests/) | End-to-end integration, recovery, concurrency, optimizer, spill, CDC, and docs-gate test suites | See [Integration test suites](#integration-test-suites) |
 
 ---
@@ -43,7 +43,7 @@ Always pass `--locked` so Cargo builds against the pinned [Cargo.lock](../Cargo.
 
 | Task | Command | Notes |
 | --- | --- | --- |
-| Build library and all binaries | `cargo build --locked` | Builds `fdb`, `fdb-sql`, `pax-inspect`, and `pax-bench`. |
+| Build library and all binaries | `cargo build --locked` | Builds `fdb`, `fdb-sql`, `pax-inspect`, `pax-bench`, and `view-cdc-bench`. |
 | Run all unit and integration tests | `cargo test --locked --all-targets` | Runs the unit tests under `src/` and every integration suite under `tests/`. |
 | Run unit tests only | `cargo test --locked --lib` | Add a path filter such as `cargo test --locked --lib wal::manager` to scope to one module. |
 | Run one integration suite | `cargo test --locked --test recovery_tests` | Replace `recovery_tests` with any file stem under `tests/`. |
@@ -377,12 +377,18 @@ Because this repository has no CI workflow file, this test acts as the in-repo g
 
 ---
 
-## Benchmarks (`pax-bench`)
+## Benchmarks (`pax-bench`, `view-cdc-bench`)
 
 [src/bin/pax-bench.rs](../src/bin/pax-bench.rs) is a self-contained HTAP and durability benchmark harness. Run it in release mode (`Cargo.toml` configures `opt-level = 3`, `lto = "thin"`, `codegen-units = 1`):
 
 ```bash
 cargo run --release --bin pax-bench
+```
+
+[src/bin/view-cdc-bench.rs](../src/bin/view-cdc-bench.rs) measures what [durable view subscriptions](CDC.md#durable-view-subscriptions) cost commits, async views and the disk. It takes about three minutes, or name any of its parts `steady`, `large` and `abandoned`. It uses and deletes its own directory under `TMPDIR`, which must be on a local disk:
+
+```bash
+TMPDIR=/var/tmp cargo run --release --bin view-cdc-bench
 ```
 
 ### Flags and temporary directories

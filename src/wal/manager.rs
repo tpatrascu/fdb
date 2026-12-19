@@ -306,6 +306,13 @@ impl WalManager {
         self.durable_lsn.store(last, Ordering::Release);
     }
 
+    /// Sync what recovery read. A process that crashed before its last sync leaves records that
+    /// only the page cache may have, although the watermarks now call them durable.
+    pub(crate) fn sync_recovered(&self) -> Result<()> {
+        self.io_file.lock().unwrap().file.sync_data()?;
+        Ok(())
+    }
+
     pub fn current_lsn(&self) -> Lsn {
         let app = self.append_buf.lock().unwrap();
         Lsn(app.next_lsn.saturating_sub(1))

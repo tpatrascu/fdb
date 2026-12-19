@@ -1,6 +1,7 @@
 use super::*;
 mod adversarial;
 mod view_checkpoint;
+mod view_replication;
 
 #[test]
 fn historical_cursor_retains_overflow_versions_between_chunks() {

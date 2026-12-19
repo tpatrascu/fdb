@@ -66,6 +66,11 @@ impl Database {
         let _persist = self.catalog_persist_lock.lock().unwrap();
         let logged = self.views.begin_drop(name, |view| {
             let id = view.view_id();
+            if self.cdc.references_view(id) {
+                return Err(Error::SqlExec(format!(
+                    "drop CDC slots for view '{name}' first"
+                )));
+            }
             let image = self.catalog_page_with_views(None, Some(id))?;
             let lsn = self.log_catalog_image(&image)?;
             let mut cat = self.catalog.write().unwrap();

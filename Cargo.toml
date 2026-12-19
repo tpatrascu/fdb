@@ -27,6 +27,10 @@ name = "pax-bench"
 path = "src/bin/pax-bench.rs"
 
 [[bin]]
+name = "view-cdc-bench"
+path = "src/bin/view-cdc-bench.rs"
+
+[[bin]]
 name = "fdb-sql"
 path = "src/bin/fdb-sql.rs"
 

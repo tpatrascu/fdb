@@ -14,6 +14,10 @@ use std::sync::Arc;
 pub enum CdcSubscription {
     AllTables,
     Tables(Vec<CdcTableSubscription>),
+    View {
+        view_id: crate::ViewId,
+        predicate: Option<String>,
+    },
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CdcTableSubscription {
@@ -33,6 +37,11 @@ impl CdcSubscription {
     }
 
     pub(crate) fn prepare(mut self, db: &Database, name: &str) -> Result<(CdcSlot, Predicates)> {
+        if matches!(self, Self::View { .. }) {
+            return Err(Error::CdcInvalidSubscription(
+                "use view slot enrollment".into(),
+            ));
+        }
         let mut schemas = Vec::new();
         if let Self::Tables(tables) = &mut self {
             tables.sort_by_key(|t| t.table_id);
@@ -51,6 +60,9 @@ impl CdcSubscription {
             acked_commit_ts: 0,
             bootstrap_pending: false,
             subscription: self,
+            view_epoch: None,
+            expired_at: None,
+            definition: Vec::new(),
             schemas,
         };
         let predicates =
@@ -85,6 +97,13 @@ impl TableSchema {
 }
 
 impl CdcSlot {
+    pub(crate) fn view_id(&self) -> Option<crate::ViewId> {
+        match self.subscription {
+            CdcSubscription::View { view_id, .. } => Some(view_id),
+            _ => None,
+        }
+    }
+
     pub(crate) fn verify_schema(&self, db: &Database) -> Result<()> {
         for s in &self.schemas {
             if db.table_schema_version(s.table_id)? != s.version {
@@ -114,7 +133,19 @@ pub(crate) struct Predicates(HashMap<TableId, BoundPredicate>);
 impl Predicates {
     pub(crate) fn compile(slot: &CdcSlot) -> Result<Self> {
         let mut map = HashMap::new();
-        if let CdcSubscription::Tables(tables) = &slot.subscription {
+        let view;
+        let tables = match &slot.subscription {
+            CdcSubscription::AllTables => return Ok(Self(map)),
+            CdcSubscription::View { view_id, predicate } => {
+                view = [CdcTableSubscription {
+                    table_id: TableId(view_id.0),
+                    predicate: predicate.clone(),
+                }];
+                &view[..]
+            }
+            CdcSubscription::Tables(tables) => tables.as_slice(),
+        };
+        {
             for (table, schema) in tables.iter().zip(&slot.schemas) {
                 if let Some(sql) = &table.predicate {
                     if sql.trim().is_empty() || sql.len() > super::manifest::MAX_PREDICATE_LEN {
@@ -238,8 +269,8 @@ pub struct CdcSnapshot {
     pub(crate) slot: CdcSlot,
 }
 pub struct CdcBootstrap {
-    log: Arc<CdcLog>,
-    slot: CdcSlot,
+    pub(crate) log: Arc<CdcLog>,
+    pub(crate) slot: CdcSlot,
 }
 impl CdcBootstrap {
     /// Call only after durably installing the complete snapshot at the destination.

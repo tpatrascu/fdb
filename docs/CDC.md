@@ -171,6 +171,54 @@ Selected DDL always passes. Predicates over older schema versions use append-onl
 
 `CdcSlotReader::next_event()` and `next_event_blocking(timeout)` return one complete `Batch` per matching source commit or `Progress { through_commit_ts }` for verified empty intervals. A poll examines at most 64 frames. Timeouts and errors establish no new boundary. `position()` reports delivery. `stats()` reports examined payload bytes, decoded blocks, decoded and selected rows, identity and gathered batches, output bytes and progress events. `ack(ts)` accepts the latest delivered boundary or an idempotent repeat of the durable cut. All readers of one generation share a bookmark.
 
+### Durable view subscriptions
+
+A slot can follow the output of one materialized view instead of base tables. It receives the view's signed row changes for every commit, also those made while no consumer was connected and those that a later commit undid.
+
+| Method on `Database` | Behavior |
+| --- | --- |
+| `create_view_cdc_slot_with_snapshot(name, view)` | Return a pending `CdcSlot` and a `CdcViewSnapshot` of the view at the slot's cut. |
+| `create_filtered_view_cdc_slot_with_snapshot(name, view, predicate)` | The same for the output rows that satisfy one SQL expression. The rules for predicates are those of [table scopes](#scope-and-durable-events), over the view's columns. |
+| `create_view_cdc_slot(name, view, from_commit_ts, predicate)` | Enroll a destination that already holds the view through `from_commit_ts - 1`. Works only while another slot keeps the view's output, and only from the oldest commit it still retains. |
+| `view_cdc_stats(view)` | Return `ViewCdcStats`, or `None` for a view without durable subscriptions. |
+
+`open_cdc_slot`, `drop_cdc_slot`, `list_cdc_slots`, `ack`, bootstrap completion and [receipts](#build-a-crash-safe-cdc-consumer-end-to-end) work as for table slots, and both kinds share one set of names.
+
+```rust
+let (slot, snapshot) = db.create_filtered_view_cdc_slot_with_snapshot(
+    "tenant_42",
+    "tenant_sales",
+    "tenant_id = 42 AND total >= 125",
+)?;
+snapshot
+    .scan(|rows| destination.stage(rows))? // signed rows of the view
+    .complete()?; // only after the destination has committed all of them
+
+let mut reader = db.open_cdc_slot("tenant_42")?;
+while let Some(event) = reader.next_event_blocking(None)? {
+    if let fdb::CdcReadEvent::Batch(batch) = event {
+        let fdb::CdcEntry::ViewZSetDelta { delta, .. } = &batch.entries[0] else { unreachable!() };
+        let receipt = ("tenant_42", slot.generation, batch.commit_ts);
+        destination.apply_once(receipt, delta)?; // changes and receipt in one transaction
+    }
+    reader.ack(reader.position())?;
+}
+```
+
+- **Events.** A `Batch` carries the original `commit_ts` and `txn_id` and exactly one `CdcEntry::ViewZSetDelta`, whose `delta` is a `SpineSnapshot` that may be larger than memory. Read it with `scan_all`. Base rows, DDL and other views never appear. Commits that change nothing the slot selects are reported as `Progress`.
+- **Delivery.** Batches arrive in commit order. A commit that was applied but not acknowledged before a crash is delivered again, so the destination needs the receipt. Weights are not idempotent.
+- **Lag.** The commit only hands the delta to a background writer. A reader sees it once the writer has synced it. If the writer falls behind, it computes the missing output again from the view's last checkpoint and the CDC log, commit by commit. Commits do not wait for it, but checkpoints of the view do.
+- **Sharing.** All slots of a view share one unfiltered output log in `views/v_<id>/cdc/`, so another slot or predicate adds no writes. Views without a durable slot write no output. An async view processes commits one at a time while it has a usable slot, see [costs](DBSP_ZSETS.md#replicate-a-view).
+- **Dropping.** A view cannot be dropped while any slot names it, also an expired or pending one. The output log goes away with the last usable slot.
+
+**When a slot expires.** `next_event` returns `CdcSlotExpired`, and the slot stays listed with `expired_at` until you drop it and bootstrap again. This happens when
+
+- the output after its acknowledgement would exceed `CdcConfig::view_max_retention_bytes`
+- one commit's output alone exceeds that limit. Every slot that still needs the commit expires.
+- output is missing and can no longer be computed, because the history after the view's checkpoint was evicted by `max_retention_bytes` or lost. This is the case even if the view looks the same before and after the gap.
+
+If the destination does not need changes from while it was away, use `open_view_cdc_reader_with_snapshot` instead. It writes nothing to disk, and its reader ends with the process.
+
 ### `CdcReader` ([`reader.rs`](../src/cdc/reader.rs))
 
 | Method | Behavior |
@@ -484,6 +532,7 @@ stateDiagram-v2
 | `enabled` | `false` | — | When `true`, emit logical Z-set deltas and DDL events on commits. With the default `false`, a durable slot or a materialized view still enables CDC logging. |
 | `segment_size_bytes` | `64 MiB` (`DEFAULT_CDC_SEGMENT_SIZE_BYTES`) | `>= 512` | Target size before rotating and sealing the active `.clog` segment (with a sparse timestamp index sampled every `64 KiB`, `SPARSE_INDEX_STRIDE_BYTES`). |
 | `max_retention_bytes` | `4 GiB` (`DEFAULT_CDC_MAX_RETENTION_BYTES`) | `>= segment_size_bytes` | Hard ceiling across all retained `.clog` segments before Phase 2 evicts oldest sealed segments. Backstop for lagging or abandoned slots. |
+| `view_max_retention_bytes` | `4 GiB` | `> 0` | Limit on the retained output of each durably subscribed view. Slots that need more than that expire. |
 | `wal_chunk_rows` | `4096` (`DEFAULT_CDC_WAL_CHUNK_ROWS`) | `> 0` | Maximum consolidated rows per `WalRecord::LogicalDeltaChunk`. Enforced alongside `wal_chunk_bytes`; whichever binds first wins. |
 | `wal_chunk_bytes` | `8 MiB` (`DEFAULT_CDC_WAL_CHUNK_BYTES`) | `>= 64 KiB` (`MIN_CDC_WAL_CHUNK_BYTES`) and `<= 256 MiB` (`MAX_FRAME_PAYLOAD_LEN`) | Hard encoded byte ceiling per `WalRecord::LogicalDeltaChunk`. |
 | `max_txn_frame_bytes` | `256 MiB` (`MAX_FRAME_PAYLOAD_LEN`) | `> 0` and `<= 256 MiB` | Per-transaction `.clog` frame payload ceiling enforced pre-commit (`check_cdc_frame_fits`) and during WAL-tail recovery projection. |
@@ -506,6 +555,24 @@ stateDiagram-v2
 | `segments_gc_unlink_failures` | `u64` | Segments dropped from the manifest whose `remove_file` failed with a non-`NotFound` I/O error. Non-zero means disk space is leaking and requires operator intervention. |
 | `degraded` | `bool` | `true` once `CdcLog` has recorded a [`CdcDegradation`](#diagnose-and-clear-cdc-degradation-states). |
 | `degraded_retryable` | `bool` | `true` when the recorded degradation is retryable (I/O-class failure); causes `checkpoint()` to skip WAL truncation so reopen can re-project the tail. |
+
+### `ViewCdcStats` (`Database::view_cdc_stats(name)`, [`view_log/mod.rs`](../src/cdc/view_log/mod.rs))
+
+Counters start at zero when the database is opened or the view gets its first slot.
+
+| Field | Meaning |
+| --- | --- |
+| `applied_commit_ts`, `durable_commit_ts` | Where the view and its durable output are. The difference is what the writer still has to do. |
+| `min_available_commit_ts` | Oldest commit that a new slot can start from. |
+| `min_acked_commit_ts`, `active_slots`, `expired_slots` | Oldest acknowledgement of a usable slot, which holds the output after it, and the number of slots. |
+| `retained_bytes`, `segments`, `staged_bytes`, `leased_bytes` | Published output, output being written, and deleted output that a reader still has open. |
+| `commits_written`, `bytes_written`, `publications`, `data_syncs` | Work of the writer. One publication covers all commits that were waiting. |
+| `queued_commits`, `max_queued_commits`, `max_queued_bytes`, `queue_overflows` | Deltas handed over and not written yet. An overflow starts a repair. |
+| `repairs`, `repaired_commits` | Repairs finished, and the base commits they applied again. |
+| `producer_failures`, `last_error` | Failed attempts of the writer, which it repeats with a delay of up to 2 s, and the current error. |
+| `checkpoint_waits`, `checkpoint_wait_ns` | Checkpoints that had to wait for the writer. |
+| `expirations` | Slots expired. |
+| `epoch` | Identifies the output log. Changes when all slots are gone and a new one is created. |
 
 ---
 
@@ -582,7 +649,7 @@ cargo run --locked --bin pax-inspect -- /path/to/db summary
 cargo run --locked --bin pax-inspect -- /path/to/db verify
 ```
 
-`summary` reports `CDC Flushed TS` from the meta page, and `verify` validates `manifest.current` plus every referenced `.clog` segment header, frame CRC32C, monotonic `commit_ts`, and sealed trailer:
+`verify` also decodes every committed block of every view's output log. `summary` reports `CDC Flushed TS` from the meta page, and `verify` validates `manifest.current` plus every referenced `.clog` segment header, frame CRC32C, monotonic `commit_ts`, and sealed trailer:
 
 ```text
   [OK] CDC log verified (1/1 manifest segment(s) read, 8 frames, all CRC32C valid, 0 slot(s)).

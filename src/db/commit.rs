@@ -310,7 +310,10 @@ impl CommitSlotGuard<'_> {
                 apply_views(self.commit_ts, self.txn_id)
             })) {
                 Ok(retired) => (Ok(()), Some(retired)),
-                Err(payload) => (Err(payload), None),
+                Err(payload) => {
+                    self.db.views.mark_output_gap(self.commit_ts);
+                    (Err(payload), None)
+                }
             }
         } else {
             drop(apply_views);

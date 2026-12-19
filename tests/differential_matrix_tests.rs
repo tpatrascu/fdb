@@ -116,6 +116,23 @@ impl Matrix {
                 let (reader, snap) = dbs[0].open_view_cdc_reader_with_snapshot(&name).unwrap();
                 let mut state = Bag::new();
                 apply(&snap, &mut state);
+                let (_, bootstrap) = dbs[0]
+                    .create_view_cdc_slot_with_snapshot(&name, &name)
+                    .unwrap();
+                let mut initial = Bag::new();
+                bootstrap
+                    .scan(|b| {
+                        let mut rows = Vec::new();
+                        append_record_batch_rows(&b.batch, &mut rows)?;
+                        for (r, w) in rows.iter().zip(b.weights_slice().unwrap()) {
+                            add(&mut initial, r, *w);
+                        }
+                        Ok(())
+                    })
+                    .unwrap()
+                    .complete()
+                    .unwrap();
+                assert_eq!(initial, state);
                 tails.push(Tail {
                     name,
                     reader,
@@ -221,6 +238,33 @@ impl Matrix {
                         .unwrap(),
                 );
                 assert!(view == expected, "{} at {ts}, {sql}", tail.name);
+                let mut durable = db.open_cdc_slot(&tail.name).unwrap();
+                let mut replica = tail.state.clone();
+                assert_eq!(durable.position(), tail.through);
+                while durable.position() < ts {
+                    let event = durable
+                        .next_event_blocking(Some(std::time::Duration::from_secs(30)))
+                        .unwrap()
+                        .expect("durable writer stalled");
+                    if let fdb::CdcReadEvent::Batch(b) = event {
+                        let [
+                            CdcEntry::ViewZSetDelta {
+                                view_name, delta, ..
+                            },
+                        ] = b.entries.as_slice()
+                        else {
+                            panic!("unexpected durable event")
+                        };
+                        assert_eq!(view_name, &tail.name);
+                        apply(delta, &mut replica);
+                    }
+                    durable.ack(durable.position()).unwrap();
+                }
+                assert!(
+                    replica == expected,
+                    "durable output {} at {ts}, {sql}",
+                    tail.name
+                );
                 while let Some(batch) = tail.reader.next_batch().unwrap() {
                     assert!(batch.commit_ts > tail.through && batch.commit_ts <= ts);
                     tail.through = batch.commit_ts;
@@ -429,6 +473,9 @@ fn overflow_class_matches_at_commit_and_async_barrier() {
     m.check();
     // A synchronous error vetoes the commit. Remove that veto to observe
     // the same invalid state through SQL and the asynchronous worker.
+    assert!(m.ram.execute("DROP MATERIALIZED VIEW m0_s").is_err());
+    let generation = m.dbs[0].open_cdc_slot("m0_s").unwrap().generation();
+    m.dbs[0].drop_cdc_slot("m0_s", generation).unwrap();
     m.ram.execute("DROP MATERIALIZED VIEW m0_s").unwrap();
     m.ram.execute(insert).unwrap();
     m.spill.execute(insert).unwrap();
@@ -438,6 +485,12 @@ fn overflow_class_matches_at_commit_and_async_barrier() {
     let db = &m.dbs[0];
     check(
         db.wait_for_view_commit_ts("m0_a", db.latest_commit_ts(), None)
+            .unwrap_err(),
+    );
+    check(
+        db.open_cdc_slot("m0_a")
+            .unwrap()
+            .next_event_blocking(Some(std::time::Duration::from_secs(5)))
             .unwrap_err(),
     );
     check(
@@ -531,4 +584,122 @@ fn scoped_replica_matches_sql_after_every_signed_mutation() {
         assert_eq!(replica, rows(sql.execute(&query).unwrap()), "commit {ts}");
         reader.ack(ts).unwrap();
     }
+}
+
+/// Slots are disconnected while many small commits, some of which undo the one before, go by
+/// with checkpoints and reopens in between. Each commit's output has to be exactly the
+/// difference between the SQL results around it.
+#[test]
+fn disconnected_view_slots_replay_every_commit() {
+    let queries = [
+        "SELECT v, k FROM a WHERE v % 3 <> 0",
+        "SELECT a.k, b.w FROM a JOIN b ON a.k = b.k",
+        "SELECT a.v, b.w FROM a LEFT JOIN b ON a.k = b.k",
+        "SELECT k, COUNT(*) AS n, SUM(v) AS s, MAX(v) AS m FROM a GROUP BY k",
+        "SELECT DISTINCT k FROM a",
+        "SELECT k, v, ROW_NUMBER() OVER (PARTITION BY k ORDER BY v) AS r FROM a",
+        // Over the fourth view.
+        "SELECT n, COUNT(*) AS c FROM up GROUP BY n",
+    ];
+    let temp = Temp(std::env::temp_dir().join(format!("fdb_matrix_slots_{}", std::process::id())));
+    let _ = std::fs::remove_dir_all(&temp.0);
+    let mut config = Matrix::config(false);
+    config.sync_on_commit = false;
+    let mut db = Arc::new(Database::open(&temp.0, config.clone()).unwrap());
+    let mut sql = SqlSession::new(db.clone());
+    sql.execute_batch(
+        "CREATE TABLE a(k INT NOT NULL, v INT NOT NULL); CREATE TABLE b(k INT, w INT);
+         INSERT INTO a VALUES (1, 1), (2, 2), (2, 2); INSERT INTO b VALUES (1, 7), (NULL, 8)",
+    )
+    .unwrap();
+    let text = |i: usize, suffix: &str| queries[i].replace("up", &format!("m3_{suffix}"));
+    // Plain SQL over the base tables, with the cascade's upstream written out.
+    let plain: Vec<String> = queries
+        .iter()
+        .map(|q| q.replace("FROM up", &format!("FROM ({}) AS up", queries[3])))
+        .collect();
+    let mut names = Vec::new();
+    for i in 0..queries.len() {
+        for (suffix, mode) in [("s", ViewRefreshMode::Sync), ("a", ViewRefreshMode::Async)] {
+            let name = format!("m{i}_{suffix}");
+            db.create_materialized_view(&name, &text(i, suffix), mode)
+                .unwrap_or_else(|e| panic!("{name}: {e}"));
+            let (_, snapshot) = db.create_view_cdc_slot_with_snapshot(&name, &name).unwrap();
+            snapshot.scan(|_| Ok(())).unwrap().complete().unwrap();
+            names.push((i, name));
+        }
+    }
+    let state = |sql: &mut SqlSession| -> Vec<Bag> {
+        plain
+            .iter()
+            .map(|q| rows(sql.execute(q).unwrap_or_else(|e| panic!("{q}: {e}"))))
+            .collect()
+    };
+    let mut before = state(&mut sql);
+    let start = db.latest_commit_ts();
+    let mut want: Vec<Vec<(u64, Bag)>> = vec![Vec::new(); queries.len()];
+    let mut seed = 0x5eed_u64;
+    for step in 0..90 {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+        let (k, v) = ((seed >> 60) % 5, (seed >> 40) % 11);
+        let statement = match step % 9 {
+            0 | 3 => format!("INSERT INTO a VALUES ({k}, {}), ({k}, {v})", 1000 + step),
+            // Undo exactly the part above that the view of sums noticed.
+            1 | 4 => format!("DELETE FROM a WHERE v = {}", 999 + step),
+            2 => format!("UPDATE a SET k = {k} WHERE v = {v}"),
+            5 => format!("INSERT INTO b VALUES ({k}, {v}), (NULL, {v})"),
+            6 => format!("DELETE FROM b WHERE k = {k}"),
+            7 => "UPDATE a SET v = v".into(),
+            _ => format!("DELETE FROM a WHERE k = {k} AND v < 6"),
+        };
+        sql.execute(&statement).unwrap();
+        let ts = db.latest_commit_ts();
+        let after = state(&mut sql);
+        for (i, (old, new)) in before.iter().zip(&after).enumerate() {
+            let mut change = new.clone();
+            for (row, w) in old {
+                let count = change.entry(row.clone()).or_default();
+                *count -= w;
+            }
+            change.retain(|_, w| *w != 0);
+            if !change.is_empty() {
+                want[i].push((ts, change));
+            }
+        }
+        before = after;
+        match step % 30 {
+            10 => drop(db.checkpoint().unwrap()),
+            20 => {
+                drop(sql);
+                drop(Arc::into_inner(db).expect("the database is still shared"));
+                db = Arc::new(Database::open(&temp.0, config.clone()).unwrap());
+                assert_eq!(db.stats().view_recovery.base_scans, 0);
+                sql = SqlSession::new(db.clone());
+            }
+            _ => {}
+        }
+    }
+    let head = db.latest_commit_ts();
+    for (i, name) in &names {
+        let mut r = db.open_cdc_slot(name).unwrap();
+        assert!(r.position() <= start);
+        let mut got = Vec::new();
+        while r.position() < head {
+            let event = r
+                .next_event_blocking(Some(std::time::Duration::from_secs(30)))
+                .unwrap()
+                .expect("durable writer stalled");
+            if let fdb::CdcReadEvent::Batch(b) = event {
+                let CdcEntry::ViewZSetDelta { delta, .. } = &b.entries[0] else {
+                    panic!("unexpected durable event")
+                };
+                let mut bag = Bag::new();
+                apply(delta, &mut bag);
+                got.push((b.commit_ts, bag));
+            }
+        }
+        assert!(got == want[*i], "{name}: {}", queries[*i]);
+        assert!(got.len() > 2, "{name}");
+    }
+    drop(sql);
 }

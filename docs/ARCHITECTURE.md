@@ -24,7 +24,7 @@ flowchart TB
     subgraph PublicAPI["Layer 6 — Public API & Tooling"]
         DB["Database / Catalog / Schema Evolution / DROP TABLE (src/db/mod.rs)"]
         TXN["Transaction & OwnedTransaction (Point R/W, Streaming Scans, Auto-Abort, Delta Capture)"]
-        CLI["pax-inspect CLI & pax-bench Harness (src/bin/)"]
+        CLI["pax-inspect CLI & Benchmarks (src/bin/)"]
     end
 
     subgraph Execution["Layer 4–5 — Vectorized Arrow & DBSP Engines"]
@@ -292,7 +292,7 @@ flowchart LR
 
 - **OLTP fast paths & prepared statements**: Single-row `_row_id` predicates (`PointGet`, `PointUpdate`, `PointDelete`) and `ValuesInsert` (with `ON CONFLICT DO NOTHING / DO UPDATE`) run directly against `OwnedTransaction`. `SqlSession::prepare()` caches planned `PhysicalPlan`s with per-table `(TableId, schema_version)` and per-index `(IndexId, TableId)` invalidation stamps.
 - **Zero-WAL autocommit reads & MVCC sessions**: Explicit `BEGIN`/`COMMIT`/`ROLLBACK` blocks share one `OwnedTransaction` (with Halloween-safe bulk `UPDATE`/`DELETE`), while autocommit `SELECT`s release via `OwnedTransaction::finish_readonly()` without writing WAL frames.
-- **Live DBSP materialized views**: `CREATE MATERIALIZED VIEW ... [REFRESH SYNC | ASYNC]` compiles any incrementalizable SQL query through the optimizer (`PlanGraph -> DbspCircuit`) into a unified out-of-core `MaterializedView` backed by `ColumnarSpine`s, queryable lock-free as a normal SQL table (`SpineScanSource`) and streamable via `open_view_cdc_reader`. Use `open_view_cdc_reader_with_snapshot` for a snapshot and signed changes at one publication boundary. For asynchronous reads, wait for the desired commit with `wait_for_view_commit_ts`. Views survive restarts: [view checkpoints](DBSP_ZSETS.md#keep-views-across-restarts) hold their state, and the CDC log supplies the changes since.
+- **Live DBSP materialized views**: `CREATE MATERIALIZED VIEW ... [REFRESH SYNC | ASYNC]` compiles any incrementalizable SQL query through the optimizer (`PlanGraph -> DbspCircuit`) into a unified out-of-core `MaterializedView` backed by `ColumnarSpine`s, queryable lock-free as a normal SQL table (`SpineScanSource`) and streamable via `open_view_cdc_reader`. Use `open_view_cdc_reader_with_snapshot` for a snapshot and signed changes at one publication boundary. For asynchronous reads, wait for the desired commit with `wait_for_view_commit_ts`. Views survive restarts: [view checkpoints](DBSP_ZSETS.md#keep-views-across-restarts) hold their state, and the CDC log supplies the changes since. A [durable view subscription](CDC.md#durable-view-subscriptions) adds a log of the view's own output: the commit hands each delta to a bounded queue, a thread per view writes and syncs it, and a delta that did not fit the queue is computed again from the checkpoint.
 
 See [SQL.md](SQL.md) for the full SQL dialect, function/operator reference, and `fdb-sql` CLI; see [SQL_INTERNALS.md](SQL_INTERNALS.md) for the rewrite catalog, decorrelation patterns, DPccp join enumeration, cost model, and a worked multi-stage query trace.
 
