@@ -55,8 +55,7 @@ impl ColumnarSpine {
         let mut writer = self.backing.create_writer(
             Arc::clone(&self.schema),
             opts,
-            self.memory
-                .reserve_with_kind("spine_disk_run_meta", ReservationKind::Spine, None),
+            self.reserve("spine_disk_run_meta"),
         )?;
         if !self.enable_bloom {
             writer.set_compact_in_memory_fences();
@@ -269,16 +268,13 @@ impl ColumnarSpine {
                 split_overflow_pieces: true,
             },
             self.target_batch_size,
-            self.memory
-                .reserve_with_kind("spine_l0_compact_merge", ReservationKind::Spine, None),
+            self.reserve("spine_l0_compact_merge"),
         )?;
 
         let mut batches: Vec<RecordBatch> = Vec::new();
         let mut weights: Vec<i64> = Vec::new();
         let mut out_keys = EncodedKeys::new();
-        let mut acc_res =
-            self.memory
-                .reserve_with_kind("spine_l1_mem_run", ReservationKind::Spine, None);
+        let mut acc_res = self.reserve("spine_l1_mem_run");
         let mut has_split_pieces = false;
         let mut last_key: Option<Vec<u8>> = None;
 
@@ -487,8 +483,7 @@ impl ColumnarSpine {
                 split_overflow_pieces,
             },
             self.target_batch_size,
-            self.memory
-                .reserve_with_kind("spine_disk_compact_merge", ReservationKind::Spine, None),
+            self.reserve("spine_disk_compact_merge"),
         )?;
 
         let mut opts = RunWriteOptions::sorted(self.key_spec.sort_dirs(&self.schema), true);
@@ -499,8 +494,7 @@ impl ColumnarSpine {
         let mut writer = backing.create_writer(
             Arc::clone(&self.schema),
             opts,
-            self.memory
-                .reserve_with_kind("spine_disk_run_meta", ReservationKind::Spine, None),
+            self.reserve("spine_disk_run_meta"),
         )?;
         if !self.enable_bloom {
             writer.set_compact_in_memory_fences();
@@ -519,12 +513,8 @@ impl ColumnarSpine {
         // scratch may take every free byte, but the refill borrows from this workspace and
         // returns it when the block is consumed. A pass whose refill cannot be funded up front
         // must not start.
-        let mut refill_workspace = SpillWorkspace::new(
-            &self
-                .memory
-                .reserve_with_kind("spine_merge_refill", ReservationKind::Spine, None),
-            "spine_merge_refill",
-        );
+        let mut refill_workspace =
+            SpillWorkspace::new(&self.reserve("spine_merge_refill"), "spine_merge_refill");
         if !refill_workspace.ensure(max_read_block)? {
             return Err(Error::MemoryLimitExceeded {
                 requested: self.memory.used_bytes().saturating_add(max_read_block),
@@ -539,11 +529,7 @@ impl ColumnarSpine {
                 cursor.load_pending_run(cancelled)?;
                 let avail = self.memory.available_bytes();
                 let batch_cap = (avail / 4).min(max_block).max(1);
-                let mut write_headroom = self.memory.reserve_with_kind(
-                    "spine_write_headroom",
-                    ReservationKind::Spine,
-                    None,
-                );
+                let mut write_headroom = self.reserve("spine_write_headroom");
                 // Optional: a larger output batch and its encoding scratch. The writer and
                 // the cursor fall back to smaller units when it is refused.
                 let _ =

@@ -63,6 +63,34 @@ pub fn validate_dbsp_plan<C: CircuitCatalog + ?Sized>(
             return Err(Error::ViewNotIncremental(reason.clone()));
         }
         match graph.node(id) {
+            RelNode::RecursiveCte { step, .. } => {
+                let split = graph.split_recursive_step(id)?;
+                if split.self_leaf.is_none() {
+                    if !matches!(graph.node(*step), RelNode::Empty { .. }) {
+                        return Err(Error::ViewNotIncremental(
+                            "recursive CTE step without self-reference must be Empty".into(),
+                        ));
+                    }
+                } else {
+                    for &dep_id in &split.dependent_nodes {
+                        match graph.node(dep_id) {
+                            RelNode::RecursiveSelfRef { .. }
+                            | RelNode::Filter { .. }
+                            | RelNode::Project { .. } => {}
+                            RelNode::Join {
+                                kind: JoinKind::Inner | JoinKind::Cross,
+                                ..
+                            } => {}
+                            other => {
+                                return Err(Error::ViewNotIncremental(format!(
+                                    "unsupported operator on recursive feedback path: {other:?}"
+                                )));
+                            }
+                        }
+                    }
+                }
+            }
+            RelNode::RecursiveSelfRef { .. } => {}
             RelNode::Apply { .. } => {
                 return Err(Error::ViewNotIncremental(
                     "correlated subquery (Apply) could not be decorrelated".into(),
@@ -119,11 +147,13 @@ pub fn validate_dbsp_plan<C: CircuitCatalog + ?Sized>(
                 kind,
                 eq_keys,
                 residual,
+                range_pred,
                 ..
             } => {
                 if !matches!(
                     kind,
                     JoinKind::Inner
+                        | JoinKind::Asof
                         | JoinKind::Cross
                         | JoinKind::Left
                         | JoinKind::Semi
@@ -137,6 +167,10 @@ pub fn validate_dbsp_plan<C: CircuitCatalog + ?Sized>(
                 }
                 for r in residual {
                     mir_expr_reject_params(r)?;
+                }
+                if let Some(rp) = range_pred {
+                    mir_expr_reject_params(&rp.left_ts)?;
+                    mir_expr_reject_params(&rp.right_ts)?;
                 }
             }
             RelNode::Aggregate { aggs, .. } => {
@@ -162,20 +196,12 @@ pub fn validate_dbsp_plan<C: CircuitCatalog + ?Sized>(
                     for a in &wf.args {
                         mir_expr_reject_params(a)?;
                     }
-                    if wf.frame.units == WindowFrameUnits::Range
-                        && (matches!(
-                            wf.frame.start,
-                            WindowFrameBoundSpec::Preceding(_) | WindowFrameBoundSpec::Following(_)
-                        ) || matches!(
-                            wf.frame.end,
-                            WindowFrameBoundSpec::Preceding(_) | WindowFrameBoundSpec::Following(_)
-                        ))
-                    {
-                        return Err(Error::ViewNotIncremental(
-                            "RANGE frame numeric PRECEDING/FOLLOWING bounds are not supported"
-                                .into(),
-                        ));
-                    }
+                    wf.frame.validate_order(
+                        order_by.len(),
+                        order_by
+                            .first()
+                            .and_then(|o| o.expr.inferred_type(&graph.cols)),
+                    )?;
                 }
             }
             RelNode::TopK {

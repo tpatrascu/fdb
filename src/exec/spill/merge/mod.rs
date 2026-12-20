@@ -35,6 +35,10 @@ use crate::index::key::{
 use crate::sql::types::ColumnReader;
 use crate::types::{DataType, Value};
 
+/// Full-scan filter for certified expired blocks. Callers must also filter
+/// individual rows of mixed blocks using the identical key predicate.
+pub(crate) type BlockSkip = Arc<dyn Fn(&[u8], &[u8]) -> Result<bool> + Send + Sync>;
+
 const RAW_GATHER_ROW_OVERHEAD: usize = 64;
 
 /// Merging semantics of [`MergeCursor`].
@@ -159,6 +163,17 @@ impl MergeCursor {
         target_batch_size: usize,
         reservation: MemoryReservation,
     ) -> Result<Self> {
+        Self::new_filtered(schema, sources, mode, target_batch_size, None, reservation)
+    }
+
+    pub(crate) fn new_filtered(
+        schema: SchemaRef,
+        sources: Vec<MergeRunSource>,
+        mode: MergeMode,
+        target_batch_size: usize,
+        skip: Option<BlockSkip>,
+        reservation: MemoryReservation,
+    ) -> Result<Self> {
         Self::new_bounded(
             schema,
             sources,
@@ -166,6 +181,8 @@ impl MergeCursor {
             target_batch_size,
             None,
             None,
+            None,
+            skip,
             reservation,
         )
     }
@@ -223,10 +240,43 @@ impl MergeCursor {
             target_batch_size,
             Some(prefix),
             upper,
+            Some(prefix),
+            None,
             reservation,
         )
     }
 
+    /// Construct a merge cursor pre-positioned to the half-open interval `[lo, hi)` (inclusive
+    /// `lo`, optional exclusive `hi`) without decoding block 0 when `lo` skips earlier blocks.
+    ///
+    /// Pass `bloom_prefix = Some(pfx)` only when the entire `[lo, hi)` range lies within an exact,
+    /// descriptor-compatible prefix `pfx`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_for_range(
+        schema: SchemaRef,
+        sources: Vec<MergeRunSource>,
+        mode: MergeMode,
+        target_batch_size: usize,
+        lo: &[u8],
+        hi: Option<&[u8]>,
+        bloom_prefix: Option<&[u8]>,
+        reservation: MemoryReservation,
+    ) -> Result<Self> {
+        let upper = hi.map(|h| h.to_vec().into_boxed_slice());
+        Self::new_bounded(
+            schema,
+            sources,
+            mode,
+            target_batch_size,
+            Some(lo),
+            upper,
+            bloom_prefix,
+            None,
+            reservation,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn new_bounded(
         schema: SchemaRef,
         sources: Vec<MergeRunSource>,
@@ -234,6 +284,8 @@ impl MergeCursor {
         target_batch_size: usize,
         initial_seek: Option<&[u8]>,
         upper_bound: Option<Box<[u8]>>,
+        bloom_prefix: Option<&[u8]>,
+        skip: Option<BlockSkip>,
         mut reservation: MemoryReservation,
     ) -> Result<Self> {
         let target_batch_size = target_batch_size.max(1);
@@ -260,8 +312,14 @@ impl MergeCursor {
         let mut runs = Vec::with_capacity(run_count);
         let mut heap = RunMinHeap::with_capacity(run_count);
         for (run_idx, src) in sources.into_iter().enumerate() {
-            let cur =
-                RunCursor::from_source(src, initial_seek, upper_bound.as_deref(), &reservation)?;
+            let cur = RunCursor::from_source(
+                src,
+                initial_seek,
+                upper_bound.as_deref(),
+                bloom_prefix,
+                skip.clone(),
+                &reservation,
+            )?;
             let active = cur.has_active_row(upper_bound.as_deref());
             runs.push(cur);
             if active {
@@ -316,7 +374,7 @@ impl MergeCursor {
         self.zset_group = None;
         self.spine_pending = None;
         self.skipped_cancelled_keys = 0;
-        self.seek_runs(target_key, None, &mut || Ok(()))
+        self.seek_runs(target_key, None, false, &mut || Ok(()))
     }
 
     /// Reposition all input runs to keys starting with `prefix` (`[prefix, prefix_successor(prefix))`).
@@ -330,7 +388,40 @@ impl MergeCursor {
         self.zset_group = None;
         self.spine_pending = None;
         self.skipped_cancelled_keys = 0;
-        self.seek_runs(prefix, Some(prefix), &mut || Ok(()))
+        self.seek_runs(prefix, Some(prefix), true, &mut || Ok(()))
+    }
+
+    /// Reposition all input runs to the half-open key interval `[lo, hi)` (inclusive `lo`,
+    /// optional exclusive `hi`). Replaces the charged upper bound transactionally and clears
+    /// pending merge groups, split pieces, and heap state.
+    pub fn seek_range(&mut self, lo: &[u8], hi: Option<&[u8]>) -> Result<()> {
+        let never = AtomicBool::new(false);
+        self.seek_range_with_bloom(lo, hi, None, &never)
+    }
+
+    /// Reposition all input runs to `[lo, hi)` with an optional descriptor-compatible Bloom
+    /// prefix and cancellation polling across runs.
+    pub fn seek_range_with_bloom(
+        &mut self,
+        lo: &[u8],
+        hi: Option<&[u8]>,
+        bloom_prefix: Option<&[u8]>,
+        cancelled: &AtomicBool,
+    ) -> Result<()> {
+        let new_len = hi.map_or(0, <[u8]>::len);
+        // Reserve the new upper bound BEFORE allocating or mutating cursor state so an OOM
+        // failure leaves the prior upper bound and cursor reservation intact.
+        self.bound_reservation.resize(new_len)?;
+        self.upper_bound = hi.map(|h| h.to_vec().into_boxed_slice());
+        self.zset_group = None;
+        self.spine_pending = None;
+        self.skipped_cancelled_keys = 0;
+        self.seek_runs(lo, bloom_prefix, true, &mut || {
+            if cancelled.load(AtomicOrdering::Relaxed) {
+                return Err(Error::Cancelled);
+            }
+            Ok(())
+        })
     }
 
     fn clear_position(&mut self) {
@@ -347,6 +438,21 @@ impl MergeCursor {
         &mut self,
         target_key: &[u8],
         bloom_prefix: Option<&[u8]>,
+        allow_park: bool,
+        check_cancelled: &mut impl FnMut() -> Result<()>,
+    ) -> Result<()> {
+        let result = self.seek_runs_inner(target_key, bloom_prefix, allow_park, check_cancelled);
+        if result.is_err() {
+            self.clear_position();
+        }
+        result
+    }
+
+    fn seek_runs_inner(
+        &mut self,
+        target_key: &[u8],
+        bloom_prefix: Option<&[u8]>,
+        allow_park: bool,
         check_cancelled: &mut impl FnMut() -> Result<()>,
     ) -> Result<()> {
         self.heap.clear();
@@ -354,13 +460,12 @@ impl MergeCursor {
         let upper = self.upper_bound.as_deref();
         // Blocks kept for later lookups use at most about a quarter of the memory that is free
         // without them.
-        let park_bytes = match bloom_prefix {
-            Some(_) => {
-                let kept: usize = (self.runs.iter()).map(RunCursor::disk_block_bytes).sum();
-                let free = self.reservation.available_bytes().saturating_add(kept);
-                (free / 4).saturating_sub(kept)
-            }
-            None => 0,
+        let park_bytes = if allow_park {
+            let kept: usize = self.runs.iter().map(RunCursor::disk_block_bytes).sum();
+            let free = self.reservation.available_bytes().saturating_add(kept);
+            (free / 4).saturating_sub(kept)
+        } else {
+            0
         };
         self.park_bytes = park_bytes;
         // Release any loaded disk blocks that will NOT be reused by this seek BEFORE reading
@@ -374,10 +479,13 @@ impl MergeCursor {
                     loaded_block_idx,
                     ..
                 } => {
-                    let excluded = upper.is_some_and(|hi| target_key >= hi)
-                        || bloom_prefix.is_some_and(|pfx| !reader.may_contain_prefix(pfx));
-                    loaded_block_idx.is_some()
-                        && (excluded || *loaded_block_idx == reader.seek_block(target_key)?)
+                    if loaded_block_idx.is_none() {
+                        false
+                    } else if !reader.may_overlap_range(target_key, upper, bloom_prefix) {
+                        park_bytes > 0
+                    } else {
+                        *loaded_block_idx == reader.seek_block(target_key)?
+                    }
                 }
             };
             if !keep {
@@ -784,6 +892,8 @@ fn gather_interleaved(
 mod cursor;
 use cursor::*;
 mod consolidate;
+mod reverse;
+pub use reverse::*;
 mod passes;
 pub use passes::*;
 #[cfg(test)]

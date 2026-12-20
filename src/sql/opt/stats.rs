@@ -370,6 +370,7 @@ pub fn compute_meta(graph: &PlanGraph, provider: &dyn TableStatsProvider) -> Res
                 kind,
                 eq_keys,
                 residual,
+                range_pred,
                 ..
             } => {
                 let l_idx = left.0 as usize;
@@ -407,7 +408,17 @@ pub fn compute_meta(graph: &PlanGraph, provider: &dyn TableStatsProvider) -> Res
                     right_key_unique,
                 );
                 let est_rows = match kind {
-                    JoinKind::Inner => inner_est,
+                    JoinKind::Inner => {
+                        if range_pred.is_some() {
+                            if l_rows == 0.0 || r_rows == 0.0 {
+                                0.0
+                            } else {
+                                (inner_est * 0.25).max(1.0).min(l_rows * r_rows)
+                            }
+                        } else {
+                            inner_est
+                        }
+                    }
                     JoinKind::Cross => {
                         let sel = estimate_filter_selectivity(residual, l_rows * r_rows, &[]);
                         (l_rows * r_rows * sel).max(if l_rows == 0.0 || r_rows == 0.0 {
@@ -417,6 +428,7 @@ pub fn compute_meta(graph: &PlanGraph, provider: &dyn TableStatsProvider) -> Res
                         })
                     }
                     JoinKind::Left => inner_est.max(l_rows),
+                    JoinKind::Asof => l_rows,
                     JoinKind::Semi | JoinKind::Anti => {
                         if l_rows == 0.0 {
                             0.0
@@ -429,9 +441,11 @@ pub fn compute_meta(graph: &PlanGraph, provider: &dyn TableStatsProvider) -> Res
 
                 // Propagate unique keys across joins.
                 unique_keys[idx] = match kind {
-                    JoinKind::Semi | JoinKind::Anti | JoinKind::Single | JoinKind::Mark { .. } => {
-                        unique_keys[l_idx].clone()
-                    }
+                    JoinKind::Semi
+                    | JoinKind::Anti
+                    | JoinKind::Single
+                    | JoinKind::Mark { .. }
+                    | JoinKind::Asof => unique_keys[l_idx].clone(),
                     JoinKind::Inner | JoinKind::Left | JoinKind::Cross => {
                         let mut uks = Vec::new();
                         if right_key_unique {
@@ -461,7 +475,9 @@ pub fn compute_meta(graph: &PlanGraph, provider: &dyn TableStatsProvider) -> Res
                 let child_compat = merge_compat(&dbsp_compat[l_idx], dbsp_compat[r_idx].clone());
                 let join_compat = match kind {
                     JoinKind::Inner | JoinKind::Cross => DbspCompat::Bilinear,
-                    JoinKind::Left | JoinKind::Semi | JoinKind::Anti => DbspCompat::Stateful,
+                    JoinKind::Left | JoinKind::Semi | JoinKind::Anti | JoinKind::Asof => {
+                        DbspCompat::Stateful
+                    }
                     JoinKind::Single | JoinKind::Mark { .. } => {
                         DbspCompat::BatchOnly(format!("Join({kind:?})"))
                     }
@@ -557,6 +573,40 @@ pub fn compute_meta(graph: &PlanGraph, provider: &dyn TableStatsProvider) -> Res
                     DbspCompat::Linear
                 };
                 dbsp_compat[idx] = merge_compat(&dbsp_compat[in_idx], topk_compat);
+            }
+            RelNode::RecursiveSelfRef { .. } => {
+                stats[idx] = PlanStats {
+                    est_rows: 100.0,
+                    est_row_bytes: row_bytes,
+                };
+                dbsp_compat[idx] = DbspCompat::Linear;
+            }
+            RelNode::RecursiveCte {
+                base,
+                step,
+                distinct,
+                output_cols,
+                ..
+            } => {
+                let b_idx = base.0 as usize;
+                let s_idx = step.0 as usize;
+                let base_rows = stats[b_idx].est_rows;
+                let step_rows = stats[s_idx].est_rows;
+                let est_rows = if base_rows == 0.0 {
+                    0.0
+                } else {
+                    let est = (base_rows * 4.0).max(step_rows).max(1.0);
+                    if est.is_finite() { est } else { 1_000_000.0 }
+                };
+                if *distinct && !output_cols.is_empty() {
+                    unique_keys[idx] = vec![output_cols.clone()];
+                }
+                stats[idx] = PlanStats {
+                    est_rows,
+                    est_row_bytes: row_bytes,
+                };
+                let child_compat = merge_compat(&dbsp_compat[b_idx], dbsp_compat[s_idx].clone());
+                dbsp_compat[idx] = merge_compat(&child_compat, DbspCompat::Stateful);
             }
             RelNode::Apply { outer, .. } => {
                 let o_idx = outer.0 as usize;
@@ -1142,6 +1192,7 @@ mod tests {
                 null_safe: false,
             }],
             residual: vec![],
+            range_pred: None,
         });
 
         // Left Join on b_fk = p_pk (right_key_unique=false -> combined key [p_pk, b_pk]; Stateful)
@@ -1156,6 +1207,7 @@ mod tests {
                 null_safe: false,
             }],
             residual: vec![],
+            range_pred: None,
         });
 
         // Semi & Anti joins preserve left unique keys and are Stateful.
@@ -1170,6 +1222,7 @@ mod tests {
                 null_safe: false,
             }],
             residual: vec![],
+            range_pred: None,
         });
         let j_anti = g.add_node(RelNode::Join {
             left: proj_a,
@@ -1182,6 +1235,7 @@ mod tests {
                 null_safe: false,
             }],
             residual: vec![],
+            range_pred: None,
         });
 
         // Grouped Aggregate sets unique_keys = [group_by] and is Stateful.

@@ -1107,3 +1107,1086 @@ fn f021_sort_prefix_injectivity_enforced() {
     );
     assert!(spine.is_ok());
 }
+
+fn p7_2_temporal_schema() -> SchemaRef {
+    Arc::new(Schema::new(vec![
+        Field::new("pfx", ArrowDataType::BinaryView, true),
+        Field::new(
+            "ts",
+            ArrowDataType::Timestamp(arrow_schema::TimeUnit::Microsecond, None),
+            true,
+        ),
+        Field::new("id", ArrowDataType::Int64, false),
+    ]))
+}
+
+type TemporalRow<P> = (Option<P>, Option<i64>, i64, i64);
+
+fn p7_2_make_temporal_batch(schema: &SchemaRef, rows: &[TemporalRow<&[u8]>]) -> ExecBatch {
+    use arrow_array::TimestampMicrosecondArray;
+    let mut pb = BinaryViewBuilder::new();
+    let mut ts = Vec::with_capacity(rows.len());
+    let mut ids = Vec::with_capacity(rows.len());
+    let mut ws = Vec::with_capacity(rows.len());
+    for &(p, t, id, w) in rows {
+        match p {
+            Some(b) => pb.append_value(b),
+            None => pb.append_null(),
+        }
+        ts.push(t);
+        ids.push(id);
+        ws.push(w);
+    }
+    let rb = RecordBatch::try_new(
+        Arc::clone(schema),
+        vec![
+            Arc::new(pb.finish()),
+            Arc::new(TimestampMicrosecondArray::from(ts)),
+            Arc::new(Int64Array::from(ids)),
+        ],
+    )
+    .unwrap();
+    ExecBatch::with_weights(rb, Int64Array::from(ws)).unwrap()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TemporalOracleRow {
+    key: Vec<u8>,
+    pfx: Option<Vec<u8>>,
+    ts: Option<i64>,
+    id: i64,
+    weight: i64,
+}
+
+fn p7_2_extract_rows(eb: &ExecBatch, keys: &OwnedEncodedKeys) -> Vec<TemporalOracleRow> {
+    use arrow_array::{BinaryViewArray, TimestampMicrosecondArray};
+    let pfxs = eb
+        .batch
+        .column(0)
+        .as_any()
+        .downcast_ref::<BinaryViewArray>()
+        .unwrap();
+    let tss = eb
+        .batch
+        .column(1)
+        .as_any()
+        .downcast_ref::<TimestampMicrosecondArray>()
+        .unwrap();
+    let ids = eb
+        .batch
+        .column(2)
+        .as_any()
+        .downcast_ref::<Int64Array>()
+        .unwrap();
+    let ws = eb.weights_slice();
+    let mut out = Vec::with_capacity(eb.num_rows());
+    for r in 0..eb.num_rows() {
+        out.push(TemporalOracleRow {
+            key: keys.key_at(r).to_vec(),
+            pfx: pfxs.is_valid(r).then(|| pfxs.value(r).to_vec()),
+            ts: tss.is_valid(r).then(|| tss.value(r)),
+            id: ids.value(r),
+            weight: ws.map_or(1, |s| s[r]),
+        });
+    }
+    out
+}
+
+fn p7_2_extract_payload(eb: &ExecBatch) -> Vec<TemporalRow<Vec<u8>>> {
+    use arrow_array::{BinaryViewArray, TimestampMicrosecondArray};
+    let pfxs = eb
+        .batch
+        .column(0)
+        .as_any()
+        .downcast_ref::<BinaryViewArray>()
+        .unwrap();
+    let tss = eb
+        .batch
+        .column(1)
+        .as_any()
+        .downcast_ref::<TimestampMicrosecondArray>()
+        .unwrap();
+    let ids = eb
+        .batch
+        .column(2)
+        .as_any()
+        .downcast_ref::<Int64Array>()
+        .unwrap();
+    let ws = eb.weights_slice();
+    let mut out = Vec::with_capacity(eb.num_rows());
+    for r in 0..eb.num_rows() {
+        out.push((
+            pfxs.is_valid(r).then(|| pfxs.value(r).to_vec()),
+            tss.is_valid(r).then(|| tss.value(r)),
+            ids.value(r),
+            ws.map_or(1, |s| s[r]),
+        ));
+    }
+    out
+}
+
+fn p7_2_check_snapshot_against_oracle(
+    snap: &SpineSnapshot,
+    ts_dir: SortKeyDir,
+    prefixes: &[Vec<u8>],
+    bloom_compat: bool,
+) {
+    use crate::exec::keys::{
+        decode_ordered_timestamp_at, encode_temporal_bounds, encode_temporal_null_range,
+        encode_temporal_predecessor_bounds,
+    };
+
+    let cancelled = AtomicBool::new(false);
+    // Ground-truth full consolidated scan.
+    let mut oracle = Vec::new();
+    let mut full_iter = snap.scan_all(&cancelled).unwrap();
+    while let Some((eb, keys)) = full_iter.next_batch().unwrap() {
+        oracle.extend(p7_2_extract_rows(&eb, &keys));
+    }
+    // Verify oracle keys are strictly sorted.
+    for w in oracle.windows(2) {
+        assert!(w[0].key < w[1].key, "oracle scan must be strictly sorted");
+    }
+
+    let probes: &[i64] = &[
+        i64::MIN,
+        i64::MIN + 1,
+        -1_000,
+        0,
+        10,
+        20,
+        30,
+        40,
+        50,
+        i64::MAX - 1,
+        i64::MAX,
+    ];
+    let mut reusable_range = snap.reusable_range_cursor(3).unwrap();
+    let mut reusable_pred = snap.reusable_predecessor_cursor().unwrap();
+
+    for pfx in prefixes {
+        // 1. Check NULL timestamp range under this prefix.
+        let null_rng = encode_temporal_null_range(pfx, ts_dir, bloom_compat);
+        let want_null: Vec<TemporalOracleRow> = oracle
+            .iter()
+            .filter(|r| {
+                r.key.as_slice() >= null_rng.lo.as_slice()
+                    && null_rng.hi.as_deref().is_none_or(|h| r.key.as_slice() < h)
+            })
+            .cloned()
+            .collect();
+        let mut got_null = Vec::new();
+        let mut it = snap
+            .seek_range_iter_with_bloom(
+                &null_rng.lo,
+                null_rng.hi.as_deref(),
+                null_rng.bloom_prefix.as_deref(),
+                &cancelled,
+            )
+            .unwrap();
+        while let Some((eb, keys)) = it.next_batch().unwrap() {
+            got_null.extend(p7_2_extract_rows(&eb, &keys));
+        }
+        assert_eq!(got_null, want_null);
+
+        // 2. Check all endpoint combinations + disjoint/empty intervals.
+        let opt_bounds: Vec<Option<(Value, bool)>> = [None]
+            .into_iter()
+            .chain(
+                [i64::MIN, -1_000, 10, 20, 30, 50, i64::MAX]
+                    .into_iter()
+                    .flat_map(|t| {
+                        [
+                            Some((Value::Timestamp(t), true)),
+                            Some((Value::Timestamp(t), false)),
+                        ]
+                    }),
+            )
+            .collect();
+
+        for lo in &opt_bounds {
+            for hi in &opt_bounds {
+                let rng = encode_temporal_bounds(
+                    pfx,
+                    ts_dir,
+                    lo.as_ref().map(|(v, inc)| (v, *inc)),
+                    hi.as_ref().map(|(v, inc)| (v, *inc)),
+                    bloom_compat,
+                );
+                let (lo_bytes, hi_bytes, bloom_pfx) = match &rng {
+                    Some(r) => (r.lo.as_slice(), r.hi.as_deref(), r.bloom_prefix.as_deref()),
+                    None => {
+                        // Also explicitly exercise an empty/inverted range directly.
+                        let empty_lo = [pfx.as_slice(), &[0x02]].concat();
+                        let empty_hi = [pfx.as_slice(), &[0x01]].concat();
+                        let mut it = snap
+                            .seek_range_iter(&empty_lo, Some(&empty_hi), &cancelled)
+                            .unwrap();
+                        assert!(it.next_batch().unwrap().is_none());
+                        continue;
+                    }
+                };
+
+                let want: Vec<TemporalOracleRow> = oracle
+                    .iter()
+                    .filter(|r| {
+                        r.key.as_slice() >= lo_bytes
+                            && hi_bytes.is_none_or(|h| r.key.as_slice() < h)
+                    })
+                    .cloned()
+                    .collect();
+
+                // One-shot seek_range_iter_with_bloom (keyed).
+                let mut got_oneshot = Vec::new();
+                let mut it = snap
+                    .seek_range_iter_with_bloom(lo_bytes, hi_bytes, bloom_pfx, &cancelled)
+                    .unwrap();
+                while let Some((eb, keys)) = it.next_batch().unwrap() {
+                    got_oneshot.extend(p7_2_extract_rows(&eb, &keys));
+                }
+                assert_eq!(got_oneshot, want);
+
+                // Reusable cursor (keyed + payload-only).
+                reusable_range
+                    .seek_range(lo_bytes, hi_bytes, bloom_pfx, &cancelled)
+                    .unwrap();
+                let mut got_reuse_keyed = Vec::new();
+                while let Some((eb, keys)) = reusable_range.next_batch(&cancelled).unwrap() {
+                    got_reuse_keyed.extend(p7_2_extract_rows(&eb, &keys));
+                }
+                assert_eq!(got_reuse_keyed, want);
+
+                reusable_range
+                    .seek_range(lo_bytes, hi_bytes, bloom_pfx, &cancelled)
+                    .unwrap();
+                let mut got_reuse_payload = Vec::new();
+                while let Some(eb) = reusable_range.next_payload_batch(&cancelled).unwrap() {
+                    got_reuse_payload.extend(p7_2_extract_payload(&eb));
+                }
+                let want_payload: Vec<_> = want
+                    .iter()
+                    .map(|r| (r.pfx.clone(), r.ts, r.id, r.weight))
+                    .collect();
+                assert_eq!(got_reuse_payload, want_payload);
+            }
+        }
+
+        // 3. Check `seek_le`, `seek_le_keyed`, and reusable predecessor cursor against oracle.
+        for &target in probes {
+            for &inc in &[true, false] {
+                let Some(rng) = encode_temporal_predecessor_bounds(
+                    pfx,
+                    ts_dir,
+                    &Value::Timestamp(target),
+                    inc,
+                    bloom_compat,
+                ) else {
+                    continue;
+                };
+                let want_hit = oracle
+                    .iter()
+                    .rev()
+                    .find(|r| {
+                        r.weight > 0
+                            && r.key.as_slice() >= rng.lo.as_slice()
+                            && rng.hi.as_deref().is_none_or(|h| r.key.as_slice() < h)
+                    })
+                    .cloned();
+
+                let hit_one = snap
+                    .seek_le(
+                        &rng.lo,
+                        rng.hi.as_deref(),
+                        rng.bloom_prefix.as_deref(),
+                        &cancelled,
+                    )
+                    .unwrap();
+                let hit_keyed = snap
+                    .seek_le_keyed(
+                        &rng.lo,
+                        rng.hi.as_deref(),
+                        rng.bloom_prefix.as_deref(),
+                        &cancelled,
+                    )
+                    .unwrap();
+                let hit_reuse_payload = reusable_pred
+                    .seek_le(
+                        &rng.lo,
+                        rng.hi.as_deref(),
+                        rng.bloom_prefix.as_deref(),
+                        &cancelled,
+                    )
+                    .unwrap();
+                let hit_reuse = reusable_pred
+                    .seek_le_keyed(
+                        &rng.lo,
+                        rng.hi.as_deref(),
+                        rng.bloom_prefix.as_deref(),
+                        &cancelled,
+                    )
+                    .unwrap();
+
+                match want_hit {
+                    None => {
+                        assert!(hit_one.is_none());
+                        assert!(hit_keyed.is_none());
+                        assert!(hit_reuse_payload.is_none());
+                        assert!(hit_reuse.is_none());
+                    }
+                    Some(w) => {
+                        for h in [
+                            hit_one.as_ref().unwrap(),
+                            hit_keyed.as_ref().unwrap(),
+                            hit_reuse_payload.as_ref().unwrap(),
+                            hit_reuse.as_ref().unwrap(),
+                        ] {
+                            assert_eq!(h.weight, i128::from(w.weight));
+                            let extracted = p7_2_extract_payload(&h.batch);
+                            assert_eq!(extracted.len(), 1);
+                            assert_eq!(extracted[0], (w.pfx.clone(), w.ts, w.id, w.weight));
+                        }
+                        assert_eq!(hit_keyed.unwrap().key.unwrap().key_at(0), w.key.as_slice());
+                        assert_eq!(hit_reuse.unwrap().key.unwrap().key_at(0), w.key.as_slice());
+                    }
+                }
+            }
+        }
+
+        // 4. Check `next_live_timestamp` against oracle.
+        for after in [
+            None,
+            Some(i64::MIN),
+            Some(-1_000),
+            Some(10),
+            Some(20),
+            Some(30),
+            Some(i64::MAX),
+        ] {
+            let want_next = oracle
+                .iter()
+                .filter(|r| r.weight > 0 && r.key.starts_with(pfx))
+                .filter_map(|r| {
+                    decode_ordered_timestamp_at(&r.key, pfx.len(), ts_dir.asc)
+                        .ok()
+                        .flatten()
+                })
+                .find(|&ts| match after {
+                    None => true,
+                    Some(a) if ts_dir.asc => ts > a,
+                    Some(a) => ts < a,
+                });
+            let got_next = snap
+                .next_live_timestamp(pfx, ts_dir, after, bloom_compat, &cancelled)
+                .unwrap();
+            assert_eq!(
+                got_next, want_next,
+                "pfx={pfx:?} dir={ts_dir:?} after={after:?}"
+            );
+            let got_next_reuse = reusable_range
+                .next_live_timestamp(pfx, ts_dir, after, bloom_compat, &cancelled)
+                .unwrap();
+            assert_eq!(got_next_reuse, want_next);
+        }
+    }
+}
+
+struct P72TestDir(PathBuf);
+
+impl P72TestDir {
+    fn new(tag: &str) -> Self {
+        static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("fdb_p72_{tag}_{}_{id}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        Self(dir)
+    }
+
+    fn path(&self) -> &std::path::Path {
+        &self.0
+    }
+}
+
+impl Drop for P72TestDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+#[test]
+fn p7_2_range_and_predecessor_oracle_mixed_levels_bloom_compaction_and_reopen() {
+    use crate::index::key::encode_value_ordered;
+
+    let schema = p7_2_temporal_schema();
+    let binary_pfxs: &[Option<&[u8]>] = &[
+        Some(b""),
+        Some(b"\x00"),
+        Some(b"\x00\x00"),
+        Some(b"\x00\xff"),
+        Some(b"\xff"),
+        Some(b"\xff\xff"),
+        None,
+    ];
+
+    for &ts_asc in &[true, false] {
+        for &enable_bloom in &[false, true] {
+            let ts_dir = SortKeyDir {
+                asc: ts_asc,
+                nulls_first: !ts_asc,
+            };
+            let spill = Arc::new(SpillManager::ephemeral());
+            let mem = Arc::new(MemoryManager::new(16 * 1024 * 1024, 0.75));
+            let key_spec = SpineKeySpec::SortPrefix {
+                prefix_cols: vec![(0, SortKeyDir::asc()), (1, ts_dir)],
+                prefix_types: vec![DataType::VarBytes, DataType::Timestamp],
+                append_row_tiebreaker: true,
+            };
+
+            let mut spine = ColumnarSpine::new(
+                Arc::clone(&schema),
+                key_spec.clone(),
+                2 * 1024, // Tiny mem budget so inserts spill across L0/L1/L2 mixed RAM+disk runs
+                Arc::clone(&mem),
+                SpineBacking::ephemeral(Arc::clone(&spill)),
+                4, // Tiny block/batch size so duplicate timestamp groups span multiple disk blocks
+                None,
+            )
+            .unwrap();
+            spine.set_enable_bloom(enable_bloom);
+
+            // Batch 1: wide variety of binary keys, extreme timestamps, NULLs, duplicates spanning blocks.
+            let mut rows1 = Vec::new();
+            for &p in binary_pfxs {
+                for &t in &[
+                    Some(i64::MIN),
+                    Some(-1_000),
+                    Some(10),
+                    Some(20),
+                    Some(30),
+                    Some(i64::MAX),
+                    None,
+                ] {
+                    for id in 0..5i64 {
+                        rows1.push((p, t, id, 2i64));
+                    }
+                }
+            }
+            spine
+                .insert_delta(&p7_2_make_temporal_batch(&schema, &rows1))
+                .unwrap();
+
+            // Batch 2: cancel nearest predecessors (e.g., all rows at ts=30 and some at ts=20),
+            // create negative-weight survivors, and add split-weight pieces across levels.
+            let mut rows2 = Vec::new();
+            for &p in binary_pfxs {
+                // Fully cancel all id=0..5 at ts=30 so seek_le(30) must skip cancelled keys to ts=20!
+                for id in 0..5i64 {
+                    rows2.push((p, Some(30), id, -2));
+                }
+                // Partially cancel id=4 at ts=20 (net 0) and make id=3 negative (net -1),
+                // so the surviving greatest positive key at ts=20 is id=2!
+                rows2.push((p, Some(20), 4, -2));
+                rows2.push((p, Some(20), 3, -3));
+                // Add an extra positive row at ts=25 then cancel it in batch 3.
+                rows2.push((p, Some(25), 9, 1));
+            }
+            spine
+                .insert_delta(&p7_2_make_temporal_batch(&schema, &rows2))
+                .unwrap();
+
+            // Batch 3 (stays in RAM while earlier runs flushed/compacted to disk): cancel ts=25
+            // and add split-piece heavy weights (`i64::MAX` + `1` - `1`) at ts=10.
+            let mut rows3 = Vec::new();
+            for &p in binary_pfxs {
+                rows3.push((p, Some(25), 9, -1));
+                rows3.push((p, Some(10), 99, i64::MAX));
+            }
+            spine
+                .insert_delta(&p7_2_make_temporal_batch(&schema, &rows3))
+                .unwrap();
+            // Add second piece of split weight and net back into i64::MAX in separate L0 runs.
+            let mut rows4 = Vec::new();
+            let mut rows5 = Vec::new();
+            for &p in binary_pfxs {
+                rows4.push((p, Some(10), 99, 1));
+                rows5.push((p, Some(10), 99, -1));
+            }
+            spine
+                .insert_delta(&p7_2_make_temporal_batch(&schema, &rows4))
+                .unwrap();
+            spine
+                .insert_delta(&p7_2_make_temporal_batch(&schema, &rows5))
+                .unwrap();
+
+            let encoded_prefixes: Vec<Vec<u8>> = binary_pfxs
+                .iter()
+                .map(|p| {
+                    let mut buf = Vec::new();
+                    let val = match p {
+                        Some(b) => Value::VarBytes(b.to_vec()),
+                        None => Value::Null,
+                    };
+                    encode_value_ordered(&val, true, false, &mut buf);
+                    buf
+                })
+                .chain(std::iter::once({
+                    // Unmatched prefix to exercise Bloom miss & disjoint range.
+                    let mut buf = Vec::new();
+                    encode_value_ordered(
+                        &Value::VarBytes(b"absent".to_vec()),
+                        true,
+                        false,
+                        &mut buf,
+                    );
+                    buf
+                }))
+                .collect();
+
+            // (a) Mixed RAM + disk state before full compaction.
+            let snap_mixed = spine.snapshot();
+            p7_2_check_snapshot_against_oracle(
+                &snap_mixed,
+                ts_dir,
+                &encoded_prefixes,
+                enable_bloom,
+            );
+            drop(snap_mixed);
+
+            // (b) After flushing all runs to disk / compaction.
+            spine.flush_all_to_disk(false).unwrap();
+            let snap_flushed = spine.snapshot();
+            p7_2_check_snapshot_against_oracle(
+                &snap_flushed,
+                ts_dir,
+                &encoded_prefixes,
+                enable_bloom,
+            );
+            drop(snap_flushed);
+
+            // (c) Checkpoint export -> reopen via `RunFileReader::open_managed` -> `install_restored_run`.
+            let ckpt_dir = P72TestDir::new("ckpt");
+            let capture = spine.capture();
+            let exported = capture
+                .export(&spill, ckpt_dir.path(), 1)
+                .unwrap()
+                .expect("non-empty spine export");
+            let exported_path = exported.path().to_path_buf();
+            drop(exported);
+
+            let reopened_reader =
+                RunFileReader::open_managed(exported_path, &mem, spill.fd_pool()).unwrap();
+            assert!(reopened_reader.has_exact_fences());
+            let mut restored = ColumnarSpine::new(
+                Arc::clone(&schema),
+                key_spec,
+                64 * 1024,
+                Arc::clone(&mem),
+                SpineBacking::ephemeral(Arc::clone(&spill)),
+                4,
+                None,
+            )
+            .unwrap();
+            restored.set_enable_bloom(enable_bloom);
+            restored.install_restored_run(reopened_reader).unwrap();
+            let snap_restored = restored.snapshot();
+            p7_2_check_snapshot_against_oracle(
+                &snap_restored,
+                ts_dir,
+                &encoded_prefixes,
+                enable_bloom,
+            );
+            drop((snap_restored, restored, capture, spine));
+            assert_eq!(mem.used_bytes(), 0);
+        }
+    }
+
+    // Also test empty prefix (`prefix = &[]`) with `SortPrefix { prefix_cols: [(ts, ASC)] }`.
+    let spill = Arc::new(SpillManager::ephemeral());
+    let mem = Arc::new(MemoryManager::new(4 * 1024 * 1024, 0.75));
+    let mut spine = ColumnarSpine::new(
+        Arc::clone(&schema),
+        SpineKeySpec::SortPrefix {
+            prefix_cols: vec![(1, SortKeyDir::asc())],
+            prefix_types: vec![DataType::Timestamp],
+            append_row_tiebreaker: true,
+        },
+        1024,
+        Arc::clone(&mem),
+        SpineBacking::ephemeral(Arc::clone(&spill)),
+        4,
+        None,
+    )
+    .unwrap();
+    let rows: Vec<_> = (0..24i64)
+        .map(|i| (Some(b"x".as_slice()), Some(i * 5), i, 1i64))
+        .collect();
+    spine
+        .insert_delta(&p7_2_make_temporal_batch(&schema, &rows))
+        .unwrap();
+    spine
+        .insert_delta(&p7_2_make_temporal_batch(
+            &schema,
+            &[(Some(b"x".as_slice()), Some(20), 4, -1)],
+        ))
+        .unwrap();
+    p7_2_check_snapshot_against_oracle(&spine.snapshot(), SortKeyDir::asc(), &[Vec::new()], false);
+    drop(spine);
+    assert_eq!(mem.used_bytes(), 0);
+}
+
+#[test]
+fn p7_2_narrow_lookup_blocks_decoded_paged_fences_fd_eviction_and_raw_reverse() {
+    use crate::exec::keys::{encode_temporal_bounds, encode_temporal_predecessor_bounds};
+    use crate::index::key::encode_value_ordered;
+
+    // Force FD eviction with a 1-FD pool across two 64-block disk runs sealed with paged fences.
+    let fd_pool = Arc::new(RunFdPool::new(1));
+    let spill = Arc::new(SpillManager::ephemeral_with_fd_pool(Arc::clone(&fd_pool)));
+    let mem = Arc::new(MemoryManager::new(4 * 1024 * 1024, 0.75));
+    let schema = p7_2_temporal_schema();
+    let dir = P72TestDir::new("paged");
+
+    let key_spec = SpineKeySpec::SortPrefix {
+        prefix_cols: vec![(0, SortKeyDir::asc()), (1, SortKeyDir::asc())],
+        prefix_types: vec![DataType::VarBytes, DataType::Timestamp],
+        append_row_tiebreaker: true,
+    };
+    let dirs = key_spec.sort_dirs(&schema);
+
+    let write_paged_run = |name: &str, id_offset: i64, weight: i64| -> Arc<RunFileReader> {
+        let mut opts = RunWriteOptions::sorted(dirs.clone(), true);
+        opts.enable_bloom = false;
+        opts.bloom_extractor = key_spec.bloom_extractor();
+        let mut w = RunFileWriter::create_directory_spine_in_pool(
+            dir.path().join(name),
+            Arc::clone(&fd_pool),
+            Arc::clone(&schema),
+            opts,
+            mem.reserve("p7_2_paged_write", None),
+        )
+        .unwrap();
+        w.set_compact_in_memory_fences();
+        // 64 blocks × 4 rows each = 256 rows across timestamps 0..2560 (step 10).
+        for blk in 0..64i64 {
+            let rows: Vec<_> = (0..4i64)
+                .map(|j| {
+                    let ts = (blk * 4 + j) * 10;
+                    (
+                        Some(b"sym".as_slice()),
+                        Some(ts),
+                        id_offset + blk * 4 + j,
+                        weight,
+                    )
+                })
+                .collect();
+            let eb = p7_2_make_temporal_batch(&schema, &rows);
+            let keys = key_spec.encode_keys(&eb.batch).unwrap();
+            w.append_block(&eb, Some(&keys), None).unwrap();
+        }
+        w.finish_with_sync(None, false).unwrap()
+    };
+
+    let run_a = write_paged_run("run_a.spine", 0, 1);
+    let run_b = write_paged_run("run_b.spine", 1_000, 1);
+    assert!(
+        run_a.has_paged_index(),
+        "compact fences must seal into RunIndex::Paged"
+    );
+    assert!(run_a.has_exact_fences());
+    assert!(run_b.has_paged_index());
+    assert_eq!(run_a.block_count(), 64);
+    assert_eq!(run_b.block_count(), 64);
+
+    let mut sym_pfx = Vec::new();
+    encode_value_ordered(&Value::VarBytes(b"sym".to_vec()), true, false, &mut sym_pfx);
+    let cancelled = AtomicBool::new(false);
+
+    // 1. Narrow forward range seek in the middle (ts in [1500, 1530]) skips almost all 64 blocks.
+    let rng = encode_temporal_bounds(
+        &sym_pfx,
+        SortKeyDir::asc(),
+        Some((&Value::Timestamp(1500), true)),
+        Some((&Value::Timestamp(1530), true)),
+        false,
+    )
+    .unwrap();
+    let before_a = run_a.blocks_decoded();
+    let before_b = run_b.blocks_decoded();
+    let mut fwd = MergeCursor::new_for_range(
+        Arc::clone(&schema),
+        vec![
+            MergeRunSource::OnDisk(Arc::clone(&run_a)),
+            MergeRunSource::OnDisk(Arc::clone(&run_b)),
+        ],
+        MergeMode::SpineConsolidate {
+            split_overflow_pieces: false,
+        },
+        16,
+        &rng.lo,
+        rng.hi.as_deref(),
+        None,
+        mem.reserve("p7_2_narrow_fwd", None),
+    )
+    .unwrap();
+    let mut fwd_ids = Vec::new();
+    while let Some((eb, _)) = fwd.next_batch(&cancelled).unwrap() {
+        for (_, _, id, _) in p7_2_extract_payload(&eb) {
+            fwd_ids.push(id);
+        }
+    }
+    drop(fwd);
+    let dec_a = run_a.blocks_decoded() - before_a;
+    let dec_b = run_b.blocks_decoded() - before_b;
+    assert_eq!(fwd_ids, vec![150, 1150, 151, 1151, 152, 1152, 153, 1153]);
+    assert!(
+        dec_a <= 3,
+        "expected O(1) decoded blocks in run_a, got {dec_a}"
+    );
+    assert!(
+        dec_b <= 3,
+        "expected O(1) decoded blocks in run_b, got {dec_b}"
+    );
+
+    // 2. Narrow reverse predecessor seek (ts <= 2005) decodes at most 2 blocks per run!
+    let pred_rng = encode_temporal_predecessor_bounds(
+        &sym_pfx,
+        SortKeyDir::asc(),
+        &Value::Timestamp(2005),
+        true,
+        false,
+    )
+    .unwrap();
+    let before_a = run_a.blocks_decoded();
+    let before_b = run_b.blocks_decoded();
+    let mut rev = ReverseMergeCursor::new(
+        Arc::clone(&schema),
+        vec![
+            MergeRunSource::OnDisk(Arc::clone(&run_a)),
+            MergeRunSource::OnDisk(Arc::clone(&run_b)),
+        ],
+        MergeMode::SpineConsolidate {
+            split_overflow_pieces: false,
+        },
+        mem.reserve("p7_2_narrow_rev", None),
+    )
+    .unwrap();
+    let hit = rev
+        .seek_le(&pred_rng.lo, pred_rng.hi.as_deref(), None, &cancelled)
+        .unwrap()
+        .expect("predecessor at ts=2000");
+    assert_eq!(p7_2_extract_payload(&hit.batch)[0].1, Some(2000));
+    assert_eq!(p7_2_extract_payload(&hit.batch)[0].2, 1200);
+    drop((hit, rev));
+    let rev_dec_a = run_a.blocks_decoded() - before_a;
+    let rev_dec_b = run_b.blocks_decoded() - before_b;
+    assert!(
+        rev_dec_a <= 2,
+        "expected <=2 blocks decoded on seek_le in run_a, got {rev_dec_a}"
+    );
+    assert!(
+        rev_dec_b <= 2,
+        "expected <=2 blocks decoded on seek_le in run_b, got {rev_dec_b}"
+    );
+    // FD pool cap=1 forced real evictions across the two disk runs.
+    assert!(fd_pool.stats().evictions >= 1);
+
+    // 3. RawSort reverse merge preserves duplicate raw rows across mixed RAM + disk runs.
+    let dup_rows = [
+        (Some(b"sym".as_slice()), Some(100), 10, 1),
+        (Some(b"sym".as_slice()), Some(100), 10, 1),
+    ];
+    let mem_eb = p7_2_make_temporal_batch(&schema, &dup_rows);
+    let mem_keys = key_spec.encode_keys(&mem_eb.batch).unwrap();
+    let mut raw_rev = ReverseMergeCursor::new(
+        Arc::clone(&schema),
+        vec![
+            MergeRunSource::InMemory {
+                batch: mem_eb,
+                keys: mem_keys,
+            },
+            MergeRunSource::OnDisk(Arc::clone(&run_a)),
+        ],
+        MergeMode::RawSort,
+        mem.reserve("p7_2_raw_rev", None),
+    )
+    .unwrap();
+    let raw_rng = encode_temporal_bounds(
+        &sym_pfx,
+        SortKeyDir::asc(),
+        Some((&Value::Timestamp(90), true)),
+        Some((&Value::Timestamp(100), true)),
+        false,
+    )
+    .unwrap();
+    raw_rev
+        .seek_reverse_range(&raw_rng.lo, raw_rng.hi.as_deref(), None, &cancelled)
+        .unwrap();
+    let mut raw_out = Vec::new();
+    while let Some(hit) = raw_rev.next_reverse_raw(false, &cancelled).unwrap() {
+        let (_, ts, id, _) = p7_2_extract_payload(&hit.batch)[0];
+        raw_out.push((ts.unwrap(), id));
+    }
+    // ts=100, id=10 appears twice in RAM and once in run_a -> all 3 preserved, followed by ts=90, id=9.
+    assert_eq!(raw_out, vec![(100, 10), (100, 10), (100, 10), (90, 9)]);
+
+    // A cutoff within the last block skips 63 expired blocks in each run.
+    // The pinned snapshot must still see the complete pre-rewrite history.
+    let mut spine = ColumnarSpine::new(
+        schema.clone(),
+        key_spec,
+        1024 * 1024,
+        mem.clone(),
+        SpineBacking::ephemeral(spill.clone()),
+        32,
+        None,
+    )
+    .unwrap();
+    let prepared = spine
+        .prepare_from_staged_runs_inner(
+            vec![
+                SpineRun::OnDisk(run_a.clone()),
+                SpineRun::OnDisk(run_b.clone()),
+            ],
+            false,
+        )
+        .unwrap();
+    drop(spine.apply_prepared(prepared));
+    let before = spine.snapshot();
+    let decoded = || run_a.blocks_decoded() + run_b.blocks_decoded();
+    let start = decoded();
+    let prefix_len = sym_pfx.len();
+    let prepared = spine
+        .retain_since(2540, true, i64::MIN, false, move |_| Ok(prefix_len))
+        .unwrap();
+    assert_eq!(decoded() - start, 2);
+    drop(spine.apply_prepared(prepared));
+    let count = |snap: &SpineSnapshot| {
+        let mut scan = snap.scan_all(&cancelled).unwrap();
+        let mut n = 0;
+        while let Some((batch, _)) = scan.next_batch().unwrap() {
+            n += batch.num_rows();
+        }
+        n
+    };
+    assert_eq!(count(&spine.snapshot()), 4);
+    assert_eq!(count(&before), 512);
+    drop((before, spine));
+    drop((raw_rev, run_a, run_b, spill));
+    assert_eq!(mem.used_bytes(), 0);
+}
+
+#[test]
+fn p7_2_failed_reseeks_corrupt_fences_and_cancellation_release_cleanly() {
+    use crate::index::key::encode_value_ordered;
+
+    let schema = p7_2_temporal_schema();
+    let key_spec = SpineKeySpec::SortPrefix {
+        prefix_cols: vec![(0, SortKeyDir::asc()), (1, SortKeyDir::asc())],
+        prefix_types: vec![DataType::VarBytes, DataType::Timestamp],
+        append_row_tiebreaker: true,
+    };
+    let dirs = key_spec.sort_dirs(&schema);
+    let cancelled = AtomicBool::new(false);
+
+    // 1. Failed reseeks under OOM leave cursor clean and drop to 0 bytes.
+    {
+        let mem = Arc::new(MemoryManager::new(256 * 1024, 0.75));
+        let rows: Vec<_> = (0..16i64)
+            .map(|i| (Some(b"a".as_slice()), Some(i * 10), i, 1))
+            .collect();
+        let eb = p7_2_make_temporal_batch(&schema, &rows);
+        let keys = key_spec.encode_keys(&eb.batch).unwrap();
+        let mut fwd = MergeCursor::new(
+            Arc::clone(&schema),
+            vec![MergeRunSource::InMemory {
+                batch: eb.clone(),
+                keys: keys.clone(),
+            }],
+            MergeMode::SpineConsolidate {
+                split_overflow_pieces: false,
+            },
+            8,
+            mem.reserve("p7_2_oom_fwd", None),
+        )
+        .unwrap();
+        let mut rev = ReverseMergeCursor::new(
+            Arc::clone(&schema),
+            vec![MergeRunSource::InMemory { batch: eb, keys }],
+            MergeMode::SpineConsolidate {
+                split_overflow_pieces: false,
+            },
+            mem.reserve("p7_2_oom_rev", None),
+        )
+        .unwrap();
+
+        let mut competitor = mem.reserve("p7_2_comp", None);
+        competitor.try_grow(mem.available_bytes()).unwrap();
+        let huge_bound = vec![0xFFu8; 4096];
+        assert!(matches!(
+            fwd.seek_range(b"\x00", Some(&huge_bound)),
+            Err(Error::MemoryLimitExceeded { .. })
+        ));
+        assert!(matches!(
+            rev.seek_reverse_range(b"\x00", Some(&huge_bound), None, &cancelled),
+            Err(Error::MemoryLimitExceeded { .. })
+        ));
+        drop((competitor, fwd, rev));
+        assert_eq!(mem.used_bytes(), 0);
+    }
+
+    // 2. Corrupt fence in a sealed disk run triggers `SpillCorrupt` and releases cleanly.
+    {
+        let dir = P72TestDir::new("corrupt");
+        let fd_pool = Arc::new(RunFdPool::new(4));
+        let mem = Arc::new(MemoryManager::new(4 * 1024 * 1024, 0.75));
+        let path = dir.path().join("corrupt_fence.spine");
+
+        let mut opts = RunWriteOptions::sorted(dirs.clone(), true);
+        opts.enable_bloom = false;
+        opts.bloom_extractor = key_spec.bloom_extractor();
+        let mut w = RunFileWriter::create_directory_spine_in_pool(
+            path.clone(),
+            Arc::clone(&fd_pool),
+            Arc::clone(&schema),
+            opts,
+            mem.reserve("p7_2_corrupt_write", None),
+        )
+        .unwrap();
+        w.set_compact_in_memory_fences();
+        // Write enough blocks (> anchor cap) so anchors are strided and seeks must binary-search
+        // exact on-disk fences via `paged_fence_cmp`.
+        for blk in 0..300i64 {
+            let rows = [(Some(b"k".as_slice()), Some((blk + 1) * 100), blk, 1)];
+            let eb = p7_2_make_temporal_batch(&schema, &rows);
+            let keys = key_spec.encode_keys(&eb.batch).unwrap();
+            w.append_block(&eb, Some(&keys), None).unwrap();
+        }
+        let reader = w.finish_with_sync(None, false).unwrap();
+        assert!(reader.has_paged_index());
+
+        // Corrupt the on-disk index bytes of the paged run so `paged_fence_cmp` reads invalid
+        // key lengths during forward and reverse seeks.
+        let mut raw = std::fs::read(&path).unwrap();
+        let index_offset = u64::from_le_bytes(raw[24..32].try_into().unwrap()) as usize;
+        let index_end = raw.len() - crate::exec::spill::RUN_FOOTER_LEN - 4;
+        for b in &mut raw[index_offset + 4..index_end] {
+            *b = 0xFF;
+        }
+        std::fs::write(&path, &raw).unwrap();
+
+        let mut fwd = MergeCursor::new_for_range(
+            Arc::clone(&schema),
+            vec![MergeRunSource::OnDisk(Arc::clone(&reader))],
+            MergeMode::SpineConsolidate {
+                split_overflow_pieces: false,
+            },
+            8,
+            &[],
+            Some(&[]),
+            None,
+            mem.reserve("p7_2_corrupt_fwd", None),
+        )
+        .unwrap();
+        let mut pfx = Vec::new();
+        encode_value_ordered(&Value::VarBytes(b"k".to_vec()), true, false, &mut pfx);
+        let mut mid = pfx.clone();
+        encode_value_ordered(&Value::Timestamp(15_050), true, false, &mut mid);
+        assert!(matches!(
+            fwd.seek_range(&mid, None),
+            Err(Error::SpillCorrupt { .. })
+        ));
+
+        let mut rev = ReverseMergeCursor::new(
+            Arc::clone(&schema),
+            vec![MergeRunSource::OnDisk(Arc::clone(&reader))],
+            MergeMode::SpineConsolidate {
+                split_overflow_pieces: false,
+            },
+            mem.reserve("p7_2_corrupt_rev", None),
+        )
+        .unwrap();
+        assert!(matches!(
+            rev.seek_le(&pfx, Some(&mid), None, &cancelled),
+            Err(Error::SpillCorrupt { .. })
+        ));
+
+        drop((fwd, rev, reader));
+        assert_eq!(mem.used_bytes(), 0);
+    }
+
+    // 3. Cancellation during a long run of cancelled keys exits cleanly and releases memory.
+    {
+        let spill = Arc::new(SpillManager::ephemeral());
+        let mem = Arc::new(MemoryManager::new(8 * 1024 * 1024, 0.75));
+        let mut spine = ColumnarSpine::new(
+            Arc::clone(&schema),
+            key_spec,
+            1024 * 1024,
+            Arc::clone(&mem),
+            SpineBacking::ephemeral(Arc::clone(&spill)),
+            16,
+            None,
+        )
+        .unwrap();
+        let pos_rows: Vec<_> = (0..512i64)
+            .map(|i| (Some(b"c".as_slice()), Some(i), i, 1))
+            .collect();
+        let neg_rows: Vec<_> = (0..512i64)
+            .map(|i| (Some(b"c".as_slice()), Some(i), i, -1))
+            .collect();
+        spine
+            .insert_delta(&p7_2_make_temporal_batch(&schema, &pos_rows))
+            .unwrap();
+        spine
+            .insert_delta(&p7_2_make_temporal_batch(&schema, &neg_rows))
+            .unwrap();
+
+        let snap = spine.snapshot();
+        // Pre-cancelled seek checks.
+        let cancel_flag = AtomicBool::new(true);
+        assert!(matches!(
+            snap.seek_le(&[], None, None, &cancel_flag),
+            Err(Error::Cancelled)
+        ));
+        assert!(matches!(
+            snap.seek_range_iter(&[], None, &cancel_flag),
+            Err(Error::Cancelled)
+        ));
+        // Mid-scan cancellation inside ReverseMergeCursor & MergeCursor after positioning
+        // over a long run of cancelled keys.
+        let live_flag = AtomicBool::new(false);
+        let mut rev = ReverseMergeCursor::new(
+            Arc::clone(&schema),
+            snap.runs().iter().map(SpineRun::to_merge_source).collect(),
+            MergeMode::SpineConsolidate {
+                split_overflow_pieces: false,
+            },
+            mem.reserve("p7_2_cancel_rev", None),
+        )
+        .unwrap();
+        rev.seek_reverse_range(&[], None, None, &live_flag).unwrap();
+        live_flag.store(true, Ordering::Relaxed);
+        assert!(matches!(
+            rev.next_reverse_consolidated(true, false, &live_flag),
+            Err(Error::Cancelled)
+        ));
+        live_flag.store(false, Ordering::Relaxed);
+        let mut fwd = MergeCursor::new_for_range(
+            Arc::clone(&schema),
+            snap.runs().iter().map(SpineRun::to_merge_source).collect(),
+            MergeMode::SpineConsolidate {
+                split_overflow_pieces: false,
+            },
+            16,
+            &[],
+            None,
+            None,
+            mem.reserve("p7_2_cancel_fwd", None),
+        )
+        .unwrap();
+        live_flag.store(true, Ordering::Relaxed);
+        assert!(matches!(fwd.next_batch(&live_flag), Err(Error::Cancelled)));
+
+        drop((fwd, rev, snap, spine));
+        assert_eq!(mem.used_bytes(), 0);
+    }
+}

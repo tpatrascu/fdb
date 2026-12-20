@@ -232,3 +232,7 @@ $ fdb-sql /path/to/db -c "SELEC 1;"
 Error: SQL parse error: sql parser error: Expected: an SQL statement, found: SELEC at Line: 1, Column: 1
 # exit status: 1
 ```
+
+## Recursive and event-time errors
+
+`Error::RecursionLimitExceeded` reports the CTE, attempted round count and limit. Check termination, especially for UNION ALL cycles. A synchronous maintenance failure aborts before commit. `Error::LateEvent` reports the source table and column, offending microsecond timestamp and floor. An older deletion or either side of an update can cause it. Retrying unchanged data cannot succeed while the constraint remains active. Invalid frame offsets and unsupported floor proofs are planning errors. Checked timestamp overflow is an execution error.

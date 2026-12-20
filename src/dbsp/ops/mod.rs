@@ -3,7 +3,9 @@
 
 pub mod agg;
 pub mod distinct;
+pub mod fixed_point;
 pub mod join;
+pub(crate) mod temporal;
 pub mod topk;
 pub mod window;
 
@@ -51,6 +53,10 @@ pub(crate) enum SlotRole {
     DistinctArg = 7,
     Window = 8,
     TopK = 9,
+    FixedPointCandidates = 10,
+    FixedPointDiscovered = 11,
+    FixedPointSide = 12,
+    FixedPointJoinInput = 13,
 }
 
 impl SlotRole {
@@ -66,6 +72,10 @@ impl SlotRole {
             7 => Self::DistinctArg,
             8 => Self::Window,
             9 => Self::TopK,
+            10 => Self::FixedPointCandidates,
+            11 => Self::FixedPointDiscovered,
+            12 => Self::FixedPointSide,
+            13 => Self::FixedPointJoinInput,
             _ => return None,
         })
     }
@@ -305,6 +315,27 @@ impl SpineFactory {
             self.mem_budget_bytes,
             Arc::clone(&self.memory),
             backing,
+            self.target_batch_size,
+            self.global_compactions.clone(),
+        )?;
+        spine.set_exec_stats(self.exec_stats.clone());
+        spine.set_cancellation(Arc::clone(&self.cancel));
+        Ok(spine)
+    }
+
+    /// Create a temporary ephemeral [`ColumnarSpine`] (always spill-backed, never under
+    /// `dir_root`) for step-local state such as nested fixed-point exclusion sets.
+    pub fn create_temp_spine(
+        &self,
+        schema: SchemaRef,
+        key_spec: SpineKeySpec,
+    ) -> Result<ColumnarSpine> {
+        let mut spine = ColumnarSpine::new(
+            schema,
+            key_spec,
+            self.mem_budget_bytes,
+            Arc::clone(&self.memory),
+            SpineBacking::ephemeral(Arc::clone(&self.spill)),
             self.target_batch_size,
             self.global_compactions.clone(),
         )?;

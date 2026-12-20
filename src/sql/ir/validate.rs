@@ -3,8 +3,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::error::{Error, Result};
-use crate::sql::binder::JoinKind;
-use crate::sql::ir::{ApplyKind, ColId, NodeId, PlanGraph, RelNode};
+use crate::sql::binder::{CteId, JoinKind};
+use crate::sql::ir::{ApplyKind, ColId, NodeId, PlanGraph, RangeJoinMode, RelNode};
 
 /// Validate all `PlanGraph` invariants:
 /// 1. Strictly acyclic (topologically sortable) and all node/column IDs in bounds.
@@ -32,6 +32,8 @@ pub fn validate(graph: &PlanGraph, allow_apply: bool) -> Result<()> {
 
     // 3. SSA single-definition uniqueness across all reachable nodes.
     let mut definers: BTreeMap<ColId, NodeId> = BTreeMap::new();
+    let mut recursive_owners: BTreeMap<CteId, (NodeId, Vec<ColId>)> = BTreeMap::new();
+    let mut self_refs: Vec<(NodeId, CteId, Vec<ColId>)> = Vec::new();
     for &id in &topo {
         let node = graph.node(id);
         let child_union: BTreeSet<ColId> = node
@@ -114,6 +116,43 @@ pub fn validate(graph: &PlanGraph, allow_apply: bool) -> Result<()> {
                     "PlanGraph validation failed: Mark Join node {id} missing mark_col"
                 )));
             }
+            RelNode::RecursiveCte {
+                cte_id,
+                base,
+                step,
+                output_cols,
+                ..
+            } => {
+                if let Some((prev, _)) = recursive_owners.insert(*cte_id, (id, output_cols.clone()))
+                {
+                    return Err(Error::SqlPlan(format!(
+                        "PlanGraph validation failed: duplicate RecursiveCte owner {:?} ({prev} and {id})",
+                        cte_id
+                    )));
+                }
+                for (label, child) in [("base", *base), ("step", *step)] {
+                    let cschema = &schemas[child.0 as usize];
+                    if cschema.len() != output_cols.len() {
+                        return Err(Error::SqlPlan(format!(
+                            "PlanGraph validation failed: RecursiveCte node {id} {label} {child} arity {} != output arity {}",
+                            cschema.len(),
+                            output_cols.len()
+                        )));
+                    }
+                    for (pos, (&cc, &oc)) in cschema.iter().zip(output_cols.iter()).enumerate() {
+                        let cty = graph.col_info(cc).data_type;
+                        let oty = graph.col_info(oc).data_type;
+                        if cty != oty {
+                            return Err(Error::SqlPlan(format!(
+                                "PlanGraph validation failed: RecursiveCte node {id} {label} {child} col {pos} type {cty:?} != output type {oty:?}"
+                            )));
+                        }
+                    }
+                }
+            }
+            RelNode::RecursiveSelfRef { cte_id, cols } => {
+                self_refs.push((id, *cte_id, cols.clone()));
+            }
             RelNode::Apply { .. } if !allow_apply => {
                 return Err(Error::SqlPlan(format!(
                     "PlanGraph validation failed: Apply node {id} remained after decorrelation"
@@ -123,12 +162,84 @@ pub fn validate(graph: &PlanGraph, allow_apply: bool) -> Result<()> {
         }
     }
 
-    // 2. Scope check top-down (so enclosing Apply::correlated_cols propagate into inner subtrees).
+    // 4b. Validate RecursiveSelfRef types, linearity, and strict single-owner containment.
+    for (leaf_id, cte_id, cols) in &self_refs {
+        let Some((owner_id, owner_out)) = recursive_owners.get(cte_id) else {
+            return Err(Error::SqlPlan(format!(
+                "PlanGraph validation failed: RecursiveSelfRef node {leaf_id} references unknown owner {:?}",
+                cte_id
+            )));
+        };
+        if cols.len() != owner_out.len() {
+            return Err(Error::SqlPlan(format!(
+                "PlanGraph validation failed: RecursiveSelfRef node {leaf_id} arity {} != owner {owner_id} arity {}",
+                cols.len(),
+                owner_out.len()
+            )));
+        }
+        for (pos, (&sc, &oc)) in cols.iter().zip(owner_out.iter()).enumerate() {
+            let sty = graph.col_info(sc).data_type;
+            let oty = graph.col_info(oc).data_type;
+            if sty != oty {
+                return Err(Error::SqlPlan(format!(
+                    "PlanGraph validation failed: RecursiveSelfRef node {leaf_id} col {pos} type {sty:?} != owner {owner_id} type {oty:?}"
+                )));
+            }
+        }
+    }
+
+    // Bottom-up path count and feedback-path legality check for every RecursiveCte.
+    for (&cte_id, &(owner_id, _)) in &recursive_owners {
+        let RelNode::RecursiveCte { base, step, .. } = graph.node(owner_id) else {
+            unreachable!()
+        };
+        let mut self_paths: Vec<u8> = vec![0; graph.nodes.len()];
+        for &nid in &topo {
+            let idx = nid.0 as usize;
+            let paths = match graph.node(nid) {
+                RelNode::RecursiveSelfRef { cte_id: c, .. } if *c == cte_id => 1,
+                RelNode::RecursiveCte { cte_id: c, .. } if *c == cte_id => 0,
+                other => other
+                    .children()
+                    .into_iter()
+                    .fold(0u8, |acc, ch| acc.saturating_add(self_paths[ch.0 as usize])),
+            };
+            self_paths[idx] = paths.min(2);
+            if paths > 0 && nid != owner_id {
+                let legal = match graph.node(nid) {
+                    RelNode::RecursiveSelfRef { cte_id: c, .. } => *c == cte_id,
+                    RelNode::Filter { .. } | RelNode::Project { .. } => true,
+                    RelNode::Join { kind, .. } => matches!(kind, JoinKind::Inner | JoinKind::Cross),
+                    _ => false,
+                };
+                if !legal {
+                    return Err(Error::SqlPlan(format!(
+                        "PlanGraph validation failed: illegal operator {nid} on recursive feedback path of {:?}",
+                        cte_id
+                    )));
+                }
+            }
+        }
+        if self_paths[base.0 as usize] > 0 {
+            return Err(Error::SqlPlan(format!(
+                "PlanGraph validation failed: RecursiveSelfRef({:?}) reachable through base of {owner_id}",
+                cte_id
+            )));
+        }
+        if self_paths[step.0 as usize] > 1 {
+            return Err(Error::SqlPlan(format!(
+                "PlanGraph validation failed: RecursiveCte {owner_id} step has non-linear or shared self-dependent subtree"
+            )));
+        }
+    }
+
+    // 2. Scope check top-down (propagating both enclosing Apply::correlated_cols and active RecursiveCte owner).
     let mut checked = BTreeSet::new();
-    let mut work = vec![(graph.root, BTreeSet::new())];
-    while let Some((id, scope)) = work.pop() {
-        if checked.insert((id, scope.clone())) {
-            validate_scope(graph, id, &schemas, &scope, &mut work)?;
+    let mut work: Vec<(NodeId, BTreeSet<ColId>, Option<CteId>)> =
+        vec![(graph.root, BTreeSet::new(), None)];
+    while let Some((id, scope, active_owner)) = work.pop() {
+        if checked.insert((id, scope.clone(), active_owner)) {
+            validate_scope(graph, id, &schemas, &scope, active_owner, &mut work)?;
         }
     }
 
@@ -166,7 +277,8 @@ fn validate_scope(
     node_id: NodeId,
     schemas: &[Vec<ColId>],
     enclosing_corr: &BTreeSet<ColId>,
-    work: &mut Vec<(NodeId, BTreeSet<ColId>)>,
+    active_owner: Option<CteId>,
+    work: &mut Vec<(NodeId, BTreeSet<ColId>, Option<CteId>)>,
 ) -> Result<()> {
     match graph.node(node_id) {
         RelNode::Scan {
@@ -191,6 +303,21 @@ fn validate_scope(
             check_expr_cols(node_id, &refs, &avail, enclosing_corr)?;
         }
         RelNode::ViewScan { .. } | RelNode::Empty { .. } => {}
+        RelNode::RecursiveSelfRef { cte_id, .. } => {
+            if active_owner != Some(*cte_id) {
+                return Err(Error::SqlPlan(format!(
+                    "PlanGraph validation failed: escaped RecursiveSelfRef({:?}) reached outside matching RecursiveCte step (active_owner={active_owner:?})",
+                    cte_id
+                )));
+            }
+        }
+        RelNode::RecursiveCte {
+            cte_id, base, step, ..
+        } => {
+            // Recursive CTEs are non-correlated boundaries: clear enclosing_corr for both branches.
+            work.push((*base, BTreeSet::new(), None));
+            work.push((*step, BTreeSet::new(), Some(*cte_id)));
+        }
         RelNode::Values { rows, .. } => {
             let avail = BTreeSet::new();
             let mut refs = BTreeSet::new();
@@ -202,7 +329,7 @@ fn validate_scope(
             check_expr_cols(node_id, &refs, &avail, enclosing_corr)?;
         }
         RelNode::Filter { input, predicates } => {
-            work.push((*input, enclosing_corr.clone()));
+            work.push((*input, enclosing_corr.clone(), active_owner));
             let avail: BTreeSet<ColId> = schemas[input.0 as usize].iter().copied().collect();
             let mut refs = BTreeSet::new();
             for p in predicates {
@@ -211,7 +338,7 @@ fn validate_scope(
             check_expr_cols(node_id, &refs, &avail, enclosing_corr)?;
         }
         RelNode::Project { input, exprs } => {
-            work.push((*input, enclosing_corr.clone()));
+            work.push((*input, enclosing_corr.clone(), active_owner));
             let avail: BTreeSet<ColId> = schemas[input.0 as usize].iter().copied().collect();
             let mut refs = BTreeSet::new();
             for (_, e) in exprs {
@@ -221,21 +348,23 @@ fn validate_scope(
         }
         RelNode::UnionAll { inputs, .. } => {
             for &ch in inputs {
-                work.push((ch, enclosing_corr.clone()));
+                work.push((ch, enclosing_corr.clone(), active_owner));
             }
         }
         RelNode::Negate { input } | RelNode::Distinct { input } => {
-            work.push((*input, enclosing_corr.clone()));
+            work.push((*input, enclosing_corr.clone(), active_owner));
         }
         RelNode::Join {
             left,
             right,
+            kind,
             eq_keys,
             residual,
+            range_pred,
             ..
         } => {
-            work.push((*left, enclosing_corr.clone()));
-            work.push((*right, enclosing_corr.clone()));
+            work.push((*left, enclosing_corr.clone(), active_owner));
+            work.push((*right, enclosing_corr.clone(), active_owner));
             let l_avail: BTreeSet<ColId> = schemas[left.0 as usize].iter().copied().collect();
             let r_avail: BTreeSet<ColId> = schemas[right.0 as usize].iter().copied().collect();
             let mut both = l_avail.clone();
@@ -253,13 +382,59 @@ fn validate_scope(
                 r.collect_cols(&mut res_refs);
             }
             check_expr_cols(node_id, &res_refs, &both, enclosing_corr)?;
+            match (kind, range_pred) {
+                (JoinKind::Asof, Some(rp)) => {
+                    if !matches!(rp.mode, RangeJoinMode::AsofPredecessor) {
+                        return Err(Error::InvalidSchema(format!(
+                            "IR validation failed: ASOF Join {node_id} must use AsofPredecessor mode"
+                        )));
+                    }
+                    if !residual.is_empty() {
+                        return Err(Error::InvalidSchema(format!(
+                            "IR validation failed: ASOF Join {node_id} cannot carry residual predicates"
+                        )));
+                    }
+                    let mut lt_refs = BTreeSet::new();
+                    rp.left_ts.collect_cols(&mut lt_refs);
+                    check_expr_cols(node_id, &lt_refs, &l_avail, enclosing_corr)?;
+                    let mut rt_refs = BTreeSet::new();
+                    rp.right_ts.collect_cols(&mut rt_refs);
+                    check_expr_cols(node_id, &rt_refs, &r_avail, enclosing_corr)?;
+                    for &tc in &rp.asof_tie_cols {
+                        if !r_avail.contains(&tc) {
+                            return Err(Error::InvalidSchema(format!(
+                                "IR validation failed: ASOF Join {node_id} tie column {tc} missing from right input"
+                            )));
+                        }
+                    }
+                }
+                (JoinKind::Asof, None) => {
+                    return Err(Error::InvalidSchema(format!(
+                        "IR validation failed: ASOF Join {node_id} missing RangeJoinPred"
+                    )));
+                }
+                (_, Some(rp)) => {
+                    if *kind != JoinKind::Inner || !matches!(rp.mode, RangeJoinMode::Band { .. }) {
+                        return Err(Error::InvalidSchema(format!(
+                            "IR validation failed: Join {node_id} has incompatible kind {kind:?} for range_pred"
+                        )));
+                    }
+                    let mut lt_refs = BTreeSet::new();
+                    rp.left_ts.collect_cols(&mut lt_refs);
+                    check_expr_cols(node_id, &lt_refs, &l_avail, enclosing_corr)?;
+                    let mut rt_refs = BTreeSet::new();
+                    rp.right_ts.collect_cols(&mut rt_refs);
+                    check_expr_cols(node_id, &rt_refs, &r_avail, enclosing_corr)?;
+                }
+                (_, None) => {}
+            }
         }
         RelNode::Aggregate {
             input,
             group_by,
             aggs,
         } => {
-            work.push((*input, enclosing_corr.clone()));
+            work.push((*input, enclosing_corr.clone(), active_owner));
             let avail: BTreeSet<ColId> = schemas[input.0 as usize].iter().copied().collect();
             let mut refs = BTreeSet::new();
             for &g in group_by {
@@ -276,7 +451,7 @@ fn validate_scope(
             order_by,
             funcs,
         } => {
-            work.push((*input, enclosing_corr.clone()));
+            work.push((*input, enclosing_corr.clone(), active_owner));
             let avail: BTreeSet<ColId> = schemas[input.0 as usize].iter().copied().collect();
             let mut refs = BTreeSet::new();
             for p in partition_by {
@@ -286,6 +461,12 @@ fn validate_scope(
                 o.collect_cols(&mut refs);
             }
             for (_, f) in funcs {
+                f.frame.validate_order(
+                    order_by.len(),
+                    order_by
+                        .first()
+                        .and_then(|o| o.expr.inferred_type(&graph.cols)),
+                )?;
                 f.collect_cols(&mut refs);
             }
             check_expr_cols(node_id, &refs, &avail, enclosing_corr)?;
@@ -296,7 +477,7 @@ fn validate_scope(
             limit,
             offset,
         } => {
-            work.push((*input, enclosing_corr.clone()));
+            work.push((*input, enclosing_corr.clone(), active_owner));
             let avail: BTreeSet<ColId> = schemas[input.0 as usize].iter().copied().collect();
             let mut refs = BTreeSet::new();
             for o in order_by {
@@ -316,7 +497,7 @@ fn validate_scope(
             kind,
             correlated_cols,
         } => {
-            work.push((*outer, enclosing_corr.clone()));
+            work.push((*outer, enclosing_corr.clone(), active_owner));
             let outer_avail: BTreeSet<ColId> = schemas[outer.0 as usize].iter().copied().collect();
             for &c in correlated_cols {
                 if !outer_avail.contains(&c) && !enclosing_corr.contains(&c) {
@@ -327,7 +508,7 @@ fn validate_scope(
             }
             let mut inner_corr = enclosing_corr.clone();
             inner_corr.extend(correlated_cols.iter().copied());
-            work.push((*inner, inner_corr));
+            work.push((*inner, inner_corr, active_owner));
 
             if let ApplyKind::Mark {
                 predicate: Some(p), ..
@@ -422,6 +603,7 @@ mod tests {
             mark_col: None,
             eq_keys: vec![],
             residual: vec![],
+            range_pred: None,
         });
         g.root = join;
         g.output_cols = vec![c0];
@@ -452,5 +634,270 @@ mod tests {
         g.output_cols = vec![c0];
         assert!(validate(&g, true).is_ok());
         assert!(validate(&g, false).is_err());
+    }
+
+    #[test]
+    fn validator_rejects_malformed_recursive_ir_shapes() {
+        use crate::sql::ir::inline::inline_single_view_scan;
+
+        // 1. Escaped RecursiveSelfRef outside any RecursiveCte.
+        {
+            let mut g = PlanGraph::new();
+            let c0 = g.mint_col("v", DataType::Int64, true);
+            let leaf = g.add_node(RelNode::RecursiveSelfRef {
+                cte_id: CteId(0),
+                cols: vec![c0],
+            });
+            g.root = leaf;
+            g.output_cols = vec![c0];
+            assert!(validate(&g, false).is_err());
+        }
+
+        // 2. RecursiveSelfRef escaped to an outer consumer (shared between step and outer Join).
+        {
+            let mut g = PlanGraph::new();
+            let c_base = g.mint_col("v", DataType::Int64, false);
+            let c_self = g.mint_col("v", DataType::Int64, true);
+            let c_out = g.mint_col("v", DataType::Int64, true);
+            let base = g.add_node(RelNode::Values {
+                cols: vec![c_base],
+                rows: vec![vec![MirExpr::Literal(Value::Int64(1))]],
+            });
+            let leaf = g.add_node(RelNode::RecursiveSelfRef {
+                cte_id: CteId(0),
+                cols: vec![c_self],
+            });
+            let rec = g.add_node(RelNode::RecursiveCte {
+                cte_id: CteId(0),
+                base,
+                step: leaf,
+                distinct: true,
+                output_cols: vec![c_out],
+            });
+            let escaped = g.add_node(RelNode::Join {
+                left: rec,
+                right: leaf,
+                kind: JoinKind::Cross,
+                mark_col: None,
+                eq_keys: vec![],
+                residual: vec![],
+                range_pred: None,
+            });
+            g.root = escaped;
+            g.output_cols = vec![c_out];
+            let err = validate(&g, false).unwrap_err();
+            assert!(err.to_string().contains("escaped"), "got {err}");
+        }
+
+        // 3. RecursiveSelfRef reachable through base (anchor).
+        {
+            let mut g = PlanGraph::new();
+            let c_self = g.mint_col("v", DataType::Int64, true);
+            let c_step = g.mint_col("v", DataType::Int64, true);
+            let c_out = g.mint_col("v", DataType::Int64, true);
+            let leaf = g.add_node(RelNode::RecursiveSelfRef {
+                cte_id: CteId(0),
+                cols: vec![c_self],
+            });
+            let step = g.add_node(RelNode::Project {
+                input: leaf,
+                exprs: vec![(c_step, MirExpr::Col(c_self))],
+            });
+            let rec = g.add_node(RelNode::RecursiveCte {
+                cte_id: CteId(0),
+                base: leaf,
+                step,
+                distinct: false,
+                output_cols: vec![c_out],
+            });
+            g.root = rec;
+            g.output_cols = vec![c_out];
+            assert!(validate(&g, false).is_err());
+        }
+
+        // 4. Mismatched types between base, step, self leaf, and output_cols.
+        {
+            let mut g = PlanGraph::new();
+            let c_base = g.mint_col("v", DataType::Int64, false);
+            let c_self = g.mint_col("v", DataType::Int32, true);
+            let c_out = g.mint_col("v", DataType::Int64, true);
+            let base = g.add_node(RelNode::Values {
+                cols: vec![c_base],
+                rows: vec![vec![MirExpr::Literal(Value::Int64(1))]],
+            });
+            let leaf = g.add_node(RelNode::RecursiveSelfRef {
+                cte_id: CteId(0),
+                cols: vec![c_self],
+            });
+            let c_step = g.mint_col("v", DataType::Int64, true);
+            let step = g.add_node(RelNode::Project {
+                input: leaf,
+                exprs: vec![(
+                    c_step,
+                    MirExpr::Cast {
+                        expr: Box::new(MirExpr::Col(c_self)),
+                        target: DataType::Int64,
+                    },
+                )],
+            });
+            let rec = g.add_node(RelNode::RecursiveCte {
+                cte_id: CteId(0),
+                base,
+                step,
+                distinct: false,
+                output_cols: vec![c_out],
+            });
+            g.root = rec;
+            g.output_cols = vec![c_out];
+            let err = validate(&g, false).unwrap_err();
+            assert!(err.to_string().contains("type"), "got {err}");
+        }
+
+        // 5. Shared self-dependent subtree used twice inside step (diamond / non-linear).
+        {
+            let mut g = PlanGraph::new();
+            let c_base = g.mint_col("v", DataType::Int64, false);
+            let c_self = g.mint_col("v", DataType::Int64, true);
+            let c_p1 = g.mint_col("v1", DataType::Int64, true);
+            let c_p2 = g.mint_col("v2", DataType::Int64, true);
+            let c_step = g.mint_col("v", DataType::Int64, true);
+            let c_out = g.mint_col("v", DataType::Int64, true);
+            let base = g.add_node(RelNode::Values {
+                cols: vec![c_base],
+                rows: vec![vec![MirExpr::Literal(Value::Int64(1))]],
+            });
+            let leaf = g.add_node(RelNode::RecursiveSelfRef {
+                cte_id: CteId(0),
+                cols: vec![c_self],
+            });
+            let p1 = g.add_node(RelNode::Project {
+                input: leaf,
+                exprs: vec![(c_p1, MirExpr::Col(c_self))],
+            });
+            let p2 = g.add_node(RelNode::Project {
+                input: leaf,
+                exprs: vec![(c_p2, MirExpr::Col(c_self))],
+            });
+            let join = g.add_node(RelNode::Join {
+                left: p1,
+                right: p2,
+                kind: JoinKind::Cross,
+                mark_col: None,
+                eq_keys: vec![],
+                residual: vec![],
+                range_pred: None,
+            });
+            let step = g.add_node(RelNode::Project {
+                input: join,
+                exprs: vec![(c_step, MirExpr::Col(c_p1))],
+            });
+            let rec = g.add_node(RelNode::RecursiveCte {
+                cte_id: CteId(0),
+                base,
+                step,
+                distinct: true,
+                output_cols: vec![c_out],
+            });
+            g.root = rec;
+            g.output_cols = vec![c_out];
+            let err = validate(&g, false).unwrap_err();
+            assert!(err.to_string().contains("non-linear"), "got {err}");
+        }
+
+        // 6. Illegal operator (Distinct) on feedback path.
+        {
+            let mut g = PlanGraph::new();
+            let c_base = g.mint_col("v", DataType::Int64, false);
+            let c_self = g.mint_col("v", DataType::Int64, true);
+            let c_out = g.mint_col("v", DataType::Int64, true);
+            let base = g.add_node(RelNode::Values {
+                cols: vec![c_base],
+                rows: vec![vec![MirExpr::Literal(Value::Int64(1))]],
+            });
+            let leaf = g.add_node(RelNode::RecursiveSelfRef {
+                cte_id: CteId(0),
+                cols: vec![c_self],
+            });
+            let dist = g.add_node(RelNode::Distinct { input: leaf });
+            let rec = g.add_node(RelNode::RecursiveCte {
+                cte_id: CteId(0),
+                base,
+                step: dist,
+                distinct: true,
+                output_cols: vec![c_out],
+            });
+            g.root = rec;
+            g.output_cols = vec![c_out];
+            let err = validate(&g, false).unwrap_err();
+            assert!(err.to_string().contains("illegal operator"), "got {err}");
+        }
+
+        // 7. Actual cycle through RecursiveCte.
+        {
+            let mut g = PlanGraph::new();
+            let c_base = g.mint_col("v", DataType::Int64, false);
+            let c_out = g.mint_col("v", DataType::Int64, false);
+            let base = g.add_node(RelNode::Values {
+                cols: vec![c_base],
+                rows: vec![vec![MirExpr::Literal(Value::Int64(1))]],
+            });
+            let rec = g.add_node(RelNode::RecursiveCte {
+                cte_id: CteId(0),
+                base,
+                step: NodeId(1), // self-cycle!
+                distinct: true,
+                output_cols: vec![c_out],
+            });
+            g.root = rec;
+            g.output_cols = vec![c_out];
+            let err = validate(&g, false).unwrap_err();
+            assert!(err.to_string().contains("cycle"), "got {err}");
+        }
+
+        // 8. Inlining two independent recursive views with colliding CteId(0) remaps owner IDs cleanly.
+        {
+            let make_rec_view = || {
+                let mut v = PlanGraph::new();
+                let c_base = v.mint_col("v", DataType::Int64, false);
+                let c_self = v.mint_col("v", DataType::Int64, true);
+                let c_out = v.mint_col("v", DataType::Int64, true);
+                let base = v.add_node(RelNode::Values {
+                    cols: vec![c_base],
+                    rows: vec![vec![MirExpr::Literal(Value::Int64(1))]],
+                });
+                let leaf = v.add_node(RelNode::RecursiveSelfRef {
+                    cte_id: CteId(0),
+                    cols: vec![c_self],
+                });
+                let rec = v.add_node(RelNode::RecursiveCte {
+                    cte_id: CteId(0),
+                    base,
+                    step: leaf,
+                    distinct: true,
+                    output_cols: vec![c_out],
+                });
+                v.root = rec;
+                v.output_cols = vec![c_out];
+                validate(&v, false).unwrap();
+                v
+            };
+            let v1 = make_rec_view();
+            let v2 = make_rec_view();
+            let mut combined = PlanGraph::new();
+            let (r1, c1) = inline_single_view_scan(&mut combined, &v1).unwrap();
+            let (r2, c2) = inline_single_view_scan(&mut combined, &v2).unwrap();
+            let join = combined.add_node(RelNode::Join {
+                left: r1,
+                right: r2,
+                kind: JoinKind::Cross,
+                mark_col: None,
+                eq_keys: vec![],
+                residual: vec![],
+                range_pred: None,
+            });
+            combined.root = join;
+            combined.output_cols = vec![c1[0], c2[0]];
+            validate(&combined, false).unwrap();
+        }
     }
 }

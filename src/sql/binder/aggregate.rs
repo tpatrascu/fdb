@@ -70,6 +70,10 @@ fn remap_post_agg_set_expr(
             remap_post_agg_set_expr(left, group_by, target_depth)?;
             remap_post_agg_set_expr(right, group_by, target_depth)
         }
+        BoundSetExpr::Recursive { base, step, .. } => {
+            remap_post_agg_set_expr(base, group_by, target_depth)?;
+            remap_post_agg_set_expr(step, group_by, target_depth)
+        }
         BoundSetExpr::Values { rows, .. } => {
             for r in rows {
                 for e in r {
@@ -108,6 +112,7 @@ fn hir_expr_eq_at_depth(inner: &HirExpr, outer_group: &HirExpr, target_depth: us
         ) => id.checked_sub(target_depth) == Some(*od) && ii == oi && it == ot,
         (HirExpr::Param { index: a }, HirExpr::Param { index: b }) => a == b,
         (HirExpr::Literal(a), HirExpr::Literal(b)) => a == b,
+        (HirExpr::Duration(a), HirExpr::Duration(b)) => a == b,
         (HirExpr::Unary { op: op1, expr: e1 }, HirExpr::Unary { op: op2, expr: e2 }) => {
             op1 == op2 && hir_expr_eq_at_depth(e1, e2, target_depth)
         }
@@ -279,7 +284,10 @@ fn remap_post_agg_hir_node(
         HirExpr::ColumnRef { depth, name, .. } if *depth == target_depth => Err(Error::SqlPlan(
             format!("correlated column '{name}' in subquery must appear in GROUP BY"),
         )),
-        HirExpr::ColumnRef { .. } | HirExpr::Param { .. } | HirExpr::Literal(_) => Ok(()),
+        HirExpr::ColumnRef { .. }
+        | HirExpr::Param { .. }
+        | HirExpr::Literal(_)
+        | HirExpr::Duration(_) => Ok(()),
         HirExpr::Unary { expr: e, .. }
         | HirExpr::IsNull(e)
         | HirExpr::IsNotNull(e)
@@ -496,6 +504,7 @@ fn bind_post_agg_expr_node(
 
     // Recurse structurally on compound expressions over group keys & aggregates.
     match expr {
+        AstExpr::Interval(iv) => Ok(HirExpr::Duration(parse_interval_micros(iv)?)),
         AstExpr::Nested(inner) => bind_post_agg_expr_inner(
             ctx,
             inner,
@@ -505,9 +514,8 @@ fn bind_post_agg_expr_node(
             aggregates,
             allow_windows,
         ),
-        AstExpr::UnaryOp { op, expr: inner } => Ok(HirExpr::Unary {
-            op: map_unary_op(op)?,
-            expr: Box::new(bind_post_agg_expr_inner(
+        AstExpr::UnaryOp { op, expr: inner } => {
+            let bound = bind_post_agg_expr_inner(
                 ctx,
                 inner,
                 scope,
@@ -515,8 +523,9 @@ fn bind_post_agg_expr_node(
                 group_by,
                 aggregates,
                 allow_windows,
-            )?),
-        }),
+            )?;
+            bind_unary_hir(op, bound)
+        }
         AstExpr::BinaryOp {
             left,
             op: op @ (ast::BinaryOperator::And | ast::BinaryOperator::Or),
@@ -538,8 +547,8 @@ fn bind_post_agg_expr_node(
             }
             Ok(fold_balanced_hir(bound_items, mapped))
         }
-        AstExpr::BinaryOp { left, op, right } => Ok(HirExpr::Binary {
-            left: Box::new(bind_post_agg_expr_inner(
+        AstExpr::BinaryOp { left, op, right } => {
+            let l = bind_post_agg_expr_inner(
                 ctx,
                 left,
                 scope,
@@ -547,9 +556,8 @@ fn bind_post_agg_expr_node(
                 group_by,
                 aggregates,
                 allow_windows,
-            )?),
-            op: map_binary_op(op)?,
-            right: Box::new(bind_post_agg_expr_inner(
+            )?;
+            let r = bind_post_agg_expr_inner(
                 ctx,
                 right,
                 scope,
@@ -557,8 +565,9 @@ fn bind_post_agg_expr_node(
                 group_by,
                 aggregates,
                 allow_windows,
-            )?),
-        }),
+            )?;
+            bind_binary_hir(l, op, r)
+        }
         AstExpr::IsNull(e) => Ok(HirExpr::IsNull(Box::new(bind_post_agg_expr_inner(
             ctx,
             e,

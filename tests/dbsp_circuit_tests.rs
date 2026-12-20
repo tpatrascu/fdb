@@ -2080,7 +2080,7 @@ fn a3_view_headers_dependencies_and_range_diagnostics() {
             .is_err()
     );
     for prefix in ["CREATE MATERIALIZED VIEW bad AS", "EXPLAIN DBSP"] {
-        assert!(matches!(s.execute(&format!("{prefix} SELECT SUM(i) OVER (ORDER BY i RANGE BETWEEN 1 PRECEDING AND CURRENT ROW) FROM t")), Err(Error::ViewNotIncremental(_))));
+        assert!(matches!(s.execute(&format!("{prefix} SELECT SUM(i) OVER (ORDER BY i RANGE BETWEEN -1 PRECEDING AND CURRENT ROW) FROM t")), Err(Error::SqlPlan(_))));
     }
     let branch = vec!["SELECT x FROM v"; 20].join(" UNION ALL ");
     let wide = vec![format!("({branch})"); 10].join(" UNION ALL ");
@@ -2289,4 +2289,820 @@ fn durable_view_cascade_delivers_child_differences_across_checkpoint_cuts() {
         );
     }
     assert_eq!(db.stats().view_recovery.base_scans, 0);
+}
+
+#[test]
+fn p7_5_recursive_materialized_views_reachability_diamond_cdc_spill_and_inlining() {
+    use std::collections::{BTreeSet, VecDeque};
+
+    fn bfs_reach(
+        roots: &[Option<i64>],
+        edges: &[(Option<i64>, Option<i64>)],
+    ) -> BTreeSet<Option<i64>> {
+        let mut seen = BTreeSet::new();
+        let mut q = VecDeque::new();
+        for &r in roots {
+            if seen.insert(r) {
+                q.push_back(r);
+            }
+        }
+        while let Some(u) = q.pop_front() {
+            let Some(u_val) = u else {
+                continue;
+            };
+            for &(s, d) in edges {
+                if s == Some(u_val) && seen.insert(d) {
+                    q.push_back(d);
+                }
+            }
+        }
+        seen
+    }
+
+    fn bag_paths(roots: &[i64], edges: &[(i64, i64)]) -> BTreeMap<i64, usize> {
+        let mut counts = BTreeMap::new();
+        let mut frontier: BTreeMap<i64, usize> = BTreeMap::new();
+        for &r in roots {
+            *frontier.entry(r).or_insert(0) += 1;
+        }
+        while !frontier.is_empty() {
+            let mut next = BTreeMap::new();
+            for (u, c) in frontier {
+                *counts.entry(u).or_insert(0) += c;
+                for &(s, d) in edges {
+                    if s == u {
+                        *next.entry(d).or_insert(0) += c;
+                    }
+                }
+            }
+            frontier = next;
+        }
+        counts
+    }
+
+    // ---- Part A & B: Acceptance reachability (UNION) + diamond (UNION ALL) + View CDC ----
+    {
+        let dir = TestDir::new("p7_5_accept");
+        let db = Arc::new(
+            Database::open(
+                dir.path(),
+                DbConfig {
+                    sync_on_commit: false,
+                    ..Default::default()
+                },
+            )
+            .unwrap(),
+        );
+        let mut s = SqlSession::new(Arc::clone(&db));
+        s.execute_batch(
+            "CREATE TABLE roots (id BIGINT);
+             CREATE TABLE edges (src BIGINT, dst BIGINT);
+             INSERT INTO roots VALUES (1);
+             INSERT INTO edges VALUES (1, 2), (2, 3), (3, 2);",
+        )
+        .unwrap();
+
+        let reach_sql = "WITH RECURSIVE reach(node) AS (
+                SELECT id FROM roots
+                UNION
+                SELECT e.dst FROM reach r JOIN edges e ON e.src = r.node
+            ) SELECT node FROM reach";
+        let explain = explain_text(s.execute(&format!("EXPLAIN DBSP {reach_sql}")).unwrap());
+        assert!(
+            explain.contains("FixedPoint("),
+            "EXPLAIN DBSP should show FixedPoint:\n{explain}"
+        );
+
+        s.execute(&format!(
+            "CREATE MATERIALIZED VIEW mv_reach_sync REFRESH SYNC AS {reach_sql}"
+        ))
+        .unwrap();
+        s.execute(&format!(
+            "CREATE MATERIALIZED VIEW mv_reach_async REFRESH ASYNC AS {reach_sql}"
+        ))
+        .unwrap();
+
+        // Durable view CDC slot for exact signed delta / zero-delta Progress verification.
+        let (_, snap_cur) = db
+            .create_view_cdc_slot_with_snapshot("slot_reach", "mv_reach_sync")
+            .unwrap();
+        let mut init_rows = Vec::new();
+        snap_cur
+            .scan(|eb| {
+                let col = eb
+                    .batch
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<arrow_array::Int64Array>()
+                    .unwrap();
+                for i in 0..col.len() {
+                    init_rows.push(col.value(i));
+                }
+                Ok(())
+            })
+            .unwrap()
+            .complete()
+            .unwrap();
+        init_rows.sort();
+        assert_eq!(init_rows, vec![1, 2, 3]);
+        let mut slot_reader = db.open_cdc_slot("slot_reach").unwrap();
+
+        let assert_reach =
+            |s: &mut SqlSession,
+             expected_roots: &[Option<i64>],
+             expected_edges: &[(Option<i64>, Option<i64>)]| {
+                let head = s.db().latest_commit_ts();
+                assert!(
+                    s.db()
+                        .wait_for_view_commit_ts(
+                            "mv_reach_async",
+                            head,
+                            Some(Duration::from_secs(10))
+                        )
+                        .unwrap()
+                );
+                assert_view_matches_sql(s, "mv_reach_sync", reach_sql);
+                assert_view_matches_sql(s, "mv_reach_async", reach_sql);
+                let oracle = bfs_reach(expected_roots, expected_edges);
+                let got: BTreeSet<Option<i64>> =
+                    query_rows(s.execute("SELECT node FROM mv_reach_sync").unwrap())
+                        .into_iter()
+                        .map(|r| match r[0] {
+                            Value::Int64(v) => Some(v),
+                            Value::Null => None,
+                            ref o => panic!("expected Int64 or Null, got {o:?}"),
+                        })
+                        .collect();
+                assert_eq!(got, oracle, "oracle mismatch for reach");
+            };
+
+        let mut cur_roots = vec![Some(1i64)];
+        let mut cur_edges = vec![
+            (Some(1i64), Some(2i64)),
+            (Some(2), Some(3)),
+            (Some(3), Some(2)),
+        ];
+        assert_reach(&mut s, &cur_roots, &cur_edges);
+
+        // 1. Add 1->3: net delta MUST be empty (Progress).
+        s.execute("INSERT INTO edges VALUES (1, 3)").unwrap();
+        let ts_add_13 = db.latest_commit_ts();
+        cur_edges.push((Some(1), Some(3)));
+        assert_reach(&mut s, &cur_roots, &cur_edges);
+        let ev = slot_reader
+            .next_event_blocking(Some(Duration::from_secs(5)))
+            .unwrap()
+            .unwrap();
+        assert!(
+            matches!(ev, fdb::CdcReadEvent::Progress { through_commit_ts } if through_commit_ts == ts_add_13),
+            "adding 1->3 should produce zero-delta Progress through {ts_add_13}, got {ev:?}"
+        );
+
+        // 2. Delete 1->2: admits suppressed 2 at round 2; net delta MUST be empty (Progress).
+        s.execute("DELETE FROM edges WHERE src = 1 AND dst = 2")
+            .unwrap();
+        let ts_del_12 = db.latest_commit_ts();
+        cur_edges.retain(|&e| e != (Some(1), Some(2)));
+        assert_reach(&mut s, &cur_roots, &cur_edges);
+        let ev = slot_reader
+            .next_event_blocking(Some(Duration::from_secs(5)))
+            .unwrap()
+            .unwrap();
+        assert!(
+            matches!(ev, fdb::CdcReadEvent::Progress { through_commit_ts } if through_commit_ts == ts_del_12),
+            "deleting 1->2 should produce zero-delta Progress through {ts_del_12}, got {ev:?}"
+        );
+
+        // 3. Delete 1->3: cyclic component {2, 3} retracts completely ({2: -1, 3: -1}).
+        s.execute("DELETE FROM edges WHERE src = 1 AND dst = 3")
+            .unwrap();
+        cur_edges.retain(|&e| e != (Some(1), Some(3)));
+        assert_reach(&mut s, &cur_roots, &cur_edges);
+        let Some(fdb::CdcReadEvent::Batch(b)) = slot_reader
+            .next_event_blocking(Some(Duration::from_secs(5)))
+            .unwrap()
+        else {
+            panic!("expected Batch for retraction of {{2, 3}}");
+        };
+        let [CdcEntry::ViewZSetDelta { delta, .. }] = b.entries.as_slice() else {
+            panic!("expected ViewZSetDelta");
+        };
+        assert_eq!(
+            snapshot_to_zset(delta),
+            ZSet::from_pairs([
+                (values_to_tuple(&[Value::Int64(2)]), -1),
+                (values_to_tuple(&[Value::Int64(3)]), -1),
+            ])
+        );
+
+        // 4. Reconnect 1->2: {2: +1, 3: +1}.
+        s.execute("INSERT INTO edges VALUES (1, 2)").unwrap();
+        cur_edges.push((Some(1), Some(2)));
+        assert_reach(&mut s, &cur_roots, &cur_edges);
+        let Some(fdb::CdcReadEvent::Batch(b)) = slot_reader
+            .next_event_blocking(Some(Duration::from_secs(5)))
+            .unwrap()
+        else {
+            panic!("expected Batch for reconnection of {{2, 3}}");
+        };
+        let [CdcEntry::ViewZSetDelta { delta, .. }] = b.entries.as_slice() else {
+            panic!("expected ViewZSetDelta");
+        };
+        assert_eq!(
+            snapshot_to_zset(delta),
+            ZSet::from_pairs([
+                (values_to_tuple(&[Value::Int64(2)]), 1),
+                (values_to_tuple(&[Value::Int64(3)]), 1),
+            ])
+        );
+
+        // 5. Delete root 1: {1: -1, 2: -1, 3: -1}.
+        s.execute("DELETE FROM roots WHERE id = 1").unwrap();
+        cur_roots.clear();
+        assert_reach(&mut s, &cur_roots, &cur_edges);
+        let Some(fdb::CdcReadEvent::Batch(b)) = slot_reader
+            .next_event_blocking(Some(Duration::from_secs(5)))
+            .unwrap()
+        else {
+            panic!("expected Batch for deleting root 1");
+        };
+        let [CdcEntry::ViewZSetDelta { delta, .. }] = b.entries.as_slice() else {
+            panic!("expected ViewZSetDelta");
+        };
+        assert_eq!(
+            snapshot_to_zset(delta),
+            ZSet::from_pairs([
+                (values_to_tuple(&[Value::Int64(1)]), -1),
+                (values_to_tuple(&[Value::Int64(2)]), -1),
+                (values_to_tuple(&[Value::Int64(3)]), -1),
+            ])
+        );
+
+        // 6. Simultaneous anchor + side changes, duplicate supports, self-loops, NULLs, rollback.
+        s.execute_batch(
+            "BEGIN;
+             INSERT INTO roots VALUES (1), (1), (10);
+             INSERT INTO edges VALUES (1, 2), (2, 2), (3, 4), (4, 5), (10, 11), (NULL, 99), (2, NULL);
+             COMMIT;",
+        )
+        .unwrap();
+        cur_roots.extend([Some(1), Some(1), Some(10)]);
+        cur_edges.extend([
+            (Some(1), Some(2)),
+            (Some(2), Some(2)),
+            (Some(3), Some(4)),
+            (Some(4), Some(5)),
+            (Some(10), Some(11)),
+            (None, Some(99)),
+            (Some(2), None),
+        ]);
+        assert_reach(&mut s, &cur_roots, &cur_edges);
+
+        // Rollback must leave view & internal state completely untouched.
+        s.execute_batch(
+            "BEGIN;
+             DELETE FROM roots;
+             DELETE FROM edges;
+             ROLLBACK;",
+        )
+        .unwrap();
+        assert_reach(&mut s, &cur_roots, &cur_edges);
+
+        // Depth shortening (1->5) then lengthening (delete 1->5, delete duplicate 1->2).
+        s.execute("INSERT INTO edges VALUES (1, 5)").unwrap();
+        cur_edges.push((Some(1), Some(5)));
+        assert_reach(&mut s, &cur_roots, &cur_edges);
+        s.execute("DELETE FROM edges WHERE src = 1 AND dst = 5")
+            .unwrap();
+        cur_edges.retain(|&e| e != (Some(1), Some(5)));
+        assert_reach(&mut s, &cur_roots, &cur_edges);
+        // Remove all copies of root 1: 10->11 survives, component of 1 vanishes!
+        s.execute("DELETE FROM roots WHERE id = 1").unwrap();
+        cur_roots.retain(|&r| r != Some(1));
+        assert_reach(&mut s, &cur_roots, &cur_edges);
+
+        // ---- Diamond UNION ALL acceptance fixture ----
+        s.execute_batch(
+            "CREATE TABLE d_roots (id BIGINT);
+             CREATE TABLE d_edges (src BIGINT, dst BIGINT);
+             INSERT INTO d_roots VALUES (1);
+             INSERT INTO d_edges VALUES (1, 2), (1, 3), (2, 4), (3, 4);",
+        )
+        .unwrap();
+        let diamond_sql = "WITH RECURSIVE paths(node) AS (
+                SELECT id FROM d_roots
+                UNION ALL
+                SELECT e.dst FROM paths p JOIN d_edges e ON e.src = p.node
+            ) SELECT node FROM paths";
+        s.execute(&format!(
+            "CREATE MATERIALIZED VIEW mv_diamond_sync REFRESH SYNC AS {diamond_sql}"
+        ))
+        .unwrap();
+        s.execute(&format!(
+            "CREATE MATERIALIZED VIEW mv_diamond_async REFRESH ASYNC AS {diamond_sql}"
+        ))
+        .unwrap();
+        let (_, d_cur) = db
+            .create_view_cdc_slot_with_snapshot("slot_diamond", "mv_diamond_sync")
+            .unwrap();
+        d_cur.scan(|_| Ok(())).unwrap().complete().unwrap();
+        let mut d_slot = db.open_cdc_slot("slot_diamond").unwrap();
+
+        let assert_diamond = |s: &mut SqlSession, dr: &[i64], de: &[(i64, i64)]| {
+            let head = s.db().latest_commit_ts();
+            assert!(
+                s.db()
+                    .wait_for_view_commit_ts(
+                        "mv_diamond_async",
+                        head,
+                        Some(Duration::from_secs(10))
+                    )
+                    .unwrap()
+            );
+            assert_view_matches_sql(s, "mv_diamond_sync", diamond_sql);
+            assert_view_matches_sql(s, "mv_diamond_async", diamond_sql);
+            let expected: BTreeMap<RowTuple, usize> = bag_paths(dr, de)
+                .into_iter()
+                .map(|(k, c)| (values_to_tuple(&[Value::Int64(k)]), c))
+                .collect();
+            let got = rows_to_multiset(query_rows(
+                s.execute("SELECT node FROM mv_diamond_sync").unwrap(),
+            ));
+            assert_eq!(got, expected);
+        };
+
+        let mut dr = vec![1i64];
+        let mut de = vec![(1i64, 2i64), (1, 3), (2, 4), (3, 4)];
+        assert_diamond(&mut s, &dr, &de);
+
+        // Delete 2->4 -> {4: -1}, result {1:1, 2:1, 3:1, 4:1}.
+        s.execute("DELETE FROM d_edges WHERE src = 2 AND dst = 4")
+            .unwrap();
+        de.retain(|&e| e != (2, 4));
+        assert_diamond(&mut s, &dr, &de);
+        let Some(fdb::CdcReadEvent::Batch(b)) = d_slot
+            .next_event_blocking(Some(Duration::from_secs(5)))
+            .unwrap()
+        else {
+            panic!("expected Batch for diamond edge deletion");
+        };
+        let [CdcEntry::ViewZSetDelta { delta, .. }] = b.entries.as_slice() else {
+            panic!("expected ViewZSetDelta");
+        };
+        assert_eq!(
+            snapshot_to_zset(delta),
+            ZSet::from_pairs([(values_to_tuple(&[Value::Int64(4)]), -1)])
+        );
+
+        // Add a second copy of root 1 -> doubles every path count!
+        s.execute("INSERT INTO d_roots VALUES (1)").unwrap();
+        dr.push(1);
+        assert_diamond(&mut s, &dr, &de);
+
+        // ---- Self-join (same table in anchor + step, reversed join order) + two inlined recursive views ----
+        let tc_sql = "WITH RECURSIVE tc(a, b) AS (
+                SELECT src, dst FROM d_edges
+                UNION
+                SELECT tc.a, e.dst FROM d_edges e JOIN tc ON tc.b = e.src
+            ) SELECT a, b FROM tc";
+        s.execute(&format!(
+            "CREATE MATERIALIZED VIEW mv_tc REFRESH SYNC AS {tc_sql}"
+        ))
+        .unwrap();
+        assert_view_matches_sql(&mut s, "mv_tc", tc_sql);
+
+        // Two independently inlined recursive views inside one ASYNC view!
+        let combined_sql = "SELECT r.node AS r_node, d.node AS d_node \
+                            FROM mv_reach_sync r JOIN mv_diamond_sync d ON r.node = d.node";
+        s.execute(&format!(
+            "CREATE MATERIALIZED VIEW mv_two_rec_async REFRESH ASYNC AS {combined_sql}"
+        ))
+        .unwrap();
+        // Values-only anchor recursive view
+        let val_anchor_sql = "WITH RECURSIVE r(n) AS (
+                SELECT CAST(1 AS BIGINT)
+                UNION
+                SELECT e.dst FROM r JOIN d_edges e ON e.src = r.n
+            ) SELECT n FROM r";
+        s.execute(&format!(
+            "CREATE MATERIALIZED VIEW mv_val_anchor REFRESH SYNC AS {val_anchor_sql}"
+        ))
+        .unwrap();
+
+        // Inserting a cycle into `d_edges` MUST fail `mv_diamond_sync` (UNION ALL) with
+        // `RecursionLimitExceeded` and abort atomically without mutating `d_edges` or any view!
+        let err = s
+            .execute("INSERT INTO d_edges VALUES (4, 5), (5, 1)")
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                Error::RecursionLimitExceeded { ref cte, .. } if cte == "paths"
+            ),
+            "expected RecursionLimitExceeded on cyclic UNION ALL view, got {err:?}"
+        );
+        assert_view_matches_sql(&mut s, "mv_diamond_sync", diamond_sql);
+
+        // Acyclic edge extension updates all views cleanly (including two inlined recursive views).
+        s.execute_batch(
+            "INSERT INTO roots VALUES (1);
+             INSERT INTO d_edges VALUES (4, 5);",
+        )
+        .unwrap();
+        let head = db.latest_commit_ts();
+        assert!(
+            db.wait_for_view_commit_ts("mv_two_rec_async", head, Some(Duration::from_secs(10)))
+                .unwrap()
+        );
+        assert_view_matches_sql(&mut s, "mv_tc", tc_sql);
+        assert_view_matches_sql(&mut s, "mv_two_rec_async", combined_sql);
+        assert_view_matches_sql(&mut s, "mv_val_anchor", val_anchor_sql);
+    }
+
+    // ---- Part C: Forced spill under tight memory/spine caps ----
+    {
+        let dir = TestDir::new("p7_5_spill");
+        let mut cfg = DbConfig {
+            sync_on_commit: false,
+            ..Default::default()
+        };
+        cfg.exec = ExecutionConfig {
+            memory_limit_bytes: 512 * 1024,
+            spill_trigger_ratio: 0.5,
+            spine_mem_budget_bytes: 16 * 1024,
+            target_batch_size: 16,
+            target_batch_bytes: 32 * 1024,
+            ..Default::default()
+        };
+        let db = Arc::new(Database::open(dir.path(), cfg).unwrap());
+        let mut s = SqlSession::new(Arc::clone(&db));
+        s.execute_batch(
+            "CREATE TABLE sp_roots (id BIGINT, pad VARCHAR);
+             CREATE TABLE sp_edges (src BIGINT, dst BIGINT, pad VARCHAR);",
+        )
+        .unwrap();
+        let pad = "x".repeat(800);
+        s.execute(&format!("INSERT INTO sp_roots VALUES (0, '{pad}')"))
+            .unwrap();
+        for i in 0..40i64 {
+            s.execute(&format!(
+                "INSERT INTO sp_edges VALUES ({i}, {}, '{pad}')",
+                i + 1
+            ))
+            .unwrap();
+        }
+        // Add cycle back-edge from 40 -> 10.
+        s.execute(&format!("INSERT INTO sp_edges VALUES (40, 10, '{pad}')"))
+            .unwrap();
+
+        let sql = "WITH RECURSIVE r(id, pad) AS (
+                SELECT id, pad FROM sp_roots
+                UNION
+                SELECT e.dst, e.pad FROM r JOIN sp_edges e ON e.src = r.id
+            ) SELECT id, pad FROM r";
+        s.execute(&format!(
+            "CREATE MATERIALIZED VIEW mv_spill_rec REFRESH SYNC AS {sql}"
+        ))
+        .unwrap();
+        assert!(
+            db.get_view("mv_spill_rec")
+                .unwrap()
+                .spine_stats()
+                .total_disk_bytes
+                > 0,
+            "expected recursive view spines to spill under 16 KiB budget"
+        );
+        assert_view_matches_sql(&mut s, "mv_spill_rec", sql);
+
+        // Break bridge into cycle at 9->10: nodes 10..=40 must all retract!
+        s.execute("DELETE FROM sp_edges WHERE src = 9 AND dst = 10")
+            .unwrap();
+        assert_view_matches_sql(&mut s, "mv_spill_rec", sql);
+        assert_eq!(
+            query_rows(s.execute("SELECT id FROM mv_spill_rec").unwrap()).len(),
+            10
+        );
+
+        s.execute("DROP MATERIALIZED VIEW mv_spill_rec").unwrap();
+    }
+}
+
+#[test]
+fn temporal_views_follow_duplicate_winners_spans_and_simultaneous_edits() {
+    let dir = TestDir::new("temporal");
+    let db = Arc::new(Database::open(dir.path(), DbConfig::default()).unwrap());
+    let mut s = SqlSession::new(db.clone());
+    s.execute("CREATE TABLE trades (id BIGINT, symbol VARCHAR, ts TIMESTAMP NOT NULL)")
+        .unwrap();
+    s.execute("CREATE TABLE quotes (id BIGINT, symbol VARCHAR, ts TIMESTAMP NOT NULL)")
+        .unwrap();
+    for (table, rows) in [
+        (
+            "trades",
+            vec![(7, 7), (9, 9), (10, 10), (12, 12), (12, 12), (13, 13)],
+        ),
+        (
+            "quotes",
+            vec![(108, 8), (110, 10), (111, 10), (111, 10), (113, 13)],
+        ),
+    ] {
+        let vs = rows
+            .iter()
+            .map(|(i, m)| format!("({i},'A', CAST({} AS TIMESTAMP))", m * 60000000))
+            .collect::<Vec<_>>()
+            .join(",");
+        s.execute(&format!("INSERT INTO {table} VALUES {vs}"))
+            .unwrap();
+    }
+    s.execute("INSERT INTO trades VALUES (99,'TONLY',CAST(600000000 AS TIMESTAMP))")
+        .unwrap();
+    s.execute("INSERT INTO quotes VALUES (999,'QONLY',CAST(600000000 AS TIMESTAMP))")
+        .unwrap();
+    let mut views = vec![];
+    for mode in ["SYNC", "ASYNC"] {
+        for (name, q) in [
+            (
+                "asof_v",
+                "SELECT l.id,r.id AS rid FROM trades l ASOF JOIN quotes r MATCH_CONDITION (l.ts>=r.ts) ON l.symbol=r.symbol",
+            ),
+            (
+                "band_v",
+                "SELECT l.id,r.id AS rid,l.ts-r.ts AS age_us FROM trades l JOIN quotes r ON l.symbol=r.symbol AND r.ts BETWEEN l.ts-INTERVAL '2 minutes' AND l.ts+INTERVAL '1 minute'",
+            ),
+            (
+                "trail_v",
+                "SELECT l.id,r.id AS rid,l.ts-r.ts AS age_us FROM trades l JOIN quotes r ON l.symbol=r.symbol AND r.ts>=l.ts-INTERVAL '2 minutes' AND r.ts<=l.ts",
+            ),
+            (
+                "self_v",
+                "SELECT l.id,r.id AS rid FROM trades l ASOF JOIN trades r MATCH_CONDITION (l.ts>=r.ts)",
+            ),
+        ] {
+            let view = format!("{name}_{mode}").to_lowercase();
+            s.execute(&format!(
+                "CREATE MATERIALIZED VIEW {view} REFRESH {mode} AS {q}"
+            ))
+            .unwrap();
+            views.push((view, q));
+        }
+    }
+    for edits in [
+        vec![],
+        vec!["INSERT INTO quotes VALUES (112,'A',CAST(660000000 AS TIMESTAMP))"],
+        vec!["DELETE FROM quotes WHERE id=112"],
+        vec![
+            "DELETE FROM quotes WHERE id=111",
+            "INSERT INTO quotes VALUES (111,'A',CAST(600000000 AS TIMESTAMP))",
+        ],
+        vec!["DELETE FROM quotes WHERE id=111"],
+        vec!["DELETE FROM quotes WHERE id=108"],
+        vec![
+            "INSERT INTO quotes VALUES (108,'A',CAST(480000000 AS TIMESTAMP)),(112,'A',CAST(660000000 AS TIMESTAMP))",
+            "DELETE FROM trades WHERE id=10",
+            "UPDATE trades SET ts=CAST(680000000 AS TIMESTAMP) WHERE id=9",
+        ],
+        vec![
+            "DELETE FROM quotes",
+            "INSERT INTO trades VALUES (8,'A',CAST(480000000 AS TIMESTAMP))",
+        ],
+    ] {
+        if !edits.is_empty() {
+            s.execute("BEGIN").unwrap();
+            for edit in edits {
+                s.execute(edit).unwrap();
+            }
+            s.execute("COMMIT").unwrap();
+        }
+        // Independent, all-pairs oracle for the hidden ordering and duplicate weights.
+        let parse = |rows: Vec<Vec<Value>>| {
+            rows.into_iter()
+                .map(|row| {
+                    let [Value::Int64(id), Value::VarChar(sym), Value::Timestamp(ts)] =
+                        row.as_slice()
+                    else {
+                        panic!("unexpected trade or quote")
+                    };
+                    (*ts, *id, sym.clone())
+                })
+                .collect::<Vec<_>>()
+        };
+        let trades = parse(query_rows(
+            s.execute("SELECT id,symbol,ts FROM trades").unwrap(),
+        ));
+        let quotes = parse(query_rows(
+            s.execute("SELECT id,symbol,ts FROM quotes").unwrap(),
+        ));
+        let mut asof = vec![];
+        let mut eager = vec![];
+        let mut trailing = vec![];
+        for (t, id, key) in trades {
+            let mut winner = None;
+            for (qt, qid, qkey) in &quotes {
+                if key != *qkey {
+                    continue;
+                }
+                let age = t - qt;
+                if age >= 0 {
+                    winner = winner.max(Some((*qt, *qid)));
+                }
+                if (-60_000_000..=120_000_000).contains(&age) {
+                    let row = vec![Value::Int64(id), Value::Int64(*qid), Value::Int64(age)];
+                    if age >= 0 {
+                        trailing.push(row.clone());
+                    }
+                    eager.push(row);
+                }
+            }
+            asof.push(vec![
+                Value::Int64(id),
+                winner.map_or(Value::Null, |(_, n)| Value::Int64(n)),
+            ]);
+        }
+        for ((_, query), expected) in views.iter().zip([asof, eager, trailing]) {
+            assert_eq!(
+                rows_to_multiset(query_rows(s.execute(query).unwrap())),
+                rows_to_multiset(expected)
+            );
+        }
+        for (v, q) in &views {
+            db.wait_for_view_commit_ts(v, db.latest_commit_ts(), Some(Duration::from_secs(10)))
+                .unwrap();
+            assert_view_matches_sql(&mut s, v, q);
+        }
+    }
+}
+
+#[test]
+fn rolling_range_replays_inverse_centers_in_both_directions() {
+    let dir = TestDir::new("rolling");
+    let db = Arc::new(Database::open(dir.path(), DbConfig::default()).unwrap());
+    let mut s = SqlSession::new(db.clone());
+    s.execute("CREATE TABLE trades (id BIGINT, symbol VARCHAR, ts TIMESTAMP NOT NULL,qty BIGINT)")
+        .unwrap();
+    let mut vs = vec!["(100,'B',CAST(600000000 AS TIMESTAMP),1)".to_string()];
+    for (i, t) in [
+        479999999, 480000000, 480000000, 599999999, 600000000, 600000000, 720000000, 780000000,
+        780000000, 780000001, 840000000, 840000001,
+    ]
+    .iter()
+    .enumerate()
+    {
+        vs.push(format!("({i},'A',CAST({t} AS TIMESTAMP),{})", 1 << i));
+    }
+    s.execute(&format!("INSERT INTO trades VALUES {}", vs.join(",")))
+        .unwrap();
+    let mut views = vec![];
+    for (name, order, p, q) in [("forward_v", "ASC", 2, 1), ("reverse_v", "DESC", 1, 2)] {
+        let sql = format!(
+            "SELECT id, SUM(qty) OVER (PARTITION BY symbol ORDER BY ts {order} RANGE BETWEEN INTERVAL '{p} minutes' PRECEDING AND INTERVAL '{q} minute' FOLLOWING) AS total FROM trades"
+        );
+        for mode in ["sync", "async"] {
+            let v = format!("{name}_{mode}");
+            s.execute(&format!(
+                "CREATE MATERIALIZED VIEW {v} REFRESH {mode} AS {sql}"
+            ))
+            .unwrap();
+            views.push((v, sql.clone()));
+        }
+    }
+    for (step, edit) in [
+        "",
+        "INSERT INTO trades VALUES (12,'A',CAST(660000000 AS TIMESTAMP),4096)",
+        "DELETE FROM trades WHERE id=12",
+        "UPDATE trades SET ts=CAST(840000000 AS TIMESTAMP) WHERE id=0",
+    ]
+    .iter()
+    .enumerate()
+    {
+        if !edit.is_empty() {
+            s.execute(edit).unwrap();
+        }
+        let base = query_rows(s.execute("SELECT id,symbol,ts,qty FROM trades").unwrap());
+        let expected = rows_to_multiset(
+            base.iter()
+                .map(|center| {
+                    let Value::Timestamp(t) = center[2] else {
+                        panic!()
+                    };
+                    let sum = base
+                        .iter()
+                        .filter_map(|row| {
+                            let (Value::Timestamp(at), Value::Int64(qty)) = (&row[2], &row[3])
+                            else {
+                                panic!()
+                            };
+                            (center[1] == row[1] && (t - 120_000_000..=t + 60_000_000).contains(at))
+                                .then_some(*qty)
+                        })
+                        .sum();
+                    vec![center[0].clone(), Value::Int64(sum)]
+                })
+                .collect(),
+        );
+        for (v, q) in &views {
+            db.wait_for_view_commit_ts(v, db.latest_commit_ts(), Some(Duration::from_secs(10)))
+                .unwrap();
+            assert_view_matches_sql(&mut s, v, q);
+            assert_eq!(
+                rows_to_multiset(query_rows(s.execute(q).unwrap())),
+                expected
+            );
+            let rows = query_rows(
+                s.execute(&format!(
+                    "SELECT total FROM {v} WHERE id IN (4,5,6,7,8,12) ORDER BY id"
+                ))
+                .unwrap(),
+            );
+            if step < 3 {
+                let expected = if step == 1 {
+                    vec![4158, 4158, 4592, 6080, 6080, 4216]
+                } else {
+                    vec![62, 62, 496, 1984, 1984]
+                };
+                assert_eq!(
+                    rows,
+                    expected
+                        .into_iter()
+                        .map(|n| vec![Value::Int64(n)])
+                        .collect::<Vec<_>>()
+                );
+            }
+        }
+    }
+    for bad in [
+        "ORDER BY ts RANGE 1 PRECEDING",
+        "ORDER BY qty RANGE INTERVAL '1 minute' PRECEDING",
+        "ORDER BY qty,id RANGE 1 PRECEDING",
+        "ORDER BY symbol RANGE 1 PRECEDING",
+        "ORDER BY qty RANGE -1 PRECEDING",
+    ] {
+        assert!(
+            s.prepare(&format!("SELECT SUM(qty) OVER ({bad}) FROM trades"))
+                .is_err()
+        );
+    }
+    s.execute("CREATE TABLE ints (i BIGINT)").unwrap();
+    s.execute("INSERT INTO ints VALUES (1),(2),(2),(5),(NULL),(NULL)")
+        .unwrap();
+    let sql = "SELECT i,COUNT(*) OVER (ORDER BY i DESC NULLS LAST RANGE BETWEEN 1 PRECEDING AND 2 FOLLOWING) AS n FROM ints";
+    s.execute(&format!("CREATE MATERIALIZED VIEW iv AS {sql}"))
+        .unwrap();
+    s.execute("INSERT INTO ints VALUES (3),(NULL)").unwrap();
+    assert_view_matches_sql(&mut s, "iv", sql);
+    let rows = query_rows(
+        s.execute("SELECT n FROM iv ORDER BY i DESC NULLS LAST")
+            .unwrap(),
+    );
+    assert_eq!(
+        rows,
+        [2, 4, 4, 4, 3, 3, 3, 3].map(|n| vec![Value::Int64(n)])
+    );
+}
+
+#[test]
+fn recursive_temporal_window_composition_tracks_cascades_and_rollback() {
+    let dir = TestDir::new("recursive_temporal");
+    let db = Arc::new(Database::open(dir.path(), DbConfig::default()).unwrap());
+    let mut s = SqlSession::new(db.clone());
+    s.execute_batch("CREATE TABLE roots (v BIGINT);
+        CREATE TABLE edges (src BIGINT,dst BIGINT);
+        CREATE TABLE events (id BIGINT, ts TIMESTAMP NOT NULL);
+        CREATE TABLE ticks (ts TIMESTAMP NOT NULL,v BIGINT);
+        INSERT INTO roots VALUES (1);
+        INSERT INTO edges VALUES (1,2),(2,3),(3,2);
+        INSERT INTO events VALUES (1,CAST(1 AS TIMESTAMP)),(2,CAST(2 AS TIMESTAMP)),(3,CAST(3 AS TIMESTAMP));
+        INSERT INTO ticks VALUES (CAST(1 AS TIMESTAMP),1),(CAST(3 AS TIMESTAMP),4);").unwrap();
+    let reach = "WITH RECURSIVE reach(v) AS (SELECT v FROM roots UNION SELECT e.dst FROM reach r JOIN edges e ON e.src=r.v) SELECT t.id,t.ts FROM reach r JOIN events t ON r.v=t.id";
+    let temporal = "SELECT l.id,SUM(r.v) OVER (ORDER BY l.ts RANGE INTERVAL '1 microsecond' PRECEDING) AS qty FROM reached l ASOF JOIN ticks r MATCH_CONDITION (l.ts>=r.ts)";
+    s.execute(&format!("CREATE MATERIALIZED VIEW reached AS {reach}"))
+        .unwrap();
+    for mode in ["sync", "async"] {
+        s.execute(&format!(
+            "CREATE MATERIALIZED VIEW roll_{mode} REFRESH {mode} AS {temporal}"
+        ))
+        .unwrap();
+        assert!(
+            db.advance_view_event_time(&format!("roll_{mode}"), 1)
+                .is_err()
+        );
+    }
+    for edit in [
+        "BEGIN; DELETE FROM roots; ROLLBACK;",
+        "INSERT INTO ticks VALUES(CAST(2 AS TIMESTAMP),2)",
+        "DELETE FROM edges WHERE src=1",
+        "INSERT INTO edges VALUES (1,3)",
+        "DELETE FROM roots",
+    ] {
+        s.execute_batch(edit).unwrap();
+        assert_view_matches_sql(&mut s, "reached", reach);
+        db.wait_for_view_commit_ts(
+            "roll_async",
+            db.latest_commit_ts(),
+            Some(Duration::from_secs(10)),
+        )
+        .unwrap();
+        for v in ["roll_sync", "roll_async"] {
+            assert_view_matches_sql(&mut s, v, temporal);
+        }
+    }
 }

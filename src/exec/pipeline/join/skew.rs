@@ -348,7 +348,7 @@ impl HashJoinProbeOp {
                 }
                 Ok(true)
             }
-            JoinKind::Inner | JoinKind::Cross | JoinKind::Single => unreachable!(),
+            JoinKind::Inner | JoinKind::Cross | JoinKind::Single | JoinKind::Asof => unreachable!(),
         };
         cand_l.clear();
         cand_r.clear();
@@ -372,7 +372,7 @@ impl HashJoinProbeOp {
         let chunk_size = ctx.target_batch_size().max(1);
         match self.kind {
             JoinKind::Inner | JoinKind::Cross => Ok(true),
-            JoinKind::Single => unreachable!(),
+            JoinKind::Single | JoinKind::Asof => unreachable!(),
             JoinKind::Left => {
                 let mut unmatched = Vec::new();
                 for i in 0..n_left_u32 {

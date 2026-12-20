@@ -20,7 +20,52 @@ use crate::dbsp::ops::{
 use crate::error::{Error, Result};
 use crate::exec::AtomicExecutionStats;
 use crate::exec::batch::{ExecBatch, PrepareStage, StagedBatch};
-use crate::exec::keys::OrderedPrefix;
+use crate::exec::keys::{
+    EncodedKeyRange, OrderedPrefix, encode_temporal_bounds, encode_temporal_null_range,
+};
+use crate::exec::pipeline::window::range::coordinate;
+use crate::types::{DataType, Value};
+
+/// Endpoints in ascending sort coordinates (negated for DESC).
+struct ReplaySpan {
+    prefix: Vec<u8>,
+    centers: Option<(i128, i128)>,
+}
+
+impl ReplaySpan {
+    fn context(&self, order: &SortKeySpec, low: i128, high: i128) -> Result<EncodedKeyRange> {
+        let dir = SortKeyDir {
+            asc: order.asc,
+            nulls_first: order.nulls_first,
+        };
+        let Some((a, b)) = self.centers else {
+            return Ok(encode_temporal_null_range(&self.prefix, dir, false));
+        };
+        let (a, b) = if order.asc {
+            (a + low, b + high)
+        } else {
+            (-b - high, -a - low)
+        };
+        let val = |v: i128| match order.expr.runtime_type() {
+            Some(DataType::Int32) => {
+                Value::Int32(v.clamp(i32::MIN as i128, i32::MAX as i128) as i32)
+            }
+            Some(DataType::UInt64) => Value::UInt64(v.clamp(0, u64::MAX as i128) as u64),
+            Some(DataType::Timestamp) => {
+                Value::Timestamp(v.clamp(i64::MIN as i128, i64::MAX as i128) as i64)
+            }
+            _ => Value::Int64(v.clamp(i64::MIN as i128, i64::MAX as i128) as i64),
+        };
+        encode_temporal_bounds(
+            &self.prefix,
+            dir,
+            Some((&val(a), true)),
+            Some((&val(b), true)),
+            false,
+        )
+        .ok_or_else(|| Error::InvalidSchema("invalid context range".into()))
+    }
+}
 use crate::exec::pipeline::ExecContext;
 use crate::exec::pipeline::sort::{SortKeySpec, encode_order_keys, encode_partition_keys};
 use crate::exec::pipeline::window::{
@@ -54,9 +99,9 @@ pub struct SpineWindowOp {
     input_schema: SchemaRef,
     output_schema: SchemaRef,
     partition_by: Vec<VecExpr>,
-    order_by: Vec<SortKeySpec>,
-    funcs: Vec<VecWindowFunc>,
-    prefix: OrderedPrefix,
+    pub(crate) order_by: Vec<SortKeySpec>,
+    pub(crate) funcs: Vec<VecWindowFunc>,
+    pub(crate) prefix: OrderedPrefix,
     spine: ColumnarSpine,
     /// Runs once at the start of the next partition replay (`eval_partition_snapshot`), before
     /// the replay's first cancellation check.
@@ -83,7 +128,7 @@ impl SpineWindowOp {
         funcs: Vec<VecWindowFunc>,
         factory: &SpineFactory,
     ) -> Result<Self> {
-        validate_window_funcs(&input_schema, &output_schema, &funcs)?;
+        validate_window_funcs(&input_schema, &output_schema, &funcs, &order_by)?;
 
         let prefix = OrderedPrefix::partition(&partition_by, &[]);
         let key_spec = prefix.spine(order_by.iter().map(|ob| SortKeyDir {
@@ -148,10 +193,34 @@ impl SpineWindowOp {
         Ok(Some((eb.clone(), enc)))
     }
 
+    /// Union of all local dependencies, including the center itself.
+    pub(crate) fn influence(&self) -> Option<(i128, i128)> {
+        use crate::sql::binder::{WindowFrameUnits, WindowFuncKind::*};
+        if !self.funcs.iter().any(|f| f.frame.has_range_offset()) {
+            return None;
+        }
+        let (mut lo, mut hi) = (0, 0);
+        for f in &self.funcs {
+            if f.frame.units == WindowFrameUnits::Rows
+                || matches!(f.func, RowNumber | Rank | DenseRank | Lag | Lead)
+            {
+                return None;
+            }
+            let (a, b) = (f.frame.start.distance()?, f.frame.end.distance()?);
+            if a <= b {
+                lo = lo.min(a);
+                hi = hi.max(b);
+            }
+        }
+        Some((lo, hi))
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn eval_partition_snapshot(
         &self,
         snap: &SpineSnapshot,
         part_prefix: &[u8],
+        span: Option<&ReplaySpan>,
         sign: i64,
         factory: &SpineFactory,
         consolidator: &mut crate::dbsp::ops::DeltaConsolidator,
@@ -182,6 +251,9 @@ impl SpineWindowOp {
 
         let mut win_part = WindowPartition::new(&ctx);
         let mut has_rows = false;
+        let mut first = 0usize;
+        let mut last = 0usize;
+        let mut count = 0usize;
         let run_read_bytes: usize = snap
             .runs()
             .iter()
@@ -199,7 +271,11 @@ impl SpineWindowOp {
             .clamp(8 * 1024, 128 * 1024)
             .min((factory.memory.limit_bytes() / 4).max(1));
         {
-            let mut iter = if part_prefix.is_empty() {
+            let mut iter = if let Some(span) = span {
+                let (lo, hi) = self.influence().unwrap();
+                let range = span.context(&self.order_by[0], lo, hi)?;
+                snap.seek_range_iter(&range.lo, range.hi.as_deref(), cancelled)?
+            } else if part_prefix.is_empty() {
                 snap.scan_all(cancelled)?
             } else {
                 snap.seek_prefix_iter(part_prefix, cancelled)?
@@ -225,13 +301,34 @@ impl SpineWindowOp {
                         break;
                     };
                     if !chunk.is_empty() {
+                        if let Some(span) = span {
+                            let order = &self.order_by[0];
+                            let col = order.expr.eval(&chunk.batch, &[])?;
+                            for row in 0..chunk.num_rows() {
+                                let v = coordinate(col.value_at(row)?, order.asc)?;
+                                if match (v, span.centers) {
+                                    (None, None) => true,
+                                    (Some(v), Some((a, b))) => a <= v && v <= b,
+                                    _ => false,
+                                } {
+                                    if last == 0 {
+                                        first = count;
+                                    }
+                                    last = count + 1;
+                                }
+                                count += 1;
+                            }
+                        }
                         has_rows = true;
+
+                        #[cfg(test)]
+                        crate::exec::profile::count("window_replayed_rows", chunk.num_rows());
                         win_part.push(chunk, &ctx)?;
                     }
                 }
             }
         }
-        if !has_rows {
+        if !has_rows || (span.is_some() && last == 0) {
             return Ok(());
         }
 
@@ -240,6 +337,7 @@ impl SpineWindowOp {
             output_schema: &self.output_schema,
             order_by: &self.order_by,
             funcs: &self.funcs,
+            centers: span.map(|_| first..last),
         };
         let flush_bytes_cap = (factory.memory.limit_bytes() / 16)
             .clamp(16 * 1024, 128 * 1024)
@@ -418,18 +516,84 @@ impl SpineWindowOp {
         }
 
         let mut consolidator = factory.create_temp_consolidator(Arc::clone(&self.output_schema));
-        if self.partition_by.is_empty() {
+        if let Some((low, high)) = self.influence() {
+            let order = &self.order_by[0];
+            let mut changes = staged_delta_snap.scan_all(cancelled)?;
+            let mut active: Option<ReplaySpan> = None;
+            let mut held = factory.memory.reserve_with_kind(
+                "window_replay_span",
+                ReservationKind::Spine,
+                None,
+            );
+            let mut replay = |span: &ReplaySpan| -> Result<()> {
+                for (snap, sign) in [(&old_snap, -1), (&new_snap, 1)] {
+                    self.eval_partition_snapshot(
+                        snap,
+                        &span.prefix,
+                        Some(span),
+                        sign,
+                        factory,
+                        &mut consolidator,
+                        cancelled,
+                    )?;
+                }
+                Ok(())
+            };
+            // Changes are already in partition and order sequence, so at most
+            // one merged inverse interval is pending, even across run blocks.
+            while let Some((batch, keys)) = changes.next_batch()? {
+                let col = order.expr.eval(&batch.batch, &[])?;
+                for row in 0..batch.num_rows() {
+                    let prefix = self.prefix.extract(keys.key_at(row))?;
+                    let centers =
+                        coordinate(col.value_at(row)?, order.asc)?.map(|t| (t - high, t - low));
+                    if let Some(prev) = active.as_mut()
+                        && prev.prefix == prefix
+                    {
+                        match (&mut prev.centers, centers) {
+                            (None, None) => continue,
+                            (Some((_, end)), Some((a, b))) if a <= *end + 1 => {
+                                *end = (*end).max(b);
+                                continue;
+                            }
+                            _ => {}
+                        }
+                    }
+                    if let Some(prev) = active.take() {
+                        replay(&prev)?;
+                    }
+                    held.resize(prefix.len() + size_of::<ReplaySpan>())?;
+                    active = Some(ReplaySpan {
+                        prefix: prefix.to_vec(),
+                        centers,
+                    });
+                }
+            }
+            drop(changes);
+            if let Some(span) = active {
+                replay(&span)?;
+            }
+        } else if self.partition_by.is_empty() {
             drop(staged_delta_snap);
             // Single global partition.
             self.eval_partition_snapshot(
                 &old_snap,
                 &[],
+                None,
                 -1,
                 factory,
                 &mut consolidator,
                 cancelled,
             )?;
-            self.eval_partition_snapshot(&new_snap, &[], 1, factory, &mut consolidator, cancelled)?;
+            self.eval_partition_snapshot(
+                &new_snap,
+                &[],
+                None,
+                1,
+                factory,
+                &mut consolidator,
+                cancelled,
+            )?;
         } else {
             // Collect distinct touched partition prefixes into a bounded ephemeral spine (or small
             // RAM vec) and drop `staged_delta_snap` / its scan cursor BEFORE evaluating partitions
@@ -533,6 +697,7 @@ impl SpineWindowOp {
                     self.eval_partition_snapshot(
                         &old_snap,
                         &owned_prefix,
+                        None,
                         -1,
                         factory,
                         &mut consolidator,
@@ -541,6 +706,7 @@ impl SpineWindowOp {
                     self.eval_partition_snapshot(
                         &new_snap,
                         &owned_prefix,
+                        None,
                         1,
                         factory,
                         &mut consolidator,

@@ -18,6 +18,7 @@ pub(super) fn emit_unmatched_left_rows(
     let rows = indices.iter().copied();
     match kind {
         JoinKind::Inner | JoinKind::Cross | JoinKind::Semi => Ok(true),
+        JoinKind::Asof => unreachable!("ASOF join executes via TemporalJoinProbeOp"),
         JoinKind::Anti => for_each_left_index_chunk(left_batch, rows, chunk_size, ctx, |slice| {
             let out = if left_batch.num_columns() == 0 {
                 ExecBatch::new(zero_col_record_batch(

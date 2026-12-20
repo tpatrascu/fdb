@@ -58,7 +58,7 @@ Type mapping is implemented in `sql_data_type_to_fdb` ([`src/sql/types.rs`](../s
 | `VarChar` | `VARCHAR`, `TEXT`, `STRING`, `CHAR`, `CHARACTER`, `CHARACTER VARYING`, `CHAR VARYING`, `NVARCHAR` | `Utf8View` | 16 bytes (`ByteView`) | Unbounded UTF-8; length modifiers like `VARCHAR(64)` are parsed and ignored |
 | `VarBytes` | `VARBINARY`, `BINARY`, `BYTEA`, `BLOB`, `BYTES`, `VARBYTES` | `BinaryView` | 16 bytes (`ByteView`) | Arbitrary byte slices; supports hex literals `X'deadbeef'` |
 
-> **SQL types not supported:** `DECIMAL` / `NUMERIC`, `DATE`, `TIME`, `INTERVAL`, `UUID`, `JSON` / `JSONB`, arrays, enums, and composite types are rejected at bind time with `Error::SqlPlan`.
+> **SQL types not supported:** `DECIMAL` / `NUMERIC`, `DATE`, `TIME`, stored `INTERVAL`, `UUID`, `JSON` / `JSONB`, arrays, enums, and composite types are rejected at bind time with `Error::SqlPlan`.
 
 ### 3.2 Literals & Positional Parameters
 
@@ -440,7 +440,7 @@ join_clause :=
 
 Key query semantics:
 
-- **CTEs (`WITH`):** Non-recursive CTEs only; a later CTE may reference earlier CTEs in the same `WITH` list. A CTE referenced multiple times is materialized once into a spool (`CteSpool`) and replayed.
+- **CTEs (`WITH`):** A later CTE may reference earlier CTEs in the same `WITH` list. A CTE referenced multiple times is materialized once into a spool (`CteSpool`) and replayed.
 - **Joins:** Supports `INNER JOIN`, `LEFT [OUTER] JOIN`, `CROSS JOIN`, and comma-separated `FROM a, b` (desugared to `CROSS JOIN`). Mixing comma-joins with explicit `JOIN` in the same `FROM` clause is rejected.
 - **Subqueries:** Supported in `WHERE`, `HAVING`, `SELECT`, `INNER JOIN ON`, `LEFT JOIN ON`, and `ORDER BY`:
   - Scalar subqueries `(SELECT ...)` (must return 1 column; returning >1 row at runtime raises `Error::SqlExec`; 0 rows yields `NULL`).
@@ -523,12 +523,33 @@ All scalar expressions are bound in [`src/sql/binder/mod.rs`](../src/sql/binder/
 
 `fdb` provides the `TIMESTAMP` data type (microseconds since `1970-01-01 00:00:00 UTC`), ISO-8601 parsing/formatting via `CAST` and `TIMESTAMP '...'` typed literals (see [§4.3](#43-explicit-casting--coercion-matrix)), and implicit `TIMESTAMP` ↔ ISO-8601 `VARCHAR` comparisons (see [§4.2](#42-exact-numeric-comparisons--ieee-754-total-ordering)).
 
-**Built-in date/time functions** (such as `NOW()`, `CURRENT_TIMESTAMP`, `EXTRACT()`, `DATE_PART()`, `DATE_TRUNC()`, `DATE_ADD()`, and `INTERVAL` arithmetic) are **not implemented**. To perform timestamp offset arithmetic, cast to `INT64` microseconds, add or subtract the offset, and cast back to `TIMESTAMP`:
+Fixed durations accept signed decimal quantities in microseconds, milliseconds, seconds, minutes, hours or days. A day is 86,400 seconds. Calendar units and fractions of a microsecond are rejected. Timestamp differences and standalone durations yield signed `BIGINT` microseconds. A projected duration becomes an ordinary integer across a query boundary. Checked arithmetic reports overflow on active rows.
 
 ```sql
-SELECT CAST(CAST(TIMESTAMP '2026-05-01 12:30:00' AS INT64) + 3600000000 AS TIMESTAMP) AS plus_1h;
--- Result: 2026-05-01 13:30:00
+SELECT TIMESTAMP '2026-05-01 12:30:00' + INTERVAL '1 hour' AS plus_1h;
+
+WITH RECURSIVE reach(v) AS (
+  SELECT v FROM roots
+  UNION
+  SELECT e.dst FROM reach r JOIN edges e ON e.src = r.v
+)
+SELECT v FROM reach;
+
+SELECT l.id, r.id AS rid, l.ts - r.ts AS age_us
+FROM trades l JOIN quotes r ON l.symbol = r.symbol
+ AND r.ts >= l.ts - INTERVAL '2 minutes' AND r.ts <= l.ts;
+
+SELECT l.id, r.id AS rid FROM trades l ASOF JOIN quotes r
+  MATCH_CONDITION (l.ts >= r.ts) ON l.symbol = r.symbol;
+
+SELECT id, SUM(qty) OVER (PARTITION BY symbol ORDER BY ts
+  RANGE BETWEEN INTERVAL '2 minutes' PRECEDING AND INTERVAL '1 minute' FOLLOWING)
+FROM trades;
 ```
+
+A recursive CTE has one anchor and one linear, positive step. The anchor fixes column types. Use explicit casts for ambiguous anchors or widening. `UNION` discovers each full row once. `UNION ALL` preserves paths and requires termination within 10,000 nonempty rounds. Mutual recursion, multiple feedback references, aggregation, outer joins and windows on the feedback path are rejected.
+
+ASOF preserves each left occurrence. The greatest non-NULL right timestamp at or before the left time wins. Ties use the greatest canonical right row in bound user-column order, including unprojected columns. Identical copies yield one winner. Missing matches and NULL left times yield NULL right fields. Reverse the operands with `<=` for the same match. Use equality or `IS NOT DISTINCT FROM` keys, or omit `ON` for a global timeline. Extra winner filters and forward matches are unsupported. Band joins return all matching pairs with their multiplicities.
 
 ### 6.5 Aggregate Functions
 
@@ -596,7 +617,7 @@ window_func(...) OVER (
 - **Default frame without `ORDER BY`:** `ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING` (entire partition).
 - **Short form (`ROWS frame_start` / `RANGE frame_start`):** Sets `frame_end` to `CURRENT ROW`.
 - **Allowed bounds for `ROWS`:** `UNBOUNDED PRECEDING`, `<n> PRECEDING`, `CURRENT ROW`, `<n> FOLLOWING`, `UNBOUNDED FOLLOWING`, where `<n>` is a constant non-negative integer expression.
-- **Allowed bounds for `RANGE`:** `UNBOUNDED PRECEDING`, `CURRENT ROW`, `UNBOUNDED FOLLOWING` only (numeric/interval `RANGE` offsets are rejected at bind time).
+- **Allowed bounds for `RANGE`:** `UNBOUNDED PRECEDING`, `CURRENT ROW`, `UNBOUNDED FOLLOWING`, and nonnegative constant `PRECEDING` or `FOLLOWING` distances. Distances require one integral sort key for integer offsets or one `TIMESTAMP` for interval offsets. Bounds follow sort direction, include peers and use widened arithmetic. A NULL center with finite bounds sees only NULL peers.
 - **Invalid bound combinations** (such as `UNBOUNDED FOLLOWING` as start, `UNBOUNDED PRECEDING` as end, or `CURRENT ROW` to `<n> PRECEDING`) are rejected at bind time.
 - **Allowed clauses:** Window functions are allowed in `SELECT` and `ORDER BY` (including over post-aggregate expressions in grouped queries), and rejected in `WHERE`, `GROUP BY`, `HAVING`, `JOIN ON`, and nested inside another window function.
 
@@ -741,11 +762,11 @@ See [TRANSACTIONS.md](TRANSACTIONS.md) and [ERRORS.md](ERRORS.md) for isolation 
 - **Joins:** Multi-way joins, self-joins, `INNER`, `CROSS`, `LEFT OUTER`, `SEMI`, and `ANTI` joins (including decorrelated `EXISTS` / `IN` / `NOT EXISTS` subqueries), composite keys, cross-numeric and `Timestamp`/`VarChar` keys, `IS NOT DISTINCT FROM`, and residual predicates.
 - **Aggregates & `HAVING`:** `GROUP BY` (including arbitrary expressions), ungrouped global aggregates (exact SQL empty-table row semantics), `HAVING`, `COUNT(*)`, `COUNT(expr)`, `SUM` (`Int32`/`Int64`/`UInt64`/`Float32`/`Float64` with checked integer overflow and retraction-exact float sums), `AVG`, `MIN`, `MAX`, and `DISTINCT` inside aggregates (`COUNT(DISTINCT x)`, `SUM(DISTINCT x)`, etc.).
 - **Window functions:** `ROW_NUMBER`, `RANK`, `DENSE_RANK`, `LAG`, `LEAD`, `FIRST_VALUE`, `LAST_VALUE`, and running `SUM`/`COUNT`/`AVG`/`MIN`/`MAX` over `ROWS` or standard `RANGE` frames (including out-of-core spilled partition replay).
-- **Bounded Top-K & CTEs:** `ORDER BY ... LIMIT K [OFFSET M]`, multi-reference non-recursive `WITH` CTEs, and derived tables.
+- **Bounded Top-K & CTEs:** `ORDER BY ... LIMIT K [OFFSET M]`, multi-reference CTEs and linear recursive CTEs, and derived tables.
 - **Cascading & Async views:** `REFRESH SYNC` views can depend on other `REFRESH SYNC` views (maintained in strict topological order at commit Stage 3); `REFRESH ASYNC` views spawn a background worker tailing `CdcReader` (enabling selective base-table CDC automatically for their transitive source tables under default `CdcCaptureMode::Auto`, and disabling unshared tables automatically when dropped) and can depend on any existing view.
 - **Inspection & streaming:** Inspect plans with `EXPLAIN DBSP <sql>`, query lock-free via `SELECT ... FROM view_name` (`SpineScanSource`), inspect metadata via `SHOW TABLES` / `DESCRIBE`, wait on async catch-up via `Database::wait_for_view_commit_ts`, and subscribe to view deltas via `Database::open_view_cdc_reader` / `open_view_cdc_reader_with_snapshot`.
 
-Constructs that cannot be maintained incrementally (unbounded `ORDER BY` without `LIMIT`, `OFFSET` without `LIMIT`, `_row_id`, query parameters `$1`, scalar subqueries `Join(Single)`, expression-position `Join(Mark)`, numeric `RANGE` window frames, and `REFRESH SYNC` depending on `REFRESH ASYNC`) are rejected upfront with `Error::ViewNotIncremental`.
+Constructs that cannot be maintained incrementally (unbounded `ORDER BY` without `LIMIT`, `OFFSET` without `LIMIT`, `_row_id`, query parameters `$1`, scalar subqueries `Join(Single)`, expression-position `Join(Mark)`, and `REFRESH SYNC` depending on `REFRESH ASYNC`) are rejected upfront with `Error::ViewNotIncremental`.
 
 **Lifecycle:** Creating a view seeds it from a consistent MVCC snapshot at the current `commit_ts`. The view and its contents survive restarts, including crashes. `CHECKPOINT` also saves the state of all views, which shortens the next open. See [Keep views across restarts](DBSP_ZSETS.md#keep-views-across-restarts). A view's output columns are fixed at creation: `ALTER TABLE ADD COLUMN` on a source table preserves existing view bindings and continues maintaining them cleanly.
 
@@ -759,11 +780,11 @@ The SQL binder ([`src/sql/binder/mod.rs`](../src/sql/binder/mod.rs)), IR lowerin
 | :--- | :--- |
 | **DDL & Constraints** | `CREATE VIEW` (non-materialized views); `CREATE TABLE` with table-level `CHECK` or `FOREIGN KEY` constraints; `UNIQUE NULLS NOT DISTINCT`; `DEFERRABLE` / `INITIALLY DEFERRED` / `NOT ENFORCED` constraints; `PRIMARY KEY` / `UNIQUE` / `CREATE INDEX` `INCLUDE (...)`; `ALTER TABLE` operations other than a single `ADD COLUMN` (no `DROP COLUMN`, `RENAME`, `ALTER COLUMN`, or adding constraints via `ALTER TABLE`); `DROP` of multiple objects in one statement; `CREATE INDEX` with non-`BTREE` `USING` methods, `DESC`, `NULLS FIRST`, expressions, operator classes, partial `WHERE` predicates, or `CONCURRENTLY`; `TRUNCATE TABLE`; `CREATE SCHEMA` / multi-schema namespaces; `CREATE SEQUENCE`; triggers; stored procedures. |
 | **DML** | `UPDATE ... FROM` / `UPDATE` with `JOIN`; `DELETE ... USING` / multi-table `DELETE`; tuple assignments (`SET (a, b) = (1, 2)`); `MERGE`; `COPY`; partial index predicates in `ON CONFLICT (...) WHERE ...`; `ON DUPLICATE KEY UPDATE` (use `ON CONFLICT`); `INSERT` / `UPDATE` / `DELETE` targeting a materialized view. |
-| **Queries & Joins** | `WITH RECURSIVE`; `RIGHT [OUTER] JOIN`; `FULL [OUTER] JOIN`; `NATURAL JOIN`; `JOIN ... USING (...)`; `LATERAL` derived tables; mixing comma-joins with explicit `JOIN`s; `DISTINCT ON (...)`; `INTERSECT ALL` and `EXCEPT ALL`; `GROUP BY ALL` / `ROLLUP` / `CUBE` / `GROUPING SETS`; `ORDER BY ALL`; table-valued functions, `WITH ORDINALITY`, `TABLESAMPLE`, time-travel / `VERSION`, `PARTITION`, `JSON` paths, `WITH` hints, index directives, and `ONLY`/`*` inheritance modifiers in `FROM`; `SELECT *` / `t.*` in grouped queries; subqueries inside `CROSS JOIN` or non-`INNER`/`LEFT` `JOIN ON`; `FOR UPDATE` / `FOR SHARE` row locking. |
-| **Aggregates & Windows** | Aggregate `FILTER (WHERE ...)` and window `FILTER (WHERE ...)`; `IGNORE NULLS` / `RESPECT NULLS`; named `WINDOW w AS (...)` clauses; `DISTINCT` inside window functions; `GROUPS` window frames; `RANGE` window frames with numeric or interval offsets; `NTILE`, `PERCENT_RANK`, `CUME_DIST`, `NTH_VALUE`, `STRING_AGG`, `ARRAY_AGG`, `STDDEV`, `VARIANCE`. |
-| **Expressions & Functions** | Date/time functions (`NOW`, `EXTRACT`, `DATE_TRUNC`, `INTERVAL`); math functions beyond `ABS` (`ROUND`, `FLOOR`, `CEIL`, `POWER`, `SQRT`, `MOD` function — use `%` operator); string functions beyond `LOWER`/`UPPER`/`LENGTH`/`SUBSTRING`/`TRIM`/`CONCAT` (no `REPLACE`, `SPLIT_PART`, `POSITION`, `LPAD`/`RPAD`, regex `~`/`SIMILAR TO`); bitwise operators (`&`, `\|`, `^`, `<<`, `>>`); `?` / `:name` parameter placeholders (use `$1`, `$2`, ...); 3+ part compound identifiers (`schema.table.col`). |
+| **Queries & Joins** | mutual and nonlinear recursion, `RIGHT [OUTER] JOIN`; `FULL [OUTER] JOIN`; `NATURAL JOIN`; `JOIN ... USING (...)`; `LATERAL` derived tables; mixing comma-joins with explicit `JOIN`s; `DISTINCT ON (...)`; `INTERSECT ALL` and `EXCEPT ALL`; `GROUP BY ALL` / `ROLLUP` / `CUBE` / `GROUPING SETS`; `ORDER BY ALL`; table-valued functions, `WITH ORDINALITY`, `TABLESAMPLE`, time-travel / `VERSION`, `PARTITION`, `JSON` paths, `WITH` hints, index directives, and `ONLY`/`*` inheritance modifiers in `FROM`; `SELECT *` / `t.*` in grouped queries; subqueries inside `CROSS JOIN` or non-`INNER`/`LEFT` `JOIN ON`; `FOR UPDATE` / `FOR SHARE` row locking. |
+| **Aggregates & Windows** | Aggregate `FILTER (WHERE ...)` and window `FILTER (WHERE ...)`; `IGNORE NULLS` / `RESPECT NULLS`; named `WINDOW w AS (...)` clauses; `DISTINCT` inside window functions; `GROUPS` window frames; `NTILE`, `PERCENT_RANK`, `CUME_DIST`, `NTH_VALUE`, `STRING_AGG`, `ARRAY_AGG`, `STDDEV`, `VARIANCE`. |
+| **Expressions & Functions** | Date/time functions (`NOW`, `EXTRACT`, `DATE_TRUNC`); math functions beyond `ABS` (`ROUND`, `FLOOR`, `CEIL`, `POWER`, `SQRT`, `MOD` function — use `%` operator); string functions beyond `LOWER`/`UPPER`/`LENGTH`/`SUBSTRING`/`TRIM`/`CONCAT` (no `REPLACE`, `SPLIT_PART`, `POSITION`, `LPAD`/`RPAD`, regex `~`/`SIMILAR TO`); bitwise operators (`&`, `\|`, `^`, `<<`, `>>`); `?` / `:name` parameter placeholders (use `$1`, `$2`, ...); 3+ part compound identifiers (`schema.table.col`). |
 | **Transactions & `EXPLAIN`** | Nested transactions / `SAVEPOINT` / `RELEASE SAVEPOINT` / `ROLLBACK TO`; DDL, `VACUUM`, or `CHECKPOINT` inside an open transaction; `EXPLAIN ANALYZE`, `EXPLAIN VERBOSE`, `EXPLAIN QUERY PLAN`, `EXPLAIN ESTIMATE`, `EXPLAIN FORMAT ...`, `EXPLAIN (...)` options, and nested `EXPLAIN`. |
-| **Materialized Views** | Non-incremental constructs (`Error::ViewNotIncremental`): unbounded `ORDER BY` without `LIMIT`, `OFFSET` without `LIMIT`, `_row_id`, query parameters `$1`, scalar subqueries (`Join(Single)`), expression-position mark joins (`Join(Mark)`), numeric `RANGE` window frames, `REFRESH SYNC` depending on `REFRESH ASYNC`; manual `REFRESH MATERIALIZED VIEW` statement; durable persistence across `Database::open` (Phase 6). |
+| **Materialized Views** | Non-incremental constructs (`Error::ViewNotIncremental`): unbounded `ORDER BY` without `LIMIT`, `OFFSET` without `LIMIT`, `_row_id`, query parameters `$1`, scalar subqueries (`Join(Single)`), expression-position mark joins (`Join(Mark)`), `REFRESH SYNC` depending on `REFRESH ASYNC`; manual `REFRESH MATERIALIZED VIEW` statement. |
 
 ---
 

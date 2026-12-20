@@ -40,6 +40,11 @@ enum InljTileState {
 impl InljTileState {
     fn new(kind: JoinKind, n_left: usize) -> Result<Self> {
         Ok(match kind {
+            JoinKind::Asof => {
+                return Err(Error::Unsupported(
+                    "ASOF join requires TemporalJoinProbeOp".into(),
+                ));
+            }
             JoinKind::Inner | JoinKind::Cross => Self::InnerOrCross,
             JoinKind::Left => Self::Left {
                 matched: vec![false; n_left],

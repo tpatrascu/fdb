@@ -1627,6 +1627,7 @@ fn f014_wide_cancelled_join_pair_stages_o1_rows() {
         Arc::clone(&right_schema),
         keys,
         Vec::new(),
+        None,
         &factory,
     )
     .unwrap();
@@ -1673,6 +1674,7 @@ fn f014_wide_cancelled_join_pair_stages_o1_rows() {
         right_schema.clone(),
         JoinKeySpec::empty(),
         vec![VecExpr::Literal(Value::Bool(false))],
+        None,
         &factory,
     )
     .unwrap();
@@ -2027,4 +2029,126 @@ fn f022_hot_prefix_minmax_and_joins_decode_o1_blocks() {
             "Left join hot-prefix right delta decoded {decoded} blocks on 10k-row right prefix (expected O(1) <= 8)"
         );
     }
+}
+
+#[test]
+fn p7_5_fixed_point_cancellation_and_budget_leave_live_state_untouched() {
+    use crate::dbsp::ops::fixed_point::{FixedPointOp, InnerJoinSpec, InnerStepOp};
+    use crate::exec::pipeline::recursive::with_max_recursion_rounds;
+    use crate::exec::vec_expr::VecExpr;
+
+    let (_dir, factory) = make_factory(8 << 20, 32 * 1024);
+    let node_schema = Arc::new(Schema::new(vec![Field::new(
+        "n",
+        ArrowDataType::Int64,
+        true,
+    )]));
+    let edge_schema = Arc::new(Schema::new(vec![
+        Field::new("src", ArrowDataType::Int64, true),
+        Field::new("dst", ArrowDataType::Int64, true),
+    ]));
+    let joined_schema = Arc::new(Schema::new(vec![
+        Field::new("n", ArrowDataType::Int64, true),
+        Field::new("src", ArrowDataType::Int64, true),
+        Field::new("dst", ArrowDataType::Int64, true),
+    ]));
+
+    let key_spec = JoinKeySpec {
+        left_exprs: vec![VecExpr::Column {
+            index: 0,
+            name: "n".into(),
+            data_type: DataType::Int64,
+        }],
+        right_exprs: vec![VecExpr::Column {
+            index: 0,
+            name: "src".into(),
+            data_type: DataType::Int64,
+        }],
+        null_safe: vec![false],
+        bloom_types: Some(vec![DataType::Int64]),
+    };
+
+    let mut op = FixedPointOp::new(
+        "reach".to_string(),
+        true,
+        false,
+        Arc::clone(&node_schema),
+        Arc::clone(&node_schema),
+        vec![
+            InnerStepOp::Join { join_idx: 0 },
+            InnerStepOp::Project {
+                exprs: vec![VecExpr::Column {
+                    index: 2,
+                    name: "dst".into(),
+                    data_type: DataType::Int64,
+                }],
+                output_types: vec![DataType::Int64],
+                output_schema: Arc::clone(&node_schema),
+            },
+        ],
+        vec![InnerJoinSpec {
+            captured_idx: 0,
+            self_is_left: true,
+            kind: JoinKind::Inner,
+            keys: key_spec,
+            residual: Vec::new(),
+            self_in_schema: Arc::clone(&node_schema),
+            side_schema: Arc::clone(&edge_schema),
+            joined_schema,
+        }],
+        &factory,
+    )
+    .unwrap();
+
+    // Seed roots = {1}, edges = {1->2, 2->3}.
+    let b0 = batch_to_snap(
+        &factory,
+        &make_batch(&node_schema, &[(vec![Value::Int64(1)], 1)]),
+    );
+    let e0 = batch_to_snap(
+        &factory,
+        &make_batch(
+            &edge_schema,
+            &[
+                (vec![Value::Int64(1), Value::Int64(2)], 1),
+                (vec![Value::Int64(2), Value::Int64(3)], 1),
+            ],
+        ),
+    );
+    let step0 = op.prepare_step(&b0, &[&e0], &factory).unwrap();
+    let mut retired = RetireSlots::with_capacity(step0.retired_spine_count());
+    let out0 = op.apply_prepared_into(step0, &mut retired);
+    assert_eq!(snap_to_multiset(&out0).len(), 3);
+
+    // Budget enforcement: adding 3->4 exceeds limit=3 and MUST leave live spines untouched.
+    let empty_b = factory.empty_snapshot(Arc::clone(&node_schema));
+    let e_ext = batch_to_snap(
+        &factory,
+        &make_batch(&edge_schema, &[(vec![Value::Int64(3), Value::Int64(4)], 1)]),
+    );
+    let err = with_max_recursion_rounds(3, || op.prepare_step(&empty_b, &[&e_ext], &factory));
+    assert!(matches!(
+        err,
+        Err(Error::RecursionLimitExceeded {
+            ref cte,
+            rounds: 4,
+            limit: 3
+        }) if cte == "reach"
+    ));
+
+    // Mid-step cancellation: set cancel token, verify Error::Cancelled and non-mutation.
+    factory.cancellation().store(true, Ordering::Release);
+    let err = op.prepare_step(&empty_b, &[&e_ext], &factory);
+    assert!(matches!(err, Err(Error::Cancelled)));
+    factory.cancellation().store(false, Ordering::Release);
+
+    // Retrying with default budget succeeds and emits only {4: +1} (proving prior failures
+    // left live spines completely untouched).
+    let step1 = op.prepare_step(&empty_b, &[&e_ext], &factory).unwrap();
+    let mut retired = RetireSlots::with_capacity(step1.retired_spine_count());
+    let out1 = op.apply_prepared_into(step1, &mut retired);
+    assert_eq!(
+        snap_to_multiset(&out1),
+        BTreeMap::from([(vec![crate::types::OrdValue(Value::Int64(4))], 1)])
+    );
 }

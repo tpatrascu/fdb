@@ -588,6 +588,7 @@ impl SpillKeyFamilies {
 }
 
 pub(crate) struct SortRunKeys<'a> {
+    pub(crate) tie_rows: bool,
     pub(crate) partition_by: &'a [VecExpr],
     pub(crate) order_by: &'a [SortKeySpec],
     pub(crate) order_families: &'a Mutex<SpillKeyFamilies>,
@@ -629,6 +630,18 @@ impl SortRunKeys<'_> {
                 Some(memory),
                 Some((self.order_families, idx)),
             )?;
+        }
+        if self.tie_rows {
+            let bytes = crate::exec::spill::record_batch_memory_bytes(batch)
+                .saturating_mul(3)
+                .saturating_add(batch.num_rows() * 48);
+            memory.try_grow(bytes)?;
+            for (key, tie) in keys
+                .iter_mut()
+                .zip(crate::index::key::encode_row_key_columns(batch)?)
+            {
+                key.extend(tie);
+            }
         }
         Ok(keys)
     }
@@ -1088,6 +1101,7 @@ impl SortSink {
 
     fn keys(&self) -> SortRunKeys<'_> {
         SortRunKeys {
+            tie_rows: false,
             partition_by: &[],
             order_by: &self.order_by,
             order_families: &self.order_families,

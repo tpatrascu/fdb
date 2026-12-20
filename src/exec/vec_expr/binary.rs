@@ -222,6 +222,149 @@ pub(super) fn eval_bool_chain<'a>(
 // Checked Vectorized Arithmetic
 // =========================================================================
 
+pub(super) fn eval_binary_ts_arith(
+    lhs: ColumnarValue,
+    op: BinaryOp,
+    rhs: ColumnarValue,
+    len: usize,
+) -> Result<ColumnarValue> {
+    if matches!(lhs, ColumnarValue::Scalar(Value::Null))
+        || matches!(rhs, ColumnarValue::Scalar(Value::Null))
+    {
+        return Ok(ColumnarValue::Scalar(Value::Null));
+    }
+
+    if let (ColumnarValue::Scalar(a), ColumnarValue::Scalar(b)) = (&lhs, &rhs) {
+        return Ok(ColumnarValue::Scalar(eval_ts_arith_scalar(a, op, b)?));
+    }
+
+    if matches!(lhs, ColumnarValue::Dynamic(_)) || matches!(rhs, ColumnarValue::Dynamic(_)) {
+        let mut out = Vec::with_capacity(len);
+        for i in 0..len {
+            let lv = lhs.value_at(i)?;
+            let rv = rhs.value_at(i)?;
+            out.push(eval_ts_arith_scalar(&lv, op, &rv)?);
+        }
+        return Ok(ColumnarValue::Dynamic(out));
+    }
+
+    let Some(ta) = lhs.data_type() else {
+        return Ok(ColumnarValue::Scalar(Value::Null));
+    };
+    let Some(tb) = rhs.data_type() else {
+        return Ok(ColumnarValue::Scalar(Value::Null));
+    };
+
+    let result_type = match (op, ta, tb) {
+        (BinaryOp::TsAdd, DataType::Timestamp, DataType::Int64)
+        | (BinaryOp::TsAdd, DataType::Int64, DataType::Timestamp)
+        | (BinaryOp::TsSub, DataType::Timestamp, DataType::Int64) => Some(DataType::Timestamp),
+        (BinaryOp::TsDiff, DataType::Timestamp, DataType::Timestamp) => Some(DataType::Int64),
+        _ => None,
+    };
+
+    let Some(result_type) = result_type else {
+        let pair_nulls = match (&lhs, &rhs) {
+            (ColumnarValue::Array(a), ColumnarValue::Array(b)) => {
+                NullBuffer::union(a.nulls(), b.nulls())
+            }
+            (ColumnarValue::Array(a), _) | (_, ColumnarValue::Array(a)) => a.nulls().cloned(),
+            _ => unreachable!(),
+        };
+        if pair_nulls
+            .as_ref()
+            .is_some_and(|nulls| nulls.null_count() == len)
+        {
+            return Ok(ColumnarValue::Scalar(Value::Null));
+        }
+        return Err(Error::SqlExec(format!(
+            "arithmetic {op:?} unsupported for {} and {}",
+            ta.name(),
+            tb.name()
+        )));
+    };
+
+    // Reinterpret TimestampMicrosecondArray buffers as Int64Array with zero buffer copy,
+    // preserving slices (offsets) and null bitmaps identically.
+    let as_i64_array = |arr: ArrayRef, dt: DataType| -> ArrayRef {
+        match dt {
+            DataType::Int64 => arr,
+            DataType::Timestamp => {
+                let ts = arr
+                    .as_any()
+                    .downcast_ref::<TimestampMicrosecondArray>()
+                    .unwrap();
+                Arc::new(Int64Array::new(ts.values().clone(), ts.nulls().cloned()))
+            }
+            _ => unreachable!(),
+        }
+    };
+    let as_i64_scalar = |val: &Value| -> Scalar<Int64Array> {
+        let v = match val {
+            Value::Timestamp(us) | Value::Int64(us) => *us,
+            _ => unreachable!(),
+        };
+        Scalar::new(Int64Array::from(vec![v]))
+    };
+
+    let raw_result = match (lhs, rhs) {
+        (ColumnarValue::Array(a), ColumnarValue::Array(b)) => {
+            let la = as_i64_array(a, ta);
+            let rb = as_i64_array(b, tb);
+            match op {
+                BinaryOp::TsAdd => add(&la, &rb),
+                BinaryOp::TsSub | BinaryOp::TsDiff => sub(&la, &rb),
+                _ => unreachable!(),
+            }
+        }
+        (ColumnarValue::Array(a), ColumnarValue::Scalar(b)) => {
+            let la = as_i64_array(a, ta);
+            let rb = as_i64_scalar(&b);
+            match op {
+                BinaryOp::TsAdd => add(&la, &rb),
+                BinaryOp::TsSub | BinaryOp::TsDiff => sub(&la, &rb),
+                _ => unreachable!(),
+            }
+        }
+        (ColumnarValue::Scalar(a), ColumnarValue::Array(b)) => {
+            let la = as_i64_scalar(&a);
+            let rb = as_i64_array(b, tb);
+            match op {
+                BinaryOp::TsAdd => add(&la, &rb),
+                BinaryOp::TsSub | BinaryOp::TsDiff => sub(&la, &rb),
+                _ => unreachable!(),
+            }
+        }
+        _ => unreachable!(),
+    };
+
+    #[cfg(test)]
+    if let Ok(arr) = &raw_result {
+        crate::exec::profile::event(
+            "arrow_arith",
+            crate::exec::spill::memory::logical_array_bytes(arr),
+        );
+    }
+
+    let arr = raw_result.map_err(|err| match err {
+        ArrowError::ArithmeticOverflow(_) => Error::SqlExec("TIMESTAMP arithmetic overflow".into()),
+        other => Error::Arrow(other),
+    })?;
+
+    let final_arr: ArrayRef = match result_type {
+        DataType::Timestamp => {
+            let i64_arr = arr.as_any().downcast_ref::<Int64Array>().unwrap();
+            Arc::new(TimestampMicrosecondArray::new(
+                i64_arr.values().clone(),
+                i64_arr.nulls().cloned(),
+            ))
+        }
+        DataType::Int64 => arr,
+        _ => unreachable!(),
+    };
+    Ok(ColumnarValue::Array(final_arr))
+}
+
 pub(super) fn eval_binary_arith(
     lhs: ColumnarValue,
     op: BinaryOp,

@@ -45,6 +45,12 @@ pub enum BinaryOp {
     Mul,
     Div,
     Mod,
+    /// Checked `TIMESTAMP + INTERVAL` or `INTERVAL + TIMESTAMP` -> `TIMESTAMP`.
+    TsAdd,
+    /// Checked `TIMESTAMP - INTERVAL` -> `TIMESTAMP` (subtracts directly without negating `i64::MIN`).
+    TsSub,
+    /// Checked `TIMESTAMP - TIMESTAMP` -> `INT64` microseconds (duration).
+    TsDiff,
     Eq,
     Ne,
     Lt,
@@ -61,8 +67,8 @@ pub enum BinaryOp {
 impl BinaryOp {
     pub(crate) fn symbol(self) -> &'static str {
         match self {
-            Self::Add => "+",
-            Self::Sub => "-",
+            Self::Add | Self::TsAdd => "+",
+            Self::Sub | Self::TsSub | Self::TsDiff => "-",
             Self::Mul => "*",
             Self::Div => "/",
             Self::Mod => "%",
@@ -609,6 +615,11 @@ pub fn eval_expr(expr: &BoundExpr, row: &[Value], params: &[Value]) -> Result<Va
                 let rv = eval_expr(right, row, params)?;
                 eval_arith_scalar(&lv, *op, &rv)
             }
+            BinaryOp::TsAdd | BinaryOp::TsSub | BinaryOp::TsDiff => {
+                let lv = eval_expr(left, row, params)?;
+                let rv = eval_expr(right, row, params)?;
+                eval_ts_arith_scalar(&lv, *op, &rv)
+            }
             BinaryOp::IsDistinctFrom | BinaryOp::IsNotDistinctFrom => {
                 let lv = eval_expr(left, row, params)?;
                 let rv = eval_expr(right, row, params)?;
@@ -859,6 +870,32 @@ pub(crate) fn eval_abs_scalar(v: Value) -> Result<Value> {
         other => Err(Error::SqlExec(format!(
             "ABS expects numeric argument, got {}",
             other.type_name()
+        ))),
+    }
+}
+
+pub(crate) fn eval_ts_arith_scalar(lhs: &Value, op: BinaryOp, rhs: &Value) -> Result<Value> {
+    if matches!(lhs, Value::Null) || matches!(rhs, Value::Null) {
+        return Ok(Value::Null);
+    }
+    match (op, lhs, rhs) {
+        (BinaryOp::TsAdd, Value::Timestamp(ts), Value::Int64(dur))
+        | (BinaryOp::TsAdd, Value::Int64(dur), Value::Timestamp(ts)) => ts
+            .checked_add(*dur)
+            .map(Value::Timestamp)
+            .ok_or_else(|| Error::SqlExec("TIMESTAMP arithmetic overflow".into())),
+        (BinaryOp::TsSub, Value::Timestamp(ts), Value::Int64(dur)) => ts
+            .checked_sub(*dur)
+            .map(Value::Timestamp)
+            .ok_or_else(|| Error::SqlExec("TIMESTAMP arithmetic overflow".into())),
+        (BinaryOp::TsDiff, Value::Timestamp(a), Value::Timestamp(b)) => a
+            .checked_sub(*b)
+            .map(Value::Int64)
+            .ok_or_else(|| Error::SqlExec("TIMESTAMP arithmetic overflow".into())),
+        _ => Err(Error::SqlExec(format!(
+            "arithmetic {op:?} unsupported for {} and {}",
+            lhs.type_name(),
+            rhs.type_name()
         ))),
     }
 }

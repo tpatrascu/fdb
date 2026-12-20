@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::{self, Write as _};
 
 use crate::error::{Error, Result};
-use crate::sql::binder::{AggKind, JoinKind, WindowFrameSpec, WindowFuncKind};
+use crate::sql::binder::{AggKind, CteId, JoinKind, WindowFrameSpec, WindowFuncKind};
 use crate::sql::expr::{
     BinaryOp, BoundExpr, ScalarFunc, UnaryOp, collect_bound_chain, fold_balanced_bound,
 };
@@ -66,6 +66,8 @@ pub enum MirExpr {
         index: usize,
     },
     Literal(Value),
+    /// Fixed duration literal in microseconds, distinct from ordinary `Int64` until execution lowering.
+    Duration(i64),
     Unary {
         op: UnaryOp,
         expr: Box<MirExpr>,
@@ -175,7 +177,7 @@ impl MirExpr {
                 return true;
             }
             match e {
-                Self::Col(_) | Self::Literal(_) | Self::Param { .. } => {}
+                Self::Col(_) | Self::Literal(_) | Self::Duration(_) | Self::Param { .. } => {}
                 Self::Unary { expr, .. }
                 | Self::IsNull(expr)
                 | Self::IsNotNull(expr)
@@ -215,6 +217,7 @@ impl MirExpr {
             MirExpr::Col(c) => cols.get(c.0 as usize).map(|ci| ci.data_type),
             MirExpr::Param { .. } => None,
             MirExpr::Literal(v) => value_data_type(v),
+            MirExpr::Duration(_) => Some(DataType::Int64),
             MirExpr::Unary { op, expr } => infer_unary_type(*op, || expr.inferred_type(cols)),
             MirExpr::Binary { op, left, right } => infer_binary_type(*op, || {
                 (left.inferred_type(cols), right.inferred_type(cols))
@@ -242,6 +245,66 @@ impl MirExpr {
         }
     }
 
+    /// True when `self` represents a duration expression rather than an ordinary `Int64`.
+    pub(crate) fn is_duration(&self) -> bool {
+        match self {
+            MirExpr::Duration(_) => true,
+            MirExpr::Binary {
+                op: BinaryOp::TsDiff,
+                ..
+            } => true,
+            MirExpr::Unary {
+                op: UnaryOp::Pos | UnaryOp::Neg,
+                expr,
+            } => expr.is_duration(),
+            MirExpr::Binary {
+                left,
+                op: BinaryOp::Add | BinaryOp::Sub,
+                right,
+            } => {
+                let l_dur = left.is_duration();
+                let r_dur = right.is_duration();
+                let l_null = matches!(left.as_ref(), MirExpr::Literal(Value::Null));
+                let r_null = matches!(right.as_ref(), MirExpr::Literal(Value::Null));
+                (l_dur && (r_dur || r_null)) || (r_dur && (l_dur || l_null))
+            }
+            MirExpr::Case {
+                when_then,
+                else_expr,
+                ..
+            } => {
+                let mut saw_dur = false;
+                for branch in when_then.iter().map(|(_, t)| t).chain(else_expr.as_deref()) {
+                    if branch.is_duration() {
+                        saw_dur = true;
+                    } else if !matches!(branch, MirExpr::Literal(Value::Null)) {
+                        return false;
+                    }
+                }
+                saw_dur
+            }
+            MirExpr::ScalarFunc {
+                func: ScalarFunc::Coalesce,
+                args,
+            } => {
+                let mut saw_dur = false;
+                for arg in args {
+                    if arg.is_duration() {
+                        saw_dur = true;
+                    } else if !matches!(arg, MirExpr::Literal(Value::Null)) {
+                        return false;
+                    }
+                }
+                saw_dur
+            }
+            MirExpr::ScalarFunc {
+                func: ScalarFunc::NullIf | ScalarFunc::Abs,
+                args,
+            } => args.first().is_some_and(MirExpr::is_duration),
+            _ => false,
+        }
+    }
+
     pub fn remap_cols(&self, map: &BTreeMap<ColId, ColId>) -> MirExpr {
         crate::stack::guarded(|| self.remap_cols_node(map))
     }
@@ -251,6 +314,7 @@ impl MirExpr {
             MirExpr::Col(c) => MirExpr::Col(map.get(c).copied().unwrap_or(*c)),
             MirExpr::Param { index } => MirExpr::Param { index: *index },
             MirExpr::Literal(v) => MirExpr::Literal(v.clone()),
+            MirExpr::Duration(us) => MirExpr::Duration(*us),
             MirExpr::Unary { op, expr } => MirExpr::Unary {
                 op: *op,
                 expr: Box::new(expr.remap_cols(map)),
@@ -336,6 +400,7 @@ impl MirExpr {
             MirExpr::Col(c) => map.get(c).cloned().unwrap_or(MirExpr::Col(*c)),
             MirExpr::Param { index } => MirExpr::Param { index: *index },
             MirExpr::Literal(v) => MirExpr::Literal(v.clone()),
+            MirExpr::Duration(us) => MirExpr::Duration(*us),
             MirExpr::Unary { op, expr } => MirExpr::Unary {
                 op: *op,
                 expr: Box::new(expr.substitute(map)),
@@ -442,6 +507,7 @@ impl MirExpr {
             }
             MirExpr::Param { index } => BoundExpr::Param { index: *index },
             MirExpr::Literal(v) => BoundExpr::Literal(v.clone()),
+            MirExpr::Duration(us) => BoundExpr::Literal(Value::Int64(*us)),
             MirExpr::Unary { op, expr } => BoundExpr::Unary {
                 op: *op,
                 expr: Box::new(expr.to_bound_expr(col_slots, cols)?),
@@ -709,6 +775,7 @@ impl MirExpr {
                 Value::VarChar(s) => format!("'{s}'"),
                 _ => format_value(v),
             },
+            MirExpr::Duration(us) => format!("INTERVAL '{us} microseconds'"),
             MirExpr::Unary { op, expr } => {
                 let e = expr.fmt_with_cols(cols);
                 match op {
@@ -735,8 +802,8 @@ impl MirExpr {
             }
             MirExpr::Binary { left, op, right } => {
                 let sym = match op {
-                    BinaryOp::Add => "+",
-                    BinaryOp::Sub => "-",
+                    BinaryOp::Add | BinaryOp::TsAdd => "+",
+                    BinaryOp::Sub | BinaryOp::TsSub | BinaryOp::TsDiff => "-",
                     BinaryOp::Mul => "*",
                     BinaryOp::Div => "/",
                     BinaryOp::Mod => "%",
@@ -894,6 +961,65 @@ pub struct JoinEqKey {
     pub null_safe: bool,
 }
 
+/// Normalized temporal join predicate mode attached to `RelNode::Join`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RangeJoinMode {
+    /// Normalized band `left_ts + lower_offset {<=|<} right_ts {<=|<} left_ts + upper_offset`.
+    ///
+    /// Widened `i128` offsets handle extreme negative offsets (`-i64::MIN`) cleanly during both
+    /// forward and reverse probes. The `*_safe` intervals record the exact timestamp range where
+    /// the original checked SQL offset expressions cannot overflow `i64`; rows outside those
+    /// ranges are routed to the full equality group so error semantics match hash/NLJ exactly.
+    Band {
+        lower_offset: i128,
+        lower_inclusive: bool,
+        upper_offset: i128,
+        upper_inclusive: bool,
+        left_min_safe: i64,
+        left_max_safe: i64,
+        right_min_safe: i64,
+        right_max_safe: i64,
+        has_ts_diff: bool,
+    },
+    /// Predecessor ASOF match: greatest non-NULL `right_ts <= left_ts` under the equality prefix,
+    /// breaking ties by greatest canonical full right row in bound column order.
+    AsofPredecessor,
+}
+
+/// Temporal range or ASOF predecessor specification on a [`RelNode::Join`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct RangeJoinPred {
+    pub left_ts: MirExpr,
+    pub right_ts: MirExpr,
+    pub mode: RangeJoinMode,
+    /// Bound user column IDs of the right input in deterministic tie-breaker order (ASOF only;
+    /// preserved across column pruning so projection changes never select a different winner).
+    pub asof_tie_cols: Vec<ColId>,
+}
+
+impl RangeJoinPred {
+    pub fn remap_cols(&self, map: &BTreeMap<ColId, ColId>) -> Self {
+        Self {
+            left_ts: self.left_ts.remap_cols(map),
+            right_ts: self.right_ts.remap_cols(map),
+            mode: self.mode.clone(),
+            asof_tie_cols: self
+                .asof_tie_cols
+                .iter()
+                .map(|c| map.get(c).copied().unwrap_or(*c))
+                .collect(),
+        }
+    }
+
+    pub fn collect_cols(&self, out: &mut BTreeSet<ColId>) {
+        self.left_ts.collect_cols(out);
+        self.right_ts.collect_cols(out);
+        for &c in &self.asof_tie_cols {
+            out.insert(c);
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct MirRowIdBounds {
     pub lower: Option<(MirExpr, bool)>,
@@ -989,6 +1115,8 @@ pub enum RelNode {
         mark_col: Option<ColId>,
         eq_keys: Vec<JoinEqKey>,
         residual: Vec<MirExpr>,
+        /// Optional recognized temporal band or ASOF predecessor join predicate.
+        range_pred: Option<RangeJoinPred>,
     },
 
     // --- Non-Linear / Stateful ---
@@ -1013,6 +1141,19 @@ pub enum RelNode {
         offset: Option<MirExpr>,
     },
 
+    // --- Fixed Point (acyclic boundary; P7.3) ---
+    RecursiveCte {
+        cte_id: CteId,
+        base: NodeId,
+        step: NodeId,
+        distinct: bool,
+        output_cols: Vec<ColId>,
+    },
+    RecursiveSelfRef {
+        cte_id: CteId,
+        cols: Vec<ColId>,
+    },
+
     // --- Transient (eliminated by decorrelation pass before lowering) ---
     Apply {
         outer: NodeId,
@@ -1028,7 +1169,8 @@ impl RelNode {
             RelNode::Scan { .. }
             | RelNode::ViewScan { .. }
             | RelNode::Values { .. }
-            | RelNode::Empty { .. } => Vec::new(),
+            | RelNode::Empty { .. }
+            | RelNode::RecursiveSelfRef { .. } => Vec::new(),
             RelNode::Filter { input, .. }
             | RelNode::Project { input, .. }
             | RelNode::Negate { input }
@@ -1038,6 +1180,7 @@ impl RelNode {
             | RelNode::TopK { input, .. } => vec![*input],
             RelNode::UnionAll { inputs, .. } => inputs.clone(),
             RelNode::Join { left, right, .. } => vec![*left, *right],
+            RelNode::RecursiveCte { base, step, .. } => vec![*base, *step],
             RelNode::Apply { outer, inner, .. } => vec![*outer, *inner],
         }
     }
@@ -1047,7 +1190,8 @@ impl RelNode {
             RelNode::Scan { .. }
             | RelNode::ViewScan { .. }
             | RelNode::Values { .. }
-            | RelNode::Empty { .. } => {}
+            | RelNode::Empty { .. }
+            | RelNode::RecursiveSelfRef { .. } => {}
             RelNode::Filter { input, .. }
             | RelNode::Project { input, .. }
             | RelNode::Negate { input }
@@ -1072,6 +1216,14 @@ impl RelNode {
                 }
                 if *right == old {
                     *right = new;
+                }
+            }
+            RelNode::RecursiveCte { base, step, .. } => {
+                if *base == old {
+                    *base = new;
+                }
+                if *step == old {
+                    *step = new;
                 }
             }
             RelNode::Apply { outer, inner, .. } => {
@@ -1123,6 +1275,8 @@ pub struct PlanGraph {
     pub root: NodeId,
     /// Ordered final output columns (preserving SQL SELECT projection order & aliases).
     pub output_cols: Vec<ColId>,
+    /// User-declared SQL names for `CteId`s (for `EXPLAIN` and recursion-limit error messages).
+    pub cte_names: BTreeMap<CteId, String>,
 }
 
 impl PlanGraph {
@@ -1132,6 +1286,7 @@ impl PlanGraph {
             cols: Vec::new(),
             root: NodeId(0),
             output_cols: Vec::new(),
+            cte_names: BTreeMap::new(),
         }
     }
 
@@ -1242,13 +1397,16 @@ impl PlanGraph {
             let out = match &self.nodes[id.0 as usize] {
                 RelNode::Scan { cols, .. } => cols.iter().map(|(_, c)| *c).collect(),
                 RelNode::ViewScan { cols, .. } => cols.iter().map(|(_, c)| *c).collect(),
-                RelNode::Values { cols, .. } | RelNode::Empty { cols } => cols.clone(),
+                RelNode::Values { cols, .. }
+                | RelNode::Empty { cols }
+                | RelNode::RecursiveSelfRef { cols, .. } => cols.clone(),
                 RelNode::Filter { input, .. }
                 | RelNode::Negate { input }
                 | RelNode::Distinct { input }
                 | RelNode::TopK { input, .. } => schemas[input.0 as usize].clone(),
                 RelNode::Project { exprs, .. } => exprs.iter().map(|(c, _)| *c).collect(),
-                RelNode::UnionAll { output_cols, .. } => output_cols.clone(),
+                RelNode::UnionAll { output_cols, .. }
+                | RelNode::RecursiveCte { output_cols, .. } => output_cols.clone(),
                 RelNode::Join {
                     left,
                     right,
@@ -1264,7 +1422,11 @@ impl PlanGraph {
                         }
                         cols
                     }
-                    JoinKind::Inner | JoinKind::Left | JoinKind::Cross | JoinKind::Single => {
+                    JoinKind::Inner
+                    | JoinKind::Left
+                    | JoinKind::Cross
+                    | JoinKind::Single
+                    | JoinKind::Asof => {
                         let mut cols = schemas[left.0 as usize].clone();
                         cols.extend_from_slice(&schemas[right.0 as usize]);
                         cols
@@ -1316,7 +1478,8 @@ impl PlanGraph {
                 RelNode::Scan { .. }
                 | RelNode::ViewScan { .. }
                 | RelNode::Values { .. }
-                | RelNode::Empty { .. } => {}
+                | RelNode::Empty { .. }
+                | RelNode::RecursiveSelfRef { .. } => {}
                 RelNode::Filter { input, .. }
                 | RelNode::Project { input, .. }
                 | RelNode::Negate { input }
@@ -1334,6 +1497,10 @@ impl PlanGraph {
                 RelNode::Join { left, right, .. } => {
                     *left = id_map[left.0 as usize].unwrap();
                     *right = id_map[right.0 as usize].unwrap();
+                }
+                RelNode::RecursiveCte { base, step, .. } => {
+                    *base = id_map[base.0 as usize].unwrap();
+                    *step = id_map[step.0 as usize].unwrap();
                 }
                 RelNode::Apply { outer, inner, .. } => {
                     *outer = id_map[outer.0 as usize].unwrap();
@@ -1544,6 +1711,7 @@ impl PlanGraph {
                 mark_col,
                 eq_keys,
                 residual,
+                range_pred,
             } => {
                 let keys: Vec<String> = eq_keys
                     .iter()
@@ -1566,6 +1734,33 @@ impl PlanGraph {
                 }
                 if !keys.is_empty() {
                     let _ = write!(out, ", eq=[{}]", keys.join(" AND "));
+                }
+                if let Some(rp) = range_pred {
+                    let lt = rp.left_ts.fmt_with_cols(&self.cols);
+                    let rt = rp.right_ts.fmt_with_cols(&self.cols);
+                    match &rp.mode {
+                        RangeJoinMode::Band {
+                            lower_offset,
+                            lower_inclusive,
+                            upper_offset,
+                            upper_inclusive,
+                            ..
+                        } => {
+                            let lo_op = if *lower_inclusive { "<=" } else { "<" };
+                            let hi_op = if *upper_inclusive { "<=" } else { "<" };
+                            let _ = write!(
+                                out,
+                                ", band=({lt}+{lower_offset}us {lo_op} {rt} {hi_op} {lt}+{upper_offset}us)"
+                            );
+                        }
+                        RangeJoinMode::AsofPredecessor => {
+                            let _ = write!(
+                                out,
+                                ", asof=({lt} >= {rt}, tie=greatest_right_row({} cols))",
+                                rp.asof_tie_cols.len()
+                            );
+                        }
+                    }
                 }
                 if !residual.is_empty() {
                     let rs: Vec<String> = residual
@@ -1630,7 +1825,7 @@ impl PlanGraph {
                     .collect();
                 let fs: Vec<String> = funcs
                     .iter()
-                    .map(|(c, w)| format!("{c}:={:?}", w.func))
+                    .map(|(c, w)| format!("{c}:={:?} {:?}", w.func, w.frame))
                     .collect();
                 let _ = writeln!(
                     out,
@@ -1667,6 +1862,33 @@ impl PlanGraph {
                 let _ = writeln!(out, "{rc_str}{est_str}]");
                 self.fmt_node(out, *input, indent + 1, meta, ref_counts, printed_shared);
             }
+            RelNode::RecursiveCte {
+                cte_id,
+                base,
+                step,
+                distinct,
+                output_cols,
+            } => {
+                let cs: Vec<String> = output_cols.iter().map(|&c| fmt_col(c)).collect();
+                let mode = if *distinct { "UNION" } else { "UNION ALL" };
+                let _ = writeln!(
+                    out,
+                    "{pad}{id}: RecursiveCte [cte=cte{}, mode={mode}, out=[{}]{rc_str}{est_str}]",
+                    cte_id.0,
+                    cs.join(", ")
+                );
+                self.fmt_node(out, *base, indent + 1, meta, ref_counts, printed_shared);
+                self.fmt_node(out, *step, indent + 1, meta, ref_counts, printed_shared);
+            }
+            RelNode::RecursiveSelfRef { cte_id, cols } => {
+                let cs: Vec<String> = cols.iter().map(|&c| fmt_col(c)).collect();
+                let _ = writeln!(
+                    out,
+                    "{pad}{id}: RecursiveSelfRef [cte=cte{}, cols=[{}]{rc_str}{est_str}]",
+                    cte_id.0,
+                    cs.join(", ")
+                );
+            }
             RelNode::Apply {
                 outer,
                 inner,
@@ -1684,6 +1906,110 @@ impl PlanGraph {
             }
         }
     }
+
+    /// Partition a `RelNode::RecursiveCte`'s `step` subgraph into its self-dependent linear
+    /// region and maximal independent captured outer inputs (shared by both batch and DBSP lowerers).
+    pub fn split_recursive_step(&self, owner: NodeId) -> Result<RecursiveStepSplit> {
+        let RelNode::RecursiveCte { cte_id, step, .. } = self.node(owner) else {
+            return Err(Error::SqlPlan(format!(
+                "split_recursive_step called on non-RecursiveCte node {owner}"
+            )));
+        };
+        let cte_id = *cte_id;
+        let step = *step;
+
+        // Postorder walk of the `step` subgraph (stopping at nested `RecursiveCte` boundaries
+        // since their internals cannot reference our `cte_id`).
+        let mut state = vec![0u8; self.nodes.len()];
+        let mut step_topo = Vec::new();
+        let mut stack = vec![(step, false)];
+        while let Some((nid, exit)) = stack.pop() {
+            let idx = nid.0 as usize;
+            if exit {
+                state[idx] = 2;
+                step_topo.push(nid);
+                continue;
+            }
+            match state[idx] {
+                2 => continue,
+                1 => {
+                    return Err(Error::SqlPlan(format!(
+                        "PlanGraph contains a cycle involving node {nid}"
+                    )));
+                }
+                _ => state[idx] = 1,
+            }
+            stack.push((nid, true));
+            if !matches!(self.node(nid), RelNode::RecursiveCte { .. }) {
+                for ch in self.node(nid).children().into_iter().rev() {
+                    stack.push((ch, false));
+                }
+            }
+        }
+
+        let mut dep_set: BTreeSet<NodeId> = BTreeSet::new();
+        let mut self_leaf: Option<NodeId> = None;
+        let mut dependent_nodes = Vec::new();
+        for &nid in &step_topo {
+            let is_dep = match self.node(nid) {
+                RelNode::RecursiveSelfRef { cte_id: c, .. } if *c == cte_id => {
+                    self_leaf = Some(nid);
+                    true
+                }
+                RelNode::RecursiveCte { .. } => false,
+                other => other.children().iter().any(|ch| dep_set.contains(ch)),
+            };
+            if is_dep {
+                dep_set.insert(nid);
+                dependent_nodes.push(nid);
+            }
+        }
+
+        let mut captured_seen = BTreeSet::new();
+        let mut captured_inputs = Vec::new();
+        for &nid in &dependent_nodes {
+            for ch in self.node(nid).children() {
+                if !dep_set.contains(&ch) && captured_seen.insert(ch) {
+                    captured_inputs.push(ch);
+                }
+            }
+        }
+
+        Ok(RecursiveStepSplit {
+            cte_id,
+            self_leaf,
+            dependent_nodes,
+            dependent_set: dep_set,
+            captured_inputs,
+        })
+    }
+
+    /// Return the set of all nodes inside every `RecursiveCte::step` that depend on that CTE's
+    /// `RecursiveSelfRef`. Outer lowerers skip these nodes and lower them inside the recursive
+    /// operator instead.
+    pub fn all_recursive_dependent_nodes(&self) -> Result<BTreeSet<NodeId>> {
+        let mut out = BTreeSet::new();
+        for nid in self.topological_order()? {
+            if matches!(self.node(nid), RelNode::RecursiveCte { .. }) {
+                let split = self.split_recursive_step(nid)?;
+                out.extend(split.dependent_set);
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// Partition of a `RelNode::RecursiveCte`'s `step` subgraph into self-dependent nodes and
+/// maximal independent outer inputs.
+#[derive(Debug, Clone)]
+pub struct RecursiveStepSplit {
+    pub cte_id: CteId,
+    pub self_leaf: Option<NodeId>,
+    /// Self-dependent nodes inside `step` in bottom-up topological order.
+    pub dependent_nodes: Vec<NodeId>,
+    pub dependent_set: BTreeSet<NodeId>,
+    /// Maximal independent children referenced by `dependent_nodes`.
+    pub captured_inputs: Vec<NodeId>,
 }
 
 impl Default for PlanGraph {

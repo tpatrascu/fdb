@@ -6,14 +6,14 @@ use std::collections::{BTreeSet, HashMap};
 
 use crate::error::{Error, Result};
 use crate::sql::binder::{
-    BoundCte, BoundFrom, BoundJoin, BoundQuery, BoundRelation, BoundSelect, BoundSetExpr,
-    BoundSource, CteId, HirAggregate, HirExpr, HirOrderBy, HirWindowExpr, JoinKind, SetOpKind,
-    collect_hir_chain, fold_balanced_hir,
+    BoundAsofMatch, BoundCte, BoundFrom, BoundJoin, BoundQuery, BoundRelation, BoundSelect,
+    BoundSetExpr, BoundSource, CteId, HirAggregate, HirExpr, HirOrderBy, HirWindowExpr, JoinKind,
+    SetOpKind, collect_hir_chain, fold_balanced_hir,
 };
 use crate::sql::expr::{BinaryOp, UnaryOp};
 use crate::sql::ir::{
     ApplyKind, ColId, JoinEqKey, MirAggExpr, MirExpr, MirWindowExpr, NodeId, OrderKey, PlanGraph,
-    RelNode, TableColRef, fold_balanced_mir,
+    RangeJoinMode, RangeJoinPred, RelNode, TableColRef, fold_balanced_mir,
 };
 use crate::sql::types::ColumnMeta;
 use crate::types::{DataType, Value};
@@ -24,6 +24,7 @@ pub fn lower_query(query: &BoundQuery) -> Result<PlanGraph> {
     let mut lowerer = Lowerer {
         graph: PlanGraph::new(),
         cte_map: HashMap::new(),
+        self_ref_map: HashMap::new(),
         ready: HashMap::new(),
     };
     let (root, out_cols) = lowerer.lower_query_inner(query, &[])?;
@@ -39,6 +40,7 @@ struct Lowerer {
     ready: HashMap<*const BoundQuery, Lowered>,
     graph: PlanGraph,
     cte_map: HashMap<CteId, (NodeId, Vec<ColId>)>,
+    self_ref_map: HashMap<CteId, (NodeId, Vec<ColId>)>,
 }
 
 impl Lowerer {
@@ -98,7 +100,7 @@ impl Lowerer {
         outer_scopes: &[&[ColId]],
     ) -> Result<(NodeId, Vec<ColId>)> {
         match expr {
-            BoundSetExpr::Select(_) | BoundSetExpr::Query(_) => {
+            BoundSetExpr::Select(_) | BoundSetExpr::Query(_) | BoundSetExpr::Recursive { .. } => {
                 unreachable!("separate lowering task")
             }
             BoundSetExpr::Values {
@@ -195,6 +197,7 @@ impl Lowerer {
                             mark_col: None,
                             eq_keys,
                             residual: Vec::new(),
+                            range_pred: None,
                         });
                         let d = self.graph.add_node(RelNode::Distinct { input: semi });
                         // Rename output columns to match unified `output_columns` metadata.
@@ -406,6 +409,7 @@ impl Lowerer {
                             mark_col: None,
                             eq_keys,
                             residual: kept_residual,
+                            range_pred: None,
                         });
                         // Apply subquery-containing ON conjuncts on top of the inner join,
                         // keeping `combined_cols` free of hidden mark/single columns so
@@ -482,12 +486,38 @@ impl Lowerer {
             let mut eq_keys = Vec::new();
             let mut kept_residual = Vec::new();
             for pred in residual {
+                if j.kind == JoinKind::Asof && matches!(pred, MirExpr::Literal(Value::Bool(true))) {
+                    continue;
+                }
                 if let Some(key) = try_extract_join_eq_key(&pred, &left_set, &right_set) {
                     eq_keys.push(key);
                 } else {
                     kept_residual.push(pred);
                 }
             }
+
+            let range_pred = if j.kind == JoinKind::Asof {
+                let mc = j.asof_match.as_ref().ok_or_else(|| {
+                    Error::SqlPlan("ASOF JOIN missing bound MATCH_CONDITION".into())
+                })?;
+                if !kept_residual.is_empty() {
+                    return Err(Error::SqlPlan(
+                        "ASOF JOIN ON clause only supports equality keys between left and right sides (or TRUE)".into(),
+                    ));
+                }
+                let left_ts = self.lower_pure_expr(&mc.left_ts, &combined_cols, outer_scopes)?;
+                let right_ts = self.lower_pure_expr(&mc.right_ts, &combined_cols, outer_scopes)?;
+                let tie_count = j.right.user_col_count.min(right_cols.len());
+                let asof_tie_cols = right_cols[..tie_count].to_vec();
+                Some(RangeJoinPred {
+                    left_ts,
+                    right_ts,
+                    mode: RangeJoinMode::AsofPredecessor,
+                    asof_tie_cols,
+                })
+            } else {
+                None
+            };
 
             left_node = self.graph.add_node(RelNode::Join {
                 left: left_node,
@@ -496,6 +526,7 @@ impl Lowerer {
                 mark_col: None,
                 eq_keys,
                 residual: kept_residual,
+                range_pred,
             });
         }
 
@@ -565,6 +596,27 @@ impl Lowerer {
                 }
                 let proj = self.graph.add_node(RelNode::Project {
                     input: cte_node,
+                    exprs,
+                });
+                Ok((proj, out_ids))
+            }
+            BoundSource::RecursiveSelf(cte_id) => {
+                let Some(&(self_node, ref self_cols)) = self.self_ref_map.get(cte_id) else {
+                    return Err(Error::SqlPlan(format!(
+                        "internal error: unresolved recursive self-reference {:?}",
+                        cte_id
+                    )));
+                };
+                let self_cols = self_cols.clone();
+                let mut out_ids = Vec::with_capacity(rel.columns.len());
+                let mut exprs = Vec::with_capacity(rel.columns.len());
+                for (sc, &src_cid) in rel.columns.iter().zip(self_cols.iter()) {
+                    let cid = self.graph.mint_col(&sc.name, sc.data_type, sc.nullable);
+                    out_ids.push(cid);
+                    exprs.push((cid, MirExpr::Col(src_cid)));
+                }
+                let proj = self.graph.add_node(RelNode::Project {
+                    input: self_node,
                     exprs,
                 });
                 Ok((proj, out_ids))
@@ -1120,6 +1172,7 @@ impl Lowerer {
             )?)),
             HirExpr::Param { index } => Ok(MirExpr::Param { index: *index }),
             HirExpr::Literal(v) => Ok(MirExpr::Literal(v.clone())),
+            HirExpr::Duration(us) => Ok(MirExpr::Duration(*us)),
             HirExpr::Unary { op, expr } => Ok(MirExpr::Unary {
                 op: *op,
                 expr: Box::new(self.lower_expr_with_subqueries(
@@ -1414,6 +1467,7 @@ impl Lowerer {
             )?)),
             HirExpr::Param { index } => Ok(MirExpr::Param { index: *index }),
             HirExpr::Literal(v) => Ok(MirExpr::Literal(v.clone())),
+            HirExpr::Duration(us) => Ok(MirExpr::Duration(*us)),
             HirExpr::Unary { op, expr } => Ok(MirExpr::Unary {
                 op: *op,
                 expr: Box::new(self.lower_pure_expr(expr, cur_cols, outer_scopes)?),
@@ -1570,7 +1624,7 @@ impl Lowerer {
         match expr {
             MirExpr::Col(c) => self.graph.col_info(*c).nullable,
             MirExpr::Literal(v) => matches!(v, Value::Null),
-            MirExpr::IsNull(_) | MirExpr::IsNotNull(_) => false,
+            MirExpr::Duration(_) | MirExpr::IsNull(_) | MirExpr::IsNotNull(_) => false,
             _ => true,
         }
     }
@@ -1593,7 +1647,8 @@ pub(crate) fn collect_subtree_col_refs(
                     f.collect_cols(out);
                 }
             }
-            RelNode::ViewScan { .. } | RelNode::Empty { .. } => {}
+            RelNode::ViewScan { .. } | RelNode::Empty { .. } | RelNode::RecursiveSelfRef { .. } => {
+            }
             RelNode::Values { rows, .. } => {
                 for r in rows {
                     for e in r {
@@ -1626,6 +1681,7 @@ pub(crate) fn collect_subtree_col_refs(
                 right,
                 eq_keys,
                 residual,
+                range_pred,
                 ..
             } => {
                 for k in eq_keys {
@@ -1634,6 +1690,9 @@ pub(crate) fn collect_subtree_col_refs(
                 }
                 for r in residual {
                     r.collect_cols(out);
+                }
+                if let Some(rp) = range_pred {
+                    rp.collect_cols(out);
                 }
                 work.push(*left);
                 work.push(*right);
@@ -1684,6 +1743,10 @@ pub(crate) fn collect_subtree_col_refs(
                     o.collect_cols(out);
                 }
                 work.push(*input);
+            }
+            RelNode::RecursiveCte { base, step, .. } => {
+                work.push(*base);
+                work.push(*step);
             }
             RelNode::Apply {
                 outer,
@@ -1780,7 +1843,7 @@ fn visit_subqueries<'a>(expr: &'a HirExpr, mut visit: impl FnMut(&'a BoundQuery)
                 visit(subquery);
                 stack.push(expr);
             }
-            ColumnRef { .. } | Param { .. } | Literal(_) => {}
+            ColumnRef { .. } | Param { .. } | Literal(_) | Duration(_) => {}
             Unary { expr, .. } | IsNull(expr) | IsNotNull(expr) | Cast { expr, .. } => {
                 stack.push(expr)
             }
@@ -1849,6 +1912,7 @@ fn shift_hir_node(expr: &HirExpr, left_len: usize, cur_depth: usize) -> HirExpr 
         }
         HirExpr::Param { index } => HirExpr::Param { index: *index },
         HirExpr::Literal(v) => HirExpr::Literal(v.clone()),
+        HirExpr::Duration(us) => HirExpr::Duration(*us),
         HirExpr::Unary { op, expr } => HirExpr::Unary {
             op: *op,
             expr: Box::new(shift_on_hir_for_left_apply(expr, left_len, cur_depth)),
@@ -2042,6 +2106,19 @@ fn shift_set_expr_for_left_apply(
             right: Box::new(shift_set_expr_for_left_apply(right, left_len, cur_depth)),
             output_columns: output_columns.clone(),
         },
+        BoundSetExpr::Recursive {
+            cte_id,
+            distinct,
+            base,
+            step,
+            output_columns,
+        } => BoundSetExpr::Recursive {
+            cte_id: *cte_id,
+            distinct: *distinct,
+            base: Box::new(shift_set_expr_for_left_apply(base, left_len, cur_depth)),
+            step: Box::new(shift_set_expr_for_left_apply(step, left_len, cur_depth)),
+            output_columns: output_columns.clone(),
+        },
         BoundSetExpr::Values {
             rows,
             output_columns,
@@ -2103,6 +2180,10 @@ fn shift_select_for_left_apply(
                     .on
                     .as_ref()
                     .map(|e| shift_on_hir_for_left_apply(e, left_len, cur_depth)),
+                asof_match: j.asof_match.as_ref().map(|m| BoundAsofMatch {
+                    left_ts: shift_on_hir_for_left_apply(&m.left_ts, left_len, cur_depth),
+                    right_ts: shift_on_hir_for_left_apply(&m.right_ts, left_len, cur_depth),
+                }),
             })
             .collect(),
     });

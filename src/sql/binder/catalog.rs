@@ -110,7 +110,7 @@ pub(crate) fn bind_view_definition(catalog: &dyn RelationCatalog, sql: &str) -> 
         "empty materialized view definition",
         "a materialized view definition must be a single query",
         |stmt| match stmt {
-            AstStmt::Query(query) => bind_query(catalog, &query).map_err(view_bind_error),
+            AstStmt::Query(query) => bind_query(catalog, &query),
             _ => Err(Error::SqlPlan(
                 "a materialized view definition must be a query".into(),
             )),

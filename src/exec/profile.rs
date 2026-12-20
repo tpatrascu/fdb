@@ -118,6 +118,10 @@ fn pooled_query_profiles_are_scoped_and_count_each_worker_once() {
     }
 }
 
+pub(crate) fn count(name: &'static str, n: usize) {
+    observe(|p| *p.calls.entry(name).or_default() += n);
+}
+
 pub(crate) fn observe(f: impl FnOnce(&mut Profile)) {
     PROFILE.with_borrow_mut(|probe| {
         if let Some(p) = probe {
@@ -838,6 +842,135 @@ fn differential_matrix_selection_keys_and_errors_across_chunk_boundaries() {
             );
         }
         drop((s, db));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[test]
+fn temporal_edits_touch_constant_spans_as_the_timeline_doubles() {
+    use crate::{Database, DbConfig, ExecutionConfig, SqlSession, Value};
+    for n in [128, 256] {
+        let dir =
+            std::env::temp_dir().join(format!("fdb-temporal-profile-{}-{n}", std::process::id()));
+        let db = std::sync::Arc::new(
+            Database::open(
+                &dir,
+                DbConfig {
+                    exec: ExecutionConfig {
+                        worker_threads: 1,
+                        target_batch_size: 16,
+                        spine_mem_budget_bytes: 8192,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            )
+            .unwrap(),
+        );
+        let mut s = SqlSession::new(db.clone());
+        s.execute_batch(
+            "CREATE TABLE trades (id BIGINT,ts TIMESTAMP NOT NULL);
+            CREATE TABLE quotes (id BIGINT,ts TIMESTAMP NOT NULL,pad VARCHAR);",
+        )
+        .unwrap();
+        let mut tx = db.begin_txn();
+        let t = db.table_id("trades").unwrap();
+        let q = db.table_id("quotes").unwrap();
+        for i in 0..n {
+            tx.insert(t, vec![Value::Int64(i), Value::Timestamp(i)])
+                .unwrap();
+            if i % 4 == 0 {
+                tx.insert(
+                    q,
+                    vec![
+                        Value::Int64(i),
+                        Value::Timestamp(i),
+                        Value::VarChar("x".repeat(512)),
+                    ],
+                )
+                .unwrap();
+            }
+        }
+        tx.commit().unwrap();
+        for (name, sql, expected) in [
+            (
+                "cte",
+                "WITH c AS (SELECT id,ts FROM trades) SELECT id,ts FROM c",
+                n,
+            ),
+            (
+                "equijoin",
+                "SELECT t.id,q.id FROM trades t JOIN quotes q ON t.id=q.id",
+                n / 4,
+            ),
+            (
+                "peers",
+                "SELECT id,SUM(id) OVER (ORDER BY ts RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) FROM trades",
+                n,
+            ),
+        ] {
+            let (result, baseline) = measure(false, || s.execute(sql).unwrap());
+            let crate::SqlResult::Query { rows, .. } = result else {
+                panic!()
+            };
+            assert_eq!(rows.len(), expected as usize);
+            assert!(!baseline.calls.contains_key("predecessor_seek"));
+            assert!(!baseline.calls.contains_key("window_cursor_advances"));
+            eprintln!("N={n} {name} baseline {baseline:?}");
+        }
+        let recursive = format!(
+            "WITH RECURSIVE seq(i) AS (SELECT CAST(1 AS BIGINT) UNION SELECT i+1 FROM seq WHERE i<{n}) SELECT i FROM seq"
+        );
+        let (result, rec) = measure(false, || s.execute(&recursive).unwrap());
+        let crate::SqlResult::Query { rows, .. } = result else {
+            panic!()
+        };
+        assert_eq!(rows.len(), n as usize);
+        // Round zero takes the distinct anchor directly, without probing seen.
+        assert_eq!(rec.calls["recursive_anti_rows"], n as usize - 1);
+        assert_eq!(rec.calls["recursive_frontier_rows"], n as usize - 1);
+        eprintln!("N={n} recursive {rec:?}");
+        let asof =
+            "SELECT t.id,q.id AS rid FROM trades t ASOF JOIN quotes q MATCH_CONDITION (t.ts>=q.ts)";
+        let roll = "SELECT id,SUM(id) OVER (ORDER BY ts RANGE BETWEEN INTERVAL '2 microseconds' PRECEDING AND INTERVAL '1 microsecond' FOLLOWING) AS qty FROM trades";
+        s.execute(&format!("CREATE MATERIALIZED VIEW va AS {asof}"))
+            .unwrap();
+        s.execute(&format!("CREATE MATERIALIZED VIEW vw AS {roll}"))
+            .unwrap();
+        for v in ["va", "vw"] {
+            db.get_view(v)
+                .unwrap()
+                .flush_all_spines_to_disk(false)
+                .unwrap();
+        }
+        let (_, read) = measure(false, || s.execute(asof).unwrap());
+        assert_eq!(read.calls["predecessor_seek"], n as usize);
+        assert!(read.reused > 0);
+        let (_, edit) = measure(false, || {
+            s.execute("INSERT INTO quotes VALUES (97,CAST(97 AS TIMESTAMP),'new')")
+                .unwrap()
+        });
+        assert_eq!(edit.calls["asof_spans"], 1);
+        assert_eq!(edit.calls["asof_affected_rows"], 3);
+        let (_, window) = measure(false, || {
+            s.execute("INSERT INTO trades VALUES (999,CAST(97 AS TIMESTAMP))")
+                .unwrap()
+        });
+        assert_eq!(window.calls["window_replayed_rows"], 15);
+        assert!(window.calls["window_cursor_advances"] <= 30);
+        eprintln!("N={n}, ASOF read {read:?}, quote edit {edit:?}, trade edit {window:?}");
+        let before = db.view_event_time("vw").unwrap();
+        assert!(before.is_none());
+        let pre = db.get_view("vw").unwrap().spine_stats();
+        let (_, gc) = measure(false, || db.advance_view_event_time("vw", n - 1).unwrap());
+        let after = db.view_event_time("vw").unwrap().unwrap();
+        assert_eq!(after.trace_rows, [4]);
+        let post = db.get_view("vw").unwrap().spine_stats();
+        let reclaimed = pre.total_disk_bytes.saturating_sub(post.total_disk_bytes);
+        assert!(reclaimed > 0);
+        eprintln!("N={n} reclaimed {reclaimed} file bytes, post {after:?}, reclamation {gc:?}");
+        drop(s);
+        drop(db);
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

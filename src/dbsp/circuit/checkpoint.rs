@@ -48,6 +48,7 @@ impl CircuitOp {
             CircuitOp::GroupBy { op, .. } => Some(op),
             CircuitOp::Window { op, .. } => Some(op),
             CircuitOp::TopK { op, .. } => Some(op),
+            CircuitOp::FixedPoint { op, .. } => Some(op),
             CircuitOp::Scan { .. }
             | CircuitOp::ViewScan { .. }
             | CircuitOp::Values { .. }
@@ -68,6 +69,7 @@ impl CircuitOp {
             CircuitOp::GroupBy { op, .. } => Some(op),
             CircuitOp::Window { op, .. } => Some(op),
             CircuitOp::TopK { op, .. } => Some(op),
+            CircuitOp::FixedPoint { op, .. } => Some(op),
             CircuitOp::Scan { .. }
             | CircuitOp::ViewScan { .. }
             | CircuitOp::Values { .. }
@@ -175,12 +177,22 @@ impl DbspCircuit {
             out: Vec::new(),
             cols: HashMap::new(),
             nodes: HashMap::new(),
+            cte_owners: HashMap::new(),
         };
         enc.u32(CIRCUIT_STATE_VERSION);
         let order = graph.topological_order()?;
+        if self.logical_op_map.len() != order.len() {
+            return Err(Error::InvalidSchema(
+                "circuit does not match the plan it was lowered from".into(),
+            ));
+        }
         enc.len(order.len());
         for (i, &id) in order.iter().enumerate() {
-            enc.node(graph.node(id), &self.ops[i])?;
+            let &loc = self.logical_op_map.get(&id).ok_or_else(|| {
+                Error::InvalidSchema("circuit does not match the plan it was lowered from".into())
+            })?;
+            enc.location(loc);
+            enc.node(graph.node(id), loc, &self.ops)?;
             enc.nodes.insert(id, i as u32);
         }
         enc.len(graph.output_cols.len());
@@ -199,9 +211,10 @@ impl DbspCircuit {
 struct LayoutEncoder<'a> {
     graph: &'a PlanGraph,
     out: Vec<u8>,
-    /// Columns and nodes by order of first appearance.
+    /// Columns, nodes and recursive CTE owners by order of first appearance.
     cols: HashMap<ColId, u32>,
     nodes: HashMap<NodeId, u32>,
+    cte_owners: HashMap<CteId, u32>,
 }
 
 impl LayoutEncoder<'_> {
@@ -214,6 +227,10 @@ impl LayoutEncoder<'_> {
     }
 
     fn u64(&mut self, v: u64) {
+        self.out.extend_from_slice(&v.to_le_bytes());
+    }
+
+    fn i64(&mut self, v: i64) {
         self.out.extend_from_slice(&v.to_le_bytes());
     }
 
@@ -233,6 +250,44 @@ impl LayoutEncoder<'_> {
         // Inputs precede their consumers in topological order.
         let ordinal = self.nodes[&id];
         self.u32(ordinal);
+    }
+
+    fn cte_owner(&mut self, id: CteId) {
+        let next = self.cte_owners.len() as u32;
+        let ordinal = *self.cte_owners.entry(id).or_insert(next);
+        self.u32(ordinal);
+    }
+
+    fn location(&mut self, loc: LogicalOpLocation) {
+        match loc {
+            LogicalOpLocation::Outer(sid) => {
+                self.u8(0);
+                self.u32(sid.0 as u32);
+            }
+            LogicalOpLocation::InnerSelfLeaf { owner } => {
+                self.u8(1);
+                self.u32(owner.0 as u32);
+            }
+            LogicalOpLocation::InnerStep { owner, inner_idx } => {
+                self.u8(2);
+                self.u32(owner.0 as u32);
+                self.u32(inner_idx);
+            }
+        }
+    }
+
+    fn join_kind(&mut self, kind: JoinKind) {
+        self.u8(match kind {
+            JoinKind::Inner => 0,
+            JoinKind::Left => 1,
+            JoinKind::Semi => 2,
+            JoinKind::Anti => 3,
+            JoinKind::Cross => 4,
+            JoinKind::Single => 5,
+            JoinKind::Mark { is_in: false } => 6,
+            JoinKind::Mark { is_in: true } => 7,
+            JoinKind::Asof => 8,
+        });
     }
 
     fn col(&mut self, id: ColId) {
@@ -294,6 +349,10 @@ impl LayoutEncoder<'_> {
                 // Floats are encoded by their bits, so -0.0 and NaN payloads stay distinct.
                 v.encode(&mut self.out);
             }
+            MirExpr::Duration(us) => {
+                self.u8(13);
+                self.i64(*us);
+            }
             MirExpr::Unary { op, expr } => {
                 self.u8(3);
                 self.u8(match op {
@@ -322,6 +381,9 @@ impl LayoutEncoder<'_> {
                     BinaryOp::And => 13,
                     BinaryOp::Or => 14,
                     BinaryOp::Concat => 15,
+                    BinaryOp::TsAdd => 16,
+                    BinaryOp::TsSub => 17,
+                    BinaryOp::TsDiff => 18,
                 });
                 self.expr(left);
                 self.expr(right);
@@ -409,6 +471,7 @@ impl LayoutEncoder<'_> {
         self.u8(match frame.units {
             WindowFrameUnits::Rows => 0,
             WindowFrameUnits::Range => 1,
+            WindowFrameUnits::RangeMicros => 2,
         });
         for bound in [frame.start, frame.end] {
             let (tag, n) = match bound {
@@ -423,7 +486,7 @@ impl LayoutEncoder<'_> {
         }
     }
 
-    fn node(&mut self, node: &RelNode, op: &CircuitOp) -> Result<()> {
+    fn node(&mut self, node: &RelNode, loc: LogicalOpLocation, ops: &[CircuitOp]) -> Result<()> {
         match node {
             RelNode::Scan {
                 table_id,
@@ -447,7 +510,12 @@ impl LayoutEncoder<'_> {
                 self.exprs(pushed_filters);
             }
             RelNode::ViewScan { cols, .. } => {
-                let CircuitOp::ViewScan { view_id, .. } = op else {
+                let LogicalOpLocation::Outer(sid) = loc else {
+                    return Err(Error::InvalidSchema(
+                        "circuit does not match the plan it was lowered from".into(),
+                    ));
+                };
+                let Some(CircuitOp::ViewScan { view_id, .. }) = ops.get(sid.0) else {
                     return Err(Error::InvalidSchema(
                         "circuit does not match the plan it was lowered from".into(),
                     ));
@@ -508,20 +576,12 @@ impl LayoutEncoder<'_> {
                 mark_col,
                 eq_keys,
                 residual,
+                range_pred,
             } => {
                 self.u8(8);
                 self.input(*left);
                 self.input(*right);
-                self.u8(match kind {
-                    JoinKind::Inner => 0,
-                    JoinKind::Left => 1,
-                    JoinKind::Semi => 2,
-                    JoinKind::Anti => 3,
-                    JoinKind::Cross => 4,
-                    JoinKind::Single => 5,
-                    JoinKind::Mark { is_in: false } => 6,
-                    JoinKind::Mark { is_in: true } => 7,
-                });
+                self.join_kind(*kind);
                 self.bool(mark_col.is_some());
                 if let Some(col) = mark_col {
                     self.col(*col);
@@ -533,6 +593,39 @@ impl LayoutEncoder<'_> {
                     self.bool(k.null_safe);
                 }
                 self.exprs(residual);
+                self.bool(range_pred.is_some());
+                if let Some(rp) = range_pred {
+                    self.expr(&rp.left_ts);
+                    self.expr(&rp.right_ts);
+                    match &rp.mode {
+                        crate::sql::ir::RangeJoinMode::Band {
+                            lower_offset,
+                            lower_inclusive,
+                            upper_offset,
+                            upper_inclusive,
+                            left_min_safe,
+                            left_max_safe,
+                            right_min_safe,
+                            right_max_safe,
+                            has_ts_diff,
+                        } => {
+                            self.u8(0);
+                            self.out.extend_from_slice(&lower_offset.to_le_bytes());
+                            self.bool(*lower_inclusive);
+                            self.out.extend_from_slice(&upper_offset.to_le_bytes());
+                            self.bool(*upper_inclusive);
+                            self.i64(*left_min_safe);
+                            self.i64(*left_max_safe);
+                            self.i64(*right_min_safe);
+                            self.i64(*right_max_safe);
+                            self.bool(*has_ts_diff);
+                        }
+                        crate::sql::ir::RangeJoinMode::AsofPredecessor => {
+                            self.u8(1);
+                        }
+                    }
+                    self.cols(&rp.asof_tie_cols);
+                }
             }
             RelNode::Aggregate {
                 input,
@@ -606,6 +699,72 @@ impl LayoutEncoder<'_> {
                 self.order(order_by);
                 self.opt_expr(limit.as_ref());
                 self.opt_expr(offset.as_ref());
+            }
+            RelNode::RecursiveCte {
+                cte_id,
+                base,
+                step,
+                distinct,
+                output_cols,
+            } => {
+                let LogicalOpLocation::Outer(sid) = loc else {
+                    return Err(Error::InvalidSchema(
+                        "circuit does not match the plan it was lowered from".into(),
+                    ));
+                };
+                let Some(CircuitOp::FixedPoint {
+                    base: fp_base,
+                    captured,
+                    op,
+                }) = ops.get(sid.0)
+                else {
+                    return Err(Error::InvalidSchema(
+                        "circuit does not match the plan it was lowered from".into(),
+                    ));
+                };
+                self.u8(13);
+                self.cte_owner(*cte_id);
+                self.input(*base);
+                self.input(*step);
+                self.bool(*distinct);
+                self.cols(output_cols);
+                self.u32(fp_base.0 as u32);
+                self.len(captured.len());
+                for cap in captured {
+                    self.u32(cap.0 as u32);
+                }
+                self.bool(op.always_empty_step());
+                let chain = op.inner_chain_layout();
+                self.len(chain.len());
+                for step_layout in chain {
+                    match step_layout {
+                        InnerStepLayout::Filter => self.u8(0),
+                        InnerStepLayout::Project => self.u8(1),
+                        InnerStepLayout::Join {
+                            join_idx,
+                            captured_idx,
+                            self_is_left,
+                            kind,
+                        } => {
+                            self.u8(2);
+                            self.u32(join_idx);
+                            self.u32(captured_idx);
+                            self.bool(self_is_left);
+                            self.join_kind(kind);
+                        }
+                    }
+                }
+            }
+            RelNode::RecursiveSelfRef { cte_id, cols } => {
+                let LogicalOpLocation::InnerSelfLeaf { owner } = loc else {
+                    return Err(Error::InvalidSchema(
+                        "circuit does not match the plan it was lowered from".into(),
+                    ));
+                };
+                self.u8(14);
+                self.cte_owner(*cte_id);
+                self.cols(cols);
+                self.u32(owner.0 as u32);
             }
             RelNode::Apply { .. } => {
                 return Err(Error::ViewNotIncremental(

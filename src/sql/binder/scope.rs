@@ -1,9 +1,14 @@
 use super::*;
 
 #[derive(Debug, Clone)]
-pub(super) struct CteEntry {
-    pub(super) id: CteId,
-    pub(super) columns: Vec<ColumnMeta>,
+pub(super) enum CteEntry {
+    /// Completed CTE visible to subsequent CTEs and the main query.
+    Defined { id: CteId, columns: Vec<ColumnMeta> },
+    /// Active recursive CTE self-reference visible only while binding its recursive step.
+    SelfRef { id: CteId, columns: Vec<ColumnMeta> },
+    /// Name reserved in the current `WITH RECURSIVE` list before it is defined.
+    /// Prevents self or forward references from accidentally binding a catalog table or outer CTE.
+    Reserved { is_self: bool, in_anchor: bool },
 }
 
 pub(super) struct BinderCtx<'db> {
@@ -12,6 +17,9 @@ pub(super) struct BinderCtx<'db> {
     next_cte_id: u32,
     /// Expression levels open on the current path, see [`MAX_PATH_EXPR_DEPTH`].
     expr_depth: usize,
+    /// Active when probing whether a `WITH RECURSIVE` CTE actually references itself.
+    pub(super) probing_self_ref: bool,
+    pub(super) saw_self_ref: bool,
 }
 
 impl<'db> BinderCtx<'db> {
@@ -21,6 +29,8 @@ impl<'db> BinderCtx<'db> {
             cte_scopes: Vec::new(),
             next_cte_id: 0,
             expr_depth: 0,
+            probing_self_ref: false,
+            saw_self_ref: false,
         }
     }
 
@@ -279,35 +289,107 @@ pub(super) fn bind_table_factor_query(
                 inheritance.as_ref(),
             )?;
             let tname = normalize_object_name(name)?;
-            if let Some(cte) = ctx.lookup_cte(&tname).cloned() {
-                let rel_alias = alias
-                    .as_ref()
-                    .map(|a| normalize_ident(&a.name))
-                    .unwrap_or_else(|| tname.clone());
-                let user_col_count = cte.columns.len();
-                let mut columns: Vec<ScopeColumn> = cte
-                    .columns
-                    .into_iter()
-                    .map(|c| ScopeColumn {
-                        name: c.name,
-                        data_type: c.data_type,
-                        nullable: c.nullable,
-                        is_system: false,
-                    })
-                    .collect();
-                apply_column_aliases(&mut columns, user_col_count, alias.as_ref(), &rel_alias)?;
-                let width = columns.len();
-                return Ok(BoundRelation {
-                    source: BoundSource::Cte(cte.id),
-                    name: tname,
-                    alias: rel_alias,
-                    offset,
-                    width,
-                    user_col_count,
-                    columns,
-                    schema_version: None,
-                    indexes: Vec::new(),
-                });
+            if let Some(entry) = ctx.lookup_cte(&tname).cloned() {
+                match entry {
+                    CteEntry::Defined {
+                        id,
+                        columns: cte_cols,
+                    } => {
+                        let rel_alias = alias
+                            .as_ref()
+                            .map(|a| normalize_ident(&a.name))
+                            .unwrap_or_else(|| tname.clone());
+                        let user_col_count = cte_cols.len();
+                        let mut columns: Vec<ScopeColumn> = cte_cols
+                            .into_iter()
+                            .map(|c| ScopeColumn {
+                                name: c.name,
+                                data_type: c.data_type,
+                                nullable: c.nullable,
+                                is_system: false,
+                            })
+                            .collect();
+                        apply_column_aliases(
+                            &mut columns,
+                            user_col_count,
+                            alias.as_ref(),
+                            &rel_alias,
+                        )?;
+                        let width = columns.len();
+                        return Ok(BoundRelation {
+                            source: BoundSource::Cte(id),
+                            name: tname,
+                            alias: rel_alias,
+                            offset,
+                            width,
+                            user_col_count,
+                            columns,
+                            schema_version: None,
+                            indexes: Vec::new(),
+                        });
+                    }
+                    CteEntry::SelfRef {
+                        id,
+                        columns: cte_cols,
+                    } => {
+                        let rel_alias = alias
+                            .as_ref()
+                            .map(|a| normalize_ident(&a.name))
+                            .unwrap_or_else(|| tname.clone());
+                        let user_col_count = cte_cols.len();
+                        let mut columns: Vec<ScopeColumn> = cte_cols
+                            .into_iter()
+                            .map(|c| ScopeColumn {
+                                name: c.name,
+                                data_type: c.data_type,
+                                nullable: c.nullable,
+                                is_system: false,
+                            })
+                            .collect();
+                        apply_column_aliases(
+                            &mut columns,
+                            user_col_count,
+                            alias.as_ref(),
+                            &rel_alias,
+                        )?;
+                        let width = columns.len();
+                        return Ok(BoundRelation {
+                            source: BoundSource::RecursiveSelf(id),
+                            name: tname,
+                            alias: rel_alias,
+                            offset,
+                            width,
+                            user_col_count,
+                            columns,
+                            schema_version: None,
+                            indexes: Vec::new(),
+                        });
+                    }
+                    CteEntry::Reserved {
+                        is_self: true,
+                        in_anchor: true,
+                    } => {
+                        return Err(Error::SqlPlan(format!(
+                            "recursive CTE '{tname}' cannot reference itself in the non-recursive anchor term"
+                        )));
+                    }
+                    CteEntry::Reserved {
+                        is_self: true,
+                        in_anchor: false,
+                    } => {
+                        if ctx.probing_self_ref {
+                            ctx.saw_self_ref = true;
+                        }
+                        return Err(Error::SqlPlan(format!(
+                            "recursive CTE '{tname}' must have the form '<anchor> UNION [ALL] <recursive step>'"
+                        )));
+                    }
+                    CteEntry::Reserved { is_self: false, .. } => {
+                        return Err(Error::SqlPlan(format!(
+                            "forward reference to CTE '{tname}' in WITH RECURSIVE is not supported (mutual recursion is not supported)"
+                        )));
+                    }
+                }
             }
             let mut rel = bind_relation(ctx.db, &tname, alias.as_ref().map(|a| &a.name), offset)?;
             apply_column_aliases(
@@ -415,6 +497,7 @@ impl<'a> Scope<'a> {
                 .find_map(|rel| rel.columns.get(index.checked_sub(rel.offset)?))
                 .is_none_or(|column| column.nullable),
             HirExpr::Literal(v) => matches!(v, Value::Null),
+            HirExpr::Duration(_) => false,
             HirExpr::IsNull(_) | HirExpr::IsNotNull(_) | HirExpr::Exists { .. } => false,
             HirExpr::Window(w) => w.nullable,
             _ => true,

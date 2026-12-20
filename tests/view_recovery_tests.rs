@@ -1734,3 +1734,432 @@ fn phase6d_per_table_view_recovery_isolation_and_constant_view() {
     assert!(a_id.0 > 0 && b_id.0 > 0);
     close(s);
 }
+
+#[test]
+fn p7_5_recursive_view_checkpoint_reopen_cyclic_retraction_and_cdc_slot() {
+    let dir = TestDir::new("p7_5_recursive_recovery");
+    let reach_sql = "WITH RECURSIVE reach(node) AS (
+            SELECT id FROM roots
+            UNION
+            SELECT e.dst FROM reach r JOIN edges e ON e.src = r.node
+        ) SELECT node FROM reach";
+    let diamond_sql = "WITH RECURSIVE paths(node) AS (
+            SELECT id FROM d_roots
+            UNION ALL
+            SELECT e.dst FROM paths p JOIN d_edges e ON e.src = p.node
+        ) SELECT node FROM paths";
+
+    {
+        let mut s = open(&dir);
+        s.execute_batch(
+            "CREATE TABLE roots (id BIGINT);
+             CREATE TABLE edges (src BIGINT, dst BIGINT);
+             CREATE TABLE d_roots (id BIGINT);
+             CREATE TABLE d_edges (src BIGINT, dst BIGINT);
+             INSERT INTO roots VALUES (1);
+             INSERT INTO edges VALUES (1, 2), (2, 3), (3, 2);
+             INSERT INTO d_roots VALUES (1);
+             INSERT INTO d_edges VALUES (1, 2), (1, 3), (2, 4), (3, 4);",
+        )
+        .unwrap();
+
+        s.execute(&format!(
+            "CREATE MATERIALIZED VIEW v_reach_sync REFRESH SYNC AS {reach_sql}"
+        ))
+        .unwrap();
+        s.execute(&format!(
+            "CREATE MATERIALIZED VIEW v_reach_async REFRESH ASYNC AS {reach_sql}"
+        ))
+        .unwrap();
+        s.execute(&format!(
+            "CREATE MATERIALIZED VIEW v_diamond_sync REFRESH SYNC AS {diamond_sql}"
+        ))
+        .unwrap();
+
+        // Register a durable view CDC slot on v_reach_sync before any mutations.
+        let (_, snap) = s
+            .db()
+            .create_view_cdc_slot_with_snapshot("slot_rec", "v_reach_sync")
+            .unwrap();
+        snap.scan(|_| Ok(())).unwrap().complete().unwrap();
+
+        // Move cycle entry from 1->2 to 1->3 (so 2 is admitted from suppressed round 2,
+        // and 3 has a suppressed candidate at round 3).
+        s.execute("INSERT INTO edges VALUES (1, 3)").unwrap();
+        s.execute("DELETE FROM edges WHERE src = 1 AND dst = 2")
+            .unwrap();
+        check(&mut s, "v_reach_sync", reach_sql, "before checkpoint");
+        check(&mut s, "v_reach_async", reach_sql, "before checkpoint");
+        check(&mut s, "v_diamond_sync", diamond_sql, "before checkpoint");
+
+        // Checkpoint all three views at this cyclic suppressed-count state!
+        s.db().checkpoint_view("v_reach_sync").unwrap();
+        s.db().checkpoint_view("v_reach_async").unwrap();
+        s.db().checkpoint_view("v_diamond_sync").unwrap();
+
+        // Post-checkpoint covered suffix: extend cycle with 3->4, 4->3 and add shortcut 1->4.
+        s.execute("INSERT INTO edges VALUES (3, 4), (4, 3)")
+            .unwrap();
+        s.execute("INSERT INTO edges VALUES (1, 4)").unwrap();
+        s.execute("DELETE FROM d_edges WHERE src = 2 AND dst = 4")
+            .unwrap();
+
+        check(&mut s, "v_reach_sync", reach_sql, "before close");
+        check(&mut s, "v_reach_async", reach_sql, "before close");
+        check(&mut s, "v_diamond_sync", diamond_sql, "before close");
+        close(s);
+    }
+
+    // Reopen and verify zero seed scans on the covered suffix!
+    let mut s = open(&dir);
+    let rec = recovery(&s);
+    assert_no_reseed(rec, 3);
+    assert_eq!(rec.base_scans, 0, "covered suffix must not reseed: {rec:?}");
+
+    check(
+        &mut s,
+        "v_reach_sync",
+        reach_sql,
+        "immediately after reopen",
+    );
+    check(
+        &mut s,
+        "v_reach_async",
+        reach_sql,
+        "immediately after reopen",
+    );
+    check(
+        &mut s,
+        "v_diamond_sync",
+        diamond_sql,
+        "immediately after reopen",
+    );
+
+    // CRITICAL GATE CHECK: Delete the ONLY live supports (1->4 and 1->3) for the previously
+    // cyclic component {2, 3, 4} AFTER reopen. Nothing in {2, 3, 4} may survive via stale counts!
+    s.execute("DELETE FROM edges WHERE src = 1 AND dst = 4")
+        .unwrap();
+    check(&mut s, "v_reach_sync", reach_sql, "after deleting 1->4");
+    check(&mut s, "v_reach_async", reach_sql, "after deleting 1->4");
+
+    s.execute("DELETE FROM edges WHERE src = 1 AND dst = 3")
+        .unwrap();
+    check(&mut s, "v_reach_sync", reach_sql, "after deleting 1->3");
+    check(&mut s, "v_reach_async", reach_sql, "after deleting 1->3");
+    assert_eq!(
+        bag(&mut s, "SELECT node FROM v_reach_sync"),
+        BTreeMap::from([(values_to_tuple(&[Value::Int64(1)]), 1)]),
+        "cyclic component {{2, 3, 4}} must vanish completely after removing sole support post-reopen"
+    );
+
+    // Also mutate the UNION ALL diamond view after reopen.
+    s.execute("DELETE FROM d_edges WHERE src = 3 AND dst = 4")
+        .unwrap();
+    check(
+        &mut s,
+        "v_diamond_sync",
+        diamond_sql,
+        "after reopen delete 3->4",
+    );
+
+    // Verify durable view CDC slot replay across the checkpoint + reopen + post-reopen commits.
+    let mut reader = s.db().open_cdc_slot("slot_rec").unwrap();
+    let head_ts = s.db().latest_commit_ts();
+    let mut batches = Vec::new();
+    let mut saw_progress = false;
+    let mut last_ts = 0u64;
+    while last_ts < head_ts {
+        let ev = reader
+            .next_event_blocking(Some(Duration::from_secs(5)))
+            .unwrap()
+            .expect("expected durable view CDC event before head");
+        match ev {
+            fdb::CdcReadEvent::Progress { through_commit_ts } => {
+                saw_progress = true;
+                last_ts = through_commit_ts;
+            }
+            fdb::CdcReadEvent::Batch(b) => {
+                last_ts = b.commit_ts;
+                let [fdb::CdcEntry::ViewZSetDelta { delta, .. }] = b.entries.as_slice() else {
+                    panic!("expected ViewZSetDelta");
+                };
+                let cancel = std::sync::atomic::AtomicBool::new(false);
+                let mut iter = delta.scan_all(&cancel).unwrap();
+                let mut rows = BTreeMap::new();
+                while let Some(eb) = iter.next_payload_batch().unwrap() {
+                    let col = eb
+                        .batch
+                        .column(0)
+                        .as_any()
+                        .downcast_ref::<arrow_array::Int64Array>()
+                        .unwrap();
+                    let ws = eb.weights_slice().unwrap();
+                    for (i, &weight) in ws.iter().enumerate() {
+                        *rows.entry(col.value(i)).or_insert(0i64) += weight;
+                    }
+                }
+                batches.push(rows);
+            }
+        }
+    }
+    assert!(
+        saw_progress,
+        "expected Progress events for zero-delta commits"
+    );
+    // Exactly two non-empty deltas on v_reach_sync:
+    //  1. +{4: +1} when 3->4, 4->3 were added post-checkpoint
+    //  2. -{2: -1, 3: -1, 4: -1} when sole remaining bridge 1->3 was deleted post-reopen
+    assert_eq!(
+        batches,
+        vec![
+            BTreeMap::from([(4, 1)]),
+            BTreeMap::from([(2, -1), (3, -1), (4, -1)]),
+        ]
+    );
+    close(s);
+}
+
+#[test]
+fn event_time_cuts_preserve_outputs_and_enforce_both_signs_after_reopen() {
+    const F: i64 = 720000000;
+    let queries = [
+        (
+            "av",
+            "SELECT l.id,r.id AS rid FROM trades l ASOF JOIN quotes r MATCH_CONDITION (l.ts>=r.ts) ON l.k=r.k",
+        ),
+        (
+            "bv",
+            "SELECT l.id,r.id AS rid,l.ts-r.ts AS age_us FROM trades l JOIN quotes r ON l.k=r.k AND r.ts>=l.ts-INTERVAL '2 minutes' AND r.ts<=l.ts",
+        ),
+        (
+            "wv",
+            "SELECT id,SUM(id) OVER (PARTITION BY k ORDER BY ts RANGE BETWEEN INTERVAL '2 minutes' PRECEDING AND INTERVAL '1 minute' FOLLOWING) AS qty FROM trades",
+        ),
+        (
+            "eager",
+            "SELECT l.id,r.id AS rid FROM trades l JOIN quotes r ON l.k=r.k AND r.ts BETWEEN l.ts-INTERVAL '2 minutes' AND l.ts+INTERVAL '1 minute'",
+        ),
+    ];
+    for mode in ["SYNC", "ASYNC"] {
+        for checkpoint_first in [true, false] {
+            let dir = TestDir::new("event_cut");
+            let mut generations = BTreeMap::new();
+            let mut s = open(&dir);
+            s.execute_batch("CREATE TABLE trades (id BIGINT,k VARCHAR,ts TIMESTAMP NOT NULL);
+                CREATE TABLE quotes (id BIGINT,k VARCHAR,ts TIMESTAMP NOT NULL);
+                INSERT INTO trades VALUES (8,'A',CAST(480000000 AS TIMESTAMP)),(9,'A',CAST(540000000 AS TIMESTAMP)),(11,'A',CAST(660000000 AS TIMESTAMP)),(12,'A',CAST(720000000 AS TIMESTAMP)),(12,'A',CAST(720000000 AS TIMESTAMP));
+                INSERT INTO quotes VALUES (108,'A',CAST(480000000 AS TIMESTAMP)),(110,'A',CAST(600000000 AS TIMESTAMP)),(111,'A',CAST(600000000 AS TIMESTAMP)),(111,'A',CAST(600000000 AS TIMESTAMP)),(113,'A',CAST(780000000 AS TIMESTAMP));").unwrap();
+            for (v, q) in queries {
+                s.execute(&format!(
+                    "CREATE MATERIALIZED VIEW {v} REFRESH {mode} AS {q}"
+                ))
+                .unwrap();
+                check(&mut s, v, q, "seed");
+                if checkpoint_first {
+                    s.db().checkpoint_view(v).unwrap();
+                }
+                let (slot, snap) = s
+                    .db()
+                    .create_view_cdc_slot_with_snapshot(&format!("slot_{v}"), v)
+                    .unwrap();
+                generations.insert(v, slot.generation);
+                snap.scan(|_| Ok(())).unwrap().complete().unwrap();
+            }
+            if checkpoint_first {
+                s.execute("INSERT INTO trades VALUES (7,'A',CAST(420000000 AS TIMESTAMP))")
+                    .unwrap();
+            }
+            assert!(s.db().advance_view_event_time("eager", F).is_err());
+            let mut writer = SqlSession::new(s.db().clone());
+            writer.execute("BEGIN").unwrap();
+            writer
+                .execute("INSERT INTO trades VALUES (2,'Z',CAST(1 AS TIMESTAMP))")
+                .unwrap();
+            let cut = s.db().latest_commit_ts();
+            for (v, q) in &queries[..3] {
+                check(&mut s, v, q, "before advance");
+                s.db()
+                    .advance_view_event_time(v, F)
+                    .unwrap_or_else(|e| panic!("{v}: {e}"));
+                let stats = s.db().view_event_time(v).unwrap().unwrap();
+                assert_eq!(stats.effective_commit_ts, cut);
+                assert_eq!(stats.reclaimed_floor_micros, Some(F));
+                assert_eq!(
+                    stats.trace_rows,
+                    match *v {
+                        "av" => vec![1, 2],
+                        "bv" => vec![1, 3],
+                        _ => vec![3],
+                    },
+                    "{stats:?}"
+                );
+                check(&mut s, v, q, "pruned");
+                assert!(s.db().advance_view_event_time(v, F - 1).is_err());
+            }
+            assert!(matches!(
+                writer.execute("COMMIT"),
+                Err(Error::LateEvent { .. })
+            ));
+            drop(writer);
+            if !checkpoint_first {
+                for (v, _) in queries {
+                    s.db().checkpoint_view(v).unwrap();
+                }
+            }
+            for sql in [
+                "INSERT INTO trades VALUES (1,'A',CAST(719999999 AS TIMESTAMP))",
+                "DELETE FROM quotes WHERE id=108",
+                "UPDATE trades SET ts=CAST(720000000 AS TIMESTAMP) WHERE id=11",
+                "UPDATE trades SET ts=CAST(1 AS TIMESTAMP) WHERE id=12",
+            ] {
+                assert!(
+                    matches!(s.execute(sql), Err(Error::LateEvent { .. })),
+                    "{sql}"
+                );
+            }
+            let mut expected = BTreeMap::new();
+            for statement in [
+                "INSERT INTO quotes VALUES (112,'A',CAST(720000000 AS TIMESTAMP))",
+                "INSERT INTO trades VALUES (14,'A',CAST(720000000 AS TIMESTAMP))",
+            ] {
+                let before = queries.map(|(_, q)| bag(&mut s, q));
+                s.execute(statement).unwrap();
+                let ts = s.db().latest_commit_ts();
+                for ((v, q), old) in queries.into_iter().zip(before) {
+                    let new = bag(&mut s, q);
+                    let delta = fdb::ZSet::from_pairs(
+                        old.into_iter()
+                            .map(|(row, n)| (row, -(n as i64)))
+                            .chain(new.into_iter().map(|(row, n)| (row, n as i64))),
+                    );
+                    if !delta.is_empty() {
+                        expected.insert((v, ts), delta);
+                    }
+                }
+            }
+            let head = s.db().latest_commit_ts();
+            for (v, q) in queries {
+                check(&mut s, v, q, "suffix");
+            }
+            for t in ["trades", "quotes"] {
+                s.db().vacuum(s.db().table_id(t).unwrap()).unwrap();
+            }
+            close(s);
+            let mut s = open(&dir);
+            assert_no_reseed(recovery(&s), 4);
+            for (v, q) in queries {
+                check(&mut s, v, q, "reopen");
+                let mut reader = s.db().open_cdc_slot(&format!("slot_{v}")).unwrap();
+                let mut ts = 0;
+                let mut seen = false;
+                while ts < head {
+                    let event = reader
+                        .next_event_blocking(Some(Duration::from_secs(10)))
+                        .unwrap()
+                        .unwrap();
+                    let next = match event {
+                        fdb::CdcReadEvent::Batch(b) => {
+                            if b.commit_ts > cut {
+                                use fdb::dbsp::AbelianGroup;
+                                let [fdb::CdcEntry::ViewZSetDelta { delta, .. }] =
+                                    b.entries.as_slice()
+                                else {
+                                    panic!("expected view delta")
+                                };
+                                let cancel = std::sync::atomic::AtomicBool::new(false);
+                                let mut scan = delta.scan_all(&cancel).unwrap();
+                                let mut actual = fdb::ZSet::new();
+                                while let Some((batch, _)) = scan.next_batch().unwrap() {
+                                    let rows = fdb::ArrowZSetBatch::new(
+                                        batch.batch,
+                                        batch.weights.unwrap(),
+                                    )
+                                    .unwrap();
+                                    actual.add_assign(&rows.to_zset().unwrap());
+                                }
+                                assert_eq!(
+                                    Some(actual),
+                                    expected.remove(&(v, b.commit_ts)),
+                                    "{v} at {}",
+                                    b.commit_ts
+                                );
+                            }
+                            seen = true;
+                            b.commit_ts
+                        }
+                        fdb::CdcReadEvent::Progress { through_commit_ts } => through_commit_ts,
+                    };
+                    assert!(next > ts);
+                    ts = next;
+                }
+                assert!(seen);
+                drop(reader);
+                s.db()
+                    .drop_cdc_slot(&format!("slot_{v}"), generations[v])
+                    .unwrap();
+            }
+            assert!(expected.is_empty(), "missing signed output {expected:?}");
+            assert!(matches!(
+                s.execute("DELETE FROM trades WHERE id=9"),
+                Err(Error::LateEvent { .. })
+            ));
+            s.execute("DELETE FROM quotes WHERE id=112").unwrap();
+            s.execute("DELETE FROM trades WHERE id=14").unwrap();
+            for (v, q) in queries {
+                check(&mut s, v, q, "post-recovery retraction");
+                s.execute(&format!("DROP MATERIALIZED VIEW {v}")).unwrap();
+            }
+            s.execute(&format!("CREATE MATERIALIZED VIEW av AS {}", queries[0].1))
+                .unwrap();
+            assert!(s.db().view_event_time("av").unwrap().is_none());
+            s.execute("DELETE FROM trades WHERE id=9").unwrap();
+            close(s);
+        }
+    }
+}
+
+#[test]
+fn repeated_event_time_advances_bound_the_trace_and_leave_the_result_intact() {
+    let dir = TestDir::new("plateau");
+    let mut cfg = config();
+    cfg.exec.spine_mem_budget_bytes = 8192;
+    cfg.exec.target_batch_size = 16;
+    let mut s = open_with(&dir, cfg);
+    s.execute("CREATE TABLE t (k BIGINT,ts TIMESTAMP NOT NULL,pad VARCHAR)")
+        .unwrap();
+    let sql = "SELECT COUNT(*) AS n FROM (SELECT COUNT(*) OVER (PARTITION BY k ORDER BY ts RANGE BETWEEN INTERVAL '8 microseconds' PRECEDING AND CURRENT ROW) AS n FROM t) x WHERE n>0";
+    s.execute(&format!("CREATE MATERIALIZED VIEW bounded AS {sql}"))
+        .unwrap();
+    let mut series = Vec::new();
+    for round in 0..6 {
+        let start = round * 16;
+        let values = (start..start + 16)
+            .flat_map(|i| {
+                [0, 1].map(|k| format!("({k},CAST({i} AS TIMESTAMP),'{}')", "x".repeat(768)))
+            })
+            .collect::<Vec<_>>()
+            .join(",");
+        s.execute(&format!("INSERT INTO t VALUES {values}"))
+            .unwrap();
+        s.db()
+            .advance_view_event_time("bounded", start + 16)
+            .unwrap();
+        let v = s.db().get_view("bounded").unwrap();
+        v.flush_all_spines_to_disk(false).unwrap();
+        s.db().checkpoint_view("bounded").unwrap();
+        check(&mut s, "bounded", sql, "repeat");
+        let stats = s.db().view_event_time("bounded").unwrap().unwrap();
+        assert_eq!(stats.trace_rows, vec![16]);
+        series.push((
+            stats.trace_mem_bytes,
+            stats.trace_disk_bytes,
+            v.spine_stats().total_disk_bytes,
+        ));
+    }
+    eprintln!("trace memory, trace disk, all spines disk: {series:?}");
+    assert!(
+        series
+            .iter()
+            .all(|(_, disk, _)| *disk > 0 && *disk <= series[0].1 * 2)
+    );
+}

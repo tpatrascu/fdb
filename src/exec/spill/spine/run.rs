@@ -309,6 +309,34 @@ impl SpineRun {
         }
     }
 
+    #[inline]
+    pub fn may_overlap_range(
+        &self,
+        lo: &[u8],
+        hi: Option<&[u8]>,
+        bloom_prefix: Option<&[u8]>,
+    ) -> bool {
+        if let Some(hi) = hi
+            && lo >= hi
+        {
+            return false;
+        }
+        match self {
+            SpineRun::InMemory(r) => {
+                if r.batch.is_empty() || r.max_key.as_slice() < lo {
+                    return false;
+                }
+                if let Some(hi) = hi
+                    && r.min_key.as_slice() >= hi
+                {
+                    return false;
+                }
+                true
+            }
+            SpineRun::OnDisk(r) => r.may_overlap_range(lo, hi, bloom_prefix),
+        }
+    }
+
     pub fn to_merge_source(&self) -> MergeRunSource {
         match self {
             SpineRun::InMemory(r) => MergeRunSource::InMemoryShared {

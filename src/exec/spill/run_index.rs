@@ -473,11 +473,13 @@ pub(crate) enum Fence {
     Max,
 }
 
-/// Locate a fence of the entry at absolute `entry_offset`: returns `(offset, len)` of its bytes.
+/// Locate a fence of the entry at absolute `entry_offset` bounded by `max_end` (exclusive):
+/// returns `(offset, len)` of its bytes, rejecting length overflow or spans past `max_end`.
 pub(crate) fn fence_span(
     file: &File,
     path: &Path,
     entry_offset: u64,
+    max_end: u64,
     fence: Fence,
 ) -> Result<(u64, usize)> {
     let mut len_buf = [0u8; 4];
@@ -486,14 +488,38 @@ pub(crate) fn fence_span(
             map_spill_read_error(path, format_args!("reading index fence at {at}"), error)
         })
     };
-    read(&mut len_buf, entry_offset + 16)?;
+    let min_len_at = entry_offset
+        .checked_add(16)
+        .ok_or_else(|| corrupt(path, "index fence entry offset overflow"))?;
+    let min_at = entry_offset
+        .checked_add(ENTRY_PREFIX_LEN as u64)
+        .ok_or_else(|| corrupt(path, "index fence min_key offset overflow"))?;
+    if min_at > max_end {
+        return Err(corrupt(path, "index fence prefix exceeds index bounds"));
+    }
+    read(&mut len_buf, min_len_at)?;
     let min_len = u32::from_le_bytes(len_buf) as u64;
-    let min_at = entry_offset + ENTRY_PREFIX_LEN as u64;
+    let max_len_at = min_at
+        .checked_add(min_len)
+        .ok_or_else(|| corrupt(path, "index min_key length overflow"))?;
+    let max_at = max_len_at
+        .checked_add(4)
+        .ok_or_else(|| corrupt(path, "index max_key offset overflow"))?;
+    if max_at > max_end {
+        return Err(corrupt(path, "index min_key exceeds index bounds"));
+    }
     match fence {
         Fence::Min => Ok((min_at, min_len as usize)),
         Fence::Max => {
-            read(&mut len_buf, min_at + min_len)?;
-            Ok((min_at + min_len + 4, u32::from_le_bytes(len_buf) as usize))
+            read(&mut len_buf, max_len_at)?;
+            let max_len = u32::from_le_bytes(len_buf) as u64;
+            let max_end_pos = max_at
+                .checked_add(max_len)
+                .ok_or_else(|| corrupt(path, "index max_key length overflow"))?;
+            if max_end_pos > max_end {
+                return Err(corrupt(path, "index max_key exceeds index bounds"));
+            }
+            Ok((max_at, max_len as usize))
         }
     }
 }
@@ -526,15 +552,16 @@ pub(crate) fn compare_disk_key(
     Ok(len.cmp(&target.len()))
 }
 
-/// Compare one fence of the entry at `entry_offset` with `target`.
+/// Compare one fence of the entry at `entry_offset` (bounded by `max_end`) with `target`.
 pub(crate) fn compare_fence(
     file: &File,
     path: &Path,
     entry_offset: u64,
+    max_end: u64,
     fence: Fence,
     target: &[u8],
 ) -> Result<Ordering> {
-    let (offset, len) = fence_span(file, path, entry_offset, fence)?;
+    let (offset, len) = fence_span(file, path, entry_offset, max_end, fence)?;
     compare_disk_key(file, path, offset, len, target)
 }
 

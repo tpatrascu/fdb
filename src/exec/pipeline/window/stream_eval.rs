@@ -54,13 +54,20 @@ impl WindowPartitionEvaluator<'_> {
             )
         } else {
             memory.try_grow(exec_batch_memory_bytes(&input))?;
-            let result =
-                partition_and_sort(&input, partition_by, self.order_by, ctx.params, Some(ctx))?;
+            let result = partition_and_sort(
+                &input,
+                partition_by,
+                self.order_by,
+                ctx.params,
+                Some(ctx),
+                self.funcs.iter().any(|f| f.frame.has_range_offset()),
+            )?;
             drop(input);
             memory.resize(exec_batch_memory_bytes(&result.0))?;
             result
         };
 
+        let mut frames = std::collections::HashMap::new();
         let mut out_cols = sorted.batch.columns().to_vec();
         out_cols.reserve(self.funcs.len());
         for wf in self.funcs {
@@ -88,12 +95,54 @@ impl WindowPartitionEvaluator<'_> {
                     bytes.saturating_add(window_view_output_bound(n.saturating_mul(max_payload)));
             }
             workspace.try_grow(bytes)?;
+            let (starts, ends) = if wf.frame.has_range_offset()
+                && !matches!(
+                    wf.func,
+                    WindowFuncKind::Rank
+                        | WindowFuncKind::DenseRank
+                        | WindowFuncKind::RowNumber
+                        | WindowFuncKind::Lead
+                        | WindowFuncKind::Lag
+                ) {
+                if let std::collections::hash_map::Entry::Vacant(entry) = frames.entry(wf.frame) {
+                    peer_memory.try_grow(n.saturating_mul(2 * size_of::<usize>()))?;
+                    let order = &self.order_by[0];
+                    let values = order.expr.eval(&sorted.batch, ctx.params)?;
+                    let (mut starts, mut ends) = (vec![n; n], vec![0; n]);
+                    for span in &partitions {
+                        let mut cur = range::RangeCursor::default();
+                        let mut g = span.start;
+                        while g < span.end {
+                            let end = peer_end[g] + 1;
+                            if self.centers.as_ref().is_none_or(|c| c.contains(&g)) {
+                                cur.advance(
+                                    wf.frame,
+                                    order,
+                                    peer_start[g]..end,
+                                    span.end - span.start,
+                                    |p| values.value_at(p + span.start),
+                                )?;
+                                if let Some((lo, hi)) = cur.bounds {
+                                    starts[g..span.start + end].fill(lo);
+                                    ends[g..span.start + end].fill(hi);
+                                }
+                            }
+                            g = span.start + end;
+                        }
+                    }
+                    entry.insert((starts, ends));
+                }
+                let (l, h) = &frames[&wf.frame];
+                (l, h)
+            } else {
+                (&peer_start, &peer_end)
+            };
             let column = eval_window_column(
                 wf,
                 &sorted.batch,
                 &partitions,
-                &peer_start,
-                &peer_end,
+                starts,
+                ends,
                 &dense_ranks,
                 ctx.params,
             )?;
@@ -122,6 +171,11 @@ impl WindowPartitionEvaluator<'_> {
         ctx: &ExecContext<'_>,
         emit: &mut impl FnMut(ExecBatch) -> Result<()>,
     ) -> Result<()> {
+        let batch = if let Some(c) = &self.centers {
+            batch.slice(c.start, c.len())
+        } else {
+            batch
+        };
         let total_rows = batch.num_rows();
         if total_rows == 0 {
             return Ok(());
@@ -206,7 +260,7 @@ impl WindowPartitionEvaluator<'_> {
             })
         };
         let needs_peer_group_buffering = self.funcs.iter().zip(states.iter()).any(|(wf, state)| {
-            wf.frame.units == WindowFrameUnits::Range
+            wf.frame.units != WindowFrameUnits::Rows
                 && matches!(
                     state,
                     StreamingWinState::PrefixRange(_) | StreamingWinState::Replay(_)
@@ -220,6 +274,7 @@ impl WindowPartitionEvaluator<'_> {
                     .iter()
                     .zip(self.funcs)
                     .any(|(state, wf)| state.needs_row_access(wf.func)),
+            self.funcs.iter().any(|wf| wf.frame.has_range_offset()),
             ctx,
         )?;
         if states.iter().any(StreamingWinState::needs_prepass) {
@@ -254,7 +309,7 @@ impl WindowPartitionEvaluator<'_> {
             let decoded = match reader
                 .read_block_reserved(index, ctx.reserve_memory("window_partition_read"))
             {
-                Err(Error::MemoryLimitExceeded { .. }) if replay.cache.is_some() => {
+                Err(Error::MemoryLimitExceeded { .. }) if !replay.cache.is_empty() => {
                     replay.clear_cache();
                     reader
                         .read_block_reserved(index, ctx.reserve_memory("window_partition_read"))?
@@ -406,6 +461,32 @@ impl WindowPartitionEvaluator<'_> {
                 }
             }
         }
+        if self
+            .centers
+            .as_ref()
+            .is_some_and(|c| !c.contains(&peer.start))
+        {
+            return Ok(());
+        }
+        let mut ranges = std::mem::take(&mut replay.ranges);
+        for wf in self.funcs.iter().filter(|wf| wf.frame.has_range_offset()) {
+            let (last, cursor) = ranges
+                .entry(wf.frame)
+                .or_insert_with(|| (usize::MAX, range::RangeCursor::default()));
+            if *last == peer.start {
+                continue;
+            }
+            *last = peer.start;
+            let order = &self.order_by[0];
+            cursor.advance(wf.frame, order, peer.clone(), replay.len, |p| {
+                if ctx.is_cancelled() {
+                    return Err(Error::Cancelled);
+                }
+                let (batch, i) = replay.batch_at(p, &current.batch, current_start, ctx)?;
+                order.expr.eval(&batch.slice(i, 1), ctx.params)?.value_at(0)
+            })?;
+        }
+        replay.ranges = ranges;
         replay.peer = peer.clone();
         let mut pos = peer.start;
         while pos < peer.end {
@@ -712,10 +793,13 @@ pub(super) struct WindowReplayBlock<'a> {
 /// decoded block across rows and across runs. Unused rows between the output and the target
 /// do not have to remain resident.
 pub(super) struct SpilledWindowRows<'a> {
+    pub(super) ranges: std::collections::HashMap<WindowFrameSpec, (usize, range::RangeCursor)>,
     pub(super) peer: std::ops::Range<usize>,
     pub(super) len: usize,
     pub(super) blocks: Vec<WindowReplayBlock<'a>>,
-    cache: Option<(usize, DecodedRunBlock)>,
+    // Independently advancing low/high endpoints and entering/leaving rows
+    // can occupy different blocks. Keep their charged heads across peers.
+    cache: Vec<(usize, DecodedRunBlock)>,
     _memory: MemoryReservation,
 }
 
@@ -723,6 +807,7 @@ impl<'a> SpilledWindowRows<'a> {
     fn new(
         readers: &'a [Arc<RunFileReader>],
         indexed: bool,
+        rolling: bool,
         ctx: &ExecContext<'_>,
     ) -> Result<Self> {
         let len = readers
@@ -749,17 +834,26 @@ impl<'a> SpilledWindowRows<'a> {
                 }
             }
         }
+        let heads = if !indexed {
+            0
+        } else if rolling {
+            4
+        } else {
+            1
+        };
+        memory.try_grow(heads * size_of::<(usize, DecodedRunBlock)>())?;
         Ok(Self {
             len,
+            ranges: Default::default(),
             peer: 0..len,
             blocks,
-            cache: None,
+            cache: Vec::with_capacity(heads),
             _memory: memory,
         })
     }
 
     fn clear_cache(&mut self) {
-        self.cache = None;
+        self.cache.clear();
     }
 
     fn read_peer_block(&mut self, block: usize, ctx: &ExecContext<'_>) -> Result<DecodedRunBlock> {
@@ -768,7 +862,7 @@ impl<'a> SpilledWindowRows<'a> {
         let index = entry.block_idx;
         let read = || reader.read_block_reserved(index, ctx.reserve_memory("window_peer_replay"));
         match read() {
-            Err(Error::MemoryLimitExceeded { .. }) if self.cache.is_some() => {
+            Err(Error::MemoryLimitExceeded { .. }) if !self.cache.is_empty() => {
                 self.clear_cache();
                 read()
             }
@@ -797,18 +891,36 @@ impl<'a> SpilledWindowRows<'a> {
         ctx: &ExecContext<'_>,
     ) -> Result<(&RecordBatch, usize)> {
         let block = self.blocks.partition_point(|entry| entry.end <= pos);
-        if self.cache.as_ref().is_none_or(|(i, _)| *i != block) {
-            self.clear_cache();
+        if let Some(slot) = self.cache.iter().position(|(idx, _)| *idx == block) {
+            self.cache[slot..].rotate_left(1);
+        } else {
             if ctx.is_cancelled() {
                 return Err(Error::Cancelled);
             }
+            if self.cache.len() == self.cache.capacity() {
+                self.cache.remove(0);
+            }
             let entry = &self.blocks[block];
-            let decoded = entry
-                .reader
-                .read_block_reserved(entry.block_idx, ctx.reserve_memory("window_frame_read"))?;
-            self.cache = Some((block, decoded));
+            let read = || {
+                entry
+                    .reader
+                    .read_block_reserved(entry.block_idx, ctx.reserve_memory("window_frame_read"))
+            };
+            let decoded = loop {
+                match read() {
+                    Err(Error::MemoryLimitExceeded { .. }) if !self.cache.is_empty() => {
+                        self.cache.remove(0);
+                    }
+                    result => break result?,
+                }
+            };
+            // Leave room for peer and output assembly on a tight budget.
+            if self._memory.available_bytes() < self._memory.limit_bytes() / 4 {
+                self.cache.clear();
+            }
+            self.cache.push((block, decoded));
         }
-        let batch = &self.cache.as_ref().unwrap().1.batch.batch;
+        let batch = &self.cache.last().unwrap().1.batch.batch;
         Ok((batch, pos - (self.blocks[block].end - batch.num_rows())))
     }
 }

@@ -2328,6 +2328,7 @@ fn sort_flush_retires_split_batches_before_flushing_remainder() {
     }];
     let families = Mutex::new(SpillKeyFamilies::new(1));
     let keys = SortRunKeys {
+        tie_rows: false,
         partition_by: &[],
         order_by: &order_by,
         order_families: &families,
@@ -2409,6 +2410,7 @@ fn sort_local_staging_releases_the_producer_charge_of_retained_input() {
     let ctx = ExecContext::for_test(&[], &config, &stats, &cancelled);
     let families = Mutex::new(SpillKeyFamilies::new(1));
     let keys = SortRunKeys {
+        tie_rows: false,
         partition_by: &[],
         order_by: &order_by,
         order_families: &families,
@@ -2454,6 +2456,7 @@ fn sort_flush_retires_staged_originals_before_encoding_keys() {
     let ctx = ExecContext::for_test(&[], &config, &stats, &cancelled);
     let families = Mutex::new(SpillKeyFamilies::new(1));
     let keys = SortRunKeys {
+        tie_rows: false,
         partition_by: &[],
         order_by: &order_by,
         order_families: &families,
@@ -2520,6 +2523,7 @@ fn all_retaining_sinks_absorb_sole_owner_charged_batches_zero_copy_without_doubl
         let ctx = ExecContext::for_test(&[], &config, &stats, &cancelled);
         let families = Mutex::new(SpillKeyFamilies::new(1));
         let keys = SortRunKeys {
+            tie_rows: false,
             partition_by: &[],
             order_by: &order_by,
             order_families: &families,
@@ -2768,6 +2772,7 @@ fn sort_flush_drains_twice_and_cleans_up_after_cancellation_or_writer_failure() 
         );
         let families = Mutex::new(SpillKeyFamilies::new(1));
         let keys = SortRunKeys {
+            tie_rows: false,
             partition_by: &[],
             order_by: &order_by,
             order_families: &families,
@@ -2877,6 +2882,7 @@ fn tiny_sorted_runs_bound_descriptors_before_final_merge() {
     let ctx = ExecContext::for_test(&[], &config, &stats, &cancelled);
     let families = Mutex::new(SpillKeyFamilies::new(1));
     let keys = SortRunKeys {
+        tie_rows: false,
         partition_by: &[],
         order_by: &order_by,
         order_families: &families,
@@ -2903,6 +2909,7 @@ fn a_refused_live_reduction_keeps_every_run_and_retries_later() {
     let ctx = ExecContext::for_test(&[], &config, &stats, &cancelled);
     let families = Mutex::new(SpillKeyFamilies::new(1));
     let keys = SortRunKeys {
+        tie_rows: false,
         partition_by: &[],
         order_by: &order_by,
         order_families: &families,
@@ -2957,6 +2964,7 @@ fn sort_flush_completes_from_its_protected_workspace_when_memory_is_taken() {
         let ctx = ExecContext::for_test(&[], &config, &stats, &cancelled);
         let families = Mutex::new(SpillKeyFamilies::new(1));
         let keys = SortRunKeys {
+            tie_rows: false,
             partition_by: &[],
             order_by: &order_by,
             order_families: &families,

@@ -116,6 +116,11 @@ impl Database {
             let _publish = self.view_checkpoints.lock_publish();
             let cfg = self.cdc_config();
             self.cdc.apply_config(cfg);
+            self.catalog
+                .write()
+                .unwrap()
+                .event_time
+                .remove(&view.view_id());
             self.cdc.release_view(view.view_id())
         };
         // Phase 4: reclaim sealed segments owned solely by newly disabled tables off-gate.
@@ -136,8 +141,7 @@ impl Database {
         refresh_mode: ViewRefreshMode,
     ) -> Result<Arc<MaterializedView>> {
         let graph = crate::stack::preparing(self.memory_manager(), || {
-            let stmt = crate::sql::binder::parse_and_bind(self, sql_query)
-                .map_err(crate::sql::binder::view_bind_error)?;
+            let stmt = crate::sql::binder::parse_and_bind(self, sql_query)?;
             let crate::sql::binder::BoundStatement::Query(query) = stmt else {
                 return Err(Error::SqlPlan(
                     "create_materialized_view requires a SQL SELECT/query".into(),

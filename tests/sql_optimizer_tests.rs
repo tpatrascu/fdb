@@ -398,11 +398,60 @@ fn ctes_and_derived_tables_equivalence() {
             ]
         );
 
-        // WITH RECURSIVE rejected cleanly until Phase 7
-        let err = s
-            .execute("WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < 3) SELECT * FROM r")
-            .unwrap_err();
-        assert!(matches!(err, Error::SqlPlan(_)), "got {err:?}");
+        // Phase 7 (P7.3–P7.4): WITH RECURSIVE evaluates to exact rows 1, 2, 3 across opt and unopt.
+        let rec_rows = assert_opt_equiv(
+            &mut s,
+            "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < 3) SELECT * FROM r ORDER BY n",
+            true,
+        );
+        assert_eq!(
+            rec_rows,
+            vec![
+                vec![Value::Int64(1)],
+                vec![Value::Int64(2)],
+                vec![Value::Int64(3)],
+            ]
+        );
+
+        // Distinct invalid WITH RECURSIVE definitions rejected cleanly with SqlPlan.
+        for bad_sql in [
+            // Self-reference in anchor
+            "WITH RECURSIVE r(n) AS (SELECT n FROM r UNION ALL SELECT 1) SELECT * FROM r",
+            // Mutual recursion / forward reference
+            "WITH RECURSIVE a(n) AS (SELECT n FROM b), b(n) AS (SELECT n FROM a) SELECT * FROM a",
+            // Reserved name must not fall through to catalog table `items`
+            "WITH RECURSIVE items(id) AS (SELECT id FROM items) SELECT * FROM items",
+            // Non-linear (multiple self-references)
+            "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT r1.n + r2.n FROM r r1 JOIN r r2 ON r1.n = r2.n) SELECT * FROM r",
+            // LEFT JOIN on feedback path
+            "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT r.n + 1 FROM r LEFT JOIN items i ON i.id = r.n WHERE r.n < 3) SELECT * FROM r",
+            // IN subquery on feedback path (decorrelates to Semi/Mark join)
+            "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n IN (SELECT id FROM items)) SELECT * FROM r",
+            // EXISTS subquery on feedback path
+            "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE EXISTS (SELECT 1 FROM items i WHERE i.id = r.n)) SELECT * FROM r",
+            // DISTINCT on feedback path
+            "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT DISTINCT n + 1 FROM r WHERE n < 3) SELECT * FROM r",
+            // Aggregation on feedback path
+            "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT SUM(n) FROM r) SELECT * FROM r",
+            // Window on feedback path
+            "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT ROW_NUMBER() OVER (ORDER BY n) FROM r WHERE n < 3) SELECT * FROM r",
+            // ORDER BY / LIMIT on recursive CTE definition
+            "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < 3 ORDER BY n LIMIT 2) SELECT * FROM r",
+            // UNION inside step
+            "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL (SELECT n + 1 FROM r WHERE n < 3 UNION ALL SELECT n + 2 FROM r WHERE n < 3)) SELECT * FROM r",
+            // Untyped NULL in anchor without CAST
+            "WITH RECURSIVE r(n) AS (SELECT NULL UNION ALL SELECT 1 FROM r) SELECT * FROM r",
+            // Incompatible/widening step type without CAST
+            "WITH RECURSIVE r(n) AS (SELECT CAST(1 AS INT) UNION ALL SELECT n + 1 FROM r WHERE n < 3) SELECT * FROM r",
+            // Correlated feedback from enclosing query
+            "SELECT i.id FROM items i WHERE EXISTS (WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < i.id) SELECT * FROM r)",
+        ] {
+            let err = s.execute(bad_sql).unwrap_err();
+            assert!(
+                matches!(err, Error::SqlPlan(_)),
+                "expected SqlPlan for `{bad_sql}`, got {err:?}"
+            );
+        }
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -2857,4 +2906,570 @@ fn external_oracle_verified_sql_results() {
         );
     }
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn p7_3_and_p7_4_recursive_sql_semantics_spill_workers_limits_and_isolation() {
+    use fdb::CancelToken;
+    use fdb::exec::pipeline::with_max_recursion_rounds;
+
+    let dir = temp_dir("p7_3_4_recursive");
+    {
+        let db = Arc::new(Database::open(&dir, DbConfig::default()).unwrap());
+        let mut s = SqlSession::new(Arc::clone(&db));
+
+        s.execute("CREATE TABLE roots (v BIGINT)").unwrap();
+        s.execute("CREATE TABLE edges (src BIGINT, dst BIGINT)")
+            .unwrap();
+        s.execute("INSERT INTO roots VALUES (1)").unwrap();
+        s.execute("INSERT INTO edges VALUES (1, 2), (2, 3), (3, 2)")
+            .unwrap();
+
+        // 1. Acceptance reachability query with cycle `2 <-> 3` and EXPLAIN LOGICAL / physical EXPLAIN.
+        let reach_sql = "WITH RECURSIVE reach(v) AS (
+            SELECT v FROM roots
+            UNION
+            SELECT e.dst FROM reach r JOIN edges e ON e.src = r.v
+        ) SELECT v FROM reach ORDER BY v";
+        let log = explain_logical(&mut s, reach_sql);
+        assert!(
+            log.contains("RecursiveCte"),
+            "EXPLAIN LOGICAL missing RecursiveCte:\n{log}"
+        );
+        assert!(
+            log.contains("RecursiveSelfRef"),
+            "EXPLAIN LOGICAL missing RecursiveSelfRef:\n{log}"
+        );
+        let phys_rows = query_rows(s.execute(&format!("EXPLAIN {reach_sql}")).unwrap());
+        let phys: String = phys_rows
+            .into_iter()
+            .map(|r| match &r[0] {
+                Value::VarChar(t) => t.clone(),
+                _ => unreachable!(),
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            phys.contains("RecursiveCte"),
+            "EXPLAIN missing RecursiveCte:\n{phys}"
+        );
+        let got = assert_opt_equiv(&mut s, reach_sql, true);
+        assert_eq!(
+            got,
+            vec![
+                vec![Value::Int64(1)],
+                vec![Value::Int64(2)],
+                vec![Value::Int64(3)]
+            ]
+        );
+
+        // 2. Empty anchor, one round, self-loop, diamond (UNION vs UNION ALL), NULL/float dedup.
+        let empty_anchor = assert_opt_equiv(
+            &mut s,
+            "WITH RECURSIVE r(v) AS (
+                SELECT v FROM roots WHERE v < 0
+                UNION
+                SELECT e.dst FROM r JOIN edges e ON e.src = r.v
+            ) SELECT v FROM r",
+            false,
+        );
+        assert!(empty_anchor.is_empty());
+
+        let one_round = assert_opt_equiv(
+            &mut s,
+            "WITH RECURSIVE r(v) AS (
+                SELECT 99
+                UNION
+                SELECT e.dst FROM r JOIN edges e ON e.src = r.v
+            ) SELECT v FROM r",
+            false,
+        );
+        assert_eq!(one_round, vec![vec![Value::Int64(99)]]);
+
+        // Empty step after simplification folds cleanly to correctly typed (possibly distinct) anchor.
+        let folded_empty_step = assert_opt_equiv(
+            &mut s,
+            "WITH RECURSIVE r(v) AS (
+                SELECT v FROM (VALUES (1), (1), (2)) AS t(v)
+                UNION
+                SELECT v + 1 FROM r WHERE 1 = 0
+            ) SELECT v FROM r ORDER BY v",
+            true,
+        );
+        assert_eq!(
+            folded_empty_step,
+            vec![vec![Value::Int64(1)], vec![Value::Int64(2)]]
+        );
+
+        // Acyclic diamond with UNION ALL multiplicities vs UNION set.
+        s.execute("CREATE TABLE diamond (src BIGINT, dst BIGINT)")
+            .unwrap();
+        s.execute("INSERT INTO diamond VALUES (1, 2), (1, 3), (2, 4), (3, 4)")
+            .unwrap();
+        let bag_diamond = assert_opt_equiv(
+            &mut s,
+            "WITH RECURSIVE p(v) AS (
+                SELECT 1
+                UNION ALL
+                SELECT d.dst FROM p JOIN diamond d ON d.src = p.v
+            ) SELECT v FROM p ORDER BY v",
+            true,
+        );
+        assert_eq!(
+            bag_diamond,
+            vec![
+                vec![Value::Int64(1)],
+                vec![Value::Int64(2)],
+                vec![Value::Int64(3)],
+                vec![Value::Int64(4)],
+                vec![Value::Int64(4)],
+            ]
+        );
+
+        // Self-loop + duplicate/NULL rows under UNION.
+        s.execute("CREATE TABLE loops (src BIGINT, dst BIGINT)")
+            .unwrap();
+        s.execute("INSERT INTO loops VALUES (1, 1), (1, 2), (2, NULL), (2, NULL)")
+            .unwrap();
+        let null_loop = assert_opt_equiv(
+            &mut s,
+            "WITH RECURSIVE r(v) AS (
+                SELECT 1
+                UNION
+                SELECT l.dst FROM r JOIN loops l ON l.src = r.v
+            ) SELECT v FROM r ORDER BY v ASC NULLS LAST",
+            true,
+        );
+        assert_eq!(
+            null_loop,
+            vec![
+                vec![Value::Int64(1)],
+                vec![Value::Int64(2)],
+                vec![Value::Null]
+            ]
+        );
+
+        // 3. Repeated use of one recursive CTE, nested shadowing, projection onto strict subset of key,
+        //    and ordinary non-recursive UNION CTE with widening/LIMIT inside WITH RECURSIVE.
+        let repeated = assert_opt_equiv(
+            &mut s,
+            "WITH RECURSIVE reach(v) AS (
+                SELECT v FROM roots
+                UNION
+                SELECT e.dst FROM reach r JOIN edges e ON e.src = r.v
+            ) SELECT a.v, b.v FROM reach a JOIN reach b ON a.v = b.v ORDER BY a.v",
+            true,
+        );
+        assert_eq!(
+            repeated,
+            vec![
+                vec![Value::Int64(1), Value::Int64(1)],
+                vec![Value::Int64(2), Value::Int64(2)],
+                vec![Value::Int64(3), Value::Int64(3)],
+            ]
+        );
+
+        // Projection onto strict subset of recursive key preserves unprojected termination/identity columns!
+        let subset_proj = assert_opt_equiv(
+            &mut s,
+            "WITH RECURSIVE seq(id, step) AS (
+                SELECT 10, 0
+                UNION
+                SELECT id, step + 1 FROM seq WHERE step < 3
+            ) SELECT id FROM seq",
+            false,
+        );
+        // 4 distinct (id, step) tuples: (10,0),(10,1),(10,2),(10,3) -> outer SELECT id returns 4 copies of 10!
+        assert_eq!(subset_proj.len(), 4);
+
+        // Nested shadowing: inner WITH r shadows outer recursive name so outer CTE is ordinary non-recursive.
+        let shadowed = assert_opt_equiv(
+            &mut s,
+            "WITH RECURSIVE
+                nonrec(x) AS (SELECT 1 AS x UNION SELECT 1.5 ORDER BY x LIMIT 1),
+                r(v) AS (
+                    WITH r(v) AS (SELECT 7)
+                    SELECT v FROM r
+                    UNION
+                    SELECT 8
+                )
+             SELECT (SELECT x FROM nonrec), v FROM r ORDER BY v",
+            true,
+        );
+        assert_eq!(
+            shadowed,
+            vec![
+                vec![Value::Float64(1.0), Value::Int64(7)],
+                vec![Value::Float64(1.0), Value::Int64(8)],
+            ]
+        );
+
+        // Lossless narrowing coercion (INT32 step -> BIGINT anchor) works cleanly.
+        let coerced = assert_opt_equiv(
+            &mut s,
+            "WITH RECURSIVE r(n) AS (
+                SELECT CAST(1 AS BIGINT)
+                UNION ALL
+                SELECT CAST(n + 1 AS INT) FROM r WHERE n < 3
+            ) SELECT n FROM r ORDER BY n",
+            true,
+        );
+        assert_eq!(
+            coerced,
+            vec![
+                vec![Value::Int64(1)],
+                vec![Value::Int64(2)],
+                vec![Value::Int64(3)]
+            ]
+        );
+
+        // 4. Long chain (250 rounds) off the Rust stack, plus round-limit enforcement & exact boundary.
+        let chain = assert_opt_equiv(
+            &mut s,
+            "WITH RECURSIVE c(n) AS (
+                SELECT 1
+                UNION ALL
+                SELECT n + 1 FROM c WHERE n < 250
+            ) SELECT COUNT(*), MIN(n), MAX(n) FROM c",
+            false,
+        );
+        assert_eq!(
+            chain,
+            vec![vec![Value::Int64(250), Value::Int64(1), Value::Int64(250)]]
+        );
+
+        // Exact boundary: limit=5 allows 5 nonempty frontiers + the 6th empty check!
+        let at_limit = with_max_recursion_rounds(5, || {
+            query_rows(
+                s.execute("WITH RECURSIVE b(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM b WHERE n < 5) SELECT n FROM b ORDER BY n")
+                    .unwrap(),
+            )
+        });
+        assert_eq!(at_limit.len(), 5);
+
+        // Exceeding limit (bag & distinct endless growth) returns named RecursionLimitExceeded.
+        let bag_err = with_max_recursion_rounds(5, || {
+            s.execute("WITH RECURSIVE endless_bag(n) AS (SELECT 1 UNION ALL SELECT n FROM endless_bag) SELECT * FROM endless_bag")
+                .unwrap_err()
+        });
+        assert!(
+            matches!(bag_err, Error::RecursionLimitExceeded { ref cte, rounds: 6, limit: 5 } if cte == "endless_bag"),
+            "expected RecursionLimitExceeded for endless_bag, got {bag_err:?}"
+        );
+        let dist_err = with_max_recursion_rounds(5, || {
+            s.execute("WITH RECURSIVE endless_set(n) AS (SELECT 1 UNION SELECT n + 1 FROM endless_set) SELECT * FROM endless_set")
+                .unwrap_err()
+        });
+        assert!(
+            matches!(dist_err, Error::RecursionLimitExceeded { ref cte, rounds: 6, limit: 5 } if cte == "endless_set"),
+            "expected RecursionLimitExceeded for endless_set, got {dist_err:?}"
+        );
+
+        // Outer LIMIT 0 skips the recursive driver completely (even for an infinite CTE).
+        let lim0 = with_max_recursion_rounds(5, || {
+            query_rows(
+                s.execute("WITH RECURSIVE inf(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM inf) SELECT * FROM inf LIMIT 0")
+                    .unwrap(),
+            )
+        });
+        assert!(lim0.is_empty());
+
+        // 5. Repeated prepared executions with different parameter bindings.
+        let prep = s
+            .prepare("WITH RECURSIVE seq(n) AS (SELECT $1::BIGINT UNION ALL SELECT n + 1 FROM seq WHERE n < $2::BIGINT) SELECT n FROM seq ORDER BY n")
+            .unwrap();
+        assert_eq!(
+            query_rows(
+                s.execute_prepared(&prep, &[Value::Int64(1), Value::Int64(3)])
+                    .unwrap()
+            ),
+            vec![
+                vec![Value::Int64(1)],
+                vec![Value::Int64(2)],
+                vec![Value::Int64(3)]
+            ]
+        );
+        assert_eq!(
+            query_rows(
+                s.execute_prepared(&prep, &[Value::Int64(10), Value::Int64(11)])
+                    .unwrap()
+            ),
+            vec![vec![Value::Int64(10)], vec![Value::Int64(11)]]
+        );
+
+        // 6. Snapshot isolation: concurrent writer committing while a recursive stream is open
+        //    cannot alter the snapshot-isolated result.
+        let s_stream = SqlSession::new(Arc::clone(&db));
+        let mut s_writer = SqlSession::new(Arc::clone(&db));
+        let stream_stmt = s_stream.prepare(reach_sql).unwrap();
+        let mut stream = s_stream.execute_prepared_stream(&stream_stmt, &[]).unwrap();
+        // Mutate `edges` concurrently before consuming the stream.
+        s_writer
+            .execute("INSERT INTO edges VALUES (3, 4), (4, 5)")
+            .unwrap();
+        let mut streamed_vals = Vec::new();
+        while let Some(batch) = stream.next_batch() {
+            let batch = batch.unwrap();
+            let col = batch
+                .batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<arrow_array::Int64Array>()
+                .unwrap();
+            for i in 0..batch.num_rows() {
+                streamed_vals.push(col.value(i));
+            }
+        }
+        assert_eq!(streamed_vals, vec![1, 2, 3]);
+        drop(stream);
+
+        // 7. Cancellation aborts cleanly without hanging or leaking memory.
+        let token = CancelToken::new();
+        token.cancel();
+        let cancel_err = s
+            .execute_stream_params_with_token(
+                "WITH RECURSIVE inf(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM inf) SELECT * FROM inf",
+                &[],
+                token,
+            )
+            .err()
+            .expect("cancelled stream must fail");
+        assert!(matches!(cancel_err, Error::Cancelled), "got {cancel_err:?}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // 8. Compare single-worker vs multi-worker AND RAM vs tight-spill (256 KiB cap).
+    for (label, workers, mem_cap) in [
+        ("ram_1w", 1usize, 32 * 1024 * 1024usize),
+        ("ram_2w", 2, 32 * 1024 * 1024),
+        ("spill_1w", 1, 256 * 1024),
+        ("spill_2w", 2, 256 * 1024),
+    ] {
+        let d = temp_dir(&format!("p7_4_{label}"));
+        {
+            let mut cfg = DbConfig::default();
+            cfg.exec.worker_threads = workers;
+            cfg.exec.memory_limit_bytes = mem_cap;
+            cfg.exec.target_batch_size = 32;
+            let db = Arc::new(Database::open(&d, cfg).unwrap());
+            let mut s = SqlSession::new(Arc::clone(&db));
+            s.execute("CREATE TABLE g (src BIGINT, dst BIGINT, pad VARCHAR)")
+                .unwrap();
+            // Build a 120-node graph with back-edges & wide padding to force spill under 256 KiB.
+            let pad = "x".repeat(256);
+            let mut vals = Vec::new();
+            for i in 0..120i64 {
+                let next = (i + 1) % 120;
+                vals.push(format!("({i}, {next}, '{pad}')"));
+                if i % 10 == 0 {
+                    vals.push(format!("({i}, {}, '{pad}')", (i + 5) % 120));
+                }
+            }
+            s.execute(&format!("INSERT INTO g VALUES {}", vals.join(",")))
+                .unwrap();
+            let got = query_rows(
+                s.execute(
+                    "WITH RECURSIVE reach(v, pad) AS (
+                        SELECT 0, ''
+                        UNION
+                        SELECT g.dst, g.pad FROM reach r JOIN g ON g.src = r.v
+                    ) SELECT COUNT(DISTINCT v), COUNT(*) FROM reach",
+                )
+                .unwrap(),
+            );
+            // v=0 appears once with '' and once with pad (since 119 -> 0 with pad), plus 1..119 with pad = 121 rows, 120 distinct v.
+            assert_eq!(
+                got,
+                vec![vec![Value::Int64(120), Value::Int64(121)]],
+                "mismatch in mode {label}"
+            );
+            assert_eq!(
+                db.memory_manager().used_bytes(),
+                0,
+                "leaked memory in mode {label}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
+#[test]
+fn temporal_band_and_predecessor_preserve_ties_nulls_and_duplicates() {
+    let dir = temp_dir("temporal");
+    {
+        let db = Arc::new(Database::open(&dir, DbConfig::default()).unwrap());
+        let mut s = SqlSession::new(db);
+        s.execute("CREATE TABLE trades (id BIGINT, k INT, ts TIMESTAMP)")
+            .unwrap();
+        s.execute(
+            "CREATE TABLE quotes (priority BIGINT NOT NULL, id BIGINT, k BIGINT, ts TIMESTAMP)",
+        )
+        .unwrap();
+        s.execute("INSERT INTO trades VALUES (1,1,CAST(7 AS TIMESTAMP)), (2,1,CAST(10 AS TIMESTAMP)), (3,1,NULL), (4,NULL,CAST(11 AS TIMESTAMP))").unwrap();
+        s.execute("INSERT INTO quotes VALUES (1,108,1,CAST(8 AS TIMESTAMP)), (2,111,1,CAST(10 AS TIMESTAMP)), (2,111,1,CAST(10 AS TIMESTAMP)), (1,112,1,CAST(10 AS TIMESTAMP)), (1,113,NULL,CAST(11 AS TIMESTAMP)), (3,114,1,NULL)").unwrap();
+        let base = "SELECT l.id,r.id AS rid FROM trades l ASOF JOIN quotes r MATCH_CONDITION (r.ts <= l.ts)";
+        for (on, last) in [
+            ("", 113),
+            (" ON TRUE", 113),
+            (" ON l.k = r.k", 0),
+            (" ON l.k IS NOT DISTINCT FROM r.k", 113),
+        ] {
+            let rows = assert_opt_equiv(&mut s, &format!("{base}{on} ORDER BY l.id"), true);
+            assert_eq!(
+                rows.iter().map(|r| r[1].clone()).collect::<Vec<_>>(),
+                vec![
+                    Value::Null,
+                    Value::Int64(111),
+                    Value::Null,
+                    if last == 0 {
+                        Value::Null
+                    } else {
+                        Value::Int64(last)
+                    }
+                ]
+            );
+        }
+        for pred in [
+            "r.ts BETWEEN l.ts - INTERVAL '2 microseconds' AND l.ts + INTERVAL '1 microsecond'",
+            "l.ts >= r.ts AND r.ts > l.ts - INTERVAL '3 microseconds'",
+        ] {
+            let sql = format!(
+                "SELECT l.id,r.id,l.ts-r.ts FROM trades l JOIN quotes r ON l.k=r.k AND {pred}"
+            );
+            let rows = assert_opt_equiv(&mut s, &sql, false);
+            assert_eq!(rows.len(), if pred.starts_with('r') { 5 } else { 4 });
+            let plan = format!("{:?}", s.execute(&format!("EXPLAIN {sql}")).unwrap());
+            assert!(plan.contains("TemporalJoinProbe"), "{plan}");
+        }
+        assert!(s.prepare(&base.replace("<=", ">=")).is_err());
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn band_seeks_preserve_empty_inputs_guards_and_difference_overflow() {
+    let dir = temp_dir("band_overflow");
+    {
+        let db = Arc::new(Database::open(&dir, DbConfig::default()).unwrap());
+        let mut s = SqlSession::new(db);
+        s.execute_batch(
+            "CREATE TABLE a (k BIGINT, ts TIMESTAMP); CREATE TABLE b (k BIGINT, ts TIMESTAMP);
+            INSERT INTO a VALUES (1, CAST(0 AS TIMESTAMP));",
+        )
+        .unwrap();
+        let base = "SELECT l.k FROM a l JOIN b r ON l.k=r.k AND ";
+        let diff = "l.ts-r.ts BETWEEN 0 AND 1";
+        let checked =
+            "r.ts BETWEEN l.ts-INTERVAL '1 microsecond' AND l.ts+INTERVAL '1 microsecond'";
+        s.execute("INSERT INTO a VALUES (2, CAST(9223372036854775807 AS TIMESTAMP))")
+            .unwrap();
+        assert!(assert_opt_equiv(&mut s, &format!("{base}{checked}"), false).is_empty());
+        s.execute("INSERT INTO b VALUES (1, CAST('-9223372036854775808' AS TIMESTAMP)), (2, CAST(0 AS TIMESTAMP))").unwrap();
+        assert!(
+            assert_opt_equiv(&mut s, &format!("{base}l.k<>r.k AND {checked}"), false).is_empty()
+        );
+        for pred in [
+            diff,
+            checked,
+            "r.ts > l.ts+INTERVAL '1 microsecond' AND r.ts < l.ts",
+        ] {
+            let sql = format!("{base}{pred}");
+            for stmt in [
+                s.prepare_unoptimized(&sql).unwrap(),
+                s.prepare(&sql).unwrap(),
+            ] {
+                assert!(
+                    matches!(s.execute_prepared(&stmt, &[]), Err(Error::SqlExec(_))),
+                    "{pred}"
+                );
+            }
+        }
+        // The shifted difference can overflow even with both operand shifts safe.
+        s.execute("DELETE FROM b").unwrap();
+        s.execute("INSERT INTO b VALUES (1, CAST('-9223372036854775807' AS TIMESTAMP))")
+            .unwrap();
+        for pred in [
+            "(l.ts + INTERVAL '1 microsecond') - r.ts BETWEEN 0 AND 1",
+            "(l.ts + INTERVAL '1 microsecond') - r.ts >= 0 AND (l.ts + INTERVAL '1 microsecond') - r.ts <= 1",
+        ] {
+            let sql = format!("{base}{pred}");
+            for stmt in [
+                s.prepare_unoptimized(&sql).unwrap(),
+                s.prepare(&sql).unwrap(),
+            ] {
+                assert!(
+                    matches!(s.execute_prepared(&stmt, &[]), Err(Error::SqlExec(_))),
+                    "{pred}"
+                );
+            }
+        }
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn temporal_prepared_streams_rebind_over_spilled_composite_keys() {
+    let dir = temp_dir("temporal_streams");
+    let mut cfg = DbConfig::default();
+    cfg.exec.worker_threads = 2;
+    cfg.exec.memory_limit_bytes = 512 * 1024;
+    cfg.exec.spine_mem_budget_bytes = 8192;
+    cfg.exec.target_batch_size = 8;
+    let db = Arc::new(Database::open(&dir, cfg).unwrap());
+    let mut s = SqlSession::new(db.clone());
+    s.execute_batch(
+        "CREATE TABLE asks (k INT, g BIGINT, ts TIMESTAMP);
+        CREATE TABLE bids (k BIGINT, g BIGINT, ts TIMESTAMP, id BIGINT, pad VARCHAR);
+        INSERT INTO asks VALUES (1,NULL,CAST(23 AS TIMESTAMP)),(1,NULL,CAST(93 AS TIMESTAMP));",
+    )
+    .unwrap();
+    let tid = db.table_id("bids").unwrap();
+    let mut tx = db.begin_txn();
+    for i in 0..128 {
+        tx.insert(
+            tid,
+            vec![
+                Value::Int64(1),
+                if i % 2 == 0 {
+                    Value::Null
+                } else {
+                    Value::Int64(1)
+                },
+                Value::Timestamp(i),
+                Value::Int64(i),
+                Value::VarChar("x".repeat(512)),
+            ],
+        )
+        .unwrap();
+    }
+    tx.commit().unwrap();
+    for join in [
+        "ASOF JOIN bids r MATCH_CONDITION (l.ts>=r.ts) ON l.k=r.k AND l.g IS NOT DISTINCT FROM r.g",
+        "JOIN bids r ON l.k=r.k AND l.g IS NOT DISTINCT FROM r.g AND r.ts BETWEEN l.ts-INTERVAL '1 microsecond' AND l.ts",
+    ] {
+        let sql = format!("SELECT r.id,r.pad FROM asks l {join} WHERE l.ts=CAST($1 AS TIMESTAMP)");
+        let stmt = s.prepare(&sql).unwrap();
+        for t in [23, 93] {
+            let params = [Value::Timestamp(t)];
+            let mut rows = vec![];
+            {
+                let mut stream = s.execute_prepared_stream(&stmt, &params).unwrap();
+                while let Some(batch) = stream.next_batch() {
+                    batch.unwrap().append_rows(&mut rows).unwrap();
+                }
+                assert!(stream.stats().bytes_spilled > 0);
+            }
+            assert_eq!(
+                rows,
+                [vec![Value::Int64(t - 1), Value::VarChar("x".repeat(512))]]
+            );
+            assert_eq!(db.memory_manager().used_bytes(), 0);
+            let mut early = s.execute_prepared_stream(&stmt, &params).unwrap();
+            assert!(early.next_batch().unwrap().is_ok());
+            drop(early);
+            assert_eq!(db.memory_manager().used_bytes(), 0);
+        }
+    }
+    drop((s, db));
+    std::fs::remove_dir_all(dir).unwrap();
 }

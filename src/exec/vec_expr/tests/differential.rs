@@ -23,12 +23,15 @@ const COMPARISONS: [BinaryOp; 8] = [
     BinaryOp::IsNotDistinctFrom,
 ];
 
-const OTHER_BINARY_OPS: [BinaryOp; 8] = [
+const OTHER_BINARY_OPS: [BinaryOp; 11] = [
     BinaryOp::Add,
     BinaryOp::Sub,
     BinaryOp::Mul,
     BinaryOp::Div,
     BinaryOp::Mod,
+    BinaryOp::TsAdd,
+    BinaryOp::TsSub,
+    BinaryOp::TsDiff,
     BinaryOp::And,
     BinaryOp::Or,
     BinaryOp::Concat,
@@ -65,10 +68,18 @@ fn samples(data_type: DataType) -> Vec<Value> {
         .into_iter()
         .map(Value::Float64)
         .collect(),
-        DataType::Timestamp => [-1_234_567, 0, 1, 1_700_000_000_000_000]
-            .into_iter()
-            .map(Value::Timestamp)
-            .collect(),
+        DataType::Timestamp => [
+            i64::MIN,
+            -1_234_567,
+            -1,
+            0,
+            1,
+            1_700_000_000_000_000,
+            i64::MAX,
+        ]
+        .into_iter()
+        .map(Value::Timestamp)
+        .collect(),
         DataType::VarChar => [
             "",
             "0",
@@ -601,4 +612,211 @@ fn nested_case_and_coalesce_short_circuit_inside_boolean_chains() {
         binary(zero, BinaryOp::Or, comparison),
     );
     assert_scalar_vec_equiv(&expr, &schema, &rows, &[]);
+}
+
+#[test]
+fn timestamp_duration_arithmetic_buffer_reuse_offsets_and_short_circuit() {
+    let schema = [
+        ("ok", DataType::Bool, true),
+        ("ts", DataType::Timestamp, true),
+        ("ts2", DataType::Timestamp, true),
+        ("dur", DataType::Int64, true),
+        ("note", DataType::VarChar, true),
+    ];
+    let rows = vec![
+        vec![
+            Value::Bool(false),
+            Value::Timestamp(i64::MAX),
+            Value::Timestamp(i64::MIN),
+            Value::Int64(1),
+            Value::VarChar("dropped prefix row".into()),
+        ],
+        vec![
+            Value::Bool(true),
+            Value::Timestamp(-1),
+            Value::Timestamp(0),
+            Value::Int64(i64::MIN),
+            Value::VarChar("long payload string that stays out of line in StringView".into()),
+        ],
+        vec![
+            Value::Bool(true),
+            Value::Timestamp(i64::MIN),
+            Value::Timestamp(i64::MIN),
+            Value::Int64(i64::MIN),
+            Value::VarChar("another long payload string kept unchanged".into()),
+        ],
+        vec![
+            Value::Bool(true),
+            Value::Null,
+            Value::Timestamp(i64::MIN),
+            Value::Int64(i64::MAX),
+            Value::Null,
+        ],
+        vec![
+            Value::Bool(false),
+            Value::Timestamp(i64::MAX),
+            Value::Timestamp(i64::MIN),
+            Value::Int64(10),
+            Value::VarChar("overflowing inactive row".into()),
+        ],
+    ];
+    let arrow_schema = arrow_schema_from_types(&schema);
+    let full = rows_to_record_batch(&arrow_schema, &rows).unwrap();
+    // Slice at non-zero offset to test Arrow buffer/null-bitmap offset preservation.
+    let sliced = full.slice(1, 3);
+    let sliced_rows = &rows[1..4];
+
+    // Direct subtraction handles dur = i64::MIN without negating it (-1 - i64::MIN == i64::MAX,
+    // i64::MIN - i64::MIN == 0).
+    let ts_sub_col = binary(
+        col(1, "ts", DataType::Timestamp),
+        BinaryOp::TsSub,
+        col(3, "dur", DataType::Int64),
+    );
+    let ts_sub_vec = VecExpr::from_bound(&ts_sub_col);
+    assert!(ts_sub_vec.is_fallible());
+    let (res, prof) =
+        crate::exec::profile::measure(false, || ts_sub_vec.eval(&sliced, &[]).unwrap());
+    assert!(
+        prof.calls.get("arrow_arith").copied().unwrap_or(0) > 0,
+        "expected Arrow arithmetic kernel dispatch"
+    );
+    assert_scalar_vec_batch_equiv(&ts_sub_col, &ts_sub_vec, &sliced, sliced_rows, &[]);
+    let ColumnarValue::Array(out_arr) = res else {
+        panic!("expected array result");
+    };
+    assert_eq!(
+        extract_value_at(out_arr.as_ref(), 0).unwrap(),
+        Value::Timestamp(i64::MAX)
+    );
+    assert_eq!(
+        extract_value_at(out_arr.as_ref(), 1).unwrap(),
+        Value::Timestamp(0)
+    );
+    assert_eq!(extract_value_at(out_arr.as_ref(), 2).unwrap(), Value::Null);
+
+    // Scalar/array permutations (array + scalar, scalar + array, array - scalar, array - array).
+    for expr in [
+        binary(
+            col(1, "ts", DataType::Timestamp),
+            BinaryOp::TsAdd,
+            BoundExpr::Literal(Value::Int64(1_000_000)),
+        ),
+        binary(
+            BoundExpr::Literal(Value::Int64(1_000_000)),
+            BinaryOp::TsAdd,
+            col(1, "ts", DataType::Timestamp),
+        ),
+        binary(
+            col(1, "ts", DataType::Timestamp),
+            BinaryOp::TsSub,
+            BoundExpr::Literal(Value::Int64(i64::MIN)),
+        ),
+        binary(
+            col(2, "ts2", DataType::Timestamp),
+            BinaryOp::TsDiff,
+            col(1, "ts", DataType::Timestamp),
+        ),
+        binary(
+            BoundExpr::Literal(Value::Timestamp(0)),
+            BinaryOp::TsDiff,
+            col(1, "ts", DataType::Timestamp),
+        ),
+    ] {
+        let vec_expr = VecExpr::from_bound(&expr);
+        assert_scalar_vec_batch_equiv(&expr, &vec_expr, &sliced, sliced_rows, &[]);
+    }
+
+    // Selected-out overflow in AND, OR, CASE, and COALESCE on the full batch (rows 0 and 4 overflow).
+    let overflow_add = binary(
+        col(1, "ts", DataType::Timestamp),
+        BinaryOp::TsAdd,
+        BoundExpr::Literal(Value::Int64(1)),
+    );
+    let overflow_cmp = binary(
+        overflow_add.clone(),
+        BinaryOp::Gt,
+        BoundExpr::Literal(Value::Timestamp(i64::MIN)),
+    );
+    let and_guarded = binary(
+        col(0, "ok", DataType::Bool),
+        BinaryOp::And,
+        overflow_cmp.clone(),
+    );
+    let or_guarded = binary(
+        BoundExpr::Unary {
+            op: UnaryOp::Not,
+            expr: Box::new(col(0, "ok", DataType::Bool)),
+        },
+        BinaryOp::Or,
+        overflow_cmp,
+    );
+    let case_guarded = BoundExpr::Case {
+        operand: None,
+        when_then: vec![(col(0, "ok", DataType::Bool), overflow_add.clone())],
+        else_expr: Some(Box::new(BoundExpr::Literal(Value::Timestamp(0)))),
+    };
+    let coalesce_guarded = function(
+        ScalarFunc::Coalesce,
+        vec![
+            BoundExpr::Case {
+                operand: None,
+                when_then: vec![(
+                    col(0, "ok", DataType::Bool),
+                    BoundExpr::Literal(Value::Null),
+                )],
+                else_expr: Some(Box::new(BoundExpr::Literal(Value::Timestamp(42)))),
+            },
+            overflow_add,
+        ],
+    );
+    for guarded in [and_guarded, or_guarded, case_guarded, coalesce_guarded] {
+        let vec_expr = VecExpr::from_bound(&guarded);
+        assert_scalar_vec_batch_equiv(&guarded, &vec_expr, &full, &rows, &[]);
+    }
+
+    // Untouched payload column retains identical Arrow StringView data buffer pointers.
+    let note_col = VecExpr::from_bound(&col(4, "note", DataType::VarChar));
+    let ColumnarValue::Array(note_out) = note_col.eval(&sliced, &[]).unwrap() else {
+        panic!("expected array");
+    };
+    let orig_sv = sliced
+        .column(4)
+        .as_any()
+        .downcast_ref::<StringViewArray>()
+        .unwrap();
+    let out_sv = note_out.as_any().downcast_ref::<StringViewArray>().unwrap();
+    assert_eq!(orig_sv.data_buffers().len(), out_sv.data_buffers().len());
+    for (a, b) in orig_sv
+        .data_buffers()
+        .iter()
+        .zip(out_sv.data_buffers().iter())
+    {
+        assert_eq!(a.as_ptr(), b.as_ptr());
+    }
+
+    // Dynamic fallback equivalence for TsAdd / TsSub / TsDiff (including pairwise NULLs).
+    let dynamic_lhs = BoundExpr::Case {
+        operand: None,
+        when_then: vec![(
+            col(0, "ok", DataType::Bool),
+            col(1, "ts", DataType::Timestamp),
+        )],
+        else_expr: Some(Box::new(BoundExpr::Literal(Value::Null))),
+    };
+    let dynamic_rhs = BoundExpr::Case {
+        operand: None,
+        when_then: vec![(
+            col(0, "ok", DataType::Bool),
+            BoundExpr::Literal(Value::Int64(500)),
+        )],
+        else_expr: Some(Box::new(BoundExpr::Literal(Value::VarChar(
+            "ignored".into(),
+        )))),
+    };
+    for op in [BinaryOp::TsAdd, BinaryOp::TsSub] {
+        let dyn_expr = binary(dynamic_lhs.clone(), op, dynamic_rhs.clone());
+        let dyn_vec = VecExpr::from_bound(&dyn_expr);
+        assert_scalar_vec_batch_equiv(&dyn_expr, &dyn_vec, &full, &rows, &[]);
+    }
 }

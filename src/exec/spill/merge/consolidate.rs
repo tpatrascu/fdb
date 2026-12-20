@@ -747,7 +747,7 @@ impl MergeCursor {
         let mut candidate_limit = usize::MAX;
         loop {
             if group.rewind {
-                self.seek_runs(&group.key, None, check_cancelled)?;
+                self.seek_runs(&group.key, None, false, check_cancelled)?;
             }
             group.rewind = true;
             let mut candidates = ZSetCandidates {
@@ -824,7 +824,7 @@ impl MergeCursor {
         let reduction_start = if start == 0 {
             boundary
         } else {
-            self.seek_runs(&group.key, None, check_cancelled)?;
+            self.seek_runs(&group.key, None, false, check_cancelled)?;
             Some(0)
         };
         if let Some(reduction_start) = reduction_start {

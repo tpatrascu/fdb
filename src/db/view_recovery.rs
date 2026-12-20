@@ -352,7 +352,15 @@ impl Database {
 
         let mut views = Vec::with_capacity(entries.len());
         for entry in &entries {
-            views.push(self.replan_view(entry, head)?);
+            let planned = self.replan_view(entry, head)?;
+            if let Some(floor) = self.catalog.read().unwrap().event_time.get(&entry.view_id)
+                && (floor.cut > head || planned.view.event_sources(floor.micros)? != floor.sources)
+            {
+                return Err(Error::InvalidSchema(
+                    "event-time cut or source binding mismatch".into(),
+                ));
+            }
+            views.push(planned);
         }
         // Resolve all referenced epochs before deleting any private files or
         // allowing a reseed to replace the only replay baseline.
@@ -424,6 +432,14 @@ impl Database {
                 _ => self.reseed_view(v, head)?,
             }
             v.store.sweep()?;
+        }
+        // Replay and any reseed first need the complete historical inputs.
+        let floors = self.catalog.read().unwrap().event_time.clone();
+        for v in &views {
+            if let Some(f) = floors.get(&v.view.view_id()) {
+                v.view.request_reclaim(f.micros, f.cut);
+                let _ = v.view.try_reclaim();
+            }
         }
         self.start_recovered_views(&views, head)
     }

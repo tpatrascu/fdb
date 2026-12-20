@@ -38,6 +38,7 @@ impl WindowSink {
 
     fn keys(&self) -> SortRunKeys<'_> {
         SortRunKeys {
+            tie_rows: self.funcs.iter().any(|wf| wf.frame.has_range_offset()),
             partition_by: &self.partition_by,
             order_by: &self.order_by,
             order_families: &self.order_families,
@@ -45,7 +46,12 @@ impl WindowSink {
     }
 
     fn validate_config(&self) -> Result<()> {
-        validate_window_funcs(&self.input_schema, &self.output_schema, &self.funcs)
+        validate_window_funcs(
+            &self.input_schema,
+            &self.output_schema,
+            &self.funcs,
+            &self.order_by,
+        )
     }
 
     pub(super) fn evaluator(&self) -> WindowPartitionEvaluator<'_> {
@@ -54,6 +60,7 @@ impl WindowSink {
             output_schema: &self.output_schema,
             order_by: &self.order_by,
             funcs: &self.funcs,
+            centers: None,
         }
     }
 }

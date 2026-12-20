@@ -8,6 +8,7 @@ pub mod join;
 pub mod plan;
 pub mod pool;
 pub(crate) mod pressure;
+pub mod recursive;
 pub mod scan;
 pub mod scheduler;
 pub mod sort;
@@ -29,14 +30,19 @@ use crate::types::Value;
 
 pub use agg::{DistinctSink, HashAggregateSink, VecAggSpec};
 pub use join::{
-    HashJoinBuildSink, HashJoinProbeOp, HashJoinState, IndexNestedLoopJoinOp,
-    NestedLoopJoinBuildSink, NestedLoopJoinProbeOp, NestedLoopJoinState,
+    BandBounds, HashJoinBuildSink, HashJoinProbeOp, HashJoinState, IndexNestedLoopJoinOp,
+    NestedLoopJoinBuildSink, NestedLoopJoinProbeOp, NestedLoopJoinState, TemporalJoinBuildSink,
+    TemporalJoinMode, TemporalJoinProbeOp, TemporalJoinState,
 };
 pub use plan::{
     OpDesc, PipelinePlan, PipelineStageDesc, SinkDesc, SourceDesc, StreamingStageDesc,
     execute_pipeline_plan, open_pipeline_plan_stream,
 };
 pub use pool::ExecThreadPool;
+pub use recursive::{
+    DEFAULT_MAX_RECURSION_ROUNDS, RecursiveDriverDesc, current_max_recursion_rounds,
+    with_max_recursion_rounds,
+};
 pub use scan::{
     ConcatSource, EmptySource, IndexScanSource, PaxMorselSource, SpineScanSource, ValuesSource,
 };

@@ -9,6 +9,7 @@ use crate::types::{
     IndexDef, Lsn, PageId, RowId, TableId, TableSchema, TxnId, ViewId, decode_str, encode_str,
     read_u8, read_u32, read_u64,
 };
+use std::collections::BTreeMap;
 
 pub const FILE_MAGIC: &[u8; 8] = b"PAXDB002";
 /// Historical magics that must fail closed, never be reinterpreted: `format_version` numbers
@@ -328,6 +329,14 @@ impl ViewCatalogEntry {
     }
 }
 
+/// Durable promise for a view's direct base timestamp columns.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EventTimeFloor {
+    pub micros: i64,
+    pub cut: u64,
+    pub sources: Vec<(TableId, u32)>,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct CatalogData {
     pub tables: Vec<TableCatalogEntry>,
@@ -339,6 +348,7 @@ pub struct CatalogData {
     /// Durable internal CDC configuration object (capture scope, tuning limits, and per-object
     /// retention overrides).
     pub cdc_config: CdcConfig,
+    pub event_time: BTreeMap<ViewId, EventTimeFloor>,
     pub lsn: Lsn,
 }
 
@@ -363,6 +373,17 @@ impl CatalogData {
         }
         payload.extend_from_slice(&self.next_view_id.to_le_bytes());
         self.cdc_config.encode(&mut payload);
+        payload.extend_from_slice(&(self.event_time.len() as u32).to_le_bytes());
+        for (id, f) in &self.event_time {
+            payload.extend_from_slice(&id.0.to_le_bytes());
+            payload.extend_from_slice(&f.micros.to_le_bytes());
+            payload.extend_from_slice(&f.cut.to_le_bytes());
+            payload.extend_from_slice(&(f.sources.len() as u32).to_le_bytes());
+            for (table, col) in &f.sources {
+                payload.extend_from_slice(&table.0.to_le_bytes());
+                payload.extend_from_slice(&col.to_le_bytes());
+            }
+        }
         let max_payload = buf.len() - PAGE_HEADER_SIZE - 4;
         if payload.len() > max_payload {
             return Err(Error::PageFull {
@@ -474,6 +495,56 @@ impl CatalogData {
             reason,
         };
         let cdc_config = CdcConfig::decode(&mut slice).map_err(|e| corrupt(e.to_string()))?;
+        let mut event_time = BTreeMap::new();
+        let count = read_u32(&mut slice)? as usize;
+        if count > views.len() || count > slice.len() / 32 {
+            return Err(corrupt("invalid event-time floor count".into()));
+        }
+        for _ in 0..count {
+            let id = ViewId(read_u32(&mut slice)?);
+            let micros = read_u64(&mut slice)? as i64;
+            let cut = read_u64(&mut slice)?;
+            let n = read_u32(&mut slice)? as usize;
+            let view = views
+                .iter()
+                .find(|v| v.view_id == id)
+                .ok_or_else(|| corrupt("unknown event-time view".into()))?;
+            if cut < view.created_at_commit_ts
+                || n == 0
+                || n > slice.len() / 8
+                || event_time
+                    .last_key_value()
+                    .is_some_and(|(prev, _)| *prev >= id)
+            {
+                return Err(corrupt("invalid event-time floor".into()));
+            }
+            let mut sources = Vec::new();
+            for _ in 0..n {
+                let table = TableId(read_u32(&mut slice)?);
+                let col = read_u32(&mut slice)?;
+                if sources.last().is_some_and(|p| *p >= (table, col))
+                    || !view.source_table_ids.contains(&table)
+                    || !tables
+                        .iter()
+                        .find(|t| t.schema.table_id == table)
+                        .and_then(|t| t.schema.columns.get(col as usize))
+                        .is_some_and(|c| {
+                            !c.nullable && c.data_type == crate::types::DataType::Timestamp
+                        })
+                {
+                    return Err(corrupt("invalid event-time source".into()));
+                }
+                sources.push((table, col));
+            }
+            event_time.insert(
+                id,
+                EventTimeFloor {
+                    micros,
+                    cut,
+                    sources,
+                },
+            );
+        }
         if !slice.is_empty() {
             return Err(corrupt(format!(
                 "{} unexpected bytes after the catalog payload",
@@ -518,6 +589,7 @@ impl CatalogData {
             views,
             next_view_id,
             cdc_config,
+            event_time,
             lsn: hdr.lsn,
         })
     }
@@ -607,6 +679,7 @@ mod tests {
             views: Vec::new(),
             next_view_id: 7,
             cdc_config: CdcConfig::default(),
+            event_time: Default::default(),
             lsn: Lsn(3),
         };
         let mut buf = vec![0u8; 4096];

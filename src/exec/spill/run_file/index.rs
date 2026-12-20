@@ -21,65 +21,6 @@ pub(super) enum RunIndex {
     },
 }
 
-pub(super) fn compact_sorted_index(
-    index: Vec<BlockIndexEntry>,
-    reservation: Option<&mut MemoryReservation>,
-) -> RunIndex {
-    let n = index.len();
-    let old_bytes = index
-        .capacity()
-        .saturating_mul(size_of::<BlockIndexEntry>())
-        + index.iter().fold(0usize, |acc, e| {
-            acc.saturating_add(e.min_key.len())
-                .saturating_add(e.max_key.len())
-        });
-    let anchor_budget = reservation.as_deref().map_or(16 * 1024, |res| {
-        (res.limit_bytes() / 256).clamp(2 * 1024, 16 * 1024)
-    });
-    let total_anchor_bytes = index.iter().fold(0usize, |acc, e| {
-        acc.saturating_add(size_of::<(usize, Vec<u8>, Vec<u8>)>())
-            .saturating_add(e.min_key.len())
-            .saturating_add(e.max_key.len())
-    });
-    let stride = total_anchor_bytes.div_ceil(anchor_budget).max(1);
-    let mut locs = Vec::with_capacity(n);
-    let mut anchors = Vec::new();
-    let mut kept_anchor_bytes = 0usize;
-    let mut kept_total_bytes = 0usize;
-    for (idx, entry) in index.into_iter().enumerate() {
-        locs.push(BlockLocation {
-            file_offset: entry.file_offset,
-            block_len: entry.block_len,
-            row_count: entry.row_count,
-        });
-        if idx == 0 || idx + 1 == n || idx % stride == 0 {
-            let entry_key_bytes = entry.min_key.len().saturating_add(entry.max_key.len());
-            let entry_total =
-                entry_key_bytes.saturating_add(size_of::<(usize, Vec<u8>, Vec<u8>)>());
-            if kept_total_bytes.saturating_add(entry_total) <= anchor_budget {
-                kept_anchor_bytes = kept_anchor_bytes.saturating_add(entry_key_bytes);
-                kept_total_bytes = kept_total_bytes.saturating_add(entry_total);
-                anchors.push((idx, entry.min_key, entry.max_key));
-            }
-        }
-    }
-    let new_bytes = locs
-        .capacity()
-        .saturating_mul(size_of::<BlockLocation>())
-        .saturating_add(
-            anchors
-                .capacity()
-                .saturating_mul(size_of::<(usize, Vec<u8>, Vec<u8>)>()),
-        )
-        .saturating_add(kept_anchor_bytes);
-    if let Some(res) = reservation
-        && old_bytes > new_bytes
-    {
-        res.shrink(old_bytes - new_bytes);
-    }
-    RunIndex::CompactSampled { locs, anchors }
-}
-
 impl RunIndex {
     #[inline]
     pub(super) fn len(&self) -> usize {
@@ -186,6 +127,63 @@ impl RunIndex {
                     Some(0)
                 } else {
                     Some(anchors[a_pos - 1].0 + 1)
+                }
+            }
+        }
+    }
+
+    /// Anchor-narrowed candidate range `[lo, hi)` for the first block whose minimum is at least
+    /// `hi_key` (`first_ge`). The last block with `min_key < hi_key` is `first_ge.checked_sub(1)`.
+    pub(super) fn anchor_rev_seek_range(&self, hi_key: &[u8]) -> (usize, usize) {
+        let anchors = self.anchors();
+        let a_pos = anchors.partition_point(|(_, min_k, _)| min_k.as_slice() < hi_key);
+        let hi = anchors.get(a_pos).map_or(self.len(), |(blk, _, _)| *blk);
+        let lo = if a_pos == 0 {
+            0
+        } else {
+            anchors[a_pos - 1].0 + 1
+        };
+        (lo.min(hi), hi)
+    }
+
+    pub(super) fn seek_last_block_lt(&self, hi_key: &[u8]) -> Option<usize> {
+        match self {
+            RunIndex::FullFences(v) => {
+                let first_ge = v.partition_point(|e| e.min_key.as_slice() < hi_key);
+                first_ge.checked_sub(1)
+            }
+            RunIndex::Paged { .. } => {
+                // Conservative without file access: the latest candidate block.
+                let (_, hi) = self.anchor_rev_seek_range(hi_key);
+                hi.checked_sub(1)
+            }
+            RunIndex::CompactSampled { locs, anchors } => {
+                if locs.is_empty() {
+                    return None;
+                }
+                if anchors.is_empty() {
+                    return Some(locs.len() - 1);
+                }
+                let a_pos = anchors.partition_point(|(_, min_k, _)| min_k.as_slice() < hi_key);
+                let hi = anchors.get(a_pos).map_or(locs.len(), |(blk, _, _)| *blk);
+                hi.checked_sub(1)
+            }
+        }
+    }
+
+    /// True when block `block_idx` is provably wholly `< lo` from retained fence anchors.
+    pub(super) fn block_max_key_lt(&self, block_idx: usize, lo: &[u8]) -> bool {
+        match self {
+            RunIndex::FullFences(v) => v.get(block_idx).is_some_and(|e| e.max_key.as_slice() < lo),
+            RunIndex::CompactSampled { anchors, .. } | RunIndex::Paged { anchors, .. } => {
+                let pos = anchors.partition_point(|(b, _, _)| *b < block_idx);
+                let Some(&(a_blk, ref a_min, ref a_max)) = anchors.get(pos) else {
+                    return false;
+                };
+                if a_blk == block_idx {
+                    a_max.as_slice() < lo
+                } else {
+                    a_min.as_slice() < lo
                 }
             }
         }

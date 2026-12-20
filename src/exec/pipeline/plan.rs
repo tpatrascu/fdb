@@ -11,7 +11,11 @@ use crate::exec::batch::ExecBatch;
 use crate::exec::pipeline::agg::{DistinctSink, HashAggregateSink, VecAggSpec};
 use crate::exec::pipeline::join::{
     HashJoinBuildSink, HashJoinProbeOp, HashJoinState, IndexNestedLoopJoinOp,
-    NestedLoopJoinBuildSink, NestedLoopJoinProbeOp, NestedLoopJoinState,
+    NestedLoopJoinBuildSink, NestedLoopJoinProbeOp, NestedLoopJoinState, TemporalJoinBuildSink,
+    TemporalJoinMode, TemporalJoinProbeOp, TemporalJoinState,
+};
+use crate::exec::pipeline::recursive::{
+    RecursiveDriverDesc, SchemaAlignOp, execute_recursive_stage,
 };
 use crate::exec::pipeline::scan::{
     ConcatSource, EmptySource, IndexScanSource, PaxMorselSource, SpineScanSource, ValuesSource,
@@ -46,6 +50,7 @@ pub struct PipelinePlan {
     pub num_spools: usize,
     pub num_hash_joins: usize,
     pub num_nljs: usize,
+    pub num_temporal_joins: usize,
     /// Upstream pipeline stages in topological order. Required stages run before `final_stage`.
     pub stages: Vec<PipelineStageDesc>,
     /// Final streaming stage (`source -> ops*`).
@@ -186,6 +191,17 @@ pub enum OpDesc {
         combined_schema: SchemaRef,
         output_schema: SchemaRef,
     },
+    TemporalJoinProbe {
+        temporal_id: usize,
+        kind: JoinKind,
+        left_keys: Vec<VecExpr>,
+        left_ts: VecExpr,
+        deferred_eq: Vec<(VecExpr, VecExpr, bool)>,
+        residual_on: Option<VecExpr>,
+        mode: TemporalJoinMode,
+        output_schema: SchemaRef,
+        serial: bool,
+    },
 }
 
 impl OpDesc {
@@ -215,6 +231,15 @@ pub enum SinkDesc {
     NestedLoopJoinBuild {
         nlj_id: usize,
         right_schema: SchemaRef,
+    },
+    TemporalJoinBuild {
+        temporal_id: usize,
+        right_schema: SchemaRef,
+        right_keys: Vec<VecExpr>,
+        null_safe: Vec<bool>,
+        bloom_types: Option<Vec<DataType>>,
+        right_ts: VecExpr,
+        mode: TemporalJoinMode,
     },
     HashAggregate {
         spool_id: usize,
@@ -247,6 +272,7 @@ pub enum SinkDesc {
         order_by: Vec<SortKeySpec>,
         funcs: Vec<VecWindowFunc>,
     },
+    RecursiveCte(Box<RecursiveDriverDesc>),
 }
 
 // =========================================================================
@@ -259,6 +285,7 @@ struct StageConsumes {
     spools: Vec<usize>,
     hash_joins: Vec<usize>,
     nljs: Vec<usize>,
+    temporal_joins: Vec<usize>,
 }
 
 impl StageConsumes {
@@ -275,6 +302,9 @@ impl StageConsumes {
             match op {
                 OpDesc::HashJoinProbe { join_id, .. } => self.hash_joins.push(*join_id),
                 OpDesc::NestedLoopJoinProbe { nlj_id, .. } => self.nljs.push(*nlj_id),
+                OpDesc::TemporalJoinProbe { temporal_id, .. } => {
+                    self.temporal_joins.push(*temporal_id);
+                }
                 OpDesc::Filter { .. }
                 | OpDesc::Project { .. }
                 | OpDesc::Negate
@@ -304,6 +334,7 @@ struct ProducerWriters {
     spools: Vec<Option<usize>>,
     hash_joins: Vec<Option<usize>>,
     nljs: Vec<Option<usize>>,
+    temporal_joins: Vec<Option<usize>>,
 }
 
 impl PipelinePlan {
@@ -324,16 +355,65 @@ impl PipelinePlan {
     ///   sequential stage execution always fills a producer before it is read. `final_stage`
     ///   runs after all stages, so it may consume anything.
     pub fn validate(&self) -> Result<()> {
-        let writers = self.collect_writers()?;
+        self.validate_with_external_spools(0)
+    }
+
+    /// Validate a plan where spools `0..external_spools` are pre-populated read-only inputs
+    /// injected by an enclosing driver (e.g., frontier and captured spools of `RecursiveCte`).
+    pub fn validate_with_external_spools(&self, external_spools: usize) -> Result<()> {
+        if external_spools > self.num_spools {
+            return Err(Error::SqlPlan(format!(
+                "PipelinePlan external_spools ({external_spools}) exceeds num_spools ({})",
+                self.num_spools
+            )));
+        }
+        let writers = self.collect_writers(external_spools)?;
         for (i, st) in self.stages.iter().enumerate() {
             let label = format!("stage #{i} '{}'", st.name);
-            Self::check_consumes(&st.stage, &label, Some(i), &writers)?;
+            Self::check_consumes(&st.stage, &label, Some(i), external_spools, &writers)?;
+            if let SinkDesc::RecursiveCte(desc) = &st.sink {
+                for &cap_spool in &desc.captured_outer_spools {
+                    let Some(writer) = writers.spools.get(cap_spool) else {
+                        return Err(Error::SqlPlan(format!(
+                            "PipelinePlan {label} captures spool #{cap_spool} but the plan declares only {} of them",
+                            writers.spools.len()
+                        )));
+                    };
+                    if cap_spool >= external_spools {
+                        let Some(writer) = *writer else {
+                            return Err(Error::SqlPlan(format!(
+                                "PipelinePlan {label} captures spool #{cap_spool} written by no stage"
+                            )));
+                        };
+                        if writer >= i {
+                            return Err(Error::SqlPlan(format!(
+                                "PipelinePlan {label} captures spool #{cap_spool} written by stage #{writer}, which does not run before it"
+                            )));
+                        }
+                    }
+                }
+                desc.step_plan
+                    .validate_with_external_spools(1 + desc.captured_outer_spools.len())?;
+            }
         }
-        Self::check_consumes(&self.final_stage, "final stage", None, &writers)?;
+        Self::check_consumes(
+            &self.final_stage,
+            "final stage",
+            None,
+            external_spools,
+            &writers,
+        )?;
+        for (id, slot) in writers.spools.iter().enumerate().skip(external_spools) {
+            if slot.is_none() {
+                return Err(Error::SqlPlan(format!(
+                    "PipelinePlan declares spool #{id} but it is written by no stage"
+                )));
+            }
+        }
         for (what, past, slots) in [
-            ("spool", "written", &writers.spools),
             ("hash join", "built", &writers.hash_joins),
             ("nested-loop join", "built", &writers.nljs),
+            ("temporal join", "built", &writers.temporal_joins),
         ] {
             if let Some(id) = slots.iter().position(Option::is_none) {
                 return Err(Error::SqlPlan(format!(
@@ -344,25 +424,40 @@ impl PipelinePlan {
         Ok(())
     }
 
-    /// Map each producer to the single stage sink writing it, rejecting out-of-range and
-    /// duplicated ids.
-    fn collect_writers(&self) -> Result<ProducerWriters> {
+    /// Map each producer to the single stage sink writing it, rejecting out-of-range,
+    /// external-spool writes, and duplicated ids.
+    fn collect_writers(&self, external_spools: usize) -> Result<ProducerWriters> {
         let mut writers = ProducerWriters {
             spools: vec![None; self.num_spools],
             hash_joins: vec![None; self.num_hash_joins],
             nljs: vec![None; self.num_nljs],
+            temporal_joins: vec![None; self.num_temporal_joins],
         };
         for (i, st) in self.stages.iter().enumerate() {
-            let (what, verb, past, id, slots) = match &st.sink {
+            let (is_spool, what, verb, past, id, slots) = match &st.sink {
                 SinkDesc::CteSpool { spool_id }
                 | SinkDesc::HashAggregate { spool_id, .. }
                 | SinkDesc::Distinct { spool_id, .. }
                 | SinkDesc::Sort { spool_id, .. }
                 | SinkDesc::TopK { spool_id, .. }
-                | SinkDesc::Window { spool_id, .. } => {
-                    ("spool", "writes", "written", *spool_id, &mut writers.spools)
-                }
+                | SinkDesc::Window { spool_id, .. } => (
+                    true,
+                    "spool",
+                    "writes",
+                    "written",
+                    *spool_id,
+                    &mut writers.spools,
+                ),
+                SinkDesc::RecursiveCte(desc) => (
+                    true,
+                    "spool",
+                    "writes",
+                    "written",
+                    desc.output_spool_id,
+                    &mut writers.spools,
+                ),
                 SinkDesc::HashJoinBuild { join_id, .. } => (
+                    false,
                     "hash join",
                     "builds",
                     "built",
@@ -370,13 +465,28 @@ impl PipelinePlan {
                     &mut writers.hash_joins,
                 ),
                 SinkDesc::NestedLoopJoinBuild { nlj_id, .. } => (
+                    false,
                     "nested-loop join",
                     "builds",
                     "built",
                     *nlj_id,
                     &mut writers.nljs,
                 ),
+                SinkDesc::TemporalJoinBuild { temporal_id, .. } => (
+                    false,
+                    "temporal join",
+                    "builds",
+                    "built",
+                    *temporal_id,
+                    &mut writers.temporal_joins,
+                ),
             };
+            if is_spool && id < external_spools {
+                return Err(Error::SqlPlan(format!(
+                    "PipelinePlan stage #{i} '{}' writes read-only external spool #{id}",
+                    st.name
+                )));
+            }
             let declared = slots.len();
             let Some(slot) = slots.get_mut(id) else {
                 return Err(Error::SqlPlan(format!(
@@ -405,17 +515,35 @@ impl PipelinePlan {
         stage: &StreamingStageDesc,
         label: &str,
         stage_index: Option<usize>,
+        external_spools: usize,
         writers: &ProducerWriters,
     ) -> Result<()> {
         let consumes = StageConsumes::of(stage);
+        for &id in &consumes.spools {
+            let Some(writer) = writers.spools.get(id) else {
+                return Err(Error::SqlPlan(format!(
+                    "PipelinePlan {label} reads spool #{id} but the plan declares only {} of them",
+                    writers.spools.len()
+                )));
+            };
+            if id < external_spools {
+                continue;
+            }
+            let Some(writer) = *writer else {
+                return Err(Error::SqlPlan(format!(
+                    "PipelinePlan {label} reads spool #{id} written by no stage"
+                )));
+            };
+            if let Some(i) = stage_index
+                && writer >= i
+            {
+                return Err(Error::SqlPlan(format!(
+                    "PipelinePlan {label} reads spool #{id} written by stage #{writer}, \
+                     which does not run before it"
+                )));
+            }
+        }
         for (what, verb, past, ids, slots) in [
-            (
-                "spool",
-                "reads",
-                "written",
-                &consumes.spools,
-                &writers.spools,
-            ),
             (
                 "hash join",
                 "probes",
@@ -429,6 +557,13 @@ impl PipelinePlan {
                 "built",
                 &consumes.nljs,
                 &writers.nljs,
+            ),
+            (
+                "temporal join",
+                "probes",
+                "built",
+                &consumes.temporal_joins,
+                &writers.temporal_joins,
             ),
         ] {
             for &id in ids {
@@ -553,6 +688,7 @@ struct RequiredProducers {
     hash_join_fallbacks: Vec<bool>,
     probes: Vec<ProbeBudget>,
     nljs: Vec<bool>,
+    temporal_joins: Vec<bool>,
 }
 
 impl RequiredProducers {
@@ -563,6 +699,7 @@ impl RequiredProducers {
             hash_join_fallbacks: vec![false; plan.num_hash_joins],
             probes: vec![ProbeBudget::default(); plan.num_hash_joins],
             nljs: vec![false; plan.num_nljs],
+            temporal_joins: vec![false; plan.num_temporal_joins],
         }
     }
 
@@ -574,8 +711,10 @@ impl RequiredProducers {
             | SinkDesc::Sort { spool_id, .. }
             | SinkDesc::TopK { spool_id, .. }
             | SinkDesc::Window { spool_id, .. } => self.spools[*spool_id],
+            SinkDesc::RecursiveCte(desc) => self.spools[desc.output_spool_id],
             SinkDesc::HashJoinBuild { join_id, .. } => self.hash_joins[*join_id] > 0,
             SinkDesc::NestedLoopJoinBuild { nlj_id, .. } => self.nljs[*nlj_id],
+            SinkDesc::TemporalJoinBuild { temporal_id, .. } => self.temporal_joins[*temporal_id],
         }
     }
 }
@@ -627,6 +766,7 @@ fn queue_overflow_bytes(ops: &[OpDesc], ctx: &ExecContext<'_>) -> usize {
             OpDesc::HashJoinProbe { output_schema, .. }
             | OpDesc::NestedLoopJoinProbe { output_schema, .. }
             | OpDesc::IndexNestedLoopJoin { output_schema, .. }
+            | OpDesc::TemporalJoinProbe { output_schema, .. }
             | OpDesc::Project { output_schema, .. } => {
                 Some(spool_schema_workspace_bytes(output_schema, limit))
             }
@@ -636,10 +776,11 @@ fn queue_overflow_bytes(ops: &[OpDesc], ctx: &ExecContext<'_>) -> usize {
         .unwrap_or(0)
 }
 
-struct RuntimeState {
+pub(crate) struct RuntimeState {
     spools: Vec<Arc<SpoolBuffer>>,
     hash_joins: Vec<Option<Arc<HashJoinState>>>,
     nljs: Vec<Option<Arc<NestedLoopJoinState>>>,
+    temporal_joins: Vec<Option<Arc<TemporalJoinState>>>,
 }
 
 impl RuntimeState {
@@ -653,8 +794,39 @@ impl RuntimeState {
         let spools = (0..plan.num_spools)
             .map(|_| Arc::new(SpoolBuffer::new()))
             .collect();
+        Self::with_spools(plan, spools)
+    }
+
+    /// Construct a fresh isolated `RuntimeState` for a nested recursive step round, injecting
+    /// `frontier` as spool `0` and aliasing `captured` read-only into spools `1..=captured.len()`.
+    pub(crate) fn new_nested(
+        plan: &PipelinePlan,
+        frontier: Arc<SpoolBuffer>,
+        captured: &[Arc<SpoolBuffer>],
+    ) -> Self {
+        let external = 1 + captured.len();
+        debug_assert!(external <= plan.num_spools);
+        let mut spools = Vec::with_capacity(plan.num_spools);
+        spools.push(frontier);
+        for s in captured {
+            spools.push(Arc::clone(s));
+        }
+        for _ in external..plan.num_spools {
+            spools.push(Arc::new(SpoolBuffer::new()));
+        }
+        Self::with_spools(plan, spools)
+    }
+
+    #[inline]
+    pub(crate) fn spool(&self, spool_id: usize) -> &Arc<SpoolBuffer> {
+        &self.spools[spool_id]
+    }
+
+    fn with_spools(plan: &PipelinePlan, spools: Vec<Arc<SpoolBuffer>>) -> Self {
         let mut hash_joins: Vec<Option<Arc<HashJoinState>>> = vec![None; plan.num_hash_joins];
         let mut nljs: Vec<Option<Arc<NestedLoopJoinState>>> = vec![None; plan.num_nljs];
+        let mut temporal_joins: Vec<Option<Arc<TemporalJoinState>>> =
+            vec![None; plan.num_temporal_joins];
 
         for st in &plan.stages {
             match &st.sink {
@@ -685,6 +857,24 @@ impl RuntimeState {
                     nljs[*nlj_id] =
                         Some(Arc::new(NestedLoopJoinState::new(Arc::clone(right_schema))));
                 }
+                SinkDesc::TemporalJoinBuild {
+                    temporal_id,
+                    right_schema,
+                    right_keys,
+                    null_safe,
+                    bloom_types,
+                    right_ts,
+                    mode,
+                } => {
+                    temporal_joins[*temporal_id] = Some(Arc::new(TemporalJoinState::new(
+                        Arc::clone(right_schema),
+                        right_keys.clone(),
+                        null_safe.clone(),
+                        bloom_types.clone(),
+                        right_ts.clone(),
+                        mode.clone(),
+                    )));
+                }
                 _ => {}
             }
         }
@@ -692,6 +882,7 @@ impl RuntimeState {
             spools,
             hash_joins,
             nljs,
+            temporal_joins,
         }
     }
 
@@ -798,6 +989,9 @@ impl RuntimeState {
                         !build.has_fixed_compatible_keys(left_keys);
                 }
                 OpDesc::NestedLoopJoinProbe { nlj_id, .. } => required.nljs[*nlj_id] = true,
+                OpDesc::TemporalJoinProbe { temporal_id, .. } => {
+                    required.temporal_joins[*temporal_id] = true;
+                }
                 _ => {}
             }
         }
@@ -842,7 +1036,7 @@ impl RuntimeState {
         })
     }
 
-    fn build_stage(
+    pub(crate) fn build_stage(
         &self,
         desc: &StreamingStageDesc,
         ctx: &ExecContext<'_>,
@@ -1134,6 +1328,24 @@ impl RuntimeState {
                     Arc::clone(combined_schema),
                     Arc::clone(output_schema),
                 )),
+                OpDesc::TemporalJoinProbe {
+                    temporal_id,
+                    left_keys,
+                    left_ts,
+                    deferred_eq,
+                    residual_on,
+                    output_schema,
+                    serial,
+                    ..
+                } => BoxedOp::new(TemporalJoinProbeOp::new(
+                    Arc::clone(self.temporal_joins[*temporal_id].as_ref().unwrap()),
+                    left_keys.clone(),
+                    left_ts.clone(),
+                    deferred_eq.clone(),
+                    residual_on.clone(),
+                    Arc::clone(output_schema),
+                    *serial,
+                )),
             };
             ops.push(op);
         }
@@ -1179,6 +1391,11 @@ impl RuntimeState {
             SinkDesc::NestedLoopJoinBuild { nlj_id, .. } => BoxedSink::new(
                 NestedLoopJoinBuildSink::new(Arc::clone(self.nljs[*nlj_id].as_ref().unwrap())),
             ),
+            SinkDesc::TemporalJoinBuild { temporal_id, .. } => {
+                BoxedSink::new(TemporalJoinBuildSink::new(Arc::clone(
+                    self.temporal_joins[*temporal_id].as_ref().unwrap(),
+                )))
+            }
             SinkDesc::HashAggregate {
                 spool_id,
                 group_by,
@@ -1237,8 +1454,30 @@ impl RuntimeState {
                 funcs.clone(),
                 Arc::clone(&self.spools[*spool_id]),
             )),
+            SinkDesc::RecursiveCte(_) => {
+                return Err(Error::SqlPlan(
+                    "internal error: RecursiveCte stage must run through execute_recursive_stage"
+                        .into(),
+                ));
+            }
         };
         Ok((sink, None))
+    }
+
+    /// Execute a nested recursive step plan into `sink`, appending zero-copy alignment to `schema`.
+    pub(crate) fn execute_nested_with_sink(
+        &self,
+        plan: &PipelinePlan,
+        schema: &SchemaRef,
+        serial: bool,
+        ctx: &ExecContext<'_>,
+        sink: BoxedSink,
+    ) -> Result<()> {
+        let (source, mut ops) = self.prepare_final_stage(plan, false, ctx)?;
+        ops.push(BoxedOp::new(SchemaAlignOp::new(Arc::clone(schema))));
+        let final_pipe =
+            Pipeline::new("recursive_step", source, ops, sink).with_serial(serial || plan.serial);
+        execute_pipeline(&final_pipe, ctx)
     }
 
     fn prepare_final_stage(
@@ -1273,6 +1512,11 @@ impl RuntimeState {
             {
                 continue;
             }
+            if let SinkDesc::RecursiveCte(desc) = &st.sink {
+                for &cap_spool in &desc.captured_outer_spools {
+                    required.spools[cap_spool] = true;
+                }
+            }
             self.mark_required(&st.stage, false, ctx, &mut required)?;
         }
 
@@ -1302,6 +1546,9 @@ impl RuntimeState {
         required: &RequiredProducers,
         ctx: &ExecContext<'_>,
     ) -> Result<()> {
+        if let SinkDesc::RecursiveCte(desc) = &st.sink {
+            return execute_recursive_stage(self, &st.name, &st.stage, desc, serial, ctx);
+        }
         let (sink, zero_limit) = self.build_sink(&st.sink, required, ctx)?;
         let (source, ops) = match zero_limit {
             Some(limit) => empty_input(limit),
@@ -1642,6 +1889,43 @@ impl OpDesc {
                     ps.join(", ")
                 );
             }
+            OpDesc::TemporalJoinProbe {
+                temporal_id,
+                kind,
+                left_keys,
+                left_ts,
+                residual_on,
+                mode,
+                ..
+            } => {
+                let ks: Vec<String> = left_keys.iter().map(ToString::to_string).collect();
+                let _ = write!(
+                    out,
+                    "TemporalJoinProbe [#{temporal_id}, {kind:?}, dir=left_probe_right_build, key_prefix=[{}], ts={left_ts}",
+                    ks.join(", ")
+                );
+                match mode {
+                    TemporalJoinMode::Band(b) => {
+                        let lo_op = if b.lower_inclusive { "<=" } else { "<" };
+                        let hi_op = if b.upper_inclusive { "<=" } else { "<" };
+                        let _ = write!(
+                            out,
+                            ", band=[{}us {lo_op} dt {hi_op} {}us], recheck={}",
+                            b.lower_offset,
+                            b.upper_offset,
+                            residual_on.is_some()
+                        );
+                    }
+                    TemporalJoinMode::Asof { tie_col_indices } => {
+                        let _ = write!(
+                            out,
+                            ", asof=predecessor, tie=greatest_right_row({} cols)",
+                            tie_col_indices.len()
+                        );
+                    }
+                }
+                out.push(']');
+            }
         }
     }
 }
@@ -1667,6 +1951,24 @@ impl SinkDesc {
             }
             SinkDesc::NestedLoopJoinBuild { nlj_id, .. } => {
                 let _ = write!(out, "{pad}=> NestedLoopJoinBuildSink [#{nlj_id}]");
+            }
+            SinkDesc::TemporalJoinBuild {
+                temporal_id,
+                right_keys,
+                right_ts,
+                mode,
+                ..
+            } => {
+                let ks: Vec<String> = right_keys.iter().map(ToString::to_string).collect();
+                let mode_tag = match mode {
+                    TemporalJoinMode::Band(_) => "Band",
+                    TemporalJoinMode::Asof { .. } => "Asof",
+                };
+                let _ = write!(
+                    out,
+                    "{pad}=> TemporalJoinBuildSink [#{temporal_id}, mode={mode_tag}, key_prefix=[{}], ts={right_ts}]",
+                    ks.join(", ")
+                );
             }
             SinkDesc::HashAggregate {
                 spool_id,
@@ -1719,11 +2021,29 @@ impl SinkDesc {
             } => {
                 let _ = write!(
                     out,
-                    "{pad}=> Window [spool=#{spool_id}, partition={}, order={}, funcs={}]",
+                    "{pad}=> Window [spool=#{spool_id}, partition={}, order={}, funcs={}, frames={:?}]",
                     partition_by.len(),
                     order_by.len(),
-                    funcs.len()
+                    funcs.len(),
+                    funcs.iter().map(|wf| wf.frame).collect::<Vec<_>>()
                 );
+            }
+            SinkDesc::RecursiveCte(desc) => {
+                let mode = if desc.distinct { "UNION" } else { "UNION ALL" };
+                let caps: Vec<String> = desc
+                    .captured_outer_spools
+                    .iter()
+                    .map(|s| format!("#{s}"))
+                    .collect();
+                let _ = writeln!(
+                    out,
+                    "{pad}=> RecursiveCte [cte={}, mode={mode}, spool=#{}, captured=[{}]]",
+                    desc.cte_name,
+                    desc.output_spool_id,
+                    caps.join(", ")
+                );
+                let _ = writeln!(out, "{pad}  StepPlan:");
+                desc.step_plan.fmt_explain(out, indent + 2);
             }
         }
     }
@@ -1773,6 +2093,7 @@ mod tests {
             num_spools: 0,
             num_hash_joins: 0,
             num_nljs: 0,
+            num_temporal_joins: 0,
             stages: vec![],
             serial: true,
             output_schema: output_schema.clone(),
@@ -1859,6 +2180,7 @@ mod tests {
             num_spools: STAGE_INPUTS.len(),
             num_hash_joins: 0,
             num_nljs: 0,
+            num_temporal_joins: 0,
             stages,
             final_stage: StreamingStageDesc::from_source(SourceDesc::Concat { branches }),
             output_schema: schema,
@@ -1975,6 +2297,7 @@ mod tests {
             num_spools: 0,
             num_hash_joins: 1,
             num_nljs: 0,
+            num_temporal_joins: 0,
             stages: vec![PipelineStageDesc {
                 name: "build".into(),
                 stage: StreamingStageDesc::from_source(values(0..2000)),
@@ -2215,6 +2538,7 @@ mod tests {
             num_spools,
             num_hash_joins,
             num_nljs,
+            num_temporal_joins: 0,
             stages,
             final_stage,
             output_schema: x_schema(),

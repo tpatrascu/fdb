@@ -5565,3 +5565,119 @@ fn scoped_slot_reports_a_repairable_projection_gap_and_resumes_after_reopen() {
     drop((reader, db));
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn event_time_sync_failure_arms_writers_but_defers_reclamation() {
+    let dir = stage3_test_dir("floor_sync_failure");
+    let db = Database::open(&dir, DbConfig::default()).unwrap();
+    let tid = db
+        .create_table(
+            "events",
+            vec![ColumnDef::new("ts", DataType::Timestamp, false)],
+        )
+        .unwrap();
+    let mut tx = db.begin_txn();
+    tx.insert(tid, vec![Value::Timestamp(1)]).unwrap();
+    tx.commit().unwrap();
+    db.create_materialized_view("v", "SELECT ts, COUNT(*) OVER (ORDER BY ts RANGE INTERVAL '1 microsecond' PRECEDING) AS n FROM events", ViewRefreshMode::Sync).unwrap();
+    let fail_sync = |db: &Database| {
+        *db.wal.test_sync_hook.lock().unwrap() = Some(Box::new(|| {
+            Err(std::io::Error::other("injected WAL sync failure"))
+        }));
+    };
+    let check_late = |db: &Database| {
+        let mut tx = db.begin_txn();
+        tx.insert(tid, vec![Value::Timestamp(9)]).unwrap();
+        assert!(matches!(tx.commit(), Err(Error::LateEvent { .. })));
+    };
+    fail_sync(&db);
+    assert!(db.advance_view_event_time("v", 10).is_err());
+    let stats = db.view_event_time("v").unwrap().unwrap();
+    assert_eq!(stats.floor_micros, 10);
+    assert_eq!(stats.reclaimed_floor_micros, None);
+    assert_eq!(stats.trace_rows, [1]);
+    check_late(&db);
+    db.advance_view_event_time("v", 10).unwrap();
+    let stats = db.view_event_time("v").unwrap().unwrap();
+    assert_eq!(stats.reclaimed_floor_micros, Some(10));
+    assert_eq!(stats.trace_rows, [0]);
+    let mut tx = db.begin_txn();
+    let transient = tx.insert(tid, vec![Value::Timestamp(2)]).unwrap();
+    tx.delete(tid, transient).unwrap();
+    tx.insert(tid, vec![Value::Timestamp(10)]).unwrap();
+    tx.commit().unwrap();
+    db.checkpoint_view("v").unwrap();
+    drop(db);
+    let db = Database::open(&dir, DbConfig::default()).unwrap();
+    check_late(&db);
+    assert_eq!(
+        snapshot_weight_total(&db.get_view("v").unwrap().snapshot_output()),
+        2
+    );
+    fail_sync(&db);
+    assert!(db.drop_view("v").is_err());
+    check_late(&db);
+    drop(db);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn lagging_async_view_reclaims_only_after_the_superseding_floor_cut() {
+    let dir = stage3_test_dir("async_event_time_cut");
+    let db = Database::open(&dir, DbConfig::default()).unwrap();
+    let tid = db
+        .create_table(
+            "events",
+            vec![ColumnDef::new("ts", DataType::Timestamp, false)],
+        )
+        .unwrap();
+    let insert = |t| {
+        let mut tx = db.begin_txn();
+        tx.insert(tid, vec![Value::Timestamp(t)]).unwrap();
+        tx.commit()
+    };
+    insert(1).unwrap();
+    let timeout = Duration::from_secs(30);
+    let (release, blocked) = std::sync::mpsc::channel::<()>();
+    *db.test_async_worker_start_hook.lock().unwrap() = Some(Box::new(move || {
+        blocked.recv_timeout(timeout).unwrap();
+    }));
+    let view = db.create_materialized_view(
+        "v", "SELECT ts, COUNT(*) OVER (ORDER BY ts RANGE INTERVAL '1 microsecond' PRECEDING) AS n FROM events",
+        ViewRefreshMode::Async).unwrap();
+    // Event 2 still needs event 1. Its frame would be wrong if the seed
+    // were pruned while the worker was paused.
+    insert(2).unwrap();
+    db.advance_view_event_time("v", 10).unwrap();
+    let cut = insert(10).unwrap();
+    db.advance_view_event_time("v", 20).unwrap();
+    let pending = db.view_event_time("v").unwrap().unwrap();
+    assert_eq!(pending.effective_commit_ts, cut);
+    assert_eq!(pending.trace_rows, [1]);
+    assert_eq!(pending.reclaimed_floor_micros, None);
+    assert!(matches!(insert(19), Err(Error::LateEvent { .. })));
+    release.send(()).unwrap();
+    assert!(view.wait_for_commit_ts(cut, Some(timeout)).unwrap());
+    // The async worker publishes progress just before starting maintenance.
+    let deadline = Instant::now() + timeout;
+    loop {
+        let status = db.view_event_time("v").unwrap().unwrap();
+        if status.reclaimed_floor_micros == Some(20) {
+            assert_eq!(status.trace_rows, [0]);
+            break;
+        }
+        assert!(Instant::now() < deadline, "{status:?}");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(
+        view.materialize_rows().unwrap(),
+        vec![
+            vec![Value::Timestamp(1), Value::Int64(1)],
+            vec![Value::Timestamp(2), Value::Int64(2)],
+            vec![Value::Timestamp(10), Value::Int64(1)],
+        ]
+    );
+    drop(view);
+    drop(db);
+    std::fs::remove_dir_all(dir).unwrap();
+}

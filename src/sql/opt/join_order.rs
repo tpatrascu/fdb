@@ -25,10 +25,13 @@ pub fn reorder_joins(graph: &mut PlanGraph, provider: &dyn TableStatsProvider) -
         if visited_in_hypergraph.contains(&id) {
             continue;
         }
-        let RelNode::Join { kind, .. } = graph.node(id) else {
+        let RelNode::Join {
+            kind, range_pred, ..
+        } = graph.node(id)
+        else {
             continue;
         };
-        if !matches!(kind, JoinKind::Inner | JoinKind::Cross) {
+        if !matches!(kind, JoinKind::Inner | JoinKind::Cross) || range_pred.is_some() {
             continue;
         }
 
@@ -191,6 +194,7 @@ fn collect_inner_hypergraph(
             kind: JoinKind::Inner | JoinKind::Cross,
             eq_keys,
             residual,
+            range_pred: None,
             ..
         } = graph.node(node_id)
         {
@@ -626,6 +630,7 @@ fn materialize_join_tree(
                     mark_col: None,
                     eq_keys,
                     residual,
+                    range_pred: None,
                 });
                 built.push((id, both_cols));
             }
@@ -694,6 +699,7 @@ mod tests {
                 null_safe: false,
             }],
             residual: vec![],
+            range_pred: None,
         });
         let j2 = g.add_node(RelNode::Join {
             left: j1,
@@ -706,6 +712,7 @@ mod tests {
                 null_safe: false,
             }],
             residual: vec![],
+            range_pred: None,
         });
         g.root = j2;
         g.output_cols = vec![bk, mk, sk];
@@ -758,6 +765,7 @@ mod tests {
                     null_safe: false,
                 }],
                 residual: vec![],
+                range_pred: None,
             });
         }
         g.root = cur;
@@ -801,6 +809,7 @@ mod tests {
                         null_safe: false,
                     }],
                     residual: vec![],
+                    range_pred: None,
                 });
             }
             g.root = cur;
@@ -881,6 +890,7 @@ mod tests {
                         null_safe: false,
                     }],
                     residual: vec![],
+                    range_pred: None,
                 });
             }
             g.root = cur;
@@ -937,6 +947,7 @@ mod tests {
                     null_safe: false,
                 }],
                 residual: vec![],
+                range_pred: None,
             });
             let top = g.add_node(RelNode::Join {
                 left: lj,
@@ -949,6 +960,7 @@ mod tests {
                     null_safe: false,
                 }],
                 residual: vec![],
+                range_pred: None,
             });
             g.root = top;
             g.output_cols = vec![bk, mk, sk];
@@ -1001,6 +1013,7 @@ mod tests {
                     null_safe: false,
                 }],
                 residual: vec![],
+                range_pred: None,
             });
 
             // Consumer 1 (fresh SSA ColIds)
@@ -1027,6 +1040,7 @@ mod tests {
                     null_safe: false,
                 }],
                 residual: vec![],
+                range_pred: None,
             });
             let j_outer2 = g.add_node(RelNode::Join {
                 left: j_outer1,
@@ -1039,6 +1053,7 @@ mod tests {
                     null_safe: false,
                 }],
                 residual: vec![],
+                range_pred: None,
             });
             g.root = j_outer2;
             g.output_cols = vec![c1_a, c2_b, sk];
@@ -1100,6 +1115,7 @@ mod tests {
                 null_safe: false,
             }],
             residual: vec![],
+            range_pred: None,
         });
         let j2 = g.add_node(RelNode::Join {
             left: j1,
@@ -1112,6 +1128,7 @@ mod tests {
                 null_safe: false,
             }],
             residual: vec![],
+            range_pred: None,
         });
         g.root = j2;
         g.output_cols = vec![fk, pk_k, nu_k];

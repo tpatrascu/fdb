@@ -176,6 +176,7 @@ pub(super) enum RunCursorSource {
         reader: Arc<RunFileReader>,
         next_block_idx: usize,
         loaded_block_idx: Option<usize>,
+        skip: Option<BlockSkip>,
     },
 }
 
@@ -184,6 +185,8 @@ impl RunCursor {
         src: MergeRunSource,
         initial_seek: Option<&[u8]>,
         upper_bound: Option<&[u8]>,
+        bloom_prefix: Option<&[u8]>,
+        skip: Option<BlockSkip>,
         reservation: &MemoryReservation,
     ) -> Result<Self> {
         match src {
@@ -205,7 +208,12 @@ impl RunCursor {
                         batch.num_rows()
                     )));
                 }
-                let row_idx = initial_seek.map_or(0, |target| binary_search_keys(&keys, target));
+                let row_idx =
+                    if upper_bound.is_some_and(|hi| initial_seek.is_some_and(|lo| lo >= hi)) {
+                        keys.len()
+                    } else {
+                        initial_seek.map_or(0, |target| binary_search_keys(&keys, target))
+                    };
                 Ok(Self {
                     source: RunCursorSource::InMemory,
                     current_batch: Some(batch),
@@ -233,7 +241,12 @@ impl RunCursor {
                         batch.num_rows()
                     )));
                 }
-                let row_idx = initial_seek.map_or(0, |target| binary_search_keys(&keys, target));
+                let row_idx =
+                    if upper_bound.is_some_and(|hi| initial_seek.is_some_and(|lo| lo >= hi)) {
+                        keys.len()
+                    } else {
+                        initial_seek.map_or(0, |target| binary_search_keys(&keys, target))
+                    };
                 Ok(Self {
                     source: RunCursorSource::InMemory,
                     current_batch: Some(batch),
@@ -249,6 +262,7 @@ impl RunCursor {
                         reader,
                         next_block_idx: 0,
                         loaded_block_idx: None,
+                        skip,
                     },
                     current_batch: None,
                     current_keys: None,
@@ -257,7 +271,7 @@ impl RunCursor {
                     row_readers: None,
                 };
                 if let Some(target) = initial_seek {
-                    cur.seek(target, upper_bound, None, reservation, 0)?;
+                    cur.seek(target, upper_bound, bloom_prefix, reservation, 0)?;
                 } else {
                     cur.load_next_block(upper_bound, reservation)?;
                 }
@@ -386,11 +400,21 @@ impl RunCursor {
             reader,
             next_block_idx,
             loaded_block_idx,
+            skip,
         } = &mut self.source
         else {
             return Ok(false);
         };
 
+        if let Some(expired) = skip {
+            while *next_block_idx < reader.block_count()
+                && reader.skip_block(*next_block_idx, reservation, expired.as_ref())?
+            {
+                #[cfg(test)]
+                crate::exec::profile::count("expired_blocks", 1);
+                *next_block_idx += 1;
+            }
+        }
         let idx = *next_block_idx;
         if idx >= reader.block_count() {
             return Ok(false);
@@ -475,10 +499,9 @@ impl RunCursor {
                 reader,
                 next_block_idx,
                 loaded_block_idx,
+                ..
             } => {
-                if let Some(pfx) = bloom_prefix
-                    && !reader.may_contain_prefix(pfx)
-                {
+                if !reader.may_overlap_range(target_key, upper_bound, bloom_prefix) {
                     self.exhaust_disk(park_bytes);
                     return Ok(());
                 }
@@ -527,7 +550,7 @@ impl RunCursor {
     }
 }
 
-fn binary_search_keys(keys: &EncodedKeys, target: &[u8]) -> usize {
+pub(super) fn binary_search_keys(keys: &EncodedKeys, target: &[u8]) -> usize {
     let mut lo = 0usize;
     let mut hi = keys.len();
     while lo < hi {

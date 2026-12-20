@@ -194,6 +194,9 @@ impl ViewCheckpointer {
         _pass: &MutexGuard<'_, ()>,
         wanted: &[Arc<MaterializedView>],
     ) -> Result<()> {
+        for v in wanted {
+            let _ = v.try_reclaim();
+        }
         let (sync, independent): (Vec<_>, Vec<_>) = wanted
             .iter()
             .partition(|v| v.refresh_mode() == ViewRefreshMode::Sync);
@@ -436,6 +439,9 @@ impl ViewCheckpointer {
 
     fn run_due(&self, lagging: &mut HashMap<ViewId, u64>) -> Result<()> {
         let views = self.views.views_in_order();
+        for v in &views {
+            let _ = v.try_reclaim();
+        }
         let new_bytes = self
             .cdc
             .bytes_appended()

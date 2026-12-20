@@ -730,6 +730,13 @@ impl RunFileReader {
         matches!(self.index, RunIndex::Paged { .. })
     }
 
+    /// Whether this reader has exact per-block fences (`FullFences` or `Paged`) for O(log B)
+    /// bounded range and predecessor seeks.
+    #[inline]
+    pub fn has_exact_fences(&self) -> bool {
+        matches!(self.index, RunIndex::FullFences(_) | RunIndex::Paged { .. })
+    }
+
     /// Number of fence anchors kept resident for a compact or paged index.
     #[inline]
     pub fn resident_anchor_count(&self) -> usize {
@@ -739,6 +746,34 @@ impl RunFileReader {
     /// Read block `block_idx`'s exact index entry. Resident indexes answer from memory; paged
     /// ones read the sealed index; compact indexes without retained fences return `None`.
     pub fn block_index_entry(&self, block_idx: usize) -> Result<Option<BlockIndexEntry>> {
+        self.read_index_entry(block_idx, None)
+    }
+
+    /// Check exact resident fences in place. Paged keys are admitted before reading.
+    pub(crate) fn skip_block(
+        &self,
+        idx: usize,
+        charge: &MemoryReservation,
+        expired: impl Fn(&[u8], &[u8]) -> Result<bool>,
+    ) -> Result<bool> {
+        if let RunIndex::FullFences(v) = &self.index {
+            return match v.get(idx) {
+                Some(e) => expired(&e.min_key, &e.max_key),
+                None => Ok(false),
+            };
+        }
+        let mut scratch = charge.sibling("merge_fences");
+        match self.read_index_entry(idx, Some(&mut scratch))? {
+            Some(e) => expired(&e.min_key, &e.max_key),
+            None => Ok(false),
+        }
+    }
+
+    fn read_index_entry(
+        &self,
+        block_idx: usize,
+        scratch: Option<&mut MemoryReservation>,
+    ) -> Result<Option<BlockIndexEntry>> {
         match &self.index {
             RunIndex::FullFences(v) => Ok(v.get(block_idx).cloned()),
             RunIndex::CompactSampled { .. } => Ok(None),
@@ -749,10 +784,24 @@ impl RunFileReader {
                 let file = self
                     .fd_pool
                     .get_or_open(self.run_uid, &self.path, self.identity)?;
-                let (min_at, min_len) =
-                    run_index::fence_span(&file, &self.path, paged.entry_offset, Fence::Min)?;
-                let (max_at, max_len) =
-                    run_index::fence_span(&file, &self.path, paged.entry_offset, Fence::Max)?;
+                let max_end = self.file_bytes.saturating_sub(RUN_FOOTER_LEN as u64 + 4);
+                let (min_at, min_len) = run_index::fence_span(
+                    &file,
+                    &self.path,
+                    paged.entry_offset,
+                    max_end,
+                    Fence::Min,
+                )?;
+                let (max_at, max_len) = run_index::fence_span(
+                    &file,
+                    &self.path,
+                    paged.entry_offset,
+                    max_end,
+                    Fence::Max,
+                )?;
+                if let Some(charge) = scratch {
+                    charge.try_grow(min_len.saturating_add(max_len))?;
+                }
                 Ok(Some(BlockIndexEntry {
                     file_offset: paged.loc.file_offset,
                     block_len: paged.loc.block_len,
@@ -780,7 +829,8 @@ impl RunFileReader {
         let file = self
             .fd_pool
             .get_or_open(self.run_uid, &self.path, self.identity)?;
-        compare_fence(&file, &self.path, entry.entry_offset, fence, key)
+        let max_end = self.file_bytes.saturating_sub(RUN_FOOTER_LEN as u64 + 4);
+        compare_fence(&file, &self.path, entry.entry_offset, max_end, fence, key)
     }
 
     /// True when block `block_idx` is provably wholly `>= hi`. Paged indexes consult the exact
@@ -808,6 +858,21 @@ impl RunFileReader {
             RunIndex::Paged { locs, .. } if block_idx < locs.len() => self
                 .paged_fence_cmp(locs, block_idx, Fence::Min, key)
                 .is_ok_and(|ord| ord == std::cmp::Ordering::Greater),
+            _ => false,
+        }
+    }
+
+    /// True when block `block_idx` is provably wholly `< lo`. Paged indexes consult the exact
+    /// fence on disk; a read failure only loses the proof.
+    #[inline]
+    pub(crate) fn block_max_key_lt(&self, block_idx: usize, lo: &[u8]) -> bool {
+        if self.index.block_max_key_lt(block_idx, lo) {
+            return true;
+        }
+        match &self.index {
+            RunIndex::Paged { locs, .. } if block_idx < locs.len() => self
+                .paged_fence_cmp(locs, block_idx, Fence::Max, lo)
+                .is_ok_and(|ord| ord == std::cmp::Ordering::Less),
             _ => false,
         }
     }
@@ -969,6 +1034,9 @@ impl RunFileReader {
         mut reservation: MemoryReservation,
     ) -> Result<DecodedRunBlock> {
         let (batch, keys) = self.read_block_loc(block_idx, loc)?;
+        #[cfg(test)]
+        crate::exec::profile::count("decoded_blocks", 1);
+
         let live = exec_batch_memory_bytes(&batch)
             .saturating_add(keys.as_ref().map_or(0, EncodedKeys::memory_bytes));
         reservation.resize(live)?;
@@ -1112,6 +1180,47 @@ impl RunFileReader {
         }
     }
 
+    /// Fast O(1) interval-overlap check for `[lo, hi)` using global fence keys and optional
+    /// descriptor-compatible prefix Bloom filter. A missing global lower/upper fence never rules
+    /// out the interval.
+    pub fn may_overlap_range(
+        &self,
+        lo: &[u8],
+        hi: Option<&[u8]>,
+        bloom_prefix: Option<&[u8]>,
+    ) -> bool {
+        if !self.is_sorted() || self.index.is_empty() {
+            return false;
+        }
+        if let Some(hi) = hi
+            && lo >= hi
+        {
+            return false;
+        }
+        if self.max_key().is_some_and(|max_k| max_k < lo) {
+            return false;
+        }
+        if let Some(hi) = hi
+            && self.min_key().is_some_and(|min_k| min_k >= hi)
+        {
+            return false;
+        }
+        if let (Some(pfx), Some(bloom)) = (bloom_prefix, &self.bloom) {
+            match &self.bloom_extractor {
+                BloomKeyExtractor::FullKey => {}
+                BloomKeyExtractor::SortPrefix(_) | BloomKeyExtractor::JoinPrefix(_) => {
+                    if let Ok(extracted) = self.bloom_extractor.extract_prefix(pfx)
+                        && extracted.len() == pfx.len()
+                        && !bloom.may_contain(extracted)
+                    {
+                        return false;
+                    }
+                }
+            }
+        }
+        true
+    }
+
     /// Find the first block whose `max_key >= encoded_key`, including duplicates that span
     /// blocks. Paged indexes narrow the search with anchors, then binary search the exact fences
     /// in the sealed index; I/O and corruption errors are returned, distinct from `Ok(None)`.
@@ -1133,5 +1242,31 @@ impl RunFileReader {
             }
         }
         Ok((lo < locs.len()).then_some(lo))
+    }
+
+    /// Find the last block whose `min_key < hi_key` (or the final block if `hi_key` is `None`).
+    ///
+    /// Used by reverse predecessor seeks (`seek_le`) to jump straight to the last candidate block
+    /// in O(log B) without decoding trailing blocks wholly `>= hi_key`.
+    pub fn seek_last_block_lt(&self, hi_key: Option<&[u8]>) -> Result<Option<usize>> {
+        if !self.is_sorted() || self.index.is_empty() {
+            return Ok(None);
+        }
+        let Some(hi_key) = hi_key else {
+            return Ok(Some(self.index.len() - 1));
+        };
+        let RunIndex::Paged { locs, .. } = &self.index else {
+            return Ok(self.index.seek_last_block_lt(hi_key));
+        };
+        let (mut lo, mut hi) = self.index.anchor_rev_seek_range(hi_key);
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            if self.paged_fence_cmp(locs, mid, Fence::Min, hi_key)? == std::cmp::Ordering::Less {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        Ok(lo.checked_sub(1))
     }
 }

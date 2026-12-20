@@ -932,3 +932,7 @@ fn main() -> Result<()> {
     Ok(())
 }
 ```
+
+## Event-time maintenance
+
+`Database::advance_view_event_time(&self, name: &str, micros: i64) -> Result<()>` opts all writers on the certified input columns into a monotone lower bound on net changes. Read [the operational contract](OPERATIONS.md#event-time-floors) first. `Database::view_event_time(&self, name: &str) -> Result<Option<ViewEventTime>>` returns the cut, bindings, applied reclamation floor and physical trace counts and bytes. A view with no floor returns `None`.

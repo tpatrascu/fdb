@@ -1363,6 +1363,7 @@ fn grace_cross_family_join_qualifies_matches_before_finalizing_rows() {
                     };
                     (&marked, vec![vec![left.clone(), mark]])
                 }
+                JoinKind::Asof => unreachable!("ASOF not exercised by hash-join test"),
             };
             for spill in [false, true] {
                 let got = run_hash_join(

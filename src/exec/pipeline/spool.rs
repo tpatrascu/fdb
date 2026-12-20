@@ -466,6 +466,20 @@ impl SpoolBuffer {
         matches!(self.finalized.get(), Some(SealedSpool::SortedMerge { .. }))
     }
 
+    /// True if this sealed spool contains zero rows.
+    pub(crate) fn is_empty(&self) -> bool {
+        match self.finalized.get() {
+            None => true,
+            Some(SealedSpool::InMemory { batches }) => batches.iter().all(ExecBatch::is_empty),
+            Some(SealedSpool::SpilledRuns(spilled)) => {
+                spilled.runs.iter().all(|r| r.row_count() == 0)
+            }
+            Some(SealedSpool::SortedMerge { runs, limit, .. }) => {
+                *limit == Some(0) || runs.iter().all(|r| r.row_count() == 0)
+            }
+        }
+    }
+
     /// Whether a producer has published the spool's final contents.
     #[cfg(test)]
     pub(crate) fn is_sealed(&self) -> bool {

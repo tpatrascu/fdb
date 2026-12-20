@@ -542,8 +542,7 @@ Both sinks sort using order-preserving byte keys (`encode_columnar_sort_key`, re
 `WindowSink` appends `[window_cols...]` to `[input_cols...]` for all 13 `WindowFuncKind`s: `RowNumber`, `Rank`, `DenseRank`, `Lag`, `Lead`, `FirstValue`, `LastValue`, `CountStar`, `Count`, `Sum`, `Avg`, `Min`, and `Max`.
 
 - **Frame rules**:
-  - Supports `ROWS` frames with all 5 bound types (`UnboundedPreceding`, `Preceding(n)`, `CurrentRow`, `Following(n)`, `UnboundedFollowing`) and `RANGE` frames with `UnboundedPreceding`, `CurrentRow` (peer-group boundaries), and `UnboundedFollowing`.
-  - `WindowSink::validate_config` rejects `RANGE` frames with numeric `PRECEDING` / `FOLLOWING` bounds (`Error::Unsupported`).
+  - `ROWS` counts positions. Offset `RANGE` uses one integral or timestamp key and widened distances in sort order. Peer groups share advancing endpoints. RAM extrema use a monotone deque. Spill replay splits a moving extremum into a shrinking suffix and a growing prefix, reconstructing winning positions one block at a time. Numeric reductions retract departing values with wide integer or exact float state.
 - **Active-row evaluation**: For fallible expressions (or coercions that may fail), `frame_active_rows` computes the exact union of rows referenced by any non-empty frame (using a difference array in O(N)), and `eval_array_active_mask` / `eval_cv_active_mask` evaluate the argument only on active rows so errors in unreferenced rows are never triggered. `LAG`/`LEAD` similarly mask value and default expressions to referenced rows only.
 - **In-memory O(N) fast paths**:
   - `COUNT(expr)` builds a per-partition prefix sum (`prefix[hi + 1] - prefix[lo]`) to answer *any* frame in O(1) per row.
@@ -576,7 +575,9 @@ Both sinks sort using order-preserving byte keys (`encode_columnar_sort_key`, re
 2. **`SpilledRuns`**: One or more sequential `.run` `Arc<RunFileReader>`s; `SpoolSource` maps a flat atomic block counter across runs and reads blocks lock-free via `pread` (`read_batch_retained`), capping parallelism by `available_bytes / (2 * max_block_read_bytes)`.
 3. **`SortedMerge`**: Sorted `.run` readers plus `(offset, limit)`; `SpoolSource` opens a lazy single-threaded `MergeCursor` (`MergeMode::RawSort`) in `init_local()` and applies `offset`/`limit` on the fly.
 
-> **Recursive CTEs are not supported:** `WITH RECURSIVE` is rejected at SQL bind time in [binder.rs](../src/sql/binder/mod.rs) (`Error::SqlPlan("WITH RECURSIVE is not yet supported (scheduled for Phase 7)")`). `spool.rs` implements non-recursive shared CTE spooling only.
+The [recursive driver](../src/exec/pipeline/recursive.rs) runs a fresh nested pipeline over each frontier and shares independent producers. A full-row seen spine filters earlier discoveries for UNION. UNION ALL preserves multiplicity. The outer graph stays acyclic.
+
+[Temporal joins](../src/exec/pipeline/join/temporal.rs) build a sorted right spine. Each key contains an equality prefix, time and row tie. Band probes widen search fences to retain possible arithmetic errors and recheck the ordered condition. ASOF seeks backwards through consolidated runs. Disk seeks use exact or paged fences, and a Bloom rejection requires an exact compatible prefix.
 
 ---
 

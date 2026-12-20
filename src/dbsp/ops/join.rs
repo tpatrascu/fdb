@@ -34,6 +34,10 @@ use crate::exec::vec_expr::{ColumnarValue, VecExpr};
 use crate::index::key::{TAG_NON_NULL, encode_ordered_bytes, encode_row_key_columns};
 use crate::sql::binder::JoinKind;
 
+use super::temporal::TemporalSpec;
+use crate::exec::pipeline::join::{
+    BandBounds, TemporalJoinMode, compute_band_forward_ranges, compute_band_reverse_ranges,
+};
 use crate::types::DataType;
 
 /// Pre-resolved equi-join key specification for one side of a join.
@@ -314,6 +318,7 @@ fn emit_bilinear(
     dr: &SpineSnapshot,
     new_l: &SpineSnapshot,
     keys: &JoinKeySpec,
+    band: Option<&BandBounds>,
     residual: &[VecExpr],
     schema: &SchemaRef,
     factory: &SpineFactory,
@@ -330,6 +335,7 @@ fn emit_bilinear(
         old_r,
         true,
         keys,
+        band,
         early,
         schema,
         factory.target_batch_size,
@@ -342,6 +348,7 @@ fn emit_bilinear(
         new_l,
         false,
         keys,
+        band,
         early,
         schema,
         factory.target_batch_size,
@@ -362,11 +369,12 @@ fn emit_bilinear(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn emit_inner_join_probe(
+pub(crate) fn emit_inner_join_probe(
     probe_snap: &SpineSnapshot,
     build_snap: &SpineSnapshot,
     probe_is_left: bool,
     keys: &JoinKeySpec,
+    band: Option<&BandBounds>,
     residual: &[VecExpr],
     output_schema: &SchemaRef,
     target_batch_size: usize,
@@ -408,7 +416,7 @@ fn emit_inner_join_probe(
         while group_start < pn {
             let prefix = keys.extract_prefix(pkeys.key_at(group_start))?;
             let mut group_end = group_start + 1;
-            while group_end < pn {
+            while band.is_none() && group_end < pn {
                 let next_prefix = keys.extract_prefix(pkeys.key_at(group_end))?;
                 if next_prefix != prefix {
                     break;
@@ -420,110 +428,138 @@ fn emit_inner_join_probe(
                 continue;
             }
 
-            let mut build_iter = if keys.is_empty() {
-                build_snap.scan_all(cancelled)?
-            } else {
-                build_snap.seek_prefix_iter(prefix, cancelled)?
-            };
-            while let Some(bb) = build_iter.next_payload_batch()? {
-                let bn = bb.num_rows();
-                if bn == 0 {
-                    continue;
-                }
-                let bws = bb.weights_slice();
-                let build_row_bytes: Vec<usize> = (0..bn)
-                    .map(|r| spill_gather_row_bytes(&bb.batch, r).max(8))
-                    .collect();
-                let (left_rb, right_rb) = if probe_is_left {
-                    (&pb.batch, &bb.batch)
+            let ranges = if let Some(band) = band {
+                let ts = crate::exec::keys::decode_ordered_timestamp_at(
+                    pkeys.key_at(group_start),
+                    prefix.len(),
+                    true,
+                )?;
+                let bounds = if probe_is_left {
+                    compute_band_forward_ranges
                 } else {
-                    (&bb.batch, &pb.batch)
+                    compute_band_reverse_ranges
                 };
-
-                for p_row in group_start..group_end {
-                    let pw = i128::from(pws.map_or(1i64, |s| s[p_row]));
-                    if pw == 0 {
+                bounds(prefix, ts, band, keys.bloom_types.is_some())
+            } else {
+                Vec::new()
+            };
+            for range in ranges
+                .iter()
+                .map(Some)
+                .chain(band.is_none().then_some(None))
+            {
+                let mut build_iter = if let Some(range) = range {
+                    build_snap.seek_range_iter_with_bloom(
+                        &range.lo,
+                        range.hi.as_deref(),
+                        range.bloom_prefix.as_deref(),
+                        cancelled,
+                    )?
+                } else if keys.is_empty() {
+                    build_snap.scan_all(cancelled)?
+                } else {
+                    build_snap.seek_prefix_iter(prefix, cancelled)?
+                };
+                while let Some(bb) = build_iter.next_payload_batch()? {
+                    let bn = bb.num_rows();
+                    if bn == 0 {
                         continue;
                     }
-                    let prb = probe_row_bytes[p_row];
-                    for b_row in 0..bn {
-                        let bw = i128::from(bws.map_or(1i64, |s| s[b_row]));
-                        if bw == 0 {
+                    let bws = bb.weights_slice();
+                    let build_row_bytes: Vec<usize> = (0..bn)
+                        .map(|r| spill_gather_row_bytes(&bb.batch, r).max(8))
+                        .collect();
+                    let (left_rb, right_rb) = if probe_is_left {
+                        (&pb.batch, &bb.batch)
+                    } else {
+                        (&bb.batch, &pb.batch)
+                    };
+
+                    for p_row in group_start..group_end {
+                        let pw = i128::from(pws.map_or(1i64, |s| s[p_row]));
+                        if pw == 0 {
                             continue;
                         }
-                        let prod = pw
-                            .checked_mul(bw)
-                            .ok_or_else(|| Error::SqlExec("JOIN weight overflow".into()))?;
-                        let pair_bytes = prb
-                            .saturating_add(build_row_bytes[b_row])
-                            .saturating_add(24);
-                        if !weight_buf.is_empty()
-                            && tile_est_bytes.saturating_add(pair_bytes) > tile_byte_cap
-                        {
-                            flush_join_tile(
-                                output_schema,
-                                left_rb,
-                                right_rb,
-                                &left_idx_buf,
-                                &right_idx_buf,
-                                &weight_buf,
-                                tile_est_bytes,
-                                residual,
-                                memory,
-                                consolidator,
-                            )?;
-                            left_idx_buf.clear();
-                            right_idx_buf.clear();
-                            weight_buf.clear();
-                            tile_est_bytes = 0;
-                        }
-                        if probe_is_left {
-                            left_idx_buf.push(p_row as u32);
-                            right_idx_buf.push(b_row as u32);
-                        } else {
-                            left_idx_buf.push(b_row as u32);
-                            right_idx_buf.push(p_row as u32);
-                        }
-                        weight_buf.push(prod);
-                        tile_est_bytes = tile_est_bytes.saturating_add(pair_bytes);
+                        let prb = probe_row_bytes[p_row];
+                        for b_row in 0..bn {
+                            let bw = i128::from(bws.map_or(1i64, |s| s[b_row]));
+                            if bw == 0 {
+                                continue;
+                            }
+                            let prod = pw
+                                .checked_mul(bw)
+                                .ok_or_else(|| Error::SqlExec("JOIN weight overflow".into()))?;
+                            let pair_bytes = prb
+                                .saturating_add(build_row_bytes[b_row])
+                                .saturating_add(24);
+                            if !weight_buf.is_empty()
+                                && tile_est_bytes.saturating_add(pair_bytes) > tile_byte_cap
+                            {
+                                flush_join_tile(
+                                    output_schema,
+                                    left_rb,
+                                    right_rb,
+                                    &left_idx_buf,
+                                    &right_idx_buf,
+                                    &weight_buf,
+                                    tile_est_bytes,
+                                    residual,
+                                    memory,
+                                    consolidator,
+                                )?;
+                                left_idx_buf.clear();
+                                right_idx_buf.clear();
+                                weight_buf.clear();
+                                tile_est_bytes = 0;
+                            }
+                            if probe_is_left {
+                                left_idx_buf.push(p_row as u32);
+                                right_idx_buf.push(b_row as u32);
+                            } else {
+                                left_idx_buf.push(b_row as u32);
+                                right_idx_buf.push(p_row as u32);
+                            }
+                            weight_buf.push(prod);
+                            tile_est_bytes = tile_est_bytes.saturating_add(pair_bytes);
 
-                        if weight_buf.len() >= tile_limit || tile_est_bytes >= tile_byte_cap {
-                            flush_join_tile(
-                                output_schema,
-                                left_rb,
-                                right_rb,
-                                &left_idx_buf,
-                                &right_idx_buf,
-                                &weight_buf,
-                                tile_est_bytes,
-                                residual,
-                                memory,
-                                consolidator,
-                            )?;
-                            left_idx_buf.clear();
-                            right_idx_buf.clear();
-                            weight_buf.clear();
-                            tile_est_bytes = 0;
+                            if weight_buf.len() >= tile_limit || tile_est_bytes >= tile_byte_cap {
+                                flush_join_tile(
+                                    output_schema,
+                                    left_rb,
+                                    right_rb,
+                                    &left_idx_buf,
+                                    &right_idx_buf,
+                                    &weight_buf,
+                                    tile_est_bytes,
+                                    residual,
+                                    memory,
+                                    consolidator,
+                                )?;
+                                left_idx_buf.clear();
+                                right_idx_buf.clear();
+                                weight_buf.clear();
+                                tile_est_bytes = 0;
+                            }
                         }
                     }
-                }
-                if !weight_buf.is_empty() {
-                    flush_join_tile(
-                        output_schema,
-                        left_rb,
-                        right_rb,
-                        &left_idx_buf,
-                        &right_idx_buf,
-                        &weight_buf,
-                        tile_est_bytes,
-                        residual,
-                        memory,
-                        consolidator,
-                    )?;
-                    left_idx_buf.clear();
-                    right_idx_buf.clear();
-                    weight_buf.clear();
-                    tile_est_bytes = 0;
+                    if !weight_buf.is_empty() {
+                        flush_join_tile(
+                            output_schema,
+                            left_rb,
+                            right_rb,
+                            &left_idx_buf,
+                            &right_idx_buf,
+                            &weight_buf,
+                            tile_est_bytes,
+                            residual,
+                            memory,
+                            consolidator,
+                        )?;
+                        left_idx_buf.clear();
+                        right_idx_buf.clear();
+                        weight_buf.clear();
+                        tile_est_bytes = 0;
+                    }
                 }
             }
             group_start = group_end;
@@ -533,7 +569,7 @@ fn emit_inner_join_probe(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn flush_join_tile(
+pub(crate) fn flush_join_tile(
     output_schema: &SchemaRef,
     left_rb: &RecordBatch,
     right_rb: &RecordBatch,
@@ -600,7 +636,7 @@ fn flush_join_tile(
 
 /// Admit candidate buffer capacity for up to `want` entries of `entry_bytes`, halving on
 /// refusal. A refused single entry is an error.
-fn admit_candidate_capacity(
+pub(crate) fn admit_candidate_capacity(
     memory: &Arc<MemoryManager>,
     entry_bytes: usize,
     want: usize,
@@ -1089,8 +1125,9 @@ impl PreparedJoinStep {
 }
 
 pub struct SpineBilinearJoinOp {
+    pub(crate) temporal: Option<Box<TemporalSpec>>,
     kind: JoinKind,
-    keys: JoinKeySpec,
+    pub(crate) keys: JoinKeySpec,
     residual: Vec<VecExpr>,
     output_schema: SchemaRef,
     left_spine: ColumnarSpine,
@@ -1120,18 +1157,43 @@ impl SpineBilinearJoinOp {
         right_schema: SchemaRef,
         keys: JoinKeySpec,
         residual: Vec<VecExpr>,
+        temporal: Option<TemporalSpec>,
         factory: &SpineFactory,
     ) -> Result<Self> {
-        if !matches!(kind, JoinKind::Inner | JoinKind::Cross) {
+        if kind == JoinKind::Asof && (!residual.is_empty() || temporal.is_none()) {
+            return Err(Error::ViewNotIncremental(
+                "ASOF requires indexable equality keys".into(),
+            ));
+        }
+        if !matches!(kind, JoinKind::Inner | JoinKind::Cross | JoinKind::Asof) {
             return Err(Error::InvalidSchema(format!(
-                "SpineBilinearJoinOp only supports Inner/Cross, got {kind:?}"
+                "SpineBilinearJoinOp only supports Inner/Cross/Asof, got {kind:?}"
             )));
         }
-        let output_schema = concat_schemas(&left_schema, &right_schema);
-        let key_spec = keys.spine_key_spec();
+        let output_schema = if kind == JoinKind::Asof {
+            let nullable = Arc::new(Schema::new(
+                right_schema
+                    .fields()
+                    .iter()
+                    .map(|f| f.as_ref().clone().with_nullable(true))
+                    .collect::<Vec<_>>(),
+            ));
+            concat_schemas(&left_schema, &nullable)
+        } else {
+            concat_schemas(&left_schema, &right_schema)
+        };
+        let key_spec = if temporal.is_some() {
+            SpineKeySpec::External {
+                sort_dirs: vec![SortKeyDir::asc(); keys.left_exprs.len() + 1],
+                bloom_extractor: keys.bloom_extractor(),
+            }
+        } else {
+            keys.spine_key_spec()
+        };
         let left_spine = factory.create_spine(left_schema, key_spec.clone())?;
         let right_spine = factory.create_spine(right_schema, key_spec)?;
         Ok(Self {
+            temporal: temporal.map(Box::new),
             kind,
             keys,
             residual,
@@ -1168,10 +1230,16 @@ impl SpineBilinearJoinOp {
         let expected = keys.bloom_types.as_deref();
         let (staged_left_runs, staged_left_snap) =
             self.left_spine.stage_snapshot_with_keys(d_left, |eb| {
+                if let Some(spec) = &self.temporal {
+                    return spec.encode(eb, keys, true);
+                }
                 encode_join_side_keys(eb, &keys.left_exprs, &keys.null_safe, expected, false)
             })?;
         let (staged_right_runs, staged_right_snap) =
             self.right_spine.stage_snapshot_with_keys(d_right, |eb| {
+                if let Some(spec) = &self.temporal {
+                    return spec.encode(eb, keys, false);
+                }
                 encode_join_side_keys(eb, &keys.right_exprs, &keys.null_safe, expected, false)
             })?;
 
@@ -1185,17 +1253,36 @@ impl SpineBilinearJoinOp {
         let new_left_snap = left_update.snapshot();
 
         let mut consolidator = factory.create_temp_consolidator(Arc::clone(&self.output_schema));
-        emit_bilinear(
-            &staged_left_snap,
-            &old_right_snap,
-            &staged_right_snap,
-            &new_left_snap,
-            &self.keys,
-            &self.residual,
-            &self.output_schema,
-            factory,
-            &mut consolidator,
-        )?;
+        if self.kind == JoinKind::Asof {
+            super::temporal::emit_asof(
+                &staged_left_snap,
+                &old_right_snap,
+                &staged_right_snap,
+                &new_left_snap,
+                &right_update.snapshot(),
+                keys,
+                &self.output_schema,
+                factory,
+                &mut consolidator,
+            )?;
+        } else {
+            let band = match self.temporal.as_deref().map(|t| &t.mode) {
+                Some(TemporalJoinMode::Band(b)) => Some(b),
+                _ => None,
+            };
+            emit_bilinear(
+                &staged_left_snap,
+                &old_right_snap,
+                &staged_right_snap,
+                &new_left_snap,
+                &self.keys,
+                band,
+                &self.residual,
+                &self.output_schema,
+                factory,
+                &mut consolidator,
+            )?;
+        }
         let out_delta = consolidator.finish()?;
         Ok(PreparedJoinStep {
             left_update,
@@ -1357,6 +1444,7 @@ fn prepare_match_transition_join(
             &staged_right_snap,
             &new_left_snap,
             keys,
+            None,
             residual,
             output_schema,
             factory,

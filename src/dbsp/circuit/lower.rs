@@ -47,6 +47,104 @@ fn types_for_cols(graph: &PlanGraph, cols: &[ColId]) -> Vec<DataType> {
         .collect()
 }
 
+fn lower_join_keys_and_residual(
+    graph: &PlanGraph,
+    l_cols: &[ColId],
+    r_cols: &[ColId],
+    eq_keys: &[crate::sql::ir::JoinEqKey],
+    residual: &[MirExpr],
+) -> Result<(JoinKeySpec, Vec<VecExpr>)> {
+    let l_slots = cols_to_slot_map(l_cols);
+    let r_slots = cols_to_slot_map(r_cols);
+    let mut joined_cols = l_cols.to_vec();
+    joined_cols.extend_from_slice(r_cols);
+    let joined_slots = cols_to_slot_map(&joined_cols);
+
+    let mut left_exprs = Vec::with_capacity(eq_keys.len());
+    let mut right_exprs = Vec::with_capacity(eq_keys.len());
+    let mut null_safe = Vec::with_capacity(eq_keys.len());
+    let mut bloom_types = Vec::with_capacity(eq_keys.len());
+    let mut all_typed = true;
+    let keys = eq_keys
+        .iter()
+        .map(|k| {
+            let left = VecExpr::from_mir(&k.left, &l_slots, &graph.cols)?;
+            let right = VecExpr::from_mir(&k.right, &r_slots, &graph.cols)?;
+            let mode = resolve_join_key_pair(left.runtime_type(), right.runtime_type());
+            Ok((left, right, mode))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    // Truly mixed families may require parsing or a comparison error even when their bytes differ.
+    // Pure numeric dynamic keys can still use exact tagged lookup.
+    let deferred = keys.iter().any(|(l, r, mode)| {
+        *mode == Comparison::Deferred
+            || (*mode == Comparison::Tagged
+                && [l, r].iter().any(|e| {
+                    matches!(
+                        e.sort_key_type(&[]),
+                        crate::exec::vec_expr::SortKeyType::Unknown
+                    )
+                }))
+    });
+    let mut preds = Vec::new();
+    for (k, (left, right, mode)) in eq_keys.iter().zip(keys) {
+        if mode == Comparison::Tagged {
+            all_typed = false;
+        }
+        if deferred {
+            let gate = |e: VecExpr| {
+                if k.null_safe {
+                    VecExpr::Literal(Value::Bool(true))
+                } else {
+                    VecExpr::Case {
+                        operand: None,
+                        when_then: vec![(
+                            VecExpr::IsNotNull(Box::new(e)),
+                            VecExpr::Literal(Value::Bool(true)),
+                        )],
+                        else_expr: None,
+                    }
+                    .compile()
+                }
+            };
+            left_exprs.push(gate(left));
+            right_exprs.push(gate(right));
+            bloom_types.push(DataType::Bool);
+            use crate::sql::expr::BinaryOp;
+            preds.push(
+                VecExpr::Binary {
+                    left: Box::new(VecExpr::from_mir(&k.left, &joined_slots, &graph.cols)?),
+                    op: if k.null_safe {
+                        BinaryOp::IsNotDistinctFrom
+                    } else {
+                        BinaryOp::Eq
+                    },
+                    right: Box::new(VecExpr::from_mir(&k.right, &joined_slots, &graph.cols)?),
+                }
+                .compile(),
+            );
+        } else {
+            if let Comparison::Fixed(t) = mode {
+                bloom_types.push(t);
+            }
+            left_exprs.push(left);
+            right_exprs.push(right);
+        }
+        null_safe.push(k.null_safe);
+    }
+    let key_spec = JoinKeySpec {
+        left_exprs,
+        right_exprs,
+        null_safe,
+        bloom_types: (all_typed && !eq_keys.is_empty()).then_some(bloom_types),
+    };
+    for r in residual {
+        preds.push(VecExpr::from_mir(r, &joined_slots, &graph.cols)?);
+    }
+    let vec_residual = conjuncts(preds).into_iter().collect();
+    Ok((key_spec, vec_residual))
+}
+
 /// Lower a validated [`PlanGraph`] structurally. Inspect it immediately with
 /// [`DbspCircuit::explain_dbsp`] or call [`DbspCircuit::bootstrap_from_snapshot`]
 /// once to activate it for incremental updates.
@@ -60,7 +158,9 @@ pub fn lower_plan_graph_to_circuit<C: CircuitCatalog + ?Sized>(
     validate_dbsp_plan(graph, meta, catalog, refresh_mode)?;
 
     let topo = graph.topological_order()?;
+    let rec_dependent = graph.all_recursive_dependent_nodes()?;
     let mut node_to_stream: HashMap<NodeId, StreamId> = HashMap::with_capacity(topo.len());
+    let mut logical_op_map: HashMap<NodeId, LogicalOpLocation> = HashMap::with_capacity(topo.len());
     let mut stream_cols: Vec<Vec<ColId>> = Vec::with_capacity(topo.len() + 1);
     let mut ops: Vec<CircuitOp> = Vec::with_capacity(topo.len() + 1);
     let mut ref_counts: Vec<u32> = Vec::with_capacity(topo.len() + 1);
@@ -71,6 +171,9 @@ pub fn lower_plan_graph_to_circuit<C: CircuitCatalog + ?Sized>(
     let mut linear_ops: Vec<LinearOpSpec> = Vec::new();
 
     for node_id in topo {
+        if rec_dependent.contains(&node_id) {
+            continue;
+        }
         let rc = meta
             .ref_counts
             .get(node_id.0 as usize)
@@ -293,6 +396,7 @@ pub fn lower_plan_graph_to_circuit<C: CircuitCatalog + ?Sized>(
                 kind,
                 eq_keys,
                 residual,
+                range_pred,
                 ..
             } => {
                 is_pure_linear = false;
@@ -302,114 +406,31 @@ pub fn lower_plan_graph_to_circuit<C: CircuitCatalog + ?Sized>(
                 let r_cols = stream_cols[r_sid.0].clone();
                 let l_schema = schema_for_cols(graph, &l_cols);
                 let r_schema = schema_for_cols(graph, &r_cols);
-                let l_slots = cols_to_slot_map(&l_cols);
-                let r_slots = cols_to_slot_map(&r_cols);
-
                 let mut joined_cols = l_cols.clone();
                 joined_cols.extend_from_slice(&r_cols);
-                let joined_slots = cols_to_slot_map(&joined_cols);
-
-                let mut left_exprs = Vec::with_capacity(eq_keys.len());
-                let mut right_exprs = Vec::with_capacity(eq_keys.len());
-                let mut null_safe = Vec::with_capacity(eq_keys.len());
-                let mut bloom_types = Vec::with_capacity(eq_keys.len());
-                let mut all_typed = true;
-                let keys = eq_keys
-                    .iter()
-                    .map(|k| {
-                        let left = VecExpr::from_mir(&k.left, &l_slots, &graph.cols)?;
-                        let right = VecExpr::from_mir(&k.right, &r_slots, &graph.cols)?;
-                        let mode = resolve_join_key_pair(left.runtime_type(), right.runtime_type());
-                        Ok((left, right, mode))
-                    })
-                    .collect::<Result<Vec<_>>>()?;
-                // Truly mixed families may require parsing or a comparison
-                // error even when their bytes differ. Pure numeric dynamic
-                // keys can still use exact tagged lookup.
-                let deferred = keys.iter().any(|(l, r, mode)| {
-                    *mode == Comparison::Deferred
-                        || (*mode == Comparison::Tagged
-                            && [l, r].iter().any(|e| {
-                                matches!(
-                                    e.sort_key_type(&[]),
-                                    crate::exec::vec_expr::SortKeyType::Unknown
-                                )
-                            }))
-                });
-                let mut preds = Vec::new();
-                for (k, (left, right, mode)) in eq_keys.iter().zip(keys) {
-                    if mode == Comparison::Tagged {
-                        all_typed = false;
-                    }
-                    if deferred {
-                        // Only the NULL gate is safe to index. Preserve the order of
-                        // comparisons, including a preceding mismatching component.
-                        let gate = |e: VecExpr| {
-                            if k.null_safe {
-                                VecExpr::Literal(Value::Bool(true))
-                            } else {
-                                VecExpr::Case {
-                                    operand: None,
-                                    when_then: vec![(
-                                        VecExpr::IsNotNull(Box::new(e)),
-                                        VecExpr::Literal(Value::Bool(true)),
-                                    )],
-                                    else_expr: None,
-                                }
-                                .compile()
-                            }
-                        };
-                        left_exprs.push(gate(left));
-                        right_exprs.push(gate(right));
-                        bloom_types.push(DataType::Bool);
-                        use crate::sql::expr::BinaryOp;
-                        preds.push(
-                            VecExpr::Binary {
-                                left: Box::new(VecExpr::from_mir(
-                                    &k.left,
-                                    &joined_slots,
-                                    &graph.cols,
-                                )?),
-                                op: if k.null_safe {
-                                    BinaryOp::IsNotDistinctFrom
-                                } else {
-                                    BinaryOp::Eq
-                                },
-                                right: Box::new(VecExpr::from_mir(
-                                    &k.right,
-                                    &joined_slots,
-                                    &graph.cols,
-                                )?),
-                            }
-                            .compile(),
-                        );
-                    } else {
-                        if let Comparison::Fixed(t) = mode {
-                            bloom_types.push(t);
-                        }
-                        left_exprs.push(left);
-                        right_exprs.push(right);
-                    }
-                    null_safe.push(k.null_safe);
-                }
-                let key_spec = JoinKeySpec {
-                    left_exprs,
-                    right_exprs,
-                    null_safe,
-                    bloom_types: (all_typed && !eq_keys.is_empty()).then_some(bloom_types),
-                };
-                for r in residual {
-                    preds.push(VecExpr::from_mir(r, &joined_slots, &graph.cols)?);
-                }
-                let vec_residual = conjuncts(preds).into_iter().collect();
+                let (key_spec, vec_residual) =
+                    lower_join_keys_and_residual(graph, &l_cols, &r_cols, eq_keys, residual)?;
                 match kind {
-                    JoinKind::Inner | JoinKind::Cross => {
+                    JoinKind::Inner | JoinKind::Cross | JoinKind::Asof => {
+                        let temporal = range_pred
+                            .as_ref()
+                            .map(|rp| {
+                                let l = cols_to_slot_map(&l_cols);
+                                let r = cols_to_slot_map(&r_cols);
+                                Ok::<_, Error>(crate::dbsp::ops::temporal::TemporalSpec {
+                                    left: VecExpr::from_mir(&rp.left_ts, &l, &graph.cols)?,
+                                    right: VecExpr::from_mir(&rp.right_ts, &r, &graph.cols)?,
+                                    mode: crate::sql::planner::lower_temporal_mode(rp, &r)?,
+                                })
+                            })
+                            .transpose()?;
                         let op = SpineBilinearJoinOp::new(
                             *kind,
                             l_schema,
                             r_schema,
                             key_spec,
                             vec_residual,
+                            temporal,
                             &spine_factory,
                         )?;
                         ops.push(CircuitOp::BilinearJoin {
@@ -590,6 +611,213 @@ pub fn lower_plan_graph_to_circuit<C: CircuitCatalog + ?Sized>(
                 ops.push(CircuitOp::TopK { input: inp_sid, op });
                 stream_cols.push(in_cols);
             }
+            RelNode::RecursiveCte {
+                cte_id,
+                base,
+                step,
+                distinct,
+                output_cols,
+            } => {
+                is_pure_linear = false;
+                let split = graph.split_recursive_step(node_id)?;
+                let base_sid = node_to_stream[base];
+                let captured_sids: Vec<StreamId> = split
+                    .captured_inputs
+                    .iter()
+                    .map(|n| node_to_stream[n])
+                    .collect();
+                let captured_pos: HashMap<NodeId, usize> = split
+                    .captured_inputs
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &n)| (n, i))
+                    .collect();
+                let rec_schema = schema_for_cols(graph, output_cols);
+                let cte_name = graph
+                    .cte_names
+                    .get(cte_id)
+                    .cloned()
+                    .unwrap_or_else(|| format!("cte_{}", cte_id.0));
+
+                let mut inner_chain: Vec<InnerStepOp> = Vec::new();
+                let mut join_specs: Vec<InnerJoinSpec> = Vec::new();
+                let mut always_empty_step = false;
+                let self_schema = if let Some(self_leaf_id) = split.self_leaf {
+                    let RelNode::RecursiveSelfRef {
+                        cols: self_cols, ..
+                    } = graph.node(self_leaf_id)
+                    else {
+                        return Err(Error::InvalidSchema(
+                            "recursive split self_leaf is not RecursiveSelfRef".into(),
+                        ));
+                    };
+                    logical_op_map.insert(
+                        self_leaf_id,
+                        LogicalOpLocation::InnerSelfLeaf { owner: sid },
+                    );
+                    let self_schema = schema_for_cols(graph, self_cols);
+                    let mut cur_node = self_leaf_id;
+                    let mut cur_cols = self_cols.clone();
+
+                    for &dep_id in &split.dependent_nodes {
+                        if dep_id == self_leaf_id {
+                            continue;
+                        }
+                        let inner_idx = u32::try_from(inner_chain.len()).map_err(|_| {
+                            Error::ViewNotIncremental("too many inner recursive steps".into())
+                        })?;
+                        match graph.node(dep_id) {
+                            RelNode::Filter { input, predicates } => {
+                                if *input != cur_node {
+                                    return Err(Error::ViewNotIncremental(
+                                        "non-linear Filter on recursive feedback path".into(),
+                                    ));
+                                }
+                                let slots = cols_to_slot_map(&cur_cols);
+                                let mut vec_preds = predicates
+                                    .iter()
+                                    .map(|p| VecExpr::from_mir(p, &slots, &graph.cols))
+                                    .collect::<Result<Vec<_>>>()?;
+                                let predicate = match vec_preds.len() {
+                                    0 => VecExpr::Literal(Value::Bool(true)),
+                                    1 => vec_preds.pop().unwrap(),
+                                    _ => VecExpr::AndChain(vec_preds).compile(),
+                                };
+                                let output_schema = schema_for_cols(graph, &cur_cols);
+                                inner_chain.push(InnerStepOp::Filter {
+                                    predicate,
+                                    output_schema,
+                                });
+                                cur_node = dep_id;
+                            }
+                            RelNode::Project { input, exprs } => {
+                                if *input != cur_node {
+                                    return Err(Error::ViewNotIncremental(
+                                        "non-linear Project on recursive feedback path".into(),
+                                    ));
+                                }
+                                let slots = cols_to_slot_map(&cur_cols);
+                                let mut vec_exprs = Vec::with_capacity(exprs.len());
+                                let mut out_cids = Vec::with_capacity(exprs.len());
+                                for (cid, e) in exprs {
+                                    vec_exprs.push(VecExpr::from_mir(e, &slots, &graph.cols)?);
+                                    out_cids.push(*cid);
+                                }
+                                let output_schema = schema_for_cols(graph, &out_cids);
+                                let output_types = types_for_cols(graph, &out_cids);
+                                inner_chain.push(InnerStepOp::Project {
+                                    exprs: vec_exprs,
+                                    output_types,
+                                    output_schema,
+                                });
+                                cur_node = dep_id;
+                                cur_cols = out_cids;
+                            }
+                            RelNode::Join {
+                                left,
+                                right,
+                                kind,
+                                eq_keys,
+                                residual,
+                                ..
+                            } => {
+                                let (self_is_left, side_node) = if *left == cur_node {
+                                    (true, *right)
+                                } else if *right == cur_node {
+                                    (false, *left)
+                                } else {
+                                    return Err(Error::ViewNotIncremental(
+                                        "non-linear Join on recursive feedback path".into(),
+                                    ));
+                                };
+                                let &captured_idx =
+                                    captured_pos.get(&side_node).ok_or_else(|| {
+                                        Error::ViewNotIncremental(
+                                            "recursive join side input was not captured".into(),
+                                        )
+                                    })?;
+                                let side_sid = captured_sids[captured_idx];
+                                let side_cols = stream_cols[side_sid.0].clone();
+                                let (l_cols, r_cols) = if self_is_left {
+                                    (cur_cols.as_slice(), side_cols.as_slice())
+                                } else {
+                                    (side_cols.as_slice(), cur_cols.as_slice())
+                                };
+                                let (key_spec, vec_residual) = lower_join_keys_and_residual(
+                                    graph, l_cols, r_cols, eq_keys, residual,
+                                )?;
+                                let self_in_schema = schema_for_cols(graph, &cur_cols);
+                                let side_schema = schema_for_cols(graph, &side_cols);
+                                let mut joined_cols = l_cols.to_vec();
+                                joined_cols.extend_from_slice(r_cols);
+                                let joined_schema = schema_for_cols(graph, &joined_cols);
+                                let join_idx = join_specs.len();
+                                join_specs.push(InnerJoinSpec {
+                                    captured_idx,
+                                    self_is_left,
+                                    kind: *kind,
+                                    keys: key_spec,
+                                    residual: vec_residual,
+                                    self_in_schema,
+                                    side_schema,
+                                    joined_schema,
+                                });
+                                inner_chain.push(InnerStepOp::Join { join_idx });
+                                cur_node = dep_id;
+                                cur_cols = joined_cols;
+                            }
+                            other => {
+                                return Err(Error::ViewNotIncremental(format!(
+                                    "unsupported operator on recursive feedback path: {other:?}"
+                                )));
+                            }
+                        }
+                        logical_op_map.insert(
+                            dep_id,
+                            LogicalOpLocation::InnerStep {
+                                owner: sid,
+                                inner_idx,
+                            },
+                        );
+                    }
+                    if cur_node != *step {
+                        return Err(Error::ViewNotIncremental(
+                            "recursive step does not terminate at step root".into(),
+                        ));
+                    }
+                    self_schema
+                } else {
+                    if !matches!(graph.node(*step), RelNode::Empty { .. }) {
+                        return Err(Error::ViewNotIncremental(
+                            "recursive CTE step without self-reference must be Empty".into(),
+                        ));
+                    }
+                    always_empty_step = true;
+                    Arc::clone(&rec_schema)
+                };
+
+                let op = FixedPointOp::new(
+                    cte_name,
+                    *distinct,
+                    always_empty_step,
+                    rec_schema,
+                    self_schema,
+                    inner_chain,
+                    join_specs,
+                    &spine_factory,
+                )?;
+                ops.push(CircuitOp::FixedPoint {
+                    base: base_sid,
+                    captured: captured_sids,
+                    op,
+                });
+                stream_cols.push(output_cols.clone());
+            }
+            RelNode::RecursiveSelfRef { .. } => {
+                return Err(Error::InvalidSchema(
+                    "RecursiveSelfRef escaped its owning RecursiveCte".into(),
+                ));
+            }
             RelNode::Apply { .. } => {
                 return Err(Error::ViewNotIncremental(
                     "correlated subquery (Apply) could not be decorrelated".into(),
@@ -598,6 +826,7 @@ pub fn lower_plan_graph_to_circuit<C: CircuitCatalog + ?Sized>(
         }
 
         node_to_stream.insert(node_id, sid);
+        logical_op_map.insert(node_id, LogicalOpLocation::Outer(sid));
         ref_counts.push(rc);
     }
 
@@ -667,6 +896,7 @@ pub fn lower_plan_graph_to_circuit<C: CircuitCatalog + ?Sized>(
     let circuit = DbspCircuit {
         bootstrapped: false,
         ops,
+        logical_op_map,
         ref_counts,
         root: root_sid,
         output_columns,

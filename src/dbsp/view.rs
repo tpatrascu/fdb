@@ -86,6 +86,11 @@ enum ViewTerminalErrorKind {
         requested: usize,
         limit: usize,
     },
+    RecursionLimitExceeded {
+        cte: String,
+        rounds: usize,
+        limit: usize,
+    },
     Io(std::io::ErrorKind),
     /// Any other variant: surfaced as [`Error::SqlExec`] naming the view, as before.
     Other,
@@ -119,6 +124,13 @@ impl ViewTerminalError {
             Error::MemoryLimitExceeded { requested, limit } => {
                 ViewTerminalErrorKind::MemoryLimitExceeded {
                     requested: *requested,
+                    limit: *limit,
+                }
+            }
+            Error::RecursionLimitExceeded { cte, rounds, limit } => {
+                ViewTerminalErrorKind::RecursionLimitExceeded {
+                    cte: cte.clone(),
+                    rounds: *rounds,
                     limit: *limit,
                 }
             }
@@ -159,6 +171,13 @@ impl ViewTerminalError {
             ViewTerminalErrorKind::MemoryLimitExceeded { requested, limit } => {
                 Error::MemoryLimitExceeded {
                     requested: *requested,
+                    limit: *limit,
+                }
+            }
+            ViewTerminalErrorKind::RecursionLimitExceeded { cte, rounds, limit } => {
+                Error::RecursionLimitExceeded {
+                    cte: cte.clone(),
+                    rounds: *rounds,
                     limit: *limit,
                 }
             }
@@ -821,6 +840,10 @@ pub struct MaterializedView {
     reservations: Mutex<ViewReservationState>,
     reservations_cv: Condvar,
     circuit: Mutex<CircuitState>,
+    // Only durable requests may be applied. Changes run through the same
+    // exclusive admission as flushes, never through commit publication.
+    event_request: Mutex<Option<(i64, u64)>>,
+    reclaimed: Mutex<Option<i64>>,
     output_snapshot: RwLock<SpineSnapshot>,
     progress: Mutex<ViewProgress>,
     progress_cv: Condvar,
@@ -904,6 +927,8 @@ impl MaterializedView {
             fallback_lock: Mutex::new(()),
             reservations: Mutex::new(ViewReservationState::default()),
             reservations_cv: Condvar::new(),
+            event_request: Mutex::new(None),
+            reclaimed: Mutex::new(None),
             circuit: Mutex::new(CircuitState {
                 circuit,
                 last_delta: None,
@@ -1156,6 +1181,51 @@ impl MaterializedView {
     /// Aggregated memory, disk, run, and compaction telemetry across all spines of this view.
     pub fn spine_stats(&self) -> ViewSpineStats {
         self.circuit.lock().unwrap().circuit.spine_stats()
+    }
+
+    pub(crate) fn event_sources(&self, floor: i64) -> Result<Vec<(TableId, u32)>> {
+        self.circuit.lock().unwrap().circuit.event_sources(floor)
+    }
+
+    pub(crate) fn request_reclaim(&self, floor: i64, cut: u64) {
+        let mut req = self.event_request.lock().unwrap();
+        if req.is_none_or(|old| old < (floor, cut)) {
+            *req = Some((floor, cut));
+        }
+    }
+
+    pub(crate) fn try_reclaim(&self) -> Result<()> {
+        let Some((floor, cut)) = *self.event_request.lock().unwrap() else {
+            return Ok(());
+        };
+        if self.refresh_mode == ViewRefreshMode::Async && self.applied_commit_ts() < cut {
+            return Ok(());
+        }
+        let _flush = self.begin_flush();
+        let retired = {
+            let mut state = self.circuit.lock().unwrap();
+            if self.is_cancelled() {
+                return Err(Error::Cancelled);
+            }
+            if *self.event_request.lock().unwrap() != Some((floor, cut)) {
+                return Ok(());
+            }
+            let retired = state.circuit.reclaim(floor)?;
+            *self.reclaimed.lock().unwrap() = Some(floor);
+            let mut req = self.event_request.lock().unwrap();
+            if *req == Some((floor, cut)) {
+                *req = None;
+            }
+            retired
+        };
+        drop(retired);
+        Ok(())
+    }
+
+    pub(crate) fn event_stats(&self) -> (Option<i64>, Vec<u64>, usize, u64) {
+        let st = self.circuit.lock().unwrap();
+        let (rows, ram, disk) = st.circuit.temporal_stats();
+        (*self.reclaimed.lock().unwrap(), rows, ram, disk)
     }
 
     /// Flush all internal and output spines to disk, to free memory.
@@ -1447,6 +1517,8 @@ impl MaterializedView {
             prog.applied_commit_ts = commit_ts;
             self.progress_cv.notify_all();
         }
+        drop(prog);
+        let _ = self.try_reclaim();
     }
 
     /// Record the error that terminated the async worker: barriers return it (typed, see
@@ -1540,6 +1612,7 @@ impl MaterializedView {
             self.apply_prepared_step_locked(&mut st, step, commit_ts, txn_id, &mut retired);
         }
         drop(retired);
+        let _ = self.try_reclaim();
         Ok(())
     }
 

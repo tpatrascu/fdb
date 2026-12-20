@@ -16,6 +16,9 @@ use arrow_schema::{DataType as ArrowDataType, Field, Schema, SchemaRef};
 
 use crate::dbsp::ops::agg::{PreparedGroupByStep, SpineGroupByOp};
 use crate::dbsp::ops::distinct::{PreparedDistinctStep, SpineDistinctOp};
+use crate::dbsp::ops::fixed_point::{
+    FixedPointOp, InnerJoinSpec, InnerStepLayout, InnerStepOp, PreparedFixedPointStep,
+};
 use crate::dbsp::ops::join::{
     JoinKeySpec, PreparedJoinStep, SpineBilinearJoinOp, SpineOuterJoinOp, SpineSemiJoinOp,
 };
@@ -41,7 +44,7 @@ use crate::exec::spill::{
 };
 use crate::exec::vec_expr::VecExpr;
 use crate::page::meta::ViewRefreshMode;
-use crate::sql::binder::{JoinKind, WindowFrameBoundSpec, WindowFrameUnits};
+use crate::sql::binder::{CteId, JoinKind, WindowFrameBoundSpec, WindowFrameUnits};
 use crate::sql::expr::eval_expr;
 use crate::sql::ir::{
     ColId, DbspCompat, MirExpr, NodeId, PlanGraph, PlanMeta, RelNode, TableColRef,
@@ -52,6 +55,15 @@ use crate::types::{DataType, TableId, TableSchema, Value, ViewId};
 /// Identifier of one stream (node) inside a compiled [`DbspCircuit`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct StreamId(pub usize);
+
+/// Explicit mapping from a logical [`PlanGraph`] node to either an outer [`CircuitOp`] or an
+/// inner operator lowered inside a [`CircuitOp::FixedPoint`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum LogicalOpLocation {
+    Outer(StreamId),
+    InnerSelfLeaf { owner: StreamId },
+    InnerStep { owner: StreamId, inner_idx: u32 },
+}
 
 /// Group-commit execution mode for a [`DbspCircuit`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -184,6 +196,11 @@ enum CircuitOp {
         input: StreamId,
         op: SpineTopKOp,
     },
+    FixedPoint {
+        base: StreamId,
+        captured: Vec<StreamId>,
+        op: FixedPointOp,
+    },
 }
 
 enum PreparedOpStep {
@@ -194,6 +211,7 @@ enum PreparedOpStep {
     GroupBy(StreamId, PreparedGroupByStep),
     Window(StreamId, PreparedWindowStep),
     TopK(StreamId, PreparedTopKStep),
+    FixedPoint(StreamId, PreparedFixedPointStep),
 }
 
 /// Complete pre-admitted update for one [`DbspCircuit`] step, prepared prior to WAL submission.
@@ -246,6 +264,7 @@ impl PreparedOpStep {
             | PreparedOpStep::OuterJoin(..)
             | PreparedOpStep::SemiJoin(..) => PreparedJoinStep::RETIRED_SPINE_COUNT,
             PreparedOpStep::GroupBy(_, st) => st.retired_spine_count(),
+            PreparedOpStep::FixedPoint(_, st) => st.retired_spine_count(),
             PreparedOpStep::Distinct(..)
             | PreparedOpStep::Window(..)
             | PreparedOpStep::TopK(..) => 1,
@@ -262,6 +281,7 @@ impl PreparedOpStep {
             PreparedOpStep::GroupBy(_, st) => st.added_compactions(),
             PreparedOpStep::Window(_, st) => st.added_compactions(),
             PreparedOpStep::TopK(_, st) => st.added_compactions(),
+            PreparedOpStep::FixedPoint(_, st) => st.added_compactions(),
         }
     }
 }
@@ -280,6 +300,7 @@ pub struct RetiredCircuitResources {
 pub struct DbspCircuit {
     bootstrapped: bool,
     ops: Vec<CircuitOp>,
+    logical_op_map: HashMap<NodeId, LogicalOpLocation>,
     ref_counts: Vec<u32>,
     root: StreamId,
     output_columns: Vec<ColumnMeta>,
@@ -557,6 +578,16 @@ impl DbspCircuit {
                     op_steps.push(PreparedOpStep::TopK(sid, step));
                     out
                 }
+                CircuitOp::FixedPoint { base, captured, op } => {
+                    let cap_snaps: Vec<&SpineSnapshot> =
+                        captured.iter().map(|s| &stream_deltas[s.0]).collect();
+                    let step = self.factory.run_op_step("fixed_point", || {
+                        op.prepare_step(&stream_deltas[base.0], &cap_snaps, &self.factory)
+                    })?;
+                    let out = step.out_delta().clone();
+                    op_steps.push(PreparedOpStep::FixedPoint(sid, step));
+                    out
+                }
             };
             stream_deltas.push(out_snap);
             // Release any upstream intermediate `SpineSnapshot` as soon as its final consumer
@@ -640,6 +671,11 @@ impl DbspCircuit {
                     if let CircuitOp::TopK { op, .. } = &mut self.ops[sid.0] {
                         let (_, r) = op.apply_prepared(st);
                         retired.push(r);
+                    }
+                }
+                PreparedOpStep::FixedPoint(sid, st) => {
+                    if let CircuitOp::FixedPoint { op, .. } = &mut self.ops[sid.0] {
+                        op.apply_prepared_into(st, &mut retired);
                     }
                 }
             }
@@ -794,6 +830,11 @@ impl DbspCircuit {
                 }
                 CircuitOp::Window { op, .. } => stats.add_spine(op.stats()),
                 CircuitOp::TopK { op, .. } => stats.add_spine(op.stats()),
+                CircuitOp::FixedPoint { op, .. } => {
+                    for s in op.stats() {
+                        stats.add_spine(s);
+                    }
+                }
                 CircuitOp::Scan { .. }
                 | CircuitOp::ViewScan { .. }
                 | CircuitOp::Values { .. }
@@ -819,6 +860,7 @@ impl DbspCircuit {
                 CircuitOp::GroupBy { op, .. } => op.flush_to_disk(sync_data)?,
                 CircuitOp::Window { op, .. } => op.flush_to_disk(sync_data)?,
                 CircuitOp::TopK { op, .. } => op.flush_to_disk(sync_data)?,
+                CircuitOp::FixedPoint { op, .. } => op.flush_to_disk(sync_data)?,
                 _ => {}
             }
         }
@@ -880,12 +922,19 @@ impl DbspCircuit {
                     )
                 }
                 CircuitOp::BilinearJoin { left, right, op } => {
-                    format!(
-                        "Join({:?}) [left=s{}, right=s{}] -> ColumnarSpine(2 spines, key=JoinPrefix)",
-                        op.kind(),
-                        left.0,
-                        right.0
-                    )
+                    if let Some(t) = &op.temporal {
+                        format!(
+                            "TemporalJoin({:?}) [left=s{}, right=s{}, key=JoinPrefix+time+row, bounded replay]",
+                            t.mode, left.0, right.0
+                        )
+                    } else {
+                        format!(
+                            "Join({:?}) [left=s{}, right=s{}] -> ColumnarSpine(2 spines, key=JoinPrefix)",
+                            op.kind(),
+                            left.0,
+                            right.0
+                        )
+                    }
                 }
                 CircuitOp::OuterJoin { left, right, .. } => {
                     format!(
@@ -913,10 +962,12 @@ impl DbspCircuit {
                         op.spine_count()
                     )
                 }
-                CircuitOp::Window { input, .. } => {
+                CircuitOp::Window { input, op } => {
                     format!(
-                        "Window [in=s{}] -> ColumnarSpine(1 spine, key=PartitionOrder)",
-                        input.0
+                        "Window [in=s{}] -> ColumnarSpine(1 spine, key=PartitionOrder) frames={:?} bounded_replay={:?}",
+                        input.0,
+                        op.funcs.iter().map(|f| f.frame).collect::<Vec<_>>(),
+                        op.influence()
                     )
                 }
                 CircuitOp::TopK { input, op } => {
@@ -925,6 +976,17 @@ impl DbspCircuit {
                         op.limit(),
                         op.offset(),
                         input.0
+                    )
+                }
+                CircuitOp::FixedPoint { base, captured, op } => {
+                    let mode = if op.distinct() { "UNION" } else { "UNION ALL" };
+                    let caps: Vec<String> = captured.iter().map(|s| format!("s{}", s.0)).collect();
+                    format!(
+                        "FixedPoint(cte={}, {mode}) [base=s{}, captured=({})] -> ColumnarSpine({} spines, key=RoundKey)",
+                        op.cte_name(),
+                        base.0,
+                        caps.join(", "),
+                        op.spine_count()
                     )
                 }
             };
@@ -940,6 +1002,7 @@ impl DbspCircuit {
 }
 
 mod checkpoint;
+mod event_time;
 pub(crate) use checkpoint::SlotId;
 mod validate;
 pub use validate::*;

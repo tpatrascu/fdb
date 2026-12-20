@@ -39,7 +39,8 @@ pub use crate::sql::expr::like::CompiledLike;
 use crate::sql::expr::like::LikeMatcher;
 use crate::sql::expr::{
     BinaryOp, BoundExpr, ScalarFunc, UnaryOp, collect_bound_chain, eval_abs_scalar,
-    eval_arith_scalar, eval_unary_scalar, format_expr_literal, like_operator, sql_compare,
+    eval_arith_scalar, eval_ts_arith_scalar, eval_unary_scalar, format_expr_literal, like_operator,
+    sql_compare,
 };
 use crate::sql::ir::{ColId, ColInfo, MirExpr, collect_mir_chain};
 use crate::sql::types::{
@@ -499,10 +500,10 @@ impl ExprProperties {
 // MIR and bound expressions differ in column resolution. Lower their common
 // nodes directly, retaining each source's iterative boolean-chain collection.
 macro_rules! lower_vec_expr {
-    ($expr:expr, $source:ident, $collect_chain:ident, $recurse:expr, $column:pat => $resolve:expr) => {{
+    ($expr:expr, $source:ident, $collect_chain:ident, $recurse:expr, $($extra:pat => $extra_res:expr),+ $(,)?) => {{
         let lower = $recurse;
         let mut compiled = match $expr {
-            $column => $resolve,
+            $($extra => $extra_res,)+
             $source::Param { index } => Self::Param { index: *index },
             $source::Literal(v) => Self::Literal(v.clone()),
             $source::Unary { op, expr } => Self::Unary {
@@ -645,7 +646,8 @@ impl VecExpr {
                     name: info.name.clone(),
                     data_type: info.data_type,
                 }
-            }
+            },
+            MirExpr::Duration(us) => Self::Literal(Value::Int64(*us)),
         )
     }
 
@@ -790,6 +792,14 @@ impl VecExpr {
                 op: BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div | BinaryOp::Mod,
                 ..
             } => Numeric,
+            Self::Binary {
+                op: BinaryOp::TsAdd | BinaryOp::TsSub,
+                ..
+            } => Fixed(DataType::Timestamp),
+            Self::Binary {
+                op: BinaryOp::TsDiff,
+                ..
+            } => Fixed(DataType::Int64),
             Self::Unary {
                 op: UnaryOp::Pos | UnaryOp::Neg,
                 ..
@@ -1023,6 +1033,37 @@ impl VecExpr {
                             (Null, _) | (_, Null) => Null,
                             (Fixed(a), Fixed(b)) => {
                                 promote_numeric_type(a, b).map_or(Unknown, Fixed)
+                            }
+                            _ => Unknown,
+                        };
+                        (runtime, true)
+                    }
+                    BinaryOp::TsAdd => {
+                        let runtime = match (lt, rt) {
+                            (Null, _) | (_, Null) => Null,
+                            (Fixed(DataType::Timestamp), Fixed(DataType::Int64))
+                            | (Fixed(DataType::Int64), Fixed(DataType::Timestamp)) => {
+                                Fixed(DataType::Timestamp)
+                            }
+                            _ => Unknown,
+                        };
+                        (runtime, true)
+                    }
+                    BinaryOp::TsSub => {
+                        let runtime = match (lt, rt) {
+                            (Null, _) | (_, Null) => Null,
+                            (Fixed(DataType::Timestamp), Fixed(DataType::Int64)) => {
+                                Fixed(DataType::Timestamp)
+                            }
+                            _ => Unknown,
+                        };
+                        (runtime, true)
+                    }
+                    BinaryOp::TsDiff => {
+                        let runtime = match (lt, rt) {
+                            (Null, _) | (_, Null) => Null,
+                            (Fixed(DataType::Timestamp), Fixed(DataType::Timestamp)) => {
+                                Fixed(DataType::Int64)
                             }
                             _ => Unknown,
                         };
@@ -1300,6 +1341,11 @@ impl VecExpr {
                     let lv = left.eval_non_empty(batch, params)?;
                     let rv = right.eval_non_empty(batch, params)?;
                     eval_binary_arith(lv, *op, rv, len)
+                }
+                BinaryOp::TsAdd | BinaryOp::TsSub | BinaryOp::TsDiff => {
+                    let lv = left.eval_non_empty(batch, params)?;
+                    let rv = right.eval_non_empty(batch, params)?;
+                    eval_binary_ts_arith(lv, *op, rv, len)
                 }
                 BinaryOp::Eq
                 | BinaryOp::Ne

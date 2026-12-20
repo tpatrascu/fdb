@@ -27,6 +27,21 @@ fn a3_delayed_prefix_suffix_and_peer_frames_match_ram_across_runs() {
         nulls_first: false,
     }];
     for frame in [
+        WindowFrameSpec {
+            units: WindowFrameUnits::Range,
+            start: Preceding(1),
+            end: Following(1),
+        },
+        WindowFrameSpec {
+            units: WindowFrameUnits::Range,
+            start: Preceding(2),
+            end: Preceding(5),
+        },
+        WindowFrameSpec {
+            units: WindowFrameUnits::Range,
+            start: Following(1),
+            end: UnboundedFollowing,
+        },
         window_rows_frame(UnboundedPreceding, Preceding(1)),
         window_rows_frame(UnboundedPreceding, Following(19)),
         window_rows_frame(Preceding(5), UnboundedFollowing),
@@ -513,7 +528,7 @@ fn window_sink_and_partition_and_sort_reject_zero_col_batch_exceeding_u32_max() 
     let huge_rows = (u32::MAX as usize) + 1;
     let huge = ExecBatch::new(zero_col_record_batch(Arc::clone(&in_schema), huge_rows).unwrap());
 
-    let part_err = partition_and_sort(&huge, &[], &[], &[], None).unwrap_err();
+    let part_err = partition_and_sort(&huge, &[], &[], &[], None, false).unwrap_err();
     assert!(
         matches!(part_err, Error::SqlExec(_)),
         "expected SqlExec error from partition_and_sort, got {part_err:?}"
@@ -2122,7 +2137,7 @@ fn window_sink_validates_frame_arity_and_output_type_invariants() {
         execute_pipeline(&p, &ctx)
     };
 
-    // 1. RANGE numeric PRECEDING/FOLLOWING rejected as Unsupported.
+    // 1. Offset RANGE requires exactly one ORDER BY expression.
     assert!(matches!(
         run(
             VecWindowFunc {
@@ -2137,7 +2152,7 @@ fn window_sink_validates_frame_arity_and_output_type_invariants() {
             },
             Arc::clone(&out_schema),
         ),
-        Err(Error::Unsupported(_))
+        Err(Error::SqlPlan(_))
     ));
 
     // 2. Empty args for SUM / LAG rejected as InvalidSchema (no panic).

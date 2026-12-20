@@ -114,7 +114,7 @@ impl SpineSnapshot {
         &self,
         reservation: MemoryReservation,
     ) -> Result<OwnedSpineScanCursor> {
-        let inner = self.build_scan_inner(reservation)?;
+        let inner = self.build_scan_inner(reservation, None)?;
         Ok(OwnedSpineScanCursor { inner })
     }
 
@@ -132,11 +132,27 @@ impl SpineSnapshot {
         let res = self
             .memory
             .reserve_with_kind("spine_scan_cursor", kind, query_account);
-        let inner = self.build_scan_inner(res)?;
+        let inner = self.build_scan_inner(res, None)?;
         Ok(SpineScanIter { inner, cancelled })
     }
 
-    fn build_scan_inner(&self, res: MemoryReservation) -> Result<SpineScanInner> {
+    pub(super) fn retention_scan<'a>(
+        &self,
+        cancelled: &'a AtomicBool,
+        skip: Option<super::super::merge::BlockSkip>,
+    ) -> Result<SpineScanIter<'a>> {
+        let res = self
+            .memory
+            .reserve_with_kind("spine_scan_cursor", ReservationKind::Spine, None);
+        let inner = self.build_scan_inner(res, skip)?;
+        Ok(SpineScanIter { inner, cancelled })
+    }
+
+    fn build_scan_inner(
+        &self,
+        res: MemoryReservation,
+        skip: Option<super::super::merge::BlockSkip>,
+    ) -> Result<SpineScanInner> {
         if self.runs.is_empty() {
             return Ok(SpineScanInner::Empty);
         }
@@ -160,13 +176,14 @@ impl SpineSnapshot {
         if sources.is_empty() {
             return Ok(SpineScanInner::Empty);
         }
-        let mut cursor = MergeCursor::new(
+        let mut cursor = MergeCursor::new_filtered(
             Arc::clone(&self.schema),
             sources,
             MergeMode::SpineConsolidate {
                 split_overflow_pieces: false,
             },
             self.target_batch_size,
+            skip,
             res,
         )?;
         let out_cap = (self.memory.limit_bytes() / 32).clamp(32 * 1024, 1024 * 1024);
@@ -250,6 +267,341 @@ impl SpineSnapshot {
         })
     }
 
+    /// Stream all consolidated non-zero rows whose `full_key` lies in `[lo, hi)` (inclusive
+    /// `lo`, optional exclusive `hi`) without decoding out-of-range disk blocks.
+    pub fn seek_range_iter<'a>(
+        &self,
+        lo: &[u8],
+        hi: Option<&[u8]>,
+        cancelled: &'a AtomicBool,
+    ) -> Result<SpineScanIter<'a>> {
+        self.seek_range_iter_with_bloom(lo, hi, None, cancelled)
+    }
+
+    /// Stream all consolidated non-zero rows in `[lo, hi)`, consulting run Bloom filters when
+    /// `bloom_prefix` is an exact, descriptor-compatible prefix covering the entire range.
+    pub fn seek_range_iter_with_bloom<'a>(
+        &self,
+        lo: &[u8],
+        hi: Option<&[u8]>,
+        bloom_prefix: Option<&[u8]>,
+        cancelled: &'a AtomicBool,
+    ) -> Result<SpineScanIter<'a>> {
+        self.seek_range_iter_inner(lo, hi, bloom_prefix, self.target_batch_size, cancelled)
+    }
+
+    fn seek_range_iter_inner<'a>(
+        &self,
+        lo: &[u8],
+        hi: Option<&[u8]>,
+        bloom_prefix: Option<&[u8]>,
+        batch_size: usize,
+        cancelled: &'a AtomicBool,
+    ) -> Result<SpineScanIter<'a>> {
+        if cancelled.load(Ordering::Relaxed) {
+            return Err(Error::Cancelled);
+        }
+        if hi.is_some_and(|h| lo >= h) {
+            return Ok(SpineScanIter {
+                inner: SpineScanInner::Empty,
+                cancelled,
+            });
+        }
+        let matching: Vec<&SpineRun> = self
+            .runs
+            .iter()
+            .filter(|r| r.may_overlap_range(lo, hi, bloom_prefix))
+            .collect();
+        if matching.is_empty() {
+            return Ok(SpineScanIter {
+                inner: SpineScanInner::Empty,
+                cancelled,
+            });
+        }
+        if matching.len() == 1
+            && let SpineRun::InMemory(mem) = matching[0]
+            && !mem.has_split_pieces
+        {
+            let start = binary_search_keys(&mem.keys, lo);
+            let end = match hi {
+                Some(h) => binary_search_keys(&mem.keys, h),
+                None => mem.keys.len(),
+            };
+            if start >= end {
+                return Ok(SpineScanIter {
+                    inner: SpineScanInner::Empty,
+                    cancelled,
+                });
+            }
+            return Ok(SpineScanIter {
+                inner: SpineScanInner::SingleMem {
+                    run: Arc::clone(mem),
+                    offset: start,
+                    end,
+                    target_batch_size: batch_size.max(1),
+                },
+                cancelled,
+            });
+        }
+        let sources: Vec<MergeRunSource> = matching
+            .into_iter()
+            .map(SpineRun::to_merge_source)
+            .collect();
+        let res = self
+            .memory
+            .reserve_with_kind("spine_range_cursor", ReservationKind::Spine, None);
+        let mut cursor = MergeCursor::new_for_range(
+            Arc::clone(&self.schema),
+            sources,
+            MergeMode::SpineConsolidate {
+                split_overflow_pieces: false,
+            },
+            batch_size.max(1),
+            lo,
+            hi,
+            bloom_prefix,
+            res,
+        )?;
+        let out_cap = (self.memory.limit_bytes() / 32).clamp(32 * 1024, 1024 * 1024);
+        cursor.set_output_limit(out_cap);
+        Ok(SpineScanIter {
+            inner: SpineScanInner::Merge(Box::new(cursor)),
+            cancelled,
+        })
+    }
+
+    /// Find the greatest surviving positive full key in `[lo, hi)` across all runs (summing
+    /// signed pieces across blocks and levels in checked `i128` before testing presence).
+    pub fn seek_le(
+        &self,
+        lo: &[u8],
+        hi: Option<&[u8]>,
+        bloom_prefix: Option<&[u8]>,
+        cancelled: &AtomicBool,
+    ) -> Result<Option<PredecessorHit>> {
+        self.seek_le_inner(lo, hi, bloom_prefix, false, cancelled)
+    }
+
+    /// Like [`Self::seek_le`], additionally returning the winning row's [`OwnedEncodedKeys`].
+    pub fn seek_le_keyed(
+        &self,
+        lo: &[u8],
+        hi: Option<&[u8]>,
+        bloom_prefix: Option<&[u8]>,
+        cancelled: &AtomicBool,
+    ) -> Result<Option<PredecessorHit>> {
+        self.seek_le_inner(lo, hi, bloom_prefix, true, cancelled)
+    }
+
+    fn seek_le_inner(
+        &self,
+        lo: &[u8],
+        hi: Option<&[u8]>,
+        bloom_prefix: Option<&[u8]>,
+        with_key: bool,
+        cancelled: &AtomicBool,
+    ) -> Result<Option<PredecessorHit>> {
+        if cancelled.load(Ordering::Relaxed) {
+            return Err(Error::Cancelled);
+        }
+        if hi.is_some_and(|h| lo >= h) {
+            return Ok(None);
+        }
+        let matching: Vec<&SpineRun> = self
+            .runs
+            .iter()
+            .filter(|r| r.may_overlap_range(lo, hi, bloom_prefix))
+            .collect();
+        if matching.is_empty() {
+            return Ok(None);
+        }
+        if matching.len() == 1
+            && let SpineRun::InMemory(mem) = matching[0]
+            && !mem.has_split_pieces
+        {
+            return single_mem_seek_le(mem, lo, hi, with_key);
+        }
+        let sources: Vec<MergeRunSource> = matching
+            .into_iter()
+            .map(SpineRun::to_merge_source)
+            .collect();
+        let res = self
+            .memory
+            .reserve_with_kind("spine_rev_cursor", ReservationKind::Spine, None);
+        let mut cursor = ReverseMergeCursor::new(
+            Arc::clone(&self.schema),
+            sources,
+            MergeMode::SpineConsolidate {
+                split_overflow_pieces: false,
+            },
+            res,
+        )?;
+        if with_key {
+            cursor.seek_le_keyed(lo, hi, bloom_prefix, cancelled)
+        } else {
+            cursor.seek_le(lo, hi, bloom_prefix, cancelled)
+        }
+    }
+
+    /// Construct a reusable seekable range cursor over this snapshot for repeated sorted range
+    /// lookups (band joins, rolling windows, next-timestamp checks) without re-allocating a
+    /// [`MergeCursor`] per probe.
+    pub(crate) fn reusable_range_cursor(&self, batch_size: usize) -> Result<SpineRangeCursor> {
+        self.reusable_range_cursor_with_account(batch_size, None)
+    }
+
+    /// Like [`Self::reusable_range_cursor`], charging merge buffers to `query_account` (`Olap`)
+    /// when provided.
+    pub(crate) fn reusable_range_cursor_with_account(
+        &self,
+        batch_size: usize,
+        query_account: Option<Arc<QueryMemoryAccount>>,
+    ) -> Result<SpineRangeCursor> {
+        let non_empty: Vec<&SpineRun> = self.runs.iter().filter(|r| !r.is_empty()).collect();
+        if non_empty.is_empty() {
+            return Ok(SpineRangeCursor::Empty);
+        }
+        if non_empty.len() == 1
+            && let SpineRun::InMemory(mem) = non_empty[0]
+            && !mem.has_split_pieces
+        {
+            return Ok(SpineRangeCursor::SingleMem {
+                run: Arc::clone(mem),
+                offset: 0,
+                end: 0,
+                target_batch_size: batch_size.max(1),
+            });
+        }
+        let sources: Vec<MergeRunSource> = non_empty
+            .into_iter()
+            .map(SpineRun::to_merge_source)
+            .collect();
+        let kind = if query_account.is_some() {
+            ReservationKind::Olap
+        } else {
+            ReservationKind::Spine
+        };
+        let res = self
+            .memory
+            .reserve_with_kind("spine_reusable_range_cursor", kind, query_account);
+        let mut cursor = MergeCursor::new_for_range(
+            Arc::clone(&self.schema),
+            sources,
+            MergeMode::SpineConsolidate {
+                split_overflow_pieces: false,
+            },
+            batch_size.max(1),
+            &[],
+            Some(&[]),
+            None,
+            res,
+        )?;
+        let out_cap = (self.memory.limit_bytes() / 32).clamp(32 * 1024, 1024 * 1024);
+        cursor.set_output_limit(out_cap);
+        Ok(SpineRangeCursor::Merge(Box::new(cursor)))
+    }
+
+    /// Construct a reusable reverse predecessor cursor over this snapshot for repeated `seek_le`
+    /// lookups (e.g., ASOF joins) while parking decoded disk blocks across consecutive probes.
+    pub(crate) fn reusable_predecessor_cursor(&self) -> Result<SpinePredecessorCursor> {
+        self.reusable_predecessor_cursor_with_account(None)
+    }
+
+    /// Like [`Self::reusable_predecessor_cursor`], charging reverse merge buffers to
+    /// `query_account` (`Olap`) when provided.
+    pub(crate) fn reusable_predecessor_cursor_with_account(
+        &self,
+        query_account: Option<Arc<QueryMemoryAccount>>,
+    ) -> Result<SpinePredecessorCursor> {
+        let non_empty: Vec<&SpineRun> = self.runs.iter().filter(|r| !r.is_empty()).collect();
+        if non_empty.is_empty() {
+            return Ok(SpinePredecessorCursor::Empty);
+        }
+        if non_empty.len() == 1
+            && let SpineRun::InMemory(mem) = non_empty[0]
+            && !mem.has_split_pieces
+        {
+            return Ok(SpinePredecessorCursor::SingleMem {
+                run: Arc::clone(mem),
+            });
+        }
+        let sources: Vec<MergeRunSource> = non_empty
+            .into_iter()
+            .map(SpineRun::to_merge_source)
+            .collect();
+        let kind = if query_account.is_some() {
+            ReservationKind::Olap
+        } else {
+            ReservationKind::Spine
+        };
+        let res = self
+            .memory
+            .reserve_with_kind("spine_reusable_rev_cursor", kind, query_account);
+        let cursor = ReverseMergeCursor::new(
+            Arc::clone(&self.schema),
+            sources,
+            MergeMode::SpineConsolidate {
+                split_overflow_pieces: false,
+            },
+            res,
+        )?;
+        Ok(SpinePredecessorCursor::Reverse(Box::new(cursor)))
+    }
+
+    /// Find the next distinct live non-NULL timestamp strictly after `after_ts` in sort order
+    /// (`> after_ts` when `dir.asc`, `< after_ts` when `!dir.asc`) under `prefix` (or the first
+    /// live non-NULL timestamp under `prefix` when `after_ts` is `None`).
+    pub fn next_live_timestamp(
+        &self,
+        prefix: &[u8],
+        dir: SortKeyDir,
+        after_ts: Option<i64>,
+        bloom_compatible: bool,
+        cancelled: &AtomicBool,
+    ) -> Result<Option<i64>> {
+        let bound_val = after_ts.map(crate::types::Value::Timestamp);
+        let range = if dir.asc {
+            crate::exec::keys::encode_temporal_bounds(
+                prefix,
+                dir,
+                bound_val.as_ref().map(|v| (v, false)),
+                None,
+                bloom_compatible,
+            )
+        } else {
+            crate::exec::keys::encode_temporal_bounds(
+                prefix,
+                dir,
+                None,
+                bound_val.as_ref().map(|v| (v, false)),
+                bloom_compatible,
+            )
+        };
+        let Some(range) = range else {
+            return Ok(None);
+        };
+        let mut iter = self.seek_range_iter_inner(
+            &range.lo,
+            range.hi.as_deref(),
+            range.bloom_prefix.as_deref(),
+            16,
+            cancelled,
+        )?;
+        while let Some((eb, keys)) = iter.next_batch()? {
+            let ws = eb.weights_slice();
+            for r in 0..eb.num_rows() {
+                if ws.map_or(1, |s| s[r]) > 0 {
+                    return crate::exec::keys::decode_ordered_timestamp_at(
+                        keys.key_at(r),
+                        prefix.len(),
+                        dir.asc,
+                    );
+                }
+            }
+        }
+        Ok(None)
+    }
+
     /// Exact consolidated weight (`i128`) for `full_key` across all in-memory and on-disk runs,
     /// summing any signed pieces spanning runs or block boundaries.
     pub fn get_exact_weight(&self, full_key: &[u8]) -> Result<i128> {
@@ -317,6 +669,13 @@ impl SpineSnapshot {
     /// Construct a reusable sorted-key weight prober that caches decoded disk blocks across
     /// consecutive sorted probes (converting N point reads into one forward block sweep).
     pub(crate) fn weight_probe(&self) -> SpineWeightProbe {
+        self.weight_probe_with_account(None)
+    }
+
+    pub(crate) fn weight_probe_with_account(
+        &self,
+        query_account: Option<Arc<QueryMemoryAccount>>,
+    ) -> SpineWeightProbe {
         let runs = self
             .runs
             .iter()
@@ -336,6 +695,7 @@ impl SpineSnapshot {
         SpineWeightProbe {
             runs,
             memory: Arc::clone(&self.memory),
+            query_account,
         }
     }
 

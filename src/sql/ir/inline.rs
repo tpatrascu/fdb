@@ -11,6 +11,27 @@ pub(crate) fn inline_single_view_scan(
     }
     let map_col = |c: ColId| -> ColId { col_map.get(&c).copied().unwrap_or(c) };
 
+    // Remap recursive CTE owner IDs so multiple inlined views never collide.
+    let mut next_cte_id: u32 = dst
+        .nodes
+        .iter()
+        .filter_map(|n| match n {
+            RelNode::RecursiveCte { cte_id, .. } | RelNode::RecursiveSelfRef { cte_id, .. } => {
+                Some(cte_id.0.saturating_add(1))
+            }
+            _ => None,
+        })
+        .max()
+        .unwrap_or(0);
+    let mut cte_map: BTreeMap<CteId, CteId> = BTreeMap::new();
+    let mut map_cte = |id: CteId| -> CteId {
+        *cte_map.entry(id).or_insert_with(|| {
+            let fresh = CteId(next_cte_id);
+            next_cte_id = next_cte_id.saturating_add(1);
+            fresh
+        })
+    };
+
     let mut node_map: BTreeMap<NodeId, NodeId> = BTreeMap::new();
     let up_topo = up_graph.topological_order()?;
     for up_nid in up_topo {
@@ -110,6 +131,7 @@ pub(crate) fn inline_single_view_scan(
                 mark_col,
                 eq_keys,
                 residual,
+                range_pred,
             } => RelNode::Join {
                 left: node_map[left],
                 right: node_map[right],
@@ -124,6 +146,7 @@ pub(crate) fn inline_single_view_scan(
                     })
                     .collect(),
                 residual: residual.iter().map(|r| r.remap_cols(&col_map)).collect(),
+                range_pred: range_pred.as_ref().map(|rp| rp.remap_cols(&col_map)),
             },
             RelNode::Aggregate {
                 input,
@@ -168,6 +191,23 @@ pub(crate) fn inline_single_view_scan(
                 limit: limit.as_ref().map(|e| e.remap_cols(&col_map)),
                 offset: offset.as_ref().map(|e| e.remap_cols(&col_map)),
             },
+            RelNode::RecursiveCte {
+                cte_id,
+                base,
+                step,
+                distinct,
+                output_cols,
+            } => RelNode::RecursiveCte {
+                cte_id: map_cte(*cte_id),
+                base: node_map[base],
+                step: node_map[step],
+                distinct: *distinct,
+                output_cols: output_cols.iter().map(|&c| map_col(c)).collect(),
+            },
+            RelNode::RecursiveSelfRef { cte_id, cols } => RelNode::RecursiveSelfRef {
+                cte_id: map_cte(*cte_id),
+                cols: cols.iter().map(|&c| map_col(c)).collect(),
+            },
             RelNode::Apply {
                 outer,
                 inner,
@@ -198,6 +238,12 @@ pub(crate) fn inline_single_view_scan(
         };
         let new_nid = dst.add_node(cloned);
         node_map.insert(up_nid, new_nid);
+    }
+
+    for (old_cte, new_cte) in cte_map {
+        if let Some(name) = up_graph.cte_names.get(&old_cte) {
+            dst.cte_names.insert(new_cte, name.clone());
+        }
     }
 
     Ok((

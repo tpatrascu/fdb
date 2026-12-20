@@ -277,7 +277,10 @@ pub(super) fn bind_update(db: &Database, upd: ast::Update) -> Result<BoundUpdate
     let rel = bind_table_factor_dml(db, upd.table.relation, 0)?;
     let table_id = match rel.source {
         BoundSource::Table(tid) => tid,
-        BoundSource::View { .. } | BoundSource::Cte(_) | BoundSource::Derived(_) => {
+        BoundSource::View { .. }
+        | BoundSource::Cte(_)
+        | BoundSource::RecursiveSelf(_)
+        | BoundSource::Derived(_) => {
             return Err(Error::SqlPlan(format!("cannot UPDATE '{}'", rel.name)));
         }
     };
@@ -353,7 +356,10 @@ pub(super) fn bind_delete(db: &Database, del: ast::Delete) -> Result<BoundDelete
     let rel = bind_table_factor_dml(db, from_tables.into_iter().next().unwrap().relation, 0)?;
     let table_id = match rel.source {
         BoundSource::Table(tid) => tid,
-        BoundSource::View { .. } | BoundSource::Cte(_) | BoundSource::Derived(_) => {
+        BoundSource::View { .. }
+        | BoundSource::Cte(_)
+        | BoundSource::RecursiveSelf(_)
+        | BoundSource::Derived(_) => {
             return Err(Error::SqlPlan(format!("cannot DELETE from '{}'", rel.name)));
         }
     };

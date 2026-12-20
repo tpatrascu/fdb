@@ -15,6 +15,7 @@ pub(super) fn partition_and_sort(
     order_by: &[SortKeySpec],
     params: &[Value],
     ctx: Option<&ExecContext<'_>>,
+    tie_rows: bool,
 ) -> Result<(
     ExecBatch,
     Vec<PartitionSpan>,
@@ -113,19 +114,39 @@ pub(super) fn partition_and_sort(
         Ok(Ordering::Equal)
     };
 
+    let ties = if tie_rows {
+        if let Some(memory) = memory.as_mut() {
+            memory.try_grow(
+                exec_batch_memory_bytes(input_batch)
+                    .saturating_mul(3)
+                    .saturating_add(n * 48),
+            )?;
+        }
+        Some(crate::index::key::encode_row_key_columns(
+            &input_batch.batch,
+        )?)
+    } else {
+        None
+    };
+    let tie = |a: u32, b: u32| {
+        ties.as_ref()
+            .map_or(Ordering::Equal, |t| t[a as usize].cmp(&t[b as usize]))
+    };
     let compare_part = |a: u32, b: u32| part_keys[a as usize].cmp(&part_keys[b as usize]);
     if has_dynamic {
         try_sort_by(&mut perm, |a, b| {
             let part_order = compare_part(a, b);
             if part_order == Ordering::Equal {
-                compare_order(a as usize, b as usize)
+                compare_order(a as usize, b as usize).map(|o| o.then_with(|| tie(a, b)))
             } else {
                 Ok(part_order)
             }
         })?;
     } else {
         perm.sort_by(|&a, &b| {
-            compare_part(a, b).then_with(|| ord_keys[a as usize].cmp(&ord_keys[b as usize]))
+            compare_part(a, b)
+                .then_with(|| ord_keys[a as usize].cmp(&ord_keys[b as usize]))
+                .then_with(|| tie(a, b))
         });
     }
 
@@ -381,20 +402,23 @@ pub(super) fn resolve_frame_bounds(
             };
             (lo, hi)
         }
-        WindowFrameUnits::Range => {
-            let lo = match frame.start {
-                WindowFrameBoundSpec::UnboundedPreceding => 0,
-                WindowFrameBoundSpec::CurrentRow => i128::from(peer_start_local as u64),
-                WindowFrameBoundSpec::UnboundedFollowing => last,
-                _ => 0,
+        WindowFrameUnits::Range | WindowFrameUnits::RangeMicros => {
+            // Offset frames receive their precomputed endpoints here.
+            let lo = if frame.start == WindowFrameBoundSpec::UnboundedPreceding
+                && !frame.has_range_offset()
+            {
+                0
+            } else {
+                peer_start_local
             };
-            let hi = match frame.end {
-                WindowFrameBoundSpec::UnboundedPreceding => 0,
-                WindowFrameBoundSpec::CurrentRow => i128::from(peer_end_local as u64),
-                WindowFrameBoundSpec::UnboundedFollowing => last,
-                _ => last,
+            let hi = if frame.end == WindowFrameBoundSpec::UnboundedFollowing
+                && !frame.has_range_offset()
+            {
+                part_len - 1
+            } else {
+                peer_end_local
             };
-            (lo, hi)
+            (lo as i128, hi as i128)
         }
     };
     if lo > hi || lo > last || hi < 0 {
@@ -847,7 +871,6 @@ fn eval_window_min_max(
     } else {
         Ordering::Greater
     };
-    let is_unbounded_prefix = matches!(wf.frame.start, WindowFrameBoundSpec::UnboundedPreceding);
     let arr = if expr_array_may_fail(&wf.args[0], wf.output_type) {
         let active = frame_active_rows(wf.frame, n, partitions, peer_start, peer_end);
         eval_array_active_mask(&wf.args[0], sorted_batch, &active, params, wf.output_type)?
@@ -903,46 +926,30 @@ fn eval_window_min_max(
 
     for span in partitions {
         let part_len = span.end - span.start;
-        if is_unbounded_prefix {
-            let mut best: Option<usize> = None;
-            let mut cursor = 0usize;
-            for pos in 0..part_len {
-                let g = span.start + pos;
-                let Some((_, hi_u)) =
-                    resolve_frame_bounds(wf.frame, pos, part_len, peer_start[g], peer_end[g])
-                else {
-                    continue;
-                };
-                while cursor <= hi_u {
-                    let cg = span.start + cursor;
-                    if !arr.is_null(cg) && best.is_none_or(|b| cmp_at(cg, b) == want) {
-                        best = Some(cg);
-                    }
-                    cursor += 1;
-                }
-                pick_idx[g] = best
-                    .map(|b| checked_row_count_u32(b, "window min/max target"))
-                    .transpose()?;
+        let mut queue = VecDeque::new();
+        let mut next = 0;
+        for pos in 0..part_len {
+            let g = span.start + pos;
+            let Some((lo, hi)) =
+                resolve_frame_bounds(wf.frame, pos, part_len, peer_start[g], peer_end[g])
+            else {
+                continue;
+            };
+            while queue.front().is_some_and(|&i| i < span.start + lo) {
+                queue.pop_front();
             }
-        } else {
-            for pos in 0..part_len {
-                let g = span.start + pos;
-                let Some((lo_u, hi_u)) =
-                    resolve_frame_bounds(wf.frame, pos, part_len, peer_start[g], peer_end[g])
-                else {
-                    continue;
-                };
-                let mut best: Option<usize> = None;
-                for p in lo_u..=hi_u {
-                    let pg = span.start + p;
-                    if !arr.is_null(pg) && best.is_none_or(|b| cmp_at(pg, b) == want) {
-                        best = Some(pg);
+            next = next.max(lo);
+            while next <= hi {
+                let i = span.start + next;
+                if !arr.is_null(i) {
+                    while queue.back().is_some_and(|&j| cmp_at(i, j) == want) {
+                        queue.pop_back();
                     }
+                    queue.push_back(i);
                 }
-                pick_idx[g] = best
-                    .map(|b| checked_row_count_u32(b, "window min/max target"))
-                    .transpose()?;
+                next += 1;
             }
+            pick_idx[g] = queue.front().map(|&i| i as u32);
         }
     }
 

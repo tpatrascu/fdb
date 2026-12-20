@@ -30,7 +30,9 @@ pub use memory::{
     ReservationKind, exec_batch_memory_bytes, record_batch_memory_bytes,
 };
 pub(crate) use memory::{logical_exec_batch_bytes, logical_record_batch_bytes};
-pub use merge::{MergeCursor, MergeMode, MergeRunSource, reduce_sorted_runs};
+pub use merge::{
+    MergeCursor, MergeMode, MergeRunSource, PredecessorHit, ReverseMergeCursor, reduce_sorted_runs,
+};
 pub use run_file::{
     BlockIndexEntry, BlockedBloomFilter, BloomKeyExtractor, DEFAULT_MAX_OPEN_RUN_FDS,
     JOIN_NULL_SENTINEL, RUN_FLAG_HAS_BLOOM, RUN_FLAG_HAS_DESCRIPTOR_CRC, RUN_FLAG_HAS_WEIGHTS,

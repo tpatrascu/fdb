@@ -1,7 +1,11 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use fdb::{Database, DbConfig, Error, SqlResult, SqlSession, Value};
+use fdb::exec::extract_value_at;
+use fdb::{
+    CdcEntry, CdcReadEvent, CdcSubscription, CdcTableSubscription, Database, DbConfig, Error,
+    SqlResult, SqlSession, Value, ViewRefreshMode,
+};
 
 fn session(tag: &str) -> (PathBuf, SqlSession) {
     let path = std::env::temp_dir().join(format!("fdb_sql_numeric_{tag}_{}", std::process::id()));
@@ -431,6 +435,367 @@ fn unsigned_bigint_aliases_preserve_the_full_range() {
             );
         }
     }
+    drop(s);
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+#[test]
+fn interval_literals_and_checked_timestamp_arithmetic_gate() {
+    let (path, mut s) = session("interval_ts_arith");
+
+    // 1. §13.1 literals, singular/plural units, single-field qualifiers, negative & fractional values,
+    //    and both i64 limits.
+    assert_eq!(
+        query(
+            &mut s,
+            "SELECT \
+                INTERVAL '1 hour', \
+                INTERVAL '30 seconds', \
+                INTERVAL '7 days', \
+                -INTERVAL '2 minutes', \
+                INTERVAL '-1.5 seconds', \
+                INTERVAL '+250 milliseconds', \
+                INTERVAL '0.125 days', \
+                INTERVAL '1.000 microseconds', \
+                INTERVAL '30' SECOND, \
+                INTERVAL 30 SECOND, \
+                INTERVAL -30 SECOND, \
+                INTERVAL '1.5' HOUR, \
+                INTERVAL '9223372036854775807 microseconds', \
+                INTERVAL '-9223372036854775808 microseconds'"
+        ),
+        vec![vec![
+            Value::Int64(3_600_000_000),
+            Value::Int64(30_000_000),
+            Value::Int64(604_800_000_000),
+            Value::Int64(-120_000_000),
+            Value::Int64(-1_500_000),
+            Value::Int64(250_000),
+            Value::Int64(10_800_000_000),
+            Value::Int64(1),
+            Value::Int64(30_000_000),
+            Value::Int64(30_000_000),
+            Value::Int64(-30_000_000),
+            Value::Int64(5_400_000_000),
+            Value::Int64(i64::MAX),
+            Value::Int64(i64::MIN),
+        ]]
+    );
+
+    // 2. Pre-epoch arithmetic, direct subtraction with i64::MIN, duration ± duration,
+    //    duration + ts, ts1 - ts2, and typed NULLs.
+    assert_eq!(
+        query(
+            &mut s,
+            "SELECT \
+                TIMESTAMP '1969-12-31 23:59:59' + INTERVAL '2 seconds', \
+                INTERVAL '2 seconds' + TIMESTAMP '1969-12-31 23:59:59', \
+                TIMESTAMP '1970-01-01 00:00:01' - INTERVAL '2 seconds', \
+                TIMESTAMP '1970-01-01 00:00:01' - TIMESTAMP '1969-12-31 23:59:59', \
+                INTERVAL '1 minute' + INTERVAL '30 seconds', \
+                INTERVAL '1 minute' - INTERVAL '90 seconds', \
+                CAST(-1 AS TIMESTAMP) - INTERVAL '-9223372036854775808 microseconds', \
+                CAST('-9223372036854775808' AS TIMESTAMP) - INTERVAL '-9223372036854775808 microseconds', \
+                CAST(NULL AS TIMESTAMP) + INTERVAL '1 hour', \
+                CAST(NULL AS TIMESTAMP) - INTERVAL '1 hour', \
+                TIMESTAMP '1970-01-01 00:00:00' - CAST(NULL AS TIMESTAMP), \
+                TIMESTAMP '1970-01-01 00:00:00' + COALESCE(NULL, INTERVAL '5 seconds'), \
+                TIMESTAMP '1970-01-01 00:00:00' + CASE WHEN false THEN INTERVAL '1 second' ELSE NULL END"
+        ),
+        vec![vec![
+            Value::Timestamp(1_000_000),
+            Value::Timestamp(1_000_000),
+            Value::Timestamp(-1_000_000),
+            Value::Int64(2_000_000),
+            Value::Int64(90_000_000),
+            Value::Int64(-30_000_000),
+            Value::Timestamp(i64::MAX),
+            Value::Timestamp(0),
+            Value::Null,
+            Value::Null,
+            Value::Null,
+            Value::Timestamp(5_000_000),
+            Value::Null,
+        ]]
+    );
+
+    // 3. CTE, subquery, and CASE/COALESCE duration-to-BIGINT exposure rules.
+    assert_eq!(
+        query(
+            &mut s,
+            "WITH d AS (SELECT INTERVAL '1 minute' AS dur) \
+             SELECT dur + 1, CASE WHEN dur > 0 THEN INTERVAL '2 seconds' ELSE 0 END \
+             FROM d"
+        ),
+        vec![vec![Value::Int64(60_000_001), Value::Int64(2_000_000)]]
+    );
+
+    // 4. Bind-time rejections (invalid literals, units, types, ambiguous params).
+    let invalid_sql = [
+        "SELECT INTERVAL '0.5 microseconds'",
+        "SELECT INTERVAL '0.0005 milliseconds'",
+        "SELECT INTERVAL '1 month'",
+        "SELECT INTERVAL '1 year'",
+        "SELECT INTERVAL '1 week'",
+        "SELECT INTERVAL '1 day 2 hours'",
+        "SELECT INTERVAL '1' DAY TO SECOND",
+        "SELECT INTERVAL '1' SECOND(3)",
+        "SELECT INTERVAL '9223372036854775808 microseconds'",
+        "SELECT INTERVAL '-9223372036854775809 microseconds'",
+        "SELECT INTERVAL '106751992 days'",
+        "SELECT TIMESTAMP '1970-01-01 00:00:00' + 1",
+        "SELECT 1 + TIMESTAMP '1970-01-01 00:00:00'",
+        "SELECT TIMESTAMP '1970-01-01 00:00:00' + TIMESTAMP '1970-01-01 00:00:00'",
+        "SELECT TIMESTAMP '1970-01-01 00:00:00' - 1",
+        "SELECT INTERVAL '1 minute' - TIMESTAMP '1970-01-01 00:00:00'",
+        "SELECT INTERVAL '1 minute' + 1",
+        "SELECT INTERVAL '1 minute' * 2",
+        "CREATE TABLE bad_iv (d INTERVAL)",
+        "SELECT CAST(1 AS INTERVAL)",
+        "SELECT TIMESTAMP '1970-01-01 00:00:00' + $1",
+        "SELECT TIMESTAMP '1970-01-01 00:00:00' - $1",
+        "SELECT $1 + INTERVAL '1 hour'",
+        "SELECT $1 - INTERVAL '1 hour'",
+        "WITH d AS (SELECT INTERVAL '1 minute' AS dur) SELECT TIMESTAMP '1970-01-01 00:00:00' + dur FROM d",
+        "SELECT TIMESTAMP '1970-01-01 00:00:00' + CASE WHEN true THEN INTERVAL '1 second' ELSE 0 END",
+    ];
+    for bad in invalid_sql {
+        assert!(
+            matches!(s.execute(bad), Err(Error::SqlPlan(_))),
+            "expected SqlPlan error for: {bad}"
+        );
+    }
+
+    // 5. Table for point, prepared, DML, grouped, short-circuit, vector, CDC, and MV checks.
+    s.execute(
+        "CREATE TABLE events (id BIGINT PRIMARY KEY, ok BOOL, ts TIMESTAMP, ts2 TIMESTAMP, note VARCHAR)",
+    )
+    .unwrap();
+    s.execute(
+        "INSERT INTO events VALUES \
+            (1, true, TIMESTAMP '1970-01-01 00:00:00' + INTERVAL '1 hour', TIMESTAMP '1970-01-01 00:00:00', 'ok1'), \
+            (2, false, CAST(9223372036854775807 AS TIMESTAMP), TIMESTAMP '1970-01-01 00:00:00', 'max_ts'), \
+            (3, true, TIMESTAMP '1969-12-31 23:59:30', TIMESTAMP '1970-01-01 00:00:00', 'pre_epoch'), \
+            (4, true, NULL, TIMESTAMP '1970-01-01 00:00:00', 'null_ts')",
+    )
+    .unwrap();
+
+    // Dynamic interval text rejected against real column too.
+    assert!(matches!(
+        s.execute("SELECT INTERVAL note SECOND FROM events"),
+        Err(Error::SqlPlan(_))
+    ));
+
+    // Selected-out overflow in AND, OR, CASE, COALESCE, plus constant overflow kept un-folded for inactive branch.
+    assert_eq!(
+        query(
+            &mut s,
+            "SELECT id, \
+                CASE WHEN ok THEN ts + INTERVAL '30 seconds' ELSE TIMESTAMP '1970-01-01 00:00:00' END, \
+                COALESCE(CASE WHEN ok THEN NULL ELSE TIMESTAMP '1970-01-01 00:00:00' END, ts + INTERVAL '30 seconds'), \
+                CASE WHEN false THEN -INTERVAL '-9223372036854775808 microseconds' ELSE INTERVAL '1 second' END \
+             FROM events \
+             WHERE ok AND (ts + INTERVAL '1 hour' > TIMESTAMP '1969-01-01 00:00:00') \
+             ORDER BY id"
+        ),
+        vec![
+            vec![
+                Value::Int64(1),
+                Value::Timestamp(3_630_000_000),
+                Value::Timestamp(3_630_000_000),
+                Value::Int64(1_000_000),
+            ],
+            vec![
+                Value::Int64(3),
+                Value::Timestamp(0),
+                Value::Timestamp(0),
+                Value::Int64(1_000_000),
+            ],
+        ]
+    );
+    assert_eq!(
+        query(
+            &mut s,
+            "SELECT id FROM events WHERE (NOT ok) OR (ts + INTERVAL '1 hour' > TIMESTAMP '1970-01-01 00:00:00') ORDER BY id"
+        ),
+        vec![
+            vec![Value::Int64(1)],
+            vec![Value::Int64(2)],
+            vec![Value::Int64(3)],
+        ]
+    );
+
+    // Active overflow fails with SqlExec.
+    assert!(matches!(
+        s.execute("SELECT ts + INTERVAL '1 microsecond' FROM events WHERE id = 2"),
+        Err(Error::SqlExec(_))
+    ));
+
+    // Point PK lookup vs vector query vs prepared statement (with explicit CAST($1 AS TIMESTAMP)).
+    let point = query(
+        &mut s,
+        "SELECT ts + INTERVAL '30 seconds', ts - ts2 FROM events WHERE id = 1",
+    );
+    let vector = query(
+        &mut s,
+        "SELECT ts + INTERVAL '30 seconds', ts - ts2 FROM events WHERE id + 0 = 1",
+    );
+    assert_eq!(point, vector);
+    assert_eq!(
+        point,
+        vec![vec![
+            Value::Timestamp(3_630_000_000),
+            Value::Int64(3_600_000_000),
+        ]]
+    );
+
+    let prep = s
+        .prepare(
+            "SELECT id, CAST($1 AS TIMESTAMP) + INTERVAL '1 minute', ts - CAST($1 AS TIMESTAMP) \
+             FROM events WHERE id = 1",
+        )
+        .unwrap();
+    assert_eq!(
+        rows(
+            s.execute_prepared(&prep, &[Value::Timestamp(1_000_000)])
+                .unwrap()
+        ),
+        vec![vec![
+            Value::Int64(1),
+            Value::Timestamp(61_000_000),
+            Value::Int64(3_599_000_000),
+        ]]
+    );
+
+    // Grouped expressions with intervals & timestamps.
+    assert_eq!(
+        query(
+            &mut s,
+            "SELECT MAX(ts) - MIN(ts), MIN(ts) + INTERVAL '30 seconds' FROM events WHERE ok"
+        ),
+        vec![vec![Value::Int64(3_630_000_000), Value::Timestamp(0),]]
+    );
+
+    // DML UPDATE + RETURNING with INTERVAL.
+    assert_eq!(
+        query(
+            &mut s,
+            "UPDATE events SET ts = ts + INTERVAL '30 seconds' WHERE id = 3 RETURNING id, ts"
+        ),
+        vec![vec![Value::Int64(3), Value::Timestamp(0)]]
+    );
+
+    // CDC scoped slot predicate with INTERVAL arithmetic.
+    let db = s.db().clone();
+    let tid = db.table_id("events").unwrap();
+    let (_slot, snap) = db
+        .create_cdc_slot_with_snapshot(
+            "iv_pred",
+            CdcSubscription::Tables(vec![CdcTableSubscription {
+                table_id: tid,
+                predicate: Some(
+                    "ok AND (ts + INTERVAL '1 hour' >= TIMESTAMP '1970-01-01 01:00:00')".into(),
+                ),
+            }]),
+        )
+        .unwrap();
+    let mut snap_ids: Vec<i64> = Vec::new();
+    snap.scan(|_, delta| {
+        let weights = delta.weights_slice();
+        for r in 0..delta.num_rows() {
+            if weights.map_or(1, |w| w[r]) > 0
+                && let Value::Int64(id) = extract_value_at(delta.batch.column(0).as_ref(), r)?
+            {
+                snap_ids.push(id);
+            }
+        }
+        Ok(())
+    })
+    .unwrap()
+    .complete()
+    .unwrap();
+    snap_ids.sort();
+    assert_eq!(snap_ids, vec![1, 3]);
+
+    // SYNC and ASYNC materialized views with INTERVAL + TIMESTAMP arithmetic.
+    let view_sql = "SELECT id, ts + INTERVAL '1 minute' AS ts_plus, ts - ts2 AS age_us \
+                    FROM events WHERE ok";
+    db.create_materialized_view("mv_sync", view_sql, ViewRefreshMode::Sync)
+        .unwrap();
+    db.create_materialized_view("mv_async", view_sql, ViewRefreshMode::Async)
+        .unwrap();
+
+    // Insert a valid row and verify CDC predicate + both views match SQL.
+    s.execute(
+        "INSERT INTO events VALUES (5, true, TIMESTAMP '1970-01-01 00:02:00', TIMESTAMP '1970-01-01 00:00:00', 'five')",
+    )
+    .unwrap();
+    let head = db.latest_commit_ts();
+    db.wait_for_view_commit_ts("mv_async", head, Some(std::time::Duration::from_secs(5)))
+        .unwrap();
+    let expected = query(&mut s, &format!("{view_sql} ORDER BY id"));
+    assert_eq!(
+        query(
+            &mut s,
+            "SELECT id, ts_plus, age_us FROM mv_sync ORDER BY id"
+        ),
+        expected
+    );
+    assert_eq!(
+        query(
+            &mut s,
+            "SELECT id, ts_plus, age_us FROM mv_async ORDER BY id"
+        ),
+        expected
+    );
+
+    let mut reader = db.open_cdc_slot("iv_pred").unwrap();
+    let mut saw_id5 = false;
+    while let Some(ev) = reader.next_event().unwrap() {
+        if let CdcReadEvent::Batch(batch) = ev {
+            for entry in batch.entries {
+                if let CdcEntry::ZSetDelta { delta, .. } = entry {
+                    let weights = delta.weights_slice();
+                    for r in 0..delta.num_rows() {
+                        if extract_value_at(delta.batch.column(0).as_ref(), r).unwrap()
+                            == Value::Int64(5)
+                            && weights.map_or(1, |w| w[r]) == 1
+                        {
+                            saw_id5 = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert!(saw_id5, "expected CDC slot predicate to emit row 5");
+
+    // Failed SYNC view expression must abort the transaction before commit (table & view unchanged).
+    let before_table = query(&mut s, "SELECT id FROM events ORDER BY id");
+    let before_view = query(
+        &mut s,
+        "SELECT id, ts_plus, age_us FROM mv_sync ORDER BY id",
+    );
+    let err = s.execute(
+        "INSERT INTO events VALUES (6, true, CAST(9223372036854775807 AS TIMESTAMP), TIMESTAMP '1970-01-01 00:00:00', 'boom')",
+    );
+    assert!(
+        matches!(err, Err(Error::SqlExec(_))),
+        "expected overflow in sync view to abort commit, got {err:?}"
+    );
+    assert_eq!(
+        query(&mut s, "SELECT id FROM events ORDER BY id"),
+        before_table
+    );
+    assert_eq!(
+        query(
+            &mut s,
+            "SELECT id, ts_plus, age_us FROM mv_sync ORDER BY id"
+        ),
+        before_view
+    );
+
+    drop(reader);
     drop(s);
     std::fs::remove_dir_all(path).unwrap();
 }

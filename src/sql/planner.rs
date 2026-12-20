@@ -10,7 +10,9 @@ use arrow_schema::{Field, Schema, SchemaRef};
 
 use crate::db::Database;
 use crate::error::{Error, Result};
+use crate::exec::join_core::{Comparison, resolve_join_key_pair};
 use crate::exec::pipeline::agg::VecAggSpec;
+use crate::exec::pipeline::join::{BandBounds, TemporalJoinMode};
 use crate::exec::pipeline::plan::{
     OpDesc, PipelinePlan, PipelineStageDesc, SinkDesc, SourceDesc, StreamingStageDesc,
 };
@@ -26,7 +28,8 @@ use crate::sql::binder::{
 use crate::sql::expr::{BinaryOp, BoundExpr, combine_conjuncts, split_conjuncts};
 use crate::sql::ir::lower::lower_query;
 use crate::sql::ir::{
-    ColId, JoinEqKey, MirExpr, MirRowIdBounds, NodeId, PlanGraph, RelNode, TableColRef,
+    ColId, JoinEqKey, MirExpr, MirRowIdBounds, NodeId, PlanGraph, RangeJoinMode, RangeJoinPred,
+    RelNode, TableColRef,
 };
 use crate::sql::opt::access_path::{
     IndexCandidate, extract_row_id_point_lookup as mir_extract_row_id_point_lookup, pick_index,
@@ -36,7 +39,7 @@ use crate::sql::opt::stats::TableStatsProvider;
 use crate::sql::opt::{self, stats};
 use crate::sql::types::ColumnMeta;
 use crate::sql::views::{explain_dbsp_query, view_columns};
-use crate::types::{ColumnDef, DataType, IndexId, TableId, TableSchema, ViewId};
+use crate::types::{ColumnDef, DataType, IndexId, TableId, TableSchema, Value, ViewId};
 
 #[derive(Debug, Clone)]
 pub struct PreparedStatement {
@@ -675,6 +678,7 @@ struct PhysicalLowerer<'a> {
     num_spools: usize,
     num_hash_joins: usize,
     num_nljs: usize,
+    num_temporal_joins: usize,
     spool_ids: BTreeMap<NodeId, (usize, Vec<ColId>, bool)>,
 }
 
@@ -699,12 +703,16 @@ fn lower_graph_to_pipeline_plan(
         num_spools: 0,
         num_hash_joins: 0,
         num_nljs: 0,
+        num_temporal_joins: 0,
         spool_ids: BTreeMap::new(),
     };
 
-    // Materialize shared DAG nodes (`ref_count > 1`, excluding root) in topological order.
+    // Materialize shared DAG nodes (`ref_count > 1`, excluding root and self-dependent step
+    // nodes that live inside a recursive driver) in topological order.
+    let rec_dependent = graph.all_recursive_dependent_nodes()?;
     for &id in &topo {
-        if id != graph.root && lowerer.ref_counts[id.0 as usize] > 1 {
+        if id != graph.root && lowerer.ref_counts[id.0 as usize] > 1 && !rec_dependent.contains(&id)
+        {
             let (stage, cols) = lowerer.lower_node_uncached(id, None)?;
             // A breaker (`Aggregate`/`Distinct`/`Window`/`Sort`/`TopK`) already lowers to a
             // bare `SpoolSource` over its own output spool, and any number of consumers can
@@ -752,6 +760,7 @@ fn lower_graph_to_pipeline_plan(
         num_spools: lowerer.num_spools,
         num_hash_joins: lowerer.num_hash_joins,
         num_nljs: lowerer.num_nljs,
+        num_temporal_joins: lowerer.num_temporal_joins,
         stages: lowerer.stages,
         final_stage,
         output_schema,
@@ -781,6 +790,12 @@ impl<'a> PhysicalLowerer<'a> {
     fn alloc_nlj(&mut self) -> usize {
         let id = self.num_nljs;
         self.num_nljs += 1;
+        id
+    }
+
+    fn alloc_temporal_join(&mut self) -> usize {
+        let id = self.num_temporal_joins;
+        self.num_temporal_joins += 1;
         id
     }
 
@@ -1203,7 +1218,16 @@ impl<'a> PhysicalLowerer<'a> {
                 mark_col,
                 eq_keys,
                 residual,
-            } => self.lower_join(*left, *right, *kind, *mark_col, eq_keys, residual),
+                range_pred,
+            } => self.lower_join(
+                *left,
+                *right,
+                *kind,
+                *mark_col,
+                eq_keys,
+                residual,
+                range_pred.as_ref(),
+            ),
             RelNode::Aggregate {
                 input,
                 group_by,
@@ -1413,6 +1437,159 @@ impl<'a> PhysicalLowerer<'a> {
                     Ok((stage, cols))
                 }
             }
+            RelNode::RecursiveCte {
+                cte_id,
+                base,
+                step,
+                distinct,
+                output_cols,
+            } => {
+                let cte_id = *cte_id;
+                let base = *base;
+                let step = *step;
+                let distinct = *distinct;
+                let output_cols = output_cols.clone();
+                let split = self.graph.split_recursive_step(id)?;
+
+                // 1. Materialize every maximal independent captured input once in the outer plan.
+                let mut captured_outer_spools = Vec::with_capacity(split.captured_inputs.len());
+                let mut captured_info = Vec::with_capacity(split.captured_inputs.len());
+                for &cap_id in &split.captured_inputs {
+                    let (outer_spool_id, cap_cols, cap_ordered) =
+                        if let Some(&(sid, ref cols, ord)) = self.spool_ids.get(&cap_id) {
+                            (sid, cols.clone(), ord)
+                        } else {
+                            let (cap_stage, cols) = self.lower_node(cap_id, None)?;
+                            if cap_stage.ops.is_empty()
+                                && let SourceDesc::Spool { spool_id, ordered } = cap_stage.source
+                            {
+                                self.spool_ids
+                                    .insert(cap_id, (spool_id, cols.clone(), ordered));
+                                (spool_id, cols, ordered)
+                            } else {
+                                let ordered =
+                                    matches!(
+                                        cap_stage.source,
+                                        SourceDesc::Spool { ordered: true, .. }
+                                    ) && cap_stage.ops.iter().all(OpDesc::preserves_order);
+                                let spool_id = self.alloc_spool();
+                                self.stages.push(PipelineStageDesc {
+                                    name: format!("recursive_cap_{spool_id}"),
+                                    stage: cap_stage,
+                                    sink: SinkDesc::CteSpool { spool_id },
+                                });
+                                self.spool_ids
+                                    .insert(cap_id, (spool_id, cols.clone(), ordered));
+                                (spool_id, cols, ordered)
+                            }
+                        };
+                    captured_outer_spools.push(outer_spool_id);
+                    captured_info.push((cap_id, cap_cols, cap_ordered));
+                }
+
+                // 2. Lower the anchor stage in the outer namespace, aligning column order to `base`'s schema.
+                let (mut anchor_stage, anchor_cols) = self.lower_node(base, None)?;
+                let base_expected = &self.schemas[base.0 as usize];
+                if &anchor_cols != base_expected {
+                    let slots = cols_to_slot_map(&anchor_cols);
+                    let exprs = base_expected
+                        .iter()
+                        .map(|&c| VecExpr::from_mir(&MirExpr::Col(c), &slots, &self.graph.cols))
+                        .collect::<Result<Vec<_>>>()?;
+                    anchor_stage.ops.push(OpDesc::Project {
+                        exprs,
+                        output_schema: self.schema_for_cols(base_expected),
+                        output_types: self.types_for_cols(base_expected),
+                    });
+                }
+
+                // 3. Lower the recursive step into an isolated nested `PipelinePlan` template:
+                //    local spool 0 = current frontier (`RecursiveSelfRef`),
+                //    local spools 1..=captured.len() = read-only aliases of captured outer spools.
+                let external_spools = 1 + captured_info.len();
+                let mut step_spool_ids = BTreeMap::new();
+                if let Some(leaf_id) = split.self_leaf {
+                    let leaf_cols = self.schemas[leaf_id.0 as usize].clone();
+                    step_spool_ids.insert(leaf_id, (0usize, leaf_cols, false));
+                }
+                for (idx, (cap_id, cap_cols, cap_ordered)) in captured_info.into_iter().enumerate()
+                {
+                    step_spool_ids.insert(cap_id, (1 + idx, cap_cols, cap_ordered));
+                }
+
+                let mut step_lowerer = PhysicalLowerer {
+                    db: self.db,
+                    graph: self.graph,
+                    schemas: self.schemas.clone(),
+                    ref_counts: self.ref_counts.clone(),
+                    optimize_enabled: self.optimize_enabled,
+                    index_stamps: self.index_stamps,
+                    stages: Vec::new(),
+                    num_spools: external_spools,
+                    num_hash_joins: 0,
+                    num_nljs: 0,
+                    num_temporal_joins: 0,
+                    spool_ids: step_spool_ids,
+                };
+                let (mut step_final, step_cols) = step_lowerer.lower_node(step, None)?;
+                let step_expected = &self.schemas[step.0 as usize];
+                if &step_cols != step_expected {
+                    let slots = cols_to_slot_map(&step_cols);
+                    let exprs = step_expected
+                        .iter()
+                        .map(|&c| VecExpr::from_mir(&MirExpr::Col(c), &slots, &self.graph.cols))
+                        .collect::<Result<Vec<_>>>()?;
+                    step_final.ops.push(OpDesc::Project {
+                        exprs,
+                        output_schema: step_lowerer.schema_for_cols(step_expected),
+                        output_types: step_lowerer.types_for_cols(step_expected),
+                    });
+                }
+                let rec_schema = step_lowerer.schema_for_cols(&output_cols);
+                let step_plan = PipelinePlan {
+                    num_spools: step_lowerer.num_spools,
+                    num_hash_joins: step_lowerer.num_hash_joins,
+                    num_nljs: step_lowerer.num_nljs,
+                    num_temporal_joins: step_lowerer.num_temporal_joins,
+                    stages: step_lowerer.stages,
+                    final_stage: step_final,
+                    output_schema: Arc::clone(&rec_schema),
+                    serial: false,
+                };
+                step_plan.validate_with_external_spools(external_spools)?;
+
+                let cte_name = self
+                    .graph
+                    .cte_names
+                    .get(&cte_id)
+                    .cloned()
+                    .unwrap_or_else(|| format!("cte{}", cte_id.0));
+                let output_spool_id = self.alloc_spool();
+                self.stages.push(PipelineStageDesc {
+                    name: format!("recursive_cte_{cte_name}_{output_spool_id}"),
+                    stage: anchor_stage,
+                    sink: SinkDesc::RecursiveCte(Box::new(
+                        crate::exec::pipeline::RecursiveDriverDesc {
+                            output_spool_id,
+                            cte_name,
+                            distinct,
+                            schema: rec_schema,
+                            captured_outer_spools,
+                            step_plan,
+                        },
+                    )),
+                });
+                Ok((
+                    StreamingStageDesc::from_source(SourceDesc::Spool {
+                        spool_id: output_spool_id,
+                        ordered: false,
+                    }),
+                    output_cols,
+                ))
+            }
+            RelNode::RecursiveSelfRef { .. } => Err(Error::SqlPlan(
+                "internal error: RecursiveSelfRef reached outer physical lowering".into(),
+            )),
             RelNode::Apply { .. } => Err(Error::SqlPlan(
                 "internal error: undecorrelated Apply reached physical lowering".into(),
             )),
@@ -1473,17 +1650,21 @@ impl<'a> PhysicalLowerer<'a> {
                 | JoinKind::Left
                 | JoinKind::Cross
                 | JoinKind::Single
-                | JoinKind::Mark { .. } => false,
+                | JoinKind::Mark { .. }
+                | JoinKind::Asof => false,
             },
             // Only as selective as its least selective branch.
             RelNode::UnionAll { inputs, .. } => inputs
                 .iter()
                 .all(|&i| self.node_is_filtered_or_selective(i)),
+            // Recursive CTEs can expand rows across rounds, so treat them as non-selective.
+            RelNode::RecursiveCte { .. } | RelNode::RecursiveSelfRef { .. } => false,
             // Removed by decorrelation before lowering; `lower_node_uncached` rejects it.
             RelNode::Apply { .. } => false,
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn lower_join(
         &mut self,
         left: NodeId,
@@ -1492,8 +1673,10 @@ impl<'a> PhysicalLowerer<'a> {
         mark_col: Option<ColId>,
         eq_keys: &[JoinEqKey],
         residual: &[MirExpr],
+        range_pred: Option<&RangeJoinPred>,
     ) -> Result<(StreamingStageDesc, Vec<ColId>)> {
         let can_try_inlj = self.optimize_enabled
+            && range_pred.is_none()
             && !eq_keys.is_empty()
             && eq_keys.iter().all(|k| !k.null_safe)
             && matches!(
@@ -1502,8 +1685,10 @@ impl<'a> PhysicalLowerer<'a> {
             );
 
         let left_is_scan = self.ref_counts[left.0 as usize] == 1
+            && !self.spool_ids.contains_key(&left)
             && matches!(self.graph.node(left), RelNode::Scan { .. });
         let right_is_scan = self.ref_counts[right.0 as usize] == 1
+            && !self.spool_ids.contains_key(&right)
             && matches!(self.graph.node(right), RelNode::Scan { .. });
 
         // Cache lowered sides so fallback to HashJoin/NLJ never duplicates upstream stages.
@@ -1615,7 +1800,11 @@ impl<'a> PhysicalLowerer<'a> {
                 }
                 c
             }
-            JoinKind::Inner | JoinKind::Left | JoinKind::Cross | JoinKind::Single => {
+            JoinKind::Inner
+            | JoinKind::Left
+            | JoinKind::Cross
+            | JoinKind::Single
+            | JoinKind::Asof => {
                 let mut c = l_cols.clone();
                 c.extend_from_slice(&r_cols);
                 c
@@ -1626,6 +1815,131 @@ impl<'a> PhysicalLowerer<'a> {
         let right_schema = self.schema_for_cols(&r_cols);
         let combined_schema = Self::concat_schemas(&left_schema, &right_schema);
         let output_schema = self.schema_for_cols(&out_cols);
+
+        if let Some(rp) = range_pred {
+            let left_ts = VecExpr::from_mir(&rp.left_ts, &l_slots, &self.graph.cols)?;
+            let right_ts = VecExpr::from_mir(&rp.right_ts, &r_slots, &self.graph.cols)?;
+            let mut parsed_keys = Vec::with_capacity(eq_keys.len());
+            for k in eq_keys {
+                let l_expr = VecExpr::from_mir(&k.left, &l_slots, &self.graph.cols)?;
+                let r_expr = VecExpr::from_mir(&k.right, &r_slots, &self.graph.cols)?;
+                let cmp = resolve_join_key_pair(l_expr.runtime_type(), r_expr.runtime_type());
+                parsed_keys.push((k, l_expr, r_expr, cmp));
+            }
+            let deferred = parsed_keys.iter().any(|(_, l, r, cmp)| {
+                *cmp == Comparison::Deferred
+                    || (*cmp == Comparison::Tagged
+                        && [l, r].iter().any(|e| {
+                            matches!(
+                                e.sort_key_type(&[]),
+                                crate::exec::vec_expr::SortKeyType::Unknown
+                            )
+                        }))
+            });
+
+            let mut indexed_left_keys = Vec::new();
+            let mut indexed_right_keys = Vec::new();
+            let mut indexed_null_safe = Vec::new();
+            let mut bloom_types = Vec::new();
+            let mut all_typed = true;
+            let mut deferred_eq = Vec::new();
+            let mut residual_preds = Vec::new();
+
+            if deferred && kind == JoinKind::Asof {
+                for (k, l_expr, r_expr, _) in parsed_keys {
+                    deferred_eq.push((l_expr, r_expr, k.null_safe));
+                }
+                all_typed = false;
+            } else {
+                for (k, l_expr, r_expr, cmp) in parsed_keys {
+                    if cmp == Comparison::Tagged {
+                        all_typed = false;
+                    }
+                    if deferred {
+                        let gate = |e: VecExpr| {
+                            if k.null_safe {
+                                VecExpr::Literal(Value::Bool(true))
+                            } else {
+                                VecExpr::Case {
+                                    operand: None,
+                                    when_then: vec![(
+                                        VecExpr::IsNotNull(Box::new(e)),
+                                        VecExpr::Literal(Value::Bool(true)),
+                                    )],
+                                    else_expr: None,
+                                }
+                                .compile()
+                            }
+                        };
+                        indexed_left_keys.push(gate(l_expr));
+                        indexed_right_keys.push(gate(r_expr));
+                        indexed_null_safe.push(k.null_safe);
+                        bloom_types.push(DataType::Bool);
+                        residual_preds.push(
+                            VecExpr::Binary {
+                                left: Box::new(VecExpr::from_mir(
+                                    &k.left,
+                                    &combined_slots,
+                                    &self.graph.cols,
+                                )?),
+                                op: if k.null_safe {
+                                    BinaryOp::IsNotDistinctFrom
+                                } else {
+                                    BinaryOp::Eq
+                                },
+                                right: Box::new(VecExpr::from_mir(
+                                    &k.right,
+                                    &combined_slots,
+                                    &self.graph.cols,
+                                )?),
+                            }
+                            .compile(),
+                        );
+                    } else {
+                        if let Comparison::Fixed(t) = cmp {
+                            bloom_types.push(t);
+                        }
+                        indexed_left_keys.push(l_expr);
+                        indexed_right_keys.push(r_expr);
+                        indexed_null_safe.push(k.null_safe);
+                    }
+                }
+            }
+
+            for r in residual {
+                residual_preds.push(VecExpr::from_mir(r, &combined_slots, &self.graph.cols)?);
+            }
+            let residual_on = crate::exec::join_core::conjuncts(residual_preds);
+            let bloom_types_opt =
+                (all_typed && !indexed_right_keys.is_empty()).then_some(bloom_types);
+            let mode = lower_temporal_mode(rp, &r_slots)?;
+            let temporal_id = self.alloc_temporal_join();
+            self.stages.push(PipelineStageDesc {
+                name: format!("temporal_join_build_{temporal_id}"),
+                stage: r_stage,
+                sink: SinkDesc::TemporalJoinBuild {
+                    temporal_id,
+                    right_schema,
+                    right_keys: indexed_right_keys,
+                    null_safe: indexed_null_safe,
+                    bloom_types: bloom_types_opt,
+                    right_ts,
+                    mode: mode.clone(),
+                },
+            });
+            l_stage.ops.push(OpDesc::TemporalJoinProbe {
+                temporal_id,
+                kind,
+                left_keys: indexed_left_keys,
+                left_ts,
+                deferred_eq,
+                residual_on,
+                mode,
+                output_schema,
+                serial: false,
+            });
+            return Ok((l_stage, out_cols));
+        }
 
         if !eq_keys.is_empty() {
             let mut left_keys = Vec::with_capacity(eq_keys.len());
@@ -2310,6 +2624,7 @@ fn build_mapped_scan_for_dml(
         num_spools: 0,
         num_hash_joins: 0,
         num_nljs: 0,
+        num_temporal_joins: 0,
         stages: Vec::new(),
         // `ScanUpdate` / `ScanDelete` apply row mutations and emit `RETURNING` rows in scan
         // order, so this plan must reproduce source order exactly on every execution.
@@ -2804,4 +3119,47 @@ impl PhysicalPlan {
             }
         }
     }
+}
+
+pub(crate) fn lower_temporal_mode(
+    rp: &RangeJoinPred,
+    r_slots: &BTreeMap<ColId, usize>,
+) -> Result<TemporalJoinMode> {
+    Ok(match &rp.mode {
+        RangeJoinMode::Band {
+            lower_offset,
+            lower_inclusive,
+            upper_offset,
+            upper_inclusive,
+            left_min_safe,
+            left_max_safe,
+            right_min_safe,
+            right_max_safe,
+            has_ts_diff,
+        } => TemporalJoinMode::Band(BandBounds {
+            lower_offset: *lower_offset,
+            lower_inclusive: *lower_inclusive,
+            upper_offset: *upper_offset,
+            upper_inclusive: *upper_inclusive,
+            left_min_safe: *left_min_safe,
+            left_max_safe: *left_max_safe,
+            right_min_safe: *right_min_safe,
+            right_max_safe: *right_max_safe,
+            has_ts_diff: *has_ts_diff,
+        }),
+        RangeJoinMode::AsofPredecessor => {
+            let tie_col_indices = rp
+                .asof_tie_cols
+                .iter()
+                .map(|c| {
+                    r_slots.get(c).copied().ok_or_else(|| {
+                        Error::InvalidSchema(format!(
+                            "ASOF tie column {c} missing from right stage"
+                        ))
+                    })
+                })
+                .collect::<Result<Vec<_>>>()?;
+            TemporalJoinMode::Asof { tie_col_indices }
+        }
+    })
 }

@@ -7,12 +7,13 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::error::Result;
+use crate::exec::join_core::{Comparison, resolve_join_key_pair};
 use crate::sql::binder::{AggKind, JoinKind};
 use crate::sql::expr::{BinaryOp, ScalarFunc, UnaryOp, eval_expr};
 use crate::sql::ir::lower::try_extract_join_eq_key;
 use crate::sql::ir::{
-    ApplyKind, ColId, ColInfo, MirAggExpr, MirExpr, NodeId, PlanGraph, RelNode, collect_mir_chain,
-    fold_balanced_mir,
+    ApplyKind, ColId, ColInfo, MirAggExpr, MirExpr, NodeId, PlanGraph, RangeJoinMode,
+    RangeJoinPred, RelNode, collect_mir_chain, fold_balanced_mir,
 };
 use crate::sql::opt::stats::{TableStatsProvider, compute_meta, is_unique_on};
 use crate::types::{DataType, Value};
@@ -23,6 +24,7 @@ fn simplify_count(agg: &mut MirAggExpr, cols: &[ColInfo]) -> bool {
     let never_null = match &agg.arg {
         Some(MirExpr::Col(c)) => !cols[c.0 as usize].nullable,
         Some(MirExpr::Literal(v)) => !matches!(v, Value::Null),
+        Some(MirExpr::Duration(_)) => true,
         _ => false,
     };
     if agg.kind != AggKind::Count || agg.distinct || !never_null {
@@ -71,13 +73,20 @@ pub fn simplify_exprs(graph: &mut PlanGraph) -> bool {
                 }
             }
             RelNode::Join {
-                eq_keys, residual, ..
+                eq_keys,
+                residual,
+                range_pred,
+                ..
             } => {
                 for k in eq_keys {
                     changed |= simplify_expr_in_place(&mut k.left, &cols);
                     changed |= simplify_expr_in_place(&mut k.right, &cols);
                 }
                 changed |= simplify_pred_list(residual, &cols);
+                if let Some(rp) = range_pred {
+                    changed |= simplify_expr_in_place(&mut rp.left_ts, &cols);
+                    changed |= simplify_expr_in_place(&mut rp.right_ts, &cols);
+                }
             }
             RelNode::Aggregate { aggs, .. } => {
                 for (_, a) in aggs {
@@ -126,6 +135,8 @@ pub fn simplify_exprs(graph: &mut PlanGraph) -> bool {
             | RelNode::UnionAll { .. }
             | RelNode::Negate { .. }
             | RelNode::Distinct { .. }
+            | RelNode::RecursiveCte { .. }
+            | RelNode::RecursiveSelfRef { .. }
             | RelNode::Apply { .. } => {}
         }
     }
@@ -213,7 +224,9 @@ fn simplify_expr(expr: MirExpr, cols: &[ColInfo]) -> MirExpr {
 fn simplify_expr_node(expr: MirExpr, cols: &[ColInfo]) -> MirExpr {
     // Bottom-up simplify children first.
     let simplified = match expr {
-        MirExpr::Col(_) | MirExpr::Param { .. } | MirExpr::Literal(_) => return expr,
+        MirExpr::Col(_) | MirExpr::Param { .. } | MirExpr::Literal(_) | MirExpr::Duration(_) => {
+            return expr;
+        }
         MirExpr::Unary { op, expr: inner } => {
             let inner = simplify_expr(*inner, cols);
             match (op, inner) {
@@ -325,7 +338,7 @@ fn simplify_expr_node(expr: MirExpr, cols: &[ColInfo]) -> MirExpr {
             let e = simplify_expr(*e, cols);
             match &e {
                 MirExpr::Literal(Value::Null) => MirExpr::Literal(Value::Bool(true)),
-                MirExpr::Literal(_) => MirExpr::Literal(Value::Bool(false)),
+                MirExpr::Literal(_) | MirExpr::Duration(_) => MirExpr::Literal(Value::Bool(false)),
                 MirExpr::Col(c) if !cols[c.0 as usize].nullable => {
                     MirExpr::Literal(Value::Bool(false))
                 }
@@ -336,7 +349,7 @@ fn simplify_expr_node(expr: MirExpr, cols: &[ColInfo]) -> MirExpr {
             let e = simplify_expr(*e, cols);
             match &e {
                 MirExpr::Literal(Value::Null) => MirExpr::Literal(Value::Bool(false)),
-                MirExpr::Literal(_) => MirExpr::Literal(Value::Bool(true)),
+                MirExpr::Literal(_) | MirExpr::Duration(_) => MirExpr::Literal(Value::Bool(true)),
                 MirExpr::Col(c) if !cols[c.0 as usize].nullable => {
                     MirExpr::Literal(Value::Bool(true))
                 }
@@ -402,7 +415,7 @@ fn simplify_expr_node(expr: MirExpr, cols: &[ColInfo]) -> MirExpr {
         },
         MirExpr::Cast { expr, target } => {
             let inner = simplify_expr(*expr, cols);
-            if inner.inferred_type(cols) == Some(target) {
+            if inner.inferred_type(cols) == Some(target) && !inner.is_duration() {
                 inner
             } else {
                 MirExpr::Cast {
@@ -415,10 +428,23 @@ fn simplify_expr_node(expr: MirExpr, cols: &[ColInfo]) -> MirExpr {
             let args: Vec<MirExpr> = args.into_iter().map(|a| simplify_expr(a, cols)).collect();
             if func == ScalarFunc::Coalesce
                 && let Some(first) = args.first()
-                && let MirExpr::Literal(v) = first
-                && !matches!(v, Value::Null)
             {
-                return MirExpr::Literal(v.clone());
+                match first {
+                    MirExpr::Literal(v) if !matches!(v, Value::Null) => {
+                        return MirExpr::Literal(v.clone());
+                    }
+                    MirExpr::Duration(us) => {
+                        let whole_is_dur = args
+                            .iter()
+                            .all(|a| a.is_duration() || matches!(a, MirExpr::Literal(Value::Null)));
+                        return if whole_is_dur {
+                            MirExpr::Duration(*us)
+                        } else {
+                            MirExpr::Literal(Value::Int64(*us))
+                        };
+                    }
+                    _ => {}
+                }
             }
             MirExpr::ScalarFunc { func, args }
         }
@@ -426,14 +452,19 @@ fn simplify_expr_node(expr: MirExpr, cols: &[ColInfo]) -> MirExpr {
 
     // Safe constant folding: only fold expressions with zero ColIds and zero Params,
     // and only if evaluation succeeds without error (preserving untaken error branches).
-    if !matches!(simplified, MirExpr::Literal(_))
+    // Preserve duration identity across constant folding until temporal predicate recognition.
+    if !matches!(simplified, MirExpr::Literal(_) | MirExpr::Duration(_))
         && !simplified.has_cols()
         && !simplified.has_params()
     {
+        let was_duration = simplified.is_duration();
         let empty = BTreeMap::new();
         if let Ok(bound) = simplified.to_bound_expr(&empty, cols)
             && let Ok(val) = eval_expr(&bound, &[], &[])
         {
+            if was_duration && let Value::Int64(us) = val {
+                return MirExpr::Duration(us);
+            }
             return MirExpr::Literal(val);
         }
     }
@@ -445,7 +476,7 @@ fn simplify_expr_node(expr: MirExpr, cols: &[ColInfo]) -> MirExpr {
 /// integer overflow, cast failure, etc.).
 fn is_infallible(expr: &MirExpr) -> bool {
     match expr {
-        MirExpr::Col(_) | MirExpr::Literal(_) => true,
+        MirExpr::Col(_) | MirExpr::Literal(_) | MirExpr::Duration(_) => true,
         MirExpr::IsNull(e) | MirExpr::IsNotNull(e) => is_infallible(e),
         _ => false,
     }
@@ -501,6 +532,7 @@ fn expr_is_null_when_all_null(expr: &MirExpr, nullable_cols: &BTreeSet<ColId>) -
         MirExpr::Col(c) => nullable_cols.contains(c),
         MirExpr::Literal(Value::Null) => true,
         MirExpr::Literal(_)
+        | MirExpr::Duration(_)
         | MirExpr::Param { .. }
         | MirExpr::IsNull(_)
         | MirExpr::IsNotNull(_) => false,
@@ -759,18 +791,26 @@ pub fn pushdown_predicates(graph: &mut PlanGraph) -> Result<bool> {
                 mut kind,
                 eq_keys,
                 residual,
+                range_pred,
                 ..
             } => {
                 let l_set: BTreeSet<ColId> = schemas[left.0 as usize].iter().copied().collect();
                 let r_set: BTreeSet<ColId> = schemas[right.0 as usize].iter().copied().collect();
 
                 // Check if any WHERE predicate rejects NULL-padded right rows on a LEFT JOIN -> convert to INNER!
+                // Never simplify ASOF to INNER: ASOF is nonlinear predecessor winner selection.
                 let mut join_converted = false;
                 if kind == JoinKind::Left && predicates.iter().any(|p| is_null_rejecting(p, &r_set))
                 {
                     kind = JoinKind::Inner;
                     join_converted = true;
                 }
+
+                let asof_left_infallible = kind == JoinKind::Asof
+                    && range_pred
+                        .as_ref()
+                        .is_none_or(|rp| is_infallible(&rp.left_ts))
+                    && eq_keys.iter().all(|k| is_infallible(&k.left));
 
                 let mut left_push = Vec::new();
                 let mut right_push = Vec::new();
@@ -786,6 +826,14 @@ pub fn pushdown_predicates(graph: &mut PlanGraph) -> Result<bool> {
                     let only_left = !refs.is_empty() && refs.iter().all(|c| l_set.contains(c));
                     let only_right = !refs.is_empty() && refs.iter().all(|c| r_set.contains(c));
                     let no_cols = refs.is_empty();
+                    let p_infallible = is_infallible_pred(&p, &graph.cols);
+
+                    if !kept_above.is_empty() && !p_infallible {
+                        // Never reorder a potentially failing predicate ahead of an earlier
+                        // unpushed guard.
+                        kept_above.push(p);
+                        continue;
+                    }
 
                     match kind {
                         JoinKind::Inner | JoinKind::Cross => {
@@ -799,6 +847,15 @@ pub fn pushdown_predicates(graph: &mut PlanGraph) -> Result<bool> {
                                 kept_above.push(p);
                             } else {
                                 new_res.push(p);
+                            }
+                        }
+                        JoinKind::Asof => {
+                            // Never push right-side filters through ASOF winner selection.
+                            // Push left-only filters only when both filter and left ASOF keys are infallible.
+                            if only_left && p_infallible && asof_left_infallible {
+                                left_push.push(p);
+                            } else {
+                                kept_above.push(p);
                             }
                         }
                         JoinKind::Left
@@ -983,7 +1040,7 @@ pub fn pushdown_predicates(graph: &mut PlanGraph) -> Result<bool> {
 fn is_cheap_substitutable(expr: &MirExpr) -> bool {
     matches!(
         expr,
-        MirExpr::Col(_) | MirExpr::Literal(_) | MirExpr::Param { .. }
+        MirExpr::Col(_) | MirExpr::Literal(_) | MirExpr::Duration(_) | MirExpr::Param { .. }
     )
 }
 
@@ -991,13 +1048,17 @@ fn node_output_schema(node: &RelNode, schemas: &[Vec<ColId>]) -> Vec<ColId> {
     match node {
         RelNode::Scan { cols, .. } => cols.iter().map(|(_, c)| *c).collect(),
         RelNode::ViewScan { cols, .. } => cols.iter().map(|(_, c)| *c).collect(),
-        RelNode::Values { cols, .. } | RelNode::Empty { cols } => cols.clone(),
+        RelNode::Values { cols, .. }
+        | RelNode::Empty { cols }
+        | RelNode::RecursiveSelfRef { cols, .. } => cols.clone(),
         RelNode::Filter { input, .. }
         | RelNode::Negate { input }
         | RelNode::Distinct { input }
         | RelNode::TopK { input, .. } => schemas[input.0 as usize].clone(),
         RelNode::Project { exprs, .. } => exprs.iter().map(|(c, _)| *c).collect(),
-        RelNode::UnionAll { output_cols, .. } => output_cols.clone(),
+        RelNode::UnionAll { output_cols, .. } | RelNode::RecursiveCte { output_cols, .. } => {
+            output_cols.clone()
+        }
         RelNode::Join {
             left,
             right,
@@ -1013,7 +1074,11 @@ fn node_output_schema(node: &RelNode, schemas: &[Vec<ColId>]) -> Vec<ColId> {
                 }
                 cols
             }
-            JoinKind::Inner | JoinKind::Left | JoinKind::Cross | JoinKind::Single => {
+            JoinKind::Inner
+            | JoinKind::Left
+            | JoinKind::Cross
+            | JoinKind::Single
+            | JoinKind::Asof => {
                 let mut cols = schemas[left.0 as usize].clone();
                 cols.extend_from_slice(&schemas[right.0 as usize]);
                 cols
@@ -1068,7 +1133,8 @@ pub fn prune_columns(graph: &mut PlanGraph) -> Result<bool> {
             RelNode::Scan { .. }
             | RelNode::ViewScan { .. }
             | RelNode::Values { .. }
-            | RelNode::Empty { .. } => {}
+            | RelNode::Empty { .. }
+            | RelNode::RecursiveSelfRef { .. } => {}
             RelNode::Filter { input, predicates } => {
                 let child = &mut live[input.0 as usize];
                 child.extend(cur_live.iter().copied());
@@ -1114,6 +1180,7 @@ pub fn prune_columns(graph: &mut PlanGraph) -> Result<bool> {
                 right,
                 eq_keys,
                 residual,
+                range_pred,
                 ..
             } => {
                 let l_schema: BTreeSet<ColId> =
@@ -1127,6 +1194,9 @@ pub fn prune_columns(graph: &mut PlanGraph) -> Result<bool> {
                 }
                 for r in residual {
                     r.collect_cols(&mut needed);
+                }
+                if let Some(rp) = range_pred {
+                    rp.collect_cols(&mut needed);
                 }
                 for c in needed {
                     if l_schema.contains(&c) {
@@ -1199,6 +1269,13 @@ pub fn prune_columns(graph: &mut PlanGraph) -> Result<bool> {
                 if let Some(o) = offset {
                     o.collect_cols(child);
                 }
+            }
+            RelNode::RecursiveCte { base, step, .. } => {
+                // Preserve ALL feedback columns in both base and step, even if an outer consumer
+                // only projects a strict subset, because unprojected columns affect UNION set
+                // identity and step termination conditions.
+                live[base.0 as usize].extend(orig_schemas[base.0 as usize].iter().copied());
+                live[step.0 as usize].extend(orig_schemas[step.0 as usize].iter().copied());
             }
             RelNode::Apply { outer, inner, .. } => {
                 live[outer.0 as usize].extend(orig_schemas[outer.0 as usize].iter().copied());
@@ -1518,7 +1595,11 @@ pub fn eliminate_redundant(
                         *graph.node_mut(id) = RelNode::Empty { cols: out_cols };
                         step_changed = true;
                     }
-                    JoinKind::Left | JoinKind::Anti | JoinKind::Single | JoinKind::Mark { .. }
+                    JoinKind::Left
+                    | JoinKind::Anti
+                    | JoinKind::Single
+                    | JoinKind::Mark { .. }
+                    | JoinKind::Asof
                         if l_empty =>
                     {
                         *graph.node_mut(id) = RelNode::Empty { cols: out_cols };
@@ -1563,6 +1644,38 @@ pub fn eliminate_redundant(
                     step_changed = true;
                 }
             }
+            RelNode::RecursiveCte {
+                base,
+                step,
+                distinct,
+                output_cols,
+                ..
+            } => {
+                if matches!(graph.node(base), RelNode::Empty { .. }) {
+                    *graph.node_mut(id) = RelNode::Empty { cols: output_cols };
+                    step_changed = true;
+                } else if matches!(graph.node(step), RelNode::Empty { .. }) {
+                    let base_cols = meta.output_schema[base.0 as usize].clone();
+                    let proj_exprs: Vec<(ColId, MirExpr)> = output_cols
+                        .iter()
+                        .zip(base_cols.iter())
+                        .map(|(&oc, &bc)| (oc, MirExpr::Col(bc)))
+                        .collect();
+                    if distinct {
+                        let proj = graph.add_node(RelNode::Project {
+                            input: base,
+                            exprs: proj_exprs,
+                        });
+                        *graph.node_mut(id) = RelNode::Distinct { input: proj };
+                    } else {
+                        *graph.node_mut(id) = RelNode::Project {
+                            input: base,
+                            exprs: proj_exprs,
+                        };
+                    }
+                    step_changed = true;
+                }
+            }
             _ => {}
         }
         if step_changed {
@@ -1586,6 +1699,7 @@ pub fn eliminate_redundant(
             } if !order_by.is_empty() => vec![*input],
             RelNode::Join { left, right, .. } => vec![*left, *right],
             RelNode::UnionAll { inputs, .. } => inputs.clone(),
+            RelNode::RecursiveCte { base, step, .. } => vec![*base, *step],
             _ => Vec::new(),
         };
         for child in non_order_preserving_children {
@@ -1632,6 +1746,551 @@ fn replace_node_uses(graph: &mut PlanGraph, old: NodeId, new: NodeId) {
             graph.nodes[nid].replace_child(old, new);
         }
     }
+}
+
+/// Conservative check whether evaluating a predicate cannot raise a runtime error (division by
+/// zero, integer/timestamp overflow, fallible cast, or cross-family comparison error).
+fn is_infallible_pred(expr: &MirExpr, cols: &[ColInfo]) -> bool {
+    match expr {
+        MirExpr::Col(_) | MirExpr::Literal(_) | MirExpr::Duration(_) | MirExpr::Param { .. } => {
+            true
+        }
+        MirExpr::IsNull(e)
+        | MirExpr::IsNotNull(e)
+        | MirExpr::Unary {
+            op: UnaryOp::Not,
+            expr: e,
+        } => is_infallible_pred(e, cols),
+        MirExpr::Binary {
+            left,
+            op: BinaryOp::And | BinaryOp::Or,
+            right,
+        } => is_infallible_pred(left, cols) && is_infallible_pred(right, cols),
+        MirExpr::Binary {
+            left,
+            op:
+                BinaryOp::Eq
+                | BinaryOp::Ne
+                | BinaryOp::Lt
+                | BinaryOp::Le
+                | BinaryOp::Gt
+                | BinaryOp::Ge
+                | BinaryOp::IsDistinctFrom
+                | BinaryOp::IsNotDistinctFrom,
+            right,
+        } => {
+            is_infallible_pred(left, cols)
+                && is_infallible_pred(right, cols)
+                && matches!(
+                    resolve_join_key_pair(left.inferred_type(cols), right.inferred_type(cols)),
+                    Comparison::Fixed(_)
+                )
+        }
+        MirExpr::Between {
+            expr, low, high, ..
+        } => {
+            is_infallible_pred(expr, cols)
+                && is_infallible_pred(low, cols)
+                && is_infallible_pred(high, cols)
+                && matches!(
+                    resolve_join_key_pair(expr.inferred_type(cols), low.inferred_type(cols)),
+                    Comparison::Fixed(_)
+                )
+                && matches!(
+                    resolve_join_key_pair(expr.inferred_type(cols), high.inferred_type(cols)),
+                    Comparison::Fixed(_)
+                )
+        }
+        MirExpr::Like { expr, pattern, .. } => {
+            is_infallible_pred(expr, cols)
+                && is_infallible_pred(pattern, cols)
+                && expr.inferred_type(cols) == Some(DataType::VarChar)
+                && pattern.inferred_type(cols) == Some(DataType::VarChar)
+        }
+        _ => false,
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BandSide {
+    Left,
+    Right,
+}
+
+#[inline]
+fn clamp_i128_to_i64(v: i128) -> i64 {
+    v.clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64
+}
+
+#[inline]
+fn intersect_safe(a_min: i64, a_max: i64, b_min: i64, b_max: i64) -> (i64, i64) {
+    let lo = a_min.max(b_min);
+    let hi = a_max.min(b_max);
+    if lo > hi { (1, 0) } else { (lo, hi) }
+}
+
+/// Tighten `[min_s, max_s]` with the exact set of `col` values where `col + new_off` fits in `i64`.
+fn tighten_safe_for_offset(min_s: i64, max_s: i64, new_off: i128) -> (i64, i64) {
+    let req_lo = i128::from(i64::MIN) - new_off;
+    let req_hi = i128::from(i64::MAX) - new_off;
+    if req_lo > i128::from(i64::MAX) || req_hi < i128::from(i64::MIN) {
+        return (1, 0);
+    }
+    intersect_safe(
+        min_s,
+        max_s,
+        clamp_i128_to_i64(req_lo),
+        clamp_i128_to_i64(req_hi),
+    )
+}
+
+/// Parse a timestamp column plus optional constant duration offsets:
+/// `col`, `col + dur`, `dur + col`, `col - dur`, or nested constant-duration shifts.
+/// Returns `(col_id, side, total_offset_i128, min_safe_i64, max_safe_i64)`.
+fn parse_ts_col_with_offset(
+    expr: &MirExpr,
+    l_set: &BTreeSet<ColId>,
+    r_set: &BTreeSet<ColId>,
+    cols: &[ColInfo],
+) -> Option<(ColId, BandSide, i128, i64, i64)> {
+    match expr {
+        MirExpr::Col(c) => {
+            if cols.get(c.0 as usize)?.data_type != DataType::Timestamp {
+                return None;
+            }
+            let side = if l_set.contains(c) {
+                BandSide::Left
+            } else if r_set.contains(c) {
+                BandSide::Right
+            } else {
+                return None;
+            };
+            Some((*c, side, 0, i64::MIN, i64::MAX))
+        }
+        MirExpr::Binary {
+            left,
+            op: BinaryOp::TsAdd,
+            right,
+        } => {
+            if let MirExpr::Duration(d) = right.as_ref() {
+                let (c, side, off, min_s, max_s) =
+                    parse_ts_col_with_offset(left, l_set, r_set, cols)?;
+                let new_off = off.checked_add(i128::from(*d))?;
+                let (ns, xs) = tighten_safe_for_offset(min_s, max_s, new_off);
+                Some((c, side, new_off, ns, xs))
+            } else if let MirExpr::Duration(d) = left.as_ref() {
+                let (c, side, off, min_s, max_s) =
+                    parse_ts_col_with_offset(right, l_set, r_set, cols)?;
+                let new_off = off.checked_add(i128::from(*d))?;
+                let (ns, xs) = tighten_safe_for_offset(min_s, max_s, new_off);
+                Some((c, side, new_off, ns, xs))
+            } else {
+                None
+            }
+        }
+        MirExpr::Binary {
+            left,
+            op: BinaryOp::TsSub,
+            right,
+        } => {
+            let MirExpr::Duration(d) = right.as_ref() else {
+                return None;
+            };
+            let (c, side, off, min_s, max_s) = parse_ts_col_with_offset(left, l_set, r_set, cols)?;
+            let new_off = off.checked_sub(i128::from(*d))?;
+            let (ns, xs) = tighten_safe_for_offset(min_s, max_s, new_off);
+            Some((c, side, new_off, ns, xs))
+        }
+        _ => None,
+    }
+}
+
+fn parse_const_duration_for_diff(expr: &MirExpr) -> Option<i128> {
+    match expr {
+        MirExpr::Duration(us) => Some(i128::from(*us)),
+        MirExpr::Literal(Value::Int64(us)) => Some(i128::from(*us)),
+        MirExpr::Literal(Value::Int32(us)) => Some(i128::from(*us)),
+        _ => None,
+    }
+}
+
+struct ExtractedBandBound {
+    l_col: ColId,
+    r_col: ColId,
+    lower: Option<(i128, bool)>,
+    upper: Option<(i128, bool)>,
+    l_safe: (i64, i64),
+    r_safe: (i64, i64),
+    has_ts_diff: bool,
+}
+
+fn try_extract_band_from_pred(
+    pred: &MirExpr,
+    l_set: &BTreeSet<ColId>,
+    r_set: &BTreeSet<ColId>,
+    cols: &[ColInfo],
+) -> Option<ExtractedBandBound> {
+    match pred {
+        MirExpr::Between {
+            expr,
+            low,
+            high,
+            negated: false,
+        } => {
+            // Case 1: `r_ts + c BETWEEN l_ts + a AND l_ts + b` (or flipped `l_ts BETWEEN r_ts + a AND r_ts + b`)
+            if let (
+                Some((cm, sm, om, min_m, max_m)),
+                Some((cl, sl, ol, min_l, max_l)),
+                Some((ch, sh, oh, min_h, max_h)),
+            ) = (
+                parse_ts_col_with_offset(expr, l_set, r_set, cols),
+                parse_ts_col_with_offset(low, l_set, r_set, cols),
+                parse_ts_col_with_offset(high, l_set, r_set, cols),
+            ) && sl == sh
+                && cl == ch
+                && sm != sl
+            {
+                let (lo_hi_min, lo_hi_max) = intersect_safe(min_l, max_l, min_h, max_h);
+                return match sm {
+                    BandSide::Right => Some(ExtractedBandBound {
+                        l_col: cl,
+                        r_col: cm,
+                        lower: Some((ol - om, true)),
+                        upper: Some((oh - om, true)),
+                        l_safe: (lo_hi_min, lo_hi_max),
+                        r_safe: (min_m, max_m),
+                        has_ts_diff: false,
+                    }),
+                    BandSide::Left => Some(ExtractedBandBound {
+                        l_col: cm,
+                        r_col: cl,
+                        lower: Some((om - oh, true)),
+                        upper: Some((om - ol, true)),
+                        l_safe: (min_m, max_m),
+                        r_safe: (lo_hi_min, lo_hi_max),
+                        has_ts_diff: false,
+                    }),
+                };
+            }
+            // Case 2: `(r_ts - l_ts) BETWEEN d_lo AND d_hi` (or `(l_ts - r_ts) BETWEEN d_lo AND d_hi`)
+            if let MirExpr::Binary {
+                left: a,
+                op: BinaryOp::TsDiff,
+                right: b,
+            } = expr.as_ref()
+                && let (Some(d_lo), Some(d_hi)) = (
+                    parse_const_duration_for_diff(low),
+                    parse_const_duration_for_diff(high),
+                )
+                && let (Some((ca, sa, oa, min_a, max_a)), Some((cb, sb, ob, min_b, max_b))) = (
+                    parse_ts_col_with_offset(a, l_set, r_set, cols),
+                    parse_ts_col_with_offset(b, l_set, r_set, cols),
+                )
+                // Difference overflow slices use unshifted timestamps. A
+                // relative shift can move an exception inside those slices.
+                && oa == ob
+                && sa != sb
+            {
+                return match sa {
+                    BandSide::Right => Some(ExtractedBandBound {
+                        l_col: cb,
+                        r_col: ca,
+                        lower: Some((ob - oa + d_lo, true)),
+                        upper: Some((ob - oa + d_hi, true)),
+                        l_safe: (min_b, max_b),
+                        r_safe: (min_a, max_a),
+                        has_ts_diff: true,
+                    }),
+                    BandSide::Left => Some(ExtractedBandBound {
+                        l_col: ca,
+                        r_col: cb,
+                        lower: Some((oa - ob - d_hi, true)),
+                        upper: Some((oa - ob - d_lo, true)),
+                        l_safe: (min_a, max_a),
+                        r_safe: (min_b, max_b),
+                        has_ts_diff: true,
+                    }),
+                };
+            }
+            None
+        }
+        MirExpr::Binary {
+            left,
+            op: op @ (BinaryOp::Le | BinaryOp::Lt | BinaryOp::Ge | BinaryOp::Gt),
+            right,
+        } => {
+            // Case 1: direct timestamp inequality `lhs op rhs`
+            if let (Some((c1, s1, o1, min1, max1)), Some((c2, s2, o2, min2, max2))) = (
+                parse_ts_col_with_offset(left, l_set, r_set, cols),
+                parse_ts_col_with_offset(right, l_set, r_set, cols),
+            ) && s1 != s2
+            {
+                let (l_col, r_col, l_safe, r_safe, bound, is_lower, inc) = match s1 {
+                    BandSide::Right => {
+                        let b = o2 - o1;
+                        let (is_lo, inc) = match op {
+                            BinaryOp::Ge => (true, true),
+                            BinaryOp::Gt => (true, false),
+                            BinaryOp::Le => (false, true),
+                            BinaryOp::Lt => (false, false),
+                            _ => unreachable!(),
+                        };
+                        (c2, c1, (min2, max2), (min1, max1), b, is_lo, inc)
+                    }
+                    BandSide::Left => {
+                        let b = o1 - o2;
+                        let (is_lo, inc) = match op {
+                            BinaryOp::Le => (true, true),
+                            BinaryOp::Lt => (true, false),
+                            BinaryOp::Ge => (false, true),
+                            BinaryOp::Gt => (false, false),
+                            _ => unreachable!(),
+                        };
+                        (c1, c2, (min1, max1), (min2, max2), b, is_lo, inc)
+                    }
+                };
+                return Some(ExtractedBandBound {
+                    l_col,
+                    r_col,
+                    lower: is_lower.then_some((bound, inc)),
+                    upper: (!is_lower).then_some((bound, inc)),
+                    l_safe,
+                    r_safe,
+                    has_ts_diff: false,
+                });
+            }
+            // Case 2: `(a - b) op dur` or `dur op (a - b)`
+            let (diff_expr, eff_op, d) = if let MirExpr::Binary {
+                op: BinaryOp::TsDiff,
+                ..
+            } = left.as_ref()
+            {
+                (left.as_ref(), *op, parse_const_duration_for_diff(right)?)
+            } else if let MirExpr::Binary {
+                op: BinaryOp::TsDiff,
+                ..
+            } = right.as_ref()
+            {
+                let flipped = match op {
+                    BinaryOp::Le => BinaryOp::Ge,
+                    BinaryOp::Lt => BinaryOp::Gt,
+                    BinaryOp::Ge => BinaryOp::Le,
+                    BinaryOp::Gt => BinaryOp::Lt,
+                    _ => unreachable!(),
+                };
+                (
+                    right.as_ref(),
+                    flipped,
+                    parse_const_duration_for_diff(left)?,
+                )
+            } else {
+                return None;
+            };
+            let MirExpr::Binary {
+                left: a,
+                op: BinaryOp::TsDiff,
+                right: b,
+            } = diff_expr
+            else {
+                return None;
+            };
+            let (ca, sa, oa, min_a, max_a) = parse_ts_col_with_offset(a, l_set, r_set, cols)?;
+            let (cb, sb, ob, min_b, max_b) = parse_ts_col_with_offset(b, l_set, r_set, cols)?;
+            if sa == sb || oa != ob {
+                return None;
+            }
+            let (l_col, r_col, l_safe, r_safe, bound, is_lower, inc) = match sa {
+                BandSide::Right => {
+                    // (r + oa) - (l + ob) op d  <=>  r op l + (ob - oa + d)
+                    let bound = ob - oa + d;
+                    let (is_lo, inc) = match eff_op {
+                        BinaryOp::Ge => (true, true),
+                        BinaryOp::Gt => (true, false),
+                        BinaryOp::Le => (false, true),
+                        BinaryOp::Lt => (false, false),
+                        _ => unreachable!(),
+                    };
+                    (cb, ca, (min_b, max_b), (min_a, max_a), bound, is_lo, inc)
+                }
+                BandSide::Left => {
+                    // (l + oa) - (r + ob) op d  <=>  l + (oa - ob - d) op r
+                    let bound = oa - ob - d;
+                    let (is_lo, inc) = match eff_op {
+                        BinaryOp::Le => (true, true),
+                        BinaryOp::Lt => (true, false),
+                        BinaryOp::Ge => (false, true),
+                        BinaryOp::Gt => (false, false),
+                        _ => unreachable!(),
+                    };
+                    (ca, cb, (min_a, max_a), (min_b, max_b), bound, is_lo, inc)
+                }
+            };
+            Some(ExtractedBandBound {
+                l_col,
+                r_col,
+                lower: is_lower.then_some((bound, inc)),
+                upper: (!is_lower).then_some((bound, inc)),
+                l_safe,
+                r_safe,
+                has_ts_diff: true,
+            })
+        }
+        _ => None,
+    }
+}
+
+/// Phase 2b: Recognize temporal band predicates on `Inner`/`Cross` joins before join reordering
+/// can split conjuncts. Retains all original `residual` conjuncts in exact source order as
+/// rechecks, and refuses to prune past any earlier potentially-failing conjunct.
+pub fn extract_band_joins(graph: &mut PlanGraph) -> Result<bool> {
+    let topo = graph.topological_order()?;
+    let schemas = graph.compute_output_schemas()?;
+    let mut changed = false;
+
+    for id in topo {
+        let RelNode::Join {
+            left,
+            right,
+            kind: kind @ (JoinKind::Inner | JoinKind::Cross),
+            residual,
+            range_pred: None,
+            ..
+        } = graph.node(id)
+        else {
+            continue;
+        };
+        if residual.is_empty() {
+            continue;
+        }
+        let l_set: BTreeSet<ColId> = schemas[left.0 as usize].iter().copied().collect();
+        let r_set: BTreeSet<ColId> = schemas[right.0 as usize].iter().copied().collect();
+
+        // Accumulate bounds per `(l_col, r_col)` in deterministic first-seen order.
+        struct PairAcc {
+            l_col: ColId,
+            r_col: ColId,
+            lower: Option<(i128, bool)>,
+            upper: Option<(i128, bool)>,
+            l_safe: (i64, i64),
+            r_safe: (i64, i64),
+            has_ts_diff: bool,
+        }
+        let mut pairs: Vec<PairAcc> = Vec::new();
+        let mut earlier_unsafe = false;
+        let mut fallible_owner: Option<(ColId, ColId)> = None;
+
+        for pred in residual {
+            if let Some(ext) = try_extract_band_from_pred(pred, &l_set, &r_set, &graph.cols) {
+                let this_pair = (ext.l_col, ext.r_col);
+                let pred_fallible = ext.l_safe != (i64::MIN, i64::MAX)
+                    || ext.r_safe != (i64::MIN, i64::MAX)
+                    || ext.has_ts_diff;
+                if earlier_unsafe || fallible_owner.is_some_and(|owner| owner != this_pair) {
+                    // An earlier conjunct might raise an error on an out-of-band pair.
+                    if pred_fallible {
+                        earlier_unsafe = true;
+                    }
+                    continue;
+                }
+                if pred_fallible {
+                    match fallible_owner {
+                        None => fallible_owner = Some(this_pair),
+                        Some(owner) if owner == this_pair => {}
+                        Some(_) => earlier_unsafe = true,
+                    }
+                }
+                let entry = match pairs
+                    .iter_mut()
+                    .find(|p| p.l_col == ext.l_col && p.r_col == ext.r_col)
+                {
+                    Some(p) => p,
+                    None => {
+                        pairs.push(PairAcc {
+                            l_col: ext.l_col,
+                            r_col: ext.r_col,
+                            lower: None,
+                            upper: None,
+                            l_safe: (i64::MIN, i64::MAX),
+                            r_safe: (i64::MIN, i64::MAX),
+                            has_ts_diff: false,
+                        });
+                        pairs.last_mut().unwrap()
+                    }
+                };
+                if let Some((off, inc)) = ext.lower {
+                    entry.lower = match entry.lower {
+                        None => Some((off, inc)),
+                        Some((cur_off, cur_inc)) => {
+                            if off > cur_off {
+                                Some((off, inc))
+                            } else if off == cur_off {
+                                Some((off, cur_inc && inc))
+                            } else {
+                                Some((cur_off, cur_inc))
+                            }
+                        }
+                    };
+                }
+                if let Some((off, inc)) = ext.upper {
+                    entry.upper = match entry.upper {
+                        None => Some((off, inc)),
+                        Some((cur_off, cur_inc)) => {
+                            if off < cur_off {
+                                Some((off, inc))
+                            } else if off == cur_off {
+                                Some((off, cur_inc && inc))
+                            } else {
+                                Some((cur_off, cur_inc))
+                            }
+                        }
+                    };
+                }
+                entry.l_safe =
+                    intersect_safe(entry.l_safe.0, entry.l_safe.1, ext.l_safe.0, ext.l_safe.1);
+                entry.r_safe =
+                    intersect_safe(entry.r_safe.0, entry.r_safe.1, ext.r_safe.0, ext.r_safe.1);
+                entry.has_ts_diff |= ext.has_ts_diff;
+            } else if !is_infallible_pred(pred, &graph.cols) {
+                earlier_unsafe = true;
+            }
+        }
+
+        if let Some(chosen) = pairs
+            .into_iter()
+            .find(|p| p.lower.is_some() && p.upper.is_some())
+        {
+            let (lower_offset, lower_inclusive) = chosen.lower.unwrap();
+            let (upper_offset, upper_inclusive) = chosen.upper.unwrap();
+            let _ = kind;
+            if let RelNode::Join {
+                kind: jk,
+                range_pred: rp,
+                ..
+            } = graph.node_mut(id)
+            {
+                *jk = JoinKind::Inner;
+                *rp = Some(RangeJoinPred {
+                    left_ts: MirExpr::Col(chosen.l_col),
+                    right_ts: MirExpr::Col(chosen.r_col),
+                    mode: RangeJoinMode::Band {
+                        lower_offset,
+                        lower_inclusive,
+                        upper_offset,
+                        upper_inclusive,
+                        left_min_safe: chosen.l_safe.0,
+                        left_max_safe: chosen.l_safe.1,
+                        right_min_safe: chosen.r_safe.0,
+                        right_max_safe: chosen.r_safe.1,
+                        has_ts_diff: chosen.has_ts_diff,
+                    },
+                    asof_tie_cols: Vec::new(),
+                });
+                changed = true;
+            }
+        }
+    }
+
+    Ok(changed)
 }
 
 #[cfg(test)]
@@ -1749,6 +2408,7 @@ mod tests {
                 null_safe: false,
             }],
             residual: vec![],
+            range_pred: None,
         });
         // Case A: IS NULL on right side is NOT null-rejecting -> must stay LeftJoin
         let f_keep = g.add_node(RelNode::Filter {
@@ -1782,6 +2442,7 @@ mod tests {
                 null_safe: false,
             }],
             residual: vec![],
+            range_pred: None,
         });
         let f_conv = g2.add_node(RelNode::Filter {
             input: j2,
@@ -1841,6 +2502,7 @@ mod tests {
                 null_safe: false,
             }],
             residual: vec![],
+            range_pred: None,
         });
         g.root = j;
         g.output_cols = vec![c1_0, c2_1];
@@ -1949,6 +2611,7 @@ mod tests {
                 op: BinaryOp::Gt,
                 right: Box::new(MirExpr::Literal(Value::Int64(100))),
             }],
+            range_pred: None,
         });
         let filt = g.add_node(RelNode::Filter {
             input: join,
@@ -2014,6 +2677,7 @@ mod tests {
                 null_safe: false,
             }],
             residual: vec![],
+            range_pred: None,
         });
         let f_is_null = g.add_node(RelNode::Filter {
             input: lj,
@@ -2135,6 +2799,7 @@ mod tests {
             mark_col: None,
             eq_keys: vec![],
             residual: vec![],
+            range_pred: None,
         });
         g2.root = cross;
         g2.output_cols = vec![cnt2, p_other_c];
@@ -2279,6 +2944,7 @@ mod tests {
             mark_col: None,
             eq_keys: vec![],
             residual: vec![],
+            range_pred: None,
         });
         g3.root = join3;
         g3.output_cols = vec![cnt3, pk3_b];
@@ -2441,6 +3107,7 @@ mod tests {
                 mark_col: None,
                 eq_keys,
                 residual: vec![],
+                range_pred: None,
             });
             g.root = j;
             g.output_cols = vec![lc[0]];
@@ -2469,6 +3136,7 @@ mod tests {
                     null_safe: false,
                 }],
                 residual: vec![],
+                range_pred: None,
             });
             g.root = j;
             g.output_cols = vec![lc[0], r_c];
@@ -2500,6 +3168,7 @@ mod tests {
                     null_safe: false,
                 }],
                 residual: vec![],
+                range_pred: None,
             });
             g.root = j;
             g.output_cols = vec![lc[0]];

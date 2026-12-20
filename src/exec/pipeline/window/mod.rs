@@ -4,6 +4,7 @@
 //! O(N) prefix fast paths for `UNBOUNDED PRECEDING` frames.
 
 mod frame;
+pub(crate) mod range;
 use super::agg::RetractableFloatSum;
 use frame::ReplayFrame;
 
@@ -61,6 +62,7 @@ pub(crate) fn validate_window_funcs(
     input_schema: &SchemaRef,
     output_schema: &SchemaRef,
     funcs: &[VecWindowFunc],
+    order_by: &[SortKeySpec],
 ) -> Result<()> {
     let expected_fields = input_schema.fields().len() + funcs.len();
     if output_schema.fields().len() != expected_fields {
@@ -73,20 +75,10 @@ pub(crate) fn validate_window_funcs(
         )));
     }
     for (idx, wf) in funcs.iter().enumerate() {
-        if wf.frame.units == WindowFrameUnits::Range
-            && (matches!(
-                wf.frame.start,
-                WindowFrameBoundSpec::Preceding(_) | WindowFrameBoundSpec::Following(_)
-            ) || matches!(
-                wf.frame.end,
-                WindowFrameBoundSpec::Preceding(_) | WindowFrameBoundSpec::Following(_)
-            ))
-        {
-            return Err(Error::Unsupported(format!(
-                "WindowSink function {idx} ({:?}): RANGE frame numeric PRECEDING/FOLLOWING bounds are not supported",
-                wf.func
-            )));
-        }
+        wf.frame.validate_order(
+            order_by.len(),
+            order_by.first().and_then(|o| o.expr.runtime_type()),
+        )?;
         let valid_arity = match wf.func {
             WindowFuncKind::RowNumber
             | WindowFuncKind::Rank
@@ -143,6 +135,7 @@ pub(crate) struct WindowPartitionEvaluator<'a> {
     pub output_schema: &'a SchemaRef,
     pub order_by: &'a [SortKeySpec],
     pub funcs: &'a [VecWindowFunc],
+    pub centers: Option<std::ops::Range<usize>>,
 }
 
 mod sink;

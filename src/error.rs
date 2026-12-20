@@ -116,6 +116,11 @@ pub enum Error {
     SqlParse(String),
     SqlPlan(String),
     SqlExec(String),
+    RecursionLimitExceeded {
+        cte: String,
+        rounds: usize,
+        limit: usize,
+    },
     ViewNotIncremental(String),
     Cancelled,
     /// WAL could not confirm either transaction outcome. Reopen to resolve from the log.
@@ -142,6 +147,12 @@ pub enum Error {
     /// and the retry records its deltas because the arming latch is now set.
     CdcConsumerRaced {
         txn: TxnId,
+    },
+    LateEvent {
+        table: crate::types::TableId,
+        column: u32,
+        event: i64,
+        floor: i64,
     },
 }
 
@@ -303,6 +314,10 @@ impl fmt::Display for Error {
             Error::SqlParse(msg) => write!(f, "SQL parse error: {msg}"),
             Error::SqlPlan(msg) => write!(f, "SQL plan error: {msg}"),
             Error::SqlExec(msg) => write!(f, "SQL execution error: {msg}"),
+            Error::RecursionLimitExceeded { cte, rounds, limit } => write!(
+                f,
+                "recursive CTE '{cte}' exceeded maximum recursion limit of {limit} rounds (reached {rounds})"
+            ),
             Error::ViewNotIncremental(msg) => {
                 write!(f, "materialized view query is not incrementalizable: {msg}")
             }
@@ -337,6 +352,16 @@ impl fmt::Display for Error {
                      re-projects this frame from wal.log and heals the stream"
                 )
             }
+            Error::LateEvent {
+                table,
+                column,
+                event,
+                floor,
+            } => write!(
+                f,
+                "event time {event} precedes floor {floor} on table {} column {column}",
+                table.0
+            ),
             Error::CdcConsumerRaced { txn } => write!(
                 f,
                 "transaction {} is NOT committed: a CDC consumer (durable slot or materialized \

@@ -254,7 +254,7 @@ Non-incremental shapes are rejected with `Error::ViewNotIncremental`:
 - Unbounded `ORDER BY` without `LIMIT`, or `OFFSET` without `LIMIT`
 - `_row_id` references or positional query parameters (`$1`)
 - Un-decorrelated `Apply`, scalar subqueries (`Join(Single)`), or expression-position mark joins (`Join(Mark)`)
-- Numeric `RANGE` window frame bounds
+- ASOF equality comparisons requiring deferred cross-family evaluation
 - `REFRESH SYNC` view depending on a `REFRESH ASYNC` view
 
 Use `EXPLAIN DBSP <sql>` to inspect the compiled `DbspCircuit` topology or verify incrementalizability before creating a view.
@@ -385,3 +385,12 @@ DELETE FROM sales WHERE id = 2;
 - [EXECUTION.md](EXECUTION.md) — Vectorized Arrow pipelines, memory budgets, and out-of-core `.run` spill files.
 - [STORAGE_FORMAT.md](STORAGE_FORMAT.md) — `ColumnarBlock`, `.clog`, `.run`, and `CatalogData` on-disk layouts.
 - [ARCHITECTURE.md](ARCHITECTURE.md) — Where the DBSP engine fits in `fdb`'s layered architecture.
+
+
+## Recursive and temporal maintenance
+
+The [fixed point](../src/dbsp/ops/fixed_point.rs) keeps round-keyed candidate counts, including suppressed discoveries. UNION also indexes discovery rounds. Removing a bridge revisits exclusions at later rounds so unsupported cycles disappear. Only the consolidated outer change reaches readers.
+
+For a band, probe the left delta against old right state and the right delta against new left state. Consolidate transient pairs before checking fallible predicates. For ASOF, evaluate the left delta against old winners and apply winner changes to new left rows. The earlier next live timestamp from the two timelines ends each changed interval. The two traces use the ordinary join checkpoint slots.
+
+Finite rolling frames merge affected centers in partition order and seek additional context. For a frame from `c - P` through `c + Q`, an edit at `t` affects centers from `t - Q` through `t + P`. Only those centers contribute to the old and new difference. Nonlocal groups replay the partition. [Event-time reclamation](OPERATIONS.md#event-time-floors) touches auxiliary traces only.

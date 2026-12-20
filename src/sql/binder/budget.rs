@@ -401,6 +401,9 @@ pub(super) fn check_ast_expr_budget(root: &AstExpr) -> Result<()> {
             | AstExpr::Cast { expr: inner, .. } => {
                 stack.push((inner, depth + 1));
             }
+            AstExpr::Interval(iv) => {
+                stack.push((&iv.value, depth + 1));
+            }
             AstExpr::Between {
                 expr, low, high, ..
             } => {

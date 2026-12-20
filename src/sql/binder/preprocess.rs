@@ -58,8 +58,7 @@ pub fn parse_and_bind(db: &Database, sql: &str) -> Result<BoundStatement> {
             rest_tokens,
             "EXPLAIN DBSP requires a SQL statement",
             "expected a single SQL statement after EXPLAIN DBSP",
-        )
-        .map_err(view_bind_error)?;
+        )?;
         return Ok(BoundStatement::Explain {
             mode: ExplainMode::Dbsp,
             statement: Box::new(inner),

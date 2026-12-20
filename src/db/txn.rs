@@ -595,6 +595,34 @@ impl TxnState {
             let Some(consolidated) = consolidate_pending_deltas(&schema, rows)? else {
                 continue;
             };
+            // Enforce after consolidation on both signs, even for an async-only source.
+            for floor in db.catalog.read().unwrap().event_time.values() {
+                for &(table, column) in &floor.sources {
+                    if table != tid {
+                        continue;
+                    }
+                    let times = consolidated
+                        .batch
+                        .column(column as usize)
+                        .as_any()
+                        .downcast_ref::<arrow_array::TimestampMicrosecondArray>()
+                        .ok_or_else(|| {
+                            Error::InvalidSchema("event-time source changed type".into())
+                        })?;
+                    for t in times.iter() {
+                        let event =
+                            t.ok_or_else(|| Error::InvalidSchema("NULL event time".into()))?;
+                        if event < floor.micros {
+                            return Err(Error::LateEvent {
+                                table,
+                                column,
+                                event,
+                                floor: floor.micros,
+                            });
+                        }
+                    }
+                }
+            }
             if need_views && !record_cdc {
                 view_deltas.insert(tid, consolidated);
                 continue;

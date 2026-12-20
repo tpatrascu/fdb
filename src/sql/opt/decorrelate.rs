@@ -90,6 +90,7 @@ fn unnest_apply(
                 mark_col: None,
                 eq_keys: Vec::new(),
                 residual: Vec::new(),
+                range_pred: None,
             }),
             ApplyKind::Anti => graph.add_node(RelNode::Join {
                 left: outer,
@@ -98,6 +99,7 @@ fn unnest_apply(
                 mark_col: None,
                 eq_keys: Vec::new(),
                 residual: Vec::new(),
+                range_pred: None,
             }),
             ApplyKind::Left => graph.add_node(RelNode::Join {
                 left: outer,
@@ -106,6 +108,7 @@ fn unnest_apply(
                 mark_col: None,
                 eq_keys: Vec::new(),
                 residual: Vec::new(),
+                range_pred: None,
             }),
             ApplyKind::Single { out_col } => {
                 let inner_single = inner_cols[0];
@@ -120,6 +123,7 @@ fn unnest_apply(
                     mark_col: None,
                     eq_keys: Vec::new(),
                     residual: Vec::new(),
+                    range_pred: None,
                 })
             }
             ApplyKind::Mark {
@@ -141,6 +145,7 @@ fn unnest_apply(
                     mark_col: Some(out_col),
                     eq_keys,
                     residual,
+                    range_pred: None,
                 })
             }
         });
@@ -207,6 +212,7 @@ fn unnest_apply(
             mark_col: None,
             eq_keys,
             residual: Vec::new(),
+            range_pred: None,
         }),
         ApplyKind::Anti => graph.add_node(RelNode::Join {
             left: outer,
@@ -215,6 +221,7 @@ fn unnest_apply(
             mark_col: None,
             eq_keys,
             residual: Vec::new(),
+            range_pred: None,
         }),
         ApplyKind::Left => {
             let joined = graph.add_node(RelNode::Join {
@@ -224,6 +231,7 @@ fn unnest_apply(
                 mark_col: None,
                 eq_keys,
                 residual: Vec::new(),
+                range_pred: None,
             });
             // Strip domain columns `cur_d_cols` so output matches `outer_cols ++ inner_cols`.
             let mut exprs: Vec<(ColId, MirExpr)> =
@@ -250,6 +258,7 @@ fn unnest_apply(
                 mark_col: None,
                 eq_keys,
                 residual: Vec::new(),
+                range_pred: None,
             });
             let mut out_exprs: Vec<(ColId, MirExpr)> =
                 outer_cols.iter().map(|&c| (c, MirExpr::Col(c))).collect();
@@ -264,9 +273,6 @@ fn unnest_apply(
             is_in,
             predicate,
         } => {
-            // `eq_keys` match the correlated domain key (IS NOT DISTINCT FROM);
-            // `residual` evaluates the 3-valued IN predicate (or empty for EXISTS) over
-            // only the right rows matching the correlation key!
             let residual = predicate
                 .map(|p| {
                     if inner_remap.is_empty() {
@@ -284,6 +290,7 @@ fn unnest_apply(
                 mark_col: Some(out_col),
                 eq_keys,
                 residual,
+                range_pred: None,
             })
         }
     })
@@ -349,6 +356,7 @@ fn try_direct_fast_unnest(
                 mark_col,
                 eq_keys,
                 residual,
+                range_pred: None,
             })))
         }
         ApplyKind::Single { out_col } => {
@@ -396,6 +404,7 @@ fn try_direct_fast_unnest(
                 mark_col: None,
                 eq_keys,
                 residual,
+                range_pred: None,
             });
             let mut final_exprs: Vec<(ColId, MirExpr)> =
                 outer_cols.iter().map(|&c| (c, MirExpr::Col(c))).collect();
@@ -549,6 +558,7 @@ fn push_dependent_join(
                         mark_col: None,
                         eq_keys: Vec::new(),
                         residual: Vec::new(),
+                        range_pred: None,
                     });
                     memo.insert(node_id, (joined, d_fresh.clone(), orig_out_cols.clone()));
                     built.push((joined, d_fresh, orig_out_cols, BTreeMap::new()));
@@ -570,12 +580,20 @@ fn push_dependent_join(
                         right,
                         kind,
                         eq_keys,
+                        range_pred,
                         ..
                     } => {
                         let l_corr = subtree_uses_any(graph, *left, &corr_keys);
                         let r_corr = subtree_uses_any(graph, *right, &corr_keys);
+                        let rp_r_corr = range_pred
+                            .as_ref()
+                            .is_some_and(|rp| expr_uses_any(&rp.right_ts, &corr_keys));
+                        let rp_l_corr = range_pred
+                            .as_ref()
+                            .is_some_and(|rp| expr_uses_any(&rp.left_ts, &corr_keys));
                         if l_corr
                             && !r_corr
+                            && !rp_r_corr
                             && !eq_keys.iter().any(|k| expr_uses_any(&k.right, &corr_keys))
                             && !memo.contains_key(right)
                         {
@@ -583,6 +601,7 @@ fn push_dependent_join(
                             inputs.truncate(1);
                         } else if !l_corr
                             && r_corr
+                            && !rp_l_corr
                             && matches!(kind, JoinKind::Inner | JoinKind::Cross)
                             && !eq_keys.iter().any(|k| expr_uses_any(&k.left, &corr_keys))
                             && !memo.contains_key(left)
@@ -625,6 +644,7 @@ fn push_dependent_join(
                         mark_col: None,
                         eq_keys,
                         residual,
+                        range_pred: None,
                     });
                     (joined, d_fresh, orig_out_cols, BTreeMap::new())
                 } else {
@@ -746,6 +766,7 @@ fn push_dependent_join(
                         mark_col: None,
                         eq_keys,
                         residual: Vec::new(),
+                        range_pred: None,
                     });
                     let mut final_proj: Vec<(ColId, MirExpr)> = d_left_cols
                         .iter()
@@ -821,6 +842,7 @@ fn push_dependent_join(
                 mark_col,
                 eq_keys,
                 residual,
+                range_pred,
             } => {
                 if side == Side::Left {
                     let (nl, dl, _, l_remap) = children.next().expect("scheduled dependent input");
@@ -837,6 +859,7 @@ fn push_dependent_join(
                         .into_iter()
                         .map(|r| r.remap_cols(&local_map))
                         .collect();
+                    let new_rp = range_pred.map(|rp| rp.remap_cols(&local_map));
                     let out_cols: Vec<ColId> = orig_out_cols
                         .iter()
                         .map(|c| l_remap.get(c).copied().unwrap_or(*c))
@@ -848,6 +871,7 @@ fn push_dependent_join(
                         mark_col,
                         eq_keys: new_eq,
                         residual: new_res,
+                        range_pred: new_rp,
                     });
                     (j, dl, out_cols, l_remap)
                 } else if side == Side::Right {
@@ -865,6 +889,7 @@ fn push_dependent_join(
                         .into_iter()
                         .map(|r| r.remap_cols(&local_map))
                         .collect();
+                    let new_rp = range_pred.map(|rp| rp.remap_cols(&local_map));
                     let out_cols: Vec<ColId> = orig_out_cols
                         .iter()
                         .map(|c| r_remap.get(c).copied().unwrap_or(*c))
@@ -876,6 +901,7 @@ fn push_dependent_join(
                         mark_col,
                         eq_keys: new_eq,
                         residual: new_res,
+                        range_pred: new_rp,
                     });
                     // Reorder output columns so domain columns `dr` are strictly at the front
                     // (`dr ++ out_cols`), preserving positional alignment under `UnionAll`.
@@ -917,6 +943,16 @@ fn push_dependent_join(
                         .into_iter()
                         .map(|r| r.remap_cols(&both_map))
                         .collect();
+                    let new_rp = range_pred.map(|rp| crate::sql::ir::RangeJoinPred {
+                        left_ts: rp.left_ts.remap_cols(&dl_map),
+                        right_ts: rp.right_ts.remap_cols(&dr_map),
+                        mode: rp.mode,
+                        asof_tie_cols: rp
+                            .asof_tie_cols
+                            .iter()
+                            .map(|c| r_remap.get(c).copied().unwrap_or(*c))
+                            .collect(),
+                    });
                     let mut out_remap = BTreeMap::new();
                     let mut out_cols = Vec::with_capacity(orig_out_cols.len());
                     for &c in &orig_out_cols {
@@ -939,6 +975,7 @@ fn push_dependent_join(
                         mark_col,
                         eq_keys: new_eq,
                         residual: new_res,
+                        range_pred: new_rp,
                     });
                     if matches!(
                         eff_kind,
@@ -1342,6 +1379,7 @@ mod tests {
                 },
             ],
             residual: vec![],
+            range_pred: None,
         });
 
         let app = g.add_node(RelNode::Apply {
@@ -1416,6 +1454,7 @@ mod tests {
                 null_safe: false,
             }],
             residual: vec![],
+            range_pred: None,
         });
 
         // Branch 2: correlated Filter with matching [Int64, Int64, VarChar] output schema
@@ -1534,6 +1573,7 @@ mod tests {
                 null_safe: false,
             }],
             residual: vec![],
+            range_pred: None,
         });
         let app = g.add_node(RelNode::Apply {
             outer: oa,

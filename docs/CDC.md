@@ -693,3 +693,7 @@ Verification PASSED.
 - [TRANSACTIONS.md](TRANSACTIONS.md) — MVCC snapshot isolation and commit sequencing.
 - [OPERATIONS.md](OPERATIONS.md) — Checkpointing, vacuuming, and operational recovery.
 - [ERRORS.md](ERRORS.md) — Full `fdb::Error` catalog.
+
+## Event-time constraints
+
+A view event-time floor constrains both signs of the consolidated base delta before sync view selection and WAL submission, including async-only sources. A no-op passes. The floor is independent of slot acknowledgements and log retention. Recursive rounds and physical reclamation produce no extra events. A covered commit with zero net output contributes to `CdcReadEvent::Progress`.

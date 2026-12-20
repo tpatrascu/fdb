@@ -119,6 +119,12 @@ fn cmd_summary(db_dir: &Path) -> fdb::Result<()> {
         catalog.cdc_config.view_retention.len(),
     );
 
+    for (id, floor) in &catalog.event_time {
+        println!(
+            "View {} event-time floor {} us at commit {} on {:?}",
+            id.0, floor.micros, floor.cut, floor.sources
+        );
+    }
     for entry in &catalog.tables {
         let mut leaf_count = 0usize;
         let mut internal_count = 0usize;

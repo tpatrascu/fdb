@@ -59,8 +59,8 @@ use crate::mvcc::hint_sweeper::{
 use crate::mvcc::txn::{Snapshot, TxnManager};
 use crate::page::btree_internal::BTreeInternalRef;
 use crate::page::meta::{
-    CatalogData, IndexCatalogEntry, MetaPageData, TableCatalogEntry, ViewCatalogEntry,
-    ViewRefreshMode,
+    CatalogData, EventTimeFloor, IndexCatalogEntry, MetaPageData, TableCatalogEntry,
+    ViewCatalogEntry, ViewRefreshMode,
 };
 use crate::page::pax_leaf::{DEFAULT_AVG_VARLEN_BUDGET, PaxLeafRef};
 use crate::page::{
@@ -201,6 +201,7 @@ struct CatalogState {
     /// The durable definition of every registered view. An entry joins or leaves together with
     /// its registration, right after the catalog image that says so was queued in the WAL.
     views_catalog: Vec<ViewCatalogEntry>,
+    event_time: BTreeMap<ViewId, EventTimeFloor>,
     /// Persisted internal CDC configuration stored inside `CatalogData` (Page 1).
     cdc_config: CdcConfig,
 }
@@ -686,6 +687,7 @@ impl Database {
                 index_ids_by_name,
                 table_indexes,
                 views_catalog: catalog_data.views,
+                event_time: catalog_data.event_time,
                 cdc_config: catalog_data.cdc_config,
             }),
             catalog_persist_lock: Mutex::new(()),
@@ -1028,8 +1030,10 @@ use view_checkpoint::ViewCheckpointer;
 pub use view_replication::CdcViewSnapshot;
 mod view_recovery;
 pub use view_recovery::ViewRecoveryStats;
+mod event_time;
 mod views;
 use commit::*;
+pub use event_time::ViewEventTime;
 mod txn;
 pub(crate) use txn::OwnedIndexScan;
 use txn::TxnState;

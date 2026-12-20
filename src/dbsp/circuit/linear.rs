@@ -591,6 +591,12 @@ pub(super) fn for_each_op_input_stream(op: &CircuitOp, mut f: impl FnMut(StreamI
             f(*left);
             f(*right);
         }
+        CircuitOp::FixedPoint { base, captured, .. } => {
+            f(*base);
+            for &s in captured {
+                f(s);
+            }
+        }
         CircuitOp::Scan { .. }
         | CircuitOp::ViewScan { .. }
         | CircuitOp::Values { .. }
@@ -634,6 +640,85 @@ pub(crate) fn filter_into(
             cons.push_batch(&out)
         })
     })
+}
+
+pub(crate) fn eval_filter_snapshot(
+    input: &SpineSnapshot,
+    predicate: &VecExpr,
+    output_schema: &SchemaRef,
+    factory: &SpineFactory,
+    cancelled: &AtomicBool,
+) -> Result<SpineSnapshot> {
+    if input.is_physically_empty() {
+        return Ok(factory.empty_snapshot(Arc::clone(output_schema)));
+    }
+    let op_ctx = factory.op_context(cancelled);
+    let mut cons = factory.create_temp_consolidator(Arc::clone(output_schema));
+    let mut iter = input.scan_all(cancelled)?;
+    while let Some(eb) = iter.next_payload_batch()? {
+        eval_stateless_batch(
+            StatelessStep::Filter(predicate, None),
+            eb,
+            &op_ctx,
+            &mut |out| cons.push_batch(&out),
+        )?;
+    }
+    cons.finish()
+}
+
+pub(crate) fn eval_project_snapshot(
+    input: &SpineSnapshot,
+    exprs: &[VecExpr],
+    output_types: &[DataType],
+    output_schema: &SchemaRef,
+    factory: &SpineFactory,
+    cancelled: &AtomicBool,
+) -> Result<SpineSnapshot> {
+    if input.is_physically_empty() {
+        return Ok(factory.empty_snapshot(Arc::clone(output_schema)));
+    }
+    let op_ctx = factory.op_context(cancelled);
+    let mut cons = factory.create_temp_consolidator(Arc::clone(output_schema));
+    let mut iter = input.scan_all(cancelled)?;
+    while let Some(eb) = iter.next_payload_batch()? {
+        eval_stateless_batch(
+            StatelessStep::Project {
+                exprs,
+                output_types,
+                output_schema,
+            },
+            eb,
+            &op_ctx,
+            &mut |out| cons.push_batch(&out),
+        )?;
+    }
+    cons.finish()
+}
+
+pub(crate) fn eval_align_snapshot(
+    input: &SpineSnapshot,
+    output_schema: &SchemaRef,
+    factory: &SpineFactory,
+    cancelled: &AtomicBool,
+) -> Result<SpineSnapshot> {
+    if input.is_physically_empty() {
+        return Ok(factory.empty_snapshot(Arc::clone(output_schema)));
+    }
+    if input.schema() == output_schema {
+        return Ok(input.clone());
+    }
+    let op_ctx = factory.op_context(cancelled);
+    let mut cons = factory.create_temp_consolidator(Arc::clone(output_schema));
+    let mut iter = input.scan_all(cancelled)?;
+    while let Some(eb) = iter.next_payload_batch()? {
+        eval_stateless_batch(
+            StatelessStep::Align(output_schema),
+            eb,
+            &op_ctx,
+            &mut |out| cons.push_batch(&out),
+        )?;
+    }
+    cons.finish()
 }
 
 /// Evaluate VALUES only at the snapshot boundary. Admit row storage,

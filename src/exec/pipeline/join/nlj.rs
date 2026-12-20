@@ -487,6 +487,9 @@ impl VectorizedOp for NestedLoopJoinProbeOp {
                                 return Ok(true);
                             }
                             let res = match self.kind {
+                                JoinKind::Asof => {
+                                    unreachable!("ASOF join executes via TemporalJoinProbeOp")
+                                }
                                 JoinKind::Inner | JoinKind::Cross => {
                                     let combined = build_combined_batch(
                                         &sub_left,
@@ -641,7 +644,7 @@ impl VectorizedOp for NestedLoopJoinProbeOp {
                     // Finalize unmatched/mark rows for this left tile.
                     match self.kind {
                         JoinKind::Inner | JoinKind::Cross => {}
-                        JoinKind::Single => unreachable!(),
+                        JoinKind::Single | JoinKind::Asof => unreachable!(),
                         JoinKind::Left => {
                             if !emit_left_unmatched_chunks(
                                 &sub_left,

@@ -222,7 +222,7 @@ pub use cdc::{
 pub use db::CdcViewSnapshot;
 pub use db::{
     Database, DatabaseStats, DbConfig, OwnedTransaction, Transaction, ViewCheckpointStats,
-    ViewRecoveryStats, ViewSeedStats,
+    ViewEventTime, ViewRecoveryStats, ViewSeedStats,
 };
 pub use dbsp::AbelianGroup;
 pub use dbsp::circuit::{DbspCircuit, ViewSpineStats};

@@ -90,6 +90,11 @@ pub fn optimize_with_config(
         }
     }
 
+    // Phase 2b: Temporal band join recognition before join reordering can split predicates.
+    if rewrite::extract_band_joins(&mut graph)? && cfg.validate_each_pass {
+        validate(&graph, false)?;
+    }
+
     // Phase 3: Cost-based join ordering & build-side orientation
     if cfg.enable_join_reorder && join_order::reorder_joins(&mut graph, provider)? {
         if cfg.validate_each_pass {

@@ -13,9 +13,9 @@ use crate::error::{Error, Result};
 use crate::page::meta::{ViewCatalogEntry, ViewRefreshMode, ViewTableBinding};
 use crate::sql::expr::{BinaryOp, BoundExpr, ScalarFunc, UnaryOp, eval_expr, fold_balanced_bound};
 use crate::sql::types::{
-    ColumnMeta, coerce_value, infer_binary_type, infer_unary_type, normalize_ident,
+    ColumnMeta, ExprType, coerce_value, infer_binary_type, infer_unary_type, normalize_ident,
     normalize_object_name, promote_numeric_type, sql_data_type_to_fdb, unify_branch_types,
-    value_data_type,
+    unify_expr_types, value_data_type,
 };
 use crate::sql::views::view_columns;
 use crate::types::{ColumnDef, DataType, IndexDef, IndexId, TableId, TableSchema, Value, ViewId};
@@ -54,7 +54,7 @@ pub fn bind_statement(db: &Database, stmt: AstStmt) -> Result<BoundStatement> {
                 ));
             }
             let name = normalize_object_name(&cv.name)?;
-            let mut query = bind_query(db, &cv.query).map_err(view_bind_error)?;
+            let mut query = bind_query(db, &cv.query)?;
             if cv.columns.len() > query.output_columns.len() {
                 return Err(Error::SqlPlan(
                     "too many materialized view column aliases".into(),
@@ -152,7 +152,7 @@ use query::*;
 mod aggregate;
 use aggregate::*;
 mod window;
-pub(crate) use window::*;
+use window::*;
 mod budget;
 use budget::*;
 mod expr;

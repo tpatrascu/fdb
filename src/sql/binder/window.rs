@@ -1,21 +1,11 @@
 use super::*;
 
-const NUMERIC_RANGE: &str =
-    "RANGE window frames with numeric/interval offsets are scheduled for Phase 7";
-
-pub(crate) fn view_bind_error(error: Error) -> Error {
-    match error {
-        Error::SqlPlan(msg) if msg == NUMERIC_RANGE => Error::ViewNotIncremental(msg),
-        other => other,
-    }
-}
-
 fn bind_window_frame(
     frame: Option<&ast::WindowFrame>,
-    has_order_by: bool,
+    order_by: &[HirOrderBy],
 ) -> Result<WindowFrameSpec> {
     let Some(wf) = frame else {
-        return Ok(if has_order_by {
+        return Ok(if !order_by.is_empty() {
             WindowFrameSpec {
                 units: WindowFrameUnits::Range,
                 start: WindowFrameBoundSpec::UnboundedPreceding,
@@ -40,42 +30,46 @@ fn bind_window_frame(
         }
     };
 
+    let ty = order_by.first().and_then(|o| o.expr.inferred_type());
+    let offset = |e: &ast::Expr| -> Result<u64> {
+        if units == WindowFrameUnits::Range && ty == Some(DataType::Timestamp) {
+            let ast::Expr::Interval(iv) = e else {
+                return Err(Error::SqlPlan(
+                    "TIMESTAMP RANGE requires an INTERVAL".into(),
+                ));
+            };
+            return u64::try_from(parse_interval_micros(iv)?)
+                .map_err(|_| Error::SqlPlan("negative RANGE interval".into()));
+        }
+        if matches!(e, ast::Expr::Interval(_)) {
+            return Err(Error::SqlPlan("INTERVAL requires TIMESTAMP RANGE".into()));
+        }
+        let bound = bind_expr_no_scope(e)?;
+        let val = eval_expr(&bound, &[], &[])?;
+        let val = if units == WindowFrameUnits::Rows {
+            coerce_value(val, DataType::Int64)?
+        } else {
+            val
+        };
+        match val {
+            Value::Int32(v) if v >= 0 => Ok(v as u64),
+            Value::Int64(v) if v >= 0 => Ok(v as u64),
+            Value::UInt64(v) => Ok(v),
+            _ => Err(Error::SqlPlan(
+                "window offset must be a non-negative integer".into(),
+            )),
+        }
+    };
     let parse_bound = |b: &ast::WindowFrameBound| -> Result<WindowFrameBoundSpec> {
         match b {
             ast::WindowFrameBound::CurrentRow => Ok(WindowFrameBoundSpec::CurrentRow),
             ast::WindowFrameBound::Preceding(None) => Ok(WindowFrameBoundSpec::UnboundedPreceding),
             ast::WindowFrameBound::Following(None) => Ok(WindowFrameBoundSpec::UnboundedFollowing),
             ast::WindowFrameBound::Preceding(Some(e)) => {
-                if units == WindowFrameUnits::Range {
-                    return Err(Error::SqlPlan(NUMERIC_RANGE.into()));
-                }
-                let bound = bind_expr_no_scope(e)?;
-                let val = eval_expr(&bound, &[], &[])?;
-                let n = match coerce_value(val, DataType::Int64)? {
-                    Value::Int64(n) if n >= 0 => n as u64,
-                    _ => {
-                        return Err(Error::SqlPlan(
-                            "window frame PRECEDING offset must be a non-negative integer".into(),
-                        ));
-                    }
-                };
-                Ok(WindowFrameBoundSpec::Preceding(n))
+                Ok(WindowFrameBoundSpec::Preceding(offset(e)?))
             }
             ast::WindowFrameBound::Following(Some(e)) => {
-                if units == WindowFrameUnits::Range {
-                    return Err(Error::SqlPlan(NUMERIC_RANGE.into()));
-                }
-                let bound = bind_expr_no_scope(e)?;
-                let val = eval_expr(&bound, &[], &[])?;
-                let n = match coerce_value(val, DataType::Int64)? {
-                    Value::Int64(n) if n >= 0 => n as u64,
-                    _ => {
-                        return Err(Error::SqlPlan(
-                            "window frame FOLLOWING offset must be a non-negative integer".into(),
-                        ));
-                    }
-                };
-                Ok(WindowFrameBoundSpec::Following(n))
+                Ok(WindowFrameBoundSpec::Following(offset(e)?))
             }
         }
     };
@@ -109,7 +103,12 @@ fn bind_window_frame(
         return Err(Error::SqlPlan("invalid window frame bounds".into()));
     }
 
-    Ok(WindowFrameSpec { units, start, end })
+    let mut frame = WindowFrameSpec { units, start, end };
+    if frame.has_range_offset() && ty == Some(DataType::Timestamp) {
+        frame.units = WindowFrameUnits::RangeMicros;
+    }
+    frame.validate_order(order_by.len(), ty)?;
+    Ok(frame)
 }
 
 fn resolve_window_kind_and_type(
@@ -319,7 +318,7 @@ pub(super) fn bind_window_function(
             nulls_first,
         });
     }
-    let frame = bind_window_frame(spec.window_frame.as_ref(), !order_by.is_empty())?;
+    let frame = bind_window_frame(spec.window_frame.as_ref(), &order_by)?;
     Ok(HirExpr::Window(Box::new(HirWindowExpr {
         func,
         args,
@@ -385,7 +384,7 @@ pub(super) fn bind_window_function_post_agg(
             nulls_first,
         });
     }
-    let frame = bind_window_frame(spec.window_frame.as_ref(), !order_by.is_empty())?;
+    let frame = bind_window_frame(spec.window_frame.as_ref(), &order_by)?;
     Ok(HirExpr::Window(Box::new(HirWindowExpr {
         func,
         args,

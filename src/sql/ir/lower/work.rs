@@ -13,6 +13,15 @@ enum Task<'a> {
     Tail(&'a BoundQuery),
     Body(&'a BoundSetExpr),
     Combine(&'a BoundSetExpr),
+    RecursiveSetup {
+        cte_id: CteId,
+        output_columns: &'a [ColumnMeta],
+    },
+    RecursiveCombine {
+        cte_id: CteId,
+        distinct: bool,
+        output_columns: &'a [ColumnMeta],
+    },
     From(&'a BoundSelect),
     Aggregate(&'a BoundSelect),
     Project(&'a BoundSelect),
@@ -53,6 +62,7 @@ impl Lowerer {
                     for (c, meta) in result.1.iter().zip(&cte.query.output_columns) {
                         self.graph.cols[c.0 as usize].name.clone_from(&meta.name);
                     }
+                    self.graph.cte_names.insert(cte.id, cte.name.clone());
                     self.cte_map.insert(cte.id, result);
                 }
                 Task::Tail(q) => {
@@ -63,6 +73,27 @@ impl Lowerer {
                     BoundSetExpr::Query(q) => work.push(Task::Query(q)),
                     BoundSetExpr::SetOperation { left, right, .. } => {
                         work.extend([Task::Combine(expr), Task::Body(right), Task::Body(left)]);
+                    }
+                    BoundSetExpr::Recursive {
+                        cte_id,
+                        distinct,
+                        base,
+                        step,
+                        output_columns,
+                    } => {
+                        work.extend([
+                            Task::RecursiveCombine {
+                                cte_id: *cte_id,
+                                distinct: *distinct,
+                                output_columns,
+                            },
+                            Task::Body(step),
+                            Task::RecursiveSetup {
+                                cte_id: *cte_id,
+                                output_columns,
+                            },
+                            Task::Body(base),
+                        ]);
                     }
                     BoundSetExpr::Select(sel) => {
                         work.push(Task::From(sel));
@@ -79,6 +110,43 @@ impl Lowerer {
                 Task::Combine(expr) => {
                     let result = self.lower_set_expr(expr, &mut results, &outer)?;
                     results.push(result);
+                }
+                Task::RecursiveSetup {
+                    cte_id,
+                    output_columns,
+                } => {
+                    let self_cols: Vec<ColId> = output_columns
+                        .iter()
+                        .map(|c| self.graph.mint_col(&c.name, c.data_type, true))
+                        .collect();
+                    let self_node = self.graph.add_node(RelNode::RecursiveSelfRef {
+                        cte_id,
+                        cols: self_cols.clone(),
+                    });
+                    self.self_ref_map.insert(cte_id, (self_node, self_cols));
+                }
+                Task::RecursiveCombine {
+                    cte_id,
+                    distinct,
+                    output_columns,
+                } => {
+                    self.self_ref_map.remove(&cte_id);
+                    let (mut step_node, mut step_cols) = results.pop().unwrap();
+                    let (mut base_node, mut base_cols) = results.pop().unwrap();
+                    base_node = self.coerce_branch(base_node, &mut base_cols, output_columns);
+                    step_node = self.coerce_branch(step_node, &mut step_cols, output_columns);
+                    let out_cols: Vec<ColId> = output_columns
+                        .iter()
+                        .map(|c| self.graph.mint_col(&c.name, c.data_type, c.nullable))
+                        .collect();
+                    let rec_node = self.graph.add_node(RelNode::RecursiveCte {
+                        cte_id,
+                        base: base_node,
+                        step: step_node,
+                        distinct,
+                        output_cols: out_cols.clone(),
+                    });
+                    results.push((rec_node, out_cols));
                 }
                 Task::From(sel) => {
                     let result = match &sel.from {

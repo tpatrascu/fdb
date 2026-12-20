@@ -59,7 +59,7 @@ As a query moves through the compiler, column references change representation t
 
 Everything else passes to `Parser::new(&dialect).with_recursion_limit(384).with_tokens_with_locations(tokens).parse_statements()`, requiring exactly one statement per `SqlSession::execute` or `prepare` call. Multi-statement scripts (`SqlSession::execute_batch` and `fdb-sql`) split text via [`parse_sql_statements`](../src/sql/binder/mod.rs), which maps `Token::SemiColon` locations back to UTF-8 byte offsets without reserializing literals or identifiers and leaves any trailing lexical error in the final slice so earlier complete statements still execute in order. The REPL uses [`statement_buffer_complete`](../src/sql/binder/mod.rs) to detect complete semicolon-terminated input.
 
-`EXPLAIN` modifiers that `fdb` does not execute (`ANALYZE`, `VERBOSE`, `QUERY PLAN`, `ESTIMATE`, `FORMAT ...`, and parenthesized `EXPLAIN (...)` options) are rejected in [`bind_statement`](../src/sql/binder/mod.rs) rather than ignored. Likewise, table modifiers (`TABLESAMPLE`, `WITH` hints, `PARTITION`, time-travel `version`, `WITH ORDINALITY`, `ONLY`/`*`, index directives, JSON path, table-valued function args) are rejected by [`reject_unsupported_table_modifiers`](../src/sql/binder/mod.rs), `WITH RECURSIVE` is rejected in [`bind_query_ctx`](../src/sql/binder/mod.rs), and `LATERAL` derived tables are rejected in [`bind_table_factor_query`](../src/sql/binder/mod.rs).
+`EXPLAIN` modifiers that `fdb` does not execute (`ANALYZE`, `VERBOSE`, `QUERY PLAN`, `ESTIMATE`, `FORMAT ...`, and parenthesized `EXPLAIN (...)` options) are rejected in [`bind_statement`](../src/sql/binder/mod.rs) rather than ignored. Likewise, table modifiers (`TABLESAMPLE`, `WITH` hints, `PARTITION`, time-travel `version`, `WITH ORDINALITY`, `ONLY`/`*`, index directives, JSON path, table-valued function args) are rejected by [`reject_unsupported_table_modifiers`](../src/sql/binder/mod.rs), and `LATERAL` derived tables are rejected in [`bind_table_factor_query`](../src/sql/binder/mod.rs).
 
 ### Adversarial AST Complexity Budgets
 
@@ -655,3 +655,10 @@ ORDER BY total_spend DESC;
 +------------+-----------+-------------+
 (3 row(s))
 ```
+
+
+## Recursion and temporal planning
+
+A `RecursiveCte` owns the feedback leaf `RecursiveSelfRef`. Scope validation checks ownership and linearity without adding a graph cycle. Remapping a view allocates fresh CTE identities. The binder preserves duration identity through operator selection and lowers the value to microseconds. An offset frame records integral or microsecond units in `WindowFrameSpec` and in the checkpoint layout.
+
+A recognized band retains its ordered residual and normalized inclusive or exclusive fences. ASOF has its own join kind, nullable right output and explicit tie columns. Both form boundaries for join reordering. Inspect `EXPLAIN LOGICAL`, `EXPLAIN` and `EXPLAIN DBSP` to see the logical predicate, physical probing strategy and retained state.

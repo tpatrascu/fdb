@@ -216,6 +216,7 @@ impl Default for JoinAccumulator {
 impl JoinAccumulator {
     pub(super) fn new(kind: JoinKind, n_left: usize) -> Self {
         let state = match kind {
+            JoinKind::Asof => unreachable!("ASOF join executes via TemporalJoinProbeOp"),
             JoinKind::Inner | JoinKind::Cross => JoinAccState::InnerOrCross,
             JoinKind::Left => JoinAccState::Left {
                 matched: vec![false; n_left],

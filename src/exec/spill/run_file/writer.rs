@@ -1426,6 +1426,7 @@ impl RunFileWriter {
             }
         }
 
+        let old_resident_charge = self.resident_index_charge();
         let mut reservation = self.reservation;
         let run_index = if let Some(paged) = self.paged {
             let body = index_offset + 4;
@@ -1454,7 +1455,46 @@ impl RunFileWriter {
                 anchors: Vec::new(),
             }
         } else if self.compact_in_memory_fences && self.options.sorted && !self.index.is_empty() {
-            compact_sorted_index(self.index, reservation.as_mut())
+            // Seal into a paged index rather than CompactSampled so exact O(log B) fences remain
+            // available on disk for range and predecessor seeks without retaining O(B) keys in RAM.
+            let old_charge = old_resident_charge;
+            let mut locs = Locations::default();
+            locs.base = index_offset + 4;
+            let location_bytes = self.index.len().saturating_mul(size_of::<PagedLoc>());
+            if location_bytes > self.index_budget {
+                locs.page(self.spill_mgr.as_ref(), &self.final_path, &self.fd_pool)?;
+            } else {
+                locs.reserve_exact(self.index.len());
+            }
+            let mut sampler = AnchorSampler::new(self.anchor_budget);
+            let mut rel_offset = 0u64;
+            for (idx, entry) in self.index.into_iter().enumerate() {
+                let entry_len = (run_index::MIN_ENTRY_LEN as u64)
+                    + (entry.min_key.len() as u64)
+                    + (entry.max_key.len() as u64);
+                locs.push(PagedLoc {
+                    loc: BlockLocation {
+                        file_offset: entry.file_offset,
+                        block_len: entry.block_len,
+                        row_count: entry.row_count,
+                    },
+                    entry_offset: rel_offset,
+                })?;
+                let min_k = entry.min_key;
+                let max_k = entry.max_key;
+                sampler.offer(idx, &min_k, &max_k, || (min_k.clone(), max_k.clone()));
+                rel_offset += entry_len;
+            }
+            let anchors = sampler.finish();
+            let live = paged_index_bytes(locs.capacity(), &anchors);
+            if let Some(res) = reservation.as_mut() {
+                if old_charge > live {
+                    res.shrink(old_charge - live);
+                } else if live > old_charge {
+                    res.try_grow(live - old_charge)?;
+                }
+            }
+            RunIndex::Paged { locs, anchors }
         } else {
             RunIndex::FullFences(self.index)
         };

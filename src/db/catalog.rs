@@ -897,7 +897,7 @@ impl Database {
         removed_view: Option<ViewId>,
         cdc_config_override: Option<&CdcConfig>,
     ) -> Result<PageBuf> {
-        let (entries, index_entries, view_entries, next_view_id, cdc_config) = {
+        let (entries, index_entries, view_entries, next_view_id, cdc_config, event_time) = {
             let cat = self.catalog.read().unwrap();
             let mut v = Vec::with_capacity(cat.tables_by_id.len() + extra_tables.len());
             for handle in cat
@@ -956,7 +956,11 @@ impl Database {
             if let Some(vid) = removed_view {
                 cdc_cfg.remove_view(vid);
             }
-            (v, idx, views, cat.next_view_id, cdc_cfg)
+            // A queued DROP still enforces the floor until the log sync
+            // completes, but no subsequent image can revive the entry.
+            let mut floors = cat.event_time.clone();
+            floors.retain(|id, _| views.iter().any(|v| v.view_id == *id));
+            (v, idx, views, cat.next_view_id, cdc_cfg, floors)
         };
 
         let cat_data = CatalogData {
@@ -965,6 +969,7 @@ impl Database {
             views: view_entries,
             next_view_id,
             cdc_config,
+            event_time,
             lsn: Lsn::ZERO,
         };
         let mut buf = PageBuf::new(self.config.page_size);

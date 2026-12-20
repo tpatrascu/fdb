@@ -298,6 +298,7 @@ impl TopKSink {
 
     pub(super) fn keys(&self) -> SortRunKeys<'_> {
         SortRunKeys {
+            tie_rows: false,
             partition_by: &[],
             order_by: &self.order_by,
             order_families: &self.order_families,

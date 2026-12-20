@@ -32,7 +32,9 @@ use crate::exec::spill::memory::{
     MemoryManager, MemoryPressure, MemoryReservation, OwnedEncodedKeys, QueryMemoryAccount,
     ReservationKind, exec_batch_memory_bytes, logical_array_bytes,
 };
-use crate::exec::spill::merge::{MergeCursor, MergeMode, MergeRunSource};
+use crate::exec::spill::merge::{
+    MergeCursor, MergeMode, MergeRunSource, PredecessorHit, ReverseMergeCursor,
+};
 use crate::exec::spill::run_file::{
     BloomKeyExtractor, DecodedRunBlock, RunFdPool, RunFileReader, RunFileWriter, RunWriteOptions,
     SortKeyDir, batch_reservation_overhead, retain_shared_batch_reservation,
@@ -401,6 +403,8 @@ pub struct ColumnarSpine {
     cancel: Arc<AtomicBool>,
     /// See [`Self::content_version`].
     content_version: u64,
+    /// Optional OLAP query memory account when this spine serves a batch operator (e.g. P7.4).
+    query_account: Option<Arc<QueryMemoryAccount>>,
 }
 
 impl ColumnarSpine {
@@ -434,7 +438,25 @@ impl ColumnarSpine {
             exec_stats: None,
             cancel: Arc::new(AtomicBool::new(false)),
             content_version: 0,
+            query_account: None,
         })
+    }
+
+    /// Attach a query memory account so all allocations of this spine charge `ReservationKind::Olap`
+    /// to that query instead of global `ReservationKind::Spine`.
+    pub(crate) fn set_query_account(&mut self, account: Option<Arc<QueryMemoryAccount>>) {
+        self.query_account = account;
+    }
+
+    #[inline]
+    pub(super) fn reserve(&self, label: &'static str) -> MemoryReservation {
+        let kind = if self.query_account.is_some() {
+            ReservationKind::Olap
+        } else {
+            ReservationKind::Spine
+        };
+        self.memory
+            .reserve_with_kind(label, kind, self.query_account.clone())
     }
 
     /// Share `cancel` as this spine's cancellation token. Every merge, staging and compaction
@@ -492,6 +514,64 @@ impl ColumnarSpine {
             Arc::clone(&self.memory),
             self.target_batch_size,
         )
+    }
+
+    /// Stream all consolidated non-zero rows in `[lo, hi)` over the current published snapshot.
+    pub fn seek_range_iter<'a>(
+        &self,
+        lo: &[u8],
+        hi: Option<&[u8]>,
+        cancelled: &'a AtomicBool,
+    ) -> Result<SpineScanIter<'a>> {
+        self.snapshot().seek_range_iter(lo, hi, cancelled)
+    }
+
+    /// Stream all consolidated non-zero rows in `[lo, hi)` with an optional exact Bloom prefix.
+    pub fn seek_range_iter_with_bloom<'a>(
+        &self,
+        lo: &[u8],
+        hi: Option<&[u8]>,
+        bloom_prefix: Option<&[u8]>,
+        cancelled: &'a AtomicBool,
+    ) -> Result<SpineScanIter<'a>> {
+        self.snapshot()
+            .seek_range_iter_with_bloom(lo, hi, bloom_prefix, cancelled)
+    }
+
+    /// Find the greatest surviving positive key in `[lo, hi)` over the current published snapshot.
+    pub fn seek_le(
+        &self,
+        lo: &[u8],
+        hi: Option<&[u8]>,
+        bloom_prefix: Option<&[u8]>,
+        cancelled: &AtomicBool,
+    ) -> Result<Option<PredecessorHit>> {
+        self.snapshot().seek_le(lo, hi, bloom_prefix, cancelled)
+    }
+
+    /// Like [`Self::seek_le`], additionally returning the winning row's [`OwnedEncodedKeys`].
+    pub fn seek_le_keyed(
+        &self,
+        lo: &[u8],
+        hi: Option<&[u8]>,
+        bloom_prefix: Option<&[u8]>,
+        cancelled: &AtomicBool,
+    ) -> Result<Option<PredecessorHit>> {
+        self.snapshot()
+            .seek_le_keyed(lo, hi, bloom_prefix, cancelled)
+    }
+
+    /// Find the next distinct live non-NULL timestamp after `after_ts` in sort order under `prefix`.
+    pub fn next_live_timestamp(
+        &self,
+        prefix: &[u8],
+        dir: SortKeyDir,
+        after_ts: Option<i64>,
+        bloom_compatible: bool,
+        cancelled: &AtomicBool,
+    ) -> Result<Option<i64>> {
+        self.snapshot()
+            .next_live_timestamp(prefix, dir, after_ts, bloom_compatible, cancelled)
     }
 
     /// Upper bound on the absolute logical weight of any key in the published spine: the sum
@@ -564,16 +644,12 @@ impl ColumnarSpine {
         let est = self
             .key_spec
             .estimate_encoded_keys_bytes(&batch.batch, 0, batch.num_rows())?;
-        let mut key_res =
-            self.memory
-                .reserve_with_kind("spine_key_encode", ReservationKind::Spine, None);
+        let mut key_res = self.reserve("spine_key_encode");
         key_res.try_grow(est.peak_encode_bytes)?;
         let keys = self.key_spec.encode_keys(&batch.batch)?;
         key_res.resize(keys.memory_bytes())?;
         let owned_keys = OwnedEncodedKeys::with_reservation(keys, key_res);
-        let build_res =
-            self.memory
-                .reserve_with_kind("spine_mem_run", ReservationKind::Spine, None);
+        let build_res = self.reserve("spine_mem_run");
         self.try_build_mem_run_keyed_with_res(batch, &owned_keys, false, build_res)
     }
 
@@ -757,7 +833,7 @@ impl ColumnarSpine {
         &self,
         delta: &SpineSnapshot,
         with_keys: bool,
-        mut encode_fn: F,
+        encode_fn: F,
     ) -> Result<(Vec<SpineRun>, SpineSnapshot)>
     where
         F: FnMut(&ExecBatch, Option<&EncodedKeys>) -> Result<Option<(ExecBatch, EncodedKeys)>>,
@@ -773,7 +849,18 @@ impl ColumnarSpine {
             ));
         }
         let cancelled = Arc::clone(&self.cancel);
-        let mut iter = delta.scan_all(&cancelled)?;
+        self.stage_scan(delta.scan_all(&cancelled)?, with_keys, encode_fn)
+    }
+
+    fn stage_scan<F>(
+        &self,
+        mut iter: SpineScanIter<'_>,
+        with_keys: bool,
+        mut encode_fn: F,
+    ) -> Result<(Vec<SpineRun>, SpineSnapshot)>
+    where
+        F: FnMut(&ExecBatch, Option<&EncodedKeys>) -> Result<Option<(ExecBatch, EncodedKeys)>>,
+    {
         let mut stager = self.run_stager();
 
         loop {
@@ -941,9 +1028,7 @@ impl ColumnarSpine {
 
         // Pre-build & charge `published_runs` slice so Stage 3 apply is infallible.
         let total_run_count: usize = next_levels.iter().map(Vec::len).sum();
-        let mut next_runs_reservation =
-            self.memory
-                .reserve_with_kind("spine_published_runs", ReservationKind::Spine, None);
+        let mut next_runs_reservation = self.reserve("spine_published_runs");
         next_runs_reservation.try_grow(total_run_count.saturating_mul(size_of::<SpineRun>()))?;
         let mut flat = Vec::with_capacity(total_run_count);
         for level in &next_levels {
@@ -1023,9 +1108,7 @@ impl ColumnarSpine {
             out.push(Arc::clone(&merged));
             next_levels[2].push(SpineRun::OnDisk(merged));
         }
-        let mut next_runs_reservation =
-            self.memory
-                .reserve_with_kind("spine_published_runs", ReservationKind::Spine, None);
+        let mut next_runs_reservation = self.reserve("spine_published_runs");
         next_runs_reservation.try_grow(out.len().saturating_mul(size_of::<SpineRun>()))?;
         let next_runs: SpineRunList = Arc::new(SpineRuns::charged(
             next_levels[2].clone(),
@@ -1046,7 +1129,7 @@ impl ColumnarSpine {
         Ok(out)
     }
 
-    fn noop_update(&self) -> PreparedSpineUpdate {
+    pub(crate) fn noop_update(&self) -> PreparedSpineUpdate {
         PreparedSpineUpdate {
             is_noop: true,
             next_levels: Vec::new(),
@@ -1107,9 +1190,7 @@ impl ColumnarSpine {
         }
 
         let total_run_count: usize = next_levels.iter().map(Vec::len).sum();
-        let mut next_runs_reservation =
-            self.memory
-                .reserve_with_kind("spine_published_runs", ReservationKind::Spine, None);
+        let mut next_runs_reservation = self.reserve("spine_published_runs");
         next_runs_reservation.try_grow(total_run_count.saturating_mul(size_of::<SpineRun>()))?;
         let mut flat = Vec::with_capacity(total_run_count);
         for level in &next_levels {
@@ -1157,8 +1238,7 @@ impl ColumnarSpine {
                 split_overflow_pieces: true,
             },
             self.target_batch_size,
-            self.memory
-                .reserve_with_kind("spine_validate_i64", ReservationKind::Spine, None),
+            self.reserve("spine_validate_i64"),
         )?;
         let out_cap = (self.memory.limit_bytes() / 32).clamp(32 * 1024, 1024 * 1024);
         cursor.set_output_limit(out_cap);
@@ -1219,9 +1299,7 @@ impl ColumnarSpine {
         let est = self
             .key_spec
             .estimate_encoded_keys_bytes(&batch.batch, 0, batch.num_rows())?;
-        let mut key_res =
-            self.memory
-                .reserve_with_kind("spine_key_encode", ReservationKind::Spine, None);
+        let mut key_res = self.reserve("spine_key_encode");
         if let Err(err) = key_res.try_grow(est.peak_encode_bytes) {
             return match err {
                 Error::MemoryLimitExceeded { .. } => self
@@ -1234,9 +1312,7 @@ impl ColumnarSpine {
         key_res.resize(keys.memory_bytes())?;
         let owned_keys = OwnedEncodedKeys::with_reservation(keys, key_res);
 
-        let build_res =
-            self.memory
-                .reserve_with_kind("spine_mem_run", ReservationKind::Spine, None);
+        let build_res = self.reserve("spine_mem_run");
         match self.try_build_mem_run_keyed_with_res(batch, &owned_keys, true, build_res) {
             Ok(Some(mem_run)) => {
                 // Encoded input keys are no longer needed once `mem_run` owns its consolidated keys.
@@ -1279,9 +1355,7 @@ impl ColumnarSpine {
         batch: &ExecBatch,
         keys: &EncodedKeys,
     ) -> Result<Option<SpineRun>> {
-        let build_res =
-            self.memory
-                .reserve_with_kind("spine_mem_run", ReservationKind::Spine, None);
+        let build_res = self.reserve("spine_mem_run");
         match self.try_build_mem_run_keyed_with_res(batch, keys, true, build_res) {
             Ok(Some(mem_run)) => {
                 if mem_run.mem_bytes <= self.mem_budget_bytes && !self.memory.should_spill() {
@@ -1338,5 +1412,6 @@ mod checkpoint;
 pub(crate) use checkpoint::*;
 mod compact;
 use compact::*;
+mod retain;
 #[cfg(test)]
 mod tests;

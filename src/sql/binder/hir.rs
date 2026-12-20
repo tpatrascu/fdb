@@ -151,6 +151,7 @@ pub enum BoundSource {
     Table(TableId),
     View { registration_id: u64 },
     Cte(CteId),
+    RecursiveSelf(CteId),
     Derived(Box<BoundQuery>),
 }
 
@@ -197,6 +198,13 @@ pub enum JoinKind {
     Cross,
     Single,
     Mark { is_in: bool },
+    Asof,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct BoundAsofMatch {
+    pub left_ts: HirExpr,
+    pub right_ts: HirExpr,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -204,6 +212,7 @@ pub struct BoundJoin {
     pub kind: JoinKind,
     pub right: BoundRelation,
     pub on: Option<HirExpr>,
+    pub asof_match: Option<BoundAsofMatch>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -269,6 +278,8 @@ pub enum WindowFuncKind {
 pub enum WindowFrameUnits {
     Rows,
     Range,
+    /// RANGE with fixed-duration offsets over one TIMESTAMP.
+    RangeMicros,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -327,6 +338,8 @@ pub enum HirExpr {
         index: usize,
     },
     Literal(Value),
+    /// Fixed duration literal in microseconds (distinct from plain `BIGINT` until lowered).
+    Duration(i64),
     Unary {
         op: UnaryOp,
         expr: Box<HirExpr>,
@@ -432,6 +445,7 @@ impl HirExpr {
             HirExpr::ColumnRef { data_type, .. } => Some(*data_type),
             HirExpr::Param { .. } => None,
             HirExpr::Literal(v) => value_data_type(v),
+            HirExpr::Duration(_) => Some(DataType::Int64),
             HirExpr::Unary { op, expr } => infer_unary_type(*op, || expr.inferred_type()),
             HirExpr::Binary { op, left, right } => {
                 infer_binary_type(*op, || (left.inferred_type(), right.inferred_type()))
@@ -463,10 +477,125 @@ impl HirExpr {
         }
     }
 
+    /// True if `self` statically evaluates only to an untyped SQL `NULL` (with no parameters).
+    pub(crate) fn is_known_null(&self) -> bool {
+        match self {
+            HirExpr::Literal(Value::Null) => true,
+            HirExpr::Case {
+                when_then,
+                else_expr,
+                ..
+            } => {
+                when_then.iter().all(|(_, t)| t.is_known_null())
+                    && else_expr.as_deref().is_none_or(HirExpr::is_known_null)
+            }
+            HirExpr::ScalarFunc {
+                func: ScalarFunc::Coalesce,
+                args,
+            } => args.iter().all(HirExpr::is_known_null),
+            _ => false,
+        }
+    }
+
+    /// Infer binder-level expression type, preserving duration identity separately from `Int64`.
+    pub(crate) fn inferred_expr_type(&self) -> Option<ExprType> {
+        match self {
+            HirExpr::ColumnRef { data_type, .. } => Some(ExprType::Value(*data_type)),
+            HirExpr::Param { .. } => None,
+            HirExpr::Literal(v) => value_data_type(v).map(ExprType::Value),
+            HirExpr::Duration(_) => Some(ExprType::Duration),
+            HirExpr::Unary { op, expr } => match op {
+                UnaryOp::Not => Some(ExprType::Value(DataType::Bool)),
+                UnaryOp::Pos | UnaryOp::Neg => match expr.inferred_expr_type() {
+                    Some(ExprType::Duration) => Some(ExprType::Duration),
+                    Some(ExprType::Value(dt)) => {
+                        infer_unary_type(*op, || Some(dt)).map(ExprType::Value)
+                    }
+                    None => None,
+                },
+            },
+            HirExpr::Binary { op, left, right } => match op {
+                BinaryOp::TsAdd | BinaryOp::TsSub => Some(ExprType::Value(DataType::Timestamp)),
+                BinaryOp::TsDiff => Some(ExprType::Duration),
+                BinaryOp::Add | BinaryOp::Sub => {
+                    let lt = left.inferred_expr_type();
+                    let rt = right.inferred_expr_type();
+                    match (lt, rt) {
+                        (Some(ExprType::Duration), Some(ExprType::Duration)) => {
+                            Some(ExprType::Duration)
+                        }
+                        (Some(ExprType::Duration), None) if right.is_known_null() => {
+                            Some(ExprType::Duration)
+                        }
+                        (None, Some(ExprType::Duration)) if left.is_known_null() => {
+                            Some(ExprType::Duration)
+                        }
+                        _ => infer_binary_type(*op, || {
+                            (lt.map(ExprType::data_type), rt.map(ExprType::data_type))
+                        })
+                        .map(ExprType::Value),
+                    }
+                }
+                _ => infer_binary_type(*op, || (left.inferred_type(), right.inferred_type()))
+                    .map(ExprType::Value),
+            },
+            HirExpr::IsNull(_)
+            | HirExpr::IsNotNull(_)
+            | HirExpr::Between { .. }
+            | HirExpr::InList { .. }
+            | HirExpr::Like { .. }
+            | HirExpr::Exists { .. }
+            | HirExpr::InSubquery { .. } => Some(ExprType::Value(DataType::Bool)),
+            HirExpr::Case {
+                when_then,
+                else_expr,
+                ..
+            } => {
+                let branches: Vec<&HirExpr> = when_then
+                    .iter()
+                    .map(|(_, e)| e)
+                    .chain(else_expr.as_deref())
+                    .collect();
+                let has_unknown_non_null = branches
+                    .iter()
+                    .any(|b| b.inferred_expr_type().is_none() && !b.is_known_null());
+                let unified = unify_expr_types(branches.iter().map(|b| b.inferred_expr_type()));
+                match unified {
+                    Some(ExprType::Duration) if has_unknown_non_null => None,
+                    other => other,
+                }
+            }
+            HirExpr::Cast { target, .. } => Some(ExprType::Value(*target)),
+            HirExpr::ScalarFunc { func, args } => match func {
+                ScalarFunc::Coalesce => {
+                    let has_unknown_non_null = args
+                        .iter()
+                        .any(|a| a.inferred_expr_type().is_none() && !a.is_known_null());
+                    let unified = unify_expr_types(args.iter().map(HirExpr::inferred_expr_type));
+                    match unified {
+                        Some(ExprType::Duration) if has_unknown_non_null => None,
+                        other => other,
+                    }
+                }
+                ScalarFunc::NullIf | ScalarFunc::Abs => {
+                    args.first().and_then(HirExpr::inferred_expr_type)
+                }
+                _ => func
+                    .inferred_type(args.iter().map(HirExpr::inferred_type))
+                    .map(ExprType::Value),
+            },
+            HirExpr::ScalarSubquery(q) => q
+                .output_columns
+                .first()
+                .map(|c| ExprType::Value(c.data_type)),
+            HirExpr::Window(w) => Some(ExprType::Value(w.output_type)),
+        }
+    }
+
     pub fn has_local_col_refs(&self) -> bool {
         match self {
             HirExpr::ColumnRef { depth, .. } => *depth == 0,
-            HirExpr::Param { .. } | HirExpr::Literal(_) => false,
+            HirExpr::Param { .. } | HirExpr::Literal(_) | HirExpr::Duration(_) => false,
             HirExpr::Unary { expr, .. }
             | HirExpr::IsNull(expr)
             | HirExpr::IsNotNull(expr)
@@ -521,7 +650,7 @@ impl HirExpr {
     pub fn references_outer_depth(&self, target_depth: usize) -> bool {
         match self {
             HirExpr::ColumnRef { depth, .. } => *depth == target_depth,
-            HirExpr::Param { .. } | HirExpr::Literal(_) => false,
+            HirExpr::Param { .. } | HirExpr::Literal(_) | HirExpr::Duration(_) => false,
             HirExpr::Unary { expr, .. }
             | HirExpr::IsNull(expr)
             | HirExpr::IsNotNull(expr)
@@ -592,6 +721,174 @@ impl HirExpr {
         }
     }
 
+    pub fn references_outer_ge(&self, min_depth: usize) -> bool {
+        match self {
+            HirExpr::ColumnRef { depth, .. } => *depth >= min_depth,
+            HirExpr::Param { .. } | HirExpr::Literal(_) | HirExpr::Duration(_) => false,
+            HirExpr::Unary { expr, .. }
+            | HirExpr::IsNull(expr)
+            | HirExpr::IsNotNull(expr)
+            | HirExpr::Cast { expr, .. } => expr.references_outer_ge(min_depth),
+            HirExpr::Binary {
+                left,
+                op: op @ (BinaryOp::And | BinaryOp::Or),
+                right,
+            } => collect_hir_chain(left, right, *op)
+                .into_iter()
+                .any(|e| e.references_outer_ge(min_depth)),
+            HirExpr::Binary { left, right, .. } => {
+                left.references_outer_ge(min_depth) || right.references_outer_ge(min_depth)
+            }
+            HirExpr::Between {
+                expr, low, high, ..
+            } => {
+                expr.references_outer_ge(min_depth)
+                    || low.references_outer_ge(min_depth)
+                    || high.references_outer_ge(min_depth)
+            }
+            HirExpr::InList { expr, list, .. } => {
+                expr.references_outer_ge(min_depth)
+                    || list.iter().any(|e| e.references_outer_ge(min_depth))
+            }
+            HirExpr::Like { expr, pattern, .. } => {
+                expr.references_outer_ge(min_depth) || pattern.references_outer_ge(min_depth)
+            }
+            HirExpr::Case {
+                operand,
+                when_then,
+                else_expr,
+            } => {
+                operand
+                    .as_deref()
+                    .is_some_and(|e| e.references_outer_ge(min_depth))
+                    || when_then.iter().any(|(w, t)| {
+                        w.references_outer_ge(min_depth) || t.references_outer_ge(min_depth)
+                    })
+                    || else_expr
+                        .as_deref()
+                        .is_some_and(|e| e.references_outer_ge(min_depth))
+            }
+            HirExpr::ScalarFunc { args, .. } => {
+                args.iter().any(|a| a.references_outer_ge(min_depth))
+            }
+            HirExpr::ScalarSubquery(q) | HirExpr::Exists { subquery: q, .. } => {
+                q.references_outer_ge(min_depth + 1)
+            }
+            HirExpr::InSubquery { expr, subquery, .. } => {
+                expr.references_outer_ge(min_depth) || subquery.references_outer_ge(min_depth + 1)
+            }
+            HirExpr::Window(w) => {
+                w.args.iter().any(|a| a.references_outer_ge(min_depth))
+                    || w.partition_by
+                        .iter()
+                        .any(|p| p.references_outer_ge(min_depth))
+                    || w.order_by
+                        .iter()
+                        .any(|o| o.expr.references_outer_ge(min_depth))
+            }
+        }
+    }
+
+    pub fn contains_subquery(&self) -> bool {
+        match self {
+            HirExpr::ScalarSubquery(_) | HirExpr::Exists { .. } | HirExpr::InSubquery { .. } => {
+                true
+            }
+            HirExpr::ColumnRef { .. }
+            | HirExpr::Param { .. }
+            | HirExpr::Literal(_)
+            | HirExpr::Duration(_) => false,
+            HirExpr::Unary { expr, .. }
+            | HirExpr::IsNull(expr)
+            | HirExpr::IsNotNull(expr)
+            | HirExpr::Cast { expr, .. } => expr.contains_subquery(),
+            HirExpr::Binary {
+                left,
+                op: op @ (BinaryOp::And | BinaryOp::Or),
+                right,
+            } => collect_hir_chain(left, right, *op)
+                .into_iter()
+                .any(HirExpr::contains_subquery),
+            HirExpr::Binary { left, right, .. } => {
+                left.contains_subquery() || right.contains_subquery()
+            }
+            HirExpr::Between {
+                expr, low, high, ..
+            } => expr.contains_subquery() || low.contains_subquery() || high.contains_subquery(),
+            HirExpr::InList { expr, list, .. } => {
+                expr.contains_subquery() || list.iter().any(HirExpr::contains_subquery)
+            }
+            HirExpr::Like { expr, pattern, .. } => {
+                expr.contains_subquery() || pattern.contains_subquery()
+            }
+            HirExpr::Case {
+                operand,
+                when_then,
+                else_expr,
+            } => {
+                operand.as_deref().is_some_and(HirExpr::contains_subquery)
+                    || when_then
+                        .iter()
+                        .any(|(w, t)| w.contains_subquery() || t.contains_subquery())
+                    || else_expr.as_deref().is_some_and(HirExpr::contains_subquery)
+            }
+            HirExpr::ScalarFunc { args, .. } => args.iter().any(HirExpr::contains_subquery),
+            HirExpr::Window(w) => {
+                w.args.iter().any(HirExpr::contains_subquery)
+                    || w.partition_by.iter().any(HirExpr::contains_subquery)
+                    || w.order_by.iter().any(|o| o.expr.contains_subquery())
+            }
+        }
+    }
+
+    pub fn contains_window(&self) -> bool {
+        match self {
+            HirExpr::Window(_) => true,
+            HirExpr::ColumnRef { .. }
+            | HirExpr::Param { .. }
+            | HirExpr::Literal(_)
+            | HirExpr::Duration(_)
+            | HirExpr::ScalarSubquery(_)
+            | HirExpr::Exists { .. } => false,
+            HirExpr::InSubquery { expr, .. } => expr.contains_window(),
+            HirExpr::Unary { expr, .. }
+            | HirExpr::IsNull(expr)
+            | HirExpr::IsNotNull(expr)
+            | HirExpr::Cast { expr, .. } => expr.contains_window(),
+            HirExpr::Binary {
+                left,
+                op: op @ (BinaryOp::And | BinaryOp::Or),
+                right,
+            } => collect_hir_chain(left, right, *op)
+                .into_iter()
+                .any(HirExpr::contains_window),
+            HirExpr::Binary { left, right, .. } => {
+                left.contains_window() || right.contains_window()
+            }
+            HirExpr::Between {
+                expr, low, high, ..
+            } => expr.contains_window() || low.contains_window() || high.contains_window(),
+            HirExpr::InList { expr, list, .. } => {
+                expr.contains_window() || list.iter().any(HirExpr::contains_window)
+            }
+            HirExpr::Like { expr, pattern, .. } => {
+                expr.contains_window() || pattern.contains_window()
+            }
+            HirExpr::Case {
+                operand,
+                when_then,
+                else_expr,
+            } => {
+                operand.as_deref().is_some_and(HirExpr::contains_window)
+                    || when_then
+                        .iter()
+                        .any(|(w, t)| w.contains_window() || t.contains_window())
+                    || else_expr.as_deref().is_some_and(HirExpr::contains_window)
+            }
+            HirExpr::ScalarFunc { args, .. } => args.iter().any(HirExpr::contains_window),
+        }
+    }
+
     /// Convert a pure scalar, depth-0 `HirExpr` (no subqueries or windows) to `BoundExpr`.
     pub fn to_bound_expr(&self) -> Result<BoundExpr> {
         crate::stack::try_guarded(|| self.to_bound_node())
@@ -616,6 +913,7 @@ impl HirExpr {
             }
             HirExpr::Param { index } => BoundExpr::Param { index: *index },
             HirExpr::Literal(v) => BoundExpr::Literal(v.clone()),
+            HirExpr::Duration(us) => BoundExpr::Literal(Value::Int64(*us)),
             HirExpr::Unary { op, expr } => BoundExpr::Unary {
                 op: *op,
                 expr: Box::new(expr.to_bound_expr()?),
@@ -801,6 +1099,46 @@ impl BoundSelect {
                 .iter()
                 .any(|e| e.references_outer_depth(depth))
     }
+
+    pub fn references_outer_ge(&self, min_depth: usize) -> bool {
+        if let Some(ref from) = self.from {
+            for rel in from.relations() {
+                if let BoundSource::Derived(sub) = &rel.source
+                    && sub.references_outer_ge(min_depth)
+                {
+                    return true;
+                }
+            }
+            for j in &from.joins {
+                if j.on
+                    .as_ref()
+                    .is_some_and(|e| e.references_outer_ge(min_depth))
+                {
+                    return true;
+                }
+            }
+        }
+        self.filter
+            .as_ref()
+            .is_some_and(|e| e.references_outer_ge(min_depth))
+            || self
+                .group_by
+                .iter()
+                .any(|e| e.references_outer_ge(min_depth))
+            || self.aggregates.iter().any(|a| {
+                a.arg
+                    .as_ref()
+                    .is_some_and(|e| e.references_outer_ge(min_depth))
+            })
+            || self
+                .having
+                .as_ref()
+                .is_some_and(|e| e.references_outer_ge(min_depth))
+            || self
+                .select_exprs
+                .iter()
+                .any(|e| e.references_outer_ge(min_depth))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -811,6 +1149,13 @@ pub enum BoundSetExpr {
         all: bool,
         left: Box<BoundSetExpr>,
         right: Box<BoundSetExpr>,
+        output_columns: Vec<ColumnMeta>,
+    },
+    Recursive {
+        cte_id: CteId,
+        distinct: bool,
+        base: Box<BoundSetExpr>,
+        step: Box<BoundSetExpr>,
         output_columns: Vec<ColumnMeta>,
     },
     Values {
@@ -825,6 +1170,7 @@ impl BoundSetExpr {
         match self {
             BoundSetExpr::Select(s) => &s.output_columns,
             BoundSetExpr::SetOperation { output_columns, .. }
+            | BoundSetExpr::Recursive { output_columns, .. }
             | BoundSetExpr::Values { output_columns, .. } => output_columns,
             BoundSetExpr::Query(q) => &q.output_columns,
         }
@@ -836,10 +1182,29 @@ impl BoundSetExpr {
             BoundSetExpr::SetOperation { left, right, .. } => {
                 left.references_outer_depth(depth) || right.references_outer_depth(depth)
             }
+            BoundSetExpr::Recursive { base, step, .. } => {
+                base.references_outer_depth(depth) || step.references_outer_depth(depth)
+            }
             BoundSetExpr::Values { rows, .. } => rows
                 .iter()
                 .any(|r| r.iter().any(|e| e.references_outer_depth(depth))),
             BoundSetExpr::Query(q) => q.references_outer_depth(depth),
+        }
+    }
+
+    pub fn references_outer_ge(&self, min_depth: usize) -> bool {
+        match self {
+            BoundSetExpr::Select(s) => s.references_outer_ge(min_depth),
+            BoundSetExpr::SetOperation { left, right, .. } => {
+                left.references_outer_ge(min_depth) || right.references_outer_ge(min_depth)
+            }
+            BoundSetExpr::Recursive { base, step, .. } => {
+                base.references_outer_ge(min_depth) || step.references_outer_ge(min_depth)
+            }
+            BoundSetExpr::Values { rows, .. } => rows
+                .iter()
+                .any(|r| r.iter().any(|e| e.references_outer_ge(min_depth))),
+            BoundSetExpr::Query(q) => q.references_outer_ge(min_depth),
         }
     }
 }
@@ -867,6 +1232,19 @@ impl BoundQuery {
                     .order_by
                     .iter()
                     .any(|o| o.expr.references_outer_depth(depth))
+        })
+    }
+
+    pub fn references_outer_ge(&self, min_depth: usize) -> bool {
+        crate::stack::guarded(|| {
+            self.ctes
+                .iter()
+                .any(|c| c.query.references_outer_ge(min_depth))
+                || self.body.references_outer_ge(min_depth)
+                || self
+                    .order_by
+                    .iter()
+                    .any(|o| o.expr.references_outer_ge(min_depth))
         })
     }
 }
@@ -943,4 +1321,41 @@ pub struct BoundDelete {
 pub struct BoundReturning {
     pub columns: Vec<ColumnMeta>,
     pub exprs: Vec<BoundExpr>,
+}
+
+impl WindowFrameSpec {
+    pub(crate) fn has_range_offset(self) -> bool {
+        use WindowFrameBoundSpec::*;
+        self.units != WindowFrameUnits::Rows
+            && [self.start, self.end]
+                .iter()
+                .any(|b| matches!(b, Preceding(_) | Following(_)))
+    }
+
+    pub(crate) fn validate_order(self, count: usize, ty: Option<DataType>) -> Result<()> {
+        if self.has_range_offset()
+            && !(count == 1
+                && matches!(
+                    (self.units, ty),
+                    (
+                        WindowFrameUnits::Range,
+                        Some(DataType::Int32 | DataType::Int64 | DataType::UInt64)
+                    ) | (WindowFrameUnits::RangeMicros, Some(DataType::Timestamp))
+                ))
+        {
+            return Err(Error::SqlPlan("offset RANGE requires one integral ORDER BY with integer offsets or one TIMESTAMP with INTERVAL offsets".into()));
+        }
+        Ok(())
+    }
+}
+
+impl WindowFrameBoundSpec {
+    pub(crate) fn distance(self) -> Option<i128> {
+        match self {
+            Self::Preceding(n) => Some(-i128::from(n)),
+            Self::Following(n) => Some(i128::from(n)),
+            Self::CurrentRow => Some(0),
+            _ => None,
+        }
+    }
 }

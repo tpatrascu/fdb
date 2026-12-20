@@ -696,3 +696,11 @@ budgets:
   SET CDC RETENTION (...)` while giving critical tables longer windows. Mixed sealed segments
   automatically compact when dead-table bytes dominate. Keep `sync_on_append = false` (default) —
   `wal.log` already guarantees crash durability.
+
+## Event-time floors
+
+Only advance a floor when **all writers** can guarantee that no future net change will touch an older source timestamp. `Database::advance_view_event_time(name, micros)` persists this constraint for direct non-null timestamp inputs. It applies to transactions already open, both signs of updates and deletes. Equality is allowed. The strictest live floor applies until its view is durably dropped. Recreating the name starts without the old constraint.
+
+Use `Database::view_event_time` to compare the enforced floor and commit cut with the reclaimed floor. Async reclamation waits for catch-up. Retry the same floor after a resource failure. A catalog write or sync failure can leave enforcement active. Check status before retrying. `pax-inspect` reports the persisted bindings.
+
+For trailing bands retain the matching right history and exceptional left times. ASOF retains one predecessor per key below the floor. Rolling traces retain preceding and following context. Unsafe bands, recursive sources and nonlocal windows cannot advance. Historical SQL results, retained checkpoints, reader leases and CDC can consume additional space.

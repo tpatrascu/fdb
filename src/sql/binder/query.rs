@@ -50,52 +50,108 @@ fn bind_query_ctx_inner(
     outer_scopes: &[&Scope<'_>],
 ) -> Result<BoundQuery> {
     if let Some(with) = &query.with {
-        if with.recursive {
-            return Err(Error::SqlPlan(
-                "WITH RECURSIVE is not yet supported (scheduled for Phase 7)".into(),
-            ));
-        }
         ctx.cte_scopes.push(HashMap::new());
         let result = (|| -> Result<BoundQuery> {
             let mut ctes = Vec::with_capacity(with.cte_tables.len());
-            for cte in &with.cte_tables {
-                let cte_name = normalize_ident(&cte.alias.name);
-                if ctx.cte_scopes.last().unwrap().contains_key(&cte_name) {
-                    return Err(Error::SqlPlan(format!(
-                        "WITH query name '{cte_name}' specified more than once"
-                    )));
-                }
-                let mut bound_cte_query = bind_query_ctx(ctx, &cte.query, outer_scopes)?;
-                if !cte.alias.columns.is_empty() {
-                    if cte.alias.columns.len() != bound_cte_query.output_columns.len() {
+            if with.recursive {
+                // Pre-check duplicates and reserve every name in the WITH RECURSIVE list so self
+                // or forward references can never accidentally resolve to a catalog table or outer CTE.
+                let mut seen_names =
+                    std::collections::HashSet::with_capacity(with.cte_tables.len());
+                for cte in &with.cte_tables {
+                    let cte_name = normalize_ident(&cte.alias.name);
+                    if !seen_names.insert(cte_name.clone()) {
                         return Err(Error::SqlPlan(format!(
-                            "CTE '{cte_name}' specifies {} column aliases, but query returns {} columns",
-                            cte.alias.columns.len(),
-                            bound_cte_query.output_columns.len()
+                            "WITH query name '{cte_name}' specified more than once"
                         )));
                     }
-                    for (col, alias_col) in bound_cte_query
-                        .output_columns
-                        .iter_mut()
-                        .zip(cte.alias.columns.iter())
-                    {
-                        col.name = normalize_ident(&alias_col.name);
-                    }
+                    ctx.cte_scopes.last_mut().unwrap().insert(
+                        cte_name,
+                        CteEntry::Reserved {
+                            is_self: false,
+                            in_anchor: false,
+                        },
+                    );
                 }
-                let id = ctx.alloc_cte_id();
-                let entry = CteEntry {
-                    id,
-                    columns: bound_cte_query.output_columns.clone(),
-                };
-                ctx.cte_scopes
-                    .last_mut()
-                    .unwrap()
-                    .insert(cte_name.clone(), entry);
-                ctes.push(BoundCte {
-                    id,
-                    name: cte_name,
-                    query: bound_cte_query,
-                });
+
+                for cte in &with.cte_tables {
+                    let cte_name = normalize_ident(&cte.alias.name);
+                    // Mark `cte_name` as the current self-probe target. Try binding normally first
+                    // so ordinary non-recursive CTEs inside `WITH RECURSIVE` (including top-level
+                    // UNIONs with GROUP BY, LIMIT, or branch widening) keep full ordinary semantics.
+                    ctx.cte_scopes.last_mut().unwrap().insert(
+                        cte_name.clone(),
+                        CteEntry::Reserved {
+                            is_self: true,
+                            in_anchor: false,
+                        },
+                    );
+                    let prev_probing = std::mem::replace(&mut ctx.probing_self_ref, true);
+                    let prev_saw = std::mem::replace(&mut ctx.saw_self_ref, false);
+                    let probe_res = bind_query_ctx(ctx, &cte.query, outer_scopes);
+                    let saw_self = std::mem::replace(&mut ctx.saw_self_ref, prev_saw);
+                    ctx.probing_self_ref = prev_probing;
+
+                    let (id, bound_cte_query) = match probe_res {
+                        Ok(mut bound) => {
+                            apply_cte_column_aliases(
+                                &cte_name,
+                                &cte.alias.columns,
+                                &mut bound.output_columns,
+                            )?;
+                            (ctx.alloc_cte_id(), bound)
+                        }
+                        Err(_) if saw_self => {
+                            let id = ctx.alloc_cte_id();
+                            let bound = bind_recursive_cte(ctx, id, &cte_name, cte, outer_scopes)?;
+                            (id, bound)
+                        }
+                        Err(e) => return Err(e),
+                    };
+
+                    let entry = CteEntry::Defined {
+                        id,
+                        columns: bound_cte_query.output_columns.clone(),
+                    };
+                    ctx.cte_scopes
+                        .last_mut()
+                        .unwrap()
+                        .insert(cte_name.clone(), entry);
+                    ctes.push(BoundCte {
+                        id,
+                        name: cte_name,
+                        query: bound_cte_query,
+                    });
+                }
+            } else {
+                for cte in &with.cte_tables {
+                    let cte_name = normalize_ident(&cte.alias.name);
+                    if ctx.cte_scopes.last().unwrap().contains_key(&cte_name) {
+                        return Err(Error::SqlPlan(format!(
+                            "WITH query name '{cte_name}' specified more than once"
+                        )));
+                    }
+                    let mut bound_cte_query = bind_query_ctx(ctx, &cte.query, outer_scopes)?;
+                    apply_cte_column_aliases(
+                        &cte_name,
+                        &cte.alias.columns,
+                        &mut bound_cte_query.output_columns,
+                    )?;
+                    let id = ctx.alloc_cte_id();
+                    let entry = CteEntry::Defined {
+                        id,
+                        columns: bound_cte_query.output_columns.clone(),
+                    };
+                    ctx.cte_scopes
+                        .last_mut()
+                        .unwrap()
+                        .insert(cte_name.clone(), entry);
+                    ctes.push(BoundCte {
+                        id,
+                        name: cte_name,
+                        query: bound_cte_query,
+                    });
+                }
             }
             bind_query_body_and_tail(ctx, query, ctes, outer_scopes)
         })();
@@ -104,6 +160,500 @@ fn bind_query_ctx_inner(
     } else {
         bind_query_body_and_tail(ctx, query, Vec::new(), outer_scopes)
     }
+}
+
+fn apply_cte_column_aliases(
+    cte_name: &str,
+    alias_cols: &[ast::TableAliasColumnDef],
+    output_columns: &mut [ColumnMeta],
+) -> Result<()> {
+    if alias_cols.is_empty() {
+        return Ok(());
+    }
+    if alias_cols.len() != output_columns.len() {
+        return Err(Error::SqlPlan(format!(
+            "CTE '{cte_name}' specifies {} column aliases, but query returns {} columns",
+            alias_cols.len(),
+            output_columns.len()
+        )));
+    }
+    let mut seen = std::collections::HashSet::with_capacity(alias_cols.len());
+    for (col, alias_col) in output_columns.iter_mut().zip(alias_cols.iter()) {
+        let cname = normalize_ident(&alias_col.name);
+        if !seen.insert(cname.clone()) {
+            return Err(Error::SqlPlan(format!(
+                "CTE '{cte_name}' specifies duplicate column name '{cname}'"
+            )));
+        }
+        col.name = cname;
+    }
+    Ok(())
+}
+
+fn is_lossless_recursive_coercion(step_ty: DataType, anchor_ty: DataType) -> bool {
+    if step_ty == anchor_ty {
+        return true;
+    }
+    matches!(
+        (step_ty, anchor_ty),
+        (DataType::Int32, DataType::Int64)
+            | (DataType::Float32, DataType::Float64)
+            | (DataType::Int32, DataType::Float64)
+    )
+}
+
+fn bind_recursive_cte(
+    ctx: &mut BinderCtx<'_>,
+    id: CteId,
+    cte_name: &str,
+    cte: &ast::Cte,
+    outer_scopes: &[&Scope<'_>],
+) -> Result<BoundQuery> {
+    if cte.query.with.is_some() {
+        return Err(Error::SqlPlan(format!(
+            "recursive CTE '{cte_name}' cannot have a nested WITH clause on the recursive union itself"
+        )));
+    }
+    if cte.query.order_by.is_some() || cte.query.limit_clause.is_some() {
+        return Err(Error::SqlPlan(format!(
+            "ORDER BY / LIMIT / OFFSET on recursive CTE '{cte_name}' is not supported"
+        )));
+    }
+    let ast::SetExpr::SetOperation {
+        op: ast::SetOperator::Union,
+        set_quantifier,
+        left,
+        right,
+    } = cte.query.body.as_ref()
+    else {
+        return Err(Error::SqlPlan(format!(
+            "recursive CTE '{cte_name}' must have the form '<anchor> UNION [ALL] <recursive step>'"
+        )));
+    };
+    let distinct = match set_quantifier {
+        ast::SetQuantifier::All => false,
+        ast::SetQuantifier::None | ast::SetQuantifier::Distinct => true,
+        other => {
+            return Err(Error::SqlPlan(format!(
+                "unsupported set quantifier '{other}' in recursive CTE '{cte_name}'"
+            )));
+        }
+    };
+
+    // 1. Bind anchor without self visibility (reserving `cte_name` as anchor-prohibited).
+    ctx.cte_scopes.last_mut().unwrap().insert(
+        cte_name.to_string(),
+        CteEntry::Reserved {
+            is_self: true,
+            in_anchor: true,
+        },
+    );
+    let bound_anchor = bind_set_expr(ctx, left, outer_scopes)?;
+    if bound_anchor.references_outer_ge(1) {
+        return Err(Error::SqlPlan(format!(
+            "correlated outer references are not supported in recursive CTE '{cte_name}'"
+        )));
+    }
+
+    let mut anchor_cols = bound_anchor.output_columns().to_vec();
+    apply_cte_column_aliases(cte_name, &cte.alias.columns, &mut anchor_cols)?;
+    let anchor_untyped = set_expr_untyped_nulls(&bound_anchor);
+    for (i, (&untyped, col)) in anchor_untyped.iter().zip(anchor_cols.iter()).enumerate() {
+        if untyped {
+            return Err(Error::SqlPlan(format!(
+                "recursive CTE '{cte_name}' column {} ('{}') has an untyped NULL or parameter in the anchor term; add an explicit CAST",
+                i + 1,
+                col.name
+            )));
+        }
+    }
+
+    // 2. Expose anchor schema with conservative nullability while binding the recursive step.
+    let feedback_cols: Vec<ColumnMeta> = anchor_cols
+        .iter()
+        .map(|c| ColumnMeta::new(c.name.clone(), c.data_type, true))
+        .collect();
+    ctx.cte_scopes.last_mut().unwrap().insert(
+        cte_name.to_string(),
+        CteEntry::SelfRef {
+            id,
+            columns: feedback_cols,
+        },
+    );
+    let bound_step = bind_set_expr(ctx, right, outer_scopes)?;
+
+    // 3. Validate arity, lossless coercion to frozen anchor types, and feedback-path legality.
+    let step_cols = bound_step.output_columns();
+    if step_cols.len() != anchor_cols.len() {
+        return Err(Error::SqlPlan(format!(
+            "recursive CTE '{cte_name}' branches must have the same number of columns ({} vs {})",
+            anchor_cols.len(),
+            step_cols.len()
+        )));
+    }
+    let step_untyped = set_expr_untyped_nulls(&bound_step);
+    let mut output_columns = Vec::with_capacity(anchor_cols.len());
+    for i in 0..anchor_cols.len() {
+        let a_col = &anchor_cols[i];
+        let s_col = &step_cols[i];
+        if !step_untyped[i] && !is_lossless_recursive_coercion(s_col.data_type, a_col.data_type) {
+            return Err(Error::SqlPlan(format!(
+                "recursive CTE '{cte_name}' column {} ('{}') freezes type {} from the anchor and cannot losslessly coerce recursive term type {}; add an explicit CAST",
+                i + 1,
+                a_col.name,
+                a_col.data_type.name(),
+                s_col.data_type.name()
+            )));
+        }
+        output_columns.push(ColumnMeta::new(
+            a_col.name.clone(),
+            a_col.data_type,
+            a_col.nullable || s_col.nullable || step_untyped[i],
+        ));
+    }
+
+    if bound_step.references_outer_ge(1) {
+        return Err(Error::SqlPlan(format!(
+            "correlated feedback is not supported in recursive CTE '{cte_name}'"
+        )));
+    }
+    let self_count = validate_recursive_step_set_expr(&bound_step, id, cte_name)?;
+    if self_count == 0 {
+        return Err(Error::SqlPlan(format!(
+            "recursive CTE '{cte_name}' recursive term must reference '{cte_name}' exactly once (found 0)"
+        )));
+    }
+    if self_count > 1 {
+        return Err(Error::SqlPlan(format!(
+            "recursive CTE '{cte_name}' cannot reference itself more than once in its recursive term (non-linear recursion is not supported)"
+        )));
+    }
+
+    Ok(BoundQuery {
+        ctes: Vec::new(),
+        body: BoundSetExpr::Recursive {
+            cte_id: id,
+            distinct,
+            base: Box::new(bound_anchor),
+            step: Box::new(bound_step),
+            output_columns: output_columns.clone(),
+        },
+        order_by: Vec::new(),
+        limit: None,
+        offset: None,
+        output_columns,
+    })
+}
+
+fn expr_refs_recursive_self(expr: &HirExpr, cte_id: CteId) -> bool {
+    match expr {
+        HirExpr::ColumnRef { .. }
+        | HirExpr::Param { .. }
+        | HirExpr::Literal(_)
+        | HirExpr::Duration(_) => false,
+        HirExpr::Unary { expr, .. }
+        | HirExpr::IsNull(expr)
+        | HirExpr::IsNotNull(expr)
+        | HirExpr::Cast { expr, .. } => expr_refs_recursive_self(expr, cte_id),
+        HirExpr::Binary {
+            left,
+            op: op @ (BinaryOp::And | BinaryOp::Or),
+            right,
+        } => collect_hir_chain(left, right, *op)
+            .into_iter()
+            .any(|e| expr_refs_recursive_self(e, cte_id)),
+        HirExpr::Binary { left, right, .. } => {
+            expr_refs_recursive_self(left, cte_id) || expr_refs_recursive_self(right, cte_id)
+        }
+        HirExpr::Between {
+            expr, low, high, ..
+        } => {
+            expr_refs_recursive_self(expr, cte_id)
+                || expr_refs_recursive_self(low, cte_id)
+                || expr_refs_recursive_self(high, cte_id)
+        }
+        HirExpr::InList { expr, list, .. } => {
+            expr_refs_recursive_self(expr, cte_id)
+                || list.iter().any(|e| expr_refs_recursive_self(e, cte_id))
+        }
+        HirExpr::Like { expr, pattern, .. } => {
+            expr_refs_recursive_self(expr, cte_id) || expr_refs_recursive_self(pattern, cte_id)
+        }
+        HirExpr::Case {
+            operand,
+            when_then,
+            else_expr,
+        } => {
+            operand
+                .as_deref()
+                .is_some_and(|e| expr_refs_recursive_self(e, cte_id))
+                || when_then.iter().any(|(w, t)| {
+                    expr_refs_recursive_self(w, cte_id) || expr_refs_recursive_self(t, cte_id)
+                })
+                || else_expr
+                    .as_deref()
+                    .is_some_and(|e| expr_refs_recursive_self(e, cte_id))
+        }
+        HirExpr::ScalarFunc { args, .. } => {
+            args.iter().any(|a| expr_refs_recursive_self(a, cte_id))
+        }
+        HirExpr::ScalarSubquery(q) | HirExpr::Exists { subquery: q, .. } => {
+            query_refs_recursive_self(q, cte_id)
+        }
+        HirExpr::InSubquery { expr, subquery, .. } => {
+            expr_refs_recursive_self(expr, cte_id) || query_refs_recursive_self(subquery, cte_id)
+        }
+        HirExpr::Window(w) => {
+            w.args.iter().any(|a| expr_refs_recursive_self(a, cte_id))
+                || w.partition_by
+                    .iter()
+                    .any(|p| expr_refs_recursive_self(p, cte_id))
+                || w.order_by
+                    .iter()
+                    .any(|o| expr_refs_recursive_self(&o.expr, cte_id))
+        }
+    }
+}
+
+fn query_refs_recursive_self(q: &BoundQuery, cte_id: CteId) -> bool {
+    q.ctes
+        .iter()
+        .any(|c| query_refs_recursive_self(&c.query, cte_id))
+        || set_expr_refs_recursive_self(&q.body, cte_id)
+        || q.order_by
+            .iter()
+            .any(|o| expr_refs_recursive_self(&o.expr, cte_id))
+}
+
+fn set_expr_refs_recursive_self(se: &BoundSetExpr, cte_id: CteId) -> bool {
+    match se {
+        BoundSetExpr::Select(sel) => {
+            if let Some(ref from) = sel.from {
+                for rel in from.relations() {
+                    match &rel.source {
+                        BoundSource::RecursiveSelf(id) if *id == cte_id => return true,
+                        BoundSource::Derived(sub) if query_refs_recursive_self(sub, cte_id) => {
+                            return true;
+                        }
+                        _ => {}
+                    }
+                }
+                for j in &from.joins {
+                    if j.on
+                        .as_ref()
+                        .is_some_and(|e| expr_refs_recursive_self(e, cte_id))
+                    {
+                        return true;
+                    }
+                }
+            }
+            sel.filter
+                .as_ref()
+                .is_some_and(|e| expr_refs_recursive_self(e, cte_id))
+                || sel
+                    .group_by
+                    .iter()
+                    .any(|e| expr_refs_recursive_self(e, cte_id))
+                || sel.aggregates.iter().any(|a| {
+                    a.arg
+                        .as_ref()
+                        .is_some_and(|e| expr_refs_recursive_self(e, cte_id))
+                })
+                || sel
+                    .having
+                    .as_ref()
+                    .is_some_and(|e| expr_refs_recursive_self(e, cte_id))
+                || sel
+                    .select_exprs
+                    .iter()
+                    .any(|e| expr_refs_recursive_self(e, cte_id))
+        }
+        BoundSetExpr::SetOperation { left, right, .. } => {
+            set_expr_refs_recursive_self(left, cte_id)
+                || set_expr_refs_recursive_self(right, cte_id)
+        }
+        BoundSetExpr::Recursive { base, step, .. } => {
+            set_expr_refs_recursive_self(base, cte_id) || set_expr_refs_recursive_self(step, cte_id)
+        }
+        BoundSetExpr::Values { rows, .. } => rows
+            .iter()
+            .any(|r| r.iter().any(|e| expr_refs_recursive_self(e, cte_id))),
+        BoundSetExpr::Query(q) => query_refs_recursive_self(q, cte_id),
+    }
+}
+
+/// Validate that every node on the feedback path of `cte_id` is linear and positive,
+/// returning the number of `BoundSource::RecursiveSelf(cte_id)` occurrences found.
+fn validate_recursive_step_query(q: &BoundQuery, cte_id: CteId, cte_name: &str) -> Result<usize> {
+    for c in &q.ctes {
+        if query_refs_recursive_self(&c.query, cte_id) {
+            return Err(Error::SqlPlan(format!(
+                "nested CTE '{}' cannot reference enclosing recursive CTE '{cte_name}'",
+                c.name
+            )));
+        }
+    }
+    for o in &q.order_by {
+        if expr_refs_recursive_self(&o.expr, cte_id) {
+            return Err(Error::SqlPlan(format!(
+                "recursive self-reference '{cte_name}' is not supported inside ORDER BY"
+            )));
+        }
+    }
+    let count = validate_recursive_step_set_expr(&q.body, cte_id, cte_name)?;
+    if count > 0 && (!q.order_by.is_empty() || q.limit.is_some() || q.offset.is_some()) {
+        return Err(Error::SqlPlan(format!(
+            "ORDER BY / LIMIT / OFFSET is not supported on the recursive feedback path of '{cte_name}'"
+        )));
+    }
+    Ok(count)
+}
+
+fn validate_recursive_step_set_expr(
+    se: &BoundSetExpr,
+    cte_id: CteId,
+    cte_name: &str,
+) -> Result<usize> {
+    match se {
+        BoundSetExpr::Values { rows, .. } => {
+            for r in rows {
+                for e in r {
+                    if expr_refs_recursive_self(e, cte_id) {
+                        return Err(Error::SqlPlan(format!(
+                            "recursive self-reference '{cte_name}' is not supported inside VALUES"
+                        )));
+                    }
+                }
+            }
+            Ok(0)
+        }
+        BoundSetExpr::SetOperation { left, right, .. } => {
+            if set_expr_refs_recursive_self(left, cte_id)
+                || set_expr_refs_recursive_self(right, cte_id)
+            {
+                return Err(Error::SqlPlan(format!(
+                    "set operations (UNION / INTERSECT / EXCEPT) are not supported on the recursive feedback path of '{cte_name}'"
+                )));
+            }
+            Ok(0)
+        }
+        BoundSetExpr::Recursive { base, step, .. } => {
+            if set_expr_refs_recursive_self(base, cte_id)
+                || set_expr_refs_recursive_self(step, cte_id)
+            {
+                return Err(Error::SqlPlan(format!(
+                    "nested recursion on the feedback path of '{cte_name}' is not supported"
+                )));
+            }
+            Ok(0)
+        }
+        BoundSetExpr::Query(q) => validate_recursive_step_query(q, cte_id, cte_name),
+        BoundSetExpr::Select(sel) => validate_recursive_step_select(sel, cte_id, cte_name),
+    }
+}
+
+fn validate_recursive_step_select(
+    sel: &BoundSelect,
+    cte_id: CteId,
+    cte_name: &str,
+) -> Result<usize> {
+    // Reject any self-reference nested inside expression subqueries (EXISTS / IN / scalar).
+    let expr_has_self = sel
+        .filter
+        .as_ref()
+        .is_some_and(|e| expr_refs_recursive_self(e, cte_id))
+        || sel
+            .group_by
+            .iter()
+            .any(|e| expr_refs_recursive_self(e, cte_id))
+        || sel.aggregates.iter().any(|a| {
+            a.arg
+                .as_ref()
+                .is_some_and(|e| expr_refs_recursive_self(e, cte_id))
+        })
+        || sel
+            .having
+            .as_ref()
+            .is_some_and(|e| expr_refs_recursive_self(e, cte_id))
+        || sel
+            .select_exprs
+            .iter()
+            .any(|e| expr_refs_recursive_self(e, cte_id))
+        || sel.from.as_ref().is_some_and(|f| {
+            f.joins.iter().any(|j| {
+                j.on.as_ref()
+                    .is_some_and(|e| expr_refs_recursive_self(e, cte_id))
+            })
+        });
+    if expr_has_self {
+        return Err(Error::SqlPlan(format!(
+            "recursive self-reference '{cte_name}' is not supported inside a subquery"
+        )));
+    }
+
+    let Some(ref from) = sel.from else {
+        return Ok(0);
+    };
+
+    let check_rel = |rel: &BoundRelation| -> Result<usize> {
+        match &rel.source {
+            BoundSource::RecursiveSelf(id) if *id == cte_id => Ok(1),
+            BoundSource::Derived(sub) => validate_recursive_step_query(sub, cte_id, cte_name),
+            _ => Ok(0),
+        }
+    };
+
+    let mut total_self = check_rel(&from.base)?;
+    for j in &from.joins {
+        let rhs_self = check_rel(&j.right)?;
+        let touches_self = total_self > 0 || rhs_self > 0;
+        if touches_self {
+            if !matches!(j.kind, JoinKind::Inner | JoinKind::Cross) {
+                return Err(Error::SqlPlan(format!(
+                    "{:?} JOIN is not supported on the recursive feedback path of '{cte_name}'",
+                    j.kind
+                )));
+            }
+            if j.on.as_ref().is_some_and(HirExpr::contains_subquery) {
+                return Err(Error::SqlPlan(format!(
+                    "subqueries in JOIN ON are not supported on the recursive feedback path of '{cte_name}'"
+                )));
+            }
+        }
+        total_self += rhs_self;
+        if total_self > 1 {
+            return Err(Error::SqlPlan(format!(
+                "recursive CTE '{cte_name}' cannot reference itself more than once in its recursive term (non-linear recursion is not supported)"
+            )));
+        }
+    }
+
+    if total_self > 0 {
+        if sel.distinct {
+            return Err(Error::SqlPlan(format!(
+                "SELECT DISTINCT is not supported on the recursive feedback path of '{cte_name}'"
+            )));
+        }
+        if sel.is_grouped() {
+            return Err(Error::SqlPlan(format!(
+                "aggregation / GROUP BY is not supported on the recursive feedback path of '{cte_name}'"
+            )));
+        }
+        if sel.select_exprs.iter().any(HirExpr::contains_window) {
+            return Err(Error::SqlPlan(format!(
+                "window functions are not supported on the recursive feedback path of '{cte_name}'"
+            )));
+        }
+        if sel.filter.as_ref().is_some_and(HirExpr::contains_subquery)
+            || sel.select_exprs.iter().any(HirExpr::contains_subquery)
+        {
+            return Err(Error::SqlPlan(format!(
+                "subqueries (IN / EXISTS / scalar) are not supported on the recursive feedback path of '{cte_name}'"
+            )));
+        }
+    }
+
+    Ok(total_self)
 }
 
 fn bind_query_body_and_tail(
@@ -402,6 +952,7 @@ fn set_expr_untyped_nulls(expr: &BoundSetExpr) -> Vec<bool> {
             let r = set_expr_untyped_nulls(right);
             l.into_iter().zip(r).map(|(a, b)| a && b).collect()
         }
+        BoundSetExpr::Recursive { output_columns, .. } => vec![false; output_columns.len()],
     }
 }
 
@@ -463,16 +1014,25 @@ pub(super) fn bind_select(
         let mut joins: Vec<BoundJoin> = Vec::new();
 
         for j in &first.joins {
+            let left_width = next_offset;
             let mut right = bind_table_factor_query(ctx, &j.relation, next_offset, outer_scopes)?;
             next_offset += right.width;
-            let (kind, on_ast) = match &j.join_operator {
+            let (kind, on_ast, match_cond_ast) = match &j.join_operator {
                 ast::JoinOperator::Inner(c) | ast::JoinOperator::Join(c) => {
-                    (JoinKind::Inner, extract_join_on(c)?)
+                    (JoinKind::Inner, extract_join_on(c)?, None)
                 }
                 ast::JoinOperator::Left(c) | ast::JoinOperator::LeftOuter(c) => {
-                    (JoinKind::Left, extract_join_on(c)?)
+                    (JoinKind::Left, extract_join_on(c)?, None)
                 }
-                ast::JoinOperator::CrossJoin(_) => (JoinKind::Cross, None),
+                ast::JoinOperator::CrossJoin(_) => (JoinKind::Cross, None, None),
+                ast::JoinOperator::AsOf {
+                    match_condition,
+                    constraint,
+                } => (
+                    JoinKind::Asof,
+                    extract_join_on(constraint)?,
+                    Some(match_condition),
+                ),
                 other => {
                     return Err(Error::SqlPlan(format!("unsupported JOIN type: {other:?}")));
                 }
@@ -487,15 +1047,32 @@ pub(super) fn bind_select(
                 relations: rel_refs,
                 unqualified_primary_only: false,
             };
+            let asof_match = if let Some(mc_ast) = match_cond_ast {
+                let mc_hir =
+                    bind_hir_expr(ctx, mc_ast, &join_scope, outer_scopes, ExprFlags::FILTER)?;
+                Some(validate_asof_match_condition(mc_hir, left_width)?)
+            } else {
+                None
+            };
             let on = on_ast
                 .map(|e| bind_hir_expr(ctx, e, &join_scope, outer_scopes, ExprFlags::FILTER))
                 .transpose()?;
-            if kind == JoinKind::Left {
+            if kind == JoinKind::Asof
+                && let Some(ref on_hir) = on
+            {
+                validate_asof_on_clause(on_hir, left_width)?;
+            }
+            if matches!(kind, JoinKind::Left | JoinKind::Asof) {
                 for column in &mut right.columns {
                     column.nullable = true;
                 }
             }
-            joins.push(BoundJoin { kind, right, on });
+            joins.push(BoundJoin {
+                kind,
+                right,
+                on,
+                asof_match,
+            });
         }
 
         // Comma-separated FROM tables become CROSS JOINs
@@ -511,6 +1088,7 @@ pub(super) fn bind_select(
                 kind: JoinKind::Cross,
                 right,
                 on: None,
+                asof_match: None,
             });
         }
 
@@ -820,6 +1398,7 @@ fn bind_select_expr_item(
             }
             HirExpr::Window(w) => w.nullable,
             HirExpr::Literal(v) => matches!(v, Value::Null),
+            HirExpr::Duration(_) => false,
             _ => true,
         };
         output_columns.push(ColumnMeta::new(&alias, ty, nullable));
@@ -842,6 +1421,176 @@ fn extract_join_on(constraint: &ast::JoinConstraint) -> Result<Option<&AstExpr>>
             "unsupported JOIN constraint (use ON ...): {other:?}"
         ))),
     }
+}
+
+fn hir_expr_side_refs(expr: &HirExpr, left_width: usize) -> (bool, bool, bool) {
+    let mut stack = vec![expr];
+    let mut has_left = false;
+    let mut has_right = false;
+    let mut has_disallowed = false;
+    while let Some(e) = stack.pop() {
+        match e {
+            HirExpr::ColumnRef { depth, index, .. } => {
+                if *depth > 0 {
+                    has_disallowed = true;
+                } else if *index < left_width {
+                    has_left = true;
+                } else {
+                    has_right = true;
+                }
+            }
+            HirExpr::ScalarSubquery(_)
+            | HirExpr::Exists { .. }
+            | HirExpr::InSubquery { .. }
+            | HirExpr::Window(_) => {
+                has_disallowed = true;
+            }
+            HirExpr::Literal(_) | HirExpr::Duration(_) | HirExpr::Param { .. } => {}
+            HirExpr::Unary { expr, .. }
+            | HirExpr::IsNull(expr)
+            | HirExpr::IsNotNull(expr)
+            | HirExpr::Cast { expr, .. } => stack.push(expr),
+            HirExpr::Binary { left, right, .. } => {
+                stack.push(left);
+                stack.push(right);
+            }
+            HirExpr::Between {
+                expr, low, high, ..
+            } => {
+                stack.push(expr);
+                stack.push(low);
+                stack.push(high);
+            }
+            HirExpr::InList { expr, list, .. } => {
+                stack.push(expr);
+                for item in list {
+                    stack.push(item);
+                }
+            }
+            HirExpr::Like { expr, pattern, .. } => {
+                stack.push(expr);
+                stack.push(pattern);
+            }
+            HirExpr::Case {
+                operand,
+                when_then,
+                else_expr,
+            } => {
+                if let Some(op) = operand {
+                    stack.push(op);
+                }
+                for (w, t) in when_then {
+                    stack.push(w);
+                    stack.push(t);
+                }
+                if let Some(el) = else_expr {
+                    stack.push(el);
+                }
+            }
+            HirExpr::ScalarFunc { args, .. } => {
+                for a in args {
+                    stack.push(a);
+                }
+            }
+        }
+    }
+    (has_left, has_right, has_disallowed)
+}
+
+fn validate_asof_match_condition(mc: HirExpr, left_width: usize) -> Result<BoundAsofMatch> {
+    let HirExpr::Binary { left, op, right } = mc else {
+        return Err(Error::SqlPlan(
+            "ASOF JOIN MATCH_CONDITION must be a single predecessor comparison (`left_ts >= right_ts` or `right_ts <= left_ts`)".into(),
+        ));
+    };
+    if !matches!(op, BinaryOp::Ge | BinaryOp::Le) {
+        return Err(Error::SqlPlan(format!(
+            "ASOF JOIN MATCH_CONDITION only supports `>=` / `<=` predecessor matching (got {op:?})"
+        )));
+    }
+    let (ll, lr, lb) = hir_expr_side_refs(&left, left_width);
+    let (rl, rr, rb) = hir_expr_side_refs(&right, left_width);
+    if lb || rb {
+        return Err(Error::SqlPlan(
+            "ASOF JOIN MATCH_CONDITION cannot contain subqueries or outer references".into(),
+        ));
+    }
+    if (ll && lr) || (rl && rr) {
+        return Err(Error::SqlPlan(
+            "ASOF JOIN MATCH_CONDITION operand cannot reference both join sides".into(),
+        ));
+    }
+    let (left_ts, right_ts) = if ll && !lr && rr && !rl {
+        if op != BinaryOp::Ge {
+            return Err(Error::SqlPlan(
+                "ASOF JOIN forward matching (`left_ts <= right_ts`) is not supported; use predecessor `left_ts >= right_ts`".into(),
+            ));
+        }
+        (*left, *right)
+    } else if lr && !ll && rl && !rr {
+        if op != BinaryOp::Le {
+            return Err(Error::SqlPlan(
+                "ASOF JOIN forward matching (`right_ts >= left_ts`) is not supported; use predecessor `right_ts <= left_ts`".into(),
+            ));
+        }
+        (*right, *left)
+    } else {
+        return Err(Error::SqlPlan(
+            "ASOF JOIN MATCH_CONDITION must compare a left-side TIMESTAMP expression against a right-side TIMESTAMP expression".into(),
+        ));
+    };
+
+    if left_ts.inferred_expr_type() != Some(ExprType::Value(DataType::Timestamp))
+        || right_ts.inferred_expr_type() != Some(ExprType::Value(DataType::Timestamp))
+    {
+        return Err(Error::SqlPlan(
+            "ASOF JOIN MATCH_CONDITION operands must both have TIMESTAMP type".into(),
+        ));
+    }
+
+    Ok(BoundAsofMatch { left_ts, right_ts })
+}
+
+fn validate_asof_on_clause(on: &HirExpr, left_width: usize) -> Result<()> {
+    let mut stack = vec![on];
+    while let Some(conj) = stack.pop() {
+        match conj {
+            HirExpr::Binary {
+                left,
+                op: BinaryOp::And,
+                right,
+            } => {
+                stack.push(right);
+                stack.push(left);
+            }
+            HirExpr::Literal(Value::Bool(true)) => {}
+            HirExpr::Binary {
+                left,
+                op: BinaryOp::Eq | BinaryOp::IsNotDistinctFrom,
+                right,
+            } => {
+                let (ll, lr, lb) = hir_expr_side_refs(left, left_width);
+                let (rl, rr, rb) = hir_expr_side_refs(right, left_width);
+                if lb || rb {
+                    return Err(Error::SqlPlan(
+                        "ASOF JOIN ON clause cannot contain subqueries or outer references".into(),
+                    ));
+                }
+                let valid = (ll && !lr && rr && !rl) || (lr && !ll && rl && !rr);
+                if !valid {
+                    return Err(Error::SqlPlan(
+                        "ASOF JOIN ON clause only supports equality keys between left and right sides (or TRUE)".into(),
+                    ));
+                }
+            }
+            _ => {
+                return Err(Error::SqlPlan(
+                    "ASOF JOIN ON clause only supports equality keys between left and right sides (or TRUE)".into(),
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 fn try_order_by_ordinal(expr: &AstExpr, n_cols: usize) -> Result<Option<usize>> {
@@ -988,6 +1737,7 @@ fn push_ast_expr_children<'a>(expr: &'a AstExpr, stack: &mut Vec<&'a AstExpr>) {
             }
             stack.push(expr);
         }
+        AstExpr::Interval(iv) => stack.push(&iv.value),
         _ => {}
     }
 }

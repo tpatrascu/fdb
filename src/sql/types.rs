@@ -42,6 +42,8 @@ pub(crate) fn infer_binary_type(
                 (a, b) => a.or(b),
             }
         }
+        BinaryOp::TsAdd | BinaryOp::TsSub => Some(DataType::Timestamp),
+        BinaryOp::TsDiff => Some(DataType::Int64),
         BinaryOp::Concat => Some(DataType::VarChar),
         BinaryOp::Eq
         | BinaryOp::Ne
@@ -54,6 +56,45 @@ pub(crate) fn infer_binary_type(
         | BinaryOp::And
         | BinaryOp::Or => Some(DataType::Bool),
     }
+}
+
+/// Binder-level expression type that keeps fixed-duration identity distinct from plain `BIGINT`
+/// until lowering to execution (`DataType::Int64` microseconds).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ExprType {
+    Value(DataType),
+    Duration,
+}
+
+impl ExprType {
+    #[inline]
+    pub(crate) fn data_type(self) -> DataType {
+        match self {
+            Self::Value(dt) => dt,
+            Self::Duration => DataType::Int64,
+        }
+    }
+
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::Value(dt) => dt.name(),
+            Self::Duration => "INTERVAL",
+        }
+    }
+}
+
+pub(crate) fn unify_expr_types(
+    types: impl IntoIterator<Item = Option<ExprType>>,
+) -> Option<ExprType> {
+    let mut arms = types.into_iter().flatten();
+    let first = arms.next()?;
+    arms.try_fold(first, |a, b| match (a, b) {
+        (ExprType::Duration, ExprType::Duration) => Some(ExprType::Duration),
+        (ExprType::Duration, ExprType::Value(dt)) | (ExprType::Value(dt), ExprType::Duration) => {
+            lossless_common_type(DataType::Int64, dt).map(ExprType::Value)
+        }
+        (ExprType::Value(a), ExprType::Value(b)) => lossless_common_type(a, b).map(ExprType::Value),
+    })
 }
 
 /// Determine if two concrete `DataType`s can be losslessly unified into a single Arrow type
