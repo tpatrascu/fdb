@@ -12,11 +12,12 @@
 //!
 //!   Frames (repeated from offset 32..data_end_offset):
 //!     [0..4]   frame_magic: "CFRM"
-//!     [4..8]   frame_crc32c: u32 (CRC32C over [8 .. 28 + payload_len])
+//!     [4..8]   frame_crc32c: u32 (CRC32C over [8 .. 36 + payload_len])
 //!     [8..16]  commit_ts: u64
 //!     [16..24] txn_id: u64
-//!     [24..28] payload_len: u32
-//!     [28..]   payload: [u8; payload_len]
+//!     [24..32] wall_time_ms: u64
+//!     [32..36] payload_len: u32
+//!     [36..]   payload: [u8; payload_len]
 //!
 //!   Sealed Trailer (written only when segment is sealed/rotated):
 //!     Sparse Index at `index_offset`:
@@ -36,16 +37,17 @@ use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
+use crate::cdc::codec::{frame_table_bytes, merge_table_bytes};
 use crate::checksum::{crc32c, crc32c_update};
 use crate::error::{Error, Result};
-use crate::types::TxnId;
+use crate::types::{TableId, TxnId};
 
 pub const SEGMENT_MAGIC: [u8; 4] = *b"FDBC";
 pub const SEGMENT_VERSION: u32 = 1;
 pub const SEGMENT_HEADER_LEN: u64 = 32;
 
 pub const FRAME_MAGIC: [u8; 4] = *b"CFRM";
-pub const FRAME_HEADER_LEN: usize = 28;
+pub const FRAME_HEADER_LEN: usize = 36;
 
 pub const INDEX_MAGIC: [u8; 4] = *b"CIDX";
 pub const FOOTER_LEN: u64 = 36;
@@ -86,19 +88,23 @@ pub fn parse_segment_filename(name: &str) -> Option<u64> {
 pub struct RawCdcFrame {
     pub commit_ts: u64,
     pub txn_id: TxnId,
+    pub wall_time_ms: u64,
     pub payload: Vec<u8>,
 }
 
 /// Summary returned by [`sanitize_active_segment`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SanitizedSegment {
     pub seg_id: u64,
     pub min_commit_ts: u64,
     pub max_commit_ts: u64,
+    pub min_wall_time_ms: u64,
+    pub max_wall_time_ms: u64,
     pub data_end_offset: u64,
     pub byte_len: u64,
     pub frame_count: u32,
     pub sealed: bool,
+    pub table_bytes: Vec<(TableId, u64)>,
 }
 
 fn encode_segment_header(seg_id: u64, first_commit_ts: u64) -> [u8; SEGMENT_HEADER_LEN as usize] {
@@ -155,6 +161,8 @@ pub struct SegmentWriter {
     write_offset: u64,
     min_commit_ts: u64,
     max_commit_ts: u64,
+    min_wall_time_ms: u64,
+    max_wall_time_ms: u64,
     frame_count: u32,
     sparse_index: Vec<(u64, u64)>,
     last_indexed_offset: u64,
@@ -189,6 +197,8 @@ impl SegmentWriter {
             write_offset: SEGMENT_HEADER_LEN,
             min_commit_ts: 0,
             max_commit_ts: 0,
+            min_wall_time_ms: 0,
+            max_wall_time_ms: 0,
             frame_count: 0,
             sparse_index: Vec::new(),
             last_indexed_offset: 0,
@@ -209,7 +219,7 @@ impl SegmentWriter {
         while pos < info.data_end_offset {
             file.read_exact(&mut fhdr)?;
             let commit_ts = u64::from_le_bytes(fhdr[8..16].try_into().unwrap());
-            let payload_len = u32::from_le_bytes(fhdr[24..28].try_into().unwrap()) as u64;
+            let payload_len = u32::from_le_bytes(fhdr[32..36].try_into().unwrap()) as u64;
             if sparse_index.is_empty()
                 || pos.saturating_sub(last_indexed_offset) >= SPARSE_INDEX_STRIDE_BYTES
             {
@@ -227,6 +237,8 @@ impl SegmentWriter {
             write_offset: info.data_end_offset,
             min_commit_ts: info.min_commit_ts,
             max_commit_ts: info.max_commit_ts,
+            min_wall_time_ms: info.min_wall_time_ms,
+            max_wall_time_ms: info.max_wall_time_ms,
             frame_count: info.frame_count,
             sparse_index,
             last_indexed_offset,
@@ -253,6 +265,16 @@ impl SegmentWriter {
     #[inline]
     pub fn max_commit_ts(&self) -> u64 {
         self.max_commit_ts
+    }
+
+    #[inline]
+    pub fn min_wall_time_ms(&self) -> u64 {
+        self.min_wall_time_ms
+    }
+
+    #[inline]
+    pub fn max_wall_time_ms(&self) -> u64 {
+        self.max_wall_time_ms
     }
 
     #[inline]
@@ -288,7 +310,13 @@ impl SegmentWriter {
     }
 
     /// Append a committed frame to the active segment (does not `fdatasync` unless caller invokes `sync_data`).
-    pub fn append_frame(&mut self, commit_ts: u64, txn_id: TxnId, payload: &[u8]) -> Result<u64> {
+    pub fn append_frame(
+        &mut self,
+        commit_ts: u64,
+        txn_id: TxnId,
+        wall_time_ms: u64,
+        payload: &[u8],
+    ) -> Result<u64> {
         if self.poisoned {
             return Err(self.refuse_write(
                 "CDC segment writer is poisoned by an earlier failed write; reopen the database \
@@ -323,6 +351,7 @@ impl SegmentWriter {
         buf.extend_from_slice(&0u32.to_le_bytes()); // crc placeholder
         buf.extend_from_slice(&commit_ts.to_le_bytes());
         buf.extend_from_slice(&txn_id.0.to_le_bytes());
+        buf.extend_from_slice(&wall_time_ms.to_le_bytes());
         buf.extend_from_slice(&payload_len.to_le_bytes());
         buf.extend_from_slice(payload);
         let crc = crc32c(&buf[8..]);
@@ -344,8 +373,10 @@ impl SegmentWriter {
         }
         if self.frame_count == 0 {
             self.min_commit_ts = commit_ts;
+            self.min_wall_time_ms = wall_time_ms;
         }
         self.max_commit_ts = commit_ts;
+        self.max_wall_time_ms = self.max_wall_time_ms.max(wall_time_ms);
         self.frame_count = self
             .frame_count
             .checked_add(1)
@@ -449,8 +480,11 @@ pub fn sanitize_active_segment(
     let mut pos = SEGMENT_HEADER_LEN;
     let mut min_ts = 0u64;
     let mut max_ts = 0u64;
+    let mut min_wall_time_ms = 0u64;
+    let mut max_wall_time_ms = 0u64;
     let mut last_ts = prev_max_commit_ts;
     let mut frame_count = 0u32;
+    let mut table_bytes: Vec<(TableId, u64)> = Vec::new();
 
     while pos < file_len {
         let remaining = file_len - pos;
@@ -465,10 +499,13 @@ pub fn sanitize_active_segment(
                         seg_id,
                         min_commit_ts: min_ts,
                         max_commit_ts: max_ts,
+                        min_wall_time_ms,
+                        max_wall_time_ms,
                         data_end_offset: pos,
                         byte_len: file_len,
                         frame_count,
                         sealed: true,
+                        table_bytes,
                     });
                 }
                 // Torn trailer -> truncate back to last valid frame end.
@@ -490,7 +527,8 @@ pub fn sanitize_active_segment(
         file.read_exact(&mut fhdr)?;
         let expected_crc = u32::from_le_bytes(fhdr[4..8].try_into().unwrap());
         let commit_ts = u64::from_le_bytes(fhdr[8..16].try_into().unwrap());
-        let payload_len = u32::from_le_bytes(fhdr[24..28].try_into().unwrap()) as usize;
+        let wall_time_ms = u64::from_le_bytes(fhdr[24..32].try_into().unwrap());
+        let payload_len = u32::from_le_bytes(fhdr[32..36].try_into().unwrap()) as usize;
         if payload_len > MAX_FRAME_PAYLOAD_LEN
             || (FRAME_HEADER_LEN as u64 + payload_len as u64) > remaining
         {
@@ -512,10 +550,15 @@ pub fn sanitize_active_segment(
 
         if frame_count == 0 {
             min_ts = commit_ts;
+            min_wall_time_ms = wall_time_ms;
         }
         max_ts = commit_ts;
+        max_wall_time_ms = max_wall_time_ms.max(wall_time_ms);
         last_ts = commit_ts;
         frame_count += 1;
+        if let Ok(tb) = frame_table_bytes(&payload) {
+            merge_table_bytes(&mut table_bytes, &tb);
+        }
         pos += FRAME_HEADER_LEN as u64 + payload_len as u64;
     }
 
@@ -528,10 +571,13 @@ pub fn sanitize_active_segment(
         seg_id,
         min_commit_ts: min_ts,
         max_commit_ts: max_ts,
+        min_wall_time_ms,
+        max_wall_time_ms,
         data_end_offset: pos,
         byte_len: pos,
         frame_count,
         sealed: false,
+        table_bytes,
     })
 }
 
@@ -549,10 +595,13 @@ pub(super) fn segment_prefix_through(
         seg_id,
         min_commit_ts: 0,
         max_commit_ts: 0,
+        min_wall_time_ms: 0,
+        max_wall_time_ms: 0,
         data_end_offset: SEGMENT_HEADER_LEN,
         byte_len: SEGMENT_HEADER_LEN,
         frame_count: 0,
         sealed: false,
+        table_bytes: Vec::new(),
     };
     let mut hdr = [0u8; FRAME_HEADER_LEN];
     while info.data_end_offset < data_end_offset {
@@ -560,7 +609,8 @@ pub(super) fn segment_prefix_through(
         file.seek(SeekFrom::Start(pos))?;
         file.read_exact(&mut hdr)?;
         let commit_ts = u64::from_le_bytes(hdr[8..16].try_into().unwrap());
-        let payload_len = u32::from_le_bytes(hdr[24..28].try_into().unwrap()) as u64;
+        let wall_time_ms = u64::from_le_bytes(hdr[24..32].try_into().unwrap());
+        let payload_len = u32::from_le_bytes(hdr[32..36].try_into().unwrap()) as u64;
         let end = pos + FRAME_HEADER_LEN as u64 + payload_len;
         if hdr[0..4] != FRAME_MAGIC || end > data_end_offset {
             return Err(Error::CdcCorrupt {
@@ -572,11 +622,18 @@ pub(super) fn segment_prefix_through(
         if commit_ts > through {
             break;
         }
+        let mut payload = vec![0u8; payload_len as usize];
+        file.read_exact(&mut payload)?;
         if info.frame_count == 0 {
             info.min_commit_ts = commit_ts;
+            info.min_wall_time_ms = wall_time_ms;
         }
         info.max_commit_ts = commit_ts;
+        info.max_wall_time_ms = info.max_wall_time_ms.max(wall_time_ms);
         info.frame_count += 1;
+        if let Ok(tb) = frame_table_bytes(&payload) {
+            merge_table_bytes(&mut info.table_bytes, &tb);
+        }
         info.data_end_offset = end;
         info.byte_len = end;
     }
@@ -626,7 +683,7 @@ pub fn segment_has_no_valid_frame(path: &Path) -> bool {
         return true;
     }
     let expected_crc = u32::from_le_bytes(fhdr[4..8].try_into().unwrap());
-    let payload_len = u32::from_le_bytes(fhdr[24..28].try_into().unwrap()) as usize;
+    let payload_len = u32::from_le_bytes(fhdr[32..36].try_into().unwrap()) as usize;
     if payload_len > MAX_FRAME_PAYLOAD_LEN
         || SEGMENT_HEADER_LEN + FRAME_HEADER_LEN as u64 + payload_len as u64 > file_len
     {
@@ -887,7 +944,8 @@ impl SegmentReader {
         let expected_crc = u32::from_le_bytes(fhdr[4..8].try_into().unwrap());
         let commit_ts = u64::from_le_bytes(fhdr[8..16].try_into().unwrap());
         let txn_id = TxnId(u64::from_le_bytes(fhdr[16..24].try_into().unwrap()));
-        let payload_len = u32::from_le_bytes(fhdr[24..28].try_into().unwrap()) as usize;
+        let wall_time_ms = u64::from_le_bytes(fhdr[24..32].try_into().unwrap());
+        let payload_len = u32::from_le_bytes(fhdr[32..36].try_into().unwrap()) as usize;
         let frame_end = frame_offset + FRAME_HEADER_LEN as u64 + payload_len as u64;
         if payload_len > MAX_FRAME_PAYLOAD_LEN || frame_end > self.data_end_offset {
             return Err(Error::CdcCorrupt {
@@ -899,6 +957,7 @@ impl SegmentReader {
         Ok(Some(RawFrameHeader {
             commit_ts,
             txn_id,
+            wall_time_ms,
             payload_len,
             frame_offset,
             frame_end,
@@ -936,6 +995,7 @@ impl SegmentReader {
         Ok(RawCdcFrame {
             commit_ts: hdr.commit_ts,
             txn_id: hdr.txn_id,
+            wall_time_ms: hdr.wall_time_ms,
             payload,
         })
     }
@@ -954,6 +1014,7 @@ impl SegmentReader {
 pub(crate) struct RawFrameHeader {
     pub(crate) commit_ts: u64,
     pub(crate) txn_id: TxnId,
+    pub(crate) wall_time_ms: u64,
     pub(crate) payload_len: usize,
     pub(crate) frame_offset: u64,
     pub(crate) frame_end: u64,
@@ -992,7 +1053,9 @@ mod tests {
         let path = temp_seg("footer_overflow");
         let mut writer = SegmentWriter::create(path.clone(), 1, 1).unwrap();
         for ts in 1..=4u64 {
-            writer.append_frame(ts, TxnId(ts), &[7u8; 64]).unwrap();
+            writer
+                .append_frame(ts, TxnId(ts), ts * 1000, &[7u8; 64])
+                .unwrap();
         }
         let (data_end, _) = writer.seal_and_sync().unwrap();
         drop(writer);
@@ -1038,7 +1101,9 @@ mod tests {
         let mut writer = SegmentWriter::create(path.clone(), 1, 1).unwrap();
         for ts in 1..=200u64 {
             let payload = vec![(ts & 0xFF) as u8; 1024];
-            writer.append_frame(ts, TxnId(ts + 100), &payload).unwrap();
+            writer
+                .append_frame(ts, TxnId(ts + 100), ts * 1000, &payload)
+                .unwrap();
         }
         let (data_end, _total_len) = writer.seal_and_sync().unwrap();
 
@@ -1056,8 +1121,8 @@ mod tests {
         // Test torn tail sanitization on an unsealed segment.
         let path2 = path.parent().unwrap().join(segment_filename(2));
         let mut w2 = SegmentWriter::create(path2.clone(), 2, 201).unwrap();
-        w2.append_frame(201, TxnId(1), b"frame1").unwrap();
-        let good_end = w2.append_frame(202, TxnId(2), b"frame2").unwrap();
+        w2.append_frame(201, TxnId(1), 201_000, b"frame1").unwrap();
+        let good_end = w2.append_frame(202, TxnId(2), 202_000, b"frame2").unwrap();
         w2.sync_data().unwrap();
         drop(w2);
 
@@ -1089,14 +1154,16 @@ mod tests {
         let path = temp_seg("poisoned_writer");
         let dir = path.parent().unwrap().to_path_buf();
         let mut writer = SegmentWriter::create(path.clone(), 1, 1).unwrap();
-        let good_end = writer.append_frame(1, TxnId(1), b"frame1").unwrap();
+        let good_end = writer.append_frame(1, TxnId(1), 1000, b"frame1").unwrap();
         writer.sync_data().unwrap();
         assert_eq!(std::fs::metadata(&path).unwrap().len(), good_end);
 
         // Reach a real `write_all` failure without a product hook: swap in a read-only handle
         // on the same file, so the append fails with EBADF exactly where ENOSPC/EIO would.
         writer.file = File::open(&path).unwrap();
-        let err = writer.append_frame(2, TxnId(2), b"frame2").unwrap_err();
+        let err = writer
+            .append_frame(2, TxnId(2), 2000, b"frame2")
+            .unwrap_err();
         assert!(matches!(err, Error::Io(_)), "got {err:?}");
         assert!(writer.is_poisoned());
         assert_eq!(
@@ -1115,7 +1182,9 @@ mod tests {
             .write(true)
             .open(&path)
             .unwrap();
-        let refused = writer.append_frame(2, TxnId(2), b"frame2").unwrap_err();
+        let refused = writer
+            .append_frame(2, TxnId(2), 2000, b"frame2")
+            .unwrap_err();
         assert!(
             matches!(refused, Error::CdcCorrupt { .. }),
             "got {refused:?}"
@@ -1132,7 +1201,7 @@ mod tests {
         // `write_offset` are discarded, so the file length matches the manifest again.
         let torn_path = dir.join(segment_filename(2));
         let mut torn = SegmentWriter::create(torn_path.clone(), 2, 1).unwrap();
-        let torn_end = torn.append_frame(1, TxnId(1), b"frame1").unwrap();
+        let torn_end = torn.append_frame(1, TxnId(1), 1000, b"frame1").unwrap();
         torn.sync_data().unwrap();
         torn.file.write_all(b"CFRM partial frame prefix").unwrap();
         torn.file.sync_data().unwrap();

@@ -1196,10 +1196,11 @@ fn concurrent_htap_group_commit_lock_free_reads_and_memory_pressure() {
 #[test]
 fn async_refresh_mode_cdc_watermarks_barriers_and_error_propagation() {
     let dir = TestDir::new("async_refresh");
-    // Explicitly use default config where `cdc.enabled == false`!
+    // Explicitly use default config where `cdc_config.capture == CdcCaptureMode::Auto`!
     let cfg = DbConfig::default();
-    assert!(!cfg.cdc.enabled);
     let db = Arc::new(Database::open(dir.path(), cfg).unwrap());
+    assert_eq!(db.cdc_config().capture, fdb::CdcCaptureMode::Auto);
+    assert_eq!(db.cdc_recording_scope(), fdb::CdcRecordingScope::None);
     let mut s = SqlSession::new(Arc::clone(&db));
 
     s.execute_batch(

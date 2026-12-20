@@ -2090,7 +2090,11 @@ fn async_view_worker_loop(
                     let (caught_up_ts, gap) = frontier.resolve(reader.position());
                     if caught_up_ts > view.applied_commit_ts() {
                         view.advance_applied_commit_ts(caught_up_ts);
-                        cdc.update_view_watermark(view.view_id(), caught_up_ts);
+                        cdc.update_view_watermark(
+                            view.view_id(),
+                            caught_up_ts,
+                            view.source_table_ids(),
+                        );
                     }
                     reader.advance_past_empty(caught_up_ts);
                     if let Some((lo, hi)) = gap {
@@ -2174,7 +2178,7 @@ fn async_view_worker_loop(
             let commit_ts = first.batch.commit_ts;
             drop(first);
             view.advance_applied_commit_ts(commit_ts);
-            cdc.update_view_watermark(view.view_id(), commit_ts);
+            cdc.update_view_watermark(view.view_id(), commit_ts, view.source_table_ids());
             continue;
         }
 
@@ -2382,7 +2386,7 @@ fn async_view_worker_loop(
             drop(burst_res);
             drop(coalesce_guard);
             view.advance_applied_commit_ts(last_commit_ts);
-            cdc.update_view_watermark(view.view_id(), last_commit_ts);
+            cdc.update_view_watermark(view.view_id(), last_commit_ts, view.source_table_ids());
             continue;
         }
 
@@ -2405,7 +2409,7 @@ fn async_view_worker_loop(
                 if batch_count > 1 {
                     view.async_coalesced_steps.fetch_add(1, Ordering::Relaxed);
                 }
-                cdc.update_view_watermark(view.view_id(), last_commit_ts);
+                cdc.update_view_watermark(view.view_id(), last_commit_ts, view.source_table_ids());
             }
             Err(Error::Cancelled) if stop.load(Ordering::Acquire) => {
                 break;
@@ -2973,6 +2977,12 @@ impl ViewRegistry {
             .any(|v| v.source_table_ids().iter().any(|t| tables.contains(t)))
     }
 
+    pub fn has_sync_views_for(&self, table_id: TableId) -> bool {
+        self.inner.read().unwrap().views_by_id.values().any(|v| {
+            v.refresh_mode() == ViewRefreshMode::Sync && v.source_table_ids().contains(&table_id)
+        })
+    }
+
     pub fn has_sync_views_for_any<'a>(
         &self,
         table_ids: impl IntoIterator<Item = &'a TableId>,
@@ -2985,6 +2995,51 @@ impl ViewRegistry {
             v.refresh_mode() == ViewRefreshMode::Sync
                 && v.source_table_ids().iter().any(|t| tables.contains(t))
         })
+    }
+
+    /// Compute the sorted, deduplicated transitive base `TableId` set for a registered view.
+    pub fn transitive_source_table_ids(&self, view_id: ViewId) -> Vec<TableId> {
+        let guard = self.inner.read().unwrap();
+        let mut tables = Vec::new();
+        let mut visited = HashSet::new();
+        let mut stack = vec![view_id];
+        while let Some(vid) = stack.pop() {
+            if !visited.insert(vid) {
+                continue;
+            }
+            if let Some(v) = guard.views_by_id.get(&vid) {
+                tables.extend_from_slice(v.source_table_ids());
+                stack.extend_from_slice(v.source_view_ids());
+            }
+        }
+        tables.sort_unstable();
+        tables.dedup();
+        tables
+    }
+
+    /// Compute the sorted, deduplicated transitive base `TableId` set for a view specification
+    /// before it is registered in the registry.
+    pub fn transitive_source_table_ids_for_spec(
+        &self,
+        direct_tables: &[TableId],
+        direct_views: &[ViewId],
+    ) -> Vec<TableId> {
+        let guard = self.inner.read().unwrap();
+        let mut tables = direct_tables.to_vec();
+        let mut visited = HashSet::new();
+        let mut stack = direct_views.to_vec();
+        while let Some(vid) = stack.pop() {
+            if !visited.insert(vid) {
+                continue;
+            }
+            if let Some(v) = guard.views_by_id.get(&vid) {
+                tables.extend_from_slice(v.source_table_ids());
+                stack.extend_from_slice(v.source_view_ids());
+            }
+        }
+        tables.sort_unstable();
+        tables.dedup();
+        tables
     }
 
     pub fn has_any_views(&self) -> bool {

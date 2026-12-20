@@ -75,6 +75,7 @@ impl Database {
             let lsn = self.log_catalog_image(&image)?;
             let mut cat = self.catalog.write().unwrap();
             cat.views_catalog.retain(|e| e.view_id != id);
+            cat.cdc_config.remove_view(id);
             Ok((image, lsn))
         })?;
         Ok(logged.map(|(view, (image, lsn))| PendingViewDrop {
@@ -90,11 +91,9 @@ impl Database {
             lsn,
             installed,
         } = pending;
-        // A `Sync` view steps inside commits that hold `commit_ddl_gate.read()`, and an `Async`
-        // worker may be deep in a step. The view is cancelled by now, so the exclusive gate
-        // does not wait for a long step: in-flight commits skip the view and the worker
-        // abandons its step unpublished.
+        // Phase 1: unregister under `checkpoint_gate.read() -> commit_ddl_gate.write()`.
         let removed = {
+            let _checkpoint = self.checkpoint_gate.read().unwrap();
             let _commit_order = self.commit_ddl_gate.write().unwrap();
             self.views.finish_drop(&target)?
         };
@@ -103,17 +102,26 @@ impl Database {
         };
         view.mark_dropped_and_close_cdc();
         self.wake_view_barriers();
+        // Join any background async worker BEFORE releasing pins so an exiting worker cannot
+        // call `update_view_watermark` afterwards and resurrect recording for a dropped view.
         view.stop_and_join_async_worker(&self.cdc);
-        // Until the drop is certain to survive a crash, a reopen may bring the view back and
-        // need its files and history. An error here leaves both in place.
+        // Phase 2: until the drop is certain to survive a crash, a reopen may bring the view back
+        // and need its files and base CDC history. An error here leaves both in place.
         installed.and_then(|()| self.wal.sync_up_to(lsn))?;
-        {
-            // A checkpoint of this view either pinned its history before this, or sees that the
-            // view is gone.
+        // Phase 3: release pins and persist cleared coverage floors under
+        // `checkpoint_gate.read() -> commit_ddl_gate.write() -> view_checkpoints.publish`.
+        let released = {
+            let _checkpoint = self.checkpoint_gate.read().unwrap();
+            let _commit_order = self.commit_ddl_gate.write().unwrap();
             let _publish = self.view_checkpoints.lock_publish();
-            self.cdc.release_view(view.view_id());
+            let cfg = self.cdc_config();
+            self.cdc.apply_config(cfg);
+            self.cdc.release_view(view.view_id())
+        };
+        // Phase 4: reclaim sealed segments owned solely by newly disabled tables off-gate.
+        if released.is_ok() {
+            let _ = self.cdc.collect_garbage();
         }
-        let _ = self.cdc.collect_garbage();
         if let Some(store) = view.store() {
             store.destroy();
         }
@@ -422,7 +430,6 @@ impl Database {
                             seed_ts,
                             stats,
                         );
-                        self.arm_delta_recording();
                         self.publish_view(&view, entry, store, None)?;
                         return Ok(view);
                     }
@@ -431,7 +438,6 @@ impl Database {
                 upstream.insert(*id, snap);
                 subscriptions.insert(*id, sub);
             }
-            self.arm_delta_recording();
             let snapshot = {
                 let _pub_st = self.lock_commit_publish_state();
                 self.txn_mgr.begin()
@@ -447,7 +453,11 @@ impl Database {
                 txn: Some(snapshot.own_txn_id),
                 view_id,
             };
-            self.cdc.pin_view_seed(view_id, seed_ts);
+            let transitive_tables = self.views.transitive_source_table_ids_for_spec(
+                circuit.source_table_ids(),
+                circuit.source_view_ids(),
+            );
+            self.cdc.pin_view_seed(view_id, seed_ts, &transitive_tables);
             let mut applied_bytes = self.cdc.bytes_appended();
             // `commit_ddl_gate.write()` is held and `seed_ts` is the latest published commit, so a
             // frameless commit right after the seed is not lost history (F-003).
@@ -740,10 +750,21 @@ impl Database {
         if overtaken {
             store.store.discard();
         }
-        self.cdc
-            .pin_view_checkpoint(id, store.store.durable_ts().unwrap_or(seeded_at));
+        let transitive_tables = self
+            .views
+            .transitive_source_table_ids_for_spec(view.source_table_ids(), view.source_view_ids());
+        self.cdc.pin_view_checkpoint(
+            id,
+            store.store.durable_ts().unwrap_or(seeded_at),
+            &transitive_tables,
+        );
         if view.refresh_mode() == ViewRefreshMode::Async {
-            self.cdc.update_view_watermark(id, seeded_at);
+            self.cdc
+                .update_view_watermark(id, seeded_at, &transitive_tables);
+        }
+        if let Err(err) = self.cdc.note_recording_armed_at(seeded_at) {
+            let _ = self.cdc.release_view(id);
+            return Err(err);
         }
         let _persist = self.catalog_persist_lock.lock().unwrap();
         let logged = self.views.register_with(Arc::clone(view), || {
@@ -756,7 +777,7 @@ impl Database {
         let (image, lsn) = match logged {
             Ok(logged) => logged,
             Err(err) => {
-                self.cdc.release_view(id);
+                let _ = self.cdc.release_view(id);
                 return Err(err);
             }
         };

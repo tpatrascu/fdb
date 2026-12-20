@@ -105,6 +105,19 @@ fn cmd_summary(db_dir: &Path) -> fdb::Result<()> {
     println!("CDC Flushed TS   : {}", meta.cdc_flushed_commit_ts);
     println!("Tables           : {}", catalog.tables.len());
     println!("Indexes          : {}", catalog.indexes.len());
+    println!("Views            : {}", catalog.views.len());
+    println!(
+        "CDC Config       : capture={:?} min_ret={}s max_ret={}s max_bytes={}B view_min={}s view_max={}s view_bytes={}B table_overrides={} view_overrides={}",
+        catalog.cdc_config.capture,
+        catalog.cdc_config.min_retention_secs,
+        catalog.cdc_config.max_retention_secs,
+        catalog.cdc_config.max_retention_bytes,
+        catalog.cdc_config.view_min_retention_secs,
+        catalog.cdc_config.view_max_retention_secs,
+        catalog.cdc_config.view_max_retention_bytes,
+        catalog.cdc_config.table_retention.len(),
+        catalog.cdc_config.view_retention.len(),
+    );
 
     for entry in &catalog.tables {
         let mut leaf_count = 0usize;
@@ -847,8 +860,9 @@ fn cmd_verify(db_dir: &Path) -> fdb::Result<()> {
         );
     }
 
-    // 6. Verify the logical CDC log in `cdc/`.
-    verify_cdc_log(db_dir)?;
+    // 6. Validate catalog CDC config and verify the logical CDC log in `cdc/`.
+    catalog.cdc_config.validate()?;
+    verify_cdc_log(db_dir, meta.committed_head)?;
 
     println!("Verification PASSED.");
     Ok(())
@@ -869,7 +883,7 @@ fn cmd_verify(db_dir: &Path) -> fdb::Result<()> {
 /// disk, and a slot whose history retention GC has already evicted. Everything else -- a failed
 /// CRC32C, a file shorter than the manifest claims, a broken ordering invariant -- is a defect
 /// no crash sequence produces, and fails verification.
-fn verify_cdc_log(db_dir: &Path) -> fdb::Result<()> {
+fn verify_cdc_log(db_dir: &Path, committed_head: u64) -> fdb::Result<()> {
     let cdc_dir = db_dir.join("cdc");
     let manifest_path = cdc_dir.join(MANIFEST_CURRENT_FILE);
 
@@ -907,28 +921,31 @@ fn verify_cdc_log(db_dir: &Path) -> fdb::Result<()> {
     let bytes = std::fs::read(&manifest_path)?;
     let manifest = CdcManifest::decode(&bytes, &manifest_path)?;
 
-    // Manifest-level ordering. `commit_ts` ranges are compared only across segments that hold
-    // frames: a freshly rotated segment carries `min_commit_ts == max_commit_ts == 0` until its
-    // first append, and `CdcLog::open` skips those the same way.
-    let mut prev_seg_id: Option<u64> = None;
+    // Manifest-level ordering. Compacted segments can carry a higher `seg_id` than newer
+    // segments while staying ordered strictly by `min_commit_ts`..=`max_commit_ts`.
+    let mut seen_seg_ids: HashSet<u64> = HashSet::new();
     let mut prev_max_ts = 0u64;
     for seg in &manifest.segments {
-        if let Some(prev) = prev_seg_id {
-            assert!(
-                seg.seg_id > prev,
-                "{}: segments are not ordered by ascending seg_id ({} follows {})",
-                manifest_path.display(),
-                seg.seg_id,
-                prev
-            );
-        }
-        prev_seg_id = Some(seg.seg_id);
+        assert!(
+            seen_seg_ids.insert(seg.seg_id),
+            "{}: duplicate segment id {}",
+            manifest_path.display(),
+            seg.seg_id
+        );
         assert!(
             manifest.next_seg_id > seg.seg_id,
             "{}: next_seg_id {} is not above present seg_id {}",
             manifest_path.display(),
             manifest.next_seg_id,
             seg.seg_id
+        );
+        assert!(
+            seg.min_wall_time_ms <= seg.max_wall_time_ms,
+            "{}: segment {} has inverted wall_time_ms range [{}, {}]",
+            manifest_path.display(),
+            seg.seg_id,
+            seg.min_wall_time_ms,
+            seg.max_wall_time_ms
         );
         if seg.frame_count == 0 {
             continue;
@@ -989,14 +1006,10 @@ fn verify_cdc_log(db_dir: &Path) -> fdb::Result<()> {
         );
     }
 
-    // A slot's next wanted commit is `acked_commit_ts + 1`; `create_slot_acked` admits a slot
-    // exactly while that is at or above `min_available_commit_ts`. A slot below the floor is
-    // not corruption: `plan_gc` phase 2 enforces `max_retention_bytes` without consulting any
-    // slot, so retention pressure alone can legitimately expire one.
-    let floor = manifest
-        .min_available_commit_ts
-        .max(manifest.recording_complete_from)
-        .max(manifest.reseed_through.saturating_add(1));
+    // Validate every base slot against its subscription's coverage floor.
+    let head = committed_head
+        .max(newest_ts)
+        .max(manifest.flushed_commit_ts);
     for slot in &manifest.slots {
         println!(
             "  CDC slot {:?} generation {} through {} pending={} scope={}",
@@ -1020,6 +1033,7 @@ fn verify_cdc_log(db_dir: &Path) -> fdb::Result<()> {
             }
             continue;
         }
+        let floor = manifest.coverage_floor_for_subscription(&slot.subscription, head);
         if manifest.pending_gap || slot.acked_commit_ts.saturating_add(1) < floor {
             println!(
                 "  [WARN] {}: slot '{}' is acked through {} but history below \
@@ -1108,6 +1122,8 @@ fn verify_cdc_log(db_dir: &Path) -> fdb::Result<()> {
             SegmentReader::open(path.clone(), seg.seg_id, seg.sealed, seg.data_end_offset)?;
         let mut frames = 0u32;
         let mut last_ts = 0u64;
+        let mut min_wall = u64::MAX;
+        let mut max_wall = 0u64;
         while let Some(frame) = reader.next_frame()? {
             assert!(
                 frame.commit_ts > last_ts,
@@ -1137,6 +1153,8 @@ fn verify_cdc_log(db_dir: &Path) -> fdb::Result<()> {
                     seg.min_commit_ts
                 );
             }
+            min_wall = min_wall.min(frame.wall_time_ms);
+            max_wall = max_wall.max(frame.wall_time_ms);
             last_ts = frame.commit_ts;
             frames += 1;
         }
@@ -1157,6 +1175,22 @@ fn verify_cdc_log(db_dir: &Path) -> fdb::Result<()> {
                 path.display(),
                 last_ts,
                 seg.max_commit_ts
+            );
+            assert_eq!(
+                min_wall,
+                seg.min_wall_time_ms,
+                "CDC segment {}: min_wall_time_ms {} disagrees with manifest {}",
+                path.display(),
+                min_wall,
+                seg.min_wall_time_ms
+            );
+            assert_eq!(
+                max_wall,
+                seg.max_wall_time_ms,
+                "CDC segment {}: max_wall_time_ms {} disagrees with manifest {}",
+                path.display(),
+                max_wall,
+                seg.max_wall_time_ms
             );
         }
         read_segments += 1;

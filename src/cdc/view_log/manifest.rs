@@ -4,7 +4,7 @@ use crate::types::{read_u32, read_u64};
 
 const MAX_MANIFEST: usize = 64 * 1024 * 1024;
 const FIXED: usize = 24 + 3 * 8 + 4;
-const PER_SEGMENT: usize = 4 * 8;
+const PER_SEGMENT: usize = 6 * 8;
 /// Distance between entries of the in-memory index. A seek skips at most this much plus one
 /// commit, reading only headers.
 const INDEX_STRIDE: u64 = 64 * 1024;
@@ -58,6 +58,9 @@ pub(super) struct Segment {
     pub commits: u64,
     /// Committed extent. The file can be longer while the next group is staged.
     pub bytes: u64,
+    /// Earliest and latest commit wall-clock timestamps (UTC ms) in this segment.
+    pub min_wall_time_ms: u64,
+    pub max_wall_time_ms: u64,
     /// Timestamp and offset of some commits, always including the first.
     index: Arc<Vec<(u64, u64)>>,
 }
@@ -76,17 +79,26 @@ impl Segment {
             last: 0,
             commits: 0,
             bytes: 0,
+            min_wall_time_ms: 0,
+            max_wall_time_ms: 0,
             index: Arc::default(),
         }
     }
 
-    pub fn push(&mut self, ts: u64, len: u64) {
+    pub fn push(&mut self, ts: u64, wall_time_ms: u64, len: u64) {
         if self
             .index
             .last()
             .is_none_or(|e| self.bytes - e.1 >= INDEX_STRIDE)
         {
             Arc::make_mut(&mut self.index).push((ts, self.bytes));
+        }
+        if self.commits == 0 {
+            self.min_wall_time_ms = wall_time_ms;
+            self.max_wall_time_ms = wall_time_ms;
+        } else {
+            self.min_wall_time_ms = self.min_wall_time_ms.min(wall_time_ms);
+            self.max_wall_time_ms = self.max_wall_time_ms.max(wall_time_ms);
         }
         self.last = ts;
         self.commits += 1;
@@ -163,7 +175,14 @@ impl Binding {
         }
         v.extend((m.segments.len() as u32).to_le_bytes());
         for s in &m.segments {
-            for n in [s.first, s.last, s.commits, s.bytes] {
+            for n in [
+                s.first,
+                s.last,
+                s.commits,
+                s.bytes,
+                s.min_wall_time_ms,
+                s.max_wall_time_ms,
+            ] {
                 v.extend(n.to_le_bytes());
             }
         }
@@ -220,7 +239,14 @@ impl Binding {
             let end = read_u64(&mut cur)?;
             let commits = read_u64(&mut cur)?;
             let extent = read_u64(&mut cur)?;
-            if first <= last || end < first || end > durable || commits == 0 {
+            let min_wall_time_ms = read_u64(&mut cur)?;
+            let max_wall_time_ms = read_u64(&mut cur)?;
+            if first <= last
+                || end < first
+                || end > durable
+                || commits == 0
+                || min_wall_time_ms > max_wall_time_ms
+            {
                 return Err(bad("unordered view segment"));
             }
             total = total
@@ -239,16 +265,20 @@ impl Binding {
                 buf: &mut buf,
             };
             while seg.bytes < extent {
-                let (ts, len) = window.header(seg.bytes)?;
-                if ts <= last || (seg.commits == 0 && ts != first) {
+                let hdr = window.header(seg.bytes)?;
+                if hdr.ts <= last || (seg.commits == 0 && hdr.ts != first) {
                     return Err(corrupt(&file.path, seg.bytes, "unordered view commit"));
                 }
                 let mut ignore = |_| Ok(());
                 window.commit(seg.bytes, if decode { Some(&mut ignore) } else { None })?;
-                seg.push(ts, len);
-                last = ts;
+                seg.push(hdr.ts, hdr.wall_time_ms, hdr.total);
+                last = hdr.ts;
             }
-            if seg.last != end || seg.commits != commits {
+            if seg.last != end
+                || seg.commits != commits
+                || seg.min_wall_time_ms != min_wall_time_ms
+                || seg.max_wall_time_ms != max_wall_time_ms
+            {
                 return Err(corrupt(
                     &file.path,
                     0,

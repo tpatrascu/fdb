@@ -18,6 +18,48 @@ pub struct BoundTableIndexSpec {
     pub is_primary: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BoundCdcDbOption {
+    SegmentSizeBytes(usize),
+    MinRetentionSecs(u64),
+    MaxRetentionSecs(u64),
+    MaxRetentionBytes(usize),
+    ViewMinRetentionSecs(u64),
+    ViewMaxRetentionSecs(u64),
+    ViewMaxRetentionBytes(usize),
+    WalChunkRows(usize),
+    WalChunkBytes(usize),
+    MaxTxnFrameBytes(usize),
+    MaxTxnDeltaRows(usize),
+    MaxTxnDeltaBytes(usize),
+    SyncOnAppend(bool),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BoundAlterDatabaseCdc {
+    SetOptions(Vec<BoundCdcDbOption>),
+    SetCaptureAuto,
+    SetCaptureAllTables,
+    SetCaptureTables {
+        table_names: Vec<String>,
+        table_ids: Vec<TableId>,
+    },
+    Reset,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BoundRetentionFieldUpdate {
+    MinRetentionSecs(Option<u64>),
+    MaxRetentionSecs(Option<u64>),
+    MaxRetentionBytes(Option<usize>),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BoundRetentionAction {
+    Set(Vec<BoundRetentionFieldUpdate>),
+    Reset,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum BoundStatement {
     Query(BoundQuery),
@@ -33,6 +75,26 @@ pub enum BoundStatement {
         schema_version: u32,
         column: ColumnDef,
     },
+    AlterDatabaseSetCdc {
+        action: BoundAlterDatabaseCdc,
+    },
+    AlterTableSetCdc {
+        table_name: String,
+        table_id: TableId,
+        enable: bool,
+    },
+    AlterTableSetCdcRetention {
+        table_name: String,
+        table_id: TableId,
+        action: BoundRetentionAction,
+    },
+    AlterViewSetCdcRetention {
+        view_name: String,
+        view_id: ViewId,
+        action: BoundRetentionAction,
+    },
+    ShowCdcConfig,
+    ShowCdcObjects,
     DropTable {
         name: String,
         if_exists: bool,

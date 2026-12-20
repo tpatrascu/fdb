@@ -211,11 +211,13 @@ static TEST_ALLOC: test_alloc::CountingAlloc = test_alloc::CountingAlloc;
 
 pub use btree::{TableMorselPlan, VacuumStats};
 pub use cdc::{
-    CdcBatch, CdcBootstrap, CdcConfig, CdcDdlEvent, CdcDegradation, CdcEntry, CdcLog, CdcReadEvent,
-    CdcReader, CdcSlot, CdcSlotReader, CdcSlotReaderStats, CdcSnapshot, CdcStats, CdcSubscription,
-    CdcTableSubscription, DEFAULT_CDC_MAX_RETENTION_BYTES, DEFAULT_CDC_MAX_TXN_DELTA_BYTES,
-    DEFAULT_CDC_MAX_TXN_DELTA_ROWS, DEFAULT_CDC_SEGMENT_SIZE_BYTES, DEFAULT_CDC_WAL_CHUNK_BYTES,
-    DEFAULT_CDC_WAL_CHUNK_ROWS, MAX_FRAME_PAYLOAD_LEN, MIN_CDC_WAL_CHUNK_BYTES, ViewCdcStats,
+    CdcBatch, CdcBootstrap, CdcCaptureMode, CdcConfig, CdcDdlEvent, CdcDegradation,
+    CdcEffectiveRetention, CdcEntry, CdcLog, CdcReadEvent, CdcReader, CdcRecordingScope,
+    CdcRetentionOverride, CdcSlot, CdcSlotReader, CdcSlotReaderStats, CdcSnapshot, CdcStats,
+    CdcSubscription, CdcTableSubscription, DEFAULT_CDC_MAX_RETENTION_BYTES,
+    DEFAULT_CDC_MAX_TXN_DELTA_BYTES, DEFAULT_CDC_MAX_TXN_DELTA_ROWS,
+    DEFAULT_CDC_SEGMENT_SIZE_BYTES, DEFAULT_CDC_WAL_CHUNK_BYTES, DEFAULT_CDC_WAL_CHUNK_ROWS,
+    MAX_FRAME_PAYLOAD_LEN, MIN_CDC_WAL_CHUNK_BYTES, ViewCdcStats,
 };
 pub use db::CdcViewSnapshot;
 pub use db::{

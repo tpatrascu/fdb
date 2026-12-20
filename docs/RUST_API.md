@@ -29,7 +29,7 @@ The crate root [lib.rs](../src/lib.rs) re-exports the engine surface across nine
 | Arrow scans & predicates | `ArrowPaxBatch`, `PaxRangeCursor`, `PaxScanConfig`, `ColumnPredicate`, `NumericAggSummary`, `aggregate_i64_batches`, `aggregate_f64_batches`, `DEFAULT_CURSOR_CHUNK_LEAVES`, `DEFAULT_TARGET_BATCH_SIZE` | [exec/mod.rs](../src/exec/mod.rs) |
 | Vectorized pipelines & spill | `ExecBatch`, `ExecBatchCoalescer`, `ExecContext`, `ExecutionConfig`, `ExecutionStats`, `AtomicExecutionStats`, `Pipeline`, `PipelineBatchIter`, `PipelineSource`, `VectorizedOp`, `PipelineSink`, `BoxedSource`, `BoxedOp`, `BoxedSink`, `execute_pipeline`, `execute_pipelines`, `VecExpr`, `ColumnarValue`, `MemoryManager`, `MemoryReservation`, `SpillManager`, `MergeCursor`, `MergeMode`, `DEFAULT_MEMORY_LIMIT_BYTES`, `DEFAULT_SPILL_TRIGGER_RATIO`, `DEFAULT_SPINE_MEM_BUDGET_BYTES`, `MAX_WORKER_THREADS` | [exec/mod.rs](../src/exec/mod.rs), [batch.rs](../src/exec/batch.rs), [pipeline/mod.rs](../src/exec/pipeline/mod.rs), [spill/mod.rs](../src/exec/spill/mod.rs) |
 | SQL engine | `SqlSession`, `SqlResult`, `SqlBatchStream`, `PreparedStatement`, `ColumnMeta`, `CancelToken`, `ReadOnlyGuard` | [sql/mod.rs](../src/sql/mod.rs), [executor.rs](../src/sql/executor.rs), [planner.rs](../src/sql/planner.rs), [sql/types.rs](../src/sql/types.rs) |
-| Logical CDC | `CdcConfig`, `CdcLog`, `CdcReader`, `CdcBatch`, `CdcEntry`, `CdcDdlEvent`, `CdcSlot`, `CdcViewSnapshot`, `CdcStats`, `ViewCdcStats`, `CdcDegradation`, `DEFAULT_CDC_SEGMENT_SIZE_BYTES`, `DEFAULT_CDC_MAX_RETENTION_BYTES`, `DEFAULT_CDC_WAL_CHUNK_ROWS`, `DEFAULT_CDC_WAL_CHUNK_BYTES`, `MIN_CDC_WAL_CHUNK_BYTES`, `DEFAULT_CDC_MAX_TXN_DELTA_ROWS`, `DEFAULT_CDC_MAX_TXN_DELTA_BYTES`, `MAX_FRAME_PAYLOAD_LEN` | [cdc/mod.rs](../src/cdc/mod.rs), [cdc/log.rs](../src/cdc/log.rs), [cdc/reader.rs](../src/cdc/reader.rs) |
+| Logical CDC | `CdcConfig`, `CdcCaptureMode`, `CdcRecordingScope`, `CdcRetentionOverride`, `CdcEffectiveRetention`, `CdcLog`, `CdcReader`, `CdcBatch`, `CdcEntry`, `CdcDdlEvent`, `CdcSlot`, `CdcViewSnapshot`, `CdcStats`, `ViewCdcStats`, `CdcDegradation`, `DEFAULT_CDC_SEGMENT_SIZE_BYTES`, `DEFAULT_CDC_MAX_RETENTION_BYTES`, `DEFAULT_CDC_WAL_CHUNK_ROWS`, `DEFAULT_CDC_WAL_CHUNK_BYTES`, `MIN_CDC_WAL_CHUNK_BYTES`, `DEFAULT_CDC_MAX_TXN_DELTA_ROWS`, `DEFAULT_CDC_MAX_TXN_DELTA_BYTES`, `MAX_FRAME_PAYLOAD_LEN` | [cdc/mod.rs](../src/cdc/mod.rs), [cdc/log.rs](../src/cdc/log.rs), [cdc/reader.rs](../src/cdc/reader.rs) |
 | DBSP, spines & live views | `AbelianGroup`, `ZSet`, `IndexedZSet`, `ArrowZSetBatch`, `Delay`, `Integrate`, `Differentiate`, `IncrementalFilter`, `IncrementalMap`, `IncrementalDistinct`, `IncrementalGroupBy`, `IncrementalJoin`, `AggSpec`, `AggValue`, `ColumnarSpine`, `SpineKeySpec`, `SpineSnapshot`, `SpineStats`, `DbspCircuit`, `MaterializedView`, `ViewSpineStats` | [dbsp/mod.rs](../src/dbsp/mod.rs), [zset.rs](../src/dbsp/zset.rs), [operator.rs](../src/dbsp/operator.rs), [circuit.rs](../src/dbsp/circuit/mod.rs), [view.rs](../src/dbsp/view.rs), [spine.rs](../src/exec/spill/spine/mod.rs) |
 
 Two useful types are public in submodules rather than re-exported at the crate root:
@@ -47,7 +47,7 @@ transactions.
 
 ```mermaid
 flowchart LR
-    OPEN["Database::open(dir, config)"] --> VALIDATE["Validate page_size,\nexec, and cdc configs"]
+    OPEN["Database::open(dir, config)"] --> VALIDATE["Validate page_size\nand exec config"]
     VALIDATE --> LOCK["Create dir and acquire\nexclusive fdb.lock"]
     LOCK --> CHECK{"data.pax exists\nand non-empty?"}
     CHECK -- "No" --> INIT["Init MetaPage + Catalog\nand fsync data.pax + dir"]
@@ -88,9 +88,8 @@ Key behaviors of `Database::open`:
 | `hint_sweeper` | `HintSweeperConfig` | `enabled: true`, `quiet_read_stamping: true`, `sweep_interval_ms: 100`, `max_queue_len: 4096`, `batch_pages_per_tick: 32` | Controls lazy inline quiet-read hint stamping and the background hint-sweeper thread. |
 | `group_commit` | `GroupCommitConfig` | `enabled: true`, `max_delay_us: 0`, `max_batch_size: 64`, `auto_flush_bytes: 1 MiB` | Epoch-based WAL `fdatasync` coalescing when `sync_on_commit` is `true`. |
 | `exec` | `ExecutionConfig` | `memory_limit_bytes: 512 MiB`, `spill_trigger_ratio: 0.75`, `spill_dir: None`, `worker_threads: available_parallelism`, `target_batch_size: 4096`, `cursor_chunk_leaves: 64`, `spine_mem_budget_bytes: 32 MiB`, `view_checkpoint_delta_bytes: 64 MiB` | Parallel pipeline workers, scan batching, memory limits, and spill configuration. |
-| `cdc` | `CdcConfig` | `enabled: false`, `segment_size_bytes: 64 MiB`, `max_retention_bytes: 4 GiB`, `wal_chunk_rows: 4096`, `wal_chunk_bytes: 8 MiB`, `max_txn_frame_bytes: 256 MiB`, `max_txn_delta_rows: 8 Mi`, `max_txn_delta_bytes: 1 GiB`, `sync_on_append: false` | Logical Z-set CDC segment sizing, retention backstop, WAL chunking, and per-transaction delta limits. |
 
-See [CONFIGURATION.md](CONFIGURATION.md) for validation rules and workload tuning guidance.
+Logical CDC settings (`CdcConfig`) are stored internally in `CatalogData` rather than `DbConfig` — inspect and mutate them via `Database::cdc_config()`, `Database::set_cdc_config(...)`, `Database::update_cdc_config(...)`, `Database::set_table_cdc_retention(...)`, `Database::set_view_cdc_retention(...)`, or SQL DDL (`ALTER DATABASE SET CDC`, `ALTER TABLE ... ENABLE/DISABLE CDC`, `ALTER TABLE/MATERIALIZED VIEW ... SET CDC RETENTION`). See [CONFIGURATION.md](CONFIGURATION.md) for validation rules and workload tuning guidance.
 
 ### `Database` introspection, maintenance, and DDL methods
 
@@ -590,7 +589,11 @@ retention model, degradation semantics, and on-disk segment lifecycle.
 | `open_cdc_reader` | `(&self, from_commit_ts: u64, table_filter: Option<Vec<TableId>>) -> Result<CdcReader>` | Opens an ad-hoc `CdcReader` starting at `from_commit_ts` (inclusive). **Pins nothing** — sealed segments can be reclaimed under it, causing `Error::CdcSlotExpired`. |
 | `drop_cdc_slot` | `(&self, name: &str, generation: u64) -> Result<()>` | Remove one generation and trigger GC. |
 | `list_cdc_slots` | `(&self) -> Vec<CdcSlot>` | Lists all durable slots persisted in the CDC manifest. |
-| `cdc_stats` | `(&self) -> CdcStats` | Operational counters for retained segments, watermarks, GC, and degradation. |
+| `cdc_config` | `(&self) -> CdcConfig` | Returns the persisted internal `CdcConfig` stored in `CatalogData`. |
+| `cdc_recording_scope` | `(&self) -> CdcRecordingScope` | Returns the effective base-table recording scope (`None`, `Tables(Vec<TableId>)`, or `AllTables`). |
+| `set_cdc_config` / `update_cdc_config` | `(&self, ...) -> Result<CdcConfig>` | Validates, persists in WAL-backed `CatalogData`, reconciles `manifest.current` floors, and propagates retention live. |
+| `set_table_cdc_retention` / `set_view_cdc_retention` | `(&self, id, Option<CdcRetentionOverride>) -> Result<CdcConfig>` | Sets or clears granular per-table or per-view retention (`min_retention_secs`, `max_retention_secs`, `max_retention_bytes`). |
+| `cdc_stats` | `(&self) -> CdcStats` | Operational counters for retained segments, watermarks, GC, compaction, and degradation. |
 | `cdc_degradation` | `(&self) -> Option<CdcDegradation>` | Details of the first CDC stream failure (`reason`, `at_commit_ts`, `retryable`), if any. |
 
 ### `CdcReader` and stream types ([cdc/reader.rs](../src/cdc/reader.rs), [cdc/mod.rs](../src/cdc/mod.rs))
@@ -834,7 +837,7 @@ flowchart TD
 | Error variant | Transaction state | Application action |
 | --- | --- | --- |
 | `WriteConflict { row_id, holder }` | Active (mutation rejected before applying) | Abort the current transaction and retry the logical operation from a fresh snapshot (bounded attempts + jittered backoff) if your application allows retries. |
-| `CdcConsumerRaced { txn }` | Marked abort-only; **not** committed | Occurs only when `cdc.enabled == false` and a CDC slot or view was registered after this transaction already discarded deltas. Abort and retry; the retry records deltas because the latch is now armed. |
+| `CdcConsumerRaced { txn }` | Marked abort-only; **not** committed | Occurs when a CDC slot, materialized view, or explicit `CdcConfig` update enabled one of the tables this transaction already mutated while unwatched. Abort and retry; the retry latches the updated recording policy. |
 | `TxnNeedsAbort(txn_id)` | Marked abort-only after an unrecoverable write error or delta cap breach | Call `abort()` (or `ROLLBACK` in an explicit `SqlSession` transaction). Every subsequent operation except `abort` / `ROLLBACK` returns `TxnNeedsAbort`. |
 | `CommittedWithDegradedCdc { txn_id, commit_ts, source }` | **Committed and durable** at `commit_ts` | **Do not retry** — replaying could apply the write twice. Record `commit_ts`, alert operators, and reopen the database to re-project the WAL logical tail into `<dir>/cdc/`. |
 | `CommitOutcomeUnknown { txn_id, commit_error, abort_error }` | Unknown (WAL could not confirm commit or abort) | Drop all handles to `Database`, reopen to run WAL recovery, and check application state (for example, an application-generated idempotency key) before deciding whether to retry. |

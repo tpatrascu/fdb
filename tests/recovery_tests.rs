@@ -937,7 +937,7 @@ fn pax_inspect_verify_rejects_a_cdc_segment_with_a_corrupt_frame() {
     let cfg = cdc_crash_matrix_config();
     let dir = test_dir("cdc_f031_corrupt_frame");
     {
-        let db = Database::open(&dir, cfg).unwrap();
+        let db = open_cdc_all_tables(&dir, cfg);
         let tid = db
             .create_table("f031", vec![ColumnDef::new("v", DataType::Int64, false)])
             .unwrap();
@@ -1390,13 +1390,18 @@ fn catalog_full_alter_table_add_column_leaves_the_database_openable() {
 /// simulated crash, so the on-disk state every case inspects is fully determined by the writes
 /// that precede it.
 fn cdc_crash_matrix_config() -> DbConfig {
-    let mut config = DbConfig {
+    DbConfig {
         page_size: 8192,
         sync_on_commit: true,
         ..Default::default()
-    };
-    config.cdc.enabled = true;
-    config
+    }
+}
+
+fn open_cdc_all_tables(dir: &std::path::Path, cfg: DbConfig) -> Database {
+    let db = Database::open(dir, cfg).unwrap();
+    db.update_cdc_config(|cdc| cdc.capture = fdb::CdcCaptureMode::AllTables)
+        .unwrap();
+    db
 }
 
 /// Lift a real, production-encoded `LogicalDeltaChunk` payload out of `wal.log`.
@@ -1443,7 +1448,7 @@ fn cdc_crash_c1_delta_chunk_without_commit_marker_is_discarded() {
     let cfg = cdc_crash_matrix_config();
     let dir = test_dir("cdc_c1_uncommitted");
     let (tid, ts1) = {
-        let db = Database::open(&dir, cfg.clone()).unwrap();
+        let db = open_cdc_all_tables(&dir, cfg.clone());
         let tid = db
             .create_table("c1", vec![ColumnDef::new("v", DataType::Int64, false)])
             .unwrap();
@@ -1490,7 +1495,7 @@ fn cdc_crash_c1_aborted_delta_chunk_is_discarded_and_later_commit_survives() {
     let cfg = cdc_crash_matrix_config();
     let dir = test_dir("cdc_c1_aborted");
     let (tid, ts1) = {
-        let db = Database::open(&dir, cfg.clone()).unwrap();
+        let db = open_cdc_all_tables(&dir, cfg.clone());
         let tid = db
             .create_table("c1a", vec![ColumnDef::new("v", DataType::Int64, false)])
             .unwrap();
@@ -1561,7 +1566,7 @@ fn cdc_crash_c2_c3_c5_torn_clog_tail_and_manifest_tmp_are_repaired() {
     let cfg = cdc_crash_matrix_config();
     let dir = test_dir("cdc_c2_c3_c5_torn");
     let (tid, ts1, ts2) = {
-        let db = Database::open(&dir, cfg.clone()).unwrap();
+        let db = open_cdc_all_tables(&dir, cfg.clone());
         let tid = db
             .create_table("c3", vec![ColumnDef::new("v", DataType::Int64, false)])
             .unwrap();
@@ -1647,7 +1652,7 @@ fn cdc_crash_c4_checkpoint_keeps_the_stream_seamless_across_wal_truncation() {
     let cfg = cdc_crash_matrix_config();
     let dir = test_dir("cdc_c4_checkpoint");
     let (tid, ts1, ts2) = {
-        let db = Database::open(&dir, cfg.clone()).unwrap();
+        let db = open_cdc_all_tables(&dir, cfg.clone());
         let tid = db
             .create_table("c4", vec![ColumnDef::new("v", DataType::Int64, false)])
             .unwrap();
@@ -1689,7 +1694,7 @@ fn cdc_crash_c6_ddl_stream_is_reconstructed_from_the_wal() {
     let cfg = cdc_crash_matrix_config();
     let dir = test_dir("cdc_c6_ddl_recovery");
     let tid = {
-        let db = Database::open(&dir, cfg.clone()).unwrap();
+        let db = open_cdc_all_tables(&dir, cfg.clone());
         let tid = db
             .create_table("c6", vec![ColumnDef::new("a", DataType::Int64, false)])
             .unwrap();
@@ -1733,14 +1738,13 @@ fn cdc_crash_c6_ddl_stream_is_reconstructed_from_the_wal() {
 #[test]
 fn recovery_does_not_materialise_cdc_chunks_already_in_the_cdc_log() {
     let dir = test_dir("recovery_cdc_tail_floor");
-    let mut cfg = DbConfig {
+    let cfg = DbConfig {
         sync_on_commit: true,
         ..Default::default()
     };
-    cfg.cdc.enabled = true;
 
     let (tid, last_ts) = {
-        let db = Database::open(&dir, cfg.clone()).unwrap();
+        let db = open_cdc_all_tables(&dir, cfg.clone());
         let tid = db
             .create_table("ledger", vec![ColumnDef::new("v", DataType::Int64, false)])
             .unwrap();
@@ -1985,12 +1989,13 @@ fn cdc_frames_ahead_of_the_recovered_wal_are_discarded_before_their_timestamps_a
     let crashed = test_dir("cdc_ahead_crashed");
     for segment_size_bytes in [4096, 64 * 1024 * 1024] {
         let _ = std::fs::remove_dir_all(&dir);
-        let mut cfg = DbConfig {
+        let cfg = DbConfig {
             sync_on_commit: false,
             ..Default::default()
         };
-        cfg.cdc.segment_size_bytes = segment_size_bytes;
         let db = Database::open(&dir, cfg.clone()).unwrap();
+        db.update_cdc_config(|cdc| cdc.segment_size_bytes = segment_size_bytes)
+            .unwrap();
         let t = db
             .create_table("t", vec![ColumnDef::new("v", DataType::Int64, false)])
             .unwrap();
@@ -2094,15 +2099,14 @@ fn a_slot_acknowledged_past_the_recovered_wal_is_removed_and_reported() {
     let _ = std::fs::remove_dir_all(&crashed);
 }
 
-/// A permanently skipped frame stays lost for every slot below it, even after further crashes,
+/// A permanent gap in CDC history stays lost for every slot below it, even after further crashes,
 /// while a slot created past it works.
 #[test]
 fn scoped_slots_never_cross_a_permanently_skipped_frame() {
     use fdb::{CdcSubscription, Error};
     let dir = test_dir("cdc_permanent_gap");
-    let mut cfg = DbConfig::default();
-    cfg.cdc.enabled = true;
-    let db = Database::open(&dir, cfg.clone()).unwrap();
+    let cfg = DbConfig::default();
+    let db = open_cdc_all_tables(&dir, cfg.clone());
     let t = db
         .create_table("t", vec![ColumnDef::new("v", DataType::VarBytes, false)])
         .unwrap();
@@ -2111,10 +2115,11 @@ fn scoped_slots_never_cross_a_permanently_skipped_frame() {
         tx.insert(t, vec![Value::VarBytes(vec![1; 4096])]).unwrap();
     }
     let big = tx.commit().unwrap();
+    // Checkpoint truncates `wal.log` after syncing `cdc/`; wiping `cdc/` then creates a
+    // permanent gap through `big` that no reopen can project back.
+    db.checkpoint().unwrap();
     drop(db);
-    // The frame never reached `cdc/`, and the new limit refuses to project it.
     std::fs::remove_dir_all(dir.join("cdc")).unwrap();
-    cfg.cdc.max_txn_frame_bytes = 64 * 1024;
     for _ in 0..3 {
         let db = Database::open(&dir, cfg.clone()).unwrap();
         for from in [1, big] {

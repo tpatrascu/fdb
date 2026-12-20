@@ -1,4 +1,5 @@
 use super::*;
+use crate::cdc::log::RecordingPolicy;
 
 impl Database {
     /// Begin a Snapshot Isolation read/write transaction borrowed from `&self`.
@@ -7,7 +8,7 @@ impl Database {
         let snapshot = self.txn_mgr.begin();
         Transaction {
             db: self,
-            inner: TxnState::new(snapshot, self.records_deltas()),
+            inner: TxnState::new(snapshot, self.cdc.recording_policy()),
         }
     }
 
@@ -17,7 +18,7 @@ impl Database {
         let snapshot = self.txn_mgr.begin();
         OwnedTransaction {
             db: Arc::clone(self),
-            inner: TxnState::new(snapshot, self.records_deltas()),
+            inner: TxnState::new(snapshot, self.cdc.recording_policy()),
         }
     }
 }
@@ -32,26 +33,29 @@ pub(super) struct TxnState {
     inserted_rows: HashSet<(TableId, RowId)>,
     written_index_entries: Vec<(IndexId, TableId, RowId, Vec<u8>)>,
     pub(super) pending_deltas: HashMap<TableId, Vec<(Vec<Value>, Weight)>>,
-    /// Latched once from `Database::delta_recording_armed` when this transaction began: whether
-    /// `pending_deltas` is populated at all. Deliberately *not* re-read per mutation -- a
-    /// partially recorded buffer would be a silently wrong Z-set, which is worse than either
-    /// recording everything or recording nothing.
-    record_deltas: bool,
-    /// Set when a mutation actually skipped buffering its delta because `record_deltas` is
-    /// `false`. `commit` fails closed on it if a consumer appeared in the meantime.
-    pub(super) dropped_deltas: bool,
-    /// Logical delta rows produced by this transaction, counted whether or not they were
-    /// buffered. Bounded by `cdc.max_txn_delta_rows` while recording, and used by
-    /// `OwnedTransaction::write_statement` to detect a partially applied statement.
-    pub(super) delta_rows: usize,
+    /// Latched once from `CdcLog::recording_policy()` when this transaction began: determines
+    /// per-table whether logical deltas are buffered and provides the transaction's CDC caps.
+    /// Deliberately *not* re-read per mutation -- a partially recorded buffer for a table would
+    /// be a silently wrong Z-set.
+    recording_policy: Arc<RecordingPolicy>,
+    /// Tables for which at least one mutation skipped buffering its logical delta because
+    /// `!recording_policy.includes(table_id)`. `commit` fails closed with `CdcConsumerRaced`
+    /// only if one of these tables became watched in the meantime.
+    pub(super) dropped_delta_tables: HashSet<TableId>,
+    /// Total logical mutations produced by this transaction across all tables (watched or
+    /// unwatched). Used by `OwnedTransaction::write_statement` to detect a partially applied
+    /// statement.
+    pub(super) mutated_rows: usize,
+    /// Buffered logical delta rows for watched tables, bounded by `cdc.max_txn_delta_rows`.
+    pub(super) buffered_delta_rows: usize,
     /// Approximate in-memory footprint of `pending_deltas`, bounded by
-    /// `cdc.max_txn_delta_bytes`. Only accumulated while recording.
+    /// `cdc.max_txn_delta_bytes`. Only accumulated for watched tables.
     pub(super) delta_bytes: usize,
     abort_only: bool,
 }
 
 impl TxnState {
-    pub(super) fn new(snapshot: Snapshot, record_deltas: bool) -> Self {
+    pub(super) fn new(snapshot: Snapshot, recording_policy: Arc<RecordingPolicy>) -> Self {
         Self {
             snapshot,
             finished: false,
@@ -60,51 +64,43 @@ impl TxnState {
             inserted_rows: HashSet::new(),
             written_index_entries: Vec::new(),
             pending_deltas: HashMap::new(),
-            record_deltas,
-            dropped_deltas: false,
-            delta_rows: 0,
+            recording_policy,
+            dropped_delta_tables: HashSet::new(),
+            mutated_rows: 0,
+            buffered_delta_rows: 0,
             delta_bytes: 0,
             abort_only: false,
         }
     }
 
     /// Buffer one logical Z-set delta row for `table_id`, or record that it was deliberately
-    /// dropped because nothing could consume it.
+    /// dropped because `table_id` was unwatched when the transaction began.
     ///
     /// The single accounting point for `cdc.max_txn_delta_rows` / `cdc.max_txn_delta_bytes`. A
     /// breach fails the mutation that caused it -- pre-commit, so nothing is durable and nothing
     /// is published -- and marks the transaction abort-only: an `UPDATE` pushes a retraction and
     /// an insertion, so a half-pushed pair must never be allowed to reach `commit`.
-    fn push_delta(
-        &mut self,
-        db: &Database,
-        table_id: TableId,
-        values: Vec<Value>,
-        weight: Weight,
-    ) -> Result<()> {
-        self.delta_rows += 1;
-        if !self.record_deltas {
-            // Nothing can consume logical deltas for this transaction, so the buffer (a full
-            // second copy of every mutated row) is pure overhead. `commit` re-checks the live
-            // predicates and fails closed if a consumer appeared since this transaction began.
-            //
-            // The *materialisation* of `old_values`/`new_values` still happens inside
-            // `btree::{update_row, delete_row}`; skipping that would change those signatures,
-            // which is outside this fix.
-            self.dropped_deltas = true;
+    fn push_delta(&mut self, table_id: TableId, values: Vec<Value>, weight: Weight) -> Result<()> {
+        self.mutated_rows += 1;
+        if !self.recording_policy.includes(table_id) {
+            // Nothing can consume logical deltas for `table_id` in this transaction's latched
+            // scope, so buffering a second copy of the row is pure overhead. `commit` re-checks
+            // the live policy per table and fails closed only if `table_id` gained a consumer.
+            self.dropped_delta_tables.insert(table_id);
             return Ok(());
         }
-        let max_rows = db.config.cdc.max_txn_delta_rows;
-        if max_rows != 0 && self.delta_rows > max_rows {
+        self.buffered_delta_rows += 1;
+        let max_rows = self.recording_policy.config.max_txn_delta_rows;
+        if max_rows != 0 && self.buffered_delta_rows > max_rows {
             self.abort_only = true;
             return Err(Error::Unsupported(format!(
                 "transaction buffered {} logical delta rows, which exceeds the {max_rows} row \
                  per-transaction limit (cdc.max_txn_delta_rows); split the transaction \
                  into smaller commits",
-                self.delta_rows
+                self.buffered_delta_rows
             )));
         }
-        let max_bytes = db.config.cdc.max_txn_delta_bytes;
+        let max_bytes = self.recording_policy.config.max_txn_delta_bytes;
         let bytes = self.delta_bytes + estimate_delta_row_bytes(&values);
         if max_bytes != 0 && bytes > max_bytes {
             self.abort_only = true;
@@ -276,7 +272,7 @@ impl TxnState {
             self.written_index_entries
                 .push((idx.index_id(), table_id, row_id, entry));
         }
-        self.push_delta(db, table_id, values, 1)?;
+        self.push_delta(table_id, values, 1)?;
         Ok(row_id)
     }
 
@@ -324,8 +320,8 @@ impl TxnState {
                 return Ok(false);
             };
             self.written_leaf_pages.insert(outcome.page_id);
-            self.push_delta(db, table_id, outcome.old_values, -1)?;
-            self.push_delta(db, table_id, outcome.new_values, 1)?;
+            self.push_delta(table_id, outcome.old_values, -1)?;
+            self.push_delta(table_id, outcome.new_values, 1)?;
             return Ok(true);
         }
 
@@ -405,8 +401,8 @@ impl TxnState {
             self.written_index_entries
                 .push((idx.index_id(), table_id, row_id, entry));
         }
-        self.push_delta(db, table_id, outcome.old_values, -1)?;
-        self.push_delta(db, table_id, outcome.new_values, 1)?;
+        self.push_delta(table_id, outcome.old_values, -1)?;
+        self.push_delta(table_id, outcome.new_values, 1)?;
         Ok(true)
     }
 
@@ -417,13 +413,21 @@ impl TxnState {
         self.ensure_active()?;
         let _checkpoint = db.checkpoint_gate.read().unwrap();
         let handle = db.get_table_handle(table_id)?;
+        let capture_old_values = self.recording_policy.includes(table_id);
         let outcome = self.write_row(db, &handle, row_id, |db, snap| {
-            delete_row(&db.bp, &db.txn_mgr, &handle, row_id, snap)
+            delete_row(
+                &db.bp,
+                &db.txn_mgr,
+                &handle,
+                row_id,
+                snap,
+                capture_old_values,
+            )
         })?;
         let Some(outcome) = outcome else {
             return Ok(false);
         };
-        self.push_delta(db, table_id, outcome.old_values, -1)?;
+        self.push_delta(table_id, outcome.old_values, -1)?;
         Ok(true)
     }
 
@@ -555,14 +559,14 @@ impl TxnState {
     }
 
     /// Consolidate pending per-table deltas into pure Z-set `ExecBatch`es for synchronous views
-    /// and pre-encode bounded WAL chunks + `.clog` frame payload outside `commit_assign_lock`.
+    /// and pre-encode bounded WAL chunks + `.clog` frame payload outside `commit_assign_lock`,
+    /// filtered per table against the live `RecordingPolicy` and registered synchronous views.
     fn prepare_commit_deltas(
         &self,
         db: &Database,
-        record_cdc: bool,
-        need_views: bool,
+        live_policy: &RecordingPolicy,
     ) -> Result<PreparedCommitDeltas> {
-        if self.pending_deltas.is_empty() || (!record_cdc && !need_views) {
+        if self.pending_deltas.is_empty() {
             return Ok(PreparedCommitDeltas {
                 view_deltas: HashMap::new(),
                 wal_chunks: Vec::new(),
@@ -574,10 +578,15 @@ impl TxnState {
 
         let mut view_deltas = HashMap::new();
         let mut chunk_payloads: Vec<Vec<u8>> = Vec::new();
-        let chunk_rows = db.config.cdc.wal_chunk_rows.max(1);
-        let chunk_bytes = db.config.cdc.wal_chunk_bytes.max(1);
+        let chunk_rows = live_policy.config.wal_chunk_rows.max(1);
+        let chunk_bytes = live_policy.config.wal_chunk_bytes.max(1);
 
         for tid in table_ids {
+            let record_cdc = live_policy.includes(tid);
+            let need_views = db.views.has_sync_views_for(tid);
+            if !record_cdc && !need_views {
+                continue;
+            }
             let rows = &self.pending_deltas[&tid];
             if rows.is_empty() {
                 continue;
@@ -639,11 +648,7 @@ impl TxnState {
             // `prepare_commit_deltas` runs *before* `execute_commit_stages`, so rejecting an
             // oversized frame here fails the transaction cleanly pre-commit: nothing reaches
             // `wal.log`, nothing is published, and `Drop` undoes the row versions as usual.
-            // Deferring this to `SegmentWriter::append_frame` (Stage 3, after `TxnCommit` is
-            // already fsynced) would durably commit a transaction whose CDC frame can never be
-            // written, and the WAL-tail projection would then rebuild the same unwritable frame
-            // on every subsequent `Database::open`.
-            check_cdc_frame_fits(&db.config.cdc, frame.len())?;
+            check_cdc_frame_fits(&live_policy.config, frame.len())?;
             let total = chunk_payloads.len();
             let wal_recs: Vec<WalRecord> = chunk_payloads
                 .into_iter()
@@ -679,30 +684,16 @@ impl TxnState {
         let txn_id = self.snapshot.own_txn_id;
         let serialize_sync = !db.config.group_commit.enabled;
 
-        let record_cdc = !self.pending_deltas.is_empty() && db.cdc.should_record();
-        let has_sync_views = !self.pending_deltas.is_empty()
-            && db.views.has_sync_views_for_any(self.pending_deltas.keys());
+        // Sample the live per-table recording policy under `commit_ddl_gate.read()`.
+        let live_policy = db.cdc.recording_policy();
 
-        // Fail closed if a consumer appeared after this transaction dropped its logical deltas.
-        //
-        // `record_cdc`/`has_sync_views` above are gated on a non-empty buffer, so both are
-        // `false` exactly when the buffer was dropped -- the reconciliation needs the *un-gated*
-        // live predicates. `written_rows` carries the `TableId` of every mutated row, so it
-        // supplies the touched tables that `pending_deltas` no longer can (conservatively: it
-        // also retains rows whose write found nothing to update, which can only make this check
-        // stricter).
-        //
-        // Committing here would publish a `commit_ts` that is in neither the new consumer's
-        // snapshot nor its tail -- the lost-commit hole F-004 closed. See
-        // `Database::create_cdc_slot_with_snapshot`. Nothing has been staged yet (this runs
-        // before `prepare_commit_deltas` and `execute_commit_stages`), so returning here leaves
-        // exactly the state an oversized-frame rejection does: `finished` stays `false` and
-        // `Drop`/`abort` undo the row versions.
-        if self.dropped_deltas
-            && (db.cdc.should_record()
-                || db
-                    .views
-                    .has_views_for_any(self.written_rows.iter().map(|(tid, _)| tid)))
+        // Fail closed only if a table whose deltas this transaction skipped buffering has since
+        // gained a CDC consumer or synchronous view. Mutations on unwatched tables never abort
+        // when an unrelated table gains a consumer.
+        if self
+            .dropped_delta_tables
+            .iter()
+            .any(|&tid| live_policy.includes(tid) || db.views.has_sync_views_for(tid))
         {
             self.abort_only = true;
             return Err(Error::CdcConsumerRaced { txn: txn_id });
@@ -712,7 +703,7 @@ impl TxnState {
             view_deltas,
             wal_chunks,
             cdc_frame,
-        } = self.prepare_commit_deltas(db, record_cdc, has_sync_views)?;
+        } = self.prepare_commit_deltas(db, &live_policy)?;
 
         // Pre-pay the `.clog` segment rotation this frame would otherwise force while holding
         // the commit sequencer (F-017). Only `commit_ddl_gate.read()` and
@@ -1037,14 +1028,14 @@ impl OwnedTransaction {
         &mut self,
         execute: impl FnOnce(&mut Self) -> Result<T>,
     ) -> Result<T> {
-        // Counts every delta the transaction produced, including the ones a non-recording
+        // Counts every mutation the transaction produced, including the ones a non-recording
         // transaction dropped, so this check is independent of whether `pending_deltas` is
         // being buffered at all.
-        let before = self.inner.delta_rows;
+        let before = self.inner.mutated_rows;
         let result = execute(self);
-        // Every successful row mutation has a pending delta, including repeated
+        // Every successful row mutation increments `mutated_rows`, including repeated
         // writes to the same RowId. An incomplete storage write marks itself.
-        if result.is_err() && self.inner.delta_rows != before {
+        if result.is_err() && self.inner.mutated_rows != before {
             self.inner.abort_only = true;
         }
         result

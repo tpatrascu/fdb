@@ -22,9 +22,10 @@ use fdb::cdc::codec::{decode_cdc_entry, normalize_delta_to_schema};
 use fdb::dbsp::AbelianGroup;
 use fdb::wal::{manager::WalManager, record::WalRecord};
 use fdb::{
-    ArrowZSetBatch, CdcBatch, CdcConfig, CdcDdlEvent, CdcEntry, ColumnDef, DataType, Database,
-    DbConfig, Error, GroupCommitConfig, MAX_FRAME_PAYLOAD_LEN, MIN_CDC_WAL_CHUNK_BYTES, RowTuple,
-    TableId, Value, ViewRefreshMode, ZSet, values_to_tuple,
+    ArrowZSetBatch, CdcBatch, CdcCaptureMode, CdcConfig, CdcDdlEvent, CdcEntry, CdcRecordingScope,
+    CdcRetentionOverride, ColumnDef, DataType, Database, DbConfig, Error, GroupCommitConfig,
+    MAX_FRAME_PAYLOAD_LEN, MIN_CDC_WAL_CHUNK_BYTES, RowTuple, TableId, Value, ViewRefreshMode,
+    ZSet, values_to_tuple,
 };
 
 fn test_dir(name: &str) -> PathBuf {
@@ -55,9 +56,10 @@ fn snapshot_table_zset(db: &Database, tid: TableId) -> ZSet<RowTuple> {
 fn default_config_skips_cdc_recording_and_preserves_rows_after_reopen() {
     let dir = test_dir("default_cdc_disabled");
     let cfg = DbConfig::default();
-    assert!(!cfg.cdc.enabled);
 
     let db = Database::open(&dir, cfg.clone()).unwrap();
+    assert_eq!(db.cdc_config().capture, CdcCaptureMode::Auto);
+    assert_eq!(db.cdc_recording_scope(), CdcRecordingScope::None);
     let tid = db
         .create_table("t", vec![ColumnDef::new("n", DataType::Int64, false)])
         .unwrap();
@@ -96,15 +98,13 @@ fn default_config_skips_cdc_recording_and_preserves_rows_after_reopen() {
 fn pure_zset_semantics_cancellation_folding_floats_nulls_and_overflow() {
     let dir = test_dir("pure_zset_semantics");
     let cfg = DbConfig {
-        cdc: CdcConfig {
-            enabled: true,
-            ..Default::default()
-        },
         page_size: 8192,
         sync_on_commit: false,
         ..Default::default()
     };
     let db = Database::open(&dir, cfg.clone()).unwrap();
+    db.update_cdc_config(|c| c.capture = CdcCaptureMode::AllTables)
+        .unwrap();
 
     let t1 = db
         .create_table(
@@ -438,21 +438,21 @@ fn chunked_large_transaction_coalesces_and_survives_crash_recovery() {
     let cfg = DbConfig {
         page_size: 16_384,
         sync_on_commit: true,
-        cdc: CdcConfig {
-            enabled: true,
-            wal_chunk_rows: CHUNK_ROWS,
-            // Pinned high on purpose: `wal_chunk_bytes` is enforced alongside `wal_chunk_rows`
-            // and would halve chunks further if it bound first, making the exact chunk count
-            // below hostage to an unrelated default. These rows are tiny, so the row bound is
-            // the binding one and the chunk count is a direct assertion about `wal_chunk_rows`.
-            wal_chunk_bytes: fdb::MAX_FRAME_PAYLOAD_LEN,
-            ..Default::default()
-        },
         ..Default::default()
     };
 
     let tid = {
         let db = Database::open(&dir, cfg.clone()).unwrap();
+        db.update_cdc_config(|cdc| {
+            cdc.capture = CdcCaptureMode::AllTables;
+            cdc.wal_chunk_rows = CHUNK_ROWS;
+            // Pinned high on purpose: `wal_chunk_bytes` is enforced alongside `wal_chunk_rows`
+            // and would halve chunks further if it bound first, making the exact chunk count
+            // below hostage to an unrelated default. These rows are tiny, so the row bound is
+            // the binding one and the chunk count is a direct assertion about `wal_chunk_rows`.
+            cdc.wal_chunk_bytes = fdb::MAX_FRAME_PAYLOAD_LEN;
+        })
+        .unwrap();
         let tid = db
             .create_table(
                 "big",
@@ -587,16 +587,14 @@ fn chunked_large_transaction_coalesces_and_survives_crash_recovery() {
 fn ddl_events_schema_evolution_normalization_and_post_drop_history() {
     let dir = test_dir("ddl_and_drop_history");
     let cfg = DbConfig {
-        cdc: CdcConfig {
-            enabled: true,
-            ..Default::default()
-        },
         sync_on_commit: true,
         ..Default::default()
     };
 
     let (tid, v2_schema) = {
         let db = Database::open(&dir, cfg.clone()).unwrap();
+        db.update_cdc_config(|c| c.capture = CdcCaptureMode::AllTables)
+            .unwrap();
         let tid = db
             .create_table(
                 "evolving",
@@ -734,10 +732,6 @@ fn ddl_events_schema_evolution_normalization_and_post_drop_history() {
 fn concurrent_group_commit_writers_blocking_tailers_and_drop_wakeup() {
     let dir = test_dir("blocking_tailers");
     let cfg = DbConfig {
-        cdc: CdcConfig {
-            enabled: true,
-            ..Default::default()
-        },
         page_size: 16_384,
         sync_on_commit: true,
         group_commit: GroupCommitConfig {
@@ -749,6 +743,8 @@ fn concurrent_group_commit_writers_blocking_tailers_and_drop_wakeup() {
         ..Default::default()
     };
     let db = Arc::new(Database::open(&dir, cfg).unwrap());
+    db.update_cdc_config(|c| c.capture = CdcCaptureMode::AllTables)
+        .unwrap();
     let tid = db
         .create_table(
             "stream",
@@ -848,10 +844,6 @@ fn concurrent_group_commit_writers_blocking_tailers_and_drop_wakeup() {
 fn gap_free_snapshot_plus_cdc_slot_tail_under_live_writes() {
     let dir = test_dir("snapshot_plus_tail");
     let cfg = DbConfig {
-        cdc: CdcConfig {
-            enabled: true,
-            ..Default::default()
-        },
         page_size: 16_384,
         sync_on_commit: true,
         group_commit: GroupCommitConfig {
@@ -863,6 +855,8 @@ fn gap_free_snapshot_plus_cdc_slot_tail_under_live_writes() {
         ..Default::default()
     };
     let db = Arc::new(Database::open(&dir, cfg).unwrap());
+    db.update_cdc_config(|c| c.capture = CdcCaptureMode::AllTables)
+        .unwrap();
     let tid = db
         .create_table(
             "ledger",
@@ -1015,21 +1009,22 @@ fn segment_rotation_sparse_seek_vacuum_decoupling_gc_and_slot_expiration() {
     let cfg = DbConfig {
         page_size: 8192,
         sync_on_commit: false,
-        cdc: CdcConfig {
-            view_max_retention_bytes: CdcConfig::default().view_max_retention_bytes,
-            enabled: true,
-            segment_size_bytes: 2048,
-            max_retention_bytes: 40_960,
-            wal_chunk_rows: 4096,
-            wal_chunk_bytes: fdb::DEFAULT_CDC_WAL_CHUNK_BYTES,
-            max_txn_frame_bytes: fdb::MAX_FRAME_PAYLOAD_LEN,
-            max_txn_delta_rows: fdb::DEFAULT_CDC_MAX_TXN_DELTA_ROWS,
-            max_txn_delta_bytes: fdb::DEFAULT_CDC_MAX_TXN_DELTA_BYTES,
-            sync_on_append: false,
-        },
         ..Default::default()
     };
     let db = Database::open(&dir, cfg.clone()).unwrap();
+    db.set_cdc_config(CdcConfig {
+        capture: CdcCaptureMode::AllTables,
+        segment_size_bytes: 2048,
+        max_retention_bytes: 40_960,
+        wal_chunk_rows: 4096,
+        wal_chunk_bytes: fdb::DEFAULT_CDC_WAL_CHUNK_BYTES,
+        max_txn_frame_bytes: fdb::MAX_FRAME_PAYLOAD_LEN,
+        max_txn_delta_rows: fdb::DEFAULT_CDC_MAX_TXN_DELTA_ROWS,
+        max_txn_delta_bytes: fdb::DEFAULT_CDC_MAX_TXN_DELTA_BYTES,
+        sync_on_append: false,
+        ..Default::default()
+    })
+    .unwrap();
     let tid = db
         .create_table(
             "logs",
@@ -1243,16 +1238,16 @@ fn oversized_transaction_fails_cleanly_pre_commit_and_the_database_reopens() {
     let cfg = DbConfig {
         page_size: 8192,
         sync_on_commit: true,
-        cdc: CdcConfig {
-            enabled: true,
-            wal_chunk_bytes: fdb::MIN_CDC_WAL_CHUNK_BYTES,
-            max_txn_frame_bytes: FRAME_LIMIT,
-            ..Default::default()
-        },
         ..Default::default()
     };
 
     let db = Database::open(&dir, cfg.clone()).unwrap();
+    db.update_cdc_config(|cdc| {
+        cdc.capture = CdcCaptureMode::AllTables;
+        cdc.wal_chunk_bytes = fdb::MIN_CDC_WAL_CHUNK_BYTES;
+        cdc.max_txn_frame_bytes = FRAME_LIMIT;
+    })
+    .unwrap();
     let tid = wide_table(&db, "wide");
 
     let mut seed = db.begin_txn();
@@ -1308,26 +1303,30 @@ fn oversized_transaction_fails_cleanly_pre_commit_and_the_database_reopens() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// Regression for the Critical finding: a durably-committed transaction whose CDC frame cannot
-/// be projected must no longer wedge `Database::open`. The frame is skipped, the CDC log is
-/// marked permanently degraded, later frames still project, and the base table stays readable.
+/// Regression for the Critical finding + Phase 6D projection guarantee:
+/// 1. Lowering the soft `max_txn_frame_bytes` cap after committing a large WAL frame never breaks
+///    crash projection (projection is bounded only by hard `MAX_FRAME_PAYLOAD_LEN`).
+/// 2. A durably-committed transaction whose WAL logical payload is genuinely unprojectable
+///    (non-retryable defect) must never wedge `Database::open`: the frame is skipped, the CDC log
+///    is marked permanently degraded, later frames still project, and the base table stays readable.
 #[test]
 fn durably_committed_oversized_frame_no_longer_wedges_open() {
+    use fdb::wal::record::encode_wal_frame;
+
     let dir = test_dir("oversized_frame_reopen");
-    let generous = DbConfig {
-        cdc: CdcConfig {
-            enabled: true,
-            ..Default::default()
-        },
+    let cfg = DbConfig {
         page_size: 8192,
         sync_on_commit: true,
         ..Default::default()
     };
 
-    let (tid, big_rows) = {
-        let db = Database::open(&dir, generous).unwrap();
+    let (tid, big_rows, big_txn_id) = {
+        let db = Database::open(&dir, cfg.clone()).unwrap();
+        db.update_cdc_config(|c| c.capture = CdcCaptureMode::AllTables)
+            .unwrap();
         let tid = wide_table(&db, "wide");
         let mut tx = db.begin_txn();
+        let big_txn_id = tx.txn_id();
         let mut big_rows = Vec::new();
         for i in 0..64i64 {
             big_rows.push(
@@ -1340,50 +1339,73 @@ fn durably_committed_oversized_frame_no_longer_wedges_open() {
         }
         tx.commit().unwrap();
 
+        // Lowering the soft `max_txn_frame_bytes` after committing the large frame must not break
+        // crash projection on reopen.
+        db.update_cdc_config(|c| c.max_txn_frame_bytes = 64 * 1024)
+            .unwrap();
+
         // A later, small transaction: its frame must still be projected after the big one fails.
         let mut tail = db.begin_txn();
         tail.insert(tid, vec![Value::Int64(777), Value::VarBytes(vec![9, 9])])
             .unwrap();
         tail.commit().unwrap();
-        (tid, big_rows)
+        (tid, big_rows, big_txn_id)
     };
 
-    // Simulate the pre-fix state: the transaction is durably committed in `wal.log` (no
-    // checkpoint ran) but its frame never reached `cdc/`, exactly as when Stage 3 failed.
+    // Part 1: Drop `cdc/` so the WAL tail must be re-projected with the lowered soft limit.
+    // Phase 6D bounds crash projection by hard `MAX_FRAME_PAYLOAD_LEN`, so projection succeeds.
     std::fs::remove_dir_all(dir.join("cdc")).unwrap();
+    {
+        let db = Database::open(&dir, cfg.clone()).unwrap();
+        assert!(
+            !db.cdc_stats().degraded,
+            "lowering soft max_txn_frame_bytes must not break WAL crash projection"
+        );
+        let mut reader = db.open_cdc_reader(1, None).unwrap();
+        let ddl = reader.next_batch().unwrap().unwrap();
+        assert!(matches!(ddl.entries[0], CdcEntry::Ddl(_)));
+        let big = reader.next_batch().unwrap().unwrap();
+        assert_eq!(big.txn_id, big_txn_id);
+        let tail = reader.next_batch().unwrap().unwrap();
+        assert_eq!(tail.commit_ts, big.commit_ts + 1);
+    }
 
-    const FRAME_LIMIT: usize = 64 * 1024;
-    let strict = DbConfig {
-        page_size: 8192,
-        sync_on_commit: true,
-        cdc: CdcConfig {
-            enabled: true,
-            max_txn_frame_bytes: FRAME_LIMIT,
-            ..Default::default()
-        },
-        ..Default::default()
-    };
-    // Pre-fix this propagated out of `open()` and the database could never be opened again.
-    let db = Database::open(&dir, strict).unwrap();
+    // Part 2: Inject a permanent non-IO payload defect into the big transaction's WAL
+    // `LogicalDeltaChunk` (re-framed with a valid WAL CRC so physical WAL redo still succeeds)
+    // and remove `cdc/` to force re-projection.
+    std::fs::remove_dir_all(dir.join("cdc")).unwrap();
+    let wal_path = dir.join("wal.log");
+    let (frames, tail) = WalManager::inspect_file(&wal_path).unwrap();
+    assert!(tail.is_none());
+    let mut rewritten = Vec::new();
+    let mut mutated_chunk = false;
+    for mut frame in frames {
+        if frame.txn_id == big_txn_id
+            && let WalRecord::LogicalDeltaChunk { payload, .. } = &mut frame.record
+        {
+            *payload = vec![0xFF]; // invalid CDC entry tag -> non-retryable CdcCorrupt on projection
+            mutated_chunk = true;
+        }
+        encode_wal_frame(frame.lsn, frame.txn_id, &frame.record, &mut rewritten).unwrap();
+    }
+    assert!(
+        mutated_chunk,
+        "must locate big txn LogicalDeltaChunk in WAL"
+    );
+    std::fs::write(&wal_path, &rewritten).unwrap();
+
+    // Must not wedge `Database::open`: skips the defective frame, marks CDC permanently degraded,
+    // preserves the base table, and projects the later small transaction.
+    let db = Database::open(&dir, cfg).unwrap();
 
     let stats = db.cdc_stats();
     assert!(stats.degraded, "projection failure must mark CDC degraded");
     assert!(
         !stats.degraded_retryable,
-        "an oversized frame is a permanent per-frame defect"
+        "a corrupt logical payload is a permanent per-frame defect"
     );
     let degradation = db.cdc_degradation().unwrap();
     assert!(!degradation.retryable);
-    assert!(
-        degradation.reason.contains(&FRAME_LIMIT.to_string()),
-        "{}",
-        degradation.reason
-    );
-    assert!(
-        degradation.reason.contains("max_txn_frame_bytes"),
-        "{}",
-        degradation.reason
-    );
 
     // The base table is intact: the rows were durably committed and WAL redo replayed them.
     {
@@ -1421,16 +1443,16 @@ fn wal_chunk_byte_budget_bounds_every_logical_delta_chunk() {
     let cfg = DbConfig {
         page_size: 8192,
         sync_on_commit: true,
-        cdc: CdcConfig {
-            enabled: true,
-            wal_chunk_rows: 4096, // never binds: the byte budget must
-            wal_chunk_bytes: CHUNK_BYTES,
-            ..Default::default()
-        },
         ..Default::default()
     };
 
     let db = Database::open(&dir, cfg.clone()).unwrap();
+    db.update_cdc_config(|cdc| {
+        cdc.capture = CdcCaptureMode::AllTables;
+        cdc.wal_chunk_rows = 4096; // never binds: the byte budget must
+        cdc.wal_chunk_bytes = CHUNK_BYTES;
+    })
+    .unwrap();
     let tid = db
         .create_table(
             "wide",
@@ -1517,10 +1539,6 @@ fn wal_chunk_byte_budget_bounds_every_logical_delta_chunk() {
 fn checkpoint_does_not_truncate_the_wal_while_retryably_degraded() {
     let dir = test_dir("retryable_degradation_checkpoint");
     let cfg = DbConfig {
-        cdc: CdcConfig {
-            enabled: true,
-            ..Default::default()
-        },
         page_size: 8192,
         sync_on_commit: true,
         ..Default::default()
@@ -1528,6 +1546,8 @@ fn checkpoint_does_not_truncate_the_wal_while_retryably_degraded() {
 
     let tid = {
         let db = Database::open(&dir, cfg.clone()).unwrap();
+        db.update_cdc_config(|c| c.capture = CdcCaptureMode::AllTables)
+            .unwrap();
         let tid = wide_table(&db, "wide");
         let mut tx = db.begin_txn();
         tx.insert(tid, vec![Value::Int64(1), Value::VarBytes(vec![7; 64])])
@@ -1646,14 +1666,14 @@ fn cdc_history_fixture(dir: &Path, rows: i64) -> (DbConfig, TableId, CdcHistory)
     let cfg = DbConfig {
         page_size: 8192,
         sync_on_commit: true,
-        cdc: CdcConfig {
-            enabled: true,
-            segment_size_bytes: 512,
-            ..Default::default()
-        },
         ..Default::default()
     };
     let db = Database::open(dir, cfg.clone()).unwrap();
+    db.update_cdc_config(|cdc| {
+        cdc.capture = CdcCaptureMode::AllTables;
+        cdc.segment_size_bytes = 512;
+    })
+    .unwrap();
     let tid = db
         .create_table(
             "hist",
@@ -1735,11 +1755,6 @@ fn missing_manifest_current_rebuilds_from_the_segments_instead_of_deleting_the_h
         DbConfig {
             page_size: 8192,
             sync_on_commit: true,
-            cdc: CdcConfig {
-                enabled: true,
-                segment_size_bytes: 512,
-                ..Default::default()
-            },
             ..Default::default()
         },
     )
@@ -1849,10 +1864,6 @@ fn corrupt_manifest_current_without_a_tmp_opens_via_the_segment_rebuild() {
 fn active_segment_loss_is_a_truncated_tail(name: &str, wipe: impl Fn(&Path)) {
     let dir = test_dir(name);
     let cfg = DbConfig {
-        cdc: CdcConfig {
-            enabled: true,
-            ..Default::default()
-        },
         page_size: 8192,
         sync_on_commit: true,
         ..Default::default()
@@ -1860,6 +1871,8 @@ fn active_segment_loss_is_a_truncated_tail(name: &str, wipe: impl Fn(&Path)) {
 
     let (tid, rows, before) = {
         let db = Database::open(&dir, cfg.clone()).unwrap();
+        db.update_cdc_config(|c| c.capture = CdcCaptureMode::AllTables)
+            .unwrap();
         let tid = db
             .create_table("events", vec![ColumnDef::new("v", DataType::Int64, false)])
             .unwrap();
@@ -1964,17 +1977,13 @@ fn missing_active_segment_opens_as_a_truncated_tail() {
 fn a_slot_below_the_first_recorded_commit_is_refused_not_silently_started_late() {
     let dir = test_dir("slot_below_history");
 
-    // Phase 1: commits with CDC switched off -- nothing is recorded anywhere.
-    let disabled = DbConfig {
+    // Phase 1: commits with CDC in default Auto mode -- nothing is recorded anywhere.
+    let cfg = DbConfig {
         sync_on_commit: true,
-        cdc: CdcConfig {
-            enabled: false,
-            ..Default::default()
-        },
         ..Default::default()
     };
     let tid = {
-        let db = Database::open(&dir, disabled).unwrap();
+        let db = Database::open(&dir, cfg.clone()).unwrap();
         let tid = db
             .create_table("t", vec![ColumnDef::new("v", DataType::Int64, false)])
             .unwrap();
@@ -1991,16 +2000,11 @@ fn a_slot_below_the_first_recorded_commit_is_refused_not_silently_started_late()
         tid
     };
 
-    // Phase 2: reopen with CDC on and keep committing. The stream starts here, not at commit 1.
-    let enabled = DbConfig {
-        cdc: CdcConfig {
-            enabled: true,
-            ..Default::default()
-        },
-        sync_on_commit: true,
-        ..Default::default()
-    };
-    let db = Database::open(&dir, enabled).unwrap();
+    // Phase 2: reopen, switch capture to AllTables, and keep committing. The stream starts here,
+    // not at commit 1.
+    let db = Database::open(&dir, cfg).unwrap();
+    db.update_cdc_config(|c| c.capture = CdcCaptureMode::AllTables)
+        .unwrap();
     let mut recorded_ts = Vec::new();
     for i in 100..105i64 {
         let mut tx = db.begin_txn();
@@ -2065,10 +2069,6 @@ fn a_durable_slot_arms_delta_recording_for_later_transactions() {
     let cfg = DbConfig {
         page_size: 8192,
         sync_on_commit: false,
-        cdc: CdcConfig {
-            enabled: false,
-            ..Default::default()
-        },
         ..Default::default()
     };
     let db = Database::open(&dir, cfg).unwrap();
@@ -2145,10 +2145,6 @@ fn registering_a_view_arms_delta_recording_for_later_transactions() {
     let cfg = DbConfig {
         page_size: 8192,
         sync_on_commit: false,
-        cdc: CdcConfig {
-            enabled: false,
-            ..Default::default()
-        },
         ..Default::default()
     };
     let db = Database::open(&dir, cfg).unwrap();
@@ -2200,10 +2196,6 @@ fn a_consumer_registered_mid_transaction_fails_the_commit_closed() {
     let cfg = DbConfig {
         page_size: 8192,
         sync_on_commit: true,
-        cdc: CdcConfig {
-            enabled: false,
-            ..Default::default()
-        },
         ..Default::default()
     };
     let db = Database::open(&dir, cfg.clone()).unwrap();
@@ -2302,14 +2294,14 @@ fn per_transaction_delta_caps_fail_cleanly_pre_commit() {
     let row_capped = DbConfig {
         page_size: 8192,
         sync_on_commit: false,
-        cdc: CdcConfig {
-            enabled: true,
-            max_txn_delta_rows: ROW_CAP,
-            ..Default::default()
-        },
         ..Default::default()
     };
     let db = Database::open(&dir, row_capped).unwrap();
+    db.update_cdc_config(|cdc| {
+        cdc.capture = CdcCaptureMode::AllTables;
+        cdc.max_txn_delta_rows = ROW_CAP;
+    })
+    .unwrap();
     let tid = db
         .create_table("t", vec![ColumnDef::new("n", DataType::Int64, false)])
         .unwrap();
@@ -2364,14 +2356,14 @@ fn per_transaction_delta_caps_fail_cleanly_pre_commit() {
     let byte_capped = DbConfig {
         page_size: 8192,
         sync_on_commit: false,
-        cdc: CdcConfig {
-            enabled: true,
-            max_txn_delta_bytes: BYTE_CAP,
-            ..Default::default()
-        },
         ..Default::default()
     };
     let db = Database::open(&dir, byte_capped.clone()).unwrap();
+    db.update_cdc_config(|cdc| {
+        cdc.capture = CdcCaptureMode::AllTables;
+        cdc.max_txn_delta_bytes = BYTE_CAP;
+    })
+    .unwrap();
     let tid = wide_table(&db, "wide");
 
     let mut under = db.begin_txn();
@@ -2441,18 +2433,18 @@ fn multi_chunk_commit_buffers_by_reference_and_replays_identically() {
     let cfg = DbConfig {
         page_size: 16_384,
         sync_on_commit: true,
-        cdc: CdcConfig {
-            enabled: true,
-            wal_chunk_rows: CHUNK_ROWS,
-            // Pin the byte bound out of the way so the row bound is the binding one and the
-            // chunk count below is a direct assertion about `wal_chunk_rows`.
-            wal_chunk_bytes: fdb::MAX_FRAME_PAYLOAD_LEN,
-            ..Default::default()
-        },
         ..Default::default()
     };
 
     let db = Database::open(&dir, cfg.clone()).unwrap();
+    db.update_cdc_config(|cdc| {
+        cdc.capture = CdcCaptureMode::AllTables;
+        cdc.wal_chunk_rows = CHUNK_ROWS;
+        // Pin the byte bound out of the way so the row bound is the binding one and the
+        // chunk count below is a direct assertion about `wal_chunk_rows`.
+        cdc.wal_chunk_bytes = fdb::MAX_FRAME_PAYLOAD_LEN;
+    })
+    .unwrap();
     let ta = db
         .create_table(
             "chunk_a",
@@ -2612,10 +2604,6 @@ fn drain_frames(db: &Database, from_ts: u64) -> Vec<FrameSummary> {
 fn slot_creation_under_live_commits_stays_gap_free_without_the_sequencer_held() {
     let dir = test_dir("slot_creation_no_sequencer");
     let cfg = DbConfig {
-        cdc: CdcConfig {
-            enabled: true,
-            ..Default::default()
-        },
         page_size: 16_384,
         sync_on_commit: true,
         group_commit: GroupCommitConfig {
@@ -2627,6 +2615,8 @@ fn slot_creation_under_live_commits_stays_gap_free_without_the_sequencer_held() 
         ..Default::default()
     };
     let db = Arc::new(Database::open(&dir, cfg).unwrap());
+    db.update_cdc_config(|c| c.capture = CdcCaptureMode::AllTables)
+        .unwrap();
     let tid = db
         .create_table(
             "accts",
@@ -2748,15 +2738,15 @@ fn concurrent_commits_across_many_rotations_stay_ordered_and_gap_free() {
             max_batch_size: 8,
             ..Default::default()
         },
-        cdc: CdcConfig {
-            enabled: true,
-            // Tiny segments: every few commits forces a rotation.
-            segment_size_bytes: 4096,
-            ..Default::default()
-        },
         ..Default::default()
     };
     let db = Arc::new(Database::open(&dir, cfg.clone()).unwrap());
+    db.update_cdc_config(|cdc| {
+        cdc.capture = CdcCaptureMode::AllTables;
+        // Tiny segments: every few commits forces a rotation.
+        cdc.segment_size_bytes = 4096;
+    })
+    .unwrap();
     let tid = db
         .create_table(
             "rot",
@@ -2890,14 +2880,12 @@ fn concurrent_commits_across_many_rotations_stay_ordered_and_gap_free() {
 fn same_transaction_nan_rows_fold_to_one_key_at_weight_two() {
     let dir = test_dir("nan_identity_folding");
     let cfg = DbConfig {
-        cdc: CdcConfig {
-            enabled: true,
-            ..Default::default()
-        },
         sync_on_commit: false,
         ..Default::default()
     };
     let db = Database::open(&dir, cfg).unwrap();
+    db.update_cdc_config(|c| c.capture = CdcCaptureMode::AllTables)
+        .unwrap();
     let tid = db
         .create_table(
             "nans",
@@ -2974,16 +2962,14 @@ fn same_transaction_nan_rows_fold_to_one_key_at_weight_two() {
 fn a_durable_slot_and_its_ack_survive_a_reopen() {
     let dir = test_dir("slot_durability_reopen");
     let cfg = DbConfig {
-        cdc: CdcConfig {
-            enabled: true,
-            ..Default::default()
-        },
         sync_on_commit: true,
         ..Default::default()
     };
 
     let (tid, acked_ts, unacked_tss) = {
         let db = Database::open(&dir, cfg.clone()).unwrap();
+        db.update_cdc_config(|c| c.capture = CdcCaptureMode::AllTables)
+            .unwrap();
         let tid = db
             .create_table("t", vec![ColumnDef::new("k", DataType::Int64, false)])
             .unwrap();
@@ -3072,16 +3058,14 @@ fn missing_and_duplicate_cdc_slot_names_report_their_own_errors() {
         Database::open(
             &dir,
             DbConfig {
-                cdc: CdcConfig {
-                    enabled: true,
-                    ..Default::default()
-                },
                 sync_on_commit: false,
                 ..Default::default()
             },
         )
         .unwrap(),
     );
+    db.update_cdc_config(|c| c.capture = CdcCaptureMode::AllTables)
+        .unwrap();
     let tid = db
         .create_table("t", vec![ColumnDef::new("k", DataType::Int64, false)])
         .unwrap();
@@ -3207,6 +3191,93 @@ fn cdc_config_validate_rejects_every_out_of_range_field() {
         "cdc.max_txn_frame_bytes must be <=",
     );
 
+    // New Phase 6D retention & capture validation rules.
+    check(
+        CdcConfig {
+            capture: CdcCaptureMode::Tables(vec![]),
+            ..Default::default()
+        },
+        "Tables list must be nonempty",
+    );
+    check(
+        CdcConfig {
+            capture: CdcCaptureMode::Tables(vec![TableId(1), TableId(1)]),
+            ..Default::default()
+        },
+        "contains duplicate table ID",
+    );
+    check(
+        CdcConfig {
+            min_retention_secs: 600,
+            max_retention_secs: 300,
+            ..Default::default()
+        },
+        "min_retention_secs",
+    );
+    check(
+        CdcConfig {
+            view_min_retention_secs: 600,
+            view_max_retention_secs: 300,
+            ..Default::default()
+        },
+        "view_min_retention_secs",
+    );
+    check(
+        CdcConfig {
+            table_retention: [(TableId(1), CdcRetentionOverride::default())]
+                .into_iter()
+                .collect(),
+            ..Default::default()
+        },
+        "has no fields set",
+    );
+    check(
+        CdcConfig {
+            max_retention_secs: 100,
+            table_retention: [(
+                TableId(1),
+                CdcRetentionOverride {
+                    min_retention_secs: Some(200),
+                    ..Default::default()
+                },
+            )]
+            .into_iter()
+            .collect(),
+            ..Default::default()
+        },
+        "min_retention_secs",
+    );
+    check(
+        CdcConfig {
+            table_retention: [(
+                TableId(1),
+                CdcRetentionOverride {
+                    max_retention_bytes: Some(0),
+                    ..Default::default()
+                },
+            )]
+            .into_iter()
+            .collect(),
+            ..Default::default()
+        },
+        "max_retention_bytes",
+    );
+    check(
+        CdcConfig {
+            view_retention: [(
+                fdb::ViewId(1),
+                CdcRetentionOverride {
+                    max_retention_bytes: Some(0),
+                    ..Default::default()
+                },
+            )]
+            .into_iter()
+            .collect(),
+            ..Default::default()
+        },
+        "max_retention_bytes",
+    );
+
     // The exact boundaries are accepted, so the comparisons are not off by one.
     assert!(
         CdcConfig {
@@ -3220,24 +3291,22 @@ fn cdc_config_validate_rejects_every_out_of_range_field() {
         .validate()
         .is_ok()
     );
-    // `Database::open` enforces it.
+    // `Database::set_cdc_config` enforces validation and preserves the previous valid config.
     let dir = test_dir("cdc_config_rejected");
-    let err = Database::open(
-        &dir,
-        DbConfig {
-            cdc: CdcConfig {
-                enabled: true,
-                wal_chunk_rows: 0,
-                ..Default::default()
-            },
+    let db = Database::open(&dir, DbConfig::default()).unwrap();
+    let err = db
+        .set_cdc_config(CdcConfig {
+            capture: CdcCaptureMode::AllTables,
+            wal_chunk_rows: 0,
             ..Default::default()
-        },
-    )
-    .err();
+        })
+        .err();
     assert!(
         matches!(&err, Some(Error::InvalidConfig(msg)) if msg.contains("cdc.wal_chunk_rows")),
-        "Database::open must refuse an invalid cdc config, got {err:?}"
+        "Database::set_cdc_config must refuse an invalid cdc config, got {err:?}"
     );
+    assert_eq!(db.cdc_config(), CdcConfig::default());
+    drop(db);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -3250,15 +3319,13 @@ fn mapped_dml_scans_keep_complete_row_images() {
 
     let dir = test_dir("mapped_dml");
     let cfg = DbConfig {
-        cdc: CdcConfig {
-            enabled: true,
-            ..Default::default()
-        },
         page_size: 8192,
         sync_on_commit: false,
         ..Default::default()
     };
     let db = Arc::new(Database::open(&dir, cfg.clone()).unwrap());
+    db.update_cdc_config(|c| c.capture = CdcCaptureMode::AllTables)
+        .unwrap();
     let mut s = SqlSession::new(Arc::clone(&db));
     for sql in [
         "CREATE TABLE m (id BIGINT NOT NULL UNIQUE, g INT, v BIGINT, doc VARCHAR NOT NULL, tag VARCHAR)",
@@ -3433,14 +3500,13 @@ fn assert_no_sentinel(delta: &fdb::ExecBatch) {
 fn scoped_snapshot_and_signed_crossings_survive_restart_and_keep_dbsp_unfiltered() {
     use fdb::{CdcReadEvent, CdcSubscription, CdcTableSubscription};
     let dir = test_dir("scoped_replicas");
-    let cfg = DbConfig {
-        cdc: CdcConfig {
-            wal_chunk_rows: 1,
-            ..Default::default()
-        },
-        ..Default::default()
-    };
+    let cfg = DbConfig::default();
     let db = Arc::new(Database::open(&dir, cfg.clone()).unwrap());
+    db.update_cdc_config(|cdc| {
+        cdc.capture = CdcCaptureMode::AllTables;
+        cdc.wal_chunk_rows = 1;
+    })
+    .unwrap();
     let tenant = || ColumnDef::new("tenant_id", DataType::Int64, false);
     let orders = db
         .create_table(
@@ -3708,14 +3774,10 @@ fn scoped_slots_reject_invalid_bindings_and_stale_generations() {
 #[test]
 fn scoped_historical_defaults_ddl_and_reused_table_identity() {
     let dir = test_dir("history_scope");
-    let cfg = DbConfig {
-        cdc: CdcConfig {
-            enabled: true,
-            ..Default::default()
-        },
-        ..Default::default()
-    };
+    let cfg = DbConfig::default();
     let db = Database::open(&dir, cfg.clone()).unwrap();
+    db.update_cdc_config(|c| c.capture = CdcCaptureMode::AllTables)
+        .unwrap();
     let col = ColumnDef::new("id", DataType::Int64, false);
     let t = db.create_table("t", vec![col.clone()]).unwrap();
     let mut tx = db.begin_txn();
@@ -3839,19 +3901,15 @@ fn thread_cpu_ns() -> u64 {
 #[ignore = "local timing comparison for Phase 6A"]
 fn scoped_reader_costs() {
     const PREDICATES: [&str; 3] = ["k = 0", "false", "k BETWEEN 0 AND 15"];
-    let cfg = DbConfig {
-        cdc: CdcConfig {
-            enabled: true,
-            ..Default::default()
-        },
-        ..Default::default()
-    };
+    let cfg = DbConfig::default();
     // Interleave the configurations, so drift in the machine's load affects all of them.
     let mut latencies: [Vec<Duration>; 3] = Default::default();
     for round in 0..5 {
         for (config, slots) in [0, 1, 3].into_iter().enumerate() {
             let dir = test_dir("slot_costs");
             let db = Database::open(&dir, cfg.clone()).unwrap();
+            db.update_cdc_config(|c| c.capture = CdcCaptureMode::AllTables)
+                .unwrap();
             let t = db
                 .create_table("t", vec![ColumnDef::new("k", DataType::Int64, false)])
                 .unwrap();
@@ -3919,15 +3977,13 @@ fn scoped_reader_costs() {
 #[test]
 fn scoped_snapshot_scan_stops_when_its_slot_expires_is_dropped_or_is_cancelled() {
     let dir = test_dir("snapshot_lost");
-    let cfg = DbConfig {
-        cdc: CdcConfig {
-            segment_size_bytes: 1024,
-            max_retention_bytes: 4096,
-            ..Default::default()
-        },
-        ..Default::default()
-    };
+    let cfg = DbConfig::default();
     let db = Arc::new(Database::open(&dir, cfg).unwrap());
+    db.update_cdc_config(|cdc| {
+        cdc.segment_size_bytes = 1024;
+        cdc.max_retention_bytes = 4096;
+    })
+    .unwrap();
     let t = db
         .create_table("t", vec![ColumnDef::new("x", DataType::Int64, false)])
         .unwrap();
@@ -3995,9 +4051,10 @@ fn scoped_snapshot_scan_stops_when_its_slot_expires_is_dropped_or_is_cancelled()
 fn scoped_historical_frames_skip_defaults_the_predicate_does_not_read() {
     let dir = test_dir("history_operands");
     let mut cfg = DbConfig::default();
-    cfg.cdc.enabled = true;
     cfg.exec.memory_limit_bytes = 8 * 1024 * 1024;
     let db = Database::open(&dir, cfg).unwrap();
+    db.update_cdc_config(|c| c.capture = CdcCaptureMode::AllTables)
+        .unwrap();
     let t = db
         .create_table("t", vec![ColumnDef::new("id", DataType::Int64, false)])
         .unwrap();
@@ -4033,14 +4090,10 @@ fn scoped_historical_frames_skip_defaults_the_predicate_does_not_read() {
 #[test]
 fn a_slot_that_never_matches_releases_segments_by_acknowledging_progress() {
     let dir = test_dir("no_match_gc");
-    let cfg = DbConfig {
-        cdc: CdcConfig {
-            segment_size_bytes: 1024,
-            ..Default::default()
-        },
-        ..Default::default()
-    };
+    let cfg = DbConfig::default();
     let db = Database::open(&dir, cfg.clone()).unwrap();
+    db.update_cdc_config(|cdc| cdc.segment_size_bytes = 1024)
+        .unwrap();
     let t = db
         .create_table("t", vec![ColumnDef::new("x", DataType::Int64, false)])
         .unwrap();
@@ -4218,11 +4271,17 @@ fn durable_view_disconnected_replacements_survive_replay() {
         assert_eq!(view_event(&mut hist, "tenant_sales").0, second);
         hist.ack(second).unwrap();
         assert_eq!(history.view_epoch, b.view_epoch);
-        db.create_table(
-            "ddl_only",
-            vec![ColumnDef::new("x", DataType::Int64, false)],
-        )
-        .unwrap();
+        let ddl_only = db
+            .create_table(
+                "ddl_only",
+                vec![ColumnDef::new("x", DataType::Int64, false)],
+            )
+            .unwrap();
+        // Commit on an unrelated (unwatched) table advances the database commit frontier
+        // without changing `tenant_sales`, exercising `Progress` delivery.
+        let mut tx = db.begin_txn();
+        tx.insert(ddl_only, vec![Value::Int64(1)]).unwrap();
+        tx.commit().unwrap();
         let mut r = db.open_cdc_slot("filtered").unwrap();
         let head = db.latest_commit_ts();
         assert!(
@@ -4238,9 +4297,10 @@ fn durable_view_disconnected_replacements_survive_replay() {
 #[test]
 fn durable_view_retention_expires_only_overtaken_generations() {
     let dir = test_dir("view_retention");
-    let mut cfg = DbConfig::default();
-    cfg.cdc.view_max_retention_bytes = 150;
+    let cfg = DbConfig::default();
     let db = Database::open(&dir, cfg.clone()).unwrap();
+    db.update_cdc_config(|cdc| cdc.view_max_retention_bytes = 150)
+        .unwrap();
     let t = db
         .create_table("t", vec![ColumnDef::new("x", DataType::Int64, true)])
         .unwrap();
@@ -4667,5 +4727,232 @@ fn durable_view_output_is_checked_by_pax_inspect() {
     std::fs::write(&segment, bytes).unwrap();
     let (ok, text) = verify();
     assert!(!ok && text.contains(".vclog"), "{text}");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// Phase 6D end-to-end Acceptance Scenario:
+/// - Default `CdcCaptureMode::Auto` with `orders`, `customers`, `audit_events` -> scope `None`.
+/// - `CREATE MATERIALIZED VIEW order_totals` on `orders` + durable base slot `cust_slot` on
+///   `customers` -> scope `{orders, customers}`, `audit_events` stays unwatched (zero CDC/WAL
+///   logical delta records, single-step `Progress` on `cust_slot`).
+/// - Per-object retention overrides via SQL (`orders`, `customers`, `order_totals`) persist across
+///   reopen and are visible in `SHOW CDC CONFIG` / `SHOW CDC OBJECTS`.
+/// - Dropping `order_totals` (after dropping its 6C slot) automatically disables CDC for `orders`,
+///   strips `order_totals`'s retention override, leaves `customers` enabled, and passes
+///   `pax-inspect verify`.
+#[test]
+fn phase6d_acceptance_scenario_end_to_end() {
+    use fdb::{CdcReadEvent, CdcSubscription, SqlResult, SqlSession};
+
+    let dir = test_dir("phase6d_acceptance");
+    let cfg = DbConfig {
+        page_size: 16_384,
+        sync_on_commit: true,
+        ..Default::default()
+    };
+
+    let (orders_id, customers_id, audit_id, cust_slot_gen) = {
+        let db = Arc::new(Database::open(&dir, cfg.clone()).unwrap());
+        let mut sql = SqlSession::new(Arc::clone(&db));
+        sql.execute_batch(
+            "CREATE TABLE orders (id BIGINT NOT NULL, cust_id BIGINT NOT NULL, amount BIGINT NOT NULL);
+             CREATE TABLE customers (id BIGINT NOT NULL, name VARCHAR NOT NULL);
+             CREATE TABLE audit_events (id BIGINT NOT NULL, body VARCHAR NOT NULL);",
+        )
+        .unwrap();
+        let orders_id = db.table_id("orders").unwrap();
+        let customers_id = db.table_id("customers").unwrap();
+        let audit_id = db.table_id("audit_events").unwrap();
+
+        assert_eq!(db.cdc_config().capture, CdcCaptureMode::Auto);
+        assert_eq!(db.cdc_recording_scope(), CdcRecordingScope::None);
+        assert_eq!(db.cdc_stats().total_batches_appended, 0);
+
+        // Configure per-table retention and database defaults via SQL.
+        sql.execute("ALTER DATABASE SET CDC (segment_size_bytes = 4096, min_retention_secs = 0)")
+            .unwrap();
+        sql.execute("ALTER TABLE orders SET CDC RETENTION (max_retention_secs = 86400)")
+            .unwrap();
+        sql.execute("ALTER TABLE customers SET CDC RETENTION (max_retention_secs = 604800)")
+            .unwrap();
+
+        // Create materialized view on `orders` and durable base slot on `customers`.
+        sql.execute(
+            "CREATE MATERIALIZED VIEW order_totals AS SELECT cust_id, SUM(amount) AS total FROM orders GROUP BY cust_id",
+        )
+        .unwrap();
+        sql.execute(
+            "ALTER MATERIALIZED VIEW order_totals SET CDC RETENTION (min_retention_secs = 60, max_retention_secs = 43200)",
+        )
+        .unwrap();
+        let (cust_slot, snap) = db
+            .create_cdc_slot_with_snapshot("cust_slot", CdcSubscription::tables([customers_id]))
+            .unwrap();
+        snap.scan(|_, _| Ok(())).unwrap().complete().unwrap();
+
+        // Attach a 6C durable view slot on `order_totals`; confirm view drop is blocked while active.
+        let (vslot, vsnap) = db
+            .create_view_cdc_slot_with_snapshot("order_totals_slot", "order_totals")
+            .unwrap();
+        vsnap.scan(|_| Ok(())).unwrap().complete().unwrap();
+        assert!(db.drop_view("order_totals").is_err());
+
+        // Effective recording scope must be exactly `{orders, customers}`, NOT `audit_events`.
+        assert_eq!(
+            db.cdc_recording_scope(),
+            CdcRecordingScope::Tables(vec![orders_id, customers_id])
+        );
+        assert!(db.cdc_recording_scope().includes(orders_id));
+        assert!(db.cdc_recording_scope().includes(customers_id));
+        assert!(!db.cdc_recording_scope().includes(audit_id));
+
+        // High-churn writes to unwatched `audit_events` produce ZERO CDC frames and advance
+        // `cust_slot` in a single `Progress` event.
+        let batches_before_audit = db.cdc_stats().total_batches_appended;
+        for i in 0..50i64 {
+            let mut tx = db.begin_txn();
+            tx.insert(
+                audit_id,
+                vec![
+                    Value::Int64(i),
+                    Value::VarChar("unwatched_audit_payload".into()),
+                ],
+            )
+            .unwrap();
+            tx.commit().unwrap();
+        }
+        assert_eq!(
+            db.cdc_stats().total_batches_appended,
+            batches_before_audit,
+            "unwatched audit_events writes must produce zero CDC frames"
+        );
+        {
+            let mut reader = db.open_cdc_slot("cust_slot").unwrap();
+            let ev = reader.next_event().unwrap().unwrap();
+            assert!(matches!(
+                ev,
+                CdcReadEvent::Progress { through_commit_ts } if through_commit_ts == db.latest_commit_ts()
+            ));
+            reader.ack(db.latest_commit_ts()).unwrap();
+            assert!(reader.next_event().unwrap().is_none());
+        }
+
+        // Writes to `orders` and `customers` ARE recorded and delivered.
+        sql.execute("INSERT INTO customers VALUES (1, 'alice')")
+            .unwrap();
+        sql.execute("INSERT INTO orders VALUES (10, 1, 250)")
+            .unwrap();
+        assert_eq!(
+            match sql
+                .execute("SELECT cust_id, total FROM order_totals")
+                .unwrap()
+            {
+                SqlResult::Query { rows, .. } => rows,
+                other => panic!("{other:?}"),
+            },
+            vec![vec![Value::Int64(1), Value::Int64(250)]]
+        );
+        assert!(view_tail(&db, "order_totals_slot", true).len() == 1);
+
+        // Selective DDL: `ALTER TABLE audit_events ADD COLUMN` emits no LogicalDdl;
+        // `ALTER TABLE customers ADD COLUMN` emits LogicalDdl.
+        let batches_before_ddl = db.cdc_stats().total_batches_appended;
+        sql.execute("ALTER TABLE audit_events ADD COLUMN extra INT")
+            .unwrap();
+        assert_eq!(db.cdc_stats().total_batches_appended, batches_before_ddl);
+        sql.execute("ALTER TABLE customers ADD COLUMN tier INT")
+            .unwrap();
+        assert_eq!(
+            db.cdc_stats().total_batches_appended,
+            batches_before_ddl + 1
+        );
+
+        // Drop 6C view slot before reopening so reopen verifies both persistence and drop.
+        db.drop_cdc_slot("order_totals_slot", vslot.generation)
+            .unwrap();
+        drop(sql);
+        drop(Arc::into_inner(db).unwrap());
+        (orders_id, customers_id, audit_id, cust_slot.generation)
+    };
+
+    // Reopen: all CatalogData CDC settings and retention overrides persist across restart!
+    let db = Arc::new(Database::open(&dir, cfg.clone()).unwrap());
+    let mut sql = SqlSession::new(Arc::clone(&db));
+    assert_eq!(db.cdc_config().segment_size_bytes, 4096);
+    assert_eq!(
+        db.cdc_config()
+            .effective_table_retention(orders_id)
+            .max_retention_secs,
+        86400
+    );
+    assert_eq!(
+        db.cdc_config()
+            .effective_table_retention(customers_id)
+            .max_retention_secs,
+        604800
+    );
+    let view_id = db.get_view("order_totals").unwrap().view_id();
+    assert_eq!(
+        db.cdc_config()
+            .effective_view_retention(view_id)
+            .max_retention_secs,
+        43200
+    );
+    assert_eq!(
+        db.cdc_recording_scope(),
+        CdcRecordingScope::Tables(vec![orders_id, customers_id])
+    );
+
+    // Drop `order_totals` -> `orders` automatically disables, its retention override stays intact
+    // (table still exists), `order_totals`'s view retention override is stripped, and `customers`
+    // stays enabled for `cust_slot`!
+    sql.execute("DROP MATERIALIZED VIEW order_totals").unwrap();
+    assert!(!db.cdc_config().view_retention.contains_key(&view_id));
+    assert_eq!(
+        db.cdc_recording_scope(),
+        CdcRecordingScope::Tables(vec![customers_id])
+    );
+    assert!(!db.cdc_recording_scope().includes(orders_id));
+    assert!(db.cdc_recording_scope().includes(customers_id));
+
+    // Post-drop writes to `orders` emit ZERO CDC frames!
+    let batches_after_drop = db.cdc_stats().total_batches_appended;
+    sql.execute("INSERT INTO orders VALUES (11, 1, 500)")
+        .unwrap();
+    assert_eq!(db.cdc_stats().total_batches_appended, batches_after_drop);
+
+    // Drain `cust_slot` and verify it sees only `customers` events (Insert + AddColumn).
+    let mut reader = db.open_cdc_slot("cust_slot").unwrap();
+    let mut seen_tables = Vec::new();
+    while let Some(b) = reader.next_matching().unwrap() {
+        for e in &b.entries {
+            match e {
+                CdcEntry::ZSetDelta { table_id, .. } => seen_tables.push(*table_id),
+                CdcEntry::Ddl(d) => seen_tables.push(d.table_id()),
+                CdcEntry::ViewZSetDelta { .. } => panic!("unexpected view delta"),
+            }
+        }
+    }
+    assert!(seen_tables.iter().all(|&t| t == customers_id));
+    assert_eq!(seen_tables.len(), 2);
+    drop(reader);
+
+    // Dropping `cust_slot` returns effective recording scope to `None`.
+    db.drop_cdc_slot("cust_slot", cust_slot_gen).unwrap();
+    assert_eq!(db.cdc_recording_scope(), CdcRecordingScope::None);
+    db.checkpoint().unwrap();
+
+    drop(sql);
+    drop(Arc::into_inner(db).unwrap());
+
+    // `pax-inspect verify` must pass cleanly on the Phase 6D Format v1 database.
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_pax-inspect"))
+        .arg(&dir)
+        .arg("verify")
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&out.stdout) + String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "pax-inspect verify failed:\n{text}");
+    assert!(!audit_id.0.to_string().is_empty());
     std::fs::remove_dir_all(dir).unwrap();
 }

@@ -335,12 +335,14 @@ fn fill(db: &Database, table: TableId, rows: i64) -> Result<()> {
 fn abandoned(dir: &Path) -> Result<()> {
     const LIMIT: usize = 1 << 20;
     println!("\n## A disconnected slot beside an active one, 1 MiB of retention\n");
-    let mut config = DbConfig {
+    let config = DbConfig {
         sync_on_commit: false,
         ..DbConfig::default()
     };
-    config.cdc.view_max_retention_bytes = LIMIT;
     let db = Database::open(fresh(dir, "abandoned"), config)?;
+    db.update_cdc_config(|cdc| {
+        cdc.view_max_retention_bytes = LIMIT;
+    })?;
     let t = db.create_table("t", columns(&["k", "v"]))?;
     db.create_materialized_view(
         "v",

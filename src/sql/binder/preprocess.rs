@@ -11,33 +11,6 @@ pub fn parse_and_bind(db: &Database, sql: &str) -> Result<BoundStatement> {
         .map(|token| &token.token)
         .filter(|token| !matches!(token, Token::Whitespace(_) | Token::SemiColon))
         .collect();
-    if let [Token::Word(word)] = significant.as_slice()
-        && word.quote_style.is_none()
-        && word.value.eq_ignore_ascii_case("checkpoint")
-    {
-        return Ok(BoundStatement::Checkpoint);
-    }
-    if significant.len() >= 2
-        && matches!(significant[0], Token::Word(w) if w.quote_style.is_none() && w.value.eq_ignore_ascii_case("show"))
-        && matches!(significant[1], Token::Word(w) if w.quote_style.is_none() && w.value.eq_ignore_ascii_case("indexes"))
-    {
-        if significant.len() == 2 {
-            return Ok(BoundStatement::ShowIndexes { table_name: None });
-        }
-        if significant.len() == 4
-            && matches!(significant[2], Token::Word(w) if w.quote_style.is_none() && (w.value.eq_ignore_ascii_case("on") || w.value.eq_ignore_ascii_case("from")))
-            && let Token::Word(tbl) = significant[3]
-        {
-            let name = if tbl.quote_style.is_some() {
-                tbl.value.clone()
-            } else {
-                tbl.value.to_ascii_lowercase()
-            };
-            return Ok(BoundStatement::ShowIndexes {
-                table_name: Some(name),
-            });
-        }
-    }
 
     if significant.len() >= 2
         && matches!(significant[0], Token::Word(w) if w.quote_style.is_none() && w.value.eq_ignore_ascii_case("explain"))
@@ -93,11 +66,9 @@ pub fn parse_and_bind(db: &Database, sql: &str) -> Result<BoundStatement> {
         });
     }
 
-    if significant.len() >= 4
-        && matches!(significant[0], Token::Word(w) if w.quote_style.is_none() && w.value.eq_ignore_ascii_case("explain"))
-        && matches!(significant[1], Token::Word(w) if w.quote_style.is_none() && w.value.eq_ignore_ascii_case("create"))
-        && matches!(significant[2], Token::Word(w) if w.quote_style.is_none() && w.value.eq_ignore_ascii_case("materialized"))
-        && matches!(significant[3], Token::Word(w) if w.quote_style.is_none() && w.value.eq_ignore_ascii_case("view"))
+    if significant.len() >= 2
+        && is_unquoted_kw(significant[0], "explain")
+        && starts_with_custom_statement(&significant[1..])
     {
         let rest_tokens = slice_tokens_after_nth_sig(&tokens, 1);
         let inner = parse_and_bind_non_explain_tokens(
@@ -120,6 +91,623 @@ pub fn parse_and_bind(db: &Database, sql: &str) -> Result<BoundStatement> {
         "empty SQL statement",
         "expected a single SQL statement per execute call",
     )
+}
+
+fn starts_with_custom_statement(sig: &[&Token]) -> bool {
+    if sig.is_empty() {
+        return false;
+    }
+    if sig.len() == 1 && is_unquoted_kw(sig[0], "checkpoint") {
+        return true;
+    }
+    if sig.len() >= 2
+        && is_unquoted_kw(sig[0], "show")
+        && (is_unquoted_kw(sig[1], "indexes") || is_unquoted_kw(sig[1], "cdc"))
+    {
+        return true;
+    }
+    if sig.len() >= 3
+        && is_unquoted_kw(sig[0], "create")
+        && is_unquoted_kw(sig[1], "materialized")
+        && is_unquoted_kw(sig[2], "view")
+    {
+        return true;
+    }
+    if sig.len() >= 2 && is_unquoted_kw(sig[0], "alter") {
+        if is_unquoted_kw(sig[1], "database") {
+            return true;
+        }
+        if sig.len() >= 3
+            && is_unquoted_kw(sig[1], "materialized")
+            && is_unquoted_kw(sig[2], "view")
+        {
+            return true;
+        }
+        if is_unquoted_kw(sig[1], "table")
+            && let Ok((_, after_name)) = consume_object_name(sig, 2)
+            && after_name < sig.len()
+        {
+            let next = sig[after_name];
+            if is_unquoted_kw(next, "enable") || is_unquoted_kw(next, "disable") {
+                return true;
+            }
+            if (is_unquoted_kw(next, "set") || is_unquoted_kw(next, "reset"))
+                && sig
+                    .get(after_name + 1)
+                    .is_some_and(|t| is_unquoted_kw(t, "cdc"))
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn parse_pg_ident(tok: &Token) -> Result<String> {
+    match tok {
+        Token::Word(w) => {
+            if w.quote_style.is_some() {
+                if w.value.is_empty() {
+                    return Err(Error::SqlParse("empty quoted identifier".into()));
+                }
+                Ok(w.value.clone())
+            } else {
+                Ok(w.value.to_ascii_lowercase())
+            }
+        }
+        other => Err(Error::SqlParse(format!(
+            "expected identifier, found '{other}'"
+        ))),
+    }
+}
+
+fn consume_object_name(sig: &[&Token], mut idx: usize) -> Result<(String, usize)> {
+    if idx >= sig.len() {
+        return Err(Error::SqlParse("expected object name".into()));
+    }
+    let mut name = parse_pg_ident(sig[idx])?;
+    idx += 1;
+    while idx < sig.len() && matches!(sig[idx], Token::Period) {
+        idx += 1;
+        if idx >= sig.len() {
+            return Err(Error::SqlParse("expected identifier after '.'".into()));
+        }
+        name = parse_pg_ident(sig[idx])?;
+        idx += 1;
+    }
+    Ok((name, idx))
+}
+
+fn parse_u64_token(tok: &Token, key: &str) -> Result<u64> {
+    match tok {
+        Token::Number(s, false) => s.parse::<u64>().map_err(|_| {
+            Error::SqlPlan(format!(
+                "invalid non-negative integer '{s}' for CDC option '{key}'"
+            ))
+        }),
+        other => Err(Error::SqlParse(format!(
+            "expected non-negative integer for CDC option '{key}', found '{other}'"
+        ))),
+    }
+}
+
+fn parse_usize_token(tok: &Token, key: &str) -> Result<usize> {
+    let val = parse_u64_token(tok, key)?;
+    usize::try_from(val).map_err(|_| {
+        Error::SqlPlan(format!(
+            "value {val} for CDC option '{key}' exceeds platform limit"
+        ))
+    })
+}
+
+fn parse_retention_option_list(
+    sig: &[&Token],
+    mut idx: usize,
+) -> Result<Vec<BoundRetentionFieldUpdate>> {
+    if idx >= sig.len() || !matches!(sig[idx], Token::LParen) {
+        return Err(Error::SqlParse(
+            "expected '(' after SET CDC RETENTION".into(),
+        ));
+    }
+    idx += 1;
+    if idx < sig.len() && matches!(sig[idx], Token::RParen) {
+        return Err(Error::SqlParse(
+            "CDC RETENTION option list cannot be empty".into(),
+        ));
+    }
+    let mut updates = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    loop {
+        if idx >= sig.len() {
+            return Err(Error::SqlParse(
+                "unterminated '(' in SET CDC RETENTION".into(),
+            ));
+        }
+        let key = parse_pg_ident(sig[idx])?;
+        idx += 1;
+        if !seen.insert(key.clone()) {
+            return Err(Error::SqlPlan(format!(
+                "duplicate CDC retention option '{key}'"
+            )));
+        }
+        if idx >= sig.len() || !matches!(sig[idx], Token::Eq) {
+            return Err(Error::SqlParse(format!(
+                "expected '=' after CDC retention option '{key}'"
+            )));
+        }
+        idx += 1;
+        if idx >= sig.len() {
+            return Err(Error::SqlParse(format!(
+                "expected value or DEFAULT after '{key} ='"
+            )));
+        }
+        let val_tok = sig[idx];
+        idx += 1;
+        let is_default = is_unquoted_kw(val_tok, "default");
+        let update = match key.as_str() {
+            "min_retention_secs" => BoundRetentionFieldUpdate::MinRetentionSecs(if is_default {
+                None
+            } else {
+                Some(parse_u64_token(val_tok, &key)?)
+            }),
+            "max_retention_secs" => BoundRetentionFieldUpdate::MaxRetentionSecs(if is_default {
+                None
+            } else {
+                Some(parse_u64_token(val_tok, &key)?)
+            }),
+            "max_retention_bytes" => BoundRetentionFieldUpdate::MaxRetentionBytes(if is_default {
+                None
+            } else {
+                Some(parse_usize_token(val_tok, &key)?)
+            }),
+            _ => {
+                return Err(Error::SqlPlan(format!(
+                    "unknown CDC retention option '{key}'; expected min_retention_secs, \
+                     max_retention_secs, or max_retention_bytes"
+                )));
+            }
+        };
+        updates.push(update);
+        if idx >= sig.len() {
+            return Err(Error::SqlParse(
+                "expected ',' or ')' in SET CDC RETENTION".into(),
+            ));
+        }
+        if matches!(sig[idx], Token::Comma) {
+            idx += 1;
+            continue;
+        }
+        if matches!(sig[idx], Token::RParen) {
+            idx += 1;
+            break;
+        }
+        return Err(Error::SqlParse(format!(
+            "expected ',' or ')' in SET CDC RETENTION, found '{}'",
+            sig[idx]
+        )));
+    }
+    if idx != sig.len() {
+        return Err(Error::SqlParse(format!(
+            "unexpected trailing token '{}' after SET CDC RETENTION",
+            sig[idx]
+        )));
+    }
+    Ok(updates)
+}
+
+fn parse_db_cdc_option_list(sig: &[&Token], mut idx: usize) -> Result<Vec<BoundCdcDbOption>> {
+    if idx >= sig.len() || !matches!(sig[idx], Token::LParen) {
+        return Err(Error::SqlParse(
+            "expected '(' or CAPTURE after ALTER DATABASE SET CDC".into(),
+        ));
+    }
+    idx += 1;
+    if idx < sig.len() && matches!(sig[idx], Token::RParen) {
+        return Err(Error::SqlParse("CDC option list cannot be empty".into()));
+    }
+    let mut opts = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    loop {
+        if idx >= sig.len() {
+            return Err(Error::SqlParse(
+                "unterminated '(' in ALTER DATABASE SET CDC".into(),
+            ));
+        }
+        let key = parse_pg_ident(sig[idx])?;
+        idx += 1;
+        if !seen.insert(key.clone()) {
+            return Err(Error::SqlPlan(format!("duplicate CDC option '{key}'")));
+        }
+        if idx >= sig.len() || !matches!(sig[idx], Token::Eq) {
+            return Err(Error::SqlParse(format!(
+                "expected '=' after CDC option '{key}'"
+            )));
+        }
+        idx += 1;
+        if idx >= sig.len() {
+            return Err(Error::SqlParse(format!("expected value after '{key} ='")));
+        }
+        let val_tok = sig[idx];
+        idx += 1;
+        let opt = match key.as_str() {
+            "segment_size_bytes" => {
+                BoundCdcDbOption::SegmentSizeBytes(parse_usize_token(val_tok, &key)?)
+            }
+            "min_retention_secs" => {
+                BoundCdcDbOption::MinRetentionSecs(parse_u64_token(val_tok, &key)?)
+            }
+            "max_retention_secs" => {
+                BoundCdcDbOption::MaxRetentionSecs(parse_u64_token(val_tok, &key)?)
+            }
+            "max_retention_bytes" => {
+                BoundCdcDbOption::MaxRetentionBytes(parse_usize_token(val_tok, &key)?)
+            }
+            "view_min_retention_secs" => {
+                BoundCdcDbOption::ViewMinRetentionSecs(parse_u64_token(val_tok, &key)?)
+            }
+            "view_max_retention_secs" => {
+                BoundCdcDbOption::ViewMaxRetentionSecs(parse_u64_token(val_tok, &key)?)
+            }
+            "view_max_retention_bytes" => {
+                BoundCdcDbOption::ViewMaxRetentionBytes(parse_usize_token(val_tok, &key)?)
+            }
+            "wal_chunk_rows" => BoundCdcDbOption::WalChunkRows(parse_usize_token(val_tok, &key)?),
+            "wal_chunk_bytes" => BoundCdcDbOption::WalChunkBytes(parse_usize_token(val_tok, &key)?),
+            "max_txn_frame_bytes" => {
+                BoundCdcDbOption::MaxTxnFrameBytes(parse_usize_token(val_tok, &key)?)
+            }
+            "max_txn_delta_rows" => {
+                BoundCdcDbOption::MaxTxnDeltaRows(parse_usize_token(val_tok, &key)?)
+            }
+            "max_txn_delta_bytes" => {
+                BoundCdcDbOption::MaxTxnDeltaBytes(parse_usize_token(val_tok, &key)?)
+            }
+            "sync_on_append" => {
+                if is_unquoted_kw(val_tok, "true") {
+                    BoundCdcDbOption::SyncOnAppend(true)
+                } else if is_unquoted_kw(val_tok, "false") {
+                    BoundCdcDbOption::SyncOnAppend(false)
+                } else {
+                    return Err(Error::SqlParse(format!(
+                        "expected true or false for CDC option 'sync_on_append', found '{val_tok}'"
+                    )));
+                }
+            }
+            _ => {
+                return Err(Error::SqlPlan(format!("unknown CDC option '{key}'")));
+            }
+        };
+        opts.push(opt);
+        if idx >= sig.len() {
+            return Err(Error::SqlParse(
+                "expected ',' or ')' in ALTER DATABASE SET CDC".into(),
+            ));
+        }
+        if matches!(sig[idx], Token::Comma) {
+            idx += 1;
+            continue;
+        }
+        if matches!(sig[idx], Token::RParen) {
+            idx += 1;
+            break;
+        }
+        return Err(Error::SqlParse(format!(
+            "expected ',' or ')' in ALTER DATABASE SET CDC, found '{}'",
+            sig[idx]
+        )));
+    }
+    if idx != sig.len() {
+        return Err(Error::SqlParse(format!(
+            "unexpected trailing token '{}' after ALTER DATABASE SET CDC",
+            sig[idx]
+        )));
+    }
+    Ok(opts)
+}
+
+fn try_parse_custom_statement(
+    db: &Database,
+    tokens: &[sqlparser::tokenizer::TokenWithSpan],
+    multi_msg: &str,
+) -> Result<Option<BoundStatement>> {
+    let mut non_ws: Vec<&Token> = tokens
+        .iter()
+        .map(|t| &t.token)
+        .filter(|t| !matches!(t, Token::Whitespace(_)))
+        .collect();
+    while non_ws.last().is_some_and(|t| matches!(t, Token::SemiColon)) {
+        non_ws.pop();
+    }
+    if non_ws.is_empty() {
+        return Ok(None);
+    }
+    // Check if the statement starts with one of our custom syntaxes before enforcing
+    // single-statement semicolon separation.
+    let sig_prefix: Vec<&Token> = non_ws
+        .iter()
+        .copied()
+        .take_while(|t| !matches!(t, Token::SemiColon))
+        .collect();
+    let is_custom = !sig_prefix.is_empty()
+        && ((sig_prefix.len() == 1 && is_unquoted_kw(sig_prefix[0], "checkpoint"))
+            || (sig_prefix.len() >= 2
+                && is_unquoted_kw(sig_prefix[0], "show")
+                && (is_unquoted_kw(sig_prefix[1], "cdc")
+                    || is_unquoted_kw(sig_prefix[1], "indexes")))
+            || (sig_prefix.len() >= 2
+                && is_unquoted_kw(sig_prefix[0], "alter")
+                && (is_unquoted_kw(sig_prefix[1], "database")
+                    || (sig_prefix.len() >= 3
+                        && is_unquoted_kw(sig_prefix[1], "materialized")
+                        && is_unquoted_kw(sig_prefix[2], "view"))
+                    || (is_unquoted_kw(sig_prefix[1], "table")
+                        && consume_object_name(&sig_prefix, 2)
+                            .ok()
+                            .is_some_and(|(_, idx)| {
+                                sig_prefix.get(idx).is_some_and(|next| {
+                                    is_unquoted_kw(next, "enable")
+                                        || is_unquoted_kw(next, "disable")
+                                        || ((is_unquoted_kw(next, "set")
+                                            || is_unquoted_kw(next, "reset"))
+                                            && sig_prefix
+                                                .get(idx + 1)
+                                                .is_some_and(|t| is_unquoted_kw(t, "cdc")))
+                                })
+                            })))));
+    if !is_custom {
+        return Ok(None);
+    }
+    if non_ws.iter().any(|t| matches!(t, Token::SemiColon)) {
+        return Err(Error::SqlParse(multi_msg.into()));
+    }
+    let _depth = check_token_budget(tokens.iter().map(|t| &t.token))?;
+    let sig = &non_ws;
+
+    // CHECKPOINT
+    if sig.len() == 1 && is_unquoted_kw(sig[0], "checkpoint") {
+        return Ok(Some(BoundStatement::Checkpoint));
+    }
+
+    // SHOW INDEXES [ON|FROM <table>]
+    if sig.len() >= 2 && is_unquoted_kw(sig[0], "show") && is_unquoted_kw(sig[1], "indexes") {
+        if sig.len() == 2 {
+            return Ok(Some(BoundStatement::ShowIndexes { table_name: None }));
+        }
+        if sig.len() >= 4 && (is_unquoted_kw(sig[2], "on") || is_unquoted_kw(sig[2], "from")) {
+            let (name, end) = consume_object_name(sig, 3)?;
+            if end == sig.len() {
+                return Ok(Some(BoundStatement::ShowIndexes {
+                    table_name: Some(name),
+                }));
+            }
+        }
+        return Err(Error::SqlParse(
+            "expected SHOW INDEXES [ON|FROM <table>]".into(),
+        ));
+    }
+
+    // SHOW CDC CONFIG | SHOW CDC OBJECTS
+    if sig.len() >= 2 && is_unquoted_kw(sig[0], "show") && is_unquoted_kw(sig[1], "cdc") {
+        if sig.len() == 3 && is_unquoted_kw(sig[2], "config") {
+            return Ok(Some(BoundStatement::ShowCdcConfig));
+        }
+        if sig.len() == 3 && is_unquoted_kw(sig[2], "objects") {
+            return Ok(Some(BoundStatement::ShowCdcObjects));
+        }
+        return Err(Error::SqlParse(
+            "expected SHOW CDC CONFIG or SHOW CDC OBJECTS".into(),
+        ));
+    }
+
+    // ALTER DATABASE ...
+    if sig.len() >= 2 && is_unquoted_kw(sig[0], "alter") && is_unquoted_kw(sig[1], "database") {
+        if sig.len() >= 4 && is_unquoted_kw(sig[2], "reset") && is_unquoted_kw(sig[3], "cdc") {
+            if sig.len() != 4 {
+                return Err(Error::SqlParse(format!(
+                    "unexpected trailing token '{}' after ALTER DATABASE RESET CDC",
+                    sig[4]
+                )));
+            }
+            return Ok(Some(BoundStatement::AlterDatabaseSetCdc {
+                action: BoundAlterDatabaseCdc::Reset,
+            }));
+        }
+        if sig.len() >= 4 && is_unquoted_kw(sig[2], "set") && is_unquoted_kw(sig[3], "cdc") {
+            if sig.len() >= 5 && is_unquoted_kw(sig[4], "capture") {
+                if sig.len() == 6 && is_unquoted_kw(sig[5], "auto") {
+                    return Ok(Some(BoundStatement::AlterDatabaseSetCdc {
+                        action: BoundAlterDatabaseCdc::SetCaptureAuto,
+                    }));
+                }
+                if sig.len() == 7
+                    && is_unquoted_kw(sig[5], "all")
+                    && is_unquoted_kw(sig[6], "tables")
+                {
+                    return Ok(Some(BoundStatement::AlterDatabaseSetCdc {
+                        action: BoundAlterDatabaseCdc::SetCaptureAllTables,
+                    }));
+                }
+                if sig.len() >= 6 && is_unquoted_kw(sig[5], "tables") {
+                    let mut idx = 6;
+                    if idx >= sig.len() || !matches!(sig[idx], Token::LParen) {
+                        return Err(Error::SqlParse(
+                            "expected '(' after ALTER DATABASE SET CDC CAPTURE TABLES".into(),
+                        ));
+                    }
+                    idx += 1;
+                    if idx < sig.len() && matches!(sig[idx], Token::RParen) {
+                        return Err(Error::SqlPlan(
+                            "CDC CAPTURE TABLES list cannot be empty; use CAPTURE AUTO instead"
+                                .into(),
+                        ));
+                    }
+                    let mut table_names = Vec::new();
+                    let mut table_ids = Vec::new();
+                    let mut seen = std::collections::HashSet::new();
+                    loop {
+                        let (name, next_idx) = consume_object_name(sig, idx)?;
+                        idx = next_idx;
+                        let tid = db.table_id(&name)?;
+                        if !seen.insert(tid) {
+                            return Err(Error::SqlPlan(format!(
+                                "duplicate table '{name}' in ALTER DATABASE SET CDC CAPTURE TABLES"
+                            )));
+                        }
+                        table_names.push(name);
+                        table_ids.push(tid);
+                        if idx >= sig.len() {
+                            return Err(Error::SqlParse(
+                                "unterminated '(' in ALTER DATABASE SET CDC CAPTURE TABLES".into(),
+                            ));
+                        }
+                        if matches!(sig[idx], Token::Comma) {
+                            idx += 1;
+                            continue;
+                        }
+                        if matches!(sig[idx], Token::RParen) {
+                            idx += 1;
+                            break;
+                        }
+                        return Err(Error::SqlParse(format!(
+                            "expected ',' or ')' in CDC CAPTURE TABLES, found '{}'",
+                            sig[idx]
+                        )));
+                    }
+                    if idx != sig.len() {
+                        return Err(Error::SqlParse(format!(
+                            "unexpected trailing token '{}' after CDC CAPTURE TABLES",
+                            sig[idx]
+                        )));
+                    }
+                    return Ok(Some(BoundStatement::AlterDatabaseSetCdc {
+                        action: BoundAlterDatabaseCdc::SetCaptureTables {
+                            table_names,
+                            table_ids,
+                        },
+                    }));
+                }
+                return Err(Error::SqlParse(
+                    "expected AUTO, ALL TABLES, or TABLES (...) after ALTER DATABASE SET CDC CAPTURE"
+                        .into(),
+                ));
+            }
+            let opts = parse_db_cdc_option_list(sig, 4)?;
+            return Ok(Some(BoundStatement::AlterDatabaseSetCdc {
+                action: BoundAlterDatabaseCdc::SetOptions(opts),
+            }));
+        }
+        return Err(Error::SqlParse(
+            "expected SET CDC (...) / SET CDC CAPTURE ... / RESET CDC after ALTER DATABASE".into(),
+        ));
+    }
+
+    // ALTER TABLE <name> ENABLE|DISABLE CDC | SET|RESET CDC RETENTION ...
+    if sig.len() >= 3 && is_unquoted_kw(sig[0], "alter") && is_unquoted_kw(sig[1], "table") {
+        let (table_name, idx) = consume_object_name(sig, 2)?;
+        let table_id = db.table_id(&table_name)?;
+        if idx < sig.len()
+            && (is_unquoted_kw(sig[idx], "enable") || is_unquoted_kw(sig[idx], "disable"))
+        {
+            let enable = is_unquoted_kw(sig[idx], "enable");
+            if idx + 1 >= sig.len() || !is_unquoted_kw(sig[idx + 1], "cdc") {
+                return Err(Error::SqlParse(
+                    "expected CDC after ENABLE/DISABLE in ALTER TABLE".into(),
+                ));
+            }
+            if idx + 2 != sig.len() {
+                return Err(Error::SqlParse(format!(
+                    "unexpected trailing token '{}' after ALTER TABLE ... CDC",
+                    sig[idx + 2]
+                )));
+            }
+            return Ok(Some(BoundStatement::AlterTableSetCdc {
+                table_name,
+                table_id,
+                enable,
+            }));
+        }
+        if idx + 2 < sig.len()
+            && is_unquoted_kw(sig[idx], "set")
+            && is_unquoted_kw(sig[idx + 1], "cdc")
+            && is_unquoted_kw(sig[idx + 2], "retention")
+        {
+            let updates = parse_retention_option_list(sig, idx + 3)?;
+            return Ok(Some(BoundStatement::AlterTableSetCdcRetention {
+                table_name,
+                table_id,
+                action: BoundRetentionAction::Set(updates),
+            }));
+        }
+        if idx + 2 < sig.len()
+            && is_unquoted_kw(sig[idx], "reset")
+            && is_unquoted_kw(sig[idx + 1], "cdc")
+            && is_unquoted_kw(sig[idx + 2], "retention")
+        {
+            if idx + 3 != sig.len() {
+                return Err(Error::SqlParse(format!(
+                    "unexpected trailing token '{}' after RESET CDC RETENTION",
+                    sig[idx + 3]
+                )));
+            }
+            return Ok(Some(BoundStatement::AlterTableSetCdcRetention {
+                table_name,
+                table_id,
+                action: BoundRetentionAction::Reset,
+            }));
+        }
+        return Err(Error::SqlParse(
+            "expected ENABLE CDC, DISABLE CDC, SET CDC RETENTION (...), or RESET CDC RETENTION"
+                .into(),
+        ));
+    }
+
+    // ALTER MATERIALIZED VIEW <name> SET|RESET CDC RETENTION ...
+    if sig.len() >= 3
+        && is_unquoted_kw(sig[0], "alter")
+        && is_unquoted_kw(sig[1], "materialized")
+        && is_unquoted_kw(sig[2], "view")
+    {
+        let (view_name, idx) = consume_object_name(sig, 3)?;
+        let view = db
+            .get_view(&view_name)
+            .ok_or_else(|| Error::SqlPlan(format!("materialized view '{view_name}' not found")))?;
+        let view_id = view.view_id();
+        if idx + 2 < sig.len()
+            && is_unquoted_kw(sig[idx], "set")
+            && is_unquoted_kw(sig[idx + 1], "cdc")
+            && is_unquoted_kw(sig[idx + 2], "retention")
+        {
+            let updates = parse_retention_option_list(sig, idx + 3)?;
+            return Ok(Some(BoundStatement::AlterViewSetCdcRetention {
+                view_name,
+                view_id,
+                action: BoundRetentionAction::Set(updates),
+            }));
+        }
+        if idx + 2 < sig.len()
+            && is_unquoted_kw(sig[idx], "reset")
+            && is_unquoted_kw(sig[idx + 1], "cdc")
+            && is_unquoted_kw(sig[idx + 2], "retention")
+        {
+            if idx + 3 != sig.len() {
+                return Err(Error::SqlParse(format!(
+                    "unexpected trailing token '{}' after RESET CDC RETENTION",
+                    sig[idx + 3]
+                )));
+            }
+            return Ok(Some(BoundStatement::AlterViewSetCdcRetention {
+                view_name,
+                view_id,
+                action: BoundRetentionAction::Reset,
+            }));
+        }
+        return Err(Error::SqlParse(
+            "expected SET CDC RETENTION (...) or RESET CDC RETENTION after ALTER MATERIALIZED VIEW"
+                .into(),
+        ));
+    }
+
+    Ok(None)
 }
 
 fn slice_tokens_after_nth_sig(
@@ -289,6 +877,9 @@ fn parse_and_bind_tokens(
     empty_msg: &str,
     multi_msg: &str,
 ) -> Result<BoundStatement> {
+    if let Some(custom) = try_parse_custom_statement(db, &tokens, multi_msg)? {
+        return Ok(custom);
+    }
     let (clean_tokens, mv_meta) = preprocess_create_mv_tokens(sql, tokens)?;
     let mut bound = parse_single_statement(clean_tokens, empty_msg, multi_msg, |stmt| {
         bind_statement(db, stmt)

@@ -173,7 +173,23 @@ const FORBIDDEN_IDENTIFIERS: &[(&str, &str)] = &[
     ),
     (
         "recording_complete_since",
-        "A4 persists the F-003 floor as CdcManifest::recording_complete_from",
+        "removed in A4/Phase 6D: replaced by per-table table_complete_from and all_tables_complete_from",
+    ),
+    (
+        "recording_complete_from",
+        "removed in Phase 6D: replaced by CdcManifest::all_tables_complete_from and CdcManifest::table_complete_from",
+    ),
+    (
+        "CdcConfig::enabled",
+        "removed in Phase 6D: replaced by CdcConfig::capture (CdcCaptureMode::{Auto, AllTables, Tables}) persisted in CatalogData",
+    ),
+    (
+        "DbConfig::cdc",
+        "removed in Phase 6D: CdcConfig is an internal database catalog object persisted in CatalogData, configured via Database::set_cdc_config / SQL ALTER DATABASE SET CDC",
+    ),
+    (
+        "delta_recording_armed",
+        "removed in Phase 6D: replaced by per-table Arc<RecordingPolicy> (CdcRecordingScope) refreshed dynamically on scope changes and DROP MATERIALIZED VIEW",
     ),
 ];
 

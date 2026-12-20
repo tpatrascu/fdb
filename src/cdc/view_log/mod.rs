@@ -7,7 +7,8 @@ mod writer;
 
 use super::manifest::sync_dir;
 use super::{
-    CdcBatch, CdcEntry, CdcLog, CdcReadEvent, CdcSlot, CdcSlotReaderStats, subscription::Predicates,
+    CdcBatch, CdcEffectiveRetention, CdcEntry, CdcLog, CdcReadEvent, CdcSlot, CdcSlotReaderStats,
+    subscription::Predicates,
 };
 use crate::checksum::{crc32c, crc32c_update};
 use crate::dbsp::ops::SpineFactory;
@@ -119,6 +120,9 @@ struct State {
     pending: Option<Manifest>,
     metadata: MemoryReservation,
     provisional: Option<u64>,
+    retention: CdcEffectiveRetention,
+    target: u64,
+    last_wall_time_ms: u64,
     /// Number of writer steps begun.
     attempts: u64,
     /// The last finished step failed. Cleared by the next success.
@@ -136,8 +140,6 @@ pub(crate) struct Epoch {
     binding: Binding,
     log: Arc<CdcLog>,
     factory: SpineFactory,
-    cap: u64,
-    target: u64,
     state: Mutex<State>,
     changed: Condvar,
     /// `current.durable`, readable without the state lock.

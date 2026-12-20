@@ -8,12 +8,13 @@ For error handling when validation fails, see the [error reference](ERRORS.md). 
 
 ## Configuration Hierarchy and Open-Time Lifecycle
 
-Embedded callers pass a [`DbConfig`](../src/db/mod.rs) to `Database::open(dir, config)`. `DbConfig` embeds four subsystem structs:
+Embedded callers pass a [`DbConfig`](../src/db/mod.rs) to `Database::open(dir, config)`. `DbConfig` embeds three per-open subsystem structs:
 
 - [`GroupCommitConfig`](../src/wal/manager.rs) (`DbConfig::group_commit`) — WAL sync coalescing and write-only auto-spill thresholds.
 - [`HintSweeperConfig`](../src/mvcc/hint_sweeper.rs) (`DbConfig::hint_sweeper`) — quiet-read and background MVCC visibility hint stamping.
 - [`ExecutionConfig`](../src/exec/mod.rs) (`DbConfig::exec`) — execution RAM budget, spill policy, parallel workers, batch sizing, and scan chunking.
-- [`CdcConfig`](../src/cdc/mod.rs) (`DbConfig::cdc`) — logical Z-set CDC log recording, rotation, retention, WAL chunking, and per-transaction delta limits.
+
+Logical CDC settings ([`CdcConfig`](../src/cdc/mod.rs)) are **not** part of `DbConfig` — `CdcConfig` is an internal database catalog object persisted in WAL-backed `CatalogData` (`PageId(1)`) and configured live via `Database::set_cdc_config` / `update_cdc_config` / `set_table_cdc_retention` / `set_view_cdc_retention` or SQL (`ALTER DATABASE SET CDC`, `ALTER TABLE ... ENABLE/DISABLE CDC`, `ALTER TABLE/MATERIALIZED VIEW ... SET CDC RETENTION`).
 
 Two additional lower-level config structs exist for direct API and contributor use: [`PaxScanConfig`](../src/exec/mod.rs) (derived from `ExecutionConfig` or passed to direct PAX cursors) and [`OptimizeConfig`](../src/sql/opt/mod.rs) (passed to `sql::opt::optimize_with_config`).
 
@@ -25,15 +26,14 @@ When `Database::open` executes in [`db.rs`](../src/db/mod.rs), settings are vali
 flowchart TD
     START["Database::open(dir, config)"] --> V1["validate_page_size(config.page_size)\nError::InvalidConfig if not power of 2 in 8192..=65536"]
     V1 --> V2["config.exec.validate()\nError::InvalidConfig on zero/out-of-range fields"]
-    V2 --> V3["config.cdc.validate()\nError::InvalidConfig on segment/retention/chunk/frame bounds"]
-    V3 --> LOCK["Acquire exclusive fdb.lock\n(retries WouldBlock up to 50 x 10 ms)"]
+    V2 --> LOCK["Acquire exclusive fdb.lock\n(retries WouldBlock up to 50 x 10 ms)"]
     LOCK --> EXEC["MemoryManager::from_config(&config.exec)\nSpillManager::open_for_database(&dir, spill_dir)"]
     EXEC --> EXIST{"Existing non-empty\ndata.pax?"}
     EXIST -- "Yes (reopen)" --> OVERRIDE["config.page_size = stored_page_size(data.pax, wal.log)\nReplaces caller's valid page_size"]
-    EXIST -- "No (create)" --> KEEP["Keep caller's config.page_size\nWrite MetaPage and CatalogPage"]
+    EXIST -- "No (create)" --> KEEP["Keep caller's config.page_size\nWrite MetaPage and CatalogPage (with CdcConfig::default())"]
     OVERRIDE --> SUBSYS
     KEEP --> SUBSYS
-    SUBSYS["Open subsystems:\n- CdcLog::open (re-runs config.cdc.validate())\n- WalManager (clamps max_batch_size >= 1, auto_flush_bytes >= 4096)\n- BufferPool::new (clamps capacity >= 16)\n- HintSweeper::start (clamps interval >= 1, queue >= 16, batch in 1..=min(cap, 4096))"]
+    SUBSYS["Open subsystems:\n- CdcLog::open_sanitized -> apply persisted CatalogData::cdc_config\n- WalManager (clamps max_batch_size >= 1, auto_flush_bytes >= 4096)\n- BufferPool::new (clamps capacity >= 16)\n- HintSweeper::start (clamps interval >= 1, queue >= 16, batch in 1..=min(cap, 4096))"]
     SUBSYS --> READY["Return Database handle"]
 ```
 
@@ -58,7 +58,6 @@ Re-exported at the crate root as `fdb::DbConfig` ([`lib.rs`](../src/lib.rs)).
 | `hint_sweeper` | `HintSweeperConfig` | `HintSweeperConfig::default()` | See [`HintSweeperConfig`](#hintsweeperconfig-mvcc-hint-bit-sweeping). | **Per-open**. |
 | `group_commit` | `GroupCommitConfig` | `GroupCommitConfig::default()` | See [`GroupCommitConfig`](#groupcommitconfig-wal-sync-batching). | **Per-open**. |
 | `exec` | `ExecutionConfig` | `ExecutionConfig::default()` | Validated via `ExecutionConfig::validate()`. See [`ExecutionConfig`](#executionconfig-vectorized-execution-and-spilling). | **Per-open**. |
-| `cdc` | `CdcConfig` | `CdcConfig::default()` | Validated via `CdcConfig::validate()`. See [`CdcConfig`](#cdcconfig-logical-z-set-cdc-log). | **Per-open** (interacts with persisted slots in `cdc/manifest.current`; see below). |
 
 ### Tuning Notes for `DbConfig`
 
@@ -162,46 +161,43 @@ Defined in [`exec/mod.rs`](../src/exec/mod.rs) and re-exported as `fdb::Executio
 
 ---
 
-## `CdcConfig` (Logical Z-Set CDC Log)
+## `CdcConfig` (Internal Persisted CDC Configuration)
 
-Defined in [`cdc/mod.rs`](../src/cdc/mod.rs) and re-exported as `fdb::CdcConfig` along with its constants ([`lib.rs`](../src/lib.rs)). Controls `<db_dir>/cdc/` `.clog` segments, retention GC, WAL logical delta chunking, and per-transaction buffering caps. See [`CDC.md`](CDC.md) for consumer slots, bootstrap alignment, and degradation recovery.
+Defined in [`cdc/mod.rs`](../src/cdc/mod.rs) and re-exported as `fdb::CdcConfig` along with `CdcCaptureMode`, `CdcRecordingScope`, `CdcRetentionOverride`, `CdcEffectiveRetention`, and its default constants ([`lib.rs`](../src/lib.rs)). Persisted inside WAL-backed `CatalogData` (`PageId(1)`) and mutated live via `Database::set_cdc_config`, `Database::update_cdc_config`, `Database::set_table_cdc_retention`, `Database::set_view_cdc_retention`, or SQL DDL (`ALTER DATABASE SET CDC`, `ALTER TABLE ... ENABLE/DISABLE CDC`, `ALTER TABLE/MATERIALIZED VIEW ... SET/RESET CDC RETENTION`). See [`CDC.md`](CDC.md) for consumer slots, selective recording, 4-tier retention, and degradation recovery.
 
-Durable base subscriptions force recording even for predicates that never match. Scopes are persisted per generation. All slots share the same full log, rotation policy and hard cap. Selectivity reduces output bytes. It does not reduce logging or the history pinned by a lagging slot. Filtering and retained Arrow aliases use the database execution memory budget. With relaxed commit sync the durable reader flushes WAL before exporting a sampled prefix.
+Base-table recording is selective by default (`CdcCaptureMode::Auto`): only tables explicitly included by `capture`, referenced by an active durable base-table slot, or transitively consumed by a non-constant materialized view record deltas and DDL. Dropping the last view or slot consuming a table disables CDC for that table automatically. Per-table and per-view retention overrides let individual objects expire independently by age (`max_retention_secs`) and bytes (`max_retention_bytes`) or hold history for a minimum window (`min_retention_secs`).
 
 | Field | Type | Default (Constant) | Exact Validation (`CdcConfig::validate`) & Limits | Scope |
 | --- | --- | --- | --- | --- |
-| `enabled` | `bool` | `false` | Any `bool`. No validation error. | Per-open (persisted durable slots and materialized views still enable recording; see below) |
-| `segment_size_bytes` | `usize` | `67_108_864` (`DEFAULT_CDC_SEGMENT_SIZE_BYTES`, 64 MiB) | Must be `>= 512`. Otherwise `Error::InvalidConfig("cdc.segment_size_bytes must be >= 512")`. | Per-open |
-| `max_retention_bytes` | `usize` | `4_294_967_296` (`DEFAULT_CDC_MAX_RETENTION_BYTES`, 4 GiB) | Must be `>= segment_size_bytes`. Otherwise `Error::InvalidConfig("cdc.max_retention_bytes must be >= cdc.segment_size_bytes")`. | Per-open |
-| `view_max_retention_bytes` | `usize` | `4_294_967_296` (4 GiB) | Must be `> 0`. Otherwise `Error::InvalidConfig("cdc.view_max_retention_bytes must be positive")`. | Per-open |
-| `wal_chunk_rows` | `usize` | `4096` (`DEFAULT_CDC_WAL_CHUNK_ROWS`) | Must be `> 0`. Otherwise `Error::InvalidConfig("cdc.wal_chunk_rows must be > 0")`. | Per-open |
-| `wal_chunk_bytes` | `usize` | `8_388_608` (`DEFAULT_CDC_WAL_CHUNK_BYTES`, 8 MiB) | Must be in `65_536..=268_435_456` (`MIN_CDC_WAL_CHUNK_BYTES..=MAX_FRAME_PAYLOAD_LEN`, 64 KiB..=256 MiB). Below min returns `Error::InvalidConfig("cdc.wal_chunk_bytes must be >= 65536")`; above max returns `Error::InvalidConfig("cdc.wal_chunk_bytes must be <= 268435456")`. | Per-open |
-| `max_txn_frame_bytes` | `usize` | `268_435_456` (`MAX_FRAME_PAYLOAD_LEN`, 256 MiB) | Must be in `1..=268_435_456` (`1..=MAX_FRAME_PAYLOAD_LEN`). `0` returns `Error::InvalidConfig("cdc.max_txn_frame_bytes must be > 0")`; above max returns `Error::InvalidConfig("cdc.max_txn_frame_bytes must be <= 268435456")`. | Per-open |
-| `max_txn_delta_rows` | `usize` | `8_388_608` (`DEFAULT_CDC_MAX_TXN_DELTA_ROWS`, 8 Mi rows) | Any `usize`. `0` disables the row-count limit (unlimited). No validation error. | Per-open |
-| `max_txn_delta_bytes` | `usize` | `1_073_741_824` (`DEFAULT_CDC_MAX_TXN_DELTA_BYTES`, 1 GiB) | Any `usize`. `0` disables the byte-footprint limit (unlimited). No validation error. | Per-open |
-| `sync_on_append` | `bool` | `false` | Any `bool`. No validation error. | Per-open |
+| `capture` | `CdcCaptureMode` | `CdcCaptureMode::Auto` | `Tables(ids)` must be non-empty without duplicate IDs; live catalog validation rejects unknown `TableId`s. | **Persisted in `CatalogData`** |
+| `segment_size_bytes` | `usize` | `67_108_864` (`DEFAULT_CDC_SEGMENT_SIZE_BYTES`, 64 MiB) | Must be `>= 512`. | **Persisted in `CatalogData`** |
+| `min_retention_secs` | `u64` | `0` | Must be `<= max_retention_secs` when `max_retention_secs > 0`. | **Persisted in `CatalogData`** |
+| `max_retention_secs` | `u64` | `0` | Must be `>= min_retention_secs` when `> 0` (`0` = no age limit). | **Persisted in `CatalogData`** |
+| `max_retention_bytes` | `usize` | `4_294_967_296` (`DEFAULT_CDC_MAX_RETENTION_BYTES`, 4 GiB) | Must be `>= segment_size_bytes`. | **Persisted in `CatalogData`** |
+| `view_min_retention_secs` | `u64` | `0` | Must be `<= view_max_retention_secs` when `view_max_retention_secs > 0`. | **Persisted in `CatalogData`** |
+| `view_max_retention_secs` | `u64` | `0` | Must be `>= view_min_retention_secs` when `> 0` (`0` = no age limit). | **Persisted in `CatalogData`** |
+| `view_max_retention_bytes` | `usize` | `4_294_967_296` (4 GiB) | Must be `> 0`. | **Persisted in `CatalogData`** |
+| `table_retention` | `BTreeMap<TableId, CdcRetentionOverride>` | empty | Every entry must reference a live `TableId`, set at least one field, keep `max_retention_bytes > 0`, and satisfy effective `min <= max`. Cleaned on `DROP TABLE`. | **Persisted in `CatalogData`** |
+| `view_retention` | `BTreeMap<ViewId, CdcRetentionOverride>` | empty | Every entry must reference a live `ViewId`, set at least one field, keep `max_retention_bytes > 0`, and satisfy effective `min <= max`. Cleaned atomically on `DROP MATERIALIZED VIEW`. | **Persisted in `CatalogData`** |
+| `wal_chunk_rows` | `usize` | `4096` (`DEFAULT_CDC_WAL_CHUNK_ROWS`) | Must be `> 0`. | **Persisted in `CatalogData`** |
+| `wal_chunk_bytes` | `usize` | `8_388_608` (`DEFAULT_CDC_WAL_CHUNK_BYTES`, 8 MiB) | Must be in `65_536..=268_435_456` (`MIN_CDC_WAL_CHUNK_BYTES..=MAX_FRAME_PAYLOAD_LEN`). | **Persisted in `CatalogData`** |
+| `max_txn_frame_bytes` | `usize` | `268_435_456` (`MAX_FRAME_PAYLOAD_LEN`, 256 MiB) | Must be in `1..=268_435_456`. Enforced pre-commit; WAL crash projection uses hard `MAX_FRAME_PAYLOAD_LEN`. | **Persisted in `CatalogData`** |
+| `max_txn_delta_rows` | `usize` | `8_388_608` (`DEFAULT_CDC_MAX_TXN_DELTA_ROWS`, 8 Mi rows) | `0` disables the row-count limit (unlimited). | **Persisted in `CatalogData`** |
+| `max_txn_delta_bytes` | `usize` | `1_073_741_824` (`DEFAULT_CDC_MAX_TXN_DELTA_BYTES`, 1 GiB) | `0` disables the byte-footprint limit (unlimited). | **Persisted in `CatalogData`** |
+| `sync_on_append` | `bool` | `false` | Any `bool`. | **Persisted in `CatalogData`** |
 
 ### Behavioral Details and Tuning
 
-- **`enabled` vs. durable slots and materialized views**:
-  - `CdcLog::should_record()` ([`cdc/log.rs`](../src/cdc/log.rs)) returns `true` when `cdc.enabled` is `true` **or** when any durable slot (persisted in `cdc/manifest.current`) or materialized view exists.
-  - By default, `cdc.enabled = false`; with no slots or materialized views, `Database::delta_recording_armed` starts `false`, so transactions skip buffering `pending_deltas` entirely—eliminating the per-mutation copy during bulk loads.
-  - Arming `delta_recording_armed` is monotonic for the lifetime of the `Database` handle: creating a durable slot or registering a materialized view arms it permanently until reopen, and any in-flight transaction that had already dropped its deltas fails closed at commit with `Error::CdcConsumerRaced`.
-  - Even with `cdc.enabled = true`, sealed `.clog` segments with no pinning slot or view are reclaimed immediately on flush/GC, so steady-state disk usage stays near one active segment (`segment_size_bytes`), not `max_retention_bytes`.
-- **`segment_size_bytes` and `max_retention_bytes`**:
-  - A segment rotates and seals when appending the next frame would push the active segment past `segment_size_bytes`. Smaller segments (e.g., 4–16 MiB) make retention GC more granular; larger segments (64–256 MiB) reduce rotation and manifest-write frequency under high throughput.
-  - `max_retention_bytes` is the hard eviction backstop when a durable slot lags behind: oldest sealed segments are evicted even if pinned, causing the lagging consumer to fail with `Error::CdcSlotExpired` on its next read. Set `max_retention_bytes` large enough to absorb your worst-case consumer outage window.
-- **`view_max_retention_bytes`**:
-  - Limits the output log of each view with a [durable subscription](CDC.md#durable-view-subscriptions), separately per view and from `max_retention_bytes`. To stay below it, the slots furthest behind expire. A single commit whose output is larger than the limit expires every slot that needs it. Committing itself never fails because of it.
-  - Output is kept in segments of `segment_size_bytes`, but at most 1/8 and at least 1/65536 of the limit, and deleted by whole segments.
-  - Opening the database reads and checks all retained output once. Keep the limit at what your disk reads in an acceptable time.
-- **`wal_chunk_rows` and `wal_chunk_bytes`**:
-  - Both limits are enforced simultaneously when encoding `WalRecord::LogicalDeltaChunk` frames during commit; whichever binds first determines the slice size. Wide rows (`VarChar`/`VarBytes`) cause the chunker to halve the row slice until the encoded chunk fits `wal_chunk_bytes` (a single row larger than `wal_chunk_bytes` is emitted alone and checked against `max_txn_frame_bytes`).
-- **`max_txn_frame_bytes`, `max_txn_delta_rows`, and `max_txn_delta_bytes`**:
-  - `max_txn_delta_rows` and `max_txn_delta_bytes` bound uncommitted in-memory delta buffering *during* each mutation (`INSERT` = 1 row, `DELETE` = 1 row, `UPDATE` = 2 rows). Exceeding either marks the transaction `abort_only` and fails the mutation immediately with `Error::Unsupported`.
-  - `max_txn_frame_bytes` bounds the final consolidated `.clog` frame payload *before* Stage 1 writes to `wal.log` (and is also enforced when `Database::open` projects the WAL logical tail). Exceeding it fails pre-commit with `Error::Unsupported`. **Warning:** Do not lower `max_txn_frame_bytes` on reopen below a frame size already committed in an unprojected `wal.log` tail, or recovery projection will skip that frame and mark CDC permanently degraded.
-- **`sync_on_append`**:
-  - Defaults to `false` because `wal.log` already guarantees crash durability (reopen projects `(cdc_last_ts, wal_latest_ts]` from `wal.log`, and `Database::checkpoint()` calls `cdc.flush_and_sync()` before truncating the WAL). Leave `false` unless you specifically require `.clog` files themselves to be `fdatasync`ed on every single commit.
+- **Selective recording (`capture` + consumers):**
+  - By default (`CdcCaptureMode::Auto`), unwatched tables skip buffering `pending_deltas`, skip reading old overflow chains on `DELETE`, and emit zero WAL `LogicalDeltaChunk` or `.clog` frames.
+  - Transactions latch `Arc<RecordingPolicy>` at `begin()`. Enabling CDC on a table mid-transaction fails only transactions that already dropped deltas for that specific table (`Error::CdcConsumerRaced`); transactions touching unrelated unwatched tables commit normally.
+  - Dropping the last materialized view or base slot referencing a table automatically disables CDC for that table (persist-before-stop via `manifest.current`) and reclaims sealed segments belonging solely to newly disabled tables immediately.
+- **Granular 4-tier retention (`min_retention_secs`, `max_retention_secs`, `max_retention_bytes`):**
+  - Hard byte caps (`max_retention_bytes`) have top priority, followed by `max_retention_secs`, active consumer pins, and `min_retention_secs` (enabled objects only).
+  - Mixed sealed `.clog` segments whose dead/expired table bytes dominate are compacted off commit locks to shrink disk usage while preserving live tables' frames byte-for-byte.
+  - Per-view overrides govern 6C `views/v_<id>/cdc/e_<epoch>/` output logs independently per view, durably expiring overtaken slots before unlinking segments.
+- **`max_txn_frame_bytes` vs. crash projection:**
+  - `max_txn_frame_bytes` is enforced pre-commit before Stage 1 writes to `wal.log`. WAL crash projection on `Database::open` bounds recovered frames by the hard segment limit `MAX_FRAME_PAYLOAD_LEN` (256 MiB), so lowering `max_txn_frame_bytes` after committing a large transaction never breaks crash projection.
 
 ---
 
@@ -252,7 +248,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use fdb::{
-    CdcConfig, Database, DbConfig, Error, ExecutionConfig, GroupCommitConfig, HintSweeperConfig,
+    CdcCaptureMode, CdcConfig, Database, DbConfig, Error, ExecutionConfig, GroupCommitConfig,
+    HintSweeperConfig,
 };
 
 fn build_custom_config(spill_root: PathBuf) -> DbConfig {
@@ -282,17 +279,7 @@ fn build_custom_config(spill_root: PathBuf) -> DbConfig {
             target_batch_size: 2_048,
             cursor_chunk_leaves: 32,
             spine_mem_budget_bytes: 16 * 1024 * 1024,
-        },
-        cdc: CdcConfig {
-            enabled: true,
-            segment_size_bytes: 16 * 1024 * 1024,   // 16 MiB .clog segments
-            max_retention_bytes: 512 * 1024 * 1024, // 512 MiB backstop retention
-            wal_chunk_rows: 2_048,
-            wal_chunk_bytes: 4 * 1024 * 1024,       // 4 MiB WAL LogicalDeltaChunk ceiling
-            max_txn_frame_bytes: 64 * 1024 * 1024,  // 64 MiB per-txn CDC frame ceiling
-            max_txn_delta_rows: 1_000_000,
-            max_txn_delta_bytes: 256 * 1024 * 1024,
-            sync_on_append: false,
+            view_checkpoint_delta_bytes: 64 * 1024 * 1024,
         },
     }
 }
@@ -307,6 +294,20 @@ fn main() -> fdb::Result<()> {
 
     let cfg = build_custom_config(spill_root);
     let db = Arc::new(Database::open(&db_dir, cfg)?);
+    // Persisted internal CDC configuration (stored in CatalogData, not DbConfig).
+    db.set_cdc_config(CdcConfig {
+        capture: CdcCaptureMode::AllTables,
+        segment_size_bytes: 16 * 1024 * 1024,   // 16 MiB .clog segments
+        max_retention_secs: 86_400,             // 24h TTL
+        max_retention_bytes: 512 * 1024 * 1024, // 512 MiB backstop retention
+        wal_chunk_rows: 2_048,
+        wal_chunk_bytes: 4 * 1024 * 1024,       // 4 MiB WAL LogicalDeltaChunk ceiling
+        max_txn_frame_bytes: 64 * 1024 * 1024,  // 64 MiB per-txn CDC frame ceiling
+        max_txn_delta_rows: 1_000_000,
+        max_txn_delta_bytes: 256 * 1024 * 1024,
+        sync_on_append: false,
+        ..CdcConfig::default()
+    })?;
 
     let stats = db.stats();
     assert_eq!(db.config().page_size, 16_384);
@@ -334,6 +335,6 @@ fn main() -> fdb::Result<()> {
 | --- | --- | --- |
 | **High-concurrency OLTP** | `page_size: 16_384`, larger `buffer_pool_pages`, `group_commit.max_delay_us: 100..500`, `exec.worker_threads: 2..4`, `exec.cursor_chunk_leaves: 32` | Smaller pages shrink CoW copies; modest linger batches concurrent `fdatasync`s; capped workers and smaller scan chunks protect tail latency. |
 | **HTAP (OLTP + OLAP scans / joins)** | Default `page_size: 32_768`, large `buffer_pool_pages`, `hint_sweeper.sweep_interval_ms: 25..50`, `exec.spill_dir: Some(fast_nvme)`, `exec.memory_limit_bytes` sized for concurrent queries | Faster hint warming keeps Arrow scans on the `O(N/64)` visibility fast path; dedicated spill mount isolates OLAP spills from WAL/data I/O. |
-| **Bulk initial load (no CDC consumers)** | `cdc.enabled: false`, `sync_on_commit: false` (for load only, then `checkpoint()` and reopen with `true`), `group_commit.auto_flush_bytes: 8 * 1024 * 1024`, `hint_sweeper.enabled: false` | Disarming delta recording avoids doubling row memory and WAL logical chunk I/O; checkpointing and reopening with durable settings restores full crash safety afterward. |
-| **Memory-constrained embedded app** | `page_size: 8_192` or `16_384`, `buffer_pool_pages: 64..256`, `exec.memory_limit_bytes: 32..64 MiB`, `exec.spill_trigger_ratio: 0.70`, `exec.target_batch_size: 1024`, `cdc.segment_size_bytes: 4 MiB`, `cdc.max_retention_bytes: 32 MiB` | Bounds frame cache, query scratch RAM, and CDC disk footprint predictably. |
-| **External CDC consumer with long downtime tolerance** | `cdc.enabled: true`, `cdc.max_retention_bytes` sized for peak write rate × max outage window, `cdc.segment_size_bytes: 64 MiB` | Prevents `Error::CdcSlotExpired` while keeping segment rotation overhead low. Always use a durable slot (`create_cdc_slot_with_snapshot`), since ad-hoc `CdcReader`s do not pin segments. |
+| **Bulk initial load (no CDC consumers)** | Default `CdcCaptureMode::Auto` (zero unwatched overhead), `sync_on_commit: false` (for load only, then `checkpoint()` and reopen with `true`), `group_commit.auto_flush_bytes: 8 * 1024 * 1024`, `hint_sweeper.enabled: false` | Selective capture skips delta buffering, WAL logical chunks, and overflow reads on `DELETE` for unwatched tables; checkpointing and reopening with durable settings restores full crash safety afterward. |
+| **Memory-constrained embedded app** | `page_size: 8_192` or `16_384`, `buffer_pool_pages: 64..256`, `exec.memory_limit_bytes: 32..64 MiB`, `exec.spill_trigger_ratio: 0.70`, `exec.target_batch_size: 1024`, plus `ALTER DATABASE SET CDC (segment_size_bytes = 4194304, max_retention_bytes = 33554432)` | Bounds frame cache, query scratch RAM, and CDC disk footprint predictably. |
+| **External CDC consumer with long downtime tolerance** | Per-table or DB retention via `ALTER TABLE ... SET CDC RETENTION (max_retention_secs = ..., max_retention_bytes = ...)` and `segment_size_bytes = 64 MiB` | Prevents `Error::CdcSlotExpired` while keeping high-churn tables on shorter TTLs and segment rotation overhead low. Always use a durable slot (`create_cdc_slot_with_snapshot`), since ad-hoc `CdcReader`s do not pin segments. |

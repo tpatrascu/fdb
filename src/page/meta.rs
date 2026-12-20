@@ -1,5 +1,6 @@
 //! MetaPage (Page 0 superblock) and CatalogPage (Page 1 table, index & schema directory).
 
+use crate::cdc::{CdcCaptureMode, CdcConfig};
 use crate::error::{Error, Result};
 use crate::page::{
     PAGE_HEADER_SIZE, PageHeader, PageType, stamp_page_checksum, verify_page_checksum,
@@ -335,6 +336,9 @@ pub struct CatalogData {
     /// One past the highest view ID ever assigned, so a dropped view's ID stays retired even
     /// when no checkpoint wrote the meta page since. Zero in a catalog that never had a view.
     pub next_view_id: u32,
+    /// Durable internal CDC configuration object (capture scope, tuning limits, and per-object
+    /// retention overrides).
+    pub cdc_config: CdcConfig,
     pub lsn: Lsn,
 }
 
@@ -358,6 +362,7 @@ impl CatalogData {
             entry.encode(&mut payload);
         }
         payload.extend_from_slice(&self.next_view_id.to_le_bytes());
+        self.cdc_config.encode(&mut payload);
         let max_payload = buf.len() - PAGE_HEADER_SIZE - 4;
         if payload.len() > max_payload {
             return Err(Error::PageFull {
@@ -468,6 +473,7 @@ impl CatalogData {
             page_id: PageId::CATALOG,
             reason,
         };
+        let cdc_config = CdcConfig::decode(&mut slice).map_err(|e| corrupt(e.to_string()))?;
         if !slice.is_empty() {
             return Err(corrupt(format!(
                 "{} unexpected bytes after the catalog payload",
@@ -480,11 +486,38 @@ impl CatalogData {
                 view.view_id.0
             )));
         }
+        if let CdcCaptureMode::Tables(ids) = &cdc_config.capture {
+            for &tid in ids {
+                if !tables.iter().any(|t| t.schema.table_id == tid) {
+                    return Err(corrupt(format!(
+                        "CDC capture references unknown table ID {}",
+                        tid.0
+                    )));
+                }
+            }
+        }
+        for &tid in cdc_config.table_retention.keys() {
+            if !tables.iter().any(|t| t.schema.table_id == tid) {
+                return Err(corrupt(format!(
+                    "CDC table_retention references unknown table ID {}",
+                    tid.0
+                )));
+            }
+        }
+        for &vid in cdc_config.view_retention.keys() {
+            if !views.iter().any(|v| v.view_id == vid) {
+                return Err(corrupt(format!(
+                    "CDC view_retention references unknown view ID {}",
+                    vid.0
+                )));
+            }
+        }
         Ok(Self {
             tables,
             indexes,
             views,
             next_view_id,
+            cdc_config,
             lsn: hdr.lsn,
         })
     }
@@ -573,6 +606,7 @@ mod tests {
             indexes: Vec::new(),
             views: Vec::new(),
             next_view_id: 7,
+            cdc_config: CdcConfig::default(),
             lsn: Lsn(3),
         };
         let mut buf = vec![0u8; 4096];

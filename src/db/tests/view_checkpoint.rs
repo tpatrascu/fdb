@@ -388,9 +388,10 @@ fn a_damaged_last_run_releases_everything_the_open_acquired() {
 fn an_unprojected_wal_tail_reseeds_and_keeps_the_wal() {
     let (dir, db, a) = setup("unprojected");
     drop(db);
-    let mut cfg = config();
-    cfg.cdc.segment_size_bytes = 1024;
+    let cfg = config();
     let db = Database::open(&dir, cfg.clone()).unwrap();
+    db.update_cdc_config(|cdc| cdc.segment_size_bytes = 1024)
+        .unwrap();
     for (name, mode) in [("g", ViewRefreshMode::Sync), ("h", ViewRefreshMode::Async)] {
         db.create_materialized_view(name, SUMS, mode).unwrap();
     }
@@ -561,10 +562,11 @@ fn a_failed_drop_is_either_undone_or_recoverable() {
 fn a_checkpoint_releases_exactly_the_history_before_it() {
     let dir = std::env::temp_dir().join(format!("fdb_vckpt_gc_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
-    let mut cfg = config();
-    // Every commit gets a segment of its own.
-    cfg.cdc.segment_size_bytes = 1024;
+    let cfg = config();
     let db = Arc::new(Database::open(&dir, cfg).unwrap());
+    // Every commit gets a segment of its own.
+    db.update_cdc_config(|cdc| cdc.segment_size_bytes = 1024)
+        .unwrap();
     let columns = vec![
         ColumnDef::new("k", DataType::Int64, false),
         ColumnDef::new("v", DataType::Int64, false),

@@ -219,6 +219,8 @@ fn handle_dot_command(session: &mut SqlSession, cmd: &str, show_timing: &mut boo
                  \x20 .quit / .exit     Exit REPL\n\
                  \n\
                  SQL statements end with ';'. Supports CREATE/ALTER/DROP TABLE (PRIMARY KEY, UNIQUE),\n\
+                 ALTER DATABASE SET/RESET CDC, ALTER TABLE ... ENABLE/DISABLE CDC | SET/RESET CDC RETENTION,\n\
+                 ALTER MATERIALIZED VIEW ... SET/RESET CDC RETENTION, SHOW CDC CONFIG/OBJECTS,\n\
                  CREATE [UNIQUE] INDEX, DROP INDEX,\n\
                  CREATE MATERIALIZED VIEW [IF NOT EXISTS] name [REFRESH SYNC | REFRESH ASYNC] AS query,\n\
                  DROP [MATERIALIZED] VIEW [IF EXISTS] name,\n\

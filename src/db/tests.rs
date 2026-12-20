@@ -1,5 +1,6 @@
 use super::*;
 mod adversarial;
+mod cdc_phase6d;
 mod view_checkpoint;
 mod view_replication;
 
@@ -1064,7 +1065,7 @@ fn resident_sweep_hints_rows_migrated_by_another_transactions_split() {
 
     // Use the internal transaction state so the worker can be started only
     // after arranging the exact migration and the first, pre-commit sweep.
-    let mut writer = TxnState::new(db.txn_mgr.begin(), db.records_deltas());
+    let mut writer = TxnState::new(db.txn_mgr.begin(), db.cdc.recording_policy());
     for _ in 0..11 {
         writer
             .insert(&db, tid, vec![Value::VarChar("w".repeat(400))])
@@ -1359,16 +1360,14 @@ fn crash_case_c2_durable_wal_commit_before_stage3_cdc_append_projects_on_reopen(
     let dir = std::env::temp_dir().join(format!("fdb_cdc_c2_hook_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let cfg = DbConfig {
-        cdc: CdcConfig {
-            enabled: true,
-            ..CdcConfig::default()
-        },
         sync_on_commit: true,
         ..Default::default()
     };
 
     let (tid, ts1, ts2) = {
         let db = Database::open(&dir, cfg.clone()).unwrap();
+        db.update_cdc_config(|cdc| cdc.capture = crate::CdcCaptureMode::AllTables)
+            .unwrap();
         let tid = db
             .create_table(
                 "events",
@@ -1414,16 +1413,14 @@ fn stage3_cdc_append_failure_leaves_no_silent_mid_stream_gap() {
     let dir = std::env::temp_dir().join(format!("fdb_cdc_stage3_fail_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let cfg = DbConfig {
-        cdc: CdcConfig {
-            enabled: true,
-            ..CdcConfig::default()
-        },
         sync_on_commit: true,
         ..Default::default()
     };
 
     let (tid, rows, ts_t, ts_next) = {
         let db = Database::open(&dir, cfg.clone()).unwrap();
+        db.update_cdc_config(|cdc| cdc.capture = crate::CdcCaptureMode::AllTables)
+            .unwrap();
         let tid = db
             .create_table(
                 "events",
@@ -1525,16 +1522,14 @@ fn recovery_still_materialises_the_cdc_frames_the_log_is_missing() {
     let dir = std::env::temp_dir().join(format!("fdb_cdc_tail_floor_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let cfg = DbConfig {
-        cdc: CdcConfig {
-            enabled: true,
-            ..CdcConfig::default()
-        },
         sync_on_commit: true,
         ..DbConfig::default()
     };
 
     let (tid, row_skipped, ts_projected, ts_skipped) = {
         let db = Database::open(&dir, cfg.clone()).unwrap();
+        db.update_cdc_config(|cdc| cdc.capture = crate::CdcCaptureMode::AllTables)
+            .unwrap();
         let tid = db
             .create_table(
                 "events",
@@ -1609,10 +1604,6 @@ fn slot_creation_drains_commits_that_already_decided_not_to_record_cdc() {
             &dir,
             DbConfig {
                 sync_on_commit: true,
-                cdc: CdcConfig {
-                    enabled: false,
-                    ..CdcConfig::default()
-                },
                 ..DbConfig::default()
             },
         )
@@ -1742,15 +1733,13 @@ fn committed_with_degraded_cdc_still_finishes_the_transaction() {
     let db = Database::open(
         &dir,
         DbConfig {
-            cdc: CdcConfig {
-                enabled: true,
-                ..CdcConfig::default()
-            },
             sync_on_commit: true,
             ..Default::default()
         },
     )
     .unwrap();
+    db.update_cdc_config(|cdc| cdc.capture = crate::CdcCaptureMode::AllTables)
+        .unwrap();
     let tid = db
         .create_table(
             "events",
@@ -1823,14 +1812,12 @@ fn stage3_cdc_append_panic_resolves_the_slot_without_poisoning_the_sequencer() {
     let dir = std::env::temp_dir().join(format!("fdb_cdc_panic_seq_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let cfg = DbConfig {
-        cdc: CdcConfig {
-            enabled: true,
-            ..CdcConfig::default()
-        },
         sync_on_commit: true,
         ..Default::default()
     };
     let db = Database::open(&dir, cfg.clone()).unwrap();
+    db.update_cdc_config(|cdc| cdc.capture = crate::CdcCaptureMode::AllTables)
+        .unwrap();
     let tid = db
         .create_table(
             "events",
@@ -1938,14 +1925,12 @@ fn a_panic_poisoning_the_cdc_log_degrades_it_instead_of_wedging_the_database() {
     let dir = std::env::temp_dir().join(format!("fdb_cdc_poison_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let cfg = DbConfig {
-        cdc: CdcConfig {
-            enabled: true,
-            ..CdcConfig::default()
-        },
         sync_on_commit: true,
         ..Default::default()
     };
     let db = Database::open(&dir, cfg.clone()).unwrap();
+    db.update_cdc_config(|cdc| cdc.capture = crate::CdcCaptureMode::AllTables)
+        .unwrap();
     let tid = db
         .create_table(
             "events",
@@ -2039,16 +2024,14 @@ fn failed_ddl_catalog_install_degrades_cdc_instead_of_dropping_the_event() {
     let dir = std::env::temp_dir().join(format!("fdb_cdc_ddl_install_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let cfg = DbConfig {
-        cdc: CdcConfig {
-            enabled: true,
-            ..CdcConfig::default()
-        },
         sync_on_commit: true,
         ..Default::default()
     };
 
     let (tid, ddl_ts, txn_ts) = {
         let db = Database::open(&dir, cfg.clone()).unwrap();
+        db.update_cdc_config(|cdc| cdc.capture = crate::CdcCaptureMode::AllTables)
+            .unwrap();
         let tid = db
             .create_table(
                 "evolve",
@@ -2133,10 +2116,6 @@ fn deltas_are_not_buffered_when_nothing_can_consume_them() {
         DbConfig {
             page_size: 8192,
             sync_on_commit: false,
-            cdc: CdcConfig {
-                enabled: false,
-                ..CdcConfig::default()
-            },
             ..DbConfig::default()
         },
     )
@@ -2148,7 +2127,7 @@ fn deltas_are_not_buffered_when_nothing_can_consume_them() {
         )
         .unwrap();
     assert!(
-        !db.records_deltas(),
+        !db.cdc.should_record(),
         "cdc is disabled and there is no slot or view to consume deltas"
     );
 
@@ -2159,8 +2138,9 @@ fn deltas_are_not_buffered_when_nothing_can_consume_them() {
         seed.inner.pending_deltas.is_empty(),
         "two inserts buffered logical deltas nothing can consume"
     );
-    assert!(seed.inner.dropped_deltas);
-    assert_eq!(seed.inner.delta_rows, 2, "the drops are still counted");
+    assert!(seed.inner.dropped_delta_tables.contains(&tid));
+    assert_eq!(seed.inner.mutated_rows, 2, "the drops are still counted");
+    assert_eq!(seed.inner.buffered_delta_rows, 0);
     assert_eq!(seed.inner.delta_bytes, 0);
     seed.commit().unwrap();
 
@@ -2172,7 +2152,8 @@ fn deltas_are_not_buffered_when_nothing_can_consume_them() {
         "an update (retraction + insertion) and a delete buffered logical deltas \
          nothing can consume"
     );
-    assert_eq!(txn.inner.delta_rows, 3);
+    assert_eq!(txn.inner.mutated_rows, 3);
+    assert_eq!(txn.inner.buffered_delta_rows, 0);
     txn.commit().unwrap();
 
     let snap = db.begin_txn();
@@ -2575,15 +2556,15 @@ fn async_view_behind_retention(
         &dir,
         DbConfig {
             sync_on_commit: true,
-            cdc: CdcConfig {
-                enabled: true,
-                segment_size_bytes: 512,
-                max_retention_bytes: 2048,
-                ..CdcConfig::default()
-            },
             ..Default::default()
         },
     )
+    .unwrap();
+    db.update_cdc_config(|cdc| {
+        cdc.capture = crate::CdcCaptureMode::AllTables;
+        cdc.segment_size_bytes = 512;
+        cdc.max_retention_bytes = 2048;
+    })
     .unwrap();
     let table = db
         .create_table(
@@ -4800,9 +4781,10 @@ fn panicking_cdc_enrollment_releases_its_pending_count() {
 #[test]
 fn ddl_frontier_does_not_pass_the_ddl_before_its_cdc_frame() {
     let dir = a4_dir("ddl_frontier");
-    let mut cfg = DbConfig::default();
-    cfg.cdc.enabled = true;
+    let cfg = DbConfig::default();
     let db = Arc::new(Database::open(&dir, cfg).unwrap());
+    db.update_cdc_config(|cdc| cdc.capture = crate::CdcCaptureMode::AllTables)
+        .unwrap();
     let seen = Arc::new(Mutex::new(None));
     {
         let seen = Arc::clone(&seen);

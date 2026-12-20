@@ -4,11 +4,17 @@ use crate::cdc::codec::{
 };
 
 const MAX_BLOCK: usize = 256 * 1024 * 1024;
-/// Identity, commit timestamp, transaction, total length and a checksum of those.
-const HEADER: usize = 52;
+/// Identity, commit timestamp, transaction, wall time, total length and a checksum of those.
+const HEADER: usize = 60;
 /// Block count, total length and a checksum of everything before it.
 const TRAILER: usize = 16;
 const MIN_COMMIT: u64 = (HEADER + 4 + 24 + TRAILER) as u64;
+
+pub(super) struct CommitHeader {
+    pub ts: u64,
+    pub wall_time_ms: u64,
+    pub total: u64,
+}
 const WRITE_BUFFER: usize = 256 * 1024;
 const READ_BUFFER: usize = 64 * 1024;
 
@@ -122,12 +128,19 @@ impl<'a> Sink<'a> {
 
     /// Append one commit and return its length, zero if the delta is logically empty. `None`
     /// if it needs more than `cap` bytes. The caller rewinds in that case and after an error.
-    pub fn commit(&mut self, item: &Output, cap: u64, stop: &AtomicBool) -> Result<Option<u64>> {
+    pub fn commit(
+        &mut self,
+        item: &Output,
+        wall_time_ms: u64,
+        cap: u64,
+        stop: &AtomicBool,
+    ) -> Result<Option<u64>> {
         let start = self.end();
         let mut header = [0; HEADER];
         header[..24].copy_from_slice(&self.binding.identity(b"FVCM"));
         header[24..32].copy_from_slice(&item.ts.to_le_bytes());
         header[32..40].copy_from_slice(&item.txn.0.to_le_bytes());
+        header[40..48].copy_from_slice(&wall_time_ms.to_le_bytes());
         let mut crc = 0;
         let mut blocks = 0u32;
         let mut scan = item.delta.scan_all(stop)?;
@@ -169,9 +182,9 @@ impl<'a> Sink<'a> {
             return Ok(Some(0));
         }
         let total = self.end() - start + TRAILER as u64;
-        header[40..48].copy_from_slice(&total.to_le_bytes());
-        let sum = crc32c(&header[..48]);
-        header[48..].copy_from_slice(&sum.to_le_bytes());
+        header[48..56].copy_from_slice(&total.to_le_bytes());
+        let sum = crc32c(&header[..56]);
+        header[56..].copy_from_slice(&sum.to_le_bytes());
         self.reserve(TRAILER)?;
         let from = self.buf.len();
         self.buf.extend(blocks.to_le_bytes());
@@ -260,19 +273,24 @@ impl Window<'_> {
         Ok(&self.buf.bytes[from..from + n])
     }
 
-    /// Commit timestamp and total length of the commit at `at`.
-    pub fn header(&mut self, at: u64) -> Result<(u64, u64)> {
+    /// Commit timestamp, wall clock timestamp, and total length of the commit at `at`.
+    pub fn header(&mut self, at: u64) -> Result<CommitHeader> {
         let identity = self.binding.identity(b"FVCM");
         let h = self.get(at, HEADER)?;
-        let valid = h[..24] == identity && crc32c(&h[..48]).to_le_bytes() == h[48..];
-        let (ts, txn, total) = (u64_at(h, 24), u64_at(h, 32), u64_at(h, 40));
+        let valid = h[..24] == identity && crc32c(&h[..56]).to_le_bytes() == h[56..];
+        let (ts, txn, wall_time_ms, total) =
+            (u64_at(h, 24), u64_at(h, 32), u64_at(h, 40), u64_at(h, 48));
         if !valid || txn == TxnId::NONE.0 {
             return Err(corrupt(self.path, at, "view commit identity mismatch"));
         }
         if total < MIN_COMMIT || total > self.len - at {
             return Err(corrupt(self.path, at, "invalid view commit length"));
         }
-        Ok((ts, total))
+        Ok(CommitHeader {
+            ts,
+            wall_time_ms,
+            total,
+        })
     }
 
     /// Verify one commit and hand each of its batches to `visit`, if there is one. The caller
@@ -282,7 +300,7 @@ impl Window<'_> {
         at: u64,
         mut visit: Option<&mut dyn FnMut(ExecBatch) -> Result<()>>,
     ) -> Result<TxnId> {
-        let (_, total) = self.header(at)?;
+        let total = self.header(at)?.total;
         let path = self.path;
         let header: [u8; HEADER] = self.get(at, HEADER)?.try_into().unwrap();
         let end = at + total - TRAILER as u64;
@@ -440,6 +458,7 @@ mod tests {
         let mut out = binding.identity(b"FVCM").to_vec();
         out.extend(ts.to_le_bytes());
         out.extend(txn.to_le_bytes());
+        out.extend(1_700_000_000_000u64.to_le_bytes());
         out.extend(total.to_le_bytes());
         out.extend(crc32c(&out).to_le_bytes());
         let header = out.clone();
@@ -467,14 +486,17 @@ mod tests {
             delta: factory.empty_snapshot(binding.schema.clone()),
         };
         let mut sink = Sink::new(&binding, path.clone(), 0).unwrap();
-        let a = sink.commit(&big, u64::MAX, &stop).unwrap().unwrap();
-        assert_eq!(sink.commit(&none, u64::MAX, &stop).unwrap(), Some(0));
+        let a = sink.commit(&big, 1_000, u64::MAX, &stop).unwrap().unwrap();
+        assert_eq!(sink.commit(&none, 1_000, u64::MAX, &stop).unwrap(), Some(0));
         // Too large by a byte, then exactly large enough.
-        let b = sink.commit(&small, u64::MAX, &stop).unwrap().unwrap();
+        let b = sink
+            .commit(&small, 2_000, u64::MAX, &stop)
+            .unwrap()
+            .unwrap();
         sink.rewind(a);
-        assert_eq!(sink.commit(&small, b - 1, &stop).unwrap(), None);
+        assert_eq!(sink.commit(&small, 2_000, b - 1, &stop).unwrap(), None);
         sink.rewind(a);
-        assert_eq!(sink.commit(&small, b, &stop).unwrap(), Some(b));
+        assert_eq!(sink.commit(&small, 2_000, b, &stop).unwrap(), Some(b));
         sink.finish().unwrap();
         assert_eq!(fs::metadata(&path).unwrap().len(), a + b);
         let weight = |n: i64| {
@@ -493,9 +515,11 @@ mod tests {
         );
         // A commit that is abandoned after it reached the file leaves no trace.
         let mut sink = Sink::new(&binding, path.clone(), a).unwrap();
-        assert_eq!(sink.commit(&big, 1 << 20, &stop).unwrap(), None);
+        assert_eq!(sink.commit(&big, 2_000, 1 << 20, &stop).unwrap(), None);
         sink.rewind(a);
-        sink.commit(&small, u64::MAX, &stop).unwrap().unwrap();
+        sink.commit(&small, 2_000, u64::MAX, &stop)
+            .unwrap()
+            .unwrap();
         sink.finish().unwrap();
         assert_eq!(fs::metadata(&path).unwrap().len(), a + b);
         assert_eq!(read(&binding, &path, a, a + b).unwrap().1, 10);
@@ -510,7 +534,12 @@ mod tests {
         let stop = AtomicBool::new(false);
         let mut sink = Sink::new(&binding, path.clone(), 0).unwrap();
         let len = sink
-            .commit(&output(&factory, &binding.schema, 5, 9), u64::MAX, &stop)
+            .commit(
+                &output(&factory, &binding.schema, 5, 9),
+                5_000,
+                u64::MAX,
+                &stop,
+            )
             .unwrap()
             .unwrap();
         sink.finish().unwrap();
@@ -613,8 +642,12 @@ mod tests {
         let mut sink = Sink::new(&binding, seg.file.path.clone(), 0).unwrap();
         for ts in [5, 8] {
             let item = output(&factory, &binding.schema, ts, 4);
-            let len = sink.commit(&item, u64::MAX, &stop).unwrap().unwrap();
-            seg.push(ts, len);
+            let wall_ms = ts * 1_000;
+            let len = sink
+                .commit(&item, wall_ms, u64::MAX, &stop)
+                .unwrap()
+                .unwrap();
+            seg.push(ts, wall_ms, len);
         }
         sink.finish().unwrap();
         let good = Manifest {

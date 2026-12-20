@@ -213,10 +213,11 @@ fn open(label: &str, memory: usize) -> (PathBuf, Arc<Database>, SqlSession) {
         sync_on_commit: false,
         ..DbConfig::default()
     };
-    config.cdc.enabled = true;
     config.exec.memory_limit_bytes = memory;
     config.exec.worker_threads = 2;
     let db = Arc::new(Database::open(&dir, config).unwrap());
+    db.update_cdc_config(|cdc| cdc.capture = fdb::CdcCaptureMode::AllTables)
+        .unwrap();
     let mut session = SqlSession::new(Arc::clone(&db));
     for sql in [
         "CREATE TABLE a (k BIGINT, v BIGINT NOT NULL, s VARCHAR)",

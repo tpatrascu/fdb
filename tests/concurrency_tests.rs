@@ -1399,9 +1399,10 @@ fn scoped_replicas_stay_exact_under_rotation_gc_checkpoints_and_slot_churn() {
     const WRITERS: i64 = 3;
     const COMMITS: i64 = 120;
     let dir = test_dir("scoped_churn");
-    let mut cfg = DbConfig::default();
-    cfg.cdc.segment_size_bytes = 4096;
+    let cfg = DbConfig::default();
     let db = Arc::new(Database::open(&dir, cfg).unwrap());
+    db.update_cdc_config(|cdc| cdc.segment_size_bytes = 4096)
+        .unwrap();
     let t = db
         .create_table(
             "t",
@@ -1548,9 +1549,10 @@ fn view_checkpoints_race_commits_ddl_and_vacuum() {
     const COMMITS: i64 = 150;
     let dir = test_dir("view_checkpoint_races");
     let mut cfg = DbConfig::default();
-    cfg.cdc.segment_size_bytes = 8192;
     cfg.exec.view_checkpoint_delta_bytes = 16 * 1024;
     let db = Arc::new(Database::open(&dir, cfg.clone()).unwrap());
+    db.update_cdc_config(|cdc| cdc.segment_size_bytes = 8192)
+        .unwrap();
     let t = db
         .create_table(
             "t",
@@ -1787,13 +1789,16 @@ fn view_slots_stay_exact_under_concurrent_commits_checkpoints_and_enrollment() {
     use std::time::Duration;
     for mode in [ViewRefreshMode::Sync, ViewRefreshMode::Async] {
         let dir = test_dir(&format!("view_slot_storm_{mode:?}"));
-        let mut cfg = DbConfig {
+        let cfg = DbConfig {
             sync_on_commit: false,
             ..Default::default()
         };
-        cfg.cdc.segment_size_bytes = 4096;
-        cfg.cdc.view_max_retention_bytes = 64 << 20;
         let db = Arc::new(Database::open(&dir, cfg.clone()).unwrap());
+        db.update_cdc_config(|cdc| {
+            cdc.segment_size_bytes = 4096;
+            cdc.view_max_retention_bytes = 64 << 20;
+        })
+        .unwrap();
         let columns = ["k", "v"].map(|c| ColumnDef::new(c, DataType::Int64, false));
         let t = db.create_table("t", columns.to_vec()).unwrap();
         db.create_materialized_view("v", "SELECT k, SUM(v) AS s FROM t GROUP BY k", mode)
@@ -1910,4 +1915,160 @@ fn view_slots_stay_exact_under_concurrent_commits_checkpoints_and_enrollment() {
         Database::open(&dir, cfg).unwrap();
         std::fs::remove_dir_all(dir).unwrap();
     }
+}
+
+/// Phase 6D concurrency stress: concurrent writers on watched and unwatched tables racing
+/// `DROP MATERIALIZED VIEW`, `CREATE MATERIALIZED VIEW`, `set_cdc_config`,
+/// `set_table_cdc_retention`, `create_cdc_slot`, `drop_cdc_slot`, `checkpoint_view`,
+/// `Database::checkpoint`, and compaction — zero deadlocks, zero panics, and exact post-restart
+/// verification.
+#[test]
+fn phase6d_selective_cdc_config_drop_and_compaction_concurrency() {
+    let dir = test_dir("phase6d_concurrency");
+    let cfg = DbConfig {
+        page_size: 16_384,
+        sync_on_commit: false,
+        group_commit: fdb::GroupCommitConfig {
+            enabled: true,
+            max_delay_us: 100,
+            max_batch_size: 8,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let db = Arc::new(Database::open(&dir, cfg.clone()).unwrap());
+    let t_watched = db
+        .create_table(
+            "watched",
+            vec![
+                ColumnDef::new("id", DataType::Int64, false),
+                ColumnDef::new("payload", DataType::VarChar, false),
+            ],
+        )
+        .unwrap();
+    let t_unwatched = db
+        .create_table(
+            "unwatched",
+            vec![
+                ColumnDef::new("id", DataType::Int64, false),
+                ColumnDef::new("payload", DataType::VarChar, false),
+            ],
+        )
+        .unwrap();
+    db.update_cdc_config(|c| {
+        c.segment_size_bytes = 2048;
+        c.max_retention_bytes = 4 * 1024 * 1024;
+    })
+    .unwrap();
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let barrier = Arc::new(std::sync::Barrier::new(5));
+
+    // Writer 1: watched table (tolerates `CdcConsumerRaced` when views/slots come and go).
+    let db1 = Arc::clone(&db);
+    let b1 = Arc::clone(&barrier);
+    let s1 = Arc::clone(&stop);
+    let w_watched = thread::spawn(move || {
+        b1.wait();
+        let mut i = 0i64;
+        while !s1.load(Ordering::Acquire) {
+            let mut tx = db1.begin_txn();
+            tx.insert(
+                t_watched,
+                vec![Value::Int64(i), Value::VarChar("w".repeat(120))],
+            )
+            .unwrap();
+            match tx.commit() {
+                Ok(_) | Err(fdb::Error::CdcConsumerRaced { .. }) => {}
+                Err(e) => panic!("watched writer failed: {e:?}"),
+            }
+            i += 1;
+        }
+    });
+
+    // Writer 2: unwatched table (should rarely/never race unless `AllTables` flips).
+    let db2 = Arc::clone(&db);
+    let b2 = Arc::clone(&barrier);
+    let s2 = Arc::clone(&stop);
+    let w_unwatched = thread::spawn(move || {
+        b2.wait();
+        let mut i = 0i64;
+        while !s2.load(Ordering::Acquire) {
+            let mut tx = db2.begin_txn();
+            tx.insert(
+                t_unwatched,
+                vec![Value::Int64(i), Value::VarChar("u".repeat(120))],
+            )
+            .unwrap();
+            match tx.commit() {
+                Ok(_) | Err(fdb::Error::CdcConsumerRaced { .. }) => {}
+                Err(e) => panic!("unwatched writer failed: {e:?}"),
+            }
+            i += 1;
+        }
+    });
+
+    // Thread 3: repeatedly creates, checkpoints, and drops Sync/Async views on `t_watched`.
+    let db3 = Arc::clone(&db);
+    let b3 = Arc::clone(&barrier);
+    let view_churn = thread::spawn(move || {
+        b3.wait();
+        for round in 0..10 {
+            let mode = if round % 2 == 0 {
+                fdb::ViewRefreshMode::Sync
+            } else {
+                fdb::ViewRefreshMode::Async
+            };
+            let _ = db3.create_materialized_view("churn_v", "SELECT id FROM watched", mode);
+            let _ = db3.checkpoint_view("churn_v");
+            let _ = db3.drop_view("churn_v");
+        }
+    });
+
+    // Thread 4: toggles per-table retention, explicit capture, slots, and checkpoints.
+    let db4 = Arc::clone(&db);
+    let b4 = Arc::clone(&barrier);
+    let cfg_churn = thread::spawn(move || {
+        b4.wait();
+        for round in 0..10 {
+            let secs = if round % 2 == 0 { Some(3600) } else { None };
+            let _ = db4.set_table_cdc_retention(
+                t_watched,
+                secs.map(|s| fdb::CdcRetentionOverride {
+                    min_retention_secs: None,
+                    max_retention_secs: Some(s),
+                    max_retention_bytes: Some(16_384),
+                }),
+            );
+            if let Ok((slot, snap)) = db4.create_cdc_slot_with_snapshot(
+                "churn_slot",
+                fdb::CdcSubscription::tables([t_watched]),
+            ) {
+                let _ = snap.scan(|_, _| Ok(())).and_then(|d| d.complete());
+                let _ = db4.drop_cdc_slot("churn_slot", slot.generation);
+            }
+            let _ = db4.checkpoint();
+        }
+    });
+
+    barrier.wait();
+    view_churn.join().unwrap();
+    cfg_churn.join().unwrap();
+    stop.store(true, Ordering::Release);
+    w_watched.join().unwrap();
+    w_unwatched.join().unwrap();
+
+    // Return to clean Auto state, verify scope settles to None, checkpoint & reopen cleanly.
+    let _ = db.drop_view("churn_v");
+    db.update_cdc_config(|c| c.capture = fdb::CdcCaptureMode::Auto)
+        .unwrap();
+    assert_eq!(db.cdc_recording_scope(), fdb::CdcRecordingScope::None);
+    db.checkpoint().unwrap();
+    drop(Arc::into_inner(db).unwrap());
+
+    let reopened = Database::open(&dir, cfg).unwrap();
+    assert!(!reopened.cdc_stats().degraded);
+    assert_eq!(reopened.cdc_recording_scope(), fdb::CdcRecordingScope::None);
+    drop(reopened);
+    std::fs::remove_dir_all(dir).unwrap();
 }

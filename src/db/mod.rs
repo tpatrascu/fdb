@@ -19,7 +19,7 @@ use crate::btree::{
     point_get, point_get_with_sweeper, row_has_live_key, split_table_morsels, sweep_table_hints,
     undo_row, update_row, vacuum_table_with_sweeper,
 };
-use crate::cdc::codec::{encode_cdc_entry, pack_frame_entries};
+use crate::cdc::codec::{encode_cdc_entry, frame_table_bytes, pack_frame_entries};
 use crate::cdc::log::CdcAppendTicket;
 use crate::cdc::reader::{AdmittedCdcBatch, AdmittedReadOutcome};
 use crate::cdc::{
@@ -107,8 +107,6 @@ pub struct DbConfig {
     pub group_commit: GroupCommitConfig,
     /// Unified execution configuration (vectorized batch sizing, scan chunking, parallel workers, memory & spill budgets).
     pub exec: ExecutionConfig,
-    /// Logical Z-set CDC log configuration (`<db_dir>/cdc/`). Disabled by default.
-    pub cdc: CdcConfig,
 }
 
 impl Default for DbConfig {
@@ -121,7 +119,6 @@ impl Default for DbConfig {
             hint_sweeper: HintSweeperConfig::default(),
             group_commit: GroupCommitConfig::default(),
             exec: ExecutionConfig::default(),
-            cdc: CdcConfig::default(),
         }
     }
 }
@@ -204,6 +201,8 @@ struct CatalogState {
     /// The durable definition of every registered view. An entry joins or leaves together with
     /// its registration, right after the catalog image that says so was queued in the WAL.
     views_catalog: Vec<ViewCatalogEntry>,
+    /// Persisted internal CDC configuration stored inside `CatalogData` (Page 1).
+    cdc_config: CdcConfig,
 }
 
 pub struct Database {
@@ -244,27 +243,6 @@ pub struct Database {
     view_checkpoints: Arc<ViewCheckpointer>,
     view_recovery: Mutex<ViewRecoveryStats>,
     spine_compactions: Arc<AtomicU64>,
-    /// Monotonic latch: `true` once anything in this process could ever consume logical Z-set
-    /// deltas (`cdc.enabled`, a durable slot, or a registered materialized
-    /// view). Transactions that begin while it is `false` skip buffering `pending_deltas`
-    /// entirely, which is what keeps a bulk load from holding a second copy of every mutated
-    /// row for a consumer that does not exist.
-    ///
-    /// **Never cleared.** Dropping the last slot or view only reverts to the unconditional
-    /// always-record behaviour, which is always safe; clearing it would reintroduce the skip for
-    /// transactions that may still race a *new* consumer.
-    ///
-    /// Armed strictly *before* the new consumer becomes visible, and read once per transaction
-    /// at `begin`. `SeqCst` on both sides: the orderings that matter here are against the
-    /// mutex-protected consumer registries (`CdcLog::inner`, `ViewRegistry::inner`), not against
-    /// this flag alone, and a commit-path flag whose cost is one uncontended atomic load per
-    /// transaction has no reason to trade reasoning clarity for a weaker ordering.
-    ///
-    /// Arming before publishing the consumer is necessary but not sufficient: a transaction that
-    /// began earlier has already latched `false`. `TxnState::commit` closes that window by
-    /// failing such a transaction closed with [`Error::CdcConsumerRaced`] -- see
-    /// [`Database::create_cdc_slot_with_snapshot`].
-    delta_recording_armed: AtomicBool,
     last_recovery: Option<RecoveryResult>,
     /// One-shot test hook fired inside `vacuum`'s index maintenance exclusion, between the
     /// liveness decision for an index and the prune that acts on it. Mirrors
@@ -435,7 +413,6 @@ impl Database {
     pub fn open(dir: impl AsRef<Path>, mut config: DbConfig) -> Result<Self> {
         validate_page_size(config.page_size)?;
         config.exec.validate()?;
-        config.cdc.validate()?;
         let dir = dir.as_ref().to_path_buf();
         std::fs::create_dir_all(&dir)?;
         let directory_lock = OpenOptions::new()
@@ -459,9 +436,9 @@ impl Database {
             config.page_size = stored_page_size(&data_path, &wal_path)?;
         }
 
-        // Open and sanitize `<db_dir>/cdc/` before WAL recovery so any torn `.clog` tail
-        // is truncated cleanly prior to projecting the WAL logical tail.
-        let cdc = Arc::new(CdcLog::open(dir.join("cdc"), config.cdc.clone())?);
+        // Phase 1: open and sanitize `<db_dir>/cdc/` without catalog config so any torn `.clog`
+        // tail is truncated cleanly before WAL recovery and before GC or coverage reconciliation.
+        let cdc = Arc::new(CdcLog::open_sanitized(dir.join("cdc"))?);
         let cdc_last_ts = cdc.last_commit_ts();
 
         let (disk_raw, created) = DiskManager::open_or_create(&data_path, config.page_size)?;
@@ -484,35 +461,31 @@ impl Database {
             disk.write_page_prechecksummed(PageId::CATALOG, &cat_buf)?;
             disk.sync()?;
             File::open(&dir)?.sync_all()?;
+            cdc.apply_config(cat.cdc_config.clone());
             (None, meta, cat)
         } else {
             let rec = recover(&disk, &wal, cdc_last_ts)?;
             let meta = MetaPageData::read_from(&disk.read_page(PageId::META)?)?;
             let cat = CatalogData::read_from(&disk.read_page(PageId::CATALOG)?)?;
+            // Phase 2: install the durable catalog CDC config, schemas, and transitive view pins
+            // BEFORE coverage reconciliation, discard, or WAL projection.
+            cdc.apply_config(cat.cdc_config.clone());
             for entry in &cat.tables {
                 cdc.register_table_schema(&entry.schema);
             }
-            // Before anything can rotate or collect a segment: views of either mode keep their
-            // history and recording on. Their real cuts replace the zeros in `recover_views`.
             for view in &cat.views {
-                cdc.pin_view_checkpoint(view.view_id, 0);
+                let tables = transitive_catalog_source_tables(&cat.views, view.view_id);
+                if !tables.is_empty() {
+                    cdc.pin_view_checkpoint(view.view_id, 0, &tables);
+                }
             }
             cdc.discard_after(rec.committed_head)?;
             cdc.resolve_history(rec.committed_head, rec.cdc_flushed_commit_ts)?;
             // Project the WAL logical tail `(cdc_last_ts, wal_latest_ts]` into `CdcLog`.
             //
-            // A projection failure must never escape `open()`: the transactions involved are
-            // already durably committed, so propagating the error would make the database
-            // permanently unopenable (no checkpoint can run to truncate the offending WAL
-            // records, and disabling CDC would not help). Instead the CDC log is marked
-            // degraded and the failure is classified:
-            //   * `Error::Io` is retryable (e.g. ENOSPC): stop projecting so the remaining
-            //     frames stay in `wal.log` for a later reopen to pick up.
-            //   * anything else is a permanent per-frame defect: skip that one frame and keep
-            //     projecting the later ones (their `commit_ts` are strictly larger, so
-            //     `append_recovered`'s monotonicity requirement still holds). The loop therefore
-            //     uses `append_recovered`, which -- unlike the live commit path's
-            //     `append_committed` -- does not refuse once the log is degraded.
+            // Bound projected frames by hard `MAX_FRAME_PAYLOAD_LEN` rather than the soft
+            // `cat.cdc_config.max_txn_frame_bytes` so lowering the soft cap after committing a
+            // large WAL frame never breaks crash projection.
             let mut projected = false;
             for frame in &rec.recovered_cdc_frames {
                 let (commit_ts, outcome) = match frame {
@@ -525,7 +498,14 @@ impl Database {
                             continue;
                         }
                         let outcome = pack_frame_entries(chunks).and_then(|payload| {
-                            check_cdc_frame_fits(&config.cdc, payload.len())?;
+                            if payload.len() > MAX_FRAME_PAYLOAD_LEN {
+                                return Err(Error::Unsupported(format!(
+                                    "recovered CDC frame is {} bytes, exceeding hard segment \
+                                     limit {MAX_FRAME_PAYLOAD_LEN}",
+                                    payload.len()
+                                )));
+                            }
+                            frame_table_bytes(&payload)?;
                             cdc.append_recovered(*commit_ts, *txn_id, &payload)
                         });
                         (*commit_ts, outcome)
@@ -536,7 +516,14 @@ impl Database {
                         }
                         let outcome = pack_frame_entries(std::slice::from_ref(payload)).and_then(
                             |frame_payload| {
-                                check_cdc_frame_fits(&config.cdc, frame_payload.len())?;
+                                if frame_payload.len() > MAX_FRAME_PAYLOAD_LEN {
+                                    return Err(Error::Unsupported(format!(
+                                        "recovered DDL CDC frame is {} bytes, exceeding hard \
+                                         segment limit {MAX_FRAME_PAYLOAD_LEN}",
+                                        frame_payload.len()
+                                    )));
+                                }
+                                frame_table_bytes(&frame_payload)?;
                                 cdc.append_recovered(*commit_ts, TxnId::NONE, &frame_payload)
                             },
                         );
@@ -547,12 +534,6 @@ impl Database {
                     Ok(()) => projected = true,
                     Err(err) => {
                         let retryable = matches!(err, Error::Io(_));
-                        // Block later live appends only while frames are still waiting in
-                        // `wal.log` for a reopen to re-project -- i.e. for the retryable case
-                        // that stops the loop below. A permanently skipped frame is an
-                        // acknowledged gap that later frames have already been appended past,
-                        // so refusing every subsequent commit would wedge writes for the rest
-                        // of the session without protecting anything.
                         if !retryable {
                             cdc.record_permanent_gap(commit_ts)?;
                         }
@@ -658,17 +639,15 @@ impl Database {
 
         let next_publish_ts = txn_mgr.watermarks().1;
 
-        // Every commit of this session records a frame when recording is on at open (the
-        // configuration or a durable slot). If the log has never recorded one, history is
-        // therefore complete from the next commit, which a slot created later relies on (F-003).
+        // Every commit of this session records frames for enabled objects at open (the
+        // persisted catalog config, durable base slots, or cataloged views). Reconcile floors so
+        // a frameless commit right after open is not misclassified as missing history (F-003).
         let committed_head = txn_mgr.latest_commit_ts();
         cdc.note_empty_commit(committed_head);
         if cdc.should_record() {
-            cdc.note_recording_armed_at(txn_mgr.latest_commit_ts())?;
+            cdc.note_recording_armed_at(committed_head)?;
         }
 
-        // Covers `cdc.enabled`, the durable slots and, through their pins, the catalog's views.
-        let delta_recording_armed = AtomicBool::new(cdc.should_record());
         let views = Arc::new(ViewRegistry::new());
         let commit_ddl_gate = Arc::new(RwLock::new(()));
         let view_checkpoints = Arc::new(ViewCheckpointer::new(
@@ -683,6 +662,7 @@ impl Database {
         ));
         let exec_pool = Arc::new(ExecThreadPool::new(config.exec.worker_threads));
 
+        let has_age_retention = catalog_data.cdc_config.has_age_retention();
         let db = Self {
             hint_sweeper,
             dir,
@@ -706,6 +686,7 @@ impl Database {
                 index_ids_by_name,
                 table_indexes,
                 views_catalog: catalog_data.views,
+                cdc_config: catalog_data.cdc_config,
             }),
             catalog_persist_lock: Mutex::new(()),
             checkpoint_gate,
@@ -722,7 +703,6 @@ impl Database {
             view_checkpoints,
             view_recovery: Mutex::default(),
             spine_compactions: Arc::new(AtomicU64::new(0)),
-            delta_recording_armed,
             last_recovery: recovery_opt,
             #[cfg(test)]
             test_vacuum_prune_hook: Mutex::new(None),
@@ -759,6 +739,17 @@ impl Database {
             db.wal.sync_recovered()?;
         }
         db.recover_views()?;
+        if has_age_retention {
+            db.view_checkpoints.ensure_running()?;
+        }
+        // Now that view recovery has replaced provisional `0` pins with real checkpoint cuts,
+        // enforce configured age/byte retention and disabled-table reclamation eagerly on open
+        // without discarding fresh unpinned history of enabled tables. Skip eager GC when CDC
+        // opened degraded (e.g. manifest rebuild or `.tmp` adoption cleared durable slots) so
+        // salvaged sealed segments remain readable until slots are recreated.
+        if !db.cdc.is_degraded() {
+            let _ = db.cdc.collect_retention_and_disabled();
+        }
         Ok(db)
     }
 
@@ -965,6 +956,28 @@ fn stored_page_size(data: &Path, wal: &Path) -> Result<usize> {
                 .ok_or(disk_error)
         }
     }
+}
+
+/// Compute the sorted, deduplicated transitive base `TableId` set referenced by `view_id` in
+/// `CatalogData::views`.
+fn transitive_catalog_source_tables(entries: &[ViewCatalogEntry], view_id: ViewId) -> Vec<TableId> {
+    let by_id: HashMap<ViewId, &ViewCatalogEntry> =
+        entries.iter().map(|e| (e.view_id, e)).collect();
+    let mut tables = Vec::new();
+    let mut visited = HashSet::new();
+    let mut stack = vec![view_id];
+    while let Some(vid) = stack.pop() {
+        if !visited.insert(vid) {
+            continue;
+        }
+        if let Some(entry) = by_id.get(&vid) {
+            tables.extend_from_slice(&entry.source_table_ids);
+            stack.extend_from_slice(&entry.source_view_ids);
+        }
+    }
+    tables.sort_unstable();
+    tables.dedup();
+    tables
 }
 
 /// Descend to the rightmost leaf of a B+ tree to recover the highest existing `RowId`.

@@ -2,114 +2,171 @@
 
 use super::view_log::fault::{Step, reached};
 use std::cell::Cell;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Condvar, Mutex, MutexGuard};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock};
 use std::time::{Duration, Instant};
 
+use crate::cdc::codec::{filter_frame_payload, frame_table_bytes, merge_table_bytes};
 use crate::cdc::manifest::{
     CdcManifest, CdcSegmentMeta, MANIFEST_CURRENT_FILE, ManifestLoad, load_manifest, sync_dir,
     write_manifest_atomic,
 };
 use crate::cdc::segment::{
-    FRAME_HEADER_LEN, SEGMENT_HEADER_LEN, SanitizedSegment, SegmentWriter, parse_segment_filename,
-    sanitize_active_segment, segment_filename, segment_has_no_valid_frame, segment_prefix_through,
-    truncate_segment,
+    FRAME_HEADER_LEN, SEGMENT_HEADER_LEN, SanitizedSegment, SegmentReader, SegmentWriter,
+    parse_segment_filename, sanitize_active_segment, segment_filename, segment_has_no_valid_frame,
+    segment_prefix_through, truncate_segment,
 };
-use crate::cdc::{CdcConfig, CdcDegradation, CdcSlot, CdcStats};
+use crate::cdc::{
+    CdcCaptureMode, CdcConfig, CdcDegradation, CdcRecordingScope, CdcSlot, CdcStats,
+    CdcSubscription, system_wall_time_ms,
+};
 use crate::error::{Error, Result};
 use crate::types::{TableId, TableSchema, TxnId, ViewId};
 
+/// Immutable snapshot of the effective base-table recording scope and active [`CdcConfig`],
+/// latched once per transaction in `Database::begin_txn` with zero per-row synchronization.
+#[derive(Debug, Clone)]
+pub(crate) struct RecordingPolicy {
+    pub(crate) scope: CdcRecordingScope,
+    pub(crate) config: Arc<CdcConfig>,
+}
+
+impl RecordingPolicy {
+    #[inline]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.scope.is_empty()
+    }
+
+    #[inline]
+    pub(crate) fn is_all_tables(&self) -> bool {
+        self.scope.is_all_tables()
+    }
+
+    #[inline]
+    pub(crate) fn includes(&self, table_id: TableId) -> bool {
+        self.scope.includes(table_id)
+    }
+}
+
+/// Snapshot of one base table's CDC recording status and floors (used by `SHOW CDC OBJECTS`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct CdcTableStatus {
+    pub explicit: bool,
+    pub views: usize,
+    pub slots: usize,
+    pub enabled: bool,
+    pub complete_from: Option<u64>,
+    pub min_available: Option<u64>,
+}
+
 /// History that materialized views need, by what it is needed for. Each entry keeps every frame
-/// after its `commit_ts`. The kinds advance independently, so that an async worker reading
-/// ahead does not give up the frames a restart would replay.
+/// after its `commit_ts` for the view's transitive base tables. Views with empty `tables`
+/// (constant views) neither force base-table recording nor pin base `.clog` segments.
 #[derive(Debug, Default)]
 struct ViewPins {
-    /// Snapshot cut of a view under construction.
-    seeds: HashMap<ViewId, u64>,
-    /// Position of an async worker.
-    positions: HashMap<ViewId, u64>,
-    /// Cut of the durable checkpoint a reopen would restore.
-    checkpoints: HashMap<ViewId, u64>,
+    /// Snapshot cut and transitive base tables of a view under construction.
+    seeds: HashMap<ViewId, (u64, Vec<TableId>)>,
+    /// Position and transitive base tables of an async worker.
+    positions: HashMap<ViewId, (u64, Vec<TableId>)>,
+    /// Cut and transitive base tables of the durable checkpoint a reopen would restore.
+    checkpoints: HashMap<ViewId, (u64, Vec<TableId>)>,
 }
 
 impl ViewPins {
     fn min(&self) -> Option<u64> {
         [&self.seeds, &self.positions, &self.checkpoints]
             .into_iter()
-            .flat_map(|pins| pins.values().copied())
+            .flat_map(|pins| {
+                pins.values()
+                    .filter(|(_, tables)| !tables.is_empty())
+                    .map(|(cut, _)| *cut)
+            })
             .min()
     }
 
-    fn is_empty(&self) -> bool {
-        self.seeds.is_empty() && self.positions.is_empty() && self.checkpoints.is_empty()
+    fn min_for_table(&self, tid: TableId) -> Option<u64> {
+        [&self.seeds, &self.positions, &self.checkpoints]
+            .into_iter()
+            .flat_map(|pins| {
+                pins.values()
+                    .filter(move |(_, tables)| tables.binary_search(&tid).is_ok())
+                    .map(|(cut, _)| *cut)
+            })
+            .min()
+    }
+
+    fn collect_tables(&self, out: &mut BTreeSet<TableId>) {
+        for pins in [&self.seeds, &self.positions, &self.checkpoints] {
+            for (_, tables) in pins.values() {
+                out.extend(tables.iter().copied());
+            }
+        }
+    }
+
+    fn view_count_for_table(&self, tid: TableId) -> usize {
+        let mut ids = HashSet::new();
+        for pins in [&self.seeds, &self.positions, &self.checkpoints] {
+            for (&vid, (_, tables)) in pins {
+                if tables.binary_search(&tid).is_ok() {
+                    ids.insert(vid);
+                }
+            }
+        }
+        ids.len()
     }
 }
 
+fn canonical_table_list(tables: &[TableId]) -> Vec<TableId> {
+    let mut out = tables.to_vec();
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
 struct CdcLogInner {
+    config: Arc<CdcConfig>,
     manifest: CdcManifest,
     active_writer: Option<SegmentWriter>,
     last_commit_ts: u64,
+    last_wall_time_ms: u64,
     /// Highest `commit_ts` known to have completed Stage 3 (including commits that emitted no
     /// CDC frame, tracked when async materialized views exist so `AsyncViewWorker` advances
     /// without waiting for a non-empty commit, and commits whose frame was lost -- see
     /// `lost_frames`).
-    ///
-    /// This is *commit activity only*: a view checkpoint watermark is not a commit and must
-    /// never raise it, or an async worker would treat the watermark as proof that every commit
-    /// below it was frameless (F-002). It is also **not** a gap-free frontier on its own; the
-    /// async worker must resolve it against `lost_frames` via [`ObservedFrontier::resolve`].
     observed_commit_ts: u64,
-    /// Inclusive `(lowest, highest)` `commit_ts` of the commits whose frame this session failed
-    /// to put into the log (a failed or refused Stage 3 append, a dropped DDL frame, a failed
-    /// WAL-tail projection). Every such commit is visible in MVCC but absent from the log, so a
-    /// tailing consumer positioned below one must not advance across it on the strength of
-    /// `observed_commit_ts` (F-002). Commits strictly between the two bounds that are *not*
-    /// lost cannot be told apart from lost ones, which is why the resolution is conservative.
     lost_frames: Option<(u64, u64)>,
-    /// Frame bytes promised by outstanding [`CdcAppendTicket`]s. `prepare_append` rotates the
-    /// active segment when the frame would not fit beside these promises, so a ticketed Stage 3
-    /// append never rotates.
     reserved_bytes: u64,
-    // The F-003 arming floor lives in `manifest.recording_complete_from` (`0` = unset): `A + 1`
-    // for a consumer that armed recording at commit `A`.
-    //
-    // Invariant: every commit `> A` either appended its frame, or had no logical delta and so
-    // legitimately has none (or is a lost frame, which degrades the log and blocks appends for
-    // the rest of the session). The arm point is taken under `commit_ddl_gate.write()`, so no
-    // commit is in flight, and a transaction that began before the arm and dropped its deltas
-    // fails closed with `CdcConsumerRaced`. Hence when the first frame ever is appended at
-    // `F`, the history is complete from `min(F, A + 1)` -- not only from `F`: a frameless
-    // commit in `(A, F)` is not lost history and must not expire a consumer enrolled at `A + 1`.
-    // The floor is cleared, and the clearing persisted, as soon as recording turns off, because
-    // commits after that may carry deltas without frames (F-038). It is persisted when set, so
-    // a reopen before the first frame keeps it; `CdcLog::open` clears it when nothing records.
+    /// Persist-before-stop guard: tables (or `AllTables`) whose consumer/config disappeared but
+    /// whose `manifest.current` floor clear has not yet succeeded on disk. Recording stays
+    /// conservatively active for them until a subsequent manifest write succeeds.
+    pending_disable_all: bool,
+    pending_disable_tables: HashSet<TableId>,
     total_batches_appended: u64,
     total_bytes_appended: u64,
     segments_gc_deleted: u64,
-    /// Segments GC unlinked from the manifest whose file could not actually be removed. The log
-    /// stays consistent (nothing references them) but the bytes are leaked, so the count has to
-    /// be observable rather than silently folded into `segments_gc_deleted`.
     segments_gc_unlink_failures: u64,
+    segments_compacted: u64,
+    bytes_reclaimed_by_compaction: u64,
     /// In memory only: a reopen installs them again from the catalog and the view manifests.
     view_pins: ViewPins,
     enrolling: HashMap<String, ViewId>,
     /// Table column names keyed by `TableId` for readable Arrow schemas during CDC decode.
     table_column_names: HashMap<TableId, Vec<String>>,
-    /// First (and only recorded) reason the logical stream is no longer known to be complete.
-    /// A freshly opened `CdcLog` always starts `None`, so a successful reopen heals it.
     degradation: Option<CdcDegradation>,
-    /// `true` once live commits must be refused because the frames behind the recorded
-    /// degradation are *still re-projectable* from the `wal.log` logical tail. Appending past
-    /// such a gap would advance `last_commit_ts` beyond it and turn a healable failure into a
-    /// permanent silent hole, so every mid-session failure sets this.
-    ///
-    /// An open-path degradation that `CdcLog::open` itself reconciled is different: it is only
-    /// set here when it is retryable. A permanent open-path gap is already acknowledged and
-    /// unrecoverable, and `Database::open` runs the WAL-tail projection *after* `CdcLog::open`,
-    /// so refusing later appends would wedge the database read-only without protecting anything.
     appends_blocked: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GcMode {
+    /// Reclaim expired, disabled, and unpinned/acked enabled segments past `min_retention_secs`.
+    Full,
+    /// Reclaim expired segments and disabled-table segments without discarding unpinned fresh
+    /// history of still-enabled tables.
+    RetentionAndDisabled,
+    /// Reclaim only segments violating hard `max_retention_secs` or `max_retention_bytes` limits.
+    RetentionOnly,
 }
 
 /// A segment-GC decision computed against a candidate manifest, before anything is visible.
@@ -201,13 +258,20 @@ type ManifestWriteHook = Box<dyn FnOnce() -> Result<()> + Send>;
 /// Logical Z-set CDC log rooted at `<db_dir>/cdc/`.
 pub struct CdcLog {
     cdc_dir: PathBuf,
-    config: CdcConfig,
     inner: Mutex<CdcLogInner>,
+    /// Leaf lock holding the immutable recording policy snapshot (`EffectiveRecordingScope` +
+    /// `Arc<CdcConfig>`), updated atomically whenever `inner` changes config, slots, view pins,
+    /// or `pending_disable`. Read once per `begin_txn` without touching `inner`.
+    recording_policy: RwLock<Arc<RecordingPolicy>>,
     /// Serializes `prepare_append`, so concurrent committers decide segment rotation one at a
     /// time against the same promised-byte total.
     rotate_lock: Mutex<()>,
+    /// Serializes off-commit-lock dead-table compaction passes.
+    compact_lock: Mutex<()>,
     notify_cv: Condvar,
     closed: AtomicBool,
+    /// Deterministic test clock override in UTC Unix ms (`0` = real `SystemTime`).
+    clock_override_ms: AtomicU64,
 
     /// One-shot hook failing the next `manifest.current` write, so the transactional-GC
     /// guarantee (nothing evicted in memory, nothing unlinked) is testable deterministically.
@@ -216,6 +280,13 @@ pub struct CdcLog {
 }
 
 impl CdcLog {
+    /// Phase-1 catalog-free CDC open used by `Database::open`: sanitizes segments and loads
+    /// `manifest.current` with default placeholder config, deferring GC and coverage reconciliation
+    /// until `CatalogData::cdc_config` and cataloged views are loaded.
+    pub(crate) fn open_sanitized(cdc_dir: PathBuf) -> Result<Self> {
+        Self::open(cdc_dir, CdcConfig::default())
+    }
+
     /// Open or initialize `<db_dir>/cdc/`, reconciling whatever the directory actually holds:
     /// recovering a lost or corrupt `manifest.current`, sweeping genuinely dead orphan `.clog`
     /// files, dropping a truncated segment tail, and truncating any torn active segment tail.
@@ -441,7 +512,7 @@ impl CdcLog {
                         retryable: false,
                     }));
                 }
-                match SegmentWriter::open_existing(path.clone(), info)
+                match SegmentWriter::open_existing(path.clone(), info.clone())
                     .and_then(|mut w| w.seal_and_sync())
                 {
                     Ok((data_end, total_len)) => {
@@ -468,17 +539,23 @@ impl CdcLog {
 
             if seg.min_commit_ts != info.min_commit_ts
                 || seg.max_commit_ts != info.max_commit_ts
+                || seg.min_wall_time_ms != info.min_wall_time_ms
+                || seg.max_wall_time_ms != info.max_wall_time_ms
                 || seg.data_end_offset != info.data_end_offset
                 || seg.byte_len != info.byte_len
                 || seg.frame_count != info.frame_count
                 || seg.sealed != info.sealed
+                || seg.table_bytes != info.table_bytes
             {
                 seg.min_commit_ts = info.min_commit_ts;
                 seg.max_commit_ts = info.max_commit_ts;
+                seg.min_wall_time_ms = info.min_wall_time_ms;
+                seg.max_wall_time_ms = info.max_wall_time_ms;
                 seg.data_end_offset = info.data_end_offset;
                 seg.byte_len = info.byte_len;
                 seg.frame_count = info.frame_count;
                 seg.sealed = info.sealed;
+                seg.table_bytes = info.table_bytes.clone();
                 manifest_dirty = true;
             }
             prev_max_ts = prev_max_ts.max(info.max_commit_ts);
@@ -487,16 +564,11 @@ impl CdcLog {
             }
         }
 
-        // Same lower bound as `append_locked`, for a log that already holds frames but whose
-        // persisted `min_available_commit_ts` predates the rule (or was never set because the
-        // earlier runs had CDC disabled): the oldest frame on disk is the honest floor (F-038).
-        // `rebuild_manifest_from_segments` sets it from the oldest *surviving* frame only when
-        // it can prove history was pruned (`seg_id > 1`); this covers the un-pruned case it
-        // deliberately leaves at 0.
         if manifest.min_available_commit_ts == 0
             && let Some(first) = manifest.segments.iter().find(|s| s.frame_count > 0)
         {
-            manifest.min_available_commit_ts = match manifest.recording_complete_from {
+            let earliest = manifest.earliest_active_recording_floor();
+            manifest.min_available_commit_ts = match earliest {
                 0 => first.min_commit_ts,
                 from => first.min_commit_ts.min(from),
             };
@@ -510,46 +582,60 @@ impl CdcLog {
             .find(|s| s.frame_count > 0)
             .map(|s| s.max_commit_ts)
             .unwrap_or(0);
-        // After a truncated tail the persisted `flushed_commit_ts` describes frames that are no
-        // longer on disk. Reconcile `last_commit_ts` down to what actually remains so
-        // `Database::open`'s WAL-tail projection refills the hole instead of skipping past it.
+        let last_wall_time_ms = manifest
+            .segments
+            .iter()
+            .map(|s| s.max_wall_time_ms)
+            .max()
+            .unwrap_or(0);
         let last_commit_ts = if truncated_tail {
             seg_max_ts
         } else {
             seg_max_ts.max(manifest.flushed_commit_ts)
         };
-        // A recording floor left by an earlier session stays for now. Durable views keep
-        // recording on as well, and only the recovered catalog says whether there are any:
-        // `discard_after` clears the floor when nothing records.
         if manifest_dirty {
             manifest.flushed_commit_ts = last_commit_ts;
             write_manifest_atomic(&cdc_dir, &mut manifest)?;
         }
         let appends_blocked = degradation.as_ref().is_some_and(|d| d.retryable);
+        let config = Arc::new(config);
+        let initial_scope = Self::desired_scope_for(&config, &manifest.slots, &ViewPins::default());
+        let initial_policy = Arc::new(RecordingPolicy {
+            scope: initial_scope,
+            config: Arc::clone(&config),
+        });
 
         Ok(Self {
             cdc_dir,
-            config,
             inner: Mutex::new(CdcLogInner {
+                config,
                 manifest,
                 active_writer,
                 last_commit_ts,
+                last_wall_time_ms,
                 observed_commit_ts: last_commit_ts,
                 lost_frames: None,
                 reserved_bytes: 0,
+                pending_disable_all: false,
+                pending_disable_tables: HashSet::new(),
                 total_batches_appended: 0,
                 total_bytes_appended: 0,
                 segments_gc_deleted: 0,
                 segments_gc_unlink_failures: 0,
+                segments_compacted: 0,
+                bytes_reclaimed_by_compaction: 0,
                 view_pins: ViewPins::default(),
                 enrolling: HashMap::new(),
                 table_column_names: HashMap::new(),
                 degradation,
                 appends_blocked,
             }),
+            recording_policy: RwLock::new(initial_policy),
             notify_cv: Condvar::new(),
             rotate_lock: Mutex::new(()),
+            compact_lock: Mutex::new(()),
             closed: AtomicBool::new(false),
+            clock_override_ms: AtomicU64::new(0),
 
             #[cfg(test)]
             test_manifest_write_hook: Mutex::new(None),
@@ -561,9 +647,269 @@ impl CdcLog {
         &self.cdc_dir
     }
 
+    /// Snapshot the active durable [`CdcConfig`].
     #[inline]
-    pub fn config(&self) -> &CdcConfig {
-        &self.config
+    pub fn config(&self) -> CdcConfig {
+        (*self.recording_policy().config).clone()
+    }
+
+    /// Snapshot the immutable recording policy (`EffectiveRecordingScope` + `Arc<CdcConfig>`).
+    #[inline]
+    pub(crate) fn recording_policy(&self) -> Arc<RecordingPolicy> {
+        Arc::clone(
+            &self
+                .recording_policy
+                .read()
+                .unwrap_or_else(|p| p.into_inner()),
+        )
+    }
+
+    /// Effective base-table CDC recording scope derived from config, active views and base slots.
+    #[inline]
+    pub fn effective_recording_scope(&self) -> CdcRecordingScope {
+        self.recording_policy().scope.clone()
+    }
+
+    /// Current wall-clock UTC time in milliseconds (respecting any test clock override).
+    #[inline]
+    pub(crate) fn now_ms(&self) -> u64 {
+        let ov = self.clock_override_ms.load(Ordering::Acquire);
+        if ov != 0 { ov } else { system_wall_time_ms() }
+    }
+
+    /// Override wall-clock time in tests for deterministic time-based retention verification.
+    /// Pass `0` to return to real `SystemTime`.
+    #[cfg(test)]
+    pub(crate) fn set_test_clock_ms(&self, ms: u64) {
+        self.clock_override_ms.store(ms, Ordering::Release);
+    }
+
+    /// Compute monotonic wall-clock timestamp for a newly recorded frame.
+    fn next_wall_time_ms_locked(&self, guard: &mut CdcLogInner) -> u64 {
+        let ts = self.now_ms().max(guard.last_wall_time_ms);
+        guard.last_wall_time_ms = ts;
+        ts
+    }
+
+    fn desired_scope_for(
+        config: &CdcConfig,
+        slots: &[CdcSlot],
+        view_pins: &ViewPins,
+    ) -> CdcRecordingScope {
+        if matches!(config.capture, CdcCaptureMode::AllTables)
+            || slots.iter().any(|s| {
+                s.view_epoch.is_none() && matches!(s.subscription, CdcSubscription::AllTables)
+            })
+        {
+            return CdcRecordingScope::AllTables;
+        }
+        let mut tables = BTreeSet::new();
+        if let CdcCaptureMode::Tables(ids) = &config.capture {
+            tables.extend(ids.iter().copied());
+        }
+        for slot in slots {
+            if slot.view_epoch.is_none()
+                && let CdcSubscription::Tables(subs) = &slot.subscription
+            {
+                tables.extend(subs.iter().map(|s| s.table_id));
+            }
+        }
+        view_pins.collect_tables(&mut tables);
+        if tables.is_empty() {
+            CdcRecordingScope::None
+        } else {
+            CdcRecordingScope::Tables(tables.into_iter().collect())
+        }
+    }
+
+    fn desired_scope_locked(guard: &CdcLogInner) -> CdcRecordingScope {
+        Self::desired_scope_for(&guard.config, &guard.manifest.slots, &guard.view_pins)
+    }
+
+    fn effective_scope_locked(guard: &CdcLogInner) -> CdcRecordingScope {
+        let desired = Self::desired_scope_locked(guard);
+        if guard.pending_disable_all || matches!(desired, CdcRecordingScope::AllTables) {
+            return CdcRecordingScope::AllTables;
+        }
+        if guard.pending_disable_tables.is_empty() {
+            return desired;
+        }
+        let mut tables = BTreeSet::new();
+        if let CdcRecordingScope::Tables(ids) = desired {
+            tables.extend(ids);
+        }
+        tables.extend(guard.pending_disable_tables.iter().copied());
+        if tables.is_empty() {
+            CdcRecordingScope::None
+        } else {
+            CdcRecordingScope::Tables(tables.into_iter().collect())
+        }
+    }
+
+    fn sync_policy_locked(&self, guard: &CdcLogInner) {
+        let policy = Arc::new(RecordingPolicy {
+            scope: Self::effective_scope_locked(guard),
+            config: Arc::clone(&guard.config),
+        });
+        *self
+            .recording_policy
+            .write()
+            .unwrap_or_else(|p| p.into_inner()) = policy;
+    }
+
+    /// Reconcile a candidate manifest's continuity floors (`all_tables_complete_from` and
+    /// `table_complete_from`) against `desired` at `head`. Returns `(disabled_all, disabled_tables)`
+    /// representing scopes whose disk floor is being cleared (used by the persist-before-stop guard).
+    fn reconcile_coverage_into(
+        candidate: &mut CdcManifest,
+        desired: &CdcRecordingScope,
+        head: u64,
+    ) -> (bool, Vec<TableId>) {
+        let head_next = head.saturating_add(1);
+        let prev_all = candidate.all_tables_complete_from;
+        let prev_tables = candidate.table_complete_from.clone();
+        let mut disabled_all = false;
+        let mut disabled_tables = Vec::new();
+
+        match desired {
+            CdcRecordingScope::AllTables => {
+                if candidate.all_tables_complete_from == 0 {
+                    candidate.all_tables_complete_from = head_next;
+                }
+            }
+            CdcRecordingScope::Tables(enabled) => {
+                if prev_all != 0 {
+                    disabled_all = true;
+                    for &tid in enabled {
+                        candidate.set_table_complete_from_min(tid, prev_all);
+                    }
+                    candidate.all_tables_complete_from = 0;
+                }
+                for &tid in enabled {
+                    if candidate.table_complete_from_of(tid).is_none() {
+                        candidate.set_table_complete_from_min(tid, head_next);
+                    }
+                }
+                for &(tid, _) in &prev_tables {
+                    if enabled.binary_search(&tid).is_err() {
+                        disabled_tables.push(tid);
+                    }
+                }
+                candidate
+                    .table_complete_from
+                    .retain(|&(tid, _)| enabled.binary_search(&tid).is_ok());
+            }
+            CdcRecordingScope::None => {
+                if prev_all != 0 {
+                    disabled_all = true;
+                    candidate.all_tables_complete_from = 0;
+                }
+                for &(tid, _) in &prev_tables {
+                    disabled_tables.push(tid);
+                }
+                candidate.table_complete_from.clear();
+            }
+        }
+        (disabled_all, disabled_tables)
+    }
+
+    /// Persist a candidate manifest reconciled to `desired_scope_locked(guard)` at `head`.
+    ///
+    /// Enforces the **persist-before-stop** invariant: if writing `manifest.current` fails, any
+    /// scope whose disk floor could not be cleared is placed into `pending_disable_*` so
+    /// recording stays conservatively active until a subsequent manifest write succeeds.
+    fn persist_reconciled_coverage_locked(&self, guard: &mut CdcLogInner, head: u64) -> Result<()> {
+        let desired = Self::desired_scope_locked(guard);
+        let mut candidate = guard.manifest.clone();
+        let (disabled_all, disabled_tables) =
+            Self::reconcile_coverage_into(&mut candidate, &desired, head);
+        let need_write = candidate != guard.manifest
+            || guard.pending_disable_all
+            || !guard.pending_disable_tables.is_empty();
+        if !need_write {
+            self.sync_policy_locked(guard);
+            return Ok(());
+        }
+        match self.write_manifest_checked(&mut candidate) {
+            Ok(()) => {
+                guard.manifest = candidate;
+                guard.pending_disable_all = false;
+                guard.pending_disable_tables.clear();
+                self.sync_policy_locked(guard);
+                Ok(())
+            }
+            Err(err) => {
+                if disabled_all {
+                    guard.pending_disable_all = true;
+                }
+                for tid in disabled_tables {
+                    guard.pending_disable_tables.insert(tid);
+                }
+                self.sync_policy_locked(guard);
+                Err(err)
+            }
+        }
+    }
+
+    /// Install recovered `CatalogData::cdc_config` during `Database::open` before WAL projection
+    /// or coverage reconciliation.
+    pub(crate) fn apply_config(&self, config: CdcConfig) {
+        let mut guard = self.lock_inner();
+        guard.config = Arc::new(config);
+        self.sync_policy_locked(&guard);
+    }
+
+    /// Install a new live [`CdcConfig`] (already durable in `CatalogData`) and reconcile coverage
+    /// floors at `head`, honoring the persist-before-stop invariant.
+    pub(crate) fn apply_config_and_reconcile(&self, config: CdcConfig, head: u64) -> Result<()> {
+        let mut guard = self.lock_inner();
+        guard.config = Arc::new(config);
+        self.persist_reconciled_coverage_locked(&mut guard, head)
+    }
+
+    /// Inspect one base table's CDC provenance, enablement, and floors (for `SHOW CDC OBJECTS`).
+    pub(crate) fn table_status(&self, tid: TableId, latest: u64) -> CdcTableStatus {
+        let guard = self.lock_inner();
+        let explicit = match &guard.config.capture {
+            CdcCaptureMode::Auto => false,
+            CdcCaptureMode::AllTables => true,
+            CdcCaptureMode::Tables(ids) => ids.binary_search(&tid).is_ok(),
+        };
+        let views = guard.view_pins.view_count_for_table(tid);
+        let slots = guard
+            .manifest
+            .slots
+            .iter()
+            .filter(|s| {
+                s.view_epoch.is_none()
+                    && match &s.subscription {
+                        CdcSubscription::AllTables => true,
+                        CdcSubscription::Tables(ts) => ts.iter().any(|t| t.table_id == tid),
+                        CdcSubscription::View { .. } => false,
+                    }
+            })
+            .count();
+        let scope = Self::effective_scope_locked(&guard);
+        let enabled = scope.includes(tid);
+        let rec_from = guard.manifest.effective_recording_from_table(tid);
+        let complete_from = (rec_from != 0).then_some(rec_from);
+        let min_available = if enabled {
+            Some(guard.manifest.coverage_floor_for_table(tid, latest))
+        } else {
+            let floor = guard
+                .manifest
+                .min_available_commit_ts
+                .max(guard.manifest.table_min_available_of(tid));
+            (floor != 0).then_some(floor)
+        };
+        CdcTableStatus {
+            explicit,
+            views,
+            slots,
+            enabled,
+            complete_from,
+            min_available,
+        }
     }
 
     /// Acquire `inner`, recovering from mutex poisoning instead of propagating it.
@@ -619,76 +965,30 @@ impl CdcLog {
         }
     }
 
-    /// Returns `true` if logical CDC frames should be recorded on commit (either globally
-    /// enabled via `CdcConfig::enabled` or pinned by at least one registered slot/view).
+    /// Returns `true` if logical CDC frames should be recorded on commit for at least one base table.
     pub fn should_record(&self) -> bool {
-        if self.config.enabled {
-            return true;
-        }
-        let guard = self.lock_inner();
-        self.should_record_locked(&guard)
+        !self.recording_policy().is_empty()
     }
 
-    fn should_record_locked(&self, guard: &CdcLogInner) -> bool {
-        self.config.enabled || !guard.manifest.slots.is_empty() || !guard.view_pins.is_empty()
+    /// Returns `true` if base table `table_id` is currently enabled for logical CDC recording.
+    pub fn should_record_table(&self, table_id: TableId) -> bool {
+        self.recording_policy().includes(table_id)
     }
 
-    /// Clear the arming floor once nothing makes commits record frames any more, and persist
-    /// the clearing.
+    /// Record that a consumer (or config) has armed frame recording at `commit_ts` (F-003), and
+    /// persist the reconciled per-object continuity floors so a reopen before the first frame
+    /// still honors them.
     ///
-    /// The in-memory manifest is cleared first, so this session is correct even if the write
-    /// fails; every later manifest write then carries the cleared floor.
-    fn reset_recording_floor_if_idle_locked(&self, guard: &mut CdcLogInner) -> Result<()> {
-        if self.should_record_locked(guard) || guard.manifest.recording_complete_from == 0 {
-            return Ok(());
-        }
-        guard.manifest.recording_complete_from = 0;
-        let mut candidate = guard.manifest.clone();
-        self.write_manifest_checked(&mut candidate)?;
-        guard.manifest.seq = candidate.seq;
-        Ok(())
-    }
-
-    /// Record that a consumer has just armed frame recording at `commit_ts` (F-003), and
-    /// persist the floor so a reopen before the first frame still honours it.
-    ///
-    /// Must be called with `commit_ddl_gate.write()` held, after the consumer is registered (so
-    /// `should_record()` is already true) and with `commit_ts` equal to the latest published
-    /// commit: then no commit is in flight and every later commit records its deltas. See
-    /// `CdcLogInner` for the invariant. Retained files may predate an idle interval.
+    /// Must be called with `commit_ddl_gate.write()` held, after the consumer/pin is registered
+    /// and with `commit_ts` equal to the latest published commit.
     pub(crate) fn note_recording_armed_at(&self, commit_ts: u64) -> Result<()> {
         let mut guard = self.lock_inner();
-        if !self.should_record_locked(&guard) {
-            return Ok(());
-        }
-        // An existing floor stays valid: it is cleared whenever recording turns off, so its
-        // presence proves recording has been on continuously since that earlier arm point.
-        if guard.manifest.recording_complete_from != 0 {
-            return Ok(());
-        }
-        let mut candidate = guard.manifest.clone();
-        candidate.recording_complete_from = commit_ts.saturating_add(1);
-        self.write_manifest_checked(&mut candidate)?;
-        guard.manifest = candidate;
-        Ok(())
+        self.persist_reconciled_coverage_locked(&mut guard, commit_ts)
     }
 
     /// Discard everything the log recorded above `head`, the last commit that WAL recovery
-    /// restored. Must run before [`Self::resolve_history`] and any append of the new session.
-    ///
-    /// Segments are written back independently of the WAL. With relaxed commit durability a
-    /// rotation or checkpoint can fsync frames whose `TxnCommit` records a power loss then
-    /// destroys. The database no longer holds those commits and hands out their timestamps
-    /// again, so keeping the frames would deliver changes that never happened and refuse the
-    /// commits that replace them.
-    ///
-    /// A slot acknowledged above `head` belongs to a destination that applied discarded
-    /// commits. Readers fence the WAL before delivery, so this takes the loss of WAL bytes that
-    /// were already synced. No tail can reconcile such a destination: the slot is removed, and
-    /// the degradation says so.
-    ///
-    /// Whole files go first, newest first, then the manifest, then the cut of the last file. A
-    /// crash at any point leaves a state from which the next open repeats the rest.
+    /// restored, and reconcile per-object coverage floors against the recovered catalog/views/slots.
+    /// Must run before [`Self::resolve_history`] and any append of the new session.
     pub(crate) fn discard_after(&self, head: u64) -> Result<()> {
         let mut guard = self.lock_inner();
         let mut m = guard.manifest.clone();
@@ -700,14 +1000,21 @@ impl CdcLog {
             .collect();
         m.slots
             .retain(|s| s.view_epoch.is_some() || s.acked_commit_ts <= head);
+        let next = head.saturating_add(1);
         // Timestamps above `head` start over, so no bound may lie past the next commit.
         m.flushed_commit_ts = m.flushed_commit_ts.min(head);
-        m.min_available_commit_ts = m.min_available_commit_ts.min(head.saturating_add(1));
-        m.recording_complete_from = m.recording_complete_from.min(head.saturating_add(1));
+        m.min_available_commit_ts = m.min_available_commit_ts.min(next);
+        m.all_tables_complete_from = m.all_tables_complete_from.min(next);
+        m.all_tables_min_available = m.all_tables_min_available.min(next);
         m.reseed_through = m.reseed_through.min(head);
-        if !self.config.enabled && m.slots.is_empty() && guard.view_pins.is_empty() {
-            m.recording_complete_from = 0;
+        for (_, ts) in &mut m.table_complete_from {
+            *ts = (*ts).min(next);
         }
+        for (_, ts) in &mut m.table_min_available {
+            *ts = (*ts).min(next);
+        }
+        let desired = Self::desired_scope_for(&guard.config, &m.slots, &guard.view_pins);
+        Self::reconcile_coverage_into(&mut m, &desired, head);
 
         let mut tail: Option<(PathBuf, SanitizedSegment)> = None;
         if guard.last_commit_ts > head {
@@ -735,10 +1042,13 @@ impl CdcLog {
                 let info = segment_prefix_through(&path, seg.seg_id, seg.data_end_offset, head)?;
                 seg.min_commit_ts = info.min_commit_ts;
                 seg.max_commit_ts = info.max_commit_ts;
+                seg.min_wall_time_ms = info.min_wall_time_ms;
+                seg.max_wall_time_ms = info.max_wall_time_ms;
                 seg.data_end_offset = info.data_end_offset;
                 seg.byte_len = info.byte_len;
                 seg.frame_count = info.frame_count;
                 seg.sealed = false;
+                seg.table_bytes = info.table_bytes.clone();
                 tail = Some((path, info));
             }
         }
@@ -746,6 +1056,9 @@ impl CdcLog {
             self.write_manifest_checked(&mut m)?;
             guard.manifest = m;
         }
+        guard.pending_disable_all = false;
+        guard.pending_disable_tables.clear();
+        self.sync_policy_locked(&guard);
         if let Some((path, info)) = tail {
             truncate_segment(&path, info.byte_len)?;
             guard.active_writer = Some(SegmentWriter::open_existing(path, info)?);
@@ -803,23 +1116,66 @@ impl CdcLog {
         self.lock_inner().appends_blocked
     }
 
-    /// The lowest `commit_ts` this log can serve to a consumer created now, given that every
-    /// commit up to `latest_commit_ts` is published. `latest_commit_ts + 1` means no history
-    /// is available. Call with `commit_ddl_gate.write()` held.
+    /// The lowest `commit_ts` this log can serve for `AllTables` given committed head
+    /// `latest_commit_ts`. `latest_commit_ts + 1` means no history is available.
+    #[cfg(test)]
     pub(crate) fn history_available_from(&self, latest_commit_ts: u64) -> u64 {
-        let guard = self.lock_inner();
-        let m = &guard.manifest;
-        if m.recording_complete_from == 0 || m.pending_gap {
-            return latest_commit_ts.saturating_add(1);
-        }
-        m.min_available_commit_ts
-            .max(m.recording_complete_from)
-            .max(m.reseed_through.saturating_add(1))
+        self.lock_inner()
+            .manifest
+            .coverage_floor_for_all_tables(latest_commit_ts)
+    }
+
+    /// The lowest `commit_ts` this log can serve for every table in `tables` (`0` if empty).
+    pub(crate) fn history_available_from_tables(
+        &self,
+        tables: &[TableId],
+        latest_commit_ts: u64,
+    ) -> u64 {
+        self.lock_inner()
+            .manifest
+            .coverage_floor_for_tables(tables, latest_commit_ts)
+    }
+
+    /// The lowest `commit_ts` this log can serve for a base-table [`CdcSubscription`].
+    pub(crate) fn history_available_from_subscription(
+        &self,
+        sub: &CdcSubscription,
+        latest_commit_ts: u64,
+    ) -> u64 {
+        self.lock_inner()
+            .manifest
+            .coverage_floor_for_subscription(sub, latest_commit_ts)
     }
 
     #[cfg(test)]
     pub(crate) fn test_recording_floor(&self) -> u64 {
-        self.lock_inner().manifest.recording_complete_from
+        self.lock_inner().manifest.earliest_active_recording_floor()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_table_recording_floor(&self, tid: TableId) -> u64 {
+        self.lock_inner()
+            .manifest
+            .effective_recording_from_table(tid)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_all_tables_recording_floor(&self) -> u64 {
+        self.lock_inner().manifest.all_tables_complete_from
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_table_min_available(&self, tid: TableId) -> u64 {
+        let g = self.lock_inner();
+        g.manifest
+            .min_available_commit_ts
+            .max(g.manifest.table_min_available_of(tid))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_has_pending_disable(&self) -> bool {
+        let g = self.lock_inner();
+        g.pending_disable_all || !g.pending_disable_tables.is_empty()
     }
 
     /// Record or update a table's column names so `CdcReader` produces named Arrow fields.
@@ -1086,12 +1442,13 @@ impl CdcLog {
             }
         }
         let reserved = guard.reserved_bytes;
+        let seg_limit = guard.config.segment_size_bytes as u64;
         let needs_rotate = guard.active_writer.as_ref().is_some_and(|w| {
             (w.frame_count() > 0 || reserved > 0)
                 && w.write_offset()
                     .saturating_add(reserved)
                     .saturating_add(frame_bytes)
-                    > self.config.segment_size_bytes as u64
+                    > seg_limit
         });
         if needs_rotate {
             // Frames promised before the rotation land in the new segment. They stay counted,
@@ -1137,15 +1494,11 @@ impl CdcLog {
 
         let frame_bytes = (FRAME_HEADER_LEN + payload.len()) as u64;
 
-        // Rotate active segment if it already has at least 1 frame and adding this frame would
-        // exceed `segment_size_bytes`. A promised frame never rotates here: `prepare_append`
-        // already rotated for it, and only concurrent promises can push the segment past the
-        // limit, by at most their total.
+        let seg_limit = guard.config.segment_size_bytes as u64;
+        let sync_on_append = guard.config.sync_on_append;
         let needs_rotate = !promised
             && guard.active_writer.as_ref().is_some_and(|w| {
-                w.frame_count() > 0
-                    && w.write_offset().saturating_add(frame_bytes)
-                        > self.config.segment_size_bytes as u64
+                w.frame_count() > 0 && w.write_offset().saturating_add(frame_bytes) > seg_limit
             });
 
         if needs_rotate {
@@ -1154,38 +1507,37 @@ impl CdcLog {
             self.open_new_active_segment_locked(guard, commit_ts)?;
         }
 
+        let wall_time_ms = self.next_wall_time_ms_locked(guard);
+        let tb = frame_table_bytes(payload).unwrap_or_default();
         let writer = guard
             .active_writer
             .as_mut()
             .expect("active segment writer must exist");
-        let new_end = writer.append_frame(commit_ts, txn_id, payload)?;
-        if self.config.sync_on_append {
+        let new_end = writer.append_frame(commit_ts, txn_id, wall_time_ms, payload)?;
+        if sync_on_append {
             writer.sync_data()?;
         }
         let min_ts = writer.min_commit_ts();
         let max_ts = writer.max_commit_ts();
+        let min_wall = writer.min_wall_time_ms();
+        let max_wall = writer.max_wall_time_ms();
         let count = writer.frame_count();
 
         if let Some(meta) = guard.manifest.segments.last_mut() {
             meta.min_commit_ts = min_ts;
             meta.max_commit_ts = max_ts;
+            meta.min_wall_time_ms = min_wall;
+            meta.max_wall_time_ms = max_wall;
             meta.data_end_offset = new_end;
             meta.byte_len = new_end;
             meta.frame_count = count;
+            merge_table_bytes(&mut meta.table_bytes, &tb);
         }
         guard.last_commit_ts = commit_ts;
         guard.observed_commit_ts = guard.observed_commit_ts.max(commit_ts);
-        // `min_available_commit_ts` means "the oldest `commit_ts` this log can actually serve".
-        // On a database whose earlier runs ran with `cdc.enabled = false` it stayed 0, so a slot
-        // requesting commit 1 was accepted and the consumer silently received a stream that
-        // began hundreds of commits late instead of `CdcSlotExpired` (F-038). The first frame
-        // ever recorded is that lower bound. `commit_ts` is always >= 1, so this fires once.
-        //
-        // A consumer that armed recording before this first frame (`recording_complete_from`)
-        // proves the commits between its arm point and this frame were frameless rather than
-        // lost, so the floor is the arm point + 1 in that case (F-003).
         if guard.manifest.min_available_commit_ts == 0 {
-            guard.manifest.min_available_commit_ts = match guard.manifest.recording_complete_from {
+            let earliest = guard.manifest.earliest_active_recording_floor();
+            guard.manifest.min_available_commit_ts = match earliest {
                 0 => commit_ts,
                 from => commit_ts.min(from),
             };
@@ -1209,10 +1561,13 @@ impl CdcLog {
             seg_id,
             min_commit_ts: 0,
             max_commit_ts: 0,
+            min_wall_time_ms: 0,
+            max_wall_time_ms: 0,
             data_end_offset: SEGMENT_HEADER_LEN,
             byte_len: SEGMENT_HEADER_LEN,
             frame_count: 0,
             sealed: false,
+            table_bytes: Vec::new(),
         });
         self.write_manifest_checked(&mut guard.manifest)?;
         guard.active_writer = Some(writer);
@@ -1224,10 +1579,6 @@ impl CdcLog {
         guard: &mut CdcLogInner,
         next_first_commit_ts: u64,
     ) -> Result<()> {
-        // Seal through `&mut` rather than taking the writer first: a failed seal used to drop the
-        // writer while the segment's meta still said `sealed = false`, so the next append pushed
-        // a *second* unsealed segment and `plan_gc_locked` phase 2 (which stops at the first
-        // unsealed segment) could never enforce `max_retention_bytes` again.
         if let Some(old_writer) = guard.active_writer.as_mut() {
             let (data_end, total_len) = old_writer.seal_and_sync()?;
             if let Some(meta) = guard.manifest.segments.last_mut() {
@@ -1235,11 +1586,6 @@ impl CdcLog {
                 meta.byte_len = total_len;
                 meta.sealed = true;
             }
-            // Only once the seal succeeded: drop the writer so a failure below (segment create,
-            // `sync_dir`, manifest write) leaves the consistent "no active writer + sealed meta"
-            // state that `append_locked` recovers from via `open_new_active_segment_locked`.
-            // Keeping a sealed writer installed would instead make the next append hit the
-            // "already sealed" refusal and degrade the log over a transient failure.
             guard.active_writer = None;
         }
         let new_seg_id = guard.manifest.next_seg_id;
@@ -1251,24 +1597,77 @@ impl CdcLog {
             seg_id: new_seg_id,
             min_commit_ts: 0,
             max_commit_ts: 0,
+            min_wall_time_ms: 0,
+            max_wall_time_ms: 0,
             data_end_offset: SEGMENT_HEADER_LEN,
             byte_len: SEGMENT_HEADER_LEN,
             frame_count: 0,
             sealed: false,
+            table_bytes: Vec::new(),
         });
         guard.manifest.flushed_commit_ts = guard.last_commit_ts;
         guard.active_writer = Some(new_writer);
 
-        // Run segment GC + enforce `max_retention_bytes`, persisting before anything is visible.
+        // Run segment GC + enforce retention, persisting before anything is visible.
         let plan = self.plan_gc_locked(guard);
         self.commit_gc_plan_locked(guard, plan)?;
         Ok(())
+    }
+
+    /// Seal an idle active segment if any table inside it has exceeded its `max_retention_secs`
+    /// TTL (so expired idle history does not stay unsealed indefinitely waiting for a write).
+    fn seal_expired_active_segment_locked(
+        &self,
+        guard: &mut CdcLogInner,
+        now_ms: u64,
+    ) -> Result<bool> {
+        let expired = guard
+            .active_writer
+            .as_ref()
+            .is_some_and(|w| w.frame_count() > 0)
+            && guard.manifest.segments.last().is_some_and(|seg| {
+                !seg.sealed
+                    && seg.frame_count > 0
+                    && seg.max_wall_time_ms > 0
+                    && if seg.table_bytes.is_empty() {
+                        guard.config.max_retention_secs > 0
+                            && now_ms.saturating_sub(seg.max_wall_time_ms)
+                                >= guard.config.max_retention_secs.saturating_mul(1000)
+                    } else {
+                        seg.table_bytes.iter().any(|&(tid, _)| {
+                            let max_s = guard
+                                .config
+                                .effective_table_retention(tid)
+                                .max_retention_secs;
+                            max_s > 0
+                                && now_ms.saturating_sub(seg.max_wall_time_ms)
+                                    >= max_s.saturating_mul(1000)
+                        })
+                    }
+            });
+        if !expired {
+            return Ok(false);
+        }
+        if let Some(writer) = guard.active_writer.as_mut() {
+            let (data_end, total_len) = writer.seal_and_sync()?;
+            if let Some(meta) = guard.manifest.segments.last_mut() {
+                meta.data_end_offset = data_end;
+                meta.byte_len = total_len;
+                meta.sealed = true;
+            }
+            guard.manifest.flushed_commit_ts = guard.last_commit_ts;
+            guard.active_writer = None;
+            return Ok(true);
+        }
+        Ok(false)
     }
 
     /// Flush and `fdatasync` the active `.clog` segment and atomically persist `manifest.current`.
     /// Must be called by `Database::checkpoint()` BEFORE truncating `wal.log`.
     pub fn flush_and_sync(&self) -> Result<u64> {
         let mut guard = self.lock_inner();
+        let now_ms = self.now_ms();
+        let _ = self.seal_expired_active_segment_locked(&mut guard, now_ms)?;
         if let Some(writer) = guard.active_writer.as_mut() {
             writer.sync_data()?;
         }
@@ -1297,22 +1696,29 @@ impl CdcLog {
         {
             return Err(Error::CdcSlotAlreadyExists(slot.name));
         }
-        if candidate.recording_complete_from == 0 {
-            candidate.recording_complete_from = latest.saturating_add(1);
-        }
-        Self::check_coverage(&candidate, &slot.name, slot.acked_commit_ts + 1)?;
         slot.generation = candidate.next_generation;
         candidate.next_generation = slot
             .generation
             .checked_add(1)
             .ok_or_else(|| Error::CdcInvalidSubscription("generation exhausted".into()))?;
         candidate.slots.push(slot.clone());
+        let desired = Self::desired_scope_for(&guard.config, &candidate.slots, &guard.view_pins);
+        Self::reconcile_coverage_into(&mut candidate, &desired, latest);
+        candidate.check_coverage_for_subscription(
+            &slot.name,
+            &slot.subscription,
+            slot.acked_commit_ts + 1,
+            latest,
+        )?;
         super::manifest::reserve_generation(&self.cdc_dir, candidate.next_generation)?;
         // The reservation stands even if the write below fails. Its outcome can be uncertain,
         // so a retry must not publish a different subscription under the same generation.
         guard.manifest.next_generation = candidate.next_generation;
         self.write_manifest_checked(&mut candidate)?;
         guard.manifest = candidate;
+        guard.pending_disable_all = false;
+        guard.pending_disable_tables.clear();
+        self.sync_policy_locked(&guard);
         Ok(slot)
     }
 
@@ -1403,21 +1809,6 @@ impl CdcLog {
             .min()
     }
 
-    fn check_coverage(m: &CdcManifest, name: &str, next: u64) -> Result<()> {
-        let floor = m
-            .min_available_commit_ts
-            .max(m.recording_complete_from)
-            .max(m.reseed_through.saturating_add(1));
-        if next < floor || m.pending_gap {
-            return Err(Error::CdcSlotExpired {
-                slot: name.into(),
-                requested_ts: next,
-                min_available_ts: floor,
-            });
-        }
-        Ok(())
-    }
-
     fn validate_slot<'a>(&self, guard: &'a CdcLogInner, handle: &CdcSlot) -> Result<&'a CdcSlot> {
         let slot = guard
             .manifest
@@ -1436,7 +1827,13 @@ impl CdcLog {
             });
         }
         if slot.view_epoch.is_none() {
-            Self::check_coverage(&guard.manifest, &slot.name, slot.acked_commit_ts + 1)?;
+            let head = guard.last_commit_ts.max(guard.observed_commit_ts);
+            guard.manifest.check_coverage_for_subscription(
+                &slot.name,
+                &slot.subscription,
+                slot.acked_commit_ts + 1,
+                head,
+            )?;
         }
         Ok(slot)
     }
@@ -1497,7 +1894,19 @@ impl CdcLog {
             guard.manifest = candidate;
             return Ok(());
         }
-        let plan = self.plan_gc(candidate, &guard.view_pins);
+        let head = guard.last_commit_ts.max(guard.observed_commit_ts);
+        if guard.pending_disable_all || !guard.pending_disable_tables.is_empty() {
+            let desired =
+                Self::desired_scope_for(&guard.config, &candidate.slots, &guard.view_pins);
+            Self::reconcile_coverage_into(&mut candidate, &desired, head);
+        }
+        let plan = self.plan_gc(
+            candidate,
+            &guard.config,
+            &guard.view_pins,
+            self.now_ms(),
+            head,
+        );
         self.commit_gc_plan_locked(&mut guard, plan)
     }
 
@@ -1512,12 +1921,24 @@ impl CdcLog {
         if candidate.slots[pos].generation != generation {
             return Err(Error::CdcStaleGeneration(name.into()));
         }
-        candidate.slots.remove(pos);
-        if !self.config.enabled && candidate.slots.is_empty() && guard.view_pins.is_empty() {
-            candidate.recording_complete_from = 0;
+        let removed = candidate.slots.remove(pos);
+        let head = guard.last_commit_ts.max(guard.observed_commit_ts);
+        if removed.view_epoch.is_none() {
+            let desired =
+                Self::desired_scope_for(&guard.config, &candidate.slots, &guard.view_pins);
+            Self::reconcile_coverage_into(&mut candidate, &desired, head);
         }
-        let plan = self.plan_gc(candidate, &guard.view_pins);
+        let plan = self.plan_gc(
+            candidate,
+            &guard.config,
+            &guard.view_pins,
+            self.now_ms(),
+            head,
+        );
         let result = self.commit_gc_plan_locked(&mut guard, plan);
+        if result.is_ok() {
+            self.sync_policy_locked(&guard);
+        }
         self.notify_cv.notify_all();
         result
     }
@@ -1553,12 +1974,29 @@ impl CdcLog {
     pub(crate) fn slot_head(&self, slot: &CdcSlot, next: u64) -> Result<SlotHead> {
         let guard = self.lock_inner();
         self.validate_slot(&guard, slot)?;
-        Self::check_coverage(&guard.manifest, &slot.name, next)?;
+        let head = guard.last_commit_ts.max(guard.observed_commit_ts);
+        guard.manifest.check_coverage_for_subscription(
+            &slot.name,
+            &slot.subscription,
+            next,
+            head,
+        )?;
         self.check_projection(&guard)?;
-        Ok(SlotHead {
-            head: guard.last_commit_ts.max(guard.observed_commit_ts),
-            last_frame: guard.last_commit_ts,
-        })
+        let last_frame = match &slot.subscription {
+            super::CdcSubscription::Tables(tables) => {
+                let filter: HashSet<TableId> = tables.iter().map(|t| t.table_id).collect();
+                guard
+                    .manifest
+                    .segments
+                    .iter()
+                    .filter(|s| s.may_match_tables(&filter))
+                    .map(|s| s.max_commit_ts)
+                    .max()
+                    .unwrap_or(0)
+            }
+            _ => guard.last_commit_ts,
+        };
+        Ok(SlotHead { head, last_frame })
     }
 
     fn check_projection(&self, guard: &CdcLogInner) -> Result<()> {
@@ -1589,7 +2027,11 @@ impl CdcLog {
 
     #[cfg(test)]
     pub(crate) fn test_view_watermark(&self, id: ViewId) -> Option<u64> {
-        self.lock_inner().view_pins.positions.get(&id).copied()
+        self.lock_inner()
+            .view_pins
+            .positions
+            .get(&id)
+            .map(|(cut, _)| *cut)
     }
 
     /// Where the next rotation creates its segment.
@@ -1605,60 +2047,116 @@ impl CdcLog {
         let guard = self.lock_inner();
         let pins = &guard.view_pins;
         (
-            pins.seeds.get(&id).copied(),
-            pins.checkpoints.get(&id).copied(),
+            pins.seeds.get(&id).map(|(cut, _)| *cut),
+            pins.checkpoints.get(&id).map(|(cut, _)| *cut),
         )
     }
 
-    /// Keep everything after `commit_ts` while a view seeded there is under construction.
-    pub(crate) fn pin_view_seed(&self, view_id: ViewId, commit_ts: u64) {
-        self.lock_inner().view_pins.seeds.insert(view_id, commit_ts);
+    /// Keep everything after `commit_ts` for `tables` while a view seeded there is under construction.
+    pub(crate) fn pin_view_seed(&self, view_id: ViewId, commit_ts: u64, tables: &[TableId]) {
+        let tables = canonical_table_list(tables);
+        if tables.is_empty() {
+            return;
+        }
+        let mut guard = self.lock_inner();
+        guard.view_pins.seeds.insert(view_id, (commit_ts, tables));
+        self.sync_policy_locked(&guard);
     }
 
     pub(crate) fn release_view_seed(&self, view_id: ViewId) {
         let mut guard = self.lock_inner();
-        guard.view_pins.seeds.remove(&view_id);
-        let _ = self.reset_recording_floor_if_idle_locked(&mut guard);
-    }
-
-    /// Keep everything after `commit_ts`, the cut a reopen restores `view_id` at. Zero keeps
-    /// everything, for a view whose checkpoint has not been read yet.
-    pub(crate) fn pin_view_checkpoint(&self, view_id: ViewId, commit_ts: u64) {
-        self.lock_inner()
-            .view_pins
-            .checkpoints
-            .insert(view_id, commit_ts);
-    }
-
-    /// Delete sealed segments that no consumer needs any more, as a rotation does. On failure
-    /// the history stays and the next rotation, flush or acknowledgement tries again.
-    pub(crate) fn collect_garbage(&self) -> Result<()> {
-        let mut guard = self.lock_inner();
-        let plan = self.plan_gc_locked(&guard);
-        if plan.to_unlink.is_empty() {
-            return Ok(());
+        if guard.view_pins.seeds.remove(&view_id).is_none() {
+            return;
         }
-        self.commit_gc_plan_locked(&mut guard, plan)
+        let head = guard.last_commit_ts.max(guard.observed_commit_ts);
+        let _ = self.persist_reconciled_coverage_locked(&mut guard, head);
+    }
+
+    /// Keep everything after `commit_ts` for `tables`, the cut a reopen restores `view_id` at.
+    /// Zero keeps everything, for a view whose checkpoint has not been read yet. Constant views
+    /// (`tables.is_empty()`) install no base-CDC pin.
+    pub(crate) fn pin_view_checkpoint(&self, view_id: ViewId, commit_ts: u64, tables: &[TableId]) {
+        let tables = canonical_table_list(tables);
+        let mut guard = self.lock_inner();
+        if tables.is_empty() {
+            guard.view_pins.checkpoints.remove(&view_id);
+        } else {
+            guard
+                .view_pins
+                .checkpoints
+                .insert(view_id, (commit_ts, tables));
+        }
+        self.sync_policy_locked(&guard);
+    }
+
+    /// Enforce time-based and byte-based retention, seal expired idle active segments, reclaim
+    /// unpinned/expired sealed segments, and compact mixed sealed segments when dead-table bytes
+    /// dominate. Safe to call off commit locks.
+    pub(crate) fn collect_garbage(&self) -> Result<()> {
+        self.collect_with_mode(GcMode::Full)
+    }
+
+    /// Enforce hard age/byte retention limits and reclaim segments belonging to disabled tables
+    /// without discarding unpinned fresh segments of still-enabled tables (used on open and config
+    /// updates).
+    pub(crate) fn collect_retention_and_disabled(&self) -> Result<()> {
+        self.collect_with_mode(GcMode::RetentionAndDisabled)
+    }
+
+    /// Enforce hard age/byte retention ceilings only (used before validating `create_cdc_slot` /
+    /// `open_cdc_slot` so expired history fails deterministically without evicting fresh unpinned
+    /// history of an enabled table before a slot attaches).
+    pub(crate) fn collect_retention_only(&self) -> Result<()> {
+        self.collect_with_mode(GcMode::RetentionOnly)
+    }
+
+    fn collect_with_mode(&self, mode: GcMode) -> Result<()> {
+        {
+            let mut guard = self.lock_inner();
+            let now_ms = self.now_ms();
+            let sealed_idle = self.seal_expired_active_segment_locked(&mut guard, now_ms)?;
+            let plan = self.plan_gc_locked_with_mode(&guard, mode);
+            let changed = sealed_idle
+                || !plan.to_unlink.is_empty()
+                || plan.manifest != guard.manifest
+                || guard.pending_disable_all
+                || !guard.pending_disable_tables.is_empty();
+            if changed {
+                self.commit_gc_plan_locked(&mut guard, plan)?;
+            }
+        }
+        self.compact_mixed_segments_with_mode(mode)
     }
 
     /// Register or advance how far an async view has consumed the log.
-    pub fn update_view_watermark(&self, view_id: ViewId, commit_ts: u64) {
+    pub fn update_view_watermark(&self, view_id: ViewId, commit_ts: u64, tables: &[TableId]) {
+        let tables = canonical_table_list(tables);
+        if tables.is_empty() {
+            return;
+        }
         let mut guard = self.lock_inner();
         // Deliberately does not touch `observed_commit_ts`: a watermark (a new view's seed, or
         // a worker's progress) is not commit activity, and raising the observed head from it
         // would let another async worker skip a lost frame below it (F-002).
-        guard.view_pins.positions.insert(view_id, commit_ts);
+        guard
+            .view_pins
+            .positions
+            .insert(view_id, (commit_ts, tables));
+        self.sync_policy_locked(&guard);
     }
 
-    /// Release everything kept for `view_id`.
-    pub(crate) fn release_view(&self, view_id: ViewId) {
+    /// Release every pin kept for `view_id` and reconcile coverage floors at `head`.
+    ///
+    /// Enforces the persist-before-stop invariant: if persisting the cleared coverage floors
+    /// fails, affected tables remain in `pending_disable_tables` (conservatively recorded) until
+    /// a later manifest write succeeds.
+    pub(crate) fn release_view(&self, view_id: ViewId) -> Result<()> {
         let mut guard = self.lock_inner();
         guard.view_pins.seeds.remove(&view_id);
         guard.view_pins.positions.remove(&view_id);
         guard.view_pins.checkpoints.remove(&view_id);
-        // A failed write leaves the cleared floor in the in-memory manifest, which the next
-        // successful manifest write persists.
-        let _ = self.reset_recording_floor_if_idle_locked(&mut guard);
+        let head = guard.last_commit_ts.max(guard.observed_commit_ts);
+        self.persist_reconciled_coverage_locked(&mut guard, head)
     }
 
     /// Record a Stage-3 commit that emitted no CDC frame (e.g. read-only or cancelling deltas)
@@ -1748,6 +2246,7 @@ impl CdcLog {
         let guard = self.lock_inner();
         let bytes_retained: u64 = guard.manifest.segments.iter().map(|s| s.byte_len).sum();
         let min_pinned_commit_ts = Self::pinned_commit_ts(&guard.manifest, &guard.view_pins);
+        let scope = Self::effective_scope_locked(&guard);
         CdcStats {
             segments: guard.manifest.segments.len(),
             bytes_retained,
@@ -1760,6 +2259,10 @@ impl CdcLog {
             segments_gc_unlink_failures: guard.segments_gc_unlink_failures,
             degraded: guard.degradation.is_some(),
             degraded_retryable: guard.degradation.as_ref().is_some_and(|d| d.retryable),
+            recording_all_tables: scope.is_all_tables(),
+            enabled_table_count: scope.enabled_table_count(),
+            segments_compacted: guard.segments_compacted,
+            bytes_reclaimed_by_compaction: guard.bytes_reclaimed_by_compaction,
         }
     }
 
@@ -1826,60 +2329,240 @@ impl CdcLog {
         *self.test_manifest_write_hook.lock().unwrap() = Some(Box::new(move || Err(err)));
     }
 
+    fn pin_for_table(manifest: &CdcManifest, view_pins: &ViewPins, tid: TableId) -> Option<u64> {
+        manifest
+            .slots
+            .iter()
+            .filter(|s| {
+                s.view_epoch.is_none()
+                    && match &s.subscription {
+                        CdcSubscription::AllTables => true,
+                        CdcSubscription::Tables(ts) => ts.iter().any(|t| t.table_id == tid),
+                        CdcSubscription::View { .. } => false,
+                    }
+            })
+            .map(|s| s.acked_commit_ts)
+            .chain(view_pins.min_for_table(tid))
+            .min()
+    }
+
+    fn all_tables_slot_pin(manifest: &CdcManifest) -> Option<u64> {
+        manifest
+            .slots
+            .iter()
+            .filter(|s| {
+                s.view_epoch.is_none() && matches!(s.subscription, CdcSubscription::AllTables)
+            })
+            .map(|s| s.acked_commit_ts)
+            .min()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn is_table_reclaimable_in_segment(
+        manifest: &CdcManifest,
+        config: &CdcConfig,
+        view_pins: &ViewPins,
+        desired: &CdcRecordingScope,
+        tid: TableId,
+        seg: &CdcSegmentMeta,
+        now_ms: u64,
+        mode: GcMode,
+    ) -> bool {
+        if seg.max_commit_ts > 0 && seg.max_commit_ts < manifest.table_min_available_of(tid) {
+            return true;
+        }
+        if mode == GcMode::RetentionOnly {
+            return false;
+        }
+        if seg.max_commit_ts > manifest.flushed_commit_ts {
+            return false;
+        }
+        let enabled = desired.includes(tid);
+        if mode == GcMode::RetentionAndDisabled && enabled {
+            return false;
+        }
+        if let Some(pin) = Self::pin_for_table(manifest, view_pins, tid)
+            && seg.max_commit_ts > pin
+        {
+            return false;
+        }
+        // `min_retention_secs` protects only *enabled* tables; disabled tables release immediately.
+        if enabled {
+            let ret = config.effective_table_retention(tid);
+            if ret.min_retention_secs > 0
+                && seg.max_wall_time_ms > 0
+                && now_ms.saturating_sub(seg.max_wall_time_ms)
+                    < ret.min_retention_secs.saturating_mul(1000)
+            {
+                return false;
+            }
+        }
+        true
+    }
+
     /// Compute GC against `manifest` -- a *candidate* that may already carry the caller's own
     /// staged changes -- without touching any live state.
     ///
-    /// Returns the post-GC manifest plus the `seg_id`s to unlink.
-    /// [`CdcLog::commit_gc_plan_locked`] is what makes the plan visible, and only once it is
-    /// durable: this used to evict in place and persist afterwards, so a `write_manifest_atomic`
-    /// failure left the eviction applied in memory (readers got spurious `CdcSlotExpired` for
-    /// data still on disk) and dropped the unlink list, leaking `.clog` files until the next
-    /// open (F-014).
-    ///
-    /// Scoped to GC's own mutations. `rotate_active_segment_locked` /
-    /// `open_new_active_segment_locked` have already created a segment file and installed a
-    /// writer by the time they call this, so their manifest changes are carried *into* the
-    /// candidate and are deliberately not rolled back here -- they have filesystem side effects
-    /// a manifest restore could not undo, and `CdcLog::open` reconciles them on the next open.
-    ///
-    /// **Deviation from the plan text, deliberate (F-034).** Both phases advance
-    /// `min_available_commit_ts` to `removed.max_commit_ts + 1` rather than the plan's
-    /// `next_oldest.min_commit_ts`. The two agree whenever segments are contiguous, but when
-    /// the surviving history starts above the evicted segment's end -- a gap, e.g. after B4's
-    /// truncated-tail reconciliation -- `next_oldest.min_commit_ts` would claim the log can
-    /// serve timestamps inside that gap. `removed.max_commit_ts + 1` is the honest floor: it is
-    /// exactly "everything at or below this is gone", which is what
-    /// `create_slot` / [`CdcLog::segment_for_commit_ts`]'s `CdcSlotExpired` check needs. It is also monotonic (`max`), so a
-    /// later eviction can never lower it. The plan's text is the stale side here.
-    fn plan_gc(&self, mut manifest: CdcManifest, view_pins: &ViewPins) -> GcPlan {
-        let mut to_unlink = Vec::new();
+    /// Enforces strict 4-tier retention precedence:
+    /// 1. Hard byte caps (per-table `max_retention_bytes` and global `config.max_retention_bytes`).
+    /// 2. Maximum retention period (`max_retention_secs > 0`, evaluated against monotonic wall time).
+    /// 3. Active consumer pins (base slots and non-constant views).
+    /// 4. Minimum retention window (`min_retention_secs > 0`) for enabled tables only.
+    fn plan_gc(
+        &self,
+        manifest: CdcManifest,
+        config: &CdcConfig,
+        view_pins: &ViewPins,
+        now_ms: u64,
+        head: u64,
+    ) -> GcPlan {
+        self.plan_gc_with_mode(manifest, config, view_pins, now_ms, head, GcMode::Full)
+    }
 
-        // 1. Delete sealed segments that neither a slot nor a view needs any more.
-        //
-        // With no consumer at all, everything durably flushed is eligible: `CdcConfig::enabled`
-        // defaults to `true`, so skipping this phase entirely (the old behaviour when
-        // `pinned_commit_ts` was `None`) retained sealed segments up to the 4 GiB
-        // `max_retention_bytes` cap on *every* database even though nothing read them (F-022).
-        // The trade-off is deliberate: sealed history is reclaimed eagerly unless a durable slot
-        // or a subscribed view pins it.
-        let min_pinned =
-            Self::pinned_commit_ts(&manifest, view_pins).unwrap_or(manifest.flushed_commit_ts);
-        while let Some(first) = manifest.segments.first() {
-            if first.sealed && first.max_commit_ts <= min_pinned {
-                let removed = manifest.segments.remove(0);
-                if removed.max_commit_ts > 0 {
-                    manifest.min_available_commit_ts = manifest
-                        .min_available_commit_ts
-                        .max(removed.max_commit_ts + 1);
+    fn plan_gc_with_mode(
+        &self,
+        mut manifest: CdcManifest,
+        config: &CdcConfig,
+        view_pins: &ViewPins,
+        now_ms: u64,
+        head: u64,
+        mode: GcMode,
+    ) -> GcPlan {
+        let mut to_unlink = Vec::new();
+        let desired = Self::desired_scope_for(config, &manifest.slots, view_pins);
+        Self::reconcile_coverage_into(&mut manifest, &desired, head);
+
+        // 1. Per-table logical expiration: enforce each table's `max_retention_secs` and
+        //    per-table `max_retention_bytes` across sealed segments.
+        let mut tables_in_sealed = BTreeSet::new();
+        for seg in &manifest.segments {
+            if seg.sealed {
+                for &(tid, _) in &seg.table_bytes {
+                    tables_in_sealed.insert(tid);
                 }
-                to_unlink.push(removed.seg_id);
-            } else {
-                break;
+            }
+        }
+        for tid in tables_in_sealed {
+            let ret = config.effective_table_retention(tid);
+            if ret.max_retention_secs > 0 {
+                let max_age_ms = ret.max_retention_secs.saturating_mul(1000);
+                let mut expired_next = 0u64;
+                for seg in &manifest.segments {
+                    if !seg.sealed || seg.max_commit_ts == 0 || seg.bytes_for_table(tid) == 0 {
+                        continue;
+                    }
+                    if seg.max_wall_time_ms > 0
+                        && now_ms.saturating_sub(seg.max_wall_time_ms) >= max_age_ms
+                    {
+                        expired_next = expired_next.max(seg.max_commit_ts + 1);
+                    }
+                }
+                if expired_next > 0 {
+                    manifest.raise_table_min_available(tid, expired_next);
+                    manifest.all_tables_min_available =
+                        manifest.all_tables_min_available.max(expired_next);
+                }
+            }
+            let cap = ret.max_retention_bytes as u64;
+            let mut retained_for_table: u64 = manifest
+                .segments
+                .iter()
+                .filter(|seg| {
+                    seg.sealed
+                        && seg.max_commit_ts >= manifest.table_min_available_of(tid)
+                        && seg.bytes_for_table(tid) > 0
+                })
+                .map(|seg| seg.bytes_for_table(tid))
+                .sum();
+            if retained_for_table > cap {
+                let segs: Vec<(u64, u64)> = manifest
+                    .segments
+                    .iter()
+                    .filter(|seg| {
+                        seg.sealed
+                            && seg.max_commit_ts >= manifest.table_min_available_of(tid)
+                            && seg.bytes_for_table(tid) > 0
+                    })
+                    .map(|seg| (seg.max_commit_ts, seg.bytes_for_table(tid)))
+                    .collect();
+                for (max_ts, bytes) in segs {
+                    if retained_for_table <= cap {
+                        break;
+                    }
+                    retained_for_table = retained_for_table.saturating_sub(bytes);
+                    if max_ts > 0 {
+                        let next = max_ts + 1;
+                        manifest.raise_table_min_available(tid, next);
+                        manifest.all_tables_min_available =
+                            manifest.all_tables_min_available.max(next);
+                    }
+                }
             }
         }
 
-        // 2. Enforce `max_retention_bytes`: evict oldest sealed segments until within cap.
-        let cap = self.config.max_retention_bytes as u64;
+        // 2. O(1) whole-segment removal (including non-leading single-table segments).
+        let all_pin = Self::all_tables_slot_pin(&manifest);
+        let fallback_pin = Self::pinned_commit_ts(&manifest, view_pins);
+        let mut kept = Vec::with_capacity(manifest.segments.len());
+        let mut leading = true;
+        let old_segments = std::mem::take(&mut manifest.segments);
+        for seg in old_segments {
+            let removable = if !seg.sealed {
+                false
+            } else if !seg.table_bytes.is_empty() {
+                let all_tables_reclaimable = seg.table_bytes.iter().all(|&(tid, _)| {
+                    Self::is_table_reclaimable_in_segment(
+                        &manifest, config, view_pins, &desired, tid, &seg, now_ms, mode,
+                    )
+                });
+                let all_slot_blocks = all_pin.is_some_and(|p| seg.max_commit_ts > p)
+                    && seg
+                        .table_bytes
+                        .iter()
+                        .any(|&(tid, _)| seg.max_commit_ts >= manifest.table_min_available_of(tid));
+                all_tables_reclaimable && !all_slot_blocks
+            } else {
+                // Raw framing / empty segment fallback (no per-table attribution).
+                let age_expired = config.max_retention_secs > 0
+                    && seg.max_wall_time_ms > 0
+                    && now_ms.saturating_sub(seg.max_wall_time_ms)
+                        >= config.max_retention_secs.saturating_mul(1000);
+                if mode == GcMode::RetentionOnly
+                    || (mode == GcMode::RetentionAndDisabled && !desired.is_empty())
+                {
+                    age_expired
+                } else {
+                    let min_ret_holds = !desired.is_empty()
+                        && config.min_retention_secs > 0
+                        && seg.max_wall_time_ms > 0
+                        && now_ms.saturating_sub(seg.max_wall_time_ms)
+                            < config.min_retention_secs.saturating_mul(1000);
+                    let min_pinned = fallback_pin.unwrap_or(manifest.flushed_commit_ts);
+                    age_expired || (seg.max_commit_ts <= min_pinned && !min_ret_holds)
+                }
+            };
+            if removable {
+                if seg.max_commit_ts > 0 {
+                    let next = seg.max_commit_ts + 1;
+                    if leading {
+                        manifest.min_available_commit_ts =
+                            manifest.min_available_commit_ts.max(next);
+                    }
+                    manifest.all_tables_min_available = manifest.all_tables_min_available.max(next);
+                    for &(tid, _) in &seg.table_bytes {
+                        manifest.raise_table_min_available(tid, next);
+                    }
+                }
+                to_unlink.push(seg.seg_id);
+            } else {
+                leading = false;
+                kept.push(seg);
+            }
+        }
+        manifest.segments = kept;
+
+        // 3. Enforce global `max_retention_bytes` backstop: evict oldest sealed segments from front.
+        let cap = config.max_retention_bytes as u64;
         loop {
             let retained: u64 = manifest.segments.iter().map(|s| s.byte_len).sum();
             if retained <= cap {
@@ -1894,12 +2577,18 @@ impl CdcLog {
             }
             let removed = manifest.segments.remove(0);
             if removed.max_commit_ts > 0 {
-                manifest.min_available_commit_ts = manifest
-                    .min_available_commit_ts
-                    .max(removed.max_commit_ts + 1);
+                let next = removed.max_commit_ts + 1;
+                manifest.min_available_commit_ts = manifest.min_available_commit_ts.max(next);
+                manifest.all_tables_min_available = manifest.all_tables_min_available.max(next);
             }
             to_unlink.push(removed.seg_id);
         }
+
+        // Prune per-table availability floors already subsumed by `min_available_commit_ts`.
+        let phys_floor = manifest.min_available_commit_ts;
+        manifest
+            .table_min_available
+            .retain(|&(_, ts)| ts > phys_floor);
 
         GcPlan {
             manifest,
@@ -1907,9 +2596,26 @@ impl CdcLog {
         }
     }
 
-    /// Plan GC against the live manifest exactly as it stands.
+    /// Plan GC against the live manifest, also draining any pending disable coverage clears.
     fn plan_gc_locked(&self, guard: &CdcLogInner) -> GcPlan {
-        self.plan_gc(guard.manifest.clone(), &guard.view_pins)
+        self.plan_gc_locked_with_mode(guard, GcMode::Full)
+    }
+
+    fn plan_gc_locked_with_mode(&self, guard: &CdcLogInner, mode: GcMode) -> GcPlan {
+        let mut candidate = guard.manifest.clone();
+        let head = guard.last_commit_ts.max(guard.observed_commit_ts);
+        if guard.pending_disable_all || !guard.pending_disable_tables.is_empty() {
+            let desired = Self::desired_scope_locked(guard);
+            Self::reconcile_coverage_into(&mut candidate, &desired, head);
+        }
+        self.plan_gc_with_mode(
+            candidate,
+            &guard.config,
+            &guard.view_pins,
+            self.now_ms(),
+            head,
+            mode,
+        )
     }
 
     /// Persist a [`GcPlan`], then -- and only then -- make it visible and unlink its segments.
@@ -1919,19 +2625,217 @@ impl CdcLog {
     fn commit_gc_plan_locked(&self, guard: &mut CdcLogInner, mut plan: GcPlan) -> Result<()> {
         self.write_manifest_checked(&mut plan.manifest)?;
         guard.manifest = plan.manifest;
+        if guard.pending_disable_all || !guard.pending_disable_tables.is_empty() {
+            guard.pending_disable_all = false;
+            guard.pending_disable_tables.clear();
+            self.sync_policy_locked(guard);
+        }
+        guard.pending_disable_all = false;
+        guard.pending_disable_tables.clear();
+        self.sync_policy_locked(guard);
         self.unlink_gc_segments_locked(guard, plan.to_unlink);
         Ok(())
     }
 
-    /// Snapshot metadata needed by `CdcReader` to locate or refresh the segment containing
-    /// `target_commit_ts`.
-    pub(crate) fn segment_for_commit_ts(
+    /// Compact mixed sealed `.clog` segments whose dead/reclaimable table bytes dominate,
+    /// stripping expired or unpinned tables while preserving atomic multi-table frames for live
+    /// tables. Runs off commit locks (`compact_lock` only).
+    fn compact_mixed_segments_with_mode(&self, mode: GcMode) -> Result<()> {
+        let _compacting = self.compact_lock.lock().unwrap_or_else(|p| p.into_inner());
+        loop {
+            let candidate = {
+                let mut guard = self.lock_inner();
+                let now_ms = self.now_ms();
+                let desired = Self::desired_scope_locked(&guard);
+                let total_bytes: u64 = guard.manifest.segments.iter().map(|s| s.byte_len).sum();
+                let over_cap = total_bytes > guard.config.max_retention_bytes as u64;
+                let min_dead = (guard.config.segment_size_bytes as u64 / 4).max(256);
+
+                let mut chosen: Option<(CdcSegmentMeta, HashSet<TableId>, Vec<TableId>)> = None;
+                for seg in &guard.manifest.segments {
+                    if !seg.sealed || seg.table_bytes.len() < 2 {
+                        continue;
+                    }
+                    let mut live_tables = HashSet::new();
+                    let mut dead_tables = Vec::new();
+                    let mut dead_bytes = 0u64;
+                    let mut live_bytes = 0u64;
+                    for &(tid, bytes) in &seg.table_bytes {
+                        if Self::is_table_reclaimable_in_segment(
+                            &guard.manifest,
+                            &guard.config,
+                            &guard.view_pins,
+                            &desired,
+                            tid,
+                            seg,
+                            now_ms,
+                            mode,
+                        ) {
+                            dead_tables.push(tid);
+                            dead_bytes = dead_bytes.saturating_add(bytes);
+                        } else {
+                            live_tables.insert(tid);
+                            live_bytes = live_bytes.saturating_add(bytes);
+                        }
+                    }
+                    if live_bytes == 0 || dead_bytes == 0 {
+                        continue;
+                    }
+                    let total_attr = dead_bytes.saturating_add(live_bytes);
+                    if dead_bytes.saturating_mul(2) >= total_attr
+                        && (dead_bytes >= min_dead || over_cap)
+                    {
+                        chosen = Some((seg.clone(), live_tables, dead_tables));
+                        break;
+                    }
+                }
+                let Some((old_seg, live_tables, dead_tables)) = chosen else {
+                    return Ok(());
+                };
+                // Reserve a fresh segment ID cleanly before releasing the lock.
+                let new_seg_id = guard.manifest.next_seg_id;
+                guard.manifest.next_seg_id = new_seg_id + 1;
+                (old_seg, live_tables, dead_tables, new_seg_id)
+            };
+
+            let (old_seg, live_tables, dead_tables, new_seg_id) = candidate;
+            let old_path = self.cdc_dir.join(segment_filename(old_seg.seg_id));
+            let new_path = self.cdc_dir.join(segment_filename(new_seg_id));
+
+            let build_res: Result<CdcSegmentMeta> = (|| {
+                let mut reader = SegmentReader::open(
+                    old_path.clone(),
+                    old_seg.seg_id,
+                    true,
+                    old_seg.data_end_offset,
+                )?;
+                let mut writer =
+                    SegmentWriter::create(new_path.clone(), new_seg_id, old_seg.min_commit_ts)?;
+                let mut table_bytes: Vec<(TableId, u64)> = Vec::new();
+                while let Some(frame) = reader.next_frame()? {
+                    if let Some((filtered_payload, frame_tb)) =
+                        filter_frame_payload(&frame.payload, |tid| live_tables.contains(&tid))?
+                    {
+                        writer.append_frame(
+                            frame.commit_ts,
+                            frame.txn_id,
+                            frame.wall_time_ms,
+                            &filtered_payload,
+                        )?;
+                        merge_table_bytes(&mut table_bytes, &frame_tb);
+                    }
+                }
+                let (data_end, total_len) = writer.seal_and_sync()?;
+                sync_dir(&self.cdc_dir)?;
+                Ok(CdcSegmentMeta {
+                    seg_id: new_seg_id,
+                    min_commit_ts: writer.min_commit_ts(),
+                    max_commit_ts: writer.max_commit_ts(),
+                    min_wall_time_ms: writer.min_wall_time_ms(),
+                    max_wall_time_ms: writer.max_wall_time_ms(),
+                    data_end_offset: data_end,
+                    byte_len: total_len,
+                    frame_count: writer.frame_count(),
+                    sealed: true,
+                    table_bytes,
+                })
+            })();
+
+            let new_meta = match build_res {
+                Ok(meta) => meta,
+                Err(err) => {
+                    let _ = std::fs::remove_file(&new_path);
+                    return Err(err);
+                }
+            };
+
+            let mut guard = self.lock_inner();
+            let Some(pos) = guard
+                .manifest
+                .segments
+                .iter()
+                .position(|s| s.seg_id == old_seg.seg_id)
+            else {
+                // Old segment was already collected concurrently.
+                drop(guard);
+                let _ = std::fs::remove_file(&new_path);
+                continue;
+            };
+            let mut candidate_manifest = guard.manifest.clone();
+            let next_after_old = old_seg.max_commit_ts.saturating_add(1);
+            for tid in &dead_tables {
+                candidate_manifest.raise_table_min_available(*tid, next_after_old);
+            }
+            candidate_manifest.all_tables_min_available = candidate_manifest
+                .all_tables_min_available
+                .max(next_after_old);
+
+            let reclaimed_bytes = old_seg.byte_len.saturating_sub(new_meta.byte_len);
+            let remove_new = new_meta.frame_count == 0;
+            if remove_new {
+                candidate_manifest.segments.remove(pos);
+            } else {
+                candidate_manifest.segments[pos] = new_meta;
+            }
+            if let Err(err) = self.write_manifest_checked(&mut candidate_manifest) {
+                drop(guard);
+                let _ = std::fs::remove_file(&new_path);
+                return Err(err);
+            }
+            guard.manifest = candidate_manifest;
+            guard.segments_compacted += 1;
+            guard.bytes_reclaimed_by_compaction = guard
+                .bytes_reclaimed_by_compaction
+                .saturating_add(reclaimed_bytes);
+            if remove_new {
+                let _ = std::fs::remove_file(&new_path);
+            }
+            self.unlink_gc_segments_locked(&mut guard, vec![old_seg.seg_id]);
+        }
+    }
+
+    /// Effective minimum available `commit_ts` for an ad-hoc or filtered reader.
+    pub(crate) fn min_available_for_tables(&self, table_filter: Option<&HashSet<TableId>>) -> u64 {
+        let guard = self.lock_inner();
+        match table_filter {
+            None => guard
+                .manifest
+                .min_available_commit_ts
+                .max(guard.manifest.all_tables_min_available),
+            Some(filter) if filter.is_empty() => 0,
+            Some(filter) => filter
+                .iter()
+                .fold(guard.manifest.min_available_commit_ts, |acc, &tid| {
+                    acc.max(guard.manifest.table_min_available_of(tid))
+                }),
+        }
+    }
+
+    /// Snapshot metadata needed by `CdcReader` / `CdcSlotReader` to locate the next segment at or
+    /// after `target_commit_ts` that may contain entries matching `table_filter`.
+    ///
+    /// Also returns `skipped_through`: the highest `max_commit_ts` among non-matching segments
+    /// skipped before the returned segment (or `0` if none were skipped), so callers can safely
+    /// advance past segments proved absent of any matching table.
+    pub(crate) fn segment_for_commit_ts_filtered(
         &self,
         target_commit_ts: u64,
         slot_name: Option<&str>,
-    ) -> Result<Option<CdcSegmentMeta>> {
+        table_filter: Option<&HashSet<TableId>>,
+    ) -> Result<(Option<CdcSegmentMeta>, u64)> {
         let guard = self.lock_inner();
-        let min_avail = guard.manifest.min_available_commit_ts;
+        let min_avail = match table_filter {
+            None => guard
+                .manifest
+                .min_available_commit_ts
+                .max(guard.manifest.all_tables_min_available),
+            Some(filter) if filter.is_empty() => 0,
+            Some(filter) => filter
+                .iter()
+                .fold(guard.manifest.min_available_commit_ts, |acc, &tid| {
+                    acc.max(guard.manifest.table_min_available_of(tid))
+                }),
+        };
         if min_avail > 0 && target_commit_ts < min_avail {
             return Err(Error::CdcSlotExpired {
                 slot: slot_name.unwrap_or("<adhoc>").to_string(),
@@ -1939,15 +2843,20 @@ impl CdcLog {
                 min_available_ts: min_avail,
             });
         }
+        let mut skipped_through = 0u64;
         for seg in &guard.manifest.segments {
-            if seg.frame_count == 0 {
+            if seg.frame_count == 0 || seg.max_commit_ts < target_commit_ts {
                 continue;
             }
-            if seg.max_commit_ts >= target_commit_ts {
-                return Ok(Some(seg.clone()));
+            if let Some(filter) = table_filter
+                && !seg.may_match_tables(filter)
+            {
+                skipped_through = skipped_through.max(seg.max_commit_ts);
+                continue;
             }
+            return Ok((Some(seg.clone()), skipped_through));
         }
-        Ok(None)
+        Ok((None, skipped_through))
     }
 
     /// Refresh metadata for a specific segment `seg_id` currently open in a `CdcReader`.
@@ -2089,24 +2998,36 @@ fn rebuild_manifest_from_segments(cdc_dir: &Path) -> Result<Option<CdcManifest>>
     // keeping `next_seg_id` above every existing file is also what stops the orphan sweep from
     // treating those files as crashed-mid-rotation leftovers.
     manifest.next_seg_id = highest_seg_id.saturating_add(1);
-    let mut prev_max_ts = 0u64;
+    let mut scanned = Vec::new();
     for (seg_id, path) in files {
-        let Ok(info) = sanitize_active_segment(&path, seg_id, prev_max_ts) else {
+        let Ok(info) = sanitize_active_segment(&path, seg_id, 0) else {
             continue;
         };
         if info.frame_count == 0 {
             continue;
         }
-        prev_max_ts = info.max_commit_ts;
-        manifest.segments.push(CdcSegmentMeta {
+        scanned.push(CdcSegmentMeta {
             seg_id,
             min_commit_ts: info.min_commit_ts,
             max_commit_ts: info.max_commit_ts,
+            min_wall_time_ms: info.min_wall_time_ms,
+            max_wall_time_ms: info.max_wall_time_ms,
             data_end_offset: info.data_end_offset,
             byte_len: info.byte_len,
             frame_count: info.frame_count,
             sealed: info.sealed,
+            table_bytes: info.table_bytes,
         });
+    }
+    // Compacted segments can carry a higher `seg_id` than newer segments, so order by `min_commit_ts`.
+    scanned.sort_unstable_by_key(|s| (s.min_commit_ts, s.seg_id));
+    let mut prev_max_ts = 0u64;
+    for seg in scanned {
+        if seg.min_commit_ts <= prev_max_ts {
+            continue;
+        }
+        prev_max_ts = seg.max_commit_ts;
+        manifest.segments.push(seg);
     }
     manifest.flushed_commit_ts = manifest.segments.last().map_or(0, |seg| seg.max_commit_ts);
     // `min_available_commit_ts` records history pruned by GC. Segment 1 still being present
@@ -2145,7 +3066,8 @@ mod tests {
         let seg1_path = dir.join(segment_filename(1));
         let mut w1 = SegmentWriter::create(seg1_path.clone(), 1, 1).unwrap();
         for ts in 1..=4u64 {
-            w1.append_frame(ts, TxnId(ts), &[7u8; 256]).unwrap();
+            w1.append_frame(ts, TxnId(ts), ts * 1_000, &[7u8; 256])
+                .unwrap();
         }
         w1.sync_data().unwrap();
         let seg1_end = w1.write_offset();
@@ -2164,7 +3086,8 @@ mod tests {
         let seg2_path = dir.join(segment_filename(2));
         let mut w2 = SegmentWriter::create(seg2_path, 2, 5).unwrap();
         for ts in 5..=8u64 {
-            w2.append_frame(ts, TxnId(ts), &[9u8; 256]).unwrap();
+            w2.append_frame(ts, TxnId(ts), ts * 1_000, &[9u8; 256])
+                .unwrap();
         }
         w2.sync_data().unwrap();
         let seg2_end = w2.write_offset();
@@ -2178,19 +3101,25 @@ mod tests {
                 seg_id: 1,
                 min_commit_ts: 1,
                 max_commit_ts: 4,
+                min_wall_time_ms: 1_000,
+                max_wall_time_ms: 4_000,
                 data_end_offset: seg1_end,
                 byte_len: seg1_end,
                 frame_count: 4,
                 sealed: false,
+                table_bytes: Vec::new(),
             },
             CdcSegmentMeta {
                 seg_id: 2,
                 min_commit_ts: 5,
                 max_commit_ts: 8,
+                min_wall_time_ms: 5_000,
+                max_wall_time_ms: 8_000,
                 data_end_offset: seg2_end,
                 byte_len: seg2_end,
                 frame_count: 4,
                 sealed: false,
+                table_bytes: Vec::new(),
             },
         ];
         write_manifest_atomic(&dir, &mut manifest).unwrap();
@@ -2252,14 +3181,14 @@ mod tests {
         // With segment 1 sealed, phase 2 of `plan_gc_locked` can finally evict it.
         let before = log.stats();
         assert_eq!(before.segments, 2);
-        assert!(before.bytes_retained > log.config.max_retention_bytes as u64);
+        assert!(before.bytes_retained > log.config().max_retention_bytes as u64);
         log.flush_and_sync().unwrap();
         let after = log.stats();
         assert_eq!(
             after.segments, 1,
             "max_retention_bytes could not evict the stalled segment"
         );
-        assert!(after.bytes_retained <= log.config.max_retention_bytes as u64);
+        assert!(after.bytes_retained <= log.config().max_retention_bytes as u64);
         assert_eq!(after.min_available_commit_ts, 5);
         assert_eq!(after.segments_gc_deleted, 1);
         assert!(!dir.join(segment_filename(1)).exists());
@@ -2299,7 +3228,8 @@ mod tests {
         // recovered from an older copy). Its data must survive.
         let mut w1 = SegmentWriter::create(dir.join(segment_filename(1)), 1, 1).unwrap();
         for ts in 1..=3u64 {
-            w1.append_frame(ts, TxnId(ts), &[1u8; 64]).unwrap();
+            w1.append_frame(ts, TxnId(ts), ts * 1_000, &[1u8; 64])
+                .unwrap();
         }
         w1.sync_data().unwrap();
         drop(w1);
@@ -2307,7 +3237,8 @@ mod tests {
         // Segment 2: the referenced active segment.
         let mut w2 = SegmentWriter::create(dir.join(segment_filename(2)), 2, 4).unwrap();
         for ts in 4..=5u64 {
-            w2.append_frame(ts, TxnId(ts), &[2u8; 64]).unwrap();
+            w2.append_frame(ts, TxnId(ts), ts * 1_000, &[2u8; 64])
+                .unwrap();
         }
         w2.sync_data().unwrap();
         let seg2_end = w2.write_offset();
@@ -2325,10 +3256,13 @@ mod tests {
             seg_id: 2,
             min_commit_ts: 4,
             max_commit_ts: 5,
+            min_wall_time_ms: 4_000,
+            max_wall_time_ms: 5_000,
             data_end_offset: seg2_end,
             byte_len: seg2_end,
             frame_count: 2,
             sealed: false,
+            table_bytes: Vec::new(),
         }];
         write_manifest_atomic(&dir, &mut manifest).unwrap();
 
@@ -2361,20 +3295,20 @@ mod tests {
         // Segment 1 survives; segment 2 is zero-length; segment 3 is intact but sits *behind*
         // the hole, so its meta must be dropped too.
         let mut w1 = SegmentWriter::create(dir.join(segment_filename(1)), 1, 1).unwrap();
-        w1.append_frame(1, TxnId(1), &[1u8; 32]).unwrap();
-        w1.append_frame(2, TxnId(2), &[1u8; 32]).unwrap();
+        w1.append_frame(1, TxnId(1), 1_000, &[1u8; 32]).unwrap();
+        w1.append_frame(2, TxnId(2), 2_000, &[1u8; 32]).unwrap();
         w1.sync_data().unwrap();
         let (seg1_data_end, seg1_len) = w1.seal_and_sync().unwrap();
         drop(w1);
 
         let mut w2 = SegmentWriter::create(dir.join(segment_filename(2)), 2, 3).unwrap();
-        w2.append_frame(3, TxnId(3), &[2u8; 32]).unwrap();
+        w2.append_frame(3, TxnId(3), 3_000, &[2u8; 32]).unwrap();
         w2.sync_data().unwrap();
         let (seg2_data_end, seg2_len) = w2.seal_and_sync().unwrap();
         drop(w2);
 
         let mut w3 = SegmentWriter::create(dir.join(segment_filename(3)), 3, 4).unwrap();
-        w3.append_frame(4, TxnId(4), &[3u8; 32]).unwrap();
+        w3.append_frame(4, TxnId(4), 4_000, &[3u8; 32]).unwrap();
         w3.sync_data().unwrap();
         let seg3_end = w3.write_offset();
         drop(w3);
@@ -2387,28 +3321,37 @@ mod tests {
                 seg_id: 1,
                 min_commit_ts: 1,
                 max_commit_ts: 2,
+                min_wall_time_ms: 1_000,
+                max_wall_time_ms: 2_000,
                 data_end_offset: seg1_data_end,
                 byte_len: seg1_len,
                 frame_count: 2,
                 sealed: true,
+                table_bytes: Vec::new(),
             },
             CdcSegmentMeta {
                 seg_id: 2,
                 min_commit_ts: 3,
                 max_commit_ts: 3,
+                min_wall_time_ms: 3_000,
+                max_wall_time_ms: 3_000,
                 data_end_offset: seg2_data_end,
                 byte_len: seg2_len,
                 frame_count: 1,
                 sealed: true,
+                table_bytes: Vec::new(),
             },
             CdcSegmentMeta {
                 seg_id: 3,
                 min_commit_ts: 4,
                 max_commit_ts: 4,
+                min_wall_time_ms: 4_000,
+                max_wall_time_ms: 4_000,
                 data_end_offset: seg3_end,
                 byte_len: seg3_end,
                 frame_count: 1,
                 sealed: false,
+                table_bytes: Vec::new(),
             },
         ];
         write_manifest_atomic(&dir, &mut manifest).unwrap();
@@ -2470,7 +3413,8 @@ mod tests {
                 SegmentWriter::create(dir.join(segment_filename(seg_id)), seg_id, *range.start())
                     .unwrap();
             for ts in range {
-                w.append_frame(ts, TxnId(ts), &[3u8; 128]).unwrap();
+                w.append_frame(ts, TxnId(ts), ts * 1_000, &[3u8; 128])
+                    .unwrap();
             }
             w.sync_data().unwrap();
             ends.push(w.write_offset());
@@ -2485,19 +3429,25 @@ mod tests {
                 seg_id: 1,
                 min_commit_ts: 1,
                 max_commit_ts: 4,
+                min_wall_time_ms: 1_000,
+                max_wall_time_ms: 4_000,
                 data_end_offset: ends[0],
                 byte_len: ends[0],
                 frame_count: 4,
                 sealed: false,
+                table_bytes: Vec::new(),
             },
             CdcSegmentMeta {
                 seg_id: 2,
                 min_commit_ts: 5,
                 max_commit_ts: 8,
+                min_wall_time_ms: 5_000,
+                max_wall_time_ms: 8_000,
                 data_end_offset: ends[1],
                 byte_len: ends[1],
                 frame_count: 4,
                 sealed: false,
+                table_bytes: Vec::new(),
             },
         ];
         write_manifest_atomic(dir, &mut manifest).unwrap();
@@ -2574,8 +3524,9 @@ mod tests {
         // The exact F-014 symptom: a reader at the unchanged watermark must still be served,
         // not told its data expired while the segment holding it sits on disk.
         let located = log
-            .segment_for_commit_ts(1, None)
+            .segment_for_commit_ts_filtered(1, None, None)
             .expect("commit_ts 1 must not report as expired")
+            .0
             .expect("the segment holding commit_ts 1 is still in the manifest");
         assert_eq!(located.seg_id, 1);
         let log = Arc::new(log);
@@ -2601,7 +3552,7 @@ mod tests {
             .join("cdc");
         let _ = std::fs::remove_dir_all(dir.parent().unwrap());
         let cfg = CdcConfig {
-            enabled: true,
+            capture: CdcCaptureMode::AllTables,
             // Small enough that every append rotates, and a 4 GiB retention cap that this test
             // can never reach -- so phase 1 is provably what reclaims the segments.
             segment_size_bytes: 512,
@@ -2634,7 +3585,7 @@ mod tests {
         );
         assert_eq!(stats.segments_gc_unlink_failures, 0);
         assert!(
-            stats.bytes_retained < log.config.max_retention_bytes as u64 / 1024,
+            stats.bytes_retained < log.config().max_retention_bytes as u64 / 1024,
             "this must not be the retention cap doing the work"
         );
 
@@ -2758,7 +3709,7 @@ mod tests {
     fn ticketed_appends_never_rotate_because_prepare_append_rotates_first() {
         let dir = a4_log_dir("ticket_rotation");
         let config = CdcConfig {
-            enabled: true,
+            capture: CdcCaptureMode::AllTables,
             segment_size_bytes: 512,
             ..CdcConfig::default()
         };
@@ -2799,7 +3750,7 @@ mod tests {
     fn dropping_an_unconsumed_append_ticket_releases_its_reservation() {
         let dir = a4_log_dir("ticket_release");
         let config = CdcConfig {
-            enabled: true,
+            capture: CdcCaptureMode::AllTables,
             ..CdcConfig::default()
         };
         let log = CdcLog::open(dir.clone(), config).unwrap();
@@ -2821,7 +3772,7 @@ mod tests {
     fn recording_floor_survives_reopen_before_the_first_frame() {
         let dir = a4_log_dir("floor_reopen");
         let config = CdcConfig {
-            enabled: true,
+            capture: CdcCaptureMode::AllTables,
             ..CdcConfig::default()
         };
         {
@@ -2841,10 +3792,10 @@ mod tests {
         assert_eq!(log.min_available_commit_ts(), 6);
         drop(log);
 
-        // With recording off, no slots and no views, recovery clears the floor: this session's
-        // commits may carry deltas without frames. A durable view keeps it.
+        // With recording Auto, no slots and no views, recovery clears the floor: this session's
+        // commits may carry deltas without frames. A durable view keeps its source tables' floors.
         let off = CdcConfig {
-            enabled: false,
+            capture: CdcCaptureMode::Auto,
             ..CdcConfig::default()
         };
         let dir2 = a4_log_dir("floor_cleared");
@@ -2853,21 +3804,22 @@ mod tests {
             log.note_recording_armed_at(3).unwrap();
         }
         let log = CdcLog::open(dir2.clone(), off).unwrap();
-        log.pin_view_checkpoint(ViewId(1), 0);
+        log.pin_view_checkpoint(ViewId(1), 0, &[TableId(1)]);
         log.discard_after(3).unwrap();
-        assert_eq!(log.test_recording_floor(), 4);
-        log.pin_view_seed(ViewId(1), 3);
-        log.update_view_watermark(ViewId(1), 3);
+        assert_eq!(log.test_table_recording_floor(TableId(1)), 4);
+        assert_eq!(log.test_all_tables_recording_floor(), 0);
+        log.pin_view_seed(ViewId(1), 3, &[TableId(1)]);
+        log.update_view_watermark(ViewId(1), 3, &[TableId(1)]);
         log.release_view_seed(ViewId(1));
-        assert_eq!(log.test_recording_floor(), 4);
-        log.release_view(ViewId(1));
+        assert_eq!(log.test_table_recording_floor(TableId(1)), 4);
+        log.release_view(ViewId(1)).unwrap();
         assert_eq!(log.test_recording_floor(), 0);
         drop(log);
         {
             let log = CdcLog::open(
                 dir2.clone(),
                 CdcConfig {
-                    enabled: true,
+                    capture: CdcCaptureMode::AllTables,
                     ..CdcConfig::default()
                 },
             )
@@ -2877,7 +3829,7 @@ mod tests {
         let log = CdcLog::open(
             dir2.clone(),
             CdcConfig {
-                enabled: false,
+                capture: CdcCaptureMode::Auto,
                 ..CdcConfig::default()
             },
         )
@@ -3058,13 +4010,14 @@ mod tests {
     fn discarding_frames_lowers_every_bound_past_the_recovered_head() {
         let dir = a4_log_dir("discard_bounds");
         let config = CdcConfig {
-            enabled: true,
+            capture: CdcCaptureMode::AllTables,
             ..CdcConfig::default()
         };
         let log = CdcLog::open(dir.clone(), config).unwrap();
         {
             let mut guard = log.lock_inner();
-            guard.manifest.recording_complete_from = 9;
+            guard.manifest.all_tables_complete_from = 9;
+            guard.manifest.all_tables_min_available = 9;
             guard.manifest.min_available_commit_ts = 9;
             guard.manifest.reseed_through = 8;
             guard.manifest.flushed_commit_ts = 8;
@@ -3074,6 +4027,313 @@ mod tests {
         assert_eq!(log.history_available_from(3), 4);
         log.create_slot_acked(test_slot(3), 3).unwrap();
         log.append_committed(4, TxnId(4), &[1u8; 16]).unwrap();
+        let _ = std::fs::remove_dir_all(dir.parent().unwrap());
+    }
+
+    fn encoded_zset_frame(items: &[(TableId, i64, usize)]) -> Vec<u8> {
+        use crate::cdc::codec::{encode_cdc_entry, pack_frame_entries};
+        use crate::types::{ColumnDef, DataType, Value};
+        use crate::{ArrowZSetBatch, ExecBatch};
+
+        let mut raw_entries = Vec::with_capacity(items.len());
+        for &(tid, val, pad_len) in items {
+            let schema = TableSchema {
+                table_id: tid,
+                version: 1,
+                name: format!("t{}", tid.0),
+                columns: vec![
+                    ColumnDef::new("id", DataType::Int64, false),
+                    ColumnDef::new("pad", DataType::VarChar, false),
+                ],
+            };
+            let rows = vec![(
+                vec![Value::Int64(val), Value::VarChar("x".repeat(pad_len))],
+                1i64,
+            )];
+            let az = ArrowZSetBatch::from_weighted_rows(&schema, &rows).unwrap();
+            let delta = ExecBatch::with_weights(az.batch, az.weights).unwrap();
+            let mut buf = Vec::new();
+            encode_cdc_entry(
+                &crate::cdc::CdcEntry::ZSetDelta {
+                    table_id: tid,
+                    schema_version: 1,
+                    delta,
+                },
+                &mut buf,
+            )
+            .unwrap();
+            raw_entries.push(buf);
+        }
+        pack_frame_entries(&raw_entries).unwrap()
+    }
+
+    fn table_slot(name: &str, tables: &[TableId], acked: u64) -> CdcSlot {
+        let mut s = test_slot(acked);
+        s.name = name.into();
+        s.subscription = CdcSubscription::tables(tables.iter().copied());
+        s
+    }
+
+    /// P6D.2: Coverage transitions (`Auto -> Tables -> AllTables -> Tables -> Auto`), `AllTables`
+    /// floor carry-forward, `discard_after` clamping, constant-view exclusion, and view-slot
+    /// exclusion from base recording scope.
+    #[test]
+    fn phase6d_coverage_transitions_and_floor_carry_forward() {
+        let dir = a4_log_dir("p6d_coverage_transitions");
+        let log = CdcLog::open(dir.clone(), CdcConfig::default()).unwrap();
+        let (t1, t2) = (TableId(1), TableId(2));
+
+        assert_eq!(log.effective_recording_scope(), CdcRecordingScope::None);
+        // Constant view (empty source tables) and view-scoped slots never enable base recording.
+        log.pin_view_checkpoint(ViewId(99), 0, &[]);
+        assert_eq!(log.effective_recording_scope(), CdcRecordingScope::None);
+        assert_eq!(
+            log.min_available_for_tables(Some(&HashSet::new())),
+            0,
+            "constant-view empty filter must report 0 floor"
+        );
+
+        // Auto -> Tables([t1]) at head=5 => table_complete_from[t1] = 6.
+        let mut cfg = CdcConfig {
+            capture: CdcCaptureMode::Tables(vec![t1]),
+            ..CdcConfig::default()
+        };
+        log.apply_config_and_reconcile(cfg.clone(), 5).unwrap();
+        assert_eq!(
+            log.effective_recording_scope(),
+            CdcRecordingScope::Tables(vec![t1])
+        );
+        assert_eq!(log.table_status(t1, 5).complete_from, Some(6));
+        assert_eq!(log.table_status(t2, 5).complete_from, None);
+
+        // Tables([t1]) -> Tables([t1, t2]) at head=10 => t1 keeps 6, t2 gets 11.
+        cfg.capture = CdcCaptureMode::Tables(vec![t1, t2]);
+        log.apply_config_and_reconcile(cfg.clone(), 10).unwrap();
+        assert_eq!(log.table_status(t1, 10).complete_from, Some(6));
+        assert_eq!(log.table_status(t2, 10).complete_from, Some(11));
+
+        // Tables([t1, t2]) -> AllTables at head=20 => all_tables_complete_from = 21, t1 keeps 6.
+        cfg.capture = CdcCaptureMode::AllTables;
+        log.apply_config_and_reconcile(cfg.clone(), 20).unwrap();
+        assert_eq!(
+            log.effective_recording_scope(),
+            CdcRecordingScope::AllTables
+        );
+        assert_eq!(log.table_status(t1, 20).complete_from, Some(6));
+        assert_eq!(log.table_status(t2, 20).complete_from, Some(11));
+        assert_eq!(log.table_status(TableId(3), 20).complete_from, Some(21));
+
+        // AllTables -> Tables([t2]) at head=30 => t2 carries min(21, 11) = 11; t1 & AllTables cleared.
+        cfg.capture = CdcCaptureMode::Tables(vec![t2]);
+        log.apply_config_and_reconcile(cfg.clone(), 30).unwrap();
+        assert_eq!(
+            log.effective_recording_scope(),
+            CdcRecordingScope::Tables(vec![t2])
+        );
+        assert_eq!(log.table_status(t1, 30).complete_from, None);
+        assert_eq!(log.table_status(t2, 30).complete_from, Some(11));
+        assert_eq!(log.table_status(TableId(3), 30).complete_from, None);
+
+        // discard_after(8) clamps floors > 9 down to 9.
+        log.discard_after(8).unwrap();
+        assert_eq!(log.table_status(t2, 8).complete_from, Some(9));
+
+        // Tables([t2]) -> Auto => scope returns to None, floors cleared.
+        cfg.capture = CdcCaptureMode::Auto;
+        log.apply_config_and_reconcile(cfg, 8).unwrap();
+        assert_eq!(log.effective_recording_scope(), CdcRecordingScope::None);
+        assert_eq!(log.table_status(t2, 8).complete_from, None);
+        let _ = std::fs::remove_dir_all(dir.parent().unwrap());
+    }
+
+    /// P6D.4: Persist-before-stop invariant via `pending_disable` on manifest write failure.
+    #[test]
+    fn phase6d_pending_disable_stays_recorded_until_manifest_persists() {
+        let dir = a4_log_dir("p6d_pending_disable");
+        let log = CdcLog::open(dir.clone(), CdcConfig::default()).unwrap();
+        let t1 = TableId(1);
+        let v1 = ViewId(1);
+
+        log.pin_view_checkpoint(v1, 0, &[t1]);
+        log.note_recording_armed_at(0).unwrap();
+        assert!(log.recording_policy().includes(t1));
+        assert!(!log.test_has_pending_disable());
+
+        // Inject a manifest write failure during `release_view`: t1 must remain conservatively
+        // recorded (`pending_disable`) because `table_complete_from[t1]` is still on disk.
+        log.test_fail_next_manifest_write(injected());
+        assert!(log.release_view(v1).is_err());
+        assert!(log.test_has_pending_disable());
+        assert!(
+            log.recording_policy().includes(t1),
+            "pending_disable must keep t1 recorded until manifest.current clears its floor"
+        );
+
+        // Once a subsequent manifest write succeeds, `pending_disable` clears and t1 stops.
+        log.collect_garbage().unwrap();
+        assert!(!log.test_has_pending_disable());
+        assert!(!log.recording_policy().includes(t1));
+        assert_eq!(log.effective_recording_scope(), CdcRecordingScope::None);
+        let _ = std::fs::remove_dir_all(dir.parent().unwrap());
+    }
+
+    /// P6D.5: Deterministic mock-clock verification of per-table `max_retention_secs`, O(1)
+    /// non-leading single-table segment unlink, mixed-segment dead-table compaction,
+    /// `min_retention_secs` precedence, backward OS clock guard, and idle active segment expiry.
+    #[test]
+    fn phase6d_mock_clock_retention_tiers_non_leading_unlink_and_compaction() {
+        use crate::cdc::CdcRetentionOverride;
+
+        let dir = a4_log_dir("p6d_mock_clock_retention");
+        let (t_fast, t_slow) = (TableId(1), TableId(2));
+        let mut cfg = CdcConfig {
+            capture: CdcCaptureMode::Tables(vec![t_fast, t_slow]),
+            segment_size_bytes: 700,
+            max_retention_bytes: 16 * 1024 * 1024,
+            ..CdcConfig::default()
+        };
+        cfg.table_retention.insert(
+            t_fast,
+            CdcRetentionOverride {
+                min_retention_secs: Some(600),
+                max_retention_secs: Some(3600), // 1 hour
+                max_retention_bytes: None,
+            },
+        );
+        cfg.table_retention.insert(
+            t_slow,
+            CdcRetentionOverride {
+                min_retention_secs: Some(600),
+                max_retention_secs: Some(7 * 86_400), // 7 days
+                max_retention_bytes: None,
+            },
+        );
+        let log = CdcLog::open(dir.clone(), cfg).unwrap();
+        let t0 = 1_700_000_000_000u64;
+        log.set_test_clock_ms(t0);
+
+        // Pin both tables via durable slots so only age/cap expiry can drop them.
+        log.create_slot_acked(table_slot("s_fast", &[t_fast], 0), 0)
+            .unwrap();
+        log.create_slot_acked(table_slot("s_slow", &[t_slow], 0), 0)
+            .unwrap();
+
+        // Segment 1 (leading): only t_slow.
+        log.append_committed(1, TxnId(1), &encoded_zset_frame(&[(t_slow, 1, 500)]))
+            .unwrap();
+        // Segment 2 (non-leading): only t_fast (triggers rotation from seg 1).
+        log.append_committed(2, TxnId(2), &encoded_zset_frame(&[(t_fast, 2, 500)]))
+            .unwrap();
+        // Segment 3 (mixed): heavy t_fast (600B) + light t_slow (40B) in same frame.
+        log.append_committed(
+            3,
+            TxnId(3),
+            &encoded_zset_frame(&[(t_fast, 3, 550), (t_slow, 30, 20)]),
+        )
+        .unwrap();
+        // Segment 4 (active): only t_slow (forces seg 3 to seal).
+        log.append_committed(4, TxnId(4), &encoded_zset_frame(&[(t_slow, 4, 500)]))
+            .unwrap();
+        log.flush_and_sync().unwrap();
+
+        let before = log.stats();
+        assert_eq!(before.segments, 4, "expected 3 sealed + 1 active segments");
+
+        // Backward OS clock jump must yield age 0 and expire NOTHING.
+        log.set_test_clock_ms(t0 - 10_000_000);
+        log.collect_garbage().unwrap();
+        assert_eq!(log.stats().segments, 4);
+        assert_eq!(log.test_table_min_available(t_fast), 1);
+
+        // Advance +2 hours: t_fast (1h TTL) expires; t_slow (7d TTL) stays live!
+        // Segment 2 (non-leading t_fast-only) must unlink in O(1); segment 3 (mixed) must compact!
+        log.set_test_clock_ms(t0 + 2 * 3_600_000);
+        let bytes_before_gc = log.stats().bytes_retained;
+        log.collect_garbage().unwrap();
+
+        let after = log.stats();
+        assert!(
+            log.test_table_min_available(t_fast) >= 4,
+            "t_fast must be logically expired past commit 3"
+        );
+        assert_eq!(
+            log.test_table_min_available(t_slow),
+            1,
+            "t_slow (7d TTL) must NOT be expired"
+        );
+        assert_eq!(
+            after.segments, 3,
+            "non-leading t_fast-only seg 2 unlinked; seg 1, compacted seg 3, active seg 4 remain"
+        );
+        assert_eq!(after.segments_compacted, 1, "mixed seg 3 must compact once");
+        assert!(
+            after.bytes_reclaimed_by_compaction > 0 && after.bytes_retained < bytes_before_gc,
+            "compaction must shrink bytes retained"
+        );
+
+        // Verify t_slow's frames across seg 1, compacted seg 3, and seg 4 read seamlessly and
+        // preserve exact commit_ts (1, 3, 4) and original wall_time_ms!
+        let (metas, _) = {
+            let g = log.lock_inner();
+            (g.manifest.segments.clone(), g.manifest.next_seg_id)
+        };
+        let mut slow_commits = Vec::new();
+        for seg in &metas {
+            let mut r = crate::cdc::segment::SegmentReader::open(
+                dir.join(segment_filename(seg.seg_id)),
+                seg.seg_id,
+                seg.sealed,
+                seg.data_end_offset,
+            )
+            .unwrap();
+            while let Some(frame) = r.next_frame().unwrap() {
+                assert_eq!(
+                    frame.wall_time_ms, t0,
+                    "compaction must preserve wall_time_ms"
+                );
+                let entries =
+                    crate::cdc::codec::unpack_frame_entries(&frame.payload, |_, _| None).unwrap();
+                for e in entries {
+                    if let crate::cdc::CdcEntry::ZSetDelta { table_id, .. } = e {
+                        assert_eq!(table_id, t_slow, "dead t_fast entries must be stripped");
+                        slow_commits.push(frame.commit_ts);
+                    }
+                }
+            }
+        }
+        assert_eq!(slow_commits, vec![1, 3, 4]);
+
+        // Test `min_retention_secs` on enabled t_slow: acking s_slow at ts=4 at t0 + 100s (< 600s)
+        // must STILL hold sealed seg 1 + compacted seg 3!
+        log.set_test_clock_ms(t0 + 100_000);
+        let s_slow = log.get_slot("s_slow").unwrap();
+        log.ack_slot(&s_slow, 4, 4).unwrap();
+        assert_eq!(
+            log.stats().segments,
+            3,
+            "min_retention_secs (600s) must protect enabled t_slow sealed segments after ack"
+        );
+
+        // Advance past min_retention_secs (700s): acked sealed segments now reclaim!
+        log.set_test_clock_ms(t0 + 700_000);
+        log.collect_garbage().unwrap();
+        assert_eq!(
+            log.stats().segments,
+            1,
+            "sealed segments reclaim once past min_retention_secs"
+        );
+
+        // Idle active segment expiry: with ZERO new writes, advancing past t_slow's 7d TTL seals
+        // and unlinks the idle active segment 4!
+        log.set_test_clock_ms(t0 + 8 * 86_400_000);
+        log.collect_garbage().unwrap();
+        assert_eq!(
+            log.stats().segments,
+            0,
+            "idle active segment must seal and unlink past max_retention_secs"
+        );
+        assert!(log.test_table_min_available(t_slow) >= 5);
+
         let _ = std::fs::remove_dir_all(dir.parent().unwrap());
     }
 }

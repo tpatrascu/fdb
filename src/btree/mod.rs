@@ -1260,12 +1260,16 @@ pub fn update_row(
 }
 
 /// Logical MVCC delete of `row_id` without moving data.
+///
+/// When `capture_old_values` is `false` (unwatched base table), skips reading the row payload and
+/// any overflow chains and returns an empty `old_values`.
 pub fn delete_row(
     bp: &BufferPool,
     txn_mgr: &TxnManager,
     table: &TableHandle,
     row_id: RowId,
     snap: &Snapshot,
+    capture_old_values: bool,
 ) -> Result<Option<DeleteOutcome>> {
     let _smo = table.smo_lock.read().unwrap();
     let schema = table.schema_snapshot();
@@ -1283,7 +1287,11 @@ pub fn delete_row(
             let xmin = TxnId(leaf.xmins()[s]);
             let xmax = TxnId(leaf.xmaxs()[s]);
             if txn_mgr.check_modifiable(row_id.0, xmin, xmax, snap)? {
-                let vals = leaf.read_row(&schema, s, None, &ovf_reader)?;
+                let vals = if capture_old_values {
+                    leaf.read_row(&schema, s, None, &ovf_reader)?
+                } else {
+                    Vec::new()
+                };
                 target = Some((slot, vals));
                 break;
             }

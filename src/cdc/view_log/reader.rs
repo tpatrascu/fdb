@@ -129,11 +129,11 @@ impl Epoch {
         let mut window = seg.window(&self.binding, &mut cursor.buf);
         let mut at = start;
         let (ts, len) = loop {
-            let (ts, len) = window.header(at)?;
-            if ts >= next {
-                break (ts, len);
+            let hdr = window.header(at)?;
+            if hdr.ts >= next {
+                break (hdr.ts, hdr.total);
             }
-            at += len;
+            at += hdr.total;
         };
         if ts > seg.last {
             return Err(corrupt(&seg.file.path, at, "unordered view commit"));

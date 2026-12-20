@@ -95,7 +95,7 @@ Live materialized views are backed by **out-of-core `ColumnarSpine`s** ([`src/ex
 | --- | --- | --- |
 | `ColumnarSpine`, `SpineSnapshot`, `ExecutionConfig::spine_mem_budget_bytes` & `DatabaseStats::spine_compactions` | [`spine.rs`](../src/exec/spill/spine/mod.rs), [`db.rs`](../src/db/mod.rs) | Active for all materialized views: L0–Lk size-tiered compaction, prefix-bounded `MergeMode::SpineConsolidate`, Bloom prefix pruning, and orphan `.spine` sweeping on open. |
 | `ColumnarBlock` (`FLAG_HAS_WEIGHTS`, `FLAG_HAS_KEYS`) & `"FDBR"` Format v1 `RunFileWriter` / `RunFileReader` | [`codec.rs`](../src/cdc/codec.rs), [`run_file.rs`](../src/exec/spill/run_file/mod.rs) | Active for both `.run` spills and `.spine` runs with mandatory `RUN_FLAG_HAS_DESCRIPTOR_CRC` and persisted `BloomKeyExtractor` policies. |
-| `ViewRefreshMode::{Sync, Async}` & `CdcLog::update_view_watermark` | [`view.rs`](../src/dbsp/view.rs), [`log.rs`](../src/cdc/log.rs) | Active: `REFRESH ASYNC` spawns a background worker tailing `CdcReader` and pinning its position in the `CdcLog` even when `CdcConfig::enabled == false`. |
+| `ViewRefreshMode::{Sync, Async}` & `CdcLog::update_view_watermark` | [`view.rs`](../src/dbsp/view.rs), [`log.rs`](../src/cdc/log.rs) | Active: `REFRESH ASYNC` spawns a background worker tailing `CdcReader` and pinning its transitive source tables in the `CdcLog` automatically under default `CdcCaptureMode::Auto`. |
 | Durable `CatalogData::views` & `views/v_<id>/manifest.current` checkpoints | [`meta.rs`](../src/page/meta.rs), [`checkpoint.rs`](../src/dbsp/checkpoint.rs), [`view_recovery.rs`](../src/db/view_recovery.rs) | Active: see [Keep views across restarts](#keep-views-across-restarts). |
 
 ---
@@ -116,7 +116,7 @@ flowchart TB
 
     ABORT["Transaction Abort / Rollback\nDrops prepared/reserved view steps; view state is never mutated"]
 
-    DROP["Drop\nDROP MATERIALIZED VIEW [IF EXISTS] / Database::drop_view\nChecks dependent views, logs the new catalog, removes from ViewRegistry under commit_ddl_gate.write(),\nstops & joins async worker outside locks, deletes spilled runs and the checkpoint"]
+    DROP["Drop\nDROP MATERIALIZED VIEW [IF EXISTS] / Database::drop_view\nChecks dependent views and 6C view slots, logs new catalog omitting view + view_retention,\nunregisters under checkpoint_gate.read() -> commit_ddl_gate.write(), joins async worker,\nwaits for WAL sync, releases pins & disables unshared tables in CDC, reclaims sealed segments & view files"]
 
     REOPEN["Close & Reopen Database\nReplan each view in the catalog, open its checkpoint runs,\nreplay the CDC frames after the checkpoint"]
 
@@ -167,12 +167,12 @@ Commits stop only while the immutable run lists are copied. Writing the files ha
 - Sync views are up to date when `open` returns. The replay happens inside `open`, one commit at a time. In a local sample with two views it took about 1 ms per commit of 10 rows, so a long tail of small commits can take longer than computing the views again. Checkpoint more often if that matters.
 - Async workers read their frames in the background. Use `wait_for_view_commit_ts` as usual.
 
-The base tables are not read, so vacuuming them does not matter. The CDC log keeps what each checkpoint needs, also with `CdcConfig::enabled = false`. This is the cost of an old checkpoint: the log cannot release the history after it. Subscriptions opened with `open_view_cdc_reader` after a restart start there and never report replayed changes.
+The base tables are not read, so vacuuming them does not matter. The CDC log records and pins only each view's transitive source tables (automatically disabling any unshared source table when the view is dropped, and recording nothing for constant views). This is the cost of an old checkpoint: the log cannot release the history of those source tables after it. Subscriptions opened with `open_view_cdc_reader` after a restart start there and never report replayed changes.
 
 A view is computed from its tables again, at the latest commit, when
 
 - it has no checkpoint yet, because the process ended before the first one was written
-- the history after the checkpoint was evicted by `CdcConfig::max_retention_bytes` or lost
+- the history for one of its transitive source tables after the checkpoint was evicted by retention (`max_retention_bytes` or `max_retention_secs`) or lost (missing history on one table reseeds only views depending on that table)
 - committed changes in the WAL could not be moved to the CDC log during this open
 - a sync view it reads from was computed again at a later commit than its own checkpoint
 

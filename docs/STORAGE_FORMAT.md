@@ -23,7 +23,7 @@ first query spill. Nothing else belongs in the directory:
 | `fdb.lock` | Advisory exclusive open lock (`File::try_lock`). Acquired first; a second process opening the same directory fails with `WouldBlock` rather than corrupting it. Holds no payload (0 bytes). | — |
 | `data.pax` | The paged heap: meta page, catalog page, PAX leaves, B+ tree internals, overflow pages, free pages, and secondary index pages. | [§1](#1-common-page-header-32-bytes-offset-032)–[§6](#6-secondary-index-b-tree-pages-pagetypeindexinternal--6-pagetypeindexleaf--7) |
 | `wal.log` | Write-ahead log; the source of truth for both page state and logical deltas. Replaced atomically via transient `wal.checkpoint.<pid>.<id>` during truncating checkpoints ([`wal/manager.rs`](../src/wal/manager.rs)). | [§7](#7-write-ahead-log-wallog-framing) |
-| `cdc/` | Logical Z-set CDC log: `seg_<16-digit-id>.clog` segments plus `generation.floor` and `manifest.current` (atomically staged via `manifest.<seq>.tmp`). Frames are recorded when `cdc.enabled` is set or a durable slot or materialized view exists. | [§8](#8-logical-z-set-cdc-log-db_dircdc) |
+| `cdc/` | Logical Z-set CDC log: `seg_<16-digit-id>.clog` segments plus `generation.floor` and `manifest.current` (atomically staged via `manifest.<seq>.tmp`). Frames are recorded selectively for tables covered by persisted `CatalogData::cdc_config`, active durable base slots, or non-constant materialized views. | [§8](#8-logical-z-set-cdc-log-db_dircdc) |
 | `views/` | Checkpoints of materialized views: one directory `v_<view_id>/` each, with `manifest.current` and the `.spine` runs it names. `cdc/` in there holds the [output log](#87-view-output-logs-viewsv_idcdce_epoch) of a durably subscribed view. | [§8.6](#86-view-checkpoints-viewsv_id) |
 | `tmp_spill/` | Default namespace for ephemeral query spill files (`q_<query_id>_<seq>.run`), temporary paged run indexes (`x_<seq>.idx`) and their advisory lock (`.fdb-spill.lock`). `exec.spill_dir` selects a configured root instead. | [§8.5](#85-columnar-run-files-run--spine-fdbr-format-v1) |
 
@@ -192,8 +192,9 @@ and `IndexDef::encode` in [`types.rs`](../src/types.rs):
      - `created_at_commit_ts` is the `commit_ts` at which the view was **created**; it is not a refresh or checkpoint watermark.
      - `source_table_ids` are the tables whose changes the view consumes, including those reached through inlined upstream views. `source_view_ids` are the views its text names. The bindings record each table the text reads with the schema version and the number of leading columns it was bound against, so `ADD COLUMN` never changes a reloaded definition. All three lists are ascending without duplicates.
   4. `next_view_id: u32`, one past the highest `ViewId` ever assigned, or `0` if there never was a view. The copy in MetaPage is only written by checkpoints. This one is logged with every CREATE and DROP, so the ID of a dropped view is not assigned again after a crash.
-     - The catalog alone decides which views exist. CREATE and DROP log its page image before they return. The saved state is in [`views/`](#86-view-checkpoints-viewsv_id).
-     - `table_count`, `index_count`, `view_count`, and the counts inside a view record are all bounded against the bytes remaining before anything is reserved for them, so a corrupt count reports `Error::CorruptPage` (top-level counts) or `Error::InvalidSchema` (counts inside a view record) instead of attempting a huge allocation.
+  5. `cdc_config`: persisted `CdcConfig` record (`capture_tag: u8` [`0 = Auto`, `1 = AllTables`, `2 = Tables` + `u32` count + ascending `TableId`s], `segment_size_bytes: u64`, `min_retention_secs: u64`, `max_retention_secs: u64`, `max_retention_bytes: u64`, `view_min_retention_secs: u64`, `view_max_retention_secs: u64`, `view_max_retention_bytes: u64`, `wal_chunk_rows: u64`, `wal_chunk_bytes: u64`, `max_txn_frame_bytes: u64`, `max_txn_delta_rows: u64`, `max_txn_delta_bytes: u64`, `sync_on_append: u8`, `table_retention_count: u32` + `(table_id: u32, flags: u8, optional u64 fields)`, `view_retention_count: u32` + `(view_id: u32, flags: u8, optional u64 fields)`). Validated on decode against live `tables` and `views` IDs and `CdcConfig::validate()`.
+     - The catalog alone decides which views exist and what CDC configuration is active. CREATE, DROP, and CDC config mutations log its page image before they return. The saved view state is in [`views/`](#86-view-checkpoints-viewsv_id).
+     - `table_count`, `index_count`, `view_count`, and the counts inside a view or `cdc_config` record are all bounded against the bytes remaining before anything is reserved for them, so a corrupt count reports `Error::CorruptPage` (top-level counts) or `Error::InvalidSchema` (inner records) instead of attempting a huge allocation.
 
 ---
 
@@ -508,7 +509,7 @@ Persisted in `<db_dir>/cdc/` as append-only CRC32C-checksummed `.clog` segment f
 ### 8.1 Segment File (`.clog`)
 
 - **Header (32 B):** `magic ("FDBC")`, `version = 1u32`, `seg_id: u64`, `first_commit_ts: u64`, `reserved: u32`, `header_crc32c: u32` (CRC32C over `[0..28]`, including `magic`).
-- **Frames (28 B header + payload):** `frame_magic ("CFRM")`, `crc32c: u32` (over `[8..28 + payload_len]`, i.e., `commit_ts || txn_id || payload_len || payload`), `commit_ts: u64`, `txn_id: u64`, `payload_len: u32`, followed by `[entry_count: u32, CdcEntry...]`:
+- **Frames (36 B header + payload):** `frame_magic ("CFRM")`, `crc32c: u32` (over `[8..36 + payload_len]`, i.e., `commit_ts || txn_id || wall_time_ms || payload_len || payload`), `commit_ts: u64`, `txn_id: u64`, `wall_time_ms: u64` (monotonic UTC Unix milliseconds), `payload_len: u32`, followed by `[entry_count: u32, CdcEntry...]`:
   - `CdcEntry::ZSetDelta`: `entry_tag = 1u8`, `table_id: u32`, `schema_version: u32`, followed by one self-describing `ColumnarBlock` (see below).
   - `CdcEntry::Ddl`: `entry_tag = 2u8`, `ddl_tag: u8` (`1 = CreateTable` -> `table_id: u32`, `TableSchema`; `2 = AddColumn` -> `table_id: u32`, `schema_version: u32`, `ColumnDef`; `3 = DropTable` -> `table_id: u32`).
 - **Sealed Trailer (written on segment rotation):**
@@ -598,27 +599,33 @@ Captured with `xxd -s 0x88 -l 72 cdc/seg_0000000000000001.clog` from the referen
 | 8 | `seq: u64` — monotonic manifest generation; also names the `manifest.<seq>.tmp` staging file |
 | 8 | `next_seg_id: u64` |
 | 8 | `flushed_commit_ts: u64` |
-| 8 | `min_available_commit_ts: u64` — oldest `commit_ts` this log can still serve (`0` = nothing pruned) |
-| 8 | `recording_complete_from: u64` — inclusive start of continuous recording, zero when idle |
+| 8 | `min_available_commit_ts: u64` — oldest physical `commit_ts` retained across all segments (`0` = empty) |
+| 8 | `all_tables_complete_from: u64` — inclusive start of continuous `AllTables` recording (`0` when not recording all tables) |
+| 8 | `all_tables_min_available: u64` — oldest `commit_ts` servable to unfiltered/`AllTables` consumers |
 | 8 | `next_generation: u64` — nonzero, checked allocator shared by all slots |
 | 8 | `reseed_through: u64` — a cut below this boundary cannot prove continuous coverage |
 | 1 | `pending_gap: u8` — resolve unknown history loss against the recovered head before projecting |
+| 4 | `table_complete_from_count: u32`, followed by sorted `(table_id: u32, from_commit_ts: u64)` pairs |
+| 4 | `table_min_available_count: u32`, followed by sorted `(table_id: u32, min_commit_ts: u64)` pairs |
 | 4 | `segment_count: u32` |
-| `45 * segment_count` | `CdcSegmentMeta` records, oldest first |
+| variable | `CdcSegmentMeta` records, ordered by ascending `min_commit_ts` |
 | 4 | `slot_count: u32` |
 | variable | `CdcSlot` records |
 
-Each **`CdcSegmentMeta`** is a fixed **45 bytes**:
+Each **`CdcSegmentMeta`** consists of 65 fixed header bytes followed by its per-table byte map:
 
 | Size | Field |
 | --: | :-- |
-| 8 | `seg_id: u64` |
+| 8 | `seg_id: u64` (unique `< next_seg_id`; compacted segments take a fresh `seg_id` while staying in `min_commit_ts` order) |
 | 8 | `min_commit_ts: u64` |
 | 8 | `max_commit_ts: u64` |
+| 8 | `min_wall_time_ms: u64` |
+| 8 | `max_wall_time_ms: u64` |
 | 8 | `data_end_offset: u64` — end of frame payload data (equals `byte_len` while active, equals `index_offset` once sealed) |
 | 8 | `byte_len: u64` — total file size, including the sparse index + footer once sealed |
 | 4 | `frame_count: u32` |
 | 1 | `sealed: u8` — `0` = active, `1` = sealed; any other value is rejected as corruption |
+| 4 | `table_bytes_count: u32`, followed by sorted `(table_id: u32, bytes: u64)` entries |
 
 Each **`CdcSlot`** is variable-length:
 
@@ -778,7 +785,7 @@ All numbers are little-endian. The manifest and every commit begin with the same
 | `[32..40]` | `floor: u64`, oldest commit still available |
 | `[40..48]` | `durable: u64`. The log is complete through this commit. Commits in the range that have no record changed nothing in the view. |
 | `[48..52]` | `segment_count: u32` |
-| 32 each | `first_commit_ts`, `last_commit_ts`, `commit_count`, `byte_len`, all `u64`, oldest first |
+| 48 each | `first_commit_ts`, `last_commit_ts`, `min_wall_time_ms`, `max_wall_time_ms`, `commit_count`, `byte_len`, all `u64`, oldest first |
 | last 4 | CRC32C over everything before it |
 
 **Commit**
@@ -786,9 +793,9 @@ All numbers are little-endian. The manifest and every commit begin with the same
 | Size | Field |
 | --: | :-- |
 | 24 | identity |
-| 8, 8 | `commit_ts: u64`, `txn_id: u64` |
+| 8, 8, 8 | `commit_ts: u64`, `txn_id: u64`, `wall_time_ms: u64` |
 | 8 | `total_len: u64`, header and trailer included |
-| 4 | CRC32C over the 48 bytes before it |
+| 4 | CRC32C over the 56 bytes before it |
 | variable | Blocks, each `len: u32` and a [`ColumnarBlock`](#columnarblock-24-b-header--payload) with nonzero weights, at most 256 MiB |
 | 4, 8 | `block_count: u32`, `total_len: u64` again |
 | 4 | CRC32C over blocks with their lengths, the 12 bytes before it and the header, in this order |

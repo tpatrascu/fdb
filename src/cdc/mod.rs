@@ -25,14 +25,16 @@ pub use subscription::{
 };
 pub use view_log::ViewCdcStats;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use arrow_array::Int64Array;
 
 use crate::error::{Error, Result};
 use crate::exec::batch::{ExecBatch, rows_to_record_batch};
 use crate::types::{
-    ColumnDef, OrdValue, RowTuple, TableId, TableSchema, TxnId, Value, ViewId, Weight,
+    ColumnDef, OrdValue, RowTuple, TableId, TableSchema, TxnId, Value, ViewId, Weight, read_u8,
+    read_u32, read_u64,
 };
 
 pub use self::log::CdcLog;
@@ -50,28 +52,149 @@ pub const DEFAULT_CDC_MAX_TXN_DELTA_ROWS: usize = 8 * 1024 * 1024;
 /// Default `CdcConfig::max_txn_delta_bytes` (1 GiB).
 pub const DEFAULT_CDC_MAX_TXN_DELTA_BYTES: usize = 1024 * 1024 * 1024;
 
-/// Configuration for the logical Z-set CDC log (`<db_dir>/cdc/`).
-#[derive(Debug, Clone)]
+/// Current wall-clock UTC time in milliseconds since UNIX_EPOCH.
+#[inline]
+pub(crate) fn system_wall_time_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis().min(u64::MAX as u128) as u64)
+}
+
+/// Explicit base-table CDC capture override stored in [`CdcConfig`].
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum CdcCaptureMode {
+    /// Automatic only: record base tables required by active/seeding materialized views and
+    /// active durable base replication slots.
+    #[default]
+    Auto,
+    /// Explicitly record every existing and future base table and all table DDL.
+    AllTables,
+    /// Explicitly record the listed base tables (in addition to active views and slots).
+    Tables(Vec<TableId>),
+}
+
+impl CdcCaptureMode {
+    pub fn auto() -> Self {
+        Self::Auto
+    }
+
+    pub fn all_tables() -> Self {
+        Self::AllTables
+    }
+
+    pub fn tables(ids: impl IntoIterator<Item = TableId>) -> Self {
+        let mut ids: Vec<TableId> = ids.into_iter().collect();
+        ids.sort_unstable();
+        Self::Tables(ids)
+    }
+
+    /// Sort `Tables` in place for canonical encoding.
+    pub(crate) fn sort_canonical(&mut self) {
+        if let Self::Tables(ids) = self {
+            ids.sort_unstable();
+        }
+    }
+}
+
+/// Derived effective base-table CDC recording scope: union of explicit [`CdcConfig::capture`],
+/// active durable base slots, active/seeding materialized views' transitive base tables, and
+/// any tables awaiting durable manifest floor clearing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CdcRecordingScope {
+    /// No base tables are being recorded.
+    None,
+    /// Every existing and future base table (and all table DDL) is recorded.
+    AllTables,
+    /// Only the sorted, unique set of base tables (and their DDL) is recorded.
+    Tables(Vec<TableId>),
+}
+
+impl CdcRecordingScope {
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        matches!(self, Self::None)
+    }
+
+    #[inline]
+    pub fn is_all_tables(&self) -> bool {
+        matches!(self, Self::AllTables)
+    }
+
+    #[inline]
+    pub fn includes(&self, table_id: TableId) -> bool {
+        match self {
+            Self::None => false,
+            Self::AllTables => true,
+            Self::Tables(ids) => ids.binary_search(&table_id).is_ok(),
+        }
+    }
+
+    #[inline]
+    pub fn enabled_table_count(&self) -> usize {
+        match self {
+            Self::None | Self::AllTables => 0,
+            Self::Tables(ids) => ids.len(),
+        }
+    }
+}
+
+/// Optional per-object retention override persisted inside [`CdcConfig`].
+///
+/// Any `None` field inherits the corresponding database-wide default in [`CdcConfig`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct CdcRetentionOverride {
+    /// Minimum time (seconds) to retain sealed history for an enabled object even after all
+    /// consumers acknowledge (`Some(0)` = eager reclamation; `None` = inherit default).
+    pub min_retention_secs: Option<u64>,
+    /// Maximum retention period (seconds) before expiring lagging consumers (`Some(0)` = no age
+    /// limit / byte-cap only; `None` = inherit default).
+    pub max_retention_secs: Option<u64>,
+    /// Hard byte ceiling for this object's retained history (`None` = inherit default).
+    pub max_retention_bytes: Option<usize>,
+}
+
+impl CdcRetentionOverride {
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.min_retention_secs.is_none()
+            && self.max_retention_secs.is_none()
+            && self.max_retention_bytes.is_none()
+    }
+}
+
+/// Resolved effective retention parameters for one base table or materialized view.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CdcEffectiveRetention {
+    pub min_retention_secs: u64,
+    pub max_retention_secs: u64,
+    pub max_retention_bytes: usize,
+}
+
+/// Durable internal database configuration for the logical Z-set CDC log (`<db_dir>/cdc/`) and
+/// per-view durable output logs (`views/v_<id>/cdc/`), persisted in WAL-backed `CatalogData`.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CdcConfig {
-    /// Emit logical Z-set deltas into `<db_dir>/cdc/` on every commit (default: `false`).
+    /// Explicit base-table capture scope (default: [`CdcCaptureMode::Auto`]).
     ///
-    /// When disabled, a durable slot or materialized view still enables CDC recording. A `Sync`
-    /// view receives deltas directly, but a restart replays the log on top of its checkpoint.
-    /// Sealed segments are retained only while a durable slot or view needs them; otherwise GC
-    /// reclaims them after flushing. A consumer that needs
-    /// history must create a durable slot -- an ad-hoc `Database::open_cdc_reader` pins nothing.
-    pub enabled: bool,
+    /// With `Auto`, only tables required by active/seeding materialized views or durable base
+    /// replication slots are recorded. Dropping the last consumer for a table automatically
+    /// disables recording for that table.
+    pub capture: CdcCaptureMode,
     /// Target byte size before rotating and sealing a `.clog` segment (default: 64 MiB).
     pub segment_size_bytes: usize,
-    /// Hard cap on total bytes retained across `.clog` segments before evicting oldest sealed
-    /// segments (default: 4 GiB).
-    ///
-    /// This is the *backstop* for a lagging or abandoned consumer, not the expected footprint: a
-    /// log with nothing pinning it never approaches the cap (see [`CdcConfig::enabled`]). A
-    /// consumer whose slot falls behind far enough to be evicted receives
-    /// [`crate::Error::CdcSlotExpired`].
+    /// Default minimum retention window in seconds for enabled base tables (default: `0`).
+    pub min_retention_secs: u64,
+    /// Default maximum retention period in seconds for base tables (`0` = no age limit; default: `0`).
+    pub max_retention_secs: u64,
+    /// Hard global cap on total bytes retained across base `.clog` segments before evicting
+    /// oldest sealed segments (default: 4 GiB).
     pub max_retention_bytes: usize,
-    /// Separate retained output limit per durably subscribed view.
+    /// Default minimum retention window in seconds for durably subscribed view outputs (default: `0`).
+    pub view_min_retention_secs: u64,
+    /// Default maximum retention period in seconds for durably subscribed view outputs (`0` = no
+    /// age limit; default: `0`).
+    pub view_max_retention_secs: u64,
+    /// Default retained output byte limit per durably subscribed view (default: 4 GiB).
     pub view_max_retention_bytes: usize,
     /// Maximum consolidated rows per `WalRecord::LogicalDeltaChunk` frame (default: 4096).
     ///
@@ -79,66 +202,35 @@ pub struct CdcConfig {
     /// bound binds first determines the chunk size.
     pub wal_chunk_rows: usize,
     /// Hard byte ceiling for the payload of one `WalRecord::LogicalDeltaChunk` (default: 8 MiB).
-    ///
-    /// Row counts alone cannot bound a chunk: 4096 rows of ~1 MiB blobs encode to ~4 GiB, which
-    /// no longer fits the WAL frame's `u32` `payload_len`. Chunking therefore encodes a candidate
-    /// row slice and halves it until the encoded entry fits this budget (a single row that still
-    /// does not fit is emitted alone and caught by the per-transaction frame check).
-    ///
-    /// `wal_chunk_rows` and `wal_chunk_bytes` are **both** enforced; whichever binds first wins.
     pub wal_chunk_bytes: usize,
     /// Per-transaction `.clog` frame payload ceiling, enforced *before* the transaction is
     /// appended to the WAL (default: [`MAX_FRAME_PAYLOAD_LEN`], 256 MiB).
-    ///
-    /// A transaction whose packed CDC frame would exceed this fails cleanly pre-commit with
-    /// `Error::Unsupported` rather than committing durably with an unwritable CDC frame. The
-    /// same ceiling is applied when `Database::open` projects the WAL logical tail. Tunable
-    /// downward for tests and for operators who want to cap transaction fan-out; it is clamped
-    /// by `MAX_FRAME_PAYLOAD_LEN`, which remains the last-resort segment-level defence.
     pub max_txn_frame_bytes: usize,
-    /// Maximum number of buffered logical delta rows one transaction may accumulate before it
-    /// is rejected (default: 8 Mi rows; `0` means unlimited).
-    ///
-    /// A transaction buffers one delta row per `INSERT`, one per `DELETE` and **two** per
-    /// `UPDATE` (the retraction and the insertion), held in memory until commit consolidates
-    /// them. Without a cap a single bulk load grows that buffer without bound and the process
-    /// dies by OOM instead of failing cleanly; the breach is reported at the mutation call, so
-    /// nothing is durable and nothing is published.
-    ///
-    /// `max_txn_delta_rows` and [`CdcConfig::max_txn_delta_bytes`] are **both** enforced;
-    /// whichever bound binds first rejects the transaction. Row counts alone cannot bound the
-    /// buffer (wide `VarChar`/`VarBytes` rows are arbitrarily large), and byte estimates alone
-    /// make a cheap per-row ceiling expensive to reason about -- the same pairing as
-    /// [`CdcConfig::wal_chunk_rows`] + [`CdcConfig::wal_chunk_bytes`].
-    ///
-    /// The default is deliberately far above any reasonable transaction: 8 Mi rows is ~256 MiB
-    /// of buffer even for the narrowest possible row, so in practice `max_txn_delta_bytes`
-    /// binds first for wide rows and this bound catches the pathological
-    /// many-narrow-rows-with-no-blobs case.
+    /// Maximum number of buffered logical delta rows one transaction may accumulate on enabled
+    /// tables before it is rejected (default: 8 Mi rows; `0` means unlimited).
     pub max_txn_delta_rows: usize,
     /// Approximate ceiling on the in-memory footprint of one transaction's buffered logical
-    /// delta rows, in bytes (default: 1 GiB; `0` means unlimited).
-    ///
-    /// Accounted per pushed row as the inline `Value` storage plus the heap payload of the
-    /// variable-length variants, so it tracks the dominant cost without re-encoding anything.
-    /// 1 GiB is four times [`CdcConfig::max_txn_frame_bytes`]'s 256 MiB default ceiling: a
-    /// transaction buffering more than that can essentially never produce a writable frame
-    /// anyway, and the 4x headroom leaves room for consolidation to cancel rows out before the
-    /// frame check runs.
-    ///
-    /// See [`CdcConfig::max_txn_delta_rows`]; both bounds are enforced.
+    /// delta rows on enabled tables, in bytes (default: 1 GiB; `0` means unlimited).
     pub max_txn_delta_bytes: usize,
     /// If `true`, call `fdatasync` on the active `.clog` segment on every commit append
     /// (default: `false`; durability is already guaranteed by `wal.log` + recovery projection).
     pub sync_on_append: bool,
+    /// Granular per-table retention overrides (cleaned up atomically on `DROP TABLE`).
+    pub table_retention: BTreeMap<TableId, CdcRetentionOverride>,
+    /// Granular per-view output retention overrides (cleaned up atomically on `DROP MATERIALIZED VIEW`).
+    pub view_retention: BTreeMap<ViewId, CdcRetentionOverride>,
 }
 
 impl Default for CdcConfig {
     fn default() -> Self {
         Self {
-            enabled: false,
+            capture: CdcCaptureMode::Auto,
             segment_size_bytes: DEFAULT_CDC_SEGMENT_SIZE_BYTES,
+            min_retention_secs: 0,
+            max_retention_secs: 0,
             max_retention_bytes: DEFAULT_CDC_MAX_RETENTION_BYTES,
+            view_min_retention_secs: 0,
+            view_max_retention_secs: 0,
             view_max_retention_bytes: DEFAULT_CDC_MAX_RETENTION_BYTES,
             wal_chunk_rows: DEFAULT_CDC_WAL_CHUNK_ROWS,
             wal_chunk_bytes: DEFAULT_CDC_WAL_CHUNK_BYTES,
@@ -146,11 +238,160 @@ impl Default for CdcConfig {
             max_txn_delta_rows: DEFAULT_CDC_MAX_TXN_DELTA_ROWS,
             max_txn_delta_bytes: DEFAULT_CDC_MAX_TXN_DELTA_BYTES,
             sync_on_append: false,
+            table_retention: BTreeMap::new(),
+            view_retention: BTreeMap::new(),
         }
     }
 }
 
+const RETENTION_FLAG_MIN_SECS: u8 = 1 << 0;
+const RETENTION_FLAG_MAX_SECS: u8 = 1 << 1;
+const RETENTION_FLAG_MAX_BYTES: u8 = 1 << 2;
+const RETENTION_FLAGS_MASK: u8 =
+    RETENTION_FLAG_MIN_SECS | RETENTION_FLAG_MAX_SECS | RETENTION_FLAG_MAX_BYTES;
+/// Minimum encoded bytes for one per-object retention entry: 4B ID + 1B flags + at least one 8B u64.
+const MIN_ENCODED_RETENTION_ENTRY_LEN: usize = 4 + 1 + 8;
+
+fn usize_from_u64(v: u64, what: &str) -> Result<usize> {
+    usize::try_from(v).map_err(|_| {
+        Error::InvalidConfig(format!("cdc.{what} value {v} exceeds platform usize::MAX"))
+    })
+}
+
+fn encode_retention_override(ov: &CdcRetentionOverride, out: &mut Vec<u8>) {
+    let mut flags = 0u8;
+    if ov.min_retention_secs.is_some() {
+        flags |= RETENTION_FLAG_MIN_SECS;
+    }
+    if ov.max_retention_secs.is_some() {
+        flags |= RETENTION_FLAG_MAX_SECS;
+    }
+    if ov.max_retention_bytes.is_some() {
+        flags |= RETENTION_FLAG_MAX_BYTES;
+    }
+    out.push(flags);
+    if let Some(v) = ov.min_retention_secs {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+    if let Some(v) = ov.max_retention_secs {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+    if let Some(v) = ov.max_retention_bytes {
+        out.extend_from_slice(&(v as u64).to_le_bytes());
+    }
+}
+
+fn decode_retention_override(input: &mut &[u8]) -> Result<CdcRetentionOverride> {
+    let flags = read_u8(input)?;
+    if flags == 0 || (flags & !RETENTION_FLAGS_MASK) != 0 {
+        return Err(Error::InvalidSchema(format!(
+            "invalid CDC retention override flags 0x{flags:02x}"
+        )));
+    }
+    let min_retention_secs = if (flags & RETENTION_FLAG_MIN_SECS) != 0 {
+        Some(read_u64(input)?)
+    } else {
+        None
+    };
+    let max_retention_secs = if (flags & RETENTION_FLAG_MAX_SECS) != 0 {
+        Some(read_u64(input)?)
+    } else {
+        None
+    };
+    let max_retention_bytes = if (flags & RETENTION_FLAG_MAX_BYTES) != 0 {
+        Some(usize_from_u64(read_u64(input)?, "max_retention_bytes")?)
+    } else {
+        None
+    };
+    Ok(CdcRetentionOverride {
+        min_retention_secs,
+        max_retention_secs,
+        max_retention_bytes,
+    })
+}
+
 impl CdcConfig {
+    /// Resolve the effective retention policy for base table `table_id`.
+    pub fn effective_table_retention(&self, table_id: TableId) -> CdcEffectiveRetention {
+        let ov = self
+            .table_retention
+            .get(&table_id)
+            .copied()
+            .unwrap_or_default();
+        CdcEffectiveRetention {
+            min_retention_secs: ov.min_retention_secs.unwrap_or(self.min_retention_secs),
+            max_retention_secs: ov.max_retention_secs.unwrap_or(self.max_retention_secs),
+            max_retention_bytes: ov.max_retention_bytes.unwrap_or(self.max_retention_bytes),
+        }
+    }
+
+    /// Resolve the effective output retention policy for materialized view `view_id`.
+    pub fn effective_view_retention(&self, view_id: ViewId) -> CdcEffectiveRetention {
+        let ov = self
+            .view_retention
+            .get(&view_id)
+            .copied()
+            .unwrap_or_default();
+        CdcEffectiveRetention {
+            min_retention_secs: ov
+                .min_retention_secs
+                .unwrap_or(self.view_min_retention_secs),
+            max_retention_secs: ov
+                .max_retention_secs
+                .unwrap_or(self.view_max_retention_secs),
+            max_retention_bytes: ov
+                .max_retention_bytes
+                .unwrap_or(self.view_max_retention_bytes),
+        }
+    }
+
+    /// Whether any base table or view has a non-zero time-based retention period (`min` or `max`).
+    pub fn has_age_retention(&self) -> bool {
+        self.min_retention_secs > 0
+            || self.max_retention_secs > 0
+            || self.view_min_retention_secs > 0
+            || self.view_max_retention_secs > 0
+            || self.table_retention.values().any(|ov| {
+                ov.min_retention_secs.is_some_and(|s| s > 0)
+                    || ov.max_retention_secs.is_some_and(|s| s > 0)
+            })
+            || self.view_retention.values().any(|ov| {
+                ov.min_retention_secs.is_some_and(|s| s > 0)
+                    || ov.max_retention_secs.is_some_and(|s| s > 0)
+            })
+    }
+
+    /// Remove all explicit references to `table_id` (both explicit capture and retention override).
+    /// Returns `true` if the configuration changed.
+    pub(crate) fn remove_table(&mut self, table_id: TableId) -> bool {
+        let mut changed = self.table_retention.remove(&table_id).is_some();
+        if let CdcCaptureMode::Tables(ids) = &mut self.capture {
+            let before = ids.len();
+            ids.retain(|&id| id != table_id);
+            if ids.len() != before {
+                changed = true;
+            }
+            if ids.is_empty() {
+                self.capture = CdcCaptureMode::Auto;
+            }
+        }
+        changed
+    }
+
+    /// Remove any per-view retention override for `view_id`.
+    /// Returns `true` if the configuration changed.
+    pub(crate) fn remove_view(&mut self, view_id: ViewId) -> bool {
+        self.view_retention.remove(&view_id).is_some()
+    }
+
+    /// Canonicalize in-place before validation/persistence: drop all-`None` retention entries and
+    /// sort `CdcCaptureMode::Tables` (without deduplicating so `validate()` still catches duplicates).
+    pub(crate) fn canonicalize(&mut self) {
+        self.capture.sort_canonical();
+        self.table_retention.retain(|_, ov| !ov.is_empty());
+        self.view_retention.retain(|_, ov| !ov.is_empty());
+    }
+
     pub fn validate(&self) -> Result<()> {
         if self.view_max_retention_bytes == 0 {
             return Err(Error::InvalidConfig(
@@ -166,6 +407,20 @@ impl CdcConfig {
             return Err(Error::InvalidConfig(
                 "cdc.max_retention_bytes must be >= cdc.segment_size_bytes".into(),
             ));
+        }
+        if self.max_retention_secs > 0 && self.min_retention_secs > self.max_retention_secs {
+            return Err(Error::InvalidConfig(format!(
+                "cdc.min_retention_secs ({}) must be <= cdc.max_retention_secs ({})",
+                self.min_retention_secs, self.max_retention_secs
+            )));
+        }
+        if self.view_max_retention_secs > 0
+            && self.view_min_retention_secs > self.view_max_retention_secs
+        {
+            return Err(Error::InvalidConfig(format!(
+                "cdc.view_min_retention_secs ({}) must be <= cdc.view_max_retention_secs ({})",
+                self.view_min_retention_secs, self.view_max_retention_secs
+            )));
         }
         if self.wal_chunk_rows == 0 {
             return Err(Error::InvalidConfig(
@@ -192,7 +447,244 @@ impl CdcConfig {
                 "cdc.max_txn_frame_bytes must be <= {MAX_FRAME_PAYLOAD_LEN}"
             )));
         }
+        if let CdcCaptureMode::Tables(ids) = &self.capture {
+            if ids.is_empty() {
+                return Err(Error::InvalidConfig(
+                    "cdc.capture Tables list must be nonempty; use CdcCaptureMode::Auto instead"
+                        .into(),
+                ));
+            }
+            let mut seen = HashSet::with_capacity(ids.len());
+            for &tid in ids {
+                if tid.0 == 0 {
+                    return Err(Error::InvalidConfig(
+                        "cdc.capture contains invalid TableId(0)".into(),
+                    ));
+                }
+                if !seen.insert(tid) {
+                    return Err(Error::InvalidConfig(format!(
+                        "cdc.capture contains duplicate table ID {}",
+                        tid.0
+                    )));
+                }
+            }
+        }
+        for (&tid, ov) in &self.table_retention {
+            if tid.0 == 0 {
+                return Err(Error::InvalidConfig(
+                    "cdc.table_retention contains invalid TableId(0)".into(),
+                ));
+            }
+            if ov.is_empty() {
+                return Err(Error::InvalidConfig(format!(
+                    "cdc.table_retention for table {} has no fields set",
+                    tid.0
+                )));
+            }
+            if ov.max_retention_bytes == Some(0) {
+                return Err(Error::InvalidConfig(format!(
+                    "cdc.table_retention for table {}: max_retention_bytes must be positive",
+                    tid.0
+                )));
+            }
+            let eff = self.effective_table_retention(tid);
+            if eff.max_retention_secs > 0 && eff.min_retention_secs > eff.max_retention_secs {
+                return Err(Error::InvalidConfig(format!(
+                    "cdc.table_retention for table {}: effective min_retention_secs ({}) exceeds \
+                     max_retention_secs ({})",
+                    tid.0, eff.min_retention_secs, eff.max_retention_secs
+                )));
+            }
+        }
+        for (&vid, ov) in &self.view_retention {
+            if vid.0 == 0 {
+                return Err(Error::InvalidConfig(
+                    "cdc.view_retention contains invalid ViewId(0)".into(),
+                ));
+            }
+            if ov.is_empty() {
+                return Err(Error::InvalidConfig(format!(
+                    "cdc.view_retention for view {} has no fields set",
+                    vid.0
+                )));
+            }
+            if ov.max_retention_bytes == Some(0) {
+                return Err(Error::InvalidConfig(format!(
+                    "cdc.view_retention for view {}: max_retention_bytes must be positive",
+                    vid.0
+                )));
+            }
+            let eff = self.effective_view_retention(vid);
+            if eff.max_retention_secs > 0 && eff.min_retention_secs > eff.max_retention_secs {
+                return Err(Error::InvalidConfig(format!(
+                    "cdc.view_retention for view {}: effective min_retention_secs ({}) exceeds \
+                     max_retention_secs ({})",
+                    vid.0, eff.min_retention_secs, eff.max_retention_secs
+                )));
+            }
+        }
         Ok(())
+    }
+
+    /// Encode into `CatalogData` Format v1 bytes.
+    pub fn encode(&self, out: &mut Vec<u8>) {
+        match &self.capture {
+            CdcCaptureMode::Auto => out.push(0),
+            CdcCaptureMode::AllTables => out.push(1),
+            CdcCaptureMode::Tables(ids) => {
+                out.push(2);
+                let mut sorted = ids.clone();
+                sorted.sort_unstable();
+                out.extend_from_slice(&(sorted.len() as u32).to_le_bytes());
+                for tid in sorted {
+                    out.extend_from_slice(&tid.0.to_le_bytes());
+                }
+            }
+        }
+        for v in [
+            self.segment_size_bytes as u64,
+            self.min_retention_secs,
+            self.max_retention_secs,
+            self.max_retention_bytes as u64,
+            self.view_min_retention_secs,
+            self.view_max_retention_secs,
+            self.view_max_retention_bytes as u64,
+            self.wal_chunk_rows as u64,
+            self.wal_chunk_bytes as u64,
+            self.max_txn_frame_bytes as u64,
+            self.max_txn_delta_rows as u64,
+            self.max_txn_delta_bytes as u64,
+        ] {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        out.push(u8::from(self.sync_on_append));
+        out.extend_from_slice(&(self.table_retention.len() as u32).to_le_bytes());
+        for (tid, ov) in &self.table_retention {
+            out.extend_from_slice(&tid.0.to_le_bytes());
+            encode_retention_override(ov, out);
+        }
+        out.extend_from_slice(&(self.view_retention.len() as u32).to_le_bytes());
+        for (vid, ov) in &self.view_retention {
+            out.extend_from_slice(&vid.0.to_le_bytes());
+            encode_retention_override(ov, out);
+        }
+    }
+
+    /// Decode from `CatalogData` Format v1 bytes with strict bounds and invariant checks.
+    pub fn decode(input: &mut &[u8]) -> Result<Self> {
+        let capture = match read_u8(input)? {
+            0 => CdcCaptureMode::Auto,
+            1 => CdcCaptureMode::AllTables,
+            2 => {
+                let count = read_u32(input)? as usize;
+                if count == 0 {
+                    return Err(Error::InvalidSchema(
+                        "CDC capture Tables list cannot be empty".into(),
+                    ));
+                }
+                if count > input.len() / 4 {
+                    return Err(Error::InvalidSchema(format!(
+                        "CDC capture table count {count} exceeds the {} bytes remaining",
+                        input.len()
+                    )));
+                }
+                let mut ids = Vec::with_capacity(count);
+                for _ in 0..count {
+                    let tid = TableId(read_u32(input)?);
+                    if tid.0 == 0 || ids.last().is_some_and(|&prev| prev >= tid) {
+                        return Err(Error::InvalidSchema(
+                            "CDC capture table IDs must be nonzero, ascending and unique".into(),
+                        ));
+                    }
+                    ids.push(tid);
+                }
+                CdcCaptureMode::Tables(ids)
+            }
+            tag => {
+                return Err(Error::InvalidSchema(format!(
+                    "unknown CDC capture mode tag {tag}"
+                )));
+            }
+        };
+        let segment_size_bytes = usize_from_u64(read_u64(input)?, "segment_size_bytes")?;
+        let min_retention_secs = read_u64(input)?;
+        let max_retention_secs = read_u64(input)?;
+        let max_retention_bytes = usize_from_u64(read_u64(input)?, "max_retention_bytes")?;
+        let view_min_retention_secs = read_u64(input)?;
+        let view_max_retention_secs = read_u64(input)?;
+        let view_max_retention_bytes =
+            usize_from_u64(read_u64(input)?, "view_max_retention_bytes")?;
+        let wal_chunk_rows = usize_from_u64(read_u64(input)?, "wal_chunk_rows")?;
+        let wal_chunk_bytes = usize_from_u64(read_u64(input)?, "wal_chunk_bytes")?;
+        let max_txn_frame_bytes = usize_from_u64(read_u64(input)?, "max_txn_frame_bytes")?;
+        let max_txn_delta_rows = usize_from_u64(read_u64(input)?, "max_txn_delta_rows")?;
+        let max_txn_delta_bytes = usize_from_u64(read_u64(input)?, "max_txn_delta_bytes")?;
+        let sync_byte = read_u8(input)?;
+        if sync_byte > 1 {
+            return Err(Error::InvalidSchema(format!(
+                "invalid CDC sync_on_append flag {sync_byte}"
+            )));
+        }
+        let table_ret_count = read_u32(input)? as usize;
+        if table_ret_count > input.len() / MIN_ENCODED_RETENTION_ENTRY_LEN {
+            return Err(Error::InvalidSchema(format!(
+                "CDC table_retention count {table_ret_count} exceeds the {} bytes remaining",
+                input.len()
+            )));
+        }
+        let mut table_retention = BTreeMap::new();
+        let mut prev_tid: Option<TableId> = None;
+        for _ in 0..table_ret_count {
+            let tid = TableId(read_u32(input)?);
+            if tid.0 == 0 || prev_tid.is_some_and(|prev| prev >= tid) {
+                return Err(Error::InvalidSchema(
+                    "CDC table_retention table IDs must be nonzero, ascending and unique".into(),
+                ));
+            }
+            let ov = decode_retention_override(input)?;
+            table_retention.insert(tid, ov);
+            prev_tid = Some(tid);
+        }
+        let view_ret_count = read_u32(input)? as usize;
+        if view_ret_count > input.len() / MIN_ENCODED_RETENTION_ENTRY_LEN {
+            return Err(Error::InvalidSchema(format!(
+                "CDC view_retention count {view_ret_count} exceeds the {} bytes remaining",
+                input.len()
+            )));
+        }
+        let mut view_retention = BTreeMap::new();
+        let mut prev_vid: Option<ViewId> = None;
+        for _ in 0..view_ret_count {
+            let vid = ViewId(read_u32(input)?);
+            if vid.0 == 0 || prev_vid.is_some_and(|prev| prev >= vid) {
+                return Err(Error::InvalidSchema(
+                    "CDC view_retention view IDs must be nonzero, ascending and unique".into(),
+                ));
+            }
+            let ov = decode_retention_override(input)?;
+            view_retention.insert(vid, ov);
+            prev_vid = Some(vid);
+        }
+        let cfg = Self {
+            capture,
+            segment_size_bytes,
+            min_retention_secs,
+            max_retention_secs,
+            max_retention_bytes,
+            view_min_retention_secs,
+            view_max_retention_secs,
+            view_max_retention_bytes,
+            wal_chunk_rows,
+            wal_chunk_bytes,
+            max_txn_frame_bytes,
+            max_txn_delta_rows,
+            max_txn_delta_bytes,
+            sync_on_append: sync_byte == 1,
+            table_retention,
+            view_retention,
+        };
+        cfg.validate()?;
+        Ok(cfg)
     }
 }
 
@@ -300,6 +792,14 @@ pub struct CdcStats {
     /// `true` when the degradation may heal on a reopen (e.g. an I/O failure such as ENOSPC);
     /// `false` for a permanent per-frame defect that was skipped.
     pub degraded_retryable: bool,
+    /// `true` when effective CDC recording covers all existing and future base tables.
+    pub recording_all_tables: bool,
+    /// Count of explicitly tracked base tables currently enabled when `recording_all_tables` is `false`.
+    pub enabled_table_count: usize,
+    /// Number of sealed mixed-table `.clog` segments rewritten by dead-table compaction this session.
+    pub segments_compacted: u64,
+    /// Segment bytes reclaimed by dead-table compaction during this session.
+    pub bytes_reclaimed_by_compaction: u64,
 }
 
 /// Why the logical CDC stream is no longer known to be complete.

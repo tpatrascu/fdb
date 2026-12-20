@@ -243,12 +243,13 @@ impl Database {
         recover: bool,
     ) -> Result<Arc<Epoch>> {
         let root = view.store().unwrap().dir().join("cdc");
+        let cfg = self.cdc_config();
         Epoch::prepare(
             &root,
             slot,
             self.cdc.clone(),
             self.output_factory(),
-            &self.config.cdc,
+            &cfg,
             recover,
         )
     }

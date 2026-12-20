@@ -24,12 +24,13 @@ flowchart LR
 
 ## Follow a write through the commit and CDC pipeline
 
-Every read/write transaction latches `record_deltas` once when it begins (`TxnState::new` in [`db.rs`](../src/db/mod.rs)) from the database-wide monotonic atomic latch `Database::delta_recording_armed`. With the default `CdcConfig::enabled = false`, that latch starts `false` unless a durable slot exists in `cdc/manifest.current` or the catalog has a materialized view; creating a slot or view arms the latch permanently for the lifetime of the `Database` handle.
+CDC configuration (`CdcConfig`) is an internal database catalog object persisted in `CatalogData` (`PageId(1)`), not an open-time `DbConfig` field. Its default capture mode is `CdcCaptureMode::Auto`: base tables are recorded **only** when explicitly included by `CdcConfig::capture` (`AllTables` or `Tables(...)`), referenced by an active durable base-table replication slot, referenced transitively by an active or seeding materialized view, or held in fail-closed `pending_disable` while a scope shrink persists to `manifest.current`. Constant views (`SELECT 1`) and 6C view-output slots never force base-table recording.
 
-While a transaction runs:
+Every read/write transaction latches the current immutable `Arc<RecordingPolicy>` once when it begins (`TxnState::new` in [`db/txn.rs`](../src/db/txn.rs)):
 
-- `TxnState::push_delta` ([`db.rs`](../src/db/mod.rs)) buffers `(Vec<Value>, Weight)` entries per `TableId` in `pending_deltas` and enforces both `CdcConfig::max_txn_delta_rows` and `CdcConfig::max_txn_delta_bytes`. Exceeding either cap fails the mutation immediately with `Error::Unsupported` and marks the transaction `abort_only` (nothing is durable).
-- If `record_deltas` was `false` when the transaction started, mutations set `dropped_deltas = true` without copying rows. If a CDC slot or subscribed view is registered before this transaction commits, `TxnState::commit` fails closed with `Error::CdcConsumerRaced` so the transaction never commits a silent hole.
+- Mutations on tables **outside** the latched `CdcRecordingScope` skip copying rows into `pending_deltas`, skip reading old overflow chains on `DELETE` (`BTree::delete_row(..., false)`), and record the table ID in `dropped_delta_tables`.
+- Mutations on tables **inside** the latched scope buffer `(Vec<Value>, Weight)` entries per `TableId` in `pending_deltas` and enforce both `CdcConfig::max_txn_delta_rows` and `CdcConfig::max_txn_delta_bytes`. Exceeding either cap fails the mutation immediately with `Error::Unsupported` and marks the transaction `abort_only` (nothing is durable).
+- At commit, `prepare_commit_deltas` compares `dropped_delta_tables` against the live `RecordingPolicy`. Only if a newly registered slot, materialized view, or `set_cdc_config` call enabled one of the **specific tables** this transaction modified without buffering does `commit()` fail closed with `Error::CdcConsumerRaced`. Transactions touching unrelated unwatched tables commit cleanly. Conversely, if a table was disabled while the transaction was in flight (for example by `DROP MATERIALIZED VIEW` or `drop_cdc_slot`), `prepare_commit_deltas` drops its buffered deltas so zero post-drop frames are emitted.
 
 At `TxnState::commit` ([`db.rs`](../src/db/mod.rs)):
 
@@ -128,10 +129,11 @@ All row mutations go through `TxnState::{insert, update, delete}` ([`db.rs`](../
 | `INSERT ... ON CONFLICT DO NOTHING` (unique conflict hit) | Nothing (`execute_insert_or_upsert_row` returns early in [`executor.rs`](../src/sql/executor.rs)) | **Nothing logged** for the skipped row. |
 | `INSERT ... ON CONFLICT DO UPDATE` (conflict hit, `WHERE` false or null) | Nothing | **Nothing logged** for the skipped row. |
 | `INSERT ... ON CONFLICT DO UPDATE` (conflict hit, `WHERE` true or omitted) | `(old_values, -1)` and `(new_values, +1)` via `txn.update` | Same as `UPDATE` (including zero-weight cancellation if values are unchanged). |
-| `CREATE TABLE` (`create_table` / `create_table_with_indexes`) | N/A (DDL) | Single-entry `CdcBatch` with `txn_id = TxnId::NONE`, `CdcEntry::Ddl(CdcDdlEvent::CreateTable { table_id, schema })` when `cdc.should_record()` is `true`. `IF NOT EXISTS` on an existing table emits nothing. |
-| `ALTER TABLE ... ADD COLUMN` (`alter_table_add_column`) | N/A (DDL; only `ADD COLUMN` is supported by `bind_alter_table` in [`binder.rs`](../src/sql/binder/mod.rs)) | Single-entry `CdcBatch` with `txn_id = TxnId::NONE`, `CdcEntry::Ddl(CdcDdlEvent::AddColumn { table_id, schema_version, column })`. |
-| `DROP TABLE` (`drop_table`) | N/A (DDL) | Single-entry `CdcBatch` with `txn_id = TxnId::NONE`, `CdcEntry::Ddl(CdcDdlEvent::DropTable { table_id })`. **No `-1` row retractions.** `IF EXISTS` on a missing table emits nothing. |
-| `CREATE INDEX`, `DROP INDEX`, `CREATE MATERIALIZED VIEW`, `DROP MATERIALIZED VIEW` | N/A | **Not logged** to the CDC stream. |
+| `CREATE TABLE` (`create_table` / `create_table_with_indexes`) | N/A (DDL) | Single-entry `CdcBatch` with `txn_id = TxnId::NONE`, `CdcEntry::Ddl(CdcDdlEvent::CreateTable { table_id, schema })` only when the effective recording scope is `CdcRecordingScope::AllTables`. `IF NOT EXISTS` on an existing table emits nothing. |
+| `ALTER TABLE ... ADD COLUMN` (`alter_table_add_column`) | N/A (DDL; only `ADD COLUMN` is supported by `bind_alter_table` in [`binder.rs`](../src/sql/binder/mod.rs)) | Single-entry `CdcBatch` with `txn_id = TxnId::NONE`, `CdcEntry::Ddl(CdcDdlEvent::AddColumn { table_id, schema_version, column })` only when `table_id` is in the effective recording scope. |
+| `DROP TABLE` (`drop_table`) | N/A (DDL) | Single-entry `CdcBatch` with `txn_id = TxnId::NONE`, `CdcEntry::Ddl(CdcDdlEvent::DropTable { table_id })` only when `table_id` is in the effective recording scope; also strips `table_id` from persisted `CdcConfig` (`capture` and `table_retention`). **No `-1` row retractions.** `IF EXISTS` on a missing table emits nothing. |
+| `DROP MATERIALIZED VIEW` (`drop_view`) | N/A (DDL) | **Not logged** to the CDC stream. Atomically strips any `view_retention` override for the view, joins any async worker before releasing pins, and automatically disables base-table CDC (and reclaims sealed segments) for every source table no longer referenced by another view, active seed, base slot, or explicit `capture` setting. |
+| `CREATE INDEX`, `DROP INDEX`, `CREATE MATERIALIZED VIEW` | N/A | **Not logged** to the CDC stream. |
 | Rolled-back / aborted / read-only transaction | Cleared on abort (`abort_internal`) | **Nothing logged.** |
 
 ---
@@ -148,6 +150,10 @@ All row mutations go through `TxnState::{insert, update, delete}` ([`db.rs`](../
 | `drop_cdc_slot(name, generation)` | Remove the exact generation, wake readers and allow GC. |
 | `open_cdc_reader` | `(&self, from_commit_ts: u64, table_filter: Option<Vec<TableId>>) -> Result<CdcReader>`. Opens an **ad-hoc** reader starting at `from_commit_ts.max(1)`. **Pins nothing** — GC may reclaim sealed segments out from under it, causing a subsequent `next_batch` to return `CdcSlotExpired` with `slot = "<adhoc>"`. |
 | `list_cdc_slots` | `(&self) -> Vec<CdcSlot>`. Returns a clone of all persisted durable slots. |
+| `cdc_config` | `(&self) -> CdcConfig`. Returns the persisted internal CDC configuration from `CatalogData`. |
+| `cdc_recording_scope` | `(&self) -> CdcRecordingScope`. Returns the effective base-table recording scope (`None`, `Tables(Vec<TableId>)`, or `AllTables`). |
+| `set_cdc_config` / `update_cdc_config` | Persists a validated `CdcConfig` into WAL-backed `CatalogData`, reconciles `manifest.current` coverage floors (persist-before-stop), and propagates retention updates live to base GC and all 6C view epochs. |
+| `set_table_cdc_retention` / `set_view_cdc_retention` | Sets or clears per-table or per-view `CdcRetentionOverride` (`min_retention_secs`, `max_retention_secs`, `max_retention_bytes`) in `CatalogData` and enforces tightened ceilings live. |
 | `cdc_stats` | `(&self) -> CdcStats`. Operational telemetry snapshot (see [Configure and monitor the CDC log](#configure-and-monitor-the-cdc-log)). |
 | `cdc_degradation` | `(&self) -> Option<CdcDegradation>`. Returns the first recorded degradation cause, if any. |
 
@@ -507,38 +513,51 @@ stateDiagram-v2
     Unlinked --> [*]
 ```
 
-### How two-phase GC and retention work ([`log.rs`](../src/cdc/log.rs))
+### How 4-tier retention, selective unlink, and dead-table compaction work ([`log.rs`](../src/cdc/log.rs))
 
-`CdcLog::plan_gc` runs on segment rotation (`rotate_active_segment_locked`), `flush_and_sync` (during `checkpoint()` and post-recovery projection), `reader.ack`, `drop_cdc_slot`, and after a view checkpoint or `DROP MATERIALIZED VIEW`:
+Every `.clog` frame and `.vclog` commit header records a monotonic UTC wall-clock millisecond timestamp (`wall_time_ms`), and every `CdcSegmentMeta` tracks `(min_wall_time_ms, max_wall_time_ms)` and exact per-table `table_bytes: Vec<(TableId, u64)>`. Segment age is computed via `now_ms.saturating_sub(seg.max_wall_time_ms)` so backward OS/NTP clock jumps yield age `0` and never expire live history prematurely.
 
-1. **Phase 1 — Consumer-acked reclamation:** Computes `min_pinned = CdcLog::pinned_commit_ts()` across all durable `CdcSlot::acked_commit_ts` values and the materialized views. A view pins the commit of its last durable checkpoint, which a restart replays from. An async view also pins its worker's position, and a view being created pins its snapshot. The oldest of these counts. Open installs the pins before anything can be reclaimed.
-   - **When nothing pins the log (`min_pinned_commit_ts == None`)**, Phase 1 falls back to `manifest.flushed_commit_ts`. Every sealed segment whose `max_commit_ts <= flushed_commit_ts` is immediately eligible for reclamation. When recording is explicitly enabled without slots, the steady-state disk footprint is roughly **one active segment** (`segment_size_bytes`, 64 MiB), not `max_retention_bytes` (4 GiB).
-   - **When one or more slots or views pin the log**, sealed segments from the front of `manifest.segments` are removed while `first.sealed && first.max_commit_ts <= min_pinned`.
-2. **Phase 2 — Hard retention cap (`max_retention_bytes`):** While total `byte_len` across all manifest segments exceeds `max_retention_bytes`, evicts oldest **sealed** segments from the front. Phase 2 never evicts an unsealed segment (and `CdcLog::open` proactively seals any non-final unsealed segment left by an earlier failed rotation so Phase 2 can never stall permanently).
-3. **Monotonic availability floor:** Whenever either phase drops a segment with `max_commit_ts > 0`, `manifest.min_available_commit_ts` advances to `max(min_available_commit_ts, removed.max_commit_ts + 1)`. On first append (or open of an existing log), `min_available_commit_ts` is initialized from the oldest present frame so consumers requesting history from before `cdc.enabled` was turned on receive `CdcSlotExpired` instead of silently starting late.
-4. **Transactional manifest-before-unlink (`commit_gc_plan_locked`):** GC computes a candidate `GcPlan` without mutating live memory, persists the new `manifest.current` atomically (`manifest.<seq>.tmp` → `sync_all` → `rename` → `sync_dir`), and **only then** swaps the in-memory manifest and calls `remove_file`. If `write_manifest_atomic` fails, live state is untouched and nothing is unlinked. If `remove_file` fails after the manifest succeeds, the log stays consistent, `segments_gc_unlink_failures` increments, and the unreferenced bytes remain on disk until cleaned up.
-5. **Conservative orphan sweep on open (`CdcLog::open`):** An unreferenced `seg_*.clog` file is unlinked on reopen **only** if `seg_id >= manifest.next_seg_id` (a crash mid-rotation before the manifest persisted) or `segment_has_no_valid_frame` ([`segment.rs`](../src/cdc/segment.rs)) proves read-only that the file holds no CRC-valid first frame. Unreferenced segments holding valid frames are preserved on disk.
+`CdcLog::plan_gc` enforces a strict 4-tier precedence per base table (using `CdcConfig::effective_table_retention(tid)`) and per 6C view epoch (using `CdcConfig::effective_view_retention(view_id)`):
+
+1. **Tier 1 — Hard byte ceilings (`max_retention_bytes` — per-object and global base backstop):** Highest priority; evicts oldest sealed data even across active consumer pins and `min_retention_secs`.
+2. **Tier 2 — Maximum retention period (`max_retention_secs > 0`):** Second priority; expires history whose `age >= max_retention_secs * 1000` even across active consumer pins and `min_retention_secs`, including sealing and reclaiming an idle non-empty active segment when no new writes arrive.
+3. **Tier 3 — Active consumer pins (base slots, non-constant view seeds/positions/checkpoints, 6C view slots):** Retains history needed by active consumers within Tiers 1 and 2.
+4. **Tier 4 — Minimum retention period (`min_retention_secs > 0`):** Keeps sealed history on **enabled** objects for at least `min_retention_secs` after write even after consumers acknowledge/checkpoint past it, subordinate to Tiers 1 and 2. Newly disabled objects (for example after `DROP MATERIALIZED VIEW`) are excluded from `min_retention_secs` protection and reclaim sealed segments immediately.
+
+Reclamation combines three mechanisms:
+
+- **O(1) whole-segment unlink (including non-leading single-table segments):** Any sealed segment whose tables are all reclaimable (and not blocked by an `AllTables` slot) is dropped from `manifest.segments` and unlinked, advancing `table_min_available[t]` and `all_tables_min_available` (and physical `min_available_commit_ts` when leading). Filtered readers skip seamlessly over non-matching unlinked segments while unfiltered/`AllTables` consumers fail closed with `CdcSlotExpired`.
+- **Dead-table compaction for mixed sealed segments (`compact_mixed_segments`):** When a sealed segment mixes dead/reclaimable tables with still-live tables and dead bytes are at least half the segment's attributed bytes (and exceed the compaction threshold or global byte cap), a bounded off-commit-lock pass strips dead-table entries, preserves exact `(commit_ts, txn_id, wall_time_ms)` and multi-table atomicity for live tables into a fresh sealed segment, swaps it atomically in `manifest.current`, and unlinks the old segment.
+- **Transactional manifest-before-unlink & persist-before-stop (`commit_gc_plan_locked` / `persist_reconciled_coverage_locked`):** Manifest updates always persist atomically (`manifest.<seq>.tmp` → `sync_all` → `rename` → `sync_dir`) before segments are unlinked or disabled tables stop recording. If `write_manifest_atomic` fails during a scope shrink (such as `DROP MATERIALIZED VIEW`), affected tables enter `pending_disable` and stay conservatively recorded until a later manifest write clears their on-disk `table_complete_from` floors.
+- **6C view-output expiry-before-unlink (`src/cdc/view_log/writer.rs`):** Per-view `min_retention_secs`, `max_retention_secs`, and `max_retention_bytes` govern `views/v_<id>/cdc/e_<epoch>/`. Whenever age or byte ceilings overtake any view slot, `expire_view_slots` persists the slot expiration in `cdc/manifest.current` **before** advancing the epoch floor or unlinking `.vclog` segments.
+- **Conservative orphan sweep on open (`CdcLog::open_sanitized`):** An unreferenced `seg_*.clog` file is unlinked on reopen **only** if `seg_id >= manifest.next_seg_id` or `segment_has_no_valid_frame` proves read-only that the file holds no CRC-valid first frame.
 
 ---
 
 ## Configure and monitor the CDC log
 
-### `CdcConfig` (`DbConfig::cdc`, [`mod.rs`](../src/cdc/mod.rs))
+### `CdcConfig` (Internal catalog object in `CatalogData`, [`mod.rs`](../src/cdc/mod.rs))
 
-`CdcConfig::validate()` runs during `Database::open` and returns `Error::InvalidConfig` if any constraint is violated.
+`CdcConfig` is stored inside Format v1 `CatalogData` (`PageId(1)`), replicated via WAL, and mutated live via Rust APIs (`Database::set_cdc_config`, `update_cdc_config`, `set_table_cdc_retention`, `set_view_cdc_retention`) or SQL (`ALTER DATABASE SET CDC`, `ALTER TABLE ... ENABLE/DISABLE CDC`, `ALTER TABLE/MATERIALIZED VIEW ... SET/RESET CDC RETENTION`). `CdcConfig::validate()` enforces all bounds and cross-default `min_retention_secs <= max_retention_secs` checks before persisting.
 
 | Field | Default | Validation constraint | Purpose |
 | --- | --- | --- | --- |
-| `enabled` | `false` | — | When `true`, emit logical Z-set deltas and DDL events on commits. With the default `false`, a durable slot or a materialized view still enables CDC logging. |
-| `segment_size_bytes` | `64 MiB` (`DEFAULT_CDC_SEGMENT_SIZE_BYTES`) | `>= 512` | Target size before rotating and sealing the active `.clog` segment (with a sparse timestamp index sampled every `64 KiB`, `SPARSE_INDEX_STRIDE_BYTES`). |
-| `max_retention_bytes` | `4 GiB` (`DEFAULT_CDC_MAX_RETENTION_BYTES`) | `>= segment_size_bytes` | Hard ceiling across all retained `.clog` segments before Phase 2 evicts oldest sealed segments. Backstop for lagging or abandoned slots. |
-| `view_max_retention_bytes` | `4 GiB` | `> 0` | Limit on the retained output of each durably subscribed view. Slots that need more than that expire. |
-| `wal_chunk_rows` | `4096` (`DEFAULT_CDC_WAL_CHUNK_ROWS`) | `> 0` | Maximum consolidated rows per `WalRecord::LogicalDeltaChunk`. Enforced alongside `wal_chunk_bytes`; whichever binds first wins. |
+| `capture` | `CdcCaptureMode::Auto` | `Tables(ids)` must be non-empty, sorted, unique, and reference live tables | Explicit base-table capture policy (`Auto`, `AllTables`, or `Tables(Vec<TableId>)`). Effective scope also unions active base slots and non-constant views. |
+| `segment_size_bytes` | `64 MiB` (`DEFAULT_CDC_SEGMENT_SIZE_BYTES`) | `>= 512` | Target size before rotating and sealing the active `.clog` segment (sparse index stride `64 KiB`). |
+| `min_retention_secs` | `0` | `<= max_retention_secs` when `max_retention_secs > 0` | Default minimum retention floor in seconds for enabled base tables (Tier 4). `0` disables minimum hold. |
+| `max_retention_secs` | `0` | `>= min_retention_secs` when `> 0` | Default maximum retention TTL in seconds for base tables (Tier 2). `0` disables age-based expiry. |
+| `max_retention_bytes` | `4 GiB` (`DEFAULT_CDC_MAX_RETENTION_BYTES`) | `>= segment_size_bytes` | Default per-table and global hard byte ceiling across retained `.clog` segments (Tier 1). |
+| `view_min_retention_secs` | `0` | `<= view_max_retention_secs` when `view_max_retention_secs > 0` | Default minimum retention floor in seconds for 6C view output logs. |
+| `view_max_retention_secs` | `0` | `>= view_min_retention_secs` when `> 0` | Default maximum retention TTL in seconds for 6C view output logs. |
+| `view_max_retention_bytes` | `4 GiB` | `> 0` | Default hard byte ceiling for each durably subscribed view's output log. |
+| `table_retention` | empty `BTreeMap<TableId, CdcRetentionOverride>` | Non-empty override per live table; `max_retention_bytes > 0`; effective `min <= max` | Granular per-table overrides for `min_retention_secs`, `max_retention_secs`, and `max_retention_bytes`. Automatically cleaned on `DROP TABLE`. |
+| `view_retention` | empty `BTreeMap<ViewId, CdcRetentionOverride>` | Non-empty override per live view; `max_retention_bytes > 0`; effective `min <= max` | Granular per-view overrides governing 6C output logs. Automatically cleaned atomically on `DROP MATERIALIZED VIEW`. |
+| `wal_chunk_rows` | `4096` (`DEFAULT_CDC_WAL_CHUNK_ROWS`) | `> 0` | Maximum consolidated rows per `WalRecord::LogicalDeltaChunk`. Enforced alongside `wal_chunk_bytes`. |
 | `wal_chunk_bytes` | `8 MiB` (`DEFAULT_CDC_WAL_CHUNK_BYTES`) | `>= 64 KiB` (`MIN_CDC_WAL_CHUNK_BYTES`) and `<= 256 MiB` (`MAX_FRAME_PAYLOAD_LEN`) | Hard encoded byte ceiling per `WalRecord::LogicalDeltaChunk`. |
-| `max_txn_frame_bytes` | `256 MiB` (`MAX_FRAME_PAYLOAD_LEN`) | `> 0` and `<= 256 MiB` | Per-transaction `.clog` frame payload ceiling enforced pre-commit (`check_cdc_frame_fits`) and during WAL-tail recovery projection. |
-| `max_txn_delta_rows` | `8 Mi` (`DEFAULT_CDC_MAX_TXN_DELTA_ROWS`) | `0` = unlimited | Maximum buffered raw delta rows per transaction (1 per insert/delete, 2 per update). Enforced at mutation time (`TxnState::push_delta`). |
-| `max_txn_delta_bytes` | `1 GiB` (`DEFAULT_CDC_MAX_TXN_DELTA_BYTES`) | `0` = unlimited | Approximate in-memory byte ceiling for `pending_deltas` per transaction. Enforced alongside `max_txn_delta_rows`. |
-| `sync_on_append` | `false` | — | Calls `fdatasync` on the active `.clog` segment after every commit append. Unnecessary for crash durability because `wal.log` + recovery projection already guarantee atomicity. |
+| `max_txn_frame_bytes` | `256 MiB` (`MAX_FRAME_PAYLOAD_LEN`) | `> 0` and `<= 256 MiB` | Soft pre-commit `.clog` frame payload ceiling (`check_cdc_frame_fits`). Crash projection is bounded by hard `MAX_FRAME_PAYLOAD_LEN` so lowering this cap never breaks recovery. |
+| `max_txn_delta_rows` | `8 Mi` (`DEFAULT_CDC_MAX_TXN_DELTA_ROWS`) | `0` = unlimited | Maximum buffered raw delta rows per transaction on watched tables. |
+| `max_txn_delta_bytes` | `1 GiB` (`DEFAULT_CDC_MAX_TXN_DELTA_BYTES`) | `0` = unlimited | Approximate in-memory byte ceiling for `pending_deltas` per transaction on watched tables. |
+| `sync_on_append` | `false` | — | Calls `fdatasync` on the active `.clog` segment after every commit append. |
 
 ### `CdcStats` (`Database::cdc_stats()`, [`mod.rs`](../src/cdc/mod.rs))
 
@@ -547,12 +566,16 @@ stateDiagram-v2
 | `segments` | `usize` | Number of `.clog` segments currently referenced by `manifest.current`. |
 | `bytes_retained` | `u64` | Sum of `byte_len` across all manifest-referenced segments. |
 | `last_commit_ts` | `u64` | Highest `commit_ts` appended to `CdcLog`. |
-| `min_available_commit_ts` | `u64` | Inclusive lower bound of history the log can serve (`0` if no frames have ever been appended). Reads below this return `Error::CdcSlotExpired`. |
-| `min_pinned_commit_ts` | `Option<u64>` | Lowest `acked_commit_ts` across all durable slots, and the commits that materialized views still need history after, or `None` when nothing pins the log. |
+| `min_available_commit_ts` | `u64` | Inclusive physical lower bound of history retained across all segments (`0` if empty). |
+| `min_pinned_commit_ts` | `Option<u64>` | Lowest `acked_commit_ts` across all durable base slots and materialized view pins, or `None` when nothing pins the log. |
 | `total_batches_appended` | `u64` | Batches appended during this `Database` session (resets to `0` on reopen). |
 | `total_bytes_appended` | `u64` | Frame bytes, headers included, appended during this session. Retention does not reduce it. |
 | `segments_gc_deleted` | `u64` | Segments dropped from the manifest whose files were unlinked (or already absent) during this session. |
-| `segments_gc_unlink_failures` | `u64` | Segments dropped from the manifest whose `remove_file` failed with a non-`NotFound` I/O error. Non-zero means disk space is leaking and requires operator intervention. |
+| `segments_gc_unlink_failures` | `u64` | Segments dropped from the manifest whose `remove_file` failed with a non-`NotFound` I/O error. |
+| `recording_all_tables` | `bool` | `true` when the effective recording scope covers all tables (`AllTables`). |
+| `enabled_table_count` | `usize` | Number of explicitly/consumer-enabled base tables when in selective `Tables` mode (`0` for `None` or `AllTables`). |
+| `segments_compacted` | `u64` | Mixed sealed segments rewritten by dead-table compaction during this session. |
+| `bytes_reclaimed_by_compaction` | `u64` | Net bytes reclaimed by dead-table compaction during this session. |
 | `degraded` | `bool` | `true` once `CdcLog` has recorded a [`CdcDegradation`](#diagnose-and-clear-cdc-degradation-states). |
 | `degraded_retryable` | `bool` | `true` when the recorded degradation is retryable (I/O-class failure); causes `checkpoint()` to skip WAL truncation so reopen can re-project the tail. |
 
@@ -633,7 +656,7 @@ Internally, `CdcLogInner` tracks two orthogonal flags:
 | Error variant | Committed? | Required caller action |
 | --- | --- | --- |
 | `CdcSlotExpired { slot, requested_ts, min_available_ts }` | N/A (read/create) | Retention evicted history before `requested_ts`. Drop the expired slot (if durable) and re-bootstrap via `create_cdc_slot_with_snapshot`. |
-| `CdcConsumerRaced { txn }` | **No** (nothing durable) | A slot or view was registered after this transaction started while `delta_recording_armed` was still `false`. Abort (or drop) the transaction and retry; the retry will record deltas. |
+| `CdcConsumerRaced { txn }` | **No** (nothing durable) | A CDC slot, materialized view, or explicit `CdcConfig` update enabled one of the tables this transaction already mutated while unwatched. Abort (or drop) the transaction and retry; the retry latches the updated `RecordingPolicy` and records deltas for that table. |
 | `CommittedWithDegradedCdc { txn_id, commit_ts, source }` | **Yes** (durable & published) | **Do NOT retry** the transaction or DDL (`txn_id == TxnId::NONE` for DDL). Check `cdc_degradation()` and plan a database reopen to re-project the WAL tail. |
 | `CdcCorrupt { path, offset, reason }` | N/A | A `.clog` segment, frame, or `manifest.current` failed CRC32C or structural validation, or a reader detected manifest/file watermark divergence. Inspect with `pax-inspect verify`. |
 | `CdcRepairRequired { at_commit_ts, reason }` | N/A (read/complete) | Committed changes from `at_commit_ts` on are missing from `cdc/` but still in `wal.log`. Nothing is lost and the slot stays valid. Fix the cause and reopen the database. |

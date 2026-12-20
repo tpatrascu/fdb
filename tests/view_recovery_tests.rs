@@ -653,12 +653,16 @@ fn missing_first_manifest_reseeds_once() {
 #[test]
 fn forced_eviction_reseeds_only_affected_views() {
     let dir = TestDir::new("eviction");
-    let mut cfg = config();
-    cfg.cdc.segment_size_bytes = 4096;
-    cfg.cdc.max_retention_bytes = 16 * 1024;
+    let cfg = config();
     let old = "SELECT k, SUM(v) AS s FROM a GROUP BY k";
     let new = "SELECT k, COUNT(*) AS n FROM a GROUP BY k";
     let mut s = open_with(&dir, cfg.clone());
+    s.db()
+        .update_cdc_config(|cdc| {
+            cdc.segment_size_bytes = 4096;
+            cdc.max_retention_bytes = 16 * 1024;
+        })
+        .unwrap();
     s.execute_batch(TABLES).unwrap();
     s.execute(&format!("CREATE MATERIALIZED VIEW old AS {old}"))
         .unwrap();
@@ -694,10 +698,12 @@ fn forced_eviction_reseeds_only_affected_views() {
 #[test]
 fn a_floor_right_after_the_checkpoint_is_enough() {
     let dir = TestDir::new("floor_boundary");
-    let mut cfg = config();
-    cfg.cdc.segment_size_bytes = 4096;
+    let cfg = config();
     let sql = "SELECT k, SUM(v) AS s FROM a GROUP BY k";
     let mut s = open_with(&dir, cfg.clone());
+    s.db()
+        .update_cdc_config(|cdc| cdc.segment_size_bytes = 4096)
+        .unwrap();
     s.execute_batch(TABLES).unwrap();
     s.execute(&format!("CREATE MATERIALIZED VIEW g AS {sql}"))
         .unwrap();
@@ -1032,11 +1038,15 @@ fn frameless_commits_after_the_checkpoint_need_no_history() {
 #[test]
 fn an_expired_slot_does_not_reseed_a_covered_view() {
     let dir = TestDir::new("slot_and_view");
-    let mut cfg = config();
-    cfg.cdc.segment_size_bytes = 4096;
-    cfg.cdc.max_retention_bytes = 12 * 1024;
+    let cfg = config();
     let sql = "SELECT k, SUM(v) AS s FROM a GROUP BY k";
     let mut s = open_with(&dir, cfg.clone());
+    s.db()
+        .update_cdc_config(|cdc| {
+            cdc.segment_size_bytes = 4096;
+            cdc.max_retention_bytes = 12 * 1024;
+        })
+        .unwrap();
     s.execute_batch(TABLES).unwrap();
     s.execute(&format!("CREATE MATERIALIZED VIEW g AS {sql}"))
         .unwrap();
@@ -1136,9 +1146,11 @@ fn crash_child() {
         return;
     };
     let mut cfg = config();
-    cfg.cdc.segment_size_bytes = 8192;
     cfg.exec.view_checkpoint_delta_bytes = 4096;
     let mut s = open_with(Path::new(&dir), cfg);
+    s.db()
+        .update_cdc_config(|cdc| cdc.segment_size_bytes = 8192)
+        .unwrap();
     println!("ready");
     for i in 0.. {
         s.execute(&format!(
@@ -1620,4 +1632,105 @@ fn an_open_without_memory_for_the_replay_changes_nothing() {
     assert_no_reseed(recovery(&s), 1);
     assert_eq!(durable(&s, "g"), cut);
     check(&mut s, "g", sql, "after the failed opens");
+}
+
+/// P6D.6 Gate: Per-table view recovery isolation and constant-view recovery without base CDC.
+///
+/// Missing/expired CDC history on `b` reseeds ONLY views depending on `b`, leaving views depending
+/// solely on `a` restored without a base scan (`base_scans == 1`). Meanwhile, a constant view
+/// (`SELECT 1`) never triggers base-table CDC recording and recovers cleanly across restart.
+#[test]
+fn phase6d_per_table_view_recovery_isolation_and_constant_view() {
+    let dir = TestDir::new("p6d_per_table_recovery");
+    let cfg = config();
+
+    let (a_id, b_id) = {
+        let mut s = open_with(&dir, cfg.clone());
+        s.execute_batch(
+            "CREATE TABLE a (id BIGINT NOT NULL, pad VARCHAR NOT NULL);
+             CREATE TABLE b (id BIGINT NOT NULL, pad VARCHAR NOT NULL);
+             INSERT INTO a VALUES (1, 'a1');
+             INSERT INTO b VALUES (1, 'b1');
+             CREATE MATERIALIZED VIEW v_const AS SELECT 1 AS k;
+             CREATE MATERIALIZED VIEW v_a AS SELECT id FROM a;
+             CREATE MATERIALIZED VIEW v_b AS SELECT id FROM b;",
+        )
+        .unwrap();
+        let a_id = s.db().table_id("a").unwrap();
+        let b_id = s.db().table_id("b").unwrap();
+
+        // Configure small segments and a tight per-table byte cap ONLY on `b` so `b`'s history
+        // expires while `a`'s history stays intact!
+        s.db()
+            .update_cdc_config(|c| {
+                c.segment_size_bytes = 512;
+                c.max_retention_bytes = 4 * 1024 * 1024;
+            })
+            .unwrap();
+        s.db()
+            .set_table_cdc_retention(
+                b_id,
+                Some(fdb::CdcRetentionOverride {
+                    min_retention_secs: None,
+                    max_retention_secs: None,
+                    max_retention_bytes: Some(512),
+                }),
+            )
+            .unwrap();
+
+        // Checkpoint all three views at the same cut.
+        s.db().checkpoint_view("v_const").unwrap();
+        s.db().checkpoint_view("v_a").unwrap();
+        s.db().checkpoint_view("v_b").unwrap();
+
+        // Write one commit on `a` (stays well within `a`'s 4 MiB default) and many wide commits
+        // on `b` (exceeding `b`'s 512-byte cap so segment rotation evicts `b`'s post-checkpoint
+        // history while `v_a` and `v_b` remain at their earlier checkpoints).
+        s.execute("INSERT INTO a VALUES (2, 'a2')").unwrap();
+        for i in 2..14i64 {
+            let mut tx = s.db().begin_txn();
+            tx.insert(b_id, vec![Value::Int64(i), Value::VarChar("b".repeat(300))])
+                .unwrap();
+            tx.commit().unwrap();
+        }
+        // Do not call `db.checkpoint()` here — that would advance `v_b`'s checkpoint to head.
+        // Instead verify `b`'s history floor has already moved past `v_b`'s checkpoint while
+        // `a`'s history remains intact.
+        close(s);
+        (a_id, b_id)
+    };
+
+    let mut s = open_with(&dir, cfg.clone());
+    let rec = recovery(&s);
+    assert_eq!(
+        rec.base_scans, 1,
+        "only v_b (whose table b expired) may reseed; v_a and v_const must not rescan: {rec:?}"
+    );
+    assert_eq!(
+        rec.reseeded_missing_history, 1,
+        "exactly v_b reseeded due to missing history: {rec:?}"
+    );
+    assert_eq!(
+        rec.restored, 2,
+        "v_const and v_a restored from checkpoint: {rec:?}"
+    );
+    check(&mut s, "v_const", "SELECT 1 AS k", "reopened");
+    check(&mut s, "v_a", "SELECT id FROM a", "reopened");
+    check(&mut s, "v_b", "SELECT id FROM b", "reopened");
+
+    // Dropping v_a and v_b leaves ONLY v_const -> base-table CDC must be completely disabled!
+    s.execute("DROP MATERIALIZED VIEW v_a").unwrap();
+    s.execute("DROP MATERIALIZED VIEW v_b").unwrap();
+    assert_eq!(s.db().cdc_recording_scope(), fdb::CdcRecordingScope::None);
+    let before = s.db().cdc_stats().total_batches_appended;
+    s.execute("INSERT INTO a VALUES (99, 'after')").unwrap();
+    assert_eq!(s.db().cdc_stats().total_batches_appended, before);
+    close(s);
+
+    // Reopening with only the constant view succeeds with zero base CDC and zero reseeds.
+    let mut s = open_with(&dir, cfg);
+    assert_eq!(s.db().cdc_recording_scope(), fdb::CdcRecordingScope::None);
+    check(&mut s, "v_const", "SELECT 1 AS k", "constant-only reopen");
+    assert!(a_id.0 > 0 && b_id.0 > 0);
+    close(s);
 }

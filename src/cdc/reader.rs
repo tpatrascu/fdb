@@ -176,7 +176,8 @@ impl LogCdcReader {
         table_filter: Option<Vec<TableId>>,
     ) -> Result<Self> {
         let next_commit_ts = from_commit_ts.max(1);
-        let min_avail = log.min_available_commit_ts();
+        let table_filter: Option<HashSet<TableId>> = table_filter.map(|v| v.into_iter().collect());
+        let min_avail = log.min_available_for_tables(table_filter.as_ref());
         if min_avail > 0 && next_commit_ts < min_avail {
             return Err(Error::CdcSlotExpired {
                 slot: slot_name.unwrap_or_else(|| "<adhoc>".to_string()),
@@ -188,7 +189,7 @@ impl LogCdcReader {
             log,
             next_commit_ts,
             slot_name,
-            table_filter: table_filter.map(|v| v.into_iter().collect()),
+            table_filter,
             current_seg: None,
             frame_bytes: 0,
             decoded_blocks: 0,
@@ -276,7 +277,7 @@ impl LogCdcReader {
         through: u64,
     ) -> Result<AdmittedReadOutcome> {
         loop {
-            let Some(hdr) = self.peek_next_frame_header()? else {
+            let Some(hdr) = self.peek_next_frame_header(through)? else {
                 return Ok(AdmittedReadOutcome::Empty);
             };
             if hdr.commit_ts > through {
@@ -492,10 +493,12 @@ impl LogCdcReader {
         }
     }
 
-    fn peek_next_frame_header(&mut self) -> Result<Option<RawFrameHeader>> {
+    fn peek_next_frame_header(&mut self, through: u64) -> Result<Option<RawFrameHeader>> {
         let mut drained_seg_id: Option<u64> = None;
         loop {
-            let min_avail = self.log.min_available_commit_ts();
+            let min_avail = self
+                .log
+                .min_available_for_tables(self.table_filter.as_ref());
             if min_avail > 0 && self.next_commit_ts < min_avail {
                 return Err(Error::CdcSlotExpired {
                     slot: self
@@ -524,10 +527,18 @@ impl LogCdcReader {
                 }
             }
 
-            let Some(meta) = self
-                .log
-                .segment_for_commit_ts(self.next_commit_ts, self.slot_name.as_deref())?
-            else {
+            let (seg_opt, skipped_through) = self.log.segment_for_commit_ts_filtered(
+                self.next_commit_ts,
+                self.slot_name.as_deref(),
+                self.table_filter.as_ref(),
+            )?;
+            if skipped_through >= self.next_commit_ts {
+                let capped = skipped_through.min(through);
+                if capped >= self.next_commit_ts {
+                    self.next_commit_ts = capped.saturating_add(1);
+                }
+            }
+            let Some(meta) = seg_opt else {
                 return Ok(None);
             };
             let path = self.log.cdc_dir().join(segment_filename(meta.seg_id));
@@ -550,7 +561,7 @@ impl LogCdcReader {
     }
 
     fn next_raw_frame(&mut self) -> Result<Option<crate::cdc::segment::RawCdcFrame>> {
-        let Some(hdr) = self.peek_next_frame_header()? else {
+        let Some(hdr) = self.peek_next_frame_header(u64::MAX)? else {
             return Ok(None);
         };
         let seg = self

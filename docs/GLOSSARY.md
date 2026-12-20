@@ -201,7 +201,7 @@ Monotonically increasing `u64` Write-Ahead Log Sequence Number (`Lsn(0)` is `Lsn
 ## M
 
 ### Manifest (`manifest.current`)
-CRC32C-checksummed CDC metadata file (`MANIFEST_MAGIC = b"FDSM"`, `MANIFEST_FORMAT_VERSION = 1`) stored in `<db_dir>/cdc/manifest.current`. It tracks `seq`, `next_seg_id`, `flushed_commit_ts`, `min_available_commit_ts`, the `recording_complete_from` arming floor, the ordered list of `CdcSegmentMeta` records, and all durable `CdcSlot` bookmarks. Updates write to `manifest.<seq>.tmp`, call `sync_all`, atomically `rename`, and `fsync` the directory; on recovery, a missing or corrupt `manifest.current` adopts a verified `.tmp` file or rebuilds state by scanning `.clog` segments.
+CRC32C-checksummed CDC metadata file (`MANIFEST_MAGIC = b"FDSM"`, `MANIFEST_FORMAT_VERSION = 1`) stored in `<db_dir>/cdc/manifest.current`. It tracks `seq`, `next_seg_id`, `flushed_commit_ts`, `min_available_commit_ts`, the `all_tables_complete_from` / `all_tables_min_available` and per-table `table_complete_from` / `table_min_available` coverage floors, the ordered list of `CdcSegmentMeta` records (with wall-clock bounds and per-table byte maps), and all durable `CdcSlot` bookmarks. Updates write to `manifest.<seq>.tmp`, call `sync_all`, atomically `rename`, and `fsync` the directory; on recovery, a missing or corrupt `manifest.current` adopts a verified `.tmp` file or rebuilds state by scanning `.clog` segments.
 - **Code:** [src/cdc/manifest.rs](../src/cdc/manifest.rs) (`CdcManifest`, `MANIFEST_MAGIC`, `MANIFEST_FORMAT_VERSION`)
 - **Docs:** [CDC.md](CDC.md), [STORAGE_FORMAT.md](STORAGE_FORMAT.md)
 

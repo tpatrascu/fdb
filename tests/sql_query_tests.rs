@@ -634,3 +634,193 @@ fn materialized_view_sum_accepts_a_commit_with_cancelling_integer_weights() {
         vec![vec![Value::Int64(i64::MIN + 25)]]
     );
 }
+
+/// P6D.7 Gate: Comprehensive SQL CDC DDL & inspection coverage — `ALTER DATABASE SET/RESET CDC`,
+/// `CAPTURE AUTO|ALL TABLES|TABLES (...)`, `ALTER TABLE ENABLE/DISABLE CDC`, per-table and
+/// per-view `SET/RESET CDC RETENTION` (with `DEFAULT` clearing), `SHOW CDC CONFIG`,
+/// `SHOW CDC OBJECTS`, quoted/mixed-case identifiers, validation errors, transaction rejection,
+/// `EXPLAIN`, `execute_stream`, `DROP TABLE` / `DROP MATERIALIZED VIEW` cleanup, and reopen
+/// persistence.
+#[test]
+fn phase6d_sql_cdc_ddl_retention_and_inspection() {
+    use fdb::{CdcCaptureMode, CdcRecordingScope};
+
+    let dir = TestDir::new();
+    {
+        let mut s = dir.session();
+        s.execute_batch(
+            r#"CREATE TABLE "MixedCase" (id BIGINT NOT NULL);
+               CREATE TABLE plain (id BIGINT NOT NULL);
+               CREATE MATERIALIZED VIEW "MvCase" AS SELECT id FROM "MixedCase";"#,
+        )
+        .unwrap();
+
+        // 1. `ALTER DATABASE SET CDC (...)` and `SHOW CDC CONFIG` (both execute & execute_stream).
+        s.execute(
+            "ALTER DATABASE SET CDC (segment_size_bytes = 8192, min_retention_secs = 30, max_retention_secs = 3600, max_retention_bytes = 1048576, view_min_retention_secs = 10, view_max_retention_secs = 7200, view_max_retention_bytes = 2097152, sync_on_append = true)",
+        )
+        .unwrap();
+        let cfg_rows = query_rows(s.execute("SHOW CDC CONFIG").unwrap());
+        let get_setting = |rows: &[Vec<Value>], key: &str| -> String {
+            rows.iter()
+                .find_map(|r| match (&r[0], &r[1]) {
+                    (Value::VarChar(k), Value::VarChar(v)) if k == key => Some(v.clone()),
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("missing setting {key} in {rows:?}"))
+        };
+        assert_eq!(get_setting(&cfg_rows, "capture"), "AUTO");
+        assert_eq!(get_setting(&cfg_rows, "segment_size_bytes"), "8192");
+        assert_eq!(get_setting(&cfg_rows, "min_retention_secs"), "30");
+        assert_eq!(get_setting(&cfg_rows, "max_retention_secs"), "3600");
+        assert_eq!(get_setting(&cfg_rows, "sync_on_append"), "true");
+
+        // `execute_stream` supports both `SHOW CDC CONFIG` and `SHOW CDC OBJECTS`.
+        let mut stream_cfg_rows = 0usize;
+        let mut stream = s.execute_stream("SHOW CDC CONFIG").unwrap();
+        while let Some(batch) = stream.next_batch() {
+            stream_cfg_rows += batch.unwrap().num_rows();
+        }
+        assert_eq!(stream_cfg_rows, cfg_rows.len());
+
+        // `EXPLAIN` works for all CDC DDL and SHOW statements.
+        for stmt in [
+            "EXPLAIN ALTER DATABASE SET CDC (segment_size_bytes = 8192)",
+            "EXPLAIN ALTER TABLE plain ENABLE CDC",
+            "EXPLAIN ALTER TABLE plain SET CDC RETENTION (max_retention_secs = 60)",
+            r#"EXPLAIN ALTER MATERIALIZED VIEW "MvCase" SET CDC RETENTION (max_retention_secs = 60)"#,
+            "EXPLAIN SHOW CDC CONFIG",
+            "EXPLAIN SHOW CDC OBJECTS",
+        ] {
+            let rows = query_rows(s.execute(stmt).unwrap());
+            assert!(!rows.is_empty(), "{stmt} must produce EXPLAIN output");
+        }
+
+        // 2. Quoted/mixed-case identifiers, ENABLE/DISABLE CDC, CAPTURE modes.
+        s.execute("ALTER TABLE plain ENABLE CDC").unwrap();
+        assert_eq!(
+            s.db().cdc_config().capture,
+            CdcCaptureMode::Tables(vec![s.db().table_id("plain").unwrap()])
+        );
+        s.execute(r#"ALTER DATABASE SET CDC CAPTURE TABLES ("MixedCase", plain)"#)
+            .unwrap();
+        s.execute("ALTER DATABASE SET CDC CAPTURE ALL TABLES")
+            .unwrap();
+        assert_eq!(s.db().cdc_config().capture, CdcCaptureMode::AllTables);
+
+        // `DISABLE CDC` under `ALL TABLES` must be rejected with `Error::SqlPlan`.
+        assert!(matches!(
+            s.execute("ALTER TABLE plain DISABLE CDC"),
+            Err(Error::SqlPlan(_))
+        ));
+
+        s.execute("ALTER DATABASE SET CDC CAPTURE TABLES (plain)")
+            .unwrap();
+        s.execute("ALTER TABLE plain DISABLE CDC").unwrap();
+        // Removing the last explicit table normalizes back to `Auto`.
+        assert_eq!(s.db().cdc_config().capture, CdcCaptureMode::Auto);
+
+        // 3. Per-table and per-view retention with `DEFAULT` clearing & cross-default validation.
+        s.execute(
+            r#"ALTER TABLE "MixedCase" SET CDC RETENTION (min_retention_secs = 60, max_retention_secs = 7200, max_retention_bytes = 524288)"#,
+        )
+        .unwrap();
+        // Clearing one field via `DEFAULT` keeps the other overrides intact.
+        s.execute(r#"ALTER TABLE "MixedCase" SET CDC RETENTION (min_retention_secs = DEFAULT)"#)
+            .unwrap();
+        let mixed_id = s.db().table_id("MixedCase").unwrap();
+        let ov = s.db().cdc_config().table_retention[&mixed_id];
+        assert_eq!(ov.min_retention_secs, None);
+        assert_eq!(ov.max_retention_secs, Some(7200));
+        assert_eq!(ov.max_retention_bytes, Some(524288));
+
+        // Cross-default `min > max` (DB default `max_retention_secs = 3600`, table override `min = 5000`) fails!
+        assert!(matches!(
+            s.execute("ALTER TABLE plain SET CDC RETENTION (min_retention_secs = 5000)"),
+            Err(Error::InvalidConfig(_))
+        ));
+
+        s.execute(
+            r#"ALTER MATERIALIZED VIEW "MvCase" SET CDC RETENTION (min_retention_secs = 120, max_retention_secs = 14400)"#,
+        )
+        .unwrap();
+
+        // 4. `SHOW CDC OBJECTS` returns rows for both base tables and materialized views.
+        let obj_rows = query_rows(s.execute("SHOW CDC OBJECTS").unwrap());
+        assert_eq!(obj_rows.len(), 3, "2 tables + 1 view: {obj_rows:?}");
+        let mut stream_obj_rows = 0usize;
+        let mut obj_stream = s.execute_stream("SHOW CDC OBJECTS").unwrap();
+        while let Some(batch) = obj_stream.next_batch() {
+            stream_obj_rows += batch.unwrap().num_rows();
+        }
+        assert_eq!(stream_obj_rows, 3);
+
+        // 5. Reject invalid keys, empty lists, duplicates, trailing tokens, and open transactions.
+        for bad in [
+            "ALTER DATABASE SET CDC ()",
+            "ALTER DATABASE SET CDC (unknown_key = 1)",
+            "ALTER DATABASE SET CDC (segment_size_bytes = 8192, segment_size_bytes = 8192)",
+            "ALTER DATABASE SET CDC (segment_size_bytes = 100)",
+            "ALTER DATABASE SET CDC CAPTURE TABLES ()",
+            "ALTER DATABASE SET CDC CAPTURE TABLES (plain, plain)",
+            "ALTER DATABASE SET CDC CAPTURE TABLES (does_not_exist)",
+            "ALTER TABLE plain SET CDC RETENTION ()",
+            "ALTER TABLE plain SET CDC RETENTION (max_retention_bytes = 0)",
+            "ALTER MATERIALIZED VIEW nope SET CDC RETENTION (max_retention_secs = 60)",
+            "SHOW CDC CONFIG extra_token",
+        ] {
+            assert!(s.execute(bad).is_err(), "expected failure for: {bad}");
+        }
+
+        s.execute("BEGIN").unwrap();
+        for in_txn in [
+            "ALTER DATABASE SET CDC (segment_size_bytes = 16384)",
+            "ALTER DATABASE SET CDC CAPTURE AUTO",
+            "ALTER DATABASE RESET CDC",
+            "ALTER TABLE plain ENABLE CDC",
+            "ALTER TABLE plain SET CDC RETENTION (max_retention_secs = 60)",
+            r#"ALTER MATERIALIZED VIEW "MvCase" RESET CDC RETENTION"#,
+        ] {
+            assert!(
+                s.execute(in_txn).is_err(),
+                "CDC DDL inside explicit transaction must fail: {in_txn}"
+            );
+        }
+        s.execute("ROLLBACK").unwrap();
+    }
+
+    // 6. Reopen persistence + cleanup on `DROP MATERIALIZED VIEW` / `DROP TABLE` + `RESET CDC`.
+    {
+        let mut s = dir.session();
+        let mixed_id = s.db().table_id("MixedCase").unwrap();
+        let mv_id = s.db().get_view("MvCase").unwrap().view_id();
+        assert_eq!(s.db().cdc_config().segment_size_bytes, 8192);
+        assert_eq!(s.db().cdc_config().max_retention_secs, 3600);
+        assert_eq!(
+            s.db()
+                .cdc_config()
+                .effective_table_retention(mixed_id)
+                .max_retention_secs,
+            7200
+        );
+        assert_eq!(
+            s.db()
+                .cdc_config()
+                .effective_view_retention(mv_id)
+                .max_retention_secs,
+            14400
+        );
+
+        s.execute(r#"DROP MATERIALIZED VIEW "MvCase""#).unwrap();
+        assert!(!s.db().cdc_config().view_retention.contains_key(&mv_id));
+        assert_eq!(s.db().cdc_recording_scope(), CdcRecordingScope::None);
+
+        s.execute(r#"DROP TABLE "MixedCase""#).unwrap();
+        assert!(!s.db().cdc_config().table_retention.contains_key(&mixed_id));
+        let remaining = query_rows(s.execute("SHOW CDC OBJECTS").unwrap());
+        assert_eq!(remaining.len(), 1);
+
+        s.execute("ALTER DATABASE RESET CDC").unwrap();
+        assert_eq!(s.db().cdc_config(), fdb::CdcConfig::default());
+    }
+}

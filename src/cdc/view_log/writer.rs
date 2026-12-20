@@ -64,22 +64,28 @@ impl Epoch {
             high_water: (0, 0),
             charge: binding.charge(2 * RING * size_of::<Output>())?,
         };
-        let cap = config.view_max_retention_bytes as u64;
+        let retention = config.effective_view_retention(binding.id);
+        let cap = retention.max_retention_bytes as u64;
+        let target = Self::segment_target(config.segment_size_bytes, cap);
+        let last_wall_time_ms = current
+            .segments
+            .iter()
+            .map(|s| s.max_wall_time_ms)
+            .max()
+            .unwrap_or(0);
         Ok(Arc::new(Self {
             covered: AtomicU64::new(current.durable),
             binding,
             log,
             factory,
-            cap,
-            // Retention drops whole segments. Keep them well below the cap, but few.
-            target: (config.segment_size_bytes as u64)
-                .min(cap / 8)
-                .max(cap / 65_536),
             state: Mutex::new(State {
                 current,
                 pending: None,
                 metadata,
                 provisional: None,
+                retention,
+                target,
+                last_wall_time_ms,
                 attempts: 0,
                 failure: None,
                 terminal: None,
@@ -93,6 +99,44 @@ impl Epoch {
             thread: Mutex::new(None),
             counters: Counters::default(),
         }))
+    }
+
+    fn segment_target(segment_size_bytes: usize, cap: u64) -> u64 {
+        // Retention drops whole segments. Keep them well below the cap, but few.
+        (segment_size_bytes as u64)
+            .min(cap / 8)
+            .max(cap / 65_536)
+            .max(1)
+    }
+
+    /// Apply a live `CdcConfig` update to this view output epoch's retention policy.
+    ///
+    /// Callers must invoke [`Epoch::collect`] afterwards (outside DDL gates) so tightened
+    /// caps or age ceilings take effect immediately.
+    pub(crate) fn apply_config(&self, config: &CdcConfig) {
+        let mut st = lock(&self.state);
+        let retention = config.effective_view_retention(self.binding.id);
+        let cap = retention.max_retention_bytes as u64;
+        st.retention = retention;
+        st.target = Self::segment_target(config.segment_size_bytes, cap);
+    }
+
+    fn has_reclaimable_segment(
+        m: &Manifest,
+        pin: u64,
+        retention: &CdcEffectiveRetention,
+        now_ms: u64,
+    ) -> bool {
+        let Some(seg0) = m.segments.first() else {
+            return false;
+        };
+        let cap = retention.max_retention_bytes as u64;
+        let min_ms = retention.min_retention_secs.saturating_mul(1000);
+        let max_ms = retention.max_retention_secs.saturating_mul(1000);
+        let age_ms = now_ms.saturating_sub(seg0.max_wall_time_ms);
+        let age_expired = retention.max_retention_secs > 0 && age_ms >= max_ms;
+        let acked_reclaimable = seg0.last <= pin && m.segments.len() >= 2 && age_ms >= min_ms;
+        m.bytes() > cap || age_expired || acked_reclaimable
     }
 
     pub(crate) fn id(&self) -> u64 {
@@ -323,11 +367,18 @@ impl Epoch {
             return Ok(());
         };
         let pin = st.provisional.map_or(slots, |p| p.min(slots));
+        let now_ms = self.log.now_ms();
+        let cap = st.retention.max_retention_bytes as u64;
+        let min_ms = st.retention.min_retention_secs.saturating_mul(1000);
+        let max_ms = st.retention.max_retention_secs.saturating_mul(1000);
         let mut retained = m.bytes();
         let mut removed = 0;
         for (i, seg) in m.segments.iter().enumerate() {
-            let acknowledged = seg.last <= pin && i + 1 < m.segments.len();
-            if !acknowledged && retained <= self.cap {
+            let age_ms = now_ms.saturating_sub(seg.max_wall_time_ms);
+            let age_expired = st.retention.max_retention_secs > 0 && age_ms >= max_ms;
+            let byte_exceeded = retained > cap;
+            let acknowledged = seg.last <= pin && i + 1 < m.segments.len() && age_ms >= min_ms;
+            if !age_expired && !byte_exceeded && !acknowledged {
                 break;
             }
             retained -= seg.bytes;
@@ -351,22 +402,51 @@ impl Epoch {
         self.settle(st)
     }
 
-    /// Apply acknowledgements and removed slots to retention.
+    /// Apply acknowledgements, wall-clock expiration, and removed slots to retention.
     pub(crate) fn collect(&self) -> Result<()> {
         let mut st = lock(&self.state);
         if self.stopped() {
             return Ok(());
         }
-        let Some(pin) = self.log.view_pin(self.id()) else {
+        let Some(slots) = self.log.view_pin(self.id()) else {
             self.retire_locked(&mut st);
             return Ok(());
         };
         self.settle(&mut st)?;
-        let m = &st.current;
-        if m.bytes() <= self.cap && (m.segments.len() < 2 || m.segments[0].last > pin) {
+        let pin = st.provisional.map_or(slots, |p| p.min(slots));
+        let now_ms = self.log.now_ms();
+        if !Self::has_reclaimable_segment(&st.current, pin, &st.retention, now_ms) {
             return Ok(());
         }
-        let m = m.clone();
+        let m = st.current.clone();
+        self.publish(&mut st, m)
+    }
+
+    /// Eagerly enforce byte/age retention ceilings without disturbing an unsettled writer
+    /// publication or prematurely retiring an epoch that has not yet enrolled its first slot.
+    pub(crate) fn collect_retention(&self) -> Result<()> {
+        let mut st = lock(&self.state);
+        if self.stopped() || st.pending.is_some() {
+            return Ok(());
+        }
+        let Some(seg0) = st.current.segments.first() else {
+            return Ok(());
+        };
+        if self.log.view_pin(self.id()).is_none() {
+            if st.provisional.is_none() {
+                self.retire_locked(&mut st);
+            }
+            return Ok(());
+        }
+        let now_ms = self.log.now_ms();
+        let cap = st.retention.max_retention_bytes as u64;
+        let max_ms = st.retention.max_retention_secs.saturating_mul(1000);
+        let age_expired = st.retention.max_retention_secs > 0
+            && now_ms.saturating_sub(seg0.max_wall_time_ms) >= max_ms;
+        if st.current.bytes() <= cap && !age_expired {
+            return Ok(());
+        }
+        let m = st.current.clone();
         self.publish(&mut st, m)
     }
 
@@ -429,10 +509,18 @@ impl Epoch {
     pub(crate) fn append(&self, items: &[Output], through: u64) -> Result<()> {
         let mut rest = items;
         while self.durable() < through && !self.stopped() {
-            let (mut seg, mut cut) = {
+            let (mut seg, mut cut, cap, target, wall_time_ms) = {
                 let mut st = lock(&self.state);
                 self.settle(&mut st)?;
-                (st.current.segments.last().cloned(), st.current.durable)
+                let wall_time_ms = self.log.now_ms().max(st.last_wall_time_ms);
+                st.last_wall_time_ms = wall_time_ms;
+                (
+                    st.current.segments.last().cloned(),
+                    st.current.durable,
+                    st.retention.max_retention_bytes as u64,
+                    st.target,
+                    wall_time_ms,
+                )
             };
             while let Some((item, tail)) = rest.split_first()
                 && item.ts <= cut
@@ -442,7 +530,16 @@ impl Epoch {
             let old = seg.as_ref().map(|s| s.file.clone());
             let mut sink: Option<Sink> = None;
             let mut added = 0;
-            let staged = self.stage(&mut rest, &mut seg, &mut sink, &mut cut, &mut added);
+            let staged = self.stage(
+                &mut rest,
+                &mut seg,
+                &mut sink,
+                &mut cut,
+                &mut added,
+                cap,
+                target,
+                wall_time_ms,
+            );
             self.counters.staged.store(0, Ordering::Relaxed);
             if let Some(lost) = staged? {
                 drop(sink);
@@ -490,6 +587,7 @@ impl Epoch {
 
     /// Append items to one segment, the active one or a new one, until it is full. Returns the
     /// timestamp of a commit that exceeds the retention limit by itself.
+    #[allow(clippy::too_many_arguments)]
     fn stage<'a>(
         &'a self,
         rest: &mut &[Output],
@@ -497,12 +595,15 @@ impl Epoch {
         sink: &mut Option<Sink<'a>>,
         cut: &mut u64,
         added: &mut u64,
+        cap: u64,
+        target: u64,
+        wall_time_ms: u64,
     ) -> Result<Option<u64>> {
         while let Some((item, tail)) = rest.split_first() {
             let expected = item.delta.total_bytes_estimate() as u64;
             if seg
                 .as_ref()
-                .is_some_and(|s| s.bytes > 0 && s.bytes.saturating_add(expected) > self.target)
+                .is_some_and(|s| s.bytes > 0 && s.bytes.saturating_add(expected) > target)
             {
                 if *added > 0 {
                     break;
@@ -515,7 +616,7 @@ impl Epoch {
                 *sink = Some(Sink::new(&self.binding, s.file.path.clone(), s.bytes)?);
             }
             let out = sink.as_mut().unwrap();
-            match out.commit(item, self.cap.saturating_sub(s.bytes), &self.stop)? {
+            match out.commit(item, wall_time_ms, cap.saturating_sub(s.bytes), &self.stop)? {
                 Some(0) if s.commits == 0 => {
                     // Named after a commit without output. The next one gets its own.
                     *sink = None;
@@ -523,7 +624,7 @@ impl Epoch {
                 }
                 Some(0) => {}
                 Some(len) => {
-                    s.push(item.ts, len);
+                    s.push(item.ts, wall_time_ms, len);
                     *added += 1;
                     self.counters.staged.fetch_add(len, Ordering::Relaxed);
                 }
@@ -572,16 +673,21 @@ impl Epoch {
                         st.attempts
                     };
                     lock(&this.queue).poked = false;
-                    let result =
-                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| step(&this)))
-                            .unwrap_or_else(|panic| {
-                                let reason = panic
-                                    .downcast_ref::<String>()
-                                    .map(String::as_str)
-                                    .or_else(|| panic.downcast_ref::<&str>().copied())
-                                    .unwrap_or("unknown reason");
-                                Err(Error::SqlExec(format!("view output panicked: {reason}")))
-                            });
+                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        let outcome = step(&this)?;
+                        if outcome.is_none() {
+                            this.collect_retention()?;
+                        }
+                        Ok(outcome)
+                    }))
+                    .unwrap_or_else(|panic| {
+                        let reason = panic
+                            .downcast_ref::<String>()
+                            .map(String::as_str)
+                            .or_else(|| panic.downcast_ref::<&str>().copied())
+                            .unwrap_or("unknown reason");
+                        Err(Error::SqlExec(format!("view output panicked: {reason}")))
+                    });
                     let ended = matches!(result, Ok(Some(_)));
                     let error = match result {
                         Ok(reason) => reason,

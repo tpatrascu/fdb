@@ -404,7 +404,7 @@ Monitor effectiveness via `Database::stats()`: compare `visibility_fast_path_hit
 
 ### Pre-commit phase (under `checkpoint_gate.read()` + `commit_ddl_gate.read()`)
 
-1. **Consumer-race guard (`CdcConsumerRaced`):** To avoid buffering a second copy of every mutated row when no CDC log or view exists, `Database::delta_recording_armed` starts `false` and flips monotonically to `true` before any slot or view is published. Each transaction latches `record_deltas` once at `begin()`. If a transaction skipped recording deltas (`dropped_deltas == true`) and a consumer or subscribed view appeared before `commit()`, `commit()` marks `abort_only = true` and fails closed with `Error::CdcConsumerRaced`.
+1. **Per-table consumer-race guard (`CdcConsumerRaced`):** Each transaction latches an immutable `Arc<RecordingPolicy>` once at `begin()` and buffers `pending_deltas` only for tables included in that policy (tracking any unwatched mutated tables in `dropped_delta_tables`). At commit, `prepare_commit_deltas` compares `dropped_delta_tables` against the live policy: if a newly registered slot, materialized view, or `CdcConfig` update enabled one of those tables before `commit()`, `commit()` marks `abort_only = true` and fails closed with `Error::CdcConsumerRaced`. Transactions touching unrelated unwatched tables commit normally, and buffered deltas for tables disabled mid-transaction are dropped before WAL encoding.
 2. **Delta consolidation & pre-encoding (`prepare_commit_deltas`):** Consolidates `pending_deltas` per table into net Z-set weights (if all mutations cancel out, zero CDC chunks and no `.clog` frame are emitted). Encodes `CdcEntry::ZSetDelta` payloads split into bounded `WalRecord::LogicalDeltaChunk`s respecting both `cdc.wal_chunk_rows` and `cdc.wal_chunk_bytes`, packs the `.clog` frame, and validates its total length against `effective_cdc_frame_limit` (`cdc.max_txn_frame_bytes.clamp(1, MAX_FRAME_PAYLOAD_LEN)`). Oversized frames fail **pre-commit** before anything enters WAL.
 3. **Off-sequencer CDC segment pre-rotation:** Calls `CdcLog::prepare_append(frame.len())` ([cdc/log.rs](../src/cdc/log.rs)) outside all commit locks so a `.clog` segment rotation (seal + create + manifest writes) does not stall the Stage 3 sequencer. Errors here are ignored; Stage 3's `append_committed` remains the correctness backstop.
 4. **DBSP view validation:**
@@ -509,7 +509,7 @@ Returned when Stage 3 fails to append the logical CDC frame (`CdcLog::append_com
 
 ### `Error::CdcConsumerRaced`
 
-Returned pre-commit when a transaction began with `delta_recording_armed == false`, skipped buffering its deltas, and a CDC consumer or materialized view was registered before `commit()`. Nothing was written to WAL and nothing is durable; the transaction is marked `abort_only`. Abort (or `ROLLBACK`) and retry—the retry starts with `delta_recording_armed == true` and records its deltas.
+Returned pre-commit when a transaction mutated an unwatched table (skipping `pending_deltas`) and a CDC consumer, materialized view, or explicit `CdcConfig` update enabled that table before `commit()`. Nothing was written to WAL and nothing is durable; the transaction is marked `abort_only`. Abort (or `ROLLBACK`) and retry—the fresh transaction latches the updated `RecordingPolicy` and records deltas for that table.
 
 ### Embedder error-handling summary
 

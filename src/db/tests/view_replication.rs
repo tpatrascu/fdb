@@ -481,11 +481,14 @@ fn check_a_failure_at_any_output_step_loses_nothing(mode: ViewRefreshMode) {
     {
         for step in OUTPUT_STEPS {
             for kind in 0..3 {
-                let mut cfg = config();
-                // Small segments, so that every group also starts a file.
-                cfg.cdc.segment_size_bytes = 512;
-                cfg.cdc.view_max_retention_bytes = 8 << 20;
+                let cfg = config();
                 let mut w = World::new("steps", mode, cfg);
+                // Small segments, so that every group also starts a file.
+                w.db.update_cdc_config(|cdc| {
+                    cdc.segment_size_bytes = 512;
+                    cdc.view_max_retention_bytes = 8 << 20;
+                })
+                .unwrap();
                 w.slot("s");
                 w.there_and_back(1);
                 w.check("s");
@@ -907,9 +910,10 @@ fn enrollment_joins_snapshot_and_tail_whatever_happens_in_between() {
 /// A reader keeps the file it reads from across retention, and then learns that it is too late.
 #[test]
 fn retention_keeps_files_that_are_being_read() {
-    let mut cfg = config();
-    cfg.cdc.view_max_retention_bytes = 1200;
+    let cfg = config();
     let mut w = World::new("lease", ViewRefreshMode::Sync, cfg);
+    w.db.update_cdc_config(|cdc| cdc.view_max_retention_bytes = 1200)
+        .unwrap();
     let slow = w.slot("slow");
     w.slot("fast");
     let first = w.commit(&[(0, 1)], 0);
@@ -959,9 +963,10 @@ fn retention_keeps_files_that_are_being_read() {
 #[test]
 fn retention_does_not_pass_a_slot_whose_expiry_is_not_durable() {
     for step in [Step::SlotsWrite, Step::SlotsDirSync] {
-        let mut cfg = config();
-        cfg.cdc.view_max_retention_bytes = 1200;
+        let cfg = config();
         let mut w = World::new("expiry_write", ViewRefreshMode::Sync, cfg);
+        w.db.update_cdc_config(|cdc| cdc.view_max_retention_bytes = 1200)
+            .unwrap();
         w.slot("s");
         // The base log creates its active segment now, which the hook would hit too.
         w.there_and_back(0);
@@ -1005,10 +1010,13 @@ fn retention_does_not_pass_a_slot_whose_expiry_is_not_durable() {
 /// than the limit ends the epoch without a partial delivery.
 #[test]
 fn retention_is_exact_at_the_floor() {
-    let mut cfg = config();
-    cfg.cdc.segment_size_bytes = 512;
-    cfg.cdc.view_max_retention_bytes = 8 << 20;
+    let cfg = config();
     let mut w = World::new("floor", ViewRefreshMode::Sync, cfg);
+    w.db.update_cdc_config(|cdc| {
+        cdc.segment_size_bytes = 512;
+        cdc.view_max_retention_bytes = 8 << 20;
+    })
+    .unwrap();
     let slot = w.slot("s");
     for i in 0..20 {
         w.there_and_back(i);
@@ -1058,8 +1066,9 @@ fn check_constrained_memory_and_descriptors_only_slow_output_down(mode: ViewRefr
         cfg.exec.memory_limit_bytes = 3 << 20;
         cfg.exec.spine_mem_budget_bytes = 128 << 10;
         cfg.exec.target_batch_size = 256;
-        cfg.cdc.segment_size_bytes = 64 << 10;
         let mut w = World::new("tiny", mode, cfg);
+        w.db.update_cdc_config(|cdc| cdc.segment_size_bytes = 64 << 10)
+            .unwrap();
         w.slot("s");
         for round in 0..3 {
             let many: Vec<_> = (0..5_000).map(|k| (k + 10, k + round)).collect();
@@ -1090,10 +1099,13 @@ fn constrained_memory_and_descriptors_only_slow_output_down_async() {
 #[test]
 fn slots_on_either_side_of_the_checkpoint_resume_independently() {
     for mode in MODES {
-        let mut cfg = config();
-        cfg.cdc.segment_size_bytes = 1024;
-        cfg.cdc.view_max_retention_bytes = 8 << 20;
+        let cfg = config();
         let mut w = World::new("either_side", mode, cfg);
+        w.db.update_cdc_config(|cdc| {
+            cdc.segment_size_bytes = 1024;
+            cdc.view_max_retention_bytes = 8 << 20;
+        })
+        .unwrap();
         w.db.create_materialized_view("other", "SELECT k FROM a WHERE v > 1000000", mode)
             .unwrap();
         for name in ["slow", "fast", "idle"] {

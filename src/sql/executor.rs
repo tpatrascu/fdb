@@ -9,6 +9,7 @@ use std::sync::{Arc, Mutex, Weak};
 use arrow_array::RecordBatch;
 use arrow_schema::{Field, Schema, SchemaRef};
 
+use crate::cdc::{CdcCaptureMode, CdcConfig, CdcRecordingScope, CdcRetentionOverride};
 use crate::db::{Database, OwnedTransaction};
 use crate::dbsp::view::MaterializedView;
 use crate::error::{Error, Result};
@@ -20,7 +21,8 @@ use crate::exec::pipeline::{ExecContext, PipelineBatchIter};
 use crate::exec::{AtomicExecutionStats, ExecutionStats};
 use crate::sql::SqlResult;
 use crate::sql::binder::{
-    BoundConflictAction, BoundConflictTarget, BoundOnConflict, BoundReturning,
+    BoundAlterDatabaseCdc, BoundCdcDbOption, BoundConflictAction, BoundConflictTarget,
+    BoundOnConflict, BoundRetentionAction, BoundRetentionFieldUpdate, BoundReturning,
 };
 use crate::sql::expr::{BoundExpr, eval_expr, eval_predicate};
 use crate::sql::planner::PhysicalPlan;
@@ -584,6 +586,321 @@ pub fn execute_plan(
                 tag: "ALTER TABLE".into(),
             })
         }
+        PhysicalPlan::AlterDatabaseSetCdc { action } => {
+            ensure_no_open_txn(active_txn, "ALTER DATABASE")?;
+            match action {
+                BoundAlterDatabaseCdc::Reset => {
+                    db.set_cdc_config(CdcConfig::default())?;
+                }
+                BoundAlterDatabaseCdc::SetCaptureAuto => {
+                    db.update_cdc_config(|cfg| cfg.capture = CdcCaptureMode::Auto)?;
+                }
+                BoundAlterDatabaseCdc::SetCaptureAllTables => {
+                    db.update_cdc_config(|cfg| cfg.capture = CdcCaptureMode::AllTables)?;
+                }
+                BoundAlterDatabaseCdc::SetCaptureTables { table_ids, .. } => {
+                    let ids = table_ids.clone();
+                    db.update_cdc_config(|cfg| cfg.capture = CdcCaptureMode::Tables(ids))?;
+                }
+                BoundAlterDatabaseCdc::SetOptions(opts) => {
+                    db.update_cdc_config(|cfg| {
+                        for opt in opts {
+                            match *opt {
+                                BoundCdcDbOption::SegmentSizeBytes(v) => cfg.segment_size_bytes = v,
+                                BoundCdcDbOption::MinRetentionSecs(v) => cfg.min_retention_secs = v,
+                                BoundCdcDbOption::MaxRetentionSecs(v) => cfg.max_retention_secs = v,
+                                BoundCdcDbOption::MaxRetentionBytes(v) => {
+                                    cfg.max_retention_bytes = v
+                                }
+                                BoundCdcDbOption::ViewMinRetentionSecs(v) => {
+                                    cfg.view_min_retention_secs = v
+                                }
+                                BoundCdcDbOption::ViewMaxRetentionSecs(v) => {
+                                    cfg.view_max_retention_secs = v
+                                }
+                                BoundCdcDbOption::ViewMaxRetentionBytes(v) => {
+                                    cfg.view_max_retention_bytes = v
+                                }
+                                BoundCdcDbOption::WalChunkRows(v) => cfg.wal_chunk_rows = v,
+                                BoundCdcDbOption::WalChunkBytes(v) => cfg.wal_chunk_bytes = v,
+                                BoundCdcDbOption::MaxTxnFrameBytes(v) => {
+                                    cfg.max_txn_frame_bytes = v
+                                }
+                                BoundCdcDbOption::MaxTxnDeltaRows(v) => cfg.max_txn_delta_rows = v,
+                                BoundCdcDbOption::MaxTxnDeltaBytes(v) => {
+                                    cfg.max_txn_delta_bytes = v
+                                }
+                                BoundCdcDbOption::SyncOnAppend(v) => cfg.sync_on_append = v,
+                            }
+                        }
+                    })?;
+                }
+            }
+            Ok(SqlResult::CommandOk {
+                tag: "ALTER DATABASE".into(),
+            })
+        }
+        PhysicalPlan::AlterTableSetCdc {
+            table_name,
+            table_id,
+            enable,
+        } => {
+            ensure_no_open_txn(active_txn, "ALTER TABLE")?;
+            let tid = *table_id;
+            if *enable {
+                db.update_table_cdc_config(tid, |cfg| {
+                    match &mut cfg.capture {
+                        CdcCaptureMode::Auto => {
+                            cfg.capture = CdcCaptureMode::Tables(vec![tid]);
+                        }
+                        CdcCaptureMode::AllTables => {}
+                        CdcCaptureMode::Tables(ids) => {
+                            if !ids.contains(&tid) {
+                                ids.push(tid);
+                                ids.sort_unstable();
+                            }
+                        }
+                    }
+                    Ok(())
+                })?;
+            } else {
+                db.update_table_cdc_config(tid, |cfg| match &mut cfg.capture {
+                    CdcCaptureMode::AllTables => Err(Error::SqlPlan(format!(
+                        "cannot DISABLE CDC on table '{table_name}' while database CDC capture \
+                         mode is ALL TABLES; change capture mode with ALTER DATABASE SET CDC \
+                         CAPTURE first"
+                    ))),
+                    CdcCaptureMode::Auto => Ok(()),
+                    CdcCaptureMode::Tables(ids) => {
+                        ids.retain(|&id| id != tid);
+                        if ids.is_empty() {
+                            cfg.capture = CdcCaptureMode::Auto;
+                        }
+                        Ok(())
+                    }
+                })?;
+            }
+            Ok(SqlResult::CommandOk {
+                tag: "ALTER TABLE".into(),
+            })
+        }
+        PhysicalPlan::AlterTableSetCdcRetention {
+            table_id, action, ..
+        } => {
+            ensure_no_open_txn(active_txn, "ALTER TABLE")?;
+            let tid = *table_id;
+            match action {
+                BoundRetentionAction::Reset => {
+                    db.set_table_cdc_retention(tid, None)?;
+                }
+                BoundRetentionAction::Set(updates) => {
+                    db.update_table_cdc_config(tid, |cfg| {
+                        let mut ov = cfg.table_retention.get(&tid).copied().unwrap_or_default();
+                        apply_retention_updates(&mut ov, updates);
+                        if ov.is_empty() {
+                            cfg.table_retention.remove(&tid);
+                        } else {
+                            cfg.table_retention.insert(tid, ov);
+                        }
+                        Ok(())
+                    })?;
+                }
+            }
+            Ok(SqlResult::CommandOk {
+                tag: "ALTER TABLE".into(),
+            })
+        }
+        PhysicalPlan::AlterViewSetCdcRetention {
+            view_id, action, ..
+        } => {
+            ensure_no_open_txn(active_txn, "ALTER MATERIALIZED VIEW")?;
+            let vid = *view_id;
+            match action {
+                BoundRetentionAction::Reset => {
+                    db.set_view_cdc_retention(vid, None)?;
+                }
+                BoundRetentionAction::Set(updates) => {
+                    db.update_view_cdc_config(vid, |cfg| {
+                        let mut ov = cfg.view_retention.get(&vid).copied().unwrap_or_default();
+                        apply_retention_updates(&mut ov, updates);
+                        if ov.is_empty() {
+                            cfg.view_retention.remove(&vid);
+                        } else {
+                            cfg.view_retention.insert(vid, ov);
+                        }
+                        Ok(())
+                    })?;
+                }
+            }
+            Ok(SqlResult::CommandOk {
+                tag: "ALTER MATERIALIZED VIEW".into(),
+            })
+        }
+        PhysicalPlan::ShowCdcConfig => {
+            let cfg = db.cdc_config();
+            let scope = db.cdc_recording_scope();
+            let fmt_table_list = |ids: &[TableId]| -> String {
+                let names: Vec<String> = ids
+                    .iter()
+                    .map(|&tid| {
+                        db.table_schema(tid)
+                            .map(|s| s.name)
+                            .unwrap_or_else(|_| format!("table#{}", tid.0))
+                    })
+                    .collect();
+                format!("TABLES ({})", names.join(", "))
+            };
+            let capture_str = match &cfg.capture {
+                CdcCaptureMode::Auto => "AUTO".to_string(),
+                CdcCaptureMode::AllTables => "ALL TABLES".to_string(),
+                CdcCaptureMode::Tables(ids) => fmt_table_list(ids),
+            };
+            let scope_str = match &scope {
+                CdcRecordingScope::None => "NONE".to_string(),
+                CdcRecordingScope::AllTables => "ALL TABLES".to_string(),
+                CdcRecordingScope::Tables(ids) => fmt_table_list(ids),
+            };
+            let rows = vec![
+                vec![
+                    Value::VarChar("capture".into()),
+                    Value::VarChar(capture_str),
+                ],
+                vec![
+                    Value::VarChar("effective_scope".into()),
+                    Value::VarChar(scope_str),
+                ],
+                vec![
+                    Value::VarChar("segment_size_bytes".into()),
+                    Value::VarChar(cfg.segment_size_bytes.to_string()),
+                ],
+                vec![
+                    Value::VarChar("min_retention_secs".into()),
+                    Value::VarChar(cfg.min_retention_secs.to_string()),
+                ],
+                vec![
+                    Value::VarChar("max_retention_secs".into()),
+                    Value::VarChar(cfg.max_retention_secs.to_string()),
+                ],
+                vec![
+                    Value::VarChar("max_retention_bytes".into()),
+                    Value::VarChar(cfg.max_retention_bytes.to_string()),
+                ],
+                vec![
+                    Value::VarChar("view_min_retention_secs".into()),
+                    Value::VarChar(cfg.view_min_retention_secs.to_string()),
+                ],
+                vec![
+                    Value::VarChar("view_max_retention_secs".into()),
+                    Value::VarChar(cfg.view_max_retention_secs.to_string()),
+                ],
+                vec![
+                    Value::VarChar("view_max_retention_bytes".into()),
+                    Value::VarChar(cfg.view_max_retention_bytes.to_string()),
+                ],
+                vec![
+                    Value::VarChar("wal_chunk_rows".into()),
+                    Value::VarChar(cfg.wal_chunk_rows.to_string()),
+                ],
+                vec![
+                    Value::VarChar("wal_chunk_bytes".into()),
+                    Value::VarChar(cfg.wal_chunk_bytes.to_string()),
+                ],
+                vec![
+                    Value::VarChar("max_txn_frame_bytes".into()),
+                    Value::VarChar(cfg.max_txn_frame_bytes.to_string()),
+                ],
+                vec![
+                    Value::VarChar("max_txn_delta_rows".into()),
+                    Value::VarChar(cfg.max_txn_delta_rows.to_string()),
+                ],
+                vec![
+                    Value::VarChar("max_txn_delta_bytes".into()),
+                    Value::VarChar(cfg.max_txn_delta_bytes.to_string()),
+                ],
+                vec![
+                    Value::VarChar("sync_on_append".into()),
+                    Value::VarChar(cfg.sync_on_append.to_string()),
+                ],
+            ];
+            Ok(SqlResult::Query {
+                columns: vec![
+                    ColumnMeta::new("setting", DataType::VarChar, false),
+                    ColumnMeta::new("value", DataType::VarChar, false),
+                ],
+                rows,
+            })
+        }
+        PhysicalPlan::ShowCdcObjects => {
+            let cfg = db.cdc_config();
+            let slots = db.list_cdc_slots();
+            let tables = db.list_table_ids_and_names();
+            let views = db.list_view_ids_and_names();
+            let mut rows = Vec::with_capacity(tables.len() + views.len());
+            for (tid, name) in tables {
+                let st = db.cdc_table_status(tid);
+                let ret = cfg.effective_table_retention(tid);
+                rows.push(vec![
+                    Value::VarChar("TABLE".into()),
+                    Value::Int64(tid.0 as i64),
+                    Value::VarChar(name),
+                    Value::Bool(st.explicit),
+                    Value::Int64(st.views as i64),
+                    Value::Int64(st.slots as i64),
+                    Value::Bool(st.enabled),
+                    st.complete_from
+                        .map_or(Value::Null, |v| Value::Int64(v as i64)),
+                    st.min_available
+                        .map_or(Value::Null, |v| Value::Int64(v as i64)),
+                    Value::Int64(ret.min_retention_secs as i64),
+                    Value::Int64(ret.max_retention_secs as i64),
+                    Value::Int64(ret.max_retention_bytes as i64),
+                ]);
+            }
+            for (vid, name) in views {
+                let ret = cfg.effective_view_retention(vid);
+                let active_slots = slots
+                    .iter()
+                    .filter(|s| s.view_id() == Some(vid) && s.expired_at.is_none())
+                    .count();
+                let vstats = db.view_cdc_stats(&name).ok().flatten();
+                let enabled = vstats.is_some();
+                let min_avail = vstats
+                    .as_ref()
+                    .map(|s| Value::Int64(s.min_available_commit_ts as i64))
+                    .unwrap_or(Value::Null);
+                rows.push(vec![
+                    Value::VarChar("MATERIALIZED VIEW".into()),
+                    Value::Int64(vid.0 as i64),
+                    Value::VarChar(name),
+                    Value::Bool(false),
+                    Value::Int64(0),
+                    Value::Int64(active_slots as i64),
+                    Value::Bool(enabled),
+                    Value::Null,
+                    min_avail,
+                    Value::Int64(ret.min_retention_secs as i64),
+                    Value::Int64(ret.max_retention_secs as i64),
+                    Value::Int64(ret.max_retention_bytes as i64),
+                ]);
+            }
+            Ok(SqlResult::Query {
+                columns: vec![
+                    ColumnMeta::new("object_type", DataType::VarChar, false),
+                    ColumnMeta::new("object_id", DataType::Int64, false),
+                    ColumnMeta::new("object_name", DataType::VarChar, false),
+                    ColumnMeta::new("explicit", DataType::Bool, false),
+                    ColumnMeta::new("views", DataType::Int64, false),
+                    ColumnMeta::new("slots", DataType::Int64, false),
+                    ColumnMeta::new("enabled", DataType::Bool, false),
+                    ColumnMeta::new("complete_from", DataType::Int64, true),
+                    ColumnMeta::new("min_available", DataType::Int64, true),
+                    ColumnMeta::new("min_retention_secs", DataType::Int64, false),
+                    ColumnMeta::new("max_retention_secs", DataType::Int64, false),
+                    ColumnMeta::new("max_retention_bytes", DataType::Int64, false),
+                ],
+                rows,
+            })
+        }
         PhysicalPlan::DropTable { name, if_exists } => {
             ensure_no_open_txn(active_txn, "DROP TABLE")?;
             if !db.table_exists(name) {
@@ -804,7 +1121,9 @@ pub fn execute_plan_stream<'a>(
         | PhysicalPlan::ExplainText(_)
         | PhysicalPlan::ShowTables
         | PhysicalPlan::DescribeTable { .. }
-        | PhysicalPlan::ShowIndexes { .. } => {
+        | PhysicalPlan::ShowIndexes { .. }
+        | PhysicalPlan::ShowCdcConfig
+        | PhysicalPlan::ShowCdcObjects => {
             let mut no_txn = None;
             let mut ignored_stats = ExecutionStats::default();
             let SqlResult::Query { columns, rows } =
@@ -855,6 +1174,16 @@ fn run_pipeline_to_rows(
     let ctx = ExecContext::new(db, txn, params, &db.config().exec, &stats, &cancelled);
     let rows = execute_pipeline_plan_to_rows(plan, &ctx)?;
     Ok((rows, stats.snapshot()))
+}
+
+fn apply_retention_updates(ov: &mut CdcRetentionOverride, updates: &[BoundRetentionFieldUpdate]) {
+    for upd in updates {
+        match *upd {
+            BoundRetentionFieldUpdate::MinRetentionSecs(v) => ov.min_retention_secs = v,
+            BoundRetentionFieldUpdate::MaxRetentionSecs(v) => ov.max_retention_secs = v,
+            BoundRetentionFieldUpdate::MaxRetentionBytes(v) => ov.max_retention_bytes = v,
+        }
+    }
 }
 
 fn ensure_no_open_txn(active_txn: &Option<OwnedTransaction>, op: &str) -> Result<()> {

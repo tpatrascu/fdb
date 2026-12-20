@@ -62,13 +62,15 @@ impl Database {
         // table. Serialization failures reclaim the staged root before anything is queued.
         let staged = [root_page_id];
         let image = self.staged_catalog_image(&[Arc::clone(&handle)], &[], &staged)?;
-        let (lsn, pending_ddl) = self.log_catalog_image_with_ddl(
-            &image,
-            Some(CdcDdlEvent::CreateTable {
+        let ddl = self
+            .cdc
+            .recording_policy()
+            .is_all_tables()
+            .then(|| CdcDdlEvent::CreateTable {
                 table_id,
                 schema: schema.clone(),
-            }),
-        )?;
+            });
+        let (lsn, pending_ddl) = self.log_catalog_image_with_ddl(&image, ddl)?;
 
         {
             let mut cat = self.catalog.write().unwrap();
@@ -215,13 +217,15 @@ impl Database {
         // of its indexes becomes visible, so a failed creation publishes nothing at all.
         let image =
             self.staged_catalog_image(std::slice::from_ref(&handle), &index_handles, &staged)?;
-        let (lsn, pending_ddl) = self.log_catalog_image_with_ddl(
-            &image,
-            Some(CdcDdlEvent::CreateTable {
+        let ddl = self
+            .cdc
+            .recording_policy()
+            .is_all_tables()
+            .then(|| CdcDdlEvent::CreateTable {
                 table_id,
                 schema: schema.clone(),
-            }),
-        )?;
+            });
+        let (lsn, pending_ddl) = self.log_catalog_image_with_ddl(&image, ddl)?;
 
         {
             let mut cat = self.catalog.write().unwrap();
@@ -562,14 +566,16 @@ impl Database {
         };
         self.cdc.register_table_schema(&updated_schema);
         let image = self.catalog_page(None, None)?;
-        let (lsn, pending_ddl) = self.log_catalog_image_with_ddl(
-            &image,
-            Some(CdcDdlEvent::AddColumn {
-                table_id,
-                schema_version: new_version,
-                column: added_col,
-            }),
-        )?;
+        let ddl =
+            self.cdc
+                .recording_policy()
+                .includes(table_id)
+                .then_some(CdcDdlEvent::AddColumn {
+                    table_id,
+                    schema_version: new_version,
+                    column: added_col,
+                });
+        let (lsn, pending_ddl) = self.log_catalog_image_with_ddl(&image, ddl)?;
         if let Err(err) = self.install_logged_catalog_image(image, lsn) {
             return Err(self.degrade_cdc_for_failed_ddl_install(pending_ddl.as_ref(), err));
         }
@@ -718,7 +724,9 @@ impl Database {
         pages.sort_unstable();
         pages.dedup();
         let catalog_page = self.catalog_page(Some(table_id), None)?;
+        let emit_ddl = self.cdc.recording_policy().includes(table_id);
         let mut pending_ddl: Option<PendingDdlFrame<'_>> = None;
+        let mut updated_cdc_cfg: Option<CdcConfig> = None;
         let lsn = self.bp.free_pages_with_wal(&pages, || {
             {
                 let mut cat = self.catalog.write().unwrap();
@@ -728,6 +736,9 @@ impl Database {
                 cat.incomplete_drop = Some(table_id);
                 cat.table_ids_by_name.remove(name);
                 cat.tables_by_id.remove(&table_id);
+                if cat.cdc_config.remove_table(table_id) {
+                    updated_cdc_cfg = Some(cat.cdc_config.clone());
+                }
                 if let Some(iids) = cat.table_indexes.remove(&table_id) {
                     for iid in iids {
                         if let Some(ih) = cat.indexes_by_id.remove(&iid) {
@@ -741,7 +752,7 @@ impl Database {
                 pages: pages.clone(),
                 catalog_image: catalog_page.to_vec(),
             };
-            if self.cdc.should_record() {
+            if emit_ddl {
                 let mut entry_bytes = Vec::new();
                 encode_cdc_entry(
                     &CdcEntry::Ddl(CdcDdlEvent::DropTable { table_id }),
@@ -773,6 +784,20 @@ impl Database {
         }
         self.catalog.write().unwrap().incomplete_drop = None;
         self.append_ddl_cdc_frame(pending_ddl)?;
+        let needs_gc = if let Some(new_cfg) = updated_cdc_cfg {
+            let _ = self
+                .cdc
+                .apply_config_and_reconcile(new_cfg, self.latest_commit_ts());
+            true
+        } else {
+            false
+        };
+        drop(_persist);
+        drop(_commit_order);
+        drop(_checkpoint);
+        if needs_gc {
+            let _ = self.cdc.collect_garbage();
+        }
         Ok(())
     }
 }
@@ -857,9 +882,11 @@ impl Database {
             extra_indexes,
             None,
             None,
+            None,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn catalog_page_for(
         &self,
         excluding_table: Option<TableId>,
@@ -868,8 +895,9 @@ impl Database {
         extra_indexes: &[Arc<IndexHandle>],
         added_view: Option<&ViewCatalogEntry>,
         removed_view: Option<ViewId>,
+        cdc_config_override: Option<&CdcConfig>,
     ) -> Result<PageBuf> {
-        let (entries, index_entries, view_entries, next_view_id) = {
+        let (entries, index_entries, view_entries, next_view_id, cdc_config) = {
             let cat = self.catalog.read().unwrap();
             let mut v = Vec::with_capacity(cat.tables_by_id.len() + extra_tables.len());
             for handle in cat
@@ -919,7 +947,16 @@ impl Database {
                 .cloned()
                 .collect();
             views.sort_by_key(|e| e.view_id.0);
-            (v, idx, views, cat.next_view_id)
+            let mut cdc_cfg = cdc_config_override
+                .cloned()
+                .unwrap_or_else(|| cat.cdc_config.clone());
+            if let Some(tid) = excluding_table {
+                cdc_cfg.remove_table(tid);
+            }
+            if let Some(vid) = removed_view {
+                cdc_cfg.remove_view(vid);
+            }
+            (v, idx, views, cat.next_view_id, cdc_cfg)
         };
 
         let cat_data = CatalogData {
@@ -927,6 +964,7 @@ impl Database {
             indexes: index_entries,
             views: view_entries,
             next_view_id,
+            cdc_config,
             lsn: Lsn::ZERO,
         };
         let mut buf = PageBuf::new(self.config.page_size);
@@ -940,7 +978,12 @@ impl Database {
         added: Option<&ViewCatalogEntry>,
         removed: Option<ViewId>,
     ) -> Result<PageBuf> {
-        self.catalog_page_for(None, None, &[], &[], added, removed)
+        self.catalog_page_for(None, None, &[], &[], added, removed, None)
+    }
+
+    /// Serialize the catalog with a prospective `CdcConfig` (for `set_cdc_config` preflight/WAL).
+    pub(super) fn catalog_page_with_cdc_config(&self, cdc_config: &CdcConfig) -> Result<PageBuf> {
+        self.catalog_page_for(None, None, &[], &[], None, None, Some(cdc_config))
     }
 
     fn persist_catalog_locked(&self) -> Result<Lsn> {

@@ -258,10 +258,30 @@ CREATE TABLE [IF NOT EXISTS] table_name (
 ```sql
 ALTER TABLE table_name
     ADD [COLUMN] col_name data_type [NOT NULL | NULL] [DEFAULT const_expr];
+
+ALTER TABLE table_name ENABLE CDC;
+ALTER TABLE table_name DISABLE CDC;
+ALTER TABLE table_name SET CDC RETENTION (option = value | DEFAULT [, ...]);
+ALTER TABLE table_name RESET CDC RETENTION;
 ```
 
-- Uses `fdb`'s lazy schema evolution without rewriting existing PAX leaf pages (existing rows read the new column's `DEFAULT`, or `NULL` if nullable).
-- Only one `ALTER TABLE` operation per statement is supported. Adding `PRIMARY KEY` or `UNIQUE` inline is rejected (use `CREATE UNIQUE INDEX` instead).
+- `ADD COLUMN` uses `fdb`'s lazy schema evolution without rewriting existing PAX leaf pages (existing rows read the new column's `DEFAULT`, or `NULL` if nullable). Only one `ALTER TABLE` operation per statement is supported; adding `PRIMARY KEY` or `UNIQUE` inline is rejected (use `CREATE UNIQUE INDEX` instead).
+- `ENABLE CDC` / `DISABLE CDC` add or remove the table from `CdcConfig::capture` (`DISABLE CDC` is rejected when database capture is `ALL TABLES`).
+- `SET CDC RETENTION (...)` / `RESET CDC RETENTION` configure per-table `min_retention_secs`, `max_retention_secs`, and `max_retention_bytes` overrides (passing `DEFAULT` clears an individual field back to the database default). Must run outside an explicit transaction.
+
+#### `ALTER DATABASE` & `ALTER MATERIALIZED VIEW` (CDC Configuration)
+
+```sql
+ALTER DATABASE SET CDC (option = value [, ...]);
+ALTER DATABASE SET CDC CAPTURE {AUTO | ALL TABLES | TABLES (t1 [, ...])};
+ALTER DATABASE RESET CDC;
+
+ALTER MATERIALIZED VIEW view_name SET CDC RETENTION (option = value | DEFAULT [, ...]);
+ALTER MATERIALIZED VIEW view_name RESET CDC RETENTION;
+```
+
+- Persists internal `CdcConfig` settings in WAL-backed `CatalogData` (`segment_size_bytes`, `min_retention_secs`, `max_retention_secs`, `max_retention_bytes`, `view_min_retention_secs`, `view_max_retention_secs`, `view_max_retention_bytes`, `wal_chunk_rows`, `wal_chunk_bytes`, `max_txn_frame_bytes`, `max_txn_delta_rows`, `max_txn_delta_bytes`, `sync_on_append`).
+- `ALTER MATERIALIZED VIEW ... SET/RESET CDC RETENTION` configures per-view 6C output log retention (`min_retention_secs`, `max_retention_secs`, `max_retention_bytes`). All CDC DDL must run outside an explicit transaction.
 
 #### `DROP TABLE`
 
@@ -304,6 +324,8 @@ DROP [MATERIALIZED] VIEW [IF EXISTS] view_name;
 ```sql
 SHOW TABLES;
 SHOW INDEXES [{ON | FROM} table_name];
+SHOW CDC CONFIG;
+SHOW CDC OBJECTS;
 {DESCRIBE | DESC} table_or_view_name;
 EXPLAIN [LOGICAL | DBSP] statement;
 VACUUM [table_name];
@@ -312,6 +334,8 @@ CHECKPOINT;
 
 - **`SHOW TABLES`:** Returns `(name VARCHAR, type VARCHAR)` with `type` in `{'TABLE', 'MATERIALIZED VIEW'}`.
 - **`SHOW INDEXES [ON | FROM table]`:** Returns `(index_name VARCHAR, table_name VARCHAR, columns VARCHAR, unique BOOL, primary BOOL)`.
+- **`SHOW CDC CONFIG`:** Returns `(setting VARCHAR, value VARCHAR)` rows for all persisted database-wide `CdcConfig` fields plus `effective_scope`. Supported in both `execute` and `execute_stream`.
+- **`SHOW CDC OBJECTS`:** Returns `(object_type VARCHAR, object_id INT64, object_name VARCHAR, explicit BOOLEAN, views INT64, slots INT64, enabled BOOLEAN, complete_from INT64, min_available INT64, min_retention_secs INT64, max_retention_secs INT64, max_retention_bytes INT64)` for base tables and materialized views. Supported in both `execute` and `execute_stream`.
 - **`DESCRIBE` / `DESC`:** Returns `(column_name VARCHAR, data_type VARCHAR, nullable BOOL, default VARCHAR)` for either a base table or a materialized view (excludes `_row_id`).
 - **`EXPLAIN` / `EXPLAIN LOGICAL` / `EXPLAIN DBSP`:** Returns `(QUERY PLAN VARCHAR)`. `EXPLAIN` prints the physical execution plan (OLTP fast path or `PipelinePlan`); `EXPLAIN LOGICAL` prints the optimized logical `PlanGraph` IR; `EXPLAIN DBSP` validates incrementalizability and prints the compiled `DbspCircuit` operator DAG, spine key specs, and commit mode (works on queries and `CREATE MATERIALIZED VIEW ...` without registering the view). Unsupported modifiers (`ANALYZE`, `VERBOSE`, `QUERY PLAN`, `ESTIMATE`, `FORMAT`, `EXPLAIN (...)`, and nested `EXPLAIN`) are rejected at bind time.
 - **`VACUUM [table]`:** Reclaims dead MVCC versions below `oldest_active_read_ts()`, compacts fragmented PAX leaves, and prunes dead secondary index entries. Without a table name, vacuums all tables.
@@ -718,7 +742,7 @@ See [TRANSACTIONS.md](TRANSACTIONS.md) and [ERRORS.md](ERRORS.md) for isolation 
 - **Aggregates & `HAVING`:** `GROUP BY` (including arbitrary expressions), ungrouped global aggregates (exact SQL empty-table row semantics), `HAVING`, `COUNT(*)`, `COUNT(expr)`, `SUM` (`Int32`/`Int64`/`UInt64`/`Float32`/`Float64` with checked integer overflow and retraction-exact float sums), `AVG`, `MIN`, `MAX`, and `DISTINCT` inside aggregates (`COUNT(DISTINCT x)`, `SUM(DISTINCT x)`, etc.).
 - **Window functions:** `ROW_NUMBER`, `RANK`, `DENSE_RANK`, `LAG`, `LEAD`, `FIRST_VALUE`, `LAST_VALUE`, and running `SUM`/`COUNT`/`AVG`/`MIN`/`MAX` over `ROWS` or standard `RANGE` frames (including out-of-core spilled partition replay).
 - **Bounded Top-K & CTEs:** `ORDER BY ... LIMIT K [OFFSET M]`, multi-reference non-recursive `WITH` CTEs, and derived tables.
-- **Cascading & Async views:** `REFRESH SYNC` views can depend on other `REFRESH SYNC` views (maintained in strict topological order at commit Stage 3); `REFRESH ASYNC` views spawn a background worker tailing `CdcReader` (pinning the CDC log even when `CdcConfig::enabled == false`) and can depend on any existing view.
+- **Cascading & Async views:** `REFRESH SYNC` views can depend on other `REFRESH SYNC` views (maintained in strict topological order at commit Stage 3); `REFRESH ASYNC` views spawn a background worker tailing `CdcReader` (enabling selective base-table CDC automatically for their transitive source tables under default `CdcCaptureMode::Auto`, and disabling unshared tables automatically when dropped) and can depend on any existing view.
 - **Inspection & streaming:** Inspect plans with `EXPLAIN DBSP <sql>`, query lock-free via `SELECT ... FROM view_name` (`SpineScanSource`), inspect metadata via `SHOW TABLES` / `DESCRIBE`, wait on async catch-up via `Database::wait_for_view_commit_ts`, and subscribe to view deltas via `Database::open_view_cdc_reader` / `open_view_cdc_reader_with_snapshot`.
 
 Constructs that cannot be maintained incrementally (unbounded `ORDER BY` without `LIMIT`, `OFFSET` without `LIMIT`, `_row_id`, query parameters `$1`, scalar subqueries `Join(Single)`, expression-position `Join(Mark)`, numeric `RANGE` window frames, and `REFRESH SYNC` depending on `REFRESH ASYNC`) are rejected upfront with `Error::ViewNotIncremental`.

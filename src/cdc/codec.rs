@@ -1136,6 +1136,102 @@ pub fn pack_frame_entries(encoded_entries: &[Vec<u8>]) -> Result<Vec<u8>> {
     Ok(out)
 }
 
+/// Inspect one encoded `CdcEntry` at the start of `input` without decoding Arrow columns,
+/// returning `(table_id, raw_entry_slice)` and advancing `input` past the entry.
+fn split_raw_cdc_entry<'a>(input: &mut &'a [u8]) -> Result<(TableId, &'a [u8])> {
+    let start = *input;
+    let tag = read_u8(input)?;
+    let table_id = match tag {
+        ENTRY_TAG_ZSET_DELTA => {
+            let tid = TableId(read_u32(input)?);
+            let _schema_version = read_u32(input)?;
+            let (block_len, _) = decoded_columnar_block_bound(input)?;
+            let _ = read_slice(input, block_len)?;
+            tid
+        }
+        ENTRY_TAG_DDL => decode_cdc_ddl(input)?.table_id(),
+        other => {
+            return Err(Error::InvalidSchema(format!(
+                "unknown CdcEntry tag {other}"
+            )));
+        }
+    };
+    let consumed = start.len() - input.len();
+    Ok((table_id, &start[..consumed]))
+}
+
+/// Merge `(TableId, bytes)` totals from `add` into sorted-unique `dst`.
+pub(crate) fn merge_table_bytes(dst: &mut Vec<(TableId, u64)>, add: &[(TableId, u64)]) {
+    for &(tid, bytes) in add {
+        if bytes == 0 {
+            continue;
+        }
+        match dst.binary_search_by_key(&tid, |&(id, _)| id) {
+            Ok(idx) => dst[idx].1 = dst[idx].1.saturating_add(bytes),
+            Err(idx) => dst.insert(idx, (tid, bytes)),
+        }
+    }
+}
+
+/// Compute sorted unique `(TableId, encoded_entry_bytes)` for a packed CDC frame payload without
+/// decoding Arrow columns.
+pub(crate) fn frame_table_bytes(payload: &[u8]) -> Result<Vec<(TableId, u64)>> {
+    let mut cur = payload;
+    let count = read_u32(&mut cur)? as usize;
+    let mut totals: Vec<(TableId, u64)> = Vec::new();
+    for _ in 0..count {
+        let (tid, raw) = split_raw_cdc_entry(&mut cur)?;
+        merge_table_bytes(&mut totals, &[(tid, raw.len() as u64)]);
+    }
+    if !cur.is_empty() {
+        return Err(Error::InvalidSchema(format!(
+            "CDC frame payload has {} trailing bytes",
+            cur.len()
+        )));
+    }
+    Ok(totals)
+}
+
+/// Filtered frame payload alongside its recomputed sorted per-table byte attribution.
+pub(crate) type FilteredFramePayload = (Vec<u8>, Vec<(TableId, u64)>);
+
+/// Strip entries whose `TableId` does not satisfy `keep_table` directly on raw encoded entry
+/// boundaries (zero Arrow decode/re-encode). Returns `Ok(None)` if no entries remain.
+pub(crate) fn filter_frame_payload(
+    payload: &[u8],
+    mut keep_table: impl FnMut(TableId) -> bool,
+) -> Result<Option<FilteredFramePayload>> {
+    let mut cur = payload;
+    let count = read_u32(&mut cur)? as usize;
+    let mut kept_entries: Vec<&[u8]> = Vec::new();
+    let mut totals: Vec<(TableId, u64)> = Vec::new();
+    for _ in 0..count {
+        let (tid, raw) = split_raw_cdc_entry(&mut cur)?;
+        if keep_table(tid) {
+            kept_entries.push(raw);
+            merge_table_bytes(&mut totals, &[(tid, raw.len() as u64)]);
+        }
+    }
+    if !cur.is_empty() {
+        return Err(Error::InvalidSchema(format!(
+            "CDC frame payload has {} trailing bytes",
+            cur.len()
+        )));
+    }
+    if kept_entries.is_empty() {
+        return Ok(None);
+    }
+    let kept_count = u32::try_from(kept_entries.len())
+        .map_err(|_| Error::Unsupported("CDC frame entry count exceeds u32::MAX".into()))?;
+    let total_len: usize = 4 + kept_entries.iter().map(|s| s.len()).sum::<usize>();
+    let mut out = Vec::with_capacity(total_len);
+    out.extend_from_slice(&kept_count.to_le_bytes());
+    for entry in kept_entries {
+        out.extend_from_slice(entry);
+    }
+    Ok(Some((out, totals)))
+}
+
 /// Compute a conservative upper bound on the decoded Arrow `ExecBatch` memory bytes for the
 /// `ColumnarBlock` at the start of `input` without decoding or allocating its columns.
 pub(crate) fn decoded_columnar_block_bound(input: &[u8]) -> Result<(usize, usize)> {

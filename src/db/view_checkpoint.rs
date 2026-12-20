@@ -352,7 +352,8 @@ impl ViewCheckpointer {
                 return Ok(None);
             }
             let outcome = staged.publish()?;
-            self.cdc.pin_view_checkpoint(view.view_id(), cut);
+            let tables = self.views.transitive_source_table_ids(view.view_id());
+            self.cdc.pin_view_checkpoint(view.view_id(), cut, &tables);
             Ok(Some(outcome))
         })?;
         Ok(if published {
@@ -412,8 +413,9 @@ impl ViewCheckpointer {
             {
                 let mut control = self.control.lock().unwrap();
                 if !control.stop && !control.poked {
-                    // Without a threshold there is nothing to poll for.
-                    control = match backoff.or((self.threshold_bytes > 0).then_some(POLL)) {
+                    let should_poll =
+                        self.threshold_bytes > 0 || self.cdc.config().has_age_retention();
+                    control = match backoff.or(should_poll.then_some(POLL)) {
                         Some(delay) => self.wake.wait_timeout(control, delay).unwrap().0,
                         None => self.wake.wait(control).unwrap(),
                     };
@@ -463,12 +465,18 @@ impl ViewCheckpointer {
                 })
                 .collect();
             if due.is_empty() {
+                if self.cdc.config().has_age_retention() {
+                    let _ = self.cdc.collect_garbage();
+                }
                 return Ok(());
             }
             self.checkpoint_views(&self.lock_pass(), &due)?;
             for view in &due {
                 lagging.remove(&view.view_id());
             }
+        }
+        if self.cdc.config().has_age_retention() {
+            let _ = self.cdc.collect_garbage();
         }
         self.stats.lock().unwrap().last_background_error = None;
         Ok(())

@@ -199,7 +199,6 @@ impl Database {
         // A view can only name views that existed before it, so IDs order the dependencies.
         entries.sort_by_key(|e| e.view_id);
         let head = self.latest_commit_ts();
-        self.arm_delta_recording();
         self.check_view_entries(&entries, head)?;
 
         let mut views = Vec::with_capacity(entries.len());
@@ -366,17 +365,23 @@ impl Database {
 
     /// Decide which views cannot go from their checkpoint to `head` through the log.
     fn choose_reseeds(&self, views: &mut [RecoveringView], head: u64) {
-        let floor = self.cdc.history_available_from(head);
         let unprojected = self.cdc.requires_wal_repair();
         // Cuts of the `Sync` views decided so far. Upstream comes first.
         let mut cuts: HashMap<ViewId, Option<u64>> = HashMap::new();
         for v in views {
+            let transitive_tables = self.views.transitive_source_table_ids(v.view.view_id());
+            let is_constant = transitive_tables.is_empty();
             v.reseed = match v.cut() {
                 None => Some(Reseed::NoCheckpoint),
                 Some(cut) if cut == head => None,
-                Some(_) if unprojected => Some(Reseed::UnprojectedWal),
+                Some(_) if !is_constant && unprojected => Some(Reseed::UnprojectedWal),
                 Some(cut)
-                    if floor > cut + 1 || self.cdc.observed_frontier().resolve(cut).1.is_some() =>
+                    if !is_constant
+                        && (self
+                            .cdc
+                            .history_available_from_tables(&transitive_tables, head)
+                            > cut + 1
+                            || self.cdc.observed_frontier().resolve(cut).1.is_some()) =>
                 {
                     Some(Reseed::MissingHistory)
                 }
@@ -423,8 +428,9 @@ impl Database {
                 err => err,
             })?;
         v.store.adopt(manifest, Some(&readers));
+        let tables = self.views.transitive_source_table_ids(v.view.view_id());
         self.cdc
-            .pin_view_checkpoint(v.view.view_id(), manifest.checkpoint_ts);
+            .pin_view_checkpoint(v.view.view_id(), manifest.checkpoint_ts, &tables);
         self.view_recovery.lock().unwrap().restored += 1;
         Ok(())
     }
@@ -580,8 +586,9 @@ impl Database {
         if let Some(manifest) = &v.manifest {
             v.store.adopt(manifest, None);
         }
+        let tables = self.views.transitive_source_table_ids(v.view.view_id());
         self.cdc
-            .pin_view_checkpoint(v.view.view_id(), v.cut().unwrap_or(head));
+            .pin_view_checkpoint(v.view.view_id(), v.cut().unwrap_or(head), &tables);
         Ok(())
     }
 
@@ -600,7 +607,9 @@ impl Database {
         }
         for v in views.iter().filter(|v| !v.is_sync()) {
             let position = v.view.applied_commit_ts();
-            self.cdc.update_view_watermark(v.view.view_id(), position);
+            let tables = self.views.transitive_source_table_ids(v.view.view_id());
+            self.cdc
+                .update_view_watermark(v.view.view_id(), position, &tables);
             let reader = CdcReader::new(
                 Arc::clone(&self.cdc),
                 position + 1,

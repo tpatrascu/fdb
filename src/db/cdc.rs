@@ -1,9 +1,225 @@
 use super::*;
-use crate::cdc::{CdcSlotReader, CdcSnapshot, CdcSubscription};
+use crate::cdc::log::CdcTableStatus;
+use crate::cdc::{
+    CdcCaptureMode, CdcRecordingScope, CdcRetentionOverride, CdcSlotReader, CdcSnapshot,
+    CdcSubscription,
+};
 
 impl Database {
     pub fn cdc_stats(&self) -> CdcStats {
         self.cdc.stats()
+    }
+
+    /// Return the current persisted internal CDC configuration stored in `CatalogData`.
+    pub fn cdc_config(&self) -> CdcConfig {
+        self.catalog.read().unwrap().cdc_config.clone()
+    }
+
+    /// Return the current effective base-table CDC recording scope (union of explicit
+    /// `cdc_config.capture`, active durable base-table slots, active/seeding views' transitive
+    /// source tables, and any `pending_disable` tables awaiting manifest confirmation).
+    pub fn cdc_recording_scope(&self) -> CdcRecordingScope {
+        self.cdc.effective_recording_scope()
+    }
+
+    /// Inspect a base table's CDC provenance, enablement, and coverage floors.
+    pub(crate) fn cdc_table_status(&self, table_id: TableId) -> CdcTableStatus {
+        self.cdc.table_status(table_id, self.latest_commit_ts())
+    }
+
+    /// Atomically replace the persisted internal [`CdcConfig`] in `CatalogData` (WAL-backed),
+    /// reconcile per-object coverage floors, refresh the live recording policy, and propagate
+    /// retention changes to base `.clog` GC and all active 6C view output epochs.
+    pub fn set_cdc_config(&self, config: CdcConfig) -> Result<CdcConfig> {
+        self.apply_cdc_config_mutation(|cfg, _| {
+            *cfg = config;
+            Ok(())
+        })
+    }
+
+    /// Atomically read, mutate, validate, and persist the internal [`CdcConfig`] under the
+    /// database's DDL and catalog persistence locks.
+    pub fn update_cdc_config(&self, f: impl FnOnce(&mut CdcConfig)) -> Result<CdcConfig> {
+        self.apply_cdc_config_mutation(|cfg, _| {
+            f(cfg);
+            Ok(())
+        })
+    }
+
+    /// Fallible variant of [`Self::update_cdc_config`] used by SQL DDL (`ALTER TABLE ... DISABLE
+    /// CDC`, `SET CDC RETENTION`) so checks against live `CdcConfig` run atomically under locks.
+    pub(crate) fn update_table_cdc_config(
+        &self,
+        table_id: TableId,
+        f: impl FnOnce(&mut CdcConfig) -> Result<()>,
+    ) -> Result<CdcConfig> {
+        self.apply_cdc_config_mutation(|cfg, cat| {
+            if !cat.tables_by_id.contains_key(&table_id) {
+                return Err(Error::TableIdNotFound(table_id));
+            }
+            f(cfg)
+        })
+    }
+
+    /// Fallible view-scoped variant of [`Self::update_cdc_config`] validating `view_id` against
+    /// `CatalogState::views_catalog` under `catalog_persist_lock`.
+    pub(crate) fn update_view_cdc_config(
+        &self,
+        view_id: ViewId,
+        f: impl FnOnce(&mut CdcConfig) -> Result<()>,
+    ) -> Result<CdcConfig> {
+        self.apply_cdc_config_mutation(|cfg, cat| {
+            if !cat.views_catalog.iter().any(|v| v.view_id == view_id) {
+                return Err(Error::SqlPlan(format!(
+                    "materialized view ID {} not found",
+                    view_id.0
+                )));
+            }
+            f(cfg)
+        })
+    }
+
+    /// Snapshot sorted `(TableId, name)` pairs for all live base tables (`SHOW CDC OBJECTS`).
+    pub(crate) fn list_table_ids_and_names(&self) -> Vec<(TableId, String)> {
+        let cat = self.catalog.read().unwrap();
+        let mut out: Vec<(TableId, String)> = cat
+            .tables_by_id
+            .iter()
+            .map(|(&tid, h)| (tid, h.schema_snapshot().name))
+            .collect();
+        out.sort_by_key(|(tid, _)| tid.0);
+        out
+    }
+
+    /// Snapshot sorted `(ViewId, name)` pairs for all cataloged materialized views (`SHOW CDC OBJECTS`).
+    pub(crate) fn list_view_ids_and_names(&self) -> Vec<(ViewId, String)> {
+        let cat = self.catalog.read().unwrap();
+        let mut out: Vec<(ViewId, String)> = cat
+            .views_catalog
+            .iter()
+            .map(|v| (v.view_id, v.name.clone()))
+            .collect();
+        out.sort_by_key(|(vid, _)| vid.0);
+        out
+    }
+
+    /// Set or clear (`None` or all-`None`) the per-table retention override for `table_id`.
+    pub fn set_table_cdc_retention(
+        &self,
+        table_id: TableId,
+        retention: Option<CdcRetentionOverride>,
+    ) -> Result<CdcConfig> {
+        self.apply_cdc_config_mutation(|cfg, cat| {
+            if !cat.tables_by_id.contains_key(&table_id) {
+                return Err(Error::TableIdNotFound(table_id));
+            }
+            match retention {
+                Some(ov) if !ov.is_empty() => {
+                    cfg.table_retention.insert(table_id, ov);
+                }
+                _ => {
+                    cfg.table_retention.remove(&table_id);
+                }
+            }
+            Ok(())
+        })
+    }
+
+    /// Set or clear (`None` or all-`None`) the per-view 6C output retention override for `view_id`.
+    pub fn set_view_cdc_retention(
+        &self,
+        view_id: ViewId,
+        retention: Option<CdcRetentionOverride>,
+    ) -> Result<CdcConfig> {
+        self.apply_cdc_config_mutation(|cfg, cat| {
+            if !cat.views_catalog.iter().any(|v| v.view_id == view_id) {
+                return Err(Error::SqlPlan(format!(
+                    "materialized view ID {} not found",
+                    view_id.0
+                )));
+            }
+            match retention {
+                Some(ov) if !ov.is_empty() => {
+                    cfg.view_retention.insert(view_id, ov);
+                }
+                _ => {
+                    cfg.view_retention.remove(&view_id);
+                }
+            }
+            Ok(())
+        })
+    }
+
+    fn apply_cdc_config_mutation(
+        &self,
+        mutate: impl FnOnce(&mut CdcConfig, &CatalogState) -> Result<()>,
+    ) -> Result<CdcConfig> {
+        let (new_config, reconcile_res) = {
+            let _checkpoint = self.checkpoint_gate.read().unwrap();
+            let _commit_order = self.commit_ddl_gate.write().unwrap();
+            let _persist = self.catalog_persist_lock.lock().unwrap();
+            let candidate = {
+                let cat = self.catalog.read().unwrap();
+                if let Some(tid) = cat.incomplete_drop {
+                    return Err(Error::RecoveryRequired(tid));
+                }
+                let mut candidate = cat.cdc_config.clone();
+                mutate(&mut candidate, &cat)?;
+                candidate.canonicalize();
+                candidate.validate()?;
+                if let CdcCaptureMode::Tables(ids) = &candidate.capture {
+                    for &tid in ids {
+                        if !cat.tables_by_id.contains_key(&tid) {
+                            return Err(Error::TableIdNotFound(tid));
+                        }
+                    }
+                }
+                for &tid in candidate.table_retention.keys() {
+                    if !cat.tables_by_id.contains_key(&tid) {
+                        return Err(Error::TableIdNotFound(tid));
+                    }
+                }
+                for &vid in candidate.view_retention.keys() {
+                    if !cat.views_catalog.iter().any(|v| v.view_id == vid) {
+                        return Err(Error::SqlPlan(format!(
+                            "materialized view ID {} not found",
+                            vid.0
+                        )));
+                    }
+                }
+                candidate
+            };
+            // Re-validate after canonicalization/catalog check and preflight `PageFull` before
+            // mutating any live state.
+            candidate.validate()?;
+            let image = self.catalog_page_with_cdc_config(&candidate)?;
+            let lsn = self.log_catalog_image(&image)?;
+            self.catalog.write().unwrap().cdc_config = candidate.clone();
+            self.install_logged_catalog_image(image, lsn)?;
+            self.wal.sync_up_to(lsn)?;
+            let reconcile_res = self
+                .cdc
+                .apply_config_and_reconcile(candidate.clone(), self.latest_commit_ts());
+            (candidate, reconcile_res)
+        };
+
+        // Release DDL gates before enforcing base GC / compaction and 6C epoch retention so
+        // `Epoch::state` is never acquired under `checkpoint_gate` / `commit_ddl_gate` /
+        // `catalog_persist_lock`.
+        if new_config.has_age_retention() {
+            let _ = self.view_checkpoints.ensure_running();
+            self.view_checkpoints.poke();
+        }
+        if reconcile_res.is_ok() {
+            let _ = self.cdc.collect_retention_and_disabled();
+        }
+        for view in self.views.views_in_order() {
+            if let Some(epoch) = view.epoch() {
+                epoch.apply_config(&new_config);
+                let _ = epoch.collect();
+            }
+        }
+        reconcile_res.map(|()| new_config)
     }
 
     /// Why the logical CDC stream is no longer known to be complete, if it is degraded.
@@ -15,43 +231,28 @@ impl Database {
         self.cdc.degradation()
     }
 
-    /// Arm the monotonic logical-delta recording latch (see `Database::delta_recording_armed`).
-    ///
-    /// Every caller must arm **before** the consumer it is creating becomes visible, so that no
-    /// transaction can begin between "consumer exists" and "latch set" and then skip the deltas
-    /// that consumer needs. Arming speculatively (e.g. before a slot creation that then fails)
-    /// is harmless: the latch only ever turns recording *on*.
-    pub(super) fn arm_delta_recording(&self) {
-        self.delta_recording_armed
-            .store(true, AtomicOrdering::SeqCst);
-    }
-
-    /// Whether a transaction beginning now must buffer its logical Z-set deltas.
-    pub(super) fn records_deltas(&self) -> bool {
-        self.delta_recording_armed.load(AtomicOrdering::SeqCst)
-    }
-
     /// Create a durable CDC consumer slot starting at `from_commit_ts` (inclusive).
     ///
     /// Takes `commit_ddl_gate.write()` for the same reason as
     /// [`Database::create_cdc_slot_with_snapshot`]: a commit decides whether to record a CDC
-    /// frame *before* Stage 1 and publishes in Stage 3, so without draining the in-flight
-    /// commits a transaction that decided "no CDC" while `cdc.enabled = false` could publish a
-    /// `commit_ts` after the slot exists and emit no frame — an undetectable hole in the middle
-    /// of the new slot's stream. After this returns, every commit that has not yet decided sees
-    /// the slot and records.
+    /// frame *before* Stage 1 and publishes in Stage 3, so draining in-flight commits ensures
+    /// no commit can publish after the slot exists without recording the slot's subscribed tables.
     pub fn create_cdc_slot(
         &self,
         name: &str,
         from_commit_ts: u64,
         subscription: CdcSubscription,
     ) -> Result<CdcSlot> {
+        // Eagerly enforce hard age/byte retention before checking historical attachment.
+        let _ = self.cdc.collect_retention_only();
         let (mut slot, _) = subscription.prepare(self, name)?;
         let _checkpoint = self.checkpoint_gate.read().unwrap();
         let _commit_order = self.commit_ddl_gate.write().unwrap();
         slot.verify_schema(self)?;
         let latest = self.latest_commit_ts();
-        let floor = self.cdc.history_available_from(latest);
+        let floor = self
+            .cdc
+            .history_available_from_subscription(&slot.subscription, latest);
         if from_commit_ts.max(1) < floor {
             return Err(Error::CdcSlotExpired {
                 slot: name.into(),
@@ -60,7 +261,6 @@ impl Database {
             });
         }
         slot.acked_commit_ts = from_commit_ts.saturating_sub(1);
-        self.arm_delta_recording();
         if !self.config.sync_on_commit {
             self.wal.flush_sync()?;
         }
@@ -130,14 +330,13 @@ impl Database {
         // decides after this returns (and sees the slot, so it records a frame).
         let snapshot = {
             let _pub_st = self.lock_commit_publish_state();
-            self.arm_delta_recording();
             self.txn_mgr.begin()
         };
         slot.acked_commit_ts = snapshot.read_ts;
         slot.bootstrap_pending = true;
         let txn = OwnedTransaction {
             db: self.clone(),
-            inner: TxnState::new(snapshot, self.records_deltas()),
+            inner: TxnState::new(snapshot, self.cdc.recording_policy()),
         };
         let slot = self.cdc.create_slot_acked(slot, txn.read_ts())?;
         Ok((
@@ -164,11 +363,16 @@ impl Database {
 
     /// Open a logical Z-set CDC reader resuming from a durable slot's `acked_commit_ts + 1`.
     pub fn open_cdc_slot(&self, name: &str) -> Result<CdcSlotReader> {
+        // Eagerly enforce hard age/byte retention before checking slot validity.
+        let _ = self.cdc.collect_retention_only();
         let slot = self.cdc.get_slot(name)?;
         let epoch = slot
             .view_id()
             .and_then(|id| self.views.get_view_by_id(id))
             .and_then(|view| view.epoch());
+        if let Some(ep) = &epoch {
+            let _ = ep.collect_retention();
+        }
         for original in slot.schemas.iter().filter(|_| slot.view_epoch.is_none()) {
             // A dropped ID can still be decoded from its saved binding.
             if let Ok(current) = self.table_schema(original.table_id) {
@@ -205,7 +409,13 @@ impl Database {
             }
             return Ok(());
         }
-        self.cdc.drop_slot(name, generation)
+        {
+            let _checkpoint = self.checkpoint_gate.read().unwrap();
+            let _commit_order = self.commit_ddl_gate.write().unwrap();
+            self.cdc.drop_slot(name, generation)?;
+        }
+        let _ = self.cdc.collect_garbage();
+        Ok(())
     }
 
     /// List all durable CDC slots.
@@ -290,9 +500,7 @@ impl Database {
             page_id: PageId::CATALOG,
             image: buf.as_slice().to_vec(),
         };
-        if let Some(event) = ddl
-            && self.cdc.should_record()
-        {
+        if let Some(event) = ddl {
             let mut entry_bytes = Vec::new();
             encode_cdc_entry(&CdcEntry::Ddl(event), &mut entry_bytes)?;
             let frame_payload = pack_frame_entries(std::slice::from_ref(&entry_bytes))?;

@@ -19,9 +19,9 @@ use crate::exec::pipeline::window::VecWindowFunc;
 use crate::exec::vec_expr::VecExpr;
 use crate::page::meta::ViewRefreshMode;
 use crate::sql::binder::{
-    BoundConflictTarget, BoundDelete, BoundInsert, BoundInsertSource, BoundOnConflict, BoundQuery,
-    BoundRelation, BoundReturning, BoundStatement, BoundTableIndexSpec, BoundUpdate, ExplainMode,
-    JoinKind,
+    BoundAlterDatabaseCdc, BoundConflictTarget, BoundDelete, BoundInsert, BoundInsertSource,
+    BoundOnConflict, BoundQuery, BoundRelation, BoundRetentionAction, BoundReturning,
+    BoundStatement, BoundTableIndexSpec, BoundUpdate, ExplainMode, JoinKind,
 };
 use crate::sql::expr::{BinaryOp, BoundExpr, combine_conjuncts, split_conjuncts};
 use crate::sql::ir::lower::lower_query;
@@ -36,7 +36,7 @@ use crate::sql::opt::stats::TableStatsProvider;
 use crate::sql::opt::{self, stats};
 use crate::sql::types::ColumnMeta;
 use crate::sql::views::{explain_dbsp_query, view_columns};
-use crate::types::{ColumnDef, DataType, IndexId, TableId, TableSchema};
+use crate::types::{ColumnDef, DataType, IndexId, TableId, TableSchema, ViewId};
 
 #[derive(Debug, Clone)]
 pub struct PreparedStatement {
@@ -138,6 +138,26 @@ pub enum PhysicalPlan {
         table_id: TableId,
         column: ColumnDef,
     },
+    AlterDatabaseSetCdc {
+        action: BoundAlterDatabaseCdc,
+    },
+    AlterTableSetCdc {
+        table_name: String,
+        table_id: TableId,
+        enable: bool,
+    },
+    AlterTableSetCdcRetention {
+        table_name: String,
+        table_id: TableId,
+        action: BoundRetentionAction,
+    },
+    AlterViewSetCdcRetention {
+        view_name: String,
+        view_id: ViewId,
+        action: BoundRetentionAction,
+    },
+    ShowCdcConfig,
+    ShowCdcObjects,
     DropTable {
         name: String,
         if_exists: bool,
@@ -289,6 +309,38 @@ fn plan_stmt_inner(
                 column,
             })
         }
+        BoundStatement::AlterDatabaseSetCdc { action } => {
+            Ok(PhysicalPlan::AlterDatabaseSetCdc { action })
+        }
+        BoundStatement::AlterTableSetCdc {
+            table_name,
+            table_id,
+            enable,
+        } => Ok(PhysicalPlan::AlterTableSetCdc {
+            table_name,
+            table_id,
+            enable,
+        }),
+        BoundStatement::AlterTableSetCdcRetention {
+            table_name,
+            table_id,
+            action,
+        } => Ok(PhysicalPlan::AlterTableSetCdcRetention {
+            table_name,
+            table_id,
+            action,
+        }),
+        BoundStatement::AlterViewSetCdcRetention {
+            view_name,
+            view_id,
+            action,
+        } => Ok(PhysicalPlan::AlterViewSetCdcRetention {
+            view_name,
+            view_id,
+            action,
+        }),
+        BoundStatement::ShowCdcConfig => Ok(PhysicalPlan::ShowCdcConfig),
+        BoundStatement::ShowCdcObjects => Ok(PhysicalPlan::ShowCdcObjects),
         BoundStatement::DropTable { name, if_exists } => {
             Ok(PhysicalPlan::DropTable { name, if_exists })
         }
@@ -2657,6 +2709,39 @@ impl PhysicalPlan {
                     "{pad}AlterTableAddColumn [table={table_name}, column={}]",
                     column.name
                 );
+            }
+            PhysicalPlan::AlterDatabaseSetCdc { action } => {
+                let _ = write!(out, "{pad}AlterDatabaseSetCdc [action={action:?}]");
+            }
+            PhysicalPlan::AlterTableSetCdc {
+                table_name, enable, ..
+            } => {
+                let _ = write!(
+                    out,
+                    "{pad}AlterTableSetCdc [table={table_name}, enable={enable}]"
+                );
+            }
+            PhysicalPlan::AlterTableSetCdcRetention {
+                table_name, action, ..
+            } => {
+                let _ = write!(
+                    out,
+                    "{pad}AlterTableSetCdcRetention [table={table_name}, action={action:?}]"
+                );
+            }
+            PhysicalPlan::AlterViewSetCdcRetention {
+                view_name, action, ..
+            } => {
+                let _ = write!(
+                    out,
+                    "{pad}AlterViewSetCdcRetention [view={view_name}, action={action:?}]"
+                );
+            }
+            PhysicalPlan::ShowCdcConfig => {
+                let _ = write!(out, "{pad}ShowCdcConfig");
+            }
+            PhysicalPlan::ShowCdcObjects => {
+                let _ = write!(out, "{pad}ShowCdcObjects");
             }
             PhysicalPlan::DropTable { name, .. } => {
                 let _ = write!(out, "{pad}DropTable [table={name}]");

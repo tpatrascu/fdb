@@ -8,15 +8,20 @@ use std::path::{Path, PathBuf};
 use crate::cdc::{CdcSlot, CdcSubscription, CdcTableSubscription};
 use crate::checksum::crc32c;
 use crate::error::{Error, Result};
-use crate::types::{TableSchema, decode_str, encode_str, read_slice, read_u8, read_u32, read_u64};
+use crate::types::{
+    TableId, TableSchema, decode_str, encode_str, read_slice, read_u8, read_u32, read_u64,
+};
 
 pub const MANIFEST_MAGIC: [u8; 4] = *b"FDSM";
 pub const MANIFEST_FORMAT_VERSION: u32 = 1;
 
-/// On-disk size of one encoded `CdcSegmentMeta`, used to bound an untrusted segment count
-/// before reserving for it: `seg_id` + `min_commit_ts` + `max_commit_ts` + `data_end_offset` +
-/// `byte_len` (5 * u64) + `frame_count` (u32) + `sealed` (u8). Fixed size, so the bound is exact.
-const ENCODED_SEGMENT_META_LEN: usize = 5 * 8 + 4 + 1;
+/// Smallest on-disk size of one encoded `CdcSegmentMeta`:
+/// `seg_id` + `min_commit_ts` + `max_commit_ts` + `min_wall_time_ms` + `max_wall_time_ms` +
+/// `data_end_offset` + `byte_len` (7 * u64) + `frame_count` (u32) + `sealed` (u8) +
+/// `table_bytes` u32 count = 65 bytes.
+const MIN_ENCODED_SEGMENT_META_LEN: usize = 7 * 8 + 4 + 1 + 4;
+/// Encoded size of one `(TableId, u64)` pair.
+const ENCODED_TABLE_U64_LEN: usize = 4 + 8;
 
 // Name prefix, bookmark, generation, pending flag and scope tag.
 const MIN_ENCODED_SLOT_LEN: usize = 4 + 8 + 8 + 1 + 1;
@@ -28,12 +33,41 @@ pub struct CdcSegmentMeta {
     pub seg_id: u64,
     pub min_commit_ts: u64,
     pub max_commit_ts: u64,
+    pub min_wall_time_ms: u64,
+    pub max_wall_time_ms: u64,
     /// End offset of frame payload data (equals `byte_len` while active; equals `index_offset` once sealed).
     pub data_end_offset: u64,
     /// Total file size in bytes (including sparse index + footer once sealed).
     pub byte_len: u64,
     pub frame_count: u32,
     pub sealed: bool,
+    /// Sorted, unique `(TableId, encoded_entry_bytes)` attributed to frames in this segment.
+    pub table_bytes: Vec<(TableId, u64)>,
+}
+
+impl CdcSegmentMeta {
+    /// Encoded entry bytes in this segment belonging to `table_id`.
+    pub fn bytes_for_table(&self, table_id: TableId) -> u64 {
+        self.table_bytes
+            .binary_search_by_key(&table_id, |&(tid, _)| tid)
+            .map_or(0, |idx| self.table_bytes[idx].1)
+    }
+
+    /// Whether this segment may contain any frame matching `filter`.
+    ///
+    /// Segments with `frame_count > 0` and empty `table_bytes` (only possible in raw framing
+    /// tests) return `true` conservatively.
+    pub fn may_match_tables(&self, filter: &std::collections::HashSet<TableId>) -> bool {
+        if self.frame_count == 0 || filter.is_empty() {
+            return false;
+        }
+        if self.table_bytes.is_empty() {
+            return true;
+        }
+        self.table_bytes
+            .iter()
+            .any(|&(tid, _)| filter.contains(&tid))
+    }
 }
 
 /// Persistent state of the `cdc/` directory.
@@ -43,17 +77,32 @@ pub struct CdcManifest {
     pub seq: u64,
     pub next_seg_id: u64,
     pub flushed_commit_ts: u64,
-    /// Lower bound (inclusive) of commit_ts available in `cdc/` after any segment eviction/GC.
+    /// Physical inclusive lower bound of `commit_ts` surviving on disk after leading segment GC.
     /// `0` means no committed segments have been pruned from the start of history.
     pub min_available_commit_ts: u64,
-    /// First cut continuously recorded since enrollment, or zero when idle.
-    /// Independent of physical retention and durable history loss.
-    pub recording_complete_from: u64,
+    /// First cut continuously recorded for all existing and future base tables, or `0` when
+    /// `AllTables` recording is inactive.
+    pub all_tables_complete_from: u64,
+    /// Inclusive lower bound of complete `AllTables` history (advances when any individual table
+    /// expires or a non-leading segment is unlinked/compacted).
+    pub all_tables_min_available: u64,
     pub next_generation: u64,
     pub reseed_through: u64,
     pub pending_gap: bool,
+    /// Per-table inclusive first cut continuously recorded (sorted unique `TableId`, value > 0).
+    pub table_complete_from: Vec<(TableId, u64)>,
+    /// Per-table logical expiration floor (sorted unique `TableId`, value > 0).
+    pub table_min_available: Vec<(TableId, u64)>,
     pub segments: Vec<CdcSegmentMeta>,
     pub slots: Vec<CdcSlot>,
+}
+
+#[inline]
+pub(crate) fn min_nonzero(a: u64, b: u64) -> u64 {
+    match (a, b) {
+        (0, x) | (x, 0) => x,
+        (x, y) => x.min(y),
+    }
 }
 
 impl CdcManifest {
@@ -64,13 +113,173 @@ impl CdcManifest {
             next_seg_id: 1,
             flushed_commit_ts: 0,
             min_available_commit_ts: 0,
-            recording_complete_from: 0,
+            all_tables_complete_from: 0,
+            all_tables_min_available: 0,
             next_generation: 1,
             reseed_through: 0,
             pending_gap: false,
+            table_complete_from: Vec::new(),
+            table_min_available: Vec::new(),
             segments: Vec::new(),
             slots: Vec::new(),
         }
+    }
+
+    /// Look up `table_complete_from[tid]`.
+    pub fn table_complete_from_of(&self, tid: TableId) -> Option<u64> {
+        self.table_complete_from
+            .binary_search_by_key(&tid, |&(id, _)| id)
+            .ok()
+            .map(|idx| self.table_complete_from[idx].1)
+    }
+
+    /// Look up `table_min_available[tid]` (`0` if unset).
+    pub fn table_min_available_of(&self, tid: TableId) -> u64 {
+        self.table_min_available
+            .binary_search_by_key(&tid, |&(id, _)| id)
+            .map_or(0, |idx| self.table_min_available[idx].1)
+    }
+
+    /// Set or tighten (take the earlier nonzero start) `table_complete_from[tid]`.
+    pub fn set_table_complete_from_min(&mut self, tid: TableId, ts: u64) {
+        if ts == 0 {
+            return;
+        }
+        match self
+            .table_complete_from
+            .binary_search_by_key(&tid, |&(id, _)| id)
+        {
+            Ok(idx) => {
+                self.table_complete_from[idx].1 = self.table_complete_from[idx].1.min(ts);
+            }
+            Err(idx) => self.table_complete_from.insert(idx, (tid, ts)),
+        }
+    }
+
+    /// Ensure `table_complete_from[tid]` has a nonzero value, initializing to `ts` only if absent
+    /// (and `all_tables_complete_from == 0`).
+    pub fn init_table_complete_from(&mut self, tid: TableId, ts: u64) {
+        if ts == 0 || self.all_tables_complete_from != 0 {
+            return;
+        }
+        if let Err(idx) = self
+            .table_complete_from
+            .binary_search_by_key(&tid, |&(id, _)| id)
+        {
+            self.table_complete_from.insert(idx, (tid, ts));
+        }
+    }
+
+    /// Remove `table_complete_from[tid]`.
+    pub fn remove_table_complete_from(&mut self, tid: TableId) {
+        if let Ok(idx) = self
+            .table_complete_from
+            .binary_search_by_key(&tid, |&(id, _)| id)
+        {
+            self.table_complete_from.remove(idx);
+        }
+    }
+
+    /// Monotonically raise `table_min_available[tid]` to at least `ts`.
+    pub fn raise_table_min_available(&mut self, tid: TableId, ts: u64) {
+        if ts == 0 {
+            return;
+        }
+        match self
+            .table_min_available
+            .binary_search_by_key(&tid, |&(id, _)| id)
+        {
+            Ok(idx) => {
+                self.table_min_available[idx].1 = self.table_min_available[idx].1.max(ts);
+            }
+            Err(idx) => self.table_min_available.insert(idx, (tid, ts)),
+        }
+    }
+
+    /// Earliest continuous recording start across `all_tables_complete_from` and all
+    /// `table_complete_from` entries (`0` if nothing is actively recording).
+    pub fn earliest_active_recording_floor(&self) -> u64 {
+        let mut floor = self.all_tables_complete_from;
+        for &(_, ts) in &self.table_complete_from {
+            floor = min_nonzero(floor, ts);
+        }
+        floor
+    }
+
+    /// Effective continuous recording start for `tid` (`0` if `tid` is not continuously recorded).
+    pub fn effective_recording_from_table(&self, tid: TableId) -> u64 {
+        min_nonzero(
+            self.all_tables_complete_from,
+            self.table_complete_from_of(tid).unwrap_or(0),
+        )
+    }
+
+    /// Inclusive availability floor for one base table `tid` given committed head `latest`.
+    pub fn coverage_floor_for_table(&self, tid: TableId, latest: u64) -> u64 {
+        let rec_from = self.effective_recording_from_table(tid);
+        if rec_from == 0 || self.pending_gap {
+            return latest.saturating_add(1);
+        }
+        self.min_available_commit_ts
+            .max(self.table_min_available_of(tid))
+            .max(rec_from)
+            .max(self.reseed_through.saturating_add(1))
+    }
+
+    /// Inclusive availability floor for a set of base tables (`0` if `tables` is empty, e.g., a
+    /// constant view).
+    pub fn coverage_floor_for_tables(&self, tables: &[TableId], latest: u64) -> u64 {
+        if tables.is_empty() {
+            return 0;
+        }
+        tables
+            .iter()
+            .map(|&tid| self.coverage_floor_for_table(tid, latest))
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// Inclusive availability floor for `AllTables`.
+    pub fn coverage_floor_for_all_tables(&self, latest: u64) -> u64 {
+        if self.all_tables_complete_from == 0 || self.pending_gap {
+            return latest.saturating_add(1);
+        }
+        self.min_available_commit_ts
+            .max(self.all_tables_min_available)
+            .max(self.all_tables_complete_from)
+            .max(self.reseed_through.saturating_add(1))
+    }
+
+    /// Inclusive availability floor for a base-table [`CdcSubscription`].
+    pub fn coverage_floor_for_subscription(&self, sub: &CdcSubscription, latest: u64) -> u64 {
+        match sub {
+            CdcSubscription::AllTables => self.coverage_floor_for_all_tables(latest),
+            CdcSubscription::Tables(tables) => {
+                let ids: Vec<TableId> = tables.iter().map(|t| t.table_id).collect();
+                self.coverage_floor_for_tables(&ids, latest)
+            }
+            CdcSubscription::View { .. } => 0,
+        }
+    }
+
+    /// Check whether `next` is covered for base-table subscription `sub`, returning
+    /// `Error::CdcSlotExpired` with the exact inclusive floor if not.
+    pub fn check_coverage_for_subscription(
+        &self,
+        name: &str,
+        sub: &CdcSubscription,
+        next: u64,
+        latest: u64,
+    ) -> Result<()> {
+        let floor = self.coverage_floor_for_subscription(sub, latest);
+        if self.pending_gap || next < floor {
+            return Err(Error::CdcSlotExpired {
+                slot: name.into(),
+                requested_ts: next,
+                min_available_ts: floor,
+            });
+        }
+        Ok(())
     }
 
     pub fn encode(&self) -> Vec<u8> {
@@ -79,20 +288,39 @@ impl CdcManifest {
         body.extend_from_slice(&self.next_seg_id.to_le_bytes());
         body.extend_from_slice(&self.flushed_commit_ts.to_le_bytes());
         body.extend_from_slice(&self.min_available_commit_ts.to_le_bytes());
-        body.extend_from_slice(&self.recording_complete_from.to_le_bytes());
-
+        body.extend_from_slice(&self.all_tables_complete_from.to_le_bytes());
+        body.extend_from_slice(&self.all_tables_min_available.to_le_bytes());
         body.extend_from_slice(&self.next_generation.to_le_bytes());
         body.extend_from_slice(&self.reseed_through.to_le_bytes());
         body.push(self.pending_gap as u8);
+
+        body.extend_from_slice(&(self.table_complete_from.len() as u32).to_le_bytes());
+        for &(tid, ts) in &self.table_complete_from {
+            body.extend_from_slice(&tid.0.to_le_bytes());
+            body.extend_from_slice(&ts.to_le_bytes());
+        }
+        body.extend_from_slice(&(self.table_min_available.len() as u32).to_le_bytes());
+        for &(tid, ts) in &self.table_min_available {
+            body.extend_from_slice(&tid.0.to_le_bytes());
+            body.extend_from_slice(&ts.to_le_bytes());
+        }
+
         body.extend_from_slice(&(self.segments.len() as u32).to_le_bytes());
         for seg in &self.segments {
             body.extend_from_slice(&seg.seg_id.to_le_bytes());
             body.extend_from_slice(&seg.min_commit_ts.to_le_bytes());
             body.extend_from_slice(&seg.max_commit_ts.to_le_bytes());
+            body.extend_from_slice(&seg.min_wall_time_ms.to_le_bytes());
+            body.extend_from_slice(&seg.max_wall_time_ms.to_le_bytes());
             body.extend_from_slice(&seg.data_end_offset.to_le_bytes());
             body.extend_from_slice(&seg.byte_len.to_le_bytes());
             body.extend_from_slice(&seg.frame_count.to_le_bytes());
             body.push(u8::from(seg.sealed));
+            body.extend_from_slice(&(seg.table_bytes.len() as u32).to_le_bytes());
+            for &(tid, bytes) in &seg.table_bytes {
+                body.extend_from_slice(&tid.0.to_le_bytes());
+                body.extend_from_slice(&bytes.to_le_bytes());
+            }
         }
 
         body.extend_from_slice(&(self.slots.len() as u32).to_le_bytes());
@@ -186,9 +414,10 @@ impl CdcManifest {
         let flushed_commit_ts = read_u64(&mut cur).map_err(|e| corrupt(cur, e.to_string()))?;
         let min_available_commit_ts =
             read_u64(&mut cur).map_err(|e| corrupt(cur, e.to_string()))?;
-        let recording_complete_from =
+        let all_tables_complete_from =
             read_u64(&mut cur).map_err(|e| corrupt(cur, e.to_string()))?;
-
+        let all_tables_min_available =
+            read_u64(&mut cur).map_err(|e| corrupt(cur, e.to_string()))?;
         let next_generation = read_u64(&mut cur).map_err(|e| corrupt(cur, e.to_string()))?;
         let reseed_through = read_u64(&mut cur).map_err(|e| corrupt(cur, e.to_string()))?;
         let pending_gap = read_u8(&mut cur).map_err(|e| corrupt(cur, e.to_string()))?;
@@ -196,13 +425,41 @@ impl CdcManifest {
             return Err(corrupt(cur, "invalid CDC generation or gap marker".into()));
         }
         let pending_gap = pending_gap != 0;
+
+        let decode_table_u64_list = |cur: &mut &[u8], kind: &str| -> Result<Vec<(TableId, u64)>> {
+            let count_at = *cur;
+            let count = read_u32(cur).map_err(|e| corrupt(cur, e.to_string()))? as usize;
+            if count > cur.len() / ENCODED_TABLE_U64_LEN {
+                return Err(corrupt(
+                    count_at,
+                    format!(
+                        "{kind} count {count} exceeds the {} bytes remaining",
+                        cur.len()
+                    ),
+                ));
+            }
+            let mut list: Vec<(TableId, u64)> = Vec::with_capacity(count);
+            for _ in 0..count {
+                let entry_at = *cur;
+                let tid = TableId(read_u32(cur).map_err(|e| corrupt(cur, e.to_string()))?);
+                let val = read_u64(cur).map_err(|e| corrupt(cur, e.to_string()))?;
+                if tid.0 == 0 || val == 0 || list.last().is_some_and(|&(prev, _)| prev >= tid) {
+                    return Err(corrupt(
+                        entry_at,
+                        format!("invalid or unordered {kind} entry"),
+                    ));
+                }
+                list.push((tid, val));
+            }
+            Ok(list)
+        };
+
+        let table_complete_from = decode_table_u64_list(&mut cur, "table_complete_from")?;
+        let table_min_available = decode_table_u64_list(&mut cur, "table_min_available")?;
+
         let seg_count_at = cur;
         let seg_count = read_u32(&mut cur).map_err(|e| corrupt(cur, e.to_string()))? as usize;
-        // Bound the untrusted count against the bytes that remain before reserving for it: a
-        // `u32::MAX` count would otherwise request ~190 GiB and abort the process instead of
-        // reporting corruption. One `CdcSegmentMeta` encodes as 5 * u64 + u32 + u8 = 45 bytes,
-        // a fixed size, so this is exact rather than a lower bound.
-        if seg_count > cur.len() / ENCODED_SEGMENT_META_LEN {
+        if seg_count > cur.len() / MIN_ENCODED_SEGMENT_META_LEN {
             return Err(corrupt(
                 seg_count_at,
                 format!(
@@ -216,6 +473,8 @@ impl CdcManifest {
             let seg_id = read_u64(&mut cur).map_err(|e| corrupt(cur, e.to_string()))?;
             let min_commit_ts = read_u64(&mut cur).map_err(|e| corrupt(cur, e.to_string()))?;
             let max_commit_ts = read_u64(&mut cur).map_err(|e| corrupt(cur, e.to_string()))?;
+            let min_wall_time_ms = read_u64(&mut cur).map_err(|e| corrupt(cur, e.to_string()))?;
+            let max_wall_time_ms = read_u64(&mut cur).map_err(|e| corrupt(cur, e.to_string()))?;
             let data_end_offset = read_u64(&mut cur).map_err(|e| corrupt(cur, e.to_string()))?;
             let byte_len = read_u64(&mut cur).map_err(|e| corrupt(cur, e.to_string()))?;
             let frame_count = read_u32(&mut cur).map_err(|e| corrupt(cur, e.to_string()))?;
@@ -227,14 +486,18 @@ impl CdcManifest {
                     format!("invalid sealed flag {sealed_byte}"),
                 ));
             }
+            let table_bytes = decode_table_u64_list(&mut cur, "segment table_bytes")?;
             segments.push(CdcSegmentMeta {
                 seg_id,
                 min_commit_ts,
                 max_commit_ts,
+                min_wall_time_ms,
+                max_wall_time_ms,
                 data_end_offset,
                 byte_len,
                 frame_count,
                 sealed: sealed_byte == 1,
+                table_bytes,
             });
         }
 
@@ -393,10 +656,13 @@ impl CdcManifest {
             next_seg_id,
             flushed_commit_ts,
             min_available_commit_ts,
-            recording_complete_from,
+            all_tables_complete_from,
+            all_tables_min_available,
             next_generation,
             reseed_through,
             pending_gap,
+            table_complete_from,
+            table_min_available,
             segments,
             slots,
         })
@@ -612,13 +878,15 @@ mod tests {
         out
     }
 
-    /// The fixed header fields every manifest body starts with.
+    /// The fixed header fields every manifest body starts with (including empty per-table floor lists).
     fn manifest_body_prefix() -> Vec<u8> {
         let mut body = Vec::new();
-        for v in [1u64, 1, 0, 0, 0, 2, 0] {
+        for v in [1u64, 1, 0, 0, 0, 0, 2, 0] {
             body.extend_from_slice(&v.to_le_bytes());
         }
-        body.push(0);
+        body.push(0); // pending_gap
+        body.extend_from_slice(&0u32.to_le_bytes()); // table_complete_from count
+        body.extend_from_slice(&0u32.to_le_bytes()); // table_min_available count
         body
     }
 
@@ -688,10 +956,13 @@ mod tests {
             seg_id: 1,
             min_commit_ts: 1,
             max_commit_ts: 9,
+            min_wall_time_ms: 1000,
+            max_wall_time_ms: 9000,
             data_end_offset: 64,
             byte_len: 100,
             frame_count: 9,
             sealed: true,
+            table_bytes: Vec::new(),
         });
         m.next_generation = 2;
         m.slots.push(CdcSlot {
@@ -708,19 +979,18 @@ mod tests {
         let good = m.encode();
 
         // Layout, by hand: 12-byte header (magic 4 + version 4 + crc 4), then the body --
-        // seq/next_seg_id/flushed_commit_ts/min_available_commit_ts/recording_complete_from
-        // (7 * 8 + gap flag = 57), seg_count (4),
-        // one 45-byte segment (5 * 8 + 4 + 1), slot_count (4), then one slot: a length-prefixed
-        // one-character name (4 + 1), acked_commit_ts (8) generation, pending flag and scope tag (1).
+        // 8 * u64 + pending_gap (65) + 2 empty per-table list counts (8) = 73, seg_count (4),
+        // one 65-byte segment (7 * 8 + 4 + 1 + 4), slot_count (4), then one slot: a length-prefixed
+        // one-character name (4 + 1), acked_commit_ts (8), generation (8), pending flag (1) and scope tag (1).
         const HEADER: usize = 12;
-        const SEG_COUNT_AT: usize = HEADER + 57;
+        const SEG_COUNT_AT: usize = HEADER + 73;
         const SEGMENT_AT: usize = SEG_COUNT_AT + 4;
-        const SEALED_AT: usize = SEGMENT_AT + 5 * 8 + 4;
-        const SLOT_COUNT_AT: usize = SEGMENT_AT + ENCODED_SEGMENT_META_LEN;
+        const SEALED_AT: usize = SEGMENT_AT + 7 * 8 + 4;
+        const SLOT_COUNT_AT: usize = SEGMENT_AT + MIN_ENCODED_SEGMENT_META_LEN;
         const SLOT_AT: usize = SLOT_COUNT_AT + 4;
         const HAS_FILTER_AT: usize = SLOT_AT + 4 + 1 + 8 + 8 + 1;
         assert_eq!(good.len(), HAS_FILTER_AT + 1, "wire layout moved");
-        assert_eq!((SEG_COUNT_AT, SEALED_AT, HAS_FILTER_AT), (69, 117, 144));
+        assert_eq!((SEG_COUNT_AT, SEALED_AT, HAS_FILTER_AT), (85, 149, 180));
         assert_eq!(good[SEALED_AT], 1, "the sealed flag is not where expected");
         // Decoding the pristine image must succeed, so each case below isolates one corruption.
         assert_eq!(CdcManifest::decode(&good, path).unwrap(), m);
@@ -820,10 +1090,13 @@ mod tests {
             seg_id: 1,
             min_commit_ts: 1,
             max_commit_ts: 9,
+            min_wall_time_ms: 1000,
+            max_wall_time_ms: 9000,
             data_end_offset: 64,
             byte_len: 100,
             frame_count: 9,
             sealed: true,
+            table_bytes: vec![(TableId(1), 50)],
         });
         m.next_generation = 2;
         m.slots.push(CdcSlot {
@@ -866,10 +1139,13 @@ mod tests {
             seg_id: 2,
             min_commit_ts: 10,
             max_commit_ts: 42,
+            min_wall_time_ms: 10_000,
+            max_wall_time_ms: 42_000,
             data_end_offset: 1234,
             byte_len: 1500,
             frame_count: 33,
             sealed: true,
+            table_bytes: vec![(TableId(1), 1000)],
         });
         m.next_generation = 2;
         m.slots.push(CdcSlot {
@@ -928,10 +1204,13 @@ mod tests {
             seg_id: 8,
             min_commit_ts: 60,
             max_commit_ts: 77,
+            min_wall_time_ms: 60_000,
+            max_wall_time_ms: 77_000,
             data_end_offset: 900,
             byte_len: 900,
             frame_count: 5,
             sealed: false,
+            table_bytes: vec![(TableId(1), 500)],
         });
 
         // A valid `manifest.current` that we then corrupt inside the CRC-covered body.
