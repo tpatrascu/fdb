@@ -1006,11 +1006,12 @@ fn verify_cdc_log(db_dir: &Path, committed_head: u64) -> fdb::Result<()> {
         );
     }
 
-    // Validate every base slot against its subscription's coverage floor.
+    // Verify shared view output once per epoch, and base slots against their coverage floors.
+    let view_cuts = fdb::cdc::view_log::verify(db_dir, &manifest.slots)?;
     let head = committed_head
         .max(newest_ts)
         .max(manifest.flushed_commit_ts);
-    for slot in &manifest.slots {
+    for (slot, cuts) in manifest.slots.iter().zip(view_cuts) {
         println!(
             "  CDC slot {:?} generation {} through {} pending={} scope={}",
             slot.name,
@@ -1027,8 +1028,7 @@ fn verify_cdc_log(db_dir: &Path, committed_head: u64) -> fdb::Result<()> {
             }
         );
         if slot.view_epoch.is_some() {
-            if slot.expired_at.is_none() {
-                let (floor, durable) = fdb::cdc::view_log::verify(db_dir, slot)?;
+            if let Some((floor, durable)) = cuts {
                 println!("    View output floor {floor}, durable through {durable}");
             }
             continue;

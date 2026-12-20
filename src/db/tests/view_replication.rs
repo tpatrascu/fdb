@@ -198,6 +198,62 @@ impl World {
     }
 }
 
+#[test]
+fn offline_verification_reads_shared_output_once_and_checks_every_live_slot() {
+    use crate::cdc::view_log::verify;
+
+    let mut w = World::new("inspect_shared", ViewRefreshMode::Sync, config());
+    let first = w.slot("first");
+    let mut second = w.slot("second");
+    second.acked_commit_ts = w.commit(&[(2, 30)], 0);
+    w.check("first");
+    w.close();
+
+    let reads = Arc::new(AtomicUsize::new(0));
+    let count = reads.clone();
+    let _hook = install(&w.dir, move |step| {
+        if step == Step::Read {
+            count.fetch_add(1, AtomicOrdering::Relaxed);
+        }
+        Ok(())
+    });
+    let cuts = verify(&w.dir, std::slice::from_ref(&first)).unwrap()[0];
+    let (floor, durable) = cuts.unwrap();
+    let one_pass = reads.swap(0, AtomicOrdering::Relaxed);
+    assert!(one_pass > 0);
+
+    let mut expired = first.clone();
+    expired.view_epoch = Some(999);
+    expired.expired_at = Some(floor + 1);
+    let mut slots = [first, expired, second];
+    assert_eq!(verify(&w.dir, &slots).unwrap(), [cuts, None, cuts]);
+    assert_eq!(reads.load(AtomicOrdering::Relaxed), one_pass);
+
+    slots[2].acked_commit_ts = floor - 2;
+    assert!(matches!(
+        verify(&w.dir, &slots),
+        Err(Error::CdcSlotExpired { slot, .. }) if slot == "second"
+    ));
+    slots[2].acked_commit_ts = durable + 1;
+    assert!(matches!(
+        verify(&w.dir, &slots),
+        Err(Error::CdcInvalidSubscription(_))
+    ));
+    slots[2].acked_commit_ts = durable;
+    slots[2].definition.push(0);
+    assert!(matches!(
+        verify(&w.dir, &slots),
+        Err(Error::CdcCorrupt { .. })
+    ));
+    slots[2].definition.pop();
+    slots[2].schemas[0].columns[0].name.push('x');
+    assert!(matches!(
+        verify(&w.dir, &slots),
+        Err(Error::CdcCorrupt { .. })
+    ));
+    w.finish();
+}
+
 /// All batches through `through`, tolerating reported production failures.
 fn drain(reader: &mut CdcSlotReader, through: u64) -> Vec<Change> {
     let deadline = Instant::now() + WAIT;
@@ -286,6 +342,102 @@ const OUTPUT_STEPS: [Step; 6] = [
     Step::ManifestRename,
     Step::ManifestDirSync,
 ];
+
+#[test]
+fn durable_slot_does_not_hide_another_views_permanent_memory_error() {
+    let dir = stage3_test_dir("durable_slot_async_pressure");
+    let mut cfg = config();
+    cfg.exec.memory_limit_bytes = 256 << 10;
+    cfg.exec.spine_mem_budget_bytes = 64 << 10;
+    let db = Database::open(&dir, cfg).unwrap();
+    // Leave the subscribed view empty so there is no other spine or output to drain.
+    db.create_table("a", vec![ColumnDef::new("k", DataType::Int64, false)])
+        .unwrap();
+    let t = db
+        .create_table(
+            "t",
+            vec![ColumnDef::new("payload", DataType::VarChar, false)],
+        )
+        .unwrap();
+    db.create_materialized_view("g", "SELECT k FROM a", ViewRefreshMode::Sync)
+        .unwrap();
+    let (_, snapshot) = db.create_view_cdc_slot_with_snapshot("s", "g").unwrap();
+    snapshot.scan(|_| Ok(())).unwrap().complete().unwrap();
+
+    let view = db
+        .create_materialized_view("v", "SELECT payload FROM t", ViewRefreshMode::Async)
+        .unwrap();
+    let seed = view.applied_commit_ts();
+    let (started, step) = std::sync::mpsc::channel();
+    view.set_test_async_step_hook(Box::new(move |count| started.send(count).unwrap()));
+    // A single row fits in the decoder. Its full-row key and staging workspace cannot
+    // fit alongside the admitted input, even after flushing every avoidable run.
+    let mut tx = db.begin_txn();
+    tx.insert(t, vec![Value::VarChar("x".repeat(80 << 10))])
+        .unwrap();
+    let ts = tx.commit().unwrap();
+    assert_eq!(step.recv_timeout(WAIT).unwrap(), 1);
+    let result = db.wait_for_view_commit_ts("v", ts, Some(Duration::from_secs(5)));
+    assert!(
+        matches!(result, Err(Error::MemoryLimitExceeded { requested, limit }) if requested > limit && limit == 256 << 10),
+        "{result:?}"
+    );
+    assert!(view.last_error().is_some());
+    assert_eq!(view.applied_commit_ts(), seed);
+    drop((view, db));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn stalled_view_writers_share_one_output_budget_and_replay_every_commit() {
+    let mut cfg = config();
+    cfg.exec.memory_limit_bytes = 8 << 20;
+    cfg.exec.spine_mem_budget_bytes = 256 << 10;
+    cfg.exec.target_batch_size = 512;
+    let limit = cfg.exec.memory_limit_bytes / 8;
+    let mut w = World::new("shared_output_budget", ViewRefreshMode::Sync, cfg);
+    w.db.create_materialized_view("h", SUMS, ViewRefreshMode::Sync)
+        .unwrap();
+    w.slot("s");
+    let (_, snapshot) =
+        w.db.create_view_cdc_slot_with_snapshot("other", "h")
+            .unwrap();
+    snapshot.scan(|_| Ok(())).unwrap().complete().unwrap();
+
+    let gate = Gate::at(&w.dir.join("views"), Step::SegmentSync);
+    w.commit(&[(0, 5)], 0);
+    until("both writers at segment sync", || {
+        gate.state.0.lock().unwrap().1 == 2
+    });
+    // Insert and remove independent groups until byte pressure, well below 256 commits.
+    let rows: Vec<_> = (10..522).map(|k| (k, k)).collect();
+    for _ in 0..32 {
+        w.commit(&rows, 0);
+        w.commit(&[], rows.len());
+        if w.stats().queue_overflows > 0
+            && w.db.view_cdc_stats("h").unwrap().unwrap().queue_overflows > 0
+        {
+            break;
+        }
+    }
+    let g = w.stats();
+    let h = w.db.view_cdc_stats("h").unwrap().unwrap();
+    assert!(
+        g.queue_overflows > 0 && h.queue_overflows > 0,
+        "{g:?} {h:?}"
+    );
+    // Neither writer could drain, so the two peaks are simultaneous.
+    let queued = g.max_queued_bytes + h.max_queued_bytes;
+    assert!(queued > 0 && queued <= limit, "{g:?} {h:?}");
+    assert_eq!(w.db.memory_manager().retained_view_output_bytes(), queued);
+    gate.open();
+    w.check("s");
+    w.check("other");
+    until("output reservations released", || {
+        w.db.memory_manager().retained_view_output_bytes() == 0
+    });
+    w.finish();
+}
 
 #[test]
 fn a_full_queue_is_replayed_while_commits_continue() {
@@ -570,6 +722,50 @@ fn a_failure_at_any_output_step_loses_nothing_async() {
     check_a_failure_at_any_output_step_loses_nothing(ViewRefreshMode::Async);
 }
 
+#[test]
+fn a_blocked_reader_waits_through_one_failed_segment_sync() {
+    let mut w = World::new("one_sync", ViewRefreshMode::Sync, config());
+    w.slot("s");
+    let mut reader = w.db.open_cdc_slot("s").unwrap();
+    let start = reader.position();
+    let dir = w.view_dir();
+    let first = Gate::at(&dir, Step::SegmentSync);
+    let failed = AtomicBool::new(false);
+    let fault = install(&dir.join("cdc"), move |step| {
+        if step == Step::SegmentSync && !failed.swap(true, AtomicOrdering::SeqCst) {
+            return Err(injected());
+        }
+        Ok(())
+    });
+    let retry = Gate::at(&dir, Step::SegmentDirSync);
+    let blocked = std::thread::spawn(move || reader.next_event_blocking(Some(WAIT)));
+    let ts = w.commit(&[(0, 5)], 0);
+    first.reached();
+    first.open();
+    retry.reached();
+    let stats = w.stats();
+    assert_eq!(stats.producer_failures, 1);
+    assert!(stats.last_error.is_some());
+    assert_eq!(stats.durable_commit_ts, start);
+    let mut poll = w.db.open_cdc_slot("s").unwrap();
+    assert!(poll.next_event().unwrap().is_none());
+    assert!(
+        poll.next_event_blocking(Some(Duration::from_millis(10)))
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(poll.position(), start);
+    assert!(!blocked.is_finished());
+    retry.open();
+    let Some(CdcReadEvent::Batch(batch)) = blocked.join().unwrap().unwrap() else {
+        panic!("missing retried commit");
+    };
+    assert_eq!(batch.commit_ts, ts);
+    w.check_reader(&mut poll);
+    drop((batch, poll, first, fault, retry));
+    w.finish();
+}
+
 /// Recovery writes the missing suffix itself. Dying again at any of its steps is harmless.
 #[test]
 fn recovery_can_fail_at_any_output_step_and_start_over() {
@@ -600,6 +796,85 @@ fn recovery_can_fail_at_any_output_step_and_start_over() {
         w.check("s");
         w.finish();
     }
+}
+
+fn check_permanent_repair_failure(mut w: World, ts: u64) {
+    until("repair did not expire the slot", || {
+        matches!(w.db.open_cdc_slot("s"), Err(Error::CdcSlotExpired { .. }))
+    });
+    let stats = w.stats();
+    assert!(
+        stats.repairs > 0 && stats.durable_commit_ts < ts,
+        "{stats:?}"
+    );
+    assert_eq!(stats.expirations, 1);
+    w.db.checkpoint().unwrap();
+    w.crash();
+    assert_eq!(w.db.view_checkpoint_commit_ts("g").unwrap(), Some(ts));
+    assert!(matches!(
+        w.db.open_cdc_slot("s"),
+        Err(Error::CdcSlotExpired { .. })
+    ));
+    w.db.checkpoint().unwrap();
+    w.finish();
+}
+
+#[test]
+fn oversized_repair_input_expires_the_slot_and_releases_the_checkpoint() {
+    let mut cfg = config();
+    cfg.exec.memory_limit_bytes = 1 << 20;
+    cfg.exec.spine_mem_budget_bytes = 128 << 10;
+    let w = World::new("oversized_input", ViewRefreshMode::Sync, cfg);
+    let t =
+        w.db.create_table(
+            "t",
+            vec![ColumnDef::new("payload", DataType::VarChar, false)],
+        )
+        .unwrap();
+    w.db.update_cdc_config(|c| c.capture = crate::CdcCaptureMode::AllTables)
+        .unwrap();
+    w.slot("s");
+    // Simulate a missed handoff. The live view only reads a, but repair must
+    // admit the whole base frame before it can filter out t.
+    let miss = |size| {
+        let epoch = w.db.get_view("g").unwrap().epoch().unwrap();
+        epoch.mark_missing(w.db.latest_commit_ts() + 1);
+        let mut tx = w.db.begin_txn();
+        tx.insert(w.a, vec![Value::Int64(0), Value::Int64(5)])
+            .unwrap();
+        tx.insert(t, vec![Value::VarChar("x".repeat(size))])
+            .unwrap();
+        tx.commit().unwrap()
+    };
+    // Both failures request more than the limit. The first is only contention.
+    let mut pressure = w.db.memory_manager().reserve("repair_pressure", None);
+    pressure.try_grow(256 << 10).unwrap();
+    let first = miss(768 << 10);
+    until("repair did not report pressure", || {
+        w.stats().producer_failures > 0
+    });
+    assert_eq!(w.stats().active_slots, 1);
+    drop(pressure);
+    let mut reader = w.db.open_cdc_slot("s").unwrap();
+    assert_eq!(drain(&mut reader, first)[0].0, first);
+    drop(reader);
+    until("repair did not finish", || w.stats().last_error.is_none());
+    let ts = miss(1 << 20);
+    check_permanent_repair_failure(w, ts);
+}
+
+#[test]
+fn damaged_repair_checkpoint_expires_the_slot_and_can_be_replaced() {
+    let mut w = World::new("damaged_checkpoint", ViewRefreshMode::Sync, config());
+    let slot = w.slot("s");
+    std::fs::write(w.view_dir().join("manifest.current"), b"bad checkpoint").unwrap();
+    w.db.get_view("g")
+        .unwrap()
+        .epoch()
+        .unwrap()
+        .mark_missing(slot.acked_commit_ts + 1);
+    let ts = w.commit(&[(0, 5)], 0);
+    check_permanent_repair_failure(w, ts);
 }
 
 #[test]

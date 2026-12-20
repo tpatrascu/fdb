@@ -1,5 +1,6 @@
 //! Durable output slots. Enrollment owns the name before checking registration
 //! again. DROP checks reservations under the registry write lock, before WAL.
+use super::view_recovery::{ReplayError, ReplayView, replay_through, restore_error};
 use super::*;
 use crate::cdc::{
     CdcBootstrap, CdcSubscription,
@@ -7,6 +8,8 @@ use crate::cdc::{
     view_log::{Epoch, Output, RING, ViewCdcStats},
 };
 use crate::dbsp::checkpoint::ViewStore;
+use crate::exec::spill::memory::ViewOutputBytes;
+use crate::page::meta::ViewTableBinding;
 use crate::sql::opt::stats::StaticStatsProvider;
 
 /// Immutable output at the slot's bootstrap cut. No MVCC transaction is held.
@@ -326,21 +329,34 @@ impl Database {
 }
 
 /// Replayed output on its way to an epoch, written in groups like the output of live commits.
-#[derive(Default)]
 pub(super) struct Backlog {
     items: Vec<Output>,
-    bytes: usize,
+    retained: ViewOutputBytes,
 }
 
 impl Backlog {
+    pub(super) fn new(memory: &Arc<MemoryManager>) -> Self {
+        Self {
+            items: Vec::new(),
+            retained: ViewOutputBytes::new(memory),
+        }
+    }
+
     pub(super) fn push(&mut self, epoch: &Epoch, item: Output) -> Result<()> {
         if item.ts <= epoch.durable() {
             return Ok(());
         }
-        self.bytes += item.delta.total_bytes_estimate();
+        // Replay can write directly when live queues or other replays occupy the budget.
+        // Never hold the current delta across another step without admitting it.
+        if !self.retained.try_grow(item.delta.total_bytes_estimate()) {
+            if let Some(last) = self.items.last() {
+                self.flush(epoch, last.ts)?;
+            }
+            return epoch.append(std::slice::from_ref(&item), item.ts);
+        }
+        let through = item.ts;
         self.items.push(item);
-        if self.items.len() >= RING || self.bytes >= epoch.backlog_limit() {
-            let through = self.items.last().unwrap().ts;
+        if self.items.len() >= RING {
             self.flush(epoch, through)?;
         }
         Ok(())
@@ -349,7 +365,7 @@ impl Backlog {
     pub(super) fn flush(&mut self, epoch: &Epoch, through: u64) -> Result<()> {
         epoch.append(&self.items, through)?;
         self.items.clear();
-        self.bytes = 0;
+        self.retained.clear();
         Ok(())
     }
 }
@@ -368,12 +384,18 @@ pub(super) fn output_binding(view: &MaterializedView) -> TableSchema {
     }
 }
 
+struct RepairInput {
+    view: Arc<MaterializedView>,
+    store: Arc<ViewStore>,
+    bindings: Vec<ViewTableBinding>,
+}
+
 /// Only the lowered plan inputs are retained. The second set of circuits exists
 /// solely during a missed handoff, with the same memory and file budgets.
 struct RepairPlan {
     tables: HashMap<TableId, TableSchema>,
     views: HashMap<String, ViewLookupInfo>,
-    chain: Vec<(Arc<MaterializedView>, Arc<ViewStore>)>,
+    chain: Vec<RepairInput>,
     factory: SpineFactory,
     log: Arc<CdcLog>,
     directory: Arc<File>,
@@ -411,7 +433,11 @@ impl RepairPlan {
                 v.name().into(),
                 db.lookup_view_info(v.name()).ok_or(Error::Cancelled)?,
             );
-            chain.push((v.clone(), v.store().ok_or(Error::Cancelled)?.clone()));
+            chain.push(RepairInput {
+                store: v.store().ok_or(Error::Cancelled)?.clone(),
+                bindings: Self::bindings(db, &v)?,
+                view: v,
+            });
         }
         chain.reverse();
         Ok(Self {
@@ -425,19 +451,51 @@ impl RepairPlan {
         })
     }
 
+    /// The current schema supplies column definitions for lowering. Only the saved
+    /// bindings say which versions a frame must cover. Async plans inline upstream
+    /// views, so their bindings belong to the same circuit.
+    fn bindings(db: &Database, view: &MaterializedView) -> Result<Vec<ViewTableBinding>> {
+        let catalog = db.catalog.read().unwrap();
+        let mut bindings = Vec::new();
+        let mut pending = vec![view.view_id()];
+        let mut visited = HashSet::new();
+        while let Some(id) = pending.pop() {
+            if !visited.insert(id) {
+                continue;
+            }
+            let entry = catalog
+                .views_catalog
+                .iter()
+                .find(|e| e.view_id == id)
+                .ok_or(Error::Cancelled)?;
+            bindings.extend_from_slice(&entry.table_bindings);
+            if view.refresh_mode() == ViewRefreshMode::Async {
+                pending.extend(&entry.source_view_ids);
+            }
+        }
+        Ok(bindings)
+    }
+
     /// Compute the output after the durable cut from the checkpoints and the base log. `arm`
     /// accepts handoffs again and returns the cut up to which the replay has to go.
     ///
-    /// Whatever goes wrong, the epoch still knows that it owes this replay.
+    /// Only durable expiry releases the output fence if replay is impossible.
     fn repair(&self, epoch: &Epoch, arm: &dyn Fn() -> Result<u64>) -> Result<()> {
         let mut through = arm()?;
-        let mut commits = 0;
-        let result = self.replay(epoch, arm, &mut through, &mut commits);
-        epoch.note_repair(commits);
+        let mut stats = ViewRecoveryStats::default();
+        let result = self.replay(epoch, arm, &mut through, &mut stats);
+        epoch.note_repair(stats.replayed_frames);
         match result {
-            // What the replay needs is gone. No later attempt can do better.
-            Err(Error::CdcSlotExpired { .. }) => epoch.expire(through),
-            result => result,
+            Err(
+                ReplayError::PermanentlyOversized { .. }
+                | ReplayError::Other(
+                    Error::CdcSlotExpired { .. } | Error::ViewCheckpointCorrupt { .. },
+                ),
+            ) => epoch.expire(through),
+            // MemoryLimitExceeded can include other users' reservations. Retry those
+            // failures, I/O and unknown errors with the replay obligation intact.
+            Err(ReplayError::Other(error)) => Err(error),
+            Ok(()) => Ok(()),
         }
     }
 
@@ -446,8 +504,8 @@ impl RepairPlan {
         epoch: &Epoch,
         arm: &dyn Fn() -> Result<u64>,
         through: &mut u64,
-        commits: &mut u64,
-    ) -> Result<()> {
+        stats: &mut ViewRecoveryStats,
+    ) -> std::result::Result<(), ReplayError> {
         // Catching up can take longer than filling the queue again. The circuits go on from
         // where they are, but not for ever, since a checkpoint waits for the lease.
         const ROUNDS: usize = 8;
@@ -455,7 +513,12 @@ impl RepairPlan {
         let _lease = self.lease.read().unwrap_or_else(|e| e.into_inner());
         let mut circuits = Vec::new();
         let mut start = *through;
-        for (v, store) in &self.chain {
+        for RepairInput {
+            view: v,
+            store,
+            bindings,
+        } in &self.chain
+        {
             let manifest = store.load()?.ok_or_else(|| Error::CdcSlotExpired {
                 slot: v.name().into(),
                 requested_ts: epoch.durable() + 1,
@@ -482,79 +545,111 @@ impl RepairPlan {
                 self.factory.spill.fd_pool(),
                 &self.directory,
             )?;
-            circuit.restore_slots(runs)?;
+            circuit
+                .restore_slots(runs)
+                .map_err(|err| restore_error(v.name(), err))?;
             start = start.min(manifest.checkpoint_ts);
-            circuits.push((v, manifest.checkpoint_ts, circuit));
+            circuits.push(ReplayView {
+                view: v,
+                cut: manifest.checkpoint_ts,
+                bindings,
+                circuit: Some(Box::new(circuit)),
+                output: None,
+            });
         }
-        let target = self.chain.last().unwrap().0.view_id();
+        // Upstream deltas feed the target circuit but never another epoch.
+        circuits.last_mut().ok_or(Error::Cancelled)?.output = Some((epoch, Backlog::new(memory)));
         let mut reader = CdcReader::new(
             self.log.clone(),
             start + 1,
             Some("view output repair".into()),
             Some(self.tables.keys().copied().collect()),
         )?;
-        let mut backlog = Backlog::default();
         for _ in 0..ROUNDS {
             let (covered, gap) = self.log.observed_frontier().resolve(start);
             if covered < *through || gap.is_some_and(|(first, _)| first <= *through) {
                 return Err(Error::CdcRepairRequired {
                     at_commit_ts: start + 1,
                     reason: "missing base projection".into(),
-                });
-            }
-            while !epoch.stopped() {
-                let frame = match reader.next_batch_through(memory, *through)? {
-                    AdmittedReadOutcome::Batch(b) => b,
-                    AdmittedReadOutcome::Empty => break,
-                    AdmittedReadOutcome::TemporaryPressure {
-                        needed,
-                        observed_used,
-                    } => {
-                        return Err(Error::MemoryLimitExceeded {
-                            requested: observed_used.saturating_add(needed),
-                            limit: memory.limit_bytes(),
-                        });
-                    }
-                    AdmittedReadOutcome::PermanentlyOversized { needed, limit } => {
-                        return Err(Error::MemoryLimitExceeded {
-                            requested: needed,
-                            limit,
-                        });
-                    }
-                };
-                let ts = frame.batch.commit_ts;
-                let txn = frame.batch.txn_id;
-                let (deltas, _charge) = build_burst_table_deltas(vec![frame], None, memory)?;
-                let mut outputs = HashMap::new();
-                for (v, cut, c) in &mut circuits {
-                    if ts <= *cut
-                        || !(v
-                            .source_table_ids()
-                            .iter()
-                            .any(|id| deltas.contains_key(id))
-                            || v.source_view_ids()
-                                .iter()
-                                .any(|id| outputs.contains_key(id)))
-                    {
-                        continue;
-                    }
-                    let step = c.prepare_step(&deltas, &outputs)?;
-                    let delta = c.apply_prepared(step).0;
-                    if !delta.is_physically_empty() {
-                        outputs.insert(v.view_id(), delta);
-                    }
                 }
-                *commits += 1;
-                if let Some(delta) = outputs.remove(&target) {
-                    backlog.push(epoch, Output { ts, txn, delta })?;
-                }
+                .into());
             }
-            backlog.flush(epoch, *through)?;
+            replay_through(&mut reader, memory, *through, &mut circuits, stats, || {
+                epoch.stopped()
+            })?;
             if epoch.stopped() || !epoch.needs_replay() {
                 break;
             }
             *through = arm()?;
         }
         Ok(())
+    }
+}
+
+#[test]
+fn repair_checks_saved_schema_versions_across_add_column() {
+    for mode in [ViewRefreshMode::Sync, ViewRefreshMode::Async] {
+        let dir = std::env::temp_dir().join(format!(
+            "fdb_repair_binding_{mode:?}_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut cfg = DbConfig::default();
+        cfg.exec.view_checkpoint_delta_bytes = 0;
+        let db = Database::open(&dir, cfg).unwrap();
+        let table = db
+            .create_table("a", vec![ColumnDef::new("k", DataType::Int64, false)])
+            .unwrap();
+        let bound = db
+            .alter_table_add_column(table, ColumnDef::new("v", DataType::Int64, true))
+            .unwrap();
+        db.create_materialized_view("upstream", "SELECT v FROM a", mode)
+            .unwrap();
+        let target = db
+            .create_materialized_view("downstream", "SELECT v FROM upstream", mode)
+            .unwrap();
+        let (_, snapshot) = db
+            .create_view_cdc_slot_with_snapshot("s", "downstream")
+            .unwrap();
+        snapshot.scan(|_| Ok(())).unwrap().complete().unwrap();
+
+        let mut txn = db.begin_txn();
+        txn.insert(table, vec![Value::Int64(1), Value::Int64(2)])
+            .unwrap();
+        let first = txn.commit().unwrap();
+        let newer = db
+            .alter_table_add_column(table, ColumnDef::new("extra", DataType::Int64, true))
+            .unwrap();
+        let mut txn = db.begin_txn();
+        txn.insert(
+            table,
+            vec![Value::Int64(3), Value::Int64(4), Value::Int64(5)],
+        )
+        .unwrap();
+        let head = txn.commit().unwrap();
+
+        // Replay the real checkpoint and both versions after the writer is caught up.
+        // Its durable cut prevents the replay from writing the same output again.
+        assert!(
+            db.wait_for_view_commit_ts("downstream", head, Some(Duration::from_secs(20)))
+                .unwrap()
+        );
+        let epoch = target.epoch().unwrap();
+        epoch.fence(head).unwrap();
+        let mut plan = RepairPlan::new(&db, &target).unwrap();
+        plan.repair(&epoch, &|| Ok(head)).unwrap();
+        // Simulate a checkpoint whose creation binding is newer than the first frame.
+        // For async repair the upstream binding lives on the inlined target.
+        let binding = &mut plan.chain[0].bindings[0];
+        assert_eq!(binding.schema_version, bound);
+        binding.schema_version = newer;
+        let result = plan.repair(&epoch, &|| Ok(head));
+        assert!(
+            matches!(&result, Err(Error::InvalidSchema(reason))
+            if reason.contains("older schema") && reason.contains(&format!("commit_ts {first}"))),
+            "{result:?}"
+        );
+        drop((plan, epoch, target, db));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

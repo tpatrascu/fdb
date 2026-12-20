@@ -183,7 +183,8 @@ A view is computed from its tables again, at the latest commit, when
 `create_view_cdc_slot_with_snapshot` copies a view to another system and keeps the copy current across restarts and disconnections. See [durable view subscriptions](CDC.md#durable-view-subscriptions) for the API and the consumer's duties. For the view this means:
 
 - Its output is written to `views/v_<id>/cdc/` by one background thread per view, once for all slots.
-- A checkpoint is published only when the output is durable through the same commit. Otherwise a restart could not compute the missing output. A writer that cannot write, for example on a full disk, therefore makes `CHECKPOINT` of the view fail, and the WAL and the CDC log keep their history.
+- While a usable slot exists, a checkpoint is published only when the output is durable through the same commit. Otherwise a restart could not compute the missing output. A writer that cannot write, for example on a full disk, therefore makes `CHECKPOINT` of the view fail, and the WAL and the CDC log keep their history.
+- If live repair detects a damaged checkpoint, lost input history or a base frame that cannot fit even with the whole memory budget, the writer durably expires affected slots. Checkpoints can then proceed. Temporary memory pressure and I/O failures keep the fence in place.
 - `Database::open` continues the output log where it ended, and computes only the rest. If a view has to be computed from its tables again, changes are lost, and the slots that missed them expire first.
 - An async view normally combines commits that queue up while its worker is busy. With a usable slot it applies them one by one, so it can fall behind a fast writer. Check `view_cdc_stats`, use a sync view, or drop the slot.
 

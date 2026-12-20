@@ -12,6 +12,17 @@ pub(crate) struct Cursor {
     buf: Buffer,
 }
 
+impl State {
+    /// Wait through ordinary retries. If an async view has failed, report any writer
+    /// failure blocking its last good output until the terminal error can be delivered.
+    fn reader_failure(&self) -> Option<&str> {
+        if self.stalled || self.ended || self.terminal.is_some() {
+            return self.failure.as_ref().map(|(_, reason)| reason.as_str());
+        }
+        None
+    }
+}
+
 impl Epoch {
     /// Block until `poll` has something to say about `next`. `false` on timeout, shutdown and
     /// retirement.
@@ -27,7 +38,7 @@ impl Epoch {
             if self.log.is_closed() || self.stopped() {
                 return Ok(false);
             }
-            if st.current.durable >= next || st.failure.is_some() {
+            if st.current.durable >= next || st.reader_failure().is_some() {
                 return Ok(true);
             }
             let Some(timeout) = deadline.map_or(Some(Duration::from_secs(1)), |d| {
@@ -102,11 +113,11 @@ impl Epoch {
                 });
             }
             if next > m.durable {
-                return match (&st.failure, &st.terminal) {
+                return match (st.reader_failure(), &st.terminal) {
                     (Some(_), Some(err)) if st.ended => Err(err.to_error(name)),
-                    (Some((_, reason)), _) => Err(Error::CdcRepairRequired {
+                    (Some(reason), _) => Err(Error::CdcRepairRequired {
                         at_commit_ts: next,
-                        reason: reason.clone(),
+                        reason: reason.to_owned(),
                     }),
                     (None, _) => Ok(Examined::End),
                 };

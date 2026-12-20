@@ -367,18 +367,40 @@ pub(crate) fn sweep_epochs(root: &Path, keep: Option<u64>) -> Result<()> {
     Ok(())
 }
 
-/// Offline verification for pax-inspect. Never repairs a tail or promotes staging files.
-pub fn verify(db_dir: &Path, slot: &CdcSlot) -> Result<(u64, u64)> {
-    let id = slot
-        .view_id()
-        .ok_or_else(|| Error::CdcInvalidSubscription("expected a view slot".into()))?;
-    let b = Binding::new(
-        &db_dir.join(format!("views/v_{}/cdc", id.0)),
-        slot,
-        Arc::new(MemoryManager::new(1024 * 1024 * 1024, 0.8)),
-        RunFdPool::global().clone(),
-    );
-    let m = b.load(true)?;
-    m.check(slot)?;
-    Ok((m.floor, m.durable))
+/// Offline verification for pax-inspect. Returns (floor, durable) in slot order, or None
+/// for base and expired slots. Never repairs a tail or promotes staging files.
+pub fn verify(db_dir: &Path, slots: &[CdcSlot]) -> Result<Vec<Option<(u64, u64)>>> {
+    let mut epochs = std::collections::BTreeMap::<_, Vec<usize>>::new();
+    for (i, slot) in slots.iter().enumerate() {
+        if let Some(epoch) = slot.view_epoch
+            && slot.expired_at.is_none()
+        {
+            let id = slot
+                .view_id()
+                .ok_or_else(|| Error::CdcInvalidSubscription("expected a view slot".into()))?;
+            epochs.entry((id, epoch)).or_default().push(i);
+        }
+    }
+
+    // Drop each manifest and its segment indexes before decoding the next epoch.
+    let mut cuts = vec![None; slots.len()];
+    for ((id, _), indices) in epochs {
+        let first = &slots[indices[0]];
+        let b = Binding::new(
+            &db_dir.join(format!("views/v_{}/cdc", id.0)),
+            first,
+            Arc::new(MemoryManager::new(1024 * 1024 * 1024, 0.8)),
+            RunFdPool::global().clone(),
+        );
+        let m = b.load(true)?;
+        for i in indices {
+            let slot = &slots[i];
+            if slot.definition != first.definition || slot.schemas != first.schemas {
+                return Err(corrupt(&b.current(), 0, "inconsistent view slot binding"));
+            }
+            m.check(slot)?;
+            cuts[i] = Some((m.floor, m.durable));
+        }
+    }
+    Ok(cuts)
 }

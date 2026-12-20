@@ -53,16 +53,22 @@ impl Epoch {
                 segments: vec![],
             }
         };
-        let metadata = binding.charge(current.metadata_bytes())?;
+        // Unlike codec scratch, neither charge can drain to make room for an async step.
+        let mut metadata =
+            factory
+                .memory
+                .reserve_with_kind("view_output", ReservationKind::ViewOutput, None);
+        metadata.try_grow(current.metadata_bytes())?;
+        let mut charge = metadata.sibling("view_output");
+        charge.try_grow(2 * RING * size_of::<Output>())?;
         let queue = Queue {
             items: VecDeque::with_capacity(RING),
-            bytes: 0,
-            limit: (factory.memory.limit_bytes() / 8).clamp(64 * 1024, 64 * 1024 * 1024),
+            retained: ViewOutputBytes::new(&factory.memory),
             missing: None,
             replay: None,
             poked: false,
             high_water: (0, 0),
-            charge: binding.charge(2 * RING * size_of::<Output>())?,
+            charge,
         };
         let retention = config.effective_view_retention(binding.id);
         let cap = retention.max_retention_bytes as u64;
@@ -88,6 +94,7 @@ impl Epoch {
                 last_wall_time_ms,
                 attempts: 0,
                 failure: None,
+                stalled: false,
                 terminal: None,
                 ended: false,
             }),
@@ -149,11 +156,6 @@ impl Epoch {
 
     pub(crate) fn stopped(&self) -> bool {
         self.stop.load(Ordering::Acquire)
-    }
-
-    /// Queue bytes a replay may hold before it has to write them.
-    pub(crate) fn backlog_limit(&self) -> usize {
-        lock(&self.queue).limit
     }
 
     pub(crate) fn validate(
@@ -315,18 +317,17 @@ impl Epoch {
         if self.stopped() || ts <= self.durable() || q.missing.is_some() {
             return;
         }
-        if q.items.len() == RING || n > q.limit.saturating_sub(q.bytes) {
+        if q.items.len() == RING || !q.retained.try_grow(n) {
             q.missing = Some(ts);
             self.counters.overflows.fetch_add(1, Ordering::Relaxed);
         } else {
-            q.bytes += n;
             q.items.push_back(Output {
                 ts,
                 txn,
                 delta: delta.clone(),
             });
             q.high_water.0 = q.high_water.0.max(q.items.len());
-            q.high_water.1 = q.high_water.1.max(q.bytes);
+            q.high_water.1 = q.high_water.1.max(q.retained.bytes());
         }
         drop(q);
         self.wake.notify_one();
@@ -478,13 +479,7 @@ impl Epoch {
     fn retire_locked(&self, st: &mut State) {
         self.retired.store(true, Ordering::Release);
         self.stop.store(true, Ordering::Release);
-        let old = {
-            let mut q = lock(&self.queue);
-            q.bytes = 0;
-            q.charge.shrink(usize::MAX);
-            std::mem::take(&mut q.items)
-        };
-        drop(old);
+        self.discard_queue();
         st.metadata.shrink(usize::MAX);
         let _ = fs::remove_file(self.binding.current());
         let _ = fs::remove_file(self.binding.dir.join("manifest.tmp"));
@@ -645,6 +640,18 @@ impl Epoch {
         Ok(None)
     }
 
+    /// A reader may hold the stopped epoch long after shutdown or retirement.
+    fn discard_queue(&self) {
+        let mut q = lock(&self.queue);
+        let items = std::mem::take(&mut q.items);
+        let retained =
+            std::mem::replace(&mut q.retained, ViewOutputBytes::new(&self.binding.memory));
+        let bytes = q.charge.reserved();
+        let charge = q.charge.split_off(bytes);
+        drop(q);
+        drop((items, retained, charge));
+    }
+
     pub(crate) fn shutdown(&self) {
         self.stop.store(true, Ordering::Release);
         self.wake_readers();
@@ -652,6 +659,7 @@ impl Epoch {
         if let Some(handle) = lock(&self.thread).take() {
             let _ = handle.join();
         }
+        self.discard_queue();
     }
 
     /// Run `step` in the background, whenever there can be something to write, until shutdown.
@@ -695,21 +703,25 @@ impl Epoch {
                     }
                     .map(|reason| (attempt, reason));
                     let failed = error.is_some();
+                    backoff = if failed {
+                        (backoff * 2).min(MAX_BACKOFF)
+                    } else {
+                        FIRST_BACKOFF
+                    };
                     {
                         let mut st = lock(&this.state);
                         if failed || st.failure.is_some() {
                             this.changed.notify_all();
                         }
                         st.failure = error;
+                        st.stalled = backoff == MAX_BACKOFF;
                         st.ended = ended;
                     }
                     let mut q = lock(&this.queue);
                     let delay = if failed {
                         this.counters.failures.fetch_add(1, Ordering::Relaxed);
-                        backoff = (backoff * 2).min(MAX_BACKOFF);
                         backoff
                     } else {
-                        backoff = FIRST_BACKOFF;
                         // The handoff precedes the publication of its commit by an instant.
                         if q.items.is_empty() {
                             IDLE
@@ -765,18 +777,20 @@ impl Epoch {
     fn forget_durable(&self) {
         let durable = self.durable();
         let mut done = Vec::with_capacity(RING);
+        let mut bytes = 0;
         let mut q = lock(&self.queue);
         while q.items.front().is_some_and(|item| item.ts <= durable) {
             let item = q.items.pop_front().unwrap();
-            q.bytes -= item.delta.total_bytes_estimate();
+            bytes += item.delta.total_bytes_estimate();
             done.push(item);
         }
         if q.replay.is_some_and(|through| through <= durable) {
             q.replay = None;
         }
+        let retained = q.retained.split_off(bytes);
         drop(q);
         // The last owner of a spilled run deletes it. Not under the lock a commit needs.
-        drop(done);
+        drop((done, retained));
     }
 
     pub(crate) fn needs_replay(&self) -> bool {
@@ -787,12 +801,13 @@ impl Epoch {
     /// in flight, and returns what `boundary` was given. The replay then owes everything
     /// through that cut, and the queue has everything after it.
     pub(crate) fn rearm(&self, cut: impl FnOnce(&mut dyn FnMut(u64))) -> u64 {
+        let mut retained = ViewOutputBytes::new(&self.binding.memory);
         let mut fresh = VecDeque::with_capacity(RING);
         let mut through = 0;
         cut(&mut |ts| {
             let mut q = lock(&self.queue);
             std::mem::swap(&mut q.items, &mut fresh);
-            q.bytes = 0;
+            std::mem::swap(&mut q.retained, &mut retained);
             q.missing = None;
             q.replay = Some(ts.max(q.replay.unwrap_or(0)));
             through = ts;

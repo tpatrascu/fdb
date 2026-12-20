@@ -214,6 +214,8 @@ while let Some(event) = reader.next_event_blocking(None)? {
 - **Events.** A `Batch` carries the original `commit_ts` and `txn_id` and exactly one `CdcEntry::ViewZSetDelta`, whose `delta` is a `SpineSnapshot` that may be larger than memory. Read it with `scan_all`. Base rows, DDL and other views never appear. Commits that change nothing the slot selects are reported as `Progress`.
 - **Delivery.** Batches arrive in commit order. A commit that was applied but not acknowledged before a crash is delivered again, so the destination needs the receipt. Weights are not idempotent.
 - **Lag.** The commit only hands the delta to a background writer. A reader sees it once the writer has synced it. If the writer falls behind, it computes the missing output again from the view's last checkpoint and the CDC log, commit by commit. Commits do not wait for it, but checkpoints of the view do.
+- **Retries.** The writer retries I/O errors and temporary memory pressure. A caught-up poll returns no event during short retries, and a blocking read keeps waiting within its deadline. Readers get `CdcRepairRequired` when consecutive failures reach the 2 s maximum backoff or block the last good output of a failed async view. Once that output is durable, readers receive it before the terminal error. Check `view_cdc_stats` for each failure.
+- **Memory.** Each view queues up to 256 commits. All durable view queues and replay buffers together can retain an estimated eighth of `exec.memory_limit_bytes`, clamped to 64 KiB–64 MiB. A full queue triggers replay. Replay writes directly when the shared budget is full.
 - **Sharing.** All slots of a view share one unfiltered output log in `views/v_<id>/cdc/`, so another slot or predicate adds no writes. Views without a durable slot write no output. An async view processes commits one at a time while it has a usable slot, see [costs](DBSP_ZSETS.md#replicate-a-view).
 - **Dropping.** A view cannot be dropped while any slot names it, also an expired or pending one. The output log goes away with the last usable slot.
 
@@ -222,6 +224,7 @@ while let Some(event) = reader.next_event_blocking(None)? {
 - the output after its acknowledgement would exceed `CdcConfig::view_max_retention_bytes`
 - one commit's output alone exceeds that limit. Every slot that still needs the commit expires.
 - output is missing and can no longer be computed, because the history after the view's checkpoint was evicted by `max_retention_bytes` or lost. This is the case even if the view looks the same before and after the gap.
+- live repair detects a damaged checkpoint or a base frame whose own decoding requirements exceed `exec.memory_limit_bytes`. The writer persists expiry before retiring the output log and releasing the checkpoint fence. If expiry fails, the writer retries and keeps the fence. A damaged checkpoint or oversized frame encountered during synchronous recovery still stops `Database::open`.
 
 If the destination does not need changes from while it was away, use `open_view_cdc_reader_with_snapshot` instead. It writes nothing to disk, and its reader ends with the process.
 
@@ -607,8 +610,9 @@ Counters start at zero when the database is opened or the view gets its first sl
 2. **Recovery and WAL-tail projection (`Database::open` in [`db.rs`](../src/db/mod.rs)):**
    - First opens and sanitizes `<db_dir>/cdc/` (`CdcLog::open`): loads `manifest.current` (falling back to the newest CRC-valid `manifest.<seq>.tmp` before sweeping `.tmp` files, or rebuilding from on-disk `.clog` segments if no manifest decodes), reconciles any missing/short segment tail, seals any non-final unsealed segment, and truncates any torn active tail via `sanitize_active_segment`.
    - Next runs WAL recovery (`recover(&disk, &wal, cdc_last_ts)` in [`recovery.rs`](../src/wal/recovery.rs)), collecting all committed transactions' `LogicalDeltaChunk`s (validating contiguous `seq` and `is_last`) and committed `LogicalDdl`s (discarding any `LogicalDdl` whose immediately following catalog/drop commit frame was torn) sorted by `commit_ts`.
-   - Cuts `cdc/` back to the recovered committed head (`CdcLog::discard_after`). With `sync_on_commit = false`, a rotation or checkpoint can sync `.clog` frames before the WAL records of the same commits, so a power loss can leave frames for commits the database no longer has. Their timestamps are handed out again. A slot acknowledged past the recovered head is removed and named in `cdc_degradation()`, because its destination holds commits that no longer exist. Readers sync the WAL before delivery, so this requires losing WAL bytes that were already synced.
+   - Cuts `cdc/` back to the recovered committed head (`CdcLog::discard_after`). With `sync_on_commit = false`, a rotation or checkpoint can sync `.clog` frames before the WAL records of the same commits, so a power loss can leave frames for commits the database no longer has. Their timestamps are handed out again. A **base slot** acknowledged past the recovered head is removed and named in `cdc_degradation()`, because its destination holds commits that no longer exist. Readers sync the WAL before delivery, so this requires losing WAL bytes that were already synced.
    - Projects every `RecoveredCdcFrame` with `commit_ts > cdc_last_ts` into `CdcLog` via `append_recovered`, then calls `cdc.flush_and_sync()` if at least one frame was projected.
+   - Checks each **view slot** that has not expired against its output manifest. If durable view output extends past the recovered head, `Database::open` fails with `Error::CdcCorrupt` even if the consumer never acknowledged that output. Recovery preserves the slot and its output files for diagnosis. Reopening the same files fails again.
 3. **Checkpoint interlock (`Database::checkpoint` in [`db.rs`](../src/db/mod.rs)):**
    - Saves all materialized views first. If one cannot be saved, the checkpoint fails before it touches the WAL.
    - Calls `self.cdc.flush_and_sync()` **before** resetting/truncating `wal.log`, recording the returned `cdc_flushed_commit_ts` into both `WalRecord::Checkpoint` and `MetaPageData`.
@@ -618,7 +622,7 @@ Counters start at zero when the database is opened or the view gets its first sl
 
 ## Diagnose and clear CDC degradation states
 
-When a CDC-side fault occurs, `fdb` avoids both silent mid-stream gaps and wedging `Database::open` on already-committed WAL data by recording a `CdcDegradation` ([`mod.rs`](../src/cdc/mod.rs)):
+For base log failures that allow the database to stay open, `fdb` records a `CdcDegradation` ([`mod.rs`](../src/cdc/mod.rs)):
 
 ```rust
 pub struct CdcDegradation {
@@ -655,11 +659,11 @@ Internally, `CdcLogInner` tracks two orthogonal flags:
 
 | Error variant | Committed? | Required caller action |
 | --- | --- | --- |
-| `CdcSlotExpired { slot, requested_ts, min_available_ts }` | N/A (read/create) | Retention evicted history before `requested_ts`. Drop the expired slot (if durable) and re-bootstrap via `create_cdc_slot_with_snapshot`. |
+| `CdcSlotExpired { slot, requested_ts, min_available_ts }` | N/A (read/create) | Required history was lost or view output could not be rebuilt. Drop the expired slot (if durable) and bootstrap a new snapshot. |
 | `CdcConsumerRaced { txn }` | **No** (nothing durable) | A CDC slot, materialized view, or explicit `CdcConfig` update enabled one of the tables this transaction already mutated while unwatched. Abort (or drop) the transaction and retry; the retry latches the updated `RecordingPolicy` and records deltas for that table. |
 | `CommittedWithDegradedCdc { txn_id, commit_ts, source }` | **Yes** (durable & published) | **Do NOT retry** the transaction or DDL (`txn_id == TxnId::NONE` for DDL). Check `cdc_degradation()` and plan a database reopen to re-project the WAL tail. |
-| `CdcCorrupt { path, offset, reason }` | N/A | A `.clog` segment, frame, or `manifest.current` failed CRC32C or structural validation, or a reader detected manifest/file watermark divergence. Inspect with `pax-inspect verify`. |
-| `CdcRepairRequired { at_commit_ts, reason }` | N/A (read/complete) | Committed changes from `at_commit_ts` on are missing from `cdc/` but still in `wal.log`. Nothing is lost and the slot stays valid. Fix the cause and reopen the database. |
+| `CdcCorrupt { path, offset, reason }` | N/A | A segment, frame or manifest failed CRC32C or structural validation, or a reader detected manifest/file watermark divergence. Inspect with `pax-inspect verify`. For view output beyond the recovered head, see [view recovery guidance](OPERATIONS.md#replicate-a-materialized-view). |
+| `CdcRepairRequired { at_commit_ts, reason }` | N/A (read/complete) | For a missing base log append, fix the cause and reopen to replay `wal.log`. A stalled view output writer retries automatically. In both cases the slot stays valid. |
 | `CdcSlotNotFound(name)` / `CdcSlotAlreadyExists(name)` | N/A | Slot name lookup or duplicate creation error. |
 | `Unsupported(msg)` | **No** (pre-commit) | Transaction exceeded `max_txn_delta_rows`, `max_txn_delta_bytes`, or `max_txn_frame_bytes`. Abort and split the workload into smaller commits. |
 

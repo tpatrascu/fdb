@@ -8,7 +8,7 @@
 
 use super::view_replication::Backlog;
 use super::*;
-use crate::cdc::view_log::Output;
+use crate::cdc::view_log::{Epoch, Output};
 use crate::dbsp::checkpoint::{ViewManifest, ViewStore, sweep_dropped_views};
 use crate::page::meta::ViewTableBinding;
 use crate::sql::binder::{SavedCatalog, bind_view_definition};
@@ -75,6 +75,155 @@ fn unusable(entry: &ViewCatalogEntry, reason: impl std::fmt::Display) -> Error {
         "cannot reload materialized view '{}' (ID {}): {reason}",
         entry.name, entry.view_id.0
     ))
+}
+
+/// Recovery steps the private circuit of the unopened view. Repair restores a separate
+/// circuit so it never touches the live one. Only the epochs being rebuilt get output.
+pub(super) struct ReplayView<'a, E> {
+    pub view: &'a MaterializedView,
+    pub cut: u64,
+    pub bindings: &'a [ViewTableBinding],
+    pub circuit: Option<Box<DbspCircuit>>,
+    pub output: Option<(E, Backlog)>,
+}
+
+/// Keep a permanently inadmissible frame distinguishable from ordinary memory pressure.
+pub(super) enum ReplayError {
+    PermanentlyOversized { needed: usize, limit: usize },
+    Other(Error),
+}
+
+impl From<Error> for ReplayError {
+    fn from(error: Error) -> Self {
+        Self::Other(error)
+    }
+}
+
+impl From<ReplayError> for Error {
+    fn from(error: ReplayError) -> Self {
+        match error {
+            ReplayError::PermanentlyOversized { needed, limit } => Error::MemoryLimitExceeded {
+                requested: needed,
+                limit,
+            },
+            ReplayError::Other(error) => error,
+        }
+    }
+}
+
+/// Only runs being installed by restore_slots are known to belong to the checkpoint.
+pub(super) fn restore_error(view: &str, error: Error) -> Error {
+    match error {
+        Error::SpillCorrupt { path, reason } => Error::ViewCheckpointCorrupt {
+            view: view.to_owned(),
+            path,
+            reason,
+        },
+        other => other,
+    }
+}
+
+/// Apply each commit to every reached circuit in dependency order before reading another.
+/// Empty output still certifies progress through the cut.
+pub(super) fn replay_through<E: std::ops::Deref<Target = Epoch>>(
+    reader: &mut CdcReader,
+    memory: &Arc<MemoryManager>,
+    through: u64,
+    views: &mut [ReplayView<'_, E>],
+    stats: &mut ViewRecoveryStats,
+    stopped: impl Fn() -> bool,
+) -> std::result::Result<(), ReplayError> {
+    while !stopped() {
+        let frame = match reader.next_batch_through(memory, through)? {
+            AdmittedReadOutcome::Batch(frame) => frame,
+            AdmittedReadOutcome::Empty => break,
+            AdmittedReadOutcome::TemporaryPressure {
+                needed,
+                observed_used,
+            } => {
+                return Err(Error::MemoryLimitExceeded {
+                    requested: observed_used.saturating_add(needed),
+                    limit: memory.limit_bytes(),
+                }
+                .into());
+            }
+            AdmittedReadOutcome::PermanentlyOversized { needed, limit } => {
+                return Err(ReplayError::PermanentlyOversized { needed, limit });
+            }
+        };
+        let ts = frame.batch.commit_ts;
+        let txn = frame.batch.txn_id;
+        let mut versions = HashMap::<TableId, u32>::new();
+        for entry in &frame.batch.entries {
+            if let CdcEntry::ZSetDelta {
+                table_id,
+                schema_version,
+                ..
+            } = entry
+            {
+                let version = versions.entry(*table_id).or_insert(*schema_version);
+                *version = (*version).min(*schema_version);
+            }
+        }
+        let (deltas, _charge) = build_burst_table_deltas(vec![frame], None, memory)?;
+        let mut outputs = HashMap::new();
+        for replay in &mut *views {
+            let view = replay.view;
+            let reached = view
+                .source_table_ids()
+                .iter()
+                .any(|t| deltas.contains_key(t))
+                || view
+                    .source_view_ids()
+                    .iter()
+                    .any(|u| outputs.contains_key(u));
+            if ts <= replay.cut || !reached {
+                continue;
+            }
+            // Columns are only ever added, so a later version still has the ones bound.
+            if let Some(b) = replay.bindings.iter().find(|b| {
+                versions
+                    .get(&b.table_id)
+                    .is_some_and(|v| *v < b.schema_version)
+            }) {
+                return Err(Error::InvalidSchema(format!(
+                    "cannot reload materialized view '{}' (ID {}): the CDC frame of commit_ts {ts} \
+                     has an older schema of table ID {} than the view was created with",
+                    view.name(),
+                    view.view_id().0,
+                    b.table_id.0
+                ))
+                .into());
+            }
+            let step = |c: &mut DbspCircuit| {
+                let prepared = c.prepare_step(&deltas, &outputs)?;
+                Ok::<_, Error>(c.apply_prepared(prepared).0)
+            };
+            let delta = match replay.circuit.as_deref_mut() {
+                Some(circuit) => step(circuit)?,
+                None => view.with_private_circuit(step)?,
+            };
+            stats.replay_steps += 1;
+            if !delta.is_physically_empty() {
+                outputs.insert(view.view_id(), delta);
+            }
+        }
+        stats.replayed_frames += 1;
+        stats.replayed_bytes += reader.last_frame_bytes();
+        for replay in &mut *views {
+            if let Some((epoch, backlog)) = &mut replay.output
+                && let Some(delta) = outputs.remove(&replay.view.view_id())
+            {
+                backlog.push(epoch, Output { ts, txn, delta })?;
+            }
+        }
+    }
+    for replay in views {
+        if let Some((epoch, backlog)) = &mut replay.output {
+            backlog.flush(epoch, through)?;
+        }
+    }
+    Ok(())
 }
 
 impl Database {
@@ -419,14 +568,7 @@ impl Database {
             .collect();
         v.view
             .with_private_circuit(|c| c.restore_slots(runs))
-            .map_err(|err| match err {
-                Error::SpillCorrupt { path, reason } => Error::ViewCheckpointCorrupt {
-                    view: v.view.name().to_string(),
-                    path,
-                    reason,
-                },
-                err => err,
-            })?;
+            .map_err(|err| restore_error(v.view.name(), err))?;
         v.store.adopt(manifest, Some(&readers));
         let tables = self.views.transitive_source_table_ids(v.view.view_id());
         self.cdc
@@ -443,13 +585,24 @@ impl Database {
         entries: &[ViewCatalogEntry],
         head: u64,
     ) -> Result<()> {
-        let behind: Vec<(&Arc<MaterializedView>, u64, &ViewCatalogEntry)> = views
+        let mut behind: Vec<_> = views
             .iter()
             .zip(entries)
             .filter(|(v, _)| v.is_sync() && v.reseed.is_none())
-            .filter_map(|(v, entry)| Some((&v.view, v.cut()?, entry)))
+            .filter_map(|(v, entry)| {
+                Some(ReplayView {
+                    view: &v.view,
+                    cut: v.cut()?,
+                    bindings: &entry.table_bindings,
+                    circuit: None,
+                    output: v
+                        .view
+                        .epoch()
+                        .map(|epoch| (epoch, Backlog::new(&self.memory_mgr))),
+                })
+            })
             .collect();
-        let Some(from) = behind.iter().map(|&(_, cut, _)| cut + 1).min() else {
+        let Some(from) = behind.iter().map(|v| v.cut + 1).min() else {
             return Ok(());
         };
         if from > head {
@@ -457,7 +610,7 @@ impl Database {
         }
         let mut tables: Vec<TableId> = behind
             .iter()
-            .flat_map(|(v, ..)| v.source_table_ids().iter().copied())
+            .flat_map(|v| v.view.source_table_ids().iter().copied())
             .collect();
         tables.sort_unstable();
         tables.dedup();
@@ -468,100 +621,14 @@ impl Database {
             Some(tables),
         )?;
         let mut stats = *self.view_recovery.lock().unwrap();
-        let mut backlogs: HashMap<ViewId, Backlog> = HashMap::new();
-        loop {
-            let frame = match reader.next_batch_through(&self.memory_mgr, head)? {
-                AdmittedReadOutcome::Batch(frame) => frame,
-                AdmittedReadOutcome::Empty => break,
-                AdmittedReadOutcome::TemporaryPressure {
-                    needed,
-                    observed_used,
-                } => {
-                    return Err(Error::MemoryLimitExceeded {
-                        requested: observed_used.saturating_add(needed),
-                        limit: self.memory_mgr.limit_bytes(),
-                    });
-                }
-                AdmittedReadOutcome::PermanentlyOversized { needed, limit } => {
-                    return Err(Error::MemoryLimitExceeded {
-                        requested: needed,
-                        limit,
-                    });
-                }
-            };
-            let ts = frame.batch.commit_ts;
-            let txn = frame.batch.txn_id;
-            stats.replayed_frames += 1;
-            stats.replayed_bytes += reader.last_frame_bytes();
-            let versions: HashMap<TableId, u32> = frame
-                .batch
-                .entries
-                .iter()
-                .filter_map(|e| match e {
-                    CdcEntry::ZSetDelta {
-                        table_id,
-                        schema_version,
-                        ..
-                    } => Some((*table_id, *schema_version)),
-                    _ => None,
-                })
-                .collect();
-            let (deltas, charge) = build_burst_table_deltas(vec![frame], None, &self.memory_mgr)?;
-            let mut outputs: HashMap<ViewId, SpineSnapshot> = HashMap::new();
-            for &(view, cut, entry) in &behind {
-                let reached = view
-                    .source_table_ids()
-                    .iter()
-                    .any(|t| deltas.contains_key(t))
-                    || view
-                        .source_view_ids()
-                        .iter()
-                        .any(|u| outputs.contains_key(u));
-                if ts <= cut || !reached {
-                    continue;
-                }
-                // Columns are only ever added, so a later version still has the ones bound.
-                if let Some(b) = entry.table_bindings.iter().find(|b| {
-                    versions
-                        .get(&b.table_id)
-                        .is_some_and(|v| *v < b.schema_version)
-                }) {
-                    return Err(unusable(
-                        entry,
-                        format!(
-                            "the CDC frame of commit_ts {ts} has an older schema of table ID {} \
-                             than the view was created with",
-                            b.table_id.0
-                        ),
-                    ));
-                }
-                let output = view.with_private_circuit(|c| {
-                    let step = c.prepare_step(&deltas, &outputs)?;
-                    Ok::<_, Error>(c.apply_prepared(step).0)
-                })?;
-                stats.replay_steps += 1;
-                if !output.is_physically_empty() {
-                    if let Some(epoch) = view.epoch() {
-                        let delta = output.clone();
-                        backlogs
-                            .entry(view.view_id())
-                            .or_default()
-                            .push(&epoch, Output { ts, txn, delta })?;
-                    }
-                    outputs.insert(view.view_id(), output);
-                }
-            }
-            drop(deltas);
-            drop(charge);
-        }
-        for &(view, ..) in &behind {
-            if let Some(epoch) = view.epoch() {
-                backlogs
-                    .remove(&view.view_id())
-                    .unwrap_or_default()
-                    .flush(&epoch, head)?;
-            }
-        }
+        replay_through(
+            &mut reader,
+            &self.memory_mgr,
+            head,
+            &mut behind,
+            &mut stats,
+            || false,
+        )?;
         self.view_checkpoints.note_replayed(stats.replayed_bytes);
         *self.view_recovery.lock().unwrap() = stats;
         Ok(())

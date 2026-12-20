@@ -13,6 +13,7 @@ use super::{
 use crate::checksum::{crc32c, crc32c_update};
 use crate::dbsp::ops::SpineFactory;
 use crate::exec::batch::ExecBatch;
+use crate::exec::spill::memory::ViewOutputBytes;
 use crate::exec::spill::{
     MemoryManager, MemoryReservation, ReservationKind, RunFdPool, SpineSnapshot,
 };
@@ -127,6 +128,8 @@ struct State {
     attempts: u64,
     /// The last finished step failed. Cleared by the next success.
     failure: Option<(u64, String)>,
+    /// Consecutive failures have reached the maximum retry delay.
+    stalled: bool,
     terminal: Option<crate::dbsp::view::ViewTerminalError>,
     /// `failure` is the view's `terminal` error, and no output is owed any more. Until then a
     /// failure is one of the writer's own, which it retries.
@@ -155,8 +158,7 @@ pub(crate) struct Epoch {
 
 struct Queue {
     items: VecDeque<Output>,
-    bytes: usize,
-    limit: usize,
+    retained: ViewOutputBytes,
     /// First commit that could not be handed off. Later ones are dropped.
     missing: Option<u64>,
     /// Set when `missing` is cleared: private replay owes everything through this cut, so the

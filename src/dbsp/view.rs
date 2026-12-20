@@ -2056,6 +2056,7 @@ fn async_view_worker_loop(
         view.memory.olap_used_bytes() == 0
             && view.memory.view_cdc_used_bytes() <= own_ring_bytes
             && !view.cdc_hub.has_queued_deltas()
+            && view.memory.retained_view_output_bytes() == 0
             && view.memory.spine_used_bytes() <= own_spine_bytes
     };
 

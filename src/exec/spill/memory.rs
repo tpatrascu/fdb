@@ -30,6 +30,8 @@ pub enum ReservationKind {
     Spine,
     /// Live materialized-view CDC subscriber queues and async delta coalescing buffers.
     ViewCdc,
+    /// Durable view output rings and manifest metadata, held for the life of an epoch.
+    ViewOutput,
 }
 
 /// Outcome of growing a [`MemoryReservation`].
@@ -111,6 +113,9 @@ pub struct MemoryManager {
     peak_bytes: AtomicUsize,
     spine_used_bytes: AtomicUsize,
     view_cdc_used_bytes: AtomicUsize,
+    view_output_used_bytes: AtomicUsize,
+    /// Already charged to spines. Limits how much output queue references can keep alive.
+    retained_view_output_bytes: AtomicUsize,
     /// Number of threads currently waiting in [`Self::wait_for_view_memory`].
     /// When 0 (the common case), [`Self::free`] takes zero locks.
     release_waiters: AtomicUsize,
@@ -141,6 +146,8 @@ impl MemoryManager {
             peak_bytes: AtomicUsize::new(0),
             spine_used_bytes: AtomicUsize::new(0),
             view_cdc_used_bytes: AtomicUsize::new(0),
+            view_output_used_bytes: AtomicUsize::new(0),
+            retained_view_output_bytes: AtomicUsize::new(0),
             release_waiters: AtomicUsize::new(0),
             release_lock: Mutex::new(()),
             release_cv: Condvar::new(),
@@ -209,6 +216,11 @@ impl MemoryManager {
         self.used_bytes()
             .saturating_sub(self.spine_used_bytes())
             .saturating_sub(self.view_cdc_used_bytes())
+            .saturating_sub(self.view_output_used_bytes.load(Ordering::Acquire))
+    }
+
+    pub(crate) fn retained_view_output_bytes(&self) -> usize {
+        self.retained_view_output_bytes.load(Ordering::Acquire)
     }
 
     #[inline]
@@ -260,6 +272,7 @@ impl MemoryManager {
             ReservationKind::Olap => None,
             ReservationKind::Spine => Some(&self.spine_used_bytes),
             ReservationKind::ViewCdc => Some(&self.view_cdc_used_bytes),
+            ReservationKind::ViewOutput => Some(&self.view_output_used_bytes),
         }
     }
 
@@ -485,6 +498,65 @@ impl MemoryManager {
     #[cfg(test)]
     pub(crate) fn reset_reservation_ops(&self) {
         self.res_ops.store(0, Ordering::Relaxed);
+    }
+}
+
+/// A share of the database-wide budget for queued and replayed view output. Runs already
+/// have reservations, so this bounds their retention without charging the hard cap twice.
+pub(crate) struct ViewOutputBytes {
+    memory: Arc<MemoryManager>,
+    bytes: usize,
+}
+
+impl ViewOutputBytes {
+    pub(crate) fn new(memory: &Arc<MemoryManager>) -> Self {
+        Self {
+            memory: memory.clone(),
+            bytes: 0,
+        }
+    }
+
+    pub(crate) fn bytes(&self) -> usize {
+        self.bytes
+    }
+
+    /// Stage 3 never waits for space. On refusal the writer will replay the missing output.
+    pub(crate) fn try_grow(&mut self, n: usize) -> bool {
+        let limit = (self.memory.limit_bytes() / 8).clamp(64 * 1024, 64 * 1024 * 1024);
+        let admitted = self.memory.retained_view_output_bytes.try_update(
+            Ordering::AcqRel,
+            Ordering::Acquire,
+            |used| used.checked_add(n).filter(|&next| next <= limit),
+        );
+        if admitted.is_err() {
+            return false;
+        }
+        self.bytes += n;
+        true
+    }
+
+    /// Keep a detached group counted until its snapshots have been dropped off-lock.
+    pub(crate) fn split_off(&mut self, bytes: usize) -> Self {
+        self.bytes -= bytes;
+        Self {
+            memory: self.memory.clone(),
+            bytes,
+        }
+    }
+
+    pub(crate) fn clear(&mut self) {
+        if self.bytes != 0 {
+            self.memory
+                .retained_view_output_bytes
+                .fetch_sub(self.bytes, Ordering::AcqRel);
+            self.bytes = 0;
+        }
+    }
+}
+
+impl Drop for ViewOutputBytes {
+    fn drop(&mut self) {
+        self.clear();
     }
 }
 

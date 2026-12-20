@@ -2099,6 +2099,91 @@ fn a_slot_acknowledged_past_the_recovered_wal_is_removed_and_reported() {
     let _ = std::fs::remove_dir_all(&crashed);
 }
 
+/// Losing synced WAL must leave a view slot and its committed output available for diagnosis.
+#[test]
+fn durable_view_output_ahead_of_the_recovered_wal_stops_every_open() {
+    use fdb::cdc::manifest::CdcManifest;
+    use fdb::{CdcReadEvent, Error, ViewRefreshMode};
+
+    let dir = test_dir("view_output_ahead");
+    let mut cfg = DbConfig::default();
+    cfg.exec.view_checkpoint_delta_bytes = 0;
+    let db = Database::open(&dir, cfg.clone()).unwrap();
+    let t = db
+        .create_table("t", vec![ColumnDef::new("x", DataType::Int64, false)])
+        .unwrap();
+    let id = db
+        .create_materialized_view("v", "SELECT x FROM t", ViewRefreshMode::Sync)
+        .unwrap()
+        .view_id();
+    let (slot, snapshot) = db.create_view_cdc_slot_with_snapshot("s", "v").unwrap();
+    snapshot.scan(|_| panic!()).unwrap().complete().unwrap();
+    let head = db.latest_commit_ts();
+    let wal = dir.join("wal.log");
+    let prefix = std::fs::metadata(&wal).unwrap().len();
+
+    let mut tx = db.begin_txn();
+    tx.insert(t, vec![Value::Int64(1)]).unwrap();
+    let ts = tx.commit().unwrap();
+    let mut reader = db.open_cdc_slot("s").unwrap();
+    let event = reader
+        .next_event_blocking(Some(std::time::Duration::from_secs(5)))
+        .unwrap();
+    assert!(matches!(event, Some(CdcReadEvent::Batch(b)) if b.commit_ts == ts));
+    reader.ack(ts).unwrap();
+    let slots = db.list_cdc_slots();
+    assert_eq!(slots[0].acked_commit_ts, ts);
+    drop((reader, db));
+
+    // Keep the checkpoint at the recovered head and lose only the last commit's WAL.
+    let epoch = dir.join(format!(
+        "views/v_{}/cdc/e_{}",
+        id.0,
+        slot.view_epoch.unwrap()
+    ));
+    let manifest = epoch.join("manifest.current");
+    let segment = epoch.join(format!("seg_{ts}.vclog"));
+    let output = std::fs::read(&manifest).unwrap();
+    let bytes = std::fs::read(&segment).unwrap();
+    let base = dir.join("cdc/manifest.current");
+    OpenOptions::new()
+        .write(true)
+        .open(wal)
+        .unwrap()
+        .set_len(prefix)
+        .unwrap();
+
+    for _ in 0..2 {
+        let err = match Database::open(&dir, cfg.clone()) {
+            Ok(_) => panic!("accepted view output past the recovered head"),
+            Err(err) => err,
+        };
+        let Error::CdcCorrupt {
+            path,
+            offset,
+            reason,
+        } = err
+        else {
+            panic!("expected inconsistent view output, got {err:?}");
+        };
+        assert_eq!(path, manifest);
+        assert_eq!(offset, 0);
+        assert!(
+            reason.contains(&format!("slot 's' acknowledged {ts}")),
+            "{reason}"
+        );
+        assert!(
+            reason.contains(&format!("output {ts}..={ts}, committed head {head}")),
+            "{reason}"
+        );
+        let recovered = CdcManifest::decode(&std::fs::read(&base).unwrap(), &base).unwrap();
+        assert_eq!(recovered.slots, slots);
+        assert_eq!(std::fs::read(&manifest).unwrap(), output);
+        assert_eq!(std::fs::read(&segment).unwrap(), bytes);
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// A permanent gap in CDC history stays lost for every slot below it, even after further crashes,
 /// while a slot created past it works.
 #[test]
