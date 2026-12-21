@@ -32,12 +32,14 @@ impl HashJoinProbeOp {
     /// The candidate loop and final output are separate steps. Each loop step
     /// advances at most one batch worth of candidates, so at most one candidate
     /// batch can be emitted even if a single key matches an entire build table.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn step_grace_tile(
         &self,
         tile: &mut GraceProbeTile,
         table: &HashJoinTable,
         lookup: GraceLookup,
         kind: JoinKind,
+        matched_right: Option<&mut [u8]>,
         ctx: &ExecContext<'_>,
         emit: &mut dyn FnMut(ExecBatch) -> Result<bool>,
     ) -> Result<FlushStatus> {
@@ -51,7 +53,8 @@ impl HashJoinProbeOp {
             ctx,
             tile.rows.num_rows,
             std::mem::take(&mut tile.acc),
-        );
+        )
+        .with_matched_right(matched_right);
         let keep = if !tile.rows.done() {
             tile.rows.step(
                 table,
@@ -178,6 +181,7 @@ impl HashJoinProbeOp {
         table: &HashJoinTable,
         matched_bits: &mut [u8],
         saw_null_bits: &mut [u8],
+        mut matched_right: Option<&mut [u8]>,
         ctx: &ExecContext<'_>,
         emit: &mut dyn FnMut(ExecBatch) -> Result<bool>,
     ) -> Result<FlushStatus> {
@@ -211,6 +215,7 @@ impl HashJoinProbeOp {
                 cand_r,
                 matched_bits,
                 saw_null_bits,
+                matched_right.as_deref_mut(),
                 ctx,
                 emit,
             )
@@ -276,6 +281,7 @@ impl HashJoinProbeOp {
         cand_r: &mut Vec<u32>,
         matched_bits: &mut [u8],
         saw_null_bits: &mut [u8],
+        mut matched_right: Option<&mut [u8]>,
         ctx: &ExecContext<'_>,
         emit: &mut dyn FnMut(ExecBatch) -> Result<bool>,
     ) -> Result<bool> {
@@ -283,7 +289,7 @@ impl HashJoinProbeOp {
             return Ok(true);
         }
         let res = match self.kind {
-            JoinKind::Left => {
+            JoinKind::Left | JoinKind::Full => {
                 let combined = build_combined_batch(
                     left_batch,
                     &tbl.right_exec,
@@ -295,16 +301,22 @@ impl HashJoinProbeOp {
                 let out = match self.residual_on.as_ref() {
                     Some(pred) => {
                         let mask = pred.eval_bool_mask(&combined.batch, ctx.params)?;
-                        for (pos, &l) in cand_l.iter().enumerate() {
+                        for (pos, (&l, &r)) in cand_l.iter().zip(cand_r.iter()).enumerate() {
                             if mask.value(pos) {
                                 bit_set(matched_bits, global_row_offset + l as usize);
+                                if let Some(mr) = matched_right.as_deref_mut() {
+                                    bit_set(mr, r as usize);
+                                }
                             }
                         }
                         combined.into_filtered(&mask)?
                     }
                     None => {
-                        for &l in cand_l.iter() {
+                        for (&l, &r) in cand_l.iter().zip(cand_r.iter()) {
                             bit_set(matched_bits, global_row_offset + l as usize);
+                            if let Some(mr) = matched_right.as_deref_mut() {
+                                bit_set(mr, r as usize);
+                            }
                         }
                         combined
                     }
@@ -373,7 +385,7 @@ impl HashJoinProbeOp {
         match self.kind {
             JoinKind::Inner | JoinKind::Cross => Ok(true),
             JoinKind::Single | JoinKind::Asof => unreachable!(),
-            JoinKind::Left => {
+            JoinKind::Left | JoinKind::Full => {
                 let mut unmatched = Vec::new();
                 for i in 0..n_left_u32 {
                     if !bit_get(matched_bits, global_row_offset + i as usize) {

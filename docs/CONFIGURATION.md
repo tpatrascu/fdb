@@ -201,6 +201,23 @@ Base-table recording is selective by default (`CdcCaptureMode::Auto`): only tabl
 
 ---
 
+## Session Settings (`SET` / `SHOW` / `RESET`)
+
+Defined in [`src/sql/settings.rs`](../src/sql/settings.rs) (`SessionSettings`, `SettingKey`, `SettingValue`). Each `SqlSession` maintains its own in-memory, non-persistent session settings initialized from `Database::config().exec`. Settings may be read and modified via SQL (`SET [SESSION | LOCAL] name {= | TO} val`, `SET name = DEFAULT`, `RESET name`, `RESET ALL`, `SHOW name`, `SHOW ALL`) or the Rust API (`SqlSession::set_setting`, `SqlSession::setting`, `SqlSession::settings`).
+
+| Setting | Rust Type | Default | Valid Range | Execution Effect |
+| --- | --- | --- | --- | --- |
+| `max_recursion_rounds` | `Int64` | `10_000` (`DEFAULT_MAX_RECURSION_ROUNDS`) | `>= 1` | Maximum non-empty rounds per recursive CTE evaluation before raising `Error::RecursionLimitExceeded`. |
+| `max_recursion_rows` | `Int64` | `0` (unlimited) | `>= 0` (`0` = unlimited) | Cumulative row cap across recursive CTE rounds (`Error::SqlExec` when exceeded). |
+| `random_seed` | `Float64` / `NULL` | `NULL` (unseeded) | Finite value in `[-1.0, 1.0]`, or `NULL` | Per-session seed stored for reproducible statement randomness (`-0.0` canonicalized to `0.0`). |
+| `statement_memory_limit_bytes` | `Int64` | `exec.memory_limit_bytes` | `[min(65536, exec.memory_limit_bytes), exec.memory_limit_bytes]` | Per-statement memory cap enforced via a parent-backed child `MemoryManager` (`MemoryManager::child`) that enforces both the statement cap/spill trigger and the shared database-wide `memory_limit_bytes`. |
+| `worker_threads` | `Int64` | `exec.worker_threads` | `1..=exec.worker_threads` | Upper bound on parallel pipeline worker threads for statements in this session. |
+
+- **Transaction scope:** `SET` and `SET SESSION` persist for the lifetime of the `SqlSession` (even across `BEGIN`/`COMMIT`/`ROLLBACK`). `SET LOCAL` inside an explicit transaction overrides the setting until that transaction finishes (`COMMIT` or `ROLLBACK`); outside an explicit transaction it validates the value and acts as a no-op.
+- **Prepared statements:** Execution-time settings (`worker_threads`, `statement_memory_limit_bytes`, `max_recursion_rounds`, `max_recursion_rows`, `random_seed`) are read dynamically at `execute_prepared` time without invalidating the plan. Any future planner-visible setting participates in `PreparedStatement::plan_settings_stamp`.
+
+---
+
 ## Lower-Level Configuration Structs
 
 ### `PaxScanConfig` ([`exec/mod.rs`](../src/exec/mod.rs))

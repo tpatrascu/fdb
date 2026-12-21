@@ -1,4 +1,5 @@
 use super::*;
+use crate::sql::binder::AggKind;
 
 fn mir_expr_reject_params(expr: &MirExpr) -> Result<()> {
     if expr.has_params() {
@@ -175,8 +176,23 @@ pub fn validate_dbsp_plan<C: CircuitCatalog + ?Sized>(
             }
             RelNode::Aggregate { aggs, .. } => {
                 for (_, a) in aggs {
-                    if let Some(ref arg) = a.arg {
+                    if a.filter.is_some() {
+                        return Err(Error::ViewNotIncremental(
+                            "aggregate FILTER (WHERE ...) in materialized views is not yet supported"
+                                .into(),
+                        ));
+                    }
+                    if matches!(a.kind, AggKind::ArgMin | AggKind::ArgMax) {
+                        return Err(Error::ViewNotIncremental(format!(
+                            "aggregate {:?} in materialized views is not yet supported",
+                            a.kind
+                        )));
+                    }
+                    for arg in &a.args {
                         mir_expr_reject_params(arg)?;
+                    }
+                    if let Some(ref flt) = a.filter {
+                        mir_expr_reject_params(flt)?;
                     }
                 }
             }

@@ -51,7 +51,8 @@ use crate::index::key::{
 use crate::index::{
     IndexHandle, IndexRangeCursor, begin_index_build, collect_index_leaf_pages,
     collect_index_pages, estimate_prefix_ndv, estimate_range_entries, index_delete, index_insert,
-    index_lookup_prefix, index_scan_range, prune_index_entries, snapshot_index_leaf_entries,
+    index_lookup_prefix, index_scan_range, init_empty_index_root, prune_index_entries,
+    snapshot_index_leaf_entries,
 };
 use crate::mvcc::hint_sweeper::{
     HintSweepResult, HintSweeper, HintSweeperConfig, HintSweeperStats,

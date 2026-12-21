@@ -1,4 +1,5 @@
 use super::*;
+use crate::sql::binder::AggKind;
 
 pub(super) fn project_view_batch(
     batch: &RecordBatch,
@@ -496,16 +497,29 @@ pub fn lower_plan_graph_to_circuit<C: CircuitCatalog + ?Sized>(
                 let mut vec_aggs = Vec::with_capacity(aggs.len());
                 let mut out_cids = group_by.clone();
                 for (cid, a) in aggs {
-                    let arg = a
-                        .arg
+                    let args = a
+                        .args
+                        .iter()
+                        .map(|e| VecExpr::from_mir(e, &slots, &graph.cols))
+                        .collect::<Result<Vec<_>>>()?;
+                    let filter = a
+                        .filter
                         .as_ref()
                         .map(|e| VecExpr::from_mir(e, &slots, &graph.cols))
                         .transpose()?;
+                    let key_type = matches!(a.kind, AggKind::ArgMin | AggKind::ArgMax).then(|| {
+                        a.args
+                            .get(1)
+                            .and_then(|e| e.inferred_type(&graph.cols))
+                            .unwrap_or(DataType::VarChar)
+                    });
                     vec_aggs.push(VecAggSpec {
                         kind: a.kind,
-                        arg,
+                        args,
+                        filter,
                         distinct: a.distinct,
                         output_type: a.output_type,
+                        key_type,
                     });
                     out_cids.push(*cid);
                 }

@@ -362,6 +362,7 @@ pub fn recover(
     // never redirect a later catalog object (see `IndexBuildBegin`).
     let mut index_root_changes = HashMap::<(TableId, IndexId), (PageId, Lsn)>::new();
     let mut dropped_tables = HashMap::<TableId, Lsn>::new();
+    let mut truncated_tables = HashMap::<TableId, Lsn>::new();
     let mut dropped_indexes = HashMap::<IndexId, Lsn>::new();
     let mut retired_pages = HashMap::<PageId, (TableId, Lsn)>::new();
     // Every index identity this log mentions, with the pages attributed to it. Builds that
@@ -446,6 +447,44 @@ pub fn recover(
                     });
                 }
                 next_table_id = next_table_id.max(table_id.0.saturating_add(1));
+                if apply_page_image(
+                    disk,
+                    &mut page_cache,
+                    PageId::CATALOG,
+                    catalog_image,
+                    frame.lsn,
+                )? {
+                    dirty_pages.insert(PageId::CATALOG);
+                    replayed += 1;
+                }
+                if frame.lsn > meta.lsn {
+                    for &page_id in pages {
+                        retired_pages.insert(page_id, (*table_id, frame.lsn));
+                        max_page_id_seen = max_page_id_seen.max(page_id.0.saturating_add(1));
+                    }
+                }
+                continue;
+            }
+            WalRecord::TruncateTable {
+                table_id,
+                pages,
+                catalog_image,
+            } => {
+                let after_trunc = CatalogData::read_from(catalog_image)?;
+                if !after_trunc
+                    .tables
+                    .iter()
+                    .any(|entry| entry.schema.table_id == *table_id)
+                {
+                    return Err(Error::CorruptPage {
+                        page_id: PageId::CATALOG,
+                        reason: "truncated table missing from catalog image in WAL".into(),
+                    });
+                }
+                next_table_id = next_table_id.max(table_id.0.saturating_add(1));
+                truncated_tables.insert(*table_id, frame.lsn);
+                root_changes.remove(table_id);
+                index_root_changes.retain(|&(tid, _), _| tid != *table_id);
                 if apply_page_image(
                     disk,
                     &mut page_cache,
@@ -645,6 +684,9 @@ pub fn recover(
                 if dropped_tables
                     .get(table_id)
                     .is_some_and(|drop_lsn| frame.lsn < *drop_lsn)
+                    || truncated_tables
+                        .get(table_id)
+                        .is_some_and(|trunc_lsn| frame.lsn < *trunc_lsn)
                     || dropped_indexes
                         .get(index_id)
                         .is_some_and(|drop_lsn| frame.lsn < *drop_lsn)
@@ -717,11 +759,14 @@ pub fn recover(
             _ => continue,
         };
 
-        // The atomic drop record retires the whole table, including slot
-        // changes that were never written to its data pages.
+        // Atomic drop / truncate records retire the table's old pages, including slot
+        // changes that were never written to those data pages.
         if dropped_tables
             .get(&table_id)
             .is_some_and(|drop_lsn| frame.lsn < *drop_lsn)
+            || truncated_tables
+                .get(&table_id)
+                .is_some_and(|trunc_lsn| frame.lsn < *trunc_lsn)
         {
             continue;
         }

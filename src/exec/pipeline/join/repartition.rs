@@ -245,6 +245,7 @@ impl HashJoinProbeOp {
                 "hash_join_fallback_build_block",
                 "hash_join_fallback_tile",
                 "hash_join_fallback_candidates",
+                "join_right_padded_output",
             ],
             || self.step_grace_fallback_funded(task, ctx, emit),
         );
@@ -259,6 +260,44 @@ impl HashJoinProbeOp {
         emit: &mut dyn FnMut(ExecBatch) -> Result<bool>,
     ) -> Result<FlushStatus> {
         let chunk_size = ctx.target_batch_size().max(1);
+        if let Some((next_block, current)) = task.unmatched_build.as_mut() {
+            if current.is_none() {
+                if *next_block == task.build_reader.block_count() {
+                    task.matched_build = Vec::new();
+                    task._matched_build_res = None;
+                    return Ok(FlushStatus::Done);
+                }
+                let batch = Self::read_fallback_build(&task.build_reader, *next_block, ctx)?;
+                *current = Some((batch, 0));
+            }
+            let block_idx = *next_block;
+            let (batch, cursor) = current.as_mut().expect("fallback build block loaded");
+            let left_width = self
+                .output_schema
+                .fields()
+                .len()
+                .saturating_sub(self.state.right_schema.fields().len());
+            let bit_offset = task.build_block_offsets[block_idx];
+            match step_unmatched_right_batch(
+                batch,
+                &task.matched_build,
+                bit_offset,
+                cursor,
+                left_width,
+                &self.output_schema,
+                chunk_size,
+                ctx,
+                emit,
+            )? {
+                FlushStatus::Stopped => return Ok(FlushStatus::Stopped),
+                FlushStatus::Done => {
+                    *current = None;
+                    *next_block += 1;
+                    return Ok(FlushStatus::More);
+                }
+                FlushStatus::More => return Ok(FlushStatus::More),
+            }
+        }
         if task.tile.is_none() {
             let Some((left, _)) =
                 task.input
@@ -271,6 +310,10 @@ impl HashJoinProbeOp {
                         )
                     })?
             else {
+                if self.kind == JoinKind::Full {
+                    task.unmatched_build = Some((0, None));
+                    return Ok(FlushStatus::More);
+                }
                 return Ok(FlushStatus::Done);
             };
             checked_row_count_u32(left.num_rows(), "Grace fallback probe tile")?;
@@ -305,9 +348,18 @@ impl HashJoinProbeOp {
         }
         let tile = task.tile.as_mut().expect("fallback probe tile loaded");
         let reader = &task.build_reader;
+        let matched_build = &mut task.matched_build;
+        let build_block_offsets = &task.build_block_offsets;
         if tile.left_row as usize == tile.left.num_rows() {
             if !tile.candidates.is_empty() {
-                return self.flush_fallback_candidates(tile, reader, ctx, emit);
+                return self.flush_fallback_candidates(
+                    tile,
+                    reader,
+                    matched_build,
+                    build_block_offsets,
+                    ctx,
+                    emit,
+                );
             }
             if self.kind == JoinKind::Single {
                 let keep = self.emit_fallback_single(tile, reader, ctx, emit)?;
@@ -425,7 +477,14 @@ impl HashJoinProbeOp {
                 },
             ));
             if tile.candidates.len() == chunk_size {
-                return self.flush_fallback_candidates(tile, reader, ctx, emit);
+                return self.flush_fallback_candidates(
+                    tile,
+                    reader,
+                    matched_build,
+                    build_block_offsets,
+                    ctx,
+                    emit,
+                );
             }
         }
         Ok(FlushStatus::More)
@@ -459,10 +518,13 @@ impl HashJoinProbeOp {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn flush_fallback_candidates(
         &self,
         tile: &mut GraceFallbackTile,
         reader: &RunFileReader,
+        matched_build: &mut [u8],
+        build_block_offsets: &[usize],
         ctx: &ExecContext<'_>,
         emit: &mut dyn FnMut(ExecBatch) -> Result<bool>,
     ) -> Result<FlushStatus> {
@@ -494,8 +556,16 @@ impl HashJoinProbeOp {
             // Outputs aliasing the gathered build rows keep their charge (`F-003`).
             ExecBatch::new(right).attach_reservation(gathered_memory)
         };
-        let mut eval =
-            self.fallback_evaluator(&tile.left, &right, std::mem::take(&mut tile.acc), ctx);
+        let mut matched_local = if self.kind == JoinKind::Full && !matched_build.is_empty() {
+            vec![0u8; right.num_rows().div_ceil(8)]
+        } else {
+            Vec::new()
+        };
+        let mut eval = self
+            .fallback_evaluator(&tile.left, &right, std::mem::take(&mut tile.acc), ctx)
+            .with_matched_right(
+                (!matched_local.is_empty()).then_some(matched_local.as_mut_slice()),
+            );
         let mut keep = true;
         for (index, &(left, hit)) in candidates.iter().enumerate() {
             let r = if same_block { hit.row } else { index as u32 };
@@ -510,7 +580,19 @@ impl HashJoinProbeOp {
         if keep {
             keep = eval.flush_candidates(emit)?;
         }
-        if let JoinAccState::Single { first_match } = &mut eval.acc.state {
+        let mut acc = eval.acc;
+        if !matched_local.is_empty() {
+            for (index, &(_, hit)) in candidates.iter().enumerate() {
+                let local_r = if same_block { hit.row as usize } else { index };
+                if bit_get(&matched_local, local_r) {
+                    bit_set(
+                        matched_build,
+                        build_block_offsets[hit.block] + hit.row as usize,
+                    );
+                }
+            }
+        }
+        if let JoinAccState::Single { first_match } = &mut acc.state {
             for (index, &(left, hit)) in candidates.iter().enumerate() {
                 let slot = &mut first_match[left as usize];
                 let block_slot = &mut tile.single_match_blocks[left as usize];
@@ -521,7 +603,7 @@ impl HashJoinProbeOp {
                 }
             }
         }
-        tile.acc = eval.acc;
+        tile.acc = acc;
         tile.candidates.clear();
         Ok(if keep {
             FlushStatus::More

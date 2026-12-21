@@ -19,6 +19,19 @@ pub(super) struct DistinctReductionMemory<'a> {
     pub(super) partial_columns: usize,
 }
 
+pub(super) struct AggBatchEval {
+    /// Evaluated argument columns (length = `active_rows.len()` if filtered, else input batch len).
+    pub(super) args: Vec<ColumnarValue>,
+    /// Active input row indices passing `FILTER`, or `None` when all input rows are active.
+    pub(super) active_rows: Option<Vec<usize>>,
+}
+
+impl AggBatchEval {
+    pub(super) fn active_len(&self, total_rows: usize) -> usize {
+        self.active_rows.as_ref().map_or(total_rows, Vec::len)
+    }
+}
+
 impl HashAggTable {
     pub(super) fn new(group_types: &[DataType], aggs: &[VecAggSpec]) -> Self {
         Self {
@@ -162,7 +175,7 @@ impl HashAggTable {
     pub(super) fn update_distinct_query(
         &mut self,
         groups: &RecordBatch,
-        args: &mut [Option<ColumnarValue>],
+        evals: &mut [AggBatchEval],
         aggs: &[VecAggSpec],
         res: &mut MemoryReservation,
         ctx: &ExecContext<'_>,
@@ -171,17 +184,21 @@ impl HashAggTable {
         let (keys, scratch) =
             replay_row_keys(groups, groups.num_columns(), self.index.kind(), ctx)?;
         let mut payload = 0usize;
-        for ((acc, spec), arg) in self.accs.iter().zip(aggs).zip(args.iter()) {
+        for ((acc, spec), eval) in self.accs.iter().zip(aggs).zip(evals.iter()) {
             if spec.needs_distinct_set() {
                 continue;
             }
-            match (acc, arg) {
+            let active_n = eval.active_len(n);
+            if active_n == 0 {
+                continue;
+            }
+            match (acc, eval.args.as_slice()) {
                 (
                     ColAggAcc::SumF64(sums)
                     | ColAggAcc::Avg {
                         float_sums: sums, ..
                     },
-                    Some(arg),
+                    [arg],
                 ) => {
                     if spec.kind == AggKind::Avg
                         && matches!(
@@ -191,18 +208,41 @@ impl HashAggTable {
                     {
                         continue;
                     }
-                    let new = keys
-                        .new_keys(
-                            |key| self.group_of(key).is_some_and(|gid| sums[gid].is_some()),
-                            |row| columnar_is_valid(arg, row),
-                        )
-                        .count();
+                    let new = match &eval.active_rows {
+                        None => keys
+                            .new_keys(
+                                |key| self.group_of(key).is_some_and(|gid| sums[gid].is_some()),
+                                |row| columnar_is_valid(arg, row),
+                            )
+                            .count(),
+                        Some(active) => {
+                            let mut active_pos = vec![usize::MAX; n];
+                            for (pos, &orig) in active.iter().enumerate() {
+                                active_pos[orig] = pos;
+                            }
+                            keys.new_keys(
+                                |key| self.group_of(key).is_some_and(|gid| sums[gid].is_some()),
+                                |row| {
+                                    let pos = active_pos[row];
+                                    pos != usize::MAX && columnar_is_valid(arg, pos)
+                                },
+                            )
+                            .count()
+                        }
+                    };
                     payload =
                         payload.saturating_add(new.saturating_mul(size_of::<ExactFloatSum>()));
                 }
-                (ColAggAcc::Min(_) | ColAggAcc::Max(_), Some(arg)) => {
-                    for row in 0..n {
+                (ColAggAcc::Min(_) | ColAggAcc::Max(_), [arg]) => {
+                    for row in 0..active_n {
                         payload = payload.saturating_add(columnar_payload_bytes(arg, row));
+                    }
+                }
+                (ColAggAcc::ArgMin(_) | ColAggAcc::ArgMax(_), [arg, key]) => {
+                    for row in 0..active_n {
+                        payload = payload
+                            .saturating_add(columnar_payload_bytes(arg, row))
+                            .saturating_add(columnar_payload_bytes(key, row));
                     }
                 }
                 _ => {}
@@ -212,15 +252,44 @@ impl HashAggTable {
         let gids = self.assign_groups(groups.columns(), &keys)?;
         drop((keys, scratch));
         if !self.needs_distinct_group_presence && aggs.iter().all(VecAggSpec::needs_distinct_set) {
-            self.needs_distinct_group_presence = (0..n).any(|row| {
-                args.iter()
-                    .flatten()
-                    .all(|arg| !columnar_is_valid(arg, row))
-            });
+            let mut row_contributed = vec![false; n];
+            for eval in evals.iter() {
+                let Some(arg) = eval.args.first() else {
+                    continue;
+                };
+                match &eval.active_rows {
+                    None => {
+                        for (row, flag) in row_contributed.iter_mut().enumerate() {
+                            if columnar_is_valid(arg, row) {
+                                *flag = true;
+                            }
+                        }
+                    }
+                    Some(active) => {
+                        for (pos, &orig) in active.iter().enumerate() {
+                            if columnar_is_valid(arg, pos) {
+                                row_contributed[orig] = true;
+                            }
+                        }
+                    }
+                }
+            }
+            self.needs_distinct_group_presence = row_contributed.into_iter().any(|c| !c);
         }
-        for ((acc, spec), arg) in self.accs.iter_mut().zip(aggs).zip(args) {
+        for ((acc, spec), eval) in self.accs.iter_mut().zip(aggs).zip(evals.iter_mut()) {
             if !spec.needs_distinct_set() {
-                acc.update_batch(arg.take(), &gids, n)?;
+                let active_n = eval.active_len(n);
+                if active_n == 0 {
+                    continue;
+                }
+                let args = std::mem::take(&mut eval.args);
+                match &eval.active_rows {
+                    None => acc.update_batch(args, &gids, n)?,
+                    Some(active) => {
+                        let active_gids: Vec<usize> = active.iter().map(|&r| gids[r]).collect();
+                        acc.update_batch(args, &active_gids, active_n)?;
+                    }
+                }
             }
         }
         let live = self.replay_live_bytes();
@@ -398,14 +467,14 @@ impl HashAggTable {
     }
 
     pub(super) fn replay_fixed_bytes(&self, groups: usize) -> usize {
-        // The index, and one slot in each group/aggregate column. 48 bytes covers each
-        // aggregate's fixed slot, including the optional float-sum pointer and the
-        // integer/count columns of AVG. The float-sum allocation is charged as replay payload.
+        // The index, and one slot in each group/aggregate column. 64 bytes covers each
+        // aggregate's fixed slot, including AVG and two-column ARG_MIN/ARG_MAX states.
+        // Variable-width strings/bytes and float-sum boxes are charged as replay payload.
         let per_group = self
             .group_cols
             .len()
             .saturating_mul(24)
-            .saturating_add(self.accs.len().saturating_mul(48));
+            .saturating_add(self.accs.len().saturating_mul(64));
         self.index
             .fixed_bytes(groups)
             .saturating_add(id_capacity(groups).saturating_mul(per_group))
@@ -460,7 +529,10 @@ impl HashAggTable {
         let mut float_scratch = 0;
         for acc in &self.accs {
             match acc {
-                ColAggAcc::Min(_) | ColAggAcc::Max(_) => {
+                ColAggAcc::Min(_)
+                | ColAggAcc::Max(_)
+                | ColAggAcc::ArgMin(_)
+                | ColAggAcc::ArgMax(_) => {
                     payload = payload.saturating_add(acc.replay_payload_bytes());
                 }
                 ColAggAcc::SumF64(sums)

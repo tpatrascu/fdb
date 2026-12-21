@@ -164,10 +164,11 @@ impl Lowerer {
                         &mut work,
                         &mut scopes,
                         &result.1,
-                        sel.filter
-                            .iter()
-                            .chain(&sel.group_by)
-                            .chain(sel.aggregates.iter().filter_map(|a| a.arg.as_ref())),
+                        sel.filter.iter().chain(&sel.group_by).chain(
+                            sel.aggregates
+                                .iter()
+                                .flat_map(|a| a.args.iter().chain(a.filter.as_ref())),
+                        ),
                     );
                     results.push(result);
                 }

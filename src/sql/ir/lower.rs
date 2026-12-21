@@ -355,20 +355,26 @@ impl Lowerer {
 
         for j in &from.joins {
             let (right_node, right_cols) = self.lower_relation(&j.right, outer_scopes)?;
-            if j.kind == JoinKind::Left {
-                // Right-side columns become nullable after a LEFT JOIN.
+            let left_len = combined_cols.len();
+            if j.right_outer || j.kind == JoinKind::Full {
+                // Left-side columns become nullable after RIGHT or FULL OUTER JOIN.
+                for &lc in &combined_cols[..left_len] {
+                    self.graph.cols[lc.0 as usize].nullable = true;
+                }
+            }
+            if (!j.right_outer && j.kind == JoinKind::Left) || j.kind == JoinKind::Full {
+                // Right-side columns become nullable after LEFT or FULL OUTER JOIN.
                 for &rc in &right_cols {
                     self.graph.cols[rc.0 as usize].nullable = true;
                 }
             }
-            let left_len = combined_cols.len();
             combined_cols.extend_from_slice(&right_cols);
 
             if let Some(ref on_hir) = j.on
                 && hir_contains_subquery(on_hir)
             {
-                match j.kind {
-                    JoinKind::Inner | JoinKind::Cross => {
+                match (j.kind, j.right_outer) {
+                    (JoinKind::Inner | JoinKind::Cross, false) => {
                         let mut hir_conjuncts = Vec::new();
                         split_hir_conjuncts(on_hir, &mut hir_conjuncts);
                         let mut pure_residual = Vec::new();
@@ -434,7 +440,7 @@ impl Lowerer {
                             });
                         }
                     }
-                    JoinKind::Left => {
+                    (JoinKind::Left, false) => {
                         // Rewrite `A LEFT JOIN B ON P(a, b)` with subqueries in `P` as
                         // `Apply(Left, A, Filter(P'(a, b), B))`, where `A` is pushed as a
                         // depth-1 outer scope and `B` is the local depth-0 scope.
@@ -465,9 +471,14 @@ impl Lowerer {
                             correlated_cols: corr,
                         });
                     }
-                    other => {
+                    (other, is_right) => {
+                        let label = if is_right {
+                            "Right".to_string()
+                        } else {
+                            format!("{other:?}")
+                        };
                         return Err(Error::SqlPlan(format!(
-                            "subqueries are not supported in {other:?} JOIN ON"
+                            "subqueries are not supported in {label} JOIN ON"
                         )));
                     }
                 }
@@ -494,6 +505,36 @@ impl Lowerer {
                 } else {
                     kept_residual.push(pred);
                 }
+            }
+
+            if j.right_outer {
+                // Normalize `A RIGHT OUTER JOIN B ON P` to `Project(A.*, B.*)(B LEFT JOIN A ON P)`.
+                let swapped_eq: Vec<JoinEqKey> = eq_keys
+                    .into_iter()
+                    .map(|k| JoinEqKey {
+                        left: k.right,
+                        right: k.left,
+                        null_safe: k.null_safe,
+                    })
+                    .collect();
+                let swapped_join = self.graph.add_node(RelNode::Join {
+                    left: right_node,
+                    right: left_node,
+                    kind: JoinKind::Left,
+                    mark_col: None,
+                    eq_keys: swapped_eq,
+                    residual: kept_residual,
+                    range_pred: None,
+                });
+                let reorder_exprs: Vec<(ColId, MirExpr)> = combined_cols
+                    .iter()
+                    .map(|&c| (c, MirExpr::Col(c)))
+                    .collect();
+                left_node = self.graph.add_node(RelNode::Project {
+                    input: swapped_join,
+                    exprs: reorder_exprs,
+                });
+                continue;
             }
 
             let range_pred = if j.kind == JoinKind::Asof {
@@ -806,13 +847,22 @@ impl Lowerer {
             }
         }
 
-        // Lower aggregate arguments (extracting any subqueries inside agg args first).
+        // Lower aggregate arguments and FILTER predicates (extracting any subqueries first).
         let mut mir_aggs: Vec<(ColId, MirAggExpr)> = Vec::with_capacity(aggregates.len());
         for (i, agg) in aggregates.iter().enumerate() {
-            let mir_arg = agg
-                .arg
+            let mut mir_args = Vec::with_capacity(agg.args.len());
+            for a in &agg.args {
+                mir_args.push(self.lower_expr_with_subqueries(
+                    a,
+                    &mut input,
+                    cur_cols,
+                    outer_scopes,
+                )?);
+            }
+            let mir_filter = agg
+                .filter
                 .as_ref()
-                .map(|a| self.lower_expr_with_subqueries(a, &mut input, cur_cols, outer_scopes))
+                .map(|f| self.lower_expr_with_subqueries(f, &mut input, cur_cols, outer_scopes))
                 .transpose()?;
             let nullable = !matches!(
                 agg.kind,
@@ -825,7 +875,8 @@ impl Lowerer {
                 cid,
                 MirAggExpr {
                     kind: agg.kind,
-                    arg: mir_arg,
+                    args: mir_args,
+                    filter: mir_filter,
                     distinct: agg.distinct,
                     output_type: agg.output_type,
                 },
@@ -2175,6 +2226,7 @@ fn shift_select_for_left_apply(
             .iter()
             .map(|j| BoundJoin {
                 kind: j.kind,
+                right_outer: j.right_outer,
                 right: shift_relation_for_left_apply(&j.right, left_len, cur_depth),
                 on: j
                     .on
@@ -2204,8 +2256,13 @@ fn shift_select_for_left_apply(
             .iter()
             .map(|a| HirAggregate {
                 kind: a.kind,
-                arg: a
-                    .arg
+                args: a
+                    .args
+                    .iter()
+                    .map(|e| shift_on_hir_for_left_apply(e, left_len, cur_depth))
+                    .collect(),
+                filter: a
+                    .filter
                     .as_ref()
                     .map(|e| shift_on_hir_for_left_apply(e, left_len, cur_depth)),
                 distinct: a.distinct,

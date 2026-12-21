@@ -820,3 +820,288 @@ fn timestamp_duration_arithmetic_buffer_reuse_offsets_and_short_circuit() {
         assert_scalar_vec_batch_equiv(&dyn_expr, &dyn_vec, &full, &rows, &[]);
     }
 }
+
+#[test]
+fn math_functions_and_greatest_least_scalar_vector_parity() {
+    let unary_math = [
+        ScalarFunc::Sqrt,
+        ScalarFunc::Cbrt,
+        ScalarFunc::Exp,
+        ScalarFunc::Ln,
+        ScalarFunc::Log10,
+        ScalarFunc::Log2,
+        ScalarFunc::Floor,
+        ScalarFunc::Ceil,
+        ScalarFunc::Round,
+        ScalarFunc::Trunc,
+        ScalarFunc::Sign,
+        ScalarFunc::Degrees,
+        ScalarFunc::Radians,
+    ];
+
+    // All 9 DataTypes (including non-numeric errors, NULLs, extremes).
+    for dt in TYPES {
+        let schema = [("x", dt, true)];
+        let mut values = samples(dt);
+        if dt == DataType::Float64 {
+            values.extend([
+                Value::Float64(f64::NAN),
+                Value::Float64(f64::INFINITY),
+                Value::Float64(f64::NEG_INFINITY),
+                Value::Float64(-2.5),
+                Value::Float64(2.5),
+                Value::Float64(3.5),
+                Value::Float64(123.456),
+            ]);
+        } else if dt == DataType::Float32 {
+            values.extend([
+                Value::Float32(f32::NAN),
+                Value::Float32(f32::INFINITY),
+                Value::Float32(f32::NEG_INFINITY),
+                Value::Float32(-2.5),
+                Value::Float32(2.5),
+            ]);
+        }
+        let rows: Vec<_> = values.into_iter().map(|v| vec![v]).collect();
+        let x = col(0, "x", dt);
+        for func in unary_math {
+            assert_scalar_vec_equiv(&function(func, vec![x.clone()]), &schema, &rows, &[]);
+        }
+        // PI() zero-arg
+        assert_scalar_vec_equiv(&function(ScalarFunc::Pi, vec![]), &schema, &rows, &[]);
+    }
+
+    // Binary math functions (Power, LogBase, Mod) and 2-arg Round / Trunc across numeric pairs.
+    let num_types = [
+        DataType::Int32,
+        DataType::Int64,
+        DataType::UInt64,
+        DataType::Float32,
+        DataType::Float64,
+    ];
+    for ta in num_types {
+        let lhs_vals = match ta {
+            DataType::Int32 => vec![
+                Value::Int32(i32::MIN),
+                Value::Int32(-25),
+                Value::Int32(-1),
+                Value::Int32(0),
+                Value::Int32(2),
+                Value::Int32(25),
+                Value::Int32(i32::MAX),
+                Value::Null,
+            ],
+            DataType::Int64 => vec![
+                Value::Int64(i64::MIN),
+                Value::Int64(-25),
+                Value::Int64(-1),
+                Value::Int64(0),
+                Value::Int64(2),
+                Value::Int64(25),
+                Value::Int64(i64::MAX),
+                Value::Null,
+            ],
+            DataType::UInt64 => vec![
+                Value::UInt64(0),
+                Value::UInt64(1),
+                Value::UInt64(25),
+                Value::UInt64(u64::MAX),
+                Value::Null,
+            ],
+            DataType::Float32 => vec![
+                Value::Float32(-2.5),
+                Value::Float32(-0.0),
+                Value::Float32(0.0),
+                Value::Float32(1.0),
+                Value::Float32(2.5),
+                Value::Float32(f32::NAN),
+                Value::Float32(f32::INFINITY),
+                Value::Null,
+            ],
+            DataType::Float64 => vec![
+                Value::Float64(-2.5),
+                Value::Float64(-0.0),
+                Value::Float64(0.0),
+                Value::Float64(1.0),
+                Value::Float64(2.5),
+                Value::Float64(123.456),
+                Value::Float64(f64::NAN),
+                Value::Float64(f64::INFINITY),
+                Value::Null,
+            ],
+            _ => unreachable!(),
+        };
+        for tb in num_types {
+            let rhs_vals = match tb {
+                DataType::Int32 => vec![
+                    Value::Int32(-2),
+                    Value::Int32(-1),
+                    Value::Int32(0),
+                    Value::Int32(1),
+                    Value::Int32(2),
+                    Value::Null,
+                ],
+                DataType::Int64 => vec![
+                    Value::Int64(-20),
+                    Value::Int64(-1),
+                    Value::Int64(0),
+                    Value::Int64(1),
+                    Value::Int64(2),
+                    Value::Null,
+                ],
+                DataType::UInt64 => vec![
+                    Value::UInt64(0),
+                    Value::UInt64(1),
+                    Value::UInt64(2),
+                    Value::UInt64(u64::MAX),
+                    Value::Null,
+                ],
+                DataType::Float32 => vec![
+                    Value::Float32(-1.5),
+                    Value::Float32(0.0),
+                    Value::Float32(1.0),
+                    Value::Float32(2.0),
+                    Value::Null,
+                ],
+                DataType::Float64 => vec![
+                    Value::Float64(-1.5),
+                    Value::Float64(0.0),
+                    Value::Float64(1.0),
+                    Value::Float64(2.0),
+                    Value::Float64(f64::NAN),
+                    Value::Null,
+                ],
+                _ => unreachable!(),
+            };
+            let rows = paired_rows(&lhs_vals, &rhs_vals);
+            let schema = [("a", ta, true), ("b", tb, true)];
+            let a = col(0, "a", ta);
+            let b = col(1, "b", tb);
+            for func in [
+                ScalarFunc::Power,
+                ScalarFunc::LogBase,
+                ScalarFunc::Mod,
+                ScalarFunc::Round,
+                ScalarFunc::Trunc,
+            ] {
+                assert_scalar_vec_equiv(
+                    &function(func, vec![a.clone(), b.clone()]),
+                    &schema,
+                    &rows,
+                    &[],
+                );
+            }
+        }
+    }
+
+    // GREATEST and LEAST across homogeneous, mixed numeric, NULL-only, and NaN/signed-zero inputs.
+    for dt in TYPES {
+        let vals = samples(dt);
+        let first = BoundExpr::Literal(vals[0].clone());
+        let last = BoundExpr::Literal(vals[vals.len() - 1].clone()); // NULL
+        let rows = paired_rows(&vals, &vals);
+        let schema = [("a", dt, true), ("b", dt, true)];
+        let a = col(0, "a", dt);
+        let b = col(1, "b", dt);
+        for func in [ScalarFunc::Greatest, ScalarFunc::Least] {
+            assert_scalar_vec_equiv(
+                &function(
+                    func,
+                    vec![a.clone(), b.clone(), first.clone(), last.clone()],
+                ),
+                &schema,
+                &rows,
+                &[],
+            );
+        }
+    }
+
+    // Mixed numeric GREATEST / LEAST + CASE active-row guarding over domain-invalid math inputs.
+    let guard_schema = [("x", DataType::Float64, true), ("n", DataType::Int32, true)];
+    let guard_rows = vec![
+        vec![Value::Float64(-4.0), Value::Int32(10)],
+        vec![Value::Float64(0.0), Value::Int32(0)],
+        vec![Value::Float64(9.0), Value::Int32(2)],
+        vec![Value::Float64(-0.0), Value::Null],
+        vec![Value::Float64(f64::NAN), Value::Int32(5)],
+        vec![Value::Null, Value::Null],
+    ];
+    let guarded_sqrt = BoundExpr::Case {
+        operand: None,
+        when_then: vec![(
+            binary(
+                col(0, "x", DataType::Float64),
+                BinaryOp::Ge,
+                BoundExpr::Literal(Value::Float64(0.0)),
+            ),
+            function(ScalarFunc::Sqrt, vec![col(0, "x", DataType::Float64)]),
+        )],
+        else_expr: Some(Box::new(BoundExpr::Literal(Value::Null))),
+    };
+    let guarded_ln = BoundExpr::Case {
+        operand: None,
+        when_then: vec![(
+            binary(
+                col(0, "x", DataType::Float64),
+                BinaryOp::Gt,
+                BoundExpr::Literal(Value::Float64(0.0)),
+            ),
+            function(ScalarFunc::Ln, vec![col(0, "x", DataType::Float64)]),
+        )],
+        else_expr: Some(Box::new(BoundExpr::Literal(Value::Null))),
+    };
+    let mixed_greatest = function(
+        ScalarFunc::Greatest,
+        vec![
+            col(0, "x", DataType::Float64),
+            col(1, "n", DataType::Int32),
+            BoundExpr::Literal(Value::Null),
+        ],
+    );
+    let mixed_least = function(
+        ScalarFunc::Least,
+        vec![
+            col(0, "x", DataType::Float64),
+            col(1, "n", DataType::Int32),
+            BoundExpr::Literal(Value::Null),
+        ],
+    );
+    for expr in [guarded_sqrt, guarded_ln] {
+        assert_scalar_vec_equiv(&expr, &guard_schema, &guard_rows, &[]);
+    }
+    // Mixed lossless-unifiable GREATEST / LEAST (`Float64` + `Int32` -> unified `Float64` at top-level
+    // projection, exact row types inside nested expressions just like `CASE` / `COALESCE`).
+    let guard_batch =
+        rows_to_record_batch(&arrow_schema_from_types(&guard_schema), &guard_rows).unwrap();
+    for expr in [mixed_greatest, mixed_least] {
+        let vec_expr = VecExpr::from_bound(&expr);
+        let projected = vec_expr.eval(&guard_batch, &[]).unwrap();
+        let exact = vec_expr.eval_non_empty(&guard_batch, &[]).unwrap();
+        for (i, row) in guard_rows.iter().enumerate() {
+            let scalar = eval_expr(&expr, row, &[]).unwrap();
+            assert_eq!(scalar.as_ord(), OrdValue(exact.value_at(i).unwrap()));
+            let coerced = coerce_value(scalar, DataType::Float64).unwrap();
+            assert_eq!(coerced.as_ord(), OrdValue(projected.value_at(i).unwrap()));
+        }
+    }
+    // Non-lossless mixed numeric (`Int64` + `UInt64`) preserves exact row values in both paths.
+    let i64_u64_schema = [("a", DataType::Int64, true), ("b", DataType::UInt64, true)];
+    let i64_u64_rows = vec![
+        vec![Value::Int64(-5), Value::UInt64(10)],
+        vec![Value::Int64(i64::MAX), Value::UInt64(u64::MAX)],
+        vec![Value::Int64(42), Value::Null],
+        vec![Value::Null, Value::UInt64(0)],
+        vec![Value::Null, Value::Null],
+    ];
+    for func in [ScalarFunc::Greatest, ScalarFunc::Least] {
+        assert_scalar_vec_equiv(
+            &function(
+                func,
+                vec![col(0, "a", DataType::Int64), col(1, "b", DataType::UInt64)],
+            ),
+            &i64_u64_schema,
+            &i64_u64_rows,
+            &[],
+        );
+    }
+}

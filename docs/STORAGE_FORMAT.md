@@ -413,7 +413,7 @@ Sequential stream of CRC32C-checksummed frames:
 | 4      | 4    | `crc32c`      | CRC32C of bytes `8..32 + payload_len` |
 | 8      | 8    | `lsn`         | Monotonic Log Sequence Number |
 | 16     | 8    | `txn_id`      | Originating `TxnId` (`0` for system/checkpoint/SMO/DDL) |
-| 24     | 1    | `record_type` | `WalRecordType` discriminator (`1..=18`) |
+| 24     | 1    | `record_type` | `WalRecordType` discriminator (`1..=19`) |
 | 25     | 3    | `reserved`    | Zero |
 | 28     | 4    | `payload_len` | Length of serialized record payload |
 | 32     | `payload_len` | `payload` | Record-specific binary payload |
@@ -443,8 +443,9 @@ Sequential stream of CRC32C-checksummed frames:
 | 16 | `TxnCommit` | `txn_id: u64`, `commit_ts: u64` |
 | 17 | `TxnAbort` | `txn_id: u64` |
 | 18 | `Checkpoint` | `checkpoint_lsn: u64`, `next_txn_id: u64`, `next_commit_ts: u64`, `committed_head: u64`, `cdc_flushed_commit_ts: u64`, `committed_count: u32`, `[(txn_id: u64, commit_ts: u64); committed_count]`, `aborted_count: u32`, `[txn_id: u64; aborted_count]` |
+| 19 | `TruncateTable` | `table_id: u32`, `catalog_image_len: u32`, catalog image (with fresh empty root pages and `next_row_id = 1`), and a retired-page list (`page_encoding: u8`, `0` = list, `1` = bitmap) of retired pre-truncate table, overflow, and index pages |
 
-Records 6, 8 and 12 share one **retired-page list** encoding (`encode_drop_page_list` /
+Records 6, 8, 12, and 19 share one **retired-page list** encoding (`encode_drop_page_list` /
 `decode_drop_page_list` in [`wal/record.rs`](../src/wal/record.rs)). A leading `page_encoding: u8`
 selects between two shapes:
 

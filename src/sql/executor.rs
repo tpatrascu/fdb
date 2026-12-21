@@ -18,14 +18,17 @@ use crate::exec::pipeline::plan::{
     PipelinePlan, execute_pipeline_plan_to_rows, open_pipeline_plan_stream,
 };
 use crate::exec::pipeline::{ExecContext, PipelineBatchIter};
-use crate::exec::{AtomicExecutionStats, ExecutionStats};
+use crate::exec::spill::MemoryManager;
+use crate::exec::{AtomicExecutionStats, ExecutionConfig, ExecutionStats};
 use crate::sql::SqlResult;
 use crate::sql::binder::{
     BoundAlterDatabaseCdc, BoundCdcDbOption, BoundConflictAction, BoundConflictTarget,
     BoundOnConflict, BoundRetentionAction, BoundRetentionFieldUpdate, BoundReturning,
+    BoundSetValue,
 };
 use crate::sql::expr::{BoundExpr, eval_expr, eval_predicate};
 use crate::sql::planner::PhysicalPlan;
+use crate::sql::settings::{SessionExecSettings, SessionSettings, SettingKey};
 use crate::sql::types::{ColumnMeta, coerce_value, format_value, row_id_comparison_pivot};
 use crate::sql::views::{create_dbsp_materialized_view, view_columns};
 use crate::types::{DataType, IndexId, RowId, TableId, TableSchema, Value};
@@ -194,6 +197,12 @@ pub struct SqlBatchStream<'a> {
     inner: StreamInner,
     txn: StreamTxn<'a>,
     db: Arc<Database>,
+    /// Effective per-statement execution config (reflects session `worker_threads` / memory cap).
+    exec_config: ExecutionConfig,
+    /// Effective per-statement memory manager (DB manager or parent-backed child manager).
+    memory: Arc<MemoryManager>,
+    /// Execution-time session settings snapshot captured at stream open.
+    session_settings: SessionExecSettings,
     /// Re-checked before every pipeline batch, because the stream can outlive the DDL that
     /// invalidates it. See [`PreparedStamps`].
     stamps: PreparedStamps,
@@ -234,16 +243,18 @@ impl<'a> SqlBatchStream<'a> {
                     Ok(txn) => txn,
                     Err(e) => return self.finish(Some(e)),
                 };
-                let ctx = ExecContext::new_with_query_id(
+                let ctx = ExecContext::new_with_session(
                     &self.db,
                     txn,
                     &self.params,
-                    &self.db.config().exec,
+                    &self.exec_config,
                     &self.stats,
                     self.cancelled.flag(),
                     *query_id,
+                    Arc::clone(&self.memory),
+                    self.session_settings,
                 );
-                let account = Some(Arc::clone(self.db.memory_manager()));
+                let account = Some(Arc::clone(&self.memory));
                 match crate::stack::charging(account, || iter.next_batch(&ctx)) {
                     Ok(Some(batch)) => match align_batch_schema(batch, &self.schema) {
                         Ok(aligned) => Some(Ok(aligned)),
@@ -329,6 +340,7 @@ fn align_batch_schema(batch: ExecBatch, target_schema: &SchemaRef) -> Result<Exe
 pub fn execute_plan(
     db: &Arc<Database>,
     active_txn: &mut Option<OwnedTransaction>,
+    settings: &mut SessionSettings,
     plan: &PhysicalPlan,
     params: &[Value],
     last_stats: &mut ExecutionStats,
@@ -348,6 +360,7 @@ pub fn execute_plan(
                 ));
             }
             *active_txn = Some(db.begin_owned_txn());
+            settings.enter_txn();
             Ok(SqlResult::CommandOk {
                 tag: "BEGIN".into(),
             })
@@ -356,6 +369,7 @@ pub fn execute_plan(
             let Some(txn) = active_txn.take() else {
                 return Err(Error::SqlExec("no active transaction to COMMIT".into()));
             };
+            settings.leave_txn();
             let commit_stats = AtomicExecutionStats::default();
             let ts = txn.commit_with_stats(&commit_stats)?;
             *last_stats = commit_stats.snapshot();
@@ -367,11 +381,34 @@ pub fn execute_plan(
             let Some(txn) = active_txn.take() else {
                 return Err(Error::SqlExec("no active transaction to ROLLBACK".into()));
             };
+            settings.leave_txn();
             txn.abort()?;
             Ok(SqlResult::CommandOk {
                 tag: "ROLLBACK".into(),
             })
         }
+
+        // --- Session settings (allowed inside explicit transactions) ---
+        PhysicalPlan::SetSetting { key, local, value } => {
+            match value {
+                BoundSetValue::Default => settings.set_default(*key, *local),
+                BoundSetValue::Expr(expr) => {
+                    let val = eval_expr(expr, &[], params)?;
+                    settings.set(*key, &val, *local)?;
+                }
+            }
+            Ok(SqlResult::CommandOk { tag: "SET".into() })
+        }
+        PhysicalPlan::ResetSetting { key } => {
+            match key {
+                Some(k) => settings.reset(*k),
+                None => settings.reset_all(),
+            }
+            Ok(SqlResult::CommandOk {
+                tag: "RESET".into(),
+            })
+        }
+        PhysicalPlan::ShowSetting { key } => Ok(show_settings_result(settings, *key)),
 
         // --- Metadata / Explain ---
         PhysicalPlan::Explain(inner) => {
@@ -503,6 +540,102 @@ pub fn execute_plan(
             }
             Ok(SqlResult::CommandOk {
                 tag: "CREATE TABLE".into(),
+            })
+        }
+        PhysicalPlan::CreateTableAs {
+            name,
+            columns,
+            plan,
+            if_not_exists,
+            with_data,
+        } => {
+            ensure_no_open_txn(active_txn, "CREATE TABLE")?;
+            if db.table_exists(name) {
+                if *if_not_exists {
+                    return Ok(SqlResult::CommandOk {
+                        tag: "CREATE TABLE".into(),
+                    });
+                }
+                return Err(Error::TableAlreadyExists(name.clone()));
+            }
+            if db.get_view(name).is_some() {
+                return Err(Error::SqlPlan(format!(
+                    "a materialized view named '{name}' already exists"
+                )));
+            }
+            if !*with_data {
+                db.create_table(name.clone(), columns.clone())?;
+                return Ok(SqlResult::CommandOk {
+                    tag: "CREATE TABLE".into(),
+                });
+            }
+
+            // Materialize the query first under a read-only snapshot so query errors leave no
+            // partial table and no read transaction overlaps with table creation DDL.
+            let (raw_rows, stats) = {
+                let guard = ReadOnlyGuard::new(db.begin_owned_txn());
+                let res = run_pipeline_to_rows(db, guard.require_txn()?, settings, plan, params);
+                let pair = res?;
+                guard.finish()?;
+                pair
+            };
+            *last_stats = stats;
+
+            // Validate & coerce all rows before creating the table.
+            let mut coerced_rows = Vec::with_capacity(raw_rows.len());
+            for row in raw_rows {
+                if row.len() != columns.len() {
+                    return Err(Error::SqlExec(format!(
+                        "CREATE TABLE ... AS query returned {} columns, expected {}",
+                        row.len(),
+                        columns.len()
+                    )));
+                }
+                let mut out = Vec::with_capacity(columns.len());
+                for (val, col) in row.into_iter().zip(columns.iter()) {
+                    let coerced = coerce_value(val, col.data_type)?;
+                    coerced.validate_for_column(col)?;
+                    out.push(coerced);
+                }
+                coerced_rows.push(out);
+            }
+
+            let tid = db.create_table(name.clone(), columns.clone())?;
+            if !coerced_rows.is_empty() {
+                let mut txn = db.begin_owned_txn();
+                let insert_res: Result<()> = (|| {
+                    for row in coerced_rows {
+                        txn.insert(tid, row)?;
+                    }
+                    Ok(())
+                })();
+                match insert_res {
+                    Ok(()) => {
+                        let commit_stats = AtomicExecutionStats::default();
+                        if let Err(err) = txn.commit_with_stats(&commit_stats) {
+                            let _ = db.drop_table(name);
+                            return Err(err);
+                        }
+                        last_stats.spine_compactions = last_stats
+                            .spine_compactions
+                            .saturating_add(commit_stats.snapshot().spine_compactions);
+                    }
+                    Err(err) => {
+                        let _ = txn.abort();
+                        let _ = db.drop_table(name);
+                        return Err(err);
+                    }
+                }
+            }
+            Ok(SqlResult::CommandOk {
+                tag: "CREATE TABLE".into(),
+            })
+        }
+        PhysicalPlan::Truncate { tables } => {
+            ensure_no_open_txn(active_txn, "TRUNCATE")?;
+            db.truncate_tables(tables)?;
+            Ok(SqlResult::CommandOk {
+                tag: "TRUNCATE TABLE".into(),
             })
         }
         PhysicalPlan::CreateIndex {
@@ -988,10 +1121,11 @@ pub fn execute_plan(
         // --- Read Queries (Autocommit uses zero-WAL ReadOnlyGuard) ---
         PhysicalPlan::PointGet { .. } | PhysicalPlan::Query { .. } => {
             if let Some(txn) = active_txn.as_ref() {
-                execute_read_plan(db, txn, plan, params, last_stats)
+                execute_read_plan(db, txn, settings, plan, params, last_stats)
             } else {
                 let guard = ReadOnlyGuard::new(db.begin_owned_txn());
-                let res = execute_read_plan(db, guard.require_txn()?, plan, params, last_stats);
+                let res =
+                    execute_read_plan(db, guard.require_txn()?, settings, plan, params, last_stats);
                 if res.is_ok() {
                     guard.finish()?;
                 }
@@ -1004,13 +1138,17 @@ pub fn execute_plan(
         | PhysicalPlan::InsertSelect { .. }
         | PhysicalPlan::PointUpdate { .. }
         | PhysicalPlan::ScanUpdate { .. }
+        | PhysicalPlan::JoinUpdate { .. }
         | PhysicalPlan::PointDelete { .. }
-        | PhysicalPlan::ScanDelete { .. } => {
+        | PhysicalPlan::ScanDelete { .. }
+        | PhysicalPlan::JoinDelete { .. } => {
             if let Some(txn) = active_txn.as_mut() {
-                txn.write_statement(|txn| execute_write_plan(db, txn, plan, params, last_stats))
+                txn.write_statement(|txn| {
+                    execute_write_plan(db, txn, settings, plan, params, last_stats)
+                })
             } else {
                 let mut txn = db.begin_owned_txn();
-                let res = execute_write_plan(db, &mut txn, plan, params, last_stats);
+                let res = execute_write_plan(db, &mut txn, settings, plan, params, last_stats);
                 match res {
                     Ok(result) => {
                         let commit_stats = AtomicExecutionStats::default();
@@ -1030,6 +1168,41 @@ pub fn execute_plan(
     }
 }
 
+fn show_settings_result(settings: &SessionSettings, key: Option<SettingKey>) -> SqlResult {
+    match key {
+        Some(k) => SqlResult::Query {
+            columns: vec![
+                ColumnMeta::new("name", DataType::VarChar, false),
+                ColumnMeta::new("value", DataType::VarChar, true),
+            ],
+            rows: vec![vec![
+                Value::VarChar(k.name().to_string()),
+                settings.get(k).to_show_value(),
+            ]],
+        },
+        None => {
+            let rows = SettingKey::ALL
+                .iter()
+                .map(|&k| {
+                    vec![
+                        Value::VarChar(k.name().to_string()),
+                        settings.get(k).to_show_value(),
+                        Value::VarChar(k.description().to_string()),
+                    ]
+                })
+                .collect();
+            SqlResult::Query {
+                columns: vec![
+                    ColumnMeta::new("name", DataType::VarChar, false),
+                    ColumnMeta::new("value", DataType::VarChar, true),
+                    ColumnMeta::new("description", DataType::VarChar, false),
+                ],
+                rows,
+            }
+        }
+    }
+}
+
 /// Open a lazy vectorized [`SqlBatchStream`] over a read-only `PhysicalPlan`.
 ///
 /// `cancel` governs both the eager upstream-breaker phase run here (sorts, hash builds, spooled
@@ -1038,6 +1211,7 @@ pub fn execute_plan(
 pub fn execute_plan_stream<'a>(
     db: &Arc<Database>,
     active_txn: &'a Option<OwnedTransaction>,
+    settings: &SessionSettings,
     plan: &PhysicalPlan,
     stamps: PreparedStamps,
     params: &[Value],
@@ -1046,6 +1220,9 @@ pub fn execute_plan_stream<'a>(
     if let Some(txn) = active_txn.as_ref() {
         txn.ensure_active()?;
     }
+    let exec_config = settings.effective_exec_config(&db.config().exec);
+    let memory = settings.effective_memory_manager(db.memory_manager(), &db.config().exec);
+    let session_settings = settings.exec_settings();
 
     match plan {
         PhysicalPlan::Query {
@@ -1058,22 +1235,29 @@ pub fn execute_plan_stream<'a>(
             };
             let stats = AtomicExecutionStats::default();
             let inner = {
-                let ctx = ExecContext::new(
+                let query_id = db.spill_manager().alloc_query_id();
+                let ctx = ExecContext::new_with_session(
                     db,
                     txn.require_txn()?,
                     params,
-                    &db.config().exec,
+                    &exec_config,
                     &stats,
                     cancel.flag(),
+                    query_id,
+                    Arc::clone(&memory),
+                    session_settings,
                 );
                 cancel.watch_relief(&ctx);
                 StreamInner::Pipeline {
                     iter: Box::new(open_pipeline_plan_stream(pipe_plan, &ctx)?),
-                    query_id: ctx.query_id(),
+                    query_id,
                 }
             };
             Ok(SqlBatchStream {
                 db: Arc::clone(db),
+                exec_config,
+                memory,
+                session_settings,
                 txn,
                 stamps,
                 params: params.to_vec(),
@@ -1090,8 +1274,14 @@ pub fn execute_plan_stream<'a>(
                 None => StreamTxn::Owned(Box::new(ReadOnlyGuard::new(db.begin_owned_txn()))),
             };
             let mut stats_val = ExecutionStats::default();
-            let SqlResult::Query { columns, rows } =
-                execute_read_plan(db, txn.require_txn()?, plan, params, &mut stats_val)?
+            let SqlResult::Query { columns, rows } = execute_read_plan(
+                db,
+                txn.require_txn()?,
+                settings,
+                plan,
+                params,
+                &mut stats_val,
+            )?
             else {
                 unreachable!();
             };
@@ -1107,12 +1297,40 @@ pub fn execute_plan_stream<'a>(
             };
             Ok(SqlBatchStream {
                 db: Arc::clone(db),
+                exec_config,
+                memory,
+                session_settings,
                 txn,
                 stamps,
                 params: Vec::new(),
                 columns,
                 schema,
                 stats: AtomicExecutionStats::from_stats(stats_val),
+                cancelled: cancel,
+                inner: StreamInner::Static(batches.into_iter()),
+            })
+        }
+        PhysicalPlan::ShowSetting { key } => {
+            let SqlResult::Query { columns, rows } = show_settings_result(settings, *key) else {
+                unreachable!();
+            };
+            let schema = nullable_schema_from_metas(&columns);
+            let batches = if rows.is_empty() {
+                Vec::new()
+            } else {
+                vec![ExecBatch::new(rows_to_record_batch(&schema, &rows)?)]
+            };
+            Ok(SqlBatchStream {
+                db: Arc::clone(db),
+                exec_config,
+                memory,
+                session_settings,
+                txn: StreamTxn::None,
+                stamps,
+                params: Vec::new(),
+                columns,
+                schema,
+                stats: AtomicExecutionStats::default(),
                 cancelled: cancel,
                 inner: StreamInner::Static(batches.into_iter()),
             })
@@ -1125,9 +1343,16 @@ pub fn execute_plan_stream<'a>(
         | PhysicalPlan::ShowCdcConfig
         | PhysicalPlan::ShowCdcObjects => {
             let mut no_txn = None;
+            let mut cloned_settings = settings.clone();
             let mut ignored_stats = ExecutionStats::default();
-            let SqlResult::Query { columns, rows } =
-                execute_plan(db, &mut no_txn, plan, params, &mut ignored_stats)?
+            let SqlResult::Query { columns, rows } = execute_plan(
+                db,
+                &mut no_txn,
+                &mut cloned_settings,
+                plan,
+                params,
+                &mut ignored_stats,
+            )?
             else {
                 unreachable!();
             };
@@ -1139,6 +1364,9 @@ pub fn execute_plan_stream<'a>(
             };
             Ok(SqlBatchStream {
                 db: Arc::clone(db),
+                exec_config,
+                memory,
+                session_settings,
                 txn: StreamTxn::None,
                 stamps,
                 params: Vec::new(),
@@ -1166,12 +1394,26 @@ fn nullable_schema_from_metas(columns: &[ColumnMeta]) -> SchemaRef {
 fn run_pipeline_to_rows(
     db: &Database,
     txn: &OwnedTransaction,
+    settings: &SessionSettings,
     plan: &PipelinePlan,
     params: &[Value],
 ) -> Result<(Vec<Vec<Value>>, ExecutionStats)> {
     let stats = AtomicExecutionStats::default();
     let cancelled = AtomicBool::new(false);
-    let ctx = ExecContext::new(db, txn, params, &db.config().exec, &stats, &cancelled);
+    let exec_config = settings.effective_exec_config(&db.config().exec);
+    let memory = settings.effective_memory_manager(db.memory_manager(), &db.config().exec);
+    let query_id = db.spill_manager().alloc_query_id();
+    let ctx = ExecContext::new_with_session(
+        db,
+        txn,
+        params,
+        &exec_config,
+        &stats,
+        &cancelled,
+        query_id,
+        memory,
+        settings.exec_settings(),
+    );
     let rows = execute_pipeline_plan_to_rows(plan, &ctx)?;
     Ok((rows, stats.snapshot()))
 }
@@ -1306,6 +1548,7 @@ pub(crate) fn prepared_view(
 fn execute_read_plan(
     db: &Database,
     txn: &OwnedTransaction,
+    settings: &SessionSettings,
     plan: &PhysicalPlan,
     params: &[Value],
     last_stats: &mut ExecutionStats,
@@ -1374,7 +1617,7 @@ fn execute_read_plan(
             plan,
             output_columns,
         } => {
-            let (rows, stats) = run_pipeline_to_rows(db, txn, plan, params)?;
+            let (rows, stats) = run_pipeline_to_rows(db, txn, settings, plan, params)?;
             *last_stats = stats;
             Ok(SqlResult::Query {
                 columns: output_columns.clone(),
@@ -1388,6 +1631,7 @@ fn execute_read_plan(
 fn execute_write_plan(
     db: &Database,
     txn: &mut OwnedTransaction,
+    settings: &SessionSettings,
     plan: &PhysicalPlan,
     params: &[Value],
     last_stats: &mut ExecutionStats,
@@ -1437,7 +1681,7 @@ fn execute_write_plan(
             ..
         } => {
             // Materialize SELECT first so `INSERT INTO t SELECT * FROM t` never loops forever.
-            let (src_rows, stats) = run_pipeline_to_rows(db, txn, plan, params)?;
+            let (src_rows, stats) = run_pipeline_to_rows(db, txn, settings, plan, params)?;
             *last_stats = stats;
             let mut affected = 0u64;
             let mut ret_rows = Vec::new();
@@ -1511,7 +1755,7 @@ fn execute_write_plan(
             ..
         } => {
             // Collect all matched rows first (Halloween-problem protection & releases smo_lock before writing).
-            let (matched, stats) = run_pipeline_to_rows(db, txn, scan, params)?;
+            let (matched, stats) = run_pipeline_to_rows(db, txn, settings, scan, params)?;
             *last_stats = stats;
             let mut planned_updates = Vec::with_capacity(matched.len());
             for mut row in matched {
@@ -1534,6 +1778,80 @@ fn execute_write_plan(
                     updated_count += 1;
                     if let Some(ret) = returning {
                         ret_rows.push(eval_returning_row(ret, new_vals, row_id, params)?);
+                    }
+                }
+            }
+            finish_dml_result(updated_count, returning.as_ref(), ret_rows)
+        }
+        PhysicalPlan::JoinUpdate {
+            table_id,
+            schema,
+            target_offset,
+            assign_cols,
+            ret_ref_cols,
+            returning,
+            plan,
+            ..
+        } => {
+            let (matched, stats) = run_pipeline_to_rows(db, txn, settings, plan, params)?;
+            *last_stats = stats;
+            let expected_width = 1 + assign_cols.len() + ret_ref_cols.len();
+            let mut seen_rids = HashSet::with_capacity(matched.len());
+            let mut planned = Vec::with_capacity(matched.len());
+            for row in matched {
+                if row.len() != expected_width {
+                    return Err(Error::SqlExec(format!(
+                        "UPDATE ... FROM row has {} columns, expected {expected_width}",
+                        row.len()
+                    )));
+                }
+                let row_id = match &row[0] {
+                    Value::UInt64(id) => RowId(*id),
+                    other => {
+                        return Err(Error::SqlExec(format!(
+                            "UPDATE ... FROM _row_id column is {}, expected UINT64",
+                            other.type_name()
+                        )));
+                    }
+                };
+                if !seen_rids.insert(row_id) {
+                    return Err(Error::SqlExec(
+                        "UPDATE ... FROM matched a target row more than once".into(),
+                    ));
+                }
+                let mut updates = Vec::with_capacity(assign_cols.len());
+                for (j, &col_idx) in assign_cols.iter().enumerate() {
+                    let col = &schema.columns[col_idx];
+                    let coerced = coerce_value(row[1 + j].clone(), col.data_type)?;
+                    coerced.validate_for_column(col)?;
+                    updates.push((col_idx, coerced));
+                }
+                let ret_vals = if returning.is_some() {
+                    let mut rv = row[1 + assign_cols.len()..].to_vec();
+                    for (col_idx, new_val) in &updates {
+                        let target_scope_col = target_offset + *col_idx;
+                        if let Ok(slot) = ret_ref_cols.binary_search(&target_scope_col) {
+                            rv[slot] = new_val.clone();
+                        }
+                    }
+                    rv
+                } else {
+                    Vec::new()
+                };
+                planned.push((row_id, updates, ret_vals));
+            }
+
+            let mut updated_count = 0u64;
+            let mut ret_rows = Vec::new();
+            for (row_id, updates, ret_vals) in planned {
+                if txn.update(*table_id, row_id, &updates)? {
+                    updated_count += 1;
+                    if let Some(ret) = returning {
+                        let mut out_row = Vec::with_capacity(ret.exprs.len());
+                        for e in &ret.exprs {
+                            out_row.push(eval_expr(e, &ret_vals, params)?);
+                        }
+                        ret_rows.push(out_row);
                     }
                 }
             }
@@ -1588,7 +1906,7 @@ fn execute_write_plan(
             cols,
             ..
         } => {
-            let (matched, stats) = run_pipeline_to_rows(db, txn, scan, params)?;
+            let (matched, stats) = run_pipeline_to_rows(db, txn, settings, scan, params)?;
             *last_stats = stats;
             let mut deleted_count = 0u64;
             let mut ret_rows = Vec::new();
@@ -1603,6 +1921,53 @@ fn execute_write_plan(
                 }
             }
             finish_dml_result(deleted_count, returning.as_ref(), ret_rows)
+        }
+        PhysicalPlan::JoinDelete {
+            table_id,
+            returning_columns,
+            plan,
+            ..
+        } => {
+            let (matched, stats) = run_pipeline_to_rows(db, txn, settings, plan, params)?;
+            *last_stats = stats;
+            let mut seen_rids = HashSet::with_capacity(matched.len());
+            let mut deleted_count = 0u64;
+            let mut ret_rows = Vec::new();
+            for row in matched {
+                let row_id = match row.first() {
+                    Some(Value::UInt64(id)) => RowId(*id),
+                    Some(other) => {
+                        return Err(Error::SqlExec(format!(
+                            "DELETE ... USING _row_id column is {}, expected UINT64",
+                            other.type_name()
+                        )));
+                    }
+                    None => {
+                        return Err(Error::SqlExec(
+                            "DELETE ... USING row missing _row_id".into(),
+                        ));
+                    }
+                };
+                if !seen_rids.insert(row_id) {
+                    continue;
+                }
+                if txn.delete(*table_id, row_id)? {
+                    deleted_count += 1;
+                    if returning_columns.is_some() {
+                        ret_rows.push(row[1..].to_vec());
+                    }
+                }
+            }
+            if let Some(columns) = returning_columns {
+                Ok(SqlResult::Query {
+                    columns: columns.clone(),
+                    rows: ret_rows,
+                })
+            } else {
+                Ok(SqlResult::Mutation {
+                    rows_affected: deleted_count,
+                })
+            }
         }
         _ => unreachable!(),
     }

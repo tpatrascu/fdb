@@ -448,28 +448,59 @@ impl HashAggregateSink {
             } else {
                 RecordBatch::try_new(Arc::clone(&self.group_schema), group_columns)?
             };
-            let mut args = self
+            let mut evals = self
                 .aggs
                 .iter()
-                .map(|spec| -> Result<_> {
-                    let Some(expr) = &spec.arg else {
-                        return Ok(None);
+                .map(|spec| -> Result<AggBatchEval> {
+                    let (active_rows, eval_batch) = match &spec.filter {
+                        Some(flt) => {
+                            let mask = flt.eval_bool_mask(&input, ctx.params)?;
+                            let true_cnt = mask.true_count();
+                            if true_cnt == 0 {
+                                return Ok(AggBatchEval {
+                                    args: Vec::new(),
+                                    active_rows: Some(Vec::new()),
+                                });
+                            }
+                            if true_cnt == rows {
+                                (None, None)
+                            } else {
+                                let indices: Vec<usize> =
+                                    (0..rows).filter(|&i| mask.value(i)).collect();
+                                let filtered = filter_record_batch(&input, &mask)?;
+                                (Some(indices), Some(filtered))
+                            }
+                        }
+                        None => (None, None),
                     };
-                    let arg = expr.eval(&input, ctx.params)?;
-                    let arg = if (spec.distinct && spec.kind == AggKind::Sum)
-                        || matches!(spec.kind, AggKind::Min | AggKind::Max)
-                    {
-                        ColumnarValue::Array(arg.into_array(rows, spec.output_type)?)
-                    } else {
-                        arg
-                    };
-                    Ok(Some(arg))
+                    let target_batch = eval_batch.as_ref().unwrap_or(&input);
+                    let active_n = target_batch.num_rows();
+                    let mut args = Vec::with_capacity(spec.args.len());
+                    for (arg_idx, expr) in spec.args.iter().enumerate() {
+                        let arg = expr.eval(target_batch, ctx.params)?;
+                        let arg = if (spec.distinct && spec.kind == AggKind::Sum && arg_idx == 0)
+                            || (matches!(spec.kind, AggKind::Min | AggKind::Max) && arg_idx == 0)
+                        {
+                            ColumnarValue::Array(arg.into_array(active_n, spec.output_type)?)
+                        } else if matches!(spec.kind, AggKind::ArgMin | AggKind::ArgMax) {
+                            let target_dt = if arg_idx == 0 {
+                                spec.output_type
+                            } else {
+                                spec.key_type.unwrap_or(DataType::VarChar)
+                            };
+                            ColumnarValue::Array(arg.into_array(active_n, target_dt)?)
+                        } else {
+                            arg
+                        };
+                        args.push(arg);
+                    }
+                    Ok(AggBatchEval { args, active_rows })
                 })
                 .collect::<Result<Vec<_>>>()?;
             let mut update = |local: &mut HashAggLocal| {
                 local.table.update_distinct_query(
                     &groups,
-                    &mut args,
+                    &mut evals,
                     &self.aggs,
                     &mut local.reservation,
                     ctx,
@@ -496,20 +527,30 @@ impl HashAggregateSink {
                 continue;
             }
             protected_retry = false;
-            for (index, arg) in args.iter().enumerate() {
-                let Some(arg) = arg else {
+            for (index, eval) in evals.iter().enumerate() {
+                if !self.aggs[index].needs_distinct_set() {
+                    continue;
+                }
+                let Some(arg) = eval.args.first() else {
                     continue;
                 };
-                debug_assert!(self.aggs[index].needs_distinct_set());
-                let index = u32::try_from(index)
+                let index_u32 = u32::try_from(index)
                     .map_err(|_| Error::Unsupported("too many DISTINCT aggregates".into()))?;
-                for row in 0..rows {
-                    if !columnar_is_valid(arg, row) {
+                let active_n = eval.active_len(rows);
+                for pos in 0..active_n {
+                    if !columnar_is_valid(arg, pos) {
                         continue;
                     }
+                    let group_row = eval.active_rows.as_ref().map_or(pos, |v| v[pos]);
                     let insert = |local: &mut HashAggLocal| {
-                        let (key, memory) =
-                            encode_distinct_key(groups.columns(), arg, index, row, ctx)?;
+                        let (key, memory) = encode_distinct_key(
+                            groups.columns(),
+                            arg,
+                            index_u32,
+                            group_row,
+                            pos,
+                            ctx,
+                        )?;
                         local.table.distinct.insert_owned(key, memory, ctx)
                     };
                     match insert(local) {
@@ -769,10 +810,16 @@ impl HashAggregateSink {
             )));
         }
         for (idx, spec) in self.aggs.iter().enumerate() {
-            if spec.kind != AggKind::CountStar && spec.arg.is_none() {
+            let expected_arity = match spec.kind {
+                AggKind::CountStar => 0,
+                AggKind::ArgMin | AggKind::ArgMax => 2,
+                _ => 1,
+            };
+            if spec.args.len() != expected_arity {
                 return Err(Error::InvalidSchema(format!(
-                    "HashAggregateSink aggregate {idx} ({:?}) requires an argument expression",
-                    spec.kind
+                    "HashAggregateSink aggregate {idx} ({:?}) expects {expected_arity} argument(s), got {}",
+                    spec.kind,
+                    spec.args.len()
                 )));
             }
             let valid_output_type = match spec.kind {
@@ -782,7 +829,7 @@ impl HashAggregateSink {
                     DataType::Int64 | DataType::UInt64 | DataType::Float64
                 ),
                 AggKind::Avg => spec.output_type == DataType::Float64,
-                AggKind::Min | AggKind::Max => true,
+                AggKind::Min | AggKind::Max | AggKind::ArgMin | AggKind::ArgMax => true,
             };
             if !valid_output_type {
                 return Err(Error::InvalidSchema(format!(
@@ -820,19 +867,48 @@ impl HashAggregateSink {
         };
 
         for (spec, acc) in self.aggs.iter().zip(local.table.accs.iter_mut()) {
-            let arg_val = match &spec.arg {
-                Some(expr) => Some(expr.eval(&batch.batch, ctx.params)?),
-                None => None,
+            let (filtered_batch, active_gids) = match &spec.filter {
+                Some(flt) => {
+                    let mask = flt.eval_bool_mask(&batch.batch, ctx.params)?;
+                    let true_cnt = mask.true_count();
+                    if true_cnt == 0 {
+                        continue;
+                    }
+                    if true_cnt == n {
+                        (None, None)
+                    } else {
+                        let fb = filter_record_batch(&batch.batch, &mask)?;
+                        let ag = if self.group_by.is_empty() {
+                            None
+                        } else {
+                            Some(
+                                (0..n)
+                                    .filter(|&i| mask.value(i))
+                                    .map(|i| gids[i])
+                                    .collect::<Vec<usize>>(),
+                            )
+                        };
+                        (Some(fb), ag)
+                    }
+                }
+                None => (None, None),
             };
-            if !self.group_by.is_empty() || !acc.update_ungrouped(&arg_val, n)? {
+            let target_batch = filtered_batch.as_ref().unwrap_or(&batch.batch);
+            let active_n = target_batch.num_rows();
+            let arg_vals = spec
+                .args
+                .iter()
+                .map(|expr| expr.eval(target_batch, ctx.params))
+                .collect::<Result<Vec<_>>>()?;
+            if !self.group_by.is_empty() || !acc.update_ungrouped(&arg_vals, active_n)? {
                 let zeros;
-                let gids = if self.group_by.is_empty() {
-                    zeros = vec![0usize; n];
+                let use_gids = if self.group_by.is_empty() {
+                    zeros = vec![0usize; active_n];
                     &zeros
                 } else {
-                    &gids
+                    active_gids.as_deref().unwrap_or(&gids)
                 };
-                acc.update_batch(arg_val, gids, n)?;
+                acc.update_batch(arg_vals, use_gids, active_n)?;
             }
         }
 

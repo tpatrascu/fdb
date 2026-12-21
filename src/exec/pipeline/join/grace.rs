@@ -285,6 +285,14 @@ pub(super) struct GraceFallback {
     pub(super) probe_reader: Arc<RunFileReader>,
     pub(super) input: GraceProbeInput,
     pub(super) tile: Option<Box<GraceFallbackTile>>,
+    /// For `JoinKind::Full`: 1 bit per row in `build_reader` across all blocks.
+    pub(super) matched_build: Vec<u8>,
+    pub(super) _matched_build_res: Option<MemoryReservation>,
+    /// Starting global row offset in `matched_build` for each block of `build_reader`.
+    pub(super) build_block_offsets: Vec<usize>,
+    /// Active tail phase emitting unmatched rows of `build_reader`:
+    /// `(next_block, current_batch_and_cursor)`.
+    pub(super) unmatched_build: Option<(usize, Option<(ExecBatch, usize)>)>,
 }
 
 #[derive(Clone, Copy)]
@@ -337,6 +345,9 @@ struct GraceSkewChunk {
     table: HashJoinTable,
     _table_res: MemoryReservation,
     probe: GraceTableProbe,
+    matched_right: Vec<u8>,
+    _matched_right_res: Option<MemoryReservation>,
+    unmatched_right_cursor: Option<usize>,
 }
 
 pub(super) struct GraceSkewSingle {
@@ -388,6 +399,9 @@ enum ActiveGraceTask {
         _table_res: MemoryReservation,
         probe_reader: Arc<RunFileReader>,
         probe: GraceTableProbe,
+        matched_right: Vec<u8>,
+        _matched_right_res: Option<MemoryReservation>,
+        unmatched_right_cursor: Option<usize>,
     },
     /// Extreme key skew: chunk `build_reader` into memory-bounded hash tables and track compact
     /// per-probe-row bitsets across chunks.
@@ -405,6 +419,12 @@ enum ActiveGraceTask {
     SkewSingle(GraceSkewSingle),
     Repartition(GraceRepartition),
     CrossFamilyFallback(GraceFallback),
+    /// For `JoinKind::Full`: emit all rows from an unmatched build run padded with NULL left columns.
+    EmitUnmatchedBuild {
+        reader: Arc<RunFileReader>,
+        next_block: usize,
+        current: Option<(ExecBatch, usize)>,
+    },
 }
 
 #[inline]
@@ -424,6 +444,7 @@ pub(super) struct GraceProbeState {
     pub(super) probe_partitioner: Option<RadixPartitionWriter>,
     pub(super) fallback_probe_writer: Option<RunFileWriter>,
     pending_tasks: Vec<GracePartitionTask>,
+    unmatched_build_runs: Vec<Arc<RunFileReader>>,
     active_task: Option<ActiveGraceTask>,
     fallback_task: Option<ActiveGraceTask>,
 }
@@ -437,6 +458,7 @@ impl GraceProbeState {
             probe_partitioner: None,
             fallback_probe_writer: None,
             pending_tasks: Vec::new(),
+            unmatched_build_runs: Vec::new(),
             active_task: None,
             fallback_task: None,
         }
@@ -449,6 +471,7 @@ impl GraceProbeState {
         self.probe_partitioner = None;
         self.fallback_probe_writer = None;
         self.pending_tasks.clear();
+        self.unmatched_build_runs.clear();
         self.active_task = None;
         self.fallback_task = None;
     }
@@ -673,7 +696,12 @@ impl HashJoinProbeOp {
         if ctx.is_cancelled() {
             return Err(Error::Cancelled);
         }
-        let HashJoinMode::Spilled { hasher, .. } = self.state.mode()? else {
+        let HashJoinMode::Spilled {
+            hasher,
+            mixed_families,
+            ..
+        } = self.state.mode()?
+        else {
             return Ok(FlushStatus::Done);
         };
 
@@ -696,6 +724,12 @@ impl HashJoinProbeOp {
                 Some(workspace) => workspace.drain(finish)?,
                 None => finish()?,
             };
+            if self.kind == JoinKind::Full
+                && let Some(null_rows) = build_readers.null_key_rows
+                && null_rows.row_count() > 0
+            {
+                grace.unmatched_build_runs.push(null_rows);
+            }
             if let Some(probe_reader) = probe_reader
                 && probe_reader.row_count() > 0
             {
@@ -707,30 +741,83 @@ impl HashJoinProbeOp {
                     .fallback_workspace
                     .take()
                     .unwrap_or_else(|| SpillWorkspace::new(&template, template.label()));
+                let (mb_bytes, bit_len, block_offsets) = if self.kind == JoinKind::Full {
+                    let mut offsets = Vec::with_capacity(build_reader.block_count());
+                    let mut total = 0usize;
+                    for b in 0..build_reader.block_count() {
+                        offsets.push(total);
+                        total = total.saturating_add(
+                            build_reader.block_row_count(b)?.unwrap_or_default() as usize,
+                        );
+                    }
+                    let bit_len = total.div_ceil(8);
+                    let bytes =
+                        bit_len.saturating_add(offsets.len().saturating_mul(size_of::<usize>()));
+                    (bytes, bit_len, offsets)
+                } else {
+                    (0, 0, Vec::new())
+                };
                 let required = build_reader
                     .max_retained_block_read_bytes()
                     .saturating_add(probe_reader.max_retained_block_read_bytes())
+                    .saturating_add(mb_bytes)
                     .saturating_add(4096);
                 if workspace.required_bytes() < required && !workspace.ensure(required)? {
                     return Err(grace_workspace_refusal(workspace.shortfall(required), ctx));
                 }
+                let (matched_build, matched_build_res) = if mb_bytes > 0 {
+                    let res = workspace.drain_for(&["hash_join_fallback_matched_build"], || {
+                        let mut res = ctx.reserve_memory("hash_join_fallback_matched_build");
+                        res.try_grow(mb_bytes)?;
+                        Ok::<_, Error>(res)
+                    })?;
+                    (vec![0u8; bit_len], Some(res))
+                } else {
+                    (Vec::new(), None)
+                };
                 grace.fallback_task = Some(ActiveGraceTask::CrossFamilyFallback(GraceFallback {
                     workspace: Some(workspace),
                     build_reader,
                     probe_reader,
                     input: GraceProbeInput::default(),
                     tile: None,
+                    matched_build,
+                    _matched_build_res: matched_build_res,
+                    build_block_offsets: block_offsets,
+                    unmatched_build: None,
                 }));
+            } else if self.kind == JoinKind::Full
+                && *mixed_families
+                && let Some(fallback_build) = build_readers.fallback_all_rows
+                && fallback_build.row_count() > 0
+            {
+                grace.unmatched_build_runs.push(fallback_build);
             }
             if let Some(probe_parts) = probe_parts {
                 for (b_opt, p_opt) in build_readers.partitions.into_iter().zip(probe_parts).rev() {
-                    if let (Some(build_reader), Some(probe_reader)) = (b_opt, p_opt) {
-                        grace.pending_tasks.push(GracePartitionTask {
-                            depth: 0,
-                            hasher: *hasher,
-                            build_reader,
-                            probe_reader,
-                        });
+                    match (b_opt, p_opt) {
+                        (Some(build_reader), Some(probe_reader)) => {
+                            grace.pending_tasks.push(GracePartitionTask {
+                                depth: 0,
+                                hasher: *hasher,
+                                build_reader,
+                                probe_reader,
+                            });
+                        }
+                        (Some(build_reader), None)
+                            if self.kind == JoinKind::Full && build_reader.row_count() > 0 =>
+                        {
+                            grace.unmatched_build_runs.push(build_reader);
+                        }
+                        _ => {}
+                    }
+                }
+            } else if self.kind == JoinKind::Full {
+                for b_opt in build_readers.partitions.into_iter().rev() {
+                    if let Some(build_reader) = b_opt
+                        && build_reader.row_count() > 0
+                    {
+                        grace.unmatched_build_runs.push(build_reader);
                     }
                 }
             }
@@ -755,20 +842,39 @@ impl HashJoinProbeOp {
                 // Case A: partition build table fits comfortably in RAM.
                 let mut loaded_in_mem = false;
                 if est_mem <= part_budget && b_rows < EMPTY_SLOT as usize {
-                    match self.load_grace_table(
-                        &task.build_reader,
-                        0,
-                        task.build_reader.block_count(),
-                        Some(part_budget),
-                        Some(&task.probe_reader),
-                        ctx,
-                    ) {
-                        Ok((table, table_res)) => {
+                    let load_in_mem = || -> Result<_> {
+                        let (table, table_res) = self.load_grace_table(
+                            &task.build_reader,
+                            0,
+                            task.build_reader.block_count(),
+                            Some(part_budget),
+                            Some(&task.probe_reader),
+                            ctx,
+                        )?;
+                        let (matched_right, mr_res) = if self.kind == JoinKind::Full {
+                            let bit_len = table.right_batch.num_rows().div_ceil(8);
+                            if bit_len > 0 {
+                                let mut res = ctx.reserve_memory("grace_matched_right");
+                                res.try_grow(bit_len)?;
+                                (vec![0u8; bit_len], Some(res))
+                            } else {
+                                (Vec::new(), None)
+                            }
+                        } else {
+                            (Vec::new(), None)
+                        };
+                        Ok((table, table_res, matched_right, mr_res))
+                    };
+                    match load_in_mem() {
+                        Ok((table, table_res, matched_right, mr_res)) => {
                             grace.active_task = Some(ActiveGraceTask::InMemoryBuild {
                                 table: Box::new(table),
                                 _table_res: table_res,
                                 probe_reader: Arc::clone(&task.probe_reader),
                                 probe: GraceTableProbe::default(),
+                                matched_right,
+                                _matched_right_res: mr_res,
+                                unmatched_right_cursor: None,
                             });
                             loaded_in_mem = true;
                         }
@@ -828,11 +934,25 @@ impl HashJoinProbeOp {
             if grace.active_task.is_none() {
                 grace.active_task = grace.fallback_task.take();
             }
+            if grace.active_task.is_none()
+                && let Some(reader) = grace.unmatched_build_runs.pop()
+            {
+                grace.active_task = Some(ActiveGraceTask::EmitUnmatchedBuild {
+                    reader,
+                    next_block: 0,
+                    current: None,
+                });
+            }
         }
 
         // Each task advances one output quantum. More also covers steps that do
         // work without emitting a batch, such as loading a build chunk.
         let chunk_size = ctx.target_batch_size().max(1);
+        let left_width = self
+            .output_schema
+            .fields()
+            .len()
+            .saturating_sub(self.state.right_schema.fields().len());
         let Some(active) = grace.active_task.as_mut() else {
             return Ok(FlushStatus::Done);
         };
@@ -842,22 +962,48 @@ impl HashJoinProbeOp {
                 table,
                 probe_reader,
                 probe,
+                matched_right,
+                unmatched_right_cursor,
                 ..
             } => {
+                if let Some(cursor) = unmatched_right_cursor.as_mut() {
+                    match step_unmatched_right_batch(
+                        &table.right_exec,
+                        matched_right,
+                        0,
+                        cursor,
+                        left_width,
+                        &self.output_schema,
+                        chunk_size,
+                        ctx,
+                        emit,
+                    )? {
+                        FlushStatus::Stopped => return Ok(FlushStatus::Stopped),
+                        FlushStatus::Done => grace.active_task = None,
+                        FlushStatus::More => {}
+                    }
+                    return Ok(FlushStatus::More);
+                }
                 if probe.tile.is_none() {
                     let Some((batch, offset)) = probe.input.next(probe_reader, chunk_size, ctx)?
                     else {
-                        grace.active_task = None;
+                        if self.kind == JoinKind::Full {
+                            *unmatched_right_cursor = Some(0);
+                        } else {
+                            grace.active_task = None;
+                        }
                         return Ok(FlushStatus::More);
                     };
                     probe.tile = Some(self.new_grace_tile(batch, offset, self.kind, ctx)?);
                 }
                 let tile = probe.tile.as_mut().expect("probe tile loaded");
+                let mr = (!matched_right.is_empty()).then_some(matched_right.as_mut_slice());
                 match self.step_grace_tile(
                     tile,
                     table,
                     GraceLookup::DetectFamily,
                     self.kind,
+                    mr,
                     ctx,
                     emit,
                 )? {
@@ -892,15 +1038,54 @@ impl HashJoinProbeOp {
                         Some(probe_reader),
                         ctx,
                     )?;
+                    let (matched_right, mr_res) = if self.kind == JoinKind::Full {
+                        let bit_len = table.right_batch.num_rows().div_ceil(8);
+                        if bit_len > 0 {
+                            let mut res = table_res.sibling("grace_skew_matched_right");
+                            res.try_grow(bit_len)?;
+                            (vec![0u8; bit_len], Some(res))
+                        } else {
+                            (Vec::new(), None)
+                        }
+                    } else {
+                        (Vec::new(), None)
+                    };
                     *phase = SkewPhase::ProbingChunk(Box::new(GraceSkewChunk {
                         table,
                         _table_res: table_res,
                         probe: GraceTableProbe::default(),
+                        matched_right,
+                        _matched_right_res: mr_res,
+                        unmatched_right_cursor: None,
                     }));
                     Ok(FlushStatus::More)
                 }
                 SkewPhase::ProbingChunk(chunk) => {
-                    let GraceSkewChunk { table, probe, .. } = chunk.as_mut();
+                    let GraceSkewChunk {
+                        table,
+                        probe,
+                        matched_right,
+                        unmatched_right_cursor,
+                        ..
+                    } = chunk.as_mut();
+                    if let Some(cursor) = unmatched_right_cursor.as_mut() {
+                        match step_unmatched_right_batch(
+                            &table.right_exec,
+                            matched_right,
+                            0,
+                            cursor,
+                            left_width,
+                            &self.output_schema,
+                            chunk_size,
+                            ctx,
+                            emit,
+                        )? {
+                            FlushStatus::Stopped => return Ok(FlushStatus::Stopped),
+                            FlushStatus::Done => *phase = SkewPhase::LoadNextBuildChunk,
+                            FlushStatus::More => {}
+                        }
+                        return Ok(FlushStatus::More);
+                    }
                     let emits_only_matches = matches!(self.kind, JoinKind::Inner | JoinKind::Cross);
                     if probe.tile.is_none() {
                         let max_rows = if emits_only_matches {
@@ -911,24 +1096,38 @@ impl HashJoinProbeOp {
                         let Some((batch, offset)) =
                             probe.input.next(probe_reader, max_rows, ctx)?
                         else {
-                            *phase = SkewPhase::LoadNextBuildChunk;
+                            if self.kind == JoinKind::Full {
+                                *unmatched_right_cursor = Some(0);
+                            } else {
+                                *phase = SkewPhase::LoadNextBuildChunk;
+                            }
                             return Ok(FlushStatus::More);
                         };
                         probe.tile =
                             Some(self.new_grace_tile(batch, offset, JoinKind::Inner, ctx)?);
                     }
                     let tile = probe.tile.as_mut().expect("skew probe tile loaded");
+                    let mr = (!matched_right.is_empty()).then_some(matched_right.as_mut_slice());
                     let status = if emits_only_matches {
                         self.step_grace_tile(
                             tile,
                             table,
                             GraceLookup::DetectFamily,
                             self.kind,
+                            None,
                             ctx,
                             emit,
                         )?
                     } else {
-                        self.step_skew_tile(tile, table, matched_bits, saw_null_bits, ctx, emit)?
+                        self.step_skew_tile(
+                            tile,
+                            table,
+                            matched_bits,
+                            saw_null_bits,
+                            mr,
+                            ctx,
+                            emit,
+                        )?
                     };
                     match status {
                         FlushStatus::Stopped => return Ok(FlushStatus::Stopped),
@@ -974,13 +1173,21 @@ impl HashJoinProbeOp {
                 };
                 let child_probes = task.probe_writer.finish(ctx.stats)?;
                 for (build, probe) in task.child_builds.into_iter().zip(child_probes).rev() {
-                    if let (Some(build_reader), Some(probe_reader)) = (build, probe) {
-                        grace.pending_tasks.push(GracePartitionTask {
-                            depth: task.depth,
-                            hasher: task.hasher,
-                            build_reader,
-                            probe_reader,
-                        });
+                    match (build, probe) {
+                        (Some(build_reader), Some(probe_reader)) => {
+                            grace.pending_tasks.push(GracePartitionTask {
+                                depth: task.depth,
+                                hasher: task.hasher,
+                                build_reader,
+                                probe_reader,
+                            });
+                        }
+                        (Some(build_reader), None)
+                            if self.kind == JoinKind::Full && build_reader.row_count() > 0 =>
+                        {
+                            grace.unmatched_build_runs.push(build_reader);
+                        }
+                        _ => {}
                     }
                 }
                 Ok(FlushStatus::More)
@@ -989,6 +1196,43 @@ impl HashJoinProbeOp {
                 match self.step_grace_fallback(task, ctx, emit)? {
                     FlushStatus::Stopped => return Ok(FlushStatus::Stopped),
                     FlushStatus::Done => grace.active_task = None,
+                    FlushStatus::More => {}
+                }
+                Ok(FlushStatus::More)
+            }
+            ActiveGraceTask::EmitUnmatchedBuild {
+                reader,
+                next_block,
+                current,
+            } => {
+                if current.is_none() {
+                    if *next_block == reader.block_count() {
+                        grace.active_task = None;
+                        return Ok(FlushStatus::More);
+                    }
+                    let batch = read_block_with_relief(
+                        reader,
+                        *next_block,
+                        "grace_unmatched_build_read",
+                        ctx,
+                    )?;
+                    *next_block += 1;
+                    *current = Some((batch, 0));
+                }
+                let (batch, cursor) = current.as_mut().expect("unmatched build block loaded");
+                match step_unmatched_right_batch(
+                    batch,
+                    &[],
+                    0,
+                    cursor,
+                    left_width,
+                    &self.output_schema,
+                    chunk_size,
+                    ctx,
+                    emit,
+                )? {
+                    FlushStatus::Stopped => return Ok(FlushStatus::Stopped),
+                    FlushStatus::Done => *current = None,
                     FlushStatus::More => {}
                 }
                 Ok(FlushStatus::More)

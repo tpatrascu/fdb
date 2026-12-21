@@ -2347,3 +2347,123 @@ fn missing_view_checkpoint_expires_unproven_cancelling_history() {
         assert!(db.drop_view("v").is_err());
     }
 }
+
+#[test]
+fn truncate_table_wal_replay_and_reopen_durability() {
+    use fdb::{SqlResult, SqlSession};
+    use std::sync::Arc;
+
+    let dir = test_dir("truncate_wal_replay");
+    let cfg = DbConfig {
+        page_size: 8192,
+        buffer_pool_pages: 32,
+        sync_on_commit: true,
+        ..Default::default()
+    };
+
+    // 1. Insert rows (including overflow varlen payloads + PK + secondary index),
+    //    TRUNCATE without checkpointing (pure WAL replay path), then insert post-truncate rows.
+    {
+        let db = Arc::new(Database::open(&dir, cfg.clone()).unwrap());
+        let mut s = SqlSession::new(Arc::clone(&db));
+        s.execute("CREATE TABLE t (id BIGINT PRIMARY KEY, tag INT NOT NULL, blob VARCHAR)")
+            .unwrap();
+        s.execute("CREATE INDEX t_tag_idx ON t (tag)").unwrap();
+
+        let big_blob = "B".repeat(3000); // forces overflow pages on 8 KiB leaves
+        let tid = db.table_id("t").unwrap();
+        let mut tx = db.begin_txn();
+        for i in 1..=60i64 {
+            tx.insert(
+                tid,
+                vec![
+                    Value::Int64(i),
+                    Value::Int32((i % 5) as i32),
+                    Value::VarChar(format!("{i}:{big_blob}")),
+                ],
+            )
+            .unwrap();
+        }
+        tx.commit().unwrap();
+
+        // Truncate without checkpointing so recovery replays pre-truncate InsertSlot + TruncateTable.
+        s.execute("TRUNCATE TABLE t").unwrap();
+
+        // Insert new rows after TRUNCATE (also uncheckpointed).
+        s.execute("INSERT INTO t VALUES (100, 1, 'after1'), (200, 2, 'after2')")
+            .unwrap();
+    }
+
+    // 2. Reopen (replaying full WAL through TruncateTable + post-truncate inserts) and verify.
+    {
+        let db = Arc::new(Database::open(&dir, cfg.clone()).unwrap());
+        let mut s = SqlSession::new(Arc::clone(&db));
+        let SqlResult::Query { rows, .. } = s
+            .execute("SELECT _row_id, id, tag, blob FROM t ORDER BY id")
+            .unwrap()
+        else {
+            panic!("expected query");
+        };
+        assert_eq!(
+            rows,
+            vec![
+                vec![
+                    Value::UInt64(1),
+                    Value::Int64(100),
+                    Value::Int32(1),
+                    Value::VarChar("after1".into()),
+                ],
+                vec![
+                    Value::UInt64(2),
+                    Value::Int64(200),
+                    Value::Int32(2),
+                    Value::VarChar("after2".into()),
+                ],
+            ]
+        );
+        // Secondary index must reflect only post-truncate rows.
+        let SqlResult::Query { rows: idx_rows, .. } = s
+            .execute("SELECT id FROM t WHERE tag = 1 ORDER BY id")
+            .unwrap()
+        else {
+            panic!("expected query");
+        };
+        assert_eq!(idx_rows, vec![vec![Value::Int64(100)]]);
+
+        // Truncate again and close immediately without inserting anything or checkpointing.
+        s.execute("TRUNCATE TABLE t").unwrap();
+    }
+
+    // 3. Reopen after empty TRUNCATE, verify empty + clean reinsert + checkpoint.
+    {
+        let db = Arc::new(Database::open(&dir, cfg.clone()).unwrap());
+        let mut s = SqlSession::new(Arc::clone(&db));
+        let SqlResult::Query { rows, .. } = s.execute("SELECT COUNT(*) FROM t").unwrap() else {
+            panic!("expected query");
+        };
+        assert_eq!(rows, vec![vec![Value::Int64(0)]]);
+        let SqlResult::Query { rows: ins, .. } = s
+            .execute("INSERT INTO t VALUES (7, 7, 'fresh') RETURNING _row_id, id")
+            .unwrap()
+        else {
+            panic!("expected query");
+        };
+        assert_eq!(ins, vec![vec![Value::UInt64(1), Value::Int64(7)]]);
+        db.checkpoint().unwrap();
+    }
+
+    // 4. Final reopen after checkpoint.
+    {
+        let db = Arc::new(Database::open(&dir, cfg).unwrap());
+        let mut s = SqlSession::new(Arc::clone(&db));
+        let SqlResult::Query { rows, .. } = s.execute("SELECT id, blob FROM t").unwrap() else {
+            panic!("expected query");
+        };
+        assert_eq!(
+            rows,
+            vec![vec![Value::Int64(7), Value::VarChar("fresh".into())]]
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -869,6 +869,152 @@ fn preprocess_create_mv_tokens(
     Ok((clean_tokens, Some((refresh_mode, sql_definition))))
 }
 
+/// Preprocess `CREATE [TEMP|TEMPORARY] TABLE [IF NOT EXISTS] <name> (col1, col2, ...) [ON COMMIT ...] AS <query>`
+/// to strip bare untyped column alias lists that `sqlparser`'s PostgreSQL `CREATE TABLE` parser
+/// otherwise rejects as missing column data types.
+fn preprocess_ctas_tokens(
+    tokens: Vec<sqlparser::tokenizer::TokenWithSpan>,
+) -> Result<(
+    Vec<sqlparser::tokenizer::TokenWithSpan>,
+    Option<Vec<String>>,
+)> {
+    let sig_indices: Vec<usize> = tokens
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, twl)| (!matches!(twl.token, Token::Whitespace(_))).then_some(idx))
+        .skip_while(|&idx| matches!(tokens[idx].token, Token::SemiColon))
+        .collect();
+    let mut k = 0usize;
+    if k < sig_indices.len() && is_unquoted_kw(&tokens[sig_indices[k]].token, "explain") {
+        k += 1;
+    }
+    if sig_indices.len().saturating_sub(k) < 4
+        || !is_unquoted_kw(&tokens[sig_indices[k]].token, "create")
+    {
+        return Ok((tokens, None));
+    }
+    k += 1;
+    if k < sig_indices.len()
+        && (is_unquoted_kw(&tokens[sig_indices[k]].token, "temp")
+            || is_unquoted_kw(&tokens[sig_indices[k]].token, "temporary"))
+    {
+        k += 1;
+    }
+    if k >= sig_indices.len() || !is_unquoted_kw(&tokens[sig_indices[k]].token, "table") {
+        return Ok((tokens, None));
+    }
+    k += 1;
+    if k + 2 < sig_indices.len()
+        && is_unquoted_kw(&tokens[sig_indices[k]].token, "if")
+        && is_unquoted_kw(&tokens[sig_indices[k + 1]].token, "not")
+        && is_unquoted_kw(&tokens[sig_indices[k + 2]].token, "exists")
+    {
+        k += 3;
+    }
+    if k >= sig_indices.len() {
+        return Ok((tokens, None));
+    }
+    // Consume table name (`ident` or `schema.ident`).
+    k += 1;
+    while k + 1 < sig_indices.len() && matches!(tokens[sig_indices[k]].token, Token::Period) {
+        k += 2;
+    }
+    if k >= sig_indices.len() || !matches!(tokens[sig_indices[k]].token, Token::LParen) {
+        return Ok((tokens, None));
+    }
+
+    let open_k = k;
+    let mut depth = 0usize;
+    let mut close_k = None;
+    while k < sig_indices.len() {
+        match tokens[sig_indices[k]].token {
+            Token::LParen => depth += 1,
+            Token::RParen => {
+                depth -= 1;
+                if depth == 0 {
+                    close_k = Some(k);
+                    k += 1;
+                    break;
+                }
+            }
+            Token::SemiColon => break,
+            _ => {}
+        }
+        k += 1;
+    }
+    let Some(close_k) = close_k else {
+        return Ok((tokens, None));
+    };
+
+    // Skip optional `ON COMMIT {PRESERVE ROWS | DELETE ROWS | DROP}` before `AS`.
+    let mut after_k = k;
+    if after_k + 2 < sig_indices.len()
+        && is_unquoted_kw(&tokens[sig_indices[after_k]].token, "on")
+        && is_unquoted_kw(&tokens[sig_indices[after_k + 1]].token, "commit")
+    {
+        after_k += 2;
+        if after_k < sig_indices.len()
+            && is_unquoted_kw(&tokens[sig_indices[after_k]].token, "drop")
+        {
+            after_k += 1;
+        } else if after_k + 1 < sig_indices.len()
+            && (is_unquoted_kw(&tokens[sig_indices[after_k]].token, "preserve")
+                || is_unquoted_kw(&tokens[sig_indices[after_k]].token, "delete"))
+            && is_unquoted_kw(&tokens[sig_indices[after_k + 1]].token, "rows")
+        {
+            after_k += 2;
+        }
+    }
+    if after_k >= sig_indices.len() || !is_unquoted_kw(&tokens[sig_indices[after_k]].token, "as") {
+        return Ok((tokens, None));
+    }
+
+    // Check whether the parenthesized list is a comma-separated list of bare identifiers.
+    let inner_sig = &sig_indices[(open_k + 1)..close_k];
+    if inner_sig.is_empty() {
+        return Err(Error::SqlParse(
+            "CREATE TABLE ... AS column alias list cannot be empty".into(),
+        ));
+    }
+    let mut aliases = Vec::new();
+    let mut i = 0usize;
+    let mut all_bare_idents = true;
+    while i < inner_sig.len() {
+        let tok = &tokens[inner_sig[i]].token;
+        if let Token::Word(_) = tok {
+            aliases.push(parse_pg_ident(tok)?);
+            i += 1;
+            if i < inner_sig.len() {
+                if matches!(tokens[inner_sig[i]].token, Token::Comma) {
+                    i += 1;
+                    if i == inner_sig.len() {
+                        all_bare_idents = false;
+                        break;
+                    }
+                } else {
+                    all_bare_idents = false;
+                    break;
+                }
+            }
+        } else {
+            all_bare_idents = false;
+            break;
+        }
+    }
+    if !all_bare_idents {
+        return Ok((tokens, None));
+    }
+
+    let start = sig_indices[open_k];
+    let end = sig_indices[close_k];
+    let clean_tokens = tokens
+        .into_iter()
+        .enumerate()
+        .filter_map(|(idx, tok)| (idx < start || idx > end).then_some(tok))
+        .collect();
+    Ok((clean_tokens, Some(aliases)))
+}
+
 fn parse_and_bind_tokens(
     db: &Database,
     sql: &str,
@@ -880,8 +1026,9 @@ fn parse_and_bind_tokens(
         return Ok(custom);
     }
     let (clean_tokens, mv_meta) = preprocess_create_mv_tokens(sql, tokens)?;
+    let (clean_tokens, ctas_aliases) = preprocess_ctas_tokens(clean_tokens)?;
     let mut bound = parse_single_statement(clean_tokens, empty_msg, multi_msg, |stmt| {
-        bind_statement(db, stmt)
+        bind_statement_with_ctas(db, stmt, ctas_aliases)
     })?;
     if let (
         BoundStatement::CreateMaterializedView {

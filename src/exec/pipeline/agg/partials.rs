@@ -74,6 +74,19 @@ pub(super) fn build_partial_agg_schema(group_types: &[DataType], aggs: &[VecAggS
                     true,
                 ));
             }
+            AggKind::ArgMin | AggKind::ArgMax => {
+                let key_ty = spec.key_type.unwrap_or(DataType::VarChar);
+                fields.push(Field::new(
+                    format!("a{i}_argkey"),
+                    key_ty.to_arrow_type(),
+                    true,
+                ));
+                fields.push(Field::new(
+                    format!("a{i}_argval"),
+                    spec.output_type.to_arrow_type(),
+                    true,
+                ));
+            }
         }
     }
     Arc::new(Schema::new(fields))
@@ -165,16 +178,11 @@ impl ColAggAcc {
                 .flatten()
                 .count()
                 .saturating_mul(size_of::<ExactFloatSum>()),
-            Self::Min(ExtremeCol::VarChar(values)) | Self::Max(ExtremeCol::VarChar(values)) => {
-                values.iter().flatten().fold(0usize, |total, value| {
-                    total.saturating_add(value.capacity())
-                })
-            }
-            Self::Min(ExtremeCol::VarBytes(values)) | Self::Max(ExtremeCol::VarBytes(values)) => {
-                values.iter().flatten().fold(0usize, |total, value| {
-                    total.saturating_add(value.capacity())
-                })
-            }
+            Self::Min(e) | Self::Max(e) => e.replay_payload_bytes(),
+            Self::ArgMin(s) | Self::ArgMax(s) => s
+                .keys
+                .replay_payload_bytes()
+                .saturating_add(s.args.replay_payload_bytes()),
             _ => 0,
         }
     }
@@ -188,7 +196,7 @@ impl ColAggAcc {
     ) -> Result<usize> {
         let start = *col;
         *col += match self {
-            Self::SumI64 { .. } => 2,
+            Self::SumI64 { .. } | Self::ArgMin(_) | Self::ArgMax(_) => 2,
             Self::Avg { .. } => 4,
             _ => 1,
         };
@@ -217,6 +225,15 @@ impl ColAggAcc {
             Self::Min(_) | Self::Max(_) => Ok((0..batch.num_rows()).fold(0usize, |total, row| {
                 total.saturating_add(spill_view_value(batch.column(start).as_ref(), row).len())
             })),
+            Self::ArgMin(_) | Self::ArgMax(_) => {
+                Ok((0..batch.num_rows()).fold(0usize, |total, row| {
+                    total
+                        .saturating_add(spill_view_value(batch.column(start).as_ref(), row).len())
+                        .saturating_add(
+                            spill_view_value(batch.column(start + 1).as_ref(), row).len(),
+                        )
+                }))
+            }
             _ => Ok(0),
         }
     }
@@ -251,6 +268,10 @@ impl ColAggAcc {
                 .saturating_add(counts.capacity().saturating_mul(8))
                 .saturating_add(self.replay_payload_bytes()),
             Self::Min(e) | Self::Max(e) => e.estimated_memory_bytes(),
+            Self::ArgMin(s) | Self::ArgMax(s) => s
+                .keys
+                .estimated_memory_bytes()
+                .saturating_add(s.args.estimated_memory_bytes()),
         }
     }
 
@@ -310,6 +331,10 @@ impl ColAggAcc {
                 )));
             }
             Self::Min(e) | Self::Max(e) => out.push(e.arrow_array_range(start, end)),
+            Self::ArgMin(s) | Self::ArgMax(s) => {
+                out.push(s.keys.arrow_array_range(start, end));
+                out.push(s.args.arrow_array_range(start, end));
+            }
         }
     }
 
@@ -325,6 +350,10 @@ impl ColAggAcc {
                 .count()
                 .saturating_mul(size_of::<ExactFloatSum>()),
             Self::Min(e) | Self::Max(e) => e.payload_bytes_range(start, end),
+            Self::ArgMin(s) | Self::ArgMax(s) => s
+                .keys
+                .payload_bytes_range(start, end)
+                .saturating_add(s.args.payload_bytes_range(start, end)),
             _ => 0,
         }
     }
@@ -374,6 +403,10 @@ impl ColAggAcc {
             }
             Self::Min(e) | Self::Max(e) => {
                 out.push(e.into_arrow_array());
+            }
+            Self::ArgMin(s) | Self::ArgMax(s) => {
+                out.push(s.keys.into_arrow_array());
+                out.push(s.args.into_arrow_array());
             }
         }
     }
@@ -485,6 +518,18 @@ impl ColAggAcc {
                 let a = batch.column(*col_cursor);
                 *col_cursor += 1;
                 ext.update_from_array(a.as_ref(), gids, false);
+            }
+            Self::ArgMin(state) => {
+                let k = batch.column(*col_cursor);
+                let a = batch.column(*col_cursor + 1);
+                *col_cursor += 2;
+                state.update_from_arrays(a.as_ref(), k.as_ref(), gids, true);
+            }
+            Self::ArgMax(state) => {
+                let k = batch.column(*col_cursor);
+                let a = batch.column(*col_cursor + 1);
+                *col_cursor += 2;
+                state.update_from_arrays(a.as_ref(), k.as_ref(), gids, false);
             }
         }
         Ok(())

@@ -32,7 +32,7 @@ pub(super) fn emit_unmatched_left_rows(
             };
             emit(out)
         }),
-        JoinKind::Left | JoinKind::Single => {
+        JoinKind::Left | JoinKind::Full | JoinKind::Single => {
             for_each_left_index_chunk(left_batch, rows, chunk_size, ctx, |slice| {
                 let out =
                     build_null_padded_left(left_batch, slice, right_num_cols, output_schema, ctx)?
@@ -63,7 +63,11 @@ pub(super) fn emit_unmatched_left_rows(
 }
 
 enum HashJoinProbeLocalInner {
-    InMemory,
+    InMemory {
+        matched_right: Vec<u8>,
+        matched_right_res: Option<MemoryReservation>,
+        next_unmatched_right: usize,
+    },
     Grace(Box<GraceProbeState>),
 }
 
@@ -73,7 +77,11 @@ pub struct HashJoinProbeLocal(HashJoinProbeLocalInner);
 impl HashJoinProbeLocal {
     #[cfg(test)]
     pub(super) fn in_memory() -> Self {
-        Self(HashJoinProbeLocalInner::InMemory)
+        Self(HashJoinProbeLocalInner::InMemory {
+            matched_right: Vec::new(),
+            matched_right_res: None,
+            next_unmatched_right: 0,
+        })
     }
 }
 
@@ -128,6 +136,7 @@ impl HashJoinProbeOp {
         &self,
         left_batch: &ExecBatch,
         tbl: &HashJoinTable,
+        mut matched_right: Option<&mut [u8]>,
         ctx: &ExecContext<'_>,
         emit: &mut dyn FnMut(ExecBatch) -> Result<bool>,
     ) -> Result<bool> {
@@ -159,7 +168,8 @@ impl HashJoinProbeOp {
                     &self.combined_schema,
                     &self.output_schema,
                     ctx,
-                )?;
+                )?
+                .with_matched_right(matched_right.as_deref_mut());
                 #[cfg(test)]
                 {
                     crate::exec::profile::event("typed_probe", 0);
@@ -222,7 +232,8 @@ impl HashJoinProbeOp {
                 &self.combined_schema,
                 &self.output_schema,
                 ctx,
-            )?;
+            )?
+            .with_matched_right(matched_right.as_deref_mut());
 
             for l_idx_u32 in 0..take_l_u32 {
                 let l_idx = l_idx_u32 as usize;
@@ -276,15 +287,20 @@ impl VectorizedOp for HashJoinProbeOp {
                 Box::new(GraceProbeState::new(readers.acquire()?)),
             )))
         } else {
-            Ok(HashJoinProbeLocal(HashJoinProbeLocalInner::InMemory))
+            Ok(HashJoinProbeLocal(HashJoinProbeLocalInner::InMemory {
+                matched_right: Vec::new(),
+                matched_right_res: None,
+                next_unmatched_right: 0,
+            }))
         }
     }
 
     fn supports_parallel(&self) -> bool {
-        matches!(
-            self.state.mode.get(),
-            None | Some(HashJoinMode::InMemory { parallel: true, .. })
-        )
+        self.kind != JoinKind::Full
+            && matches!(
+                self.state.mode.get(),
+                None | Some(HashJoinMode::InMemory { parallel: true, .. })
+            )
     }
 
     fn process(
@@ -310,9 +326,34 @@ impl VectorizedOp for HashJoinProbeOp {
         }
 
         match mode {
-            HashJoinMode::InMemory { table, .. } => self
-                .state
-                .with_probe_credit(|| self.probe_batch_against_table(&batch, table, ctx, emit)),
+            HashJoinMode::InMemory { table, .. } => {
+                let HashJoinProbeLocalInner::InMemory {
+                    matched_right,
+                    matched_right_res,
+                    ..
+                } = &mut local.0
+                else {
+                    return Err(Error::SqlExec(
+                        "in-memory hash join received Grace probe local state".into(),
+                    ));
+                };
+                self.state.with_probe_credit(|| {
+                    let mr_slice = if self.kind == JoinKind::Full {
+                        let n_right = table.right_batch.num_rows();
+                        if n_right > 0 && matched_right.is_empty() {
+                            let bit_len = n_right.div_ceil(8);
+                            let mut res = ctx.reserve_memory("join_matched_right");
+                            res.try_grow(bit_len)?;
+                            *matched_right = vec![0u8; bit_len];
+                            *matched_right_res = Some(res);
+                        }
+                        (!matched_right.is_empty()).then_some(matched_right.as_mut_slice())
+                    } else {
+                        None
+                    };
+                    self.probe_batch_against_table(&batch, table, mr_slice, ctx, emit)
+                })
+            }
             HashJoinMode::Spilled {
                 hasher,
                 readers,
@@ -320,7 +361,7 @@ impl VectorizedOp for HashJoinProbeOp {
                 mixed_families,
             } => {
                 checked_row_count_u32(n_left, "grace hash join probe")?;
-                if matches!(local.0, HashJoinProbeLocalInner::InMemory) {
+                if matches!(local.0, HashJoinProbeLocalInner::InMemory { .. }) {
                     local.0 = HashJoinProbeLocalInner::Grace(Box::new(GraceProbeState::new(
                         readers.acquire()?,
                     )));
@@ -402,9 +443,17 @@ impl VectorizedOp for HashJoinProbeOp {
                             .max(row)
                             .saturating_mul(3)
                             .saturating_add(batch.num_columns().saturating_mul(384));
+                        let matched_build_bytes = if self.kind == JoinKind::Full {
+                            (build.row_count() as usize).div_ceil(8).saturating_add(
+                                build.block_count().saturating_mul(size_of::<usize>()),
+                            )
+                        } else {
+                            0
+                        };
                         let required = build
                             .max_retained_block_read_bytes()
                             .saturating_add(probe_read)
+                            .saturating_add(matched_build_bytes)
                             .saturating_add(4096);
                         let work = grace.fallback_workspace.get_or_insert_with(|| {
                             let template = ctx.reserve_memory("hash_join_fallback_workspace");
@@ -494,14 +543,57 @@ impl VectorizedOp for HashJoinProbeOp {
         ctx: &ExecContext<'_>,
         emit: &mut dyn FnMut(ExecBatch) -> Result<bool>,
     ) -> Result<FlushStatus> {
-        let HashJoinProbeLocalInner::Grace(grace) = &mut local.0 else {
-            return Ok(FlushStatus::Done);
-        };
-        let result = self.step_grace(grace, ctx, emit);
-        if matches!(result, Err(_) | Ok(FlushStatus::Stopped)) {
-            grace.clear_all();
+        if matches!(local.0, HashJoinProbeLocalInner::InMemory { .. })
+            && let Some(HashJoinMode::Spilled { readers, .. }) = self.state.mode.get()
+        {
+            local.0 =
+                HashJoinProbeLocalInner::Grace(Box::new(GraceProbeState::new(readers.acquire()?)));
         }
-        result
+        match &mut local.0 {
+            HashJoinProbeLocalInner::InMemory {
+                matched_right,
+                matched_right_res,
+                next_unmatched_right,
+            } => {
+                if self.kind != JoinKind::Full {
+                    return Ok(FlushStatus::Done);
+                }
+                let HashJoinMode::InMemory { table, .. } = self.state.mode()? else {
+                    return Ok(FlushStatus::Done);
+                };
+                let left_width = self
+                    .output_schema
+                    .fields()
+                    .len()
+                    .saturating_sub(table.right_exec.num_columns());
+                let chunk_size = ctx.target_batch_size().max(1);
+                let status = self.state.with_probe_credit(|| {
+                    step_unmatched_right_batch(
+                        &table.right_exec,
+                        matched_right,
+                        0,
+                        next_unmatched_right,
+                        left_width,
+                        &self.output_schema,
+                        chunk_size,
+                        ctx,
+                        emit,
+                    )
+                });
+                if !matches!(status, Ok(FlushStatus::More)) {
+                    *matched_right = Vec::new();
+                    *matched_right_res = None;
+                }
+                status
+            }
+            HashJoinProbeLocalInner::Grace(grace) => {
+                let result = self.step_grace(grace, ctx, emit);
+                if matches!(result, Err(_) | Ok(FlushStatus::Stopped)) {
+                    grace.clear_all();
+                }
+                result
+            }
+        }
     }
 
     fn can_amplify(&self) -> bool {

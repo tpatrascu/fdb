@@ -686,6 +686,7 @@ struct RequiredProducers {
     spools: Vec<bool>,
     hash_joins: Vec<usize>,
     hash_join_fallbacks: Vec<bool>,
+    hash_join_preserve_unmatched: Vec<bool>,
     probes: Vec<ProbeBudget>,
     nljs: Vec<bool>,
     temporal_joins: Vec<bool>,
@@ -697,6 +698,7 @@ impl RequiredProducers {
             spools: vec![false; plan.num_spools],
             hash_joins: vec![0; plan.num_hash_joins],
             hash_join_fallbacks: vec![false; plan.num_hash_joins],
+            hash_join_preserve_unmatched: vec![false; plan.num_hash_joins],
             probes: vec![ProbeBudget::default(); plan.num_hash_joins],
             nljs: vec![false; plan.num_nljs],
             temporal_joins: vec![false; plan.num_temporal_joins],
@@ -943,11 +945,11 @@ impl RuntimeState {
             match op {
                 OpDesc::HashJoinProbe {
                     join_id,
+                    kind,
                     left_keys,
                     combined_schema,
                     output_schema,
                     residual_on,
-                    ..
                 } => {
                     let budget = &mut required.probes[*join_id];
                     budget.other_sources |= desc.source.collect_spools(&mut budget.spools);
@@ -984,6 +986,7 @@ impl RuntimeState {
                         .saturating_add(1024);
                     budget.work = budget.work.max(work);
                     required.hash_joins[*join_id] += 1;
+                    required.hash_join_preserve_unmatched[*join_id] |= *kind == JoinKind::Full;
                     let build = self.hash_joins[*join_id].as_ref().unwrap();
                     required.hash_join_fallbacks[*join_id] |=
                         !build.has_fixed_compatible_keys(left_keys);
@@ -1368,11 +1371,13 @@ impl RuntimeState {
             // take ownership from the build.
             SinkDesc::HashJoinBuild { join_id, .. } => {
                 let budget = &required.probes[*join_id];
-                let serial = !budget.other_sources
-                    && budget
-                        .spools
-                        .iter()
-                        .all(|&id| self.spools[id].is_lazy_merge());
+                let preserve_unmatched = required.hash_join_preserve_unmatched[*join_id];
+                let serial = preserve_unmatched
+                    || (!budget.other_sources
+                        && budget
+                            .spools
+                            .iter()
+                            .all(|&id| self.spools[id].is_lazy_merge()));
                 let read = budget
                     .spools
                     .iter()
@@ -1385,6 +1390,7 @@ impl RuntimeState {
                         required.hash_joins[*join_id],
                         required.hash_join_fallbacks[*join_id],
                     )
+                    .with_preserve_unmatched_build(preserve_unmatched)
                     .with_probe_bytes(budget.work.saturating_add(read), serial),
                 )
             }

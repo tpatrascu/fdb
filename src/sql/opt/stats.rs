@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::db::Database;
 use crate::error::Result;
 use crate::exec::pipeline::scan::index_key_bounds;
-use crate::sql::binder::JoinKind;
+use crate::sql::binder::{AggKind, JoinKind};
 use crate::sql::expr::{BinaryOp, BoundExpr};
 use crate::sql::ir::lower::collect_subtree_col_refs;
 use crate::sql::ir::{
@@ -428,6 +428,7 @@ pub fn compute_meta(graph: &PlanGraph, provider: &dyn TableStatsProvider) -> Res
                         })
                     }
                     JoinKind::Left => inner_est.max(l_rows),
+                    JoinKind::Full => inner_est.max(l_rows).max(r_rows),
                     JoinKind::Asof => l_rows,
                     JoinKind::Semi | JoinKind::Anti => {
                         if l_rows == 0.0 {
@@ -446,6 +447,7 @@ pub fn compute_meta(graph: &PlanGraph, provider: &dyn TableStatsProvider) -> Res
                     | JoinKind::Single
                     | JoinKind::Mark { .. }
                     | JoinKind::Asof => unique_keys[l_idx].clone(),
+                    JoinKind::Full => Vec::new(),
                     JoinKind::Inner | JoinKind::Left | JoinKind::Cross => {
                         let mut uks = Vec::new();
                         if right_key_unique {
@@ -478,6 +480,9 @@ pub fn compute_meta(graph: &PlanGraph, provider: &dyn TableStatsProvider) -> Res
                     JoinKind::Left | JoinKind::Semi | JoinKind::Anti | JoinKind::Asof => {
                         DbspCompat::Stateful
                     }
+                    JoinKind::Full => DbspCompat::BatchOnly(
+                        "FULL OUTER JOIN in materialized views is not yet supported".into(),
+                    ),
                     JoinKind::Single | JoinKind::Mark { .. } => {
                         DbspCompat::BatchOnly(format!("Join({kind:?})"))
                     }
@@ -485,7 +490,9 @@ pub fn compute_meta(graph: &PlanGraph, provider: &dyn TableStatsProvider) -> Res
                 dbsp_compat[idx] = merge_compat(&child_compat, join_compat);
             }
             RelNode::Aggregate {
-                input, group_by, ..
+                input,
+                group_by,
+                aggs,
             } => {
                 let in_idx = input.0 as usize;
                 let in_rows = stats[in_idx].est_rows;
@@ -513,7 +520,24 @@ pub fn compute_meta(graph: &PlanGraph, provider: &dyn TableStatsProvider) -> Res
                     est_rows,
                     est_row_bytes: row_bytes,
                 };
-                dbsp_compat[idx] = merge_compat(&dbsp_compat[in_idx], DbspCompat::Stateful);
+                let agg_compat = if let Some((_, a)) = aggs.iter().find(|(_, a)| {
+                    a.filter.is_some() || matches!(a.kind, AggKind::ArgMin | AggKind::ArgMax)
+                }) {
+                    if a.filter.is_some() {
+                        DbspCompat::BatchOnly(
+                            "aggregate FILTER (WHERE ...) in materialized views is not yet supported"
+                                .into(),
+                        )
+                    } else {
+                        DbspCompat::BatchOnly(format!(
+                            "aggregate {:?} in materialized views is not yet supported",
+                            a.kind
+                        ))
+                    }
+                } else {
+                    DbspCompat::Stateful
+                };
+                dbsp_compat[idx] = merge_compat(&dbsp_compat[in_idx], agg_compat);
             }
             RelNode::Distinct { input } => {
                 let in_idx = input.0 as usize;
@@ -1247,7 +1271,8 @@ mod tests {
                 agg_cnt,
                 MirAggExpr {
                     kind: AggKind::CountStar,
-                    arg: None,
+                    args: Vec::new(),
+                    filter: None,
                     distinct: false,
                     output_type: DataType::Int64,
                 },

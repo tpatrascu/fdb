@@ -18,10 +18,11 @@ use crate::sql::ir::{
 use crate::sql::opt::stats::{TableStatsProvider, compute_meta, is_unique_on};
 use crate::types::{DataType, Value};
 
-/// `COUNT(x)` of a column that is never NULL counts rows, so it is `COUNT(*)`. The argument
-/// then leaves the live columns, and a count no longer decodes or gathers its payload.
+/// `COUNT(x)` of a column that is never NULL counts rows, so it is `COUNT(*)` (preserving any
+/// `FILTER`). The argument then leaves the live columns, and a count no longer decodes or gathers
+/// its payload.
 fn simplify_count(agg: &mut MirAggExpr, cols: &[ColInfo]) -> bool {
-    let never_null = match &agg.arg {
+    let never_null = match agg.args.first() {
         Some(MirExpr::Col(c)) => !cols[c.0 as usize].nullable,
         Some(MirExpr::Literal(v)) => !matches!(v, Value::Null),
         Some(MirExpr::Duration(_)) => true,
@@ -31,7 +32,7 @@ fn simplify_count(agg: &mut MirAggExpr, cols: &[ColInfo]) -> bool {
         return false;
     }
     agg.kind = AggKind::CountStar;
-    agg.arg = None;
+    agg.args.clear();
     true
 }
 
@@ -90,8 +91,11 @@ pub fn simplify_exprs(graph: &mut PlanGraph) -> bool {
             }
             RelNode::Aggregate { aggs, .. } => {
                 for (_, a) in aggs {
-                    if let Some(ref mut arg) = a.arg {
+                    for arg in &mut a.args {
                         changed |= simplify_expr_in_place(arg, &cols);
+                    }
+                    if let Some(ref mut flt) = a.filter {
+                        changed |= simplify_expr_in_place(flt, &cols);
                     }
                     changed |= simplify_count(a, &cols);
                 }
@@ -558,13 +562,37 @@ fn expr_is_null_when_all_null(expr: &MirExpr, nullable_cols: &BTreeSet<ColId>) -
             | ScalarFunc::Upper
             | ScalarFunc::Length
             | ScalarFunc::Trim
-            | ScalarFunc::Abs => args
+            | ScalarFunc::Abs
+            | ScalarFunc::Sqrt
+            | ScalarFunc::Cbrt
+            | ScalarFunc::Exp
+            | ScalarFunc::Ln
+            | ScalarFunc::Log10
+            | ScalarFunc::Log2
+            | ScalarFunc::Floor
+            | ScalarFunc::Ceil
+            | ScalarFunc::Sign
+            | ScalarFunc::Degrees
+            | ScalarFunc::Radians => args
                 .first()
                 .is_some_and(|a| expr_is_null_when_all_null(a, nullable_cols)),
-            ScalarFunc::Substring => args
+            ScalarFunc::Substring
+            | ScalarFunc::Power
+            | ScalarFunc::LogBase
+            | ScalarFunc::Round
+            | ScalarFunc::Trunc
+            | ScalarFunc::Mod => args
                 .iter()
                 .any(|a| expr_is_null_when_all_null(a, nullable_cols)),
-            ScalarFunc::Coalesce | ScalarFunc::Concat | ScalarFunc::NullIf => false,
+            ScalarFunc::Greatest | ScalarFunc::Least => {
+                !args.is_empty()
+                    && args
+                        .iter()
+                        .all(|a| expr_is_null_when_all_null(a, nullable_cols))
+            }
+            ScalarFunc::Pi | ScalarFunc::Coalesce | ScalarFunc::Concat | ScalarFunc::NullIf => {
+                false
+            }
         },
         _ => false,
     }
@@ -797,13 +825,34 @@ pub fn pushdown_predicates(graph: &mut PlanGraph) -> Result<bool> {
                 let l_set: BTreeSet<ColId> = schemas[left.0 as usize].iter().copied().collect();
                 let r_set: BTreeSet<ColId> = schemas[right.0 as usize].iter().copied().collect();
 
-                // Check if any WHERE predicate rejects NULL-padded right rows on a LEFT JOIN -> convert to INNER!
+                // Check if any WHERE predicate rejects NULL-padded rows on LEFT or FULL joins.
                 // Never simplify ASOF to INNER: ASOF is nonlinear predecessor winner selection.
                 let mut join_converted = false;
+                let mut swap_full_to_right_preserved = false;
                 if kind == JoinKind::Left && predicates.iter().any(|p| is_null_rejecting(p, &r_set))
                 {
                     kind = JoinKind::Inner;
                     join_converted = true;
+                } else if kind == JoinKind::Full {
+                    let rej_l = predicates.iter().any(|p| is_null_rejecting(p, &l_set));
+                    let rej_r = predicates.iter().any(|p| is_null_rejecting(p, &r_set));
+                    match (rej_l, rej_r) {
+                        (true, true) => {
+                            kind = JoinKind::Inner;
+                            join_converted = true;
+                        }
+                        // Predicate rejects NULL-padded left rows `(NULL_L, R)` -> preserves L!
+                        (true, false) => {
+                            kind = JoinKind::Left;
+                            join_converted = true;
+                        }
+                        // Predicate rejects NULL-padded right rows `(L, NULL_R)` -> preserves R!
+                        (false, true) => {
+                            swap_full_to_right_preserved = true;
+                            join_converted = true;
+                        }
+                        (false, false) => {}
+                    }
                 }
 
                 let asof_left_infallible = kind == JoinKind::Asof
@@ -832,6 +881,16 @@ pub fn pushdown_predicates(graph: &mut PlanGraph) -> Result<bool> {
                         // Never reorder a potentially failing predicate ahead of an earlier
                         // unpushed guard.
                         kept_above.push(p);
+                        continue;
+                    }
+
+                    if swap_full_to_right_preserved {
+                        // Right side is preserved after converting FULL to swapped LEFT(R, L).
+                        if only_right {
+                            right_push.push(p);
+                        } else {
+                            kept_above.push(p);
+                        }
                         continue;
                     }
 
@@ -870,6 +929,9 @@ pub fn pushdown_predicates(graph: &mut PlanGraph) -> Result<bool> {
                                 kept_above.push(p);
                             }
                         }
+                        JoinKind::Full => {
+                            kept_above.push(p);
+                        }
                     }
                 }
 
@@ -889,25 +951,55 @@ pub fn pushdown_predicates(graph: &mut PlanGraph) -> Result<bool> {
                     } else {
                         add_filter_node(graph, &mut schemas, right, right_push)
                     };
-                    let eff_kind = if kind == JoinKind::Cross && !new_eq.is_empty() {
-                        JoinKind::Inner
+                    if swap_full_to_right_preserved {
+                        let swapped_eq: Vec<_> = new_eq
+                            .into_iter()
+                            .map(|k| crate::sql::ir::JoinEqKey {
+                                left: k.right,
+                                right: k.left,
+                                null_safe: k.null_safe,
+                            })
+                            .collect();
+                        let swapped_join = graph.add_node(RelNode::Join {
+                            left: new_right,
+                            right: new_left,
+                            kind: JoinKind::Left,
+                            mark_col: None,
+                            eq_keys: swapped_eq,
+                            residual: new_res,
+                            range_pred: None,
+                        });
+                        let mut swapped_schema = schemas[new_right.0 as usize].clone();
+                        swapped_schema.extend_from_slice(&schemas[new_left.0 as usize]);
+                        schemas.push(swapped_schema);
+                        let orig_schema = schemas[input.0 as usize].clone();
+                        let reorder_exprs: Vec<(ColId, MirExpr)> =
+                            orig_schema.iter().map(|&c| (c, MirExpr::Col(c))).collect();
+                        *graph.node_mut(input) = RelNode::Project {
+                            input: swapped_join,
+                            exprs: reorder_exprs,
+                        };
                     } else {
-                        kind
-                    };
-                    if let RelNode::Join {
-                        left: jl,
-                        right: jr,
-                        kind: jk,
-                        eq_keys: jeq,
-                        residual: jres,
-                        ..
-                    } = graph.node_mut(input)
-                    {
-                        *jl = new_left;
-                        *jr = new_right;
-                        *jk = eff_kind;
-                        *jeq = new_eq;
-                        *jres = new_res;
+                        let eff_kind = if kind == JoinKind::Cross && !new_eq.is_empty() {
+                            JoinKind::Inner
+                        } else {
+                            kind
+                        };
+                        if let RelNode::Join {
+                            left: jl,
+                            right: jr,
+                            kind: jk,
+                            eq_keys: jeq,
+                            residual: jres,
+                            ..
+                        } = graph.node_mut(input)
+                        {
+                            *jl = new_left;
+                            *jr = new_right;
+                            *jk = eff_kind;
+                            *jeq = new_eq;
+                            *jres = new_res;
+                        }
                     }
                     if kept_above.is_empty() {
                         replace_node_uses(graph, id, input);
@@ -1076,6 +1168,7 @@ fn node_output_schema(node: &RelNode, schemas: &[Vec<ColId>]) -> Vec<ColId> {
             }
             JoinKind::Inner
             | JoinKind::Left
+            | JoinKind::Full
             | JoinKind::Cross
             | JoinKind::Single
             | JoinKind::Asof => {
@@ -1603,6 +1696,41 @@ pub fn eliminate_redundant(
                         if l_empty =>
                     {
                         *graph.node_mut(id) = RelNode::Empty { cols: out_cols };
+                        step_changed = true;
+                    }
+                    JoinKind::Full if l_empty && r_empty => {
+                        *graph.node_mut(id) = RelNode::Empty { cols: out_cols };
+                        step_changed = true;
+                    }
+                    JoinKind::Full if l_empty => {
+                        let l_cols = &meta.output_schema[left.0 as usize];
+                        let r_cols = &meta.output_schema[right.0 as usize];
+                        let mut exprs: Vec<(ColId, MirExpr)> =
+                            Vec::with_capacity(l_cols.len() + r_cols.len());
+                        for &c in l_cols {
+                            exprs.push((c, MirExpr::Literal(Value::Null)));
+                        }
+                        for &c in r_cols {
+                            exprs.push((c, MirExpr::Col(c)));
+                        }
+                        *graph.node_mut(id) = RelNode::Project {
+                            input: right,
+                            exprs,
+                        };
+                        step_changed = true;
+                    }
+                    JoinKind::Full if r_empty => {
+                        let l_cols = &meta.output_schema[left.0 as usize];
+                        let r_cols = &meta.output_schema[right.0 as usize];
+                        let mut exprs: Vec<(ColId, MirExpr)> =
+                            Vec::with_capacity(l_cols.len() + r_cols.len());
+                        for &c in l_cols {
+                            exprs.push((c, MirExpr::Col(c)));
+                        }
+                        for &c in r_cols {
+                            exprs.push((c, MirExpr::Literal(Value::Null)));
+                        }
+                        *graph.node_mut(id) = RelNode::Project { input: left, exprs };
                         step_changed = true;
                     }
                     JoinKind::Anti if r_empty => {
@@ -2578,7 +2706,8 @@ mod tests {
                 cnt,
                 MirAggExpr {
                     kind: crate::sql::binder::AggKind::CountStar,
-                    arg: None,
+                    args: Vec::new(),
+                    filter: None,
                     distinct: false,
                     output_type: DataType::Int64,
                 },
@@ -2739,7 +2868,8 @@ mod tests {
                 cnt,
                 MirAggExpr {
                     kind: crate::sql::binder::AggKind::CountStar,
-                    arg: None,
+                    args: Vec::new(),
+                    filter: None,
                     distinct: false,
                     output_type: DataType::Int64,
                 },
@@ -2780,7 +2910,8 @@ mod tests {
                 cnt2,
                 MirAggExpr {
                     kind: crate::sql::binder::AggKind::CountStar,
-                    arg: None,
+                    args: Vec::new(),
+                    filter: None,
                     distinct: false,
                     output_type: DataType::Int64,
                 },
@@ -2842,7 +2973,8 @@ mod tests {
                 cnt,
                 MirAggExpr {
                     kind: crate::sql::binder::AggKind::CountStar,
-                    arg: None,
+                    args: Vec::new(),
+                    filter: None,
                     distinct: false,
                     output_type: DataType::Int64,
                 },
@@ -2884,7 +3016,8 @@ mod tests {
                 cnt2,
                 MirAggExpr {
                     kind: crate::sql::binder::AggKind::CountStar,
-                    arg: None,
+                    args: Vec::new(),
+                    filter: None,
                     distinct: false,
                     output_type: DataType::Int64,
                 },
@@ -2926,7 +3059,8 @@ mod tests {
                 cnt3,
                 MirAggExpr {
                     kind: crate::sql::binder::AggKind::CountStar,
-                    arg: None,
+                    args: Vec::new(),
+                    filter: None,
                     distinct: false,
                     output_type: DataType::Int64,
                 },
@@ -3231,7 +3365,8 @@ mod tests {
                     cnt,
                     MirAggExpr {
                         kind: crate::sql::binder::AggKind::CountStar,
-                        arg: None,
+                        args: Vec::new(),
+                        filter: None,
                         distinct: false,
                         output_type: DataType::Int64,
                     },

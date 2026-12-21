@@ -321,6 +321,20 @@ fn bind_hir_expr_node(
             func: ScalarFunc::Trim,
             args: vec![bind_hir_expr_inner(ctx, expr, scope, outer_scopes, flags)?],
         }),
+        AstExpr::Floor { expr: inner, field } => {
+            validate_ceil_floor_field(field, "FLOOR", expr)?;
+            Ok(HirExpr::ScalarFunc {
+                func: ScalarFunc::Floor,
+                args: vec![bind_hir_expr_inner(ctx, inner, scope, outer_scopes, flags)?],
+            })
+        }
+        AstExpr::Ceil { expr: inner, field } => {
+            validate_ceil_floor_field(field, "CEIL", expr)?;
+            Ok(HirExpr::ScalarFunc {
+                func: ScalarFunc::Ceil,
+                args: vec![bind_hir_expr_inner(ctx, inner, scope, outer_scopes, flags)?],
+            })
+        }
         AstExpr::Function(f) => {
             if f.over.is_some() {
                 if !flags.allow_windows {
@@ -333,8 +347,8 @@ fn bind_hir_expr_node(
                     .ok_or_else(|| Error::SqlPlan("window function not allowed here".into()))?;
                 return bind_window_function(binder_ctx, f, scope, outer_scopes);
             }
-            let func = resolve_scalar_func(f)?;
             let raw_args = extract_function_args(&f.args)?;
+            let func = resolve_scalar_func(f, raw_args.len())?;
             let mut args = Vec::with_capacity(raw_args.len());
             for a in raw_args {
                 args.push(bind_hir_expr_inner(ctx, &a, scope, outer_scopes, flags)?);
@@ -851,7 +865,24 @@ pub(super) fn map_binary_op(op: &ast::BinaryOperator) -> Result<BinaryOp> {
     }
 }
 
-pub(super) fn resolve_scalar_func(f: &ast::Function) -> Result<ScalarFunc> {
+pub(super) fn validate_ceil_floor_field(
+    field: &ast::CeilFloorKind,
+    name: &'static str,
+    expr: &AstExpr,
+) -> Result<()> {
+    if matches!(
+        field,
+        ast::CeilFloorKind::DateTimeField(ast::DateTimeField::NoDateTime)
+    ) {
+        Ok(())
+    } else {
+        Err(Error::SqlPlan(format!(
+            "unsupported {name} qualifier/scale in '{expr}'"
+        )))
+    }
+}
+
+pub(super) fn resolve_scalar_func(f: &ast::Function, arg_count: usize) -> Result<ScalarFunc> {
     let name = normalize_object_name(&f.name)?;
     match name.as_str() {
         "lower" => Ok(ScalarFunc::Lower),
@@ -863,6 +894,31 @@ pub(super) fn resolve_scalar_func(f: &ast::Function) -> Result<ScalarFunc> {
         "coalesce" => Ok(ScalarFunc::Coalesce),
         "nullif" => Ok(ScalarFunc::NullIf),
         "abs" => Ok(ScalarFunc::Abs),
+        "pow" | "power" => Ok(ScalarFunc::Power),
+        "sqrt" => Ok(ScalarFunc::Sqrt),
+        "cbrt" => Ok(ScalarFunc::Cbrt),
+        "exp" => Ok(ScalarFunc::Exp),
+        "ln" => Ok(ScalarFunc::Ln),
+        "log10" => Ok(ScalarFunc::Log10),
+        "log2" => Ok(ScalarFunc::Log2),
+        "log" => match arg_count {
+            1 => Ok(ScalarFunc::Log10),
+            2 => Ok(ScalarFunc::LogBase),
+            _ => Err(Error::SqlPlan(format!(
+                "wrong number of arguments ({arg_count}) for function LOG"
+            ))),
+        },
+        "floor" => Ok(ScalarFunc::Floor),
+        "ceil" | "ceiling" => Ok(ScalarFunc::Ceil),
+        "round" => Ok(ScalarFunc::Round),
+        "trunc" => Ok(ScalarFunc::Trunc),
+        "sign" => Ok(ScalarFunc::Sign),
+        "mod" => Ok(ScalarFunc::Mod),
+        "pi" => Ok(ScalarFunc::Pi),
+        "degrees" => Ok(ScalarFunc::Degrees),
+        "radians" => Ok(ScalarFunc::Radians),
+        "greatest" => Ok(ScalarFunc::Greatest),
+        "least" => Ok(ScalarFunc::Least),
         other => Err(Error::SqlPlan(format!("unknown SQL function '{other}'"))),
     }
 }
@@ -887,14 +943,29 @@ pub(super) fn extract_function_args(args: &ast::FunctionArguments) -> Result<Vec
 
 pub(super) fn validate_scalar_arity(func: ScalarFunc, n: usize) -> Result<()> {
     let ok = match func {
+        ScalarFunc::Pi => n == 0,
         ScalarFunc::Lower
         | ScalarFunc::Upper
         | ScalarFunc::Length
         | ScalarFunc::Trim
-        | ScalarFunc::Abs => n == 1,
+        | ScalarFunc::Abs
+        | ScalarFunc::Sqrt
+        | ScalarFunc::Cbrt
+        | ScalarFunc::Exp
+        | ScalarFunc::Ln
+        | ScalarFunc::Log10
+        | ScalarFunc::Log2
+        | ScalarFunc::Floor
+        | ScalarFunc::Ceil
+        | ScalarFunc::Sign
+        | ScalarFunc::Degrees
+        | ScalarFunc::Radians => n == 1,
+        ScalarFunc::Round | ScalarFunc::Trunc => n == 1 || n == 2,
         ScalarFunc::Substring => n == 2 || n == 3,
-        ScalarFunc::NullIf => n == 2,
-        ScalarFunc::Coalesce | ScalarFunc::Concat => n >= 1,
+        ScalarFunc::NullIf | ScalarFunc::Power | ScalarFunc::LogBase | ScalarFunc::Mod => n == 2,
+        ScalarFunc::Coalesce | ScalarFunc::Concat | ScalarFunc::Greatest | ScalarFunc::Least => {
+            n >= 1
+        }
     };
     if !ok {
         return Err(Error::SqlPlan(format!(
@@ -912,6 +983,8 @@ pub(super) fn default_expr_name(expr: &AstExpr) -> String {
             .map(normalize_ident)
             .unwrap_or_else(|| expr.to_string()),
         AstExpr::Function(f) => normalize_object_name(&f.name).unwrap_or_else(|_| "func".into()),
+        AstExpr::Floor { .. } => "floor".into(),
+        AstExpr::Ceil { .. } => "ceil".into(),
         AstExpr::BinaryOp {
             left,
             op: op @ (ast::BinaryOperator::And | ast::BinaryOperator::Or),

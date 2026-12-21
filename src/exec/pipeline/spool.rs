@@ -480,6 +480,29 @@ impl SpoolBuffer {
         }
     }
 
+    /// Exact row count of this sealed spool.
+    pub(crate) fn total_rows(&self) -> u64 {
+        match self.finalized.get() {
+            None => 0,
+            Some(SealedSpool::InMemory { batches }) => {
+                batches.iter().map(|b| b.num_rows() as u64).sum()
+            }
+            Some(SealedSpool::SpilledRuns(spilled)) => {
+                spilled.runs.iter().map(|r| r.row_count()).sum()
+            }
+            Some(SealedSpool::SortedMerge {
+                runs,
+                offset,
+                limit,
+                ..
+            }) => {
+                let raw: u64 = runs.iter().map(|r| r.row_count()).sum();
+                let after_off = raw.saturating_sub(*offset as u64);
+                limit.map_or(after_off, |l| after_off.min(l as u64))
+            }
+        }
+    }
+
     /// Whether a producer has published the spool's final contents.
     #[cfg(test)]
     pub(crate) fn is_sealed(&self) -> bool {

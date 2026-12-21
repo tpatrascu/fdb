@@ -591,7 +591,8 @@ fn push_dependent_join(
                         let rp_l_corr = range_pred
                             .as_ref()
                             .is_some_and(|rp| expr_uses_any(&rp.left_ts, &corr_keys));
-                        if l_corr
+                        if *kind != JoinKind::Full
+                            && l_corr
                             && !r_corr
                             && !rp_r_corr
                             && !eq_keys.iter().any(|k| expr_uses_any(&k.right, &corr_keys))
@@ -982,6 +983,34 @@ fn push_dependent_join(
                         JoinKind::Semi | JoinKind::Anti | JoinKind::Mark { .. }
                     ) {
                         (j, dl, out_cols, out_remap)
+                    } else if eff_kind == JoinKind::Full {
+                        // Either side's domain columns can be NULL-padded on unmatched rows;
+                        // merge them with COALESCE(dl, dr) so every surviving row retains its
+                        // correlation key.
+                        for &c in dl.iter().chain(dr.iter()) {
+                            graph.cols[c.0 as usize].nullable = true;
+                        }
+                        let mut d_merged = Vec::with_capacity(dl.len());
+                        let mut proj_exprs: Vec<(ColId, MirExpr)> =
+                            Vec::with_capacity(dl.len() + out_cols.len());
+                        for (&l_dc, &r_dc) in dl.iter().zip(dr.iter()) {
+                            let info = graph.col_info(l_dc).clone();
+                            let merged = graph.mint_col(info.name, info.data_type, info.nullable);
+                            d_merged.push(merged);
+                            proj_exprs.push((
+                                merged,
+                                MirExpr::ScalarFunc {
+                                    func: ScalarFunc::Coalesce,
+                                    args: vec![MirExpr::Col(l_dc), MirExpr::Col(r_dc)],
+                                },
+                            ));
+                        }
+                        proj_exprs.extend(out_cols.iter().map(|&c| (c, MirExpr::Col(c))));
+                        let p = graph.add_node(RelNode::Project {
+                            input: j,
+                            exprs: proj_exprs,
+                        });
+                        (p, d_merged, out_cols, out_remap)
                     } else {
                         // Drop duplicate `dr` columns from the output.
                         let mut proj_exprs: Vec<(ColId, MirExpr)> =
@@ -1288,7 +1317,8 @@ mod tests {
                 cnt_col,
                 MirAggExpr {
                     kind: AggKind::CountStar,
-                    arg: None,
+                    args: Vec::new(),
+                    filter: None,
                     distinct: false,
                     output_type: DataType::Int64,
                 },
@@ -1340,7 +1370,8 @@ mod tests {
                 cte_cnt,
                 MirAggExpr {
                     kind: AggKind::CountStar,
-                    arg: None,
+                    args: Vec::new(),
+                    filter: None,
                     distinct: false,
                     output_type: DataType::Int64,
                 },
@@ -1836,7 +1867,8 @@ mod tests {
                     cnt_col,
                     MirAggExpr {
                         kind: AggKind::CountStar,
-                        arg: None,
+                        args: Vec::new(),
+                        filter: None,
                         distinct: false,
                         output_type: DataType::Int64,
                     },
@@ -2069,7 +2101,8 @@ mod tests {
                 cnt_col,
                 MirAggExpr {
                     kind: AggKind::CountStar,
-                    arg: None,
+                    args: Vec::new(),
+                    filter: None,
                     distinct: false,
                     output_type: DataType::Int64,
                 },

@@ -150,6 +150,8 @@ updates with commits. Operations that rebuild or reclaim trees (`create_index`, 
 | `create_table_with_indexes` | `(&self, name: impl Into<String>, columns: Vec<ColumnDef>, index_specs: Vec<(String, Vec<usize>, bool, bool)>) -> Result<(TableId, Vec<IndexId>)>` | Atomically creates a table and its initial indexes. Each tuple is `(name, column_indices, unique, is_primary)`. Primary key columns must be `NOT NULL` and at most one index may have `is_primary == true`. |
 | `alter_table_add_column` | `(&self, table_id: TableId, col: ColumnDef) -> Result<u32>` | Appends a column and returns the new `schema_version`. A `NOT NULL` added column **must** set `ColumnDef::with_default(...)`. Existing PAX leaves upgrade lazily on write/vacuum. Emits `CdcDdlEvent::AddColumn`. |
 | `drop_table` | `(&self, name: &str) -> Result<()>` | Drops the table, its secondary indexes, and reclaims all table/index/overflow pages. Rejects with `Error::SqlExec` if **any transaction is active** or if any registered DBSP view depends on the table. Emits `CdcDdlEvent::DropTable`. |
+| `truncate_table` | `(&self, name: &str) -> Result<()>` | Removes all rows from `name`. When watched by CDC or materialized views, runs a transactional full retraction; otherwise atomically swaps empty table/index roots, logs `WalRecord::TruncateTable`, resets `_row_id` to `1`, and reclaims pages (requiring no active transactions). |
+| `truncate_tables` | `(&self, names: &[&str]) -> Result<()>` | Validates and truncates multiple permanent tables (`TRUNCATE [TABLE] t1, t2`). |
 | `table_id` | `(&self, name: &str) -> Result<TableId>` | Looks up a table ID by exact name (`Error::TableNotFound` if missing). |
 | `table_schema` | `(&self, table_id: TableId) -> Result<TableSchema>` | Clones the current `TableSchema` (`table_id`, `name`, `version`, `columns`). |
 | `table_schema_version` | `(&self, table_id: TableId) -> Result<u32>` | Lightweight read of `schema.version` without cloning `TableSchema`. |
@@ -465,6 +467,9 @@ See [EXECUTION.md](EXECUTION.md) for the full push-pipeline lifecycle and spill 
 | `new` | `(db: Arc<Database>) -> Self` | Create a new autocommit SQL session. |
 | `db` | `(&self) -> &Arc<Database>` | Borrow the underlying `Arc<Database>`. |
 | `in_transaction` | `(&self) -> bool` | `true` when an explicit `BEGIN` transaction is open. |
+| `set_setting` | `(&mut self, name: &str, value: Value) -> Result<()>` | Validate and set a session-scoped setting (`max_recursion_rounds`, `max_recursion_rows`, `random_seed`, `statement_memory_limit_bytes`, `worker_threads`). |
+| `setting` | `(&self, name: &str) -> Result<Value>` | Read the current typed `Value` of a session setting (including active `SET LOCAL` transaction overrides). |
+| `settings` | `(&self) -> &SessionSettings` | Borrow the full `SessionSettings` state for this session. |
 | `last_exec_stats` | `(&self) -> ExecutionStats` | Telemetry from the most recent materialized call (`execute`, `execute_params`, `execute_prepared`, or the final statement of `execute_batch`). Streaming queries report stats via `SqlBatchStream::stats()`. |
 | `execute` | `(&mut self, sql: &str) -> Result<SqlResult>` | Parse, bind, plan, and execute one SQL statement. |
 | `execute_params` | `(&mut self, sql: &str, params: &[Value]) -> Result<SqlResult>` | Execute one SQL statement with positional parameters (`$1`, `$2`, ...). |

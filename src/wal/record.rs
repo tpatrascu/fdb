@@ -31,6 +31,7 @@ pub enum WalRecordType {
     TxnCommit = 16,
     TxnAbort = 17,
     Checkpoint = 18,
+    TruncateTable = 19,
 }
 
 impl WalRecordType {
@@ -54,6 +55,7 @@ impl WalRecordType {
             16 => Ok(WalRecordType::TxnCommit),
             17 => Ok(WalRecordType::TxnAbort),
             18 => Ok(WalRecordType::Checkpoint),
+            19 => Ok(WalRecordType::TruncateTable),
             _ => Err(Error::CorruptWal {
                 offset,
                 reason: format!("unknown WAL record type {v}"),
@@ -115,6 +117,14 @@ pub enum WalRecord {
     DropTable {
         table_id: TableId,
         /// Unique data pages in ascending order.
+        pages: Vec<PageId>,
+        catalog_image: Vec<u8>,
+    },
+    /// Atomic unwatched `TRUNCATE TABLE`: installs fresh empty table/index roots via
+    /// `catalog_image` and retires all pre-truncate table/index/overflow `pages`.
+    TruncateTable {
+        table_id: TableId,
+        /// Unique pre-truncate pages in ascending order.
         pages: Vec<PageId>,
         catalog_image: Vec<u8>,
     },
@@ -208,6 +218,7 @@ impl WalRecord {
             WalRecord::LeafCompaction { .. } => WalRecordType::LeafCompaction,
             WalRecord::TreeSplit { .. } => WalRecordType::TreeSplit,
             WalRecord::DropTable { .. } => WalRecordType::DropTable,
+            WalRecord::TruncateTable { .. } => WalRecordType::TruncateTable,
             WalRecord::IndexInsert { .. } => WalRecordType::IndexInsert,
             WalRecord::IndexDelete { .. } => WalRecordType::IndexDelete,
             WalRecord::IndexTreeSplit { .. } => WalRecordType::IndexTreeSplit,
@@ -231,6 +242,7 @@ impl WalRecord {
             WalRecord::LeafCompaction { .. } => "LeafCompaction",
             WalRecord::TreeSplit { .. } => "TreeSplit",
             WalRecord::DropTable { .. } => "DropTable",
+            WalRecord::TruncateTable { .. } => "TruncateTable",
             WalRecord::IndexInsert { .. } => "IndexInsert",
             WalRecord::IndexDelete { .. } => "IndexDelete",
             WalRecord::IndexTreeSplit { .. } => "IndexTreeSplit",
@@ -323,6 +335,11 @@ impl WalRecord {
                 }
             }
             WalRecord::DropTable {
+                table_id,
+                pages,
+                catalog_image,
+            }
+            | WalRecord::TruncateTable {
                 table_id,
                 pages,
                 catalog_image,
@@ -552,6 +569,22 @@ impl WalRecord {
                     });
                 }
                 Ok(WalRecord::DropTable {
+                    table_id,
+                    pages,
+                    catalog_image,
+                })
+            }
+            WalRecordType::TruncateTable => {
+                let table_id = TableId(read_u32(&mut input).map_err(map_err)?);
+                let catalog_image = decode_bytes(&mut input).map_err(map_err)?;
+                let pages = decode_drop_page_list(input, offset)?;
+                if table_id.0 == 0 || pages.is_empty() {
+                    return Err(Error::CorruptWal {
+                        offset,
+                        reason: "missing truncate table or page ids".into(),
+                    });
+                }
+                Ok(WalRecord::TruncateTable {
                     table_id,
                     pages,
                     catalog_image,
@@ -1035,6 +1068,27 @@ mod tests {
             };
             let mut bytes = Vec::new();
             encode_wal_frame(Lsn(7), TxnId::NONE, &record, &mut bytes).unwrap();
+            assert_eq!(bytes[WAL_FRAME_HEADER_SIZE + 8 + catalog.len()], encoding);
+            let (decoded, end) = decode_wal_frame(&bytes, 0).unwrap().unwrap();
+            assert_eq!(decoded.record, record);
+            assert_eq!(end, bytes.len());
+        }
+    }
+
+    #[test]
+    fn truncate_wal_round_trips_dense_and_sparse_page_ids() {
+        let catalog = vec![0x5A; 4096];
+        for (pages, encoding) in [
+            (vec![PageId(2), PageId(3), PageId(4)], 1),
+            (vec![PageId(2), PageId(u32::MAX - 1)], 0),
+        ] {
+            let record = WalRecord::TruncateTable {
+                table_id: TableId(42),
+                pages,
+                catalog_image: catalog.clone(),
+            };
+            let mut bytes = Vec::new();
+            encode_wal_frame(Lsn(8), TxnId::NONE, &record, &mut bytes).unwrap();
             assert_eq!(bytes[WAL_FRAME_HEADER_SIZE + 8 + catalog.len()], encoding);
             let (decoded, end) = decode_wal_frame(&bytes, 0).unwrap().unwrap();
             assert_eq!(decoded.record, record);

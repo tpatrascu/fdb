@@ -104,6 +104,9 @@ impl AggAccState {
                 non_null: 0,
             },
             AggKind::Min | AggKind::Max => Self::Extremum { cached: None },
+            AggKind::ArgMin | AggKind::ArgMax => {
+                unreachable!("ARG_MIN/ARG_MAX are rejected by validate_dbsp_plan until G7")
+            }
         }
     }
 
@@ -996,8 +999,8 @@ impl SpineGroupByOp {
             if let Some(ext_spine) = &self.extremum_spines[i] {
                 let is_min = spec.kind == AggKind::Min;
                 let arg_expr = spec
-                    .arg
-                    .as_ref()
+                    .args
+                    .first()
                     .ok_or_else(|| Error::InvalidSchema("MIN/MAX requires an argument".into()))?;
                 let out_ty = spec.output_type;
                 let ext_schema = Arc::clone(ext_spine.schema());
@@ -1058,7 +1061,7 @@ impl SpineGroupByOp {
             }
 
             if let Some(dist_spine) = &self.distinct_spines[i] {
-                let arg_expr = spec.arg.as_ref().ok_or_else(|| {
+                let arg_expr = spec.args.first().ok_or_else(|| {
                     Error::InvalidSchema("DISTINCT aggregate requires an argument".into())
                 })?;
                 let dist_schema = Arc::clone(dist_spine.schema());
@@ -1487,7 +1490,7 @@ impl SpineGroupByOp {
             for (i, spec) in self.aggs.iter().enumerate() {
                 if self.distinct_spines[i].is_some() {
                     arg_evals.push(None);
-                } else if let Some(arg) = &spec.arg {
+                } else if let Some(arg) = spec.args.first() {
                     arg_evals.push(Some(arg.eval(&eb.batch, &[])?));
                 } else {
                     arg_evals.push(None);

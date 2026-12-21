@@ -21,9 +21,9 @@ use crate::exec::pipeline::window::VecWindowFunc;
 use crate::exec::vec_expr::VecExpr;
 use crate::page::meta::ViewRefreshMode;
 use crate::sql::binder::{
-    BoundAlterDatabaseCdc, BoundConflictTarget, BoundDelete, BoundInsert, BoundInsertSource,
-    BoundOnConflict, BoundQuery, BoundRelation, BoundRetentionAction, BoundReturning,
-    BoundStatement, BoundTableIndexSpec, BoundUpdate, ExplainMode, JoinKind,
+    AggKind, BoundAlterDatabaseCdc, BoundConflictTarget, BoundDelete, BoundInsert,
+    BoundInsertSource, BoundOnConflict, BoundQuery, BoundRelation, BoundRetentionAction,
+    BoundReturning, BoundStatement, BoundTableIndexSpec, BoundUpdate, ExplainMode, JoinKind,
 };
 use crate::sql::expr::{BinaryOp, BoundExpr, combine_conjuncts, split_conjuncts};
 use crate::sql::ir::lower::lower_query;
@@ -50,6 +50,8 @@ pub struct PreparedStatement {
     pub view_stamps: Vec<(String, u64)>,
     /// `(index_id, table_id)` pairs validated before execution.
     pub index_stamps: Vec<(IndexId, TableId)>,
+    /// Snapshot of [`crate::sql::settings::SessionSettings::plan_settings_stamp`] at prepare time.
+    pub plan_settings_stamp: u64,
     pub(crate) database: Option<Weak<Database>>,
 }
 
@@ -111,6 +113,20 @@ pub enum PhysicalPlan {
         /// `returning` are bound to these slots.
         cols: Vec<usize>,
     },
+    /// Multi-table `UPDATE ... FROM` executed through a full optimized `PipelinePlan`.
+    JoinUpdate {
+        table_id: TableId,
+        table_name: String,
+        schema: TableSchema,
+        /// Starting scope offset of the target table inside `plan`.
+        target_offset: usize,
+        /// Target user column indices matching `plan` output slots `1..=len`.
+        assign_cols: Vec<usize>,
+        /// Sorted full-scope column indices matching `plan` output slots `1+assign_cols.len()..`.
+        ret_ref_cols: Vec<usize>,
+        returning: Option<BoundReturning>,
+        plan: Box<PipelinePlan>,
+    },
     /// OLTP fast path: single-row point delete via `Transaction::delete`.
     PointDelete {
         table_id: TableId,
@@ -130,11 +146,29 @@ pub enum PhysicalPlan {
         /// these slots.
         cols: Vec<usize>,
     },
+    /// Multi-table `DELETE ... USING` executed through a full optimized `PipelinePlan`.
+    JoinDelete {
+        table_id: TableId,
+        table_name: String,
+        schema: TableSchema,
+        returning_columns: Option<Vec<ColumnMeta>>,
+        plan: Box<PipelinePlan>,
+    },
     CreateTable {
         name: String,
         columns: Vec<ColumnDef>,
         indexes: Vec<BoundTableIndexSpec>,
         if_not_exists: bool,
+    },
+    CreateTableAs {
+        name: String,
+        columns: Vec<ColumnDef>,
+        plan: Box<PipelinePlan>,
+        if_not_exists: bool,
+        with_data: bool,
+    },
+    Truncate {
+        tables: Vec<String>,
     },
     AlterTableAddColumn {
         table_name: String,
@@ -202,6 +236,17 @@ pub enum PhysicalPlan {
         table_name: Option<String>,
     },
     Checkpoint,
+    SetSetting {
+        key: crate::sql::settings::SettingKey,
+        local: bool,
+        value: crate::sql::binder::BoundSetValue,
+    },
+    ResetSetting {
+        key: Option<crate::sql::settings::SettingKey>,
+    },
+    ShowSetting {
+        key: Option<crate::sql::settings::SettingKey>,
+    },
     Explain(Box<PhysicalPlan>),
     /// Pre-formatted `EXPLAIN LOGICAL` output.
     ExplainText(String),
@@ -249,6 +294,7 @@ fn plan_statement_with_mode(
         schema_stamps: stamps,
         view_stamps,
         index_stamps,
+        plan_settings_stamp: 0,
         database: None,
     })
 }
@@ -286,8 +332,12 @@ fn plan_stmt_inner(
         BoundStatement::Insert(ins) => {
             plan_insert(db, ins, optimize_enabled, stamps, view_stamps, index_stamps)
         }
-        BoundStatement::Update(upd) => plan_update(db, upd, stamps, index_stamps),
-        BoundStatement::Delete(del) => plan_delete(db, del, stamps, index_stamps),
+        BoundStatement::Update(upd) => {
+            plan_update(db, upd, optimize_enabled, stamps, view_stamps, index_stamps)
+        }
+        BoundStatement::Delete(del) => {
+            plan_delete(db, del, optimize_enabled, stamps, view_stamps, index_stamps)
+        }
         BoundStatement::CreateTable {
             name,
             columns,
@@ -299,6 +349,36 @@ fn plan_stmt_inner(
             indexes,
             if_not_exists,
         }),
+        BoundStatement::CreateTableAs {
+            name,
+            mut columns,
+            query,
+            if_not_exists,
+            with_data,
+        } => {
+            let raw = lower_query(&query)?;
+            collect_graph_stamps(&raw, stamps, view_stamps);
+            let graph = if optimize_enabled {
+                opt::optimize(raw, db)?
+            } else {
+                opt::decorrelate_only(raw)?
+            };
+            collect_graph_stamps(&graph, stamps, view_stamps);
+            for (col, &cid) in columns.iter_mut().zip(&graph.output_cols) {
+                col.data_type = graph.col_info(cid).data_type;
+            }
+            let mut plan =
+                lower_graph_to_pipeline_plan(db, &graph, optimize_enabled, index_stamps)?;
+            plan.serial = true;
+            Ok(PhysicalPlan::CreateTableAs {
+                name,
+                columns,
+                plan: Box::new(plan),
+                if_not_exists,
+                with_data,
+            })
+        }
+        BoundStatement::Truncate { tables } => Ok(PhysicalPlan::Truncate { tables }),
         BoundStatement::AlterTableAddColumn {
             table_name,
             table_id,
@@ -398,6 +478,11 @@ fn plan_stmt_inner(
         BoundStatement::DescribeTable { name } => Ok(PhysicalPlan::DescribeTable { name }),
         BoundStatement::Vacuum { table_name } => Ok(PhysicalPlan::Vacuum { table_name }),
         BoundStatement::Checkpoint => Ok(PhysicalPlan::Checkpoint),
+        BoundStatement::SetSetting { key, local, value } => {
+            Ok(PhysicalPlan::SetSetting { key, local, value })
+        }
+        BoundStatement::ResetSetting { key } => Ok(PhysicalPlan::ResetSetting { key }),
+        BoundStatement::ShowSetting { key } => Ok(PhysicalPlan::ShowSetting { key }),
         BoundStatement::Explain { mode, statement } => match mode {
             ExplainMode::Physical => {
                 let p = plan_stmt_inner(
@@ -427,8 +512,35 @@ fn plan_stmt_inner(
                 BoundStatement::Insert(BoundInsert {
                     source: BoundInsertSource::Query(q),
                     ..
-                }) => {
+                })
+                | BoundStatement::CreateTableAs { query: q, .. } => {
                     let raw = lower_query(&q)?;
+                    let graph = if optimize_enabled {
+                        opt::optimize(raw, db)?
+                    } else {
+                        opt::decorrelate_only(raw)?
+                    };
+                    collect_graph_stamps(&graph, stamps, view_stamps);
+                    let meta = stats::compute_meta(&graph, db)?;
+                    Ok(PhysicalPlan::ExplainText(
+                        graph.explain_logical(Some(&meta)),
+                    ))
+                }
+                BoundStatement::Update(BoundUpdate::Joined(j)) => {
+                    let raw = lower_query(&j.query)?;
+                    let graph = if optimize_enabled {
+                        opt::optimize(raw, db)?
+                    } else {
+                        opt::decorrelate_only(raw)?
+                    };
+                    collect_graph_stamps(&graph, stamps, view_stamps);
+                    let meta = stats::compute_meta(&graph, db)?;
+                    Ok(PhysicalPlan::ExplainText(
+                        graph.explain_logical(Some(&meta)),
+                    ))
+                }
+                BoundStatement::Delete(BoundDelete::Joined(j)) => {
+                    let raw = lower_query(&j.query)?;
                     let graph = if optimize_enabled {
                         opt::optimize(raw, db)?
                     } else {
@@ -1236,9 +1348,7 @@ impl<'a> PhysicalLowerer<'a> {
                 let (mut in_stage, in_cols) = self.lower_node(*input, None)?;
                 let mut live: BTreeSet<ColId> = group_by.iter().copied().collect();
                 for (_, a) in aggs {
-                    if let Some(arg) = &a.arg {
-                        arg.collect_cols(&mut live);
-                    }
+                    a.collect_cols(&mut live);
                 }
                 let in_cols = self.narrow_filtered(&mut in_stage, in_cols, &live);
                 let slots = cols_to_slot_map(&in_cols);
@@ -1250,16 +1360,29 @@ impl<'a> PhysicalLowerer<'a> {
                 let mut vec_aggs = Vec::with_capacity(aggs.len());
                 let mut out_cols = group_by.clone();
                 for (cid, a) in aggs {
-                    let arg = a
-                        .arg
+                    let args = a
+                        .args
+                        .iter()
+                        .map(|e| VecExpr::from_mir(e, &slots, &self.graph.cols))
+                        .collect::<Result<Vec<_>>>()?;
+                    let filter = a
+                        .filter
                         .as_ref()
                         .map(|e| VecExpr::from_mir(e, &slots, &self.graph.cols))
                         .transpose()?;
+                    let key_type = matches!(a.kind, AggKind::ArgMin | AggKind::ArgMax).then(|| {
+                        a.args
+                            .get(1)
+                            .and_then(|e| e.inferred_type(&self.graph.cols))
+                            .unwrap_or(DataType::VarChar)
+                    });
                     vec_aggs.push(VecAggSpec {
                         kind: a.kind,
-                        arg,
+                        args,
+                        filter,
                         distinct: a.distinct,
                         output_type: a.output_type,
+                        key_type,
                     });
                     out_cols.push(*cid);
                 }
@@ -1648,6 +1771,7 @@ impl<'a> PhysicalLowerer<'a> {
                 JoinKind::Semi | JoinKind::Anti => true,
                 JoinKind::Inner
                 | JoinKind::Left
+                | JoinKind::Full
                 | JoinKind::Cross
                 | JoinKind::Single
                 | JoinKind::Mark { .. }
@@ -1802,6 +1926,7 @@ impl<'a> PhysicalLowerer<'a> {
             }
             JoinKind::Inner
             | JoinKind::Left
+            | JoinKind::Full
             | JoinKind::Cross
             | JoinKind::Single
             | JoinKind::Asof => {
@@ -2358,89 +2483,150 @@ fn plan_insert(
 fn plan_update(
     db: &Database,
     upd: BoundUpdate,
+    optimize_enabled: bool,
     stamps: &mut Vec<(TableId, u32)>,
+    view_stamps: &mut Vec<(String, u64)>,
     index_stamps: &mut Vec<(IndexId, TableId)>,
 ) -> Result<PhysicalPlan> {
-    push_stamp(stamps, upd.table_id, upd.schema.version);
-    let row_id_slot = upd.relation.user_col_count;
-    if let Some(ref filter) = upd.filter
-        && let Some((row_id_expr, residual)) = extract_row_id_point_lookup(filter, row_id_slot)
-    {
-        return Ok(PhysicalPlan::PointUpdate {
-            table_id: upd.table_id,
-            table_name: upd.table_name,
-            schema: upd.schema,
-            row_id_expr,
-            assignments: upd.assignments,
-            residual_filter: residual,
-            returning: upd.returning,
-        });
-    }
+    match upd {
+        BoundUpdate::Single(upd) => {
+            push_stamp(stamps, upd.table_id, upd.schema.version);
+            let row_id_slot = upd.relation.user_col_count;
+            if let Some(ref filter) = upd.filter
+                && let Some((row_id_expr, residual)) =
+                    extract_row_id_point_lookup(filter, row_id_slot)
+            {
+                return Ok(PhysicalPlan::PointUpdate {
+                    table_id: upd.table_id,
+                    table_name: upd.table_name,
+                    schema: upd.schema,
+                    row_id_expr,
+                    assignments: upd.assignments,
+                    residual_filter: residual,
+                    returning: upd.returning,
+                });
+            }
 
-    let row_id_slot = upd.relation.user_col_count;
-    let exprs = upd.assignments.iter().map(|(_, rhs)| rhs);
-    let layout = DmlRowLayout::new(row_id_slot, exprs, upd.returning.as_ref());
-    let scan = build_mapped_scan_for_dml(
-        db,
-        &upd.relation,
-        upd.table_id,
-        upd.filter.as_ref(),
-        &layout.cols,
-        index_stamps,
-    )?;
-    Ok(PhysicalPlan::ScanUpdate {
-        table_id: upd.table_id,
-        table_name: upd.table_name,
-        schema: upd.schema,
-        scan: Box::new(scan),
-        assignments: upd
-            .assignments
-            .iter()
-            .map(|(col, rhs)| Ok((*col, layout.remap(rhs)?)))
-            .collect::<Result<_>>()?,
-        returning: layout.remap_returning(upd.returning)?,
-        cols: layout.cols,
-    })
+            let row_id_slot = upd.relation.user_col_count;
+            let exprs = upd.assignments.iter().map(|(_, rhs)| rhs);
+            let layout = DmlRowLayout::new(row_id_slot, exprs, upd.returning.as_ref());
+            let scan = build_mapped_scan_for_dml(
+                db,
+                &upd.relation,
+                upd.table_id,
+                upd.filter.as_ref(),
+                &layout.cols,
+                index_stamps,
+            )?;
+            Ok(PhysicalPlan::ScanUpdate {
+                table_id: upd.table_id,
+                table_name: upd.table_name,
+                schema: upd.schema,
+                scan: Box::new(scan),
+                assignments: upd
+                    .assignments
+                    .iter()
+                    .map(|(col, rhs)| Ok((*col, layout.remap(rhs)?)))
+                    .collect::<Result<_>>()?,
+                returning: layout.remap_returning(upd.returning)?,
+                cols: layout.cols,
+            })
+        }
+        BoundUpdate::Joined(upd) => {
+            push_stamp(stamps, upd.table_id, upd.schema.version);
+            let raw = lower_query(&upd.query)?;
+            collect_graph_stamps(&raw, stamps, view_stamps);
+            let graph = if optimize_enabled {
+                opt::optimize(raw, db)?
+            } else {
+                opt::decorrelate_only(raw)?
+            };
+            collect_graph_stamps(&graph, stamps, view_stamps);
+            let plan = lower_graph_to_pipeline_plan(db, &graph, optimize_enabled, index_stamps)?;
+            Ok(PhysicalPlan::JoinUpdate {
+                table_id: upd.table_id,
+                table_name: upd.table_name,
+                schema: upd.schema,
+                target_offset: upd.target_offset,
+                assign_cols: upd.assign_cols,
+                ret_ref_cols: upd.ret_ref_cols,
+                returning: upd.returning,
+                plan: Box::new(plan),
+            })
+        }
+    }
 }
 
 fn plan_delete(
     db: &Database,
     del: BoundDelete,
+    optimize_enabled: bool,
     stamps: &mut Vec<(TableId, u32)>,
+    view_stamps: &mut Vec<(String, u64)>,
     index_stamps: &mut Vec<(IndexId, TableId)>,
 ) -> Result<PhysicalPlan> {
-    push_stamp(stamps, del.table_id, del.schema.version);
-    let row_id_slot = del.relation.user_col_count;
-    if let Some(ref filter) = del.filter
-        && let Some((row_id_expr, residual)) = extract_row_id_point_lookup(filter, row_id_slot)
-    {
-        return Ok(PhysicalPlan::PointDelete {
-            table_id: del.table_id,
-            table_name: del.table_name,
-            schema: del.schema,
-            row_id_expr,
-            residual_filter: residual,
-            returning: del.returning,
-        });
-    }
+    match del {
+        BoundDelete::Single(del) => {
+            push_stamp(stamps, del.table_id, del.schema.version);
+            let row_id_slot = del.relation.user_col_count;
+            if let Some(ref filter) = del.filter
+                && let Some((row_id_expr, residual)) =
+                    extract_row_id_point_lookup(filter, row_id_slot)
+            {
+                return Ok(PhysicalPlan::PointDelete {
+                    table_id: del.table_id,
+                    table_name: del.table_name,
+                    schema: del.schema,
+                    row_id_expr,
+                    residual_filter: residual,
+                    returning: del.returning,
+                });
+            }
 
-    let layout = DmlRowLayout::new(row_id_slot, std::iter::empty(), del.returning.as_ref());
-    let scan = build_mapped_scan_for_dml(
-        db,
-        &del.relation,
-        del.table_id,
-        del.filter.as_ref(),
-        &layout.cols,
-        index_stamps,
-    )?;
-    Ok(PhysicalPlan::ScanDelete {
-        table_id: del.table_id,
-        table_name: del.table_name,
-        schema: del.schema,
-        scan: Box::new(scan),
-        returning: layout.remap_returning(del.returning)?,
-        cols: layout.cols,
-    })
+            let layout = DmlRowLayout::new(row_id_slot, std::iter::empty(), del.returning.as_ref());
+            let scan = build_mapped_scan_for_dml(
+                db,
+                &del.relation,
+                del.table_id,
+                del.filter.as_ref(),
+                &layout.cols,
+                index_stamps,
+            )?;
+            Ok(PhysicalPlan::ScanDelete {
+                table_id: del.table_id,
+                table_name: del.table_name,
+                schema: del.schema,
+                scan: Box::new(scan),
+                returning: layout.remap_returning(del.returning)?,
+                cols: layout.cols,
+            })
+        }
+        BoundDelete::Joined(del) => {
+            push_stamp(stamps, del.table_id, del.schema.version);
+            let raw = lower_query(&del.query)?;
+            collect_graph_stamps(&raw, stamps, view_stamps);
+            let graph = if optimize_enabled {
+                opt::optimize(raw, db)?
+            } else {
+                opt::decorrelate_only(raw)?
+            };
+            collect_graph_stamps(&graph, stamps, view_stamps);
+            let plan = lower_graph_to_pipeline_plan(db, &graph, optimize_enabled, index_stamps)?;
+            let returning_columns = del.returning_columns.map(|mut cols| {
+                for (col, &cid) in cols.iter_mut().zip(graph.output_cols.iter().skip(1)) {
+                    col.data_type = graph.col_info(cid).data_type;
+                }
+                cols
+            });
+            Ok(PhysicalPlan::JoinDelete {
+                table_id: del.table_id,
+                table_name: del.table_name,
+                schema: del.schema,
+                returning_columns,
+                plan: Box::new(plan),
+            })
+        }
+    }
 }
 
 /// Row shape a scanned UPDATE or DELETE hands to the executor: the table columns its
@@ -2997,6 +3183,19 @@ impl PhysicalPlan {
                 );
                 scan.fmt_explain(out, indent + 1);
             }
+            PhysicalPlan::JoinUpdate {
+                table_name,
+                assign_cols,
+                plan,
+                ..
+            } => {
+                let _ = writeln!(
+                    out,
+                    "{pad}JoinUpdate [table={table_name}, cols={}]",
+                    assign_cols.len()
+                );
+                plan.fmt_explain(out, indent + 1);
+            }
             PhysicalPlan::PointDelete {
                 table_name,
                 row_id_expr,
@@ -3013,8 +3212,29 @@ impl PhysicalPlan {
                 let _ = writeln!(out, "{pad}ScanDelete [table={table_name}]");
                 scan.fmt_explain(out, indent + 1);
             }
+            PhysicalPlan::JoinDelete {
+                table_name, plan, ..
+            } => {
+                let _ = writeln!(out, "{pad}JoinDelete [table={table_name}]");
+                plan.fmt_explain(out, indent + 1);
+            }
             PhysicalPlan::CreateTable { name, .. } => {
                 let _ = write!(out, "{pad}CreateTable [table={name}]");
+            }
+            PhysicalPlan::CreateTableAs {
+                name,
+                with_data,
+                plan,
+                ..
+            } => {
+                let _ = writeln!(
+                    out,
+                    "{pad}CreateTableAs [table={name}, with_data={with_data}]"
+                );
+                plan.fmt_explain(out, indent + 1);
+            }
+            PhysicalPlan::Truncate { tables } => {
+                let _ = write!(out, "{pad}Truncate [tables={}]", tables.join(", "));
             }
             PhysicalPlan::AlterTableAddColumn {
                 table_name, column, ..
@@ -3109,6 +3329,18 @@ impl PhysicalPlan {
             }
             PhysicalPlan::Checkpoint => {
                 let _ = write!(out, "{pad}Checkpoint");
+            }
+            PhysicalPlan::SetSetting { key, local, .. } => {
+                let scope = if *local { "LOCAL" } else { "SESSION" };
+                let _ = write!(out, "{pad}SetSetting [scope={scope}, name={}]", key.name());
+            }
+            PhysicalPlan::ResetSetting { key } => {
+                let name = key.map_or("ALL", |k| k.name());
+                let _ = write!(out, "{pad}ResetSetting [name={name}]");
+            }
+            PhysicalPlan::ShowSetting { key } => {
+                let name = key.map_or("ALL", |k| k.name());
+                let _ = write!(out, "{pad}ShowSetting [name={name}]");
             }
             PhysicalPlan::Explain(inner) => {
                 let _ = writeln!(out, "{pad}Explain");

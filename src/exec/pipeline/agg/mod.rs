@@ -17,6 +17,7 @@ use arrow_array::{
 };
 use arrow_buffer::{BooleanBufferBuilder, NullBuffer, ScalarBuffer};
 use arrow_schema::{Field, Schema, SchemaRef};
+use arrow_select::filter::filter_record_batch;
 use arrow_select::take;
 use distinct_keys::{
     DistinctAggregateKeys, columnar_is_valid, columnar_payload_bytes, encode_distinct_key,
@@ -57,9 +58,12 @@ use crate::types::{DataType, Value, read_slice, read_u32};
 #[derive(Debug, Clone)]
 pub struct VecAggSpec {
     pub kind: AggKind,
-    pub arg: Option<VecExpr>,
+    pub args: Vec<VecExpr>,
+    pub filter: Option<VecExpr>,
     pub distinct: bool,
     pub output_type: DataType,
+    /// Key expression type for `ArgMin` / `ArgMax` (`None` for other aggregates).
+    pub key_type: Option<DataType>,
 }
 
 impl VecAggSpec {

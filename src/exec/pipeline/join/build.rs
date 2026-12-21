@@ -5,12 +5,15 @@ struct HashJoinBuildSpill {
     right_families: Vec<Option<KeyFamily>>,
     mixed_families: bool,
     fallback_all_writer: Option<RunFileWriter>,
+    /// For `FULL OUTER JOIN`: build rows whose join key contains a non-null-safe NULL.
+    null_key_writer: Option<RunFileWriter>,
 }
 
 #[derive(Clone, Default)]
 pub(super) struct GraceBuildReaders {
     pub(super) partitions: Vec<Option<Arc<RunFileReader>>>,
     pub(super) fallback_all_rows: Option<Arc<RunFileReader>>,
+    pub(super) null_key_rows: Option<Arc<RunFileReader>>,
 }
 
 pub(super) enum GraceBuildReaderStorage {
@@ -142,6 +145,8 @@ impl HashJoinState {
                     "join_mark_output",
                     "join_single_output",
                     "join_left_padded_output",
+                    "join_right_padded_output",
+                    "join_matched_right",
                     "result_buffer",
                     "stage_stepper_queue",
                     "stage_stepper_pending_input",
@@ -259,6 +264,7 @@ impl HashJoinState {
         &self,
         batches: &[RecordBatch],
         keep_build_order: bool,
+        preserve_unmatched_build: bool,
         ctx: &ExecContext<'_>,
     ) -> Result<()> {
         if batches.is_empty() {
@@ -267,19 +273,25 @@ impl HashJoinState {
         let mut guard = lock_staged(&self.build_spill, "HashJoinState::build_spill")?;
         let budget = ctx.memory_manager().spill_trigger_bytes();
         let num_parts = choose_partition_count(budget);
+        // When both FULL OUTER preservation and cross-family fallback are possible, route the
+        // entire build side through `fallback_all_writer` so every build row is tracked once.
+        let force_fallback = preserve_unmatched_build && keep_build_order;
         let sp = guard.get_or_insert_with(|| HashJoinBuildSpill {
-            partitioner: Some(RadixPartitionWriter::new(
-                Arc::clone(&self.right_schema),
-                false,
-                num_parts,
-                ctx.query_id(),
-                Arc::clone(ctx.spill_manager()),
-                ctx.reserve_memory("hash_join_build_part"),
-                budget / 2,
-            )),
+            partitioner: (!force_fallback).then(|| {
+                RadixPartitionWriter::new(
+                    Arc::clone(&self.right_schema),
+                    false,
+                    num_parts,
+                    ctx.query_id(),
+                    Arc::clone(ctx.spill_manager()),
+                    ctx.reserve_memory("hash_join_build_part"),
+                    budget / 2,
+                )
+            }),
             right_families: vec![None; self.right_keys.len()],
-            mixed_families: false,
+            mixed_families: force_fallback,
             fallback_all_writer: None,
+            null_key_writer: None,
         });
         let mut key_cols = Vec::with_capacity(self.right_keys.len());
         let mut tmp_key = Vec::with_capacity(self.right_keys.len().saturating_mul(10));
@@ -295,10 +307,16 @@ impl HashJoinState {
                     return Err(Error::Cancelled);
                 }
                 let n = route_rows.min(rb.num_rows() - start);
+                let per_row_route = size_of::<u16>()
+                    + if preserve_unmatched_build {
+                        size_of::<u32>()
+                    } else {
+                        0
+                    };
                 let bytes = max_row
                     .saturating_mul(2)
                     .saturating_add(self.right_keys.len().saturating_mul(96))
-                    .saturating_add(n.saturating_mul(size_of::<u16>()));
+                    .saturating_add(n.saturating_mul(per_row_route));
                 let additional = bytes.saturating_sub(route.reserved());
                 let admission = if n > 1 {
                     route.try_grow_optional(additional)
@@ -322,10 +340,14 @@ impl HashJoinState {
                 } else {
                     vec![u16::MAX; n]
                 };
+                let mut null_key_indices: Vec<u32> = Vec::new();
                 let mut encoder = JoinRowEncoder::new(&key_cols, &self.null_safe, &mut tmp_key);
                 for (r_idx, pid) in part_ids.iter_mut().enumerate().take(n) {
                     row_fams.clear();
                     let Some(key) = encoder.encode(r_idx, Some(&mut row_fams))? else {
+                        if preserve_unmatched_build {
+                            null_key_indices.push(r_idx as u32);
+                        }
                         continue;
                     };
                     for (slot, fam_opt) in row_fams.iter().enumerate() {
@@ -346,6 +368,7 @@ impl HashJoinState {
                 if sp.mixed_families {
                     // Every eligible probe row now uses comparison in build input order.
                     sp.partitioner = None;
+                    sp.null_key_writer = None;
                 }
                 if keep_build_order {
                     if sp.fallback_all_writer.is_none() {
@@ -369,6 +392,35 @@ impl HashJoinState {
                 }
                 if let Some(partitioner) = &mut sp.partitioner {
                     partitioner.write_batch_by_partitions(&eb, &part_ids, ctx.stats)?;
+                    if !null_key_indices.is_empty() {
+                        if sp.null_key_writer.is_none() {
+                            sp.null_key_writer = Some(RunFileWriter::create_budgeted_spill(
+                                ctx.spill_manager(),
+                                ctx.query_id(),
+                                Arc::clone(&self.right_schema),
+                                RunWriteOptions::unsorted(false),
+                                ctx.stats,
+                                ctx.reserve_memory("hash_join_build_null_keys"),
+                            )?);
+                        }
+                        let writer = sp.null_key_writer.as_mut().unwrap();
+                        if null_key_indices.len() == n {
+                            writer.append_spool_batch(&eb, ctx.stats)?;
+                        } else {
+                            let mut write = ctx.reserve_memory("hash_join_build_null_key_row");
+                            for row in null_key_indices {
+                                if ctx.is_cancelled() {
+                                    return Err(Error::Cancelled);
+                                }
+                                writer.append_borrowed_row(
+                                    &eb,
+                                    row as usize,
+                                    ctx.stats,
+                                    &mut write,
+                                )?;
+                            }
+                        }
+                    }
                 }
                 start += n;
             }
@@ -388,6 +440,7 @@ pub struct HashJoinBuildSink {
     state: Arc<HashJoinState>,
     planned_probes: Option<usize>,
     keep_build_order: bool,
+    preserve_unmatched_build: bool,
     probe_bytes: usize,
     /// No probe source can feed more than one worker, so one grant is enough.
     serial_probe: bool,
@@ -401,6 +454,7 @@ impl HashJoinBuildSink {
             probe_bytes: 0,
             serial_probe: false,
             keep_build_order: true,
+            preserve_unmatched_build: false,
         }
     }
 
@@ -415,7 +469,13 @@ impl HashJoinBuildSink {
             probe_bytes: 0,
             serial_probe: false,
             keep_build_order,
+            preserve_unmatched_build: false,
         }
+    }
+
+    pub fn with_preserve_unmatched_build(mut self, preserve: bool) -> Self {
+        self.preserve_unmatched_build = preserve;
+        self
     }
 
     pub(in crate::exec::pipeline) fn with_probe_bytes(
@@ -433,8 +493,12 @@ impl HashJoinBuildSink {
         batches: &[RecordBatch],
         ctx: &ExecContext<'_>,
     ) -> Result<()> {
-        self.state
-            .spill_build_batches(batches, self.keep_build_order, ctx)
+        self.state.spill_build_batches(
+            batches,
+            self.keep_build_order,
+            self.preserve_unmatched_build,
+            ctx,
+        )
     }
 
     /// Spill staged batches one at a time, dropping each (and its exact reservation) only after
@@ -473,7 +537,8 @@ impl HashJoinBuildSink {
         let required = grace_write_bytes(
             batch,
             self.state.right_keys.len(),
-            choose_partition_count(ctx.memory_manager().spill_trigger_bytes()),
+            choose_partition_count(ctx.memory_manager().spill_trigger_bytes())
+                + usize::from(self.preserve_unmatched_build),
         );
         let workspace = shared.workspace.get_or_insert_with(|| {
             SpillWorkspace::new(
@@ -698,6 +763,10 @@ impl PipelineSink for HashJoinBuildSink {
                         Some(w) => Some(w.finish(Some(ctx.stats))?),
                         None => None,
                     };
+                    let null_key_rows = match s.null_key_writer {
+                        Some(w) => Some(w.finish(Some(ctx.stats))?),
+                        None => None,
+                    };
                     let partitions = s
                         .partitioner
                         .map(|writer| writer.finish(ctx.stats))
@@ -709,6 +778,7 @@ impl PipelineSink for HashJoinBuildSink {
                             GraceBuildReaders {
                                 partitions,
                                 fallback_all_rows,
+                                null_key_rows,
                             },
                             self.planned_probes,
                         ),
@@ -722,6 +792,7 @@ impl PipelineSink for HashJoinBuildSink {
                         GraceBuildReaders {
                             partitions: vec![None, None],
                             fallback_all_rows: None,
+                            null_key_rows: None,
                         },
                         self.planned_probes,
                     ),

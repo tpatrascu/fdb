@@ -800,6 +800,175 @@ impl Database {
         }
         Ok(())
     }
+
+    /// Truncate one permanent table.
+    ///
+    /// If CDC capture or any materialized view watches the table, runs a transactional full
+    /// retraction so CDC logs, views, and event-time floors see exact `-1` deltas. Otherwise
+    /// swaps in fresh empty table/index roots, resets `next_row_id` to `1`, and reclaims all
+    /// pre-truncate pages atomically in WAL without per-row work.
+    pub fn truncate_table(&self, name: &str) -> Result<()> {
+        self.truncate_tables(&[name.to_string()])
+    }
+
+    /// Truncate one or more permanent tables (`TRUNCATE [TABLE] t1, t2, ...`).
+    pub fn truncate_tables(&self, names: &[String]) -> Result<()> {
+        if names.is_empty() {
+            return Ok(());
+        }
+        // Validate and deduplicate all table targets before mutating any table.
+        let mut targets: Vec<(String, TableId)> = Vec::with_capacity(names.len());
+        let mut seen = HashSet::with_capacity(names.len());
+        for name in names {
+            let tid = self.table_id(name)?;
+            if seen.insert(tid) {
+                targets.push((name.clone(), tid));
+            }
+        }
+
+        let mut watched = Vec::new();
+        let mut unwatched = Vec::new();
+        for (name, tid) in targets {
+            if self.cdc.recording_policy().includes(tid) || self.views.has_views_for_table(tid) {
+                watched.push((name, tid));
+            } else {
+                unwatched.push((name, tid));
+            }
+        }
+
+        // Fast-path unwatched tables first; if one becomes watched concurrently before the DDL
+        // lock is acquired, move it into the transactional retraction list.
+        for (name, tid) in unwatched {
+            if !self.truncate_unwatched_table(&name, tid)? {
+                watched.push((name, tid));
+            }
+        }
+
+        if !watched.is_empty() {
+            let mut txn = self.begin_txn();
+            let res: Result<()> = (|| {
+                for (_, tid) in &watched {
+                    let rids = self.collect_visible_row_ids(&txn, *tid)?;
+                    for rid in rids {
+                        txn.delete(*tid, rid)?;
+                    }
+                }
+                Ok(())
+            })();
+            match res {
+                Ok(()) => {
+                    txn.commit()?;
+                }
+                Err(err) => {
+                    let _ = txn.abort();
+                    return Err(err);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn collect_visible_row_ids(
+        &self,
+        txn: &Transaction<'_>,
+        table_id: TableId,
+    ) -> Result<Vec<RowId>> {
+        let handle = self.get_table_handle(table_id)?;
+        let snap = &txn.inner.snapshot;
+        let leaves = collect_leaves_in_range(&self.bp, &handle, RowId(0)..RowId(u64::MAX))?;
+        let mut row_ids = Vec::new();
+        for leaf_pid in leaves {
+            let guard = self.bp.fetch_read(leaf_pid)?;
+            let leaf = PaxLeafRef::new(&guard)?;
+            let vis = self.txn_mgr.build_visibility(&leaf, snap);
+            let rids = leaf.row_ids();
+            for &slot in &vis.selection {
+                row_ids.push(RowId(rids[slot as usize]));
+            }
+        }
+        Ok(row_ids)
+    }
+
+    /// Attempt unwatched atomic page-reclamation truncate.
+    ///
+    /// Returns `Ok(true)` if truncated via page swap/reclaim, or `Ok(false)` if the table became
+    /// watched by CDC or a materialized view before the DDL locks were acquired.
+    fn truncate_unwatched_table(&self, name: &str, table_id: TableId) -> Result<bool> {
+        let (_checkpoint, _commit_order) = self.ddl_after_seeds();
+        let _persist = self.catalog_persist_lock.lock().unwrap();
+        if self.cdc.recording_policy().includes(table_id)
+            || self.views.has_views_for_table(table_id)
+        {
+            return Ok(false);
+        }
+        if self.txn_mgr.has_active_txns() {
+            return Err(Error::SqlExec(format!(
+                "cannot truncate table '{name}' while transactions are active"
+            )));
+        }
+        self.txn_mgr.ensure_commit_slots_drained()?;
+        if let Some(tid) = self.catalog.read().unwrap().incomplete_drop {
+            return Err(Error::RecoveryRequired(tid));
+        }
+        let handle = self.get_table_handle(table_id)?;
+        let schema = handle.schema_snapshot();
+        let index_handles = self.table_index_handles(table_id);
+
+        let mut old_pages = collect_table_pages(&self.bp, &handle)?;
+        for ih in &index_handles {
+            old_pages.extend(collect_index_pages(&self.bp, ih)?);
+        }
+        old_pages.sort_unstable();
+        old_pages.dedup();
+
+        // Stage fresh empty roots for the table and all its secondary/PK/unique indexes.
+        let new_root = init_empty_table_root(&self.bp, &schema, handle.avg_varlen_budget)?;
+        let new_table_handle = Arc::new(TableHandle::new(
+            schema,
+            new_root,
+            RowId(1),
+            handle.avg_varlen_budget,
+        ));
+        let mut staged = vec![new_root];
+        let mut new_index_handles = Vec::with_capacity(index_handles.len());
+        for ih in &index_handles {
+            match init_empty_index_root(&self.bp, table_id, ih.index_id()) {
+                Ok(idx_root) => {
+                    staged.push(idx_root);
+                    new_index_handles.push(Arc::new(IndexHandle::new(ih.def.clone(), idx_root)));
+                }
+                Err(err) => return Err(self.abandon_staged_pages(&staged, err)),
+            }
+        }
+
+        let catalog_page = self.staged_catalog_image(
+            std::slice::from_ref(&new_table_handle),
+            &new_index_handles,
+            &staged,
+        )?;
+        let lsn = self.bp.free_pages_with_wal(&old_pages, || {
+            {
+                let mut cat = self.catalog.write().unwrap();
+                cat.incomplete_drop = Some(table_id);
+                cat.tables_by_id
+                    .insert(table_id, Arc::clone(&new_table_handle));
+                for ih in &new_index_handles {
+                    cat.indexes_by_id.insert(ih.index_id(), Arc::clone(ih));
+                }
+            }
+            self.wal.append(
+                TxnId::NONE,
+                WalRecord::TruncateTable {
+                    table_id,
+                    pages: old_pages.clone(),
+                    catalog_image: catalog_page.to_vec(),
+                },
+            )
+        })?;
+        self.install_logged_catalog_image(catalog_page, lsn)?;
+        self.catalog.write().unwrap().incomplete_drop = None;
+        Ok(true)
+    }
 }
 
 impl Database {

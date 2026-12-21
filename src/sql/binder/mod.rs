@@ -21,9 +21,18 @@ use crate::sql::views::view_columns;
 use crate::types::{ColumnDef, DataType, IndexDef, IndexId, TableId, TableSchema, Value, ViewId};
 
 pub fn bind_statement(db: &Database, stmt: AstStmt) -> Result<BoundStatement> {
+    bind_statement_with_ctas(db, stmt, None)
+}
+
+pub(super) fn bind_statement_with_ctas(
+    db: &Database,
+    stmt: AstStmt,
+    ctas_aliases: Option<Vec<String>>,
+) -> Result<BoundStatement> {
     match stmt {
         AstStmt::Query(q) => Ok(BoundStatement::Query(bind_query(db, &q)?)),
-        AstStmt::CreateTable(ct) => bind_create_table(ct),
+        AstStmt::CreateTable(ct) => bind_create_table(db, ct, ctas_aliases),
+        AstStmt::Truncate(tr) => bind_truncate(db, tr),
         AstStmt::CreateIndex(ci) => bind_create_index(db, ci),
         AstStmt::AlterTable(at) => bind_alter_table(db, at),
         AstStmt::Drop {
@@ -78,6 +87,95 @@ pub fn bind_statement(db: &Database, stmt: AstStmt) -> Result<BoundStatement> {
         AstStmt::Commit { .. } => Ok(BoundStatement::CommitTxn),
         AstStmt::Rollback { .. } => Ok(BoundStatement::RollbackTxn),
         AstStmt::ShowTables { .. } => Ok(BoundStatement::ShowTables),
+        AstStmt::ShowVariable { variable } => {
+            if variable.len() == 1 {
+                let ident = &variable[0];
+                if ident.quote_style.is_none() && ident.value.eq_ignore_ascii_case("all") {
+                    return Ok(BoundStatement::ShowSetting { key: None });
+                }
+                let name = normalize_ident(ident);
+                let key = crate::sql::settings::SettingKey::from_name(&name)?;
+                return Ok(BoundStatement::ShowSetting { key: Some(key) });
+            }
+            let rendered: Vec<String> = variable.iter().map(ToString::to_string).collect();
+            Err(Error::SqlPlan(format!(
+                "unsupported SHOW statement: SHOW {}",
+                rendered.join(" ")
+            )))
+        }
+        AstStmt::Set(set_stmt) => match set_stmt {
+            ast::Set::SingleAssignment {
+                scope,
+                hivevar,
+                variable,
+                values,
+            } => {
+                if hivevar {
+                    return Err(Error::SqlPlan("SET HIVEVAR is not supported".into()));
+                }
+                let local = match scope {
+                    None | Some(ast::ContextModifier::Session) => false,
+                    Some(ast::ContextModifier::Local) => true,
+                    Some(ast::ContextModifier::Global) => {
+                        return Err(Error::SqlPlan(
+                            "SET GLOBAL is not supported; use SET [SESSION | LOCAL]".into(),
+                        ));
+                    }
+                };
+                if variable.0.len() != 1 {
+                    return Err(Error::SqlPlan(format!(
+                        "unrecognized configuration parameter '{variable}'"
+                    )));
+                }
+                let name = normalize_object_name(&variable)?;
+                let key = crate::sql::settings::SettingKey::from_name(&name)?;
+                if values.len() != 1 {
+                    return Err(Error::SqlPlan(format!(
+                        "SET '{name}' expects exactly one value"
+                    )));
+                }
+                let value = match &values[0] {
+                    AstExpr::Identifier(ident)
+                        if ident.quote_style.is_none()
+                            && ident.value.eq_ignore_ascii_case("default") =>
+                    {
+                        BoundSetValue::Default
+                    }
+                    expr => {
+                        let bound = bind_expr_no_scope(expr)?;
+                        if !bound.has_params() {
+                            let val = eval_expr(&bound, &[], &[])?;
+                            crate::sql::settings::validate_setting_value(
+                                &db.config().exec,
+                                key,
+                                &val,
+                            )?;
+                        }
+                        BoundSetValue::Expr(bound)
+                    }
+                };
+                Ok(BoundStatement::SetSetting { key, local, value })
+            }
+            other => Err(Error::SqlPlan(format!(
+                "unsupported SET statement: {other}"
+            ))),
+        },
+        AstStmt::Reset(reset_stmt) => match reset_stmt.reset {
+            ast::Reset::ALL => Ok(BoundStatement::ResetSetting { key: None }),
+            ast::Reset::ConfigurationParameter(obj) => {
+                if obj.0.len() != 1 {
+                    return Err(Error::SqlPlan(format!(
+                        "unrecognized configuration parameter '{obj}'"
+                    )));
+                }
+                let name = normalize_object_name(&obj)?;
+                let key = crate::sql::settings::SettingKey::from_name(&name)?;
+                Ok(BoundStatement::ResetSetting { key: Some(key) })
+            }
+            ast::Reset::SessionAuthorization => Err(Error::SqlPlan(
+                "RESET SESSION AUTHORIZATION is not supported".into(),
+            )),
+        },
         AstStmt::ExplainTable { table_name, .. } => Ok(BoundStatement::DescribeTable {
             name: normalize_object_name(&table_name)?,
         }),
@@ -120,7 +218,7 @@ pub fn bind_statement(db: &Database, stmt: AstStmt) -> Result<BoundStatement> {
                     "EXPLAIN (...) options are not supported".into(),
                 ));
             }
-            let inner = bind_statement(db, *statement)?;
+            let inner = bind_statement_with_ctas(db, *statement, ctas_aliases)?;
             if matches!(inner, BoundStatement::Explain { .. }) {
                 return Err(Error::SqlPlan("nested EXPLAIN is not supported".into()));
             }

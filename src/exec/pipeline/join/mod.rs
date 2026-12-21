@@ -1,5 +1,5 @@
-//! Vectorized join operators supporting all 7 `JoinKind`s (`Inner`, `Left`, `Semi`, `Anti`,
-//! `Cross`, `Single`, `Mark { is_in }`):
+//! Vectorized join operators supporting all `JoinKind`s (`Inner`, `Left`, `Full`, `Semi`, `Anti`,
+//! `Cross`, `Single`, `Mark { is_in }`, `Asof`):
 //! - `HashJoinBuildSink` + `HashJoinProbeOp` (flat-chain hash table, canonical numeric & `null_safe` keys)
 //! - `NestedLoopJoinBuildSink` + `NestedLoopJoinProbeOp` (tiled vectorized non-equi / cross joins)
 //! - `IndexNestedLoopJoinOp` (streaming secondary-index probe fast path)
@@ -368,6 +368,89 @@ fn build_null_padded_left(
         RecordBatch::try_new(Arc::clone(output_schema), cols)?
     };
     finalize_derived_join_batch(rb, &[left_batch], ctx, "join_left_padded_output")
+}
+
+/// Escaping right rows padded with NULL left columns, keeping the right owner.
+fn build_null_padded_right(
+    right_batch: &ExecBatch,
+    right_indices: &[u32],
+    left_width: usize,
+    output_schema: &SchemaRef,
+    ctx: &ExecContext<'_>,
+) -> Result<ExecBatch> {
+    let n = right_indices.len();
+    let rb = if output_schema.fields().is_empty() {
+        zero_col_record_batch(Arc::clone(output_schema), n)?
+    } else {
+        let mut cols = Vec::with_capacity(output_schema.fields().len());
+        for j in 0..left_width {
+            let dt = output_schema.field(j).data_type();
+            cols.push(new_null_array(dt, n));
+        }
+        if right_batch.num_columns() > 0 {
+            let r_idx = UInt32Array::from(right_indices.to_vec());
+            let rt = take::take_record_batch(&right_batch.batch, &r_idx)?;
+            cols.extend_from_slice(rt.columns());
+        }
+        RecordBatch::try_new(Arc::clone(output_schema), cols)?
+    };
+    finalize_derived_join_batch(rb, &[right_batch], ctx, "join_right_padded_output")
+}
+
+/// Emit at most one bounded chunk of unmatched right rows from `right_batch`, advancing
+/// `*cursor`. When `matched_right` is empty, every row of `right_batch` is treated as unmatched.
+#[allow(clippy::too_many_arguments)]
+fn step_unmatched_right_batch(
+    right_batch: &ExecBatch,
+    matched_right: &[u8],
+    bit_offset: usize,
+    cursor: &mut usize,
+    left_width: usize,
+    output_schema: &SchemaRef,
+    chunk_size: usize,
+    ctx: &ExecContext<'_>,
+    emit: &mut dyn FnMut(ExecBatch) -> Result<bool>,
+) -> Result<FlushStatus> {
+    let n_right = right_batch.num_rows();
+    if *cursor >= n_right {
+        return Ok(FlushStatus::Done);
+    }
+    checked_row_count_u32(n_right, "join unmatched right batch")?;
+    let sizer = BatchRowSizer::from_exec_batch(right_batch);
+    let budget = join_byte_budget(ctx);
+    let mut chunk = Vec::with_capacity(chunk_size.min(n_right - *cursor));
+    let mut bytes = 0usize;
+    let mut r = *cursor;
+    while r < n_right {
+        if (r & 1023) == 0 && ctx.is_cancelled() {
+            return Err(Error::Cancelled);
+        }
+        let is_matched = !matched_right.is_empty() && bit_get(matched_right, bit_offset + r);
+        if !is_matched {
+            chunk.push(r as u32);
+            bytes = bytes.saturating_add(sizer.row_bytes(r));
+            r += 1;
+            if chunk.len() >= chunk_size || bytes >= budget {
+                break;
+            }
+        } else {
+            r += 1;
+        }
+    }
+    *cursor = r;
+    if chunk.is_empty() {
+        return Ok(FlushStatus::Done);
+    }
+    let padded = build_null_padded_right(right_batch, &chunk, left_width, output_schema, ctx)?
+        .compact_sparse_views()?;
+    if !emit(padded)? {
+        return Ok(FlushStatus::Stopped);
+    }
+    if *cursor >= n_right {
+        Ok(FlushStatus::Done)
+    } else {
+        Ok(FlushStatus::More)
+    }
 }
 
 /// Escaping scalar (`Single`) join output: every left row plus its optional right match.

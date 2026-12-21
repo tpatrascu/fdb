@@ -269,11 +269,35 @@ fn bind_on_conflict(
 }
 
 pub(super) fn bind_update(db: &Database, upd: ast::Update) -> Result<BoundUpdate> {
-    if !upd.table.joins.is_empty() || upd.from.is_some() {
+    if !upd.table.joins.is_empty() {
         return Err(Error::SqlPlan(
-            "UPDATE with JOIN/FROM is not yet supported".into(),
+            "UPDATE with JOIN on the target table is not supported; use UPDATE ... FROM".into(),
         ));
     }
+    if upd.limit.is_some() || !upd.order_by.is_empty() {
+        return Err(Error::SqlPlan(
+            "UPDATE with ORDER BY / LIMIT is not supported".into(),
+        ));
+    }
+    if let Some(from_kind) = upd.from {
+        let from_tables = match from_kind {
+            ast::UpdateTableFromKind::BeforeSet(t) | ast::UpdateTableFromKind::AfterSet(t) => t,
+        };
+        if from_tables.is_empty() {
+            return Err(Error::SqlPlan(
+                "UPDATE ... FROM requires at least one table".into(),
+            ));
+        }
+        return bind_update_from(
+            db,
+            upd.table.relation,
+            upd.assignments,
+            from_tables,
+            upd.selection,
+            upd.returning,
+        );
+    }
+
     let rel = bind_table_factor_dml(db, upd.table.relation, 0)?;
     let table_id = match rel.source {
         BoundSource::Table(tid) => tid,
@@ -290,19 +314,7 @@ pub(super) fn bind_update(db: &Database, upd: ast::Update) -> Result<BoundUpdate
     let mut assignments = Vec::with_capacity(upd.assignments.len());
     let mut seen_cols = Vec::new();
     for asgn in upd.assignments {
-        let cname = match asgn.target {
-            ast::AssignmentTarget::ColumnName(obj) => normalize_object_name(&obj)?,
-            ast::AssignmentTarget::Tuple(_) => {
-                return Err(Error::SqlPlan(
-                    "tuple assignment in UPDATE is not supported".into(),
-                ));
-            }
-        };
-        if cname == "_row_id" {
-            return Err(Error::SqlPlan(format!(
-                "cannot UPDATE system column '{cname}'"
-            )));
-        }
+        let cname = extract_update_target_col(&asgn.target, &rel)?;
         let col_idx = schema.column_index(&cname).ok_or_else(|| {
             Error::SqlPlan(format!(
                 "unknown column '{cname}' in table '{}'",
@@ -330,7 +342,7 @@ pub(super) fn bind_update(db: &Database, upd: ast::Update) -> Result<BoundUpdate
         .map(|items| bind_returning(&rel, items))
         .transpose()?;
 
-    Ok(BoundUpdate {
+    Ok(BoundUpdate::Single(BoundSingleUpdate {
         table_id,
         table_name: schema.name.clone(),
         schema,
@@ -338,12 +350,244 @@ pub(super) fn bind_update(db: &Database, upd: ast::Update) -> Result<BoundUpdate
         assignments,
         filter,
         returning,
-    })
+    }))
+}
+
+fn extract_update_target_col(
+    target: &ast::AssignmentTarget,
+    rel: &BoundRelation,
+) -> Result<String> {
+    let obj = match target {
+        ast::AssignmentTarget::ColumnName(obj) => obj,
+        ast::AssignmentTarget::Tuple(_) => {
+            return Err(Error::SqlPlan(
+                "tuple assignment in UPDATE is not supported".into(),
+            ));
+        }
+    };
+    let cname = match obj.0.as_slice() {
+        [part] => normalize_object_name(&ast::ObjectName(vec![part.clone()]))?,
+        [qual, col] => {
+            let q = normalize_object_name(&ast::ObjectName(vec![qual.clone()]))?;
+            if q != rel.alias && q != rel.name {
+                return Err(Error::SqlPlan(format!(
+                    "UPDATE assignment target qualifier '{q}' does not match target table '{}'",
+                    rel.alias
+                )));
+            }
+            normalize_object_name(&ast::ObjectName(vec![col.clone()]))?
+        }
+        _ => {
+            return Err(Error::SqlPlan(format!(
+                "invalid UPDATE assignment target '{obj}'"
+            )));
+        }
+    };
+    if cname == "_row_id" {
+        return Err(Error::SqlPlan(format!(
+            "cannot UPDATE system column '{cname}'"
+        )));
+    }
+    Ok(cname)
+}
+
+fn bind_update_from(
+    db: &Database,
+    target_factor: ast::TableFactor,
+    assignments_ast: Vec<ast::Assignment>,
+    from_tables: Vec<ast::TableWithJoins>,
+    selection: Option<AstExpr>,
+    returning_ast: Option<Vec<ast::SelectItem>>,
+) -> Result<BoundUpdate> {
+    let mut ctx = BinderCtx::new(db);
+    let mut bound_from = bind_from_clauses(&mut ctx, &from_tables, &[])?;
+    let target_offset: usize = bound_from.relations().map(|r| r.width).sum();
+    let target_rel = bind_table_factor_dml(db, target_factor, target_offset)?;
+    let table_id = match target_rel.source {
+        BoundSource::Table(tid) => tid,
+        BoundSource::View { .. }
+        | BoundSource::Cte(_)
+        | BoundSource::RecursiveSelf(_)
+        | BoundSource::Derived(_) => {
+            return Err(Error::SqlPlan(format!(
+                "cannot UPDATE '{}'",
+                target_rel.name
+            )));
+        }
+    };
+    if bound_from.relations().any(|r| r.alias == target_rel.alias) {
+        return Err(Error::SqlPlan(format!(
+            "table name '{}' specified more than once in UPDATE ... FROM; use a distinct table alias",
+            target_rel.alias
+        )));
+    }
+    let schema = db.table_schema(table_id)?;
+    let target_user_cols = target_rel.user_col_count;
+    let target_row_id_slot = target_offset + target_user_cols;
+    let target_alias_for_check = target_rel.clone();
+
+    // Place `from_tables` first and `CROSS JOIN target` last so any `LEFT`/`RIGHT`/`FULL` join
+    // inside `from_tables` preserves exact semantics and never NULL-pads `target._row_id`.
+    bound_from.joins.push(BoundJoin {
+        kind: JoinKind::Cross,
+        right_outer: false,
+        right: target_rel,
+        on: None,
+        asof_match: None,
+    });
+
+    let scope = Scope {
+        relations: bound_from.relations().collect(),
+        unqualified_primary_only: false,
+    };
+
+    let mut assign_cols = Vec::with_capacity(assignments_ast.len());
+    let mut assign_exprs = Vec::with_capacity(assignments_ast.len());
+    for asgn in assignments_ast {
+        let cname = extract_update_target_col(&asgn.target, &target_alias_for_check)?;
+        let col_idx = schema.column_index(&cname).ok_or_else(|| {
+            Error::SqlPlan(format!(
+                "unknown column '{cname}' in table '{}'",
+                schema.name
+            ))
+        })?;
+        if assign_cols.contains(&col_idx) {
+            return Err(Error::SqlPlan(format!(
+                "column '{cname}' assigned multiple times in UPDATE"
+            )));
+        }
+        if expr_contains_aggregate(&asgn.value) {
+            return Err(Error::SqlPlan(
+                "aggregate functions are not allowed in UPDATE SET".into(),
+            ));
+        }
+        let rhs_hir = bind_hir_expr(&mut ctx, &asgn.value, &scope, &[], ExprFlags::FILTER)?;
+        assign_cols.push(col_idx);
+        assign_exprs.push(rhs_hir);
+    }
+
+    let filter = match selection.as_ref() {
+        Some(e) => {
+            if expr_contains_aggregate(e) {
+                return Err(Error::SqlPlan(
+                    "aggregate functions are not allowed in WHERE".into(),
+                ));
+            }
+            Some(bind_hir_expr(&mut ctx, e, &scope, &[], ExprFlags::FILTER)?)
+        }
+        None => None,
+    };
+
+    let (ret_ref_cols, returning) = match returning_ast {
+        Some(items) => {
+            let raw_ret = bind_returning_multi(&target_alias_for_check, &scope, items)?;
+            let mut refs = std::collections::BTreeSet::new();
+            for e in &raw_ret.exprs {
+                e.collect_col_refs(&mut refs);
+            }
+            let ref_cols: Vec<usize> = refs.into_iter().collect();
+            let total_scope_width = target_offset + target_alias_for_check.width;
+            let mut remap = vec![None; total_scope_width];
+            for (slot, &col) in ref_cols.iter().enumerate() {
+                remap[col] = Some(slot);
+            }
+            let remapped_exprs = raw_ret
+                .exprs
+                .iter()
+                .map(|e| {
+                    e.remap_columns(&remap).ok_or_else(|| {
+                        Error::SqlExec("RETURNING expression reads an unmapped column".into())
+                    })
+                })
+                .collect::<Result<Vec<_>>>()?;
+            (
+                ref_cols,
+                Some(BoundReturning {
+                    columns: raw_ret.columns,
+                    exprs: remapped_exprs,
+                }),
+            )
+        }
+        None => (Vec::new(), None),
+    };
+
+    // Build projection: `[_row_id, assign_rhs..., ret_ref_cols...]`.
+    let mut select_exprs = Vec::with_capacity(1 + assign_exprs.len() + ret_ref_cols.len());
+    let mut output_columns = Vec::with_capacity(1 + assign_exprs.len() + ret_ref_cols.len());
+    select_exprs.push(HirExpr::ColumnRef {
+        depth: 0,
+        index: target_row_id_slot,
+        name: "_row_id".into(),
+        data_type: DataType::UInt64,
+    });
+    output_columns.push(ColumnMeta::new("_row_id", DataType::UInt64, false));
+
+    for (j, (col_idx, rhs)) in assign_cols.iter().zip(assign_exprs).enumerate() {
+        let ty = rhs
+            .inferred_type()
+            .unwrap_or(schema.columns[*col_idx].data_type);
+        output_columns.push(ColumnMeta::new(format!("__assign_{j}"), ty, true));
+        select_exprs.push(rhs);
+    }
+
+    for &scope_col in &ret_ref_cols {
+        let sc = scope_column_at(&scope, scope_col)?;
+        select_exprs.push(HirExpr::ColumnRef {
+            depth: 0,
+            index: scope_col,
+            name: sc.name.clone(),
+            data_type: sc.data_type,
+        });
+        output_columns.push(ColumnMeta::new(sc.name.clone(), sc.data_type, sc.nullable));
+    }
+
+    let query = BoundQuery {
+        ctes: Vec::new(),
+        body: BoundSetExpr::Select(Box::new(BoundSelect {
+            from: Some(bound_from),
+            filter,
+            distinct: false,
+            group_by: Vec::new(),
+            aggregates: Vec::new(),
+            has_aggregates: false,
+            having: None,
+            select_exprs,
+            output_columns: output_columns.clone(),
+        })),
+        order_by: Vec::new(),
+        limit: None,
+        offset: None,
+        output_columns,
+    };
+
+    Ok(BoundUpdate::Joined(BoundJoinUpdate {
+        table_id,
+        table_name: schema.name.clone(),
+        schema,
+        target_offset,
+        assign_cols,
+        ret_ref_cols,
+        returning,
+        query: Box::new(query),
+    }))
+}
+
+fn scope_column_at<'a>(scope: &'a Scope<'a>, idx: usize) -> Result<&'a ScopeColumn> {
+    for rel in &scope.relations {
+        if idx >= rel.offset && idx < rel.offset + rel.width {
+            return Ok(&rel.columns[idx - rel.offset]);
+        }
+    }
+    Err(Error::SqlPlan(format!(
+        "internal error: scope column index {idx} out of bounds"
+    )))
 }
 
 pub(super) fn bind_delete(db: &Database, del: ast::Delete) -> Result<BoundDelete> {
-    if del.using.is_some() {
-        return Err(Error::SqlPlan("DELETE USING is not yet supported".into()));
+    if del.limit.is_some() || !del.order_by.is_empty() {
+        return Err(Error::SqlPlan(
+            "DELETE with ORDER BY / LIMIT is not supported".into(),
+        ));
     }
     let from_tables = match del.from {
         ast::FromTable::WithFromKeyword(t) | ast::FromTable::WithoutKeyword(t) => t,
@@ -353,7 +597,23 @@ pub(super) fn bind_delete(db: &Database, del: ast::Delete) -> Result<BoundDelete
             "DELETE supports a single target table".into(),
         ));
     }
-    let rel = bind_table_factor_dml(db, from_tables.into_iter().next().unwrap().relation, 0)?;
+    let target_factor = from_tables.into_iter().next().unwrap().relation;
+    if let Some(using_tables) = del.using {
+        if using_tables.is_empty() {
+            return Err(Error::SqlPlan(
+                "DELETE ... USING requires at least one table".into(),
+            ));
+        }
+        return bind_delete_using(
+            db,
+            target_factor,
+            using_tables,
+            del.selection,
+            del.returning,
+        );
+    }
+
+    let rel = bind_table_factor_dml(db, target_factor, 0)?;
     let table_id = match rel.source {
         BoundSource::Table(tid) => tid,
         BoundSource::View { .. }
@@ -375,14 +635,326 @@ pub(super) fn bind_delete(db: &Database, del: ast::Delete) -> Result<BoundDelete
         .map(|items| bind_returning(&rel, items))
         .transpose()?;
 
-    Ok(BoundDelete {
+    Ok(BoundDelete::Single(Box::new(BoundSingleDelete {
         table_id,
         table_name: schema.name.clone(),
         schema,
         relation: rel,
         filter,
         returning,
-    })
+    })))
+}
+
+fn bind_delete_using(
+    db: &Database,
+    target_factor: ast::TableFactor,
+    using_tables: Vec<ast::TableWithJoins>,
+    selection: Option<AstExpr>,
+    returning_ast: Option<Vec<ast::SelectItem>>,
+) -> Result<BoundDelete> {
+    let mut ctx = BinderCtx::new(db);
+    let mut bound_from = bind_from_clauses(&mut ctx, &using_tables, &[])?;
+    let target_offset: usize = bound_from.relations().map(|r| r.width).sum();
+    let target_rel = bind_table_factor_dml(db, target_factor, target_offset)?;
+    let table_id = match target_rel.source {
+        BoundSource::Table(tid) => tid,
+        BoundSource::View { .. }
+        | BoundSource::Cte(_)
+        | BoundSource::RecursiveSelf(_)
+        | BoundSource::Derived(_) => {
+            return Err(Error::SqlPlan(format!(
+                "cannot DELETE from '{}'",
+                target_rel.name
+            )));
+        }
+    };
+    if bound_from.relations().any(|r| r.alias == target_rel.alias) {
+        return Err(Error::SqlPlan(format!(
+            "table name '{}' specified more than once in DELETE ... USING; use a distinct table alias",
+            target_rel.alias
+        )));
+    }
+    let schema = db.table_schema(table_id)?;
+    let target_row_id_slot = target_offset + target_rel.user_col_count;
+    let target_rel_copy = target_rel.clone();
+
+    bound_from.joins.push(BoundJoin {
+        kind: JoinKind::Cross,
+        right_outer: false,
+        right: target_rel,
+        on: None,
+        asof_match: None,
+    });
+
+    let scope = Scope {
+        relations: bound_from.relations().collect(),
+        unqualified_primary_only: false,
+    };
+
+    let filter = match selection.as_ref() {
+        Some(e) => {
+            if expr_contains_aggregate(e) {
+                return Err(Error::SqlPlan(
+                    "aggregate functions are not allowed in WHERE".into(),
+                ));
+            }
+            Some(bind_hir_expr(&mut ctx, e, &scope, &[], ExprFlags::FILTER)?)
+        }
+        None => None,
+    };
+
+    let mut select_exprs = vec![HirExpr::ColumnRef {
+        depth: 0,
+        index: target_row_id_slot,
+        name: "_row_id".into(),
+        data_type: DataType::UInt64,
+    }];
+    let mut output_columns = vec![ColumnMeta::new("_row_id", DataType::UInt64, false)];
+
+    let returning_columns = if let Some(items) = returning_ast {
+        let mut ret_cols = Vec::new();
+        for item in items {
+            match item {
+                ast::SelectItem::Wildcard(_) => {
+                    let ordered = std::iter::once(&target_rel_copy).chain(
+                        scope
+                            .relations
+                            .iter()
+                            .copied()
+                            .filter(|r| r.offset != target_offset),
+                    );
+                    for rel in ordered {
+                        for (i, c) in rel.columns.iter().enumerate() {
+                            if c.is_system {
+                                continue;
+                            }
+                            let meta = ColumnMeta::new(&c.name, c.data_type, c.nullable);
+                            ret_cols.push(meta.clone());
+                            output_columns.push(meta);
+                            select_exprs.push(HirExpr::ColumnRef {
+                                depth: 0,
+                                index: rel.offset + i,
+                                name: c.name.clone(),
+                                data_type: c.data_type,
+                            });
+                        }
+                    }
+                }
+                ast::SelectItem::QualifiedWildcard(kind, _) => {
+                    let qname = match kind {
+                        ast::SelectItemQualifiedWildcardKind::ObjectName(obj) => {
+                            normalize_object_name(&obj)?
+                        }
+                        other => {
+                            return Err(Error::SqlPlan(format!(
+                                "unsupported qualified wildcard in RETURNING: {other}"
+                            )));
+                        }
+                    };
+                    let mut matched: Option<&BoundRelation> = None;
+                    for rel in &scope.relations {
+                        if rel.matches_qualifier(&qname) {
+                            if matched.is_some() {
+                                return Err(Error::SqlPlan(format!(
+                                    "ambiguous table qualifier '{qname}' in RETURNING {qname}.*"
+                                )));
+                            }
+                            matched = Some(*rel);
+                        }
+                    }
+                    let rel = matched.ok_or_else(|| {
+                        Error::SqlPlan(format!(
+                            "unknown table or alias '{qname}' in RETURNING {qname}.*"
+                        ))
+                    })?;
+                    for (i, c) in rel.columns.iter().enumerate() {
+                        if c.is_system {
+                            continue;
+                        }
+                        let meta = ColumnMeta::new(&c.name, c.data_type, c.nullable);
+                        ret_cols.push(meta.clone());
+                        output_columns.push(meta);
+                        select_exprs.push(HirExpr::ColumnRef {
+                            depth: 0,
+                            index: rel.offset + i,
+                            name: c.name.clone(),
+                            data_type: c.data_type,
+                        });
+                    }
+                }
+                ast::SelectItem::UnnamedExpr(e) => {
+                    if expr_contains_aggregate(&e) {
+                        return Err(Error::SqlPlan(
+                            "aggregate functions are not allowed in RETURNING".into(),
+                        ));
+                    }
+                    let alias = default_expr_name(&e);
+                    let hir = bind_hir_expr(&mut ctx, &e, &scope, &[], ExprFlags::FILTER)?;
+                    let ty = hir.inferred_type().unwrap_or(DataType::VarChar);
+                    let nullable = scope.hir_expr_is_nullable(&hir);
+                    let meta = ColumnMeta::new(alias, ty, nullable);
+                    ret_cols.push(meta.clone());
+                    output_columns.push(meta);
+                    select_exprs.push(hir);
+                }
+                ast::SelectItem::ExprWithAlias { expr, alias } => {
+                    if expr_contains_aggregate(&expr) {
+                        return Err(Error::SqlPlan(
+                            "aggregate functions are not allowed in RETURNING".into(),
+                        ));
+                    }
+                    let hir = bind_hir_expr(&mut ctx, &expr, &scope, &[], ExprFlags::FILTER)?;
+                    let ty = hir.inferred_type().unwrap_or(DataType::VarChar);
+                    let nullable = scope.hir_expr_is_nullable(&hir);
+                    let meta = ColumnMeta::new(normalize_ident(&alias), ty, nullable);
+                    ret_cols.push(meta.clone());
+                    output_columns.push(meta);
+                    select_exprs.push(hir);
+                }
+                ast::SelectItem::ExprWithAliases { .. } => {
+                    return Err(Error::SqlPlan(
+                        "multiple column aliases are not supported in RETURNING".into(),
+                    ));
+                }
+            }
+        }
+        Some(ret_cols)
+    } else {
+        None
+    };
+
+    let query = BoundQuery {
+        ctes: Vec::new(),
+        body: BoundSetExpr::Select(Box::new(BoundSelect {
+            from: Some(bound_from),
+            filter,
+            distinct: false,
+            group_by: Vec::new(),
+            aggregates: Vec::new(),
+            has_aggregates: false,
+            having: None,
+            select_exprs,
+            output_columns: output_columns.clone(),
+        })),
+        order_by: Vec::new(),
+        limit: None,
+        offset: None,
+        output_columns,
+    };
+
+    Ok(BoundDelete::Joined(BoundJoinDelete {
+        table_id,
+        table_name: schema.name.clone(),
+        schema,
+        returning_columns,
+        query: Box::new(query),
+    }))
+}
+
+fn bind_returning_multi(
+    target_rel: &BoundRelation,
+    scope: &Scope<'_>,
+    items: Vec<ast::SelectItem>,
+) -> Result<BoundReturning> {
+    let mut columns = Vec::new();
+    let mut exprs = Vec::new();
+    for item in items {
+        match item {
+            ast::SelectItem::Wildcard(_) => {
+                // Target table columns first, then FROM / USING tables (matching PostgreSQL).
+                let ordered = std::iter::once(target_rel).chain(
+                    scope
+                        .relations
+                        .iter()
+                        .copied()
+                        .filter(|r| r.offset != target_rel.offset),
+                );
+                for rel in ordered {
+                    for (i, c) in rel.columns.iter().enumerate() {
+                        if c.is_system {
+                            continue;
+                        }
+                        columns.push(ColumnMeta::new(&c.name, c.data_type, c.nullable));
+                        exprs.push(BoundExpr::ColumnRef {
+                            index: rel.offset + i,
+                            name: c.name.clone(),
+                            data_type: c.data_type,
+                        });
+                    }
+                }
+            }
+            ast::SelectItem::QualifiedWildcard(kind, _) => {
+                let qname = match kind {
+                    ast::SelectItemQualifiedWildcardKind::ObjectName(obj) => {
+                        normalize_object_name(&obj)?
+                    }
+                    other => {
+                        return Err(Error::SqlPlan(format!(
+                            "unsupported qualified wildcard in RETURNING: {other}"
+                        )));
+                    }
+                };
+                let mut matched: Option<&BoundRelation> = None;
+                for rel in &scope.relations {
+                    if rel.matches_qualifier(&qname) {
+                        if matched.is_some() {
+                            return Err(Error::SqlPlan(format!(
+                                "ambiguous table qualifier '{qname}' in RETURNING {qname}.*"
+                            )));
+                        }
+                        matched = Some(*rel);
+                    }
+                }
+                let rel = matched.ok_or_else(|| {
+                    Error::SqlPlan(format!(
+                        "unknown table or alias '{qname}' in RETURNING {qname}.*"
+                    ))
+                })?;
+                for (i, c) in rel.columns.iter().enumerate() {
+                    if c.is_system {
+                        continue;
+                    }
+                    columns.push(ColumnMeta::new(&c.name, c.data_type, c.nullable));
+                    exprs.push(BoundExpr::ColumnRef {
+                        index: rel.offset + i,
+                        name: c.name.clone(),
+                        data_type: c.data_type,
+                    });
+                }
+            }
+            ast::SelectItem::UnnamedExpr(e) => {
+                check_ast_expr_budget(&e)?;
+                if expr_contains_aggregate(&e) {
+                    return Err(Error::SqlPlan(
+                        "aggregate functions are not allowed in RETURNING".into(),
+                    ));
+                }
+                let alias = default_expr_name(&e);
+                let bound = bind_scalar_expr(&e, scope)?;
+                let ty = bound.inferred_type().unwrap_or(DataType::VarChar);
+                columns.push(ColumnMeta::new(alias, ty, true));
+                exprs.push(bound);
+            }
+            ast::SelectItem::ExprWithAlias { expr, alias } => {
+                check_ast_expr_budget(&expr)?;
+                if expr_contains_aggregate(&expr) {
+                    return Err(Error::SqlPlan(
+                        "aggregate functions are not allowed in RETURNING".into(),
+                    ));
+                }
+                let bound = bind_scalar_expr(&expr, scope)?;
+                let ty = bound.inferred_type().unwrap_or(DataType::VarChar);
+                columns.push(ColumnMeta::new(normalize_ident(&alias), ty, true));
+                exprs.push(bound);
+            }
+            ast::SelectItem::ExprWithAliases { .. } => {
+                return Err(Error::SqlPlan(
+                    "multiple column aliases are not supported in RETURNING".into(),
+                ));
+            }
+        }
+    }
+    Ok(BoundReturning { columns, exprs })
 }
 
 fn bind_returning(rel: &BoundRelation, items: Vec<ast::SelectItem>) -> Result<BoundReturning> {

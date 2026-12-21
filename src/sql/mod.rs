@@ -9,6 +9,7 @@ pub mod expr;
 pub mod ir;
 pub mod opt;
 pub mod planner;
+pub mod settings;
 pub mod types;
 pub mod views;
 
@@ -20,6 +21,7 @@ use crate::exec::ExecutionStats;
 pub use crate::sql::executor::{CancelToken, ReadOnlyGuard, SqlBatchStream};
 use crate::sql::executor::{PreparedStamps, execute_plan, execute_plan_stream, validate_stamps};
 use crate::sql::planner::{PreparedStatement, plan_statement, plan_statement_unoptimized};
+pub use crate::sql::settings::{SessionSettings, SettingKey};
 use crate::sql::types::{ColumnMeta, format_value};
 use crate::types::Value;
 
@@ -53,14 +55,17 @@ impl SqlResult {
 pub struct SqlSession {
     db: Arc<Database>,
     active_txn: Option<OwnedTransaction>,
+    settings: SessionSettings,
     last_exec_stats: ExecutionStats,
 }
 
 impl SqlSession {
     pub fn new(db: Arc<Database>) -> Self {
+        let settings = SessionSettings::new(&db.config().exec);
         Self {
             db,
             active_txn: None,
+            settings,
             last_exec_stats: ExecutionStats::default(),
         }
     }
@@ -71,6 +76,21 @@ impl SqlSession {
 
     pub fn in_transaction(&self) -> bool {
         self.active_txn.is_some()
+    }
+
+    /// Set a session-level runtime configuration setting by name.
+    pub fn set_setting(&mut self, name: &str, value: Value) -> Result<()> {
+        self.settings.set_by_name(name, value)
+    }
+
+    /// Read the effective value of a session runtime configuration setting by name.
+    pub fn setting(&self, name: &str) -> Result<Value> {
+        self.settings.get_by_name(name)
+    }
+
+    /// Borrow the session's runtime settings table.
+    pub fn settings(&self) -> &SessionSettings {
+        &self.settings
     }
 
     /// Execution telemetry collected from the most recent materialized statement executed via
@@ -145,6 +165,7 @@ impl SqlSession {
             plan_statement(&self.db, bound)
         })?;
         statement.database = Some(Arc::downgrade(&self.db));
+        statement.plan_settings_stamp = self.settings.plan_settings_stamp();
         Ok(statement)
     }
 
@@ -157,6 +178,7 @@ impl SqlSession {
             plan_statement_unoptimized(&self.db, bound)
         })?;
         statement.database = Some(Arc::downgrade(&self.db));
+        statement.plan_settings_stamp = self.settings.plan_settings_stamp();
         Ok(statement)
     }
 
@@ -180,6 +202,11 @@ impl SqlSession {
                 "prepared statement belongs to a different database handle".into(),
             ));
         }
+        if stmt.plan_settings_stamp != self.settings.plan_settings_stamp() {
+            return Err(Error::SqlExec(
+                "prepared statement invalidated: planner-affecting session settings changed".into(),
+            ));
+        }
         // Validated in place: this runs on every execution, so it must not clone the stamps.
         validate_stamps(
             &self.db,
@@ -197,10 +224,14 @@ impl SqlSession {
         params: &[Value],
     ) -> Result<SqlResult> {
         self.validate_prepared(stmt)?;
-        crate::stack::charging(Some(Arc::clone(self.db.memory_manager())), || {
+        let memory = self
+            .settings
+            .effective_memory_manager(self.db.memory_manager(), &self.db.config().exec);
+        crate::stack::charging(Some(memory), || {
             execute_plan(
                 &self.db,
                 &mut self.active_txn,
+                &mut self.settings,
                 &stmt.plan,
                 params,
                 &mut self.last_exec_stats,
@@ -230,10 +261,14 @@ impl SqlSession {
         cancel: CancelToken,
     ) -> Result<SqlBatchStream<'_>> {
         self.validate_prepared(stmt)?;
-        crate::stack::charging(Some(Arc::clone(self.db.memory_manager())), || {
+        let memory = self
+            .settings
+            .effective_memory_manager(self.db.memory_manager(), &self.db.config().exec);
+        crate::stack::charging(Some(memory), || {
             execute_plan_stream(
                 &self.db,
                 &self.active_txn,
+                &self.settings,
                 &stmt.plan,
                 Self::stamps_of(stmt),
                 params,

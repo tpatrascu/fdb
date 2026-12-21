@@ -3473,3 +3473,264 @@ fn temporal_prepared_streams_rebind_over_spilled_composite_keys() {
     drop((s, db));
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn g1_right_and_full_outer_join_equivalence_rewrites_and_spill() {
+    let dir = temp_dir("g1_outer_joins");
+    {
+        let cfg = DbConfig {
+            sync_on_commit: false,
+            exec: fdb::ExecutionConfig {
+                worker_threads: 2,
+                target_batch_size: 16,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let db = Arc::new(Database::open(&dir, cfg).unwrap());
+        let mut s = SqlSession::new(Arc::clone(&db));
+
+        s.execute("CREATE TABLE a (id BIGINT, av VARCHAR)").unwrap();
+        s.execute("CREATE TABLE b (id BIGINT, bv VARCHAR)").unwrap();
+        s.execute("CREATE TABLE c (k BIGINT, cv BIGINT)").unwrap();
+        s.execute("CREATE TABLE bf (id DOUBLE, bv VARCHAR)")
+            .unwrap();
+        s.execute("CREATE TABLE empty_t (id BIGINT, ev VARCHAR)")
+            .unwrap();
+
+        s.execute(
+            "INSERT INTO a VALUES
+                (1, 'a1'), (1, 'a1b'), (2, 'a2'), (NULL, 'anull')",
+        )
+        .unwrap();
+        s.execute(
+            "INSERT INTO b VALUES
+                (1, 'b1'), (3, 'b3'), (NULL, 'bnull')",
+        )
+        .unwrap();
+        s.execute("INSERT INTO c VALUES (1, 10), (2, 20), (3, 30)")
+            .unwrap();
+        s.execute("INSERT INTO bf VALUES (1.0, 'bf1'), (3.0, 'bf3'), (NULL, 'bfnull')")
+            .unwrap();
+
+        // 1. RIGHT OUTER JOIN preserves SELECT * column order (left then right) & semantics.
+        let right_star = assert_opt_equiv(
+            &mut s,
+            "SELECT * FROM a RIGHT OUTER JOIN b ON a.id = b.id ORDER BY b.id, b.bv, a.av",
+            true,
+        );
+        assert_eq!(
+            right_star,
+            vec![
+                vec![
+                    Value::Int64(1),
+                    Value::VarChar("a1".into()),
+                    Value::Int64(1),
+                    Value::VarChar("b1".into()),
+                ],
+                vec![
+                    Value::Int64(1),
+                    Value::VarChar("a1b".into()),
+                    Value::Int64(1),
+                    Value::VarChar("b1".into()),
+                ],
+                vec![
+                    Value::Null,
+                    Value::Null,
+                    Value::Int64(3),
+                    Value::VarChar("b3".into()),
+                ],
+                vec![
+                    Value::Null,
+                    Value::Null,
+                    Value::Null,
+                    Value::VarChar("bnull".into()),
+                ],
+            ]
+        );
+
+        // 2. FULL OUTER JOIN: matches, left-only, right-only, NULL keys on both sides, empty sides,
+        //    cross-numeric families (Int64 = Float64), and non-equi NLJ.
+        let full_eq = assert_opt_equiv(
+            &mut s,
+            "SELECT a.id, a.av, b.id, b.bv FROM a FULL OUTER JOIN b ON a.id = b.id",
+            false,
+        );
+        assert_eq!(full_eq.len(), 6); // 2 matched (1,1), 1 left-only (2), 1 left-NULL, 1 right-only (3), 1 right-NULL
+
+        assert_opt_equiv(
+            &mut s,
+            "SELECT a.id, a.av, bf.id, bf.bv FROM a FULL OUTER JOIN bf ON a.id = bf.id",
+            false,
+        );
+        assert_opt_equiv(
+            &mut s,
+            "SELECT a.id, b.id FROM a FULL OUTER JOIN b ON a.id < b.id",
+            false,
+        );
+        assert_opt_equiv(
+            &mut s,
+            "SELECT a.id, e.id FROM a FULL OUTER JOIN empty_t e ON a.id = e.id",
+            false,
+        );
+        assert_opt_equiv(
+            &mut s,
+            "SELECT e.id, b.id FROM empty_t e FULL OUTER JOIN b ON e.id = b.id",
+            false,
+        );
+
+        // 3. Correlated subquery decorrelation over FULL OUTER JOIN.
+        assert_opt_equiv(
+            &mut s,
+            "SELECT a.id, b.id, (SELECT MAX(c.cv) FROM c WHERE c.k = COALESCE(a.id, b.id))
+             FROM a FULL OUTER JOIN b ON a.id = b.id",
+            false,
+        );
+
+        // 4. Optimizer outer-join conversion rewrites & GREATEST/LEAST null-rejection accuracy.
+        let p_left = explain_logical(
+            &mut s,
+            "SELECT a.id, b.id FROM a FULL OUTER JOIN b ON a.id = b.id WHERE a.id > 0",
+        );
+        assert!(
+            p_left.contains("Join [kind=Left") && !p_left.contains("Join [kind=Full"),
+            "Filter rejecting NULL left must convert Full -> Left:\n{p_left}"
+        );
+        assert_opt_equiv(
+            &mut s,
+            "SELECT a.id, b.id FROM a FULL OUTER JOIN b ON a.id = b.id WHERE a.id > 0",
+            false,
+        );
+        let p_right = explain_logical(
+            &mut s,
+            "SELECT a.id, b.id FROM a FULL OUTER JOIN b ON a.id = b.id WHERE b.id > 0",
+        );
+        assert!(
+            p_right.contains("Join [kind=Left") && !p_right.contains("Join [kind=Full"),
+            "Filter rejecting NULL right must convert Full -> swapped Left:\n{p_right}"
+        );
+        assert_opt_equiv(
+            &mut s,
+            "SELECT a.id, b.id FROM a FULL OUTER JOIN b ON a.id = b.id WHERE b.id > 0",
+            false,
+        );
+        let p_inner = explain_logical(
+            &mut s,
+            "SELECT a.id, b.id FROM a FULL OUTER JOIN b ON a.id = b.id WHERE a.id > 0 AND b.id > 0",
+        );
+        assert!(
+            p_inner.contains("Join [kind=Inner") && !p_inner.contains("Join [kind=Full"),
+            "Filter rejecting both NULL sides must convert Full -> Inner:\n{p_inner}"
+        );
+        assert_opt_equiv(
+            &mut s,
+            "SELECT a.id, b.id FROM a FULL OUTER JOIN b ON a.id = b.id WHERE a.id > 0 AND b.id > 0",
+            false,
+        );
+        // GREATEST(b.id, 1) > 0 is TRUE when b.id is NULL -> must NOT convert Left to Inner!
+        let p_greatest_keep = explain_logical(
+            &mut s,
+            "SELECT a.id, b.id FROM a LEFT OUTER JOIN b ON a.id = b.id WHERE GREATEST(b.id, 1) > 0",
+        );
+        assert!(
+            p_greatest_keep.contains("Join [kind=Left"),
+            "GREATEST(b.id, 1) > 0 does not reject NULL b.id:\n{p_greatest_keep}"
+        );
+        assert_opt_equiv(
+            &mut s,
+            "SELECT a.id, b.id FROM a LEFT OUTER JOIN b ON a.id = b.id WHERE GREATEST(b.id, 1) > 0",
+            false,
+        );
+
+        // 5. DBSP materialized view rejects FULL OUTER JOIN.
+        assert!(matches!(
+            s.execute(
+                "CREATE MATERIALIZED VIEW mv_full AS
+                 SELECT a.id AS aid, b.id AS bid FROM a FULL OUTER JOIN b ON a.id = b.id"
+            ),
+            Err(Error::ViewNotIncremental(_))
+        ));
+
+        // 6. Forced Grace spill & spilled NLJ parity for FULL OUTER JOIN (including NULL build keys,
+        //    build-only partitions, mixed numeric families, and empty probe side).
+        s.execute("CREATE TABLE big_l (k BIGINT, pad VARCHAR)")
+            .unwrap();
+        s.execute("CREATE TABLE big_r (k BIGINT, pad VARCHAR)")
+            .unwrap();
+        s.execute("CREATE TABLE big_rf (k DOUBLE, pad VARCHAR)")
+            .unwrap();
+        let lid = db.table_id("big_l").unwrap();
+        let rid = db.table_id("big_r").unwrap();
+        let rfid = db.table_id("big_rf").unwrap();
+        let mut tx = db.begin_txn();
+        for i in 0..180i64 {
+            let lk = if i % 15 == 0 {
+                Value::Null
+            } else {
+                Value::Int64(i * 2) // even keys 0..358
+            };
+            tx.insert(
+                lid,
+                vec![lk, Value::VarChar(format!("L_{i}_{}", "x".repeat(128)))],
+            )
+            .unwrap();
+        }
+        for i in 0..220i64 {
+            let rk = if i % 11 == 0 {
+                Value::Null
+            } else {
+                Value::Int64(i * 3) // multiples of 3 -> matches on multiples of 6, plus many unmatched build keys
+            };
+            let rk_f = match &rk {
+                Value::Int64(v) => Value::Float64(*v as f64),
+                _ => Value::Null,
+            };
+            let pad = Value::VarChar(format!("R_{i}_{}", "y".repeat(128)));
+            tx.insert(rid, vec![rk, pad.clone()]).unwrap();
+            tx.insert(rfid, vec![rk_f, pad]).unwrap();
+        }
+        tx.commit().unwrap();
+
+        let grace_sql = "SELECT l.k, r.k, COUNT(*) FROM big_l l FULL OUTER JOIN big_r r ON l.k = r.k GROUP BY l.k, r.k";
+        let cross_fam_sql = "SELECT l.k, r.k, COUNT(*) FROM big_l l FULL OUTER JOIN big_rf r ON l.k = r.k GROUP BY l.k, r.k";
+        let empty_probe_sql =
+            "SELECT e.id, r.k FROM empty_t e FULL OUTER JOIN big_r r ON e.id = r.k";
+
+        let expected_grace = canonicalize_rows(&query_rows(s.execute(grace_sql).unwrap()), false);
+        let expected_cross =
+            canonicalize_rows(&query_rows(s.execute(cross_fam_sql).unwrap()), false);
+        let expected_empty_probe =
+            canonicalize_rows(&query_rows(s.execute(empty_probe_sql).unwrap()), false);
+
+        // Tighten statement_memory_limit_bytes to force Grace hash-join spilling.
+        s.execute("SET statement_memory_limit_bytes = 65536")
+            .unwrap();
+        assert_eq!(
+            canonicalize_rows(&query_rows(s.execute(grace_sql).unwrap()), false),
+            expected_grace
+        );
+        assert_eq!(
+            canonicalize_rows(&query_rows(s.execute(cross_fam_sql).unwrap()), false),
+            expected_cross
+        );
+        assert_eq!(
+            canonicalize_rows(&query_rows(s.execute(empty_probe_sql).unwrap()), false),
+            expected_empty_probe
+        );
+
+        // Spilled non-equi NLJ FULL OUTER JOIN.
+        let nlj_sql = "SELECT a.id, r.k FROM a FULL OUTER JOIN big_r r ON a.id < r.k AND r.k < 20";
+        s.execute("RESET statement_memory_limit_bytes").unwrap();
+        let expected_nlj = canonicalize_rows(&query_rows(s.execute(nlj_sql).unwrap()), false);
+        s.execute("SET statement_memory_limit_bytes = 65536")
+            .unwrap();
+        assert_eq!(
+            canonicalize_rows(&query_rows(s.execute(nlj_sql).unwrap()), false),
+            expected_nlj
+        );
+
+        assert_eq!(db.memory_manager().used_bytes(), 0);
+        assert_eq!(db.spill_manager().active_file_count(), 0);
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}

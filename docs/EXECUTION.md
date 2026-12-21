@@ -135,7 +135,7 @@ Uncompiled composite `VecExpr` trees remain valid; `eval_properties()` conservat
   - `Timestamp` vs `VarChar` parses strings via `parse_timestamp_micros` on non-null pairs.
   - Incompatible types error only if at least one non-null pair exists.
 - **`CAST` (`eval_cast`, `cast_array`)**: Mirrors `sql::types::coerce_value` across all 9 `DataType`s, including checked integer narrowing, `float_to_integer`, ISO-8601 timestamp parsing, UTF-8 validation for `VarBytes -> VarChar`, and `format_value` for `-> VarChar`.
-- **Scalar functions (`eval_scalar_func`)**: `COALESCE`, `NULLIF` (zero-copy `replace_null_buffer` on Arrow arrays), `LOWER`, `UPPER`, `TRIM`, `LENGTH` (character count for `VarChar`, byte count for `VarBytes`), `CONCAT` (skips `NULL`s), `SUBSTRING` (1-based character offset with `i128` arithmetic), and `ABS` (checked on signed ints).
+- **Scalar functions (`eval_scalar_func`)**: `COALESCE`, `NULLIF` (zero-copy `replace_null_buffer` on Arrow arrays), `GREATEST`, `LEAST` (`CASE`/`COALESCE` lossless branch unification with `NULL` ignoring), `LOWER`, `UPPER`, `TRIM`, `LENGTH` (character count for `VarChar`, byte count for `VarBytes`), `CONCAT` (skips `NULL`s), `SUBSTRING` (1-based character offset with `i128` arithmetic), `ABS` (checked on signed ints), and math functions (`POWER`/`POW`, `SQRT`, `CBRT`, `EXP`, `LN`, `LOG`/`LOG10`/`LOG2`, `FLOOR`, `CEIL`/`CEILING`, `ROUND`, `TRUNC`, `SIGN`, `MOD`, `PI`, `DEGREES`, `RADIANS`) matching `eval_expr` bit-for-bit.
 
 ### Differential Verification ([differential.rs](../src/exec/vec_expr/tests/differential.rs))
 
@@ -332,8 +332,8 @@ Streaming operators implement `VectorizedOp` ([pipeline/mod.rs](../src/exec/pipe
 | `Project` | `ProjectOp` | `true` | `false` | Preserved unchanged |
 | `Negate` | `NegateOp` | `true` | `false` | Flips `None -> -1` or `w -> -w` |
 | `LimitOffset` | `LimitOffsetOp` | `true` iff parallel mode (`budget.is_some()`) | `false` | Preserved in lockstep |
-| `HashJoinProbe` | `HashJoinProbeOp` | `!state.is_spilled()` | `true` | Rejected (`Error::Unsupported`) |
-| `NestedLoopJoinProbe` | `NestedLoopJoinProbeOp` | `true` | `true` | Rejected (`Error::Unsupported`) |
+| `HashJoinProbe` | `HashJoinProbeOp` | `!state.is_spilled() && kind != JoinKind::Full` | `true` | Rejected (`Error::Unsupported`) |
+| `NestedLoopJoinProbe` | `NestedLoopJoinProbeOp` | `kind != JoinKind::Full` | `true` | Rejected (`Error::Unsupported`) |
 | `IndexNestedLoopJoin` | `IndexNestedLoopJoinOp` | `true` | `true` | Rejected (`Error::Unsupported`) |
 
 ### `FilterOp`, `ProjectOp`, `NegateOp`, and `LimitOffsetOp` ([spool.rs](../src/exec/pipeline/spool.rs))
@@ -353,7 +353,7 @@ Streaming operators implement `VectorizedOp` ([pipeline/mod.rs](../src/exec/pipe
 
 ## Join Execution (Hash, Grace, Nested-Loop, and Index Nested-Loop)
 
-All three join implementations live in [join.rs](../src/exec/pipeline/join/mod.rs) and support `fdb`'s 7 `JoinKind` variants (except `IndexNestedLoopJoinOp`, which rejects `Mark { is_in: true }`). None of the join operators accept weighted Z-set batches (`weights.is_some()` returns `Error::Unsupported`).
+All three join implementations live in [join/mod.rs](../src/exec/pipeline/join/mod.rs) and support `fdb`'s 8 `JoinKind` variants (except `IndexNestedLoopJoinOp`, which rejects `Full` and `Mark { is_in: true }`). None of the join operators accept weighted Z-set batches (`weights.is_some()` returns `Error::Unsupported`).
 
 ### Join Kinds and Bounded-Chunk Candidate Evaluation (`JoinStreamEvaluator`)
 
@@ -361,6 +361,7 @@ All three join implementations live in [join.rs](../src/exec/pipeline/join/mod.r
 | :--- | :--- | :--- |
 | `Inner` / `Cross` | `left + right` | Emits every `(l, r)` passing equi-keys and `residual_on`. |
 | `Left` | `left + right` | Emits matched pairs plus unmatched left rows padded with right `NULL`s. |
+| `Full` | `left + right` | Emits matched pairs, unmatched left rows padded with right `NULL`s, and unmatched right rows padded with left `NULL`s (tracked via a per-partition/build `matched_right` bitmap; probes run serially so build-match bits stay contention-free). |
 | `Semi` | `left` | Emits each left row at most once if any right row matches; short-circuits (`ProbeAction::SkipLeftRow`) on first match. |
 | `Anti` | `left` | Emits each left row that has no matching right row; short-circuits on first match. |
 | `Single` | `left + right` | Scalar subquery join: emits at most one matching right row per left row (or right `NULL`s if zero matches); errors with `"scalar subquery produced more than one row"` on a second match. |
@@ -392,7 +393,7 @@ A spill switches the entire build and all probes to canonical encoded keys. The 
 
 ### Out-of-Core Grace Hash Join, Recursive Re-Partitioning, and Skew Fallback
 
-When the build side spills, `HashJoinBuildSink` partitions right-side rows into `P = choose_partition_count(spill_trigger_bytes)` unsorted `.run` files using `RadixPartitionWriter` and a per-join randomized `PartitionHasher`. Rows with non-`null_safe` `NULL` keys receive partition ID `u16::MAX` and are skipped.
+When the build side spills, `HashJoinBuildSink` partitions right-side rows into `P = choose_partition_count(spill_trigger_bytes)` unsorted `.run` files using `RadixPartitionWriter` and a per-join randomized `PartitionHasher`. Rows with non-`null_safe` `NULL` keys receive partition ID `u16::MAX` and are skipped unless `preserve_unmatched_build` is set (for `JoinKind::Full`), in which case they are preserved in a dedicated `null_key_rows` run and emitted NULL-padded at probe EOF. Build-only partitions (empty probe side) similarly stream through `EmitUnmatchedBuild`.
 
 ```mermaid
 flowchart TD
@@ -434,7 +435,7 @@ Key behavioural details of Grace mode:
 Used for cross joins and non-equi joins (for example inequality or `OR` join predicates):
 
 - **Build**: Stages right-side batches under memory reservations, spilling to a single unsorted `.run` file (`NestedLoopJoinMode::Spilled`) if memory reaches `spill_trigger_bytes / 2` or `should_spill()` fires (or if final concatenation reservation fails).
-- **Probe**: `supports_parallel() == true` in both in-memory and spilled modes (spilled right blocks are read lock-free via `pread`). Processes left batches in `target_batch_size` tiles across all right rows/blocks, supporting all 7 `JoinKind`s.
+- **Probe**: `supports_parallel() == true` in both in-memory and spilled modes for non-`Full` joins (`false` for `JoinKind::Full`, which tracks a `matched_right` bitmap across build blocks and streams unmatched right rows during `flush_next`). Processes left batches in `target_batch_size` tiles across all right rows/blocks, supporting all 8 `JoinKind`s.
 
 ### Index Nested-Loop Join (`IndexNestedLoopJoinOp`)
 
@@ -444,7 +445,7 @@ Streaming probe operator (no build stage) that probes a secondary B+ tree index 
 - Deduplicates candidate `RowId`s per outer row with `seen_rids: HashSet<RowId>` and fetches projected visible columns via `txn.get_projected`.
 - **Fast short-circuit**: For `Semi`, `Anti`, and `Mark { is_in: false }` with empty `right_filters` and no `residual_on`, stops the index scan on the very first visible row (`can_short_circuit_first_live_row`).
 - Otherwise buffers matched `(cand_l, compact_rows)` up to `chunk_size`, converts to `RecordBatch`, applies `right_widen_exprs` and `right_filters` vectorially, evaluates `residual_on`, and emits chunks.
-- Supports `Inner`, `Cross`, `Left`, `Semi`, `Anti`, `Single`, and `Mark { is_in: false }`; rejects `Mark { is_in: true }` with `Error::Unsupported`. Parallel-safe (`supports_parallel() == true`).
+- Supports `Inner`, `Cross`, `Left`, `Semi`, `Anti`, `Single`, and `Mark { is_in: false }`; rejects `Full` and `Mark { is_in: true }` with `Error::Unsupported`. Parallel-safe (`supports_parallel() == true`).
 
 ---
 
@@ -481,6 +482,9 @@ Every breaker sink implements `PipelineSink` ([pipeline/mod.rs](../src/exec/pipe
 | `Sum` (`Float64`) | Optional exact floating subtotal per group | Deduplicates coerced `Float64` bit patterns | `Float64`; rounds the exact subtotal to nearest with ties to even |
 | `Avg` | `int_sums: Vec<i128>`, optional exact floating subtotal per group, `counts: Vec<u64>` | Deduplicates typed arguments | `Float64`; converts each subtotal to `f64`, adds them, then divides by the count as `f64`; `NULL` if `count == 0` |
 | `Min` / `Max` | `ExtremeCol` (typed per `DataType`) | Same as non-distinct | Same as input; floats compared via `f32::total_cmp` / `f64::total_cmp` |
+| `ArgMin` / `ArgMax` | `ArgExtremeState` (`best_key: ExtremeCol`, `best_arg: ExtremeCol`) | Rejected | Output type of `arg`; ignores `NULL` keys; ties on equal `key` break deterministically by smallest `arg` (`NULL` last); spills and merges via 2-column `(best_key, best_arg)` partials |
+
+- **Per-aggregate `FILTER (WHERE ...)`**: Each `VecAggSpec` carries an optional `filter: Option<VecExpr>`. Before evaluating an aggregate's argument expressions, the sink evaluates `filter` into an active-row mask and runs the argument expressions only on rows where `filter` is `TRUE`, while preserving empty-filter groups via group-presence tracking.
 
 - **Ungrouped input** skips group IDs. `COUNT(col)` reads the validity count, `COUNT(*)` the row count, and `MIN`/`MAX` use Arrow's kernels. Integer `SUM` and `AVG` use exact 128-bit partials, because Arrow's sums wrap or fail at 64 bits. A filtered `COUNT` counts the selection bitmap and gathers no payload.
 - Ungrouped aggregation produces one row on empty input. Counts return zero and the remaining aggregates return `NULL`. Grouped aggregation produces zero rows.

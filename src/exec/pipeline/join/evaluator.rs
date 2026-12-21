@@ -218,7 +218,7 @@ impl JoinAccumulator {
         let state = match kind {
             JoinKind::Asof => unreachable!("ASOF join executes via TemporalJoinProbeOp"),
             JoinKind::Inner | JoinKind::Cross => JoinAccState::InnerOrCross,
-            JoinKind::Left => JoinAccState::Left {
+            JoinKind::Left | JoinKind::Full => JoinAccState::Left {
                 matched: vec![false; n_left],
             },
             JoinKind::Semi | JoinKind::Anti => JoinAccState::SemiOrAnti {
@@ -273,6 +273,7 @@ pub(super) struct JoinStreamEvaluator<'a, 'c> {
     ctx: &'a ExecContext<'c>,
     pub(super) chunk_size: usize,
     n_left_u32: u32,
+    matched_right: Option<&'a mut [u8]>,
     pub(super) acc: JoinAccumulator,
 }
 
@@ -308,6 +309,7 @@ impl<'a, 'c> JoinStreamEvaluator<'a, 'c> {
             ctx,
             chunk_size,
             n_left_u32,
+            matched_right: None,
             acc,
         })
     }
@@ -351,8 +353,14 @@ impl<'a, 'c> JoinStreamEvaluator<'a, 'c> {
             ctx,
             chunk_size: ctx.target_batch_size().max(1),
             n_left_u32,
+            matched_right: None,
             acc,
         }
+    }
+
+    pub(super) fn with_matched_right(mut self, matched_right: Option<&'a mut [u8]>) -> Self {
+        self.matched_right = matched_right;
+        self
     }
 
     /// Buffer one candidate pair; returns `true` once the buffer reaches the row or byte budget.
@@ -473,16 +481,28 @@ impl<'a, 'c> JoinStreamEvaluator<'a, 'c> {
                 let out = match self.residual_on {
                     Some(pred) => {
                         let mask = pred.eval_bool_mask(&combined.batch, self.ctx.params)?;
-                        for (pos, &l_idx) in self.acc.cand_l.iter().enumerate() {
+                        for (pos, (&l_idx, &r_idx)) in self
+                            .acc
+                            .cand_l
+                            .iter()
+                            .zip(self.acc.cand_r.iter())
+                            .enumerate()
+                        {
                             if mask.value(pos) {
                                 matched[l_idx as usize] = true;
+                                if let Some(mr) = self.matched_right.as_deref_mut() {
+                                    bit_set(mr, r_idx as usize);
+                                }
                             }
                         }
                         combined.into_filtered(&mask)?
                     }
                     None => {
-                        for &l_idx in &self.acc.cand_l {
+                        for (&l_idx, &r_idx) in self.acc.cand_l.iter().zip(self.acc.cand_r.iter()) {
                             matched[l_idx as usize] = true;
+                            if let Some(mr) = self.matched_right.as_deref_mut() {
+                                bit_set(mr, r_idx as usize);
+                            }
                         }
                         combined
                     }

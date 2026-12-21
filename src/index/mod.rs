@@ -72,19 +72,23 @@ pub struct IndexInsertOutcome {
 /// The `IndexBuildBegin` record is appended *before* the root page image, so every page this
 /// build goes on to allocate is preceded in the log by a record naming the build that owns it.
 /// Recovery relies on that ordering twice: to keep the `next_index_id` watermark past an
-/// identity whose build failed or whose index was dropped with its table (so a later index can
-/// never inherit this incarnation's split records), and to reclaim the pages of a build that
-/// never reached the durable catalog.
-pub fn begin_index_build(bp: &BufferPool, table_id: TableId, index_id: IndexId) -> Result<PageId> {
+/// Allocate and initialize an empty secondary B+ tree root page (logged as `PageImage`).
+pub fn init_empty_index_root(
+    bp: &BufferPool,
+    table_id: TableId,
+    index_id: IndexId,
+) -> Result<PageId> {
     let root_id = bp.disk().allocate_page()?;
-    bp.wal().append(
-        TxnId::NONE,
-        WalRecord::IndexBuildBegin {
-            table_id,
-            index_id,
-            root_page_id: root_id,
-        },
-    )?;
+    init_empty_index_root_at(bp, table_id, index_id, root_id)?;
+    Ok(root_id)
+}
+
+fn init_empty_index_root_at(
+    bp: &BufferPool,
+    table_id: TableId,
+    index_id: IndexId,
+    root_id: PageId,
+) -> Result<()> {
     let mut buf = PageBuf::new(bp.page_size());
     buf.with_mut(|b| -> Result<()> {
         IndexLeafMut::init(
@@ -112,6 +116,23 @@ pub fn begin_index_build(bp: &BufferPool, table_id: TableId, index_id: IndexId) 
         stamp_page_checksum(b);
     });
     bp.replace_page(root_id, buf, lsn)?;
+    Ok(())
+}
+
+/// identity whose build failed or whose index was dropped with its table (so a later index can
+/// never inherit this incarnation's split records), and to reclaim the pages of a build that
+/// never reached the durable catalog.
+pub fn begin_index_build(bp: &BufferPool, table_id: TableId, index_id: IndexId) -> Result<PageId> {
+    let root_id = bp.disk().allocate_page()?;
+    bp.wal().append(
+        TxnId::NONE,
+        WalRecord::IndexBuildBegin {
+            table_id,
+            index_id,
+            root_page_id: root_id,
+        },
+    )?;
+    init_empty_index_root_at(bp, table_id, index_id, root_id)?;
     Ok(root_id)
 }
 

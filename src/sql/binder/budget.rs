@@ -398,7 +398,9 @@ pub(super) fn check_ast_expr_budget(root: &AstExpr) -> Result<()> {
             | AstExpr::UnaryOp { expr: inner, .. }
             | AstExpr::IsNull(inner)
             | AstExpr::IsNotNull(inner)
-            | AstExpr::Cast { expr: inner, .. } => {
+            | AstExpr::Cast { expr: inner, .. }
+            | AstExpr::Floor { expr: inner, .. }
+            | AstExpr::Ceil { expr: inner, .. } => {
                 stack.push((inner, depth + 1));
             }
             AstExpr::Interval(iv) => {
@@ -482,6 +484,19 @@ pub(super) fn check_ast_expr_budget(root: &AstExpr) -> Result<()> {
                             _ => {}
                         }
                     }
+                    for clause in &list.clauses {
+                        if let ast::FunctionArgumentClause::OrderBy(obs) = clause {
+                            for o in obs {
+                                stack.push((&o.expr, depth + 1));
+                            }
+                        }
+                    }
+                }
+                if let Some(flt) = &f.filter {
+                    stack.push((flt, depth + 1));
+                }
+                for o in &f.within_group {
+                    stack.push((&o.expr, depth + 1));
                 }
                 if let Some(ast::WindowType::WindowSpec(spec)) = &f.over {
                     for p in &spec.partition_by {

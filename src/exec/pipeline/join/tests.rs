@@ -371,7 +371,7 @@ fn grace_build_readers_follow_planned_and_reusable_probe_ownership() {
         state.hasher = PartitionHasher::from_seed(23);
         let state = Arc::new(state);
         state
-            .spill_build_batches(std::slice::from_ref(&right), false, &ctx)
+            .spill_build_batches(std::slice::from_ref(&right), false, false, &ctx)
             .unwrap();
         let build = match planned_probes {
             Some(count) => HashJoinBuildSink::new_for_plan(Arc::clone(&state), count, false),
@@ -1363,7 +1363,9 @@ fn grace_cross_family_join_qualifies_matches_before_finalizing_rows() {
                     };
                     (&marked, vec![vec![left.clone(), mark]])
                 }
-                JoinKind::Asof => unreachable!("ASOF not exercised by hash-join test"),
+                JoinKind::Asof | JoinKind::Full => {
+                    unreachable!("ASOF/Full not exercised by this hash-join test")
+                }
             };
             for spill in [false, true] {
                 let got = run_hash_join(
@@ -1889,7 +1891,7 @@ fn grace_duplicate_fanout_is_bounded_across_probe_paths() {
                 vec![false],
             ));
             state
-                .spill_build_batches(&right_batches, cross_family, &ctx)
+                .spill_build_batches(&right_batches, cross_family, false, &ctx)
                 .unwrap();
             HashJoinBuildSink::new(Arc::clone(&state))
                 .finalize(&ctx)
@@ -2001,7 +2003,9 @@ fn grace_repartition_empty_child_output_is_bounded() {
             .flat_map(|key| (0..620).map(move |id| vec![Value::Int64(key), Value::Int64(id)]))
             .collect();
         let build = rows_to_record_batch(&schema, &build_rows).unwrap();
-        state.spill_build_batches(&[build], false, &ctx).unwrap();
+        state
+            .spill_build_batches(&[build], false, false, &ctx)
+            .unwrap();
         HashJoinBuildSink::new(Arc::clone(&state))
             .finalize(&ctx)
             .unwrap();
@@ -2110,7 +2114,9 @@ fn recursive_probe_repartition_writes_from_its_workspace_under_a_competitor() {
             .flat_map(|key| (0..620).map(move |id| vec![Value::Int64(key), Value::Int64(id)]))
             .collect();
         let build = rows_to_record_batch(&schema, &build_rows).unwrap();
-        state.spill_build_batches(&[build], false, &ctx).unwrap();
+        state
+            .spill_build_batches(&[build], false, false, &ctx)
+            .unwrap();
         HashJoinBuildSink::new(Arc::clone(&state))
             .finalize(&ctx)
             .unwrap();
@@ -3709,7 +3715,12 @@ fn join_build_sinks_and_probe_ops_respect_cancellation() {
             Arc::clone(&combined_schema),
         );
         assert!(matches!(
-            nlj_probe.process(batch.clone(), &mut (), &cancel_ctx, &mut |_| Ok(true)),
+            nlj_probe.process(
+                batch.clone(),
+                &mut NestedLoopJoinProbeLocal::default(),
+                &cancel_ctx,
+                &mut |_| Ok(true)
+            ),
             Err(Error::Cancelled)
         ));
     }
@@ -3864,7 +3875,12 @@ fn join_operators_reject_weighted_zset_batches() {
     );
     for wb in [&weighted, &empty_weighted] {
         assert!(matches!(
-            nlj_probe.process(wb.clone(), &mut (), &ctx, &mut |_| Ok(true)),
+            nlj_probe.process(
+                wb.clone(),
+                &mut NestedLoopJoinProbeLocal::default(),
+                &ctx,
+                &mut |_| Ok(true)
+            ),
             Err(Error::Unsupported(_))
         ));
     }
@@ -3984,7 +4000,12 @@ fn join_state_unfinalized_probe_double_finalize_and_poisoned_mutex_return_errors
     );
     for b in [&batch, &empty_batch] {
         assert!(matches!(
-            nlj_probe_uninit.process(b.clone(), &mut (), &live_ctx, &mut |_| Ok(true)),
+            nlj_probe_uninit.process(
+                b.clone(),
+                &mut NestedLoopJoinProbeLocal::default(),
+                &live_ctx,
+                &mut |_| Ok(true)
+            ),
             Err(Error::SqlExec(_))
         ));
     }

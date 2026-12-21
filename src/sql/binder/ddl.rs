@@ -174,8 +174,87 @@ fn extract_index_column_name(ic: &ast::IndexColumn) -> Result<String> {
     }
 }
 
-pub(super) fn bind_create_table(ct: ast::CreateTable) -> Result<BoundStatement> {
+pub(super) fn bind_create_table(
+    db: &Database,
+    ct: ast::CreateTable,
+    ctas_aliases: Option<Vec<String>>,
+) -> Result<BoundStatement> {
+    if ct.temporary {
+        return Err(Error::SqlPlan(
+            "temporary tables are not yet implemented".into(),
+        ));
+    }
+    if ct.or_replace {
+        return Err(Error::SqlPlan(
+            "CREATE OR REPLACE TABLE is not supported".into(),
+        ));
+    }
     let name = normalize_object_name(&ct.name)?;
+
+    if let Some(query_ast) = ct.query {
+        if !ct.columns.is_empty() || !ct.constraints.is_empty() {
+            return Err(Error::SqlPlan(
+                "CREATE TABLE ... AS does not support explicit column types or constraints; use (col1, col2) aliases".into(),
+            ));
+        }
+        if let Some(wd) = ct.with_data
+            && wd.statistics.is_some()
+        {
+            return Err(Error::SqlPlan(
+                "CREATE TABLE ... AS WITH [NO] DATA AND [NO] STATISTICS is not supported".into(),
+            ));
+        }
+        let with_data = ct.with_data.is_none_or(|wd| wd.data);
+        let query = bind_query(db, &query_ast)?;
+        if query.output_columns.is_empty() {
+            return Err(Error::SqlPlan(
+                "CREATE TABLE ... AS query must return at least one column".into(),
+            ));
+        }
+        if let Some(ref aliases) = ctas_aliases
+            && aliases.len() != query.output_columns.len()
+        {
+            return Err(Error::SqlPlan(format!(
+                "CREATE TABLE ... AS specifies {} column aliases, but query returns {} columns",
+                aliases.len(),
+                query.output_columns.len()
+            )));
+        }
+        let untyped = set_expr_untyped_nulls(&query.body);
+        let mut columns = Vec::with_capacity(query.output_columns.len());
+        let mut seen = std::collections::HashSet::with_capacity(query.output_columns.len());
+        for (i, col_meta) in query.output_columns.iter().enumerate() {
+            let col_name = match &ctas_aliases {
+                Some(aliases) => aliases[i].clone(),
+                None => col_meta.name.clone(),
+            };
+            if RESERVED_COLUMN_NAMES.contains(&col_name.as_str()) {
+                return Err(Error::SqlPlan(format!(
+                    "column name '{col_name}' is reserved for fdb system columns"
+                )));
+            }
+            if !seen.insert(col_name.clone()) {
+                return Err(Error::SqlPlan(format!(
+                    "duplicate column name '{col_name}' in CREATE TABLE ... AS"
+                )));
+            }
+            if untyped.get(i).copied().unwrap_or(false) {
+                return Err(Error::SqlPlan(format!(
+                    "CREATE TABLE ... AS column {} ('{col_name}') has an untyped NULL or parameter; add an explicit CAST",
+                    i + 1
+                )));
+            }
+            columns.push(ColumnDef::new(col_name, col_meta.data_type, true));
+        }
+        return Ok(BoundStatement::CreateTableAs {
+            name,
+            columns,
+            query: Box::new(query),
+            if_not_exists: ct.if_not_exists,
+            with_data,
+        });
+    }
+
     let mut columns = Vec::with_capacity(ct.columns.len());
     let mut indexes: Vec<BoundTableIndexSpec> = Vec::new();
     let mut has_primary = false;
@@ -424,4 +503,59 @@ pub(super) fn bind_alter_table(db: &Database, at: ast::AlterTable) -> Result<Bou
             "unsupported ALTER TABLE operation: {other}"
         ))),
     }
+}
+
+pub(super) fn bind_truncate(db: &Database, tr: ast::Truncate) -> Result<BoundStatement> {
+    if tr.partitions.is_some() {
+        return Err(Error::SqlPlan(
+            "TRUNCATE ... PARTITION is not supported".into(),
+        ));
+    }
+    if tr.on_cluster.is_some() {
+        return Err(Error::SqlPlan(
+            "TRUNCATE ... ON CLUSTER is not supported".into(),
+        ));
+    }
+    if tr.if_exists {
+        return Err(Error::SqlPlan(
+            "TRUNCATE ... IF EXISTS is not supported".into(),
+        ));
+    }
+    if let Some(identity) = tr.identity {
+        return Err(Error::SqlPlan(format!(
+            "TRUNCATE ... {identity:?} IDENTITY is not supported"
+        )));
+    }
+    if let Some(cascade) = tr.cascade {
+        return Err(Error::SqlPlan(format!(
+            "TRUNCATE ... {cascade} is not supported"
+        )));
+    }
+    if tr.table_names.is_empty() {
+        return Err(Error::SqlPlan(
+            "TRUNCATE requires at least one table name".into(),
+        ));
+    }
+    let mut tables = Vec::with_capacity(tr.table_names.len());
+    for target in tr.table_names {
+        if target.only {
+            return Err(Error::SqlPlan("TRUNCATE ONLY is not supported".into()));
+        }
+        if target.has_asterisk {
+            return Err(Error::SqlPlan(
+                "TRUNCATE ... * inheritance modifier is not supported".into(),
+            ));
+        }
+        let name = normalize_object_name(&target.name)?;
+        if !db.table_exists(&name) {
+            if db.get_view(&name).is_some() {
+                return Err(Error::SqlPlan(format!(
+                    "cannot TRUNCATE materialized view '{name}'"
+                )));
+            }
+            return Err(Error::TableNotFound(name));
+        }
+        tables.push(name);
+    }
+    Ok(BoundStatement::Truncate { tables })
 }

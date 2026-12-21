@@ -107,6 +107,7 @@ impl QueryMemoryAccount {
 /// `spill_trigger_bytes`.
 #[derive(Debug)]
 pub struct MemoryManager {
+    parent: Option<Arc<MemoryManager>>,
     limit_bytes: usize,
     spill_trigger_bytes: usize,
     used_bytes: AtomicUsize,
@@ -130,6 +131,21 @@ pub struct MemoryManager {
 impl MemoryManager {
     /// Construct a `MemoryManager` with hard cap `limit_bytes` and spill threshold ratio in `(0, 1]`.
     pub fn new(limit_bytes: usize, spill_trigger_ratio: f64) -> Self {
+        Self::new_with_parent(None, limit_bytes, spill_trigger_ratio)
+    }
+
+    /// Construct a statement-scoped child `MemoryManager` with a tighter cap that forwards every
+    /// admission and release to `parent`, enforcing both limits atomically.
+    pub fn child(parent: Arc<MemoryManager>, limit_bytes: usize, spill_trigger_ratio: f64) -> Self {
+        let capped = limit_bytes.max(1).min(parent.limit_bytes());
+        Self::new_with_parent(Some(parent), capped, spill_trigger_ratio)
+    }
+
+    fn new_with_parent(
+        parent: Option<Arc<MemoryManager>>,
+        limit_bytes: usize,
+        spill_trigger_ratio: f64,
+    ) -> Self {
         let limit_bytes = limit_bytes.max(1);
         let ratio = if spill_trigger_ratio.is_finite() {
             spill_trigger_ratio.clamp(0.0, 1.0)
@@ -140,6 +156,7 @@ impl MemoryManager {
             .floor()
             .clamp(1.0, limit_bytes as f64) as usize;
         Self {
+            parent,
             limit_bytes,
             spill_trigger_bytes,
             used_bytes: AtomicUsize::new(0),
@@ -230,12 +247,17 @@ impl MemoryManager {
 
     #[inline]
     pub fn available_bytes(&self) -> usize {
-        self.limit_bytes.saturating_sub(self.used_bytes())
+        let local = self.limit_bytes.saturating_sub(self.used_bytes());
+        match &self.parent {
+            Some(parent) => local.min(parent.available_bytes()),
+            None => local,
+        }
     }
 
     #[inline]
     pub fn should_spill(&self) -> bool {
         self.used_bytes() > self.spill_trigger_bytes
+            || self.parent.as_ref().is_some_and(|p| p.should_spill())
     }
 
     /// Create an empty RAII [`MemoryReservation`] attached to this manager and optional query account.
@@ -312,6 +334,9 @@ impl MemoryManager {
         if let Some(counter) = self.kind_counter(kind) {
             counter.fetch_add(delta, Ordering::AcqRel);
         }
+        if let Some(parent) = &self.parent {
+            parent.add_kind(kind, delta);
+        }
     }
 
     #[inline]
@@ -329,6 +354,9 @@ impl MemoryManager {
                     Err(actual) => cur = actual,
                 }
             }
+        }
+        if let Some(parent) = &self.parent {
+            parent.sub_kind(kind, delta);
         }
     }
 
@@ -403,6 +431,26 @@ impl MemoryManager {
                 Ordering::Acquire,
             ) {
                 Ok(_) => {
+                    if let Some(parent) = &self.parent {
+                        match parent.try_alloc(delta, usize::MAX, label, kind) {
+                            Ok(parent_pressure) => {
+                                self.peak_bytes.fetch_max(next, Ordering::Relaxed);
+                                return Ok(
+                                    if next > self.spill_trigger_bytes
+                                        || parent_pressure == MemoryPressure::ShouldSpill
+                                    {
+                                        MemoryPressure::ShouldSpill
+                                    } else {
+                                        MemoryPressure::Ok
+                                    },
+                                );
+                            }
+                            Err(err) => {
+                                self.free_local(delta);
+                                return Err(err);
+                            }
+                        }
+                    }
                     self.peak_bytes.fetch_max(next, Ordering::Relaxed);
                     #[cfg(test)]
                     crate::exec::profile::observe(|p| {
@@ -420,12 +468,7 @@ impl MemoryManager {
         }
     }
 
-    fn free(&self, delta: usize) {
-        #[cfg(test)]
-        self.res_ops.fetch_add(1, Ordering::Relaxed);
-        if delta == 0 {
-            return;
-        }
+    fn free_local(&self, delta: usize) {
         let mut cur = self.used_bytes.load(Ordering::Acquire);
         loop {
             let next = cur.saturating_sub(delta);
@@ -442,6 +485,18 @@ impl MemoryManager {
         if self.release_waiters.load(Ordering::Acquire) > 0 {
             let _guard = self.release_lock.lock().unwrap();
             self.release_cv.notify_all();
+        }
+    }
+
+    fn free(&self, delta: usize) {
+        #[cfg(test)]
+        self.res_ops.fetch_add(1, Ordering::Relaxed);
+        if delta == 0 {
+            return;
+        }
+        self.free_local(delta);
+        if let Some(parent) = &self.parent {
+            parent.free(delta);
         }
     }
 

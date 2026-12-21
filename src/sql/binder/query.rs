@@ -455,9 +455,10 @@ fn set_expr_refs_recursive_self(se: &BoundSetExpr, cte_id: CteId) -> bool {
                     .iter()
                     .any(|e| expr_refs_recursive_self(e, cte_id))
                 || sel.aggregates.iter().any(|a| {
-                    a.arg
-                        .as_ref()
-                        .is_some_and(|e| expr_refs_recursive_self(e, cte_id))
+                    a.args.iter().any(|e| expr_refs_recursive_self(e, cte_id))
+                        || a.filter
+                            .as_ref()
+                            .is_some_and(|e| expr_refs_recursive_self(e, cte_id))
                 })
                 || sel
                     .having
@@ -567,9 +568,10 @@ fn validate_recursive_step_select(
             .iter()
             .any(|e| expr_refs_recursive_self(e, cte_id))
         || sel.aggregates.iter().any(|a| {
-            a.arg
-                .as_ref()
-                .is_some_and(|e| expr_refs_recursive_self(e, cte_id))
+            a.args.iter().any(|e| expr_refs_recursive_self(e, cte_id))
+                || a.filter
+                    .as_ref()
+                    .is_some_and(|e| expr_refs_recursive_self(e, cte_id))
         })
         || sel
             .having
@@ -932,7 +934,7 @@ fn bind_set_expr_inner(
     }
 }
 
-fn set_expr_untyped_nulls(expr: &BoundSetExpr) -> Vec<bool> {
+pub(super) fn set_expr_untyped_nulls(expr: &BoundSetExpr) -> Vec<bool> {
     match expr {
         BoundSetExpr::Select(s) => s
             .select_exprs
@@ -1007,92 +1009,7 @@ pub(super) fn bind_select(
     let bound_from = if select.from.is_empty() {
         None
     } else {
-        let mut from_iter = select.from.iter();
-        let first = from_iter.next().unwrap();
-        let base = bind_table_factor_query(ctx, &first.relation, 0, outer_scopes)?;
-        let mut next_offset = base.width;
-        let mut joins: Vec<BoundJoin> = Vec::new();
-
-        for j in &first.joins {
-            let left_width = next_offset;
-            let mut right = bind_table_factor_query(ctx, &j.relation, next_offset, outer_scopes)?;
-            next_offset += right.width;
-            let (kind, on_ast, match_cond_ast) = match &j.join_operator {
-                ast::JoinOperator::Inner(c) | ast::JoinOperator::Join(c) => {
-                    (JoinKind::Inner, extract_join_on(c)?, None)
-                }
-                ast::JoinOperator::Left(c) | ast::JoinOperator::LeftOuter(c) => {
-                    (JoinKind::Left, extract_join_on(c)?, None)
-                }
-                ast::JoinOperator::CrossJoin(_) => (JoinKind::Cross, None, None),
-                ast::JoinOperator::AsOf {
-                    match_condition,
-                    constraint,
-                } => (
-                    JoinKind::Asof,
-                    extract_join_on(constraint)?,
-                    Some(match_condition),
-                ),
-                other => {
-                    return Err(Error::SqlPlan(format!("unsupported JOIN type: {other:?}")));
-                }
-            };
-            let mut rel_refs: Vec<&BoundRelation> = Vec::with_capacity(joins.len() + 2);
-            rel_refs.push(&base);
-            for prev in &joins {
-                rel_refs.push(&prev.right);
-            }
-            rel_refs.push(&right);
-            let join_scope = Scope {
-                relations: rel_refs,
-                unqualified_primary_only: false,
-            };
-            let asof_match = if let Some(mc_ast) = match_cond_ast {
-                let mc_hir =
-                    bind_hir_expr(ctx, mc_ast, &join_scope, outer_scopes, ExprFlags::FILTER)?;
-                Some(validate_asof_match_condition(mc_hir, left_width)?)
-            } else {
-                None
-            };
-            let on = on_ast
-                .map(|e| bind_hir_expr(ctx, e, &join_scope, outer_scopes, ExprFlags::FILTER))
-                .transpose()?;
-            if kind == JoinKind::Asof
-                && let Some(ref on_hir) = on
-            {
-                validate_asof_on_clause(on_hir, left_width)?;
-            }
-            if matches!(kind, JoinKind::Left | JoinKind::Asof) {
-                for column in &mut right.columns {
-                    column.nullable = true;
-                }
-            }
-            joins.push(BoundJoin {
-                kind,
-                right,
-                on,
-                asof_match,
-            });
-        }
-
-        // Comma-separated FROM tables become CROSS JOINs
-        for extra in from_iter {
-            if !extra.joins.is_empty() {
-                return Err(Error::SqlPlan(
-                    "mixing comma-joins with explicit JOINs is not supported".into(),
-                ));
-            }
-            let right = bind_table_factor_query(ctx, &extra.relation, next_offset, outer_scopes)?;
-            next_offset += right.width;
-            joins.push(BoundJoin {
-                kind: JoinKind::Cross,
-                right,
-                on: None,
-                asof_match: None,
-            });
-        }
-
-        Some(BoundFrom { base, joins })
+        Some(bind_from_clauses(ctx, &select.from, outer_scopes)?)
     };
 
     let scope = match &bound_from {
@@ -1413,6 +1330,117 @@ fn bind_select_expr_item(
     Ok(())
 }
 
+pub(super) fn bind_from_clauses(
+    ctx: &mut BinderCtx<'_>,
+    from: &[ast::TableWithJoins],
+    outer_scopes: &[&Scope<'_>],
+) -> Result<BoundFrom> {
+    let mut from_iter = from.iter();
+    let first = from_iter.next().expect("non-empty FROM list");
+    let mut base = bind_table_factor_query(ctx, &first.relation, 0, outer_scopes)?;
+    let mut next_offset = base.width;
+    let mut joins: Vec<BoundJoin> = Vec::new();
+
+    for j in &first.joins {
+        let left_width = next_offset;
+        let mut right = bind_table_factor_query(ctx, &j.relation, next_offset, outer_scopes)?;
+        next_offset += right.width;
+        let (kind, right_outer, on_ast, match_cond_ast) = match &j.join_operator {
+            ast::JoinOperator::Inner(c) | ast::JoinOperator::Join(c) => {
+                (JoinKind::Inner, false, extract_join_on(c)?, None)
+            }
+            ast::JoinOperator::Left(c) | ast::JoinOperator::LeftOuter(c) => {
+                (JoinKind::Left, false, extract_join_on(c)?, None)
+            }
+            ast::JoinOperator::Right(c) | ast::JoinOperator::RightOuter(c) => {
+                (JoinKind::Left, true, extract_join_on(c)?, None)
+            }
+            ast::JoinOperator::FullOuter(c) => (JoinKind::Full, false, extract_join_on(c)?, None),
+            ast::JoinOperator::CrossJoin(_) => (JoinKind::Cross, false, None, None),
+            ast::JoinOperator::AsOf {
+                match_condition,
+                constraint,
+            } => (
+                JoinKind::Asof,
+                false,
+                extract_join_on(constraint)?,
+                Some(match_condition),
+            ),
+            other => {
+                return Err(Error::SqlPlan(format!("unsupported JOIN type: {other:?}")));
+            }
+        };
+        let mut rel_refs: Vec<&BoundRelation> = Vec::with_capacity(joins.len() + 2);
+        rel_refs.push(&base);
+        for prev in &joins {
+            rel_refs.push(&prev.right);
+        }
+        rel_refs.push(&right);
+        let join_scope = Scope {
+            relations: rel_refs,
+            unqualified_primary_only: false,
+        };
+        let asof_match = if let Some(mc_ast) = match_cond_ast {
+            let mc_hir = bind_hir_expr(ctx, mc_ast, &join_scope, outer_scopes, ExprFlags::FILTER)?;
+            Some(validate_asof_match_condition(mc_hir, left_width)?)
+        } else {
+            None
+        };
+        let on = on_ast
+            .map(|e| bind_hir_expr(ctx, e, &join_scope, outer_scopes, ExprFlags::FILTER))
+            .transpose()?;
+        if kind == JoinKind::Asof
+            && let Some(ref on_hir) = on
+        {
+            validate_asof_on_clause(on_hir, left_width)?;
+        }
+        if right_outer || kind == JoinKind::Full {
+            for column in &mut base.columns {
+                column.nullable = true;
+            }
+            for prev in &mut joins {
+                for column in &mut prev.right.columns {
+                    column.nullable = true;
+                }
+            }
+        }
+        if (!right_outer && kind == JoinKind::Left)
+            || matches!(kind, JoinKind::Full | JoinKind::Asof)
+        {
+            for column in &mut right.columns {
+                column.nullable = true;
+            }
+        }
+        joins.push(BoundJoin {
+            kind,
+            right_outer,
+            right,
+            on,
+            asof_match,
+        });
+    }
+
+    // Comma-separated FROM tables become CROSS JOINs
+    for extra in from_iter {
+        if !extra.joins.is_empty() {
+            return Err(Error::SqlPlan(
+                "mixing comma-joins with explicit JOINs is not supported".into(),
+            ));
+        }
+        let right = bind_table_factor_query(ctx, &extra.relation, next_offset, outer_scopes)?;
+        next_offset += right.width;
+        joins.push(BoundJoin {
+            kind: JoinKind::Cross,
+            right_outer: false,
+            right,
+            on: None,
+            asof_match: None,
+        });
+    }
+
+    Ok(BoundFrom { base, joins })
+}
+
 fn extract_join_on(constraint: &ast::JoinConstraint) -> Result<Option<&AstExpr>> {
     match constraint {
         ast::JoinConstraint::On(e) => Ok(Some(e)),
@@ -1664,7 +1692,9 @@ fn push_ast_expr_children<'a>(expr: &'a AstExpr, stack: &mut Vec<&'a AstExpr>) {
         | AstExpr::UnaryOp { expr: e, .. }
         | AstExpr::IsNull(e)
         | AstExpr::IsNotNull(e)
-        | AstExpr::Cast { expr: e, .. } => stack.push(e),
+        | AstExpr::Cast { expr: e, .. }
+        | AstExpr::Floor { expr: e, .. }
+        | AstExpr::Ceil { expr: e, .. } => stack.push(e),
         AstExpr::BinaryOp { left, right, .. }
         | AstExpr::IsDistinctFrom(left, right)
         | AstExpr::IsNotDistinctFrom(left, right) => {
@@ -1742,6 +1772,34 @@ fn push_ast_expr_children<'a>(expr: &'a AstExpr, stack: &mut Vec<&'a AstExpr>) {
     }
 }
 
+fn push_ast_function_children<'a>(f: &'a ast::Function, stack: &mut Vec<&'a AstExpr>) {
+    if let ast::FunctionArguments::List(list) = &f.args {
+        for a in &list.args {
+            match a {
+                ast::FunctionArg::Unnamed(ast::FunctionArgExpr::Expr(e))
+                | ast::FunctionArg::Named {
+                    arg: ast::FunctionArgExpr::Expr(e),
+                    ..
+                } => stack.push(e),
+                _ => {}
+            }
+        }
+        for clause in &list.clauses {
+            if let ast::FunctionArgumentClause::OrderBy(obs) = clause {
+                for o in obs {
+                    stack.push(&o.expr);
+                }
+            }
+        }
+    }
+    if let Some(flt) = &f.filter {
+        stack.push(flt);
+    }
+    for o in &f.within_group {
+        stack.push(&o.expr);
+    }
+}
+
 pub(super) fn expr_contains_aggregate(root: &AstExpr) -> bool {
     let mut stack = vec![root];
     while let Some(expr) = stack.pop() {
@@ -1749,22 +1807,11 @@ pub(super) fn expr_contains_aggregate(root: &AstExpr) -> bool {
             AstExpr::Function(f) => {
                 if f.over.is_none() {
                     let name = normalize_object_name(&f.name).unwrap_or_default();
-                    if matches!(name.as_str(), "count" | "sum" | "avg" | "min" | "max") {
+                    if is_aggregate_func_name(&name) {
                         return true;
                     }
                 }
-                if let ast::FunctionArguments::List(list) = &f.args {
-                    for a in &list.args {
-                        match a {
-                            ast::FunctionArg::Unnamed(ast::FunctionArgExpr::Expr(e))
-                            | ast::FunctionArg::Named {
-                                arg: ast::FunctionArgExpr::Expr(e),
-                                ..
-                            } => stack.push(e),
-                            _ => {}
-                        }
-                    }
-                }
+                push_ast_function_children(f, &mut stack);
                 if let Some(ast::WindowType::WindowSpec(spec)) = &f.over {
                     for p in &spec.partition_by {
                         stack.push(p);
@@ -1788,18 +1835,7 @@ pub(super) fn expr_contains_window(root: &AstExpr) -> bool {
                 if f.over.is_some() {
                     return true;
                 }
-                if let ast::FunctionArguments::List(list) = &f.args {
-                    for a in &list.args {
-                        match a {
-                            ast::FunctionArg::Unnamed(ast::FunctionArgExpr::Expr(e))
-                            | ast::FunctionArg::Named {
-                                arg: ast::FunctionArgExpr::Expr(e),
-                                ..
-                            } => stack.push(e),
-                            _ => {}
-                        }
-                    }
-                }
+                push_ast_function_children(f, &mut stack);
             }
             other => push_ast_expr_children(other, &mut stack),
         }
@@ -1825,18 +1861,7 @@ pub(super) fn expr_contains_subquery(root: &AstExpr) -> bool {
                 stack.push(expr);
             }
             AstExpr::Function(f) => {
-                if let ast::FunctionArguments::List(list) = &f.args {
-                    for a in &list.args {
-                        match a {
-                            ast::FunctionArg::Unnamed(ast::FunctionArgExpr::Expr(e))
-                            | ast::FunctionArg::Named {
-                                arg: ast::FunctionArgExpr::Expr(e),
-                                ..
-                            } => stack.push(e),
-                            _ => {}
-                        }
-                    }
-                }
+                push_ast_function_children(f, &mut stack);
             }
             other => push_ast_expr_children(other, &mut stack),
         }

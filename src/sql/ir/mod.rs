@@ -284,7 +284,7 @@ impl MirExpr {
                 saw_dur
             }
             MirExpr::ScalarFunc {
-                func: ScalarFunc::Coalesce,
+                func: ScalarFunc::Coalesce | ScalarFunc::Greatest | ScalarFunc::Least,
                 args,
             } => {
                 let mut saw_dur = false;
@@ -883,22 +883,27 @@ impl MirExpr {
 #[derive(Debug, Clone, PartialEq)]
 pub struct MirAggExpr {
     pub kind: AggKind,
-    pub arg: Option<MirExpr>,
+    pub args: Vec<MirExpr>,
+    pub filter: Option<MirExpr>,
     pub distinct: bool,
     pub output_type: DataType,
 }
 
 impl MirAggExpr {
     pub fn collect_cols(&self, out: &mut BTreeSet<ColId>) {
-        if let Some(ref a) = self.arg {
+        for a in &self.args {
             a.collect_cols(out);
+        }
+        if let Some(ref f) = self.filter {
+            f.collect_cols(out);
         }
     }
 
     pub fn remap_cols(&self, map: &BTreeMap<ColId, ColId>) -> Self {
         Self {
             kind: self.kind,
-            arg: self.arg.as_ref().map(|a| a.remap_cols(map)),
+            args: self.args.iter().map(|a| a.remap_cols(map)).collect(),
+            filter: self.filter.as_ref().map(|f| f.remap_cols(map)),
             distinct: self.distinct,
             output_type: self.output_type,
         }
@@ -1424,6 +1429,7 @@ impl PlanGraph {
                     }
                     JoinKind::Inner
                     | JoinKind::Left
+                    | JoinKind::Full
                     | JoinKind::Cross
                     | JoinKind::Single
                     | JoinKind::Asof => {
@@ -1782,13 +1788,22 @@ impl PlanGraph {
                 let as_: Vec<String> = aggs
                     .iter()
                     .map(|(c, a)| {
-                        let arg = a
-                            .arg
-                            .as_ref()
-                            .map(|e| e.fmt_with_cols(&self.cols))
-                            .unwrap_or_else(|| "*".into());
+                        let args_str = if a.args.is_empty() {
+                            "*".to_string()
+                        } else {
+                            a.args
+                                .iter()
+                                .map(|e| e.fmt_with_cols(&self.cols))
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        };
                         let dist = if a.distinct { "DISTINCT " } else { "" };
-                        format!("{c}:={:?}({dist}{arg})", a.kind)
+                        let flt = a
+                            .filter
+                            .as_ref()
+                            .map(|f| format!(" FILTER (WHERE {})", f.fmt_with_cols(&self.cols)))
+                            .unwrap_or_default();
+                        format!("{c}:={:?}({dist}{args_str}){flt}", a.kind)
                     })
                     .collect();
                 let _ = writeln!(

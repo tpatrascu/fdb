@@ -287,6 +287,7 @@ impl LayoutEncoder<'_> {
             JoinKind::Mark { is_in: false } => 6,
             JoinKind::Mark { is_in: true } => 7,
             JoinKind::Asof => 8,
+            JoinKind::Full => 9,
         });
     }
 
@@ -461,6 +462,25 @@ impl LayoutEncoder<'_> {
                     ScalarFunc::Coalesce => 6,
                     ScalarFunc::NullIf => 7,
                     ScalarFunc::Abs => 8,
+                    ScalarFunc::Power => 9,
+                    ScalarFunc::Sqrt => 10,
+                    ScalarFunc::Cbrt => 11,
+                    ScalarFunc::Exp => 12,
+                    ScalarFunc::Ln => 13,
+                    ScalarFunc::Log10 => 14,
+                    ScalarFunc::Log2 => 15,
+                    ScalarFunc::LogBase => 16,
+                    ScalarFunc::Floor => 17,
+                    ScalarFunc::Ceil => 18,
+                    ScalarFunc::Round => 19,
+                    ScalarFunc::Trunc => 20,
+                    ScalarFunc::Sign => 21,
+                    ScalarFunc::Mod => 22,
+                    ScalarFunc::Pi => 23,
+                    ScalarFunc::Degrees => 24,
+                    ScalarFunc::Radians => 25,
+                    ScalarFunc::Greatest => 26,
+                    ScalarFunc::Least => 27,
                 });
                 self.exprs(args);
             }
@@ -644,8 +664,11 @@ impl LayoutEncoder<'_> {
                         AggKind::Avg => 3,
                         AggKind::Min => 4,
                         AggKind::Max => 5,
+                        AggKind::ArgMin => 6,
+                        AggKind::ArgMax => 7,
                     });
-                    self.opt_expr(agg.arg.as_ref());
+                    self.exprs(&agg.args);
+                    self.opt_expr(agg.filter.as_ref());
                     self.bool(agg.distinct);
                     self.ty(agg.output_type);
                     self.col(*col);

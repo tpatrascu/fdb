@@ -39,8 +39,11 @@ pub use crate::sql::expr::like::CompiledLike;
 use crate::sql::expr::like::LikeMatcher;
 use crate::sql::expr::{
     BinaryOp, BoundExpr, ScalarFunc, UnaryOp, collect_bound_chain, eval_abs_scalar,
-    eval_arith_scalar, eval_ts_arith_scalar, eval_unary_scalar, format_expr_literal, like_operator,
-    sql_compare,
+    eval_arith_scalar, eval_binary_float_math_scalar, eval_floor_ceil_scalar, eval_ln_f64,
+    eval_log_base_f64, eval_log2_f64, eval_log10_f64, eval_mod_scalar, eval_power_f64,
+    eval_round_trunc_f64, eval_round_trunc_int128, eval_round_trunc_scalar, eval_sign_scalar,
+    eval_sqrt_f64, eval_ts_arith_scalar, eval_unary_float_math_scalar, eval_unary_scalar,
+    format_expr_literal, like_operator, sql_compare, value_to_f64,
 };
 use crate::sql::ir::{ColId, ColInfo, MirExpr, collect_mir_chain};
 use crate::sql::types::{
@@ -782,7 +785,7 @@ impl VecExpr {
                 .map(|expr| expr.sort_key_type(params))
                 .fold(Null, SortKeyType::with_branch),
             Self::ScalarFunc {
-                func: ScalarFunc::Coalesce,
+                func: ScalarFunc::Coalesce | ScalarFunc::Greatest | ScalarFunc::Least,
                 args,
             } => args
                 .iter()
@@ -805,9 +808,31 @@ impl VecExpr {
                 ..
             }
             | Self::ScalarFunc {
-                func: ScalarFunc::Abs,
+                func:
+                    ScalarFunc::Abs
+                    | ScalarFunc::Floor
+                    | ScalarFunc::Ceil
+                    | ScalarFunc::Round
+                    | ScalarFunc::Trunc
+                    | ScalarFunc::Sign
+                    | ScalarFunc::Mod,
                 ..
             } => Numeric,
+            Self::ScalarFunc {
+                func:
+                    ScalarFunc::Power
+                    | ScalarFunc::Sqrt
+                    | ScalarFunc::Cbrt
+                    | ScalarFunc::Exp
+                    | ScalarFunc::Ln
+                    | ScalarFunc::Log10
+                    | ScalarFunc::Log2
+                    | ScalarFunc::LogBase
+                    | ScalarFunc::Pi
+                    | ScalarFunc::Degrees
+                    | ScalarFunc::Radians,
+                ..
+            } => Fixed(DataType::Float64),
             Self::ScalarFunc {
                 func: ScalarFunc::NullIf,
                 args,
@@ -1166,6 +1191,27 @@ impl VecExpr {
                 (result.inferred_type, result.runtime_type, false)
             }
             Self::ScalarFunc {
+                func: ScalarFunc::Greatest | ScalarFunc::Least,
+                args,
+            } => {
+                let valid_arity = !args.is_empty();
+                let arg_props: Vec<ExprProperties> = args.iter().map(&mut child).collect();
+                let mut cmp_fallible = !valid_arity;
+                for i in 0..arg_props.len() {
+                    for j in (i + 1)..arg_props.len() {
+                        if !arg_props[i]
+                            .runtime_type
+                            .comparison_is_infallible(arg_props[j].runtime_type)
+                        {
+                            cmp_fallible = true;
+                        }
+                    }
+                }
+                let result = ExprProperties::branches(arg_props.into_iter());
+                batch_dependent = result.batch_dependent;
+                (result.inferred_type, result.runtime_type, cmp_fallible)
+            }
+            Self::ScalarFunc {
                 func: ScalarFunc::Concat,
                 args,
             } => {
@@ -1174,11 +1220,24 @@ impl VecExpr {
                 }
                 fixed(DataType::VarChar, false)
             }
+            Self::ScalarFunc {
+                func: ScalarFunc::Pi,
+                args,
+            } => {
+                for arg in args {
+                    child(arg);
+                }
+                fixed(DataType::Float64, !args.is_empty())
+            }
             Self::ScalarFunc { func, args } => {
-                let first = args.first().map_or(ExprProperties::UNKNOWN, &mut child);
+                let arg_props: Vec<ExprProperties> = args.iter().map(&mut child).collect();
+                let first = arg_props
+                    .first()
+                    .copied()
+                    .unwrap_or(ExprProperties::UNKNOWN);
                 let rt = first.runtime_type;
                 let valid_arity = scalar_func_has_valid_arity(*func, args.len());
-                let inferred = func.inferred_type(std::iter::once(first.inferred_type));
+                let inferred = func.inferred_type(arg_props.iter().map(|p| p.inferred_type));
                 match func {
                     ScalarFunc::Lower | ScalarFunc::Upper | ScalarFunc::Trim => (
                         inferred,
@@ -1203,8 +1262,71 @@ impl VecExpr {
                                 )
                             }),
                     ),
+                    ScalarFunc::Floor | ScalarFunc::Ceil | ScalarFunc::Sign => {
+                        (inferred, rt, !valid_arity || !rt.accepts(is_numeric))
+                    }
+                    ScalarFunc::Round | ScalarFunc::Trunc => {
+                        let scale_rt = arg_props.get(1).map(|p| p.runtime_type);
+                        let runtime = match scale_rt {
+                            Some(Null) => Null,
+                            _ => rt,
+                        };
+                        let is_fallible = !valid_arity
+                            || (rt != Null && !matches!(scale_rt, Some(Null)))
+                                && (!rt.accepts(is_numeric)
+                                    || scale_rt.is_some_and(|st| {
+                                        !st.accepts(|dt| {
+                                            matches!(dt, DataType::Int32 | DataType::Int64)
+                                        }) || (*func == ScalarFunc::Round
+                                            && !rt.accepts(|dt| {
+                                                matches!(dt, DataType::Float32 | DataType::Float64)
+                                            }))
+                                    }));
+                        (inferred, runtime, is_fallible)
+                    }
+                    ScalarFunc::Cbrt
+                    | ScalarFunc::Exp
+                    | ScalarFunc::Degrees
+                    | ScalarFunc::Radians => (
+                        inferred,
+                        rt.or_null(DataType::Float64),
+                        !valid_arity || !rt.accepts(is_numeric),
+                    ),
+                    ScalarFunc::Sqrt | ScalarFunc::Ln | ScalarFunc::Log10 | ScalarFunc::Log2 => (
+                        inferred,
+                        rt.or_null(DataType::Float64),
+                        !valid_arity || rt != Null,
+                    ),
+                    ScalarFunc::Power | ScalarFunc::LogBase => {
+                        let rhs = arg_props.get(1).copied().unwrap_or(ExprProperties::UNKNOWN);
+                        let runtime = match (rt, rhs.runtime_type) {
+                            (Null, _) | (_, Null) => Null,
+                            (Fixed(_), Fixed(_)) => Fixed(DataType::Float64),
+                            _ => Unknown,
+                        };
+                        (
+                            inferred,
+                            runtime,
+                            !valid_arity || (rt != Null && rhs.runtime_type != Null),
+                        )
+                    }
+                    ScalarFunc::Mod => {
+                        let rhs = arg_props.get(1).copied().unwrap_or(ExprProperties::UNKNOWN);
+                        let runtime = match (rt, rhs.runtime_type) {
+                            (Null, _) | (_, Null) => Null,
+                            (Fixed(a), Fixed(b)) => {
+                                promote_numeric_type(a, b).map_or(Unknown, Fixed)
+                            }
+                            _ => Unknown,
+                        };
+                        (
+                            inferred,
+                            runtime,
+                            !valid_arity || (rt != Null && rhs.runtime_type != Null),
+                        )
+                    }
                     ScalarFunc::NullIf => {
-                        let rhs = args.get(1).map_or(ExprProperties::UNKNOWN, &mut child);
+                        let rhs = arg_props.get(1).copied().unwrap_or(ExprProperties::UNKNOWN);
                         // All-equal batches can produce untyped NULL even when the first argument
                         // has a concrete type.
                         batch_dependent = rt != Null;
@@ -1218,7 +1340,11 @@ impl VecExpr {
                         batch_dependent = true;
                         (inferred, Fixed(DataType::VarChar), true)
                     }
-                    ScalarFunc::Coalesce | ScalarFunc::Concat => unreachable!(),
+                    ScalarFunc::Coalesce
+                    | ScalarFunc::Concat
+                    | ScalarFunc::Greatest
+                    | ScalarFunc::Least
+                    | ScalarFunc::Pi => unreachable!(),
                 }
             }
         };

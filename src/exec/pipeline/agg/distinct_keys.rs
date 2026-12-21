@@ -332,16 +332,17 @@ pub(super) fn encode_distinct_key(
     group_columns: &[ArrayRef],
     argument: &ColumnarValue,
     index: u32,
-    row: usize,
+    group_row: usize,
+    arg_row: usize,
     ctx: &ExecContext<'_>,
 ) -> Result<(Vec<u8>, MemoryReservation)> {
     // Fixed values need up to nine bytes, and view values carry a tag and u32 length.
     let bytes = group_columns.iter().fold(
-        17usize.saturating_add(columnar_payload_bytes(argument, row)),
+        17usize.saturating_add(columnar_payload_bytes(argument, arg_row)),
         |bytes, column| {
             bytes
                 .saturating_add(9)
-                .saturating_add(spill_view_value(column.as_ref(), row).len())
+                .saturating_add(spill_view_value(column.as_ref(), group_row).len())
         },
     );
     if bytes > u32::MAX as usize {
@@ -354,15 +355,15 @@ pub(super) fn encode_distinct_key(
     let mut key = Vec::with_capacity(bytes);
     key.extend_from_slice(&0u32.to_le_bytes());
     for column in group_columns {
-        encode_array_value(column.as_ref(), row, &mut key)?;
+        encode_array_value(column.as_ref(), group_row, &mut key)?;
     }
     let group_bytes = (key.len() - 4) as u32;
     key[..4].copy_from_slice(&group_bytes.to_le_bytes());
     key.extend_from_slice(&index.to_le_bytes());
     match argument {
-        ColumnarValue::Array(array) => encode_array_value(array.as_ref(), row, &mut key)?,
+        ColumnarValue::Array(array) => encode_array_value(array.as_ref(), arg_row, &mut key)?,
         ColumnarValue::Scalar(value) => value.encode(&mut key),
-        ColumnarValue::Dynamic(values) => values[row].encode(&mut key),
+        ColumnarValue::Dynamic(values) => values[arg_row].encode(&mut key),
     }
     Ok((key, memory))
 }

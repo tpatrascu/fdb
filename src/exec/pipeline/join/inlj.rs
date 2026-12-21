@@ -45,6 +45,11 @@ impl InljTileState {
                     "ASOF join requires TemporalJoinProbeOp".into(),
                 ));
             }
+            JoinKind::Full => {
+                return Err(Error::Unsupported(
+                    "IndexNestedLoopJoinOp does not support JoinKind::Full".into(),
+                ));
+            }
             JoinKind::Inner | JoinKind::Cross => Self::InnerOrCross,
             JoinKind::Left => Self::Left {
                 matched: vec![false; n_left],
@@ -126,10 +131,11 @@ impl IndexNestedLoopJoinOp {
     }
 
     fn validate(&self) -> Result<()> {
-        if matches!(self.kind, JoinKind::Mark { is_in: true }) {
-            return Err(Error::Unsupported(
-                "IndexNestedLoopJoinOp does not support JoinKind::Mark { is_in: true }".into(),
-            ));
+        if matches!(self.kind, JoinKind::Mark { is_in: true } | JoinKind::Full) {
+            return Err(Error::Unsupported(format!(
+                "IndexNestedLoopJoinOp does not support {:?}",
+                self.kind
+            )));
         }
         if self.key_col_types.is_empty() {
             return Err(Error::InvalidSchema(

@@ -244,6 +244,9 @@ CREATE TABLE [IF NOT EXISTS] table_name (
     [, [CONSTRAINT cname] PRIMARY KEY (col_name [, ...])]
     [, [CONSTRAINT cname] UNIQUE [NULLS DISTINCT] (col_name [, ...])]
 );
+
+CREATE TABLE [IF NOT EXISTS] table_name [(col_alias [, ...])] AS
+    select_query [WITH [NO] DATA];
 ```
 
 - Columns are nullable by default unless `NOT NULL` or `PRIMARY KEY` is specified.
@@ -251,6 +254,7 @@ CREATE TABLE [IF NOT EXISTS] table_name (
 - `PRIMARY KEY` forces `NOT NULL` on every key column and creates a unique primary-key B+ tree index (default name `<table>_pkey`). Only one `PRIMARY KEY` per table is allowed.
 - `UNIQUE` creates a unique secondary B+ tree index (default name `<table>_<col1>_<col2>_key`) with `NULLS DISTINCT` semantics.
 - Constraint enforcement is **immediate on every write**. `NOT DEFERRABLE` and `INITIALLY IMMEDIATE` are accepted; `DEFERRABLE`, `INITIALLY DEFERRED`, `NOT ENFORCED`, `NULLS NOT DISTINCT`, `INCLUDE (...)`, and non-`BTREE` `USING` methods are rejected at bind time.
+- **`CREATE TABLE ... AS` (CTAS):** Infers column types from `select_query` (rejecting untyped `NULL` or parameter output columns without an explicit `CAST`) and creates nullable columns with no constraints. Optional bare column aliases `(col_alias, ...)` override output column names. `WITH NO DATA` creates an empty table without executing the query; `IF NOT EXISTS` short-circuits before running `select_query` when the table already exists. Permanent CTAS materializes the query, creates the table, and populates it in one WAL-logged bulk-insert transaction (rejected inside explicit transactions).
 - Fails if a materialized view with the same name already exists.
 
 #### `ALTER TABLE`
@@ -283,14 +287,15 @@ ALTER MATERIALIZED VIEW view_name RESET CDC RETENTION;
 - Persists internal `CdcConfig` settings in WAL-backed `CatalogData` (`segment_size_bytes`, `min_retention_secs`, `max_retention_secs`, `max_retention_bytes`, `view_min_retention_secs`, `view_max_retention_secs`, `view_max_retention_bytes`, `wal_chunk_rows`, `wal_chunk_bytes`, `max_txn_frame_bytes`, `max_txn_delta_rows`, `max_txn_delta_bytes`, `sync_on_append`).
 - `ALTER MATERIALIZED VIEW ... SET/RESET CDC RETENTION` configures per-view 6C output log retention (`min_retention_secs`, `max_retention_secs`, `max_retention_bytes`). All CDC DDL must run outside an explicit transaction.
 
-#### `DROP TABLE`
+#### `DROP TABLE` & `TRUNCATE`
 
 ```sql
 DROP TABLE [IF EXISTS] table_name;
+TRUNCATE [TABLE] table_name [, ...];
 ```
 
-- Reclaims all table internal, leaf, overflow, and secondary index pages to the free list.
-- Blocked while any transaction (including an active `SqlBatchStream`) is open or while any materialized view depends on the table.
+- **`DROP TABLE`:** Reclaims all table internal, leaf, overflow, and secondary index pages to the free list. Blocked while any transaction (including an active `SqlBatchStream`) is open or while any materialized view depends on the table.
+- **`TRUNCATE`:** Removes all rows from one or more permanent base tables (rejected on materialized views and inside explicit transactions). When a table has CDC capture enabled or dependent materialized views, `TRUNCATE` executes a transactional full-table retraction emitting exact `-1` Z-set deltas. Otherwise, it atomically swaps in empty table and index root pages, logs `WalRecord::TruncateTable`, resets `_row_id` to `1`, and reclaims old pages without per-row work (requiring no active transactions).
 
 #### `CREATE INDEX` & `DROP INDEX`
 
@@ -319,13 +324,16 @@ DROP [MATERIALIZED] VIEW [IF EXISTS] view_name;
 - Both statements are durable when they return. The view's text is stored in the catalog page, which all tables, indexes and views share. If it does not fit, the statement fails with `Error::PageFull`.
 - `DROP VIEW` is accepted as an alias for `DROP MATERIALIZED VIEW`. Dropping a view referenced by another view, or named by a [durable subscription](CDC.md#durable-view-subscriptions), fails with `Error::SqlExec`.
 
-#### Introspection & Maintenance
+#### Introspection, Session Settings & Maintenance
 
 ```sql
 SHOW TABLES;
 SHOW INDEXES [{ON | FROM} table_name];
 SHOW CDC CONFIG;
 SHOW CDC OBJECTS;
+SHOW { setting_name | ALL };
+SET [SESSION | LOCAL] setting_name { = | TO } { literal | DEFAULT };
+RESET { setting_name | ALL };
 {DESCRIBE | DESC} table_or_view_name;
 EXPLAIN [LOGICAL | DBSP] statement;
 VACUUM [table_name];
@@ -336,6 +344,7 @@ CHECKPOINT;
 - **`SHOW INDEXES [ON | FROM table]`:** Returns `(index_name VARCHAR, table_name VARCHAR, columns VARCHAR, unique BOOL, primary BOOL)`.
 - **`SHOW CDC CONFIG`:** Returns `(setting VARCHAR, value VARCHAR)` rows for all persisted database-wide `CdcConfig` fields plus `effective_scope`. Supported in both `execute` and `execute_stream`.
 - **`SHOW CDC OBJECTS`:** Returns `(object_type VARCHAR, object_id INT64, object_name VARCHAR, explicit BOOLEAN, views INT64, slots INT64, enabled BOOLEAN, complete_from INT64, min_available INT64, min_retention_secs INT64, max_retention_secs INT64, max_retention_bytes INT64)` for base tables and materialized views. Supported in both `execute` and `execute_stream`.
+- **`SET` / `RESET` / `SHOW` (Session Settings):** Configures per-session execution knobs (`max_recursion_rounds`, `max_recursion_rows`, `random_seed`, `statement_memory_limit_bytes`, `worker_threads`). Settings are non-persistent and allowed inside explicit transactions. `SET LOCAL` applies until the enclosing explicit transaction ends (`COMMIT` or `ROLLBACK`); outside an explicit transaction it validates the value and acts as a no-op. `SHOW <name>` returns `(name VARCHAR, value VARCHAR)` and `SHOW ALL` returns sorted `(name VARCHAR, value VARCHAR, description VARCHAR)`. See [CONFIGURATION.md](CONFIGURATION.md#session-settings-set--show--reset).
 - **`DESCRIBE` / `DESC`:** Returns `(column_name VARCHAR, data_type VARCHAR, nullable BOOL, default VARCHAR)` for either a base table or a materialized view (excludes `_row_id`).
 - **`EXPLAIN` / `EXPLAIN LOGICAL` / `EXPLAIN DBSP`:** Returns `(QUERY PLAN VARCHAR)`. `EXPLAIN` prints the physical execution plan (OLTP fast path or `PipelinePlan`); `EXPLAIN LOGICAL` prints the optimized logical `PlanGraph` IR; `EXPLAIN DBSP` validates incrementalizability and prints the compiled `DbspCircuit` operator DAG, spine key specs, and commit mode (works on queries and `CREATE MATERIALIZED VIEW ...` without registering the view). Unsupported modifiers (`ANALYZE`, `VERBOSE`, `QUERY PLAN`, `ESTIMATE`, `FORMAT`, `EXPLAIN (...)`, and nested `EXPLAIN`) are rejected at bind time.
 - **`VACUUM [table]`:** Reclaims dead MVCC versions below `oldest_active_read_ts()`, compacts fragmented PAX leaves, and prunes dead secondary index entries. Without a table name, vacuums all tables.
@@ -375,24 +384,28 @@ RETURNING _row_id, id, price;
 ```sql
 UPDATE table_name [[AS] alias]
     SET col_name = expr [, ...]
+    [FROM from_list]
     [WHERE predicate]
-    [RETURNING { * | expr [[AS] alias] } [, ...]];
+    [RETURNING { * | alias.* | expr [[AS] alias] } [, ...]];
 ```
 
-- Collects matching `(RowId, updates)` before applying mutations, preventing the Halloween problem (e.g., `UPDATE items SET price = price + 1`).
-- Uses `PointUpdate` for `_row_id = <expr>` and `IndexScan` when `WHERE` matches a secondary index. Skips secondary index writes when no indexed column changed.
+- Collects matching `(RowId, updates)` before applying mutations, preventing the Halloween problem (including self-joins such as `UPDATE t AS a SET v = a.v + b.v FROM t AS b ...`).
+- **`UPDATE ... FROM`:** Joins the target table against `from_list` through the full query optimizer and vectorized pipeline. For determinism, if a target row matches more than one source row, the statement raises `Error::SqlExec("UPDATE ... FROM matched a target row more than once")` before applying mutations. `RETURNING` sees post-update values for target columns alongside joined source columns (`RETURNING *` returns target columns followed by `FROM` table columns).
+- Single-table `UPDATE` uses `PointUpdate` for `_row_id = <expr>` and `IndexScan` when `WHERE` matches a secondary index. Skips secondary index writes when no indexed column changed.
 - Each target column may appear at most once in `SET`.
 
 #### `DELETE`
 
 ```sql
 DELETE FROM table_name [[AS] alias]
+    [USING from_list]
     [WHERE predicate]
-    [RETURNING { * | expr [[AS] alias] } [, ...]];
+    [RETURNING { * | alias.* | expr [[AS] alias] } [, ...]];
 ```
 
-- Uses `PointDelete` for `_row_id = <expr>` and `IndexScan` when `WHERE` matches a secondary index.
-- `RETURNING` projects expressions over the deleted row values (including `_row_id`).
+- **`DELETE ... USING`:** Joins the target table against `from_list` through the full query optimizer and collects matching target `RowId`s before deleting (preventing the Halloween problem). Multiple source matches for the same target row are deduplicated so each matched target row is deleted and returned once.
+- Single-table `DELETE` uses `PointDelete` for `_row_id = <expr>` and `IndexScan` when `WHERE` matches a secondary index.
+- `RETURNING` projects expressions over the deleted row values (including `_row_id`) and, for `DELETE ... USING`, joined `USING` columns.
 
 > **Row ordering:** A `SELECT` without `ORDER BY` has unspecified row order because parallel morsel workers emit batches in claim order. DML scans are pinned to serial scan order, so `UPDATE`/`DELETE ... RETURNING` yields rows deterministically (`_row_id` order for a table scan, or index key order when `WHERE` uses a secondary `IndexScan`), and `INSERT INTO t SELECT ...` assigns `_row_id`s in source-query order deterministically.
 
@@ -435,13 +448,15 @@ table_factor :=
 join_clause :=
     [INNER] JOIN table_factor [ON predicate]
   | LEFT [OUTER] JOIN table_factor [ON predicate]
+  | RIGHT [OUTER] JOIN table_factor [ON predicate]
+  | FULL [OUTER] JOIN table_factor [ON predicate]
   | CROSS JOIN table_factor
 ```
 
 Key query semantics:
 
 - **CTEs (`WITH`):** A later CTE may reference earlier CTEs in the same `WITH` list. A CTE referenced multiple times is materialized once into a spool (`CteSpool`) and replayed.
-- **Joins:** Supports `INNER JOIN`, `LEFT [OUTER] JOIN`, `CROSS JOIN`, and comma-separated `FROM a, b` (desugared to `CROSS JOIN`). Mixing comma-joins with explicit `JOIN` in the same `FROM` clause is rejected.
+- **Joins:** Supports `INNER JOIN`, `LEFT [OUTER] JOIN`, `RIGHT [OUTER] JOIN`, `FULL [OUTER] JOIN`, `CROSS JOIN`, `ASOF JOIN`, and comma-separated `FROM a, b` (desugared to `CROSS JOIN`). `RIGHT OUTER JOIN` preserves left-to-right `SELECT *` column order and lowers to `Project(B LEFT JOIN A)`. `FULL OUTER JOIN` runs in both in-memory/Grace hash join and in-memory/spilled nested-loop join. Mixing comma-joins with explicit `JOIN` in the same `FROM` clause is rejected.
 - **Subqueries:** Supported in `WHERE`, `HAVING`, `SELECT`, `INNER JOIN ON`, `LEFT JOIN ON`, and `ORDER BY`:
   - Scalar subqueries `(SELECT ...)` (must return 1 column; returning >1 row at runtime raises `Error::SqlExec`; 0 rows yields `NULL`).
   - `[NOT] EXISTS (SELECT ...)`.
@@ -509,6 +524,14 @@ All scalar expressions are bound in [`src/sql/binder/mod.rs`](../src/sql/binder/
 | `TRIM` | `TRIM(s)` | `VARCHAR` | `VARCHAR` | `NULL` → `NULL` | Trims leading and trailing Unicode whitespace (`str::trim`). |
 | `CONCAT` | `CONCAT(e1 [, e2, ...])` (≥ 1 arg) | Any (formatted via `format_value`) | `VARCHAR` | Skips `NULL` arguments (returns `''` if all args are `NULL`) | Never returns `NULL` |
 | `ABS` | `ABS(x)` | Numeric | Same as `x` | `NULL` → `NULL` | Checked overflow on `INT32::MIN` and `INT64::MIN`; identity on `UINT64`; clears sign bit on floats |
+| `POWER` | `POWER(a, b)`, `POW(a, b)` | Numeric | `FLOAT64` | `NULL` if either arg is `NULL` | Uses Rust `f64::powf`; errors (`Error::SqlExec`) on `0^neg` or `neg^non_int` |
+| `SQRT` / `CBRT` | `SQRT(x)`, `CBRT(x)` | Numeric | `FLOAT64` | `NULL` → `NULL` | Uses Rust `f64::{sqrt, cbrt}`; `SQRT(x < 0)` raises `Error::SqlExec` |
+| `EXP` / `LN` / `LOG` | `EXP(x)`, `LN(x)`, `LOG(x)`, `LOG(b, x)`, `LOG10(x)`, `LOG2(x)` | Numeric | `FLOAT64` | `NULL` if any arg is `NULL` | Uses Rust `std` `f64` methods. `LOG(x)` is base-10 (`LOG10`). `LN`/`LOG`/`LOG10`/`LOG2` error on `x <= 0`; `LOG(b, x)` also errors on `b <= 0` or `b = 1` |
+| `FLOOR` / `CEIL` | `FLOOR(x)`, `CEIL(x)`, `CEILING(x)` | Numeric | Same as `x` | `NULL` → `NULL` | Preserves integer types; rejects date/time `TO <unit>` qualifiers |
+| `ROUND` / `TRUNC` | `ROUND(x [, n])`, `TRUNC(x [, n])` | Numeric `x`, integer `n` | Same as `x` | `NULL` if any arg is `NULL` | Rounds half away from zero (`ROUND`) or toward zero (`TRUNC`). Preserves integer types and supports negative scales `n < 0` on integers (checked overflow) and floats |
+| `SIGN` | `SIGN(x)` | Numeric | Same as `x` | `NULL` → `NULL` | Returns `-1`, `0`, or `1` (for `UINT64`, `0` or `1`; for floats, `NaN` → `NaN`, `±0.0` → `0.0`) |
+| `MOD` | `MOD(a, b)` | Numeric | `promote_numeric_type(a, b)` | `NULL` if either arg is `NULL` | Errors on `b = 0`; `i32::MIN % -1` and `i64::MIN % -1` return `0` |
+| `PI` / `DEGREES` / `RADIANS` | `PI()`, `DEGREES(x)`, `RADIANS(x)` | None / Numeric | `FLOAT64` | `NULL` → `NULL` | `std::f64::consts::PI`, `f64::to_degrees`, `f64::to_radians` |
 
 ### 6.3 Conditional Functions & Expressions
 
@@ -518,6 +541,7 @@ All scalar expressions are bound in [`src/sql/binder/mod.rs`](../src/sql/binder/
 | Simple `CASE` | `CASE op WHEN v1 THEN r1 [WHEN ...] [ELSE r_else] END` | Same as searched `CASE` | Compares `op = v_i` with `sql_compare` (`NULL = NULL` does **not** match) | Short-circuits matching rows |
 | `COALESCE` | `COALESCE(e1 [, e2, ...])` (≥ 1 arg) | Lossless common argument type or dynamic | Returns first non-`NULL` argument, or `NULL` if all are `NULL` | Short-circuits: remaining args are evaluated only for still-`NULL` rows |
 | `NULLIF` | `NULLIF(a, b)` | Type of `a` | Returns `NULL` if `a = b` (`sql_compare` returns `Equal`); otherwise returns `a` (if `a` is `NULL` returns `NULL`; if `b` is `NULL` returns `a`) | Cross-numeric comparison works (`NULLIF(1, 1.0)` → `NULL`) |
+| `GREATEST` / `LEAST` | `GREATEST(e1 [, e2, ...])`, `LEAST(e1 [, e2, ...])` (≥ 1 arg) | Lossless common argument type or dynamic (`CASE`/`COALESCE` rules) | Ignores `NULL` arguments; returns `NULL` only if all arguments are `NULL` | Compares non-`NULL` arguments using `sql_compare` / `total_cmp`; incompatible non-`NULL` types raise `Error::SqlExec` |
 
 ### 6.4 Date & Time Support
 
@@ -553,18 +577,22 @@ ASOF preserves each left occurrence. The greatest non-NULL right timestamp at or
 
 ### 6.5 Aggregate Functions
 
-Aggregate binding is implemented in `try_bind_aggregate` ([`src/sql/binder/mod.rs`](../src/sql/binder/mod.rs)) and executed by `HashAggregateSink` / `ColAggAcc` ([`src/exec/pipeline/agg/mod.rs`](../src/exec/pipeline/agg/mod.rs)). All five aggregate families accept an optional `DISTINCT` modifier (except `COUNT(*)`).
+Aggregate binding is implemented in `try_bind_aggregate` ([`src/sql/binder/aggregate.rs`](../src/sql/binder/aggregate.rs)) and executed by `HashAggregateSink` / `ColAggAcc` ([`src/exec/pipeline/agg/mod.rs`](../src/exec/pipeline/agg/mod.rs)). Standard single-argument aggregates accept an optional `DISTINCT` modifier (except `COUNT(*)` and `ARG_MIN`/`ARG_MAX`), and **every aggregate accepts an optional `FILTER (WHERE predicate)` clause** in both grouped and ungrouped queries.
 
 | Function | Signature | Return Type | NULL Input Handling | Empty Input / All-NULL Group | Overflow & Notes |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| `COUNT(*)` | `COUNT(*)` | `INT64` | Counts all rows including `NULL`s | `0` (non-null) | `COUNT(DISTINCT *)` is rejected |
-| `COUNT` | `COUNT([DISTINCT] expr)` | `INT64` | Ignores `NULL` values | `0` (non-null) | `DISTINCT` uses `OrdValue` equality (`-0.0` ≠ `+0.0`) |
-| `SUM` | `SUM([DISTINCT] expr)` | `INT32`/`INT64` → `INT64`; `UINT64` → `UINT64`; `FLOAT32`/`FLOAT64` → `FLOAT64` | Ignores `NULL` values | `NULL` | `INT32`/`INT64` accumulate in `i128` and check `i64` range on finalization (`Error::SqlExec` on overflow). `UINT64` uses checked `u64` addition. Floating-point inputs are summed exactly before rounding to `FLOAT64`. `SUM(DISTINCT float)` deduplicates by the coerced `FLOAT64` bit pattern. |
-| `AVG` | `AVG([DISTINCT] expr)` | `FLOAT64` | Ignores `NULL` values | `NULL` | Integer inputs accumulate in `i128` and floating-point inputs accumulate in a separate exact subtotal. The two subtotals are converted to and added in `FLOAT64`, then divided by the count converted to `FLOAT64`. |
-| `MIN` | `MIN([DISTINCT] expr)` | Same as `expr` (or `VARCHAR` if untyped) | Ignores `NULL` values | `NULL` | Works on all 9 data types; floats use IEEE `total_cmp` (`-NaN` is smallest). |
-| `MAX` | `MAX([DISTINCT] expr)` | Same as `expr` (or `VARCHAR` if untyped) | Ignores `NULL` values | `NULL` | Works on all 9 data types; floats use IEEE `total_cmp` (`+NaN` is largest). |
+| `COUNT(*)` | `COUNT(*) [FILTER (WHERE p)]` | `INT64` | Counts all qualifying rows including `NULL`s | `0` (non-null) | `COUNT(DISTINCT *)` is rejected |
+| `COUNT` | `COUNT([DISTINCT] expr) [FILTER (WHERE p)]` | `INT64` | Ignores `NULL` values | `0` (non-null) | `DISTINCT` uses `OrdValue` equality (`-0.0` ≠ `+0.0`) |
+| `SUM` | `SUM([DISTINCT] expr) [FILTER (WHERE p)]` | `INT32`/`INT64` → `INT64`; `UINT64` → `UINT64`; `FLOAT32`/`FLOAT64` → `FLOAT64` | Ignores `NULL` values | `NULL` | `INT32`/`INT64` accumulate in `i128` and check `i64` range on finalization (`Error::SqlExec` on overflow). `UINT64` uses checked `u64` addition. Floating-point inputs are summed exactly before rounding to `FLOAT64`. `SUM(DISTINCT float)` deduplicates by the coerced `FLOAT64` bit pattern. |
+| `AVG` | `AVG([DISTINCT] expr) [FILTER (WHERE p)]` | `FLOAT64` | Ignores `NULL` values | `NULL` | Integer inputs accumulate in `i128` and floating-point inputs accumulate in a separate exact subtotal. The two subtotals are converted to and added in `FLOAT64`, then divided by the count converted to `FLOAT64`. |
+| `MIN` | `MIN([DISTINCT] expr) [FILTER (WHERE p)]` | Same as `expr` (or `VARCHAR` if untyped) | Ignores `NULL` values | `NULL` | Works on all 9 data types; floats use IEEE `total_cmp` (`-NaN` is smallest). |
+| `MAX` | `MAX([DISTINCT] expr) [FILTER (WHERE p)]` | Same as `expr` (or `VARCHAR` if untyped) | Ignores `NULL` values | `NULL` | Works on all 9 data types; floats use IEEE `total_cmp` (`+NaN` is largest). |
+| `ARG_MIN` / `MIN_BY` | `ARG_MIN(arg, key) [FILTER (WHERE p)]`, `MIN_BY(arg, key)` | Same as `arg` | Ignores rows where `key` is `NULL` (retains rows with `NULL` `arg`) | `NULL` | Returns `arg` from the row with minimal `key`. Ties on equal `key` break deterministically by choosing the smallest `arg` in SQL total order (`NULL` `arg` last). `DISTINCT` is rejected. |
+| `ARG_MAX` / `MAX_BY` | `ARG_MAX(arg, key) [FILTER (WHERE p)]`, `MAX_BY(arg, key)` | Same as `arg` | Ignores rows where `key` is `NULL` (retains rows with `NULL` `arg`) | `NULL` | Returns `arg` from the row with maximal `key`. Ties break deterministically by smallest `arg` (`NULL` `arg` last). `DISTINCT` is rejected. |
 
 Additional aggregate rules:
+
+- **`FILTER (WHERE predicate)`:** Only rows where `predicate` evaluates to `TRUE` enter the aggregate (argument expressions are evaluated only on passing rows, avoiding spurious errors such as `SUM(1 / x) FILTER (WHERE x <> 0)`). If no rows pass `FILTER`, `COUNT` returns `0` and all other aggregates return `NULL`. Nested aggregates, window functions, and subqueries inside `FILTER` are rejected.
 
 - **Empty input table:** An ungrouped aggregate query (`SELECT COUNT(*), SUM(v) FROM empty_t`) returns **1 row** (`0`, `NULL`). A grouped query (`SELECT k, COUNT(*) FROM empty_t GROUP BY k`) returns **0 rows**.
 - **Floating-point results:** Grouped and ungrouped `SUM` and `AVG` use the same rounding in memory and on spill, including with `DISTINCT`. Each exact floating subtotal rounds to nearest `FLOAT64` with ties to even. An exact zero subtotal becomes positive zero, including after cancellation or input of only negative zeros. `AVG` division can underflow to a signed zero or yield infinity if the rounded floating subtotal overflowed before division.
@@ -766,7 +794,7 @@ See [TRANSACTIONS.md](TRANSACTIONS.md) and [ERRORS.md](ERRORS.md) for isolation 
 - **Cascading & Async views:** `REFRESH SYNC` views can depend on other `REFRESH SYNC` views (maintained in strict topological order at commit Stage 3); `REFRESH ASYNC` views spawn a background worker tailing `CdcReader` (enabling selective base-table CDC automatically for their transitive source tables under default `CdcCaptureMode::Auto`, and disabling unshared tables automatically when dropped) and can depend on any existing view.
 - **Inspection & streaming:** Inspect plans with `EXPLAIN DBSP <sql>`, query lock-free via `SELECT ... FROM view_name` (`SpineScanSource`), inspect metadata via `SHOW TABLES` / `DESCRIBE`, wait on async catch-up via `Database::wait_for_view_commit_ts`, and subscribe to view deltas via `Database::open_view_cdc_reader` / `open_view_cdc_reader_with_snapshot`.
 
-Constructs that cannot be maintained incrementally (unbounded `ORDER BY` without `LIMIT`, `OFFSET` without `LIMIT`, `_row_id`, query parameters `$1`, scalar subqueries `Join(Single)`, expression-position `Join(Mark)`, and `REFRESH SYNC` depending on `REFRESH ASYNC`) are rejected upfront with `Error::ViewNotIncremental`.
+Constructs that cannot be maintained incrementally (unbounded `ORDER BY` without `LIMIT`, `OFFSET` without `LIMIT`, `_row_id`, query parameters `$1`, scalar subqueries `Join(Single)`, expression-position `Join(Mark)`, `FULL OUTER JOIN`, aggregate `FILTER (WHERE ...)`, `ARG_MIN`/`ARG_MAX`, and `REFRESH SYNC` depending on `REFRESH ASYNC`) are rejected upfront with `Error::ViewNotIncremental`.
 
 **Lifecycle:** Creating a view seeds it from a consistent MVCC snapshot at the current `commit_ts`. The view and its contents survive restarts, including crashes. `CHECKPOINT` also saves the state of all views, which shortens the next open. See [Keep views across restarts](DBSP_ZSETS.md#keep-views-across-restarts). A view's output columns are fixed at creation: `ALTER TABLE ADD COLUMN` on a source table preserves existing view bindings and continues maintaining them cleanly.
 
@@ -778,13 +806,13 @@ The SQL binder ([`src/sql/binder/mod.rs`](../src/sql/binder/mod.rs)), IR lowerin
 
 | Category | Unsupported Features |
 | :--- | :--- |
-| **DDL & Constraints** | `CREATE VIEW` (non-materialized views); `CREATE TABLE` with table-level `CHECK` or `FOREIGN KEY` constraints; `UNIQUE NULLS NOT DISTINCT`; `DEFERRABLE` / `INITIALLY DEFERRED` / `NOT ENFORCED` constraints; `PRIMARY KEY` / `UNIQUE` / `CREATE INDEX` `INCLUDE (...)`; `ALTER TABLE` operations other than a single `ADD COLUMN` (no `DROP COLUMN`, `RENAME`, `ALTER COLUMN`, or adding constraints via `ALTER TABLE`); `DROP` of multiple objects in one statement; `CREATE INDEX` with non-`BTREE` `USING` methods, `DESC`, `NULLS FIRST`, expressions, operator classes, partial `WHERE` predicates, or `CONCURRENTLY`; `TRUNCATE TABLE`; `CREATE SCHEMA` / multi-schema namespaces; `CREATE SEQUENCE`; triggers; stored procedures. |
-| **DML** | `UPDATE ... FROM` / `UPDATE` with `JOIN`; `DELETE ... USING` / multi-table `DELETE`; tuple assignments (`SET (a, b) = (1, 2)`); `MERGE`; `COPY`; partial index predicates in `ON CONFLICT (...) WHERE ...`; `ON DUPLICATE KEY UPDATE` (use `ON CONFLICT`); `INSERT` / `UPDATE` / `DELETE` targeting a materialized view. |
-| **Queries & Joins** | mutual and nonlinear recursion, `RIGHT [OUTER] JOIN`; `FULL [OUTER] JOIN`; `NATURAL JOIN`; `JOIN ... USING (...)`; `LATERAL` derived tables; mixing comma-joins with explicit `JOIN`s; `DISTINCT ON (...)`; `INTERSECT ALL` and `EXCEPT ALL`; `GROUP BY ALL` / `ROLLUP` / `CUBE` / `GROUPING SETS`; `ORDER BY ALL`; table-valued functions, `WITH ORDINALITY`, `TABLESAMPLE`, time-travel / `VERSION`, `PARTITION`, `JSON` paths, `WITH` hints, index directives, and `ONLY`/`*` inheritance modifiers in `FROM`; `SELECT *` / `t.*` in grouped queries; subqueries inside `CROSS JOIN` or non-`INNER`/`LEFT` `JOIN ON`; `FOR UPDATE` / `FOR SHARE` row locking. |
-| **Aggregates & Windows** | Aggregate `FILTER (WHERE ...)` and window `FILTER (WHERE ...)`; `IGNORE NULLS` / `RESPECT NULLS`; named `WINDOW w AS (...)` clauses; `DISTINCT` inside window functions; `GROUPS` window frames; `NTILE`, `PERCENT_RANK`, `CUME_DIST`, `NTH_VALUE`, `STRING_AGG`, `ARRAY_AGG`, `STDDEV`, `VARIANCE`. |
-| **Expressions & Functions** | Date/time functions (`NOW`, `EXTRACT`, `DATE_TRUNC`); math functions beyond `ABS` (`ROUND`, `FLOOR`, `CEIL`, `POWER`, `SQRT`, `MOD` function — use `%` operator); string functions beyond `LOWER`/`UPPER`/`LENGTH`/`SUBSTRING`/`TRIM`/`CONCAT` (no `REPLACE`, `SPLIT_PART`, `POSITION`, `LPAD`/`RPAD`, regex `~`/`SIMILAR TO`); bitwise operators (`&`, `\|`, `^`, `<<`, `>>`); `?` / `:name` parameter placeholders (use `$1`, `$2`, ...); 3+ part compound identifiers (`schema.table.col`). |
-| **Transactions & `EXPLAIN`** | Nested transactions / `SAVEPOINT` / `RELEASE SAVEPOINT` / `ROLLBACK TO`; DDL, `VACUUM`, or `CHECKPOINT` inside an open transaction; `EXPLAIN ANALYZE`, `EXPLAIN VERBOSE`, `EXPLAIN QUERY PLAN`, `EXPLAIN ESTIMATE`, `EXPLAIN FORMAT ...`, `EXPLAIN (...)` options, and nested `EXPLAIN`. |
-| **Materialized Views** | Non-incremental constructs (`Error::ViewNotIncremental`): unbounded `ORDER BY` without `LIMIT`, `OFFSET` without `LIMIT`, `_row_id`, query parameters `$1`, scalar subqueries (`Join(Single)`), expression-position mark joins (`Join(Mark)`), `REFRESH SYNC` depending on `REFRESH ASYNC`; manual `REFRESH MATERIALIZED VIEW` statement. |
+| **DDL & Constraints** | `CREATE TEMP / TEMPORARY TABLE`; `CREATE VIEW` (non-materialized views); `CREATE TABLE` with table-level `CHECK` or `FOREIGN KEY` constraints; `UNIQUE NULLS NOT DISTINCT`; `DEFERRABLE` / `INITIALLY DEFERRED` / `NOT ENFORCED` constraints; `PRIMARY KEY` / `UNIQUE` / `CREATE INDEX` `INCLUDE (...)`; `ALTER TABLE` operations other than a single `ADD COLUMN` (no `DROP COLUMN`, `RENAME`, `ALTER COLUMN`, or adding constraints via `ALTER TABLE`); `DROP` of multiple objects in one statement; `CREATE INDEX` with non-`BTREE` `USING` methods, `DESC`, `NULLS FIRST`, expressions, operator classes, partial `WHERE` predicates, or `CONCURRENTLY`; `TRUNCATE` modifiers (`RESTART/CONTINUE IDENTITY`, `CASCADE/RESTRICT`, `ONLY`); `CREATE SCHEMA` / multi-schema namespaces; `CREATE SEQUENCE`; triggers; stored procedures. |
+| **DML** | Tuple assignments (`SET (a, b) = (1, 2)`); `MERGE`; `COPY`; partial index predicates in `ON CONFLICT (...) WHERE ...`; `ON DUPLICATE KEY UPDATE` (use `ON CONFLICT`); `INSERT` / `UPDATE` / `DELETE` targeting a materialized view. |
+| **Queries & Joins** | Mutual and nonlinear recursion; `NATURAL JOIN`; `JOIN ... USING (...)`; `LATERAL` derived tables; mixing comma-joins with explicit `JOIN`s; `DISTINCT ON (...)`; `INTERSECT ALL` and `EXCEPT ALL`; `GROUP BY ALL` / `ROLLUP` / `CUBE` / `GROUPING SETS`; `ORDER BY ALL`; table-valued functions, `WITH ORDINALITY`, `TABLESAMPLE`, time-travel / `VERSION`, `PARTITION`, `JSON` paths, `WITH` hints, index directives, and `ONLY`/`*` inheritance modifiers in `FROM`; `SELECT *` / `t.*` in grouped queries; subqueries inside `CROSS JOIN` or non-`INNER`/`LEFT` `JOIN ON`; `FOR UPDATE` / `FOR SHARE` row locking. |
+| **Aggregates & Windows** | Window `FILTER (WHERE ...)`; `IGNORE NULLS` / `RESPECT NULLS`; named `WINDOW w AS (...)` clauses; `DISTINCT` inside window functions or `ARG_MIN`/`ARG_MAX`; `GROUPS` window frames; `NTILE`, `PERCENT_RANK`, `CUME_DIST`, `NTH_VALUE`, `STRING_AGG`, `ARRAY_AGG`, `STDDEV`, `VARIANCE`. |
+| **Expressions & Functions** | Date/time functions (`NOW`, `EXTRACT`, `DATE_TRUNC`); trigonometric/hyperbolic math functions (`SIN`, `COS`, `TAN`, etc.) and `RANDOM`/`SETSEED`; string functions beyond `LOWER`/`UPPER`/`LENGTH`/`SUBSTRING`/`TRIM`/`CONCAT` (no `REPLACE`, `SPLIT_PART`, `POSITION`, `LPAD`/`RPAD`, regex `~`/`SIMILAR TO`); bitwise operators (`&`, `\|`, `^`, `<<`, `>>`); `?` / `:name` parameter placeholders (use `$1`, `$2`, ...); 3+ part compound identifiers (`schema.table.col`). |
+| **Transactions & `EXPLAIN`** | Nested transactions / `SAVEPOINT` / `RELEASE SAVEPOINT` / `ROLLBACK TO`; DDL, `TRUNCATE`, `VACUUM`, or `CHECKPOINT` inside an open transaction; `EXPLAIN ANALYZE`, `EXPLAIN VERBOSE`, `EXPLAIN QUERY PLAN`, `EXPLAIN ESTIMATE`, `EXPLAIN FORMAT ...`, `EXPLAIN (...)` options, and nested `EXPLAIN`. |
+| **Materialized Views** | Non-incremental constructs (`Error::ViewNotIncremental`): unbounded `ORDER BY` without `LIMIT`, `OFFSET` without `LIMIT`, `_row_id`, query parameters `$1`, scalar subqueries (`Join(Single)`), expression-position mark joins (`Join(Mark)`), `FULL OUTER JOIN`, aggregate `FILTER (WHERE ...)`, `ARG_MIN`/`ARG_MAX`, `REFRESH SYNC` depending on `REFRESH ASYNC`; manual `REFRESH MATERIALIZED VIEW` statement. |
 
 ---
 

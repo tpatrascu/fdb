@@ -69,6 +69,16 @@ pub enum BoundStatement {
         indexes: Vec<BoundTableIndexSpec>,
         if_not_exists: bool,
     },
+    CreateTableAs {
+        name: String,
+        columns: Vec<ColumnDef>,
+        query: Box<BoundQuery>,
+        if_not_exists: bool,
+        with_data: bool,
+    },
+    Truncate {
+        tables: Vec<String>,
+    },
     AlterTableAddColumn {
         table_name: String,
         table_id: TableId,
@@ -140,10 +150,27 @@ pub enum BoundStatement {
         table_name: Option<String>,
     },
     Checkpoint,
+    SetSetting {
+        key: crate::sql::settings::SettingKey,
+        local: bool,
+        value: BoundSetValue,
+    },
+    ResetSetting {
+        key: Option<crate::sql::settings::SettingKey>,
+    },
+    ShowSetting {
+        key: Option<crate::sql::settings::SettingKey>,
+    },
     Explain {
         mode: ExplainMode,
         statement: Box<BoundStatement>,
     },
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum BoundSetValue {
+    Default,
+    Expr(BoundExpr),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -193,6 +220,7 @@ pub struct ScopeColumn {
 pub enum JoinKind {
     Inner,
     Left,
+    Full,
     Semi,
     Anti,
     Cross,
@@ -210,6 +238,9 @@ pub struct BoundAsofMatch {
 #[derive(Debug, Clone, PartialEq)]
 pub struct BoundJoin {
     pub kind: JoinKind,
+    /// True when originally written as `RIGHT [OUTER] JOIN` (normalized during IR lowering by
+    /// swapping inputs into `JoinKind::Left` while preserving `SELECT *` column order).
+    pub right_outer: bool,
     pub right: BoundRelation,
     pub on: Option<HirExpr>,
     pub asof_match: Option<BoundAsofMatch>,
@@ -239,12 +270,15 @@ pub enum AggKind {
     Avg,
     Min,
     Max,
+    ArgMin,
+    ArgMax,
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct BoundAggregate {
     pub kind: AggKind,
-    pub arg: Option<BoundExpr>,
+    pub args: Vec<BoundExpr>,
+    pub filter: Option<BoundExpr>,
     pub distinct: bool,
     pub output_type: DataType,
 }
@@ -252,7 +286,8 @@ pub struct BoundAggregate {
 #[derive(Debug, Clone, PartialEq)]
 pub struct HirAggregate {
     pub kind: AggKind,
-    pub arg: Option<HirExpr>,
+    pub args: Vec<HirExpr>,
+    pub filter: Option<HirExpr>,
     pub distinct: bool,
     pub output_type: DataType,
 }
@@ -490,7 +525,7 @@ impl HirExpr {
                     && else_expr.as_deref().is_none_or(HirExpr::is_known_null)
             }
             HirExpr::ScalarFunc {
-                func: ScalarFunc::Coalesce,
+                func: ScalarFunc::Coalesce | ScalarFunc::Greatest | ScalarFunc::Least,
                 args,
             } => args.iter().all(HirExpr::is_known_null),
             _ => false,
@@ -567,7 +602,7 @@ impl HirExpr {
             }
             HirExpr::Cast { target, .. } => Some(ExprType::Value(*target)),
             HirExpr::ScalarFunc { func, args } => match func {
-                ScalarFunc::Coalesce => {
+                ScalarFunc::Coalesce | ScalarFunc::Greatest | ScalarFunc::Least => {
                     let has_unknown_non_null = args
                         .iter()
                         .any(|a| a.inferred_expr_type().is_none() && !a.is_known_null());
@@ -1086,9 +1121,10 @@ impl BoundSelect {
                 .iter()
                 .any(|e| e.references_outer_depth(depth))
             || self.aggregates.iter().any(|a| {
-                a.arg
-                    .as_ref()
-                    .is_some_and(|e| e.references_outer_depth(depth))
+                a.args.iter().any(|e| e.references_outer_depth(depth))
+                    || a.filter
+                        .as_ref()
+                        .is_some_and(|e| e.references_outer_depth(depth))
             })
             || self
                 .having
@@ -1126,9 +1162,10 @@ impl BoundSelect {
                 .iter()
                 .any(|e| e.references_outer_ge(min_depth))
             || self.aggregates.iter().any(|a| {
-                a.arg
-                    .as_ref()
-                    .is_some_and(|e| e.references_outer_ge(min_depth))
+                a.args.iter().any(|e| e.references_outer_ge(min_depth))
+                    || a.filter
+                        .as_ref()
+                        .is_some_and(|e| e.references_outer_ge(min_depth))
             })
             || self
                 .having
@@ -1296,7 +1333,13 @@ pub struct BoundInsert {
 }
 
 #[derive(Debug, Clone, PartialEq)]
-pub struct BoundUpdate {
+pub enum BoundUpdate {
+    Single(BoundSingleUpdate),
+    Joined(BoundJoinUpdate),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct BoundSingleUpdate {
     pub table_id: TableId,
     pub table_name: String,
     pub schema: TableSchema,
@@ -1308,13 +1351,47 @@ pub struct BoundUpdate {
 }
 
 #[derive(Debug, Clone, PartialEq)]
-pub struct BoundDelete {
+pub struct BoundJoinUpdate {
+    pub table_id: TableId,
+    pub table_name: String,
+    pub schema: TableSchema,
+    /// Starting scope column offset of the target table in `query`'s `FROM` scope.
+    pub target_offset: usize,
+    /// Target user column index for each projected assignment RHS (`query` columns `1..=len`).
+    pub assign_cols: Vec<usize>,
+    /// Sorted full-scope column indices projected after the assignment RHSs for `RETURNING`.
+    pub ret_ref_cols: Vec<usize>,
+    /// `RETURNING` expressions remapped to `0..ret_ref_cols.len()`.
+    pub returning: Option<BoundReturning>,
+    /// Query emitting `[_row_id, assign_rhs..., ret_ref_cols...]`.
+    pub query: Box<BoundQuery>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum BoundDelete {
+    Single(Box<BoundSingleDelete>),
+    Joined(BoundJoinDelete),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct BoundSingleDelete {
     pub table_id: TableId,
     pub table_name: String,
     pub schema: TableSchema,
     pub relation: BoundRelation,
     pub filter: Option<BoundExpr>,
     pub returning: Option<BoundReturning>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct BoundJoinDelete {
+    pub table_id: TableId,
+    pub table_name: String,
+    pub schema: TableSchema,
+    /// Output metadata for `RETURNING` (`query` columns `1..` match these).
+    pub returning_columns: Option<Vec<ColumnMeta>>,
+    /// Query emitting `[_row_id, returning_exprs...]`.
+    pub query: Box<BoundQuery>,
 }
 
 #[derive(Debug, Clone, PartialEq)]

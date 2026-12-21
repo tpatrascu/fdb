@@ -54,8 +54,11 @@ fn remap_post_agg_set_expr(
                 remap_post_agg_hir_expr(g, group_by, target_depth)?;
             }
             for a in &mut s.aggregates {
-                if let Some(ref mut arg) = a.arg {
+                for arg in &mut a.args {
                     remap_post_agg_hir_expr(arg, group_by, target_depth)?;
+                }
+                if let Some(ref mut flt) = a.filter {
+                    remap_post_agg_hir_expr(flt, group_by, target_depth)?;
                 }
             }
             if let Some(ref mut h) = s.having {
@@ -822,9 +825,39 @@ fn bind_post_agg_expr_node(
                 else_expr: el,
             })
         }
+        AstExpr::Floor { expr: inner, field } => {
+            validate_ceil_floor_field(field, "FLOOR", expr)?;
+            Ok(HirExpr::ScalarFunc {
+                func: ScalarFunc::Floor,
+                args: vec![bind_post_agg_expr_inner(
+                    ctx,
+                    inner,
+                    scope,
+                    outer_scopes,
+                    group_by,
+                    aggregates,
+                    allow_windows,
+                )?],
+            })
+        }
+        AstExpr::Ceil { expr: inner, field } => {
+            validate_ceil_floor_field(field, "CEIL", expr)?;
+            Ok(HirExpr::ScalarFunc {
+                func: ScalarFunc::Ceil,
+                args: vec![bind_post_agg_expr_inner(
+                    ctx,
+                    inner,
+                    scope,
+                    outer_scopes,
+                    group_by,
+                    aggregates,
+                    allow_windows,
+                )?],
+            })
+        }
         AstExpr::Function(f) => {
-            let func = resolve_scalar_func(f)?;
             let raw_args = extract_function_args(&f.args)?;
+            let func = resolve_scalar_func(f, raw_args.len())?;
             let mut args = Vec::with_capacity(raw_args.len());
             for a in raw_args {
                 args.push(bind_post_agg_expr_inner(
@@ -846,6 +879,13 @@ fn bind_post_agg_expr_node(
     }
 }
 
+pub(super) fn is_aggregate_func_name(name: &str) -> bool {
+    matches!(
+        name,
+        "count" | "sum" | "avg" | "min" | "max" | "arg_min" | "min_by" | "arg_max" | "max_by"
+    )
+}
+
 fn try_bind_aggregate(
     ctx: &mut BinderCtx<'_>,
     expr: &AstExpr,
@@ -859,14 +899,34 @@ fn try_bind_aggregate(
         return Ok(None);
     }
     let name = normalize_object_name(&f.name)?;
-    if !matches!(name.as_str(), "count" | "sum" | "avg" | "min" | "max") {
+    if !is_aggregate_func_name(&name) {
         return Ok(None);
     }
-    if f.filter.is_some() {
-        return Err(Error::SqlPlan(
-            "aggregate FILTER (WHERE ...) is not yet supported".into(),
-        ));
-    }
+    let filter = match &f.filter {
+        Some(flt) => {
+            if expr_contains_aggregate(flt) {
+                return Err(Error::SqlPlan(
+                    "aggregate functions are not allowed inside FILTER".into(),
+                ));
+            }
+            if expr_contains_window(flt) {
+                return Err(Error::SqlPlan(
+                    "window functions are not allowed inside FILTER".into(),
+                ));
+            }
+            let bound = bind_hir_expr(ctx, flt, scope, outer_scopes, ExprFlags::FILTER)?;
+            if let Some(ty) = bound.inferred_type()
+                && ty != DataType::Bool
+            {
+                return Err(Error::SqlPlan(format!(
+                    "FILTER predicate must be BOOL, got {}",
+                    ty.name()
+                )));
+            }
+            Some(bound)
+        }
+        None => None,
+    };
     let ast::FunctionArguments::List(list) = &f.args else {
         return Err(Error::SqlPlan(format!(
             "aggregate {name} requires an argument list"
@@ -876,6 +936,51 @@ fn try_bind_aggregate(
         list.duplicate_treatment,
         Some(ast::DuplicateTreatment::Distinct)
     );
+    if matches!(name.as_str(), "arg_min" | "min_by" | "arg_max" | "max_by") {
+        if distinct {
+            return Err(Error::SqlPlan(format!(
+                "DISTINCT is not supported for aggregate {name}"
+            )));
+        }
+        if list.args.len() != 2 {
+            return Err(Error::SqlPlan(format!(
+                "aggregate {name} expects 2 arguments, got {}",
+                list.args.len()
+            )));
+        }
+        let mut bound_args = Vec::with_capacity(2);
+        for arg in &list.args {
+            match arg {
+                ast::FunctionArg::Unnamed(ast::FunctionArgExpr::Expr(e)) => {
+                    bound_args.push(bind_hir_expr(
+                        ctx,
+                        e,
+                        scope,
+                        outer_scopes,
+                        ExprFlags::FILTER,
+                    )?);
+                }
+                other => {
+                    return Err(Error::SqlPlan(format!(
+                        "unsupported argument in aggregate {name}: {other}"
+                    )));
+                }
+            }
+        }
+        let output_type = bound_args[0].inferred_type().unwrap_or(DataType::VarChar);
+        let kind = if matches!(name.as_str(), "arg_min" | "min_by") {
+            AggKind::ArgMin
+        } else {
+            AggKind::ArgMax
+        };
+        return Ok(Some(HirAggregate {
+            kind,
+            args: bound_args,
+            filter,
+            distinct: false,
+            output_type,
+        }));
+    }
     if list.args.len() != 1 {
         return Err(Error::SqlPlan(format!(
             "aggregate {name} expects 1 argument, got {}",
@@ -894,7 +999,8 @@ fn try_bind_aggregate(
             }
             return Ok(Some(HirAggregate {
                 kind: AggKind::CountStar,
-                arg: None,
+                args: Vec::new(),
+                filter,
                 distinct: false,
                 output_type: DataType::Int64,
             }));
@@ -928,7 +1034,8 @@ fn try_bind_aggregate(
 
     Ok(Some(HirAggregate {
         kind,
-        arg: Some(arg_expr),
+        args: vec![arg_expr],
+        filter,
         distinct,
         output_type,
     }))

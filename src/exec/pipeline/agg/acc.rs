@@ -493,6 +493,365 @@ impl ExtremeCol {
             }
         }
     }
+
+    pub(super) fn replay_payload_bytes(&self) -> usize {
+        match self {
+            Self::VarChar(values) => values.iter().flatten().fold(0usize, |total, value| {
+                total.saturating_add(value.capacity())
+            }),
+            Self::VarBytes(values) => values.iter().flatten().fold(0usize, |total, value| {
+                total.saturating_add(value.capacity())
+            }),
+            _ => 0,
+        }
+    }
+
+    /// Compare non-null `arr[row]` against `self[gid]` using SQL total order.
+    /// Returns `None` if `self[gid]` is currently empty (`None`).
+    fn compare_arr_to_slot(&self, arr: &dyn Array, row: usize, gid: usize) -> Option<Ordering> {
+        match self {
+            Self::Bool(vec) => {
+                let cur = vec[gid]?;
+                let v = arr
+                    .as_any()
+                    .downcast_ref::<BooleanArray>()
+                    .unwrap()
+                    .value(row);
+                Some(v.cmp(&cur))
+            }
+            Self::Int32(vec) => {
+                let cur = vec[gid]?;
+                let v = arr
+                    .as_any()
+                    .downcast_ref::<Int32Array>()
+                    .unwrap()
+                    .value(row);
+                Some(v.cmp(&cur))
+            }
+            Self::Int64(vec) => {
+                let cur = vec[gid]?;
+                let v = arr
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .unwrap()
+                    .value(row);
+                Some(v.cmp(&cur))
+            }
+            Self::UInt64(vec) => {
+                let cur = vec[gid]?;
+                let v = arr
+                    .as_any()
+                    .downcast_ref::<UInt64Array>()
+                    .unwrap()
+                    .value(row);
+                Some(v.cmp(&cur))
+            }
+            Self::Timestamp(vec) => {
+                let cur = vec[gid]?;
+                let v = arr
+                    .as_any()
+                    .downcast_ref::<TimestampMicrosecondArray>()
+                    .unwrap()
+                    .value(row);
+                Some(v.cmp(&cur))
+            }
+            Self::Float32(vec) => {
+                let cur = vec[gid]?;
+                let v = arr
+                    .as_any()
+                    .downcast_ref::<Float32Array>()
+                    .unwrap()
+                    .value(row);
+                Some(v.total_cmp(&cur))
+            }
+            Self::Float64(vec) => {
+                let cur = vec[gid]?;
+                let v = arr
+                    .as_any()
+                    .downcast_ref::<Float64Array>()
+                    .unwrap()
+                    .value(row);
+                Some(v.total_cmp(&cur))
+            }
+            Self::VarChar(vec) => {
+                let cur = vec[gid].as_deref()?;
+                let v = arr
+                    .as_any()
+                    .downcast_ref::<StringViewArray>()
+                    .unwrap()
+                    .value(row);
+                Some(v.cmp(cur))
+            }
+            Self::VarBytes(vec) => {
+                let cur = vec[gid].as_deref()?;
+                let v = arr
+                    .as_any()
+                    .downcast_ref::<BinaryViewArray>()
+                    .unwrap()
+                    .value(row);
+                Some(v.cmp(cur))
+            }
+        }
+    }
+
+    /// Deterministic ARG_MIN/ARG_MAX tie-break: non-NULL beats NULL; smaller value in SQL total
+    /// order beats larger value.
+    fn beats_tie_from_array(&self, arr: &dyn Array, row: usize, gid: usize) -> bool {
+        if arr.is_null(row) {
+            return false;
+        }
+        match self.compare_arr_to_slot(arr, row, gid) {
+            None => true,
+            Some(Ordering::Less) => true,
+            Some(_) => false,
+        }
+    }
+
+    /// Set `self[gid]` to `arr[row]` (or `None` if `arr.is_null(row)`).
+    fn set_from_array(&mut self, arr: &dyn Array, row: usize, gid: usize) {
+        let is_null = arr.is_null(row);
+        match self {
+            Self::Bool(vec) => {
+                vec[gid] = (!is_null).then(|| {
+                    arr.as_any()
+                        .downcast_ref::<BooleanArray>()
+                        .unwrap()
+                        .value(row)
+                });
+            }
+            Self::Int32(vec) => {
+                vec[gid] = (!is_null).then(|| {
+                    arr.as_any()
+                        .downcast_ref::<Int32Array>()
+                        .unwrap()
+                        .value(row)
+                });
+            }
+            Self::Int64(vec) => {
+                vec[gid] = (!is_null).then(|| {
+                    arr.as_any()
+                        .downcast_ref::<Int64Array>()
+                        .unwrap()
+                        .value(row)
+                });
+            }
+            Self::UInt64(vec) => {
+                vec[gid] = (!is_null).then(|| {
+                    arr.as_any()
+                        .downcast_ref::<UInt64Array>()
+                        .unwrap()
+                        .value(row)
+                });
+            }
+            Self::Timestamp(vec) => {
+                vec[gid] = (!is_null).then(|| {
+                    arr.as_any()
+                        .downcast_ref::<TimestampMicrosecondArray>()
+                        .unwrap()
+                        .value(row)
+                });
+            }
+            Self::Float32(vec) => {
+                vec[gid] = (!is_null).then(|| {
+                    arr.as_any()
+                        .downcast_ref::<Float32Array>()
+                        .unwrap()
+                        .value(row)
+                });
+            }
+            Self::Float64(vec) => {
+                vec[gid] = (!is_null).then(|| {
+                    arr.as_any()
+                        .downcast_ref::<Float64Array>()
+                        .unwrap()
+                        .value(row)
+                });
+            }
+            Self::VarChar(vec) => {
+                vec[gid] = (!is_null).then(|| {
+                    arr.as_any()
+                        .downcast_ref::<StringViewArray>()
+                        .unwrap()
+                        .value(row)
+                        .to_string()
+                });
+            }
+            Self::VarBytes(vec) => {
+                vec[gid] = (!is_null).then(|| {
+                    arr.as_any()
+                        .downcast_ref::<BinaryViewArray>()
+                        .unwrap()
+                        .value(row)
+                        .to_vec()
+                });
+            }
+        }
+    }
+
+    /// Compare `src[src_gid]` against `self[dst_gid]`:
+    /// - `None`: `src[src_gid]` is empty (`None`)
+    /// - `Some(None)`: `src[src_gid]` is `Some` and `self[dst_gid]` is `None`
+    /// - `Some(Some(ord))`: both are `Some`, `ord = src.cmp_total(dst)`
+    fn compare_slots(
+        &self,
+        dst_gid: usize,
+        src: &ExtremeCol,
+        src_gid: usize,
+    ) -> Option<Option<Ordering>> {
+        match (self, src) {
+            (Self::Bool(d), Self::Bool(s)) => {
+                let sv = s[src_gid]?;
+                Some(d[dst_gid].map(|dv| sv.cmp(&dv)))
+            }
+            (Self::Int32(d), Self::Int32(s)) => {
+                let sv = s[src_gid]?;
+                Some(d[dst_gid].map(|dv| sv.cmp(&dv)))
+            }
+            (Self::Int64(d), Self::Int64(s)) => {
+                let sv = s[src_gid]?;
+                Some(d[dst_gid].map(|dv| sv.cmp(&dv)))
+            }
+            (Self::UInt64(d), Self::UInt64(s)) => {
+                let sv = s[src_gid]?;
+                Some(d[dst_gid].map(|dv| sv.cmp(&dv)))
+            }
+            (Self::Timestamp(d), Self::Timestamp(s)) => {
+                let sv = s[src_gid]?;
+                Some(d[dst_gid].map(|dv| sv.cmp(&dv)))
+            }
+            (Self::Float32(d), Self::Float32(s)) => {
+                let sv = s[src_gid]?;
+                Some(d[dst_gid].map(|dv| sv.total_cmp(&dv)))
+            }
+            (Self::Float64(d), Self::Float64(s)) => {
+                let sv = s[src_gid]?;
+                Some(d[dst_gid].map(|dv| sv.total_cmp(&dv)))
+            }
+            (Self::VarChar(d), Self::VarChar(s)) => {
+                let sv = s[src_gid].as_deref()?;
+                Some(d[dst_gid].as_deref().map(|dv| sv.cmp(dv)))
+            }
+            (Self::VarBytes(d), Self::VarBytes(s)) => {
+                let sv = s[src_gid].as_deref()?;
+                Some(d[dst_gid].as_deref().map(|dv| sv.cmp(dv)))
+            }
+            _ => unreachable!("mismatched ExtremeCol types"),
+        }
+    }
+
+    fn beats_tie_slots(&self, dst_gid: usize, src: &ExtremeCol, src_gid: usize) -> bool {
+        match self.compare_slots(dst_gid, src, src_gid) {
+            None => false,
+            Some(None) => true,
+            Some(Some(Ordering::Less)) => true,
+            Some(Some(_)) => false,
+        }
+    }
+
+    fn take_slot_from(&mut self, dst_gid: usize, src: &mut ExtremeCol, src_gid: usize) {
+        match (self, src) {
+            (Self::Bool(d), Self::Bool(s)) => d[dst_gid] = s[src_gid],
+            (Self::Int32(d), Self::Int32(s)) => d[dst_gid] = s[src_gid],
+            (Self::Int64(d), Self::Int64(s)) => d[dst_gid] = s[src_gid],
+            (Self::UInt64(d), Self::UInt64(s)) => d[dst_gid] = s[src_gid],
+            (Self::Timestamp(d), Self::Timestamp(s)) => d[dst_gid] = s[src_gid],
+            (Self::Float32(d), Self::Float32(s)) => d[dst_gid] = s[src_gid],
+            (Self::Float64(d), Self::Float64(s)) => d[dst_gid] = s[src_gid],
+            (Self::VarChar(d), Self::VarChar(s)) => d[dst_gid] = s[src_gid].take(),
+            (Self::VarBytes(d), Self::VarBytes(s)) => d[dst_gid] = s[src_gid].take(),
+            _ => unreachable!("mismatched ExtremeCol types"),
+        }
+    }
+}
+
+/// Columnar SoA accumulator state for `ARG_MIN(arg, key)` / `ARG_MAX(arg, key)`.
+///
+/// Tracks `(best_key, best_arg)` per group. Empty groups have `keys[gid] == None`; rows with
+/// `NULL` `key` are ignored; ties on `key` deterministically keep the smallest `arg` in SQL total
+/// order with `NULL` last.
+pub(super) struct ArgExtremeState {
+    pub(super) keys: ExtremeCol,
+    pub(super) args: ExtremeCol,
+}
+
+impl ArgExtremeState {
+    fn new(arg_dt: DataType, key_dt: DataType) -> Self {
+        Self {
+            keys: ExtremeCol::new(key_dt),
+            args: ExtremeCol::new(arg_dt),
+        }
+    }
+
+    fn push_empty(&mut self) {
+        self.keys.push_empty();
+        self.args.push_empty();
+    }
+
+    pub(super) fn update_from_arrays(
+        &mut self,
+        arg_arr: &dyn Array,
+        key_arr: &dyn Array,
+        gids: &[usize],
+        is_min: bool,
+    ) {
+        let want = if is_min {
+            Ordering::Less
+        } else {
+            Ordering::Greater
+        };
+        for (row, &gid) in gids.iter().enumerate() {
+            if key_arr.is_null(row) {
+                continue;
+            }
+            match self.keys.compare_arr_to_slot(key_arr, row, gid) {
+                None => {
+                    self.keys.set_from_array(key_arr, row, gid);
+                    self.args.set_from_array(arg_arr, row, gid);
+                }
+                Some(ord) if ord == want => {
+                    self.keys.set_from_array(key_arr, row, gid);
+                    self.args.set_from_array(arg_arr, row, gid);
+                }
+                Some(Ordering::Equal) => {
+                    if self.args.beats_tie_from_array(arg_arr, row, gid) {
+                        self.args.set_from_array(arg_arr, row, gid);
+                    }
+                }
+                Some(_) => {}
+            }
+        }
+    }
+
+    fn merge_slot(
+        &mut self,
+        dst_gid: usize,
+        src: &mut ArgExtremeState,
+        src_gid: usize,
+        is_min: bool,
+    ) {
+        let want = if is_min {
+            Ordering::Less
+        } else {
+            Ordering::Greater
+        };
+        match self.keys.compare_slots(dst_gid, &src.keys, src_gid) {
+            None => {}
+            Some(None) => {
+                self.keys.take_slot_from(dst_gid, &mut src.keys, src_gid);
+                self.args.take_slot_from(dst_gid, &mut src.args, src_gid);
+            }
+            Some(Some(ord)) if ord == want => {
+                self.keys.take_slot_from(dst_gid, &mut src.keys, src_gid);
+                self.args.take_slot_from(dst_gid, &mut src.args, src_gid);
+            }
+            Some(Some(Ordering::Equal)) => {
+                if self.args.beats_tie_slots(dst_gid, &src.args, src_gid) {
+                    self.args.take_slot_from(dst_gid, &mut src.args, src_gid);
+                }
+            }
+            Some(Some(_)) => {}
+        }
+    }
 }
 
 /// Columnar SoA accumulator for one aggregate expression across all groups `0..num_groups`.
@@ -515,6 +874,8 @@ pub(super) enum ColAggAcc {
     },
     Min(ExtremeCol),
     Max(ExtremeCol),
+    ArgMin(ArgExtremeState),
+    ArgMax(ArgExtremeState),
 }
 
 fn merge_float_sum(dst: &mut Option<Box<ExactFloatSum>>, src: &mut Option<Box<ExactFloatSum>>) {
@@ -604,6 +965,14 @@ impl ColAggAcc {
             },
             AggKind::Min => Self::Min(ExtremeCol::new(spec.output_type)),
             AggKind::Max => Self::Max(ExtremeCol::new(spec.output_type)),
+            AggKind::ArgMin => Self::ArgMin(ArgExtremeState::new(
+                spec.output_type,
+                spec.key_type.unwrap_or(DataType::VarChar),
+            )),
+            AggKind::ArgMax => Self::ArgMax(ArgExtremeState::new(
+                spec.output_type,
+                spec.key_type.unwrap_or(DataType::VarChar),
+            )),
         }
     }
 
@@ -629,6 +998,7 @@ impl ColAggAcc {
                 counts.push(0);
             }
             Self::Min(e) | Self::Max(e) => e.push_empty(),
+            Self::ArgMin(s) | Self::ArgMax(s) => s.push_empty(),
         }
     }
 
@@ -685,7 +1055,7 @@ impl ColAggAcc {
     /// final value does not exceed.
     pub(super) fn update_ungrouped(
         &mut self,
-        arg: &Option<ColumnarValue>,
+        args: &[ColumnarValue],
         n_rows: usize,
     ) -> Result<bool> {
         #[cfg(test)]
@@ -696,7 +1066,10 @@ impl ColAggAcc {
             counts[0] += n_rows as i64;
             return Ok(true);
         }
-        let Some(ColumnarValue::Array(arr)) = arg else {
+        if matches!(self, Self::ArgMin(_) | Self::ArgMax(_)) {
+            return Ok(false);
+        }
+        let Some(ColumnarValue::Array(arr)) = args.first() else {
             return Ok(false);
         };
         if arr.len() != n_rows {
@@ -763,13 +1136,14 @@ impl ColAggAcc {
             }
             Self::Min(ext) => return Ok(ext.update_single(arr.as_ref(), true)),
             Self::Max(ext) => return Ok(ext.update_single(arr.as_ref(), false)),
+            Self::ArgMin(_) | Self::ArgMax(_) => return Ok(false),
         }
         Ok(true)
     }
 
     pub(super) fn update_batch(
         &mut self,
-        arg_val: Option<ColumnarValue>,
+        mut arg_vals: Vec<ColumnarValue>,
         gids: &[usize],
         n_rows: usize,
     ) -> Result<()> {
@@ -780,7 +1154,8 @@ impl ColAggAcc {
                 }
             }
             Self::Count(counts) => {
-                let cv = arg_val
+                let cv = arg_vals
+                    .pop()
                     .ok_or_else(|| Error::InvalidSchema("COUNT requires an argument".into()))?;
                 match cv {
                     ColumnarValue::Scalar(Value::Null) => {}
@@ -812,7 +1187,8 @@ impl ColAggAcc {
                 }
             }
             Self::SumI64 { sums, seen } => {
-                let arr = arg_val
+                let arr = arg_vals
+                    .pop()
                     .ok_or_else(|| Error::InvalidSchema("SUM requires an argument".into()))?
                     .into_array(n_rows, DataType::Int64)?;
                 let a = arr.as_any().downcast_ref::<Int64Array>().unwrap();
@@ -828,7 +1204,8 @@ impl ColAggAcc {
                 }
             }
             Self::SumU64 { sums, seen } => {
-                let arr = arg_val
+                let arr = arg_vals
+                    .pop()
                     .ok_or_else(|| Error::InvalidSchema("SUM requires an argument".into()))?
                     .into_array(n_rows, DataType::UInt64)?;
                 let a = arr.as_any().downcast_ref::<UInt64Array>().unwrap();
@@ -844,7 +1221,8 @@ impl ColAggAcc {
                 }
             }
             Self::SumF64(sums) => {
-                let arr = arg_val
+                let arr = arg_vals
+                    .pop()
                     .ok_or_else(|| Error::InvalidSchema("SUM requires an argument".into()))?
                     .into_array(n_rows, DataType::Float64)?;
                 let a = arr.as_any().downcast_ref::<Float64Array>().unwrap();
@@ -861,7 +1239,8 @@ impl ColAggAcc {
                 float_sums,
                 counts,
             } => {
-                let cv = arg_val
+                let cv = arg_vals
+                    .pop()
                     .ok_or_else(|| Error::InvalidSchema("AVG requires an argument".into()))?;
                 match cv {
                     ColumnarValue::Array(arr) => match arr.data_type() {
@@ -952,17 +1331,43 @@ impl ColAggAcc {
             }
             Self::Min(ext) => {
                 let dt = ext.data_type();
-                let arr = arg_val
+                let arr = arg_vals
+                    .pop()
                     .ok_or_else(|| Error::InvalidSchema("MIN requires an argument".into()))?
                     .into_array(n_rows, dt)?;
                 ext.update_from_array(arr.as_ref(), gids, true);
             }
             Self::Max(ext) => {
                 let dt = ext.data_type();
-                let arr = arg_val
+                let arr = arg_vals
+                    .pop()
                     .ok_or_else(|| Error::InvalidSchema("MAX requires an argument".into()))?
                     .into_array(n_rows, dt)?;
                 ext.update_from_array(arr.as_ref(), gids, false);
+            }
+            Self::ArgMin(state) => {
+                if arg_vals.len() != 2 {
+                    return Err(Error::InvalidSchema(
+                        "ARG_MIN/ARG_MAX requires 2 arguments".into(),
+                    ));
+                }
+                let key_val = arg_vals.pop().unwrap();
+                let arg_val = arg_vals.pop().unwrap();
+                let arg_arr = arg_val.into_array(n_rows, state.args.data_type())?;
+                let key_arr = key_val.into_array(n_rows, state.keys.data_type())?;
+                state.update_from_arrays(arg_arr.as_ref(), key_arr.as_ref(), gids, true);
+            }
+            Self::ArgMax(state) => {
+                if arg_vals.len() != 2 {
+                    return Err(Error::InvalidSchema(
+                        "ARG_MIN/ARG_MAX requires 2 arguments".into(),
+                    ));
+                }
+                let key_val = arg_vals.pop().unwrap();
+                let arg_val = arg_vals.pop().unwrap();
+                let arg_arr = arg_val.into_array(n_rows, state.args.data_type())?;
+                let key_arr = key_val.into_array(n_rows, state.keys.data_type())?;
+                state.update_from_arrays(arg_arr.as_ref(), key_arr.as_ref(), gids, false);
             }
         }
         Ok(())
@@ -1033,6 +1438,8 @@ impl ColAggAcc {
             }
             (Self::Min(d), Self::Min(s)) => d.merge_slot(dst_gid, s, src_gid, true),
             (Self::Max(d), Self::Max(s)) => d.merge_slot(dst_gid, s, src_gid, false),
+            (Self::ArgMin(d), Self::ArgMin(s)) => d.merge_slot(dst_gid, s, src_gid, true),
+            (Self::ArgMax(d), Self::ArgMax(s)) => d.merge_slot(dst_gid, s, src_gid, false),
             _ => unreachable!("mismatched ColAggAcc variants"),
         }
         Ok(())
@@ -1081,6 +1488,7 @@ impl ColAggAcc {
                 Ok(Arc::new(Float64Array::from_iter(values)))
             }
             Self::Min(e) | Self::Max(e) => Ok(e.into_arrow_array()),
+            Self::ArgMin(s) | Self::ArgMax(s) => Ok(s.args.into_arrow_array()),
         }
     }
 }

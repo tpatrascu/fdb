@@ -26,6 +26,7 @@ use crate::exec::spill::{MemoryManager, MemoryReservation, OpContext, SpillManag
 use crate::exec::{
     AtomicExecutionStats, ExecutionConfig, MAX_WORKER_THREADS, MIN_TARGET_BATCH_BYTES,
 };
+use crate::sql::settings::SessionExecSettings;
 use crate::types::Value;
 
 pub use agg::{DistinctSink, HashAggregateSink, VecAggSpec};
@@ -66,6 +67,7 @@ pub struct ExecContext<'a> {
     spill: Arc<SpillManager>,
     pool: Arc<ExecThreadPool>,
     query_id: u64,
+    session_settings: SessionExecSettings,
     relief: OnceLock<Arc<pressure::ReliefRegistry>>,
 }
 
@@ -93,7 +95,32 @@ impl<'a> ExecContext<'a> {
         cancelled: &'a AtomicBool,
         query_id: u64,
     ) -> Self {
-        let memory = Arc::clone(db.memory_manager());
+        Self::new_with_session(
+            db,
+            txn,
+            params,
+            config,
+            stats,
+            cancelled,
+            query_id,
+            Arc::clone(db.memory_manager()),
+            SessionExecSettings::default(),
+        )
+    }
+
+    /// Rebuild the context with explicit session memory manager and execution-time settings.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new_with_session(
+        db: &'a Database,
+        txn: &'a OwnedTransaction,
+        params: &'a [Value],
+        config: &'a ExecutionConfig,
+        stats: &'a AtomicExecutionStats,
+        cancelled: &'a AtomicBool,
+        query_id: u64,
+        memory: Arc<MemoryManager>,
+        session_settings: SessionExecSettings,
+    ) -> Self {
         let spill = Arc::clone(db.spill_manager());
         let pool = Arc::clone(db.exec_pool());
         Self {
@@ -107,6 +134,7 @@ impl<'a> ExecContext<'a> {
             spill,
             pool,
             query_id,
+            session_settings,
             relief: OnceLock::new(),
         }
     }
@@ -132,6 +160,7 @@ impl<'a> ExecContext<'a> {
             spill,
             pool: Arc::new(ExecThreadPool::new(config.worker_threads)),
             query_id,
+            session_settings: SessionExecSettings::default(),
             relief: OnceLock::new(),
         }
     }
@@ -158,6 +187,7 @@ impl<'a> ExecContext<'a> {
             spill,
             pool: Arc::new(ExecThreadPool::new(config.worker_threads)),
             query_id,
+            session_settings: SessionExecSettings::default(),
             relief: OnceLock::new(),
         }
     }
@@ -184,6 +214,7 @@ impl<'a> ExecContext<'a> {
             spill,
             pool: Arc::new(ExecThreadPool::new(config.worker_threads)),
             query_id,
+            session_settings: SessionExecSettings::default(),
             relief: OnceLock::new(),
         }
     }
@@ -208,6 +239,21 @@ impl<'a> ExecContext<'a> {
     #[inline]
     pub fn query_id(&self) -> u64 {
         self.query_id
+    }
+
+    #[inline]
+    pub fn max_recursion_rounds(&self) -> usize {
+        self.session_settings.max_recursion_rounds
+    }
+
+    #[inline]
+    pub fn max_recursion_rows(&self) -> u64 {
+        self.session_settings.max_recursion_rows
+    }
+
+    #[inline]
+    pub fn random_seed(&self) -> Option<f64> {
+        self.session_settings.random_seed
     }
 
     /// Create an RAII [`MemoryReservation`] attached to this query's memory manager & stats account.

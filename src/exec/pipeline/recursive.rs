@@ -197,7 +197,11 @@ pub(crate) fn execute_recursive_stage(
         return Err(Error::Cancelled);
     }
 
-    let max_rounds = current_max_recursion_rounds();
+    let max_rounds = TEST_MAX_RECURSION_ROUNDS
+        .with(|c| c.get())
+        .unwrap_or_else(|| ctx.max_recursion_rounds());
+    let max_rows = ctx.max_recursion_rows();
+    let mut cumulative_rows: u64 = 0;
     let output_spool = Arc::clone(outer_rt.spool(desc.output_spool_id));
     let captured_spools: Vec<Arc<SpoolBuffer>> = desc
         .captured_outer_spools
@@ -288,6 +292,17 @@ pub(crate) fn execute_recursive_stage(
                 rounds,
                 limit: max_rounds,
             });
+        }
+
+        let frontier_rows = frontier_spool.total_rows();
+        if max_rows > 0 {
+            cumulative_rows = cumulative_rows.saturating_add(frontier_rows);
+            if cumulative_rows > max_rows {
+                return Err(Error::SqlExec(format!(
+                    "recursive CTE '{}' exceeded max_recursion_rows limit ({max_rows})",
+                    desc.cte_name
+                )));
+            }
         }
 
         if let Some(ref mut seen_spine) = seen {

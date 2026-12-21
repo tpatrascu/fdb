@@ -368,17 +368,32 @@ impl NestedLoopJoinProbeOp {
     }
 }
 
-impl VectorizedOp for NestedLoopJoinProbeOp {
-    type LocalState = ();
+/// Per-worker local state for [`NestedLoopJoinProbeOp`] (tracks matched right rows for
+/// `JoinKind::Full`).
+#[derive(Default)]
+pub struct NestedLoopJoinProbeLocal {
+    matched_right: Vec<u8>,
+    matched_right_res: Option<MemoryReservation>,
+    build_block_offsets: Vec<usize>,
+    next_unmatched_right: usize,
+    spilled_unmatched: Option<(usize, Option<(ExecBatch, usize)>)>,
+}
 
-    fn init_local(&self, _ctx: &ExecContext<'_>) -> Result<()> {
-        Ok(())
+impl VectorizedOp for NestedLoopJoinProbeOp {
+    type LocalState = NestedLoopJoinProbeLocal;
+
+    fn init_local(&self, _ctx: &ExecContext<'_>) -> Result<Self::LocalState> {
+        Ok(NestedLoopJoinProbeLocal::default())
+    }
+
+    fn supports_parallel(&self) -> bool {
+        self.kind != JoinKind::Full
     }
 
     fn process(
         &self,
         batch: ExecBatch,
-        _local: &mut (),
+        local: &mut Self::LocalState,
         ctx: &ExecContext<'_>,
         emit: &mut dyn FnMut(ExecBatch) -> Result<bool>,
     ) -> Result<bool> {
@@ -404,6 +419,13 @@ impl VectorizedOp for NestedLoopJoinProbeOp {
             } => {
                 let n_right = right_batch.num_rows();
                 let n_right_u32 = checked_row_count_u32(n_right, "nested loop join probe right")?;
+                if self.kind == JoinKind::Full && n_right > 0 && local.matched_right.is_empty() {
+                    let bit_len = n_right.div_ceil(8);
+                    let mut res = ctx.reserve_memory("nlj_matched_right");
+                    res.try_grow(bit_len)?;
+                    local.matched_right = vec![0u8; bit_len];
+                    local.matched_right_res = Some(res);
+                }
                 let mut offset = 0usize;
                 while offset < n_left {
                     if ctx.is_cancelled() {
@@ -422,7 +444,11 @@ impl VectorizedOp for NestedLoopJoinProbeOp {
                         &self.combined_schema,
                         &self.output_schema,
                         ctx,
-                    )?;
+                    )?
+                    .with_matched_right(
+                        (!local.matched_right.is_empty())
+                            .then_some(local.matched_right.as_mut_slice()),
+                    );
                     if n_right > 0 {
                         for l_idx_u32 in 0..take_l_u32 {
                             for r_idx_u32 in 0..n_right_u32 {
@@ -444,6 +470,26 @@ impl VectorizedOp for NestedLoopJoinProbeOp {
                 self.probe_spilled_single(&batch, right_reader, ctx, emit)
             }
             NestedLoopJoinMode::Spilled(right_reader) => {
+                if self.kind == JoinKind::Full && local.matched_right.is_empty() {
+                    let mut offsets = Vec::with_capacity(right_reader.block_count());
+                    let mut total_right = 0usize;
+                    for b in 0..right_reader.block_count() {
+                        offsets.push(total_right);
+                        total_right = total_right.saturating_add(
+                            right_reader.block_row_count(b)?.unwrap_or_default() as usize,
+                        );
+                    }
+                    if total_right > 0 {
+                        let bit_len = total_right.div_ceil(8);
+                        let res_bytes = bit_len
+                            .saturating_add(offsets.len().saturating_mul(size_of::<usize>()));
+                        let mut res = ctx.reserve_memory("nlj_matched_right");
+                        res.try_grow(res_bytes)?;
+                        local.matched_right = vec![0u8; bit_len];
+                        local.build_block_offsets = offsets;
+                        local.matched_right_res = Some(res);
+                    }
+                }
                 let mut offset = 0usize;
                 while offset < n_left {
                     if ctx.is_cancelled() {
@@ -461,6 +507,11 @@ impl VectorizedOp for NestedLoopJoinProbeOp {
                         if ctx.is_cancelled() {
                             return Err(Error::Cancelled);
                         }
+                        let right_block_offset = if !local.matched_right.is_empty() {
+                            local.build_block_offsets[b_idx]
+                        } else {
+                            0
+                        };
                         let r_eb =
                             read_block_with_relief(right_reader, b_idx, "nlj_build_block", ctx)?;
                         let right_batch = &r_eb.batch;
@@ -481,6 +532,7 @@ impl VectorizedOp for NestedLoopJoinProbeOp {
                                          cand_r: &mut Vec<u32>,
                                          matched: &mut [bool],
                                          saw_null: &mut [bool],
+                                         matched_right: &mut [u8],
                                          emit: &mut dyn FnMut(ExecBatch) -> Result<bool>|
                          -> Result<bool> {
                             if cand_l.is_empty() {
@@ -509,7 +561,7 @@ impl VectorizedOp for NestedLoopJoinProbeOp {
                                     };
                                     if !out.is_empty() { emit(out) } else { Ok(true) }
                                 }
-                                JoinKind::Left => {
+                                JoinKind::Left | JoinKind::Full => {
                                     let combined = build_combined_batch(
                                         &sub_left,
                                         &r_eb,
@@ -522,16 +574,30 @@ impl VectorizedOp for NestedLoopJoinProbeOp {
                                         Some(pred) => {
                                             let mask =
                                                 pred.eval_bool_mask(&combined.batch, ctx.params)?;
-                                            for (pos, &l) in cand_l.iter().enumerate() {
+                                            for (pos, (&l, &r)) in
+                                                cand_l.iter().zip(cand_r.iter()).enumerate()
+                                            {
                                                 if mask.value(pos) {
                                                     matched[l as usize] = true;
+                                                    if !matched_right.is_empty() {
+                                                        bit_set(
+                                                            matched_right,
+                                                            right_block_offset + r as usize,
+                                                        );
+                                                    }
                                                 }
                                             }
                                             combined.into_filtered(&mask)?
                                         }
                                         None => {
-                                            for &l in cand_l.iter() {
+                                            for (&l, &r) in cand_l.iter().zip(cand_r.iter()) {
                                                 matched[l as usize] = true;
+                                                if !matched_right.is_empty() {
+                                                    bit_set(
+                                                        matched_right,
+                                                        right_block_offset + r as usize,
+                                                    );
+                                                }
                                             }
                                             combined
                                         }
@@ -621,6 +687,7 @@ impl VectorizedOp for NestedLoopJoinProbeOp {
                                         &mut cand_r,
                                         &mut matched,
                                         &mut saw_null,
+                                        &mut local.matched_right,
                                         emit,
                                     )? {
                                         return Ok(false);
@@ -635,8 +702,14 @@ impl VectorizedOp for NestedLoopJoinProbeOp {
                                 }
                             }
                         }
-                        if !flush_nlj(&mut cand_l, &mut cand_r, &mut matched, &mut saw_null, emit)?
-                        {
+                        if !flush_nlj(
+                            &mut cand_l,
+                            &mut cand_r,
+                            &mut matched,
+                            &mut saw_null,
+                            &mut local.matched_right,
+                            emit,
+                        )? {
                             return Ok(false);
                         }
                     }
@@ -645,7 +718,7 @@ impl VectorizedOp for NestedLoopJoinProbeOp {
                     match self.kind {
                         JoinKind::Inner | JoinKind::Cross => {}
                         JoinKind::Single | JoinKind::Asof => unreachable!(),
-                        JoinKind::Left => {
+                        JoinKind::Left | JoinKind::Full => {
                             if !emit_left_unmatched_chunks(
                                 &sub_left,
                                 take_l_u32,
@@ -700,6 +773,99 @@ impl VectorizedOp for NestedLoopJoinProbeOp {
                     }
                 }
                 Ok(true)
+            }
+        }
+    }
+
+    fn flush_next(
+        &self,
+        local: &mut Self::LocalState,
+        ctx: &ExecContext<'_>,
+        emit: &mut dyn FnMut(ExecBatch) -> Result<bool>,
+    ) -> Result<FlushStatus> {
+        if self.kind != JoinKind::Full {
+            return Ok(FlushStatus::Done);
+        }
+        let chunk_size = ctx.target_batch_size().max(1);
+        match self.state.mode()? {
+            NestedLoopJoinMode::InMemory {
+                batch: right_batch, ..
+            } => {
+                let left_width = self
+                    .output_schema
+                    .fields()
+                    .len()
+                    .saturating_sub(right_batch.num_columns());
+                let status = step_unmatched_right_batch(
+                    right_batch,
+                    &local.matched_right,
+                    0,
+                    &mut local.next_unmatched_right,
+                    left_width,
+                    &self.output_schema,
+                    chunk_size,
+                    ctx,
+                    emit,
+                );
+                if !matches!(status, Ok(FlushStatus::More)) {
+                    local.matched_right = Vec::new();
+                    local.matched_right_res = None;
+                }
+                status
+            }
+            NestedLoopJoinMode::Spilled(right_reader) => {
+                let left_width = self
+                    .output_schema
+                    .fields()
+                    .len()
+                    .saturating_sub(self.state.right_schema.fields().len());
+                let (next_block, current) = local.spilled_unmatched.get_or_insert((0, None));
+                if current.is_none() {
+                    if *next_block == right_reader.block_count() {
+                        local.matched_right = Vec::new();
+                        local.matched_right_res = None;
+                        local.spilled_unmatched = None;
+                        return Ok(FlushStatus::Done);
+                    }
+                    let batch = read_block_with_relief(
+                        right_reader,
+                        *next_block,
+                        "nlj_unmatched_right",
+                        ctx,
+                    )?;
+                    *current = Some((batch, 0));
+                }
+                let block_idx = *next_block;
+                let (batch, cursor) = current.as_mut().expect("nlj build block loaded");
+                let bit_offset = if !local.matched_right.is_empty() {
+                    local.build_block_offsets[block_idx]
+                } else {
+                    0
+                };
+                match step_unmatched_right_batch(
+                    batch,
+                    &local.matched_right,
+                    bit_offset,
+                    cursor,
+                    left_width,
+                    &self.output_schema,
+                    chunk_size,
+                    ctx,
+                    emit,
+                ) {
+                    Ok(FlushStatus::More) => Ok(FlushStatus::More),
+                    Ok(FlushStatus::Done) => {
+                        *current = None;
+                        *next_block += 1;
+                        Ok(FlushStatus::More)
+                    }
+                    other => {
+                        local.matched_right = Vec::new();
+                        local.matched_right_res = None;
+                        local.spilled_unmatched = None;
+                        other
+                    }
+                }
             }
         }
     }

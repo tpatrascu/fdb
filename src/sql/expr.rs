@@ -98,6 +98,25 @@ pub enum ScalarFunc {
     Coalesce,
     NullIf,
     Abs,
+    Power,
+    Sqrt,
+    Cbrt,
+    Exp,
+    Ln,
+    Log10,
+    Log2,
+    LogBase,
+    Floor,
+    Ceil,
+    Round,
+    Trunc,
+    Sign,
+    Mod,
+    Pi,
+    Degrees,
+    Radians,
+    Greatest,
+    Least,
 }
 
 impl ScalarFunc {
@@ -110,8 +129,29 @@ impl ScalarFunc {
                 Some(DataType::VarChar)
             }
             Self::Length => Some(DataType::Int64),
-            Self::Coalesce => unify_branch_types(args),
-            Self::NullIf | Self::Abs => args.next().flatten(),
+            Self::Coalesce | Self::Greatest | Self::Least => unify_branch_types(args),
+            Self::NullIf
+            | Self::Abs
+            | Self::Floor
+            | Self::Ceil
+            | Self::Round
+            | Self::Trunc
+            | Self::Sign => args.next().flatten(),
+            Self::Mod => match (args.next().flatten(), args.next().flatten()) {
+                (Some(a), Some(b)) => promote_numeric_type(a, b),
+                (a, b) => a.or(b),
+            },
+            Self::Power
+            | Self::Sqrt
+            | Self::Cbrt
+            | Self::Exp
+            | Self::Ln
+            | Self::Log10
+            | Self::Log2
+            | Self::LogBase
+            | Self::Pi
+            | Self::Degrees
+            | Self::Radians => Some(DataType::Float64),
         }
     }
 }
@@ -874,6 +914,357 @@ pub(crate) fn eval_abs_scalar(v: Value) -> Result<Value> {
     }
 }
 
+pub(crate) fn value_to_f64(v: &Value, fn_name: &'static str) -> Result<Option<f64>> {
+    match v {
+        Value::Null => Ok(None),
+        Value::Int32(x) => Ok(Some(f64::from(*x))),
+        Value::Int64(x) => Ok(Some(*x as f64)),
+        Value::UInt64(x) => Ok(Some(*x as f64)),
+        Value::Float32(x) => Ok(Some(f64::from(*x))),
+        Value::Float64(x) => Ok(Some(*x)),
+        other => Err(Error::SqlExec(format!(
+            "{fn_name} expects numeric argument, got {}",
+            other.type_name()
+        ))),
+    }
+}
+
+pub(crate) fn value_to_scale(v: &Value, fn_name: &'static str) -> Result<Option<i64>> {
+    match v {
+        Value::Null => Ok(None),
+        Value::Int32(x) => Ok(Some(i64::from(*x))),
+        Value::Int64(x) => Ok(Some(*x)),
+        Value::UInt64(x) => i64::try_from(*x)
+            .map(Some)
+            .map_err(|_| Error::SqlExec(format!("{fn_name} scale {x} out of range for INT64"))),
+        other => Err(Error::SqlExec(format!(
+            "{fn_name} scale expects integer argument, got {}",
+            other.type_name()
+        ))),
+    }
+}
+
+#[inline]
+pub(crate) fn eval_sqrt_f64(x: f64) -> Result<f64> {
+    if x < 0.0 {
+        return Err(Error::SqlExec("SQRT of negative number".into()));
+    }
+    Ok(x.sqrt())
+}
+
+#[inline]
+pub(crate) fn eval_ln_f64(x: f64) -> Result<f64> {
+    if x <= 0.0 {
+        return Err(Error::SqlExec("LN of non-positive number".into()));
+    }
+    Ok(x.ln())
+}
+
+#[inline]
+pub(crate) fn eval_log10_f64(x: f64) -> Result<f64> {
+    if x <= 0.0 {
+        return Err(Error::SqlExec("LOG10 of non-positive number".into()));
+    }
+    Ok(x.log10())
+}
+
+#[inline]
+pub(crate) fn eval_log2_f64(x: f64) -> Result<f64> {
+    if x <= 0.0 {
+        return Err(Error::SqlExec("LOG2 of non-positive number".into()));
+    }
+    Ok(x.log2())
+}
+
+#[inline]
+pub(crate) fn eval_log_base_f64(base: f64, x: f64) -> Result<f64> {
+    if base <= 0.0 || base == 1.0 {
+        return Err(Error::SqlExec(
+            "LOG base must be positive and not equal to 1".into(),
+        ));
+    }
+    if x <= 0.0 {
+        return Err(Error::SqlExec("LOG of non-positive number".into()));
+    }
+    Ok(x.log(base))
+}
+
+#[inline]
+pub(crate) fn eval_power_f64(base: f64, exp: f64) -> Result<f64> {
+    if base == 0.0 && exp < 0.0 {
+        return Err(Error::SqlExec(
+            "POWER of zero raised to a negative exponent".into(),
+        ));
+    }
+    if base < 0.0 && exp.is_finite() && exp.fract() != 0.0 {
+        return Err(Error::SqlExec(
+            "POWER of negative number raised to a non-integer exponent".into(),
+        ));
+    }
+    Ok(base.powf(exp))
+}
+
+pub(crate) fn eval_unary_float_math_scalar(func: ScalarFunc, v: &Value) -> Result<Value> {
+    let fn_name = match func {
+        ScalarFunc::Sqrt => "SQRT",
+        ScalarFunc::Cbrt => "CBRT",
+        ScalarFunc::Exp => "EXP",
+        ScalarFunc::Ln => "LN",
+        ScalarFunc::Log10 => "LOG10",
+        ScalarFunc::Log2 => "LOG2",
+        ScalarFunc::Degrees => "DEGREES",
+        ScalarFunc::Radians => "RADIANS",
+        _ => unreachable!(),
+    };
+    let Some(x) = value_to_f64(v, fn_name)? else {
+        return Ok(Value::Null);
+    };
+    let out = match func {
+        ScalarFunc::Sqrt => eval_sqrt_f64(x)?,
+        ScalarFunc::Cbrt => x.cbrt(),
+        ScalarFunc::Exp => x.exp(),
+        ScalarFunc::Ln => eval_ln_f64(x)?,
+        ScalarFunc::Log10 => eval_log10_f64(x)?,
+        ScalarFunc::Log2 => eval_log2_f64(x)?,
+        ScalarFunc::Degrees => x.to_degrees(),
+        ScalarFunc::Radians => x.to_radians(),
+        _ => unreachable!(),
+    };
+    Ok(Value::Float64(out))
+}
+
+pub(crate) fn eval_binary_float_math_scalar(
+    func: ScalarFunc,
+    lhs: &Value,
+    rhs: &Value,
+) -> Result<Value> {
+    if matches!(lhs, Value::Null) || matches!(rhs, Value::Null) {
+        return Ok(Value::Null);
+    }
+    let fn_name = match func {
+        ScalarFunc::Power => "POWER",
+        ScalarFunc::LogBase => "LOG",
+        _ => unreachable!(),
+    };
+    let a = value_to_f64(lhs, fn_name)?.unwrap();
+    let b = value_to_f64(rhs, fn_name)?.unwrap();
+    let out = match func {
+        ScalarFunc::Power => eval_power_f64(a, b)?,
+        ScalarFunc::LogBase => eval_log_base_f64(a, b)?,
+        _ => unreachable!(),
+    };
+    Ok(Value::Float64(out))
+}
+
+pub(crate) fn eval_floor_ceil_scalar(v: Value, is_ceil: bool) -> Result<Value> {
+    let fn_name = if is_ceil { "CEIL" } else { "FLOOR" };
+    match v {
+        Value::Null => Ok(Value::Null),
+        Value::Int32(x) => Ok(Value::Int32(x)),
+        Value::Int64(x) => Ok(Value::Int64(x)),
+        Value::UInt64(x) => Ok(Value::UInt64(x)),
+        Value::Float32(x) => Ok(Value::Float32(if is_ceil { x.ceil() } else { x.floor() })),
+        Value::Float64(x) => Ok(Value::Float64(if is_ceil { x.ceil() } else { x.floor() })),
+        other => Err(Error::SqlExec(format!(
+            "{fn_name} expects numeric argument, got {}",
+            other.type_name()
+        ))),
+    }
+}
+
+pub(crate) fn eval_sign_scalar(v: Value) -> Result<Value> {
+    match v {
+        Value::Null => Ok(Value::Null),
+        Value::Int32(x) => Ok(Value::Int32(x.signum())),
+        Value::Int64(x) => Ok(Value::Int64(x.signum())),
+        Value::UInt64(x) => Ok(Value::UInt64(u64::from(x > 0))),
+        Value::Float32(x) => Ok(Value::Float32(if x.is_nan() {
+            x
+        } else if x > 0.0 {
+            1.0
+        } else if x < 0.0 {
+            -1.0
+        } else {
+            0.0
+        })),
+        Value::Float64(x) => Ok(Value::Float64(if x.is_nan() {
+            x
+        } else if x > 0.0 {
+            1.0
+        } else if x < 0.0 {
+            -1.0
+        } else {
+            0.0
+        })),
+        other => Err(Error::SqlExec(format!(
+            "SIGN expects numeric argument, got {}",
+            other.type_name()
+        ))),
+    }
+}
+
+#[inline]
+pub(crate) fn eval_round_trunc_f64(x: f64, scale: i64, is_round: bool) -> f64 {
+    if !x.is_finite() {
+        return x;
+    }
+    let apply = |v: f64| if is_round { v.round() } else { v.trunc() };
+    if scale == 0 {
+        return apply(x);
+    }
+    if scale > 0 {
+        if scale > 325 {
+            return x;
+        }
+        if scale <= 308 {
+            let factor = 10_f64.powi(scale as i32);
+            let scaled = x * factor;
+            return if scaled.is_finite() {
+                apply(scaled) / factor
+            } else {
+                x
+            };
+        }
+        let f1 = 10_f64.powi(300);
+        let f2 = 10_f64.powi((scale - 300) as i32);
+        let s1 = x * f1;
+        if !s1.is_finite() {
+            return x;
+        }
+        let s2 = s1 * f2;
+        return if s2.is_finite() {
+            (apply(s2) / f2) / f1
+        } else {
+            x
+        };
+    }
+    let k = scale.unsigned_abs();
+    if k > 308 {
+        return 0.0_f64.copysign(x);
+    }
+    let factor = 10_f64.powi(k as i32);
+    apply(x / factor) * factor
+}
+
+#[inline]
+pub(crate) fn eval_round_trunc_int128(v: i128, scale: i64, is_round: bool) -> i128 {
+    if scale >= 0 {
+        return v;
+    }
+    let k = scale.unsigned_abs();
+    if k >= 20 {
+        return 0;
+    }
+    let p = 10_i128.pow(k as u32);
+    let q = v / p;
+    if !is_round {
+        return q * p;
+    }
+    let r = v % p;
+    let half = p / 2;
+    let rq = if r >= half {
+        q + 1
+    } else if r <= -half {
+        q - 1
+    } else {
+        q
+    };
+    rq * p
+}
+
+pub(crate) fn eval_round_trunc_scalar(
+    val: Value,
+    scale_val: Option<&Value>,
+    is_round: bool,
+) -> Result<Value> {
+    let fn_name = if is_round { "ROUND" } else { "TRUNC" };
+    if matches!(val, Value::Null) || matches!(scale_val, Some(Value::Null)) {
+        return Ok(Value::Null);
+    }
+    let scale = match scale_val {
+        Some(sv) => value_to_scale(sv, fn_name)?.unwrap(),
+        None => 0,
+    };
+    match val {
+        Value::Int32(x) => {
+            let res = eval_round_trunc_int128(i128::from(x), scale, is_round);
+            i32::try_from(res)
+                .map(Value::Int32)
+                .map_err(|_| Error::SqlExec(format!("{fn_name}(INT32) overflow")))
+        }
+        Value::Int64(x) => {
+            let res = eval_round_trunc_int128(i128::from(x), scale, is_round);
+            i64::try_from(res)
+                .map(Value::Int64)
+                .map_err(|_| Error::SqlExec(format!("{fn_name}(INT64) overflow")))
+        }
+        Value::UInt64(x) => {
+            let res = eval_round_trunc_int128(i128::from(x), scale, is_round);
+            u64::try_from(res)
+                .map(Value::UInt64)
+                .map_err(|_| Error::SqlExec(format!("{fn_name}(UINT64) overflow")))
+        }
+        Value::Float32(x) => Ok(Value::Float32(
+            eval_round_trunc_f64(f64::from(x), scale, is_round) as f32,
+        )),
+        Value::Float64(x) => Ok(Value::Float64(eval_round_trunc_f64(x, scale, is_round))),
+        other => Err(Error::SqlExec(format!(
+            "{fn_name} expects numeric argument, got {}",
+            other.type_name()
+        ))),
+    }
+}
+
+pub(crate) fn eval_mod_scalar(lhs: &Value, rhs: &Value) -> Result<Value> {
+    if matches!(lhs, Value::Null) || matches!(rhs, Value::Null) {
+        return Ok(Value::Null);
+    }
+    let ta = value_data_type(lhs).unwrap();
+    let tb = value_data_type(rhs).unwrap();
+    let common = promote_numeric_type(ta, tb).ok_or_else(|| {
+        Error::SqlExec(format!(
+            "MOD expects numeric arguments, got {} and {}",
+            lhs.type_name(),
+            rhs.type_name()
+        ))
+    })?;
+    let a = coerce_value(lhs.clone(), common)?;
+    let b = coerce_value(rhs.clone(), common)?;
+    match (a, b) {
+        (Value::Int32(x), Value::Int32(y)) => {
+            if y == 0 {
+                return Err(Error::SqlExec("modulo by zero".into()));
+            }
+            Ok(Value::Int32(if y == -1 { 0 } else { x % y }))
+        }
+        (Value::Int64(x), Value::Int64(y)) => {
+            if y == 0 {
+                return Err(Error::SqlExec("modulo by zero".into()));
+            }
+            Ok(Value::Int64(if y == -1 { 0 } else { x % y }))
+        }
+        (Value::UInt64(x), Value::UInt64(y)) => {
+            if y == 0 {
+                return Err(Error::SqlExec("modulo by zero".into()));
+            }
+            Ok(Value::UInt64(x % y))
+        }
+        (Value::Float32(x), Value::Float32(y)) => {
+            if y == 0.0 {
+                return Err(Error::SqlExec("modulo by zero".into()));
+            }
+            Ok(Value::Float32(x % y))
+        }
+        (Value::Float64(x), Value::Float64(y)) => {
+            if y == 0.0 {
+                return Err(Error::SqlExec("modulo by zero".into()));
+            }
+            Ok(Value::Float64(x % y))
+        }
+        _ => unreachable!(),
+    }
+}
+
 pub(crate) fn eval_ts_arith_scalar(lhs: &Value, op: BinaryOp, rhs: &Value) -> Result<Value> {
     if matches!(lhs, Value::Null) || matches!(rhs, Value::Null) {
         return Ok(Value::Null);
@@ -1124,6 +1515,71 @@ fn eval_scalar_func(
             Ok(Value::VarChar(result))
         }
         ScalarFunc::Abs => eval_abs_scalar(eval_expr(&args[0], row, params)?),
+        ScalarFunc::Pi => Ok(Value::Float64(std::f64::consts::PI)),
+        ScalarFunc::Sqrt
+        | ScalarFunc::Cbrt
+        | ScalarFunc::Exp
+        | ScalarFunc::Ln
+        | ScalarFunc::Log10
+        | ScalarFunc::Log2
+        | ScalarFunc::Degrees
+        | ScalarFunc::Radians => {
+            let v = eval_expr(&args[0], row, params)?;
+            eval_unary_float_math_scalar(func, &v)
+        }
+        ScalarFunc::Power | ScalarFunc::LogBase => {
+            let a = eval_expr(&args[0], row, params)?;
+            let b = eval_expr(&args[1], row, params)?;
+            eval_binary_float_math_scalar(func, &a, &b)
+        }
+        ScalarFunc::Floor => eval_floor_ceil_scalar(eval_expr(&args[0], row, params)?, false),
+        ScalarFunc::Ceil => eval_floor_ceil_scalar(eval_expr(&args[0], row, params)?, true),
+        ScalarFunc::Sign => eval_sign_scalar(eval_expr(&args[0], row, params)?),
+        ScalarFunc::Round => {
+            let v = eval_expr(&args[0], row, params)?;
+            let s = if args.len() == 2 {
+                Some(eval_expr(&args[1], row, params)?)
+            } else {
+                None
+            };
+            eval_round_trunc_scalar(v, s.as_ref(), true)
+        }
+        ScalarFunc::Trunc => {
+            let v = eval_expr(&args[0], row, params)?;
+            let s = if args.len() == 2 {
+                Some(eval_expr(&args[1], row, params)?)
+            } else {
+                None
+            };
+            eval_round_trunc_scalar(v, s.as_ref(), false)
+        }
+        ScalarFunc::Mod => {
+            let a = eval_expr(&args[0], row, params)?;
+            let b = eval_expr(&args[1], row, params)?;
+            eval_mod_scalar(&a, &b)
+        }
+        ScalarFunc::Greatest | ScalarFunc::Least => {
+            let is_greatest = func == ScalarFunc::Greatest;
+            let mut best: Option<Value> = None;
+            for arg in args {
+                let v = eval_expr(arg, row, params)?;
+                if matches!(v, Value::Null) {
+                    continue;
+                }
+                match &best {
+                    None => best = Some(v),
+                    Some(cur) => {
+                        let ord = sql_compare(&v, cur)?.unwrap();
+                        if (is_greatest && ord == Ordering::Greater)
+                            || (!is_greatest && ord == Ordering::Less)
+                        {
+                            best = Some(v);
+                        }
+                    }
+                }
+            }
+            Ok(best.unwrap_or(Value::Null))
+        }
     }
 }
 
