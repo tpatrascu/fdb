@@ -425,7 +425,7 @@ fn bind_hir_expr_node(
             for a in raw_args {
                 args.push(bind_hir_expr_inner(ctx, &a, scope, outer_scopes, flags)?);
             }
-            validate_scalar_arity(func, args.len())?;
+            validate_scalar_call(func, &args)?;
             Ok(HirExpr::ScalarFunc { func, args })
         }
         other => Err(Error::SqlPlan(format!(
@@ -504,6 +504,7 @@ pub(super) fn map_unary_op(op: &ast::UnaryOperator) -> Result<UnaryOp> {
         ast::UnaryOperator::Minus => Ok(UnaryOp::Neg),
         ast::UnaryOperator::Plus => Ok(UnaryOp::Pos),
         ast::UnaryOperator::Not => Ok(UnaryOp::Not),
+        ast::UnaryOperator::BitwiseNot => Ok(UnaryOp::BitwiseNot),
         other => Err(Error::SqlPlan(format!(
             "unsupported unary operator: {other}"
         ))),
@@ -523,6 +524,7 @@ pub(super) fn bind_unary_hir(op: &ast::UnaryOperator, inner: HirExpr) -> Result<
                 "unary NOT is not supported for TIMESTAMP".into(),
             ));
         }
+        (UnaryOp::BitwiseNot, ty) => check_bitwise_operand("operator ~", ty)?,
         (UnaryOp::Neg | UnaryOp::Pos, Some(ExprType::Value(DataType::Timestamp))) => {
             return Err(Error::SqlPlan(format!(
                 "unary operator {op} is not supported for TIMESTAMP"
@@ -731,6 +733,12 @@ pub(super) fn bind_binary_hir(
                 )));
             }
             mapped
+        }
+        op if op.is_bitwise() => {
+            let what = format!("operator {}", op.symbol());
+            check_bitwise_operand(&what, lt)?;
+            check_bitwise_operand(&what, rt)?;
+            op
         }
         other => other,
     };
@@ -952,6 +960,11 @@ pub(super) fn map_binary_op(op: &ast::BinaryOperator) -> Result<BinaryOp> {
         ast::BinaryOperator::And => Ok(BinaryOp::And),
         ast::BinaryOperator::Or => Ok(BinaryOp::Or),
         ast::BinaryOperator::StringConcat => Ok(BinaryOp::Concat),
+        ast::BinaryOperator::BitwiseAnd => Ok(BinaryOp::BitwiseAnd),
+        ast::BinaryOperator::BitwiseOr => Ok(BinaryOp::BitwiseOr),
+        ast::BinaryOperator::PGBitwiseXor => Ok(BinaryOp::BitwiseXor),
+        ast::BinaryOperator::PGBitwiseShiftLeft => Ok(BinaryOp::ShiftLeft),
+        ast::BinaryOperator::PGBitwiseShiftRight => Ok(BinaryOp::ShiftRight),
         other => Err(Error::SqlPlan(format!(
             "unsupported binary operator: {other}"
         ))),
@@ -1006,6 +1019,7 @@ pub(super) fn resolve_scalar_func(f: &ast::Function, arg_count: usize) -> Result
         "round" => Ok(ScalarFunc::Round),
         "trunc" => Ok(ScalarFunc::Trunc),
         "sign" => Ok(ScalarFunc::Sign),
+        "bit_count" => Ok(ScalarFunc::BitCount),
         "mod" => Ok(ScalarFunc::Mod),
         "pi" => Ok(ScalarFunc::Pi),
         "degrees" => Ok(ScalarFunc::Degrees),
@@ -1044,6 +1058,27 @@ pub(super) fn extract_function_args(args: &ast::FunctionArguments) -> Result<Vec
     Ok(out)
 }
 
+/// Reject a bitwise operand whose type is known and is not `INT`, `BIGINT` or `UINT64`.
+fn check_bitwise_operand(what: &str, ty: Option<ExprType>) -> Result<()> {
+    match ty {
+        Some(ExprType::Value(dt)) if crate::sql::types::is_bitwise_integer(dt) => Ok(()),
+        None => Ok(()),
+        Some(other) => Err(Error::SqlPlan(format!(
+            "{what} requires INT, BIGINT or UINT64 operands, found {}",
+            other.name()
+        ))),
+    }
+}
+
+/// Validate a scalar function call's arity and, for `bit_count`, its argument type.
+pub(super) fn validate_scalar_call(func: ScalarFunc, args: &[HirExpr]) -> Result<()> {
+    validate_scalar_arity(func, args.len())?;
+    if func == ScalarFunc::BitCount {
+        check_bitwise_operand("bit_count", args[0].inferred_expr_type())?;
+    }
+    Ok(())
+}
+
 pub(super) fn validate_scalar_arity(func: ScalarFunc, n: usize) -> Result<()> {
     let ok = match func {
         ScalarFunc::Pi | ScalarFunc::Random => n == 0,
@@ -1061,6 +1096,7 @@ pub(super) fn validate_scalar_arity(func: ScalarFunc, n: usize) -> Result<()> {
         | ScalarFunc::Floor
         | ScalarFunc::Ceil
         | ScalarFunc::Sign
+        | ScalarFunc::BitCount
         | ScalarFunc::Degrees
         | ScalarFunc::Radians
         | ScalarFunc::Cardinality

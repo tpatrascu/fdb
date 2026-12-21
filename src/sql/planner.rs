@@ -883,6 +883,32 @@ fn try_lower_point_get(
     }))
 }
 
+/// `(spool, spool columns read)` when `stage` only reads a spool through column renames.
+fn spool_projection(stage: &StreamingStageDesc, width: usize) -> Option<(usize, Vec<usize>)> {
+    let SourceDesc::Spool { spool_id, .. } = stage.source else {
+        return None;
+    };
+    let mut projection: Option<Vec<usize>> = None;
+    for op in &stage.ops {
+        let OpDesc::Project { exprs, .. } = op else {
+            return None;
+        };
+        let mut next = Vec::with_capacity(exprs.len());
+        for e in exprs {
+            let VecExpr::Column { index, .. } = e else {
+                return None;
+            };
+            next.push(match &projection {
+                Some(prev) => *prev.get(*index)?,
+                None => *index,
+            });
+        }
+        projection = Some(next);
+    }
+    let projection = projection.unwrap_or_else(|| (0..width).collect());
+    (projection.len() == width).then_some((spool_id, projection))
+}
+
 fn strict_leaf_nodes(graph: &PlanGraph, root: NodeId) -> BTreeSet<NodeId> {
     let mut out = BTreeSet::new();
     let mut stack = vec![root];
@@ -907,6 +933,7 @@ fn strict_leaf_nodes(graph: &PlanGraph, root: NodeId) -> BTreeSet<NodeId> {
             RelNode::Aggregate {
                 input, group_by, ..
             } if !group_by.is_empty() => stack.push(*input),
+            RelNode::MultiwayJoin { inputs, .. } => stack.extend(inputs.iter().copied()),
             RelNode::Join {
                 left, right, kind, ..
             } => match kind {
@@ -1103,6 +1130,146 @@ fn lower_graph_to_pipeline_plan(
 }
 
 impl<'a> PhysicalLowerer<'a> {
+    /// Lower a worst-case optimal multiway join (ENG-8): every input is materialized into a
+    /// spool, and a `MultiwayJoin` source runs Generic Join over tries built from them.
+    fn lower_multiway_join(
+        &mut self,
+        inputs: &[NodeId],
+        vars: &[Vec<ColId>],
+        var_predicates: &[MirExpr],
+        residual: &[MirExpr],
+    ) -> Result<(StreamingStageDesc, Vec<ColId>)> {
+        use crate::exec::pipeline::multiway_join::{
+            MultiwayDomain, MultiwayInputDesc, MultiwayJoinDesc, VarCmp,
+        };
+        use crate::sql::opt::wcoj::{VarDomain, var_domain};
+
+        let mut col_var: BTreeMap<ColId, usize> = BTreeMap::new();
+        for (v, cols) in vars.iter().enumerate() {
+            for &c in cols {
+                col_var.insert(c, v);
+            }
+        }
+        let mut descs = Vec::with_capacity(inputs.len());
+        let mut out_cols = Vec::new();
+        for &input in inputs {
+            let (stage, cols) = self.lower_node(input, None)?;
+            // Read a spool through its column renames rather than copying it again.
+            let (spool_id, projection) = match spool_projection(&stage, cols.len()) {
+                Some(found) => found,
+                None => {
+                    let spool_id = self.alloc_spool();
+                    self.stages.push(PipelineStageDesc {
+                        name: format!("multiway_input_{spool_id}"),
+                        stage,
+                        sink: SinkDesc::CteSpool { spool_id },
+                    });
+                    (spool_id, (0..cols.len()).collect())
+                }
+            };
+            let var_cols: Vec<(usize, Vec<usize>)> = vars
+                .iter()
+                .enumerate()
+                .filter_map(|(v, vcols)| {
+                    let pos: Vec<usize> = cols
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, c)| vcols.contains(c))
+                        .map(|(i, _)| i)
+                        .collect();
+                    (!pos.is_empty()).then_some((v, pos))
+                })
+                .collect();
+            descs.push(MultiwayInputDesc {
+                spool_id,
+                projection,
+                schema: self.schema_for_cols(&cols),
+                var_cols,
+            });
+            out_cols.extend(cols);
+        }
+        let domains = vars
+            .iter()
+            .map(|cols| {
+                let types = self.types_for_cols(cols);
+                match var_domain(&types) {
+                    Some(VarDomain::Signed) => Ok(MultiwayDomain::Signed),
+                    Some(VarDomain::Unsigned) => Ok(MultiwayDomain::Unsigned),
+                    Some(VarDomain::Encoded) => Ok(MultiwayDomain::Encoded),
+                    None => Err(Error::SqlPlan(format!(
+                        "multiway join variable mixes incomparable types {types:?}"
+                    ))),
+                }
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let predicates = var_predicates
+            .iter()
+            .map(|p| {
+                let MirExpr::Binary { left, op, right } = p else {
+                    return Err(Error::SqlPlan(
+                        "multiway join predicate is not a comparison".into(),
+                    ));
+                };
+                let (MirExpr::Col(a), MirExpr::Col(b)) = (left.as_ref(), right.as_ref()) else {
+                    return Err(Error::SqlPlan(
+                        "multiway join predicate compares non-columns".into(),
+                    ));
+                };
+                let cmp = match op {
+                    BinaryOp::Eq => VarCmp::Eq,
+                    BinaryOp::Ne => VarCmp::Ne,
+                    BinaryOp::Lt => VarCmp::Lt,
+                    BinaryOp::Le => VarCmp::Le,
+                    BinaryOp::Gt => VarCmp::Gt,
+                    BinaryOp::Ge => VarCmp::Ge,
+                    other => {
+                        return Err(Error::SqlPlan(format!(
+                            "multiway join predicate uses unsupported operator {other:?}"
+                        )));
+                    }
+                };
+                match (col_var.get(a), col_var.get(b)) {
+                    (Some(&va), Some(&vb)) => Ok((va, cmp, vb)),
+                    _ => Err(Error::SqlPlan(
+                        "multiway join predicate references a non-variable column".into(),
+                    )),
+                }
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let var_names = vars
+            .iter()
+            .map(|cols| {
+                let names: Vec<&str> = cols
+                    .iter()
+                    .map(|&c| self.graph.col_info(c).name.as_str())
+                    .collect();
+                names.join("=")
+            })
+            .collect();
+        let desc = MultiwayJoinDesc {
+            inputs: descs,
+            domains,
+            var_names,
+            predicates,
+            output_schema: self.schema_for_cols(&out_cols),
+        };
+        let mut stage = StreamingStageDesc::from_source(SourceDesc::MultiwayJoin(Box::new(desc)));
+        if !residual.is_empty() {
+            let slots = cols_to_slot_map(&out_cols);
+            let mut preds = residual
+                .iter()
+                .map(|p| VecExpr::from_mir(p, &slots, &self.graph.cols))
+                .collect::<Result<Vec<_>>>()?;
+            let predicate = if preds.len() == 1 {
+                preds.pop().unwrap()
+            } else {
+                VecExpr::AndChain(preds).compile()
+            };
+            stage.ops.push(OpDesc::Filter { predicate });
+        }
+        Ok((stage, out_cols))
+    }
+
     fn alloc_spool(&mut self) -> usize {
         let id = self.num_spools;
         self.num_spools += 1;
@@ -1566,6 +1733,12 @@ impl<'a> PhysicalLowerer<'a> {
                     output_cols.clone(),
                 ))
             }
+            RelNode::MultiwayJoin {
+                inputs,
+                vars,
+                var_predicates,
+                residual,
+            } => self.lower_multiway_join(inputs, vars, var_predicates, residual),
             RelNode::Distinct { input } => {
                 let (in_stage, in_cols) = self.lower_node(*input, None)?;
                 let schema = self.schema_for_cols(&in_cols);
@@ -2432,6 +2605,8 @@ impl<'a> PhysicalLowerer<'a> {
                 | JoinKind::Mark { .. }
                 | JoinKind::Asof => false,
             },
+            // An inner join of three or more inputs can emit more rows than any of them.
+            RelNode::MultiwayJoin { .. } => false,
             // Only as selective as its least selective branch.
             RelNode::UnionAll { inputs, .. } => inputs
                 .iter()

@@ -488,6 +488,48 @@ fn validate_scope(
         RelNode::Negate { input } | RelNode::Distinct { input } => {
             work.push((*input, enclosing_corr.clone(), active_owner));
         }
+        RelNode::MultiwayJoin {
+            inputs,
+            vars,
+            var_predicates,
+            residual,
+        } => {
+            if inputs.len() < 3 {
+                return Err(Error::InvalidSchema(format!(
+                    "IR validation failed: MultiwayJoin {node_id} needs at least 3 inputs"
+                )));
+            }
+            let mut all = BTreeSet::new();
+            let mut owner: BTreeMap<ColId, usize> = BTreeMap::new();
+            for (i, &ch) in inputs.iter().enumerate() {
+                work.push((ch, enclosing_corr.clone(), active_owner));
+                for &c in &schemas[ch.0 as usize] {
+                    all.insert(c);
+                    owner.insert(c, i);
+                }
+            }
+            let mut bound = BTreeSet::new();
+            for cols in vars {
+                let rels: BTreeSet<usize> =
+                    cols.iter().filter_map(|c| owner.get(c).copied()).collect();
+                if cols.len() < 2 || rels.len() < 2 || cols.iter().any(|c| !owner.contains_key(c)) {
+                    return Err(Error::InvalidSchema(format!(
+                        "IR validation failed: MultiwayJoin {node_id} variable {cols:?} must bind input columns of at least two inputs"
+                    )));
+                }
+                bound.extend(cols.iter().copied());
+            }
+            let mut refs = BTreeSet::new();
+            for p in var_predicates {
+                p.collect_cols(&mut refs);
+            }
+            check_expr_cols(node_id, &refs, &bound, enclosing_corr)?;
+            let mut refs = BTreeSet::new();
+            for r in residual {
+                r.collect_cols(&mut refs);
+            }
+            check_expr_cols(node_id, &refs, &all, enclosing_corr)?;
+        }
         RelNode::Join {
             left,
             right,

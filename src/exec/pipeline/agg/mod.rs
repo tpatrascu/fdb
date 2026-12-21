@@ -2,6 +2,7 @@
 //! thread-local pre-aggregation + `combine`) and unified Z-set `DistinctSink` (covering both
 //! `SELECT DISTINCT` and `EXCEPT` via `ExecBatch.weights`).
 
+mod bits;
 mod distinct_keys;
 mod exact_float_sum;
 mod wide_sum;
@@ -71,7 +72,11 @@ pub struct VecAggSpec {
 
 impl VecAggSpec {
     fn needs_distinct_set(&self) -> bool {
-        self.distinct && matches!(self.kind, AggKind::Count | AggKind::Sum | AggKind::Avg)
+        self.distinct
+            && matches!(
+                self.kind,
+                AggKind::Count | AggKind::Sum | AggKind::Avg | AggKind::BitXor
+            )
     }
 }
 

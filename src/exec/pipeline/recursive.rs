@@ -10,8 +10,9 @@ use std::sync::{Arc, Mutex, RwLock};
 
 use arrow_schema::SchemaRef;
 
+use super::join::sip;
 use super::keyed_state::{KeyedStateStore, MultiRowKeyedStore, SharedMultiRowState, SharedState};
-use super::plan::{SharedHoistedJoin, StepRunner};
+use super::plan::{OpDesc, RecursiveLookupTarget, SharedHoistedJoin, StepRunner};
 use crate::dbsp::ops::{PositiveWeightExpander, align_batch_schema};
 use crate::error::{Error, Result};
 use crate::exec::batch::{ExecBatch, PrepareStage, StagedBatch};
@@ -647,6 +648,47 @@ pub(crate) fn execute_recursive_group_stage(
             ctx,
         )?)));
     }
+    // Register before the first frontier is installed, even for variants that first
+    // run in a later round. Only indexes probed by an invariant scan need a summary.
+    for variant in desc
+        .variants
+        .iter()
+        .flat_map(|v| std::iter::once(v).chain(v.adaptive.as_deref().map(|a| &a.inlj)))
+    {
+        let plan = &variant.step_plan;
+        for stage in plan
+            .stages
+            .iter()
+            .map(|s| &s.stage)
+            .chain([&plan.final_stage])
+        {
+            let Some((_, OpDesc::KeyedStateLookupJoin { target, .. })) =
+                sip::candidate(&stage.source, &stage.ops, &variant.external_spools)
+            else {
+                continue;
+            };
+            let enable = |slot: &mut Option<sip::FrontierKeys>| {
+                slot.get_or_insert_with(|| sip::FrontierKeys::new(ctx));
+            };
+            match *target {
+                RecursiveLookupTarget::KeyedState => enable(
+                    &mut states[variant.target_member_idx]
+                        .as_ref()
+                        .unwrap()
+                        .write()
+                        .unwrap()
+                        .sip,
+                ),
+                RecursiveLookupTarget::MemberOld { index_slot } => {
+                    enable(&mut old_indexes[index_slot].write().unwrap().sip)
+                }
+                // Every delta enters the new index, then moves into old after the step.
+                RecursiveLookupTarget::MemberNew { index_slot } => {
+                    enable(&mut delta_indexes[index_slot].write().unwrap().sip)
+                }
+            }
+        }
+    }
     let mut old_spools: Vec<Arc<SpoolBuffer>> = (0..num_members)
         .map(|_| Arc::new(SpoolBuffer::from_frontier(Vec::new())))
         .collect();
@@ -1018,6 +1060,81 @@ mod tests {
             "{batches} lookup output batches for {probes} probe batches and {pairs} pairs"
         );
         assert_eq!(db.memory_manager().used_bytes(), 0);
+        drop(s);
+        drop(db);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn sip_uses_the_current_hash_build_each_round() {
+        let (dir, db) = open("sip-delta", false);
+        let mut s = SqlSession::new(db.clone());
+        s.execute("CREATE TABLE edges(src BIGINT, dst BIGINT)")
+            .unwrap();
+        s.execute("INSERT INTO edges VALUES (1,2),(2,3),(3,4),(40,41)")
+            .unwrap();
+        // Keep the written orientation so each round builds the frontier and scans edges.
+        let stmt = s
+            .prepare_unoptimized(
+                "WITH RECURSIVE r(v) AS (
+            SELECT CAST(1 AS BIGINT) UNION
+            SELECT e.dst FROM edges e JOIN r ON e.src=r.v
+        ) SELECT v FROM r ORDER BY v",
+            )
+            .unwrap();
+        let (result, profile) = measure(false, || s.execute_prepared(&stmt, &[]).unwrap());
+        assert_eq!(rows(result), [1, 2, 3, 4].map(|v| vec![Value::Int64(v)]));
+        // Three rounds with one matching edge each, then no matches.
+        assert_eq!(
+            profile.calls.get("sip_rows_skipped"),
+            Some(&13),
+            "{profile:?}"
+        );
+        assert_eq!(db.memory_manager().used_bytes(), 0);
+        drop(s);
+        drop(db);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn sip_prunes_invariant_edges_without_losing_earlier_frontiers() {
+        let (dir, db) = open("sip", false);
+        let mut s = SqlSession::new(db.clone());
+        s.execute("CREATE TABLE edges(src BIGINT, dst BIGINT)")
+            .unwrap();
+        // -5 is required long after it leaves the frontier. Key 2 only becomes
+        // visible later. Zero falls inside the range but misses the Bloom filter.
+        s.execute("INSERT INTO edges VALUES (-5,1),(-5,2),(-5,3),(2,4),(0,5),(100,5),(NULL,5)")
+            .unwrap();
+        for (mode, prefix) in [("USING KEY(v)", "recurring."), ("", "")] {
+            let sql = format!(
+                "WITH RECURSIVE r(v) {mode} AS (
+                VALUES (CAST(-5 AS BIGINT)), (CAST(1 AS BIGINT))
+                UNION
+                SELECT r.v+1 FROM edges e JOIN {prefix}r s ON e.src=s.v
+                JOIN r ON r.v=e.dst WHERE r.v<6
+            ) SELECT v FROM r ORDER BY v"
+            );
+            let plan = s
+                .execute(&format!("EXPLAIN {sql}"))
+                .unwrap()
+                .format_pretty();
+            assert!(plan.contains("KeyedStateLookupJoin"), "{plan}");
+            let (reference, baseline) = measure(true, || rows(s.execute(&sql).unwrap()));
+            let (actual, profile) = measure(false, || rows(s.execute(&sql).unwrap()));
+            assert_eq!(actual, reference, "{plan}");
+            assert_eq!(actual, [-5, 1, 2, 3, 4, 5].map(|v| vec![Value::Int64(v)]));
+            assert!(!baseline.calls.contains_key("sip_rows_skipped"));
+            assert!(
+                profile
+                    .calls
+                    .get("sip_rows_skipped")
+                    .is_some_and(|&n| n > 0),
+                "{plan}\n{profile:?}"
+            );
+            assert_eq!(db.memory_manager().used_bytes(), 0);
+            assert_eq!(db.spill_manager().active_file_count(), 0);
+        }
         drop(s);
         drop(db);
         std::fs::remove_dir_all(dir).unwrap();

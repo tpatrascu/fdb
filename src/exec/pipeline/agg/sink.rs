@@ -479,7 +479,9 @@ impl HashAggregateSink {
                     let mut args = Vec::with_capacity(spec.args.len());
                     for (arg_idx, expr) in spec.args.iter().enumerate() {
                         let arg = expr.eval(target_batch, ctx.params)?;
-                        let arg = if (spec.distinct && spec.kind == AggKind::Sum && arg_idx == 0)
+                        let arg = if (spec.distinct
+                            && matches!(spec.kind, AggKind::Sum | AggKind::BitXor)
+                            && arg_idx == 0)
                             || (matches!(spec.kind, AggKind::Min | AggKind::Max) && arg_idx == 0)
                         {
                             ColumnarValue::Array(arg.into_array(active_n, spec.output_type)?)
@@ -842,6 +844,9 @@ impl HashAggregateSink {
                 AggKind::ArrayAgg => spec.output_type.is_list(),
                 AggKind::StringAgg => spec.output_type == DataType::VarChar,
                 AggKind::Min | AggKind::Max | AggKind::ArgMin | AggKind::ArgMax => true,
+                AggKind::BitAnd | AggKind::BitOr | AggKind::BitXor => {
+                    crate::sql::types::is_bitwise_integer(spec.output_type)
+                }
             };
             if !valid_output_type {
                 return Err(Error::InvalidSchema(format!(

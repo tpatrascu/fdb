@@ -278,7 +278,7 @@ pub struct BlockedBloomFilter {
 impl BlockedBloomFilter {
     const BITS_PER_KEY: usize = 10;
     const NUM_PROBES: usize = 8;
-    pub(super) const BLOCK_BYTES: usize = 64;
+    pub(crate) const BLOCK_BYTES: usize = 64;
     const BLOCK_BITS: u64 = 512;
 
     pub(super) fn block_count(expected_keys: usize) -> usize {
@@ -292,7 +292,7 @@ impl BlockedBloomFilter {
         Self::with_blocks(Self::block_count(expected_keys), hash_seed)
     }
 
-    pub(super) fn with_blocks(num_blocks: usize, hash_seed: u64) -> Self {
+    pub(crate) fn with_blocks(num_blocks: usize, hash_seed: u64) -> Self {
         debug_assert!((1..=(1 << 22)).contains(&num_blocks));
         Self {
             num_blocks: num_blocks as u32,

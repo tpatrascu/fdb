@@ -1005,6 +1005,7 @@ impl<D: std::ops::Deref<Target = Database>> TxnOps<D> {
         SessionCatalog {
             db: &self.db,
             temp: self.temp.as_ref().map(|t| t.store.as_ref()),
+            multiway_join: Default::default(),
         }
     }
 

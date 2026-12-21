@@ -212,13 +212,14 @@ Defined in [`src/sql/settings.rs`](../src/sql/settings.rs) (`SessionSettings`, `
 | --- | --- | --- | --- | --- |
 | `max_recursion_rounds` | `Int64` | `10_000` (`DEFAULT_MAX_RECURSION_ROUNDS`) | `>= 1` | Maximum non-empty rounds per recursive CTE evaluation before raising `Error::RecursionLimitExceeded`. |
 | `max_recursion_rows` | `Int64` | `0` (unlimited) | `>= 0` (`0` = unlimited) | Cumulative step rows before deduplication or change detection. Exceeding it raises `Error::RecursionLimitExceeded`. |
+| `multiway_join` | `MultiwayJoinMode` | `auto` | `auto`, `on`, `off` | Choose by cost, force eligible cyclic inner joins, or keep binary joins. Materialized views use binary joins. |
 | `recursive_lazy_build_threshold` | `Float64` | `0.05` (`exec.recursive_lazy_build_threshold`) | `[0.0, 1.0]` | ENG-4 adaptive frontier expansion. A recursive step joined to an indexed base table probes the index while the rows its probes are expected to fetch (cumulative frontier times the table's rows per key value) stay at most θ times the table's estimated rows. It then builds the hoisted hash table once and hashes for the rest of the query. `0.0` always hashes and `1.0` always probes. |
 | `random_seed` | `Float64` / `NULL` | `NULL` (unseeded) | Finite value in `[-1.0, 1.0]`, or `NULL` | Per-session seed stored for reproducible statement randomness (`-0.0` canonicalized to `0.0`). |
 | `statement_memory_limit_bytes` | `Int64` | `exec.memory_limit_bytes` | `[min(65536, exec.memory_limit_bytes), exec.memory_limit_bytes]` | Per-statement memory cap enforced via a parent-backed child `MemoryManager` (`MemoryManager::child`) that enforces both the statement cap/spill trigger and the shared database-wide `memory_limit_bytes`. |
 | `worker_threads` | `Int64` | `exec.worker_threads` | `1..=exec.worker_threads` | Upper bound on parallel pipeline worker threads for statements in this session. |
 
 - **Transaction scope:** `SET` and `SET SESSION` persist for the lifetime of the `SqlSession` (even across `BEGIN`/`COMMIT`/`ROLLBACK`). `SET LOCAL` inside an explicit transaction overrides the setting until that transaction finishes (`COMMIT` or `ROLLBACK`); outside an explicit transaction it validates the value and acts as a no-op.
-- **Prepared statements:** Execution-time settings (`worker_threads`, `statement_memory_limit_bytes`, `max_recursion_rounds`, `max_recursion_rows`, `random_seed`, `recursive_lazy_build_threshold`) are read dynamically at `execute_prepared` time without invalidating the plan. Any future planner-visible setting participates in `PreparedStatement::plan_settings_stamp`.
+- **Prepared statements:** Execution-time settings (`worker_threads`, `statement_memory_limit_bytes`, `max_recursion_rounds`, `max_recursion_rows`, `random_seed`, `recursive_lazy_build_threshold`) are read dynamically at `execute_prepared` time without invalidating the plan. Changing `multiway_join` advances the plan settings stamp and invalidates prepared statements.
 
 ---
 

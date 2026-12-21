@@ -1876,6 +1876,20 @@ pub(crate) fn collect_subtree_col_refs(
             RelNode::Negate { input } | RelNode::Distinct { input } => {
                 work.push(*input);
             }
+            RelNode::MultiwayJoin {
+                inputs,
+                vars,
+                var_predicates,
+                residual,
+            } => {
+                for cols in vars {
+                    out.extend(cols.iter().copied());
+                }
+                for p in var_predicates.iter().chain(residual) {
+                    p.collect_cols(out);
+                }
+                work.extend(inputs.iter().copied());
+            }
             RelNode::Join {
                 left,
                 right,

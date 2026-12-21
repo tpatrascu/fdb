@@ -24,7 +24,8 @@ flowchart TB
     VAL1 --> OPT1["Phase 1: simplify_exprs + decorrelate\nsrc/sql/opt/decorrelate.rs"]
     OPT1 --> OPT2["Phase 2: Fixed-point rewrites (<= 16 rounds)\nsrc/sql/opt/rewrite.rs"]
     OPT2 --> OPT3["Phase 3: DPccp / greedy join ordering\nsrc/sql/opt/join_order.rs + opt/stats.rs"]
-    OPT3 --> OPT4["Phase 4: Access-path extraction\nsrc/sql/opt/access_path.rs"]
+    OPT3 --> OPT3C["Phase 3c: Cyclic core selection\nsrc/sql/opt/wcoj.rs"]
+    OPT3C --> OPT4["Phase 4: Access-path extraction\nsrc/sql/opt/access_path.rs"]
     OPT4 --> PLAN["Target Lowering\nsrc/sql/planner.rs (PhysicalPlan / PipelinePlan)"]
 
     PLAN -- "PreparedStatement\n(schema / view / index stamps)" --> EXEC["Synchronous Executor\nsrc/sql/executor.rs (execute_plan / execute_plan_stream)"]
@@ -193,6 +194,7 @@ pub struct PlanGraph {
 | Linear | `Project { input, exprs }` | `exprs` output `ColId`s | Reorders, renames, computes, or duplicates columns. |
 | Linear | `UnionAll { inputs, output_cols }` | `output_cols` | Bag union across `inputs`; each child's output schema must match `output_cols` in arity and `DataType`. |
 | Linear | `Negate { input }` | Same as `input` | Negates Z-set row weights (used to lower `EXCEPT`). |
+| Multiway | `MultiwayJoin { inputs, vars, var_predicates, residual }` | Input schemas concatenated in input order | Each variable is an equivalence class of column IDs. The order of `vars` determines the order of the intersections. |
 | Bilinear | `Join { left, right, kind, mark_col, eq_keys, residual }` | `Semi`/`Anti`: `left`; `Mark`: `left ++ [mark_col]`; others: `left ++ right` | `kind` is `Inner`, `Left`, `Full`, `Semi`, `Anti`, `Cross`, `Single`, `Asof`, or `Mark { is_in }`. `RIGHT OUTER JOIN` lowers in `ir/lower.rs` to `Project(A.*, B.*)(B LEFT JOIN A)`. `JoinEqKey` carries `null_safe: bool` (`IS NOT DISTINCT FROM` when `true`). |
 | Source / Linear | `TableFunc { input, kind, args, output_cols }` | `input ++ output_cols` (or `output_cols` when `input.is_none()`) | Evaluates `TableFuncKind::{GenerateSeries, Unnest}` (with optional `WITH ORDINALITY`) either as a standalone pipeline source (`input: None`) or row-by-row over an upstream relation (`input: Some(...)`, produced by lateral decorrelation). |
 | Stateful | `Aggregate { input, group_by, aggs }` | `group_by ++ aggs` `ColId`s | `group_by` is strictly `Vec<ColId>`. Each `MirAggregate` carries `args: Vec<MirExpr>` (supporting 2-arg `ArgMin`/`ArgMax` and `StringAgg`), optional `filter: Option<MirExpr>` (`FILTER (WHERE ...)`), and `order_by: Vec<MirSortKey>` (`ARRAY_AGG`/`STRING_AGG` ordering). Ungrouped (`group_by.is_empty()`) emits 1 row on empty input. |
@@ -239,6 +241,7 @@ pub struct PlanGraph {
 | :--- | :--- | :--- |
 | `max_rewrite_rounds` | `16` | Maximum fixed-point iterations in Phase 2 (`rewrite.rs`). |
 | `enable_join_reorder` | `true` | Enables Phase 3 DPccp/greedy join ordering + post-reorder cleanup. |
+| `enable_multiway_join` | `true` | Enables Phase 3c when join reordering is enabled. The incremental view compiler disables it. |
 | `enable_access_paths` | `true` | Enables Phase 4 `_row_id` bound and secondary-index hint extraction. |
 | `validate_each_pass` | `true` | Calls `ir::validate::validate` before Phase 1 and after every pass that mutates the graph. |
 
@@ -249,7 +252,8 @@ flowchart LR
     IN["Validated PlanGraph\n(may contain Apply)"] --> P1["Phase 1\nsimplify_exprs\n+ decorrelate"]
     P1 --> P2["Phase 2 (<= 16 rounds)\nsimplify_exprs\n-> pushdown_predicates\n-> prune_columns\n-> eliminate_redundant"]
     P2 --> P3["Phase 3\nreorder_joins (DPccp / greedy)\n+ 1 cleanup sweep"]
-    P3 --> P4["Phase 4\nextract_access_paths\n(_row_id + index_hint)"]
+    P3 --> P3C["Phase 3c\nselect_multiway_joins"]
+    P3C --> P4["Phase 4\nextract_access_paths\n(_row_id + index_hint)"]
     P4 --> OUT["Optimized PlanGraph\n(zero Apply nodes)"]
 ```
 
@@ -410,6 +414,14 @@ Filter selectivity uses deterministic heuristics; joins, groups and distinct use
   where `cross_penalty = 10.0 * (left.est_rows * right.est_rows)` when `eq_count == 0` (heavily penalizing Cartesian products) and `0.0` otherwise.
 - After `reorder_joins` changes the graph, `opt::optimize_with_config` runs one cleanup pass of `pushdown_predicates`, `prune_columns`, and `eliminate_redundant`.
 
+#### Phase 3c · Cyclic inner joins
+
+After binary ordering, [`select_multiway_joins`](../src/sql/opt/wcoj.rs) collects the maximal inner-join trees again. It groups ordinary column equalities into variables, then repeatedly removes variables held by only one input and inputs whose variable sets are contained in another input. This GYO reduction leaves the cyclic core. For example, `R(a,b), S(b,c), T(a,c)` survives intact, while an attached `U(c,d)` drops out. Eligible cores have 3–12 distinct inputs and 2–16 shared variables. Recursive inputs stay outside the rewrite.
+
+With `multiway_join = auto` the two candidate costs both include the sum of input sizes. The multiway cost adds an Atserias–Grohe–Marx (AGM) bound, taking the best integral edge cover or a uniform fractional cover of weight `1/k`, where every variable occurs in at least `k` inputs. For a triangle with `N` rows per input the fractional cover gives `N^1.5`. The binary cost adds bounds for non-final joins in the selected binary tree. The degree estimate uses the key's maximum frequency times the input size and falls back to the full input size when statistics are missing. Only a strictly lower multiway cost triggers the rewrite. The `on` and `off` modes bypass the cost decision.
+
+The optimizer greedily chooses the smallest prefix bound, breaking ties by variable coverage and then by applicable predicates. Comparisons such as `a < b` within one ordered integer domain become `var_predicates`. Other core conditions remain residual filters. The optimizer orders any remaining inputs around the new `RelNode::MultiwayJoin` and prunes columns again. Physical lowering reuses spools across pure column renames and feeds their IDs to [`MultiwayJoinSource`](../src/exec/pipeline/multiway_join.rs).
+
 ---
 
 ### 5.5 Access Path Selection (`src/sql/opt/access_path.rs`)
@@ -491,11 +503,12 @@ Note that `ScanUpdate` and `ScanDelete` do not run through `PlanGraph` or `opt::
 
 `SqlSession` does **not** maintain an implicit SQL-string cache: `execute` and `execute_params` call `self.prepare(sql)?` on every invocation. Callers reuse compiled plans explicitly via `SqlSession::prepare` -> `PreparedStatement` + `SqlSession::execute_prepared` (or `execute_prepared_stream` / `execute_prepared_stream_with_token`).
 
-Every `PreparedStatement` ([`planner.rs`](../src/sql/planner.rs)) records four invalidation guards:
+Every `PreparedStatement` ([`planner.rs`](../src/sql/planner.rs)) records the following invalidation guards.
 
 | Field | Populated By | Invalidated When |
 | :--- | :--- | :--- |
 | `database: Option<Weak<Database>>` | `SqlSession::prepare` | Executed on a different `Database` handle (including one reopened at the same directory). |
+| `plan_settings_stamp: u64` | `SqlSession::prepare` snapshots the session's planner settings stamp | Changing the effective `multiway_join` setting advances the stamp. |
 | `schema_stamps: Vec<(TableId, u32)>` | `collect_graph_stamps` (on **both** raw and optimized `PlanGraph`s so even constant-folded/eliminated scans stay guarded) and DML/DDL planners | Table is dropped or altered (`ALTER TABLE ADD COLUMN` increments `schema.version`). |
 | `view_stamps: Vec<(String, u64)>` | `collect_graph_stamps` (`RelNode::ViewScan`) | Referenced materialized view is dropped or replaced with a new `registration_id`. |
 | `index_stamps: Vec<(IndexId, TableId)>` | `IndexScan`, `IndexNestedLoopJoin`, `dml_index_candidates`, `ON CONFLICT` index target | Referenced secondary index is dropped (or its `table_id` mismatches). |
@@ -685,6 +698,8 @@ The CTE token pre-pass recognizes `USING KEY` and `KEEP UNCHANGED` at each alias
 `CYCLE` is lowered with arrays. Each anchor appends `mark = default` and `path = [c]`. Each step reads the working table with its two extra columns, filters `mark = default` so flagged rows stop expanding, and appends `mark = CASE WHEN array_contains(path, c) THEN to ELSE default END` (plain `array_contains` for a boolean mark) and `path = array_append(path, c)`.
 
 A `RelNode::RecursiveGroup` lists its members (`RecMember`: anchors, steps, mode and output columns). Each step owns one or more `RecursiveSelfRef` leaves with fresh column IDs, and `RelNode::RecursiveOutput` exposes one member's result to the rest of the plan. Their roles distinguish the working frontier and the round-start state. The physical planner expands a step with several references into product-rule variants (one per reference reading the frontier). Remapping a view allocates fresh CTE identities. The join optimizer favors invariant builds and amortizes their cost over 16 rounds. The physical planner recognizes full-key probes of state, including anti joins from decorrelated `NOT EXISTS`. General state reads use a scan.
+
+When `lower_join` orients a join to probe an indexed recursive relation, the opposite side may scan a captured base table every round. The runtime can filter that scan using the keys of the recursive lookup or the current round's hash build. It checks the source, intervening projections and join kind before applying [sideways information passing](EXECUTION.md#sideways-information-passing).
 
 The binder preserves duration identity through operator selection and lowers the value to microseconds. An offset frame records integral or microsecond units in `WindowFrameSpec` and in the checkpoint layout.
 

@@ -241,6 +241,13 @@ pub struct ExecutionStats {
     pub recursive_max_frontier_rows: u64,
     /// Loop-invariant breakers hoisted out of recursive steps and built (ENG-1).
     pub recursive_invariant_builds: u64,
+    /// Worst-case optimal multiway joins executed (ENG-8).
+    pub multiway_joins: u64,
+    /// Hash partitions a multiway join processed out of core.
+    pub multiway_partitions: u64,
+    /// Most partial bindings a multiway join found for any one variable prefix: the size of
+    /// its largest intermediate result, had it been materialized.
+    pub multiway_peak_rows: u64,
 }
 
 /// Thread-safe execution telemetry accumulator updated by parallel pipeline workers.
@@ -261,6 +268,9 @@ pub struct AtomicExecutionStats {
     recursive_frontier_rows: AtomicU64,
     recursive_max_frontier_rows: AtomicU64,
     recursive_invariant_builds: AtomicU64,
+    multiway_joins: AtomicU64,
+    multiway_partitions: AtomicU64,
+    multiway_peak_rows: AtomicU64,
     query_mem: Arc<QueryMemoryAccount>,
     progress: Arc<telemetry::ExecutionProgress>,
     analyze: Option<Arc<telemetry::AnalyzeTelemetry>>,
@@ -284,6 +294,9 @@ impl Default for AtomicExecutionStats {
             recursive_frontier_rows: AtomicU64::new(0),
             recursive_max_frontier_rows: AtomicU64::new(0),
             recursive_invariant_builds: AtomicU64::new(0),
+            multiway_joins: AtomicU64::new(0),
+            multiway_partitions: AtomicU64::new(0),
+            multiway_peak_rows: AtomicU64::new(0),
             query_mem: Arc::new(QueryMemoryAccount::new()),
             progress: Arc::default(),
             analyze: None,
@@ -309,6 +322,9 @@ impl AtomicExecutionStats {
             recursive_frontier_rows: AtomicU64::new(stats.recursive_frontier_rows),
             recursive_max_frontier_rows: AtomicU64::new(stats.recursive_max_frontier_rows),
             recursive_invariant_builds: AtomicU64::new(stats.recursive_invariant_builds),
+            multiway_joins: AtomicU64::new(stats.multiway_joins),
+            multiway_partitions: AtomicU64::new(stats.multiway_partitions),
+            multiway_peak_rows: AtomicU64::new(stats.multiway_peak_rows),
             query_mem: Arc::new(QueryMemoryAccount::new()),
             progress: Arc::default(),
             analyze: None,
@@ -361,6 +377,24 @@ impl AtomicExecutionStats {
     pub(crate) fn record_invariant_build(&self) {
         self.recursive_invariant_builds
             .fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Count one executed multiway join (ENG-8).
+    #[inline]
+    pub(crate) fn record_multiway_join(&self) {
+        self.multiway_joins.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Count one out-of-core multiway join partition.
+    #[inline]
+    pub(crate) fn record_multiway_partition(&self) {
+        self.multiway_partitions.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Raise the peak partial-binding count of multiway joins to at least `rows`.
+    #[inline]
+    pub(crate) fn record_multiway_peak_rows(&self, rows: u64) {
+        self.multiway_peak_rows.fetch_max(rows, Ordering::Relaxed);
     }
 
     /// Borrow the per-query memory account tracked across all [`MemoryReservation`]s of this query.
@@ -457,6 +491,9 @@ impl AtomicExecutionStats {
             recursive_frontier_rows: self.recursive_frontier_rows.load(Ordering::Relaxed),
             recursive_max_frontier_rows: self.recursive_max_frontier_rows.load(Ordering::Relaxed),
             recursive_invariant_builds: self.recursive_invariant_builds.load(Ordering::Relaxed),
+            multiway_joins: self.multiway_joins.load(Ordering::Relaxed),
+            multiway_partitions: self.multiway_partitions.load(Ordering::Relaxed),
+            multiway_peak_rows: self.multiway_peak_rows.load(Ordering::Relaxed),
         }
     }
 }

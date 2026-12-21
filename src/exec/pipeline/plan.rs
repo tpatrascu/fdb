@@ -12,11 +12,13 @@ use super::recursive_group::ThinGroup;
 use crate::error::{Error, Result};
 use crate::exec::batch::ExecBatch;
 use crate::exec::pipeline::agg::{DistinctSink, HashAggregateSink, VecAggSpec};
+use crate::exec::pipeline::join::sip;
 use crate::exec::pipeline::join::{
     HashJoinBuildSink, HashJoinProbeOp, HashJoinState, IndexNestedLoopJoinOp,
     NestedLoopJoinBuildSink, NestedLoopJoinProbeOp, NestedLoopJoinState, TemporalJoinBuildSink,
     TemporalJoinMode, TemporalJoinProbeOp, TemporalJoinState,
 };
+use crate::exec::pipeline::multiway_join::{MultiwayJoinDesc, MultiwayJoinSource};
 use crate::exec::pipeline::recursive::{
     RecursiveGroupDriverDesc, SchemaAlignOp, StepExternalSpool, StepVariantDesc,
     execute_recursive_group_stage,
@@ -153,6 +155,8 @@ pub enum SourceDesc {
     Concat {
         branches: Vec<StreamingStageDesc>,
     },
+    /// Worst-case optimal join of spooled inputs (ENG-8).
+    MultiwayJoin(Box<MultiwayJoinDesc>),
 }
 
 /// Target index backing an [`OpDesc::KeyedStateLookupJoin`] inside a recursive step.
@@ -258,7 +262,8 @@ impl StreamingStageDesc {
             SourceDesc::Empty
             | SourceDesc::Values { .. }
             | SourceDesc::TableFunc { .. }
-            | SourceDesc::Spool { .. } => false,
+            | SourceDesc::Spool { .. }
+            | SourceDesc::MultiwayJoin(_) => false,
         }
     }
 
@@ -396,6 +401,9 @@ impl StageConsumes {
         }
         match &desc.source {
             SourceDesc::Spool { spool_id, .. } => self.spools.push(*spool_id),
+            SourceDesc::MultiwayJoin(mw) => {
+                self.spools.extend(mw.inputs.iter().map(|i| i.spool_id));
+            }
             SourceDesc::Concat { branches } => {
                 for br in branches {
                     self.push_stage(br);
@@ -1140,7 +1148,7 @@ impl<'a> StepRunner<'a> {
             })
             .collect();
         let mut rt = RuntimeState::new_variant(
-            plan,
+            variant,
             ext_bufs,
             state,
             old_indexes.to_vec(),
@@ -1224,7 +1232,7 @@ impl<'a> StepRunner<'a> {
             }) {
                 return Ok(None);
             }
-            let mut ops = rt.build_ops(&stage.ops, vec![]);
+            let mut ops = rt.build_ops(&stage.source, &stage.ops, vec![], ctx)?;
             if align {
                 ops.push(BoxedOp::new(SchemaAlignOp::new(target_schema.clone())));
             }
@@ -1360,6 +1368,8 @@ pub(crate) struct RuntimeState {
     /// `false` inside a recursive step variant: only the statement's own plan reports
     /// `EXPLAIN ANALYZE` stages and recursion progress.
     top_level: bool,
+    external: Vec<StepExternalSpool>,
+    round_builds: Vec<bool>,
     state: Option<super::keyed_state::SharedState>,
     old_indexes: Vec<super::keyed_state::SharedMultiRowState>,
     delta_indexes: Vec<super::keyed_state::SharedMultiRowState>,
@@ -1386,12 +1396,13 @@ impl RuntimeState {
     /// Construct a fresh isolated `RuntimeState` for a nested recursive step variant, injecting
     /// pre-populated external spools in `0..external.len()` and attaching shared lookup indexes.
     fn new_variant(
-        plan: &PipelinePlan,
+        variant: &StepVariantDesc,
         external: Vec<Arc<SpoolBuffer>>,
         state: Option<super::keyed_state::SharedState>,
         old_indexes: Vec<super::keyed_state::SharedMultiRowState>,
         delta_indexes: Vec<super::keyed_state::SharedMultiRowState>,
     ) -> Self {
+        let plan = &variant.step_plan;
         let ext_len = external.len();
         debug_assert!(ext_len <= plan.num_spools);
         let mut spools = Vec::with_capacity(plan.num_spools);
@@ -1401,6 +1412,13 @@ impl RuntimeState {
         }
         let mut rt = Self::with_spools(plan, spools);
         rt.top_level = false;
+        rt.external = variant.external_spools.clone();
+        rt.round_builds = vec![false; plan.num_hash_joins];
+        for (stage, &hoisted) in plan.stages.iter().zip(&variant.hoisted) {
+            if let SinkDesc::HashJoinBuild { join_id, .. } = stage.sink {
+                rt.round_builds[join_id] = !hoisted;
+            }
+        }
         rt.state = state;
         rt.old_indexes = old_indexes;
         rt.delta_indexes = delta_indexes;
@@ -1420,6 +1438,8 @@ impl RuntimeState {
 
         let mut rt = Self {
             top_level: true,
+            external: Vec::new(),
+            round_builds: Vec::new(),
             state: None,
             old_indexes: Vec::new(),
             delta_indexes: Vec::new(),
@@ -1606,6 +1626,11 @@ impl RuntimeState {
     ) -> Result<()> {
         match desc {
             SourceDesc::Spool { spool_id, .. } => required.spools[*spool_id] = true,
+            SourceDesc::MultiwayJoin(mw) => {
+                for input in &mw.inputs {
+                    required.spools[input.spool_id] = true;
+                }
+            }
             SourceDesc::Concat { branches } => {
                 for br in branches {
                     self.mark_required(br, !br.ops.is_empty(), ctx, required)?;
@@ -1662,7 +1687,7 @@ impl RuntimeState {
         } else {
             source
         };
-        let ops = self.build_ops(remaining, limits);
+        let ops = self.build_ops(&desc.source, remaining, limits, ctx)?;
         Ok((source, ops))
     }
 
@@ -1834,11 +1859,50 @@ impl RuntimeState {
                 }
                 BoxedSource::new(ConcatSource::new(sources))
             }
+            SourceDesc::MultiwayJoin(mw) => {
+                let spools = (0..self.spools.len())
+                    .map(|i| Arc::clone(&self.spools[i]))
+                    .collect();
+                BoxedSource::new(MultiwayJoinSource::new(Arc::new((**mw).clone()), spools))
+            }
         })
     }
 
-    fn build_ops(&self, descs: &[OpDesc], mut limits: Vec<LimitOffsetOp>) -> Vec<BoxedOp> {
+    fn build_ops(
+        &self,
+        source: &SourceDesc,
+        descs: &[OpDesc],
+        mut limits: Vec<LimitOffsetOp>,
+        ctx: &ExecContext<'_>,
+    ) -> Result<Vec<BoxedOp>> {
         let mut ops: Vec<BoxedOp> = Vec::with_capacity(descs.len());
+        // Also runs when compiling the thin inline path. Keyed filters stay live across
+        // rounds, while a non-hoisted hash probe is compiled after each round's build.
+        if !self.top_level
+            && let Some((column, op)) = sip::candidate(source, descs, &self.external)
+        {
+            let keys = match op {
+                OpDesc::KeyedStateLookupJoin { target, .. } => match *target {
+                    RecursiveLookupTarget::KeyedState => {
+                        self.state.as_ref().unwrap().read().unwrap().sip.clone()
+                    }
+                    RecursiveLookupTarget::MemberOld { index_slot } => {
+                        self.old_indexes[index_slot].read().unwrap().sip.clone()
+                    }
+                    RecursiveLookupTarget::MemberNew { index_slot } => {
+                        self.delta_indexes[index_slot].read().unwrap().sip.clone()
+                    }
+                },
+                OpDesc::HashJoinProbe { join_id, .. } if !self.round_builds[*join_id] => None,
+                OpDesc::HashJoinProbe { join_id, .. } => {
+                    self.hash_joins[*join_id].as_ref().unwrap().scan_keys(ctx)?
+                }
+                _ => unreachable!(),
+            };
+            if let Some(keys) = keys {
+                ops.push(BoxedOp::new(sip::ScanPushdownFilter { column, keys }));
+            }
+        }
         let mut descs = descs.iter().peekable();
         while let Some(d) = descs.next() {
             let op: BoxedOp = match d {
@@ -1999,7 +2063,7 @@ impl RuntimeState {
             };
             ops.push(op);
         }
-        ops
+        Ok(ops)
     }
 
     fn build_sink(
@@ -2497,6 +2561,10 @@ impl SourceDesc {
                 out.push(*spool_id);
                 false
             }
+            SourceDesc::MultiwayJoin(mw) => {
+                out.extend(mw.inputs.iter().map(|i| i.spool_id));
+                false
+            }
             SourceDesc::Concat { branches } => branches
                 .iter()
                 .fold(false, |other, b| b.source.collect_spools(out) | other),
@@ -2630,6 +2698,30 @@ impl SourceDesc {
                 let _ = write!(out, "{pad}MaterializedViewScan [view={view_name}");
                 if let Some(f) = filter {
                     let _ = write!(out, ", filter={f}");
+                }
+                out.push(']');
+            }
+            SourceDesc::MultiwayJoin(mw) => {
+                let inputs: Vec<String> = mw
+                    .inputs
+                    .iter()
+                    .map(|i| format!("spool=#{}", i.spool_id))
+                    .collect();
+                let _ = write!(
+                    out,
+                    "{pad}MultiwayJoin [inputs=[{}], vars=[{}]",
+                    inputs.join(", "),
+                    mw.var_names.join(", ")
+                );
+                if !mw.predicates.is_empty() {
+                    let preds: Vec<String> = mw
+                        .predicates
+                        .iter()
+                        .map(|&(a, op, b)| {
+                            format!("{} {} {}", mw.var_names[a], op.symbol(), mw.var_names[b])
+                        })
+                        .collect();
+                    let _ = write!(out, ", var_predicates=[{}]", preds.join(" AND "));
                 }
                 out.push(']');
             }

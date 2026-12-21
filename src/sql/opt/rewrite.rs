@@ -94,6 +94,14 @@ pub fn simplify_exprs(graph: &mut PlanGraph) -> bool {
                     changed |= simplify_expr_in_place(&mut rp.right_ts, &cols);
                 }
             }
+            RelNode::MultiwayJoin {
+                var_predicates,
+                residual,
+                ..
+            } => {
+                changed |= simplify_pred_list(var_predicates, &cols);
+                changed |= simplify_pred_list(residual, &cols);
+            }
             RelNode::Aggregate { aggs, .. } => {
                 for (_, a) in aggs {
                     for arg in &mut a.args {
@@ -582,6 +590,7 @@ fn expr_is_null_when_all_null(expr: &MirExpr, nullable_cols: &BTreeSet<ColId>) -
             | ScalarFunc::Floor
             | ScalarFunc::Ceil
             | ScalarFunc::Sign
+            | ScalarFunc::BitCount
             | ScalarFunc::Degrees
             | ScalarFunc::Radians => args
                 .first()
@@ -1192,6 +1201,10 @@ fn node_output_schema(node: &RelNode, schemas: &[Vec<ColId>]) -> Vec<ColId> {
         | RelNode::TopK { input, .. } => schemas[input.0 as usize].clone(),
         RelNode::Project { exprs, .. } => exprs.iter().map(|(c, _)| *c).collect(),
         RelNode::UnionAll { output_cols, .. } => output_cols.clone(),
+        RelNode::MultiwayJoin { inputs, .. } => inputs
+            .iter()
+            .flat_map(|i| schemas[i.0 as usize].iter().copied())
+            .collect(),
         RelNode::RecursiveGroup { .. } => Vec::new(),
         RelNode::RecursiveOutput { cols, .. } => cols.clone(),
         RelNode::Join {
@@ -1319,6 +1332,29 @@ pub fn prune_columns(graph: &mut PlanGraph) -> Result<bool> {
                 // All columns of Distinct/Negate determine tuple identity!
                 let child = &mut live[input.0 as usize];
                 child.extend(orig_schemas[input.0 as usize].iter().copied());
+            }
+            RelNode::MultiwayJoin {
+                inputs,
+                vars,
+                var_predicates,
+                residual,
+            } => {
+                let mut needed = cur_live;
+                for cols in vars {
+                    needed.extend(cols.iter().copied());
+                }
+                for p in var_predicates.iter().chain(residual) {
+                    p.collect_cols(&mut needed);
+                }
+                for &ch in inputs {
+                    let child_schema = &orig_schemas[ch.0 as usize];
+                    let child = &mut live[ch.0 as usize];
+                    for c in child_schema {
+                        if needed.contains(c) {
+                            child.insert(*c);
+                        }
+                    }
+                }
             }
             RelNode::Join {
                 left,
@@ -1907,7 +1943,9 @@ pub fn eliminate_redundant(
                 input, order_by, ..
             } if !order_by.is_empty() => vec![*input],
             RelNode::Join { left, right, .. } => vec![*left, *right],
-            RelNode::UnionAll { inputs, .. } => inputs.clone(),
+            RelNode::UnionAll { inputs, .. } | RelNode::MultiwayJoin { inputs, .. } => {
+                inputs.clone()
+            }
             RelNode::RecursiveGroup { members } => members
                 .iter()
                 .flat_map(|m| m.anchors.iter().chain(m.steps.iter()).copied())

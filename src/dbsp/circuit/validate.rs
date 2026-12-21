@@ -137,6 +137,11 @@ pub fn validate_dbsp_plan<C: CircuitCatalog + ?Sized>(
                 }
             }
             RelNode::RecursiveOutput { .. } | RelNode::RecursiveSelfRef { .. } => {}
+            RelNode::MultiwayJoin { .. } => {
+                return Err(Error::ViewNotIncremental(
+                    "multiway joins are not supported in materialized views".into(),
+                ));
+            }
             RelNode::Apply { .. } => {
                 return Err(Error::ViewNotIncremental(
                     "correlated subquery (Apply) could not be decorrelated".into(),
@@ -241,7 +246,13 @@ pub fn validate_dbsp_plan<C: CircuitCatalog + ?Sized>(
                     }
                     if matches!(
                         a.kind,
-                        AggKind::ArgMin | AggKind::ArgMax | AggKind::ArrayAgg | AggKind::StringAgg
+                        AggKind::ArgMin
+                            | AggKind::ArgMax
+                            | AggKind::ArrayAgg
+                            | AggKind::StringAgg
+                            | AggKind::BitAnd
+                            | AggKind::BitOr
+                            | AggKind::BitXor
                     ) {
                         return Err(Error::ViewNotIncremental(format!(
                             "aggregate {:?} in materialized views is not yet supported",

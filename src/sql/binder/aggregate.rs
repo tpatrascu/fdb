@@ -1065,7 +1065,7 @@ fn bind_post_agg_expr_node(
                     allow_windows,
                 )?);
             }
-            validate_scalar_arity(func, args.len())?;
+            validate_scalar_call(func, &args)?;
             Ok(HirExpr::ScalarFunc { func, args })
         }
         other => Err(Error::SqlPlan(format!(
@@ -1088,6 +1088,12 @@ pub(super) fn is_aggregate_func_name(name: &str) -> bool {
             | "max_by"
             | "array_agg"
             | "string_agg"
+            | "bool_and"
+            | "every"
+            | "bool_or"
+            | "bit_and"
+            | "bit_or"
+            | "bit_xor"
     )
 }
 
@@ -1346,7 +1352,52 @@ fn try_bind_aggregate(
     };
 
     let arg_ty = arg_expr.inferred_type();
+    let arg_expr_ty = arg_expr.inferred_expr_type();
+    let mut distinct = distinct;
     let (kind, output_type) = match name.as_str() {
+        // `BOOL_AND` / `EVERY` and `BOOL_OR` are exactly `MIN` and `MAX` over booleans
+        // (`FALSE < TRUE`, NULLs ignored, empty input yields NULL), so they reuse the
+        // extremum accumulators, partials, spilling and DBSP retraction.
+        "bool_and" | "every" | "bool_or" => {
+            if let Some(t) = arg_expr_ty
+                && t != ExprType::Value(DataType::Bool)
+            {
+                return Err(Error::SqlPlan(format!(
+                    "aggregate {} expects a BOOLEAN argument, got {}",
+                    name.to_ascii_uppercase(),
+                    t.name()
+                )));
+            }
+            let kind = if name == "bool_or" {
+                AggKind::Max
+            } else {
+                AggKind::Min
+            };
+            (kind, DataType::Bool)
+        }
+        "bit_and" | "bit_or" | "bit_xor" => {
+            let out_ty = match arg_expr_ty {
+                None => DataType::Int64,
+                Some(ExprType::Value(dt)) if crate::sql::types::is_bitwise_integer(dt) => dt,
+                Some(t) => {
+                    return Err(Error::SqlPlan(format!(
+                        "aggregate {} expects an INT, BIGINT or UINT64 argument, got {}",
+                        name.to_ascii_uppercase(),
+                        t.name()
+                    )));
+                }
+            };
+            let kind = match name.as_str() {
+                "bit_and" => AggKind::BitAnd,
+                "bit_or" => AggKind::BitOr,
+                _ => AggKind::BitXor,
+            };
+            // Duplicates cannot change an AND or an OR.
+            if kind != AggKind::BitXor {
+                distinct = false;
+            }
+            (kind, out_ty)
+        }
         "count" => (AggKind::Count, DataType::Int64),
         "sum" => {
             let out_ty = match arg_ty {

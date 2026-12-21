@@ -20,7 +20,7 @@ pub(crate) fn infer_unary_type(
 ) -> Option<DataType> {
     match op {
         UnaryOp::Not => Some(DataType::Bool),
-        UnaryOp::Pos => operand(),
+        UnaryOp::Pos | UnaryOp::BitwiseNot => operand(),
         UnaryOp::Neg => operand().map(|dt| {
             if dt == DataType::UInt64 {
                 DataType::Int64
@@ -45,6 +45,14 @@ pub(crate) fn infer_binary_type(
         BinaryOp::TsAdd | BinaryOp::TsSub => Some(DataType::Timestamp),
         BinaryOp::TsDiff => Some(DataType::Int64),
         BinaryOp::Concat => Some(DataType::VarChar),
+        BinaryOp::BitwiseAnd | BinaryOp::BitwiseOr | BinaryOp::BitwiseXor => match operands() {
+            (Some(a), Some(b)) => bitwise_result_type(op, a, b),
+            (a, b) => a.or(b),
+        },
+        BinaryOp::ShiftLeft | BinaryOp::ShiftRight => match operands() {
+            (Some(a), Some(b)) => bitwise_result_type(op, a, b),
+            (a, _) => a,
+        },
         BinaryOp::Eq
         | BinaryOp::Ne
         | BinaryOp::Lt
@@ -287,6 +295,32 @@ pub fn value_data_type(v: &Value) -> Option<DataType> {
 }
 
 /// Promote two numeric `DataType`s to a common type for arithmetic.
+/// Whether `dt` is one of the integer types accepted by the bitwise operators (FN-4).
+#[inline]
+pub(crate) fn is_bitwise_integer(dt: DataType) -> bool {
+    matches!(dt, DataType::Int32 | DataType::Int64 | DataType::UInt64)
+}
+
+/// Result type of an integer bitwise operator, or `None` when an operand is not an integer.
+///
+/// `&`, `|` and `#` widen `INT32` to `INT64`, and any `UINT64` operand makes the result
+/// `UINT64` (a signed operand must then be non-negative). Shifts keep the left type; the
+/// shift amount may be any integer type.
+pub(crate) fn bitwise_result_type(op: BinaryOp, a: DataType, b: DataType) -> Option<DataType> {
+    use DataType::*;
+    if !is_bitwise_integer(a) || !is_bitwise_integer(b) {
+        return None;
+    }
+    match op {
+        BinaryOp::ShiftLeft | BinaryOp::ShiftRight => Some(a),
+        _ => Some(match (a, b) {
+            (UInt64, _) | (_, UInt64) => UInt64,
+            (Int32, Int32) => Int32,
+            _ => Int64,
+        }),
+    }
+}
+
 pub fn promote_numeric_type(a: DataType, b: DataType) -> Option<DataType> {
     use DataType::*;
     match (a, b) {

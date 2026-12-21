@@ -22,6 +22,8 @@ pub enum UnaryOp {
     Neg,
     Pos,
     Not,
+    /// Integer bitwise complement (`~`).
+    BitwiseNot,
 }
 
 impl UnaryOp {
@@ -34,6 +36,7 @@ impl UnaryOp {
             Self::Neg => write!(f, "-({operand})"),
             Self::Pos => write!(f, "+({operand})"),
             Self::Not => write!(f, "NOT ({operand})"),
+            Self::BitwiseNot => write!(f, "~({operand})"),
         }
     }
 }
@@ -62,9 +65,31 @@ pub enum BinaryOp {
     And,
     Or,
     Concat,
+    /// Integer bitwise AND (`&`).
+    BitwiseAnd,
+    /// Integer bitwise OR (`|`).
+    BitwiseOr,
+    /// Integer bitwise XOR (`#`, PostgreSQL spelling).
+    BitwiseXor,
+    /// Integer left shift (`<<`); the amount must lie in `[0, bit width)`.
+    ShiftLeft,
+    /// Integer right shift (`>>`): arithmetic for signed types, logical for `UINT64`.
+    ShiftRight,
 }
 
 impl BinaryOp {
+    /// Whether `self` is one of the integer bitwise operators (FN-4).
+    pub(crate) fn is_bitwise(self) -> bool {
+        matches!(
+            self,
+            Self::BitwiseAnd
+                | Self::BitwiseOr
+                | Self::BitwiseXor
+                | Self::ShiftLeft
+                | Self::ShiftRight
+        )
+    }
+
     pub(crate) fn symbol(self) -> &'static str {
         match self {
             Self::Add | Self::TsAdd => "+",
@@ -83,6 +108,11 @@ impl BinaryOp {
             Self::And => "AND",
             Self::Or => "OR",
             Self::Concat => "||",
+            Self::BitwiseAnd => "&",
+            Self::BitwiseOr => "|",
+            Self::BitwiseXor => "#",
+            Self::ShiftLeft => "<<",
+            Self::ShiftRight => ">>",
         }
     }
 }
@@ -139,6 +169,8 @@ pub enum ScalarFunc {
     Random,
     /// Set the session's `random_seed` in `[-1.0, 1.0]` and return `NULL`.
     SetSeed,
+    /// `bit_count(x)`: number of set bits of an integer (two's complement for signed), `INT64`.
+    BitCount,
 }
 
 impl ScalarFunc {
@@ -156,9 +188,11 @@ impl ScalarFunc {
             Self::Lower | Self::Upper | Self::Substring | Self::Trim | Self::Concat => {
                 Some(DataType::VarChar)
             }
-            Self::Length | Self::Cardinality | Self::ArrayLength | Self::ArrayPosition => {
-                Some(DataType::Int64)
-            }
+            Self::Length
+            | Self::Cardinality
+            | Self::ArrayLength
+            | Self::ArrayPosition
+            | Self::BitCount => Some(DataType::Int64),
             Self::ArrayContains
             | Self::ArrayContainsAll
             | Self::ArrayContainedBy
@@ -713,6 +747,15 @@ pub fn eval_expr(expr: &BoundExpr, row: &[Value], params: &[Value]) -> Result<Va
                 let rv = eval_expr(right, row, params)?;
                 eval_ts_arith_scalar(&lv, *op, &rv)
             }
+            BinaryOp::BitwiseAnd
+            | BinaryOp::BitwiseOr
+            | BinaryOp::BitwiseXor
+            | BinaryOp::ShiftLeft
+            | BinaryOp::ShiftRight => {
+                let lv = eval_expr(left, row, params)?;
+                let rv = eval_expr(right, row, params)?;
+                eval_bitwise_scalar(&lv, *op, &rv)
+            }
             BinaryOp::IsDistinctFrom | BinaryOp::IsNotDistinctFrom => {
                 let lv = eval_expr(left, row, params)?;
                 let rv = eval_expr(right, row, params)?;
@@ -944,6 +987,121 @@ pub fn sql_compare(lhs: &Value, rhs: &Value) -> Result<Option<Ordering>> {
     }
 }
 
+/// Validate a shift amount against the bit width of the shifted type.
+#[inline]
+pub(crate) fn checked_shift_amount(amount: i128, bits: u32) -> Result<u32> {
+    if (0..i128::from(bits)).contains(&amount) {
+        Ok(amount as u32)
+    } else {
+        Err(Error::SqlExec(format!(
+            "shift amount {amount} out of range [0, {bits})"
+        )))
+    }
+}
+
+/// Apply an integer bitwise operator to two native operands of the same width.
+macro_rules! bitwise_native {
+    ($op:expr, $x:expr, $y:expr) => {
+        match $op {
+            BinaryOp::BitwiseAnd => $x & $y,
+            BinaryOp::BitwiseOr => $x | $y,
+            BinaryOp::BitwiseXor => $x ^ $y,
+            _ => unreachable!(),
+        }
+    };
+}
+
+fn bitwise_int_operand(v: &Value) -> Option<i128> {
+    match *v {
+        Value::Int32(x) => Some(i128::from(x)),
+        Value::Int64(x) => Some(i128::from(x)),
+        Value::UInt64(x) => Some(i128::from(x)),
+        _ => None,
+    }
+}
+
+/// Scalar FN-4 bitwise operators (`&`, `|`, `#`, `<<`, `>>`). Types follow
+/// [`bitwise_result_type`](super::types::bitwise_result_type); a negative signed operand mixed
+/// with `UINT64` and a shift amount outside `[0, bit width)` raise `Error::SqlExec`.
+pub(crate) fn eval_bitwise_scalar(lhs: &Value, op: BinaryOp, rhs: &Value) -> Result<Value> {
+    if matches!(lhs, Value::Null) || matches!(rhs, Value::Null) {
+        return Ok(Value::Null);
+    }
+    let unsupported = || {
+        Error::SqlExec(format!(
+            "operator {} unsupported for {} and {}",
+            op.symbol(),
+            lhs.type_name(),
+            rhs.type_name()
+        ))
+    };
+    let (Some(ta), Some(tb)) = (value_data_type(lhs), value_data_type(rhs)) else {
+        return Err(unsupported());
+    };
+    let common = super::types::bitwise_result_type(op, ta, tb).ok_or_else(unsupported)?;
+    let (Some(a), Some(b)) = (bitwise_int_operand(lhs), bitwise_int_operand(rhs)) else {
+        return Err(unsupported());
+    };
+    if matches!(op, BinaryOp::ShiftLeft | BinaryOp::ShiftRight) {
+        return match common {
+            DataType::Int32 => {
+                let n = checked_shift_amount(b, 32)?;
+                let x = a as i32;
+                Ok(Value::Int32(if op == BinaryOp::ShiftLeft {
+                    x << n
+                } else {
+                    x >> n
+                }))
+            }
+            DataType::Int64 => {
+                let n = checked_shift_amount(b, 64)?;
+                let x = a as i64;
+                Ok(Value::Int64(if op == BinaryOp::ShiftLeft {
+                    x << n
+                } else {
+                    x >> n
+                }))
+            }
+            DataType::UInt64 => {
+                let n = checked_shift_amount(b, 64)?;
+                let x = a as u64;
+                Ok(Value::UInt64(if op == BinaryOp::ShiftLeft {
+                    x << n
+                } else {
+                    x >> n
+                }))
+            }
+            _ => unreachable!(),
+        };
+    }
+    match common {
+        DataType::Int32 => Ok(Value::Int32(bitwise_native!(op, a as i32, b as i32))),
+        DataType::Int64 => Ok(Value::Int64(bitwise_native!(op, a as i64, b as i64))),
+        DataType::UInt64 => {
+            let to_u64 = |x: i128| {
+                u64::try_from(x)
+                    .map_err(|_| Error::SqlExec(format!("integer {x} out of range for UINT64")))
+            };
+            Ok(Value::UInt64(bitwise_native!(op, to_u64(a)?, to_u64(b)?)))
+        }
+        _ => unreachable!(),
+    }
+}
+
+/// `bit_count(x)` over an integer (FN-4); signed values count their two's complement bits.
+pub(crate) fn eval_bit_count_scalar(v: &Value) -> Result<Value> {
+    match *v {
+        Value::Null => Ok(Value::Null),
+        Value::Int32(x) => Ok(Value::Int64(i64::from(x.count_ones()))),
+        Value::Int64(x) => Ok(Value::Int64(i64::from(x.count_ones()))),
+        Value::UInt64(x) => Ok(Value::Int64(i64::from(x.count_ones()))),
+        ref other => Err(Error::SqlExec(format!(
+            "BIT_COUNT unsupported for {}",
+            other.type_name()
+        ))),
+    }
+}
+
 pub(crate) fn eval_unary_scalar(op: UnaryOp, v: Value) -> Result<Value> {
     match (op, v) {
         (_, Value::Null) => Ok(Value::Null),
@@ -971,6 +1129,9 @@ pub(crate) fn eval_unary_scalar(op: UnaryOp, v: Value) -> Result<Value> {
             .ok_or_else(|| Error::SqlExec("UINT64 negation overflow".into())),
         (UnaryOp::Neg, Value::Float32(x)) => Ok(Value::Float32(-x)),
         (UnaryOp::Neg, Value::Float64(x)) => Ok(Value::Float64(-x)),
+        (UnaryOp::BitwiseNot, Value::Int32(x)) => Ok(Value::Int32(!x)),
+        (UnaryOp::BitwiseNot, Value::Int64(x)) => Ok(Value::Int64(!x)),
+        (UnaryOp::BitwiseNot, Value::UInt64(x)) => Ok(Value::UInt64(!x)),
         (op, other) => Err(Error::SqlExec(format!(
             "unary operator {op:?} unsupported for {}",
             other.type_name()
@@ -1620,6 +1781,7 @@ fn eval_scalar_func(
         ScalarFunc::Floor => eval_floor_ceil_scalar(eval_expr(&args[0], row, params)?, false),
         ScalarFunc::Ceil => eval_floor_ceil_scalar(eval_expr(&args[0], row, params)?, true),
         ScalarFunc::Sign => eval_sign_scalar(eval_expr(&args[0], row, params)?),
+        ScalarFunc::BitCount => eval_bit_count_scalar(&eval_expr(&args[0], row, params)?),
         ScalarFunc::Round => {
             let v = eval_expr(&args[0], row, params)?;
             let s = if args.len() == 2 {

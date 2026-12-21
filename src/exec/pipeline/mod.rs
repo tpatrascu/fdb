@@ -6,6 +6,7 @@
 pub mod agg;
 pub mod join;
 mod keyed_state;
+pub mod multiway_join;
 pub mod plan;
 pub mod pool;
 pub(crate) mod pressure;

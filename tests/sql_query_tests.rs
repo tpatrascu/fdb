@@ -1263,6 +1263,7 @@ fn g1_session_settings_set_show_reset_and_enforcement() {
         vec![
             "max_recursion_rounds",
             "max_recursion_rows",
+            "multiway_join",
             "random_seed",
             "recursive_lazy_build_threshold",
             "statement_memory_limit_bytes",
@@ -2409,4 +2410,354 @@ fn hash64_random_setseed_and_dbsp_non_determinism_guards() {
         s.execute("CREATE MATERIALIZED VIEW mv_seed AS SELECT a, setseed(0.5) AS s FROM ht"),
         Err(Error::ViewNotIncremental(_))
     ));
+}
+
+/// FN-4 and AGG-4 end to end: bitwise operators and `bit_count` in projections and filters,
+/// and `BOOL_AND` / `EVERY` / `BOOL_OR` / `BIT_AND` / `BIT_OR` / `BIT_XOR` (with `DISTINCT` and
+/// `FILTER`) against a Rust oracle, serially, in parallel and under a spilling memory cap.
+#[test]
+fn g6_bitwise_operators_and_boolean_bitwise_aggregates() {
+    use std::collections::BTreeMap;
+
+    let dir = TestDir::new();
+    let db = Arc::new(
+        Database::open(
+            &dir.0,
+            DbConfig {
+                sync_on_commit: false,
+                exec: ExecutionConfig {
+                    target_batch_size: 64,
+                    ..ExecutionConfig::default()
+                },
+                ..DbConfig::default()
+            },
+        )
+        .unwrap(),
+    );
+    let mut s = SqlSession::new(Arc::clone(&db));
+    s.execute(
+        "CREATE TABLE bits (id BIGINT PRIMARY KEY, g BIGINT NOT NULL, b BOOLEAN, \
+         x BIGINT, u UINT64, i INT)",
+    )
+    .unwrap();
+    let table = db.table_id("bits").unwrap();
+    let mut state = 0x9E37_79B9_7F4A_7C15u64;
+    let mut next = || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state
+    };
+    type Row = (i64, Option<bool>, Option<i64>, Option<u64>, Option<i32>);
+    let mut rows: Vec<Row> = Vec::new();
+    let mut tx = db.begin_txn();
+    for id in 0..12_000i64 {
+        let r = next();
+        let g = (r % 3_000) as i64;
+        let b = (r >> 20) % 5 != 0;
+        let b = ((r >> 24) % 7 != 0).then_some(b);
+        let x = ((r >> 28) % 9 != 0).then_some(((r >> 8) as i64) >> (r % 50));
+        let u = ((r >> 32) % 11 != 0).then_some(next() >> (r % 60));
+        let i = ((r >> 36) % 13 != 0).then_some((next() as i32) >> (r % 30));
+        rows.push((g, b, x, u, i));
+        tx.insert(
+            table,
+            vec![
+                Value::Int64(id),
+                Value::Int64(g),
+                b.map_or(Value::Null, Value::Bool),
+                x.map_or(Value::Null, Value::Int64),
+                u.map_or(Value::Null, Value::UInt64),
+                i.map_or(Value::Null, Value::Int32),
+            ],
+        )
+        .unwrap();
+    }
+    tx.commit().unwrap();
+
+    // Oracle: per group (bool_and, bool_or, bit_and(x), bit_or(u), bit_xor(x), bit_xor(DISTINCT
+    // i), bit_and(i) FILTER (WHERE u has bit 0 set), max(bit_count(u))).
+    #[derive(Default)]
+    struct Acc {
+        all: Option<bool>,
+        any: Option<bool>,
+        x_and: Option<i64>,
+        u_or: Option<u64>,
+        x_xor: Option<i64>,
+        i_set: std::collections::BTreeSet<i32>,
+        i_and_odd: Option<i32>,
+        max_pop: Option<i64>,
+    }
+    let mut oracle: BTreeMap<i64, Acc> = BTreeMap::new();
+    for &(g, b, x, u, i) in &rows {
+        let a = oracle.entry(g).or_default();
+        if let Some(b) = b {
+            a.all = Some(a.all.unwrap_or(true) && b);
+            a.any = Some(a.any.unwrap_or(false) || b);
+        }
+        if let Some(x) = x {
+            a.x_and = Some(a.x_and.map_or(x, |v| v & x));
+            a.x_xor = Some(a.x_xor.map_or(x, |v| v ^ x));
+        }
+        if let Some(u) = u {
+            a.u_or = Some(a.u_or.map_or(u, |v| v | u));
+            let pop = i64::from(u.count_ones());
+            a.max_pop = Some(a.max_pop.map_or(pop, |m: i64| m.max(pop)));
+        }
+        if let Some(i) = i {
+            a.i_set.insert(i);
+            if u.is_some_and(|u| u & 1 == 1) {
+                a.i_and_odd = Some(a.i_and_odd.map_or(i, |v| v & i));
+            }
+        }
+    }
+    let opt = |v: Option<Value>| v.unwrap_or(Value::Null);
+    let expected: Vec<Vec<Value>> = oracle
+        .iter()
+        .map(|(&g, a)| {
+            let i_xor = a.i_set.iter().copied().reduce(|p, q| p ^ q);
+            vec![
+                Value::Int64(g),
+                opt(a.all.map(Value::Bool)),
+                opt(a.all.map(Value::Bool)),
+                opt(a.any.map(Value::Bool)),
+                opt(a.x_and.map(Value::Int64)),
+                opt(a.u_or.map(Value::UInt64)),
+                opt(a.x_xor.map(Value::Int64)),
+                opt(i_xor.map(Value::Int32)),
+                opt(a.i_and_odd.map(Value::Int32)),
+                opt(a.max_pop.map(Value::Int64)),
+            ]
+        })
+        .collect();
+    let grouped = "SELECT g, BOOL_AND(b), EVERY(b), BOOL_OR(b), BIT_AND(x), BIT_OR(u), \
+                   BIT_XOR(x), BIT_XOR(DISTINCT i), BIT_AND(i) FILTER (WHERE u & 1 = 1), \
+                   MAX(bit_count(u)) FROM bits GROUP BY g ORDER BY g";
+    let ungrouped = "SELECT BOOL_AND(b), BOOL_OR(b), BIT_OR(x), BIT_XOR(u), BIT_AND(i) \
+                     FROM bits";
+    let fold = |f: &dyn Fn(&Row) -> Option<Value>, op: fn(Value, Value) -> Value| {
+        rows.iter().filter_map(f).reduce(op).unwrap_or(Value::Null)
+    };
+    let expected_total = vec![vec![
+        fold(&|r| r.1.map(Value::Bool), |a, b| match (a, b) {
+            (Value::Bool(a), Value::Bool(b)) => Value::Bool(a && b),
+            _ => unreachable!(),
+        }),
+        fold(&|r| r.1.map(Value::Bool), |a, b| match (a, b) {
+            (Value::Bool(a), Value::Bool(b)) => Value::Bool(a || b),
+            _ => unreachable!(),
+        }),
+        fold(&|r| r.2.map(Value::Int64), |a, b| match (a, b) {
+            (Value::Int64(a), Value::Int64(b)) => Value::Int64(a | b),
+            _ => unreachable!(),
+        }),
+        fold(&|r| r.3.map(Value::UInt64), |a, b| match (a, b) {
+            (Value::UInt64(a), Value::UInt64(b)) => Value::UInt64(a ^ b),
+            _ => unreachable!(),
+        }),
+        fold(&|r| r.4.map(Value::Int32), |a, b| match (a, b) {
+            (Value::Int32(a), Value::Int32(b)) => Value::Int32(a & b),
+            _ => unreachable!(),
+        }),
+    ]];
+    for (workers, memory) in [(1, None), (4, None), (2, Some(256 * 1024))] {
+        let mut session = SqlSession::new(Arc::clone(&db));
+        session
+            .execute(&format!("SET worker_threads = {workers}"))
+            .unwrap();
+        if let Some(memory) = memory {
+            session
+                .execute(&format!("SET statement_memory_limit_bytes = {memory}"))
+                .unwrap();
+        }
+        let before = db.spill_manager().total_bytes_spilled();
+        assert_eq!(
+            query_rows(session.execute(grouped).unwrap()),
+            expected,
+            "workers {workers}, memory {memory:?}"
+        );
+        if memory.is_some() {
+            assert!(
+                db.spill_manager().total_bytes_spilled() > before,
+                "grouped bitwise aggregates did not spill"
+            );
+        }
+        assert_eq!(
+            query_rows(session.execute(ungrouped).unwrap()),
+            expected_total
+        );
+        assert_eq!(db.memory_manager().used_bytes(), 0);
+        assert_eq!(db.spill_manager().active_file_count(), 0);
+    }
+
+    // Empty input yields NULL; bitwise operators in projections and filters.
+    assert_eq!(
+        query_rows(
+            s.execute(
+                "SELECT BOOL_AND(b), BOOL_OR(b), BIT_AND(x), BIT_XOR(u) FROM bits WHERE g < 0"
+            )
+            .unwrap()
+        ),
+        vec![vec![Value::Null; 4]]
+    );
+    let expected_count = rows
+        .iter()
+        .filter(|r| {
+            r.3.is_some_and(|u| (u >> 3) & 1 == 1 && (u.count_ones() % 2 == 0))
+        })
+        .count() as i64;
+    assert_eq!(
+        query_rows(
+            s.execute("SELECT COUNT(*) FROM bits WHERE (u >> 3) & 1 = 1 AND bit_count(u) % 2 = 0")
+                .unwrap()
+        ),
+        vec![vec![Value::Int64(expected_count)]]
+    );
+    assert_eq!(
+        query_rows(
+            s.execute(
+                "SELECT 12 & 10, 12 | 3, 12 # 10, ~0, CAST(1 AS UINT64) << 63, \
+                 -16 >> 2, 1 + 2 << 3, bit_count(CAST(-1 AS INT))"
+            )
+            .unwrap()
+        ),
+        vec![vec![
+            Value::Int64(8),
+            Value::Int64(15),
+            Value::Int64(6),
+            Value::Int64(-1),
+            Value::UInt64(1 << 63),
+            Value::Int64(-4),
+            Value::Int64(24),
+            Value::Int64(32),
+        ]]
+    );
+
+    // Bind and execution errors.
+    for (sql, needle) in [
+        (
+            "SELECT 1.5 & 1",
+            "operator & requires INT, BIGINT or UINT64",
+        ),
+        ("SELECT ~'a'", "operator ~ requires"),
+        ("SELECT bit_count(TRUE)", "bit_count requires"),
+        (
+            "SELECT BIT_OR(b) FROM bits",
+            "BIT_OR expects an INT, BIGINT or UINT64",
+        ),
+        ("SELECT BOOL_AND(x) FROM bits", "BOOL_AND expects a BOOLEAN"),
+        ("SELECT 1 << 64", "shift amount 64 out of range [0, 64)"),
+        (
+            "SELECT CAST(1 AS INT) << 32",
+            "shift amount 32 out of range [0, 32)",
+        ),
+        ("SELECT x >> -1 FROM bits", "shift amount -1 out of range"),
+        (
+            "SELECT u & -1 FROM bits WHERE u IS NOT NULL",
+            "out of range for UINT64",
+        ),
+    ] {
+        let err = s.execute(sql).unwrap_err().to_string();
+        assert!(err.contains(needle), "{sql}: {err}");
+    }
+}
+
+/// ENG-8: `multiway_join` steers cyclic inner joins between Generic Join and binary joins,
+/// accepts bare words, strings and booleans, and invalidates prepared plans when it changes.
+#[test]
+fn g6_multiway_join_setting_controls_cyclic_join_planning() {
+    let dir = TestDir::new();
+    let db = Arc::new(Database::open(&dir.0, DbConfig::default()).unwrap());
+    let mut s = SqlSession::new(Arc::clone(&db));
+    s.execute("CREATE TABLE e (a BIGINT NOT NULL, b BIGINT NOT NULL)")
+        .unwrap();
+    s.execute("INSERT INTO e VALUES (1, 2), (2, 3), (1, 3), (3, 4), (2, 4), (1, 4), (4, 5)")
+        .unwrap();
+    // Oriented triangles a < b < c, with the ordering pushed into the attribute loops.
+    let triangles = "SELECT x.a, x.b, y.b FROM e x JOIN e y ON y.a = x.b \
+                     JOIN e z ON z.a = x.a AND z.b = y.b WHERE x.a < x.b AND x.b < y.b";
+    let explain = |s: &mut SqlSession| -> String {
+        query_rows(s.execute(&format!("EXPLAIN {triangles}")).unwrap())
+            .into_iter()
+            .map(|r| format!("{:?}\n", r[0]))
+            .collect()
+    };
+    let expected = vec![
+        vec![Value::Int64(1), Value::Int64(2), Value::Int64(3)],
+        vec![Value::Int64(1), Value::Int64(2), Value::Int64(4)],
+        vec![Value::Int64(1), Value::Int64(3), Value::Int64(4)],
+        vec![Value::Int64(2), Value::Int64(3), Value::Int64(4)],
+    ];
+    let sorted = |mut rows: Vec<Vec<Value>>| {
+        rows.sort_by(|a, b| format!("{a:?}").cmp(&format!("{b:?}")));
+        rows
+    };
+
+    assert_eq!(
+        query_rows(s.execute("SHOW multiway_join").unwrap()),
+        vec![vec![
+            Value::VarChar("multiway_join".into()),
+            Value::VarChar("auto".into())
+        ]]
+    );
+    let prepared = s.prepare(triangles).unwrap();
+    s.execute("SET multiway_join = on").unwrap();
+    let plan = explain(&mut s);
+    assert!(plan.contains("MultiwayJoin"), "{plan}");
+    assert!(plan.contains("var_predicates"), "{plan}");
+    assert_eq!(sorted(query_rows(s.execute(triangles).unwrap())), expected);
+    assert_eq!(s.last_exec_stats().multiway_joins, 1);
+    let err = s.execute_prepared(&prepared, &[]).unwrap_err();
+    assert!(err.to_string().contains("invalidated"), "{err}");
+
+    for off in [
+        "SET multiway_join = off",
+        "SET multiway_join = 'OFF'",
+        "SET multiway_join = false",
+    ] {
+        s.execute(off).unwrap();
+        assert!(!explain(&mut s).contains("MultiwayJoin"), "{off}");
+        assert_eq!(sorted(query_rows(s.execute(triangles).unwrap())), expected);
+        assert_eq!(s.last_exec_stats().multiway_joins, 0);
+    }
+    s.execute("SET multiway_join = TRUE").unwrap();
+    assert_eq!(
+        s.setting("multiway_join").unwrap(),
+        Value::VarChar("on".into())
+    );
+    s.execute("RESET multiway_join").unwrap();
+    assert_eq!(
+        s.setting("multiway_join").unwrap(),
+        Value::VarChar("auto".into())
+    );
+    let err = s.execute("SET multiway_join = 'sometimes'").unwrap_err();
+    assert!(
+        err.to_string().contains("expected 'auto', 'on' or 'off'"),
+        "{err}"
+    );
+    let err = s.execute("SET multiway_join = 3").unwrap_err();
+    assert!(err.to_string().contains("multiway_join"), "{err}");
+
+    // NULL join keys never match, and a variable bound twice in one input must agree.
+    s.execute("INSERT INTO e VALUES (5, 5)").unwrap();
+    s.execute("CREATE TABLE n (a BIGINT, b BIGINT)").unwrap();
+    s.execute("INSERT INTO n VALUES (1, 2), (NULL, 2), (2, NULL), (2, 1)")
+        .unwrap();
+    s.execute("SET multiway_join = on").unwrap();
+    let rows = query_rows(
+        s.execute(
+            "SELECT COUNT(*) FROM n x JOIN n y ON y.a = x.b JOIN n z ON z.a = y.b AND z.b = x.a",
+        )
+        .unwrap(),
+    );
+    // Directed 3-cycles over n: none (1->2->1 is a 2-cycle), whatever the NULLs.
+    assert_eq!(rows, vec![vec![Value::Int64(0)]]);
+    let rows = query_rows(
+        s.execute(
+            "SELECT COUNT(*) FROM n x JOIN n y ON y.a = x.b JOIN n z ON z.a = y.b AND z.b = x.a \
+             JOIN n w ON w.a = x.a AND w.b = x.a",
+        )
+        .unwrap(),
+    );
+    assert_eq!(rows, vec![vec![Value::Int64(0)]]);
 }

@@ -306,6 +306,12 @@ pub enum AggKind {
     ArgMax,
     ArrayAgg,
     StringAgg,
+    /// `BIT_AND(x)` over `INT`, `BIGINT` or `UINT64`.
+    BitAnd,
+    /// `BIT_OR(x)`.
+    BitOr,
+    /// `BIT_XOR(x)`.
+    BitXor,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -576,6 +582,7 @@ impl HirExpr {
             HirExpr::Duration(_) => Some(ExprType::Duration),
             HirExpr::Unary { op, expr } => match op {
                 UnaryOp::Not => Some(ExprType::Value(DataType::Bool)),
+                UnaryOp::BitwiseNot => expr.inferred_type().map(ExprType::Value),
                 UnaryOp::Pos | UnaryOp::Neg => match expr.inferred_expr_type() {
                     Some(ExprType::Duration) => Some(ExprType::Duration),
                     Some(ExprType::Value(dt)) => {

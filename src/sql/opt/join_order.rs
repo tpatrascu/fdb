@@ -114,11 +114,7 @@ pub fn reorder_joins(graph: &mut PlanGraph, provider: &dyn TableStatsProvider) -
             preds: &preds,
             col_stats: &meta.col_stats,
         };
-        let best_tree = if n <= DPCCP_MAX_RELATIONS {
-            solve_dpccp(n, &varying, &leaf_rows, &hypergraph)
-        } else {
-            solve_greedy(n, &varying, &leaf_rows, &hypergraph)
-        };
+        let best_tree = solve_join_order(n, &varying, &leaf_rows, &hypergraph).tree;
 
         let new_root = materialize_join_tree(
             graph,
@@ -154,20 +150,34 @@ pub fn reorder_joins(graph: &mut PlanGraph, provider: &dyn TableStatsProvider) -
     Ok(changed)
 }
 
+/// Best binary join order: exact DPccp up to [`DPCCP_MAX_RELATIONS`] leaves, greedy beyond.
+pub(super) fn solve_join_order(
+    n: usize,
+    varying: &[bool],
+    leaf_rows: &[f64],
+    g: &Hypergraph<'_>,
+) -> DpEntry {
+    if n <= DPCCP_MAX_RELATIONS {
+        solve_dpccp(n, varying, leaf_rows, g)
+    } else {
+        solve_greedy(n, varying, leaf_rows, g)
+    }
+}
+
 #[derive(Debug, Clone)]
-enum JoinPred {
+pub(super) enum JoinPred {
     Eq(JoinEqKey),
     Residual(MirExpr),
 }
 
 #[derive(Debug, Clone)]
-struct IndexedPred {
-    pred: JoinPred,
-    mask: u64,
+pub(super) struct IndexedPred {
+    pub(super) pred: JoinPred,
+    pub(super) mask: u64,
 }
 
 #[derive(Debug, Clone)]
-enum JoinPlanTree {
+pub(super) enum JoinPlanTree {
     Leaf(usize),
     Join {
         left: Box<JoinPlanTree>,
@@ -175,7 +185,7 @@ enum JoinPlanTree {
     },
 }
 
-fn collect_inner_hypergraph(
+pub(super) fn collect_inner_hypergraph(
     graph: &PlanGraph,
     meta: &PlanMeta,
     node_id: NodeId,
@@ -223,23 +233,28 @@ fn collect_inner_hypergraph(
 }
 
 #[derive(Clone)]
-struct DpEntry {
+pub(super) struct DpEntry {
     is_variant: bool,
-    tree: JoinPlanTree,
-    est_rows: f64,
-    cost: f64,
+    pub(super) tree: JoinPlanTree,
+    pub(super) est_rows: f64,
+    pub(super) cost: f64,
 }
 
 /// Exact DPccp join ordering for `n <= 10` relations using connected-subgraph bitmask enumeration.
 /// Leaves and predicates of one inner-join hypergraph, with the plan's column statistics.
-struct Hypergraph<'a> {
-    leaf_cols: &'a [BTreeSet<ColId>],
-    leaf_ukeys: &'a [Vec<Vec<ColId>>],
-    preds: &'a [IndexedPred],
-    col_stats: &'a BTreeMap<ColId, ColumnEstimate>,
+pub(super) struct Hypergraph<'a> {
+    pub(super) leaf_cols: &'a [BTreeSet<ColId>],
+    pub(super) leaf_ukeys: &'a [Vec<Vec<ColId>>],
+    pub(super) preds: &'a [IndexedPred],
+    pub(super) col_stats: &'a BTreeMap<ColId, ColumnEstimate>,
 }
 
-fn solve_dpccp(n: usize, varying: &[bool], leaf_rows: &[f64], g: &Hypergraph<'_>) -> JoinPlanTree {
+pub(super) fn solve_dpccp(
+    n: usize,
+    varying: &[bool],
+    leaf_rows: &[f64],
+    g: &Hypergraph<'_>,
+) -> DpEntry {
     let preds = g.preds;
     // Build adjacency bitmasks for connected components (using predicates connecting 2+ leaves).
     let mut adj = vec![0u32; n];
@@ -327,7 +342,7 @@ fn solve_dpccp(n: usize, varying: &[bool], leaf_rows: &[f64], g: &Hypergraph<'_>
         comp_entries.push((m1 | m2, merged));
     }
 
-    comp_entries.pop().unwrap().1.tree
+    comp_entries.pop().unwrap().1
 }
 
 fn neighborhood(s: u32, excl: u32, adj: &[u32]) -> u32 {
@@ -394,7 +409,12 @@ fn enumerate_cmp(n: usize, s1: u32, comp: u32, adj: &[u32], out: &mut Vec<u32>) 
 }
 
 /// Greedy min-cardinality join ordering fallback for > 10 relations.
-fn solve_greedy(n: usize, varying: &[bool], leaf_rows: &[f64], g: &Hypergraph<'_>) -> JoinPlanTree {
+pub(super) fn solve_greedy(
+    n: usize,
+    varying: &[bool],
+    leaf_rows: &[f64],
+    g: &Hypergraph<'_>,
+) -> DpEntry {
     let mut active: Vec<(u64, DpEntry)> = (0..n)
         .map(|i| {
             let mask = if i < 64 { 1u64 << i } else { 0 };
@@ -430,7 +450,7 @@ fn solve_greedy(n: usize, varying: &[bool], leaf_rows: &[f64], g: &Hypergraph<'_
         active.push((m_i | m_j, merged));
     }
 
-    active.pop().unwrap().1.tree
+    active.pop().unwrap().1
 }
 
 fn combine_dp_entries(m1: u64, e1: &DpEntry, m2: u64, e2: &DpEntry, g: &Hypergraph<'_>) -> DpEntry {
@@ -544,7 +564,7 @@ fn mask_is_unique_on(mask: u64, eq_cols: &BTreeSet<ColId>, leaf_ukeys: &[Vec<Vec
     })
 }
 
-fn materialize_join_tree(
+pub(super) fn materialize_join_tree(
     graph: &mut PlanGraph,
     tree: &JoinPlanTree,
     leaves: &[NodeId],

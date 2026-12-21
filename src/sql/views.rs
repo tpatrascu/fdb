@@ -87,6 +87,7 @@ impl BoundViewPlan {
             &CatalogStats(db),
             &OptimizeConfig {
                 enable_access_paths: false,
+                enable_multiway_join: false,
                 ..Default::default()
             },
         )?;

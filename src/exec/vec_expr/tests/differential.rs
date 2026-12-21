@@ -1,4 +1,5 @@
 use super::*;
+use crate::sql::types::bitwise_result_type;
 
 const TYPES: [DataType; 9] = [
     DataType::Bool,
@@ -23,7 +24,7 @@ const COMPARISONS: [BinaryOp; 8] = [
     BinaryOp::IsNotDistinctFrom,
 ];
 
-const OTHER_BINARY_OPS: [BinaryOp; 11] = [
+const OTHER_BINARY_OPS: [BinaryOp; 16] = [
     BinaryOp::Add,
     BinaryOp::Sub,
     BinaryOp::Mul,
@@ -35,6 +36,11 @@ const OTHER_BINARY_OPS: [BinaryOp; 11] = [
     BinaryOp::And,
     BinaryOp::Or,
     BinaryOp::Concat,
+    BinaryOp::BitwiseAnd,
+    BinaryOp::BitwiseOr,
+    BinaryOp::BitwiseXor,
+    BinaryOp::ShiftLeft,
+    BinaryOp::ShiftRight,
 ];
 
 fn samples(data_type: DataType) -> Vec<Value> {
@@ -147,6 +153,175 @@ fn binary_operators_across_all_column_types_and_null_combinations() {
                 assert_scalar_vec_batch_equiv(&expr, &vector, &null_batch, &null_rows, &[]);
             }
         }
+    }
+}
+
+/// FN-4: every in-range shift amount and every bitwise operator over all integer type pairs,
+/// with NULLs, both evaluators, column and literal operands. Out-of-range amounts and
+/// negative signed operands mixed with `UINT64` must fail in both evaluators.
+#[test]
+fn bitwise_operators_match_across_integer_types_and_shift_amounts() {
+    let ints = [DataType::Int32, DataType::Int64, DataType::UInt64];
+    let values = |dt: DataType| -> Vec<Value> {
+        let mut v: Vec<Value> = match dt {
+            DataType::Int32 => [i32::MIN, -6, -1, 0, 1, 0x5a5a, i32::MAX]
+                .into_iter()
+                .map(Value::Int32)
+                .collect(),
+            DataType::Int64 => [i64::MIN, -6, -1, 0, 1, 0x5a5a_5a5a_5a5a, i64::MAX]
+                .into_iter()
+                .map(Value::Int64)
+                .collect(),
+            _ => [0, 1, 6, 0x5a5a_5a5a_5a5a, 1 << 63, u64::MAX]
+                .into_iter()
+                .map(Value::UInt64)
+                .collect(),
+        };
+        v.push(Value::Null);
+        v
+    };
+    for lhs_type in ints {
+        for rhs_type in ints {
+            for op in [
+                BinaryOp::BitwiseAnd,
+                BinaryOp::BitwiseOr,
+                BinaryOp::BitwiseXor,
+            ] {
+                let mixed_sign = (lhs_type == DataType::UInt64) != (rhs_type == DataType::UInt64);
+                // Non-negative values only when a signed operand meets `UINT64`.
+                let keep = |v: &Value| {
+                    !mixed_sign
+                        || !matches!(v, Value::Int32(x) if *x < 0)
+                            && !matches!(v, Value::Int64(x) if *x < 0)
+                };
+                let lhs: Vec<Value> = values(lhs_type).into_iter().filter(keep).collect();
+                let rhs: Vec<Value> = values(rhs_type).into_iter().filter(keep).collect();
+                let rows = paired_rows(&lhs, &rhs);
+                let schema = [("lhs", lhs_type, true), ("rhs", rhs_type, true)];
+                let expr = binary(col(0, "lhs", lhs_type), op, col(1, "rhs", rhs_type));
+                assert_scalar_vec_equiv(&expr, &schema, &rows, &[]);
+                for row in &rows {
+                    let got = eval_expr(&expr, row, &[]).unwrap();
+                    if row.iter().any(|v| matches!(v, Value::Null)) {
+                        assert_eq!(got, Value::Null);
+                    } else {
+                        assert_eq!(
+                            value_data_type(&got),
+                            bitwise_result_type(op, lhs_type, rhs_type)
+                        );
+                    }
+                }
+                for literal in &rhs {
+                    let lit = BoundExpr::Literal(literal.clone());
+                    let expr = binary(col(0, "lhs", lhs_type), op, lit);
+                    let rows: Vec<_> = lhs.iter().map(|v| vec![v.clone()]).collect();
+                    assert_scalar_vec_equiv(&expr, &[("lhs", lhs_type, true)], &rows, &[]);
+                }
+            }
+            for op in [BinaryOp::ShiftLeft, BinaryOp::ShiftRight] {
+                let bits = if lhs_type == DataType::Int32 { 32 } else { 64 };
+                let amounts: Vec<Value> = (0..bits)
+                    .map(|n| match rhs_type {
+                        DataType::Int32 => Value::Int32(n),
+                        DataType::Int64 => Value::Int64(i64::from(n)),
+                        _ => Value::UInt64(n as u64),
+                    })
+                    .chain([Value::Null])
+                    .collect();
+                let rows = paired_rows(&values(lhs_type), &amounts);
+                let schema = [("lhs", lhs_type, true), ("rhs", rhs_type, true)];
+                let expr = binary(col(0, "lhs", lhs_type), op, col(1, "rhs", rhs_type));
+                assert_scalar_vec_equiv(&expr, &schema, &rows, &[]);
+                let bad = match rhs_type {
+                    DataType::Int32 => vec![Value::Int32(-1), Value::Int32(bits)],
+                    DataType::Int64 => vec![Value::Int64(-1), Value::Int64(i64::from(bits))],
+                    _ => vec![Value::UInt64(bits as u64), Value::UInt64(u64::MAX)],
+                };
+                for amount in bad {
+                    let rows = vec![vec![values(lhs_type)[1].clone(), amount]];
+                    let scalar = eval_expr(&expr, &rows[0], &[]).unwrap_err();
+                    assert!(scalar.to_string().contains("shift amount"), "{scalar}");
+                    let batch =
+                        rows_to_record_batch(&arrow_schema_from_types(&schema), &rows).unwrap();
+                    let vector = VecExpr::from_bound(&expr).eval(&batch, &[]).unwrap_err();
+                    assert_eq!(vector.to_string(), scalar.to_string());
+                }
+            }
+        }
+    }
+    // Arithmetic right shift for signed types, logical for UINT64; left shifts drop high bits.
+    for (lhs, op, rhs, want) in [
+        (
+            Value::Int32(-16),
+            BinaryOp::ShiftRight,
+            Value::Int64(2),
+            Value::Int32(-4),
+        ),
+        (
+            Value::Int64(-1),
+            BinaryOp::ShiftRight,
+            Value::Int64(63),
+            Value::Int64(-1),
+        ),
+        (
+            Value::UInt64(u64::MAX),
+            BinaryOp::ShiftRight,
+            Value::Int64(63),
+            Value::UInt64(1),
+        ),
+        (
+            Value::Int64(1),
+            BinaryOp::ShiftLeft,
+            Value::Int64(63),
+            Value::Int64(i64::MIN),
+        ),
+        (
+            Value::Int32(3),
+            BinaryOp::ShiftLeft,
+            Value::Int32(31),
+            Value::Int32(i32::MIN),
+        ),
+        (
+            Value::Int32(-1),
+            BinaryOp::BitwiseAnd,
+            Value::Int64(0xff),
+            Value::Int64(0xff),
+        ),
+        (
+            Value::UInt64(1 << 63),
+            BinaryOp::BitwiseOr,
+            Value::Int64(1),
+            Value::UInt64((1 << 63) | 1),
+        ),
+        (
+            Value::Int64(6),
+            BinaryOp::BitwiseXor,
+            Value::Int64(3),
+            Value::Int64(5),
+        ),
+    ] {
+        let expr = binary(BoundExpr::Literal(lhs), op, BoundExpr::Literal(rhs));
+        assert_eq!(eval_expr(&expr, &[], &[]).unwrap(), want);
+    }
+    let err = eval_expr(
+        &binary(
+            BoundExpr::Literal(Value::UInt64(1)),
+            BinaryOp::BitwiseAnd,
+            BoundExpr::Literal(Value::Int64(-1)),
+        ),
+        &[],
+        &[],
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("out of range for UINT64"), "{err}");
+    for (v, want) in [
+        (Value::Int32(-1), 32),
+        (Value::Int64(-1), 64),
+        (Value::UInt64(u64::MAX), 64),
+        (Value::Int64(0b1011), 3),
+    ] {
+        let expr = function(ScalarFunc::BitCount, vec![BoundExpr::Literal(v)]);
+        assert_eq!(eval_expr(&expr, &[], &[]).unwrap(), Value::Int64(want));
     }
 }
 
@@ -263,7 +438,12 @@ fn unary_operators_and_scalar_functions_across_all_column_types() {
         let first = BoundExpr::Literal(values[0].clone());
         let rows: Vec<_> = values.into_iter().map(|value| vec![value]).collect();
         let column = col(0, "value", data_type);
-        for op in [UnaryOp::Neg, UnaryOp::Pos, UnaryOp::Not] {
+        for op in [
+            UnaryOp::Neg,
+            UnaryOp::Pos,
+            UnaryOp::Not,
+            UnaryOp::BitwiseNot,
+        ] {
             let expr = BoundExpr::Unary {
                 op,
                 expr: Box::new(column.clone()),
@@ -278,6 +458,7 @@ fn unary_operators_and_scalar_functions_across_all_column_types() {
             function(ScalarFunc::Trim, vec![column.clone()]),
             function(ScalarFunc::Length, vec![column.clone()]),
             function(ScalarFunc::Abs, vec![column.clone()]),
+            function(ScalarFunc::BitCount, vec![column.clone()]),
             function(
                 ScalarFunc::Substring,
                 vec![column.clone(), BoundExpr::Literal(Value::Int64(2))],

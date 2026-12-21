@@ -238,7 +238,7 @@ fn node_tag(node: &RelNode) -> Option<u8> {
         RelNode::RecursiveSelfRef { .. } => 14,
         RelNode::TableFunc { .. } => 15,
         RelNode::RecursiveOutput { .. } => 16,
-        RelNode::Apply { .. } => return None,
+        RelNode::Apply { .. } | RelNode::MultiwayJoin { .. } => return None,
     })
 }
 
@@ -377,6 +377,11 @@ impl LayoutEncoder<'_> {
             BinaryOp::TsAdd => 16,
             BinaryOp::TsSub => 17,
             BinaryOp::TsDiff => 18,
+            BinaryOp::BitwiseAnd => 19,
+            BinaryOp::BitwiseOr => 20,
+            BinaryOp::BitwiseXor => 21,
+            BinaryOp::ShiftLeft => 22,
+            BinaryOp::ShiftRight => 23,
         }
     }
 
@@ -409,32 +414,13 @@ impl LayoutEncoder<'_> {
                     UnaryOp::Neg => 0,
                     UnaryOp::Pos => 1,
                     UnaryOp::Not => 2,
+                    UnaryOp::BitwiseNot => 3,
                 });
                 self.expr(expr);
             }
             MirExpr::Binary { left, op, right } => {
                 self.u8(4);
-                self.u8(match op {
-                    BinaryOp::Add => 0,
-                    BinaryOp::Sub => 1,
-                    BinaryOp::Mul => 2,
-                    BinaryOp::Div => 3,
-                    BinaryOp::Mod => 4,
-                    BinaryOp::Eq => 5,
-                    BinaryOp::Ne => 6,
-                    BinaryOp::Lt => 7,
-                    BinaryOp::Le => 8,
-                    BinaryOp::Gt => 9,
-                    BinaryOp::Ge => 10,
-                    BinaryOp::IsDistinctFrom => 11,
-                    BinaryOp::IsNotDistinctFrom => 12,
-                    BinaryOp::And => 13,
-                    BinaryOp::Or => 14,
-                    BinaryOp::Concat => 15,
-                    BinaryOp::TsAdd => 16,
-                    BinaryOp::TsSub => 17,
-                    BinaryOp::TsDiff => 18,
-                });
+                self.u8(Self::binary_op_tag(*op));
                 self.expr(left);
                 self.expr(right);
             }
@@ -557,6 +543,7 @@ impl LayoutEncoder<'_> {
                     ScalarFunc::Hash64 => self.u8(43),
                     ScalarFunc::Random => self.u8(44),
                     ScalarFunc::SetSeed => self.u8(45),
+                    ScalarFunc::BitCount => self.u8(46),
                 }
                 self.exprs(args);
             }
@@ -764,6 +751,9 @@ impl LayoutEncoder<'_> {
                         AggKind::ArgMax => 7,
                         AggKind::ArrayAgg => 8,
                         AggKind::StringAgg => 9,
+                        AggKind::BitAnd => 10,
+                        AggKind::BitOr => 11,
+                        AggKind::BitXor => 12,
                     });
                     self.exprs(&agg.args);
                     self.opt_expr(agg.filter.as_ref());
@@ -893,6 +883,11 @@ impl LayoutEncoder<'_> {
                 self.cte_owner(*cte_id);
                 self.cols(cols);
                 self.u32(owner.0 as u32);
+            }
+            RelNode::MultiwayJoin { .. } => {
+                return Err(Error::ViewNotIncremental(
+                    "multiway joins are not supported in materialized views".into(),
+                ));
             }
             RelNode::Apply { .. } => {
                 return Err(Error::ViewNotIncremental(

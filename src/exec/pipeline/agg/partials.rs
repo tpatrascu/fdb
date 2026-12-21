@@ -87,6 +87,13 @@ pub(super) fn build_partial_agg_schema(group_types: &[DataType], aggs: &[VecAggS
                     true,
                 ));
             }
+            AggKind::BitAnd | AggKind::BitOr | AggKind::BitXor => {
+                fields.push(Field::new(
+                    format!("a{i}_bits"),
+                    spec.output_type.to_arrow_type(),
+                    true,
+                ));
+            }
             AggKind::ArrayAgg | AggKind::StringAgg => {
                 fields.push(Field::new(
                     format!("a{i}_bag"),
@@ -316,6 +323,7 @@ impl ColAggAcc {
                 .saturating_mul(size_of::<Option<Vec<StringAggEntry>>>())
                 .saturating_add(s.group_bytes.capacity().saturating_mul(size_of::<usize>()))
                 .saturating_add(s.total_bytes),
+            Self::Bits(s) => s.estimated_memory_bytes(),
         }
     }
 
@@ -381,6 +389,7 @@ impl ColAggAcc {
             }
             Self::ArrayAgg(s) => out.push(s.partial_array_range(start, end)),
             Self::StringAgg(s) => out.push(s.partial_array_range(start, end)),
+            Self::Bits(s) => out.push(s.arrow_array_range(start, end)),
         }
     }
 
@@ -464,6 +473,7 @@ impl ColAggAcc {
             }
             Self::ArrayAgg(s) => out.push(s.partial_array_range(0, s.groups.len())),
             Self::StringAgg(s) => out.push(s.partial_array_range(0, s.groups.len())),
+            Self::Bits(s) => out.push(s.into_arrow_array()),
         }
     }
 
@@ -596,6 +606,11 @@ impl ColAggAcc {
                 let bag = batch.column(*col_cursor);
                 *col_cursor += 1;
                 state.merge_partial_column(bag.as_ref(), gids)?;
+            }
+            Self::Bits(state) => {
+                let bits = batch.column(*col_cursor);
+                *col_cursor += 1;
+                state.update_from_array(bits.as_ref(), gids)?;
             }
         }
         Ok(())

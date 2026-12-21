@@ -1,6 +1,7 @@
 //! Recursive state. A single writer installs batches between rounds. During
 //! execution the step gets only shared handles, including for lookup joins.
 use super::ExecContext;
+use super::join::sip::FrontierKeys;
 use super::spool::SpoolBuffer;
 use crate::error::{Error, Result};
 use crate::exec::batch::{ExecBatch, arrow_type_to_fdb};
@@ -29,6 +30,7 @@ pub(super) struct KeyedStateStore {
     schema: SchemaRef,
     columns: Vec<usize>,
     pub types: Vec<DataType>,
+    pub sip: Option<FrontierKeys>,
     hot: HashMap<Vec<u8>, StoredRow>,
     charge: MemoryReservation,
     spine: Option<ColumnarSpine>,
@@ -44,6 +46,7 @@ impl KeyedStateStore {
             schema,
             columns,
             types,
+            sip: None,
             hot: HashMap::new(),
             charge: ctx.reserve_memory("recursive_state"),
             spine: None,
@@ -291,6 +294,9 @@ impl KeyedStateStore {
         } else {
             batch.into_filtered(&BooleanArray::from(keep.clone()))?
         };
+        if let Some(keys) = &self.sip {
+            keys.extend(changed.batch.column(self.columns[0]).as_ref())?;
+        }
         if let Some(spine) = &mut self.spine {
             if !retract.is_empty() {
                 let old = ExecBatch::concat(&self.schema, &retract)?;
@@ -335,6 +341,7 @@ pub(super) struct MultiRowKeyedStore {
     schema: SchemaRef,
     columns: Vec<usize>,
     pub types: Vec<DataType>,
+    pub sip: Option<FrontierKeys>,
     hot: HashMap<Vec<u8>, Vec<StoredRow>>,
     charge: MemoryReservation,
     spine: Option<ColumnarSpine>,
@@ -351,6 +358,7 @@ impl MultiRowKeyedStore {
             schema,
             columns,
             types,
+            sip: None,
             hot: HashMap::new(),
             charge: ctx.reserve_memory("recursive_multi_state"),
             spine: None,
@@ -359,6 +367,8 @@ impl MultiRowKeyedStore {
     }
 
     pub fn clear(&mut self) {
+        // The delta index backs R_new lookups together with R_old. Its scan filter
+        // represents their union, so it must retain the keys of earlier deltas.
         self.hot.clear();
         self.spine = None;
         self.row_count = 0;
@@ -434,6 +444,9 @@ impl MultiRowKeyedStore {
                 .peak_encode_bytes,
         )?;
         let keys = spec.encode_keys(&projected)?;
+        if let Some(summary) = &self.sip {
+            summary.extend(projected.column(0).as_ref())?;
+        }
 
         const SLOT: usize = 160;
         let batch_bytes = record_batch_memory_bytes(&batch.batch) + 256 + 32 * batch.num_columns();

@@ -47,9 +47,9 @@ use crate::sql::expr::{
 };
 use crate::sql::ir::{ColId, ColInfo, MirExpr, collect_mir_chain};
 use crate::sql::types::{
-    ColumnReader, SqlNumber, coerce_value, float_to_integer, format_value, infer_binary_type,
-    infer_unary_type, lossless_common_type, parse_timestamp_micros, promote_numeric_type,
-    unify_branch_types, value_data_type,
+    ColumnReader, SqlNumber, bitwise_result_type, coerce_value, float_to_integer, format_value,
+    infer_binary_type, infer_unary_type, is_bitwise_integer, lossless_common_type,
+    parse_timestamp_micros, promote_numeric_type, unify_branch_types, value_data_type,
 };
 use crate::types::{DataType, Value};
 
@@ -1036,6 +1036,7 @@ impl VecExpr {
                         !rt.accepts(|dt| dt == DataType::Bool),
                     ),
                     UnaryOp::Pos => (inferred, rt, !rt.accepts(is_numeric)),
+                    UnaryOp::BitwiseNot => (inferred, rt, !rt.accepts(is_bitwise_integer)),
                     UnaryOp::Neg => (
                         // The vectorized result type reflects the signed result of UINT64 negation.
                         inferred,
@@ -1119,6 +1120,21 @@ impl VecExpr {
                         !lt.accepts(|dt| dt == DataType::Bool)
                             || !rt.accepts(|dt| dt == DataType::Bool),
                     ),
+                    BinaryOp::BitwiseAnd
+                    | BinaryOp::BitwiseOr
+                    | BinaryOp::BitwiseXor
+                    | BinaryOp::ShiftLeft
+                    | BinaryOp::ShiftRight => {
+                        let runtime = match (lt, rt) {
+                            (Null, _) | (_, Null) => Null,
+                            (Fixed(a), Fixed(b)) => {
+                                bitwise_result_type(*op, a, b).map_or(Unknown, Fixed)
+                            }
+                            _ => Unknown,
+                        };
+                        // Shifts check their amount and `UINT64` operands check their sign.
+                        (runtime, true)
+                    }
                     _ => (Fixed(DataType::Bool), !lt.comparison_is_infallible(rt)),
                 };
                 (inferred, runtime, fallible)
@@ -1286,6 +1302,11 @@ impl VecExpr {
                     ScalarFunc::Floor | ScalarFunc::Ceil | ScalarFunc::Sign => {
                         (inferred, rt, !valid_arity || !rt.accepts(is_numeric))
                     }
+                    ScalarFunc::BitCount => (
+                        inferred,
+                        rt.or_null(DataType::Int64),
+                        !valid_arity || !rt.accepts(is_bitwise_integer),
+                    ),
                     ScalarFunc::Round | ScalarFunc::Trunc => {
                         let scale_rt = arg_props.get(1).map(|p| p.runtime_type);
                         let runtime = match scale_rt {
@@ -1512,6 +1533,15 @@ impl VecExpr {
                     let rv = right.eval_non_empty(batch, params)?;
                     eval_binary_ts_arith(lv, *op, rv, len)
                 }
+                BinaryOp::BitwiseAnd
+                | BinaryOp::BitwiseOr
+                | BinaryOp::BitwiseXor
+                | BinaryOp::ShiftLeft
+                | BinaryOp::ShiftRight => {
+                    let lv = left.eval_non_empty(batch, params)?;
+                    let rv = right.eval_non_empty(batch, params)?;
+                    bitwise::eval_binary_bitwise(lv, *op, rv, len)
+                }
                 BinaryOp::Eq
                 | BinaryOp::Ne
                 | BinaryOp::Lt
@@ -1673,6 +1703,7 @@ impl fmt::Display for VecExpr {
 mod array;
 use array::*;
 mod binary;
+mod bitwise;
 use binary::*;
 mod predicates;
 use predicates::*;

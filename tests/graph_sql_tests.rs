@@ -2645,3 +2645,293 @@ fn eng10_stream_progress_reports_rounds_and_frontiers() {
     drop(stream);
     assert_eq!(db.memory_manager().used_bytes(), 0);
 }
+
+// ---------------------------------------------------------------------------------------------
+// Phase G6: worst-case optimal multiway joins (ENG-8) and bitset multi-source BFS (FN-4/AGG-4).
+// ---------------------------------------------------------------------------------------------
+
+/// Canonical undirected simple edges `a < b` (self-loops and duplicates removed).
+const UE: &str = "ue AS (
+    SELECT DISTINCT LEAST(src, dst) AS a, GREATEST(src, dst) AS b
+    FROM edges WHERE src <> dst
+)";
+
+/// Number of canonical undirected edges of `graph`.
+fn undirected_edge_count(graph: &Graph) -> i64 {
+    adjacency(graph)
+        .values()
+        .map(|n| n.len() as i64)
+        .sum::<i64>()
+        / 2
+}
+
+/// 4-cycles of the simple undirected graph: each pair of opposite vertices `{a, c}` with
+/// `k` common neighbours closes `k (k - 1) / 2` cycles, and every cycle has two such pairs.
+fn oracle_four_cycles(graph: &Graph) -> i64 {
+    let adj = adjacency(graph);
+    let mut codegree: BTreeMap<(i64, i64), i64> = BTreeMap::new();
+    for nbrs in adj.values() {
+        let n: Vec<i64> = nbrs.iter().copied().collect();
+        for i in 0..n.len() {
+            for j in i + 1..n.len() {
+                *codegree.entry((n[i], n[j])).or_default() += 1;
+            }
+        }
+    }
+    codegree.values().map(|k| k * (k - 1) / 2).sum::<i64>() / 2
+}
+
+/// 4-cliques of the simple undirected graph, each counted once (`a < b < c < d`).
+fn oracle_four_cliques(graph: &Graph) -> i64 {
+    let adj = adjacency(graph);
+    let mut count = 0;
+    for (&a, na) in &adj {
+        for &b in na.range(a + 1..) {
+            let common: Vec<i64> = na
+                .range(b + 1..)
+                .copied()
+                .filter(|c| adj[&b].contains(c))
+                .collect();
+            for (i, &c) in common.iter().enumerate() {
+                count += common[i + 1..]
+                    .iter()
+                    .filter(|d| adj[&c].contains(d))
+                    .count() as i64;
+            }
+        }
+    }
+    count
+}
+
+/// Run `sql` (a single `COUNT(*)`) in a fresh session with `settings`, checking the count,
+/// the plan shape, and that memory and spill files are released.
+fn run_wcoj_count(
+    db: &Arc<Database>,
+    label: &str,
+    settings: &[&str],
+    sql: &str,
+    expected: i64,
+    input_rows: i64,
+) -> fdb::ExecutionStats {
+    let mut s = SqlSession::new(Arc::clone(db));
+    for set in settings {
+        s.execute(set).unwrap();
+    }
+    let plan = explain_text(&mut s, &format!("EXPLAIN {sql}"));
+    assert!(
+        plan.contains("MultiwayJoin"),
+        "[{label}] no MultiwayJoin:\n{plan}"
+    );
+    let rows = query_rows(
+        s.execute(sql)
+            .unwrap_or_else(|e| panic!("[{label}] failed: {e}")),
+    );
+    assert_eq!(rows, vec![vec![Value::Int64(expected)]], "[{label}]");
+    let stats = s.last_exec_stats();
+    assert_eq!(stats.multiway_joins, 1, "[{label}] {stats:?}");
+    let bound = 2 * (expected + input_rows) as u64;
+    assert!(
+        (expected as u64..=bound).contains(&stats.multiway_peak_rows),
+        "[{label}] expected {expected}..={bound} peak intermediate rows, got {}",
+        stats.multiway_peak_rows
+    );
+    assert_eq!(db.memory_manager().used_bytes(), 0, "[{label}] memory leak");
+    assert_eq!(
+        db.spill_manager().active_file_count(),
+        0,
+        "[{label}] spill leak"
+    );
+    stats
+}
+
+/// W9 (ENG-8 gate): on a skewed RMAT graph the triangle count plans a `MultiwayJoin` by cost
+/// (default `multiway_join = auto`), agrees with the binary plan and the oracle, and its
+/// largest intermediate result stays within `2 × (|output| + Σ|inputs|)`.
+#[test]
+fn w9_rmat_triangles_plan_worst_case_optimal_multiway_join() {
+    let graph = gen_rmat(9, 12, 0x5EED_0009); // 512 vertices, 6,144 edges
+    let (_dir, db) = open_graph_db(&graph, "w9_wcoj");
+    let (expected, _) = oracle_w9_triangles_and_lcc(&graph);
+    let edges = undirected_edge_count(&graph);
+    assert!(expected > 0);
+    let sql = format!(
+        "WITH {UE} SELECT COUNT(*) FROM ue e1
+         JOIN ue e2 ON e2.a = e1.b
+         JOIN ue e3 ON e3.a = e1.a AND e3.b = e2.b"
+    );
+    for workers in [1, 4] {
+        let stats = run_wcoj_count(
+            &db,
+            &format!("w9 workers={workers}"),
+            &[&format!("SET worker_threads = {workers}")],
+            &sql,
+            expected,
+            3 * edges,
+        );
+        assert_eq!(stats.multiway_partitions, 0, "fits in memory");
+    }
+
+    // Forced hash-partitioned spill gives the same count.
+    let stats = run_wcoj_count(
+        &db,
+        "w9 spill",
+        &[
+            "SET worker_threads = 4",
+            "SET statement_memory_limit_bytes = 131072",
+        ],
+        &sql,
+        expected,
+        3 * edges,
+    );
+    assert!(stats.multiway_partitions > 1, "{stats:?}");
+    assert!(stats.bytes_spilled > 0, "{stats:?}");
+
+    // The binary plan agrees, and `off` keeps it.
+    let mut s = SqlSession::new(Arc::clone(&db));
+    s.execute("SET multiway_join = off").unwrap();
+    assert!(!explain_text(&mut s, &format!("EXPLAIN {sql}")).contains("MultiwayJoin"));
+    assert_eq!(
+        query_rows(s.execute(&sql).unwrap()),
+        vec![vec![Value::Int64(expected)]]
+    );
+    assert_eq!(s.last_exec_stats().multiway_joins, 0);
+}
+
+/// X7: 4-cycle and 4-clique counts through `MultiwayJoin` (oriented with pushed variable
+/// predicates), in RAM and forced hash-partitioned spill, with 1 and 4 workers.
+#[test]
+fn x7_four_cycles_and_four_cliques_with_multiway_join() {
+    let four_cycles = format!(
+        "WITH {UE}, und AS (SELECT a AS u, b AS v FROM ue UNION ALL SELECT b, a FROM ue)
+         SELECT COUNT(*) FROM und e1
+         JOIN und e2 ON e2.u = e1.v
+         JOIN und e3 ON e3.u = e2.v
+         JOIN und e4 ON e4.u = e3.v AND e4.v = e1.u
+         WHERE e1.u < e1.v AND e1.u < e2.v AND e1.u < e3.v AND e1.v < e3.v"
+    );
+    let four_cliques = format!(
+        "WITH {UE} SELECT COUNT(*) FROM ue e1
+         JOIN ue e2 ON e2.a = e1.a
+         JOIN ue e3 ON e3.a = e1.a
+         JOIN ue e4 ON e4.a = e1.b AND e4.b = e2.b
+         JOIN ue e5 ON e5.a = e1.b AND e5.b = e3.b
+         JOIN ue e6 ON e6.a = e2.b AND e6.b = e3.b
+         WHERE e1.b < e2.b AND e2.b < e3.b"
+    );
+    let mut graphs = standard_graphs();
+    graphs.push(gen_rmat(7, 10, 0x5EED_0007)); // 128 vertices, 1,280 edges
+    for graph in graphs {
+        let (_dir, db) = open_graph_db(&graph, "x7");
+        let cycles = oracle_four_cycles(&graph);
+        let cliques = oracle_four_cliques(&graph);
+        match graph.name.as_str() {
+            // K10: choose 4 vertices, 3 distinct 4-cycles each; C(10, 4) 4-cliques.
+            "complete_K10" => assert_eq!((cycles, cliques), (630, 210)),
+            "path_16" | "star_15" => assert_eq!((cycles, cliques), (0, 0)),
+            "grid_4x5" => assert_eq!((cycles, cliques), (12, 0)),
+            _ => {}
+        }
+        let edges = undirected_edge_count(&graph);
+        for (name, sql, expected, input_rows) in [
+            ("four_cycles", &four_cycles, cycles, 4 * 2 * edges),
+            ("four_cliques", &four_cliques, cliques, 6 * edges),
+        ] {
+            for workers in [1, 4] {
+                let label = format!("{} {name} workers={workers}", graph.name);
+                run_wcoj_count(
+                    &db,
+                    &label,
+                    &[
+                        "SET multiway_join = on",
+                        &format!("SET worker_threads = {workers}"),
+                    ],
+                    sql,
+                    expected,
+                    input_rows,
+                );
+                let stats = run_wcoj_count(
+                    &db,
+                    &format!("{label} spill"),
+                    &[
+                        "SET multiway_join = on",
+                        &format!("SET worker_threads = {workers}"),
+                        "SET statement_memory_limit_bytes = 65536",
+                    ],
+                    sql,
+                    expected,
+                    input_rows,
+                );
+                if graph.edges.len() > 1000 {
+                    assert!(stats.multiway_partitions > 1, "[{label}] {stats:?}");
+                }
+            }
+        }
+    }
+}
+
+/// X6: multi-source BFS with `UINT64` bitsets: source `i` owns bit `1 << i`; walks propagate
+/// bitsets, `BIT_OR` merges them per vertex, and `&`, `|`, `~` and `bit_count` read them.
+#[test]
+fn x6_multi_source_bfs_with_uint64_bitsets() {
+    const MAX_HOPS: i64 = 6;
+    for graph in standard_graphs() {
+        let (_dir, db) = open_recursive_graph_db(&graph, "x6");
+        let k = graph.nodes.len().min(64);
+        let sources: Vec<i64> = (0..k)
+            .map(|i| graph.nodes[i * graph.nodes.len() / k])
+            .collect();
+        let values: Vec<String> = sources
+            .iter()
+            .enumerate()
+            .map(|(i, s)| format!("({i}, {s})"))
+            .collect();
+        let sql = format!(
+            "WITH RECURSIVE f(v, lvl, bits) AS (
+                 SELECT s, 0, CAST(1 AS UINT64) << i FROM (VALUES {}) AS src(i, s)
+                 UNION
+                 SELECT e.dst, f.lvl + 1, f.bits FROM f JOIN edges e ON e.src = f.v
+                 WHERE f.lvl < {MAX_HOPS}
+             ),
+             m AS (
+                 SELECT v, BIT_OR(bits) AS reach,
+                        COALESCE(BIT_OR(bits) FILTER (WHERE lvl <= 2), CAST(0 AS UINT64)) AS near
+                 FROM f GROUP BY v
+             )
+             SELECT v, reach, bit_count(reach), near, bit_count(reach & ~near),
+                    (reach & CAST(3 AS UINT64)) = CAST(3 AS UINT64),
+                    reach | near = reach
+             FROM m",
+            values.join(", ")
+        );
+
+        // Oracle: source `i` reaches `v` within `h` hops iff its BFS distance is at most `h`.
+        let mut reach: BTreeMap<i64, (u64, u64)> = BTreeMap::new();
+        for (i, &s) in sources.iter().enumerate() {
+            for (v, d) in distances(&graph, s) {
+                let slot = reach.entry(v).or_default();
+                if d <= MAX_HOPS {
+                    slot.0 |= 1u64 << i;
+                }
+                if d <= 2 {
+                    slot.1 |= 1u64 << i;
+                }
+            }
+        }
+        let expected: Vec<Vec<Value>> = reach
+            .into_iter()
+            .filter(|(_, (r, _))| *r != 0)
+            .map(|(v, (r, n))| {
+                vec![
+                    Value::Int64(v),
+                    Value::UInt64(r),
+                    Value::Int64(i64::from(r.count_ones())),
+                    Value::UInt64(n),
+                    Value::Int64(i64::from((r & !n).count_ones())),
+                    Value::Bool(r & 3 == 3),
+                    Value::Bool(true),
+                ]
+            })
+            .collect();
+        run_query_matrix(&db, &graph.name, "x6_ms_bfs_bitsets", &sql, &expected);
+    }
+}

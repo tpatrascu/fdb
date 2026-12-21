@@ -184,6 +184,7 @@ impl SqlSession {
         let catalog = temp_store::SessionCatalog {
             db: &self.db,
             temp: self.temp.as_deref(),
+            multiway_join: self.settings.multiway_join(),
         };
         let mut statement = crate::stack::preparing(self.db.memory_manager(), || {
             let bound = binder::parse_session(&catalog, sql)?;

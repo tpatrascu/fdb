@@ -839,6 +839,7 @@ impl MirExpr {
                     UnaryOp::Neg => format!("-({e})"),
                     UnaryOp::Pos => format!("+({e})"),
                     UnaryOp::Not => format!("NOT ({e})"),
+                    UnaryOp::BitwiseNot => format!("~({e})"),
                 }
             }
             MirExpr::Binary {
@@ -858,24 +859,7 @@ impl MirExpr {
                 format!("({})", parts.join(&format!(" {sym} ")))
             }
             MirExpr::Binary { left, op, right } => {
-                let sym = match op {
-                    BinaryOp::Add | BinaryOp::TsAdd => "+",
-                    BinaryOp::Sub | BinaryOp::TsSub | BinaryOp::TsDiff => "-",
-                    BinaryOp::Mul => "*",
-                    BinaryOp::Div => "/",
-                    BinaryOp::Mod => "%",
-                    BinaryOp::Eq => "=",
-                    BinaryOp::Ne => "!=",
-                    BinaryOp::Lt => "<",
-                    BinaryOp::Le => "<=",
-                    BinaryOp::Gt => ">",
-                    BinaryOp::Ge => ">=",
-                    BinaryOp::IsDistinctFrom => "IS DISTINCT FROM",
-                    BinaryOp::IsNotDistinctFrom => "IS NOT DISTINCT FROM",
-                    BinaryOp::And => "AND",
-                    BinaryOp::Or => "OR",
-                    BinaryOp::Concat => "||",
-                };
+                let sym = op.symbol();
                 format!(
                     "({} {sym} {})",
                     left.fmt_with_cols(cols),
@@ -1206,6 +1190,20 @@ pub enum RelNode {
         /// Optional recognized temporal band or ASOF predecessor join predicate.
         range_pred: Option<RangeJoinPred>,
     },
+    /// Worst-case optimal inner equi-join of three or more inputs over a cyclic core (ENG-8),
+    /// evaluated by Generic Join over lazily built tries. Output is every input's columns,
+    /// concatenated in input order. Chosen only by `opt::join_order::select_multiway_joins`.
+    MultiwayJoin {
+        inputs: Vec<NodeId>,
+        /// Join variables in evaluation order. Each lists the input columns bound to it (at
+        /// least two inputs per variable); all of them are equal in every output row.
+        vars: Vec<Vec<ColId>>,
+        /// Comparisons between bound variables, checked inside the attribute loops as soon as
+        /// both sides are bound (for example `a < b` on oriented edges).
+        var_predicates: Vec<MirExpr>,
+        /// Remaining predicates over the output row.
+        residual: Vec<MirExpr>,
+    },
 
     // --- Non-Linear / Stateful ---
     Aggregate {
@@ -1271,6 +1269,7 @@ impl RelNode {
             | RelNode::TopK { input, .. } => vec![*input],
             RelNode::UnionAll { inputs, .. } => inputs.clone(),
             RelNode::Join { left, right, .. } => vec![*left, *right],
+            RelNode::MultiwayJoin { inputs, .. } => inputs.clone(),
             RelNode::RecursiveGroup { members } => members
                 .iter()
                 .flat_map(|m| m.anchors.iter().chain(m.steps.iter()).copied())
@@ -1305,7 +1304,7 @@ impl RelNode {
                     *input = new;
                 }
             }
-            RelNode::UnionAll { inputs, .. } => {
+            RelNode::UnionAll { inputs, .. } | RelNode::MultiwayJoin { inputs, .. } => {
                 for i in inputs {
                     if *i == old {
                         *i = new;
@@ -1550,6 +1549,10 @@ impl PlanGraph {
                 | RelNode::TopK { input, .. } => schemas[input.0 as usize].clone(),
                 RelNode::Project { exprs, .. } => exprs.iter().map(|(c, _)| *c).collect(),
                 RelNode::UnionAll { output_cols, .. } => output_cols.clone(),
+                RelNode::MultiwayJoin { inputs, .. } => inputs
+                    .iter()
+                    .flat_map(|i| schemas[i.0 as usize].iter().copied())
+                    .collect(),
                 RelNode::RecursiveGroup { .. } => Vec::new(),
                 RelNode::RecursiveOutput { cols, .. } => cols.clone(),
                 RelNode::Join {
@@ -1640,7 +1643,7 @@ impl PlanGraph {
                 | RelNode::TopK { input, .. } => {
                     *input = id_map[input.0 as usize].unwrap();
                 }
-                RelNode::UnionAll { inputs, .. } => {
+                RelNode::UnionAll { inputs, .. } | RelNode::MultiwayJoin { inputs, .. } => {
                     for i in inputs {
                         *i = id_map[i.0 as usize].unwrap();
                     }
@@ -1974,6 +1977,37 @@ impl PlanGraph {
                 let _ = writeln!(out, "{rc_str}{est_str}]");
                 self.fmt_node(out, *left, indent + 1, meta, ref_counts, printed_shared);
                 self.fmt_node(out, *right, indent + 1, meta, ref_counts, printed_shared);
+            }
+            RelNode::MultiwayJoin {
+                inputs,
+                vars,
+                var_predicates,
+                residual,
+            } => {
+                let vs: Vec<String> = vars
+                    .iter()
+                    .map(|cols| {
+                        let names: Vec<String> = cols.iter().map(|&c| fmt_col(c)).collect();
+                        format!("{{{}}}", names.join("="))
+                    })
+                    .collect();
+                let _ = write!(
+                    out,
+                    "{pad}{id}: MultiwayJoin [inputs={}, vars=[{}]",
+                    inputs.len(),
+                    vs.join(", ")
+                );
+                for (label, preds) in [("var_predicates", var_predicates), ("residual", residual)] {
+                    if !preds.is_empty() {
+                        let ps: Vec<String> =
+                            preds.iter().map(|r| r.fmt_with_cols(&self.cols)).collect();
+                        let _ = write!(out, ", {label}=[{}]", ps.join(" AND "));
+                    }
+                }
+                let _ = writeln!(out, "{rc_str}{est_str}]");
+                for &input in inputs {
+                    self.fmt_node(out, input, indent + 1, meta, ref_counts, printed_shared);
+                }
             }
             RelNode::Aggregate {
                 input,

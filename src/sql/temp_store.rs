@@ -518,6 +518,8 @@ impl TempTxnJournal {
 pub(crate) struct SessionCatalog<'a> {
     pub db: &'a Database,
     pub temp: Option<&'a SessionTempStore>,
+    /// The session's `multiway_join` setting, read by the optimizer (ENG-8).
+    pub multiway_join: crate::sql::settings::MultiwayJoinMode,
 }
 impl Deref for SessionCatalog<'_> {
     type Target = Database;
@@ -527,7 +529,11 @@ impl Deref for SessionCatalog<'_> {
 }
 impl<'a> SessionCatalog<'a> {
     pub fn permanent(db: &'a Database) -> Self {
-        Self { db, temp: None }
+        Self {
+            db,
+            temp: None,
+            multiway_join: Default::default(),
+        }
     }
     pub fn table_id(&self, name: &str) -> Result<TableId> {
         self.temp

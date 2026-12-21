@@ -148,6 +148,15 @@ fn bind_statement_with_ctas(
                     {
                         BoundSetValue::Default
                     }
+                    // Keyword-valued settings accept bare words: `SET multiway_join = off`.
+                    AstExpr::Identifier(ident)
+                        if ident.quote_style.is_none()
+                            && key == crate::sql::settings::SettingKey::MultiwayJoin =>
+                    {
+                        let val = Value::VarChar(ident.value.to_ascii_lowercase());
+                        crate::sql::settings::validate_setting_value(&db.config().exec, key, &val)?;
+                        BoundSetValue::Expr(BoundExpr::Literal(val))
+                    }
                     expr => {
                         let bound = bind_expr_no_scope(expr)?;
                         if !bound.has_params() {

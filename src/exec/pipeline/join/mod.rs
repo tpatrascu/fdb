@@ -502,6 +502,7 @@ mod skew;
 pub use nlj::*;
 mod evaluator;
 mod keyed;
+pub(super) mod sip;
 use evaluator::*;
 pub(super) use keyed::{KeyedLookup, KeyedLookupBacking};
 mod inlj;

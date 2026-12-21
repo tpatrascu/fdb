@@ -880,6 +880,11 @@ pub fn lower_plan_graph_to_circuit<C: CircuitCatalog + ?Sized>(
                     "RecursiveSelfRef escaped its owning RecursiveGroup".into(),
                 ));
             }
+            RelNode::MultiwayJoin { .. } => {
+                return Err(Error::ViewNotIncremental(
+                    "multiway joins are not supported in materialized views".into(),
+                ));
+            }
             RelNode::Apply { .. } => {
                 return Err(Error::ViewNotIncremental(
                     "correlated subquery (Apply) could not be decorrelated".into(),

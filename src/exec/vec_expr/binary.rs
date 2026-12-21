@@ -46,6 +46,7 @@ pub(super) fn eval_unary(op: UnaryOp, val: ColumnarValue) -> Result<ColumnarValu
                 return Ok(ColumnarValue::Array(arr));
             }
             match op {
+                UnaryOp::BitwiseNot => super::bitwise::eval_bitwise_not_array(arr),
                 UnaryOp::Not => match arr.data_type() {
                     ArrowDataType::Boolean => {
                         let b = arr.as_any().downcast_ref::<BooleanArray>().unwrap();

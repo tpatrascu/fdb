@@ -430,6 +430,7 @@ fn execute_plan_inner(
     let catalog = SessionCatalog {
         db,
         temp: temp.map(Arc::as_ref),
+        multiway_join: settings.multiway_join(),
     };
     *last_stats = ExecutionStats::default();
     if !matches!(plan, PhysicalPlan::RollbackTxn)
@@ -1763,6 +1764,12 @@ fn explain_analyze(
             snap.recursive_invariant_builds,
             snap.recursive_inlj_rounds,
             snap.recursive_hash_rounds,
+        ));
+    }
+    if snap.multiway_joins > 0 {
+        text.push_str(&format!(
+            "\nMultiway joins: joins={}, partitions={}, peak_intermediate_rows={}",
+            snap.multiway_joins, snap.multiway_partitions, snap.multiway_peak_rows,
         ));
     }
     Ok(text)

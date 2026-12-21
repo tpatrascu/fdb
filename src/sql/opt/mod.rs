@@ -5,6 +5,7 @@ pub mod decorrelate;
 pub mod join_order;
 pub mod rewrite;
 pub mod stats;
+pub mod wcoj;
 
 use crate::error::Result;
 use crate::sql::ir::PlanGraph;
@@ -17,6 +18,9 @@ pub struct OptimizeConfig {
     pub enable_join_reorder: bool,
     pub enable_access_paths: bool,
     pub validate_each_pass: bool,
+    /// Allow Phase 3c to plan worst-case optimal multiway joins (subject to the session's
+    /// `multiway_join` setting). Off for incremental views, which have no such operator.
+    pub enable_multiway_join: bool,
 }
 
 impl Default for OptimizeConfig {
@@ -26,6 +30,7 @@ impl Default for OptimizeConfig {
             enable_join_reorder: true,
             enable_access_paths: true,
             validate_each_pass: true,
+            enable_multiway_join: true,
         }
     }
 }
@@ -104,6 +109,20 @@ pub fn optimize_with_config(
         let _ = rewrite::pushdown_predicates(&mut graph)?;
         let _ = rewrite::prune_columns(&mut graph)?;
         let _ = rewrite::eliminate_redundant(&mut graph, provider)?;
+        if cfg.validate_each_pass {
+            validate(&graph, false)?;
+        }
+    }
+
+    // Phase 3c: Worst-case optimal multiway joins over cyclic cores (ENG-8)
+    if cfg.enable_join_reorder
+        && cfg.enable_multiway_join
+        && wcoj::select_multiway_joins(&mut graph, provider)?
+    {
+        if cfg.validate_each_pass {
+            validate(&graph, false)?;
+        }
+        let _ = rewrite::prune_columns(&mut graph)?;
         if cfg.validate_each_pass {
             validate(&graph, false)?;
         }

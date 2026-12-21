@@ -118,6 +118,11 @@ pub trait TableStatsProvider {
     fn index_matches(&self, _index: &IndexDef, _probe: &IndexProbe<'_>) -> Option<f64> {
         None
     }
+
+    /// The session's `multiway_join` setting (ENG-8).
+    fn multiway_join_mode(&self) -> crate::sql::settings::MultiwayJoinMode {
+        crate::sql::settings::MultiwayJoinMode::Auto
+    }
 }
 
 /// Key predicate of a candidate index scan.
@@ -188,6 +193,9 @@ impl SessionCatalog<'_> {
 }
 
 impl TableStatsProvider for SessionCatalog<'_> {
+    fn multiway_join_mode(&self) -> crate::sql::settings::MultiwayJoinMode {
+        self.multiway_join
+    }
     fn table_stats(&self, table_id: TableId) -> Option<TableStats> {
         let schema = self.table_schema(table_id).ok()?;
         let indexes = self.list_indexes(table_id).unwrap_or_default();
@@ -723,6 +731,52 @@ pub fn compute_meta(graph: &PlanGraph, provider: &dyn TableStatsProvider) -> Res
                 };
                 dbsp_compat[idx] = merge_compat(&child_compat, join_compat);
             }
+            RelNode::MultiwayJoin {
+                inputs,
+                vars,
+                var_predicates,
+                residual,
+            } => {
+                let rows: Vec<f64> = inputs
+                    .iter()
+                    .map(|i| stats[i.0 as usize].est_rows)
+                    .collect();
+                let rel_vars: Vec<Vec<usize>> = inputs
+                    .iter()
+                    .map(|i| {
+                        let schema = &output_schema[i.0 as usize];
+                        (0..vars.len())
+                            .filter(|&v| vars[v].iter().any(|c| schema.contains(c)))
+                            .collect()
+                    })
+                    .collect();
+                let max_rows = rows.iter().copied().fold(1.0, f64::max);
+                let var_ndv: Vec<f64> = vars
+                    .iter()
+                    .map(|cols| {
+                        cols.iter()
+                            .filter_map(|c| col_stats.get(c).map(|e| e.ndv))
+                            .reduce(f64::max)
+                            .unwrap_or_else(|| max_rows.powf(0.75))
+                    })
+                    .collect();
+                let est = crate::sql::opt::wcoj::estimate_multiway_rows(&rows, &rel_vars, &var_ndv);
+                let mut preds = var_predicates.clone();
+                preds.extend(residual.iter().cloned());
+                let est_rows = if est == 0.0 {
+                    0.0
+                } else {
+                    (est * estimate_filter_selectivity(&preds, est, &[])).max(1.0)
+                };
+                stats[idx] = PlanStats {
+                    est_rows,
+                    est_row_bytes: row_bytes,
+                };
+                unique_keys[idx] = Vec::new();
+                dbsp_compat[idx] = DbspCompat::BatchOnly(
+                    "multiway joins are not supported in materialized views".into(),
+                );
+            }
             RelNode::Aggregate {
                 input,
                 group_by,
@@ -766,6 +820,9 @@ pub fn compute_meta(graph: &PlanGraph, provider: &dyn TableStatsProvider) -> Res
                                 | AggKind::ArgMax
                                 | AggKind::ArrayAgg
                                 | AggKind::StringAgg
+                                | AggKind::BitAnd
+                                | AggKind::BitOr
+                                | AggKind::BitXor
                         )
                 }) {
                     if a.filter.is_some() {
@@ -1148,6 +1205,14 @@ fn node_has_non_deterministic_expr(node: &RelNode) -> bool {
                 || limit.as_ref().is_some_and(MirExpr::is_non_deterministic)
                 || offset.as_ref().is_some_and(MirExpr::is_non_deterministic)
         }
+        RelNode::MultiwayJoin {
+            var_predicates,
+            residual,
+            ..
+        } => var_predicates
+            .iter()
+            .chain(residual)
+            .any(MirExpr::is_non_deterministic),
         RelNode::ViewScan { .. }
         | RelNode::Empty { .. }
         | RelNode::UnionAll { .. }

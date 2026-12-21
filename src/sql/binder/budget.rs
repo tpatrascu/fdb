@@ -113,7 +113,13 @@ fn precedence_class(token: &Token) -> u16 {
             _ => 0,
         },
         Token::Eq | Token::Neq | Token::Lt | Token::LtEq | Token::Gt | Token::GtEq => 1 << 6,
-        Token::StringConcat => 1 << 7,
+        // PostgreSQL gives `||` and the bitwise operators the same "other operator" precedence.
+        Token::StringConcat
+        | Token::Ampersand
+        | Token::Pipe
+        | Token::Sharp
+        | Token::ShiftLeft
+        | Token::ShiftRight => 1 << 7,
         Token::Plus | Token::Minus => 1 << 8,
         Token::Mul | Token::Div | Token::Mod => 1 << 9,
         Token::DoubleColon => 1 << 10,
@@ -175,6 +181,11 @@ fn is_flat(token: &Token, after_operand: bool) -> bool {
         | Token::Div
         | Token::Mod
         | Token::StringConcat
+        | Token::Ampersand
+        | Token::Pipe
+        | Token::Sharp
+        | Token::ShiftLeft
+        | Token::ShiftRight
         | Token::DoubleColon
         | Token::Eq
         | Token::Neq
@@ -614,7 +625,7 @@ mod tests {
 
     #[test]
     fn flat_chains_add_levels_but_no_recursion() {
-        for op in ["AND", "+", "= 1 OR", "|| 'x' ||"] {
+        for op in ["AND", "+", "= 1 OR", "|| 'x' ||", "&", "|", "#", "<<", ">>"] {
             let short = depth(&format!("SELECT a{}", format!(" {op} a").repeat(50)));
             let long = depth(&format!("SELECT a{}", format!(" {op} a").repeat(500)));
             assert!(long.levels >= short.levels + 900, "{op}");
@@ -628,6 +639,8 @@ mod tests {
         assert_eq!(depth("SELECT a + a - a").recursive, one);
         assert_eq!(depth("SELECT a + a * a + a * a").recursive, one + 1);
         assert_eq!(depth("SELECT a OR a AND a = a + a * a").recursive, one + 4);
+        assert_eq!(depth("SELECT a & a | a # a << a >> a || a").recursive, one);
+        assert_eq!(depth("SELECT a & a + a").recursive, one + 1);
     }
 
     #[test]
@@ -636,6 +649,7 @@ mod tests {
             ("(", ")"),
             ("NOT ", ""),
             ("- ", ""),
+            ("~ ", ""),
             ("1 - - ", ""),
             ("a * + ", ""),
             ("abs(", ")"),

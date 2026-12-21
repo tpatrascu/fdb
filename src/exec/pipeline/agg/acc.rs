@@ -1441,6 +1441,7 @@ pub(super) enum ColAggAcc {
     ArgMax(ArgExtremeState),
     ArrayAgg(ArrayAggState),
     StringAgg(StringAggState),
+    Bits(bits::BitAggState),
 }
 
 fn merge_float_sum(dst: &mut Option<Box<ExactFloatSum>>, src: &mut Option<Box<ExactFloatSum>>) {
@@ -1540,6 +1541,9 @@ impl ColAggAcc {
             )),
             AggKind::ArrayAgg => Self::ArrayAgg(ArrayAggState::new(spec)),
             AggKind::StringAgg => Self::StringAgg(StringAggState::new(spec)),
+            AggKind::BitAnd | AggKind::BitOr | AggKind::BitXor => {
+                Self::Bits(bits::BitAggState::new(spec.kind, spec.output_type))
+            }
         }
     }
 
@@ -1568,6 +1572,7 @@ impl ColAggAcc {
             Self::ArgMin(s) | Self::ArgMax(s) => s.push_empty(),
             Self::ArrayAgg(s) => s.push_empty(),
             Self::StringAgg(s) => s.push_empty(),
+            Self::Bits(s) => s.push_empty(),
         }
     }
 
@@ -1606,6 +1611,7 @@ impl ColAggAcc {
                 })?;
                 counts[gid] += 1;
             }
+            (Self::Bits(state), value) => state.add_value(gid, &value)?,
             _ => {
                 return Err(Error::InvalidSchema(
                     "invalid DISTINCT aggregate value type".into(),
@@ -1637,7 +1643,11 @@ impl ColAggAcc {
         }
         if matches!(
             self,
-            Self::ArgMin(_) | Self::ArgMax(_) | Self::ArrayAgg(_) | Self::StringAgg(_)
+            Self::ArgMin(_)
+                | Self::ArgMax(_)
+                | Self::ArrayAgg(_)
+                | Self::StringAgg(_)
+                | Self::Bits(_)
         ) {
             return Ok(false);
         }
@@ -1708,7 +1718,11 @@ impl ColAggAcc {
             }
             Self::Min(ext) => return Ok(ext.update_single(arr.as_ref(), true)),
             Self::Max(ext) => return Ok(ext.update_single(arr.as_ref(), false)),
-            Self::ArgMin(_) | Self::ArgMax(_) | Self::ArrayAgg(_) | Self::StringAgg(_) => {
+            Self::ArgMin(_)
+            | Self::ArgMax(_)
+            | Self::ArrayAgg(_)
+            | Self::StringAgg(_)
+            | Self::Bits(_) => {
                 return Ok(false);
             }
         }
@@ -1960,6 +1974,20 @@ impl ColAggAcc {
                 let val_cv = arg_vals.pop().unwrap();
                 state.update_batch(val_cv, sep_cv, order_vals, gids, n_rows)?;
             }
+            Self::Bits(state) => {
+                let arr = arg_vals
+                    .pop()
+                    .ok_or_else(|| {
+                        Error::InvalidSchema("bitwise aggregate requires an argument".into())
+                    })?
+                    .into_array(n_rows, state.output_type())?;
+                if gids.is_empty() && n_rows > 0 {
+                    return Err(Error::InvalidSchema(
+                        "bitwise aggregate update without group ids".into(),
+                    ));
+                }
+                state.update_from_array(arr.as_ref(), gids)?;
+            }
         }
         Ok(())
     }
@@ -2033,6 +2061,7 @@ impl ColAggAcc {
             (Self::ArgMax(d), Self::ArgMax(s)) => d.merge_slot(dst_gid, s, src_gid, false),
             (Self::ArrayAgg(d), Self::ArrayAgg(s)) => d.merge_slot(dst_gid, s, src_gid)?,
             (Self::StringAgg(d), Self::StringAgg(s)) => d.merge_slot(dst_gid, s, src_gid),
+            (Self::Bits(d), Self::Bits(s)) => d.merge_slot(dst_gid, s, src_gid),
             _ => unreachable!("mismatched ColAggAcc variants"),
         }
         Ok(())
@@ -2084,6 +2113,7 @@ impl ColAggAcc {
             Self::ArgMin(s) | Self::ArgMax(s) => Ok(s.args.into_arrow_array()),
             Self::ArrayAgg(s) => s.into_arrow_array(),
             Self::StringAgg(s) => s.into_arrow_array(),
+            Self::Bits(s) => Ok(s.into_arrow_array()),
         }
     }
 }

@@ -139,6 +139,23 @@ pub(crate) fn inline_single_view_scan(
             RelNode::Negate { input } => RelNode::Negate {
                 input: node_map[input],
             },
+            RelNode::MultiwayJoin {
+                inputs,
+                vars,
+                var_predicates,
+                residual,
+            } => RelNode::MultiwayJoin {
+                inputs: inputs.iter().map(|n| node_map[n]).collect(),
+                vars: vars
+                    .iter()
+                    .map(|cols| cols.iter().map(|&c| map_col(c)).collect())
+                    .collect(),
+                var_predicates: var_predicates
+                    .iter()
+                    .map(|p| p.remap_cols(&col_map))
+                    .collect(),
+                residual: residual.iter().map(|r| r.remap_cols(&col_map)).collect(),
+            },
             RelNode::Join {
                 left,
                 right,

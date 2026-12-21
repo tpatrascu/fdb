@@ -447,6 +447,7 @@ pub(super) fn scalar_func_has_valid_arity(func: ScalarFunc, count: usize) -> boo
         | ScalarFunc::Floor
         | ScalarFunc::Ceil
         | ScalarFunc::Sign
+        | ScalarFunc::BitCount
         | ScalarFunc::Degrees
         | ScalarFunc::Radians
         | ScalarFunc::Cardinality
@@ -525,6 +526,10 @@ pub(super) fn eval_scalar_func(
         ScalarFunc::Sign => {
             let v = args[0].eval_non_empty(batch, params)?;
             eval_sign(v)
+        }
+        ScalarFunc::BitCount => {
+            let v = args[0].eval_non_empty(batch, params)?;
+            super::bitwise::eval_bit_count(v)
         }
         ScalarFunc::Round | ScalarFunc::Trunc => {
             let v = args[0].eval_non_empty(batch, params)?;
@@ -868,7 +873,7 @@ fn eval_nullif(a: ColumnarValue, b: ColumnarValue, len: usize) -> Result<Columna
     }
 }
 
-fn replace_null_buffer(arr: &dyn Array, nulls: Option<NullBuffer>) -> ArrayRef {
+pub(super) fn replace_null_buffer(arr: &dyn Array, nulls: Option<NullBuffer>) -> ArrayRef {
     match arr.data_type() {
         ArrowDataType::Boolean => {
             let a = arr.as_any().downcast_ref::<BooleanArray>().unwrap();

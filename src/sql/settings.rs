@@ -21,6 +21,7 @@ pub const MIN_STATEMENT_MEMORY_LIMIT_BYTES: usize = 64 * 1024;
 pub enum SettingKey {
     MaxRecursionRounds,
     MaxRecursionRows,
+    MultiwayJoin,
     RandomSeed,
     RecursiveLazyBuildThreshold,
     StatementMemoryLimitBytes,
@@ -29,9 +30,10 @@ pub enum SettingKey {
 
 impl SettingKey {
     /// All supported settings in canonical alphabetical order (used by `SHOW ALL`).
-    pub const ALL: [SettingKey; 6] = [
+    pub const ALL: [SettingKey; 7] = [
         SettingKey::MaxRecursionRounds,
         SettingKey::MaxRecursionRows,
+        SettingKey::MultiwayJoin,
         SettingKey::RandomSeed,
         SettingKey::RecursiveLazyBuildThreshold,
         SettingKey::StatementMemoryLimitBytes,
@@ -43,6 +45,7 @@ impl SettingKey {
         match name.to_ascii_lowercase().as_str() {
             "max_recursion_rounds" => Ok(Self::MaxRecursionRounds),
             "max_recursion_rows" => Ok(Self::MaxRecursionRows),
+            "multiway_join" => Ok(Self::MultiwayJoin),
             "random_seed" => Ok(Self::RandomSeed),
             "recursive_lazy_build_threshold" => Ok(Self::RecursiveLazyBuildThreshold),
             "statement_memory_limit_bytes" => Ok(Self::StatementMemoryLimitBytes),
@@ -57,6 +60,7 @@ impl SettingKey {
         match self {
             Self::MaxRecursionRounds => "max_recursion_rounds",
             Self::MaxRecursionRows => "max_recursion_rows",
+            Self::MultiwayJoin => "multiway_join",
             Self::RandomSeed => "random_seed",
             Self::RecursiveLazyBuildThreshold => "recursive_lazy_build_threshold",
             Self::StatementMemoryLimitBytes => "statement_memory_limit_bytes",
@@ -71,6 +75,10 @@ impl SettingKey {
             }
             Self::MaxRecursionRows => {
                 "Maximum cumulative rows produced per WITH RECURSIVE evaluation (0 = unlimited)."
+            }
+            Self::MultiwayJoin => {
+                "Worst-case optimal multiway join for cyclic inner joins: 'auto' (cost-based), \
+                 'on' (always for a cyclic core of 3+ inputs) or 'off' (binary joins only)."
             }
             Self::RandomSeed => {
                 "Optional deterministic PRNG seed in [-1.0, 1.0] (NULL = unseeded)."
@@ -90,11 +98,32 @@ impl SettingKey {
 
     /// Whether changing this setting can invalidate cached physical plans.
     ///
-    /// No setting affects planning: `recursive_lazy_build_threshold` is read at each round
-    /// boundary by the recursion driver, which carries both join modes in the plan. A future
-    /// planner-affecting setting returns `true` here so `PreparedStatement` invalidates.
+    /// Only `multiway_join` steers the optimizer. `recursive_lazy_build_threshold` is read at
+    /// each round boundary by the recursion driver, which carries both join modes in the plan.
     pub const fn affects_planning(self) -> bool {
-        false
+        matches!(self, Self::MultiwayJoin)
+    }
+}
+
+/// When the optimizer may replace a cyclic inner-join core by a `MultiwayJoin` (ENG-8).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MultiwayJoinMode {
+    /// Choose it when its AGM-bounded cost beats the best binary plan.
+    #[default]
+    Auto,
+    /// Always use it for a cyclic core of three or more inputs.
+    On,
+    /// Never use it.
+    Off,
+}
+
+impl MultiwayJoinMode {
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::On => "on",
+            Self::Off => "off",
+        }
     }
 }
 
@@ -103,6 +132,7 @@ impl SettingKey {
 pub enum SettingValue {
     MaxRecursionRounds(usize),
     MaxRecursionRows(u64),
+    MultiwayJoin(MultiwayJoinMode),
     RandomSeed(Option<f64>),
     RecursiveLazyBuildThreshold(f64),
     StatementMemoryLimitBytes(usize),
@@ -116,6 +146,7 @@ impl SettingValue {
                 i64::try_from(n).map_or(Value::UInt64(n as u64), Value::Int64)
             }
             Self::MaxRecursionRows(n) => i64::try_from(n).map_or(Value::UInt64(n), Value::Int64),
+            Self::MultiwayJoin(m) => Value::VarChar(m.name().into()),
             Self::RandomSeed(Some(f)) => Value::Float64(f),
             Self::RandomSeed(None) => Value::Null,
             Self::RecursiveLazyBuildThreshold(f) => Value::Float64(f),
@@ -131,6 +162,7 @@ impl SettingValue {
         match self {
             Self::MaxRecursionRounds(n) => Value::VarChar(n.to_string()),
             Self::MaxRecursionRows(n) => Value::VarChar(n.to_string()),
+            Self::MultiwayJoin(m) => Value::VarChar(m.name().into()),
             Self::RandomSeed(Some(f)) => Value::VarChar(f.to_string()),
             Self::RandomSeed(None) => Value::Null,
             Self::RecursiveLazyBuildThreshold(f) => Value::VarChar(f.to_string()),
@@ -201,6 +233,7 @@ impl SettingBounds {
         match key {
             SettingKey::MaxRecursionRounds => SettingValue::MaxRecursionRounds(self.rounds),
             SettingKey::MaxRecursionRows => SettingValue::MaxRecursionRows(self.rows),
+            SettingKey::MultiwayJoin => SettingValue::MultiwayJoin(MultiwayJoinMode::Auto),
             SettingKey::RandomSeed => SettingValue::RandomSeed(None),
             SettingKey::RecursiveLazyBuildThreshold => {
                 SettingValue::RecursiveLazyBuildThreshold(self.lazy_build_threshold)
@@ -231,6 +264,24 @@ impl SettingBounds {
             SettingKey::MaxRecursionRows => {
                 let n = parse_non_negative_u64(key, raw)?;
                 Ok(SettingValue::MaxRecursionRows(n))
+            }
+            SettingKey::MultiwayJoin => {
+                let mode = match raw {
+                    Value::Bool(true) => Some(MultiwayJoinMode::On),
+                    Value::Bool(false) => Some(MultiwayJoinMode::Off),
+                    Value::VarChar(s) => match s.trim().to_ascii_lowercase().as_str() {
+                        "auto" => Some(MultiwayJoinMode::Auto),
+                        "on" | "true" => Some(MultiwayJoinMode::On),
+                        "off" | "false" => Some(MultiwayJoinMode::Off),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                mode.map(SettingValue::MultiwayJoin).ok_or_else(|| {
+                    Error::SqlExec(format!(
+                        "invalid value {raw:?} for setting 'multiway_join': expected 'auto', 'on' or 'off'"
+                    ))
+                })
             }
             SettingKey::RandomSeed => {
                 if matches!(raw, Value::Null) {
@@ -498,6 +549,13 @@ impl SessionSettings {
     pub fn max_recursion_rows(&self) -> u64 {
         match self.get(SettingKey::MaxRecursionRows) {
             SettingValue::MaxRecursionRows(n) => n,
+            _ => unreachable!(),
+        }
+    }
+
+    pub fn multiway_join(&self) -> MultiwayJoinMode {
+        match self.get(SettingKey::MultiwayJoin) {
+            SettingValue::MultiwayJoin(m) => m,
             _ => unreachable!(),
         }
     }

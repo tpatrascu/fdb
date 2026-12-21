@@ -7,7 +7,8 @@
 //! round count), ENG-3 (per-round overhead on a 100,000-round path) and ENG-4 (the lazy-build
 //! rule against always hashing and always probing: a short local traversal probes the index
 //! without building the hash table, a multi-source traversal switches to it, and the configured
-//! θ stays near the faster fixed strategy). A failed gate makes the exit status nonzero.
+//! θ stays near the faster fixed strategy). RMAT W9 also checks the ENG-8 multiway plan and
+//! peak intermediate row bound. A failed gate makes the exit status nonzero.
 //!
 //! Before creating any file it refuses scales whose estimated footprint exceeds half of the
 //! available memory or half of the free disk space under `$TMPDIR`. Its directory is removed on
@@ -367,19 +368,22 @@ struct Measured {
     stats: ExecutionStats,
 }
 
-fn run_query(s: &mut SqlSession, sql: &str) -> Result<Measured> {
+fn run_query(s: &mut SqlSession, sql: &str) -> Result<(Measured, SqlResult)> {
     let started = Instant::now();
     let result = s.execute(sql)?;
     let wall = started.elapsed();
-    let rows = match result {
+    let rows = match &result {
         SqlResult::Query { rows, .. } => rows.len(),
         _ => 0,
     };
-    Ok(Measured {
-        rows,
-        wall,
-        stats: s.last_exec_stats(),
-    })
+    Ok((
+        Measured {
+            rows,
+            wall,
+            stats: s.last_exec_stats(),
+        },
+        result,
+    ))
 }
 
 fn print_header() {
@@ -533,6 +537,40 @@ struct Gate {
     name: &'static str,
     passed: bool,
     detail: String,
+}
+
+/// W9 emits one aggregate row. The join output size is its triangle count.
+fn gate_eng8(
+    s: &mut SqlSession,
+    sql: &str,
+    result: &SqlResult,
+    stats: &ExecutionStats,
+    edges: usize,
+) -> Result<Gate> {
+    let triangles = if let SqlResult::Query { rows, .. } = result
+        && let [row] = rows.as_slice()
+        && let [Value::Int64(count)] = row.as_slice()
+        && *count >= 0
+    {
+        *count as u64
+    } else {
+        return Err(fdb::Error::SqlExec(
+            "expected a single W9 triangle count".into(),
+        ));
+    };
+    let plan = s.execute(&format!("EXPLAIN {sql}"))?;
+    let multiway = matches!(plan, SqlResult::Query { rows, .. }
+        if rows.iter().any(|row| matches!(row.first(), Some(Value::VarChar(line)) if line.contains("MultiwayJoin"))));
+    let bound = triangles.saturating_add(edges as u64).saturating_mul(2);
+    let peak = stats.multiway_peak_rows;
+    Ok(Gate {
+        name: "ENG-8 RMAT W9",
+        passed: multiway && stats.multiway_joins > 0 && peak >= triangles && peak <= bound,
+        detail: format!(
+            "MultiwayJoin={multiway}, joins={}, triangles={triangles}, edges={edges}, peak rows={peak}, bound={bound}",
+            stats.multiway_joins
+        ),
+    })
 }
 
 /// ENG-1: hoisted invariant builds stay constant as a path traversal's rounds grow 4x.
@@ -749,8 +787,11 @@ fn run(o: &Options, base: &Path) -> Result<Vec<Gate>> {
         s.execute(&format!("SET recursive_lazy_build_threshold = {}", o.theta))?;
         for q in &main_queries {
             if let Some(sql) = workload_sql(q) {
-                let m = run_query(&mut s, sql)?;
+                let (m, result) = run_query(&mut s, sql)?;
                 print_row(q, &m);
+                if o.topology == Topology::Rmat && q.as_str() == "w9" {
+                    gates.push(gate_eng8(&mut s, sql, &result, &m.stats, g.edges.len())?);
+                }
             }
         }
         if wants("eng4") {

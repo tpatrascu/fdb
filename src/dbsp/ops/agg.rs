@@ -104,9 +104,15 @@ impl AggAccState {
                 non_null: 0,
             },
             AggKind::Min | AggKind::Max => Self::Extremum { cached: None },
-            AggKind::ArgMin | AggKind::ArgMax | AggKind::ArrayAgg | AggKind::StringAgg => {
+            AggKind::ArgMin
+            | AggKind::ArgMax
+            | AggKind::ArrayAgg
+            | AggKind::StringAgg
+            | AggKind::BitAnd
+            | AggKind::BitOr
+            | AggKind::BitXor => {
                 unreachable!(
-                    "ARG_MIN/ARG_MAX/ARRAY_AGG/STRING_AGG are rejected by validate_dbsp_plan until G7"
+                    "ARG_MIN/ARG_MAX/ARRAY_AGG/STRING_AGG/BIT_* are rejected by validate_dbsp_plan until G7"
                 )
             }
         }

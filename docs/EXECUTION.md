@@ -282,6 +282,7 @@ All pipeline sources implement `PipelineSource` ([pipeline/mod.rs](../src/exec/p
 
 | `SourceDesc` | Runtime Struct | `max_parallelism` | Key Behaviour |
 | :--- | :--- | :--- | :--- |
+| `MultiwayJoin` | `MultiwayJoinSource` | Up to `worker_threads` | Intersects keys of spooled cyclic inputs, dividing work by first-variable runs or spill cells |
 | `PaxScan` | `PaxMorselSource` | `1` if `selective_limit_hint`, else `morsels.len().max(1)` | Parallel `RowId` morsel table scan with `ColumnPredicate` pushdown and residual `VecExpr` filters |
 | `IndexScan` | `IndexScanSource` | `1` | Secondary B+ tree range scan + projected PAX point lookups + MVCC recheck + residual filters |
 | `ViewScan` | `SpineScanSource` | `1` | Clones an immutable `SpineSnapshot` lock-free, streams `PositiveWeightExpander` batches from memory/disk runs, checks drop/recreate registration stamp, optional `VecExpr` filter |
@@ -453,6 +454,14 @@ Streaming probe operator (no build stage) that probes a secondary B+ tree index 
 - Otherwise buffers matched `(cand_l, compact_rows)` up to `chunk_size`, converts to `RecordBatch`, applies `right_widen_exprs` and `right_filters` vectorially, evaluates `residual_on`, and emits chunks.
 - Supports `Inner`, `Cross`, `Left`, `Semi`, `Anti`, `Single`, and `Mark { is_in: false }`; rejects `Full` and `Mark { is_in: true }` with `Error::Unsupported`. Parallel-safe (`supports_parallel() == true`).
 
+### Cyclic joins with [`MultiwayJoinSource`](../src/exec/pipeline/multiway_join.rs)
+
+A multiway join reads its inputs from sealed spools. It drops rows with null join keys, maps signed integers to order-preserving 64-bit keys, keeps unsigned keys unchanged and interns canonical bytes for other supported domains. Each input sorts by its subset of the chosen variable order. A trie node is a range of rows with the same prefix.
+
+At each depth the smallest candidate range proposes distinct values. The other inputs holding the variable must all contain each proposed value. Comparisons such as `a < b` narrow the candidates as soon as the other variable is bound. Small ranges use binary search. For ranges of at least 64 rows a worker can build a child hash table on demand, subject to the query memory budget. At a complete binding the operator gathers the product of matching row ranges in batches with Arrow `take`, preserving duplicate rows.
+
+In memory, workers claim chunks of runs of the first variable. Under pressure, HyperCube partitioning hashes up to three variables into a grid. For a triangle, partitioning on just `a` would leave all of `S(b,c)` in every partition. Using both `a` and `b` lets every input split on a variable it holds. A radix writer stores each row in one stripe. A worker loading a cell checks the remaining grid coordinates present in that input, so each complete binding belongs to exactly one cell. Inputs with no grid variable are shared. The operator limits the number of stripe readers and concurrent cells according to available memory. If a cell cannot fit during loading, the worker splits each coordinate on one more hash bit and reads the finer cells from the same files. No output has escaped from the failed load. After five subdivisions an oversized cell still raises a memory error, for example when many rows share identical keys.
+
 ---
 
 ## Pipeline Breakers (Aggregates, Distinct, Sort, TopK, Window, and CTE Spools)
@@ -488,9 +497,12 @@ Every breaker sink implements `PipelineSink` ([pipeline/mod.rs](../src/exec/pipe
 | `Sum` (`Float64`) | Optional exact floating subtotal per group | Deduplicates coerced `Float64` bit patterns | `Float64`; rounds the exact subtotal to nearest with ties to even |
 | `Avg` | `int_sums: Vec<i128>`, optional exact floating subtotal per group, `counts: Vec<u64>` | Deduplicates typed arguments | `Float64`; converts each subtotal to `f64`, adds them, then divides by the count as `f64`; `NULL` if `count == 0` |
 | `Min` / `Max` | `ExtremeCol` (typed per `DataType`) | Same as non-distinct | Same as input; floats compared via `f32::total_cmp` / `f64::total_cmp` |
+| `BitAnd` / `BitOr` / `BitXor` | [`BitAggState`](../src/exec/pipeline/agg/bits.rs) holds a 64-bit pattern and a seen flag per group | Only XOR needs deduplication | One nullable partial of the original integer type. Replay applies the same fold. |
 | `ArgMin` / `ArgMax` | `ArgExtremeState` (`best_key: ExtremeCol`, `best_arg: ExtremeCol`) | Rejected | Output type of `arg`; ignores `NULL` keys; ties on equal `key` break deterministically by smallest `arg` (`NULL` last); spills and merges via 2-column `(best_key, best_arg)` partials |
 | `ArrayAgg` | `ArrayAggState` (per-group `(Value, sort_key)` bags + tracked byte sizes) | Deduplicates finalized elements via canonical join key | `List` of `arg` type (depth `<= 4`); retains `NULL` elements; `ORDER BY` appends ENG-11 value tie-breaker; spills/combines via `BinaryViewArray` partial bags prefixed by a 12-byte `[count: u32 LE, payload_bytes: u64 LE]` header sized with exact single-block `with_fixed_block_size` for O(1) replay admission |
 | `StringAgg` | `StringAggState` (per-group `(val, sep, sort_key)` bags + tracked byte sizes) | Deduplicates finalized values | `VarChar`; ignores rows with `NULL` value or separator; `ORDER BY` appends ENG-11 value tie-breaker; spills/combines via the same 12-byte-header `BinaryViewArray` partial bag layout |
+
+`BOOL_AND` and `EVERY` use Boolean minimum. `BOOL_OR` uses Boolean maximum. The ordinary extremum partials handle parallel merges and spilling. Both Boolean and bitwise aggregates ignore null inputs and return null when no value was seen.
 
 - **Per-aggregate `FILTER (WHERE ...)`**: Each `VecAggSpec` carries an optional `filter: Option<VecExpr>`. Before evaluating an aggregate's argument expressions, the sink evaluates `filter` into an active-row mask and runs the argument expressions only on rows where `filter` is `TRUE`, while preserving empty-filter groups via group-presence tracking.
 
@@ -499,7 +511,7 @@ Every breaker sink implements `PipelineSink` ([pipeline/mod.rs](../src/exec/pipe
 - **Parallel pre-aggregation and partial-aggregate spilling**:
   - Workers pre-aggregate locally and spill under memory pressure. For queries with DISTINCT argument sets, worker state can also spill when the combined table cannot admit its growth.
   - Ordinary aggregate partials partition by group. The partial schema stores an `i128` subtotal as `(hi: Int64, lo: UInt64)` and an exact floating subtotal as a compact `BinaryView`. Group-presence partials preserve groups whose DISTINCT arguments are all `NULL`.
-  - DISTINCT COUNT, SUM, and AVG keep one key per group, aggregate position, and non-NULL normalized argument. Spill partitions by that full key, so a hot group can span several partitions. Replay deduplicates each partition, reduces the unique arguments to ordinary partials, then merges all partials by group. Grouped and ungrouped queries can mix these DISTINCT aggregates with ordinary aggregates.
+  - DISTINCT COUNT, SUM, AVG and BIT_XOR keep one key per group, aggregate position, and non-NULL normalized argument. Spill partitions by that full key, so a hot group can span several partitions. Replay deduplicates each partition, reduces the unique arguments to ordinary partials, then merges all partials by group. Grouped and ungrouped queries can mix these DISTINCT aggregates with ordinary aggregates.
   - A drain converts the whole table when the conversion fits, and otherwise one range of groups at a time. The memory of the dropped key index pays for the conversion before the drain asks for more. What is left over is lent to the gather and the radix writer, so competing workers cannot take it and cut the output into tiny blocks.
   - Unsorted aggregate spill streams retain a 16-byte location per block in memory. Their files use the same Format v1 index layout as other runs.
   - Oversized replay partitions use up to `MAX_AGG_SPILL_DEPTH` (4) radix splits, then isolate keys if needed to fit the budget. The replay table's charge funds each split: it moves into the split's workspace when the table is dropped, before the partition is read, so a competing query cannot take it in between.
@@ -597,6 +609,12 @@ The [recursive driver](../src/exec/pipeline/recursive.rs) reuses one step plan. 
 `UNION ALL` preserves multiplicity. The `UNION` sink tests incoming rows against a shared full-row index and feeds only new rows back. [Keyed state](../src/exec/pipeline/keyed_state.rs) indexes Arrow rows by ordered key bytes. Under pressure it promotes to an ephemeral spine with a key prefix and full-row tiebreaker. Replacement retracts the previous row and adds the new one. All step readers finish before updates begin. `KeyedStateLookupJoin` probes matching keys directly. Plans labeled `[recurring scan O(|S|)/round]` materialize the current state once per round for general readers. Cancellation or an error drops the private state and temporary files.
 
 [Temporal joins](../src/exec/pipeline/join/temporal.rs) build a sorted right spine. Each key contains an equality prefix, time and row tie. Band probes widen search fences to retain possible arithmetic errors and recheck the ordered condition. ASOF seeks backwards through consolidated runs. Disk seeks use exact or paged fences, and a Bloom rejection requires an exact compatible prefix.
+
+### Sideways information passing
+
+[`ScanPushdownFilter`](../src/exec/pipeline/join/sip.rs) runs on batches leaving a PAX or captured spool scan before an inner or semi join on one integer column. It can look through plain column projections. It rejects keys outside the build range or missing from a memory-accounted `BlockedBloomFilter`. The exact join still checks survivors, including nulls. This saves probes and can discard whole batches after reading them. The test profiler counts discarded rows in `sip_rows_skipped`.
+
+A round-local in-memory hash build supplies its current keys. For indexed recursion the driver extends the summary as each frontier enters the index, including when the index spills. A keyed lookup needs all keys admitted so far. The old index excludes the current delta, while the new index covers all deltas through the current round. Retaining those earlier keys prevents false negatives. The filter leaves hoisted builds, outer joins and anti joins alone. If optional memory is scarce, the scan can use just the range or forward the original batch.
 
 ---
 
@@ -844,6 +862,9 @@ Every query updates a thread-safe `AtomicExecutionStats` ([exec/mod.rs](../src/e
 | `bytes_spilled` | `u64` | Total bytes written to temporary `.run` spill files (headers, schema descriptors, blocks, indexes, Bloom filters, footers) |
 | `spill_files_created` | `u64` | Total ephemeral `.run` files created for this query |
 | `spine_compactions` | `u64` | Spine compactions performed by synchronous DBSP materialized views during `CREATE MATERIALIZED VIEW`, `COMMIT`, and autocommit DML |
+| `multiway_joins` | `u64` | Multiway joins executed |
+| `multiway_partitions` | `u64` | Grid cells processed out of core, zero for in-memory joins |
+| `multiway_peak_rows` | `u64` | Largest count of successful bindings at one variable depth, summed across workers and cells for that join. `EXPLAIN ANALYZE` reports this as `peak_intermediate_rows`. |
 | `recursive_rounds` | `u64` | Step rounds executed by recursive CTE groups (the anchor is not a round; the last round may produce nothing) |
 | `recursive_frontier_rows` | `u64` | Rows of all nonempty frontiers, anchors included. For `UNION` this is the number of distinct rows found |
 | `recursive_max_frontier_rows` | `u64` | Largest single frontier |
