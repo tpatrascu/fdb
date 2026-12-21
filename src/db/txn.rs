@@ -87,6 +87,9 @@ pub(super) struct TempTxn {
 }
 
 impl TempTxn {
+    /// End the temp side. Every step runs even when an earlier one fails, and the first
+    /// error is returned: a failed free must not leave other undo work, or the permanent
+    /// side, unfinished. The transaction is finished afterwards either way.
     fn finish(&mut self, commit: bool) -> Result<()> {
         if self.state.finished {
             return Ok(());
@@ -94,37 +97,44 @@ impl TempTxn {
         self.state.finished = true;
         let s = &self.store;
         let id = self.state.snapshot.own_txn_id;
+        s.retry_deferred();
+        let mut first = Ok(());
         if self.state.written_rows.is_empty() {
             s.txn_mgr.finish_readonly(id);
         } else if commit {
-            s.txn_mgr.commit_local(id)?;
+            first = s.txn_mgr.commit_local(id);
         } else {
             s.txn_mgr.abort_local(id);
         }
+        let state = &mut self.state;
         // Restore the old roots before undoing writes: writes to replacement
         // trees disappeared with their pages, even if a RowId was reused.
-        self.ddl.finish(s, commit)?;
-        if !commit {
-            for (tid, rid) in self.state.written_rows.drain() {
+        let ddl = self.ddl.finish_and_free(s, commit, || {
+            let mut first = Ok(());
+            if commit {
+                return first;
+            }
+            for (tid, rid) in state.written_rows.drain() {
                 if let Ok(table) = s.table(tid) {
-                    undo_row(&s.bp, &table, rid, id)?;
+                    first = first.and(undo_row(&s.bp, &table, rid, id));
                 }
             }
-            for (iid, tid, rid, key) in self.state.written_index_entries.drain(..) {
-                if let (Ok(idx), Ok(table)) = (s.index(iid), s.table(tid))
-                    && !row_has_live_key(
-                        &s.bp,
-                        &table,
-                        rid,
-                        &idx.def.column_indices,
-                        strip_row_id(&key),
-                    )?
-                {
-                    index_delete(&s.bp, &idx, &key)?;
+            for (iid, tid, rid, key) in state.written_index_entries.drain(..) {
+                if let (Ok(idx), Ok(table)) = (s.index(iid), s.table(tid)) {
+                    let cols = &idx.def.column_indices;
+                    let undone = row_has_live_key(&s.bp, &table, rid, cols, strip_row_id(&key))
+                        .and_then(|live| {
+                            if !live {
+                                index_delete(&s.bp, &idx, &key)?;
+                            }
+                            Ok(())
+                        });
+                    first = first.and(undone);
                 }
             }
-        }
-        Ok(())
+            first
+        });
+        first.and(ddl)
     }
 }
 
@@ -1179,14 +1189,19 @@ impl<D: std::ops::Deref<Target = Database>> TxnOps<D> {
             self.inner.commit_with_stats(&self.db, stats)
         };
         if let Some(t) = &mut self.temp {
-            t.finish(
-                result.is_ok() || matches!(result, Err(Error::CommittedWithDegradedCdc { .. })),
-            )?;
+            let committed =
+                result.is_ok() || matches!(result, Err(Error::CommittedWithDegradedCdc { .. }));
+            // The permanent outcome is final, so a temp failure must not replace it: after a
+            // commit it can only leave pages unfreed, which the store retries when a later
+            // transaction ends or reclaims when the session file closes. A caller that saw
+            // an error here would retry a transaction that already committed.
+            let _ = t.finish(committed);
         }
         result
     }
 
     fn rollback(&mut self) -> Result<()> {
+        let mut temp = Ok(());
         if let Some(t) = &mut self.temp {
             if !self.inner.finished && self.inner.written_rows.is_empty() {
                 self.db
@@ -1194,9 +1209,12 @@ impl<D: std::ops::Deref<Target = Database>> TxnOps<D> {
                     .finish_readonly(self.inner.snapshot.own_txn_id);
                 self.inner.finished = true;
             }
-            t.finish(false)?;
+            temp = t.finish(false);
         }
-        self.inner.abort_internal(&self.db)
+        // Abort the permanent side even when the temp undo failed: otherwise it would stay
+        // active, holding back garbage collection and conflicting with other writers.
+        let permanent = self.inner.abort_internal(&self.db);
+        temp.and(permanent)
     }
 
     /// Abort the transaction, immediately undoing all in-page writes and logging `TxnAbort`.
@@ -1258,7 +1276,7 @@ impl OwnedTransaction {
         let local_before = self
             .temp
             .as_ref()
-            .map(|t| (t.state.mutated_rows, t.ddl.len()));
+            .map(|t| (t.state.mutated_rows, t.ddl.changes()));
         let result = execute(self);
         // Every successful row mutation increments `mutated_rows`, including repeated
         // writes to the same RowId. An incomplete storage write marks itself.
@@ -1267,7 +1285,7 @@ impl OwnedTransaction {
                 || self
                     .temp
                     .as_ref()
-                    .map(|t| (t.state.mutated_rows, t.ddl.len()))
+                    .map(|t| (t.state.mutated_rows, t.ddl.changes()))
                     != local_before)
         {
             self.inner.abort_only = true;

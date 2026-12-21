@@ -21,13 +21,7 @@ impl Database {
 
         let table_id = {
             let mut cat = self.catalog.write().unwrap();
-            let tid = TableId(cat.next_table_id);
-            cat.next_table_id = cat
-                .next_table_id
-                .checked_add(1)
-                .filter(|id| *id <= crate::types::TEMP_ID_BIT)
-                .ok_or_else(|| Error::InvalidSchema("table IDs have been exhausted".into()))?;
-            tid
+            TableId(take_permanent_id(&mut cat.next_table_id, "table")?)
         };
 
         let schema = TableSchema {
@@ -129,21 +123,14 @@ impl Database {
         // logged, and keep the reservations even if creation fails (see `create_index_with_kind`).
         let (table_id, index_ids) = {
             let mut cat = self.catalog.write().unwrap();
-            let tid = TableId(cat.next_table_id);
-            let mut next_iid = cat.next_index_id;
-            let mut iids = Vec::with_capacity(index_specs.len());
-            for _ in &index_specs {
-                iids.push(IndexId(next_iid));
-                next_iid = next_iid
-                    .checked_add(1)
-                    .filter(|id| *id <= crate::types::TEMP_ID_BIT)
-                    .ok_or_else(|| Error::InvalidSchema("index IDs have been exhausted".into()))?;
-            }
-            cat.next_table_id = cat
-                .next_table_id
-                .checked_add(1)
-                .filter(|id| *id <= crate::types::TEMP_ID_BIT)
-                .ok_or_else(|| Error::InvalidSchema("table IDs have been exhausted".into()))?;
+            // Allocate from copies so that a failure reserves nothing.
+            let (mut next_tid, mut next_iid) = (cat.next_table_id, cat.next_index_id);
+            let iids = index_specs
+                .iter()
+                .map(|_| take_permanent_id(&mut next_iid, "index").map(IndexId))
+                .collect::<Result<Vec<_>>>()?;
+            let tid = TableId(take_permanent_id(&mut next_tid, "table")?);
+            cat.next_table_id = next_tid;
             cat.next_index_id = next_iid;
             (tid, iids)
         };
@@ -312,13 +299,7 @@ impl Database {
         // reservation durable so recovery raises its watermark identically.
         let index_id = {
             let mut cat = self.catalog.write().unwrap();
-            let iid = IndexId(cat.next_index_id);
-            cat.next_index_id = cat
-                .next_index_id
-                .checked_add(1)
-                .filter(|id| *id <= crate::types::TEMP_ID_BIT)
-                .ok_or_else(|| Error::InvalidSchema("index IDs have been exhausted".into()))?;
-            iid
+            IndexId(take_permanent_id(&mut cat.next_index_id, "index")?)
         };
 
         let def = IndexDef {
@@ -1294,4 +1275,20 @@ pub(crate) fn backfill_index(
         }
     }
     Ok(())
+}
+
+/// Hand out the permanent table or index ID in `next` and advance it.
+///
+/// Every permanent ID allocation goes through here. The high bit is reserved for session
+/// temporary objects: `TableId::is_temp` routes such IDs to the session store, so a permanent
+/// ID must stay below `TEMP_ID_BIT`.
+pub(super) fn take_permanent_id(next: &mut u32, kind: &str) -> Result<u32> {
+    let id = *next;
+    if id >= crate::types::TEMP_ID_BIT {
+        return Err(Error::InvalidSchema(format!(
+            "{kind} IDs have been exhausted"
+        )));
+    }
+    *next = id + 1;
+    Ok(id)
 }

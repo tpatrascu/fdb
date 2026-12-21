@@ -5689,3 +5689,137 @@ fn lagging_async_view_reclaims_only_after_the_superseding_floor_cut() {
     drop(db);
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+/// `exec.max_spill_bytes` is shared with session temp tables and spilling queries. An async
+/// view that cannot spill because someone else holds the budget waits for it; it fails only
+/// when nobody else holds spill.
+#[test]
+fn async_view_waits_for_spill_held_by_others_and_fails_on_its_own_overflow() {
+    let open = |name: &str, limit: u64| {
+        let cfg = DbConfig {
+            sync_on_commit: false,
+            exec: crate::exec::ExecutionConfig {
+                memory_limit_bytes: 4 << 20,
+                spine_mem_budget_bytes: 1024,
+                max_spill_bytes: Some(limit),
+                ..Default::default()
+            },
+            ..DbConfig::default()
+        };
+        let dir = stage3_test_dir(name);
+        let db = Database::open(&dir, cfg).unwrap();
+        let t = db
+            .create_table(
+                "t",
+                vec![
+                    ColumnDef::new("id", crate::DataType::Int64, false),
+                    ColumnDef::new("payload", crate::DataType::VarChar, false),
+                ],
+            )
+            .unwrap();
+        let view = db
+            .create_materialized_view("v", "SELECT id, payload FROM t", ViewRefreshMode::Async)
+            .unwrap();
+        (dir, db, t, view)
+    };
+    let insert = |db: &Database, t: TableId, ids: std::ops::Range<i64>| {
+        let mut txn = db.begin_txn();
+        for id in ids {
+            txn.insert(t, vec![Value::Int64(id), Value::VarChar("x".repeat(1000))])
+                .unwrap();
+        }
+        txn.commit().unwrap()
+    };
+
+    // Another holder takes nearly all of the budget, as a session's temp tables would.
+    const LIMIT: u64 = 64 << 20;
+    let (dir, db, t, view) = open("async_view_shared_spill", LIMIT);
+    // Hold the worker just before its step, so the commit itself can still spill.
+    let (at_step, step_reached) = std::sync::mpsc::channel();
+    let (go, wait_go) = std::sync::mpsc::channel::<()>();
+    view.set_test_async_step_hook(Box::new(move |_| {
+        at_step.send(()).unwrap();
+        wait_go.recv_timeout(Duration::from_secs(10)).unwrap();
+    }));
+    let ts = insert(&db, t, 0..200);
+    step_reached.recv_timeout(Duration::from_secs(10)).unwrap();
+    let (blocker, _file) = db.spill_manager().create_temp_pax_file(0).unwrap();
+    let free = LIMIT - db.spill_manager().active_spill_bytes();
+    blocker.try_reserve_spill_bytes(free - 4096).unwrap();
+    let pressure = view.observe_pressure();
+    go.send(()).unwrap();
+    let (phase, resume) = pressure.recv_timeout(Duration::from_secs(10)).unwrap();
+    assert_eq!(phase, "spill");
+    assert!(view.last_error().is_none(), "{:?}", view.last_error());
+    drop(blocker);
+    drop(_file);
+    resume.send(()).unwrap();
+    assert!(
+        db.wait_for_view_commit_ts("v", ts, Some(Duration::from_secs(10)))
+            .unwrap(),
+        "applied={} err={:?}",
+        view.applied_commit_ts(),
+        view.last_error()
+    );
+    assert!(view.last_error().is_none(), "{:?}", view.last_error());
+    assert_eq!(view.materialize_rows().unwrap().len(), 200);
+    drop(view);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // With nobody else holding spill, waiting cannot help: the view reports the error.
+    let (dir, db, t, view) = open("async_view_own_spill", 256 << 10);
+    insert(&db, t, 0..2000);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while view.last_error().is_none() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        view.last_error()
+            .is_some_and(|e| e.contains("spill limit exceeded")),
+        "{:?}",
+        view.last_error()
+    );
+    drop(view);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The high ID bit routes a table or index to the session temp store, so no permanent
+/// allocation path may hand it out.
+#[test]
+fn permanent_table_and_index_ids_stop_below_the_temporary_bit() {
+    use crate::types::TEMP_ID_BIT;
+    let mut next = TEMP_ID_BIT - 1;
+    assert_eq!(
+        super::catalog::take_permanent_id(&mut next, "table").unwrap(),
+        TEMP_ID_BIT - 1
+    );
+    assert!(matches!(
+        super::catalog::take_permanent_id(&mut next, "table"),
+        Err(Error::InvalidSchema(m)) if m == "table IDs have been exhausted"
+    ));
+    assert_eq!(next, TEMP_ID_BIT);
+
+    let dir = stage3_test_dir("permanent_id_ceiling");
+    let db = Database::open(&dir, DbConfig::default()).unwrap();
+    let cols = || vec![ColumnDef::new("a", crate::DataType::Int64, false)];
+    {
+        let mut cat = db.catalog.write().unwrap();
+        cat.next_table_id = TEMP_ID_BIT - 1;
+        cat.next_index_id = TEMP_ID_BIT - 1;
+    }
+    let last = db.create_table("last", cols()).unwrap();
+    assert!(!last.is_temp());
+    assert!(db.create_table("over", cols()).is_err());
+    let index = db.create_index("last_a", last, vec![0], false).unwrap();
+    assert!(!index.is_temp());
+    assert!(db.create_index("last_a2", last, vec![0], false).is_err());
+    // A failed allocation reserves nothing: here the index IDs run out first.
+    db.catalog.write().unwrap().next_table_id = 100;
+    let spec = vec![("over_a".to_string(), vec![0], false, false)];
+    assert!(db.create_table_with_indexes("over", cols(), spec).is_err());
+    assert_eq!(db.catalog.read().unwrap().next_table_id, 100);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}

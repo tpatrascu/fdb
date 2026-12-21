@@ -23,7 +23,7 @@ pub use crate::sql::executor::{CancelToken, ReadOnlyGuard, SqlBatchStream};
 use crate::sql::executor::{
     PreparedStamps, execute_session_plan, execute_session_stream, validate_stamps,
 };
-use crate::sql::planner::{PhysicalPlan, PreparedStatement, plan_statement_with_mode};
+use crate::sql::planner::{NameStamp, PhysicalPlan, PreparedStatement, plan_statement_with_mode};
 pub use crate::sql::settings::{SessionSettings, SettingKey};
 use crate::sql::types::{ColumnMeta, format_value};
 use crate::types::Value;
@@ -60,6 +60,7 @@ pub struct SqlSession {
     active_txn: Option<OwnedTransaction>,
     session_id: u64,
     temp: Option<Arc<temp_store::SessionTempStore>>,
+    temp_ids: Arc<temp_store::TempIds>,
     settings: SessionSettings,
     last_exec_stats: ExecutionStats,
 }
@@ -73,6 +74,7 @@ impl SqlSession {
             active_txn: None,
             session_id: NEXT_SESSION.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             temp: None,
+            temp_ids: Arc::default(),
             settings,
             last_exec_stats: ExecutionStats::default(),
         }
@@ -196,12 +198,35 @@ impl SqlSession {
             .index_stamps
             .extract_if(.., |(id, _)| id.is_temp())
             .collect();
-        if !statement.temp_schema_stamps.is_empty() || !statement.temp_index_stamps.is_empty() {
+        statement.name_stamps = statement
+            .plan
+            .resolved_names()
+            .into_iter()
+            .map(|(name, index)| NameStamp {
+                name: name.into(),
+                index,
+                temp: self.resolves_to_temp(name, index),
+            })
+            .collect();
+        if !statement.temp_schema_stamps.is_empty()
+            || !statement.temp_index_stamps.is_empty()
+            || statement.name_stamps.iter().any(|n| n.temp)
+        {
             statement.session_id = Some(self.session_id);
         }
         statement.database = Some(Arc::downgrade(&self.db));
         statement.plan_settings_stamp = self.settings.plan_settings_stamp();
         Ok(statement)
+    }
+
+    fn resolves_to_temp(&self, name: &str, index: bool) -> bool {
+        self.temp.as_ref().is_some_and(|t| {
+            if index {
+                t.named_index(name).is_some()
+            } else {
+                t.id(name).is_some()
+            }
+        })
     }
 
     /// The catalog stamps `stmt` was planned against, in the form the stream keeps for its
@@ -257,15 +282,16 @@ impl SqlSession {
                 }
             }
         }
-        if let Some(t) = &self.temp {
-            if let PhysicalPlan::DropIndex { name, .. } = &stmt.plan
-                && stmt.temp_index_stamps.is_empty()
-                && t.named_index(name).is_some()
-            {
-                return Err(Error::SqlExec(
-                    "prepared statement invalidated: temporary index shadows a relation".into(),
-                ));
+        for stamp in &stmt.name_stamps {
+            if self.resolves_to_temp(&stamp.name, stamp.index) != stamp.temp {
+                let now = if stamp.temp { "permanent" } else { "temporary" };
+                return Err(Error::SqlExec(format!(
+                    "prepared statement invalidated: '{}' now names a {now} object",
+                    stamp.name
+                )));
             }
+        }
+        if let Some(t) = &self.temp {
             for &(id, _) in &stmt.schema_stamps {
                 if self
                     .db
@@ -322,6 +348,7 @@ impl SqlSession {
             self.temp = Some(temp_store::SessionTempStore::new(
                 &self.db,
                 self.session_id,
+                Arc::clone(&self.temp_ids),
             )?);
         }
         if let Some(txn) = &mut self.active_txn {

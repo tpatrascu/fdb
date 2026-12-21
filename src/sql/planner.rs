@@ -56,7 +56,41 @@ pub struct PreparedStatement {
     pub(crate) session_id: Option<u64>,
     pub(crate) temp_schema_stamps: Vec<(TableId, u32)>,
     pub(crate) temp_index_stamps: Vec<(IndexId, TableId)>,
+    /// Names that DDL resolves again on every run. See [`NameStamp`].
+    pub(crate) name_stamps: Vec<NameStamp>,
     pub(crate) database: Option<Weak<Database>>,
+}
+
+/// A table or index name that a DDL statement looks up when it runs, and whether it named a
+/// temporary object when the statement was prepared.
+///
+/// Such statements carry no schema stamp: `DROP TABLE IF EXISTS t` must keep working after
+/// it dropped `t`, and after `t` is recreated. Only a change of namespace invalidates them,
+/// so a statement prepared against a temp table never reaches the permanent one it shadowed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct NameStamp {
+    pub name: String,
+    pub index: bool,
+    pub temp: bool,
+}
+
+impl PhysicalPlan {
+    /// The `(name, is_index)` pairs this plan resolves at execution time.
+    pub(crate) fn resolved_names(&self) -> Vec<(&str, bool)> {
+        match self {
+            PhysicalPlan::DropTable { name, .. } | PhysicalPlan::DescribeTable { name } => {
+                vec![(name, false)]
+            }
+            PhysicalPlan::Truncate { tables } => {
+                tables.iter().map(|n| (n.as_str(), false)).collect()
+            }
+            PhysicalPlan::Vacuum { table_name } | PhysicalPlan::ShowIndexes { table_name } => {
+                table_name.iter().map(|n| (n.as_str(), false)).collect()
+            }
+            PhysicalPlan::DropIndex { name, .. } => vec![(name, true)],
+            _ => vec![],
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -309,6 +343,7 @@ pub(crate) fn plan_statement_with_mode(
         session_id: None,
         temp_schema_stamps: vec![],
         temp_index_stamps: vec![],
+        name_stamps: vec![],
     })
 }
 
@@ -395,13 +430,7 @@ fn plan_stmt_inner(
                 with_data,
             })
         }
-        BoundStatement::Truncate { tables } => {
-            for name in &tables {
-                let id = db.table_id(name)?;
-                push_stamp(stamps, id, db.table_schema(id)?.version);
-            }
-            Ok(PhysicalPlan::Truncate { tables })
-        }
+        BoundStatement::Truncate { tables } => Ok(PhysicalPlan::Truncate { tables }),
         BoundStatement::RenameTable {
             table_id,
             schema_version,
@@ -467,9 +496,6 @@ fn plan_stmt_inner(
         BoundStatement::ShowCdcConfig => Ok(PhysicalPlan::ShowCdcConfig),
         BoundStatement::ShowCdcObjects => Ok(PhysicalPlan::ShowCdcObjects),
         BoundStatement::DropTable { name, if_exists } => {
-            if let Ok(id) = db.table_id(&name) {
-                push_stamp(stamps, id, db.table_schema(id)?.version);
-            }
             Ok(PhysicalPlan::DropTable { name, if_exists })
         }
         BoundStatement::CreateIndex {
@@ -492,19 +518,9 @@ fn plan_stmt_inner(
             })
         }
         BoundStatement::DropIndex { name, if_exists } => {
-            if let Some(i) = db.temp.and_then(|t| t.named_index(&name)) {
-                push_index_stamp(index_stamps, i.index_id(), i.table_id());
-            } else if let Ok(i) = db.index_by_name(&name) {
-                push_index_stamp(index_stamps, i.index_id, i.table_id);
-            }
             Ok(PhysicalPlan::DropIndex { name, if_exists })
         }
-        BoundStatement::ShowIndexes { table_name } => {
-            if let Some(id) = table_name.as_deref().and_then(|n| db.table_id(n).ok()) {
-                push_stamp(stamps, id, db.table_schema(id)?.version);
-            }
-            Ok(PhysicalPlan::ShowIndexes { table_name })
-        }
+        BoundStatement::ShowIndexes { table_name } => Ok(PhysicalPlan::ShowIndexes { table_name }),
         BoundStatement::CreateMaterializedView {
             name,
             sql_definition,
@@ -535,18 +551,8 @@ fn plan_stmt_inner(
         BoundStatement::CommitTxn => Ok(PhysicalPlan::CommitTxn),
         BoundStatement::RollbackTxn => Ok(PhysicalPlan::RollbackTxn),
         BoundStatement::ShowTables => Ok(PhysicalPlan::ShowTables),
-        BoundStatement::DescribeTable { name } => {
-            if let Ok(id) = db.table_id(&name) {
-                push_stamp(stamps, id, db.table_schema(id)?.version);
-            }
-            Ok(PhysicalPlan::DescribeTable { name })
-        }
-        BoundStatement::Vacuum { table_name } => {
-            if let Some(id) = table_name.as_deref().and_then(|n| db.table_id(n).ok()) {
-                push_stamp(stamps, id, db.table_schema(id)?.version);
-            }
-            Ok(PhysicalPlan::Vacuum { table_name })
-        }
+        BoundStatement::DescribeTable { name } => Ok(PhysicalPlan::DescribeTable { name }),
+        BoundStatement::Vacuum { table_name } => Ok(PhysicalPlan::Vacuum { table_name }),
         BoundStatement::Checkpoint => Ok(PhysicalPlan::Checkpoint),
         BoundStatement::SetSetting { key, local, value } => {
             Ok(PhysicalPlan::SetSetting { key, local, value })

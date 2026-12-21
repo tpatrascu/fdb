@@ -704,6 +704,7 @@ impl Database {
                 Arc::clone(&self.cdc),
                 reader,
                 Arc::clone(self.views.async_gate()),
+                Arc::clone(&self.spill_mgr),
             )?
             .start();
         }

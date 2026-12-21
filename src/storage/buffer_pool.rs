@@ -206,6 +206,11 @@ impl BufferPool {
         self.wal.as_ref().map_or(Ok(()), |wal| wal.sync_up_to(lsn))
     }
 
+    /// Number of frames in the pool.
+    pub fn capacity_pages(&self) -> usize {
+        self.frames.len()
+    }
+
     pub fn stats(&self) -> BufferPoolStats {
         let resident = self.state.lock().unwrap().page_table.len();
         BufferPoolStats {

@@ -33,7 +33,7 @@ use crate::exec::batch::{ExecBatch, compact_owned_byte_view_record_batch, zero_c
 use crate::exec::spill::spine::runs_key_weight_bound;
 use crate::exec::spill::{
     ColumnarSpine, MemSpineRun, MemoryManager, MemoryReservation, ReservationKind,
-    RetiredSpineResources, SpineRun, SpineRunList, SpineRuns, SpineSnapshot,
+    RetiredSpineResources, SpillManager, SpineRun, SpineRunList, SpineRuns, SpineSnapshot,
     exec_batch_memory_bytes,
 };
 use crate::page::meta::ViewRefreshMode;
@@ -2111,6 +2111,7 @@ pub(crate) fn park_async_view_worker(
     cdc: Arc<CdcLog>,
     reader: CdcReader,
     gate: Arc<AsyncStepGate>,
+    spill: Arc<SpillManager>,
 ) -> Result<ParkedAsyncWorker> {
     // The worker's stop flag is the view's cancellation token, so stopping the worker also
     // cancels any step it is preparing.
@@ -2122,7 +2123,7 @@ pub(crate) fn park_async_view_worker(
         .name(thread_name)
         .spawn(move || {
             if started.recv().is_ok() {
-                async_view_worker_loop(view_worker, cdc, reader, stop_worker, &gate);
+                async_view_worker_loop(view_worker, cdc, reader, stop_worker, &gate, &spill);
             }
         })?;
     Ok(ParkedAsyncWorker {
@@ -2138,6 +2139,7 @@ fn async_view_worker_loop(
     mut reader: CdcReader,
     stop: Arc<AtomicBool>,
     gate: &AsyncStepGate,
+    spill: &SpillManager,
 ) {
     // Declared before everything that holds frames, so it is released after them on every exit.
     let mut step: Option<AsyncStep<'_>> = None;
@@ -2547,11 +2549,46 @@ fn async_view_worker_loop(
                     &stop,
                 );
             }
+            Err(
+                err @ Error::SpillLimitExceeded {
+                    requested, limit, ..
+                },
+            ) => {
+                // `exec.max_spill_bytes` is shared with every session's temp tables and with
+                // spilling queries. A prepared step publishes nothing, so rewind and retry it
+                // once another holder releases spill, as for memory pressure.
+                pending_frames.clear();
+                reader.rewind_to(burst_first_ts);
+                if batch_count > 1 {
+                    force_single_frame_next = true;
+                    continue;
+                }
+                // The failed step's own runs are gone, so what remains beyond this view's
+                // spines belongs to someone else. Waiting cannot help when nobody else holds
+                // spill, or when the step cannot fit beside this view's runs at all.
+                let active = spill.active_spill_bytes();
+                let own = view.spine_stats().total_disk_bytes;
+                if active <= own || requested.saturating_add(own) > limit {
+                    view.record_async_error(&err);
+                    break;
+                }
+                #[cfg(test)]
+                view.notify_pressure("spill");
+                step = None;
+                wait_for_spill_release(spill, active, &stop);
+            }
             Err(err) => {
                 view.record_async_error(&err);
                 break;
             }
         }
+    }
+}
+
+/// Wait until spill drops below `active` bytes, or until `stop` is set.
+fn wait_for_spill_release(spill: &SpillManager, active: u64, stop: &AtomicBool) {
+    while !stop.load(Ordering::Acquire) && spill.active_spill_bytes() >= active {
+        std::thread::sleep(Duration::from_millis(20));
     }
 }
 

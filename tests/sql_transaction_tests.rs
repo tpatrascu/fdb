@@ -550,3 +550,145 @@ fn temporary_ddl_dml_rollback_and_commit_actions_restore_rows_and_indexes() {
     assert!(rows(s.execute("SELECT * FROM kept").unwrap()).is_empty());
     assert!(rows(s.execute("SELECT * FROM permanent").unwrap()).is_empty());
 }
+
+#[test]
+fn prepared_name_resolved_ddl_survives_its_own_effects_and_unrelated_schema_changes() {
+    let dir = TestDir::new();
+    let db = dir.open();
+    let mut s = SqlSession::new(db.clone());
+    s.execute_batch("CREATE TABLE t (a BIGINT); CREATE INDEX t_a ON t (a)")
+        .unwrap();
+    let drop_table = s.prepare("DROP TABLE IF EXISTS t").unwrap();
+    let drop_index = s.prepare("DROP INDEX IF EXISTS t_a").unwrap();
+    for _ in 0..3 {
+        s.execute_prepared(&drop_index, &[]).unwrap();
+        assert!(db.index_by_name("t_a").is_err());
+        s.execute_prepared(&drop_table, &[]).unwrap();
+        assert!(db.table_id("t").is_err());
+        // Running again with nothing to drop is a no-op, as for unprepared IF EXISTS.
+        s.execute_prepared(&drop_table, &[]).unwrap();
+        s.execute_batch("CREATE TABLE t (a BIGINT); CREATE INDEX t_a ON t (a)")
+            .unwrap();
+    }
+
+    s.execute("INSERT INTO t VALUES (1)").unwrap();
+    let truncate = s.prepare("TRUNCATE t").unwrap();
+    let vacuum = s.prepare("VACUUM t").unwrap();
+    let describe = s.prepare("DESCRIBE t").unwrap();
+    let show = s.prepare("SHOW INDEXES ON t").unwrap();
+    s.execute("ALTER TABLE t ADD COLUMN b BIGINT").unwrap();
+    s.execute_prepared(&truncate, &[]).unwrap();
+    assert!(rows(s.execute("SELECT a FROM t").unwrap()).is_empty());
+    s.execute_prepared(&vacuum, &[]).unwrap();
+    assert_eq!(rows(s.execute_prepared(&describe, &[]).unwrap()).len(), 2);
+    assert_eq!(rows(s.execute_prepared(&show, &[]).unwrap()).len(), 1);
+}
+
+#[test]
+fn prepared_name_resolved_ddl_never_crosses_between_temporary_and_permanent_names() {
+    let dir = TestDir::new();
+    let db = dir.open();
+    let mut s = SqlSession::new(db.clone());
+    s.execute_batch("CREATE TABLE t (a BIGINT); INSERT INTO t VALUES (1)")
+        .unwrap();
+
+    // Prepared against the permanent table: a temp table of that name now shadows it.
+    let drop_permanent = s.prepare("DROP TABLE IF EXISTS t").unwrap();
+    s.execute("CREATE TEMP TABLE t (v BIGINT)").unwrap();
+    assert!(matches!(
+        s.execute_prepared(&drop_permanent, &[]),
+        Err(Error::SqlExec(m)) if m.contains("invalidated")
+    ));
+    assert!(s.execute("SELECT v FROM t").is_ok());
+
+    // Prepared against the temp table: once it is gone, the name would reach the permanent
+    // table instead.
+    let drop_temp = s.prepare("DROP TABLE t").unwrap();
+    let truncate_temp = s.prepare("TRUNCATE t").unwrap();
+    s.execute_prepared(&drop_temp, &[]).unwrap();
+    for stmt in [&drop_temp, &truncate_temp] {
+        assert!(matches!(
+            s.execute_prepared(stmt, &[]),
+            Err(Error::SqlExec(m)) if m.contains("invalidated")
+        ));
+    }
+    assert_eq!(
+        rows(s.execute("SELECT a FROM t").unwrap()),
+        vec![vec![Value::Int64(1)]]
+    );
+
+    // A recreated temp table is the same namespace, so the statement runs again.
+    s.execute("CREATE TEMP TABLE t (v BIGINT)").unwrap();
+    s.execute_prepared(&drop_temp, &[]).unwrap();
+    assert_eq!(
+        rows(s.execute("SELECT a FROM t").unwrap()),
+        vec![vec![Value::Int64(1)]]
+    );
+
+    // Index names follow the same rule.
+    s.execute_batch("CREATE INDEX ix ON t (a); CREATE TEMP TABLE l (v BIGINT)")
+        .unwrap();
+    let drop_index = s.prepare("DROP INDEX IF EXISTS ix").unwrap();
+    s.execute("DROP INDEX ix").unwrap();
+    s.execute("CREATE INDEX ix ON l (v)").unwrap();
+    assert!(matches!(
+        s.execute_prepared(&drop_index, &[]),
+        Err(Error::SqlExec(m)) if m.contains("invalidated")
+    ));
+    assert_eq!(
+        rows(s.execute("SHOW INDEXES ON l").unwrap()).len(),
+        1,
+        "the temp index must survive"
+    );
+}
+
+#[test]
+fn temporary_objects_created_and_dropped_in_one_transaction_roll_back_and_commit_cleanly() {
+    let dir = TestDir::new();
+    let db = dir.open();
+    let mut s = SqlSession::new(db.clone());
+    let baseline = db.memory_manager().used_bytes();
+    s.execute_batch("CREATE TEMP TABLE keep (v BIGINT); INSERT INTO keep VALUES (1)")
+        .unwrap();
+    let scripts = [
+        // Created, renamed and dropped: the rename has nothing left to undo.
+        "CREATE TEMP TABLE a (v BIGINT); ALTER TABLE a RENAME TO b; DROP TABLE b",
+        // An index built and dropped on a table that is then dropped.
+        "CREATE TEMP TABLE c (v BIGINT); INSERT INTO c VALUES (1);
+         CREATE INDEX c_v ON c (v); DROP INDEX c_v; DROP TABLE c",
+        // An index left on a table that is truncated twice, then dropped.
+        "CREATE TEMP TABLE d (v BIGINT); CREATE INDEX d_v ON d (v);
+         TRUNCATE d; INSERT INTO d VALUES (2); TRUNCATE d; DROP TABLE d",
+        // Truncating, renaming and truncating a table that existed before.
+        "TRUNCATE keep; INSERT INTO keep VALUES (5); ALTER TABLE keep RENAME TO kept;
+         TRUNCATE kept; INSERT INTO kept VALUES (6); CREATE INDEX kept_v ON kept (v);
+         TRUNCATE kept",
+    ];
+    for script in scripts {
+        s.execute_batch(&format!("BEGIN; {script}; ROLLBACK"))
+            .unwrap();
+        assert_eq!(
+            rows(s.execute("SELECT v FROM keep").unwrap()),
+            vec![vec![Value::Int64(1)]],
+            "{script}"
+        );
+        for gone in ["a", "b", "c", "d", "kept"] {
+            assert!(
+                s.execute(&format!("SELECT * FROM {gone}")).is_err(),
+                "{script}"
+            );
+        }
+        assert!(rows(s.execute("SHOW INDEXES ON keep").unwrap()).is_empty());
+    }
+    for script in &scripts[..3] {
+        s.execute_batch(&format!("BEGIN; {script}; COMMIT"))
+            .unwrap();
+    }
+    s.execute_batch(&format!("BEGIN; {}; COMMIT", scripts[3]))
+        .unwrap();
+    assert!(rows(s.execute("SELECT v FROM kept").unwrap()).is_empty());
+    assert_eq!(rows(s.execute("SHOW INDEXES ON kept").unwrap()).len(), 1);
+    s.execute("DROP TABLE kept").unwrap();
+    assert_eq!(db.spill_manager().active_file_count(), 0);
+    assert_eq!(db.memory_manager().used_bytes(), baseline);
+}

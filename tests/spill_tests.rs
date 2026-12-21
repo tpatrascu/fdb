@@ -2134,6 +2134,30 @@ fn temporary_ctas_reads_back_evicted_pages_and_releases_the_pool() {
 }
 
 #[test]
+fn parallel_scans_of_a_temp_table_larger_than_its_pool_do_not_run_out_of_frames() {
+    let dir = TestDir::new("temporary_parallel_scan");
+    // A 1 MiB limit gives the session pool its minimum of 4 frames, far fewer than the
+    // frames 32 workers would pin at once.
+    let db = open_db(dir.path(), 1024 * 1024, 32);
+    let mut s = SqlSession::new(db.clone());
+    s.execute(&format!(
+        "CREATE TEMP TABLE big AS SELECT g, '{}' AS pad FROM generate_series(1, 20000) AS g",
+        "p".repeat(100)
+    ))
+    .unwrap();
+    for _ in 0..10 {
+        assert_eq!(
+            query_rows(&mut s, "SELECT count(*), sum(g) FROM big WHERE pad <> ''"),
+            vec![vec![Value::Int64(20000), Value::Int64(200_010_000)]]
+        );
+        s.execute("UPDATE big SET g = g WHERE g % 1000 = 0")
+            .unwrap();
+    }
+    s.execute("DROP TABLE big").unwrap();
+    assert_clean_resources(&db);
+}
+
+#[test]
 fn refused_temp_growth_reuses_unpublished_split_and_overflow_pages() {
     let dir = TestDir::new("temporary_partial_alloc");
     let db = Arc::new(

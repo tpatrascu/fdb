@@ -271,11 +271,11 @@ CREATE {TEMP | TEMPORARY} TABLE [IF NOT EXISTS] name [(col_alias [, ...])]
     AS select_query [WITH [NO] DATA];
 ```
 
-A temporary table is private to its `SqlSession`. Its name shadows a permanent table or materialized view until the temporary table is dropped or renamed. `SHOW TABLES` identifies it as `TEMPORARY TABLE`. Use `DESCRIBE` and `SHOW INDEXES` to inspect it. Prepared statements that reference it work only in the creating session. Re-prepare after a rename, drop or change in name resolution.
+A temporary table is private to its `SqlSession`. Its name shadows a permanent table or materialized view until the temporary table is dropped or renamed. `SHOW TABLES` identifies it as `TEMPORARY TABLE`. Use `DESCRIBE` and `SHOW INDEXES` to inspect it. Prepared statements that reference it work only in the creating session. Re-prepare after a rename, drop or change in name resolution. `DROP TABLE`, `DROP INDEX`, `TRUNCATE`, `VACUUM`, `DESCRIBE` and `SHOW INDEXES` look their target up by name on every run, so a prepared `DROP TABLE IF EXISTS t` can run again after `t` was dropped or recreated. Such a statement fails only if the name moves between a temporary and a permanent object, so it never reaches the permanent table that a temporary table shadowed.
 
 Temporary tables support arrays, primary keys, unique constraints, secondary indexes on scalar columns, `ON CONFLICT` and `RETURNING`. Inside `BEGIN` you can create, populate, truncate, rename and drop them, and create or drop their indexes. `ROLLBACK` reverses these changes. `ON COMMIT PRESERVE ROWS` is the default. `DELETE ROWS` empties the table at each commit and `DROP` removes it. Autocommit applies these actions at statement completion, so use an explicit transaction to use an `ON COMMIT DROP` table across statements.
 
-Temporary data lives in the private spill directory, consumes the shared [memory and disk budgets](CONFIGURATION.md#executionconfig-vectorized-execution-and-spilling), and disappears when the session ends. It does not enter WAL, checkpoints or CDC. Materialized views, replication slots and CDC configuration cannot target temporary tables.
+Temporary data lives in the private spill directory, consumes the shared [memory and disk budgets](CONFIGURATION.md#executionconfig-vectorized-execution-and-spilling), and disappears when the session ends. Each session caches it in a small buffer pool of 4 to 64 pages, so a scan of a temporary table uses at most one worker per 8 pages of that pool. Temporary table and index IDs are counted per session and are never reused within it. It does not enter WAL, checkpoints or CDC. Materialized views, replication slots and CDC configuration cannot target temporary tables.
 
 #### `ALTER TABLE`
 

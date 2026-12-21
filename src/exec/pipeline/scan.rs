@@ -216,6 +216,31 @@ pub struct PaxMorselSource {
     /// is cheaper than splitting the range. Keeps `morsels` collapsed to a single range and
     /// pins [`PaxMorselSource::max_parallelism`] to 1.
     selective_limit_hint: bool,
+    /// Most workers this scan may use. See [`temp_scan_workers`].
+    max_workers: usize,
+}
+
+/// Frames a worker of a temp-table scan may need in the session pool at once: a descent,
+/// the leaf, an overflow page, and the statement's other operators on temp tables.
+const TEMP_FRAMES_PER_WORKER: usize = 8;
+
+/// Workers a scan of `table_id` may use.
+///
+/// A temporary table lives in its session's small buffer pool, which returns
+/// `BufferPoolFull` instead of waiting when every frame is pinned. Each worker pins frames,
+/// so the worker count is capped by the pool's size rather than by the host's cores.
+fn temp_scan_workers(table_id: TableId, ctx: &ExecContext<'_>) -> usize {
+    let workers = ctx.worker_threads();
+    if !table_id.is_temp() {
+        return workers;
+    }
+    // Without a session store in reach, scan serially and let the read report the error.
+    let frames = ctx
+        .txn()
+        .ok()
+        .and_then(|txn| txn.catalog().temp.map(|t| t.bp.capacity_pages()))
+        .unwrap_or(0);
+    workers.min(frames / TEMP_FRAMES_PER_WORKER).max(1)
 }
 
 pub struct PaxMorselLocal {
@@ -303,14 +328,15 @@ impl PaxMorselSource {
         // `emitted_rows` cap below is what keeps a split scan from over-delivering.
         let selective_limit_hint = limit_hint.is_some_and(|l| l <= ctx.parallel_limit_threshold());
 
+        let max_workers = temp_scan_workers(table_id, ctx);
         let morsels = match range {
             None => Vec::new(),
             Some(r) => {
-                if leaf_only || selective_limit_hint || ctx.worker_threads() <= 1 {
+                if leaf_only || selective_limit_hint || max_workers <= 1 {
                     vec![r]
                 } else {
                     let db = ctx.txn()?.catalog();
-                    let target_morsels = ctx.worker_threads().saturating_mul(4).max(1);
+                    let target_morsels = max_workers.saturating_mul(4).max(1);
                     db.split_table_morsels(table_id, r, target_morsels)?.morsels
                 }
             }
@@ -336,6 +362,7 @@ impl PaxMorselSource {
             emitted_rows: AtomicUsize::new(0),
             leaf_only,
             selective_limit_hint,
+            max_workers,
         })
     }
 }
@@ -471,7 +498,7 @@ impl PipelineSource for PaxMorselSource {
         if self.selective_limit_hint {
             1
         } else {
-            self.morsels.len().max(1)
+            self.morsels.len().clamp(1, self.max_workers)
         }
     }
 }

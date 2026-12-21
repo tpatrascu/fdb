@@ -41,6 +41,7 @@ use crate::sql::expr::BoundExpr;
 use crate::sql::opt::access_path::AccessCost;
 use crate::sql::opt::stats::{TableStatsProvider, estimate_type_bytes};
 use crate::sql::planner::RowIdBounds;
+use crate::sql::temp_store::SessionCatalog;
 use crate::types::{DataType, IndexId, TableId, Value};
 
 /// Reusable immutable vectorized push-pipeline DAG stored in `PreparedStatement`.
@@ -1429,7 +1430,11 @@ impl RuntimeState {
             } => {
                 if let Some(alternative) = range_scan {
                     let (types, bounds) = alternative.as_ref();
-                    let db = ctx.db()?;
+                    // The session catalog also resolves temporary tables and indexes.
+                    let db = match ctx.txn() {
+                        Ok(txn) => txn.catalog(),
+                        Err(_) => SessionCatalog::permanent(ctx.db()?),
+                    };
                     // An unavailable estimate or a non-coercible binding leaves
                     // the original plan (and its error behavior) in place.
                     let concrete = super::scan::index_key_bounds(

@@ -1575,3 +1575,48 @@ fn access_path_follows_selectivity_skew_and_table_growth() {
     drop(db);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn bound_range_on_a_temporary_index_switches_to_an_index_scan() {
+    let dir = temp_dir("temp_range_recheck");
+    let db = Arc::new(
+        Database::open(
+            &dir,
+            DbConfig {
+                sync_on_commit: false,
+                ..DbConfig::default()
+            },
+        )
+        .unwrap(),
+    );
+    let mut s = SqlSession::new(Arc::clone(&db));
+    s.execute_batch(
+        "CREATE TEMP TABLE a (id BIGINT NOT NULL, k BIGINT);
+        INSERT INTO a SELECT g, g * 7919 % 20000 FROM generate_series(0, 19999) AS g;
+        CREATE INDEX a_k ON a (k)",
+    )
+    .unwrap();
+    let range = s.prepare("SELECT COUNT(*) FROM a WHERE k > $1").unwrap();
+    assert!(
+        range.plan.explain().contains("recheck_at_bind"),
+        "{}",
+        range.plan.explain()
+    );
+    for (bound, selective) in [(19990, true), (-1, false), (19999, true), (50, false)] {
+        let expected = query_rows(
+            s.execute(&format!("SELECT COUNT(*) FROM a WHERE k + 0 > {bound}"))
+                .unwrap(),
+        );
+        let actual = query_rows(s.execute_prepared(&range, &[Value::Int64(bound)]).unwrap());
+        assert_eq!(actual, expected);
+        let scanned = s.last_exec_stats().rows_scanned;
+        assert_eq!(
+            scanned < 20,
+            selective,
+            "k > {bound}, rows scanned {scanned}"
+        );
+    }
+    drop(s);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -4,7 +4,7 @@ use sqlparser::ast::OnCommit;
 use std::collections::{BTreeMap, HashMap};
 use std::ops::{Deref, Range};
 use std::sync::{
-    Arc, RwLock,
+    Arc, Mutex, RwLock,
     atomic::{AtomicU32, Ordering},
 };
 
@@ -16,14 +16,36 @@ use crate::index::{self, IndexHandle};
 use crate::mvcc::txn::{Snapshot, TxnManager};
 use crate::storage::{buffer_pool::BufferPool, disk::DiskManager};
 use crate::types::{
-    ColumnDef, DataType, IndexDef, IndexId, Lsn, RowId, TEMP_ID_BIT, TableId, TableSchema, TxnId,
+    ColumnDef, DataType, IndexDef, IndexId, Lsn, PageId, RowId, TEMP_ID_BIT, TableId, TableSchema,
+    TxnId,
 };
 
-// Never recycle a dropped object's identity, even when the last table's pool is released.
-fn next_id() -> Result<u32> {
-    static NEXT: AtomicU32 = AtomicU32::new(TEMP_ID_BIT);
-    NEXT.try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
-        .map_err(|_| Error::InvalidSchema("temporary IDs exhausted".into()))
+/// Temporary table and index IDs of one session.
+///
+/// Temp IDs never leave their session: stamps that name them are bound to the session that
+/// prepared the statement. The counter belongs to the `SqlSession`, not to its store, so an
+/// ID is never reused within the session, even after the last temp table released the store.
+/// Exhausting it affects only that session.
+#[derive(Debug)]
+pub(crate) struct TempIds(AtomicU32);
+
+impl Default for TempIds {
+    fn default() -> Self {
+        Self(AtomicU32::new(TEMP_ID_BIT))
+    }
+}
+
+impl TempIds {
+    fn next(&self) -> Result<u32> {
+        self.0
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+            .map_err(|_| Error::InvalidSchema("temporary IDs exhausted".into()))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn starting_at(id: u32) -> Self {
+        Self(AtomicU32::new(id))
+    }
 }
 
 struct TempTable {
@@ -32,13 +54,24 @@ struct TempTable {
     action: OnCommit,
 }
 
-impl TempTable {
-    fn free(&self, bp: &BufferPool) -> Result<()> {
-        let mut pages = btree::collect_table_pages(bp, &self.handle)?;
-        for idx in &self.indexes {
-            pages.extend(index::collect_index_pages(bp, idx)?);
+/// A tree or index that has left the catalog and whose pages still need freeing.
+enum Retired {
+    Table(TempTable),
+    Index(Arc<IndexHandle>),
+}
+
+impl Retired {
+    fn pages(&self, bp: &BufferPool) -> Result<Vec<PageId>> {
+        match self {
+            Retired::Table(t) => {
+                let mut pages = btree::collect_table_pages(bp, &t.handle)?;
+                for idx in &t.indexes {
+                    pages.extend(index::collect_index_pages(bp, idx)?);
+                }
+                Ok(pages)
+            }
+            Retired::Index(idx) => index::collect_index_pages(bp, idx),
         }
-        bp.free_pages(&pages, Lsn::ZERO)
     }
 }
 
@@ -75,11 +108,14 @@ pub(crate) struct SessionTempStore {
     pub bp: BufferPool,
     pub txn_mgr: TxnManager,
     catalog: RwLock<TempCatalog>,
+    /// Retired trees whose pages could not be freed yet. Retried when a transaction ends.
+    deferred: Mutex<Vec<Retired>>,
+    ids: Arc<TempIds>,
     budget: u32,
 }
 
 impl SessionTempStore {
-    pub fn new(db: &Database, session_id: u64) -> Result<Arc<Self>> {
+    pub fn new(db: &Database, session_id: u64, ids: Arc<TempIds>) -> Result<Arc<Self>> {
         let size = db.config().page_size;
         // Leave space for the query itself under small limits. A split can hold
         // both neighbors and an internal page while installing a new root.
@@ -92,8 +128,50 @@ impl SessionTempStore {
             bp: BufferPool::new_ephemeral(frames, Arc::new(disk), reservation),
             txn_mgr: TxnManager::new(TxnId(1), 1, HashMap::new()),
             catalog: RwLock::new(TempCatalog::default()),
+            deferred: Mutex::new(Vec::new()),
+            ids,
             budget: db.config().avg_varlen_budget,
         }))
+    }
+
+    /// Free every retired tree, continuing past failures, and return the first error.
+    ///
+    /// A tree whose pages cannot be listed, or that a reader still pins, is untouched and is
+    /// kept for [`Self::retry_deferred`]. Any later failure may have freed part of the tree, so
+    /// its remaining pages stay allocated until the session file is closed.
+    fn free_retired(&self, items: impl IntoIterator<Item = Retired>) -> Result<()> {
+        let mut first = Ok(());
+        for item in items {
+            let result = match item.pages(&self.bp) {
+                Err(e) => Err((e, true)),
+                // `free_pages` checks every pin before it frees anything.
+                Ok(pages) => self.bp.free_pages(&pages, Lsn::ZERO).map_err(|e| {
+                    let retry = matches!(e, Error::PagePinned(_));
+                    (e, retry)
+                }),
+            };
+            if let Err((e, retry)) = result {
+                if retry {
+                    self.deferred.lock().unwrap().push(item);
+                }
+                if first.is_ok() {
+                    first = Err(e);
+                }
+            }
+        }
+        first
+    }
+
+    /// Try again to free trees that an earlier transaction could not free.
+    pub(crate) fn retry_deferred(&self) {
+        let items = std::mem::take(&mut *self.deferred.lock().unwrap());
+        // Failures are put back in `deferred`; they were reported when they first happened.
+        let _ = self.free_retired(items);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn deferred_len(&self) -> usize {
+        self.deferred.lock().unwrap().len()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -168,7 +246,7 @@ impl SessionTempStore {
             match index::init_empty_index_root(&self.bp, id, def.index_id) {
                 Ok(page) => table.indexes.push(Arc::new(IndexHandle::new(def, page))),
                 Err(e) => {
-                    table.free(&self.bp)?;
+                    let _ = self.free_retired([Retired::Table(table)]);
                     return Err(e);
                 }
             }
@@ -179,6 +257,8 @@ impl SessionTempStore {
 
 // Hold old trees by handle, so TRUNCATE and DROP neither copy nor walk rows.
 // On rollback the replacement is retired instead. Rename keeps the live root.
+// Only a table's first replacement in a transaction is journaled: that holds the tree from
+// before the transaction, the only one a rollback restores.
 enum TempDdlUndo {
     Replace(TableId, Option<TempTable>),
     Rename(TableId, String, u32),
@@ -189,16 +269,31 @@ enum TempDdlUndo {
 #[derive(Default)]
 pub(crate) struct TempTxnJournal {
     undo: Vec<TempDdlUndo>,
+    /// Catalog changes made so far, journaled or not. A failed statement that changed this
+    /// count must make its transaction abort-only.
+    changes: usize,
 }
 
 impl TempTxnJournal {
-    pub fn len(&self) -> usize {
-        self.undo.len()
+    pub fn changes(&self) -> usize {
+        self.changes
     }
 
     fn replace(&mut self, store: &SessionTempStore, id: TableId, new: Option<TempTable>) {
+        self.changes += 1;
         let old = store.catalog.write().unwrap().replace(id, new);
-        self.undo.push(TempDdlUndo::Replace(id, old));
+        let journaled = self
+            .undo
+            .iter()
+            .any(|op| matches!(op, TempDdlUndo::Replace(i, _) if *i == id));
+        if !journaled {
+            self.undo.push(TempDdlUndo::Replace(id, old));
+        } else if let Some(t) = old {
+            // An earlier step of this transaction created this tree, so no rollback can
+            // restore it. Free it now: a loop of TRUNCATE + INSERT then keeps at most two
+            // trees instead of one per round. A tree a reader still pins is retried later.
+            let _ = store.free_retired([Retired::Table(t)]);
+        }
     }
 
     pub fn create(
@@ -212,7 +307,7 @@ impl TempTxnJournal {
         if store.id(name).is_some() {
             return Err(Error::TableAlreadyExists(name.into()));
         }
-        let id = TableId(next_id()?);
+        let id = TableId(store.ids.next()?);
         let schema = TableSchema {
             table_id: id,
             name: name.into(),
@@ -228,7 +323,7 @@ impl TempTxnJournal {
             }
             defs.push(IndexDef {
                 table_id: id,
-                index_id: IndexId(next_id()?),
+                index_id: IndexId(store.ids.next()?),
                 name: spec.name.clone(),
                 column_indices: spec.column_indices.clone(),
                 unique: spec.unique,
@@ -272,6 +367,7 @@ impl TempTxnJournal {
             .write()
             .unwrap()
             .rename(id, name.into(), version);
+        self.changes += 1;
         self.undo
             .push(TempDdlUndo::Rename(id, schema.name, schema.version));
         Ok(())
@@ -287,7 +383,7 @@ impl TempTxnJournal {
         unique: bool,
     ) -> Result<()> {
         let table = store.table(id)?;
-        let index_id = IndexId(next_id()?);
+        let index_id = IndexId(store.ids.next()?);
         let def = IndexDef {
             index_id,
             table_id: id,
@@ -314,6 +410,7 @@ impl TempTxnJournal {
             .unwrap()
             .indexes
             .push(idx);
+        self.changes += 1;
         self.undo.push(TempDdlUndo::CreateIndex(index_id, id));
         Ok(())
     }
@@ -330,6 +427,7 @@ impl TempTxnJournal {
             .unwrap()
             .indexes
             .retain(|i| i.index_id() != index.index_id());
+        self.changes += 1;
         self.undo.push(TempDdlUndo::DropIndex(index));
         Ok(())
     }
@@ -359,43 +457,60 @@ impl TempTxnJournal {
         Ok(())
     }
 
-    pub fn finish(&mut self, store: &SessionTempStore, commit: bool) -> Result<()> {
+    /// Settle the journal at the end of the transaction and return what it retired.
+    ///
+    /// Only catalog changes happen here, and they cannot fail, so every entry is applied even
+    /// when freeing pages later fails. A table that was created and dropped in this
+    /// transaction is no longer in the catalog when its earlier entries are undone.
+    #[must_use]
+    fn finish(&mut self, store: &SessionTempStore, commit: bool) -> Vec<Retired> {
+        let mut retired = Vec::new();
+        let mut cat = store.catalog.write().unwrap();
         while let Some(op) = self.undo.pop() {
             match op {
                 TempDdlUndo::Replace(id, old) => {
-                    let retired = if commit {
-                        old
-                    } else {
-                        store.catalog.write().unwrap().replace(id, old)
-                    };
-                    if let Some(t) = retired {
-                        t.free(&store.bp)?;
-                    }
+                    let gone = if commit { old } else { cat.replace(id, old) };
+                    retired.extend(gone.map(Retired::Table));
                 }
                 TempDdlUndo::Rename(id, name, version) if !commit => {
-                    store.catalog.write().unwrap().rename(id, name, version)
+                    if cat.tables.contains_key(&id) {
+                        cat.rename(id, name, version);
+                    }
                 }
                 TempDdlUndo::CreateIndex(iid, tid) if !commit => {
-                    let mut cat = store.catalog.write().unwrap();
-                    let list = &mut cat.tables.get_mut(&tid).unwrap().indexes;
-                    let idx = list.remove(list.iter().position(|i| i.index_id() == iid).unwrap());
-                    store
-                        .bp
-                        .free_pages(&index::collect_index_pages(&store.bp, &idx)?, Lsn::ZERO)?;
+                    // Without the table, the index was freed with the table's tree.
+                    if let Some(t) = cat.tables.get_mut(&tid)
+                        && let Some(pos) = t.indexes.iter().position(|i| i.index_id() == iid)
+                    {
+                        retired.push(Retired::Index(t.indexes.remove(pos)));
+                    }
                 }
-                TempDdlUndo::DropIndex(idx) if commit => store
-                    .bp
-                    .free_pages(&index::collect_index_pages(&store.bp, &idx)?, Lsn::ZERO)?,
-                TempDdlUndo::DropIndex(idx) => {
-                    let mut cat = store.catalog.write().unwrap();
-                    let list = &mut cat.tables.get_mut(&idx.table_id()).unwrap().indexes;
-                    list.push(idx);
-                    list.sort_by_key(|i| i.index_id());
-                }
+                TempDdlUndo::DropIndex(idx) if commit => retired.push(Retired::Index(idx)),
+                TempDdlUndo::DropIndex(idx) => match cat.tables.get_mut(&idx.table_id()) {
+                    Some(t) => {
+                        t.indexes.push(idx);
+                        t.indexes.sort_by_key(|i| i.index_id());
+                    }
+                    None => retired.push(Retired::Index(idx)),
+                },
                 _ => {}
             }
         }
-        Ok(())
+        retired
+    }
+
+    /// End the transaction's temp DDL: settle the journal, then free what it retired.
+    pub(crate) fn finish_and_free(
+        &mut self,
+        store: &SessionTempStore,
+        commit: bool,
+        undo_rows: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
+        let retired = self.finish(store, commit);
+        // Undo row writes against the restored roots before any page is freed.
+        let undone = undo_rows();
+        let freed = store.free_retired(retired);
+        undone.and(freed)
     }
 }
 
@@ -486,5 +601,222 @@ impl<'a> SessionCatalog<'a> {
             return index::estimate_prefix_ndv(&t.bp, t.index(id)?.as_ref(), types);
         }
         self.db.estimate_index_ndv(id, types)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use super::TempIds;
+    use crate::db::{Database, DbConfig};
+    use crate::error::Error;
+    use crate::sql::{SqlResult, SqlSession};
+    use crate::types::{PageId, Value};
+
+    struct TestDir(PathBuf);
+
+    impl TestDir {
+        fn new(tag: &str) -> Self {
+            static NEXT: AtomicU64 = AtomicU64::new(0);
+            let dir = std::env::temp_dir().join(format!(
+                "fdb_temp_store_{tag}_{}_{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            Self(dir)
+        }
+
+        fn open(&self) -> Arc<Database> {
+            Arc::new(Database::open(&self.0, DbConfig::default()).unwrap())
+        }
+    }
+
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn rows(s: &mut SqlSession, sql: &str) -> Vec<Vec<Value>> {
+        match s.execute(sql).unwrap() {
+            SqlResult::Query { rows, .. } => rows,
+            other => panic!("expected rows from {sql}, got {other:?}"),
+        }
+    }
+
+    fn root_of(s: &SqlSession, name: &str) -> PageId {
+        let store = s.temp.as_ref().unwrap();
+        let table = store.table(store.id(name).unwrap()).unwrap();
+        PageId(table.root_page_id.load(Ordering::Acquire))
+    }
+
+    #[test]
+    fn failed_temp_free_on_rollback_is_reported_and_every_table_is_still_restored() {
+        let dir = TestDir::new("rollback_free");
+        let db = dir.open();
+        let mut s = SqlSession::new(db.clone());
+        s.execute_batch(
+            "CREATE TABLE p (k BIGINT PRIMARY KEY);
+            CREATE TEMP TABLE a (v BIGINT); INSERT INTO a VALUES (1);
+            BEGIN; INSERT INTO p VALUES (1); DROP TABLE a;
+            CREATE TEMP TABLE b (v BIGINT); INSERT INTO b VALUES (5)",
+        )
+        .unwrap();
+        let store = Arc::clone(s.temp.as_ref().unwrap());
+        // A reader still pins b's only page, so freeing b during the rollback fails.
+        let pin = store.bp.fetch_read(root_of(&s, "b")).unwrap();
+        assert!(matches!(s.execute("ROLLBACK"), Err(Error::PagePinned(_))));
+        drop(pin);
+
+        // The permanent side is aborted too: its row is gone, and its key is free.
+        assert!(rows(&mut s, "SELECT k FROM p").is_empty());
+        let mut other = SqlSession::new(db.clone());
+        other.execute("INSERT INTO p VALUES (1)").unwrap();
+        // The undo went on past the failed free: `a` and its row are back, `b` is gone.
+        assert_eq!(rows(&mut s, "SELECT v FROM a"), vec![vec![Value::Int64(1)]]);
+        assert!(s.execute("SELECT v FROM b").is_err());
+        // The pinned tree was kept, then freed when a later transaction ended.
+        assert_eq!(store.deferred_len(), 0);
+    }
+
+    #[test]
+    fn dropping_a_session_whose_temp_undo_fails_still_aborts_the_permanent_transaction() {
+        let dir = TestDir::new("drop_session");
+        let db = dir.open();
+        let mut s = SqlSession::new(db.clone());
+        s.execute_batch(
+            "CREATE TABLE p (k BIGINT PRIMARY KEY);
+            BEGIN; INSERT INTO p VALUES (1); CREATE TEMP TABLE b (v BIGINT)",
+        )
+        .unwrap();
+        let store = Arc::clone(s.temp.as_ref().unwrap());
+        let pin = store.bp.fetch_read(root_of(&s, "b")).unwrap();
+        // The only rollback comes from `Drop`, which discards its error.
+        drop(s);
+        drop(pin);
+        drop(store);
+        let mut other = SqlSession::new(db.clone());
+        other.execute("INSERT INTO p VALUES (1)").unwrap();
+        assert_eq!(
+            rows(&mut other, "SELECT k FROM p"),
+            vec![vec![Value::Int64(1)]]
+        );
+    }
+
+    #[test]
+    fn rollback_keeps_a_pinned_retired_tree_until_a_later_transaction_ends() {
+        let dir = TestDir::new("rollback_defer");
+        let db = dir.open();
+        let mut s = SqlSession::new(db);
+        s.execute_batch(
+            "CREATE TEMP TABLE keep (v BIGINT);
+            BEGIN; CREATE TEMP TABLE b (v BIGINT)",
+        )
+        .unwrap();
+        let store = Arc::clone(s.temp.as_ref().unwrap());
+        let pin = store.bp.fetch_read(root_of(&s, "b")).unwrap();
+        assert!(matches!(s.execute("ROLLBACK"), Err(Error::PagePinned(_))));
+        assert_eq!(store.deferred_len(), 1);
+        drop(pin);
+        s.execute("INSERT INTO keep VALUES (1)").unwrap();
+        assert_eq!(store.deferred_len(), 0);
+    }
+
+    #[test]
+    fn temp_cleanup_failure_after_a_durable_commit_reports_success() {
+        let dir = TestDir::new("commit_free");
+        let db = dir.open();
+        let mut s = SqlSession::new(db.clone());
+        s.execute_batch(
+            "CREATE TABLE p (k BIGINT PRIMARY KEY);
+            CREATE TEMP TABLE d (v BIGINT); INSERT INTO d VALUES (1);
+            CREATE TEMP TABLE keep (v BIGINT)",
+        )
+        .unwrap();
+        let store = Arc::clone(s.temp.as_ref().unwrap());
+        // Freeing d's old tree at COMMIT fails while this pin is held.
+        let pin = store.bp.fetch_read(root_of(&s, "d")).unwrap();
+        s.execute_batch("BEGIN; INSERT INTO p VALUES (7); DROP TABLE d")
+            .unwrap();
+        s.execute("COMMIT").unwrap();
+        assert_eq!(store.deferred_len(), 1);
+        drop(pin);
+        assert_eq!(rows(&mut s, "SELECT k FROM p"), vec![vec![Value::Int64(7)]]);
+        assert!(s.execute("SELECT v FROM d").is_err());
+        s.execute("INSERT INTO keep VALUES (1)").unwrap();
+        assert_eq!(store.deferred_len(), 0);
+        drop(s);
+        drop(store);
+        drop(db);
+
+        let db = dir.open();
+        let mut s = SqlSession::new(db);
+        assert_eq!(rows(&mut s, "SELECT k FROM p"), vec![vec![Value::Int64(7)]]);
+    }
+
+    #[test]
+    fn repeated_truncate_in_one_transaction_keeps_at_most_two_trees() {
+        let dir = TestDir::new("truncate_loop");
+        let db = dir.open();
+        let mut s = SqlSession::new(db.clone());
+        s.execute_batch(
+            "CREATE TEMP TABLE r (v BIGINT PRIMARY KEY, pad TEXT);
+            INSERT INTO r SELECT g, 'original' FROM generate_series(1, 3) AS g;
+            BEGIN",
+        )
+        .unwrap();
+        let fill = format!(
+            "TRUNCATE r; INSERT INTO r SELECT g, '{}' FROM generate_series(1, 2000) AS g",
+            "x".repeat(200)
+        );
+        s.execute_batch(&fill).unwrap();
+        let one_round = db.spill_manager().active_spill_bytes();
+        for _ in 0..20 {
+            s.execute_batch(&fill).unwrap();
+        }
+        // Each round frees the tree the previous round created. Without that, the file
+        // would hold about 20 copies of the table.
+        let after = db.spill_manager().active_spill_bytes();
+        assert!(
+            after <= one_round * 3,
+            "temp file grew from {one_round} to {after} bytes"
+        );
+        assert_eq!(
+            rows(&mut s, "SELECT count(*) FROM r"),
+            vec![vec![Value::Int64(2000)]]
+        );
+        s.execute("ROLLBACK").unwrap();
+        assert_eq!(
+            rows(&mut s, "SELECT v, pad FROM r ORDER BY v"),
+            (1..=3)
+                .map(|v| vec![Value::Int64(v), Value::VarChar("original".into())])
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn temporary_ids_belong_to_their_session() {
+        let dir = TestDir::new("temp_ids");
+        let db = dir.open();
+        let mut a = SqlSession::new(db.clone());
+        let mut b = SqlSession::new(db);
+        a.temp_ids = Arc::new(TempIds::starting_at(u32::MAX - 1));
+        a.execute("CREATE TEMP TABLE last (v BIGINT)").unwrap();
+        fn exhausted(result: crate::error::Result<SqlResult>) -> bool {
+            matches!(result, Err(Error::InvalidSchema(m)) if m.contains("IDs exhausted"))
+        }
+        assert!(exhausted(a.execute("CREATE TEMP TABLE more (v BIGINT)")));
+        // Releasing the store does not hand out an ID again.
+        a.execute("DROP TABLE last").unwrap();
+        assert!(a.temp.is_none());
+        assert!(exhausted(a.execute("CREATE TEMP TABLE again (v BIGINT)")));
+        // Other sessions keep their own IDs.
+        b.execute("CREATE TEMP TABLE mine (v BIGINT PRIMARY KEY)")
+            .unwrap();
+        b.execute("INSERT INTO mine VALUES (1)").unwrap();
     }
 }

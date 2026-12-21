@@ -826,7 +826,10 @@ fn execute_plan_inner(
                     ensure_no_open_txn(active_txn, "TRUNCATE")?;
                     let mut journal = TempTxnJournal::default();
                     let result = stage(&mut journal).and_then(|_| db.truncate_tables(&permanent));
-                    journal.finish(store, result.is_ok())?;
+                    // Once the permanent truncate is durable, a failure to free the old temp
+                    // trees must not be reported as a failed TRUNCATE. Such trees are retried
+                    // when a later transaction ends.
+                    let _ = journal.finish_and_free(store, result.is_ok(), || Ok(()));
                     result?;
                     return Ok(SqlResult::CommandOk {
                         tag: "TRUNCATE TABLE".into(),
