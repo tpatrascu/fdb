@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex};
 
 use arrow_schema::SchemaRef;
 
+use super::recursive_group::ThinGroup;
 use crate::error::{Error, Result};
 use crate::exec::batch::ExecBatch;
 use crate::exec::pipeline::agg::{DistinctSink, HashAggregateSink, VecAggSpec};
@@ -157,6 +158,17 @@ pub enum OpDesc {
         limit: Option<BoundExpr>,
         offset: Option<BoundExpr>,
     },
+    KeyedStateLookupJoin {
+        kind: JoinKind,
+        left_keys: Vec<VecExpr>,
+        null_safe: Vec<bool>,
+        residual_on: Option<VecExpr>,
+        right_schema: SchemaRef,
+        projection: Vec<usize>,
+        filters: Vec<(Vec<usize>, VecExpr)>,
+        combined_schema: SchemaRef,
+        output_schema: SchemaRef,
+    },
     HashJoinProbe {
         join_id: usize,
         kind: JoinKind,
@@ -282,6 +294,7 @@ pub enum SinkDesc {
 /// Producer ids consumed by one streaming stage: spools it reads and joins it probes.
 #[derive(Default)]
 struct StageConsumes {
+    reads_state: bool,
     spools: Vec<usize>,
     hash_joins: Vec<usize>,
     nljs: Vec<usize>,
@@ -300,6 +313,7 @@ impl StageConsumes {
     fn push_stage(&mut self, desc: &StreamingStageDesc) {
         for op in &desc.ops {
             match op {
+                OpDesc::KeyedStateLookupJoin { .. } => self.reads_state = true,
                 OpDesc::HashJoinProbe { join_id, .. } => self.hash_joins.push(*join_id),
                 OpDesc::NestedLoopJoinProbe { nlj_id, .. } => self.nljs.push(*nlj_id),
                 OpDesc::TemporalJoinProbe { temporal_id, .. } => {
@@ -392,8 +406,9 @@ impl PipelinePlan {
                         }
                     }
                 }
-                desc.step_plan
-                    .validate_with_external_spools(1 + desc.captured_outer_spools.len())?;
+                desc.step_plan.validate_with_external_spools(
+                    1 + desc.captured_outer_spools.len() + usize::from(desc.mode.is_keyed()),
+                )?;
             }
         }
         Self::check_consumes(
@@ -683,6 +698,7 @@ struct ProbeBudget {
 }
 
 struct RequiredProducers {
+    reusable: Vec<bool>,
     spools: Vec<bool>,
     hash_joins: Vec<usize>,
     hash_join_fallbacks: Vec<bool>,
@@ -695,6 +711,7 @@ struct RequiredProducers {
 impl RequiredProducers {
     fn new(plan: &PipelinePlan) -> Self {
         Self {
+            reusable: vec![false; plan.num_hash_joins],
             spools: vec![false; plan.num_spools],
             hash_joins: vec![0; plan.num_hash_joins],
             hash_join_fallbacks: vec![false; plan.num_hash_joins],
@@ -765,7 +782,8 @@ fn queue_overflow_bytes(ops: &[OpDesc], ctx: &ExecContext<'_>) -> usize {
     let limit = ctx.memory_manager().limit_bytes();
     ops.iter()
         .filter_map(|op| match op {
-            OpDesc::HashJoinProbe { output_schema, .. }
+            OpDesc::KeyedStateLookupJoin { output_schema, .. }
+            | OpDesc::HashJoinProbe { output_schema, .. }
             | OpDesc::NestedLoopJoinProbe { output_schema, .. }
             | OpDesc::IndexNestedLoopJoin { output_schema, .. }
             | OpDesc::TemporalJoinProbe { output_schema, .. }
@@ -778,7 +796,243 @@ fn queue_overflow_bytes(ops: &[OpDesc], ctx: &ExecContext<'_>) -> usize {
         .unwrap_or(0)
 }
 
+impl PipelinePlan {
+    /// Producer IDs are local to the template. Walk in topological order,
+    /// including probes embedded in CONCAT, so a variant breaker taints
+    /// every downstream consumer, even one sourced from a captured spool.
+    pub(crate) fn classify_recursive_step(&mut self, state: Option<usize>) -> (Vec<bool>, bool) {
+        let mut variant = RequiredProducers::new(self);
+        variant.spools[0] = true;
+        if let Some(i) = state {
+            variant.spools[i] = true;
+        }
+        let mut scan = false;
+        let mut hoisted = Vec::new();
+        for st in &mut self.stages {
+            let reads = StageConsumes::of(&st.stage);
+            scan |= state.is_some_and(|s| reads.spools.contains(&s));
+            let varies = reads.reads_state
+                || reads.spools.iter().any(|&i| variant.spools[i])
+                || reads.hash_joins.iter().any(|&i| variant.hash_joins[i] != 0)
+                || reads.nljs.iter().any(|&i| variant.nljs[i])
+                || reads
+                    .temporal_joins
+                    .iter()
+                    .any(|&i| variant.temporal_joins[i]);
+            hoisted.push(!varies);
+            if varies {
+                match &st.sink {
+                    SinkDesc::HashJoinBuild { join_id, .. } => variant.hash_joins[*join_id] = 1,
+                    SinkDesc::NestedLoopJoinBuild { nlj_id, .. } => variant.nljs[*nlj_id] = true,
+                    SinkDesc::TemporalJoinBuild { temporal_id, .. } => {
+                        variant.temporal_joins[*temporal_id] = true
+                    }
+                    sink => variant.spools[spool_output(sink)] = true,
+                }
+            } else {
+                st.name.push_str(" [hoisted]");
+            }
+        }
+        scan |= state.is_some_and(|s| StageConsumes::of(&self.final_stage).spools.contains(&s));
+        (hoisted, scan)
+    }
+}
+
+fn spool_output(sink: &SinkDesc) -> usize {
+    match sink {
+        SinkDesc::CteSpool { spool_id }
+        | SinkDesc::HashAggregate { spool_id, .. }
+        | SinkDesc::Distinct { spool_id, .. }
+        | SinkDesc::Sort { spool_id, .. }
+        | SinkDesc::TopK { spool_id, .. }
+        | SinkDesc::Window { spool_id, .. } => *spool_id,
+        SinkDesc::RecursiveCte(d) => d.output_spool_id,
+        _ => unreachable!("join has no output spool"),
+    }
+}
+
+struct RoundStage {
+    index: usize,
+    group: Option<Arc<SinkDesc>>,
+    inline: Option<InlineStage>,
+}
+
+struct InlineStage {
+    input: usize,
+    ops: super::scheduler::InlineOps,
+}
+
+pub(super) struct StepRunner<'a> {
+    desc: &'a RecursiveDriverDesc,
+    rt: RuntimeState,
+    required: RequiredProducers,
+    variants: Vec<RoundStage>,
+    inline: Option<InlineStage>,
+}
+
+impl<'a> StepRunner<'a> {
+    pub fn new(
+        desc: &'a RecursiveDriverDesc,
+        captured: &[Arc<SpoolBuffer>],
+        frontier: Arc<SpoolBuffer>,
+        state: Option<super::keyed_state::SharedState>,
+        ctx: &ExecContext<'_>,
+    ) -> Result<Self> {
+        let plan = &desc.step_plan;
+        let mut rt = RuntimeState::new_nested(plan, frontier, captured);
+        rt.state = state;
+        let (mut required, order) = rt.requirements(plan, false, ctx)?;
+        let mut variants = Vec::new();
+        for i in order.into_iter().rev() {
+            if !desc.hoisted[i] {
+                variants.push(RoundStage {
+                    index: i,
+                    group: ThinGroup::template(&plan.stages[i].sink),
+                    inline: None,
+                });
+                continue;
+            }
+            let st = &plan.stages[i];
+            if let SinkDesc::HashJoinBuild { join_id, .. } = st.sink {
+                required.reusable[join_id] = true;
+                #[cfg(test)]
+                {
+                    Arc::get_mut(rt.hash_joins[join_id].as_mut().unwrap())
+                        .unwrap()
+                        .recursive_build = true;
+                }
+            }
+            rt.run_upstream_stage(st, plan.serial, &required, ctx)?;
+            #[cfg(test)]
+            {
+                crate::exec::profile::count("recursive_invariant_builds", 1);
+            }
+        }
+        // Only stateless, non-flushing operators may keep worker scratch
+        // across rounds. Grace probes and FULL joins require a fresh drain.
+        let compile = |stage: &StreamingStageDesc, align: bool| -> Result<Option<InlineStage>> {
+            let SourceDesc::Spool { spool_id, .. } = stage.source else {
+                return Ok(None);
+            };
+            if !stage.ops.iter().all(|op| match op {
+                OpDesc::Project { .. }
+                | OpDesc::Filter { .. }
+                | OpDesc::KeyedStateLookupJoin { .. } => true,
+                OpDesc::HashJoinProbe { join_id, kind, .. } => {
+                    *kind != JoinKind::Full
+                        && required.reusable[*join_id]
+                        && !rt.hash_joins[*join_id].as_ref().unwrap().is_spilled()
+                }
+                _ => false,
+            }) {
+                return Ok(None);
+            }
+            let mut ops = rt.build_ops(&stage.ops, vec![]);
+            if align {
+                ops.push(BoxedOp::new(SchemaAlignOp::new(desc.schema.clone())));
+            }
+            Ok(Some(InlineStage {
+                input: spool_id,
+                ops: super::scheduler::InlineOps::new(ops, ctx)?,
+            }))
+        };
+        for variant in &mut variants {
+            if variant.group.is_some() {
+                variant.inline = compile(&plan.stages[variant.index].stage, false)?;
+            }
+        }
+        let inline = compile(&plan.final_stage, true)?;
+        Ok(Self {
+            desc,
+            rt,
+            required,
+            variants,
+            inline,
+        })
+    }
+
+    pub fn run(
+        &mut self,
+        frontier: Arc<SpoolBuffer>,
+        sink: BoxedSink,
+        serial: bool,
+        ctx: &ExecContext<'_>,
+    ) -> Result<()> {
+        let plan = &self.desc.step_plan;
+        let thin = frontier.total_rows() <= ctx.target_batch_size() as u64;
+        let serial = serial || plan.serial || thin;
+
+        self.rt.spools[0] = frontier;
+        let state_slot = self.desc.captured_outer_spools.len() + 1;
+        if self.desc.scan_state {
+            let spool = &self.rt.spools[state_slot];
+            self.rt
+                .state
+                .as_ref()
+                .unwrap()
+                .read()
+                .unwrap()
+                .scan_all(spool, ctx)?;
+            spool.seal_checked(ctx)?;
+        }
+        for stage in &mut self.variants {
+            let st = &plan.stages[stage.index];
+            if thin && let Some(spec) = &stage.group {
+                let output = self.rt.spools[spool_output(spec)].clone();
+                let sink = BoxedSink::new(ThinGroup::new(spec.clone(), output));
+                if let Some(inline) = &mut stage.inline
+                    && !self.rt.spools[inline.input].is_spilled()
+                {
+                    inline
+                        .ops
+                        .execute(self.rt.spools[inline.input].batches(), sink, ctx)?;
+                    continue;
+                }
+                let (src, ops) = self.rt.build_stage(&st.stage, ctx, None)?;
+                execute_pipeline(
+                    &Pipeline::new(st.name.clone(), src, ops, sink).with_serial(true),
+                    ctx,
+                )?;
+            } else {
+                self.rt
+                    .run_upstream_stage(st, serial, &self.required, ctx)?;
+            }
+        }
+        if thin
+            && let Some(inline) = &mut self.inline
+            && !self.rt.spools[inline.input].is_spilled()
+        {
+            inline
+                .ops
+                .execute(self.rt.spools[inline.input].batches(), sink, ctx)?;
+        } else {
+            let (src, mut ops) = self.rt.build_stage(&plan.final_stage, ctx, None)?;
+            ops.push(BoxedOp::new(SchemaAlignOp::new(self.desc.schema.clone())));
+            execute_pipeline(
+                &Pipeline::new("recursive_step", src, ops, sink).with_serial(serial),
+                ctx,
+            )?;
+        }
+        // Drop all variant producers before admitting the next delta.
+        self.rt.spools[0] = Arc::default();
+        if self.desc.scan_state {
+            self.rt.spools[state_slot] = Arc::default();
+        }
+        for stage in &self.variants {
+            let st = &plan.stages[stage.index];
+            match &st.sink {
+                SinkDesc::HashJoinBuild { .. }
+                | SinkDesc::NestedLoopJoinBuild { .. }
+                | SinkDesc::TemporalJoinBuild { .. } => self.rt.reset_join(plan, st),
+                sink => self.rt.spools[spool_output(sink)] = Arc::default(),
+            }
+        }
+        Ok(())
+    }
+}
+
 pub(crate) struct RuntimeState {
+    state: Option<super::keyed_state::SharedState>,
     spools: Vec<Arc<SpoolBuffer>>,
     hash_joins: Vec<Option<Arc<HashJoinState>>>,
     nljs: Vec<Option<Arc<NestedLoopJoinState>>>,
@@ -825,66 +1079,71 @@ impl RuntimeState {
     }
 
     fn with_spools(plan: &PipelinePlan, spools: Vec<Arc<SpoolBuffer>>) -> Self {
-        let mut hash_joins: Vec<Option<Arc<HashJoinState>>> = vec![None; plan.num_hash_joins];
-        let mut nljs: Vec<Option<Arc<NestedLoopJoinState>>> = vec![None; plan.num_nljs];
-        let mut temporal_joins: Vec<Option<Arc<TemporalJoinState>>> =
+        let hash_joins: Vec<Option<Arc<HashJoinState>>> = vec![None; plan.num_hash_joins];
+        let nljs: Vec<Option<Arc<NestedLoopJoinState>>> = vec![None; plan.num_nljs];
+        let temporal_joins: Vec<Option<Arc<TemporalJoinState>>> =
             vec![None; plan.num_temporal_joins];
 
-        for st in &plan.stages {
-            match &st.sink {
-                SinkDesc::HashJoinBuild {
-                    join_id,
-                    right_schema,
-                    right_keys,
-                    null_safe,
-                } => {
-                    let mut state = HashJoinState::new(
-                        Arc::clone(right_schema),
-                        right_keys.clone(),
-                        null_safe.clone(),
-                    );
-                    state.strategy = crate::exec::keys::JoinKeys::choose(
-                        plan,
-                        *join_id,
-                        right_schema,
-                        right_keys,
-                        null_safe,
-                    );
-                    hash_joins[*join_id] = Some(Arc::new(state));
-                }
-                SinkDesc::NestedLoopJoinBuild {
-                    nlj_id,
-                    right_schema,
-                } => {
-                    nljs[*nlj_id] =
-                        Some(Arc::new(NestedLoopJoinState::new(Arc::clone(right_schema))));
-                }
-                SinkDesc::TemporalJoinBuild {
-                    temporal_id,
-                    right_schema,
-                    right_keys,
-                    null_safe,
-                    bloom_types,
-                    right_ts,
-                    mode,
-                } => {
-                    temporal_joins[*temporal_id] = Some(Arc::new(TemporalJoinState::new(
-                        Arc::clone(right_schema),
-                        right_keys.clone(),
-                        null_safe.clone(),
-                        bloom_types.clone(),
-                        right_ts.clone(),
-                        mode.clone(),
-                    )));
-                }
-                _ => {}
-            }
-        }
-        Self {
+        let mut rt = Self {
+            state: None,
             spools,
             hash_joins,
             nljs,
             temporal_joins,
+        };
+        for st in &plan.stages {
+            rt.reset_join(plan, st);
+        }
+        rt
+    }
+    fn reset_join(&mut self, plan: &PipelinePlan, st: &PipelineStageDesc) {
+        match &st.sink {
+            SinkDesc::HashJoinBuild {
+                join_id,
+                right_schema,
+                right_keys,
+                null_safe,
+            } => {
+                let mut state = HashJoinState::new(
+                    Arc::clone(right_schema),
+                    right_keys.clone(),
+                    null_safe.clone(),
+                );
+                state.strategy = crate::exec::keys::JoinKeys::choose(
+                    plan,
+                    *join_id,
+                    right_schema,
+                    right_keys,
+                    null_safe,
+                );
+                self.hash_joins[*join_id] = Some(Arc::new(state));
+            }
+            SinkDesc::NestedLoopJoinBuild {
+                nlj_id,
+                right_schema,
+            } => {
+                self.nljs[*nlj_id] =
+                    Some(Arc::new(NestedLoopJoinState::new(Arc::clone(right_schema))));
+            }
+            SinkDesc::TemporalJoinBuild {
+                temporal_id,
+                right_schema,
+                right_keys,
+                null_safe,
+                bloom_types,
+                right_ts,
+                mode,
+            } => {
+                self.temporal_joins[*temporal_id] = Some(Arc::new(TemporalJoinState::new(
+                    Arc::clone(right_schema),
+                    right_keys.clone(),
+                    null_safe.clone(),
+                    bloom_types.clone(),
+                    right_ts.clone(),
+                    mode.clone(),
+                )));
+            }
+            _ => {}
         }
     }
 
@@ -1269,6 +1528,12 @@ impl RuntimeState {
                 OpDesc::LimitOffset { .. } => {
                     BoxedOp::new(limits.pop().expect("resolved LIMIT/OFFSET operator"))
                 }
+                op @ OpDesc::KeyedStateLookupJoin { .. } => {
+                    BoxedOp::new(super::join::KeyedLookup {
+                        state: self.state.clone().expect("lookup inside keyed step"),
+                        desc: op.clone(),
+                    })
+                }
                 OpDesc::HashJoinProbe {
                     join_id,
                     kind,
@@ -1390,6 +1655,7 @@ impl RuntimeState {
                         required.hash_joins[*join_id],
                         required.hash_join_fallbacks[*join_id],
                     )
+                    .reusable(required.reusable[*join_id])
                     .with_preserve_unmatched_build(preserve_unmatched)
                     .with_probe_bytes(budget.work.saturating_add(read), serial),
                 )
@@ -1470,22 +1736,6 @@ impl RuntimeState {
         Ok((sink, None))
     }
 
-    /// Execute a nested recursive step plan into `sink`, appending zero-copy alignment to `schema`.
-    pub(crate) fn execute_nested_with_sink(
-        &self,
-        plan: &PipelinePlan,
-        schema: &SchemaRef,
-        serial: bool,
-        ctx: &ExecContext<'_>,
-        sink: BoxedSink,
-    ) -> Result<()> {
-        let (source, mut ops) = self.prepare_final_stage(plan, false, ctx)?;
-        ops.push(BoxedOp::new(SchemaAlignOp::new(Arc::clone(schema))));
-        let final_pipe =
-            Pipeline::new("recursive_step", source, ops, sink).with_serial(serial || plan.serial);
-        execute_pipeline(&final_pipe, ctx)
-    }
-
     fn prepare_final_stage(
         &self,
         plan: &PipelinePlan,
@@ -1495,10 +1745,27 @@ impl RuntimeState {
         if ctx.is_cancelled() {
             return Err(Error::Cancelled);
         }
-        let mut required = RequiredProducers::new(plan);
-        // Built before anything else so that an invalid `LIMIT`/`OFFSET` parameter of the
-        // final stage is still reported before any upstream stage runs.
         let final_stage = self.build_stage(&plan.final_stage, ctx, None)?;
+        let (required, run_order) = self.requirements(plan, streamed, ctx)?;
+        // Run the required stages in topological order, building each pipeline immediately
+        // before it executes and dropping it immediately after. Peak retention is therefore
+        // the largest single stage rather than the sum of all of them.
+        for i in run_order.into_iter().rev() {
+            if ctx.is_cancelled() {
+                return Err(Error::Cancelled);
+            }
+            self.run_upstream_stage(&plan.stages[i], plan.serial, &required, ctx)?;
+        }
+        Ok(final_stage)
+    }
+
+    fn requirements(
+        &self,
+        plan: &PipelinePlan,
+        streamed: bool,
+        ctx: &ExecContext<'_>,
+    ) -> Result<(RequiredProducers, Vec<usize>)> {
+        let mut required = RequiredProducers::new(plan);
         self.mark_required(&plan.final_stage, streamed, ctx, &mut required)?;
 
         // A live consumer marks its producer. Walking backwards ensures all consumers of
@@ -1526,16 +1793,7 @@ impl RuntimeState {
             self.mark_required(&st.stage, false, ctx, &mut required)?;
         }
 
-        // Run the required stages in topological order, building each pipeline immediately
-        // before it executes and dropping it immediately after. Peak retention is therefore
-        // the largest single stage rather than the sum of all of them.
-        for i in run_order.into_iter().rev() {
-            if ctx.is_cancelled() {
-                return Err(Error::Cancelled);
-            }
-            self.run_upstream_stage(&plan.stages[i], plan.serial, &required, ctx)?;
-        }
-        Ok(final_stage)
+        Ok((required, run_order))
     }
 
     /// Build, execute, and drop the pipeline of a single required upstream breaker stage.
@@ -1859,6 +2117,9 @@ impl OpDesc {
                 }
                 let _ = write!(out, "LimitOffset [{}]", parts.join(", "));
             }
+            OpDesc::KeyedStateLookupJoin { kind, .. } => {
+                let _ = write!(out, "KeyedStateLookupJoin [{kind:?}]");
+            }
             OpDesc::HashJoinProbe {
                 join_id,
                 kind,
@@ -2035,7 +2296,10 @@ impl SinkDesc {
                 );
             }
             SinkDesc::RecursiveCte(desc) => {
-                let mode = if desc.distinct { "UNION" } else { "UNION ALL" };
+                let mode = &desc.mode;
+                if desc.scan_state {
+                    let _ = writeln!(out, "{pad}[recurring scan O(|S|)/round]");
+                }
                 let caps: Vec<String> = desc
                     .captured_outer_spools
                     .iter()

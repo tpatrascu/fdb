@@ -239,6 +239,20 @@ fn canonicalize_multiset(rows: &[Vec<Value>]) -> Vec<Vec<OrdValue>> {
 }
 
 fn open_graph_db(graph: &Graph, tag: &str) -> (TestDir, Arc<Database>) {
+    open_graph_with_ratio(graph, tag, ExecutionConfig::default().spill_trigger_ratio)
+}
+
+// Make even the small topology fixtures exercise the disk path under
+// the tight statement cap. The default-memory runs still fit in RAM.
+fn open_recursive_graph_db(graph: &Graph, tag: &str) -> (TestDir, Arc<Database>) {
+    open_graph_with_ratio(graph, tag, 0.025)
+}
+
+fn open_graph_with_ratio(
+    graph: &Graph,
+    tag: &str,
+    spill_trigger_ratio: f64,
+) -> (TestDir, Arc<Database>) {
     let dir = TestDir::new(&format!("{tag}_{}", graph.name));
     let db = Arc::new(
         Database::open(
@@ -248,6 +262,7 @@ fn open_graph_db(graph: &Graph, tag: &str) -> (TestDir, Arc<Database>) {
                 exec: ExecutionConfig {
                     worker_threads: 4,
                     target_batch_size: 32,
+                    spill_trigger_ratio,
                     ..ExecutionConfig::default()
                 },
                 ..DbConfig::default()
@@ -323,9 +338,16 @@ fn run_query_matrix(
                 .execute(&format!("SET statement_memory_limit_bytes = {mem}"))
                 .unwrap();
         }
+        let before = db.spill_manager().total_bytes_spilled();
         let rows = query_rows(session.execute(sql).unwrap_or_else(|e| {
             panic!("[{graph_name} / {query_name} / {}] failed: {e}", mode.label)
         }));
+        if mode.memory_limit_bytes.is_some() && sql.starts_with("WITH RECURSIVE") {
+            assert!(
+                db.spill_manager().total_bytes_spilled() > before,
+                "{graph_name} {query_name} did not spill"
+            );
+        }
         assert_eq!(
             canonicalize_multiset(&rows),
             expected_canon,
@@ -749,6 +771,575 @@ fn g1_larger_rmat_spills_cleanly_for_w9_and_w15() {
     );
     assert_eq!(dist_rows, expected_dist);
 
+    assert_eq!(db.memory_manager().used_bytes(), 0);
+    assert_eq!(db.spill_manager().active_file_count(), 0);
+}
+
+const BFS: &str = "WITH RECURSIVE bfs(v,lvl) USING KEY (v) AS (
+    SELECT 0,0 UNION
+    SELECT e.dst,MIN(b.lvl)+1 FROM bfs b JOIN edges e ON e.src=b.v
+    WHERE NOT EXISTS (SELECT 1 FROM recurring.bfs s WHERE s.v=e.dst)
+    GROUP BY e.dst
+) SELECT v,lvl FROM bfs";
+
+const REACH: &str = "WITH RECURSIVE r(v) AS (
+    SELECT 0 UNION SELECT e.dst FROM r JOIN edges e ON e.src=r.v
+) SELECT v FROM r";
+
+fn ints(xs: &[i64]) -> Vec<Value> {
+    xs.iter().copied().map(Value::Int64).collect()
+}
+
+fn distances(g: &Graph, source: i64) -> BTreeMap<i64, i64> {
+    let mut dist = BTreeMap::from([(source, 0)]);
+    let mut queue = std::collections::VecDeque::from([source]);
+    while let Some(u) = queue.pop_front() {
+        let d = dist[&u] + 1;
+        for &(_, v, _) in g.edges.iter().filter(|e| e.0 == u) {
+            if let std::collections::btree_map::Entry::Vacant(slot) = dist.entry(v) {
+                slot.insert(d);
+                queue.push_back(v);
+            }
+        }
+    }
+    dist
+}
+
+fn adjacency(g: &Graph) -> BTreeMap<i64, BTreeSet<i64>> {
+    let mut adj: BTreeMap<_, _> = g.nodes.iter().map(|&v| (v, BTreeSet::new())).collect();
+    for &(a, b, _) in &g.edges {
+        if a != b {
+            adj.get_mut(&a).unwrap().insert(b);
+            adj.get_mut(&b).unwrap().insert(a);
+        }
+    }
+    adj
+}
+
+#[test]
+fn w1_to_w4_frontier_reachability_distances_and_components() {
+    for graph in standard_graphs() {
+        let (_dir, db) = open_recursive_graph_db(&graph, "w1_w4");
+        let run = |name, sql, expected: Vec<Vec<Value>>| {
+            run_query_matrix(&db, &graph.name, name, sql, &expected)
+        };
+        let d = distances(&graph, 0);
+        run("W1", BFS, d.iter().map(|(&v, &d)| ints(&[v, d])).collect());
+        run("W2", REACH, d.keys().map(|&v| ints(&[v])).collect());
+        let adj = adjacency(&graph);
+        let mut component = BTreeMap::new();
+        for &src in &graph.nodes {
+            let mut work = vec![src];
+            while let Some(v) = work.pop() {
+                if let std::collections::btree_map::Entry::Vacant(e) = component.entry(v) {
+                    e.insert(src);
+                    work.extend(adj[&v].iter().copied());
+                }
+            }
+        }
+        run(
+            "W2 undirected",
+            "WITH RECURSIVE r(v) AS (
+            SELECT 0 UNION SELECT e.dst FROM r JOIN edges e ON e.src=r.v
+            UNION SELECT DISTINCT e.src FROM r JOIN edges e ON e.dst=r.v
+            ) SELECT v FROM r",
+            component
+                .iter()
+                .filter(|(_, l)| **l == 0)
+                .map(|(&v, _)| ints(&[v]))
+                .collect(),
+        );
+
+        let mut paths = BTreeMap::from([(0, (0.0, None))]);
+        for _ in &graph.nodes {
+            for &(a, b, w) in &graph.edges {
+                if let Some(&(prev, _)) = paths.get(&a) {
+                    let cand = (prev + w, Some(a));
+                    if paths.get(&b).is_none_or(|&old| cand < old) {
+                        paths.insert(b, cand);
+                    }
+                }
+            }
+        }
+        run(
+            "W3",
+            "WITH RECURSIVE dist(v,d,parent) USING KEY(v) AS (
+            SELECT 0,0.0,CAST(NULL AS BIGINT) UNION
+            SELECT c.v,c.d,c.p FROM (
+                SELECT e.dst AS v, MIN(f.d+e.w) AS d, ARG_MIN(f.v,f.d+e.w) AS p
+                FROM dist f JOIN edges e ON e.src=f.v GROUP BY e.dst
+            ) c LEFT JOIN recurring.dist s ON c.v=s.v
+            WHERE s.d IS NULL OR c.d<s.d OR (c.d=s.d AND c.p<s.parent)
+            ) SELECT * FROM dist",
+            paths
+                .into_iter()
+                .map(|(v, (d, p))| {
+                    vec![
+                        Value::Int64(v),
+                        Value::Float64(d),
+                        p.map_or(Value::Null, Value::Int64),
+                    ]
+                })
+                .collect(),
+        );
+        run(
+            "W4",
+            "WITH RECURSIVE ue(a,b) AS (SELECT src,dst FROM edges UNION SELECT dst,src FROM edges),
+            cc(v,label) USING KEY(v) AS (SELECT id,id FROM nodes UNION
+                SELECT c.v,c.label FROM (SELECT u.b AS v, MIN(f.label) AS label
+                FROM cc f JOIN ue u ON u.a=f.v GROUP BY u.b) c
+                JOIN recurring.cc r ON r.v=c.v WHERE c.label<r.label
+            ) SELECT * FROM cc",
+            component.iter().map(|(&v, &l)| ints(&[v, l])).collect(),
+        );
+    }
+}
+
+#[test]
+fn keyed_recursion_snapshots_duplicates_and_limits() {
+    use fdb::{Error, RecursionLimitKind};
+    let (_dir, db) = open_graph_db(&gen_path(6), "keyed");
+    let mut s = SqlSession::new(db.clone());
+    let plan = format!(
+        "{:?}",
+        query_rows(s.execute(&format!("EXPLAIN {BFS}")).unwrap())
+    );
+    assert!(
+        plan.contains("KeyedStateLookupJoin") && plan.contains("[hoisted]"),
+        "{plan}"
+    );
+    for (round, body) in [
+        (0, "SELECT 1,1 UNION SELECT 1,2 UNION SELECT * FROM r"),
+        (
+            1,
+            "SELECT 1,1 UNION SELECT * FROM r UNION ALL SELECT * FROM r",
+        ),
+        (
+            0,
+            "SELECT NULL::BIGINT,1 UNION ALL SELECT NULL::BIGINT,2 UNION SELECT * FROM r",
+        ),
+    ] {
+        let sql = format!("WITH RECURSIVE r(k,x) USING KEY (k) AS ({body}) SELECT * FROM r");
+        assert!(
+            matches!(s.execute(&sql),Err(Error::DuplicateRecursiveKey {round:r,..}) if r==round),
+            "{sql}"
+        );
+    }
+    for (op, expected) in [("=", 0), ("IS NOT DISTINCT FROM", 2)] {
+        let sql = format!(
+            "WITH RECURSIVE r(k,x) USING KEY (k) AS (
+            SELECT NULL::BIGINT,0 UNION SELECT f.k,s.x+1 FROM r f
+            JOIN recurring.r s ON f.k {op} s.k WHERE f.x<2
+        ) SELECT * FROM r"
+        );
+        assert_eq!(
+            query_rows(s.execute(&sql).unwrap()),
+            vec![vec![Value::Null, Value::Int64(expected)]]
+        );
+    }
+    // Both rows are emitted twice, but only key 2 changes. On the second
+    // iteration COUNT(*) sees one working row by default and two with KEEP.
+    for (keep, expected) in [("", 3), ("KEEP UNCHANGED", 4)] {
+        let sql = format!(
+            "WITH RECURSIVE r(k,x) USING KEY(k) {keep} AS (
+            SELECT 1,0 UNION SELECT 2,0 UNION ALL
+            SELECT k, CASE WHEN k=1 THEN 0 ELSE x+(SELECT COUNT(*) FROM r) END
+            FROM r WHERE (SELECT MAX(x) FROM r)<3
+        ) SELECT * FROM r ORDER BY k"
+        );
+        assert_eq!(
+            query_rows(s.execute(&sql).unwrap()),
+            vec![ints(&[1, 0]), ints(&[2, expected])]
+        );
+    }
+    s.execute("SET max_recursion_rounds=3").unwrap();
+    let stable =
+        "WITH RECURSIVE r(k,x) USING KEY(k) AS (SELECT 1,1 UNION SELECT * FROM r) SELECT * FROM r";
+    assert_eq!(query_rows(s.execute(stable).unwrap()), vec![ints(&[1, 1])]);
+    assert!(matches!(
+        s.execute(&stable.replace("KEY(k)", "KEY(k) KEEP UNCHANGED")),
+        Err(Error::RecursionLimitExceeded {
+            kind: RecursionLimitKind::Rounds,
+            count: 4,
+            ..
+        })
+    ));
+    s.execute("SET max_recursion_rows=1").unwrap();
+    assert!(matches!(
+        s.execute(BFS),
+        Err(Error::RecursionLimitExceeded {
+            kind: RecursionLimitKind::Rows,
+            count: 2,
+            ..
+        })
+    ));
+    s.execute("RESET ALL").unwrap();
+    for bad in [
+        "WITH r(k) USING KEY(k) AS (SELECT 1) SELECT * FROM r",
+        "WITH RECURSIVE r(k) USING KEY(k) AS (SELECT 1) SELECT * FROM r",
+        "WITH RECURSIVE r(k) USING KEY(k,k) AS (SELECT 1 UNION SELECT k FROM r) SELECT * FROM r",
+        "WITH RECURSIVE r(k) USING KEY(x) AS (SELECT 1 UNION SELECT k FROM r) SELECT * FROM r",
+        "SELECT * FROM recurring.edges",
+        "WITH RECURSIVE r(k) AS (SELECT 1 UNION SELECT k FROM recurring.r) SELECT * FROM r",
+        "WITH RECURSIVE r(k) AS (SELECT 1 UNION SELECT k FROM r UNION ALL SELECT k FROM r) SELECT * FROM r",
+    ] {
+        assert!(s.execute(bad).is_err(), "{bad}");
+    }
+    assert!(
+        matches!(s.execute(&format!("CREATE MATERIALIZED VIEW bad AS {stable}")),Err(Error::ViewNotIncremental(ref msg)) if msg.contains("USING KEY"))
+    );
+    assert_eq!(db.memory_manager().used_bytes(), 0);
+    assert_eq!(db.spill_manager().active_file_count(), 0);
+}
+
+#[test]
+#[ignore = "release latency gate, run on an idle host"]
+fn g2_path_latency() {
+    let dir = TestDir::new("latency");
+    let mut cfg = DbConfig {
+        sync_on_commit: false,
+        ..Default::default()
+    };
+    cfg.exec.worker_threads = 1;
+    cfg.exec.max_recursion_rounds = 100_000;
+    let db = Arc::new(Database::open(&dir.0, cfg).unwrap());
+    let mut s = SqlSession::new(db.clone());
+    s.execute("CREATE TABLE edges(src BIGINT NOT NULL,dst BIGINT NOT NULL)")
+        .unwrap();
+    let tid = db.table_id("edges").unwrap();
+    for start in (0..99_999).step_by(1000) {
+        let mut tx = db.begin_txn();
+        for v in start..(start + 1000).min(99_999) {
+            tx.insert(tid, ints(&[v, v + 1])).unwrap();
+        }
+        tx.commit().unwrap();
+    }
+    for (name, sql, limit_ms) in [
+        (
+            "UNION",
+            REACH.replace("SELECT v FROM r", "SELECT COUNT(*) FROM r"),
+            2000,
+        ),
+        (
+            "BFS",
+            BFS.replace("SELECT v,lvl FROM bfs", "SELECT MAX(lvl)+1 FROM bfs"),
+            5000,
+        ),
+    ] {
+        let start = std::time::Instant::now();
+        let rows = query_rows(s.execute(&sql).unwrap());
+        let elapsed = start.elapsed();
+        eprintln!(
+            "{name} 100k path: {elapsed:?}, {:.2} us/round",
+            elapsed.as_secs_f64() * 10.
+        );
+        assert_eq!(rows, vec![ints(&[100000])]);
+        assert_eq!(db.memory_manager().used_bytes(), 0);
+        assert_eq!(db.spill_manager().active_file_count(), 0);
+        assert!(elapsed < std::time::Duration::from_millis(limit_ms));
+    }
+}
+
+// Relaxation may differ from the oracle's left-to-right f64 additions.
+// The independent oracle uses 1e-9 absolute tolerance. The three engine
+// executions must still agree bit-for-bit.
+fn float_matrix(db: &Arc<Database>, g: &Graph, sql: &str, expected: &BTreeMap<i64, f64>) {
+    let mut baseline = None;
+    for mode in EXEC_MATRIX {
+        let mut s = SqlSession::new(db.clone());
+        s.execute(&format!("SET worker_threads = {}", mode.worker_threads))
+            .unwrap();
+        if let Some(mem) = mode.memory_limit_bytes {
+            s.execute(&format!("SET statement_memory_limit_bytes = {mem}"))
+                .unwrap();
+        }
+        let before = db.spill_manager().total_bytes_spilled();
+        let rows = query_rows(
+            s.execute(sql)
+                .unwrap_or_else(|e| panic!("{} {} {e}\n{sql}", g.name, mode.label)),
+        );
+        if mode.memory_limit_bytes.is_some() {
+            assert!(
+                db.spill_manager().total_bytes_spilled() > before,
+                "{} did not spill",
+                g.name
+            );
+        }
+        let actual: BTreeMap<_, _> = rows
+            .iter()
+            .map(|r| match r.as_slice() {
+                [Value::Int64(v), Value::Float64(x)] => (*v, *x),
+                _ => panic!("{r:?}"),
+            })
+            .collect();
+        assert_eq!(rows.len(), expected.len());
+        assert_eq!(actual.len(), expected.len());
+        for (v, x) in expected {
+            assert!(
+                (actual[v] - x).abs() <= 1e-9,
+                "{} {} v={v} expected {x} got {}",
+                g.name,
+                mode.label,
+                actual[v]
+            );
+        }
+        let result = canonicalize_multiset(&rows);
+        assert_eq!(&result, baseline.get_or_insert_with(|| result.clone()));
+        assert_eq!(db.memory_manager().used_bytes(), 0);
+        assert_eq!(db.spill_manager().active_file_count(), 0);
+    }
+}
+
+#[test]
+fn w5_w6_pagerank_and_personalized_rank() {
+    for g in standard_graphs() {
+        let (_dir, db) = open_recursive_graph_db(&g, "rank");
+        let n = g.nodes.len() as f64;
+        let mut degree = HashMap::new();
+        for &(u, _, _) in &g.edges {
+            *degree.entry(u).or_insert(0) += 1;
+        }
+        for personal in [false, true] {
+            let mut rank: BTreeMap<_, _> = g.nodes.iter().map(|&v| (v, 1.0 / n)).collect();
+            for _ in 0..50 {
+                let dangling: f64 = rank
+                    .iter()
+                    .filter(|(v, _)| !degree.contains_key(v))
+                    .map(|(_, x)| *x)
+                    .sum();
+                let mut next: BTreeMap<_, _> = g
+                    .nodes
+                    .iter()
+                    .map(|&v| {
+                        let teleport = if personal { f64::from(v == 0) } else { 1.0 / n };
+                        (v, 0.15 * teleport + 0.85 * dangling / n)
+                    })
+                    .collect();
+                for &(u, v, _) in &g.edges {
+                    *next.get_mut(&v).unwrap() += 0.85 * rank[&u] / degree[&u] as f64;
+                }
+                let diff: f64 = next.iter().map(|(v, x)| (x - rank[v]).abs()).sum();
+                rank = next;
+                if diff <= 1e-9 {
+                    break;
+                }
+            }
+            let teleport = if personal {
+                "CASE WHEN cur.v=0 THEN 1.0 ELSE 0.0 END"
+            } else {
+                "1.0/p.n"
+            };
+            let score = if personal {
+                for x in rank.values_mut() {
+                    *x = x.sqrt();
+                }
+                "SQRT(rank)"
+            } else {
+                "rank"
+            };
+            let sql = format!("WITH RECURSIVE
+                params AS (SELECT CAST(COUNT(*) AS DOUBLE) AS n FROM nodes),
+                outdeg AS (SELECT src AS v,COUNT(*) AS deg FROM edges GROUP BY src),
+                pr(v,rank,delta,iter) USING KEY(v) AS (
+                    SELECT id,1.0/p.n,1.0,0 FROM nodes CROSS JOIN params p
+                    UNION SELECT s.v,s.new_rank,ABS(s.new_rank-s.old_rank),s.iter+1 FROM (
+                        SELECT cur.v,cur.rank AS old_rank,cur.iter,
+                          (1-0.85)*({teleport})+0.85*COALESCE(inc.s,0.0)+0.85*dang.mass/p.n AS new_rank
+                        FROM pr cur CROSS JOIN params p
+                        CROSS JOIN (SELECT COALESCE(SUM(x.rank),0.0) AS mass FROM pr x
+                            LEFT JOIN outdeg o ON o.v=x.v WHERE o.v IS NULL) dang
+                        LEFT JOIN (SELECT e.dst AS v,SUM(x.rank/o.deg) AS s FROM pr x
+                            JOIN edges e ON e.src=x.v JOIN outdeg o ON o.v=x.v GROUP BY e.dst) inc ON inc.v=cur.v
+                        WHERE cur.iter<50 AND (SELECT SUM(delta) FROM pr)>1e-9
+                    ) s
+                ) SELECT v,{score} FROM pr");
+            float_matrix(&db, &g, &sql, &rank);
+        }
+    }
+}
+
+#[test]
+fn w7_w8_w11_core_peeling_dag_levels_and_communities() {
+    for g in standard_graphs() {
+        let (_dir, db) = open_recursive_graph_db(&g, "peel");
+        let run = |name, sql, expected: Vec<Vec<Value>>| {
+            run_query_matrix(&db, &g.name, name, sql, &expected)
+        };
+        let adj = adjacency(&g);
+        let mut alive: BTreeSet<_> = g.nodes.iter().copied().collect();
+        loop {
+            let remove: Vec<_> = alive
+                .iter()
+                .copied()
+                .filter(|v| adj[v].intersection(&alive).count() < 2)
+                .collect();
+            if remove.is_empty() {
+                break;
+            }
+            for v in remove {
+                alive.remove(&v);
+            }
+        }
+        run("W7","WITH RECURSIVE ue(a,b) AS (SELECT src,dst FROM edges WHERE src<>dst UNION SELECT dst,src FROM edges WHERE src<>dst),
+            deg AS (SELECT a AS v, COUNT(*) AS d FROM ue GROUP BY a),
+            core(v,d,alive) USING KEY(v) AS (
+                SELECT v,d,d>=2 FROM deg UNION
+                SELECT r.v,r.d-x.lost,r.d-x.lost>=2 FROM (
+                    SELECT u.b AS v,COUNT(*) AS lost FROM core w JOIN ue u ON u.a=w.v WHERE NOT w.alive GROUP BY u.b
+                ) x JOIN recurring.core r ON r.v=x.v WHERE r.alive
+            ) SELECT v FROM core WHERE alive",alive.into_iter().map(|v|ints(&[v])).collect());
+
+        // Orient the acyclic subset by increasing vertex ID.
+        let mut longest = BTreeMap::new();
+        for &v in &g.nodes {
+            let d = g
+                .edges
+                .iter()
+                .filter(|&&(u, w, _)| w == v && u < v)
+                .map(|e| longest[&e.0] + 1)
+                .max()
+                .unwrap_or(0);
+            longest.insert(v, d);
+        }
+        run(
+            "W8",
+            "WITH RECURSIVE levels(v,d) USING KEY(v) AS (
+            SELECT id,0 FROM nodes UNION ALL
+            SELECT c.v,c.d FROM (SELECT e.dst AS v,MAX(f.d)+1 AS d FROM levels f
+                JOIN edges e ON e.src=f.v WHERE e.src<e.dst GROUP BY e.dst) c
+            JOIN recurring.levels r ON c.v=r.v WHERE c.d>r.d
+        ) SELECT * FROM levels",
+            longest.into_iter().map(|(v, d)| ints(&[v, d])).collect(),
+        );
+
+        let mut label: BTreeMap<_, _> = g.nodes.iter().map(|&v| (v, v)).collect();
+        for _ in 0..5 {
+            label = adj
+                .iter()
+                .map(|(&v, neigh)| {
+                    let mut counts = BTreeMap::new();
+                    for u in neigh {
+                        *counts.entry(label[u]).or_insert(0) += 1;
+                    }
+                    let winner = counts
+                        .into_iter()
+                        .max_by_key(|&(l, c)| (c, -l))
+                        .map_or(v, |x| x.0);
+                    (v, winner)
+                })
+                .collect();
+        }
+        run("W11","WITH RECURSIVE ue(a,b) AS (SELECT src,dst FROM edges WHERE src<>dst UNION SELECT dst,src FROM edges WHERE src<>dst),
+            comm(v,l,it) USING KEY(v) AS (SELECT id,id,0 FROM nodes UNION
+                SELECT c.v,ARG_MAX(c.l,c.votes),c.it+1 FROM (
+                   SELECT e.b AS v,f.l,f.it,COUNT(*) AS votes FROM comm f JOIN ue e ON e.a=f.v
+                   WHERE f.it<5 GROUP BY e.b,f.l,f.it
+                ) c GROUP BY c.v,c.it
+            ) SELECT v,l FROM comm",label.into_iter().map(|(v,l)|ints(&[v,l])).collect());
+    }
+}
+
+#[test]
+fn w12_brandes_shortest_paths_and_dependencies() {
+    for g in standard_graphs() {
+        let (_dir, db) = open_recursive_graph_db(&g, "brandes");
+        for sources in [1, 2] {
+            let mut total = BTreeMap::new();
+            for &src in g.nodes.iter().take(sources) {
+                let d = distances(&g, src);
+                let mut order: Vec<_> = d.keys().copied().collect();
+                order.sort_by_key(|v| d[v]);
+                let mut sigma = BTreeMap::from([(src, 1.0)]);
+                for &v in &order {
+                    for &(_, w, _) in g.edges.iter().filter(|e| e.0 == v && d[&e.1] == d[&v] + 1) {
+                        *sigma.entry(w).or_insert(0.) += sigma[&v];
+                    }
+                }
+                let mut dep = BTreeMap::new();
+                for &v in order.iter().rev() {
+                    let delta = g
+                        .edges
+                        .iter()
+                        .filter(|e| e.0 == v && d[&e.1] == d[&v] + 1)
+                        .map(|e| sigma[&v] / sigma[&e.1] * (1. + dep[&e.1]))
+                        .sum::<f64>();
+                    dep.insert(v, delta);
+                    if v != src {
+                        *total.entry(v).or_insert(0.) += delta;
+                    }
+                }
+            }
+            let sql = format!("WITH RECURSIVE
+                sp(s,v,dist,sigma) USING KEY(s,v) AS (
+                    SELECT id,id,0,1.0 FROM nodes WHERE id<{sources} UNION
+                    SELECT f.s,e.dst,MIN(f.dist)+1,SUM(f.sigma)
+                    FROM sp f JOIN edges e ON e.src=f.v
+                    WHERE NOT EXISTS (SELECT 1 FROM recurring.sp r WHERE r.s=f.s AND r.v=e.dst)
+                    GROUP BY f.s,e.dst
+                ),
+                dep(s,v,delta,lvl) USING KEY(s,v) AS (
+                    SELECT s,v,0.0,dist FROM sp WHERE dist=(SELECT MAX(dist) FROM sp) UNION
+                    SELECT a.s,a.v,COALESCE(c.x,0.0),a.dist
+                    FROM sp a CROSS JOIN (SELECT MIN(lvl) AS lvl FROM dep) cur
+                    LEFT JOIN (SELECT pa.s,pa.v,SUM(pa.sigma/pb.sigma*(1+d.delta)) AS x
+                        FROM dep d JOIN sp pb ON pb.v=d.v AND pb.s=d.s JOIN edges e ON e.dst=d.v
+                        JOIN sp pa ON pa.s=d.s AND pa.v=e.src AND pa.dist=pb.dist-1 GROUP BY pa.s,pa.v) c
+                    ON c.v=a.v AND c.s=a.s WHERE cur.lvl>0 AND a.dist=cur.lvl-1
+                ) SELECT v,SUM(delta) FROM dep WHERE s<>v GROUP BY v");
+            float_matrix(&db, &g, &sql, &total);
+        }
+    }
+}
+
+#[test]
+fn keyed_spill_preserves_snapshots_replacements_and_cancellation() {
+    let (_dir, db) = open_graph_db(&gen_path(768), "state_spill");
+    let mut s = SqlSession::new(db.clone());
+    s.execute("SET statement_memory_limit_bytes=262144")
+        .unwrap();
+    s.execute("SET worker_threads=2").unwrap();
+    let before = db.spill_manager().total_bytes_spilled();
+    let sql = "WITH RECURSIVE r(k,x,i) USING KEY(k) AS (
+        SELECT id,id,0 FROM nodes
+        UNION ALL
+        SELECT w.k,s.x,w.i+1 FROM r w JOIN recurring.r s ON s.k=(w.k+1)%768 WHERE w.i<3
+    ) SELECT k,x FROM r ORDER BY k";
+    let rows = query_rows(s.execute(sql).unwrap());
+    assert_eq!(
+        rows,
+        (0..768)
+            .map(|k| ints(&[k, (k + 3) % 768]))
+            .collect::<Vec<_>>()
+    );
+    assert!(db.spill_manager().total_bytes_spilled() > before);
+    assert_eq!(db.memory_manager().used_bytes(), 0);
+    assert_eq!(db.spill_manager().active_file_count(), 0);
+
+    // Equal keys are separated by many batches, including after promotion.
+    let duplicate = "WITH RECURSIVE r(k,x) USING KEY(k) AS (
+        SELECT id%512,id FROM nodes UNION ALL SELECT * FROM r
+    ) SELECT * FROM r";
+    assert!(matches!(
+        s.execute(duplicate),
+        Err(fdb::Error::DuplicateRecursiveKey { round: 0, .. })
+    ));
+    assert_eq!(db.memory_manager().used_bytes(), 0);
+    assert_eq!(db.spill_manager().active_file_count(), 0);
+
+    let token = fdb::CancelToken::new();
+    let other = token.clone();
+    let monitor = db.clone();
+    let cancel = std::thread::spawn(move || {
+        let start = std::time::Instant::now();
+        while monitor.spill_manager().active_file_count() == 0 && start.elapsed().as_secs() < 5 {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        other.cancel();
+    });
+    let result = s.execute_stream_params_with_token(&sql.replace("w.i<3", "w.i<1000"), &[], token);
+    cancel.join().unwrap();
+    assert!(matches!(result, Err(fdb::Error::Cancelled)));
+    drop(result);
     assert_eq!(db.memory_manager().used_bytes(), 0);
     assert_eq!(db.spill_manager().active_file_count(), 0);
 }

@@ -232,7 +232,7 @@ pub use dbsp::operator::{
 };
 pub use dbsp::view::MaterializedView;
 pub use dbsp::zset::{ArrowZSetBatch, IndexedZSet, ZSet};
-pub use error::{Error, Result};
+pub use error::{Error, RecursionLimitKind, Result};
 pub use exec::{
     ArrowPaxBatch, AtomicExecutionStats, BoxedOp, BoxedSink, BoxedSource, ColumnPredicate,
     ColumnarSpine, ColumnarValue, DEFAULT_CURSOR_CHUNK_LEAVES, DEFAULT_MEMORY_LIMIT_BYTES,

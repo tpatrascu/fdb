@@ -415,20 +415,17 @@ fn ctes_and_derived_tables_equivalence() {
 
         // Distinct invalid WITH RECURSIVE definitions rejected cleanly with SqlPlan.
         for bad_sql in [
-            // Self-reference in anchor
-            "WITH RECURSIVE r(n) AS (SELECT n FROM r UNION ALL SELECT 1) SELECT * FROM r",
+            // No anchor
+            "WITH RECURSIVE r(n) AS (SELECT n FROM r UNION ALL SELECT n FROM r) SELECT * FROM r",
             // Mutual recursion / forward reference
             "WITH RECURSIVE a(n) AS (SELECT n FROM b), b(n) AS (SELECT n FROM a) SELECT * FROM a",
             // Reserved name must not fall through to catalog table `items`
             "WITH RECURSIVE items(id) AS (SELECT id FROM items) SELECT * FROM items",
             // Non-linear (multiple self-references)
             "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT r1.n + r2.n FROM r r1 JOIN r r2 ON r1.n = r2.n) SELECT * FROM r",
-            // LEFT JOIN on feedback path
-            "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT r.n + 1 FROM r LEFT JOIN items i ON i.id = r.n WHERE r.n < 3) SELECT * FROM r",
-            // IN subquery on feedback path (decorrelates to Semi/Mark join)
-            "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n IN (SELECT id FROM items)) SELECT * FROM r",
-            // EXISTS subquery on feedback path
-            "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE EXISTS (SELECT 1 FROM items i WHERE i.id = r.n)) SELECT * FROM r",
+            // Null-supplying side and recursive references inside subqueries
+            "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT r.n FROM items i LEFT JOIN r ON i.id = r.n) SELECT * FROM r",
+            "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT 1 WHERE EXISTS (SELECT 1 FROM r)) SELECT * FROM r",
             // DISTINCT on feedback path
             "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT DISTINCT n + 1 FROM r WHERE n < 3) SELECT * FROM r",
             // Aggregation on feedback path
@@ -2911,7 +2908,6 @@ fn external_oracle_verified_sql_results() {
 #[test]
 fn p7_3_and_p7_4_recursive_sql_semantics_spill_workers_limits_and_isolation() {
     use fdb::CancelToken;
-    use fdb::exec::pipeline::with_max_recursion_rounds;
 
     let dir = temp_dir("p7_3_4_recursive");
     {
@@ -3139,40 +3135,42 @@ fn p7_3_and_p7_4_recursive_sql_semantics_spill_workers_limits_and_isolation() {
         );
 
         // Exact boundary: limit=5 allows 5 nonempty frontiers + the 6th empty check!
-        let at_limit = with_max_recursion_rounds(5, || {
+        s.execute("SET max_recursion_rounds = 5").unwrap();
+        let at_limit = {
             query_rows(
                 s.execute("WITH RECURSIVE b(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM b WHERE n < 5) SELECT n FROM b ORDER BY n")
                     .unwrap(),
             )
-        });
+        };
         assert_eq!(at_limit.len(), 5);
 
         // Exceeding limit (bag & distinct endless growth) returns named RecursionLimitExceeded.
-        let bag_err = with_max_recursion_rounds(5, || {
+        let bag_err = {
             s.execute("WITH RECURSIVE endless_bag(n) AS (SELECT 1 UNION ALL SELECT n FROM endless_bag) SELECT * FROM endless_bag")
                 .unwrap_err()
-        });
+        };
         assert!(
-            matches!(bag_err, Error::RecursionLimitExceeded { ref cte, rounds: 6, limit: 5 } if cte == "endless_bag"),
+            matches!(bag_err, Error::RecursionLimitExceeded { ref cte, kind: fdb::RecursionLimitKind::Rounds, count: 6, limit: 5 } if cte == "endless_bag"),
             "expected RecursionLimitExceeded for endless_bag, got {bag_err:?}"
         );
-        let dist_err = with_max_recursion_rounds(5, || {
+        let dist_err = {
             s.execute("WITH RECURSIVE endless_set(n) AS (SELECT 1 UNION SELECT n + 1 FROM endless_set) SELECT * FROM endless_set")
                 .unwrap_err()
-        });
+        };
         assert!(
-            matches!(dist_err, Error::RecursionLimitExceeded { ref cte, rounds: 6, limit: 5 } if cte == "endless_set"),
+            matches!(dist_err, Error::RecursionLimitExceeded { ref cte, kind: fdb::RecursionLimitKind::Rounds, count: 6, limit: 5 } if cte == "endless_set"),
             "expected RecursionLimitExceeded for endless_set, got {dist_err:?}"
         );
 
         // Outer LIMIT 0 skips the recursive driver completely (even for an infinite CTE).
-        let lim0 = with_max_recursion_rounds(5, || {
+        let lim0 = {
             query_rows(
                 s.execute("WITH RECURSIVE inf(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM inf) SELECT * FROM inf LIMIT 0")
                     .unwrap(),
             )
-        });
+        };
         assert!(lim0.is_empty());
+        s.execute("RESET max_recursion_rounds").unwrap();
 
         // 5. Repeated prepared executions with different parameter bindings.
         let prep = s

@@ -1354,7 +1354,10 @@ fn g1_session_settings_set_show_reset_and_enforcement() {
     s.execute("SET max_recursion_rows = 5").unwrap();
     assert!(matches!(
         s.execute_prepared(&rec_stmt, &[]),
-        Err(Error::SqlExec(ref msg)) if msg.contains("max_recursion_rows")
+        Err(Error::RecursionLimitExceeded {
+            kind: fdb::RecursionLimitKind::Rows,
+            ..
+        })
     ));
     s.execute("RESET ALL").unwrap();
     assert_eq!(

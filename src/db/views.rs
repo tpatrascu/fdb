@@ -850,7 +850,7 @@ impl Database {
         refresh_mode: ViewRefreshMode,
         tables: &BTreeMap<TableId, u32>,
     ) -> Result<DbspCircuit> {
-        let factory = SpineFactory::ephemeral(
+        let mut factory = SpineFactory::ephemeral(
             Arc::clone(&self.memory_mgr),
             Arc::clone(&self.spill_mgr),
             self.config.exec.spine_mem_budget_bytes,
@@ -858,6 +858,7 @@ impl Database {
             Some(Arc::clone(&self.spine_compactions)),
         )
         .with_target_batch_bytes(self.config.exec.target_batch_bytes);
+        factory.max_recursion_rounds = self.config.exec.max_recursion_rounds;
         #[cfg(test)]
         let factory = {
             let mut factory = factory;

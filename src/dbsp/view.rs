@@ -88,8 +88,9 @@ enum ViewTerminalErrorKind {
     },
     RecursionLimitExceeded {
         cte: String,
-        rounds: usize,
-        limit: usize,
+        kind: crate::error::RecursionLimitKind,
+        count: u64,
+        limit: u64,
     },
     Io(std::io::ErrorKind),
     /// Any other variant: surfaced as [`Error::SqlExec`] naming the view, as before.
@@ -127,13 +128,17 @@ impl ViewTerminalError {
                     limit: *limit,
                 }
             }
-            Error::RecursionLimitExceeded { cte, rounds, limit } => {
-                ViewTerminalErrorKind::RecursionLimitExceeded {
-                    cte: cte.clone(),
-                    rounds: *rounds,
-                    limit: *limit,
-                }
-            }
+            Error::RecursionLimitExceeded {
+                cte,
+                kind,
+                count,
+                limit,
+            } => ViewTerminalErrorKind::RecursionLimitExceeded {
+                cte: cte.clone(),
+                kind: *kind,
+                count: *count,
+                limit: *limit,
+            },
             Error::Io(e) => ViewTerminalErrorKind::Io(e.kind()),
             _ => ViewTerminalErrorKind::Other,
         };
@@ -174,13 +179,17 @@ impl ViewTerminalError {
                     limit: *limit,
                 }
             }
-            ViewTerminalErrorKind::RecursionLimitExceeded { cte, rounds, limit } => {
-                Error::RecursionLimitExceeded {
-                    cte: cte.clone(),
-                    rounds: *rounds,
-                    limit: *limit,
-                }
-            }
+            ViewTerminalErrorKind::RecursionLimitExceeded {
+                cte,
+                kind,
+                count,
+                limit,
+            } => Error::RecursionLimitExceeded {
+                cte: cte.clone(),
+                kind: *kind,
+                count: *count,
+                limit: *limit,
+            },
             ViewTerminalErrorKind::Io(kind) => Error::Io(std::io::Error::new(
                 *kind,
                 format!(

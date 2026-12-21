@@ -30,9 +30,13 @@ impl ExprFlags {
     };
 }
 
-pub(super) fn bind_query(db: &dyn RelationCatalog, query: &ast::Query) -> Result<BoundQuery> {
+pub(super) fn bind_query(
+    db: &dyn RelationCatalog,
+    query: &ast::Query,
+    keys: &CteKeys,
+) -> Result<BoundQuery> {
     check_ast_query_budget(query)?;
-    let mut ctx = BinderCtx::new(db);
+    let mut ctx = BinderCtx::new(db, keys);
     bind_query_ctx(&mut ctx, query, &[])
 }
 
@@ -65,13 +69,10 @@ fn bind_query_ctx_inner(
                             "WITH query name '{cte_name}' specified more than once"
                         )));
                     }
-                    ctx.cte_scopes.last_mut().unwrap().insert(
-                        cte_name,
-                        CteEntry::Reserved {
-                            is_self: false,
-                            in_anchor: false,
-                        },
-                    );
+                    ctx.cte_scopes
+                        .last_mut()
+                        .unwrap()
+                        .insert(cte_name, CteEntry::Reserved { is_self: false });
                 }
 
                 for cte in &with.cte_tables {
@@ -79,13 +80,10 @@ fn bind_query_ctx_inner(
                     // Mark `cte_name` as the current self-probe target. Try binding normally first
                     // so ordinary non-recursive CTEs inside `WITH RECURSIVE` (including top-level
                     // UNIONs with GROUP BY, LIMIT, or branch widening) keep full ordinary semantics.
-                    ctx.cte_scopes.last_mut().unwrap().insert(
-                        cte_name.clone(),
-                        CteEntry::Reserved {
-                            is_self: true,
-                            in_anchor: false,
-                        },
-                    );
+                    ctx.cte_scopes
+                        .last_mut()
+                        .unwrap()
+                        .insert(cte_name.clone(), CteEntry::Reserved { is_self: true });
                     let prev_probing = std::mem::replace(&mut ctx.probing_self_ref, true);
                     let prev_saw = std::mem::replace(&mut ctx.saw_self_ref, false);
                     let probe_res = bind_query_ctx(ctx, &cte.query, outer_scopes);
@@ -94,6 +92,11 @@ fn bind_query_ctx_inner(
 
                     let (id, bound_cte_query) = match probe_res {
                         Ok(mut bound) => {
+                            if ctx.keys.contains_key(&cte.alias.name.span.start) {
+                                return Err(Error::SqlPlan(
+                                    "USING KEY requires a recursive step".into(),
+                                ));
+                            }
                             apply_cte_column_aliases(
                                 &cte_name,
                                 &cte.alias.columns,
@@ -126,6 +129,9 @@ fn bind_query_ctx_inner(
             } else {
                 for cte in &with.cte_tables {
                     let cte_name = normalize_ident(&cte.alias.name);
+                    if ctx.keys.contains_key(&cte.alias.name.span.start) {
+                        return Err(Error::SqlPlan("USING KEY requires WITH RECURSIVE".into()));
+                    }
                     if ctx.cte_scopes.last().unwrap().contains_key(&cte_name) {
                         return Err(Error::SqlPlan(format!(
                             "WITH query name '{cte_name}' specified more than once"
@@ -219,36 +225,63 @@ fn bind_recursive_cte(
             "ORDER BY / LIMIT / OFFSET on recursive CTE '{cte_name}' is not supported"
         )));
     }
-    let ast::SetExpr::SetOperation {
+    use crate::sql::ir::RecursiveMode;
+    let key = ctx.keys.get(&cte.alias.name.span.start).cloned();
+    let mut branches = Vec::new();
+    let mut body = cte.query.body.as_ref();
+    let mut quantifier = None;
+    while let ast::SetExpr::SetOperation {
         op: ast::SetOperator::Union,
         set_quantifier,
         left,
         right,
-    } = cte.query.body.as_ref()
-    else {
-        return Err(Error::SqlPlan(format!(
-            "recursive CTE '{cte_name}' must have the form '<anchor> UNION [ALL] <recursive step>'"
-        )));
-    };
-    let distinct = match set_quantifier {
-        ast::SetQuantifier::All => false,
-        ast::SetQuantifier::None | ast::SetQuantifier::Distinct => true,
-        other => {
-            return Err(Error::SqlPlan(format!(
-                "unsupported set quantifier '{other}' in recursive CTE '{cte_name}'"
-            )));
+    } = body
+    {
+        let distinct = match set_quantifier {
+            ast::SetQuantifier::All => false,
+            ast::SetQuantifier::None | ast::SetQuantifier::Distinct => true,
+            other => {
+                return Err(Error::SqlPlan(format!(
+                    "unsupported recursive quantifier {other}"
+                )));
+            }
+        };
+        if quantifier
+            .replace(distinct)
+            .is_some_and(|prev| prev != distinct)
+            && key.is_none()
+        {
+            return Err(Error::SqlPlan(
+                "cannot mix UNION and UNION ALL in a recursive CTE".into(),
+            ));
         }
-    };
+        branches.push(right.as_ref());
+        body = left;
+    }
+    let distinct = quantifier.ok_or_else(|| {
+        Error::SqlPlan(format!(
+            "recursive CTE '{cte_name}' requires an anchor UNION [ALL] step"
+        ))
+    })?;
+    branches.push(body);
 
-    // 1. Bind anchor without self visibility (reserving `cte_name` as anchor-prohibited).
-    ctx.cte_scopes.last_mut().unwrap().insert(
-        cte_name.to_string(),
-        CteEntry::Reserved {
-            is_self: true,
-            in_anchor: true,
-        },
-    );
-    let bound_anchor = bind_set_expr(ctx, left, outer_scopes)?;
+    // Probe each branch in the real lexical scope. This respects shadowing and
+    // subqueries, unlike looking for a table name in the unbound syntax tree.
+    let mut anchors = Vec::new();
+    let mut steps = Vec::new();
+    for branch in branches.into_iter().rev() {
+        let prev_probing = std::mem::replace(&mut ctx.probing_self_ref, true);
+        let prev_saw = std::mem::replace(&mut ctx.saw_self_ref, false);
+        let probe = bind_set_expr(ctx, branch, outer_scopes);
+        let saw_self = std::mem::replace(&mut ctx.saw_self_ref, prev_saw);
+        ctx.probing_self_ref = prev_probing;
+        if saw_self {
+            steps.push(branch);
+        } else {
+            anchors.push(probe?);
+        }
+    }
+    let bound_anchor = union_branches(anchors)?;
     if bound_anchor.references_outer_ge(1) {
         return Err(Error::SqlPlan(format!(
             "correlated outer references are not supported in recursive CTE '{cte_name}'"
@@ -268,8 +301,31 @@ fn bind_recursive_cte(
         }
     }
 
-    // 2. Expose anchor schema with conservative nullability while binding the recursive step.
-    let feedback_cols: Vec<ColumnMeta> = anchor_cols
+    let mode = if let Some(key) = key {
+        let mut key_col_indices = Vec::new();
+        for name in key.key_cols {
+            let mut matching = anchor_cols
+                .iter()
+                .enumerate()
+                .filter(|(_, c)| c.name == name);
+            let Some((idx, _)) = matching.next() else {
+                return Err(Error::SqlPlan(format!("unknown USING KEY column '{name}'")));
+            };
+            if matching.next().is_some() || key_col_indices.contains(&idx) {
+                return Err(Error::SqlPlan(format!(
+                    "duplicate or ambiguous USING KEY column '{name}'"
+                )));
+            }
+            key_col_indices.push(idx);
+        }
+        RecursiveMode::Keyed {
+            key_col_indices,
+            keep_unchanged: key.keep_unchanged,
+        }
+    } else {
+        RecursiveMode::Fixpoint { distinct }
+    };
+    let feedback_cols = anchor_cols
         .iter()
         .map(|c| ColumnMeta::new(c.name.clone(), c.data_type, true))
         .collect();
@@ -278,62 +334,56 @@ fn bind_recursive_cte(
         CteEntry::SelfRef {
             id,
             columns: feedback_cols,
+            keyed: mode.is_keyed(),
         },
     );
-    let bound_step = bind_set_expr(ctx, right, outer_scopes)?;
-
-    // 3. Validate arity, lossless coercion to frozen anchor types, and feedback-path legality.
-    let step_cols = bound_step.output_columns();
-    if step_cols.len() != anchor_cols.len() {
-        return Err(Error::SqlPlan(format!(
-            "recursive CTE '{cte_name}' branches must have the same number of columns ({} vs {})",
-            anchor_cols.len(),
-            step_cols.len()
-        )));
-    }
-    let step_untyped = set_expr_untyped_nulls(&bound_step);
-    let mut output_columns = Vec::with_capacity(anchor_cols.len());
-    for i in 0..anchor_cols.len() {
-        let a_col = &anchor_cols[i];
-        let s_col = &step_cols[i];
-        if !step_untyped[i] && !is_lossless_recursive_coercion(s_col.data_type, a_col.data_type) {
+    let mut output_columns = anchor_cols.clone();
+    let mut bound_steps = Vec::new();
+    for step in steps {
+        let mut branch = bind_set_expr(ctx, step, outer_scopes)?;
+        if branch.references_outer_ge(1) {
             return Err(Error::SqlPlan(format!(
-                "recursive CTE '{cte_name}' column {} ('{}') freezes type {} from the anchor and cannot losslessly coerce recursive term type {}; add an explicit CAST",
-                i + 1,
-                a_col.name,
-                a_col.data_type.name(),
-                s_col.data_type.name()
+                "correlated feedback is not supported in recursive CTE '{cte_name}'"
             )));
         }
-        output_columns.push(ColumnMeta::new(
-            a_col.name.clone(),
-            a_col.data_type,
-            a_col.nullable || s_col.nullable || step_untyped[i],
-        ));
+        if !mode.is_keyed()
+            && validate_recursive_step_set_expr(&mut branch, id, cte_name, distinct)? != 1
+        {
+            return Err(Error::SqlPlan(format!(
+                "each recursive branch must reference '{cte_name}' exactly once"
+            )));
+        }
+        if branch.output_columns().len() != anchor_cols.len() {
+            return Err(Error::SqlPlan(format!(
+                "recursive CTE '{cte_name}' branches must have the same number of columns"
+            )));
+        }
+        for (i, (col, untyped)) in branch
+            .output_columns()
+            .iter()
+            .zip(set_expr_untyped_nulls(&branch))
+            .enumerate()
+        {
+            let out = &mut output_columns[i];
+            if !untyped && !is_lossless_recursive_coercion(col.data_type, out.data_type) {
+                return Err(Error::SqlPlan(format!(
+                    "recursive CTE '{cte_name}' column {} ('{}') freezes type {} from the anchor and cannot losslessly coerce recursive term type {}; add an explicit CAST",
+                    i + 1,
+                    out.name,
+                    out.data_type.name(),
+                    col.data_type.name()
+                )));
+            }
+            out.nullable |= col.nullable || untyped;
+        }
+        bound_steps.push(branch);
     }
-
-    if bound_step.references_outer_ge(1) {
-        return Err(Error::SqlPlan(format!(
-            "correlated feedback is not supported in recursive CTE '{cte_name}'"
-        )));
-    }
-    let self_count = validate_recursive_step_set_expr(&bound_step, id, cte_name)?;
-    if self_count == 0 {
-        return Err(Error::SqlPlan(format!(
-            "recursive CTE '{cte_name}' recursive term must reference '{cte_name}' exactly once (found 0)"
-        )));
-    }
-    if self_count > 1 {
-        return Err(Error::SqlPlan(format!(
-            "recursive CTE '{cte_name}' cannot reference itself more than once in its recursive term (non-linear recursion is not supported)"
-        )));
-    }
-
+    let bound_step = union_branches(bound_steps)?;
     Ok(BoundQuery {
         ctes: Vec::new(),
         body: BoundSetExpr::Recursive {
             cte_id: id,
-            distinct,
+            mode,
             base: Box::new(bound_anchor),
             step: Box::new(bound_step),
             output_columns: output_columns.clone(),
@@ -485,7 +535,12 @@ fn set_expr_refs_recursive_self(se: &BoundSetExpr, cte_id: CteId) -> bool {
 
 /// Validate that every node on the feedback path of `cte_id` is linear and positive,
 /// returning the number of `BoundSource::RecursiveSelf(cte_id)` occurrences found.
-fn validate_recursive_step_query(q: &BoundQuery, cte_id: CteId, cte_name: &str) -> Result<usize> {
+fn validate_recursive_step_query(
+    q: &mut BoundQuery,
+    cte_id: CteId,
+    cte_name: &str,
+    distinct: bool,
+) -> Result<usize> {
     for c in &q.ctes {
         if query_refs_recursive_self(&c.query, cte_id) {
             return Err(Error::SqlPlan(format!(
@@ -501,19 +556,20 @@ fn validate_recursive_step_query(q: &BoundQuery, cte_id: CteId, cte_name: &str) 
             )));
         }
     }
-    let count = validate_recursive_step_set_expr(&q.body, cte_id, cte_name)?;
+    let count = validate_recursive_step_set_expr(&mut q.body, cte_id, cte_name, distinct)?;
     if count > 0 && (!q.order_by.is_empty() || q.limit.is_some() || q.offset.is_some()) {
         return Err(Error::SqlPlan(format!(
-            "ORDER BY / LIMIT / OFFSET is not supported on the recursive feedback path of '{cte_name}'"
+            "ORDER BY / LIMIT / OFFSET is not supported on the recursive feedback path of '{cte_name}'; use USING KEY"
         )));
     }
     Ok(count)
 }
 
 fn validate_recursive_step_set_expr(
-    se: &BoundSetExpr,
+    se: &mut BoundSetExpr,
     cte_id: CteId,
     cte_name: &str,
+    distinct: bool,
 ) -> Result<usize> {
     match se {
         BoundSetExpr::Values { rows, .. } => {
@@ -533,7 +589,7 @@ fn validate_recursive_step_set_expr(
                 || set_expr_refs_recursive_self(right, cte_id)
             {
                 return Err(Error::SqlPlan(format!(
-                    "set operations (UNION / INTERSECT / EXCEPT) are not supported on the recursive feedback path of '{cte_name}'"
+                    "set operations (UNION / INTERSECT / EXCEPT) are not supported on the recursive feedback path of '{cte_name}'; use USING KEY"
                 )));
             }
             Ok(0)
@@ -548,15 +604,18 @@ fn validate_recursive_step_set_expr(
             }
             Ok(0)
         }
-        BoundSetExpr::Query(q) => validate_recursive_step_query(q, cte_id, cte_name),
-        BoundSetExpr::Select(sel) => validate_recursive_step_select(sel, cte_id, cte_name),
+        BoundSetExpr::Query(q) => validate_recursive_step_query(q, cte_id, cte_name, distinct),
+        BoundSetExpr::Select(sel) => {
+            validate_recursive_step_select(sel, cte_id, cte_name, distinct)
+        }
     }
 }
 
 fn validate_recursive_step_select(
-    sel: &BoundSelect,
+    sel: &mut BoundSelect,
     cte_id: CteId,
     cte_name: &str,
+    distinct: bool,
 ) -> Result<usize> {
     // Reject any self-reference nested inside expression subqueries (EXISTS / IN / scalar).
     let expr_has_self = sel
@@ -593,34 +652,32 @@ fn validate_recursive_step_select(
         )));
     }
 
-    let Some(ref from) = sel.from else {
+    let Some(ref mut from) = sel.from else {
         return Ok(0);
     };
 
-    let check_rel = |rel: &BoundRelation| -> Result<usize> {
-        match &rel.source {
+    let check_rel = |rel: &mut BoundRelation| -> Result<usize> {
+        match &mut rel.source {
             BoundSource::RecursiveSelf(id) if *id == cte_id => Ok(1),
-            BoundSource::Derived(sub) => validate_recursive_step_query(sub, cte_id, cte_name),
+            BoundSource::Derived(sub) => {
+                validate_recursive_step_query(sub, cte_id, cte_name, distinct)
+            }
             _ => Ok(0),
         }
     };
 
-    let mut total_self = check_rel(&from.base)?;
-    for j in &from.joins {
-        let rhs_self = check_rel(&j.right)?;
+    let mut total_self = check_rel(&mut from.base)?;
+    for j in &mut from.joins {
+        let rhs_self = check_rel(&mut j.right)?;
         let touches_self = total_self > 0 || rhs_self > 0;
-        if touches_self {
-            if !matches!(j.kind, JoinKind::Inner | JoinKind::Cross) {
-                return Err(Error::SqlPlan(format!(
-                    "{:?} JOIN is not supported on the recursive feedback path of '{cte_name}'",
-                    j.kind
-                )));
-            }
-            if j.on.as_ref().is_some_and(HirExpr::contains_subquery) {
-                return Err(Error::SqlPlan(format!(
-                    "subqueries in JOIN ON are not supported on the recursive feedback path of '{cte_name}'"
-                )));
-            }
+        // A derived right input (including a future lateral input) may
+        // depend on outer columns without naming the recursive member.
+        let preserved = j.kind == JoinKind::Left && !j.right_outer && rhs_self == 0;
+        if touches_self && !preserved && !matches!(j.kind, JoinKind::Inner | JoinKind::Cross) {
+            return Err(Error::SqlPlan(format!(
+                "{:?} JOIN cannot null-extend recursive input '{cte_name}'",
+                j.kind
+            )));
         }
         total_self += rhs_self;
         if total_self > 1 {
@@ -631,26 +688,20 @@ fn validate_recursive_step_select(
     }
 
     if total_self > 0 {
-        if sel.distinct {
+        if sel.distinct && !distinct {
             return Err(Error::SqlPlan(format!(
-                "SELECT DISTINCT is not supported on the recursive feedback path of '{cte_name}'"
+                "SELECT DISTINCT is not supported on the recursive feedback path of '{cte_name}'; use USING KEY"
             )));
         }
+        sel.distinct = false;
         if sel.is_grouped() {
             return Err(Error::SqlPlan(format!(
-                "aggregation / GROUP BY is not supported on the recursive feedback path of '{cte_name}'"
+                "aggregation / GROUP BY is not supported on the recursive feedback path of '{cte_name}'; use USING KEY"
             )));
         }
         if sel.select_exprs.iter().any(HirExpr::contains_window) {
             return Err(Error::SqlPlan(format!(
-                "window functions are not supported on the recursive feedback path of '{cte_name}'"
-            )));
-        }
-        if sel.filter.as_ref().is_some_and(HirExpr::contains_subquery)
-            || sel.select_exprs.iter().any(HirExpr::contains_subquery)
-        {
-            return Err(Error::SqlPlan(format!(
-                "subqueries (IN / EXISTS / scalar) are not supported on the recursive feedback path of '{cte_name}'"
+                "window functions are not supported on the recursive feedback path of '{cte_name}'; use USING KEY"
             )));
         }
     }
@@ -830,39 +881,7 @@ fn bind_set_expr_inner(
             };
             let bound_left = bind_set_expr(ctx, left, outer_scopes)?;
             let bound_right = bind_set_expr(ctx, right, outer_scopes)?;
-            let l_cols = bound_left.output_columns();
-            let r_cols = bound_right.output_columns();
-            if l_cols.len() != r_cols.len() {
-                return Err(Error::SqlPlan(format!(
-                    "{op} branches must have the same number of columns ({} vs {})",
-                    l_cols.len(),
-                    r_cols.len()
-                )));
-            }
-            let l_untyped = set_expr_untyped_nulls(&bound_left);
-            let r_untyped = set_expr_untyped_nulls(&bound_right);
-            let mut output_columns = Vec::with_capacity(l_cols.len());
-            for i in 0..l_cols.len() {
-                let ty = unify_column_types(
-                    l_cols[i].data_type,
-                    l_untyped[i],
-                    r_cols[i].data_type,
-                    r_untyped[i],
-                    &format!("{op} column {}", i + 1),
-                )?;
-                output_columns.push(ColumnMeta::new(
-                    l_cols[i].name.clone(),
-                    ty,
-                    l_cols[i].nullable || r_cols[i].nullable,
-                ));
-            }
-            Ok(BoundSetExpr::SetOperation {
-                op: set_op,
-                all,
-                left: Box::new(bound_left),
-                right: Box::new(bound_right),
-                output_columns,
-            })
+            combine_branches(bound_left, bound_right, set_op, all)
         }
         ast::SetExpr::Values(values) => {
             if values.rows.is_empty() {
@@ -1867,4 +1886,56 @@ pub(super) fn expr_contains_subquery(root: &AstExpr) -> bool {
         }
     }
     false
+}
+
+fn combine_branches(
+    bound_left: BoundSetExpr,
+    bound_right: BoundSetExpr,
+    set_op: SetOpKind,
+    all: bool,
+) -> Result<BoundSetExpr> {
+    let op = format!("{set_op:?}");
+    let l_cols = bound_left.output_columns();
+    let r_cols = bound_right.output_columns();
+    if l_cols.len() != r_cols.len() {
+        return Err(Error::SqlPlan(format!(
+            "{op} branches must have the same number of columns ({} vs {})",
+            l_cols.len(),
+            r_cols.len()
+        )));
+    }
+    let l_untyped = set_expr_untyped_nulls(&bound_left);
+    let r_untyped = set_expr_untyped_nulls(&bound_right);
+    let mut output_columns = Vec::with_capacity(l_cols.len());
+    for i in 0..l_cols.len() {
+        let ty = unify_column_types(
+            l_cols[i].data_type,
+            l_untyped[i],
+            r_cols[i].data_type,
+            r_untyped[i],
+            &format!("{op} column {}", i + 1),
+        )?;
+        output_columns.push(ColumnMeta::new(
+            l_cols[i].name.clone(),
+            ty,
+            l_cols[i].nullable || r_cols[i].nullable,
+        ));
+    }
+    Ok(BoundSetExpr::SetOperation {
+        op: set_op,
+        all,
+        left: Box::new(bound_left),
+        right: Box::new(bound_right),
+        output_columns,
+    })
+}
+
+fn union_branches(branches: Vec<BoundSetExpr>) -> Result<BoundSetExpr> {
+    let mut iter = branches.into_iter();
+    let first = iter
+        .next()
+        .ok_or_else(|| Error::SqlPlan("recursive CTE requires an anchor and a step".into()))?;
+    // The driver applies set semantics across *all* branches. Preserve duplicates
+    // here so a keyed driver also sees every collision in the round.
+    iter.try_fold(first, |a, b| combine_branches(a, b, SetOpKind::Union, true))
 }

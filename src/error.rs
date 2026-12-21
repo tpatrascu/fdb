@@ -6,6 +6,12 @@ use crate::types::{IndexId, PageId, TableId, TxnId};
 
 pub type Result<T> = std::result::Result<T, Error>;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecursionLimitKind {
+    Rounds,
+    Rows,
+}
+
 #[derive(Debug)]
 pub enum Error {
     Io(io::Error),
@@ -116,10 +122,15 @@ pub enum Error {
     SqlParse(String),
     SqlPlan(String),
     SqlExec(String),
+    DuplicateRecursiveKey {
+        cte: String,
+        round: usize,
+    },
     RecursionLimitExceeded {
         cte: String,
-        rounds: usize,
-        limit: usize,
+        kind: crate::error::RecursionLimitKind,
+        count: u64,
+        limit: u64,
     },
     ViewNotIncremental(String),
     Cancelled,
@@ -314,9 +325,22 @@ impl fmt::Display for Error {
             Error::SqlParse(msg) => write!(f, "SQL parse error: {msg}"),
             Error::SqlPlan(msg) => write!(f, "SQL plan error: {msg}"),
             Error::SqlExec(msg) => write!(f, "SQL execution error: {msg}"),
-            Error::RecursionLimitExceeded { cte, rounds, limit } => write!(
+            Error::DuplicateRecursiveKey { cte, round } => write!(
                 f,
-                "recursive CTE '{cte}' exceeded maximum recursion limit of {limit} rounds (reached {rounds})"
+                "recursive CTE '{cte}' produced duplicate keys in round {round}; group by the key"
+            ),
+            Error::RecursionLimitExceeded {
+                cte,
+                kind,
+                count,
+                limit,
+            } => write!(
+                f,
+                "recursive CTE '{cte}' exceeded {} limit of {limit} (reached {count})",
+                match kind {
+                    RecursionLimitKind::Rounds => "max_recursion_rounds",
+                    RecursionLimitKind::Rows => "max_recursion_rows",
+                }
             ),
             Error::ViewNotIncremental(msg) => {
                 write!(f, "materialized view query is not incrementalizable: {msg}")

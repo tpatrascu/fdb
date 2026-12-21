@@ -427,6 +427,21 @@ impl Default for SpoolBuffer {
 }
 
 impl SpoolBuffer {
+    /// Publish an already admitted frontier without staging a second copy.
+    pub(super) fn publish_frontier(&self, batches: Vec<ExecBatch>) {
+        assert!(
+            self.finalized
+                .set(SealedSpool::InMemory { batches })
+                .is_ok()
+        );
+    }
+    pub(super) fn from_frontier(batches: Vec<ExecBatch>) -> Self {
+        Self {
+            staged: Mutex::new(SpoolStaging::new()),
+            finalized: OnceLock::from(SealedSpool::InMemory { batches }),
+        }
+    }
+
     pub fn new() -> Self {
         Self {
             staged: Mutex::new(SpoolStaging::new()),

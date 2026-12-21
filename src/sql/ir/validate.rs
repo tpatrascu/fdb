@@ -123,6 +123,20 @@ pub fn validate(graph: &PlanGraph, allow_apply: bool) -> Result<()> {
                 output_cols,
                 ..
             } => {
+                if let RelNode::RecursiveCte {
+                    mode:
+                        super::RecursiveMode::Keyed {
+                            key_col_indices, ..
+                        },
+                    ..
+                } = graph.node(id)
+                    && (key_col_indices.is_empty()
+                        || key_col_indices.iter().any(|&i| i >= output_cols.len())
+                        || key_col_indices.iter().collect::<BTreeSet<_>>().len()
+                            != key_col_indices.len())
+                {
+                    return Err(Error::SqlPlan("invalid recursive key indices".into()));
+                }
                 if let Some((prev, _)) = recursive_owners.insert(*cte_id, (id, output_cols.clone()))
                 {
                     return Err(Error::SqlPlan(format!(
@@ -150,7 +164,7 @@ pub fn validate(graph: &PlanGraph, allow_apply: bool) -> Result<()> {
                     }
                 }
             }
-            RelNode::RecursiveSelfRef { cte_id, cols } => {
+            RelNode::RecursiveSelfRef { cte_id, cols, .. } => {
                 self_refs.push((id, *cte_id, cols.clone()));
             }
             RelNode::Apply { .. } if !allow_apply => {
@@ -170,6 +184,19 @@ pub fn validate(graph: &PlanGraph, allow_apply: bool) -> Result<()> {
                 cte_id
             )));
         };
+        if let RelNode::RecursiveSelfRef { role, .. } = graph.node(*leaf_id)
+            && !matches!(role, super::RecursiveSelfRole::Working)
+            && !(matches!(role, super::RecursiveSelfRole::State)
+                && matches!(
+                    graph.node(*owner_id),
+                    RelNode::RecursiveCte {
+                        mode: super::RecursiveMode::Keyed { .. },
+                        ..
+                    }
+                ))
+        {
+            return Err(Error::SqlPlan("invalid recursive reference role".into()));
+        }
         if cols.len() != owner_out.len() {
             return Err(Error::SqlPlan(format!(
                 "PlanGraph validation failed: RecursiveSelfRef node {leaf_id} arity {} != owner {owner_id} arity {}",
@@ -190,13 +217,17 @@ pub fn validate(graph: &PlanGraph, allow_apply: bool) -> Result<()> {
 
     // Bottom-up path count and feedback-path legality check for every RecursiveCte.
     for (&cte_id, &(owner_id, _)) in &recursive_owners {
-        let RelNode::RecursiveCte { base, step, .. } = graph.node(owner_id) else {
+        let RelNode::RecursiveCte {
+            base, step, mode, ..
+        } = graph.node(owner_id)
+        else {
             unreachable!()
         };
         let mut self_paths: Vec<u8> = vec![0; graph.nodes.len()];
         for &nid in &topo {
             let idx = nid.0 as usize;
             let paths = match graph.node(nid) {
+                _ if graph.correlation_domains.contains(&nid) => 0,
                 RelNode::RecursiveSelfRef { cte_id: c, .. } if *c == cte_id => 1,
                 RelNode::RecursiveCte { cte_id: c, .. } if *c == cte_id => 0,
                 other => other
@@ -205,11 +236,24 @@ pub fn validate(graph: &PlanGraph, allow_apply: bool) -> Result<()> {
                     .fold(0u8, |acc, ch| acc.saturating_add(self_paths[ch.0 as usize])),
             };
             self_paths[idx] = paths.min(2);
-            if paths > 0 && nid != owner_id {
+            if paths > 0 && nid != owner_id && !mode.is_keyed() {
                 let legal = match graph.node(nid) {
                     RelNode::RecursiveSelfRef { cte_id: c, .. } => *c == cte_id,
                     RelNode::Filter { .. } | RelNode::Project { .. } => true,
-                    RelNode::Join { kind, .. } => matches!(kind, JoinKind::Inner | JoinKind::Cross),
+                    RelNode::UnionAll { inputs, .. } => {
+                        self_paths[idx] = inputs
+                            .iter()
+                            .map(|n| self_paths[n.0 as usize])
+                            .max()
+                            .unwrap_or(0);
+                        true
+                    }
+                    RelNode::Apply { inner, .. } => self_paths[inner.0 as usize] == 0,
+                    RelNode::Join { kind, right, .. } => {
+                        matches!(kind, JoinKind::Inner | JoinKind::Cross)
+                            || (!matches!(kind, JoinKind::Full | JoinKind::Asof)
+                                && self_paths[right.0 as usize] == 0)
+                    }
                     _ => false,
                 };
                 if !legal {
@@ -226,7 +270,7 @@ pub fn validate(graph: &PlanGraph, allow_apply: bool) -> Result<()> {
                 cte_id
             )));
         }
-        if self_paths[step.0 as usize] > 1 {
+        if !mode.is_keyed() && self_paths[step.0 as usize] > 1 {
             return Err(Error::SqlPlan(format!(
                 "PlanGraph validation failed: RecursiveCte {owner_id} step has non-linear or shared self-dependent subtree"
             )));
@@ -645,6 +689,7 @@ mod tests {
             let mut g = PlanGraph::new();
             let c0 = g.mint_col("v", DataType::Int64, true);
             let leaf = g.add_node(RelNode::RecursiveSelfRef {
+                role: crate::sql::ir::RecursiveSelfRole::Working,
                 cte_id: CteId(0),
                 cols: vec![c0],
             });
@@ -664,6 +709,7 @@ mod tests {
                 rows: vec![vec![MirExpr::Literal(Value::Int64(1))]],
             });
             let leaf = g.add_node(RelNode::RecursiveSelfRef {
+                role: crate::sql::ir::RecursiveSelfRole::Working,
                 cte_id: CteId(0),
                 cols: vec![c_self],
             });
@@ -671,7 +717,7 @@ mod tests {
                 cte_id: CteId(0),
                 base,
                 step: leaf,
-                distinct: true,
+                mode: crate::sql::ir::RecursiveMode::Fixpoint { distinct: true },
                 output_cols: vec![c_out],
             });
             let escaped = g.add_node(RelNode::Join {
@@ -696,6 +742,7 @@ mod tests {
             let c_step = g.mint_col("v", DataType::Int64, true);
             let c_out = g.mint_col("v", DataType::Int64, true);
             let leaf = g.add_node(RelNode::RecursiveSelfRef {
+                role: crate::sql::ir::RecursiveSelfRole::Working,
                 cte_id: CteId(0),
                 cols: vec![c_self],
             });
@@ -707,7 +754,7 @@ mod tests {
                 cte_id: CteId(0),
                 base: leaf,
                 step,
-                distinct: false,
+                mode: crate::sql::ir::RecursiveMode::Fixpoint { distinct: false },
                 output_cols: vec![c_out],
             });
             g.root = rec;
@@ -726,6 +773,7 @@ mod tests {
                 rows: vec![vec![MirExpr::Literal(Value::Int64(1))]],
             });
             let leaf = g.add_node(RelNode::RecursiveSelfRef {
+                role: crate::sql::ir::RecursiveSelfRole::Working,
                 cte_id: CteId(0),
                 cols: vec![c_self],
             });
@@ -744,7 +792,7 @@ mod tests {
                 cte_id: CteId(0),
                 base,
                 step,
-                distinct: false,
+                mode: crate::sql::ir::RecursiveMode::Fixpoint { distinct: false },
                 output_cols: vec![c_out],
             });
             g.root = rec;
@@ -767,6 +815,7 @@ mod tests {
                 rows: vec![vec![MirExpr::Literal(Value::Int64(1))]],
             });
             let leaf = g.add_node(RelNode::RecursiveSelfRef {
+                role: crate::sql::ir::RecursiveSelfRole::Working,
                 cte_id: CteId(0),
                 cols: vec![c_self],
             });
@@ -795,7 +844,7 @@ mod tests {
                 cte_id: CteId(0),
                 base,
                 step,
-                distinct: true,
+                mode: crate::sql::ir::RecursiveMode::Fixpoint { distinct: true },
                 output_cols: vec![c_out],
             });
             g.root = rec;
@@ -815,6 +864,7 @@ mod tests {
                 rows: vec![vec![MirExpr::Literal(Value::Int64(1))]],
             });
             let leaf = g.add_node(RelNode::RecursiveSelfRef {
+                role: crate::sql::ir::RecursiveSelfRole::Working,
                 cte_id: CteId(0),
                 cols: vec![c_self],
             });
@@ -823,7 +873,7 @@ mod tests {
                 cte_id: CteId(0),
                 base,
                 step: dist,
-                distinct: true,
+                mode: crate::sql::ir::RecursiveMode::Fixpoint { distinct: true },
                 output_cols: vec![c_out],
             });
             g.root = rec;
@@ -845,7 +895,7 @@ mod tests {
                 cte_id: CteId(0),
                 base,
                 step: NodeId(1), // self-cycle!
-                distinct: true,
+                mode: crate::sql::ir::RecursiveMode::Fixpoint { distinct: true },
                 output_cols: vec![c_out],
             });
             g.root = rec;
@@ -866,6 +916,7 @@ mod tests {
                     rows: vec![vec![MirExpr::Literal(Value::Int64(1))]],
                 });
                 let leaf = v.add_node(RelNode::RecursiveSelfRef {
+                    role: crate::sql::ir::RecursiveSelfRole::Working,
                     cte_id: CteId(0),
                     cols: vec![c_self],
                 });
@@ -873,7 +924,7 @@ mod tests {
                     cte_id: CteId(0),
                     base,
                     step: leaf,
-                    distinct: true,
+                    mode: crate::sql::ir::RecursiveMode::Fixpoint { distinct: true },
                     output_cols: vec![c_out],
                 });
                 v.root = rec;

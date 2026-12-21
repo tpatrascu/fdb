@@ -179,6 +179,7 @@ pub enum BoundSource {
     View { registration_id: u64 },
     Cte(CteId),
     RecursiveSelf(CteId),
+    RecursiveState(CteId),
     Derived(Box<BoundQuery>),
 }
 
@@ -1190,7 +1191,7 @@ pub enum BoundSetExpr {
     },
     Recursive {
         cte_id: CteId,
-        distinct: bool,
+        mode: crate::sql::ir::RecursiveMode,
         base: Box<BoundSetExpr>,
         step: Box<BoundSetExpr>,
         output_columns: Vec<ColumnMeta>,

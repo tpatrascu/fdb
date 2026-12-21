@@ -5,10 +5,12 @@
 
 pub mod agg;
 pub mod join;
+mod keyed_state;
 pub mod plan;
 pub mod pool;
 pub(crate) mod pressure;
 pub mod recursive;
+mod recursive_group;
 pub mod scan;
 pub mod scheduler;
 pub mod sort;
@@ -40,10 +42,7 @@ pub use plan::{
     execute_pipeline_plan, open_pipeline_plan_stream,
 };
 pub use pool::ExecThreadPool;
-pub use recursive::{
-    DEFAULT_MAX_RECURSION_ROUNDS, RecursiveDriverDesc, current_max_recursion_rounds,
-    with_max_recursion_rounds,
-};
+pub use recursive::{DEFAULT_MAX_RECURSION_ROUNDS, RecursiveDriverDesc};
 pub use scan::{
     ConcatSource, EmptySource, IndexScanSource, PaxMorselSource, SpineScanSource, ValuesSource,
 };
@@ -104,7 +103,7 @@ impl<'a> ExecContext<'a> {
             cancelled,
             query_id,
             Arc::clone(db.memory_manager()),
-            SessionExecSettings::default(),
+            SessionExecSettings::from_config(config),
         )
     }
 
@@ -160,7 +159,7 @@ impl<'a> ExecContext<'a> {
             spill,
             pool: Arc::new(ExecThreadPool::new(config.worker_threads)),
             query_id,
-            session_settings: SessionExecSettings::default(),
+            session_settings: SessionExecSettings::from_config(config),
             relief: OnceLock::new(),
         }
     }
@@ -187,7 +186,7 @@ impl<'a> ExecContext<'a> {
             spill,
             pool: Arc::new(ExecThreadPool::new(config.worker_threads)),
             query_id,
-            session_settings: SessionExecSettings::default(),
+            session_settings: SessionExecSettings::from_config(config),
             relief: OnceLock::new(),
         }
     }
@@ -214,7 +213,7 @@ impl<'a> ExecContext<'a> {
             spill,
             pool: Arc::new(ExecThreadPool::new(config.worker_threads)),
             query_id,
-            session_settings: SessionExecSettings::default(),
+            session_settings: SessionExecSettings::from_config(config),
             relief: OnceLock::new(),
         }
     }

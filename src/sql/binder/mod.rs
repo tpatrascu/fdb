@@ -21,17 +21,18 @@ use crate::sql::views::view_columns;
 use crate::types::{ColumnDef, DataType, IndexDef, IndexId, TableId, TableSchema, Value, ViewId};
 
 pub fn bind_statement(db: &Database, stmt: AstStmt) -> Result<BoundStatement> {
-    bind_statement_with_ctas(db, stmt, None)
+    bind_statement_with_ctas(db, stmt, None, &CteKeys::new())
 }
 
-pub(super) fn bind_statement_with_ctas(
+fn bind_statement_with_ctas(
     db: &Database,
     stmt: AstStmt,
     ctas_aliases: Option<Vec<String>>,
+    keys: &CteKeys,
 ) -> Result<BoundStatement> {
     match stmt {
-        AstStmt::Query(q) => Ok(BoundStatement::Query(bind_query(db, &q)?)),
-        AstStmt::CreateTable(ct) => bind_create_table(db, ct, ctas_aliases),
+        AstStmt::Query(q) => Ok(BoundStatement::Query(bind_query(db, &q, keys)?)),
+        AstStmt::CreateTable(ct) => bind_create_table(db, ct, ctas_aliases, keys),
         AstStmt::Truncate(tr) => bind_truncate(db, tr),
         AstStmt::CreateIndex(ci) => bind_create_index(db, ci),
         AstStmt::AlterTable(at) => bind_alter_table(db, at),
@@ -63,7 +64,7 @@ pub(super) fn bind_statement_with_ctas(
                 ));
             }
             let name = normalize_object_name(&cv.name)?;
-            let mut query = bind_query(db, &cv.query)?;
+            let mut query = bind_query(db, &cv.query, keys)?;
             if cv.columns.len() > query.output_columns.len() {
                 return Err(Error::SqlPlan(
                     "too many materialized view column aliases".into(),
@@ -80,9 +81,9 @@ pub(super) fn bind_statement_with_ctas(
                 if_not_exists: cv.if_not_exists,
             })
         }
-        AstStmt::Insert(ins) => Ok(BoundStatement::Insert(bind_insert(db, ins)?)),
-        AstStmt::Update(upd) => Ok(BoundStatement::Update(bind_update(db, upd)?)),
-        AstStmt::Delete(del) => Ok(BoundStatement::Delete(bind_delete(db, del)?)),
+        AstStmt::Insert(ins) => Ok(BoundStatement::Insert(bind_insert(db, ins, keys)?)),
+        AstStmt::Update(upd) => Ok(BoundStatement::Update(bind_update(db, upd, keys)?)),
+        AstStmt::Delete(del) => Ok(BoundStatement::Delete(bind_delete(db, del, keys)?)),
         AstStmt::StartTransaction { .. } => Ok(BoundStatement::BeginTxn),
         AstStmt::Commit { .. } => Ok(BoundStatement::CommitTxn),
         AstStmt::Rollback { .. } => Ok(BoundStatement::RollbackTxn),
@@ -218,7 +219,7 @@ pub(super) fn bind_statement_with_ctas(
                     "EXPLAIN (...) options are not supported".into(),
                 ));
             }
-            let inner = bind_statement_with_ctas(db, *statement, ctas_aliases)?;
+            let inner = bind_statement_with_ctas(db, *statement, ctas_aliases, keys)?;
             if matches!(inner, BoundStatement::Explain { .. }) {
                 return Err(Error::SqlPlan("nested EXPLAIN is not supported".into()));
             }

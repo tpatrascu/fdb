@@ -53,7 +53,7 @@ use crate::exec::batch::{
     ExecBatch, arrow_type_to_fdb, compact_owned_byte_view_record_batch, zero_col_record_batch,
 };
 use crate::exec::join_core::conjuncts;
-use crate::exec::pipeline::recursive::current_max_recursion_rounds;
+
 use crate::exec::spill::run_file::spill_gather_row_bytes;
 use crate::exec::spill::{
     BloomKeyExtractor, ColumnarSpine, JOIN_NULL_SENTINEL, MemoryManager, OwnedEncodedKeys,
@@ -678,7 +678,7 @@ impl FixedPointOp {
             eval_align_snapshot(d_base, &self.rec_schema, factory, cancelled)?
         };
 
-        let max_rounds = current_max_recursion_rounds();
+        let max_rounds = factory.max_recursion_rounds;
         let mut round: i64 = 0;
 
         loop {
@@ -752,8 +752,9 @@ impl FixedPointOp {
                 if exceeds {
                     return Err(Error::RecursionLimitExceeded {
                         cte: self.cte_name.clone(),
-                        rounds: round_usize.saturating_add(1),
-                        limit: max_rounds,
+                        kind: crate::RecursionLimitKind::Rounds,
+                        count: round_usize.saturating_add(1) as u64,
+                        limit: max_rounds as u64,
                     });
                 }
             }

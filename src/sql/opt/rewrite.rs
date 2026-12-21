@@ -1775,21 +1775,21 @@ pub fn eliminate_redundant(
             RelNode::RecursiveCte {
                 base,
                 step,
-                distinct,
+                mode,
                 output_cols,
                 ..
             } => {
                 if matches!(graph.node(base), RelNode::Empty { .. }) {
                     *graph.node_mut(id) = RelNode::Empty { cols: output_cols };
                     step_changed = true;
-                } else if matches!(graph.node(step), RelNode::Empty { .. }) {
+                } else if !mode.is_keyed() && matches!(graph.node(step), RelNode::Empty { .. }) {
                     let base_cols = meta.output_schema[base.0 as usize].clone();
                     let proj_exprs: Vec<(ColId, MirExpr)> = output_cols
                         .iter()
                         .zip(base_cols.iter())
                         .map(|(&oc, &bc)| (oc, MirExpr::Col(bc)))
                         .collect();
-                    if distinct {
+                    if mode.distinct() {
                         let proj = graph.add_node(RelNode::Project {
                             input: base,
                             exprs: proj_exprs,

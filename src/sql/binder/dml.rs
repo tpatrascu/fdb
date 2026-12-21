@@ -1,6 +1,6 @@
 use super::*;
 
-pub(super) fn bind_insert(db: &Database, ins: ast::Insert) -> Result<BoundInsert> {
+pub(super) fn bind_insert(db: &Database, ins: ast::Insert, keys: &CteKeys) -> Result<BoundInsert> {
     let table_name = match &ins.table {
         ast::TableObject::TableName(obj) => normalize_object_name(obj)?,
         other => {
@@ -76,7 +76,7 @@ pub(super) fn bind_insert(db: &Database, ins: ast::Insert) -> Result<BoundInsert
             BoundInsertSource::Values(bound_rows)
         }
         _ => {
-            let bound_q = bind_query(db, &query)?;
+            let bound_q = bind_query(db, &query, keys)?;
             if bound_q.output_columns.len() != expected_arity {
                 return Err(Error::SqlPlan(format!(
                     "INSERT SELECT returns {} columns, expected {expected_arity}",
@@ -268,7 +268,7 @@ fn bind_on_conflict(
     Ok(BoundOnConflict { target, action })
 }
 
-pub(super) fn bind_update(db: &Database, upd: ast::Update) -> Result<BoundUpdate> {
+pub(super) fn bind_update(db: &Database, upd: ast::Update, keys: &CteKeys) -> Result<BoundUpdate> {
     if !upd.table.joins.is_empty() {
         return Err(Error::SqlPlan(
             "UPDATE with JOIN on the target table is not supported; use UPDATE ... FROM".into(),
@@ -290,6 +290,7 @@ pub(super) fn bind_update(db: &Database, upd: ast::Update) -> Result<BoundUpdate
         }
         return bind_update_from(
             db,
+            keys,
             upd.table.relation,
             upd.assignments,
             from_tables,
@@ -304,6 +305,7 @@ pub(super) fn bind_update(db: &Database, upd: ast::Update) -> Result<BoundUpdate
         BoundSource::View { .. }
         | BoundSource::Cte(_)
         | BoundSource::RecursiveSelf(_)
+        | BoundSource::RecursiveState(_)
         | BoundSource::Derived(_) => {
             return Err(Error::SqlPlan(format!("cannot UPDATE '{}'", rel.name)));
         }
@@ -393,13 +395,14 @@ fn extract_update_target_col(
 
 fn bind_update_from(
     db: &Database,
+    keys: &CteKeys,
     target_factor: ast::TableFactor,
     assignments_ast: Vec<ast::Assignment>,
     from_tables: Vec<ast::TableWithJoins>,
     selection: Option<AstExpr>,
     returning_ast: Option<Vec<ast::SelectItem>>,
 ) -> Result<BoundUpdate> {
-    let mut ctx = BinderCtx::new(db);
+    let mut ctx = BinderCtx::new(db, keys);
     let mut bound_from = bind_from_clauses(&mut ctx, &from_tables, &[])?;
     let target_offset: usize = bound_from.relations().map(|r| r.width).sum();
     let target_rel = bind_table_factor_dml(db, target_factor, target_offset)?;
@@ -408,6 +411,7 @@ fn bind_update_from(
         BoundSource::View { .. }
         | BoundSource::Cte(_)
         | BoundSource::RecursiveSelf(_)
+        | BoundSource::RecursiveState(_)
         | BoundSource::Derived(_) => {
             return Err(Error::SqlPlan(format!(
                 "cannot UPDATE '{}'",
@@ -583,7 +587,7 @@ fn scope_column_at<'a>(scope: &'a Scope<'a>, idx: usize) -> Result<&'a ScopeColu
     )))
 }
 
-pub(super) fn bind_delete(db: &Database, del: ast::Delete) -> Result<BoundDelete> {
+pub(super) fn bind_delete(db: &Database, del: ast::Delete, keys: &CteKeys) -> Result<BoundDelete> {
     if del.limit.is_some() || !del.order_by.is_empty() {
         return Err(Error::SqlPlan(
             "DELETE with ORDER BY / LIMIT is not supported".into(),
@@ -606,6 +610,7 @@ pub(super) fn bind_delete(db: &Database, del: ast::Delete) -> Result<BoundDelete
         }
         return bind_delete_using(
             db,
+            keys,
             target_factor,
             using_tables,
             del.selection,
@@ -619,6 +624,7 @@ pub(super) fn bind_delete(db: &Database, del: ast::Delete) -> Result<BoundDelete
         BoundSource::View { .. }
         | BoundSource::Cte(_)
         | BoundSource::RecursiveSelf(_)
+        | BoundSource::RecursiveState(_)
         | BoundSource::Derived(_) => {
             return Err(Error::SqlPlan(format!("cannot DELETE from '{}'", rel.name)));
         }
@@ -647,12 +653,13 @@ pub(super) fn bind_delete(db: &Database, del: ast::Delete) -> Result<BoundDelete
 
 fn bind_delete_using(
     db: &Database,
+    keys: &CteKeys,
     target_factor: ast::TableFactor,
     using_tables: Vec<ast::TableWithJoins>,
     selection: Option<AstExpr>,
     returning_ast: Option<Vec<ast::SelectItem>>,
 ) -> Result<BoundDelete> {
-    let mut ctx = BinderCtx::new(db);
+    let mut ctx = BinderCtx::new(db, keys);
     let mut bound_from = bind_from_clauses(&mut ctx, &using_tables, &[])?;
     let target_offset: usize = bound_from.relations().map(|r| r.width).sum();
     let target_rel = bind_table_factor_dml(db, target_factor, target_offset)?;
@@ -661,6 +668,7 @@ fn bind_delete_using(
         BoundSource::View { .. }
         | BoundSource::Cte(_)
         | BoundSource::RecursiveSelf(_)
+        | BoundSource::RecursiveState(_)
         | BoundSource::Derived(_) => {
             return Err(Error::SqlPlan(format!(
                 "cannot DELETE from '{}'",

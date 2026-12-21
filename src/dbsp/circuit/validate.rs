@@ -64,9 +64,14 @@ pub fn validate_dbsp_plan<C: CircuitCatalog + ?Sized>(
             return Err(Error::ViewNotIncremental(reason.clone()));
         }
         match graph.node(id) {
-            RelNode::RecursiveCte { step, .. } => {
+            RelNode::RecursiveCte { step, mode, .. } => {
+                if mode.is_keyed() {
+                    return Err(Error::ViewNotIncremental(
+                        "USING KEY requires batch execution".into(),
+                    ));
+                }
                 let split = graph.split_recursive_step(id)?;
-                if split.self_leaf.is_none() {
+                if split.self_leaves.is_empty() {
                     if !matches!(graph.node(*step), RelNode::Empty { .. }) {
                         return Err(Error::ViewNotIncremental(
                             "recursive CTE step without self-reference must be Empty".into(),

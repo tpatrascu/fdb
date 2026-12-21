@@ -660,3 +660,30 @@ fn parser_recursion_fits_its_reserved_stack_at_every_depth() {
         .join()
         .unwrap();
 }
+
+#[test]
+fn recursive_branches_lower_strata_and_scoped_key_extensions() {
+    let db = setup("g2_scopes");
+    let mut s = SqlSession::new(db.clone());
+    for sql in [
+        "WITH RECURSIVE r(n) AS (SELECT 1::INT UNION SELECT n+1 FROM r WHERE n<3 UNION SELECT 2) SELECT n FROM r ORDER BY n",
+        "WITH RECURSIVE r(n) AS (SELECT 1 UNION SELECT DISTINCT n+1 FROM r LEFT JOIN t1 t ON t.k=r.n WHERE r.n IN (SELECT k FROM t1)) SELECT n FROM r ORDER BY n",
+        "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM r WHERE EXISTS (SELECT 1 FROM t1 t WHERE t.k=r.n)) SELECT n FROM r ORDER BY n",
+        "WITH RECURSIVE r(n) AS (SELECT 1 UNION SELECT n+1 FROM r WHERE (SELECT COUNT(*) FROM t1 t WHERE t.k=r.n)>0) SELECT n FROM r ORDER BY n",
+        "WITH r AS (WITH RECURSIVE r(n) USING KEY(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM recurring.r WHERE n<3) SELECT * FROM r) SELECT n FROM r ORDER BY n",
+        "WITH RECURSIVE r(n) USING KEY(n) AS (SELECT 1 UNION (SELECT n+1 FROM r WHERE n<3 ORDER BY n LIMIT 1)) SELECT n FROM r ORDER BY n",
+    ] {
+        let fdb::SqlResult::Query { rows, .. } =
+            s.execute(sql).unwrap_or_else(|e| panic!("{sql}: {e}"))
+        else {
+            panic!()
+        };
+        assert_eq!(
+            rows,
+            (1..=3)
+                .map(|v| vec![fdb::Value::Int64(v)])
+                .collect::<Vec<_>>(),
+            "{sql}"
+        );
+    }
+}

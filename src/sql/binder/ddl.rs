@@ -178,6 +178,7 @@ pub(super) fn bind_create_table(
     db: &Database,
     ct: ast::CreateTable,
     ctas_aliases: Option<Vec<String>>,
+    keys: &CteKeys,
 ) -> Result<BoundStatement> {
     if ct.temporary {
         return Err(Error::SqlPlan(
@@ -205,7 +206,7 @@ pub(super) fn bind_create_table(
             ));
         }
         let with_data = ct.with_data.is_none_or(|wd| wd.data);
-        let query = bind_query(db, &query_ast)?;
+        let query = bind_query(db, &query_ast, keys)?;
         if query.output_columns.is_empty() {
             return Err(Error::SqlPlan(
                 "CREATE TABLE ... AS query must return at least one column".into(),

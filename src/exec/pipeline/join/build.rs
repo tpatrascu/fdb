@@ -90,6 +90,8 @@ pub(in crate::exec::pipeline) fn grace_write_bytes(
 
 /// Shared state connecting `HashJoinBuildSink` (build pipeline) and `HashJoinProbeOp` (probe pipeline).
 pub struct HashJoinState {
+    #[cfg(test)]
+    pub(in crate::exec::pipeline) recursive_build: bool,
     pub(in crate::exec::pipeline) strategy: JoinKeys,
     pub(super) right_schema: SchemaRef,
     pub(super) right_keys: Vec<VecExpr>,
@@ -189,6 +191,8 @@ impl HashJoinState {
     }
     pub fn new(right_schema: SchemaRef, right_keys: Vec<VecExpr>, null_safe: Vec<bool>) -> Self {
         Self {
+            #[cfg(test)]
+            recursive_build: false,
             strategy: JoinKeys::Encoded,
             right_schema,
             right_keys,
@@ -473,6 +477,13 @@ impl HashJoinBuildSink {
         }
     }
 
+    pub(in crate::exec::pipeline) fn reusable(mut self, reuse: bool) -> Self {
+        if reuse {
+            self.planned_probes = None;
+        }
+        self
+    }
+
     pub fn with_preserve_unmatched_build(mut self, preserve: bool) -> Self {
         self.preserve_unmatched_build = preserve;
         self
@@ -583,6 +594,10 @@ impl PipelineSink for HashJoinBuildSink {
     ) -> Result<bool> {
         if ctx.is_cancelled() {
             return Err(Error::Cancelled);
+        }
+        #[cfg(test)]
+        if self.state.recursive_build {
+            crate::exec::profile::count("recursive_build_rows", batch.num_rows());
         }
         if batch.weights.is_some() {
             return Err(Error::Unsupported(

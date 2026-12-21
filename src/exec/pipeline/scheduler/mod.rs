@@ -205,6 +205,51 @@ fn push_through_op(
     Ok(downstream_stop.or((!op_keep).then_some(StopPosition::Operator(op_idx))))
 }
 
+/// Reusable single-worker path for operators with no pending flush or
+/// per-input counters. The caller verifies those preconditions.
+pub(super) struct InlineOps {
+    ops: Vec<BoxedOp>,
+    locals: Vec<LocalStateBox>,
+}
+impl InlineOps {
+    pub fn new(ops: Vec<BoxedOp>, ctx: &ExecContext<'_>) -> Result<Self> {
+        let locals = ops
+            .iter()
+            .map(|op| op.0.init_local_dyn(ctx))
+            .collect::<Result<_>>()?;
+        Ok(Self { ops, locals })
+    }
+    pub fn execute(
+        &mut self,
+        input: &[ExecBatch],
+        sink: BoxedSink,
+        ctx: &ExecContext<'_>,
+    ) -> Result<()> {
+        ctx.stats.inc_pipelines_executed();
+        let mut local = sink.0.init_local_dyn(ctx)?;
+        for b in input {
+            if push_through_ops(
+                b.clone(),
+                &self.ops,
+                &mut self.locals,
+                0,
+                ctx,
+                None,
+                &mut |out| sink.0.consume_dyn(out, &mut local, ctx),
+            )?
+            .is_some()
+            {
+                break;
+            }
+        }
+        if ctx.is_cancelled() {
+            return Err(Error::Cancelled);
+        }
+        sink.0.combine_dyn(local, ctx)?;
+        sink.0.finalize_dyn(ctx)
+    }
+}
+
 enum FlushStep {
     More,
     Done,

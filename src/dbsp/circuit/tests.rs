@@ -2064,7 +2064,7 @@ fn f022_hot_prefix_minmax_and_joins_decode_o1_blocks() {
 #[test]
 fn p7_5_fixed_point_cancellation_and_budget_leave_live_state_untouched() {
     use crate::dbsp::ops::fixed_point::{FixedPointOp, InnerJoinSpec, InnerStepOp};
-    use crate::exec::pipeline::recursive::with_max_recursion_rounds;
+
     use crate::exec::vec_expr::VecExpr;
 
     let (_dir, factory) = make_factory(8 << 20, 32 * 1024);
@@ -2156,12 +2156,14 @@ fn p7_5_fixed_point_cancellation_and_budget_leave_live_state_untouched() {
         &factory,
         &make_batch(&edge_schema, &[(vec![Value::Int64(3), Value::Int64(4)], 1)]),
     );
-    let err = with_max_recursion_rounds(3, || op.prepare_step(&empty_b, &[&e_ext], &factory));
+    let mut limited = factory.clone();
+    limited.max_recursion_rounds = 3;
+    let err = op.prepare_step(&empty_b, &[&e_ext], &limited);
     assert!(matches!(
         err,
         Err(Error::RecursionLimitExceeded {
             ref cte,
-            rounds: 4,
+            kind: crate::RecursionLimitKind::Rounds, count: 4,
             limit: 3
         }) if cte == "reach"
     ));

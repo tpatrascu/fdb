@@ -17,6 +17,7 @@ const DPCCP_MAX_RELATIONS: usize = 10;
 pub fn reorder_joins(graph: &mut PlanGraph, provider: &dyn TableStatsProvider) -> Result<bool> {
     let meta = compute_meta(graph, provider)?;
     let topo = graph.topological_order()?;
+    let variant = graph.all_recursive_dependent_nodes()?;
     let mut visited_in_hypergraph: BTreeSet<NodeId> = BTreeSet::new();
     let mut changed = false;
 
@@ -104,10 +105,11 @@ pub fn reorder_joins(graph: &mut PlanGraph, provider: &dyn TableStatsProvider) -
             })
             .collect();
 
+        let varying: Vec<_> = leaves.iter().map(|l| variant.contains(l)).collect();
         let best_tree = if n <= DPCCP_MAX_RELATIONS {
-            solve_dpccp(n, &leaf_rows, &leaf_cols, &leaf_ukeys, &preds)
+            solve_dpccp(n, &varying, &leaf_rows, &leaf_cols, &leaf_ukeys, &preds)
         } else {
-            solve_greedy(n, &leaf_rows, &leaf_cols, &leaf_ukeys, &preds)
+            solve_greedy(n, &varying, &leaf_rows, &leaf_cols, &leaf_ukeys, &preds)
         };
 
         let new_root = materialize_join_tree(
@@ -214,6 +216,7 @@ fn collect_inner_hypergraph(
 
 #[derive(Clone)]
 struct DpEntry {
+    is_variant: bool,
     tree: JoinPlanTree,
     est_rows: f64,
     cost: f64,
@@ -222,6 +225,7 @@ struct DpEntry {
 /// Exact DPccp join ordering for `n <= 10` relations using connected-subgraph bitmask enumeration.
 fn solve_dpccp(
     n: usize,
+    varying: &[bool],
     leaf_rows: &[f64],
     leaf_cols: &[BTreeSet<ColId>],
     leaf_ukeys: &[Vec<Vec<ColId>>],
@@ -268,6 +272,7 @@ fn solve_dpccp(
     let mut dp: Vec<Option<DpEntry>> = vec![None; 1usize << n];
     for i in 0..n {
         dp[1usize << i] = Some(DpEntry {
+            is_variant: varying[i],
             tree: JoinPlanTree::Leaf(i),
             est_rows: leaf_rows[i],
             cost: 0.0,
@@ -382,6 +387,7 @@ fn enumerate_cmp(n: usize, s1: u32, comp: u32, adj: &[u32], out: &mut Vec<u32>) 
 /// Greedy min-cardinality join ordering fallback for > 10 relations.
 fn solve_greedy(
     n: usize,
+    varying: &[bool],
     leaf_rows: &[f64],
     leaf_cols: &[BTreeSet<ColId>],
     leaf_ukeys: &[Vec<Vec<ColId>>],
@@ -393,6 +399,7 @@ fn solve_greedy(
             (
                 mask,
                 DpEntry {
+                    is_variant: varying[i],
                     tree: JoinPlanTree::Leaf(i),
                     est_rows: leaf_rows[i],
                     cost: 0.0,
@@ -483,12 +490,16 @@ fn combine_dp_entries(
         r_unique,
     );
 
-    // Orient smaller estimated side on the right (build side of HashJoin).
-    let (left_e, right_e) = if e1.est_rows >= e2.est_rows {
-        (e1, e2)
+    // Amortize invariant subtrees and builds over the estimated feedback
+    // horizon. Keeping the frontier on the left also avoids rescanning a
+    // large invariant input on every thin-frontier round.
+    let mixed = e1.is_variant != e2.is_variant;
+    let probe_first = if mixed {
+        e1.is_variant
     } else {
-        (e2, e1)
+        e1.est_rows >= e2.est_rows
     };
+    let (left_e, right_e) = if probe_first { (e1, e2) } else { (e2, e1) };
 
     // HashJoin cost model: build_cost (2.0 * |R|) + probe_cost (1.0 * |L|) + output + cross penalty.
     let cross_penalty = if eq_count == 0 {
@@ -496,10 +507,15 @@ fn combine_dp_entries(
     } else {
         0.0
     };
-    let step_cost = 2.0 * right_e.est_rows + left_e.est_rows + est_rows + cross_penalty;
-    let total_cost = left_e.cost + right_e.cost + step_cost;
+    let rounds = if mixed { 16.0 } else { 1.0 };
+    let total_cost = left_e.cost
+        + left_e.est_rows
+        + est_rows
+        + cross_penalty
+        + (right_e.cost + 2.0 * right_e.est_rows) / rounds;
 
     DpEntry {
+        is_variant: e1.is_variant || e2.is_variant,
         tree: JoinPlanTree::Join {
             left: Box::new(left_e.tree.clone()),
             right: Box::new(right_e.tree.clone()),

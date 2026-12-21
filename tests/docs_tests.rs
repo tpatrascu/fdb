@@ -23,6 +23,10 @@ use std::path::Path;
 /// historical aside, because a greppable name reads as a live API to both humans and tooling.
 /// Describe a removed design in prose instead (see the banner in `docs/IMPLEMENTATION_PLAN.md`).
 const FORBIDDEN_IDENTIFIERS: &[(&str, &str)] = &[
+    ("with_max_recursion_rounds", "use session settings"),
+    ("current_max_recursion_rounds", "use session settings"),
+    ("TEST_MAX_RECURSION_ROUNDS", "use session settings"),
+    ("self_leaf", "use self_leaves"),
     (
         "remove_view_watermark",
         "a view's history is released by DROP MATERIALIZED VIEW alone",

@@ -85,6 +85,10 @@ pub const MAX_WORKER_THREADS: usize = 256;
 /// Unified execution configuration embedded in [`crate::DbConfig`].
 #[derive(Debug, Clone)]
 pub struct ExecutionConfig {
+    /// Nonempty frontiers per recursive CTE, including the anchor.
+    pub max_recursion_rounds: usize,
+    /// Cumulative step rows per recursive CTE (zero means unlimited).
+    pub max_recursion_rows: u64,
     /// Total RAM budget across active OLAP spills and in-memory DBSP Spine levels (default: 512 MiB).
     pub memory_limit_bytes: usize,
     /// Fraction of `memory_limit_bytes` above which global reservation pressure signals spill
@@ -118,6 +122,8 @@ impl Default for ExecutionConfig {
             .unwrap_or(1)
             .clamp(1, MAX_WORKER_THREADS);
         Self {
+            max_recursion_rounds: pipeline::DEFAULT_MAX_RECURSION_ROUNDS,
+            max_recursion_rows: 0,
             memory_limit_bytes: DEFAULT_MEMORY_LIMIT_BYTES,
             spill_trigger_ratio: DEFAULT_SPILL_TRIGGER_RATIO,
             spill_dir: None,
@@ -144,6 +150,12 @@ impl ExecutionConfig {
 
     /// Validate execution configuration invariants when opening a database.
     pub fn validate(&self) -> Result<()> {
+        if self.max_recursion_rounds == 0
+            || self.max_recursion_rounds > i64::MAX as usize
+            || self.max_recursion_rows > i64::MAX as u64
+        {
+            return Err(Error::InvalidConfig("invalid recursion limits".into()));
+        }
         if self.memory_limit_bytes == 0 {
             return Err(Error::InvalidConfig(
                 "exec.memory_limit_bytes must be > 0".into(),

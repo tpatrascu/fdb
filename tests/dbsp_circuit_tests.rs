@@ -1489,6 +1489,15 @@ fn explain_dbsp_and_view_not_incremental_matrix() {
     )
     .unwrap();
 
+    for prefix in ["CREATE MATERIALIZED VIEW keyed AS", "EXPLAIN DBSP"] {
+        let sql = format!(
+            "{prefix} WITH RECURSIVE r(k) USING KEY (k) AS (SELECT 1 UNION SELECT k FROM r WHERE FALSE) SELECT * FROM r"
+        );
+        assert!(
+            matches!(s.execute(&sql), Err(Error::ViewNotIncremental(msg)) if msg.contains("USING KEY"))
+        );
+    }
+
     // 1. EXPLAIN DBSP on SELECT with shared CTE + Join + GroupBy + TopK
     let plan = explain_text(
         s.execute(

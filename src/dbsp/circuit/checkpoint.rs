@@ -727,7 +727,7 @@ impl LayoutEncoder<'_> {
                 cte_id,
                 base,
                 step,
-                distinct,
+                mode,
                 output_cols,
             } => {
                 let LogicalOpLocation::Outer(sid) = loc else {
@@ -749,7 +749,7 @@ impl LayoutEncoder<'_> {
                 self.cte_owner(*cte_id);
                 self.input(*base);
                 self.input(*step);
-                self.bool(*distinct);
+                self.bool(mode.distinct());
                 self.cols(output_cols);
                 self.u32(fp_base.0 as u32);
                 self.len(captured.len());
@@ -778,7 +778,7 @@ impl LayoutEncoder<'_> {
                     }
                 }
             }
-            RelNode::RecursiveSelfRef { cte_id, cols } => {
+            RelNode::RecursiveSelfRef { cte_id, cols, .. } => {
                 let LogicalOpLocation::InnerSelfLeaf { owner } = loc else {
                     return Err(Error::InvalidSchema(
                         "circuit does not match the plan it was lowered from".into(),

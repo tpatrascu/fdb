@@ -629,7 +629,7 @@ pub fn lower_plan_graph_to_circuit<C: CircuitCatalog + ?Sized>(
                 cte_id,
                 base,
                 step,
-                distinct,
+                mode,
                 output_cols,
             } => {
                 is_pure_linear = false;
@@ -656,7 +656,8 @@ pub fn lower_plan_graph_to_circuit<C: CircuitCatalog + ?Sized>(
                 let mut inner_chain: Vec<InnerStepOp> = Vec::new();
                 let mut join_specs: Vec<InnerJoinSpec> = Vec::new();
                 let mut always_empty_step = false;
-                let self_schema = if let Some(self_leaf_id) = split.self_leaf {
+                let self_schema = if let Some(self_leaf_id) = split.self_leaves.first().map(|p| p.0)
+                {
                     let RelNode::RecursiveSelfRef {
                         cols: self_cols, ..
                     } = graph.node(self_leaf_id)
@@ -812,7 +813,7 @@ pub fn lower_plan_graph_to_circuit<C: CircuitCatalog + ?Sized>(
 
                 let op = FixedPointOp::new(
                     cte_name,
-                    *distinct,
+                    mode.distinct(),
                     always_empty_step,
                     rec_schema,
                     self_schema,

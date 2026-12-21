@@ -13,7 +13,8 @@ use crate::sql::binder::{
 use crate::sql::expr::{BinaryOp, UnaryOp};
 use crate::sql::ir::{
     ApplyKind, ColId, JoinEqKey, MirAggExpr, MirExpr, MirWindowExpr, NodeId, OrderKey, PlanGraph,
-    RangeJoinMode, RangeJoinPred, RelNode, TableColRef, fold_balanced_mir,
+    RangeJoinMode, RangeJoinPred, RecursiveMode, RecursiveSelfRole, RelNode, TableColRef,
+    fold_balanced_mir,
 };
 use crate::sql::types::ColumnMeta;
 use crate::types::{DataType, Value};
@@ -24,7 +25,6 @@ pub fn lower_query(query: &BoundQuery) -> Result<PlanGraph> {
     let mut lowerer = Lowerer {
         graph: PlanGraph::new(),
         cte_map: HashMap::new(),
-        self_ref_map: HashMap::new(),
         ready: HashMap::new(),
     };
     let (root, out_cols) = lowerer.lower_query_inner(query, &[])?;
@@ -40,7 +40,6 @@ struct Lowerer {
     ready: HashMap<*const BoundQuery, Lowered>,
     graph: PlanGraph,
     cte_map: HashMap<CteId, (NodeId, Vec<ColId>)>,
-    self_ref_map: HashMap<CteId, (NodeId, Vec<ColId>)>,
 }
 
 impl Lowerer {
@@ -641,26 +640,25 @@ impl Lowerer {
                 });
                 Ok((proj, out_ids))
             }
-            BoundSource::RecursiveSelf(cte_id) => {
-                let Some(&(self_node, ref self_cols)) = self.self_ref_map.get(cte_id) else {
-                    return Err(Error::SqlPlan(format!(
-                        "internal error: unresolved recursive self-reference {:?}",
-                        cte_id
-                    )));
+            BoundSource::RecursiveSelf(cte_id) | BoundSource::RecursiveState(cte_id) => {
+                // Each occurrence defines fresh SSA columns. The driver shares
+                // the underlying frontier or snapshot across all occurrences.
+                let cols: Vec<_> = rel
+                    .columns
+                    .iter()
+                    .map(|sc| self.graph.mint_col(&sc.name, sc.data_type, sc.nullable))
+                    .collect();
+                let role = if matches!(rel.source, BoundSource::RecursiveState(_)) {
+                    RecursiveSelfRole::State
+                } else {
+                    RecursiveSelfRole::Working
                 };
-                let self_cols = self_cols.clone();
-                let mut out_ids = Vec::with_capacity(rel.columns.len());
-                let mut exprs = Vec::with_capacity(rel.columns.len());
-                for (sc, &src_cid) in rel.columns.iter().zip(self_cols.iter()) {
-                    let cid = self.graph.mint_col(&sc.name, sc.data_type, sc.nullable);
-                    out_ids.push(cid);
-                    exprs.push((cid, MirExpr::Col(src_cid)));
-                }
-                let proj = self.graph.add_node(RelNode::Project {
-                    input: self_node,
-                    exprs,
+                let node = self.graph.add_node(RelNode::RecursiveSelfRef {
+                    cte_id: *cte_id,
+                    role,
+                    cols: cols.clone(),
                 });
-                Ok((proj, out_ids))
+                Ok((node, cols))
             }
             BoundSource::Derived(subquery) => {
                 let (mut sub_node, mut sub_cols) =
@@ -2159,13 +2157,13 @@ fn shift_set_expr_for_left_apply(
         },
         BoundSetExpr::Recursive {
             cte_id,
-            distinct,
+            mode,
             base,
             step,
             output_columns,
         } => BoundSetExpr::Recursive {
             cte_id: *cte_id,
-            distinct: *distinct,
+            mode: mode.clone(),
             base: Box::new(shift_set_expr_for_left_apply(base, left_len, cur_depth)),
             step: Box::new(shift_set_expr_for_left_apply(step, left_len, cur_depth)),
             output_columns: output_columns.clone(),

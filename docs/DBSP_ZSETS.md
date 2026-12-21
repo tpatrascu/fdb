@@ -389,6 +389,8 @@ DELETE FROM sales WHERE id = 2;
 
 ## Recursive and temporal maintenance
 
+Incremental views support a single linear fixed-point step. Keyed iteration (`USING KEY`) raises `Error::ViewNotIncremental`, including for `EXPLAIN DBSP`. A keyed replacement can invalidate earlier derivations. The batch state index does not track those dependencies. Multi-branch steps and preserved-side outer joins on feedback also remain batch-only. Maintenance uses the database round limit and preserves its error kind, count and limit when reporting a terminal failure.
+
 The [fixed point](../src/dbsp/ops/fixed_point.rs) keeps round-keyed candidate counts, including suppressed discoveries. UNION also indexes discovery rounds. Removing a bridge revisits exclusions at later rounds so unsupported cycles disappear. Only the consolidated outer change reaches readers.
 
 For a band, probe the left delta against old right state and the right delta against new left state. Consolidate transient pairs before checking fallible predicates. For ASOF, evaluate the left delta against old winners and apply winner changes to new left rows. The earlier next live timestamp from the two timelines ends each changed interval. The two traces use the ordinary join checkpoint slots.

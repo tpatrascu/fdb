@@ -13,13 +13,9 @@ enum Task<'a> {
     Tail(&'a BoundQuery),
     Body(&'a BoundSetExpr),
     Combine(&'a BoundSetExpr),
-    RecursiveSetup {
-        cte_id: CteId,
-        output_columns: &'a [ColumnMeta],
-    },
     RecursiveCombine {
         cte_id: CteId,
-        distinct: bool,
+        mode: &'a RecursiveMode,
         output_columns: &'a [ColumnMeta],
     },
     From(&'a BoundSelect),
@@ -76,7 +72,7 @@ impl Lowerer {
                     }
                     BoundSetExpr::Recursive {
                         cte_id,
-                        distinct,
+                        mode,
                         base,
                         step,
                         output_columns,
@@ -84,14 +80,10 @@ impl Lowerer {
                         work.extend([
                             Task::RecursiveCombine {
                                 cte_id: *cte_id,
-                                distinct: *distinct,
+                                mode,
                                 output_columns,
                             },
                             Task::Body(step),
-                            Task::RecursiveSetup {
-                                cte_id: *cte_id,
-                                output_columns,
-                            },
                             Task::Body(base),
                         ]);
                     }
@@ -111,26 +103,11 @@ impl Lowerer {
                     let result = self.lower_set_expr(expr, &mut results, &outer)?;
                     results.push(result);
                 }
-                Task::RecursiveSetup {
-                    cte_id,
-                    output_columns,
-                } => {
-                    let self_cols: Vec<ColId> = output_columns
-                        .iter()
-                        .map(|c| self.graph.mint_col(&c.name, c.data_type, true))
-                        .collect();
-                    let self_node = self.graph.add_node(RelNode::RecursiveSelfRef {
-                        cte_id,
-                        cols: self_cols.clone(),
-                    });
-                    self.self_ref_map.insert(cte_id, (self_node, self_cols));
-                }
                 Task::RecursiveCombine {
                     cte_id,
-                    distinct,
+                    mode,
                     output_columns,
                 } => {
-                    self.self_ref_map.remove(&cte_id);
                     let (mut step_node, mut step_cols) = results.pop().unwrap();
                     let (mut base_node, mut base_cols) = results.pop().unwrap();
                     base_node = self.coerce_branch(base_node, &mut base_cols, output_columns);
@@ -143,7 +120,7 @@ impl Lowerer {
                         cte_id,
                         base: base_node,
                         step: step_node,
-                        distinct,
+                        mode: mode.clone(),
                         output_cols: out_cols.clone(),
                     });
                     results.push((rec_node, out_cols));

@@ -93,6 +93,7 @@ pub(crate) trait StateSlots {
 /// shared memory/spill management and global compaction telemetry.
 #[derive(Clone)]
 pub struct SpineFactory {
+    pub max_recursion_rounds: usize,
     pub memory: Arc<MemoryManager>,
     pub spill: Arc<SpillManager>,
     /// Keep live spines in directories below this one instead of the spill namespace. Views do
@@ -194,6 +195,7 @@ impl SpineFactory {
             spill,
             dir_root: None,
             mem_budget_bytes: mem_budget_bytes.max(1),
+            max_recursion_rounds: crate::exec::pipeline::DEFAULT_MAX_RECURSION_ROUNDS,
             target_batch_size: target_batch_size.max(1),
             target_batch_bytes: crate::exec::DEFAULT_TARGET_BATCH_BYTES,
             global_compactions,
@@ -374,6 +376,8 @@ impl SpineFactory {
             cursor_chunk_leaves: 64,
             spine_mem_budget_bytes: self.mem_budget_bytes,
             view_checkpoint_delta_bytes: 0,
+            max_recursion_rounds: self.max_recursion_rounds,
+            max_recursion_rows: 0,
         }
     }
 }

@@ -208,7 +208,7 @@ Defined in [`src/sql/settings.rs`](../src/sql/settings.rs) (`SessionSettings`, `
 | Setting | Rust Type | Default | Valid Range | Execution Effect |
 | --- | --- | --- | --- | --- |
 | `max_recursion_rounds` | `Int64` | `10_000` (`DEFAULT_MAX_RECURSION_ROUNDS`) | `>= 1` | Maximum non-empty rounds per recursive CTE evaluation before raising `Error::RecursionLimitExceeded`. |
-| `max_recursion_rows` | `Int64` | `0` (unlimited) | `>= 0` (`0` = unlimited) | Cumulative row cap across recursive CTE rounds (`Error::SqlExec` when exceeded). |
+| `max_recursion_rows` | `Int64` | `0` (unlimited) | `>= 0` (`0` = unlimited) | Cumulative step rows before deduplication or change detection. Exceeding it raises `Error::RecursionLimitExceeded`. |
 | `random_seed` | `Float64` / `NULL` | `NULL` (unseeded) | Finite value in `[-1.0, 1.0]`, or `NULL` | Per-session seed stored for reproducible statement randomness (`-0.0` canonicalized to `0.0`). |
 | `statement_memory_limit_bytes` | `Int64` | `exec.memory_limit_bytes` | `[min(65536, exec.memory_limit_bytes), exec.memory_limit_bytes]` | Per-statement memory cap enforced via a parent-backed child `MemoryManager` (`MemoryManager::child`) that enforces both the statement cap/spill trigger and the shared database-wide `memory_limit_bytes`. |
 | `worker_threads` | `Int64` | `exec.worker_threads` | `1..=exec.worker_threads` | Upper bound on parallel pipeline worker threads for statements in this session. |
@@ -358,4 +358,4 @@ fn main() -> fdb::Result<()> {
 
 ## Recursive and temporal limits
 
-Linear recursive queries and views allow 10,000 nonempty rounds. Iteration and temporal probes share execution memory and spill configuration. [Event-time floors](OPERATIONS.md#event-time-floors) are disabled by default and persist by view ID independently of CDC retention settings.
+`ExecutionConfig::max_recursion_rounds` defaults to 10,000 nonempty frontiers, including the anchor, for SQL queries and incremental fixed points. `ExecutionConfig::max_recursion_rows` defaults to zero (unlimited) and caps SQL step output, excluding the anchor. Both fit a nonnegative SQL BIGINT and the round limit must be positive. `SET` and `SET LOCAL` override query limits at execution, including prepared queries. `RESET` restores database defaults. Each recursive CTE has its own counters. Iteration and temporal probes share execution memory and spill configuration. [Event-time floors](OPERATIONS.md#event-time-floors) are disabled by default and persist by view ID independently of CDC retention settings.

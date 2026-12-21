@@ -137,6 +137,16 @@ pub struct SessionExecSettings {
     pub random_seed: Option<f64>,
 }
 
+impl SessionExecSettings {
+    pub(crate) fn from_config(config: &ExecutionConfig) -> Self {
+        Self {
+            max_recursion_rounds: config.max_recursion_rounds,
+            max_recursion_rows: config.max_recursion_rows,
+            random_seed: None,
+        }
+    }
+}
+
 impl Default for SessionExecSettings {
     fn default() -> Self {
         Self {
@@ -149,6 +159,8 @@ impl Default for SessionExecSettings {
 
 #[derive(Debug, Clone, Copy)]
 struct SettingBounds {
+    rounds: usize,
+    rows: u64,
     max_worker_threads: usize,
     max_memory_limit_bytes: usize,
     min_memory_limit_bytes: usize,
@@ -160,6 +172,8 @@ impl SettingBounds {
         let max_memory_limit_bytes = cfg.memory_limit_bytes.max(1);
         let min_memory_limit_bytes = MIN_STATEMENT_MEMORY_LIMIT_BYTES.min(max_memory_limit_bytes);
         Self {
+            rounds: cfg.max_recursion_rounds,
+            rows: cfg.max_recursion_rows,
             max_worker_threads,
             max_memory_limit_bytes,
             min_memory_limit_bytes,
@@ -168,10 +182,8 @@ impl SettingBounds {
 
     fn default_value(self, key: SettingKey) -> SettingValue {
         match key {
-            SettingKey::MaxRecursionRounds => {
-                SettingValue::MaxRecursionRounds(DEFAULT_MAX_RECURSION_ROUNDS)
-            }
-            SettingKey::MaxRecursionRows => SettingValue::MaxRecursionRows(0),
+            SettingKey::MaxRecursionRounds => SettingValue::MaxRecursionRounds(self.rounds),
+            SettingKey::MaxRecursionRows => SettingValue::MaxRecursionRows(self.rows),
             SettingKey::RandomSeed => SettingValue::RandomSeed(None),
             SettingKey::StatementMemoryLimitBytes => {
                 SettingValue::StatementMemoryLimitBytes(self.max_memory_limit_bytes)

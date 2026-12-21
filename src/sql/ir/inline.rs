@@ -195,16 +195,17 @@ pub(crate) fn inline_single_view_scan(
                 cte_id,
                 base,
                 step,
-                distinct,
+                mode,
                 output_cols,
             } => RelNode::RecursiveCte {
                 cte_id: map_cte(*cte_id),
                 base: node_map[base],
                 step: node_map[step],
-                distinct: *distinct,
+                mode: mode.clone(),
                 output_cols: output_cols.iter().map(|&c| map_col(c)).collect(),
             },
-            RelNode::RecursiveSelfRef { cte_id, cols } => RelNode::RecursiveSelfRef {
+            RelNode::RecursiveSelfRef { cte_id, cols, role } => RelNode::RecursiveSelfRef {
+                role: *role,
                 cte_id: map_cte(*cte_id),
                 cols: cols.iter().map(|&c| map_col(c)).collect(),
             },
@@ -237,6 +238,9 @@ pub(crate) fn inline_single_view_scan(
             },
         };
         let new_nid = dst.add_node(cloned);
+        if up_graph.correlation_domains.contains(&up_nid) {
+            dst.correlation_domains.insert(new_nid);
+        }
         node_map.insert(up_nid, new_nid);
     }
 

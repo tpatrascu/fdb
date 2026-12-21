@@ -182,6 +182,7 @@ fn unnest_apply(
         exprs: d_proj_exprs,
     });
     let d_node = graph.add_node(RelNode::Distinct { input: d_proj });
+    graph.correlation_domains.insert(d_node);
 
     let corr_map: BTreeMap<ColId, ColId> = correlated_cols
         .iter()

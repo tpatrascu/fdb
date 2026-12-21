@@ -779,6 +779,8 @@ fn try_lower_point_get(
     }))
 }
 
+type StateLookup = (Vec<usize>, Vec<(Vec<usize>, VecExpr)>, Vec<usize>);
+
 struct PhysicalLowerer<'a> {
     db: &'a Database,
     graph: &'a PlanGraph,
@@ -791,6 +793,7 @@ struct PhysicalLowerer<'a> {
     num_hash_joins: usize,
     num_nljs: usize,
     num_temporal_joins: usize,
+    state_keys: Vec<usize>,
     spool_ids: BTreeMap<NodeId, (usize, Vec<ColId>, bool)>,
 }
 
@@ -816,6 +819,7 @@ fn lower_graph_to_pipeline_plan(
         num_hash_joins: 0,
         num_nljs: 0,
         num_temporal_joins: 0,
+        state_keys: Vec::new(),
         spool_ids: BTreeMap::new(),
     };
 
@@ -1564,13 +1568,13 @@ impl<'a> PhysicalLowerer<'a> {
                 cte_id,
                 base,
                 step,
-                distinct,
+                mode,
                 output_cols,
             } => {
                 let cte_id = *cte_id;
                 let base = *base;
                 let step = *step;
-                let distinct = *distinct;
+                let mode = mode.clone();
                 let output_cols = output_cols.clone();
                 let split = self.graph.split_recursive_step(id)?;
 
@@ -1629,11 +1633,22 @@ impl<'a> PhysicalLowerer<'a> {
                 // 3. Lower the recursive step into an isolated nested `PipelinePlan` template:
                 //    local spool 0 = current frontier (`RecursiveSelfRef`),
                 //    local spools 1..=captured.len() = read-only aliases of captured outer spools.
-                let external_spools = 1 + captured_info.len();
+                let external_spools = 1 + captured_info.len() + usize::from(mode.is_keyed());
                 let mut step_spool_ids = BTreeMap::new();
-                if let Some(leaf_id) = split.self_leaf {
+                for &(leaf_id, role) in &split.self_leaves {
                     let leaf_cols = self.schemas[leaf_id.0 as usize].clone();
-                    step_spool_ids.insert(leaf_id, (0usize, leaf_cols, false));
+                    step_spool_ids.insert(
+                        leaf_id,
+                        (
+                            if role == crate::sql::ir::RecursiveSelfRole::State {
+                                external_spools - 1
+                            } else {
+                                0
+                            },
+                            leaf_cols,
+                            false,
+                        ),
+                    );
                 }
                 for (idx, (cap_id, cap_cols, cap_ordered)) in captured_info.into_iter().enumerate()
                 {
@@ -1652,6 +1667,12 @@ impl<'a> PhysicalLowerer<'a> {
                     num_hash_joins: 0,
                     num_nljs: 0,
                     num_temporal_joins: 0,
+                    state_keys: match &mode {
+                        crate::sql::ir::RecursiveMode::Keyed {
+                            key_col_indices, ..
+                        } => key_col_indices.clone(),
+                        _ => Vec::new(),
+                    },
                     spool_ids: step_spool_ids,
                 };
                 let (mut step_final, step_cols) = step_lowerer.lower_node(step, None)?;
@@ -1669,7 +1690,7 @@ impl<'a> PhysicalLowerer<'a> {
                     });
                 }
                 let rec_schema = step_lowerer.schema_for_cols(&output_cols);
-                let step_plan = PipelinePlan {
+                let mut step_plan = PipelinePlan {
                     num_spools: step_lowerer.num_spools,
                     num_hash_joins: step_lowerer.num_hash_joins,
                     num_nljs: step_lowerer.num_nljs,
@@ -1680,6 +1701,8 @@ impl<'a> PhysicalLowerer<'a> {
                     serial: false,
                 };
                 step_plan.validate_with_external_spools(external_spools)?;
+                let (hoisted, scan_state) = step_plan
+                    .classify_recursive_step(mode.is_keyed().then_some(external_spools - 1));
 
                 let cte_name = self
                     .graph
@@ -1695,10 +1718,12 @@ impl<'a> PhysicalLowerer<'a> {
                         crate::exec::pipeline::RecursiveDriverDesc {
                             output_spool_id,
                             cte_name,
-                            distinct,
+                            mode,
                             schema: rec_schema,
                             captured_outer_spools,
                             step_plan,
+                            hoisted,
+                            scan_state,
                         },
                     )),
                 });
@@ -1788,6 +1813,60 @@ impl<'a> PhysicalLowerer<'a> {
         }
     }
 
+    /// Trace column-only renames and restrictions to the state leaf. A
+    /// partial key or a different comparison family uses the general join.
+    fn state_lookup(
+        &self,
+        mut right: NodeId,
+        stage: &StreamingStageDesc,
+        left_keys: &[VecExpr],
+        right_keys: &[VecExpr],
+    ) -> Option<StateLookup> {
+        if self.state_keys.is_empty() || right_keys.len() < self.state_keys.len() {
+            return None;
+        }
+        loop {
+            match self.graph.node(right) {
+                RelNode::Project { input, .. } | RelNode::Filter { input, .. } => right = *input,
+                RelNode::RecursiveSelfRef {
+                    role: crate::sql::ir::RecursiveSelfRole::State,
+                    ..
+                } => break,
+                _ => return None,
+            }
+        }
+        let mut projection: Vec<_> = (0..self.schemas[right.0 as usize].len()).collect();
+        let mut filters = Vec::new();
+        for op in &stage.ops {
+            match op {
+                OpDesc::Project { exprs, .. } => {
+                    projection = exprs
+                        .iter()
+                        .map(|e| match e {
+                            VecExpr::Column { index, .. } => Some(projection[*index]),
+                            _ => None,
+                        })
+                        .collect::<Option<_>>()?
+                }
+                OpDesc::Filter { predicate } => {
+                    filters.push((projection.clone(), predicate.clone()))
+                }
+                _ => return None,
+            }
+        }
+        let positions = self
+            .state_keys
+            .iter()
+            .map(|key| {
+                right_keys.iter().enumerate().position(|(i, e)| {
+                    matches!(e, VecExpr::Column{index,data_type,..}
+                    if projection[*index]==*key && left_keys[i].inferred_type()==Some(*data_type))
+                })
+            })
+            .collect::<Option<_>>()?;
+        Some((projection, filters, positions))
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn lower_join(
         &mut self,
@@ -1799,6 +1878,35 @@ impl<'a> PhysicalLowerer<'a> {
         residual: &[MirExpr],
         range_pred: Option<&RangeJoinPred>,
     ) -> Result<(StreamingStageDesc, Vec<ColId>)> {
+        // An inner join may be oriented either way by the cost model.
+        // Prefer a complete state lookup over materializing the state.
+        if !self.state_keys.is_empty()
+            && kind == JoinKind::Inner
+            && range_pred.is_none()
+            && !eq_keys.is_empty()
+        {
+            let state_leaf = |mut node| loop {
+                match self.graph.node(node) {
+                    RelNode::Project { input, .. } | RelNode::Filter { input, .. } => node = *input,
+                    RelNode::RecursiveSelfRef {
+                        role: crate::sql::ir::RecursiveSelfRole::State,
+                        ..
+                    } => break true,
+                    _ => break false,
+                }
+            };
+            if state_leaf(left) && !state_leaf(right) {
+                let flipped = eq_keys
+                    .iter()
+                    .map(|k| JoinEqKey {
+                        left: k.right.clone(),
+                        right: k.left.clone(),
+                        null_safe: k.null_safe,
+                    })
+                    .collect::<Vec<_>>();
+                return self.lower_join(right, left, kind, mark_col, &flipped, residual, None);
+            }
+        }
         let can_try_inlj = self.optimize_enabled
             && range_pred.is_none()
             && !eq_keys.is_empty()
@@ -2075,10 +2183,54 @@ impl<'a> PhysicalLowerer<'a> {
                 right_keys.push(VecExpr::from_mir(&k.right, &r_slots, &self.graph.cols)?);
                 null_safe.push(k.null_safe);
             }
-            let res_exprs = residual
+            let mut res_exprs = residual
                 .iter()
                 .map(|r| VecExpr::from_mir(r, &combined_slots, &self.graph.cols))
                 .collect::<Result<Vec<_>>>()?;
+            if matches!(
+                kind,
+                JoinKind::Inner | JoinKind::Left | JoinKind::Semi | JoinKind::Anti
+            ) && let Some((projection, filters, positions)) =
+                self.state_lookup(right, &r_stage, &left_keys, &right_keys)
+            {
+                for (i, key) in eq_keys.iter().enumerate() {
+                    if !positions.contains(&i) {
+                        res_exprs.push(
+                            VecExpr::Binary {
+                                left: Box::new(VecExpr::from_mir(
+                                    &key.left,
+                                    &combined_slots,
+                                    &self.graph.cols,
+                                )?),
+                                op: if key.null_safe {
+                                    BinaryOp::IsNotDistinctFrom
+                                } else {
+                                    BinaryOp::Eq
+                                },
+                                right: Box::new(VecExpr::from_mir(
+                                    &key.right,
+                                    &combined_slots,
+                                    &self.graph.cols,
+                                )?),
+                            }
+                            .compile(),
+                        );
+                    }
+                }
+                let residual_on = crate::exec::join_core::conjuncts(res_exprs);
+                l_stage.ops.push(OpDesc::KeyedStateLookupJoin {
+                    kind,
+                    left_keys: positions.iter().map(|&i| left_keys[i].clone()).collect(),
+                    null_safe: positions.iter().map(|&i| null_safe[i]).collect(),
+                    projection,
+                    filters,
+                    right_schema,
+                    residual_on,
+                    combined_schema,
+                    output_schema,
+                });
+                return Ok((l_stage, out_cols));
+            }
             let residual_on = crate::exec::join_core::conjuncts(res_exprs);
             let join_id = self.alloc_hash_join();
             self.stages.push(PipelineStageDesc {

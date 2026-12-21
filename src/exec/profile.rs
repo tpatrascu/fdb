@@ -926,9 +926,9 @@ fn temporal_edits_touch_constant_spans_as_the_timeline_doubles() {
             panic!()
         };
         assert_eq!(rows.len(), n as usize);
-        // Round zero takes the distinct anchor directly, without probing seen.
-        assert_eq!(rec.calls["recursive_anti_rows"], n as usize - 1);
-        assert_eq!(rec.calls["recursive_frontier_rows"], n as usize - 1);
+        // The fused sink admits every row once, including the anchor.
+        assert_eq!(rec.calls["recursive_anti_rows"], n as usize);
+        assert_eq!(rec.calls["recursive_frontier_rows"], n as usize);
         eprintln!("N={n} recursive {rec:?}");
         let asof =
             "SELECT t.id,q.id AS rid FROM trades t ASOF JOIN quotes q MATCH_CONDITION (t.ts>=q.ts)";
@@ -973,4 +973,55 @@ fn temporal_edits_touch_constant_spans_as_the_timeline_doubles() {
         drop(db);
         std::fs::remove_dir_all(dir).unwrap();
     }
+}
+
+#[test]
+fn recursive_path_builds_edges_once_and_probes_each_frontier_once() {
+    use crate::{Database, DbConfig, SqlResult, SqlSession, Value};
+    let dir = std::env::temp_dir().join(format!("fdb-recursion-profile-{}", std::process::id()));
+    let mut cfg = DbConfig {
+        sync_on_commit: false,
+        ..Default::default()
+    };
+    let n = if cfg!(debug_assertions) {
+        256i64
+    } else {
+        100_000
+    };
+    cfg.exec.max_recursion_rounds = n as usize;
+    cfg.exec.worker_threads = 1;
+    let db = std::sync::Arc::new(Database::open(&dir, cfg).unwrap());
+    let mut s = SqlSession::new(db.clone());
+    s.execute("CREATE TABLE edges(src BIGINT,dst BIGINT)")
+        .unwrap();
+    let tid = db.table_id("edges").unwrap();
+    for start in (0..n - 1).step_by(1000) {
+        let mut tx = db.begin_txn();
+        for v in start..(start + 1000).min(n - 1) {
+            tx.insert(tid, vec![Value::Int64(v), Value::Int64(v + 1)])
+                .unwrap();
+        }
+        tx.commit().unwrap();
+    }
+    for sql in [
+        "WITH RECURSIVE r(v) AS (SELECT 0 UNION
+            SELECT e.dst FROM r JOIN edges e ON e.src=r.v) SELECT COUNT(*) FROM r",
+        "WITH RECURSIVE bfs(v,lvl) USING KEY(v) AS (SELECT 0,0 UNION
+            SELECT e.dst,MIN(b.lvl)+1 FROM bfs b JOIN edges e ON e.src=b.v
+            WHERE NOT EXISTS (SELECT 1 FROM recurring.bfs s WHERE s.v=e.dst)
+            GROUP BY e.dst) SELECT MAX(lvl)+1 FROM bfs",
+    ] {
+        let (result, p) = measure(false, || s.execute(sql).unwrap());
+        let SqlResult::Query { rows, .. } = result else {
+            panic!()
+        };
+        assert_eq!(rows, vec![vec![Value::Int64(n)]]);
+        assert_eq!(p.calls["recursive_invariant_builds"], 1);
+        assert_eq!(p.calls["recursive_build_rows"], n as usize - 1);
+        assert_eq!(p.calls["recursive_probe_rows"], n as usize);
+        assert_eq!(db.memory_manager().used_bytes(), 0);
+    }
+    drop(s);
+    drop(db);
+    std::fs::remove_dir_all(dir).unwrap();
 }

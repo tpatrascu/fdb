@@ -5,14 +5,19 @@ pub(super) enum CteEntry {
     /// Completed CTE visible to subsequent CTEs and the main query.
     Defined { id: CteId, columns: Vec<ColumnMeta> },
     /// Active recursive CTE self-reference visible only while binding its recursive step.
-    SelfRef { id: CteId, columns: Vec<ColumnMeta> },
+    SelfRef {
+        keyed: bool,
+        id: CteId,
+        columns: Vec<ColumnMeta>,
+    },
     /// Name reserved in the current `WITH RECURSIVE` list before it is defined.
     /// Prevents self or forward references from accidentally binding a catalog table or outer CTE.
-    Reserved { is_self: bool, in_anchor: bool },
+    Reserved { is_self: bool },
 }
 
 pub(super) struct BinderCtx<'db> {
     db: &'db dyn RelationCatalog,
+    pub(super) keys: &'db CteKeys,
     pub(super) cte_scopes: Vec<HashMap<String, CteEntry>>,
     next_cte_id: u32,
     /// Expression levels open on the current path, see [`MAX_PATH_EXPR_DEPTH`].
@@ -23,9 +28,10 @@ pub(super) struct BinderCtx<'db> {
 }
 
 impl<'db> BinderCtx<'db> {
-    pub(super) fn new(db: &'db dyn RelationCatalog) -> Self {
+    pub(super) fn new(db: &'db dyn RelationCatalog, keys: &'db CteKeys) -> Self {
         Self {
             db,
+            keys,
             cte_scopes: Vec::new(),
             next_cte_id: 0,
             expr_depth: 0,
@@ -289,6 +295,23 @@ pub(super) fn bind_table_factor_query(
                 inheritance.as_ref(),
             )?;
             let tname = normalize_object_name(name)?;
+            let recurring = name.0.len() == 2
+                && name.0[0].as_ident().is_some_and(|i| {
+                    i.quote_style.is_none() && i.value.eq_ignore_ascii_case("recurring")
+                });
+            if recurring
+                && !matches!(
+                    ctx.lookup_cte(&tname),
+                    Some(
+                        CteEntry::SelfRef { keyed: true, .. }
+                            | CteEntry::Reserved { is_self: true, .. }
+                    )
+                )
+            {
+                return Err(Error::SqlPlan(format!(
+                    "recurring.{tname} is only visible inside its USING KEY step"
+                )));
+            }
             if let Some(entry) = ctx.lookup_cte(&tname).cloned() {
                 match entry {
                     CteEntry::Defined {
@@ -331,6 +354,7 @@ pub(super) fn bind_table_factor_query(
                     CteEntry::SelfRef {
                         id,
                         columns: cte_cols,
+                        ..
                     } => {
                         let rel_alias = alias
                             .as_ref()
@@ -354,7 +378,11 @@ pub(super) fn bind_table_factor_query(
                         )?;
                         let width = columns.len();
                         return Ok(BoundRelation {
-                            source: BoundSource::RecursiveSelf(id),
+                            source: if recurring {
+                                BoundSource::RecursiveState(id)
+                            } else {
+                                BoundSource::RecursiveSelf(id)
+                            },
                             name: tname,
                             alias: rel_alias,
                             offset,
@@ -365,18 +393,7 @@ pub(super) fn bind_table_factor_query(
                             indexes: Vec::new(),
                         });
                     }
-                    CteEntry::Reserved {
-                        is_self: true,
-                        in_anchor: true,
-                    } => {
-                        return Err(Error::SqlPlan(format!(
-                            "recursive CTE '{tname}' cannot reference itself in the non-recursive anchor term"
-                        )));
-                    }
-                    CteEntry::Reserved {
-                        is_self: true,
-                        in_anchor: false,
-                    } => {
+                    CteEntry::Reserved { is_self: true } => {
                         if ctx.probing_self_ref {
                             ctx.saw_self_ref = true;
                         }

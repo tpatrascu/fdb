@@ -660,6 +660,10 @@ ORDER BY total_spend DESC;
 
 ## Recursion and temporal planning
 
-A `RecursiveCte` owns the feedback leaf `RecursiveSelfRef`. Scope validation checks ownership and linearity without adding a graph cycle. Remapping a view allocates fresh CTE identities. The binder preserves duration identity through operator selection and lowers the value to microseconds. An offset frame records integral or microsecond units in `WindowFrameSpec` and in the checkpoint layout.
+The CTE token pre-pass recognizes `USING KEY` and `KEEP UNCHANGED` at each alias location. Ordinary and stored-view SQL use the same pass. The binder classifies union branches in lexical scope, unifies anchor types, then checks step coercions and fixed-point linearity on HIR. Correlation domains introduced by decorrelation remain physical dependencies without counting as additional SQL self-references.
+
+A `RecursiveCte` owns one or more `RecursiveSelfRef` leaves with fresh column IDs. Their roles distinguish the working frontier and the round-start state. Remapping a view allocates fresh CTE identities. The join optimizer favors invariant builds and amortizes their cost over 16 rounds. The physical planner recognizes full-key probes of state, including anti joins from decorrelated `NOT EXISTS`. General state reads use a scan.
+
+The binder preserves duration identity through operator selection and lowers the value to microseconds. An offset frame records integral or microsecond units in `WindowFrameSpec` and in the checkpoint layout.
 
 A recognized band retains its ordered residual and normalized inclusive or exclusive fences. ASOF has its own join kind, nullable right output and explicit tie columns. Both form boundaries for join reordering. Inspect `EXPLAIN LOGICAL`, `EXPLAIN` and `EXPLAIN DBSP` to see the logical predicate, physical probing strategy and retained state.

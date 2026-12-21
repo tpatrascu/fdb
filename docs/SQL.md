@@ -571,7 +571,31 @@ SELECT id, SUM(qty) OVER (PARTITION BY symbol ORDER BY ts
 FROM trades;
 ```
 
-A recursive CTE has one anchor and one linear, positive step. The anchor fixes column types. Use explicit casts for ambiguous anchors or widening. `UNION` discovers each full row once. `UNION ALL` preserves paths and requires termination within 10,000 nonempty rounds. Mutual recursion, multiple feedback references, aggregation, outer joins and windows on the feedback path are rejected.
+#### Recursive queries
+
+In **Mode F** (fixed point), join two or more branches with either `UNION` or `UNION ALL`. Use the same quantifier throughout. Branches without a self-reference are anchors. Each remaining branch must read the working table exactly once. The combined anchors fix the column types. Cast ambiguous anchors and any step expression that would otherwise widen a column.
+
+Each round reads the previous frontier. `UNION` discovers each full row once, so a cycle stops producing rows when it revisits known vertices. `UNION ALL` preserves multiplicity. Give bag queries a termination condition. Steps may use subqueries over independent relations, including correlated predicates on the current row, and may put the working table on the preserved side of a `LEFT JOIN`. Step `SELECT DISTINCT` is allowed with `UNION`. Use keyed iteration for aggregation, windows, or multiple references within one step.
+
+In **Mode I** (keyed iteration), declare one or more output columns with `USING KEY`. This breadth-first search records a level for each reachable vertex.
+
+```sql
+WITH RECURSIVE bfs(v, lvl) USING KEY (v) AS (
+  SELECT 0, 0
+  UNION
+  SELECT e.dst, MIN(b.lvl) + 1
+  FROM bfs b JOIN edges e ON e.src = b.v
+  WHERE NOT EXISTS (SELECT 1 FROM recurring.bfs s WHERE s.v = e.dst)
+  GROUP BY e.dst
+)
+SELECT v, lvl FROM bfs ORDER BY lvl, v;
+```
+
+The anchor initializes both tables. In the step, `bfs` reads the working table and `recurring.bfs` reads all current rows. Both stay fixed for the entire round. A step may read either table repeatedly, including in subqueries, aggregates, windows and outer joins. Parenthesize a branch with its own `ORDER BY` and `LIMIT`. Both union quantifiers have identical keyed semantics. Each key must occur at most once in the combined anchors and once in each combined step result. NULL keys compare equal. Use `GROUP BY` to resolve competing candidates.
+
+Each round inserts new keys and replaces changed rows. Keys absent from the step retain their old rows. The query returns the final state. By default only new or changed rows enter the next working table, and iteration stops when no row changes. This differs from DuckDB. Write `USING KEY (v) KEEP UNCHANGED` for DuckDB-style propagation of every produced row. In that case the step must produce **zero rows** to stop.
+
+Both modes use [session limits](CONFIGURATION.md#recursive-and-temporal-limits). The default allows 10,000 nonempty frontiers including the anchor. A final empty check is allowed. Keyed iteration is available in batch queries only.
 
 ASOF preserves each left occurrence. The greatest non-NULL right timestamp at or before the left time wins. Ties use the greatest canonical right row in bound user-column order, including unprojected columns. Identical copies yield one winner. Missing matches and NULL left times yield NULL right fields. Reverse the operands with `<=` for the same match. Use equality or `IS NOT DISTINCT FROM` keys, or omit `ON` for a global timeline. Extra winner filters and forward matches are unsupported. Band joins return all matching pairs with their multiplicities.
 
@@ -790,7 +814,7 @@ See [TRANSACTIONS.md](TRANSACTIONS.md) and [ERRORS.md](ERRORS.md) for isolation 
 - **Joins:** Multi-way joins, self-joins, `INNER`, `CROSS`, `LEFT OUTER`, `SEMI`, and `ANTI` joins (including decorrelated `EXISTS` / `IN` / `NOT EXISTS` subqueries), composite keys, cross-numeric and `Timestamp`/`VarChar` keys, `IS NOT DISTINCT FROM`, and residual predicates.
 - **Aggregates & `HAVING`:** `GROUP BY` (including arbitrary expressions), ungrouped global aggregates (exact SQL empty-table row semantics), `HAVING`, `COUNT(*)`, `COUNT(expr)`, `SUM` (`Int32`/`Int64`/`UInt64`/`Float32`/`Float64` with checked integer overflow and retraction-exact float sums), `AVG`, `MIN`, `MAX`, and `DISTINCT` inside aggregates (`COUNT(DISTINCT x)`, `SUM(DISTINCT x)`, etc.).
 - **Window functions:** `ROW_NUMBER`, `RANK`, `DENSE_RANK`, `LAG`, `LEAD`, `FIRST_VALUE`, `LAST_VALUE`, and running `SUM`/`COUNT`/`AVG`/`MIN`/`MAX` over `ROWS` or standard `RANGE` frames (including out-of-core spilled partition replay).
-- **Bounded Top-K & CTEs:** `ORDER BY ... LIMIT K [OFFSET M]`, multi-reference CTEs and linear recursive CTEs, and derived tables.
+- **Bounded Top-K & CTEs:** `ORDER BY ... LIMIT K [OFFSET M]`, multi-reference CTEs, linear and keyed recursive CTEs, and derived tables.
 - **Cascading & Async views:** `REFRESH SYNC` views can depend on other `REFRESH SYNC` views (maintained in strict topological order at commit Stage 3); `REFRESH ASYNC` views spawn a background worker tailing `CdcReader` (enabling selective base-table CDC automatically for their transitive source tables under default `CdcCaptureMode::Auto`, and disabling unshared tables automatically when dropped) and can depend on any existing view.
 - **Inspection & streaming:** Inspect plans with `EXPLAIN DBSP <sql>`, query lock-free via `SELECT ... FROM view_name` (`SpineScanSource`), inspect metadata via `SHOW TABLES` / `DESCRIBE`, wait on async catch-up via `Database::wait_for_view_commit_ts`, and subscribe to view deltas via `Database::open_view_cdc_reader` / `open_view_cdc_reader_with_snapshot`.
 
@@ -808,7 +832,7 @@ The SQL binder ([`src/sql/binder/mod.rs`](../src/sql/binder/mod.rs)), IR lowerin
 | :--- | :--- |
 | **DDL & Constraints** | `CREATE TEMP / TEMPORARY TABLE`; `CREATE VIEW` (non-materialized views); `CREATE TABLE` with table-level `CHECK` or `FOREIGN KEY` constraints; `UNIQUE NULLS NOT DISTINCT`; `DEFERRABLE` / `INITIALLY DEFERRED` / `NOT ENFORCED` constraints; `PRIMARY KEY` / `UNIQUE` / `CREATE INDEX` `INCLUDE (...)`; `ALTER TABLE` operations other than a single `ADD COLUMN` (no `DROP COLUMN`, `RENAME`, `ALTER COLUMN`, or adding constraints via `ALTER TABLE`); `DROP` of multiple objects in one statement; `CREATE INDEX` with non-`BTREE` `USING` methods, `DESC`, `NULLS FIRST`, expressions, operator classes, partial `WHERE` predicates, or `CONCURRENTLY`; `TRUNCATE` modifiers (`RESTART/CONTINUE IDENTITY`, `CASCADE/RESTRICT`, `ONLY`); `CREATE SCHEMA` / multi-schema namespaces; `CREATE SEQUENCE`; triggers; stored procedures. |
 | **DML** | Tuple assignments (`SET (a, b) = (1, 2)`); `MERGE`; `COPY`; partial index predicates in `ON CONFLICT (...) WHERE ...`; `ON DUPLICATE KEY UPDATE` (use `ON CONFLICT`); `INSERT` / `UPDATE` / `DELETE` targeting a materialized view. |
-| **Queries & Joins** | Mutual and nonlinear recursion; `NATURAL JOIN`; `JOIN ... USING (...)`; `LATERAL` derived tables; mixing comma-joins with explicit `JOIN`s; `DISTINCT ON (...)`; `INTERSECT ALL` and `EXCEPT ALL`; `GROUP BY ALL` / `ROLLUP` / `CUBE` / `GROUPING SETS`; `ORDER BY ALL`; table-valued functions, `WITH ORDINALITY`, `TABLESAMPLE`, time-travel / `VERSION`, `PARTITION`, `JSON` paths, `WITH` hints, index directives, and `ONLY`/`*` inheritance modifiers in `FROM`; `SELECT *` / `t.*` in grouped queries; subqueries inside `CROSS JOIN` or non-`INNER`/`LEFT` `JOIN ON`; `FOR UPDATE` / `FOR SHARE` row locking. |
+| **Queries & Joins** | Mutual recursion and nonlinear fixed-point branches; `NATURAL JOIN`; `JOIN ... USING (...)`; `LATERAL` derived tables; mixing comma-joins with explicit `JOIN`s; `DISTINCT ON (...)`; `INTERSECT ALL` and `EXCEPT ALL`; `GROUP BY ALL` / `ROLLUP` / `CUBE` / `GROUPING SETS`; `ORDER BY ALL`; table-valued functions, `WITH ORDINALITY`, `TABLESAMPLE`, time-travel / `VERSION`, `PARTITION`, `JSON` paths, `WITH` hints, index directives, and `ONLY`/`*` inheritance modifiers in `FROM`; `SELECT *` / `t.*` in grouped queries; subqueries inside `CROSS JOIN` or non-`INNER`/`LEFT` `JOIN ON`; `FOR UPDATE` / `FOR SHARE` row locking. |
 | **Aggregates & Windows** | Window `FILTER (WHERE ...)`; `IGNORE NULLS` / `RESPECT NULLS`; named `WINDOW w AS (...)` clauses; `DISTINCT` inside window functions or `ARG_MIN`/`ARG_MAX`; `GROUPS` window frames; `NTILE`, `PERCENT_RANK`, `CUME_DIST`, `NTH_VALUE`, `STRING_AGG`, `ARRAY_AGG`, `STDDEV`, `VARIANCE`. |
 | **Expressions & Functions** | Date/time functions (`NOW`, `EXTRACT`, `DATE_TRUNC`); trigonometric/hyperbolic math functions (`SIN`, `COS`, `TAN`, etc.) and `RANDOM`/`SETSEED`; string functions beyond `LOWER`/`UPPER`/`LENGTH`/`SUBSTRING`/`TRIM`/`CONCAT` (no `REPLACE`, `SPLIT_PART`, `POSITION`, `LPAD`/`RPAD`, regex `~`/`SIMILAR TO`); bitwise operators (`&`, `\|`, `^`, `<<`, `>>`); `?` / `:name` parameter placeholders (use `$1`, `$2`, ...); 3+ part compound identifiers (`schema.table.col`). |
 | **Transactions & `EXPLAIN`** | Nested transactions / `SAVEPOINT` / `RELEASE SAVEPOINT` / `ROLLBACK TO`; DDL, `TRUNCATE`, `VACUUM`, or `CHECKPOINT` inside an open transaction; `EXPLAIN ANALYZE`, `EXPLAIN VERBOSE`, `EXPLAIN QUERY PLAN`, `EXPLAIN ESTIMATE`, `EXPLAIN FORMAT ...`, `EXPLAIN (...)` options, and nested `EXPLAIN`. |

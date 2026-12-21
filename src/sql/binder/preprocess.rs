@@ -1027,8 +1027,8 @@ fn parse_and_bind_tokens(
     }
     let (clean_tokens, mv_meta) = preprocess_create_mv_tokens(sql, tokens)?;
     let (clean_tokens, ctas_aliases) = preprocess_ctas_tokens(clean_tokens)?;
-    let mut bound = parse_single_statement(clean_tokens, empty_msg, multi_msg, |stmt| {
-        bind_statement_with_ctas(db, stmt, ctas_aliases)
+    let mut bound = parse_single_statement(clean_tokens, empty_msg, multi_msg, |stmt, keys| {
+        bind_statement_with_ctas(db, stmt, ctas_aliases, keys)
     })?;
     if let (
         BoundStatement::CreateMaterializedView {
@@ -1051,13 +1051,14 @@ pub(super) fn parse_single_statement<T>(
     tokens: Vec<sqlparser::tokenizer::TokenWithSpan>,
     empty_msg: &str,
     multi_msg: &str,
-    bind: impl FnOnce(AstStmt) -> Result<T>,
+    bind: impl FnOnce(AstStmt, &CteKeys) -> Result<T>,
 ) -> Result<T> {
     let depth = check_token_budget(tokens.iter().map(|t| &t.token))?;
     // sqlparser grows the stack itself, but its debug frames can cross the 128 KiB
     // it keeps free. Reserve the stack up front, and bind inside so that the AST
     // is dropped there as well.
     crate::stack::with_syntax_headroom(depth.recursive, depth.levels, || {
+        let (tokens, keys) = preprocess_cte_extensions(tokens)?;
         let mut stmts = Parser::new(&PostgreSqlDialect {})
             .with_recursion_limit(384)
             .with_tokens_with_locations(tokens)
@@ -1069,7 +1070,7 @@ pub(super) fn parse_single_statement<T>(
         if stmts.len() > 1 {
             return Err(Error::SqlParse(multi_msg.into()));
         }
-        bind(stmts.remove(0))
+        bind(stmts.remove(0), &keys)
     })
 }
 
@@ -1208,4 +1209,112 @@ pub(crate) fn bind_cdc_predicate(
             operands.last().map_or(0, |index| index + 1),
         ))
     })
+}
+
+#[derive(Clone)]
+pub(super) struct CteKeySpec {
+    pub key_cols: Vec<String>,
+    pub keep_unchanged: bool,
+}
+
+// The alias token's source location uniquely identifies (WITH block, ordinal), even
+// for shadowed names and when the binder revisits a nested query during self-probing.
+pub(super) type CteKeys = HashMap<Location, CteKeySpec>;
+type SpannedTokens = Vec<sqlparser::tokenizer::TokenWithSpan>;
+
+fn preprocess_cte_extensions(mut tokens: SpannedTokens) -> Result<(SpannedTokens, CteKeys)> {
+    let mut keys = CteKeys::new();
+    if !tokens.iter().any(|t| is_unquoted_kw(&t.token, "using")) {
+        return Ok((tokens, keys));
+    }
+    let sig: Vec<_> = tokens
+        .iter()
+        .enumerate()
+        .filter(|(_, t)| !matches!(t.token, Token::Whitespace(_)))
+        .collect();
+    let tok = |i: usize| sig.get(i).map(|(_, t)| &t.token);
+    let kw = |i, word| tok(i).is_some_and(|t| is_unquoted_kw(t, word));
+    // Match parentheses once. Walk every WITH, skipping whole bodies when
+    // locating the next sibling, without recursing on user-controlled nesting.
+    let mut end = vec![None; sig.len()];
+    let mut stack = Vec::new();
+    for (i, (_, t)) in sig.iter().enumerate() {
+        match t.token {
+            Token::LParen => stack.push(i),
+            Token::RParen => {
+                if let Some(start) = stack.pop() {
+                    end[start] = Some(i + 1);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut strip = vec![false; tokens.len()];
+    for start in 0..sig.len() {
+        if !kw(start, "with") {
+            continue;
+        }
+        let mut i = start + 1 + usize::from(kw(start + 1, "recursive"));
+        while matches!(tok(i), Some(Token::Word(_))) {
+            let alias = sig[i].1.span.start;
+            i += 1;
+            if let Some(Some(after)) = end.get(i) {
+                i = *after;
+            }
+            if kw(i, "using") && kw(i + 1, "key") && matches!(tok(i + 2), Some(Token::LParen)) {
+                let from = sig[i].0;
+                i += 3;
+                let mut key_cols = Vec::new();
+                loop {
+                    key_cols.push(parse_pg_ident(tok(i).ok_or_else(|| {
+                        Error::SqlParse("expected USING KEY column".into())
+                    })?)?);
+                    i += 1;
+                    match tok(i) {
+                        Some(Token::Comma) => i += 1,
+                        Some(Token::RParen) => {
+                            i += 1;
+                            break;
+                        }
+                        _ => {
+                            return Err(Error::SqlParse("expected ',' or ')' in USING KEY".into()));
+                        }
+                    }
+                }
+                let keep_unchanged = kw(i, "keep") && kw(i + 1, "unchanged");
+                if keep_unchanged {
+                    i += 2;
+                }
+                if !kw(i, "as") {
+                    return Err(Error::SqlParse("expected AS after USING KEY".into()));
+                }
+                strip[from..sig[i].0].fill(true);
+                keys.insert(
+                    alias,
+                    CteKeySpec {
+                        key_cols,
+                        keep_unchanged,
+                    },
+                );
+            }
+            if !kw(i, "as") {
+                break;
+            }
+            i += 1;
+            if kw(i, "not") {
+                i += 1;
+            }
+            if kw(i, "materialized") {
+                i += 1;
+            }
+            let Some(Some(after)) = end.get(i) else { break };
+            if !matches!(tok(*after), Some(Token::Comma)) {
+                break;
+            }
+            i = after + 1;
+        }
+    }
+    let mut remove = strip.into_iter();
+    tokens.retain(|_| !remove.next().unwrap());
+    Ok((tokens, keys))
 }

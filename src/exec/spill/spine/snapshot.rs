@@ -703,6 +703,14 @@ impl SpineSnapshot {
     /// `SpineGroupByOp` `MIN`/`MAX` and `state_spine` lookups) without allocating a fresh
     /// `MergeCursor` per group.
     pub(crate) fn reusable_prefix_cursor(&self, batch_size: usize) -> Result<SpinePrefixCursor> {
+        self.reusable_prefix_cursor_with_account(batch_size, None)
+    }
+
+    pub(crate) fn reusable_prefix_cursor_with_account(
+        &self,
+        batch_size: usize,
+        account: Option<Arc<QueryMemoryAccount>>,
+    ) -> Result<SpinePrefixCursor> {
         let non_empty: Vec<&SpineRun> = self.runs.iter().filter(|r| !r.is_empty()).collect();
         if non_empty.is_empty() {
             return Ok(SpinePrefixCursor::Empty);
@@ -722,7 +730,7 @@ impl SpineSnapshot {
         let res = self.memory.reserve_with_kind(
             "spine_reusable_prefix_cursor",
             ReservationKind::Spine,
-            None,
+            account,
         );
         let mut cursor = MergeCursor::new(
             Arc::clone(&self.schema),

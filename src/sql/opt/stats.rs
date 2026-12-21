@@ -608,7 +608,7 @@ pub fn compute_meta(graph: &PlanGraph, provider: &dyn TableStatsProvider) -> Res
             RelNode::RecursiveCte {
                 base,
                 step,
-                distinct,
+                mode,
                 output_cols,
                 ..
             } => {
@@ -622,7 +622,7 @@ pub fn compute_meta(graph: &PlanGraph, provider: &dyn TableStatsProvider) -> Res
                     let est = (base_rows * 4.0).max(step_rows).max(1.0);
                     if est.is_finite() { est } else { 1_000_000.0 }
                 };
-                if *distinct && !output_cols.is_empty() {
+                if mode.distinct() && !output_cols.is_empty() {
                     unique_keys[idx] = vec![output_cols.clone()];
                 }
                 stats[idx] = PlanStats {
@@ -630,7 +630,11 @@ pub fn compute_meta(graph: &PlanGraph, provider: &dyn TableStatsProvider) -> Res
                     est_row_bytes: row_bytes,
                 };
                 let child_compat = merge_compat(&dbsp_compat[b_idx], dbsp_compat[s_idx].clone());
-                dbsp_compat[idx] = merge_compat(&child_compat, DbspCompat::Stateful);
+                dbsp_compat[idx] = if mode.is_keyed() {
+                    DbspCompat::BatchOnly("USING KEY requires batch execution".into())
+                } else {
+                    merge_compat(&child_compat, DbspCompat::Stateful)
+                };
             }
             RelNode::Apply { outer, .. } => {
                 let o_idx = outer.0 as usize;

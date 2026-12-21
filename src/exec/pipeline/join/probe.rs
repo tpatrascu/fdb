@@ -321,6 +321,10 @@ impl VectorizedOp for HashJoinProbeOp {
         self.validate_keys()?;
         let mode = self.state.mode()?;
         let n_left = batch.num_rows();
+        #[cfg(test)]
+        if self.state.recursive_build {
+            crate::exec::profile::count("recursive_probe_rows", n_left);
+        }
         if n_left == 0 {
             return Ok(true);
         }
