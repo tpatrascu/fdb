@@ -8,6 +8,7 @@ use std::sync::{Arc, Weak};
 
 use arrow_schema::{Field, Schema, SchemaRef};
 
+use super::temp_store::SessionCatalog;
 use crate::db::Database;
 use crate::error::{Error, Result};
 use crate::exec::join_core::{Comparison, resolve_join_key_pair};
@@ -52,6 +53,9 @@ pub struct PreparedStatement {
     pub index_stamps: Vec<(IndexId, TableId)>,
     /// Snapshot of [`crate::sql::settings::SessionSettings::plan_settings_stamp`] at prepare time.
     pub plan_settings_stamp: u64,
+    pub(crate) session_id: Option<u64>,
+    pub(crate) temp_schema_stamps: Vec<(TableId, u32)>,
+    pub(crate) temp_index_stamps: Vec<(IndexId, TableId)>,
     pub(crate) database: Option<Weak<Database>>,
 }
 
@@ -155,12 +159,14 @@ pub enum PhysicalPlan {
         plan: Box<PipelinePlan>,
     },
     CreateTable {
+        temporary: Option<sqlparser::ast::OnCommit>,
         name: String,
         columns: Vec<ColumnDef>,
         indexes: Vec<BoundTableIndexSpec>,
         if_not_exists: bool,
     },
     CreateTableAs {
+        temporary: Option<sqlparser::ast::OnCommit>,
         name: String,
         columns: Vec<ColumnDef>,
         plan: Box<PipelinePlan>,
@@ -169,6 +175,10 @@ pub enum PhysicalPlan {
     },
     Truncate {
         tables: Vec<String>,
+    },
+    RenameTable {
+        table_id: TableId,
+        new_name: String,
     },
     AlterTableAddColumn {
         table_name: String,
@@ -261,7 +271,7 @@ pub struct RowIdBounds {
 
 /// Optimize and plan a bound SQL statement into a cached `PreparedStatement`.
 pub fn plan_statement(db: &Database, stmt: BoundStatement) -> Result<PreparedStatement> {
-    plan_statement_with_mode(db, stmt, true)
+    plan_statement_with_mode(&SessionCatalog::permanent(db), stmt, true)
 }
 
 /// Plan a bound SQL statement using only Phase 1 decorrelation (no logical rewrites,
@@ -270,11 +280,11 @@ pub fn plan_statement_unoptimized(
     db: &Database,
     stmt: BoundStatement,
 ) -> Result<PreparedStatement> {
-    plan_statement_with_mode(db, stmt, false)
+    plan_statement_with_mode(&SessionCatalog::permanent(db), stmt, false)
 }
 
-fn plan_statement_with_mode(
-    db: &Database,
+pub(crate) fn plan_statement_with_mode(
+    db: &SessionCatalog<'_>,
     stmt: BoundStatement,
     optimize_enabled: bool,
 ) -> Result<PreparedStatement> {
@@ -296,6 +306,9 @@ fn plan_statement_with_mode(
         index_stamps,
         plan_settings_stamp: 0,
         database: None,
+        session_id: None,
+        temp_schema_stamps: vec![],
+        temp_index_stamps: vec![],
     })
 }
 
@@ -318,7 +331,7 @@ fn push_index_stamp(index_stamps: &mut Vec<(IndexId, TableId)>, iid: IndexId, ti
 }
 
 fn plan_stmt_inner(
-    db: &Database,
+    db: &SessionCatalog<'_>,
     stmt: BoundStatement,
     optimize_enabled: bool,
     stamps: &mut Vec<(TableId, u32)>,
@@ -339,17 +352,20 @@ fn plan_stmt_inner(
             plan_delete(db, del, optimize_enabled, stamps, view_stamps, index_stamps)
         }
         BoundStatement::CreateTable {
+            temporary,
             name,
             columns,
             indexes,
             if_not_exists,
         } => Ok(PhysicalPlan::CreateTable {
+            temporary,
             name,
             columns,
             indexes,
             if_not_exists,
         }),
         BoundStatement::CreateTableAs {
+            temporary,
             name,
             mut columns,
             query,
@@ -371,6 +387,7 @@ fn plan_stmt_inner(
                 lower_graph_to_pipeline_plan(db, &graph, optimize_enabled, index_stamps)?;
             plan.serial = true;
             Ok(PhysicalPlan::CreateTableAs {
+                temporary,
                 name,
                 columns,
                 plan: Box::new(plan),
@@ -378,7 +395,21 @@ fn plan_stmt_inner(
                 with_data,
             })
         }
-        BoundStatement::Truncate { tables } => Ok(PhysicalPlan::Truncate { tables }),
+        BoundStatement::Truncate { tables } => {
+            for name in &tables {
+                let id = db.table_id(name)?;
+                push_stamp(stamps, id, db.table_schema(id)?.version);
+            }
+            Ok(PhysicalPlan::Truncate { tables })
+        }
+        BoundStatement::RenameTable {
+            table_id,
+            schema_version,
+            new_name,
+        } => {
+            push_stamp(stamps, table_id, schema_version);
+            Ok(PhysicalPlan::RenameTable { table_id, new_name })
+        }
         BoundStatement::AlterTableAddColumn {
             table_name,
             table_id,
@@ -393,26 +424,37 @@ fn plan_stmt_inner(
             })
         }
         BoundStatement::AlterDatabaseSetCdc { action } => {
+            if let BoundAlterDatabaseCdc::SetCaptureTables { table_ids, .. } = &action {
+                for &id in table_ids {
+                    push_stamp(stamps, id, db.table_schema_version(id)?);
+                }
+            }
             Ok(PhysicalPlan::AlterDatabaseSetCdc { action })
         }
         BoundStatement::AlterTableSetCdc {
             table_name,
             table_id,
             enable,
-        } => Ok(PhysicalPlan::AlterTableSetCdc {
-            table_name,
-            table_id,
-            enable,
-        }),
+        } => {
+            push_stamp(stamps, table_id, db.table_schema_version(table_id)?);
+            Ok(PhysicalPlan::AlterTableSetCdc {
+                table_name,
+                table_id,
+                enable,
+            })
+        }
         BoundStatement::AlterTableSetCdcRetention {
             table_name,
             table_id,
             action,
-        } => Ok(PhysicalPlan::AlterTableSetCdcRetention {
-            table_name,
-            table_id,
-            action,
-        }),
+        } => {
+            push_stamp(stamps, table_id, db.table_schema_version(table_id)?);
+            Ok(PhysicalPlan::AlterTableSetCdcRetention {
+                table_name,
+                table_id,
+                action,
+            })
+        }
         BoundStatement::AlterViewSetCdcRetention {
             view_name,
             view_id,
@@ -425,6 +467,9 @@ fn plan_stmt_inner(
         BoundStatement::ShowCdcConfig => Ok(PhysicalPlan::ShowCdcConfig),
         BoundStatement::ShowCdcObjects => Ok(PhysicalPlan::ShowCdcObjects),
         BoundStatement::DropTable { name, if_exists } => {
+            if let Ok(id) = db.table_id(&name) {
+                push_stamp(stamps, id, db.table_schema(id)?.version);
+            }
             Ok(PhysicalPlan::DropTable { name, if_exists })
         }
         BoundStatement::CreateIndex {
@@ -447,9 +492,19 @@ fn plan_stmt_inner(
             })
         }
         BoundStatement::DropIndex { name, if_exists } => {
+            if let Some(i) = db.temp.and_then(|t| t.named_index(&name)) {
+                push_index_stamp(index_stamps, i.index_id(), i.table_id());
+            } else if let Ok(i) = db.index_by_name(&name) {
+                push_index_stamp(index_stamps, i.index_id, i.table_id);
+            }
             Ok(PhysicalPlan::DropIndex { name, if_exists })
         }
-        BoundStatement::ShowIndexes { table_name } => Ok(PhysicalPlan::ShowIndexes { table_name }),
+        BoundStatement::ShowIndexes { table_name } => {
+            if let Some(id) = table_name.as_deref().and_then(|n| db.table_id(n).ok()) {
+                push_stamp(stamps, id, db.table_schema(id)?.version);
+            }
+            Ok(PhysicalPlan::ShowIndexes { table_name })
+        }
         BoundStatement::CreateMaterializedView {
             name,
             sql_definition,
@@ -460,6 +515,11 @@ fn plan_stmt_inner(
             // Collect stamps by lowering the view query (validating references).
             let raw = lower_query(&query)?;
             collect_graph_stamps(&raw, stamps, view_stamps);
+            if stamps.iter().any(|(id, _)| id.is_temp()) {
+                return Err(Error::ViewNotIncremental(
+                    "materialized views cannot reference temporary tables".into(),
+                ));
+            }
             Ok(PhysicalPlan::CreateMaterializedView {
                 name,
                 sql_definition,
@@ -475,8 +535,18 @@ fn plan_stmt_inner(
         BoundStatement::CommitTxn => Ok(PhysicalPlan::CommitTxn),
         BoundStatement::RollbackTxn => Ok(PhysicalPlan::RollbackTxn),
         BoundStatement::ShowTables => Ok(PhysicalPlan::ShowTables),
-        BoundStatement::DescribeTable { name } => Ok(PhysicalPlan::DescribeTable { name }),
-        BoundStatement::Vacuum { table_name } => Ok(PhysicalPlan::Vacuum { table_name }),
+        BoundStatement::DescribeTable { name } => {
+            if let Ok(id) = db.table_id(&name) {
+                push_stamp(stamps, id, db.table_schema(id)?.version);
+            }
+            Ok(PhysicalPlan::DescribeTable { name })
+        }
+        BoundStatement::Vacuum { table_name } => {
+            if let Some(id) = table_name.as_deref().and_then(|n| db.table_id(n).ok()) {
+                push_stamp(stamps, id, db.table_schema(id)?.version);
+            }
+            Ok(PhysicalPlan::Vacuum { table_name })
+        }
         BoundStatement::Checkpoint => Ok(PhysicalPlan::Checkpoint),
         BoundStatement::SetSetting { key, local, value } => {
             Ok(PhysicalPlan::SetSetting { key, local, value })
@@ -620,7 +690,7 @@ fn collect_graph_stamps(
 }
 
 fn plan_query_top(
-    db: &Database,
+    db: &SessionCatalog<'_>,
     q: BoundQuery,
     optimize_enabled: bool,
     stamps: &mut Vec<(TableId, u32)>,
@@ -782,7 +852,7 @@ fn try_lower_point_get(
 type StateLookup = (Vec<usize>, Vec<(Vec<usize>, VecExpr)>, Vec<usize>);
 
 struct PhysicalLowerer<'a> {
-    db: &'a Database,
+    db: &'a SessionCatalog<'a>,
     graph: &'a PlanGraph,
     schemas: Vec<Vec<ColId>>,
     ref_counts: Vec<u32>,
@@ -798,7 +868,7 @@ struct PhysicalLowerer<'a> {
 }
 
 fn lower_graph_to_pipeline_plan(
-    db: &Database,
+    db: &SessionCatalog<'_>,
     graph: &PlanGraph,
     optimize_enabled: bool,
     index_stamps: &mut Vec<(IndexId, TableId)>,
@@ -2639,7 +2709,7 @@ fn lower_row_id_bounds(
 // =========================================================================
 
 fn plan_insert(
-    db: &Database,
+    db: &SessionCatalog<'_>,
     ins: BoundInsert,
     optimize_enabled: bool,
     stamps: &mut Vec<(TableId, u32)>,
@@ -2691,7 +2761,7 @@ fn plan_insert(
 }
 
 fn plan_update(
-    db: &Database,
+    db: &SessionCatalog<'_>,
     upd: BoundUpdate,
     optimize_enabled: bool,
     stamps: &mut Vec<(TableId, u32)>,
@@ -2768,7 +2838,7 @@ fn plan_update(
 }
 
 fn plan_delete(
-    db: &Database,
+    db: &SessionCatalog<'_>,
     del: BoundDelete,
     optimize_enabled: bool,
     stamps: &mut Vec<(TableId, u32)>,
@@ -2893,7 +2963,7 @@ impl DmlRowLayout {
 /// Scan `cols` and `_row_id` of the rows that match `filter`. Columns that only the filter reads
 /// are scanned but not returned.
 fn build_mapped_scan_for_dml(
-    db: &Database,
+    db: &SessionCatalog<'_>,
     rel: &BoundRelation,
     table_id: TableId,
     filter: Option<&BoundExpr>,
@@ -3073,7 +3143,7 @@ fn expr_compatible_with_index_col(expr: &BoundExpr, col_type: DataType) -> bool 
 
 /// Every index whose leading key columns are constrained by `local_filters`.
 fn dml_index_candidates(
-    db: &Database,
+    db: &SessionCatalog<'_>,
     rel: &BoundRelation,
     local_filters: &[BoundExpr],
 ) -> Vec<IndexCandidate<IndexScanChoice>> {
@@ -3445,6 +3515,13 @@ impl PhysicalPlan {
             }
             PhysicalPlan::Truncate { tables } => {
                 let _ = write!(out, "{pad}Truncate [tables={}]", tables.join(", "));
+            }
+            PhysicalPlan::RenameTable { table_id, new_name } => {
+                let _ = write!(
+                    out,
+                    "{pad}RenameTable [table={}, name={new_name}]",
+                    table_id.0
+                );
             }
             PhysicalPlan::AlterTableAddColumn {
                 table_name, column, ..

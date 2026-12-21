@@ -99,6 +99,8 @@ pub struct ExecutionConfig {
     /// configured root. The default uses the database-local `<db_dir>/tmp_spill`.
     /// The root and its ancestors must be trusted to keep the spill directory in place.
     pub spill_dir: Option<PathBuf>,
+    /// Database-wide limit for live ephemeral files, including session PAX pages.
+    pub max_spill_bytes: Option<u64>,
     /// Worker threads for morsel-driven parallel pipelines (default: available parallelism, min 1).
     pub worker_threads: usize,
     /// Target rows per coalesced `ExecBatch` (default: 4096).
@@ -128,6 +130,7 @@ impl Default for ExecutionConfig {
             memory_limit_bytes: DEFAULT_MEMORY_LIMIT_BYTES,
             spill_trigger_ratio: DEFAULT_SPILL_TRIGGER_RATIO,
             spill_dir: None,
+            max_spill_bytes: None,
             worker_threads,
             target_batch_size: DEFAULT_TARGET_BATCH_SIZE,
             target_batch_bytes: DEFAULT_TARGET_BATCH_BYTES,
@@ -467,6 +470,8 @@ fn detach_full_batch(raw_batch: &RecordBatch) -> Result<RecordBatch> {
                 let bb = BooleanBuffer::new(copied, inner.offset(), inner.len());
                 Arc::new(BooleanArray::new(bb, detach_nulls(arr.nulls()))) as ArrayRef
             }
+            // Packed PAX lists are decoded into independent Arrow buffers upfront.
+            DataType::List(_) => Arc::clone(col),
             DataType::Int32 => detach_primitive!(Int32Array, i32),
             DataType::Int64 => detach_primitive!(Int64Array, i64),
             DataType::UInt64 => detach_primitive!(UInt64Array, u64),
@@ -510,18 +515,7 @@ fn compact_byte_view_columns(batch: RecordBatch) -> Result<RecordBatch> {
 fn validate_pax_projection_types(batch: &RecordBatch) -> Result<()> {
     for column in batch.columns() {
         let data_type = column.data_type();
-        if !matches!(
-            data_type,
-            DataType::Boolean
-                | DataType::Int32
-                | DataType::Int64
-                | DataType::UInt64
-                | DataType::Float32
-                | DataType::Float64
-                | DataType::Timestamp(TimeUnit::Microsecond, None)
-                | DataType::Utf8View
-                | DataType::BinaryView
-        ) {
+        if crate::types::DataType::from_arrow_type(data_type).is_none() {
             return Err(Error::Unsupported(format!(
                 "cannot project Arrow type {data_type}"
             )));
@@ -1099,6 +1093,9 @@ pub(crate) struct OwnedPaxCursor {
 }
 
 impl OwnedPaxCursor {
+    pub(crate) fn table_id(&self) -> crate::types::TableId {
+        self.table.table_id
+    }
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         table: Arc<TableHandle>,
@@ -1319,7 +1316,10 @@ impl LeafFilter {
         let mut predicate = pred.clone();
         let mut row_id = false;
         remap(&mut predicate, &mut |i| {
-            if matches!(types.get(i)?, SqlType::VarChar | SqlType::VarBytes) {
+            if matches!(
+                types.get(i)?,
+                SqlType::VarChar | SqlType::VarBytes | SqlType::List { .. }
+            ) {
                 return None;
             }
             row_id |= rid && i == 0;

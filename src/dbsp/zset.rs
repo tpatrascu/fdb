@@ -668,6 +668,7 @@ pub fn extract_arrow_value(array: &dyn Array, row_idx: usize) -> Result<Value> {
             let a = array.as_any().downcast_ref::<StringViewArray>().unwrap();
             Ok(Value::VarChar(a.value(row_idx).to_string()))
         }
+        ArrowDataType::List(_) => crate::exec::batch::extract_value_at(array, row_idx),
         ArrowDataType::BinaryView => {
             let a = array.as_any().downcast_ref::<BinaryViewArray>().unwrap();
             Ok(Value::VarBytes(a.value(row_idx).to_vec()))

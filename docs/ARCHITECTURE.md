@@ -298,6 +298,12 @@ See [SQL.md](SQL.md) for the full SQL dialect, function/operator reference, and 
 
 ---
 
+### Session-owned temporary PAX tables
+
+[SessionTempStore](../src/sql/temp_store.rs) reuses the clustered PAX tree, secondary indexes, MVCC visibility and optimizer statistics. This keeps eviction, uniqueness and scan behavior consistent across temporary and permanent tables. A session allocates its store on demand. The store owns a private spill file through its disk manager, a memory-charged buffer pool and a local transaction manager. WAL helpers take lazy record builders. With WAL disabled they skip record construction, page image copies and synchronization. Checkpoint and recovery only see the durable catalog.
+
+The session catalog resolves temporary names first. The high bit of a table or index ID selects temporary storage. The transaction in `ExecContext` holds both snapshots and routes point reads, parallel PAX scans and index probes to the appropriate store. This lets a single pipeline join the two kinds of table. Prepared plans record the owning session and temporary schema versions. A [transaction journal](TRANSACTIONS.md#session-temporary-tables) retains old roots until commit or rollback.
+
 ## 9. Vectorized Execution Pipeline & Out-of-Core Spill
 
 Everything outside the OLTP fast paths runs as a **morsel-driven push pipeline** ([`src/exec/pipeline/`](../src/exec/pipeline/)) over `ExecBatch` (Arrow column arrays plus an optional `Int64Array` of Z-set weights):

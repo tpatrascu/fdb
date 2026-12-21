@@ -25,7 +25,7 @@ first query spill. Nothing else belongs in the directory:
 | `wal.log` | Write-ahead log; the source of truth for both page state and logical deltas. Replaced atomically via transient `wal.checkpoint.<pid>.<id>` during truncating checkpoints ([`wal/manager.rs`](../src/wal/manager.rs)). | [§7](#7-write-ahead-log-wallog-framing) |
 | `cdc/` | Logical Z-set CDC log: `seg_<16-digit-id>.clog` segments plus `generation.floor` and `manifest.current` (atomically staged via `manifest.<seq>.tmp`). Frames are recorded selectively for tables covered by persisted `CatalogData::cdc_config`, active durable base slots, or non-constant materialized views. | [§8](#8-logical-z-set-cdc-log-db_dircdc) |
 | `views/` | Checkpoints of materialized views: one directory `v_<view_id>/` each, with `manifest.current` and the `.spine` runs it names. `cdc/` in there holds the [output log](#87-view-output-logs-viewsv_idcdce_epoch) of a durably subscribed view. | [§8.6](#86-view-checkpoints-viewsv_id) |
-| `tmp_spill/` | Default namespace for ephemeral query spill files (`q_<query_id>_<seq>.run`), temporary paged run indexes (`x_<seq>.idx`) and their advisory lock (`.fdb-spill.lock`). `exec.spill_dir` selects a configured root instead. | [§8.5](#85-columnar-run-files-run--spine-fdbr-format-v1) |
+| `tmp_spill/` | Default namespace for ephemeral query spill files (`q_<query_id>_<seq>.run`), temporary paged run indexes (`x_<seq>.idx`), session tables (`t_<session_id>_<seq>.pax`) and their advisory lock (`.fdb-spill.lock`). `exec.spill_dir` selects a configured root instead. | [§8.5](#85-columnar-run-files-run--spine-fdbr-format-v1) |
 
 Only `data.pax`, `wal.log`, `cdc/`, and `views/` carry durable state. See [`docs/CDC.md`](CDC.md) for how
 `wal.log` and `cdc/` stay mutually consistent.
@@ -304,7 +304,7 @@ Note how the remaining layout offsets follow directly from `N = 62` (`W = ceil(6
 1. `row_ids: [u64; N]` -> zero-copy Arrow `UInt64Array`
 2. `xmin: [u64; N]` (creating `TxnId`)
 3. `xmax: [u64; N]` (deleting/updating `TxnId`, or `0` if live)
-4. User columns `0..num_columns` (each `DataType` discriminant `1..=9` in [`types.rs`](../src/types.rs)):
+4. User columns `0..num_columns` (scalar tags `1..=9` and list tags `10..=13` in [`types.rs`](../src/types.rs)):
    - `Bool` (`1`): `[u64; W]` LSB-first 1-bit packed -> zero-copy Arrow `BooleanArray`
    - `Int32` (`2`): `[i32; N]` -> zero-copy Arrow `Int32Array`
    - `Int64` (`3`): `[i64; N]` -> zero-copy Arrow `Int64Array`
@@ -313,6 +313,8 @@ Note how the remaining layout offsets follow directly from `N = 62` (`W = ceil(6
    - `Float64` (`6`): `[f64; N]` -> zero-copy Arrow `Float64Array`
    - `Timestamp` (`7`): `[i64; N]` -> zero-copy Arrow `TimestampMicrosecondArray`
    - `VarChar` (`8`) / `VarBytes` (`9`): `[VarSlot(16 B); N]` (`u128` Arrow `ByteView`) -> zero-copy Arrow `StringViewArray` / `BinaryViewArray`
+
+   - `List` (depth `1..=4`) uses `[VarSlot(16 B); N]`. The schema supplies the depth and scalar type. Selected rows decode to nested Arrow `ListArray` values.
 
 ### 3.5 Free Space & Variable-Length Heap
 
@@ -346,6 +348,22 @@ If len > page_size / 8 (Overflow Chain):
 Unoccupied slots always hold `0u128` (valid 0-length inline view).
 
 ---
+
+### 3.7 Packed list payloads
+
+The [V1 list codec](../src/page/list.rs) places a payload of at most 12 bytes inline. Larger payloads up to `page_size / 8` occupy the leaf heap. Longer values use an overflow chain. The column validity bitmap distinguishes a NULL list from a non-NULL empty list. Scans skip the slots and overflow chains of unselected rows.
+
+Each level starts with a little-endian `u32` element count and a `u8` flags byte. Bit 0 indicates null elements. Other bits must be zero. If bit 0 is set, the next `ceil(count / 8)` bytes hold validity bits in element order, least significant bit first, with 1 for valid elements. Only valid elements occupy the following data region, in order with no padding between elements.
+
+| Element | Encoding |
+| --- | --- |
+| Boolean | One bit per valid element, low bit first, rounded up to whole bytes |
+| Int32, Float32 | 4 bytes, little-endian |
+| Int64, UInt64, Float64, Timestamp | 8 bytes, little-endian |
+| VarChar, VarBytes | Little-endian `u32` byte length followed by UTF-8 or raw bytes |
+| Nested list | Little-endian `u32` payload byte length followed by one complete child payload |
+
+Depth is limited to four and element counts across the whole value sum to at most `1 << 24`. Decoding consumes the declared payload exactly.
 
 ## 4. Overflow Page (`PageType::Overflow`)
 
@@ -445,6 +463,8 @@ Sequential stream of CRC32C-checksummed frames:
 | 18 | `Checkpoint` | `checkpoint_lsn: u64`, `next_txn_id: u64`, `next_commit_ts: u64`, `committed_head: u64`, `cdc_flushed_commit_ts: u64`, `committed_count: u32`, `[(txn_id: u64, commit_ts: u64); committed_count]`, `aborted_count: u32`, `[txn_id: u64; aborted_count]` |
 | 19 | `TruncateTable` | `table_id: u32`, `catalog_image_len: u32`, catalog image (with fresh empty root pages and `next_row_id = 1`), and a retired-page list (`page_encoding: u8`, `0` = list, `1` = bitmap) of retired pre-truncate table, overflow, and index pages |
 
+Catalog, WAL and CDC type descriptors use two bytes for a list, `[9 + depth, scalar_tag]`. WAL row values and catalog defaults use the tagged `Value` format. A list value starts with that descriptor, followed by a little-endian `u32` element count and recursively tagged values including `0` for NULL. Page images retain the packed slot payload in section 3.7.
+
 Records 6, 8, 12, and 19 share one **retired-page list** encoding (`encode_drop_page_list` /
 `decode_drop_page_list` in [`wal/record.rs`](../src/wal/record.rs)). A leading `page_encoding: u8`
 selects between two shapes:
@@ -513,7 +533,7 @@ Persisted in `<db_dir>/cdc/` as append-only CRC32C-checksummed `.clog` segment f
 - **Header (32 B):** `magic ("FDBC")`, `version = 1u32`, `seg_id: u64`, `first_commit_ts: u64`, `reserved: u32`, `header_crc32c: u32` (CRC32C over `[0..28]`, including `magic`).
 - **Frames (36 B header + payload):** `frame_magic ("CFRM")`, `crc32c: u32` (over `[8..36 + payload_len]`, i.e., `commit_ts || txn_id || wall_time_ms || payload_len || payload`), `commit_ts: u64`, `txn_id: u64`, `wall_time_ms: u64` (monotonic UTC Unix milliseconds), `payload_len: u32`, followed by `[entry_count: u32, CdcEntry...]`:
   - `CdcEntry::ZSetDelta`: `entry_tag = 1u8`, `table_id: u32`, `schema_version: u32`, followed by one self-describing `ColumnarBlock` (see below).
-  - `CdcEntry::Ddl`: `entry_tag = 2u8`, `ddl_tag: u8` (`1 = CreateTable` -> `table_id: u32`, `TableSchema`; `2 = AddColumn` -> `table_id: u32`, `schema_version: u32`, `ColumnDef`; `3 = DropTable` -> `table_id: u32`).
+  - `CdcEntry::Ddl`: `entry_tag = 2u8`, `ddl_tag: u8` (`1 = CreateTable` -> `table_id: u32`, `TableSchema`; `2 = AddColumn` -> `table_id: u32`, `schema_version: u32`, `ColumnDef`; `3 = DropTable` -> `table_id: u32`; `4 = RenameTable` -> `table_id: u32`, `schema_version: u32`, old and new names in that order, each a `u32` byte length followed by UTF-8).
 - **Sealed Trailer (written on segment rotation):**
   - Sparse timestamp index at `index_offset` (not checksummed): `magic ("CIDX")`, `entry_count: u32`, `[(commit_ts: u64, file_offset: u64); entry_count]`.
   - Footer (36 B at EOF − 36): `index_offset: u64`, `min_commit_ts: u64`, `max_commit_ts: u64`, `frame_count: u32`, `magic ("FDBC")`, `footer_crc32c: u32` (CRC32C over `[0..32]`, including `magic`).
@@ -678,7 +698,7 @@ spill. On Unix, new namespace directories use mode `0700` and new runs and lock 
 
 The `.fdb-spill.lock` file provides exclusive namespace ownership for the spill manager and its
 live file handles. Open sweeps orphaned `.run`, `.spine` and temporary `x_<seq>.idx` index files
-only after acquiring that lock.
+only after acquiring that lock. The sweep also removes orphaned regular files matching `t_<session_id>_<seq>.pax` with canonical decimal identifiers. Each session file uses mode `0600` on Unix and holds PAX, internal, overflow, index and free pages. The catalog exists only in memory. Logical page IDs begin at 2, at file offset `(page_id - 2) * page_size`. These files have no WAL or checkpoint and are unlinked when the last owner releases them.
 For ephemeral runs, dropping the last `Arc<SpillRunFile>` unlinks the file; `.spine` files are
 re-opened on demand under a bounded reader FD cache so large spine trees do not exhaust OS file
 descriptors. Ephemeral spills are written without `fsync`. The runs of a view checkpoint have the

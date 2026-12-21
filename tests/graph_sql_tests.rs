@@ -1933,3 +1933,93 @@ fn w14_reproducible_uniform_and_weighted_random_walks() {
         "expected tight-memory W14 execution to spill on at least one topology"
     );
 }
+
+#[test]
+fn w16_prepared_client_pagerank_over_temporary_tables() {
+    for g in standard_graphs() {
+        let (_dir, db) = open_recursive_graph_db(&g, "w16");
+        let n = g.nodes.len() as f64;
+        let mut degree = HashMap::new();
+        for &(src, _, _) in &g.edges {
+            *degree.entry(src).or_insert(0usize) += 1;
+        }
+        for mode in EXEC_MATRIX {
+            let mut s = SqlSession::new(db.clone());
+            s.execute(&format!("SET worker_threads = {}", mode.worker_threads))
+                .unwrap();
+            if let Some(mem) = mode.memory_limit_bytes {
+                s.execute(&format!("SET statement_memory_limit_bytes = {mem}"))
+                    .unwrap();
+            }
+            s.execute_batch("CREATE TEMP TABLE rank_cur AS SELECT id AS v, 1.0 / (SELECT COUNT(*) FROM nodes) AS r FROM nodes;
+                CREATE TEMP TABLE rank_next (v BIGINT PRIMARY KEY, r DOUBLE)").unwrap();
+            let clear = s.prepare("TRUNCATE rank_next").unwrap();
+            let step=s.prepare("INSERT INTO rank_next
+                WITH outdeg AS (SELECT src, COUNT(*) AS deg FROM edges GROUP BY src),
+                dang AS (SELECT COALESCE(SUM(x.r),0.0) AS mass FROM rank_cur x LEFT JOIN outdeg o ON x.v=o.src WHERE o.src IS NULL),
+                incoming AS (SELECT e.dst AS v,SUM(x.r/o.deg) AS score FROM rank_cur x JOIN edges e ON e.src=x.v JOIN outdeg o ON o.src=x.v GROUP BY e.dst)
+                SELECT c.v,(0.15+0.85*d.mass)/(SELECT COUNT(*) FROM nodes)+0.85*COALESCE(i.score,0.0)
+                FROM rank_cur c CROSS JOIN dang d LEFT JOIN incoming i ON c.v=i.v").unwrap();
+            let diff = s
+                .prepare(
+                    "SELECT SUM(ABS(n.r-c.r)) FROM rank_next n FULL JOIN rank_cur c ON c.v=n.v",
+                )
+                .unwrap();
+            let update = s
+                .prepare("UPDATE rank_cur SET r=n.r FROM rank_next n WHERE n.v=rank_cur.v")
+                .unwrap();
+            let mut rank: BTreeMap<_, _> = g.nodes.iter().map(|&v| (v, 1.0 / n)).collect();
+            let before = db.spill_manager().total_bytes_spilled();
+            for _ in 0..50 {
+                let dangling: f64 = rank
+                    .iter()
+                    .filter(|(v, _)| !degree.contains_key(v))
+                    .map(|(_, x)| *x)
+                    .sum();
+                let mut next: BTreeMap<_, _> = g
+                    .nodes
+                    .iter()
+                    .map(|&v| (v, (0.15 + 0.85 * dangling) / n))
+                    .collect();
+                for &(u, v, _) in &g.edges {
+                    *next.get_mut(&v).unwrap() += 0.85 * rank[&u] / degree[&u] as f64;
+                }
+                let expected: f64 = next.iter().map(|(v, x)| (x - rank[v]).abs()).sum();
+                s.execute_prepared(&clear, &[]).unwrap();
+                s.execute_prepared(&step, &[]).unwrap();
+                let Value::Float64(delta) =
+                    query_rows(s.execute_prepared(&diff, &[]).unwrap())[0][0]
+                else {
+                    panic!()
+                };
+                assert!(
+                    (expected - delta).abs() < 1e-9,
+                    "{} {}: {expected} vs {delta}",
+                    g.name,
+                    mode.label
+                );
+                s.execute_prepared(&update, &[]).unwrap();
+                rank = next;
+                if delta <= 1e-9 {
+                    break;
+                }
+            }
+            if mode.memory_limit_bytes.is_some() {
+                assert!(db.spill_manager().total_bytes_spilled() > before);
+            }
+            s.execute("ALTER TABLE rank_cur RENAME TO final_ranks")
+                .unwrap();
+            assert!(s.execute_prepared(&update, &[]).is_err());
+            let actual = query_rows(s.execute("SELECT v,r FROM final_ranks ORDER BY v").unwrap());
+            assert_eq!(actual.len(), rank.len());
+            for (row, (v, r)) in actual.iter().zip(rank) {
+                assert_eq!(row[0], Value::Int64(v));
+                assert!(matches!(row[1],Value::Float64(x) if (x-r).abs()<1e-9));
+            }
+            drop(s);
+            assert_eq!(db.memory_manager().used_bytes(), 0);
+            assert_eq!(db.spill_manager().active_file_count(), 0);
+            assert_eq!(db.spill_manager().active_spill_bytes(), 0);
+        }
+    }
+}

@@ -2,6 +2,10 @@ use super::*;
 
 /// Parse a SQL string into a single `BoundStatement`.
 pub fn parse_and_bind(db: &Database, sql: &str) -> Result<BoundStatement> {
+    parse_session(&SessionCatalog::permanent(db), sql)
+}
+
+pub(crate) fn parse_session(db: &SessionCatalog<'_>, sql: &str) -> Result<BoundStatement> {
     let dialect = PostgreSqlDialect {};
     let tokens = Tokenizer::new(&dialect, sql)
         .tokenize_with_location()
@@ -405,7 +409,7 @@ fn parse_db_cdc_option_list(sig: &[&Token], mut idx: usize) -> Result<Vec<BoundC
 }
 
 fn try_parse_custom_statement(
-    db: &Database,
+    db: &SessionCatalog<'_>,
     tokens: &[sqlparser::tokenizer::TokenWithSpan],
     multi_msg: &str,
 ) -> Result<Option<BoundStatement>> {
@@ -547,6 +551,11 @@ fn try_parse_custom_statement(
                         let (name, next_idx) = consume_object_name(sig, idx)?;
                         idx = next_idx;
                         let tid = db.table_id(&name)?;
+                        if tid.is_temp() {
+                            return Err(Error::SqlPlan(
+                                "CDC cannot capture temporary tables".into(),
+                            ));
+                        }
                         if !seen.insert(tid) {
                             return Err(Error::SqlPlan(format!(
                                 "duplicate table '{name}' in ALTER DATABASE SET CDC CAPTURE TABLES"
@@ -604,6 +613,9 @@ fn try_parse_custom_statement(
     if sig.len() >= 3 && is_unquoted_kw(sig[0], "alter") && is_unquoted_kw(sig[1], "table") {
         let (table_name, idx) = consume_object_name(sig, 2)?;
         let table_id = db.table_id(&table_name)?;
+        if table_id.is_temp() {
+            return Err(Error::SqlPlan("CDC cannot capture temporary tables".into()));
+        }
         if idx < sig.len()
             && (is_unquoted_kw(sig[idx], "enable") || is_unquoted_kw(sig[idx], "disable"))
         {
@@ -726,7 +738,7 @@ fn slice_tokens_after_nth_sig(
 }
 
 fn parse_and_bind_non_explain_tokens(
-    db: &Database,
+    db: &SessionCatalog<'_>,
     sql: &str,
     tokens: Vec<sqlparser::tokenizer::TokenWithSpan>,
     empty_msg: &str,
@@ -1016,7 +1028,7 @@ fn preprocess_ctas_tokens(
 }
 
 fn parse_and_bind_tokens(
-    db: &Database,
+    db: &SessionCatalog<'_>,
     sql: &str,
     tokens: Vec<sqlparser::tokenizer::TokenWithSpan>,
     empty_msg: &str,

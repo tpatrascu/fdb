@@ -57,9 +57,9 @@ Type mapping is implemented in `sql_data_type_to_fdb` ([`src/sql/types.rs`](../s
 | `Timestamp` | `TIMESTAMP`, `DATETIME` | `Timestamp(Microsecond, None)` | 8 bytes (`i64` µs) | Microseconds since Unix epoch (`1970-01-01 00:00:00 UTC`); precision/timezone modifiers are ignored |
 | `VarChar` | `VARCHAR`, `TEXT`, `STRING`, `CHAR`, `CHARACTER`, `CHARACTER VARYING`, `CHAR VARYING`, `NVARCHAR` | `Utf8View` | 16 bytes (`ByteView`) | Unbounded UTF-8; length modifiers like `VARCHAR(64)` are parsed and ignored |
 | `VarBytes` | `VARBINARY`, `BINARY`, `BYTEA`, `BLOB`, `BYTES`, `VARBYTES` | `BinaryView` | 16 bytes (`ByteView`) | Arbitrary byte slices; supports hex literals `X'deadbeef'` |
-| `List { elem, depth }` | `T[]`, `T[][]` (depth `1..=4`), `T ARRAY` | Nested Arrow `List` (`i32` offsets, depth `1..=4`) | Query/spill only (persisted columns planned for G4.4) | Homogeneous typed arrays with nullable elements; bounded by `MAX_LIST_DEPTH = 4` and `MAX_ARRAY_ELEMENTS = 1 << 24` elements per value |
+| `List { elem, depth }` | `T[]`, `T[][]` (depth `1..=4`), `T ARRAY` | Nested Arrow `List` (`i32` offsets, depth `1..=4`) | 16-byte `VarSlot` with packed list payload | Homogeneous typed arrays with nullable elements; bounded by `MAX_LIST_DEPTH = 4` and `MAX_ARRAY_ELEMENTS = 1 << 24` elements per value |
 
-> **SQL types not supported:** `DECIMAL` / `NUMERIC`, `DATE`, `TIME`, stored `INTERVAL`, `UUID`, `JSON` / `JSONB`, arrays nested beyond depth `4`, persisted base-table array columns (`CREATE TABLE` / `ALTER TABLE` / `CREATE INDEX`, planned for G4.4), enums, and composite types are rejected at bind time with `Error::SqlPlan`.
+> **SQL types not supported:** `DECIMAL` / `NUMERIC`, `DATE`, `TIME`, stored `INTERVAL`, `UUID`, `JSON` / `JSONB`, arrays nested beyond depth `4`, enums, and composite types are rejected at bind time with `Error::SqlPlan`.
 
 ### 3.2 Literals & Positional Parameters
 
@@ -236,7 +236,7 @@ Multiple statements in one script (via `SqlSession::execute_batch` or `fdb-sql`)
 
 ### 5.1 DDL & Maintenance
 
-> **Transaction restriction:** Because catalog writes commit immediately, every DDL statement (`CREATE`/`ALTER`/`DROP`), `VACUUM`, and `CHECKPOINT` is rejected inside an explicit `BEGIN ... COMMIT` block (`Error::SqlExec`).
+> **Transaction restriction:** Permanent DDL (including `TRUNCATE` of any permanent table), `VACUUM`, and `CHECKPOINT` is rejected inside an explicit `BEGIN ... COMMIT` block (`Error::SqlExec`).
 
 #### `CREATE TABLE`
 
@@ -260,7 +260,22 @@ CREATE TABLE [IF NOT EXISTS] table_name [(col_alias [, ...])] AS
 - `UNIQUE` creates a unique secondary B+ tree index (default name `<table>_<col1>_<col2>_key`) with `NULLS DISTINCT` semantics.
 - Constraint enforcement is **immediate on every write**. `NOT DEFERRABLE` and `INITIALLY IMMEDIATE` are accepted; `DEFERRABLE`, `INITIALLY DEFERRED`, `NOT ENFORCED`, `NULLS NOT DISTINCT`, `INCLUDE (...)`, and non-`BTREE` `USING` methods are rejected at bind time.
 - **`CREATE TABLE ... AS` (CTAS):** Infers column types from `select_query` (rejecting untyped `NULL` or parameter output columns without an explicit `CAST`) and creates nullable columns with no constraints. Optional bare column aliases `(col_alias, ...)` override output column names. `WITH NO DATA` creates an empty table without executing the query; `IF NOT EXISTS` short-circuits before running `select_query` when the table already exists. Permanent CTAS materializes the query, creates the table, and populates it in one WAL-logged bulk-insert transaction (rejected inside explicit transactions).
-- Fails if a materialized view with the same name already exists.
+- Permanent table creation fails if a materialized view with the same name already exists.
+
+#### Session temporary tables
+
+```sql
+CREATE {TEMP | TEMPORARY} TABLE [IF NOT EXISTS] name (column_defs)
+    [ON COMMIT {PRESERVE ROWS | DELETE ROWS | DROP}];
+CREATE {TEMP | TEMPORARY} TABLE [IF NOT EXISTS] name [(col_alias [, ...])]
+    AS select_query [WITH [NO] DATA];
+```
+
+A temporary table is private to its `SqlSession`. Its name shadows a permanent table or materialized view until the temporary table is dropped or renamed. `SHOW TABLES` identifies it as `TEMPORARY TABLE`. Use `DESCRIBE` and `SHOW INDEXES` to inspect it. Prepared statements that reference it work only in the creating session. Re-prepare after a rename, drop or change in name resolution.
+
+Temporary tables support arrays, primary keys, unique constraints, secondary indexes on scalar columns, `ON CONFLICT` and `RETURNING`. Inside `BEGIN` you can create, populate, truncate, rename and drop them, and create or drop their indexes. `ROLLBACK` reverses these changes. `ON COMMIT PRESERVE ROWS` is the default. `DELETE ROWS` empties the table at each commit and `DROP` removes it. Autocommit applies these actions at statement completion, so use an explicit transaction to use an `ON COMMIT DROP` table across statements.
+
+Temporary data lives in the private spill directory, consumes the shared [memory and disk budgets](CONFIGURATION.md#executionconfig-vectorized-execution-and-spilling), and disappears when the session ends. It does not enter WAL, checkpoints or CDC. Materialized views, replication slots and CDC configuration cannot target temporary tables.
 
 #### `ALTER TABLE`
 
@@ -268,12 +283,14 @@ CREATE TABLE [IF NOT EXISTS] table_name [(col_alias [, ...])] AS
 ALTER TABLE table_name
     ADD [COLUMN] col_name data_type [NOT NULL | NULL] [DEFAULT const_expr];
 
+ALTER TABLE table_name RENAME TO new_name;
 ALTER TABLE table_name ENABLE CDC;
 ALTER TABLE table_name DISABLE CDC;
 ALTER TABLE table_name SET CDC RETENTION (option = value | DEFAULT [, ...]);
 ALTER TABLE table_name RESET CDC RETENTION;
 ```
 
+- `RENAME TO` preserves the table ID, rows and indexes, and increments the schema version. A permanent rename fails if a table or view already owns the target name or if a materialized view depends on the source. A temporary rename can shadow a permanent object. Only `RENAME TO` is supported on temporary tables.
 - `ADD COLUMN` uses `fdb`'s lazy schema evolution without rewriting existing PAX leaf pages (existing rows read the new column's `DEFAULT`, or `NULL` if nullable). Only one `ALTER TABLE` operation per statement is supported; adding `PRIMARY KEY` or `UNIQUE` inline is rejected (use `CREATE UNIQUE INDEX` instead).
 - `ENABLE CDC` / `DISABLE CDC` add or remove the table from `CdcConfig::capture` (`DISABLE CDC` is rejected when database capture is `ALL TABLES`).
 - `SET CDC RETENTION (...)` / `RESET CDC RETENTION` configure per-table `min_retention_secs`, `max_retention_secs`, and `max_retention_bytes` overrides (passing `DEFAULT` clears an individual field back to the database default). Must run outside an explicit transaction.
@@ -299,8 +316,8 @@ DROP TABLE [IF EXISTS] table_name;
 TRUNCATE [TABLE] table_name [, ...];
 ```
 
-- **`DROP TABLE`:** Reclaims all table internal, leaf, overflow, and secondary index pages to the free list. Blocked while any transaction (including an active `SqlBatchStream`) is open or while any materialized view depends on the table.
-- **`TRUNCATE`:** Removes all rows from one or more permanent base tables (rejected on materialized views and inside explicit transactions). When a table has CDC capture enabled or dependent materialized views, `TRUNCATE` executes a transactional full-table retraction emitting exact `-1` Z-set deltas. Otherwise, it atomically swaps in empty table and index root pages, logs `WalRecord::TruncateTable`, resets `_row_id` to `1`, and reclaims old pages without per-row work (requiring no active transactions).
+- **`DROP TABLE`:** Reclaims all table internal, leaf, overflow, and secondary index pages to the free list. For permanent tables, blocked while any transaction (including an active `SqlBatchStream`) is open or while any materialized view depends on the table.
+- **`TRUNCATE`:** Removes all rows from one or more tables. A temporary table gets fresh roots and retains its schema and indexes. Only lists of exclusively temporary tables are allowed inside explicit transactions. When a permanent table has CDC capture enabled or dependent materialized views, `TRUNCATE` executes a transactional full-table retraction emitting exact `-1` Z-set deltas. Otherwise, it atomically swaps in empty table and index root pages, logs `WalRecord::TruncateTable`, resets `_row_id` to `1`, and reclaims old pages without per-row work (requiring no active transactions).
 
 #### `CREATE INDEX` & `DROP INDEX`
 
@@ -854,12 +871,12 @@ The SQL binder ([`src/sql/binder/mod.rs`](../src/sql/binder/mod.rs)), IR lowerin
 
 | Category | Unsupported Features |
 | :--- | :--- |
-| **DDL & Constraints** | `CREATE TEMP / TEMPORARY TABLE`; persisted base-table array columns (`CREATE TABLE` / `ALTER TABLE` / `CREATE INDEX` on `T[]`, planned for G4.4); `CREATE VIEW` (non-materialized views); `CREATE TABLE` with table-level `CHECK` or `FOREIGN KEY` constraints; `UNIQUE NULLS NOT DISTINCT`; `DEFERRABLE` / `INITIALLY DEFERRED` / `NOT ENFORCED` constraints; `PRIMARY KEY` / `UNIQUE` / `CREATE INDEX` `INCLUDE (...)`; `ALTER TABLE` operations other than a single `ADD COLUMN` (no `DROP COLUMN`, `RENAME`, `ALTER COLUMN`, or adding constraints via `ALTER TABLE`); `DROP` of multiple objects in one statement; `CREATE INDEX` with non-`BTREE` `USING` methods, `DESC`, `NULLS FIRST`, expressions, operator classes, partial `WHERE` predicates, or `CONCURRENTLY`; `TRUNCATE` modifiers (`RESTART/CONTINUE IDENTITY`, `CASCADE/RESTRICT`, `ONLY`); `CREATE SCHEMA` / multi-schema namespaces; `CREATE SEQUENCE`; triggers; stored procedures. |
+| **DDL & Constraints** | Array-valued index keys; `CREATE VIEW` (non-materialized views); `CREATE TABLE` with table-level `CHECK` or `FOREIGN KEY` constraints; `UNIQUE NULLS NOT DISTINCT`; `DEFERRABLE` / `INITIALLY DEFERRED` / `NOT ENFORCED` constraints; `PRIMARY KEY` / `UNIQUE` / `CREATE INDEX` `INCLUDE (...)`; `ALTER TABLE` operations other than a single `ADD COLUMN` or `RENAME TO` (no `DROP COLUMN`, `RENAME COLUMN`, `ALTER COLUMN`, or adding constraints via `ALTER TABLE`); `DROP` of multiple objects in one statement; `CREATE INDEX` with non-`BTREE` `USING` methods, `DESC`, `NULLS FIRST`, expressions, operator classes, partial `WHERE` predicates, or `CONCURRENTLY`; `TRUNCATE` modifiers (`RESTART/CONTINUE IDENTITY`, `CASCADE/RESTRICT`, `ONLY`); `CREATE SCHEMA` / multi-schema namespaces; `CREATE SEQUENCE`; triggers; stored procedures. |
 | **DML** | Tuple assignments (`SET (a, b) = (1, 2)`); `MERGE`; `COPY`; partial index predicates in `ON CONFLICT (...) WHERE ...`; `ON DUPLICATE KEY UPDATE` (use `ON CONFLICT`); `INSERT` / `UPDATE` / `DELETE` targeting a materialized view. |
 | **Queries & Joins** | Mutual recursion and nonlinear fixed-point branches; `NATURAL JOIN`; `JOIN ... USING (...)`; `RIGHT`/`FULL`/`ASOF JOIN LATERAL`; mixing comma-joins with explicit `JOIN`s; `DISTINCT ON (...)`; `INTERSECT ALL` and `EXCEPT ALL`; `GROUP BY ALL` / `ROLLUP` / `CUBE` / `GROUPING SETS`; `ORDER BY ALL`; table-valued functions other than `generate_series` and `unnest`, `TABLESAMPLE`, time-travel / `VERSION`, `PARTITION`, `JSON` paths, `WITH` hints, index directives, and `ONLY`/`*` inheritance modifiers in `FROM`; `SELECT *` / `t.*` in grouped queries; subqueries inside `CROSS JOIN` or non-`INNER`/`LEFT` `JOIN ON`; `FOR UPDATE` / `FOR SHARE` row locking. |
 | **Aggregates & Windows** | Window `FILTER (WHERE ...)`; `IGNORE NULLS` / `RESPECT NULLS`; named `WINDOW w AS (...)` clauses; `DISTINCT` inside window functions or `ARG_MIN`/`ARG_MAX`; `GROUPS` window frames; `NTILE`, `PERCENT_RANK`, `CUME_DIST`, `NTH_VALUE`, `STDDEV`, `VARIANCE`. |
 | **Expressions & Functions** | Date/time functions (`NOW`, `EXTRACT`, `DATE_TRUNC`); trigonometric/hyperbolic math functions (`SIN`, `COS`, `TAN`, etc.); string functions beyond `LOWER`/`UPPER`/`LENGTH`/`SUBSTRING`/`TRIM`/`CONCAT` (no `REPLACE`, `SPLIT_PART`, `POSITION`, `LPAD`/`RPAD`, regex `~`/`SIMILAR TO`); bitwise operators (`&`, `\|`, `^`, `<<`, `>>`); `?` / `:name` parameter placeholders (use `$1`, `$2`, ...); 3+ part compound identifiers (`schema.table.col`). |
-| **Transactions & `EXPLAIN`** | Nested transactions / `SAVEPOINT` / `RELEASE SAVEPOINT` / `ROLLBACK TO`; DDL, `TRUNCATE`, `VACUUM`, or `CHECKPOINT` inside an open transaction; `EXPLAIN ANALYZE`, `EXPLAIN VERBOSE`, `EXPLAIN QUERY PLAN`, `EXPLAIN ESTIMATE`, `EXPLAIN FORMAT ...`, `EXPLAIN (...)` options, and nested `EXPLAIN`. |
+| **Transactions & `EXPLAIN`** | Nested transactions / `SAVEPOINT` / `RELEASE SAVEPOINT` / `ROLLBACK TO`; permanent DDL, permanent `TRUNCATE`, `VACUUM`, or `CHECKPOINT` inside an open transaction; `EXPLAIN ANALYZE`, `EXPLAIN VERBOSE`, `EXPLAIN QUERY PLAN`, `EXPLAIN ESTIMATE`, `EXPLAIN FORMAT ...`, `EXPLAIN (...)` options, and nested `EXPLAIN`. |
 | **Materialized Views** | Non-incremental constructs (`Error::ViewNotIncremental`): unbounded `ORDER BY` without `LIMIT`, `OFFSET` without `LIMIT`, `_row_id`, query parameters `$1`, scalar subqueries (`Join(Single)`), expression-position mark joins (`Join(Mark)`), `FULL OUTER JOIN`, aggregate `FILTER (WHERE ...)`, `ARG_MIN`/`ARG_MAX`, `ARRAY_AGG`/`STRING_AGG`, table functions (`generate_series`/`unnest`), non-deterministic functions (`random`/`setseed`), `REFRESH SYNC` depending on `REFRESH ASYNC`; manual `REFRESH MATERIALIZED VIEW` statement. |
 
 ---

@@ -385,6 +385,23 @@ impl TxnManager {
         }
     }
 
+    /// Publish an isolated session's writes without allocating a database WAL slot.
+    pub(crate) fn commit_local(&self, id: TxnId) -> Result<()> {
+        let _guard = self
+            .standalone_commit_lock
+            .as_ref()
+            .expect("local transaction manager")
+            .lock()
+            .unwrap();
+        let ts = self.reserve_commit_ts(id)?;
+        self.publish_commit(id, ts, Lsn::ZERO);
+        Ok(())
+    }
+
+    pub(crate) fn abort_local(&self, id: TxnId) {
+        self.mark_aborted(id);
+    }
+
     /// Abort `txn_id` and log `WalRecord::TxnAbort`.
     pub fn abort(&self, txn_id: TxnId, wal: &WalManager) -> Result<()> {
         if self.mark_aborted(txn_id) {

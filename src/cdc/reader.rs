@@ -230,7 +230,7 @@ impl LogCdcReader {
                             names.push(column.name.clone());
                         }
                     }
-                    CdcDdlEvent::DropTable { .. } => {}
+                    CdcDdlEvent::DropTable { .. } | CdcDdlEvent::RenameTable { .. } => {}
                 }
             }
         }

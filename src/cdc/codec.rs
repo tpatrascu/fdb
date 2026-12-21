@@ -294,6 +294,7 @@ const MIN_CDC_ENTRY_ENCODED_LEN: usize = 6;
 
 const DDL_TAG_CREATE_TABLE: u8 = 1;
 const DDL_TAG_ADD_COLUMN: u8 = 2;
+const DDL_TAG_RENAME_TABLE: u8 = 4;
 const DDL_TAG_DROP_TABLE: u8 = 3;
 
 #[inline]
@@ -1162,6 +1163,19 @@ pub fn encode_cdc_ddl(ddl: &CdcDdlEvent, out: &mut Vec<u8>) -> Result<()> {
             column.encode(out);
             Ok(())
         }
+        CdcDdlEvent::RenameTable {
+            table_id,
+            schema_version,
+            old_name,
+            new_name,
+        } => {
+            out.push(DDL_TAG_RENAME_TABLE);
+            out.extend_from_slice(&table_id.0.to_le_bytes());
+            out.extend_from_slice(&schema_version.to_le_bytes());
+            crate::types::encode_str(old_name, out);
+            crate::types::encode_str(new_name, out);
+            Ok(())
+        }
         CdcDdlEvent::DropTable { table_id } => {
             out.push(DDL_TAG_DROP_TABLE);
             out.extend_from_slice(&table_id.0.to_le_bytes());
@@ -1189,6 +1203,12 @@ pub fn decode_cdc_ddl(input: &mut &[u8]) -> Result<CdcDdlEvent> {
                 column,
             })
         }
+        DDL_TAG_RENAME_TABLE => Ok(CdcDdlEvent::RenameTable {
+            table_id: TableId(read_u32(input)?),
+            schema_version: read_u32(input)?,
+            old_name: crate::types::decode_str(input)?,
+            new_name: crate::types::decode_str(input)?,
+        }),
         DDL_TAG_DROP_TABLE => {
             let table_id = TableId(read_u32(input)?);
             Ok(CdcDdlEvent::DropTable { table_id })

@@ -51,6 +51,11 @@ impl CdcSubscription {
                 ));
             }
             for t in tables {
+                if t.table_id.is_temp() {
+                    return Err(Error::CdcInvalidSubscription(
+                        "temporary tables cannot be subscribed".into(),
+                    ));
+                }
                 schemas.push(db.table_schema(t.table_id)?);
             }
         }
@@ -70,15 +75,27 @@ impl CdcSubscription {
         Ok((slot, predicates))
     }
 }
+// Every extra column consumes one version. Other version steps may be renames.
+fn compatible_width(schema: &TableSchema, version: u32, width: usize) -> bool {
+    let base = schema.columns.len();
+    if version >= schema.version {
+        width >= base && width - base <= (version - schema.version) as usize
+    } else {
+        width <= base && base - width <= (schema.version - version) as usize
+    }
+}
+
 impl TableSchema {
     pub(crate) fn check_prefix(&self, current: &TableSchema) -> Result<()> {
-        if current
-            .version
-            .checked_sub(self.version)
-            .map(|d| d as usize)
-            != current.columns.len().checked_sub(self.columns.len())
+        // A table rename increments the schema version without adding a column.
+        // Slots bind immutable IDs and the column prefix, never the relation name.
+        if self.table_id != current.table_id
+            || current.columns.len() < self.columns.len()
+            || !compatible_width(self, current.version, current.columns.len())
             || current.version < self.version
-            || current.name != self.name
+            || (current.name != self.name
+                && (current.version - self.version) as usize
+                    == current.columns.len() - self.columns.len())
             || self.columns.iter().zip(&current.columns).any(|(a, b)| {
                 let mut left = Vec::new();
                 let mut right = Vec::new();
@@ -196,7 +213,7 @@ impl Predicates {
         scratch.try_grow(n.saturating_mul(16).saturating_add(512))?;
         let width = input.num_columns();
         if version == 0
-            || width as i64 - version as i64 != schema.columns.len() as i64 - schema.version as i64
+            || !compatible_width(schema, version, width)
             || schema
                 .columns
                 .iter()
@@ -219,6 +236,7 @@ impl Predicates {
                 let payload = match &c.default {
                     Some(crate::Value::VarChar(v)) => v.len(),
                     Some(crate::Value::VarBytes(v)) => v.len(),
+                    Some(v @ crate::Value::List { .. }) => crate::types::value_heap_bytes(v),
                     _ => 0,
                 };
                 scratch.try_grow(n.saturating_mul(16 + payload).saturating_add(256))?;

@@ -2467,3 +2467,166 @@ fn truncate_table_wal_replay_and_reopen_durability() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn nested_array_ctas_checkpoint_and_wal_survive_rename_and_reopen() {
+    use fdb::{CdcDdlEvent, CdcEntry, CdcSubscription, SqlResult, SqlSession};
+    use std::sync::Arc;
+    let dir = test_dir("array_rename");
+    let cfg = DbConfig {
+        page_size: 8192,
+        buffer_pool_pages: 16,
+        ..Default::default()
+    };
+    let query = "SELECT flags,nums,words,deep,extra FROM saved ORDER BY id";
+    let (id, expected) = {
+        let db = Arc::new(open_cdc_all_tables(&dir, cfg.clone()));
+        let mut s = SqlSession::new(db.clone());
+        s.execute_batch("CREATE TABLE a (id BIGINT PRIMARY KEY, flags BOOLEAN[] NOT NULL,nums BIGINT[][], words TEXT[][][], deep BIGINT[][][][]);
+            BEGIN;
+            INSERT INTO a VALUES (1,ARRAY[true,NULL,false,true], ARRAY[ARRAY[1,NULL],ARRAY[3]], ARRAY[ARRAY[ARRAY['x','a longer string',NULL]]], ARRAY[ARRAY[ARRAY[ARRAY[42]]]]);
+            UPDATE a SET nums=ARRAY[ARRAY[5,6],ARRAY[]::BIGINT[]] WHERE id=1;
+            COMMIT;
+            ALTER TABLE a ADD COLUMN extra BIGINT[] DEFAULT ARRAY[3,4];
+            CREATE TABLE copy AS SELECT * FROM a").unwrap();
+        let id = db.table_id("a").unwrap();
+        db.create_cdc_slot("arrays", 1, CdcSubscription::tables([id]))
+            .unwrap();
+        db.checkpoint().unwrap();
+        let p = s.prepare("SELECT * FROM a").unwrap();
+        assert!(s.execute("ALTER TABLE a RENAME TO copy").is_err());
+        s.execute("ALTER TABLE a RENAME TO saved").unwrap();
+        assert!(s.execute_prepared(&p, &[]).is_err());
+        s.execute("INSERT INTO saved SELECT 2, ARRAY[]::BOOLEAN[], NULL::BIGINT[][], NULL::TEXT[][][],
+           ARRAY[ARRAY[ARRAY[ARRAY(SELECT x FROM generate_series(1,3000) AS g(x) ORDER BY x)]]],NULL::BIGINT[]").unwrap();
+        let result = s.execute(query).unwrap();
+        let SqlResult::Query { ref rows, .. } = result else {
+            panic!()
+        };
+        assert_eq!(rows.len(), 2);
+        let SqlResult::Query { rows: copy, .. } = s
+            .execute("SELECT flags,nums,words,deep,extra FROM copy")
+            .unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(rows[0], copy[0]);
+        (id, rows.clone())
+    };
+    for _ in 0..2 {
+        let db = Arc::new(Database::open(&dir, cfg.clone()).unwrap());
+        assert_eq!(db.table_id("saved").unwrap(), id);
+        assert!(db.table_id("a").is_err());
+        let mut s = SqlSession::new(db.clone());
+        let SqlResult::Query { rows, .. } = s.execute(query).unwrap() else {
+            panic!()
+        };
+        assert_eq!(rows, expected);
+        let SqlResult::Query { rows, .. } = s
+            .execute("SELECT deep[1][1][1][3000] FROM saved WHERE _row_id=2")
+            .unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(rows, vec![vec![Value::Int64(3000)]]);
+        let mut reader = db.open_cdc_reader(1, Some(vec![id])).unwrap();
+        let mut renamed = false;
+        while let Some(b) = reader.next_batch().unwrap() {
+            for e in b.entries {
+                if let CdcEntry::Ddl(CdcDdlEvent::RenameTable {
+                    old_name,
+                    new_name,
+                    schema_version,
+                    ..
+                }) = e
+                {
+                    assert_eq!(
+                        (old_name, new_name, schema_version),
+                        ("a".into(), "saved".into(), 3)
+                    );
+                    renamed = true;
+                }
+            }
+        }
+        assert!(renamed);
+        db.open_cdc_slot("arrays").unwrap();
+        db.checkpoint().unwrap();
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn session_files_unlink_on_drop_and_only_valid_orphans_are_swept_on_open() {
+    use std::sync::Arc;
+    let dir = test_dir("temp_cleanup");
+    let path = {
+        let db = Arc::new(Database::open(&dir, DbConfig::default()).unwrap());
+        let mut s = fdb::SqlSession::new(db.clone());
+        s.execute("CREATE TEMP TABLE private_data AS SELECT ARRAY[1,NULL] AS a")
+            .unwrap();
+        db.checkpoint().unwrap();
+        let path = std::fs::read_dir(db.spill_manager().dir())
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .find(|p| p.extension().is_some_and(|s| s == "pax"))
+            .unwrap();
+        assert!(db.memory_manager().used_bytes() > 0);
+        drop(s);
+        assert!(!path.exists());
+        assert_eq!(db.memory_manager().used_bytes(), 0);
+        assert_eq!(db.spill_manager().active_spill_bytes(), 0);
+        path
+    };
+    std::fs::write(&path, b"abandoned session").unwrap();
+    let unrelated = path.with_file_name("t_a_2.pax");
+    std::fs::write(&unrelated, b"unrelated").unwrap();
+    let db = Database::open(&dir, DbConfig::default()).unwrap();
+    assert!(!db.table_exists("private_data"));
+    assert!(!path.exists());
+    assert!(unrelated.exists());
+    drop(db);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn materialized_view_preserves_nested_arrays_on_seed_update_and_reopen() {
+    use fdb::{SqlResult, SqlSession};
+    use std::sync::Arc;
+    let dir = test_dir("array_view");
+    let check = |s: &mut SqlSession| {
+        let SqlResult::Query { rows, .. } =
+            s.execute("SELECT a FROM projected ORDER BY id").unwrap()
+        else {
+            panic!()
+        };
+        let SqlResult::Query { rows: expected, .. } =
+            s.execute("SELECT a FROM source_data ORDER BY id").unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(rows, expected);
+    };
+    {
+        let db = Arc::new(Database::open(&dir, DbConfig::default()).unwrap());
+        let mut s = SqlSession::new(db.clone());
+        s.execute_batch(
+            "CREATE TABLE source_data(id BIGINT, a TEXT[][]);
+            INSERT INTO source_data VALUES (1, ARRAY[ARRAY['x',NULL]]);
+            CREATE MATERIALIZED VIEW projected AS SELECT id, a FROM source_data",
+        )
+        .unwrap();
+        check(&mut s);
+        s.execute_batch(
+            "UPDATE source_data SET a=ARRAY[ARRAY['a','b'], ARRAY[]::TEXT[]];
+            INSERT INTO source_data VALUES (2,NULL)",
+        )
+        .unwrap();
+        check(&mut s);
+        db.checkpoint().unwrap();
+    }
+    {
+        let db = Arc::new(Database::open(&dir, DbConfig::default()).unwrap());
+        check(&mut SqlSession::new(db));
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}

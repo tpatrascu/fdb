@@ -309,7 +309,7 @@ impl PaxMorselSource {
                 if leaf_only || selective_limit_hint || ctx.worker_threads() <= 1 {
                     vec![r]
                 } else {
-                    let db = ctx.db()?;
+                    let db = ctx.txn()?.catalog();
                     let target_morsels = ctx.worker_threads().saturating_mul(4).max(1);
                     db.split_table_morsels(table_id, r, target_morsels)?.morsels
                 }

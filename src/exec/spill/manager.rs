@@ -30,10 +30,28 @@ const LOCK_NAME: &str = ".fdb-spill.lock";
 #[derive(Debug)]
 pub struct SpillFile {
     path: PathBuf,
+    tracked_bytes: AtomicU64,
     directory: Arc<SpillDirectory>,
 }
 
 impl SpillFile {
+    /// Reserve growth before issuing I/O. The namespace lives as long as its last file.
+    pub(crate) fn try_reserve_spill_bytes(&self, requested: u64) -> Result<()> {
+        let limit = self.directory.limit.unwrap_or(u64::MAX);
+        self.directory
+            .active_bytes
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |active| {
+                active.checked_add(requested).filter(|n| *n <= limit)
+            })
+            .map_err(|active| crate::error::Error::SpillLimitExceeded {
+                requested,
+                active,
+                limit,
+            })?;
+        self.tracked_bytes.fetch_add(requested, Ordering::Relaxed);
+        Ok(())
+    }
+
     #[inline]
     pub fn path(&self) -> &Path {
         &self.path
@@ -43,6 +61,9 @@ impl SpillFile {
 impl Drop for SpillFile {
     fn drop(&mut self) {
         let _ = fs::remove_file(&self.path);
+        self.directory
+            .active_bytes
+            .fetch_sub(*self.tracked_bytes.get_mut(), Ordering::Relaxed);
         self.directory.active_files.fetch_sub(1, Ordering::Relaxed);
     }
 }
@@ -55,6 +76,8 @@ struct SpillDirectory {
     repair_legacy_permissions: bool,
     lock: Mutex<Option<File>>,
     active_files: AtomicUsize,
+    active_bytes: AtomicU64,
+    limit: Option<u64>,
     #[cfg(test)]
     ephemeral: bool,
 }
@@ -68,6 +91,8 @@ impl SpillDirectory {
             repair_legacy_permissions: false,
             lock: Mutex::new(None),
             active_files: AtomicUsize::new(0),
+            active_bytes: AtomicU64::new(0),
+            limit: None,
             #[cfg(test)]
             ephemeral: false,
         }
@@ -151,7 +176,11 @@ impl SpillManager {
         )
     }
 
-    pub(crate) fn open_for_database(db_dir: &Path, configured_root: Option<&Path>) -> Result<Self> {
+    pub(crate) fn open_for_database(
+        db_dir: &Path,
+        configured_root: Option<&Path>,
+        limit: Option<u64>,
+    ) -> Result<Self> {
         let db_dir = db_dir.canonicalize()?;
         let (dir, root) = if let Some(root) = configured_root {
             let root = resolve_spill_root(root)?;
@@ -161,6 +190,7 @@ impl SpillManager {
         };
         let mut directory = SpillDirectory::new(dir, true);
         directory.configured_root = root;
+        directory.limit = limit;
         directory.repair_legacy_permissions = true;
         Self::open_namespace(directory, Arc::new(RunFdPool::default()))
     }
@@ -230,6 +260,27 @@ impl SpillManager {
         self.next_spine_id.fetch_add(1, Ordering::Relaxed)
     }
 
+    pub fn active_spill_bytes(&self) -> u64 {
+        self.directory.active_bytes.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn create_temp_pax_file(&self, session_id: u64) -> Result<(Arc<SpillFile>, File)> {
+        self.directory.acquire(true)?;
+        let seq = self.next_file_seq.fetch_add(1, Ordering::Relaxed);
+        let path = self.dir().join(format!("t_{session_id}_{seq}.pax"));
+        let file = private_file_options().create_new(true).open(&path)?;
+        self.directory.active_files.fetch_add(1, Ordering::Relaxed);
+        self.total_files_created.fetch_add(1, Ordering::Relaxed);
+        Ok((
+            Arc::new(SpillFile {
+                path,
+                tracked_bytes: AtomicU64::new(0),
+                directory: self.directory.clone(),
+            }),
+            file,
+        ))
+    }
+
     /// Number of currently live (un-dropped) spill files created by this manager.
     #[inline]
     pub fn active_file_count(&self) -> usize {
@@ -261,6 +312,7 @@ impl SpillManager {
         stats.inc_spill_files_created();
         let handle = Arc::new(SpillFile {
             path,
+            tracked_bytes: AtomicU64::new(0),
             directory: Arc::clone(&self.directory),
         });
         Ok((handle, file))
@@ -275,6 +327,7 @@ impl SpillManager {
         self.total_files_created.fetch_add(1, Ordering::Relaxed);
         let handle = Arc::new(SpillFile {
             path,
+            tracked_bytes: AtomicU64::new(0),
             directory: Arc::clone(&self.directory),
         });
         Ok((handle, file))
@@ -292,6 +345,7 @@ impl SpillManager {
         self.total_files_created.fetch_add(1, Ordering::Relaxed);
         let handle = Arc::new(SpillFile {
             path,
+            tracked_bytes: AtomicU64::new(0),
             directory: Arc::clone(&self.directory),
         });
         Ok((handle, file))
@@ -472,7 +526,12 @@ fn is_spill_file_name(name: &str) -> bool {
         .is_some_and(is_spill_number);
     let unmanaged = super::run_index::parse_unmanaged_file_name(name)
         .is_some_and(|(pid, uid)| [pid, uid].into_iter().all(is_spill_number));
-    query_run || spine_run || index_spool || unmanaged
+    let session_pax = name
+        .strip_prefix("t_")
+        .and_then(|s| s.strip_suffix(".pax"))
+        .and_then(|s| s.split_once('_'))
+        .is_some_and(|(id, seq)| [id, seq].into_iter().all(is_spill_number));
+    session_pax || query_run || spine_run || index_spool || unmanaged
 }
 
 fn is_spill_number(number: &str) -> bool {

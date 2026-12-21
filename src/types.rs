@@ -52,6 +52,14 @@ pub struct RowId(pub u64);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
 pub struct TableId(pub u32);
 
+pub(crate) const TEMP_ID_BIT: u32 = 1 << 31;
+
+impl TableId {
+    pub fn is_temp(self) -> bool {
+        self.0 & TEMP_ID_BIT != 0
+    }
+}
+
 /// Durable materialized view identifier in the catalog.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
 pub struct ViewId(pub u32);
@@ -61,6 +69,10 @@ pub struct ViewId(pub u32);
 pub struct IndexId(pub u32);
 
 impl IndexId {
+    pub fn is_temp(self) -> bool {
+        self.0 & TEMP_ID_BIT != 0
+    }
+
     pub const NONE: IndexId = IndexId(0);
 
     #[inline]
@@ -583,6 +595,11 @@ impl TableSchema {
             return Err(Error::InvalidSchema("too many columns".into()));
         }
         for (i, col) in self.columns.iter().enumerate() {
+            if let DataType::List { depth, .. } = col.data_type
+                && depth.get() > MAX_LIST_DEPTH
+            {
+                return Err(Error::InvalidSchema("invalid array depth".into()));
+            }
             if col.name.is_empty() {
                 return Err(Error::InvalidSchema(format!("column {i} has empty name")));
             }

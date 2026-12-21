@@ -78,6 +78,11 @@ enum ViewTerminalErrorKind {
         offset: u64,
         reason: String,
     },
+    SpillLimitExceeded {
+        requested: u64,
+        active: u64,
+        limit: u64,
+    },
     SpillCorrupt {
         path: std::path::PathBuf,
         reason: String,
@@ -117,6 +122,15 @@ impl ViewTerminalError {
                 path: path.clone(),
                 offset: *offset,
                 reason: reason.clone(),
+            },
+            Error::SpillLimitExceeded {
+                requested,
+                active,
+                limit,
+            } => ViewTerminalErrorKind::SpillLimitExceeded {
+                requested: *requested,
+                active: *active,
+                limit: *limit,
             },
             Error::SpillCorrupt { path, reason } => ViewTerminalErrorKind::SpillCorrupt {
                 path: path.clone(),
@@ -168,6 +182,15 @@ impl ViewTerminalError {
                 path: path.clone(),
                 offset: *offset,
                 reason: reason.clone(),
+            },
+            ViewTerminalErrorKind::SpillLimitExceeded {
+                requested,
+                active,
+                limit,
+            } => Error::SpillLimitExceeded {
+                requested: *requested,
+                active: *active,
+                limit: *limit,
             },
             ViewTerminalErrorKind::SpillCorrupt { path, reason } => Error::SpillCorrupt {
                 path: path.clone(),

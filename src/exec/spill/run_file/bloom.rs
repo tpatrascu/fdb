@@ -337,6 +337,10 @@ impl BlockedBloomFilter {
         true
     }
 
+    pub(super) fn encoded_len(&self) -> u64 {
+        16 + self.data.len() as u64
+    }
+
     pub(super) fn write_to(&self, out: &mut impl Write) -> std::io::Result<u64> {
         let mut header = [0; 12];
         header[..4].copy_from_slice(&self.num_blocks.to_le_bytes());
@@ -344,7 +348,7 @@ impl BlockedBloomFilter {
         out.write_all(&header)?;
         out.write_all(&self.data)?;
         out.write_all(&crc32c_update(crc32c(&header), &self.data).to_le_bytes())?;
-        Ok(16 + self.data.len() as u64)
+        Ok(self.encoded_len())
     }
 
     pub(super) fn decode(bytes: &[u8], path: &Path) -> Result<Self> {

@@ -109,10 +109,16 @@ pub fn validate_dbsp_plan<C: CircuitCatalog + ?Sized>(
                 ));
             }
             RelNode::Scan {
+                table_id,
                 row_id_range,
                 pushed_filters,
                 ..
             } => {
+                if table_id.is_temp() {
+                    return Err(Error::ViewNotIncremental(
+                        "materialized views cannot reference temporary tables".into(),
+                    ));
+                }
                 if row_id_range.is_some() {
                     return Err(Error::ViewNotIncremental(
                         "_row_id is not supported in materialized views".into(),

@@ -8,6 +8,7 @@ impl Database {
         let snapshot = self.txn_mgr.begin();
         Transaction {
             db: self,
+            temp: None,
             inner: TxnState::new(snapshot, self.cdc.recording_policy()),
         }
     }
@@ -18,8 +19,112 @@ impl Database {
         let snapshot = self.txn_mgr.begin();
         OwnedTransaction {
             db: Arc::clone(self),
+            temp: None,
             inner: TxnState::new(snapshot, self.cdc.recording_policy()),
         }
+    }
+}
+
+use crate::sql::temp_store::{SessionCatalog, SessionTempStore, TempTxnJournal};
+
+/// Select once per row operation. Temp roots are published only in their live handles.
+pub(super) struct RowStorage<'a> {
+    db: &'a Database,
+    temp: Option<&'a SessionTempStore>,
+    bp: &'a BufferPool,
+    txn_mgr: &'a TxnManager,
+    sweeper: Option<&'a HintSweeper>,
+}
+impl<'a> RowStorage<'a> {
+    pub(super) fn new(db: &'a Database, temp: Option<&'a SessionTempStore>) -> Self {
+        match temp {
+            Some(t) => Self {
+                db,
+                temp,
+                bp: &t.bp,
+                txn_mgr: &t.txn_mgr,
+                sweeper: None,
+            },
+            None => Self {
+                db,
+                temp,
+                bp: &db.bp,
+                txn_mgr: &db.txn_mgr,
+                sweeper: Some(&db.hint_sweeper),
+            },
+        }
+    }
+    fn get_table_handle(&self, id: TableId) -> Result<Arc<TableHandle>> {
+        match self.temp {
+            Some(t) => t.table(id),
+            None => self.db.get_table_handle(id),
+        }
+    }
+    fn table_index_handles(&self, id: TableId) -> Vec<Arc<IndexHandle>> {
+        match self.temp {
+            Some(t) => t.indexes(id).expect("live session table"),
+            None => self.db.table_index_handles(id),
+        }
+    }
+    fn get_index_handle(&self, id: IndexId) -> Result<Arc<IndexHandle>> {
+        match self.temp {
+            Some(t) => t.index(id),
+            None => self.db.get_index_handle(id),
+        }
+    }
+    fn persist_catalog(&self) -> Result<()> {
+        if self.temp.is_none() {
+            self.db.persist_catalog()?;
+        }
+        Ok(())
+    }
+}
+
+pub(super) struct TempTxn {
+    store: Arc<SessionTempStore>,
+    state: TxnState,
+    ddl: TempTxnJournal,
+}
+
+impl TempTxn {
+    fn finish(&mut self, commit: bool) -> Result<()> {
+        if self.state.finished {
+            return Ok(());
+        }
+        self.state.finished = true;
+        let s = &self.store;
+        let id = self.state.snapshot.own_txn_id;
+        if self.state.written_rows.is_empty() {
+            s.txn_mgr.finish_readonly(id);
+        } else if commit {
+            s.txn_mgr.commit_local(id)?;
+        } else {
+            s.txn_mgr.abort_local(id);
+        }
+        // Restore the old roots before undoing writes: writes to replacement
+        // trees disappeared with their pages, even if a RowId was reused.
+        self.ddl.finish(s, commit)?;
+        if !commit {
+            for (tid, rid) in self.state.written_rows.drain() {
+                if let Ok(table) = s.table(tid) {
+                    undo_row(&s.bp, &table, rid, id)?;
+                }
+            }
+            for (iid, tid, rid, key) in self.state.written_index_entries.drain(..) {
+                if let (Ok(idx), Ok(table)) = (s.index(iid), s.table(tid))
+                    && !row_has_live_key(
+                        &s.bp,
+                        &table,
+                        rid,
+                        &idx.def.column_indices,
+                        strip_row_id(&key),
+                    )?
+                {
+                    index_delete(&s.bp, &idx, &key)?;
+                }
+            }
+        }
+        Ok(())
     }
 }
 
@@ -82,6 +187,9 @@ impl TxnState {
     /// an insertion, so a half-pushed pair must never be allowed to reach `commit`.
     fn push_delta(&mut self, table_id: TableId, values: Vec<Value>, weight: Weight) -> Result<()> {
         self.mutated_rows += 1;
+        if table_id.is_temp() {
+            return Ok(());
+        }
         if !self.recording_policy.includes(table_id) {
             // Nothing can consume logical deltas for `table_id` in this transaction's latched
             // scope, so buffering a second copy of the row is pure overhead. `commit` re-checks
@@ -130,10 +238,10 @@ impl TxnState {
 
     fn write_row<T>(
         &mut self,
-        db: &Database,
+        db: &RowStorage<'_>,
         table: &TableHandle,
         row_id: RowId,
-        write: impl FnOnce(&Database, &Snapshot) -> Result<T>,
+        write: impl FnOnce(&RowStorage<'_>, &Snapshot) -> Result<T>,
     ) -> Result<T> {
         self.written_rows.insert((table.table_id, row_id));
         let result = write(db, &self.snapshot);
@@ -155,13 +263,13 @@ impl TxnState {
     /// or `Ok(None)` if clear.
     fn check_unique_prefix(
         &self,
-        db: &Database,
+        db: &RowStorage<'_>,
         table: &TableHandle,
         index: &IndexHandle,
         prefix: &[u8],
         exclude_row_id: Option<RowId>,
     ) -> Result<Option<RowId>> {
-        let candidates = index_lookup_prefix(&db.bp, index, prefix)?;
+        let candidates = index_lookup_prefix(db.bp, index, prefix)?;
         let mut concurrent: Option<(RowId, TxnId)> = None;
         let mut seen = HashSet::new();
         for rid in candidates {
@@ -169,8 +277,8 @@ impl TxnState {
                 continue;
             }
             match check_row_unique_conflict(
-                &db.bp,
-                &db.txn_mgr,
+                db.bp,
+                db.txn_mgr,
                 table,
                 rid,
                 &index.def.column_indices,
@@ -197,19 +305,22 @@ impl TxnState {
 
     pub(super) fn insert(
         &mut self,
-        db: &Database,
+        db: &RowStorage<'_>,
         table_id: TableId,
         values: Vec<Value>,
     ) -> Result<RowId> {
         self.ensure_active()?;
-        let _checkpoint = db.checkpoint_gate.read().unwrap();
+        let _checkpoint = db
+            .temp
+            .is_none()
+            .then(|| db.db.checkpoint_gate.read().unwrap());
         let handle = db.get_table_handle(table_id)?;
         let schema = handle.schema_snapshot();
         schema.validate_row(&values)?;
 
         let indexes = db.table_index_handles(table_id);
         let row_id = handle.allocate_row_id();
-        let page_size = db.config.page_size;
+        let page_size = db.db.config.page_size;
 
         // Pre-encode all index entries cleanly before any storage mutation.
         let mut prepared_entries = Vec::with_capacity(indexes.len());
@@ -247,38 +358,36 @@ impl TxnState {
             }
         }
 
+        // Keep successful index writes journaled even when a later index split
+        // is refused by the spill limit.
+        let mut indexed = 0;
         let inserted_page = self.write_row(db, &handle, row_id, |db, snap| {
-            let outcome = insert_row(
-                &db.bp,
-                &db.txn_mgr,
-                &handle,
-                row_id,
-                &values,
-                snap.own_txn_id,
-            )?;
+            let outcome = insert_row(db.bp, db.txn_mgr, &handle, row_id, &values, snap.own_txn_id)?;
             let mut catalog_dirty = outcome.root_changed;
             for (idx, entry, _) in &prepared_entries {
-                let idx_out = index_insert(&db.bp, idx, entry)?;
+                let idx_out = index_insert(db.bp, idx, entry)?;
+                indexed += 1;
                 catalog_dirty |= idx_out.root_changed;
             }
             if catalog_dirty {
                 db.persist_catalog()?;
             }
             Ok(outcome.page_id)
-        })?;
-        self.written_leaf_pages.insert(inserted_page);
-        self.inserted_rows.insert((table_id, row_id));
-        for (idx, entry, _) in prepared_entries {
+        });
+        for (idx, entry, _) in prepared_entries.into_iter().take(indexed) {
             self.written_index_entries
                 .push((idx.index_id(), table_id, row_id, entry));
         }
+        let inserted_page = inserted_page?;
+        self.written_leaf_pages.insert(inserted_page);
+        self.inserted_rows.insert((table_id, row_id));
         self.push_delta(table_id, values, 1)?;
         Ok(row_id)
     }
 
     fn get_projected(
         &self,
-        db: &Database,
+        db: &RowStorage<'_>,
         table_id: TableId,
         row_id: RowId,
         projection: Option<&[usize]>,
@@ -286,31 +395,34 @@ impl TxnState {
         self.ensure_active()?;
         let handle = db.get_table_handle(table_id)?;
         point_get_with_sweeper(
-            &db.bp,
-            &db.txn_mgr,
+            db.bp,
+            db.txn_mgr,
             &handle,
             row_id,
             projection,
             &self.snapshot,
-            Some(&db.hint_sweeper),
+            db.sweeper,
         )
     }
 
     fn update(
         &mut self,
-        db: &Database,
+        db: &RowStorage<'_>,
         table_id: TableId,
         row_id: RowId,
         updates: &[(usize, Value)],
     ) -> Result<bool> {
         self.ensure_active()?;
-        let _checkpoint = db.checkpoint_gate.read().unwrap();
+        let _checkpoint = db
+            .temp
+            .is_none()
+            .then(|| db.db.checkpoint_gate.read().unwrap());
         let handle = db.get_table_handle(table_id)?;
         let indexes = db.table_index_handles(table_id);
 
         if indexes.is_empty() {
             let outcome = self.write_row(db, &handle, row_id, |db, snap| {
-                let result = update_row(&db.bp, &db.txn_mgr, &handle, row_id, updates, snap)?;
+                let result = update_row(db.bp, db.txn_mgr, &handle, row_id, updates, snap)?;
                 if result.as_ref().is_some_and(|update| update.root_changed) {
                     db.persist_catalog()?;
                 }
@@ -341,7 +453,7 @@ impl TxnState {
         let has_unique = indexes.iter().any(|idx| idx.def.unique);
         let _unique_guard = has_unique.then(|| handle.unique_lock.lock().unwrap());
 
-        let Some(existing) = point_get(&db.bp, &db.txn_mgr, &handle, row_id, None, &self.snapshot)?
+        let Some(existing) = point_get(db.bp, db.txn_mgr, &handle, row_id, None, &self.snapshot)?
         else {
             return Ok(false);
         };
@@ -351,7 +463,7 @@ impl TxnState {
         }
 
         // Only update indexes whose indexed columns actually changed (HOT-like skip).
-        let page_size = db.config.page_size;
+        let page_size = db.db.config.page_size;
         let mut changed_indexes = Vec::new();
         for idx in &indexes {
             let old_prefix = encode_row_key_prefix(&existing.values, &idx.def.column_indices);
@@ -379,12 +491,16 @@ impl TxnState {
             }
         }
 
+        // Keep successful index writes journaled even when a later index split
+        // is refused by the spill limit.
+        let mut indexed = 0;
         let outcome = self.write_row(db, &handle, row_id, |db, snap| {
-            let result = update_row(&db.bp, &db.txn_mgr, &handle, row_id, updates, snap)?;
+            let result = update_row(db.bp, db.txn_mgr, &handle, row_id, updates, snap)?;
             if let Some(ref upd) = result {
                 let mut catalog_dirty = upd.root_changed;
                 for (idx, entry, _) in &changed_indexes {
-                    let idx_out = index_insert(&db.bp, idx, entry)?;
+                    let idx_out = index_insert(db.bp, idx, entry)?;
+                    indexed += 1;
                     catalog_dirty |= idx_out.root_changed;
                 }
                 if catalog_dirty {
@@ -392,15 +508,16 @@ impl TxnState {
                 }
             }
             Ok(result)
-        })?;
+        });
+        for (idx, entry, _) in changed_indexes.into_iter().take(indexed) {
+            self.written_index_entries
+                .push((idx.index_id(), table_id, row_id, entry));
+        }
+        let outcome = outcome?;
         let Some(outcome) = outcome else {
             return Ok(false);
         };
         self.written_leaf_pages.insert(outcome.page_id);
-        for (idx, entry, _) in changed_indexes {
-            self.written_index_entries
-                .push((idx.index_id(), table_id, row_id, entry));
-        }
         self.push_delta(table_id, outcome.old_values, -1)?;
         self.push_delta(table_id, outcome.new_values, 1)?;
         Ok(true)
@@ -409,20 +526,16 @@ impl TxnState {
     /// Marks the row's version deleted without clearing its slot, so the row's indexed
     /// prefixes are unchanged and no `index_maintenance_lock` is needed (see the invariant on
     /// `btree::row_has_live_key`).
-    fn delete(&mut self, db: &Database, table_id: TableId, row_id: RowId) -> Result<bool> {
+    fn delete(&mut self, db: &RowStorage<'_>, table_id: TableId, row_id: RowId) -> Result<bool> {
         self.ensure_active()?;
-        let _checkpoint = db.checkpoint_gate.read().unwrap();
+        let _checkpoint = db
+            .temp
+            .is_none()
+            .then(|| db.db.checkpoint_gate.read().unwrap());
         let handle = db.get_table_handle(table_id)?;
-        let capture_old_values = self.recording_policy.includes(table_id);
+        let capture_old_values = !table_id.is_temp() && self.recording_policy.includes(table_id);
         let outcome = self.write_row(db, &handle, row_id, |db, snap| {
-            delete_row(
-                &db.bp,
-                &db.txn_mgr,
-                &handle,
-                row_id,
-                snap,
-                capture_old_values,
-            )
+            delete_row(db.bp, db.txn_mgr, &handle, row_id, snap, capture_old_values)
         })?;
         let Some(outcome) = outcome else {
             return Ok(false);
@@ -433,7 +546,7 @@ impl TxnState {
 
     fn pax_cursor<'a>(
         &'a self,
-        db: &'a Database,
+        db: &RowStorage<'a>,
         table_id: TableId,
         range: Range<RowId>,
         projection: Option<&[usize]>,
@@ -453,22 +566,22 @@ impl TxnState {
             )));
         }
         Ok(PaxRangeCursor::with_sweeper(
-            &db.bp,
-            &db.txn_mgr,
+            db.bp,
+            db.txn_mgr,
             PaxCursorTable::Shared(handle),
             schema,
             range,
             projection,
             include_row_id,
             &self.snapshot,
-            Some(&db.hint_sweeper),
-            db.config.exec.pax_scan_config(),
+            db.sweeper,
+            db.db.config.exec.pax_scan_config(),
         ))
     }
 
     fn scan_arrow(
         &self,
-        db: &Database,
+        db: &RowStorage<'_>,
         table_id: TableId,
         range: Range<RowId>,
         projection: Option<&[usize]>,
@@ -477,22 +590,22 @@ impl TxnState {
         self.ensure_active()?;
         let handle = db.get_table_handle(table_id)?;
         scan_arrow_batches_with_sweeper(
-            &db.bp,
-            &db.txn_mgr,
+            db.bp,
+            db.txn_mgr,
             &handle,
             range,
             projection,
             include_row_id,
             &self.snapshot,
-            Some(&db.hint_sweeper),
-            db.config.exec.pax_scan_config(),
+            db.sweeper,
+            db.db.config.exec.pax_scan_config(),
         )
     }
 
     #[allow(clippy::too_many_arguments)]
     fn scan_arrow_streaming(
         &self,
-        db: &Database,
+        db: &RowStorage<'_>,
         table_id: TableId,
         range: Range<RowId>,
         projection: Option<&[usize]>,
@@ -503,15 +616,15 @@ impl TxnState {
         self.ensure_active()?;
         let handle = db.get_table_handle(table_id)?;
         scan_arrow_batches_streaming_with_sweeper(
-            &db.bp,
-            &db.txn_mgr,
+            db.bp,
+            db.txn_mgr,
             &handle,
             range,
             projection,
             include_row_id,
             &self.snapshot,
-            Some(&db.hint_sweeper),
-            db.config.exec.pax_scan_config(),
+            db.sweeper,
+            db.db.config.exec.pax_scan_config(),
             max_rows,
             on_batch,
         )
@@ -519,7 +632,7 @@ impl TxnState {
 
     fn index_scan_range(
         &self,
-        db: &Database,
+        db: &RowStorage<'_>,
         index_id: IndexId,
         lower: &[u8],
         upper: Option<&[u8]>,
@@ -527,24 +640,24 @@ impl TxnState {
     ) -> Result<()> {
         self.ensure_active()?;
         let index = db.get_index_handle(index_id)?;
-        index_scan_range(&db.bp, &index, lower, upper, on_row_id)
+        index_scan_range(db.bp, &index, lower, upper, on_row_id)
     }
 
     fn index_get(
         &self,
-        db: &Database,
+        db: &RowStorage<'_>,
         index_id: IndexId,
         key_values: &[Value],
     ) -> Result<Vec<RowId>> {
         self.ensure_active()?;
         let index = db.get_index_handle(index_id)?;
         let prefix = encode_key_prefix(key_values);
-        index_lookup_prefix(&db.bp, &index, &prefix)
+        index_lookup_prefix(db.bp, &index, &prefix)
     }
 
     fn find_unique_conflict(
         &self,
-        db: &Database,
+        db: &RowStorage<'_>,
         index_id: IndexId,
         key_values: &[Value],
     ) -> Result<Option<RowId>> {
@@ -697,6 +810,7 @@ impl TxnState {
         })
     }
 
+    #[cfg(test)]
     pub(super) fn commit(&mut self, db: &Database) -> Result<u64> {
         self.commit_with_stats(db, None)
     }
@@ -863,6 +977,7 @@ pub type OwnedTransaction = TxnOps<Arc<Database>>;
 pub struct TxnOps<D: std::ops::Deref<Target = Database>> {
     pub(super) db: D,
     pub(super) inner: TxnState,
+    pub(super) temp: Option<Box<TempTxn>>,
 }
 
 impl<D: std::ops::Deref<Target = Database>> TxnOps<D> {
@@ -876,9 +991,30 @@ impl<D: std::ops::Deref<Target = Database>> TxnOps<D> {
         self.inner.snapshot.read_ts
     }
 
+    pub(crate) fn catalog(&self) -> SessionCatalog<'_> {
+        SessionCatalog {
+            db: &self.db,
+            temp: self.temp.as_ref().map(|t| t.store.as_ref()),
+        }
+    }
+
+    fn rows(&self, local: bool) -> (&TxnState, RowStorage<'_>) {
+        if local && let Some(tmp) = &self.temp {
+            return (&tmp.state, RowStorage::new(&self.db, Some(&tmp.store)));
+        }
+        (&self.inner, RowStorage::new(&self.db, None))
+    }
+    fn rows_mut(&mut self, local: bool) -> (&mut TxnState, RowStorage<'_>) {
+        if local && let Some(tmp) = &mut self.temp {
+            return (&mut tmp.state, RowStorage::new(&self.db, Some(&tmp.store)));
+        }
+        (&mut self.inner, RowStorage::new(&self.db, None))
+    }
+
     /// Insert a new row and return its stable clustered `RowId`.
     pub fn insert(&mut self, table_id: TableId, values: Vec<Value>) -> Result<RowId> {
-        self.inner.insert(&self.db, table_id, values)
+        let (state, storage) = self.rows_mut(table_id.is_temp());
+        state.insert(&storage, table_id, values)
     }
 
     /// Point lookup by stable `RowId`.
@@ -893,8 +1029,8 @@ impl<D: std::ops::Deref<Target = Database>> TxnOps<D> {
         row_id: RowId,
         projection: Option<&[usize]>,
     ) -> Result<Option<Row>> {
-        self.inner
-            .get_projected(&self.db, table_id, row_id, projection)
+        let (state, storage) = self.rows(table_id.is_temp());
+        state.get_projected(&storage, table_id, row_id, projection)
     }
 
     /// Point update of one or more columns on `row_id`.
@@ -906,12 +1042,14 @@ impl<D: std::ops::Deref<Target = Database>> TxnOps<D> {
         row_id: RowId,
         updates: &[(usize, Value)],
     ) -> Result<bool> {
-        self.inner.update(&self.db, table_id, row_id, updates)
+        let (state, storage) = self.rows_mut(table_id.is_temp());
+        state.update(&storage, table_id, row_id, updates)
     }
 
     /// Logically delete `row_id` under MVCC without moving data.
     pub fn delete(&mut self, table_id: TableId, row_id: RowId) -> Result<bool> {
-        self.inner.delete(&self.db, table_id, row_id)
+        let (state, storage) = self.rows_mut(table_id.is_temp());
+        state.delete(&storage, table_id, row_id)
     }
 
     /// Open an Arrow cursor over the half-open row ID range using this transaction's snapshot.
@@ -936,8 +1074,8 @@ impl<D: std::ops::Deref<Target = Database>> TxnOps<D> {
         projection: Option<&[usize]>,
         include_row_id: bool,
     ) -> Result<PaxRangeCursor<'_>> {
-        self.inner
-            .pax_cursor(&self.db, table_id, range, projection, include_row_id)
+        let (state, storage) = self.rows(table_id.is_temp());
+        state.pax_cursor(&storage, table_id, range, projection, include_row_id)
     }
 
     /// Apache Arrow vectorized scan of visible rows over `range`.
@@ -948,8 +1086,8 @@ impl<D: std::ops::Deref<Target = Database>> TxnOps<D> {
         projection: Option<&[usize]>,
         include_row_id: bool,
     ) -> Result<Vec<ArrowPaxBatch>> {
-        self.inner
-            .scan_arrow(&self.db, table_id, range, projection, include_row_id)
+        let (state, storage) = self.rows(table_id.is_temp());
+        state.scan_arrow(&storage, table_id, range, projection, include_row_id)
     }
 
     /// Stream coalesced Arrow batches over `range`; return `Ok(false)` to stop early.
@@ -961,8 +1099,9 @@ impl<D: std::ops::Deref<Target = Database>> TxnOps<D> {
         include_row_id: bool,
         on_batch: impl FnMut(ArrowPaxBatch) -> Result<bool>,
     ) -> Result<()> {
-        self.inner.scan_arrow_streaming(
-            &self.db,
+        let (state, storage) = self.rows(table_id.is_temp());
+        state.scan_arrow_streaming(
+            &storage,
             table_id,
             range,
             projection,
@@ -991,13 +1130,14 @@ impl<D: std::ops::Deref<Target = Database>> TxnOps<D> {
         upper: Option<&[u8]>,
         on_row_id: impl FnMut(RowId) -> Result<bool>,
     ) -> Result<()> {
-        self.inner
-            .index_scan_range(&self.db, index_id, lower, upper, on_row_id)
+        let (state, storage) = self.rows(index_id.is_temp());
+        state.index_scan_range(&storage, index_id, lower, upper, on_row_id)
     }
 
     /// Lookup candidate `RowId`s matching an exact key (or leading prefix) in a secondary index.
     pub fn index_get(&self, index_id: IndexId, key_values: &[Value]) -> Result<Vec<RowId>> {
-        self.inner.index_get(&self.db, index_id, key_values)
+        let (state, storage) = self.rows(index_id.is_temp());
+        state.index_get(&storage, index_id, key_values)
     }
 
     /// Check whether a unique index already has a visible conflicting row for `key_values`.
@@ -1006,33 +1146,68 @@ impl<D: std::ops::Deref<Target = Database>> TxnOps<D> {
         index_id: IndexId,
         key_values: &[Value],
     ) -> Result<Option<RowId>> {
-        self.inner
-            .find_unique_conflict(&self.db, index_id, key_values)
+        let (state, storage) = self.rows(index_id.is_temp());
+        state.find_unique_conflict(&storage, index_id, key_values)
     }
 
     /// Commit the transaction durably to WAL and dispatch consolidated `ArrowZSetBatch` deltas
     /// to all registered DBSP materialized views in commit timestamp order.
     pub fn commit(mut self) -> Result<u64> {
-        self.inner.commit(&self.db)
+        self.finish_commit(None)
     }
 
     /// Commit the transaction and credit any synchronous DBSP spine compactions applied during
     /// Stage 3 into `stats`.
     pub fn commit_with_stats(mut self, stats: &AtomicExecutionStats) -> Result<u64> {
-        self.inner.commit_with_stats(&self.db, Some(stats))
+        self.finish_commit(Some(stats))
+    }
+
+    fn finish_commit(&mut self, stats: Option<&AtomicExecutionStats>) -> Result<u64> {
+        if let Some(t) = &mut self.temp {
+            self.inner.ensure_active()?;
+            t.state.ensure_active()?;
+            // Stage fallible ON COMMIT allocations before publishing durable writes.
+            t.ddl.on_commit(&t.store)?;
+        }
+        let result = if self.temp.is_some() && self.inner.written_rows.is_empty() {
+            self.db
+                .txn_mgr
+                .finish_readonly(self.inner.snapshot.own_txn_id);
+            self.inner.finished = true;
+            Ok(self.read_ts())
+        } else {
+            self.inner.commit_with_stats(&self.db, stats)
+        };
+        if let Some(t) = &mut self.temp {
+            t.finish(
+                result.is_ok() || matches!(result, Err(Error::CommittedWithDegradedCdc { .. })),
+            )?;
+        }
+        result
+    }
+
+    fn rollback(&mut self) -> Result<()> {
+        if let Some(t) = &mut self.temp {
+            if !self.inner.finished && self.inner.written_rows.is_empty() {
+                self.db
+                    .txn_mgr
+                    .finish_readonly(self.inner.snapshot.own_txn_id);
+                self.inner.finished = true;
+            }
+            t.finish(false)?;
+        }
+        self.inner.abort_internal(&self.db)
     }
 
     /// Abort the transaction, immediately undoing all in-page writes and logging `TxnAbort`.
     pub fn abort(mut self) -> Result<()> {
-        self.inner.abort_internal(&self.db)
+        self.rollback()
     }
 }
 
 impl<D: std::ops::Deref<Target = Database>> Drop for TxnOps<D> {
     fn drop(&mut self) {
-        if !self.inner.finished {
-            let _ = self.inner.abort_internal(&self.db);
-        }
+        let _ = self.rollback();
     }
 }
 
@@ -1048,7 +1223,27 @@ pub(crate) struct OwnedIndexScan {
 }
 
 impl OwnedTransaction {
+    pub(crate) fn attach_temp(&mut self, store: Option<&Arc<SessionTempStore>>) {
+        if let Some(store) = store
+            && self.temp.is_none()
+        {
+            self.temp = Some(Box::new(TempTxn {
+                store: store.clone(),
+                state: TxnState::new(store.txn_mgr.begin(), self.inner.recording_policy.clone()),
+                ddl: TempTxnJournal::default(),
+            }));
+        }
+    }
+
+    pub(crate) fn temp_ddl(&mut self) -> (&mut TempTxnJournal, &Snapshot) {
+        let t = self.temp.as_mut().expect("session temp store attached");
+        (&mut t.ddl, &t.state.snapshot)
+    }
+
     pub(crate) fn ensure_active(&self) -> Result<()> {
+        if let Some(t) = &self.temp {
+            t.state.ensure_active()?;
+        }
         self.inner.ensure_active()
     }
 
@@ -1060,10 +1255,21 @@ impl OwnedTransaction {
         // transaction dropped, so this check is independent of whether `pending_deltas` is
         // being buffered at all.
         let before = self.inner.mutated_rows;
+        let local_before = self
+            .temp
+            .as_ref()
+            .map(|t| (t.state.mutated_rows, t.ddl.len()));
         let result = execute(self);
         // Every successful row mutation increments `mutated_rows`, including repeated
         // writes to the same RowId. An incomplete storage write marks itself.
-        if result.is_err() && self.inner.mutated_rows != before {
+        if result.is_err()
+            && (self.inner.mutated_rows != before
+                || self
+                    .temp
+                    .as_ref()
+                    .map(|t| (t.state.mutated_rows, t.ddl.len()))
+                    != local_before)
+        {
             self.inner.abort_only = true;
         }
         result
@@ -1083,7 +1289,7 @@ impl OwnedTransaction {
         scan_config: PaxScanConfig,
     ) -> Result<OwnedPaxCursor> {
         self.inner.ensure_active()?;
-        let handle = self.db.get_table_handle(table_id)?;
+        let handle = self.rows(table_id.is_temp()).1.get_table_handle(table_id)?;
         let schema = handle.schema_snapshot();
         if let Some(columns) = projection
             && let Some(column) = columns
@@ -1111,11 +1317,12 @@ impl OwnedTransaction {
         leaf_only: bool,
         filter: Option<(&crate::exec::LeafFilter, &crate::exec::ExecContext<'_>)>,
     ) -> Result<Option<RecordBatch>> {
+        let (state, db) = self.rows(cursor.table_id().is_temp());
         cursor.poll_batch(
-            &self.db.bp,
-            &self.db.txn_mgr,
-            &self.inner.snapshot,
-            Some(&self.db.hint_sweeper),
+            db.bp,
+            db.txn_mgr,
+            &state.snapshot,
+            db.sweeper,
             leaf_only,
             filter,
         )
@@ -1129,14 +1336,14 @@ impl OwnedTransaction {
         projection: &[usize],
     ) -> Result<OwnedIndexScan> {
         self.ensure_active()?;
-        let index = self.db.get_index_handle(index_id)?;
+        let index = self.rows(index_id.is_temp()).1.get_index_handle(index_id)?;
         if index.table_id() != table_id {
             return Err(Error::InvalidSchema(format!(
                 "index '{}' does not belong to table {}",
                 index.def.name, table_id.0
             )));
         }
-        let table = self.db.get_table_handle(table_id)?;
+        let table = self.rows(table_id.is_temp()).1.get_table_handle(table_id)?;
         let schema = table.schema_snapshot();
         let mut projected_slots = vec![None; schema.columns.len()];
         for (slot, &column) in projection.iter().enumerate() {
@@ -1190,9 +1397,10 @@ impl OwnedTransaction {
                 "index scan cursor belongs to a different transaction".into(),
             ));
         }
+        let (state, db) = self.rows(scan.table.table_id.is_temp());
         let Some(keys) = scan
             .cursor
-            .next_keys(&self.db.bp, &scan.index, upper, max_entries)?
+            .next_keys(db.bp, &scan.index, upper, max_entries)?
         else {
             return Ok(None);
         };
@@ -1204,13 +1412,13 @@ impl OwnedTransaction {
             }
             let row_id = decode_entry_row_id(&key)?;
             let Some(mut row) = point_get_with_sweeper(
-                &self.db.bp,
-                &self.db.txn_mgr,
+                db.bp,
+                db.txn_mgr,
                 &scan.table,
                 row_id,
                 Some(&scan.projection),
-                &self.inner.snapshot,
-                Some(&self.db.hint_sweeper),
+                &state.snapshot,
+                db.sweeper,
             )?
             else {
                 continue;

@@ -177,6 +177,11 @@ impl PaxLayout {
 /// Callback used when writing a value larger than `overflow_threshold(page_size)`.
 pub trait OverflowWriter {
     fn write_overflow(&mut self, table_id: TableId, data: &[u8]) -> Result<PageId>;
+
+    /// Release a chain written for a slot that failed before publication.
+    fn discard_overflow(&mut self, _first: PageId) -> Result<()> {
+        Ok(())
+    }
 }
 
 /// Callback used when reading an overflow value chain.
@@ -773,10 +778,15 @@ impl<'a> PaxLeafRef<'a> {
                 let bytes = self.read_varbytes(vs, overflow)?;
                 Ok(Value::VarBytes(bytes))
             }
-            DataType::List { .. } => Err(Error::Unsupported(format!(
-                "persisted array column '{}' is not yet supported in PAX storage",
-                col.name
-            ))),
+            DataType::List { .. } => {
+                let bytes = self.read_varbytes(self.try_var_slots(col_idx)?[slot], overflow)?;
+                super::list::decode_pax_list(col.data_type, &bytes).map_err(|e| {
+                    Error::CorruptPage {
+                        page_id: self.page_id(),
+                        reason: format!("invalid array column '{}': {e}", col.name),
+                    }
+                })
+            }
         }
     }
 
@@ -990,11 +1000,22 @@ impl<'a> PaxLeafRef<'a> {
                         Arc::new(BinaryViewArray::try_new(views, buffers, nulls)?)
                     }
                 }
-                DataType::List { .. } => {
-                    return Err(Error::Unsupported(format!(
-                        "persisted array column '{}' is not yet supported in PAX storage",
-                        col.name
-                    )));
+                DataType::List { elem, depth } => {
+                    let mut values = Vec::with_capacity(cap);
+                    for slot in 0..cap {
+                        values.push(if self.is_occupied(slot) && selected(slot) {
+                            self.read_value(schema, c, slot, overflow)?
+                        } else if col.nullable {
+                            Value::Null
+                        } else {
+                            Value::List {
+                                elem,
+                                depth,
+                                values: Vec::new(),
+                            }
+                        });
+                    }
+                    crate::exec::batch::values_to_arrow_array(&values, col.data_type)?
                 }
             };
 
@@ -1090,7 +1111,11 @@ impl<'a> PaxLeafRef<'a> {
             for &c in &var_cols {
                 if !self.is_null(c, slot) {
                     let len = self.var_slots(c)[slot].len();
-                    if len > 12 {
+                    if schema.columns[c].data_type.is_list() {
+                        // Sparse fixed-width lists can expand from one validity bit to
+                        // eight data bytes plus validity per element in Arrow.
+                        row_bytes = row_bytes.saturating_add(len.saturating_mul(65));
+                    } else if len > 12 {
                         row_bytes = row_bytes.saturating_add(len);
                     }
                 }
@@ -1340,6 +1365,9 @@ fn build_constant_arrow_array(col: &ColumnDef, len: usize) -> Result<ArrayRef> {
         (DataType::VarBytes, Value::VarBytes(b)) => Arc::new(BinaryViewArray::from_iter_values(
             std::iter::repeat_n(b.as_slice(), len),
         )),
+        (DataType::List { .. }, Value::List { .. }) => {
+            crate::exec::batch::values_to_arrow_array(&vec![val.clone(); len], col.data_type)?
+        }
         _ => arrow_array::new_null_array(&col.data_type.to_arrow_type(), len),
     };
     Ok(arr)
@@ -1564,6 +1592,7 @@ impl<'a> PaxLeafMut<'a> {
                 Value::Null => 0,
                 Value::VarChar(s) => s.len(),
                 Value::VarBytes(b) => b.len(),
+                Value::List { values, .. } => super::list::packed_len(values),
                 _ => 0,
             };
             if len > INLINE_MAX_LEN && len <= ovf {
@@ -1644,8 +1673,32 @@ impl<'a> PaxLeafMut<'a> {
         let was_occupied = self.as_ref().is_occupied(slot_usize);
         let old_xmax_nonzero = was_occupied && self.as_ref().xmaxs()[slot_usize] != 0;
 
+        let heap_upper = r.heap_upper();
+        let overflow_count = r.overflow_ref_count();
         for (c, (col, val)) in schema.columns.iter().zip(values.iter()).enumerate() {
-            self.write_column_value(c, col, slot_usize, val, was_occupied, overflow)?;
+            if let Err(err) =
+                self.write_column_value(c, col, slot_usize, val, was_occupied, overflow)
+            {
+                // A later overflow column can hit the file limit after earlier columns
+                // have allocated chains. An unoccupied slot is invisible to row undo.
+                if !was_occupied {
+                    self.set_heap_upper(heap_upper);
+                    self.set_overflow_ref_count(overflow_count);
+                    for (i, column) in schema.columns[..=c].iter().enumerate() {
+                        if column.data_type.is_varlen() {
+                            let slot = &mut self.col_slice_mut::<VarSlot>(i)[slot_usize];
+                            let old = std::mem::replace(slot, VarSlot::EMPTY);
+                            if i < c && old.kind() == VarKind::Overflow {
+                                overflow.discard_overflow(old.overflow_page())?;
+                            }
+                        }
+                        if let Some(bm) = self.validity_bitmap_mut(i) {
+                            bitmap_clear(bm, slot_usize);
+                        }
+                    }
+                }
+                return Err(err);
+            }
         }
 
         self.row_ids_mut()[slot_usize] = row_id.0;
@@ -1695,6 +1748,7 @@ impl<'a> PaxLeafMut<'a> {
                 let len = match val {
                     Value::VarChar(s) => s.len(),
                     Value::VarBytes(b) => b.len(),
+                    Value::List { values, .. } => super::list::packed_len(values),
                     _ => 0,
                 };
                 if len > INLINE_MAX_LEN && len <= ovf {
@@ -1786,6 +1840,11 @@ impl<'a> PaxLeafMut<'a> {
             }
             (DataType::VarChar, Value::VarChar(s)) => {
                 let vs = self.store_varbytes(s.as_bytes(), overflow)?;
+                self.col_slice_mut::<VarSlot>(col_idx)[slot] = vs;
+            }
+            (DataType::List { .. }, Value::List { values, .. }) => {
+                let bytes = super::list::encode_pax_list(values)?;
+                let vs = self.store_varbytes(&bytes, overflow)?;
                 self.col_slice_mut::<VarSlot>(col_idx)[slot] = vs;
             }
             (DataType::VarBytes, Value::VarBytes(b)) => {

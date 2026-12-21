@@ -1402,15 +1402,32 @@ fn g1_permanent_ctas_truncate_and_multi_table_dml() {
         s.execute("CREATE TABLE IF NOT EXISTS ctas_a AS SELECT 1 / 0 AS boom")
             .unwrap();
 
-        // CTAS rejections: untyped NULL, TEMP (deferred to G4), explicit txn, failing query leaves no table.
+        // Both CTAS forms reject untyped NULL and leave no table on query failure.
         assert!(
             s.execute("CREATE TABLE bad_null AS SELECT NULL AS x")
                 .is_err()
         );
         assert!(
-            s.execute("CREATE TEMP TABLE tmp_ctas AS SELECT id FROM src")
+            s.execute("CREATE TEMP TABLE bad_null AS SELECT NULL AS x")
                 .is_err()
         );
+        s.execute("CREATE TEMP TABLE tmp_ctas AS SELECT id FROM src")
+            .unwrap();
+        assert_eq!(
+            query_rows(s.execute("SELECT id FROM tmp_ctas ORDER BY id").unwrap()),
+            vec![
+                vec![Value::Int64(1)],
+                vec![Value::Int64(2)],
+                vec![Value::Int64(3)]
+            ]
+        );
+        assert!(s.db().table_id("tmp_ctas").is_err());
+        s.execute("DROP TABLE tmp_ctas").unwrap();
+        assert!(
+            s.execute("CREATE TEMP TABLE tmp_ctas AS SELECT 1 / (id - 1) AS x FROM src")
+                .is_err()
+        );
+        assert!(s.execute("SELECT * FROM tmp_ctas").is_err());
         assert!(
             s.execute("CREATE TABLE bad_div AS SELECT 1 / (id - 1) AS x FROM src")
                 .is_err()
@@ -1607,7 +1624,7 @@ fn arrays_literals_operators_quantified_3vl_and_spill_memory_accounting() {
             .collect(),
     };
 
-    // 1. Constructors, casts, nested depths 1..=4, depth-5 rejection, persisted rejection.
+    // 1. Constructors, casts, nested depths 1..=4, depth-5 rejection, persisted arrays.
     assert_eq!(
         query_rows(
             s.execute("SELECT ARRAY[1, 2, 3], ARRAY[]::BIGINT[]")
@@ -1616,7 +1633,7 @@ fn arrays_literals_operators_quantified_3vl_and_spill_memory_accounting() {
         vec![vec![i64_list(&[Some(1), Some(2), Some(3)]), i64_list(&[]),]]
     );
     assert!(s.execute("SELECT ARRAY[]").is_err());
-    assert!(s.execute("CREATE TABLE bad_arr (a BIGINT[])").is_err());
+    s.execute("CREATE TABLE saved_arr (a BIGINT[])").unwrap();
 
     // Depth 4 succeeds, depth 5 rejected.
     assert!(s.execute("SELECT ARRAY[ARRAY[ARRAY[ARRAY[1, 2]]]]").is_ok());

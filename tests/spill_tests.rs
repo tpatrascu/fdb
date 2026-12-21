@@ -2031,3 +2031,148 @@ fn distinct_and_except_seeded_stress_under_256_kib_with_two_workers() {
         }
     }
 }
+
+#[test]
+fn live_spill_limit_admits_run_bytes_and_temp_pages_before_writing() {
+    use fdb::exec::spill::{RunFileWriter, RunWriteOptions};
+    let dir = TestDir::new("live_limit");
+    let limit = 8192;
+    let db = Arc::new(
+        Database::open(
+            dir.path(),
+            DbConfig {
+                page_size: 8192,
+                exec: ExecutionConfig {
+                    max_spill_bytes: Some(limit),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        )
+        .unwrap(),
+    );
+    let mgr = db.spill_manager();
+    let mut s = SqlSession::new(db.clone());
+    let stats = AtomicExecutionStats::default();
+    let batch = arrow_array::RecordBatch::try_from_iter([(
+        "v",
+        Arc::new(arrow_array::Int64Array::from_iter_values(0..2000)) as arrow_array::ArrayRef,
+    )])
+    .unwrap();
+    let run = || {
+        RunFileWriter::create_spill(
+            mgr,
+            mgr.alloc_query_id(),
+            batch.schema(),
+            RunWriteOptions::unsorted(false),
+            &stats,
+        )
+    };
+    {
+        let mut writer = run().unwrap();
+        let header = mgr.active_spill_bytes();
+        assert!(header > 0);
+        assert!(
+            matches!(writer.append_block(&fdb::ExecBatch::new(batch.clone()),None,Some(&stats)),Err(Error::SpillLimitExceeded{active,..}) if active==header)
+        );
+        assert_eq!(mgr.active_spill_bytes(), header);
+        assert!(
+            matches!(s.execute("CREATE TEMP TABLE blocked (v BIGINT)"),Err(Error::SpillLimitExceeded{active,requested:8192,..}) if active==header)
+        );
+        assert_eq!(db.memory_manager().used_bytes(), 0);
+    }
+    assert_eq!(mgr.active_spill_bytes(), 0);
+    let mut writer = run().unwrap();
+    writer
+        .append_block(&fdb::ExecBatch::new(batch.slice(0, 20)), None, Some(&stats))
+        .unwrap();
+    let reader = writer.finish(Some(&stats)).unwrap();
+    let bytes = std::fs::read_dir(mgr.dir())
+        .unwrap()
+        .map(|e| e.unwrap().metadata().unwrap().len())
+        .sum::<u64>();
+    assert_eq!(mgr.active_spill_bytes(), bytes);
+    drop(reader);
+    s.execute("CREATE TEMP TABLE fits (v BIGINT)").unwrap();
+    assert_eq!(mgr.active_spill_bytes(), limit);
+    assert!(matches!(
+        run(),
+        Err(Error::SpillLimitExceeded {
+            active: 8192,
+            limit: 8192,
+            ..
+        })
+    ));
+    assert!(matches!(
+        s.execute("CREATE TEMP TABLE too_many (v BIGINT)"),
+        Err(Error::SpillLimitExceeded {
+            active: 8192,
+            limit: 8192,
+            ..
+        })
+    ));
+    s.execute("INSERT INTO fits VALUES (1)").unwrap();
+    drop(s);
+    assert_eq!(mgr.active_spill_bytes(), 0);
+    assert_eq!(mgr.active_file_count(), 0);
+    assert_eq!(db.memory_manager().used_bytes(), 0);
+}
+
+#[test]
+fn temporary_ctas_reads_back_evicted_pages_and_releases_the_pool() {
+    let dir = TestDir::new("temporary_ctas");
+    let db = open_db(dir.path(), 1024 * 1024, 2);
+    let mut session = SqlSession::new(db.clone());
+    session.execute("CREATE TEMP TABLE copies AS SELECT g, ARRAY[g, g+1] AS pair FROM generate_series(1,5000) AS g").unwrap();
+    assert!(db.spill_manager().active_spill_bytes() > db.memory_manager().used_bytes() as u64);
+    assert_eq!(
+        query_rows(&mut session, "SELECT count(*), max(pair[2]) FROM copies"),
+        vec![vec![Value::Int64(5000), Value::Int64(5001)]]
+    );
+    session.execute("DROP TABLE copies").unwrap();
+    assert_clean_resources(&db);
+}
+
+#[test]
+fn refused_temp_growth_reuses_unpublished_split_and_overflow_pages() {
+    let dir = TestDir::new("temporary_partial_alloc");
+    let db = Arc::new(
+        Database::open(
+            dir.path(),
+            DbConfig {
+                page_size: 8192,
+                exec: ExecutionConfig {
+                    max_spill_bytes: Some(2 * 8192),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        )
+        .unwrap(),
+    );
+    let mut s = SqlSession::new(db.clone());
+    s.execute("CREATE TEMP TABLE t (a TEXT, b TEXT)").unwrap();
+    // Only one page remains. A split needs both a sibling and a new root.
+    assert!(matches!(
+        s.execute("INSERT INTO t SELECT 'x','y' FROM generate_series(1,500) AS g"),
+        Err(Error::SpillLimitExceeded { .. })
+    ));
+    assert!(query_rows(&mut s, "SELECT a FROM t").is_empty());
+    let payload = Value::VarChar("a".repeat(2000));
+    // Exercise both a partial chain and failure after a complete first chain.
+    for value in [Value::VarChar("z".repeat(12000)), payload.clone()] {
+        assert!(matches!(
+            s.execute_params("INSERT INTO t VALUES ($1,$2)", &[value, payload.clone()]),
+            Err(Error::SpillLimitExceeded { .. })
+        ));
+    }
+    s.execute_params(
+        "INSERT INTO t VALUES ($1,NULL)",
+        std::slice::from_ref(&payload),
+    )
+    .unwrap();
+    assert_eq!(query_rows(&mut s, "SELECT a FROM t"), vec![vec![payload]]);
+    drop(s);
+    assert_eq!(db.spill_manager().active_spill_bytes(), 0);
+    assert_clean_resources(&db);
+}

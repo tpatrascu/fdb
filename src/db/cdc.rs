@@ -335,6 +335,7 @@ impl Database {
         slot.acked_commit_ts = snapshot.read_ts;
         slot.bootstrap_pending = true;
         let txn = OwnedTransaction {
+            temp: None,
             db: self.clone(),
             inner: TxnState::new(snapshot, self.cdc.recording_policy()),
         };
@@ -588,6 +589,7 @@ pub(super) fn estimate_delta_row_bytes(values: &[Value]) -> usize {
         total += match value {
             Value::VarChar(s) => s.len(),
             Value::VarBytes(b) => b.len(),
+            Value::List { .. } => crate::types::value_heap_bytes(value),
             _ => 0,
         };
     }

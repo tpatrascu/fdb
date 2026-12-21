@@ -409,3 +409,144 @@ fn prepared_alter_rejects_changed_or_dropped_table() {
         1
     );
 }
+
+#[test]
+fn temporary_catalog_shadows_permanent_relations_without_wal_or_cross_session_plans() {
+    let dir = TestDir::new();
+    let db = dir.open();
+    let mut s = SqlSession::new(db.clone());
+    let mut other = SqlSession::new(db.clone());
+    s.execute_batch("CREATE TABLE t (p BIGINT); INSERT INTO t VALUES (9); CREATE MATERIALIZED VIEW live AS SELECT p FROM t").unwrap();
+    assert!(s.execute("ALTER TABLE t RENAME TO blocked").is_err());
+    let permanent = s.prepare("SELECT p FROM t").unwrap();
+    let capture = s.prepare("ALTER TABLE t ENABLE CDC").unwrap();
+    let before = db.stats().current_lsn;
+    let baseline = db.memory_manager().used_bytes();
+    s.execute_batch(
+        "CREATE TEMP TABLE t (v BIGINT PRIMARY KEY, label TEXT UNIQUE, a BIGINT[]);
+       CREATE TEMP TABLE IF NOT EXISTS t (ignored INT);
+       INSERT INTO t VALUES (1,'one',ARRAY[1,NULL,3]);
+       CREATE TEMPORARY TABLE live (v) AS SELECT v FROM t WITH NO DATA;
+       INSERT INTO live SELECT v FROM t;
+       CREATE INDEX labels ON t(label)",
+    )
+    .unwrap();
+    assert_eq!(
+        rows(s.execute("SELECT v FROM live").unwrap()),
+        vec![vec![Value::Int64(1)]]
+    );
+    assert!(s.execute_prepared(&permanent, &[]).is_err());
+    assert!(s.execute_prepared(&capture, &[]).is_err());
+    let describe = s.prepare("DESCRIBE t").unwrap();
+    assert!(other.execute_prepared(&describe, &[]).is_err());
+    assert_eq!(
+        rows(other.execute_prepared(&permanent, &[]).unwrap()),
+        vec![vec![Value::Int64(9)]]
+    );
+    assert!(rows(s.execute("SHOW TABLES").unwrap()).contains(&vec![
+        Value::VarChar("t".into()),
+        Value::VarChar("TEMPORARY TABLE".into())
+    ]));
+    assert_eq!(
+        rows(s.execute("DESCRIBE t").unwrap())[0][0],
+        Value::VarChar("v".into())
+    );
+    assert_eq!(rows(s.execute("INSERT INTO t VALUES (1,'two',ARRAY[4]) ON CONFLICT (v) DO UPDATE SET label=excluded.label RETURNING v").unwrap()),vec![vec![Value::Int64(1)]]);
+    assert!(matches!(
+        s.execute("CREATE MATERIALIZED VIEW bad AS SELECT v FROM t"),
+        Err(Error::ViewNotIncremental(_))
+    ));
+    assert!(s.execute("ALTER TABLE t ENABLE CDC").is_err());
+    assert!(
+        s.execute("ALTER DATABASE SET CDC CAPTURE TABLES (t)")
+            .is_err()
+    );
+    let prepared = s.prepare("SELECT a[3] FROM t WHERE label='two'").unwrap();
+    assert!(other.execute_prepared(&prepared, &[]).is_err());
+    assert_eq!(
+        rows(s.execute_prepared(&prepared, &[]).unwrap()),
+        vec![vec![Value::Int64(3)]]
+    );
+    assert_eq!(
+        s.execute_prepared_stream(&prepared, &[])
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .num_rows(),
+        1
+    );
+    s.execute("ALTER TABLE t RENAME TO local_data").unwrap();
+    assert!(s.execute_prepared(&prepared, &[]).is_err());
+    assert_eq!(
+        rows(s.execute("SELECT p FROM t").unwrap()),
+        vec![vec![Value::Int64(9)]]
+    );
+    s.execute_batch("DROP TABLE local_data; DROP TABLE live")
+        .unwrap();
+    assert_eq!(db.stats().current_lsn, before);
+    assert_eq!(db.spill_manager().active_file_count(), 0);
+    assert_eq!(db.memory_manager().used_bytes(), baseline);
+}
+
+#[test]
+fn temporary_ddl_dml_rollback_and_commit_actions_restore_rows_and_indexes() {
+    let dir = TestDir::new();
+    let db = dir.open();
+    let mut s = SqlSession::new(db.clone());
+    s.execute_batch(
+        "CREATE TABLE permanent (a BIGINT);
+        BEGIN; CREATE TEMP TABLE doomed AS SELECT 1 AS a; ROLLBACK",
+    )
+    .unwrap();
+    assert!(s.execute("SELECT * FROM doomed").is_err());
+    s.execute_batch("CREATE TEMP TABLE t (k BIGINT PRIMARY KEY, v BIGINT UNIQUE) ON COMMIT PRESERVE ROWS;
+        INSERT INTO t VALUES (1,10),(2,20);
+        BEGIN; INSERT INTO permanent VALUES (1);
+        UPDATE t SET v=30 WHERE k=1; DELETE FROM t WHERE k=2; INSERT INTO t VALUES (3,40);
+        CREATE INDEX ix ON t(v); ALTER TABLE t RENAME TO renamed; TRUNCATE renamed;
+        INSERT INTO renamed VALUES (1,10); DROP TABLE renamed; CREATE TEMP TABLE t (other INT); ROLLBACK").unwrap();
+    let expected = vec![
+        vec![Value::Int64(1), Value::Int64(10)],
+        vec![Value::Int64(2), Value::Int64(20)],
+    ];
+    assert_eq!(
+        rows(s.execute("SELECT * FROM t ORDER BY k").unwrap()),
+        expected
+    );
+    assert!(rows(s.execute("SELECT * FROM permanent").unwrap()).is_empty());
+    assert!(s.execute("INSERT INTO t VALUES (1,11)").is_err());
+    assert!(s.execute("INSERT INTO t VALUES (3,30),(4,20)").is_err());
+    assert_eq!(
+        rows(s.execute("SELECT * FROM t ORDER BY k").unwrap()),
+        expected
+    );
+    s.execute_batch(
+        "BEGIN; CREATE INDEX ix ON t(v); INSERT INTO permanent SELECT k FROM t;
+        CREATE TEMP TABLE empty_on_commit (v BIGINT) ON COMMIT DELETE ROWS;
+        INSERT INTO empty_on_commit SELECT k FROM t;
+        CREATE TEMP TABLE one_tx (v BIGINT) ON COMMIT DROP; INSERT INTO one_tx VALUES (1)",
+    )
+    .unwrap();
+    assert_eq!(
+        rows(s.execute("SELECT v FROM empty_on_commit").unwrap()).len(),
+        2
+    );
+    s.execute("COMMIT").unwrap();
+    assert!(s.execute("SELECT * FROM one_tx").is_err());
+    assert!(rows(s.execute("SELECT * FROM empty_on_commit").unwrap()).is_empty());
+    assert_eq!(rows(s.execute("SELECT * FROM permanent").unwrap()).len(), 2);
+    s.execute_batch("BEGIN; DROP INDEX ix; TRUNCATE t,empty_on_commit; ROLLBACK; DROP INDEX ix")
+        .unwrap();
+    assert_eq!(
+        rows(s.execute("SELECT * FROM t ORDER BY k").unwrap()),
+        expected
+    );
+    s.execute_batch("BEGIN; TRUNCATE t; ALTER TABLE t RENAME TO kept; COMMIT")
+        .unwrap();
+    assert!(rows(s.execute("SELECT * FROM kept").unwrap()).is_empty());
+    s.execute_batch("INSERT INTO kept VALUES(1,1); TRUNCATE kept, permanent")
+        .unwrap();
+    assert!(rows(s.execute("SELECT * FROM kept").unwrap()).is_empty());
+    assert!(rows(s.execute("SELECT * FROM permanent").unwrap()).is_empty());
+}

@@ -429,6 +429,7 @@ impl Database {
         let spill_mgr = Arc::new(SpillManager::open_for_database(
             &dir,
             config.exec.spill_dir.as_deref(),
+            config.exec.max_spill_bytes,
         )?);
 
         let data_path = dir.join("data.pax");
@@ -1023,6 +1024,7 @@ fn find_max_row_id_in_tree(bp: &BufferPool, root: PageId) -> Result<u64> {
 mod cdc;
 use cdc::*;
 mod catalog;
+pub(crate) use catalog::backfill_index;
 mod commit;
 mod view_checkpoint;
 mod view_replication;

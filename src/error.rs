@@ -41,6 +41,11 @@ pub enum Error {
         requested: usize,
         limit: usize,
     },
+    SpillLimitExceeded {
+        requested: u64,
+        active: u64,
+        limit: u64,
+    },
     SpillCorrupt {
         path: PathBuf,
         reason: String,
@@ -195,6 +200,14 @@ impl fmt::Display for Error {
             Error::MemoryLimitExceeded { requested, limit } => write!(
                 f,
                 "execution memory limit exceeded (requested {requested} bytes, limit {limit} bytes)"
+            ),
+            Error::SpillLimitExceeded {
+                requested,
+                active,
+                limit,
+            } => write!(
+                f,
+                "spill limit exceeded: requested {requested} bytes with {active} active (limit {limit})"
             ),
             Error::SpillCorrupt { path, reason } => {
                 write!(f, "corrupt spill file '{}': {reason}", path.display())

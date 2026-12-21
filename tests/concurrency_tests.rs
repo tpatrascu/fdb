@@ -2072,3 +2072,44 @@ fn phase6d_selective_cdc_config_drop_and_compaction_concurrency() {
     drop(reopened);
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn private_temp_trees_and_recursive_scans_share_a_database_with_writers() {
+    use fdb::{SqlResult, SqlSession};
+    let dir = test_dir("session_trees");
+    let db = Arc::new(Database::open(&dir, DbConfig::default()).unwrap());
+    let tid = db
+        .create_table("events", vec![ColumnDef::new("x", DataType::Int64, false)])
+        .unwrap();
+    let barrier = Arc::new(std::sync::Barrier::new(3));
+    thread::scope(|scope| {
+        for start in [1i64, 1001] {
+            let db = db.clone();
+            let barrier = barrier.clone();
+            scope.spawn(move||{
+                let mut s=SqlSession::new(db.clone());
+                s.execute("CREATE TEMP TABLE frontier (v BIGINT PRIMARY KEY)").unwrap();
+                barrier.wait();
+                for offset in 0..10 {
+                    let v=start+offset;
+                    s.execute("TRUNCATE frontier").unwrap();
+                    s.execute_params("INSERT INTO frontier VALUES ($1)",&[Value::Int64(v)]).unwrap();
+                    let SqlResult::Query{rows,..}=s.execute("WITH RECURSIVE p(v) AS (
+                        SELECT v FROM frontier UNION ALL SELECT v+1 FROM p WHERE v<(SELECT MAX(v) FROM frontier)+20
+                    ) SELECT MAX(v),(SELECT COUNT(*) FROM events) FROM p").unwrap() else {panic!()};
+                    assert_eq!(rows[0][0],Value::Int64(v+20));
+                }
+            });
+        }
+        barrier.wait();
+        for n in 0..32 {
+            let mut tx = db.begin_txn();
+            tx.insert(tid, vec![Value::Int64(n)]).unwrap();
+            tx.commit().unwrap();
+        }
+    });
+    assert_eq!(db.spill_manager().active_file_count(), 0);
+    assert_eq!(db.memory_manager().used_bytes(), 0);
+    drop(db);
+    std::fs::remove_dir_all(dir).unwrap();
+}

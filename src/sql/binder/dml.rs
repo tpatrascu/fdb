@@ -1,6 +1,10 @@
 use super::*;
 
-pub(super) fn bind_insert(db: &Database, ins: ast::Insert, keys: &CteKeys) -> Result<BoundInsert> {
+pub(super) fn bind_insert(
+    db: &SessionCatalog<'_>,
+    ins: ast::Insert,
+    keys: &CteKeys,
+) -> Result<BoundInsert> {
     let table_name = match &ins.table {
         ast::TableObject::TableName(obj) => normalize_object_name(obj)?,
         other => {
@@ -268,7 +272,11 @@ fn bind_on_conflict(
     Ok(BoundOnConflict { target, action })
 }
 
-pub(super) fn bind_update(db: &Database, upd: ast::Update, keys: &CteKeys) -> Result<BoundUpdate> {
+pub(super) fn bind_update(
+    db: &SessionCatalog<'_>,
+    upd: ast::Update,
+    keys: &CteKeys,
+) -> Result<BoundUpdate> {
     if !upd.table.joins.is_empty() {
         return Err(Error::SqlPlan(
             "UPDATE with JOIN on the target table is not supported; use UPDATE ... FROM".into(),
@@ -395,7 +403,7 @@ fn extract_update_target_col(
 }
 
 fn bind_update_from(
-    db: &Database,
+    db: &SessionCatalog<'_>,
     keys: &CteKeys,
     target_factor: ast::TableFactor,
     assignments_ast: Vec<ast::Assignment>,
@@ -590,7 +598,11 @@ fn scope_column_at<'a>(scope: &'a Scope<'a>, idx: usize) -> Result<&'a ScopeColu
     )))
 }
 
-pub(super) fn bind_delete(db: &Database, del: ast::Delete, keys: &CteKeys) -> Result<BoundDelete> {
+pub(super) fn bind_delete(
+    db: &SessionCatalog<'_>,
+    del: ast::Delete,
+    keys: &CteKeys,
+) -> Result<BoundDelete> {
     if del.limit.is_some() || !del.order_by.is_empty() {
         return Err(Error::SqlPlan(
             "DELETE with ORDER BY / LIMIT is not supported".into(),
@@ -656,7 +668,7 @@ pub(super) fn bind_delete(db: &Database, del: ast::Delete, keys: &CteKeys) -> Re
 }
 
 fn bind_delete_using(
-    db: &Database,
+    db: &SessionCatalog<'_>,
     keys: &CteKeys,
     target_factor: ast::TableFactor,
     using_tables: Vec<ast::TableWithJoins>,

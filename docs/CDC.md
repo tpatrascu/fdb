@@ -83,6 +83,12 @@ pub enum CdcDdlEvent {
         schema_version: u32,
         column: ColumnDef,
     },
+    RenameTable {
+        table_id: TableId,
+        schema_version: u32,
+        old_name: String,
+        new_name: String,
+    },
     DropTable {
         table_id: TableId,
     },
@@ -108,6 +114,7 @@ pub struct CdcSlot {
 | Column name resolution | Because `ColumnarBlock` embeds column types and nullability (but not names), `CdcReader` ([`reader.rs`](../src/cdc/reader.rs)) resolves Arrow field names in priority order: (1) `local_col_names` tracked from `CreateTable` / `AddColumn` events seen by that reader, (2) `CdcLog::table_column_names(table_id)` populated from the live catalog on `Database::open` / DDL, (3) synthetic fallback names `c0`, `c1`, ... (for example, when replaying history of a table dropped before reopen without having read its `CreateTable` event). |
 | `CdcDdlEvent::CreateTable` | Carries the initial `table_id` and full `TableSchema` (`version == 1`). Logged on both `Database::create_table` and `Database::create_table_with_indexes`. |
 | `CdcDdlEvent::AddColumn` | Carries `table_id`, the incremented `schema_version`, and the appended `ColumnDef` (including `nullable` and optional `default`). Guaranteed to appear at an earlier `commit_ts` than the first `ZSetDelta` bearing the new `schema_version`. |
+| `CdcDdlEvent::RenameTable` | The table ID and row shape stay the same. Update the name and schema version. Slots continue following the ID. |
 | `CdcDdlEvent::DropTable` | Carries only `table_id`. **Emits no `-1` per-row retractions** for surviving rows of the dropped table — consumers must clear their local state for `table_id` upon receiving `DropTable`. |
 | Scope | Ad-hoc readers accept an optional table ID filter. Durable readers bind one immutable subscription and return progress for verified nonmatches. |
 
@@ -115,7 +122,7 @@ pub struct CdcSlot {
 
 ## Check what is logged for every DML and DDL operation
 
-All row mutations go through `TxnState::{insert, update, delete}` ([`db.rs`](../src/db/mod.rs)) and SQL dispatch in [`executor.rs`](../src/sql/executor.rs). All DDL goes through [`db.rs`](../src/db/mod.rs) (outside any explicit SQL transaction).
+All row mutations go through `TxnState::{insert, update, delete}` ([`db.rs`](../src/db/mod.rs)) and SQL dispatch in [`executor.rs`](../src/sql/executor.rs). Temporary tables are outside CDC and cannot be selected in a slot. Permanent DDL goes through [`db.rs`](../src/db/mod.rs) (outside any explicit SQL transaction).
 
 | Operation (SQL or Rust API) | Buffered in `pending_deltas` | Emitted in CDC stream on commit |
 | --- | --- | --- |
@@ -130,7 +137,8 @@ All row mutations go through `TxnState::{insert, update, delete}` ([`db.rs`](../
 | `INSERT ... ON CONFLICT DO UPDATE` (conflict hit, `WHERE` false or null) | Nothing | **Nothing logged** for the skipped row. |
 | `INSERT ... ON CONFLICT DO UPDATE` (conflict hit, `WHERE` true or omitted) | `(old_values, -1)` and `(new_values, +1)` via `txn.update` | Same as `UPDATE` (including zero-weight cancellation if values are unchanged). |
 | `CREATE TABLE` (`create_table` / `create_table_with_indexes`) | N/A (DDL) | Single-entry `CdcBatch` with `txn_id = TxnId::NONE`, `CdcEntry::Ddl(CdcDdlEvent::CreateTable { table_id, schema })` only when the effective recording scope is `CdcRecordingScope::AllTables`. `IF NOT EXISTS` on an existing table emits nothing. |
-| `ALTER TABLE ... ADD COLUMN` (`alter_table_add_column`) | N/A (DDL; only `ADD COLUMN` is supported by `bind_alter_table` in [`binder.rs`](../src/sql/binder/mod.rs)) | Single-entry `CdcBatch` with `txn_id = TxnId::NONE`, `CdcEntry::Ddl(CdcDdlEvent::AddColumn { table_id, schema_version, column })` only when `table_id` is in the effective recording scope. |
+| `ALTER TABLE ... ADD COLUMN` (`alter_table_add_column`) | N/A (DDL) | Single-entry `CdcBatch` with `txn_id = TxnId::NONE`, `CdcEntry::Ddl(CdcDdlEvent::AddColumn { table_id, schema_version, column })` only when `table_id` is in the effective recording scope. |
+| `ALTER TABLE ... RENAME TO` (`rename_table`) | N/A (DDL) | One `RenameTable` event with old and new names and the new schema version if the table is in scope. No row deltas. |
 | `DROP TABLE` (`drop_table`) | N/A (DDL) | Single-entry `CdcBatch` with `txn_id = TxnId::NONE`, `CdcEntry::Ddl(CdcDdlEvent::DropTable { table_id })` only when `table_id` is in the effective recording scope; also strips `table_id` from persisted `CdcConfig` (`capture` and `table_retention`). **No `-1` row retractions.** `IF EXISTS` on a missing table emits nothing. |
 | `DROP MATERIALIZED VIEW` (`drop_view`) | N/A (DDL) | **Not logged** to the CDC stream. Atomically strips any `view_retention` override for the view, joins any async worker before releasing pins, and automatically disables base-table CDC (and reclaims sealed segments) for every source table no longer referenced by another view, active seed, base slot, or explicit `capture` setting. |
 | `CREATE INDEX`, `DROP INDEX`, `CREATE MATERIALIZED VIEW` | N/A | **Not logged** to the CDC stream. |
@@ -323,6 +331,9 @@ impl ExternalSink {
                         });
                         self.tables.insert(*table_id, widened);
                     }
+                }
+                CdcEntry::Ddl(CdcDdlEvent::RenameTable { .. }) => {
+                    // This destination is keyed by stable table ID.
                 }
                 CdcEntry::Ddl(CdcDdlEvent::DropTable { table_id }) => {
                     // DropTable emits no per-row retractions; drop destination table state.

@@ -30,12 +30,6 @@ fn bind_column_def(c: ast::ColumnDef) -> Result<(ColumnDef, Vec<InlineColumnCons
         )));
     }
     let data_type = sql_data_type_to_fdb(&c.data_type)?;
-    if data_type.is_list() {
-        return Err(Error::SqlPlan(format!(
-            "persisted array column '{name}' ({}) is not yet supported",
-            data_type.name()
-        )));
-    }
     let mut nullable = true;
     let mut default = None;
     let mut col_constraints = Vec::new();
@@ -195,16 +189,19 @@ fn extract_index_column_name(ic: &ast::IndexColumn) -> Result<String> {
 }
 
 pub(super) fn bind_create_table(
-    db: &Database,
+    db: &SessionCatalog<'_>,
     ct: ast::CreateTable,
     ctas_aliases: Option<Vec<String>>,
     keys: &CteKeys,
 ) -> Result<BoundStatement> {
-    if ct.temporary {
+    if !ct.temporary && ct.on_commit.is_some() {
         return Err(Error::SqlPlan(
-            "temporary tables are not yet implemented".into(),
+            "ON COMMIT requires a temporary table".into(),
         ));
     }
+    let temporary = ct
+        .temporary
+        .then_some(ct.on_commit.unwrap_or(ast::OnCommit::PreserveRows));
     if ct.or_replace {
         return Err(Error::SqlPlan(
             "CREATE OR REPLACE TABLE is not supported".into(),
@@ -265,15 +262,10 @@ pub(super) fn bind_create_table(
                     i + 1
                 )));
             }
-            if col_meta.data_type.is_list() {
-                return Err(Error::SqlPlan(format!(
-                    "persisted array column '{col_name}' ({}) is not yet supported",
-                    col_meta.data_type.name()
-                )));
-            }
             columns.push(ColumnDef::new(col_name, col_meta.data_type, true));
         }
         return Ok(BoundStatement::CreateTableAs {
+            temporary,
             name,
             columns,
             query: Box::new(query),
@@ -426,6 +418,7 @@ pub(super) fn bind_create_table(
     }
 
     Ok(BoundStatement::CreateTable {
+        temporary,
         name,
         columns,
         indexes,
@@ -433,7 +426,10 @@ pub(super) fn bind_create_table(
     })
 }
 
-pub(super) fn bind_create_index(db: &Database, ci: ast::CreateIndex) -> Result<BoundStatement> {
+pub(super) fn bind_create_index(
+    db: &SessionCatalog<'_>,
+    ci: ast::CreateIndex,
+) -> Result<BoundStatement> {
     if ci.predicate.is_some() {
         return Err(Error::SqlPlan(
             "partial indexes (CREATE INDEX ... WHERE) are not supported".into(),
@@ -502,7 +498,10 @@ pub(super) fn bind_create_index(db: &Database, ci: ast::CreateIndex) -> Result<B
     })
 }
 
-pub(super) fn bind_alter_table(db: &Database, at: ast::AlterTable) -> Result<BoundStatement> {
+pub(super) fn bind_alter_table(
+    db: &SessionCatalog<'_>,
+    at: ast::AlterTable,
+) -> Result<BoundStatement> {
     let table_name = normalize_object_name(&at.name)?;
     let table_id = db.table_id(&table_name)?;
     let schema_version = db.table_schema(table_id)?.version;
@@ -512,7 +511,22 @@ pub(super) fn bind_alter_table(db: &Database, at: ast::AlterTable) -> Result<Bou
         ));
     }
     match at.operations.into_iter().next().unwrap() {
+        ast::AlterTableOperation::RenameTable {
+            table_name: ast::RenameTableNameKind::To(target),
+        } => {
+            let new_name = normalize_object_name(&target)?;
+            Ok(BoundStatement::RenameTable {
+                table_id,
+                schema_version,
+                new_name,
+            })
+        }
         ast::AlterTableOperation::AddColumn { column_def, .. } => {
+            if table_id.is_temp() {
+                return Err(Error::SqlPlan(
+                    "ADD COLUMN on temporary tables is not supported".into(),
+                ));
+            }
             let (column, col_constraints) = bind_column_def(column_def)?;
             if !col_constraints.is_empty() {
                 return Err(Error::SqlPlan(
@@ -532,7 +546,7 @@ pub(super) fn bind_alter_table(db: &Database, at: ast::AlterTable) -> Result<Bou
     }
 }
 
-pub(super) fn bind_truncate(db: &Database, tr: ast::Truncate) -> Result<BoundStatement> {
+pub(super) fn bind_truncate(db: &SessionCatalog<'_>, tr: ast::Truncate) -> Result<BoundStatement> {
     if tr.partitions.is_some() {
         return Err(Error::SqlPlan(
             "TRUNCATE ... PARTITION is not supported".into(),

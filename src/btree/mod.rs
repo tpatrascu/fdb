@@ -224,8 +224,8 @@ pub fn init_empty_table_root(
     schema: &TableSchema,
     avg_varlen_budget: u32,
 ) -> Result<PageId> {
-    let root_id = bp.disk().allocate_page()?;
     let layout = PaxLayout::compute(bp.page_size(), schema, avg_varlen_budget)?;
+    let root_id = bp.disk().allocate_page()?;
     let mut buf = PageBuf::new(bp.page_size());
     buf.with_mut(|b| {
         PaxLeafMut::init(
@@ -241,13 +241,10 @@ pub fn init_empty_table_root(
         );
         stamp_page_checksum(b);
     });
-    let lsn = bp.wal().append(
-        TxnId::NONE,
-        WalRecord::PageImage {
-            page_id: root_id,
-            image: buf.as_slice().to_vec(),
-        },
-    )?;
+    let lsn = bp.append_wal(TxnId::NONE, || WalRecord::PageImage {
+        page_id: root_id,
+        image: buf.as_slice().to_vec(),
+    })?;
     buf.with_mut(|b| {
         PageHeader::write_lsn(b, lsn);
         stamp_page_checksum(b);
@@ -704,21 +701,18 @@ fn publish_compacted_leaf(
     // Ascending and unique is the record encoding's contract.
     retired_overflow.sort_unstable();
     retired_overflow.dedup();
-    let lsn = bp.wal().append_buffered(
-        TxnId::NONE,
-        WalRecord::LeafCompaction {
-            table_id,
-            page_id,
-            image: compacted.as_slice().to_vec(),
-            retired_overflow: retired_overflow.clone(),
-        },
-    )?;
+    let lsn = bp.append_wal_buffered(TxnId::NONE, || WalRecord::LeafCompaction {
+        table_id,
+        page_id,
+        image: compacted.as_slice().to_vec(),
+        retired_overflow: retired_overflow.clone(),
+    })?;
     if !retired_overflow.is_empty() {
         // Reclamation needs this record durable anyway (it frees pages the log must already
         // describe as retired), so paying for it here costs no extra sync and keeps a WAL
         // failure determinate. A compaction that retires nothing stays out of the sync path
         // entirely rather than turning every vacuumed leaf into an `fdatasync`.
-        bp.wal().sync_up_to(lsn)?;
+        bp.sync_wal_up_to(lsn)?;
     }
     compacted.with_mut(|b| {
         PageHeader::write_lsn(b, lsn);
@@ -740,6 +734,7 @@ fn row_has_overflow(page_size: usize, schema: &TableSchema, values: &[Value]) ->
         match val {
             Value::VarChar(s) => s.len() > ovf,
             Value::VarBytes(b) => b.len() > ovf,
+            Value::List { values, .. } => crate::page::list::packed_len(values) > ovf,
             _ => false,
         }
     })
@@ -821,38 +816,39 @@ fn log_inserted_slot(
 ) -> Result<()> {
     if row_has_overflow(bp.page_size(), schema, values) {
         // Log undo anchor with txn_id first, then full page image with exact overflow VarSlot pointers.
-        let _undo_lsn = bp.wal().append(
-            txn_id,
-            WalRecord::InsertSlot {
-                table_id,
-                page_id,
-                slot,
-                row_id,
-                values: Vec::new(),
-            },
-        )?;
-        let img_lsn = bp.wal().append(
-            TxnId::NONE,
-            WalRecord::PageImage {
-                page_id,
-                image: guard.to_vec(),
-            },
-        )?;
+        let _undo_lsn = bp.append_wal(txn_id, || WalRecord::InsertSlot {
+            table_id,
+            page_id,
+            slot,
+            row_id,
+            values: Vec::new(),
+        })?;
+        let img_lsn = bp.append_wal(TxnId::NONE, || WalRecord::PageImage {
+            page_id,
+            image: guard.to_vec(),
+        })?;
         guard.set_lsn(img_lsn);
     } else {
-        let lsn = bp.wal().append(
-            txn_id,
-            WalRecord::InsertSlot {
-                table_id,
-                page_id,
-                slot,
-                row_id,
-                values: values.to_vec(),
-            },
-        )?;
+        let lsn = bp.append_wal(txn_id, || WalRecord::InsertSlot {
+            table_id,
+            page_id,
+            slot,
+            row_id,
+            values: values.to_vec(),
+        })?;
         guard.set_lsn(lsn);
     }
     Ok(())
+}
+
+// Only a full leaf warrants a retry. In particular a rejected overflow allocation
+// must return to the transaction without attempting a compaction or split.
+fn slot_if_fits(result: Result<u16>) -> Result<Option<u16>> {
+    match result {
+        Ok(slot) => Ok(Some(slot)),
+        Err(Error::PageFull { .. }) => Ok(None),
+        Err(err) => Err(err),
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -878,7 +874,7 @@ fn insert_row_under_smo_write(
                 let mut leaf = PaxLeafMut::open(b)?;
                 leaf.insert_row(schema, row_id, txn_id, values, &mut ovf)
             });
-            if let Ok(slot) = direct {
+            if let Some(slot) = slot_if_fits(direct)? {
                 log_inserted_slot(
                     bp,
                     &mut guard,
@@ -962,7 +958,7 @@ fn insert_row_under_smo_write(
                     let mut leaf = PaxLeafMut::open(b)?;
                     leaf.insert_row(schema, row_id, txn_id, values, &mut ovf)
                 });
-                if let Ok(slot) = after_compact {
+                if let Some(slot) = slot_if_fits(after_compact)? {
                     log_inserted_slot(
                         bp,
                         &mut guard,
@@ -984,7 +980,8 @@ fn insert_row_under_smo_write(
         }
 
         // Step 2: Leaf is still full after vacuum/compaction -> split the PAX leaf page!
-        let right_page_id = bp.disk().allocate_page()?;
+        let mut allocations = bp.disk().split_pages();
+        let right_page_id = allocations.allocate()?;
         // The hint sweeper does not take the SMO lock. Keep these leaf latches from snapshot
         // through installation so a late hint stamp cannot be overwritten by a stale image.
         let mut left_guard = bp.fetch_write(leaf_id)?;
@@ -1028,15 +1025,14 @@ fn insert_row_under_smo_write(
             split_key,
             right_page_id,
             &mut pages,
+            &mut allocations,
         )?;
-        let split_lsn = bp.wal().append(
-            TxnId::NONE,
-            WalRecord::TreeSplit {
-                table_id: table.table_id,
-                new_root,
-                pages: pages.iter().map(|(id, buf)| (*id, buf.to_vec())).collect(),
-            },
-        )?;
+        allocations.publish();
+        let split_lsn = bp.append_wal(TxnId::NONE, || WalRecord::TreeSplit {
+            table_id: table.table_id,
+            new_root,
+            pages: pages.iter().map(|(id, buf)| (*id, buf.to_vec())).collect(),
+        })?;
         for (page_id, mut buf) in pages {
             buf.with_mut(|bytes| {
                 PageHeader::write_lsn(bytes, split_lsn);
@@ -1065,6 +1061,7 @@ fn insert_row_under_smo_write(
 }
 
 /// Stage the routing changes for the split before writing any of them to the WAL.
+#[allow(clippy::too_many_arguments)]
 fn plan_parent_insert(
     bp: &BufferPool,
     table: &TableHandle,
@@ -1073,6 +1070,7 @@ fn plan_parent_insert(
     mut key: RowId,
     mut right_child: PageId,
     pages: &mut Vec<(PageId, PageBuf)>,
+    allocations: &mut crate::storage::disk::SplitPages<'_>,
 ) -> Result<PageId> {
     let mut level = 1u16;
     for &parent_id in path.iter().rev() {
@@ -1086,7 +1084,7 @@ fn plan_parent_insert(
             return Ok(PageId::NONE);
         }
 
-        let new_right_id = bp.disk().allocate_page()?;
+        let new_right_id = allocations.allocate()?;
         let (promoted, left, right) =
             internal.split_with_insert(new_right_id, key, right_child, Lsn::ZERO)?;
         pages.extend([(parent_id, left), (new_right_id, right)]);
@@ -1096,7 +1094,7 @@ fn plan_parent_insert(
         level += 1;
     }
 
-    let new_root_id = bp.disk().allocate_page()?;
+    let new_root_id = allocations.allocate()?;
     let mut root = PageBuf::new(bp.page_size());
     root.with_mut(|buf| {
         BTreeInternalMut::init(
@@ -1177,18 +1175,15 @@ pub fn update_row(
                 leaf.update_in_place(&schema, found_slot, updates, &mut ovf_writer)
             });
             if inplace_res.is_ok() {
-                let lsn = bp.wal().append(
-                    snap.own_txn_id,
-                    WalRecord::UpdateColumns {
-                        table_id: table.table_id,
-                        page_id: leaf_id,
-                        slot: found_slot,
-                        updates: updates
-                            .iter()
-                            .map(|(col, value)| (*col as u16, value.clone()))
-                            .collect(),
-                    },
-                )?;
+                let lsn = bp.append_wal(snap.own_txn_id, || WalRecord::UpdateColumns {
+                    table_id: table.table_id,
+                    page_id: leaf_id,
+                    slot: found_slot,
+                    updates: updates
+                        .iter()
+                        .map(|(col, value)| (*col as u16, value.clone()))
+                        .collect(),
+                })?;
                 guard.set_lsn(lsn);
                 return Ok(Some(UpdateOutcome {
                     page_id: leaf_id,
@@ -1207,15 +1202,12 @@ pub fn update_row(
             leaf.mark_deleted(found_slot, snap.own_txn_id);
             Ok(())
         })?;
-        let del_lsn = bp.wal().append(
-            snap.own_txn_id,
-            WalRecord::MarkDeleted {
-                table_id: table.table_id,
-                page_id: leaf_id,
-                slot: found_slot,
-                xmax: snap.own_txn_id,
-            },
-        )?;
+        let del_lsn = bp.append_wal(snap.own_txn_id, || WalRecord::MarkDeleted {
+            table_id: table.table_id,
+            page_id: leaf_id,
+            slot: found_slot,
+            xmax: snap.own_txn_id,
+        })?;
         guard.set_lsn(del_lsn);
 
         // Fast path B: Try inserting the new MVCC version into the SAME leaf while still latched!
@@ -1224,7 +1216,7 @@ pub fn update_row(
             let mut leaf = PaxLeafMut::open(b)?;
             leaf.insert_row(&schema, row_id, snap.own_txn_id, &new_vals, &mut ovf_writer)
         });
-        if let Ok(new_slot) = same_page_ins {
+        if let Some(new_slot) = slot_if_fits(same_page_ins)? {
             log_inserted_slot(
                 bp,
                 &mut guard,
@@ -1307,15 +1299,12 @@ pub fn delete_row(
         leaf.mark_deleted(found_slot, snap.own_txn_id);
         Ok(())
     })?;
-    let lsn = bp.wal().append(
-        snap.own_txn_id,
-        WalRecord::MarkDeleted {
-            table_id: table.table_id,
-            page_id: leaf_id,
-            slot: found_slot,
-            xmax: snap.own_txn_id,
-        },
-    )?;
+    let lsn = bp.append_wal(snap.own_txn_id, || WalRecord::MarkDeleted {
+        table_id: table.table_id,
+        page_id: leaf_id,
+        slot: found_slot,
+        xmax: snap.own_txn_id,
+    })?;
     guard.set_lsn(lsn);
 
     Ok(Some(DeleteOutcome {

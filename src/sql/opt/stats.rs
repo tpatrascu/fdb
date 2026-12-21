@@ -53,7 +53,18 @@ pub struct IndexProbe<'a> {
 const OPEN_RANGE_SHARE: f64 = 1.0 / 3.0;
 const CLOSED_RANGE_SHARE: f64 = 0.005;
 
+use crate::sql::temp_store::SessionCatalog;
+
 impl TableStatsProvider for Database {
+    fn table_stats(&self, id: TableId) -> Option<TableStats> {
+        SessionCatalog::permanent(self).table_stats(id)
+    }
+    fn index_matches(&self, index: &IndexDef, probe: &IndexProbe<'_>) -> Option<f64> {
+        SessionCatalog::permanent(self).index_matches(index, probe)
+    }
+}
+
+impl TableStatsProvider for SessionCatalog<'_> {
     fn table_stats(&self, table_id: TableId) -> Option<TableStats> {
         let schema = self.table_schema(table_id).ok()?;
         let indexes = self.list_indexes(table_id).unwrap_or_default();
@@ -66,7 +77,11 @@ impl TableStatsProvider for Database {
                 )
             })
             .unwrap_or((100.0, 1.0));
-        let pool_pages = self.stats().buffer_pool.capacity_pages as f64;
+        let pool_pages = if table_id.is_temp() {
+            self.temp?.bp.stats().capacity_pages
+        } else {
+            self.stats().buffer_pool.capacity_pages
+        } as f64;
         let avg_row_bytes: usize = schema
             .columns
             .iter()

@@ -64,12 +64,14 @@ pub enum BoundRetentionAction {
 pub enum BoundStatement {
     Query(BoundQuery),
     CreateTable {
+        temporary: Option<sqlparser::ast::OnCommit>,
         name: String,
         columns: Vec<ColumnDef>,
         indexes: Vec<BoundTableIndexSpec>,
         if_not_exists: bool,
     },
     CreateTableAs {
+        temporary: Option<sqlparser::ast::OnCommit>,
         name: String,
         columns: Vec<ColumnDef>,
         query: Box<BoundQuery>,
@@ -78,6 +80,11 @@ pub enum BoundStatement {
     },
     Truncate {
         tables: Vec<String>,
+    },
+    RenameTable {
+        table_id: TableId,
+        new_name: String,
+        schema_version: u32,
     },
     AlterTableAddColumn {
         table_name: String,

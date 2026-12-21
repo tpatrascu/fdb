@@ -9,6 +9,7 @@ use std::sync::{Arc, Mutex, Weak};
 use arrow_array::RecordBatch;
 use arrow_schema::{Field, Schema, SchemaRef};
 
+use super::temp_store::{SessionCatalog, SessionTempStore, TempTxnJournal};
 use crate::cdc::{CdcCaptureMode, CdcConfig, CdcRecordingScope, CdcRetentionOverride};
 use crate::db::{Database, OwnedTransaction};
 use crate::dbsp::view::MaterializedView;
@@ -340,8 +341,43 @@ fn align_batch_schema(batch: ExecBatch, target_schema: &SchemaRef) -> Result<Exe
     ))
 }
 
+fn begin_session_txn(db: &Arc<Database>, temp: Option<&Arc<SessionTempStore>>) -> OwnedTransaction {
+    let mut txn = db.begin_owned_txn();
+    txn.attach_temp(temp);
+    txn
+}
+
+fn temp_statement(
+    db: &Arc<Database>,
+    store: &Arc<SessionTempStore>,
+    active: &mut Option<OwnedTransaction>,
+    tag: &str,
+    run: impl FnOnce(&mut OwnedTransaction) -> Result<()>,
+) -> Result<SqlResult> {
+    if let Some(txn) = active {
+        txn.write_statement(run)?;
+    } else {
+        let mut txn = begin_session_txn(db, Some(store));
+        run(&mut txn)?;
+        txn.commit()?;
+    }
+    Ok(SqlResult::CommandOk { tag: tag.into() })
+}
+
 pub fn execute_plan(
     db: &Arc<Database>,
+    active_txn: &mut Option<OwnedTransaction>,
+    settings: &mut SessionSettings,
+    plan: &PhysicalPlan,
+    params: &[Value],
+    last_stats: &mut ExecutionStats,
+) -> Result<SqlResult> {
+    execute_session_plan(db, None, active_txn, settings, plan, params, last_stats)
+}
+
+pub(crate) fn execute_session_plan(
+    db: &Arc<Database>,
+    temp: Option<&Arc<SessionTempStore>>,
     active_txn: &mut Option<OwnedTransaction>,
     settings: &mut SessionSettings,
     plan: &PhysicalPlan,
@@ -353,7 +389,7 @@ pub fn execute_plan(
     ));
     let res = {
         let _stmt_guard = crate::exec::xxh3::StatementExecGuard::enter(&stmt_state);
-        execute_plan_inner(db, active_txn, settings, plan, params, last_stats)
+        execute_plan_inner(db, temp, active_txn, settings, plan, params, last_stats)
     };
     if res.is_ok()
         && let Some(seed) = stmt_state.take_pending_seed()
@@ -365,12 +401,17 @@ pub fn execute_plan(
 
 fn execute_plan_inner(
     db: &Arc<Database>,
+    temp: Option<&Arc<SessionTempStore>>,
     active_txn: &mut Option<OwnedTransaction>,
     settings: &mut SessionSettings,
     plan: &PhysicalPlan,
     params: &[Value],
     last_stats: &mut ExecutionStats,
 ) -> Result<SqlResult> {
+    let catalog = SessionCatalog {
+        db,
+        temp: temp.map(Arc::as_ref),
+    };
     *last_stats = ExecutionStats::default();
     if !matches!(plan, PhysicalPlan::RollbackTxn)
         && let Some(txn) = active_txn.as_ref()
@@ -385,7 +426,7 @@ fn execute_plan_inner(
                     "transaction is already active (nested transactions are not supported)".into(),
                 ));
             }
-            *active_txn = Some(db.begin_owned_txn());
+            *active_txn = Some(begin_session_txn(db, temp));
             settings.enter_txn();
             Ok(SqlResult::CommandOk {
                 tag: "BEGIN".into(),
@@ -460,6 +501,14 @@ fn execute_plan_inner(
         }
         PhysicalPlan::ShowTables => {
             let mut rows = Vec::new();
+            if let Some(store) = temp {
+                for name in store.names() {
+                    rows.push(vec![
+                        Value::VarChar(name),
+                        Value::VarChar("TEMPORARY TABLE".into()),
+                    ]);
+                }
+            }
             for t in db.list_tables() {
                 rows.push(vec![Value::VarChar(t), Value::VarChar("TABLE".into())]);
             }
@@ -478,8 +527,8 @@ fn execute_plan_inner(
             })
         }
         PhysicalPlan::DescribeTable { name } => {
-            if let Ok(tid) = db.table_id(name) {
-                let schema = db.table_schema(tid)?;
+            if let Ok(tid) = catalog.table_id(name) {
+                let schema = catalog.table_schema(tid)?;
                 let mut rows = Vec::with_capacity(schema.columns.len());
                 for c in &schema.columns {
                     rows.push(vec![
@@ -527,8 +576,106 @@ fn execute_plan_inner(
             Err(Error::TableNotFound(name.clone()))
         }
 
-        // --- DDL & Maintenance (must run outside open transaction) ---
+        // Session DDL shares the local transaction and may run inside BEGIN.
         PhysicalPlan::CreateTable {
+            temporary: Some(action),
+            name,
+            columns,
+            if_not_exists,
+            ..
+        }
+        | PhysicalPlan::CreateTableAs {
+            temporary: Some(action),
+            name,
+            columns,
+            if_not_exists,
+            ..
+        } => {
+            let store = temp
+                .ok_or_else(|| Error::SqlExec("temporary tables require a SQL session".into()))?;
+            if store.id(name).is_some() {
+                if *if_not_exists {
+                    return Ok(SqlResult::CommandOk {
+                        tag: "CREATE TABLE".into(),
+                    });
+                }
+                return Err(Error::TableAlreadyExists(name.clone()));
+            }
+            temp_statement(db, store, active_txn, "CREATE TABLE", |txn| {
+                let indexes = match plan {
+                    PhysicalPlan::CreateTable { indexes, .. } => indexes.as_slice(),
+                    _ => &[],
+                };
+                let id = txn
+                    .temp_ddl()
+                    .0
+                    .create(store, name, columns, indexes, *action)?;
+                if let PhysicalPlan::CreateTableAs {
+                    plan,
+                    with_data: true,
+                    ..
+                } = plan
+                {
+                    // The source is already bound to distinct IDs. Pull one batch at a time
+                    // so materializing a temporary relation need not keep its rows in RAM.
+                    let stats = AtomicExecutionStats::default();
+                    let cancelled = AtomicBool::new(false);
+                    let config = settings.effective_exec_config(&db.config().exec);
+                    let memory =
+                        settings.effective_memory_manager(db.memory_manager(), &db.config().exec);
+                    let query_id = db.spill_manager().alloc_query_id();
+                    let mut stream = None;
+                    loop {
+                        let ctx = ExecContext::new_with_session(
+                            db,
+                            txn,
+                            params,
+                            &config,
+                            &stats,
+                            &cancelled,
+                            query_id,
+                            memory.clone(),
+                            settings.exec_settings(),
+                        );
+                        if stream.is_none() {
+                            stream = Some(open_pipeline_plan_stream(plan, &ctx)?);
+                        }
+                        let Some(batch) = stream.as_mut().unwrap().next_batch(&ctx)? else {
+                            break;
+                        };
+                        let mut rows = Vec::new();
+                        batch.append_rows(&mut rows)?;
+                        drop(batch);
+                        for row in rows {
+                            let values = row
+                                .into_iter()
+                                .zip(columns)
+                                .map(|(v, c)| coerce_value(v, c.data_type))
+                                .collect::<Result<Vec<_>>>()?;
+                            txn.insert(id, values)?;
+                        }
+                    }
+                    *last_stats = stats.snapshot();
+                }
+                Ok(())
+            })
+        }
+        PhysicalPlan::RenameTable { table_id, new_name } => {
+            if table_id.is_temp() {
+                let store = temp.ok_or(Error::TableIdNotFound(*table_id))?;
+                return temp_statement(db, store, active_txn, "ALTER TABLE", |txn| {
+                    txn.temp_ddl().0.rename(store, *table_id, new_name)
+                });
+            }
+            ensure_no_open_txn(active_txn, "ALTER TABLE")?;
+            db.rename_table(*table_id, new_name.clone())?;
+            Ok(SqlResult::CommandOk {
+                tag: "ALTER TABLE".into(),
+            })
+        }
+        // Permanent DDL runs outside an explicit transaction.
+        PhysicalPlan::CreateTable {
+            temporary: None,
             name,
             columns,
             indexes,
@@ -569,6 +716,7 @@ fn execute_plan_inner(
             })
         }
         PhysicalPlan::CreateTableAs {
+            temporary: None,
             name,
             columns,
             plan,
@@ -599,7 +747,7 @@ fn execute_plan_inner(
             // Materialize the query first under a read-only snapshot so query errors leave no
             // partial table and no read transaction overlaps with table creation DDL.
             let (raw_rows, stats) = {
-                let guard = ReadOnlyGuard::new(db.begin_owned_txn());
+                let guard = ReadOnlyGuard::new(begin_session_txn(db, temp));
                 let res = run_pipeline_to_rows(db, guard.require_txn()?, settings, plan, params);
                 let pair = res?;
                 guard.finish()?;
@@ -628,7 +776,7 @@ fn execute_plan_inner(
 
             let tid = db.create_table(name.clone(), columns.clone())?;
             if !coerced_rows.is_empty() {
-                let mut txn = db.begin_owned_txn();
+                let mut txn = begin_session_txn(db, temp);
                 let insert_res: Result<()> = (|| {
                     for row in coerced_rows {
                         txn.insert(tid, row)?;
@@ -658,6 +806,33 @@ fn execute_plan_inner(
             })
         }
         PhysicalPlan::Truncate { tables } => {
+            if let Some(store) = temp {
+                let (local, permanent): (Vec<_>, Vec<_>) =
+                    tables.iter().cloned().partition(|n| store.id(n).is_some());
+                if !local.is_empty() {
+                    let stage = |journal: &mut TempTxnJournal| -> Result<()> {
+                        for name in local {
+                            journal.truncate(store, store.id(&name).unwrap())?;
+                        }
+                        Ok(())
+                    };
+                    if permanent.is_empty() {
+                        return temp_statement(db, store, active_txn, "TRUNCATE TABLE", |txn| {
+                            stage(txn.temp_ddl().0)
+                        });
+                    }
+                    // Permanent truncate requires quiescence. Stage reversible local changes
+                    // without opening a permanent snapshot that would block our own DDL.
+                    ensure_no_open_txn(active_txn, "TRUNCATE")?;
+                    let mut journal = TempTxnJournal::default();
+                    let result = stage(&mut journal).and_then(|_| db.truncate_tables(&permanent));
+                    journal.finish(store, result.is_ok())?;
+                    result?;
+                    return Ok(SqlResult::CommandOk {
+                        tag: "TRUNCATE TABLE".into(),
+                    });
+                }
+            }
             ensure_no_open_txn(active_txn, "TRUNCATE")?;
             db.truncate_tables(tables)?;
             Ok(SqlResult::CommandOk {
@@ -672,6 +847,21 @@ fn execute_plan_inner(
             if_not_exists,
             ..
         } => {
+            if table_id.is_temp() {
+                let store = temp.ok_or(Error::TableIdNotFound(*table_id))?;
+                if store.named_index(name).is_some() {
+                    if *if_not_exists {
+                        return Ok(SqlResult::CommandOk {
+                            tag: "CREATE INDEX".into(),
+                        });
+                    }
+                    return Err(Error::IndexAlreadyExists(name.clone()));
+                }
+                return temp_statement(db, store, active_txn, "CREATE INDEX", |txn| {
+                    let (ddl, snap) = txn.temp_ddl();
+                    ddl.create_index(store, snap, *table_id, name, column_indices, *unique)
+                });
+            }
             ensure_no_open_txn(active_txn, "CREATE INDEX")?;
             if db.index_exists(name) {
                 if *if_not_exists {
@@ -687,6 +877,13 @@ fn execute_plan_inner(
             })
         }
         PhysicalPlan::DropIndex { name, if_exists } => {
+            if let Some(store) = temp
+                && let Some(idx) = store.named_index(name)
+            {
+                return temp_statement(db, store, active_txn, "DROP INDEX", |txn| {
+                    txn.temp_ddl().0.drop_index(store, idx)
+                });
+            }
             ensure_no_open_txn(active_txn, "DROP INDEX")?;
             if !db.index_exists(name) {
                 if *if_exists {
@@ -704,14 +901,14 @@ fn execute_plan_inner(
         PhysicalPlan::ShowIndexes { table_name } => {
             let defs = match table_name {
                 Some(tname) => {
-                    let tid = db.table_id(tname)?;
-                    db.list_indexes(tid)?
+                    let tid = catalog.table_id(tname)?;
+                    catalog.list_indexes(tid)?
                 }
-                None => db.all_indexes(),
+                None => catalog.all_indexes(),
             };
             let mut rows = Vec::with_capacity(defs.len());
             for def in defs {
-                let schema = db.table_schema(def.table_id)?;
+                let schema = catalog.table_schema(def.table_id)?;
                 let col_names: Vec<&str> = def
                     .column_indices
                     .iter()
@@ -1061,6 +1258,14 @@ fn execute_plan_inner(
             })
         }
         PhysicalPlan::DropTable { name, if_exists } => {
+            if let Some(store) = temp
+                && let Some(id) = store.id(name)
+            {
+                return temp_statement(db, store, active_txn, "DROP TABLE", |txn| {
+                    txn.temp_ddl().0.drop_table(store, id);
+                    Ok(())
+                });
+            }
             ensure_no_open_txn(active_txn, "DROP TABLE")?;
             if !db.table_exists(name) {
                 if *if_exists {
@@ -1114,8 +1319,17 @@ fn execute_plan_inner(
             ensure_no_open_txn(active_txn, "VACUUM")?;
             match table_name {
                 Some(name) => {
-                    let tid = db.table_id(name)?;
-                    let stats = db.vacuum(tid)?;
+                    let tid = catalog.table_id(name)?;
+                    let stats = if tid.is_temp() {
+                        let store = temp.ok_or(Error::TableIdNotFound(tid))?;
+                        crate::btree::vacuum_table(
+                            &store.bp,
+                            &store.txn_mgr,
+                            store.table(tid)?.as_ref(),
+                        )?
+                    } else {
+                        db.vacuum(tid)?
+                    };
                     Ok(SqlResult::CommandOk {
                         tag: format!(
                             "VACUUM (pages={}, reclaimed={}, compacted={})",
@@ -1149,7 +1363,7 @@ fn execute_plan_inner(
             if let Some(txn) = active_txn.as_ref() {
                 execute_read_plan(db, txn, settings, plan, params, last_stats)
             } else {
-                let guard = ReadOnlyGuard::new(db.begin_owned_txn());
+                let guard = ReadOnlyGuard::new(begin_session_txn(db, temp));
                 let res =
                     execute_read_plan(db, guard.require_txn()?, settings, plan, params, last_stats);
                 if res.is_ok() {
@@ -1173,7 +1387,7 @@ fn execute_plan_inner(
                     execute_write_plan(db, txn, settings, plan, params, last_stats)
                 })
             } else {
-                let mut txn = db.begin_owned_txn();
+                let mut txn = begin_session_txn(db, temp);
                 let res = execute_write_plan(db, &mut txn, settings, plan, params, last_stats);
                 match res {
                     Ok(result) => {
@@ -1243,6 +1457,20 @@ pub fn execute_plan_stream<'a>(
     params: &[Value],
     cancel: CancelToken,
 ) -> Result<SqlBatchStream<'a>> {
+    execute_session_stream(db, None, active_txn, settings, plan, stamps, params, cancel)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn execute_session_stream<'a>(
+    db: &Arc<Database>,
+    temp: Option<&Arc<SessionTempStore>>,
+    active_txn: &'a Option<OwnedTransaction>,
+    settings: &SessionSettings,
+    plan: &PhysicalPlan,
+    stamps: PreparedStamps,
+    params: &[Value],
+    cancel: CancelToken,
+) -> Result<SqlBatchStream<'a>> {
     if let Some(txn) = active_txn.as_ref() {
         txn.ensure_active()?;
     }
@@ -1261,7 +1489,7 @@ pub fn execute_plan_stream<'a>(
         } => {
             let txn = match active_txn.as_ref() {
                 Some(t) => StreamTxn::Borrowed(t),
-                None => StreamTxn::Owned(Box::new(ReadOnlyGuard::new(db.begin_owned_txn()))),
+                None => StreamTxn::Owned(Box::new(ReadOnlyGuard::new(begin_session_txn(db, temp)))),
             };
             let stats = AtomicExecutionStats::default();
             let inner = {
@@ -1302,7 +1530,7 @@ pub fn execute_plan_stream<'a>(
         PhysicalPlan::PointGet { .. } => {
             let mut txn = match active_txn.as_ref() {
                 Some(t) => StreamTxn::Borrowed(t),
-                None => StreamTxn::Owned(Box::new(ReadOnlyGuard::new(db.begin_owned_txn()))),
+                None => StreamTxn::Owned(Box::new(ReadOnlyGuard::new(begin_session_txn(db, temp)))),
             };
             let mut stats_val = ExecutionStats::default();
             let SqlResult::Query { columns, rows } = execute_read_plan(
@@ -1378,8 +1606,9 @@ pub fn execute_plan_stream<'a>(
             let mut no_txn = None;
             let mut cloned_settings = settings.clone();
             let mut ignored_stats = ExecutionStats::default();
-            let SqlResult::Query { columns, rows } = execute_plan(
+            let SqlResult::Query { columns, rows } = execute_session_plan(
                 db,
+                temp,
                 &mut no_txn,
                 &mut cloned_settings,
                 plan,
@@ -1690,7 +1919,6 @@ fn execute_write_plan(
                 }
                 let values = build_insert_row(schema, col_mapping, &evaled)?;
                 execute_insert_or_upsert_row(
-                    db,
                     txn,
                     *table_id,
                     schema,
@@ -1723,7 +1951,6 @@ fn execute_write_plan(
             for src in src_rows {
                 let values = build_insert_row(schema, col_mapping, &src)?;
                 execute_insert_or_upsert_row(
-                    db,
                     txn,
                     *table_id,
                     schema,
@@ -2009,7 +2236,6 @@ fn execute_write_plan(
 
 #[allow(clippy::too_many_arguments)]
 fn execute_insert_or_upsert_row(
-    db: &Database,
     txn: &mut OwnedTransaction,
     table_id: crate::types::TableId,
     schema: &TableSchema,
@@ -2040,7 +2266,7 @@ fn execute_insert_or_upsert_row(
         }
         BoundConflictTarget::AnyUnique => {
             let mut found = None;
-            for idx in db.list_indexes(table_id)? {
+            for idx in txn.catalog().list_indexes(table_id)? {
                 if !idx.unique {
                     continue;
                 }

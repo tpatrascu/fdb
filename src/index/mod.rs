@@ -104,13 +104,10 @@ fn init_empty_index_root_at(
         stamp_page_checksum(b);
         Ok(())
     })?;
-    let lsn = bp.wal().append(
-        TxnId::NONE,
-        WalRecord::PageImage {
-            page_id: root_id,
-            image: buf.as_slice().to_vec(),
-        },
-    )?;
+    let lsn = bp.append_wal(TxnId::NONE, || WalRecord::PageImage {
+        page_id: root_id,
+        image: buf.as_slice().to_vec(),
+    })?;
     buf.with_mut(|b| {
         PageHeader::write_lsn(b, lsn);
         stamp_page_checksum(b);
@@ -124,14 +121,11 @@ fn init_empty_index_root_at(
 /// never reached the durable catalog.
 pub fn begin_index_build(bp: &BufferPool, table_id: TableId, index_id: IndexId) -> Result<PageId> {
     let root_id = bp.disk().allocate_page()?;
-    bp.wal().append(
-        TxnId::NONE,
-        WalRecord::IndexBuildBegin {
-            table_id,
-            index_id,
-            root_page_id: root_id,
-        },
-    )?;
+    bp.append_wal(TxnId::NONE, || WalRecord::IndexBuildBegin {
+        table_id,
+        index_id,
+        root_page_id: root_id,
+    })?;
     init_empty_index_root_at(bp, table_id, index_id, root_id)?;
     Ok(root_id)
 }
@@ -198,15 +192,12 @@ pub fn index_insert(
                 });
             }
             Ok(true) => {
-                let lsn = bp.wal().append(
-                    TxnId::NONE,
-                    WalRecord::IndexInsert {
-                        table_id: index.table_id(),
-                        index_id: index.index_id(),
-                        page_id: leaf_id,
-                        key: entry_key.to_vec(),
-                    },
-                )?;
+                let lsn = bp.append_wal(TxnId::NONE, || WalRecord::IndexInsert {
+                    table_id: index.table_id(),
+                    index_id: index.index_id(),
+                    page_id: leaf_id,
+                    key: entry_key.to_vec(),
+                })?;
                 guard.set_lsn(lsn);
                 return Ok(IndexInsertOutcome {
                     inserted: true,
@@ -245,15 +236,12 @@ fn insert_under_smo_write(
                 });
             }
             Ok(true) => {
-                let lsn = bp.wal().append(
-                    TxnId::NONE,
-                    WalRecord::IndexInsert {
-                        table_id: index.table_id(),
-                        index_id: index.index_id(),
-                        page_id: leaf_id,
-                        key: entry_key.to_vec(),
-                    },
-                )?;
+                let lsn = bp.append_wal(TxnId::NONE, || WalRecord::IndexInsert {
+                    table_id: index.table_id(),
+                    index_id: index.index_id(),
+                    page_id: leaf_id,
+                    key: entry_key.to_vec(),
+                })?;
                 guard.set_lsn(lsn);
                 return Ok(IndexInsertOutcome {
                     inserted: true,
@@ -267,13 +255,10 @@ fn insert_under_smo_write(
         let dead = IndexLeafRef::new(&guard)?.dead_bytes();
         if dead > 0 {
             let mut compacted = IndexLeafRef::new(&guard)?.build_compacted(Lsn::ZERO)?;
-            let compact_lsn = bp.wal().append(
-                TxnId::NONE,
-                WalRecord::PageImage {
-                    page_id: leaf_id,
-                    image: compacted.as_slice().to_vec(),
-                },
-            )?;
+            let compact_lsn = bp.append_wal(TxnId::NONE, || WalRecord::PageImage {
+                page_id: leaf_id,
+                image: compacted.as_slice().to_vec(),
+            })?;
             compacted.with_mut(|b| {
                 PageHeader::write_lsn(b, compact_lsn);
                 stamp_page_checksum(b);
@@ -289,15 +274,12 @@ fn insert_under_smo_write(
                     });
                 }
                 Ok(true) => {
-                    let lsn = bp.wal().append(
-                        TxnId::NONE,
-                        WalRecord::IndexInsert {
-                            table_id: index.table_id(),
-                            index_id: index.index_id(),
-                            page_id: leaf_id,
-                            key: entry_key.to_vec(),
-                        },
-                    )?;
+                    let lsn = bp.append_wal(TxnId::NONE, || WalRecord::IndexInsert {
+                        table_id: index.table_id(),
+                        index_id: index.index_id(),
+                        page_id: leaf_id,
+                        key: entry_key.to_vec(),
+                    })?;
                     guard.set_lsn(lsn);
                     return Ok(IndexInsertOutcome {
                         inserted: true,
@@ -311,7 +293,8 @@ fn insert_under_smo_write(
     }
 
     // Leaf is still full after compaction -> split the leaf (including `entry_key` directly!).
-    let right_page_id = bp.disk().allocate_page()?;
+    let mut allocations = bp.disk().split_pages();
+    let right_page_id = allocations.allocate()?;
     let (split_key, left_buf, right_buf, old_next_leaf) = {
         let guard = bp.fetch_read(leaf_id)?;
         let leaf = IndexLeafRef::new(&guard)?;
@@ -339,16 +322,15 @@ fn insert_under_smo_write(
         split_key,
         right_page_id,
         &mut pages,
+        &mut allocations,
     )?;
-    let split_lsn = bp.wal().append(
-        TxnId::NONE,
-        WalRecord::IndexTreeSplit {
-            table_id: index.table_id(),
-            index_id: index.index_id(),
-            new_root,
-            pages: pages.iter().map(|(id, buf)| (*id, buf.to_vec())).collect(),
-        },
-    )?;
+    allocations.publish();
+    let split_lsn = bp.append_wal(TxnId::NONE, || WalRecord::IndexTreeSplit {
+        table_id: index.table_id(),
+        index_id: index.index_id(),
+        new_root,
+        pages: pages.iter().map(|(id, buf)| (*id, buf.to_vec())).collect(),
+    })?;
     for (page_id, mut buf) in pages {
         buf.with_mut(|bytes| {
             PageHeader::write_lsn(bytes, split_lsn);
@@ -370,6 +352,7 @@ fn insert_under_smo_write(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn plan_parent_insert(
     bp: &BufferPool,
     index: &IndexHandle,
@@ -378,6 +361,7 @@ fn plan_parent_insert(
     mut key: Vec<u8>,
     mut right_child: PageId,
     pages: &mut Vec<(PageId, PageBuf)>,
+    allocations: &mut crate::storage::disk::SplitPages<'_>,
 ) -> Result<PageId> {
     let mut level = 1u16;
     for &parent_id in path.iter().rev() {
@@ -391,7 +375,7 @@ fn plan_parent_insert(
             return Ok(PageId::NONE);
         }
 
-        let new_right_id = bp.disk().allocate_page()?;
+        let new_right_id = allocations.allocate()?;
         let (promoted, left, right) =
             internal.split_with_insert(new_right_id, &key, right_child, Lsn::ZERO)?;
         pages.extend([(parent_id, left), (new_right_id, right)]);
@@ -401,7 +385,7 @@ fn plan_parent_insert(
         level += 1;
     }
 
-    let new_root_id = bp.disk().allocate_page()?;
+    let new_root_id = allocations.allocate()?;
     let mut root = PageBuf::new(bp.page_size());
     root.with_mut(|buf| -> Result<()> {
         let mut r = IndexInternalMut::init(
@@ -430,15 +414,12 @@ pub fn index_delete(bp: &BufferPool, index: &IndexHandle, entry_key: &[u8]) -> R
     if !deleted {
         return Ok(false);
     }
-    let lsn = bp.wal().append(
-        TxnId::NONE,
-        WalRecord::IndexDelete {
-            table_id: index.table_id(),
-            index_id: index.index_id(),
-            page_id: leaf_id,
-            key: entry_key.to_vec(),
-        },
-    )?;
+    let lsn = bp.append_wal(TxnId::NONE, || WalRecord::IndexDelete {
+        table_id: index.table_id(),
+        index_id: index.index_id(),
+        page_id: leaf_id,
+        key: entry_key.to_vec(),
+    })?;
     guard.set_lsn(lsn);
     Ok(true)
 }
@@ -746,15 +727,12 @@ pub(crate) fn prune_index_entries(
         let mut guard = bp.fetch_write(leaf_id)?;
         let deleted = guard.with_mut(|b| IndexLeafMut::open(b)?.delete_key(key))?;
         if deleted {
-            let lsn = bp.wal().append(
-                TxnId::NONE,
-                WalRecord::IndexDelete {
-                    table_id: index.table_id(),
-                    index_id: index.index_id(),
-                    page_id: leaf_id,
-                    key: key.clone(),
-                },
-            )?;
+            let lsn = bp.append_wal(TxnId::NONE, || WalRecord::IndexDelete {
+                table_id: index.table_id(),
+                index_id: index.index_id(),
+                page_id: leaf_id,
+                key: key.clone(),
+            })?;
             guard.set_lsn(lsn);
             reclaimed += 1;
             touched_leaves.insert(leaf_id);
@@ -767,13 +745,10 @@ pub(crate) fn prune_index_entries(
         let dead = IndexLeafRef::new(&guard)?.dead_bytes();
         if dead >= threshold {
             let mut compacted = IndexLeafRef::new(&guard)?.build_compacted(Lsn::ZERO)?;
-            let lsn = bp.wal().append(
-                TxnId::NONE,
-                WalRecord::PageImage {
-                    page_id: leaf_id,
-                    image: compacted.as_slice().to_vec(),
-                },
-            )?;
+            let lsn = bp.append_wal(TxnId::NONE, || WalRecord::PageImage {
+                page_id: leaf_id,
+                image: compacted.as_slice().to_vec(),
+            })?;
             compacted.with_mut(|b| {
                 PageHeader::write_lsn(b, lsn);
                 stamp_page_checksum(b);

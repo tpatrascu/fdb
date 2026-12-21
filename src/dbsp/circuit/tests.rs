@@ -32,7 +32,7 @@ impl Drop for TestDir {
 fn make_factory(mem_limit: usize, spine_budget: usize) -> (TestDir, SpineFactory) {
     let dir = TestDir::new("factory");
     let mem = Arc::new(MemoryManager::new(mem_limit, 0.75));
-    let spill = Arc::new(SpillManager::open_for_database(&dir.0, None).unwrap());
+    let spill = Arc::new(SpillManager::open_for_database(&dir.0, None, None).unwrap());
     let factory = SpineFactory::ephemeral(mem, spill, spine_budget, 64, None);
     (dir, factory)
 }

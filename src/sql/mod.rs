@@ -10,6 +10,7 @@ pub mod ir;
 pub mod opt;
 pub mod planner;
 pub mod settings;
+pub(crate) mod temp_store;
 pub mod types;
 pub mod views;
 
@@ -19,8 +20,10 @@ use crate::db::{Database, OwnedTransaction};
 use crate::error::{Error, Result};
 use crate::exec::ExecutionStats;
 pub use crate::sql::executor::{CancelToken, ReadOnlyGuard, SqlBatchStream};
-use crate::sql::executor::{PreparedStamps, execute_plan, execute_plan_stream, validate_stamps};
-use crate::sql::planner::{PreparedStatement, plan_statement, plan_statement_unoptimized};
+use crate::sql::executor::{
+    PreparedStamps, execute_session_plan, execute_session_stream, validate_stamps,
+};
+use crate::sql::planner::{PhysicalPlan, PreparedStatement, plan_statement_with_mode};
 pub use crate::sql::settings::{SessionSettings, SettingKey};
 use crate::sql::types::{ColumnMeta, format_value};
 use crate::types::Value;
@@ -55,16 +58,21 @@ impl SqlResult {
 pub struct SqlSession {
     db: Arc<Database>,
     active_txn: Option<OwnedTransaction>,
+    session_id: u64,
+    temp: Option<Arc<temp_store::SessionTempStore>>,
     settings: SessionSettings,
     last_exec_stats: ExecutionStats,
 }
 
 impl SqlSession {
     pub fn new(db: Arc<Database>) -> Self {
+        static NEXT_SESSION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         let settings = SessionSettings::new(&db.config().exec);
         Self {
             db,
             active_txn: None,
+            session_id: NEXT_SESSION.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            temp: None,
             settings,
             last_exec_stats: ExecutionStats::default(),
         }
@@ -160,23 +168,37 @@ impl SqlSession {
 
     /// Parse, bind, optimize, and plan a SQL statement once for repeated zero-replan execution.
     pub fn prepare(&self, sql: &str) -> Result<PreparedStatement> {
-        let mut statement = crate::stack::preparing(self.db.memory_manager(), || {
-            let bound = crate::sql::binder::parse_and_bind(&self.db, sql)?;
-            plan_statement(&self.db, bound)
-        })?;
-        statement.database = Some(Arc::downgrade(&self.db));
-        statement.plan_settings_stamp = self.settings.plan_settings_stamp();
-        Ok(statement)
+        self.prepare_mode(sql, true)
     }
 
     /// Internal testing hook: parse, bind, and plan a SQL statement using only decorrelation
     /// (no rewrite/join-order optimizations), for equivalence testing against [`Self::prepare`].
     #[doc(hidden)]
     pub fn prepare_unoptimized(&self, sql: &str) -> Result<PreparedStatement> {
+        self.prepare_mode(sql, false)
+    }
+
+    fn prepare_mode(&self, sql: &str, optimize: bool) -> Result<PreparedStatement> {
+        let catalog = temp_store::SessionCatalog {
+            db: &self.db,
+            temp: self.temp.as_deref(),
+        };
         let mut statement = crate::stack::preparing(self.db.memory_manager(), || {
-            let bound = crate::sql::binder::parse_and_bind(&self.db, sql)?;
-            plan_statement_unoptimized(&self.db, bound)
+            let bound = binder::parse_session(&catalog, sql)?;
+            plan_statement_with_mode(&catalog, bound, optimize)
         })?;
+        // Streams borrow the session, so only permanent stamps can change mid-stream.
+        statement.temp_schema_stamps = statement
+            .schema_stamps
+            .extract_if(.., |(id, _)| id.is_temp())
+            .collect();
+        statement.temp_index_stamps = statement
+            .index_stamps
+            .extract_if(.., |(id, _)| id.is_temp())
+            .collect();
+        if !statement.temp_schema_stamps.is_empty() || !statement.temp_index_stamps.is_empty() {
+            statement.session_id = Some(self.session_id);
+        }
         statement.database = Some(Arc::downgrade(&self.db));
         statement.plan_settings_stamp = self.settings.plan_settings_stamp();
         Ok(statement)
@@ -207,6 +229,64 @@ impl SqlSession {
                 "prepared statement invalidated: planner-affecting session settings changed".into(),
             ));
         }
+        if let Some(owner) = stmt.session_id {
+            if owner != self.session_id {
+                return Err(Error::SqlExec(
+                    "prepared statement belongs to a different session".into(),
+                ));
+            }
+            let invalid = || {
+                Error::SqlExec("prepared statement invalidated: temporary schema changed".into())
+            };
+            let t = self.temp.as_ref().ok_or_else(invalid)?;
+            for &(id, version) in &stmt.temp_schema_stamps {
+                if t.table(id)
+                    .map_err(|_| invalid())?
+                    .schema
+                    .read()
+                    .unwrap()
+                    .version
+                    != version
+                {
+                    return Err(invalid());
+                }
+            }
+            for &(idx, id) in &stmt.temp_index_stamps {
+                if t.index(idx).map_err(|_| invalid())?.table_id() != id {
+                    return Err(invalid());
+                }
+            }
+        }
+        if let Some(t) = &self.temp {
+            if let PhysicalPlan::DropIndex { name, .. } = &stmt.plan
+                && stmt.temp_index_stamps.is_empty()
+                && t.named_index(name).is_some()
+            {
+                return Err(Error::SqlExec(
+                    "prepared statement invalidated: temporary index shadows a relation".into(),
+                ));
+            }
+            for &(id, _) in &stmt.schema_stamps {
+                if self
+                    .db
+                    .get_table_handle(id)
+                    .is_ok_and(|table| t.id(&table.schema.read().unwrap().name).is_some())
+                {
+                    return Err(Error::SqlExec(
+                        "prepared statement invalidated: temporary table shadows a relation".into(),
+                    ));
+                }
+            }
+            if stmt
+                .view_stamps
+                .iter()
+                .any(|(name, _)| t.id(name).is_some())
+            {
+                return Err(Error::SqlExec(
+                    "prepared statement invalidated: temporary table shadows a view".into(),
+                ));
+            }
+        }
         // Validated in place: this runs on every execution, so it must not clone the stamps.
         validate_stamps(
             &self.db,
@@ -227,16 +307,41 @@ impl SqlSession {
         let memory = self
             .settings
             .effective_memory_manager(self.db.memory_manager(), &self.db.config().exec);
-        crate::stack::charging(Some(memory), || {
-            execute_plan(
+        if self.temp.is_none()
+            && matches!(
+                stmt.plan,
+                PhysicalPlan::CreateTable {
+                    temporary: Some(_),
+                    ..
+                } | PhysicalPlan::CreateTableAs {
+                    temporary: Some(_),
+                    ..
+                }
+            )
+        {
+            self.temp = Some(temp_store::SessionTempStore::new(
                 &self.db,
+                self.session_id,
+            )?);
+        }
+        if let Some(txn) = &mut self.active_txn {
+            txn.attach_temp(self.temp.as_ref());
+        }
+        let result = crate::stack::charging(Some(memory), || {
+            execute_session_plan(
+                &self.db,
+                self.temp.as_ref(),
                 &mut self.active_txn,
                 &mut self.settings,
                 &stmt.plan,
                 params,
                 &mut self.last_exec_stats,
             )
-        })
+        });
+        if self.active_txn.is_none() && self.temp.as_ref().is_some_and(|s| s.is_empty()) {
+            self.temp = None;
+        }
+        result
     }
 
     /// Execute a previously prepared read-only statement as a lazy vectorized [`SqlBatchStream`].
@@ -265,8 +370,9 @@ impl SqlSession {
             .settings
             .effective_memory_manager(self.db.memory_manager(), &self.db.config().exec);
         crate::stack::charging(Some(memory), || {
-            execute_plan_stream(
+            execute_session_stream(
                 &self.db,
+                self.temp.as_ref(),
                 &self.active_txn,
                 &self.settings,
                 &stmt.plan,

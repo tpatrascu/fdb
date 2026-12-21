@@ -8,6 +8,7 @@ use sqlparser::keywords::Keyword;
 use sqlparser::parser::Parser;
 use sqlparser::tokenizer::{Location, Token, Tokenizer};
 
+use super::temp_store::SessionCatalog;
 use crate::db::Database;
 use crate::error::{Error, Result};
 use crate::page::meta::{ViewCatalogEntry, ViewRefreshMode, ViewTableBinding};
@@ -21,11 +22,11 @@ use crate::sql::views::view_columns;
 use crate::types::{ColumnDef, DataType, IndexDef, IndexId, TableId, TableSchema, Value, ViewId};
 
 pub fn bind_statement(db: &Database, stmt: AstStmt) -> Result<BoundStatement> {
-    bind_statement_with_ctas(db, stmt, None, &CteKeys::new())
+    bind_statement_with_ctas(&SessionCatalog::permanent(db), stmt, None, &CteKeys::new())
 }
 
 fn bind_statement_with_ctas(
-    db: &Database,
+    db: &SessionCatalog<'_>,
     stmt: AstStmt,
     ctas_aliases: Option<Vec<String>>,
     keys: &CteKeys,

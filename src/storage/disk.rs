@@ -22,6 +22,7 @@ struct AllocState {
 pub struct DiskManager {
     path: PathBuf,
     file: File,
+    spill: Option<std::sync::Arc<crate::exec::spill::SpillFile>>,
     page_size: usize,
     alloc: Mutex<AllocState>,
     #[cfg(test)]
@@ -33,7 +34,43 @@ pub struct DiskManager {
 #[cfg(test)]
 type IoHook = Box<dyn FnOnce() -> std::io::Result<()> + Send>;
 
+/// New pages staged during a split are unreachable until the split is published.
+/// Return them to the free list if a later sibling or root cannot be allocated.
+pub(crate) struct SplitPages<'a> {
+    disk: &'a DiskManager,
+    pending: Vec<PageId>,
+}
+
+impl SplitPages<'_> {
+    pub fn allocate(&mut self) -> Result<PageId> {
+        let id = self.disk.allocate_page()?;
+        if self.disk.spill.is_some() {
+            self.pending.push(id);
+        }
+        Ok(id)
+    }
+
+    pub fn publish(mut self) {
+        self.pending.clear();
+    }
+}
+
+impl Drop for SplitPages<'_> {
+    fn drop(&mut self) {
+        for &id in &self.pending {
+            let _ = self.disk.free_page(id, Lsn::ZERO);
+        }
+    }
+}
+
 impl DiskManager {
+    pub(crate) fn split_pages(&self) -> SplitPages<'_> {
+        SplitPages {
+            disk: self,
+            pending: vec![],
+        }
+    }
+
     /// Open an existing `data.pax` file or create a new empty one.
     /// Returns `(DiskManager, created_new)`.
     pub fn open_or_create(path: impl AsRef<Path>, page_size: usize) -> Result<(Self, bool)> {
@@ -57,6 +94,7 @@ impl DiskManager {
             Self {
                 path,
                 file,
+                spill: None,
                 page_size,
                 alloc: Mutex::new(AllocState {
                     next_page_id,
@@ -71,6 +109,27 @@ impl DiskManager {
         ))
     }
 
+    pub(crate) fn ephemeral(
+        spill: std::sync::Arc<crate::exec::spill::SpillFile>,
+        file: File,
+        page_size: usize,
+    ) -> Self {
+        Self {
+            path: spill.path().to_owned(),
+            file,
+            spill: Some(spill),
+            page_size,
+            alloc: Mutex::new(AllocState {
+                next_page_id: 2,
+                free_list_head: PageId::NONE,
+            }),
+            #[cfg(test)]
+            test_write_hook: Mutex::new(None),
+            #[cfg(test)]
+            test_sync_hook: Mutex::new(None),
+        }
+    }
+
     pub fn open_readonly(path: impl AsRef<Path>, page_size: usize) -> Result<Self> {
         let path = path.as_ref().to_path_buf();
         let file = OpenOptions::new().read(true).open(&path)?;
@@ -79,6 +138,7 @@ impl DiskManager {
         Ok(Self {
             path,
             file,
+            spill: None,
             page_size,
             alloc: Mutex::new(AllocState {
                 next_page_id,
@@ -99,6 +159,11 @@ impl DiskManager {
     #[inline]
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    // Ephemeral stores reserve the same logical IDs but have no meta/catalog pages.
+    fn page_offset(&self, id: PageId) -> u64 {
+        (u64::from(id.0) - if self.spill.is_some() { 2 } else { 0 }) * self.page_size as u64
     }
 
     pub fn alloc_state(&self) -> (u32, PageId) {
@@ -126,7 +191,7 @@ impl DiskManager {
 
     /// Read a page from disk into a fresh 64-byte aligned Arrow-backed `PageBuf` and verify CRC32C.
     pub fn read_page(&self, page_id: PageId) -> Result<PageBuf> {
-        let offset = (page_id.0 as u64) * (self.page_size as u64);
+        let offset = self.page_offset(page_id);
         let mut buf = PageBuf::new(self.page_size);
         buf.with_mut(|b| self.file.read_exact_at(b, offset))
             .map_err(|e| Error::CorruptPage {
@@ -164,7 +229,7 @@ impl DiskManager {
 
     /// Read raw page bytes without verifying CRC (used by `pax-inspect` diagnostics).
     pub fn read_page_raw(&self, page_id: PageId) -> Result<PageBuf> {
-        let offset = (page_id.0 as u64) * (self.page_size as u64);
+        let offset = self.page_offset(page_id);
         let mut buf = PageBuf::new(self.page_size);
         buf.with_mut(|b| self.file.read_exact_at(b, offset))?;
         Ok(buf)
@@ -183,7 +248,7 @@ impl DiskManager {
         if let Some(hook) = self.test_write_hook.lock().unwrap().take() {
             hook()?;
         }
-        let offset = (page_id.0 as u64) * (self.page_size as u64);
+        let offset = self.page_offset(page_id);
         self.file.write_all_at(buf, offset)?;
         Ok(())
     }
@@ -207,6 +272,9 @@ impl DiskManager {
             }
         }
         let pid = PageId(guard.next_page_id);
+        if let Some(spill) = &self.spill {
+            spill.try_reserve_spill_bytes(self.page_size as u64)?;
+        }
         guard.next_page_id += 1;
         Ok(pid)
     }

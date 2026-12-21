@@ -93,7 +93,8 @@ pub struct BufferPoolStats {
 
 pub struct BufferPool {
     disk: Arc<DiskManager>,
-    wal: Arc<WalManager>,
+    wal: Option<Arc<WalManager>>,
+    _reservation: Option<crate::exec::spill::MemoryReservation>,
     frames: Vec<Frame>,
     state: Mutex<PoolState>,
     io_cv: Condvar,
@@ -112,7 +113,24 @@ pub struct BufferPool {
 
 impl BufferPool {
     pub fn new(capacity_pages: usize, disk: Arc<DiskManager>, wal: Arc<WalManager>) -> Self {
-        let cap = capacity_pages.max(16);
+        Self::with_storage(capacity_pages.max(16), disk, Some(wal), None)
+    }
+
+    pub(crate) fn new_ephemeral(
+        capacity_pages: usize,
+        disk: Arc<DiskManager>,
+        reservation: crate::exec::spill::MemoryReservation,
+    ) -> Self {
+        debug_assert_eq!(reservation.reserved(), capacity_pages * disk.page_size());
+        Self::with_storage(capacity_pages, disk, None, Some(reservation))
+    }
+
+    fn with_storage(
+        cap: usize,
+        disk: Arc<DiskManager>,
+        wal: Option<Arc<WalManager>>,
+        reservation: Option<crate::exec::spill::MemoryReservation>,
+    ) -> Self {
         let page_size = disk.page_size();
         let frames = (0..cap).map(|_| Frame::new(page_size)).collect();
         let free_frames = (0..cap).rev().collect();
@@ -120,6 +138,7 @@ impl BufferPool {
         Self {
             disk,
             wal,
+            _reservation: reservation,
             frames,
             state: Mutex::new(PoolState {
                 page_table: HashMap::with_capacity(cap),
@@ -156,8 +175,35 @@ impl BufferPool {
     }
 
     #[inline]
-    pub fn wal(&self) -> &Arc<WalManager> {
-        &self.wal
+    pub fn wal(&self) -> Option<&Arc<WalManager>> {
+        self.wal.as_ref()
+    }
+
+    #[inline]
+    pub(crate) fn append_wal(
+        &self,
+        txn: crate::types::TxnId,
+        make: impl FnOnce() -> WalRecord,
+    ) -> Result<Lsn> {
+        self.wal
+            .as_ref()
+            .map_or(Ok(Lsn::ZERO), |wal| wal.append(txn, make()))
+    }
+
+    #[inline]
+    pub(crate) fn append_wal_buffered(
+        &self,
+        txn: crate::types::TxnId,
+        make: impl FnOnce() -> WalRecord,
+    ) -> Result<Lsn> {
+        self.wal
+            .as_ref()
+            .map_or(Ok(Lsn::ZERO), |wal| wal.append_buffered(txn, make()))
+    }
+
+    #[inline]
+    pub(crate) fn sync_wal_up_to(&self, lsn: Lsn) -> Result<()> {
+        self.wal.as_ref().map_or(Ok(()), |wal| wal.sync_up_to(lsn))
     }
 
     pub fn stats(&self) -> BufferPoolStats {
@@ -367,8 +413,7 @@ impl BufferPool {
         if frame.dirty.load(Ordering::Acquire) {
             let mut page = frame.data.write().unwrap();
             if frame.dirty.load(Ordering::Acquire) {
-                self.wal
-                    .sync_up_to(Lsn(frame.lsn.load(Ordering::Acquire)))?;
+                self.sync_wal_up_to(Lsn(frame.lsn.load(Ordering::Acquire)))?;
                 self.disk.write_page(page_id, &mut page)?;
                 frame.dirty.store(false, Ordering::Release);
             }
@@ -701,7 +746,7 @@ impl BufferPool {
                 }
                 ReplaceAction::WriteThrough => {
                     // This page is not resident. Write through without holding PoolState.
-                    self.wal.sync_up_to(lsn)?;
+                    self.sync_wal_up_to(lsn)?;
                     self.disk.write_page_prechecksummed(page_id, &new_buf)?;
                     return Ok(());
                 }
@@ -799,7 +844,7 @@ impl BufferPool {
             }
         }
         if max_dirty_lsn > Lsn::ZERO {
-            self.wal.sync_up_to(max_dirty_lsn)?;
+            self.sync_wal_up_to(max_dirty_lsn)?;
         }
 
         for (pid, fid) in entries {
@@ -813,8 +858,7 @@ impl BufferPool {
             if self.frames[fid].page_id.load(Ordering::Acquire) == pid.0
                 && self.frames[fid].dirty.load(Ordering::Acquire)
             {
-                self.wal
-                    .sync_up_to(Lsn(self.frames[fid].lsn.load(Ordering::Acquire)))?;
+                self.sync_wal_up_to(Lsn(self.frames[fid].lsn.load(Ordering::Acquire)))?;
                 self.disk.write_page(pid, &mut guard)?;
                 self.frames[fid].dirty.store(false, Ordering::Release);
             }
@@ -831,7 +875,9 @@ impl BufferPool {
             }
         }
 
-        self.disk.sync()?;
+        if self.wal.is_some() {
+            self.disk.sync()?;
+        }
         Ok(())
     }
 
@@ -841,7 +887,14 @@ impl BufferPool {
         let chunks: Vec<&[u8]> = data.chunks(cap).collect();
         let mut page_ids = Vec::with_capacity(chunks.len());
         for _ in 0..chunks.len() {
-            page_ids.push(self.disk.allocate_page()?);
+            match self.disk.allocate_page() {
+                Ok(pid) => page_ids.push(pid),
+                Err(err) => {
+                    // A spill limit may interrupt allocation before a chain is reachable.
+                    self.free_pages(&page_ids, Lsn::ZERO)?;
+                    return Err(err);
+                }
+            }
         }
 
         for (i, chunk) in chunks.iter().enumerate() {
@@ -857,13 +910,10 @@ impl BufferPool {
                 stamp_page_checksum(b);
                 Ok::<(), Error>(())
             })?;
-            let lsn = self.wal.append(
-                crate::types::TxnId::NONE,
-                WalRecord::PageImage {
-                    page_id: pid,
-                    image: buf.as_slice().to_vec(),
-                },
-            )?;
+            let lsn = self.append_wal(crate::types::TxnId::NONE, || WalRecord::PageImage {
+                page_id: pid,
+                image: buf.as_slice().to_vec(),
+            })?;
             buf.with_mut(|b| {
                 PageHeader::write_lsn(b, lsn);
                 stamp_page_checksum(b);
@@ -943,7 +993,7 @@ impl BufferPool {
         pages: &[PageId],
         lsn: Lsn,
     ) -> Result<()> {
-        self.wal.sync_up_to(lsn)?;
+        self.sync_wal_up_to(lsn)?;
         for &page_id in pages {
             if let Some(&fid) = state.page_table.get(&page_id) {
                 let frame = &self.frames[fid];
@@ -1165,6 +1215,15 @@ impl OverflowReader for BufferPoolOverflow<'_> {
 impl OverflowWriter for BufferPoolOverflow<'_> {
     fn write_overflow(&mut self, table_id: TableId, data: &[u8]) -> Result<PageId> {
         self.pool.write_overflow_chain(table_id, data)
+    }
+
+    fn discard_overflow(&mut self, first: PageId) -> Result<()> {
+        if self.pool.wal.is_none() {
+            let mut pages = Vec::new();
+            self.pool.collect_overflow_chain(first, &mut pages)?;
+            self.pool.free_pages(&pages, Lsn::ZERO)?;
+        }
+        Ok(())
     }
 }
 
@@ -1418,11 +1477,12 @@ mod tests {
     fn setting_redo_lsn_preserves_a_newer_wal_flush_watermark() {
         let (dir, pool) = test_pool("hint_wal_watermark");
         let leaf = init_empty_table_root(&pool, &test_leaf_schema(), 32).unwrap();
-        let redo_lsn = pool.wal().current_lsn();
+        let redo_lsn = pool.wal().unwrap().current_lsn();
         pool.flush_all().unwrap();
         let txn = TxnId(7);
         let commit_lsn = pool
             .wal()
+            .unwrap()
             .append(
                 txn,
                 WalRecord::TxnCommit {
@@ -1431,7 +1491,7 @@ mod tests {
                 },
             )
             .unwrap();
-        assert!(pool.wal().durable_lsn() < commit_lsn);
+        assert!(pool.wal().unwrap().durable_lsn() < commit_lsn);
         {
             let mut guard = pool.fetch_write(leaf).unwrap();
             guard.bump_wal_lsn(commit_lsn);
@@ -1440,7 +1500,7 @@ mod tests {
         }
 
         pool.flush_all().unwrap();
-        assert_eq!(pool.wal().durable_lsn(), commit_lsn);
+        assert_eq!(pool.wal().unwrap().durable_lsn(), commit_lsn);
         assert_eq!(
             PageHeader::read_lsn(&pool.disk().read_page(leaf).unwrap()),
             redo_lsn

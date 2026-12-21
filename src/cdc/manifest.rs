@@ -554,7 +554,7 @@ impl CdcManifest {
                         schema.encode(&mut canonical);
                         if !at.starts_with(&canonical)
                             || schema.table_id.0 == 0
-                            || schema.version as usize > schema.columns.len()
+                            || schema.table_id.is_temp()
                             || schema.version == 0
                             || schemas
                                 .last()

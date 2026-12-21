@@ -732,6 +732,12 @@ pub enum CdcDdlEvent {
         schema_version: u32,
         column: ColumnDef,
     },
+    RenameTable {
+        table_id: TableId,
+        schema_version: u32,
+        old_name: String,
+        new_name: String,
+    },
     DropTable {
         table_id: TableId,
     },
@@ -742,6 +748,7 @@ impl CdcDdlEvent {
         match self {
             CdcDdlEvent::CreateTable { table_id, .. }
             | CdcDdlEvent::AddColumn { table_id, .. }
+            | CdcDdlEvent::RenameTable { table_id, .. }
             | CdcDdlEvent::DropTable { table_id } => *table_id,
         }
     }

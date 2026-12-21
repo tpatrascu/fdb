@@ -339,6 +339,9 @@ impl RunFileWriter {
             )?;
             debug_assert_eq!(schema_prefix.len() + RUN_STATS_TRAILER_LEN, schema_bytes);
             let schema_prefix_crc = crc32c(&schema_prefix);
+            if let Some(handle) = &spill_file {
+                handle.try_reserve_spill_bytes((RUN_HEADER_LEN + schema_bytes) as u64)?;
+            }
             file.write_all(&[0u8; RUN_HEADER_LEN])?;
             file.write_all(&schema_prefix)?;
             file.write_all(&[0u8; RUN_STATS_TRAILER_LEN])?;
@@ -1070,6 +1073,9 @@ impl RunFileWriter {
         } else {
             self.index.reserve_exact(extra_entries);
         }
+        if let Some(handle) = &self.spill_file {
+            handle.try_reserve_spill_bytes(u64::from(block_len))?;
+        }
         let write = || match &self.file {
             Some(file) => file.write_all_at(&scratch, file_offset),
             None => (if self.pending_guard.is_some() {
@@ -1282,6 +1288,22 @@ impl RunFileWriter {
 
         if self.writable.is_some() {
             self.identity.check_path(&self.write_path)?;
+        }
+        // Index count + CRC, fixed entry fields, key fences, optional Bloom and footer.
+        // Paged entries coexist with their copied bytes until the spool drops.
+        if let Some(handle) = &self.spill_file {
+            let entries = if let Some(paged) = &self.paged {
+                paged.spool.len()
+            } else {
+                24 * u64::from(block_count)
+                    + self
+                        .index
+                        .iter()
+                        .map(|e| (e.min_key.len() + e.max_key.len()) as u64)
+                        .sum::<u64>()
+            };
+            let bloom = self.bloom.as_ref().map_or(0, |b| b.encoded_len());
+            handle.try_reserve_spill_bytes(8 + entries + bloom + RUN_FOOTER_LEN as u64)?;
         }
         let index_offset = self.write_offset;
         let writable = self.writable.take();

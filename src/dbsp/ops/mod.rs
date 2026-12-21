@@ -366,6 +366,7 @@ impl SpineFactory {
             memory_limit_bytes: limit,
             spill_trigger_ratio: ratio,
             spill_dir: None,
+            max_spill_bytes: None,
             worker_threads: 1,
             target_batch_size: self.target_batch_size,
             // `ExecutionConfig::validate` rejects targets below `MIN_TARGET_BATCH_BYTES`.

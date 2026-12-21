@@ -161,6 +161,9 @@ impl Locations {
         bytes[8..12].copy_from_slice(&entry.loc.block_len.to_le_bytes());
         bytes[12..16].copy_from_slice(&entry.loc.row_count.to_le_bytes());
         bytes[16..].copy_from_slice(&entry.entry_offset.to_le_bytes());
+        if let Some(handle) = &spool.spill_file {
+            handle.try_reserve_spill_bytes(LOCATION_BYTES as u64)?;
+        }
         spool
             .file
             .lease(&spool.path)?
@@ -348,7 +351,7 @@ impl AnchorBytes for [Anchor] {
 pub(crate) struct IndexSpool {
     file: WritableRun,
     path: PathBuf,
-    _spill_file: Option<Arc<SpillFile>>,
+    spill_file: Option<Arc<SpillFile>>,
     unmanaged: bool,
     len: u64,
 }
@@ -375,7 +378,7 @@ impl IndexSpool {
                 Ok(Self {
                     path: handle.path().to_path_buf(),
                     file: WritableRun::new(pool, file)?,
-                    _spill_file: Some(handle),
+                    spill_file: Some(handle),
                     unmanaged: false,
                     len: 0,
                 })
@@ -398,7 +401,7 @@ impl IndexSpool {
                 Ok(Self {
                     file,
                     path,
-                    _spill_file: None,
+                    spill_file: None,
                     unmanaged: true,
                     len: 0,
                 })
@@ -429,6 +432,11 @@ impl IndexSpool {
         prefix[8..12].copy_from_slice(&block_len.to_le_bytes());
         prefix[12..16].copy_from_slice(&row_count.to_le_bytes());
         prefix[16..20].copy_from_slice(&min_len.to_le_bytes());
+        if let Some(handle) = &self.spill_file {
+            handle.try_reserve_spill_bytes(
+                (ENTRY_PREFIX_LEN + 4) as u64 + u64::from(min_len) + u64::from(max_len),
+            )?;
+        }
         let start = self.len;
         let mut at = start;
         #[cfg(test)]
@@ -718,4 +726,43 @@ impl<'a> IndexStream<'a> {
         out.resize(len, 0);
         self.read_into(out)
     }
+}
+
+#[cfg(test)]
+#[test]
+fn index_spools_share_the_database_live_spill_limit() {
+    let dir = std::env::temp_dir().join(format!("fdb_index_cap_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mgr = Arc::new(SpillManager::open_for_database(&dir, None, Some(24)).unwrap());
+    let mut spool = IndexSpool::create(Some(&mgr), &dir, mgr.fd_pool()).unwrap();
+    spool.append(1, 1, 1, &[], &[]).unwrap();
+    assert!(matches!(
+        spool.append(1, 1, 1, &[], &[]),
+        Err(crate::Error::SpillLimitExceeded {
+            active: 24,
+            requested: 24,
+            limit: 24
+        })
+    ));
+    let mut locs = Locations::default();
+    locs.page(Some(&mgr), &dir, mgr.fd_pool()).unwrap();
+    let loc = PagedLoc {
+        loc: BlockLocation {
+            file_offset: 1,
+            block_len: 1,
+            row_count: 1,
+        },
+        entry_offset: 0,
+    };
+    assert!(matches!(
+        locs.push(loc),
+        Err(crate::Error::SpillLimitExceeded { active: 24, .. })
+    ));
+    drop(spool);
+    locs.push(loc).unwrap();
+    drop(locs);
+    assert_eq!(mgr.active_spill_bytes(), 0);
+    assert_eq!(mgr.active_file_count(), 0);
+    drop(mgr);
+    std::fs::remove_dir_all(dir).unwrap();
 }

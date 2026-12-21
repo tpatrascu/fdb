@@ -127,6 +127,14 @@ CHECKPOINT;
 
 ---
 
+## Session temporary tables
+
+A `SqlSession` uses a local MVCC snapshot and a DDL undo journal alongside its ordinary transaction. Temporary writes share the row and index mutation code. A temporary-only commit or abort changes local transaction status without producing WAL, CDC or checkpoint state. The spill file is disposable even after commit.
+
+- `CREATE TEMP TABLE`, temporary CTAS, `DROP TABLE`, `TRUNCATE`, `ALTER TABLE ... RENAME TO` and index creation or removal on temporary tables may run inside `BEGIN`. A truncate installs fresh empty roots under the same logical IDs. Old trees stay allocated until the transaction ends.
+- On rollback the journal restores names, versions, indexes and roots in reverse order. Then the engine undoes row versions and index insertions on the restored trees. Failed autocommit writes roll back immediately. A partial write in an explicit transaction requires `ROLLBACK`.
+- Commit stages `ON COMMIT DELETE ROWS` and `ON COMMIT DROP` before publishing permanent writes, so a failed allocation can still abort the transaction. `PRESERVE ROWS` is the default. After commit, retired pages return to the session free list. The [spill budget](CONFIGURATION.md#executionconfig-vectorized-execution-and-spilling) includes those pages until the file closes.
+
 ## Snapshot Isolation and visibility rules
 
 `TxnManager` ([txn.rs](../src/mvcc/txn.rs)) tracks transaction lifecycle states (`TxnStatus::Active`, `TxnStatus::Committed { commit_ts, commit_lsn }`, `TxnStatus::Aborted`) and issues a `Snapshot` at `TxnManager::begin()`:
@@ -642,6 +650,8 @@ Note that CDC slot lag is governed separately by CDC segment retention ([CDC.md]
    - **Batched re-check & prune (`PRUNE_BATCH = 256`):** For each batch of dead candidates, acquires `table.index_maintenance_lock.write()`, re-checks `row_has_live_key` (catching any key revived by a concurrent writer during the survey), calls `prune_index_entries`, drops the lock, and calls `std::thread::yield_now()` so indexed writers are not starved.
 
 ### Active-transaction checks in DDL
+
+Permanent `ALTER TABLE ... RENAME TO` takes the checkpoint gate for reading, then the commit/DDL gate for writing, then the catalog persistence lock. It preserves IDs and roots and increments the schema version, invalidating old prepared plans. A dependent materialized view blocks the operation because its persisted SQL references the old name. A watched table emits a [rename event](CDC.md#understand-stream-entries-and-ddl-event-semantics).
 
 `Database::drop_table`, `Database::drop_index` and `Database::create_index` queue before acquiring the checkpoint and commit gates for writing. When only internal view scans block DDL, the caller releases both gates, waits for their pins to drain, then reacquires the gates in order and rechecks admission. New seeds wait behind queued DDL. Active user transactions still cause `Error::SqlExec`, including an unconsumed `SqlBatchStream` until it is drained, cancelled or dropped.
 

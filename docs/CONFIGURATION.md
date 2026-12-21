@@ -27,7 +27,7 @@ flowchart TD
     START["Database::open(dir, config)"] --> V1["validate_page_size(config.page_size)\nError::InvalidConfig if not power of 2 in 8192..=65536"]
     V1 --> V2["config.exec.validate()\nError::InvalidConfig on zero/out-of-range fields"]
     V2 --> LOCK["Acquire exclusive fdb.lock\n(retries WouldBlock up to 50 x 10 ms)"]
-    LOCK --> EXEC["MemoryManager::from_config(&config.exec)\nSpillManager::open_for_database(&dir, spill_dir)"]
+    LOCK --> EXEC["MemoryManager::from_config(&config.exec)\nSpillManager::open_for_database(&dir, spill_dir, max_spill_bytes)"]
     EXEC --> EXIST{"Existing non-empty\ndata.pax?"}
     EXIST -- "Yes (reopen)" --> OVERRIDE["config.page_size = stored_page_size(data.pax, wal.log)\nReplaces caller's valid page_size"]
     EXIST -- "No (create)" --> KEEP["Keep caller's config.page_size\nWrite MetaPage and CatalogPage (with CdcConfig::default())"]
@@ -122,6 +122,7 @@ Defined in [`exec/mod.rs`](../src/exec/mod.rs) and re-exported as `fdb::Executio
 | --- | --- | --- | --- | --- |
 | `memory_limit_bytes` | `usize` | `536_870_912` (`DEFAULT_MEMORY_LIMIT_BYTES`, 512 MiB) | Must be `> 0`. Otherwise `Error::InvalidConfig("exec.memory_limit_bytes must be > 0")`. (`MemoryManager::new` also clamps `.max(1)` for direct callers.) | Per-open |
 | `spill_trigger_ratio` | `f64` | `0.75` (`DEFAULT_SPILL_TRIGGER_RATIO`) | Must be finite and in `(0.0, 1.0]`. Otherwise `Error::InvalidConfig("exec.spill_trigger_ratio must be finite in (0.0, 1.0], got <v>")`. | Per-open |
+| `max_spill_bytes` | `Option<u64>` | `None` (unlimited) | Live bytes across managed spill files. `Some(0)` prevents any growth. | Per-open |
 | `spill_dir` | `Option<PathBuf>` | `None` (uses `<db_dir>/tmp_spill`) | Not checked in `validate()`; validated lazily/at open in `SpillManager::open_for_database` ([`manager.rs`](../src/exec/spill/manager.rs)). If the path exists and is not a directory, returns `Error::Io` (`NotADirectory`); if locked by another handle, returns `Error::Io` (`WouldBlock`). | Per-open |
 | `worker_threads` | `usize` | `available_parallelism().unwrap_or(1).clamp(1, 256)` | Must be in `1..=256` (`MAX_WORKER_THREADS`). `0` returns `Error::InvalidConfig("exec.worker_threads must be > 0")`; `> 256` returns `Error::InvalidConfig("exec.worker_threads must be <= 256, got <n>")`. | Per-open |
 | `target_batch_size` | `usize` | `4096` (`DEFAULT_TARGET_BATCH_SIZE`) | Must be `> 0`. Otherwise `Error::InvalidConfig("exec.target_batch_size must be > 0")`. | Per-open |
@@ -147,10 +148,12 @@ Defined in [`exec/mod.rs`](../src/exec/mod.rs) and re-exported as `fdb::Executio
   - Workers in one query can request that siblings spill their local state after a mandatory admission is refused. The request ends when a sibling releases bytes or the workers acknowledge that nothing more can be freed. Cancellation wakes waiting workers. The synchronous query path uses no timed memory retry.
   - `MemoryManager::admission_trace()` returns the last 256 admission events (refusals with their cause, workspace loans, optional refusals and relief fallbacks), tagged with operator, phase, worker and partition. Read it after a `MemoryLimitExceeded` to see which allocation was refused and why.
   - **Remember total process RAM** also includes the buffer pool (`buffer_pool_pages * page_size`), WAL buffers, in-memory DBSP views, and uncommitted transaction delta buffers (`cdc.max_txn_delta_bytes`). Size `memory_limit_bytes` for the OLAP operator headroom, not 100% of host RAM.
+- **`max_spill_bytes`** limits live reservations shared by all sessions of one open database. The manager admits each run header, block and final index, Bloom filter and footer, temporary index spool growth and new temporary PAX page before writing. A refusal returns `Error::SpillLimitExceeded`. Read `db.spill_manager().active_spill_bytes()` for current usage. Reusing an allocated page costs no additional bytes. The last file handle releases its entire charge, so total bytes written over time may exceed this limit. Durable database files and view checkpoints are outside this budget.
+- **Temporary table memory** comes from `memory_limit_bytes`. A session with temporary tables reserves one eighth of that budget in whole frames, clamped to 4–64 pages. It releases the reservation and backing file after the last table is gone and the transaction finishes, or when the session ends.
 - **`spill_dir`**:
   - When `None`, temporary spill runs (`q_<query_id>_<seq>.run`) live directly under `<db_dir>/tmp_spill`.
   - When `Some(root)`, `SpillManager::open_for_database` canonicalizes `db_dir` and creates a database-private child directory `<root>/fdb-spill-<fnv1a_64_hex>` with `0o700` permissions on Unix and an advisory lock file `.fdb-spill.lock`. This lets multiple databases safely share a fast scratch mount (such as a local NVMe SSD or `/var/tmp`) without colliding.
-  - The directory is created lazily on the first actual spill (if it already exists at open, `open_for_database` locks it immediately and sweeps any orphaned `q_<query_id>_<seq>.run`, `x_<seq>.idx` and `l_<pid>_<seq>.loc` files left by a prior crash).
+  - The directory is created lazily on the first actual spill (if it already exists at open, `open_for_database` locks it immediately and sweeps any orphaned `q_<query_id>_<seq>.run`, `x_<seq>.idx`, `t_<session_id>_<seq>.pax` and `l_<pid>_<seq>.loc` files left by a prior crash).
   - Spill files are never `fsync`ed and unlink automatically when their `Arc<SpillFile>` drops.
 - **`worker_threads`**:
   - Upper bound on threads used per parallel pipeline stage (the coordinator thread itself participates as one worker, so `worker_threads = 1` runs completely inline with no worker thread spawns).
@@ -291,6 +294,7 @@ fn build_custom_config(spill_root: PathBuf) -> DbConfig {
         exec: ExecutionConfig {
             memory_limit_bytes: 256 * 1024 * 1024, // 256 MiB shared OLAP memory cap
             spill_trigger_ratio: 0.80,             // Spill pressure above 80% (~204.8 MiB)
+            max_spill_bytes: Some(8 * 1024 * 1024 * 1024), // 8 GiB live spill cap
             spill_dir: Some(spill_root),           // Dedicated scratch mount
             worker_threads: 4,
             target_batch_size: 2_048,

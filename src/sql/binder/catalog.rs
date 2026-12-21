@@ -22,6 +22,15 @@ pub(crate) trait RelationCatalog {
 
 impl RelationCatalog for Database {
     fn relation_table(&self, name: &str) -> Result<Option<RelationTable>> {
+        SessionCatalog::permanent(self).relation_table(name)
+    }
+    fn relation_view(&self, name: &str) -> Option<RelationView> {
+        SessionCatalog::permanent(self).relation_view(name)
+    }
+}
+
+impl RelationCatalog for SessionCatalog<'_> {
+    fn relation_table(&self, name: &str) -> Result<Option<RelationTable>> {
         let Ok(table_id) = self.table_id(name) else {
             return Ok(None);
         };

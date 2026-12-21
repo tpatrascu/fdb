@@ -2149,7 +2149,7 @@ mod tests {
             std::env::temp_dir().join(format!("fdb_dbsp_join_tile_refusal_{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let mem = Arc::new(MemoryManager::new(64 * 1024, 0.9));
-        let spill = Arc::new(SpillManager::open_for_database(&dir, None).unwrap());
+        let spill = Arc::new(SpillManager::open_for_database(&dir, None, None).unwrap());
         let factory = SpineFactory::ephemeral(Arc::clone(&mem), spill, 32 * 1024, 64, None);
         let left = one_wide_row("l", 16 * 1024);
         let right = one_wide_row("r", 16 * 1024);

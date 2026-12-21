@@ -1068,7 +1068,11 @@ fn resident_sweep_hints_rows_migrated_by_another_transactions_split() {
     let mut writer = TxnState::new(db.txn_mgr.begin(), db.cdc.recording_policy());
     for _ in 0..11 {
         writer
-            .insert(&db, tid, vec![Value::VarChar("w".repeat(400))])
+            .insert(
+                &txn::RowStorage::new(&db, None),
+                tid,
+                vec![Value::VarChar("w".repeat(400))],
+            )
             .unwrap();
     }
     assert_eq!(writer.written_leaf_pages, HashSet::from([original_leaf]));
@@ -1757,7 +1761,11 @@ fn committed_with_degraded_cdc_still_finishes_the_transaction() {
     let mut txn = db.begin_txn();
     let row = txn
         .inner
-        .insert(txn.db, tid, vec![Value::Int64(7)])
+        .insert(
+            &txn::RowStorage::new(txn.db, None),
+            tid,
+            vec![Value::Int64(7)],
+        )
         .unwrap();
     let err = txn.inner.commit(txn.db).unwrap_err();
     assert!(

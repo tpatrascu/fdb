@@ -53,6 +53,11 @@ impl BoundViewPlan {
                     schema_version,
                     ..
                 } => {
+                    if table_id.is_temp() {
+                        return Err(Error::ViewNotIncremental(
+                            "materialized views cannot reference temporary tables".into(),
+                        ));
+                    }
                     tables.insert(*table_id, *schema_version);
                 }
                 RelNode::ViewScan {

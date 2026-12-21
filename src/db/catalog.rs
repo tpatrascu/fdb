@@ -25,6 +25,7 @@ impl Database {
             cat.next_table_id = cat
                 .next_table_id
                 .checked_add(1)
+                .filter(|id| *id <= crate::types::TEMP_ID_BIT)
                 .ok_or_else(|| Error::InvalidSchema("table IDs have been exhausted".into()))?;
             tid
         };
@@ -36,13 +37,6 @@ impl Database {
             columns,
         };
         schema.validate()?;
-        if let Some(col) = schema.columns.iter().find(|c| c.data_type.is_list()) {
-            return Err(Error::Unsupported(format!(
-                "persisted array column '{}' ({}) is not yet supported",
-                col.name,
-                col.data_type.name()
-            )));
-        }
 
         // Reject a catalog that cannot hold the new entry before allocating anything. An
         // entry's encoded size does not depend on its root page, so a provisional handle
@@ -142,11 +136,13 @@ impl Database {
                 iids.push(IndexId(next_iid));
                 next_iid = next_iid
                     .checked_add(1)
+                    .filter(|id| *id <= crate::types::TEMP_ID_BIT)
                     .ok_or_else(|| Error::InvalidSchema("index IDs have been exhausted".into()))?;
             }
             cat.next_table_id = cat
                 .next_table_id
                 .checked_add(1)
+                .filter(|id| *id <= crate::types::TEMP_ID_BIT)
                 .ok_or_else(|| Error::InvalidSchema("table IDs have been exhausted".into()))?;
             cat.next_index_id = next_iid;
             (tid, iids)
@@ -159,13 +155,6 @@ impl Database {
             columns,
         };
         schema.validate()?;
-        if let Some(col) = schema.columns.iter().find(|c| c.data_type.is_list()) {
-            return Err(Error::Unsupported(format!(
-                "persisted array column '{}' ({}) is not yet supported",
-                col.name,
-                col.data_type.name()
-            )));
-        }
 
         let mut index_defs = Vec::with_capacity(index_specs.len());
         let mut saw_primary = false;
@@ -327,6 +316,7 @@ impl Database {
             cat.next_index_id = cat
                 .next_index_id
                 .checked_add(1)
+                .filter(|id| *id <= crate::types::TEMP_ID_BIT)
                 .ok_or_else(|| Error::InvalidSchema("index IDs have been exhausted".into()))?;
             iid
         };
@@ -352,45 +342,9 @@ impl Database {
         let index_handle = Arc::new(IndexHandle::new(def, root_page_id));
 
         // Backfill all visible rows at latest committed timestamp.
-        let backfill_res: Result<()> = (|| {
-            let snap = self.txn_mgr.snapshot_at(self.txn_mgr.latest_commit_ts());
-            let leaves =
-                collect_leaves_in_range(&self.bp, &table_handle, RowId(0)..RowId(u64::MAX))?;
-            let ovf_reader = self.bp.overflow_store();
-            let page_size = self.config.page_size;
-
-            for leaf_pid in leaves {
-                let guard = self.bp.fetch_read(leaf_pid)?;
-                let leaf = PaxLeafRef::new(&guard)?;
-                let vis = self.txn_mgr.build_visibility(&leaf, &snap);
-                let rids = leaf.row_ids();
-                let mut batch_entries = Vec::with_capacity(vis.selection.len());
-                for &slot in &vis.selection {
-                    let s = slot as usize;
-                    let rid = RowId(rids[s]);
-                    let vals = leaf.read_row(&schema, s, Some(&column_indices), &ovf_reader)?;
-                    let has_null = vals.iter().any(|v| matches!(v, Value::Null));
-                    let entry = encode_index_entry(&vals, rid, page_size)?;
-                    batch_entries.push((entry, has_null));
-                }
-                drop(guard);
-
-                for (entry, has_null) in batch_entries {
-                    if index_handle.def.unique && !has_null {
-                        let prefix = strip_row_id(&entry);
-                        let existing = index_lookup_prefix(&self.bp, &index_handle, prefix)?;
-                        if !existing.is_empty() {
-                            return Err(Error::UniqueViolation {
-                                index: name.clone(),
-                                table: schema.name.clone(),
-                            });
-                        }
-                    }
-                    index_insert(&self.bp, &index_handle, &entry)?;
-                }
-            }
-            Ok(())
-        })();
+        let snap = self.txn_mgr.snapshot_at(self.txn_mgr.latest_commit_ts());
+        let backfill_res =
+            backfill_index(&self.bp, &self.txn_mgr, &snap, &table_handle, &index_handle);
 
         if let Err(err) = backfill_res {
             // Reclaim any pages allocated during the failed index build so nothing leaks.
@@ -533,13 +487,6 @@ impl Database {
     /// Schema evolution: append a new column (with optional default value) and increment `schema_version`.
     /// Existing PAX leaf pages remain readable without eager rewrite and upgrade lazily on write/vacuum.
     pub fn alter_table_add_column(&self, table_id: TableId, col: ColumnDef) -> Result<u32> {
-        if col.data_type.is_list() {
-            return Err(Error::Unsupported(format!(
-                "persisted array column '{}' ({}) is not yet supported",
-                col.name,
-                col.data_type.name()
-            )));
-        }
         let _checkpoint = self.checkpoint_gate.read().unwrap();
         let _commit_order = self.commit_ddl_gate.write().unwrap();
         let _persist = self.catalog_persist_lock.lock().unwrap();
@@ -602,6 +549,64 @@ impl Database {
         }
         self.append_ddl_cdc_frame(pending_ddl)?;
         Ok(new_version)
+    }
+
+    /// Log the prospective catalog before switching names. The tree and all indexes
+    /// retain their identities. Stored view SQL still binds tables by name.
+    pub fn rename_table(&self, table_id: TableId, new_name: String) -> Result<()> {
+        let _checkpoint = self.checkpoint_gate.read().unwrap();
+        let _ddl = self.commit_ddl_gate.write().unwrap();
+        let _persist = self.catalog_persist_lock.lock().unwrap();
+        self.txn_mgr.ensure_commit_slots_drained()?;
+        if self.table_exists(&new_name) {
+            return Err(Error::TableAlreadyExists(new_name));
+        }
+        self.check_no_view_named(&new_name)?;
+        let handle = self.get_table_handle(table_id)?;
+        let mut candidate = handle.schema_snapshot();
+        if self.views.has_views_for_table(table_id) {
+            return Err(Error::SqlExec(format!(
+                "cannot rename table '{}' because materialized views depend on it",
+                candidate.name
+            )));
+        }
+        let old_name = std::mem::replace(&mut candidate.name, new_name.clone());
+        candidate.version = candidate
+            .version
+            .checked_add(1)
+            .ok_or_else(|| Error::InvalidSchema("schema version exhausted".into()))?;
+        candidate.validate()?;
+        let image = self.prospective_catalog_page(
+            &[Arc::new(TableHandle::new(
+                candidate.clone(),
+                handle.root_page(),
+                RowId(handle.next_row_id.load(AtomicOrdering::Acquire)),
+                handle.avg_varlen_budget,
+            ))],
+            &[],
+        )?;
+        let ddl =
+            self.cdc
+                .recording_policy()
+                .includes(table_id)
+                .then(|| CdcDdlEvent::RenameTable {
+                    table_id,
+                    schema_version: candidate.version,
+                    old_name: old_name.clone(),
+                    new_name: new_name.clone(),
+                });
+        let (lsn, pending) = self.log_catalog_image_with_ddl(&image, ddl)?;
+        {
+            let mut catalog = self.catalog.write().unwrap();
+            *handle.schema.write().unwrap() = candidate.clone();
+            catalog.table_ids_by_name.remove(&old_name);
+            catalog.table_ids_by_name.insert(new_name, table_id);
+        }
+        self.cdc.register_table_schema(&candidate);
+        if let Err(err) = self.install_logged_catalog_image(image, lsn) {
+            return Err(self.degrade_cdc_for_failed_ddl_install(pending.as_ref(), err));
+        }
+        self.append_ddl_cdc_frame(pending)
     }
 
     pub fn table_id(&self, name: &str) -> Result<TableId> {
@@ -993,7 +998,7 @@ impl Database {
 }
 
 impl Database {
-    pub(super) fn get_table_handle(&self, table_id: TableId) -> Result<Arc<TableHandle>> {
+    pub(crate) fn get_table_handle(&self, table_id: TableId) -> Result<Arc<TableHandle>> {
         self.catalog
             .read()
             .unwrap()
@@ -1243,4 +1248,50 @@ impl Database {
         });
         self.bp.replace_page(PageId::CATALOG, buf, lsn)
     }
+}
+
+pub(crate) fn backfill_index(
+    bp: &BufferPool,
+    txn_mgr: &TxnManager,
+    snap: &Snapshot,
+    table_handle: &TableHandle,
+    index_handle: &IndexHandle,
+) -> Result<()> {
+    let schema = table_handle.schema_snapshot();
+    let column_indices = &index_handle.def.column_indices;
+    let leaves = collect_leaves_in_range(bp, table_handle, RowId(0)..RowId(u64::MAX))?;
+    let ovf_reader = bp.overflow_store();
+    let page_size = bp.page_size();
+
+    for leaf_pid in leaves {
+        let guard = bp.fetch_read(leaf_pid)?;
+        let leaf = PaxLeafRef::new(&guard)?;
+        let vis = txn_mgr.build_visibility(&leaf, snap);
+        let rids = leaf.row_ids();
+        let mut batch_entries = Vec::with_capacity(vis.selection.len());
+        for &slot in &vis.selection {
+            let s = slot as usize;
+            let rid = RowId(rids[s]);
+            let vals = leaf.read_row(&schema, s, Some(column_indices), &ovf_reader)?;
+            let has_null = vals.iter().any(|v| matches!(v, Value::Null));
+            let entry = encode_index_entry(&vals, rid, page_size)?;
+            batch_entries.push((entry, has_null));
+        }
+        drop(guard);
+
+        for (entry, has_null) in batch_entries {
+            if index_handle.def.unique && !has_null {
+                let prefix = strip_row_id(&entry);
+                let existing = index_lookup_prefix(bp, index_handle, prefix)?;
+                if !existing.is_empty() {
+                    return Err(Error::UniqueViolation {
+                        index: index_handle.def.name.clone(),
+                        table: schema.name.clone(),
+                    });
+                }
+            }
+            index_insert(bp, index_handle, &entry)?;
+        }
+    }
+    Ok(())
 }

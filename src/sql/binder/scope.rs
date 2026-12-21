@@ -225,7 +225,7 @@ fn reject_unsupported_table_modifiers(
 }
 
 pub(super) fn bind_table_factor_dml(
-    db: &Database,
+    db: &SessionCatalog<'_>,
     factor: ast::TableFactor,
     offset: usize,
 ) -> Result<BoundRelation> {
