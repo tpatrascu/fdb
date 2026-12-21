@@ -20,7 +20,7 @@ use crate::exec::pipeline::plan::{
 };
 use crate::exec::pipeline::recursive::{
     AdaptiveInnerTable, AdaptiveStepDesc, MultiRowIndexSpec, RecMemberDriverDesc,
-    RecursiveGroupDriverDesc, StepExternalSpool, StepVariantDesc,
+    RecursiveGroupDriverDesc, RowStopLimit, StepExternalSpool, StepVariantDesc,
 };
 use crate::exec::pipeline::sort::SortKeySpec;
 use crate::exec::pipeline::window::VecWindowFunc;
@@ -28,8 +28,9 @@ use crate::exec::vec_expr::VecExpr;
 use crate::page::meta::ViewRefreshMode;
 use crate::sql::binder::{
     AggKind, BoundAlterDatabaseCdc, BoundConflictTarget, BoundDelete, BoundInsert,
-    BoundInsertSource, BoundOnConflict, BoundQuery, BoundRelation, BoundRetentionAction,
-    BoundReturning, BoundStatement, BoundTableIndexSpec, BoundUpdate, CteId, ExplainMode, JoinKind,
+    BoundInsertSource, BoundMerge, BoundOnConflict, BoundQuery, BoundRelation,
+    BoundRetentionAction, BoundReturning, BoundStatement, BoundTableIndexSpec, BoundUpdate, CteId,
+    ExplainMode, JoinKind,
 };
 use crate::sql::expr::{BinaryOp, BoundExpr, combine_conjuncts, split_conjuncts};
 use crate::sql::ir::lower::lower_query;
@@ -195,6 +196,11 @@ pub enum PhysicalPlan {
         table_name: String,
         schema: TableSchema,
         returning_columns: Option<Vec<ColumnMeta>>,
+        plan: Box<PipelinePlan>,
+    },
+    /// `MERGE`. `plan` returns the rows of `merge.query`.
+    Merge {
+        merge: Box<BoundMerge>,
         plan: Box<PipelinePlan>,
     },
     CreateTable {
@@ -393,6 +399,23 @@ fn plan_stmt_inner(
         }
         BoundStatement::Delete(del) => {
             plan_delete(db, del, optimize_enabled, stamps, view_stamps, index_stamps)
+        }
+        BoundStatement::Merge(merge) => {
+            push_stamp(stamps, merge.table_id, merge.schema.version);
+            let raw = lower_query(&merge.query)?;
+            collect_graph_stamps(&raw, stamps, view_stamps);
+            let graph = if optimize_enabled {
+                opt::optimize(raw, db)?
+            } else {
+                opt::decorrelate_only(raw)?
+            };
+            collect_graph_stamps(&graph, stamps, view_stamps);
+            let mut plan =
+                lower_graph_to_pipeline_plan(db, &graph, optimize_enabled, index_stamps)?;
+            // Inserts assign `RowId`s in row order, as for `INSERT ... SELECT`.
+            plan.serial = true;
+            let plan = Box::new(plan);
+            Ok(PhysicalPlan::Merge { merge, plan })
         }
         BoundStatement::CreateTable {
             temporary,
@@ -632,6 +655,19 @@ fn plan_stmt_inner(
                 }
                 BoundStatement::Update(BoundUpdate::Joined(j)) => {
                     let raw = lower_query(&j.query)?;
+                    let graph = if optimize_enabled {
+                        opt::optimize(raw, db)?
+                    } else {
+                        opt::decorrelate_only(raw)?
+                    };
+                    collect_graph_stamps(&graph, stamps, view_stamps);
+                    let meta = stats::compute_meta(&graph, db)?;
+                    Ok(PhysicalPlan::ExplainText(
+                        graph.explain_logical(Some(&meta)),
+                    ))
+                }
+                BoundStatement::Merge(m) => {
+                    let raw = lower_query(&m.query)?;
                     let graph = if optimize_enabled {
                         opt::optimize(raw, db)?
                     } else {
@@ -909,7 +945,18 @@ fn spool_projection(stage: &StreamingStageDesc, width: usize) -> Option<(usize, 
     (projection.len() == width).then_some((spool_id, projection))
 }
 
-fn strict_leaf_nodes(graph: &PlanGraph, root: NodeId) -> BTreeSet<NodeId> {
+/// Whether `id` is a self-reference below projections and filters only.
+fn is_self_ref_chain(graph: &PlanGraph, mut id: NodeId) -> bool {
+    loop {
+        match graph.node(id) {
+            RelNode::Project { input, .. } | RelNode::Filter { input, .. } => id = *input,
+            node => return matches!(node, RelNode::RecursiveSelfRef { .. }),
+        }
+    }
+}
+
+/// Self-references whose emptiness makes `root` empty.
+pub(crate) fn strict_leaf_nodes(graph: &PlanGraph, root: NodeId) -> BTreeSet<NodeId> {
     let mut out = BTreeSet::new();
     let mut stack = vec![root];
     let mut visited = BTreeSet::new();
@@ -993,6 +1040,8 @@ struct PhysicalLowerer<'a> {
     multi_row_indexes: Option<&'a mut Vec<MultiRowIndexSpec>>,
     spool_ids: BTreeMap<NodeId, (usize, Vec<ColId>, bool)>,
     group_spools: BTreeMap<NodeId, Vec<usize>>,
+    /// `LIMIT` and `OFFSET` of recursive groups that may stop once they have enough rows.
+    row_stop_limits: BTreeMap<NodeId, RowStopLimit>,
     /// ENG-4: how joins against `adaptive_scans` lower inside a recursive step template.
     adaptive_mode: AdaptiveLowering,
     /// Captured indexed base-table scans read directly by this step template instead of
@@ -1052,6 +1101,7 @@ fn lower_graph_to_pipeline_plan(
         multi_row_indexes: None,
         spool_ids: BTreeMap::new(),
         group_spools: BTreeMap::new(),
+        row_stop_limits: BTreeMap::new(),
         adaptive_mode: AdaptiveLowering::Off,
         adaptive_scans: BTreeSet::new(),
         index_join_tables: Vec::new(),
@@ -1995,6 +2045,15 @@ impl<'a> PhysicalLowerer<'a> {
                     } else {
                         None
                     };
+                    if let Some(limit) = &bound_limit
+                        && let Some(group) = self.row_stop_group(*input)
+                    {
+                        let stop = RowStopLimit {
+                            limit: limit.clone(),
+                            offset: bound_offset.clone(),
+                        };
+                        self.row_stop_limits.insert(group, stop);
+                    }
                     let (mut stage, cols) = self.lower_node(*input, scan_limit)?;
                     if bound_limit.is_some() || bound_offset.is_some() {
                         stage.ops.push(OpDesc::LimitOffset {
@@ -2168,44 +2227,14 @@ impl<'a> PhysicalLowerer<'a> {
 
         for (m_idx, (m, branch_splits)) in members.iter().zip(&split.member_splits).enumerate() {
             for (b_idx, branch_split) in branch_splits.iter().enumerate() {
-                let variant_assignments: Vec<Vec<(NodeId, CteId, RecursiveSelfRole)>> =
-                    if m.mode.is_keyed() {
-                        vec![branch_split.self_leaves.clone()]
-                    } else if branch_split.self_leaves.len() <= 1 {
-                        vec![
-                            branch_split
-                                .self_leaves
-                                .iter()
-                                .map(|&(lid, cid, _)| (lid, cid, RecursiveSelfRole::Delta))
-                                .collect(),
-                        ]
-                    } else {
-                        let k = branch_split.self_leaves.len();
-                        (0..k)
-                            .map(|j| {
-                                branch_split
-                                    .self_leaves
-                                    .iter()
-                                    .enumerate()
-                                    .map(|(idx, &(lid, cid, _))| {
-                                        let role = if idx < j {
-                                            RecursiveSelfRole::New
-                                        } else if idx == j {
-                                            RecursiveSelfRole::Delta
-                                        } else {
-                                            RecursiveSelfRole::Old
-                                        };
-                                        (lid, cid, role)
-                                    })
-                                    .collect()
-                            })
-                            .collect()
-                    };
+                let variant_assignments = branch_split.variants(m.mode.is_keyed());
                 let adaptive_caps: BTreeSet<NodeId> = branch_split
                     .captured_inputs
                     .iter()
                     .copied()
                     .filter(|c| deferred_caps[cap_node_to_idx[c]].is_some())
+                    // A nested recursion reads its inputs again each round. Give it spools.
+                    .filter(|_| branch_split.nested_nodes.is_empty())
                     .collect();
 
                 for (v_ord, leaf_assignments) in variant_assignments.iter().enumerate() {
@@ -2340,6 +2369,7 @@ impl<'a> PhysicalLowerer<'a> {
                 captured_outer_spools,
                 multi_row_indexes,
                 variants,
+                row_stop_limit: self.row_stop_limits.remove(&group_id),
             })),
         });
         self.group_spools.insert(group_id, output_spools.clone());
@@ -2458,11 +2488,41 @@ impl<'a> PhysicalLowerer<'a> {
             multi_row_indexes: (!m.mode.is_keyed()).then_some(multi_row_indexes),
             spool_ids: step_spool_ids,
             group_spools: BTreeMap::new(),
+            row_stop_limits: BTreeMap::new(),
             adaptive_mode: mode,
             adaptive_scans: adaptive_scans.clone(),
             index_join_tables: Vec::new(),
             last_inlj_key_columns: Vec::new(),
         };
+        if m.mode.is_keyed() {
+            // Evaluate a subplan with several consumers once per round, as outside recursion.
+            // The key index still serves references that only rename or filter the CTE.
+            for &id in &branch_split.dependent_nodes {
+                if id == step_root
+                    || step_lowerer.ref_counts[id.0 as usize] <= 1
+                    || branch_split.nested_nodes.contains(&id)
+                    || is_self_ref_chain(self.graph, id)
+                {
+                    continue;
+                }
+                let (stage, cols) = step_lowerer.lower_node_uncached(id, None)?;
+                let (spool_id, ordered) = match stage.source {
+                    SourceDesc::Spool { spool_id, ordered } if stage.ops.is_empty() => {
+                        (spool_id, ordered)
+                    }
+                    _ => {
+                        let spool_id = step_lowerer.alloc_spool();
+                        step_lowerer.stages.push(PipelineStageDesc {
+                            name: format!("cte_spool_{spool_id}"),
+                            stage,
+                            sink: SinkDesc::CteSpool { spool_id },
+                        });
+                        (spool_id, false)
+                    }
+                };
+                step_lowerer.spool_ids.insert(id, (spool_id, cols, ordered));
+            }
+        }
         let (mut step_final, step_cols) = step_lowerer.lower_node(step_root, None)?;
         let step_expected = &self.schemas[step_root.0 as usize];
         if &step_cols != step_expected {
@@ -2545,6 +2605,30 @@ impl<'a> PhysicalLowerer<'a> {
             },
             index_join_tables,
         ))
+    }
+
+    /// The recursive group whose rows `id` returns one for one, if nothing else reads it and
+    /// each round appends to its result (`UNION ALL`).
+    fn row_stop_group(&self, mut id: NodeId) -> Option<NodeId> {
+        loop {
+            if self.ref_counts[id.0 as usize] > 1 {
+                return None;
+            }
+            match self.graph.node(id) {
+                RelNode::Project { input, .. } => id = *input,
+                RelNode::RecursiveOutput { group, .. } => {
+                    let RelNode::RecursiveGroup { members } = self.graph.node(*group) else {
+                        return None;
+                    };
+                    let [member] = members.as_slice() else {
+                        return None;
+                    };
+                    let appends = !member.mode.is_keyed() && !member.mode.distinct();
+                    return (appends && self.ref_counts[group.0 as usize] == 1).then_some(*group);
+                }
+                _ => return None,
+            }
+        }
     }
 
     fn can_push_limit_hint(&self, id: NodeId) -> bool {
@@ -4297,6 +4381,15 @@ impl PhysicalPlan {
                 table_name, plan, ..
             } => {
                 let _ = writeln!(out, "{pad}JoinDelete [table={table_name}]");
+                plan.fmt_explain(out, indent + 1);
+            }
+            PhysicalPlan::Merge { merge, plan } => {
+                let _ = writeln!(
+                    out,
+                    "{pad}Merge [table={}, clauses={}]",
+                    merge.table_name,
+                    merge.clauses.len()
+                );
                 plan.fmt_explain(out, indent + 1);
             }
             PhysicalPlan::CreateTable { name, .. } => {

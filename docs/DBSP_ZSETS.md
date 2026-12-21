@@ -75,8 +75,8 @@ Live materialized views compile any incrementalizable optimizer `PlanGraph` into
 | Component | Spine key layout | Role & out-of-core behavior |
 | --- | --- | --- |
 | `SpineDistinctOp` | `FullRow` | Tracks exact `i64` input multiplicities across L0..Lk runs and emits $\Delta \in \{-1, 0, +1\}$ on $0 \leftrightarrow >0$ transitions. |
-| `SpineBilinearJoinOp` / `SpineOuterJoinOp` / `SpineSemiJoinOp` | `JoinPrefix` (encoded join key + full-row tiebreaker, Bloom-indexed on key prefix) | Supports `Inner`, `Cross`, `Left`, `Semi`, and `Anti` joins with NULL sentinels, `IS NOT DISTINCT FROM`, residual predicates, simultaneous left+right mutations, and bounded block-pair tiling. |
-| `SpineGroupByOp` | `SortPrefix` on group key (+ `DISTINCT` / `MIN`/`MAX` secondary spines) | Supports all SQL aggregates (`COUNT(*)`, `COUNT`, `SUM`, `AVG`, `MIN`, `MAX`, `DISTINCT`), checked `arrow_buffer::i256` integer overflow pre-WAL, retraction-exact `RetractableFloatSum` (exact cancellation + `NaN`/`±Inf` recovery), and empty-table ungrouped SQL semantics. |
+| `SpineBilinearJoinOp` / `SpineOuterJoinOp` / `SpineSemiJoinOp` | `JoinPrefix` (encoded join key + full-row tiebreaker, Bloom-indexed on key prefix) | Supports `Inner`, `Cross`, `Left`, `Full`, `Semi`, and `Anti` joins with NULL sentinels, `IS NOT DISTINCT FROM`, residual predicates, simultaneous left+right mutations, and bounded block-pair tiling. |
+| `SpineGroupByOp` | `SortPrefix` on group key (+ `DISTINCT` / `MIN`/`MAX` secondary spines) | Supports `COUNT(*)`, `COUNT`, `SUM`, `AVG`, `MIN`, `MAX`, `BOOL_*`, `BIT_*`, `ARG_MIN`, `ARG_MAX` and `ARRAY_AGG`, with `FILTER` and `DISTINCT` where SQL allows them. Bitwise aggregates count each bit, so that rows can leave again. `ARG_*` and `ARRAY_AGG` keep their inputs sorted in a secondary spine. Also checked `arrow_buffer::i256` integer overflow pre-WAL, retraction-exact `RetractableFloatSum` (exact cancellation + `NaN`/`±Inf` recovery), and empty-table ungrouped SQL semantics. |
 | `SpineWindowOp` | Self-delimiting partition prefix + order keys + full-row tiebreaker | Re-evaluates only partitions touched by $\Delta$ using the shared `WindowPartition` / `WindowPartitionEvaluator` (with spilled partition replay under tight memory caps). |
 | `SpineTopKOp` | `OrderKey` + full-row tiebreaker | Maintains the full sorted multiset spine and diffs `positive_range_iter(offset, limit)` across old and new snapshots. |
 | `MaterializedView` | Output `FullRow` `ColumnarSpine` + immutable `SpineSnapshot` | Lock-free `snapshot_output()` / `SpineScanSource` reads, Tier-1 lock-free optimistic group-commit path for non-cascading `OptimisticLinear` views, Tier-2 exact topological pre-WAL preparation (`ViewRegistry::commit_deltas_with_publish`) with retired file drops strictly outside `commit_publish_state`, `REFRESH ASYNC` background workers, and bounded `open_view_cdc_reader` fan-out (`ViewCdcHub`). |
@@ -249,13 +249,16 @@ Key `Database` methods ([`db.rs`](../src/db/mod.rs)):
 
 ### Accepted and rejected SQL shapes ([`views.rs`](../src/sql/views.rs), [`circuit.rs`](../src/dbsp/circuit/mod.rs))
 
-`CREATE MATERIALIZED VIEW [IF NOT EXISTS] <name> [(column, ...)] [REFRESH SYNC | ASYNC] AS <query>` must run outside an explicit `BEGIN` transaction block. Any query whose optimized `PlanGraph` contains no `DbspCompat::BatchOnly` nodes is accepted (including projections, filters, expressions, `DISTINCT`, multi-way `INNER`/`CROSS`/`LEFT`/`SEMI`/`ANTI` joins, `GROUP BY` + `HAVING` + all aggregates including `DISTINCT` and `SUM(UINT64)`, `WINDOW` functions, `ORDER BY ... LIMIT K [OFFSET M]`, `UNION`/`UNION ALL`/`INTERSECT`/`EXCEPT`, `WITH` CTEs, and views over views).
+`CREATE MATERIALIZED VIEW [IF NOT EXISTS] <name> [(column, ...)] [REFRESH SYNC | ASYNC] AS <query>` must run outside an explicit `BEGIN` transaction block. Any query whose optimized `PlanGraph` contains no `DbspCompat::BatchOnly` nodes is accepted (including projections, filters, expressions, `DISTINCT`, multi-way `INNER`/`CROSS`/`LEFT`/`RIGHT`/`FULL`/`SEMI`/`ANTI` joins, `LATERAL` table functions, `GROUP BY` + `HAVING` + aggregates including `DISTINCT`, `FILTER` and `SUM(UINT64)`, `WINDOW` functions, `ORDER BY ... LIMIT K [OFFSET M]`, `UNION`/`INTERSECT`/`EXCEPT` with or without `ALL`, `WITH` CTEs, recursion without `USING KEY`, and views over views).
 
 Non-incremental shapes are rejected with `Error::ViewNotIncremental`:
 - Unbounded `ORDER BY` without `LIMIT`, or `OFFSET` without `LIMIT`
 - `_row_id` references or positional query parameters (`$1`)
 - Un-decorrelated `Apply`, scalar subqueries (`Join(Single)`), or expression-position mark joins (`Join(Mark)`)
 - ASOF equality comparisons requiring deferred cross-family evaluation
+- `STRING_AGG`, `VARIANCE`, `STDDEV` and `MODE`
+- Keyed recursion (`USING KEY`)
+- `random()` and `setseed()`
 - `REFRESH SYNC` view depending on a `REFRESH ASYNC` view
 
 Use `EXPLAIN DBSP <sql>` to inspect the compiled `DbspCircuit` topology or verify incrementalizability before creating a view.
@@ -390,9 +393,9 @@ DELETE FROM sales WHERE id = 2;
 
 ## Recursive and temporal maintenance
 
-Incremental views support a single linear fixed-point step. A recursive CTE may have several anchors, which the view evaluates as one union, but only one recursive term. Keyed iteration (`USING KEY`) raises `Error::ViewNotIncremental`, including for `EXPLAIN DBSP`. A keyed replacement can invalidate earlier derivations. The batch state index does not track those dependencies. Several recursive terms, mutual recursion and preserved-side outer joins on feedback also remain batch-only. Maintenance uses the database round limit and preserves its error kind, count and limit when reporting a terminal failure.
+Incremental views support recursive CTEs with any number of anchors and steps, steps that read the CTE more than once (non-linear recursion), and mutually recursive groups. A step may keep the CTE on the preserved side of a `LEFT JOIN` or test it with `EXISTS` and `NOT EXISTS`. The anchors are evaluated as one union. Keyed iteration (`USING KEY`) raises `Error::ViewNotIncremental`, including for `EXPLAIN DBSP`. A keyed replacement can invalidate earlier derivations. The batch state index does not track those dependencies. A recursion that depends on an outer row through `LATERAL` is maintained as one recursion over all outer rows. Maintenance uses the database round limit and preserves its error kind, count and limit when reporting a terminal failure.
 
-The [fixed point](../src/dbsp/ops/fixed_point.rs) keeps round-keyed candidate counts, including suppressed discoveries. UNION also indexes discovery rounds. Removing a bridge revisits exclusions at later rounds so unsupported cycles disappear. Only the consolidated outer change reaches readers.
+The [fixed point](../src/dbsp/ops/fixed_point.rs) keeps, for each member of the group, round-keyed candidate counts, including suppressed discoveries. UNION also indexes discovery rounds. Removing a bridge revisits exclusions at later rounds so unsupported cycles disappear. Only the consolidated outer change reaches readers.
 
 For a band, probe the left delta against old right state and the right delta against new left state. Consolidate transient pairs before checking fallible predicates. For ASOF, evaluate the left delta against old winners and apply winner changes to new left rows. The earlier next live timestamp from the two timelines ends each changed interval. The two traces use the ordinary join checkpoint slots.
 

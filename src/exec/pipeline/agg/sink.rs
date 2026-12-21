@@ -480,7 +480,10 @@ impl HashAggregateSink {
                     for (arg_idx, expr) in spec.args.iter().enumerate() {
                         let arg = expr.eval(target_batch, ctx.params)?;
                         let arg = if (spec.distinct
-                            && matches!(spec.kind, AggKind::Sum | AggKind::BitXor)
+                            && matches!(
+                                spec.kind,
+                                AggKind::Sum | AggKind::BitXor | AggKind::Variance { .. }
+                            )
                             && arg_idx == 0)
                             || (matches!(spec.kind, AggKind::Min | AggKind::Max) && arg_idx == 0)
                         {
@@ -840,10 +843,12 @@ impl HashAggregateSink {
                     spec.output_type,
                     DataType::Int64 | DataType::UInt64 | DataType::Float64
                 ),
-                AggKind::Avg => spec.output_type == DataType::Float64,
+                AggKind::Avg | AggKind::Variance { .. } => spec.output_type == DataType::Float64,
                 AggKind::ArrayAgg => spec.output_type.is_list(),
                 AggKind::StringAgg => spec.output_type == DataType::VarChar,
-                AggKind::Min | AggKind::Max | AggKind::ArgMin | AggKind::ArgMax => true,
+                AggKind::Min | AggKind::Max | AggKind::ArgMin | AggKind::ArgMax | AggKind::Mode => {
+                    true
+                }
                 AggKind::BitAnd | AggKind::BitOr | AggKind::BitXor => {
                     crate::sql::types::is_bitwise_integer(spec.output_type)
                 }

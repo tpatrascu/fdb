@@ -407,9 +407,11 @@ fn remap_post_agg_hir_node(
             remap_post_agg_subquery_depth1(q, group_by, target_depth + 1)
         }
         HirExpr::InSubquery {
-            expr: e, subquery, ..
+            exprs, subquery, ..
         } => {
-            remap_post_agg_hir_expr(e, group_by, target_depth)?;
+            for e in exprs {
+                remap_post_agg_hir_expr(e, group_by, target_depth)?;
+            }
             remap_post_agg_subquery_depth1(subquery, group_by, target_depth + 1)
         }
         HirExpr::Window(w) => {
@@ -495,7 +497,20 @@ fn bind_post_agg_expr_node(
                     .into(),
             ));
         }
-        return bind_window_function_post_agg(ctx, f, scope, outer_scopes, group_by, aggregates);
+        return bind_window_call(ctx, f, &mut |ctx, e| {
+            bind_post_agg_expr(ctx, e, scope, outer_scopes, group_by, aggregates, false)
+        });
+    }
+    if let Some(rewritten) = desugar_row_expr(expr)? {
+        return bind_post_agg_expr_inner(
+            ctx,
+            &rewritten,
+            scope,
+            outer_scopes,
+            group_by,
+            aggregates,
+            allow_windows,
+        );
     }
 
     if let Some(agg) = try_bind_aggregate(ctx, expr, scope, outer_scopes)? {
@@ -539,8 +554,35 @@ fn bind_post_agg_expr_node(
         }
     }
 
+    if let Some(q) = quantified_subquery(expr)? {
+        let mut exprs = Vec::with_capacity(q.lhs.len());
+        for e in &q.lhs {
+            exprs.push(bind_post_agg_expr_inner(
+                ctx,
+                e,
+                scope,
+                outer_scopes,
+                group_by,
+                aggregates,
+                allow_windows,
+            )?);
+        }
+        let mut child_outers = outer_scopes.to_vec();
+        child_outers.push(scope);
+        let mut bound_sub = bind_query_ctx(ctx, q.subquery, &child_outers)?;
+        check_quantified_width(expr, exprs.len(), bound_sub.output_columns.len())?;
+        remap_post_agg_subquery_depth1(&mut bound_sub, group_by, 1)?;
+        return Ok(HirExpr::InSubquery {
+            exprs,
+            op: q.op,
+            subquery: Box::new(bound_sub),
+            negated: q.negated,
+        });
+    }
+
     // Recurse structurally on compound expressions over group keys & aggregates.
     match expr {
+        AstExpr::Tuple(_) => Err(unsupported_row()),
         AstExpr::Interval(iv) => Ok(HirExpr::Duration(parse_interval_micros(iv)?)),
         AstExpr::Nested(inner) => bind_post_agg_expr_inner(
             ctx,
@@ -735,23 +777,6 @@ fn bind_post_agg_expr_node(
                         negated: *negated,
                     })
                 }
-                ast::InTarget::Subquery(sub) => {
-                    let mut child_outers = outer_scopes.to_vec();
-                    child_outers.push(scope);
-                    let mut bound_sub = bind_query_ctx(ctx, sub, &child_outers)?;
-                    if bound_sub.output_columns.len() != 1 {
-                        return Err(Error::SqlPlan(format!(
-                            "IN subquery must return exactly 1 column, got {}",
-                            bound_sub.output_columns.len()
-                        )));
-                    }
-                    remap_post_agg_subquery_depth1(&mut bound_sub, group_by, 1)?;
-                    Ok(HirExpr::InSubquery {
-                        expr: Box::new(lhs),
-                        subquery: Box::new(bound_sub),
-                        negated: *negated,
-                    })
-                }
                 other => Err(Error::SqlPlan(format!("unsupported IN target: {other}"))),
             }
         }
@@ -889,7 +914,6 @@ fn bind_post_agg_expr_node(
             ..
         } => {
             let op = map_quantified_compare_op(compare_op)?;
-            reject_quantified_subquery(right)?;
             let l = bind_post_agg_expr_inner(
                 ctx,
                 left,
@@ -920,7 +944,6 @@ fn bind_post_agg_expr_node(
             right,
         } => {
             let op = map_quantified_compare_op(compare_op)?;
-            reject_quantified_subquery(right)?;
             let l = bind_post_agg_expr_inner(
                 ctx,
                 left,
@@ -1051,6 +1074,9 @@ fn bind_post_agg_expr_node(
                     return wrap_array_subquery_hir(bound_sub);
                 }
             }
+            if row_fields(expr).is_some() {
+                return Err(unsupported_row());
+            }
             let raw_args = extract_function_args(&f.args)?;
             let func = resolve_scalar_func(f, raw_args.len())?;
             let mut args = Vec::with_capacity(raw_args.len());
@@ -1094,6 +1120,13 @@ pub(super) fn is_aggregate_func_name(name: &str) -> bool {
             | "bit_and"
             | "bit_or"
             | "bit_xor"
+            | "var_pop"
+            | "var_samp"
+            | "variance"
+            | "stddev_pop"
+            | "stddev_samp"
+            | "stddev"
+            | "mode"
     )
 }
 
@@ -1143,6 +1176,14 @@ fn try_bind_aggregate(
             "aggregate {name} requires an argument list"
         )));
     };
+    if name == "mode" {
+        return bind_mode(ctx, f, list, filter, scope, outer_scopes).map(Some);
+    }
+    if !f.within_group.is_empty() {
+        return Err(Error::SqlPlan(format!(
+            "WITHIN GROUP is only supported for MODE, not {name}"
+        )));
+    }
     let distinct = matches!(
         list.duplicate_treatment,
         Some(ast::DuplicateTreatment::Distinct)
@@ -1285,6 +1326,22 @@ fn try_bind_aggregate(
         let mut bound_args = Vec::with_capacity(2);
         for arg in &list.args {
             match arg {
+                // Order by the fields in turn. A row with a NULL field is ignored like any
+                // other NULL key.
+                ast::FunctionArg::Unnamed(ast::FunctionArgExpr::Expr(e))
+                    if bound_args.len() == 1 && row_fields(e).is_some_and(|f| !f.is_empty()) =>
+                {
+                    let mut fields = Vec::new();
+                    for field in row_fields(e).unwrap_or_default() {
+                        let bound =
+                            bind_hir_expr(ctx, field, scope, outer_scopes, ExprFlags::FILTER)?;
+                        fields.push(bound);
+                    }
+                    bound_args.push(HirExpr::ScalarFunc {
+                        func: ScalarFunc::RowKey,
+                        args: fields,
+                    });
+                }
                 ast::FunctionArg::Unnamed(ast::FunctionArgExpr::Expr(e)) => {
                     bound_args.push(bind_hir_expr(
                         ctx,
@@ -1408,6 +1465,22 @@ fn try_bind_aggregate(
             (AggKind::Sum, out_ty)
         }
         "avg" => (AggKind::Avg, DataType::Float64),
+        "var_pop" | "var_samp" | "variance" | "stddev_pop" | "stddev_samp" | "stddev" => {
+            if let Some(t) = arg_expr_ty
+                && !matches!(t, ExprType::Value(dt) if promote_numeric_type(dt, dt).is_some())
+            {
+                return Err(Error::SqlPlan(format!(
+                    "aggregate {} expects a numeric argument, got {}",
+                    name.to_ascii_uppercase(),
+                    t.name()
+                )));
+            }
+            let kind = AggKind::Variance {
+                sample: !name.ends_with("_pop"),
+                sqrt: name.starts_with("stddev"),
+            };
+            (kind, DataType::Float64)
+        }
         "min" => (AggKind::Min, arg_ty.unwrap_or(DataType::VarChar)),
         "max" => (AggKind::Max, arg_ty.unwrap_or(DataType::VarChar)),
         _ => unreachable!(),
@@ -1421,4 +1494,50 @@ fn try_bind_aggregate(
         order_by: Vec::new(),
         output_type,
     }))
+}
+
+/// Bind `MODE() WITHIN GROUP (ORDER BY x)`.
+fn bind_mode(
+    ctx: &mut BinderCtx<'_>,
+    f: &ast::Function,
+    list: &ast::FunctionArgumentList,
+    filter: Option<HirExpr>,
+    scope: &Scope<'_>,
+    outer_scopes: &[&Scope<'_>],
+) -> Result<HirAggregate> {
+    let [order] = f.within_group.as_slice() else {
+        return Err(Error::SqlPlan(
+            "MODE requires WITHIN GROUP (ORDER BY expression)".into(),
+        ));
+    };
+    if !list.args.is_empty() || list.duplicate_treatment.is_some() || !list.clauses.is_empty() {
+        return Err(Error::SqlPlan(
+            "MODE takes no arguments; use MODE() WITHIN GROUP (ORDER BY expression)".into(),
+        ));
+    }
+    if expr_contains_aggregate(&order.expr) || expr_contains_window(&order.expr) {
+        return Err(Error::SqlPlan(
+            "aggregate and window functions are not allowed inside WITHIN GROUP".into(),
+        ));
+    }
+    let expr = bind_hir_expr(ctx, &order.expr, scope, outer_scopes, ExprFlags::FILTER)?;
+    if matches!(expr.inferred_expr_type(), Some(ExprType::Duration)) {
+        return Err(Error::SqlPlan(
+            "INTERVAL values are not supported in MODE".into(),
+        ));
+    }
+    let asc = !matches!(order.options.sort, Some(ast::OrderBySort::Desc));
+    Ok(HirAggregate {
+        kind: AggKind::Mode,
+        output_type: expr.inferred_type().unwrap_or(DataType::VarChar),
+        args: vec![expr.clone()],
+        filter,
+        distinct: false,
+        order_by: vec![HirOrderBy {
+            expr,
+            asc,
+            // MODE ignores NULLs.
+            nulls_first: !asc,
+        }],
+    })
 }

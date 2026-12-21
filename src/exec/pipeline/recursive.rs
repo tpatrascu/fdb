@@ -17,6 +17,7 @@ use crate::dbsp::ops::{PositiveWeightExpander, align_batch_schema};
 use crate::error::{Error, Result};
 use crate::exec::batch::{ExecBatch, PrepareStage, StagedBatch};
 use crate::exec::pipeline::plan::{PipelinePlan, RuntimeState, StreamingStageDesc};
+use crate::exec::pipeline::scan::eval_usize_limit;
 use crate::exec::pipeline::scheduler::{Pipeline, execute_pipeline};
 use crate::exec::pipeline::spool::{SpoolBuffer, SpoolSource};
 use crate::exec::pipeline::{
@@ -24,6 +25,7 @@ use crate::exec::pipeline::{
 };
 use crate::exec::spill::MemoryPressure;
 use crate::exec::telemetry::{RecursionTermination, RecursiveTelemetry};
+use crate::sql::expr::BoundExpr;
 use crate::sql::ir::{RecursiveMode, RecursiveSelfRole};
 use crate::types::TableId;
 
@@ -148,6 +150,15 @@ pub struct RecursiveGroupDriverDesc {
     pub captured_outer_spools: Vec<usize>,
     pub multi_row_indexes: Vec<MultiRowIndexSpec>,
     pub variants: Vec<StepVariantDesc>,
+    pub row_stop_limit: Option<RowStopLimit>,
+}
+
+/// `LIMIT` and `OFFSET` of the only reader of a `UNION ALL` recursion (REC-9). No later round
+/// can change the result once the group has returned `offset + limit` rows.
+#[derive(Debug, Clone)]
+pub struct RowStopLimit {
+    pub limit: BoundExpr,
+    pub offset: Option<BoundExpr>,
 }
 
 /// Zero-copy schema alignment operator ensuring every anchor and step batch carries the exact
@@ -547,6 +558,17 @@ pub(crate) fn execute_recursive_group_stage(
         let names: Vec<&str> = desc.members.iter().map(|m| m.cte_name.as_str()).collect();
         p.begin(&names.join(","));
     }
+    let row_stop = match &desc.row_stop_limit {
+        Some(stop) => {
+            let limit = eval_usize_limit(&stop.limit, ctx.params, "LIMIT")?;
+            let offset = match &stop.offset {
+                Some(offset) => eval_usize_limit(offset, ctx.params, "OFFSET")?,
+                None => 0,
+            };
+            Some(limit.saturating_add(offset) as u64)
+        }
+        None => None,
+    };
     let outputs: Vec<&Arc<SpoolBuffer>> = desc
         .members
         .iter()
@@ -705,6 +727,7 @@ pub(crate) fn execute_recursive_group_stage(
     let mut shared_hoisted: HashMap<usize, SharedHoistedJoin> = HashMap::new();
 
     // 3. Semi-naive fixpoint loop across the SCC group.
+    let mut returned_rows = 0u64;
     for round in 0usize.. {
         if ctx.is_cancelled() {
             return Err(Error::Cancelled);
@@ -744,7 +767,9 @@ pub(crate) fn execute_recursive_group_stage(
         }
         telemetry.frontier(round, frontier_rows);
         ctx.stats.record_recursive_frontier(frontier_rows);
-        if round >= ctx.max_recursion_rounds() {
+        returned_rows = returned_rows.saturating_add(frontier_rows);
+        let enough = row_stop.is_some_and(|stop| returned_rows >= stop);
+        if round >= ctx.max_recursion_rounds() && !enough {
             let cte = desc
                 .members
                 .iter()
@@ -767,6 +792,10 @@ pub(crate) fn execute_recursive_group_stage(
             {
                 append_spool_to_spool(&frontiers[m_idx], outputs[m_idx], ctx)?;
             }
+        }
+        if enough {
+            telemetry.termination = RecursionTermination::RowLimit;
+            break;
         }
         for (slot, spec) in desc.multi_row_indexes.iter().enumerate() {
             let f = &frontiers[spec.member_idx];

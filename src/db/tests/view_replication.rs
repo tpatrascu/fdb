@@ -1000,6 +1000,8 @@ fn a_checkpoint_waits_for_output_and_reports_why_it_cannot_go_on() {
         let before = w.db.view_checkpoint_commit_ts("g").unwrap();
         let last = w.there_and_back(1);
         gate.reached();
+        // An asynchronous view may have applied only the first of the two commits.
+        w.db.wait_for_view_commit_ts("g", last, Some(WAIT)).unwrap();
         std::thread::scope(|s| {
             let db = &w.db;
             let waiter = s.spawn(|| db.checkpoint_view("g"));

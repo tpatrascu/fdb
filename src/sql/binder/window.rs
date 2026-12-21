@@ -163,6 +163,13 @@ fn resolve_window_kind_and_type(
             let ty = args[0].inferred_type().unwrap_or(DataType::VarChar);
             Ok((WindowFuncKind::LastValue, ty, true))
         }
+        "nth_value" => {
+            if args.len() != 2 || has_wildcard {
+                return Err(Error::SqlPlan("NTH_VALUE expects 2 arguments".into()));
+            }
+            let ty = args[0].inferred_type().unwrap_or(DataType::VarChar);
+            Ok((WindowFuncKind::NthValue, ty, true))
+        }
         "count" => {
             if has_wildcard {
                 Ok((WindowFuncKind::CountStar, DataType::Int64, false))
@@ -219,29 +226,84 @@ fn resolve_window_kind_and_type(
     }
 }
 
-fn extract_window_spec(f: &ast::Function) -> Result<&ast::WindowSpec> {
-    if f.filter.is_some() {
-        return Err(Error::SqlPlan(
-            "window FILTER (WHERE ...) is not supported".into(),
-        ));
+/// Resolve the `WINDOW` clause of one `SELECT`. A definition may build on an earlier one.
+pub(super) fn resolve_named_windows(
+    defs: &[ast::NamedWindowDefinition],
+) -> Result<HashMap<String, ast::WindowSpec>> {
+    let mut out = HashMap::with_capacity(defs.len());
+    for ast::NamedWindowDefinition(name, def) in defs {
+        let spec = match def {
+            ast::NamedWindowExpr::NamedWindow(base) => lookup_window(&out, base)?.clone(),
+            ast::NamedWindowExpr::WindowSpec(spec) => extend_window(&out, spec)?,
+        };
+        let name = normalize_ident(name);
+        if out.insert(name.clone(), spec).is_some() {
+            return Err(Error::SqlPlan(format!(
+                "window '{name}' is already defined"
+            )));
+        }
     }
+    Ok(out)
+}
+
+fn lookup_window<'a>(
+    windows: &'a HashMap<String, ast::WindowSpec>,
+    name: &ast::Ident,
+) -> Result<&'a ast::WindowSpec> {
+    let name = normalize_ident(name);
+    windows
+        .get(&name)
+        .ok_or_else(|| Error::SqlPlan(format!("window '{name}' does not exist")))
+}
+
+/// Expand `(w ORDER BY ...)`. PostgreSQL lets the new window add an ordering and a frame, but
+/// not replace what `w` already fixes.
+fn extend_window(
+    windows: &HashMap<String, ast::WindowSpec>,
+    spec: &ast::WindowSpec,
+) -> Result<ast::WindowSpec> {
+    let Some(base_name) = &spec.window_name else {
+        return Ok(spec.clone());
+    };
+    let base = lookup_window(windows, base_name)?;
+    if !spec.partition_by.is_empty() {
+        return Err(Error::SqlPlan(format!(
+            "cannot override PARTITION BY clause of window '{base_name}'"
+        )));
+    }
+    if !spec.order_by.is_empty() && !base.order_by.is_empty() {
+        return Err(Error::SqlPlan(format!(
+            "cannot override ORDER BY clause of window '{base_name}'"
+        )));
+    }
+    if base.window_frame.is_some() {
+        return Err(Error::SqlPlan(format!(
+            "cannot copy window '{base_name}' because it has a frame clause"
+        )));
+    }
+    Ok(ast::WindowSpec {
+        window_name: None,
+        partition_by: base.partition_by.clone(),
+        order_by: if spec.order_by.is_empty() {
+            base.order_by.clone()
+        } else {
+            spec.order_by.clone()
+        },
+        window_frame: spec.window_frame.clone(),
+    })
+}
+
+fn extract_window_spec(ctx: &BinderCtx<'_>, f: &ast::Function) -> Result<ast::WindowSpec> {
     if f.null_treatment.is_some() {
         return Err(Error::SqlPlan(
             "IGNORE/RESPECT NULLS in window functions is not supported".into(),
         ));
     }
+    let empty = HashMap::new();
+    let windows = ctx.named_windows.last().unwrap_or(&empty);
     match f.over.as_ref() {
-        Some(ast::WindowType::WindowSpec(spec)) => {
-            if spec.window_name.is_some() {
-                return Err(Error::SqlPlan(
-                    "named WINDOW references are not yet supported".into(),
-                ));
-            }
-            Ok(spec)
-        }
-        Some(ast::WindowType::NamedWindow(_)) => Err(Error::SqlPlan(
-            "named WINDOW definitions are not yet supported".into(),
-        )),
+        Some(ast::WindowType::WindowSpec(spec)) => extend_window(windows, spec),
+        Some(ast::WindowType::NamedWindow(name)) => lookup_window(windows, name).cloned(),
         None => unreachable!(),
     }
 }
@@ -278,46 +340,83 @@ fn extract_window_raw_args(f: &ast::Function) -> Result<(bool, Vec<AstExpr>)> {
     Ok((has_wildcard, exprs))
 }
 
-pub(super) fn bind_window_function(
-    ctx: &mut BinderCtx<'_>,
+/// Binds an argument or key of a window call in the caller's scope.
+type BindWindowExpr<'f, 'db> = dyn FnMut(&mut BinderCtx<'db>, &AstExpr) -> Result<HirExpr> + 'f;
+
+/// Bind `func(...) [FILTER (WHERE p)] OVER (...)`.
+pub(super) fn bind_window_call<'db>(
+    ctx: &mut BinderCtx<'db>,
     f: &ast::Function,
-    scope: &Scope<'_>,
-    outer_scopes: &[&Scope<'_>],
+    bind: &mut BindWindowExpr<'_, 'db>,
 ) -> Result<HirExpr> {
-    let spec = extract_window_spec(f)?;
+    let spec = extract_window_spec(ctx, f)?;
     let name = normalize_object_name(&f.name)?;
-    let (has_wildcard, raw_args) = extract_window_raw_args(f)?;
+    let (mut has_wildcard, raw_args) = extract_window_raw_args(f)?;
     let mut args = Vec::with_capacity(raw_args.len());
     for a in &raw_args {
-        args.push(bind_hir_expr(
-            ctx,
-            a,
-            scope,
-            outer_scopes,
-            ExprFlags::FILTER,
-        )?);
+        args.push(bind(ctx, a)?);
     }
-    let (func, output_type, nullable) = resolve_window_kind_and_type(&name, has_wildcard, &args)?;
+    if let Some(filter) = &f.filter {
+        if !matches!(name.as_str(), "count" | "sum" | "avg" | "min" | "max") {
+            return Err(Error::SqlPlan(format!(
+                "FILTER is not supported for the non-aggregate window function {name}"
+            )));
+        }
+        let pred = bind(ctx, filter)?;
+        if let Some(ty) = pred.inferred_type()
+            && ty != DataType::Bool
+        {
+            return Err(Error::SqlPlan(format!(
+                "FILTER predicate must be BOOL, got {}",
+                ty.name()
+            )));
+        }
+        // These aggregates ignore NULL arguments, so excluded rows supply NULL.
+        let arg = if has_wildcard {
+            has_wildcard = false;
+            HirExpr::Literal(Value::Int64(1))
+        } else if args.len() == 1 {
+            args.pop().unwrap()
+        } else {
+            return Err(Error::SqlPlan(format!(
+                "aggregate {name} expects 1 argument, got {}",
+                args.len()
+            )));
+        };
+        args = vec![HirExpr::Case {
+            operand: None,
+            when_then: vec![(pred, arg)],
+            else_expr: None,
+        }];
+    }
+
     let mut partition_by = Vec::with_capacity(spec.partition_by.len());
     for p in &spec.partition_by {
-        partition_by.push(bind_hir_expr(
-            ctx,
-            p,
-            scope,
-            outer_scopes,
-            ExprFlags::FILTER,
-        )?);
+        partition_by.push(bind(ctx, p)?);
     }
     let mut order_by = Vec::with_capacity(spec.order_by.len());
     for o in &spec.order_by {
         let asc = !matches!(o.options.sort, Some(ast::OrderBySort::Desc));
-        let nulls_first = o.options.nulls_first.unwrap_or(!asc);
         order_by.push(HirOrderBy {
-            expr: bind_hir_expr(ctx, &o.expr, scope, outer_scopes, ExprFlags::FILTER)?,
+            expr: bind(ctx, &o.expr)?,
             asc,
-            nulls_first,
+            nulls_first: o.options.nulls_first.unwrap_or(!asc),
         });
     }
+
+    if matches!(name.as_str(), "ntile" | "percent_rank" | "cume_dist") {
+        if has_wildcard || args.len() != usize::from(name == "ntile") {
+            return Err(Error::SqlPlan(format!(
+                "{}() takes {} argument{}",
+                name.to_ascii_uppercase(),
+                usize::from(name == "ntile"),
+                if name == "ntile" { "" } else { "s" }
+            )));
+        }
+        return Ok(bind_distribution(&name, args.pop(), partition_by, order_by));
+    }
+
+    let (func, output_type, nullable) = resolve_window_kind_and_type(&name, has_wildcard, &args)?;
     let frame = bind_window_frame(spec.window_frame.as_ref(), &order_by)?;
     Ok(HirExpr::Window(Box::new(HirWindowExpr {
         func,
@@ -330,68 +429,83 @@ pub(super) fn bind_window_function(
     })))
 }
 
-pub(super) fn bind_window_function_post_agg(
-    ctx: &mut BinderCtx<'_>,
-    f: &ast::Function,
-    scope: &Scope<'_>,
-    outer_scopes: &[&Scope<'_>],
-    group_by: &[HirExpr],
-    aggregates: &mut Vec<HirAggregate>,
-) -> Result<HirExpr> {
-    let spec = extract_window_spec(f)?;
-    let name = normalize_object_name(&f.name)?;
-    let (has_wildcard, raw_args) = extract_window_raw_args(f)?;
-    let mut args = Vec::with_capacity(raw_args.len());
-    for a in &raw_args {
-        args.push(bind_post_agg_expr(
-            ctx,
-            a,
-            scope,
-            outer_scopes,
-            group_by,
-            aggregates,
-            false,
-        )?);
+/// `NTILE`, `PERCENT_RANK` and `CUME_DIST` are arithmetic over `ROW_NUMBER`, `RANK` and
+/// `COUNT(*)`. They ignore the window's frame clause.
+fn bind_distribution(
+    name: &str,
+    buckets: Option<HirExpr>,
+    partition_by: Vec<HirExpr>,
+    order_by: Vec<HirOrderBy>,
+) -> HirExpr {
+    let window = |func, order_by: Vec<HirOrderBy>, frame_end| {
+        HirExpr::Window(Box::new(HirWindowExpr {
+            func,
+            args: Vec::new(),
+            partition_by: partition_by.clone(),
+            order_by,
+            frame: WindowFrameSpec {
+                units: if frame_end == WindowFrameBoundSpec::CurrentRow {
+                    WindowFrameUnits::Range
+                } else {
+                    WindowFrameUnits::Rows
+                },
+                start: WindowFrameBoundSpec::UnboundedPreceding,
+                end: frame_end,
+            },
+            output_type: DataType::Int64,
+            nullable: false,
+        }))
+    };
+    let binary = |left, op, right| HirExpr::Binary {
+        left: Box::new(left),
+        op,
+        right: Box::new(right),
+    };
+    let float = |expr| HirExpr::Cast {
+        expr: Box::new(expr),
+        target: DataType::Float64,
+    };
+    let one = || HirExpr::Literal(Value::Int64(1));
+    use WindowFrameBoundSpec::{CurrentRow, UnboundedFollowing};
+    let total = window(
+        WindowFuncKind::CountStar,
+        order_by.clone(),
+        UnboundedFollowing,
+    );
+    match name {
+        "ntile" => HirExpr::ScalarFunc {
+            func: ScalarFunc::Ntile,
+            args: vec![
+                window(WindowFuncKind::RowNumber, order_by, CurrentRow),
+                total,
+                buckets.expect("checked arity"),
+            ],
+        },
+        // (rank - 1) / (rows - 1), and 0 for a single row.
+        "percent_rank" => binary(
+            float(binary(
+                window(WindowFuncKind::Rank, order_by, CurrentRow),
+                BinaryOp::Sub,
+                one(),
+            )),
+            BinaryOp::Div,
+            float(HirExpr::ScalarFunc {
+                func: ScalarFunc::Greatest,
+                args: vec![binary(total, BinaryOp::Sub, one()), one()],
+            }),
+        ),
+        // Rows up to the last peer of the current row, over all rows.
+        _ => {
+            let end = if order_by.is_empty() {
+                UnboundedFollowing
+            } else {
+                CurrentRow
+            };
+            binary(
+                float(window(WindowFuncKind::CountStar, order_by, end)),
+                BinaryOp::Div,
+                float(total),
+            )
+        }
     }
-    let (func, output_type, nullable) = resolve_window_kind_and_type(&name, has_wildcard, &args)?;
-    let mut partition_by = Vec::with_capacity(spec.partition_by.len());
-    for p in &spec.partition_by {
-        partition_by.push(bind_post_agg_expr(
-            ctx,
-            p,
-            scope,
-            outer_scopes,
-            group_by,
-            aggregates,
-            false,
-        )?);
-    }
-    let mut order_by = Vec::with_capacity(spec.order_by.len());
-    for o in &spec.order_by {
-        let asc = !matches!(o.options.sort, Some(ast::OrderBySort::Desc));
-        let nulls_first = o.options.nulls_first.unwrap_or(!asc);
-        order_by.push(HirOrderBy {
-            expr: bind_post_agg_expr(
-                ctx,
-                &o.expr,
-                scope,
-                outer_scopes,
-                group_by,
-                aggregates,
-                false,
-            )?,
-            asc,
-            nulls_first,
-        });
-    }
-    let frame = bind_window_frame(spec.window_frame.as_ref(), &order_by)?;
-    Ok(HirExpr::Window(Box::new(HirWindowExpr {
-        func,
-        args,
-        partition_by,
-        order_by,
-        frame,
-        output_type,
-        nullable,
-    })))
 }

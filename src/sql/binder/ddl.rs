@@ -188,6 +188,112 @@ fn extract_index_column_name(ic: &ast::IndexColumn) -> Result<String> {
     }
 }
 
+struct CtasTarget {
+    temporary: Option<ast::OnCommit>,
+    name: String,
+    if_not_exists: bool,
+    with_data: bool,
+}
+
+/// Bind `CREATE TABLE ... AS query` or `SELECT ... INTO`.
+fn bind_ctas(
+    db: &SessionCatalog<'_>,
+    target: CtasTarget,
+    query: &ast::Query,
+    ctas_aliases: Option<Vec<String>>,
+    keys: &CteExtensions,
+) -> Result<BoundStatement> {
+    let query = bind_query(db, query, keys)?;
+    if query.output_columns.is_empty() {
+        return Err(Error::SqlPlan(
+            "CREATE TABLE ... AS query must return at least one column".into(),
+        ));
+    }
+    if let Some(ref aliases) = ctas_aliases
+        && aliases.len() != query.output_columns.len()
+    {
+        return Err(Error::SqlPlan(format!(
+            "CREATE TABLE ... AS specifies {} column aliases, but query returns {} columns",
+            aliases.len(),
+            query.output_columns.len()
+        )));
+    }
+    let untyped = set_expr_untyped_nulls(&query.body);
+    let mut columns = Vec::with_capacity(query.output_columns.len());
+    let mut seen = std::collections::HashSet::with_capacity(query.output_columns.len());
+    for (i, col_meta) in query.output_columns.iter().enumerate() {
+        let col_name = match &ctas_aliases {
+            Some(aliases) => aliases[i].clone(),
+            None => col_meta.name.clone(),
+        };
+        if RESERVED_COLUMN_NAMES.contains(&col_name.as_str()) {
+            return Err(Error::SqlPlan(format!(
+                "column name '{col_name}' is reserved for fdb system columns"
+            )));
+        }
+        if !seen.insert(col_name.clone()) {
+            return Err(Error::SqlPlan(format!(
+                "duplicate column name '{col_name}' in CREATE TABLE ... AS"
+            )));
+        }
+        if untyped.get(i).copied().unwrap_or(false) {
+            return Err(Error::SqlPlan(format!(
+                "CREATE TABLE ... AS column {} ('{col_name}') has an untyped NULL or parameter; add an explicit CAST",
+                i + 1
+            )));
+        }
+        columns.push(ColumnDef::new(col_name, col_meta.data_type, true));
+    }
+    Ok(BoundStatement::CreateTableAs {
+        temporary: target.temporary,
+        name: target.name,
+        columns,
+        query: Box::new(query),
+        if_not_exists: target.if_not_exists,
+        with_data: target.with_data,
+    })
+}
+
+/// Remove the `INTO` clause from the first `SELECT` of `query`.
+pub(super) fn take_select_into(query: &mut ast::Query) -> Option<ast::SelectInto> {
+    let mut body = query.body.as_mut();
+    loop {
+        match body {
+            ast::SetExpr::Select(select) => return select.into.take(),
+            ast::SetExpr::SetOperation { left, .. } => body = left,
+            _ => return None,
+        }
+    }
+}
+
+/// Bind `SELECT ... INTO [TEMP] [TABLE] name` as `CREATE TABLE name AS SELECT ...`.
+pub(super) fn bind_select_into(
+    db: &SessionCatalog<'_>,
+    into: ast::SelectInto,
+    query: &ast::Query,
+    keys: &CteExtensions,
+) -> Result<BoundStatement> {
+    if into.unlogged {
+        return Err(Error::SqlPlan("UNLOGGED tables are not supported".into()));
+    }
+    let name = match into.targets.as_slice() {
+        [AstExpr::Identifier(name)] => ast::ObjectName::from(vec![name.clone()]),
+        [AstExpr::CompoundIdentifier(parts)] => ast::ObjectName::from(parts.clone()),
+        _ => {
+            return Err(Error::SqlPlan(
+                "SELECT ... INTO requires one table name".into(),
+            ));
+        }
+    };
+    let target = CtasTarget {
+        temporary: into.temporary.then_some(ast::OnCommit::PreserveRows),
+        name: normalize_object_name(&name)?,
+        if_not_exists: false,
+        with_data: true,
+    };
+    bind_ctas(db, target, query, None, keys)
+}
+
 pub(super) fn bind_create_table(
     db: &SessionCatalog<'_>,
     ct: ast::CreateTable,
@@ -223,55 +329,13 @@ pub(super) fn bind_create_table(
             ));
         }
         let with_data = ct.with_data.is_none_or(|wd| wd.data);
-        let query = bind_query(db, &query_ast, keys)?;
-        if query.output_columns.is_empty() {
-            return Err(Error::SqlPlan(
-                "CREATE TABLE ... AS query must return at least one column".into(),
-            ));
-        }
-        if let Some(ref aliases) = ctas_aliases
-            && aliases.len() != query.output_columns.len()
-        {
-            return Err(Error::SqlPlan(format!(
-                "CREATE TABLE ... AS specifies {} column aliases, but query returns {} columns",
-                aliases.len(),
-                query.output_columns.len()
-            )));
-        }
-        let untyped = set_expr_untyped_nulls(&query.body);
-        let mut columns = Vec::with_capacity(query.output_columns.len());
-        let mut seen = std::collections::HashSet::with_capacity(query.output_columns.len());
-        for (i, col_meta) in query.output_columns.iter().enumerate() {
-            let col_name = match &ctas_aliases {
-                Some(aliases) => aliases[i].clone(),
-                None => col_meta.name.clone(),
-            };
-            if RESERVED_COLUMN_NAMES.contains(&col_name.as_str()) {
-                return Err(Error::SqlPlan(format!(
-                    "column name '{col_name}' is reserved for fdb system columns"
-                )));
-            }
-            if !seen.insert(col_name.clone()) {
-                return Err(Error::SqlPlan(format!(
-                    "duplicate column name '{col_name}' in CREATE TABLE ... AS"
-                )));
-            }
-            if untyped.get(i).copied().unwrap_or(false) {
-                return Err(Error::SqlPlan(format!(
-                    "CREATE TABLE ... AS column {} ('{col_name}') has an untyped NULL or parameter; add an explicit CAST",
-                    i + 1
-                )));
-            }
-            columns.push(ColumnDef::new(col_name, col_meta.data_type, true));
-        }
-        return Ok(BoundStatement::CreateTableAs {
+        let target = CtasTarget {
             temporary,
             name,
-            columns,
-            query: Box::new(query),
             if_not_exists: ct.if_not_exists,
             with_data,
-        });
+        };
+        return bind_ctas(db, target, &query_ast, ctas_aliases, keys);
     }
 
     let mut columns = Vec::with_capacity(ct.columns.len());

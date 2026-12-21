@@ -171,6 +171,16 @@ pub enum ScalarFunc {
     SetSeed,
     /// `bit_count(x)`: number of set bits of an integer (two's complement for signed), `INT64`.
     BitCount,
+    /// Elements in first-occurrence order without duplicates. NULL elements count as equal.
+    ArrayDistinct,
+    /// Elements in ascending order, NULL elements last.
+    ArraySort,
+    /// Internal: the bucket of row `row_number` out of `count` rows in `n` buckets.
+    Ntile,
+    /// Internal: bytes that sort like the arguments compared as a row. NULL if any is NULL.
+    RowKey,
+    /// Internal: PostgreSQL text form of a row, such as `(1,foo)`. Never NULL.
+    RowText,
 }
 
 impl ScalarFunc {
@@ -185,14 +195,19 @@ impl ScalarFunc {
         mut args: impl Iterator<Item = Option<DataType>>,
     ) -> Option<DataType> {
         match self {
-            Self::Lower | Self::Upper | Self::Substring | Self::Trim | Self::Concat => {
-                Some(DataType::VarChar)
-            }
+            Self::Lower
+            | Self::Upper
+            | Self::Substring
+            | Self::Trim
+            | Self::Concat
+            | Self::RowText => Some(DataType::VarChar),
+            Self::RowKey => Some(DataType::VarBytes),
             Self::Length
             | Self::Cardinality
             | Self::ArrayLength
             | Self::ArrayPosition
-            | Self::BitCount => Some(DataType::Int64),
+            | Self::BitCount
+            | Self::Ntile => Some(DataType::Int64),
             Self::ArrayContains
             | Self::ArrayContainsAll
             | Self::ArrayContainedBy
@@ -212,7 +227,7 @@ impl ScalarFunc {
                 a.or_else(|| e.and_then(|dt| DataType::list_of(dt).ok()))
             }
             Self::ArrayIndex => args.next().flatten().and_then(DataType::element_type),
-            Self::ArraySlice => args.next().flatten(),
+            Self::ArraySlice | Self::ArrayDistinct | Self::ArraySort => args.next().flatten(),
             Self::Coalesce | Self::Greatest | Self::Least => unify_branch_types(args),
             Self::NullIf
             | Self::Abs
@@ -1860,6 +1875,24 @@ fn eval_scalar_func(
             let hi = eval_expr(&args[2], row, params)?;
             eval_array_slice_scalar(&a, &lo, &hi)
         }
+        ScalarFunc::ArrayDistinct => eval_array_distinct_scalar(eval_expr(&args[0], row, params)?),
+        ScalarFunc::ArraySort => eval_array_sort_scalar(eval_expr(&args[0], row, params)?),
+        ScalarFunc::Ntile => eval_ntile_scalar(
+            &eval_expr(&args[0], row, params)?,
+            &eval_expr(&args[1], row, params)?,
+            &eval_expr(&args[2], row, params)?,
+        ),
+        ScalarFunc::RowKey | ScalarFunc::RowText => {
+            let mut vals = Vec::with_capacity(args.len());
+            for arg in args {
+                vals.push(eval_expr(arg, row, params)?);
+            }
+            Ok(if func == ScalarFunc::RowKey {
+                row_key(&vals).map_or(Value::Null, Value::VarBytes)
+            } else {
+                Value::VarChar(row_text(&vals))
+            })
+        }
         ScalarFunc::Cardinality => {
             let a = eval_expr(&args[0], row, params)?;
             eval_cardinality_scalar(&a)
@@ -1916,6 +1949,129 @@ fn eval_scalar_func(
             let v = eval_expr(&args[0], row, params)?;
             eval_setseed_scalar(&v)
         }
+    }
+}
+
+/// Bucket of the 1-based `row_number` when `count` rows are split into `buckets` groups whose
+/// sizes differ by at most one, larger groups first.
+pub(crate) fn eval_ntile_scalar(row_number: &Value, count: &Value, n: &Value) -> Result<Value> {
+    let int = |v: &Value| match coerce_value(v.clone(), DataType::Int64)? {
+        Value::Int64(v) => Ok(Some(v)),
+        _ => Ok::<_, Error>(None),
+    };
+    let (Some(row_number), Some(count), Some(n)) = (int(row_number)?, int(count)?, int(n)?) else {
+        return Ok(Value::Null);
+    };
+    if n <= 0 {
+        return Err(Error::SqlExec(
+            "argument of NTILE must be greater than zero".into(),
+        ));
+    }
+    let (size, larger) = (count / n, count % n);
+    let row = row_number - 1;
+    // `larger < n` and `size + 1 <= count + 1`, and their product is at most `count + n`.
+    let in_larger = i128::from(larger) * (i128::from(size) + 1);
+    let bucket = if i128::from(row) < in_larger {
+        i128::from(row) / (i128::from(size) + 1)
+    } else {
+        (i128::from(row) - in_larger) / i128::from(size) + i128::from(larger)
+    };
+    Ok(Value::Int64(bucket as i64 + 1))
+}
+
+/// Order-preserving encoding of a row, or `None` if a field is NULL.
+pub(crate) fn row_key(vals: &[Value]) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(vals.len() * 9);
+    for v in vals {
+        if matches!(v, Value::Null) {
+            return None;
+        }
+        crate::index::key::encode_value(v, &mut out);
+    }
+    Some(out)
+}
+
+/// PostgreSQL text form of a row. Distinct rows have distinct texts: NULL is empty and an
+/// empty string is quoted.
+pub(crate) fn row_text(vals: &[Value]) -> String {
+    let mut out = String::from("(");
+    for (i, v) in vals.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        if matches!(v, Value::Null) {
+            continue;
+        }
+        let text = crate::sql::types::format_value(v);
+        let special = |c: char| c.is_whitespace() || matches!(c, ',' | '(' | ')' | '"' | '\\');
+        if text.is_empty() || text.contains(special) {
+            out.push('"');
+            for c in text.chars() {
+                if matches!(c, '"' | '\\') {
+                    out.push(c);
+                }
+                out.push(c);
+            }
+            out.push('"');
+        } else {
+            out.push_str(&text);
+        }
+    }
+    out.push(')');
+    out
+}
+
+fn map_list(a: Value, name: &str, f: impl FnOnce(Vec<Value>) -> Vec<Value>) -> Result<Value> {
+    match a {
+        Value::Null => Ok(Value::Null),
+        Value::List {
+            elem,
+            depth,
+            values,
+        } => Ok(Value::List {
+            elem,
+            depth,
+            values: f(values),
+        }),
+        other => Err(Error::SqlExec(format!(
+            "{name} expects array, got {}",
+            other.type_name()
+        ))),
+    }
+}
+
+pub(crate) fn eval_array_sort_scalar(a: Value) -> Result<Value> {
+    map_list(a, "ARRAY_SORT", |values| {
+        let mut values = values;
+        values.sort_by(array_element_cmp);
+        values
+    })
+}
+
+pub(crate) fn eval_array_distinct_scalar(a: Value) -> Result<Value> {
+    map_list(a, "ARRAY_DISTINCT", |values| {
+        let mut order: Vec<usize> = (0..values.len()).collect();
+        order.sort_by(|&a, &b| array_element_cmp(&values[a], &values[b]).then(a.cmp(&b)));
+        let mut keep = vec![false; values.len()];
+        for (i, &pos) in order.iter().enumerate() {
+            keep[pos] = i == 0 || array_element_cmp(&values[order[i - 1]], &values[pos]).is_ne();
+        }
+        values
+            .into_iter()
+            .zip(keep)
+            .filter_map(|(v, keep)| keep.then_some(v))
+            .collect()
+    })
+}
+
+/// Total order of array elements: the SQL order with NULL last.
+fn array_element_cmp(a: &Value, b: &Value) -> Ordering {
+    match (matches!(a, Value::Null), matches!(b, Value::Null)) {
+        (true, true) => Ordering::Equal,
+        (true, false) => Ordering::Greater,
+        (false, true) => Ordering::Less,
+        // Elements of one array share a type, so they always compare.
+        (false, false) => sql_compare(a, b).ok().flatten().unwrap_or(Ordering::Equal),
     }
 }
 

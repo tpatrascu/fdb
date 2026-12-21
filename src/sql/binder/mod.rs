@@ -37,7 +37,13 @@ fn bind_statement_with_ctas(
     keys: &CteExtensions,
 ) -> Result<BoundStatement> {
     match stmt {
-        AstStmt::Query(q) => Ok(BoundStatement::Query(bind_query(db, &q, keys)?)),
+        AstStmt::Query(mut q) => match take_select_into(&mut q) {
+            Some(into) => bind_select_into(db, into, &q, keys),
+            None => Ok(BoundStatement::Query(bind_query(db, &q, keys)?)),
+        },
+        AstStmt::Merge(merge) => Ok(BoundStatement::Merge(Box::new(bind_merge(
+            db, merge, keys,
+        )?))),
         AstStmt::CreateTable(ct) => bind_create_table(db, ct, ctas_aliases, keys),
         AstStmt::Truncate(tr) => bind_truncate(db, tr),
         AstStmt::CreateIndex(ci) => bind_create_index(db, ci),
@@ -283,6 +289,8 @@ mod scope;
 use scope::*;
 mod dml;
 use dml::*;
+mod merge;
+use merge::*;
 mod query;
 use query::*;
 mod aggregate;
@@ -293,3 +301,5 @@ mod budget;
 use budget::*;
 mod expr;
 use expr::*;
+mod row;
+use row::*;

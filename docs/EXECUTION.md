@@ -504,6 +504,8 @@ Every breaker sink implements `PipelineSink` ([pipeline/mod.rs](../src/exec/pipe
 
 `BOOL_AND` and `EVERY` use Boolean minimum. `BOOL_OR` uses Boolean maximum. The ordinary extremum partials handle parallel merges and spilling. Both Boolean and bitwise aggregates ignore null inputs and return null when no value was seen.
 
+`VAR_*` and `STDDEV_*` ([stat.rs](../src/exec/pipeline/agg/stat.rs)) keep a count and the exact sums of `x` and `x²`, about 0.6 KiB per group. Exact sums merge in any order, so threads and spilling do not change the result. The final step also subtracts exactly, so values close together with a large mean keep their digits. `MODE` keeps a sorted map of value counts per group. Partial maps merge by adding counts and spill as `BinaryView` values.
+
 - **Per-aggregate `FILTER (WHERE ...)`**: Each `VecAggSpec` carries an optional `filter: Option<VecExpr>`. Before evaluating an aggregate's argument expressions, the sink evaluates `filter` into an active-row mask and runs the argument expressions only on rows where `filter` is `TRUE`, while preserving empty-filter groups via group-presence tracking.
 
 - **Ungrouped input** skips group IDs. `COUNT(col)` reads the validity count, `COUNT(*)` the row count, and `MIN`/`MAX` use Arrow's kernels. Integer `SUM` and `AVG` use exact 128-bit partials, because Arrow's sums wrap or fail at 64 bits. A filtered `COUNT` counts the selection bitmap and gathers no payload.
@@ -563,7 +565,7 @@ Both sinks sort using order-preserving byte keys (`encode_columnar_sort_key`, re
 
 ### `WindowSink` ([window.rs](../src/exec/pipeline/window/mod.rs))
 
-`WindowSink` appends `[window_cols...]` to `[input_cols...]` for all 13 `WindowFuncKind`s: `RowNumber`, `Rank`, `DenseRank`, `Lag`, `Lead`, `FirstValue`, `LastValue`, `CountStar`, `Count`, `Sum`, `Avg`, `Min`, and `Max`.
+`WindowSink` appends `[window_cols...]` to `[input_cols...]` for all 14 `WindowFuncKind`s: `RowNumber`, `Rank`, `DenseRank`, `Lag`, `Lead`, `FirstValue`, `LastValue`, `NthValue`, `CountStar`, `Count`, `Sum`, `Avg`, `Min`, and `Max`.
 
 - **Frame rules**:
   - `ROWS` counts positions. Offset `RANGE` uses one integral or timestamp key and widened distances in sort order. Peer groups share advancing endpoints. RAM extrema use a monotone deque. Spill replay splits a moving extremum into a shrinking suffix and a growing prefix, reconstructing winning positions one block at a time. Numeric reductions retract departing values with wide integer or exact float state.
@@ -586,7 +588,7 @@ Both sinks sort using order-preserving byte keys (`encode_columnar_sort_key`, re
 | Same aggregates / `FIRST_VALUE` / `LAST_VALUE` with `ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW` | 1-pass per-row streaming (`PrefixRows`) |
 | Same aggregates / `FIRST_VALUE` / `LAST_VALUE` with `RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW` (with `ORDER BY`) | Compare peers across block boundaries and reduce each peer group before emitting its results. `FIRST_VALUE` uses the partition's first row. |
 | `LAG` and `LEAD`, including row-dependent offsets and defaults | Read the selected rows through a retained spill-block cache. Evaluate the default on rows that need it. A NULL offset yields NULL. |
-| Bounded `ROWS` frames such as `BETWEEN N PRECEDING AND M FOLLOWING` | Retain active aggregate inputs under a memory reservation and release them as the frame advances. `FIRST_VALUE` and `LAST_VALUE` read only the selected endpoint. |
+| Bounded `ROWS` frames such as `BETWEEN N PRECEDING AND M FOLLOWING` | Retain active aggregate inputs under a memory reservation and release them as the frame advances. `FIRST_VALUE`, `LAST_VALUE` and `NTH_VALUE` read only the selected row. |
 | `UNBOUNDED PRECEDING` through an offset | A cursor over admitted spill blocks advances to the delayed endpoint. Memory usage is independent of the offset. |
 | Frames ending at `UNBOUNDED FOLLOWING` | Reduce the first active suffix and retract outgoing rows for counts, sums and averages. For extrema, sweep backwards, retaining a winner position per block and local positions for one block. Value functions read the selected endpoint. |
 | `RANGE BETWEEN CURRENT ROW AND CURRENT ROW` | Reduce each peer group once, including peers that span runs. |
@@ -601,6 +603,10 @@ Both sinks sort using order-preserving byte keys (`encode_columnar_sort_key`, re
 4. **`Chain`**: Sealed `InMemory` and `SpilledRuns` spools read one after another. `SpoolBuffer::concat` builds it without copying rows. When every part is in memory and they hold at most a given row count, it shares their batches as one `InMemory` spool instead. Readers stream a chain through `SpoolSource`, so `is_spilled()` is true for it.
 
 **Recursive groups (ENG-5).** A `RecursiveGroup` sink evaluates one strongly connected component of recursive CTEs: a single CTE or a mutually recursive group. Each member keeps its own state (a `UNION` row index, keyed state, or a `UNION ALL` frontier), its own `R_old` and `Δ` per round, and its own step variants. A step that reads group members `k` times is expanded by the semi-naive product rule into `k` variants: variant `j` reads `Δ` at reference `j`, `R_new = R_old ∪ Δ` at references before `j`, and the round-start state `R_old` at references after it, so each new derivation is produced exactly once. All members advance together, and the group stops when every member's frontier is empty. A multi-row index over `R_old` or `Δ` (`MultiRowKeyedStore`, spillable) serves equality lookups into a member that is not keyed on the join columns. `RecursiveOutput` reads one member's final state for the rest of the query.
+
+**Nested groups (REC-8).** The step of a keyed group may contain another `RecursiveGroup` stage. If it reads the outer frontier or state, those relations are spooled as its captured inputs, and the stage runs again in every outer round. If it reads neither, it runs once. A step subplan with several consumers is spooled once per round.
+
+**Row limit (REC-9).** With `row_stop_limit` (`stop_after` in `EXPLAIN`), a `UNION ALL` recursion ends as soon as its frontiers hold `offset + limit` rows. `EXPLAIN ANALYZE` then reports `termination=row limit`.
 
 The [recursive driver](../src/exec/pipeline/recursive.rs) reuses one step plan. `StepRunner` executes invariant producers once, keeping their RAM tables or reusable Grace readers. `EXPLAIN` labels them `[hoisted]`. Each round replaces the working input and resets dependent producers. Frontiers of at most one target batch run on the calling thread. Stateless RAM pipelines can reuse worker locals. The frontier promotes to a spill spool under pressure. A step that scans `R_old` or `R_new` without an index reads a chain of the earlier frontiers, so a round adds its frontier without copying the rows before it. Under memory pressure the driver moves the parts still in memory to one spilled part, writing each row at most once. A lookup into the `R_old` or `Δ` index gathers the matches of a probe batch into one right-hand batch per chunk.
 

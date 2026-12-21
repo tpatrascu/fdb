@@ -85,6 +85,7 @@ pub(crate) fn validate_window_funcs(
             | WindowFuncKind::DenseRank
             | WindowFuncKind::CountStar => wf.args.is_empty(),
             WindowFuncKind::Lag | WindowFuncKind::Lead => (1..=3).contains(&wf.args.len()),
+            WindowFuncKind::NthValue => wf.args.len() == 2,
             WindowFuncKind::FirstValue
             | WindowFuncKind::LastValue
             | WindowFuncKind::Count
@@ -115,6 +116,7 @@ pub(crate) fn validate_window_funcs(
             | WindowFuncKind::Lead
             | WindowFuncKind::FirstValue
             | WindowFuncKind::LastValue
+            | WindowFuncKind::NthValue
             | WindowFuncKind::Min
             | WindowFuncKind::Max => true,
         };

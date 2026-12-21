@@ -6,14 +6,15 @@
 //! their own task, so those tasks call back into [`Lowerer::lower_query_inner`].
 //! The guard keeps that recursion off a small caller stack.
 use super::*;
+use crate::sql::binder::{BoundCycleSpec, BoundSearchSpec};
 
 enum Task<'a> {
     Query(&'a BoundQuery),
-    NonRecCte(CteId, &'a str, &'a [ColumnMeta]),
+    NonRecCte(CteId, &'a str, &'a [ColumnMeta], Option<bool>),
     RecGroup(&'a BoundRecursiveGroup),
-    EnterCycle(CteId, &'a BoundCycleSpec),
-    FinishCycleStep(&'a BoundCycleSpec, &'a [ColumnMeta]),
-    FinishCycleAnchor(&'a BoundCycleSpec, &'a [ColumnMeta]),
+    EnterPath(CteId, &'a BoundPathSpec),
+    FinishPathStep(CteId, &'a BoundPathSpec, &'a [ColumnMeta]),
+    FinishPathAnchor(&'a BoundPathSpec, &'a [ColumnMeta]),
     CoerceBranch(&'a [ColumnMeta]),
     BuildRecGroup(&'a BoundRecursiveGroup),
     Tail(&'a BoundQuery),
@@ -51,8 +52,18 @@ impl Lowerer {
                     work.push(Task::Body(&q.body));
                     for cte in q.ctes.iter().rev() {
                         match cte {
-                            BoundCte::NonRecursive { id, name, query } => {
-                                work.push(Task::NonRecCte(*id, name, &query.output_columns));
+                            BoundCte::NonRecursive {
+                                id,
+                                name,
+                                query,
+                                materialized,
+                            } => {
+                                work.push(Task::NonRecCte(
+                                    *id,
+                                    name,
+                                    &query.output_columns,
+                                    *materialized,
+                                ));
                                 work.push(Task::Query(query));
                             }
                             BoundCte::RecursiveGroup(group) => {
@@ -61,39 +72,48 @@ impl Lowerer {
                         }
                     }
                 }
-                Task::NonRecCte(id, name, output_columns) => {
+                Task::NonRecCte(id, name, output_columns, materialized) => {
                     let result = results.pop().unwrap();
                     for (c, meta) in result.1.iter().zip(output_columns) {
                         self.graph.cols[c.0 as usize].name.clone_from(&meta.name);
                     }
                     self.graph.cte_names.insert(id, name.to_string());
-                    self.cte_map
-                        .insert(id, CteTarget::Normal(result.0, result.1));
+                    if materialized == Some(true) {
+                        self.graph.materialized.insert(result.0);
+                    }
+                    // As in PostgreSQL, a volatile body still runs only once.
+                    let target = if materialized == Some(false)
+                        && !crate::sql::opt::stats::subplan_is_non_deterministic(
+                            &self.graph,
+                            result.0,
+                        ) {
+                        CteTarget::Inline(result.0, result.1)
+                    } else {
+                        CteTarget::Normal(result.0, result.1)
+                    };
+                    self.cte_map.insert(id, target);
                 }
                 Task::RecGroup(group) => {
                     work.push(Task::BuildRecGroup(group));
                     // Push member step and anchor tasks in reverse order so results pop in
                     // forward order `[m0.anchors..., m0.steps..., m1.anchors..., m1.steps...]`.
                     for m in group.members.iter().rev() {
-                        let base_len = if m.cycle.is_some() {
-                            m.output_columns.len() - 2
-                        } else {
-                            m.output_columns.len()
-                        };
+                        let added = m.path.as_ref().map_or(0, |p| p.columns().len());
+                        let base_len = m.output_columns.len() - added;
                         let base_cols = &m.output_columns[..base_len];
                         for step in m.steps.iter().rev() {
-                            if let Some(ref spec) = m.cycle {
-                                work.push(Task::FinishCycleStep(spec, base_cols));
+                            if let Some(ref spec) = m.path {
+                                work.push(Task::FinishPathStep(m.id, spec, base_cols));
                                 work.push(Task::Body(step));
-                                work.push(Task::EnterCycle(m.id, spec));
+                                work.push(Task::EnterPath(m.id, spec));
                             } else {
                                 work.push(Task::CoerceBranch(base_cols));
                                 work.push(Task::Body(step));
                             }
                         }
                         for anchor in m.anchors.iter().rev() {
-                            if let Some(ref spec) = m.cycle {
-                                work.push(Task::FinishCycleAnchor(spec, base_cols));
+                            if let Some(ref spec) = m.path {
+                                work.push(Task::FinishPathAnchor(spec, base_cols));
                                 work.push(Task::Body(anchor));
                             } else {
                                 work.push(Task::CoerceBranch(base_cols));
@@ -102,24 +122,22 @@ impl Lowerer {
                         }
                     }
                 }
-                Task::EnterCycle(id, spec) => {
-                    self.active_cycle = Some((id, spec.clone()));
-                    self.cycle_branch_path = None;
+                Task::EnterPath(id, spec) => {
+                    self.paths.insert(id, spec.clone());
                 }
                 Task::CoerceBranch(target) => {
                     let (mut node, mut cols) = results.pop().unwrap();
                     node = self.coerce_branch(node, &mut cols, target);
                     results.push((node, cols));
                 }
-                Task::FinishCycleAnchor(spec, base_target) => {
+                Task::FinishPathAnchor(spec, base_target) => {
                     let (node, cols) = results.pop().unwrap();
-                    let lowered = self.wrap_cycle_anchor(node, cols, spec, base_target);
+                    let lowered = self.wrap_path_anchor(node, cols, spec, base_target);
                     results.push(lowered);
                 }
-                Task::FinishCycleStep(spec, base_target) => {
-                    self.active_cycle = None;
+                Task::FinishPathStep(id, spec, base_target) => {
                     let (node, cols) = results.pop().unwrap();
-                    let lowered = self.wrap_cycle_step(node, cols, spec, base_target)?;
+                    let lowered = self.wrap_path_step(id, node, cols, spec, base_target)?;
                     results.push(lowered);
                 }
                 Task::BuildRecGroup(group) => {
@@ -265,148 +283,195 @@ impl Lowerer {
         Ok(results.pop().unwrap())
     }
 
-    fn wrap_cycle_anchor(
+    /// Project `cols` to the types of `target`. Returns the new columns and their expressions.
+    fn project_branch(
         &mut self,
-        node: NodeId,
-        cols: Vec<ColId>,
-        spec: &BoundCycleSpec,
-        base_target: &[ColumnMeta],
-    ) -> Lowered {
-        let mut out_cols = Vec::with_capacity(cols.len() + 2);
-        let mut exprs = Vec::with_capacity(cols.len() + 2);
+        cols: &[ColId],
+        target: &[ColumnMeta],
+    ) -> (Vec<ColId>, Vec<(ColId, MirExpr)>) {
+        let mut out_cols = Vec::with_capacity(cols.len() + 3);
+        let mut exprs = Vec::with_capacity(cols.len() + 3);
         let mut used = BTreeSet::new();
-        let mut cycle_val_expr = None;
-        for (i, (&c, meta)) in cols.iter().zip(base_target.iter()).enumerate() {
+        for (&c, meta) in cols.iter().zip(target) {
             let ci = self.graph.col_info(c).clone();
-            let (out_c, expr) = if ci.data_type == meta.data_type && used.insert(c) {
+            let (out_c, expr) = if ci.data_type != meta.data_type {
+                let nullable = ci.nullable || meta.nullable;
+                let nc = self.graph.mint_col(&ci.name, meta.data_type, nullable);
+                let expr = Box::new(MirExpr::Col(c));
+                let target = meta.data_type;
+                (nc, MirExpr::Cast { expr, target })
+            } else if used.insert(c) {
                 (c, MirExpr::Col(c))
-            } else if ci.data_type == meta.data_type {
-                let nc = self.graph.mint_col(&ci.name, ci.data_type, ci.nullable);
-                used.insert(nc);
-                (nc, MirExpr::Col(c))
             } else {
-                let nc =
-                    self.graph
-                        .mint_col(&ci.name, meta.data_type, ci.nullable || meta.nullable);
-                used.insert(nc);
-                (
-                    nc,
-                    MirExpr::Cast {
-                        expr: Box::new(MirExpr::Col(c)),
-                        target: meta.data_type,
-                    },
-                )
+                let nc = self.graph.mint_col(&ci.name, ci.data_type, ci.nullable);
+                (nc, MirExpr::Col(c))
             };
-            if i == spec.col_idx {
-                cycle_val_expr = Some(expr.clone());
-            }
+            used.insert(out_c);
             out_cols.push(out_c);
             exprs.push((out_c, expr));
         }
-        let mark_c = self.graph.mint_col(&spec.mark_col, spec.mark_type, false);
-        let path_c = self.graph.mint_col(&spec.path_col, spec.path_type, false);
-        out_cols.push(mark_c);
-        out_cols.push(path_c);
-        exprs.push((mark_c, MirExpr::Literal(spec.default_val.clone())));
-        exprs.push((
-            path_c,
-            MirExpr::ScalarFunc {
-                func: ScalarFunc::MakeArray(spec.path_type),
-                args: vec![cycle_val_expr.unwrap()],
-            },
-        ));
-        let proj = self.graph.add_node(RelNode::Project { input: node, exprs });
-        (proj, out_cols)
+        (out_cols, exprs)
     }
 
-    fn wrap_cycle_step(
+    fn wrap_path_anchor(
         &mut self,
         node: NodeId,
         cols: Vec<ColId>,
-        spec: &BoundCycleSpec,
+        spec: &BoundPathSpec,
+        base_target: &[ColumnMeta],
+    ) -> Lowered {
+        let (mut out_cols, mut exprs) = self.project_branch(&cols, base_target);
+        let mut added = Vec::with_capacity(3);
+        if let Some(search) = &spec.search {
+            added.push(if search.seq_type.is_list() {
+                make_array(search.seq_type, search_values(search, &exprs, base_target))
+            } else {
+                MirExpr::Literal(Value::Int64(0))
+            });
+        }
+        if let Some(cycle) = &spec.cycle {
+            added.push(MirExpr::Literal(cycle.default_val.clone()));
+            added.push(make_array(
+                cycle.path_type,
+                vec![cycle_value(cycle, &exprs)],
+            ));
+        }
+        self.finish_path(node, spec, added, &mut out_cols, &mut exprs)
+    }
+
+    fn wrap_path_step(
+        &mut self,
+        id: CteId,
+        node: NodeId,
+        cols: Vec<ColId>,
+        spec: &BoundPathSpec,
         base_target: &[ColumnMeta],
     ) -> Result<Lowered> {
-        let (start_node, path_col) = self.cycle_branch_path.take().ok_or_else(|| {
-            Error::SqlPlan("internal error: missing recursive self-reference in CYCLE step".into())
+        let (start_node, path_cols) = self.path_refs.remove(&id).ok_or_else(|| {
+            Error::SqlPlan(
+                "internal error: missing recursive self-reference in SEARCH / CYCLE step".into(),
+            )
         })?;
-        // Find the linear path from `start_node` up to `node` and carry `path_col` through every
+        // Find the linear path from `start_node` up to `node` and carry `path_cols` through every
         // intermediate Project so the final projection can evaluate cycle detection and path append.
         let mut parent_path = Vec::new();
         if !find_node_path(&self.graph, node, start_node, &mut parent_path) {
             return Err(Error::SqlPlan(
-                "internal error: failed to locate CYCLE self-reference on step feedback path"
+                "internal error: failed to locate SEARCH / CYCLE self-reference on step feedback path"
                     .into(),
             ));
         }
         // `parent_path` runs root-to-leaf (`[node, ..., start_node]`); skip `start_node`.
         for &nid in &parent_path[..parent_path.len().saturating_sub(1)] {
-            if let RelNode::Project { exprs, .. } = self.graph.node_mut(nid)
-                && !exprs.iter().any(|(c, _)| *c == path_col)
-            {
-                exprs.push((path_col, MirExpr::Col(path_col)));
+            if let RelNode::Project { exprs, .. } = self.graph.node_mut(nid) {
+                for &col in &path_cols {
+                    if !exprs.iter().any(|(c, _)| *c == col) {
+                        exprs.push((col, MirExpr::Col(col)));
+                    }
+                }
             }
         }
 
-        let mut out_cols = Vec::with_capacity(cols.len() + 2);
-        let mut exprs = Vec::with_capacity(cols.len() + 2);
-        let mut used = BTreeSet::new();
-        let mut cycle_val_expr = None;
-        for (i, (&c, meta)) in cols.iter().zip(base_target.iter()).enumerate() {
-            let ci = self.graph.col_info(c).clone();
-            let (out_c, expr) = if ci.data_type == meta.data_type && used.insert(c) {
-                (c, MirExpr::Col(c))
-            } else if ci.data_type == meta.data_type {
-                let nc = self.graph.mint_col(&ci.name, ci.data_type, ci.nullable);
-                used.insert(nc);
-                (nc, MirExpr::Col(c))
-            } else {
-                let nc =
-                    self.graph
-                        .mint_col(&ci.name, meta.data_type, ci.nullable || meta.nullable);
-                used.insert(nc);
-                (
-                    nc,
-                    MirExpr::Cast {
-                        expr: Box::new(MirExpr::Col(c)),
-                        target: meta.data_type,
-                    },
-                )
-            };
-            if i == spec.col_idx {
-                cycle_val_expr = Some(expr.clone());
-            }
-            out_cols.push(out_c);
-            exprs.push((out_c, expr));
-        }
-        let val_expr = cycle_val_expr.unwrap();
-        let contains = MirExpr::ScalarFunc {
-            func: ScalarFunc::ArrayContains,
-            args: vec![MirExpr::Col(path_col), val_expr.clone()],
-        };
-        let mark_expr = if spec.mark_type == DataType::Bool
-            && spec.mark_val == Value::Bool(true)
-            && spec.default_val == Value::Bool(false)
-        {
-            contains
-        } else {
-            MirExpr::Case {
-                operand: None,
-                when_then: vec![(contains, MirExpr::Literal(spec.mark_val.clone()))],
-                else_expr: Some(Box::new(MirExpr::Literal(spec.default_val.clone()))),
-            }
-        };
-        let append_expr = MirExpr::ScalarFunc {
+        let (mut out_cols, mut exprs) = self.project_branch(&cols, base_target);
+        let append = |path: MirExpr, value: MirExpr| MirExpr::ScalarFunc {
             func: ScalarFunc::ArrayAppend,
-            args: vec![MirExpr::Col(path_col), val_expr],
+            args: vec![path, value],
         };
-        let mark_c = self.graph.mint_col(&spec.mark_col, spec.mark_type, false);
-        let next_path_c = self.graph.mint_col(&spec.path_col, spec.path_type, false);
-        out_cols.push(mark_c);
-        out_cols.push(next_path_c);
-        exprs.push((mark_c, mark_expr));
-        exprs.push((next_path_c, append_expr));
-        let proj = self.graph.add_node(RelNode::Project { input: node, exprs });
-        Ok((proj, out_cols))
+        let mut added = Vec::with_capacity(3);
+        if let Some(search) = &spec.search {
+            let seq = MirExpr::Col(path_cols[0]);
+            added.push(if search.seq_type.is_list() {
+                let values = search_values(search, &exprs, base_target);
+                values.into_iter().fold(seq, append)
+            } else {
+                MirExpr::Binary {
+                    left: Box::new(seq),
+                    op: BinaryOp::Add,
+                    right: Box::new(MirExpr::Literal(Value::Int64(1))),
+                }
+            });
+        }
+        if let Some(cycle) = &spec.cycle {
+            let path = MirExpr::Col(path_cols[path_cols.len() - 1]);
+            let value = cycle_value(cycle, &exprs);
+            let contains = MirExpr::ScalarFunc {
+                func: ScalarFunc::ArrayContains,
+                args: vec![path.clone(), value.clone()],
+            };
+            let mark_expr = if cycle.mark_type == DataType::Bool
+                && cycle.mark_val == Value::Bool(true)
+                && cycle.default_val == Value::Bool(false)
+            {
+                contains
+            } else {
+                MirExpr::Case {
+                    operand: None,
+                    when_then: vec![(contains, MirExpr::Literal(cycle.mark_val.clone()))],
+                    else_expr: Some(Box::new(MirExpr::Literal(cycle.default_val.clone()))),
+                }
+            };
+            added.push(mark_expr);
+            added.push(append(path, value));
+        }
+        Ok(self.finish_path(node, spec, added, &mut out_cols, &mut exprs))
+    }
+
+    /// Project the branch columns followed by the values of [`BoundPathSpec::columns`].
+    fn finish_path(
+        &mut self,
+        input: NodeId,
+        spec: &BoundPathSpec,
+        added: Vec<MirExpr>,
+        out_cols: &mut Vec<ColId>,
+        exprs: &mut Vec<(ColId, MirExpr)>,
+    ) -> Lowered {
+        for (meta, expr) in spec.columns().iter().zip(added) {
+            let col = self
+                .graph
+                .mint_col(&meta.name, meta.data_type, meta.nullable);
+            out_cols.push(col);
+            exprs.push((col, expr));
+        }
+        let exprs = std::mem::take(exprs);
+        let proj = self.graph.add_node(RelNode::Project { input, exprs });
+        (proj, std::mem::take(out_cols))
+    }
+}
+
+fn make_array(ty: DataType, args: Vec<MirExpr>) -> MirExpr {
+    MirExpr::ScalarFunc {
+        func: ScalarFunc::MakeArray(ty),
+        args,
+    }
+}
+
+/// The path elements that the current row adds to a depth-first `SEARCH` column.
+fn search_values(
+    spec: &BoundSearchSpec,
+    exprs: &[(ColId, MirExpr)],
+    base: &[ColumnMeta],
+) -> Vec<MirExpr> {
+    let target = spec.seq_type.element_type().unwrap_or(spec.seq_type);
+    let value = |&i: &usize| {
+        let expr = exprs[i].1.clone();
+        if base[i].data_type == target {
+            return expr;
+        }
+        let expr = Box::new(expr);
+        MirExpr::Cast { expr, target }
+    };
+    spec.cols.iter().map(value).collect()
+}
+
+/// The path element that the current row adds to a `CYCLE` path. The row text of several
+/// columns is equal exactly when the columns are.
+fn cycle_value(spec: &BoundCycleSpec, exprs: &[(ColId, MirExpr)]) -> MirExpr {
+    match spec.cols.as_slice() {
+        [col] => exprs[*col].1.clone(),
+        cols => MirExpr::ScalarFunc {
+            func: ScalarFunc::RowText,
+            args: cols.iter().map(|&i| exprs[i].1.clone()).collect(),
+        },
     }
 }
 

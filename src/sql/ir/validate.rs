@@ -342,16 +342,21 @@ pub fn validate(graph: &PlanGraph, allow_apply: bool) -> Result<()> {
 
     // 2. Scope check top-down (propagating both enclosing Apply::correlated_cols and active RecursiveGroup).
     let mut checked = BTreeSet::new();
-    let mut work: Vec<(NodeId, BTreeSet<ColId>, Option<NodeId>)> =
-        vec![(graph.root, BTreeSet::new(), None)];
-    while let Some((id, scope, active_group)) = work.pop() {
-        if checked.insert((id, scope.clone(), active_group)) {
-            validate_scope(graph, id, &schemas, &scope, active_group, &mut work)?;
+    let mut work: Vec<ScopedNode> = vec![(graph.root, BTreeSet::new(), BTreeSet::new())];
+    while let Some(item) = work.pop() {
+        if !checked.contains(&item) {
+            let (id, scope, active) = &item;
+            validate_scope(graph, *id, &schemas, scope, active, &mut work)?;
+            checked.insert(item);
         }
     }
 
     Ok(())
 }
+
+/// A node to check, the outer columns it may reference and the recursive CTEs whose step it is
+/// in. A step of a nested group is also in the step of the enclosing one.
+type ScopedNode = (NodeId, BTreeSet<ColId>, BTreeSet<CteId>);
 
 fn check_col_in_bounds(graph: &PlanGraph, c: ColId) -> Result<()> {
     if (c.0 as usize) >= graph.cols.len() {
@@ -384,8 +389,8 @@ fn validate_scope(
     node_id: NodeId,
     schemas: &[Vec<ColId>],
     enclosing_corr: &BTreeSet<ColId>,
-    active_owner: Option<NodeId>,
-    work: &mut Vec<(NodeId, BTreeSet<ColId>, Option<NodeId>)>,
+    active: &BTreeSet<CteId>,
+    work: &mut Vec<ScopedNode>,
 ) -> Result<()> {
     match graph.node(node_id) {
         RelNode::Scan {
@@ -411,33 +416,27 @@ fn validate_scope(
         }
         RelNode::ViewScan { .. } | RelNode::Empty { .. } => {}
         RelNode::RecursiveSelfRef { cte_id, .. } => {
-            let ok = active_owner.is_some_and(|gid| {
-                matches!(
-                    graph.node(gid),
-                    RelNode::RecursiveGroup { members }
-                        if members.iter().any(|m| m.cte_id == *cte_id)
-                )
-            });
-            if !ok {
+            if !active.contains(cte_id) {
                 return Err(Error::SqlPlan(format!(
-                    "PlanGraph validation failed: escaped RecursiveSelfRef({:?}) reached outside matching RecursiveGroup step (active_group={active_owner:?})",
+                    "PlanGraph validation failed: escaped RecursiveSelfRef({:?}) reached outside matching RecursiveGroup step (active={active:?})",
                     cte_id
                 )));
             }
         }
         RelNode::RecursiveGroup { members } => {
-            // Recursive groups are non-correlated boundaries: clear enclosing_corr for all branches.
+            let mut in_step = active.clone();
+            in_step.extend(members.iter().map(|m| m.cte_id));
             for m in members {
                 for &a in &m.anchors {
-                    work.push((a, BTreeSet::new(), None));
+                    work.push((a, enclosing_corr.clone(), active.clone()));
                 }
                 for &s in &m.steps {
-                    work.push((s, BTreeSet::new(), Some(node_id)));
+                    work.push((s, enclosing_corr.clone(), in_step.clone()));
                 }
             }
         }
         RelNode::RecursiveOutput { group, .. } => {
-            work.push((*group, enclosing_corr.clone(), active_owner));
+            work.push((*group, enclosing_corr.clone(), active.clone()));
         }
         RelNode::Values { rows, .. } => {
             let avail = BTreeSet::new();
@@ -451,7 +450,7 @@ fn validate_scope(
         }
         RelNode::TableFunc { input, args, .. } => {
             let avail: BTreeSet<ColId> = if let Some(inp) = input {
-                work.push((*inp, enclosing_corr.clone(), active_owner));
+                work.push((*inp, enclosing_corr.clone(), active.clone()));
                 schemas[inp.0 as usize].iter().copied().collect()
             } else {
                 BTreeSet::new()
@@ -463,7 +462,7 @@ fn validate_scope(
             check_expr_cols(node_id, &refs, &avail, enclosing_corr)?;
         }
         RelNode::Filter { input, predicates } => {
-            work.push((*input, enclosing_corr.clone(), active_owner));
+            work.push((*input, enclosing_corr.clone(), active.clone()));
             let avail: BTreeSet<ColId> = schemas[input.0 as usize].iter().copied().collect();
             let mut refs = BTreeSet::new();
             for p in predicates {
@@ -472,7 +471,7 @@ fn validate_scope(
             check_expr_cols(node_id, &refs, &avail, enclosing_corr)?;
         }
         RelNode::Project { input, exprs } => {
-            work.push((*input, enclosing_corr.clone(), active_owner));
+            work.push((*input, enclosing_corr.clone(), active.clone()));
             let avail: BTreeSet<ColId> = schemas[input.0 as usize].iter().copied().collect();
             let mut refs = BTreeSet::new();
             for (_, e) in exprs {
@@ -482,11 +481,11 @@ fn validate_scope(
         }
         RelNode::UnionAll { inputs, .. } => {
             for &ch in inputs {
-                work.push((ch, enclosing_corr.clone(), active_owner));
+                work.push((ch, enclosing_corr.clone(), active.clone()));
             }
         }
         RelNode::Negate { input } | RelNode::Distinct { input } => {
-            work.push((*input, enclosing_corr.clone(), active_owner));
+            work.push((*input, enclosing_corr.clone(), active.clone()));
         }
         RelNode::MultiwayJoin {
             inputs,
@@ -502,7 +501,7 @@ fn validate_scope(
             let mut all = BTreeSet::new();
             let mut owner: BTreeMap<ColId, usize> = BTreeMap::new();
             for (i, &ch) in inputs.iter().enumerate() {
-                work.push((ch, enclosing_corr.clone(), active_owner));
+                work.push((ch, enclosing_corr.clone(), active.clone()));
                 for &c in &schemas[ch.0 as usize] {
                     all.insert(c);
                     owner.insert(c, i);
@@ -539,8 +538,8 @@ fn validate_scope(
             range_pred,
             ..
         } => {
-            work.push((*left, enclosing_corr.clone(), active_owner));
-            work.push((*right, enclosing_corr.clone(), active_owner));
+            work.push((*left, enclosing_corr.clone(), active.clone()));
+            work.push((*right, enclosing_corr.clone(), active.clone()));
             let l_avail: BTreeSet<ColId> = schemas[left.0 as usize].iter().copied().collect();
             let r_avail: BTreeSet<ColId> = schemas[right.0 as usize].iter().copied().collect();
             let mut both = l_avail.clone();
@@ -610,7 +609,7 @@ fn validate_scope(
             group_by,
             aggs,
         } => {
-            work.push((*input, enclosing_corr.clone(), active_owner));
+            work.push((*input, enclosing_corr.clone(), active.clone()));
             let avail: BTreeSet<ColId> = schemas[input.0 as usize].iter().copied().collect();
             let mut refs = BTreeSet::new();
             for &g in group_by {
@@ -627,7 +626,7 @@ fn validate_scope(
             order_by,
             funcs,
         } => {
-            work.push((*input, enclosing_corr.clone(), active_owner));
+            work.push((*input, enclosing_corr.clone(), active.clone()));
             let avail: BTreeSet<ColId> = schemas[input.0 as usize].iter().copied().collect();
             let mut refs = BTreeSet::new();
             for p in partition_by {
@@ -653,7 +652,7 @@ fn validate_scope(
             limit,
             offset,
         } => {
-            work.push((*input, enclosing_corr.clone(), active_owner));
+            work.push((*input, enclosing_corr.clone(), active.clone()));
             let avail: BTreeSet<ColId> = schemas[input.0 as usize].iter().copied().collect();
             let mut refs = BTreeSet::new();
             for o in order_by {
@@ -673,7 +672,7 @@ fn validate_scope(
             kind,
             correlated_cols,
         } => {
-            work.push((*outer, enclosing_corr.clone(), active_owner));
+            work.push((*outer, enclosing_corr.clone(), active.clone()));
             let outer_avail: BTreeSet<ColId> = schemas[outer.0 as usize].iter().copied().collect();
             for &c in correlated_cols {
                 if !outer_avail.contains(&c) && !enclosing_corr.contains(&c) {
@@ -684,7 +683,7 @@ fn validate_scope(
             }
             let mut inner_corr = enclosing_corr.clone();
             inner_corr.extend(correlated_cols.iter().copied());
-            work.push((*inner, inner_corr, active_owner));
+            work.push((*inner, inner_corr, active.clone()));
 
             if let ApplyKind::Mark {
                 predicate: Some(p), ..

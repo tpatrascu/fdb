@@ -413,10 +413,14 @@ pub(super) fn scalar_func_has_valid_arity(func: ScalarFunc, count: usize) -> boo
     match func {
         ScalarFunc::Pi | ScalarFunc::Random => count == 0,
         ScalarFunc::Coalesce | ScalarFunc::Concat | ScalarFunc::MakeArray(_) => true,
-        ScalarFunc::Greatest | ScalarFunc::Least | ScalarFunc::Hash64 => count >= 1,
+        ScalarFunc::Greatest
+        | ScalarFunc::Least
+        | ScalarFunc::Hash64
+        | ScalarFunc::RowKey
+        | ScalarFunc::RowText => count >= 1,
         ScalarFunc::Substring => matches!(count, 2 | 3),
         ScalarFunc::Round | ScalarFunc::Trunc => matches!(count, 1 | 2),
-        ScalarFunc::ArraySlice => count == 3,
+        ScalarFunc::ArraySlice | ScalarFunc::Ntile => count == 3,
         ScalarFunc::NullIf
         | ScalarFunc::Power
         | ScalarFunc::LogBase
@@ -451,6 +455,8 @@ pub(super) fn scalar_func_has_valid_arity(func: ScalarFunc, count: usize) -> boo
         | ScalarFunc::Degrees
         | ScalarFunc::Radians
         | ScalarFunc::Cardinality
+        | ScalarFunc::ArrayDistinct
+        | ScalarFunc::ArraySort
         | ScalarFunc::SetSeed => count == 1,
     }
 }
@@ -578,6 +584,48 @@ pub(super) fn eval_scalar_func(
             let lo = args[1].eval_non_empty(batch, params)?;
             let hi = args[2].eval_non_empty(batch, params)?;
             eval_array_slice(a, lo, hi, len)
+        }
+        ScalarFunc::ArrayDistinct | ScalarFunc::ArraySort => {
+            let a = args[0].eval_non_empty(batch, params)?;
+            eval_array_sort_distinct(a, func == ScalarFunc::ArrayDistinct, len)
+        }
+        ScalarFunc::Ntile => {
+            let [rn, count, n] = [0, 1, 2].map(|i| args[i].eval_non_empty(batch, params));
+            let (rn, count, n) = (rn?, count?, n?);
+            let mut out = Vec::with_capacity(len);
+            for i in 0..len {
+                let bucket = crate::sql::expr::eval_ntile_scalar(
+                    &rn.value_at(i)?,
+                    &count.value_at(i)?,
+                    &n.value_at(i)?,
+                )?;
+                out.push(match bucket {
+                    Value::Int64(v) => Some(v),
+                    _ => None,
+                });
+            }
+            Ok(ColumnarValue::Array(Arc::new(Int64Array::from(out))))
+        }
+        ScalarFunc::RowKey | ScalarFunc::RowText => {
+            let mut cols = Vec::with_capacity(args.len());
+            for a in args {
+                cols.push(a.eval_non_empty(batch, params)?);
+            }
+            let row =
+                |i: usize| -> Result<Vec<Value>> { cols.iter().map(|c| c.value_at(i)).collect() };
+            Ok(ColumnarValue::Array(if func == ScalarFunc::RowKey {
+                let mut out = arrow_array::builder::BinaryViewBuilder::with_capacity(len);
+                for i in 0..len {
+                    out.append_option(crate::sql::expr::row_key(&row(i)?));
+                }
+                Arc::new(out.finish())
+            } else {
+                let mut out = arrow_array::builder::StringViewBuilder::with_capacity(len);
+                for i in 0..len {
+                    out.append_value(crate::sql::expr::row_text(&row(i)?));
+                }
+                Arc::new(out.finish())
+            }))
         }
         ScalarFunc::Cardinality => {
             let a = args[0].eval_non_empty(batch, params)?;

@@ -235,6 +235,30 @@ impl HashAggTable {
                     payload =
                         payload.saturating_add(new.saturating_mul(size_of::<ExactFloatSum>()));
                 }
+                (ColAggAcc::Variance(state), [arg]) => {
+                    let mut active = vec![usize::MAX; n];
+                    for pos in 0..active_n {
+                        active[eval.active_rows.as_ref().map_or(pos, |rows| rows[pos])] = pos;
+                    }
+                    let new = keys.new_keys(
+                        |key| {
+                            self.group_of(key)
+                                .is_some_and(|gid| state.groups[gid].is_some())
+                        },
+                        |row| active[row] != usize::MAX && columnar_is_valid(arg, active[row]),
+                    );
+                    payload = payload
+                        .saturating_add(new.count().saturating_mul(size_of::<stat::Moments>()));
+                }
+                (ColAggAcc::Mode(_), [arg]) => {
+                    for row in 0..active_n {
+                        if columnar_is_valid(arg, row) {
+                            payload = payload.saturating_add(stat::ModeState::entry_bytes(
+                                columnar_payload_bytes(arg, row),
+                            ));
+                        }
+                    }
+                }
                 (ColAggAcc::Min(_) | ColAggAcc::Max(_), [arg]) => {
                     for row in 0..active_n {
                         payload = payload.saturating_add(columnar_payload_bytes(arg, row));

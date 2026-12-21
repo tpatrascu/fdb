@@ -2116,25 +2116,35 @@ fn p7_5_fixed_point_cancellation_and_budget_leave_live_state_untouched() {
     };
 
     let mut op = FixedPointOp::new(
-        "reach".to_string(),
-        true,
-        false,
-        Arc::clone(&node_schema),
-        Arc::clone(&node_schema),
-        vec![
-            InnerStepOp::Join { join_idx: 0 },
-            InnerStepOp::Project {
-                exprs: vec![VecExpr::Column {
-                    index: 2,
-                    name: "dst".into(),
-                    data_type: DataType::Int64,
-                }],
-                output_types: vec![DataType::Int64],
-                output_schema: Arc::clone(&node_schema),
-            },
-        ],
+        vec![RecMemberSpec {
+            name: "reach".into(),
+            distinct: true,
+            schema: node_schema.clone(),
+            step_branches: vec![vec![
+                InnerStepOp::Read {
+                    member: 0,
+                    role: crate::sql::ir::RecursiveSelfRole::Delta,
+                    schema: node_schema.clone(),
+                },
+                InnerStepOp::Join {
+                    input: 0,
+                    other: None,
+                    join_idx: 0,
+                },
+                InnerStepOp::Project {
+                    input: 1,
+                    exprs: vec![VecExpr::Column {
+                        index: 2,
+                        name: "dst".into(),
+                        data_type: DataType::Int64,
+                    }],
+                    output_types: vec![DataType::Int64],
+                    output_schema: Arc::clone(&node_schema),
+                },
+            ]],
+        }],
         vec![InnerJoinSpec {
-            captured_idx: 0,
+            captured_idx: Some(0),
             self_is_left: true,
             kind: JoinKind::Inner,
             keys: key_spec,
@@ -2162,7 +2172,7 @@ fn p7_5_fixed_point_cancellation_and_budget_leave_live_state_untouched() {
             ],
         ),
     );
-    let step0 = op.prepare_step(&b0, &[&e0], &factory).unwrap();
+    let step0 = op.prepare_step(&[Some(&b0)], &[&e0], &factory).unwrap();
     let mut retired = RetireSlots::with_capacity(step0.retired_spine_count());
     let out0 = op.apply_prepared_into(step0, &mut retired);
     assert_eq!(snap_to_multiset(&out0).len(), 3);
@@ -2175,7 +2185,7 @@ fn p7_5_fixed_point_cancellation_and_budget_leave_live_state_untouched() {
     );
     let mut limited = factory.clone();
     limited.max_recursion_rounds = 3;
-    let err = op.prepare_step(&empty_b, &[&e_ext], &limited);
+    let err = op.prepare_step(&[Some(&empty_b)], &[&e_ext], &limited);
     assert!(matches!(
         err,
         Err(Error::RecursionLimitExceeded {
@@ -2187,13 +2197,15 @@ fn p7_5_fixed_point_cancellation_and_budget_leave_live_state_untouched() {
 
     // Mid-step cancellation: set cancel token, verify Error::Cancelled and non-mutation.
     factory.cancellation().store(true, Ordering::Release);
-    let err = op.prepare_step(&empty_b, &[&e_ext], &factory);
+    let err = op.prepare_step(&[Some(&empty_b)], &[&e_ext], &factory);
     assert!(matches!(err, Err(Error::Cancelled)));
     factory.cancellation().store(false, Ordering::Release);
 
     // Retrying with default budget succeeds and emits only {4: +1} (proving prior failures
     // left live spines completely untouched).
-    let step1 = op.prepare_step(&empty_b, &[&e_ext], &factory).unwrap();
+    let step1 = op
+        .prepare_step(&[Some(&empty_b)], &[&e_ext], &factory)
+        .unwrap();
     let mut retired = RetireSlots::with_capacity(step1.retired_spine_count());
     let out1 = op.apply_prepared_into(step1, &mut retired);
     assert_eq!(

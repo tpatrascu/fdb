@@ -4,11 +4,15 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::error::{Error, Result};
 use crate::sql::binder::{
-    AggKind, JoinKind, WindowFrameBoundSpec, WindowFrameSpec, WindowFrameUnits, WindowFuncKind,
+    AggKind, CteId, JoinKind, WindowFrameBoundSpec, WindowFrameSpec, WindowFrameUnits,
+    WindowFuncKind,
 };
 use crate::sql::expr::{BinaryOp, ScalarFunc};
 use crate::sql::ir::lower::{collect_subtree_col_refs, try_extract_join_eq_key};
-use crate::sql::ir::{ApplyKind, ColId, JoinEqKey, MirExpr, NodeId, OrderKey, PlanGraph, RelNode};
+use crate::sql::ir::{
+    ApplyKind, ColId, JoinEqKey, MirExpr, NodeId, OrderKey, PlanGraph, RecMember, RecursiveMode,
+    RecursiveSelfRole, RelNode,
+};
 use crate::types::{DataType, Value};
 
 /// Eliminate every `RelNode::Apply` in `graph`, rewriting uncorrelated and correlated
@@ -570,6 +574,8 @@ fn push_dependent_join(
         Finish(NodeId, usize, Side),
     }
     let corr_keys: BTreeSet<_> = corr_map.keys().copied().collect();
+    // Recursive CTEs that now carry `D`, with their new ids. Their self-references carry it too.
+    let mut lifted: BTreeMap<CteId, CteId> = BTreeMap::new();
     let mut work = vec![Task::Visit(node_id)];
     let mut built = Vec::new();
     while let Some(task) = work.pop() {
@@ -582,6 +588,11 @@ fn push_dependent_join(
                 // or a correlated inner Apply's outer/domain subgraph): clone its output schema via a
                 // single renaming Project so the shared decorrelated subgraph stays SSA-valid.
                 if let Some((memo_node, memo_d, memo_out)) = memo.get(&node_id).cloned() {
+                    if matches!(graph.node(node_id), RelNode::RecursiveGroup { .. }) {
+                        // A group has no columns of its own to rename.
+                        built.push((memo_node, memo_d, memo_out, BTreeMap::new()));
+                        continue;
+                    }
                     let fresh_d: Vec<ColId> = memo_d
                         .iter()
                         .map(|&dc| {
@@ -621,7 +632,7 @@ fn push_dependent_join(
                 }
 
                 // Base case: subtree has zero references to correlated outer columns.
-                if !subtree_uses_any(graph, node_id, &corr_keys) {
+                if !subtree_needs_domain(graph, node_id, &corr_keys, &lifted) {
                     let (d_ref, d_fresh) = clone_domain_ref(graph, d_node, d_cols);
                     let joined = graph.add_node(RelNode::Join {
                         left: d_ref,
@@ -637,12 +648,22 @@ fn push_dependent_join(
                     continue;
                 }
 
+                if let RelNode::RecursiveGroup { members } = graph.node(node_id) {
+                    let ids: Vec<CteId> = members.iter().map(|m| m.cte_id).collect();
+                    for old in ids {
+                        let new = graph.mint_cte_id();
+                        let name = graph.cte_names.get(&old).cloned().unwrap_or_default();
+                        graph.cte_names.insert(new, name);
+                        lifted.insert(old, new);
+                    }
+                }
+
                 let node = graph.node(node_id);
                 let mut side = Side::Both;
                 let mut inputs = node.children();
                 match node {
                     RelNode::Filter { input, .. }
-                        if !subtree_uses_any(graph, *input, &corr_keys)
+                        if !subtree_needs_domain(graph, *input, &corr_keys, &lifted)
                             && !memo.contains_key(input) =>
                     {
                         inputs.clear()
@@ -655,8 +676,8 @@ fn push_dependent_join(
                         range_pred,
                         ..
                     } => {
-                        let l_corr = subtree_uses_any(graph, *left, &corr_keys);
-                        let r_corr = subtree_uses_any(graph, *right, &corr_keys);
+                        let l_corr = subtree_needs_domain(graph, *left, &corr_keys, &lifted);
+                        let r_corr = subtree_needs_domain(graph, *right, &corr_keys, &lifted);
                         let rp_r_corr = range_pred
                             .as_ref()
                             .is_some_and(|rp| expr_uses_any(&rp.right_ts, &corr_keys));
@@ -1300,6 +1321,103 @@ fn push_dependent_join(
                     (tf, cur_d, out, child_remap)
                 }
             }
+            RelNode::RecursiveSelfRef { cte_id, role, cols } => {
+                let fresh_d = mint_domain_cols(graph, d_cols);
+                let leaf = graph.add_node(RelNode::RecursiveSelfRef {
+                    cte_id: lifted[&cte_id],
+                    role,
+                    cols: [fresh_d.as_slice(), cols.as_slice()].concat(),
+                });
+                (leaf, fresh_d, cols, BTreeMap::new())
+            }
+            RelNode::RecursiveOutput {
+                group: _,
+                cte_id,
+                cols,
+            } => {
+                let (group, ..) = children.next().expect("scheduled dependent input");
+                let fresh_d = mint_domain_cols(graph, d_cols);
+                let out = graph.add_node(RelNode::RecursiveOutput {
+                    group,
+                    cte_id: lifted[&cte_id],
+                    cols: [fresh_d.as_slice(), cols.as_slice()].concat(),
+                });
+                (out, fresh_d, cols, BTreeMap::new())
+            }
+            RelNode::RecursiveGroup { members } => {
+                // Run the recursions of all outer rows as one, with `D` in every row of every
+                // member. No join or key then mixes rows of two of them.
+                let mut new_members = Vec::with_capacity(members.len());
+                for m in members {
+                    let cte_id = lifted[&m.cte_id];
+                    let mut anchors = Vec::with_capacity(m.anchors.len());
+                    for _ in &m.anchors {
+                        anchors.push(children.next().expect("scheduled dependent input").0);
+                    }
+                    let mut steps = Vec::with_capacity(m.steps.len());
+                    for _ in &m.steps {
+                        let (mut step, step_d, ..) =
+                            children.next().expect("scheduled dependent input");
+                        // The recursion of one outer row ends when its frontier is empty, while
+                        // those of other rows go on. A step that returns rows for an empty
+                        // frontier, such as an aggregate without GROUP BY, must not revive it.
+                        if m.mode.is_keyed() && !reads_frontier_strictly(graph, step, cte_id) {
+                            let frontier_d = mint_domain_cols(graph, d_cols);
+                            let mut cols = frontier_d.clone();
+                            cols.extend(mint_domain_cols(graph, &m.output_cols));
+                            let frontier = graph.add_node(RelNode::RecursiveSelfRef {
+                                cte_id,
+                                role: RecursiveSelfRole::Working,
+                                cols,
+                            });
+                            let eq_keys = step_d
+                                .iter()
+                                .zip(&frontier_d)
+                                .map(|(&l, &r)| JoinEqKey {
+                                    left: MirExpr::Col(l),
+                                    right: MirExpr::Col(r),
+                                    null_safe: true,
+                                })
+                                .collect();
+                            step = graph.add_node(RelNode::Join {
+                                left: step,
+                                right: frontier,
+                                kind: JoinKind::Semi,
+                                mark_col: None,
+                                eq_keys,
+                                residual: Vec::new(),
+                                range_pred: None,
+                            });
+                        }
+                        steps.push(step);
+                    }
+                    let mode = match m.mode {
+                        RecursiveMode::Keyed {
+                            key_col_indices,
+                            keep_unchanged,
+                        } => RecursiveMode::Keyed {
+                            key_col_indices: (0..d_cols.len())
+                                .chain(key_col_indices.iter().map(|k| k + d_cols.len()))
+                                .collect(),
+                            keep_unchanged,
+                        },
+                        mode => mode,
+                    };
+                    let mut output_cols = mint_domain_cols(graph, d_cols);
+                    output_cols.extend(m.output_cols);
+                    new_members.push(RecMember {
+                        cte_id,
+                        anchors,
+                        steps,
+                        mode,
+                        output_cols,
+                    });
+                }
+                let group = graph.add_node(RelNode::RecursiveGroup {
+                    members: new_members,
+                });
+                (group, Vec::new(), Vec::new(), BTreeMap::new())
+            }
             other => {
                 return Err(Error::SqlPlan(format!(
                     "cannot decorrelate subquery containing {other:?}"
@@ -1307,12 +1425,70 @@ fn push_dependent_join(
             }
         };
 
+        // The copy of a marked node plays the same part.
+        for marked in [&mut graph.correlation_domains, &mut graph.materialized] {
+            if marked.contains(&node_id) {
+                marked.insert(res_node);
+            }
+        }
         memo.insert(node_id, (res_node, res_d.clone(), res_out.clone()));
         debug_assert!(children.next().is_none());
         drop(children);
         built.push((res_node, res_d, res_out, res_remap));
     }
     Ok(built.pop().expect("dependent join root"))
+}
+
+/// Fresh columns with the names and types of `cols`.
+fn mint_domain_cols(graph: &mut PlanGraph, cols: &[ColId]) -> Vec<ColId> {
+    cols.iter()
+        .map(|&c| {
+            let info = graph.col_info(c).clone();
+            graph.mint_col(info.name, info.data_type, info.nullable)
+        })
+        .collect()
+}
+
+/// Whether an empty frontier of `cte` makes `step` empty.
+fn reads_frontier_strictly(graph: &PlanGraph, step: NodeId, cte: CteId) -> bool {
+    crate::sql::planner::strict_leaf_nodes(graph, step)
+        .into_iter()
+        .any(|leaf| {
+            matches!(
+                graph.node(leaf),
+                RelNode::RecursiveSelfRef { cte_id, role: RecursiveSelfRole::Working, .. }
+                    if *cte_id == cte
+            )
+        })
+}
+
+/// Whether the rows of `node_id` depend on the outer row, through one of `target_cols` or a
+/// self-reference to a CTE in `lifted`.
+fn subtree_needs_domain(
+    graph: &PlanGraph,
+    node_id: NodeId,
+    target_cols: &BTreeSet<ColId>,
+    lifted: &BTreeMap<CteId, CteId>,
+) -> bool {
+    if subtree_uses_any(graph, node_id, target_cols) {
+        return true;
+    }
+    if lifted.is_empty() {
+        return false;
+    }
+    let mut seen = BTreeSet::new();
+    let mut stack = vec![node_id];
+    while let Some(id) = stack.pop() {
+        if let RelNode::RecursiveSelfRef { cte_id, .. } = graph.node(id)
+            && lifted.contains_key(cte_id)
+        {
+            return true;
+        }
+        if seen.insert(id) {
+            stack.extend(graph.node(id).children());
+        }
+    }
+    false
 }
 
 fn subtree_uses_any(graph: &PlanGraph, node_id: NodeId, target_cols: &BTreeSet<ColId>) -> bool {

@@ -1442,6 +1442,8 @@ pub(super) enum ColAggAcc {
     ArrayAgg(ArrayAggState),
     StringAgg(StringAggState),
     Bits(bits::BitAggState),
+    Variance(stat::VarianceState),
+    Mode(stat::ModeState),
 }
 
 fn merge_float_sum(dst: &mut Option<Box<ExactFloatSum>>, src: &mut Option<Box<ExactFloatSum>>) {
@@ -1544,6 +1546,10 @@ impl ColAggAcc {
             AggKind::BitAnd | AggKind::BitOr | AggKind::BitXor => {
                 Self::Bits(bits::BitAggState::new(spec.kind, spec.output_type))
             }
+            AggKind::Variance { sample, sqrt } => {
+                Self::Variance(stat::VarianceState::new(sample, sqrt))
+            }
+            AggKind::Mode => Self::Mode(stat::ModeState::new(spec)),
         }
     }
 
@@ -1573,6 +1579,8 @@ impl ColAggAcc {
             Self::ArrayAgg(s) => s.push_empty(),
             Self::StringAgg(s) => s.push_empty(),
             Self::Bits(s) => s.push_empty(),
+            Self::Variance(s) => s.groups.push(None),
+            Self::Mode(s) => s.push_empty(),
         }
     }
 
@@ -1612,6 +1620,7 @@ impl ColAggAcc {
                 counts[gid] += 1;
             }
             (Self::Bits(state), value) => state.add_value(gid, &value)?,
+            (Self::Variance(state), Value::Float64(value)) => state.add(gid, value),
             _ => {
                 return Err(Error::InvalidSchema(
                     "invalid DISTINCT aggregate value type".into(),
@@ -1648,6 +1657,8 @@ impl ColAggAcc {
                 | Self::ArrayAgg(_)
                 | Self::StringAgg(_)
                 | Self::Bits(_)
+                | Self::Variance(_)
+                | Self::Mode(_)
         ) {
             return Ok(false);
         }
@@ -1722,7 +1733,9 @@ impl ColAggAcc {
             | Self::ArgMax(_)
             | Self::ArrayAgg(_)
             | Self::StringAgg(_)
-            | Self::Bits(_) => {
+            | Self::Bits(_)
+            | Self::Variance(_)
+            | Self::Mode(_) => {
                 return Ok(false);
             }
         }
@@ -1988,6 +2001,21 @@ impl ColAggAcc {
                 }
                 state.update_from_array(arr.as_ref(), gids)?;
             }
+            Self::Variance(state) => {
+                let arr = arg_vals
+                    .pop()
+                    .ok_or_else(|| Error::InvalidSchema("VAR/STDDEV requires an argument".into()))?
+                    .into_array(n_rows, DataType::Float64)?;
+                let arr = arr.as_any().downcast_ref::<Float64Array>().unwrap();
+                state.update_from_array(arr, gids);
+            }
+            Self::Mode(state) => {
+                let arr = arg_vals
+                    .pop()
+                    .ok_or_else(|| Error::InvalidSchema("MODE requires an argument".into()))?
+                    .into_array(n_rows, state.output_type)?;
+                state.update_from_array(arr.as_ref(), gids)?;
+            }
         }
         Ok(())
     }
@@ -2062,6 +2090,8 @@ impl ColAggAcc {
             (Self::ArrayAgg(d), Self::ArrayAgg(s)) => d.merge_slot(dst_gid, s, src_gid)?,
             (Self::StringAgg(d), Self::StringAgg(s)) => d.merge_slot(dst_gid, s, src_gid),
             (Self::Bits(d), Self::Bits(s)) => d.merge_slot(dst_gid, s, src_gid),
+            (Self::Variance(d), Self::Variance(s)) => d.merge_slot(dst_gid, s, src_gid),
+            (Self::Mode(d), Self::Mode(s)) => d.merge_slot(dst_gid, s, src_gid),
             _ => unreachable!("mismatched ColAggAcc variants"),
         }
         Ok(())
@@ -2114,6 +2144,8 @@ impl ColAggAcc {
             Self::ArrayAgg(s) => s.into_arrow_array(),
             Self::StringAgg(s) => s.into_arrow_array(),
             Self::Bits(s) => Ok(s.into_arrow_array()),
+            Self::Variance(s) => s.into_arrow_array(),
+            Self::Mode(s) => s.into_arrow_array(),
         }
     }
 }

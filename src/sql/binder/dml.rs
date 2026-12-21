@@ -364,7 +364,7 @@ pub(super) fn bind_update(
     }))
 }
 
-fn extract_update_target_col(
+pub(super) fn extract_update_target_col(
     target: &ast::AssignmentTarget,
     rel: &BoundRelation,
 ) -> Result<String> {
@@ -451,10 +451,7 @@ fn bind_update_from(
         asof_match: None,
     });
 
-    let scope = Scope {
-        relations: bound_from.relations().collect(),
-        unqualified_primary_only: false,
-    };
+    let scope = Scope::of_from(&bound_from);
 
     let mut assign_cols = Vec::with_capacity(assignments_ast.len());
     let mut assign_exprs = Vec::with_capacity(assignments_ast.len());
@@ -562,6 +559,7 @@ fn bind_update_from(
             from: Some(bound_from),
             filter,
             distinct: false,
+            distinct_on: None,
             group_by: Vec::new(),
             aggregates: Vec::new(),
             has_aggregates: false,
@@ -587,7 +585,7 @@ fn bind_update_from(
     }))
 }
 
-fn scope_column_at<'a>(scope: &'a Scope<'a>, idx: usize) -> Result<&'a ScopeColumn> {
+pub(super) fn scope_column_at<'a>(scope: &'a Scope<'a>, idx: usize) -> Result<&'a ScopeColumn> {
     for rel in &scope.relations {
         if idx >= rel.offset && idx < rel.offset + rel.width {
             return Ok(&rel.columns[idx - rel.offset]);
@@ -712,10 +710,7 @@ fn bind_delete_using(
         asof_match: None,
     });
 
-    let scope = Scope {
-        relations: bound_from.relations().collect(),
-        unqualified_primary_only: false,
-    };
+    let scope = Scope::of_from(&bound_from);
 
     let filter = match selection.as_ref() {
         Some(e) => {
@@ -742,28 +737,14 @@ fn bind_delete_using(
         for item in items {
             match item {
                 ast::SelectItem::Wildcard(_) => {
-                    let ordered = std::iter::once(&target_rel_copy).chain(
-                        scope
-                            .relations
-                            .iter()
-                            .copied()
-                            .filter(|r| r.offset != target_offset),
-                    );
-                    for rel in ordered {
-                        for (i, c) in rel.columns.iter().enumerate() {
-                            if c.is_system {
-                                continue;
-                            }
-                            let meta = ColumnMeta::new(&c.name, c.data_type, c.nullable);
-                            ret_cols.push(meta.clone());
-                            output_columns.push(meta);
-                            select_exprs.push(HirExpr::ColumnRef {
-                                depth: 0,
-                                index: rel.offset + i,
-                                name: c.name.clone(),
-                                data_type: c.data_type,
-                            });
-                        }
+                    for (meta, value) in Scope::from_single(&target_rel_copy)
+                        .star_columns(None)
+                        .into_iter()
+                        .chain(scope.star_columns(Some(target_offset)))
+                    {
+                        ret_cols.push(meta.clone());
+                        output_columns.push(meta);
+                        select_exprs.push(value);
                     }
                 }
                 ast::SelectItem::QualifiedWildcard(kind, _) => {
@@ -855,6 +836,7 @@ fn bind_delete_using(
             from: Some(bound_from),
             filter,
             distinct: false,
+            distinct_on: None,
             group_by: Vec::new(),
             aggregates: Vec::new(),
             has_aggregates: false,
@@ -877,7 +859,7 @@ fn bind_delete_using(
     }))
 }
 
-fn bind_returning_multi(
+pub(super) fn bind_returning_multi(
     target_rel: &BoundRelation,
     scope: &Scope<'_>,
     items: Vec<ast::SelectItem>,
@@ -888,25 +870,13 @@ fn bind_returning_multi(
         match item {
             ast::SelectItem::Wildcard(_) => {
                 // Target table columns first, then FROM / USING tables (matching PostgreSQL).
-                let ordered = std::iter::once(target_rel).chain(
-                    scope
-                        .relations
-                        .iter()
-                        .copied()
-                        .filter(|r| r.offset != target_rel.offset),
-                );
-                for rel in ordered {
-                    for (i, c) in rel.columns.iter().enumerate() {
-                        if c.is_system {
-                            continue;
-                        }
-                        columns.push(ColumnMeta::new(&c.name, c.data_type, c.nullable));
-                        exprs.push(BoundExpr::ColumnRef {
-                            index: rel.offset + i,
-                            name: c.name.clone(),
-                            data_type: c.data_type,
-                        });
-                    }
+                for (meta, value) in Scope::from_single(target_rel)
+                    .star_columns(None)
+                    .into_iter()
+                    .chain(scope.star_columns(Some(target_rel.offset)))
+                {
+                    columns.push(meta);
+                    exprs.push(value.to_bound_expr()?);
                 }
             }
             ast::SelectItem::QualifiedWildcard(kind, _) => {

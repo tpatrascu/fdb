@@ -17,7 +17,7 @@ use arrow_schema::{DataType as ArrowDataType, Field, Schema, SchemaRef};
 use crate::dbsp::ops::agg::{PreparedGroupByStep, SpineGroupByOp};
 use crate::dbsp::ops::distinct::{PreparedDistinctStep, SpineDistinctOp};
 use crate::dbsp::ops::fixed_point::{
-    FixedPointOp, InnerJoinSpec, InnerStepLayout, InnerStepOp, PreparedFixedPointStep,
+    FixedPointOp, InnerJoinSpec, InnerStepOp, PreparedFixedPointStep, RecMemberSpec,
 };
 use crate::dbsp::ops::join::{
     JoinKeySpec, PreparedJoinStep, SpineBilinearJoinOp, SpineOuterJoinOp, SpineSemiJoinOp,
@@ -122,7 +122,14 @@ pub trait CircuitCatalog {
 // Validation (`validate_dbsp_plan`)
 // ============================================================================
 
+use crate::exec::pipeline::table_func::TableFuncOp;
+
 enum CircuitOp {
+    TableFunc {
+        input: Option<StreamId>,
+        op: TableFuncOp,
+        output_schema: SchemaRef,
+    },
     Scan {
         table_id: TableId,
         table_name: String,
@@ -172,17 +179,17 @@ enum CircuitOp {
     BilinearJoin {
         left: StreamId,
         right: StreamId,
-        op: SpineBilinearJoinOp,
+        op: Box<SpineBilinearJoinOp>,
     },
     OuterJoin {
         left: StreamId,
         right: StreamId,
-        op: SpineOuterJoinOp,
+        op: Box<SpineOuterJoinOp>,
     },
     SemiJoin {
         left: StreamId,
         right: StreamId,
-        op: SpineSemiJoinOp,
+        op: Box<SpineSemiJoinOp>,
     },
     GroupBy {
         input: StreamId,
@@ -196,8 +203,13 @@ enum CircuitOp {
         input: StreamId,
         op: SpineTopKOp,
     },
+    RecursiveOutput {
+        group: StreamId,
+        member: usize,
+        output_schema: SchemaRef,
+    },
     FixedPoint {
-        base: StreamId,
+        bases: Vec<Option<StreamId>>,
         captured: Vec<StreamId>,
         op: FixedPointOp,
     },
@@ -418,6 +430,7 @@ impl DbspCircuit {
         }
         let mut stream_deltas: Vec<SpineSnapshot> = Vec::with_capacity(self.ops.len());
         let mut op_steps: Vec<PreparedOpStep> = Vec::new();
+        let mut groups = HashMap::<StreamId, usize>::new();
 
         for (idx, op) in self.ops.iter().enumerate() {
             if cancelled.load(Ordering::Acquire) {
@@ -494,7 +507,15 @@ impl DbspCircuit {
                 CircuitOp::Values { output_schema, .. } | CircuitOp::Empty { output_schema } => {
                     self.factory.empty_snapshot(Arc::clone(output_schema))
                 }
-                CircuitOp::Filter { .. }
+                CircuitOp::TableFunc {
+                    input: None,
+                    op,
+                    output_schema,
+                } => {
+                    eval_constant_table_func(op, output_schema, bootstrap.is_some(), &self.factory)?
+                }
+                CircuitOp::TableFunc { input: Some(_), .. }
+                | CircuitOp::Filter { .. }
                 | CircuitOp::Project { .. }
                 | CircuitOp::UnionAll { .. }
                 | CircuitOp::Negate { .. } => {
@@ -578,11 +599,35 @@ impl DbspCircuit {
                     op_steps.push(PreparedOpStep::TopK(sid, step));
                     out
                 }
-                CircuitOp::FixedPoint { base, captured, op } => {
+                CircuitOp::RecursiveOutput {
+                    group,
+                    member,
+                    output_schema,
+                } => {
+                    let PreparedOpStep::FixedPoint(_, step) = &op_steps[groups[group]] else {
+                        unreachable!()
+                    };
+                    eval_align_snapshot(
+                        &step.outputs()[*member],
+                        output_schema,
+                        &self.factory,
+                        cancelled,
+                    )?
+                }
+                CircuitOp::FixedPoint {
+                    bases,
+                    captured,
+                    op,
+                } => {
+                    let anchors = bases
+                        .iter()
+                        .map(|s| s.map(|id| &stream_deltas[id.0]))
+                        .collect::<Vec<_>>();
+                    groups.insert(sid, op_steps.len());
                     let cap_snaps: Vec<&SpineSnapshot> =
                         captured.iter().map(|s| &stream_deltas[s.0]).collect();
                     let step = self.factory.run_op_step("fixed_point", || {
-                        op.prepare_step(&stream_deltas[base.0], &cap_snaps, &self.factory)
+                        op.prepare_step(&anchors, &cap_snaps, &self.factory)
                     })?;
                     let out = step.out_delta().clone();
                     op_steps.push(PreparedOpStep::FixedPoint(sid, step));
@@ -808,11 +853,9 @@ impl DbspCircuit {
                     stats.add_spine(r);
                 }
                 CircuitOp::OuterJoin { op, .. } => {
-                    let (l, r, rc) = op.stats();
-                    stats.add_spine(l);
-                    stats.add_spine(r);
-                    if let Some(rc) = rc {
-                        stats.add_spine(rc);
+                    use crate::dbsp::ops::StateSlots;
+                    for (_, _, spine) in op.slots() {
+                        stats.add_spine(spine.stats());
                     }
                 }
                 CircuitOp::SemiJoin { op, .. } => {
@@ -839,6 +882,8 @@ impl DbspCircuit {
                 | CircuitOp::ViewScan { .. }
                 | CircuitOp::Values { .. }
                 | CircuitOp::Empty { .. }
+                | CircuitOp::RecursiveOutput { .. }
+                | CircuitOp::TableFunc { .. }
                 | CircuitOp::Filter { .. }
                 | CircuitOp::Project { .. }
                 | CircuitOp::UnionAll { .. }
@@ -897,6 +942,9 @@ impl DbspCircuit {
                 CircuitOp::Values { init_row_count, .. } => {
                     format!("Values [rows={init_row_count}] -> Stateless")
                 }
+                CircuitOp::TableFunc { input, .. } => {
+                    format!("TableFunc [in={input:?}] -> Stateless")
+                }
                 CircuitOp::Empty { .. } => "Empty -> Stateless".to_string(),
                 CircuitOp::Filter { input, .. } => {
                     format!("Filter [in=s{}] -> Stateless", input.0)
@@ -936,10 +984,14 @@ impl DbspCircuit {
                         )
                     }
                 }
-                CircuitOp::OuterJoin { left, right, .. } => {
+                CircuitOp::OuterJoin { left, right, op } => {
+                    use crate::dbsp::ops::StateSlots;
                     format!(
-                        "Join(Left) [left=s{}, right=s{}] -> ColumnarSpine(2 spines, key=JoinPrefix)",
-                        left.0, right.0
+                        "Join({:?}) [left=s{}, right=s{}] -> ColumnarSpine({} spines, key=JoinPrefix)",
+                        op.kind(),
+                        left.0,
+                        right.0,
+                        op.slots().len()
                     )
                 }
                 CircuitOp::SemiJoin { left, right, op } => {
@@ -978,13 +1030,20 @@ impl DbspCircuit {
                         input.0
                     )
                 }
-                CircuitOp::FixedPoint { base, captured, op } => {
+                CircuitOp::RecursiveOutput { group, member, .. } => {
+                    format!("RecursiveOutput [group=s{}, member={member}]", group.0)
+                }
+                CircuitOp::FixedPoint {
+                    bases,
+                    captured,
+                    op,
+                } => {
                     let mode = if op.distinct() { "UNION" } else { "UNION ALL" };
                     let caps: Vec<String> = captured.iter().map(|s| format!("s{}", s.0)).collect();
                     format!(
-                        "FixedPoint(cte={}, {mode}) [base=s{}, captured=({})] -> ColumnarSpine({} spines, key=RoundKey)",
+                        "FixedPoint(cte={}, {mode}) [bases={:?}, captured=({})] -> ColumnarSpine({} spines, key=RoundKey)",
                         op.cte_name(),
-                        base.0,
+                        bases,
                         caps.join(", "),
                         op.spine_count()
                     )

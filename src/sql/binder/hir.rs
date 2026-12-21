@@ -148,6 +148,7 @@ pub enum BoundStatement {
     Insert(BoundInsert),
     Update(BoundUpdate),
     Delete(BoundDelete),
+    Merge(Box<BoundMerge>),
     BeginTxn,
     CommitTxn,
     RollbackTxn,
@@ -227,6 +228,13 @@ pub struct BoundRelation {
 }
 
 impl BoundRelation {
+    /// Scope slots and columns that `SELECT *` shows.
+    pub(crate) fn user_slots(&self) -> impl Iterator<Item = (usize, &ScopeColumn)> {
+        (self.columns.iter().enumerate())
+            .filter(|(_, c)| !c.is_system)
+            .map(|(i, c)| (self.offset + i, c))
+    }
+
     /// Returns `true` if `qualifier` matches this relation's visible SQL qualifier.
     ///
     /// In SQL, an explicit table alias hides the underlying base table/CTE/view name,
@@ -282,9 +290,73 @@ pub struct BoundJoin {
 pub struct BoundFrom {
     pub base: BoundRelation,
     pub joins: Vec<BoundJoin>,
+    /// Columns merged by `USING` or `NATURAL` joins.
+    pub merged: Vec<MergedColumn>,
+    /// `SELECT *` order, set once a join has merged columns. Otherwise relation order applies.
+    pub star: Option<Vec<StarItem>>,
+}
+
+/// A join column that `USING` or `NATURAL` merged into one unqualified name.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MergedColumn {
+    pub name: String,
+    pub data_type: DataType,
+    pub nullable: bool,
+    /// Slots whose first non-NULL value is the merged value. Only `FULL` joins need several.
+    pub sources: Vec<(usize, DataType)>,
+    /// Every slot the merge hides from unqualified lookup and `SELECT *`.
+    pub hides: Vec<usize>,
+}
+
+impl MergedColumn {
+    pub(crate) fn value(&self, depth: usize) -> HirExpr {
+        let mut parts: Vec<HirExpr> = self
+            .sources
+            .iter()
+            .map(|&(index, data_type)| {
+                let col = HirExpr::ColumnRef {
+                    depth,
+                    index,
+                    name: self.name.clone(),
+                    data_type,
+                };
+                if data_type == self.data_type {
+                    col
+                } else {
+                    HirExpr::Cast {
+                        expr: Box::new(col),
+                        target: self.data_type,
+                    }
+                }
+            })
+            .collect();
+        if parts.len() == 1 {
+            return parts.pop().unwrap();
+        }
+        HirExpr::ScalarFunc {
+            func: ScalarFunc::Coalesce,
+            args: parts,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StarItem {
+    Slot(usize),
+    /// Position in [`BoundFrom::merged`].
+    Merged(usize),
 }
 
 impl BoundFrom {
+    pub(crate) fn new(base: BoundRelation) -> Self {
+        Self {
+            base,
+            joins: Vec::new(),
+            merged: Vec::new(),
+            star: None,
+        }
+    }
+
     pub fn relations(&self) -> impl Iterator<Item = &BoundRelation> {
         std::iter::once(&self.base).chain(self.joins.iter().map(|j| &j.right))
     }
@@ -312,6 +384,27 @@ pub enum AggKind {
     BitOr,
     /// `BIT_XOR(x)`.
     BitXor,
+    /// `VAR_POP`, `VAR_SAMP` and, with `sqrt`, `STDDEV_POP`, `STDDEV_SAMP`.
+    Variance {
+        sample: bool,
+        sqrt: bool,
+    },
+    /// `MODE() WITHIN GROUP (ORDER BY x)`. Among equally frequent values the first one in the
+    /// `ORDER BY` direction wins.
+    Mode,
+}
+
+impl AggKind {
+    /// SQL name of an aggregate without an incremental form, which views reject.
+    pub(crate) fn batch_only_name(self) -> Option<&'static str> {
+        match self {
+            Self::StringAgg => Some("STRING_AGG"),
+            Self::Variance { sqrt: false, .. } => Some("VAR_POP / VAR_SAMP"),
+            Self::Variance { sqrt: true, .. } => Some("STDDEV_POP / STDDEV_SAMP"),
+            Self::Mode => Some("MODE"),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -342,6 +435,8 @@ pub enum WindowFuncKind {
     Lead,
     FirstValue,
     LastValue,
+    /// `NTH_VALUE(x, n)`: `x` at the `n`th row of the frame, or NULL.
+    NthValue,
     CountStar,
     Count,
     Sum,
@@ -462,8 +557,11 @@ pub enum HirExpr {
         subquery: Box<BoundQuery>,
         negated: bool,
     },
+    /// `exprs op ANY (subquery)`, or its negation. `IN` is `= ANY`, and `x op ALL (q)` is bound
+    /// as `NOT (x inverse-op ANY (q))`. Several `exprs` form a row compared column by column.
     InSubquery {
-        expr: Box<HirExpr>,
+        exprs: Vec<HirExpr>,
+        op: BinaryOp,
         subquery: Box<BoundQuery>,
         negated: bool,
     },
@@ -713,8 +811,10 @@ impl HirExpr {
             HirExpr::ScalarSubquery(q) | HirExpr::Exists { subquery: q, .. } => {
                 q.references_outer_depth(1)
             }
-            HirExpr::InSubquery { expr, subquery, .. } => {
-                expr.has_local_col_refs() || subquery.references_outer_depth(1)
+            HirExpr::InSubquery {
+                exprs, subquery, ..
+            } => {
+                exprs.iter().any(HirExpr::has_local_col_refs) || subquery.references_outer_depth(1)
             }
             HirExpr::Window(w) => {
                 w.args.iter().any(HirExpr::has_local_col_refs)
@@ -780,8 +880,10 @@ impl HirExpr {
             HirExpr::ScalarSubquery(q) | HirExpr::Exists { subquery: q, .. } => {
                 q.references_outer_depth(target_depth + 1)
             }
-            HirExpr::InSubquery { expr, subquery, .. } => {
-                expr.references_outer_depth(target_depth)
+            HirExpr::InSubquery {
+                exprs, subquery, ..
+            } => {
+                exprs.iter().any(|e| e.references_outer_depth(target_depth))
                     || subquery.references_outer_depth(target_depth + 1)
             }
             HirExpr::Window(w) => {
@@ -851,8 +953,11 @@ impl HirExpr {
             HirExpr::ScalarSubquery(q) | HirExpr::Exists { subquery: q, .. } => {
                 q.references_outer_ge(min_depth + 1)
             }
-            HirExpr::InSubquery { expr, subquery, .. } => {
-                expr.references_outer_ge(min_depth) || subquery.references_outer_ge(min_depth + 1)
+            HirExpr::InSubquery {
+                exprs, subquery, ..
+            } => {
+                exprs.iter().any(|e| e.references_outer_ge(min_depth))
+                    || subquery.references_outer_ge(min_depth + 1)
             }
             HirExpr::Window(w) => {
                 w.args.iter().any(|a| a.references_outer_ge(min_depth))
@@ -927,7 +1032,7 @@ impl HirExpr {
             | HirExpr::Duration(_)
             | HirExpr::ScalarSubquery(_)
             | HirExpr::Exists { .. } => false,
-            HirExpr::InSubquery { expr, .. } => expr.contains_window(),
+            HirExpr::InSubquery { exprs, .. } => exprs.iter().any(HirExpr::contains_window),
             HirExpr::Unary { expr, .. }
             | HirExpr::IsNull(expr)
             | HirExpr::IsNotNull(expr)
@@ -1111,13 +1216,47 @@ pub enum SetOpKind {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct BoundCycleSpec {
-    pub col_idx: usize,
+    pub cols: Vec<usize>,
     pub mark_col: String,
     pub mark_val: Value,
     pub default_val: Value,
     pub mark_type: DataType,
     pub path_col: String,
+    /// One array element per row on the path: the value of a single `CYCLE` column, or the row
+    /// text of several.
     pub path_type: DataType,
+}
+
+/// `SEARCH ... FIRST BY cols SET seq_col`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BoundSearchSpec {
+    pub cols: Vec<usize>,
+    pub seq_col: String,
+    /// Depth first: an array of the `cols` values of every row on the path. Breadth first:
+    /// `BIGINT`, the depth.
+    pub seq_type: DataType,
+}
+
+/// Columns that `SEARCH` and `CYCLE` add to a recursive CTE.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BoundPathSpec {
+    pub search: Option<BoundSearchSpec>,
+    pub cycle: Option<BoundCycleSpec>,
+}
+
+impl BoundPathSpec {
+    /// The added columns, which follow the columns of the CTE.
+    pub(crate) fn columns(&self) -> Vec<ColumnMeta> {
+        let search = self.search.iter();
+        let mut out: Vec<_> = search
+            .map(|s| ColumnMeta::new(s.seq_col.clone(), s.seq_type, false))
+            .collect();
+        if let Some(c) = &self.cycle {
+            out.push(ColumnMeta::new(c.mark_col.clone(), c.mark_type, false));
+            out.push(ColumnMeta::new(c.path_col.clone(), c.path_type, false));
+        }
+        out
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -1127,7 +1266,7 @@ pub struct BoundRecursiveMember {
     pub mode: crate::sql::ir::RecursiveMode,
     pub anchors: Vec<BoundSetExpr>,
     pub steps: Vec<BoundSetExpr>,
-    pub cycle: Option<BoundCycleSpec>,
+    pub path: Option<BoundPathSpec>,
     pub output_columns: Vec<ColumnMeta>,
 }
 
@@ -1142,8 +1281,19 @@ pub enum BoundCte {
         id: CteId,
         name: String,
         query: Box<BoundQuery>,
+        /// `AS MATERIALIZED` (`Some(true)`) or `AS NOT MATERIALIZED` (`Some(false)`).
+        materialized: Option<bool>,
     },
     RecursiveGroup(BoundRecursiveGroup),
+}
+
+/// `DISTINCT ON (...)`: keep the first row of each group of equal keys in `order`. Both lists
+/// hold positions in [`BoundSelect::select_exprs`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct BoundDistinctOn {
+    pub keys: Vec<usize>,
+    /// `(position, asc, nulls_first)`.
+    pub order: Vec<(usize, bool, bool)>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -1151,6 +1301,7 @@ pub struct BoundSelect {
     pub from: Option<BoundFrom>,
     pub filter: Option<HirExpr>,
     pub distinct: bool,
+    pub distinct_on: Option<BoundDistinctOn>,
     pub group_by: Vec<HirExpr>,
     pub aggregates: Vec<HirAggregate>,
     pub has_aggregates: bool,
@@ -1377,6 +1528,14 @@ impl BoundCte {
 }
 
 impl BoundQuery {
+    /// Views have no row order. The `ORDER BY` of a `DISTINCT ON` query still picks the rows,
+    /// which [`BoundDistinctOn`] records, so a view leaves out the sort of the result.
+    pub(crate) fn sorts_only_for_distinct_on(&self) -> bool {
+        matches!(&self.body, BoundSetExpr::Select(sel) if sel.distinct_on.is_some())
+            && self.limit.is_none()
+            && self.offset.is_none()
+    }
+
     pub fn references_outer_depth(&self, depth: usize) -> bool {
         crate::stack::guarded(|| {
             self.ctes.iter().any(|c| c.references_outer_depth(depth))
@@ -1505,6 +1664,48 @@ pub struct BoundJoinDelete {
     /// Output metadata for `RETURNING` (`query` columns `1..` match these).
     pub returning_columns: Option<Vec<ColumnMeta>>,
     /// Query emitting `[_row_id, returning_exprs...]`.
+    pub query: Box<BoundQuery>,
+}
+
+/// Which rows of the join a `MERGE` clause applies to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MergeWhen {
+    Matched,
+    NotMatchedByTarget,
+    NotMatchedBySource,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum BoundMergeAction {
+    /// One value per table column. `None` takes the column default.
+    Insert(Vec<Option<BoundExpr>>),
+    Update(Vec<(usize, BoundExpr)>),
+    Delete,
+    DoNothing,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct BoundMergeClause {
+    pub when: MergeWhen,
+    pub predicate: Option<BoundExpr>,
+    pub action: BoundMergeAction,
+}
+
+/// `MERGE INTO`. All expressions are bound to the join row: the source columns, then the target
+/// columns and `_row_id` from `target_offset`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BoundMerge {
+    pub table_id: TableId,
+    pub table_name: String,
+    pub schema: TableSchema,
+    pub target_offset: usize,
+    pub scope_width: usize,
+    /// Join column that is NULL when there is no source row. Set if a clause needs it.
+    pub source_marker: Option<usize>,
+    /// Join columns that `query` returns after `_row_id`.
+    pub ref_cols: Vec<usize>,
+    pub clauses: Vec<BoundMergeClause>,
+    pub returning: Option<BoundReturning>,
     pub query: Box<BoundQuery>,
 }
 

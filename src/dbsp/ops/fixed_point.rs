@@ -5,7 +5,10 @@
 //!
 //! For an outer commit `t` and inner recursion rounds `i = 0, 1, 2, ...`:
 //! - `C_0 = B` (anchor relation)
-//! - `C_{i+1} = T(F_i, E)` (step relation, strictly linear in the frontier `F_i`)
+//! - Each member sums its branches into C_{i+1}. A k-leaf branch runs k
+//!   variants, using the inclusive prefix before the pivot leaf, the frontier
+//!   at the pivot, and the exclusive prefix after it. Inputs to the inner DAG
+//!   are changes across commits of those three relations.
 //! - Under `UNION ALL`: `F_i = C_i`
 //! - Under `UNION`: `F_i[x] = 1` iff `C_i[x] > 0` and `x ∉ ⋃_{j < i} F_j`, else `0`
 //! - Visible output relation: `R = Σ_i F_i`
@@ -54,6 +57,8 @@ use crate::exec::batch::{
 };
 use crate::exec::join_core::conjuncts;
 
+use super::join::{emit_feedback_matches, prepare_right_count_update, right_count_schema};
+use crate::exec::pipeline::table_func::TableFuncOp;
 use crate::exec::spill::run_file::spill_gather_row_bytes;
 use crate::exec::spill::{
     BloomKeyExtractor, ColumnarSpine, JOIN_NULL_SENTINEL, MemoryManager, OwnedEncodedKeys,
@@ -64,6 +69,7 @@ use crate::exec::spill::{
 use crate::exec::vec_expr::VecExpr;
 use crate::index::key::{TAG_NON_NULL, prefix_successor};
 use crate::sql::binder::JoinKind;
+use crate::sql::ir::RecursiveSelfRole;
 use crate::types::DataType;
 
 /// Internal non-null integer column storing the recursion round inside fixed-point spines.
@@ -223,38 +229,43 @@ fn probe_discovered_round(
     }
 }
 
-/// Linear step operator along the self-dependent feedback chain of a `WITH RECURSIVE` CTE.
+/// One topologically ordered instruction. Inputs index earlier instructions.
 pub(crate) enum InnerStepOp {
+    Read {
+        member: usize,
+        role: RecursiveSelfRole,
+        schema: SchemaRef,
+    },
     Filter {
+        input: usize,
         predicate: VecExpr,
         output_schema: SchemaRef,
     },
     Project {
+        input: usize,
         exprs: Vec<VecExpr>,
         output_types: Vec<DataType>,
         output_schema: SchemaRef,
     },
+    TableFunc {
+        input: usize,
+        op: TableFuncOp,
+        output_schema: SchemaRef,
+    },
     Join {
+        input: usize,
+        other: Option<usize>,
         join_idx: usize,
     },
-}
-
-/// Layout descriptor for one step inside [`FixedPointOp`], used by `describe_layout`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum InnerStepLayout {
-    Filter,
-    Project,
-    Join {
-        join_idx: u32,
-        captured_idx: u32,
-        self_is_left: bool,
-        kind: JoinKind,
+    Union {
+        inputs: Vec<usize>,
+        schema: SchemaRef,
     },
 }
 
-/// Builder specification for one inner `Inner`/`Cross` join inside a recursive step.
 pub(crate) struct InnerJoinSpec {
-    pub captured_idx: usize,
+    /// None denotes a second feedback subtree, also indexed by round.
+    pub captured_idx: Option<usize>,
     pub self_is_left: bool,
     pub kind: JoinKind,
     pub keys: JoinKeySpec,
@@ -265,7 +276,8 @@ pub(crate) struct InnerJoinSpec {
 }
 
 struct InnerJoinState {
-    captured_idx: usize,
+    captured_idx: Option<usize>,
+    side_count_spine: Option<ColumnarSpine>,
     self_is_left: bool,
     kind: JoinKind,
     keys: JoinKeySpec,
@@ -283,15 +295,17 @@ struct InnerJoinState {
 
 impl InnerJoinState {
     fn new(spec: InnerJoinSpec, factory: &SpineFactory) -> Result<Self> {
-        if !matches!(spec.kind, JoinKind::Inner | JoinKind::Cross) {
-            return Err(Error::ViewNotIncremental(format!(
-                "recursive step join only supports Inner/Cross, got {:?}",
-                spec.kind
-            )));
+        let lifted = matches!(spec.kind, JoinKind::Left | JoinKind::Semi | JoinKind::Anti);
+        if lifted && (!spec.self_is_left || spec.captured_idx.is_none()) {
+            return Err(Error::ViewNotIncremental(
+                "recursive outer/semi/anti join must preserve the feedback side".into(),
+            ));
         }
-        let side_key_spec = spec.keys.spine_key_spec();
-        let side_spine = factory.create_spine(Arc::clone(&spec.side_schema), side_key_spec)?;
-
+        let side_count_spine = if lifted && spec.residual.is_empty() {
+            Some(factory.create_spine(right_count_schema(), SpineKeySpec::FullRow)?)
+        } else {
+            None
+        };
         let self_round_schema = prepend_round_schema(&spec.self_in_schema);
         let asc_nl = SortKeyDir {
             asc: true,
@@ -302,6 +316,16 @@ impl InnerJoinState {
             sort_dirs: self_round_dirs,
             bloom_extractor: BloomKeyExtractor::FullKey,
         };
+        let side_spine = if spec.captured_idx.is_none() {
+            let mut s = factory.create_spine(
+                prepend_round_schema(&spec.side_schema),
+                self_round_key_spec.clone(),
+            )?;
+            s.set_enable_bloom(false);
+            s
+        } else {
+            factory.create_spine(Arc::clone(&spec.side_schema), spec.keys.spine_key_spec())?
+        };
         let mut self_round_spine =
             factory.create_spine(Arc::clone(&self_round_schema), self_round_key_spec)?;
         // Probed via `(round, join_prefix)` range seeks rather than full-key point probes.
@@ -309,6 +333,7 @@ impl InnerJoinState {
 
         Ok(Self {
             captured_idx: spec.captured_idx,
+            side_count_spine,
             self_is_left: spec.self_is_left,
             kind: spec.kind,
             keys: spec.keys,
@@ -341,108 +366,31 @@ impl InnerJoinState {
     }
 }
 
-/// Pre-admitted update for one [`FixedPointOp`] step, applied infallibly at Stage 3.
-pub struct PreparedFixedPointStep {
-    candidates_update: PreparedSpineUpdate,
-    discovered_update: Option<PreparedSpineUpdate>,
-    side_updates: Vec<PreparedSpineUpdate>,
-    self_round_updates: Vec<PreparedSpineUpdate>,
-    out_delta: SpineSnapshot,
+pub(crate) struct RecMemberSpec {
+    pub name: String,
+    pub distinct: bool,
+    pub schema: SchemaRef,
+    pub step_branches: Vec<Vec<InnerStepOp>>,
 }
 
-impl PreparedFixedPointStep {
-    #[inline]
-    pub fn out_delta(&self) -> &SpineSnapshot {
-        &self.out_delta
-    }
-
-    #[inline]
-    pub fn retired_spine_count(&self) -> usize {
-        1 + usize::from(self.discovered_update.is_some())
-            + self.side_updates.len()
-            + self.self_round_updates.len()
-    }
-
-    #[inline]
-    pub fn added_compactions(&self) -> u64 {
-        let mut total = self.candidates_update.added_compactions();
-        if let Some(ref d) = self.discovered_update {
-            total = total.saturating_add(d.added_compactions());
-        }
-        for u in &self.side_updates {
-            total = total.saturating_add(u.added_compactions());
-        }
-        for u in &self.self_round_updates {
-            total = total.saturating_add(u.added_compactions());
-        }
-        total
-    }
-}
-
-/// Nested incremental DBSP fixed-point operator for `WITH RECURSIVE`.
-pub struct FixedPointOp {
+struct RecMemberState {
     cte_name: String,
-    distinct: bool,
-    always_empty_step: bool,
     rec_schema: SchemaRef,
-    self_schema: SchemaRef,
     candidates_schema: SchemaRef,
     discovered_schema: SchemaRef,
-    inner_chain: Vec<InnerStepOp>,
-    joins: Vec<InnerJoinState>,
+    step_branches: Vec<Vec<InnerStepOp>>,
     candidates: ColumnarSpine,
     discovered: Option<ColumnarSpine>,
 }
 
-impl StateSlots for FixedPointOp {
-    fn slots(&self) -> Vec<(SlotRole, Option<u32>, &ColumnarSpine)> {
-        let mut out = Vec::with_capacity(self.spine_count());
-        out.push((SlotRole::FixedPointCandidates, None, &self.candidates));
-        if let Some(ref disc) = self.discovered {
-            out.push((SlotRole::FixedPointDiscovered, None, disc));
-        }
-        for (idx, j) in self.joins.iter().enumerate() {
-            out.push((SlotRole::FixedPointSide, Some(idx as u32), &j.side_spine));
-        }
-        for (idx, j) in self.joins.iter().enumerate() {
-            out.push((
-                SlotRole::FixedPointJoinInput,
-                Some(idx as u32),
-                &j.self_round_spine,
-            ));
-        }
-        out
-    }
-
-    fn slots_mut(&mut self) -> Vec<(SlotRole, Option<u32>, &mut ColumnarSpine)> {
-        let mut out = Vec::with_capacity(self.spine_count());
-        out.push((SlotRole::FixedPointCandidates, None, &mut self.candidates));
-        if let Some(ref mut disc) = self.discovered {
-            out.push((SlotRole::FixedPointDiscovered, None, disc));
-        }
-        let mut join_inputs = Vec::with_capacity(self.joins.len());
-        for (idx, j) in self.joins.iter_mut().enumerate() {
-            let ord = Some(idx as u32);
-            out.push((SlotRole::FixedPointSide, ord, &mut j.side_spine));
-            join_inputs.push((SlotRole::FixedPointJoinInput, ord, &mut j.self_round_spine));
-        }
-        out.extend(join_inputs);
-        out
-    }
-}
-
-impl FixedPointOp {
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn new(
-        cte_name: String,
-        distinct: bool,
-        always_empty_step: bool,
-        rec_schema: SchemaRef,
-        self_schema: SchemaRef,
-        inner_chain: Vec<InnerStepOp>,
-        join_specs: Vec<InnerJoinSpec>,
-        factory: &SpineFactory,
-    ) -> Result<Self> {
+impl RecMemberState {
+    fn new(spec: RecMemberSpec, factory: &SpineFactory) -> Result<Self> {
+        let RecMemberSpec {
+            name: cte_name,
+            distinct,
+            schema: rec_schema,
+            step_branches,
+        } = spec;
         let candidates_schema = prepend_round_schema(&rec_schema);
         let discovered_schema = append_round_schema(&rec_schema);
         let candidates =
@@ -472,393 +420,15 @@ impl FixedPointOp {
             None
         };
 
-        let mut joins = Vec::with_capacity(join_specs.len());
-        for spec in join_specs {
-            joins.push(InnerJoinState::new(spec, factory)?);
-        }
-
         Ok(Self {
             cte_name,
-            distinct,
-            always_empty_step,
             rec_schema,
-            self_schema,
             candidates_schema,
             discovered_schema,
-            inner_chain,
-            joins,
+            step_branches,
             candidates,
             discovered,
         })
-    }
-
-    #[inline]
-    pub fn distinct(&self) -> bool {
-        self.distinct
-    }
-
-    #[inline]
-    pub fn cte_name(&self) -> &str {
-        &self.cte_name
-    }
-
-    #[inline]
-    pub fn always_empty_step(&self) -> bool {
-        self.always_empty_step
-    }
-
-    #[inline]
-    pub fn spine_count(&self) -> usize {
-        1 + usize::from(self.discovered.is_some()) + self.joins.len() * 2
-    }
-
-    pub(crate) fn inner_chain_layout(&self) -> Vec<InnerStepLayout> {
-        self.inner_chain
-            .iter()
-            .map(|op| match op {
-                InnerStepOp::Filter { .. } => InnerStepLayout::Filter,
-                InnerStepOp::Project { .. } => InnerStepLayout::Project,
-                InnerStepOp::Join { join_idx } => {
-                    let j = &self.joins[*join_idx];
-                    InnerStepLayout::Join {
-                        join_idx: *join_idx as u32,
-                        captured_idx: j.captured_idx as u32,
-                        self_is_left: j.self_is_left,
-                        kind: j.kind,
-                    }
-                }
-            })
-            .collect()
-    }
-
-    pub fn stats(&self) -> Vec<SpineStats> {
-        let mut out = Vec::with_capacity(self.spine_count());
-        out.push(self.candidates.stats());
-        if let Some(ref d) = self.discovered {
-            out.push(d.stats());
-        }
-        for j in &self.joins {
-            out.push(j.side_spine.stats());
-        }
-        for j in &self.joins {
-            out.push(j.self_round_spine.stats());
-        }
-        out
-    }
-
-    pub fn flush_to_disk(&mut self, sync_data: bool) -> Result<()> {
-        let _ = self.candidates.flush_all_to_disk(sync_data)?;
-        if let Some(ref mut d) = self.discovered {
-            let _ = d.flush_all_to_disk(sync_data)?;
-        }
-        for j in &mut self.joins {
-            let _ = j.side_spine.flush_all_to_disk(sync_data)?;
-            let _ = j.self_round_spine.flush_all_to_disk(sync_data)?;
-        }
-        Ok(())
-    }
-
-    /// Prepare one incremental outer step without mutating any live spine.
-    pub fn prepare_step(
-        &self,
-        d_base: &SpineSnapshot,
-        d_captured: &[&SpineSnapshot],
-        factory: &SpineFactory,
-    ) -> Result<PreparedFixedPointStep> {
-        let cancelled = factory.cancelled();
-        factory.check_cancelled()?;
-
-        let all_captured_empty = d_captured.iter().all(|s| s.is_physically_empty());
-        if d_base.is_physically_empty() && all_captured_empty {
-            return Ok(PreparedFixedPointStep {
-                candidates_update: self.candidates.noop_update(),
-                discovered_update: self.discovered.as_ref().map(ColumnarSpine::noop_update),
-                side_updates: self
-                    .joins
-                    .iter()
-                    .map(|j| j.side_spine.noop_update())
-                    .collect(),
-                self_round_updates: self
-                    .joins
-                    .iter()
-                    .map(|j| j.self_round_spine.noop_update())
-                    .collect(),
-                out_delta: factory.empty_snapshot(Arc::clone(&self.rec_schema)),
-            });
-        }
-
-        // 1. Stage integrated side inputs E once per outer step.
-        let mut side_updates: Vec<PreparedSpineUpdate> = Vec::with_capacity(self.joins.len());
-        let mut side_deltas: Vec<SpineSnapshot> = Vec::with_capacity(self.joins.len());
-        let mut side_new_snaps: Vec<SpineSnapshot> = Vec::with_capacity(self.joins.len());
-        let mut self_round_olds: Vec<SpineSnapshot> = Vec::with_capacity(self.joins.len());
-        let mut max_old_self_rounds: Vec<Option<i64>> = Vec::with_capacity(self.joins.len());
-        let mut any_side_delta = false;
-
-        for j in &self.joins {
-            factory.check_cancelled()?;
-            let raw_side_delta = d_captured[j.captured_idx];
-            if raw_side_delta.is_physically_empty() {
-                let upd = j.side_spine.noop_update();
-                let new_snap = upd.snapshot();
-                side_updates.push(upd);
-                side_deltas.push(factory.empty_snapshot(Arc::clone(&j.side_schema)));
-                side_new_snaps.push(new_snap);
-            } else {
-                let expected = j.keys.bloom_types.as_deref();
-                let side_exprs = j.side_key_exprs();
-                let (staged_runs, staged_snap) = j
-                    .side_spine
-                    .stage_snapshot_with_keys(raw_side_delta, |eb| {
-                        encode_join_side_keys(eb, side_exprs, &j.keys.null_safe, expected, false)
-                    })?;
-                if !staged_snap.is_physically_empty() {
-                    any_side_delta = true;
-                }
-                let upd = j
-                    .side_spine
-                    .prepare_from_staged_runs_inner(staged_runs, true)?;
-                let new_snap = upd.snapshot();
-                side_updates.push(upd);
-                side_deltas.push(staged_snap);
-                side_new_snaps.push(new_snap);
-            }
-            let sr_old = j.self_round_spine.snapshot();
-            let sr_max = max_live_round(&sr_old, cancelled)?;
-            self_round_olds.push(sr_old);
-            max_old_self_rounds.push(sr_max);
-        }
-
-        // 2. Capture immutable old snapshots and exact maximum old round across stored state.
-        let candidates_old = self.candidates.snapshot();
-        let max_old_cand_round = max_live_round(&candidates_old, cancelled)?;
-        let mut max_old_round = max_old_cand_round;
-        for &m in &max_old_self_rounds {
-            max_old_round = match (max_old_round, m) {
-                (Some(a), Some(b)) => Some(a.max(b)),
-                (a, b) => a.or(b),
-            };
-        }
-
-        let mut cand_probe = candidates_old.weight_probe();
-        let discovered_old = self.discovered.as_ref().map(ColumnarSpine::snapshot);
-        let mut disc_cursor = match discovered_old.as_ref() {
-            Some(snap) => Some(snap.reusable_prefix_cursor(16)?),
-            None => None,
-        };
-
-        // 3. Stage per-spine updates across all inner rounds without touching live spines.
-        let mut cand_stager = self.candidates.run_stager();
-        let mut disc_stager = self.discovered.as_ref().map(ColumnarSpine::run_stager);
-        let mut self_round_stagers: Vec<SpineRunStager<'_>> = self
-            .joins
-            .iter()
-            .map(|j| j.self_round_spine.run_stager())
-            .collect();
-
-        // For UNION: temporary spillable spine holding `Σ_{j < i} ΔF_j` (`excl_live_count` exact).
-        let mut excl_spine: Option<ColumnarSpine> = if self.distinct {
-            Some(factory.create_temp_spine(Arc::clone(&self.rec_schema), SpineKeySpec::FullRow)?)
-        } else {
-            None
-        };
-        let mut excl_live_count: usize = 0;
-
-        // For UNION ALL: direct checked-wide accumulation of `Σ_i ΔF_i`.
-        let mut bag_out_cons: Option<DeltaConsolidator> = if !self.distinct {
-            Some(factory.create_temp_consolidator(Arc::clone(&self.rec_schema)))
-        } else {
-            None
-        };
-
-        // Align anchor delta `ΔC_0 = ΔB` to `self.rec_schema`.
-        let mut dc_i = if d_base.is_physically_empty() {
-            factory.empty_snapshot(Arc::clone(&self.rec_schema))
-        } else {
-            eval_align_snapshot(d_base, &self.rec_schema, factory, cancelled)?
-        };
-
-        let max_rounds = factory.max_recursion_rounds;
-        let mut round: i64 = 0;
-
-        loop {
-            factory.check_cancelled()?;
-
-            let past_old_state = max_old_round.is_none_or(|m| round > m);
-            let dc_empty = dc_i.is_physically_empty();
-
-            if past_old_state && dc_empty {
-                break;
-            }
-            if !past_old_state
-                && dc_empty
-                && (!self.distinct || excl_live_count == 0)
-                && !any_side_delta
-            {
-                // Proof of unchanged suffix: `ΔC_i = ∅`, `excl = ∅`, and all `ΔE = ∅`.
-                break;
-            }
-
-            let i_has_old_cand = max_old_cand_round.is_some_and(|m| round <= m);
-
-            let (df_i, any_new_f_positive) = if self.distinct {
-                self.advance_distinct_round(
-                    round,
-                    &dc_i,
-                    i_has_old_cand,
-                    &mut cand_probe,
-                    discovered_old.as_ref().expect("UNION has discovered spine"),
-                    disc_cursor.as_mut().expect("UNION has discovered cursor"),
-                    excl_spine.as_mut().expect("UNION has excl_spine"),
-                    &mut excl_live_count,
-                    &mut cand_stager,
-                    disc_stager.as_mut().expect("UNION has disc_stager"),
-                    factory,
-                )?
-            } else {
-                self.advance_bag_round(
-                    round,
-                    &dc_i,
-                    i_has_old_cand,
-                    &mut cand_probe,
-                    &mut cand_stager,
-                    bag_out_cons.as_mut().expect("UNION ALL has bag_out_cons"),
-                    factory,
-                )?
-            };
-
-            #[cfg(test)]
-            crate::exec::profile::count(
-                "fixed_point_delta_rows",
-                df_i.runs().iter().map(|r| r.row_count() as usize).sum(),
-            );
-            // Enforce recursion round budget on the NEW fixed point: `max_rounds` nonempty
-            // frontiers (0..max_rounds) are permitted; round `max_rounds` must be empty.
-            let round_usize = usize::try_from(round).unwrap_or(usize::MAX);
-            if round_usize >= max_rounds {
-                let exceeds = if any_new_f_positive {
-                    true
-                } else if i_has_old_cand {
-                    self.round_has_untouched_live_frontier(
-                        round,
-                        &candidates_old,
-                        discovered_old.as_ref(),
-                        &df_i,
-                        cancelled,
-                    )?
-                } else {
-                    false
-                };
-                if exceeds {
-                    return Err(Error::RecursionLimitExceeded {
-                        cte: self.cte_name.clone(),
-                        kind: crate::RecursionLimitKind::Rounds,
-                        count: round_usize.saturating_add(1) as u64,
-                        limit: max_rounds as u64,
-                    });
-                }
-            }
-
-            // Compute `ΔC_{i+1} = ΔT(F_i, E)` through the inner linear step chain.
-            dc_i = if self.always_empty_step {
-                factory.empty_snapshot(Arc::clone(&self.rec_schema))
-            } else {
-                self.eval_inner_chain(
-                    round,
-                    &df_i,
-                    &side_deltas,
-                    &side_new_snaps,
-                    &self_round_olds,
-                    &max_old_self_rounds,
-                    &mut self_round_stagers,
-                    factory,
-                )?
-            };
-            drop(df_i);
-
-            round = round
-                .checked_add(1)
-                .ok_or_else(|| Error::SqlExec("recursive round counter overflow".into()))?;
-        }
-
-        drop(dc_i);
-        drop(cand_probe);
-        drop(disc_cursor);
-        drop(candidates_old);
-        drop(discovered_old);
-        drop(side_deltas);
-        drop(side_new_snaps);
-        drop(self_round_olds);
-
-        // 4. Consolidate outer output delta `Σ_i ΔF_i`.
-        let out_delta = if let Some(excl) = excl_spine {
-            if excl_live_count == 0 {
-                factory.empty_snapshot(Arc::clone(&self.rec_schema))
-            } else {
-                let excl_snap = excl.snapshot();
-                let mut out_cons = factory.create_temp_consolidator(Arc::clone(&self.rec_schema));
-                let mut iter = excl_snap.scan_all(cancelled)?;
-                while let Some(eb) = iter.next_payload_batch()? {
-                    out_cons.push_batch(&eb)?;
-                }
-                drop(iter);
-                drop(excl_snap);
-                drop(excl);
-                out_cons.finish()?
-            }
-        } else {
-            bag_out_cons.expect("UNION ALL has bag_out_cons").finish()?
-        };
-
-        // 5. Finalize staged spine updates (still without mutating live spines).
-        let cand_runs = cand_stager.finish()?;
-        let candidates_update = self
-            .candidates
-            .prepare_from_staged_runs_inner(cand_runs, true)?;
-
-        let discovered_update = match (self.discovered.as_ref(), disc_stager) {
-            (Some(disc), Some(stager)) => {
-                let runs = stager.finish()?;
-                Some(disc.prepare_from_staged_runs_inner(runs, true)?)
-            }
-            _ => None,
-        };
-
-        let mut self_round_updates = Vec::with_capacity(self.joins.len());
-        for (j, stager) in self.joins.iter().zip(self_round_stagers) {
-            let runs = stager.finish()?;
-            self_round_updates.push(
-                j.self_round_spine
-                    .prepare_from_staged_runs_inner(runs, true)?,
-            );
-        }
-
-        Ok(PreparedFixedPointStep {
-            candidates_update,
-            discovered_update,
-            side_updates,
-            self_round_updates,
-            out_delta,
-        })
-    }
-
-    /// Infallibly install a [`PreparedFixedPointStep`] at Stage 3 without allocating.
-    pub fn apply_prepared_into(
-        &mut self,
-        step: PreparedFixedPointStep,
-        retired: &mut RetireSlots<RetiredSpineResources>,
-    ) -> SpineSnapshot {
-        retired.push(self.candidates.apply_prepared(step.candidates_update));
-        if let (Some(disc), Some(upd)) = (self.discovered.as_mut(), step.discovered_update) {
-            retired.push(disc.apply_prepared(upd));
-        }
-        for (j, upd) in self.joins.iter_mut().zip(step.side_updates) {
-            retired.push(j.side_spine.apply_prepared(upd));
-        }
-        for (j, upd) in self.joins.iter_mut().zip(step.self_round_updates) {
-            retired.push(j.self_round_spine.apply_prepared(upd));
-        }
-        step.out_delta
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1195,69 +765,644 @@ impl FixedPointOp {
         }
         Ok(false)
     }
+}
 
-    /// Evaluate the linear inner step chain `ΔT(F_i, E)` at `round`, updating `self_round_stagers`
-    /// for every inner join along the chain.
-    #[allow(clippy::too_many_arguments)]
-    fn eval_inner_chain(
+struct MemberStep<'a> {
+    candidates: SpineSnapshot,
+    max_round: Option<i64>,
+    probe: SpineWeightProbe,
+    discovered: Option<SpineSnapshot>,
+    cursor: Option<SpinePrefixCursor>,
+    cand: SpineRunStager<'a>,
+    disc: Option<SpineRunStager<'a>>,
+    excl: Option<ColumnarSpine>,
+    live: usize,
+    bag: Option<DeltaConsolidator>,
+    dc: SpineSnapshot,
+}
+
+struct RoundInputs {
+    frontier: SpineSnapshot,
+    before: Option<SpineSnapshot>,
+    through: Option<SpineSnapshot>,
+}
+
+impl RecMemberState {
+    fn begin<'a>(
+        &'a self,
+        base: Option<&SpineSnapshot>,
+        factory: &SpineFactory,
+    ) -> Result<MemberStep<'a>> {
+        let candidates = self.candidates.snapshot();
+        let discovered = self.discovered.as_ref().map(ColumnarSpine::snapshot);
+        let schema = Arc::clone(&self.rec_schema);
+        Ok(MemberStep {
+            max_round: max_live_round(&candidates, factory.cancelled())?,
+            probe: candidates.weight_probe(),
+            candidates,
+            cursor: discovered
+                .as_ref()
+                .map(|s| s.reusable_prefix_cursor(16))
+                .transpose()?,
+            discovered,
+            cand: self.candidates.run_stager(),
+            disc: self.discovered.as_ref().map(ColumnarSpine::run_stager),
+            excl: if self.discovered.is_some() {
+                Some(factory.create_temp_spine(schema.clone(), SpineKeySpec::FullRow)?)
+            } else {
+                None
+            },
+            live: 0,
+            bag: self
+                .discovered
+                .is_none()
+                .then(|| factory.create_temp_consolidator(schema.clone())),
+            dc: match base {
+                Some(base) => eval_align_snapshot(base, &schema, factory, factory.cancelled())?,
+                None => factory.empty_snapshot(schema),
+            },
+        })
+    }
+
+    fn advance(
         &self,
+        state: &mut MemberStep<'_>,
         round: i64,
-        df_i: &SpineSnapshot,
-        side_deltas: &[SpineSnapshot],
-        side_new_snaps: &[SpineSnapshot],
-        self_round_olds: &[SpineSnapshot],
-        max_old_self_rounds: &[Option<i64>],
-        self_round_stagers: &mut [SpineRunStager<'_>],
+        prefixes: bool,
+        past_old: bool,
+        factory: &SpineFactory,
+    ) -> Result<RoundInputs> {
+        let old = state.max_round.is_some_and(|m| round <= m);
+        let before = if prefixes {
+            state.excl.as_ref().map(ColumnarSpine::snapshot)
+        } else {
+            None
+        };
+        let (frontier, positive) = if let Some(excl) = &mut state.excl {
+            self.advance_distinct_round(
+                round,
+                &state.dc,
+                old,
+                &mut state.probe,
+                state.discovered.as_ref().unwrap(),
+                state.cursor.as_mut().unwrap(),
+                excl,
+                &mut state.live,
+                &mut state.cand,
+                state.disc.as_mut().unwrap(),
+                factory,
+            )?
+        } else {
+            self.advance_bag_round(
+                round,
+                &state.dc,
+                old,
+                &mut state.probe,
+                &mut state.cand,
+                state.bag.as_mut().unwrap(),
+                factory,
+            )?
+        };
+        #[cfg(test)]
+        crate::exec::profile::count(
+            "fixed_point_delta_rows",
+            frontier.runs().iter().map(|r| r.row_count() as usize).sum(),
+        );
+        let limit = factory.max_recursion_rounds;
+        if round as usize >= limit
+            && (positive
+                || (old
+                    && self.round_has_untouched_live_frontier(
+                        round,
+                        &state.candidates,
+                        state.discovered.as_ref(),
+                        &frontier,
+                        factory.cancelled(),
+                    )?))
+        {
+            return Err(Error::RecursionLimitExceeded {
+                cte: self.cte_name.clone(),
+                kind: crate::RecursionLimitKind::Rounds,
+                count: round as u64 + 1,
+                limit: limit as u64,
+            });
+        }
+        let through = if prefixes {
+            state.excl.as_ref().map(ColumnarSpine::snapshot)
+        } else {
+            None
+        };
+        // Prefix traces continue through the previous high-water round even
+        // after a shrink. A newly reached round has no prior join inputs:
+        // initialize it with the entire prefix, including unchanged old rows.
+        let prefix = |delta: SpineSnapshot| -> Result<SpineSnapshot> {
+            if !past_old {
+                return Ok(delta);
+            }
+            let old = state.discovered.as_ref().unwrap();
+            if old.is_physically_empty() {
+                return Ok(delta);
+            }
+            let mut cons = factory.create_temp_consolidator(self.rec_schema.clone());
+            let mut iter = old.scan_all(factory.cancelled())?;
+            while let Some(eb) = iter.next_payload_batch()? {
+                let rb = eb
+                    .batch
+                    .project(&(0..self.rec_schema.fields().len()).collect::<Vec<_>>())?;
+                cons.push_batch(&eb.into_projected(rb))?;
+            }
+            append_snapshot(&mut cons, &delta, factory)?;
+            cons.finish()
+        };
+        Ok(RoundInputs {
+            frontier,
+            before: before.map(prefix).transpose()?,
+            through: through.map(prefix).transpose()?,
+        })
+    }
+}
+
+fn append_snapshot(
+    cons: &mut DeltaConsolidator,
+    snap: &SpineSnapshot,
+    factory: &SpineFactory,
+) -> Result<()> {
+    let mut iter = snap.scan_all(factory.cancelled())?;
+    while let Some(eb) = iter.next_payload_batch()? {
+        cons.push_batch(&eb)?;
+    }
+    Ok(())
+}
+
+fn union(
+    snapshots: Vec<SpineSnapshot>,
+    schema: &SchemaRef,
+    factory: &SpineFactory,
+) -> Result<SpineSnapshot> {
+    let mut inputs = snapshots
+        .into_iter()
+        .filter(|s| !s.is_physically_empty())
+        .peekable();
+    let Some(first) = inputs.next() else {
+        return Ok(factory.empty_snapshot(schema.clone()));
+    };
+    if inputs.peek().is_none() {
+        return eval_align_snapshot(&first, schema, factory, factory.cancelled());
+    }
+    let mut cons = factory.create_temp_consolidator(schema.clone());
+    for input in std::iter::once(first).chain(inputs) {
+        append_snapshot(
+            &mut cons,
+            &eval_align_snapshot(&input, schema, factory, factory.cancelled())?,
+            factory,
+        )?;
+    }
+    cons.finish()
+}
+
+struct JoinStep<'a> {
+    self_stager: SpineRunStager<'a>,
+    self_old: SpineSnapshot,
+    max_round: Option<i64>,
+    side_stager: Option<SpineRunStager<'a>>,
+    side_update: Option<PreparedSpineUpdate>,
+    side_delta: SpineSnapshot,
+    side_new: SpineSnapshot,
+    count_update: Option<PreparedSpineUpdate>,
+}
+
+impl InnerJoinState {
+    fn begin<'a>(
+        &'a self,
+        captured: &[&SpineSnapshot],
+        factory: &SpineFactory,
+    ) -> Result<JoinStep<'a>> {
+        let self_old = self.self_round_spine.snapshot();
+        let mut max_round = max_live_round(&self_old, factory.cancelled())?;
+        let mut side_stager = None;
+        let mut side_update = None;
+        let mut side_delta = factory.empty_snapshot(self.side_schema.clone());
+        let side_new = if let Some(idx) = self.captured_idx {
+            let (runs, delta) = self
+                .side_spine
+                .stage_snapshot_with_keys(captured[idx], |eb| {
+                    encode_join_side_keys(
+                        eb,
+                        self.side_key_exprs(),
+                        &self.keys.null_safe,
+                        self.keys.bloom_types.as_deref(),
+                        false,
+                    )
+                })?;
+            side_delta = delta;
+            let update = self.side_spine.prepare_from_staged_runs_inner(runs, true)?;
+            let snap = update.snapshot();
+            side_update = Some(update);
+            snap
+        } else {
+            side_stager = Some(self.side_spine.run_stager());
+            let old = self.side_spine.snapshot();
+            max_round = max_round.max(max_live_round(&old, factory.cancelled())?);
+            old
+        };
+        let count_update = self
+            .side_count_spine
+            .as_ref()
+            .map(|s| {
+                prepare_right_count_update(
+                    s,
+                    &side_delta,
+                    &self.keys,
+                    factory.target_batch_size,
+                    factory.cancelled(),
+                )
+            })
+            .transpose()?;
+        Ok(JoinStep {
+            self_stager: self.self_round_spine.run_stager(),
+            self_old,
+            max_round,
+            side_stager,
+            side_update,
+            side_delta,
+            side_new,
+            count_update,
+        })
+    }
+}
+
+/// Updates are in the same fixed order as apply_prepared_into. No allocation
+/// or fallible work remains when the containing commit is published.
+pub struct PreparedFixedPointStep {
+    updates: Vec<PreparedSpineUpdate>,
+    outputs: Vec<SpineSnapshot>,
+}
+
+impl PreparedFixedPointStep {
+    pub fn out_delta(&self) -> &SpineSnapshot {
+        &self.outputs[0]
+    }
+    pub(crate) fn outputs(&self) -> &[SpineSnapshot] {
+        &self.outputs
+    }
+    pub fn retired_spine_count(&self) -> usize {
+        self.updates.len()
+    }
+    pub fn added_compactions(&self) -> u64 {
+        self.updates
+            .iter()
+            .map(PreparedSpineUpdate::added_compactions)
+            .fold(0, u64::saturating_add)
+    }
+}
+
+pub struct FixedPointOp {
+    members: Vec<RecMemberState>,
+    joins: Vec<InnerJoinState>,
+    prefixes: bool,
+}
+
+impl StateSlots for FixedPointOp {
+    fn slots(&self) -> Vec<(SlotRole, Option<u32>, &ColumnarSpine)> {
+        let mut out = Vec::new();
+        for (i, m) in (0u32..).zip(&self.members) {
+            out.push((SlotRole::FixedPointCandidates, Some(i), &m.candidates));
+            if let Some(s) = &m.discovered {
+                out.push((SlotRole::FixedPointDiscovered, Some(i), s));
+            }
+        }
+        for (i, j) in (0u32..).zip(&self.joins) {
+            out.push((SlotRole::FixedPointSide, Some(i), &j.side_spine));
+            out.push((SlotRole::FixedPointJoinInput, Some(i), &j.self_round_spine));
+            if let Some(s) = &j.side_count_spine {
+                out.push((SlotRole::FixedPointSideCount, Some(i), s));
+            }
+        }
+        out.sort_by_key(|(role, i, _)| (*role, *i));
+        out
+    }
+
+    fn slots_mut(&mut self) -> Vec<(SlotRole, Option<u32>, &mut ColumnarSpine)> {
+        let mut out = Vec::new();
+        for (i, m) in (0u32..).zip(&mut self.members) {
+            out.push((SlotRole::FixedPointCandidates, Some(i), &mut m.candidates));
+            if let Some(s) = &mut m.discovered {
+                out.push((SlotRole::FixedPointDiscovered, Some(i), s));
+            }
+        }
+        for (i, j) in (0u32..).zip(&mut self.joins) {
+            out.push((SlotRole::FixedPointSide, Some(i), &mut j.side_spine));
+            out.push((
+                SlotRole::FixedPointJoinInput,
+                Some(i),
+                &mut j.self_round_spine,
+            ));
+            if let Some(s) = &mut j.side_count_spine {
+                out.push((SlotRole::FixedPointSideCount, Some(i), s));
+            }
+        }
+        out.sort_by_key(|(role, i, _)| (*role, *i));
+        out
+    }
+}
+
+impl FixedPointOp {
+    pub(crate) fn new(
+        members: Vec<RecMemberSpec>,
+        joins: Vec<InnerJoinSpec>,
+        factory: &SpineFactory,
+    ) -> Result<Self> {
+        let prefixes = members
+            .iter()
+            .flat_map(|m| &m.step_branches)
+            .flatten()
+            .any(|op| {
+                matches!(
+                    op,
+                    InnerStepOp::Read {
+                        role: RecursiveSelfRole::Old | RecursiveSelfRole::New,
+                        ..
+                    }
+                )
+            });
+        Ok(Self {
+            members: members
+                .into_iter()
+                .map(|m| RecMemberState::new(m, factory))
+                .collect::<Result<_>>()?,
+            joins: joins
+                .into_iter()
+                .map(|j| InnerJoinState::new(j, factory))
+                .collect::<Result<_>>()?,
+            prefixes,
+        })
+    }
+
+    pub(crate) fn feedback_layout(&self) -> Vec<u32> {
+        let mut out = Vec::new();
+        for m in &self.members {
+            out.push(m.step_branches.len() as u32);
+            for branch in &m.step_branches {
+                out.push(branch.len() as u32);
+                for step in branch {
+                    match step {
+                        InnerStepOp::Read { member, role, .. } => out.extend([
+                            0,
+                            *member as u32,
+                            match role {
+                                RecursiveSelfRole::Delta => 0,
+                                RecursiveSelfRole::Old => 1,
+                                RecursiveSelfRole::New => 2,
+                                _ => unreachable!(),
+                            },
+                        ]),
+                        InnerStepOp::Filter { input, .. } => out.extend([1, *input as u32]),
+                        InnerStepOp::Project { input, .. } => out.extend([2, *input as u32]),
+                        InnerStepOp::TableFunc { input, .. } => out.extend([3, *input as u32]),
+                        InnerStepOp::Join {
+                            input,
+                            other,
+                            join_idx,
+                        } => {
+                            let j = &self.joins[*join_idx];
+                            out.extend([
+                                4,
+                                *input as u32,
+                                *join_idx as u32,
+                                j.self_is_left as u32,
+                                other.is_some() as u32,
+                                other.or(j.captured_idx).unwrap() as u32,
+                            ]);
+                        }
+                        InnerStepOp::Union { inputs, .. } => {
+                            out.extend([5, inputs.len() as u32]);
+                            out.extend(inputs.iter().map(|&i| i as u32));
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    pub fn distinct(&self) -> bool {
+        self.members[0].discovered.is_some()
+    }
+    pub fn cte_name(&self) -> &str {
+        &self.members[0].cte_name
+    }
+    pub fn always_empty_step(&self) -> bool {
+        self.members.iter().all(|m| m.step_branches.is_empty())
+    }
+    pub fn spine_count(&self) -> usize {
+        self.slots().len()
+    }
+    pub fn stats(&self) -> Vec<SpineStats> {
+        self.slots().iter().map(|(_, _, s)| s.stats()).collect()
+    }
+    pub fn flush_to_disk(&mut self, sync_data: bool) -> Result<()> {
+        for (_, _, s) in self.slots_mut() {
+            s.flush_all_to_disk(sync_data)?;
+        }
+        Ok(())
+    }
+
+    pub fn prepare_step(
+        &self,
+        bases: &[Option<&SpineSnapshot>],
+        captured: &[&SpineSnapshot],
+        factory: &SpineFactory,
+    ) -> Result<PreparedFixedPointStep> {
+        factory.check_cancelled()?;
+        let mut members = self
+            .members
+            .iter()
+            .zip(bases)
+            .map(|(m, b)| m.begin(*b, factory))
+            .collect::<Result<Vec<_>>>()?;
+        let mut joins = self
+            .joins
+            .iter()
+            .map(|j| j.begin(captured, factory))
+            .collect::<Result<Vec<_>>>()?;
+        let max_old = members
+            .iter()
+            .map(|m| m.max_round)
+            .chain(joins.iter().map(|j| j.max_round))
+            .max()
+            .flatten();
+        let sides_changed = joins.iter().any(|j| !j.side_delta.is_physically_empty());
+        let mut round = 0i64;
+        loop {
+            factory.check_cancelled()?;
+            let past_old = max_old.is_none_or(|m| round > m);
+            if members.iter().all(|m| m.dc.is_physically_empty())
+                && (past_old || (!sides_changed && members.iter().all(|m| m.live == 0)))
+            {
+                break;
+            }
+            // Barrier: all members see the same cut, including members without anchors.
+            let inputs = self
+                .members
+                .iter()
+                .zip(&mut members)
+                .map(|(m, state)| m.advance(state, round, self.prefixes, past_old, factory))
+                .collect::<Result<Vec<_>>>()?;
+            for (m, state) in self.members.iter().zip(&mut members) {
+                let branches = m
+                    .step_branches
+                    .iter()
+                    .map(|branch| self.eval_branch(branch, round, &inputs, &mut joins, factory))
+                    .collect::<Result<_>>()?;
+                state.dc = union(branches, &m.rec_schema, factory)?;
+            }
+            round = round
+                .checked_add(1)
+                .ok_or_else(|| Error::SqlExec("recursive round counter overflow".into()))?;
+        }
+
+        let mut updates = Vec::new();
+        let mut outputs = Vec::new();
+        for (m, state) in self.members.iter().zip(members) {
+            let mut cons = state
+                .bag
+                .unwrap_or_else(|| factory.create_temp_consolidator(m.rec_schema.clone()));
+            if let Some(excl) = state.excl
+                && state.live != 0
+            {
+                append_snapshot(&mut cons, &excl.snapshot(), factory)?;
+            }
+            outputs.push(cons.finish()?);
+            updates.push(
+                m.candidates
+                    .prepare_from_staged_runs_inner(state.cand.finish()?, true)?,
+            );
+            if let (Some(s), Some(stager)) = (&m.discovered, state.disc) {
+                updates.push(s.prepare_from_staged_runs_inner(stager.finish()?, true)?);
+            }
+        }
+        for (j, state) in self.joins.iter().zip(joins) {
+            updates.push(match state.side_update {
+                Some(update) => update,
+                None => j
+                    .side_spine
+                    .prepare_from_staged_runs_inner(state.side_stager.unwrap().finish()?, true)?,
+            });
+            updates.push(
+                j.self_round_spine
+                    .prepare_from_staged_runs_inner(state.self_stager.finish()?, true)?,
+            );
+            updates.extend(state.count_update);
+        }
+        Ok(PreparedFixedPointStep { updates, outputs })
+    }
+
+    pub fn apply_prepared_into(
+        &mut self,
+        step: PreparedFixedPointStep,
+        retired: &mut RetireSlots<RetiredSpineResources>,
+    ) -> SpineSnapshot {
+        let mut updates = step.updates.into_iter();
+        let mut apply =
+            |s: &mut ColumnarSpine| retired.push(s.apply_prepared(updates.next().unwrap()));
+        for m in &mut self.members {
+            apply(&mut m.candidates);
+            if let Some(s) = &mut m.discovered {
+                apply(s);
+            }
+        }
+        for j in &mut self.joins {
+            apply(&mut j.side_spine);
+            apply(&mut j.self_round_spine);
+            if let Some(s) = &mut j.side_count_spine {
+                apply(s);
+            }
+        }
+        debug_assert!(updates.next().is_none());
+        step.outputs.into_iter().next().unwrap()
+    }
+
+    fn eval_branch(
+        &self,
+        branch: &[InnerStepOp],
+        round: i64,
+        inputs: &[RoundInputs],
+        joins: &mut [JoinStep<'_>],
         factory: &SpineFactory,
     ) -> Result<SpineSnapshot> {
+        let mut streams: Vec<SpineSnapshot> = Vec::with_capacity(branch.len());
         let cancelled = factory.cancelled();
-        let mut cur = if df_i.is_physically_empty() {
-            factory.empty_snapshot(Arc::clone(&self.self_schema))
-        } else {
-            eval_align_snapshot(df_i, &self.self_schema, factory, cancelled)?
-        };
-
-        for step_op in &self.inner_chain {
+        for op in branch {
             factory.check_cancelled()?;
-            cur = match step_op {
+            let snap = match op {
+                InnerStepOp::Read {
+                    member,
+                    role,
+                    schema,
+                } => {
+                    let input = &inputs[*member];
+                    let snap = match role {
+                        RecursiveSelfRole::Old => input.before.as_ref().unwrap(),
+                        RecursiveSelfRole::New => input.through.as_ref().unwrap(),
+                        _ => &input.frontier,
+                    };
+                    eval_align_snapshot(snap, schema, factory, cancelled)?
+                }
                 InnerStepOp::Filter {
+                    input,
                     predicate,
                     output_schema,
-                } => eval_filter_snapshot(&cur, predicate, output_schema, factory, cancelled)?,
+                } => eval_filter_snapshot(
+                    &streams[*input],
+                    predicate,
+                    output_schema,
+                    factory,
+                    cancelled,
+                )?,
                 InnerStepOp::Project {
+                    input,
                     exprs,
                     output_types,
                     output_schema,
                 } => eval_project_snapshot(
-                    &cur,
+                    &streams[*input],
                     exprs,
                     output_types,
                     output_schema,
                     factory,
                     cancelled,
                 )?,
-                InnerStepOp::Join { join_idx } => {
-                    let j = &self.joins[*join_idx];
-                    eval_inner_join_round(
-                        j,
-                        round,
-                        &cur,
-                        &side_deltas[*join_idx],
-                        &side_new_snaps[*join_idx],
-                        &self_round_olds[*join_idx],
-                        max_old_self_rounds[*join_idx].is_some_and(|m| round <= m),
-                        &mut self_round_stagers[*join_idx],
-                        factory,
-                    )?
-                }
+                InnerStepOp::TableFunc {
+                    input,
+                    op,
+                    output_schema,
+                } => crate::dbsp::circuit::eval_table_func_snapshot(
+                    op,
+                    &streams[*input],
+                    output_schema,
+                    factory,
+                )?,
+                InnerStepOp::Union { inputs, schema } => union(
+                    inputs.iter().map(|&i| streams[i].clone()).collect(),
+                    schema,
+                    factory,
+                )?,
+                InnerStepOp::Join {
+                    input,
+                    other,
+                    join_idx,
+                } => eval_inner_join_round(
+                    &self.joins[*join_idx],
+                    round,
+                    &streams[*input],
+                    other.map(|i| &streams[i]),
+                    &mut joins[*join_idx],
+                    factory,
+                )?,
             };
+            streams.push(snap);
         }
-
-        if cur.is_physically_empty() {
-            Ok(factory.empty_snapshot(Arc::clone(&self.rec_schema)))
-        } else {
-            eval_align_snapshot(&cur, &self.rec_schema, factory, cancelled)
-        }
+        Ok(streams.pop().unwrap())
     }
 }
 
@@ -1293,74 +1438,170 @@ fn apply_df_to_excl_spine(
     Ok(())
 }
 
-/// Evaluate one inner join step `j` at `round`:
-/// `ΔX_{k+1}(i) = ΔX_k(i) ⋈ E_new + X_k(i, old) ⋈ ΔE`
-/// while recording `(round, ΔX_k(i))` into `self_round_stager`.
+/// Sort a round delta once and retain the same keys under the round prefix.
 #[allow(clippy::too_many_arguments)]
+fn stage_round(
+    input: &SpineSnapshot,
+    schema: &SchemaRef,
+    round_schema: &SchemaRef,
+    round: i64,
+    keys: &JoinKeySpec,
+    exprs: &[VecExpr],
+    keep_null: bool,
+    stager: &mut SpineRunStager<'_>,
+    factory: &SpineFactory,
+) -> Result<SpineSnapshot> {
+    if input.is_physically_empty() {
+        return Ok(factory.empty_snapshot(schema.clone()));
+    }
+    let temp = factory.create_temp_spine(schema.clone(), keys.spine_key_spec())?;
+    let (_, snap) = temp.stage_snapshot_with_keys(input, |eb| {
+        encode_join_side_keys(
+            eb,
+            exprs,
+            &keys.null_safe,
+            keys.bloom_types.as_deref(),
+            keep_null,
+        )
+    })?;
+    let mut iter = snap.scan_all(factory.cancelled())?;
+    while let Some((eb, k)) = iter.next_batch()? {
+        stager.push(
+            &prepend_round_batch(&eb, round, round_schema)?,
+            &prepend_round_to_keys(round, &k)?,
+        )?;
+    }
+    drop(iter);
+    Ok(snap)
+}
+
+/// For a captured input use ΔX ⋈ E_new + X_old ⋈ ΔE. When both sides
+/// depend on feedback, E also has a round trace. Probe both old traces
+/// and include ΔX ⋈ ΔE exactly once.
 fn eval_inner_join_round(
     j: &InnerJoinState,
     round: i64,
     dx_in: &SpineSnapshot,
-    side_delta: &SpineSnapshot,
-    side_new: &SpineSnapshot,
-    self_round_old: &SpineSnapshot,
-    i_has_old_self: bool,
-    self_round_stager: &mut SpineRunStager<'_>,
+    other: Option<&SpineSnapshot>,
+    state: &mut JoinStep<'_>,
     factory: &SpineFactory,
 ) -> Result<SpineSnapshot> {
     let cancelled = factory.cancelled();
-    let dx_empty = dx_in.is_physically_empty();
-    let has_term2 = i_has_old_self && !side_delta.is_physically_empty();
-    if dx_empty && !has_term2 {
-        return Ok(factory.empty_snapshot(Arc::clone(&j.joined_schema)));
-    }
-
-    // Encode `ΔX_k(i)` by `self_key_exprs` (dropping non-null-safe NULL keys) into a sorted
-    // temporary snapshot, and simultaneously stage `(round, ΔX_k(i))` into `self_round_stager`.
-    let staged_dx_snap = if dx_empty {
-        factory.empty_snapshot(Arc::clone(&j.self_in_schema))
+    let lifted = matches!(j.kind, JoinKind::Left | JoinKind::Semi | JoinKind::Anti);
+    let output = if matches!(j.kind, JoinKind::Semi | JoinKind::Anti) {
+        &j.self_in_schema
     } else {
-        let temp_dx_spine =
-            factory.create_temp_spine(Arc::clone(&j.self_in_schema), j.keys.spine_key_spec())?;
-        let expected = j.keys.bloom_types.as_deref();
-        let self_exprs = j.self_key_exprs();
-        let (_, staged_snap) = temp_dx_spine.stage_snapshot_with_keys(dx_in, |eb| {
-            encode_join_side_keys(eb, self_exprs, &j.keys.null_safe, expected, false)
-        })?;
-        if !staged_snap.is_physically_empty() {
-            let mut iter = staged_snap.scan_all(cancelled)?;
+        &j.joined_schema
+    };
+    let staged_dx_snap = stage_round(
+        dx_in,
+        &j.self_in_schema,
+        &j.self_round_schema,
+        round,
+        &j.keys,
+        j.self_key_exprs(),
+        lifted,
+        &mut state.self_stager,
+        factory,
+    )?;
+    let dynamic;
+    let (side_delta, build) = if let Some(other) = other {
+        dynamic = stage_round(
+            other,
+            &j.side_schema,
+            j.side_spine.schema(),
+            round,
+            &j.keys,
+            j.side_key_exprs(),
+            false,
+            state.side_stager.as_mut().unwrap(),
+            factory,
+        )?;
+        (&dynamic, &dynamic)
+    } else {
+        (&state.side_delta, &state.side_new)
+    };
+    let old = state.max_round.is_some_and(|r| round <= r);
+    let self_round_old = &state.self_old;
+    let has_term1 = !staged_dx_snap.is_physically_empty() && !build.is_physically_empty();
+    let has_term2 = old && !side_delta.is_physically_empty();
+    let has_term3 = other.is_some() && old && !staged_dx_snap.is_physically_empty();
+    let mut out_cons = factory.create_temp_consolidator(output.clone());
+    if lifted {
+        let old_counts = j.side_count_spine.as_ref().map(ColumnarSpine::snapshot);
+        let new_counts = state
+            .count_update
+            .as_ref()
+            .map(PreparedSpineUpdate::snapshot);
+        let new = (build, new_counts.as_ref());
+        let mut iter = staged_dx_snap.scan_all(cancelled)?;
+        while let Some((eb, keys)) = iter.next_batch()? {
+            emit_feedback_matches(
+                j.kind,
+                &j.keys,
+                &j.residual,
+                &j.joined_schema,
+                &eb,
+                &keys,
+                0,
+                None,
+                new,
+                factory,
+                &mut out_cons,
+            )?;
+        }
+        if has_term2 {
+            let old_side = j.side_spine.snapshot();
+            let prefix = encode_round_key_prefix(round);
+            let mut iter = self_round_old.seek_prefix_iter(&prefix, cancelled)?;
             while let Some((eb, keys)) = iter.next_batch()? {
-                if eb.is_empty() {
-                    continue;
-                }
-                let round_eb = prepend_round_batch(&eb, round, &j.self_round_schema)?;
-                let round_keys = prepend_round_to_keys(round, &keys)?;
-                self_round_stager.push(&round_eb, &round_keys)?;
+                let rb = strip_round_column(&eb.batch, &j.self_in_schema)?;
+                emit_feedback_matches(
+                    j.kind,
+                    &j.keys,
+                    &j.residual,
+                    &j.joined_schema,
+                    &eb.into_projected(rb),
+                    &keys,
+                    prefix.len(),
+                    Some((&old_side, old_counts.as_ref())),
+                    new,
+                    factory,
+                    &mut out_cons,
+                )?;
             }
         }
-        staged_snap
-    };
-
-    let has_term1 = !staged_dx_snap.is_physically_empty() && !side_new.is_physically_empty();
-    if !has_term1 && !has_term2 {
-        return Ok(factory.empty_snapshot(Arc::clone(&j.joined_schema)));
+        if j.kind != JoinKind::Left {
+            return out_cons.finish();
+        }
     }
-
-    // Consolidate cancelling raw pairs BEFORE evaluating fallible residual predicates when both
-    // terms are active (matches `SpineBilinearJoinOp::emit_bilinear`).
-    let defer = has_term1 && has_term2 && !j.residual.is_empty();
-    let mut out_cons = factory.create_temp_consolidator(Arc::clone(&j.joined_schema));
-    let mut pending = defer.then(|| factory.create_temp_consolidator(Arc::clone(&j.joined_schema)));
+    let defer = (has_term1 as u8 + has_term2 as u8 + has_term3 as u8) > 1 && !j.residual.is_empty();
+    let mut pending = defer.then(|| factory.create_temp_consolidator(j.joined_schema.clone()));
     let target = pending.as_mut().unwrap_or(&mut out_cons);
     let early = if defer { &[][..] } else { &j.residual[..] };
-
     if has_term1 {
         emit_inner_join_probe(
             &staged_dx_snap,
-            side_new,
+            build,
             j.self_is_left,
             &j.keys,
             None,
+            early,
+            &j.joined_schema,
+            factory.target_batch_size,
+            &factory.memory,
+            target,
+            cancelled,
+        )?;
+    }
+    if has_term3 {
+        emit_side_delta_probe_round_spine(
+            &staged_dx_snap,
+            &state.side_new,
+            round,
+            !j.self_is_left,
+            &j.side_schema,
+            &j.keys,
             early,
             &j.joined_schema,
             factory.target_batch_size,

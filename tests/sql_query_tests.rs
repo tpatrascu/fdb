@@ -1210,23 +1210,20 @@ fn g1_aggregate_filter_and_arg_min_max() {
     assert_eq!(db.memory_manager().used_bytes(), 0);
     assert_eq!(db.spill_manager().active_file_count(), 0);
 
-    // Invalid FILTER / ARG_MIN forms & DBSP view rejections.
+    // Invalid FILTER / ARG_MIN forms and valid incremental views.
     for bad in [
         "SELECT COUNT(*) FILTER (WHERE SUM(x) > 0) FROM ev",
-        "SELECT SUM(x) FILTER (WHERE x > 0) OVER () FROM ev",
+        "SELECT RANK() FILTER (WHERE x > 0) OVER (ORDER BY x) FROM ev",
         "SELECT ARG_MIN(DISTINCT v, k) FROM ev",
         "SELECT ARG_MIN(v) FROM ev",
     ] {
         assert!(s.execute(bad).is_err(), "expected error for: {bad}");
     }
-    assert!(matches!(
-        s.execute("CREATE MATERIALIZED VIEW mv_f AS SELECT g, COUNT(*) FILTER (WHERE x > 0) FROM ev GROUP BY g"),
-        Err(Error::ViewNotIncremental(_))
-    ));
-    assert!(matches!(
-        s.execute("CREATE MATERIALIZED VIEW mv_a AS SELECT g, ARG_MIN(v, k) FROM ev GROUP BY g"),
-        Err(Error::ViewNotIncremental(_))
-    ));
+    s.execute("CREATE MATERIALIZED VIEW mv_f AS SELECT g, COUNT(*) FILTER (WHERE x > 0) FROM ev GROUP BY g").unwrap();
+    s.execute("DROP MATERIALIZED VIEW mv_f").unwrap();
+    s.execute("CREATE MATERIALIZED VIEW mv_a AS SELECT g, ARG_MIN(v, k) FROM ev GROUP BY g")
+        .unwrap();
+    s.execute("DROP MATERIALIZED VIEW mv_a").unwrap();
 }
 
 #[test]
@@ -2104,15 +2101,13 @@ fn table_functions_and_lateral_joins_including_recursive_top_k() {
         ]
     );
 
-    // 6. DBSP-1: reject table functions in materialized views with ViewNotIncremental.
-    assert!(matches!(
-        s.execute("CREATE MATERIALIZED VIEW mv_gs AS SELECT g FROM generate_series(1, 5) AS g"),
-        Err(Error::ViewNotIncremental(_))
-    ));
-    assert!(matches!(
-        s.execute("CREATE MATERIALIZED VIEW mv_un AS SELECT u FROM unnest(ARRAY[1, 2]) AS u"),
-        Err(Error::ViewNotIncremental(_))
-    ));
+    // 6. Constant table functions bootstrap once.
+    s.execute("CREATE MATERIALIZED VIEW mv_gs AS SELECT g FROM generate_series(1, 5) AS g")
+        .unwrap();
+    s.execute("DROP MATERIALIZED VIEW mv_gs").unwrap();
+    s.execute("CREATE MATERIALIZED VIEW mv_un AS SELECT u FROM unnest(ARRAY[1, 2]) AS u")
+        .unwrap();
+    s.execute("DROP MATERIALIZED VIEW mv_un").unwrap();
 
     // Reject LATERAL on RIGHT / FULL JOIN.
     assert!(
@@ -2295,11 +2290,10 @@ fn array_agg_string_agg_and_array_subquery_with_spill_and_determinism() {
     assert_eq!(res_parallel.len(), 40);
     assert_eq!(res_parallel, res_serial);
 
-    // 4. DBSP-1: reject ARRAY_AGG / STRING_AGG in materialized views with ViewNotIncremental.
-    assert!(matches!(
-        s.execute("CREATE MATERIALIZED VIEW mv_aa AS SELECT g, ARRAY_AGG(v) FROM t GROUP BY g"),
-        Err(Error::ViewNotIncremental(_))
-    ));
+    // 4. ARRAY_AGG is incremental. STRING_AGG remains batch only.
+    s.execute("CREATE MATERIALIZED VIEW mv_aa AS SELECT g, ARRAY_AGG(v) FROM t GROUP BY g")
+        .unwrap();
+    s.execute("DROP MATERIALIZED VIEW mv_aa").unwrap();
     assert!(matches!(
         s.execute(
             "CREATE MATERIALIZED VIEW mv_sa AS SELECT g, STRING_AGG(lbl, ',') FROM t GROUP BY g"
@@ -2760,4 +2754,845 @@ fn g6_multiway_join_setting_controls_cyclic_join_planning() {
         .unwrap(),
     );
     assert_eq!(rows, vec![vec![Value::Int64(0)]]);
+}
+
+/// Rows in result order as `a|b;c|d`, with `~` for NULL.
+fn compact(s: &mut SqlSession, sql: &str) -> String {
+    fn show(v: &Value) -> String {
+        match v {
+            Value::Null => "~".into(),
+            Value::Int32(x) => x.to_string(),
+            Value::Int64(x) => x.to_string(),
+            Value::Float64(x) => x.to_string(),
+            Value::Bool(x) => (if *x { "t" } else { "f" }).into(),
+            Value::VarChar(x) => x.to_string(),
+            Value::List { values, .. } => {
+                format!(
+                    "[{}]",
+                    values.iter().map(show).collect::<Vec<_>>().join(",")
+                )
+            }
+            other => format!("{other:?}"),
+        }
+    }
+    let rows = query_rows(s.execute(sql).unwrap_or_else(|e| panic!("{sql}: {e}")));
+    let rows: Vec<String> = rows
+        .iter()
+        .map(|r| r.iter().map(show).collect::<Vec<_>>().join("|"))
+        .collect();
+    rows.join(";")
+}
+
+fn check_all(s: &mut SqlSession, cases: &[(&str, &str)]) {
+    for (sql, expected) in cases {
+        assert_eq!(compact(s, sql), *expected, "{sql}");
+    }
+}
+
+fn check_errors(s: &mut SqlSession, cases: &[(&str, &str)]) {
+    for (sql, expected) in cases {
+        match s.execute(sql) {
+            Ok(r) => panic!("{sql}: expected an error, got {r:?}"),
+            Err(e) => assert!(e.to_string().contains(expected), "{sql}: {e}"),
+        }
+    }
+}
+
+/// Run `sql` with one and with four threads, and when it has to spill. The rows must agree.
+fn check_modes(db: &Arc<Database>, sql: &str) -> Vec<Vec<Value>> {
+    let mut results = Vec::new();
+    for (threads, limit) in [(1, None), (4, None), (2, Some(256 * 1024))] {
+        let mut s = SqlSession::new(Arc::clone(db));
+        s.execute(&format!("SET worker_threads = {threads}"))
+            .unwrap();
+        if let Some(limit) = limit {
+            s.execute(&format!("SET statement_memory_limit_bytes = {limit}"))
+                .unwrap();
+        }
+        let before = db.spill_manager().total_bytes_spilled();
+        results.push(query_rows(
+            s.execute(sql)
+                .unwrap_or_else(|e| panic!("{sql} ({threads}): {e}")),
+        ));
+        if limit.is_some() {
+            assert!(
+                db.spill_manager().total_bytes_spilled() > before,
+                "no spill: {sql}"
+            );
+        }
+        assert_eq!(db.memory_manager().used_bytes(), 0, "{sql}");
+        assert_eq!(db.spill_manager().active_file_count(), 0, "{sql}");
+    }
+    assert!(results[0] == results[1], "threads change {sql}");
+    assert!(results[0] == results[2], "spilling changes {sql}");
+    results.swap_remove(0)
+}
+
+const ROW_TABLE: &str = "CREATE TABLE t (a INT, b INT, c VARCHAR);
+    INSERT INTO t VALUES (1,1,'x'), (1,2,'y'), (2,1,'z'), (2,NULL,'w'), (NULL,3,'n');
+    CREATE TABLE u (v INT); INSERT INTO u VALUES (1), (3);
+    CREATE TABLE un (v INT); INSERT INTO un VALUES (1), (NULL);";
+
+#[test]
+fn g7_row_values_compare_like_postgres() {
+    let dir = TestDir::new();
+    let mut s = dir.session();
+    s.execute_batch(ROW_TABLE).unwrap();
+    for (pred, expected) in [
+        ("(a, b) < (2, 1)", "x;y"),
+        ("(a, b) >= (2, 1)", "z"),
+        ("ROW(a, b) <> ROW(2, 3)", "x;y;z"),
+        ("(a, b) = (2, NULL)", ""),
+        ("(a, b) IS NOT DISTINCT FROM (2, NULL)", "w"),
+        ("(a, b) IS DISTINCT FROM (2, NULL)", "n;x;y;z"),
+        ("(a, b) IN ((1, 2), (2, NULL))", "y"),
+        ("(a, b) NOT IN ((1, 1))", "n;w;y;z"),
+        ("(a, b) NOT IN ((1, 1), (2, 7))", "n;y;z"),
+        ("(a, b) BETWEEN (1, 2) AND (2, 1)", "y;z"),
+        ("ROW(a, b) IS NOT NULL", "x;y;z"),
+        ("(a, b) IN (SELECT 1, v FROM u)", "x"),
+        ("(a, b) NOT IN (SELECT 1, v FROM un)", "z;w"),
+        ("(b, a) IN (SELECT v, a FROM u)", "x;z"),
+    ] {
+        let mut got: Vec<_> = compact(&mut s, &format!("SELECT c FROM t WHERE {pred}"))
+            .split(';')
+            .map(str::to_string)
+            .collect();
+        let mut want: Vec<_> = expected.split(';').map(str::to_string).collect();
+        got.sort();
+        want.sort();
+        assert_eq!(got, want, "{pred}");
+    }
+    check_all(
+        &mut s,
+        &[
+            // The first unequal or unknown pair decides.
+            (
+                "SELECT (1, NULL) < (2, 0), (1, NULL) < (1, 0), (1, 2, 3) <= (1, 2, 3)",
+                "t|~|t",
+            ),
+            ("SELECT (NULL, 1) = (2, 2), (NULL, 1) = (2, 1)", "f|~"),
+            (
+                "SELECT ARG_MIN(c, ROW(a, b)), ARG_MAX(c, ROW(a, b)) FROM t",
+                "x|z",
+            ),
+        ],
+    );
+    check_errors(
+        &mut s,
+        &[
+            ("SELECT (1, 2) = (1, 2, 3)", "unequal number of entries"),
+            (
+                "SELECT * FROM t WHERE (a, b) IN (SELECT v FROM u)",
+                "2 columns",
+            ),
+            ("SELECT ROW(1, 2)", "ROW"),
+        ],
+    );
+}
+
+#[test]
+fn g7_quantified_subqueries_follow_three_valued_logic() {
+    let dir = TestDir::new();
+    let mut s = dir.session();
+    s.execute_batch(ROW_TABLE).unwrap();
+    for (expr, expected) in [
+        ("2 > ANY (SELECT v FROM u)", "t"),
+        ("2 > ALL (SELECT v FROM u)", "f"),
+        ("5 > ALL (SELECT v FROM u)", "t"),
+        ("5 > ALL (SELECT v FROM un)", "~"),
+        ("0 > ALL (SELECT v FROM un)", "f"),
+        ("0 > ANY (SELECT v FROM un)", "~"),
+        ("5 > ANY (SELECT v FROM un)", "t"),
+        ("3 = ANY (SELECT v FROM u)", "t"),
+        ("3 = SOME (SELECT v FROM u)", "t"),
+        ("2 <> ALL (SELECT v FROM u)", "t"),
+        ("2 <> ALL (SELECT v FROM un)", "~"),
+        ("NULL > ALL (SELECT v FROM u WHERE v > 9)", "t"),
+        ("NULL > ANY (SELECT v FROM u WHERE v > 9)", "f"),
+        ("(1, 3) < ANY (SELECT v, 0 FROM u)", "t"),
+    ] {
+        assert_eq!(
+            compact(&mut s, &format!("SELECT {expr}")),
+            expected,
+            "{expr}"
+        );
+    }
+    check_all(
+        &mut s,
+        &[
+            (
+                "SELECT c FROM t WHERE b >= ALL (SELECT v FROM u WHERE v <= t.a) ORDER BY c",
+                "n;x;y;z",
+            ),
+            (
+                "SELECT c FROM t WHERE NOT (a < ANY (SELECT v FROM u)) ORDER BY c",
+                "",
+            ),
+        ],
+    );
+}
+
+#[test]
+fn g7_distinct_on_and_merged_join_columns() {
+    let dir = TestDir::new();
+    let mut s = dir.session();
+    s.execute_batch(ROW_TABLE).unwrap();
+    s.execute_batch(
+        "CREATE TABLE l (k INT, x INT, p INT); INSERT INTO l VALUES (1, 1, 10), (2, 2, 20), (3, 3, 30);
+        CREATE TABLE r (k INT, x INT, q INT); INSERT INTO r VALUES (1, 1, 100), (2, 9, 200), (4, 4, 400);",
+    )
+    .unwrap();
+    check_all(
+        &mut s,
+        &[
+            (
+                "SELECT DISTINCT ON (a) a, b FROM t ORDER BY a, b DESC NULLS LAST",
+                "1|2;2|1;~|3",
+            ),
+            (
+                "SELECT DISTINCT ON (a) c FROM t ORDER BY a DESC NULLS LAST, b LIMIT 1",
+                "z",
+            ),
+            (
+                "SELECT DISTINCT ON (b, a) c FROM t WHERE a = 1 ORDER BY a, b",
+                "x;y",
+            ),
+            (
+                "SELECT DISTINCT ON (a % 2) a, COUNT(*) FROM t WHERE a > 0 GROUP BY a ORDER BY a % 2, a",
+                "2|2;1|2",
+            ),
+            (
+                "SELECT * FROM l JOIN r USING (k) ORDER BY k",
+                "1|1|10|1|100;2|2|20|9|200",
+            ),
+            ("SELECT * FROM l NATURAL JOIN r", "1|1|10|100"),
+            (
+                "SELECT k, l.k, r.k, p, q FROM l FULL JOIN r USING (k) ORDER BY k",
+                "1|1|1|10|100;2|2|2|20|200;3|3|~|30|~;4|~|4|~|400",
+            ),
+            (
+                "SELECT k, p FROM l RIGHT JOIN r USING (k) ORDER BY k",
+                "1|10;2|20;4|~",
+            ),
+            (
+                "SELECT k, COUNT(*) FROM l FULL JOIN r USING (k) GROUP BY k HAVING k > 2 ORDER BY k",
+                "3|1;4|1",
+            ),
+            (
+                "SELECT k FROM l JOIN r USING (k) JOIN (SELECT 2 AS k) z USING (k)",
+                "2",
+            ),
+            // Without a common column NATURAL is a cross join.
+            ("SELECT COUNT(*) FROM l NATURAL JOIN u", "6"),
+        ],
+    );
+    check_errors(
+        &mut s,
+        &[
+            (
+                "SELECT DISTINCT ON (a) a FROM t ORDER BY b",
+                "must match initial ORDER BY",
+            ),
+            ("SELECT * FROM l JOIN r USING (p)", "p"),
+            ("SELECT x FROM l JOIN r USING (k)", "ambiguous"),
+        ],
+    );
+}
+
+#[test]
+fn g7_ranking_windows_named_windows_and_filters() {
+    let dir = TestDir::new();
+    let mut s = dir.session();
+    s.execute_batch(
+        "CREATE TABLE t (i INT, v INT); INSERT INTO t VALUES (1,10),(2,20),(3,20),(4,30);",
+    )
+    .unwrap();
+    check_all(
+        &mut s,
+        &[
+            (
+                "SELECT i, NTILE(3) OVER (ORDER BY i) FROM generate_series(1, 7) AS g(i) ORDER BY i",
+                "1|1;2|1;3|1;4|2;5|2;6|3;7|3",
+            ),
+            (
+                "SELECT i, NTILE(9) OVER (ORDER BY i) FROM t ORDER BY i",
+                "1|1;2|2;3|3;4|4",
+            ),
+            (
+                "SELECT i, PERCENT_RANK() OVER (ORDER BY v) * 3, CUME_DIST() OVER (ORDER BY v) FROM t ORDER BY i",
+                "1|0|0.25;2|1|0.75;3|1|0.75;4|3|1",
+            ),
+            (
+                "SELECT PERCENT_RANK() OVER (ORDER BY v), CUME_DIST() OVER (ORDER BY v) FROM t WHERE i = 1",
+                "0|1",
+            ),
+            (
+                "SELECT i, NTH_VALUE(v, 2) OVER (ORDER BY v) FROM t ORDER BY i",
+                "1|~;2|20;3|20;4|20",
+            ),
+            (
+                "SELECT i, NTH_VALUE(i, 2) OVER (ORDER BY i ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING) FROM t ORDER BY i",
+                "1|2;2|2;3|3;4|4",
+            ),
+            (
+                "SELECT i, NTH_VALUE(i, 2) OVER (ORDER BY i ROWS BETWEEN 2 FOLLOWING AND 3 FOLLOWING) FROM t ORDER BY i",
+                "1|4;2|~;3|~;4|~",
+            ),
+            (
+                "SELECT i, SUM(i) OVER w, SUM(i) OVER (w ORDER BY i) FROM t WINDOW w AS (PARTITION BY v) ORDER BY i",
+                "1|1|1;2|5|2;3|5|5;4|4|4",
+            ),
+            (
+                "SELECT i, SUM(v) FILTER (WHERE i <> 2) OVER (ORDER BY i), COUNT(*) FILTER (WHERE v = 20) OVER () FROM t ORDER BY i",
+                "1|10|2;2|10|2;3|30|2;4|60|2",
+            ),
+        ],
+    );
+    check_errors(
+        &mut s,
+        &[
+            ("SELECT NTILE(0) OVER (ORDER BY i) FROM t", "NTILE"),
+            (
+                "SELECT NTH_VALUE(v, 0) OVER (ORDER BY i) FROM t",
+                "NTH_VALUE",
+            ),
+            ("SELECT SUM(i) OVER nope FROM t", "nope"),
+            (
+                "SELECT SUM(i) OVER (w ORDER BY v) FROM t WINDOW w AS (ORDER BY i)",
+                "cannot override ORDER BY",
+            ),
+            (
+                "SELECT RANK() FILTER (WHERE i > 1) OVER (ORDER BY i) FROM t",
+                "FILTER",
+            ),
+        ],
+    );
+}
+
+#[test]
+fn g7_bag_set_operations_and_materialized_ctes() {
+    let dir = TestDir::new();
+    let mut s = dir.session();
+    s.execute_batch(
+        "CREATE TABLE l (x INT); INSERT INTO l VALUES (1), (1), (1), (2), (NULL), (NULL), (4);
+        CREATE TABLE r (x INT); INSERT INTO r VALUES (1), (1), (2), (2), (NULL), (3);",
+    )
+    .unwrap();
+    check_all(
+        &mut s,
+        &[
+            (
+                "SELECT x FROM l INTERSECT ALL SELECT x FROM r ORDER BY x",
+                "1;1;2;~",
+            ),
+            (
+                "SELECT x FROM l EXCEPT ALL SELECT x FROM r ORDER BY x",
+                "1;4;~",
+            ),
+            ("SELECT x FROM l EXCEPT SELECT x FROM r ORDER BY x", "4"),
+            (
+                "SELECT x FROM l EXCEPT ALL SELECT x FROM r INTERSECT ALL SELECT x FROM r ORDER BY x",
+                "1;4;~",
+            ),
+            (
+                "SELECT x FROM l EXCEPT ALL SELECT x FROM r WHERE x > 99 ORDER BY x LIMIT 2",
+                "1;1",
+            ),
+        ],
+    );
+    let plan = |s: &mut SqlSession, m: &str| {
+        compact(
+            s,
+            &format!("EXPLAIN WITH c AS {m} (SELECT x FROM l) SELECT x FROM c WHERE x = 4"),
+        )
+    };
+    assert!(plan(&mut s, "MATERIALIZED").contains("CteSpool"));
+    assert!(!plan(&mut s, "NOT MATERIALIZED").contains("CteSpool"));
+    assert!(!plan(&mut s, "").contains("CteSpool"));
+    let twice = |m: &str| {
+        format!("WITH c AS {m} (SELECT x FROM l) SELECT COUNT(*) FROM c a JOIN c b ON a.x = b.x")
+    };
+    for (m, spools) in [
+        ("", true),
+        ("MATERIALIZED", true),
+        ("NOT MATERIALIZED", false),
+    ] {
+        let text = compact(&mut s, &format!("EXPLAIN {}", twice(m)));
+        assert_eq!(text.contains("CteSpool"), spools, "{m}: {text}");
+        assert_eq!(compact(&mut s, &twice(m)), "11", "{m}");
+    }
+}
+
+#[test]
+fn g7_variance_and_mode_are_exact_across_threads_and_spills() {
+    let dir = TestDir::new();
+    let db = Arc::new(
+        Database::open(
+            &dir.0,
+            DbConfig {
+                sync_on_commit: false,
+                exec: ExecutionConfig {
+                    target_batch_size: 64,
+                    spill_trigger_ratio: 0.1,
+                    ..ExecutionConfig::default()
+                },
+                ..DbConfig::default()
+            },
+        )
+        .unwrap(),
+    );
+    let mut s = SqlSession::new(Arc::clone(&db));
+    s.execute("CREATE TABLE m (g BIGINT, x BIGINT, f DOUBLE, t VARCHAR)")
+        .unwrap();
+    let tid = db.table_id("m").unwrap();
+    let mut tx = db.begin_txn();
+    let mut groups: Vec<Vec<i64>> = vec![Vec::new(); 700];
+    let mut state = 0x5EEDu64;
+    for i in 0..14_000usize {
+        state = state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        let (g, x) = (i % 700, (state >> 33) as i64 % 41 - 20);
+        groups[g].push(x);
+        let row = vec![
+            Value::Int64(g as i64),
+            Value::Int64(x),
+            Value::Float64(x as f64 * 0.1),
+            Value::VarChar(format!("{:040}", x + 20)),
+        ];
+        tx.insert(tid, row).unwrap();
+    }
+    tx.commit().unwrap();
+    let rows = check_modes(
+        &db,
+        "SELECT g, VAR_POP(x), VAR_SAMP(x), STDDEV_POP(x), STDDEV_SAMP(x),
+        MODE() WITHIN GROUP (ORDER BY t), VARIANCE(f) FROM m GROUP BY g ORDER BY g",
+    );
+    let distinct_rows = check_modes(
+        &db,
+        "SELECT g, STDDEV(DISTINCT x) FROM m GROUP BY g ORDER BY g",
+    );
+    assert_eq!((rows.len(), distinct_rows.len()), (700, 700));
+    let variance = |xs: &[i64], sample: bool| {
+        let n = xs.len() as i64;
+        let (sum, sq): (i64, i64) = (xs.iter().sum(), xs.iter().map(|x| x * x).sum());
+        (n * sq - sum * sum) as f64 / (n * (n - i64::from(sample))) as f64
+    };
+    let near = |got: &Value, want: f64| {
+        let Value::Float64(got) = got else {
+            panic!("{got:?}")
+        };
+        assert!(
+            (got - want).abs() <= 1e-12 * want.abs().max(1.0),
+            "{got} {want}"
+        );
+    };
+    for ((row, distinct_row), xs) in rows.iter().zip(&distinct_rows).zip(&groups) {
+        near(&row[1], variance(xs, false));
+        near(&row[2], variance(xs, true));
+        near(&row[3], variance(xs, false).sqrt());
+        near(&row[4], variance(xs, true).sqrt());
+        let mut counts = std::collections::BTreeMap::new();
+        xs.iter().for_each(|x| *counts.entry(*x).or_insert(0) += 1);
+        let top = counts.values().max().unwrap();
+        let mode = counts.iter().find(|(_, c)| *c == top).unwrap().0;
+        assert_eq!(row[5], Value::VarChar(format!("{:040}", mode + 20)));
+        near(&row[6], variance(xs, true) * 0.01);
+        let distinct: Vec<i64> = counts.into_keys().collect();
+        near(&distinct_row[1], variance(&distinct, true).sqrt());
+    }
+    check_all(
+        &mut s,
+        &[
+            (
+                "SELECT VAR_POP(x), VAR_SAMP(x), STDDEV(x), MODE() WITHIN GROUP (ORDER BY x) FROM m WHERE g < 0",
+                "~|~|~|~",
+            ),
+            (
+                "SELECT VAR_POP(x), VAR_SAMP(x) FROM (SELECT 5 AS x) q",
+                "0|~",
+            ),
+            (
+                "SELECT VAR_POP(x) FROM unnest(ARRAY[1000000000.1, 1000000000.1, 1000000000.1]) AS u(x)",
+                "0",
+            ),
+            (
+                "SELECT MODE() WITHIN GROUP (ORDER BY x DESC) FROM unnest(ARRAY[3, 1, 3, 1, 2]) AS u(x)",
+                "3",
+            ),
+        ],
+    );
+    check_errors(
+        &mut s,
+        &[
+            (
+                "CREATE MATERIALIZED VIEW v AS SELECT g, STDDEV(x) FROM m GROUP BY g",
+                "materialized views",
+            ),
+            (
+                "CREATE MATERIALIZED VIEW v AS SELECT MODE() WITHIN GROUP (ORDER BY x) FROM m",
+                "materialized views",
+            ),
+            ("SELECT STDDEV(t) FROM m", "STDDEV"),
+            ("SELECT MODE(x) FROM m", "WITHIN GROUP"),
+        ],
+    );
+}
+
+#[test]
+fn g7_nth_value_and_bag_set_operations_match_after_spilling() {
+    let dir = TestDir::new();
+    let db = Arc::new(
+        Database::open(
+            &dir.0,
+            DbConfig {
+                sync_on_commit: false,
+                exec: ExecutionConfig {
+                    target_batch_size: 64,
+                    spill_trigger_ratio: 0.1,
+                    ..ExecutionConfig::default()
+                },
+                ..DbConfig::default()
+            },
+        )
+        .unwrap(),
+    );
+    let mut s = SqlSession::new(Arc::clone(&db));
+    s.execute("CREATE TABLE b (i BIGINT, g BIGINT, t VARCHAR)")
+        .unwrap();
+    let tid = db.table_id("b").unwrap();
+    let mut tx = db.begin_txn();
+    for i in 0..6000i64 {
+        let row = vec![
+            Value::Int64(i),
+            Value::Int64(i % 5),
+            Value::VarChar(format!("{:060}", i % 900)),
+        ];
+        tx.insert(tid, row).unwrap();
+    }
+    tx.commit().unwrap();
+    let rows = check_modes(
+        &db,
+        "SELECT i, NTH_VALUE(i, 3) OVER (PARTITION BY g ORDER BY i ROWS BETWEEN 4 PRECEDING AND CURRENT ROW),
+        NTILE(7) OVER (PARTITION BY g ORDER BY i) FROM b ORDER BY i",
+    );
+    for (i, row) in (0..6000i64).zip(&rows) {
+        // The frame starts four rows back, or at the first row of the partition.
+        let pos = i / 5;
+        let third = pos.saturating_sub(4).max(0) + 2;
+        let want = if third <= pos {
+            Value::Int64(third * 5 + i % 5)
+        } else {
+            Value::Null
+        };
+        assert_eq!(row[1], want, "{i}");
+        // 1200 rows: buckets 1 to 3 have 172 rows, the others 171.
+        let bucket = if pos < 516 {
+            pos / 172
+        } else {
+            3 + (pos - 516) / 171
+        };
+        assert_eq!(row[2], Value::Int64(bucket + 1), "{i}");
+    }
+    // 6000 rows over 900 values: 600 of them occur 7 times, 300 occur 6 times.
+    let rows = check_modes(
+        &db,
+        "SELECT t FROM b EXCEPT ALL (SELECT t FROM b WHERE i < 5400) ORDER BY t",
+    );
+    assert_eq!(rows.len(), 600);
+    let rows = check_modes(
+        &db,
+        "SELECT t FROM b INTERSECT ALL (SELECT t FROM b WHERE i < 1000) ORDER BY t",
+    );
+    assert_eq!(rows.len(), 1000);
+}
+
+#[test]
+fn g7_search_cycle_and_row_limits_in_recursion() {
+    let dir = TestDir::new();
+    let mut s = dir.session();
+    s.execute_batch(
+        "CREATE TABLE tree (p INT, c INT);
+        INSERT INTO tree VALUES (1, 5), (1, 2), (2, 9), (2, 3), (5, 6);
+        CREATE TABLE g (a BIGINT, b BIGINT, c BIGINT, d BIGINT);
+        INSERT INTO g VALUES (1, 1, 1, 2), (1, 2, 2, 1), (2, 1, 1, 1);",
+    )
+    .unwrap();
+    let walk = "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT c FROM r JOIN tree ON p = n)";
+    let n = "WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM n)";
+    check_all(
+        &mut s,
+        &[
+            (&format!("{walk} SEARCH DEPTH FIRST BY n SET o SELECT n FROM r ORDER BY o"), "1;2;3;9;5;6"),
+            (&format!("{walk} SEARCH BREADTH FIRST BY n SET o SELECT n, o FROM r ORDER BY o, n"), "1|0;2|1;5|1;3|2;6|2;9|2"),
+            (
+                "WITH RECURSIVE r(a, b) AS (SELECT CAST(1 AS BIGINT), CAST(1 AS BIGINT) UNION ALL
+                SELECT g.c, g.d FROM r JOIN g ON r.a = g.a AND r.b = g.b)
+                CYCLE a, b SET cyc USING path SELECT a, b, cyc, cardinality(path) FROM r ORDER BY 4",
+                "1|1|f|1;1|2|f|2;2|1|f|3;1|1|t|4",
+            ),
+            // The recursion has no end. The limit stops it.
+            (&format!("{n} SELECT x FROM n LIMIT 3"), "1;2;3"),
+            (&format!("{n} SELECT x * 2 FROM n LIMIT 3 OFFSET 2"), "6;8;10"),
+            (&format!("{n} SELECT x FROM n LIMIT 0"), ""),
+        ],
+    );
+    let plan = compact(
+        &mut s,
+        &format!("EXPLAIN ANALYZE {n} SELECT x FROM n LIMIT 4"),
+    );
+    assert!(plan.contains("termination=row limit"), "{plan}");
+    assert_eq!(s.last_exec_stats().recursive_rounds, 3);
+    let limited = format!("{n} SELECT x FROM n LIMIT $1");
+    let rows = query_rows(s.execute_params(&limited, &[Value::Int64(2)]).unwrap());
+    assert_eq!(rows.len(), 2);
+    // These need more than the first rows of the recursion, so they must not stop early.
+    let small = "WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM n WHERE x < 6)";
+    check_all(
+        &mut s,
+        &[
+            (
+                &format!("{small} SELECT x FROM n ORDER BY x DESC LIMIT 1"),
+                "6",
+            ),
+            (&format!("{small} SELECT x FROM n WHERE x > 4 LIMIT 1"), "5"),
+            (&format!("{small} SELECT COUNT(*) FROM n LIMIT 1"), "6"),
+            (
+                &format!("{small} SELECT x, (SELECT COUNT(*) FROM n) FROM n LIMIT 1"),
+                "1|6",
+            ),
+        ],
+    );
+    check_errors(
+        &mut s,
+        &[
+            (
+                &format!("{n} SELECT x FROM n ORDER BY x LIMIT 1"),
+                "max_recursion_rounds",
+            ),
+            (
+                &format!(
+                    "{walk} CYCLE n SET c USING q SEARCH DEPTH FIRST BY n SET o SELECT * FROM r"
+                ),
+                "SEARCH",
+            ),
+            (
+                &format!("{walk} SEARCH DEPTH FIRST BY zz SET o SELECT * FROM r"),
+                "zz",
+            ),
+        ],
+    );
+}
+
+#[test]
+fn g7_nested_and_correlated_recursion() {
+    let dir = TestDir::new();
+    let mut s = dir.session();
+    s.execute_batch(
+        "CREATE TABLE e (a BIGINT, b BIGINT); INSERT INTO e VALUES (1, 2), (2, 3), (3, 1), (3, 4), (6, 6);
+        CREATE TABLE v (n BIGINT); INSERT INTO v VALUES (1), (4), (6), (NULL), (4);",
+    )
+    .unwrap();
+    let reach = "WITH RECURSIVE r(x) AS (SELECT v.n UNION SELECT e.b FROM r JOIN e ON e.a = r.x)";
+    check_all(
+        &mut s,
+        &[
+            // Outer rows with equal or NULL keys keep their own result rows.
+            (
+                &format!(
+                    "SELECT v.n, q.c FROM v, LATERAL ({reach} SELECT COUNT(*) AS c FROM r) q ORDER BY 1"
+                ),
+                "1|4;4|1;4|1;6|1;~|1",
+            ),
+            (
+                &format!("SELECT n FROM v WHERE EXISTS ({reach} SELECT 1 FROM r WHERE x = 3)"),
+                "1",
+            ),
+            (
+                &format!("SELECT n FROM v WHERE 1 IN ({reach} SELECT x FROM r) AND n = 1"),
+                "1",
+            ),
+            (
+                "SELECT v.n, q.x FROM v LEFT JOIN LATERAL (WITH RECURSIVE r(x) AS (
+                SELECT v.n WHERE v.n > 1 UNION ALL SELECT x - 1 FROM r WHERE x > v.n - 1)
+                SELECT MIN(x) AS x FROM r HAVING COUNT(*) > 0) q ON true ORDER BY 1",
+                "1|~;4|3;4|3;6|5;~|~",
+            ),
+            // The aggregate returns a row for an empty input. Each outer row has to stop on
+            // its own nonetheless, as the first empty frontier would.
+            (
+                "SELECT v.n, q.x FROM v, LATERAL (WITH RECURSIVE r(k, x) USING KEY (k) AS (
+                SELECT 0, v.n UNION ALL SELECT 0, LEAST(MAX(x) + 1, 8) FROM r) SELECT x FROM r) q
+                WHERE v.n > 1 ORDER BY 1, 2",
+                "4|8;4|8;6|8",
+            ),
+            // Recursion inside the step of a keyed one, which restarts in every round.
+            (
+                "WITH RECURSIVE o(k, n) USING KEY (k) AS (SELECT 1, 0 UNION ALL
+                SELECT o.k, o.n + (WITH RECURSIVE i(x) AS (SELECT p.n + 1 FROM recurring.o p
+                UNION SELECT x + 1 FROM i WHERE x < 3) SELECT CAST(COUNT(*) AS INT) FROM i)
+                FROM o WHERE o.n < 5) SELECT k, n FROM o",
+                "1|5",
+            ),
+        ],
+    );
+    check_errors(
+        &mut s,
+        &[(
+            "WITH RECURSIVE o(n) AS (SELECT 1 UNION SELECT * FROM (WITH RECURSIVE i(x) AS (
+            SELECT n FROM o UNION SELECT x + 1 FROM i WHERE x < 3) SELECT x FROM i) q) SELECT * FROM o",
+            "nested CTE cannot reference enclosing recursive CTE 'o'",
+        )],
+    );
+}
+
+#[test]
+fn g7_array_sort_and_distinct_agree_between_scalar_and_vector_paths() {
+    let dir = TestDir::new();
+    let mut s = dir.session();
+    s.execute_batch(
+        "CREATE TABLE t (i INT, a INT[], f DOUBLE[]);
+        INSERT INTO t VALUES (1, ARRAY[3, 1, NULL, 3, NULL, 2], ARRAY[0.0, -1.5, 0.0]),
+            (2, ARRAY[]::INT[], NULL), (3, NULL, ARRAY[2.5]), (4, ARRAY[7], ARRAY[]::DOUBLE[]);",
+    )
+    .unwrap();
+    check_all(
+        &mut s,
+        &[
+            (
+                "SELECT array_sort(a), array_distinct(a), array_sort(f) FROM t ORDER BY i",
+                "[1,2,3,3,~,~]|[3,1,~,2]|[-1.5,0,0];[]|[]|~;~|~|[2.5];[7]|[7]|[]",
+            ),
+            (
+                "SELECT array_sort(ARRAY[3, 1, NULL, 3]), array_distinct(ARRAY[3, 1, NULL, 3])",
+                "[1,3,3,~]|[3,1,~]",
+            ),
+        ],
+    );
+}
+
+#[test]
+fn g7_select_into_creates_tables() {
+    let dir = TestDir::new();
+    let mut s = dir.session();
+    s.execute_batch(ROW_TABLE).unwrap();
+    s.execute("SELECT a, COUNT(*) AS n INTO counts FROM t GROUP BY a")
+        .unwrap();
+    s.execute("SELECT v INTO TEMP tmp FROM u UNION ALL SELECT v FROM un")
+        .unwrap();
+    check_all(
+        &mut s,
+        &[
+            ("SELECT a, n FROM counts ORDER BY a", "1|2;2|2;~|1"),
+            ("SELECT COUNT(*) FROM tmp", "4"),
+        ],
+    );
+    check_errors(
+        &mut s,
+        &[
+            ("SELECT 1 AS x INTO counts", "counts"),
+            ("SELECT * FROM (SELECT 1 AS x INTO q) z", "top-level SELECT"),
+        ],
+    );
+    drop(s);
+    let mut s = dir.session();
+    check_all(&mut s, &[("SELECT COUNT(*) FROM counts", "3")]);
+    check_errors(&mut s, &[("SELECT * FROM tmp", "tmp")]);
+}
+
+#[test]
+fn g7_merge_applies_the_first_matching_clause() {
+    let dir = TestDir::new();
+    let mut s = dir.session();
+    s.execute_batch(
+        "CREATE TABLE t (id INT PRIMARY KEY, q INT); CREATE TABLE src (id INT, d INT);
+        INSERT INTO t VALUES (1, 10), (2, 20), (3, 30), (4, 40);
+        INSERT INTO src VALUES (1, 5), (2, 0), (3, -1), (7, 70), (NULL, 1);",
+    )
+    .unwrap();
+    let all = "SELECT id, q FROM t ORDER BY id";
+    let merge = "MERGE INTO t USING src s ON t.id = s.id
+        WHEN MATCHED AND s.d = 0 THEN DELETE
+        WHEN MATCHED AND s.d < 0 THEN DO NOTHING
+        WHEN MATCHED THEN UPDATE SET q = t.q + s.d
+        WHEN NOT MATCHED AND s.id IS NOT NULL THEN INSERT (id, q) VALUES (s.id, s.d)
+        WHEN NOT MATCHED BY SOURCE THEN UPDATE SET q = 0";
+    let before = "1|10;2|20;3|30;4|40";
+    s.execute("BEGIN").unwrap();
+    assert!(matches!(
+        s.execute(merge).unwrap(),
+        SqlResult::Mutation { rows_affected: 4 }
+    ));
+    let after = "1|15;3|30;4|0;7|70";
+    check_all(&mut s, &[(all, after)]);
+    s.execute("ROLLBACK").unwrap();
+    check_all(&mut s, &[(all, before)]);
+
+    // Failures leave the table as it was.
+    check_errors(
+        &mut s,
+        &[
+            (
+                "MERGE INTO t USING (SELECT 1 AS id FROM src) s ON t.id = s.id WHEN MATCHED THEN UPDATE SET q = 1",
+                "cannot affect row a second time",
+            ),
+            (
+                "MERGE INTO t USING src s ON t.id = s.id AND s.d = 99
+                WHEN NOT MATCHED AND s.id < 9 THEN INSERT VALUES (s.id, s.d)",
+                "",
+            ),
+            (
+                "MERGE INTO t USING src s ON t.id = s.id WHEN MATCHED THEN UPDATE SET nope = 1",
+                "nope",
+            ),
+            (
+                "MERGE INTO t USING src s ON t.id = s.id WHEN NOT MATCHED THEN INSERT VALUES (t.id, 1)",
+                "t",
+            ),
+        ],
+    );
+    check_all(&mut s, &[(all, before)]);
+
+    // A source row that writes nothing may match a target row that another one changes.
+    s.execute(
+        "MERGE INTO t USING (VALUES (1, 1), (1, 2)) s(id, d) ON t.id = s.id
+        WHEN MATCHED AND s.d = 2 THEN UPDATE SET q = -1",
+    )
+    .unwrap();
+    check_all(&mut s, &[(all, "1|-1;2|20;3|30;4|40")]);
+    s.execute("UPDATE t SET q = 10 WHERE id = 1").unwrap();
+    let rows = query_rows(
+        s.execute_params(
+            "MERGE INTO t USING (SELECT $1::INT AS id) s ON t.id = s.id
+            WHEN MATCHED THEN UPDATE SET q = $2::INT
+            WHEN NOT MATCHED THEN INSERT VALUES (s.id, $2::INT) RETURNING t.id, t.q",
+            &[Value::Int32(9), Value::Int32(90)],
+        )
+        .unwrap(),
+    );
+    assert_eq!(rows, vec![vec![Value::Int32(9), Value::Int32(90)]]);
+    s.execute("DELETE FROM t WHERE id = 9").unwrap();
+
+    // A view over the target follows, and so does a temporary target.
+    s.execute("CREATE MATERIALIZED VIEW total AS SELECT SUM(q) AS q FROM t")
+        .unwrap();
+    s.execute("CREATE TEMP TABLE tt AS SELECT * FROM t")
+        .unwrap();
+    s.execute(&merge.replace("t.", "tt.").replace("INTO t ", "INTO tt "))
+        .unwrap();
+    s.execute(merge).unwrap();
+    check_all(
+        &mut s,
+        &[
+            (all, after),
+            ("SELECT id, q FROM tt ORDER BY id", after),
+            ("SELECT q FROM total", "115"),
+        ],
+    );
+    drop(s);
+    check_all(
+        &mut dir.session(),
+        &[(all, after), ("SELECT q FROM total", "115")],
+    );
 }

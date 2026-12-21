@@ -57,6 +57,10 @@ pub(crate) enum SlotRole {
     FixedPointDiscovered = 11,
     FixedPointSide = 12,
     FixedPointJoinInput = 13,
+    ArgExtremum = 14,
+    ArrayAgg = 15,
+    JoinLeftCount = 16,
+    FixedPointSideCount = 17,
 }
 
 impl SlotRole {
@@ -76,6 +80,10 @@ impl SlotRole {
             11 => Self::FixedPointDiscovered,
             12 => Self::FixedPointSide,
             13 => Self::FixedPointJoinInput,
+            14 => Self::ArgExtremum,
+            15 => Self::ArrayAgg,
+            16 => Self::JoinLeftCount,
+            17 => Self::FixedPointSideCount,
             _ => return None,
         })
     }

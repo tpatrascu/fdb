@@ -341,6 +341,7 @@ impl PipelineSource for TableFuncSource {
 
 /// Streaming flat-map [`VectorizedOp`] (`can_amplify = true`) for correlated / `LATERAL`
 /// `generate_series` and `unnest [WITH ORDINALITY]`.
+#[derive(Debug, Clone)]
 pub struct TableFuncOp {
     kind: TableFuncKind,
     args: Vec<VecExpr>,
@@ -402,21 +403,42 @@ impl VectorizedOp for TableFuncOp {
         ctx: &ExecContext<'_>,
         emit: &mut dyn FnMut(ExecBatch) -> Result<bool>,
     ) -> Result<bool> {
+        self.expand(
+            batch,
+            ctx.params,
+            ctx.target_batch_size(),
+            || ctx.is_cancelled(),
+            emit,
+        )
+    }
+}
+
+impl TableFuncOp {
+    /// Shared by pipeline and incremental execution. The take in emit_chunk
+    /// replicates each input weight along with the corresponding row.
+    pub(crate) fn expand(
+        &self,
+        batch: ExecBatch,
+        params: &[Value],
+        target: usize,
+        is_cancelled: impl Fn() -> bool,
+        emit: &mut dyn FnMut(ExecBatch) -> Result<bool>,
+    ) -> Result<bool> {
         if batch.is_empty() {
             return Ok(true);
         }
         let n = batch.num_rows();
-        let max_rows = ctx.target_batch_size().max(1);
+        let max_rows = target.max(1);
 
         match self.kind {
             TableFuncKind::GenerateSeries {
                 elem_type,
                 with_ordinality,
             } => {
-                let start_cv = self.args[0].eval(&batch.batch, ctx.params)?;
-                let stop_cv = self.args[1].eval(&batch.batch, ctx.params)?;
+                let start_cv = self.args[0].eval(&batch.batch, params)?;
+                let stop_cv = self.args[1].eval(&batch.batch, params)?;
                 let step_cv = if self.args.len() == 3 {
-                    Some(self.args[2].eval(&batch.batch, ctx.params)?)
+                    Some(self.args[2].eval(&batch.batch, params)?)
                 } else {
                     None
                 };
@@ -463,7 +485,7 @@ impl VectorizedOp for TableFuncOp {
                         ord += 1;
                         cur += step;
                         if in_indices.len() >= max_rows {
-                            if ctx.is_cancelled() {
+                            if is_cancelled() {
                                 return Err(Error::Cancelled);
                             }
                             let mut extra = Vec::with_capacity(1 + usize::from(with_ordinality));
@@ -481,7 +503,7 @@ impl VectorizedOp for TableFuncOp {
                     }
                 }
                 if !in_indices.is_empty() {
-                    if ctx.is_cancelled() {
+                    if is_cancelled() {
                         return Err(Error::Cancelled);
                     }
                     let mut extra = Vec::with_capacity(1 + usize::from(with_ordinality));
@@ -500,7 +522,7 @@ impl VectorizedOp for TableFuncOp {
                 let mut list_refs: Vec<ArrayRef> = Vec::with_capacity(k_count);
                 for (k, arg) in self.args.iter().enumerate() {
                     let list_ty = DataType::list_of(self.func_output_types[k])?;
-                    let cv = arg.eval(&batch.batch, ctx.params)?;
+                    let cv = arg.eval(&batch.batch, params)?;
                     list_refs.push(cv.into_array(n, list_ty)?);
                 }
                 let lists: Vec<&ListArray> = list_refs
@@ -550,7 +572,7 @@ impl VectorizedOp for TableFuncOp {
                             ord_vals.push((j + 1) as i64);
                         }
                         if in_indices.len() >= max_rows {
-                            if ctx.is_cancelled() {
+                            if is_cancelled() {
                                 return Err(Error::Cancelled);
                             }
                             let mut extra =
@@ -572,7 +594,7 @@ impl VectorizedOp for TableFuncOp {
                     }
                 }
                 if !in_indices.is_empty() {
-                    if ctx.is_cancelled() {
+                    if is_cancelled() {
                         return Err(Error::Cancelled);
                     }
                     let mut extra = Vec::with_capacity(k_count + usize::from(with_ordinality));

@@ -7,7 +7,7 @@ use std::sync::Arc;
 use crate::db::Database;
 use crate::error::Result;
 use crate::exec::pipeline::scan::index_key_bounds;
-use crate::sql::binder::{AggKind, JoinKind};
+use crate::sql::binder::JoinKind;
 use crate::sql::expr::{BinaryOp, BoundExpr};
 use crate::sql::ir::lower::collect_subtree_col_refs;
 use crate::sql::ir::{
@@ -498,10 +498,9 @@ pub fn compute_meta(graph: &PlanGraph, provider: &dyn TableStatsProvider) -> Res
                     est_rows,
                     est_row_bytes: row_bytes,
                 };
-                dbsp_compat[idx] = DbspCompat::BatchOnly(
-                    "table-valued functions (generate_series/unnest) are not supported in materialized views"
-                        .into(),
-                );
+                dbsp_compat[idx] = input.map_or(DbspCompat::Linear, |node| {
+                    dbsp_compat[node.0 as usize].clone()
+                });
             }
             RelNode::Filter { input, predicates } => {
                 let in_idx = input.0 as usize;
@@ -722,9 +721,7 @@ pub fn compute_meta(graph: &PlanGraph, provider: &dyn TableStatsProvider) -> Res
                     JoinKind::Left | JoinKind::Semi | JoinKind::Anti | JoinKind::Asof => {
                         DbspCompat::Stateful
                     }
-                    JoinKind::Full => DbspCompat::BatchOnly(
-                        "FULL OUTER JOIN in materialized views is not yet supported".into(),
-                    ),
+                    JoinKind::Full => DbspCompat::Stateful,
                     JoinKind::Single | JoinKind::Mark { .. } => {
                         DbspCompat::BatchOnly(format!("Join({kind:?})"))
                     }
@@ -812,32 +809,12 @@ pub fn compute_meta(graph: &PlanGraph, provider: &dyn TableStatsProvider) -> Res
                     est_rows,
                     est_row_bytes: row_bytes,
                 };
-                let agg_compat = if let Some((_, a)) = aggs.iter().find(|(_, a)| {
-                    a.filter.is_some()
-                        || matches!(
-                            a.kind,
-                            AggKind::ArgMin
-                                | AggKind::ArgMax
-                                | AggKind::ArrayAgg
-                                | AggKind::StringAgg
-                                | AggKind::BitAnd
-                                | AggKind::BitOr
-                                | AggKind::BitXor
-                        )
-                }) {
-                    if a.filter.is_some() {
-                        DbspCompat::BatchOnly(
-                            "aggregate FILTER (WHERE ...) in materialized views is not yet supported"
-                                .into(),
-                        )
-                    } else {
-                        DbspCompat::BatchOnly(format!(
-                            "aggregate {:?} in materialized views is not yet supported",
-                            a.kind
-                        ))
-                    }
-                } else {
-                    DbspCompat::Stateful
+                let batch_only = aggs.iter().find_map(|(_, a)| a.kind.batch_only_name());
+                let agg_compat = match batch_only {
+                    Some(name) => DbspCompat::BatchOnly(format!(
+                        "{name} is not supported in materialized views"
+                    )),
+                    None => DbspCompat::Stateful,
                 };
                 dbsp_compat[idx] = merge_compat(&dbsp_compat[in_idx], agg_compat);
             }
@@ -942,23 +919,7 @@ pub fn compute_meta(graph: &PlanGraph, provider: &dyn TableStatsProvider) -> Res
                         compat = DbspCompat::BatchOnly("USING KEY requires batch execution".into());
                     }
                 }
-                if members.len() > 1 && !matches!(compat, DbspCompat::BatchOnly(_)) {
-                    compat = DbspCompat::BatchOnly(
-                        "mutually recursive CTEs are not yet supported in materialized views"
-                            .into(),
-                    );
-                } else if members.iter().any(|m| m.steps.len() > 1)
-                    && !matches!(compat, DbspCompat::BatchOnly(_))
-                {
-                    // Several anchors are merged before lowering, several recursive terms are
-                    // not. Keep this in step with `check_single_branch_member`.
-                    compat = DbspCompat::BatchOnly(
-                        "recursive CTEs with more than one recursive term are not yet supported in materialized views"
-                            .into(),
-                    );
-                } else if !matches!(compat, DbspCompat::BatchOnly(_)) {
-                    compat = merge_compat(&compat, DbspCompat::Stateful);
-                }
+                compat = merge_compat(&compat, DbspCompat::Stateful);
                 stats[idx] = PlanStats {
                     est_rows: total_est,
                     est_row_bytes: row_bytes,
@@ -1151,6 +1112,21 @@ fn recursive_member_estimate(
         est = 1e15;
     }
     (est.clamp(1.0, 1e15), domain)
+}
+
+/// Whether evaluating the plan below `root` twice could give two different results.
+pub(crate) fn subplan_is_non_deterministic(graph: &PlanGraph, root: NodeId) -> bool {
+    let mut seen = BTreeSet::new();
+    let mut work = vec![root];
+    while let Some(id) = work.pop() {
+        if seen.insert(id) {
+            if node_has_non_deterministic_expr(graph.node(id)) {
+                return true;
+            }
+            work.extend(graph.node(id).children());
+        }
+    }
+    false
 }
 
 fn node_has_non_deterministic_expr(node: &RelNode) -> bool {

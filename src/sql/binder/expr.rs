@@ -48,16 +48,44 @@ fn bind_hir_expr_node(
     outer_scopes: &[&Scope<'_>],
     flags: ExprFlags,
 ) -> Result<HirExpr> {
+    if let Some(rewritten) = desugar_row_expr(expr)? {
+        return bind_hir_expr_inner(ctx, &rewritten, scope, outer_scopes, flags);
+    }
+    if let Some(q) = quantified_subquery(expr)? {
+        if !flags.allow_subqueries {
+            return Err(Error::SqlPlan(format!(
+                "{} (subquery) is not allowed in {}",
+                if matches!(expr, AstExpr::In { .. }) {
+                    "IN"
+                } else {
+                    "ANY / ALL"
+                },
+                flags.subquery_context
+            )));
+        }
+        let mut exprs = Vec::with_capacity(q.lhs.len());
+        for e in &q.lhs {
+            exprs.push(bind_hir_expr_inner(ctx, e, scope, outer_scopes, flags)?);
+        }
+        let binder_ctx = ctx
+            .as_deref_mut()
+            .ok_or_else(|| Error::SqlPlan("subquery not allowed here".into()))?;
+        let mut child_outers = outer_scopes.to_vec();
+        child_outers.push(scope);
+        let bound_sub = bind_query_ctx(binder_ctx, q.subquery, &child_outers)?;
+        check_quantified_width(expr, exprs.len(), bound_sub.output_columns.len())?;
+        return Ok(HirExpr::InSubquery {
+            exprs,
+            op: q.op,
+            subquery: Box::new(bound_sub),
+            negated: q.negated,
+        });
+    }
     match expr {
+        AstExpr::Tuple(_) => Err(unsupported_row()),
         AstExpr::Identifier(ident) => {
             let name = normalize_ident(ident);
-            let (depth, index, col) = resolve_unqualified_chain(scope, outer_scopes, &name)?;
-            Ok(HirExpr::ColumnRef {
-                depth,
-                index,
-                name: col.name.clone(),
-                data_type: col.data_type,
-            })
+            resolve_unqualified_chain(scope, outer_scopes, &name)
         }
         AstExpr::CompoundIdentifier(idents) => {
             if idents.len() != 2 {
@@ -159,32 +187,6 @@ fn bind_hir_expr_node(
                 Ok(HirExpr::InList {
                     expr: Box::new(lhs),
                     list: bound_list,
-                    negated: *negated,
-                })
-            }
-            ast::InTarget::Subquery(sub) => {
-                if !flags.allow_subqueries {
-                    return Err(Error::SqlPlan(format!(
-                        "IN (subquery) is not allowed in {}",
-                        flags.subquery_context
-                    )));
-                }
-                let lhs = bind_hir_expr_inner(ctx, expr, scope, outer_scopes, flags)?;
-                let binder_ctx = ctx
-                    .as_deref_mut()
-                    .ok_or_else(|| Error::SqlPlan("subquery not allowed here".into()))?;
-                let mut child_outers = outer_scopes.to_vec();
-                child_outers.push(scope);
-                let bound_sub = bind_query_ctx(binder_ctx, sub, &child_outers)?;
-                if bound_sub.output_columns.len() != 1 {
-                    return Err(Error::SqlPlan(format!(
-                        "IN subquery must return exactly 1 column, got {}",
-                        bound_sub.output_columns.len()
-                    )));
-                }
-                Ok(HirExpr::InSubquery {
-                    expr: Box::new(lhs),
-                    subquery: Box::new(bound_sub),
                     negated: *negated,
                 })
             }
@@ -326,7 +328,6 @@ fn bind_hir_expr_node(
             ..
         } => {
             let op = map_quantified_compare_op(compare_op)?;
-            reject_quantified_subquery(right)?;
             let l = bind_hir_expr_inner(ctx, left, scope, outer_scopes, flags)?;
             let r = bind_hir_expr_inner(ctx, right, scope, outer_scopes, flags)?;
             validate_quantified_array_rhs(&r)?;
@@ -341,7 +342,6 @@ fn bind_hir_expr_node(
             right,
         } => {
             let op = map_quantified_compare_op(compare_op)?;
-            reject_quantified_subquery(right)?;
             let l = bind_hir_expr_inner(ctx, left, scope, outer_scopes, flags)?;
             let r = bind_hir_expr_inner(ctx, right, scope, outer_scopes, flags)?;
             validate_quantified_array_rhs(&r)?;
@@ -417,7 +417,12 @@ fn bind_hir_expr_node(
                 let binder_ctx = ctx
                     .as_deref_mut()
                     .ok_or_else(|| Error::SqlPlan("window function not allowed here".into()))?;
-                return bind_window_function(binder_ctx, f, scope, outer_scopes);
+                return bind_window_call(binder_ctx, f, &mut |ctx, e| {
+                    bind_hir_expr(ctx, e, scope, outer_scopes, ExprFlags::FILTER)
+                });
+            }
+            if row_fields(expr).is_some() {
+                return Err(unsupported_row());
             }
             let raw_args = extract_function_args(&f.args)?;
             let func = resolve_scalar_func(f, raw_args.len())?;
@@ -1033,6 +1038,8 @@ pub(super) fn resolve_scalar_func(f: &ast::Function, arg_count: usize) -> Result
         "array_length" => Ok(ScalarFunc::ArrayLength),
         "array_position" => Ok(ScalarFunc::ArrayPosition),
         "array_contains" => Ok(ScalarFunc::ArrayContains),
+        "array_distinct" => Ok(ScalarFunc::ArrayDistinct),
+        "array_sort" => Ok(ScalarFunc::ArraySort),
         "hash64" => Ok(ScalarFunc::Hash64),
         "random" => Ok(ScalarFunc::Random),
         "setseed" => Ok(ScalarFunc::SetSeed),
@@ -1100,6 +1107,8 @@ pub(super) fn validate_scalar_arity(func: ScalarFunc, n: usize) -> Result<()> {
         | ScalarFunc::Degrees
         | ScalarFunc::Radians
         | ScalarFunc::Cardinality
+        | ScalarFunc::ArrayDistinct
+        | ScalarFunc::ArraySort
         | ScalarFunc::SetSeed => n == 1,
         ScalarFunc::Round | ScalarFunc::Trunc => n == 1 || n == 2,
         ScalarFunc::Substring => n == 2 || n == 3,
@@ -1119,13 +1128,15 @@ pub(super) fn validate_scalar_arity(func: ScalarFunc, n: usize) -> Result<()> {
         | ScalarFunc::ArrayOverlap
         | ScalarFunc::ArrayAny(_)
         | ScalarFunc::ArrayAll(_) => n == 2,
-        ScalarFunc::ArraySlice => n == 3,
+        ScalarFunc::ArraySlice | ScalarFunc::Ntile => n == 3,
         ScalarFunc::MakeArray(_) => true,
         ScalarFunc::Coalesce
         | ScalarFunc::Concat
         | ScalarFunc::Greatest
         | ScalarFunc::Least
-        | ScalarFunc::Hash64 => n >= 1,
+        | ScalarFunc::Hash64
+        | ScalarFunc::RowKey
+        | ScalarFunc::RowText => n >= 1,
     };
     if !ok {
         return Err(Error::SqlPlan(format!(
@@ -1147,20 +1158,6 @@ pub(super) fn map_quantified_compare_op(op: &ast::BinaryOperator) -> Result<Bina
             "unsupported comparison operator '{other}' in ANY/ALL"
         ))),
     }
-}
-
-pub(super) fn reject_quantified_subquery(right: &AstExpr) -> Result<()> {
-    let mut cur = right;
-    while let AstExpr::Nested(inner) = cur {
-        cur = inner.as_ref();
-    }
-    if matches!(cur, AstExpr::Subquery(_)) {
-        return Err(Error::SqlPlan(
-            "quantified ANY/ALL subqueries are not yet supported (array operands are supported)"
-                .into(),
-        ));
-    }
-    Ok(())
 }
 
 pub(super) fn validate_quantified_array_rhs(rhs: &HirExpr) -> Result<()> {
@@ -1404,12 +1401,10 @@ pub(super) fn wrap_array_subquery_hir(mut bound_sub: BoundQuery) -> Result<HirEx
         nullable: true,
     }];
     let wrapper_select = BoundSelect {
-        from: Some(BoundFrom {
-            base: derived_rel,
-            joins: Vec::new(),
-        }),
+        from: Some(BoundFrom::new(derived_rel)),
         filter: None,
         distinct: false,
+        distinct_on: None,
         group_by: Vec::new(),
         aggregates: vec![agg],
         has_aggregates: true,

@@ -5,6 +5,7 @@
 mod bits;
 mod distinct_keys;
 mod exact_float_sum;
+mod stat;
 mod wide_sum;
 
 use std::cmp::Ordering;
@@ -75,7 +76,11 @@ impl VecAggSpec {
         self.distinct
             && matches!(
                 self.kind,
-                AggKind::Count | AggKind::Sum | AggKind::Avg | AggKind::BitXor
+                AggKind::Count
+                    | AggKind::Sum
+                    | AggKind::Avg
+                    | AggKind::BitXor
+                    | AggKind::Variance { .. }
             )
     }
 }

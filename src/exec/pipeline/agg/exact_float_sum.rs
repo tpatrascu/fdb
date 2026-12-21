@@ -170,6 +170,7 @@ fn decode_signed_limbs<const N: usize>(
 /// 64-bit row count adds at most 64 magnitude bits, leaving room for the sign
 /// in a 34-limb two's-complement integer. Limb carry/borrow past that width
 /// implements two's-complement arithmetic, not overflow of the exact sum.
+#[derive(Clone)]
 pub(super) struct ExactFloatSum {
     limbs: [u64; LIMBS],
     special: u8,
@@ -185,6 +186,11 @@ impl Default for ExactFloatSum {
 }
 
 impl ExactFloatSum {
+    /// Whether an infinity or NaN was added.
+    pub(super) fn is_special(&self) -> bool {
+        self.special != 0
+    }
+
     pub(super) fn add(&mut self, value: f64) {
         match classify_f64(value) {
             ClassifiedF64::NaN => {

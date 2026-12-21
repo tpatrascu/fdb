@@ -20,7 +20,7 @@ use crate::exec::pipeline::join::{
 };
 use crate::exec::pipeline::multiway_join::{MultiwayJoinDesc, MultiwayJoinSource};
 use crate::exec::pipeline::recursive::{
-    RecursiveGroupDriverDesc, SchemaAlignOp, StepExternalSpool, StepVariantDesc,
+    RecursiveGroupDriverDesc, RowStopLimit, SchemaAlignOp, StepExternalSpool, StepVariantDesc,
     execute_recursive_group_stage,
 };
 use crate::exec::pipeline::scan::{
@@ -2974,9 +2974,22 @@ impl SinkDesc {
                     .iter()
                     .map(|s| format!("#{s}"))
                     .collect();
+                let stop = match &desc.row_stop_limit {
+                    Some(RowStopLimit {
+                        limit,
+                        offset: None,
+                    }) => format!(", stop_after={limit}"),
+                    Some(RowStopLimit {
+                        limit,
+                        offset: Some(o),
+                    }) => {
+                        format!(", stop_after={limit} + {o}")
+                    }
+                    None => String::new(),
+                };
                 let _ = writeln!(
                     out,
-                    "{pad}=> RecursiveGroup [members=[{}], captured=[{}], multi_row_indexes={}, variants={}]",
+                    "{pad}=> RecursiveGroup [members=[{}], captured=[{}], multi_row_indexes={}, variants={}{stop}]",
                     members_str.join(", "),
                     caps.join(", "),
                     desc.multi_row_indexes.len(),

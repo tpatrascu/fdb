@@ -42,9 +42,9 @@ impl CircuitOp {
     fn state(&self) -> Option<&dyn StateSlots> {
         match self {
             CircuitOp::Distinct { op, .. } => Some(op),
-            CircuitOp::BilinearJoin { op, .. } => Some(op),
-            CircuitOp::OuterJoin { op, .. } => Some(op),
-            CircuitOp::SemiJoin { op, .. } => Some(op),
+            CircuitOp::BilinearJoin { op, .. } => Some(&**op),
+            CircuitOp::OuterJoin { op, .. } => Some(&**op),
+            CircuitOp::SemiJoin { op, .. } => Some(&**op),
             CircuitOp::GroupBy { op, .. } => Some(op),
             CircuitOp::Window { op, .. } => Some(op),
             CircuitOp::TopK { op, .. } => Some(op),
@@ -52,6 +52,8 @@ impl CircuitOp {
             CircuitOp::Scan { .. }
             | CircuitOp::ViewScan { .. }
             | CircuitOp::Values { .. }
+            | CircuitOp::RecursiveOutput { .. }
+            | CircuitOp::TableFunc { .. }
             | CircuitOp::Empty { .. }
             | CircuitOp::Filter { .. }
             | CircuitOp::Project { .. }
@@ -63,9 +65,9 @@ impl CircuitOp {
     fn state_mut(&mut self) -> Option<&mut dyn StateSlots> {
         match self {
             CircuitOp::Distinct { op, .. } => Some(op),
-            CircuitOp::BilinearJoin { op, .. } => Some(op),
-            CircuitOp::OuterJoin { op, .. } => Some(op),
-            CircuitOp::SemiJoin { op, .. } => Some(op),
+            CircuitOp::BilinearJoin { op, .. } => Some(&mut **op),
+            CircuitOp::OuterJoin { op, .. } => Some(&mut **op),
+            CircuitOp::SemiJoin { op, .. } => Some(&mut **op),
             CircuitOp::GroupBy { op, .. } => Some(op),
             CircuitOp::Window { op, .. } => Some(op),
             CircuitOp::TopK { op, .. } => Some(op),
@@ -73,6 +75,8 @@ impl CircuitOp {
             CircuitOp::Scan { .. }
             | CircuitOp::ViewScan { .. }
             | CircuitOp::Values { .. }
+            | CircuitOp::RecursiveOutput { .. }
+            | CircuitOp::TableFunc { .. }
             | CircuitOp::Empty { .. }
             | CircuitOp::Filter { .. }
             | CircuitOp::Project { .. }
@@ -544,6 +548,11 @@ impl LayoutEncoder<'_> {
                     ScalarFunc::Random => self.u8(44),
                     ScalarFunc::SetSeed => self.u8(45),
                     ScalarFunc::BitCount => self.u8(46),
+                    ScalarFunc::ArrayDistinct => self.u8(47),
+                    ScalarFunc::ArraySort => self.u8(48),
+                    ScalarFunc::Ntile => self.u8(49),
+                    ScalarFunc::RowKey => self.u8(50),
+                    ScalarFunc::RowText => self.u8(51),
                 }
                 self.exprs(args);
             }
@@ -754,6 +763,10 @@ impl LayoutEncoder<'_> {
                         AggKind::BitAnd => 10,
                         AggKind::BitOr => 11,
                         AggKind::BitXor => 12,
+                        AggKind::Variance { sample, sqrt } => {
+                            13 + u8::from(sample) + 2 * u8::from(sqrt)
+                        }
+                        AggKind::Mode => 17,
                     });
                     self.exprs(&agg.args);
                     self.opt_expr(agg.filter.as_ref());
@@ -791,6 +804,7 @@ impl LayoutEncoder<'_> {
                         WindowFuncKind::Avg => 10,
                         WindowFuncKind::Min => 11,
                         WindowFuncKind::Max => 12,
+                        WindowFuncKind::NthValue => 13,
                     });
                     self.exprs(&f.args);
                     self.frame(&f.frame);
@@ -810,21 +824,13 @@ impl LayoutEncoder<'_> {
                 self.opt_expr(offset.as_ref());
             }
             RelNode::RecursiveGroup { members } => {
-                if members.len() != 1 {
-                    return Err(Error::ViewNotIncremental(
-                        "mutually recursive CTEs are not yet supported in materialized views"
-                            .into(),
-                    ));
-                }
-                check_single_branch_member(&members[0])?;
-                let m = &members[0];
                 let LogicalOpLocation::Outer(sid) = loc else {
                     return Err(Error::InvalidSchema(
                         "circuit does not match the plan it was lowered from".into(),
                     ));
                 };
                 let Some(CircuitOp::FixedPoint {
-                    base: fp_base,
+                    bases,
                     captured,
                     op,
                 }) = ops.get(sid.0)
@@ -833,36 +839,32 @@ impl LayoutEncoder<'_> {
                         "circuit does not match the plan it was lowered from".into(),
                     ));
                 };
-                self.cte_owner(m.cte_id);
-                self.input(m.anchors[0]);
-                self.input(m.steps[0]);
-                self.bool(m.mode.distinct());
-                self.cols(&m.output_cols);
-                self.u32(fp_base.0 as u32);
+                self.len(members.len());
+                for (m, base) in members.iter().zip(bases) {
+                    self.cte_owner(m.cte_id);
+                    self.bool(m.mode.distinct());
+                    self.cols(&m.output_cols);
+                    self.len(m.anchors.len());
+                    for &anchor in &m.anchors {
+                        self.input(anchor);
+                    }
+                    self.len(m.steps.len());
+                    for &step in &m.steps {
+                        self.input(step);
+                    }
+                    if let Some(base) = base {
+                        self.u32(base.0 as u32);
+                    }
+                }
                 self.len(captured.len());
                 for cap in captured {
                     self.u32(cap.0 as u32);
                 }
                 self.bool(op.always_empty_step());
-                let chain = op.inner_chain_layout();
-                self.len(chain.len());
-                for step_layout in chain {
-                    match step_layout {
-                        InnerStepLayout::Filter => self.u8(0),
-                        InnerStepLayout::Project => self.u8(1),
-                        InnerStepLayout::Join {
-                            join_idx,
-                            captured_idx,
-                            self_is_left,
-                            kind,
-                        } => {
-                            self.u8(2);
-                            self.u32(join_idx);
-                            self.u32(captured_idx);
-                            self.bool(self_is_left);
-                            self.join_kind(kind);
-                        }
-                    }
+                // Nodes encode expressions and join kinds. Also bind each
+                // physical trace ordinal to its variant and input positions.
+                for word in op.feedback_layout() {
+                    self.u32(word);
                 }
             }
             RelNode::RecursiveOutput {

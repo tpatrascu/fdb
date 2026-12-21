@@ -24,9 +24,9 @@ use crate::exec::telemetry::{ExecutionProgress, RecursionProgress};
 use crate::exec::{AtomicExecutionStats, ExecutionConfig, ExecutionStats};
 use crate::sql::SqlResult;
 use crate::sql::binder::{
-    BoundAlterDatabaseCdc, BoundCdcDbOption, BoundConflictAction, BoundConflictTarget,
-    BoundOnConflict, BoundRetentionAction, BoundRetentionFieldUpdate, BoundReturning,
-    BoundSetValue,
+    BoundAlterDatabaseCdc, BoundCdcDbOption, BoundConflictAction, BoundConflictTarget, BoundMerge,
+    BoundMergeAction, BoundOnConflict, BoundRetentionAction, BoundRetentionFieldUpdate,
+    BoundReturning, BoundSetValue, MergeWhen,
 };
 use crate::sql::expr::{BoundExpr, eval_expr, eval_predicate};
 use crate::sql::planner::PhysicalPlan;
@@ -1435,7 +1435,8 @@ fn execute_plan_inner(
         | PhysicalPlan::JoinUpdate { .. }
         | PhysicalPlan::PointDelete { .. }
         | PhysicalPlan::ScanDelete { .. }
-        | PhysicalPlan::JoinDelete { .. } => {
+        | PhysicalPlan::JoinDelete { .. }
+        | PhysicalPlan::Merge { .. } => {
             if let Some(txn) = active_txn.as_mut() {
                 txn.write_statement(|txn| {
                     execute_write_plan(db, txn, settings, plan, params, last_stats)
@@ -2351,8 +2352,140 @@ fn execute_write_plan(
                 })
             }
         }
+        PhysicalPlan::Merge { merge, plan } => {
+            let (rows, stats) = run_pipeline_to_rows(db, txn, settings, plan, params)?;
+            *last_stats = stats;
+            execute_merge(txn, merge, rows, params)
+        }
         _ => unreachable!(),
     }
+}
+
+/// Pick the action for every joined row, then apply the actions in row order. `rows` is the
+/// complete join, so no action can see the effect of another.
+fn execute_merge(
+    txn: &mut OwnedTransaction,
+    merge: &BoundMerge,
+    rows: Vec<Vec<Value>>,
+    params: &[Value],
+) -> Result<SqlResult> {
+    enum Write {
+        Insert(Vec<Value>),
+        Update(RowId, Vec<(usize, Value)>),
+        Delete(RowId),
+    }
+    let schema = &merge.schema;
+    let row_id_slot = merge.target_offset + schema.columns.len();
+    let mut changed = HashSet::new();
+    let mut writes = Vec::with_capacity(rows.len());
+    for row in rows {
+        if row.len() != 1 + merge.ref_cols.len() {
+            return Err(Error::SqlExec(format!(
+                "MERGE row has {} columns, expected {}",
+                row.len(),
+                1 + merge.ref_cols.len()
+            )));
+        }
+        let mut full = vec![Value::Null; merge.scope_width];
+        let mut values = row.into_iter();
+        full[row_id_slot] = values.next().unwrap_or(Value::Null);
+        for (&col, value) in merge.ref_cols.iter().zip(values) {
+            full[col] = value;
+        }
+        let row_id = match &full[row_id_slot] {
+            Value::Null => None,
+            Value::UInt64(id) => Some(RowId(*id)),
+            other => {
+                return Err(Error::SqlExec(format!(
+                    "MERGE _row_id column is {}, expected UINT64",
+                    other.type_name()
+                )));
+            }
+        };
+        let has_source = merge
+            .source_marker
+            .is_none_or(|marker| !matches!(full[marker], Value::Null));
+        let when = match (row_id, has_source) {
+            (None, _) => MergeWhen::NotMatchedByTarget,
+            (Some(_), true) => MergeWhen::Matched,
+            (Some(_), false) => MergeWhen::NotMatchedBySource,
+        };
+        let mut chosen = None;
+        for clause in merge.clauses.iter().filter(|c| c.when == when) {
+            let applies = match &clause.predicate {
+                Some(p) => eval_predicate(p, &full, params)?,
+                None => true,
+            };
+            if applies {
+                chosen = Some(&clause.action);
+                break;
+            }
+        }
+        let write = match (chosen, row_id) {
+            (None | Some(BoundMergeAction::DoNothing), _) => continue,
+            (Some(BoundMergeAction::Insert(exprs)), _) => {
+                let mut values = Vec::with_capacity(exprs.len());
+                for (expr, col) in exprs.iter().zip(&schema.columns) {
+                    let value = match expr {
+                        Some(e) => coerce_value(eval_expr(e, &full, params)?, col.data_type)?,
+                        None => col.default.clone().unwrap_or(Value::Null),
+                    };
+                    value.validate_for_column(col)?;
+                    values.push(value);
+                }
+                Write::Insert(values)
+            }
+            (Some(BoundMergeAction::Update(sets)), Some(id)) => {
+                Write::Update(id, eval_assignments(schema, sets, &full, params)?)
+            }
+            (Some(BoundMergeAction::Delete), Some(id)) => Write::Delete(id),
+            (Some(_), None) => {
+                return Err(Error::SqlExec(
+                    "MERGE action needs a target row that does not exist".into(),
+                ));
+            }
+        };
+        if let Write::Update(id, _) | Write::Delete(id) = &write
+            && !changed.insert(*id)
+        {
+            return Err(Error::SqlExec(
+                "MERGE command cannot affect row a second time: more than one source row matches it"
+                    .into(),
+            ));
+        }
+        writes.push((write, full));
+    }
+
+    let mut affected = 0u64;
+    let mut ret_rows = Vec::new();
+    for (write, mut full) in writes {
+        let done = match write {
+            Write::Insert(values) => {
+                if merge.returning.is_some() {
+                    full[merge.target_offset..row_id_slot].clone_from_slice(&values);
+                }
+                full[row_id_slot] = Value::UInt64(txn.insert(merge.table_id, values)?.0);
+                true
+            }
+            Write::Update(id, updates) => {
+                let done = txn.update(merge.table_id, id, &updates)?;
+                for (col, value) in updates {
+                    full[merge.target_offset + col] = value;
+                }
+                done
+            }
+            Write::Delete(id) => txn.delete(merge.table_id, id)?,
+        };
+        if !done {
+            continue;
+        }
+        affected += 1;
+        if let Some(ret) = &merge.returning {
+            let out = ret.exprs.iter().map(|e| eval_expr(e, &full, params));
+            ret_rows.push(out.collect::<Result<Vec<_>>>()?);
+        }
+    }
+    finish_dml_result(affected, merge.returning.as_ref(), ret_rows)
 }
 
 #[allow(clippy::too_many_arguments)]

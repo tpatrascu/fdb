@@ -52,16 +52,13 @@ impl ReplayFrame {
         Ok(())
     }
 
-    fn value(
-        &mut self,
+    /// First and last row of the frame of row `pos`, or `None` if it is empty.
+    fn bounds(
         wf: &VecWindowFunc,
         pos: usize,
-        replay: &mut SpilledWindowRows<'_>,
-        ctx: &ExecContext<'_>,
-    ) -> Result<Value> {
-        use WindowFrameBoundSpec::*;
-        use WindowFuncKind::*;
-        let bounds = if wf.frame.has_range_offset() {
+        replay: &SpilledWindowRows<'_>,
+    ) -> Option<(usize, usize)> {
+        if wf.frame.has_range_offset() {
             replay.ranges[&wf.frame].1.bounds
         } else {
             resolve_frame_bounds(
@@ -71,8 +68,19 @@ impl ReplayFrame {
                 replay.peer.start,
                 replay.peer.end.saturating_sub(1),
             )
-        };
-        let Some((lo, hi)) = bounds else {
+        }
+    }
+
+    fn value(
+        &mut self,
+        wf: &VecWindowFunc,
+        pos: usize,
+        replay: &mut SpilledWindowRows<'_>,
+        ctx: &ExecContext<'_>,
+    ) -> Result<Value> {
+        use WindowFrameBoundSpec::*;
+        use WindowFuncKind::*;
+        let Some((lo, hi)) = Self::bounds(wf, pos, replay) else {
             return Ok(if matches!(wf.func, CountStar | Count) {
                 Value::Int64(0)
             } else {
@@ -151,19 +159,37 @@ impl ReplayFrame {
     pub(super) fn emit(
         &mut self,
         wf: &VecWindowFunc,
-        range: std::ops::Range<usize>,
+        rows: &RecordBatch,
+        start: usize,
         replay: &mut SpilledWindowRows<'_>,
         ctx: &ExecContext<'_>,
         output: &mut MemoryReservation,
     ) -> Result<ArrayRef> {
         let mut work = ctx.reserve_memory("window_replay_values");
-        work.try_grow(range.len().saturating_mul(size_of::<Value>()))?;
-        let mut values = Vec::with_capacity(range.len());
-        for pos in range {
+        work.try_grow(rows.num_rows().saturating_mul(size_of::<Value>()))?;
+        let mut values = Vec::with_capacity(rows.num_rows());
+        let nth = match wf.func {
+            WindowFuncKind::NthValue => Some(wf.args[1].eval(rows, ctx.params)?),
+            _ => None,
+        };
+        for row in 0..rows.num_rows() {
+            let pos = start + row;
             if ctx.is_cancelled() {
                 return Err(Error::Cancelled);
             }
-            let value = self.value(wf, pos, replay, ctx)?;
+            let value = match &nth {
+                Some(n) => {
+                    let (lo, hi) = Self::bounds(wf, pos, replay).unwrap_or((1, 0));
+                    match nth_target(n.value_at(row)?, lo, hi)? {
+                        Some(target) => {
+                            let (batch, row) = replay.block_at(target, ctx)?;
+                            eval_window_row(wf, batch, row, ctx.params)?
+                        }
+                        None => Value::Null,
+                    }
+                }
+                None => self.value(wf, pos, replay, ctx)?,
+            };
             work.try_grow(value_payload_bytes(&value))?;
             values.push(value);
         }

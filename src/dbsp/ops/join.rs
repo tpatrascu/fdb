@@ -331,6 +331,23 @@ fn build_left_null_padded_batch(
     RecordBatch::try_new(Arc::clone(output_schema), cols).map_err(Into::into)
 }
 
+fn build_right_null_padded_batch(
+    output: &SchemaRef,
+    right: &RecordBatch,
+    left: &SchemaRef,
+) -> Result<RecordBatch> {
+    if output.fields().is_empty() {
+        return zero_col_record_batch(Arc::clone(output), right.num_rows());
+    }
+    let mut cols = left
+        .fields()
+        .iter()
+        .map(|f| new_null_array(f.data_type(), right.num_rows()))
+        .collect::<Vec<_>>();
+    cols.extend_from_slice(right.columns());
+    Ok(RecordBatch::try_new(Arc::clone(output), cols)?)
+}
+
 /// Stream a tiled inner/cross join of `probe_snap` against `build_snap` into `consolidator`.
 ///
 /// Rows whose prefix equals `[JOIN_NULL_SENTINEL]` are skipped automatically.
@@ -744,7 +761,7 @@ impl<'a> DistinctPrefixIter<'a> {
 
 /// Schema for the per-join-prefix right match-count spine used by residual-free
 /// `Left`, `Semi`, and `Anti` joins (`F-022`).
-fn right_count_schema() -> SchemaRef {
+pub(super) fn right_count_schema() -> SchemaRef {
     Arc::new(Schema::new(vec![Field::new(
         "join_prefix",
         ArrowDataType::BinaryView,
@@ -764,7 +781,7 @@ fn encode_right_count_key(prefix: &[u8], out: &mut Vec<u8>) {
 /// Stage `O(|ΔR|)` per-prefix right-weight deltas into `rc_spine` from `staged_right_snap`
 /// (which is already sorted by join-key prefix), using `validate_final_i64 = false` so split
 /// pieces represent arbitrary `i128` net match counts across any prefix cardinality.
-fn prepare_right_count_update(
+pub(super) fn prepare_right_count_update(
     rc_spine: &ColumnarSpine,
     staged_right_snap: &SpineSnapshot,
     keys: &JoinKeySpec,
@@ -857,6 +874,9 @@ fn prepare_right_count_update(
                 continue;
             }
             let prefix = keys.extract_prefix(enc.key_at(row))?;
+            if !keys.is_empty() && prefix == [JOIN_NULL_SENTINEL] {
+                continue;
+            }
             if cur_prefix.as_deref() == Some(prefix) {
                 cur_sum = cur_sum
                     .checked_add(w)
@@ -910,6 +930,7 @@ fn prepare_right_count_update(
 
 #[allow(clippy::too_many_arguments)]
 fn eval_residual_tile_matches(
+    reverse: bool,
     joined_schema: &SchemaRef,
     left_rb: &RecordBatch,
     right_rb: &RecordBatch,
@@ -936,6 +957,7 @@ fn eval_residual_tile_matches(
                     break;
                 }
                 eval_residual_tile_matches(
+                    reverse,
                     joined_schema,
                     left_rb,
                     right_rb,
@@ -953,7 +975,11 @@ fn eval_residual_tile_matches(
         // A refused single pair fails before anything is gathered.
         Err(err) => return Err(err),
     }
-    let joined = build_joined_batch(joined_schema, left_rb, right_rb, l_idx, r_idx)?;
+    let joined = if reverse {
+        build_joined_batch(joined_schema, right_rb, left_rb, r_idx, l_idx)?
+    } else {
+        build_joined_batch(joined_schema, left_rb, right_rb, l_idx, r_idx)?
+    };
     tile_res.resize(record_batch_memory_bytes(&joined))?;
     let hits = eval_residual_mask(&joined, residual)?;
     match hits {
@@ -984,6 +1010,7 @@ fn eval_residual_tile_matches(
 /// `right_snap` under `prefix` and `residual`.
 #[allow(clippy::too_many_arguments)]
 fn compute_left_batch_residual_matches(
+    reverse: bool,
     left_rb: &RecordBatch,
     right_snap: &SpineSnapshot,
     prefix: &[u8],
@@ -1046,6 +1073,7 @@ fn compute_left_batch_residual_matches(
                     && tile_est_bytes.saturating_add(pair_bytes) > tile_byte_cap
                 {
                     eval_residual_tile_matches(
+                        reverse,
                         joined_schema,
                         left_rb,
                         &rb.batch,
@@ -1069,6 +1097,7 @@ fn compute_left_batch_residual_matches(
                 tile_est_bytes = tile_est_bytes.saturating_add(pair_bytes);
                 if l_idx_buf.len() >= tile_limit || tile_est_bytes >= tile_byte_cap {
                     eval_residual_tile_matches(
+                        reverse,
                         joined_schema,
                         left_rb,
                         &rb.batch,
@@ -1094,6 +1123,7 @@ fn compute_left_batch_residual_matches(
         }
         if !l_idx_buf.is_empty() {
             eval_residual_tile_matches(
+                reverse,
                 joined_schema,
                 left_rb,
                 &rb.batch,
@@ -1121,13 +1151,14 @@ pub struct PreparedJoinStep {
     left_update: PreparedSpineUpdate,
     right_update: PreparedSpineUpdate,
     right_count_update: Option<PreparedSpineUpdate>,
+    left_count_update: Option<PreparedSpineUpdate>,
     out_delta: SpineSnapshot,
 }
 
 impl PreparedJoinStep {
     /// Maximum retired spine owners pushed by any join operator's `apply_prepared_into`
-    /// (`left_spine`, `right_spine`, and optional `right_count_spine`).
-    pub const RETIRED_SPINE_COUNT: usize = 3;
+    /// (`left_spine`, `right_spine`, and optional count spines).
+    pub const RETIRED_SPINE_COUNT: usize = 4;
 
     #[inline]
     pub fn out_delta(&self) -> &SpineSnapshot {
@@ -1139,6 +1170,11 @@ impl PreparedJoinStep {
         self.left_update
             .added_compactions()
             .saturating_add(self.right_update.added_compactions())
+            .saturating_add(
+                self.left_count_update
+                    .as_ref()
+                    .map_or(0, PreparedSpineUpdate::added_compactions),
+            )
             .saturating_add(
                 self.right_count_update
                     .as_ref()
@@ -1245,6 +1281,7 @@ impl SpineBilinearJoinOp {
                     .right_spine
                     .prepare_delta(&ExecBatch::empty(Arc::clone(self.right_spine.schema())))?,
                 right_count_update: None,
+                left_count_update: None,
                 out_delta: factory.empty_snapshot(Arc::clone(&self.output_schema)),
             });
         }
@@ -1311,6 +1348,7 @@ impl SpineBilinearJoinOp {
             left_update,
             right_update,
             right_count_update: None,
+            left_count_update: None,
             out_delta,
         })
     }
@@ -1356,6 +1394,7 @@ impl SpineBilinearJoinOp {
 enum LeftTransitionMode {
     /// Emit `(l, NULL_R)` when unmatched (`!matched`). Also includes inner join pairs.
     LeftOuter,
+    RightOuter,
     /// Emit `l` when matched (`matched`).
     Semi,
     /// Emit `l` when unmatched (`!matched`).
@@ -1381,6 +1420,10 @@ fn push_left_rows_delta(
         return Ok(());
     }
     match mode {
+        LeftTransitionMode::RightOuter => {
+            let padded = build_right_null_padded_batch(output_schema, left_rb, right_schema)?;
+            consolidator.push_wide_weighted_batch(padded, weights)
+        }
         LeftTransitionMode::LeftOuter => {
             let padded = build_left_null_padded_batch(output_schema, left_rb, right_schema)?;
             consolidator.push_wide_weighted_batch(padded, weights)
@@ -1391,6 +1434,81 @@ fn push_left_rows_delta(
     }
 }
 
+/// A preserved recursive input X contributes ΔX * emit(E_new) plus
+/// X_old * (emit(E_new) - emit(E_old)). The caller supplies one keyed batch
+/// of either ΔX or X_old, stripping the round prefix from the latter.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn emit_feedback_matches(
+    kind: JoinKind,
+    keys: &JoinKeySpec,
+    residual: &[VecExpr],
+    joined: &SchemaRef,
+    batch: &ExecBatch,
+    encoded: &crate::exec::spill::OwnedEncodedKeys,
+    skip: usize,
+    old: Option<(&SpineSnapshot, Option<&SpineSnapshot>)>,
+    new: (&SpineSnapshot, Option<&SpineSnapshot>),
+    factory: &SpineFactory,
+    cons: &mut DeltaConsolidator,
+) -> Result<()> {
+    let mode = match kind {
+        JoinKind::Left => LeftTransitionMode::LeftOuter,
+        JoinKind::Semi => LeftTransitionMode::Semi,
+        JoinKind::Anti => LeftTransitionMode::Anti,
+        _ => unreachable!(),
+    };
+    let mut start = 0;
+    let mut count_key = Vec::new();
+    let mut weights = Vec::with_capacity(batch.num_rows());
+    while start < batch.num_rows() {
+        let prefix = keys.extract_prefix(&encoded.key_at(start)[skip..])?;
+        let mut end = start + 1;
+        while end < batch.num_rows() && keys.extract_prefix(&encoded.key_at(end)[skip..])? == prefix
+        {
+            end += 1;
+        }
+        let rows = batch.batch.slice(start, end - start);
+        let mut matches =
+            |(side, counts): (&SpineSnapshot, Option<&SpineSnapshot>)| -> Result<Vec<bool>> {
+                if !keys.is_empty() && prefix == [JOIN_NULL_SENTINEL] {
+                    return Ok(vec![false; end - start]);
+                }
+                if let Some(counts) = counts {
+                    encode_right_count_key(prefix, &mut count_key);
+                    return Ok(vec![
+                        counts.weight_probe().get_weight(&count_key)? > 0;
+                        end - start
+                    ]);
+                }
+                compute_left_batch_residual_matches(
+                    false,
+                    &rows,
+                    side,
+                    prefix,
+                    keys.is_empty(),
+                    residual,
+                    joined,
+                    factory.target_batch_size,
+                    &factory.memory,
+                    factory.cancelled(),
+                )
+            };
+        let after = matches(new)?;
+        let before = old.map(matches).transpose()?;
+        for (i, &hit) in after.iter().enumerate() {
+            let emit = mode.emit_when_matched();
+            let sign =
+                i128::from(hit == emit) - i128::from(before.as_ref().is_some_and(|b| b[i] == emit));
+            weights.push(sign * i128::from(batch.weights_slice().map_or(1, |w| w[start + i])));
+        }
+        start = end;
+    }
+    if weights.iter().any(|&w| w != 0) {
+        push_left_rows_delta(mode, &batch.batch, &weights, joined, new.0.schema(), cons)?;
+    }
+    Ok(())
+}
+
 /// Core shared preparation engine for `Left`, `Semi`, and `Anti` joins.
 #[allow(clippy::too_many_arguments)]
 fn prepare_match_transition_join(
@@ -1398,6 +1516,8 @@ fn prepare_match_transition_join(
     left_spine: &ColumnarSpine,
     right_spine: &ColumnarSpine,
     right_count_spine: Option<&ColumnarSpine>,
+    full: bool,
+    left_count_spine: Option<&ColumnarSpine>,
     keys: &JoinKeySpec,
     residual: &[VecExpr],
     joined_schema: &SchemaRef,
@@ -1417,6 +1537,7 @@ fn prepare_match_transition_join(
             right_update: right_spine
                 .prepare_delta(&ExecBatch::empty(Arc::clone(right_spine.schema())))?,
             right_count_update,
+            left_count_update: left_count_spine.map(ColumnarSpine::noop_update),
             out_delta: factory.empty_snapshot(Arc::clone(output_schema)),
         });
     }
@@ -1429,7 +1550,7 @@ fn prepare_match_transition_join(
         })?;
     let (staged_right_runs, staged_right_snap) = right_spine
         .stage_snapshot_with_keys(d_right, |eb| {
-            encode_join_side_keys(eb, &keys.right_exprs, &keys.null_safe, expected, false)
+            encode_join_side_keys(eb, &keys.right_exprs, &keys.null_safe, expected, full)
         })?;
 
     let old_left_snap = left_spine.snapshot();
@@ -1439,25 +1560,7 @@ fn prepare_match_transition_join(
     let new_left_snap = left_update.snapshot();
     let new_right_snap = right_update.snapshot();
 
-    let (old_rc_snap, right_count_update, new_rc_snap) = match right_count_spine {
-        Some(rc) => {
-            let old_rc = rc.snapshot();
-            let upd = prepare_right_count_update(
-                rc,
-                &staged_right_snap,
-                keys,
-                factory.target_batch_size,
-                factory.cancelled(),
-            )?;
-            let new_rc = upd.snapshot();
-            (Some(old_rc), Some(upd), Some(new_rc))
-        }
-        None => (None, None, None),
-    };
-
     let mut consolidator = factory.create_temp_consolidator(Arc::clone(output_schema));
-    let right_schema = right_spine.schema();
-    let emit_when_matched = mode.emit_when_matched();
 
     // For LeftOuter, emit exact inner bilinear pairs first.
     if mode == LeftTransitionMode::LeftOuter {
@@ -1475,10 +1578,92 @@ fn prepare_match_transition_join(
         )?;
     }
 
+    let right_count_update = emit_transitions(
+        mode,
+        right_count_spine,
+        keys,
+        residual,
+        joined_schema,
+        output_schema,
+        &staged_left_snap,
+        &old_left_snap,
+        &new_left_snap,
+        &staged_right_snap,
+        &old_right_snap,
+        &new_right_snap,
+        factory,
+        &mut consolidator,
+    )?;
+    let left_count_update = if full {
+        emit_transitions(
+            LeftTransitionMode::RightOuter,
+            left_count_spine,
+            keys,
+            residual,
+            joined_schema,
+            output_schema,
+            &staged_right_snap,
+            &old_right_snap,
+            &new_right_snap,
+            &staged_left_snap,
+            &old_left_snap,
+            &new_left_snap,
+            factory,
+            &mut consolidator,
+        )?
+    } else {
+        None
+    };
+    let out_delta = consolidator.finish()?;
+    Ok(PreparedJoinStep {
+        left_update,
+        right_update,
+        right_count_update,
+        left_count_update,
+        out_delta,
+    })
+}
+
+/// Run once per preserved side. In the reverse pass the probe is the SQL right
+/// row, but residual expressions and padded output still use SQL column order.
+#[allow(clippy::too_many_arguments)]
+fn emit_transitions(
+    mode: LeftTransitionMode,
+    right_count_spine: Option<&ColumnarSpine>,
+    keys: &JoinKeySpec,
+    residual: &[VecExpr],
+    joined_schema: &SchemaRef,
+    output_schema: &SchemaRef,
+    staged_left_snap: &SpineSnapshot,
+    old_left_snap: &SpineSnapshot,
+    new_left_snap: &SpineSnapshot,
+    staged_right_snap: &SpineSnapshot,
+    old_right_snap: &SpineSnapshot,
+    new_right_snap: &SpineSnapshot,
+    factory: &SpineFactory,
+    consolidator: &mut DeltaConsolidator,
+) -> Result<Option<PreparedSpineUpdate>> {
+    let right_schema = old_right_snap.schema();
+    let emit_when_matched = mode.emit_when_matched();
+    let old_rc_snap = right_count_spine.map(ColumnarSpine::snapshot);
+    let right_count_update = right_count_spine
+        .map(|rc| {
+            prepare_right_count_update(
+                rc,
+                staged_right_snap,
+                keys,
+                factory.target_batch_size,
+                factory.cancelled(),
+            )
+        })
+        .transpose()?;
+    let new_rc_snap = right_count_update
+        .as_ref()
+        .map(PreparedSpineUpdate::snapshot);
     // Merge-walk distinct touched join-key prefixes across `staged_left_snap` and `staged_right_snap`.
     let cancelled = factory.cancelled();
-    let mut left_prefixes = DistinctPrefixIter::new(&staged_left_snap, keys, cancelled)?;
-    let mut right_prefixes = DistinctPrefixIter::new(&staged_right_snap, keys, cancelled)?;
+    let mut left_prefixes = DistinctPrefixIter::new(staged_left_snap, keys, cancelled)?;
+    let mut right_prefixes = DistinctPrefixIter::new(staged_right_snap, keys, cancelled)?;
     let mut next_lp = left_prefixes.next_prefix()?;
     let mut next_rp = right_prefixes.next_prefix()?;
 
@@ -1514,13 +1699,13 @@ fn prepare_match_transition_join(
             if !emit_when_matched {
                 emit_left_delta_exact_positive_change(
                     mode,
-                    &staged_left_snap,
+                    staged_left_snap,
                     &mut old_left_probe,
                     &prefix,
                     false,
                     output_schema,
                     right_schema,
-                    &mut consolidator,
+                    consolidator,
                     factory.cancelled(),
                 )?;
             }
@@ -1550,13 +1735,13 @@ fn prepare_match_transition_join(
                 if left_touched && new_matched == emit_when_matched {
                     emit_left_delta_exact_positive_change(
                         mode,
-                        &staged_left_snap,
+                        staged_left_snap,
                         &mut old_left_probe,
                         &prefix,
                         keys.is_empty(),
                         output_schema,
                         right_schema,
-                        &mut consolidator,
+                        consolidator,
                         factory.cancelled(),
                     )?;
                 }
@@ -1564,26 +1749,26 @@ fn prepare_match_transition_join(
                 // Transitioned from not-emitting -> emitting: emit +w for all positive rows in new_left[prefix].
                 emit_all_positive_left_under_prefix(
                     mode,
-                    &new_left_snap,
+                    new_left_snap,
                     &prefix,
                     keys.is_empty(),
                     1,
                     output_schema,
                     right_schema,
-                    &mut consolidator,
+                    consolidator,
                     factory.cancelled(),
                 )?;
             } else {
                 // Transitioned from emitting -> not-emitting: emit -w for all positive rows in old_left[prefix].
                 emit_all_positive_left_under_prefix(
                     mode,
-                    &old_left_snap,
+                    old_left_snap,
                     &prefix,
                     keys.is_empty(),
                     -1,
                     output_schema,
                     right_schema,
-                    &mut consolidator,
+                    consolidator,
                     factory.cancelled(),
                 )?;
             }
@@ -1602,8 +1787,9 @@ fn prepare_match_transition_join(
                         continue;
                     }
                     let matched = compute_left_batch_residual_matches(
+                        mode == LeftTransitionMode::RightOuter,
                         &eb.batch,
-                        &old_right_snap,
+                        old_right_snap,
                         &prefix,
                         keys.is_empty(),
                         residual,
@@ -1638,15 +1824,15 @@ fn prepare_match_transition_join(
                             &out_ws,
                             output_schema,
                             right_schema,
-                            &mut consolidator,
+                            consolidator,
                         )?;
                     }
                 }
             } else {
                 // Both old and new right sets may differ: retract old emitting rows, insert new emitting rows.
                 for (sign, left_snap, right_snap) in [
-                    (-1i128, &old_left_snap, &old_right_snap),
-                    (1i128, &new_left_snap, &new_right_snap),
+                    (-1i128, old_left_snap, old_right_snap),
+                    (1i128, new_left_snap, new_right_snap),
                 ] {
                     if left_snap.is_physically_empty() {
                         continue;
@@ -1662,6 +1848,7 @@ fn prepare_match_transition_join(
                             continue;
                         }
                         let matched = compute_left_batch_residual_matches(
+                            mode == LeftTransitionMode::RightOuter,
                             &eb.batch,
                             right_snap,
                             &prefix,
@@ -1691,7 +1878,7 @@ fn prepare_match_transition_join(
                                 &out_ws,
                                 output_schema,
                                 right_schema,
-                                &mut consolidator,
+                                consolidator,
                             )?;
                         }
                     }
@@ -1706,13 +1893,7 @@ fn prepare_match_transition_join(
     drop(left_prefixes);
     drop(right_prefixes);
 
-    let out_delta = consolidator.finish()?;
-    Ok(PreparedJoinStep {
-        left_update,
-        right_update,
-        right_count_update,
-        out_delta,
-    })
+    Ok(right_count_update)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1822,6 +2003,8 @@ fn emit_all_positive_left_under_prefix(
 // ============================================================================
 
 pub struct SpineOuterJoinOp {
+    full: bool,
+    left_count_spine: Option<ColumnarSpine>,
     keys: JoinKeySpec,
     residual: Vec<VecExpr>,
     output_schema: SchemaRef,
@@ -1842,6 +2025,11 @@ impl StateSlots for SpineOuterJoinOp {
                 .iter()
                 .map(|s| (SlotRole::JoinRightCount, None, s)),
         );
+        out.extend(
+            self.left_count_spine
+                .iter()
+                .map(|s| (SlotRole::JoinLeftCount, None, s)),
+        );
         out
     }
 
@@ -1854,6 +2042,11 @@ impl StateSlots for SpineOuterJoinOp {
             self.right_count_spine
                 .iter_mut()
                 .map(|s| (SlotRole::JoinRightCount, None, s)),
+        );
+        out.extend(
+            self.left_count_spine
+                .iter_mut()
+                .map(|s| (SlotRole::JoinLeftCount, None, s)),
         );
         out
     }
@@ -1892,12 +2085,31 @@ impl SpineOuterJoinOp {
             None
         };
         Self {
+            full: false,
+            left_count_spine: None,
             keys,
             residual,
             output_schema,
             left_spine,
             right_spine,
             right_count_spine,
+        }
+    }
+
+    pub(crate) fn preserve_right(mut self, factory: &SpineFactory) -> Result<Self> {
+        self.full = true;
+        if self.residual.is_empty() {
+            self.left_count_spine =
+                Some(factory.create_spine(right_count_schema(), SpineKeySpec::FullRow)?);
+        }
+        Ok(self)
+    }
+
+    pub fn kind(&self) -> JoinKind {
+        if self.full {
+            JoinKind::Full
+        } else {
+            JoinKind::Left
         }
     }
 
@@ -1912,6 +2124,8 @@ impl SpineOuterJoinOp {
             &self.left_spine,
             &self.right_spine,
             self.right_count_spine.as_ref(),
+            self.full,
+            self.left_count_spine.as_ref(),
             &self.keys,
             &self.residual,
             &self.output_schema,
@@ -1945,6 +2159,9 @@ impl SpineOuterJoinOp {
         {
             retired.push(rc_spine.apply_prepared(rc_upd));
         }
+        if let (Some(spine), Some(update)) = (&mut self.left_count_spine, step.left_count_update) {
+            retired.push(spine.apply_prepared(update));
+        }
         step.out_delta
     }
 
@@ -1957,6 +2174,9 @@ impl SpineOuterJoinOp {
     }
 
     pub fn flush_to_disk(&mut self, sync_data: bool) -> Result<()> {
+        if let Some(spine) = &mut self.left_count_spine {
+            spine.flush_all_to_disk(sync_data)?;
+        }
         let _ = self.left_spine.flush_all_to_disk(sync_data)?;
         let _ = self.right_spine.flush_all_to_disk(sync_data)?;
         if let Some(ref mut rc_spine) = self.right_count_spine {
@@ -2066,6 +2286,8 @@ impl SpineSemiJoinOp {
             &self.left_spine,
             &self.right_spine,
             self.right_count_spine.as_ref(),
+            false,
+            None,
             &self.keys,
             &self.residual,
             &self.joined_schema,

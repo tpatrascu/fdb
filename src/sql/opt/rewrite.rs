@@ -615,11 +615,14 @@ fn expr_is_null_when_all_null(expr: &MirExpr, nullable_cols: &BTreeSet<ColId>) -
             | ScalarFunc::NullIf
             | ScalarFunc::MakeArray(_)
             | ScalarFunc::Hash64
+            | ScalarFunc::RowText
             | ScalarFunc::Random
             | ScalarFunc::SetSeed => false,
             ScalarFunc::ArrayCat
             | ScalarFunc::ArrayIndex
             | ScalarFunc::ArraySlice
+            | ScalarFunc::Ntile
+            | ScalarFunc::RowKey
             | ScalarFunc::ArrayLength
             | ScalarFunc::ArrayContainsAll
             | ScalarFunc::ArrayContainedBy
@@ -628,6 +631,8 @@ fn expr_is_null_when_all_null(expr: &MirExpr, nullable_cols: &BTreeSet<ColId>) -
                 .any(|a| expr_is_null_when_all_null(a, nullable_cols)),
             ScalarFunc::ArrayAppend
             | ScalarFunc::Cardinality
+            | ScalarFunc::ArrayDistinct
+            | ScalarFunc::ArraySort
             | ScalarFunc::ArrayPosition
             | ScalarFunc::ArrayContains => args
                 .first()
@@ -1990,6 +1995,9 @@ pub fn eliminate_redundant(
 fn replace_node_uses(graph: &mut PlanGraph, old: NodeId, new: NodeId) {
     if graph.root == old {
         graph.root = new;
+    }
+    if graph.materialized.remove(&old) {
+        graph.materialized.insert(new);
     }
     for nid in 0..graph.nodes.len() {
         if nid != old.0 as usize {

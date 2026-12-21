@@ -94,7 +94,7 @@ pub(super) fn build_partial_agg_schema(group_types: &[DataType], aggs: &[VecAggS
                     true,
                 ));
             }
-            AggKind::ArrayAgg | AggKind::StringAgg => {
+            AggKind::ArrayAgg | AggKind::StringAgg | AggKind::Variance { .. } | AggKind::Mode => {
                 fields.push(Field::new(
                     format!("a{i}_bag"),
                     DataType::VarBytes.to_arrow_type(),
@@ -210,6 +210,8 @@ impl ColAggAcc {
                 .saturating_add(s.args.replay_payload_bytes()),
             Self::ArrayAgg(s) => s.total_bytes,
             Self::StringAgg(s) => s.total_bytes,
+            Self::Variance(s) => s.payload_bytes_range(0, s.groups.len()),
+            Self::Mode(s) => s.total_bytes,
             _ => 0,
         }
     }
@@ -261,7 +263,15 @@ impl ColAggAcc {
                         )
                 }))
             }
-            Self::ArrayAgg(_) | Self::StringAgg(_) => {
+            Self::Variance(s) => {
+                let partials = batch.column(start);
+                let new = row_keys.new_keys(
+                    |key| group_of(key).is_some_and(|gid| s.groups[gid].is_some()),
+                    |row| partials.is_valid(row),
+                );
+                Ok(new.count().saturating_mul(size_of::<stat::Moments>()))
+            }
+            Self::ArrayAgg(_) | Self::StringAgg(_) | Self::Mode(_) => {
                 let col_arr = batch.column(start);
                 let mut total = 0usize;
                 for row in 0..batch.num_rows() {
@@ -324,6 +334,15 @@ impl ColAggAcc {
                 .saturating_add(s.group_bytes.capacity().saturating_mul(size_of::<usize>()))
                 .saturating_add(s.total_bytes),
             Self::Bits(s) => s.estimated_memory_bytes(),
+            Self::Variance(s) => s.estimated_memory_bytes(),
+            Self::Mode(s) => s
+                .groups
+                .capacity()
+                .saturating_mul(size_of::<
+                    std::collections::BTreeMap<crate::types::OrdValue, u64>,
+                >())
+                .saturating_add(s.group_bytes.capacity().saturating_mul(size_of::<usize>()))
+                .saturating_add(s.total_bytes),
         }
     }
 
@@ -390,6 +409,8 @@ impl ColAggAcc {
             Self::ArrayAgg(s) => out.push(s.partial_array_range(start, end)),
             Self::StringAgg(s) => out.push(s.partial_array_range(start, end)),
             Self::Bits(s) => out.push(s.arrow_array_range(start, end)),
+            Self::Variance(s) => out.push(s.partial_array_range(start, end)),
+            Self::Mode(s) => out.push(s.partial_array_range(start, end)),
         }
     }
 
@@ -414,6 +435,11 @@ impl ColAggAcc {
                 .copied()
                 .fold(0usize, usize::saturating_add),
             Self::StringAgg(s) => s.group_bytes[start..end]
+                .iter()
+                .copied()
+                .fold(0usize, usize::saturating_add),
+            Self::Variance(s) => s.payload_bytes_range(start, end),
+            Self::Mode(s) => s.group_bytes[start..end]
                 .iter()
                 .copied()
                 .fold(0usize, usize::saturating_add),
@@ -474,6 +500,8 @@ impl ColAggAcc {
             Self::ArrayAgg(s) => out.push(s.partial_array_range(0, s.groups.len())),
             Self::StringAgg(s) => out.push(s.partial_array_range(0, s.groups.len())),
             Self::Bits(s) => out.push(s.into_arrow_array()),
+            Self::Variance(s) => out.push(s.partial_array_range(0, s.groups.len())),
+            Self::Mode(s) => out.push(s.partial_array_range(0, s.groups.len())),
         }
     }
 
@@ -611,6 +639,14 @@ impl ColAggAcc {
                 let bits = batch.column(*col_cursor);
                 *col_cursor += 1;
                 state.update_from_array(bits.as_ref(), gids)?;
+            }
+            Self::Variance(state) => {
+                state.merge_partial_column(batch.column(*col_cursor).as_ref(), gids)?;
+                *col_cursor += 1;
+            }
+            Self::Mode(state) => {
+                state.merge_partial_column(batch.column(*col_cursor).as_ref(), gids)?;
+                *col_cursor += 1;
             }
         }
         Ok(())

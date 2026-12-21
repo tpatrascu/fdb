@@ -94,6 +94,8 @@ pub enum RecursionTermination {
     Fixpoint,
     /// `UNION ALL` or `USING KEY ... KEEP UNCHANGED`: a round produced no rows.
     EmptyFrontier,
+    /// `UNION ALL`: the rows returned so far satisfy the `LIMIT` of the only reader.
+    RowLimit,
 }
 
 impl std::fmt::Display for RecursionTermination {
@@ -101,6 +103,7 @@ impl std::fmt::Display for RecursionTermination {
         f.write_str(match self {
             Self::Fixpoint => "fixpoint",
             Self::EmptyFrontier => "empty frontier",
+            Self::RowLimit => "row limit",
         })
     }
 }

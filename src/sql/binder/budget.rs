@@ -444,6 +444,11 @@ pub(super) fn check_ast_expr_budget(root: &AstExpr) -> Result<()> {
                     stack.push((item, depth + 1));
                 }
             }
+            AstExpr::Tuple(items) => {
+                for item in items {
+                    stack.push((item, depth + 1));
+                }
+            }
             AstExpr::CompoundFieldAccess { root, access_chain } => {
                 for acc in access_chain {
                     match acc {

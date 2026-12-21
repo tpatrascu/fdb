@@ -6,10 +6,11 @@ use std::collections::{BTreeSet, HashMap};
 
 use crate::error::{Error, Result};
 use crate::sql::binder::{
-    BoundAsofMatch, BoundCte, BoundCycleSpec, BoundFrom, BoundJoin, BoundQuery,
-    BoundRecursiveGroup, BoundRecursiveMember, BoundRelation, BoundSelect, BoundSetExpr,
-    BoundSource, CteId, HirAggregate, HirExpr, HirOrderBy, HirWindowExpr, JoinKind, SetOpKind,
-    collect_hir_chain, fold_balanced_hir,
+    AggKind, BoundAsofMatch, BoundCte, BoundDistinctOn, BoundFrom, BoundJoin, BoundPathSpec,
+    BoundQuery, BoundRecursiveGroup, BoundRecursiveMember, BoundRelation, BoundSelect,
+    BoundSetExpr, BoundSource, CteId, HirAggregate, HirExpr, HirOrderBy, HirWindowExpr, JoinKind,
+    SetOpKind, TableFuncKind, WindowFrameBoundSpec, WindowFrameSpec, WindowFrameUnits,
+    WindowFuncKind, collect_hir_chain, fold_balanced_hir,
 };
 use crate::sql::expr::{BinaryOp, ScalarFunc, UnaryOp};
 use crate::sql::ir::{
@@ -27,8 +28,8 @@ pub fn lower_query(query: &BoundQuery) -> Result<PlanGraph> {
         graph: PlanGraph::new(),
         cte_map: HashMap::new(),
         ready: HashMap::new(),
-        active_cycle: None,
-        cycle_branch_path: None,
+        paths: HashMap::new(),
+        path_refs: HashMap::new(),
     };
     let (root, out_cols) = lowerer.lower_query_inner(query, &[])?;
     // `ready` is keyed by address. A leftover entry could match a later temporary.
@@ -42,15 +43,22 @@ type Lowered = (NodeId, Vec<ColId>);
 
 enum CteTarget {
     Normal(NodeId, Vec<ColId>),
-    RecursiveMember { group: NodeId, cte_id: CteId },
+    /// `AS NOT MATERIALIZED`: every reference gets its own copy of the plan.
+    Inline(NodeId, Vec<ColId>),
+    RecursiveMember {
+        group: NodeId,
+        cte_id: CteId,
+    },
 }
 
 struct Lowerer {
     ready: HashMap<*const BoundQuery, Lowered>,
     graph: PlanGraph,
     cte_map: HashMap<CteId, CteTarget>,
-    active_cycle: Option<(CteId, BoundCycleSpec)>,
-    cycle_branch_path: Option<(NodeId, ColId)>,
+    /// Recursive members with `SEARCH` / `CYCLE`.
+    paths: HashMap<CteId, BoundPathSpec>,
+    /// The self-reference of the step being lowered and its [`BoundPathSpec::columns`].
+    path_refs: HashMap<CteId, (NodeId, Vec<ColId>)>,
 }
 
 impl Lowerer {
@@ -222,9 +230,11 @@ impl Lowerer {
                         });
                         Ok((proj, out_cols))
                     }
-                    _ => Err(Error::SqlPlan(format!(
-                        "unsupported set operation ({op:?}, all={all})"
-                    ))),
+                    (SetOpKind::Except | SetOpKind::Intersect, true) => Ok(self.lower_bag_set_op(
+                        *op,
+                        [(l_node, l_cols), (r_node, r_cols)],
+                        out_cols,
+                    )),
                 }
             }
         }
@@ -352,8 +362,131 @@ impl Lowerer {
         if sel.distinct {
             cur_node = self.graph.add_node(RelNode::Distinct { input: cur_node });
         }
+        if let Some(on) = &sel.distinct_on {
+            cur_node = self.lower_distinct_on(cur_node, &out_cols, on);
+        }
 
         Ok((cur_node, out_cols))
+    }
+
+    /// `DISTINCT ON (k)` is `ROW_NUMBER() OVER (PARTITION BY k ORDER BY ...) = 1`.
+    fn lower_distinct_on(&mut self, input: NodeId, cols: &[ColId], on: &BoundDistinctOn) -> NodeId {
+        let rn = self.graph.mint_col("__distinct_on", DataType::Int64, false);
+        let window = self.graph.add_node(RelNode::Window {
+            input,
+            partition_by: on.keys.iter().map(|&i| MirExpr::Col(cols[i])).collect(),
+            order_by: on
+                .order
+                .iter()
+                .map(|&(i, asc, nulls_first)| OrderKey {
+                    expr: MirExpr::Col(cols[i]),
+                    asc,
+                    nulls_first,
+                })
+                .collect(),
+            funcs: vec![(
+                rn,
+                MirWindowExpr {
+                    func: WindowFuncKind::RowNumber,
+                    args: Vec::new(),
+                    frame: WindowFrameSpec {
+                        units: WindowFrameUnits::Rows,
+                        start: WindowFrameBoundSpec::UnboundedPreceding,
+                        end: WindowFrameBoundSpec::CurrentRow,
+                    },
+                    output_type: DataType::Int64,
+                    nullable: false,
+                },
+            )],
+        });
+        let first = self.graph.add_node(RelNode::Filter {
+            input: window,
+            predicates: vec![MirExpr::Binary {
+                left: Box::new(MirExpr::Col(rn)),
+                op: BinaryOp::Eq,
+                right: Box::new(MirExpr::Literal(Value::Int64(1))),
+            }],
+        });
+        self.graph.add_node(RelNode::Project {
+            input: first,
+            exprs: cols.iter().map(|&c| (c, MirExpr::Col(c))).collect(),
+        })
+    }
+
+    /// `INTERSECT ALL` and `EXCEPT ALL`: count each distinct row per branch, then repeat it
+    /// `LEAST(l, r)` or `l - r` times.
+    fn lower_bag_set_op(
+        &mut self,
+        op: SetOpKind,
+        branches: [Lowered; 2],
+        out_cols: Vec<ColId>,
+    ) -> Lowered {
+        let int = |n| MirExpr::Literal(Value::Int64(n));
+        let mut inputs = Vec::with_capacity(2);
+        for (side, (node, cols)) in branches.into_iter().enumerate() {
+            let mut exprs = Vec::with_capacity(cols.len() + 2);
+            for c in cols {
+                let ci = self.graph.col_info(c).clone();
+                let fresh = self.graph.mint_col(ci.name, ci.data_type, ci.nullable);
+                exprs.push((fresh, MirExpr::Col(c)));
+            }
+            for tag in 0..2 {
+                let c = self.graph.mint_col("__side", DataType::Int64, false);
+                exprs.push((c, int(i64::from(tag == side))));
+            }
+            inputs.push(self.graph.add_node(RelNode::Project { input: node, exprs }));
+        }
+        let tags = [0, 1].map(|_| self.graph.mint_col("__side", DataType::Int64, false));
+        let mut union_cols = out_cols.clone();
+        union_cols.extend(tags);
+        let union = self.graph.add_node(RelNode::UnionAll {
+            inputs,
+            output_cols: union_cols,
+        });
+        let counts = tags.map(|tag| {
+            let c = self.graph.mint_col("__count", DataType::Int64, true);
+            let agg = MirAggExpr {
+                kind: AggKind::Sum,
+                args: vec![MirExpr::Col(tag)],
+                filter: None,
+                distinct: false,
+                order_by: Vec::new(),
+                output_type: DataType::Int64,
+            };
+            (c, agg)
+        });
+        let [l, r] = [counts[0].0, counts[1].0].map(MirExpr::Col);
+        let grouped = self.graph.add_node(RelNode::Aggregate {
+            input: union,
+            group_by: out_cols.clone(),
+            aggs: counts.into(),
+        });
+        let copies = match op {
+            SetOpKind::Intersect => MirExpr::ScalarFunc {
+                func: ScalarFunc::Least,
+                args: vec![l, r],
+            },
+            _ => MirExpr::Binary {
+                left: Box::new(l),
+                op: BinaryOp::Sub,
+                right: Box::new(r),
+            },
+        };
+        let nth = self.graph.mint_col("__copy", DataType::Int64, false);
+        let repeated = self.graph.add_node(RelNode::TableFunc {
+            input: Some(grouped),
+            kind: TableFuncKind::GenerateSeries {
+                elem_type: DataType::Int64,
+                with_ordinality: false,
+            },
+            args: vec![int(1), copies],
+            output_cols: vec![nth],
+        });
+        let node = self.graph.add_node(RelNode::Project {
+            input: repeated,
+            exprs: out_cols.iter().map(|&c| (c, MirExpr::Col(c))).collect(),
+        });
+        (node, out_cols)
     }
 
     fn lower_from(
@@ -684,9 +817,26 @@ impl Lowerer {
                     )));
                 };
                 match target {
-                    CteTarget::Normal(cte_node, cte_cols) => {
-                        let cte_node = *cte_node;
-                        let cte_cols = cte_cols.clone();
+                    CteTarget::Normal(cte_node, cte_cols)
+                    | CteTarget::Inline(cte_node, cte_cols) => {
+                        let (mut cte_node, mut cte_cols) = (*cte_node, cte_cols.clone());
+                        if matches!(target, CteTarget::Inline(..)) {
+                            let shared = self
+                                .cte_map
+                                .values()
+                                .filter_map(|t| match t {
+                                    CteTarget::Normal(node, _) => Some(*node),
+                                    CteTarget::RecursiveMember { group, .. } => Some(*group),
+                                    CteTarget::Inline(..) => None,
+                                })
+                                .collect();
+                            (cte_node, cte_cols) = crate::sql::ir::inline::duplicate_subplan(
+                                &mut self.graph,
+                                cte_node,
+                                &cte_cols,
+                                &shared,
+                            );
+                        }
                         // Wrap shared CTE node with a consumer renaming Project to preserve SSA ColId uniqueness.
                         let mut out_ids = Vec::with_capacity(rel.columns.len());
                         let mut exprs = Vec::with_capacity(rel.columns.len());
@@ -732,30 +882,32 @@ impl Lowerer {
                     RecursiveSelfRole::Working
                 };
                 if matches!(role, RecursiveSelfRole::Working)
-                    && let Some((active_id, spec)) = self.active_cycle.as_ref()
-                    && active_id == cte_id
+                    && let Some(spec) = self.paths.get(cte_id)
                 {
-                    let mark_col = self.graph.mint_col(&spec.mark_col, spec.mark_type, false);
-                    let path_col = self.graph.mint_col(&spec.path_col, spec.path_type, false);
-                    let mut all_cols = base_cols.clone();
-                    all_cols.push(mark_col);
-                    all_cols.push(path_col);
-                    let self_node = self.graph.add_node(RelNode::RecursiveSelfRef {
+                    let added: Vec<_> = spec
+                        .columns()
+                        .iter()
+                        .map(|c| self.graph.mint_col(&c.name, c.data_type, c.nullable))
+                        .collect();
+                    let mut node = self.graph.add_node(RelNode::RecursiveSelfRef {
                         cte_id: *cte_id,
                         role,
-                        cols: all_cols,
+                        cols: [base_cols.as_slice(), added.as_slice()].concat(),
                     });
-                    let stop_pred = MirExpr::Binary {
-                        left: Box::new(MirExpr::Col(mark_col)),
-                        op: BinaryOp::Eq,
-                        right: Box::new(MirExpr::Literal(spec.default_val.clone())),
-                    };
-                    let filtered = self.graph.add_node(RelNode::Filter {
-                        input: self_node,
-                        predicates: vec![stop_pred],
-                    });
-                    self.cycle_branch_path = Some((filtered, path_col));
-                    return Ok((filtered, base_cols));
+                    if let Some(cycle) = &spec.cycle {
+                        // Do not extend a row that closed a cycle.
+                        let stop_pred = MirExpr::Binary {
+                            left: Box::new(MirExpr::Col(added[added.len() - 2])),
+                            op: BinaryOp::Eq,
+                            right: Box::new(MirExpr::Literal(cycle.default_val.clone())),
+                        };
+                        node = self.graph.add_node(RelNode::Filter {
+                            input: node,
+                            predicates: vec![stop_pred],
+                        });
+                    }
+                    self.path_refs.insert(*cte_id, (node, added));
+                    return Ok((node, base_cols));
                 }
                 let node = self.graph.add_node(RelNode::RecursiveSelfRef {
                     cte_id: *cte_id,
@@ -856,7 +1008,8 @@ impl Lowerer {
                     });
                 }
                 HirExpr::InSubquery {
-                    expr,
+                    exprs,
+                    op,
                     subquery,
                     negated,
                 } => {
@@ -866,45 +1019,49 @@ impl Lowerer {
                             predicates: std::mem::take(&mut plain_preds),
                         });
                     }
-                    let lhs_mir = self.lower_expr_with_subqueries(
-                        expr,
-                        &mut cur_node,
-                        cur_cols,
-                        outer_scopes,
-                    )?;
+                    let mut lhs = Vec::with_capacity(exprs.len());
+                    for e in exprs {
+                        lhs.push(self.lower_expr_with_subqueries(
+                            e,
+                            &mut cur_node,
+                            cur_cols,
+                            outer_scopes,
+                        )?);
+                    }
                     let mut child_outers = outer_scopes.to_vec();
                     child_outers.push(cur_cols.as_slice());
                     let (inner_node, inner_cols) =
                         self.lower_query_inner(subquery, &child_outers)?;
-                    let rhs_col = inner_cols[0];
-                    let eq_pred = MirExpr::Binary {
-                        left: Box::new(lhs_mir.clone()),
-                        op: BinaryOp::Eq,
-                        right: Box::new(MirExpr::Col(rhs_col)),
-                    };
-                    let match_pred = if *negated {
-                        // Null-aware NOT IN: match if `lhs = rhs OR lhs IS NULL OR rhs IS NULL`
-                        let lhs_nullable = self.mir_expr_nullable(&lhs_mir);
-                        let rhs_nullable = self.graph.col_info(rhs_col).nullable;
-                        let mut pred = eq_pred;
-                        if lhs_nullable {
-                            pred = MirExpr::Binary {
-                                left: Box::new(pred),
-                                op: BinaryOp::Or,
-                                right: Box::new(MirExpr::IsNull(Box::new(lhs_mir))),
+                    let rhs = &inner_cols[..lhs.len()];
+                    let mut match_pred = row_comparison(&lhs, *op, rhs);
+                    if *negated {
+                        // The row survives only if every comparison is FALSE, so a NULL
+                        // comparison also counts as a match.
+                        if let ([l], [r]) = (lhs.as_slice(), rhs) {
+                            let mut null_checks = Vec::new();
+                            if self.mir_expr_nullable(l) {
+                                null_checks.push(MirExpr::IsNull(Box::new(l.clone())));
+                            }
+                            if self.graph.col_info(*r).nullable {
+                                null_checks.push(MirExpr::IsNull(Box::new(MirExpr::Col(*r))));
+                            }
+                            for check in null_checks {
+                                match_pred = MirExpr::Binary {
+                                    left: Box::new(match_pred),
+                                    op: BinaryOp::Or,
+                                    right: Box::new(check),
+                                };
+                            }
+                        } else if lhs.iter().any(|l| self.mir_expr_nullable(l))
+                            || rhs.iter().any(|&r| self.graph.col_info(r).nullable)
+                        {
+                            match_pred = MirExpr::Binary {
+                                left: Box::new(match_pred),
+                                op: BinaryOp::IsDistinctFrom,
+                                right: Box::new(MirExpr::Literal(Value::Bool(false))),
                             };
                         }
-                        if rhs_nullable {
-                            pred = MirExpr::Binary {
-                                left: Box::new(pred),
-                                op: BinaryOp::Or,
-                                right: Box::new(MirExpr::IsNull(Box::new(MirExpr::Col(rhs_col)))),
-                            };
-                        }
-                        pred
-                    } else {
-                        eq_pred
-                    };
+                    }
                     let filtered_inner = self.graph.add_node(RelNode::Filter {
                         input: inner_node,
                         predicates: vec![match_pred],
@@ -1583,24 +1740,27 @@ impl Lowerer {
                 }
             }
             HirExpr::InSubquery {
-                expr,
+                exprs,
+                op,
                 subquery,
                 negated,
             } => {
-                let lhs_mir =
-                    self.lower_expr_with_subqueries(expr, cur_node, cur_cols, outer_scopes)?;
+                let mut lhs = Vec::with_capacity(exprs.len());
+                for e in exprs {
+                    lhs.push(self.lower_expr_with_subqueries(
+                        e,
+                        cur_node,
+                        cur_cols,
+                        outer_scopes,
+                    )?);
+                }
                 let mut child_outers = outer_scopes.to_vec();
                 child_outers.push(cur_cols.as_slice());
                 let (inner_node, inner_cols) = self.lower_query_inner(subquery, &child_outers)?;
-                let rhs_col = inner_cols[0];
                 let out_col = self.graph.mint_col("__in_mark", DataType::Bool, true);
-                let pred = MirExpr::Binary {
-                    left: Box::new(lhs_mir),
-                    op: BinaryOp::Eq,
-                    right: Box::new(MirExpr::Col(rhs_col)),
-                };
+                let pred = row_comparison(&lhs, *op, &inner_cols[..lhs.len()]);
                 let mut corr = self.collect_outer_refs(inner_node, cur_cols);
-                // Include outer cols referenced by `lhs_mir` if needed? No: `predicate` is
+                // Include outer cols referenced by `lhs` if needed? No: `predicate` is
                 // evaluated on the Mark join between outer & inner, so `corr` is strictly
                 // the inner subquery's correlation columns.
                 corr.sort();
@@ -1814,7 +1974,7 @@ impl Lowerer {
             MirExpr::Literal(v) => matches!(v, Value::Null),
             MirExpr::Duration(_) | MirExpr::IsNull(_) | MirExpr::IsNotNull(_) => false,
             MirExpr::ScalarFunc {
-                func: crate::sql::expr::ScalarFunc::Hash64 | crate::sql::expr::ScalarFunc::Random,
+                func: ScalarFunc::Hash64 | ScalarFunc::Random | ScalarFunc::RowText,
                 ..
             } => false,
             _ => true,
@@ -2029,6 +2189,41 @@ pub(crate) fn try_extract_join_eq_key(
     None
 }
 
+/// `(l1, l2, ...) op (r1, r2, ...)`. Equality compares every column, and the ordered operators
+/// compare lexicographically, deciding at the first pair that is not equal (or is NULL).
+fn row_comparison(lhs: &[MirExpr], op: BinaryOp, rhs: &[ColId]) -> MirExpr {
+    let cmp = |i: usize, op: BinaryOp| MirExpr::Binary {
+        left: Box::new(lhs[i].clone()),
+        op,
+        right: Box::new(MirExpr::Col(rhs[i])),
+    };
+    let last = lhs.len() - 1;
+    match op {
+        BinaryOp::Eq => fold_balanced_mir((0..=last).map(|i| cmp(i, op)).collect(), BinaryOp::And),
+        BinaryOp::Ne => fold_balanced_mir((0..=last).map(|i| cmp(i, op)).collect(), BinaryOp::Or),
+        _ => {
+            let strict = match op {
+                BinaryOp::Le => BinaryOp::Lt,
+                BinaryOp::Ge => BinaryOp::Gt,
+                other => other,
+            };
+            let mut pred = cmp(last, op);
+            for i in (0..last).rev() {
+                pred = MirExpr::Binary {
+                    left: Box::new(cmp(i, strict)),
+                    op: BinaryOp::Or,
+                    right: Box::new(MirExpr::Binary {
+                        left: Box::new(cmp(i, BinaryOp::Eq)),
+                        op: BinaryOp::And,
+                        right: Box::new(pred),
+                    }),
+                };
+            }
+            pred
+        }
+    }
+}
+
 fn split_hir_conjuncts<'a>(expr: &'a HirExpr, out: &mut Vec<&'a HirExpr>) {
     let mut stack = vec![expr];
     while let Some(cur) = stack.pop() {
@@ -2058,9 +2253,11 @@ fn visit_subqueries<'a>(expr: &'a HirExpr, mut visit: impl FnMut(&'a BoundQuery)
     while let Some(e) = stack.pop() {
         match e {
             ScalarSubquery(q) | Exists { subquery: q, .. } => visit(q),
-            InSubquery { expr, subquery, .. } => {
+            InSubquery {
+                exprs, subquery, ..
+            } => {
                 visit(subquery);
-                stack.push(expr);
+                stack.extend(exprs);
             }
             ColumnRef { .. } | Param { .. } | Literal(_) | Duration(_) => {}
             Unary { expr, .. } | IsNull(expr) | IsNotNull(expr) | Cast { expr, .. } => {
@@ -2236,11 +2433,16 @@ fn shift_hir_node(expr: &HirExpr, left_len: usize, cur_depth: usize) -> HirExpr 
             negated: *negated,
         },
         HirExpr::InSubquery {
-            expr,
+            exprs,
+            op,
             subquery,
             negated,
         } => HirExpr::InSubquery {
-            expr: Box::new(shift_on_hir_for_left_apply(expr, left_len, cur_depth)),
+            exprs: exprs
+                .iter()
+                .map(|e| shift_on_hir_for_left_apply(e, left_len, cur_depth))
+                .collect(),
+            op: *op,
             subquery: Box::new(shift_query_for_left_apply(
                 subquery,
                 left_len,
@@ -2286,7 +2488,13 @@ fn shift_query_for_left_apply(q: &BoundQuery, left_len: usize, cur_depth: usize)
             .ctes
             .iter()
             .map(|c| match c {
-                BoundCte::NonRecursive { id, name, query } => BoundCte::NonRecursive {
+                BoundCte::NonRecursive {
+                    id,
+                    name,
+                    query,
+                    materialized,
+                } => BoundCte::NonRecursive {
+                    materialized: *materialized,
                     id: *id,
                     name: name.clone(),
                     query: Box::new(shift_query_for_left_apply(query, left_len, cur_depth)),
@@ -2309,7 +2517,7 @@ fn shift_query_for_left_apply(q: &BoundQuery, left_len: usize, cur_depth: usize)
                                 .iter()
                                 .map(|s| shift_set_expr_for_left_apply(s, left_len, cur_depth))
                                 .collect(),
-                            cycle: m.cycle.clone(),
+                            path: m.path.clone(),
                             output_columns: m.output_columns.clone(),
                         })
                         .collect(),
@@ -2407,6 +2615,8 @@ fn shift_select_for_left_apply(
     cur_depth: usize,
 ) -> BoundSelect {
     let from = sel.from.as_ref().map(|f| BoundFrom {
+        merged: f.merged.clone(),
+        star: f.star.clone(),
         base: shift_relation_for_left_apply(&f.base, left_len, cur_depth),
         joins: f
             .joins
@@ -2441,6 +2651,7 @@ fn shift_select_for_left_apply(
             .as_ref()
             .map(|e| shift_on_hir_for_left_apply(e, left_len, cur_depth)),
         distinct: sel.distinct,
+        distinct_on: sel.distinct_on.clone(),
         group_by: sel
             .group_by
             .iter()

@@ -6,10 +6,11 @@ use arrow_schema::Field;
 use crate::exec::batch::values_to_arrow_array;
 use crate::sql::expr::{
     cmp_op_matches, eval_array_append_scalar, eval_array_cat_scalar,
-    eval_array_contains_all_scalar, eval_array_contains_scalar, eval_array_index_scalar,
-    eval_array_length_scalar, eval_array_overlap_scalar, eval_array_position_scalar,
-    eval_array_prepend_scalar, eval_array_quantified_scalar, eval_array_slice_scalar,
-    eval_cardinality_scalar, eval_make_array_scalar, value_to_i64_index,
+    eval_array_contains_all_scalar, eval_array_contains_scalar, eval_array_distinct_scalar,
+    eval_array_index_scalar, eval_array_length_scalar, eval_array_overlap_scalar,
+    eval_array_position_scalar, eval_array_prepend_scalar, eval_array_quantified_scalar,
+    eval_array_slice_scalar, eval_array_sort_scalar, eval_cardinality_scalar,
+    eval_make_array_scalar, value_to_i64_index,
 };
 use crate::sql::types::parse_pg_array_literal;
 use crate::types::{MAX_ARRAY_ELEMENTS, ScalarType};
@@ -1308,4 +1309,68 @@ fn eval_quantified_1d_fast(
         }
         _ => None,
     }
+}
+
+/// `array_distinct` / `array_sort` over the child array of a `ListArray`.
+pub(super) fn eval_array_sort_distinct(
+    a: ColumnarValue,
+    distinct: bool,
+    len: usize,
+) -> Result<ColumnarValue> {
+    let scalar = |v: Value| {
+        if distinct {
+            eval_array_distinct_scalar(v)
+        } else {
+            eval_array_sort_scalar(v)
+        }
+    };
+    let arr = match &a {
+        ColumnarValue::Scalar(v) => return Ok(ColumnarValue::Scalar(scalar(v.clone())?)),
+        ColumnarValue::Array(arr) => arr,
+        ColumnarValue::Dynamic(_) => {
+            let out = (0..len).map(|i| scalar(a.value_at(i)?));
+            return Ok(ColumnarValue::Dynamic(out.collect::<Result<_>>()?));
+        }
+    };
+    let Some(list) = arr.as_any().downcast_ref::<ListArray>() else {
+        // Not an array: report the same type error as the scalar path.
+        for i in 0..len {
+            scalar(a.value_at(i)?)?;
+        }
+        return Ok(ColumnarValue::Scalar(Value::Null));
+    };
+    let child = list.values();
+    // Ascending with NULL last, floats in IEEE total order: the SQL order.
+    let options = arrow_schema::SortOptions {
+        descending: false,
+        nulls_first: false,
+    };
+    let cmp = arrow_ord::ord::make_comparator(child.as_ref(), child.as_ref(), options)?;
+    let offsets = list.value_offsets();
+    let mut picked: Vec<u32> = Vec::with_capacity(child.len());
+    let mut new_offsets = Vec::with_capacity(len + 1);
+    new_offsets.push(0i32);
+    let mut order: Vec<u32> = Vec::new();
+    for row in 0..len {
+        if !list.is_null(row) {
+            order.clear();
+            order.extend(offsets[row] as u32..offsets[row + 1] as u32);
+            // Equal elements stay in position order, so the first of a run occurs first.
+            order.sort_by(|&x, &y| cmp(x as usize, y as usize));
+            if distinct {
+                order.dedup_by(|next, kept| cmp(*next as usize, *kept as usize).is_eq());
+                order.sort_unstable();
+            }
+            picked.extend_from_slice(&order);
+        }
+        new_offsets.push(picked.len() as i32);
+    }
+    let child = take::take(child.as_ref(), &UInt32Array::from(picked), None)?;
+    let field = Arc::new(Field::new("item", child.data_type().clone(), true));
+    Ok(ColumnarValue::Array(Arc::new(ListArray::try_new(
+        field,
+        OffsetBuffer::new(ScalarBuffer::from(new_offsets)),
+        child,
+        list.nulls().cloned(),
+    )?)))
 }

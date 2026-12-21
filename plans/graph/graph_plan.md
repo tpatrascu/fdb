@@ -1,6 +1,6 @@
 # Implementation Plan: SQL Language & Engine Support for Graph-Algorithm Workloads
 
-**Specification:** [specs/graph_reqs.md](specs/graph_reqs.md) (draft v1)  
+**Specification:** [specs/graph_reqs.md](../../specs/graph_reqs.md) (draft v1)  
 **Target crate:** `fdb` (Rust 2024, `sqlparser 0.64` `PostgreSqlDialect`, `arrow-* 60`, synchronous / no async runtime)  
 **Scope:** Full end-to-end delivery of all 56 requirements (`REC-1..9`, `TYP-1..5`, `FN-1..4`, `AGG-1..5`, `QRY-1..7`, `SES-1..7`, `ENG-1..12`, `DBSP-1..7`), acceptance suite (`tests/graph_sql_tests.rs`, W1–W16 & X1–X9), benchmark binary (`src/bin/graph-bench.rs`), and lockstep documentation updates across seven phases (**G1–G7**).
 
@@ -9,10 +9,10 @@
 ## 1. Engineering Policy & Global Invariants
 
 ### 1.1 Backward Compatibility Policy
-Per [AGENTS.md](AGENTS.md), `fdb` is in R&D and does **not** preserve backward compatibility for on-disk formats, in-memory formats, ABIs, or Rust/SQL APIs across iterations:
+Per [AGENTS.md](../../AGENTS.md), `fdb` is in R&D and does **not** preserve backward compatibility for on-disk formats, in-memory formats, ABIs, or Rust/SQL APIs across iterations:
 - All persisted layout changes (2-byte `DataType::List` tags in PAX/catalog/WAL/CDC/`.run`/`.spine`/DBSP checkpoints, packed `List` PAX payloads, `CdcDdlEvent::RenameTable`) update **V1** in place without format-version bumps, fallback decoders, or migration paths.
-- Update [docs/STORAGE_FORMAT.md](docs/STORAGE_FORMAT.md) in the same commit as any persisted layout change.
-- Whenever a public identifier is removed (e.g., `with_max_recursion_rounds`, `current_max_recursion_rounds`, `TEST_MAX_RECURSION_ROUNDS`), add it to `FORBIDDEN_IDENTIFIERS` in [tests/docs_tests.rs](tests/docs_tests.rs) and update every affected doc in the same patch.
+- Update [docs/STORAGE_FORMAT.md](../../docs/STORAGE_FORMAT.md) in the same commit as any persisted layout change.
+- Whenever a public identifier is removed (e.g., `with_max_recursion_rounds`, `current_max_recursion_rounds`, `TEST_MAX_RECURSION_ROUNDS`), add it to `FORBIDDEN_IDENTIFIERS` in [tests/docs_tests.rs](../../tests/docs_tests.rs) and update every affected doc in the same patch.
 
 ### 1.2 Execution, Semantics & Resource Invariants
 Every workstream across G1–G7 must uphold:
@@ -26,7 +26,7 @@ Every workstream across G1–G7 must uphold:
 
 ## 2. Resolved Design Decisions (Spec §12 Open Questions)
 
-All six open questions from [specs/graph_reqs.md §12](specs/graph_reqs.md#L850-L857) are resolved and frozen for this plan:
+All six open questions from [specs/graph_reqs.md §12](../../specs/graph_reqs.md#L850-L857) are resolved and frozen for this plan:
 
 | # | Question | Frozen Decision | Normative Consequences for Implementation |
 | :--- | :--- | :--- | :--- |
@@ -60,7 +60,7 @@ Direct inspection of `src/` surfaced ten concrete constraints that shape the imp
 8. **Reusable Grace hash builds already exist (`src/exec/pipeline/join/build.rs:16-54`):** `GraceBuildReaderStorage::Reusable` (activated by `planned_probes = None`) already preserves spilled Grace build partitions on disk across arbitrary probe passes — directly unlocking ENG-1 spilled hoisting!
 9. **`SpillManager` orphan allowlist & active disk accounting (`src/exec/spill/manager.rs:458-476`):** `is_spill_file_name` is an allowlist; temp PAX files must be registered as `t_<session_id>_<seq>.pax` there for crash cleanup. For `max_spill_bytes` (ENG-12), `SpillManager` currently tracks only a monotonic `total_bytes_spilled` counter and misses `IndexSpool` (`run_index.rs`); it needs a live `active_spill_bytes: AtomicU64` gauge decremented in `SpillFile::drop`.
 10. **Phase reconciliation (`SES-4` & `REC-2`↔`QRY-1`):**
-    - [specs/graph_reqs.md §11](specs/graph_reqs.md#L838-L841) placed `SES-4 (temp)` in G1 and `SES-4 (permanent)` in G4 while `SES-2` (temp tables) is in G4. To avoid untestable dead code in G1, **G1** delivers `TRUNCATE` parsing/binding/planning + **permanent** `TRUNCATE` (unwatched atomic page-reclaim & watched transactional retraction), and **G4** wires the **temp** `TRUNCATE` branch alongside `SES-2`.
+    - [specs/graph_reqs.md §11](../../specs/graph_reqs.md#L838-L841) placed `SES-4 (temp)` in G1 and `SES-4 (permanent)` in G4 while `SES-2` (temp tables) is in G4. To avoid untestable dead code in G1, **G1** delivers `TRUNCATE` parsing/binding/planning + **permanent** `TRUNCATE` (unwatched atomic page-reclaim & watched transactional retraction), and **G4** wires the **temp** `TRUNCATE` branch alongside `SES-2`.
     - **G2** adds the `REC-2` feedback-path legality rules (including the HIR linearity hook for `LATERAL`), and **G3** enables `LATERAL` binding/decorrelation (`QRY-1`) and verifies `LATERAL` inside Mode F steps (W14).
 
 ---

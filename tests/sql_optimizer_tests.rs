@@ -442,8 +442,6 @@ fn ctes_and_derived_tables_equivalence() {
             "WITH RECURSIVE r(n) AS (SELECT NULL UNION ALL SELECT 1 FROM r) SELECT * FROM r",
             // Incompatible/widening step type without CAST
             "WITH RECURSIVE r(n) AS (SELECT CAST(1 AS INT) UNION ALL SELECT n + 1 FROM r WHERE n < 3) SELECT * FROM r",
-            // Correlated feedback from enclosing query
-            "SELECT i.id FROM items i WHERE EXISTS (WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < i.id) SELECT * FROM r)",
         ] {
             let err = s.execute(bad_sql).unwrap_err();
             assert!(
@@ -451,6 +449,22 @@ fn ctes_and_derived_tables_equivalence() {
                 "expected SqlPlan for `{bad_sql}`, got {err:?}"
             );
         }
+
+        // A recursion that depends on the enclosing row is decorrelated.
+        let SqlResult::Query { rows, .. } = s
+            .execute(
+                "SELECT i.id FROM items i WHERE 3 IN (WITH RECURSIVE r(n) AS (SELECT 1
+                 UNION ALL SELECT n + 1 FROM r WHERE n < i.id) SELECT n FROM r) ORDER BY i.id",
+            )
+            .unwrap()
+        else {
+            panic!("not a query")
+        };
+        assert_eq!(
+            rows,
+            [3, 4, 5].map(|id| vec![Value::Int64(id)]),
+            "correlated recursion"
+        );
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -3647,14 +3661,11 @@ fn g1_right_and_full_outer_join_equivalence_rewrites_and_spill() {
             false,
         );
 
-        // 5. DBSP materialized view rejects FULL OUTER JOIN.
-        assert!(matches!(
-            s.execute(
-                "CREATE MATERIALIZED VIEW mv_full AS
-                 SELECT a.id AS aid, b.id AS bid FROM a FULL OUTER JOIN b ON a.id = b.id"
-            ),
-            Err(Error::ViewNotIncremental(_))
-        ));
+        // 5. FULL OUTER JOIN has a symmetric incremental plan.
+        s.execute(
+            "EXPLAIN DBSP SELECT a.id AS aid, b.id AS bid FROM a FULL OUTER JOIN b ON a.id = b.id",
+        )
+        .unwrap();
 
         // 6. Forced Grace spill & spilled NLJ parity for FULL OUTER JOIN (including NULL build keys,
         //    build-only partitions, mixed numeric families, and empty probe side).

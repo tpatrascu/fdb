@@ -1239,11 +1239,19 @@ pub(super) struct CteKeySpec {
 
 #[derive(Clone)]
 pub(super) struct CteCycleSpec {
-    pub col: String,
+    pub cols: Vec<String>,
     pub mark_col: String,
     pub mark_val: Option<AstExpr>,
     pub default_val: Option<AstExpr>,
     pub path_col: String,
+}
+
+/// `SEARCH {DEPTH | BREADTH} FIRST BY cols SET seq_col`.
+#[derive(Clone)]
+pub(super) struct CteSearchSpec {
+    pub depth_first: bool,
+    pub cols: Vec<String>,
+    pub seq_col: String,
 }
 
 // The alias token's source location uniquely identifies (WITH block, ordinal), even
@@ -1252,6 +1260,7 @@ pub(super) struct CteCycleSpec {
 pub(super) struct CteExtensions {
     pub keys: HashMap<Location, CteKeySpec>,
     pub cycles: HashMap<Location, CteCycleSpec>,
+    pub searches: HashMap<Location, CteSearchSpec>,
 }
 
 type SpannedTokens = Vec<sqlparser::tokenizer::TokenWithSpan>;
@@ -1368,30 +1377,52 @@ fn preprocess_cte_extensions(mut tokens: SpannedTokens) -> Result<(SpannedTokens
             }
             let Some(Some(after)) = end.get(i) else { break };
             let mut pos = *after;
+            let column_list = |pos: &mut usize, clause: &str| -> Result<Vec<String>> {
+                let mut cols = Vec::new();
+                loop {
+                    cols.push(parse_pg_ident(tok(*pos).ok_or_else(|| {
+                        Error::SqlParse(format!("expected column name after {clause}"))
+                    })?)?);
+                    *pos += 1;
+                    if !matches!(tok(*pos), Some(Token::Comma)) {
+                        return Ok(cols);
+                    }
+                    *pos += 1;
+                }
+            };
             if kw(pos, "search") {
-                return Err(Error::SqlPlan("SEARCH clause is not yet supported".into()));
+                let from = sig[pos].0;
+                let depth_first = kw(pos + 1, "depth");
+                if !(depth_first || kw(pos + 1, "breadth"))
+                    || !kw(pos + 2, "first")
+                    || !kw(pos + 3, "by")
+                {
+                    return Err(Error::SqlParse(
+                        "expected DEPTH FIRST BY or BREADTH FIRST BY after SEARCH".into(),
+                    ));
+                }
+                pos += 4;
+                let cols = column_list(&mut pos, "SEARCH ... FIRST BY")?;
+                if !kw(pos, "set") {
+                    return Err(Error::SqlParse("expected SET after SEARCH columns".into()));
+                }
+                pos += 1;
+                let seq_col = parse_pg_ident(tok(pos).ok_or_else(|| {
+                    Error::SqlParse("expected column name after SEARCH ... SET".into())
+                })?)?;
+                strip[from..=sig[pos].0].fill(true);
+                pos += 1;
+                let spec = CteSearchSpec {
+                    depth_first,
+                    cols,
+                    seq_col,
+                };
+                exts.searches.insert(alias, spec);
             }
             if kw(pos, "cycle") {
                 let from = sig[pos].0;
                 pos += 1;
-                let mut cycle_cols = Vec::new();
-                loop {
-                    cycle_cols.push(parse_pg_ident(tok(pos).ok_or_else(|| {
-                        Error::SqlParse("expected column name after CYCLE".into())
-                    })?)?);
-                    pos += 1;
-                    if matches!(tok(pos), Some(Token::Comma)) {
-                        pos += 1;
-                    } else {
-                        break;
-                    }
-                }
-                if cycle_cols.len() > 1 {
-                    return Err(Error::SqlPlan(
-                        "multi-column CYCLE clause is not yet supported; specify a single column"
-                            .into(),
-                    ));
-                }
+                let cycle_cols = column_list(&mut pos, "CYCLE")?;
                 if !kw(pos, "set") {
                     return Err(Error::SqlParse("expected SET after CYCLE column".into()));
                 }
@@ -1468,7 +1499,7 @@ fn preprocess_cte_extensions(mut tokens: SpannedTokens) -> Result<(SpannedTokens
                 exts.cycles.insert(
                     alias,
                     CteCycleSpec {
-                        col: cycle_cols.remove(0),
+                        cols: cycle_cols,
                         mark_col,
                         mark_val,
                         default_val,
@@ -1477,7 +1508,9 @@ fn preprocess_cte_extensions(mut tokens: SpannedTokens) -> Result<(SpannedTokens
                 );
             }
             if kw(pos, "search") {
-                return Err(Error::SqlPlan("SEARCH clause is not yet supported".into()));
+                return Err(Error::SqlParse(
+                    "SEARCH must be written once, before CYCLE".into(),
+                ));
             }
             if !matches!(tok(pos), Some(Token::Comma)) {
                 break;

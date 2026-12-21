@@ -42,6 +42,29 @@ fn schema_for_cols(graph: &PlanGraph, cols: &[ColId]) -> SchemaRef {
     Arc::new(Schema::new(fields))
 }
 
+fn lower_table_func(
+    graph: &PlanGraph,
+    input_cols: &[ColId],
+    kind: crate::sql::binder::TableFuncKind,
+    args: &[MirExpr],
+    output_cols: &[ColId],
+) -> Result<(TableFuncOp, Vec<ColId>, SchemaRef)> {
+    let slots = cols_to_slot_map(input_cols);
+    let args = args
+        .iter()
+        .map(|a| VecExpr::from_mir(a, &slots, &graph.cols))
+        .collect::<Result<_>>()?;
+    let cols = [input_cols, output_cols].concat();
+    let schema = schema_for_cols(graph, &cols);
+    let op = TableFuncOp::new(
+        kind,
+        args,
+        types_for_cols(graph, output_cols),
+        Arc::clone(&schema),
+    );
+    Ok((op, cols, schema))
+}
+
 fn types_for_cols(graph: &PlanGraph, cols: &[ColId]) -> Vec<DataType> {
     cols.iter()
         .map(|&cid| graph.col_info(cid).data_type)
@@ -296,11 +319,31 @@ pub fn lower_plan_graph_to_circuit<C: CircuitCatalog + ?Sized>(
                 ops.push(CircuitOp::Empty { output_schema });
                 stream_cols.push(cols.clone());
             }
-            RelNode::TableFunc { .. } => {
-                return Err(Error::ViewNotIncremental(
-                    "table-valued functions (generate_series/unnest) are not supported in materialized views"
-                        .into(),
-                ));
+            RelNode::TableFunc {
+                input,
+                kind,
+                args,
+                output_cols,
+            } => {
+                let input = input.map(|id| node_to_stream[&id]);
+                let input_cols = input.map_or(&[][..], |s| stream_cols[s.0].as_slice());
+                let (op, cols, output_schema) =
+                    lower_table_func(graph, input_cols, *kind, args, output_cols)?;
+                if is_pure_linear {
+                    linear_ops.push(match input {
+                        Some(input) => LinearOpSpec::TableFunc {
+                            input,
+                            op: op.clone(),
+                        },
+                        None => LinearOpSpec::Values,
+                    });
+                }
+                ops.push(CircuitOp::TableFunc {
+                    input,
+                    op,
+                    output_schema,
+                });
+                stream_cols.push(cols);
             }
             RelNode::Filter { input, predicates } => {
                 let inp_sid = node_to_stream[input];
@@ -443,11 +486,11 @@ pub fn lower_plan_graph_to_circuit<C: CircuitCatalog + ?Sized>(
                         ops.push(CircuitOp::BilinearJoin {
                             left: l_sid,
                             right: r_sid,
-                            op,
+                            op: Box::new(op),
                         });
                         stream_cols.push(joined_cols);
                     }
-                    JoinKind::Left => {
+                    JoinKind::Left | JoinKind::Full => {
                         let op = SpineOuterJoinOp::new(
                             l_schema,
                             r_schema,
@@ -455,10 +498,15 @@ pub fn lower_plan_graph_to_circuit<C: CircuitCatalog + ?Sized>(
                             vec_residual,
                             &spine_factory,
                         );
+                        let op = if *kind == JoinKind::Full {
+                            op.preserve_right(&spine_factory)?
+                        } else {
+                            op
+                        };
                         ops.push(CircuitOp::OuterJoin {
                             left: l_sid,
                             right: r_sid,
-                            op,
+                            op: Box::new(op),
                         });
                         stream_cols.push(joined_cols);
                     }
@@ -474,7 +522,7 @@ pub fn lower_plan_graph_to_circuit<C: CircuitCatalog + ?Sized>(
                         ops.push(CircuitOp::SemiJoin {
                             left: l_sid,
                             right: r_sid,
-                            op,
+                            op: Box::new(op),
                         });
                         stream_cols.push(l_cols);
                     }
@@ -526,7 +574,17 @@ pub fn lower_plan_graph_to_circuit<C: CircuitCatalog + ?Sized>(
                         distinct: a.distinct,
                         output_type: a.output_type,
                         key_type,
-                        order_by: Vec::new(),
+                        order_by: a
+                            .order_by
+                            .iter()
+                            .map(|o| {
+                                Ok(SortKeySpec {
+                                    expr: VecExpr::from_mir(&o.expr, &slots, &graph.cols)?,
+                                    asc: o.asc,
+                                    nulls_first: o.nulls_first,
+                                })
+                            })
+                            .collect::<Result<_>>()?,
                     });
                     out_cids.push(*cid);
                 }
@@ -633,245 +691,204 @@ pub fn lower_plan_graph_to_circuit<C: CircuitCatalog + ?Sized>(
                 stream_cols.push(in_cols);
             }
             RelNode::RecursiveGroup { members } => {
-                if members.len() != 1 {
-                    return Err(Error::ViewNotIncremental(
-                        "mutually recursive CTEs are not yet supported in materialized views"
-                            .into(),
-                    ));
-                }
-                check_single_branch_member(&members[0])?;
-                let member = &members[0];
-                let cte_id = &member.cte_id;
-                let base = &member.anchors[0];
-                let step = &member.steps[0];
-                let mode = &member.mode;
-                let output_cols = &member.output_cols;
-
                 is_pure_linear = false;
                 let split = graph.split_recursive_group(node_id)?;
-                let branch = &split.member_splits[0][0];
-                if branch.self_leaves.len() > 1 {
-                    return Err(Error::ViewNotIncremental(
-                        "non-linear recursive CTEs are not yet supported in materialized views"
-                            .into(),
-                    ));
-                }
-                let base_sid = node_to_stream[base];
-                let captured_sids: Vec<StreamId> = branch
+                let captured = split
                     .captured_inputs
                     .iter()
                     .map(|n| node_to_stream[n])
                     .collect();
-                let captured_pos: HashMap<NodeId, usize> = branch
-                    .captured_inputs
+                let bases = members
                     .iter()
-                    .enumerate()
-                    .map(|(i, &n)| (n, i))
+                    .map(|m| m.anchors.first().map(|n| node_to_stream[n]))
                     .collect();
-                let rec_schema = schema_for_cols(graph, output_cols);
-                let cte_name = graph
-                    .cte_names
-                    .get(cte_id)
-                    .cloned()
-                    .unwrap_or_else(|| format!("cte_{}", cte_id.0));
-
-                let mut inner_chain: Vec<InnerStepOp> = Vec::new();
-                let mut join_specs: Vec<InnerJoinSpec> = Vec::new();
-                let mut always_empty_step = false;
-                let self_schema =
-                    if let Some(self_leaf_id) = branch.self_leaves.first().map(|p| p.0) {
-                        let RelNode::RecursiveSelfRef {
-                            cols: self_cols, ..
-                        } = graph.node(self_leaf_id)
-                        else {
-                            return Err(Error::InvalidSchema(
-                                "recursive split self_leaf is not RecursiveSelfRef".into(),
-                            ));
-                        };
-                        logical_op_map.insert(
-                            self_leaf_id,
-                            LogicalOpLocation::InnerSelfLeaf { owner: sid },
-                        );
-                        let self_schema = schema_for_cols(graph, self_cols);
-                        let mut cur_node = self_leaf_id;
-                        let mut cur_cols = self_cols.clone();
-
-                        for &dep_id in &branch.dependent_nodes {
-                            if dep_id == self_leaf_id {
-                                continue;
+                let mut joins = Vec::new();
+                let mut specs = Vec::new();
+                let mut inner_idx = 0u32;
+                for (member, branches) in members.iter().zip(&split.member_splits) {
+                    let mut step_branches = Vec::new();
+                    for branch in branches {
+                        if branch.self_leaves.is_empty() {
+                            continue;
+                        }
+                        for leaves in branch.variants(false) {
+                            let mut steps = Vec::new();
+                            let mut positions = HashMap::new();
+                            let cols = |id: NodeId| meta.output_schema[id.0 as usize].as_slice();
+                            for &dep in &branch.dependent_nodes {
+                                let location = if matches!(
+                                    graph.node(dep),
+                                    RelNode::RecursiveSelfRef { .. }
+                                ) {
+                                    LogicalOpLocation::InnerSelfLeaf { owner: sid }
+                                } else {
+                                    LogicalOpLocation::InnerStep {
+                                        owner: sid,
+                                        inner_idx,
+                                    }
+                                };
+                                logical_op_map.entry(dep).or_insert(location);
+                                inner_idx = inner_idx.checked_add(1).ok_or_else(|| {
+                                    Error::ViewNotIncremental(
+                                        "too many feedback instructions".into(),
+                                    )
+                                })?;
+                                let schema = schema_for_cols(graph, cols(dep));
+                                let step = match graph.node(dep) {
+                                    RelNode::RecursiveSelfRef { cte_id, .. } => {
+                                        let member = members
+                                            .iter()
+                                            .position(|m| m.cte_id == *cte_id)
+                                            .unwrap();
+                                        let role = leaves.iter().find(|l| l.0 == dep).unwrap().2;
+                                        InnerStepOp::Read {
+                                            member,
+                                            role,
+                                            schema,
+                                        }
+                                    }
+                                    RelNode::Filter { input, predicates } => {
+                                        let slots = cols_to_slot_map(cols(*input));
+                                        let preds = predicates
+                                            .iter()
+                                            .map(|e| VecExpr::from_mir(e, &slots, &graph.cols))
+                                            .collect::<Result<_>>()?;
+                                        let predicate = conjuncts(preds)
+                                            .unwrap_or(VecExpr::Literal(Value::Bool(true)));
+                                        InnerStepOp::Filter {
+                                            input: positions[input],
+                                            predicate,
+                                            output_schema: schema,
+                                        }
+                                    }
+                                    RelNode::Project { input, exprs } => {
+                                        let slots = cols_to_slot_map(cols(*input));
+                                        let exprs = exprs
+                                            .iter()
+                                            .map(|(_, e)| VecExpr::from_mir(e, &slots, &graph.cols))
+                                            .collect::<Result<_>>()?;
+                                        InnerStepOp::Project {
+                                            input: positions[input],
+                                            exprs,
+                                            output_types: types_for_cols(graph, cols(dep)),
+                                            output_schema: schema,
+                                        }
+                                    }
+                                    RelNode::Distinct { input } => {
+                                        // Under UNION, support is thresholded at the member boundary.
+                                        positions.insert(dep, positions[input]);
+                                        continue;
+                                    }
+                                    RelNode::UnionAll { inputs, .. } => InnerStepOp::Union {
+                                        inputs: inputs.iter().map(|n| positions[n]).collect(),
+                                        schema,
+                                    },
+                                    RelNode::TableFunc {
+                                        input: Some(input),
+                                        kind,
+                                        args,
+                                        output_cols,
+                                    } => {
+                                        let (op, _, output_schema) = lower_table_func(
+                                            graph,
+                                            cols(*input),
+                                            *kind,
+                                            args,
+                                            output_cols,
+                                        )?;
+                                        InnerStepOp::TableFunc {
+                                            input: positions[input],
+                                            op,
+                                            output_schema,
+                                        }
+                                    }
+                                    RelNode::Join {
+                                        left,
+                                        right,
+                                        kind,
+                                        eq_keys,
+                                        residual,
+                                        ..
+                                    } => {
+                                        let self_is_left = positions.contains_key(left);
+                                        let (feedback, side) = if self_is_left {
+                                            (*left, *right)
+                                        } else {
+                                            (*right, *left)
+                                        };
+                                        let (keys, residual) = lower_join_keys_and_residual(
+                                            graph,
+                                            cols(*left),
+                                            cols(*right),
+                                            eq_keys,
+                                            residual,
+                                        )?;
+                                        let join_idx = joins.len();
+                                        let captured_idx =
+                                            split.captured_inputs.iter().position(|n| *n == side);
+                                        joins.push(InnerJoinSpec {
+                                            captured_idx,
+                                            self_is_left,
+                                            kind: *kind,
+                                            keys,
+                                            residual,
+                                            self_in_schema: schema_for_cols(graph, cols(feedback)),
+                                            side_schema: schema_for_cols(graph, cols(side)),
+                                            joined_schema: schema_for_cols(
+                                                graph,
+                                                &[cols(*left), cols(*right)].concat(),
+                                            ),
+                                        });
+                                        InnerStepOp::Join {
+                                            input: positions[&feedback],
+                                            other: positions.get(&side).copied(),
+                                            join_idx,
+                                        }
+                                    }
+                                    other => {
+                                        return Err(Error::ViewNotIncremental(format!(
+                                            "unsupported feedback step {other:?}"
+                                        )));
+                                    }
+                                };
+                                positions.insert(dep, steps.len());
+                                steps.push(step);
                             }
-                            let inner_idx = u32::try_from(inner_chain.len()).map_err(|_| {
-                                Error::ViewNotIncremental("too many inner recursive steps".into())
-                            })?;
-                            match graph.node(dep_id) {
-                                RelNode::Filter { input, predicates } => {
-                                    if *input != cur_node {
-                                        return Err(Error::ViewNotIncremental(
-                                            "non-linear Filter on recursive feedback path".into(),
-                                        ));
-                                    }
-                                    let slots = cols_to_slot_map(&cur_cols);
-                                    let mut vec_preds = predicates
-                                        .iter()
-                                        .map(|p| VecExpr::from_mir(p, &slots, &graph.cols))
-                                        .collect::<Result<Vec<_>>>()?;
-                                    let predicate = match vec_preds.len() {
-                                        0 => VecExpr::Literal(Value::Bool(true)),
-                                        1 => vec_preds.pop().unwrap(),
-                                        _ => VecExpr::AndChain(vec_preds).compile(),
-                                    };
-                                    let output_schema = schema_for_cols(graph, &cur_cols);
-                                    inner_chain.push(InnerStepOp::Filter {
-                                        predicate,
-                                        output_schema,
-                                    });
-                                    cur_node = dep_id;
-                                }
-                                RelNode::Project { input, exprs } => {
-                                    if *input != cur_node {
-                                        return Err(Error::ViewNotIncremental(
-                                            "non-linear Project on recursive feedback path".into(),
-                                        ));
-                                    }
-                                    let slots = cols_to_slot_map(&cur_cols);
-                                    let mut vec_exprs = Vec::with_capacity(exprs.len());
-                                    let mut out_cids = Vec::with_capacity(exprs.len());
-                                    for (cid, e) in exprs {
-                                        vec_exprs.push(VecExpr::from_mir(e, &slots, &graph.cols)?);
-                                        out_cids.push(*cid);
-                                    }
-                                    let output_schema = schema_for_cols(graph, &out_cids);
-                                    let output_types = types_for_cols(graph, &out_cids);
-                                    inner_chain.push(InnerStepOp::Project {
-                                        exprs: vec_exprs,
-                                        output_types,
-                                        output_schema,
-                                    });
-                                    cur_node = dep_id;
-                                    cur_cols = out_cids;
-                                }
-                                RelNode::Join {
-                                    left,
-                                    right,
-                                    kind,
-                                    eq_keys,
-                                    residual,
-                                    ..
-                                } => {
-                                    let (self_is_left, side_node) = if *left == cur_node {
-                                        (true, *right)
-                                    } else if *right == cur_node {
-                                        (false, *left)
-                                    } else {
-                                        return Err(Error::ViewNotIncremental(
-                                            "non-linear Join on recursive feedback path".into(),
-                                        ));
-                                    };
-                                    let &captured_idx =
-                                        captured_pos.get(&side_node).ok_or_else(|| {
-                                            Error::ViewNotIncremental(
-                                                "recursive join side input was not captured".into(),
-                                            )
-                                        })?;
-                                    let side_sid = captured_sids[captured_idx];
-                                    let side_cols = stream_cols[side_sid.0].clone();
-                                    let (l_cols, r_cols) = if self_is_left {
-                                        (cur_cols.as_slice(), side_cols.as_slice())
-                                    } else {
-                                        (side_cols.as_slice(), cur_cols.as_slice())
-                                    };
-                                    let (key_spec, vec_residual) = lower_join_keys_and_residual(
-                                        graph, l_cols, r_cols, eq_keys, residual,
-                                    )?;
-                                    let self_in_schema = schema_for_cols(graph, &cur_cols);
-                                    let side_schema = schema_for_cols(graph, &side_cols);
-                                    let mut joined_cols = l_cols.to_vec();
-                                    joined_cols.extend_from_slice(r_cols);
-                                    let joined_schema = schema_for_cols(graph, &joined_cols);
-                                    let join_idx = join_specs.len();
-                                    join_specs.push(InnerJoinSpec {
-                                        captured_idx,
-                                        self_is_left,
-                                        kind: *kind,
-                                        keys: key_spec,
-                                        residual: vec_residual,
-                                        self_in_schema,
-                                        side_schema,
-                                        joined_schema,
-                                    });
-                                    inner_chain.push(InnerStepOp::Join { join_idx });
-                                    cur_node = dep_id;
-                                    cur_cols = joined_cols;
-                                }
-                                other => {
-                                    return Err(Error::ViewNotIncremental(format!(
-                                        "unsupported operator on recursive feedback path: {other:?}"
-                                    )));
-                                }
-                            }
-                            logical_op_map.insert(
-                                dep_id,
-                                LogicalOpLocation::InnerStep {
-                                    owner: sid,
-                                    inner_idx,
-                                },
-                            );
+                            step_branches.push(steps);
                         }
-                        if cur_node != *step {
-                            return Err(Error::ViewNotIncremental(
-                                "recursive step does not terminate at step root".into(),
-                            ));
-                        }
-                        self_schema
-                    } else {
-                        if !matches!(graph.node(*step), RelNode::Empty { .. }) {
-                            return Err(Error::ViewNotIncremental(
-                                "recursive CTE step without self-reference must be Empty".into(),
-                            ));
-                        }
-                        always_empty_step = true;
-                        Arc::clone(&rec_schema)
-                    };
-
-                let op = FixedPointOp::new(
-                    cte_name,
-                    mode.distinct(),
-                    always_empty_step,
-                    rec_schema,
-                    self_schema,
-                    inner_chain,
-                    join_specs,
-                    &spine_factory,
-                )?;
+                    }
+                    specs.push(RecMemberSpec {
+                        name: graph
+                            .cte_names
+                            .get(&member.cte_id)
+                            .cloned()
+                            .unwrap_or_else(|| format!("cte_{}", member.cte_id.0)),
+                        distinct: member.mode.distinct(),
+                        schema: schema_for_cols(graph, &member.output_cols),
+                        step_branches,
+                    });
+                }
+                let op = FixedPointOp::new(specs, joins, &spine_factory)?;
                 ops.push(CircuitOp::FixedPoint {
-                    base: base_sid,
-                    captured: captured_sids,
+                    bases,
+                    captured,
                     op,
                 });
-                stream_cols.push(output_cols.clone());
+                stream_cols.push(Vec::new());
             }
-            RelNode::RecursiveOutput { group, cols, .. } => {
-                let inp_sid = node_to_stream[group];
-                let in_cols = &stream_cols[inp_sid.0];
-                let exprs: Vec<VecExpr> = in_cols
-                    .iter()
-                    .enumerate()
-                    .map(|(i, &c)| {
-                        let ci = graph.col_info(c);
-                        VecExpr::Column {
-                            index: i,
-                            name: ci.name.clone(),
-                            data_type: ci.data_type,
-                        }
-                    })
-                    .collect();
-                let output_schema = schema_for_cols(graph, cols);
-                let output_types = types_for_cols(graph, cols);
-                ops.push(CircuitOp::Project {
-                    input: inp_sid,
-                    exprs,
-                    output_schema,
-                    output_types,
+            RelNode::RecursiveOutput {
+                group,
+                cte_id,
+                cols,
+            } => {
+                let RelNode::RecursiveGroup { members } = graph.node(*group) else {
+                    unreachable!()
+                };
+                let member = members.iter().position(|m| m.cte_id == *cte_id).unwrap();
+                ops.push(CircuitOp::RecursiveOutput {
+                    group: node_to_stream[group],
+                    member,
+                    output_schema: schema_for_cols(graph, cols),
                 });
                 stream_cols.push(cols.clone());
             }

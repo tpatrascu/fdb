@@ -2935,3 +2935,310 @@ fn x6_multi_source_bfs_with_uint64_bitsets() {
         run_query_matrix(&db, &graph.name, "x6_ms_bfs_bitsets", &sql, &expected);
     }
 }
+
+/// The smallest vertex of the strongly connected component of every vertex.
+fn oracle_scc(g: &Graph) -> BTreeMap<i64, i64> {
+    let reach = oracle_transitive_closure(g);
+    g.nodes
+        .iter()
+        .map(|&v| {
+            let mutual = |&&u: &&i64| u == v || reach.contains(&(u, v)) && reach.contains(&(v, u));
+            (v, *g.nodes.iter().filter(mutual).min().unwrap())
+        })
+        .collect()
+}
+
+const X4_PAIRS: &str = "WITH RECURSIVE tc(a, b) AS (
+    SELECT id, id FROM nodes
+    UNION SELECT src, dst FROM edges
+    UNION SELECT x.a, y.b FROM tc x JOIN tc y ON x.b = y.a
+) SELECT f.a, MIN(f.b) FROM tc f JOIN tc b ON b.a = f.b AND b.b = f.a GROUP BY f.a";
+
+/// Each round gives every open vertex the largest open vertex that reaches it as its color.
+/// The vertices that reach a color's root within the color are one component.
+const X4_COLORING: &str = "WITH RECURSIVE scc(v, comp) USING KEY (v) AS (
+    SELECT id, CAST(NULL AS BIGINT) FROM nodes
+    UNION ALL
+    (WITH RECURSIVE
+        live(v) AS (SELECT s.v FROM recurring.scc s WHERE s.comp IS NULL),
+        sub(a, b) AS (
+            SELECT DISTINCT e.src, e.dst FROM edges e
+            JOIN live x ON x.v = e.src JOIN live y ON y.v = e.dst
+        ),
+        color(v, c) USING KEY (v) AS (
+            SELECT v, v FROM live
+            UNION ALL
+            SELECT n.v, n.c FROM (
+                SELECT s.b AS v, MAX(k.c) AS c FROM color k JOIN sub s ON s.a = k.v GROUP BY s.b
+            ) n JOIN recurring.color o ON o.v = n.v WHERE n.c > o.c
+        ),
+        back(v, c) AS (
+            SELECT v, c FROM color WHERE v = c
+            UNION
+            SELECT s.a, b.c FROM back b JOIN sub s ON s.b = b.v
+            JOIN color k ON k.v = s.a AND k.c = b.c
+        )
+    SELECT v, c FROM back)
+) SELECT v, MIN(v) OVER (PARTITION BY comp) FROM scc";
+
+#[test]
+fn x4_strongly_connected_components_by_pairs_and_coloring() {
+    let mut spilled = false;
+    for graph in standard_graphs() {
+        let (_dir, db) = open_recursive_graph_db(&graph, "x4");
+        let expected: Vec<Vec<Value>> = oracle_scc(&graph)
+            .into_iter()
+            .map(|(v, c)| ints(&[v, c]))
+            .collect();
+        for (name, sql) in [("X4 pairs", X4_PAIRS), ("X4 coloring", X4_COLORING)] {
+            spilled |= run_query_matrix_params(&db, &graph.name, name, sql, &[], &expected);
+        }
+    }
+    assert!(spilled);
+}
+
+/// Undirected simple edges `(id, a, b, w)` with `a < b`. The few distinct weights force ties,
+/// which `id` breaks, so that the forest is unique.
+fn weighted_edges(g: &Graph) -> Vec<(i64, i64, i64, i64)> {
+    let adj = adjacency(g);
+    adj.iter()
+        .flat_map(|(&a, ns)| ns.iter().filter(move |&&b| a < b).map(move |&b| (a, b)))
+        .map(|(a, b)| (a * 1000 + b, a, b, (a * 31 + b * 17) % 7))
+        .collect()
+}
+
+/// Kruskal's algorithm in `(w, id)` order.
+fn oracle_x5_forest(g: &Graph) -> Vec<Vec<Value>> {
+    let mut comp: BTreeMap<i64, i64> = g.nodes.iter().map(|&v| (v, v)).collect();
+    let mut edges = weighted_edges(g);
+    edges.sort_by_key(|&(id, _, _, w)| (w, id));
+    let mut out = Vec::new();
+    for (id, a, b, _) in edges {
+        let (ca, cb) = (comp[&a], comp[&b]);
+        if ca != cb {
+            comp.values_mut()
+                .filter(|c| **c == cb)
+                .for_each(|c| *c = ca);
+            out.push(ints(&[id]));
+        }
+    }
+    out
+}
+
+/// State rows are `(0, vertex, label)` and `(1, edge, 0)` for the edges of the forest. Every
+/// round picks the lightest edge that leaves each component. The nested recursion then
+/// merges the components that those edges connect.
+const X5_BORUVKA: &str = "WITH RECURSIVE msf(kind, x, y) USING KEY (kind, x) AS (
+    SELECT 0, id, id FROM nodes
+    UNION ALL
+    (WITH RECURSIVE
+        crossing(id, w, la, lb) AS (
+            SELECT e.id, e.w, p.y, q.y FROM wedges e
+            JOIN recurring.msf p ON p.kind = 0 AND p.x = e.a
+            JOIN recurring.msf q ON q.kind = 0 AND q.x = e.b
+            WHERE p.y <> q.y
+        ),
+        sides(id, w, l, m) AS (
+            SELECT id, w, la, lb FROM crossing UNION ALL SELECT id, w, lb, la FROM crossing
+        ),
+        picked(l, m, id) AS (
+            SELECT l, ARG_MIN(m, ROW(w, id)), ARG_MIN(id, ROW(w, id)) FROM sides GROUP BY l
+        ),
+        link(l, m) AS (SELECT l, m FROM picked UNION SELECT m, l FROM picked),
+        merged(l, m) USING KEY (l) AS (
+            SELECT l, l FROM picked
+            UNION ALL
+            SELECT n.l, n.m FROM (
+                SELECT k.m AS l, MIN(r.m) AS m FROM merged r JOIN link k ON k.l = r.l GROUP BY k.m
+            ) n JOIN recurring.merged o ON o.l = n.l WHERE n.m < o.m
+        )
+    SELECT 0, s.x, g.m FROM recurring.msf s JOIN merged g ON g.l = s.y WHERE s.kind = 0
+    UNION ALL
+    SELECT DISTINCT 1, id, CAST(0 AS BIGINT) FROM picked)
+) SELECT x FROM msf WHERE kind = 1";
+
+#[test]
+fn x5_boruvka_minimum_spanning_forest() {
+    let mut spilled = false;
+    for graph in standard_graphs() {
+        let (_dir, db) = open_recursive_graph_db(&graph, "x5");
+        let mut s = SqlSession::new(Arc::clone(&db));
+        s.execute("CREATE TABLE wedges (id BIGINT PRIMARY KEY, a BIGINT, b BIGINT, w BIGINT)")
+            .unwrap();
+        let tid = db.table_id("wedges").unwrap();
+        let mut tx = db.begin_txn();
+        for (id, a, b, w) in weighted_edges(&graph) {
+            tx.insert(tid, ints(&[id, a, b, w])).unwrap();
+        }
+        tx.commit().unwrap();
+        let expected = oracle_x5_forest(&graph);
+        spilled |= run_query_matrix_params(&db, &graph.name, "X5", X5_BORUVKA, &[], &expected);
+    }
+    assert!(spilled);
+}
+
+const X8_KEYED: &str = "SELECT n.id, r.v, r.d FROM nodes n, LATERAL (
+    WITH RECURSIVE bfs(v, d) USING KEY (v) AS (
+        SELECT n.id, 0
+        UNION ALL
+        SELECT DISTINCT e.dst, f.d + 1 FROM bfs f JOIN edges e ON e.src = f.v
+        LEFT JOIN recurring.bfs s ON s.v = e.dst WHERE s.v IS NULL
+    ) SELECT v, d FROM bfs
+) r";
+
+#[test]
+fn x8_per_source_bfs_through_a_lateral_recursive_cte() {
+    let mut spilled = false;
+    for graph in standard_graphs() {
+        let (_dir, db) = open_recursive_graph_db(&graph, "x8");
+        let dist: Vec<(i64, i64, i64)> = graph
+            .nodes
+            .iter()
+            .flat_map(|&s| {
+                distances(&graph, s)
+                    .into_iter()
+                    .map(move |(v, d)| (s, v, d))
+            })
+            .collect();
+        let all: Vec<_> = dist.iter().map(|&(s, v, d)| ints(&[s, v, d])).collect();
+        spilled |= run_query_matrix_params(&db, &graph.name, "X8", X8_KEYED, &[], &all);
+
+        // The outer row also sets the bound of the recursion.
+        let near = "SELECT n.id, r.v FROM nodes n, LATERAL (
+            WITH RECURSIVE walk(v, d) AS (
+                SELECT n.id, 0
+                UNION
+                SELECT e.dst, w.d + 1 FROM walk w JOIN edges e ON e.src = w.v WHERE w.d < n.id % 3
+            ) SELECT DISTINCT v FROM walk
+        ) r";
+        let expected: Vec<_> = dist
+            .iter()
+            .filter(|(s, _, d)| *d <= s % 3)
+            .map(|&(s, v, _)| ints(&[s, v]))
+            .collect();
+        run_query_matrix_params(&db, &graph.name, "X8 bounded", near, &[], &expected);
+
+        // As a scalar subquery, and with no row for some of the outer rows.
+        let count = "SELECT n.id, (
+            WITH RECURSIVE r(v) AS (
+                SELECT e.dst FROM edges e WHERE e.src = n.id
+                UNION SELECT e.dst FROM r JOIN edges e ON e.src = r.v
+            ) SELECT COUNT(*) FROM r
+        ) FROM nodes n";
+        let reach = oracle_transitive_closure(&graph);
+        let expected: Vec<_> = graph
+            .nodes
+            .iter()
+            .map(|&s| ints(&[s, reach.iter().filter(|p| p.0 == s).count() as i64]))
+            .collect();
+        run_query_matrix_params(&db, &graph.name, "X8 count", count, &[], &expected);
+    }
+    assert!(spilled);
+}
+
+#[test]
+fn x9_incremental_reachability_and_degree_views() {
+    let views = [
+        (
+            "reach",
+            "WITH RECURSIVE r(v) AS (SELECT CAST(0 AS BIGINT)
+            UNION SELECT e.dst FROM r JOIN edges e ON e.src = r.v) SELECT v FROM r",
+        ),
+        ("closure", X1_TC),
+        (
+            "per_source",
+            "SELECT n.id, r.v FROM nodes n, LATERAL (WITH RECURSIVE r(v) AS (SELECT n.id
+            UNION SELECT e.dst FROM r JOIN edges e ON e.src = r.v) SELECT v FROM r) r",
+        ),
+        (
+            "degree",
+            "SELECT n.id, COUNT(*) FILTER (WHERE x.out) AS o, COUNT(*) FILTER (WHERE NOT x.out) AS i
+            FROM nodes n LEFT JOIN (SELECT src AS v, true AS out FROM edges
+            UNION ALL SELECT dst, false FROM edges) x ON x.v = n.id GROUP BY n.id",
+        ),
+    ];
+    fn check(s: &mut SqlSession, g: &Graph, views: &[(&str, &str)], when: &str) {
+        let mut rows = |sql: &str| canonicalize_multiset(&query_rows(s.execute(sql).unwrap()));
+        for (name, sql) in views {
+            let got = rows(&format!("SELECT * FROM {name}"));
+            assert_eq!(got, rows(sql), "{} {name} {when}", g.name);
+        }
+        let closure = oracle_transitive_closure(g);
+        let expected: Vec<_> = closure.iter().map(|&(a, b)| ints(&[a, b])).collect();
+        let got = rows("SELECT a, b FROM closure");
+        assert_eq!(got, canonicalize_multiset(&expected), "{} {when}", g.name);
+        let expected: Vec<_> = distances(g, 0).keys().map(|&v| ints(&[v])).collect();
+        let got = rows("SELECT v FROM reach");
+        assert_eq!(got, canonicalize_multiset(&expected), "{} {when}", g.name);
+        let degree = |v: i64| {
+            let o = g.edges.iter().filter(|e| e.0 == v).count() as i64;
+            let i = g.edges.iter().filter(|e| e.1 == v).count() as i64;
+            // `COUNT(*) FILTER` skips the padded row of an isolated vertex.
+            ints(&[v, o, i])
+        };
+        let expected: Vec<_> = g.nodes.iter().map(|&v| degree(v)).collect();
+        let got = rows("SELECT * FROM degree");
+        assert_eq!(got, canonicalize_multiset(&expected), "{} {when}", g.name);
+    }
+    for mut graph in [
+        gen_path(12),
+        gen_cycle(9),
+        gen_disconnected_union(),
+        gen_erdos_renyi(14, 0.12, 0x5EED_0009),
+        gen_rmat(4, 2, 0x5EED_0090),
+    ] {
+        let (dir, db) = open_graph_db(&graph, "x9");
+        let mut s = SqlSession::new(db);
+        for (name, sql) in &views {
+            s.execute(&format!("CREATE MATERIALIZED VIEW {name} AS {sql}"))
+                .unwrap_or_else(|e| panic!("{name}: {e}"));
+        }
+        check(&mut s, &graph, &views, "bootstrap");
+        let mut rng = SplitMix64::new(0x9E9);
+        for step in 0..18 {
+            let mut pick = |n: usize| (rng.next_u64() % n as u64) as usize;
+            let n = graph.nodes.len();
+            let (a, b, c) = (pick(n), pick(n), pick(n));
+            let (a, b, c) = (graph.nodes[a], graph.nodes[b], graph.nodes[c]);
+            let change = match pick(3) {
+                0 => {
+                    graph.edges.extend([(a, b, 1.0), (b, c, 1.0)]);
+                    format!("INSERT INTO edges VALUES ({a}, {b}, 1.0), ({b}, {c}, 1.0)")
+                }
+                1 if !graph.edges.is_empty() => {
+                    let (x, y, _) = graph.edges[pick(graph.edges.len())];
+                    graph.edges.retain(|e| (e.0, e.1) != (x, y));
+                    format!("DELETE FROM edges WHERE src = {x} AND dst = {y}")
+                }
+                _ => {
+                    graph
+                        .edges
+                        .iter_mut()
+                        .filter(|e| e.0 == a)
+                        .for_each(|e| e.1 = c);
+                    format!("UPDATE edges SET dst = {c} WHERE src = {a}")
+                }
+            };
+            s.execute(&change)
+                .unwrap_or_else(|e| panic!("{change}: {e}"));
+            check(&mut s, &graph, &views, &format!("{step}: {change}"));
+            if step == 6 {
+                for (name, _) in &views {
+                    s.db().checkpoint_view(name).unwrap();
+                }
+            }
+            if step == 11 {
+                // Changes since the checkpoint are replayed.
+                drop(s);
+                let config = DbConfig {
+                    sync_on_commit: false,
+                    ..DbConfig::default()
+                };
+                s = SqlSession::new(Arc::new(Database::open(&dir.0, config).unwrap()));
+                let stats = s.db().stats().view_recovery;
+                assert_eq!((stats.restored, stats.base_scans), (views.len() as u64, 0));
+                check(&mut s, &graph, &views, "reopen");
+            }
+        }
+    }
+}

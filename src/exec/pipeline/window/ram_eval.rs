@@ -463,7 +463,7 @@ pub(super) fn eval_window_column(
         WindowFuncKind::Lag | WindowFuncKind::Lead => {
             eval_lag_lead(wf, sorted_batch, partitions, params)
         }
-        WindowFuncKind::FirstValue | WindowFuncKind::LastValue => {
+        WindowFuncKind::FirstValue | WindowFuncKind::LastValue | WindowFuncKind::NthValue => {
             eval_first_last_value(wf, sorted_batch, partitions, peer_start, peer_end, params)
         }
         WindowFuncKind::CountStar => {
@@ -616,6 +616,20 @@ pub(super) fn window_offset(value: Value) -> Result<Option<usize>> {
     }
 }
 
+/// Position of the `n`th row of the frame `lo..=hi`, or `None` past its end or for NULL `n`.
+pub(super) fn nth_target(n: Value, lo: usize, hi: usize) -> Result<Option<usize>> {
+    match coerce_value(n, DataType::Int64)? {
+        Value::Null => Ok(None),
+        Value::Int64(n) if n > 0 => Ok(usize::try_from(n - 1)
+            .ok()
+            .and_then(|skip| lo.checked_add(skip))
+            .filter(|&target| target <= hi)),
+        _ => Err(Error::SqlExec(
+            "argument of NTH_VALUE must be greater than zero".into(),
+        )),
+    }
+}
+
 pub(super) fn offset_target(is_lag: bool, pos: usize, offset: usize, len: usize) -> Option<usize> {
     if is_lag {
         pos.checked_sub(offset)
@@ -634,7 +648,10 @@ fn eval_first_last_value(
 ) -> Result<ArrayRef> {
     let n = sorted_batch.num_rows();
     checked_row_count_u32(n, "window first/last value")?;
-    let is_first = wf.func == WindowFuncKind::FirstValue;
+    let nth = match wf.func {
+        WindowFuncKind::NthValue => Some(wf.args[1].eval(sorted_batch, params)?),
+        _ => None,
+    };
 
     let mut pick_idx: Vec<Option<u32>> = Vec::with_capacity(n);
     for span in partitions {
@@ -644,12 +661,25 @@ fn eval_first_last_value(
             if let Some((lo_u, hi_u)) =
                 resolve_frame_bounds(wf.frame, pos, part_len, peer_start[g], peer_end[g])
             {
-                let chosen = if is_first { lo_u } else { hi_u };
-                pick_idx.push(Some(checked_row_count_u32(
-                    span.start + chosen,
-                    "window first/last value target",
-                )?));
+                let chosen = match (&nth, wf.func) {
+                    (Some(nth), _) => nth_target(nth.value_at(g)?, lo_u, hi_u)?,
+                    (None, WindowFuncKind::FirstValue) => Some(lo_u),
+                    (None, _) => Some(hi_u),
+                };
+                pick_idx.push(
+                    chosen
+                        .map(|pos| {
+                            checked_row_count_u32(
+                                span.start + pos,
+                                "window first/last value target",
+                            )
+                        })
+                        .transpose()?,
+                );
             } else {
+                if let Some(nth) = &nth {
+                    nth_target(nth.value_at(g)?, 0, 0)?;
+                }
                 pick_idx.push(None);
             }
         }

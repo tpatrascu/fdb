@@ -1389,6 +1389,11 @@ impl VecExpr {
                     | ScalarFunc::ArrayIndex
                     | ScalarFunc::ArraySlice
                     | ScalarFunc::Cardinality
+                    | ScalarFunc::ArrayDistinct
+                    | ScalarFunc::ArraySort
+                    | ScalarFunc::Ntile
+                    | ScalarFunc::RowKey
+                    | ScalarFunc::RowText
                     | ScalarFunc::ArrayLength
                     | ScalarFunc::ArrayPosition
                     | ScalarFunc::ArrayContains

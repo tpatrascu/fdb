@@ -25,6 +25,8 @@ pub(super) struct BinderCtx<'db> {
     /// Active when probing whether a `WITH RECURSIVE` CTE actually references its group.
     pub(super) probing_self_ref: bool,
     pub(super) saw_self_ref: bool,
+    /// `WINDOW` clauses of the `SELECT`s being bound, innermost last.
+    pub(super) named_windows: Vec<HashMap<String, ast::WindowSpec>>,
 }
 
 impl<'db> BinderCtx<'db> {
@@ -37,6 +39,7 @@ impl<'db> BinderCtx<'db> {
             expr_depth: 0,
             probing_self_ref: false,
             saw_self_ref: false,
+            named_windows: Vec::new(),
         }
     }
 
@@ -837,21 +840,63 @@ pub(super) struct Scope<'a> {
     /// When `true` (used in `ON CONFLICT DO UPDATE`), unqualified column names resolve
     /// exclusively against `relations[0]` (the target table) rather than `excluded`.
     pub(super) unqualified_primary_only: bool,
+    /// Columns merged by `USING` / `NATURAL` joins, see [`BoundFrom::merged`].
+    merged: &'a [MergedColumn],
+    star: Option<&'a [StarItem]>,
+}
+
+/// The target of an unqualified column name.
+pub(super) enum ResolvedColumn<'a> {
+    Slot(usize, &'a ScopeColumn),
+    Merged(usize, &'a MergedColumn),
+}
+
+impl ResolvedColumn<'_> {
+    fn value(&self, depth: usize) -> HirExpr {
+        match self {
+            Self::Slot(index, col) => HirExpr::ColumnRef {
+                depth,
+                index: *index,
+                name: col.name.clone(),
+                data_type: col.data_type,
+            },
+            Self::Merged(_, col) => col.value(depth),
+        }
+    }
 }
 
 impl<'a> Scope<'a> {
-    pub(super) fn empty() -> Self {
+    pub(super) fn new(relations: Vec<&'a BoundRelation>) -> Self {
         Self {
-            relations: Vec::new(),
+            relations,
             unqualified_primary_only: false,
+            merged: &[],
+            star: None,
         }
     }
 
+    pub(super) fn empty() -> Self {
+        Self::new(Vec::new())
+    }
+
     pub(super) fn from_single(rel: &'a BoundRelation) -> Self {
+        Self::new(vec![rel])
+    }
+
+    pub(super) fn of_from(from: &'a BoundFrom) -> Self {
         Self {
-            relations: vec![rel],
+            relations: from.relations().collect(),
             unqualified_primary_only: false,
+            merged: &from.merged,
+            star: from.star.as_deref(),
         }
+    }
+
+    /// The scope of an `ON` clause that joins `right` to `from`.
+    pub(super) fn of_join(from: &'a BoundFrom, right: &'a BoundRelation) -> Self {
+        let mut scope = Self::of_from(from);
+        scope.relations.push(right);
+        scope
     }
 
     pub(super) fn for_on_conflict_update(
@@ -859,9 +904,52 @@ impl<'a> Scope<'a> {
         excluded: &'a BoundRelation,
     ) -> Self {
         Self {
-            relations: vec![target, excluded],
             unqualified_primary_only: true,
+            ..Self::new(vec![target, excluded])
         }
+    }
+
+    /// The columns of `SELECT *`, leaving out the relation at offset `except`.
+    pub(super) fn star_columns(&self, except: Option<usize>) -> Vec<(ColumnMeta, HirExpr)> {
+        let slot = |index: usize, c: &ScopeColumn| {
+            (
+                ColumnMeta::new(&c.name, c.data_type, c.nullable),
+                HirExpr::ColumnRef {
+                    depth: 0,
+                    index,
+                    name: c.name.clone(),
+                    data_type: c.data_type,
+                },
+            )
+        };
+        let Some(star) = self.star else {
+            return self
+                .relations
+                .iter()
+                .filter(|rel| Some(rel.offset) != except)
+                .flat_map(|rel| rel.user_slots())
+                .map(|(index, c)| slot(index, c))
+                .collect();
+        };
+        star.iter()
+            .map(|item| match item {
+                StarItem::Slot(index) => slot(*index, self.slot_column(*index)),
+                StarItem::Merged(pos) => {
+                    let m = &self.merged[*pos];
+                    (
+                        ColumnMeta::new(&m.name, m.data_type, m.nullable),
+                        m.value(0),
+                    )
+                }
+            })
+            .collect()
+    }
+
+    fn slot_column(&self, index: usize) -> &'a ScopeColumn {
+        self.relations
+            .iter()
+            .find_map(|rel| rel.columns.get(index.checked_sub(rel.offset)?))
+            .expect("star item names a scope column")
     }
 
     pub(super) fn hir_expr_is_nullable(&self, expr: &HirExpr) -> bool {
@@ -881,24 +969,36 @@ impl<'a> Scope<'a> {
         }
     }
 
-    fn resolve_unqualified(&self, col_name: &str) -> Result<(usize, &ScopeColumn)> {
-        let mut found: Option<(usize, &ScopeColumn)> = None;
+    pub(super) fn resolve_unqualified(&self, col_name: &str) -> Result<ResolvedColumn<'a>> {
+        let mut found = None;
         let search_rels = if self.unqualified_primary_only {
             &self.relations[..self.relations.len().min(1)]
         } else {
             self.relations.as_slice()
         };
-        for rel in search_rels {
-            for (local_idx, col) in rel.columns.iter().enumerate() {
-                if col.name == col_name {
-                    if found.is_some() {
-                        return Err(Error::SqlPlan(format!(
-                            "ambiguous column reference '{col_name}'"
-                        )));
-                    }
-                    found = Some((rel.offset + local_idx, col));
-                }
+        let merged = self
+            .merged
+            .iter()
+            .enumerate()
+            .filter(|(_, m)| m.name == col_name)
+            .map(|(pos, m)| ResolvedColumn::Merged(pos, m));
+        let slots = search_rels
+            .iter()
+            .flat_map(|rel| {
+                let offset = rel.offset;
+                (rel.columns.iter().enumerate()).map(move |(i, c)| (offset + i, c))
+            })
+            .filter(|(index, c)| {
+                c.name == col_name && !self.merged.iter().any(|m| m.hides.contains(index))
+            })
+            .map(|(index, c)| ResolvedColumn::Slot(index, c));
+        for candidate in merged.chain(slots) {
+            if found.is_some() {
+                return Err(Error::SqlPlan(format!(
+                    "ambiguous column reference '{col_name}'"
+                )));
             }
+            found = Some(candidate);
         }
         found.ok_or_else(|| Error::SqlPlan(format!("unknown column '{col_name}'")))
     }
@@ -928,21 +1028,17 @@ impl<'a> Scope<'a> {
     }
 }
 
-pub(super) fn resolve_unqualified_chain<'a>(
-    current: &'a Scope<'a>,
-    outers: &[&'a Scope<'a>],
+pub(super) fn resolve_unqualified_chain(
+    current: &Scope<'_>,
+    outers: &[&Scope<'_>],
     col_name: &str,
-) -> Result<(usize, usize, &'a ScopeColumn)> {
-    match current.resolve_unqualified(col_name) {
-        Ok((idx, col)) => return Ok((0, idx, col)),
-        Err(Error::SqlPlan(msg)) if msg.starts_with("ambiguous") => {
-            return Err(Error::SqlPlan(msg));
-        }
-        Err(_) => {}
-    }
-    for (i, outer) in outers.iter().rev().enumerate() {
-        match outer.resolve_unqualified(col_name) {
-            Ok((idx, col)) => return Ok((i + 1, idx, col)),
+) -> Result<HirExpr> {
+    for (depth, scope) in std::iter::once(&current)
+        .chain(outers.iter().rev())
+        .enumerate()
+    {
+        match scope.resolve_unqualified(col_name) {
+            Ok(col) => return Ok(col.value(depth)),
             Err(Error::SqlPlan(msg)) if msg.starts_with("ambiguous") => {
                 return Err(Error::SqlPlan(msg));
             }

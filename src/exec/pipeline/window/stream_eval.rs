@@ -1248,6 +1248,11 @@ impl StreamingWinState {
             WindowFuncKind::Rank => return Some(Self::Rank),
             WindowFuncKind::DenseRank => return Some(Self::DenseRank),
             WindowFuncKind::Lag | WindowFuncKind::Lead => return Some(Self::Offset),
+            // The target row depends on the frame of each row. The accumulator is unused.
+            WindowFuncKind::NthValue => {
+                let acc = StreamAggAcc::CountStar(0);
+                return Some(Self::Replay(ReplayFrame::new(acc, ctx)));
+            }
             _ => {}
         }
 
@@ -1444,9 +1449,7 @@ impl StreamingWinState {
                     window_values_to_array(&vals, wf.output_type, output_memory)
                 }
             }
-            Self::Replay(frame) => {
-                frame.emit(wf, global_pos..global_pos + n, replay, ctx, output_memory)
-            }
+            Self::Replay(frame) => frame.emit(wf, batch, global_pos, replay, ctx, output_memory),
             Self::Offset => emit_spilled_offset(wf, batch, global_pos, replay, ctx, output_memory),
             Self::BoundedRows(sliding) => {
                 emit_bounded_rows(wf, batch, global_pos, sliding, replay, ctx, output_memory)

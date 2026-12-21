@@ -111,6 +111,11 @@ fn bind_query_ctx_inner(
                                 "CYCLE clause requires a recursive CTE".into(),
                             ));
                         }
+                        if ctx.exts.searches.contains_key(&loc) {
+                            return Err(Error::SqlPlan(
+                                "SEARCH clause requires a recursive CTE".into(),
+                            ));
+                        }
                         let mut bound = bind_query_ctx(ctx, &cte.query, outer_scopes)?;
                         apply_cte_column_aliases(
                             cte_name,
@@ -126,6 +131,7 @@ fn bind_query_ctx_inner(
                             },
                         );
                         ctes.push(BoundCte::NonRecursive {
+                            materialized: cte_materialized(cte),
                             id,
                             name: cte_name.clone(),
                             query: Box::new(bound),
@@ -154,6 +160,11 @@ fn bind_query_ctx_inner(
                             "CYCLE clause requires WITH RECURSIVE".into(),
                         ));
                     }
+                    if ctx.exts.searches.contains_key(&loc) {
+                        return Err(Error::SqlPlan(
+                            "SEARCH clause requires WITH RECURSIVE".into(),
+                        ));
+                    }
                     if ctx.cte_scopes.last().unwrap().contains_key(&cte_name) {
                         return Err(Error::SqlPlan(format!(
                             "WITH query name '{cte_name}' specified more than once"
@@ -175,6 +186,7 @@ fn bind_query_ctx_inner(
                         .unwrap()
                         .insert(cte_name.clone(), entry);
                     ctes.push(BoundCte::NonRecursive {
+                        materialized: cte_materialized(cte),
                         id,
                         name: cte_name,
                         query: Box::new(bound_cte_query),
@@ -188,6 +200,12 @@ fn bind_query_ctx_inner(
     } else {
         bind_query_body_and_tail(ctx, query, Vec::new(), outer_scopes)
     }
+}
+
+fn cte_materialized(cte: &ast::Cte) -> Option<bool> {
+    cte.materialized
+        .as_ref()
+        .map(|m| matches!(m, ast::CteAsMaterialized::Materialized))
 }
 
 /// Tarjan's strongly connected components algorithm.
@@ -539,27 +557,94 @@ fn is_lossless_recursive_coercion(step_ty: DataType, anchor_ty: DataType) -> boo
     )
 }
 
+/// Resolve the columns of a `SEARCH` or `CYCLE` clause.
+fn bind_path_columns(
+    cte_name: &str,
+    clause: &str,
+    names: &[String],
+    base_cols: &[ColumnMeta],
+) -> Result<Vec<usize>> {
+    let mut cols = Vec::with_capacity(names.len());
+    for name in names {
+        let mut matching = base_cols
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| &c.name == name);
+        let Some((idx, _)) = matching.next() else {
+            return Err(Error::SqlPlan(format!(
+                "{clause} column '{name}' not found in recursive CTE '{cte_name}'"
+            )));
+        };
+        if matching.next().is_some() {
+            return Err(Error::SqlPlan(format!(
+                "ambiguous {clause} column '{name}' in recursive CTE '{cte_name}'"
+            )));
+        }
+        if cols.contains(&idx) {
+            return Err(Error::SqlPlan(format!(
+                "{clause} column '{name}' specified more than once"
+            )));
+        }
+        cols.push(idx);
+    }
+    Ok(cols)
+}
+
+fn bind_search_spec(
+    cte_name: &str,
+    spec: &CteSearchSpec,
+    base_cols: &[ColumnMeta],
+) -> Result<BoundSearchSpec> {
+    let cols = bind_path_columns(cte_name, "SEARCH", &spec.cols, base_cols)?;
+    let seq_type = if spec.depth_first {
+        let types = cols.iter().map(|&i| Some(base_cols[i].data_type));
+        let elem = unify_branch_types(types).ok_or_else(|| {
+            Error::SqlPlan(format!(
+                "SEARCH DEPTH FIRST columns of recursive CTE '{cte_name}' must have a common type; add an explicit CAST"
+            ))
+        })?;
+        DataType::list_of(elem)?
+    } else {
+        DataType::Int64
+    };
+    Ok(BoundSearchSpec {
+        cols,
+        seq_col: spec.seq_col.clone(),
+        seq_type,
+    })
+}
+
+fn bind_path_spec(
+    cte_name: &str,
+    search: Option<&CteSearchSpec>,
+    cycle: Option<&CteCycleSpec>,
+    base_cols: &[ColumnMeta],
+) -> Result<Option<BoundPathSpec>> {
+    let search = search
+        .map(|s| bind_search_spec(cte_name, s, base_cols))
+        .transpose()?;
+    let cycle = cycle
+        .map(|c| bind_cycle_spec(cte_name, c, base_cols))
+        .transpose()?;
+    if let Some(s) = &search {
+        let taken = base_cols.iter().any(|c| c.name == s.seq_col)
+            || (cycle.iter()).any(|c| s.seq_col == c.mark_col || s.seq_col == c.path_col);
+        if taken {
+            return Err(Error::SqlPlan(format!(
+                "SEARCH column '{}' conflicts with another column of '{cte_name}'",
+                s.seq_col
+            )));
+        }
+    }
+    Ok((search.is_some() || cycle.is_some()).then_some(BoundPathSpec { search, cycle }))
+}
+
 fn bind_cycle_spec(
     cte_name: &str,
     spec: &CteCycleSpec,
     base_cols: &[ColumnMeta],
 ) -> Result<BoundCycleSpec> {
-    let mut matching = base_cols
-        .iter()
-        .enumerate()
-        .filter(|(_, c)| c.name == spec.col);
-    let Some((col_idx, col_meta)) = matching.next() else {
-        return Err(Error::SqlPlan(format!(
-            "CYCLE column '{}' not found in recursive CTE '{cte_name}'",
-            spec.col
-        )));
-    };
-    if matching.next().is_some() {
-        return Err(Error::SqlPlan(format!(
-            "ambiguous CYCLE column '{}' in recursive CTE '{cte_name}'",
-            spec.col
-        )));
-    }
+    let cols = bind_path_columns(cte_name, "CYCLE", &spec.cols, base_cols)?;
     if spec.mark_col == spec.path_col {
         return Err(Error::SqlPlan(format!(
             "CYCLE mark column '{}' and path column '{}' must be distinct",
@@ -580,7 +665,10 @@ fn bind_cycle_spec(
             )));
         }
     }
-    let path_type = DataType::list_of(col_meta.data_type)?;
+    let path_type = DataType::list_of(match cols.as_slice() {
+        [col] => base_cols[*col].data_type,
+        _ => DataType::VarChar,
+    })?;
     let (mark_val, default_val, mark_type) = match (&spec.mark_val, &spec.default_val) {
         (None, None) => (Value::Bool(true), Value::Bool(false), DataType::Bool),
         (Some(mark_ast), Some(def_ast)) => {
@@ -622,7 +710,7 @@ fn bind_cycle_spec(
         _ => unreachable!("preprocess enforces TO and DEFAULT appear together"),
     };
     Ok(BoundCycleSpec {
-        col_idx,
+        cols,
         mark_col: spec.mark_col.clone(),
         mark_val,
         default_val,
@@ -653,6 +741,7 @@ fn bind_recursive_group(
         cte: &'a ast::Cte,
         key_spec: Option<CteKeySpec>,
         cycle_spec: Option<CteCycleSpec>,
+        search_spec: Option<CteSearchSpec>,
         anchor_asts: Vec<&'a ast::SetExpr>,
         step_asts: Vec<&'a ast::SetExpr>,
     }
@@ -667,6 +756,17 @@ fn bind_recursive_group(
         let loc = cte.alias.name.span.start;
         let key_spec = ctx.exts.keys.get(&loc).cloned();
         let cycle_spec = ctx.exts.cycles.get(&loc).cloned();
+        let search_spec = ctx.exts.searches.get(&loc).cloned();
+        if search_spec.is_some() && (is_mutual || key_spec.is_some()) {
+            return Err(Error::SqlPlan(format!(
+                "SEARCH clause is not supported on recursive CTE '{cte_name}', which {}",
+                if is_mutual {
+                    "is mutually recursive"
+                } else {
+                    "has USING KEY"
+                }
+            )));
+        }
 
         if is_mutual && key_spec.is_some() {
             return Err(Error::SqlPlan(format!(
@@ -756,6 +856,7 @@ fn bind_recursive_group(
             cte,
             key_spec,
             cycle_spec,
+            search_spec,
             anchor_asts,
             step_asts,
         });
@@ -775,7 +876,7 @@ fn bind_recursive_group(
     let mut bound_anchors: Vec<Vec<BoundSetExpr>> = vec![Vec::new(); raw_members.len()];
     let mut frozen_base_cols: Vec<Option<Vec<ColumnMeta>>> = vec![None; raw_members.len()];
     let mut modes: Vec<Option<RecursiveMode>> = vec![None; raw_members.len()];
-    let mut bound_cycles: Vec<Option<BoundCycleSpec>> = vec![None; raw_members.len()];
+    let mut bound_paths: Vec<Option<BoundPathSpec>> = vec![None; raw_members.len()];
 
     for (mi, rm) in raw_members.iter().enumerate() {
         if rm.anchor_asts.is_empty() {
@@ -783,14 +884,7 @@ fn bind_recursive_group(
         }
         let mut anchors = Vec::with_capacity(rm.anchor_asts.len());
         for anchor_ast in &rm.anchor_asts {
-            let bound = bind_set_expr(ctx, anchor_ast, outer_scopes)?;
-            if bound.references_outer_ge(1) {
-                return Err(Error::SqlPlan(format!(
-                    "correlated outer references are not supported in recursive CTE '{}'",
-                    rm.name
-                )));
-            }
-            anchors.push(bound);
+            anchors.push(bind_set_expr(ctx, anchor_ast, outer_scopes)?);
         }
         let (mut cols, untyped) = unify_branch_metadata(&anchors, &rm.name)?;
         apply_cte_column_aliases(&rm.name, &rm.cte.alias.columns, &mut cols)?;
@@ -805,11 +899,12 @@ fn bind_recursive_group(
             }
         }
         let mode = build_member_mode(rm.key_spec.as_ref(), &cols, distinct)?;
-        let cycle = rm
-            .cycle_spec
-            .as_ref()
-            .map(|c| bind_cycle_spec(&rm.name, c, &cols))
-            .transpose()?;
+        let path = bind_path_spec(
+            &rm.name,
+            rm.search_spec.as_ref(),
+            rm.cycle_spec.as_ref(),
+            &cols,
+        )?;
         let feedback_cols = cols
             .iter()
             .map(|c| ColumnMeta::new(c.name.clone(), c.data_type, true))
@@ -825,7 +920,7 @@ fn bind_recursive_group(
         bound_anchors[mi] = anchors;
         frozen_base_cols[mi] = Some(cols);
         modes[mi] = Some(mode);
-        bound_cycles[mi] = cycle;
+        bound_paths[mi] = path;
     }
 
     // Step 2: Iteratively resolve types for mutual-recursion members without anchors by binding
@@ -906,19 +1001,13 @@ fn bind_recursive_group(
     for (mi, rm) in raw_members.into_iter().enumerate() {
         let base_cols = frozen_base_cols[mi].take().unwrap();
         let mode = modes[mi].take().unwrap();
-        let cycle = bound_cycles[mi].take();
+        let path = bound_paths[mi].take();
         let anchors = std::mem::take(&mut bound_anchors[mi]);
         let mut output_columns = base_cols.clone();
         let mut bound_steps = Vec::with_capacity(rm.step_asts.len());
 
         for step_ast in rm.step_asts {
             let mut branch = bind_set_expr(ctx, step_ast, outer_scopes)?;
-            if branch.references_outer_ge(1) {
-                return Err(Error::SqlPlan(format!(
-                    "correlated feedback is not supported in recursive CTE '{}'",
-                    rm.name
-                )));
-            }
             if !mode.is_keyed() {
                 let ref_count = validate_recursive_step_set_expr(
                     &mut branch,
@@ -938,9 +1027,9 @@ fn bind_recursive_group(
                         rm.name
                     )));
                 }
-                if cycle.is_some() && ref_count > 1 {
+                if path.is_some() && ref_count > 1 {
                     return Err(Error::SqlPlan(format!(
-                        "CYCLE clause is not supported on non-linear recursive CTE '{}'",
+                        "SEARCH / CYCLE clause is not supported on non-linear recursive CTE '{}'",
                         rm.name
                     )));
                 }
@@ -973,9 +1062,8 @@ fn bind_recursive_group(
             bound_steps.push(branch);
         }
 
-        if let Some(ref c) = cycle {
-            output_columns.push(ColumnMeta::new(c.mark_col.clone(), c.mark_type, false));
-            output_columns.push(ColumnMeta::new(c.path_col.clone(), c.path_type, false));
+        if let Some(path) = &path {
+            output_columns.extend(path.columns());
         }
 
         members.push(BoundRecursiveMember {
@@ -984,7 +1072,7 @@ fn bind_recursive_group(
             mode,
             anchors,
             steps: bound_steps,
-            cycle,
+            path,
             output_columns,
         });
     }
@@ -1130,8 +1218,12 @@ fn expr_refs_recursive_group(
         HirExpr::ScalarSubquery(q) | HirExpr::Exists { subquery: q, .. } => {
             query_refs_recursive_group(q, group_ids)
         }
-        HirExpr::InSubquery { expr, subquery, .. } => {
-            expr_refs_recursive_group(expr, group_ids)
+        HirExpr::InSubquery {
+            exprs, subquery, ..
+        } => {
+            exprs
+                .iter()
+                .any(|e| expr_refs_recursive_group(e, group_ids))
                 || query_refs_recursive_group(subquery, group_ids)
         }
         HirExpr::Window(w) => {
@@ -1575,14 +1667,7 @@ fn bind_set_expr_inner(
                 ast::SetOperator::Except | ast::SetOperator::Minus => SetOpKind::Except,
             };
             let all = match set_quantifier {
-                ast::SetQuantifier::All => {
-                    if set_op != SetOpKind::Union {
-                        return Err(Error::SqlPlan(format!(
-                            "{op} ALL is not supported (use {op} or UNION ALL)"
-                        )));
-                    }
-                    true
-                }
+                ast::SetQuantifier::All => true,
                 ast::SetQuantifier::None | ast::SetQuantifier::Distinct => false,
                 other => {
                     return Err(Error::SqlPlan(format!(
@@ -1724,9 +1809,37 @@ pub(super) fn bind_select(
     order_by_asts: &[ast::OrderByExpr],
     outer_scopes: &[&Scope<'_>],
 ) -> Result<(BoundSelect, Vec<HirOrderBy>)> {
+    ctx.named_windows
+        .push(resolve_named_windows(&select.named_window)?);
+    let result = bind_select_inner(ctx, select, order_by_asts, outer_scopes);
+    ctx.named_windows.pop();
+    result
+}
+
+fn bind_select_inner(
+    ctx: &mut BinderCtx<'_>,
+    select: &ast::Select,
+    order_by_asts: &[ast::OrderByExpr],
+    outer_scopes: &[&Scope<'_>],
+) -> Result<(BoundSelect, Vec<HirOrderBy>)> {
+    if select.into.is_some() {
+        return Err(Error::SqlPlan(
+            "SELECT ... INTO is only allowed in a top-level SELECT".into(),
+        ));
+    }
+    let mut distinct_on_asts: &[AstExpr] = &[];
     let distinct = match &select.distinct {
         None => false,
         Some(ast::Distinct::Distinct) => true,
+        Some(ast::Distinct::On(keys)) => {
+            if keys.is_empty() {
+                return Err(Error::SqlPlan(
+                    "DISTINCT ON requires at least one expression".into(),
+                ));
+            }
+            distinct_on_asts = keys;
+            false
+        }
         Some(other) => {
             return Err(Error::SqlPlan(format!(
                 "unsupported DISTINCT form: {other}"
@@ -1742,10 +1855,7 @@ pub(super) fn bind_select(
     };
 
     let scope = match &bound_from {
-        Some(f) => Scope {
-            relations: f.relations().collect(),
-            unqualified_primary_only: false,
-        },
+        Some(f) => Scope::of_from(f),
         None => Scope::empty(),
     };
 
@@ -1789,9 +1899,27 @@ pub(super) fn bind_select(
     for order in order_by_asts {
         check_ast_expr_budget(&order.expr)?;
     }
+    for key in distinct_on_asts {
+        check_ast_expr_budget(key)?;
+    }
+    let window_exprs = select.named_window.iter().flat_map(|def| match &def.1 {
+        ast::NamedWindowExpr::WindowSpec(spec) => spec
+            .partition_by
+            .iter()
+            .chain(spec.order_by.iter().map(|o| &o.expr))
+            .collect(),
+        ast::NamedWindowExpr::NamedWindow(_) => Vec::new(),
+    });
+    let mut window_has_aggregate = false;
+    for e in window_exprs {
+        check_ast_expr_budget(e)?;
+        window_has_aggregate |= expr_contains_aggregate(e);
+    }
 
     // Detect if this is an aggregate/grouped query (excluding windowed aggregates like `SUM(x) OVER (...)`).
     let has_aggregates = select.having.is_some()
+        || window_has_aggregate
+        || distinct_on_asts.iter().any(expr_contains_aggregate)
         || order_by_asts
             .iter()
             .any(|order| expr_contains_aggregate(&order.expr))
@@ -1815,22 +1943,12 @@ pub(super) fn bind_select(
                         "SELECT * cannot be used with GROUP BY or aggregates".into(),
                     ));
                 }
-                let Some(ref from) = bound_from else {
+                if bound_from.is_none() {
                     return Err(Error::SqlPlan("SELECT * requires a FROM clause".into()));
-                };
-                for rel in from.relations() {
-                    for (local_idx, c) in rel.columns.iter().enumerate() {
-                        if c.is_system {
-                            continue;
-                        }
-                        output_columns.push(ColumnMeta::new(&c.name, c.data_type, c.nullable));
-                        select_exprs.push(HirExpr::ColumnRef {
-                            depth: 0,
-                            index: rel.offset + local_idx,
-                            name: c.name.clone(),
-                            data_type: c.data_type,
-                        });
-                    }
+                }
+                for (meta, value) in scope.star_columns(None) {
+                    output_columns.push(meta);
+                    select_exprs.push(value);
                 }
             }
             ast::SelectItem::QualifiedWildcard(kind, _) => {
@@ -1928,30 +2046,21 @@ pub(super) fn bind_select(
         None
     };
 
-    // Bind ORDER BY: every item resolves to a slot in `select_exprs` (appending hidden sort
-    // keys to `select_exprs` when not DISTINCT and not already projected).
-    let mut order_by = Vec::with_capacity(order_by_asts.len());
-    for oe in order_by_asts {
-        let asc = !matches!(oe.options.sort, Some(ast::OrderBySort::Desc));
-        let nulls_first = oe.options.nulls_first.unwrap_or(!asc);
-
-        let output_pos = match try_order_by_ordinal(&oe.expr, output_columns.len())? {
+    // Bind ORDER BY and DISTINCT ON: every item resolves to a slot in `select_exprs`
+    // (appending hidden keys when not DISTINCT and not already projected).
+    let mut bind_key = |ctx: &mut BinderCtx<'_>, e: &AstExpr| -> Result<(usize, HirExpr)> {
+        let output_pos = match try_order_by_ordinal(e, output_columns.len())? {
             Some(pos) => Some(pos),
-            None => try_order_by_alias(&oe.expr, &output_columns),
+            None => try_order_by_alias(e, &output_columns),
         };
-
-        let bound_ob = if let Some(pos) = output_pos {
-            HirExpr::ColumnRef {
-                depth: 0,
-                index: pos,
-                name: output_columns[pos].name.clone(),
-                data_type: output_columns[pos].data_type,
-            }
+        let (index, name, data_type) = if let Some(pos) = output_pos {
+            let meta = &output_columns[pos];
+            (pos, meta.name.clone(), meta.data_type)
         } else {
             let expr = if is_grouped {
                 bind_post_agg_expr(
                     ctx,
-                    &oe.expr,
+                    e,
                     &scope,
                     outer_scopes,
                     &group_by,
@@ -1959,48 +2068,94 @@ pub(super) fn bind_select(
                     true,
                 )?
             } else {
-                bind_hir_expr(ctx, &oe.expr, &scope, outer_scopes, ExprFlags::SELECT)?
+                bind_hir_expr(ctx, e, &scope, outer_scopes, ExprFlags::SELECT)?
             };
-            let existing = select_exprs.iter().position(|selected| selected == &expr);
-            if let Some(pos) = existing.filter(|&p| p < output_columns.len()) {
-                HirExpr::ColumnRef {
-                    depth: 0,
-                    index: pos,
-                    name: output_columns[pos].name.clone(),
-                    data_type: output_columns[pos].data_type,
+            match select_exprs.iter().position(|selected| selected == &expr) {
+                Some(pos) if pos < output_columns.len() => {
+                    let meta = &output_columns[pos];
+                    (pos, meta.name.clone(), meta.data_type)
                 }
-            } else if distinct {
-                return Err(Error::SqlPlan(format!(
-                    "ORDER BY expression '{}' must appear in SELECT DISTINCT list",
-                    oe.expr
-                )));
-            } else {
-                let data_type = expr.inferred_type().unwrap_or(DataType::VarChar);
-                let index = existing.unwrap_or(select_exprs.len());
-                if existing.is_none() {
-                    select_exprs.push(expr);
+                _ if distinct => {
+                    return Err(Error::SqlPlan(format!(
+                        "ORDER BY expression '{e}' must appear in SELECT DISTINCT list"
+                    )));
                 }
-                HirExpr::ColumnRef {
-                    depth: 0,
-                    index,
-                    name: oe.expr.to_string(),
-                    data_type,
+                existing => {
+                    let data_type = expr.inferred_type().unwrap_or(DataType::VarChar);
+                    let index = existing.unwrap_or(select_exprs.len());
+                    if existing.is_none() {
+                        select_exprs.push(expr);
+                    }
+                    (index, e.to_string(), data_type)
                 }
             }
         };
+        Ok((
+            index,
+            HirExpr::ColumnRef {
+                depth: 0,
+                index,
+                name,
+                data_type,
+            },
+        ))
+    };
 
+    let mut order_by = Vec::with_capacity(order_by_asts.len());
+    let mut order_slots = Vec::with_capacity(order_by_asts.len());
+    for oe in order_by_asts {
+        let asc = !matches!(oe.options.sort, Some(ast::OrderBySort::Desc));
+        let nulls_first = oe.options.nulls_first.unwrap_or(!asc);
+        let (index, expr) = bind_key(ctx, &oe.expr)?;
+        order_slots.push((index, asc, nulls_first));
         order_by.push(HirOrderBy {
-            expr: bound_ob,
+            expr,
             asc,
             nulls_first,
         });
     }
+
+    let distinct_on = if distinct_on_asts.is_empty() {
+        None
+    } else {
+        let mut keys = Vec::with_capacity(distinct_on_asts.len());
+        for e in distinct_on_asts {
+            let (index, _) = bind_key(ctx, e)?;
+            if !keys.contains(&index) {
+                keys.push(index);
+            }
+        }
+        // The first ORDER BY items must be the DISTINCT ON keys, in any order. Otherwise the
+        // rows of one key would not be adjacent in the requested order.
+        let mut leading = std::collections::BTreeSet::new();
+        for (index, ..) in &order_slots {
+            if keys.contains(index) {
+                leading.insert(*index);
+            } else if leading.len() < keys.len() {
+                return Err(Error::SqlPlan(
+                    "SELECT DISTINCT ON expressions must match initial ORDER BY expressions".into(),
+                ));
+            } else {
+                break;
+            }
+        }
+        // Rows that ORDER BY leaves tied are told apart by the selected columns, so the
+        // surviving row does not depend on the thread count or batch size.
+        let mut order = order_slots;
+        for index in 0..output_columns.len() {
+            if !keys.contains(&index) && order.iter().all(|(i, ..)| *i != index) {
+                order.push((index, true, false));
+            }
+        }
+        Some(BoundDistinctOn { keys, order })
+    };
 
     Ok((
         BoundSelect {
             from: bound_from,
             filter,
             distinct,
+            distinct_on,
             group_by,
             aggregates,
             has_aggregates,
@@ -2066,23 +2221,23 @@ pub(super) fn bind_from_clauses(
 ) -> Result<BoundFrom> {
     let mut from_iter = from.iter();
     let first = from_iter.next().expect("non-empty FROM list");
-    let mut base = bind_table_factor_query(ctx, &first.relation, 0, outer_scopes)?;
+    let base = bind_table_factor_query(ctx, &first.relation, 0, outer_scopes)?;
     let mut next_offset = base.width;
-    let mut joins: Vec<BoundJoin> = Vec::new();
+    let mut out = BoundFrom::new(base);
 
     for j in &first.joins {
         let left_width = next_offset;
-        let (kind, right_outer, on_ast, match_cond_ast) = match &j.join_operator {
+        let (kind, right_outer, constraint, match_cond_ast) = match &j.join_operator {
             ast::JoinOperator::Inner(c) | ast::JoinOperator::Join(c) => {
-                (JoinKind::Inner, false, extract_join_on(c)?, None)
+                (JoinKind::Inner, false, Some(c), None)
             }
             ast::JoinOperator::Left(c) | ast::JoinOperator::LeftOuter(c) => {
-                (JoinKind::Left, false, extract_join_on(c)?, None)
+                (JoinKind::Left, false, Some(c), None)
             }
             ast::JoinOperator::Right(c) | ast::JoinOperator::RightOuter(c) => {
-                (JoinKind::Left, true, extract_join_on(c)?, None)
+                (JoinKind::Left, true, Some(c), None)
             }
-            ast::JoinOperator::FullOuter(c) => (JoinKind::Full, false, extract_join_on(c)?, None),
+            ast::JoinOperator::FullOuter(c) => (JoinKind::Full, false, Some(c), None),
             ast::JoinOperator::CrossJoin(_) => (JoinKind::Cross, false, None, None),
             ast::JoinOperator::AsOf {
                 match_condition,
@@ -2090,7 +2245,7 @@ pub(super) fn bind_from_clauses(
             } => (
                 JoinKind::Asof,
                 false,
-                extract_join_on(constraint)?,
+                Some(constraint),
                 Some(match_condition),
             ),
             other => {
@@ -2104,55 +2259,83 @@ pub(super) fn bind_from_clauses(
             ));
         }
         let is_lateral = !disallows_lateral && is_lateral_table_factor(&j.relation);
-        let mut right = if is_lateral {
-            let mut prev_rels: Vec<&BoundRelation> = Vec::with_capacity(joins.len() + 1);
-            prev_rels.push(&base);
-            for prev in &joins {
-                prev_rels.push(&prev.right);
-            }
-            let prev_scope = Scope {
-                relations: prev_rels,
-                unqualified_primary_only: false,
-            };
-            let mut lateral_outers = outer_scopes.to_vec();
-            lateral_outers.push(&prev_scope);
-            bind_table_factor_query(ctx, &j.relation, next_offset, &lateral_outers)?
-        } else {
-            bind_table_factor_query(ctx, &j.relation, next_offset, outer_scopes)?
-        };
+        let mut right = bind_join_right(
+            ctx,
+            &out,
+            &j.relation,
+            next_offset,
+            is_lateral,
+            outer_scopes,
+        )?;
         next_offset += right.width;
-        let mut rel_refs: Vec<&BoundRelation> = Vec::with_capacity(joins.len() + 2);
-        rel_refs.push(&base);
-        for prev in &joins {
-            rel_refs.push(&prev.right);
-        }
-        rel_refs.push(&right);
-        let join_scope = Scope {
-            relations: rel_refs,
-            unqualified_primary_only: false,
-        };
         let asof_match = if let Some(mc_ast) = match_cond_ast {
+            let join_scope = Scope::of_join(&out, &right);
             let mc_hir = bind_hir_expr(ctx, mc_ast, &join_scope, outer_scopes, ExprFlags::FILTER)?;
             Some(validate_asof_match_condition(mc_hir, left_width)?)
         } else {
             None
         };
-        let on = on_ast
-            .map(|e| bind_hir_expr(ctx, e, &join_scope, outer_scopes, ExprFlags::FILTER))
-            .transpose()?;
+        let mut merge = None;
+        let on = match constraint {
+            None | Some(ast::JoinConstraint::None) => None,
+            Some(ast::JoinConstraint::On(e)) => {
+                let join_scope = Scope::of_join(&out, &right);
+                Some(bind_hir_expr(
+                    ctx,
+                    e,
+                    &join_scope,
+                    outer_scopes,
+                    ExprFlags::FILTER,
+                )?)
+            }
+            Some(ast::JoinConstraint::Using(cols)) => {
+                let mut names = Vec::with_capacity(cols.len());
+                for col in cols {
+                    let name = normalize_object_name(col)?;
+                    if names.contains(&name) {
+                        return Err(Error::SqlPlan(format!(
+                            "column name '{name}' appears more than once in USING clause"
+                        )));
+                    }
+                    names.push(name);
+                }
+                let (on, state) = merge_join_columns(&out, &right, &names, kind, right_outer)?;
+                merge = Some(state);
+                on
+            }
+            Some(ast::JoinConstraint::Natural) => {
+                let names: Vec<String> = Scope::of_from(&out)
+                    .star_columns(None)
+                    .into_iter()
+                    .map(|(meta, _)| meta.name)
+                    .filter(|name| right.user_slots().any(|(_, c)| c.name == *name))
+                    .collect();
+                let (on, state) = merge_join_columns(&out, &right, &names, kind, right_outer)?;
+                merge = Some(state);
+                on
+            }
+            Some(other) => {
+                return Err(Error::SqlPlan(format!(
+                    "unsupported JOIN constraint (use ON, USING (...) or NATURAL): {other:?}"
+                )));
+            }
+        };
         if kind == JoinKind::Asof
             && let Some(ref on_hir) = on
         {
             validate_asof_on_clause(on_hir, left_width)?;
         }
         if right_outer || kind == JoinKind::Full {
-            for column in &mut base.columns {
+            for column in &mut out.base.columns {
                 column.nullable = true;
             }
-            for prev in &mut joins {
+            for prev in &mut out.joins {
                 for column in &mut prev.right.columns {
                     column.nullable = true;
                 }
+            }
+            for column in &mut out.merged {
+                column.nullable = true;
             }
         }
         if (!right_outer && kind == JoinKind::Left)
@@ -2162,7 +2345,19 @@ pub(super) fn bind_from_clauses(
                 column.nullable = true;
             }
         }
-        joins.push(BoundJoin {
+        match merge {
+            Some(merge) => {
+                for (pos, column) in merge.columns {
+                    match pos {
+                        Some(pos) => out.merged[pos] = column,
+                        None => out.merged.push(column),
+                    }
+                }
+                out.star = Some(merge.star);
+            }
+            None => extend_star(&mut out, &right),
+        }
+        out.joins.push(BoundJoin {
             kind,
             right_outer,
             is_lateral,
@@ -2181,24 +2376,17 @@ pub(super) fn bind_from_clauses(
             ));
         }
         let is_lateral = is_lateral_table_factor(&extra.relation);
-        let right = if is_lateral {
-            let mut prev_rels: Vec<&BoundRelation> = Vec::with_capacity(joins.len() + 1);
-            prev_rels.push(&base);
-            for prev in &joins {
-                prev_rels.push(&prev.right);
-            }
-            let prev_scope = Scope {
-                relations: prev_rels,
-                unqualified_primary_only: false,
-            };
-            let mut lateral_outers = outer_scopes.to_vec();
-            lateral_outers.push(&prev_scope);
-            bind_table_factor_query(ctx, &extra.relation, next_offset, &lateral_outers)?
-        } else {
-            bind_table_factor_query(ctx, &extra.relation, next_offset, outer_scopes)?
-        };
+        let right = bind_join_right(
+            ctx,
+            &out,
+            &extra.relation,
+            next_offset,
+            is_lateral,
+            outer_scopes,
+        )?;
         next_offset += right.width;
-        joins.push(BoundJoin {
+        extend_star(&mut out, &right);
+        out.joins.push(BoundJoin {
             kind: JoinKind::Cross,
             right_outer: false,
             is_lateral,
@@ -2208,17 +2396,155 @@ pub(super) fn bind_from_clauses(
         });
     }
 
-    Ok(BoundFrom { base, joins })
+    Ok(out)
 }
 
-fn extract_join_on(constraint: &ast::JoinConstraint) -> Result<Option<&AstExpr>> {
-    match constraint {
-        ast::JoinConstraint::On(e) => Ok(Some(e)),
-        ast::JoinConstraint::None => Ok(None),
-        other => Err(Error::SqlPlan(format!(
-            "unsupported JOIN constraint (use ON ...): {other:?}"
-        ))),
+fn bind_join_right(
+    ctx: &mut BinderCtx<'_>,
+    left: &BoundFrom,
+    factor: &ast::TableFactor,
+    offset: usize,
+    is_lateral: bool,
+    outer_scopes: &[&Scope<'_>],
+) -> Result<BoundRelation> {
+    if !is_lateral {
+        return bind_table_factor_query(ctx, factor, offset, outer_scopes);
     }
+    let left_scope = Scope::of_from(left);
+    let mut lateral_outers = outer_scopes.to_vec();
+    lateral_outers.push(&left_scope);
+    bind_table_factor_query(ctx, factor, offset, &lateral_outers)
+}
+
+fn extend_star(from: &mut BoundFrom, right: &BoundRelation) {
+    if let Some(star) = &mut from.star {
+        star.extend(right.user_slots().map(|(index, _)| StarItem::Slot(index)));
+    }
+}
+
+/// The effect of `USING` / `NATURAL` on [`BoundFrom::merged`] and [`BoundFrom::star`].
+struct JoinMerge {
+    /// Merged columns, with the position of the earlier merge each one replaces.
+    columns: Vec<(Option<usize>, MergedColumn)>,
+    star: Vec<StarItem>,
+}
+
+/// Merge the columns `names` of both join sides. Returns the join condition and the new
+/// column layout: merged columns, then the other left columns, then the other right columns.
+fn merge_join_columns(
+    left: &BoundFrom,
+    right: &BoundRelation,
+    names: &[String],
+    kind: JoinKind,
+    right_outer: bool,
+) -> Result<(Option<HirExpr>, JoinMerge)> {
+    let left_scope = Scope::of_from(left);
+    let mut conditions = Vec::with_capacity(names.len());
+    let mut columns = Vec::with_capacity(names.len());
+    let mut taken = Vec::with_capacity(names.len() * 2);
+    let mut star = Vec::new();
+    let mut next_pos = left.merged.len();
+    for name in names {
+        let context = |e: Error| match e {
+            Error::SqlPlan(msg) => {
+                Error::SqlPlan(format!("{msg} on the left side of JOIN ... USING"))
+            }
+            e => e,
+        };
+        let (pos, l) = match left_scope.resolve_unqualified(name).map_err(context)? {
+            ResolvedColumn::Slot(index, c) => {
+                taken.push(StarItem::Slot(index));
+                let column = MergedColumn {
+                    name: name.clone(),
+                    data_type: c.data_type,
+                    nullable: c.nullable,
+                    sources: vec![(index, c.data_type)],
+                    hides: vec![index],
+                };
+                (None, column)
+            }
+            ResolvedColumn::Merged(pos, m) => {
+                taken.push(StarItem::Merged(pos));
+                (Some(pos), m.clone())
+            }
+        };
+        let mut matches = right.user_slots().filter(|(_, c)| c.name == *name);
+        let (r_index, r) = matches.next().ok_or_else(|| {
+            Error::SqlPlan(format!(
+                "unknown column '{name}' on the right side of JOIN ... USING"
+            ))
+        })?;
+        if matches.next().is_some() {
+            return Err(Error::SqlPlan(format!(
+                "ambiguous column reference '{name}' on the right side of JOIN ... USING"
+            )));
+        }
+        taken.push(StarItem::Slot(r_index));
+        let data_type = if l.data_type == r.data_type {
+            l.data_type
+        } else {
+            promote_numeric_type(l.data_type, r.data_type).ok_or_else(|| {
+                Error::SqlPlan(format!(
+                    "JOIN ... USING column '{name}' has incompatible types {} and {}",
+                    l.data_type.name(),
+                    r.data_type.name()
+                ))
+            })?
+        };
+        conditions.push(HirExpr::Binary {
+            left: Box::new(l.value(0)),
+            op: BinaryOp::Eq,
+            right: Box::new(HirExpr::ColumnRef {
+                depth: 0,
+                index: r_index,
+                name: name.clone(),
+                data_type: r.data_type,
+            }),
+        });
+        let right_source = (r_index, r.data_type);
+        let (sources, nullable) = if right_outer {
+            (vec![right_source], r.nullable)
+        } else if kind == JoinKind::Full {
+            let mut sources = l.sources;
+            sources.push(right_source);
+            (sources, l.nullable || r.nullable)
+        } else {
+            (l.sources, l.nullable)
+        };
+        let mut hides = l.hides;
+        hides.push(r_index);
+        star.push(StarItem::Merged(pos.unwrap_or_else(|| {
+            next_pos += 1;
+            next_pos - 1
+        })));
+        columns.push((
+            pos,
+            MergedColumn {
+                name: name.clone(),
+                data_type,
+                nullable,
+                sources,
+                hides,
+            },
+        ));
+    }
+    let left_star = match &left.star {
+        Some(star) => star.clone(),
+        None => left
+            .relations()
+            .flat_map(BoundRelation::user_slots)
+            .map(|(index, _)| StarItem::Slot(index))
+            .collect(),
+    };
+    let right_star = right.user_slots().map(|(index, _)| StarItem::Slot(index));
+    star.extend(
+        left_star
+            .into_iter()
+            .chain(right_star)
+            .filter(|item| !taken.contains(item)),
+    );
+    let on = (!conditions.is_empty()).then(|| fold_balanced_hir(conditions, BinaryOp::And));
+    Ok((on, JoinMerge { columns, star }))
 }
 
 fn hir_expr_side_refs(expr: &HirExpr, left_width: usize) -> (bool, bool, bool) {
@@ -2465,6 +2791,7 @@ fn push_ast_expr_children<'a>(expr: &'a AstExpr, stack: &mut Vec<&'a AstExpr>) {
         | AstExpr::Cast { expr: e, .. }
         | AstExpr::Floor { expr: e, .. }
         | AstExpr::Ceil { expr: e, .. } => stack.push(e),
+        AstExpr::Tuple(items) => stack.extend(items),
         AstExpr::BinaryOp { left, right, .. }
         | AstExpr::IsDistinctFrom(left, right)
         | AstExpr::IsNotDistinctFrom(left, right)

@@ -431,10 +431,27 @@ DELETE FROM table_name [[AS] alias]
 
 > **Row ordering:** A `SELECT` without `ORDER BY` has unspecified row order because parallel morsel workers emit batches in claim order. DML scans are pinned to serial scan order, so `UPDATE`/`DELETE ... RETURNING` yields rows deterministically (`_row_id` order for a table scan, or index key order when `WHERE` uses a secondary `IndexScan`), and `INSERT INTO t SELECT ...` assigns `_row_id`s in source-query order deterministically.
 
+#### `MERGE`
+
+```sql
+MERGE INTO table_name [[AS] alias]
+USING source [[AS] alias] ON predicate
+{ WHEN MATCHED [AND condition] THEN { UPDATE SET col = expr [, ...] | DELETE | DO NOTHING }
+| WHEN NOT MATCHED [BY TARGET] [AND condition] THEN { INSERT [(col [, ...])] VALUES (expr [, ...]) | DO NOTHING }
+| WHEN NOT MATCHED BY SOURCE [AND condition] THEN { UPDATE SET col = expr [, ...] | DELETE | DO NOTHING }
+} [...]
+[RETURNING select_item [, ...]];
+```
+
+- `source` is a table, view or parenthesized query. Each row of the join takes the first clause that applies to it, and rows without one are left alone.
+- All rows are read before the first write. If two source rows would update or delete the same target row, the statement fails with `Error::SqlExec` and changes nothing.
+- An unmatched source row can only use its own columns in `INSERT`. Conditions and values cannot contain subqueries. Put them into `source` instead.
+- `RETURNING` sees the source columns, then the target row as written, or as it was before a `DELETE`.
+
 ### 5.3 Queries
 
 ```sql
-[WITH cte_name [(col_alias [, ...])] AS (query) [, ...]]
+[WITH cte_name [(col_alias [, ...])] AS [[NOT] MATERIALIZED] (query) [, ...]]
 query_body
 [ORDER BY expr [ASC | DESC] [NULLS FIRST | NULLS LAST] [, ...]]
 [LIMIT count_expr [OFFSET offset_expr] | OFFSET offset_expr [LIMIT count_expr] | LIMIT offset_expr, count_expr]
@@ -444,14 +461,16 @@ Where `query_body` is one of:
 
 ```sql
 -- SELECT block
-SELECT [DISTINCT] select_item [, ...]
+SELECT [DISTINCT [ON (expr [, ...])]] select_item [, ...]
+[INTO [TEMP | TEMPORARY] [TABLE] new_table]
 [FROM table_factor [join_clause ...] [, ...]]
 [WHERE predicate]
 [GROUP BY expr [, ...]]
 [HAVING predicate]
+[WINDOW name AS (window_definition) [, ...]]
 
 -- Set operations (left-associative)
-query_body { UNION [ALL | DISTINCT] | INTERSECT [DISTINCT] | {EXCEPT | MINUS} [DISTINCT] } query_body
+query_body { UNION | INTERSECT | EXCEPT | MINUS } [ALL | DISTINCT] query_body
 
 -- Standalone VALUES
 VALUES (expr [, ...]) [, ...]
@@ -470,17 +489,21 @@ table_factor :=
   | [LATERAL] unnest(array_expr [, ...]) [WITH ORDINALITY] [[AS] alias [(col_alias [, ...])]]
 
 join_clause :=
-    [INNER] JOIN [LATERAL] table_factor [ON predicate]
-  | LEFT [OUTER] JOIN [LATERAL] table_factor [ON predicate]
-  | RIGHT [OUTER] JOIN table_factor [ON predicate]
-  | FULL [OUTER] JOIN table_factor [ON predicate]
+    [INNER] JOIN [LATERAL] table_factor [ON predicate | USING (col [, ...])]
+  | LEFT [OUTER] JOIN [LATERAL] table_factor [ON predicate | USING (col [, ...])]
+  | RIGHT [OUTER] JOIN table_factor [ON predicate | USING (col [, ...])]
+  | FULL [OUTER] JOIN table_factor [ON predicate | USING (col [, ...])]
+  | NATURAL [INNER | LEFT | RIGHT | FULL] JOIN table_factor
   | CROSS JOIN [LATERAL] table_factor
 ```
 
 Key query semantics:
 
-- **CTEs (`WITH`):** A later CTE may reference earlier CTEs in the same `WITH` list. A CTE referenced multiple times is materialized once into a spool (`CteSpool`) and replayed.
+- **CTEs (`WITH`):** A later CTE may reference earlier CTEs in the same `WITH` list. A CTE referenced multiple times is materialized once into a spool (`CteSpool`) and replayed. `AS MATERIALIZED` also spools a CTE with one reference and keeps outer filters out of it. `AS NOT MATERIALIZED` copies a non-recursive CTE into each reference, so that each copy gets its own filters and columns.
 - **Joins & `LATERAL`:** Supports `INNER JOIN`, `LEFT [OUTER] JOIN`, `RIGHT [OUTER] JOIN`, `FULL [OUTER] JOIN`, `CROSS JOIN`, `ASOF JOIN`, and comma-separated `FROM a, b` (desugared to `CROSS JOIN`). `RIGHT OUTER JOIN` preserves left-to-right `SELECT *` column order and lowers to `Project(B LEFT JOIN A)`. `FULL OUTER JOIN` runs in both in-memory/Grace hash join and in-memory/spilled nested-loop join. `LATERAL` derived tables and table functions are supported on `INNER`, `CROSS`, `LEFT [OUTER]`, and comma joins (table functions are implicitly lateral and may reference columns from preceding `FROM` items without writing `LATERAL`); `LATERAL` on `RIGHT`, `FULL`, or `ASOF` joins is rejected with `Error::SqlPlan`. Mixing comma-joins with explicit `JOIN` in the same `FROM` clause is rejected.
+- **`USING` and `NATURAL` joins:** `USING (c)` joins on equal `c` and returns it once, before the other columns of `SELECT *`. The unqualified name `c` is the left column, the right one for `RIGHT JOIN`, or `COALESCE(l.c, r.c)` for `FULL JOIN`. `l.c` and `r.c` stay available. `NATURAL` uses every column name that both sides share, and is a cross join when there is none.
+- **`DISTINCT ON (keys)`:** Keeps the first row of each group of equal keys in `ORDER BY` order. The first `ORDER BY` expressions must be the keys, in any order.
+- **`INTERSECT ALL` and `EXCEPT ALL`:** Count duplicates. A row that occurs `m` times on the left and `n` times on the right is returned `min(m, n)` or `max(m - n, 0)` times.
 - **Table Functions (`generate_series`, `unnest`):**
   - `generate_series(start, stop [, step])`: Generates an inclusive `INT64` sequence (default `step = 1`, or `-1` only when explicitly specified; empty when `(step > 0 AND start > stop)` or `(step < 0 AND start < stop)`) or a `TIMESTAMP` sequence with an `INTERVAL` step (`step` is required for timestamps). A `0` step raises `Error::SqlExec`; any `NULL` argument yields 0 rows.
   - `unnest(a1 [, a2 ...])`: Expands one or more array expressions by peeling one nesting level per argument (e.g., `BIGINT[][]` → `BIGINT[]`), zipping multiple arguments position-by-position and padding shorter arrays with `NULL` to the longest argument's length (`NULL` or empty arrays contribute 0 rows).
@@ -490,7 +513,10 @@ Key query semantics:
   - Array subqueries `ARRAY(SELECT ...)` (must return 1 column; preserves `ORDER BY`; 0 rows yields an empty array `[]` of the element type).
   - `[NOT] EXISTS (SELECT ...)`.
   - `expr [NOT] IN (SELECT ...)` (subquery must return 1 column; follows SQL 3VL `NULL` semantics).
-  - Correlated subqueries and `LATERAL` joins (including correlated `LIMIT`/`OFFSET`, window subqueries, and table functions) are decorrelated into set-oriented joins or streaming `TableFunc` operators by [`src/sql/opt/decorrelate.rs`](../src/sql/opt/decorrelate.rs).
+  - `expr <op> ANY (SELECT ...)`, `SOME`, and `ALL` with `=`, `<>`, `<`, `<=`, `>`, `>=`. `ANY` over no rows is `FALSE` and `ALL` is `TRUE`. Otherwise a `NULL` comparison that could decide the result makes it `NULL`.
+  - `(a, b) [NOT] IN (SELECT x, y ...)` and `(a, b) <op> ANY | ALL (SELECT x, y ...)` compare rows.
+  - Correlated subqueries and `LATERAL` joins (including correlated `LIMIT`/`OFFSET`, window subqueries, recursive CTEs, and table functions) are decorrelated into set-oriented joins or streaming `TableFunc` operators by [`src/sql/opt/decorrelate.rs`](../src/sql/opt/decorrelate.rs).
+- **`SELECT ... INTO name`:** Creates a table from the result, as `CREATE TABLE name AS` does. It is allowed only in a top-level `SELECT`. `INTO TEMP name` creates a [session temporary table](#session-temporary-tables).
 - **`ORDER BY`:** Supports 1-based select-list ordinals (`ORDER BY 1`), output aliases (`ORDER BY total DESC`), and arbitrary expressions (appended as hidden sort keys unless `SELECT DISTINCT`, where every `ORDER BY` expression must appear in the `SELECT` list). Defaults: `ASC` → `NULLS LAST`, `DESC` → `NULLS FIRST`.
 - **`LIMIT` and `OFFSET`:** Accept constant expressions or positional parameters (`$1`). Values are coerced to `INT64`; negative values and `NULL` raise `Error::SqlExec` (`eval_usize_limit`, [`src/exec/pipeline/scan.rs`](../src/exec/pipeline/scan.rs)).
 - **Query and expression safety budgets ([`src/sql/binder/mod.rs`](../src/sql/binder/mod.rs)):** To prevent stack overflow on pathological queries, the binder enforces upfront limits returning `Error::SqlPlan`:
@@ -546,6 +572,7 @@ All scalar expressions are bound in [`src/sql/binder/mod.rs`](../src/sql/binder/
 | Concatenation | `a \|\| b` | `List \|\| List`, `List \|\| elem`, `elem \|\| List`, or any scalars | Unified `List` or `VARCHAR` | For `List \|\| List` / scalars: `NULL` if either side is `NULL`; for `List \|\| elem` / `elem \|\| List`: appending/prepending `NULL` element to a non-null array produces an array containing `NULL`, while a `NULL` array propagates `NULL` | Overloaded: dispatches to `array_cat`, `array_append`, or `array_prepend` when either operand is a `List`, else formats scalars as `VARCHAR` (`\x...` for `VARBYTES`) |
 | Array subscript & slice | `a[i]`, `a[i][j]`, `a[i:j]` | `List`, integer indices | Element type (`a[i]`) or same `List` (`a[i:j]`) | `NULL` if array or index is `NULL`; out-of-bounds `a[i]` returns `NULL` | 1-based indexing. Slices are inclusive (`[i..=j]`), clamped to array bounds, and return `[]` when `i > j`. Subscripts chain up to the array's depth. |
 | Array containment & overlap | `a @> b`, `a <@ b`, `a && b` | Compatible `List` pair | `BOOL` | `NULL` if either top-level array is `NULL` | Set semantics over top-level elements (`@>` = `a` contains all of `b`, `<@` = `a` contained by `b`, `&&` = non-empty intersection); element `NULL` matches element `NULL` |
+| Row comparisons | `(a, b) <op> (c, d)`, `ROW(a, b) <op> ROW(c, d)`, `IN`, `BETWEEN`, `IS [NOT] DISTINCT FROM`, `IS [NOT] NULL` | Rows of equal length with comparable columns | `BOOL` | `=` is `FALSE` if any pair differs, else `NULL` if any pair is unknown. For `<`, `<=`, `>` and `>=` the first pair that is not equal decides, and is unknown if it has a `NULL`. | Rows compare left to right. `IS NULL` needs every column to be `NULL`, and `IS NOT NULL` needs none to be. A row is not a value of its own: it cannot be selected, stored or passed to a function other than `ARG_MIN` and `ARG_MAX`. |
 | Quantified array comparisons | `e <op> ANY (a)`, `e <op> ALL (a)` (`=`, `<>`, `<`, `<=`, `>`, `>=`) | Comparable scalar/inner-list `e`, `List` `a` | `BOOL` | Full 3VL: `NULL` array → `NULL`; empty array → `FALSE` (`ANY`) / `TRUE` (`ALL`); `NULL` element yields `NULL` unless short-circuited by a `TRUE` (`ANY`) or `FALSE` (`ALL`) | Equivalent to combining `e <op> a[k]` with SQL 3VL `OR` (`ANY`) or `AND` (`ALL`) |
 
 ### 6.2 String, Math, Array, Hash & PRNG Scalar Functions
@@ -572,6 +599,8 @@ All scalar expressions are bound in [`src/sql/binder/mod.rs`](../src/sql/binder/
 | `CARDINALITY` | `CARDINALITY(a)` | `List` | `INT64` | `NULL` → `NULL` | Total leaf element count across all dimensions (returns `0` for empty arrays) |
 | `ARRAY_LENGTH` | `ARRAY_LENGTH(a, dim)` | `List`, integer `dim` | `INT64` | `NULL` if `a` or `dim` is `NULL`, `dim` out of `1..=depth`, or dimension is empty | 1-based length along dimension `dim` |
 | `ARRAY_POSITION` / `ARRAY_CONTAINS` | `ARRAY_POSITION(a, e)`, `ARRAY_CONTAINS(a, e)` | `List`, comparable `e` | `INT64` / `BOOL` | `NULL` array → `NULL`; searching for `NULL` matches `NULL` elements | `ARRAY_POSITION` returns 1-based first match index (or `NULL` if absent); `ARRAY_CONTAINS` returns `BOOL` |
+| `ARRAY_SORT` | `ARRAY_SORT(a)` | `List` | Same as `a` | `NULL` array → `NULL` | Ascending elements in SQL total order, `NULL` elements last |
+| `ARRAY_DISTINCT` | `ARRAY_DISTINCT(a)` | `List` | Same as `a` | `NULL` array → `NULL`; keeps one `NULL` element | The first occurrence of each element, in the original order |
 | `HASH64` | `HASH64(e1 [, e2, ...])` (≥ 1 arg) | Any | `UINT64` (non-null) | Never `NULL`; `NULL` encodes distinctly as `0x00` | Pure-Rust **XXH3-64** (default secret, seed `0`, [`src/exec/xxh3.rs`](../src/exec/xxh3.rs)) over `[arity: u32 LE]` + canonical tagged argument encodings (`SqlNumber` cross-numeric parity: `hash64(3) = hash64(3.0)`, type-tagged non-numeric separation: `hash64(1) <> hash64('1')`, arity-separated tuples). Deterministic across threads and allowed in materialized views. |
 | `RANDOM` | `RANDOM()` | None | `FLOAT64` (non-null) | Never `NULL` | Uniform `f64` in `[0.0, 1.0)` from a statement-scoped SplitMix64 PRNG seeded by session `random_seed` (or entropy when unset). Reproducible with `SET worker_threads = 1` + `setseed(x)` / `SET random_seed = x`; under `worker_threads > 1`, parallel worker draw order is unspecified (prefer `hash64(seed, ...)` for parallel-reproducible sampling). Rejected in materialized views (`Error::ViewNotIncremental`). |
 | `SETSEED` | `SETSEED(x)` | Numeric `x` in `[-1.0, 1.0]` | `NULL` (`INT32`) | `NULL` → `NULL` (no-op) | Validates finite `x ∈ [-1.0, 1.0]`, updates the statement PRNG, and persists `random_seed` in the session upon statement completion. Rejected in materialized views (`Error::ViewNotIncremental`). |
@@ -650,7 +679,22 @@ WITH RECURSIVE p(v, depth) AS (
 SELECT path FROM p WHERE is_cycle;
 ```
 
-`CYCLE` takes one column. It is rejected on keyed iteration (`USING KEY`) and on non-linear CTEs. `SEARCH DEPTH FIRST` and `SEARCH BREADTH FIRST` are not supported.
+`CYCLE a, b SET ...` compares the columns together. Its path holds the text of each row, such as `(1,2)`.
+
+**Search order.** `SEARCH DEPTH FIRST BY c SET ord` adds a column that sorts rows as a depth-first walk, and `SEARCH BREADTH FIRST BY c SET ord` adds the depth of the row, starting at 0. The clause goes before `CYCLE`. It does not order the result by itself:
+
+```sql
+WITH RECURSIVE r(n) AS (
+  SELECT 1
+  UNION ALL
+  SELECT t.child FROM r JOIN tree t ON t.parent = r.n
+) SEARCH DEPTH FIRST BY n SET ord
+SELECT n FROM r ORDER BY ord;
+```
+
+A depth-first `ord` is the array of `c` values from the anchor to the row, so several columns need a common type. A breadth-first `ord` is only the depth. Add the columns to `ORDER BY` to order the rows of one level.
+
+`SEARCH` and `CYCLE` are rejected on keyed iteration (`USING KEY`), on mutual recursion and on non-linear CTEs.
 
 Each round reads the previous frontier. `UNION` discovers each full row once, so a cycle stops producing rows when it revisits known vertices. `UNION ALL` preserves multiplicity. Give bag queries a termination condition. Steps may use subqueries over independent relations, including correlated predicates on the current row, `LATERAL` joins with the working table on the left, and table functions (`generate_series`, `unnest`), and may put the working table on the preserved side of a `LEFT JOIN`. Step `SELECT DISTINCT` is allowed with `UNION`. Use keyed iteration for aggregation, windows, or multiple references within one step.
 
@@ -674,6 +718,29 @@ Each round inserts new keys and replaces changed rows. Keys absent from the step
 
 Both modes use [session limits](CONFIGURATION.md#recursive-and-temporal-limits). The default allows 10,000 nonempty frontiers including the anchor. A final empty check is allowed. Keyed iteration is available in batch queries only.
 
+**Nested recursion.** The step of a keyed CTE may contain its own `WITH RECURSIVE`, in either mode, which may read the outer working table and `recurring` table. It runs to completion in every outer round. This merges components in Borůvka's algorithm, for example. A `UNION` or `UNION ALL` step may contain a recursive CTE only if that CTE does not read the outer one.
+
+**Correlated recursion.** A recursive CTE inside `LATERAL` or a subquery may use columns of the outer row in its anchors and steps. This finds the distances from every node:
+
+```sql
+SELECT n.id, r.v, r.d
+FROM nodes n, LATERAL (
+  WITH RECURSIVE bfs(v, d) USING KEY (v) AS (
+    SELECT n.id, 0
+    UNION ALL
+    SELECT DISTINCT e.dst, f.d + 1
+    FROM bfs f JOIN edges e ON e.src = f.v
+    LEFT JOIN recurring.bfs s ON s.v = e.dst
+    WHERE s.v IS NULL
+  )
+  SELECT v, d FROM bfs
+) r;
+```
+
+The optimizer runs the recursions of all distinct outer rows as one. The round and row limits apply to that combined recursion.
+
+**Early stop.** `LIMIT` ends a `UNION ALL` recursion once it has returned `OFFSET + LIMIT` rows, even if the recursion has no end of its own. This works if the query is the only reader of the CTE and has no `WHERE`, join, aggregate or `ORDER BY` between the CTE and the `LIMIT`.
+
 ASOF preserves each left occurrence. The greatest non-NULL right timestamp at or before the left time wins. Ties use the greatest canonical right row in bound user-column order, including unprojected columns. Identical copies yield one winner. Missing matches and NULL left times yield NULL right fields. Reverse the operands with `<=` for the same match. Use equality or `IS NOT DISTINCT FROM` keys, or omit `ON` for a global timeline. Extra winner filters and forward matches are unsupported. Band joins return all matching pairs with their multiplicities.
 
 ### 6.5 Aggregate Functions
@@ -690,10 +757,13 @@ Aggregate binding is implemented in `try_bind_aggregate` ([`src/sql/binder/aggre
 | `MAX` | `MAX([DISTINCT] expr) [FILTER (WHERE p)]` | Same as `expr` (or `VARCHAR` if untyped) | Ignores `NULL` values | `NULL` | Works on all 9 data types; floats use IEEE `total_cmp` (`+NaN` is largest). |
 | `BOOL_AND` / `EVERY`, `BOOL_OR` | `BOOL_AND([DISTINCT] b)`, `EVERY(b)`, `BOOL_OR([DISTINCT] b)` | `BOOL` | Ignores `NULL` | `NULL` | Tests whether all or any non-null Boolean inputs are true |
 | `BIT_AND`, `BIT_OR`, `BIT_XOR` | `BIT_AND([DISTINCT] x)`, `BIT_OR([DISTINCT] x)`, `BIT_XOR([DISTINCT] x)` | Same as `x` | Ignores `NULL` | `NULL` | Combines `INT`, `BIGINT` or `UINT64` masks. Repeated inputs cancel in pairs under XOR. |
-| `ARG_MIN` / `MIN_BY` | `ARG_MIN(arg, key) [FILTER (WHERE p)]`, `MIN_BY(arg, key)` | Same as `arg` | Ignores rows where `key` is `NULL` (retains rows with `NULL` `arg`) | `NULL` | Returns `arg` from the row with minimal `key`. Ties on equal `key` break deterministically by choosing the smallest `arg` in SQL total order (`NULL` `arg` last). `DISTINCT` is rejected. |
+| `ARG_MIN` / `MIN_BY` | `ARG_MIN(arg, key) [FILTER (WHERE p)]`, `MIN_BY(arg, key)` | Same as `arg` | Ignores rows where `key` is `NULL` (retains rows with `NULL` `arg`) | `NULL` | Returns `arg` from the row with minimal `key`. Ties on equal `key` break deterministically by choosing the smallest `arg` in SQL total order (`NULL` `arg` last). `key` may be a row: `ARG_MIN(arg, ROW(k1, k2))` skips rows with a `NULL` in any key column. `DISTINCT` is rejected. |
 | `ARG_MAX` / `MAX_BY` | `ARG_MAX(arg, key) [FILTER (WHERE p)]`, `MAX_BY(arg, key)` | Same as `arg` | Ignores rows where `key` is `NULL` (retains rows with `NULL` `arg`) | `NULL` | Returns `arg` from the row with maximal `key`. Ties break deterministically by smallest `arg` (`NULL` `arg` last). `DISTINCT` is rejected. |
-| `ARRAY_AGG` | `ARRAY_AGG([DISTINCT] expr [ORDER BY ...]) [FILTER (WHERE p)]` | `List` of `expr` type | Retains `NULL` elements (unlike scalar aggregates) | `NULL` | Collects group elements into a typed array (up to `MAX_LIST_DEPTH = 4` and `MAX_ARRAY_ELEMENTS`). With `ORDER BY`, ties break deterministically by ascending value order (`NULL` last). Batch-only (`Error::ViewNotIncremental` in materialized views). |
+| `ARRAY_AGG` | `ARRAY_AGG([DISTINCT] expr [ORDER BY ...]) [FILTER (WHERE p)]` | `List` of `expr` type | Retains `NULL` elements (unlike scalar aggregates) | `NULL` | Collects group elements into a typed array (up to `MAX_LIST_DEPTH = 4` and `MAX_ARRAY_ELEMENTS`). With `ORDER BY`, ties break deterministically by ascending value order (`NULL` last). |
 | `STRING_AGG` | `STRING_AGG([DISTINCT] expr, sep [ORDER BY ...]) [FILTER (WHERE p)]` | `VARCHAR` | Ignores rows where `expr` or `sep` is `NULL` | `NULL` | Concatenates strings with `sep`. With `ORDER BY`, ties break deterministically by ascending value order. Batch-only (`Error::ViewNotIncremental` in materialized views). |
+| `VAR_POP`, `VAR_SAMP` / `VARIANCE` | `VAR_POP([DISTINCT] x) [FILTER (WHERE p)]` | `FLOAT64` | Ignores `NULL` | `NULL` (also `VAR_SAMP` of one value) | Population and sample variance. The sums of `x` and `x²` are exact, so the result does not depend on row order or threads. Any NaN or infinity gives NaN. Batch-only. |
+| `STDDEV_POP`, `STDDEV_SAMP` / `STDDEV` | `STDDEV_POP([DISTINCT] x) [FILTER (WHERE p)]` | `FLOAT64` | Ignores `NULL` | As the variance | Square root of the variance. Batch-only. |
+| `MODE` | `MODE() WITHIN GROUP (ORDER BY x) [FILTER (WHERE p)]` | Same as `x` | Ignores `NULL` | `NULL` | The most frequent value. Ties take the value that sorts first. Batch-only. |
 
 Additional aggregate rules:
 
@@ -722,11 +792,12 @@ ORDER BY spend_rank;
 Window functions are bound by `bind_window_function` / `resolve_window_kind_and_type` ([`src/sql/binder/mod.rs`](../src/sql/binder/mod.rs)) and executed by `WindowSink` ([`src/exec/pipeline/window/mod.rs`](../src/exec/pipeline/window/mod.rs)).
 
 ```sql
-window_func(...) OVER (
+window_func(...) [FILTER (WHERE predicate)] OVER { name | (
+    [name]
     [PARTITION BY expr [, ...]]
     [ORDER BY expr [ASC | DESC] [NULLS FIRST | NULLS LAST] [, ...]]
     [{ROWS | RANGE} { frame_start | BETWEEN frame_start AND frame_end }]
-)
+) }
 ```
 
 | Function | Signature | Return Type | Nullable | Frame-Dependent? | Behavior & NULL Semantics |
@@ -738,6 +809,10 @@ window_func(...) OVER (
 | `LEAD` | `LEAD(expr [, offset [, default]])` | Type of `expr` | Yes | No | Looks `offset` rows forward in partition; same `offset` and `default` rules as `LAG` |
 | `FIRST_VALUE` | `FIRST_VALUE(expr)` | Type of `expr` | Yes | Yes | Value of `expr` at the first row of the current frame (`NULL` if frame is empty or that row's value is `NULL`) |
 | `LAST_VALUE` | `LAST_VALUE(expr)` | Type of `expr` | Yes | Yes | Value of `expr` at the last row of the current frame (remember default `ORDER BY` frame ends at `CURRENT ROW`) |
+| `NTH_VALUE` | `NTH_VALUE(expr, n)` | Type of `expr` | Yes | Yes | Value of `expr` at row `n` of the current frame, counted from 1 (`NULL` if the frame is shorter or `n` is `NULL`). `n < 1` raises `Error::SqlExec`. |
+| `NTILE` | `NTILE(n)` | `INT64` | Yes | No | Splits the partition into `n` buckets of nearly equal size, larger ones first. `n < 1` raises `Error::SqlExec`. |
+| `PERCENT_RANK` | `PERCENT_RANK()` | `FLOAT64` | No | No | `(RANK - 1) / (rows - 1)`, or `0` in a partition of one row |
+| `CUME_DIST` | `CUME_DIST()` | `FLOAT64` | No | No | Share of the partition's rows that sort before the current row or are its peers |
 | `COUNT(*)` | `COUNT(*)` | `INT64` | No | Yes | Count of rows in the current frame (`0` if frame is empty) |
 | `COUNT` | `COUNT(expr)` | `INT64` | No | Yes | Count of non-`NULL` `expr` values in the current frame (`0` if empty/all-`NULL`) |
 | `SUM` | `SUM(expr)` | `INT32`/`INT64` → `INT64`; `UINT64` → `UINT64`; floats → `FLOAT64` | Yes | Yes | Sum of non-`NULL` values in frame (`NULL` if empty/all-`NULL`); checked integer overflow |
@@ -746,6 +821,8 @@ window_func(...) OVER (
 
 **Window frame rules (`bind_window_frame`, [`src/sql/binder/mod.rs`](../src/sql/binder/mod.rs)):**
 
+- **Named windows:** `WINDOW w AS (...)` defines a window for `OVER w`. `OVER (w ...)` extends it: the copy keeps the partitioning, may add an `ORDER BY` if `w` has none, and cannot copy a `w` that has a frame.
+- **`FILTER`:** Is allowed on aggregates used as window functions and leaves out the rows of the frame that fail the predicate. Other window functions reject it.
 - **Default frame with `ORDER BY`:** `RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW` (peer group includes all rows with equal `ORDER BY` keys).
 - **Default frame without `ORDER BY`:** `ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING` (entire partition).
 - **Short form (`ROWS frame_start` / `RANGE frame_start`):** Sets `frame_end` to `CURRENT ROW`.
@@ -873,7 +950,7 @@ Recursion totals: rounds=12, frontier_rows=4095, max_frontier=2048, invariant_bu
 The frontier doubles each round. The step probes `edges_src` while the frontier is small, then builds the hoisted hash table once at round 7 and hashes for the remaining rounds.
 
 - **Pipeline annotations:** `rows` counts the rows reaching the pipeline's sink, `time` its wall time, `spill` the bytes it wrote to spill files, and `peak_mem` the highest tracked memory while it ran. A pipeline that did not run shows `(never executed)`.
-- **`Recursion:`** `rounds` counts executed step rounds (the anchor is not a round; the last round may find nothing new). `termination` is `fixpoint` when deduplication or keyed state stopped producing changes, or `empty frontier` for `UNION ALL` and `KEEP UNCHANGED`. `invariant_builds` counts hash tables and spools built once and reused by every round. `frontier` reports the first, last and largest nonempty frontier and their total (rows the recursion produced, anchor included), and `histogram` counts frontiers by size bucket (`1`, `2-8`, `9-64`, `65-512`, `513-4096`, `>4096`).
+- **`Recursion:`** `rounds` counts executed step rounds (the anchor is not a round; the last round may find nothing new). `termination` is `fixpoint` when deduplication or keyed state stopped producing changes, `row limit` when a `LIMIT` ended a `UNION ALL` recursion early, or `empty frontier` for `UNION ALL` and `KEEP UNCHANGED`. `invariant_builds` counts hash tables and spools built once and reused by every round. `frontier` reports the first, last and largest nonempty frontier and their total (rows the recursion produced, anchor included), and `histogram` counts frontiers by size bucket (`1`, `2-8`, `9-64`, `65-512`, `513-4096`, `>4096`).
 - **`Adaptive:`** appears when a step probes an indexed table adaptively. It counts the rounds that probed the index and that probed the hash table, and the round of the switch (see `recursive_lazy_build_threshold`).
 - **`Multiway joins:`** reports the number of joins, the number of spill partitions processed and `peak_intermediate_rows`. This peak counts the largest set of partial key bindings at any depth, before a final aggregation such as `COUNT(*)`.
 - **`Execution:`** and **`Recursion totals:`** repeat the statement's `ExecutionStats`.
@@ -946,15 +1023,17 @@ See [TRANSACTIONS.md](TRANSACTIONS.md) and [ERRORS.md](ERRORS.md) for isolation 
 `CREATE MATERIALIZED VIEW [IF NOT EXISTS] <name> [REFRESH SYNC | ASYNC] AS <query>` lowers the query through the full SQL binder and stratified optimizer (`PlanGraph -> DbspCircuit`, [`src/sql/views.rs`](../src/sql/views.rs), [`src/dbsp/circuit/mod.rs`](../src/dbsp/circuit/mod.rs)) into a unified, out-of-core spine-backed `MaterializedView`:
 
 - **Stateless linear operators:** `SELECT *` / expressions / `WHERE` (arbitrary SQL predicates) / `PROJECT` / `UNION ALL` / `VALUES`.
-- **Set operations & deduplication:** `SELECT DISTINCT`, `UNION`, `INTERSECT`, `EXCEPT`.
-- **Joins:** Multi-way joins, self-joins, `INNER`, `CROSS`, `LEFT OUTER`, `SEMI`, and `ANTI` joins (including decorrelated `EXISTS` / `IN` / `NOT EXISTS` subqueries), composite keys, cross-numeric and `Timestamp`/`VarChar` keys, `IS NOT DISTINCT FROM`, and residual predicates.
-- **Aggregates & `HAVING`:** `GROUP BY` (including arbitrary expressions), ungrouped global aggregates (exact SQL empty-table row semantics), `HAVING`, `COUNT(*)`, `COUNT(expr)`, `SUM` (`Int32`/`Int64`/`UInt64`/`Float32`/`Float64` with checked integer overflow and retraction-exact float sums), `AVG`, `MIN`, `MAX`, and `DISTINCT` inside aggregates (`COUNT(DISTINCT x)`, `SUM(DISTINCT x)`, etc.).
-- **Window functions:** `ROW_NUMBER`, `RANK`, `DENSE_RANK`, `LAG`, `LEAD`, `FIRST_VALUE`, `LAST_VALUE`, and running `SUM`/`COUNT`/`AVG`/`MIN`/`MAX` over `ROWS` or standard `RANGE` frames (including out-of-core spilled partition replay).
-- **Bounded Top-K & CTEs:** `ORDER BY ... LIMIT K [OFFSET M]`, multi-reference CTEs, linear and keyed recursive CTEs, and derived tables.
+- **Set operations & deduplication:** `SELECT DISTINCT`, `UNION`, `INTERSECT [ALL]`, `EXCEPT [ALL]`.
+- **Joins:** Multi-way joins, self-joins, `INNER`, `CROSS`, `LEFT`, `RIGHT` and `FULL OUTER`, `SEMI`, and `ANTI` joins (including decorrelated `EXISTS` / `IN` / `NOT EXISTS` subqueries), composite keys, cross-numeric and `Timestamp`/`VarChar` keys, `IS NOT DISTINCT FROM`, and residual predicates.
+- **Aggregates & `HAVING`:** `GROUP BY` (including arbitrary expressions), ungrouped global aggregates (exact SQL empty-table row semantics), `HAVING`, `COUNT(*)`, `COUNT(expr)`, `SUM` (`Int32`/`Int64`/`UInt64`/`Float32`/`Float64` with checked integer overflow and retraction-exact float sums), `AVG`, `MIN`, `MAX`, and `DISTINCT` inside aggregates (`COUNT(DISTINCT x)`, `SUM(DISTINCT x)`, etc.). Also `FILTER (WHERE ...)`, `BOOL_AND`/`BOOL_OR`, `BIT_AND`/`BIT_OR`/`BIT_XOR`, `ARG_MIN`/`ARG_MAX` and `ARRAY_AGG`, with exact retraction.
+- **Table functions:** `generate_series` and `unnest`, alone or in a `LATERAL` join.
+- **Recursion:** `UNION` and `UNION ALL` recursive CTEs with one or more steps, including non-linear, mutual and correlated recursion, `SEARCH`, `CYCLE`, and steps with a `LEFT JOIN`, `EXISTS` or `NOT EXISTS`. Keyed recursion (`USING KEY`) is rejected.
+- **Window functions:** `ROW_NUMBER`, `RANK`, `DENSE_RANK`, `NTILE`, `PERCENT_RANK`, `CUME_DIST`, `LAG`, `LEAD`, `FIRST_VALUE`, `LAST_VALUE`, `NTH_VALUE`, and running `SUM`/`COUNT`/`AVG`/`MIN`/`MAX` over `ROWS` or standard `RANGE` frames (including out-of-core spilled partition replay).
+- **Bounded Top-K & CTEs:** `ORDER BY ... LIMIT K [OFFSET M]`, multi-reference CTEs, `DISTINCT ON`, and derived tables.
 - **Cascading & Async views:** `REFRESH SYNC` views can depend on other `REFRESH SYNC` views (maintained in strict topological order at commit Stage 3); `REFRESH ASYNC` views spawn a background worker tailing `CdcReader` (enabling selective base-table CDC automatically for their transitive source tables under default `CdcCaptureMode::Auto`, and disabling unshared tables automatically when dropped) and can depend on any existing view.
 - **Inspection & streaming:** Inspect plans with `EXPLAIN DBSP <sql>`, query lock-free via `SELECT ... FROM view_name` (`SpineScanSource`), inspect metadata via `SHOW TABLES` / `DESCRIBE`, wait on async catch-up via `Database::wait_for_view_commit_ts`, and subscribe to view deltas via `Database::open_view_cdc_reader` / `open_view_cdc_reader_with_snapshot`.
 
-Constructs that cannot be maintained incrementally (unbounded `ORDER BY` without `LIMIT`, `OFFSET` without `LIMIT`, `_row_id`, query parameters `$1`, scalar subqueries `Join(Single)`, expression-position `Join(Mark)`, `FULL OUTER JOIN`, aggregate `FILTER (WHERE ...)`, `ARG_MIN`/`ARG_MAX`, `BIT_AND`/`BIT_OR`/`BIT_XOR`, `ARRAY_AGG`/`STRING_AGG`, table functions `generate_series`/`unnest`, non-deterministic `random()`/`setseed()`, and `REFRESH SYNC` depending on `REFRESH ASYNC`) are rejected upfront with `Error::ViewNotIncremental`. Deterministic `hash64(...)` is fully supported inside materialized views.
+Constructs that cannot be maintained incrementally (unbounded `ORDER BY` without `LIMIT`, `OFFSET` without `LIMIT`, `_row_id`, query parameters `$1`, scalar subqueries `Join(Single)`, expression-position `Join(Mark)`, recursion with `USING KEY`, `STRING_AGG`, `VARIANCE`/`STDDEV`/`MODE`, non-deterministic `random()`/`setseed()`, and `REFRESH SYNC` depending on `REFRESH ASYNC`) are rejected upfront with `Error::ViewNotIncremental`. Deterministic `hash64(...)` is fully supported inside materialized views.
 
 **Lifecycle:** Creating a view seeds it from a consistent MVCC snapshot at the current `commit_ts`. The view and its contents survive restarts, including crashes. `CHECKPOINT` also saves the state of all views, which shortens the next open. See [Keep views across restarts](DBSP_ZSETS.md#keep-views-across-restarts). A view's output columns are fixed at creation: `ALTER TABLE ADD COLUMN` on a source table preserves existing view bindings and continues maintaining them cleanly.
 
@@ -967,12 +1046,12 @@ The SQL binder ([`src/sql/binder/mod.rs`](../src/sql/binder/mod.rs)), IR lowerin
 | Category | Unsupported Features |
 | :--- | :--- |
 | **DDL & Constraints** | Array-valued index keys; `CREATE VIEW` (non-materialized views); `CREATE TABLE` with table-level `CHECK` or `FOREIGN KEY` constraints; `UNIQUE NULLS NOT DISTINCT`; `DEFERRABLE` / `INITIALLY DEFERRED` / `NOT ENFORCED` constraints; `PRIMARY KEY` / `UNIQUE` / `CREATE INDEX` `INCLUDE (...)`; `ALTER TABLE` operations other than a single `ADD COLUMN` or `RENAME TO` (no `DROP COLUMN`, `RENAME COLUMN`, `ALTER COLUMN`, or adding constraints via `ALTER TABLE`); `DROP` of multiple objects in one statement; `CREATE INDEX` with non-`BTREE` `USING` methods, `DESC`, `NULLS FIRST`, expressions, operator classes, partial `WHERE` predicates, or `CONCURRENTLY`; `TRUNCATE` modifiers (`RESTART/CONTINUE IDENTITY`, `CASCADE/RESTRICT`, `ONLY`); `CREATE SCHEMA` / multi-schema namespaces; `CREATE SEQUENCE`; triggers; stored procedures. |
-| **DML** | Tuple assignments (`SET (a, b) = (1, 2)`); `MERGE`; `COPY`; partial index predicates in `ON CONFLICT (...) WHERE ...`; `ON DUPLICATE KEY UPDATE` (use `ON CONFLICT`); `INSERT` / `UPDATE` / `DELETE` targeting a materialized view. |
-| **Queries & Joins** | Non-linear `UNION ALL` recursion; references to a CTE's own recursive group inside a subquery; keyed iteration (`USING KEY`) inside a mutual recursion group; multi-column `CYCLE`, `CYCLE` with `USING KEY`, and `SEARCH` clauses; `NATURAL JOIN`; `JOIN ... USING (...)`; `RIGHT`/`FULL`/`ASOF JOIN LATERAL`; mixing comma-joins with explicit `JOIN`s; `DISTINCT ON (...)`; `INTERSECT ALL` and `EXCEPT ALL`; `GROUP BY ALL` / `ROLLUP` / `CUBE` / `GROUPING SETS`; `ORDER BY ALL`; table-valued functions other than `generate_series` and `unnest`, `TABLESAMPLE`, time-travel / `VERSION`, `PARTITION`, `JSON` paths, `WITH` hints, index directives, and `ONLY`/`*` inheritance modifiers in `FROM`; `SELECT *` / `t.*` in grouped queries; subqueries inside `CROSS JOIN` or non-`INNER`/`LEFT` `JOIN ON`; `FOR UPDATE` / `FOR SHARE` row locking. |
-| **Aggregates & Windows** | Window `FILTER (WHERE ...)`; `IGNORE NULLS` / `RESPECT NULLS`; named `WINDOW w AS (...)` clauses; `DISTINCT` inside window functions or `ARG_MIN`/`ARG_MAX`; `GROUPS` window frames; `NTILE`, `PERCENT_RANK`, `CUME_DIST`, `NTH_VALUE`, `STDDEV`, `VARIANCE`. |
+| **DML** | Tuple assignments (`SET (a, b) = (1, 2)`); subqueries in `MERGE` conditions and values, `merge_action()`; `COPY`; partial index predicates in `ON CONFLICT (...) WHERE ...`; `ON DUPLICATE KEY UPDATE` (use `ON CONFLICT`); `INSERT` / `UPDATE` / `DELETE` targeting a materialized view. |
+| **Queries & Joins** | Non-linear `UNION ALL` recursion; references to a CTE's own recursive group inside a subquery; keyed iteration (`USING KEY`) inside a mutual recursion group; `SEARCH` and `CYCLE` with `USING KEY`, mutual or non-linear recursion; a recursive CTE that reads an enclosing `UNION` or `UNION ALL` recursion; `ROW(...)` as a value of its own; `RIGHT`/`FULL`/`ASOF JOIN LATERAL`; mixing comma-joins with explicit `JOIN`s; `GROUP BY ALL` / `ROLLUP` / `CUBE` / `GROUPING SETS`; `ORDER BY ALL`; table-valued functions other than `generate_series` and `unnest`, `TABLESAMPLE`, time-travel / `VERSION`, `PARTITION`, `JSON` paths, `WITH` hints, index directives, and `ONLY`/`*` inheritance modifiers in `FROM`; `SELECT *` / `t.*` in grouped queries; subqueries inside `CROSS JOIN` or non-`INNER`/`LEFT` `JOIN ON`; `FOR UPDATE` / `FOR SHARE` row locking. |
+| **Aggregates & Windows** | `IGNORE NULLS` / `RESPECT NULLS`; `DISTINCT` inside window functions or `ARG_MIN`/`ARG_MAX`; `GROUPS` window frames; ordered-set aggregates other than `MODE`. |
 | **Expressions & Functions** | Date/time functions (`NOW`, `EXTRACT`, `DATE_TRUNC`); trigonometric/hyperbolic math functions (`SIN`, `COS`, `TAN`, etc.); string functions beyond `LOWER`/`UPPER`/`LENGTH`/`SUBSTRING`/`TRIM`/`CONCAT` (no `REPLACE`, `SPLIT_PART`, `POSITION`, `LPAD`/`RPAD`, regex `~`/`SIMILAR TO`); the `^` spelling for XOR (use `#`); `?` / `:name` parameter placeholders (use `$1`, `$2`, ...); 3+ part compound identifiers (`schema.table.col`). |
 | **Transactions & `EXPLAIN`** | Nested transactions / `SAVEPOINT` / `RELEASE SAVEPOINT` / `ROLLBACK TO`; permanent DDL, permanent `TRUNCATE`, `VACUUM`, or `CHECKPOINT` inside an open transaction; `EXPLAIN ANALYZE` of DML or DDL; `EXPLAIN VERBOSE`, `EXPLAIN QUERY PLAN`, `EXPLAIN ESTIMATE`, `EXPLAIN FORMAT ...`, `EXPLAIN (...)` options other than `ANALYZE`, and nested `EXPLAIN`. |
-| **Materialized Views** | Non-incremental constructs (`Error::ViewNotIncremental`): unbounded `ORDER BY` without `LIMIT`, `OFFSET` without `LIMIT`, `_row_id`, query parameters `$1`, scalar subqueries (`Join(Single)`), expression-position mark joins (`Join(Mark)`), `FULL OUTER JOIN`, aggregate `FILTER (WHERE ...)`, `ARG_MIN`/`ARG_MAX`, `BIT_AND`/`BIT_OR`/`BIT_XOR`, `ARRAY_AGG`/`STRING_AGG`, table functions (`generate_series`/`unnest`), non-deterministic functions (`random`/`setseed`), `REFRESH SYNC` depending on `REFRESH ASYNC`; manual `REFRESH MATERIALIZED VIEW` statement. |
+| **Materialized Views** | Non-incremental constructs (`Error::ViewNotIncremental`): unbounded `ORDER BY` without `LIMIT`, `OFFSET` without `LIMIT`, `_row_id`, query parameters `$1`, scalar subqueries (`Join(Single)`), expression-position mark joins (`Join(Mark)`), recursion with `USING KEY`, `STRING_AGG`, `VARIANCE`/`STDDEV`/`MODE`, non-deterministic functions (`random`/`setseed`), `REFRESH SYNC` depending on `REFRESH ASYNC`; manual `REFRESH MATERIALIZED VIEW` statement. |
 
 ---
 

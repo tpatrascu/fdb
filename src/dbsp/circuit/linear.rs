@@ -12,6 +12,10 @@ pub(super) enum ScanColSource {
 
 #[derive(Debug, Clone)]
 pub(super) enum LinearOpSpec {
+    TableFunc {
+        input: StreamId,
+        op: TableFuncOp,
+    },
     Scan {
         table_id: TableId,
         cols: Vec<ScanColSource>,
@@ -196,6 +200,7 @@ impl LinearCircuitEval {
                     None
                 }
                 LinearOpSpec::Empty | LinearOpSpec::Values => None,
+                LinearOpSpec::TableFunc { op, .. } => Some(StatelessStep::TableFunc(op)),
                 LinearOpSpec::Filter { predicate, .. } => {
                     Some(StatelessStep::Filter(predicate, projection))
                 }
@@ -259,7 +264,8 @@ impl LinearCircuitEval {
 
 fn linear_op_inputs(op: &LinearOpSpec) -> &[StreamId] {
     match op {
-        LinearOpSpec::Filter { input, .. }
+        LinearOpSpec::TableFunc { input, .. }
+        | LinearOpSpec::Filter { input, .. }
         | LinearOpSpec::Project { input, .. }
         | LinearOpSpec::Negate { input } => std::slice::from_ref(input),
         LinearOpSpec::UnionAll { inputs, .. } => inputs.as_slice(),
@@ -342,6 +348,7 @@ fn eval_scan_batch(
 /// prepared steps, and empty-state initialization.
 #[derive(Clone, Copy)]
 pub(super) enum StatelessStep<'a> {
+    TableFunc(&'a TableFuncOp),
     Filter(&'a VecExpr, Option<(&'a [usize], &'a SchemaRef)>),
     Project {
         exprs: &'a [VecExpr],
@@ -371,6 +378,21 @@ fn eval_stateless_batch(
         return Ok(());
     }
     match step {
+        StatelessStep::TableFunc(op) => {
+            let rows = op_ctx
+                .target_batch_size
+                .min(op_ctx.chunk_budget_bytes(4) / 32)
+                .max(1);
+            let mut work = op_ctx.reserve_spine("dbsp_table_func");
+            work.try_grow(rows.saturating_mul(32))?;
+            op.expand(batch, &[], rows, || op_ctx.is_cancelled(), &mut |out| {
+                let mut res = op_ctx.reserve_spine("dbsp_table_func_output");
+                res.try_grow(exec_batch_memory_bytes(&out))?;
+                emit(out.attach_reservation(res))?;
+                Ok(true)
+            })?;
+            Ok(())
+        }
         StatelessStep::Filter(predicate, projection) => {
             let out = crate::exec::selection::filter_project(
                 &batch,
@@ -501,6 +523,15 @@ pub(super) fn stateless_step(
     op: &CircuitOp,
 ) -> Option<(StatelessStep<'_>, &[StreamId], &SchemaRef)> {
     match op {
+        CircuitOp::TableFunc {
+            input: Some(input),
+            op,
+            output_schema,
+        } => Some((
+            StatelessStep::TableFunc(op),
+            std::slice::from_ref(input),
+            output_schema,
+        )),
         CircuitOp::Filter {
             input,
             predicate,
@@ -573,6 +604,11 @@ pub(super) fn eval_stateless_op_snapshot(
 
 pub(super) fn for_each_op_input_stream(op: &CircuitOp, mut f: impl FnMut(StreamId)) {
     match op {
+        CircuitOp::TableFunc { input, .. } => {
+            if let Some(s) = input {
+                f(*s);
+            }
+        }
         CircuitOp::Filter { input, .. }
         | CircuitOp::Project { input, .. }
         | CircuitOp::Negate { input, .. }
@@ -591,8 +627,13 @@ pub(super) fn for_each_op_input_stream(op: &CircuitOp, mut f: impl FnMut(StreamI
             f(*left);
             f(*right);
         }
-        CircuitOp::FixedPoint { base, captured, .. } => {
-            f(*base);
+        CircuitOp::RecursiveOutput { group, .. } => f(*group),
+        CircuitOp::FixedPoint {
+            bases, captured, ..
+        } => {
+            for &base in bases.iter().flatten() {
+                f(base);
+            }
             for &s in captured {
                 f(s);
             }
@@ -779,3 +820,39 @@ pub(super) fn push_values_rows(
 // ============================================================================
 // Circuit Operators & Prepared Steps
 // ============================================================================
+
+pub(super) fn eval_constant_table_func(
+    op: &TableFuncOp,
+    schema: &SchemaRef,
+    bootstrap: bool,
+    factory: &SpineFactory,
+) -> Result<SpineSnapshot> {
+    if !bootstrap {
+        return Ok(factory.empty_snapshot(Arc::clone(schema)));
+    }
+    let mut cons = factory.create_temp_consolidator(Arc::clone(schema));
+    let batch = ExecBatch::new(zero_col_record_batch(Arc::new(Schema::empty()), 1)?);
+    eval_stateless_batch(
+        StatelessStep::TableFunc(op),
+        batch,
+        &factory.op_context(factory.cancelled()),
+        &mut |eb| cons.push_batch(&eb),
+    )?;
+    cons.finish()
+}
+
+pub(crate) fn eval_table_func_snapshot(
+    op: &TableFuncOp,
+    input: &SpineSnapshot,
+    schema: &SchemaRef,
+    factory: &SpineFactory,
+) -> Result<SpineSnapshot> {
+    eval_stateless_op_snapshot(
+        StatelessStep::TableFunc(op),
+        &[StreamId(0)],
+        schema,
+        std::slice::from_ref(input),
+        factory,
+        factory.cancelled(),
+    )
+}

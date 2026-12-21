@@ -2184,6 +2184,15 @@ fn multi_anchor_recursive_views_stay_incremental_across_a_checkpoint_and_reopen(
         ("reach_sync", "SYNC", reach_sql),
         ("reach_async", "ASYNC", reach_sql),
         ("seq_sync", "SYNC", seq_sql),
+        (
+            "two_steps",
+            "SYNC",
+            "WITH RECURSIVE r(n) AS (
+            SELECT id FROM roots
+            UNION ALL SELECT n + 1 FROM r WHERE n < 5
+            UNION ALL SELECT n + 10 FROM r WHERE n < 3
+        ) SELECT n FROM r",
+        ),
     ];
     {
         let mut s = open(&dir);
@@ -2245,18 +2254,291 @@ fn multi_anchor_recursive_views_stay_incremental_across_a_checkpoint_and_reopen(
         check(&mut s, name, sql, "after reopen and changes");
     }
 
-    let err = s
-        .execute(
-            "CREATE MATERIALIZED VIEW two_steps AS WITH RECURSIVE r(n) AS (
-                SELECT 1
-                UNION ALL SELECT n + 1 FROM r WHERE n < 5
-                UNION ALL SELECT n + 10 FROM r WHERE n < 3
-            ) SELECT n FROM r",
-        )
-        .unwrap_err();
-    assert!(
-        err.to_string().contains("more than one recursive term"),
-        "unexpected error: {err}"
-    );
     close(s);
+}
+
+#[test]
+fn g7_ordered_aggregates_full_and_lateral_restore_and_retract() {
+    let dir = TestDir::new("g7_retract");
+    let views = [
+        (
+            "folds",
+            "SELECT g, COUNT(*) FILTER (WHERE flag) AS c, SUM(DISTINCT v) FILTER (WHERE flag) AS s, BOOL_AND(flag) AS a, BOOL_OR(flag) AS b, BIT_AND(v) AS mask, BIT_OR(v) AS bits, BIT_XOR(v) AS parity, BIT_XOR(DISTINCT v) FILTER (WHERE flag) AS dx FROM t GROUP BY g",
+        ),
+        (
+            "ordered",
+            "SELECT g, ARG_MIN(v,k) AS lo, ARG_MAX(v,k) FILTER (WHERE flag) AS hi, ARRAY_AGG(v ORDER BY k DESC NULLS FIRST) AS vs, ARRAY_AGG(DISTINCT v ORDER BY k) FILTER (WHERE flag) AS ds FROM t GROUP BY g",
+        ),
+        (
+            "flat",
+            "SELECT t.g, u.x, u.i FROM t CROSS JOIN LATERAL unnest(ARRAY[t.v,t.k]) WITH ORDINALITY AS u(x,i)",
+        ),
+        (
+            "series",
+            "SELECT g, x FROM t CROSS JOIN LATERAL generate_series(1,t.k) AS f(x)",
+        ),
+        ("both", "SELECT t.v, u.y FROM t FULL JOIN u ON t.k=u.k"),
+        (
+            "residuals",
+            "SELECT t.v, u.y FROM t FULL JOIN u ON t.k=u.k AND t.v<u.y",
+        ),
+        ("preserve", "SELECT t.v, u.y FROM t RIGHT JOIN u ON t.k=u.k"),
+    ];
+    let mut s = open(&dir);
+    s.execute_batch("CREATE TABLE t(g INT,k INT,v INT,flag BOOLEAN);
+        CREATE TABLE u(k INT,y INT);
+        INSERT INTO t VALUES (1,1,7,true),(1,1,3,true),(1,1,3,true),(1,1,NULL,false),(1,2,-4,false),(2,NULL,NULL,NULL);
+        INSERT INTO u VALUES (1,4),(1,4),(3,6),(NULL,8);").unwrap();
+    for (name, sql) in views {
+        s.execute(&format!("CREATE MATERIALIZED VIEW {name} AS {sql}"))
+            .unwrap_or_else(|e| panic!("{name}: {e}"));
+        check(&mut s, name, sql, "bootstrap");
+        s.db().checkpoint_view(name).unwrap();
+    }
+    s.execute("UPDATE t SET v=5 WHERE v=3").unwrap();
+    close(s);
+    let mut s = open(&dir);
+    assert_no_reseed(recovery(&s), views.len() as u64);
+    for change in [
+        "DELETE FROM t WHERE v=5",
+        "INSERT INTO t VALUES (1,3,1,true),(2,2,NULL,true)",
+        "DELETE FROM u WHERE k=1",
+        "UPDATE u SET k=2 WHERE k=3",
+        "DELETE FROM t",
+        "DELETE FROM u",
+    ] {
+        s.execute(change).unwrap();
+        for (name, sql) in views {
+            check(&mut s, name, sql, change);
+        }
+    }
+    close(s);
+}
+
+#[test]
+fn g7_feedback_variants_restore_before_depth_changes() {
+    let dir = TestDir::new("g7_rounds");
+    let mut s = open(&dir);
+    s.execute_batch(
+        "CREATE TABLE e(a BIGINT,b BIGINT);
+        INSERT INTO e VALUES (1,2),(2,3),(2,3),(3,4),(1,4),(5,6);",
+    )
+    .unwrap();
+    let views = [
+        (
+            "tc",
+            "WITH RECURSIVE r(a,b) AS (SELECT a,b FROM e UNION SELECT x.a,y.b FROM r x JOIN r y ON x.b=y.a) SELECT a,b FROM r",
+        ),
+        (
+            "triple",
+            "WITH RECURSIVE r(a,b) AS (SELECT a,b FROM e UNION SELECT x.a,z.b FROM r x JOIN r y ON x.b=y.a JOIN r z ON y.b=z.a) SELECT a,b FROM r",
+        ),
+        (
+            "parity",
+            "WITH RECURSIVE ev(v) AS (SELECT 1 UNION SELECT b FROM od JOIN e ON v=a), od(v) AS (SELECT b FROM ev JOIN e ON v=a) SELECT v,0 AS p FROM ev UNION ALL SELECT v,1 AS p FROM od",
+        ),
+        (
+            "walk",
+            "WITH RECURSIVE r(n) AS (SELECT 1 UNION SELECT b FROM r JOIN e ON n=a UNION SELECT a FROM r JOIN e ON n=b) SELECT n FROM r",
+        ),
+        (
+            "lift",
+            "WITH RECURSIVE r(n) AS (SELECT 1 UNION SELECT DISTINCT COALESCE(b,n+1) FROM r LEFT JOIN e ON n=a WHERE n<7) SELECT n FROM r",
+        ),
+        (
+            "semi",
+            "WITH RECURSIVE r(n) AS (SELECT 1 UNION SELECT n+1 FROM r WHERE EXISTS (SELECT 1 FROM e WHERE a=r.n)) SELECT n FROM r",
+        ),
+        (
+            "anti",
+            "WITH RECURSIVE r(n) AS (SELECT 1 UNION SELECT n+1 FROM r WHERE n<8 AND NOT EXISTS (SELECT 1 FROM e WHERE b=r.n)) SELECT n FROM r",
+        ),
+        (
+            "lateral_walk",
+            "WITH RECURSIVE r(n) AS (SELECT b FROM e UNION SELECT u FROM r CROSS JOIN LATERAL unnest(ARRAY[n+1,n+2]) AS u WHERE n<7) SELECT n FROM r",
+        ),
+    ];
+    for (name, sql) in views {
+        s.execute(&format!("CREATE MATERIALIZED VIEW {name} AS {sql}"))
+            .unwrap_or_else(|e| panic!("{name}: {e}"));
+        check(&mut s, name, sql, "bootstrap");
+        s.db().checkpoint_view(name).unwrap();
+    }
+    s.execute("DELETE FROM e WHERE a=1 AND b=4").unwrap();
+    close(s);
+    let mut s = open(&dir);
+    assert_no_reseed(recovery(&s), views.len() as u64);
+    for change in [
+        "INSERT INTO e VALUES(4,5),(6,7),(7,8),(8,9),(9,10),(10,11)",
+        "INSERT INTO e VALUES(6,1)",
+        "DELETE FROM e WHERE a=2",
+        "UPDATE e SET b=3 WHERE a=1",
+        "DELETE FROM e",
+        "INSERT INTO e VALUES(1,2),(2,3),(3,1)",
+    ] {
+        s.execute(change)
+            .unwrap_or_else(|err| panic!("{change}: {err}"));
+        for (name, sql) in views {
+            check(&mut s, name, sql, change);
+        }
+    }
+    close(s);
+}
+
+/// Random changes against every kind of G7 view. The view must equal its query after each one,
+/// and after a reopen from a checkpoint with changes to replay.
+#[test]
+fn g7_views_match_their_queries_under_random_changes() {
+    let views = [
+        (
+            "folds",
+            "SELECT g, COUNT(*) FILTER (WHERE f) AS c, BOOL_AND(f) AS ba, BOOL_OR(f) AS bo, BIT_AND(v) AS x, BIT_OR(v) AS y, BIT_XOR(v) AS z, SUM(DISTINCT v) FILTER (WHERE f) AS d FROM t GROUP BY g",
+        ),
+        (
+            "extrema",
+            "SELECT g, ARG_MIN(v, k) AS lo, ARG_MAX(v, ROW(k, v)) AS hi, ARG_MAX(k, v) FILTER (WHERE f) AS fi, ARRAY_AGG(v ORDER BY k DESC, v) AS vs FROM t GROUP BY g",
+        ),
+        (
+            "total",
+            "SELECT ARG_MIN(k, v) AS a, ARRAY_AGG(DISTINCT k ORDER BY k) AS b, BIT_XOR(k) AS c FROM t",
+        ),
+        (
+            "full_on",
+            "SELECT t.k, t.v, u.y FROM t FULL JOIN u ON t.k = u.k",
+        ),
+        (
+            "full_residual",
+            "SELECT t.k, t.v, u.y FROM t FULL JOIN u ON t.k = u.k AND t.v < u.y",
+        ),
+        ("full_using", "SELECT k, v, y FROM t FULL JOIN u USING (k)"),
+        ("bag_except", "SELECT k FROM t EXCEPT ALL SELECT k FROM u"),
+        (
+            "bag_intersect",
+            "SELECT k FROM t INTERSECT ALL SELECT k FROM u",
+        ),
+        (
+            "latest",
+            "SELECT DISTINCT ON (g) g, k, v, f FROM t ORDER BY g, k DESC NULLS LAST, v, f",
+        ),
+        (
+            "rows_in",
+            "SELECT g, v FROM t WHERE (k, v) IN (SELECT k, y FROM u)",
+        ),
+        ("rows_lt", "SELECT g, v FROM t WHERE (g, k) < (1, 3)"),
+        (
+            "any_of",
+            "SELECT g, k, v FROM t WHERE v > ANY (SELECT y FROM u WHERE u.k = t.k)",
+        ),
+        (
+            "all_of",
+            "SELECT g, k, v FROM t WHERE v > ALL (SELECT y FROM u WHERE u.k = t.k)",
+        ),
+        (
+            "ranks",
+            "SELECT g, v, NTILE(2) OVER (PARTITION BY g ORDER BY v, k, f) AS n, CUME_DIST() OVER (PARTITION BY g ORDER BY v) AS c, NTH_VALUE(v, 2) OVER (PARTITION BY g ORDER BY v) AS nv FROM t",
+        ),
+        (
+            "elems",
+            "SELECT t.g, x.e FROM t, LATERAL unnest(ARRAY[t.k, t.v]) AS x(e)",
+        ),
+        (
+            "series",
+            "SELECT t.g, s.x FROM t, LATERAL generate_series(1, t.k) AS s(x)",
+        ),
+        (
+            "closure",
+            "WITH RECURSIVE r(a, b) AS (SELECT k, y FROM u UNION SELECT p.a, q.b FROM r p JOIN r q ON p.b = q.a) SELECT a, b FROM r",
+        ),
+        (
+            "both_ways",
+            "WITH RECURSIVE r(n) AS (SELECT 1 UNION SELECT y FROM r JOIN u ON n = k UNION SELECT k FROM r JOIN u ON n = y) SELECT n FROM r",
+        ),
+        (
+            "guarded",
+            "WITH RECURSIVE r(n) AS (SELECT k FROM t UNION SELECT n + 1 FROM r WHERE n < 9 AND NOT EXISTS (SELECT 1 FROM u WHERE u.k = r.n)) SELECT n FROM r",
+        ),
+        (
+            "padded",
+            "WITH RECURSIVE r(n) AS (SELECT 1 UNION SELECT COALESCE(y, n + 1) FROM r LEFT JOIN u ON n = k WHERE n < 8) SELECT n FROM r",
+        ),
+        (
+            "parity",
+            "WITH RECURSIVE ev(v) AS (SELECT 1 UNION SELECT y FROM od JOIN u ON v = k), od(v) AS (SELECT y FROM ev JOIN u ON v = k) SELECT v, 0 AS p FROM ev UNION ALL SELECT v, 1 FROM od",
+        ),
+        (
+            "walks",
+            "WITH RECURSIVE r(n, d) AS (SELECT 1, 0 UNION ALL SELECT y, d + 1 FROM r JOIN u ON n = k WHERE d < 3) SEARCH BREADTH FIRST BY n SET o CYCLE n SET c USING p SELECT n, d, o, c, p FROM r",
+        ),
+        (
+            "per_row",
+            "SELECT t.k, q.n FROM t, LATERAL (WITH RECURSIVE r(n) AS (SELECT t.k UNION SELECT y FROM r JOIN u ON n = u.k) SELECT n FROM r) q",
+        ),
+        (
+            "per_row_count",
+            "SELECT t.k, q.c FROM t, LATERAL (WITH RECURSIVE r(n) AS (SELECT t.k UNION SELECT y FROM r JOIN u ON n = u.k) SELECT COUNT(*) AS c FROM r) q",
+        ),
+    ];
+    for (mode, seed) in [("SYNC", 1u64), ("ASYNC", 2), ("SYNC", 3)] {
+        let dir = TestDir::new(&format!("g7_random_{seed}"));
+        let mut s = open(&dir);
+        s.execute_batch(
+            "CREATE TABLE t (g BIGINT, k BIGINT, v BIGINT, f BOOLEAN); CREATE TABLE u (k BIGINT, y BIGINT);
+            INSERT INTO t VALUES (0, 1, 2, true), (0, 1, 2, true), (1, NULL, 3, false), (NULL, 2, NULL, NULL);
+            INSERT INTO u VALUES (1, 2), (2, 3), (2, 3), (NULL, 1), (3, NULL);",
+        )
+        .unwrap();
+        for (name, sql) in views {
+            s.execute(&format!(
+                "CREATE MATERIALIZED VIEW {name} REFRESH {mode} AS {sql}"
+            ))
+            .unwrap_or_else(|e| panic!("{name}: {e}"));
+            check(&mut s, name, sql, "bootstrap");
+        }
+        let mut state = seed;
+        for step in 0..36 {
+            let mut pick = |n: u64| {
+                state = state
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                (state >> 33) % n
+            };
+            let mut int = |n: u64| match pick(n + 1) {
+                0 => "NULL".to_string(),
+                x => x.to_string(),
+            };
+            let (a, b, c, d) = (int(3), int(7), int(9), int(7));
+            let flag = ["true", "false", "NULL"][pick(3) as usize];
+            let change = match pick(8) {
+                0 | 1 => {
+                    format!("INSERT INTO t VALUES ({a}, {b}, {c}, {flag}), ({a}, {d}, {c}, true)")
+                }
+                2 | 3 => format!("INSERT INTO u VALUES ({b}, {d}), ({d}, {c})"),
+                4 => format!("DELETE FROM t WHERE k = {b} OR v = {c}"),
+                5 => format!("DELETE FROM u WHERE k = {b}"),
+                6 => format!("UPDATE t SET k = {b}, v = {c} WHERE g = {a}"),
+                _ => format!("UPDATE u SET y = {c} WHERE k = {b}"),
+            };
+            s.execute(&change)
+                .unwrap_or_else(|e| panic!("{change}: {e}"));
+            for (name, sql) in views {
+                check(
+                    &mut s,
+                    name,
+                    sql,
+                    &format!("{mode} {seed}/{step}: {change}"),
+                );
+            }
+            if step == 12 {
+                for (name, _) in views {
+                    s.db().checkpoint_view(name).unwrap();
+                }
+            }
+            if step == 20 {
+                close(s);
+                s = open(&dir);
+                assert_no_reseed(recovery(&s), views.len() as u64);
+            }
+        }
+        close(s);
+    }
 }

@@ -33,6 +33,16 @@ pub(crate) struct BoundViewPlan {
 
 impl BoundViewPlan {
     pub fn bind(db: &Database, query: &BoundQuery, mode: ViewRefreshMode) -> Result<Self> {
+        let unsorted;
+        let query = if query.sorts_only_for_distinct_on() {
+            unsorted = BoundQuery {
+                order_by: Vec::new(),
+                ..query.clone()
+            };
+            &unsorted
+        } else {
+            query
+        };
         let raw = lower_query(query)?;
         // Reject before simplification, including dead steps and unused CTEs.
         if raw.nodes.iter().any(|node| {

@@ -1,5 +1,4 @@
 use super::*;
-use crate::sql::binder::AggKind;
 
 fn mir_expr_reject_params(expr: &MirExpr) -> Result<()> {
     if expr.has_params() {
@@ -52,24 +51,6 @@ pub(super) fn eval_const_nonneg_usize(
     }
 }
 
-/// Check that a recursive member has one anchor and one recursive term, the only shape the
-/// circuit evaluates. [`PlanGraph::merge_recursive_anchors`] has already merged several anchors
-/// into one.
-pub(super) fn check_single_branch_member(m: &crate::sql::ir::RecMember) -> Result<()> {
-    if m.steps.len() != 1 {
-        return Err(Error::ViewNotIncremental(
-            "recursive CTEs with more than one recursive term are not yet supported in materialized views".into(),
-        ));
-    }
-    if m.anchors.len() != 1 {
-        return Err(Error::InvalidSchema(format!(
-            "internal error: recursive CTE reached the circuit with {} anchors",
-            m.anchors.len()
-        )));
-    }
-    Ok(())
-}
-
 /// Validate that `graph` is fully incrementalizable by [`DbspCircuit`] under `refresh_mode`.
 ///
 /// Rejects `DbspCompat::BatchOnly` nodes, undecorrelated `Apply`, query parameters, `_row_id`,
@@ -89,48 +70,47 @@ pub fn validate_dbsp_plan<C: CircuitCatalog + ?Sized>(
         }
         match graph.node(id) {
             RelNode::RecursiveGroup { members } => {
-                if members.len() != 1 {
-                    return Err(Error::ViewNotIncremental(
-                        "mutually recursive CTEs are not yet supported in materialized views"
-                            .into(),
-                    ));
-                }
-                let m = &members[0];
-                if m.mode.is_keyed() {
-                    return Err(Error::ViewNotIncremental(
-                        "USING KEY requires batch execution".into(),
-                    ));
-                }
-                check_single_branch_member(m)?;
-                let step = m.steps[0];
                 let split = graph.split_recursive_group(id)?;
-                let branch = &split.member_splits[0][0];
-                if branch.self_leaves.len() > 1 {
-                    return Err(Error::ViewNotIncremental(
-                        "non-linear recursive CTEs are not yet supported in materialized views"
-                            .into(),
-                    ));
-                }
-                if branch.self_leaves.is_empty() {
-                    if !matches!(graph.node(step), RelNode::Empty { .. }) {
+                for (member, branches) in members.iter().zip(&split.member_splits) {
+                    if member.mode.is_keyed() {
                         return Err(Error::ViewNotIncremental(
-                            "recursive CTE step without self-reference must be Empty".into(),
+                            "USING KEY requires batch execution".into(),
                         ));
                     }
-                } else {
-                    for &dep_id in &branch.dependent_nodes {
-                        match graph.node(dep_id) {
-                            RelNode::RecursiveSelfRef { .. }
-                            | RelNode::Filter { .. }
-                            | RelNode::Project { .. } => {}
-                            RelNode::Join {
-                                kind: JoinKind::Inner | JoinKind::Cross,
-                                ..
-                            } => {}
-                            other => {
-                                return Err(Error::ViewNotIncremental(format!(
-                                    "unsupported operator on recursive feedback path: {other:?}"
-                                )));
+                    if member.anchors.len() > 1 {
+                        return Err(Error::InvalidSchema("unmerged recursive anchors".into()));
+                    }
+                    for branch in branches {
+                        if branch.self_leaves.is_empty()
+                            && !matches!(graph.node(branch.step_root), RelNode::Empty { .. })
+                        {
+                            return Err(Error::ViewNotIncremental(
+                                "recursive step without feedback".into(),
+                            ));
+                        }
+                        for &dep in &branch.dependent_nodes {
+                            match graph.node(dep) {
+                                RelNode::RecursiveSelfRef { .. }
+                                | RelNode::Filter { .. }
+                                | RelNode::Project { .. }
+                                | RelNode::TableFunc { .. } => {}
+                                RelNode::Distinct { .. } if member.mode.distinct() => {}
+                                RelNode::UnionAll { inputs, .. }
+                                    if inputs.iter().all(|n| branch.dependent_set.contains(n)) => {}
+                                RelNode::Join {
+                                    kind: JoinKind::Inner | JoinKind::Cross,
+                                    ..
+                                } => {}
+                                RelNode::Join {
+                                    kind: JoinKind::Left | JoinKind::Semi | JoinKind::Anti,
+                                    right,
+                                    ..
+                                } if !branch.dependent_set.contains(right) => {}
+                                other => {
+                                    return Err(Error::ViewNotIncremental(format!(
+                                        "unsupported operator on recursive feedback path: {other:?}"
+                                    )));
+                                }
                             }
                         }
                     }
@@ -189,11 +169,10 @@ pub fn validate_dbsp_plan<C: CircuitCatalog + ?Sized>(
                 }
             }
             RelNode::Empty { .. } | RelNode::Negate { .. } | RelNode::Distinct { .. } => {}
-            RelNode::TableFunc { .. } => {
-                return Err(Error::ViewNotIncremental(
-                    "table-valued functions (generate_series/unnest) are not supported in materialized views"
-                        .into(),
-                ));
+            RelNode::TableFunc { args, .. } => {
+                for arg in args {
+                    mir_expr_reject_params(arg)?;
+                }
             }
             RelNode::Filter { predicates, .. } => {
                 for p in predicates {
@@ -218,6 +197,7 @@ pub fn validate_dbsp_plan<C: CircuitCatalog + ?Sized>(
                     JoinKind::Inner
                         | JoinKind::Asof
                         | JoinKind::Cross
+                        | JoinKind::Full
                         | JoinKind::Left
                         | JoinKind::Semi
                         | JoinKind::Anti
@@ -238,26 +218,13 @@ pub fn validate_dbsp_plan<C: CircuitCatalog + ?Sized>(
             }
             RelNode::Aggregate { aggs, .. } => {
                 for (_, a) in aggs {
-                    if a.filter.is_some() {
-                        return Err(Error::ViewNotIncremental(
-                            "aggregate FILTER (WHERE ...) in materialized views is not yet supported"
-                                .into(),
-                        ));
-                    }
-                    if matches!(
-                        a.kind,
-                        AggKind::ArgMin
-                            | AggKind::ArgMax
-                            | AggKind::ArrayAgg
-                            | AggKind::StringAgg
-                            | AggKind::BitAnd
-                            | AggKind::BitOr
-                            | AggKind::BitXor
-                    ) {
+                    if let Some(name) = a.kind.batch_only_name() {
                         return Err(Error::ViewNotIncremental(format!(
-                            "aggregate {:?} in materialized views is not yet supported",
-                            a.kind
+                            "{name} is not supported in materialized views"
                         )));
+                    }
+                    for key in &a.order_by {
+                        mir_expr_reject_params(&key.expr)?;
                     }
                     for arg in &a.args {
                         mir_expr_reject_params(arg)?;
