@@ -921,6 +921,11 @@ fn eval_window_min_max(
                 let a = arr.as_any().downcast_ref::<BinaryViewArray>().unwrap();
                 a.value(a_idx).cmp(a.value(b_idx))
             }
+            DataType::List { .. } => {
+                let va = crate::exec::batch::extract_value_at(arr.as_ref(), a_idx).unwrap();
+                let vb = crate::exec::batch::extract_value_at(arr.as_ref(), b_idx).unwrap();
+                crate::sql::expr::sql_compare(&va, &vb).unwrap().unwrap()
+            }
         }
     };
 
@@ -1047,5 +1052,6 @@ fn values_to_typed_array(vals: &[Value], target: DataType) -> Result<ArrayRef> {
             }
             Ok(Arc::new(b.finish()))
         }
+        dt @ DataType::List { .. } => crate::exec::batch::values_to_arrow_array(vals, dt),
     }
 }

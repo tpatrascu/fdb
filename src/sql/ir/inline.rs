@@ -103,6 +103,17 @@ pub(crate) fn inline_single_view_scan(
             RelNode::Empty { cols } => RelNode::Empty {
                 cols: cols.iter().map(|&c| map_col(c)).collect(),
             },
+            RelNode::TableFunc {
+                input,
+                kind,
+                args,
+                output_cols,
+            } => RelNode::TableFunc {
+                input: input.map(|n| node_map[&n]),
+                kind: *kind,
+                args: args.iter().map(|e| e.remap_cols(&col_map)).collect(),
+                output_cols: output_cols.iter().map(|&c| map_col(c)).collect(),
+            },
             RelNode::Filter { input, predicates } => RelNode::Filter {
                 input: node_map[input],
                 predicates: predicates.iter().map(|p| p.remap_cols(&col_map)).collect(),
@@ -218,6 +229,7 @@ pub(crate) fn inline_single_view_scan(
                 outer: node_map[outer],
                 inner: node_map[inner],
                 kind: match kind {
+                    ApplyKind::Inner => ApplyKind::Inner,
                     ApplyKind::Semi => ApplyKind::Semi,
                     ApplyKind::Anti => ApplyKind::Anti,
                     ApplyKind::Left => ApplyKind::Left,

@@ -459,6 +459,7 @@ impl HashAggregateSink {
                             if true_cnt == 0 {
                                 return Ok(AggBatchEval {
                                     args: Vec::new(),
+                                    order_vals: Vec::new(),
                                     active_rows: Some(Vec::new()),
                                 });
                             }
@@ -494,7 +495,16 @@ impl HashAggregateSink {
                         };
                         args.push(arg);
                     }
-                    Ok(AggBatchEval { args, active_rows })
+                    let order_vals = spec
+                        .order_by
+                        .iter()
+                        .map(|o| o.expr.eval(target_batch, ctx.params))
+                        .collect::<Result<Vec<_>>>()?;
+                    Ok(AggBatchEval {
+                        args,
+                        order_vals,
+                        active_rows,
+                    })
                 })
                 .collect::<Result<Vec<_>>>()?;
             let mut update = |local: &mut HashAggLocal| {
@@ -812,7 +822,7 @@ impl HashAggregateSink {
         for (idx, spec) in self.aggs.iter().enumerate() {
             let expected_arity = match spec.kind {
                 AggKind::CountStar => 0,
-                AggKind::ArgMin | AggKind::ArgMax => 2,
+                AggKind::ArgMin | AggKind::ArgMax | AggKind::StringAgg => 2,
                 _ => 1,
             };
             if spec.args.len() != expected_arity {
@@ -829,6 +839,8 @@ impl HashAggregateSink {
                     DataType::Int64 | DataType::UInt64 | DataType::Float64
                 ),
                 AggKind::Avg => spec.output_type == DataType::Float64,
+                AggKind::ArrayAgg => spec.output_type.is_list(),
+                AggKind::StringAgg => spec.output_type == DataType::VarChar,
                 AggKind::Min | AggKind::Max | AggKind::ArgMin | AggKind::ArgMax => true,
             };
             if !valid_output_type {
@@ -900,6 +912,11 @@ impl HashAggregateSink {
                 .iter()
                 .map(|expr| expr.eval(target_batch, ctx.params))
                 .collect::<Result<Vec<_>>>()?;
+            let order_vals = spec
+                .order_by
+                .iter()
+                .map(|o| o.expr.eval(target_batch, ctx.params))
+                .collect::<Result<Vec<_>>>()?;
             if !self.group_by.is_empty() || !acc.update_ungrouped(&arg_vals, active_n)? {
                 let zeros;
                 let use_gids = if self.group_by.is_empty() {
@@ -908,7 +925,7 @@ impl HashAggregateSink {
                 } else {
                     active_gids.as_deref().unwrap_or(&gids)
                 };
-                acc.update_batch(arg_vals, use_gids, active_n)?;
+                acc.update_batch(arg_vals, &order_vals, use_gids, active_n)?;
             }
         }
 

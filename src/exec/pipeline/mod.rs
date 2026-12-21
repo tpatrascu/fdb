@@ -15,6 +15,7 @@ pub mod scan;
 pub mod scheduler;
 pub mod sort;
 pub mod spool;
+pub mod table_func;
 pub mod window;
 
 use std::any::Any;
@@ -67,6 +68,7 @@ pub struct ExecContext<'a> {
     pool: Arc<ExecThreadPool>,
     query_id: u64,
     session_settings: SessionExecSettings,
+    stmt_state: Arc<crate::exec::xxh3::StatementExecState>,
     relief: OnceLock<Arc<pressure::ReliefRegistry>>,
 }
 
@@ -134,6 +136,9 @@ impl<'a> ExecContext<'a> {
             pool,
             query_id,
             session_settings,
+            stmt_state: crate::exec::xxh3::StatementExecState::current_or_new(
+                session_settings.random_seed,
+            ),
             relief: OnceLock::new(),
         }
     }
@@ -160,6 +165,7 @@ impl<'a> ExecContext<'a> {
             pool: Arc::new(ExecThreadPool::new(config.worker_threads)),
             query_id,
             session_settings: SessionExecSettings::from_config(config),
+            stmt_state: crate::exec::xxh3::StatementExecState::current_or_new(None),
             relief: OnceLock::new(),
         }
     }
@@ -187,6 +193,7 @@ impl<'a> ExecContext<'a> {
             pool: Arc::new(ExecThreadPool::new(config.worker_threads)),
             query_id,
             session_settings: SessionExecSettings::from_config(config),
+            stmt_state: crate::exec::xxh3::StatementExecState::current_or_new(None),
             relief: OnceLock::new(),
         }
     }
@@ -214,6 +221,7 @@ impl<'a> ExecContext<'a> {
             pool: Arc::new(ExecThreadPool::new(config.worker_threads)),
             query_id,
             session_settings: SessionExecSettings::from_config(config),
+            stmt_state: crate::exec::xxh3::StatementExecState::current_or_new(None),
             relief: OnceLock::new(),
         }
     }
@@ -253,6 +261,11 @@ impl<'a> ExecContext<'a> {
     #[inline]
     pub fn random_seed(&self) -> Option<f64> {
         self.session_settings.random_seed
+    }
+
+    #[inline]
+    pub(crate) fn stmt_state(&self) -> &Arc<crate::exec::xxh3::StatementExecState> {
+        &self.stmt_state
     }
 
     /// Create an RAII [`MemoryReservation`] attached to this query's memory manager & stats account.

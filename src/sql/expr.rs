@@ -117,9 +117,37 @@ pub enum ScalarFunc {
     Radians,
     Greatest,
     Least,
+    /// `ARRAY[e1, e2, ...]` constructor producing the target `DataType::List`.
+    MakeArray(DataType),
+    ArrayCat,
+    ArrayAppend,
+    ArrayPrepend,
+    ArrayIndex,
+    ArraySlice,
+    Cardinality,
+    ArrayLength,
+    ArrayPosition,
+    ArrayContains,
+    ArrayContainsAll,
+    ArrayContainedBy,
+    ArrayOverlap,
+    ArrayAny(BinaryOp),
+    ArrayAll(BinaryOp),
+    /// Deterministic XXH3-64 hash over canonical SQL values (`UInt64 NOT NULL`).
+    Hash64,
+    /// Per-statement pseudo-random `Float64` in `[0.0, 1.0)`.
+    Random,
+    /// Set the session's `random_seed` in `[-1.0, 1.0]` and return `NULL`.
+    SetSeed,
 }
 
 impl ScalarFunc {
+    /// Whether this function is non-deterministic or side-effectful (never constant-folded
+    /// and rejected in materialized views per `DBSP-1`).
+    pub const fn is_non_deterministic(self) -> bool {
+        matches!(self, Self::Random | Self::SetSeed)
+    }
+
     pub(crate) fn inferred_type(
         self,
         mut args: impl Iterator<Item = Option<DataType>>,
@@ -128,7 +156,29 @@ impl ScalarFunc {
             Self::Lower | Self::Upper | Self::Substring | Self::Trim | Self::Concat => {
                 Some(DataType::VarChar)
             }
-            Self::Length => Some(DataType::Int64),
+            Self::Length | Self::Cardinality | Self::ArrayLength | Self::ArrayPosition => {
+                Some(DataType::Int64)
+            }
+            Self::ArrayContains
+            | Self::ArrayContainsAll
+            | Self::ArrayContainedBy
+            | Self::ArrayOverlap
+            | Self::ArrayAny(_)
+            | Self::ArrayAll(_) => Some(DataType::Bool),
+            Self::MakeArray(dt) => Some(dt),
+            Self::ArrayCat => unify_branch_types(args),
+            Self::ArrayAppend => {
+                let a = args.next().flatten();
+                let e = args.next().flatten();
+                a.or_else(|| e.and_then(|dt| DataType::list_of(dt).ok()))
+            }
+            Self::ArrayPrepend => {
+                let e = args.next().flatten();
+                let a = args.next().flatten();
+                a.or_else(|| e.and_then(|dt| DataType::list_of(dt).ok()))
+            }
+            Self::ArrayIndex => args.next().flatten().and_then(DataType::element_type),
+            Self::ArraySlice => args.next().flatten(),
             Self::Coalesce | Self::Greatest | Self::Least => unify_branch_types(args),
             Self::NullIf
             | Self::Abs
@@ -151,7 +201,10 @@ impl ScalarFunc {
             | Self::LogBase
             | Self::Pi
             | Self::Degrees
-            | Self::Radians => Some(DataType::Float64),
+            | Self::Radians
+            | Self::Random => Some(DataType::Float64),
+            Self::Hash64 => Some(DataType::UInt64),
+            Self::SetSeed => Some(DataType::Bool),
         }
     }
 }
@@ -845,6 +898,38 @@ pub fn sql_compare(lhs: &Value, rhs: &Value) -> Result<Option<Ordering>> {
         (Value::VarChar(s), Value::Timestamp(b)) => {
             let a = crate::sql::types::parse_timestamp_micros(s)?;
             Ok(Some(a.cmp(b)))
+        }
+        (
+            Value::List {
+                elem: e1,
+                depth: d1,
+                values: a,
+            },
+            Value::List {
+                elem: e2,
+                depth: d2,
+                values: b,
+            },
+        ) => {
+            if d1 != d2 || (e1 != e2 && !(e1.is_numeric() && e2.is_numeric())) {
+                return Err(Error::SqlExec(format!(
+                    "cannot compare {} and {}",
+                    lhs.type_name(),
+                    rhs.type_name()
+                )));
+            }
+            for (x, y) in a.iter().zip(b.iter()) {
+                let ord = match (x, y) {
+                    (Value::Null, Value::Null) => Ordering::Equal,
+                    (Value::Null, _) => Ordering::Greater,
+                    (_, Value::Null) => Ordering::Less,
+                    (x, y) => sql_compare(x, y)?.unwrap(),
+                };
+                if ord != Ordering::Equal {
+                    return Ok(Some(ord));
+                }
+            }
+            Ok(Some(a.len().cmp(&b.len())))
         }
         (a, b) => {
             if let (Some(a), Some(b)) = (SqlNumber::from_value(a), SqlNumber::from_value(b)) {
@@ -1580,6 +1665,600 @@ fn eval_scalar_func(
             }
             Ok(best.unwrap_or(Value::Null))
         }
+        ScalarFunc::MakeArray(target_dt) => {
+            let mut vals = Vec::with_capacity(args.len());
+            for arg in args {
+                vals.push(eval_expr(arg, row, params)?);
+            }
+            eval_make_array_scalar(target_dt, vals)
+        }
+        ScalarFunc::ArrayCat => {
+            let a = eval_expr(&args[0], row, params)?;
+            let b = eval_expr(&args[1], row, params)?;
+            eval_array_cat_scalar(a, b)
+        }
+        ScalarFunc::ArrayAppend => {
+            let a = eval_expr(&args[0], row, params)?;
+            let e = eval_expr(&args[1], row, params)?;
+            eval_array_append_scalar(a, e)
+        }
+        ScalarFunc::ArrayPrepend => {
+            let e = eval_expr(&args[0], row, params)?;
+            let a = eval_expr(&args[1], row, params)?;
+            eval_array_prepend_scalar(e, a)
+        }
+        ScalarFunc::ArrayIndex => {
+            let a = eval_expr(&args[0], row, params)?;
+            let idx = eval_expr(&args[1], row, params)?;
+            eval_array_index_scalar(&a, &idx)
+        }
+        ScalarFunc::ArraySlice => {
+            let a = eval_expr(&args[0], row, params)?;
+            let lo = eval_expr(&args[1], row, params)?;
+            let hi = eval_expr(&args[2], row, params)?;
+            eval_array_slice_scalar(&a, &lo, &hi)
+        }
+        ScalarFunc::Cardinality => {
+            let a = eval_expr(&args[0], row, params)?;
+            eval_cardinality_scalar(&a)
+        }
+        ScalarFunc::ArrayLength => {
+            let a = eval_expr(&args[0], row, params)?;
+            let dim = eval_expr(&args[1], row, params)?;
+            eval_array_length_scalar(&a, &dim)
+        }
+        ScalarFunc::ArrayPosition => {
+            let a = eval_expr(&args[0], row, params)?;
+            let e = eval_expr(&args[1], row, params)?;
+            eval_array_position_scalar(&a, &e)
+        }
+        ScalarFunc::ArrayContains => {
+            let a = eval_expr(&args[0], row, params)?;
+            let e = eval_expr(&args[1], row, params)?;
+            eval_array_contains_scalar(&a, &e)
+        }
+        ScalarFunc::ArrayContainsAll => {
+            let a = eval_expr(&args[0], row, params)?;
+            let b = eval_expr(&args[1], row, params)?;
+            eval_array_contains_all_scalar(&a, &b)
+        }
+        ScalarFunc::ArrayContainedBy => {
+            let a = eval_expr(&args[0], row, params)?;
+            let b = eval_expr(&args[1], row, params)?;
+            eval_array_contains_all_scalar(&b, &a)
+        }
+        ScalarFunc::ArrayOverlap => {
+            let a = eval_expr(&args[0], row, params)?;
+            let b = eval_expr(&args[1], row, params)?;
+            eval_array_overlap_scalar(&a, &b)
+        }
+        ScalarFunc::ArrayAny(op) => {
+            let lhs = eval_expr(&args[0], row, params)?;
+            let arr = eval_expr(&args[1], row, params)?;
+            eval_array_quantified_scalar(&lhs, op, &arr, false)
+        }
+        ScalarFunc::ArrayAll(op) => {
+            let lhs = eval_expr(&args[0], row, params)?;
+            let arr = eval_expr(&args[1], row, params)?;
+            eval_array_quantified_scalar(&lhs, op, &arr, true)
+        }
+        ScalarFunc::Hash64 => {
+            let mut vals = Vec::with_capacity(args.len());
+            for arg in args {
+                vals.push(eval_expr(arg, row, params)?);
+            }
+            Ok(Value::UInt64(eval_hash64_scalar(&vals)))
+        }
+        ScalarFunc::Random => Ok(Value::Float64(crate::exec::xxh3::next_random_f64())),
+        ScalarFunc::SetSeed => {
+            let v = eval_expr(&args[0], row, params)?;
+            eval_setseed_scalar(&v)
+        }
+    }
+}
+
+pub(crate) fn eval_hash64_scalar(vals: &[Value]) -> u64 {
+    let mut buf = Vec::with_capacity(4 + vals.len() * 20);
+    buf.extend_from_slice(&(vals.len() as u32).to_le_bytes());
+    for v in vals {
+        crate::exec::join_core::encode_join_key_value(v, true, &mut buf, true);
+    }
+    crate::exec::xxh3::xxh3_64(&buf)
+}
+
+pub(crate) fn eval_setseed_scalar(v: &Value) -> Result<Value> {
+    if matches!(v, Value::Null) {
+        return Ok(Value::Null);
+    }
+    let Value::Float64(f) = coerce_value(v.clone(), DataType::Float64)? else {
+        unreachable!()
+    };
+    if !f.is_finite() || !(-1.0..=1.0).contains(&f) {
+        return Err(Error::SqlExec(format!(
+            "setseed argument {f} out of range: must be finite and in [-1.0, 1.0]"
+        )));
+    }
+    let canonical = if f == 0.0 { 0.0 } else { f };
+    crate::exec::xxh3::apply_current_setseed(canonical);
+    Ok(Value::Null)
+}
+
+pub(crate) fn eval_make_array_scalar(target_dt: DataType, raw: Vec<Value>) -> Result<Value> {
+    let (elem, depth) = target_dt.list_parts().ok_or_else(|| {
+        Error::SqlExec(format!(
+            "MakeArray target must be an array type, got {}",
+            target_dt.name()
+        ))
+    })?;
+    let child_dt = target_dt.element_type().unwrap();
+    let mut values = Vec::with_capacity(raw.len());
+    for item in raw {
+        values.push(coerce_value(item, child_dt)?);
+    }
+    crate::types::validate_list_element_count(&values)?;
+    Ok(Value::List {
+        elem,
+        depth,
+        values,
+    })
+}
+
+pub(crate) fn eval_array_cat_scalar(a: Value, b: Value) -> Result<Value> {
+    if matches!(a, Value::Null) || matches!(b, Value::Null) {
+        return Ok(Value::Null);
+    }
+    let (ta, tb) = (value_data_type(&a).unwrap(), value_data_type(&b).unwrap());
+    let target = match (ta, tb) {
+        (
+            DataType::List {
+                elem: e1,
+                depth: d1,
+            },
+            DataType::List {
+                elem: e2,
+                depth: d2,
+            },
+        ) if d1 == d2 => {
+            let unified =
+                crate::sql::types::lossless_common_type(e1.to_data_type(), e2.to_data_type())
+                    .ok_or_else(|| {
+                        Error::SqlExec(format!(
+                            "cannot concatenate {} and {}",
+                            ta.name(),
+                            tb.name()
+                        ))
+                    })?;
+            DataType::List {
+                elem: crate::types::ScalarType::from_data_type(unified).unwrap(),
+                depth: d1,
+            }
+        }
+        _ => {
+            return Err(Error::SqlExec(format!(
+                "ARRAY_CAT expects two arrays of matching depth, got {} and {}",
+                ta.name(),
+                tb.name()
+            )));
+        }
+    };
+    let Value::List {
+        elem,
+        depth,
+        mut values,
+    } = coerce_value(a, target)?
+    else {
+        unreachable!()
+    };
+    let Value::List { values: bvals, .. } = coerce_value(b, target)? else {
+        unreachable!()
+    };
+    values.extend(bvals);
+    crate::types::validate_list_element_count(&values)?;
+    Ok(Value::List {
+        elem,
+        depth,
+        values,
+    })
+}
+
+pub(crate) fn eval_array_append_scalar(a: Value, e: Value) -> Result<Value> {
+    if matches!(a, Value::Null) {
+        return Ok(Value::Null);
+    }
+    let Value::List {
+        elem,
+        depth,
+        mut values,
+    } = a
+    else {
+        return Err(Error::SqlExec(format!(
+            "ARRAY_APPEND expects array as first argument, got {}",
+            a.type_name()
+        )));
+    };
+    let child_dt = DataType::List { elem, depth }.element_type().unwrap();
+    let coerced = coerce_value(e, child_dt)?;
+    values.push(coerced);
+    crate::types::validate_list_element_count(&values)?;
+    Ok(Value::List {
+        elem,
+        depth,
+        values,
+    })
+}
+
+pub(crate) fn eval_array_prepend_scalar(e: Value, a: Value) -> Result<Value> {
+    if matches!(a, Value::Null) {
+        return Ok(Value::Null);
+    }
+    let Value::List {
+        elem,
+        depth,
+        values,
+    } = a
+    else {
+        return Err(Error::SqlExec(format!(
+            "ARRAY_PREPEND expects array as second argument, got {}",
+            a.type_name()
+        )));
+    };
+    let child_dt = DataType::List { elem, depth }.element_type().unwrap();
+    let coerced = coerce_value(e, child_dt)?;
+    let mut out = Vec::with_capacity(values.len() + 1);
+    out.push(coerced);
+    out.extend(values);
+    crate::types::validate_list_element_count(&out)?;
+    Ok(Value::List {
+        elem,
+        depth,
+        values: out,
+    })
+}
+
+pub(crate) fn value_to_i64_index(v: &Value, fn_name: &'static str) -> Result<Option<i64>> {
+    match v {
+        Value::Null => Ok(None),
+        Value::Int32(x) => Ok(Some(i64::from(*x))),
+        Value::Int64(x) => Ok(Some(*x)),
+        Value::UInt64(x) => i64::try_from(*x)
+            .map(Some)
+            .map_err(|_| Error::SqlExec(format!("{fn_name} index {x} out of range for INT64"))),
+        other => Err(Error::SqlExec(format!(
+            "{fn_name} expects integer index, got {}",
+            other.type_name()
+        ))),
+    }
+}
+
+pub(crate) fn eval_array_index_scalar(a: &Value, idx: &Value) -> Result<Value> {
+    if matches!(a, Value::Null) {
+        return Ok(Value::Null);
+    }
+    let Value::List { values, .. } = a else {
+        return Err(Error::SqlExec(format!(
+            "subscript expects array, got {}",
+            a.type_name()
+        )));
+    };
+    let Some(i) = value_to_i64_index(idx, "array subscript")? else {
+        return Ok(Value::Null);
+    };
+    if i < 1 {
+        return Ok(Value::Null);
+    }
+    let zero_based = (i - 1) as usize;
+    Ok(values.get(zero_based).cloned().unwrap_or(Value::Null))
+}
+
+pub(crate) fn eval_array_slice_scalar(a: &Value, lo: &Value, hi: &Value) -> Result<Value> {
+    if matches!(a, Value::Null) {
+        return Ok(Value::Null);
+    }
+    let Value::List {
+        elem,
+        depth,
+        values,
+    } = a
+    else {
+        return Err(Error::SqlExec(format!(
+            "slice expects array, got {}",
+            a.type_name()
+        )));
+    };
+    let Some(lo_i) = value_to_i64_index(lo, "array slice")? else {
+        return Ok(Value::Null);
+    };
+    let Some(hi_i) = value_to_i64_index(hi, "array slice")? else {
+        return Ok(Value::Null);
+    };
+    let len = values.len();
+    let sliced = if lo_i > hi_i || hi_i < 1 || len == 0 {
+        Vec::new()
+    } else {
+        let start = (lo_i.max(1) - 1).min(len as i64) as usize;
+        let end = hi_i.min(len as i64) as usize;
+        if start >= end {
+            Vec::new()
+        } else {
+            values[start..end].to_vec()
+        }
+    };
+    Ok(Value::List {
+        elem: *elem,
+        depth: *depth,
+        values: sliced,
+    })
+}
+
+fn leaf_cardinality(depth: u8, values: &[Value]) -> i64 {
+    if depth <= 1 {
+        return values.len() as i64;
+    }
+    let mut total = 0i64;
+    for item in values {
+        if let Value::List {
+            depth: d,
+            values: inner,
+            ..
+        } = item
+        {
+            total = total.saturating_add(leaf_cardinality(d.get(), inner));
+        }
+    }
+    total
+}
+
+pub(crate) fn eval_cardinality_scalar(a: &Value) -> Result<Value> {
+    match a {
+        Value::Null => Ok(Value::Null),
+        Value::List { depth, values, .. } => {
+            Ok(Value::Int64(leaf_cardinality(depth.get(), values)))
+        }
+        other => Err(Error::SqlExec(format!(
+            "CARDINALITY expects array, got {}",
+            other.type_name()
+        ))),
+    }
+}
+
+pub(crate) fn eval_array_length_scalar(a: &Value, dim: &Value) -> Result<Value> {
+    if matches!(a, Value::Null) {
+        return Ok(Value::Null);
+    }
+    let Value::List { depth, values, .. } = a else {
+        return Err(Error::SqlExec(format!(
+            "ARRAY_LENGTH expects array, got {}",
+            a.type_name()
+        )));
+    };
+    let Some(d) = value_to_i64_index(dim, "ARRAY_LENGTH")? else {
+        return Ok(Value::Null);
+    };
+    if d < 1 || d > i64::from(depth.get()) {
+        return Ok(Value::Null);
+    }
+    fn dim_len(values: &[Value], remaining_dim: i64) -> Option<i64> {
+        if values.is_empty() {
+            return None;
+        }
+        if remaining_dim == 1 {
+            return Some(values.len() as i64);
+        }
+        for item in values {
+            if let Value::List { values: inner, .. } = item {
+                return dim_len(inner, remaining_dim - 1);
+            }
+        }
+        None
+    }
+    Ok(dim_len(values, d).map_or(Value::Null, Value::Int64))
+}
+
+pub(crate) fn eval_array_position_scalar(a: &Value, e: &Value) -> Result<Value> {
+    if matches!(a, Value::Null) {
+        return Ok(Value::Null);
+    }
+    let Value::List { values, .. } = a else {
+        return Err(Error::SqlExec(format!(
+            "ARRAY_POSITION expects array, got {}",
+            a.type_name()
+        )));
+    };
+    for (idx, item) in values.iter().enumerate() {
+        let eq = match (item, e) {
+            (Value::Null, Value::Null) => true,
+            (Value::Null, _) | (_, Value::Null) => false,
+            (x, y) => matches!(sql_compare(x, y)?, Some(Ordering::Equal)),
+        };
+        if eq {
+            return Ok(Value::Int64((idx + 1) as i64));
+        }
+    }
+    Ok(Value::Null)
+}
+
+pub(crate) fn eval_array_contains_scalar(a: &Value, e: &Value) -> Result<Value> {
+    if matches!(a, Value::Null) {
+        return Ok(Value::Null);
+    }
+    let pos = eval_array_position_scalar(a, e)?;
+    Ok(Value::Bool(!matches!(pos, Value::Null)))
+}
+
+fn check_compatible_list_pair(a: &Value, b: &Value, op_name: &'static str) -> Result<()> {
+    match (a, b) {
+        (
+            Value::List {
+                elem: e1,
+                depth: d1,
+                ..
+            },
+            Value::List {
+                elem: e2,
+                depth: d2,
+                ..
+            },
+        ) if d1 == d2 && (e1 == e2 || (e1.is_numeric() && e2.is_numeric())) => Ok(()),
+        _ => Err(Error::SqlExec(format!(
+            "{op_name} requires arrays of compatible types, got {} and {}",
+            a.type_name(),
+            b.type_name()
+        ))),
+    }
+}
+
+pub(crate) fn eval_array_contains_all_scalar(a: &Value, b: &Value) -> Result<Value> {
+    if matches!(a, Value::Null) || matches!(b, Value::Null) {
+        return Ok(Value::Null);
+    }
+    check_compatible_list_pair(a, b, "array containment")?;
+    let (Value::List { values: av, .. }, Value::List { values: bv, .. }) = (a, b) else {
+        unreachable!()
+    };
+    if bv.is_empty() {
+        return Ok(Value::Bool(true));
+    }
+    if av.is_empty() {
+        return Ok(Value::Bool(false));
+    }
+    if av.len().saturating_mul(bv.len()) <= 64 {
+        for needle in bv {
+            let mut found = false;
+            for item in av {
+                let eq = match (item, needle) {
+                    (Value::Null, Value::Null) => true,
+                    (Value::Null, _) | (_, Value::Null) => false,
+                    (x, y) => matches!(sql_compare(x, y)?, Some(Ordering::Equal)),
+                };
+                if eq {
+                    found = true;
+                    break;
+                }
+            }
+            if !found {
+                return Ok(Value::Bool(false));
+            }
+        }
+        return Ok(Value::Bool(true));
+    }
+    let mut set = std::collections::HashSet::with_capacity(av.len());
+    let mut buf = Vec::new();
+    for item in av {
+        buf.clear();
+        crate::exec::join_core::encode_join_key_value(item, true, &mut buf, false);
+        set.insert(buf.clone());
+    }
+    for needle in bv {
+        buf.clear();
+        crate::exec::join_core::encode_join_key_value(needle, true, &mut buf, false);
+        if !set.contains(&buf) {
+            return Ok(Value::Bool(false));
+        }
+    }
+    Ok(Value::Bool(true))
+}
+
+pub(crate) fn eval_array_overlap_scalar(a: &Value, b: &Value) -> Result<Value> {
+    if matches!(a, Value::Null) || matches!(b, Value::Null) {
+        return Ok(Value::Null);
+    }
+    check_compatible_list_pair(a, b, "array overlap")?;
+    let (Value::List { values: av, .. }, Value::List { values: bv, .. }) = (a, b) else {
+        unreachable!()
+    };
+    if av.is_empty() || bv.is_empty() {
+        return Ok(Value::Bool(false));
+    }
+    if av.len().saturating_mul(bv.len()) <= 64 {
+        for x in av {
+            for y in bv {
+                let eq = match (x, y) {
+                    (Value::Null, Value::Null) => true,
+                    (Value::Null, _) | (_, Value::Null) => false,
+                    (x, y) => matches!(sql_compare(x, y)?, Some(Ordering::Equal)),
+                };
+                if eq {
+                    return Ok(Value::Bool(true));
+                }
+            }
+        }
+        return Ok(Value::Bool(false));
+    }
+    let (small, large) = if av.len() <= bv.len() {
+        (av, bv)
+    } else {
+        (bv, av)
+    };
+    let mut set = std::collections::HashSet::with_capacity(small.len());
+    let mut buf = Vec::new();
+    for item in small {
+        buf.clear();
+        crate::exec::join_core::encode_join_key_value(item, true, &mut buf, false);
+        set.insert(buf.clone());
+    }
+    for item in large {
+        buf.clear();
+        crate::exec::join_core::encode_join_key_value(item, true, &mut buf, false);
+        if set.contains(&buf) {
+            return Ok(Value::Bool(true));
+        }
+    }
+    Ok(Value::Bool(false))
+}
+
+#[inline]
+pub(crate) fn cmp_op_matches(ord: Ordering, op: BinaryOp) -> bool {
+    match op {
+        BinaryOp::Eq => ord == Ordering::Equal,
+        BinaryOp::Ne => ord != Ordering::Equal,
+        BinaryOp::Lt => ord == Ordering::Less,
+        BinaryOp::Le => ord != Ordering::Greater,
+        BinaryOp::Gt => ord == Ordering::Greater,
+        BinaryOp::Ge => ord != Ordering::Less,
+        _ => unreachable!(),
+    }
+}
+
+pub(crate) fn eval_array_quantified_scalar(
+    lhs: &Value,
+    op: BinaryOp,
+    arr: &Value,
+    is_all: bool,
+) -> Result<Value> {
+    if matches!(arr, Value::Null) {
+        return Ok(Value::Null);
+    }
+    let Value::List { values, .. } = arr else {
+        return Err(Error::SqlExec(format!(
+            "quantified ANY/ALL expects array on right-hand side, got {}",
+            arr.type_name()
+        )));
+    };
+    if values.is_empty() {
+        return Ok(Value::Bool(is_all));
+    }
+    if matches!(lhs, Value::Null) {
+        return Ok(Value::Null);
+    }
+    let mut saw_null = false;
+    for item in values {
+        match sql_compare(lhs, item)? {
+            None => saw_null = true,
+            Some(ord) => {
+                let m = cmp_op_matches(ord, op);
+                if !is_all && m {
+                    return Ok(Value::Bool(true));
+                }
+                if is_all && !m {
+                    return Ok(Value::Bool(false));
+                }
+            }
+        }
+    }
+    if saw_null {
+        Ok(Value::Null)
+    } else {
+        Ok(Value::Bool(is_all))
     }
 }
 

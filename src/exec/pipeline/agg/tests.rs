@@ -127,6 +127,7 @@ fn ungrouped_kernels_match_the_grouped_loop() {
                     distinct: false,
                     output_type,
                     key_type: None,
+                    order_by: Vec::new(),
                 };
                 let run = |kernel: bool| -> Result<RecordBatch> {
                     let mut table = HashAggTable::new(&[], std::slice::from_ref(&spec));
@@ -135,7 +136,7 @@ fn ungrouped_kernels_match_the_grouped_loop() {
                         let arg = vec![ColumnarValue::Array(array.slice(offset, len))];
                         let acc = &mut table.accs[0];
                         if !kernel || !acc.update_ungrouped(&arg, len)? {
-                            acc.update_batch(arg, &vec![0; len], len)?;
+                            acc.update_batch(arg, &[], &vec![0; len], len)?;
                         }
                     }
                     let schema = build_partial_agg_schema(&[], std::slice::from_ref(&spec));
@@ -198,6 +199,7 @@ fn distinct_worker_progresses_on_its_credit_when_a_sibling_holds_all_memory() {
                 distinct: true,
                 output_type: DataType::Int64,
                 key_type: None,
+                order_by: Vec::new(),
             }],
             arrow_schema_from_types(&[
                 ("g", DataType::Int64, false),
@@ -298,6 +300,7 @@ fn mixed_distinct_first_chunk_requires_the_worker_loan() {
                     distinct: true,
                     output_type: DataType::Int64,
                     key_type: None,
+                    order_by: Vec::new(),
                 },
                 VecAggSpec {
                     kind: AggKind::Count,
@@ -306,6 +309,7 @@ fn mixed_distinct_first_chunk_requires_the_worker_loan() {
                     distinct: false,
                     output_type: DataType::Int64,
                     key_type: None,
+                    order_by: Vec::new(),
                 },
             ],
             arrow_schema_from_types(&[
@@ -429,6 +433,7 @@ fn distinct_aggregate_relief_at_the_hard_limit_drains_on_the_worker_credit() {
             distinct: true,
             output_type: DataType::Int64,
             key_type: None,
+            order_by: Vec::new(),
         }],
         arrow_schema_from_types(&[
             ("g", DataType::VarChar, false),
@@ -514,6 +519,7 @@ fn distinct_aggregates_spill_when_worker_merge_cannot_admit_growth() {
                 distinct: true,
                 output_type: DataType::Int64,
                 key_type: None,
+                order_by: Vec::new(),
             },
             VecAggSpec {
                 kind: AggKind::CountStar,
@@ -522,6 +528,7 @@ fn distinct_aggregates_spill_when_worker_merge_cannot_admit_growth() {
                 distinct: false,
                 output_type: DataType::Int64,
                 key_type: None,
+                order_by: Vec::new(),
             },
         ],
         arrow_schema_from_types(&[
@@ -635,6 +642,7 @@ fn distinct_aggregates_spill_hot_groups_and_mixed_ungrouped_specs() {
                 distinct,
                 output_type,
                 key_type: None,
+                order_by: Vec::new(),
             })
             .collect(),
             arrow_schema_from_types(&fields),
@@ -776,6 +784,7 @@ fn grouped_spill_converts_group_ranges_when_whole_table_is_refused() {
             distinct: false,
             output_type: DataType::Int64,
             key_type: None,
+            order_by: Vec::new(),
         }],
         Arc::clone(&output_schema),
         Arc::clone(&output),
@@ -901,6 +910,7 @@ fn grouped_table_relieves_a_sibling_workers_refused_admission() {
             distinct: false,
             output_type: DataType::Int64,
             key_type: None,
+            order_by: Vec::new(),
         }],
         Arc::clone(&output_schema),
         Arc::clone(&output),
@@ -1084,6 +1094,7 @@ fn grouped_float_aggregates_match_across_spill_partials() {
                         distinct,
                         output_type: DataType::Float64,
                         key_type: None,
+                        order_by: Vec::new(),
                     })
                     .collect(),
                 Arc::clone(&output_schema),
@@ -1210,6 +1221,7 @@ fn ungrouped_float_aggregates_match_across_local_and_distinct_spill_routes() {
                         distinct,
                         output_type: DataType::Float64,
                         key_type: None,
+                        order_by: Vec::new(),
                     }],
                     Arc::clone(&output_schema),
                     Arc::clone(&output),
@@ -1270,6 +1282,7 @@ fn avg_keeps_integer_only_groups_compact_and_rounds_mixed_subtotals_separately()
         distinct: false,
         output_type: DataType::Float64,
         key_type: None,
+        order_by: Vec::new(),
     };
     let mut acc = ColAggAcc::new(&spec);
     acc.push_empty_group();
@@ -1280,12 +1293,14 @@ fn avg_keeps_integer_only_groups_compact_and_rounds_mixed_subtotals_separately()
         Value::Null,
         Value::UInt64((1 << 53) + 1),
     ]);
-    acc.update_batch(vec![integers], &[0, 0, 0, 1], 4).unwrap();
+    acc.update_batch(vec![integers], &[], &[0, 0, 0, 1], 4)
+        .unwrap();
     assert_eq!(acc.replay_payload_bytes(), 0);
     acc.update_batch(
         vec![ColumnarValue::Scalar(Value::Float64(
             -((1_u64 << 53) as f64),
         ))],
+        &[],
         &[1],
         1,
     )
@@ -1342,6 +1357,7 @@ fn grouped_replay_repartitions_the_rejected_final_block_once() {
         distinct: false,
         output_type: DataType::Int64,
         key_type: None,
+        order_by: Vec::new(),
     }];
     let schema = build_partial_agg_schema(&types, &aggs);
     let hasher = PartitionHasher::from_seed(23);
@@ -1469,6 +1485,7 @@ fn replay_split_is_funded_by_the_dropped_table_under_a_competitor() {
             distinct: false,
             output_type: DataType::Int64,
             key_type: None,
+            order_by: Vec::new(),
         }];
         let schema = build_partial_agg_schema(&types, &aggs);
         let hasher = PartitionHasher::from_seed(23);
@@ -2438,6 +2455,7 @@ fn spill_drains_write_large_blocks_while_competitors_hold_memory() {
                 distinct: false,
                 output_type: DataType::Int64,
                 key_type: None,
+                order_by: Vec::new(),
             }],
             Arc::clone(&output),
             Arc::new(SpoolBuffer::new()),
@@ -2730,6 +2748,7 @@ fn hash_aggregate_parallel_groups_and_empty_ungrouped_and_overflow() {
             distinct: false,
             output_type: DataType::Int64,
             key_type: None,
+            order_by: Vec::new(),
         },
         VecAggSpec {
             kind: AggKind::Count,
@@ -2738,6 +2757,7 @@ fn hash_aggregate_parallel_groups_and_empty_ungrouped_and_overflow() {
             distinct: false,
             output_type: DataType::Int64,
             key_type: None,
+            order_by: Vec::new(),
         },
         VecAggSpec {
             kind: AggKind::Count,
@@ -2746,6 +2766,7 @@ fn hash_aggregate_parallel_groups_and_empty_ungrouped_and_overflow() {
             distinct: true,
             output_type: DataType::Int64,
             key_type: None,
+            order_by: Vec::new(),
         },
         VecAggSpec {
             kind: AggKind::Sum,
@@ -2754,6 +2775,7 @@ fn hash_aggregate_parallel_groups_and_empty_ungrouped_and_overflow() {
             distinct: false,
             output_type: DataType::Int64,
             key_type: None,
+            order_by: Vec::new(),
         },
         VecAggSpec {
             kind: AggKind::Avg,
@@ -2762,6 +2784,7 @@ fn hash_aggregate_parallel_groups_and_empty_ungrouped_and_overflow() {
             distinct: false,
             output_type: DataType::Float64,
             key_type: None,
+            order_by: Vec::new(),
         },
         VecAggSpec {
             kind: AggKind::Min,
@@ -2770,6 +2793,7 @@ fn hash_aggregate_parallel_groups_and_empty_ungrouped_and_overflow() {
             distinct: false,
             output_type: DataType::Float64,
             key_type: None,
+            order_by: Vec::new(),
         },
         VecAggSpec {
             kind: AggKind::Max,
@@ -2778,6 +2802,7 @@ fn hash_aggregate_parallel_groups_and_empty_ungrouped_and_overflow() {
             distinct: false,
             output_type: DataType::Float64,
             key_type: None,
+            order_by: Vec::new(),
         },
     ];
 
@@ -2854,6 +2879,7 @@ fn hash_aggregate_parallel_groups_and_empty_ungrouped_and_overflow() {
                 distinct: false,
                 output_type: DataType::Int64,
                 key_type: None,
+                order_by: Vec::new(),
             }],
             ovf_schema,
             ovf_out,
@@ -2885,6 +2911,7 @@ fn hash_aggregate_parallel_groups_and_empty_ungrouped_and_overflow() {
                     distinct: false,
                     output_type: DataType::Int64,
                     key_type: None,
+                    order_by: Vec::new(),
                 },
                 VecAggSpec {
                     kind: AggKind::Sum,
@@ -2897,6 +2924,7 @@ fn hash_aggregate_parallel_groups_and_empty_ungrouped_and_overflow() {
                     distinct: false,
                     output_type: DataType::Int64,
                     key_type: None,
+                    order_by: Vec::new(),
                 },
             ],
             empty_out_schema,
@@ -3041,6 +3069,7 @@ fn sum_i64_is_order_independent_across_parallel_morsels_and_detects_true_overflo
                             distinct: false,
                             output_type: DataType::Int64,
                             key_type: None,
+                            order_by: Vec::new(),
                         }],
                         Arc::clone(&out_schema),
                         Arc::clone(&out_spool),
@@ -3087,6 +3116,7 @@ fn sum_i64_is_order_independent_across_parallel_morsels_and_detects_true_overflo
                         distinct: false,
                         output_type: DataType::Int64,
                         key_type: None,
+                        order_by: Vec::new(),
                     }],
                     Arc::clone(&out_schema),
                     out_spool,
@@ -3174,6 +3204,7 @@ fn hash_aggregate_and_distinct_sinks_respect_cancellation() {
                 distinct: false,
                 output_type: DataType::Int64,
                 key_type: None,
+                order_by: Vec::new(),
             },
             VecAggSpec {
                 kind: AggKind::Sum,
@@ -3182,6 +3213,7 @@ fn hash_aggregate_and_distinct_sinks_respect_cancellation() {
                 distinct: false,
                 output_type: DataType::Int64,
                 key_type: None,
+                order_by: Vec::new(),
             },
         ];
         let out_spool = Arc::new(SpoolBuffer::new());
@@ -3248,6 +3280,7 @@ fn hash_aggregate_and_distinct_sinks_respect_cancellation() {
             distinct: false,
             output_type: DataType::Int64,
             key_type: None,
+            order_by: Vec::new(),
         }];
         let out_spool = Arc::new(SpoolBuffer::new());
         let sink = HashAggregateSink::new(
@@ -3381,6 +3414,7 @@ fn hash_aggregate_rejects_weighted_zset_batches() {
         distinct: false,
         output_type: DataType::Int64,
         key_type: None,
+        order_by: Vec::new(),
     }];
     let weighted = ExecBatch::with_weights(
         rows_to_record_batch(&in_schema, &[vec![Value::Int64(1)]]).unwrap(),
@@ -3771,6 +3805,7 @@ fn finalize_releases_global_state_for_hash_aggregate_and_distinct_sinks() {
                 distinct: true,
                 output_type: DataType::Int64,
                 key_type: None,
+                order_by: Vec::new(),
             },
             VecAggSpec {
                 kind: AggKind::Sum,
@@ -3779,6 +3814,7 @@ fn finalize_releases_global_state_for_hash_aggregate_and_distinct_sinks() {
                 distinct: false,
                 output_type: DataType::Int64,
                 key_type: None,
+                order_by: Vec::new(),
             },
             VecAggSpec {
                 kind: AggKind::Avg,
@@ -3787,6 +3823,7 @@ fn finalize_releases_global_state_for_hash_aggregate_and_distinct_sinks() {
                 distinct: false,
                 output_type: DataType::Float64,
                 key_type: None,
+                order_by: Vec::new(),
             },
             VecAggSpec {
                 kind: AggKind::Min,
@@ -3795,6 +3832,7 @@ fn finalize_releases_global_state_for_hash_aggregate_and_distinct_sinks() {
                 distinct: false,
                 output_type: DataType::VarChar,
                 key_type: None,
+                order_by: Vec::new(),
             },
             VecAggSpec {
                 kind: AggKind::Max,
@@ -3803,6 +3841,7 @@ fn finalize_releases_global_state_for_hash_aggregate_and_distinct_sinks() {
                 distinct: false,
                 output_type: DataType::VarChar,
                 key_type: None,
+                order_by: Vec::new(),
             },
         ];
 
@@ -4066,6 +4105,7 @@ fn sum_distinct_and_avg_distinct_single_and_parallel() {
             distinct: true,
             output_type: DataType::Int64,
             key_type: None,
+            order_by: Vec::new(),
         },
         VecAggSpec {
             kind: AggKind::Sum,
@@ -4074,6 +4114,7 @@ fn sum_distinct_and_avg_distinct_single_and_parallel() {
             distinct: true,
             output_type: DataType::UInt64,
             key_type: None,
+            order_by: Vec::new(),
         },
         VecAggSpec {
             kind: AggKind::Sum,
@@ -4082,6 +4123,7 @@ fn sum_distinct_and_avg_distinct_single_and_parallel() {
             distinct: true,
             output_type: DataType::Float64,
             key_type: None,
+            order_by: Vec::new(),
         },
         VecAggSpec {
             kind: AggKind::Avg,
@@ -4090,6 +4132,7 @@ fn sum_distinct_and_avg_distinct_single_and_parallel() {
             distinct: true,
             output_type: DataType::Float64,
             key_type: None,
+            order_by: Vec::new(),
         },
         VecAggSpec {
             kind: AggKind::Avg,
@@ -4098,6 +4141,7 @@ fn sum_distinct_and_avg_distinct_single_and_parallel() {
             distinct: true,
             output_type: DataType::Float64,
             key_type: None,
+            order_by: Vec::new(),
         },
         VecAggSpec {
             kind: AggKind::Avg,
@@ -4106,6 +4150,7 @@ fn sum_distinct_and_avg_distinct_single_and_parallel() {
             distinct: true,
             output_type: DataType::Float64,
             key_type: None,
+            order_by: Vec::new(),
         },
     ];
 
@@ -4223,6 +4268,7 @@ fn sum_distinct_and_avg_distinct_single_and_parallel() {
                         distinct: true,
                         output_type: DataType::Int64,
                         key_type: None,
+                        order_by: Vec::new(),
                     },
                     VecAggSpec {
                         kind: AggKind::Avg,
@@ -4231,6 +4277,7 @@ fn sum_distinct_and_avg_distinct_single_and_parallel() {
                         distinct: true,
                         output_type: DataType::Float64,
                         key_type: None,
+                        order_by: Vec::new(),
                     },
                 ],
                 Arc::clone(&ungrouped_out_schema),
@@ -4261,6 +4308,7 @@ fn sum_distinct_and_avg_distinct_single_and_parallel() {
                         distinct: true,
                         output_type: DataType::Int64,
                         key_type: None,
+                        order_by: Vec::new(),
                     },
                     VecAggSpec {
                         kind: AggKind::Avg,
@@ -4269,6 +4317,7 @@ fn sum_distinct_and_avg_distinct_single_and_parallel() {
                         distinct: true,
                         output_type: DataType::Float64,
                         key_type: None,
+                        order_by: Vec::new(),
                     },
                 ],
                 Arc::clone(&ungrouped_out_schema),
@@ -4310,6 +4359,7 @@ fn sum_distinct_and_avg_distinct_single_and_parallel() {
                     distinct: true,
                     output_type: DataType::Int64,
                     key_type: None,
+                    order_by: Vec::new(),
                 }],
                 ovf_i_out,
                 Arc::new(SpoolBuffer::new()),
@@ -4352,6 +4402,7 @@ fn sum_distinct_and_avg_distinct_single_and_parallel() {
                     distinct: true,
                     output_type: DataType::UInt64,
                     key_type: None,
+                    order_by: Vec::new(),
                 }],
                 ovf_u_schema,
                 Arc::new(SpoolBuffer::new()),
@@ -4433,6 +4484,7 @@ fn hash_aggregate_sink_validates_config_invariants() {
             distinct: false,
             output_type: DataType::Int64,
             key_type: None,
+            order_by: Vec::new(),
         }],
         arrow_schema_from_types(&[("x", DataType::Int64, false)]),
         Arc::new(SpoolBuffer::new()),
@@ -4456,12 +4508,13 @@ fn hash_aggregate_sink_validates_config_invariants() {
             distinct,
             output_type: out_ty,
             key_type: None,
+            order_by: Vec::new(),
         };
         // Direct update_batch must also return Err(InvalidSchema), never panic.
         let mut acc = ColAggAcc::new(&spec);
         acc.push_empty_group();
         assert!(matches!(
-            acc.update_batch(Vec::new(), &[0], 1),
+            acc.update_batch(Vec::new(), &[], &[0], 1),
             Err(Error::InvalidSchema(_))
         ));
         assert_invalid(HashAggregateSink::new(
@@ -4493,6 +4546,7 @@ fn hash_aggregate_sink_validates_config_invariants() {
                 distinct: false,
                 output_type: bad_ty,
                 key_type: None,
+                order_by: Vec::new(),
             }],
             arrow_schema_from_types(&[("a", bad_ty, true)]),
             Arc::new(SpoolBuffer::new()),
@@ -4659,6 +4713,7 @@ fn min_max_all_9_data_types_with_total_cmp_floats_single_and_parallel() {
             distinct: false,
             output_type: dt,
             key_type: None,
+            order_by: Vec::new(),
         });
         specs.push(VecAggSpec {
             kind: AggKind::Max,
@@ -4667,6 +4722,7 @@ fn min_max_all_9_data_types_with_total_cmp_floats_single_and_parallel() {
             distinct: false,
             output_type: dt,
             key_type: None,
+            order_by: Vec::new(),
         });
     }
     let out_schema = arrow_schema_from_types(&out_fields);
@@ -4868,6 +4924,7 @@ fn sum_u64_sum_f64_empty_grouped_zero_col_and_parallel_except_cancellation() {
                             distinct: false,
                             output_type: DataType::UInt64,
                             key_type: None,
+                            order_by: Vec::new(),
                         },
                         VecAggSpec {
                             kind: AggKind::Sum,
@@ -4880,6 +4937,7 @@ fn sum_u64_sum_f64_empty_grouped_zero_col_and_parallel_except_cancellation() {
                             distinct: false,
                             output_type: DataType::Float64,
                             key_type: None,
+                            order_by: Vec::new(),
                         },
                     ],
                     out_schema,
@@ -4941,6 +4999,7 @@ fn sum_u64_sum_f64_empty_grouped_zero_col_and_parallel_except_cancellation() {
                             distinct: false,
                             output_type: DataType::UInt64,
                             key_type: None,
+                            order_by: Vec::new(),
                         }],
                         arrow_schema_from_types(&[("s", DataType::UInt64, true)]),
                         Arc::new(SpoolBuffer::new()),
@@ -4971,6 +5030,7 @@ fn sum_u64_sum_f64_empty_grouped_zero_col_and_parallel_except_cancellation() {
                         distinct: false,
                         output_type: DataType::Int64,
                         key_type: None,
+                        order_by: Vec::new(),
                     }],
                     arrow_schema_from_types(&[
                         ("g", DataType::Int64, true),
@@ -5012,6 +5072,7 @@ fn sum_u64_sum_f64_empty_grouped_zero_col_and_parallel_except_cancellation() {
                         distinct: false,
                         output_type: DataType::Int64,
                         key_type: None,
+                        order_by: Vec::new(),
                     }],
                     arrow_schema_from_types(&[("cnt", DataType::Int64, false)]),
                     Arc::clone(&cnt_spool),

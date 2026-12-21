@@ -916,6 +916,7 @@ fn estimate_values_row_bytes(values: &[Value], include_row_id: bool) -> usize {
             Value::Int64(_) | Value::UInt64(_) | Value::Float64(_) | Value::Timestamp(_) => 8,
             Value::VarChar(s) => 16usize.saturating_add(if s.len() > 12 { s.len() } else { 0 }),
             Value::VarBytes(b) => 16usize.saturating_add(if b.len() > 12 { b.len() } else { 0 }),
+            Value::List { .. } => 16usize.saturating_add(crate::types::value_heap_bytes(v)),
         });
     }
     bytes.max(1)

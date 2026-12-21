@@ -507,6 +507,7 @@ pub fn execute_pipeline(pipeline: &Pipeline, ctx: &ExecContext<'_>) -> Result<()
     let pipeline_stop = PipelineStop::default();
 
     if workers <= 1 {
+        let _stmt_guard = crate::exec::xxh3::StatementExecGuard::enter(ctx.stmt_state());
         let sink_local = if needs_input {
             run_worker(pipeline, ctx, &pipeline_stop, None)?
         } else {
@@ -529,6 +530,7 @@ pub fn execute_pipeline(pipeline: &Pipeline, ctx: &ExecContext<'_>) -> Result<()
     // for, and drops the startup tickets of the rest before worker 0 starts.
     let startup = (std::sync::Mutex::new(workers), std::sync::Condvar::new());
     let run = |(idx, ticket): (usize, StartupTicket<'_>)| {
+        let _stmt_guard = crate::exec::xxh3::StatementExecGuard::enter(ctx.stmt_state());
         crate::exec::spill::workspace::set_trace_worker(idx as u32);
         // Stays armed on an error or an unwind.
         let mut guard = StopOnDrop::new(&pipeline_stop);

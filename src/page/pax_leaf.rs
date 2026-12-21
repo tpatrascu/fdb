@@ -773,6 +773,10 @@ impl<'a> PaxLeafRef<'a> {
                 let bytes = self.read_varbytes(vs, overflow)?;
                 Ok(Value::VarBytes(bytes))
             }
+            DataType::List { .. } => Err(Error::Unsupported(format!(
+                "persisted array column '{}' is not yet supported in PAX storage",
+                col.name
+            ))),
         }
     }
 
@@ -986,6 +990,12 @@ impl<'a> PaxLeafRef<'a> {
                         Arc::new(BinaryViewArray::try_new(views, buffers, nulls)?)
                     }
                 }
+                DataType::List { .. } => {
+                    return Err(Error::Unsupported(format!(
+                        "persisted array column '{}' is not yet supported in PAX storage",
+                        col.name
+                    )));
+                }
             };
 
             arrays.push(array);
@@ -1040,10 +1050,11 @@ impl<'a> PaxLeafRef<'a> {
                     | DataType::UInt64
                     | DataType::Float64
                     | DataType::Timestamp => 8,
-                    DataType::VarChar | DataType::VarBytes => {
+                    DataType::VarChar | DataType::VarBytes | DataType::List { .. } => {
                         let extra = match col.default.as_ref() {
                             Some(Value::VarChar(s)) if s.len() > 12 => s.len(),
                             Some(Value::VarBytes(b)) if b.len() > 12 => b.len(),
+                            Some(v @ Value::List { .. }) => crate::types::value_heap_bytes(v),
                             _ => 0,
                         };
                         16usize.saturating_add(extra)
@@ -1059,7 +1070,7 @@ impl<'a> PaxLeafRef<'a> {
                 DataType::Int64 | DataType::UInt64 | DataType::Float64 | DataType::Timestamp => {
                     fixed_per_row = fixed_per_row.saturating_add(8);
                 }
-                DataType::VarChar | DataType::VarBytes => {
+                DataType::VarChar | DataType::VarBytes | DataType::List { .. } => {
                     fixed_per_row = fixed_per_row.saturating_add(16);
                     var_cols.push(c);
                 }
@@ -2155,7 +2166,7 @@ fn copy_slot_between_leaves(
             DataType::Timestamp => {
                 dst.col_slice_mut::<i64>(c)[dst_slot] = src.col_slice::<i64>(c)[src_slot];
             }
-            DataType::VarChar | DataType::VarBytes => {
+            DataType::VarChar | DataType::VarBytes | DataType::List { .. } => {
                 let vs = src.var_slots(c)[src_slot];
                 let new_vs = match vs.kind() {
                     VarKind::Inline => vs,

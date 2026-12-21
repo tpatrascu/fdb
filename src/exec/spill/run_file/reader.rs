@@ -84,17 +84,20 @@ pub(crate) fn retain_shared_batch_reservation(
         _reservation: Arc<MemoryReservation>,
     }
 
-    let wrap = |buffer: &Buffer| {
-        let owner = Allocation {
-            _buffer: buffer.clone(),
-            _reservation: Arc::clone(&reservation),
+    fn wrap_array_rec(
+        array: &dyn Array,
+        reservation: &Arc<MemoryReservation>,
+    ) -> Result<arrow_array::ArrayRef> {
+        let wrap = |buffer: &Buffer| {
+            let owner = Allocation {
+                _buffer: buffer.clone(),
+                _reservation: Arc::clone(reservation),
+            };
+            let ptr = std::ptr::NonNull::from(buffer.as_slice()).cast();
+            // SAFETY: the owner holds the original Arrow allocation and the exact immutable
+            // slice at this address alive for the lifetime of the replacement buffer.
+            unsafe { Buffer::from_custom_allocation(ptr, buffer.len(), Arc::new(owner)) }
         };
-        let ptr = std::ptr::NonNull::from(buffer.as_slice()).cast();
-        // SAFETY: the owner holds the original Arrow allocation and the exact immutable
-        // slice at this address alive for the lifetime of the replacement buffer.
-        unsafe { Buffer::from_custom_allocation(ptr, buffer.len(), Arc::new(owner)) }
-    };
-    let wrap_array = |array: &dyn Array| -> Result<_> {
         let data = array.to_data();
         let buffers = data.buffers().iter().map(&wrap).collect();
         let nulls = data.nulls().map(|nulls| {
@@ -104,10 +107,22 @@ pub(crate) fn retain_shared_batch_reservation(
                 nulls.len(),
             ))
         });
+        let children = data
+            .child_data()
+            .iter()
+            .map(|child| {
+                Ok(wrap_array_rec(make_array(child.clone()).as_ref(), reservation)?.into_data())
+            })
+            .collect::<Result<Vec<_>>>()?;
         Ok(make_array(
-            data.into_builder().buffers(buffers).nulls(nulls).build()?,
+            data.into_builder()
+                .buffers(buffers)
+                .nulls(nulls)
+                .child_data(children)
+                .build()?,
         ))
-    };
+    }
+    let wrap_array = |array: &dyn Array| -> Result<_> { wrap_array_rec(array, &reservation) };
     let columns = batch
         .batch
         .columns()
@@ -913,25 +928,39 @@ impl RunFileReader {
         // length. Each view also builds 16 bytes per row and a validity bitmap. Arrow rounds
         // bitmap allocations, and each column has array and shared-buffer metadata.
         let rows = loc.row_count as usize;
-        let view_columns = self
-            .schema
-            .fields()
-            .iter()
-            .filter(|f| {
-                matches!(
-                    f.data_type(),
-                    ArrowDataType::Utf8View | ArrowDataType::BinaryView
-                )
-            })
-            .count();
+        let mut view_columns = 0usize;
+        let mut list_levels = 0usize;
+        let mut has_list_of_views = false;
+        for f in self.schema.fields() {
+            let mut cur = f.data_type();
+            let mut depth = 0usize;
+            while let ArrowDataType::List(inner) = cur {
+                depth += 1;
+                cur = inner.data_type();
+            }
+            if depth > 0 {
+                list_levels = list_levels.saturating_add(depth);
+                if matches!(cur, ArrowDataType::Utf8View | ArrowDataType::BinaryView) {
+                    has_list_of_views = true;
+                }
+            } else if matches!(cur, ArrowDataType::Utf8View | ArrowDataType::BinaryView) {
+                view_columns += 1;
+            }
+        }
         let views = rows
             .saturating_mul(16)
             .saturating_add(rows.div_ceil(8))
             .saturating_mul(view_columns);
+        let list_view_expansion = if has_list_of_views {
+            (loc.block_len as usize).saturating_mul(4)
+        } else {
+            0
+        };
         let metadata = self
             .schema
             .fields()
             .len()
+            .saturating_add(list_levels)
             .saturating_add(usize::from(self.has_weights()))
             .saturating_mul(384);
         let zero_col_estimate = if self.schema.fields().is_empty() {
@@ -941,6 +970,7 @@ impl RunFileReader {
         };
         (loc.block_len as usize)
             .saturating_add(views)
+            .saturating_add(list_view_expansion)
             .saturating_add(metadata)
             .saturating_add(zero_col_estimate)
     }

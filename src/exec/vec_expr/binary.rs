@@ -683,6 +683,23 @@ fn eval_cmp_typed(
     rt: DataType,
     len: usize,
 ) -> Result<BooleanArray> {
+    // 0. List comparisons (Arrow `arrow_ord::cmp` does not support nested ListArrays)
+    if let (
+        DataType::List {
+            elem: e1,
+            depth: d1,
+        },
+        DataType::List {
+            elem: e2,
+            depth: d2,
+        },
+    ) = (lt, rt)
+        && d1 == d2
+        && (e1 == e2 || (e1.is_numeric() && e2.is_numeric()))
+    {
+        return eval_cmp_list(lhs, lt, op, rhs, rt, len);
+    }
+
     // 1. Same-type fast paths
     if lt == rt {
         // Arrow 60's comparisons (including DISTINCT) implement IEEE totalOrder.

@@ -173,14 +173,33 @@ pub enum BoundSetValue {
     Expr(BoundExpr),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TableFuncKind {
+    /// `generate_series(start, stop [, step]) [WITH ORDINALITY]`:
+    /// integer (`Int32` | `Int64` | `UInt64`) or `Timestamp` with a `Duration` step.
+    GenerateSeries {
+        elem_type: DataType,
+        with_ordinality: bool,
+    },
+    /// `unnest(a1 [, a2 ...]) [WITH ORDINALITY]`:
+    /// peels one outer dimension from each array argument, zip-padding shorter arrays with NULL.
+    Unnest { with_ordinality: bool },
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum BoundSource {
     Table(TableId),
-    View { registration_id: u64 },
+    View {
+        registration_id: u64,
+    },
     Cte(CteId),
     RecursiveSelf(CteId),
     RecursiveState(CteId),
     Derived(Box<BoundQuery>),
+    TableFunc {
+        kind: TableFuncKind,
+        args: Vec<HirExpr>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -242,6 +261,9 @@ pub struct BoundJoin {
     /// True when originally written as `RIGHT [OUTER] JOIN` (normalized during IR lowering by
     /// swapping inputs into `JoinKind::Left` while preserving `SELECT *` column order).
     pub right_outer: bool,
+    /// True when the right relation was bound with preceding `FROM` relations in scope as
+    /// `depth = 1` (explicit `LATERAL` derived table/function or implicit lateral table function).
+    pub is_lateral: bool,
     pub right: BoundRelation,
     pub on: Option<HirExpr>,
     pub asof_match: Option<BoundAsofMatch>,
@@ -273,6 +295,8 @@ pub enum AggKind {
     Max,
     ArgMin,
     ArgMax,
+    ArrayAgg,
+    StringAgg,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -290,6 +314,7 @@ pub struct HirAggregate {
     pub args: Vec<HirExpr>,
     pub filter: Option<HirExpr>,
     pub distinct: bool,
+    pub order_by: Vec<HirOrderBy>,
     pub output_type: DataType,
 }
 
@@ -1098,14 +1123,28 @@ impl BoundSelect {
 
     pub fn references_outer_depth(&self, depth: usize) -> bool {
         if let Some(ref from) = self.from {
-            for rel in from.relations() {
-                if let BoundSource::Derived(sub) = &rel.source
-                    && sub.references_outer_depth(depth)
+            match &from.base.source {
+                BoundSource::Derived(sub) if sub.references_outer_depth(depth) => return true,
+                BoundSource::TableFunc { args, .. }
+                    if args.iter().any(|e| e.references_outer_depth(depth)) =>
                 {
                     return true;
                 }
+                _ => {}
             }
             for j in &from.joins {
+                let rhs_depth = if j.is_lateral { depth + 1 } else { depth };
+                match &j.right.source {
+                    BoundSource::Derived(sub) if sub.references_outer_depth(rhs_depth) => {
+                        return true;
+                    }
+                    BoundSource::TableFunc { args, .. }
+                        if args.iter().any(|e| e.references_outer_depth(rhs_depth)) =>
+                    {
+                        return true;
+                    }
+                    _ => {}
+                }
                 if j.on
                     .as_ref()
                     .is_some_and(|e| e.references_outer_depth(depth))
@@ -1123,6 +1162,9 @@ impl BoundSelect {
                 .any(|e| e.references_outer_depth(depth))
             || self.aggregates.iter().any(|a| {
                 a.args.iter().any(|e| e.references_outer_depth(depth))
+                    || a.order_by
+                        .iter()
+                        .any(|o| o.expr.references_outer_depth(depth))
                     || a.filter
                         .as_ref()
                         .is_some_and(|e| e.references_outer_depth(depth))
@@ -1139,14 +1181,32 @@ impl BoundSelect {
 
     pub fn references_outer_ge(&self, min_depth: usize) -> bool {
         if let Some(ref from) = self.from {
-            for rel in from.relations() {
-                if let BoundSource::Derived(sub) = &rel.source
-                    && sub.references_outer_ge(min_depth)
+            match &from.base.source {
+                BoundSource::Derived(sub) if sub.references_outer_ge(min_depth) => return true,
+                BoundSource::TableFunc { args, .. }
+                    if args.iter().any(|e| e.references_outer_ge(min_depth)) =>
                 {
                     return true;
                 }
+                _ => {}
             }
             for j in &from.joins {
+                let rhs_depth = if j.is_lateral {
+                    min_depth + 1
+                } else {
+                    min_depth
+                };
+                match &j.right.source {
+                    BoundSource::Derived(sub) if sub.references_outer_ge(rhs_depth) => {
+                        return true;
+                    }
+                    BoundSource::TableFunc { args, .. }
+                        if args.iter().any(|e| e.references_outer_ge(rhs_depth)) =>
+                    {
+                        return true;
+                    }
+                    _ => {}
+                }
                 if j.on
                     .as_ref()
                     .is_some_and(|e| e.references_outer_ge(min_depth))
@@ -1164,6 +1224,9 @@ impl BoundSelect {
                 .any(|e| e.references_outer_ge(min_depth))
             || self.aggregates.iter().any(|a| {
                 a.args.iter().any(|e| e.references_outer_ge(min_depth))
+                    || a.order_by
+                        .iter()
+                        .any(|o| o.expr.references_outer_ge(min_depth))
                     || a.filter
                         .as_ref()
                         .is_some_and(|e| e.references_outer_ge(min_depth))

@@ -360,6 +360,19 @@ fn scatter_typed_segments(segments: &[(Vec<u32>, ArrayRef)], dt: DataType, len: 
             }
             Arc::new(builder.finish())
         }
+        dt @ DataType::List { .. } => {
+            let mut vals = vec![Value::Null; len];
+            for (indices, arr) in segments {
+                let reader = ColumnReader::from_array(arr.as_ref()).expect("validated List array");
+                for (pos, &orig) in indices.iter().enumerate() {
+                    if !arr.is_null(pos) {
+                        vals[orig as usize] = reader.get(pos);
+                    }
+                }
+            }
+            crate::exec::batch::values_to_arrow_array(&vals, dt)
+                .expect("validated scattered List values")
+        }
     }
 }
 
@@ -479,6 +492,7 @@ pub(super) fn dynamic_values_to_array(vals: &[Value], target: DataType) -> Resul
             }
             Ok(Arc::new(b.finish()))
         }
+        dt @ DataType::List { .. } => crate::exec::batch::values_to_arrow_array(vals, dt),
     }
 }
 

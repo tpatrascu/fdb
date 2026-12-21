@@ -239,7 +239,9 @@ pub fn validate(graph: &PlanGraph, allow_apply: bool) -> Result<()> {
             if paths > 0 && nid != owner_id && !mode.is_keyed() {
                 let legal = match graph.node(nid) {
                     RelNode::RecursiveSelfRef { cte_id: c, .. } => *c == cte_id,
-                    RelNode::Filter { .. } | RelNode::Project { .. } => true,
+                    RelNode::Filter { .. }
+                    | RelNode::Project { .. }
+                    | RelNode::TableFunc { .. } => true,
                     RelNode::UnionAll { inputs, .. } => {
                         self_paths[idx] = inputs
                             .iter()
@@ -369,6 +371,19 @@ fn validate_scope(
                 for e in r {
                     e.collect_cols(&mut refs);
                 }
+            }
+            check_expr_cols(node_id, &refs, &avail, enclosing_corr)?;
+        }
+        RelNode::TableFunc { input, args, .. } => {
+            let avail: BTreeSet<ColId> = if let Some(inp) = input {
+                work.push((*inp, enclosing_corr.clone(), active_owner));
+                schemas[inp.0 as usize].iter().copied().collect()
+            } else {
+                BTreeSet::new()
+            };
+            let mut refs = BTreeSet::new();
+            for a in args {
+                a.collect_cols(&mut refs);
             }
             check_expr_cols(node_id, &refs, &avail, enclosing_corr)?;
         }

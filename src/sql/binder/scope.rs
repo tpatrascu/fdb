@@ -263,6 +263,308 @@ pub(super) fn bind_table_factor_dml(
     }
 }
 
+pub(super) fn is_lateral_table_factor(factor: &ast::TableFactor) -> bool {
+    matches!(
+        factor,
+        ast::TableFactor::Derived { lateral: true, .. }
+            | ast::TableFactor::Table { args: Some(_), .. }
+            | ast::TableFactor::Function { .. }
+            | ast::TableFactor::UNNEST { .. }
+    )
+}
+
+pub(super) fn is_explicit_lateral_table_factor(factor: &ast::TableFactor) -> bool {
+    matches!(
+        factor,
+        ast::TableFactor::Derived { lateral: true, .. }
+            | ast::TableFactor::Function { lateral: true, .. }
+    )
+}
+
+fn extract_table_func_arg_exprs<'a>(
+    args: &'a [ast::FunctionArg],
+    fn_name: &str,
+) -> Result<Vec<&'a AstExpr>> {
+    let mut exprs = Vec::with_capacity(args.len());
+    for arg in args {
+        match arg {
+            ast::FunctionArg::Unnamed(ast::FunctionArgExpr::Expr(e)) => exprs.push(e),
+            _ => {
+                return Err(Error::SqlPlan(format!(
+                    "{fn_name} expects positional expression arguments"
+                )));
+            }
+        }
+    }
+    Ok(exprs)
+}
+
+fn bind_table_function_factor(
+    ctx: &mut BinderCtx<'_>,
+    name: &ast::ObjectName,
+    args: &[ast::FunctionArg],
+    with_ordinality: bool,
+    alias: Option<&ast::TableAlias>,
+    offset: usize,
+    outer_scopes: &[&Scope<'_>],
+) -> Result<BoundRelation> {
+    let fname = normalize_object_name(name)?;
+    let arg_exprs = extract_table_func_arg_exprs(args, &fname)?;
+    match fname.as_str() {
+        "generate_series" => bind_generate_series_factor(
+            ctx,
+            &arg_exprs,
+            with_ordinality,
+            alias,
+            offset,
+            outer_scopes,
+        ),
+        "unnest" => {
+            let owned: Vec<AstExpr> = arg_exprs.into_iter().cloned().collect();
+            bind_unnest_factor(ctx, &owned, with_ordinality, alias, offset, outer_scopes)
+        }
+        _ => Err(Error::SqlPlan(format!(
+            "unsupported table-valued function '{fname}'"
+        ))),
+    }
+}
+
+fn bind_generate_series_factor(
+    ctx: &mut BinderCtx<'_>,
+    arg_exprs: &[&AstExpr],
+    with_ordinality: bool,
+    alias: Option<&ast::TableAlias>,
+    offset: usize,
+    outer_scopes: &[&Scope<'_>],
+) -> Result<BoundRelation> {
+    if arg_exprs.len() < 2 || arg_exprs.len() > 3 {
+        return Err(Error::SqlPlan(format!(
+            "generate_series expects 2 or 3 arguments, got {}",
+            arg_exprs.len()
+        )));
+    }
+    let empty = Scope::empty();
+    let mut bound_args = Vec::with_capacity(arg_exprs.len());
+    for e in arg_exprs {
+        bound_args.push(bind_hir_expr(
+            ctx,
+            e,
+            &empty,
+            outer_scopes,
+            ExprFlags::SCALAR_ONLY,
+        )?);
+    }
+
+    let t0 = bound_args[0].inferred_expr_type();
+    let t1 = bound_args[1].inferred_expr_type();
+    let t2 = bound_args.get(2).and_then(HirExpr::inferred_expr_type);
+
+    let is_ts_mode = matches!(t0, Some(ExprType::Value(DataType::Timestamp)))
+        || matches!(t1, Some(ExprType::Value(DataType::Timestamp)))
+        || matches!(t2, Some(ExprType::Duration));
+
+    let elem_type = if is_ts_mode {
+        if bound_args.len() != 3 {
+            return Err(Error::SqlPlan(
+                "generate_series(TIMESTAMP, TIMESTAMP, INTERVAL) requires a step interval argument"
+                    .into(),
+            ));
+        }
+        for arg in &mut bound_args[..2] {
+            match arg.inferred_expr_type() {
+                None | Some(ExprType::Value(DataType::Timestamp)) => {}
+                Some(ExprType::Value(DataType::VarChar)) => {
+                    let inner = std::mem::replace(arg, HirExpr::Literal(Value::Null));
+                    *arg = HirExpr::Cast {
+                        expr: Box::new(inner),
+                        target: DataType::Timestamp,
+                    };
+                }
+                Some(other) => {
+                    return Err(Error::SqlPlan(format!(
+                        "generate_series timestamp bound expects TIMESTAMP, got {}",
+                        other.name()
+                    )));
+                }
+            }
+        }
+        match t2 {
+            None | Some(ExprType::Duration) => {}
+            Some(other) => {
+                return Err(Error::SqlPlan(format!(
+                    "generate_series timestamp step expects INTERVAL, got {}",
+                    other.name()
+                )));
+            }
+        }
+        DataType::Timestamp
+    } else {
+        let is_int_type = |t: Option<ExprType>| {
+            matches!(
+                t,
+                None | Some(ExprType::Value(
+                    DataType::Int32 | DataType::Int64 | DataType::UInt64
+                ))
+            )
+        };
+        if !is_int_type(t0) || !is_int_type(t1) || !is_int_type(t2) {
+            return Err(Error::SqlPlan(
+                "generate_series expects integer arguments or (TIMESTAMP, TIMESTAMP, INTERVAL)"
+                    .into(),
+            ));
+        }
+        let d0 = t0.map(ExprType::data_type);
+        let d1 = t1.map(ExprType::data_type);
+        let d2 = t2.map(ExprType::data_type);
+        let has_u64 = d0 == Some(DataType::UInt64) || d1 == Some(DataType::UInt64);
+        if has_u64 {
+            let non_u64_bound = |idx: usize, d: Option<DataType>| -> Result<()> {
+                if matches!(d, Some(DataType::Int32 | DataType::Int64)) {
+                    let ok_lit = matches!(
+                        &bound_args[idx],
+                        HirExpr::Literal(Value::Int32(n)) if *n >= 0
+                    ) || matches!(
+                        &bound_args[idx],
+                        HirExpr::Literal(Value::Int64(n)) if *n >= 0
+                    );
+                    if !ok_lit {
+                        return Err(Error::SqlPlan(
+                            "generate_series cannot mix UINT64 with signed integer bounds; add an explicit CAST".into(),
+                        ));
+                    }
+                }
+                Ok(())
+            };
+            non_u64_bound(0, d0)?;
+            non_u64_bound(1, d1)?;
+            DataType::UInt64
+        } else if matches!(d0, Some(DataType::Int32))
+            && matches!(d1, Some(DataType::Int32))
+            && matches!(d2, None | Some(DataType::Int32))
+        {
+            DataType::Int32
+        } else {
+            DataType::Int64
+        }
+    };
+
+    let rel_alias = alias
+        .map(|a| normalize_ident(&a.name))
+        .unwrap_or_else(|| "generate_series".to_string());
+    let mut columns = vec![ScopeColumn {
+        name: rel_alias.clone(),
+        data_type: elem_type,
+        nullable: false,
+        is_system: false,
+    }];
+    if with_ordinality {
+        columns.push(ScopeColumn {
+            name: "ordinality".to_string(),
+            data_type: DataType::Int64,
+            nullable: false,
+            is_system: false,
+        });
+    }
+    let user_col_count = columns.len();
+    apply_column_aliases(&mut columns, user_col_count, alias, &rel_alias)?;
+    let width = columns.len();
+    Ok(BoundRelation {
+        source: BoundSource::TableFunc {
+            kind: TableFuncKind::GenerateSeries {
+                elem_type,
+                with_ordinality,
+            },
+            args: bound_args,
+        },
+        name: "generate_series".to_string(),
+        alias: rel_alias,
+        offset,
+        width,
+        user_col_count,
+        columns,
+        schema_version: None,
+        indexes: Vec::new(),
+    })
+}
+
+fn bind_unnest_factor(
+    ctx: &mut BinderCtx<'_>,
+    array_exprs: &[AstExpr],
+    with_ordinality: bool,
+    alias: Option<&ast::TableAlias>,
+    offset: usize,
+    outer_scopes: &[&Scope<'_>],
+) -> Result<BoundRelation> {
+    if array_exprs.is_empty() {
+        return Err(Error::SqlPlan(
+            "unnest expects at least 1 array argument".into(),
+        ));
+    }
+    let empty = Scope::empty();
+    let mut bound_args = Vec::with_capacity(array_exprs.len());
+    let mut elem_types = Vec::with_capacity(array_exprs.len());
+    for e in array_exprs {
+        let arg = bind_hir_expr(ctx, e, &empty, outer_scopes, ExprFlags::SCALAR_ONLY)?;
+        let Some(dt) = arg.inferred_type() else {
+            return Err(Error::SqlPlan(
+                "cannot determine element type of untyped NULL in unnest; add an explicit CAST"
+                    .into(),
+            ));
+        };
+        let Some(elem_dt) = dt.element_type() else {
+            return Err(Error::SqlPlan(format!(
+                "unnest expects array argument, got {}",
+                dt.name()
+            )));
+        };
+        bound_args.push(arg);
+        elem_types.push(elem_dt);
+    }
+
+    let rel_alias = alias
+        .map(|a| normalize_ident(&a.name))
+        .unwrap_or_else(|| "unnest".to_string());
+    let mut columns = Vec::with_capacity(elem_types.len() + usize::from(with_ordinality));
+    for (idx, dt) in elem_types.into_iter().enumerate() {
+        let col_name = if bound_args.len() == 1 {
+            rel_alias.clone()
+        } else {
+            format!("unnest_{}", idx + 1)
+        };
+        columns.push(ScopeColumn {
+            name: col_name,
+            data_type: dt,
+            nullable: true,
+            is_system: false,
+        });
+    }
+    if with_ordinality {
+        columns.push(ScopeColumn {
+            name: "ordinality".to_string(),
+            data_type: DataType::Int64,
+            nullable: false,
+            is_system: false,
+        });
+    }
+    let user_col_count = columns.len();
+    apply_column_aliases(&mut columns, user_col_count, alias, &rel_alias)?;
+    let width = columns.len();
+    Ok(BoundRelation {
+        source: BoundSource::TableFunc {
+            kind: TableFuncKind::Unnest { with_ordinality },
+            args: bound_args,
+        },
+        name: "unnest".to_string(),
+        alias: rel_alias,
+        offset,
+        width,
+        user_col_count,
+        columns,
+        schema_version: None,
+        indexes: Vec::new(),
+    })
+}
+
 pub(super) fn bind_table_factor_query(
     ctx: &mut BinderCtx<'_>,
     factor: &ast::TableFactor,
@@ -283,8 +585,35 @@ pub(super) fn bind_table_factor_query(
             index_directives,
             inheritance,
         } => {
+            if let Some(tf_args) = args {
+                reject_unsupported_table_modifiers(
+                    None,
+                    with_hints,
+                    version.as_ref(),
+                    false,
+                    partitions,
+                    json_path.as_ref(),
+                    sample.as_ref(),
+                    index_directives,
+                    inheritance.as_ref(),
+                )?;
+                if tf_args.settings.is_some() {
+                    return Err(Error::SqlPlan(
+                        "table function SETTINGS clause is not supported".into(),
+                    ));
+                }
+                return bind_table_function_factor(
+                    ctx,
+                    name,
+                    &tf_args.args,
+                    *with_ordinality,
+                    alias.as_ref(),
+                    offset,
+                    outer_scopes,
+                );
+            }
             reject_unsupported_table_modifiers(
-                args.as_ref(),
+                None,
                 with_hints,
                 version.as_ref(),
                 *with_ordinality,
@@ -417,17 +746,48 @@ pub(super) fn bind_table_factor_query(
             )?;
             Ok(rel)
         }
+        ast::TableFactor::Function {
+            lateral: _,
+            name,
+            args,
+            with_ordinality,
+            alias,
+        } => bind_table_function_factor(
+            ctx,
+            name,
+            args,
+            *with_ordinality,
+            alias.as_ref(),
+            offset,
+            outer_scopes,
+        ),
+        ast::TableFactor::UNNEST {
+            alias,
+            array_exprs,
+            with_offset,
+            with_offset_alias,
+            with_ordinality,
+        } => {
+            if *with_offset || with_offset_alias.is_some() {
+                return Err(Error::SqlPlan(
+                    "UNNEST ... WITH OFFSET is not supported; use WITH ORDINALITY".into(),
+                ));
+            }
+            bind_unnest_factor(
+                ctx,
+                array_exprs,
+                *with_ordinality,
+                alias.as_ref(),
+                offset,
+                outer_scopes,
+            )
+        }
         ast::TableFactor::Derived {
-            lateral,
+            lateral: _,
             subquery,
             alias,
             sample,
         } => {
-            if *lateral {
-                return Err(Error::SqlPlan(
-                    "LATERAL derived tables are not yet supported".into(),
-                ));
-            }
             if sample.is_some() {
                 return Err(Error::SqlPlan("TABLESAMPLE is not supported".into()));
             }

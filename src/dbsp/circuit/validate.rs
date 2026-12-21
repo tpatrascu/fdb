@@ -7,6 +7,12 @@ fn mir_expr_reject_params(expr: &MirExpr) -> Result<()> {
             "materialized view queries cannot contain query parameters".into(),
         ));
     }
+    if expr.is_non_deterministic() {
+        return Err(Error::ViewNotIncremental(
+            "non-deterministic function (random/setseed) is not supported in materialized views"
+                .into(),
+        ));
+    }
     Ok(())
 }
 
@@ -138,6 +144,12 @@ pub fn validate_dbsp_plan<C: CircuitCatalog + ?Sized>(
                 }
             }
             RelNode::Empty { .. } | RelNode::Negate { .. } | RelNode::Distinct { .. } => {}
+            RelNode::TableFunc { .. } => {
+                return Err(Error::ViewNotIncremental(
+                    "table-valued functions (generate_series/unnest) are not supported in materialized views"
+                        .into(),
+                ));
+            }
             RelNode::Filter { predicates, .. } => {
                 for p in predicates {
                     mir_expr_reject_params(p)?;
@@ -187,7 +199,10 @@ pub fn validate_dbsp_plan<C: CircuitCatalog + ?Sized>(
                                 .into(),
                         ));
                     }
-                    if matches!(a.kind, AggKind::ArgMin | AggKind::ArgMax) {
+                    if matches!(
+                        a.kind,
+                        AggKind::ArgMin | AggKind::ArgMax | AggKind::ArrayAgg | AggKind::StringAgg
+                    ) {
                         return Err(Error::ViewNotIncremental(format!(
                             "aggregate {:?} in materialized views is not yet supported",
                             a.kind

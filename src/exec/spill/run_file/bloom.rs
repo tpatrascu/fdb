@@ -31,10 +31,12 @@ impl BloomKeyExtractor {
     pub(super) fn extra_encoded_bytes(&self) -> usize {
         match self {
             BloomKeyExtractor::FullKey => 0,
-            BloomKeyExtractor::SortPrefix(cols) => {
-                4usize.saturating_add(cols.len().saturating_mul(2))
-            }
-            BloomKeyExtractor::JoinPrefix(types) => 4usize.saturating_add(types.len()),
+            BloomKeyExtractor::SortPrefix(cols) => cols.iter().fold(4usize, |acc, &(dt, _)| {
+                acc.saturating_add(dt.encoded_len() + 1)
+            }),
+            BloomKeyExtractor::JoinPrefix(types) => types
+                .iter()
+                .fold(4usize, |acc, &dt| acc.saturating_add(dt.encoded_len())),
         }
     }
 
@@ -88,47 +90,84 @@ impl BloomKeyExtractor {
                         // null_safe NULL component
                         continue;
                     }
-                    match dt {
-                        DataType::Int32
-                        | DataType::Int64
-                        | DataType::UInt64
-                        | DataType::Float32
-                        | DataType::Float64 => {
-                            if !matches!(tag, 0x10..=0x12) {
-                                return Err(Error::InvalidSchema(format!(
-                                    "invalid numeric JoinPrefix tag 0x{tag:02x}"
-                                )));
-                            }
-                            if pos.checked_add(8).is_none_or(|end| end > full_key.len()) {
-                                return Err(Error::InvalidSchema(
-                                    "truncated numeric JoinPrefix payload".into(),
-                                ));
-                            }
-                            pos += 8;
-                        }
-                        DataType::Bool
-                        | DataType::Timestamp
-                        | DataType::VarChar
-                        | DataType::VarBytes => {
-                            if tag != 0x20 {
-                                return Err(Error::InvalidSchema(format!(
-                                    "invalid non-numeric JoinPrefix tag 0x{tag:02x}"
-                                )));
-                            }
-                            let val_tag = *full_key.get(pos).ok_or_else(|| {
-                                Error::InvalidSchema("truncated JoinPrefix value tag".into())
-                            })?;
-                            if val_tag != TAG_NON_NULL {
-                                return Err(Error::InvalidSchema(format!(
-                                    "invalid JoinPrefix value tag 0x{val_tag:02x}"
-                                )));
-                            }
-                            pos += 1;
-                            pos = scan_ordered_payload(full_key, pos, dt, true)?;
-                        }
-                    }
+                    pos = scan_join_prefix_non_null(full_key, pos, tag, dt)?;
                 }
                 Ok(&full_key[..pos])
+            }
+        }
+    }
+}
+
+fn scan_join_prefix_non_null(
+    full_key: &[u8],
+    mut pos: usize,
+    tag: u8,
+    dt: DataType,
+) -> Result<usize> {
+    match dt {
+        DataType::Int32
+        | DataType::Int64
+        | DataType::UInt64
+        | DataType::Float32
+        | DataType::Float64 => {
+            if !matches!(tag, 0x10..=0x12) {
+                return Err(Error::InvalidSchema(format!(
+                    "invalid numeric JoinPrefix tag 0x{tag:02x}"
+                )));
+            }
+            if pos.checked_add(8).is_none_or(|end| end > full_key.len()) {
+                return Err(Error::InvalidSchema(
+                    "truncated numeric JoinPrefix payload".into(),
+                ));
+            }
+            Ok(pos + 8)
+        }
+        DataType::Bool | DataType::Timestamp | DataType::VarChar | DataType::VarBytes => {
+            if tag != 0x20 {
+                return Err(Error::InvalidSchema(format!(
+                    "invalid non-numeric JoinPrefix tag 0x{tag:02x}"
+                )));
+            }
+            let val_tag = *full_key
+                .get(pos)
+                .ok_or_else(|| Error::InvalidSchema("truncated JoinPrefix value tag".into()))?;
+            if val_tag != TAG_NON_NULL {
+                return Err(Error::InvalidSchema(format!(
+                    "invalid JoinPrefix value tag 0x{val_tag:02x}"
+                )));
+            }
+            pos += 1;
+            scan_ordered_payload(full_key, pos, dt, true)
+        }
+        DataType::List { depth, .. } => {
+            if tag != 0x21 {
+                return Err(Error::InvalidSchema(format!(
+                    "invalid list JoinPrefix tag 0x{tag:02x}"
+                )));
+            }
+            let enc_depth = *full_key
+                .get(pos)
+                .ok_or_else(|| Error::InvalidSchema("truncated list JoinPrefix depth".into()))?;
+            if enc_depth != depth.get() {
+                return Err(Error::InvalidSchema(format!(
+                    "mismatched list JoinPrefix depth {enc_depth} != {}",
+                    depth.get()
+                )));
+            }
+            pos += 1;
+            let elem_dt = dt.element_type().unwrap();
+            loop {
+                let etag = *full_key.get(pos).ok_or_else(|| {
+                    Error::InvalidSchema("unterminated list JoinPrefix payload".into())
+                })?;
+                pos += 1;
+                match etag {
+                    0x00 => return Ok(pos),
+                    0x01 => {}
+                    other => {
+                        pos = scan_join_prefix_non_null(full_key, pos, other, elem_dt)?;
+                    }
+                }
             }
         }
     }
@@ -189,6 +228,40 @@ pub(crate) fn scan_ordered_payload(
                         )));
                     }
                 }
+            }
+        }
+        DataType::List { .. } => {
+            let elem_present = if asc { 0x01u8 } else { 0xFEu8 };
+            let list_end = if asc { 0x00u8 } else { 0xFFu8 };
+            let inner_non_null = if asc { TAG_NON_NULL } else { !TAG_NON_NULL };
+            let inner_null = if asc { TAG_NULL } else { !TAG_NULL };
+            let inner_dt = dt.element_type().unwrap();
+            loop {
+                let marker = *buf
+                    .get(pos)
+                    .ok_or_else(|| Error::InvalidSchema("unterminated list encoded key".into()))?;
+                pos += 1;
+                if marker == list_end {
+                    return Ok(pos);
+                }
+                if marker != elem_present {
+                    return Err(Error::InvalidSchema(format!(
+                        "invalid list element marker 0x{marker:02x}"
+                    )));
+                }
+                let elem_tag = *buf.get(pos).ok_or_else(|| {
+                    Error::InvalidSchema("truncated list element tag in encoded key".into())
+                })?;
+                pos += 1;
+                if elem_tag == inner_null {
+                    continue;
+                }
+                if elem_tag != inner_non_null {
+                    return Err(Error::InvalidSchema(format!(
+                        "invalid list element nullability tag 0x{elem_tag:02x}"
+                    )));
+                }
+                pos = scan_ordered_payload(buf, pos, inner_dt, asc)?;
             }
         }
     }

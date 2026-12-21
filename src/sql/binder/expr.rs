@@ -292,10 +292,64 @@ fn bind_hir_expr_node(
         }
         AstExpr::Cast {
             expr, data_type, ..
-        } => Ok(HirExpr::Cast {
-            expr: Box::new(bind_hir_expr_inner(ctx, expr, scope, outer_scopes, flags)?),
-            target: sql_data_type_to_fdb(data_type)?,
-        }),
+        } => {
+            let target = sql_data_type_to_fdb(data_type)?;
+            if target.is_list() {
+                let mut inner = expr.as_ref();
+                while let AstExpr::Nested(n) = inner {
+                    inner = n.as_ref();
+                }
+                if let AstExpr::Array(arr) = inner {
+                    return bind_array_literal_hir(
+                        ctx,
+                        arr,
+                        Some(target),
+                        scope,
+                        outer_scopes,
+                        flags,
+                    );
+                }
+            }
+            Ok(HirExpr::Cast {
+                expr: Box::new(bind_hir_expr_inner(ctx, expr, scope, outer_scopes, flags)?),
+                target,
+            })
+        }
+        AstExpr::Array(arr) => bind_array_literal_hir(ctx, arr, None, scope, outer_scopes, flags),
+        AstExpr::CompoundFieldAccess { root, access_chain } => {
+            bind_compound_field_access_hir(ctx, root, access_chain, scope, outer_scopes, flags)
+        }
+        AstExpr::AnyOp {
+            left,
+            compare_op,
+            right,
+            ..
+        } => {
+            let op = map_quantified_compare_op(compare_op)?;
+            reject_quantified_subquery(right)?;
+            let l = bind_hir_expr_inner(ctx, left, scope, outer_scopes, flags)?;
+            let r = bind_hir_expr_inner(ctx, right, scope, outer_scopes, flags)?;
+            validate_quantified_array_rhs(&r)?;
+            Ok(HirExpr::ScalarFunc {
+                func: ScalarFunc::ArrayAny(op),
+                args: vec![l, r],
+            })
+        }
+        AstExpr::AllOp {
+            left,
+            compare_op,
+            right,
+        } => {
+            let op = map_quantified_compare_op(compare_op)?;
+            reject_quantified_subquery(right)?;
+            let l = bind_hir_expr_inner(ctx, left, scope, outer_scopes, flags)?;
+            let r = bind_hir_expr_inner(ctx, right, scope, outer_scopes, flags)?;
+            validate_quantified_array_rhs(&r)?;
+            Ok(HirExpr::ScalarFunc {
+                func: ScalarFunc::ArrayAll(op),
+                args: vec![l, r],
+            })
+        }
         AstExpr::Substring {
             expr,
             substring_from,
@@ -336,6 +390,24 @@ fn bind_hir_expr_node(
             })
         }
         AstExpr::Function(f) => {
+            if let ast::FunctionArguments::Subquery(sub) = &f.args {
+                let fname = normalize_object_name(&f.name)?;
+                if fname == "array" {
+                    if !flags.allow_subqueries {
+                        return Err(Error::SqlPlan(
+                            "ARRAY(SELECT ...) subquery is not allowed in this expression context"
+                                .into(),
+                        ));
+                    }
+                    let binder_ctx = ctx
+                        .as_deref_mut()
+                        .ok_or_else(|| Error::SqlPlan("subquery not allowed here".into()))?;
+                    let mut child_outers = outer_scopes.to_vec();
+                    child_outers.push(scope);
+                    let bound_sub = bind_query_ctx(binder_ctx, sub, &child_outers)?;
+                    return wrap_array_subquery_hir(bound_sub);
+                }
+            }
             if f.over.is_some() {
                 if !flags.allow_windows {
                     return Err(Error::SqlPlan(
@@ -469,6 +541,27 @@ pub(super) fn bind_binary_hir(
     op: &ast::BinaryOperator,
     right: HirExpr,
 ) -> Result<HirExpr> {
+    match op {
+        ast::BinaryOperator::AtArrow => {
+            return bind_array_set_binary(left, right, ScalarFunc::ArrayContainsAll, "@>");
+        }
+        ast::BinaryOperator::ArrowAt => {
+            return bind_array_set_binary(left, right, ScalarFunc::ArrayContainedBy, "<@");
+        }
+        ast::BinaryOperator::PGOverlap => {
+            return bind_array_set_binary(left, right, ScalarFunc::ArrayOverlap, "&&");
+        }
+        ast::BinaryOperator::StringConcat => {
+            let lt = left.inferred_expr_type();
+            let rt = right.inferred_expr_type();
+            if lt.is_some_and(|t| t.data_type().is_list())
+                || rt.is_some_and(|t| t.data_type().is_list())
+            {
+                return bind_array_concat_hir(left, right, lt, rt);
+            }
+        }
+        _ => {}
+    }
     let mapped = map_binary_op(op)?;
     let lt = left.inferred_expr_type();
     let rt = right.inferred_expr_type();
@@ -919,6 +1012,16 @@ pub(super) fn resolve_scalar_func(f: &ast::Function, arg_count: usize) -> Result
         "radians" => Ok(ScalarFunc::Radians),
         "greatest" => Ok(ScalarFunc::Greatest),
         "least" => Ok(ScalarFunc::Least),
+        "array_cat" => Ok(ScalarFunc::ArrayCat),
+        "array_append" => Ok(ScalarFunc::ArrayAppend),
+        "array_prepend" => Ok(ScalarFunc::ArrayPrepend),
+        "cardinality" => Ok(ScalarFunc::Cardinality),
+        "array_length" => Ok(ScalarFunc::ArrayLength),
+        "array_position" => Ok(ScalarFunc::ArrayPosition),
+        "array_contains" => Ok(ScalarFunc::ArrayContains),
+        "hash64" => Ok(ScalarFunc::Hash64),
+        "random" => Ok(ScalarFunc::Random),
+        "setseed" => Ok(ScalarFunc::SetSeed),
         other => Err(Error::SqlPlan(format!("unknown SQL function '{other}'"))),
     }
 }
@@ -943,7 +1046,7 @@ pub(super) fn extract_function_args(args: &ast::FunctionArguments) -> Result<Vec
 
 pub(super) fn validate_scalar_arity(func: ScalarFunc, n: usize) -> Result<()> {
     let ok = match func {
-        ScalarFunc::Pi => n == 0,
+        ScalarFunc::Pi | ScalarFunc::Random => n == 0,
         ScalarFunc::Lower
         | ScalarFunc::Upper
         | ScalarFunc::Length
@@ -959,13 +1062,34 @@ pub(super) fn validate_scalar_arity(func: ScalarFunc, n: usize) -> Result<()> {
         | ScalarFunc::Ceil
         | ScalarFunc::Sign
         | ScalarFunc::Degrees
-        | ScalarFunc::Radians => n == 1,
+        | ScalarFunc::Radians
+        | ScalarFunc::Cardinality
+        | ScalarFunc::SetSeed => n == 1,
         ScalarFunc::Round | ScalarFunc::Trunc => n == 1 || n == 2,
         ScalarFunc::Substring => n == 2 || n == 3,
-        ScalarFunc::NullIf | ScalarFunc::Power | ScalarFunc::LogBase | ScalarFunc::Mod => n == 2,
-        ScalarFunc::Coalesce | ScalarFunc::Concat | ScalarFunc::Greatest | ScalarFunc::Least => {
-            n >= 1
-        }
+        ScalarFunc::NullIf
+        | ScalarFunc::Power
+        | ScalarFunc::LogBase
+        | ScalarFunc::Mod
+        | ScalarFunc::ArrayCat
+        | ScalarFunc::ArrayAppend
+        | ScalarFunc::ArrayPrepend
+        | ScalarFunc::ArrayIndex
+        | ScalarFunc::ArrayLength
+        | ScalarFunc::ArrayPosition
+        | ScalarFunc::ArrayContains
+        | ScalarFunc::ArrayContainsAll
+        | ScalarFunc::ArrayContainedBy
+        | ScalarFunc::ArrayOverlap
+        | ScalarFunc::ArrayAny(_)
+        | ScalarFunc::ArrayAll(_) => n == 2,
+        ScalarFunc::ArraySlice => n == 3,
+        ScalarFunc::MakeArray(_) => true,
+        ScalarFunc::Coalesce
+        | ScalarFunc::Concat
+        | ScalarFunc::Greatest
+        | ScalarFunc::Least
+        | ScalarFunc::Hash64 => n >= 1,
     };
     if !ok {
         return Err(Error::SqlPlan(format!(
@@ -973,6 +1097,526 @@ pub(super) fn validate_scalar_arity(func: ScalarFunc, n: usize) -> Result<()> {
         )));
     }
     Ok(())
+}
+
+pub(super) fn map_quantified_compare_op(op: &ast::BinaryOperator) -> Result<BinaryOp> {
+    match op {
+        ast::BinaryOperator::Eq => Ok(BinaryOp::Eq),
+        ast::BinaryOperator::NotEq => Ok(BinaryOp::Ne),
+        ast::BinaryOperator::Lt => Ok(BinaryOp::Lt),
+        ast::BinaryOperator::LtEq => Ok(BinaryOp::Le),
+        ast::BinaryOperator::Gt => Ok(BinaryOp::Gt),
+        ast::BinaryOperator::GtEq => Ok(BinaryOp::Ge),
+        other => Err(Error::SqlPlan(format!(
+            "unsupported comparison operator '{other}' in ANY/ALL"
+        ))),
+    }
+}
+
+pub(super) fn reject_quantified_subquery(right: &AstExpr) -> Result<()> {
+    let mut cur = right;
+    while let AstExpr::Nested(inner) = cur {
+        cur = inner.as_ref();
+    }
+    if matches!(cur, AstExpr::Subquery(_)) {
+        return Err(Error::SqlPlan(
+            "quantified ANY/ALL subqueries are not yet supported (array operands are supported)"
+                .into(),
+        ));
+    }
+    Ok(())
+}
+
+pub(super) fn validate_quantified_array_rhs(rhs: &HirExpr) -> Result<()> {
+    if let Some(et) = rhs.inferred_expr_type()
+        && !et.data_type().is_list()
+    {
+        return Err(Error::SqlPlan(format!(
+            "quantified ANY/ALL expects an array expression on the right-hand side, got {}",
+            et.name()
+        )));
+    }
+    Ok(())
+}
+
+fn bind_array_set_binary(
+    left: HirExpr,
+    right: HirExpr,
+    func: ScalarFunc,
+    sym: &'static str,
+) -> Result<HirExpr> {
+    if let Some(lt) = left.inferred_expr_type()
+        && !lt.data_type().is_list()
+    {
+        return Err(Error::SqlPlan(format!(
+            "operator {sym} expects array operands, got {}",
+            lt.name()
+        )));
+    }
+    if let Some(rt) = right.inferred_expr_type()
+        && !rt.data_type().is_list()
+    {
+        return Err(Error::SqlPlan(format!(
+            "operator {sym} expects array operands, got {}",
+            rt.name()
+        )));
+    }
+    Ok(HirExpr::ScalarFunc {
+        func,
+        args: vec![left, right],
+    })
+}
+
+fn bind_array_concat_hir(
+    left: HirExpr,
+    right: HirExpr,
+    lt: Option<ExprType>,
+    rt: Option<ExprType>,
+) -> Result<HirExpr> {
+    let ldt = lt.map(ExprType::data_type);
+    let rdt = rt.map(ExprType::data_type);
+    match (ldt, rdt) {
+        (Some(DataType::List { depth: d1, .. }), Some(DataType::List { depth: d2, .. })) => {
+            if d1 == d2 {
+                if crate::sql::types::lossless_common_type(ldt.unwrap(), rdt.unwrap()).is_none() {
+                    return Err(Error::SqlPlan(format!(
+                        "cannot concatenate incompatible array types {} and {}",
+                        ldt.unwrap().name(),
+                        rdt.unwrap().name()
+                    )));
+                }
+                Ok(HirExpr::ScalarFunc {
+                    func: ScalarFunc::ArrayCat,
+                    args: vec![left, right],
+                })
+            } else if d1.get() == d2.get() + 1 {
+                Ok(HirExpr::ScalarFunc {
+                    func: ScalarFunc::ArrayAppend,
+                    args: vec![left, right],
+                })
+            } else if d2.get() == d1.get() + 1 {
+                Ok(HirExpr::ScalarFunc {
+                    func: ScalarFunc::ArrayPrepend,
+                    args: vec![left, right],
+                })
+            } else {
+                Err(Error::SqlPlan(format!(
+                    "cannot concatenate {} and {} (incompatible array dimensions)",
+                    ldt.unwrap().name(),
+                    rdt.unwrap().name()
+                )))
+            }
+        }
+        (Some(DataType::List { depth, .. }), Some(other)) => {
+            if depth.get() != 1 {
+                return Err(Error::SqlPlan(format!(
+                    "cannot append scalar {} to nested array {}",
+                    other.name(),
+                    ldt.unwrap().name()
+                )));
+            }
+            Ok(HirExpr::ScalarFunc {
+                func: ScalarFunc::ArrayAppend,
+                args: vec![left, right],
+            })
+        }
+        (Some(other), Some(DataType::List { depth, .. })) => {
+            if depth.get() != 1 {
+                return Err(Error::SqlPlan(format!(
+                    "cannot prepend scalar {} to nested array {}",
+                    other.name(),
+                    rdt.unwrap().name()
+                )));
+            }
+            Ok(HirExpr::ScalarFunc {
+                func: ScalarFunc::ArrayPrepend,
+                args: vec![left, right],
+            })
+        }
+        (Some(DataType::List { .. }), None) => Ok(HirExpr::ScalarFunc {
+            func: ScalarFunc::ArrayAppend,
+            args: vec![left, right],
+        }),
+        (None, Some(DataType::List { .. })) => Ok(HirExpr::ScalarFunc {
+            func: ScalarFunc::ArrayPrepend,
+            args: vec![left, right],
+        }),
+        _ => unreachable!(),
+    }
+}
+
+pub(super) fn wrap_array_subquery_hir(mut bound_sub: BoundQuery) -> Result<HirExpr> {
+    if bound_sub.output_columns.len() != 1 {
+        return Err(Error::SqlPlan(format!(
+            "ARRAY(SELECT ...) subquery must return exactly 1 column, got {}",
+            bound_sub.output_columns.len()
+        )));
+    }
+    let val_meta = bound_sub.output_columns[0].clone();
+    let list_type = DataType::list_of(val_meta.data_type)?;
+    let (elem, depth) = list_type.list_parts().unwrap();
+
+    // Preserve any ORDER BY on the inner query inside the wrapping ARRAY_AGG so parallel
+    // execution and decorrelation keep deterministic output order.
+    let mut agg_order_by = Vec::new();
+    if !bound_sub.order_by.is_empty() {
+        let keep_inner_order = bound_sub.limit.is_some() || bound_sub.offset.is_some();
+        let orig_order = if keep_inner_order {
+            bound_sub.order_by.clone()
+        } else {
+            std::mem::take(&mut bound_sub.order_by)
+        };
+        if let BoundSetExpr::Select(ref mut sel) = bound_sub.body {
+            // Expose every sort expression as an extra output column of the derived subquery
+            // so `lower_tail` does not trim hidden ORDER BY columns before `ARRAY_AGG`.
+            for (k, ob) in orig_order.into_iter().enumerate() {
+                let col_idx = match &ob.expr {
+                    HirExpr::ColumnRef {
+                        depth: 0, index, ..
+                    } if *index < sel.select_exprs.len() => {
+                        while bound_sub.output_columns.len() <= *index {
+                            let idx = bound_sub.output_columns.len();
+                            let dt = sel.select_exprs[idx]
+                                .inferred_type()
+                                .unwrap_or(DataType::VarChar);
+                            bound_sub.output_columns.push(ColumnMeta {
+                                name: format!("__arr_ord_{idx}"),
+                                data_type: dt,
+                                nullable: true,
+                            });
+                        }
+                        *index
+                    }
+                    other => {
+                        let idx = sel.select_exprs.len();
+                        let dt = other.inferred_type().unwrap_or(DataType::VarChar);
+                        sel.select_exprs.push(other.clone());
+                        while bound_sub.output_columns.len() < idx {
+                            let p = bound_sub.output_columns.len();
+                            let pdt = sel.select_exprs[p]
+                                .inferred_type()
+                                .unwrap_or(DataType::VarChar);
+                            bound_sub.output_columns.push(ColumnMeta {
+                                name: format!("__arr_ord_{p}"),
+                                data_type: pdt,
+                                nullable: true,
+                            });
+                        }
+                        bound_sub.output_columns.push(ColumnMeta {
+                            name: format!("__arr_ord_{k}"),
+                            data_type: dt,
+                            nullable: true,
+                        });
+                        idx
+                    }
+                };
+                let ord_meta = &bound_sub.output_columns[col_idx];
+                agg_order_by.push(HirOrderBy {
+                    expr: HirExpr::ColumnRef {
+                        depth: 0,
+                        index: col_idx,
+                        name: ord_meta.name.clone(),
+                        data_type: ord_meta.data_type,
+                    },
+                    asc: ob.asc,
+                    nulls_first: ob.nulls_first,
+                });
+            }
+        } else {
+            agg_order_by = orig_order;
+        }
+    }
+
+    let sub_cols: Vec<ScopeColumn> = bound_sub
+        .output_columns
+        .iter()
+        .map(|c| ScopeColumn {
+            name: c.name.clone(),
+            data_type: c.data_type,
+            nullable: c.nullable,
+            is_system: false,
+        })
+        .collect();
+    let width = sub_cols.len();
+    let derived_rel = BoundRelation {
+        source: BoundSource::Derived(Box::new(bound_sub)),
+        name: "__arr_sub".to_string(),
+        alias: "__arr_sub".to_string(),
+        offset: 0,
+        width,
+        user_col_count: width,
+        columns: sub_cols,
+        schema_version: None,
+        indexes: Vec::new(),
+    };
+    let agg = HirAggregate {
+        kind: AggKind::ArrayAgg,
+        args: vec![HirExpr::ColumnRef {
+            depth: 0,
+            index: 0,
+            name: val_meta.name,
+            data_type: val_meta.data_type,
+        }],
+        filter: None,
+        distinct: false,
+        order_by: agg_order_by,
+        output_type: list_type,
+    };
+    let out_meta = vec![ColumnMeta {
+        name: "array".to_string(),
+        data_type: list_type,
+        nullable: true,
+    }];
+    let wrapper_select = BoundSelect {
+        from: Some(BoundFrom {
+            base: derived_rel,
+            joins: Vec::new(),
+        }),
+        filter: None,
+        distinct: false,
+        group_by: Vec::new(),
+        aggregates: vec![agg],
+        has_aggregates: true,
+        having: None,
+        select_exprs: vec![HirExpr::ColumnRef {
+            depth: 0,
+            index: 0,
+            name: "__agg_0".to_string(),
+            data_type: list_type,
+        }],
+        output_columns: out_meta.clone(),
+    };
+    let wrapper_query = BoundQuery {
+        ctes: Vec::new(),
+        body: BoundSetExpr::Select(Box::new(wrapper_select)),
+        order_by: Vec::new(),
+        limit: None,
+        offset: None,
+        output_columns: out_meta,
+    };
+    Ok(HirExpr::ScalarFunc {
+        func: ScalarFunc::Coalesce,
+        args: vec![
+            HirExpr::ScalarSubquery(Box::new(wrapper_query)),
+            HirExpr::Literal(Value::List {
+                elem,
+                depth,
+                values: Vec::new(),
+            }),
+        ],
+    })
+}
+
+pub(super) fn finalize_array_literal_hir(
+    bound_elems: Vec<HirExpr>,
+    target_hint: Option<DataType>,
+) -> Result<HirExpr> {
+    if bound_elems.len() > crate::types::MAX_ARRAY_ELEMENTS {
+        return Err(Error::SqlExec(format!(
+            "array element count exceeds maximum of {}",
+            crate::types::MAX_ARRAY_ELEMENTS
+        )));
+    }
+    for e in &bound_elems {
+        if matches!(e.inferred_expr_type(), Some(ExprType::Duration)) {
+            return Err(Error::SqlPlan(
+                "INTERVAL values are not supported as array elements".into(),
+            ));
+        }
+    }
+    let elem_types: Vec<Option<DataType>> =
+        bound_elems.iter().map(HirExpr::inferred_type).collect();
+    let has_any_typed = elem_types.iter().any(Option::is_some);
+    let list_type = if let Some(hint) = target_hint {
+        if !hint.is_list() {
+            return Err(Error::SqlPlan(format!(
+                "cannot cast ARRAY literal to non-array type {}",
+                hint.name()
+            )));
+        }
+        hint
+    } else if !has_any_typed {
+        return Err(Error::SqlPlan(
+            "cannot determine element type of empty or untyped ARRAY; add an explicit CAST (e.g., ARRAY[]::BIGINT[])"
+                .into(),
+        ));
+    } else {
+        let unified = unify_branch_types(elem_types).ok_or_else(|| {
+            Error::SqlPlan(
+                "ARRAY elements have incompatible types; add explicit CASTs to a common type"
+                    .into(),
+            )
+        })?;
+        DataType::list_of(unified)?
+    };
+    if bound_elems.is_empty() {
+        let (elem, depth) = list_type.list_parts().unwrap();
+        return Ok(HirExpr::Literal(Value::List {
+            elem,
+            depth,
+            values: Vec::new(),
+        }));
+    }
+    Ok(HirExpr::ScalarFunc {
+        func: ScalarFunc::MakeArray(list_type),
+        args: bound_elems,
+    })
+}
+
+fn bind_array_literal_hir(
+    ctx: &mut Option<&mut BinderCtx<'_>>,
+    arr: &ast::Array,
+    target_hint: Option<DataType>,
+    scope: &Scope<'_>,
+    outer_scopes: &[&Scope<'_>],
+    flags: ExprFlags,
+) -> Result<HirExpr> {
+    let child_hint = target_hint.and_then(DataType::element_type);
+    let mut bound: Vec<Option<HirExpr>> = Vec::with_capacity(arr.elem.len());
+    let mut deferred_empty: Vec<usize> = Vec::new();
+    for (idx, e) in arr.elem.iter().enumerate() {
+        let mut cur = e;
+        while let AstExpr::Nested(n) = cur {
+            cur = n.as_ref();
+        }
+        if let AstExpr::Array(sub) = cur {
+            if sub.elem.is_empty() && child_hint.is_none() {
+                deferred_empty.push(idx);
+                bound.push(None);
+                continue;
+            }
+            bound.push(Some(bind_array_literal_hir(
+                ctx,
+                sub,
+                child_hint,
+                scope,
+                outer_scopes,
+                flags,
+            )?));
+        } else {
+            bound.push(Some(bind_hir_expr_inner(
+                ctx,
+                e,
+                scope,
+                outer_scopes,
+                flags,
+            )?));
+        }
+    }
+    if !deferred_empty.is_empty() {
+        let sibling_type = unify_branch_types(bound.iter().flatten().map(HirExpr::inferred_type));
+        let Some(sib_dt) = sibling_type.filter(|dt| dt.is_list()) else {
+            return Err(Error::SqlPlan(
+                "cannot determine element type of nested empty ARRAY[]; add an explicit CAST"
+                    .into(),
+            ));
+        };
+        let (elem, depth) = sib_dt.list_parts().unwrap();
+        for idx in deferred_empty {
+            bound[idx] = Some(HirExpr::Literal(Value::List {
+                elem,
+                depth,
+                values: Vec::new(),
+            }));
+        }
+    }
+    let bound_elems: Vec<HirExpr> = bound.into_iter().map(Option::unwrap).collect();
+    finalize_array_literal_hir(bound_elems, target_hint)
+}
+
+fn bind_compound_field_access_hir(
+    ctx: &mut Option<&mut BinderCtx<'_>>,
+    root: &AstExpr,
+    access_chain: &[ast::AccessExpr],
+    scope: &Scope<'_>,
+    outer_scopes: &[&Scope<'_>],
+    flags: ExprFlags,
+) -> Result<HirExpr> {
+    let (mut cur, rest) = if let (
+        AstExpr::Identifier(qual_ident),
+        Some(ast::AccessExpr::Dot(AstExpr::Identifier(col_ident))),
+    ) = (root, access_chain.first())
+    {
+        let qual = normalize_ident(qual_ident);
+        let col_name = normalize_ident(col_ident);
+        let (depth, index, col) = resolve_qualified_chain(scope, outer_scopes, &qual, &col_name)?;
+        (
+            HirExpr::ColumnRef {
+                depth,
+                index,
+                name: col.name.clone(),
+                data_type: col.data_type,
+            },
+            &access_chain[1..],
+        )
+    } else {
+        (
+            bind_hir_expr_inner(ctx, root, scope, outer_scopes, flags)?,
+            access_chain,
+        )
+    };
+    for acc in rest {
+        cur = apply_access_expr_hir(cur, acc, |e| {
+            bind_hir_expr_inner(ctx, e, scope, outer_scopes, flags)
+        })?;
+    }
+    Ok(cur)
+}
+
+pub(super) fn apply_access_expr_hir(
+    base: HirExpr,
+    acc: &ast::AccessExpr,
+    mut bind_sub: impl FnMut(&AstExpr) -> Result<HirExpr>,
+) -> Result<HirExpr> {
+    match acc {
+        ast::AccessExpr::Subscript(ast::Subscript::Index { index }) => {
+            if let Some(et) = base.inferred_expr_type()
+                && !et.data_type().is_list()
+            {
+                return Err(Error::SqlPlan(format!(
+                    "cannot subscript non-array expression of type {}",
+                    et.name()
+                )));
+            }
+            let idx = bind_sub(index)?;
+            Ok(HirExpr::ScalarFunc {
+                func: ScalarFunc::ArrayIndex,
+                args: vec![base, idx],
+            })
+        }
+        ast::AccessExpr::Subscript(ast::Subscript::Slice {
+            lower_bound,
+            upper_bound,
+            stride,
+        }) => {
+            if stride.is_some() {
+                return Err(Error::SqlPlan("array slice stride is not supported".into()));
+            }
+            if let Some(et) = base.inferred_expr_type()
+                && !et.data_type().is_list()
+            {
+                return Err(Error::SqlPlan(format!(
+                    "cannot slice non-array expression of type {}",
+                    et.name()
+                )));
+            }
+            let lo = match lower_bound {
+                Some(e) => bind_sub(e)?,
+                None => HirExpr::Literal(Value::Int64(1)),
+            };
+            let hi = match upper_bound {
+                Some(e) => bind_sub(e)?,
+                None => HirExpr::Literal(Value::Int64(i64::MAX)),
+            };
+            Ok(HirExpr::ScalarFunc {
+                func: ScalarFunc::ArraySlice,
+                args: vec![base, lo, hi],
+            })
+        }
+        ast::AccessExpr::Dot(other) => Err(Error::SqlPlan(format!(
+            "unsupported field access '.{other}'"
+        ))),
+    }
 }
 
 pub(super) fn default_expr_name(expr: &AstExpr) -> String {

@@ -218,11 +218,14 @@ impl OrderedPrefix {
                     continue;
                 }
                 SortKeyType::Numeric | SortKeyType::Unknown => {
-                    let ty = DataType::from_u8(*key.get(pos).ok_or_else(invalid)?)?;
-                    if key.get(pos + 1) != Some(&TAG_NON_NULL) {
+                    let mut slice = key.get(pos..).ok_or_else(invalid)?;
+                    let before = slice.len();
+                    let ty = DataType::decode(&mut slice).map_err(|_| invalid())?;
+                    pos += before - slice.len();
+                    if key.get(pos) != Some(&TAG_NON_NULL) {
                         return Err(invalid());
                     }
-                    pos += 2;
+                    pos += 1;
                     ty
                 }
             };

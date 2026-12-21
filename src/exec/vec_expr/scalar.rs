@@ -372,6 +372,9 @@ pub(crate) fn cast_array(arr: &dyn Array, target: DataType) -> Result<ArrayRef> 
             Ok(Arc::new(b.finish()))
         }
 
+        // --- Cast to List (VarChar -> List or List -> List) ---
+        (_, target @ DataType::List { .. }) => cast_to_list_array(arr, src_dt, target),
+
         // --- Any other type -> VarChar (using `format_value` for exact `-NaN` / timestamp formatting) ---
         (_, DataType::VarChar) => {
             let mut b = StringViewBuilder::with_capacity(len);
@@ -408,14 +411,28 @@ pub(crate) fn cast_array(arr: &dyn Array, target: DataType) -> Result<ArrayRef> 
 
 pub(super) fn scalar_func_has_valid_arity(func: ScalarFunc, count: usize) -> bool {
     match func {
-        ScalarFunc::Pi => count == 0,
-        ScalarFunc::Coalesce | ScalarFunc::Concat => true,
-        ScalarFunc::Greatest | ScalarFunc::Least => count >= 1,
+        ScalarFunc::Pi | ScalarFunc::Random => count == 0,
+        ScalarFunc::Coalesce | ScalarFunc::Concat | ScalarFunc::MakeArray(_) => true,
+        ScalarFunc::Greatest | ScalarFunc::Least | ScalarFunc::Hash64 => count >= 1,
         ScalarFunc::Substring => matches!(count, 2 | 3),
         ScalarFunc::Round | ScalarFunc::Trunc => matches!(count, 1 | 2),
-        ScalarFunc::NullIf | ScalarFunc::Power | ScalarFunc::LogBase | ScalarFunc::Mod => {
-            count == 2
-        }
+        ScalarFunc::ArraySlice => count == 3,
+        ScalarFunc::NullIf
+        | ScalarFunc::Power
+        | ScalarFunc::LogBase
+        | ScalarFunc::Mod
+        | ScalarFunc::ArrayCat
+        | ScalarFunc::ArrayAppend
+        | ScalarFunc::ArrayPrepend
+        | ScalarFunc::ArrayIndex
+        | ScalarFunc::ArrayLength
+        | ScalarFunc::ArrayPosition
+        | ScalarFunc::ArrayContains
+        | ScalarFunc::ArrayContainsAll
+        | ScalarFunc::ArrayContainedBy
+        | ScalarFunc::ArrayOverlap
+        | ScalarFunc::ArrayAny(_)
+        | ScalarFunc::ArrayAll(_) => count == 2,
         ScalarFunc::Lower
         | ScalarFunc::Upper
         | ScalarFunc::Trim
@@ -431,7 +448,9 @@ pub(super) fn scalar_func_has_valid_arity(func: ScalarFunc, count: usize) -> boo
         | ScalarFunc::Ceil
         | ScalarFunc::Sign
         | ScalarFunc::Degrees
-        | ScalarFunc::Radians => count == 1,
+        | ScalarFunc::Radians
+        | ScalarFunc::Cardinality
+        | ScalarFunc::SetSeed => count == 1,
     }
 }
 
@@ -528,7 +547,218 @@ pub(super) fn eval_scalar_func(
             branch_types,
             func == ScalarFunc::Greatest,
         ),
+        ScalarFunc::MakeArray(dt) => eval_make_array(dt, args, batch, params),
+        ScalarFunc::ArrayCat => {
+            let a = args[0].eval_non_empty(batch, params)?;
+            let b = args[1].eval_non_empty(batch, params)?;
+            eval_array_cat(a, b, len)
+        }
+        ScalarFunc::ArrayAppend => {
+            let a = args[0].eval_non_empty(batch, params)?;
+            let e = args[1].eval_non_empty(batch, params)?;
+            eval_array_append_prepend(a, e, true, len)
+        }
+        ScalarFunc::ArrayPrepend => {
+            let e = args[0].eval_non_empty(batch, params)?;
+            let a = args[1].eval_non_empty(batch, params)?;
+            eval_array_append_prepend(a, e, false, len)
+        }
+        ScalarFunc::ArrayIndex => {
+            let a = args[0].eval_non_empty(batch, params)?;
+            let idx = args[1].eval_non_empty(batch, params)?;
+            eval_array_index(a, idx, len)
+        }
+        ScalarFunc::ArraySlice => {
+            let a = args[0].eval_non_empty(batch, params)?;
+            let lo = args[1].eval_non_empty(batch, params)?;
+            let hi = args[2].eval_non_empty(batch, params)?;
+            eval_array_slice(a, lo, hi, len)
+        }
+        ScalarFunc::Cardinality => {
+            let a = args[0].eval_non_empty(batch, params)?;
+            eval_cardinality(a, len)
+        }
+        ScalarFunc::ArrayLength => {
+            let a = args[0].eval_non_empty(batch, params)?;
+            let dim = args[1].eval_non_empty(batch, params)?;
+            eval_array_length(a, dim, len)
+        }
+        ScalarFunc::ArrayPosition => {
+            let a = args[0].eval_non_empty(batch, params)?;
+            let e = args[1].eval_non_empty(batch, params)?;
+            eval_array_position(a, e, len)
+        }
+        ScalarFunc::ArrayContains => {
+            let a = args[0].eval_non_empty(batch, params)?;
+            let e = args[1].eval_non_empty(batch, params)?;
+            eval_array_contains(a, e, len)
+        }
+        ScalarFunc::ArrayContainsAll => {
+            let a = args[0].eval_non_empty(batch, params)?;
+            let b = args[1].eval_non_empty(batch, params)?;
+            eval_array_contains_all(a, b, len)
+        }
+        ScalarFunc::ArrayContainedBy => {
+            let a = args[0].eval_non_empty(batch, params)?;
+            let b = args[1].eval_non_empty(batch, params)?;
+            eval_array_contains_all(b, a, len)
+        }
+        ScalarFunc::ArrayOverlap => {
+            let a = args[0].eval_non_empty(batch, params)?;
+            let b = args[1].eval_non_empty(batch, params)?;
+            eval_array_overlap(a, b, len)
+        }
+        ScalarFunc::ArrayAny(op) => {
+            let lhs = args[0].eval_non_empty(batch, params)?;
+            let arr = args[1].eval_non_empty(batch, params)?;
+            eval_array_quantified(lhs, op, arr, false, len)
+        }
+        ScalarFunc::ArrayAll(op) => {
+            let lhs = args[0].eval_non_empty(batch, params)?;
+            let arr = args[1].eval_non_empty(batch, params)?;
+            eval_array_quantified(lhs, op, arr, true, len)
+        }
+        ScalarFunc::Hash64 => eval_hash64(args, batch, params, len),
+        ScalarFunc::Random => {
+            let mut vals = Vec::with_capacity(len);
+            crate::exec::xxh3::fill_random_f64(&mut vals, len);
+            Ok(ColumnarValue::Array(Arc::new(Float64Array::from(vals))))
+        }
+        ScalarFunc::SetSeed => {
+            let cv = args[0].eval_non_empty(batch, params)?;
+            match cv {
+                ColumnarValue::Scalar(v) => {
+                    crate::sql::expr::eval_setseed_scalar(&v)?;
+                    Ok(ColumnarValue::Scalar(Value::Null))
+                }
+                other => {
+                    for i in 0..len {
+                        let v = other.value_at(i)?;
+                        crate::sql::expr::eval_setseed_scalar(&v)?;
+                    }
+                    Ok(ColumnarValue::Array(new_null_array(
+                        &ArrowDataType::Boolean,
+                        len,
+                    )))
+                }
+            }
+        }
     }
+}
+
+fn eval_hash64(
+    args: &[VecExpr],
+    batch: &RecordBatch,
+    params: &[Value],
+    len: usize,
+) -> Result<ColumnarValue> {
+    let mut evaled = Vec::with_capacity(args.len());
+    let mut all_scalar = true;
+    for a in args {
+        let cv = a.eval_non_empty(batch, params)?;
+        if !matches!(cv, ColumnarValue::Scalar(_)) {
+            all_scalar = false;
+        }
+        evaled.push(cv);
+    }
+    if all_scalar {
+        let vals: Vec<Value> = evaled
+            .into_iter()
+            .map(|cv| match cv {
+                ColumnarValue::Scalar(v) => v,
+                _ => unreachable!(),
+            })
+            .collect();
+        return Ok(ColumnarValue::Scalar(Value::UInt64(
+            crate::sql::expr::eval_hash64_scalar(&vals),
+        )));
+    }
+
+    // Vectorized fast path reusing one scratch buffer across all rows (zero per-row allocation).
+    // Handles integer fast-lanes (e.g. W14 `hash64($seed, walk_id, step, dst)`) without boxing `Value`.
+    enum HashArg<'a> {
+        Int64Arr(&'a Int64Array),
+        UInt64Arr(&'a UInt64Array),
+        Int32Arr(&'a Int32Array),
+        ScalarBytes(Vec<u8>),
+        Generic(&'a ColumnarValue),
+    }
+
+    let prepared: Vec<HashArg<'_>> = evaled
+        .iter()
+        .map(|cv| match cv {
+            ColumnarValue::Scalar(v) => {
+                let mut b = Vec::with_capacity(20);
+                crate::exec::join_core::encode_join_key_value(v, true, &mut b, true);
+                HashArg::ScalarBytes(b)
+            }
+            ColumnarValue::Array(arr) => match arr.data_type() {
+                ArrowDataType::Int64 => {
+                    HashArg::Int64Arr(arr.as_any().downcast_ref::<Int64Array>().unwrap())
+                }
+                ArrowDataType::UInt64 => {
+                    HashArg::UInt64Arr(arr.as_any().downcast_ref::<UInt64Array>().unwrap())
+                }
+                ArrowDataType::Int32 => {
+                    HashArg::Int32Arr(arr.as_any().downcast_ref::<Int32Array>().unwrap())
+                }
+                _ => HashArg::Generic(cv),
+            },
+            ColumnarValue::Dynamic(_) => HashArg::Generic(cv),
+        })
+        .collect();
+
+    let arity_bytes = (evaled.len() as u32).to_le_bytes();
+    let mut buf = Vec::with_capacity(4 + evaled.len() * 12);
+    let mut out = Vec::with_capacity(len);
+    for row in 0..len {
+        buf.clear();
+        buf.extend_from_slice(&arity_bytes);
+        for arg in &prepared {
+            match arg {
+                HashArg::ScalarBytes(b) => buf.extend_from_slice(b),
+                HashArg::Int64Arr(a) => {
+                    if a.is_null(row) {
+                        buf.push(0x00);
+                    } else {
+                        buf.push(0x10);
+                        buf.extend_from_slice(&a.value(row).to_be_bytes());
+                    }
+                }
+                HashArg::UInt64Arr(a) => {
+                    if a.is_null(row) {
+                        buf.push(0x00);
+                    } else {
+                        let u = a.value(row);
+                        match i64::try_from(u) {
+                            Ok(i) => {
+                                buf.push(0x10);
+                                buf.extend_from_slice(&i.to_be_bytes());
+                            }
+                            Err(_) => {
+                                buf.push(0x11);
+                                buf.extend_from_slice(&u.to_be_bytes());
+                            }
+                        }
+                    }
+                }
+                HashArg::Int32Arr(a) => {
+                    if a.is_null(row) {
+                        buf.push(0x00);
+                    } else {
+                        buf.push(0x10);
+                        buf.extend_from_slice(&i64::from(a.value(row)).to_be_bytes());
+                    }
+                }
+                HashArg::Generic(cv) => {
+                    let v = cv.value_at(row)?;
+                    crate::exec::join_core::encode_join_key_value(&v, true, &mut buf, true);
+                }
+            }
+        }
+        out.push(crate::exec::xxh3::xxh3_64(&buf));
+    }
+    Ok(ColumnarValue::Array(Arc::new(UInt64Array::from(out))))
 }
 
 fn eval_coalesce(

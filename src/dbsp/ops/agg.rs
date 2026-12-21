@@ -104,8 +104,10 @@ impl AggAccState {
                 non_null: 0,
             },
             AggKind::Min | AggKind::Max => Self::Extremum { cached: None },
-            AggKind::ArgMin | AggKind::ArgMax => {
-                unreachable!("ARG_MIN/ARG_MAX are rejected by validate_dbsp_plan until G7")
+            AggKind::ArgMin | AggKind::ArgMax | AggKind::ArrayAgg | AggKind::StringAgg => {
+                unreachable!(
+                    "ARG_MIN/ARG_MAX/ARRAY_AGG/STRING_AGG are rejected by validate_dbsp_plan until G7"
+                )
             }
         }
     }

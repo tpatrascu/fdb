@@ -10,10 +10,10 @@ use arrow_array::builder::{BinaryViewBuilder, StringViewBuilder};
 use arrow_array::types::ByteViewType;
 use arrow_array::{
     Array, ArrayRef, BinaryViewArray, BooleanArray, Float32Array, Float64Array,
-    GenericByteViewArray, Int32Array, Int64Array, RecordBatch, RecordBatchOptions, StringViewArray,
-    TimestampMicrosecondArray, UInt32Array, UInt64Array, new_null_array,
+    GenericByteViewArray, Int32Array, Int64Array, ListArray, RecordBatch, RecordBatchOptions,
+    StringViewArray, TimestampMicrosecondArray, UInt32Array, UInt64Array, new_null_array,
 };
-use arrow_buffer::{BooleanBuffer, Buffer, NullBuffer, ScalarBuffer};
+use arrow_buffer::{BooleanBuffer, Buffer, NullBuffer, OffsetBuffer, ScalarBuffer};
 use arrow_schema::{DataType as ArrowDataType, Field, Schema, SchemaRef};
 use arrow_select::coalesce::BatchCoalescer;
 use arrow_select::{concat, filter, take};
@@ -1974,7 +1974,7 @@ pub(crate) fn collect_batch_backing_ptrs(
     weights: Option<&Int64Array>,
 ) -> Vec<usize> {
     let mut ptrs = Vec::with_capacity(batch.num_columns().saturating_mul(2) + 2);
-    let mut visit = |arr: &dyn Array| {
+    fn visit_array(arr: &dyn Array, ptrs: &mut Vec<usize>) {
         let data = arr.to_data();
         for buf in data.buffers() {
             if let Some((base, _, _)) = buffer_backing_allocation(buf) {
@@ -1986,12 +1986,15 @@ pub(crate) fn collect_batch_backing_ptrs(
         {
             ptrs.push(base);
         }
-    };
+        for child in data.child_data() {
+            visit_array(arrow_array::make_array(child.clone()).as_ref(), ptrs);
+        }
+    }
     for col in batch.columns() {
-        visit(col.as_ref());
+        visit_array(col.as_ref(), &mut ptrs);
     }
     if let Some(w) = weights {
-        visit(w);
+        visit_array(w, &mut ptrs);
     }
     ptrs.sort_unstable();
     ptrs.dedup();
@@ -2006,12 +2009,12 @@ pub(crate) fn uncovered_batch_bytes(
     groups: &[OwnerGroup],
 ) -> usize {
     let mut seen: Vec<(usize, usize)> = Vec::new();
-    let is_covered = |base: usize| {
-        groups
-            .iter()
-            .any(|g| g.backing_ptrs.binary_search(&base).is_ok())
-    };
-    let mut visit = |arr: &dyn Array| {
+    fn visit_array(arr: &dyn Array, groups: &[OwnerGroup], seen: &mut Vec<(usize, usize)>) {
+        let is_covered = |base: usize| {
+            groups
+                .iter()
+                .any(|g| g.backing_ptrs.binary_search(&base).is_ok())
+        };
         let data = arr.to_data();
         for buf in data.buffers() {
             if let Some((base, _, retained)) = buffer_backing_allocation(buf)
@@ -2028,12 +2031,19 @@ pub(crate) fn uncovered_batch_bytes(
         {
             seen.push((base, retained));
         }
-    };
+        for child in data.child_data() {
+            visit_array(
+                arrow_array::make_array(child.clone()).as_ref(),
+                groups,
+                seen,
+            );
+        }
+    }
     for col in batch.columns() {
-        visit(col.as_ref());
+        visit_array(col.as_ref(), groups, &mut seen);
     }
     if let Some(w) = weights {
-        visit(w);
+        visit_array(w, groups, &mut seen);
     }
     seen.into_iter()
         .fold(0usize, |acc, (_, b)| acc.saturating_add(b))
@@ -2326,6 +2336,35 @@ fn detach_array_range_direct(col: &dyn Array, offset: usize, end: usize) -> Resu
             let arr = col.as_any().downcast_ref::<BinaryViewArray>().unwrap();
             detach_byte_view_range_direct(arr, offset, end)
         }
+        ArrowDataType::List(field) => {
+            let list = col.as_any().downcast_ref::<ListArray>().unwrap();
+            let nulls = copy_range_nulls(list, offset, len);
+            let src_offsets = list.value_offsets();
+            let child_start = if len == 0 {
+                0
+            } else {
+                src_offsets[offset] as usize
+            };
+            let child_end = if len == 0 {
+                0
+            } else {
+                src_offsets[end] as usize
+            };
+            let mut new_offsets = Vec::with_capacity(len + 1);
+            let base = if len == 0 { 0 } else { src_offsets[offset] };
+            for &off in &src_offsets[offset..=end] {
+                new_offsets.push(off - base);
+            }
+            let detached_child =
+                detach_array_range_direct(list.values().as_ref(), child_start, child_end)?;
+            let offset_buf = OffsetBuffer::new(ScalarBuffer::from(new_offsets));
+            Ok(Arc::new(ListArray::try_new(
+                Arc::clone(field),
+                offset_buf,
+                detached_child,
+                nulls,
+            )?))
+        }
         _ => {
             if let (Ok(start), Ok(stop)) = (u32::try_from(offset), u32::try_from(end)) {
                 Ok(take::take(
@@ -2357,6 +2396,7 @@ pub(crate) struct BatchRowSizer<'a> {
     num_rows: usize,
     fixed_row_bytes: usize,
     var_views: VarViews<'a>,
+    list_cols: Vec<&'a ListArray>,
 }
 
 /// Views of a batch's byte-view columns, held inline for up to [`VarViews::INLINE`] columns so
@@ -2406,6 +2446,7 @@ impl<'a> BatchRowSizer<'a> {
     pub(crate) fn from_record_batch(batch: &'a RecordBatch, has_weights: bool) -> Self {
         let mut fixed = 0usize;
         let mut var_views = VarViews::new();
+        let mut list_cols = Vec::new();
         for col in batch.columns() {
             let null_extra = usize::from(col.null_count() > 0);
             match col.data_type() {
@@ -2426,6 +2467,10 @@ impl<'a> BatchRowSizer<'a> {
                     let arr = col.as_any().downcast_ref::<BinaryViewArray>().unwrap();
                     var_views.push((arr.views().as_ref(), arr.nulls()));
                 }
+                ArrowDataType::List(_) => {
+                    fixed += 4 + null_extra;
+                    list_cols.push(col.as_any().downcast_ref::<ListArray>().unwrap());
+                }
                 _ => {
                     let avg = logical_array_bytes(col.as_ref()) / batch.num_rows().max(1);
                     fixed += avg.max(8);
@@ -2442,6 +2487,7 @@ impl<'a> BatchRowSizer<'a> {
             num_rows: batch.num_rows(),
             fixed_row_bytes: fixed.max(1),
             var_views,
+            list_cols,
         }
     }
 
@@ -2455,6 +2501,9 @@ impl<'a> BatchRowSizer<'a> {
                     bytes = bytes.saturating_add(len);
                 }
             }
+        }
+        for list in &self.list_cols {
+            bytes = bytes.saturating_add(list_row_logical_bytes(list, row));
         }
         bytes
     }
@@ -2472,7 +2521,7 @@ impl<'a> BatchRowSizer<'a> {
             return (0, 0);
         }
         let max_rows = max_rows.max(1).min(self.num_rows - offset);
-        if self.var_views.is_empty() {
+        if self.var_views.is_empty() && self.list_cols.is_empty() {
             let rows = (max_bytes / self.fixed_row_bytes).clamp(1, max_rows);
             return (rows, rows.saturating_mul(self.fixed_row_bytes));
         }
@@ -2480,7 +2529,7 @@ impl<'a> BatchRowSizer<'a> {
         // Whole blocks that fit are added column by column. The row loop then places the limit
         // inside the first block that does not, so an offset never sizes more than one block that
         // it cannot use.
-        while max_rows - count >= SIZER_BLOCK {
+        while self.list_cols.is_empty() && max_rows - count >= SIZER_BLOCK {
             let next = bytes.saturating_add(self.block_bytes(offset + count));
             if next > max_bytes {
                 break;
@@ -2520,6 +2569,63 @@ impl<'a> BatchRowSizer<'a> {
             bytes = bytes.saturating_add(payload as usize);
         }
         bytes
+    }
+}
+
+fn list_row_logical_bytes(list: &ListArray, row: usize) -> usize {
+    if list.is_null(row) {
+        return 0;
+    }
+    let offsets = list.value_offsets();
+    let start = offsets[row] as usize;
+    let end = offsets[row + 1] as usize;
+    let count = end - start;
+    if count == 0 {
+        return 0;
+    }
+    let child = list.values().as_ref();
+    match child.data_type() {
+        ArrowDataType::Boolean => count.div_ceil(8).saturating_add(count.div_ceil(8)),
+        ArrowDataType::Int32 | ArrowDataType::Float32 => count.saturating_mul(5),
+        ArrowDataType::Int64
+        | ArrowDataType::UInt64
+        | ArrowDataType::Float64
+        | ArrowDataType::Timestamp(_, _) => count.saturating_mul(9),
+        ArrowDataType::Utf8View => {
+            let arr = child.as_any().downcast_ref::<StringViewArray>().unwrap();
+            let mut total = count.saturating_mul(size_of::<u128>());
+            for i in start..end {
+                if arr.is_valid(i) {
+                    let len = (arr.views()[i] as u32) as usize;
+                    if len > 12 {
+                        total = total.saturating_add(len);
+                    }
+                }
+            }
+            total
+        }
+        ArrowDataType::BinaryView => {
+            let arr = child.as_any().downcast_ref::<BinaryViewArray>().unwrap();
+            let mut total = count.saturating_mul(size_of::<u128>());
+            for i in start..end {
+                if arr.is_valid(i) {
+                    let len = (arr.views()[i] as u32) as usize;
+                    if len > 12 {
+                        total = total.saturating_add(len);
+                    }
+                }
+            }
+            total
+        }
+        ArrowDataType::List(_) => {
+            let inner = child.as_any().downcast_ref::<ListArray>().unwrap();
+            let mut total = count.saturating_mul(4);
+            for i in start..end {
+                total = total.saturating_add(list_row_logical_bytes(inner, i));
+            }
+            total
+        }
+        _ => count.saturating_mul(16),
     }
 }
 
@@ -2727,7 +2833,210 @@ pub fn value_to_array(val: &Value, target_type: DataType, len: usize) -> Result<
             }
             Arc::new(builder.finish())
         }
+        list_val @ Value::List { .. } => {
+            let vals = vec![list_val; len];
+            values_to_arrow_array(&vals, target_type)?
+        }
     })
+}
+
+/// Build an Arrow `ArrayRef` of `target_type` from a slice of `Value`s (supporting nested `List`).
+pub(crate) fn values_to_arrow_array(values: &[Value], target_type: DataType) -> Result<ArrayRef> {
+    let n = values.len();
+    match target_type {
+        DataType::Bool => {
+            let mut out = Vec::with_capacity(n);
+            for v in values {
+                match v {
+                    Value::Null => out.push(None),
+                    Value::Bool(b) => out.push(Some(*b)),
+                    other => match coerce_value(other.clone(), DataType::Bool)? {
+                        Value::Bool(b) => out.push(Some(b)),
+                        Value::Null => out.push(None),
+                        _ => unreachable!(),
+                    },
+                }
+            }
+            Ok(Arc::new(BooleanArray::from(out)))
+        }
+        DataType::Int32 => {
+            let mut out = Vec::with_capacity(n);
+            for v in values {
+                match v {
+                    Value::Null => out.push(None),
+                    Value::Int32(x) => out.push(Some(*x)),
+                    other => match coerce_value(other.clone(), DataType::Int32)? {
+                        Value::Int32(x) => out.push(Some(x)),
+                        Value::Null => out.push(None),
+                        _ => unreachable!(),
+                    },
+                }
+            }
+            Ok(Arc::new(Int32Array::from(out)))
+        }
+        DataType::Int64 => {
+            let mut out = Vec::with_capacity(n);
+            for v in values {
+                match v {
+                    Value::Null => out.push(None),
+                    Value::Int64(x) => out.push(Some(*x)),
+                    other => match coerce_value(other.clone(), DataType::Int64)? {
+                        Value::Int64(x) => out.push(Some(x)),
+                        Value::Null => out.push(None),
+                        _ => unreachable!(),
+                    },
+                }
+            }
+            Ok(Arc::new(Int64Array::from(out)))
+        }
+        DataType::UInt64 => {
+            let mut out = Vec::with_capacity(n);
+            for v in values {
+                match v {
+                    Value::Null => out.push(None),
+                    Value::UInt64(x) => out.push(Some(*x)),
+                    other => match coerce_value(other.clone(), DataType::UInt64)? {
+                        Value::UInt64(x) => out.push(Some(x)),
+                        Value::Null => out.push(None),
+                        _ => unreachable!(),
+                    },
+                }
+            }
+            Ok(Arc::new(UInt64Array::from(out)))
+        }
+        DataType::Float32 => {
+            let mut out = Vec::with_capacity(n);
+            for v in values {
+                match v {
+                    Value::Null => out.push(None),
+                    Value::Float32(x) => out.push(Some(*x)),
+                    other => match coerce_value(other.clone(), DataType::Float32)? {
+                        Value::Float32(x) => out.push(Some(x)),
+                        Value::Null => out.push(None),
+                        _ => unreachable!(),
+                    },
+                }
+            }
+            Ok(Arc::new(Float32Array::from(out)))
+        }
+        DataType::Float64 => {
+            let mut out = Vec::with_capacity(n);
+            for v in values {
+                match v {
+                    Value::Null => out.push(None),
+                    Value::Float64(x) => out.push(Some(*x)),
+                    other => match coerce_value(other.clone(), DataType::Float64)? {
+                        Value::Float64(x) => out.push(Some(x)),
+                        Value::Null => out.push(None),
+                        _ => unreachable!(),
+                    },
+                }
+            }
+            Ok(Arc::new(Float64Array::from(out)))
+        }
+        DataType::Timestamp => {
+            let mut out = Vec::with_capacity(n);
+            for v in values {
+                match v {
+                    Value::Null => out.push(None),
+                    Value::Timestamp(x) => out.push(Some(*x)),
+                    other => match coerce_value(other.clone(), DataType::Timestamp)? {
+                        Value::Timestamp(x) => out.push(Some(x)),
+                        Value::Null => out.push(None),
+                        _ => unreachable!(),
+                    },
+                }
+            }
+            Ok(Arc::new(TimestampMicrosecondArray::from(out)))
+        }
+        DataType::VarChar => {
+            let mut builder = StringViewBuilder::with_capacity(n);
+            for v in values {
+                match v {
+                    Value::Null => builder.append_null(),
+                    Value::VarChar(s) => builder.append_value(s),
+                    other => match coerce_value(other.clone(), DataType::VarChar)? {
+                        Value::VarChar(s) => builder.append_value(&s),
+                        Value::Null => builder.append_null(),
+                        _ => unreachable!(),
+                    },
+                }
+            }
+            Ok(Arc::new(builder.finish()))
+        }
+        DataType::VarBytes => {
+            let mut builder = BinaryViewBuilder::with_capacity(n);
+            for v in values {
+                match v {
+                    Value::Null => builder.append_null(),
+                    Value::VarBytes(b) => builder.append_value(b),
+                    other => match coerce_value(other.clone(), DataType::VarBytes)? {
+                        Value::VarBytes(b) => builder.append_value(&b),
+                        Value::Null => builder.append_null(),
+                        _ => unreachable!(),
+                    },
+                }
+            }
+            Ok(Arc::new(builder.finish()))
+        }
+        DataType::List { .. } => {
+            let elem_dt = target_type.element_type().unwrap();
+            let mut offsets = Vec::with_capacity(n + 1);
+            offsets.push(0i32);
+            let mut valid = Vec::with_capacity(n);
+            let mut has_nulls = false;
+            let mut flat_elems = Vec::new();
+            let mut total_elems: i32 = 0;
+            for v in values {
+                match v {
+                    Value::Null => {
+                        has_nulls = true;
+                        valid.push(false);
+                        offsets.push(total_elems);
+                    }
+                    Value::List { values: items, .. }
+                        if crate::sql::types::value_data_type(v) == Some(target_type) =>
+                    {
+                        valid.push(true);
+                        let add = i32::try_from(items.len()).map_err(|_| {
+                            Error::SqlExec("ListArray total elements exceed i32::MAX".into())
+                        })?;
+                        total_elems = total_elems.checked_add(add).ok_or_else(|| {
+                            Error::SqlExec("ListArray total elements exceed i32::MAX".into())
+                        })?;
+                        flat_elems.extend(items.iter().cloned());
+                        offsets.push(total_elems);
+                    }
+                    other => match coerce_value(other.clone(), target_type)? {
+                        Value::Null => {
+                            has_nulls = true;
+                            valid.push(false);
+                            offsets.push(total_elems);
+                        }
+                        Value::List { values: items, .. } => {
+                            valid.push(true);
+                            let add = i32::try_from(items.len()).map_err(|_| {
+                                Error::SqlExec("ListArray total elements exceed i32::MAX".into())
+                            })?;
+                            total_elems = total_elems.checked_add(add).ok_or_else(|| {
+                                Error::SqlExec("ListArray total elements exceed i32::MAX".into())
+                            })?;
+                            flat_elems.extend(items);
+                            offsets.push(total_elems);
+                        }
+                        _ => unreachable!(),
+                    },
+                }
+            }
+            let child_arr = values_to_arrow_array(&flat_elems, elem_dt)?;
+            let field = Arc::new(Field::new("item", elem_dt.to_arrow_type(), true));
+            let nulls = has_nulls.then(|| NullBuffer::from(valid));
+            let offset_buf = OffsetBuffer::new(ScalarBuffer::from(offsets));
+            Ok(Arc::new(ListArray::try_new(
+                field, offset_buf, child_arr, nulls,
+            )?))
+        }
+    }
 }
 
 /// Convert row-oriented `Vec<Vec<Value>>` into a columnar Arrow `RecordBatch` matching `schema`.
@@ -2893,6 +3202,10 @@ pub fn rows_to_record_batch(schema: &SchemaRef, rows: &[Vec<Value>]) -> Result<R
                     }
                 }
                 Arc::new(builder.finish())
+            }
+            DataType::List { .. } => {
+                let col_vals: Vec<Value> = rows.iter().map(|r| r[col_idx].clone()).collect();
+                values_to_arrow_array(&col_vals, target_type)?
             }
         };
         columns.push(arr);

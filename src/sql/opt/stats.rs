@@ -165,6 +165,7 @@ pub fn estimate_type_bytes(dt: DataType) -> usize {
         DataType::Int32 | DataType::Float32 => 4,
         DataType::Int64 | DataType::UInt64 | DataType::Float64 | DataType::Timestamp => 8,
         DataType::VarChar | DataType::VarBytes => 24,
+        DataType::List { .. } => 48,
     }
 }
 
@@ -299,6 +300,24 @@ pub fn compute_meta(graph: &PlanGraph, provider: &dyn TableStatsProvider) -> Res
                     est_row_bytes: row_bytes,
                 };
                 dbsp_compat[idx] = DbspCompat::Linear;
+            }
+            RelNode::TableFunc { input, kind, .. } => {
+                let fanout = match kind {
+                    crate::sql::binder::TableFuncKind::GenerateSeries { .. } => 100.0,
+                    crate::sql::binder::TableFuncKind::Unnest { .. } => 4.0,
+                };
+                let est_rows = match input {
+                    Some(inp) => (stats[inp.0 as usize].est_rows * fanout).max(0.0),
+                    None => fanout,
+                };
+                stats[idx] = PlanStats {
+                    est_rows,
+                    est_row_bytes: row_bytes,
+                };
+                dbsp_compat[idx] = DbspCompat::BatchOnly(
+                    "table-valued functions (generate_series/unnest) are not supported in materialized views"
+                        .into(),
+                );
             }
             RelNode::Filter { input, predicates } => {
                 let in_idx = input.0 as usize;
@@ -521,7 +540,14 @@ pub fn compute_meta(graph: &PlanGraph, provider: &dyn TableStatsProvider) -> Res
                     est_row_bytes: row_bytes,
                 };
                 let agg_compat = if let Some((_, a)) = aggs.iter().find(|(_, a)| {
-                    a.filter.is_some() || matches!(a.kind, AggKind::ArgMin | AggKind::ArgMax)
+                    a.filter.is_some()
+                        || matches!(
+                            a.kind,
+                            AggKind::ArgMin
+                                | AggKind::ArgMax
+                                | AggKind::ArrayAgg
+                                | AggKind::StringAgg
+                        )
                 }) {
                     if a.filter.is_some() {
                         DbspCompat::BatchOnly(
@@ -645,6 +671,12 @@ pub fn compute_meta(graph: &PlanGraph, provider: &dyn TableStatsProvider) -> Res
                 dbsp_compat[idx] = DbspCompat::BatchOnly("undecorrelated Apply".into());
             }
         }
+        if node_has_non_deterministic_expr(graph.node(id)) {
+            dbsp_compat[idx] = DbspCompat::BatchOnly(
+                "non-deterministic function (random/setseed) is not supported in materialized views"
+                    .into(),
+            );
+        }
     }
 
     Ok(PlanMeta {
@@ -654,6 +686,69 @@ pub fn compute_meta(graph: &PlanGraph, provider: &dyn TableStatsProvider) -> Res
         stats,
         dbsp_compat,
     })
+}
+
+fn node_has_non_deterministic_expr(node: &RelNode) -> bool {
+    match node {
+        RelNode::Scan { pushed_filters, .. } => {
+            pushed_filters.iter().any(MirExpr::is_non_deterministic)
+        }
+        RelNode::Values { rows, .. } => rows
+            .iter()
+            .any(|r| r.iter().any(MirExpr::is_non_deterministic)),
+        RelNode::TableFunc { args, .. } => args.iter().any(MirExpr::is_non_deterministic),
+        RelNode::Filter { predicates, .. } => predicates.iter().any(MirExpr::is_non_deterministic),
+        RelNode::Project { exprs, .. } => exprs.iter().any(|(_, e)| e.is_non_deterministic()),
+        RelNode::Join {
+            eq_keys,
+            residual,
+            range_pred,
+            ..
+        } => {
+            eq_keys
+                .iter()
+                .any(|k| k.left.is_non_deterministic() || k.right.is_non_deterministic())
+                || residual.iter().any(MirExpr::is_non_deterministic)
+                || range_pred.as_ref().is_some_and(|rp| {
+                    rp.left_ts.is_non_deterministic() || rp.right_ts.is_non_deterministic()
+                })
+        }
+        RelNode::Aggregate { aggs, .. } => aggs.iter().any(|(_, a)| {
+            a.args.iter().any(MirExpr::is_non_deterministic)
+                || a.filter.as_ref().is_some_and(MirExpr::is_non_deterministic)
+                || a.order_by.iter().any(|o| o.expr.is_non_deterministic())
+        }),
+        RelNode::Window {
+            partition_by,
+            order_by,
+            funcs,
+            ..
+        } => {
+            partition_by.iter().any(MirExpr::is_non_deterministic)
+                || order_by.iter().any(|o| o.expr.is_non_deterministic())
+                || funcs
+                    .iter()
+                    .any(|(_, f)| f.args.iter().any(MirExpr::is_non_deterministic))
+        }
+        RelNode::TopK {
+            order_by,
+            limit,
+            offset,
+            ..
+        } => {
+            order_by.iter().any(|o| o.expr.is_non_deterministic())
+                || limit.as_ref().is_some_and(MirExpr::is_non_deterministic)
+                || offset.as_ref().is_some_and(MirExpr::is_non_deterministic)
+        }
+        RelNode::ViewScan { .. }
+        | RelNode::Empty { .. }
+        | RelNode::UnionAll { .. }
+        | RelNode::Negate { .. }
+        | RelNode::Distinct { .. }
+        | RelNode::RecursiveCte { .. }
+        | RelNode::RecursiveSelfRef { .. }
+        | RelNode::Apply { .. } => false,
+    }
 }
 
 pub fn estimate_join_rows(
@@ -1278,6 +1373,7 @@ mod tests {
                     args: Vec::new(),
                     filter: None,
                     distinct: false,
+                    order_by: Vec::new(),
                     output_type: DataType::Int64,
                 },
             )],

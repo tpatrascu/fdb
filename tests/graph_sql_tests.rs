@@ -1343,3 +1343,593 @@ fn keyed_spill_preserves_snapshots_replacements_and_cancellation() {
     assert_eq!(db.memory_manager().used_bytes(), 0);
     assert_eq!(db.spill_manager().active_file_count(), 0);
 }
+
+fn run_query_matrix_params(
+    db: &Arc<Database>,
+    graph_name: &str,
+    query_name: &str,
+    sql: &str,
+    params: &[Value],
+    expected: &[Vec<Value>],
+) -> bool {
+    let expected_canon = canonicalize_multiset(expected);
+    let mut spilled_in_tight_mode = false;
+    for mode in EXEC_MATRIX {
+        let mut session = SqlSession::new(Arc::clone(db));
+        session
+            .execute(&format!("SET worker_threads = {}", mode.worker_threads))
+            .unwrap();
+        if let Some(mem) = mode.memory_limit_bytes {
+            session
+                .execute(&format!("SET statement_memory_limit_bytes = {mem}"))
+                .unwrap();
+        }
+        let before = db.spill_manager().total_bytes_spilled();
+        let rows = query_rows(session.execute_params(sql, params).unwrap_or_else(|e| {
+            panic!("[{graph_name} / {query_name} / {}] failed: {e}", mode.label)
+        }));
+        if mode.memory_limit_bytes.is_some() && db.spill_manager().total_bytes_spilled() > before {
+            spilled_in_tight_mode = true;
+        }
+        assert_eq!(
+            canonicalize_multiset(&rows),
+            expected_canon,
+            "[{graph_name} / {query_name} / {}] result mismatch!\ngot:      {rows:?}\nexpected: {expected:?}",
+            mode.label
+        );
+        assert_eq!(
+            db.memory_manager().used_bytes(),
+            0,
+            "[{graph_name} / {query_name} / {}] memory leak detected",
+            mode.label
+        );
+        assert_eq!(
+            db.spill_manager().active_file_count(),
+            0,
+            "[{graph_name} / {query_name} / {}] leaked spill files",
+            mode.label
+        );
+    }
+    spilled_in_tight_mode
+}
+
+fn i64_list_value(xs: &[i64]) -> Value {
+    Value::List {
+        elem: fdb::ScalarType::Int64,
+        depth: std::num::NonZeroU8::new(1).unwrap(),
+        values: xs.iter().copied().map(Value::Int64).collect(),
+    }
+}
+
+/// Independent Rust oracle for W10 simple paths (multiset preserving parallel edges,
+/// matching `UNION ALL` and `e.dst <> ALL (p.path) AND cardinality(p.path) <= max_len`).
+fn oracle_w10_simple_paths(g: &Graph, src: i64, dst: i64, max_len: usize) -> Vec<Vec<Value>> {
+    let mut out_edges: HashMap<i64, Vec<i64>> = HashMap::new();
+    for &(u, v, _) in &g.edges {
+        out_edges.entry(u).or_default().push(v);
+    }
+    let mut frontier: Vec<Vec<i64>> = vec![vec![src]];
+    let mut all_paths: Vec<Vec<i64>> = vec![vec![src]];
+    while !frontier.is_empty() {
+        let mut next = Vec::new();
+        for path in frontier {
+            if path.len() > max_len {
+                continue;
+            }
+            let last = *path.last().unwrap();
+            if let Some(neighs) = out_edges.get(&last) {
+                for &v in neighs {
+                    if !path.contains(&v) {
+                        let mut ext = path.clone();
+                        ext.push(v);
+                        all_paths.push(ext.clone());
+                        next.push(ext);
+                    }
+                }
+            }
+        }
+        frontier = next;
+    }
+    all_paths
+        .into_iter()
+        .filter(|p| *p.last().unwrap() == dst)
+        .map(|p| vec![i64_list_value(&p)])
+        .collect()
+}
+
+/// W10: Simple paths with cycle avoidance (`p.path || e.dst`, `e.dst <> ALL (p.path)`,
+/// `cardinality(p.path) <= $3`) across all 8 topologies × 3 execution modes, plus the
+/// `max_recursion_rows` guard on a dense bidirectional graph.
+#[test]
+fn w10_simple_paths_cycle_avoidance_and_row_limit() {
+    use fdb::{Error, RecursionLimitKind};
+
+    const W10_SQL: &str = r#"
+        WITH RECURSIVE paths(last, path) AS (
+            SELECT CAST($1 AS BIGINT), ARRAY[CAST($1 AS BIGINT)]
+            UNION ALL
+            SELECT e.dst, p.path || e.dst
+            FROM paths p JOIN edges e ON e.src = p.last
+            WHERE e.dst <> ALL (p.path) AND cardinality(p.path) <= $3
+        )
+        SELECT path FROM paths WHERE last = $2
+    "#;
+
+    let mut any_spilled = false;
+    for graph in standard_graphs() {
+        let (_dir, db) = open_recursive_graph_db(&graph, "w10");
+        let queries: Vec<(i64, i64, i64)> = match graph.name.as_str() {
+            "path_16" => vec![(0, 5, 5)],
+            "cycle_12" => vec![(0, 4, 5), (0, 0, 4)],
+            "star_15" => vec![(0, 7, 3)],
+            "grid_4x5" => vec![(0, 7, 5)],
+            "complete_K10" => vec![(0, 5, 5)],
+            "disconnected_union" => vec![(0, 2, 4), (10, 13, 4), (0, 30, 4), (40, 40, 3)],
+            "erdos_renyi_28_0.22" => vec![(0, 5, 3)],
+            "rmat_s5_ef8" => vec![(0, 1, 2)],
+            other => panic!("unexpected graph topology: {other}"),
+        };
+        for (src, dst, max_len) in queries {
+            let expected = oracle_w10_simple_paths(&graph, src, dst, max_len as usize);
+            let params = [Value::Int64(src), Value::Int64(dst), Value::Int64(max_len)];
+            let spilled = run_query_matrix_params(
+                &db,
+                &graph.name,
+                &format!("w10_{src}_to_{dst}_max{max_len}"),
+                W10_SQL,
+                &params,
+                &expected,
+            );
+            any_spilled |= spilled;
+        }
+    }
+    assert!(
+        any_spilled,
+        "expected tight-memory W10 execution to spill on at least one dense topology"
+    );
+
+    // Dense bidirectional K_7: verify `max_recursion_rows` trips cleanly with zero leaks.
+    let mut bidir_edges = Vec::new();
+    for u in 0..7i64 {
+        for v in 0..7i64 {
+            if u != v {
+                bidir_edges.push((u, v, 1.0));
+            }
+        }
+    }
+    let k7 = Graph {
+        name: "bidir_K7".into(),
+        nodes: (0..7).collect(),
+        edges: bidir_edges,
+    };
+    let (_dir, db) = open_recursive_graph_db(&k7, "w10_limit");
+    let mut s = SqlSession::new(Arc::clone(&db));
+    s.execute("SET max_recursion_rows = 100").unwrap();
+    let err = s
+        .execute_params(
+            W10_SQL,
+            &[Value::Int64(0), Value::Int64(6), Value::Int64(6)],
+        )
+        .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            Error::RecursionLimitExceeded {
+                kind: RecursionLimitKind::Rows,
+                ..
+            }
+        ),
+        "expected RecursionLimitExceeded(Rows), got {err:?}"
+    );
+    assert_eq!(db.memory_manager().used_bytes(), 0);
+    assert_eq!(db.spill_manager().active_file_count(), 0);
+}
+
+/// Rust reference oracle for W13a (Adamic–Adar, spec §10.1 verbatim: `ue` retains self-loops
+/// as deduplicated `(src, dst) UNION (dst, src)`).
+fn oracle_w13_adamic_adar(g: &Graph, k: usize) -> BTreeMap<i64, BTreeMap<i64, f64>> {
+    let mut ue: BTreeSet<(i64, i64)> = BTreeSet::new();
+    for &(u, v, _) in &g.edges {
+        ue.insert((u, v));
+        ue.insert((v, u));
+    }
+    let mut deg: BTreeMap<i64, usize> = BTreeMap::new();
+    let mut by_first: BTreeMap<i64, Vec<i64>> = BTreeMap::new();
+    let mut by_second: BTreeMap<i64, Vec<i64>> = BTreeMap::new();
+    for &(a, b) in &ue {
+        *deg.entry(a).or_default() += 1;
+        by_first.entry(a).or_default().push(b);
+        by_second.entry(b).or_default().push(a);
+    }
+    let mut all_scores: BTreeMap<i64, BTreeMap<i64, f64>> = BTreeMap::new();
+    for &u in &g.nodes {
+        let mut scores: BTreeMap<i64, f64> = BTreeMap::new();
+        if let Some(zs) = by_first.get(&u) {
+            for &z in zs {
+                let dz = deg[&z];
+                if dz > 1
+                    && let Some(ys) = by_second.get(&z)
+                {
+                    let contrib = 1.0 / (dz as f64).ln();
+                    for &y in ys {
+                        if y != u {
+                            *scores.entry(y).or_insert(0.0) += contrib;
+                        }
+                    }
+                }
+            }
+        }
+        let _ = k; // full map returned so near-tie verification can check cutoff exactness
+        all_scores.insert(u, scores);
+    }
+    all_scores
+}
+
+/// Rust reference oracle for W13b (Jaccard top-k over simple undirected edges).
+fn oracle_w13_jaccard_top_k(g: &Graph, k: usize) -> Vec<Vec<Value>> {
+    let adj = adjacency(g);
+    let mut out = Vec::new();
+    for &u in &g.nodes {
+        let nu = &adj[&u];
+        if nu.is_empty() {
+            continue;
+        }
+        let du = nu.len() as i64;
+        let mut cands: Vec<(i64, f64)> = Vec::new();
+        for &v in &g.nodes {
+            if v == u {
+                continue;
+            }
+            let nv = &adj[&v];
+            let common = nu.intersection(nv).count() as i64;
+            if common > 0 {
+                let score = (common as f64) / ((du + nv.len() as i64 - common) as f64);
+                cands.push((v, score));
+            }
+        }
+        cands.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        for (v, score) in cands.into_iter().take(k) {
+            out.push(vec![
+                Value::Int64(u),
+                Value::Int64(v),
+                Value::Float64(score),
+            ]);
+        }
+    }
+    out
+}
+
+/// W13: Top-k Adamic–Adar (verbatim spec query) and top-k Jaccard similarity neighbors
+/// per vertex via `CROSS JOIN LATERAL (... ORDER BY ... LIMIT k)` across all 8 topologies × 3 modes.
+#[test]
+fn w13_adamic_adar_and_jaccard_top_k_lateral() {
+    const W13_ADAMIC_ADAR_SQL: &str = r#"
+        WITH ue(a, b) AS (SELECT src, dst FROM edges UNION SELECT dst, src FROM edges),
+             deg AS (SELECT a AS v, COUNT(*) AS d FROM ue GROUP BY a)
+        SELECT n.id, t.v, t.score
+        FROM nodes n
+        CROSS JOIN LATERAL (
+            SELECT y.a AS v, SUM(1.0 / LN(dz.d)) AS score
+            FROM ue x
+            JOIN ue y ON y.b = x.b AND y.a <> n.id
+            JOIN deg dz ON dz.v = x.b AND dz.d > 1
+            WHERE x.a = n.id
+            GROUP BY y.a
+            ORDER BY score DESC, y.a
+            LIMIT 10
+        ) t
+    "#;
+
+    const W13_JACCARD_SQL: &str = r#"
+        WITH ue(a, b) AS (
+            SELECT src, dst FROM edges WHERE src <> dst
+            UNION
+            SELECT dst, src FROM edges WHERE src <> dst
+        ),
+        deg AS (SELECT a AS v, COUNT(*) AS d FROM ue GROUP BY a)
+        SELECT n.id, t.v, t.score
+        FROM nodes n
+        JOIN deg dn ON dn.v = n.id
+        CROSS JOIN LATERAL (
+            SELECT y.a AS v,
+                   CAST(COUNT(*) AS DOUBLE) / (dn.d + dy.d - COUNT(*)) AS score
+            FROM ue x
+            JOIN ue y ON y.b = x.b AND y.a <> n.id
+            JOIN deg dy ON dy.v = y.a
+            WHERE x.a = n.id
+            GROUP BY y.a, dy.d
+            ORDER BY score DESC, y.a
+            LIMIT 5
+        ) t
+    "#;
+
+    let mut any_spilled = false;
+    for graph in standard_graphs() {
+        let (_dir, db) = open_recursive_graph_db(&graph, "w13");
+
+        // W13a: Adamic–Adar top-10 (verify per-node scores within 1e-9 + valid top-10 ranking).
+        let aa_full = oracle_w13_adamic_adar(&graph, 10);
+        for mode in EXEC_MATRIX {
+            let mut session = SqlSession::new(Arc::clone(&db));
+            session
+                .execute(&format!("SET worker_threads = {}", mode.worker_threads))
+                .unwrap();
+            if let Some(mem) = mode.memory_limit_bytes {
+                session
+                    .execute(&format!("SET statement_memory_limit_bytes = {mem}"))
+                    .unwrap();
+            }
+            let before = db.spill_manager().total_bytes_spilled();
+            let rows = query_rows(session.execute(W13_ADAMIC_ADAR_SQL).unwrap_or_else(|e| {
+                panic!(
+                    "[{} / w13_adamic_adar / {}] failed: {e}",
+                    graph.name, mode.label
+                )
+            }));
+            if mode.memory_limit_bytes.is_some()
+                && db.spill_manager().total_bytes_spilled() > before
+            {
+                any_spilled = true;
+            }
+
+            let mut by_u: BTreeMap<i64, Vec<(i64, f64)>> = BTreeMap::new();
+            for row in &rows {
+                let [Value::Int64(u), Value::Int64(v), Value::Float64(score)] = row.as_slice()
+                else {
+                    panic!("unexpected W13a row shape: {row:?}");
+                };
+                by_u.entry(*u).or_default().push((*v, *score));
+            }
+            for (&u, full_map) in &aa_full {
+                let expected_len = full_map.len().min(10);
+                let got = by_u.get(&u).map_or(&[][..], Vec::as_slice);
+                assert_eq!(
+                    got.len(),
+                    expected_len,
+                    "[{} / w13_adamic_adar / {}] vertex {u} count mismatch",
+                    graph.name,
+                    mode.label
+                );
+                if expected_len == 0 {
+                    continue;
+                }
+                let mut sorted_full: Vec<(i64, f64)> =
+                    full_map.iter().map(|(&v, &s)| (v, s)).collect();
+                sorted_full.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+                let cutoff_score = sorted_full[expected_len - 1].1;
+                let mut seen_vs = HashSet::new();
+                for &(v, score) in got {
+                    assert!(seen_vs.insert(v), "duplicate neighbor {v} for vertex {u}");
+                    let exp_score = full_map[&v];
+                    assert!(
+                        (score - exp_score).abs() <= 1e-9,
+                        "[{} / w13_adamic_adar / {}] ({u}, {v}) expected {exp_score} got {score}",
+                        graph.name,
+                        mode.label
+                    );
+                    assert!(
+                        exp_score >= cutoff_score - 1e-9,
+                        "[{} / w13_adamic_adar / {}] ({u}, {v}) score {exp_score} below top-10 cutoff {cutoff_score}",
+                        graph.name,
+                        mode.label
+                    );
+                }
+                // Any candidate strictly above the cutoff (beyond 1e-9 float summation jitter) MUST be selected.
+                for &(v, s) in &sorted_full {
+                    if s > cutoff_score + 1e-9 {
+                        assert!(
+                            seen_vs.contains(&v),
+                            "[{} / w13_adamic_adar / {}] vertex {u} missing strictly top-10 neighbor {v} (score {s} > cutoff {cutoff_score})",
+                            graph.name,
+                            mode.label
+                        );
+                    }
+                }
+            }
+            assert_eq!(db.memory_manager().used_bytes(), 0);
+            assert_eq!(db.spill_manager().active_file_count(), 0);
+        }
+
+        // W13b: Jaccard top-5 (exact bit-for-bit match against Rust oracle across all 3 modes).
+        let expected_jaccard = oracle_w13_jaccard_top_k(&graph, 5);
+        let spilled = run_query_matrix_params(
+            &db,
+            &graph.name,
+            "w13_jaccard_top5",
+            W13_JACCARD_SQL,
+            &[],
+            &expected_jaccard,
+        );
+        any_spilled |= spilled;
+    }
+    assert!(
+        any_spilled,
+        "expected tight-memory W13 execution to spill on at least one dense topology"
+    );
+}
+
+/// Independent hash64 oracle using the documented XXH3-64 canonical binary encoding for `Int64` args.
+fn oracle_hash64_i64s(vals: &[i64]) -> u64 {
+    let mut buf = Vec::with_capacity(4 + vals.len() * 9);
+    buf.extend_from_slice(&(vals.len() as u32).to_le_bytes());
+    for &v in vals {
+        buf.push(0x10);
+        buf.extend_from_slice(&v.to_be_bytes());
+    }
+    fdb::exec::xxh3::xxh3_64(&buf)
+}
+
+fn oracle_w14_uniform_walks(
+    g: &Graph,
+    start_v: i64,
+    seed: i64,
+    num_walks: i64,
+    max_steps: i64,
+) -> Vec<Vec<Value>> {
+    let mut adj: HashMap<i64, Vec<i64>> = HashMap::new();
+    for &(u, v, _) in &g.edges {
+        adj.entry(u).or_default().push(v);
+    }
+    let mut out = Vec::with_capacity(num_walks as usize);
+    for walk_id in 1..=num_walks {
+        let mut cur = start_v;
+        let mut path = vec![cur];
+        for step in 0..max_steps {
+            let Some(neighs) = adj.get(&cur) else {
+                break;
+            };
+            let next = neighs
+                .iter()
+                .copied()
+                .min_by_key(|&dst| (oracle_hash64_i64s(&[seed, walk_id, step, dst]), dst))
+                .unwrap();
+            cur = next;
+            path.push(cur);
+        }
+        out.push(vec![Value::Int64(walk_id), i64_list_value(&path)]);
+    }
+    out
+}
+
+fn oracle_w14_weighted_walks(
+    g: &Graph,
+    start_v: i64,
+    seed: i64,
+    num_walks: i64,
+    max_steps: i64,
+) -> Vec<Vec<Value>> {
+    let mut adj: HashMap<i64, Vec<(i64, f64)>> = HashMap::new();
+    for &(u, v, w) in &g.edges {
+        adj.entry(u).or_default().push((v, w));
+    }
+    let mut out = Vec::with_capacity(num_walks as usize);
+    for walk_id in 1..=num_walks {
+        let mut cur = start_v;
+        let mut path = vec![cur];
+        for step in 0..max_steps {
+            let Some(neighs) = adj.get(&cur) else {
+                break;
+            };
+            let next = neighs
+                .iter()
+                .copied()
+                .min_by(|&(d1, w1), &(d2, w2)| {
+                    let s1 = (((oracle_hash64_i64s(&[seed, walk_id, step, d1]) as f64) + 0.5)
+                        / 18_446_744_073_709_551_616.0)
+                        .ln()
+                        / w1;
+                    let s2 = (((oracle_hash64_i64s(&[seed, walk_id, step, d2]) as f64) + 0.5)
+                        / 18_446_744_073_709_551_616.0)
+                        .ln()
+                        / w2;
+                    // ORDER BY score DESC, dst ASC
+                    s2.total_cmp(&s1).then_with(|| d1.cmp(&d2))
+                })
+                .unwrap()
+                .0;
+            cur = next;
+            path.push(cur);
+        }
+        out.push(vec![Value::Int64(walk_id), i64_list_value(&path)]);
+    }
+    out
+}
+
+/// W14: Reproducible uniform random walks (verbatim spec §10.1: 100 walks × 20 steps) AND
+/// weighted Efraimidis–Spirakis random walks via `generate_series`, Mode F recursive
+/// `CROSS JOIN LATERAL (... ORDER BY hash64(...) LIMIT 1)`, and `ARRAY_AGG(v ORDER BY step)`
+/// across all 8 topologies × 3 execution modes.
+#[test]
+fn w14_reproducible_uniform_and_weighted_random_walks() {
+    const W14_UNIFORM_SQL: &str = r#"
+        WITH RECURSIVE walk(walk_id, step, v) AS (
+            SELECT w, 0, CAST($1 AS BIGINT) FROM generate_series(1, 100) AS g(w)
+            UNION ALL
+            SELECT k.walk_id, k.step + 1, nxt.dst
+            FROM walk k
+            CROSS JOIN LATERAL (
+                SELECT e.dst FROM edges e
+                WHERE e.src = k.v
+                ORDER BY hash64($2, k.walk_id, k.step, e.dst), e.dst
+                LIMIT 1
+            ) nxt
+            WHERE k.step < 20
+        )
+        SELECT walk_id, ARRAY_AGG(v ORDER BY step) AS walk FROM walk GROUP BY walk_id
+    "#;
+
+    const W14_WEIGHTED_SQL: &str = r#"
+        WITH RECURSIVE walk(walk_id, step, v) AS (
+            SELECT w, 0, CAST($1 AS BIGINT) FROM generate_series(1, 40) AS g(w)
+            UNION ALL
+            SELECT k.walk_id, k.step + 1, nxt.dst
+            FROM walk k
+            CROSS JOIN LATERAL (
+                SELECT e.dst FROM edges e
+                WHERE e.src = k.v
+                ORDER BY LN((CAST(hash64($2, k.walk_id, k.step, e.dst) AS DOUBLE) + 0.5) / 18446744073709551616.0) / e.w DESC, e.dst
+                LIMIT 1
+            ) nxt
+            WHERE k.step < 12
+        )
+        SELECT walk_id, ARRAY_AGG(v ORDER BY step) AS walk FROM walk GROUP BY walk_id
+    "#;
+
+    let mut any_spilled = false;
+    for mut graph in standard_graphs() {
+        // Assign deterministic varied positive weights so the Efraimidis–Spirakis weighted walks
+        // meaningfully differ from uniform walks on branching vertices.
+        for (idx, edge) in graph.edges.iter_mut().enumerate() {
+            edge.2 = 0.25 + ((idx * 7 + (edge.1 as usize) * 3) % 10) as f64;
+        }
+        let (_dir, db) = open_recursive_graph_db(&graph, "w14");
+
+        // Uniform 100 walks × 20 steps (exact bit-for-bit match against Rust oracle).
+        let expected_uniform = oracle_w14_uniform_walks(&graph, 0, 42, 100, 20);
+        let spilled_u = run_query_matrix_params(
+            &db,
+            &graph.name,
+            "w14_uniform_seed42",
+            W14_UNIFORM_SQL,
+            &[Value::Int64(0), Value::Int64(42)],
+            &expected_uniform,
+        );
+        any_spilled |= spilled_u;
+
+        // Weighted Efraimidis–Spirakis 40 walks × 12 steps (exact bit-for-bit match against Rust oracle).
+        let expected_weighted = oracle_w14_weighted_walks(&graph, 0, 1337, 40, 12);
+        let spilled_w = run_query_matrix_params(
+            &db,
+            &graph.name,
+            "w14_weighted_seed1337",
+            W14_WEIGHTED_SQL,
+            &[Value::Int64(0), Value::Int64(1337)],
+            &expected_weighted,
+        );
+        any_spilled |= spilled_w;
+
+        // Verify seed sensitivity on branching graphs (different seed -> different walk set).
+        if matches!(
+            graph.name.as_str(),
+            "star_15" | "complete_K10" | "erdos_renyi_28_0.22" | "rmat_s5_ef8"
+        ) {
+            let expected_seed99 = oracle_w14_uniform_walks(&graph, 0, 99, 100, 20);
+            assert_ne!(expected_uniform, expected_seed99);
+            let mut s = SqlSession::new(Arc::clone(&db));
+            let rows99 = query_rows(
+                s.execute_params(W14_UNIFORM_SQL, &[Value::Int64(0), Value::Int64(99)])
+                    .unwrap(),
+            );
+            assert_eq!(
+                canonicalize_multiset(&rows99),
+                canonicalize_multiset(&expected_seed99)
+            );
+            assert_eq!(db.memory_manager().used_bytes(), 0);
+            assert_eq!(db.spill_manager().active_file_count(), 0);
+        }
+    }
+    assert!(
+        any_spilled,
+        "expected tight-memory W14 execution to spill on at least one topology"
+    );
+}

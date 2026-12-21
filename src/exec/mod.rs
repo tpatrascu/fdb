@@ -11,6 +11,7 @@ pub(crate) mod profile;
 pub(crate) mod selection;
 pub mod spill;
 pub mod vec_expr;
+pub mod xxh3;
 
 use std::collections::VecDeque;
 use std::ops::Range;

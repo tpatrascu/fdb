@@ -36,6 +36,13 @@ impl Database {
             columns,
         };
         schema.validate()?;
+        if let Some(col) = schema.columns.iter().find(|c| c.data_type.is_list()) {
+            return Err(Error::Unsupported(format!(
+                "persisted array column '{}' ({}) is not yet supported",
+                col.name,
+                col.data_type.name()
+            )));
+        }
 
         // Reject a catalog that cannot hold the new entry before allocating anything. An
         // entry's encoded size does not depend on its root page, so a provisional handle
@@ -152,6 +159,13 @@ impl Database {
             columns,
         };
         schema.validate()?;
+        if let Some(col) = schema.columns.iter().find(|c| c.data_type.is_list()) {
+            return Err(Error::Unsupported(format!(
+                "persisted array column '{}' ({}) is not yet supported",
+                col.name,
+                col.data_type.name()
+            )));
+        }
 
         let mut index_defs = Vec::with_capacity(index_specs.len());
         let mut saw_primary = false;
@@ -519,6 +533,13 @@ impl Database {
     /// Schema evolution: append a new column (with optional default value) and increment `schema_version`.
     /// Existing PAX leaf pages remain readable without eager rewrite and upgrade lazily on write/vacuum.
     pub fn alter_table_add_column(&self, table_id: TableId, col: ColumnDef) -> Result<u32> {
+        if col.data_type.is_list() {
+            return Err(Error::Unsupported(format!(
+                "persisted array column '{}' ({}) is not yet supported",
+                col.name,
+                col.data_type.name()
+            )));
+        }
         let _checkpoint = self.checkpoint_gate.read().unwrap();
         let _commit_order = self.commit_ddl_gate.write().unwrap();
         let _persist = self.catalog_persist_lock.lock().unwrap();

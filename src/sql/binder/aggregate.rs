@@ -35,12 +35,33 @@ fn remap_post_agg_set_expr(
     match se {
         BoundSetExpr::Select(s) => {
             if let Some(ref mut from) = s.from {
-                if let BoundSource::Derived(ref mut sub) = from.base.source {
-                    remap_post_agg_subquery_depth1(sub, group_by, target_depth)?;
+                match &mut from.base.source {
+                    BoundSource::Derived(sub) => {
+                        remap_post_agg_subquery_depth1(sub, group_by, target_depth)?;
+                    }
+                    BoundSource::TableFunc { args, .. } => {
+                        for arg in args {
+                            remap_post_agg_hir_expr(arg, group_by, target_depth)?;
+                        }
+                    }
+                    _ => {}
                 }
                 for j in &mut from.joins {
-                    if let BoundSource::Derived(ref mut sub) = j.right.source {
-                        remap_post_agg_subquery_depth1(sub, group_by, target_depth)?;
+                    let rhs_depth = if j.is_lateral {
+                        target_depth + 1
+                    } else {
+                        target_depth
+                    };
+                    match &mut j.right.source {
+                        BoundSource::Derived(sub) => {
+                            remap_post_agg_subquery_depth1(sub, group_by, rhs_depth)?;
+                        }
+                        BoundSource::TableFunc { args, .. } => {
+                            for arg in args {
+                                remap_post_agg_hir_expr(arg, group_by, rhs_depth)?;
+                            }
+                        }
+                        _ => {}
                     }
                     if let Some(ref mut on) = j.on {
                         remap_post_agg_hir_expr(on, group_by, target_depth)?;
@@ -56,6 +77,9 @@ fn remap_post_agg_set_expr(
             for a in &mut s.aggregates {
                 for arg in &mut a.args {
                     remap_post_agg_hir_expr(arg, group_by, target_depth)?;
+                }
+                for ob in &mut a.order_by {
+                    remap_post_agg_hir_expr(&mut ob.expr, group_by, target_depth)?;
                 }
                 if let Some(ref mut flt) = a.filter {
                     remap_post_agg_hir_expr(flt, group_by, target_depth)?;
@@ -748,18 +772,169 @@ fn bind_post_agg_expr_node(
             expr: inner,
             data_type,
             ..
-        } => Ok(HirExpr::Cast {
-            expr: Box::new(bind_post_agg_expr_inner(
+        } => {
+            let target = sql_data_type_to_fdb(data_type)?;
+            if target.is_list() {
+                let mut cur = inner.as_ref();
+                while let AstExpr::Nested(n) = cur {
+                    cur = n.as_ref();
+                }
+                if let AstExpr::Array(arr) = cur {
+                    let mut elems = Vec::with_capacity(arr.elem.len());
+                    for e in &arr.elem {
+                        elems.push(bind_post_agg_expr_inner(
+                            ctx,
+                            e,
+                            scope,
+                            outer_scopes,
+                            group_by,
+                            aggregates,
+                            allow_windows,
+                        )?);
+                    }
+                    return finalize_array_literal_hir(elems, Some(target));
+                }
+            }
+            Ok(HirExpr::Cast {
+                expr: Box::new(bind_post_agg_expr_inner(
+                    ctx,
+                    inner,
+                    scope,
+                    outer_scopes,
+                    group_by,
+                    aggregates,
+                    allow_windows,
+                )?),
+                target,
+            })
+        }
+        AstExpr::Array(arr) => {
+            let mut elems = Vec::with_capacity(arr.elem.len());
+            for e in &arr.elem {
+                elems.push(bind_post_agg_expr_inner(
+                    ctx,
+                    e,
+                    scope,
+                    outer_scopes,
+                    group_by,
+                    aggregates,
+                    allow_windows,
+                )?);
+            }
+            finalize_array_literal_hir(elems, None)
+        }
+        AstExpr::CompoundFieldAccess { root, access_chain } => {
+            let (mut cur, rest) = if let (
+                AstExpr::Identifier(qual_ident),
+                Some(ast::AccessExpr::Dot(AstExpr::Identifier(col_ident))),
+            ) = (root.as_ref(), access_chain.first())
+            {
+                let qual_expr =
+                    AstExpr::CompoundIdentifier(vec![qual_ident.clone(), col_ident.clone()]);
+                (
+                    bind_post_agg_expr_inner(
+                        ctx,
+                        &qual_expr,
+                        scope,
+                        outer_scopes,
+                        group_by,
+                        aggregates,
+                        allow_windows,
+                    )?,
+                    &access_chain[1..],
+                )
+            } else {
+                (
+                    bind_post_agg_expr_inner(
+                        ctx,
+                        root,
+                        scope,
+                        outer_scopes,
+                        group_by,
+                        aggregates,
+                        allow_windows,
+                    )?,
+                    access_chain.as_slice(),
+                )
+            };
+            for acc in rest {
+                cur = apply_access_expr_hir(cur, acc, |e| {
+                    bind_post_agg_expr_inner(
+                        ctx,
+                        e,
+                        scope,
+                        outer_scopes,
+                        group_by,
+                        aggregates,
+                        allow_windows,
+                    )
+                })?;
+            }
+            Ok(cur)
+        }
+        AstExpr::AnyOp {
+            left,
+            compare_op,
+            right,
+            ..
+        } => {
+            let op = map_quantified_compare_op(compare_op)?;
+            reject_quantified_subquery(right)?;
+            let l = bind_post_agg_expr_inner(
                 ctx,
-                inner,
+                left,
                 scope,
                 outer_scopes,
                 group_by,
                 aggregates,
                 allow_windows,
-            )?),
-            target: sql_data_type_to_fdb(data_type)?,
-        }),
+            )?;
+            let r = bind_post_agg_expr_inner(
+                ctx,
+                right,
+                scope,
+                outer_scopes,
+                group_by,
+                aggregates,
+                allow_windows,
+            )?;
+            validate_quantified_array_rhs(&r)?;
+            Ok(HirExpr::ScalarFunc {
+                func: ScalarFunc::ArrayAny(op),
+                args: vec![l, r],
+            })
+        }
+        AstExpr::AllOp {
+            left,
+            compare_op,
+            right,
+        } => {
+            let op = map_quantified_compare_op(compare_op)?;
+            reject_quantified_subquery(right)?;
+            let l = bind_post_agg_expr_inner(
+                ctx,
+                left,
+                scope,
+                outer_scopes,
+                group_by,
+                aggregates,
+                allow_windows,
+            )?;
+            let r = bind_post_agg_expr_inner(
+                ctx,
+                right,
+                scope,
+                outer_scopes,
+                group_by,
+                aggregates,
+                allow_windows,
+            )?;
+            validate_quantified_array_rhs(&r)?;
+            Ok(HirExpr::ScalarFunc {
+                func: ScalarFunc::ArrayAll(op),
+                args: vec![l, r],
+            })
+        }
         AstExpr::Case {
             operand,
             conditions,
@@ -856,6 +1031,16 @@ fn bind_post_agg_expr_node(
             })
         }
         AstExpr::Function(f) => {
+            if let ast::FunctionArguments::Subquery(sub) = &f.args {
+                let fname = normalize_object_name(&f.name)?;
+                if fname == "array" {
+                    let mut child_outers = outer_scopes.to_vec();
+                    child_outers.push(scope);
+                    let mut bound_sub = bind_query_ctx(ctx, sub, &child_outers)?;
+                    remap_post_agg_subquery_depth1(&mut bound_sub, group_by, 1)?;
+                    return wrap_array_subquery_hir(bound_sub);
+                }
+            }
             let raw_args = extract_function_args(&f.args)?;
             let func = resolve_scalar_func(f, raw_args.len())?;
             let mut args = Vec::with_capacity(raw_args.len());
@@ -882,7 +1067,17 @@ fn bind_post_agg_expr_node(
 pub(super) fn is_aggregate_func_name(name: &str) -> bool {
     matches!(
         name,
-        "count" | "sum" | "avg" | "min" | "max" | "arg_min" | "min_by" | "arg_max" | "max_by"
+        "count"
+            | "sum"
+            | "avg"
+            | "min"
+            | "max"
+            | "arg_min"
+            | "min_by"
+            | "arg_max"
+            | "max_by"
+            | "array_agg"
+            | "string_agg"
     )
 }
 
@@ -936,6 +1131,129 @@ fn try_bind_aggregate(
         list.duplicate_treatment,
         Some(ast::DuplicateTreatment::Distinct)
     );
+    let mut raw_order_by: Vec<&ast::OrderByExpr> = Vec::new();
+    for clause in &list.clauses {
+        match clause {
+            ast::FunctionArgumentClause::OrderBy(obs) => {
+                raw_order_by.extend(obs.iter());
+            }
+            other => {
+                return Err(Error::SqlPlan(format!(
+                    "unsupported clause in aggregate {name}: {other}"
+                )));
+            }
+        }
+    }
+    if !raw_order_by.is_empty() && !matches!(name.as_str(), "array_agg" | "string_agg") {
+        return Err(Error::SqlPlan(format!(
+            "ORDER BY inside aggregate is only supported for ARRAY_AGG and STRING_AGG, not {name}"
+        )));
+    }
+    let mut order_by = Vec::with_capacity(raw_order_by.len());
+    for ob in raw_order_by {
+        if ob.with_fill.is_some() {
+            return Err(Error::SqlPlan(
+                "ORDER BY ... WITH FILL is not supported".into(),
+            ));
+        }
+        if expr_contains_aggregate(&ob.expr) {
+            return Err(Error::SqlPlan(
+                "nested aggregate functions are not allowed inside aggregate ORDER BY".into(),
+            ));
+        }
+        if expr_contains_window(&ob.expr) {
+            return Err(Error::SqlPlan(
+                "window functions are not allowed inside aggregate ORDER BY".into(),
+            ));
+        }
+        let expr = bind_hir_expr(ctx, &ob.expr, scope, outer_scopes, ExprFlags::FILTER)?;
+        let asc = !matches!(ob.options.sort, Some(ast::OrderBySort::Desc));
+        let nulls_first = ob.options.nulls_first.unwrap_or(!asc);
+        order_by.push(HirOrderBy {
+            expr,
+            asc,
+            nulls_first,
+        });
+    }
+
+    if name == "array_agg" {
+        if list.args.len() != 1 {
+            return Err(Error::SqlPlan(format!(
+                "ARRAY_AGG expects 1 argument, got {}",
+                list.args.len()
+            )));
+        }
+        let arg_expr = match &list.args[0] {
+            ast::FunctionArg::Unnamed(ast::FunctionArgExpr::Expr(e)) => {
+                bind_hir_expr(ctx, e, scope, outer_scopes, ExprFlags::FILTER)?
+            }
+            other => {
+                return Err(Error::SqlPlan(format!(
+                    "unsupported argument in ARRAY_AGG: {other}"
+                )));
+            }
+        };
+        if matches!(arg_expr.inferred_expr_type(), Some(ExprType::Duration)) {
+            return Err(Error::SqlPlan(
+                "INTERVAL values are not supported in ARRAY_AGG".into(),
+            ));
+        }
+        let elem_ty = arg_expr.inferred_type().ok_or_else(|| {
+            Error::SqlPlan(
+                "cannot determine element type of untyped NULL in ARRAY_AGG; add an explicit CAST"
+                    .into(),
+            )
+        })?;
+        let output_type = DataType::list_of(elem_ty)?;
+        return Ok(Some(HirAggregate {
+            kind: AggKind::ArrayAgg,
+            args: vec![arg_expr],
+            filter,
+            distinct,
+            order_by,
+            output_type,
+        }));
+    }
+
+    if name == "string_agg" {
+        if list.args.len() != 2 {
+            return Err(Error::SqlPlan(format!(
+                "STRING_AGG expects 2 arguments (value, separator), got {}",
+                list.args.len()
+            )));
+        }
+        let mut bound_args = Vec::with_capacity(2);
+        for arg in &list.args {
+            match arg {
+                ast::FunctionArg::Unnamed(ast::FunctionArgExpr::Expr(e)) => {
+                    let bound = bind_hir_expr(ctx, e, scope, outer_scopes, ExprFlags::FILTER)?;
+                    if let Some(et) = bound.inferred_expr_type()
+                        && et != ExprType::Value(DataType::VarChar)
+                    {
+                        return Err(Error::SqlPlan(format!(
+                            "STRING_AGG expects VARCHAR arguments, got {}",
+                            et.name()
+                        )));
+                    }
+                    bound_args.push(bound);
+                }
+                other => {
+                    return Err(Error::SqlPlan(format!(
+                        "unsupported argument in STRING_AGG: {other}"
+                    )));
+                }
+            }
+        }
+        return Ok(Some(HirAggregate {
+            kind: AggKind::StringAgg,
+            args: bound_args,
+            filter,
+            distinct,
+            order_by,
+            output_type: DataType::VarChar,
+        }));
+    }
+
     if matches!(name.as_str(), "arg_min" | "min_by" | "arg_max" | "max_by") {
         if distinct {
             return Err(Error::SqlPlan(format!(
@@ -978,6 +1296,7 @@ fn try_bind_aggregate(
             args: bound_args,
             filter,
             distinct: false,
+            order_by: Vec::new(),
             output_type,
         }));
     }
@@ -1002,6 +1321,7 @@ fn try_bind_aggregate(
                 args: Vec::new(),
                 filter,
                 distinct: false,
+                order_by: Vec::new(),
                 output_type: DataType::Int64,
             }));
         }
@@ -1037,6 +1357,7 @@ fn try_bind_aggregate(
         args: vec![arg_expr],
         filter,
         distinct,
+        order_by: Vec::new(),
         output_type,
     }))
 }

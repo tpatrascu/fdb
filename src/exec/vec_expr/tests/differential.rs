@@ -94,6 +94,18 @@ fn samples(data_type: DataType) -> Vec<Value> {
             .into_iter()
             .map(|b| Value::VarBytes(b.to_vec()))
             .collect(),
+        DataType::List { elem, depth } => vec![
+            Value::List {
+                elem,
+                depth,
+                values: Vec::new(),
+            },
+            Value::List {
+                elem,
+                depth,
+                values: vec![Value::Null],
+            },
+        ],
     };
     values.push(Value::Null);
     values
@@ -1103,5 +1115,400 @@ fn math_functions_and_greatest_least_scalar_vector_parity() {
             &i64_u64_rows,
             &[],
         );
+    }
+}
+
+#[test]
+fn array_operators_functions_casts_and_quantified_3vl_scalar_vector_parity() {
+    use crate::types::ScalarType;
+    use std::num::NonZeroU8;
+
+    let list_i64 = DataType::list(ScalarType::Int64, 1).unwrap();
+    let list_i32 = DataType::list(ScalarType::Int32, 1).unwrap();
+    let list_f64 = DataType::list(ScalarType::Float64, 1).unwrap();
+    let list_str = DataType::list(ScalarType::VarChar, 1).unwrap();
+    let list_i64_2d = DataType::list(ScalarType::Int64, 2).unwrap();
+
+    let mk_i64 = |vals: Vec<Option<i64>>| Value::List {
+        elem: ScalarType::Int64,
+        depth: NonZeroU8::new(1).unwrap(),
+        values: vals
+            .into_iter()
+            .map(|o| o.map_or(Value::Null, Value::Int64))
+            .collect(),
+    };
+    let mk_i32 = |vals: Vec<Option<i32>>| Value::List {
+        elem: ScalarType::Int32,
+        depth: NonZeroU8::new(1).unwrap(),
+        values: vals
+            .into_iter()
+            .map(|o| o.map_or(Value::Null, Value::Int32))
+            .collect(),
+    };
+    let mk_str = |vals: Vec<Option<&str>>| Value::List {
+        elem: ScalarType::VarChar,
+        depth: NonZeroU8::new(1).unwrap(),
+        values: vals
+            .into_iter()
+            .map(|o| o.map_or(Value::Null, |s| Value::VarChar(s.to_string())))
+            .collect(),
+    };
+    let mk_2d = |rows: Vec<Option<Vec<Option<i64>>>>| Value::List {
+        elem: ScalarType::Int64,
+        depth: NonZeroU8::new(2).unwrap(),
+        values: rows
+            .into_iter()
+            .map(|r| r.map_or(Value::Null, &mk_i64))
+            .collect(),
+    };
+
+    // 1. 1-D Int64 array comparisons, concat/append/prepend, index/slice, search, set ops, ANY/ALL.
+    let schema = [
+        ("a", list_i64, true),
+        ("b", list_i64, true),
+        ("x", DataType::Int64, true),
+        ("i", DataType::Int64, true),
+        ("j", DataType::Int64, true),
+        ("c", list_i32, true),
+    ];
+    let rows = vec![
+        vec![
+            mk_i64(vec![Some(1), Some(2), Some(3)]),
+            mk_i64(vec![Some(2), Some(3)]),
+            Value::Int64(2),
+            Value::Int64(1),
+            Value::Int64(2),
+            mk_i32(vec![Some(10), Some(20)]),
+        ],
+        vec![
+            mk_i64(vec![Some(1), None, Some(3)]),
+            mk_i64(vec![Some(1), None, Some(3)]),
+            Value::Int64(2),
+            Value::Int64(2),
+            Value::Int64(5),
+            mk_i32(vec![Some(1), None]),
+        ],
+        vec![
+            mk_i64(vec![]),
+            mk_i64(vec![Some(1)]),
+            Value::Int64(1),
+            Value::Int64(0),
+            Value::Int64(1),
+            mk_i32(vec![]),
+        ],
+        vec![
+            mk_i64(vec![Some(1), None]),
+            mk_i64(vec![None]),
+            Value::Null,
+            Value::Int64(-1),
+            Value::Int64(2),
+            Value::Null,
+        ],
+        vec![
+            Value::Null,
+            mk_i64(vec![Some(1), Some(2)]),
+            Value::Int64(1),
+            Value::Int64(2),
+            Value::Null,
+            mk_i32(vec![Some(5)]),
+        ],
+        vec![
+            mk_i64(vec![Some(5), Some(5), Some(1)]),
+            Value::Null,
+            Value::Int64(5),
+            Value::Null,
+            Value::Int64(3),
+            mk_i32(vec![Some(5)]),
+        ],
+    ];
+
+    let ca = col(0, "a", list_i64);
+    let cb = col(1, "b", list_i64);
+    let cx = col(2, "x", DataType::Int64);
+    let ci = col(3, "i", DataType::Int64);
+    let cj = col(4, "j", DataType::Int64);
+    let cc = col(5, "c", list_i32);
+
+    // Comparisons across List<Int64> x List<Int64> and List<Int64> x List<Int32>
+    for op in COMPARISONS {
+        assert_scalar_vec_equiv(&binary(ca.clone(), op, cb.clone()), &schema, &rows, &[]);
+        assert_scalar_vec_equiv(&binary(ca.clone(), op, cc.clone()), &schema, &rows, &[]);
+    }
+
+    // MakeArray, ArrayCat, ArrayAppend, ArrayPrepend, Index, Slice, Cardinality, Length, Position, Contains, Set ops
+    let array_exprs = vec![
+        function(
+            ScalarFunc::MakeArray(list_i64),
+            vec![cx.clone(), ci.clone(), cj.clone()],
+        ),
+        function(ScalarFunc::ArrayCat, vec![ca.clone(), cb.clone()]),
+        function(ScalarFunc::ArrayCat, vec![ca.clone(), cc.clone()]),
+        function(ScalarFunc::ArrayAppend, vec![ca.clone(), cx.clone()]),
+        function(ScalarFunc::ArrayPrepend, vec![cx.clone(), ca.clone()]),
+        function(ScalarFunc::ArrayIndex, vec![ca.clone(), ci.clone()]),
+        function(
+            ScalarFunc::ArraySlice,
+            vec![ca.clone(), ci.clone(), cj.clone()],
+        ),
+        function(ScalarFunc::Cardinality, vec![ca.clone()]),
+        function(ScalarFunc::ArrayLength, vec![ca.clone(), ci.clone()]),
+        function(ScalarFunc::ArrayPosition, vec![ca.clone(), cx.clone()]),
+        function(ScalarFunc::ArrayContains, vec![ca.clone(), cx.clone()]),
+        function(ScalarFunc::ArrayContainsAll, vec![ca.clone(), cb.clone()]),
+        function(ScalarFunc::ArrayContainedBy, vec![ca.clone(), cb.clone()]),
+        function(ScalarFunc::ArrayOverlap, vec![ca.clone(), cb.clone()]),
+        BoundExpr::Cast {
+            expr: Box::new(ca.clone()),
+            target: list_f64,
+        },
+        BoundExpr::Cast {
+            expr: Box::new(cc.clone()),
+            target: list_i64,
+        },
+    ];
+    for expr in &array_exprs {
+        assert_scalar_vec_equiv(expr, &schema, &rows, &[]);
+    }
+
+    // Quantified ANY / ALL across all 6 relational operators (both scalar & column LHS, plus empty & NULL elements).
+    for op in [
+        BinaryOp::Eq,
+        BinaryOp::Ne,
+        BinaryOp::Lt,
+        BinaryOp::Le,
+        BinaryOp::Gt,
+        BinaryOp::Ge,
+    ] {
+        for q in [ScalarFunc::ArrayAny(op), ScalarFunc::ArrayAll(op)] {
+            assert_scalar_vec_equiv(
+                &function(q, vec![cx.clone(), ca.clone()]),
+                &schema,
+                &rows,
+                &[],
+            );
+            assert_scalar_vec_equiv(
+                &function(q, vec![BoundExpr::Literal(Value::Int64(2)), ca.clone()]),
+                &schema,
+                &rows,
+                &[],
+            );
+            assert_scalar_vec_equiv(
+                &function(q, vec![BoundExpr::Literal(Value::Null), ca.clone()]),
+                &schema,
+                &rows,
+                &[],
+            );
+            assert_scalar_vec_equiv(
+                &function(q, vec![cx.clone(), cc.clone()]),
+                &schema,
+                &rows,
+                &[],
+            );
+        }
+    }
+
+    // 2. VarChar arrays & nested 2-D arrays (chained subscript, cardinality, array_length dim 1/2, append/prepend/cat).
+    let nested_schema = [
+        ("m", list_i64_2d, true),
+        ("row_arr", list_i64, true),
+        ("s", list_str, true),
+        ("sv", DataType::VarChar, true),
+        ("raw", DataType::VarChar, true),
+    ];
+    let nested_rows = vec![
+        vec![
+            mk_2d(vec![
+                Some(vec![Some(1), Some(2)]),
+                Some(vec![Some(3), None]),
+            ]),
+            mk_i64(vec![Some(9), Some(10)]),
+            mk_str(vec![Some("alpha"), None, Some("gamma")]),
+            Value::VarChar("alpha".into()),
+            Value::VarChar("{{1,2},{3,NULL}}".into()),
+        ],
+        vec![
+            mk_2d(vec![None, Some(vec![])]),
+            Value::Null,
+            mk_str(vec![]),
+            Value::VarChar("zzz".into()),
+            Value::VarChar("{}".into()),
+        ],
+        vec![
+            Value::Null,
+            mk_i64(vec![Some(42)]),
+            Value::Null,
+            Value::Null,
+            Value::Null,
+        ],
+    ];
+    let cm = col(0, "m", list_i64_2d);
+    let cr = col(1, "row_arr", list_i64);
+    let cs = col(2, "s", list_str);
+    let csv = col(3, "sv", DataType::VarChar);
+    let craw = col(4, "raw", DataType::VarChar);
+
+    let nested_exprs = vec![
+        function(ScalarFunc::Cardinality, vec![cm.clone()]),
+        function(
+            ScalarFunc::ArrayLength,
+            vec![cm.clone(), BoundExpr::Literal(Value::Int64(1))],
+        ),
+        function(
+            ScalarFunc::ArrayLength,
+            vec![cm.clone(), BoundExpr::Literal(Value::Int64(2))],
+        ),
+        function(
+            ScalarFunc::ArrayIndex,
+            vec![
+                function(
+                    ScalarFunc::ArrayIndex,
+                    vec![cm.clone(), BoundExpr::Literal(Value::Int64(1))],
+                ),
+                BoundExpr::Literal(Value::Int64(2)),
+            ],
+        ),
+        function(ScalarFunc::ArrayAppend, vec![cm.clone(), cr.clone()]),
+        function(ScalarFunc::ArrayPrepend, vec![cr.clone(), cm.clone()]),
+        function(ScalarFunc::ArrayCat, vec![cm.clone(), cm.clone()]),
+        function(ScalarFunc::ArrayAppend, vec![cs.clone(), csv.clone()]),
+        function(
+            ScalarFunc::ArrayAny(BinaryOp::Eq),
+            vec![csv.clone(), cs.clone()],
+        ),
+        function(
+            ScalarFunc::ArrayAll(BinaryOp::Ne),
+            vec![csv.clone(), cs.clone()],
+        ),
+        BoundExpr::Cast {
+            expr: Box::new(craw),
+            target: list_i64_2d,
+        },
+    ];
+    for expr in &nested_exprs {
+        assert_scalar_vec_equiv(expr, &nested_schema, &nested_rows, &[]);
+    }
+}
+
+#[test]
+fn hash64_scalar_vector_parity_across_numeric_string_list_and_null_types() {
+    use crate::types::ScalarType;
+
+    let list_i64 = DataType::list(ScalarType::Int64, 1).unwrap();
+    let list_f64 = DataType::list(ScalarType::Float64, 1).unwrap();
+    let mk_i64 = |xs: Vec<Option<i64>>| Value::List {
+        elem: ScalarType::Int64,
+        depth: std::num::NonZeroU8::new(1).unwrap(),
+        values: xs
+            .into_iter()
+            .map(|x| x.map_or(Value::Null, Value::Int64))
+            .collect(),
+    };
+    let mk_f64 = |xs: Vec<Option<f64>>| Value::List {
+        elem: ScalarType::Float64,
+        depth: std::num::NonZeroU8::new(1).unwrap(),
+        values: xs
+            .into_iter()
+            .map(|x| x.map_or(Value::Null, Value::Float64))
+            .collect(),
+    };
+
+    let schema = [
+        ("i32", DataType::Int32, true),
+        ("i64", DataType::Int64, true),
+        ("u64", DataType::UInt64, true),
+        ("f32", DataType::Float32, true),
+        ("f64", DataType::Float64, true),
+        ("s", DataType::VarChar, true),
+        ("b", DataType::Bool, true),
+        ("li", list_i64, true),
+        ("lf", list_f64, true),
+    ];
+    let rows = vec![
+        vec![
+            Value::Int32(0),
+            Value::Int64(0),
+            Value::UInt64(0),
+            Value::Float32(0.0),
+            Value::Float64(-0.0),
+            Value::VarChar("".into()),
+            Value::Bool(false),
+            mk_i64(vec![]),
+            mk_f64(vec![]),
+        ],
+        vec![
+            Value::Int32(3),
+            Value::Int64(3),
+            Value::UInt64(3),
+            Value::Float32(3.0),
+            Value::Float64(3.0),
+            Value::VarChar("3".into()),
+            Value::Bool(true),
+            mk_i64(vec![Some(3), None]),
+            mk_f64(vec![Some(3.0), None]),
+        ],
+        vec![
+            Value::Int32(i32::MIN),
+            Value::Int64(i64::MAX),
+            Value::UInt64(u64::MAX),
+            Value::Float32(f32::NAN),
+            Value::Float64(f64::INFINITY),
+            Value::VarChar("hello world! long string > 12 bytes".into()),
+            Value::Null,
+            mk_i64(vec![Some(-1), Some(42)]),
+            mk_f64(vec![Some(-1.0), Some(f64::NAN)]),
+        ],
+        vec![
+            Value::Null,
+            Value::Null,
+            Value::UInt64((i64::MAX as u64) + 1),
+            Value::Float32(f32::NEG_INFINITY),
+            Value::Float64(f64::NAN),
+            Value::Null,
+            Value::Bool(false),
+            Value::Null,
+            Value::Null,
+        ],
+    ];
+
+    // Single-arg across every column type (including sliced batches)
+    for (idx, (name, dt, _)) in schema.iter().enumerate() {
+        let expr = function(ScalarFunc::Hash64, vec![col(idx, name, *dt)]);
+        assert_scalar_vec_equiv(&expr, &schema, &rows, &[]);
+        assert_sliced_scalar_vec_equiv(&expr, &schema, &rows);
+    }
+
+    // Multi-arg combinations mixing scalar literals, integer fast-lanes, floats, strings, lists, NULLs
+    let multi_exprs = [
+        function(
+            ScalarFunc::Hash64,
+            vec![
+                BoundExpr::Literal(Value::Int64(12345)),
+                col(1, "i64", DataType::Int64),
+                col(2, "u64", DataType::UInt64),
+                col(0, "i32", DataType::Int32),
+            ],
+        ),
+        function(
+            ScalarFunc::Hash64,
+            vec![
+                col(1, "i64", DataType::Int64),
+                col(4, "f64", DataType::Float64),
+                col(5, "s", DataType::VarChar),
+                col(7, "li", list_i64),
+            ],
+        ),
+        function(
+            ScalarFunc::Hash64,
+            vec![
+                BoundExpr::Literal(Value::Null),
+                col(3, "f32", DataType::Float32),
+                col(6, "b", DataType::Bool),
+                col(8, "lf", list_f64),
+            ],
+        ),
+    ];
+    for expr in &multi_exprs {
+        assert_scalar_vec_equiv(expr, &schema, &rows, &[]);
+        assert_sliced_scalar_vec_equiv(expr, &schema, &rows);
     }
 }

@@ -1036,6 +1036,50 @@ impl<'a> PhysicalLowerer<'a> {
                     cols.clone(),
                 ))
             }
+            RelNode::TableFunc {
+                input,
+                kind,
+                args,
+                output_cols,
+            } => {
+                let func_output_types: Vec<DataType> = output_cols
+                    .iter()
+                    .map(|&c| self.graph.col_info(c).data_type)
+                    .collect();
+                if let Some(inp) = input {
+                    let (mut stage, mut cols) = self.lower_node(*inp, None)?;
+                    let slots = cols_to_slot_map(&cols);
+                    let vec_args: Vec<VecExpr> = args
+                        .iter()
+                        .map(|a| VecExpr::from_mir(a, &slots, &self.graph.cols))
+                        .collect::<Result<Vec<_>>>()?;
+                    cols.extend_from_slice(output_cols);
+                    let output_schema = self.schema_for_cols(&cols);
+                    stage.ops.push(OpDesc::TableFunc {
+                        kind: *kind,
+                        args: vec_args,
+                        func_output_types,
+                        output_schema,
+                    });
+                    Ok((stage, cols))
+                } else {
+                    let empty_slots = BTreeMap::new();
+                    let bound_args: Vec<BoundExpr> = args
+                        .iter()
+                        .map(|a| a.to_bound_expr(&empty_slots, &self.graph.cols))
+                        .collect::<Result<Vec<_>>>()?;
+                    let output_schema = self.schema_for_cols(output_cols);
+                    Ok((
+                        StreamingStageDesc::from_source(SourceDesc::TableFunc {
+                            kind: *kind,
+                            args: bound_args,
+                            func_output_types,
+                            output_schema,
+                        }),
+                        output_cols.clone(),
+                    ))
+                }
+            }
             RelNode::Scan {
                 table_id,
                 table_name,
@@ -1380,6 +1424,17 @@ impl<'a> PhysicalLowerer<'a> {
                             .and_then(|e| e.inferred_type(&self.graph.cols))
                             .unwrap_or(DataType::VarChar)
                     });
+                    let order_by = a
+                        .order_by
+                        .iter()
+                        .map(|o| {
+                            Ok::<_, Error>(SortKeySpec {
+                                expr: VecExpr::from_mir(&o.expr, &slots, &self.graph.cols)?,
+                                asc: o.asc,
+                                nulls_first: o.nulls_first,
+                            })
+                        })
+                        .collect::<Result<Vec<_>>>()?;
                     vec_aggs.push(VecAggSpec {
                         kind: a.kind,
                         args,
@@ -1387,6 +1442,7 @@ impl<'a> PhysicalLowerer<'a> {
                         distinct: a.distinct,
                         output_type: a.output_type,
                         key_type,
+                        order_by,
                     });
                     out_cols.push(*cid);
                 }
@@ -1806,8 +1862,10 @@ impl<'a> PhysicalLowerer<'a> {
             RelNode::UnionAll { inputs, .. } => inputs
                 .iter()
                 .all(|&i| self.node_is_filtered_or_selective(i)),
-            // Recursive CTEs can expand rows across rounds, so treat them as non-selective.
-            RelNode::RecursiveCte { .. } | RelNode::RecursiveSelfRef { .. } => false,
+            // Recursive CTEs and amplifying table functions can expand rows, so treat as non-selective.
+            RelNode::RecursiveCte { .. }
+            | RelNode::RecursiveSelfRef { .. }
+            | RelNode::TableFunc { .. } => false,
             // Removed by decorrelation before lowering; `lower_node_uncached` rejects it.
             RelNode::Apply { .. } => false,
         }

@@ -44,7 +44,7 @@ For the full IR specification, rewrite rules, DPccp join enumeration, and access
 
 ### 3.1 Data Types & SQL Aliases
 
-Type mapping is implemented in `sql_data_type_to_fdb` ([`src/sql/types.rs`](../src/sql/types.rs)) over the nine storage types defined by `DataType` ([`src/types.rs`](../src/types.rs)).
+Type mapping is implemented in `sql_data_type_to_fdb` ([`src/sql/types.rs`](../src/sql/types.rs)) over the nine scalar types (`ScalarType`) and bounded-depth typed arrays (`DataType::List { elem: ScalarType, depth: NonZeroU8 }`) defined in [`src/types.rs`](../src/types.rs).
 
 | `fdb::DataType` | Accepted SQL Type Names | Arrow Representation | PAX Slot Width | Notes |
 | :--- | :--- | :--- | :--- | :--- |
@@ -57,8 +57,9 @@ Type mapping is implemented in `sql_data_type_to_fdb` ([`src/sql/types.rs`](../s
 | `Timestamp` | `TIMESTAMP`, `DATETIME` | `Timestamp(Microsecond, None)` | 8 bytes (`i64` µs) | Microseconds since Unix epoch (`1970-01-01 00:00:00 UTC`); precision/timezone modifiers are ignored |
 | `VarChar` | `VARCHAR`, `TEXT`, `STRING`, `CHAR`, `CHARACTER`, `CHARACTER VARYING`, `CHAR VARYING`, `NVARCHAR` | `Utf8View` | 16 bytes (`ByteView`) | Unbounded UTF-8; length modifiers like `VARCHAR(64)` are parsed and ignored |
 | `VarBytes` | `VARBINARY`, `BINARY`, `BYTEA`, `BLOB`, `BYTES`, `VARBYTES` | `BinaryView` | 16 bytes (`ByteView`) | Arbitrary byte slices; supports hex literals `X'deadbeef'` |
+| `List { elem, depth }` | `T[]`, `T[][]` (depth `1..=4`), `T ARRAY` | Nested Arrow `List` (`i32` offsets, depth `1..=4`) | Query/spill only (persisted columns planned for G4.4) | Homogeneous typed arrays with nullable elements; bounded by `MAX_LIST_DEPTH = 4` and `MAX_ARRAY_ELEMENTS = 1 << 24` elements per value |
 
-> **SQL types not supported:** `DECIMAL` / `NUMERIC`, `DATE`, `TIME`, stored `INTERVAL`, `UUID`, `JSON` / `JSONB`, arrays, enums, and composite types are rejected at bind time with `Error::SqlPlan`.
+> **SQL types not supported:** `DECIMAL` / `NUMERIC`, `DATE`, `TIME`, stored `INTERVAL`, `UUID`, `JSON` / `JSONB`, arrays nested beyond depth `4`, persisted base-table array columns (`CREATE TABLE` / `ALTER TABLE` / `CREATE INDEX`, planned for G4.4), enums, and composite types are rejected at bind time with `Error::SqlPlan`.
 
 ### 3.2 Literals & Positional Parameters
 
@@ -74,6 +75,9 @@ Literal binding is implemented in `bind_literal_value_hir` and `bind_hir_expr_in
 | `'hello'` | `Value::VarChar` (`VARCHAR`) | Single-quoted string; escape a single quote with `''` |
 | `X'deadbeef'`, `x'0102'` | `Value::VarBytes` (`VARBYTES`) | Hex string literal; must contain an even number of ASCII hex digits (optional `0x`/`0X` prefix also accepted by `decode_hex_bytes`) |
 | `TIMESTAMP '2026-05-01 12:30:00'`, `INT '42'` | Coerced via `coerce_value` | Any supported SQL type name followed by a string literal (`AstExpr::TypedString`) |
+| `ARRAY[1, 2, NULL]`, `ARRAY[]::BIGINT[]` | `Value::List` (`List { elem, depth }`) | Homogeneous array literal up to depth `4`; an untyped empty `ARRAY[]` must be explicitly cast (`ARRAY[]::T[]`) |
+| `'{1,2,NULL}'::BIGINT[]`, `'{{1,2},{3,NULL}}'::BIGINT[][]` | `Value::List` (`List { elem, depth }`) | PostgreSQL array literal string cast via `CAST(VARCHAR AS T[])` |
+| `ARRAY(SELECT expr ...)` | `Value::List` (`List { elem, depth }`) | Single-column array subquery (correlated or uncorrelated); preserves `ORDER BY` and yields an empty array `[]` when the subquery returns 0 rows |
 | `$1`, `$2`, ... | `BoundExpr::Param { index }` | 1-based PostgreSQL positional parameters for `execute_params` / `execute_prepared`. `?`, `$0`, and named parameters (`:name`) are rejected with `Error::SqlParse`. |
 
 ### 3.3 Identifiers, Case Folding & System Columns
@@ -168,6 +172,7 @@ Specific conversion rules:
   - Numeric timezone offsets (such as `+02:00`) are not supported; only an optional trailing `Z`/`z` is accepted.
 - **`TIMESTAMP` to `VARCHAR` (`format_timestamp_micros`):** Formats as `YYYY-MM-DD HH:MM:SS` when sub-second microseconds are `0`, or `YYYY-MM-DD HH:MM:SS.ffffff` otherwise.
 - **`VARBYTES` to `VARCHAR`:** `CAST(bytes AS VARCHAR)` validates and decodes UTF-8 (`CAST(X'6869' AS VARCHAR)` → `'hi'`; invalid UTF-8 raises `Error::SqlExec`). In contrast, CLI display, `||`, and `CONCAT` format `VARBYTES` using `format_value` as lowercase hex `\xdeadbeef`.
+- **Array casts (`List` ↔ `List`, `VARCHAR` → `List`, `List` → `VARCHAR`):** `CAST(arr AS T[])` converts elements recursively at matching depth via `coerce_value` (preserving element `NULL`s and enforcing range/overflow checks). `CAST(str AS T[])` parses PostgreSQL `{...}` array syntax (supporting double-quoted elements with `\"` / `\\` escapes, unquoted `NULL`, and nested braces up to depth `4`). `CAST(arr AS VARCHAR)` formats arrays as `{...}`. Casting between mismatched nesting depths raises `Error::SqlPlan` / `Error::SqlExec`.
 
 ```sql
 SELECT
@@ -184,7 +189,7 @@ SELECT
 
 - **`UNION` / `INTERSECT` / `EXCEPT` and `VALUES` (`unify_column_types`, [`src/sql/binder/mod.rs`](../src/sql/binder/mod.rs)):**
   - Untyped `NULL` or parameter positions adopt the other branch's type.
-  - Equal types stay as-is; distinct numeric types promote via `promote_numeric_type`; `TIMESTAMP` + `VARCHAR` unifies to `TIMESTAMP`.
+  - Equal types stay as-is; distinct numeric types promote via `promote_numeric_type`; `TIMESTAMP` + `VARCHAR` unifies to `TIMESTAMP`; matching-depth `List` types unify their element types recursively (e.g., `INT32[]` + `INT64[]` → `INT64[]`).
   - Any other pair fails at bind time with `Error::SqlPlan`. If all rows in a `VALUES` column are untyped `NULL`, its column type defaults to `VARCHAR`.
 - **`CASE` and `COALESCE`:**
   - Binding, logical planning and vector evaluation share the [branch rules](../src/sql/types.rs). Untyped NULLs do not constrain the result. Equal types stay unchanged. `INT32` and `INT64` widen to `INT64`. A float paired with `INT32` or a different float type widens to `FLOAT64`.
@@ -443,25 +448,32 @@ Where `table_factor` and `join_clause` are:
 ```sql
 table_factor :=
     table_or_view_or_cte [[AS] alias [(col_alias [, ...])]]
-  | (query) [[AS] alias [(col_alias [, ...])]]
+  | [LATERAL] (query) [[AS] alias [(col_alias [, ...])]]
+  | [LATERAL] generate_series(start, stop [, step]) [WITH ORDINALITY] [[AS] alias [(col_alias [, ...])]]
+  | [LATERAL] unnest(array_expr [, ...]) [WITH ORDINALITY] [[AS] alias [(col_alias [, ...])]]
 
 join_clause :=
-    [INNER] JOIN table_factor [ON predicate]
-  | LEFT [OUTER] JOIN table_factor [ON predicate]
+    [INNER] JOIN [LATERAL] table_factor [ON predicate]
+  | LEFT [OUTER] JOIN [LATERAL] table_factor [ON predicate]
   | RIGHT [OUTER] JOIN table_factor [ON predicate]
   | FULL [OUTER] JOIN table_factor [ON predicate]
-  | CROSS JOIN table_factor
+  | CROSS JOIN [LATERAL] table_factor
 ```
 
 Key query semantics:
 
 - **CTEs (`WITH`):** A later CTE may reference earlier CTEs in the same `WITH` list. A CTE referenced multiple times is materialized once into a spool (`CteSpool`) and replayed.
-- **Joins:** Supports `INNER JOIN`, `LEFT [OUTER] JOIN`, `RIGHT [OUTER] JOIN`, `FULL [OUTER] JOIN`, `CROSS JOIN`, `ASOF JOIN`, and comma-separated `FROM a, b` (desugared to `CROSS JOIN`). `RIGHT OUTER JOIN` preserves left-to-right `SELECT *` column order and lowers to `Project(B LEFT JOIN A)`. `FULL OUTER JOIN` runs in both in-memory/Grace hash join and in-memory/spilled nested-loop join. Mixing comma-joins with explicit `JOIN` in the same `FROM` clause is rejected.
+- **Joins & `LATERAL`:** Supports `INNER JOIN`, `LEFT [OUTER] JOIN`, `RIGHT [OUTER] JOIN`, `FULL [OUTER] JOIN`, `CROSS JOIN`, `ASOF JOIN`, and comma-separated `FROM a, b` (desugared to `CROSS JOIN`). `RIGHT OUTER JOIN` preserves left-to-right `SELECT *` column order and lowers to `Project(B LEFT JOIN A)`. `FULL OUTER JOIN` runs in both in-memory/Grace hash join and in-memory/spilled nested-loop join. `LATERAL` derived tables and table functions are supported on `INNER`, `CROSS`, `LEFT [OUTER]`, and comma joins (table functions are implicitly lateral and may reference columns from preceding `FROM` items without writing `LATERAL`); `LATERAL` on `RIGHT`, `FULL`, or `ASOF` joins is rejected with `Error::SqlPlan`. Mixing comma-joins with explicit `JOIN` in the same `FROM` clause is rejected.
+- **Table Functions (`generate_series`, `unnest`):**
+  - `generate_series(start, stop [, step])`: Generates an inclusive `INT64` sequence (default `step = 1`, or `-1` only when explicitly specified; empty when `(step > 0 AND start > stop)` or `(step < 0 AND start < stop)`) or a `TIMESTAMP` sequence with an `INTERVAL` step (`step` is required for timestamps). A `0` step raises `Error::SqlExec`; any `NULL` argument yields 0 rows.
+  - `unnest(a1 [, a2 ...])`: Expands one or more array expressions by peeling one nesting level per argument (e.g., `BIGINT[][]` → `BIGINT[]`), zipping multiple arguments position-by-position and padding shorter arrays with `NULL` to the longest argument's length (`NULL` or empty arrays contribute 0 rows).
+  - **`WITH ORDINALITY`:** Appends a 1-based non-null `ordinality: INT64` column to either table function.
 - **Subqueries:** Supported in `WHERE`, `HAVING`, `SELECT`, `INNER JOIN ON`, `LEFT JOIN ON`, and `ORDER BY`:
   - Scalar subqueries `(SELECT ...)` (must return 1 column; returning >1 row at runtime raises `Error::SqlExec`; 0 rows yields `NULL`).
+  - Array subqueries `ARRAY(SELECT ...)` (must return 1 column; preserves `ORDER BY`; 0 rows yields an empty array `[]` of the element type).
   - `[NOT] EXISTS (SELECT ...)`.
   - `expr [NOT] IN (SELECT ...)` (subquery must return 1 column; follows SQL 3VL `NULL` semantics).
-  - Correlated subqueries (including correlated `LIMIT`/`OFFSET` and window subqueries) are decorrelated into set-oriented semi / anti / mark / single joins by [`src/sql/opt/decorrelate.rs`](../src/sql/opt/decorrelate.rs).
+  - Correlated subqueries and `LATERAL` joins (including correlated `LIMIT`/`OFFSET`, window subqueries, and table functions) are decorrelated into set-oriented joins or streaming `TableFunc` operators by [`src/sql/opt/decorrelate.rs`](../src/sql/opt/decorrelate.rs).
 - **`ORDER BY`:** Supports 1-based select-list ordinals (`ORDER BY 1`), output aliases (`ORDER BY total DESC`), and arbitrary expressions (appended as hidden sort keys unless `SELECT DISTINCT`, where every `ORDER BY` expression must appear in the `SELECT` list). Defaults: `ASC` → `NULLS LAST`, `DESC` → `NULLS FIRST`.
 - **`LIMIT` and `OFFSET`:** Accept constant expressions or positional parameters (`$1`). Values are coerced to `INT64`; negative values and `NULL` raise `Error::SqlExec` (`eval_usize_limit`, [`src/exec/pipeline/scan.rs`](../src/exec/pipeline/scan.rs)).
 - **Query and expression safety budgets ([`src/sql/binder/mod.rs`](../src/sql/binder/mod.rs)):** To prevent stack overflow on pathological queries, the binder enforces upfront limits returning `Error::SqlPlan`:
@@ -505,15 +517,18 @@ All scalar expressions are bound in [`src/sql/binder/mod.rs`](../src/sql/binder/
 | Logical AND | `a AND b` | `BOOL` | `BOOL` | 3VL (`FALSE AND NULL` → `FALSE`) | Left-to-right short-circuit |
 | Logical OR | `a OR b` | `BOOL` | `BOOL` | 3VL (`TRUE OR NULL` → `TRUE`) | Left-to-right short-circuit |
 | Logical NOT | `NOT a` | `BOOL` | `BOOL` | `NOT NULL` → `NULL` | |
-| Comparisons | `=`, `!=` / `<>`, `<`, `<=`, `>`, `>=` | Same type, any numeric pair, or `TIMESTAMP` ↔ `VARCHAR` | `BOOL` | `NULL` if either side is `NULL` | Exact `SqlNumber` & IEEE `total_cmp` (see [§4.2](#42-exact-numeric-comparisons--ieee-754-total-ordering)) |
+| Comparisons | `=`, `!=` / `<>`, `<`, `<=`, `>`, `>=` | Same type, any numeric pair, `TIMESTAMP` ↔ `VARCHAR`, or matching-depth compatible `List`s | `BOOL` | `NULL` if either top-level side is `NULL` | Exact `SqlNumber` & IEEE `total_cmp` (see [§4.2](#42-exact-numeric-comparisons--ieee-754-total-ordering)). Arrays compare lexicographically with element `NULL`s equal to `NULL` and sorting after non-`NULL` elements. |
 | Null-safe distinctness | `a IS [NOT] DISTINCT FROM b` | Comparable types | `BOOL` | Never `NULL` (`NULL IS NOT DISTINCT FROM NULL` → `true`) | Uses `sql_compare` when both non-NULL |
 | Null tests | `a IS [NOT] NULL` | Any | `BOOL` | Never `NULL` | |
 | Range check | `x [NOT] BETWEEN lo AND hi` | Comparable types | `BOOL` | 3VL (`(x >= lo) AND (x <= hi)`) | Inclusive endpoints |
 | Membership list | `x [NOT] IN (v1, v2, ...)` | Comparable types | `BOOL` | 3VL (see [§4.5](#45-null-semantics--three-valued-logic-3vl)) | Vectorized `ConstInSet` hash/set probe for constant lists |
 | Pattern match | `s [NOT] LIKE pat`, `s [NOT] ILIKE pat` | `VARCHAR`, `VARCHAR` | `BOOL` | `NULL` if either side is `NULL` | `%` = 0+ chars, `_` = 1 Unicode scalar value, `\` escapes next char (trailing `\` is literal). `ILIKE` uses full Unicode lowercasing for non-ASCII strings. Precompiled linear/KMP matcher in [`src/sql/expr/like.rs`](../src/sql/expr/like.rs). |
-| String concat | `a \|\| b` | Any (formatted via `format_value`) | `VARCHAR` | `NULL` if either side is `NULL` | Formats non-`VARCHAR` operands as text (`\x...` for `VARBYTES`) |
+| Concatenation | `a \|\| b` | `List \|\| List`, `List \|\| elem`, `elem \|\| List`, or any scalars | Unified `List` or `VARCHAR` | For `List \|\| List` / scalars: `NULL` if either side is `NULL`; for `List \|\| elem` / `elem \|\| List`: appending/prepending `NULL` element to a non-null array produces an array containing `NULL`, while a `NULL` array propagates `NULL` | Overloaded: dispatches to `array_cat`, `array_append`, or `array_prepend` when either operand is a `List`, else formats scalars as `VARCHAR` (`\x...` for `VARBYTES`) |
+| Array subscript & slice | `a[i]`, `a[i][j]`, `a[i:j]` | `List`, integer indices | Element type (`a[i]`) or same `List` (`a[i:j]`) | `NULL` if array or index is `NULL`; out-of-bounds `a[i]` returns `NULL` | 1-based indexing. Slices are inclusive (`[i..=j]`), clamped to array bounds, and return `[]` when `i > j`. Subscripts chain up to the array's depth. |
+| Array containment & overlap | `a @> b`, `a <@ b`, `a && b` | Compatible `List` pair | `BOOL` | `NULL` if either top-level array is `NULL` | Set semantics over top-level elements (`@>` = `a` contains all of `b`, `<@` = `a` contained by `b`, `&&` = non-empty intersection); element `NULL` matches element `NULL` |
+| Quantified array comparisons | `e <op> ANY (a)`, `e <op> ALL (a)` (`=`, `<>`, `<`, `<=`, `>`, `>=`) | Comparable scalar/inner-list `e`, `List` `a` | `BOOL` | Full 3VL: `NULL` array → `NULL`; empty array → `FALSE` (`ANY`) / `TRUE` (`ALL`); `NULL` element yields `NULL` unless short-circuited by a `TRUE` (`ANY`) or `FALSE` (`ALL`) | Equivalent to combining `e <op> a[k]` with SQL 3VL `OR` (`ANY`) or `AND` (`ALL`) |
 
-### 6.2 String & Math Scalar Functions
+### 6.2 String, Math, Array, Hash & PRNG Scalar Functions
 
 | Function | Signature / Aliases | Input Types | Return Type | NULL Behavior | Notes |
 | :--- | :--- | :--- | :--- | :--- | :--- |
@@ -532,6 +547,13 @@ All scalar expressions are bound in [`src/sql/binder/mod.rs`](../src/sql/binder/
 | `SIGN` | `SIGN(x)` | Numeric | Same as `x` | `NULL` → `NULL` | Returns `-1`, `0`, or `1` (for `UINT64`, `0` or `1`; for floats, `NaN` → `NaN`, `±0.0` → `0.0`) |
 | `MOD` | `MOD(a, b)` | Numeric | `promote_numeric_type(a, b)` | `NULL` if either arg is `NULL` | Errors on `b = 0`; `i32::MIN % -1` and `i64::MIN % -1` return `0` |
 | `PI` / `DEGREES` / `RADIANS` | `PI()`, `DEGREES(x)`, `RADIANS(x)` | None / Numeric | `FLOAT64` | `NULL` → `NULL` | `std::f64::consts::PI`, `f64::to_degrees`, `f64::to_radians` |
+| `ARRAY_CAT` / `ARRAY_APPEND` / `ARRAY_PREPEND` | `ARRAY_CAT(a, b)`, `ARRAY_APPEND(a, e)`, `ARRAY_PREPEND(e, a)` | Compatible `List` / element | Unified `List` | `ARRAY_CAT` propagates `NULL`; `ARRAY_APPEND`/`ARRAY_PREPEND` propagate `NULL` array and retain `NULL` element | Functional forms of `\|\|`; enforce `MAX_ARRAY_ELEMENTS` |
+| `CARDINALITY` | `CARDINALITY(a)` | `List` | `INT64` | `NULL` → `NULL` | Total leaf element count across all dimensions (returns `0` for empty arrays) |
+| `ARRAY_LENGTH` | `ARRAY_LENGTH(a, dim)` | `List`, integer `dim` | `INT64` | `NULL` if `a` or `dim` is `NULL`, `dim` out of `1..=depth`, or dimension is empty | 1-based length along dimension `dim` |
+| `ARRAY_POSITION` / `ARRAY_CONTAINS` | `ARRAY_POSITION(a, e)`, `ARRAY_CONTAINS(a, e)` | `List`, comparable `e` | `INT64` / `BOOL` | `NULL` array → `NULL`; searching for `NULL` matches `NULL` elements | `ARRAY_POSITION` returns 1-based first match index (or `NULL` if absent); `ARRAY_CONTAINS` returns `BOOL` |
+| `HASH64` | `HASH64(e1 [, e2, ...])` (≥ 1 arg) | Any | `UINT64` (non-null) | Never `NULL`; `NULL` encodes distinctly as `0x00` | Pure-Rust **XXH3-64** (default secret, seed `0`, [`src/exec/xxh3.rs`](../src/exec/xxh3.rs)) over `[arity: u32 LE]` + canonical tagged argument encodings (`SqlNumber` cross-numeric parity: `hash64(3) = hash64(3.0)`, type-tagged non-numeric separation: `hash64(1) <> hash64('1')`, arity-separated tuples). Deterministic across threads and allowed in materialized views. |
+| `RANDOM` | `RANDOM()` | None | `FLOAT64` (non-null) | Never `NULL` | Uniform `f64` in `[0.0, 1.0)` from a statement-scoped SplitMix64 PRNG seeded by session `random_seed` (or entropy when unset). Reproducible with `SET worker_threads = 1` + `setseed(x)` / `SET random_seed = x`; under `worker_threads > 1`, parallel worker draw order is unspecified (prefer `hash64(seed, ...)` for parallel-reproducible sampling). Rejected in materialized views (`Error::ViewNotIncremental`). |
+| `SETSEED` | `SETSEED(x)` | Numeric `x` in `[-1.0, 1.0]` | `NULL` (`INT32`) | `NULL` → `NULL` (no-op) | Validates finite `x ∈ [-1.0, 1.0]`, updates the statement PRNG, and persists `random_seed` in the session upon statement completion. Rejected in materialized views (`Error::ViewNotIncremental`). |
 
 ### 6.3 Conditional Functions & Expressions
 
@@ -575,7 +597,7 @@ FROM trades;
 
 In **Mode F** (fixed point), join two or more branches with either `UNION` or `UNION ALL`. Use the same quantifier throughout. Branches without a self-reference are anchors. Each remaining branch must read the working table exactly once. The combined anchors fix the column types. Cast ambiguous anchors and any step expression that would otherwise widen a column.
 
-Each round reads the previous frontier. `UNION` discovers each full row once, so a cycle stops producing rows when it revisits known vertices. `UNION ALL` preserves multiplicity. Give bag queries a termination condition. Steps may use subqueries over independent relations, including correlated predicates on the current row, and may put the working table on the preserved side of a `LEFT JOIN`. Step `SELECT DISTINCT` is allowed with `UNION`. Use keyed iteration for aggregation, windows, or multiple references within one step.
+Each round reads the previous frontier. `UNION` discovers each full row once, so a cycle stops producing rows when it revisits known vertices. `UNION ALL` preserves multiplicity. Give bag queries a termination condition. Steps may use subqueries over independent relations, including correlated predicates on the current row, `LATERAL` joins with the working table on the left, and table functions (`generate_series`, `unnest`), and may put the working table on the preserved side of a `LEFT JOIN`. Step `SELECT DISTINCT` is allowed with `UNION`. Use keyed iteration for aggregation, windows, or multiple references within one step.
 
 In **Mode I** (keyed iteration), declare one or more output columns with `USING KEY`. This breadth-first search records a level for each reachable vertex.
 
@@ -613,6 +635,8 @@ Aggregate binding is implemented in `try_bind_aggregate` ([`src/sql/binder/aggre
 | `MAX` | `MAX([DISTINCT] expr) [FILTER (WHERE p)]` | Same as `expr` (or `VARCHAR` if untyped) | Ignores `NULL` values | `NULL` | Works on all 9 data types; floats use IEEE `total_cmp` (`+NaN` is largest). |
 | `ARG_MIN` / `MIN_BY` | `ARG_MIN(arg, key) [FILTER (WHERE p)]`, `MIN_BY(arg, key)` | Same as `arg` | Ignores rows where `key` is `NULL` (retains rows with `NULL` `arg`) | `NULL` | Returns `arg` from the row with minimal `key`. Ties on equal `key` break deterministically by choosing the smallest `arg` in SQL total order (`NULL` `arg` last). `DISTINCT` is rejected. |
 | `ARG_MAX` / `MAX_BY` | `ARG_MAX(arg, key) [FILTER (WHERE p)]`, `MAX_BY(arg, key)` | Same as `arg` | Ignores rows where `key` is `NULL` (retains rows with `NULL` `arg`) | `NULL` | Returns `arg` from the row with maximal `key`. Ties break deterministically by smallest `arg` (`NULL` `arg` last). `DISTINCT` is rejected. |
+| `ARRAY_AGG` | `ARRAY_AGG([DISTINCT] expr [ORDER BY ...]) [FILTER (WHERE p)]` | `List` of `expr` type | Retains `NULL` elements (unlike scalar aggregates) | `NULL` | Collects group elements into a typed array (up to `MAX_LIST_DEPTH = 4` and `MAX_ARRAY_ELEMENTS`). With `ORDER BY`, ties break deterministically by ascending value order (`NULL` last). Batch-only (`Error::ViewNotIncremental` in materialized views). |
+| `STRING_AGG` | `STRING_AGG([DISTINCT] expr, sep [ORDER BY ...]) [FILTER (WHERE p)]` | `VARCHAR` | Ignores rows where `expr` or `sep` is `NULL` | `NULL` | Concatenates strings with `sep`. With `ORDER BY`, ties break deterministically by ascending value order. Batch-only (`Error::ViewNotIncremental` in materialized views). |
 
 Additional aggregate rules:
 
@@ -818,7 +842,7 @@ See [TRANSACTIONS.md](TRANSACTIONS.md) and [ERRORS.md](ERRORS.md) for isolation 
 - **Cascading & Async views:** `REFRESH SYNC` views can depend on other `REFRESH SYNC` views (maintained in strict topological order at commit Stage 3); `REFRESH ASYNC` views spawn a background worker tailing `CdcReader` (enabling selective base-table CDC automatically for their transitive source tables under default `CdcCaptureMode::Auto`, and disabling unshared tables automatically when dropped) and can depend on any existing view.
 - **Inspection & streaming:** Inspect plans with `EXPLAIN DBSP <sql>`, query lock-free via `SELECT ... FROM view_name` (`SpineScanSource`), inspect metadata via `SHOW TABLES` / `DESCRIBE`, wait on async catch-up via `Database::wait_for_view_commit_ts`, and subscribe to view deltas via `Database::open_view_cdc_reader` / `open_view_cdc_reader_with_snapshot`.
 
-Constructs that cannot be maintained incrementally (unbounded `ORDER BY` without `LIMIT`, `OFFSET` without `LIMIT`, `_row_id`, query parameters `$1`, scalar subqueries `Join(Single)`, expression-position `Join(Mark)`, `FULL OUTER JOIN`, aggregate `FILTER (WHERE ...)`, `ARG_MIN`/`ARG_MAX`, and `REFRESH SYNC` depending on `REFRESH ASYNC`) are rejected upfront with `Error::ViewNotIncremental`.
+Constructs that cannot be maintained incrementally (unbounded `ORDER BY` without `LIMIT`, `OFFSET` without `LIMIT`, `_row_id`, query parameters `$1`, scalar subqueries `Join(Single)`, expression-position `Join(Mark)`, `FULL OUTER JOIN`, aggregate `FILTER (WHERE ...)`, `ARG_MIN`/`ARG_MAX`, `ARRAY_AGG`/`STRING_AGG`, table functions `generate_series`/`unnest`, non-deterministic `random()`/`setseed()`, and `REFRESH SYNC` depending on `REFRESH ASYNC`) are rejected upfront with `Error::ViewNotIncremental`. Deterministic `hash64(...)` is fully supported inside materialized views.
 
 **Lifecycle:** Creating a view seeds it from a consistent MVCC snapshot at the current `commit_ts`. The view and its contents survive restarts, including crashes. `CHECKPOINT` also saves the state of all views, which shortens the next open. See [Keep views across restarts](DBSP_ZSETS.md#keep-views-across-restarts). A view's output columns are fixed at creation: `ALTER TABLE ADD COLUMN` on a source table preserves existing view bindings and continues maintaining them cleanly.
 
@@ -830,13 +854,13 @@ The SQL binder ([`src/sql/binder/mod.rs`](../src/sql/binder/mod.rs)), IR lowerin
 
 | Category | Unsupported Features |
 | :--- | :--- |
-| **DDL & Constraints** | `CREATE TEMP / TEMPORARY TABLE`; `CREATE VIEW` (non-materialized views); `CREATE TABLE` with table-level `CHECK` or `FOREIGN KEY` constraints; `UNIQUE NULLS NOT DISTINCT`; `DEFERRABLE` / `INITIALLY DEFERRED` / `NOT ENFORCED` constraints; `PRIMARY KEY` / `UNIQUE` / `CREATE INDEX` `INCLUDE (...)`; `ALTER TABLE` operations other than a single `ADD COLUMN` (no `DROP COLUMN`, `RENAME`, `ALTER COLUMN`, or adding constraints via `ALTER TABLE`); `DROP` of multiple objects in one statement; `CREATE INDEX` with non-`BTREE` `USING` methods, `DESC`, `NULLS FIRST`, expressions, operator classes, partial `WHERE` predicates, or `CONCURRENTLY`; `TRUNCATE` modifiers (`RESTART/CONTINUE IDENTITY`, `CASCADE/RESTRICT`, `ONLY`); `CREATE SCHEMA` / multi-schema namespaces; `CREATE SEQUENCE`; triggers; stored procedures. |
+| **DDL & Constraints** | `CREATE TEMP / TEMPORARY TABLE`; persisted base-table array columns (`CREATE TABLE` / `ALTER TABLE` / `CREATE INDEX` on `T[]`, planned for G4.4); `CREATE VIEW` (non-materialized views); `CREATE TABLE` with table-level `CHECK` or `FOREIGN KEY` constraints; `UNIQUE NULLS NOT DISTINCT`; `DEFERRABLE` / `INITIALLY DEFERRED` / `NOT ENFORCED` constraints; `PRIMARY KEY` / `UNIQUE` / `CREATE INDEX` `INCLUDE (...)`; `ALTER TABLE` operations other than a single `ADD COLUMN` (no `DROP COLUMN`, `RENAME`, `ALTER COLUMN`, or adding constraints via `ALTER TABLE`); `DROP` of multiple objects in one statement; `CREATE INDEX` with non-`BTREE` `USING` methods, `DESC`, `NULLS FIRST`, expressions, operator classes, partial `WHERE` predicates, or `CONCURRENTLY`; `TRUNCATE` modifiers (`RESTART/CONTINUE IDENTITY`, `CASCADE/RESTRICT`, `ONLY`); `CREATE SCHEMA` / multi-schema namespaces; `CREATE SEQUENCE`; triggers; stored procedures. |
 | **DML** | Tuple assignments (`SET (a, b) = (1, 2)`); `MERGE`; `COPY`; partial index predicates in `ON CONFLICT (...) WHERE ...`; `ON DUPLICATE KEY UPDATE` (use `ON CONFLICT`); `INSERT` / `UPDATE` / `DELETE` targeting a materialized view. |
-| **Queries & Joins** | Mutual recursion and nonlinear fixed-point branches; `NATURAL JOIN`; `JOIN ... USING (...)`; `LATERAL` derived tables; mixing comma-joins with explicit `JOIN`s; `DISTINCT ON (...)`; `INTERSECT ALL` and `EXCEPT ALL`; `GROUP BY ALL` / `ROLLUP` / `CUBE` / `GROUPING SETS`; `ORDER BY ALL`; table-valued functions, `WITH ORDINALITY`, `TABLESAMPLE`, time-travel / `VERSION`, `PARTITION`, `JSON` paths, `WITH` hints, index directives, and `ONLY`/`*` inheritance modifiers in `FROM`; `SELECT *` / `t.*` in grouped queries; subqueries inside `CROSS JOIN` or non-`INNER`/`LEFT` `JOIN ON`; `FOR UPDATE` / `FOR SHARE` row locking. |
-| **Aggregates & Windows** | Window `FILTER (WHERE ...)`; `IGNORE NULLS` / `RESPECT NULLS`; named `WINDOW w AS (...)` clauses; `DISTINCT` inside window functions or `ARG_MIN`/`ARG_MAX`; `GROUPS` window frames; `NTILE`, `PERCENT_RANK`, `CUME_DIST`, `NTH_VALUE`, `STRING_AGG`, `ARRAY_AGG`, `STDDEV`, `VARIANCE`. |
-| **Expressions & Functions** | Date/time functions (`NOW`, `EXTRACT`, `DATE_TRUNC`); trigonometric/hyperbolic math functions (`SIN`, `COS`, `TAN`, etc.) and `RANDOM`/`SETSEED`; string functions beyond `LOWER`/`UPPER`/`LENGTH`/`SUBSTRING`/`TRIM`/`CONCAT` (no `REPLACE`, `SPLIT_PART`, `POSITION`, `LPAD`/`RPAD`, regex `~`/`SIMILAR TO`); bitwise operators (`&`, `\|`, `^`, `<<`, `>>`); `?` / `:name` parameter placeholders (use `$1`, `$2`, ...); 3+ part compound identifiers (`schema.table.col`). |
+| **Queries & Joins** | Mutual recursion and nonlinear fixed-point branches; `NATURAL JOIN`; `JOIN ... USING (...)`; `RIGHT`/`FULL`/`ASOF JOIN LATERAL`; mixing comma-joins with explicit `JOIN`s; `DISTINCT ON (...)`; `INTERSECT ALL` and `EXCEPT ALL`; `GROUP BY ALL` / `ROLLUP` / `CUBE` / `GROUPING SETS`; `ORDER BY ALL`; table-valued functions other than `generate_series` and `unnest`, `TABLESAMPLE`, time-travel / `VERSION`, `PARTITION`, `JSON` paths, `WITH` hints, index directives, and `ONLY`/`*` inheritance modifiers in `FROM`; `SELECT *` / `t.*` in grouped queries; subqueries inside `CROSS JOIN` or non-`INNER`/`LEFT` `JOIN ON`; `FOR UPDATE` / `FOR SHARE` row locking. |
+| **Aggregates & Windows** | Window `FILTER (WHERE ...)`; `IGNORE NULLS` / `RESPECT NULLS`; named `WINDOW w AS (...)` clauses; `DISTINCT` inside window functions or `ARG_MIN`/`ARG_MAX`; `GROUPS` window frames; `NTILE`, `PERCENT_RANK`, `CUME_DIST`, `NTH_VALUE`, `STDDEV`, `VARIANCE`. |
+| **Expressions & Functions** | Date/time functions (`NOW`, `EXTRACT`, `DATE_TRUNC`); trigonometric/hyperbolic math functions (`SIN`, `COS`, `TAN`, etc.); string functions beyond `LOWER`/`UPPER`/`LENGTH`/`SUBSTRING`/`TRIM`/`CONCAT` (no `REPLACE`, `SPLIT_PART`, `POSITION`, `LPAD`/`RPAD`, regex `~`/`SIMILAR TO`); bitwise operators (`&`, `\|`, `^`, `<<`, `>>`); `?` / `:name` parameter placeholders (use `$1`, `$2`, ...); 3+ part compound identifiers (`schema.table.col`). |
 | **Transactions & `EXPLAIN`** | Nested transactions / `SAVEPOINT` / `RELEASE SAVEPOINT` / `ROLLBACK TO`; DDL, `TRUNCATE`, `VACUUM`, or `CHECKPOINT` inside an open transaction; `EXPLAIN ANALYZE`, `EXPLAIN VERBOSE`, `EXPLAIN QUERY PLAN`, `EXPLAIN ESTIMATE`, `EXPLAIN FORMAT ...`, `EXPLAIN (...)` options, and nested `EXPLAIN`. |
-| **Materialized Views** | Non-incremental constructs (`Error::ViewNotIncremental`): unbounded `ORDER BY` without `LIMIT`, `OFFSET` without `LIMIT`, `_row_id`, query parameters `$1`, scalar subqueries (`Join(Single)`), expression-position mark joins (`Join(Mark)`), `FULL OUTER JOIN`, aggregate `FILTER (WHERE ...)`, `ARG_MIN`/`ARG_MAX`, `REFRESH SYNC` depending on `REFRESH ASYNC`; manual `REFRESH MATERIALIZED VIEW` statement. |
+| **Materialized Views** | Non-incremental constructs (`Error::ViewNotIncremental`): unbounded `ORDER BY` without `LIMIT`, `OFFSET` without `LIMIT`, `_row_id`, query parameters `$1`, scalar subqueries (`Join(Single)`), expression-position mark joins (`Join(Mark)`), `FULL OUTER JOIN`, aggregate `FILTER (WHERE ...)`, `ARG_MIN`/`ARG_MAX`, `ARRAY_AGG`/`STRING_AGG`, table functions (`generate_series`/`unnest`), non-deterministic functions (`random`/`setseed`), `REFRESH SYNC` depending on `REFRESH ASYNC`; manual `REFRESH MATERIALIZED VIEW` statement. |
 
 ---
 

@@ -423,6 +423,7 @@ fn groupby_op_exact_float_retraction_distinct_extrema_and_overflow_non_mutation(
                 distinct: false,
                 output_type: DataType::Int64,
                 key_type: None,
+                order_by: Vec::new(),
             },
             VecAggSpec {
                 kind: AggKind::Sum,
@@ -431,6 +432,7 @@ fn groupby_op_exact_float_retraction_distinct_extrema_and_overflow_non_mutation(
                 distinct: false,
                 output_type: DataType::Int64,
                 key_type: None,
+                order_by: Vec::new(),
             },
             VecAggSpec {
                 kind: AggKind::Sum,
@@ -439,6 +441,7 @@ fn groupby_op_exact_float_retraction_distinct_extrema_and_overflow_non_mutation(
                 distinct: true,
                 output_type: DataType::Int64,
                 key_type: None,
+                order_by: Vec::new(),
             },
             VecAggSpec {
                 kind: AggKind::Min,
@@ -447,6 +450,7 @@ fn groupby_op_exact_float_retraction_distinct_extrema_and_overflow_non_mutation(
                 distinct: false,
                 output_type: DataType::Int64,
                 key_type: None,
+                order_by: Vec::new(),
             },
             VecAggSpec {
                 kind: AggKind::Max,
@@ -455,6 +459,7 @@ fn groupby_op_exact_float_retraction_distinct_extrema_and_overflow_non_mutation(
                 distinct: false,
                 output_type: DataType::Int64,
                 key_type: None,
+                order_by: Vec::new(),
             },
             VecAggSpec {
                 kind: AggKind::Sum,
@@ -463,6 +468,7 @@ fn groupby_op_exact_float_retraction_distinct_extrema_and_overflow_non_mutation(
                 distinct: false,
                 output_type: DataType::Float64,
                 key_type: None,
+                order_by: Vec::new(),
             },
         ],
         &factory,
@@ -595,6 +601,7 @@ fn refused_wide_max_transition_allocates_nothing_and_retries_exactly() {
                 distinct: false,
                 output_type: DataType::VarChar,
                 key_type: None,
+                order_by: Vec::new(),
             }],
             factory,
         )
@@ -673,6 +680,7 @@ fn refused_old_state_lookup_releases_buffered_transitions_and_retries() {
                     distinct: false,
                     output_type: DataType::VarChar,
                     key_type: None,
+                    order_by: Vec::new(),
                 },
                 VecAggSpec {
                     kind: AggKind::CountStar,
@@ -681,6 +689,7 @@ fn refused_old_state_lookup_releases_buffered_transitions_and_retries() {
                     distinct: false,
                     output_type: DataType::Int64,
                     key_type: None,
+                    order_by: Vec::new(),
                 },
             ],
             factory,
@@ -922,6 +931,7 @@ fn dbsp_finalize_refusal_at_each_boundary_keeps_operator_state() {
                     distinct: false,
                     output_type: DataType::VarChar,
                     key_type: None,
+                    order_by: Vec::new(),
                 },
                 VecAggSpec {
                     kind: AggKind::Sum,
@@ -930,6 +940,7 @@ fn dbsp_finalize_refusal_at_each_boundary_keeps_operator_state() {
                     distinct: false,
                     output_type: DataType::Int64,
                     key_type: None,
+                    order_by: Vec::new(),
                 },
                 VecAggSpec {
                     kind: AggKind::CountStar,
@@ -938,6 +949,7 @@ fn dbsp_finalize_refusal_at_each_boundary_keeps_operator_state() {
                     distinct: false,
                     output_type: DataType::Int64,
                     key_type: None,
+                    order_by: Vec::new(),
                 },
             ],
             factory,
@@ -1297,6 +1309,7 @@ fn circuit_initializes_empty_ungrouped_agg_and_transitions_on_insert_delete() {
                     args: Vec::new(),
                     filter: None,
                     distinct: false,
+                    order_by: Vec::new(),
                     output_type: DataType::Int64,
                 },
             ),
@@ -1307,6 +1320,7 @@ fn circuit_initializes_empty_ungrouped_agg_and_transitions_on_insert_delete() {
                     args: vec![MirExpr::Col(c_x)],
                     filter: None,
                     distinct: false,
+                    order_by: Vec::new(),
                     output_type: DataType::Int64,
                 },
             ),
@@ -1789,6 +1803,7 @@ fn f022_hot_prefix_minmax_and_joins_decode_o1_blocks() {
                     distinct: false,
                     output_type: DataType::VarChar,
                     key_type: None,
+                    order_by: Vec::new(),
                 },
                 VecAggSpec {
                     kind: AggKind::Max,
@@ -1801,6 +1816,7 @@ fn f022_hot_prefix_minmax_and_joins_decode_o1_blocks() {
                     distinct: false,
                     output_type: DataType::VarChar,
                     key_type: None,
+                    order_by: Vec::new(),
                 },
             ],
             &factory,

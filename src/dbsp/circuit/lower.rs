@@ -296,6 +296,12 @@ pub fn lower_plan_graph_to_circuit<C: CircuitCatalog + ?Sized>(
                 ops.push(CircuitOp::Empty { output_schema });
                 stream_cols.push(cols.clone());
             }
+            RelNode::TableFunc { .. } => {
+                return Err(Error::ViewNotIncremental(
+                    "table-valued functions (generate_series/unnest) are not supported in materialized views"
+                        .into(),
+                ));
+            }
             RelNode::Filter { input, predicates } => {
                 let inp_sid = node_to_stream[input];
                 let in_cols = stream_cols[inp_sid.0].clone();
@@ -520,6 +526,7 @@ pub fn lower_plan_graph_to_circuit<C: CircuitCatalog + ?Sized>(
                         distinct: a.distinct,
                         output_type: a.output_type,
                         key_type,
+                        order_by: Vec::new(),
                     });
                     out_cids.push(*cid);
                 }

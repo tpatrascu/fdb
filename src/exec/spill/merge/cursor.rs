@@ -12,6 +12,7 @@ enum OwnedColumnReader {
     Timestamp(TimestampMicrosecondArray),
     VarChar(StringViewArray),
     VarBytes(BinaryViewArray),
+    List(arrow_array::ListArray),
 }
 
 impl OwnedColumnReader {
@@ -71,6 +72,12 @@ impl OwnedColumnReader {
                     col.as_any()
                         .downcast_ref::<BinaryViewArray>()
                         .expect("BinaryViewArray")
+                        .clone(),
+                ),
+                Some(DataType::List { .. }) => Self::List(
+                    col.as_any()
+                        .downcast_ref::<arrow_array::ListArray>()
+                        .expect("ListArray")
                         .clone(),
                 ),
                 None => {
@@ -151,6 +158,15 @@ impl OwnedColumnReader {
                 } else {
                     out.push(TAG_NON_NULL);
                     encode_ordered_bytes(a.value(row), out);
+                }
+            }
+            Self::List(a) => {
+                if a.is_null(row) {
+                    out.push(TAG_NULL);
+                } else {
+                    let val = crate::exec::batch::extract_value_at(a, row)
+                        .expect("validated ListArray row");
+                    encode_value(&val, out);
                 }
             }
         }

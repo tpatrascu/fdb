@@ -22,6 +22,8 @@ pub(super) struct DistinctReductionMemory<'a> {
 pub(super) struct AggBatchEval {
     /// Evaluated argument columns (length = `active_rows.len()` if filtered, else input batch len).
     pub(super) args: Vec<ColumnarValue>,
+    /// Evaluated `ORDER BY` expressions for `ARRAY_AGG` / `STRING_AGG`.
+    pub(super) order_vals: Vec<ColumnarValue>,
     /// Active input row indices passing `FILTER`, or `None` when all input rows are active.
     pub(super) active_rows: Option<Vec<usize>>,
 }
@@ -245,6 +247,55 @@ impl HashAggTable {
                             .saturating_add(columnar_payload_bytes(key, row));
                     }
                 }
+                (ColAggAcc::ArrayAgg(state), [arg]) => {
+                    for row in 0..active_n {
+                        let v_bytes = match arg.value_at(row) {
+                            Ok(v) => crate::types::value_heap_bytes(&v),
+                            Err(_) => columnar_payload_bytes(arg, row),
+                        };
+                        let mut ord_bytes = 0usize;
+                        if !state.order_specs.is_empty() {
+                            for ov in &eval.order_vals {
+                                ord_bytes = ord_bytes
+                                    .saturating_add(
+                                        columnar_payload_bytes(ov, row).saturating_mul(2),
+                                    )
+                                    .saturating_add(24);
+                            }
+                            ord_bytes = ord_bytes
+                                .saturating_add(v_bytes.saturating_mul(2))
+                                .saturating_add(24);
+                        }
+                        payload = payload
+                            .saturating_add(size_of::<ArrayAggEntry>())
+                            .saturating_add(v_bytes)
+                            .saturating_add(ord_bytes);
+                    }
+                }
+                (ColAggAcc::StringAgg(state), [arg, sep]) => {
+                    for row in 0..active_n {
+                        let v_bytes = columnar_payload_bytes(arg, row);
+                        let s_bytes = columnar_payload_bytes(sep, row);
+                        let mut ord_bytes = 0usize;
+                        if !state.order_specs.is_empty() {
+                            for ov in &eval.order_vals {
+                                ord_bytes = ord_bytes
+                                    .saturating_add(
+                                        columnar_payload_bytes(ov, row).saturating_mul(2),
+                                    )
+                                    .saturating_add(24);
+                            }
+                            ord_bytes = ord_bytes
+                                .saturating_add(v_bytes.saturating_mul(2))
+                                .saturating_add(24);
+                        }
+                        payload = payload
+                            .saturating_add(size_of::<StringAggEntry>())
+                            .saturating_add(v_bytes)
+                            .saturating_add(s_bytes)
+                            .saturating_add(ord_bytes);
+                    }
+                }
                 _ => {}
             }
         }
@@ -283,11 +334,12 @@ impl HashAggTable {
                     continue;
                 }
                 let args = std::mem::take(&mut eval.args);
+                let order_vals = std::mem::take(&mut eval.order_vals);
                 match &eval.active_rows {
-                    None => acc.update_batch(args, &gids, n)?,
+                    None => acc.update_batch(args, &order_vals, &gids, n)?,
                     Some(active) => {
                         let active_gids: Vec<usize> = active.iter().map(|&r| gids[r]).collect();
-                        acc.update_batch(args, &active_gids, active_n)?;
+                        acc.update_batch(args, &order_vals, &active_gids, active_n)?;
                     }
                 }
             }

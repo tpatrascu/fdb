@@ -1537,5 +1537,6 @@ fn values_slice_to_array(vals: &[Value], dt: DataType) -> Result<ArrayRef> {
             }
             Arc::new(b.finish())
         }
+        dt @ DataType::List { .. } => crate::exec::batch::values_to_arrow_array(vals, dt)?,
     })
 }

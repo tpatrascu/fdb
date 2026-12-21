@@ -332,6 +332,38 @@ pub(super) fn check_ast_query_budget(root: &ast::Query) -> Result<()> {
                 ast::TableFactor::Derived { subquery, .. } => {
                     stack.push((RelRef::Query(subquery), nesting + 1, branches));
                 }
+                ast::TableFactor::Table {
+                    args: Some(tf_args),
+                    ..
+                } => {
+                    for arg in &tf_args.args {
+                        if let ast::FunctionArg::Unnamed(ast::FunctionArgExpr::Expr(e))
+                        | ast::FunctionArg::Named {
+                            arg: ast::FunctionArgExpr::Expr(e),
+                            ..
+                        } = arg
+                        {
+                            check_ast_expr_budget(e)?;
+                        }
+                    }
+                }
+                ast::TableFactor::Function { args, .. } => {
+                    for arg in args {
+                        if let ast::FunctionArg::Unnamed(ast::FunctionArgExpr::Expr(e))
+                        | ast::FunctionArg::Named {
+                            arg: ast::FunctionArgExpr::Expr(e),
+                            ..
+                        } = arg
+                        {
+                            check_ast_expr_budget(e)?;
+                        }
+                    }
+                }
+                ast::TableFactor::UNNEST { array_exprs, .. } => {
+                    for e in array_exprs {
+                        check_ast_expr_budget(e)?;
+                    }
+                }
                 ast::TableFactor::NestedJoin {
                     table_with_joins, ..
                 } => {
@@ -390,9 +422,42 @@ pub(super) fn check_ast_expr_budget(root: &AstExpr) -> Result<()> {
             }
             AstExpr::BinaryOp { left, right, .. }
             | AstExpr::IsDistinctFrom(left, right)
-            | AstExpr::IsNotDistinctFrom(left, right) => {
+            | AstExpr::IsNotDistinctFrom(left, right)
+            | AstExpr::AnyOp { left, right, .. }
+            | AstExpr::AllOp { left, right, .. } => {
                 stack.push((right, depth + 1));
                 stack.push((left, depth + 1));
+            }
+            AstExpr::Array(arr) => {
+                for item in &arr.elem {
+                    stack.push((item, depth + 1));
+                }
+            }
+            AstExpr::CompoundFieldAccess { root, access_chain } => {
+                for acc in access_chain {
+                    match acc {
+                        ast::AccessExpr::Dot(e) => stack.push((e, depth + 1)),
+                        ast::AccessExpr::Subscript(ast::Subscript::Index { index }) => {
+                            stack.push((index, depth + 1));
+                        }
+                        ast::AccessExpr::Subscript(ast::Subscript::Slice {
+                            lower_bound,
+                            upper_bound,
+                            stride,
+                        }) => {
+                            if let Some(s) = stride {
+                                stack.push((s, depth + 1));
+                            }
+                            if let Some(hi) = upper_bound {
+                                stack.push((hi, depth + 1));
+                            }
+                            if let Some(lo) = lower_bound {
+                                stack.push((lo, depth + 1));
+                            }
+                        }
+                    }
+                }
+                stack.push((root, depth + 1));
             }
             AstExpr::Nested(inner)
             | AstExpr::UnaryOp { expr: inner, .. }

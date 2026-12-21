@@ -118,43 +118,66 @@ fn scan_dynamic_join_prefix(full_key: &[u8], num_keys: usize) -> Result<&[u8]> {
             .get(pos)
             .ok_or_else(|| Error::InvalidSchema("truncated join key prefix".into()))?;
         pos += 1;
-        match tag {
-            0x00 => {}
-            0x10..=0x12 => {
-                if pos.checked_add(8).is_none_or(|end| end > full_key.len()) {
-                    return Err(Error::InvalidSchema(
-                        "truncated numeric join key component".into(),
-                    ));
-                }
-                pos += 8;
-            }
-            0x20 => {
-                let ty = DataType::from_u8(
-                    *full_key
-                        .get(pos)
-                        .ok_or_else(|| Error::InvalidSchema("missing dynamic key type".into()))?,
-                )?;
-                pos += 1;
-                if full_key.get(pos) != Some(&TAG_NON_NULL) {
-                    return Err(Error::InvalidSchema(
-                        "invalid dynamic join component".into(),
-                    ));
-                }
-                pos = crate::exec::spill::run_file::scan_ordered_payload(
-                    full_key,
-                    pos + 1,
-                    ty,
-                    true,
-                )?;
-            }
-            other => {
-                return Err(Error::InvalidSchema(format!(
-                    "invalid join key tag 0x{other:02x}"
-                )));
-            }
+        if tag == 0x00 {
+            continue;
         }
+        pos = scan_dynamic_join_non_null(full_key, pos, tag)?;
     }
     Ok(&full_key[..pos])
+}
+
+fn scan_dynamic_join_non_null(full_key: &[u8], mut pos: usize, tag: u8) -> Result<usize> {
+    match tag {
+        0x10..=0x12 => {
+            if pos.checked_add(8).is_none_or(|end| end > full_key.len()) {
+                return Err(Error::InvalidSchema(
+                    "truncated numeric join key component".into(),
+                ));
+            }
+            Ok(pos + 8)
+        }
+        0x20 => {
+            let mut slice = full_key
+                .get(pos..)
+                .ok_or_else(|| Error::InvalidSchema("missing dynamic key type".into()))?;
+            let before = slice.len();
+            let ty = DataType::decode(&mut slice)?;
+            pos += before - slice.len();
+            if full_key.get(pos) != Some(&TAG_NON_NULL) {
+                return Err(Error::InvalidSchema(
+                    "invalid dynamic join component".into(),
+                ));
+            }
+            crate::exec::spill::run_file::scan_ordered_payload(full_key, pos + 1, ty, true)
+        }
+        0x21 => {
+            let depth = *full_key
+                .get(pos)
+                .ok_or_else(|| Error::InvalidSchema("missing dynamic list depth".into()))?;
+            if depth == 0 || depth > crate::types::MAX_LIST_DEPTH {
+                return Err(Error::InvalidSchema(format!(
+                    "invalid dynamic list depth {depth}"
+                )));
+            }
+            pos += 1;
+            loop {
+                let etag = *full_key
+                    .get(pos)
+                    .ok_or_else(|| Error::InvalidSchema("unterminated dynamic list key".into()))?;
+                pos += 1;
+                match etag {
+                    0x00 => return Ok(pos),
+                    0x01 => {}
+                    other => {
+                        pos = scan_dynamic_join_non_null(full_key, pos, other)?;
+                    }
+                }
+            }
+        }
+        other => Err(Error::InvalidSchema(format!(
+            "invalid join key tag 0x{other:02x}"
+        ))),
+    }
 }
 
 /// Evaluate join equi-keys on `batch` and build `(filtered_batch, EncodedKeys)` where each key is

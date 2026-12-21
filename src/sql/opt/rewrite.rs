@@ -65,6 +65,11 @@ pub fn simplify_exprs(graph: &mut PlanGraph) -> bool {
                     }
                 }
             }
+            RelNode::TableFunc { args, .. } => {
+                for a in args {
+                    changed |= simplify_expr_in_place(a, &cols);
+                }
+            }
             RelNode::Filter { predicates, .. } => {
                 changed |= simplify_pred_list(predicates, &cols);
             }
@@ -96,6 +101,9 @@ pub fn simplify_exprs(graph: &mut PlanGraph) -> bool {
                     }
                     if let Some(ref mut flt) = a.filter {
                         changed |= simplify_expr_in_place(flt, &cols);
+                    }
+                    for o in &mut a.order_by {
+                        changed |= simplify_expr_in_place(&mut o.expr, &cols);
                     }
                     changed |= simplify_count(a, &cols);
                 }
@@ -460,6 +468,7 @@ fn simplify_expr_node(expr: MirExpr, cols: &[ColInfo]) -> MirExpr {
     if !matches!(simplified, MirExpr::Literal(_) | MirExpr::Duration(_))
         && !simplified.has_cols()
         && !simplified.has_params()
+        && !simplified.is_non_deterministic()
     {
         let was_duration = simplified.is_duration();
         let empty = BTreeMap::new();
@@ -590,9 +599,32 @@ fn expr_is_null_when_all_null(expr: &MirExpr, nullable_cols: &BTreeSet<ColId>) -
                         .iter()
                         .all(|a| expr_is_null_when_all_null(a, nullable_cols))
             }
-            ScalarFunc::Pi | ScalarFunc::Coalesce | ScalarFunc::Concat | ScalarFunc::NullIf => {
-                false
-            }
+            ScalarFunc::Pi
+            | ScalarFunc::Coalesce
+            | ScalarFunc::Concat
+            | ScalarFunc::NullIf
+            | ScalarFunc::MakeArray(_)
+            | ScalarFunc::Hash64
+            | ScalarFunc::Random
+            | ScalarFunc::SetSeed => false,
+            ScalarFunc::ArrayCat
+            | ScalarFunc::ArrayIndex
+            | ScalarFunc::ArraySlice
+            | ScalarFunc::ArrayLength
+            | ScalarFunc::ArrayContainsAll
+            | ScalarFunc::ArrayContainedBy
+            | ScalarFunc::ArrayOverlap => args
+                .iter()
+                .any(|a| expr_is_null_when_all_null(a, nullable_cols)),
+            ScalarFunc::ArrayAppend
+            | ScalarFunc::Cardinality
+            | ScalarFunc::ArrayPosition
+            | ScalarFunc::ArrayContains => args
+                .first()
+                .is_some_and(|a| expr_is_null_when_all_null(a, nullable_cols)),
+            ScalarFunc::ArrayPrepend | ScalarFunc::ArrayAny(_) | ScalarFunc::ArrayAll(_) => args
+                .get(1)
+                .is_some_and(|a| expr_is_null_when_all_null(a, nullable_cols)),
         },
         _ => false,
     }
@@ -1143,6 +1175,16 @@ fn node_output_schema(node: &RelNode, schemas: &[Vec<ColId>]) -> Vec<ColId> {
         RelNode::Values { cols, .. }
         | RelNode::Empty { cols }
         | RelNode::RecursiveSelfRef { cols, .. } => cols.clone(),
+        RelNode::TableFunc {
+            input, output_cols, ..
+        } => {
+            let mut cols = match input {
+                Some(inp) => schemas[inp.0 as usize].clone(),
+                None => Vec::new(),
+            };
+            cols.extend_from_slice(output_cols);
+            cols
+        }
         RelNode::Filter { input, .. }
         | RelNode::Negate { input }
         | RelNode::Distinct { input }
@@ -1191,7 +1233,7 @@ fn node_output_schema(node: &RelNode, schemas: &[Vec<ColId>]) -> Vec<ColId> {
             outer, inner, kind, ..
         } => match kind {
             ApplyKind::Semi | ApplyKind::Anti => schemas[outer.0 as usize].clone(),
-            ApplyKind::Left => {
+            ApplyKind::Inner | ApplyKind::Left => {
                 let mut cols = schemas[outer.0 as usize].clone();
                 cols.extend_from_slice(&schemas[inner.0 as usize]);
                 cols
@@ -1228,6 +1270,15 @@ pub fn prune_columns(graph: &mut PlanGraph) -> Result<bool> {
             | RelNode::Values { .. }
             | RelNode::Empty { .. }
             | RelNode::RecursiveSelfRef { .. } => {}
+            RelNode::TableFunc { input, args, .. } => {
+                if let Some(inp) = input {
+                    let child = &mut live[inp.0 as usize];
+                    child.extend(cur_live.iter().copied());
+                    for a in args {
+                        a.collect_cols(child);
+                    }
+                }
+            }
             RelNode::Filter { input, predicates } => {
                 let child = &mut live[input.0 as usize];
                 child.extend(cur_live.iter().copied());
@@ -1603,8 +1654,9 @@ pub fn eliminate_redundant(
                             let inner_map: BTreeMap<ColId, MirExpr> =
                                 inner_exprs.into_iter().collect();
                             let can_fuse = inner_map.iter().all(|(c, e)| {
-                                is_cheap_substitutable(e)
-                                    || use_count.get(c).copied().unwrap_or(0) <= 1
+                                !e.is_non_deterministic()
+                                    && (is_cheap_substitutable(e)
+                                        || use_count.get(c).copied().unwrap_or(0) <= 1)
                             });
                             if can_fuse {
                                 let fused: Vec<(ColId, MirExpr)> = exprs
@@ -1641,6 +1693,14 @@ pub fn eliminate_redundant(
                 }
             }
             RelNode::Negate { input } => {
+                if matches!(graph.node(input), RelNode::Empty { .. }) {
+                    *graph.node_mut(id) = RelNode::Empty { cols: out_cols };
+                    step_changed = true;
+                }
+            }
+            RelNode::TableFunc {
+                input: Some(input), ..
+            } => {
                 if matches!(graph.node(input), RelNode::Empty { .. }) {
                     *graph.node_mut(id) = RelNode::Empty { cols: out_cols };
                     step_changed = true;
@@ -2709,6 +2769,7 @@ mod tests {
                     args: Vec::new(),
                     filter: None,
                     distinct: false,
+                    order_by: Vec::new(),
                     output_type: DataType::Int64,
                 },
             )],
@@ -2871,6 +2932,7 @@ mod tests {
                     args: Vec::new(),
                     filter: None,
                     distinct: false,
+                    order_by: Vec::new(),
                     output_type: DataType::Int64,
                 },
             )],
@@ -2913,6 +2975,7 @@ mod tests {
                     args: Vec::new(),
                     filter: None,
                     distinct: false,
+                    order_by: Vec::new(),
                     output_type: DataType::Int64,
                 },
             )],
@@ -2976,6 +3039,7 @@ mod tests {
                     args: Vec::new(),
                     filter: None,
                     distinct: false,
+                    order_by: Vec::new(),
                     output_type: DataType::Int64,
                 },
             )],
@@ -3019,6 +3083,7 @@ mod tests {
                     args: Vec::new(),
                     filter: None,
                     distinct: false,
+                    order_by: Vec::new(),
                     output_type: DataType::Int64,
                 },
             )],
@@ -3062,6 +3127,7 @@ mod tests {
                     args: Vec::new(),
                     filter: None,
                     distinct: false,
+                    order_by: Vec::new(),
                     output_type: DataType::Int64,
                 },
             )],
@@ -3368,6 +3434,7 @@ mod tests {
                         args: Vec::new(),
                         filter: None,
                         distinct: false,
+                        order_by: Vec::new(),
                         output_type: DataType::Int64,
                     },
                 )],

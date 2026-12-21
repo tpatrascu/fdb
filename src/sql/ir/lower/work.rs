@@ -90,8 +90,13 @@ impl Lowerer {
                     BoundSetExpr::Select(sel) => {
                         work.push(Task::From(sel));
                         if let Some(from) = &sel.from {
-                            for rel in from.relations() {
-                                if let BoundSource::Derived(q) = &rel.source {
+                            if let BoundSource::Derived(q) = &from.base.source {
+                                work.extend([Task::Save(q), Task::Query(q)]);
+                            }
+                            for j in &from.joins {
+                                if !j.is_lateral
+                                    && let BoundSource::Derived(q) = &j.right.source
+                                {
                                     work.extend([Task::Save(q), Task::Query(q)]);
                                 }
                             }
@@ -142,9 +147,12 @@ impl Lowerer {
                         &mut scopes,
                         &result.1,
                         sel.filter.iter().chain(&sel.group_by).chain(
-                            sel.aggregates
-                                .iter()
-                                .flat_map(|a| a.args.iter().chain(a.filter.as_ref())),
+                            sel.aggregates.iter().flat_map(|a| {
+                                a.args
+                                    .iter()
+                                    .chain(a.filter.as_ref())
+                                    .chain(a.order_by.iter().map(|o| &o.expr))
+                            }),
                         ),
                     );
                     results.push(result);

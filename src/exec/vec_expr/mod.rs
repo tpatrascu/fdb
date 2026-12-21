@@ -292,8 +292,8 @@ impl ConstInSet {
                 Some(ConstInSet::VarBytes(set))
             }
             // Floats use `total_cmp` / `SqlNumber` with potential cross-numeric inputs;
-            // keep floats on the general exact comparison path.
-            DataType::Float32 | DataType::Float64 => None,
+            // lists use element-wise SQL comparison. Keep both on the general exact comparison path.
+            DataType::Float32 | DataType::Float64 | DataType::List { .. } => None,
         }
     }
 }
@@ -423,7 +423,19 @@ impl RuntimeType {
     fn comparison_is_infallible(self, other: Self) -> bool {
         match (self, other) {
             (Self::Null, _) | (_, Self::Null) => true,
-            (Self::Fixed(a), Self::Fixed(b)) => a == b || (is_numeric(a) && is_numeric(b)),
+            (Self::Fixed(a), Self::Fixed(b)) => match (a, b) {
+                (
+                    DataType::List {
+                        elem: e1,
+                        depth: d1,
+                    },
+                    DataType::List {
+                        elem: e2,
+                        depth: d2,
+                    },
+                ) => d1 == d2 && (e1 == e2 || (e1.is_numeric() && e2.is_numeric())),
+                (a, b) => a == b || (is_numeric(a) && is_numeric(b)),
+            },
             _ => false,
         }
     }
@@ -1221,13 +1233,22 @@ impl VecExpr {
                 fixed(DataType::VarChar, false)
             }
             Self::ScalarFunc {
-                func: ScalarFunc::Pi,
+                func: ScalarFunc::Pi | ScalarFunc::Random,
                 args,
             } => {
                 for arg in args {
                     child(arg);
                 }
                 fixed(DataType::Float64, !args.is_empty())
+            }
+            Self::ScalarFunc {
+                func: ScalarFunc::Hash64,
+                args,
+            } => {
+                for arg in args {
+                    child(arg);
+                }
+                fixed(DataType::UInt64, args.is_empty())
             }
             Self::ScalarFunc { func, args } => {
                 let arg_props: Vec<ExprProperties> = args.iter().map(&mut child).collect();
@@ -1340,11 +1361,29 @@ impl VecExpr {
                         batch_dependent = true;
                         (inferred, Fixed(DataType::VarChar), true)
                     }
+                    ScalarFunc::MakeArray(dt) => (Some(*dt), Fixed(*dt), true),
+                    ScalarFunc::ArrayCat
+                    | ScalarFunc::ArrayAppend
+                    | ScalarFunc::ArrayPrepend
+                    | ScalarFunc::ArrayIndex
+                    | ScalarFunc::ArraySlice
+                    | ScalarFunc::Cardinality
+                    | ScalarFunc::ArrayLength
+                    | ScalarFunc::ArrayPosition
+                    | ScalarFunc::ArrayContains
+                    | ScalarFunc::ArrayContainsAll
+                    | ScalarFunc::ArrayContainedBy
+                    | ScalarFunc::ArrayOverlap
+                    | ScalarFunc::ArrayAny(_)
+                    | ScalarFunc::ArrayAll(_) => (inferred, inferred.map_or(Unknown, Fixed), true),
+                    ScalarFunc::SetSeed => (Some(DataType::Bool), Null, true),
                     ScalarFunc::Coalesce
                     | ScalarFunc::Concat
                     | ScalarFunc::Greatest
                     | ScalarFunc::Least
-                    | ScalarFunc::Pi => unreachable!(),
+                    | ScalarFunc::Pi
+                    | ScalarFunc::Random
+                    | ScalarFunc::Hash64 => unreachable!(),
                 }
             }
         };
@@ -1631,6 +1670,8 @@ impl fmt::Display for VecExpr {
     }
 }
 
+mod array;
+use array::*;
 mod binary;
 use binary::*;
 mod predicates;

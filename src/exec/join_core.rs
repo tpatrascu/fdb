@@ -32,6 +32,12 @@ fn key_family(value: &Value) -> Option<KeyFamily> {
         | Value::UInt64(_)
         | Value::Float32(_)
         | Value::Float64(_) => Some(KeyFamily::Numeric),
+        Value::List { elem, depth, .. } if elem.is_numeric() => {
+            Some(KeyFamily::Other(DataType::List {
+                elem: crate::types::ScalarType::Float64,
+                depth: *depth,
+            }))
+        }
         other => value_data_type(other).map(KeyFamily::Other),
     }
 }
@@ -41,7 +47,9 @@ fn key_family(value: &Value) -> Option<KeyFamily> {
 /// - Any numeric (`Int32`, `Int64`, `UInt64`, `Float32`, `Float64`) -> normalized via
 ///   `SqlNumber::canonical_value()` so cross-numeric keys hash identically while preserving
 ///   exact `total_cmp` identity for `-0.0`, `+0.0`, `NaN`, and `u64::MAX`!
-/// - Non-numeric -> tag `0x20` + `encode_value`.
+/// - `List` -> tag `0x21` + depth byte + elements (`0x01` NULL element, `0x10..=0x12` numeric,
+///   `0x20` non-numeric scalar, `0x21` nested list) + `0x00` terminator.
+/// - Non-numeric scalar -> tag `0x20` + optional `DataType::encode` + `encode_value`.
 #[inline]
 pub(crate) fn encode_join_key_value(
     val: &Value,
@@ -72,10 +80,22 @@ pub(crate) fn encode_join_key_value(
             }
             _ => unreachable!(),
         }
+    } else if let Value::List { depth, values, .. } = val {
+        out.push(0x21);
+        out.push(depth.get());
+        for item in values {
+            if matches!(item, Value::Null) {
+                out.push(0x01);
+            } else {
+                let encoded = encode_join_key_value(item, true, out, tagged);
+                debug_assert!(encoded);
+            }
+        }
+        out.push(0x00);
     } else {
         out.push(0x20);
         if tagged {
-            out.push(value_data_type(val).expect("non-null family") as u8);
+            value_data_type(val).expect("non-null family").encode(out);
         }
         encode_value(val, out);
     }
@@ -274,6 +294,19 @@ pub(crate) fn resolve_join_key_pair(l: Option<DataType>, r: Option<DataType>) ->
     let numeric = |ty| matches!(ty, Int32 | Int64 | UInt64 | Float32 | Float64);
     match (l, r) {
         (Some(a), Some(b)) if numeric(a) && numeric(b) => Comparison::Fixed(Float64),
+        (
+            Some(List {
+                elem: e1,
+                depth: d1,
+            }),
+            Some(List {
+                elem: e2,
+                depth: d2,
+            }),
+        ) if d1 == d2 && e1.is_numeric() && e2.is_numeric() => Comparison::Fixed(List {
+            elem: crate::types::ScalarType::Float64,
+            depth: d1,
+        }),
         (Some(a), Some(b)) if a == b => Comparison::Fixed(a),
         (Some(Timestamp), _) | (_, Some(Timestamp)) => Comparison::Deferred,
         (None, _) | (_, None) => Comparison::Tagged,

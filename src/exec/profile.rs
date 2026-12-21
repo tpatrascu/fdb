@@ -147,16 +147,10 @@ struct Span {
 }
 
 fn spans(rb: &RecordBatch, weights: Option<&Int64Array>) -> Vec<Span> {
-    let mut spans = vec![];
-    for a in rb
-        .columns()
-        .iter()
-        .map(|a| a.as_ref())
-        .chain(weights.map(|w| w as &dyn Array))
-    {
+    fn visit_array(a: &dyn Array, spans: &mut Vec<Span>) {
         let data = a.to_data();
+        let boolean = a.data_type() == &arrow_schema::DataType::Boolean;
         for b in data.buffers().iter().filter(|b| !b.is_empty()) {
-            let boolean = a.data_type() == &arrow_schema::DataType::Boolean;
             spans.push(Span {
                 base: b.data_ptr().as_ptr() as usize,
                 offset_bits: b.ptr_offset() * 8 + if boolean { data.offset() } else { 0 },
@@ -171,6 +165,18 @@ fn spans(rb: &RecordBatch, weights: Option<&Int64Array>) -> Vec<Span> {
                 len_bits: n.len(),
             });
         }
+        for child in data.child_data() {
+            visit_array(arrow_array::make_array(child.clone()).as_ref(), spans);
+        }
+    }
+    let mut spans = vec![];
+    for a in rb
+        .columns()
+        .iter()
+        .map(|a| a.as_ref())
+        .chain(weights.map(|w| w as &dyn Array))
+    {
+        visit_array(a, &mut spans);
     }
     spans
 }

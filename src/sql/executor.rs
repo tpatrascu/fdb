@@ -203,6 +203,8 @@ pub struct SqlBatchStream<'a> {
     memory: Arc<MemoryManager>,
     /// Execution-time session settings snapshot captured at stream open.
     session_settings: SessionExecSettings,
+    /// Per-statement PRNG state shared across pulled batches and worker threads.
+    stmt_state: Arc<crate::exec::xxh3::StatementExecState>,
     /// Re-checked before every pipeline batch, because the stream can outlive the DDL that
     /// invalidates it. See [`PreparedStamps`].
     stamps: PreparedStamps,
@@ -239,6 +241,7 @@ impl<'a> SqlBatchStream<'a> {
                 None => self.finish(None),
             },
             StreamInner::Pipeline { iter, query_id } => {
+                let _stmt_guard = crate::exec::xxh3::StatementExecGuard::enter(&self.stmt_state);
                 let txn = match self.txn.require_txn() {
                     Ok(txn) => txn,
                     Err(e) => return self.finish(Some(e)),
@@ -338,6 +341,29 @@ fn align_batch_schema(batch: ExecBatch, target_schema: &SchemaRef) -> Result<Exe
 }
 
 pub fn execute_plan(
+    db: &Arc<Database>,
+    active_txn: &mut Option<OwnedTransaction>,
+    settings: &mut SessionSettings,
+    plan: &PhysicalPlan,
+    params: &[Value],
+    last_stats: &mut ExecutionStats,
+) -> Result<SqlResult> {
+    let stmt_state = Arc::new(crate::exec::xxh3::StatementExecState::new(
+        settings.random_seed(),
+    ));
+    let res = {
+        let _stmt_guard = crate::exec::xxh3::StatementExecGuard::enter(&stmt_state);
+        execute_plan_inner(db, active_txn, settings, plan, params, last_stats)
+    };
+    if res.is_ok()
+        && let Some(seed) = stmt_state.take_pending_seed()
+    {
+        settings.set(SettingKey::RandomSeed, &Value::Float64(seed), false)?;
+    }
+    res
+}
+
+fn execute_plan_inner(
     db: &Arc<Database>,
     active_txn: &mut Option<OwnedTransaction>,
     settings: &mut SessionSettings,
@@ -1223,6 +1249,10 @@ pub fn execute_plan_stream<'a>(
     let exec_config = settings.effective_exec_config(&db.config().exec);
     let memory = settings.effective_memory_manager(db.memory_manager(), &db.config().exec);
     let session_settings = settings.exec_settings();
+    let stmt_state = Arc::new(crate::exec::xxh3::StatementExecState::new(
+        session_settings.random_seed,
+    ));
+    let _stmt_guard = crate::exec::xxh3::StatementExecGuard::enter(&stmt_state);
 
     match plan {
         PhysicalPlan::Query {
@@ -1258,6 +1288,7 @@ pub fn execute_plan_stream<'a>(
                 exec_config,
                 memory,
                 session_settings,
+                stmt_state,
                 txn,
                 stamps,
                 params: params.to_vec(),
@@ -1300,6 +1331,7 @@ pub fn execute_plan_stream<'a>(
                 exec_config,
                 memory,
                 session_settings,
+                stmt_state,
                 txn,
                 stamps,
                 params: Vec::new(),
@@ -1325,6 +1357,7 @@ pub fn execute_plan_stream<'a>(
                 exec_config,
                 memory,
                 session_settings,
+                stmt_state,
                 txn: StreamTxn::None,
                 stamps,
                 params: Vec::new(),
@@ -1367,6 +1400,7 @@ pub fn execute_plan_stream<'a>(
                 exec_config,
                 memory,
                 session_settings,
+                stmt_state,
                 txn: StreamTxn::None,
                 stamps,
                 params: Vec::new(),

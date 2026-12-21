@@ -83,6 +83,15 @@ fn unnest_apply(
     // Case 1: Uncorrelated Apply -> direct Join (zero domain scan).
     if correlated_cols.is_empty() {
         return Ok(match kind {
+            ApplyKind::Inner => graph.add_node(RelNode::Join {
+                left: outer,
+                right: inner,
+                kind: JoinKind::Cross,
+                mark_col: None,
+                eq_keys: Vec::new(),
+                residual: Vec::new(),
+                range_pred: None,
+            }),
             ApplyKind::Semi => graph.add_node(RelNode::Join {
                 left: outer,
                 right: inner,
@@ -206,6 +215,25 @@ fn unnest_apply(
         .collect();
 
     Ok(match kind {
+        ApplyKind::Inner => {
+            let joined = graph.add_node(RelNode::Join {
+                left: outer,
+                right: unnested_inner,
+                kind: JoinKind::Inner,
+                mark_col: None,
+                eq_keys,
+                residual: Vec::new(),
+                range_pred: None,
+            });
+            // Strip domain columns `cur_d_cols` so output matches `outer_cols ++ inner_cols`.
+            let mut exprs: Vec<(ColId, MirExpr)> =
+                outer_cols.iter().map(|&c| (c, MirExpr::Col(c))).collect();
+            exprs.extend(unnested_inner_cols.iter().map(|&c| (c, MirExpr::Col(c))));
+            graph.add_node(RelNode::Project {
+                input: joined,
+                exprs,
+            })
+        }
         ApplyKind::Semi => graph.add_node(RelNode::Join {
             left: outer,
             right: unnested_inner,
@@ -314,6 +342,49 @@ fn try_direct_fast_unnest(
     let left_set: BTreeSet<ColId> = outer_cols.iter().copied().collect();
 
     match kind {
+        ApplyKind::Inner => {
+            // Fast path 1: bare correlated table function (`FROM p, unnest(p.path)` or
+            // `FROM t CROSS JOIN LATERAL generate_series(1, t.n)`) attaches `outer` directly
+            // as the streaming flat-map input with zero `Distinct` domain or hash join.
+            if let RelNode::TableFunc {
+                input: None,
+                kind: tf_kind,
+                args,
+                output_cols,
+            } = graph.node(inner).clone()
+            {
+                return Ok(Some(graph.add_node(RelNode::TableFunc {
+                    input: Some(outer),
+                    kind: tf_kind,
+                    args,
+                    output_cols,
+                })));
+            }
+            // Fast path 2: Filter(P, uncorrelated_base) -> direct Inner Join.
+            let mut cur = inner;
+            let mut pulled_preds = Vec::new();
+            let mut seen_filter = false;
+            while let RelNode::Filter { input, predicates } = graph.node(cur).clone() {
+                seen_filter = true;
+                pulled_preds.extend(predicates);
+                cur = input;
+            }
+            if !seen_filter || subtree_uses_any(graph, cur, corr_set) {
+                return Ok(None);
+            }
+            let schemas = graph.compute_output_schemas()?;
+            let right_set: BTreeSet<ColId> = schemas[cur.0 as usize].iter().copied().collect();
+            let (eq_keys, residual) = split_join_preds(pulled_preds, &left_set, &right_set);
+            Ok(Some(graph.add_node(RelNode::Join {
+                left: outer,
+                right: cur,
+                kind: JoinKind::Inner,
+                mark_col: None,
+                eq_keys,
+                residual,
+                range_pred: None,
+            })))
+        }
         ApplyKind::Semi | ApplyKind::Anti | ApplyKind::Mark { is_in: false, .. } => {
             // Unwrap a top Project (if its expressions don't affect row existence) + Filter(s)
             // over a non-correlated base subtree.
@@ -1192,6 +1263,43 @@ fn push_dependent_join(
                     (u, u_d, cols, BTreeMap::new())
                 }
             }
+            RelNode::TableFunc {
+                input,
+                kind,
+                args,
+                output_cols,
+            } => {
+                if input.is_none() {
+                    let (d_ref, d_fresh) = clone_domain_ref(graph, d_node, d_cols);
+                    let local_map: BTreeMap<ColId, ColId> = corr_map
+                        .keys()
+                        .copied()
+                        .zip(d_fresh.iter().copied())
+                        .collect();
+                    let new_args = args.iter().map(|a| a.remap_cols(&local_map)).collect();
+                    let tf = graph.add_node(RelNode::TableFunc {
+                        input: Some(d_ref),
+                        kind,
+                        args: new_args,
+                        output_cols: output_cols.clone(),
+                    });
+                    (tf, d_fresh, output_cols, BTreeMap::new())
+                } else {
+                    let (child, cur_d, child_cols, child_remap) =
+                        children.next().expect("scheduled dependent input");
+                    let local_map = build_local_map(corr_map, &cur_d, &child_remap);
+                    let new_args = args.iter().map(|a| a.remap_cols(&local_map)).collect();
+                    let tf = graph.add_node(RelNode::TableFunc {
+                        input: Some(child),
+                        kind,
+                        args: new_args,
+                        output_cols: output_cols.clone(),
+                    });
+                    let mut out = child_cols;
+                    out.extend_from_slice(&output_cols);
+                    (tf, cur_d, out, child_remap)
+                }
+            }
             other => {
                 return Err(Error::SqlPlan(format!(
                     "cannot decorrelate subquery containing {other:?}"
@@ -1321,6 +1429,7 @@ mod tests {
                     args: Vec::new(),
                     filter: None,
                     distinct: false,
+                    order_by: Vec::new(),
                     output_type: DataType::Int64,
                 },
             )],
@@ -1374,6 +1483,7 @@ mod tests {
                     args: Vec::new(),
                     filter: None,
                     distinct: false,
+                    order_by: Vec::new(),
                     output_type: DataType::Int64,
                 },
             )],
@@ -1871,6 +1981,7 @@ mod tests {
                         args: Vec::new(),
                         filter: None,
                         distinct: false,
+                        order_by: Vec::new(),
                         output_type: DataType::Int64,
                     },
                 )],
@@ -2105,6 +2216,7 @@ mod tests {
                     args: Vec::new(),
                     filter: None,
                     distinct: false,
+                    order_by: Vec::new(),
                     output_type: DataType::Int64,
                 },
             )],

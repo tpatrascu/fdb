@@ -345,7 +345,9 @@ pub(crate) fn spill_schema_bytes(schema: &SchemaRef) -> usize {
         .fields()
         .iter()
         .fold(9usize + RUN_STATS_TRAILER_LEN, |len, field| {
-            len.saturating_add(6).saturating_add(field.name().len())
+            let dt_bytes = arrow_type_to_fdb(field.data_type()).map_or(2, DataType::encoded_len);
+            len.saturating_add(5 + dt_bytes)
+                .saturating_add(field.name().len())
         })
 }
 
@@ -398,6 +400,10 @@ pub(crate) fn max_view_row_payload_bytes(batch: &RecordBatch, columns: Option<&[
     let mut overflow = false;
     let mut visit = |index: usize| {
         let column = batch.column(index);
+        if matches!(column.data_type(), ArrowDataType::List(_)) {
+            overflow = true;
+            return;
+        }
         let views = if let Some(array) = column.as_any().downcast_ref::<StringViewArray>() {
             (array.views().as_ref(), array.nulls())
         } else if let Some(array) = column.as_any().downcast_ref::<BinaryViewArray>() {
@@ -461,6 +467,9 @@ fn spool_block_row_bytes(batch: &ExecBatch, row: usize) -> usize {
                     // Allow for on-disk offsets and Arrow's decoded 16-byte views.
                     20usize.saturating_add(view_row_payload_bytes(column.as_ref(), row))
                 }
+                ArrowDataType::List(_) => {
+                    16usize.saturating_add(view_row_payload_bytes(column.as_ref(), row))
+                }
                 data_type => data_type.primitive_width().unwrap_or(32),
             };
             total
@@ -477,6 +486,35 @@ fn view_row_payload_bytes(column: &dyn Array, row: usize) -> usize {
         column.value(row).len()
     } else if let Some(column) = column.as_any().downcast_ref::<BinaryViewArray>() {
         column.value(row).len()
+    } else if let Some(list) = column.as_any().downcast_ref::<arrow_array::ListArray>() {
+        let offsets = list.value_offsets();
+        let start = offsets[row] as usize;
+        let end = offsets[row + 1] as usize;
+        let child = list.values().as_ref();
+        let count = end - start;
+        match child.data_type() {
+            ArrowDataType::Boolean => count.div_ceil(8).saturating_add(count.div_ceil(8)),
+            ArrowDataType::Int32 | ArrowDataType::Float32 => count.saturating_mul(5),
+            ArrowDataType::Int64
+            | ArrowDataType::UInt64
+            | ArrowDataType::Float64
+            | ArrowDataType::Timestamp(_, _) => count.saturating_mul(9),
+            ArrowDataType::Utf8View | ArrowDataType::BinaryView => {
+                let mut total = count.saturating_mul(20);
+                for i in start..end {
+                    total = total.saturating_add(view_row_payload_bytes(child, i));
+                }
+                total
+            }
+            ArrowDataType::List(_) => {
+                let mut total = count.saturating_mul(8);
+                for i in start..end {
+                    total = total.saturating_add(view_row_payload_bytes(child, i));
+                }
+                total
+            }
+            _ => count.saturating_mul(32),
+        }
     } else {
         0
     }

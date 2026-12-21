@@ -369,7 +369,14 @@ fn is_numeric(ty: DataType) -> bool {
 }
 
 fn order_family(ty: DataType) -> DataType {
-    if is_numeric(ty) { DataType::Int64 } else { ty }
+    match ty {
+        ty if is_numeric(ty) => DataType::Int64,
+        DataType::List { elem, depth } if elem.is_numeric() => DataType::List {
+            elem: crate::types::ScalarType::Int64,
+            depth,
+        },
+        ty => ty,
+    }
 }
 
 fn append_order_column(
@@ -391,7 +398,7 @@ fn append_order_column(
             // Family order is used only to cluster otherwise incomparable
             // values for validation after merging all runs.
             key.push(TAG_NON_NULL);
-            key.push(order_family(ty) as u8);
+            order_family(ty).encode(key);
         }
         if !fixed && let Some(number) = SqlNumber::from_value(value) {
             encode_number(number, spec.asc, key);
@@ -440,7 +447,7 @@ fn append_partition_columns(
                 append_value_keys(&values, row_keys, |value, key| {
                     if let Some(ty) = value_data_type(value) {
                         key.push(TAG_NON_NULL);
-                        key.push(ty as u8);
+                        ty.encode(key);
                     }
                     encode_value_ordered(value, true, true, key);
                 })?;

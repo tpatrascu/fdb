@@ -8,7 +8,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::{self, Write as _};
 
 use crate::error::{Error, Result};
-use crate::sql::binder::{AggKind, CteId, JoinKind, WindowFrameSpec, WindowFuncKind};
+use crate::sql::binder::{
+    AggKind, CteId, JoinKind, TableFuncKind, WindowFrameSpec, WindowFuncKind,
+};
 use crate::sql::expr::{
     BinaryOp, BoundExpr, ScalarFunc, UnaryOp, collect_bound_chain, fold_balanced_bound,
 };
@@ -219,6 +221,10 @@ impl MirExpr {
 
     pub fn has_params(&self) -> bool {
         self.any(|e| matches!(e, Self::Param { .. }))
+    }
+
+    pub fn is_non_deterministic(&self) -> bool {
+        self.any(|e| matches!(e, Self::ScalarFunc { func, .. } if func.is_non_deterministic()))
     }
 
     fn any(&self, mut test: impl FnMut(&Self) -> bool) -> bool {
@@ -937,6 +943,7 @@ pub struct MirAggExpr {
     pub args: Vec<MirExpr>,
     pub filter: Option<MirExpr>,
     pub distinct: bool,
+    pub order_by: Vec<OrderKey>,
     pub output_type: DataType,
 }
 
@@ -948,6 +955,9 @@ impl MirAggExpr {
         if let Some(ref f) = self.filter {
             f.collect_cols(out);
         }
+        for o in &self.order_by {
+            o.collect_cols(out);
+        }
     }
 
     pub fn remap_cols(&self, map: &BTreeMap<ColId, ColId>) -> Self {
@@ -956,6 +966,7 @@ impl MirAggExpr {
             args: self.args.iter().map(|a| a.remap_cols(map)).collect(),
             filter: self.filter.as_ref().map(|f| f.remap_cols(map)),
             distinct: self.distinct,
+            order_by: self.order_by.iter().map(|o| o.remap_cols(map)).collect(),
             output_type: self.output_type,
         }
     }
@@ -1105,6 +1116,8 @@ impl IndexAccessPath {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum ApplyKind {
+    /// Lateral inner/cross join: outputs `outer_cols ++ inner_cols`.
+    Inner,
     Semi,
     Anti,
     Left,
@@ -1143,6 +1156,15 @@ pub enum RelNode {
     },
     Empty {
         cols: Vec<ColId>,
+    },
+    /// Table-valued function (`generate_series` or `unnest [WITH ORDINALITY]`).
+    /// When `input` is `None`, acts as a standalone source emitting `output_cols`.
+    /// When `input` is `Some(inp)`, flat-maps each input row and outputs `schema(inp) ++ output_cols`.
+    TableFunc {
+        input: Option<NodeId>,
+        kind: TableFuncKind,
+        args: Vec<MirExpr>,
+        output_cols: Vec<ColId>,
     },
 
     // --- Linear (stateless vectorized Arrow ops in BOTH OLAP & DBSP) ---
@@ -1228,6 +1250,7 @@ impl RelNode {
             | RelNode::Values { .. }
             | RelNode::Empty { .. }
             | RelNode::RecursiveSelfRef { .. } => Vec::new(),
+            RelNode::TableFunc { input, .. } => input.iter().copied().collect(),
             RelNode::Filter { input, .. }
             | RelNode::Project { input, .. }
             | RelNode::Negate { input }
@@ -1249,6 +1272,13 @@ impl RelNode {
             | RelNode::Values { .. }
             | RelNode::Empty { .. }
             | RelNode::RecursiveSelfRef { .. } => {}
+            RelNode::TableFunc { input, .. } => {
+                if let Some(inp) = input
+                    && *inp == old
+                {
+                    *inp = new;
+                }
+            }
             RelNode::Filter { input, .. }
             | RelNode::Project { input, .. }
             | RelNode::Negate { input }
@@ -1461,6 +1491,16 @@ impl PlanGraph {
                 RelNode::Values { cols, .. }
                 | RelNode::Empty { cols }
                 | RelNode::RecursiveSelfRef { cols, .. } => cols.clone(),
+                RelNode::TableFunc {
+                    input, output_cols, ..
+                } => {
+                    let mut cols = match input {
+                        Some(inp) => schemas[inp.0 as usize].clone(),
+                        None => Vec::new(),
+                    };
+                    cols.extend_from_slice(output_cols);
+                    cols
+                }
                 RelNode::Filter { input, .. }
                 | RelNode::Negate { input }
                 | RelNode::Distinct { input }
@@ -1508,7 +1548,7 @@ impl PlanGraph {
                     outer, inner, kind, ..
                 } => match kind {
                     ApplyKind::Semi | ApplyKind::Anti => schemas[outer.0 as usize].clone(),
-                    ApplyKind::Left => {
+                    ApplyKind::Inner | ApplyKind::Left => {
                         let mut cols = schemas[outer.0 as usize].clone();
                         cols.extend_from_slice(&schemas[inner.0 as usize]);
                         cols
@@ -1542,6 +1582,11 @@ impl PlanGraph {
                 | RelNode::Values { .. }
                 | RelNode::Empty { .. }
                 | RelNode::RecursiveSelfRef { .. } => {}
+                RelNode::TableFunc { input, .. } => {
+                    if let Some(inp) = input {
+                        *inp = id_map[inp.0 as usize].unwrap();
+                    }
+                }
                 RelNode::Filter { input, .. }
                 | RelNode::Project { input, .. }
                 | RelNode::Negate { input }
@@ -1728,6 +1773,43 @@ impl PlanGraph {
                     "{pad}{id}: Empty [cols=[{}]{rc_str}{est_str}]",
                     col_list.join(", ")
                 );
+            }
+            RelNode::TableFunc {
+                input,
+                kind,
+                args,
+                output_cols,
+            } => {
+                let fn_name = match kind {
+                    TableFuncKind::GenerateSeries {
+                        with_ordinality, ..
+                    } => {
+                        if *with_ordinality {
+                            "generate_series WITH ORDINALITY"
+                        } else {
+                            "generate_series"
+                        }
+                    }
+                    TableFuncKind::Unnest { with_ordinality } => {
+                        if *with_ordinality {
+                            "unnest WITH ORDINALITY"
+                        } else {
+                            "unnest"
+                        }
+                    }
+                };
+                let arg_list: Vec<String> =
+                    args.iter().map(|a| a.fmt_with_cols(&self.cols)).collect();
+                let col_list: Vec<String> = output_cols.iter().map(|&c| fmt_col(c)).collect();
+                let _ = writeln!(
+                    out,
+                    "{pad}{id}: TableFunc [{fn_name}({}) -> [{}]{rc_str}{est_str}]",
+                    arg_list.join(", "),
+                    col_list.join(", ")
+                );
+                if let Some(inp) = input {
+                    self.fmt_node(out, *inp, indent + 1, meta, ref_counts, printed_shared);
+                }
             }
             RelNode::Filter { input, predicates } => {
                 let ps: Vec<String> = predicates

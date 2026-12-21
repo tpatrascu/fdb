@@ -243,7 +243,7 @@ impl LayoutEncoder<'_> {
     }
 
     fn ty(&mut self, ty: DataType) {
-        self.u8(ty as u8);
+        ty.encode(&mut self.out);
     }
 
     fn input(&mut self, id: NodeId) {
@@ -328,6 +328,30 @@ impl LayoutEncoder<'_> {
             self.expr(&k.expr);
             self.bool(k.asc);
             self.bool(k.nulls_first);
+        }
+    }
+
+    fn binary_op_tag(op: BinaryOp) -> u8 {
+        match op {
+            BinaryOp::Add => 0,
+            BinaryOp::Sub => 1,
+            BinaryOp::Mul => 2,
+            BinaryOp::Div => 3,
+            BinaryOp::Mod => 4,
+            BinaryOp::Eq => 5,
+            BinaryOp::Ne => 6,
+            BinaryOp::Lt => 7,
+            BinaryOp::Le => 8,
+            BinaryOp::Gt => 9,
+            BinaryOp::Ge => 10,
+            BinaryOp::IsDistinctFrom => 11,
+            BinaryOp::IsNotDistinctFrom => 12,
+            BinaryOp::And => 13,
+            BinaryOp::Or => 14,
+            BinaryOp::Concat => 15,
+            BinaryOp::TsAdd => 16,
+            BinaryOp::TsSub => 17,
+            BinaryOp::TsDiff => 18,
         }
     }
 
@@ -452,36 +476,63 @@ impl LayoutEncoder<'_> {
             }
             MirExpr::ScalarFunc { func, args } => {
                 self.u8(12);
-                self.u8(match func {
-                    ScalarFunc::Lower => 0,
-                    ScalarFunc::Upper => 1,
-                    ScalarFunc::Length => 2,
-                    ScalarFunc::Substring => 3,
-                    ScalarFunc::Trim => 4,
-                    ScalarFunc::Concat => 5,
-                    ScalarFunc::Coalesce => 6,
-                    ScalarFunc::NullIf => 7,
-                    ScalarFunc::Abs => 8,
-                    ScalarFunc::Power => 9,
-                    ScalarFunc::Sqrt => 10,
-                    ScalarFunc::Cbrt => 11,
-                    ScalarFunc::Exp => 12,
-                    ScalarFunc::Ln => 13,
-                    ScalarFunc::Log10 => 14,
-                    ScalarFunc::Log2 => 15,
-                    ScalarFunc::LogBase => 16,
-                    ScalarFunc::Floor => 17,
-                    ScalarFunc::Ceil => 18,
-                    ScalarFunc::Round => 19,
-                    ScalarFunc::Trunc => 20,
-                    ScalarFunc::Sign => 21,
-                    ScalarFunc::Mod => 22,
-                    ScalarFunc::Pi => 23,
-                    ScalarFunc::Degrees => 24,
-                    ScalarFunc::Radians => 25,
-                    ScalarFunc::Greatest => 26,
-                    ScalarFunc::Least => 27,
-                });
+                match func {
+                    ScalarFunc::Lower => self.u8(0),
+                    ScalarFunc::Upper => self.u8(1),
+                    ScalarFunc::Length => self.u8(2),
+                    ScalarFunc::Substring => self.u8(3),
+                    ScalarFunc::Trim => self.u8(4),
+                    ScalarFunc::Concat => self.u8(5),
+                    ScalarFunc::Coalesce => self.u8(6),
+                    ScalarFunc::NullIf => self.u8(7),
+                    ScalarFunc::Abs => self.u8(8),
+                    ScalarFunc::Power => self.u8(9),
+                    ScalarFunc::Sqrt => self.u8(10),
+                    ScalarFunc::Cbrt => self.u8(11),
+                    ScalarFunc::Exp => self.u8(12),
+                    ScalarFunc::Ln => self.u8(13),
+                    ScalarFunc::Log10 => self.u8(14),
+                    ScalarFunc::Log2 => self.u8(15),
+                    ScalarFunc::LogBase => self.u8(16),
+                    ScalarFunc::Floor => self.u8(17),
+                    ScalarFunc::Ceil => self.u8(18),
+                    ScalarFunc::Round => self.u8(19),
+                    ScalarFunc::Trunc => self.u8(20),
+                    ScalarFunc::Sign => self.u8(21),
+                    ScalarFunc::Mod => self.u8(22),
+                    ScalarFunc::Pi => self.u8(23),
+                    ScalarFunc::Degrees => self.u8(24),
+                    ScalarFunc::Radians => self.u8(25),
+                    ScalarFunc::Greatest => self.u8(26),
+                    ScalarFunc::Least => self.u8(27),
+                    ScalarFunc::MakeArray(dt) => {
+                        self.u8(28);
+                        self.ty(*dt);
+                    }
+                    ScalarFunc::ArrayCat => self.u8(29),
+                    ScalarFunc::ArrayAppend => self.u8(30),
+                    ScalarFunc::ArrayPrepend => self.u8(31),
+                    ScalarFunc::ArrayIndex => self.u8(32),
+                    ScalarFunc::ArraySlice => self.u8(33),
+                    ScalarFunc::Cardinality => self.u8(34),
+                    ScalarFunc::ArrayLength => self.u8(35),
+                    ScalarFunc::ArrayPosition => self.u8(36),
+                    ScalarFunc::ArrayContains => self.u8(37),
+                    ScalarFunc::ArrayContainsAll => self.u8(38),
+                    ScalarFunc::ArrayContainedBy => self.u8(39),
+                    ScalarFunc::ArrayOverlap => self.u8(40),
+                    ScalarFunc::ArrayAny(op) => {
+                        self.u8(41);
+                        self.u8(Self::binary_op_tag(*op));
+                    }
+                    ScalarFunc::ArrayAll(op) => {
+                        self.u8(42);
+                        self.u8(Self::binary_op_tag(*op));
+                    }
+                    ScalarFunc::Hash64 => self.u8(43),
+                    ScalarFunc::Random => self.u8(44),
+                    ScalarFunc::SetSeed => self.u8(45),
+                }
                 self.exprs(args);
             }
         }
@@ -559,6 +610,34 @@ impl LayoutEncoder<'_> {
             RelNode::Empty { cols } => {
                 self.u8(3);
                 self.cols(cols);
+            }
+            RelNode::TableFunc {
+                input,
+                kind,
+                args,
+                output_cols,
+            } => {
+                self.u8(15);
+                self.u8(u8::from(input.is_some()));
+                if let Some(inp) = input {
+                    self.input(*inp);
+                }
+                match kind {
+                    crate::sql::binder::TableFuncKind::GenerateSeries {
+                        elem_type,
+                        with_ordinality,
+                    } => {
+                        self.u8(0);
+                        self.ty(*elem_type);
+                        self.bool(*with_ordinality);
+                    }
+                    crate::sql::binder::TableFuncKind::Unnest { with_ordinality } => {
+                        self.u8(1);
+                        self.bool(*with_ordinality);
+                    }
+                }
+                self.exprs(args);
+                self.cols(output_cols);
             }
             RelNode::Filter { input, predicates } => {
                 self.u8(4);
@@ -666,10 +745,13 @@ impl LayoutEncoder<'_> {
                         AggKind::Max => 5,
                         AggKind::ArgMin => 6,
                         AggKind::ArgMax => 7,
+                        AggKind::ArrayAgg => 8,
+                        AggKind::StringAgg => 9,
                     });
                     self.exprs(&agg.args);
                     self.opt_expr(agg.filter.as_ref());
                     self.bool(agg.distinct);
+                    self.order(&agg.order_by);
                     self.ty(agg.output_type);
                     self.col(*col);
                 }

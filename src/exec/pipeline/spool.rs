@@ -1320,7 +1320,10 @@ impl VectorizedOp for ProjectOp {
             .zip(self.output_types.iter())
             .any(|(e, ty)| {
                 !matches!(e, VecExpr::Column { .. })
-                    && matches!(ty, DataType::VarChar | DataType::VarBytes)
+                    && matches!(
+                        ty,
+                        DataType::VarChar | DataType::VarBytes | DataType::List { .. }
+                    )
             });
         let fixed_new_per_row: usize = self
             .exprs
@@ -1331,7 +1334,7 @@ impl VectorizedOp for ProjectOp {
                 DataType::Bool => 1,
                 DataType::Int32 | DataType::Float32 => 4,
                 DataType::Int64 | DataType::UInt64 | DataType::Float64 | DataType::Timestamp => 8,
-                DataType::VarChar | DataType::VarBytes => 16,
+                DataType::VarChar | DataType::VarBytes | DataType::List { .. } => 16,
             })
             .sum();
         let byte_budget = ctx.op_context().chunk_budget_bytes(4);

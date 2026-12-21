@@ -30,12 +30,13 @@ use crate::exec::pipeline::spool::{
     CteSpoolSink, FilterOp, LimitOffsetOp, NegateOp, ProjectOp, ResultBuffer, ResultSink,
     RowResultSink, SpoolBuffer, SpoolSource, spool_schema_workspace_bytes,
 };
+use crate::exec::pipeline::table_func::{TableFuncOp, TableFuncSource};
 use crate::exec::pipeline::window::{VecWindowFunc, WindowSink};
 use crate::exec::pipeline::{
     BoxedOp, BoxedSink, BoxedSource, ExecContext, PipelineSource, VectorizedOp,
 };
 use crate::exec::vec_expr::VecExpr;
-use crate::sql::binder::JoinKind;
+use crate::sql::binder::{JoinKind, TableFuncKind};
 use crate::sql::expr::BoundExpr;
 use crate::sql::opt::access_path::AccessCost;
 use crate::sql::opt::stats::{TableStatsProvider, estimate_type_bytes};
@@ -92,6 +93,12 @@ pub enum SourceDesc {
     Empty,
     Values {
         rows: Vec<Vec<BoundExpr>>,
+        output_schema: SchemaRef,
+    },
+    TableFunc {
+        kind: TableFuncKind,
+        args: Vec<BoundExpr>,
+        func_output_types: Vec<DataType>,
         output_schema: SchemaRef,
     },
     Spool {
@@ -152,6 +159,12 @@ pub enum OpDesc {
         exprs: Vec<VecExpr>,
         output_schema: SchemaRef,
         output_types: Vec<DataType>,
+    },
+    TableFunc {
+        kind: TableFuncKind,
+        args: Vec<VecExpr>,
+        func_output_types: Vec<DataType>,
+        output_schema: SchemaRef,
     },
     Negate,
     LimitOffset {
@@ -321,6 +334,7 @@ impl StageConsumes {
                 }
                 OpDesc::Filter { .. }
                 | OpDesc::Project { .. }
+                | OpDesc::TableFunc { .. }
                 | OpDesc::Negate
                 | OpDesc::LimitOffset { .. }
                 | OpDesc::IndexNestedLoopJoin { .. } => {}
@@ -335,6 +349,7 @@ impl StageConsumes {
             }
             SourceDesc::Empty
             | SourceDesc::Values { .. }
+            | SourceDesc::TableFunc { .. }
             | SourceDesc::PaxScan { .. }
             | SourceDesc::IndexScan { .. }
             | SourceDesc::ViewScan { .. } => {}
@@ -787,6 +802,7 @@ fn queue_overflow_bytes(ops: &[OpDesc], ctx: &ExecContext<'_>) -> usize {
             | OpDesc::NestedLoopJoinProbe { output_schema, .. }
             | OpDesc::IndexNestedLoopJoin { output_schema, .. }
             | OpDesc::TemporalJoinProbe { output_schema, .. }
+            | OpDesc::TableFunc { output_schema, .. }
             | OpDesc::Project { output_schema, .. } => {
                 Some(spool_schema_workspace_bytes(output_schema, limit))
             }
@@ -917,6 +933,7 @@ impl<'a> StepRunner<'a> {
             if !stage.ops.iter().all(|op| match op {
                 OpDesc::Project { .. }
                 | OpDesc::Filter { .. }
+                | OpDesc::TableFunc { .. }
                 | OpDesc::KeyedStateLookupJoin { .. } => true,
                 OpDesc::HashJoinProbe { join_id, kind, .. } => {
                     *kind != JoinKind::Full
@@ -1276,6 +1293,7 @@ impl RuntimeState {
             }
             SourceDesc::Empty
             | SourceDesc::Values { .. }
+            | SourceDesc::TableFunc { .. }
             | SourceDesc::PaxScan { .. }
             | SourceDesc::IndexScan { .. }
             | SourceDesc::ViewScan { .. } => {}
@@ -1341,6 +1359,17 @@ impl RuntimeState {
                 rows,
                 output_schema,
             } => BoxedSource::new(ValuesSource::build(rows, output_schema, ctx)?),
+            SourceDesc::TableFunc {
+                kind,
+                args,
+                func_output_types,
+                output_schema,
+            } => BoxedSource::new(TableFuncSource::new(
+                *kind,
+                args.clone(),
+                func_output_types.clone(),
+                Arc::clone(output_schema),
+            )),
             SourceDesc::Spool { spool_id, ordered } => {
                 let buf = Arc::clone(&self.spools[*spool_id]);
                 let source = if *ordered {
@@ -1523,6 +1552,17 @@ impl RuntimeState {
                     exprs.clone(),
                     Arc::clone(output_schema),
                     output_types.clone(),
+                )),
+                OpDesc::TableFunc {
+                    kind,
+                    args,
+                    func_output_types,
+                    output_schema,
+                } => BoxedOp::new(TableFuncOp::new(
+                    *kind,
+                    args.clone(),
+                    func_output_types.clone(),
+                    Arc::clone(output_schema),
                 )),
                 OpDesc::Negate => BoxedOp::new(NegateOp),
                 OpDesc::LimitOffset { .. } => {
@@ -1965,6 +2005,9 @@ impl SourceDesc {
             SourceDesc::Values { rows, .. } => {
                 let _ = write!(out, "{pad}Values [rows={}]", rows.len());
             }
+            SourceDesc::TableFunc { kind, .. } => {
+                let _ = write!(out, "{pad}TableFuncSource [{kind:?}]");
+            }
             SourceDesc::Spool { spool_id, ordered } => {
                 let _ = write!(
                     out,
@@ -2103,6 +2146,9 @@ impl OpDesc {
             }
             OpDesc::Project { exprs, .. } => {
                 let _ = write!(out, "Project [cols={}]", exprs.len());
+            }
+            OpDesc::TableFunc { kind, .. } => {
+                let _ = write!(out, "TableFunc [{kind:?}]");
             }
             OpDesc::Negate => {
                 let _ = write!(out, "Negate");

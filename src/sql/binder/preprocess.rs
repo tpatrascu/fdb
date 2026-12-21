@@ -1188,6 +1188,7 @@ pub(crate) fn bind_cdc_predicate(
         let mut invalid = false;
         expr.visit_nodes(&mut |node| match node {
             BoundExpr::ColumnRef { name, .. } if name == "_row_id" => invalid = true,
+            BoundExpr::ScalarFunc { func, .. } if func.is_non_deterministic() => invalid = true,
             BoundExpr::InList { list, .. } => {
                 for item in list {
                     let mut refs = std::collections::BTreeSet::new();

@@ -30,6 +30,12 @@ fn bind_column_def(c: ast::ColumnDef) -> Result<(ColumnDef, Vec<InlineColumnCons
         )));
     }
     let data_type = sql_data_type_to_fdb(&c.data_type)?;
+    if data_type.is_list() {
+        return Err(Error::SqlPlan(format!(
+            "persisted array column '{name}' ({}) is not yet supported",
+            data_type.name()
+        )));
+    }
     let mut nullable = true;
     let mut default = None;
     let mut col_constraints = Vec::new();
@@ -40,6 +46,20 @@ fn bind_column_def(c: ast::ColumnDef) -> Result<(ColumnDef, Vec<InlineColumnCons
             ast::ColumnOption::Null => nullable = true,
             ast::ColumnOption::Default(expr) => {
                 let bound = bind_expr_no_scope(&expr)?;
+                let mut non_det = false;
+                bound.visit_nodes(&mut |node| {
+                    if let crate::sql::expr::BoundExpr::ScalarFunc { func, .. } = node
+                        && func.is_non_deterministic()
+                    {
+                        non_det = true;
+                    }
+                });
+                if non_det {
+                    return Err(Error::SqlPlan(
+                        "non-deterministic functions are not allowed in column DEFAULT expressions"
+                            .into(),
+                    ));
+                }
                 let raw = eval_expr(&bound, &[], &[])?;
                 default = Some(coerce_value(raw, data_type)?);
             }
@@ -243,6 +263,12 @@ pub(super) fn bind_create_table(
                 return Err(Error::SqlPlan(format!(
                     "CREATE TABLE ... AS column {} ('{col_name}') has an untyped NULL or parameter; add an explicit CAST",
                     i + 1
+                )));
+            }
+            if col_meta.data_type.is_list() {
+                return Err(Error::SqlPlan(format!(
+                    "persisted array column '{col_name}' ({}) is not yet supported",
+                    col_meta.data_type.name()
                 )));
             }
             columns.push(ColumnDef::new(col_name, col_meta.data_type, true));

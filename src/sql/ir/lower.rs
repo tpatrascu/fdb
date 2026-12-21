@@ -353,8 +353,55 @@ impl Lowerer {
         let (mut left_node, mut combined_cols) = self.lower_relation(&from.base, outer_scopes)?;
 
         for j in &from.joins {
-            let (right_node, right_cols) = self.lower_relation(&j.right, outer_scopes)?;
             let left_len = combined_cols.len();
+            if j.is_lateral {
+                let left_cols: Vec<ColId> = combined_cols[..left_len].to_vec();
+                let mut child_outers = outer_scopes.to_vec();
+                child_outers.push(&left_cols);
+                let (mut inner_node, right_cols) = self.lower_relation(&j.right, &child_outers)?;
+                if j.kind == JoinKind::Left {
+                    for &rc in &right_cols {
+                        self.graph.cols[rc.0 as usize].nullable = true;
+                    }
+                }
+                if let Some(ref on_hir) = j.on {
+                    let shifted_on = shift_on_hir_for_left_apply(on_hir, left_len, 0);
+                    let mut inner_cols = right_cols.clone();
+                    inner_node = self.lower_where_filter(
+                        &shifted_on,
+                        inner_node,
+                        &mut inner_cols,
+                        &child_outers,
+                    )?;
+                    if inner_cols.len() > right_cols.len() {
+                        let exprs: Vec<(ColId, MirExpr)> =
+                            right_cols.iter().map(|&c| (c, MirExpr::Col(c))).collect();
+                        inner_node = self.graph.add_node(RelNode::Project {
+                            input: inner_node,
+                            exprs,
+                        });
+                    }
+                }
+                let corr = self.collect_outer_refs(inner_node, &left_cols);
+                let apply_kind = match j.kind {
+                    JoinKind::Left => ApplyKind::Left,
+                    JoinKind::Inner | JoinKind::Cross => ApplyKind::Inner,
+                    other => {
+                        return Err(Error::SqlPlan(format!(
+                            "LATERAL is not supported with {other:?} JOIN"
+                        )));
+                    }
+                };
+                left_node = self.graph.add_node(RelNode::Apply {
+                    outer: left_node,
+                    inner: inner_node,
+                    kind: apply_kind,
+                    correlated_cols: corr,
+                });
+                combined_cols.extend_from_slice(&right_cols);
+                continue;
+            }
+            let (right_node, right_cols) = self.lower_relation(&j.right, outer_scopes)?;
             if j.right_outer || j.kind == JoinKind::Full {
                 // Left-side columns become nullable after RIGHT or FULL OUTER JOIN.
                 for &lc in &combined_cols[..left_len] {
@@ -687,6 +734,30 @@ impl Lowerer {
                 }
                 Ok((sub_node, sub_cols))
             }
+            BoundSource::TableFunc { kind, args } => {
+                let mut mir_args = Vec::with_capacity(args.len());
+                for arg in args {
+                    if hir_contains_subquery(arg) {
+                        return Err(Error::SqlPlan(
+                            "subqueries inside table-valued function arguments are not yet supported; wrap in a LATERAL derived table"
+                                .into(),
+                        ));
+                    }
+                    mir_args.push(self.lower_pure_expr(arg, &[], outer_scopes)?);
+                }
+                let output_cols: Vec<ColId> = rel
+                    .columns
+                    .iter()
+                    .map(|sc| self.graph.mint_col(&sc.name, sc.data_type, sc.nullable))
+                    .collect();
+                let node = self.graph.add_node(RelNode::TableFunc {
+                    input: None,
+                    kind: *kind,
+                    args: mir_args,
+                    output_cols: output_cols.clone(),
+                });
+                Ok((node, output_cols))
+            }
         }
     }
 
@@ -862,6 +933,16 @@ impl Lowerer {
                 .as_ref()
                 .map(|f| self.lower_expr_with_subqueries(f, &mut input, cur_cols, outer_scopes))
                 .transpose()?;
+            let mut mir_order_by = Vec::with_capacity(agg.order_by.len());
+            for ob in &agg.order_by {
+                let expr =
+                    self.lower_expr_with_subqueries(&ob.expr, &mut input, cur_cols, outer_scopes)?;
+                mir_order_by.push(OrderKey {
+                    expr,
+                    asc: ob.asc,
+                    nulls_first: ob.nulls_first,
+                });
+            }
             let nullable = !matches!(
                 agg.kind,
                 crate::sql::binder::AggKind::CountStar | crate::sql::binder::AggKind::Count
@@ -876,6 +957,7 @@ impl Lowerer {
                     args: mir_args,
                     filter: mir_filter,
                     distinct: agg.distinct,
+                    order_by: mir_order_by,
                     output_type: agg.output_type,
                 },
             ));
@@ -1674,6 +1756,10 @@ impl Lowerer {
             MirExpr::Col(c) => self.graph.col_info(*c).nullable,
             MirExpr::Literal(v) => matches!(v, Value::Null),
             MirExpr::Duration(_) | MirExpr::IsNull(_) | MirExpr::IsNotNull(_) => false,
+            MirExpr::ScalarFunc {
+                func: crate::sql::expr::ScalarFunc::Hash64 | crate::sql::expr::ScalarFunc::Random,
+                ..
+            } => false,
             _ => true,
         }
     }
@@ -1703,6 +1789,14 @@ pub(crate) fn collect_subtree_col_refs(
                     for e in r {
                         e.collect_cols(out);
                     }
+                }
+            }
+            RelNode::TableFunc { input, args, .. } => {
+                if let Some(inp) = input {
+                    work.push(*inp);
+                }
+                for a in args {
+                    a.collect_cols(out);
                 }
             }
             RelNode::Filter { input, predicates } => {
@@ -2197,6 +2291,13 @@ fn shift_relation_for_left_apply(
         BoundSource::Derived(sub) => BoundSource::Derived(Box::new(shift_query_for_left_apply(
             sub, left_len, cur_depth,
         ))),
+        BoundSource::TableFunc { kind, args } => BoundSource::TableFunc {
+            kind: *kind,
+            args: args
+                .iter()
+                .map(|a| shift_on_hir_for_left_apply(a, left_len, cur_depth))
+                .collect(),
+        },
         other => other.clone(),
     };
     BoundRelation {
@@ -2222,18 +2323,26 @@ fn shift_select_for_left_apply(
         joins: f
             .joins
             .iter()
-            .map(|j| BoundJoin {
-                kind: j.kind,
-                right_outer: j.right_outer,
-                right: shift_relation_for_left_apply(&j.right, left_len, cur_depth),
-                on: j
-                    .on
-                    .as_ref()
-                    .map(|e| shift_on_hir_for_left_apply(e, left_len, cur_depth)),
-                asof_match: j.asof_match.as_ref().map(|m| BoundAsofMatch {
-                    left_ts: shift_on_hir_for_left_apply(&m.left_ts, left_len, cur_depth),
-                    right_ts: shift_on_hir_for_left_apply(&m.right_ts, left_len, cur_depth),
-                }),
+            .map(|j| {
+                let rhs_depth = if j.is_lateral {
+                    cur_depth + 1
+                } else {
+                    cur_depth
+                };
+                BoundJoin {
+                    kind: j.kind,
+                    right_outer: j.right_outer,
+                    is_lateral: j.is_lateral,
+                    right: shift_relation_for_left_apply(&j.right, left_len, rhs_depth),
+                    on: j
+                        .on
+                        .as_ref()
+                        .map(|e| shift_on_hir_for_left_apply(e, left_len, cur_depth)),
+                    asof_match: j.asof_match.as_ref().map(|m| BoundAsofMatch {
+                        left_ts: shift_on_hir_for_left_apply(&m.left_ts, left_len, cur_depth),
+                        right_ts: shift_on_hir_for_left_apply(&m.right_ts, left_len, cur_depth),
+                    }),
+                }
             })
             .collect(),
     });
@@ -2264,6 +2373,15 @@ fn shift_select_for_left_apply(
                     .as_ref()
                     .map(|e| shift_on_hir_for_left_apply(e, left_len, cur_depth)),
                 distinct: a.distinct,
+                order_by: a
+                    .order_by
+                    .iter()
+                    .map(|ob| HirOrderBy {
+                        expr: shift_on_hir_for_left_apply(&ob.expr, left_len, cur_depth),
+                        asc: ob.asc,
+                        nulls_first: ob.nulls_first,
+                    })
+                    .collect(),
                 output_type: a.output_type,
             })
             .collect(),

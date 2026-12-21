@@ -306,7 +306,8 @@ pub(super) fn bind_update(db: &Database, upd: ast::Update, keys: &CteKeys) -> Re
         | BoundSource::Cte(_)
         | BoundSource::RecursiveSelf(_)
         | BoundSource::RecursiveState(_)
-        | BoundSource::Derived(_) => {
+        | BoundSource::Derived(_)
+        | BoundSource::TableFunc { .. } => {
             return Err(Error::SqlPlan(format!("cannot UPDATE '{}'", rel.name)));
         }
     };
@@ -412,7 +413,8 @@ fn bind_update_from(
         | BoundSource::Cte(_)
         | BoundSource::RecursiveSelf(_)
         | BoundSource::RecursiveState(_)
-        | BoundSource::Derived(_) => {
+        | BoundSource::Derived(_)
+        | BoundSource::TableFunc { .. } => {
             return Err(Error::SqlPlan(format!(
                 "cannot UPDATE '{}'",
                 target_rel.name
@@ -435,6 +437,7 @@ fn bind_update_from(
     bound_from.joins.push(BoundJoin {
         kind: JoinKind::Cross,
         right_outer: false,
+        is_lateral: false,
         right: target_rel,
         on: None,
         asof_match: None,
@@ -625,7 +628,8 @@ pub(super) fn bind_delete(db: &Database, del: ast::Delete, keys: &CteKeys) -> Re
         | BoundSource::Cte(_)
         | BoundSource::RecursiveSelf(_)
         | BoundSource::RecursiveState(_)
-        | BoundSource::Derived(_) => {
+        | BoundSource::Derived(_)
+        | BoundSource::TableFunc { .. } => {
             return Err(Error::SqlPlan(format!("cannot DELETE from '{}'", rel.name)));
         }
     };
@@ -669,7 +673,8 @@ fn bind_delete_using(
         | BoundSource::Cte(_)
         | BoundSource::RecursiveSelf(_)
         | BoundSource::RecursiveState(_)
-        | BoundSource::Derived(_) => {
+        | BoundSource::Derived(_)
+        | BoundSource::TableFunc { .. } => {
             return Err(Error::SqlPlan(format!(
                 "cannot DELETE from '{}'",
                 target_rel.name
@@ -689,6 +694,7 @@ fn bind_delete_using(
     bound_from.joins.push(BoundJoin {
         kind: JoinKind::Cross,
         right_outer: false,
+        is_lateral: false,
         right: target_rel,
         on: None,
         asof_match: None,

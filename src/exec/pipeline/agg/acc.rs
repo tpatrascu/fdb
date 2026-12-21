@@ -10,6 +10,7 @@ pub(super) enum GroupKeyCol {
     Timestamp(Vec<Option<i64>>),
     VarChar(Vec<Option<String>>),
     VarBytes(Vec<Option<Vec<u8>>>),
+    List(DataType, Vec<Option<Value>>),
 }
 
 impl GroupKeyCol {
@@ -24,16 +25,13 @@ impl GroupKeyCol {
             DataType::Timestamp => Self::Timestamp(Vec::new()),
             DataType::VarChar => Self::VarChar(Vec::new()),
             DataType::VarBytes => Self::VarBytes(Vec::new()),
+            dt @ DataType::List { .. } => Self::List(dt, Vec::new()),
         }
     }
 
     /// Append `v`. Returns the heap bytes it keeps.
     pub(super) fn push_value(&mut self, v: Value) -> Result<usize> {
-        let payload = match &v {
-            Value::VarChar(text) => text.capacity(),
-            Value::VarBytes(bytes) => bytes.capacity(),
-            _ => 0,
-        };
+        let payload = crate::types::value_heap_bytes(&v);
         match (self, v) {
             (Self::Bool(vec), Value::Null) => vec.push(None),
             (Self::Bool(vec), Value::Bool(x)) => vec.push(Some(x)),
@@ -53,6 +51,12 @@ impl GroupKeyCol {
             (Self::VarChar(vec), Value::VarChar(x)) => vec.push(Some(x)),
             (Self::VarBytes(vec), Value::Null) => vec.push(None),
             (Self::VarBytes(vec), Value::VarBytes(x)) => vec.push(Some(x)),
+            (Self::List(_, vec), Value::Null) => vec.push(None),
+            (Self::List(dt, vec), val @ Value::List { .. })
+                if crate::sql::types::value_data_type(&val) == Some(*dt) =>
+            {
+                vec.push(Some(val));
+            }
             (col, other) => {
                 let dt = col.data_type();
                 let coerced = coerce_value(other, dt)?;
@@ -73,6 +77,7 @@ impl GroupKeyCol {
             Self::Timestamp(_) => DataType::Timestamp,
             Self::VarChar(_) => DataType::VarChar,
             Self::VarBytes(_) => DataType::VarBytes,
+            Self::List(dt, _) => *dt,
         }
     }
 
@@ -96,6 +101,12 @@ impl GroupKeyCol {
                 let bytes = s[src_gid].take();
                 let payload = bytes.as_ref().map_or(0, Vec::capacity);
                 d.push(bytes);
+                return payload;
+            }
+            (Self::List(_, d), Self::List(_, s)) => {
+                let val = s[src_gid].take();
+                let payload = val.as_ref().map_or(0, crate::types::value_heap_bytes);
+                d.push(val);
                 return payload;
             }
             _ => unreachable!("mismatched GroupKeyCol variants"),
@@ -144,6 +155,14 @@ impl GroupKeyCol {
                 }
                 Arc::new(b.finish())
             }
+            Self::List(dt, v) => {
+                let vals: Vec<Value> = v
+                    .into_iter()
+                    .map(|opt| opt.unwrap_or(Value::Null))
+                    .collect();
+                crate::exec::batch::values_to_arrow_array(&vals, dt)
+                    .expect("validated List group keys")
+            }
         }
     }
 }
@@ -159,6 +178,7 @@ pub(super) enum ExtremeCol {
     Timestamp(Vec<Option<i64>>),
     VarChar(Vec<Option<String>>),
     VarBytes(Vec<Option<Vec<u8>>>),
+    List(DataType, Vec<Option<Value>>),
 }
 
 impl ExtremeCol {
@@ -173,6 +193,7 @@ impl ExtremeCol {
             DataType::Timestamp => Self::Timestamp(Vec::new()),
             DataType::VarChar => Self::VarChar(Vec::new()),
             DataType::VarBytes => Self::VarBytes(Vec::new()),
+            dt @ DataType::List { .. } => Self::List(dt, Vec::new()),
         }
     }
 
@@ -187,6 +208,7 @@ impl ExtremeCol {
             Self::Timestamp(_) => DataType::Timestamp,
             Self::VarChar(_) => DataType::VarChar,
             Self::VarBytes(_) => DataType::VarBytes,
+            Self::List(dt, _) => *dt,
         }
     }
 
@@ -201,6 +223,7 @@ impl ExtremeCol {
             Self::Timestamp(v) => v.push(None),
             Self::VarChar(v) => v.push(None),
             Self::VarBytes(v) => v.push(None),
+            Self::List(_, v) => v.push(None),
         }
     }
 
@@ -271,6 +294,7 @@ impl ExtremeCol {
             Self::VarBytes(vec) => {
                 fold_view!(vec, BinaryViewArray, min_binary_view, max_binary_view)
             }
+            Self::List(_, _) => return false,
         }
         true
     }
@@ -369,6 +393,22 @@ impl ExtremeCol {
                     }
                 }
             }
+            Self::List(_, vec) => {
+                let reader =
+                    crate::sql::types::ColumnReader::from_array(arr).expect("validated List array");
+                for (i, &gid) in gids.iter().enumerate() {
+                    if arr.is_null(i) {
+                        continue;
+                    }
+                    let v = reader.get(i);
+                    let slot = &mut vec[gid];
+                    if slot.as_ref().is_none_or(|cur| {
+                        crate::sql::expr::sql_compare(&v, cur).ok().flatten() == Some(want)
+                    }) {
+                        *slot = Some(v);
+                    }
+                }
+            }
         }
     }
 
@@ -446,6 +486,15 @@ impl ExtremeCol {
                     d[dst_gid] = Some(v);
                 }
             }
+            (Self::List(_, d), Self::List(_, s)) => {
+                if let Some(v) = s[src_gid].take()
+                    && d[dst_gid].as_ref().is_none_or(|cur| {
+                        crate::sql::expr::sql_compare(&v, cur).ok().flatten() == Some(want)
+                    })
+                {
+                    d[dst_gid] = Some(v);
+                }
+            }
             _ => unreachable!("mismatched ExtremeCol types"),
         }
     }
@@ -491,6 +540,14 @@ impl ExtremeCol {
                 }
                 Arc::new(b.finish())
             }
+            Self::List(dt, v) => {
+                let vals: Vec<Value> = v
+                    .into_iter()
+                    .map(|opt| opt.unwrap_or(Value::Null))
+                    .collect();
+                crate::exec::batch::values_to_arrow_array(&vals, dt)
+                    .expect("validated List extreme values")
+            }
         }
     }
 
@@ -501,6 +558,9 @@ impl ExtremeCol {
             }),
             Self::VarBytes(values) => values.iter().flatten().fold(0usize, |total, value| {
                 total.saturating_add(value.capacity())
+            }),
+            Self::List(_, values) => values.iter().flatten().fold(0usize, |total, value| {
+                total.saturating_add(crate::types::value_heap_bytes(value))
             }),
             _ => 0,
         }
@@ -590,6 +650,11 @@ impl ExtremeCol {
                     .unwrap()
                     .value(row);
                 Some(v.cmp(cur))
+            }
+            Self::List(_, vec) => {
+                let cur = vec[gid].as_ref()?;
+                let v = crate::exec::batch::extract_value_at(arr, row).ok()?;
+                crate::sql::expr::sql_compare(&v, cur).ok().flatten()
             }
         }
     }
@@ -685,6 +750,10 @@ impl ExtremeCol {
                         .to_vec()
                 });
             }
+            Self::List(_, vec) => {
+                vec[gid] = (!is_null)
+                    .then(|| crate::exec::batch::extract_value_at(arr, row).expect("List row"));
+            }
         }
     }
 
@@ -735,6 +804,14 @@ impl ExtremeCol {
                 let sv = s[src_gid].as_deref()?;
                 Some(d[dst_gid].as_deref().map(|dv| sv.cmp(dv)))
             }
+            (Self::List(_, d), Self::List(_, s)) => {
+                let sv = s[src_gid].as_ref()?;
+                Some(
+                    d[dst_gid]
+                        .as_ref()
+                        .map(|dv| crate::sql::expr::sql_compare(sv, dv).unwrap().unwrap()),
+                )
+            }
             _ => unreachable!("mismatched ExtremeCol types"),
         }
     }
@@ -759,6 +836,7 @@ impl ExtremeCol {
             (Self::Float64(d), Self::Float64(s)) => d[dst_gid] = s[src_gid],
             (Self::VarChar(d), Self::VarChar(s)) => d[dst_gid] = s[src_gid].take(),
             (Self::VarBytes(d), Self::VarBytes(s)) => d[dst_gid] = s[src_gid].take(),
+            (Self::List(_, d), Self::List(_, s)) => d[dst_gid] = s[src_gid].take(),
             _ => unreachable!("mismatched ExtremeCol types"),
         }
     }
@@ -854,6 +932,491 @@ impl ArgExtremeState {
     }
 }
 
+pub(super) struct ArrayAggEntry {
+    pub(super) val: Value,
+    pub(super) sort_key: Vec<u8>,
+}
+
+impl ArrayAggEntry {
+    #[inline]
+    pub(super) fn payload_bytes(&self) -> usize {
+        size_of::<Self>()
+            .saturating_add(crate::types::value_heap_bytes(&self.val))
+            .saturating_add(self.sort_key.len())
+    }
+}
+
+pub(super) struct ArrayAggState {
+    pub(super) output_type: DataType,
+    pub(super) elem_type: DataType,
+    pub(super) distinct: bool,
+    pub(super) order_specs: Vec<(bool, bool)>,
+    pub(super) groups: Vec<Option<Vec<ArrayAggEntry>>>,
+    pub(super) group_bytes: Vec<usize>,
+    pub(super) total_bytes: usize,
+}
+
+impl ArrayAggState {
+    fn new(spec: &VecAggSpec) -> Self {
+        let elem_type = spec.output_type.element_type().unwrap_or(DataType::VarChar);
+        let order_specs = spec
+            .order_by
+            .iter()
+            .map(|o| (o.asc, o.nulls_first))
+            .collect();
+        Self {
+            output_type: spec.output_type,
+            elem_type,
+            distinct: spec.distinct,
+            order_specs,
+            groups: Vec::new(),
+            group_bytes: Vec::new(),
+            total_bytes: 0,
+        }
+    }
+
+    fn push_empty(&mut self) {
+        self.groups.push(None);
+        self.group_bytes.push(0);
+    }
+
+    #[inline]
+    fn push_entry(&mut self, gid: usize, entry: ArrayAggEntry) -> Result<()> {
+        let bytes = entry.payload_bytes();
+        let vec = self.groups[gid].get_or_insert_with(Vec::new);
+        if !self.distinct && vec.len() >= crate::types::MAX_ARRAY_ELEMENTS {
+            return Err(Error::SqlExec(format!(
+                "ARRAY_AGG element count exceeds maximum of {}",
+                crate::types::MAX_ARRAY_ELEMENTS
+            )));
+        }
+        vec.push(entry);
+        self.group_bytes[gid] = self.group_bytes[gid].saturating_add(bytes);
+        self.total_bytes = self.total_bytes.saturating_add(bytes);
+        Ok(())
+    }
+
+    fn update_batch(
+        &mut self,
+        arg_cv: ColumnarValue,
+        order_vals: &[ColumnarValue],
+        gids: &[usize],
+        n_rows: usize,
+    ) -> Result<()> {
+        let arr = arg_cv.into_array(n_rows, self.elem_type)?;
+        let reader = ColumnReader::from_array(arr.as_ref())?;
+        let has_order = !self.order_specs.is_empty();
+        for (row, &gid) in gids.iter().enumerate() {
+            let val = reader.get(row);
+            let sort_key = if has_order {
+                let mut buf = Vec::new();
+                for (cv, &(asc, nulls_first)) in order_vals.iter().zip(&self.order_specs) {
+                    let kv = cv.value_at(row)?;
+                    encode_value_ordered(&kv, asc, nulls_first, &mut buf);
+                }
+                // Deterministic ENG-11 tie-breaker by value order (NULLs last).
+                encode_value_ordered(&val, true, false, &mut buf);
+                buf
+            } else {
+                Vec::new()
+            };
+            self.push_entry(gid, ArrayAggEntry { val, sort_key })?;
+        }
+        Ok(())
+    }
+
+    fn merge_slot(&mut self, dst_gid: usize, src: &mut Self, src_gid: usize) -> Result<()> {
+        let Some(src_items) = src.groups[src_gid].take() else {
+            return Ok(());
+        };
+        let moved_bytes = std::mem::take(&mut src.group_bytes[src_gid]);
+        src.total_bytes = src.total_bytes.saturating_sub(moved_bytes);
+        let dst = self.groups[dst_gid].get_or_insert_with(Vec::new);
+        if !self.distinct
+            && dst.len().saturating_add(src_items.len()) > crate::types::MAX_ARRAY_ELEMENTS
+        {
+            return Err(Error::SqlExec(format!(
+                "ARRAY_AGG element count exceeds maximum of {}",
+                crate::types::MAX_ARRAY_ELEMENTS
+            )));
+        }
+        dst.extend(src_items);
+        self.group_bytes[dst_gid] = self.group_bytes[dst_gid].saturating_add(moved_bytes);
+        self.total_bytes = self.total_bytes.saturating_add(moved_bytes);
+        Ok(())
+    }
+
+    pub(super) fn partial_array_range(&self, start: usize, end: usize) -> ArrayRef {
+        let has_order = !self.order_specs.is_empty();
+        let slice = &self.groups[start..end];
+        let mut raw_buf = Vec::new();
+        let mut spans: Vec<Option<(usize, usize)>> = Vec::with_capacity(slice.len());
+        let mut non_inline_bytes = 0usize;
+        for (offset, group) in slice.iter().enumerate() {
+            let Some(entries) = group else {
+                spans.push(None);
+                continue;
+            };
+            let begin = raw_buf.len();
+            let payload_b = self.group_bytes[start + offset] as u64;
+            raw_buf.extend_from_slice(&(entries.len() as u32).to_le_bytes());
+            raw_buf.extend_from_slice(&payload_b.to_le_bytes());
+            for entry in entries {
+                if has_order {
+                    raw_buf.extend_from_slice(&(entry.sort_key.len() as u32).to_le_bytes());
+                    raw_buf.extend_from_slice(&entry.sort_key);
+                }
+                entry.val.encode(&mut raw_buf);
+            }
+            let len = raw_buf.len() - begin;
+            if len > 12 {
+                non_inline_bytes = non_inline_bytes.saturating_add(len);
+            }
+            spans.push(Some((begin, raw_buf.len())));
+        }
+        let block_size = non_inline_bytes.clamp(1, 64 * 1024 * 1024) as u32;
+        let mut builder =
+            BinaryViewBuilder::with_capacity(slice.len()).with_fixed_block_size(block_size);
+        for span in spans {
+            match span {
+                None => builder.append_null(),
+                Some((s, e)) => builder.append_value(&raw_buf[s..e]),
+            }
+        }
+        Arc::new(builder.finish())
+    }
+
+    pub(super) fn merge_partial_column(&mut self, array: &dyn Array, gids: &[usize]) -> Result<()> {
+        let has_order = !self.order_specs.is_empty();
+        let bin = array.as_any().downcast_ref::<BinaryViewArray>().unwrap();
+        for (row, &gid) in gids.iter().enumerate() {
+            if bin.is_null(row) {
+                continue;
+            }
+            let mut input = bin.value(row);
+            let count = read_u32(&mut input)? as usize;
+            let _stored_bytes = read_slice(&mut input, 8)?;
+            if !self.distinct && count > crate::types::MAX_ARRAY_ELEMENTS {
+                return Err(Error::SqlExec(format!(
+                    "ARRAY_AGG element count exceeds maximum of {}",
+                    crate::types::MAX_ARRAY_ELEMENTS
+                )));
+            }
+            let dst = self.groups[gid].get_or_insert_with(|| Vec::with_capacity(count));
+            dst.reserve(count);
+            for _ in 0..count {
+                let sort_key = if has_order {
+                    let klen = read_u32(&mut input)? as usize;
+                    read_slice(&mut input, klen)?.to_vec()
+                } else {
+                    Vec::new()
+                };
+                let val = Value::decode(&mut input)?;
+                self.push_entry(gid, ArrayAggEntry { val, sort_key })?;
+            }
+            if !input.is_empty() {
+                return Err(Error::InvalidSchema(
+                    "trailing bytes in ARRAY_AGG partial state".into(),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn into_arrow_array(self) -> Result<ArrayRef> {
+        let (elem, depth) = self.output_type.list_parts().ok_or_else(|| {
+            Error::InvalidSchema(format!(
+                "ARRAY_AGG output type must be List, got {}",
+                self.output_type.name()
+            ))
+        })?;
+        let has_order = !self.order_specs.is_empty();
+        let mut out_vals = Vec::with_capacity(self.groups.len());
+        let mut key_buf = Vec::new();
+        for group in self.groups {
+            let Some(mut entries) = group else {
+                out_vals.push(Value::Null);
+                continue;
+            };
+            if has_order {
+                entries.sort_by(|a, b| a.sort_key.cmp(&b.sort_key));
+            }
+            let values: Vec<Value> = if self.distinct {
+                let mut seen = std::collections::HashSet::with_capacity(entries.len());
+                let mut deduped = Vec::with_capacity(entries.len());
+                for entry in entries {
+                    key_buf.clear();
+                    crate::exec::join_core::encode_join_key_value(
+                        &entry.val,
+                        true,
+                        &mut key_buf,
+                        false,
+                    );
+                    if seen.insert(key_buf.clone()) {
+                        deduped.push(entry.val);
+                    }
+                }
+                deduped
+            } else {
+                entries.into_iter().map(|e| e.val).collect()
+            };
+            crate::types::validate_list_element_count(&values)?;
+            out_vals.push(Value::List {
+                elem,
+                depth,
+                values,
+            });
+        }
+        crate::exec::batch::values_to_arrow_array(&out_vals, self.output_type)
+    }
+}
+
+pub(super) struct StringAggEntry {
+    pub(super) val: String,
+    pub(super) sep: String,
+    pub(super) sort_key: Vec<u8>,
+}
+
+impl StringAggEntry {
+    #[inline]
+    pub(super) fn payload_bytes(&self) -> usize {
+        size_of::<Self>()
+            .saturating_add(self.val.len())
+            .saturating_add(self.sep.len())
+            .saturating_add(self.sort_key.len())
+    }
+}
+
+pub(super) struct StringAggState {
+    pub(super) distinct: bool,
+    pub(super) order_specs: Vec<(bool, bool)>,
+    pub(super) groups: Vec<Option<Vec<StringAggEntry>>>,
+    pub(super) group_bytes: Vec<usize>,
+    pub(super) total_bytes: usize,
+}
+
+impl StringAggState {
+    fn new(spec: &VecAggSpec) -> Self {
+        let order_specs = spec
+            .order_by
+            .iter()
+            .map(|o| (o.asc, o.nulls_first))
+            .collect();
+        Self {
+            distinct: spec.distinct,
+            order_specs,
+            groups: Vec::new(),
+            group_bytes: Vec::new(),
+            total_bytes: 0,
+        }
+    }
+
+    fn push_empty(&mut self) {
+        self.groups.push(None);
+        self.group_bytes.push(0);
+    }
+
+    #[inline]
+    fn push_entry(&mut self, gid: usize, entry: StringAggEntry) {
+        let bytes = entry.payload_bytes();
+        self.groups[gid].get_or_insert_with(Vec::new).push(entry);
+        self.group_bytes[gid] = self.group_bytes[gid].saturating_add(bytes);
+        self.total_bytes = self.total_bytes.saturating_add(bytes);
+    }
+
+    fn update_batch(
+        &mut self,
+        val_cv: ColumnarValue,
+        sep_cv: ColumnarValue,
+        order_vals: &[ColumnarValue],
+        gids: &[usize],
+        n_rows: usize,
+    ) -> Result<()> {
+        let val_arr = val_cv.into_array(n_rows, DataType::VarChar)?;
+        let sep_arr = sep_cv.into_array(n_rows, DataType::VarChar)?;
+        let vals = val_arr.as_any().downcast_ref::<StringViewArray>().unwrap();
+        let seps = sep_arr.as_any().downcast_ref::<StringViewArray>().unwrap();
+        let has_order = !self.order_specs.is_empty();
+        for (row, &gid) in gids.iter().enumerate() {
+            if vals.is_null(row) || seps.is_null(row) {
+                continue;
+            }
+            let val = vals.value(row).to_string();
+            let sep = seps.value(row).to_string();
+            let sort_key = if has_order {
+                let mut buf = Vec::new();
+                for (cv, &(asc, nulls_first)) in order_vals.iter().zip(&self.order_specs) {
+                    let kv = cv.value_at(row)?;
+                    encode_value_ordered(&kv, asc, nulls_first, &mut buf);
+                }
+                encode_value_ordered(&Value::VarChar(val.clone()), true, false, &mut buf);
+                buf
+            } else {
+                Vec::new()
+            };
+            self.push_entry(gid, StringAggEntry { val, sep, sort_key });
+        }
+        Ok(())
+    }
+
+    fn merge_slot(&mut self, dst_gid: usize, src: &mut Self, src_gid: usize) {
+        let Some(src_items) = src.groups[src_gid].take() else {
+            return;
+        };
+        let moved_bytes = std::mem::take(&mut src.group_bytes[src_gid]);
+        src.total_bytes = src.total_bytes.saturating_sub(moved_bytes);
+        self.groups[dst_gid]
+            .get_or_insert_with(Vec::new)
+            .extend(src_items);
+        self.group_bytes[dst_gid] = self.group_bytes[dst_gid].saturating_add(moved_bytes);
+        self.total_bytes = self.total_bytes.saturating_add(moved_bytes);
+    }
+
+    pub(super) fn partial_array_range(&self, start: usize, end: usize) -> ArrayRef {
+        let has_order = !self.order_specs.is_empty();
+        let slice = &self.groups[start..end];
+        let mut raw_buf = Vec::new();
+        let mut spans: Vec<Option<(usize, usize)>> = Vec::with_capacity(slice.len());
+        let mut non_inline_bytes = 0usize;
+        for (offset, group) in slice.iter().enumerate() {
+            let Some(entries) = group else {
+                spans.push(None);
+                continue;
+            };
+            let begin = raw_buf.len();
+            let payload_b = self.group_bytes[start + offset] as u64;
+            raw_buf.extend_from_slice(&(entries.len() as u32).to_le_bytes());
+            raw_buf.extend_from_slice(&payload_b.to_le_bytes());
+            for entry in entries {
+                if has_order {
+                    raw_buf.extend_from_slice(&(entry.sort_key.len() as u32).to_le_bytes());
+                    raw_buf.extend_from_slice(&entry.sort_key);
+                }
+                raw_buf.extend_from_slice(&(entry.val.len() as u32).to_le_bytes());
+                raw_buf.extend_from_slice(entry.val.as_bytes());
+                raw_buf.extend_from_slice(&(entry.sep.len() as u32).to_le_bytes());
+                raw_buf.extend_from_slice(entry.sep.as_bytes());
+            }
+            let len = raw_buf.len() - begin;
+            if len > 12 {
+                non_inline_bytes = non_inline_bytes.saturating_add(len);
+            }
+            spans.push(Some((begin, raw_buf.len())));
+        }
+        let block_size = non_inline_bytes.clamp(1, 64 * 1024 * 1024) as u32;
+        let mut builder =
+            BinaryViewBuilder::with_capacity(slice.len()).with_fixed_block_size(block_size);
+        for span in spans {
+            match span {
+                None => builder.append_null(),
+                Some((s, e)) => builder.append_value(&raw_buf[s..e]),
+            }
+        }
+        Arc::new(builder.finish())
+    }
+
+    pub(super) fn merge_partial_column(&mut self, array: &dyn Array, gids: &[usize]) -> Result<()> {
+        let has_order = !self.order_specs.is_empty();
+        let bin = array.as_any().downcast_ref::<BinaryViewArray>().unwrap();
+        for (row, &gid) in gids.iter().enumerate() {
+            if bin.is_null(row) {
+                continue;
+            }
+            let mut input = bin.value(row);
+            let count = read_u32(&mut input)? as usize;
+            let _stored_bytes = read_slice(&mut input, 8)?;
+            self.groups[gid]
+                .get_or_insert_with(|| Vec::with_capacity(count))
+                .reserve(count);
+            for _ in 0..count {
+                let sort_key = if has_order {
+                    let klen = read_u32(&mut input)? as usize;
+                    read_slice(&mut input, klen)?.to_vec()
+                } else {
+                    Vec::new()
+                };
+                let vlen = read_u32(&mut input)? as usize;
+                let vbytes = read_slice(&mut input, vlen)?;
+                let val = std::str::from_utf8(vbytes)
+                    .map_err(|_| {
+                        Error::InvalidSchema("invalid UTF-8 in STRING_AGG partial".into())
+                    })?
+                    .to_string();
+                let slen = read_u32(&mut input)? as usize;
+                let sbytes = read_slice(&mut input, slen)?;
+                let sep = std::str::from_utf8(sbytes)
+                    .map_err(|_| {
+                        Error::InvalidSchema("invalid UTF-8 in STRING_AGG separator".into())
+                    })?
+                    .to_string();
+                self.push_entry(gid, StringAggEntry { val, sep, sort_key });
+            }
+            if !input.is_empty() {
+                return Err(Error::InvalidSchema(
+                    "trailing bytes in STRING_AGG partial state".into(),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn into_arrow_array(self) -> Result<ArrayRef> {
+        let has_order = !self.order_specs.is_empty();
+        let mut raw_buf = String::new();
+        let mut spans: Vec<Option<(usize, usize)>> = Vec::with_capacity(self.groups.len());
+        let mut non_inline_bytes = 0usize;
+        for group in self.groups {
+            let Some(mut entries) = group else {
+                spans.push(None);
+                continue;
+            };
+            if entries.is_empty() {
+                spans.push(None);
+                continue;
+            }
+            if has_order {
+                entries.sort_by(|a, b| a.sort_key.cmp(&b.sort_key));
+            }
+            let begin = raw_buf.len();
+            let mut first = true;
+            let mut seen = self
+                .distinct
+                .then(|| std::collections::HashSet::with_capacity(entries.len()));
+            for entry in entries {
+                if let Some(ref mut set) = seen
+                    && !set.insert(entry.val.clone())
+                {
+                    continue;
+                }
+                if !first {
+                    raw_buf.push_str(&entry.sep);
+                }
+                raw_buf.push_str(&entry.val);
+                first = false;
+            }
+            if first {
+                spans.push(None);
+            } else {
+                let len = raw_buf.len() - begin;
+                if len > 12 {
+                    non_inline_bytes = non_inline_bytes.saturating_add(len);
+                }
+                spans.push(Some((begin, raw_buf.len())));
+            }
+        }
+        let block_size = non_inline_bytes.clamp(1, 64 * 1024 * 1024) as u32;
+        let mut builder =
+            StringViewBuilder::with_capacity(spans.len()).with_fixed_block_size(block_size);
+        for span in spans {
+            match span {
+                None => builder.append_null(),
+                Some((s, e)) => builder.append_value(&raw_buf[s..e]),
+            }
+        }
+        Ok(Arc::new(builder.finish()))
+    }
+}
+
 /// Columnar SoA accumulator for one aggregate expression across all groups `0..num_groups`.
 pub(super) enum ColAggAcc {
     CountStar(Vec<i64>),
@@ -876,6 +1439,8 @@ pub(super) enum ColAggAcc {
     Max(ExtremeCol),
     ArgMin(ArgExtremeState),
     ArgMax(ArgExtremeState),
+    ArrayAgg(ArrayAggState),
+    StringAgg(StringAggState),
 }
 
 fn merge_float_sum(dst: &mut Option<Box<ExactFloatSum>>, src: &mut Option<Box<ExactFloatSum>>) {
@@ -973,6 +1538,8 @@ impl ColAggAcc {
                 spec.output_type,
                 spec.key_type.unwrap_or(DataType::VarChar),
             )),
+            AggKind::ArrayAgg => Self::ArrayAgg(ArrayAggState::new(spec)),
+            AggKind::StringAgg => Self::StringAgg(StringAggState::new(spec)),
         }
     }
 
@@ -999,6 +1566,8 @@ impl ColAggAcc {
             }
             Self::Min(e) | Self::Max(e) => e.push_empty(),
             Self::ArgMin(s) | Self::ArgMax(s) => s.push_empty(),
+            Self::ArrayAgg(s) => s.push_empty(),
+            Self::StringAgg(s) => s.push_empty(),
         }
     }
 
@@ -1066,7 +1635,10 @@ impl ColAggAcc {
             counts[0] += n_rows as i64;
             return Ok(true);
         }
-        if matches!(self, Self::ArgMin(_) | Self::ArgMax(_)) {
+        if matches!(
+            self,
+            Self::ArgMin(_) | Self::ArgMax(_) | Self::ArrayAgg(_) | Self::StringAgg(_)
+        ) {
             return Ok(false);
         }
         let Some(ColumnarValue::Array(arr)) = args.first() else {
@@ -1136,7 +1708,9 @@ impl ColAggAcc {
             }
             Self::Min(ext) => return Ok(ext.update_single(arr.as_ref(), true)),
             Self::Max(ext) => return Ok(ext.update_single(arr.as_ref(), false)),
-            Self::ArgMin(_) | Self::ArgMax(_) => return Ok(false),
+            Self::ArgMin(_) | Self::ArgMax(_) | Self::ArrayAgg(_) | Self::StringAgg(_) => {
+                return Ok(false);
+            }
         }
         Ok(true)
     }
@@ -1144,6 +1718,7 @@ impl ColAggAcc {
     pub(super) fn update_batch(
         &mut self,
         mut arg_vals: Vec<ColumnarValue>,
+        order_vals: &[ColumnarValue],
         gids: &[usize],
         n_rows: usize,
     ) -> Result<()> {
@@ -1369,6 +1944,22 @@ impl ColAggAcc {
                 let key_arr = key_val.into_array(n_rows, state.keys.data_type())?;
                 state.update_from_arrays(arg_arr.as_ref(), key_arr.as_ref(), gids, false);
             }
+            Self::ArrayAgg(state) => {
+                let val_cv = arg_vals
+                    .pop()
+                    .ok_or_else(|| Error::InvalidSchema("ARRAY_AGG requires 1 argument".into()))?;
+                state.update_batch(val_cv, order_vals, gids, n_rows)?;
+            }
+            Self::StringAgg(state) => {
+                if arg_vals.len() != 2 {
+                    return Err(Error::InvalidSchema(
+                        "STRING_AGG requires 2 arguments".into(),
+                    ));
+                }
+                let sep_cv = arg_vals.pop().unwrap();
+                let val_cv = arg_vals.pop().unwrap();
+                state.update_batch(val_cv, sep_cv, order_vals, gids, n_rows)?;
+            }
         }
         Ok(())
     }
@@ -1440,6 +2031,8 @@ impl ColAggAcc {
             (Self::Max(d), Self::Max(s)) => d.merge_slot(dst_gid, s, src_gid, false),
             (Self::ArgMin(d), Self::ArgMin(s)) => d.merge_slot(dst_gid, s, src_gid, true),
             (Self::ArgMax(d), Self::ArgMax(s)) => d.merge_slot(dst_gid, s, src_gid, false),
+            (Self::ArrayAgg(d), Self::ArrayAgg(s)) => d.merge_slot(dst_gid, s, src_gid)?,
+            (Self::StringAgg(d), Self::StringAgg(s)) => d.merge_slot(dst_gid, s, src_gid),
             _ => unreachable!("mismatched ColAggAcc variants"),
         }
         Ok(())
@@ -1489,6 +2082,8 @@ impl ColAggAcc {
             }
             Self::Min(e) | Self::Max(e) => Ok(e.into_arrow_array()),
             Self::ArgMin(s) | Self::ArgMax(s) => Ok(s.args.into_arrow_array()),
+            Self::ArrayAgg(s) => s.into_arrow_array(),
+            Self::StringAgg(s) => s.into_arrow_array(),
         }
     }
 }

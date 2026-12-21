@@ -1572,3 +1572,810 @@ fn g1_permanent_ctas_truncate_and_multi_table_dml() {
         );
     }
 }
+
+#[test]
+fn arrays_literals_operators_quantified_3vl_and_spill_memory_accounting() {
+    use fdb::ScalarType;
+    use std::num::NonZeroU8;
+
+    let dir = TestDir::new();
+    let db = Arc::new(
+        Database::open(
+            &dir.0,
+            DbConfig {
+                page_size: 8192,
+                sync_on_commit: false,
+                exec: ExecutionConfig {
+                    worker_threads: 2,
+                    target_batch_size: 16,
+                    memory_limit_bytes: 256 * 1024,
+                    ..ExecutionConfig::default()
+                },
+                ..DbConfig::default()
+            },
+        )
+        .unwrap(),
+    );
+    let mut s = SqlSession::new(Arc::clone(&db));
+
+    let i64_list = |vals: &[Option<i64>]| Value::List {
+        elem: ScalarType::Int64,
+        depth: NonZeroU8::new(1).unwrap(),
+        values: vals
+            .iter()
+            .map(|o| o.map_or(Value::Null, Value::Int64))
+            .collect(),
+    };
+
+    // 1. Constructors, casts, nested depths 1..=4, depth-5 rejection, persisted rejection.
+    assert_eq!(
+        query_rows(
+            s.execute("SELECT ARRAY[1, 2, 3], ARRAY[]::BIGINT[]")
+                .unwrap()
+        ),
+        vec![vec![i64_list(&[Some(1), Some(2), Some(3)]), i64_list(&[]),]]
+    );
+    assert!(s.execute("SELECT ARRAY[]").is_err());
+    assert!(s.execute("CREATE TABLE bad_arr (a BIGINT[])").is_err());
+
+    // Depth 4 succeeds, depth 5 rejected.
+    assert!(s.execute("SELECT ARRAY[ARRAY[ARRAY[ARRAY[1, 2]]]]").is_ok());
+    assert!(
+        s.execute("SELECT ARRAY[ARRAY[ARRAY[ARRAY[ARRAY[1]]]]]")
+            .is_err()
+    );
+    assert!(s.execute("SELECT CAST('{}' AS BIGINT[][][][][])").is_err());
+
+    // PG array string literal casts & List -> List casts.
+    assert_eq!(
+        query_rows(
+            s.execute(
+                "SELECT '{1,2,NULL}'::BIGINT[], \
+                        '{{1,2},{3,NULL}}'::BIGINT[][], \
+                        CAST(ARRAY[1, 2] AS DOUBLE[])"
+            )
+            .unwrap()
+        ),
+        vec![vec![
+            i64_list(&[Some(1), Some(2), None]),
+            Value::List {
+                elem: ScalarType::Int64,
+                depth: NonZeroU8::new(2).unwrap(),
+                values: vec![i64_list(&[Some(1), Some(2)]), i64_list(&[Some(3), None]),],
+            },
+            Value::List {
+                elem: ScalarType::Float64,
+                depth: NonZeroU8::new(1).unwrap(),
+                values: vec![Value::Float64(1.0), Value::Float64(2.0)],
+            },
+        ]]
+    );
+
+    // 2. Operators: || overloading (concat, append, prepend, string), functions, subscript & slice.
+    assert_eq!(
+        query_rows(
+            s.execute(
+                "SELECT ARRAY[1, 2] || ARRAY[3, 4], \
+                        ARRAY[1, 2] || 3, \
+                        0 || ARRAY[1, 2], \
+                        ARRAY[1, 2] || NULL, \
+                        CAST(NULL AS BIGINT[]) || 1, \
+                        'ab' || 'cd', \
+                        array_cat(ARRAY[1], ARRAY[2]), \
+                        array_append(ARRAY[1], 2), \
+                        array_prepend(0, ARRAY[1])"
+            )
+            .unwrap()
+        ),
+        vec![vec![
+            i64_list(&[Some(1), Some(2), Some(3), Some(4)]),
+            i64_list(&[Some(1), Some(2), Some(3)]),
+            i64_list(&[Some(0), Some(1), Some(2)]),
+            i64_list(&[Some(1), Some(2), None]),
+            Value::Null,
+            Value::VarChar("abcd".into()),
+            i64_list(&[Some(1), Some(2)]),
+            i64_list(&[Some(1), Some(2)]),
+            i64_list(&[Some(0), Some(1)]),
+        ]]
+    );
+
+    // Subscript (1-based, out-of-range NULL, chained 2-D) & slice (1-based inclusive clamped).
+    assert_eq!(
+        query_rows(
+            s.execute(
+                "SELECT (ARRAY[10, 20, 30])[2], \
+                        (ARRAY[10, 20, 30])[0], \
+                        (ARRAY[10, 20, 30])[4], \
+                        (ARRAY[ARRAY[1, 2], ARRAY[3, 4]])[2][1], \
+                        (ARRAY[10, 20, 30, 40])[2:3], \
+                        (ARRAY[10, 20, 30])[0:10], \
+                        (ARRAY[10, 20, 30])[3:2]"
+            )
+            .unwrap()
+        ),
+        vec![vec![
+            Value::Int64(20),
+            Value::Null,
+            Value::Null,
+            Value::Int64(3),
+            i64_list(&[Some(20), Some(30)]),
+            i64_list(&[Some(10), Some(20), Some(30)]),
+            i64_list(&[]),
+        ]]
+    );
+
+    // Cardinality, array_length, array_position, array_contains, @>, <@, &&.
+    assert_eq!(
+        query_rows(
+            s.execute(
+                "SELECT cardinality(ARRAY[1, 2, 3]), \
+                        cardinality(ARRAY[]::BIGINT[]), \
+                        cardinality(ARRAY[ARRAY[1, 2], ARRAY[3]]), \
+                        array_length(ARRAY[1, 2, 3], 1), \
+                        array_length(ARRAY[]::BIGINT[], 1), \
+                        array_length(ARRAY[ARRAY[1, 2], ARRAY[3, 4]], 2), \
+                        array_position(ARRAY[10, NULL, 20], 20), \
+                        array_position(ARRAY[10, NULL, 20], NULL), \
+                        array_contains(ARRAY[10, 20], 20), \
+                        ARRAY[1, 2, 3] @> ARRAY[3, 1], \
+                        ARRAY[1, 2] <@ ARRAY[1, 2, 3], \
+                        ARRAY[1, 2] && ARRAY[2, 9], \
+                        ARRAY[1, 2] && ARRAY[8, 9]"
+            )
+            .unwrap()
+        ),
+        vec![vec![
+            Value::Int64(3),
+            Value::Int64(0),
+            Value::Int64(3),
+            Value::Int64(3),
+            Value::Null,
+            Value::Int64(2),
+            Value::Int64(3),
+            Value::Int64(2),
+            Value::Bool(true),
+            Value::Bool(true),
+            Value::Bool(true),
+            Value::Bool(true),
+            Value::Bool(false),
+        ]]
+    );
+
+    // 3. Array comparisons & full ANY/ALL 3VL truth table.
+    assert_eq!(
+        query_rows(
+            s.execute(
+                "SELECT ARRAY[1, NULL] = ARRAY[1, NULL], \
+                        ARRAY[1] < ARRAY[1, 0], \
+                        ARRAY[1, 2] < ARRAY[1, NULL], \
+                        1 = ANY (ARRAY[]::BIGINT[]), \
+                        1 <> ALL (ARRAY[]::BIGINT[]), \
+                        NULL = ANY (ARRAY[]::BIGINT[]), \
+                        NULL <> ALL (ARRAY[]::BIGINT[]), \
+                        2 = ANY (ARRAY[1, NULL, 2]), \
+                        3 = ANY (ARRAY[1, NULL, 2]), \
+                        2 <> ALL (ARRAY[1, NULL, 2]), \
+                        3 <> ALL (ARRAY[1, NULL, 2]), \
+                        3 <> ALL (ARRAY[1, 2])"
+            )
+            .unwrap()
+        ),
+        vec![vec![
+            Value::Bool(true),
+            Value::Bool(true),
+            Value::Bool(true),
+            Value::Bool(false),
+            Value::Bool(true),
+            Value::Bool(false),
+            Value::Bool(true),
+            Value::Bool(true),
+            Value::Null,
+            Value::Bool(false),
+            Value::Null,
+            Value::Bool(true),
+        ]]
+    );
+
+    // 4. GROUP BY, DISTINCT, ORDER BY, JOIN (cross-numeric), and forced-spill memory leak check.
+    s.execute("CREATE TABLE nums (k BIGINT PRIMARY KEY, g BIGINT, v BIGINT)")
+        .unwrap();
+    for i in 1..=200i64 {
+        s.execute(&format!(
+            "INSERT INTO nums VALUES ({i}, {}, {})",
+            i % 25,
+            i % 7
+        ))
+        .unwrap();
+    }
+    let grouped = query_rows(
+        s.execute(
+            "WITH arrs AS ( \
+                SELECT k, ARRAY[g, v, g + v, k % 5] AS p FROM nums \
+             ) \
+             SELECT p, COUNT(*) AS cnt \
+             FROM arrs \
+             GROUP BY p \
+             ORDER BY p ASC \
+             LIMIT 5",
+        )
+        .unwrap(),
+    );
+    assert_eq!(grouped.len(), 5);
+
+    // Hash join on array keys with numeric unification (`BIGINT[]` = `DOUBLE[]`).
+    let joined = query_rows(
+        s.execute(
+            "WITH a AS (SELECT k, ARRAY[k, k + 1] AS p FROM nums WHERE k <= 50), \
+                  b AS (SELECT k, CAST(ARRAY[k, k + 1] AS DOUBLE[]) AS p FROM nums WHERE k <= 50) \
+             SELECT COUNT(*) FROM a JOIN b ON a.p = b.p",
+        )
+        .unwrap(),
+    );
+    assert_eq!(joined, vec![vec![Value::Int64(50)]]);
+
+    // Verify zero leaked memory or active spill files after array sort/group/join under tight cap!
+    assert_eq!(db.memory_manager().used_bytes(), 0);
+    assert_eq!(db.spill_manager().active_file_count(), 0);
+}
+
+#[test]
+fn table_functions_and_lateral_joins_including_recursive_top_k() {
+    use fdb::ScalarType;
+    use std::num::NonZeroU8;
+
+    let dir = TestDir::new();
+    let db = Arc::new(
+        Database::open(
+            &dir.0,
+            DbConfig {
+                page_size: 8192,
+                sync_on_commit: false,
+                exec: ExecutionConfig {
+                    worker_threads: 2,
+                    target_batch_size: 16,
+                    memory_limit_bytes: 512 * 1024,
+                    ..ExecutionConfig::default()
+                },
+                ..DbConfig::default()
+            },
+        )
+        .unwrap(),
+    );
+    let mut s = SqlSession::new(Arc::clone(&db));
+
+    // 1. generate_series: integer (asc, desc, step, empty, NULL, zero-step error, WITH ORDINALITY) + timestamp.
+    assert_eq!(
+        query_rows(
+            s.execute("SELECT g FROM generate_series(1, 5) AS g")
+                .unwrap()
+        ),
+        vec![
+            vec![Value::Int64(1)],
+            vec![Value::Int64(2)],
+            vec![Value::Int64(3)],
+            vec![Value::Int64(4)],
+            vec![Value::Int64(5)],
+        ]
+    );
+    assert_eq!(
+        query_rows(
+            s.execute("SELECT x, pos FROM generate_series(10, 4, -3) WITH ORDINALITY AS g(x, pos)")
+                .unwrap()
+        ),
+        vec![
+            vec![Value::Int64(10), Value::Int64(1)],
+            vec![Value::Int64(7), Value::Int64(2)],
+            vec![Value::Int64(4), Value::Int64(3)],
+        ]
+    );
+    assert_eq!(
+        query_rows(
+            s.execute("SELECT g FROM generate_series(5, 1) AS g")
+                .unwrap()
+        ),
+        Vec::<Vec<Value>>::new()
+    );
+    assert_eq!(
+        query_rows(
+            s.execute("SELECT g FROM generate_series(1, CAST(NULL AS BIGINT)) AS g")
+                .unwrap()
+        ),
+        Vec::<Vec<Value>>::new()
+    );
+    assert!(
+        s.execute("SELECT g FROM generate_series(1, 5, 0) AS g")
+            .is_err()
+    );
+    let ts_rows = query_rows(
+        s.execute(
+            "SELECT t FROM generate_series( \
+                TIMESTAMP '2025-01-01 00:00:00', \
+                TIMESTAMP '2025-01-03 00:00:00', \
+                INTERVAL '1' DAY \
+             ) AS t",
+        )
+        .unwrap(),
+    );
+    assert_eq!(ts_rows.len(), 3);
+
+    // 2. unnest: single array, multi-array zip-padding, nested 2-D array (peels 1 dim), WITH ORDINALITY.
+    assert_eq!(
+        query_rows(
+            s.execute(
+                "SELECT a, b, pos FROM unnest(ARRAY[10, 20, 30], ARRAY['x', 'y']) \
+                 WITH ORDINALITY AS u(a, b, pos)"
+            )
+            .unwrap()
+        ),
+        vec![
+            vec![
+                Value::Int64(10),
+                Value::VarChar("x".into()),
+                Value::Int64(1)
+            ],
+            vec![
+                Value::Int64(20),
+                Value::VarChar("y".into()),
+                Value::Int64(2)
+            ],
+            vec![Value::Int64(30), Value::Null, Value::Int64(3)],
+        ]
+    );
+    let i64_list = |vals: &[i64]| Value::List {
+        elem: ScalarType::Int64,
+        depth: NonZeroU8::new(1).unwrap(),
+        values: vals.iter().copied().map(Value::Int64).collect(),
+    };
+    assert_eq!(
+        query_rows(
+            s.execute(
+                "SELECT r, pos FROM unnest(ARRAY[ARRAY[1, 2], ARRAY[3, 4]]) \
+                 WITH ORDINALITY AS u(r, pos)"
+            )
+            .unwrap()
+        ),
+        vec![
+            vec![i64_list(&[1, 2]), Value::Int64(1)],
+            vec![i64_list(&[3, 4]), Value::Int64(2)],
+        ]
+    );
+
+    // 3. Correlated implicit LATERAL unnest & generate_series + LEFT JOIN LATERAL.
+    s.execute("CREATE TABLE items (id BIGINT PRIMARY KEY, n BIGINT)")
+        .unwrap();
+    s.execute("INSERT INTO items VALUES (1, 2), (2, 0), (3, 3)")
+        .unwrap();
+    assert_eq!(
+        query_rows(
+            s.execute(
+                "SELECT i.id, g FROM items i, generate_series(1, i.n) AS g \
+                 ORDER BY i.id, g"
+            )
+            .unwrap()
+        ),
+        vec![
+            vec![Value::Int64(1), Value::Int64(1)],
+            vec![Value::Int64(1), Value::Int64(2)],
+            vec![Value::Int64(3), Value::Int64(1)],
+            vec![Value::Int64(3), Value::Int64(2)],
+            vec![Value::Int64(3), Value::Int64(3)],
+        ]
+    );
+    assert_eq!(
+        query_rows(
+            s.execute(
+                "SELECT i.id, g FROM items i \
+                 LEFT JOIN LATERAL generate_series(1, i.n) AS g ON TRUE \
+                 ORDER BY i.id, g"
+            )
+            .unwrap()
+        ),
+        vec![
+            vec![Value::Int64(1), Value::Int64(1)],
+            vec![Value::Int64(1), Value::Int64(2)],
+            vec![Value::Int64(2), Value::Null],
+            vec![Value::Int64(3), Value::Int64(1)],
+            vec![Value::Int64(3), Value::Int64(2)],
+            vec![Value::Int64(3), Value::Int64(3)],
+        ]
+    );
+
+    // Comma-join implicit lateral unnest over array column from CTE.
+    assert_eq!(
+        query_rows(
+            s.execute(
+                "WITH paths AS ( \
+                    SELECT 1 AS pid, ARRAY[10, 20] AS path \
+                    UNION ALL \
+                    SELECT 2 AS pid, ARRAY[]::BIGINT[] AS path \
+                    UNION ALL \
+                    SELECT 3 AS pid, ARRAY[30] AS path \
+                 ) \
+                 SELECT p.pid, u.v, u.pos \
+                 FROM paths p, unnest(p.path) WITH ORDINALITY AS u(v, pos) \
+                 ORDER BY p.pid, u.pos"
+            )
+            .unwrap()
+        ),
+        vec![
+            vec![Value::Int64(1), Value::Int64(10), Value::Int64(1)],
+            vec![Value::Int64(1), Value::Int64(20), Value::Int64(2)],
+            vec![Value::Int64(3), Value::Int64(30), Value::Int64(1)],
+        ]
+    );
+
+    // 4. LATERAL derived table with ORDER BY ... LIMIT k (W13 top-k per vertex pattern!).
+    s.execute("CREATE TABLE scores (u BIGINT, v BIGINT, w BIGINT)")
+        .unwrap();
+    s.execute(
+        "INSERT INTO scores VALUES \
+         (1, 10, 50), (1, 20, 90), (1, 30, 70), \
+         (2, 40, 15), \
+         (3, 50, 80), (3, 60, 80), (3, 70, 10)",
+    )
+    .unwrap();
+    assert_eq!(
+        query_rows(
+            s.execute(
+                "SELECT i.id, top.v, top.w \
+                 FROM items i \
+                 CROSS JOIN LATERAL ( \
+                    SELECT sc.v, sc.w FROM scores sc \
+                    WHERE sc.u = i.id \
+                    ORDER BY sc.w DESC, sc.v ASC \
+                    LIMIT 2 \
+                 ) AS top \
+                 ORDER BY i.id, top.w DESC, top.v ASC"
+            )
+            .unwrap()
+        ),
+        vec![
+            vec![Value::Int64(1), Value::Int64(20), Value::Int64(90)],
+            vec![Value::Int64(1), Value::Int64(30), Value::Int64(70)],
+            vec![Value::Int64(2), Value::Int64(40), Value::Int64(15)],
+            vec![Value::Int64(3), Value::Int64(50), Value::Int64(80)],
+            vec![Value::Int64(3), Value::Int64(60), Value::Int64(80)],
+        ]
+    );
+
+    // 5. REC-2 Mode F recursion with LATERAL (... ORDER BY ... LIMIT 1) (W14 pattern!).
+    s.execute("CREATE TABLE edges (src BIGINT, dst BIGINT)")
+        .unwrap();
+    s.execute("INSERT INTO edges VALUES (1, 2), (1, 3), (2, 4), (3, 4), (4, 5)")
+        .unwrap();
+    assert_eq!(
+        query_rows(
+            s.execute(
+                "WITH RECURSIVE walk(step, v) AS ( \
+                    SELECT CAST(0 AS BIGINT), CAST(1 AS BIGINT) \
+                    UNION ALL \
+                    SELECT w.step + 1, nxt.dst \
+                    FROM walk w \
+                    CROSS JOIN LATERAL ( \
+                        SELECT e.dst FROM edges e \
+                        WHERE e.src = w.v \
+                        ORDER BY e.dst DESC \
+                        LIMIT 1 \
+                    ) AS nxt \
+                    WHERE w.step < 3 \
+                 ) \
+                 SELECT step, v FROM walk ORDER BY step"
+            )
+            .unwrap()
+        ),
+        vec![
+            vec![Value::Int64(0), Value::Int64(1)],
+            vec![Value::Int64(1), Value::Int64(3)],
+            vec![Value::Int64(2), Value::Int64(4)],
+            vec![Value::Int64(3), Value::Int64(5)],
+        ]
+    );
+
+    // 6. DBSP-1: reject table functions in materialized views with ViewNotIncremental.
+    assert!(matches!(
+        s.execute("CREATE MATERIALIZED VIEW mv_gs AS SELECT g FROM generate_series(1, 5) AS g"),
+        Err(Error::ViewNotIncremental(_))
+    ));
+    assert!(matches!(
+        s.execute("CREATE MATERIALIZED VIEW mv_un AS SELECT u FROM unnest(ARRAY[1, 2]) AS u"),
+        Err(Error::ViewNotIncremental(_))
+    ));
+
+    // Reject LATERAL on RIGHT / FULL JOIN.
+    assert!(
+        s.execute("SELECT * FROM items i RIGHT JOIN LATERAL (SELECT i.id) s ON TRUE")
+            .is_err()
+    );
+    assert!(
+        s.execute("SELECT * FROM items i FULL JOIN LATERAL (SELECT i.id) s ON TRUE")
+            .is_err()
+    );
+
+    // Zero leaked memory or active spill files.
+    assert_eq!(db.memory_manager().used_bytes(), 0);
+    assert_eq!(db.spill_manager().active_file_count(), 0);
+}
+
+#[test]
+fn array_agg_string_agg_and_array_subquery_with_spill_and_determinism() {
+    use fdb::ScalarType;
+    use std::num::NonZeroU8;
+
+    let dir = TestDir::new();
+    let db = Arc::new(
+        Database::open(
+            &dir.0,
+            DbConfig {
+                page_size: 8192,
+                sync_on_commit: false,
+                exec: ExecutionConfig {
+                    worker_threads: 4,
+                    target_batch_size: 16,
+                    memory_limit_bytes: 256 * 1024,
+                    ..ExecutionConfig::default()
+                },
+                ..DbConfig::default()
+            },
+        )
+        .unwrap(),
+    );
+    let mut s = SqlSession::new(Arc::clone(&db));
+
+    let i64_list = |vals: &[Option<i64>]| Value::List {
+        elem: ScalarType::Int64,
+        depth: NonZeroU8::new(1).unwrap(),
+        values: vals
+            .iter()
+            .map(|o| o.map_or(Value::Null, Value::Int64))
+            .collect(),
+    };
+
+    s.execute("CREATE TABLE t (g BIGINT, v BIGINT, ord BIGINT, lbl VARCHAR, sep VARCHAR)")
+        .unwrap();
+    s.execute(
+        "INSERT INTO t VALUES \
+         (1, 30, 2, 'c', ','), \
+         (1, 10, 1, 'a', ','), \
+         (1, NULL, 2, NULL, ','), \
+         (1, 20, 2, 'b', ','), \
+         (1, 10, 3, 'a', ','), \
+         (2, 5, 1, 'only', NULL), \
+         (2, 6, 2, 'kept', '-')",
+    )
+    .unwrap();
+
+    // 1. ARRAY_AGG with ORDER BY (ENG-11 value tie-break with NULLs last), DISTINCT, FILTER, empty group -> NULL.
+    let rows = query_rows(
+        s.execute(
+            "SELECT g, \
+                    ARRAY_AGG(v ORDER BY ord ASC), \
+                    ARRAY_AGG(DISTINCT v ORDER BY ord ASC), \
+                    ARRAY_AGG(v ORDER BY v DESC) FILTER (WHERE v IS NOT NULL), \
+                    STRING_AGG(lbl, sep ORDER BY ord ASC), \
+                    STRING_AGG(DISTINCT lbl, sep ORDER BY ord ASC) \
+             FROM t \
+             GROUP BY g \
+             ORDER BY g ASC",
+        )
+        .unwrap(),
+    );
+    assert_eq!(
+        rows,
+        vec![
+            vec![
+                Value::Int64(1),
+                // ord=1: 10; ord=2 ties break by value order (NULL last): 20, 30, NULL; ord=3: 10
+                i64_list(&[Some(10), Some(20), Some(30), None, Some(10)]),
+                // DISTINCT preserves first occurrence in sort order
+                i64_list(&[Some(10), Some(20), Some(30), None]),
+                i64_list(&[Some(30), Some(20), Some(10), Some(10)]),
+                // NULL lbl skipped; ord=1:'a', ord=2:'b','c', ord=3:'a'
+                Value::VarChar("a,b,c,a".into()),
+                Value::VarChar("a,b,c".into()),
+            ],
+            vec![
+                Value::Int64(2),
+                i64_list(&[Some(5), Some(6)]),
+                i64_list(&[Some(5), Some(6)]),
+                i64_list(&[Some(6), Some(5)]),
+                // row (5, 'only', NULL) skipped because sep is NULL
+                Value::VarChar("kept".into()),
+                Value::VarChar("kept".into()),
+            ],
+        ]
+    );
+
+    // Empty group yields NULL for both ARRAY_AGG and STRING_AGG.
+    assert_eq!(
+        query_rows(
+            s.execute("SELECT ARRAY_AGG(v), STRING_AGG(lbl, ',') FROM t WHERE g = 999")
+                .unwrap()
+        ),
+        vec![vec![Value::Null, Value::Null]]
+    );
+
+    // Nested ARRAY_AGG up to depth 4 succeeds; depth 5 rejected at bind time.
+    assert!(
+        s.execute("SELECT ARRAY_AGG(ARRAY[ARRAY[ARRAY[v]]]) FROM t WHERE g = 2")
+            .is_ok()
+    );
+    assert!(
+        s.execute("SELECT ARRAY_AGG(ARRAY[ARRAY[ARRAY[ARRAY[v]]]]) FROM t WHERE g = 2")
+            .is_err()
+    );
+
+    // 2. ARRAY(SELECT ...): empty -> typed empty array, NULL row -> [NULL], ordered, correlated!
+    assert_eq!(
+        query_rows(
+            s.execute(
+                "SELECT ARRAY(SELECT v FROM t WHERE g = 999), \
+                        ARRAY(SELECT CAST(NULL AS BIGINT)), \
+                        ARRAY(SELECT v FROM t WHERE g = 2 ORDER BY v DESC)"
+            )
+            .unwrap()
+        ),
+        vec![vec![
+            i64_list(&[]),
+            i64_list(&[None]),
+            i64_list(&[Some(6), Some(5)]),
+        ]]
+    );
+
+    // Correlated ARRAY(SELECT ... WHERE ... ORDER BY ... LIMIT ...)
+    s.execute("CREATE TABLE groups (id BIGINT PRIMARY KEY)")
+        .unwrap();
+    s.execute("INSERT INTO groups VALUES (1), (2), (3)")
+        .unwrap();
+    assert_eq!(
+        query_rows(
+            s.execute(
+                "SELECT gr.id, \
+                        ARRAY(SELECT t.v FROM t WHERE t.g = gr.id AND t.v IS NOT NULL ORDER BY t.v DESC LIMIT 2) \
+                 FROM groups gr \
+                 ORDER BY gr.id"
+            )
+            .unwrap()
+        ),
+        vec![
+            vec![Value::Int64(1), i64_list(&[Some(30), Some(20)])],
+            vec![Value::Int64(2), i64_list(&[Some(6), Some(5)])],
+            vec![Value::Int64(3), i64_list(&[])],
+        ]
+    );
+
+    // 3. Forced spill + parallel worker determinism + COUNT(DISTINCT) combined with ARRAY_AGG/STRING_AGG.
+    s.execute("CREATE TABLE big (g BIGINT, k BIGINT, s VARCHAR)")
+        .unwrap();
+    for g in 0..40i64 {
+        for k in 0..15i64 {
+            s.execute(&format!(
+                "INSERT INTO big VALUES ({g}, {k}, 'item_{g}_{k}_padding_payload_bytes')"
+            ))
+            .unwrap();
+        }
+    }
+    let spill_sql = "SELECT g, COUNT(DISTINCT k % 5), ARRAY_AGG(k ORDER BY k DESC), STRING_AGG(s, '|' ORDER BY k ASC) \
+                     FROM big GROUP BY g ORDER BY g";
+    let res_parallel = query_rows(s.execute(spill_sql).unwrap());
+    s.execute("SET worker_threads = 1").unwrap();
+    let res_serial = query_rows(s.execute(spill_sql).unwrap());
+    assert_eq!(res_parallel.len(), 40);
+    assert_eq!(res_parallel, res_serial);
+
+    // 4. DBSP-1: reject ARRAY_AGG / STRING_AGG in materialized views with ViewNotIncremental.
+    assert!(matches!(
+        s.execute("CREATE MATERIALIZED VIEW mv_aa AS SELECT g, ARRAY_AGG(v) FROM t GROUP BY g"),
+        Err(Error::ViewNotIncremental(_))
+    ));
+    assert!(matches!(
+        s.execute(
+            "CREATE MATERIALIZED VIEW mv_sa AS SELECT g, STRING_AGG(lbl, ',') FROM t GROUP BY g"
+        ),
+        Err(Error::ViewNotIncremental(_))
+    ));
+
+    // Verify zero leaked memory or active spill files.
+    assert_eq!(db.memory_manager().used_bytes(), 0);
+    assert_eq!(db.spill_manager().active_file_count(), 0);
+}
+
+#[test]
+fn hash64_random_setseed_and_dbsp_non_determinism_guards() {
+    let dir = TestDir::new();
+    let mut s = dir.session();
+
+    // 1. hash64: cross-numeric parity (`hash64(3) == hash64(3.0)`), non-numeric type separation,
+    //    multi-arg domain separation, NULL handling (UInt64 NOT NULL), array hashing.
+    let parity = query_rows(
+        s.execute(
+            "SELECT hash64(3) = hash64(3.0), \
+                    hash64(CAST(3 AS INT)) = hash64(CAST(3 AS BIGINT UNSIGNED)), \
+                    hash64(ARRAY[3]) = hash64(ARRAY[3.0]), \
+                    hash64(1) <> hash64('1'), \
+                    hash64(1, 2) <> hash64(1), \
+                    hash64(NULL) IS NOT NULL, \
+                    hash64(ARRAY[NULL::BIGINT]) <> hash64(ARRAY[]::BIGINT[])",
+        )
+        .unwrap(),
+    );
+    assert_eq!(parity, vec![vec![Value::Bool(true); 7]]);
+
+    // Vectorized hash64 over table rows matches scalar constant hash64 bit-for-bit!
+    s.execute("CREATE TABLE ht (a BIGINT PRIMARY KEY, b DOUBLE, c VARCHAR)")
+        .unwrap();
+    s.execute("INSERT INTO ht VALUES (1, 1.0, 'x'), (2, 2.5, 'y'), (3, 3.0, NULL)")
+        .unwrap();
+    let vec_vs_scalar = query_rows(
+        s.execute(
+            "SELECT hash64(a) = hash64(b), hash64(a, c) = hash64(CAST(a AS BIGINT), c) \
+             FROM ht WHERE a IN (1, 3) ORDER BY a",
+        )
+        .unwrap(),
+    );
+    assert_eq!(
+        vec_vs_scalar,
+        vec![
+            vec![Value::Bool(true), Value::Bool(true)],
+            vec![Value::Bool(true), Value::Bool(true)],
+        ]
+    );
+
+    // 2. hash64 IS allowed in materialized views (DBSP-2)!
+    s.execute("CREATE MATERIALIZED VIEW mv_hash AS SELECT a, hash64(a, c) AS h FROM ht")
+        .unwrap();
+    let mv_rows = query_rows(s.execute("SELECT a, h FROM mv_hash ORDER BY a").unwrap());
+    let direct_rows = query_rows(
+        s.execute("SELECT a, hash64(a, c) FROM ht ORDER BY a")
+            .unwrap(),
+    );
+    assert_eq!(mv_rows, direct_rows);
+
+    // 3. random() returns distinct Float64 values in [0.0, 1.0) per row (not constant-folded!).
+    s.execute("SET worker_threads = 1").unwrap();
+    assert_eq!(
+        query_rows(s.execute("SELECT setseed(0.42)").unwrap()),
+        vec![vec![Value::Null]]
+    );
+    let r1 = query_rows(
+        s.execute("SELECT g, random() FROM generate_series(1, 8) AS g")
+            .unwrap(),
+    );
+    assert_eq!(r1.len(), 8);
+    let mut seen = std::collections::HashSet::new();
+    for row in &r1 {
+        let Value::Float64(v) = row[1] else {
+            panic!("expected Float64, got {:?}", row[1]);
+        };
+        assert!((0.0..1.0).contains(&v), "random() out of [0,1): {v}");
+        assert!(seen.insert(v.to_bits()), "duplicate random() value: {v}");
+    }
+
+    // Re-running with same setseed(0.42) reproduces the EXACT sequence!
+    s.execute("SELECT setseed(0.42)").unwrap();
+    let r2 = query_rows(
+        s.execute("SELECT g, random() FROM generate_series(1, 8) AS g")
+            .unwrap(),
+    );
+    assert_eq!(r1, r2);
+
+    // Setting a different seed changes the sequence; out-of-range setseed fails.
+    s.execute("SELECT setseed(-0.25)").unwrap();
+    let r3 = query_rows(
+        s.execute("SELECT g, random() FROM generate_series(1, 8) AS g")
+            .unwrap(),
+    );
+    assert_ne!(r1, r3);
+    assert!(s.execute("SELECT setseed(1.5)").is_err());
+    assert!(s.execute("SELECT setseed(-1.1)").is_err());
+
+    // 4. DBSP-1: random() and setseed() are rejected in materialized views with ViewNotIncremental!
+    assert!(matches!(
+        s.execute("CREATE MATERIALIZED VIEW mv_rnd AS SELECT a, random() AS r FROM ht"),
+        Err(Error::ViewNotIncremental(_))
+    ));
+    assert!(matches!(
+        s.execute("CREATE MATERIALIZED VIEW mv_seed AS SELECT a, setseed(0.5) AS s FROM ht"),
+        Err(Error::ViewNotIncremental(_))
+    ));
+}

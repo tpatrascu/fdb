@@ -5,12 +5,12 @@ use std::cmp::Ordering;
 
 use arrow_array::{
     Array, BinaryViewArray, BooleanArray, Float32Array, Float64Array, Int32Array, Int64Array,
-    RecordBatch, StringViewArray, TimestampMicrosecondArray, UInt64Array,
+    ListArray, RecordBatch, StringViewArray, TimestampMicrosecondArray, UInt64Array,
 };
 use sqlparser::ast;
 
 use crate::error::{Error, Result};
-use crate::types::{DataType, Value};
+use crate::types::{DataType, MAX_ARRAY_ELEMENTS, ScalarType, Value, validate_list_element_count};
 
 use super::expr::{BinaryOp, UnaryOp};
 
@@ -117,6 +117,20 @@ pub(crate) fn lossless_common_type(a: DataType, b: DataType) -> Option<DataType>
         (DataType::Int32, DataType::Float32) | (DataType::Float32, DataType::Int32) => {
             Some(DataType::Float64)
         }
+        (
+            DataType::List {
+                elem: e1,
+                depth: d1,
+            },
+            DataType::List {
+                elem: e2,
+                depth: d2,
+            },
+        ) if d1 == d2 => {
+            let common = lossless_common_type(e1.to_data_type(), e2.to_data_type())?;
+            let elem = ScalarType::from_data_type(common)?;
+            Some(DataType::List { elem, depth: d1 })
+        }
         _ => None,
     }
 }
@@ -211,6 +225,26 @@ pub fn sql_data_type_to_fdb(dt: &ast::DataType) -> Result<DataType> {
         | ast::DataType::Blob(_)
         | ast::DataType::Bytea
         | ast::DataType::Bytes(_) => Ok(DataType::VarBytes),
+        ast::DataType::Array(elem_def) => {
+            let inner_ast = match elem_def {
+                ast::ArrayElemTypeDef::SquareBracket(inner, _)
+                | ast::ArrayElemTypeDef::Qualified(inner, _)
+                | ast::ArrayElemTypeDef::AngleBracket(inner)
+                | ast::ArrayElemTypeDef::Parenthesis(inner) => inner,
+                ast::ArrayElemTypeDef::None => {
+                    return Err(Error::SqlPlan(
+                        "ARRAY type requires an explicit element type (e.g., BIGINT[])".into(),
+                    ));
+                }
+                ast::ArrayElemTypeDef::ParenthesisNotNull(_) => {
+                    return Err(Error::SqlPlan(
+                        "NOT NULL array element constraints are not supported".into(),
+                    ));
+                }
+            };
+            let inner = sql_data_type_to_fdb(inner_ast)?;
+            DataType::list_of(inner)
+        }
         ast::DataType::Custom(obj, _) => {
             let name = normalize_object_name(obj)?;
             match name.as_str() {
@@ -245,6 +279,10 @@ pub fn value_data_type(v: &Value) -> Option<DataType> {
         Value::Timestamp(_) => Some(DataType::Timestamp),
         Value::VarChar(_) => Some(DataType::VarChar),
         Value::VarBytes(_) => Some(DataType::VarBytes),
+        Value::List { elem, depth, .. } => Some(DataType::List {
+            elem: *elem,
+            depth: *depth,
+        }),
     }
 }
 
@@ -556,6 +594,45 @@ pub fn coerce_value(val: Value, target: DataType) -> Result<Value> {
         (Value::VarBytes(b), DataType::VarChar) => String::from_utf8(b)
             .map(Value::VarChar)
             .map_err(|e| Error::SqlExec(format!("invalid UTF-8 casting VARBYTES to VARCHAR: {e}"))),
+        (Value::VarChar(s), target @ DataType::List { .. }) => parse_pg_array_literal(&s, target),
+        (
+            Value::List {
+                elem,
+                depth,
+                values,
+            },
+            target @ DataType::List {
+                elem: target_elem,
+                depth: target_depth,
+            },
+        ) => {
+            if depth != target_depth {
+                return Err(Error::SqlExec(format!(
+                    "cannot convert {} to {}",
+                    DataType::List { elem, depth }.name(),
+                    target.name()
+                )));
+            }
+            if elem == target_elem {
+                validate_list_element_count(&values)?;
+                return Ok(Value::List {
+                    elem,
+                    depth,
+                    values,
+                });
+            }
+            let child_target = target.element_type().unwrap();
+            let mut out = Vec::with_capacity(values.len());
+            for item in values {
+                out.push(coerce_value(item, child_target)?);
+            }
+            validate_list_element_count(&out)?;
+            Ok(Value::List {
+                elem: target_elem,
+                depth: target_depth,
+                values: out,
+            })
+        }
         (v, DataType::VarChar) => Ok(Value::VarChar(format_value(&v))),
 
         (v, target) => Err(Error::SqlExec(format!(
@@ -759,7 +836,250 @@ pub fn format_value(v: &Value) -> String {
             }
             out
         }
+        Value::List { elem, values, .. } => format_pg_array(*elem, values),
     }
+}
+
+fn format_pg_array(elem: ScalarType, values: &[Value]) -> String {
+    let mut out = String::new();
+    format_pg_array_into(elem, values, &mut out);
+    out
+}
+
+fn format_pg_array_into(elem: ScalarType, values: &[Value], out: &mut String) {
+    out.push('{');
+    for (idx, item) in values.iter().enumerate() {
+        if idx > 0 {
+            out.push(',');
+        }
+        match item {
+            Value::Null => out.push_str("NULL"),
+            Value::List { values: inner, .. } => format_pg_array_into(elem, inner, out),
+            scalar => {
+                let s = format_value(scalar);
+                let needs_quote = matches!(
+                    elem,
+                    ScalarType::VarChar | ScalarType::VarBytes | ScalarType::Timestamp
+                ) && (s.is_empty()
+                    || s.eq_ignore_ascii_case("null")
+                    || s.chars()
+                        .any(|c| c.is_whitespace() || matches!(c, ',' | '{' | '}' | '"' | '\\')));
+                if needs_quote {
+                    out.push('"');
+                    for c in s.chars() {
+                        if c == '"' || c == '\\' {
+                            out.push('\\');
+                        }
+                        out.push(c);
+                    }
+                    out.push('"');
+                } else {
+                    out.push_str(&s);
+                }
+            }
+        }
+    }
+    out.push('}');
+}
+
+/// Parse a PostgreSQL array string literal (e.g., `'{1,2,NULL}'` or `'{{1,2},{3}}'`) into
+/// `Value::List` matching `target` (depth `1..=MAX_LIST_DEPTH`).
+pub(crate) fn parse_pg_array_literal(input: &str, target: DataType) -> Result<Value> {
+    let (elem, depth) = target.list_parts().ok_or_else(|| {
+        Error::SqlExec(format!(
+            "cannot parse array literal into non-array type {}",
+            target.name()
+        ))
+    })?;
+    let trimmed = input.trim();
+    let bytes = trimmed.as_bytes();
+    if bytes.first() != Some(&b'{') {
+        return Err(Error::SqlExec(format!(
+            "malformed array literal '{input}': must start with '{{'"
+        )));
+    }
+    let mut pos = 0usize;
+    let mut total_elements = 0usize;
+    let val = parse_pg_array_level(trimmed, &mut pos, elem, depth, &mut total_elements)?;
+    while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
+        pos += 1;
+    }
+    if pos != bytes.len() {
+        return Err(Error::SqlExec(format!(
+            "malformed array literal '{input}': trailing characters"
+        )));
+    }
+    Ok(val)
+}
+
+fn parse_pg_array_level(
+    input: &str,
+    pos: &mut usize,
+    elem: ScalarType,
+    depth: std::num::NonZeroU8,
+    total_elements: &mut usize,
+) -> Result<Value> {
+    let bytes = input.as_bytes();
+    while *pos < bytes.len() && bytes[*pos].is_ascii_whitespace() {
+        *pos += 1;
+    }
+    if bytes.get(*pos) != Some(&b'{') {
+        return Err(Error::SqlExec(format!(
+            "malformed array literal '{input}': expected '{{'"
+        )));
+    }
+    *pos += 1;
+    while *pos < bytes.len() && bytes[*pos].is_ascii_whitespace() {
+        *pos += 1;
+    }
+    if bytes.get(*pos) == Some(&b'}') {
+        *pos += 1;
+        return Ok(Value::List {
+            elem,
+            depth,
+            values: Vec::new(),
+        });
+    }
+
+    let mut values = Vec::new();
+    let d = depth.get();
+    loop {
+        while *pos < bytes.len() && bytes[*pos].is_ascii_whitespace() {
+            *pos += 1;
+        }
+        if *pos >= bytes.len() {
+            return Err(Error::SqlExec(format!(
+                "malformed array literal '{input}': unexpected end of input"
+            )));
+        }
+        *total_elements = total_elements.saturating_add(1);
+        if *total_elements > MAX_ARRAY_ELEMENTS {
+            return Err(Error::SqlExec(format!(
+                "array element count exceeds maximum of {MAX_ARRAY_ELEMENTS}"
+            )));
+        }
+        if d > 1 {
+            if bytes[*pos] == b'{' {
+                let child_depth = std::num::NonZeroU8::new(d - 1).unwrap();
+                let child = parse_pg_array_level(input, pos, elem, child_depth, total_elements)?;
+                values.push(child);
+            } else {
+                // Only unquoted NULL is allowed as a non-brace element when depth > 1.
+                let start = *pos;
+                while *pos < bytes.len() && !matches!(bytes[*pos], b',' | b'}' | b'{') {
+                    *pos += 1;
+                }
+                let tok = input[start..*pos].trim();
+                if tok.eq_ignore_ascii_case("null") {
+                    values.push(Value::Null);
+                } else {
+                    return Err(Error::SqlExec(format!(
+                        "malformed nested array literal '{input}': expected '{{' or NULL, got '{tok}'"
+                    )));
+                }
+            }
+        } else if bytes[*pos] == b'"' {
+            *pos += 1;
+            let mut s = String::new();
+            let mut closed = false;
+            while *pos < bytes.len() {
+                let ch = input[*pos..].chars().next().unwrap();
+                *pos += ch.len_utf8();
+                match ch {
+                    '"' => {
+                        closed = true;
+                        break;
+                    }
+                    '\\' => {
+                        if *pos >= bytes.len() {
+                            return Err(Error::SqlExec(format!(
+                                "malformed array literal '{input}': trailing backslash"
+                            )));
+                        }
+                        let esc = input[*pos..].chars().next().unwrap();
+                        *pos += esc.len_utf8();
+                        s.push(esc);
+                    }
+                    other => s.push(other),
+                }
+            }
+            if !closed {
+                return Err(Error::SqlExec(format!(
+                    "malformed array literal '{input}': unterminated quoted element"
+                )));
+            }
+            values.push(parse_pg_scalar_element(s, elem)?);
+        } else if bytes[*pos] == b'{' {
+            return Err(Error::SqlExec(format!(
+                "malformed array literal '{input}': unexpected nested '{{'"
+            )));
+        } else {
+            let start = *pos;
+            while *pos < bytes.len() && !matches!(bytes[*pos], b',' | b'}' | b'{' | b'"') {
+                *pos += 1;
+            }
+            let tok = input[start..*pos].trim();
+            if tok.is_empty() {
+                return Err(Error::SqlExec(format!(
+                    "malformed array literal '{input}': empty array element"
+                )));
+            }
+            if tok.eq_ignore_ascii_case("null") {
+                values.push(Value::Null);
+            } else {
+                values.push(parse_pg_scalar_element(tok.to_string(), elem)?);
+            }
+        }
+
+        while *pos < bytes.len() && bytes[*pos].is_ascii_whitespace() {
+            *pos += 1;
+        }
+        match bytes.get(*pos) {
+            Some(&b',') => {
+                *pos += 1;
+            }
+            Some(&b'}') => {
+                *pos += 1;
+                break;
+            }
+            _ => {
+                return Err(Error::SqlExec(format!(
+                    "malformed array literal '{input}': expected ',' or '}}'"
+                )));
+            }
+        }
+    }
+
+    Ok(Value::List {
+        elem,
+        depth,
+        values,
+    })
+}
+
+fn parse_pg_scalar_element(s: String, elem: ScalarType) -> Result<Value> {
+    if elem == ScalarType::VarBytes
+        && let Some(hex) = s.strip_prefix("\\x").or_else(|| s.strip_prefix("\\X"))
+    {
+        if !hex.len().is_multiple_of(2) {
+            return Err(Error::SqlExec(format!(
+                "invalid hex bytea literal '{s}' in array"
+            )));
+        }
+        let mut out = Vec::with_capacity(hex.len() / 2);
+        let bytes = hex.as_bytes();
+        for &[b0, b1] in bytes.as_chunks::<2>().0 {
+            let hi = (b0 as char)
+                .to_digit(16)
+                .ok_or_else(|| Error::SqlExec(format!("invalid hex bytea literal '{s}'")))?;
+            let lo = (b1 as char)
+                .to_digit(16)
+                .ok_or_else(|| Error::SqlExec(format!("invalid hex bytea literal '{s}'")))?;
+            out.push(((hi << 4) | lo) as u8);
+        }
+        return Ok(Value::VarBytes(out));
+    }
+    coerce_value(Value::VarChar(s), elem.to_data_type())
 }
 
 /// Downcasted Arrow column accessor to extract rows from a `RecordBatch` without per-cell downcasting.
@@ -773,6 +1093,12 @@ pub(crate) enum ColumnReader<'a> {
     Timestamp(&'a TimestampMicrosecondArray),
     VarChar(&'a StringViewArray),
     VarBytes(&'a BinaryViewArray),
+    List {
+        elem: ScalarType,
+        depth: std::num::NonZeroU8,
+        array: &'a ListArray,
+        child: Box<ColumnReader<'a>>,
+    },
 }
 
 impl<'a> ColumnReader<'a> {
@@ -787,6 +1113,16 @@ impl<'a> ColumnReader<'a> {
             Some(DataType::Timestamp) => Ok(Self::Timestamp(arr.as_any().downcast_ref().unwrap())),
             Some(DataType::VarChar) => Ok(Self::VarChar(arr.as_any().downcast_ref().unwrap())),
             Some(DataType::VarBytes) => Ok(Self::VarBytes(arr.as_any().downcast_ref().unwrap())),
+            Some(DataType::List { elem, depth }) => {
+                let list = arr.as_any().downcast_ref::<ListArray>().unwrap();
+                let child = Box::new(Self::from_array(list.values().as_ref())?);
+                Ok(Self::List {
+                    elem,
+                    depth,
+                    array: list,
+                    child,
+                })
+            }
             None => Err(Error::Unsupported(format!(
                 "unsupported Arrow column type in SQL scan: {}",
                 arr.data_type()
@@ -858,6 +1194,29 @@ impl<'a> ColumnReader<'a> {
                     Value::Null
                 } else {
                     Value::VarBytes(a.value(row).to_vec())
+                }
+            }
+            Self::List {
+                elem,
+                depth,
+                array,
+                child,
+            } => {
+                if array.is_null(row) {
+                    Value::Null
+                } else {
+                    let offsets = array.value_offsets();
+                    let start = offsets[row] as usize;
+                    let end = offsets[row + 1] as usize;
+                    let mut values = Vec::with_capacity(end - start);
+                    for i in start..end {
+                        values.push(child.get(i));
+                    }
+                    Value::List {
+                        elem: *elem,
+                        depth: *depth,
+                        values,
+                    }
                 }
             }
         }

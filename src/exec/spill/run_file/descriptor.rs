@@ -113,7 +113,7 @@ pub(super) fn encode_schema_descriptor_prefix(
         let name_bytes = field.name().as_bytes();
         let name_len = u32::try_from(name_bytes.len())
             .map_err(|_| Error::Unsupported("column name length exceeds u32::MAX".into()))?;
-        buf.push(dt as u8);
+        dt.encode(&mut buf);
         buf.push(u8::from(field.is_nullable()));
         buf.extend_from_slice(&name_len.to_le_bytes());
         buf.extend_from_slice(name_bytes);
@@ -140,7 +140,7 @@ pub(super) fn encode_schema_descriptor_prefix(
             buf.push(BLOOM_POLICY_TAG_SORT_PREFIX);
             buf.extend_from_slice(&count.to_le_bytes());
             for &(dt, dir) in cols {
-                buf.push(dt as u8);
+                dt.encode(&mut buf);
                 let mut flags = 0u8;
                 if dir.asc {
                     flags |= 1 << 0;
@@ -158,7 +158,7 @@ pub(super) fn encode_schema_descriptor_prefix(
             buf.push(BLOOM_POLICY_TAG_JOIN_PREFIX);
             buf.extend_from_slice(&count.to_le_bytes());
             for &dt in types {
-                buf.push(dt as u8);
+                dt.encode(&mut buf);
             }
         }
     }
@@ -201,8 +201,7 @@ pub(super) fn decode_schema_descriptor(
     }
     let mut fields = Vec::with_capacity(col_count);
     for _ in 0..col_count {
-        let dt_tag = read_u8(&mut cur).map_err(|e| corrupt(path, e.to_string()))?;
-        let dt = DataType::from_u8(dt_tag).map_err(|e| corrupt(path, e.to_string()))?;
+        let dt = DataType::decode(&mut cur).map_err(|e| corrupt(path, e.to_string()))?;
         let nullable_byte = read_u8(&mut cur).map_err(|e| corrupt(path, e.to_string()))?;
         if nullable_byte > 1 {
             return Err(corrupt(
@@ -248,8 +247,7 @@ pub(super) fn decode_schema_descriptor(
             }
             let mut cols = Vec::with_capacity(count);
             for _ in 0..count {
-                let dt_tag = read_u8(&mut cur).map_err(|e| corrupt(path, e.to_string()))?;
-                let dt = DataType::from_u8(dt_tag).map_err(|e| corrupt(path, e.to_string()))?;
+                let dt = DataType::decode(&mut cur).map_err(|e| corrupt(path, e.to_string()))?;
                 let f = read_u8(&mut cur).map_err(|e| corrupt(path, e.to_string()))?;
                 if (f & !0x03) != 0 {
                     return Err(corrupt(
@@ -277,8 +275,7 @@ pub(super) fn decode_schema_descriptor(
             }
             let mut types = Vec::with_capacity(count);
             for _ in 0..count {
-                let dt_tag = read_u8(&mut cur).map_err(|e| corrupt(path, e.to_string()))?;
-                let dt = DataType::from_u8(dt_tag).map_err(|e| corrupt(path, e.to_string()))?;
+                let dt = DataType::decode(&mut cur).map_err(|e| corrupt(path, e.to_string()))?;
                 types.push(dt);
             }
             BloomKeyExtractor::JoinPrefix(types)

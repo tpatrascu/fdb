@@ -485,6 +485,11 @@ fn set_expr_refs_recursive_self(se: &BoundSetExpr, cte_id: CteId) -> bool {
                         BoundSource::Derived(sub) if query_refs_recursive_self(sub, cte_id) => {
                             return true;
                         }
+                        BoundSource::TableFunc { args, .. }
+                            if args.iter().any(|e| expr_refs_recursive_self(e, cte_id)) =>
+                        {
+                            return true;
+                        }
                         _ => {}
                     }
                 }
@@ -506,6 +511,9 @@ fn set_expr_refs_recursive_self(se: &BoundSetExpr, cte_id: CteId) -> bool {
                     .any(|e| expr_refs_recursive_self(e, cte_id))
                 || sel.aggregates.iter().any(|a| {
                     a.args.iter().any(|e| expr_refs_recursive_self(e, cte_id))
+                        || a.order_by
+                            .iter()
+                            .any(|o| expr_refs_recursive_self(&o.expr, cte_id))
                         || a.filter
                             .as_ref()
                             .is_some_and(|e| expr_refs_recursive_self(e, cte_id))
@@ -628,6 +636,9 @@ fn validate_recursive_step_select(
             .any(|e| expr_refs_recursive_self(e, cte_id))
         || sel.aggregates.iter().any(|a| {
             a.args.iter().any(|e| expr_refs_recursive_self(e, cte_id))
+                || a.order_by
+                    .iter()
+                    .any(|o| expr_refs_recursive_self(&o.expr, cte_id))
                 || a.filter
                     .as_ref()
                     .is_some_and(|e| expr_refs_recursive_self(e, cte_id))
@@ -661,6 +672,14 @@ fn validate_recursive_step_select(
             BoundSource::RecursiveSelf(id) if *id == cte_id => Ok(1),
             BoundSource::Derived(sub) => {
                 validate_recursive_step_query(sub, cte_id, cte_name, distinct)
+            }
+            BoundSource::TableFunc { args, .. } => {
+                if args.iter().any(|e| expr_refs_recursive_self(e, cte_id)) {
+                    return Err(Error::SqlPlan(format!(
+                        "recursive self-reference '{cte_name}' is not supported inside a table function argument"
+                    )));
+                }
+                Ok(0)
             }
             _ => Ok(0),
         }
@@ -1362,8 +1381,6 @@ pub(super) fn bind_from_clauses(
 
     for j in &first.joins {
         let left_width = next_offset;
-        let mut right = bind_table_factor_query(ctx, &j.relation, next_offset, outer_scopes)?;
-        next_offset += right.width;
         let (kind, right_outer, on_ast, match_cond_ast) = match &j.join_operator {
             ast::JoinOperator::Inner(c) | ast::JoinOperator::Join(c) => {
                 (JoinKind::Inner, false, extract_join_on(c)?, None)
@@ -1389,6 +1406,30 @@ pub(super) fn bind_from_clauses(
                 return Err(Error::SqlPlan(format!("unsupported JOIN type: {other:?}")));
             }
         };
+        let disallows_lateral = right_outer || matches!(kind, JoinKind::Full | JoinKind::Asof);
+        if disallows_lateral && is_explicit_lateral_table_factor(&j.relation) {
+            return Err(Error::SqlPlan(
+                "LATERAL is only supported with INNER, CROSS, or LEFT JOIN".into(),
+            ));
+        }
+        let is_lateral = !disallows_lateral && is_lateral_table_factor(&j.relation);
+        let mut right = if is_lateral {
+            let mut prev_rels: Vec<&BoundRelation> = Vec::with_capacity(joins.len() + 1);
+            prev_rels.push(&base);
+            for prev in &joins {
+                prev_rels.push(&prev.right);
+            }
+            let prev_scope = Scope {
+                relations: prev_rels,
+                unqualified_primary_only: false,
+            };
+            let mut lateral_outers = outer_scopes.to_vec();
+            lateral_outers.push(&prev_scope);
+            bind_table_factor_query(ctx, &j.relation, next_offset, &lateral_outers)?
+        } else {
+            bind_table_factor_query(ctx, &j.relation, next_offset, outer_scopes)?
+        };
+        next_offset += right.width;
         let mut rel_refs: Vec<&BoundRelation> = Vec::with_capacity(joins.len() + 2);
         rel_refs.push(&base);
         for prev in &joins {
@@ -1433,24 +1474,43 @@ pub(super) fn bind_from_clauses(
         joins.push(BoundJoin {
             kind,
             right_outer,
+            is_lateral,
             right,
             on,
             asof_match,
         });
     }
 
-    // Comma-separated FROM tables become CROSS JOINs
+    // Comma-separated FROM tables become CROSS JOINs (with implicit lateral support for
+    // table functions and explicit `LATERAL` derived tables).
     for extra in from_iter {
         if !extra.joins.is_empty() {
             return Err(Error::SqlPlan(
                 "mixing comma-joins with explicit JOINs is not supported".into(),
             ));
         }
-        let right = bind_table_factor_query(ctx, &extra.relation, next_offset, outer_scopes)?;
+        let is_lateral = is_lateral_table_factor(&extra.relation);
+        let right = if is_lateral {
+            let mut prev_rels: Vec<&BoundRelation> = Vec::with_capacity(joins.len() + 1);
+            prev_rels.push(&base);
+            for prev in &joins {
+                prev_rels.push(&prev.right);
+            }
+            let prev_scope = Scope {
+                relations: prev_rels,
+                unqualified_primary_only: false,
+            };
+            let mut lateral_outers = outer_scopes.to_vec();
+            lateral_outers.push(&prev_scope);
+            bind_table_factor_query(ctx, &extra.relation, next_offset, &lateral_outers)?
+        } else {
+            bind_table_factor_query(ctx, &extra.relation, next_offset, outer_scopes)?
+        };
         next_offset += right.width;
         joins.push(BoundJoin {
             kind: JoinKind::Cross,
             right_outer: false,
+            is_lateral,
             right,
             on: None,
             asof_match: None,
@@ -1716,9 +1776,42 @@ fn push_ast_expr_children<'a>(expr: &'a AstExpr, stack: &mut Vec<&'a AstExpr>) {
         | AstExpr::Ceil { expr: e, .. } => stack.push(e),
         AstExpr::BinaryOp { left, right, .. }
         | AstExpr::IsDistinctFrom(left, right)
-        | AstExpr::IsNotDistinctFrom(left, right) => {
+        | AstExpr::IsNotDistinctFrom(left, right)
+        | AstExpr::AnyOp { left, right, .. }
+        | AstExpr::AllOp { left, right, .. } => {
             stack.push(right);
             stack.push(left);
+        }
+        AstExpr::Array(arr) => {
+            for item in &arr.elem {
+                stack.push(item);
+            }
+        }
+        AstExpr::CompoundFieldAccess { root, access_chain } => {
+            for acc in access_chain {
+                match acc {
+                    ast::AccessExpr::Dot(e) => stack.push(e),
+                    ast::AccessExpr::Subscript(ast::Subscript::Index { index }) => {
+                        stack.push(index);
+                    }
+                    ast::AccessExpr::Subscript(ast::Subscript::Slice {
+                        lower_bound,
+                        upper_bound,
+                        stride,
+                    }) => {
+                        if let Some(s) = stride {
+                            stack.push(s);
+                        }
+                        if let Some(hi) = upper_bound {
+                            stack.push(hi);
+                        }
+                        if let Some(lo) = lower_bound {
+                            stack.push(lo);
+                        }
+                    }
+                }
+            }
+            stack.push(root);
         }
         AstExpr::Case {
             operand,
@@ -1867,6 +1960,9 @@ pub(super) fn expr_contains_subquery(root: &AstExpr) -> bool {
     while let Some(expr) = stack.pop() {
         match expr {
             AstExpr::Subquery(_) | AstExpr::Exists { .. } => return true,
+            AstExpr::Function(f) if matches!(f.args, ast::FunctionArguments::Subquery(_)) => {
+                return true;
+            }
             AstExpr::In { expr, target, .. } => {
                 match target {
                     ast::InTarget::Subquery(_) => return true,

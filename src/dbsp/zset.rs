@@ -590,6 +590,25 @@ impl ArrowZSetBatch {
                     }
                     Arc::new(b.finish())
                 }
+                dt @ DataType::List { .. } => {
+                    let mut col_vals = Vec::with_capacity(n);
+                    for (vals, _) in rows {
+                        match &vals[c] {
+                            Value::Null => col_vals.push(Value::Null),
+                            v if crate::sql::types::value_data_type(v) == Some(dt) => {
+                                col_vals.push(v.clone());
+                            }
+                            other => {
+                                return Err(Error::TypeMismatch {
+                                    column: col.name.clone(),
+                                    expected: dt.name(),
+                                    actual: other.type_name(),
+                                });
+                            }
+                        }
+                    }
+                    crate::exec::batch::values_to_arrow_array(&col_vals, dt)?
+                }
             };
             arrays.push(arr);
         }

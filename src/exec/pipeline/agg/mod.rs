@@ -32,6 +32,7 @@ use crate::exec::batch::{
 };
 use crate::exec::group_index::{BatchKeys, GroupIndex, KeyKind, KeyRef, id_capacity};
 use crate::exec::pipeline::join::{checked_row_count_u32, concat_record_batches};
+use crate::exec::pipeline::sort::SortKeySpec;
 use crate::exec::pipeline::spool::SpoolBuffer;
 use crate::exec::pipeline::{ExecContext, PipelineSink};
 use crate::exec::spill::memory::ReservationKind;
@@ -64,6 +65,8 @@ pub struct VecAggSpec {
     pub output_type: DataType,
     /// Key expression type for `ArgMin` / `ArgMax` (`None` for other aggregates).
     pub key_type: Option<DataType>,
+    /// Optional `ORDER BY` clauses for `ARRAY_AGG` / `STRING_AGG`.
+    pub order_by: Vec<SortKeySpec>,
 }
 
 impl VecAggSpec {
@@ -122,6 +125,14 @@ macro_rules! range_option_array {
                 }
                 Arc::new(b.finish())
             }
+            Self::List(dt, v) => {
+                let vals: Vec<Value> = v[start..end]
+                    .iter()
+                    .map(|opt| opt.clone().unwrap_or(Value::Null))
+                    .collect();
+                crate::exec::batch::values_to_arrow_array(&vals, *dt)
+                    .expect("validated List aggregate values")
+            }
         };
         array
     }};
@@ -140,6 +151,9 @@ macro_rules! range_payload_bytes {
                 .iter()
                 .flatten()
                 .fold(0usize, |total, b| total.saturating_add(b.capacity())),
+            Self::List(_, v) => v[start..end].iter().flatten().fold(0usize, |total, val| {
+                total.saturating_add(crate::types::value_heap_bytes(val))
+            }),
             _ => 0,
         }
     }};

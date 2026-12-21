@@ -195,6 +195,10 @@ const FORBIDDEN_IDENTIFIERS: &[(&str, &str)] = &[
         "delta_recording_armed",
         "removed in Phase 6D: replaced by per-table Arc<RecordingPolicy> (CdcRecordingScope) refreshed dynamically on scope changes and DROP MATERIALIZED VIEW",
     ),
+    (
+        "DataType::from_u8",
+        "removed in Phase G3.1: DataType now encodes as 1 byte (scalars 1..=9) or 2 bytes (List tags 10..=13 + elem); use DataType::decode",
+    ),
 ];
 
 /// Repo-root Markdown files that are part of the gate alongside `docs/*.md`.

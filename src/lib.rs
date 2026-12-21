@@ -252,7 +252,8 @@ pub use sql::types::ColumnMeta;
 pub use sql::{CancelToken, ReadOnlyGuard, SqlBatchStream, SqlResult, SqlSession};
 pub use storage::buffer_pool::{BufferPoolStats, FetchHint};
 pub use types::{
-    ColumnDef, DataType, IndexDef, IndexId, Lsn, OrdValue, PageId, Row, RowId, RowTuple, TableId,
-    TableSchema, TxnId, Value, ViewId, Weight, values_to_tuple,
+    ColumnDef, DataType, IndexDef, IndexId, Lsn, MAX_ARRAY_ELEMENTS, MAX_LIST_DEPTH, OrdValue,
+    PageId, Row, RowId, RowTuple, ScalarType, TableId, TableSchema, TxnId, Value, ViewId, Weight,
+    values_to_tuple,
 };
 pub use wal::manager::{GroupCommitConfig, WalStats};

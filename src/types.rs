@@ -1,5 +1,6 @@
 use std::cmp::Ordering;
 use std::hash::{Hash, Hasher};
+use std::num::NonZeroU8;
 use std::sync::Arc;
 
 use arrow_schema::{DataType as ArrowDataType, Field, Schema as ArrowSchema, SchemaRef, TimeUnit};
@@ -110,6 +111,12 @@ impl IndexDef {
                     col.name, self.name
                 )));
             }
+            if col.data_type.is_list() {
+                return Err(Error::InvalidSchema(format!(
+                    "cannot index array column '{}' in table '{}'",
+                    col.name, schema.name
+                )));
+            }
             if self.is_primary && col.nullable {
                 return Err(Error::InvalidSchema(format!(
                     "primary key column '{}' in table '{}' must be NOT NULL",
@@ -157,10 +164,16 @@ impl IndexDef {
 /// Signed multiplicity weight for DBSP Z-sets (`+1` insert, `-1` delete, `0` absent).
 pub type Weight = i64;
 
-/// Supported column data types in Arrow-native PAX column arrays.
+/// Maximum supported nested array depth (`T[]` = 1 up to `T[][][][]` = 4).
+pub const MAX_LIST_DEPTH: u8 = 4;
+
+/// Maximum total elements across all nesting levels in a single array value.
+pub const MAX_ARRAY_ELEMENTS: usize = 1 << 24;
+
+/// Scalar element types supported directly and as bounded-depth array leaf elements.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(u8)]
-pub enum DataType {
+pub enum ScalarType {
     Bool = 1,
     Int32 = 2,
     Int64 = 3,
@@ -172,25 +185,195 @@ pub enum DataType {
     VarBytes = 9,
 }
 
-impl DataType {
+impl ScalarType {
     pub fn from_u8(v: u8) -> Result<Self> {
         match v {
-            1 => Ok(DataType::Bool),
-            2 => Ok(DataType::Int32),
-            3 => Ok(DataType::Int64),
-            4 => Ok(DataType::UInt64),
-            5 => Ok(DataType::Float32),
-            6 => Ok(DataType::Float64),
-            7 => Ok(DataType::Timestamp),
-            8 => Ok(DataType::VarChar),
-            9 => Ok(DataType::VarBytes),
-            _ => Err(Error::InvalidSchema(format!("unknown DataType tag {v}"))),
+            1 => Ok(Self::Bool),
+            2 => Ok(Self::Int32),
+            3 => Ok(Self::Int64),
+            4 => Ok(Self::UInt64),
+            5 => Ok(Self::Float32),
+            6 => Ok(Self::Float64),
+            7 => Ok(Self::Timestamp),
+            8 => Ok(Self::VarChar),
+            9 => Ok(Self::VarBytes),
+            _ => Err(Error::InvalidSchema(format!("unknown ScalarType tag {v}"))),
+        }
+    }
+
+    #[inline]
+    pub const fn to_data_type(self) -> DataType {
+        match self {
+            Self::Bool => DataType::Bool,
+            Self::Int32 => DataType::Int32,
+            Self::Int64 => DataType::Int64,
+            Self::UInt64 => DataType::UInt64,
+            Self::Float32 => DataType::Float32,
+            Self::Float64 => DataType::Float64,
+            Self::Timestamp => DataType::Timestamp,
+            Self::VarChar => DataType::VarChar,
+            Self::VarBytes => DataType::VarBytes,
+        }
+    }
+
+    #[inline]
+    pub const fn from_data_type(dt: DataType) -> Option<Self> {
+        match dt {
+            DataType::Bool => Some(Self::Bool),
+            DataType::Int32 => Some(Self::Int32),
+            DataType::Int64 => Some(Self::Int64),
+            DataType::UInt64 => Some(Self::UInt64),
+            DataType::Float32 => Some(Self::Float32),
+            DataType::Float64 => Some(Self::Float64),
+            DataType::Timestamp => Some(Self::Timestamp),
+            DataType::VarChar => Some(Self::VarChar),
+            DataType::VarBytes => Some(Self::VarBytes),
+            DataType::List { .. } => None,
+        }
+    }
+
+    #[inline]
+    pub const fn is_numeric(self) -> bool {
+        matches!(
+            self,
+            Self::Int32 | Self::Int64 | Self::UInt64 | Self::Float32 | Self::Float64
+        )
+    }
+}
+
+/// Supported column data types in Arrow-native PAX column arrays and query execution.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum DataType {
+    Bool,
+    Int32,
+    Int64,
+    UInt64,
+    Float32,
+    Float64,
+    Timestamp,
+    VarChar,
+    VarBytes,
+    /// Bounded-depth nested array (`1 <= depth <= MAX_LIST_DEPTH`).
+    List {
+        elem: ScalarType,
+        depth: NonZeroU8,
+    },
+}
+
+impl DataType {
+    /// Construct a `List` type wrapping `inner`, incrementing nesting depth up to `MAX_LIST_DEPTH`.
+    pub fn list_of(inner: DataType) -> Result<Self> {
+        match inner {
+            DataType::List { elem, depth } => {
+                let next = depth.get().saturating_add(1);
+                if next > MAX_LIST_DEPTH {
+                    return Err(Error::SqlPlan(format!(
+                        "array nesting depth exceeds maximum of {MAX_LIST_DEPTH}"
+                    )));
+                }
+                Ok(DataType::List {
+                    elem,
+                    depth: NonZeroU8::new(next).unwrap(),
+                })
+            }
+            scalar => Ok(DataType::List {
+                elem: ScalarType::from_data_type(scalar).expect("non-list is scalar"),
+                depth: NonZeroU8::new(1).unwrap(),
+            }),
+        }
+    }
+
+    /// Construct a `List` type directly from `(elem, depth)` validating `1 <= depth <= MAX_LIST_DEPTH`.
+    pub fn list(elem: ScalarType, depth: u8) -> Result<Self> {
+        if depth == 0 || depth > MAX_LIST_DEPTH {
+            return Err(Error::InvalidSchema(format!(
+                "invalid array nesting depth {depth} (expected 1..={MAX_LIST_DEPTH})"
+            )));
+        }
+        Ok(DataType::List {
+            elem,
+            depth: NonZeroU8::new(depth).unwrap(),
+        })
+    }
+
+    /// Peel one outer `List` layer, returning the element `DataType` if `self` is a `List`.
+    #[inline]
+    pub const fn element_type(self) -> Option<DataType> {
+        match self {
+            DataType::List { elem, depth } => {
+                let d = depth.get();
+                if d == 1 {
+                    Some(elem.to_data_type())
+                } else {
+                    match NonZeroU8::new(d - 1) {
+                        Some(inner_depth) => Some(DataType::List {
+                            elem,
+                            depth: inner_depth,
+                        }),
+                        None => None,
+                    }
+                }
+            }
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub const fn is_list(self) -> bool {
+        matches!(self, DataType::List { .. })
+    }
+
+    #[inline]
+    pub const fn list_parts(self) -> Option<(ScalarType, NonZeroU8)> {
+        match self {
+            DataType::List { elem, depth } => Some((elem, depth)),
+            _ => None,
+        }
+    }
+
+    /// Wire byte length: 1 byte for scalars (`1..=9`), 2 bytes for `List` (`10..=13` + elem tag).
+    #[inline]
+    pub const fn encoded_len(self) -> usize {
+        if self.is_list() { 2 } else { 1 }
+    }
+
+    /// Encode `DataType` into the V1 variable-width tag format (1B scalar, 2B list).
+    pub fn encode(self, out: &mut Vec<u8>) {
+        match self {
+            DataType::Bool => out.push(ScalarType::Bool as u8),
+            DataType::Int32 => out.push(ScalarType::Int32 as u8),
+            DataType::Int64 => out.push(ScalarType::Int64 as u8),
+            DataType::UInt64 => out.push(ScalarType::UInt64 as u8),
+            DataType::Float32 => out.push(ScalarType::Float32 as u8),
+            DataType::Float64 => out.push(ScalarType::Float64 as u8),
+            DataType::Timestamp => out.push(ScalarType::Timestamp as u8),
+            DataType::VarChar => out.push(ScalarType::VarChar as u8),
+            DataType::VarBytes => out.push(ScalarType::VarBytes as u8),
+            DataType::List { elem, depth } => {
+                debug_assert!(depth.get() <= MAX_LIST_DEPTH);
+                out.push(9 + depth.get());
+                out.push(elem as u8);
+            }
+        }
+    }
+
+    /// Decode `DataType` from the V1 variable-width tag format (1B scalar, 2B list).
+    pub fn decode(input: &mut &[u8]) -> Result<Self> {
+        let tag = read_u8(input)?;
+        match tag {
+            1..=9 => Ok(ScalarType::from_u8(tag)?.to_data_type()),
+            10..=13 => {
+                let depth = NonZeroU8::new(tag - 9).unwrap();
+                let elem = ScalarType::from_u8(read_u8(input)?)?;
+                Ok(DataType::List { elem, depth })
+            }
+            _ => Err(Error::InvalidSchema(format!("unknown DataType tag {tag}"))),
         }
     }
 
     /// Byte size of the column array for `slot_capacity` slots (before 16-byte alignment padding).
     /// - `Bool` is 1-bit packed (`ceil(N / 64) * 8` bytes, native Arrow `BooleanArray`).
-    /// - `VarChar` / `VarBytes` store 16-byte Arrow `ByteView` slots (`16 * N` bytes).
+    /// - `VarChar` / `VarBytes` / `List` store 16-byte Arrow `ByteView` / `VarSlot` slots (`16 * N` bytes).
     #[inline]
     pub const fn array_byte_len(self, slot_capacity: usize) -> usize {
         match self {
@@ -199,13 +382,16 @@ impl DataType {
             DataType::Int64 | DataType::UInt64 | DataType::Float64 | DataType::Timestamp => {
                 slot_capacity * 8
             }
-            DataType::VarChar | DataType::VarBytes => slot_capacity * 16,
+            DataType::VarChar | DataType::VarBytes | DataType::List { .. } => slot_capacity * 16,
         }
     }
 
     #[inline]
     pub const fn is_varlen(self) -> bool {
-        matches!(self, DataType::VarChar | DataType::VarBytes)
+        matches!(
+            self,
+            DataType::VarChar | DataType::VarBytes | DataType::List { .. }
+        )
     }
 
     pub const fn name(self) -> &'static str {
@@ -219,6 +405,45 @@ impl DataType {
             DataType::Timestamp => "TIMESTAMP",
             DataType::VarChar => "VARCHAR",
             DataType::VarBytes => "VARBYTES",
+            DataType::List { elem, depth } => match (elem, depth.get()) {
+                (ScalarType::Bool, 1) => "BOOL[]",
+                (ScalarType::Bool, 2) => "BOOL[][]",
+                (ScalarType::Bool, 3) => "BOOL[][][]",
+                (ScalarType::Bool, 4) => "BOOL[][][][]",
+                (ScalarType::Int32, 1) => "INT32[]",
+                (ScalarType::Int32, 2) => "INT32[][]",
+                (ScalarType::Int32, 3) => "INT32[][][]",
+                (ScalarType::Int32, 4) => "INT32[][][][]",
+                (ScalarType::Int64, 1) => "INT64[]",
+                (ScalarType::Int64, 2) => "INT64[][]",
+                (ScalarType::Int64, 3) => "INT64[][][]",
+                (ScalarType::Int64, 4) => "INT64[][][][]",
+                (ScalarType::UInt64, 1) => "UINT64[]",
+                (ScalarType::UInt64, 2) => "UINT64[][]",
+                (ScalarType::UInt64, 3) => "UINT64[][][]",
+                (ScalarType::UInt64, 4) => "UINT64[][][][]",
+                (ScalarType::Float32, 1) => "FLOAT32[]",
+                (ScalarType::Float32, 2) => "FLOAT32[][]",
+                (ScalarType::Float32, 3) => "FLOAT32[][][]",
+                (ScalarType::Float32, 4) => "FLOAT32[][][][]",
+                (ScalarType::Float64, 1) => "FLOAT64[]",
+                (ScalarType::Float64, 2) => "FLOAT64[][]",
+                (ScalarType::Float64, 3) => "FLOAT64[][][]",
+                (ScalarType::Float64, 4) => "FLOAT64[][][][]",
+                (ScalarType::Timestamp, 1) => "TIMESTAMP[]",
+                (ScalarType::Timestamp, 2) => "TIMESTAMP[][]",
+                (ScalarType::Timestamp, 3) => "TIMESTAMP[][][]",
+                (ScalarType::Timestamp, 4) => "TIMESTAMP[][][][]",
+                (ScalarType::VarChar, 1) => "VARCHAR[]",
+                (ScalarType::VarChar, 2) => "VARCHAR[][]",
+                (ScalarType::VarChar, 3) => "VARCHAR[][][]",
+                (ScalarType::VarChar, 4) => "VARCHAR[][][][]",
+                (ScalarType::VarBytes, 1) => "VARBYTES[]",
+                (ScalarType::VarBytes, 2) => "VARBYTES[][]",
+                (ScalarType::VarBytes, 3) => "VARBYTES[][][]",
+                (ScalarType::VarBytes, 4) => "VARBYTES[][][][]",
+                _ => "LIST",
+            },
         }
     }
 
@@ -233,22 +458,45 @@ impl DataType {
             DataType::Timestamp => ArrowDataType::Timestamp(TimeUnit::Microsecond, None),
             DataType::VarChar => ArrowDataType::Utf8View,
             DataType::VarBytes => ArrowDataType::BinaryView,
+            DataType::List { elem, depth } => {
+                let mut cur = elem.to_data_type().to_arrow_type();
+                for _ in 0..depth.get() {
+                    cur = ArrowDataType::List(Arc::new(Field::new("item", cur, true)));
+                }
+                cur
+            }
         }
     }
 
     pub(crate) fn from_arrow_type(data_type: &ArrowDataType) -> Option<Self> {
-        Some(match data_type {
-            ArrowDataType::Boolean => Self::Bool,
-            ArrowDataType::Int32 => Self::Int32,
-            ArrowDataType::Int64 => Self::Int64,
-            ArrowDataType::UInt64 => Self::UInt64,
-            ArrowDataType::Float32 => Self::Float32,
-            ArrowDataType::Float64 => Self::Float64,
-            ArrowDataType::Timestamp(TimeUnit::Microsecond, None) => Self::Timestamp,
-            ArrowDataType::Utf8View => Self::VarChar,
-            ArrowDataType::BinaryView => Self::VarBytes,
+        let mut depth: u8 = 0;
+        let mut cur = data_type;
+        while let ArrowDataType::List(field) = cur {
+            depth = depth.checked_add(1)?;
+            if depth > MAX_LIST_DEPTH {
+                return None;
+            }
+            cur = field.data_type();
+        }
+        let scalar = match cur {
+            ArrowDataType::Boolean => ScalarType::Bool,
+            ArrowDataType::Int32 => ScalarType::Int32,
+            ArrowDataType::Int64 => ScalarType::Int64,
+            ArrowDataType::UInt64 => ScalarType::UInt64,
+            ArrowDataType::Float32 => ScalarType::Float32,
+            ArrowDataType::Float64 => ScalarType::Float64,
+            ArrowDataType::Timestamp(TimeUnit::Microsecond, None) => ScalarType::Timestamp,
+            ArrowDataType::Utf8View => ScalarType::VarChar,
+            ArrowDataType::BinaryView => ScalarType::VarBytes,
             _ => return None,
-        })
+        };
+        match NonZeroU8::new(depth) {
+            None => Some(scalar.to_data_type()),
+            Some(depth) => Some(Self::List {
+                elem: scalar,
+                depth,
+            }),
+        }
     }
 }
 
@@ -282,7 +530,7 @@ impl ColumnDef {
 
     pub(crate) fn encode(&self, out: &mut Vec<u8>) {
         encode_str(&self.name, out);
-        out.push(self.data_type as u8);
+        self.data_type.encode(out);
         out.push(u8::from(self.nullable));
         match &self.default {
             None => out.push(0),
@@ -295,7 +543,7 @@ impl ColumnDef {
 
     pub(crate) fn decode(input: &mut &[u8]) -> Result<Self> {
         let name = decode_str(input)?;
-        let data_type = DataType::from_u8(read_u8(input)?)?;
+        let data_type = DataType::decode(input)?;
         let nullable = read_u8(input)? != 0;
         let has_default = read_u8(input)? != 0;
         let default = if has_default {
@@ -437,6 +685,52 @@ pub enum Value {
     Timestamp(i64),
     VarChar(String),
     VarBytes(Vec<u8>),
+    /// Self-describing bounded-depth array (`1 <= depth <= MAX_LIST_DEPTH`).
+    List {
+        elem: ScalarType,
+        depth: NonZeroU8,
+        values: Vec<Value>,
+    },
+}
+
+/// Count total nested element slots across all list depths, aborting with `Error::SqlExec`
+/// as soon as `MAX_ARRAY_ELEMENTS` is exceeded.
+pub fn validate_list_element_count(values: &[Value]) -> Result<usize> {
+    fn visit(values: &[Value], total: &mut usize) -> Result<()> {
+        *total = total.saturating_add(values.len());
+        if *total > MAX_ARRAY_ELEMENTS {
+            return Err(Error::SqlExec(format!(
+                "array element count exceeds maximum of {MAX_ARRAY_ELEMENTS}"
+            )));
+        }
+        for v in values {
+            if let Value::List { values: inner, .. } = v {
+                visit(inner, total)?;
+            }
+        }
+        Ok(())
+    }
+    let mut total = 0usize;
+    visit(values, &mut total)?;
+    Ok(total)
+}
+
+/// Approximate heap bytes owned by a `Value` (recursive for `Value::List`).
+pub(crate) fn value_heap_bytes(v: &Value) -> usize {
+    match v {
+        Value::VarChar(s) => s.capacity(),
+        Value::VarBytes(b) => b.capacity(),
+        Value::List { values, .. } => {
+            let mut bytes = values
+                .capacity()
+                .saturating_mul(std::mem::size_of::<Value>());
+            for item in values {
+                bytes = bytes.saturating_add(value_heap_bytes(item));
+            }
+            bytes
+        }
+        _ => 0,
+    }
 }
 
 impl Value {
@@ -452,6 +746,11 @@ impl Value {
             Value::Timestamp(_) => "TIMESTAMP",
             Value::VarChar(_) => "VARCHAR",
             Value::VarBytes(_) => "VARBYTES",
+            Value::List { elem, depth, .. } => DataType::List {
+                elem: *elem,
+                depth: *depth,
+            }
+            .name(),
         }
     }
 
@@ -475,6 +774,25 @@ impl Value {
             | (Value::Timestamp(_), DataType::Timestamp)
             | (Value::VarChar(_), DataType::VarChar)
             | (Value::VarBytes(_), DataType::VarBytes) => Ok(()),
+            (
+                Value::List {
+                    elem,
+                    depth,
+                    values,
+                },
+                DataType::List {
+                    elem: col_elem,
+                    depth: col_depth,
+                },
+            ) if *elem == col_elem && *depth == col_depth => {
+                validate_list_element_count(values)?;
+                let child_dt = col.data_type.element_type().unwrap();
+                let child_col = ColumnDef::new(&col.name, child_dt, true);
+                for item in values {
+                    item.validate_for_column(&child_col)?;
+                }
+                Ok(())
+            }
             _ => Err(Error::TypeMismatch {
                 column: col.name.clone(),
                 expected: col.data_type.name(),
@@ -522,31 +840,113 @@ impl Value {
                 out.push(9);
                 encode_bytes(b, out);
             }
+            Value::List {
+                elem,
+                depth,
+                values,
+            } => {
+                debug_assert!(depth.get() <= MAX_LIST_DEPTH);
+                out.push(9 + depth.get());
+                out.push(*elem as u8);
+                out.extend_from_slice(&(values.len() as u32).to_le_bytes());
+                for item in values {
+                    item.encode(out);
+                }
+            }
         }
     }
 
     pub fn decode(input: &mut &[u8]) -> Result<Self> {
+        let mut remaining_elements = MAX_ARRAY_ELEMENTS;
+        Self::decode_checked(input, &mut remaining_elements, None)
+    }
+
+    fn decode_checked(
+        input: &mut &[u8],
+        remaining_elements: &mut usize,
+        expected: Option<DataType>,
+    ) -> Result<Self> {
         let tag = read_u8(input)?;
-        match tag {
-            0 => Ok(Value::Null),
-            1 => Ok(Value::Bool(read_u8(input)? != 0)),
-            2 => Ok(Value::Int32(i32::from_le_bytes(read_exact::<4>(input)?))),
-            3 => Ok(Value::Int64(i64::from_le_bytes(read_exact::<8>(input)?))),
-            4 => Ok(Value::UInt64(u64::from_le_bytes(read_exact::<8>(input)?))),
-            5 => Ok(Value::Float32(f32::from_le_bytes(read_exact::<4>(input)?))),
-            6 => Ok(Value::Float64(f64::from_le_bytes(read_exact::<8>(input)?))),
-            7 => Ok(Value::Timestamp(i64::from_le_bytes(read_exact::<8>(
-                input,
-            )?))),
+        let val = match tag {
+            0 => Value::Null,
+            1 => Value::Bool(read_u8(input)? != 0),
+            2 => Value::Int32(i32::from_le_bytes(read_exact::<4>(input)?)),
+            3 => Value::Int64(i64::from_le_bytes(read_exact::<8>(input)?)),
+            4 => Value::UInt64(u64::from_le_bytes(read_exact::<8>(input)?)),
+            5 => Value::Float32(f32::from_le_bytes(read_exact::<4>(input)?)),
+            6 => Value::Float64(f64::from_le_bytes(read_exact::<8>(input)?)),
+            7 => Value::Timestamp(i64::from_le_bytes(read_exact::<8>(input)?)),
             8 => {
                 let b = decode_bytes(input)?;
                 let s = String::from_utf8(b)
                     .map_err(|e| Error::InvalidSchema(format!("invalid utf8 in VarChar: {e}")))?;
-                Ok(Value::VarChar(s))
+                Value::VarChar(s)
             }
-            9 => Ok(Value::VarBytes(decode_bytes(input)?)),
-            _ => Err(Error::InvalidSchema(format!("unknown Value tag {tag}"))),
+            9 => Value::VarBytes(decode_bytes(input)?),
+            10..=13 => {
+                let depth = NonZeroU8::new(tag - 9).unwrap();
+                let elem = ScalarType::from_u8(read_u8(input)?)?;
+                let list_dt = DataType::List { elem, depth };
+                if let Some(exp) = expected
+                    && exp != list_dt
+                {
+                    return Err(Error::InvalidSchema(format!(
+                        "nested Value::List type mismatch: expected {}, got {}",
+                        exp.name(),
+                        list_dt.name()
+                    )));
+                }
+                let len = read_u32(input)? as usize;
+                if len > *remaining_elements {
+                    return Err(Error::InvalidSchema(format!(
+                        "decoded array element count exceeds maximum of {MAX_ARRAY_ELEMENTS}"
+                    )));
+                }
+                if len > input.len() {
+                    return Err(Error::InvalidSchema("truncated Value::List payload".into()));
+                }
+                *remaining_elements -= len;
+                let child_dt = list_dt.element_type().unwrap();
+                let mut values = Vec::with_capacity(len);
+                for _ in 0..len {
+                    values.push(Self::decode_checked(
+                        input,
+                        remaining_elements,
+                        Some(child_dt),
+                    )?);
+                }
+                return Ok(Value::List {
+                    elem,
+                    depth,
+                    values,
+                });
+            }
+            _ => return Err(Error::InvalidSchema(format!("unknown Value tag {tag}"))),
+        };
+        if let Some(exp) = expected
+            && !matches!(val, Value::Null)
+        {
+            let actual = match &val {
+                Value::Bool(_) => DataType::Bool,
+                Value::Int32(_) => DataType::Int32,
+                Value::Int64(_) => DataType::Int64,
+                Value::UInt64(_) => DataType::UInt64,
+                Value::Float32(_) => DataType::Float32,
+                Value::Float64(_) => DataType::Float64,
+                Value::Timestamp(_) => DataType::Timestamp,
+                Value::VarChar(_) => DataType::VarChar,
+                Value::VarBytes(_) => DataType::VarBytes,
+                Value::Null | Value::List { .. } => unreachable!(),
+            };
+            if actual != exp {
+                return Err(Error::InvalidSchema(format!(
+                    "Value::List element type mismatch: expected {}, got {}",
+                    exp.name(),
+                    actual.name()
+                )));
+            }
         }
+        Ok(val)
     }
 
     #[inline]
@@ -561,8 +961,8 @@ impl Value {
 pub struct OrdValue(pub Value);
 
 impl OrdValue {
-    fn tag(&self) -> u8 {
-        match &self.0 {
+    fn tag_of(v: &Value) -> u8 {
+        match v {
             Value::Null => 0,
             Value::Bool(_) => 1,
             Value::Int32(_) => 2,
@@ -573,6 +973,83 @@ impl OrdValue {
             Value::Timestamp(_) => 7,
             Value::VarChar(_) => 8,
             Value::VarBytes(_) => 9,
+            Value::List { depth, .. } => 9 + depth.get(),
+        }
+    }
+
+    fn cmp_value(lhs: &Value, rhs: &Value) -> Ordering {
+        match (lhs, rhs) {
+            (Value::Null, Value::Null) => Ordering::Equal,
+            (Value::Bool(a), Value::Bool(b)) => a.cmp(b),
+            (Value::Int32(a), Value::Int32(b)) => a.cmp(b),
+            (Value::Int64(a), Value::Int64(b)) => a.cmp(b),
+            (Value::UInt64(a), Value::UInt64(b)) => a.cmp(b),
+            (Value::Float32(a), Value::Float32(b)) => a.total_cmp(b),
+            (Value::Float64(a), Value::Float64(b)) => a.total_cmp(b),
+            (Value::Timestamp(a), Value::Timestamp(b)) => a.cmp(b),
+            (Value::VarChar(a), Value::VarChar(b)) => a.cmp(b),
+            (Value::VarBytes(a), Value::VarBytes(b)) => a.cmp(b),
+            (
+                Value::List {
+                    elem: e1,
+                    depth: d1,
+                    values: a,
+                },
+                Value::List {
+                    elem: e2,
+                    depth: d2,
+                    values: b,
+                },
+            ) => {
+                if d1 != d2 {
+                    return d1.cmp(d2);
+                }
+                if e1 != e2 {
+                    return (*e1 as u8).cmp(&(*e2 as u8));
+                }
+                for (x, y) in a.iter().zip(b.iter()) {
+                    // Inside a list, NULL elements sort AFTER non-NULL elements.
+                    let ord = match (x, y) {
+                        (Value::Null, Value::Null) => Ordering::Equal,
+                        (Value::Null, _) => Ordering::Greater,
+                        (_, Value::Null) => Ordering::Less,
+                        (x, y) => Self::cmp_value(x, y),
+                    };
+                    if ord != Ordering::Equal {
+                        return ord;
+                    }
+                }
+                a.len().cmp(&b.len())
+            }
+            _ => Self::tag_of(lhs).cmp(&Self::tag_of(rhs)),
+        }
+    }
+
+    fn hash_value<H: Hasher>(v: &Value, state: &mut H) {
+        Self::tag_of(v).hash(state);
+        match v {
+            Value::Null => {}
+            Value::Bool(v) => v.hash(state),
+            Value::Int32(v) => v.hash(state),
+            Value::Int64(v) => v.hash(state),
+            Value::UInt64(v) => v.hash(state),
+            Value::Float32(v) => v.to_bits().hash(state),
+            Value::Float64(v) => v.to_bits().hash(state),
+            Value::Timestamp(v) => v.hash(state),
+            Value::VarChar(v) => v.hash(state),
+            Value::VarBytes(v) => v.hash(state),
+            Value::List {
+                elem,
+                depth,
+                values,
+            } => {
+                (*elem as u8).hash(state);
+                depth.get().hash(state);
+                values.len().hash(state);
+                for item in values {
+                    Self::hash_value(item, state);
+                }
+            }
         }
     }
 }
@@ -599,37 +1076,13 @@ impl PartialOrd for OrdValue {
 
 impl Ord for OrdValue {
     fn cmp(&self, other: &Self) -> Ordering {
-        match (&self.0, &other.0) {
-            (Value::Null, Value::Null) => Ordering::Equal,
-            (Value::Bool(a), Value::Bool(b)) => a.cmp(b),
-            (Value::Int32(a), Value::Int32(b)) => a.cmp(b),
-            (Value::Int64(a), Value::Int64(b)) => a.cmp(b),
-            (Value::UInt64(a), Value::UInt64(b)) => a.cmp(b),
-            (Value::Float32(a), Value::Float32(b)) => a.total_cmp(b),
-            (Value::Float64(a), Value::Float64(b)) => a.total_cmp(b),
-            (Value::Timestamp(a), Value::Timestamp(b)) => a.cmp(b),
-            (Value::VarChar(a), Value::VarChar(b)) => a.cmp(b),
-            (Value::VarBytes(a), Value::VarBytes(b)) => a.cmp(b),
-            _ => self.tag().cmp(&other.tag()),
-        }
+        Self::cmp_value(&self.0, &other.0)
     }
 }
 
 impl Hash for OrdValue {
     fn hash<H: Hasher>(&self, state: &mut H) {
-        self.tag().hash(state);
-        match &self.0 {
-            Value::Null => {}
-            Value::Bool(v) => v.hash(state),
-            Value::Int32(v) => v.hash(state),
-            Value::Int64(v) => v.hash(state),
-            Value::UInt64(v) => v.hash(state),
-            Value::Float32(v) => v.to_bits().hash(state),
-            Value::Float64(v) => v.to_bits().hash(state),
-            Value::Timestamp(v) => v.hash(state),
-            Value::VarChar(v) => v.hash(state),
-            Value::VarBytes(v) => v.hash(state),
-        }
+        Self::hash_value(&self.0, state);
     }
 }
 

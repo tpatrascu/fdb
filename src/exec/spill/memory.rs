@@ -1279,19 +1279,18 @@ pub(crate) fn buffer_backing_allocation(
     Some((base, cap, retained))
 }
 
-fn add_array_memory_dedup(array: &dyn Array, seen_bases: &mut Vec<usize>) -> usize {
-    let mut bytes = array.get_array_memory_size();
+fn visit_array_memory_dedup(array: &dyn Array, seen_bases: &mut Vec<usize>, bytes: &mut usize) {
     let data = array.to_data();
     let mut visit = |buf: &arrow_buffer::Buffer| {
         if let Some((base, cap, retained)) = buffer_backing_allocation(buf) {
             if seen_bases.contains(&base) {
-                bytes = bytes.saturating_sub(cap);
+                *bytes = bytes.saturating_sub(cap);
             } else {
                 seen_bases.push(base);
                 if cap == 0 {
                     // Externally owned custom allocation (e.g. `MemSpineRun`) reports
                     // `capacity() == 0`; add its actual retained extent once.
-                    bytes = bytes.saturating_add(retained);
+                    *bytes = bytes.saturating_add(retained);
                 }
             }
         }
@@ -1302,6 +1301,18 @@ fn add_array_memory_dedup(array: &dyn Array, seen_bases: &mut Vec<usize>) -> usi
     if let Some(nulls) = data.nulls() {
         visit(nulls.buffer());
     }
+    for child in data.child_data() {
+        visit_array_memory_dedup(
+            arrow_array::make_array(child.clone()).as_ref(),
+            seen_bases,
+            bytes,
+        );
+    }
+}
+
+fn add_array_memory_dedup(array: &dyn Array, seen_bases: &mut Vec<usize>) -> usize {
+    let mut bytes = array.get_array_memory_size();
+    visit_array_memory_dedup(array, seen_bases, &mut bytes);
     bytes
 }
 
@@ -1570,7 +1581,7 @@ pub(crate) fn inspect_live_allocations(
     let mut allocs: HashMap<usize, usize> = HashMap::new();
     let mut logical = 0usize;
 
-    let mut record_array = |arr: &dyn Array| {
+    fn record_array(arr: &dyn Array, allocs: &mut HashMap<usize, usize>) {
         let data = arr.to_data();
         for buf in data.buffers() {
             if let Some((base, _, retained)) = buffer_backing_allocation(buf) {
@@ -1588,15 +1599,18 @@ pub(crate) fn inspect_live_allocations(
                 .and_modify(|prev| *prev = (*prev).max(retained))
                 .or_insert(retained);
         }
-    };
+        for child in data.child_data() {
+            record_array(arrow_array::make_array(child.clone()).as_ref(), allocs);
+        }
+    }
 
     for eb in batches {
         logical = logical.saturating_add(logical_exec_batch_bytes(eb));
         for col in eb.batch.columns() {
-            record_array(col.as_ref());
+            record_array(col.as_ref(), &mut allocs);
         }
         if let Some(w) = &eb.weights {
-            record_array(w);
+            record_array(w, &mut allocs);
         }
     }
     for k in keys {
@@ -1644,6 +1658,36 @@ pub(crate) fn logical_array_bytes(array: &dyn Array) -> usize {
     match array.data_type() {
         ArrowDataType::Utf8View => view_bytes(array.as_string_view()),
         ArrowDataType::BinaryView => view_bytes(array.as_binary_view()),
+        ArrowDataType::List(_) => {
+            let list = array
+                .as_any()
+                .downcast_ref::<arrow_array::ListArray>()
+                .unwrap();
+            let offset_bytes = list
+                .len()
+                .saturating_add(1)
+                .saturating_mul(size_of::<i32>());
+            let null_bytes = if list.nulls().is_some() {
+                list.len().div_ceil(8)
+            } else {
+                0
+            };
+            let child_bytes = if list.is_empty() {
+                0
+            } else {
+                let offsets = list.value_offsets();
+                let start = offsets[0] as usize;
+                let end = offsets[list.len()] as usize;
+                if end > start {
+                    logical_array_bytes(list.values().slice(start, end - start).as_ref())
+                } else {
+                    0
+                }
+            };
+            offset_bytes
+                .saturating_add(null_bytes)
+                .saturating_add(child_bytes)
+        }
         _ => array
             .to_data()
             .get_slice_memory_size()

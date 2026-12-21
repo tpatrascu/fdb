@@ -19,7 +19,7 @@
 
 use arrow_array::{
     Array, BinaryViewArray, BooleanArray, Float32Array, Float64Array, Int32Array, Int64Array,
-    RecordBatch, StringViewArray, TimestampMicrosecondArray, UInt64Array,
+    ListArray, RecordBatch, StringViewArray, TimestampMicrosecondArray, UInt64Array,
 };
 use arrow_schema::{DataType as ArrowDataType, TimeUnit};
 
@@ -93,6 +93,14 @@ pub fn encode_value(value: &Value, out: &mut Vec<u8>) {
         Value::VarBytes(b) => {
             out.push(TAG_NON_NULL);
             encode_ordered_bytes(b, out);
+        }
+        Value::List { values, .. } => {
+            out.push(TAG_NON_NULL);
+            for item in values {
+                out.push(0x01);
+                encode_value(item, out);
+            }
+            out.push(0x00);
         }
     }
 }
@@ -308,6 +316,19 @@ pub fn encode_sort_key_column(
                 }
             }
         }
+        ArrowDataType::List(_) => {
+            let a = array.as_any().downcast_ref::<ListArray>().unwrap();
+            for (i, k) in row_keys.iter_mut().enumerate() {
+                if a.is_null(i) {
+                    k.push(null_tag);
+                } else {
+                    k.push(TAG_NON_NULL);
+                    let start = k.len();
+                    encode_arrow_list_payload_asc(a, i, k)?;
+                    maybe_invert(&mut k[start..], asc);
+                }
+            }
+        }
         other => {
             return Err(Error::Unsupported(format!(
                 "unsupported Arrow sort key type: {other}"
@@ -392,6 +413,12 @@ pub(crate) fn encoded_sort_key_column_total_bytes(
                 }
             }
         }
+        ArrowDataType::List(_) => {
+            let a = array.as_any().downcast_ref::<ListArray>().unwrap();
+            for r in offset..end {
+                total = total.saturating_add(encoded_arrow_value_len(a, r)?);
+            }
+        }
         other => {
             return Err(Error::Unsupported(format!(
                 "unsupported Arrow sort key type: {other}"
@@ -465,6 +492,12 @@ fn add_encoded_sort_key_column_lengths(
                     let zeros = b.iter().filter(|&&x| x == 0).count();
                     *l += 3 + b.len() + zeros;
                 }
+            }
+        }
+        ArrowDataType::List(_) => {
+            let a = array.as_any().downcast_ref::<ListArray>().unwrap();
+            for (i, l) in row_lens.iter_mut().enumerate() {
+                *l += encoded_arrow_value_len(a, offset + i)?;
             }
         }
         other => {
@@ -690,6 +723,26 @@ fn encode_sort_key_column_into_flat(
                 }
             }
         }
+        ArrowDataType::List(_) => {
+            let a = array.as_any().downcast_ref::<ListArray>().unwrap();
+            for (i, p) in cursors.iter_mut().enumerate().take(len) {
+                let r = offset + i;
+                if a.is_null(r) {
+                    buf[*p] = null_tag;
+                    *p += 1;
+                } else {
+                    buf[*p] = TAG_NON_NULL;
+                    *p += 1;
+                    let start = *p;
+                    write_arrow_list_payload_asc_flat(a, r, buf, p)?;
+                    if !asc {
+                        for b in &mut buf[start..*p] {
+                            *b = !*b;
+                        }
+                    }
+                }
+            }
+        }
         other => {
             return Err(Error::Unsupported(format!(
                 "unsupported Arrow sort key type: {other}"
@@ -763,6 +816,297 @@ pub(crate) fn encode_ordered_bytes(bytes: &[u8], out: &mut Vec<u8>) {
     out.push(0x00);
 }
 
+fn encode_arrow_list_payload_asc(list: &ListArray, row: usize, out: &mut Vec<u8>) -> Result<()> {
+    let offsets = list.value_offsets();
+    let start = offsets[row] as usize;
+    let end = offsets[row + 1] as usize;
+    let values = list.values().as_ref();
+    for i in start..end {
+        out.push(0x01);
+        encode_arrow_value_asc(values, i, out)?;
+    }
+    out.push(0x00);
+    Ok(())
+}
+
+fn encode_arrow_value_asc(array: &dyn Array, row: usize, out: &mut Vec<u8>) -> Result<()> {
+    if array.is_null(row) {
+        out.push(TAG_NULL);
+        return Ok(());
+    }
+    match array.data_type() {
+        ArrowDataType::Null => out.push(TAG_NULL),
+        ArrowDataType::Boolean => {
+            let a = array.as_any().downcast_ref::<BooleanArray>().unwrap();
+            out.push(TAG_NON_NULL);
+            out.push(u8::from(a.value(row)));
+        }
+        ArrowDataType::Int32 => {
+            let a = array.as_any().downcast_ref::<Int32Array>().unwrap();
+            out.push(TAG_NON_NULL);
+            let ordered = (a.value(row) as u32) ^ 0x8000_0000;
+            out.extend_from_slice(&ordered.to_be_bytes());
+        }
+        ArrowDataType::Int64 => {
+            let a = array.as_any().downcast_ref::<Int64Array>().unwrap();
+            out.push(TAG_NON_NULL);
+            let ordered = (a.value(row) as u64) ^ 0x8000_0000_0000_0000;
+            out.extend_from_slice(&ordered.to_be_bytes());
+        }
+        ArrowDataType::Timestamp(TimeUnit::Microsecond, None) => {
+            let a = array
+                .as_any()
+                .downcast_ref::<TimestampMicrosecondArray>()
+                .unwrap();
+            out.push(TAG_NON_NULL);
+            let ordered = (a.value(row) as u64) ^ 0x8000_0000_0000_0000;
+            out.extend_from_slice(&ordered.to_be_bytes());
+        }
+        ArrowDataType::UInt64 => {
+            let a = array.as_any().downcast_ref::<UInt64Array>().unwrap();
+            out.push(TAG_NON_NULL);
+            out.extend_from_slice(&a.value(row).to_be_bytes());
+        }
+        ArrowDataType::Float32 => {
+            let a = array.as_any().downcast_ref::<Float32Array>().unwrap();
+            out.push(TAG_NON_NULL);
+            let bits = a.value(row).to_bits();
+            let ordered = if bits & 0x8000_0000 != 0 {
+                !bits
+            } else {
+                bits ^ 0x8000_0000
+            };
+            out.extend_from_slice(&ordered.to_be_bytes());
+        }
+        ArrowDataType::Float64 => {
+            let a = array.as_any().downcast_ref::<Float64Array>().unwrap();
+            out.push(TAG_NON_NULL);
+            let bits = a.value(row).to_bits();
+            let ordered = if bits & 0x8000_0000_0000_0000 != 0 {
+                !bits
+            } else {
+                bits ^ 0x8000_0000_0000_0000
+            };
+            out.extend_from_slice(&ordered.to_be_bytes());
+        }
+        ArrowDataType::Utf8View => {
+            let a = array.as_any().downcast_ref::<StringViewArray>().unwrap();
+            out.push(TAG_NON_NULL);
+            encode_ordered_bytes(a.value(row).as_bytes(), out);
+        }
+        ArrowDataType::BinaryView => {
+            let a = array.as_any().downcast_ref::<BinaryViewArray>().unwrap();
+            out.push(TAG_NON_NULL);
+            encode_ordered_bytes(a.value(row), out);
+        }
+        ArrowDataType::List(_) => {
+            let a = array.as_any().downcast_ref::<ListArray>().unwrap();
+            out.push(TAG_NON_NULL);
+            encode_arrow_list_payload_asc(a, row, out)?;
+        }
+        other => {
+            return Err(Error::Unsupported(format!(
+                "unsupported Arrow sort key type: {other}"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn encoded_arrow_value_len(array: &dyn Array, row: usize) -> Result<usize> {
+    if array.is_null(row) {
+        return Ok(1);
+    }
+    Ok(match array.data_type() {
+        ArrowDataType::Null => 1,
+        ArrowDataType::Boolean => 2,
+        ArrowDataType::Int32 | ArrowDataType::Float32 => 5,
+        ArrowDataType::Int64
+        | ArrowDataType::UInt64
+        | ArrowDataType::Float64
+        | ArrowDataType::Timestamp(TimeUnit::Microsecond, None) => 9,
+        ArrowDataType::Utf8View => {
+            let a = array.as_any().downcast_ref::<StringViewArray>().unwrap();
+            let b = a.value(row).as_bytes();
+            let zeros = b.iter().filter(|&&x| x == 0).count();
+            3 + b.len() + zeros
+        }
+        ArrowDataType::BinaryView => {
+            let a = array.as_any().downcast_ref::<BinaryViewArray>().unwrap();
+            let b = a.value(row);
+            let zeros = b.iter().filter(|&&x| x == 0).count();
+            3 + b.len() + zeros
+        }
+        ArrowDataType::List(_) => {
+            let a = array.as_any().downcast_ref::<ListArray>().unwrap();
+            let offsets = a.value_offsets();
+            let start = offsets[row] as usize;
+            let end = offsets[row + 1] as usize;
+            let values = a.values().as_ref();
+            // 1B outer TAG_NON_NULL + 1B list terminator 0x00 + per-element (1B marker + elem len)
+            let mut total = 2usize;
+            for i in start..end {
+                total = total
+                    .saturating_add(1)
+                    .saturating_add(encoded_arrow_value_len(values, i)?);
+            }
+            total
+        }
+        other => {
+            return Err(Error::Unsupported(format!(
+                "unsupported Arrow sort key type: {other}"
+            )));
+        }
+    })
+}
+
+fn write_arrow_list_payload_asc_flat(
+    list: &ListArray,
+    row: usize,
+    dst: &mut [u8],
+    pos: &mut usize,
+) -> Result<()> {
+    let offsets = list.value_offsets();
+    let start = offsets[row] as usize;
+    let end = offsets[row + 1] as usize;
+    let values = list.values().as_ref();
+    for i in start..end {
+        dst[*pos] = 0x01;
+        *pos += 1;
+        write_arrow_value_asc_flat(values, i, dst, pos)?;
+    }
+    dst[*pos] = 0x00;
+    *pos += 1;
+    Ok(())
+}
+
+fn write_arrow_value_asc_flat(
+    array: &dyn Array,
+    row: usize,
+    dst: &mut [u8],
+    pos: &mut usize,
+) -> Result<()> {
+    if array.is_null(row) {
+        dst[*pos] = TAG_NULL;
+        *pos += 1;
+        return Ok(());
+    }
+    match array.data_type() {
+        ArrowDataType::Null => {
+            dst[*pos] = TAG_NULL;
+            *pos += 1;
+        }
+        ArrowDataType::Boolean => {
+            let a = array.as_any().downcast_ref::<BooleanArray>().unwrap();
+            dst[*pos] = TAG_NON_NULL;
+            dst[*pos + 1] = u8::from(a.value(row));
+            *pos += 2;
+        }
+        ArrowDataType::Int32 => {
+            let a = array.as_any().downcast_ref::<Int32Array>().unwrap();
+            dst[*pos] = TAG_NON_NULL;
+            let ordered = (a.value(row) as u32) ^ 0x8000_0000;
+            dst[*pos + 1..*pos + 5].copy_from_slice(&ordered.to_be_bytes());
+            *pos += 5;
+        }
+        ArrowDataType::Int64 => {
+            let a = array.as_any().downcast_ref::<Int64Array>().unwrap();
+            dst[*pos] = TAG_NON_NULL;
+            let ordered = (a.value(row) as u64) ^ 0x8000_0000_0000_0000;
+            dst[*pos + 1..*pos + 9].copy_from_slice(&ordered.to_be_bytes());
+            *pos += 9;
+        }
+        ArrowDataType::Timestamp(TimeUnit::Microsecond, None) => {
+            let a = array
+                .as_any()
+                .downcast_ref::<TimestampMicrosecondArray>()
+                .unwrap();
+            dst[*pos] = TAG_NON_NULL;
+            let ordered = (a.value(row) as u64) ^ 0x8000_0000_0000_0000;
+            dst[*pos + 1..*pos + 9].copy_from_slice(&ordered.to_be_bytes());
+            *pos += 9;
+        }
+        ArrowDataType::UInt64 => {
+            let a = array.as_any().downcast_ref::<UInt64Array>().unwrap();
+            dst[*pos] = TAG_NON_NULL;
+            dst[*pos + 1..*pos + 9].copy_from_slice(&a.value(row).to_be_bytes());
+            *pos += 9;
+        }
+        ArrowDataType::Float32 => {
+            let a = array.as_any().downcast_ref::<Float32Array>().unwrap();
+            dst[*pos] = TAG_NON_NULL;
+            let bits = a.value(row).to_bits();
+            let ordered = if bits & 0x8000_0000 != 0 {
+                !bits
+            } else {
+                bits ^ 0x8000_0000
+            };
+            dst[*pos + 1..*pos + 5].copy_from_slice(&ordered.to_be_bytes());
+            *pos += 5;
+        }
+        ArrowDataType::Float64 => {
+            let a = array.as_any().downcast_ref::<Float64Array>().unwrap();
+            dst[*pos] = TAG_NON_NULL;
+            let bits = a.value(row).to_bits();
+            let ordered = if bits & 0x8000_0000_0000_0000 != 0 {
+                !bits
+            } else {
+                bits ^ 0x8000_0000_0000_0000
+            };
+            dst[*pos + 1..*pos + 9].copy_from_slice(&ordered.to_be_bytes());
+            *pos += 9;
+        }
+        ArrowDataType::Utf8View => {
+            let a = array.as_any().downcast_ref::<StringViewArray>().unwrap();
+            dst[*pos] = TAG_NON_NULL;
+            *pos += 1;
+            for &b in a.value(row).as_bytes() {
+                if b == 0x00 {
+                    dst[*pos] = 0x00;
+                    dst[*pos + 1] = 0xFF;
+                    *pos += 2;
+                } else {
+                    dst[*pos] = b;
+                    *pos += 1;
+                }
+            }
+            dst[*pos] = 0x00;
+            dst[*pos + 1] = 0x00;
+            *pos += 2;
+        }
+        ArrowDataType::BinaryView => {
+            let a = array.as_any().downcast_ref::<BinaryViewArray>().unwrap();
+            dst[*pos] = TAG_NON_NULL;
+            *pos += 1;
+            for &b in a.value(row) {
+                if b == 0x00 {
+                    dst[*pos] = 0x00;
+                    dst[*pos + 1] = 0xFF;
+                    *pos += 2;
+                } else {
+                    dst[*pos] = b;
+                    *pos += 1;
+                }
+            }
+            dst[*pos] = 0x00;
+            dst[*pos + 1] = 0x00;
+            *pos += 2;
+        }
+        ArrowDataType::List(_) => {
+            let a = array.as_any().downcast_ref::<ListArray>().unwrap();
+            dst[*pos] = TAG_NON_NULL;
+            *pos += 1;
+            write_arrow_list_payload_asc_flat(a, row, dst, pos)?;
+        }
+        other => {
+            return Err(Error::Unsupported(format!(
+                "unsupported Arrow sort key type: {other}"
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Encode a tuple of indexed column values (without the trailing `RowId`).
 pub fn encode_key_prefix(values: &[Value]) -> Vec<u8> {
     let mut out = Vec::with_capacity(values.len() * 10);
@@ -781,13 +1125,16 @@ pub(crate) fn encoded_prefix_len(key: &[u8], types: &[DataType]) -> Option<usize
         if tag == TAG_NULL {
             continue;
         }
-        at += match ty {
-            DataType::Bool => 1,
-            DataType::Int32 | DataType::Float32 => 4,
-            DataType::Int64 | DataType::UInt64 | DataType::Float64 | DataType::Timestamp => 8,
+        at = match ty {
+            DataType::Bool => at + 1,
+            DataType::Int32 | DataType::Float32 => at + 4,
+            DataType::Int64 | DataType::UInt64 | DataType::Float64 | DataType::Timestamp => at + 8,
             // A zero byte inside the text is followed by 0xFF, so only the terminator is 00 00.
             DataType::VarChar | DataType::VarBytes => {
-                key[at..].windows(2).position(|pair| pair == [0, 0])? + 2
+                at + key[at..].windows(2).position(|pair| pair == [0, 0])? + 2
+            }
+            DataType::List { .. } => {
+                crate::exec::spill::run_file::scan_ordered_payload(key, at, *ty, true).ok()?
             }
         };
     }

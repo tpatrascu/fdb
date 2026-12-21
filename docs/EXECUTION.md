@@ -286,6 +286,7 @@ All pipeline sources implement `PipelineSource` ([pipeline/mod.rs](../src/exec/p
 | `IndexScan` | `IndexScanSource` | `1` | Secondary B+ tree range scan + projected PAX point lookups + MVCC recheck + residual filters |
 | `ViewScan` | `SpineScanSource` | `1` | Clones an immutable `SpineSnapshot` lock-free, streams `PositiveWeightExpander` batches from memory/disk runs, checks drop/recreate registration stamp, optional `VecExpr` filter |
 | `Values` | `ValuesSource` | `1` | Eagerly folds every `VALUES` cell once at construction (`eval_expr`), streams pre-built `target_batch_size` chunks |
+| `TableFunc` | `TableFuncSource` | `1` | Streams bounded `target_batch_size` chunks from standalone `generate_series` or `unnest` ([table_func.rs](../src/exec/pipeline/table_func.rs)) |
 | `Empty` | `EmptySource` | `1` | Immediately yields `Ok(None)` (used for `WHERE FALSE` and `LIMIT 0` short-circuits) |
 | `Concat` | `ConcatSource` | `min` across branches (at least `1`) | Streams multiple branches sequentially per worker (`UNION ALL`, `EXCEPT` inputs) without intermediate materialization |
 | `Spool` | `SpoolSource` | `1` if `ordered` or `SortedMerge` or tiny spool; otherwise batch count (in-memory) or memory-capped block count (spilled) | Lock-free reader over a finalized `SpoolBuffer` (`InMemory`, `SpilledRuns` via `pread`, or lazy `SortedMerge`) |
@@ -335,6 +336,10 @@ Streaming operators implement `VectorizedOp` ([pipeline/mod.rs](../src/exec/pipe
 | `HashJoinProbe` | `HashJoinProbeOp` | `!state.is_spilled() && kind != JoinKind::Full` | `true` | Rejected (`Error::Unsupported`) |
 | `NestedLoopJoinProbe` | `NestedLoopJoinProbeOp` | `kind != JoinKind::Full` | `true` | Rejected (`Error::Unsupported`) |
 | `IndexNestedLoopJoin` | `IndexNestedLoopJoinOp` | `true` | `true` | Rejected (`Error::Unsupported`) |
+| `TableFunc` | `TableFuncOp` | `true` | `true` | Rejected (`Error::Unsupported`) |
+
+- **`TableFuncOp` ([table_func.rs](../src/exec/pipeline/table_func.rs))**: Evaluates correlated `generate_series` / `unnest` (with optional `WITH ORDINALITY`) over each input batch in bounded `target_batch_size` output chunks, repeating surviving outer columns via Arrow `take` and reading `ListArray` child buffers directly for `unnest`. Marks `can_amplify() == true` so lazy streaming (`StageStepperState`) slices input batches adaptively.
+- **Vectorized array kernels & XXH3-64 ([vec_expr/array.rs](../src/exec/vec_expr/array.rs), [xxh3.rs](../src/exec/xxh3.rs))**: Array construction, concatenation/append/prepend, indexing/slicing, containment/overlap, and quantified `ANY`/`ALL` run vectorially over Arrow `ListArray` offsets and child buffers (with direct primitive fast paths for 1-D `Int64[]`), and recursive `List` buffer sizing/ownership/detachment feeds `MemoryManager` and `.run`/`.spine` spilling. `hash64` runs pure-Rust XXH3-64 with zero-allocation integer fast lanes; `random()` / `setseed()` share a lock-free `StatementExecState` propagated via RAII `StatementExecGuard` across both serial and parallel worker threads.
 
 ### `FilterOp`, `ProjectOp`, `NegateOp`, and `LimitOffsetOp` ([spool.rs](../src/exec/pipeline/spool.rs))
 
@@ -376,7 +381,8 @@ In-memory hash join and nested-loop join probe outer batches in tiles of `target
 
 - `NULL`: returns `false` (cannot match) unless the key's `null_safe` flag is `true` (as in `IS NOT DISTINCT FROM`), in which case byte `0x00` is emitted.
 - Any numeric (`Int32`, `Int64`, `UInt64`, `Float32`, `Float64`): normalized through `SqlNumber::canonical_value()` with type tag `0x10` (`Int64`), `0x11` (`UInt64`), or `0x12` (`Float64` bit pattern), preserving `total_cmp` identity (`-0.0 != +0.0`, `NaN` bit patterns, `u64::MAX`).
-- Non-numeric types: tag `0x20` followed by `encode_value`.
+- `List`: tag `0x21` + `depth: u8` + per-element canonical encodings (`0x01` for `NULL` element, recursive element tags otherwise) + `0x00` terminator (unifying numeric element arrays such as `Int32[]` and `Float64[]` consistently with `sql_compare`).
+- Non-numeric scalar types: tag `0x20` (+ optional `DataType::encode` tag when `tagged = true`, as used by `hash64`) followed by `encode_value`.
 
 Each key column also records its `KeyFamily` (`Numeric` or `Other(DataType)`). If build and probe families differ (for example `Timestamp` vs `VarChar` or mixed-type dynamic keys), probing falls back to `HashJoinTable::probe_fallback_each`, which compares rows using exact `sql_compare`.
 
@@ -483,6 +489,8 @@ Every breaker sink implements `PipelineSink` ([pipeline/mod.rs](../src/exec/pipe
 | `Avg` | `int_sums: Vec<i128>`, optional exact floating subtotal per group, `counts: Vec<u64>` | Deduplicates typed arguments | `Float64`; converts each subtotal to `f64`, adds them, then divides by the count as `f64`; `NULL` if `count == 0` |
 | `Min` / `Max` | `ExtremeCol` (typed per `DataType`) | Same as non-distinct | Same as input; floats compared via `f32::total_cmp` / `f64::total_cmp` |
 | `ArgMin` / `ArgMax` | `ArgExtremeState` (`best_key: ExtremeCol`, `best_arg: ExtremeCol`) | Rejected | Output type of `arg`; ignores `NULL` keys; ties on equal `key` break deterministically by smallest `arg` (`NULL` last); spills and merges via 2-column `(best_key, best_arg)` partials |
+| `ArrayAgg` | `ArrayAggState` (per-group `(Value, sort_key)` bags + tracked byte sizes) | Deduplicates finalized elements via canonical join key | `List` of `arg` type (depth `<= 4`); retains `NULL` elements; `ORDER BY` appends ENG-11 value tie-breaker; spills/combines via `BinaryViewArray` partial bags prefixed by a 12-byte `[count: u32 LE, payload_bytes: u64 LE]` header sized with exact single-block `with_fixed_block_size` for O(1) replay admission |
+| `StringAgg` | `StringAggState` (per-group `(val, sep, sort_key)` bags + tracked byte sizes) | Deduplicates finalized values | `VarChar`; ignores rows with `NULL` value or separator; `ORDER BY` appends ENG-11 value tie-breaker; spills/combines via the same 12-byte-header `BinaryViewArray` partial bag layout |
 
 - **Per-aggregate `FILTER (WHERE ...)`**: Each `VecAggSpec` carries an optional `filter: Option<VecExpr>`. Before evaluating an aggregate's argument expressions, the sink evaluates `filter` into an active-row mask and runs the argument expressions only on rows where `filter` is `TRUE`, while preserving empty-filter groups via group-presence tracking.
 

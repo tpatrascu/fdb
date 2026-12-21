@@ -47,10 +47,10 @@ use std::sync::Arc;
 use arrow_array::builder::{BinaryViewBuilder, StringViewBuilder};
 use arrow_array::{
     Array, ArrayRef, BinaryViewArray, BooleanArray, Float32Array, Float64Array, Int32Array,
-    Int64Array, RecordBatch, RecordBatchOptions, StringViewArray, TimestampMicrosecondArray,
-    UInt64Array,
+    Int64Array, ListArray, RecordBatch, RecordBatchOptions, StringViewArray,
+    TimestampMicrosecondArray, UInt64Array,
 };
-use arrow_buffer::{BooleanBuffer, Buffer, NullBuffer, ScalarBuffer};
+use arrow_buffer::{BooleanBuffer, Buffer, NullBuffer, OffsetBuffer, ScalarBuffer};
 use arrow_schema::{Field, Schema, SchemaRef};
 
 use crate::cdc::{CdcDdlEvent, CdcEntry};
@@ -368,51 +368,408 @@ pub fn encode_keyed_exec_batch(
     result
 }
 
+fn column_data_encoded_len(col: &dyn Array, dt: DataType) -> Result<usize> {
+    let rows = col.len();
+    match dt {
+        DataType::Bool => Ok(bit_bytes(rows)),
+        DataType::Int32 | DataType::Float32 => Ok(rows.saturating_mul(4)),
+        DataType::Int64 | DataType::UInt64 | DataType::Float64 | DataType::Timestamp => {
+            Ok(rows.saturating_mul(8))
+        }
+        DataType::VarChar => {
+            let values = col
+                .as_any()
+                .downcast_ref::<StringViewArray>()
+                .ok_or_else(|| {
+                    Error::InvalidSchema("expected StringViewArray for VarChar column".into())
+                })?;
+            Ok(values
+                .iter()
+                .flatten()
+                .fold(rows.saturating_add(1).saturating_mul(4), |n, s| {
+                    n.saturating_add(s.len())
+                }))
+        }
+        DataType::VarBytes => {
+            let values = col
+                .as_any()
+                .downcast_ref::<BinaryViewArray>()
+                .ok_or_else(|| {
+                    Error::InvalidSchema("expected BinaryViewArray for VarBytes column".into())
+                })?;
+            Ok(values
+                .iter()
+                .flatten()
+                .fold(rows.saturating_add(1).saturating_mul(4), |n, s| {
+                    n.saturating_add(s.len())
+                }))
+        }
+        DataType::List { .. } => {
+            let list = col
+                .as_any()
+                .downcast_ref::<ListArray>()
+                .ok_or_else(|| Error::InvalidSchema("expected ListArray for List column".into()))?;
+            let elem_dt = dt.element_type().unwrap();
+            let offsets_bytes = rows.saturating_add(1).saturating_mul(4);
+            let child_len = if rows == 0 {
+                0
+            } else {
+                let offs = list.value_offsets();
+                (offs[rows] as usize).saturating_sub(offs[0] as usize)
+            };
+            let child = if child_len == 0 {
+                list.values().slice(0, 0)
+            } else {
+                let start = list.value_offsets()[0] as usize;
+                list.values().slice(start, child_len)
+            };
+            let child_null_bytes = if child.null_count() > 0 {
+                bit_bytes(child_len)
+            } else {
+                0
+            };
+            let child_data_bytes = column_data_encoded_len(child.as_ref(), elem_dt)?;
+            Ok(offsets_bytes
+                .saturating_add(1) // child_has_nulls byte
+                .saturating_add(child_null_bytes)
+                .saturating_add(child_data_bytes))
+        }
+    }
+}
+
+fn encode_column_data(col: &dyn Array, dt: DataType, payload: &mut Vec<u8>) -> Result<()> {
+    let row_count = col.len();
+    match dt {
+        DataType::Bool => {
+            let arr = col.as_any().downcast_ref::<BooleanArray>().ok_or_else(|| {
+                Error::InvalidSchema("expected BooleanArray for Bool column".into())
+            })?;
+            encode_boolean_buffer(arr.values(), payload);
+        }
+        DataType::Int32 => {
+            let arr = col.as_any().downcast_ref::<Int32Array>().ok_or_else(|| {
+                Error::InvalidSchema("expected Int32Array for Int32 column".into())
+            })?;
+            for &v in arr.values().iter() {
+                payload.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+        DataType::Int64 => {
+            let arr = col.as_any().downcast_ref::<Int64Array>().ok_or_else(|| {
+                Error::InvalidSchema("expected Int64Array for Int64 column".into())
+            })?;
+            for &v in arr.values().iter() {
+                payload.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+        DataType::UInt64 => {
+            let arr = col.as_any().downcast_ref::<UInt64Array>().ok_or_else(|| {
+                Error::InvalidSchema("expected UInt64Array for UInt64 column".into())
+            })?;
+            for &v in arr.values().iter() {
+                payload.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+        DataType::Float32 => {
+            let arr = col.as_any().downcast_ref::<Float32Array>().ok_or_else(|| {
+                Error::InvalidSchema("expected Float32Array for Float32 column".into())
+            })?;
+            for &v in arr.values().iter() {
+                payload.extend_from_slice(&v.to_bits().to_le_bytes());
+            }
+        }
+        DataType::Float64 => {
+            let arr = col.as_any().downcast_ref::<Float64Array>().ok_or_else(|| {
+                Error::InvalidSchema("expected Float64Array for Float64 column".into())
+            })?;
+            for &v in arr.values().iter() {
+                payload.extend_from_slice(&v.to_bits().to_le_bytes());
+            }
+        }
+        DataType::Timestamp => {
+            let arr = col
+                .as_any()
+                .downcast_ref::<TimestampMicrosecondArray>()
+                .ok_or_else(|| {
+                    Error::InvalidSchema(
+                        "expected TimestampMicrosecondArray for Timestamp column".into(),
+                    )
+                })?;
+            for &v in arr.values().iter() {
+                payload.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+        DataType::VarChar => {
+            let arr = col
+                .as_any()
+                .downcast_ref::<StringViewArray>()
+                .ok_or_else(|| {
+                    Error::InvalidSchema("expected StringViewArray for VarChar column".into())
+                })?;
+            let mut total_bytes: u32 = 0;
+            payload.extend_from_slice(&0u32.to_le_bytes());
+            for r in 0..row_count {
+                let len = if arr.is_null(r) {
+                    0u32
+                } else {
+                    u32::try_from(arr.value(r).len())
+                        .map_err(|_| Error::Unsupported("VarChar value exceeds u32::MAX".into()))?
+                };
+                total_bytes = total_bytes.checked_add(len).ok_or_else(|| {
+                    Error::Unsupported("ColumnarBlock VarChar bytes exceed u32::MAX".into())
+                })?;
+                payload.extend_from_slice(&total_bytes.to_le_bytes());
+            }
+            for r in 0..row_count {
+                if !arr.is_null(r) {
+                    payload.extend_from_slice(arr.value(r).as_bytes());
+                }
+            }
+        }
+        DataType::VarBytes => {
+            let arr = col
+                .as_any()
+                .downcast_ref::<BinaryViewArray>()
+                .ok_or_else(|| {
+                    Error::InvalidSchema("expected BinaryViewArray for VarBytes column".into())
+                })?;
+            let mut total_bytes: u32 = 0;
+            payload.extend_from_slice(&0u32.to_le_bytes());
+            for r in 0..row_count {
+                let len = if arr.is_null(r) {
+                    0u32
+                } else {
+                    u32::try_from(arr.value(r).len())
+                        .map_err(|_| Error::Unsupported("VarBytes value exceeds u32::MAX".into()))?
+                };
+                total_bytes = total_bytes.checked_add(len).ok_or_else(|| {
+                    Error::Unsupported("ColumnarBlock VarBytes bytes exceed u32::MAX".into())
+                })?;
+                payload.extend_from_slice(&total_bytes.to_le_bytes());
+            }
+            for r in 0..row_count {
+                if !arr.is_null(r) {
+                    payload.extend_from_slice(arr.value(r));
+                }
+            }
+        }
+        DataType::List { .. } => {
+            let list = col
+                .as_any()
+                .downcast_ref::<ListArray>()
+                .ok_or_else(|| Error::InvalidSchema("expected ListArray for List column".into()))?;
+            let elem_dt = dt.element_type().unwrap();
+            let offs = list.value_offsets();
+            let base = if row_count == 0 { 0 } else { offs[0] };
+            for &off in &offs[..=row_count] {
+                let rel = off.checked_sub(base).ok_or_else(|| {
+                    Error::InvalidSchema("non-monotonic ListArray offsets".into())
+                })?;
+                let rel_u32 = u32::try_from(rel)
+                    .map_err(|_| Error::InvalidSchema("negative ListArray offset".into()))?;
+                payload.extend_from_slice(&rel_u32.to_le_bytes());
+            }
+            let child_len = if row_count == 0 {
+                0
+            } else {
+                (offs[row_count] - base) as usize
+            };
+            let child = if child_len == 0 {
+                list.values().slice(0, 0)
+            } else {
+                list.values().slice(base as usize, child_len)
+            };
+            if child.null_count() > 0 {
+                payload.push(1);
+                let nulls = child
+                    .nulls()
+                    .expect("child array with null_count > 0 must have NullBuffer");
+                encode_boolean_buffer(nulls.inner(), payload);
+            } else {
+                payload.push(0);
+            }
+            encode_column_data(child.as_ref(), elem_dt, payload)?;
+        }
+    }
+    Ok(())
+}
+
+fn decode_column_data(
+    cur: &mut &[u8],
+    dt: DataType,
+    row_count: usize,
+    nulls: Option<NullBuffer>,
+) -> Result<ArrayRef> {
+    let arr: ArrayRef = match dt {
+        DataType::Bool => {
+            let raw = read_slice(cur, bit_bytes(row_count))?;
+            let bb = decode_boolean_buffer(raw, row_count);
+            Arc::new(BooleanArray::new(bb, nulls))
+        }
+        DataType::Int32 => {
+            let raw = read_slice(
+                cur,
+                row_count.checked_mul(4).ok_or_else(|| {
+                    Error::InvalidSchema("Int32 column byte length overflow".into())
+                })?,
+            )?;
+            let mut vals = Vec::with_capacity(row_count);
+            for &chunk in raw.as_chunks::<4>().0 {
+                vals.push(i32::from_le_bytes(chunk));
+            }
+            Arc::new(Int32Array::new(ScalarBuffer::from(vals), nulls))
+        }
+        DataType::Int64 => {
+            let raw = read_slice(
+                cur,
+                row_count.checked_mul(8).ok_or_else(|| {
+                    Error::InvalidSchema("Int64 column byte length overflow".into())
+                })?,
+            )?;
+            let mut vals = Vec::with_capacity(row_count);
+            for &chunk in raw.as_chunks::<8>().0 {
+                vals.push(i64::from_le_bytes(chunk));
+            }
+            Arc::new(Int64Array::new(ScalarBuffer::from(vals), nulls))
+        }
+        DataType::UInt64 => {
+            let raw = read_slice(
+                cur,
+                row_count.checked_mul(8).ok_or_else(|| {
+                    Error::InvalidSchema("UInt64 column byte length overflow".into())
+                })?,
+            )?;
+            let mut vals = Vec::with_capacity(row_count);
+            for &chunk in raw.as_chunks::<8>().0 {
+                vals.push(u64::from_le_bytes(chunk));
+            }
+            Arc::new(UInt64Array::new(ScalarBuffer::from(vals), nulls))
+        }
+        DataType::Float32 => {
+            let raw = read_slice(
+                cur,
+                row_count.checked_mul(4).ok_or_else(|| {
+                    Error::InvalidSchema("Float32 column byte length overflow".into())
+                })?,
+            )?;
+            let mut vals = Vec::with_capacity(row_count);
+            for &chunk in raw.as_chunks::<4>().0 {
+                vals.push(f32::from_bits(u32::from_le_bytes(chunk)));
+            }
+            Arc::new(Float32Array::new(ScalarBuffer::from(vals), nulls))
+        }
+        DataType::Float64 => {
+            let raw = read_slice(
+                cur,
+                row_count.checked_mul(8).ok_or_else(|| {
+                    Error::InvalidSchema("Float64 column byte length overflow".into())
+                })?,
+            )?;
+            let mut vals = Vec::with_capacity(row_count);
+            for &chunk in raw.as_chunks::<8>().0 {
+                vals.push(f64::from_bits(u64::from_le_bytes(chunk)));
+            }
+            Arc::new(Float64Array::new(ScalarBuffer::from(vals), nulls))
+        }
+        DataType::Timestamp => {
+            let raw = read_slice(
+                cur,
+                row_count.checked_mul(8).ok_or_else(|| {
+                    Error::InvalidSchema("Timestamp column byte length overflow".into())
+                })?,
+            )?;
+            let mut vals = Vec::with_capacity(row_count);
+            for &chunk in raw.as_chunks::<8>().0 {
+                vals.push(i64::from_le_bytes(chunk));
+            }
+            Arc::new(TimestampMicrosecondArray::new(
+                ScalarBuffer::from(vals),
+                nulls,
+            ))
+        }
+        DataType::VarChar => {
+            let offsets = read_offsets(cur, row_count)?;
+            let total_bytes = *offsets.last().unwrap() as usize;
+            let data = read_slice(cur, total_bytes)?;
+            let mut builder = StringViewBuilder::with_capacity(row_count)
+                .with_fixed_block_size(total_bytes.max(1) as u32);
+            for r in 0..row_count {
+                if nulls.as_ref().is_some_and(|n| n.is_null(r)) {
+                    builder.append_null();
+                } else {
+                    let s = offsets[r] as usize;
+                    let e = offsets[r + 1] as usize;
+                    let text = std::str::from_utf8(&data[s..e]).map_err(|err| {
+                        Error::InvalidSchema(format!(
+                            "invalid UTF-8 in ColumnarBlock VarChar row {r}: {err}"
+                        ))
+                    })?;
+                    builder.try_append_value(text)?;
+                }
+            }
+            Arc::new(builder.finish())
+        }
+        DataType::VarBytes => {
+            let offsets = read_offsets(cur, row_count)?;
+            let total_bytes = *offsets.last().unwrap() as usize;
+            let data = read_slice(cur, total_bytes)?;
+            let mut builder = BinaryViewBuilder::with_capacity(row_count)
+                .with_fixed_block_size(total_bytes.max(1) as u32);
+            for r in 0..row_count {
+                if nulls.as_ref().is_some_and(|n| n.is_null(r)) {
+                    builder.append_null();
+                } else {
+                    let s = offsets[r] as usize;
+                    let e = offsets[r + 1] as usize;
+                    builder.try_append_value(&data[s..e])?;
+                }
+            }
+            Arc::new(builder.finish())
+        }
+        DataType::List { .. } => {
+            let offsets_u32 = read_offsets(cur, row_count)?;
+            let mut offsets_i32 = Vec::with_capacity(offsets_u32.len());
+            for off in offsets_u32 {
+                let off_i32 = i32::try_from(off).map_err(|_| {
+                    Error::InvalidSchema("ListArray offset exceeds i32::MAX".into())
+                })?;
+                offsets_i32.push(off_i32);
+            }
+            let child_len = *offsets_i32.last().unwrap() as usize;
+            let child_has_nulls = read_u8(cur)?;
+            if child_has_nulls > 1 {
+                return Err(Error::InvalidSchema(format!(
+                    "invalid List child_has_nulls flag {child_has_nulls}"
+                )));
+            }
+            let child_nulls = if child_has_nulls != 0 {
+                let nb = read_slice(cur, bit_bytes(child_len))?;
+                Some(decode_null_buffer(nb, child_len))
+            } else {
+                None
+            };
+            let elem_dt = dt.element_type().unwrap();
+            let child_arr = decode_column_data(cur, elem_dt, child_len, child_nulls)?;
+            let field = Arc::new(Field::new("item", elem_dt.to_arrow_type(), true));
+            let offset_buf = OffsetBuffer::new(ScalarBuffer::from(offsets_i32));
+            Arc::new(ListArray::try_new(field, offset_buf, child_arr, nulls)?)
+        }
+    };
+    Ok(arr)
+}
+
 /// Exact encoded length, used by spill writers before allocating the block buffer.
 pub(crate) fn keyed_exec_batch_len(batch: &ExecBatch, keys: Option<&EncodedKeys>) -> Result<usize> {
     let rows = batch.num_rows();
     let cols = batch.num_columns();
-    let mut len = BLOCK_HEADER_LEN + cols + 2 * bit_bytes(cols);
+    let mut len = BLOCK_HEADER_LEN + 2 * bit_bytes(cols);
     for col in batch.batch.columns() {
+        let dt = arrow_type_to_fdb(col.data_type())?;
+        len = len.saturating_add(dt.encoded_len());
         if col.null_count() > 0 {
             len = len.saturating_add(bit_bytes(rows));
         }
-        let bytes = match arrow_type_to_fdb(col.data_type())? {
-            DataType::Bool => bit_bytes(rows),
-            DataType::Int32 | DataType::Float32 => rows.saturating_mul(4),
-            DataType::Int64 | DataType::UInt64 | DataType::Float64 | DataType::Timestamp => {
-                rows.saturating_mul(8)
-            }
-            DataType::VarChar => {
-                let values = col
-                    .as_any()
-                    .downcast_ref::<StringViewArray>()
-                    .ok_or_else(|| {
-                        Error::InvalidSchema("expected StringViewArray for VarChar column".into())
-                    })?;
-                values
-                    .iter()
-                    .flatten()
-                    .fold(rows.saturating_add(1).saturating_mul(4), |n, s| {
-                        n.saturating_add(s.len())
-                    })
-            }
-            DataType::VarBytes => {
-                let values = col
-                    .as_any()
-                    .downcast_ref::<BinaryViewArray>()
-                    .ok_or_else(|| {
-                        Error::InvalidSchema("expected BinaryViewArray for VarBytes column".into())
-                    })?;
-                values
-                    .iter()
-                    .flatten()
-                    .fold(rows.saturating_add(1).saturating_mul(4), |n, s| {
-                        n.saturating_add(s.len())
-                    })
-            }
-        };
-        len = len.saturating_add(bytes);
+        len = len.saturating_add(column_data_encoded_len(col.as_ref(), dt)?);
     }
     if let Some(keys) = keys {
         len = len
@@ -478,8 +835,8 @@ fn append_keyed_exec_batch(
 
     let start = payload.len();
     payload.resize(start + BLOCK_HEADER_LEN, 0);
-    for dt in &col_types {
-        payload.push(*dt as u8);
+    for &dt in &col_types {
+        dt.encode(payload);
     }
     payload.extend_from_slice(&nullable_bits);
     payload.extend_from_slice(&has_nulls_bits);
@@ -499,123 +856,7 @@ fn append_keyed_exec_batch(
                 .expect("column with null_count > 0 must have NullBuffer");
             encode_boolean_buffer(nulls.inner(), payload);
         }
-        match dt {
-            DataType::Bool => {
-                let arr = col.as_any().downcast_ref::<BooleanArray>().ok_or_else(|| {
-                    Error::InvalidSchema("expected BooleanArray for Bool column".into())
-                })?;
-                encode_boolean_buffer(arr.values(), payload);
-            }
-            DataType::Int32 => {
-                let arr = col.as_any().downcast_ref::<Int32Array>().ok_or_else(|| {
-                    Error::InvalidSchema("expected Int32Array for Int32 column".into())
-                })?;
-                for &v in arr.values().iter() {
-                    payload.extend_from_slice(&v.to_le_bytes());
-                }
-            }
-            DataType::Int64 => {
-                let arr = col.as_any().downcast_ref::<Int64Array>().ok_or_else(|| {
-                    Error::InvalidSchema("expected Int64Array for Int64 column".into())
-                })?;
-                for &v in arr.values().iter() {
-                    payload.extend_from_slice(&v.to_le_bytes());
-                }
-            }
-            DataType::UInt64 => {
-                let arr = col.as_any().downcast_ref::<UInt64Array>().ok_or_else(|| {
-                    Error::InvalidSchema("expected UInt64Array for UInt64 column".into())
-                })?;
-                for &v in arr.values().iter() {
-                    payload.extend_from_slice(&v.to_le_bytes());
-                }
-            }
-            DataType::Float32 => {
-                let arr = col.as_any().downcast_ref::<Float32Array>().ok_or_else(|| {
-                    Error::InvalidSchema("expected Float32Array for Float32 column".into())
-                })?;
-                for &v in arr.values().iter() {
-                    payload.extend_from_slice(&v.to_bits().to_le_bytes());
-                }
-            }
-            DataType::Float64 => {
-                let arr = col.as_any().downcast_ref::<Float64Array>().ok_or_else(|| {
-                    Error::InvalidSchema("expected Float64Array for Float64 column".into())
-                })?;
-                for &v in arr.values().iter() {
-                    payload.extend_from_slice(&v.to_bits().to_le_bytes());
-                }
-            }
-            DataType::Timestamp => {
-                let arr = col
-                    .as_any()
-                    .downcast_ref::<TimestampMicrosecondArray>()
-                    .ok_or_else(|| {
-                        Error::InvalidSchema(
-                            "expected TimestampMicrosecondArray for Timestamp column".into(),
-                        )
-                    })?;
-                for &v in arr.values().iter() {
-                    payload.extend_from_slice(&v.to_le_bytes());
-                }
-            }
-            DataType::VarChar => {
-                let arr = col
-                    .as_any()
-                    .downcast_ref::<StringViewArray>()
-                    .ok_or_else(|| {
-                        Error::InvalidSchema("expected StringViewArray for VarChar column".into())
-                    })?;
-                let mut total_bytes: u32 = 0;
-                payload.extend_from_slice(&0u32.to_le_bytes());
-                for r in 0..row_count {
-                    let len = if arr.is_null(r) {
-                        0u32
-                    } else {
-                        u32::try_from(arr.value(r).len()).map_err(|_| {
-                            Error::Unsupported("VarChar value exceeds u32::MAX".into())
-                        })?
-                    };
-                    total_bytes = total_bytes.checked_add(len).ok_or_else(|| {
-                        Error::Unsupported("ColumnarBlock VarChar bytes exceed u32::MAX".into())
-                    })?;
-                    payload.extend_from_slice(&total_bytes.to_le_bytes());
-                }
-                for r in 0..row_count {
-                    if !arr.is_null(r) {
-                        payload.extend_from_slice(arr.value(r).as_bytes());
-                    }
-                }
-            }
-            DataType::VarBytes => {
-                let arr = col
-                    .as_any()
-                    .downcast_ref::<BinaryViewArray>()
-                    .ok_or_else(|| {
-                        Error::InvalidSchema("expected BinaryViewArray for VarBytes column".into())
-                    })?;
-                let mut total_bytes: u32 = 0;
-                payload.extend_from_slice(&0u32.to_le_bytes());
-                for r in 0..row_count {
-                    let len = if arr.is_null(r) {
-                        0u32
-                    } else {
-                        u32::try_from(arr.value(r).len()).map_err(|_| {
-                            Error::Unsupported("VarBytes value exceeds u32::MAX".into())
-                        })?
-                    };
-                    total_bytes = total_bytes.checked_add(len).ok_or_else(|| {
-                        Error::Unsupported("ColumnarBlock VarBytes bytes exceed u32::MAX".into())
-                    })?;
-                    payload.extend_from_slice(&total_bytes.to_le_bytes());
-                }
-                for r in 0..row_count {
-                    if !arr.is_null(r) {
-                        payload.extend_from_slice(arr.value(r));
-                    }
-                }
-            }
-        }
+        encode_column_data(col.as_ref(), dt, payload)?;
     }
 
     if let Some(weights) = &batch.weights {
@@ -736,8 +977,7 @@ fn decode_exec_batch_inner(
     let mut cur = payload_slice;
     let mut col_types = Vec::with_capacity(col_count);
     for _ in 0..col_count {
-        let tag = read_u8(&mut cur)?;
-        let dt = DataType::from_u8(tag)?;
+        let dt = DataType::decode(&mut cur)?;
         col_types.push(dt);
     }
     let col_mask_bytes = bit_bytes(col_count);
@@ -788,134 +1028,7 @@ fn decode_exec_batch_inner(
         } else {
             None
         };
-        let arr: ArrayRef = match dt {
-            DataType::Bool => {
-                let raw = read_slice(&mut cur, bit_bytes(row_count))?;
-                let bb = decode_boolean_buffer(raw, row_count);
-                Arc::new(BooleanArray::new(bb, nulls))
-            }
-            DataType::Int32 => {
-                let raw = read_slice(
-                    &mut cur,
-                    row_count.checked_mul(4).ok_or_else(|| {
-                        Error::InvalidSchema("Int32 column byte length overflow".into())
-                    })?,
-                )?;
-                let mut vals = Vec::with_capacity(row_count);
-                for &chunk in raw.as_chunks::<4>().0 {
-                    vals.push(i32::from_le_bytes(chunk));
-                }
-                Arc::new(Int32Array::new(ScalarBuffer::from(vals), nulls))
-            }
-            DataType::Int64 => {
-                let raw = read_slice(
-                    &mut cur,
-                    row_count.checked_mul(8).ok_or_else(|| {
-                        Error::InvalidSchema("Int64 column byte length overflow".into())
-                    })?,
-                )?;
-                let mut vals = Vec::with_capacity(row_count);
-                for &chunk in raw.as_chunks::<8>().0 {
-                    vals.push(i64::from_le_bytes(chunk));
-                }
-                Arc::new(Int64Array::new(ScalarBuffer::from(vals), nulls))
-            }
-            DataType::UInt64 => {
-                let raw = read_slice(
-                    &mut cur,
-                    row_count.checked_mul(8).ok_or_else(|| {
-                        Error::InvalidSchema("UInt64 column byte length overflow".into())
-                    })?,
-                )?;
-                let mut vals = Vec::with_capacity(row_count);
-                for &chunk in raw.as_chunks::<8>().0 {
-                    vals.push(u64::from_le_bytes(chunk));
-                }
-                Arc::new(UInt64Array::new(ScalarBuffer::from(vals), nulls))
-            }
-            DataType::Float32 => {
-                let raw = read_slice(
-                    &mut cur,
-                    row_count.checked_mul(4).ok_or_else(|| {
-                        Error::InvalidSchema("Float32 column byte length overflow".into())
-                    })?,
-                )?;
-                let mut vals = Vec::with_capacity(row_count);
-                for &chunk in raw.as_chunks::<4>().0 {
-                    vals.push(f32::from_bits(u32::from_le_bytes(chunk)));
-                }
-                Arc::new(Float32Array::new(ScalarBuffer::from(vals), nulls))
-            }
-            DataType::Float64 => {
-                let raw = read_slice(
-                    &mut cur,
-                    row_count.checked_mul(8).ok_or_else(|| {
-                        Error::InvalidSchema("Float64 column byte length overflow".into())
-                    })?,
-                )?;
-                let mut vals = Vec::with_capacity(row_count);
-                for &chunk in raw.as_chunks::<8>().0 {
-                    vals.push(f64::from_bits(u64::from_le_bytes(chunk)));
-                }
-                Arc::new(Float64Array::new(ScalarBuffer::from(vals), nulls))
-            }
-            DataType::Timestamp => {
-                let raw = read_slice(
-                    &mut cur,
-                    row_count.checked_mul(8).ok_or_else(|| {
-                        Error::InvalidSchema("Timestamp column byte length overflow".into())
-                    })?,
-                )?;
-                let mut vals = Vec::with_capacity(row_count);
-                for &chunk in raw.as_chunks::<8>().0 {
-                    vals.push(i64::from_le_bytes(chunk));
-                }
-                Arc::new(TimestampMicrosecondArray::new(
-                    ScalarBuffer::from(vals),
-                    nulls,
-                ))
-            }
-            DataType::VarChar => {
-                let offsets = read_offsets(&mut cur, row_count)?;
-                let total_bytes = *offsets.last().unwrap() as usize;
-                let data = read_slice(&mut cur, total_bytes)?;
-                let mut builder = StringViewBuilder::with_capacity(row_count)
-                    .with_fixed_block_size(total_bytes.max(1) as u32);
-                for r in 0..row_count {
-                    if nulls.as_ref().is_some_and(|n| n.is_null(r)) {
-                        builder.append_null();
-                    } else {
-                        let s = offsets[r] as usize;
-                        let e = offsets[r + 1] as usize;
-                        let text = std::str::from_utf8(&data[s..e]).map_err(|err| {
-                            Error::InvalidSchema(format!(
-                                "invalid UTF-8 in ColumnarBlock VarChar row {r}: {err}"
-                            ))
-                        })?;
-                        builder.try_append_value(text)?;
-                    }
-                }
-                Arc::new(builder.finish())
-            }
-            DataType::VarBytes => {
-                let offsets = read_offsets(&mut cur, row_count)?;
-                let total_bytes = *offsets.last().unwrap() as usize;
-                let data = read_slice(&mut cur, total_bytes)?;
-                let mut builder = BinaryViewBuilder::with_capacity(row_count)
-                    .with_fixed_block_size(total_bytes.max(1) as u32);
-                for r in 0..row_count {
-                    if nulls.as_ref().is_some_and(|n| n.is_null(r)) {
-                        builder.append_null();
-                    } else {
-                        let s = offsets[r] as usize;
-                        let e = offsets[r + 1] as usize;
-                        builder.try_append_value(&data[s..e])?;
-                    }
-                }
-                Arc::new(builder.finish())
-            }
-        };
-        arrays.push(arr);
+        arrays.push(decode_column_data(&mut cur, dt, row_count, nulls)?);
     }
 
     let weights = if (flags & FLAG_HAS_WEIGHTS) != 0 {
@@ -1257,19 +1370,44 @@ pub(crate) fn decoded_columnar_block_bound(input: &[u8]) -> Result<(usize, usize
     }
     let payload = &input[BLOCK_HEADER_LEN..total_encoded];
     let mut varlen_cols = 0usize;
-    if payload.len() >= col_count {
-        for &tag in &payload[..col_count] {
-            if let Ok(DataType::VarChar | DataType::VarBytes) = DataType::from_u8(tag) {
+    let mut list_levels = 0usize;
+    let mut has_list_of_views = false;
+    let mut cur = payload;
+    let mut parsed_all = true;
+    for _ in 0..col_count {
+        match DataType::decode(&mut cur) {
+            Ok(DataType::VarChar | DataType::VarBytes) => {
                 varlen_cols += 1;
             }
+            Ok(DataType::List { elem, depth }) => {
+                list_levels = list_levels.saturating_add(usize::from(depth.get()));
+                if matches!(
+                    elem,
+                    crate::types::ScalarType::VarChar | crate::types::ScalarType::VarBytes
+                ) {
+                    has_list_of_views = true;
+                }
+            }
+            Ok(_) => {}
+            Err(_) => {
+                parsed_all = false;
+                break;
+            }
         }
-    } else {
+    }
+    if !parsed_all {
         varlen_cols = col_count;
     }
     let has_weights = (flags & FLAG_HAS_WEIGHTS) != 0;
     let view_and_offset_overhead =
         varlen_cols.saturating_mul(row_count.saturating_mul(20).saturating_add(4));
+    let list_view_expansion = if has_list_of_views {
+        payload_len.saturating_mul(4)
+    } else {
+        0
+    };
     let struct_and_align = col_count
+        .saturating_add(list_levels)
         .saturating_add(usize::from(has_weights))
         .saturating_mul(512);
     let zero_col = if col_count == 0 && row_count > 0 {
@@ -1279,6 +1417,7 @@ pub(crate) fn decoded_columnar_block_bound(input: &[u8]) -> Result<(usize, usize
     };
     let bound = payload_len
         .saturating_add(view_and_offset_overhead)
+        .saturating_add(list_view_expansion)
         .saturating_add(struct_and_align)
         .saturating_add(zero_col)
         .max(64);
@@ -1649,7 +1788,8 @@ mod tests {
         }
 
         // A VarChar column reaches `read_offsets`, whose `u32` offsets are also read in-loop.
-        let mut payload = vec![DataType::VarChar as u8];
+        let mut payload = Vec::new();
+        DataType::VarChar.encode(&mut payload);
         payload.extend_from_slice(&[0u8; 2]); // nullable + has_nulls masks for 1 column
         let block = crafted_block(u32::MAX - 1, 1, 0, &payload);
         match decode_exec_batch_with_names(&mut block.as_slice(), None) {

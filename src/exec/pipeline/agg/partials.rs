@@ -87,6 +87,13 @@ pub(super) fn build_partial_agg_schema(group_types: &[DataType], aggs: &[VecAggS
                     true,
                 ));
             }
+            AggKind::ArrayAgg | AggKind::StringAgg => {
+                fields.push(Field::new(
+                    format!("a{i}_bag"),
+                    DataType::VarBytes.to_arrow_type(),
+                    true,
+                ));
+            }
         }
     }
     Arc::new(Schema::new(fields))
@@ -104,6 +111,9 @@ impl GroupKeyCol {
             Self::Float64(v) => v.capacity().saturating_mul(16),
             Self::VarChar(v) => v.capacity().saturating_mul(24),
             Self::VarBytes(v) => v.capacity().saturating_mul(24),
+            Self::List(_, v) => v
+                .capacity()
+                .saturating_mul(std::mem::size_of::<Option<Value>>()),
         }
     }
 }
@@ -127,6 +137,14 @@ impl ExtremeCol {
                     .map(|o| o.as_ref().map_or(0, Vec::capacity))
                     .sum::<usize>(),
             ),
+            Self::List(_, v) => v
+                .capacity()
+                .saturating_mul(std::mem::size_of::<Option<Value>>())
+                .saturating_add(
+                    v.iter()
+                        .map(|o| o.as_ref().map_or(0, crate::types::value_heap_bytes))
+                        .sum::<usize>(),
+                ),
         }
     }
 }
@@ -183,6 +201,8 @@ impl ColAggAcc {
                 .keys
                 .replay_payload_bytes()
                 .saturating_add(s.args.replay_payload_bytes()),
+            Self::ArrayAgg(s) => s.total_bytes,
+            Self::StringAgg(s) => s.total_bytes,
             _ => 0,
         }
     }
@@ -234,6 +254,18 @@ impl ColAggAcc {
                         )
                 }))
             }
+            Self::ArrayAgg(_) | Self::StringAgg(_) => {
+                let col_arr = batch.column(start);
+                let mut total = 0usize;
+                for row in 0..batch.num_rows() {
+                    let raw = spill_view_value(col_arr.as_ref(), row);
+                    if raw.len() >= 12 {
+                        let stored = u64::from_le_bytes(raw[4..12].try_into().unwrap()) as usize;
+                        total = total.saturating_add(stored);
+                    }
+                }
+                Ok(total)
+            }
             _ => Ok(0),
         }
     }
@@ -272,6 +304,18 @@ impl ColAggAcc {
                 .keys
                 .estimated_memory_bytes()
                 .saturating_add(s.args.estimated_memory_bytes()),
+            Self::ArrayAgg(s) => s
+                .groups
+                .capacity()
+                .saturating_mul(size_of::<Option<Vec<ArrayAggEntry>>>())
+                .saturating_add(s.group_bytes.capacity().saturating_mul(size_of::<usize>()))
+                .saturating_add(s.total_bytes),
+            Self::StringAgg(s) => s
+                .groups
+                .capacity()
+                .saturating_mul(size_of::<Option<Vec<StringAggEntry>>>())
+                .saturating_add(s.group_bytes.capacity().saturating_mul(size_of::<usize>()))
+                .saturating_add(s.total_bytes),
         }
     }
 
@@ -335,6 +379,8 @@ impl ColAggAcc {
                 out.push(s.keys.arrow_array_range(start, end));
                 out.push(s.args.arrow_array_range(start, end));
             }
+            Self::ArrayAgg(s) => out.push(s.partial_array_range(start, end)),
+            Self::StringAgg(s) => out.push(s.partial_array_range(start, end)),
         }
     }
 
@@ -354,6 +400,14 @@ impl ColAggAcc {
                 .keys
                 .payload_bytes_range(start, end)
                 .saturating_add(s.args.payload_bytes_range(start, end)),
+            Self::ArrayAgg(s) => s.group_bytes[start..end]
+                .iter()
+                .copied()
+                .fold(0usize, usize::saturating_add),
+            Self::StringAgg(s) => s.group_bytes[start..end]
+                .iter()
+                .copied()
+                .fold(0usize, usize::saturating_add),
             _ => 0,
         }
     }
@@ -408,6 +462,8 @@ impl ColAggAcc {
                 out.push(s.keys.into_arrow_array());
                 out.push(s.args.into_arrow_array());
             }
+            Self::ArrayAgg(s) => out.push(s.partial_array_range(0, s.groups.len())),
+            Self::StringAgg(s) => out.push(s.partial_array_range(0, s.groups.len())),
         }
     }
 
@@ -530,6 +586,16 @@ impl ColAggAcc {
                 let a = batch.column(*col_cursor + 1);
                 *col_cursor += 2;
                 state.update_from_arrays(a.as_ref(), k.as_ref(), gids, false);
+            }
+            Self::ArrayAgg(state) => {
+                let bag = batch.column(*col_cursor);
+                *col_cursor += 1;
+                state.merge_partial_column(bag.as_ref(), gids)?;
+            }
+            Self::StringAgg(state) => {
+                let bag = batch.column(*col_cursor);
+                *col_cursor += 1;
+                state.merge_partial_column(bag.as_ref(), gids)?;
             }
         }
         Ok(())
