@@ -28,6 +28,7 @@ The crate root [lib.rs](../src/lib.rs) re-exports the engine surface across nine
 | Storage, WAL & hints | `DEFAULT_PAGE_SIZE`, `BufferPoolStats`, `FetchHint`, `GroupCommitConfig`, `WalStats`, `HintSweeperConfig`, `HintSweeperStats`, `HintSweepResult`, `VacuumStats`, `TableMorselPlan`, `ViewRefreshMode` | [page/mod.rs](../src/page/mod.rs), [buffer_pool.rs](../src/storage/buffer_pool.rs), [manager.rs](../src/wal/manager.rs), [hint_sweeper.rs](../src/mvcc/hint_sweeper.rs), [btree/mod.rs](../src/btree/mod.rs), [meta.rs](../src/page/meta.rs) |
 | Arrow scans & predicates | `ArrowPaxBatch`, `PaxRangeCursor`, `PaxScanConfig`, `ColumnPredicate`, `NumericAggSummary`, `aggregate_i64_batches`, `aggregate_f64_batches`, `DEFAULT_CURSOR_CHUNK_LEAVES`, `DEFAULT_TARGET_BATCH_SIZE` | [exec/mod.rs](../src/exec/mod.rs) |
 | Vectorized pipelines & spill | `ExecBatch`, `ExecBatchCoalescer`, `ExecContext`, `ExecutionConfig`, `ExecutionStats`, `AtomicExecutionStats`, `Pipeline`, `PipelineBatchIter`, `PipelineSource`, `VectorizedOp`, `PipelineSink`, `BoxedSource`, `BoxedOp`, `BoxedSink`, `execute_pipeline`, `execute_pipelines`, `VecExpr`, `ColumnarValue`, `MemoryManager`, `MemoryReservation`, `SpillManager`, `MergeCursor`, `MergeMode`, `DEFAULT_MEMORY_LIMIT_BYTES`, `DEFAULT_SPILL_TRIGGER_RATIO`, `DEFAULT_SPINE_MEM_BUDGET_BYTES`, `MAX_WORKER_THREADS` | [exec/mod.rs](../src/exec/mod.rs), [batch.rs](../src/exec/batch.rs), [pipeline/mod.rs](../src/exec/pipeline/mod.rs), [spill/mod.rs](../src/exec/spill/mod.rs) |
+| Execution telemetry | `RecursionProgress`, `ExecutionProgress`, `RecursiveTelemetry`, `RecursionTermination`, `StageTelemetry`, `StageKey`, `AnalyzeTelemetry` | [exec/telemetry.rs](../src/exec/telemetry.rs) |
 | SQL engine | `SqlSession`, `SqlResult`, `SqlBatchStream`, `PreparedStatement`, `ColumnMeta`, `CancelToken`, `ReadOnlyGuard` | [sql/mod.rs](../src/sql/mod.rs), [executor.rs](../src/sql/executor.rs), [planner.rs](../src/sql/planner.rs), [sql/types.rs](../src/sql/types.rs) |
 | Logical CDC | `CdcConfig`, `CdcCaptureMode`, `CdcRecordingScope`, `CdcRetentionOverride`, `CdcEffectiveRetention`, `CdcLog`, `CdcReader`, `CdcBatch`, `CdcEntry`, `CdcDdlEvent`, `CdcSlot`, `CdcViewSnapshot`, `CdcStats`, `ViewCdcStats`, `CdcDegradation`, `DEFAULT_CDC_SEGMENT_SIZE_BYTES`, `DEFAULT_CDC_MAX_RETENTION_BYTES`, `DEFAULT_CDC_WAL_CHUNK_ROWS`, `DEFAULT_CDC_WAL_CHUNK_BYTES`, `MIN_CDC_WAL_CHUNK_BYTES`, `DEFAULT_CDC_MAX_TXN_DELTA_ROWS`, `DEFAULT_CDC_MAX_TXN_DELTA_BYTES`, `MAX_FRAME_PAYLOAD_LEN` | [cdc/mod.rs](../src/cdc/mod.rs), [cdc/log.rs](../src/cdc/log.rs), [cdc/reader.rs](../src/cdc/reader.rs) |
 | DBSP, spines & live views | `AbelianGroup`, `ZSet`, `IndexedZSet`, `ArrowZSetBatch`, `Delay`, `Integrate`, `Differentiate`, `IncrementalFilter`, `IncrementalMap`, `IncrementalDistinct`, `IncrementalGroupBy`, `IncrementalJoin`, `AggSpec`, `AggValue`, `ColumnarSpine`, `SpineKeySpec`, `SpineSnapshot`, `SpineStats`, `DbspCircuit`, `MaterializedView`, `ViewSpineStats` | [dbsp/mod.rs](../src/dbsp/mod.rs), [zset.rs](../src/dbsp/zset.rs), [operator.rs](../src/dbsp/operator.rs), [circuit.rs](../src/dbsp/circuit/mod.rs), [view.rs](../src/dbsp/view.rs), [spine.rs](../src/exec/spill/spine/mod.rs) |
@@ -450,7 +451,9 @@ execution runtime, `src/lib.rs` re-exports the core primitives from [exec/mod.rs
 | `PipelineSource`, `VectorizedOp`, `PipelineSink`, `BoxedSource`, `BoxedOp`, `BoxedSink` | Extensible operator traits and type-erased wrappers. |
 | `VecExpr`, `ColumnarValue` | Vectorized Arrow expression tree and array/scalar evaluation result. |
 | `MemoryManager`, `MemoryReservation`, `SpillManager`, `MergeCursor`, `MergeMode` | Bounded-memory accounting (RAII reservations tied to `ExecutionConfig::memory_limit_bytes`), ephemeral spill files, and k-way sorted run merging. |
-| `ExecutionStats`, `AtomicExecutionStats` | Per-query counters (`rows_scanned`, `batches_processed`, `pipelines_executed`, `peak_memory_bytes`, `bytes_spilled`, `spill_files_created`, `spine_compactions`, `grace_hash_builds`, `ram_hash_builds`, and the ENG-4 adaptive recursion counters `recursive_inlj_rounds` / `recursive_hash_rounds`, one per round of an adaptive step variant). |
+| `ExecutionStats`, `AtomicExecutionStats` | Per-query counters (`rows_scanned`, `batches_processed`, `pipelines_executed`, `peak_memory_bytes`, `bytes_spilled`, `spill_files_created`, `spine_compactions`, `grace_hash_builds`, `ram_hash_builds`, the recursion counters `recursive_rounds` (executed step rounds), `recursive_frontier_rows` (rows of all nonempty frontiers, anchors included), `recursive_max_frontier_rows` and `recursive_invariant_builds` (hash tables and spools built once and reused by every round), and the ENG-4 adaptive counters `recursive_inlj_rounds` / `recursive_hash_rounds`, one per round of an adaptive step variant). |
+| `RecursionProgress`, `ExecutionProgress` | A running recursion's progress: `cte_name` (members of a mutual recursion group joined by `,`), `rounds_completed`, `current_frontier_rows` and `cumulative_rows` (anchor included). Published after the anchor and after each round; read through `SqlBatchStream::progress` or `CancelToken::progress`. |
+| `RecursiveTelemetry`, `RecursionTermination`, `StageTelemetry`, `StageKey`, `AnalyzeTelemetry` | Per-pipeline measurements behind `EXPLAIN ANALYZE`: rows, wall time, spill bytes, peak memory, and for recursive stages the round count, termination reason, frontier sizes and histogram, and adaptive index/hash rounds. |
 
 See [EXECUTION.md](EXECUTION.md) for the full push-pipeline lifecycle and spill protocol.
 
@@ -514,10 +517,32 @@ pub enum SqlResult {
 - `columns(&self) -> &[ColumnMeta]` and `schema(&self) -> SchemaRef` (every emitted `ExecBatch` is
   zero-copy schema-aligned to match `schema()`)
 - `stats(&self) -> ExecutionStats`
+- `progress(&self) -> Option<RecursionProgress>`: the most recently evaluated recursive CTE's
+  rounds and frontier sizes, or `None` for a query without recursion
 - `cancel(&self)` and `cancel_token(&self) -> CancelToken`
 
-`CancelToken` wraps `Arc<AtomicBool>` (`new()`, `cancel()`, `is_cancelled()`, `flag()`). Calling
-`cancel()` from any thread stops a running stream cleanly:
+`CancelToken` is a shared handle (`new()`, `cancel()`, `is_cancelled()`, `flag()`,
+`progress()`). Calling `cancel()` from any thread stops a running stream cleanly.
+
+A stream evaluates its recursive CTEs while `execute_stream_params_with_token` or
+`execute_prepared_stream_with_token` is opening it, before the stream value exists. To watch a
+long recursion, keep a clone of the token and call `token.progress()` from another thread: it
+returns `None` until the anchor has run, then a `RecursionProgress` updated after every round. Each
+stream opened with the token resets it.
+
+```rust
+let token = fdb::CancelToken::new();
+let watcher = token.clone();
+std::thread::spawn(move || loop {
+    if let Some(p) = watcher.progress() {
+        eprintln!("{}: round {}, frontier {}", p.cte_name, p.rounds_completed, p.current_frontier_rows);
+    }
+    std::thread::sleep(std::time::Duration::from_secs(1));
+});
+let stream = session.execute_stream_params_with_token(sql, &[], token)?;
+```
+
+Cancellation:
 
 - If cancelled **before or during** the eager breaker phase of `execute_stream_params_with_token` /
   `execute_prepared_stream_with_token`, opening the stream returns `Err(Error::Cancelled)`.

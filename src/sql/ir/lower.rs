@@ -735,12 +735,8 @@ impl Lowerer {
                     && let Some((active_id, spec)) = self.active_cycle.as_ref()
                     && active_id == cte_id
                 {
-                    let mark_col =
-                        self.graph
-                            .mint_col(&spec.mark_col, spec.mark_type, false);
-                    let path_col =
-                        self.graph
-                            .mint_col(&spec.path_col, spec.path_type, false);
+                    let mark_col = self.graph.mint_col(&spec.mark_col, spec.mark_type, false);
+                    let path_col = self.graph.mint_col(&spec.path_col, spec.path_type, false);
                     let mut all_cols = base_cols.clone();
                     all_cols.push(mark_col);
                     all_cols.push(path_col);
@@ -2279,7 +2275,7 @@ fn shift_query_for_left_apply(q: &BoundQuery, left_len: usize, cur_depth: usize)
                 BoundCte::NonRecursive { id, name, query } => BoundCte::NonRecursive {
                     id: *id,
                     name: name.clone(),
-                    query: shift_query_for_left_apply(query, left_len, cur_depth),
+                    query: Box::new(shift_query_for_left_apply(query, left_len, cur_depth)),
                 },
                 BoundCte::RecursiveGroup(group) => BoundCte::RecursiveGroup(BoundRecursiveGroup {
                     members: group

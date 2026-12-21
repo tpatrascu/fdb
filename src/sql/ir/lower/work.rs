@@ -67,7 +67,8 @@ impl Lowerer {
                         self.graph.cols[c.0 as usize].name.clone_from(&meta.name);
                     }
                     self.graph.cte_names.insert(id, name.to_string());
-                    self.cte_map.insert(id, CteTarget::Normal(result.0, result.1));
+                    self.cte_map
+                        .insert(id, CteTarget::Normal(result.0, result.1));
                 }
                 Task::RecGroup(group) => {
                     work.push(Task::BuildRecGroup(group));
@@ -132,8 +133,9 @@ impl Lowerer {
                     let mut iter = branch_results.into_iter();
                     let mut ir_members = Vec::with_capacity(group.members.len());
                     for m in &group.members {
-                        let anchors: Vec<NodeId> =
-                            (0..m.anchors.len()).map(|_| iter.next().unwrap().0).collect();
+                        let anchors: Vec<NodeId> = (0..m.anchors.len())
+                            .map(|_| iter.next().unwrap().0)
+                            .collect();
                         let steps: Vec<NodeId> =
                             (0..m.steps.len()).map(|_| iter.next().unwrap().0).collect();
                         let output_cols: Vec<ColId> = m
@@ -150,9 +152,9 @@ impl Lowerer {
                             output_cols,
                         });
                     }
-                    let group_node = self
-                        .graph
-                        .add_node(RelNode::RecursiveGroup { members: ir_members });
+                    let group_node = self.graph.add_node(RelNode::RecursiveGroup {
+                        members: ir_members,
+                    });
                     for m in &group.members {
                         self.cte_map.insert(
                             m.id,
@@ -283,9 +285,9 @@ impl Lowerer {
                 used.insert(nc);
                 (nc, MirExpr::Col(c))
             } else {
-                let nc = self
-                    .graph
-                    .mint_col(&ci.name, meta.data_type, ci.nullable || meta.nullable);
+                let nc =
+                    self.graph
+                        .mint_col(&ci.name, meta.data_type, ci.nullable || meta.nullable);
                 used.insert(nc);
                 (
                     nc,
@@ -301,12 +303,8 @@ impl Lowerer {
             out_cols.push(out_c);
             exprs.push((out_c, expr));
         }
-        let mark_c = self
-            .graph
-            .mint_col(&spec.mark_col, spec.mark_type, false);
-        let path_c = self
-            .graph
-            .mint_col(&spec.path_col, spec.path_type, false);
+        let mark_c = self.graph.mint_col(&spec.mark_col, spec.mark_type, false);
+        let path_c = self.graph.mint_col(&spec.path_col, spec.path_type, false);
         out_cols.push(mark_c);
         out_cols.push(path_c);
         exprs.push((mark_c, MirExpr::Literal(spec.default_val.clone())));
@@ -362,9 +360,9 @@ impl Lowerer {
                 used.insert(nc);
                 (nc, MirExpr::Col(c))
             } else {
-                let nc = self
-                    .graph
-                    .mint_col(&ci.name, meta.data_type, ci.nullable || meta.nullable);
+                let nc =
+                    self.graph
+                        .mint_col(&ci.name, meta.data_type, ci.nullable || meta.nullable);
                 used.insert(nc);
                 (
                     nc,
@@ -401,12 +399,8 @@ impl Lowerer {
             func: ScalarFunc::ArrayAppend,
             args: vec![MirExpr::Col(path_col), val_expr],
         };
-        let mark_c = self
-            .graph
-            .mint_col(&spec.mark_col, spec.mark_type, false);
-        let next_path_c = self
-            .graph
-            .mint_col(&spec.path_col, spec.path_type, false);
+        let mark_c = self.graph.mint_col(&spec.mark_col, spec.mark_type, false);
+        let next_path_c = self.graph.mint_col(&spec.path_col, spec.path_type, false);
         out_cols.push(mark_c);
         out_cols.push(next_path_c);
         exprs.push((mark_c, mark_expr));

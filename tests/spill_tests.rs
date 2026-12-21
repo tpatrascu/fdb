@@ -517,10 +517,13 @@ fn join_fixture(limit_bytes: usize, threads: usize, ratio: f64, isolated: bool) 
         })
         .collect();
     assert_eq!(builds.len(), 2);
-    let probes: Vec<_> = plan
-        .final_stage
-        .ops
+    // Each build is probed once, by the final pipeline or by the other build's pipeline,
+    // depending on the join order the column statistics choose.
+    let mut probes: Vec<_> = plan
+        .stages
         .iter()
+        .flat_map(|stage| stage.stage.ops.iter())
+        .chain(plan.final_stage.ops.iter())
         .filter_map(|op| match op {
             OpDesc::HashJoinProbe {
                 join_id,
@@ -530,8 +533,27 @@ fn join_fixture(limit_bytes: usize, threads: usize, ratio: f64, isolated: bool) 
             _ => None,
         })
         .collect();
-    assert_eq!(probes, builds.iter().map(|(id, _)| *id).collect::<Vec<_>>());
+    probes.sort();
+    let mut build_ids: Vec<_> = builds.iter().map(|(id, _)| *id).collect();
+    build_ids.sort();
+    assert_eq!(probes, build_ids);
     assert_ne!(builds[0].1, builds[1].1);
+    // A build probed by an upstream pipeline is released when that pipeline finishes; the
+    // builds the final pipeline probes stay live while the stream is open.
+    let final_probes: Vec<usize> = plan
+        .final_stage
+        .ops
+        .iter()
+        .filter_map(|op| match op {
+            OpDesc::HashJoinProbe { join_id, .. } => Some(*join_id),
+            _ => None,
+        })
+        .collect();
+    assert!(!final_probes.is_empty());
+    let builds: Vec<_> = builds
+        .into_iter()
+        .filter(|(id, _)| final_probes.contains(id))
+        .collect();
 
     let expected_stream = query_rows(&mut s_ram, chained_sql);
     let pushed = query_rows(&mut s_spill, chained_sql);

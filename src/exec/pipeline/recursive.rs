@@ -22,6 +22,7 @@ use crate::exec::pipeline::{
     BoxedOp, BoxedSink, ExecContext, PipelineSink, PipelineSource, VectorizedOp,
 };
 use crate::exec::spill::MemoryPressure;
+use crate::exec::telemetry::{RecursionTermination, RecursiveTelemetry};
 use crate::sql::ir::{RecursiveMode, RecursiveSelfRole};
 use crate::types::TableId;
 
@@ -100,17 +101,27 @@ impl StepVariantDesc {
 
 /// Index-probing twin of a [`StepVariantDesc`] (ENG-4).
 ///
-/// Both templates compute the same step. The driver runs `inlj` while the variant's
-/// cumulative frontier stays within `θ · Σ |inner_tables|`, then switches for good to the hash
-/// template, whose hoisted build stages first run (once) on the switch round.
+/// Both templates compute the same step. The driver runs `inlj` while the rows its index
+/// probes are expected to fetch, `cumulative frontier · Σ |E_t| / NDV_t(key)`, stay within
+/// `θ · Σ |E_t|`, then switches for good to the hash template, whose hoisted build stages
+/// first run (once) on the switch round.
 #[derive(Debug, Clone)]
 pub struct AdaptiveStepDesc {
     /// The step with each eligible indexed base-table join lowered to `IndexNestedLoopJoin`.
     /// Its own `adaptive` is `None`.
     pub inlj: StepVariantDesc,
-    /// Tables probed by `inlj` (deduplicated). The driver estimates `|E|` as the sum of their
-    /// row counts at the first round under the statement's catalog view.
-    pub inner_tables: Vec<(TableId, String)>,
+    /// Tables probed by `inlj` (deduplicated by table). The driver reads their row counts and
+    /// key statistics at the first round under the statement's catalog view.
+    pub inner_tables: Vec<AdaptiveInnerTable>,
+}
+
+/// A base table probed through an index by an ENG-4 index template.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AdaptiveInnerTable {
+    pub table_id: TableId,
+    pub name: String,
+    /// Table column ordinals of the index prefix each probe binds.
+    pub key_columns: Vec<usize>,
 }
 
 /// Per-member descriptor inside a [`RecursiveGroupDriverDesc`].
@@ -403,10 +414,19 @@ fn upsert_round_with_diff(
 struct AdaptiveRoundState {
     /// Exact frontier rows fed to the variant so far, including the current round.
     cumulative_frontier_rows: u64,
-    /// Estimated `|E|`, resolved on the variant's first round.
-    inner_rows: Option<f64>,
+    /// Estimated `|E|` and rows fetched per probe, resolved on the variant's first round.
+    inner: Option<InnerEstimate>,
     /// Once hashed, every later round hashes: the table is already built.
     switched: bool,
+}
+
+/// What the ENG-4 rule knows about the probed tables.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct InnerEstimate {
+    /// `Σ |E_t|`: rows the hash template builds.
+    pub rows: f64,
+    /// `Σ |E_t| / NDV_t(key)`: rows one frontier row fetches through the indexes.
+    pub rows_per_probe: f64,
 }
 
 impl AdaptiveRoundState {
@@ -414,32 +434,34 @@ impl AdaptiveRoundState {
     fn next_round(
         &mut self,
         frontier_rows: u64,
-        inner_tables: &[(TableId, String)],
+        inner_tables: &[AdaptiveInnerTable],
         ctx: &ExecContext<'_>,
     ) -> bool {
         self.cumulative_frontier_rows = self.cumulative_frontier_rows.saturating_add(frontier_rows);
         if self.switched {
             return false;
         }
-        let inner_rows = *self
-            .inner_rows
-            .get_or_insert_with(|| estimate_inner_rows(inner_tables, ctx));
+        let inner = *self
+            .inner
+            .get_or_insert_with(|| estimate_inner(inner_tables, ctx));
         let use_index = index_probe_round(
             ctx.recursive_lazy_build_threshold(),
             self.cumulative_frontier_rows,
-            inner_rows,
+            inner,
         );
         self.switched = !use_index;
         use_index
     }
 }
 
-/// ENG-4 mode rule: probe the index while the cumulative frontier stays within `θ · |E|`.
-/// `θ = 1.0` always probes and `θ = 0.0` always hashes.
+/// ENG-4 mode rule: probe the index while the rows the probes are expected to fetch,
+/// `cumulative frontier · rows_per_probe`, stay within `θ · |E|`; otherwise build the hash
+/// table. Probing costs per fetched row, not per frontier row, so a high-degree frontier
+/// switches sooner. `θ = 1.0` always probes and `θ = 0.0` always hashes.
 pub(crate) fn index_probe_round(
     theta: f64,
     cumulative_frontier_rows: u64,
-    inner_rows: f64,
+    inner: InnerEstimate,
 ) -> bool {
     if theta >= 1.0 {
         return true;
@@ -447,38 +469,83 @@ pub(crate) fn index_probe_round(
     if theta <= 0.0 {
         return false;
     }
-    (cumulative_frontier_rows as f64) <= theta * inner_rows
+    (cumulative_frontier_rows as f64) * inner.rows_per_probe <= theta * inner.rows
 }
 
-/// Sum of the estimated row counts of `tables` under the statement's catalog view (temporary
-/// tables included). An unavailable estimate counts as zero, which hashes as before ENG-4.
-fn estimate_inner_rows(tables: &[(TableId, String)], ctx: &ExecContext<'_>) -> f64 {
+/// Row counts and per-probe fanout of `tables` under the statement's catalog view (temporary
+/// tables included). A table's fanout is `|E| / Π NDV(key column)` from the ENG-6 column
+/// statistics, at least 1; without statistics it is 1, so the rule compares frontier rows
+/// with `θ · |E|`. An unavailable row count counts as zero, which hashes.
+fn estimate_inner(tables: &[AdaptiveInnerTable], ctx: &ExecContext<'_>) -> InnerEstimate {
     use crate::sql::opt::stats::TableStatsProvider;
     let catalog = match ctx.txn() {
         Ok(txn) => txn.catalog(),
         Err(_) => match ctx.db() {
             Ok(db) => crate::sql::temp_store::SessionCatalog::permanent(db),
-            Err(_) => return 0.0,
+            Err(_) => {
+                return InnerEstimate {
+                    rows: 0.0,
+                    rows_per_probe: 1.0,
+                };
+            }
         },
     };
-    tables
-        .iter()
-        .map(|&(tid, _)| catalog.table_stats(tid).map_or(0.0, |s| s.est_rows))
-        .sum()
+    let mut rows = 0.0;
+    let mut rows_per_probe = 0.0;
+    for t in tables {
+        let Some(stats) = catalog.table_stats(t.table_id) else {
+            continue;
+        };
+        rows += stats.est_rows;
+        let ndv: Option<f64> = t
+            .key_columns
+            .iter()
+            .map(|&c| stats.col_stats.get(c).and_then(|s| s.ndv))
+            .product();
+        rows_per_probe += match ndv {
+            Some(ndv) if !t.key_columns.is_empty() => (stats.est_rows / ndv.max(1.0)).max(1.0),
+            _ => 1.0,
+        };
+    }
+    InnerEstimate {
+        rows,
+        rows_per_probe: rows_per_probe.max(1.0),
+    }
 }
 
+/// Evaluate a recursive group to its fixpoint and return its per-round statistics.
+///
+/// `top_level` groups (not nested inside another group's step) also publish their round
+/// boundaries to the statement's [`crate::exec::telemetry::ExecutionProgress`].
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn execute_recursive_group_stage(
     outer_rt: &RuntimeState,
     stage_name: &str,
     desc: &RecursiveGroupDriverDesc,
     needed_outputs: &[bool],
     serial: bool,
+    top_level: bool,
     ctx: &ExecContext<'_>,
-) -> Result<()> {
+) -> Result<RecursiveTelemetry> {
     if ctx.is_cancelled() {
         return Err(Error::Cancelled);
     }
     let num_members = desc.members.len();
+    let termination = if desc.members.iter().any(|m| match &m.mode {
+        RecursiveMode::Keyed { keep_unchanged, .. } => !keep_unchanged,
+        mode => mode.distinct(),
+    }) {
+        RecursionTermination::Fixpoint
+    } else {
+        RecursionTermination::EmptyFrontier
+    };
+    let mut telemetry = RecursiveTelemetry::new(termination);
+    let builds_before = ctx.stats.snapshot();
+    let progress = top_level.then(|| ctx.stats.progress());
+    if let Some(p) = progress {
+        let names: Vec<&str> = desc.members.iter().map(|m| m.cte_name.as_str()).collect();
+        p.begin(&names.join(","));
+    }
     let outputs: Vec<&Arc<SpoolBuffer>> = desc
         .members
         .iter()
@@ -622,9 +689,19 @@ pub(crate) fn execute_recursive_group_stage(
             }
             frontiers.push(frontier);
         }
-        if frontiers.iter().all(|f| f.is_empty()) {
+        let frontier_rows: u64 = frontiers.iter().map(|f| f.total_rows()).sum();
+        if round > 0 {
+            telemetry.rounds += 1;
+            ctx.stats.record_recursive_step_round();
+        }
+        if let Some(p) = progress {
+            p.round(round, frontier_rows);
+        }
+        if frontier_rows == 0 && frontiers.iter().all(|f| f.is_empty()) {
             break;
         }
+        telemetry.frontier(round, frontier_rows);
+        ctx.stats.record_recursive_frontier(frontier_rows);
         if round >= ctx.max_recursion_rounds() {
             let cte = desc
                 .members
@@ -692,6 +769,14 @@ pub(crate) fn execute_recursive_group_stage(
                 let use_index =
                     adaptive[v_idx].next_round(frontier_rows, &adaptive_desc.inner_tables, ctx);
                 ctx.stats.record_recursive_round(use_index);
+                if use_index {
+                    telemetry.inlj_rounds += 1;
+                } else {
+                    telemetry.hash_rounds += 1;
+                    // Rounds are numbered from the anchor, so step round `round + 1` reads
+                    // this frontier.
+                    telemetry.switch_round.get_or_insert(round as u64 + 1);
+                }
                 #[cfg(test)]
                 crate::exec::profile::count(
                     if use_index {
@@ -808,12 +893,16 @@ pub(crate) fn execute_recursive_group_stage(
             outputs[m_idx].seal();
         }
     }
-    Ok(())
+    let after = ctx.stats.snapshot();
+    telemetry.invariant_builds = after
+        .recursive_invariant_builds
+        .saturating_sub(builds_before.recursive_invariant_builds);
+    Ok(telemetry)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::index_probe_round;
+    use super::{InnerEstimate, index_probe_round};
     use crate::exec::profile::measure;
     use crate::{Database, DbConfig, SqlResult, SqlSession, Value};
     use std::sync::Arc;
@@ -936,13 +1025,20 @@ mod tests {
 
     #[test]
     fn index_probe_round_follows_threshold_bounds() {
+        let inner = |rows, rows_per_probe| InnerEstimate {
+            rows,
+            rows_per_probe,
+        };
         // θ = 1.0 always probes and θ = 0.0 always hashes, whatever the sizes.
-        assert!(index_probe_round(1.0, u64::MAX, 0.0));
-        assert!(!index_probe_round(0.0, 0, 1e9));
-        // Otherwise probe while the cumulative frontier is within θ·|E|.
-        assert!(index_probe_round(0.05, 50, 1000.0));
-        assert!(!index_probe_round(0.05, 51, 1000.0));
+        assert!(index_probe_round(1.0, u64::MAX, inner(0.0, 1.0)));
+        assert!(!index_probe_round(0.0, 0, inner(1e9, 1.0)));
+        // Without key statistics, probe while the cumulative frontier is within θ·|E|.
+        assert!(index_probe_round(0.05, 50, inner(1000.0, 1.0)));
+        assert!(!index_probe_round(0.05, 51, inner(1000.0, 1.0)));
+        // With an average of 10 matches per probe, the fetched rows reach θ·|E| 10x sooner.
+        assert!(index_probe_round(0.05, 5, inner(1000.0, 10.0)));
+        assert!(!index_probe_round(0.05, 6, inner(1000.0, 10.0)));
         // An unknown (zero) table estimate hashes, as before ENG-4.
-        assert!(!index_probe_round(0.05, 1, 0.0));
+        assert!(!index_probe_round(0.05, 1, inner(0.0, 1.0)));
     }
 }

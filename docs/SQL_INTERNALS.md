@@ -348,9 +348,26 @@ Phase 2 iterates up to `max_rewrite_rounds` (default `16`) until a full pass mak
 - `RelNode::ViewScan` uses a fixed `est_rows = 100.0`. A missing `TableStats` entry falls back to `1000.0`.
 - Unit tests inject deterministic stats via `StaticStatsProvider`.
 
+#### Column Statistics (ENG-6)
+
+`TableStats::col_stats` holds one `ColumnStats { ndv, max_freq, null_frac }` per column. `SessionCatalog::column_stats` reads every live row of up to `STATS_SAMPLE_LEAVES = 8` PAX leaves, one at the start of each of 8 evenly spread morsels (`btree::sample_table_rows`, under the checkpoint gate and the SMO read lock). [`column_stats_from_sample`](../src/sql/opt/stats.rs) compares values by their canonical join-key encoding, so `3` and `3.0` are one value. When the sample covers the table, the counts are exact. Otherwise NDV uses the GEE estimator, `sqrt(N/n)·f1 + Σ_{j≥2} f_j` (values seen once scale up; repeated values do not), and `max_freq` is the sample frequency of the most common value. A secondary index whose first key column is the column replaces a sampled NDV through `estimate_index_ndv` when the sample is partial. Results are cached in `Database` per table, keyed by schema version, SMO epoch and the estimated row count, so a split, merge, `ALTER TABLE` or growth past the estimate resamples. Temporary tables sample their session store. `CatalogStats` (no catalog) and `StaticStatsProvider` have no column statistics, and every formula below falls back to its heuristic.
+
+`compute_meta` propagates a `ColumnEstimate { ndv, max_freq, origin, recursive }` per `ColId` in `PlanMeta::col_stats`:
+
+- **Scan:** the table's statistics, with `origin = (table, column)`. A column pinned by an equality to a constant has NDV 1 and no origin.
+- **Project and Values:** a projected column reference copies the estimate and a projected constant has NDV 1. Each `VALUES` column has NDV equal to its row count.
+- **Filter, Join, Sort, TopK and other nodes** keep their inputs' estimates, since column IDs are unique. Consumers cap an NDV at their input rows.
+- **UnionAll:** NDVs add up.
+- **RecursiveSelfRef:** marked `recursive`, with NDV `SELF_REF_EST_ROWS = 100`.
+- **RecursiveGroup / RecursiveOutput:** see [recursive cardinality](#recursive-cardinality) below.
+
+#### Recursive Cardinality
+
+[`recursive_member_estimate`](../src/sql/opt/stats.rs) estimates each member of a recursive group. Each self-reference counts as `SELF_REF_EST_ROWS = 100` rows, so the step's fanout is its estimate divided by 100. The member then produces `anchor · Σ_{i=0..8} fanout^i` rows over `RECURSION_ESTIMATE_DEPTH = 8` rounds. That is capped by its domain: the product of its columns' domains for `UNION` and of its key columns' domains for `USING KEY`. A column's domain is the sum of the NDVs feeding it from anchors and steps. A value read back from the recursion adds nothing, and a computed column (such as `depth + 1`) is unbounded. A reachability query `r(v)` over edges with `NDV(dst) = 200` is therefore estimated at most 201 rows (the anchor value plus the destinations), and a `UNION ALL` walk with a depth column follows the fanout. A member whose group has no anchor rows estimates 0. `RecursiveOutput` copies the member's estimate, with each column's NDV set to its domain.
+
 #### Selectivity and Cardinality Formulas
 
-There are no column histograms or NDV sketches; selectivity and cardinality use deterministic heuristics:
+Filter selectivity uses deterministic heuristics; joins, groups and distinct use column statistics when both sides have them:
 
 | Expression / Operator | Formula (`src/sql/opt/stats.rs`) |
 | :--- | :--- |
@@ -364,10 +381,10 @@ There are no column histograms or NDV sketches; selectivity and cardinality use 
 | `A OR B` | `clamp(s1 + s2 - s1 * s2, 0.0, 1.0)` |
 | Any other predicate (`!=`, `LIKE`, `NOT IN`, etc.) | `0.5` |
 | Full unique-key equality override | If every `ColId` of any `unique_key` is equality-constrained against column-free expressions: `min(1.0 / max(base_rows, 1.0), sel)`. Otherwise clamped to `[1.0 / max(base_rows, 1000.0), 1.0]`. |
-| `Join` (inner base, [`estimate_join_rows`](../src/sql/opt/stats.rs)) | `0.0` if either side is `0.0`; else if `eq_keys == 0`: `l_rows * r_rows`; else if both keys unique: `min(l_rows, r_rows)`; else if right unique: `l_rows`; else if left unique: `r_rows`; else non-unique many-to-many: `clamp((l_rows * r_rows / max(l_rows, r_rows)^0.75) * 0.5^(eq_keys - 1), 1.0, l_rows * r_rows)`. Multiplied by `estimate_filter_selectivity(residual)` and floored at `1.0`. |
+| `Join` (inner base, [`estimate_join_rows`](../src/sql/opt/stats.rs)) | `0.0` if either side is `0.0`; else if `eq_keys == 0`: `l_rows * r_rows`; else if both keys unique: `min(l_rows, r_rows)`; else if right unique: `l_rows`; else if left unique: `r_rows`; else non-unique many-to-many: with statistics for the first key pair (ENG-6), `max(l_rows * r_rows / max(ndv_l, ndv_r), heavy)`, where `heavy = f_l * l_rows * f_r * r_rows` when both keys share an origin column (a self-join on a skewed column) and `0` otherwise; without them, `l_rows * r_rows / max(l_rows, r_rows)^0.75`. Either is multiplied by `0.5^(eq_keys - 1)` and clamped to `[1.0, l_rows * r_rows]`. The result is multiplied by `estimate_filter_selectivity(residual)` and floored at `1.0`. Join ordering (DPccp and greedy) passes the same key statistics. |
 | `Join` outer/semi/anti/single/mark | `Left`: `max(inner_est, l_rows)`; `Full`: `max(inner_est, l_rows + r_rows)`; `Semi`/`Anti`: `max(0.5 * l_rows, 1.0)` (or `0.0` if `l_rows == 0.0`); `Single`/`Mark`: `l_rows`. |
-| `Aggregate` | Ungrouped: `1.0`. Grouped on a superset of an input unique key: `in_rows`. Otherwise: `max(0.2 * in_rows, 1.0)` (or `0.0` if `in_rows == 0.0`). |
-| `Distinct` | If input has any unique key: `in_rows`. Otherwise: `max(0.5 * in_rows, 1.0)` (or `0.0` if `in_rows == 0.0`). |
+| `Aggregate` | Ungrouped: `1.0`. Grouped on a superset of an input unique key: `in_rows`. With statistics for every grouping column: `min(Π ndv, in_rows)`. Otherwise: `max(0.2 * in_rows, 1.0)` (or `0.0` if `in_rows == 0.0`). |
+| `Distinct` | If input has any unique key: `in_rows`. With statistics for every column: `min(Π ndv, in_rows)`. Otherwise: `max(0.5 * in_rows, 1.0)` (or `0.0` if `in_rows == 0.0`). |
 | `TopK` | If `limit` is non-negative `Literal(Int64(k))`: `min(in_rows, k)`. |
 | `UnionAll` | Sum of `est_rows` across all `inputs`. |
 
@@ -663,9 +680,11 @@ ORDER BY total_spend DESC;
 
 ## Recursion and temporal planning
 
-The CTE token pre-pass recognizes `USING KEY` and `KEEP UNCHANGED` at each alias location. Ordinary and stored-view SQL use the same pass. The binder classifies union branches in lexical scope, unifies anchor types, then checks step coercions and fixed-point linearity on HIR. Correlation domains introduced by decorrelation remain physical dependencies without counting as additional SQL self-references.
+The CTE token pre-pass recognizes `USING KEY` and `KEEP UNCHANGED` at each alias location and the `CYCLE ... SET ... [TO ... DEFAULT ...] USING ...` clause after a CTE body (`SEARCH` is rejected). Ordinary and stored-view SQL use the same pass. The binder builds the dependency graph of a `WITH RECURSIVE` list, including forward references, and splits it into strongly connected components with Tarjan's algorithm ([`tarjan_scc`](../src/sql/binder/query.rs)), in dependency order. A component with a cycle or a self-reference is one recursive group (`BoundCte` with several members); other CTEs bind as ordinary CTEs. Within a group the binder classifies union branches in lexical scope (a branch reading no group member is an anchor), unifies each member's anchor types, then checks step coercions. It rejects a group without anchors, mixed quantifiers, `USING KEY` members in a multi-member group, non-linear `UNION ALL` steps, `CYCLE` on a non-linear CTE, and group references inside subqueries. Correlation domains introduced by decorrelation remain physical dependencies without counting as additional SQL self-references.
 
-A `RecursiveCte` owns one or more `RecursiveSelfRef` leaves with fresh column IDs. Their roles distinguish the working frontier and the round-start state. Remapping a view allocates fresh CTE identities. The join optimizer favors invariant builds and amortizes their cost over 16 rounds. The physical planner recognizes full-key probes of state, including anti joins from decorrelated `NOT EXISTS`. General state reads use a scan.
+`CYCLE` is lowered with arrays. Each anchor appends `mark = default` and `path = [c]`. Each step reads the working table with its two extra columns, filters `mark = default` so flagged rows stop expanding, and appends `mark = CASE WHEN array_contains(path, c) THEN to ELSE default END` (plain `array_contains` for a boolean mark) and `path = array_append(path, c)`.
+
+A `RelNode::RecursiveGroup` lists its members (`RecMember`: anchors, steps, mode and output columns). Each step owns one or more `RecursiveSelfRef` leaves with fresh column IDs, and `RelNode::RecursiveOutput` exposes one member's result to the rest of the plan. Their roles distinguish the working frontier and the round-start state. The physical planner expands a step with several references into product-rule variants (one per reference reading the frontier). Remapping a view allocates fresh CTE identities. The join optimizer favors invariant builds and amortizes their cost over 16 rounds. The physical planner recognizes full-key probes of state, including anti joins from decorrelated `NOT EXISTS`. General state reads use a scan.
 
 The binder preserves duration identity through operator selection and lowers the value to microseconds. An offset frame records integral or microsecond units in `WindowFrameSpec` and in the checkpoint layout.
 

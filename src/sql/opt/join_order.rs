@@ -6,7 +6,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::error::Result;
 use crate::sql::binder::JoinKind;
 use crate::sql::ir::lower::try_extract_join_eq_key;
-use crate::sql::ir::{ColId, JoinEqKey, MirExpr, NodeId, PlanGraph, PlanMeta, RelNode};
+use crate::sql::ir::{
+    ColId, ColumnEstimate, JoinEqKey, MirExpr, NodeId, PlanGraph, PlanMeta, RelNode,
+};
 use crate::sql::opt::stats::{TableStatsProvider, compute_meta, estimate_join_rows};
 
 const DPCCP_MAX_RELATIONS: usize = 10;
@@ -106,10 +108,16 @@ pub fn reorder_joins(graph: &mut PlanGraph, provider: &dyn TableStatsProvider) -
             .collect();
 
         let varying: Vec<_> = leaves.iter().map(|l| variant.contains(l)).collect();
+        let hypergraph = Hypergraph {
+            leaf_cols: &leaf_cols,
+            leaf_ukeys: &leaf_ukeys,
+            preds: &preds,
+            col_stats: &meta.col_stats,
+        };
         let best_tree = if n <= DPCCP_MAX_RELATIONS {
-            solve_dpccp(n, &varying, &leaf_rows, &leaf_cols, &leaf_ukeys, &preds)
+            solve_dpccp(n, &varying, &leaf_rows, &hypergraph)
         } else {
-            solve_greedy(n, &varying, &leaf_rows, &leaf_cols, &leaf_ukeys, &preds)
+            solve_greedy(n, &varying, &leaf_rows, &hypergraph)
         };
 
         let new_root = materialize_join_tree(
@@ -223,14 +231,16 @@ struct DpEntry {
 }
 
 /// Exact DPccp join ordering for `n <= 10` relations using connected-subgraph bitmask enumeration.
-fn solve_dpccp(
-    n: usize,
-    varying: &[bool],
-    leaf_rows: &[f64],
-    leaf_cols: &[BTreeSet<ColId>],
-    leaf_ukeys: &[Vec<Vec<ColId>>],
-    preds: &[IndexedPred],
-) -> JoinPlanTree {
+/// Leaves and predicates of one inner-join hypergraph, with the plan's column statistics.
+struct Hypergraph<'a> {
+    leaf_cols: &'a [BTreeSet<ColId>],
+    leaf_ukeys: &'a [Vec<Vec<ColId>>],
+    preds: &'a [IndexedPred],
+    col_stats: &'a BTreeMap<ColId, ColumnEstimate>,
+}
+
+fn solve_dpccp(n: usize, varying: &[bool], leaf_rows: &[f64], g: &Hypergraph<'_>) -> JoinPlanTree {
+    let preds = g.preds;
     // Build adjacency bitmasks for connected components (using predicates connecting 2+ leaves).
     let mut adj = vec![0u32; n];
     for p in preds {
@@ -292,8 +302,7 @@ fn solve_dpccp(
                 let (Some(e1), Some(e2)) = (&dp[s1 as usize], &dp[s2 as usize]) else {
                     continue;
                 };
-                let cand =
-                    combine_dp_entries(s1 as u64, e1, s2 as u64, e2, leaf_cols, leaf_ukeys, preds);
+                let cand = combine_dp_entries(s1 as u64, e1, s2 as u64, e2, g);
                 let union_mask = (s1 | s2) as usize;
                 let replace = dp[union_mask]
                     .as_ref()
@@ -314,7 +323,7 @@ fn solve_dpccp(
         comp_entries.sort_by(|a, b| a.1.est_rows.total_cmp(&b.1.est_rows));
         let (m1, e1) = comp_entries.remove(0);
         let (m2, e2) = comp_entries.remove(0);
-        let merged = combine_dp_entries(m1, &e1, m2, &e2, leaf_cols, leaf_ukeys, preds);
+        let merged = combine_dp_entries(m1, &e1, m2, &e2, g);
         comp_entries.push((m1 | m2, merged));
     }
 
@@ -385,14 +394,7 @@ fn enumerate_cmp(n: usize, s1: u32, comp: u32, adj: &[u32], out: &mut Vec<u32>) 
 }
 
 /// Greedy min-cardinality join ordering fallback for > 10 relations.
-fn solve_greedy(
-    n: usize,
-    varying: &[bool],
-    leaf_rows: &[f64],
-    leaf_cols: &[BTreeSet<ColId>],
-    leaf_ukeys: &[Vec<Vec<ColId>>],
-    preds: &[IndexedPred],
-) -> JoinPlanTree {
+fn solve_greedy(n: usize, varying: &[bool], leaf_rows: &[f64], g: &Hypergraph<'_>) -> JoinPlanTree {
     let mut active: Vec<(u64, DpEntry)> = (0..n)
         .map(|i| {
             let mask = if i < 64 { 1u64 << i } else { 0 };
@@ -412,15 +414,8 @@ fn solve_greedy(
         let mut best_pair: Option<(usize, usize, DpEntry)> = None;
         for i in 0..active.len() {
             for j in (i + 1)..active.len() {
-                let cand = combine_dp_entries(
-                    active[i].0,
-                    &active[i].1,
-                    active[j].0,
-                    &active[j].1,
-                    leaf_cols,
-                    leaf_ukeys,
-                    preds,
-                );
+                let cand =
+                    combine_dp_entries(active[i].0, &active[i].1, active[j].0, &active[j].1, g);
                 let better = best_pair
                     .as_ref()
                     .is_none_or(|(_, _, prev)| cand.cost < prev.cost);
@@ -438,26 +433,26 @@ fn solve_greedy(
     active.pop().unwrap().1.tree
 }
 
-fn combine_dp_entries(
-    m1: u64,
-    e1: &DpEntry,
-    m2: u64,
-    e2: &DpEntry,
-    leaf_cols: &[BTreeSet<ColId>],
-    leaf_ukeys: &[Vec<Vec<ColId>>],
-    preds: &[IndexedPred],
-) -> DpEntry {
+fn combine_dp_entries(m1: u64, e1: &DpEntry, m2: u64, e2: &DpEntry, g: &Hypergraph<'_>) -> DpEntry {
+    let (leaf_cols, leaf_ukeys, preds) = (g.leaf_cols, g.leaf_ukeys, g.preds);
     let union = m1 | m2;
     let mut eq_count = 0usize;
     let mut residuals = Vec::new();
     let mut l_eq_cols = BTreeSet::new();
     let mut r_eq_cols = BTreeSet::new();
+    let mut key_stats = None;
 
     for p in preds {
         if p.mask != 0 && (p.mask & union) == p.mask && (p.mask & m1) != 0 && (p.mask & m2) != 0 {
             match &p.pred {
                 JoinPred::Eq(k) => {
                     eq_count += 1;
+                    if key_stats.is_none()
+                        && let (MirExpr::Col(a), MirExpr::Col(b)) = (&k.left, &k.right)
+                        && let (Some(sa), Some(sb)) = (g.col_stats.get(a), g.col_stats.get(b))
+                    {
+                        key_stats = Some((*sa, *sb));
+                    }
                     if let MirExpr::Col(c) = k.left {
                         if mask_has_col(m1, c, leaf_cols) {
                             l_eq_cols.insert(c);
@@ -488,6 +483,7 @@ fn combine_dp_entries(
         &residuals,
         l_unique,
         r_unique,
+        key_stats,
     );
 
     // Amortize invariant subtrees and builds over the estimated feedback
@@ -681,6 +677,7 @@ mod tests {
                 indexes: vec![],
                 col_types: vec![DataType::Int64],
                 col_nullable: vec![false],
+                col_stats: Vec::new(),
             },
         );
         let n = g.add_node(RelNode::Scan {

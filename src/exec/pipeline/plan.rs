@@ -3,6 +3,7 @@
 
 use std::collections::HashMap;
 use std::fmt::Write as _;
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex};
 
 use arrow_schema::SchemaRef;
@@ -35,8 +36,9 @@ use crate::exec::pipeline::spool::{
 use crate::exec::pipeline::table_func::{TableFuncOp, TableFuncSource};
 use crate::exec::pipeline::window::{VecWindowFunc, WindowSink};
 use crate::exec::pipeline::{
-    BoxedOp, BoxedSink, BoxedSource, ExecContext, PipelineSource, VectorizedOp,
+    BoxedOp, BoxedSink, BoxedSource, ExecContext, PipelineSink, PipelineSource, VectorizedOp,
 };
+use crate::exec::telemetry::{AnalyzeTelemetry, RecursiveTelemetry, StageKey, StageTelemetry};
 use crate::exec::vec_expr::VecExpr;
 use crate::sql::binder::{JoinKind, TableFuncKind};
 use crate::sql::expr::BoundExpr;
@@ -1178,6 +1180,7 @@ impl<'a> StepRunner<'a> {
                         .recursive_build = true;
                 }
                 rt.run_upstream_stage(st, plan.serial, &required, ctx)?;
+                ctx.stats.record_invariant_build();
                 #[cfg(test)]
                 {
                     crate::exec::profile::count("recursive_invariant_builds", 1);
@@ -1194,6 +1197,7 @@ impl<'a> StepRunner<'a> {
                 continue;
             }
             rt.run_upstream_stage(st, plan.serial, &required, ctx)?;
+            ctx.stats.record_invariant_build();
             #[cfg(test)]
             {
                 crate::exec::profile::count("recursive_invariant_builds", 1);
@@ -1353,6 +1357,9 @@ impl<'a> StepRunner<'a> {
 }
 
 pub(crate) struct RuntimeState {
+    /// `false` inside a recursive step variant: only the statement's own plan reports
+    /// `EXPLAIN ANALYZE` stages and recursion progress.
+    top_level: bool,
     state: Option<super::keyed_state::SharedState>,
     old_indexes: Vec<super::keyed_state::SharedMultiRowState>,
     delta_indexes: Vec<super::keyed_state::SharedMultiRowState>,
@@ -1393,6 +1400,7 @@ impl RuntimeState {
             spools.push(Arc::new(SpoolBuffer::new()));
         }
         let mut rt = Self::with_spools(plan, spools);
+        rt.top_level = false;
         rt.state = state;
         rt.old_indexes = old_indexes;
         rt.delta_indexes = delta_indexes;
@@ -1411,6 +1419,7 @@ impl RuntimeState {
             vec![None; plan.num_temporal_joins];
 
         let mut rt = Self {
+            top_level: true,
             state: None,
             old_indexes: Vec::new(),
             delta_indexes: Vec::new(),
@@ -2127,7 +2136,21 @@ impl RuntimeState {
             if ctx.is_cancelled() {
                 return Err(Error::Cancelled);
             }
-            self.run_upstream_stage(&plan.stages[i], plan.serial, &required, ctx)?;
+            match ctx.stats.analyze().filter(|_| self.top_level) {
+                Some(analyze) => {
+                    let st = &plan.stages[i];
+                    let rows = Arc::new(AtomicU64::new(0));
+                    let (mut stage, recursive) = measure_stage(ctx, || {
+                        self.run_counted_stage(st, plan.serial, &required, Some(&rows), ctx)
+                    })?;
+                    stage.rows = recursive
+                        .as_ref()
+                        .map_or_else(|| rows.load(AtomicOrdering::Relaxed), |r| r.total_rows);
+                    stage.recursive = recursive;
+                    analyze.record(StageKey::Upstream(i), stage);
+                }
+                None => self.run_upstream_stage(&plan.stages[i], plan.serial, &required, ctx)?,
+            }
         }
         Ok(final_stage)
     }
@@ -2188,22 +2211,141 @@ impl RuntimeState {
         required: &RequiredProducers,
         ctx: &ExecContext<'_>,
     ) -> Result<()> {
+        self.run_counted_stage(st, serial, required, None, ctx)
+            .map(|_| ())
+    }
+
+    /// [`Self::run_upstream_stage`], counting the rows that reach the sink into `rows`.
+    /// Returns the statistics of a recursive group stage.
+    fn run_counted_stage(
+        &self,
+        st: &PipelineStageDesc,
+        serial: bool,
+        required: &RequiredProducers,
+        rows: Option<&Arc<AtomicU64>>,
+        ctx: &ExecContext<'_>,
+    ) -> Result<Option<RecursiveTelemetry>> {
         if let SinkDesc::RecursiveGroup(desc) = &st.sink {
             let needed: Vec<bool> = desc
                 .members
                 .iter()
                 .map(|m| required.spools[m.output_spool_id])
                 .collect();
-            return execute_recursive_group_stage(self, &st.name, desc, &needed, serial, ctx);
+            return execute_recursive_group_stage(
+                self,
+                &st.name,
+                desc,
+                &needed,
+                serial,
+                self.top_level,
+                ctx,
+            )
+            .map(Some);
         }
         let (sink, zero_limit) = self.build_sink(&st.sink, required, ctx)?;
-        let (source, ops) = match zero_limit {
+        let (source, mut ops) = match zero_limit {
             Some(limit) => empty_input(limit),
             None => self.build_stage(&st.stage, ctx, None)?,
         };
+        if let Some(rows) = rows {
+            ops.push(BoxedOp::new(RowCountOp(Arc::clone(rows))));
+        }
         let pipe = Pipeline::new(st.name.clone(), source, ops, sink).with_serial(serial);
-        execute_pipeline(&pipe, ctx)
+        execute_pipeline(&pipe, ctx)?;
+        Ok(None)
     }
+}
+
+/// Run one stage of an `EXPLAIN ANALYZE` statement, measuring its wall time, spill bytes and
+/// peak memory. Stages run one at a time, so the statement-wide counters isolate it.
+fn measure_stage<T>(
+    ctx: &ExecContext<'_>,
+    run: impl FnOnce() -> Result<T>,
+) -> Result<(StageTelemetry, T)> {
+    let spilled = ctx.stats.snapshot().bytes_spilled;
+    let account = ctx.stats.query_memory_account();
+    account.begin_window();
+    let started = std::time::Instant::now();
+    let out = run()?;
+    let stage = StageTelemetry {
+        wall_time_ns: started.elapsed().as_nanos() as u64,
+        spill_bytes: ctx.stats.snapshot().bytes_spilled.saturating_sub(spilled),
+        peak_memory_bytes: account.window_peak_bytes() as u64,
+        ..StageTelemetry::default()
+    };
+    Ok((stage, out))
+}
+
+/// Pass-through operator counting logical rows (bag weights expanded) for `EXPLAIN ANALYZE`.
+struct RowCountOp(Arc<AtomicU64>);
+
+impl VectorizedOp for RowCountOp {
+    type LocalState = ();
+
+    fn init_local(&self, _ctx: &ExecContext<'_>) -> Result<()> {
+        Ok(())
+    }
+
+    fn process(
+        &self,
+        batch: ExecBatch,
+        _local: &mut (),
+        _ctx: &ExecContext<'_>,
+        emit: &mut dyn FnMut(ExecBatch) -> Result<bool>,
+    ) -> Result<bool> {
+        let rows = match batch.weights_slice() {
+            Some(w) => w.iter().map(|&w| w.max(0) as u64).sum(),
+            None => batch.num_rows() as u64,
+        };
+        self.0.fetch_add(rows, AtomicOrdering::Relaxed);
+        emit(batch)
+    }
+}
+
+/// Sink of `EXPLAIN ANALYZE`: the statement runs to completion and its rows are dropped.
+struct DiscardSink;
+
+impl PipelineSink for DiscardSink {
+    type LocalState = ();
+
+    fn init_local(&self, _ctx: &ExecContext<'_>) -> Result<()> {
+        Ok(())
+    }
+
+    fn consume(&self, _batch: ExecBatch, _: &mut (), _ctx: &ExecContext<'_>) -> Result<bool> {
+        Ok(true)
+    }
+
+    fn combine(&self, _: (), _ctx: &ExecContext<'_>) -> Result<()> {
+        Ok(())
+    }
+
+    fn finalize(&self, _ctx: &ExecContext<'_>) -> Result<()> {
+        Ok(())
+    }
+}
+
+/// Execute `plan` for `EXPLAIN ANALYZE`, discarding its rows. Every stage, the final one
+/// included, records its measurements into the telemetry attached to `ctx.stats`.
+pub(crate) fn execute_pipeline_plan_analyzed(
+    plan: &PipelinePlan,
+    ctx: &ExecContext<'_>,
+) -> Result<()> {
+    let Some(analyze) = ctx.stats.analyze() else {
+        return Err(Error::SqlExec(
+            "internal error: EXPLAIN ANALYZE without telemetry".into(),
+        ));
+    };
+    let runtime = RuntimeState::new(plan);
+    let (source, mut ops) = runtime.prepare_final_stage(plan, false, ctx)?;
+    let rows = Arc::new(AtomicU64::new(0));
+    ops.push(BoxedOp::new(RowCountOp(Arc::clone(&rows))));
+    let final_pipe =
+        Pipeline::new("final", source, ops, BoxedSink::new(DiscardSink)).with_serial(plan.serial);
+    let (mut stage, ()) = measure_stage(ctx, || execute_pipeline(&final_pipe, ctx))?;
+    stage.rows = rows.load(AtomicOrdering::Relaxed);
+    analyze.record(StageKey::Final, stage);
+    Ok(())
 }
 
 /// Execute `plan` completely (upstream breakers + final parallel/single-thread pipeline)
@@ -2262,16 +2404,39 @@ pub fn open_pipeline_plan_stream(
 
 impl PipelinePlan {
     pub fn fmt_explain(&self, out: &mut String, indent: usize) {
+        self.fmt_explain_with_telemetry(out, indent, None);
+    }
+
+    /// `EXPLAIN` text annotated with the measurements of an `EXPLAIN ANALYZE` run. A stage
+    /// without measurements did not run (nothing downstream needed it).
+    pub fn fmt_explain_with_telemetry(
+        &self,
+        out: &mut String,
+        indent: usize,
+        telemetry: Option<&AnalyzeTelemetry>,
+    ) {
         let pad = "  ".repeat(indent);
+        let actuals = |key: StageKey| match telemetry {
+            None => (String::new(), None),
+            Some(t) => match t.stage(key) {
+                Some(stage) => (format!(" {}", stage.render_actuals()), stage.recursive),
+                None => (" (never executed)".to_string(), None),
+            },
+        };
         for (i, st) in self.stages.iter().enumerate() {
-            let _ = writeln!(out, "{pad}Pipeline #{i} [{}]:", st.name);
+            let (annotation, recursive) = actuals(StageKey::Upstream(i));
+            let _ = writeln!(out, "{pad}Pipeline #{i} [{}]:{annotation}", st.name);
             st.stage.fmt_explain(out, indent + 1);
             out.push('\n');
             st.sink.fmt_explain(out, indent + 1);
             out.push('\n');
+            if let Some(r) = recursive {
+                let _ = writeln!(out, "{}", r.render(&"  ".repeat(indent + 1)));
+            }
         }
-        if !self.stages.is_empty() {
-            let _ = writeln!(out, "{pad}FinalPipeline:");
+        let (annotation, _) = actuals(StageKey::Final);
+        if !self.stages.is_empty() || telemetry.is_some() {
+            let _ = writeln!(out, "{pad}FinalPipeline:{annotation}");
             self.final_stage.fmt_explain(out, indent + 1);
         } else {
             self.final_stage.fmt_explain(out, indent);
@@ -2743,7 +2908,7 @@ impl SinkDesc {
                         let tables: Vec<&str> = adaptive
                             .inner_tables
                             .iter()
-                            .map(|(_, n)| n.as_str())
+                            .map(|t| t.name.as_str())
                             .collect();
                         let _ = writeln!(
                             out,

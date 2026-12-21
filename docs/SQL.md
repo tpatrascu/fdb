@@ -368,7 +368,7 @@ CHECKPOINT;
 - **`SHOW CDC OBJECTS`:** Returns `(object_type VARCHAR, object_id INT64, object_name VARCHAR, explicit BOOLEAN, views INT64, slots INT64, enabled BOOLEAN, complete_from INT64, min_available INT64, min_retention_secs INT64, max_retention_secs INT64, max_retention_bytes INT64)` for base tables and materialized views. Supported in both `execute` and `execute_stream`.
 - **`SET` / `RESET` / `SHOW` (Session Settings):** Configures per-session execution knobs (`max_recursion_rounds`, `max_recursion_rows`, `random_seed`, `recursive_lazy_build_threshold`, `statement_memory_limit_bytes`, `worker_threads`). Settings are non-persistent and allowed inside explicit transactions. `SET LOCAL` applies until the enclosing explicit transaction ends (`COMMIT` or `ROLLBACK`); outside an explicit transaction it validates the value and acts as a no-op. `SHOW <name>` returns `(name VARCHAR, value VARCHAR)` and `SHOW ALL` returns sorted `(name VARCHAR, value VARCHAR, description VARCHAR)`. See [CONFIGURATION.md](CONFIGURATION.md#session-settings-set--show--reset).
 - **`DESCRIBE` / `DESC`:** Returns `(column_name VARCHAR, data_type VARCHAR, nullable BOOL, default VARCHAR)` for either a base table or a materialized view (excludes `_row_id`).
-- **`EXPLAIN` / `EXPLAIN LOGICAL` / `EXPLAIN DBSP`:** Returns `(QUERY PLAN VARCHAR)`. `EXPLAIN` prints the physical execution plan (OLTP fast path or `PipelinePlan`); `EXPLAIN LOGICAL` prints the optimized logical `PlanGraph` IR; `EXPLAIN DBSP` validates incrementalizability and prints the compiled `DbspCircuit` operator DAG, spine key specs, and commit mode (works on queries and `CREATE MATERIALIZED VIEW ...` without registering the view). Unsupported modifiers (`ANALYZE`, `VERBOSE`, `QUERY PLAN`, `ESTIMATE`, `FORMAT`, `EXPLAIN (...)`, and nested `EXPLAIN`) are rejected at bind time.
+- **`EXPLAIN` / `EXPLAIN ANALYZE` / `EXPLAIN LOGICAL` / `EXPLAIN DBSP`:** Returns `(QUERY PLAN VARCHAR)`. `EXPLAIN` prints the physical execution plan (OLTP fast path or `PipelinePlan`); `EXPLAIN ANALYZE` (also `EXPLAIN (ANALYZE)` and `EXPLAIN (ANALYZE TRUE)`) runs a query and prints the physical plan with measured rows, time, spill and peak memory per pipeline and the per-round statistics of each recursion (see [Reading `EXPLAIN ANALYZE` output](#reading-explain-analyze-output)); `EXPLAIN LOGICAL` prints the optimized logical `PlanGraph` IR; `EXPLAIN DBSP` validates incrementalizability and prints the compiled `DbspCircuit` operator DAG, spine key specs, and commit mode (works on queries and `CREATE MATERIALIZED VIEW ...` without registering the view). `EXPLAIN ANALYZE` accepts queries only (`SELECT`, `VALUES`, `WITH`); it rejects DML and DDL rather than writing. Other modifiers (`VERBOSE`, `QUERY PLAN`, `ESTIMATE`, `FORMAT`, any other `EXPLAIN (...)` option) and nested `EXPLAIN` are rejected at bind time.
 - **`VACUUM [table]`:** Reclaims dead MVCC versions below `oldest_active_read_ts()`, compacts fragmented PAX leaves, and prunes dead secondary index entries. Without a table name, vacuums all tables.
 - **`CHECKPOINT`:** Flushes dirty buffer-pool frames, writes a durable WAL checkpoint, and truncates the WAL when idle. See [OPERATIONS.md](OPERATIONS.md).
 
@@ -612,7 +612,41 @@ FROM trades;
 
 #### Recursive queries
 
-In **Mode F** (fixed point), join two or more branches with either `UNION` or `UNION ALL`. Use the same quantifier throughout. Branches without a self-reference are anchors. Each remaining branch must read the working table exactly once. The combined anchors fix the column types. Cast ambiguous anchors and any step expression that would otherwise widen a column.
+In **Mode F** (fixed point), join two or more branches with either `UNION` or `UNION ALL`. Use the same quantifier throughout. Branches without a self-reference are anchors. Under `UNION ALL` each remaining branch must read the working table exactly once. Under `UNION` a step may read it more than once (non-linear recursion), as in transitive closure by path doubling, which needs only `O(log diameter)` rounds:
+
+```sql
+WITH RECURSIVE tc(a, b) AS (
+  SELECT src, dst FROM edges
+  UNION
+  SELECT x.a, y.b FROM tc x JOIN tc y ON x.b = y.a
+)
+SELECT COUNT(*) FROM tc;
+```
+
+The combined anchors fix the column types. Cast ambiguous anchors and any step expression that would otherwise widen a column.
+
+**Mutual recursion.** A CTE in a `WITH RECURSIVE` list may reference CTEs defined later in the list. CTEs that reference each other in a cycle form one recursive group and reach their fixed point together. Every member of a group uses the same quantifier, the group needs at least one anchor branch, and a member may consist of steps only. A member may read a lower group or an earlier CTE anywhere, but references to its own group must be plain `FROM` or `JOIN` inputs, not subqueries. This odd/even reachability tests whether a graph is bipartite:
+
+```sql
+WITH RECURSIVE
+  ue(a, b) AS (SELECT src, dst FROM edges UNION SELECT dst, src FROM edges),
+  even(v) AS (SELECT CAST($1 AS BIGINT) UNION SELECT u.b FROM odd o JOIN ue u ON u.a = o.v),
+  odd(v) AS (SELECT u.b FROM even x JOIN ue u ON u.a = x.v)
+SELECT EXISTS (SELECT 1 FROM even JOIN odd ON even.v = odd.v) AS not_bipartite;
+```
+
+**Cycle detection.** `CYCLE c SET flag [TO v DEFAULT d] USING path` after a Mode F CTE body appends two columns: `flag` (`BOOLEAN`, or the type of `v` and `d`) and `path`, the array of `c` values from the anchor row to the current row. A row whose `c` already occurs in its path is emitted with `flag` set to `TRUE` (or `v`) and is not expanded further, so `UNION ALL` walks terminate on cyclic graphs:
+
+```sql
+WITH RECURSIVE p(v, depth) AS (
+  SELECT CAST($1 AS BIGINT), 0
+  UNION ALL
+  SELECT e.dst, p.depth + 1 FROM p JOIN edges e ON e.src = p.v
+) CYCLE v SET is_cycle USING path
+SELECT path FROM p WHERE is_cycle;
+```
+
+`CYCLE` takes one column. It is rejected on keyed iteration (`USING KEY`) and on non-linear CTEs. `SEARCH DEPTH FIRST` and `SEARCH BREADTH FIRST` are not supported.
 
 Each round reads the previous frontier. `UNION` discovers each full row once, so a cycle stops producing rows when it revisits known vertices. `UNION ALL` preserves multiplicity. Give bag queries a termination condition. Steps may use subqueries over independent relations, including correlated predicates on the current row, `LATERAL` joins with the working table on the left, and table functions (`generate_series`, `unnest`), and may put the working table on the preserved side of a `LEFT JOIN`. Step `SELECT DISTINCT` is allowed with `UNION`. Use keyed iteration for aggregation, windows, or multiple references within one step.
 
@@ -786,6 +820,56 @@ In the physical plan, follow `Pipeline #0` from `IndexScan` through `Project` to
 
 In the logical plan, `index=idx_cat_price(eq=1, range=(true,true))` shows 1 equality prefix column and both lower and upper range bounds. `est_rows` is the optimizer's cardinality estimate; confirm the actual operators chosen in the physical `EXPLAIN`.
 
+### Reading `EXPLAIN ANALYZE` output
+
+`EXPLAIN ANALYZE` runs the query in the current transaction (or a read-only snapshot), discards its rows, and annotates the physical plan. For reachability over a binary tree of 4,095 vertices whose `edges` table is indexed on `src`:
+
+```sql
+EXPLAIN ANALYZE WITH RECURSIVE r(v) AS (
+  SELECT 0 UNION SELECT e.dst FROM r JOIN edges e ON e.src = r.v
+) SELECT COUNT(*) FROM r;
+```
+
+```text
+Pipeline #0 [recursive_group_r_0]: (actual rows=4095, time=4.304 ms, spill=0 B, peak_mem=3118847 B)
+  Empty
+  => RecursiveGroup [members=[r(mode=UNION, spool=#0)], captured=[], multi_row_indexes=0, variants=1]
+    Anchor r#0:
+      Values [rows=1]
+      -> Project [cols=1]
+    StepVariant #0 [target=r, label=recursive_step_r_b0_v0]:
+      Pipeline #0 [hash_join_build_0 [hoisted]]:
+        PaxMorselSource [table=edges, projection=[0, 1], row_id=false]
+        => HashJoinBuildSink [#0, build_keys=[src]]
+      FinalPipeline:
+        SpoolSource [spool=#0, ordered=false]
+        -> HashJoin [#0, Inner, probe_keys=[v]]
+        -> Project [cols=1]
+    AdaptiveIndexVariant #0 [tables=[edges], label=recursive_step_r_b0_v0_index]:
+      SpoolSource [spool=#0, ordered=false]
+      -> IndexNestedLoopJoin [Inner, table=edges, index=edges_src, probes=[v]]
+      -> Project [cols=1]
+  Recursion: rounds=12, termination=fixpoint, invariant_builds=1, frontier first=1 last=2048 max=2048 total=4095, histogram=[1:1 2-8:3 9-64:3 65-512:3 513-4096:2]
+  Adaptive: index_rounds=6, hash_rounds=6, switch_round=7
+Pipeline #1 [hash_agg_1]: (actual rows=4095, time=0.031 ms, spill=0 B, peak_mem=100474 B)
+  SpoolSource [spool=#0, ordered=false]
+  => HashAggregate [spool=#1, groups=0, aggs=1]
+FinalPipeline: (actual rows=1, time=0.003 ms, spill=0 B, peak_mem=32984 B)
+  SpoolSource [spool=#1, ordered=false]
+  -> Project [cols=1]
+Execution: time=4.346 ms, rows_scanned=4220, peak_mem=3118847 B, spill=0 B, spill_files=0
+Recursion totals: rounds=12, frontier_rows=4095, max_frontier=2048, invariant_builds=1, index_rounds=6, hash_rounds=6
+```
+
+The frontier doubles each round. The step probes `edges_src` while the frontier is small, then builds the hoisted hash table once at round 7 and hashes for the remaining rounds.
+
+- **Pipeline annotations:** `rows` counts the rows reaching the pipeline's sink, `time` its wall time, `spill` the bytes it wrote to spill files, and `peak_mem` the highest tracked memory while it ran. A pipeline that did not run shows `(never executed)`.
+- **`Recursion:`** `rounds` counts executed step rounds (the anchor is not a round; the last round may find nothing new). `termination` is `fixpoint` when deduplication or keyed state stopped producing changes, or `empty frontier` for `UNION ALL` and `KEEP UNCHANGED`. `invariant_builds` counts hash tables and spools built once and reused by every round. `frontier` reports the first, last and largest nonempty frontier and their total (rows the recursion produced, anchor included), and `histogram` counts frontiers by size bucket (`1`, `2-8`, `9-64`, `65-512`, `513-4096`, `>4096`).
+- **`Adaptive:`** appears when a step probes an indexed table adaptively. It counts the rounds that probed the index and that probed the hash table, and the round of the switch (see `recursive_lazy_build_threshold`).
+- **`Execution:`** and **`Recursion totals:`** repeat the statement's `ExecutionStats`.
+
+Statistics are measured per pipeline, not per operator, and times cover execution, not planning. A `_row_id` point lookup runs no pipeline; `EXPLAIN ANALYZE` prints its plain plan. Streaming callers can watch a running recursion with `SqlBatchStream::progress()` or `CancelToken::progress()` ([RUST_API.md](RUST_API.md#streaming-queries-canceltoken-and-readonlyguard)).
+
 ### Prepared Statements (`SqlSession::prepare`)
 
 `prepare()` parses, binds, optimizes, and plans once, recording catalog stamps on the `PreparedStatement` ([`src/sql/mod.rs`](../src/sql/mod.rs), [`src/sql/planner.rs`](../src/sql/planner.rs)):
@@ -873,10 +957,10 @@ The SQL binder ([`src/sql/binder/mod.rs`](../src/sql/binder/mod.rs)), IR lowerin
 | :--- | :--- |
 | **DDL & Constraints** | Array-valued index keys; `CREATE VIEW` (non-materialized views); `CREATE TABLE` with table-level `CHECK` or `FOREIGN KEY` constraints; `UNIQUE NULLS NOT DISTINCT`; `DEFERRABLE` / `INITIALLY DEFERRED` / `NOT ENFORCED` constraints; `PRIMARY KEY` / `UNIQUE` / `CREATE INDEX` `INCLUDE (...)`; `ALTER TABLE` operations other than a single `ADD COLUMN` or `RENAME TO` (no `DROP COLUMN`, `RENAME COLUMN`, `ALTER COLUMN`, or adding constraints via `ALTER TABLE`); `DROP` of multiple objects in one statement; `CREATE INDEX` with non-`BTREE` `USING` methods, `DESC`, `NULLS FIRST`, expressions, operator classes, partial `WHERE` predicates, or `CONCURRENTLY`; `TRUNCATE` modifiers (`RESTART/CONTINUE IDENTITY`, `CASCADE/RESTRICT`, `ONLY`); `CREATE SCHEMA` / multi-schema namespaces; `CREATE SEQUENCE`; triggers; stored procedures. |
 | **DML** | Tuple assignments (`SET (a, b) = (1, 2)`); `MERGE`; `COPY`; partial index predicates in `ON CONFLICT (...) WHERE ...`; `ON DUPLICATE KEY UPDATE` (use `ON CONFLICT`); `INSERT` / `UPDATE` / `DELETE` targeting a materialized view. |
-| **Queries & Joins** | Mutual recursion and nonlinear fixed-point branches; `NATURAL JOIN`; `JOIN ... USING (...)`; `RIGHT`/`FULL`/`ASOF JOIN LATERAL`; mixing comma-joins with explicit `JOIN`s; `DISTINCT ON (...)`; `INTERSECT ALL` and `EXCEPT ALL`; `GROUP BY ALL` / `ROLLUP` / `CUBE` / `GROUPING SETS`; `ORDER BY ALL`; table-valued functions other than `generate_series` and `unnest`, `TABLESAMPLE`, time-travel / `VERSION`, `PARTITION`, `JSON` paths, `WITH` hints, index directives, and `ONLY`/`*` inheritance modifiers in `FROM`; `SELECT *` / `t.*` in grouped queries; subqueries inside `CROSS JOIN` or non-`INNER`/`LEFT` `JOIN ON`; `FOR UPDATE` / `FOR SHARE` row locking. |
+| **Queries & Joins** | Non-linear `UNION ALL` recursion; references to a CTE's own recursive group inside a subquery; keyed iteration (`USING KEY`) inside a mutual recursion group; multi-column `CYCLE`, `CYCLE` with `USING KEY`, and `SEARCH` clauses; `NATURAL JOIN`; `JOIN ... USING (...)`; `RIGHT`/`FULL`/`ASOF JOIN LATERAL`; mixing comma-joins with explicit `JOIN`s; `DISTINCT ON (...)`; `INTERSECT ALL` and `EXCEPT ALL`; `GROUP BY ALL` / `ROLLUP` / `CUBE` / `GROUPING SETS`; `ORDER BY ALL`; table-valued functions other than `generate_series` and `unnest`, `TABLESAMPLE`, time-travel / `VERSION`, `PARTITION`, `JSON` paths, `WITH` hints, index directives, and `ONLY`/`*` inheritance modifiers in `FROM`; `SELECT *` / `t.*` in grouped queries; subqueries inside `CROSS JOIN` or non-`INNER`/`LEFT` `JOIN ON`; `FOR UPDATE` / `FOR SHARE` row locking. |
 | **Aggregates & Windows** | Window `FILTER (WHERE ...)`; `IGNORE NULLS` / `RESPECT NULLS`; named `WINDOW w AS (...)` clauses; `DISTINCT` inside window functions or `ARG_MIN`/`ARG_MAX`; `GROUPS` window frames; `NTILE`, `PERCENT_RANK`, `CUME_DIST`, `NTH_VALUE`, `STDDEV`, `VARIANCE`. |
 | **Expressions & Functions** | Date/time functions (`NOW`, `EXTRACT`, `DATE_TRUNC`); trigonometric/hyperbolic math functions (`SIN`, `COS`, `TAN`, etc.); string functions beyond `LOWER`/`UPPER`/`LENGTH`/`SUBSTRING`/`TRIM`/`CONCAT` (no `REPLACE`, `SPLIT_PART`, `POSITION`, `LPAD`/`RPAD`, regex `~`/`SIMILAR TO`); bitwise operators (`&`, `\|`, `^`, `<<`, `>>`); `?` / `:name` parameter placeholders (use `$1`, `$2`, ...); 3+ part compound identifiers (`schema.table.col`). |
-| **Transactions & `EXPLAIN`** | Nested transactions / `SAVEPOINT` / `RELEASE SAVEPOINT` / `ROLLBACK TO`; permanent DDL, permanent `TRUNCATE`, `VACUUM`, or `CHECKPOINT` inside an open transaction; `EXPLAIN ANALYZE`, `EXPLAIN VERBOSE`, `EXPLAIN QUERY PLAN`, `EXPLAIN ESTIMATE`, `EXPLAIN FORMAT ...`, `EXPLAIN (...)` options, and nested `EXPLAIN`. |
+| **Transactions & `EXPLAIN`** | Nested transactions / `SAVEPOINT` / `RELEASE SAVEPOINT` / `ROLLBACK TO`; permanent DDL, permanent `TRUNCATE`, `VACUUM`, or `CHECKPOINT` inside an open transaction; `EXPLAIN ANALYZE` of DML or DDL; `EXPLAIN VERBOSE`, `EXPLAIN QUERY PLAN`, `EXPLAIN ESTIMATE`, `EXPLAIN FORMAT ...`, `EXPLAIN (...)` options other than `ANALYZE`, and nested `EXPLAIN`. |
 | **Materialized Views** | Non-incremental constructs (`Error::ViewNotIncremental`): unbounded `ORDER BY` without `LIMIT`, `OFFSET` without `LIMIT`, `_row_id`, query parameters `$1`, scalar subqueries (`Join(Single)`), expression-position mark joins (`Join(Mark)`), `FULL OUTER JOIN`, aggregate `FILTER (WHERE ...)`, `ARG_MIN`/`ARG_MAX`, `ARRAY_AGG`/`STRING_AGG`, table functions (`generate_series`/`unnest`), non-deterministic functions (`random`/`setseed`), `REFRESH SYNC` depending on `REFRESH ASYNC`; manual `REFRESH MATERIALIZED VIEW` statement. |
 
 ---

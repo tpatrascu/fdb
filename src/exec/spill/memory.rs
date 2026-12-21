@@ -52,6 +52,8 @@ pub enum MemoryPressure {
 pub struct QueryMemoryAccount {
     used_bytes: AtomicUsize,
     peak_bytes: AtomicUsize,
+    /// High-water mark since the last [`Self::begin_window`] (`EXPLAIN ANALYZE` per stage).
+    window_peak_bytes: AtomicUsize,
 }
 
 impl QueryMemoryAccount {
@@ -69,6 +71,18 @@ impl QueryMemoryAccount {
         self.peak_bytes.load(Ordering::Relaxed)
     }
 
+    /// Restart the windowed high-water mark at the current usage. Stages run one at a
+    /// time, so a window around one stage measures that stage's peak.
+    pub fn begin_window(&self) {
+        self.window_peak_bytes
+            .store(self.used_bytes(), Ordering::Relaxed);
+    }
+
+    /// High-water mark since the last [`Self::begin_window`].
+    pub fn window_peak_bytes(&self) -> usize {
+        self.window_peak_bytes.load(Ordering::Relaxed)
+    }
+
     #[inline]
     fn add(&self, delta: usize) {
         if delta == 0 {
@@ -77,6 +91,8 @@ impl QueryMemoryAccount {
         let prev = self.used_bytes.fetch_add(delta, Ordering::AcqRel);
         let new_used = prev.saturating_add(delta);
         self.peak_bytes.fetch_max(new_used, Ordering::Relaxed);
+        self.window_peak_bytes
+            .fetch_max(new_used, Ordering::Relaxed);
     }
 
     #[inline]

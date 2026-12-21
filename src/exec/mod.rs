@@ -10,6 +10,7 @@ pub mod pipeline;
 pub(crate) mod profile;
 pub(crate) mod selection;
 pub mod spill;
+pub mod telemetry;
 pub mod vec_expr;
 pub mod xxh3;
 
@@ -232,6 +233,14 @@ pub struct ExecutionStats {
     pub recursive_inlj_rounds: u64,
     /// Adaptive recursive step rounds that probed the lazily built hash table (ENG-4).
     pub recursive_hash_rounds: u64,
+    /// Step rounds evaluated by recursive CTE groups, including each group's final round.
+    pub recursive_rounds: u64,
+    /// Rows of every nonempty recursive frontier, anchors included.
+    pub recursive_frontier_rows: u64,
+    /// Largest single recursive frontier.
+    pub recursive_max_frontier_rows: u64,
+    /// Loop-invariant breakers hoisted out of recursive steps and built (ENG-1).
+    pub recursive_invariant_builds: u64,
 }
 
 /// Thread-safe execution telemetry accumulator updated by parallel pipeline workers.
@@ -248,7 +257,13 @@ pub struct AtomicExecutionStats {
     ram_hash_builds: AtomicU64,
     recursive_inlj_rounds: AtomicU64,
     recursive_hash_rounds: AtomicU64,
+    recursive_rounds: AtomicU64,
+    recursive_frontier_rows: AtomicU64,
+    recursive_max_frontier_rows: AtomicU64,
+    recursive_invariant_builds: AtomicU64,
     query_mem: Arc<QueryMemoryAccount>,
+    progress: Arc<telemetry::ExecutionProgress>,
+    analyze: Option<Arc<telemetry::AnalyzeTelemetry>>,
 }
 
 impl Default for AtomicExecutionStats {
@@ -265,7 +280,13 @@ impl Default for AtomicExecutionStats {
             ram_hash_builds: AtomicU64::new(0),
             recursive_inlj_rounds: AtomicU64::new(0),
             recursive_hash_rounds: AtomicU64::new(0),
+            recursive_rounds: AtomicU64::new(0),
+            recursive_frontier_rows: AtomicU64::new(0),
+            recursive_max_frontier_rows: AtomicU64::new(0),
+            recursive_invariant_builds: AtomicU64::new(0),
             query_mem: Arc::new(QueryMemoryAccount::new()),
+            progress: Arc::default(),
+            analyze: None,
         }
     }
 }
@@ -284,8 +305,62 @@ impl AtomicExecutionStats {
             ram_hash_builds: AtomicU64::new(stats.ram_hash_builds),
             recursive_inlj_rounds: AtomicU64::new(stats.recursive_inlj_rounds),
             recursive_hash_rounds: AtomicU64::new(stats.recursive_hash_rounds),
+            recursive_rounds: AtomicU64::new(stats.recursive_rounds),
+            recursive_frontier_rows: AtomicU64::new(stats.recursive_frontier_rows),
+            recursive_max_frontier_rows: AtomicU64::new(stats.recursive_max_frontier_rows),
+            recursive_invariant_builds: AtomicU64::new(stats.recursive_invariant_builds),
             query_mem: Arc::new(QueryMemoryAccount::new()),
+            progress: Arc::default(),
+            analyze: None,
         }
+    }
+
+    /// Report recursion progress into `progress` (shared with a [`crate::CancelToken`]),
+    /// clearing whatever an earlier statement left there.
+    pub fn with_progress(mut self, progress: Arc<telemetry::ExecutionProgress>) -> Self {
+        progress.reset();
+        self.progress = progress;
+        self
+    }
+
+    /// Collect `EXPLAIN ANALYZE` stage telemetry into `analyze`.
+    pub fn with_analyze(mut self, analyze: Arc<telemetry::AnalyzeTelemetry>) -> Self {
+        self.analyze = Some(analyze);
+        self
+    }
+
+    /// Live recursion progress of this statement.
+    #[inline]
+    pub fn progress(&self) -> &Arc<telemetry::ExecutionProgress> {
+        &self.progress
+    }
+
+    /// `EXPLAIN ANALYZE` telemetry, when requested.
+    #[inline]
+    pub(crate) fn analyze(&self) -> Option<&Arc<telemetry::AnalyzeTelemetry>> {
+        self.analyze.as_ref()
+    }
+
+    /// Count one evaluated recursive step round.
+    #[inline]
+    pub(crate) fn record_recursive_step_round(&self) {
+        self.recursive_rounds.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Count one nonempty recursive frontier of `rows` rows.
+    #[inline]
+    pub(crate) fn record_recursive_frontier(&self, rows: u64) {
+        self.recursive_frontier_rows
+            .fetch_add(rows, Ordering::Relaxed);
+        self.recursive_max_frontier_rows
+            .fetch_max(rows, Ordering::Relaxed);
+    }
+
+    /// Count one hoisted loop-invariant breaker build (ENG-1).
+    #[inline]
+    pub(crate) fn record_invariant_build(&self) {
+        self.recursive_invariant_builds
+            .fetch_add(1, Ordering::Relaxed);
     }
 
     /// Borrow the per-query memory account tracked across all [`MemoryReservation`]s of this query.
@@ -378,6 +453,10 @@ impl AtomicExecutionStats {
             ram_hash_builds: self.ram_hash_builds.load(Ordering::Relaxed),
             recursive_inlj_rounds: self.recursive_inlj_rounds.load(Ordering::Relaxed),
             recursive_hash_rounds: self.recursive_hash_rounds.load(Ordering::Relaxed),
+            recursive_rounds: self.recursive_rounds.load(Ordering::Relaxed),
+            recursive_frontier_rows: self.recursive_frontier_rows.load(Ordering::Relaxed),
+            recursive_max_frontier_rows: self.recursive_max_frontier_rows.load(Ordering::Relaxed),
+            recursive_invariant_builds: self.recursive_invariant_builds.load(Ordering::Relaxed),
         }
     }
 }
@@ -1976,6 +2055,7 @@ mod tests {
                 ram_hash_builds: 0,
                 recursive_inlj_rounds: 2,
                 recursive_hash_rounds: 1,
+                ..ExecutionStats::default()
             }
         );
     }

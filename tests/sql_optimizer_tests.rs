@@ -224,7 +224,9 @@ fn explain_logical_golden_tests() {
         // 5. Concrete 3-way join ordering golden check: `big(100) ⋈ med(30) ⋈ small(3)`
         //    Written in suboptimal order `(big JOIN med) JOIN small`; DPccp must join `small`
         //    with `big` before `med` and place the smaller side on the right (build side) of
-        //    every Join node.
+        //    every Join node. `big.sk` spans 10 values and `small` holds 3 of them, so the
+        //    sampled NDVs (ENG-6) make `big ⋈ small` (~30 rows) more selective than
+        //    `big ⋈ med` (~100 rows).
         s.execute("CREATE TABLE big (id BIGINT PRIMARY KEY, mk BIGINT, sk BIGINT)")
             .unwrap();
         s.execute("CREATE TABLE med (id BIGINT PRIMARY KEY, k BIGINT, v BIGINT)")
@@ -235,7 +237,7 @@ fn explain_logical_golden_tests() {
             s.execute(&format!(
                 "INSERT INTO big VALUES ({i}, {}, {})",
                 (i % 30) + 1,
-                (i % 3) + 1
+                (i % 10) + 1
             ))
             .unwrap();
         }
@@ -2463,10 +2465,11 @@ fn explain_modifiers_and_nesting_rejected_regression() {
         for bad_sql in [
             "EXPLAIN LOGICAL EXPLAIN SELECT 1",
             "EXPLAIN EXPLAIN SELECT 1",
-            "EXPLAIN ANALYZE SELECT 1",
+            "EXPLAIN ANALYZE EXPLAIN SELECT 1",
             "EXPLAIN VERBOSE SELECT 1",
-            "EXPLAIN (ANALYZE) SELECT 1",
+            "EXPLAIN (ANALYZE, VERBOSE) SELECT 1",
             "EXPLAIN (FORMAT JSON) SELECT 1",
+            "EXPLAIN ANALYZE CREATE TABLE t (x BIGINT)",
         ] {
             let err = s.execute(bad_sql).unwrap_err();
             assert!(
@@ -2477,6 +2480,10 @@ fn explain_modifiers_and_nesting_rejected_regression() {
 
         assert!(s.execute("EXPLAIN SELECT 1").is_ok());
         assert!(s.execute("EXPLAIN LOGICAL SELECT 1").is_ok());
+        // ENG-10: `EXPLAIN ANALYZE` and `EXPLAIN (ANALYZE)` run the query.
+        assert!(s.execute("EXPLAIN ANALYZE SELECT 1").is_ok());
+        assert!(s.execute("EXPLAIN (ANALYZE) SELECT 1").is_ok());
+        assert!(s.execute("EXPLAIN (ANALYZE FALSE) SELECT 1").is_ok());
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -3731,4 +3738,136 @@ fn g1_right_and_full_outer_join_equivalence_rewrites_and_spill() {
         assert_eq!(db.spill_manager().active_file_count(), 0);
     }
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// Estimated rows of the first `EXPLAIN LOGICAL` line containing `needle`.
+fn est_of(plan: &str, needle: &str) -> f64 {
+    plan.lines()
+        .find(|l| l.contains(needle))
+        .and_then(parse_est_rows)
+        .unwrap_or_else(|| panic!("no `{needle}` line with est_rows:\n{plan}"))
+}
+
+#[test]
+fn eng6_column_ndv_and_heavy_hitter_statistics_drive_estimates() {
+    let dir = temp_dir("eng6_ndv");
+    {
+        let db = Arc::new(Database::open(&dir, DbConfig::default()).unwrap());
+        let mut s = SqlSession::new(Arc::clone(&db));
+        s.execute("CREATE TABLE e (src BIGINT NOT NULL, dst BIGINT NOT NULL)")
+            .unwrap();
+        // 50 edges leave hub 0, and 50 more leave 50 distinct vertices: NDV(src) = 51, and
+        // the heavy hitter holds half of the rows.
+        let values: Vec<String> = (0..50)
+            .map(|i| format!("(0, {i})"))
+            .chain((1..=50).map(|i| format!("({i}, {})", i + 100)))
+            .collect();
+        s.execute(&format!("INSERT INTO e VALUES {}", values.join(",")))
+            .unwrap();
+
+        // GROUP BY on one column is bounded by its NDV, not a fixed share of the input.
+        let plan = explain_logical(&mut s, "SELECT src, COUNT(*) FROM e GROUP BY src");
+        assert_eq!(est_of(&plan, "Aggregate"), 51.0, "{plan}");
+        let plan = explain_logical(&mut s, "SELECT DISTINCT dst FROM e");
+        assert_eq!(est_of(&plan, "Distinct"), 100.0, "{plan}");
+
+        // Self-join on the skewed key: the uniform estimate 100·100/51 ≈ 196 misses the hub,
+        // which alone matches 50·50 = 2500 pairs (the true size is 2550).
+        let sql = "SELECT a.dst, b.dst FROM e a JOIN e b ON a.src = b.src";
+        let plan = explain_logical(&mut s, sql);
+        assert_eq!(est_of(&plan, "Join [kind=Inner"), 2500.0, "{plan}");
+        assert_eq!(query_rows(s.execute(sql).unwrap()).len(), 2550);
+
+        // A pushed equality pins its column to a single value.
+        let plan = explain_logical(
+            &mut s,
+            "SELECT a.dst FROM e a JOIN e b ON a.src = b.src WHERE a.src = 7",
+        );
+        assert!(est_of(&plan, "Join [kind=Inner") <= 100.0, "{plan}");
+
+        // Statistics follow the data: after the table grows past the cache key, NDV is
+        // re-sampled.
+        let more: Vec<String> = (0..400).map(|i| format!("({}, 0)", 1000 + i)).collect();
+        s.execute(&format!("INSERT INTO e VALUES {}", more.join(",")))
+            .unwrap();
+        let plan = explain_logical(&mut s, "SELECT src, COUNT(*) FROM e GROUP BY src");
+        assert_eq!(est_of(&plan, "Aggregate"), 451.0, "{plan}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn eng6_recursive_cardinality_uses_domain_bounds_and_fanout() {
+    let dir = temp_dir("eng6_recursive");
+    {
+        let db = Arc::new(Database::open(&dir, DbConfig::default()).unwrap());
+        let mut s = SqlSession::new(Arc::clone(&db));
+        s.execute("CREATE TABLE edges (src BIGINT NOT NULL, dst BIGINT NOT NULL)")
+            .unwrap();
+        // A ring of 200 vertices plus chords: every vertex has out-degree 3.
+        let values: Vec<String> = (0..200)
+            .flat_map(|i| [1, 7, 50].map(|k| format!("({i}, {})", (i + k) % 200)))
+            .collect();
+        s.execute(&format!("INSERT INTO edges VALUES {}", values.join(",")))
+            .unwrap();
+
+        // Mode F UNION: fanout 3 over 8 rounds would give ~9841 rows, but `v` only takes the
+        // anchor's single value plus the 200 destinations.
+        let reach = "WITH RECURSIVE r(v) AS (SELECT CAST(0 AS BIGINT) UNION
+            SELECT e.dst FROM r JOIN edges e ON e.src = r.v) SELECT v FROM r";
+        let plan = explain_logical(&mut s, reach);
+        assert_eq!(est_of(&plan, "RecursiveOutput"), 201.0, "{plan}");
+
+        // Pairs are bounded by NDV(src) · NDV(dst) = 200 · 200 and by 8 rounds of growth
+        // from 600 anchor rows.
+        let plan = explain_logical(
+            &mut s,
+            "WITH RECURSIVE tc(a, b) AS (SELECT src, dst FROM edges UNION
+                SELECT x.a, y.b FROM tc x JOIN tc y ON x.b = y.a) SELECT a, b FROM tc",
+        );
+        let est = est_of(&plan, "RecursiveOutput");
+        assert!((600.0..=40_000.0).contains(&est), "{plan}");
+
+        // UNION ALL with a computed depth column: no domain bound, so the estimate follows
+        // the anchor and the step fanout. The step yields 100 · 600 / 200 = 300 rows for the
+        // assumed 100 input rows, a fanout of 3: 1 + 3 + ... + 3^8 = 9841.
+        let plan = explain_logical(
+            &mut s,
+            "WITH RECURSIVE w(v, d) AS (SELECT CAST(0 AS BIGINT), 0 UNION ALL
+                SELECT e.dst, w.d + 1 FROM w JOIN edges e ON e.src = w.v)
+             SELECT v, d FROM w",
+        );
+        let est = est_of(&plan, "RecursiveOutput");
+        assert!((9000.0..=10_000.0).contains(&est), "{plan}");
+        // A depth filter (selectivity 0.33) brings the fanout to about 1: about 9 rows.
+        let plan = explain_logical(
+            &mut s,
+            "WITH RECURSIVE w(v, d) AS (SELECT CAST(0 AS BIGINT), 0 UNION ALL
+                SELECT e.dst, w.d + 1 FROM w JOIN edges e ON e.src = w.v WHERE w.d < 3)
+             SELECT v, d FROM w",
+        );
+        let est = est_of(&plan, "RecursiveOutput");
+        assert!((8.0..=10.0).contains(&est), "{plan}");
+
+        // Mode I: bounded by the key's domain.
+        let plan = explain_logical(
+            &mut s,
+            "WITH RECURSIVE bfs(v, d) USING KEY (v) AS (SELECT CAST(0 AS BIGINT), 0 UNION
+                SELECT e.dst, MIN(b.d) + 1 FROM bfs b JOIN edges e ON e.src = b.v GROUP BY e.dst)
+             SELECT v, d FROM bfs",
+        );
+        assert!(est_of(&plan, "RecursiveOutput") <= 201.0, "{plan}");
+
+        // A mutually recursive member without anchors of its own still estimates rows.
+        let plan = explain_logical(
+            &mut s,
+            "WITH RECURSIVE
+                even(v) AS (SELECT CAST(0 AS BIGINT) UNION SELECT e.dst FROM odd o JOIN edges e ON e.src = o.v),
+                odd(v) AS (SELECT e.dst FROM even x JOIN edges e ON e.src = x.v)
+             SELECT v FROM odd",
+        );
+        let est = est_of(&plan, "RecursiveOutput");
+        assert!((1.0..=201.0).contains(&est), "{plan}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
 }

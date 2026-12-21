@@ -1341,6 +1341,7 @@ fn circuit_initializes_empty_ungrouped_agg_and_transitions_on_insert_delete() {
             g.nodes.len()
         ],
         dbsp_compat: vec![DbspCompat::Linear, DbspCompat::Stateful],
+        col_stats: Default::default(),
     };
 
     let mut circuit =

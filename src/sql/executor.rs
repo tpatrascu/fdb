@@ -20,6 +20,7 @@ use crate::exec::pipeline::plan::{
 };
 use crate::exec::pipeline::{ExecContext, PipelineBatchIter};
 use crate::exec::spill::MemoryManager;
+use crate::exec::telemetry::{ExecutionProgress, RecursionProgress};
 use crate::exec::{AtomicExecutionStats, ExecutionConfig, ExecutionStats};
 use crate::sql::SqlResult;
 use crate::sql::binder::{
@@ -38,6 +39,8 @@ use crate::types::{DataType, IndexId, RowId, TableId, TableSchema, Value};
 struct CancelState {
     flag: AtomicBool,
     registries: Mutex<Vec<Weak<crate::exec::pipeline::pressure::ReliefRegistry>>>,
+    /// Recursion progress of the stream this token was last handed to.
+    progress: Arc<ExecutionProgress>,
 }
 
 /// Cloneable cancellation handle for a running query.
@@ -87,6 +90,16 @@ impl CancelToken {
     /// Borrow the shared flag so it can be handed to [`ExecContext::new`].
     pub fn flag(&self) -> &AtomicBool {
         &self.0.flag
+    }
+
+    /// Recursion progress of the stream this token was last handed to: rounds completed and
+    /// frontier sizes so far. `None` until that stream starts a recursive CTE.
+    ///
+    /// A stream evaluates its recursive CTEs before the stream value is returned, so a token
+    /// passed to [`crate::sql::SqlSession::execute_stream_params_with_token`] is the way to
+    /// watch a long recursion from another thread while it runs.
+    pub fn progress(&self) -> Option<RecursionProgress> {
+        self.0.progress.recursion()
     }
 }
 
@@ -298,6 +311,12 @@ impl<'a> SqlBatchStream<'a> {
         self.stats.snapshot()
     }
 
+    /// Progress of the recursive CTE this stream evaluated most recently, or `None` when it
+    /// has none. See [`CancelToken::progress`] to watch it from another thread.
+    pub fn progress(&self) -> Option<RecursionProgress> {
+        self.stats.progress().recursion()
+    }
+
     /// Detached cancellation handle for this stream.
     ///
     /// The returned [`CancelToken`] is a clone of the stream's own token: it is `Send + Sync`,
@@ -480,6 +499,37 @@ fn execute_plan_inner(
         // --- Metadata / Explain ---
         PhysicalPlan::Explain(inner) => {
             let text = inner.explain();
+            let rows = text
+                .lines()
+                .map(|line| vec![Value::VarChar(line.to_string())])
+                .collect();
+            Ok(SqlResult::Query {
+                columns: vec![ColumnMeta::new("QUERY PLAN", DataType::VarChar, false)],
+                rows,
+            })
+        }
+        PhysicalPlan::ExplainAnalyze(inner) => {
+            let PhysicalPlan::Query { plan: pipe, .. } = inner.as_ref() else {
+                return Err(Error::SqlExec(
+                    "internal error: EXPLAIN ANALYZE of a non-query plan".into(),
+                ));
+            };
+            let text = match active_txn.as_ref() {
+                Some(txn) => explain_analyze(db, txn, settings, pipe, params, last_stats)?,
+                None => {
+                    let guard = ReadOnlyGuard::new(begin_session_txn(db, temp));
+                    let text = explain_analyze(
+                        db,
+                        guard.require_txn()?,
+                        settings,
+                        pipe,
+                        params,
+                        last_stats,
+                    )?;
+                    guard.finish()?;
+                    text
+                }
+            };
             let rows = text
                 .lines()
                 .map(|line| vec![Value::VarChar(line.to_string())])
@@ -1494,7 +1544,8 @@ pub(crate) fn execute_session_stream<'a>(
                 Some(t) => StreamTxn::Borrowed(t),
                 None => StreamTxn::Owned(Box::new(ReadOnlyGuard::new(begin_session_txn(db, temp)))),
             };
-            let stats = AtomicExecutionStats::default();
+            let stats =
+                AtomicExecutionStats::default().with_progress(Arc::clone(&cancel.0.progress));
             let inner = {
                 let query_id = db.spill_manager().alloc_query_id();
                 let ctx = ExecContext::new_with_session(
@@ -1600,6 +1651,7 @@ pub(crate) fn execute_session_stream<'a>(
             })
         }
         PhysicalPlan::Explain(_)
+        | PhysicalPlan::ExplainAnalyze(_)
         | PhysicalPlan::ExplainText(_)
         | PhysicalPlan::ShowTables
         | PhysicalPlan::DescribeTable { .. }
@@ -1655,6 +1707,65 @@ fn nullable_schema_from_metas(columns: &[ColumnMeta]) -> SchemaRef {
         .map(|c| Field::new(&c.name, c.data_type.to_arrow_type(), true))
         .collect();
     Arc::new(Schema::new(fields))
+}
+
+/// Run `plan` to completion, discarding its rows, and render it with the measurements.
+fn explain_analyze(
+    db: &Database,
+    txn: &OwnedTransaction,
+    settings: &SessionSettings,
+    plan: &PipelinePlan,
+    params: &[Value],
+    last_stats: &mut ExecutionStats,
+) -> Result<String> {
+    let telemetry = Arc::new(crate::exec::telemetry::AnalyzeTelemetry::default());
+    let stats = AtomicExecutionStats::default().with_analyze(Arc::clone(&telemetry));
+    let cancelled = AtomicBool::new(false);
+    let exec_config = settings.effective_exec_config(&db.config().exec);
+    let memory = settings.effective_memory_manager(db.memory_manager(), &db.config().exec);
+    let query_id = db.spill_manager().alloc_query_id();
+    let ctx = ExecContext::new_with_session(
+        db,
+        txn,
+        params,
+        &exec_config,
+        &stats,
+        &cancelled,
+        query_id,
+        memory,
+        settings.exec_settings(),
+    );
+    let started = std::time::Instant::now();
+    crate::exec::pipeline::plan::execute_pipeline_plan_analyzed(plan, &ctx)?;
+    let elapsed = started.elapsed();
+    drop(ctx);
+    let snap = stats.snapshot();
+    *last_stats = snap;
+    let mut text = String::new();
+    plan.fmt_explain_with_telemetry(&mut text, 0, Some(&telemetry));
+    if !text.ends_with('\n') {
+        text.push('\n');
+    }
+    text.push_str(&format!(
+        "Execution: time={:.3} ms, rows_scanned={}, peak_mem={} B, spill={} B, spill_files={}",
+        elapsed.as_secs_f64() * 1e3,
+        snap.rows_scanned,
+        snap.peak_memory_bytes,
+        snap.bytes_spilled,
+        snap.spill_files_created,
+    ));
+    if snap.recursive_rounds > 0 || snap.recursive_frontier_rows > 0 {
+        text.push_str(&format!(
+            "\nRecursion totals: rounds={}, frontier_rows={}, max_frontier={}, invariant_builds={}, index_rounds={}, hash_rounds={}",
+            snap.recursive_rounds,
+            snap.recursive_frontier_rows,
+            snap.recursive_max_frontier_rows,
+            snap.recursive_invariant_builds,
+            snap.recursive_inlj_rounds,
+            snap.recursive_hash_rounds,
+        ));
+    }
+    Ok(text)
 }
 
 fn run_pipeline_to_rows(

@@ -555,6 +555,7 @@ mod tests {
                 ],
                 col_types: vec![DataType::Int64, DataType::VarChar],
                 col_nullable: vec![false, false],
+                col_stats: Vec::new(),
             },
         );
 
@@ -593,6 +594,7 @@ mod tests {
                 }],
                 col_types: vec![DataType::Int64],
                 col_nullable: vec![false],
+                col_stats: Vec::new(),
             },
         );
 
@@ -704,6 +706,7 @@ mod tests {
                 }],
                 col_types: vec![DataType::Int64, DataType::Int64],
                 col_nullable: vec![true, true],
+                col_stats: Vec::new(),
             },
         );
 
@@ -898,6 +901,7 @@ mod tests {
                 ],
                 col_types: vec![DataType::Int64, DataType::Int64, DataType::Int64],
                 col_nullable: vec![false, false, false],
+                col_stats: Vec::new(),
             },
         );
 

@@ -1357,6 +1357,21 @@ pub struct PlanStats {
     pub est_row_bytes: usize,
 }
 
+/// Value distribution of one plan column (ENG-6), recorded by the node that defines the
+/// column. Consumers cap `ndv` at their own row estimate.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ColumnEstimate {
+    /// Estimated distinct non-NULL values.
+    pub ndv: f64,
+    /// Share of rows holding the most frequent value (heavy hitter), `0.0` when unknown.
+    pub max_freq: f64,
+    /// Base-table column the values come from, unchanged. Two join keys with the same origin
+    /// share their heavy hitters.
+    pub origin: Option<(TableId, usize)>,
+    /// Values read back from a recursive CTE's own relation: they add nothing to its domain.
+    pub recursive: bool,
+}
+
 /// How a plan node behaves under incremental (DBSP) maintenance.
 ///
 /// Computed by `opt::stats::compute_meta` and actively enforced by
@@ -1379,6 +1394,8 @@ pub struct PlanMeta {
     pub stats: Vec<PlanStats>,
     /// Per-node DBSP compatibility classification enforced by `validate_dbsp_plan`.
     pub dbsp_compat: Vec<DbspCompat>,
+    /// Column statistics by defining column (ENG-6).
+    pub col_stats: BTreeMap<ColId, ColumnEstimate>,
 }
 
 #[derive(Debug, Clone)]

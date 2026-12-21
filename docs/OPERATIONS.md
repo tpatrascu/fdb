@@ -60,7 +60,8 @@ Embedded Rust applications inspect the full telemetry surface through [`Database
 | `Database::hint_sweeper_stats()` | [`HintSweeperStats`](../src/mvcc/hint_sweeper.rs) | Pages inspected/hinted by source (quiet read, vacuum, background, explicit) and skipped busy pages. |
 | `Database::last_recovery()` | `Option<&RecoveryResult>` ([`recovery.rs`](../src/wal/recovery.rs)) | Crash-recovery summary from `Database::open` (`replayed_records`, `undone_txns`, `truncated_corrupt_tail`, recovered watermarks). `None` for a newly created database. |
 | `Database::spill_manager()` | `&Arc<SpillManager>` ([`manager.rs`](../src/exec/spill/manager.rs)) | Process-lifetime spill telemetry: `active_file_count()`, `total_files_created()`, `total_bytes_spilled()`, and `dir()`. |
-| `SqlSession::last_exec_stats()` | `Option<ExecutionStats>` ([`exec/mod.rs`](../src/exec/mod.rs)) | Per-query `rows_scanned`, `batches_processed`, `pipelines_executed`, `peak_memory_bytes`, `bytes_spilled`, and `spill_files_created`. |
+| `SqlSession::last_exec_stats()` | `ExecutionStats` ([`exec/mod.rs`](../src/exec/mod.rs)) | Per-query `rows_scanned`, `batches_processed`, `pipelines_executed`, `peak_memory_bytes`, `bytes_spilled`, `spill_files_created`, and the recursion counters (`recursive_rounds`, `recursive_frontier_rows`, `recursive_max_frontier_rows`, `recursive_invariant_builds`, `recursive_inlj_rounds`, `recursive_hash_rounds`). `EXPLAIN ANALYZE` prints them with per-pipeline rows, time, spill and peak memory. |
+| `SqlBatchStream::progress()`, `CancelToken::progress()` | `Option<RecursionProgress>` ([`exec/telemetry.rs`](../src/exec/telemetry.rs)) | The running recursion's CTE name, completed rounds, current frontier rows and cumulative rows, updated after every round. |
 
 ### Interpreting key operational signals
 

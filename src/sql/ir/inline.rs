@@ -16,9 +16,10 @@ pub(crate) fn inline_single_view_scan(
         .nodes
         .iter()
         .flat_map(|n| match n {
-            RelNode::RecursiveGroup { members } => {
-                members.iter().map(|m| m.cte_id.0.saturating_add(1)).collect()
-            }
+            RelNode::RecursiveGroup { members } => members
+                .iter()
+                .map(|m| m.cte_id.0.saturating_add(1))
+                .collect(),
             RelNode::RecursiveOutput { cte_id, .. } | RelNode::RecursiveSelfRef { cte_id, .. } => {
                 vec![cte_id.0.saturating_add(1)]
             }

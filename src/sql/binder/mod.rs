@@ -203,8 +203,31 @@ fn bind_statement_with_ctas(
             format,
             options,
         } => {
-            if analyze {
-                return Err(Error::SqlPlan("EXPLAIN ANALYZE is not supported".into()));
+            // `EXPLAIN (ANALYZE [TRUE | FALSE]) ...` is the parenthesized form of `ANALYZE`.
+            let mut analyze = analyze;
+            for opt in options.iter().flatten() {
+                if !opt.name.value.eq_ignore_ascii_case("analyze") {
+                    return Err(Error::SqlPlan(format!(
+                        "EXPLAIN option {} is not supported",
+                        opt.name.value.to_uppercase()
+                    )));
+                }
+                analyze = match &opt.arg {
+                    None => true,
+                    Some(ast::Expr::Value(v)) => match &v.value {
+                        ast::Value::Boolean(b) => *b,
+                        _ => {
+                            return Err(Error::SqlPlan(
+                                "EXPLAIN option ANALYZE takes TRUE or FALSE".into(),
+                            ));
+                        }
+                    },
+                    Some(_) => {
+                        return Err(Error::SqlPlan(
+                            "EXPLAIN option ANALYZE takes TRUE or FALSE".into(),
+                        ));
+                    }
+                };
             }
             if verbose {
                 return Err(Error::SqlPlan("EXPLAIN VERBOSE is not supported".into()));
@@ -220,17 +243,16 @@ fn bind_statement_with_ctas(
                     "EXPLAIN FORMAT {fmt} is not supported"
                 )));
             }
-            if options.as_ref().is_some_and(|opts| !opts.is_empty()) {
-                return Err(Error::SqlPlan(
-                    "EXPLAIN (...) options are not supported".into(),
-                ));
-            }
             let inner = bind_statement_with_ctas(db, *statement, ctas_aliases, keys)?;
             if matches!(inner, BoundStatement::Explain { .. }) {
                 return Err(Error::SqlPlan("nested EXPLAIN is not supported".into()));
             }
             Ok(BoundStatement::Explain {
-                mode: ExplainMode::Physical,
+                mode: if analyze {
+                    ExplainMode::Analyze
+                } else {
+                    ExplainMode::Physical
+                },
                 statement: Box::new(inner),
             })
         }

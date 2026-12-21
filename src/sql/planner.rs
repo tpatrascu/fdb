@@ -19,8 +19,8 @@ use crate::exec::pipeline::plan::{
     StreamingStageDesc,
 };
 use crate::exec::pipeline::recursive::{
-    AdaptiveStepDesc, MultiRowIndexSpec, RecMemberDriverDesc, RecursiveGroupDriverDesc,
-    StepExternalSpool, StepVariantDesc,
+    AdaptiveInnerTable, AdaptiveStepDesc, MultiRowIndexSpec, RecMemberDriverDesc,
+    RecursiveGroupDriverDesc, StepExternalSpool, StepVariantDesc,
 };
 use crate::exec::pipeline::sort::SortKeySpec;
 use crate::exec::pipeline::window::VecWindowFunc;
@@ -297,6 +297,9 @@ pub enum PhysicalPlan {
         key: Option<crate::sql::settings::SettingKey>,
     },
     Explain(Box<PhysicalPlan>),
+    /// `EXPLAIN ANALYZE` of a [`PhysicalPlan::Query`]: run it, then render its plan with
+    /// per-stage measurements and recursion statistics.
+    ExplainAnalyze(Box<PhysicalPlan>),
     /// Pre-formatted `EXPLAIN LOGICAL` output.
     ExplainText(String),
 }
@@ -575,6 +578,26 @@ fn plan_stmt_inner(
                     index_stamps,
                 )?;
                 Ok(PhysicalPlan::Explain(Box::new(p)))
+            }
+            ExplainMode::Analyze => {
+                if !matches!(*statement, BoundStatement::Query(_)) {
+                    return Err(Error::SqlPlan(
+                        "EXPLAIN ANALYZE supports only queries (SELECT, VALUES, WITH)".into(),
+                    ));
+                }
+                let p = plan_stmt_inner(
+                    db,
+                    *statement,
+                    optimize_enabled,
+                    stamps,
+                    view_stamps,
+                    index_stamps,
+                )?;
+                match p {
+                    PhysicalPlan::Query { .. } => Ok(PhysicalPlan::ExplainAnalyze(Box::new(p))),
+                    // A primary-key point lookup runs no pipeline worth measuring.
+                    other => Ok(PhysicalPlan::Explain(Box::new(other))),
+                }
             }
             ExplainMode::Logical => match *statement {
                 BoundStatement::Query(q) => {
@@ -949,7 +972,9 @@ struct PhysicalLowerer<'a> {
     /// through a materialized outer spool.
     adaptive_scans: BTreeSet<NodeId>,
     /// Tables probed by `IndexNestedLoopJoin`s emitted under [`AdaptiveLowering::Index`].
-    index_join_tables: Vec<(TableId, String)>,
+    index_join_tables: Vec<AdaptiveInnerTable>,
+    /// Table column ordinals of the index prefix bound by the last `try_build_inlj` success.
+    last_inlj_key_columns: Vec<usize>,
 }
 
 /// Lowering mode of a recursive step template (ENG-4 adaptive frontier expansion).
@@ -1003,6 +1028,7 @@ fn lower_graph_to_pipeline_plan(
         adaptive_mode: AdaptiveLowering::Off,
         adaptive_scans: BTreeSet::new(),
         index_join_tables: Vec::new(),
+        last_inlj_key_columns: Vec::new(),
     };
 
     // Materialize shared DAG nodes (`ref_count > 1`, excluding root, self-dependent step
@@ -2179,7 +2205,7 @@ impl<'a> PhysicalLowerer<'a> {
         label: String,
         multi_row_indexes: &mut Vec<MultiRowIndexSpec>,
         shared_hoist_registry: &mut HashMap<HoistSignature, usize>,
-    ) -> Result<(StepVariantDesc, Vec<(TableId, String)>)> {
+    ) -> Result<(StepVariantDesc, Vec<AdaptiveInnerTable>)> {
         let m = &group.members[m_idx];
         let target_schema = group.member_descs[m_idx].schema.clone();
         let step_root = branch_split.step_root;
@@ -2262,6 +2288,7 @@ impl<'a> PhysicalLowerer<'a> {
             adaptive_mode: mode,
             adaptive_scans: adaptive_scans.clone(),
             index_join_tables: Vec::new(),
+            last_inlj_key_columns: Vec::new(),
         };
         let (mut step_final, step_cols) = step_lowerer.lower_node(step_root, None)?;
         let step_expected = &self.schemas[step_root.0 as usize];
@@ -2631,9 +2658,16 @@ impl<'a> PhysicalLowerer<'a> {
                     table_name,
                     ..
                 } = self.graph.node(right)
-                    && !self.index_join_tables.iter().any(|(t, _)| t == table_id)
+                    && !self
+                        .index_join_tables
+                        .iter()
+                        .any(|t| t.table_id == *table_id)
                 {
-                    self.index_join_tables.push((*table_id, table_name.clone()));
+                    self.index_join_tables.push(AdaptiveInnerTable {
+                        table_id: *table_id,
+                        name: table_name.clone(),
+                        key_columns: std::mem::take(&mut self.last_inlj_key_columns),
+                    });
                 }
                 return Ok((l_stage, out_cols));
             }
@@ -3110,6 +3144,7 @@ impl<'a> PhysicalLowerer<'a> {
             index_id: IndexId,
             index_name: String,
             key_col_types: Vec<DataType>,
+            key_columns: Vec<usize>,
             probe_exprs: Vec<BoundExpr>,
         }
         let mut best: Option<Cand> = None;
@@ -3145,6 +3180,7 @@ impl<'a> PhysicalLowerer<'a> {
                     score,
                     index_id: idx.index_id,
                     index_name: idx.name.clone(),
+                    key_columns: idx.column_indices[..probe_exprs.len()].to_vec(),
                     key_col_types,
                     probe_exprs,
                 });
@@ -3156,6 +3192,7 @@ impl<'a> PhysicalLowerer<'a> {
         };
 
         push_index_stamp(self.index_stamps, cand.index_id, *right_table_id);
+        self.last_inlj_key_columns = cand.key_columns.clone();
 
         // Build compact right fetch layout `[_row_id?][right_projection...]`.
         let mut right_projection = Vec::new();
@@ -4220,6 +4257,10 @@ impl PhysicalPlan {
             }
             PhysicalPlan::Explain(inner) => {
                 let _ = writeln!(out, "{pad}Explain");
+                inner.fmt_explain(out, indent + 1);
+            }
+            PhysicalPlan::ExplainAnalyze(inner) => {
+                let _ = writeln!(out, "{pad}ExplainAnalyze");
                 inner.fmt_explain(out, indent + 1);
             }
             PhysicalPlan::ExplainText(text) => {

@@ -3,6 +3,8 @@ use super::*;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExplainMode {
     Physical,
+    /// `EXPLAIN ANALYZE`: run the query and annotate the physical plan with measurements.
+    Analyze,
     Logical,
     Dbsp,
 }
@@ -1132,7 +1134,7 @@ pub enum BoundCte {
     NonRecursive {
         id: CteId,
         name: String,
-        query: BoundQuery,
+        query: Box<BoundQuery>,
     },
     RecursiveGroup(BoundRecursiveGroup),
 }
@@ -1370,9 +1372,7 @@ impl BoundCte {
 impl BoundQuery {
     pub fn references_outer_depth(&self, depth: usize) -> bool {
         crate::stack::guarded(|| {
-            self.ctes
-                .iter()
-                .any(|c| c.references_outer_depth(depth))
+            self.ctes.iter().any(|c| c.references_outer_depth(depth))
                 || self.body.references_outer_depth(depth)
                 || self
                     .order_by
@@ -1383,9 +1383,7 @@ impl BoundQuery {
 
     pub fn references_outer_ge(&self, min_depth: usize) -> bool {
         crate::stack::guarded(|| {
-            self.ctes
-                .iter()
-                .any(|c| c.references_outer_ge(min_depth))
+            self.ctes.iter().any(|c| c.references_outer_ge(min_depth))
                 || self.body.references_outer_ge(min_depth)
                 || self
                     .order_by

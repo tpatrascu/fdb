@@ -594,6 +594,27 @@ impl<'a> SessionCatalog<'a> {
         }
         self.db.estimate_index_range(id, lower, upper)
     }
+    pub fn sample_table_rows(
+        &self,
+        id: TableId,
+        max_leaves: usize,
+    ) -> Result<Vec<Vec<crate::types::Value>>> {
+        if id.is_temp()
+            && let Some(t) = self.temp
+        {
+            return btree::sample_table_rows(&t.bp, t.table(id)?.as_ref(), max_leaves);
+        }
+        self.db.sample_table_rows(id, max_leaves)
+    }
+    pub fn table_stats_epoch(&self, id: TableId) -> Result<(u32, u64)> {
+        if id.is_temp()
+            && let Some(t) = self.temp
+        {
+            let handle = t.table(id)?;
+            return Ok((handle.schema_snapshot().version, handle.smo_epoch()));
+        }
+        self.db.table_stats_epoch(id)
+    }
     pub fn estimate_index_ndv(&self, id: IndexId, types: &[DataType]) -> Result<(f64, f64)> {
         if id.is_temp()
             && let Some(t) = self.temp

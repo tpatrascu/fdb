@@ -84,7 +84,12 @@ fn bind_query_ctx_inner(
                     vec![std::collections::BTreeSet::new(); m];
                 for (idx, cte) in with.cte_tables.iter().enumerate() {
                     let mut shadowed = std::collections::HashSet::new();
-                    collect_cte_refs_in_query(&cte.query, &name_to_idx, &mut shadowed, &mut deps[idx]);
+                    collect_cte_refs_in_query(
+                        &cte.query,
+                        &name_to_idx,
+                        &mut shadowed,
+                        &mut deps[idx],
+                    );
                 }
 
                 let sccs = tarjan_scc(m, &deps);
@@ -123,7 +128,7 @@ fn bind_query_ctx_inner(
                         ctes.push(BoundCte::NonRecursive {
                             id,
                             name: cte_name.clone(),
-                            query: bound,
+                            query: Box::new(bound),
                         });
                     } else {
                         let group = bind_recursive_group(
@@ -172,7 +177,7 @@ fn bind_query_ctx_inner(
                     ctes.push(BoundCte::NonRecursive {
                         id,
                         name: cte_name,
-                        query: bound_cte_query,
+                        query: Box::new(bound_cte_query),
                     });
                 }
             }
@@ -336,7 +341,8 @@ fn collect_cte_refs_in_set_expr(
             }
             for item in &sel.projection {
                 match item {
-                    ast::SelectItem::UnnamedExpr(e) | ast::SelectItem::ExprWithAlias { expr: e, .. } => {
+                    ast::SelectItem::UnnamedExpr(e)
+                    | ast::SelectItem::ExprWithAlias { expr: e, .. } => {
                         collect_cte_refs_in_expr(e, target_names, shadowed, out);
                     }
                     _ => {}
@@ -424,7 +430,12 @@ fn collect_cte_refs_in_table_factor(
         ast::TableFactor::NestedJoin {
             table_with_joins, ..
         } => {
-            collect_cte_refs_in_table_factor(&table_with_joins.relation, target_names, shadowed, out);
+            collect_cte_refs_in_table_factor(
+                &table_with_joins.relation,
+                target_names,
+                shadowed,
+                out,
+            );
             for j in &table_with_joins.joins {
                 collect_cte_refs_in_table_factor(&j.relation, target_names, shadowed, out);
             }
@@ -587,14 +598,15 @@ fn bind_cycle_spec(
                     "CYCLE mark and default values cannot be NULL".into(),
                 ));
             }
-            let mark_ty = unify_branch_types([value_data_type(&raw_mark), value_data_type(&raw_def)])
-                .ok_or_else(|| {
-                    Error::SqlPlan(format!(
-                        "CYCLE mark value type {} and default value type {} are incompatible",
-                        raw_mark.type_name(),
-                        raw_def.type_name()
-                    ))
-                })?;
+            let mark_ty =
+                unify_branch_types([value_data_type(&raw_mark), value_data_type(&raw_def)])
+                    .ok_or_else(|| {
+                        Error::SqlPlan(format!(
+                            "CYCLE mark value type {} and default value type {} are incompatible",
+                            raw_mark.type_name(),
+                            raw_def.type_name()
+                        ))
+                    })?;
             let coerced_mark = coerce_value(raw_mark, mark_ty)?;
             let coerced_def = coerce_value(raw_def, mark_ty)?;
             if matches!(
@@ -1057,7 +1069,10 @@ fn build_member_mode(
     }
 }
 
-fn expr_refs_recursive_group(expr: &HirExpr, group_ids: &std::collections::BTreeSet<CteId>) -> bool {
+fn expr_refs_recursive_group(
+    expr: &HirExpr,
+    group_ids: &std::collections::BTreeSet<CteId>,
+) -> bool {
     match expr {
         HirExpr::ColumnRef { .. }
         | HirExpr::Param { .. }
@@ -1151,7 +1166,9 @@ fn query_refs_recursive_group(
     q: &BoundQuery,
     group_ids: &std::collections::BTreeSet<CteId>,
 ) -> bool {
-    q.ctes.iter().any(|c| cte_refs_recursive_group(c, group_ids))
+    q.ctes
+        .iter()
+        .any(|c| cte_refs_recursive_group(c, group_ids))
         || set_expr_refs_recursive_group(&q.body, group_ids)
         || q.order_by
             .iter()
@@ -1176,9 +1193,7 @@ fn set_expr_refs_recursive_group(
                             return true;
                         }
                         BoundSource::TableFunc { args, .. }
-                            if args
-                                .iter()
-                                .any(|e| expr_refs_recursive_group(e, group_ids)) =>
+                            if args.iter().any(|e| expr_refs_recursive_group(e, group_ids)) =>
                         {
                             return true;
                         }
@@ -1356,10 +1371,7 @@ fn validate_recursive_step_select(
                 validate_recursive_step_query(sub, group_ids, cte_name, distinct)
             }
             BoundSource::TableFunc { args, .. } => {
-                if args
-                    .iter()
-                    .any(|e| expr_refs_recursive_group(e, group_ids))
-                {
+                if args.iter().any(|e| expr_refs_recursive_group(e, group_ids)) {
                     return Err(Error::SqlPlan(format!(
                         "recursive self-reference '{cte_name}' is not supported inside a table function argument"
                     )));

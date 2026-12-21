@@ -22,6 +22,13 @@ pub(crate) fn parse_session(db: &SessionCatalog<'_>, sql: &str) -> Result<BoundS
     {
         return Err(Error::SqlPlan("nested EXPLAIN is not supported".into()));
     }
+    if significant.len() >= 3
+        && is_unquoted_kw(significant[0], "explain")
+        && is_unquoted_kw(significant[1], "analyze")
+        && is_unquoted_kw(significant[2], "explain")
+    {
+        return Err(Error::SqlPlan("nested EXPLAIN is not supported".into()));
+    }
 
     if significant.len() >= 2
         && matches!(significant[0], Token::Word(w) if w.quote_style.is_none() && w.value.eq_ignore_ascii_case("explain"))
@@ -1251,7 +1258,9 @@ type SpannedTokens = Vec<sqlparser::tokenizer::TokenWithSpan>;
 
 fn parse_single_expr_tokens(tokens: SpannedTokens, ctx_label: &str) -> Result<AstExpr> {
     if tokens.is_empty() {
-        return Err(Error::SqlParse(format!("expected expression for {ctx_label}")));
+        return Err(Error::SqlParse(format!(
+            "expected expression for {ctx_label}"
+        )));
     }
     let mut parser = Parser::new(&PostgreSqlDialect {})
         .with_recursion_limit(128)
@@ -1384,9 +1393,7 @@ fn preprocess_cte_extensions(mut tokens: SpannedTokens) -> Result<(SpannedTokens
                     ));
                 }
                 if !kw(pos, "set") {
-                    return Err(Error::SqlParse(
-                        "expected SET after CYCLE column".into(),
-                    ));
+                    return Err(Error::SqlParse("expected SET after CYCLE column".into()));
                 }
                 pos += 1;
                 let mark_col = parse_pg_ident(tok(pos).ok_or_else(|| {

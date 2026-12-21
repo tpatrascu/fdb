@@ -501,6 +501,38 @@ pub fn split_table_morsels(
     }
 }
 
+/// Rows of up to `max_leaves` PAX leaves spread over the table's `RowId` range, for optimizer
+/// statistics (ENG-6). Slots whose version was deleted or superseded are skipped. The rows are
+/// not checked against any snapshot, so they may include uncommitted inserts: statistics are
+/// estimates, never results.
+pub(crate) fn sample_table_rows(
+    bp: &BufferPool,
+    table: &TableHandle,
+    max_leaves: usize,
+) -> Result<Vec<Vec<Value>>> {
+    let plan = split_table_morsels(bp, table, RowId(0)..RowId(u64::MAX), max_leaves)?;
+    let _smo = table.smo_lock.read().unwrap();
+    let schema = table.schema_snapshot();
+    let overflow = bp.overflow_store();
+    let mut leaves = HashSet::new();
+    let mut rows = Vec::new();
+    for morsel in plan.morsels.iter().take(max_leaves.max(1)) {
+        let (leaf_id, _) = descend_to_leaf(bp, table, morsel.start)?;
+        if !leaves.insert(leaf_id) {
+            continue;
+        }
+        let guard = bp.fetch_read(leaf_id)?;
+        let leaf = PaxLeafRef::new(&guard)?;
+        let xmaxs = leaf.xmaxs();
+        for slot in 0..leaf.slot_capacity() {
+            if leaf.is_occupied(slot) && xmaxs.get(slot).is_some_and(|&x| x == 0) {
+                rows.push(leaf.read_row(&schema, slot, None, &overflow)?);
+            }
+        }
+    }
+    Ok(rows)
+}
+
 /// Point read by `RowId` with optional column projection.
 pub fn point_get(
     bp: &BufferPool,

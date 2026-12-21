@@ -1,7 +1,8 @@
 //! Lightweight table statistics, cardinality/selectivity estimation, unique-key propagation,
 //! and DBSP compatibility classification (`PlanMeta`).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::Arc;
 
 use crate::db::Database;
 use crate::error::Result;
@@ -10,9 +11,10 @@ use crate::sql::binder::{AggKind, JoinKind};
 use crate::sql::expr::{BinaryOp, BoundExpr};
 use crate::sql::ir::lower::collect_subtree_col_refs;
 use crate::sql::ir::{
-    ColId, DbspCompat, MirExpr, NodeId, PlanGraph, PlanMeta, PlanStats, RelNode, TableColRef,
+    ColId, ColumnEstimate, DbspCompat, MirExpr, NodeId, PlanGraph, PlanMeta, PlanStats, RecMember,
+    RecursiveMode, RelNode, TableColRef,
 };
-use crate::types::{DataType, IndexDef, RowId, TableId};
+use crate::types::{DataType, IndexDef, RowId, TableId, TableSchema, Value};
 
 /// Lightweight catalog & row-count metadata for a base table (zero leaf I/O for B+ trees of height >= 2).
 #[derive(Debug, Clone)]
@@ -26,6 +28,85 @@ pub struct TableStats {
     pub indexes: Vec<IndexDef>,
     pub col_types: Vec<DataType>,
     pub col_nullable: Vec<bool>,
+    /// Per-column distributions (ENG-6), by table column. Empty when not sampled.
+    pub col_stats: Vec<ColumnStats>,
+}
+
+/// Sampled distribution of one table column (ENG-6).
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct ColumnStats {
+    /// Estimated distinct non-NULL values. `None` for an empty table.
+    pub ndv: Option<f64>,
+    /// Share of rows holding the most frequent non-NULL value. `None` without non-NULL rows.
+    pub max_freq: Option<f64>,
+    /// Share of NULL rows.
+    pub null_frac: f64,
+}
+
+/// PAX leaves sampled per table for column statistics, spread over the `RowId` range.
+pub const STATS_SAMPLE_LEAVES: usize = 8;
+
+/// Step rounds of a recursive CTE assumed by its cardinality estimate (ENG-6).
+pub const RECURSION_ESTIMATE_DEPTH: i32 = 8;
+
+/// Rows assumed for each recursive self-reference while estimating a step's fanout.
+const SELF_REF_EST_ROWS: f64 = 100.0;
+
+/// Column distributions of a sample of `est_rows` rows.
+///
+/// Distinct values scale with the Guaranteed-Error Estimator of Charikar et al.:
+/// `sqrt(N / n) · f1 + (d − f1)`, where `d` values were seen and `f1` of them once. A sample
+/// covering the whole table is exact.
+pub fn column_stats_from_sample(
+    rows: &[Vec<Value>],
+    columns: usize,
+    est_rows: f64,
+) -> Vec<ColumnStats> {
+    let n = rows.len();
+    let mut out = Vec::with_capacity(columns);
+    let mut buf = Vec::new();
+    for c in 0..columns {
+        if n == 0 {
+            out.push(ColumnStats::default());
+            continue;
+        }
+        let mut counts: HashMap<Vec<u8>, u64> = HashMap::new();
+        let mut nulls = 0usize;
+        for row in rows {
+            let v = row.get(c).unwrap_or(&Value::Null);
+            buf.clear();
+            if !crate::exec::join_core::encode_join_key_value(v, false, &mut buf, true) {
+                nulls += 1;
+                continue;
+            }
+            *counts.entry(buf.clone()).or_default() += 1;
+        }
+        let non_null = n - nulls;
+        let null_frac = nulls as f64 / n as f64;
+        if non_null == 0 {
+            out.push(ColumnStats {
+                ndv: Some(0.0),
+                max_freq: None,
+                null_frac,
+            });
+            continue;
+        }
+        let d = counts.len() as f64;
+        let f1 = counts.values().filter(|&&k| k == 1).count() as f64;
+        let max_count = counts.values().copied().max().unwrap_or(0) as f64;
+        let total = (est_rows * (1.0 - null_frac)).max(non_null as f64);
+        let ndv = if total <= non_null as f64 {
+            d
+        } else {
+            ((total / non_null as f64).sqrt() * f1 + (d - f1)).clamp(d, total)
+        };
+        out.push(ColumnStats {
+            ndv: Some(ndv),
+            max_freq: Some(max_count / n as f64),
+            null_frac,
+        });
+    }
+    out
 }
 
 /// Source of table statistics and index metadata for the optimizer (mockable in unit tests).
@@ -64,6 +145,48 @@ impl TableStatsProvider for Database {
     }
 }
 
+impl SessionCatalog<'_> {
+    /// Sampled column distributions of a table, cached per schema version, structure epoch
+    /// and estimated rows, so repeated planning reads no leaves. A secondary index whose
+    /// first key column is `c` supplies the NDV of `c` from its sorted entries, which is more
+    /// accurate than scaling a leaf sample clustered by `RowId`.
+    fn column_stats(
+        &self,
+        table_id: TableId,
+        schema: &TableSchema,
+        indexes: &[IndexDef],
+        est_rows: f64,
+    ) -> Option<Arc<Vec<ColumnStats>>> {
+        let (version, epoch) = self.table_stats_epoch(table_id).ok()?;
+        let key = (version, epoch, est_rows as u64);
+        if let Some(cached) = self.db.cached_column_stats(table_id, key) {
+            return Some(cached);
+        }
+        let rows = self.sample_table_rows(table_id, STATS_SAMPLE_LEAVES).ok()?;
+        let mut stats = column_stats_from_sample(&rows, schema.columns.len(), est_rows);
+        if (rows.len() as f64) < est_rows {
+            for index in indexes {
+                let Some(&c) = index.column_indices.first() else {
+                    continue;
+                };
+                let Some(col) = schema.columns.get(c) else {
+                    continue;
+                };
+                if let Ok((_, distinct)) = self.estimate_index_ndv(index.index_id, &[col.data_type])
+                    && let Some(st) = stats.get_mut(c)
+                    && st.ndv.is_some()
+                {
+                    st.ndv = Some(distinct.clamp(1.0, est_rows.max(1.0)));
+                }
+            }
+        }
+        let stats = Arc::new(stats);
+        self.db
+            .cache_column_stats(table_id, key, Arc::clone(&stats));
+        Some(stats)
+    }
+}
+
 impl TableStatsProvider for SessionCatalog<'_> {
     fn table_stats(&self, table_id: TableId) -> Option<TableStats> {
         let schema = self.table_schema(table_id).ok()?;
@@ -90,6 +213,10 @@ impl TableStatsProvider for SessionCatalog<'_> {
             .max(8);
         let col_types = schema.columns.iter().map(|c| c.data_type).collect();
         let col_nullable = schema.columns.iter().map(|c| c.nullable).collect();
+        let col_stats = self
+            .column_stats(table_id, &schema, &indexes, est_rows)
+            .map(|c| c.as_ref().clone())
+            .unwrap_or_default();
         Some(TableStats {
             est_rows,
             est_leaves,
@@ -98,6 +225,7 @@ impl TableStatsProvider for SessionCatalog<'_> {
             indexes,
             col_types,
             col_nullable,
+            col_stats,
         })
     }
 
@@ -158,6 +286,7 @@ impl TableStatsProvider for CatalogStats<'_> {
             indexes: Vec::new(),
             col_types: schema.columns.iter().map(|c| c.data_type).collect(),
             col_nullable: schema.columns.iter().map(|c| c.nullable).collect(),
+            col_stats: Vec::new(),
         })
     }
 }
@@ -201,6 +330,7 @@ pub fn compute_meta(graph: &PlanGraph, provider: &dyn TableStatsProvider) -> Res
         n
     ];
     let mut dbsp_compat: Vec<DbspCompat> = vec![DbspCompat::Linear; n];
+    let mut col_stats: BTreeMap<ColId, ColumnEstimate> = BTreeMap::new();
 
     // Columns this plan actually consumes: everything handed back to the caller plus every
     // `ColId` any node mentions in an expression or structural key (filter/join/group/order/
@@ -272,6 +402,34 @@ pub fn compute_meta(graph: &PlanGraph, provider: &dyn TableStatsProvider) -> Res
 
                 let sel = estimate_filter_selectivity(pushed_filters, base_rows, &ukeys);
                 let est_rows = (base_rows * sel).max(1.0);
+                if let Some(ts) = &tstats {
+                    let pinned = eq_constrained_cols(pushed_filters);
+                    for &(tcr, cid) in cols {
+                        let TableColRef::User(ci) = tcr else {
+                            continue;
+                        };
+                        let Some(ColumnStats {
+                            ndv: Some(ndv),
+                            max_freq,
+                            ..
+                        }) = ts.col_stats.get(ci).copied()
+                        else {
+                            continue;
+                        };
+                        let pinned = pinned.contains(&cid);
+                        // A pinned column holds one arbitrary value, not the column's
+                        // distribution, so it no longer shares the table's heavy hitters.
+                        col_stats.insert(
+                            cid,
+                            ColumnEstimate {
+                                ndv: if pinned { 1.0 } else { ndv.max(1.0) },
+                                max_freq: if pinned { 1.0 } else { max_freq.unwrap_or(0.0) },
+                                origin: (!pinned).then_some((*table_id, ci)),
+                                recursive: false,
+                            },
+                        );
+                    }
+                }
                 unique_keys[idx] = ukeys;
                 stats[idx] = PlanStats {
                     est_rows,
@@ -299,6 +457,9 @@ pub fn compute_meta(graph: &PlanGraph, provider: &dyn TableStatsProvider) -> Res
             RelNode::Values { rows, cols } => {
                 if rows.len() <= 1 && !cols.is_empty() {
                     unique_keys[idx] = vec![cols.clone()];
+                }
+                for &c in cols {
+                    col_stats.insert(c, constant_estimate(rows.len().max(1) as f64));
                 }
                 stats[idx] = PlanStats {
                     est_rows: rows.len() as f64,
@@ -358,6 +519,11 @@ pub fn compute_meta(graph: &PlanGraph, provider: &dyn TableStatsProvider) -> Res
                 for (out_c, expr) in exprs {
                     if let MirExpr::Col(src_c) = expr {
                         col_map.entry(*src_c).or_insert(*out_c);
+                        if let Some(e) = col_stats.get(src_c).copied() {
+                            col_stats.insert(*out_c, e);
+                        }
+                    } else if !expr.has_cols() && !expr.is_non_deterministic() {
+                        col_stats.insert(*out_c, constant_estimate(1.0));
                     }
                 }
                 let mut ukeys = Vec::new();
@@ -377,8 +543,35 @@ pub fn compute_meta(graph: &PlanGraph, provider: &dyn TableStatsProvider) -> Res
                 };
                 dbsp_compat[idx] = merge_compat(&dbsp_compat[in_idx], DbspCompat::Linear);
             }
-            RelNode::UnionAll { inputs, .. } => {
+            RelNode::UnionAll {
+                inputs,
+                output_cols,
+            } => {
                 let est_rows: f64 = inputs.iter().map(|i| stats[i.0 as usize].est_rows).sum();
+                for (j, &out_c) in output_cols.iter().enumerate() {
+                    let parts: Option<Vec<(ColumnEstimate, f64)>> = inputs
+                        .iter()
+                        .map(|i| {
+                            let in_c = output_schema[i.0 as usize].get(j)?;
+                            Some((*col_stats.get(in_c)?, stats[i.0 as usize].est_rows))
+                        })
+                        .collect();
+                    if let Some(parts) = parts
+                        && let Some(&(first, _)) = parts.first()
+                    {
+                        col_stats.insert(
+                            out_c,
+                            ColumnEstimate {
+                                ndv: parts.iter().map(|(e, rows)| e.ndv.min(rows.max(1.0))).sum(),
+                                max_freq: parts.iter().map(|(e, _)| e.max_freq).fold(0.0, f64::max),
+                                origin: first
+                                    .origin
+                                    .filter(|o| parts.iter().all(|(e, _)| e.origin == Some(*o))),
+                                recursive: parts.iter().all(|(e, _)| e.recursive),
+                            },
+                        );
+                    }
+                }
                 let mut compat = DbspCompat::Linear;
                 for i in inputs {
                     compat = merge_compat(&compat, dbsp_compat[i.0 as usize].clone());
@@ -433,6 +626,12 @@ pub fn compute_meta(graph: &PlanGraph, provider: &dyn TableStatsProvider) -> Res
                     .iter()
                     .any(|uk| !uk.is_empty() && uk.iter().all(|c| r_key_cols.contains(c)));
 
+                let key_stats = eq_keys.iter().find_map(|k| {
+                    let (MirExpr::Col(l), MirExpr::Col(r)) = (&k.left, &k.right) else {
+                        return None;
+                    };
+                    Some((*col_stats.get(l)?, *col_stats.get(r)?))
+                });
                 let inner_est = estimate_join_rows(
                     l_rows,
                     r_rows,
@@ -440,6 +639,7 @@ pub fn compute_meta(graph: &PlanGraph, provider: &dyn TableStatsProvider) -> Res
                     residual,
                     left_key_unique,
                     right_key_unique,
+                    key_stats,
                 );
                 let est_rows = match kind {
                     JoinKind::Inner => {
@@ -541,6 +741,10 @@ pub fn compute_meta(graph: &PlanGraph, provider: &dyn TableStatsProvider) -> Res
                         in_rows
                     } else if in_rows == 0.0 {
                         0.0
+                    } else if let Some(groups) =
+                        distinct_combinations(group_by, in_rows, &col_stats)
+                    {
+                        groups
                     } else {
                         (in_rows * 0.2).max(1.0)
                     }
@@ -587,6 +791,10 @@ pub fn compute_meta(graph: &PlanGraph, provider: &dyn TableStatsProvider) -> Res
                     in_rows
                 } else if in_rows == 0.0 {
                     0.0
+                } else if let Some(groups) =
+                    distinct_combinations(&output_schema[idx], in_rows, &col_stats)
+                {
+                    groups
                 } else {
                     (in_rows * 0.5).max(1.0)
                 };
@@ -639,9 +847,20 @@ pub fn compute_meta(graph: &PlanGraph, provider: &dyn TableStatsProvider) -> Res
                 };
                 dbsp_compat[idx] = merge_compat(&dbsp_compat[in_idx], topk_compat);
             }
-            RelNode::RecursiveSelfRef { .. } => {
+            RelNode::RecursiveSelfRef { cols, .. } => {
+                for &c in cols {
+                    col_stats.insert(
+                        c,
+                        ColumnEstimate {
+                            ndv: SELF_REF_EST_ROWS,
+                            max_freq: 0.0,
+                            origin: None,
+                            recursive: true,
+                        },
+                    );
+                }
                 stats[idx] = PlanStats {
-                    est_rows: 100.0,
+                    est_rows: SELF_REF_EST_ROWS,
                     est_row_bytes: row_bytes,
                 };
                 dbsp_compat[idx] = DbspCompat::Linear;
@@ -649,15 +868,15 @@ pub fn compute_meta(graph: &PlanGraph, provider: &dyn TableStatsProvider) -> Res
             RelNode::RecursiveGroup { members } => {
                 let mut compat = DbspCompat::Linear;
                 let mut total_est = 0.0;
+                let group_anchor_rows = group_anchor_rows(members, &stats);
                 for m in members {
-                    let base_rows: f64 = m.anchors.iter().map(|a| stats[a.0 as usize].est_rows).sum();
-                    let step_rows: f64 = m.steps.iter().map(|s| stats[s.0 as usize].est_rows).sum();
-                    let est = if base_rows == 0.0 {
-                        step_rows.max(1.0)
-                    } else {
-                        let e = (base_rows * 4.0).max(step_rows).max(1.0);
-                        if e.is_finite() { e } else { 1_000_000.0 }
-                    };
+                    let (est, _) = recursive_member_estimate(
+                        m,
+                        group_anchor_rows,
+                        &stats,
+                        &output_schema,
+                        &col_stats,
+                    );
                     total_est += est;
                     for &ch in m.anchors.iter().chain(&m.steps) {
                         compat = merge_compat(&compat, dbsp_compat[ch.0 as usize].clone());
@@ -699,29 +918,27 @@ pub fn compute_meta(graph: &PlanGraph, provider: &dyn TableStatsProvider) -> Res
                     unreachable!()
                 };
                 let member = members.iter().find(|m| m.cte_id == *cte_id).unwrap();
-                let all_anchors_zero = members.iter().all(|m| {
-                    m.anchors
-                        .iter()
-                        .map(|a| stats[a.0 as usize].est_rows)
-                        .sum::<f64>()
-                        == 0.0
-                });
-                let base_rows: f64 = member
-                    .anchors
-                    .iter()
-                    .map(|a| stats[a.0 as usize].est_rows)
-                    .sum();
-                let step_rows: f64 = member
-                    .steps
-                    .iter()
-                    .map(|s| stats[s.0 as usize].est_rows)
-                    .sum();
-                let est_rows = if all_anchors_zero {
-                    0.0
-                } else {
-                    let est = (base_rows * 4.0).max(step_rows).max(1.0);
-                    if est.is_finite() { est } else { 1_000_000.0 }
-                };
+                let group_anchor_rows = group_anchor_rows(members, &stats);
+                let (est, domain) = recursive_member_estimate(
+                    member,
+                    group_anchor_rows,
+                    &stats,
+                    &output_schema,
+                    &col_stats,
+                );
+                let est_rows = if group_anchor_rows == 0.0 { 0.0 } else { est };
+                for (j, &c) in cols.iter().enumerate() {
+                    let ndv = domain.get(j).copied().flatten().unwrap_or(est).min(est);
+                    col_stats.insert(
+                        c,
+                        ColumnEstimate {
+                            ndv: ndv.max(1.0),
+                            max_freq: 0.0,
+                            origin: None,
+                            recursive: false,
+                        },
+                    );
+                }
                 if member.mode.distinct() && !cols.is_empty() {
                     unique_keys[idx] = vec![cols.clone()];
                 } else if let crate::sql::ir::RecursiveMode::Keyed {
@@ -759,7 +976,124 @@ pub fn compute_meta(graph: &PlanGraph, provider: &dyn TableStatsProvider) -> Res
         unique_keys,
         stats,
         dbsp_compat,
+        col_stats,
     })
+}
+
+/// A column holding one of `distinct` constants.
+fn constant_estimate(distinct: f64) -> ColumnEstimate {
+    ColumnEstimate {
+        ndv: distinct,
+        max_freq: 1.0 / distinct.max(1.0),
+        origin: None,
+        recursive: false,
+    }
+}
+
+/// Columns a conjunct `col = <constant>` pins to one value.
+fn eq_constrained_cols(predicates: &[MirExpr]) -> BTreeSet<ColId> {
+    let mut out = BTreeSet::new();
+    for p in predicates {
+        if let MirExpr::Binary {
+            left,
+            op: BinaryOp::Eq | BinaryOp::IsNotDistinctFrom,
+            right,
+        } = p
+        {
+            match (left.as_ref(), right.as_ref()) {
+                (MirExpr::Col(c), other) | (other, MirExpr::Col(c)) if !other.has_cols() => {
+                    out.insert(*c);
+                }
+                _ => {}
+            }
+        }
+    }
+    out
+}
+
+/// Distinct combinations of `cols` among `rows` rows: the product of their NDVs, when every
+/// column has one.
+fn distinct_combinations(
+    cols: &[ColId],
+    rows: f64,
+    col_stats: &BTreeMap<ColId, ColumnEstimate>,
+) -> Option<f64> {
+    if cols.is_empty() {
+        return None;
+    }
+    let product: f64 = cols
+        .iter()
+        .map(|c| col_stats.get(c).map(|e| e.ndv.min(rows).max(1.0)))
+        .product::<Option<f64>>()?;
+    Some(product.min(rows).max(1.0))
+}
+
+/// Anchor rows of a whole recursive group: a mutual-recursion member may have none itself.
+fn group_anchor_rows(members: &[RecMember], stats: &[PlanStats]) -> f64 {
+    members
+        .iter()
+        .flat_map(|m| &m.anchors)
+        .map(|a| stats[a.0 as usize].est_rows)
+        .sum()
+}
+
+/// ENG-6 cardinality of one recursive group member and the domain bound of each column.
+///
+/// The step's fanout is its estimated output per recursive input row (self-references count
+/// [`SELF_REF_EST_ROWS`] rows). Rows grow as `anchor · Σ_{i ≤ d} fanout^i` over
+/// [`RECURSION_ESTIMATE_DEPTH`] rounds. A `UNION` member cannot exceed the product of its
+/// column domains, and a `USING KEY` member the product of its key columns' domains. A
+/// column's domain is the sum of the NDVs feeding it from anchors and steps; values read back
+/// from the recursion add nothing, and a computed column (such as `depth + 1`) is unbounded.
+fn recursive_member_estimate(
+    m: &RecMember,
+    group_anchor_rows: f64,
+    stats: &[PlanStats],
+    output_schema: &[Vec<ColId>],
+    col_stats: &BTreeMap<ColId, ColumnEstimate>,
+) -> (f64, Vec<Option<f64>>) {
+    let width = m.output_cols.len();
+    let mut domain: Vec<Option<f64>> = vec![Some(0.0); width];
+    for &branch in m.anchors.iter().chain(&m.steps) {
+        let rows = stats[branch.0 as usize].est_rows.max(1.0);
+        let out = &output_schema[branch.0 as usize];
+        for (j, d) in domain.iter_mut().enumerate() {
+            match out.get(j).and_then(|c| col_stats.get(c)) {
+                Some(e) if e.recursive => {}
+                Some(e) => *d = d.map(|d| d + e.ndv.min(rows)),
+                None => *d = None,
+            }
+        }
+    }
+    let anchor: f64 = m.anchors.iter().map(|a| stats[a.0 as usize].est_rows).sum();
+    let seed = if anchor > 0.0 {
+        anchor
+    } else {
+        group_anchor_rows
+    };
+    let step_rows: f64 = m.steps.iter().map(|s| stats[s.0 as usize].est_rows).sum();
+    let fanout = step_rows / SELF_REF_EST_ROWS;
+    let series: f64 = (0..=RECURSION_ESTIMATE_DEPTH).map(|i| fanout.powi(i)).sum();
+    let mut est = seed * series;
+    let bounded: Vec<usize> = match &m.mode {
+        RecursiveMode::Keyed {
+            key_col_indices, ..
+        } => key_col_indices.clone(),
+        mode if mode.distinct() => (0..width).collect(),
+        _ => Vec::new(),
+    };
+    if !bounded.is_empty()
+        && let Some(bound) = bounded
+            .iter()
+            .map(|&j| domain.get(j).copied().flatten())
+            .product::<Option<f64>>()
+    {
+        est = est.min(bound);
+    }
+    if !est.is_finite() {
+        est = 1e15;
+    }
+    (est.clamp(1.0, 1e15), domain)
 }
 
 fn node_has_non_deterministic_expr(node: &RelNode) -> bool {
@@ -826,6 +1160,13 @@ fn node_has_non_deterministic_expr(node: &RelNode) -> bool {
     }
 }
 
+/// Estimated rows of an equi-join.
+///
+/// `key_stats` are the distributions of the first key pair, when both are known (ENG-6). A
+/// many-to-many join then matches `|L|·|R| / max(ndv_L, ndv_R)` rows. When both keys come
+/// from the same base column (a self-join such as `a.src = b.src`), the most frequent value
+/// matches itself, so the join has at least `f_L·|L| · f_R·|R|` rows: this lower bound is
+/// what makes power-law degree skew visible.
 pub fn estimate_join_rows(
     l_rows: f64,
     r_rows: f64,
@@ -833,6 +1174,7 @@ pub fn estimate_join_rows(
     residual: &[MirExpr],
     left_key_unique: bool,
     right_key_unique: bool,
+    key_stats: Option<(ColumnEstimate, ColumnEstimate)>,
 ) -> f64 {
     if l_rows == 0.0 || r_rows == 0.0 {
         return 0.0;
@@ -845,6 +1187,21 @@ pub fn estimate_join_rows(
         l_rows
     } else if left_key_unique {
         r_rows
+    } else if let Some((le, re)) = key_stats {
+        let ndv_l = le.ndv.clamp(1.0, l_rows.max(1.0));
+        let ndv_r = re.ndv.clamp(1.0, r_rows.max(1.0));
+        let uniform = l_rows * r_rows / ndv_l.max(ndv_r);
+        // Sharing a heavy hitter needs the same distribution on both sides. Knowing one
+        // side's most frequent value says nothing about its frequency on the other.
+        let heavy = if le.origin.is_some() && le.origin == re.origin {
+            le.max_freq * l_rows * re.max_freq * r_rows
+        } else {
+            0.0
+        };
+        let extra = eq_key_count.saturating_sub(1);
+        (uniform.max(heavy) * 0.5_f64.powi(extra as i32))
+            .min(l_rows * r_rows)
+            .max(1.0)
     } else {
         // Without column NDV histograms, assume non-unique keys have sublinear
         // distinctness (`n^0.75`) so many-to-many joins estimate strictly higher
@@ -1201,27 +1558,131 @@ mod tests {
     }
 
     #[test]
+    fn column_stats_sample_is_exact_when_it_covers_the_table_and_scales_otherwise() {
+        let rows: Vec<Vec<Value>> = (0..100)
+            .map(|i| {
+                vec![
+                    Value::Int64(i % 10),
+                    if i % 4 == 0 {
+                        Value::Null
+                    } else {
+                        Value::Int64(i)
+                    },
+                    Value::Int64(if i < 60 { 0 } else { i }),
+                ]
+            })
+            .collect();
+        let exact = column_stats_from_sample(&rows, 3, 100.0);
+        assert_eq!(exact[0].ndv, Some(10.0));
+        assert_eq!(exact[0].max_freq, Some(0.1));
+        assert_eq!(exact[0].null_frac, 0.0);
+        assert_eq!(exact[1].ndv, Some(75.0));
+        assert_eq!(exact[1].null_frac, 0.25);
+        // Heavy hitter: 60 of the 100 rows hold `0`.
+        assert_eq!(exact[2].ndv, Some(41.0));
+        assert_eq!(exact[2].max_freq, Some(0.6));
+        // A sample of 100 of 10,000 rows: values seen once scale by sqrt(N/n) = 10, values
+        // seen repeatedly do not. Ten repeated values stay ten.
+        let scaled = column_stats_from_sample(&rows, 3, 10_000.0);
+        assert_eq!(scaled[0].ndv, Some(10.0));
+        assert_eq!(scaled[1].ndv, Some(750.0));
+        assert_eq!(scaled[2].ndv, Some(401.0));
+        // Equal across numeric types; an empty sample knows nothing.
+        let mixed = vec![vec![Value::Int64(3)], vec![Value::Float64(3.0)]];
+        assert_eq!(column_stats_from_sample(&mixed, 1, 2.0)[0].ndv, Some(1.0));
+        assert_eq!(
+            column_stats_from_sample(&[], 1, 0.0)[0],
+            ColumnStats::default()
+        );
+    }
+
+    #[test]
+    fn heavy_hitters_raise_many_to_many_join_estimates() {
+        let col = |ndv, max_freq, origin| ColumnEstimate {
+            ndv,
+            max_freq,
+            origin,
+            recursive: false,
+        };
+        let t = Some((TableId(7), 0));
+        // Uniform keys: |L|·|R| / max NDV.
+        let uniform = estimate_join_rows(
+            1000.0,
+            1000.0,
+            1,
+            &[],
+            false,
+            false,
+            Some((col(100.0, 0.01, t), col(100.0, 0.01, t))),
+        );
+        assert_eq!(uniform, 10_000.0);
+        // One value holds half of both sides of a self-join: it alone matches 500·500.
+        let skewed = estimate_join_rows(
+            1000.0,
+            1000.0,
+            1,
+            &[],
+            false,
+            false,
+            Some((col(100.0, 0.5, t), col(100.0, 0.5, t))),
+        );
+        assert_eq!(skewed, 250_000.0);
+        // Different origins share no known heavy hitter: the uniform estimate stands.
+        let other = estimate_join_rows(
+            1000.0,
+            1000.0,
+            1,
+            &[],
+            false,
+            false,
+            Some((col(100.0, 0.5, t), col(100.0, 0.01, Some((TableId(8), 1))))),
+        );
+        assert_eq!(other, 10_000.0);
+    }
+
+    #[test]
     fn estimate_join_rows_covers_all_join_regimes_and_non_unique_f13() {
         // Empty side -> 0.0
-        assert_eq!(estimate_join_rows(0.0, 500.0, 1, &[], false, true), 0.0);
-        assert_eq!(estimate_join_rows(500.0, 0.0, 1, &[], true, false), 0.0);
+        assert_eq!(
+            estimate_join_rows(0.0, 500.0, 1, &[], false, true, None),
+            0.0
+        );
+        assert_eq!(
+            estimate_join_rows(500.0, 0.0, 1, &[], true, false, None),
+            0.0
+        );
 
         // Cross join (eq_key_count == 0) -> |L| * |R|
-        assert_eq!(estimate_join_rows(20.0, 30.0, 0, &[], false, false), 600.0);
+        assert_eq!(
+            estimate_join_rows(20.0, 30.0, 0, &[], false, false, None),
+            600.0
+        );
 
         // Unique-unique -> min(|L|, |R|)
-        assert_eq!(estimate_join_rows(100.0, 500.0, 1, &[], true, true), 100.0);
-        assert_eq!(estimate_join_rows(500.0, 100.0, 1, &[], true, true), 100.0);
+        assert_eq!(
+            estimate_join_rows(100.0, 500.0, 1, &[], true, true, None),
+            100.0
+        );
+        assert_eq!(
+            estimate_join_rows(500.0, 100.0, 1, &[], true, true, None),
+            100.0
+        );
 
         // FK-PK (right unique) -> |L|
-        assert_eq!(estimate_join_rows(100.0, 500.0, 1, &[], false, true), 100.0);
+        assert_eq!(
+            estimate_join_rows(100.0, 500.0, 1, &[], false, true, None),
+            100.0
+        );
         // PK-FK (left unique) -> |R|
-        assert_eq!(estimate_join_rows(500.0, 100.0, 1, &[], true, false), 100.0);
+        assert_eq!(
+            estimate_join_rows(500.0, 100.0, 1, &[], true, false, None),
+            100.0
+        );
 
         // Non-unique many-to-many (F-13):
         // 1) filtered(100) ⋈ lookup(500): strictly > FK-PK (100.0) and strictly < cross (50_000.0)
-        let fk_pk = estimate_join_rows(100.0, 500.0, 1, &[], false, true);
-        let m2m = estimate_join_rows(100.0, 500.0, 1, &[], false, false);
+        let fk_pk = estimate_join_rows(100.0, 500.0, 1, &[], false, true, None);
+        let m2m = estimate_join_rows(100.0, 500.0, 1, &[], false, false, None);
         let expected_m2m = 100.0 * 500.0 / 500.0_f64.powf(0.75);
         assert!((m2m - expected_m2m).abs() < 1e-6);
         assert!(
@@ -1230,21 +1691,21 @@ mod tests {
         );
 
         // 2) Equal sizes (500, 500): strictly > FK-PK (500.0)
-        let eq_fk_pk = estimate_join_rows(500.0, 500.0, 1, &[], false, true);
-        let eq_m2m = estimate_join_rows(500.0, 500.0, 1, &[], false, false);
+        let eq_fk_pk = estimate_join_rows(500.0, 500.0, 1, &[], false, true, None);
+        let eq_m2m = estimate_join_rows(500.0, 500.0, 1, &[], false, false, None);
         assert!(eq_m2m > eq_fk_pk, "m2m={eq_m2m}, fk_pk={eq_fk_pk}");
 
         // 3) big(3000) ⋈ mid(300): strictly > min(3000, 300) = 300
-        let big_mid = estimate_join_rows(3000.0, 300.0, 1, &[], false, false);
+        let big_mid = estimate_join_rows(3000.0, 300.0, 1, &[], false, false, None);
         assert!(big_mid > 300.0 && big_mid < 3000.0 * 300.0, "got {big_mid}");
 
         // 4) Extra equi-keys decrease non-unique estimate monotonically via 0.5^extra, floored at 1.0
-        let m2m_k1 = estimate_join_rows(100.0, 500.0, 1, &[], false, false);
-        let m2m_k2 = estimate_join_rows(100.0, 500.0, 2, &[], false, false);
-        let m2m_k3 = estimate_join_rows(100.0, 500.0, 3, &[], false, false);
+        let m2m_k1 = estimate_join_rows(100.0, 500.0, 1, &[], false, false, None);
+        let m2m_k2 = estimate_join_rows(100.0, 500.0, 2, &[], false, false, None);
+        let m2m_k3 = estimate_join_rows(100.0, 500.0, 3, &[], false, false, None);
         assert!((m2m_k2 - m2m_k1 * 0.5).abs() < 1e-6);
         assert!((m2m_k3 - m2m_k1 * 0.25).abs() < 1e-6);
-        let m2m_many = estimate_join_rows(10.0, 10.0, 20, &[], false, false);
+        let m2m_many = estimate_join_rows(10.0, 10.0, 20, &[], false, false, None);
         assert_eq!(m2m_many, 1.0);
 
         // Residual selectivity applies on top of join base cardinality.
@@ -1255,6 +1716,7 @@ mod tests {
             &[cmp_col_lit(ColId(0), BinaryOp::Gt, 5)],
             false,
             true,
+            None,
         );
         assert!((with_res - 33.0).abs() < 1e-9, "got {with_res}");
     }
@@ -1304,6 +1766,7 @@ mod tests {
                 ],
                 col_types: vec![DataType::Int64, DataType::Int64, DataType::Int64],
                 col_nullable: vec![false, false, true],
+                col_stats: Vec::new(),
             },
         );
         let scan_a = g.add_node(RelNode::Scan {
@@ -1349,6 +1812,7 @@ mod tests {
                 }],
                 col_types: vec![DataType::Int64, DataType::Int64],
                 col_nullable: vec![false, false],
+                col_stats: Vec::new(),
             },
         );
         let scan_b = g.add_node(RelNode::Scan {

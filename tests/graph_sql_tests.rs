@@ -2205,3 +2205,443 @@ fn eng4_index_probes_respect_snapshots_and_plan_invalidation() {
     drop((s, other));
     assert_eq!(db.memory_manager().used_bytes(), 0);
 }
+
+// ---------------------------------------------------------------------------------------
+// Phase G5: X1 (path doubling), X2 (odd/even mutual recursion), X3 (CYCLE), ENG-10
+// ---------------------------------------------------------------------------------------
+
+/// Pairs `(a, b)` joined by a directed walk of at least one edge.
+fn oracle_transitive_closure(g: &Graph) -> BTreeSet<(i64, i64)> {
+    let mut out_adj: BTreeMap<i64, BTreeSet<i64>> = BTreeMap::new();
+    for &(a, b, _) in &g.edges {
+        out_adj.entry(a).or_default().insert(b);
+    }
+    let mut pairs = BTreeSet::new();
+    for &src in &g.nodes {
+        let mut seen = BTreeSet::new();
+        let mut work: Vec<i64> = out_adj.get(&src).into_iter().flatten().copied().collect();
+        while let Some(v) = work.pop() {
+            if seen.insert(v) {
+                work.extend(out_adj.get(&v).into_iter().flatten().copied());
+            }
+        }
+        pairs.extend(seen.into_iter().map(|v| (src, v)));
+    }
+    pairs
+}
+
+const X1_TC: &str = "WITH RECURSIVE tc(a, b) AS (
+    SELECT src, dst FROM edges
+    UNION
+    SELECT x.a, y.b FROM tc x JOIN tc y ON x.b = y.a
+) SELECT a, b FROM tc";
+
+#[test]
+fn x1_transitive_closure_by_path_doubling() {
+    for graph in standard_graphs() {
+        let (_dir, db) = open_recursive_graph_db(&graph, "x1");
+        let expected: Vec<Vec<Value>> = oracle_transitive_closure(&graph)
+            .into_iter()
+            .map(|(a, b)| ints(&[a, b]))
+            .collect();
+        run_query_matrix(&db, &graph.name, "X1", X1_TC, &expected);
+        let mut s = SqlSession::new(Arc::clone(&db));
+        let count = query_rows(
+            s.execute(
+                "WITH RECURSIVE tc(a, b) AS (SELECT src, dst FROM edges UNION
+                SELECT x.a, y.b FROM tc x JOIN tc y ON x.b = y.a) SELECT COUNT(*) FROM tc",
+            )
+            .unwrap(),
+        );
+        assert_eq!(
+            count,
+            vec![ints(&[expected.len() as i64])],
+            "{}",
+            graph.name
+        );
+    }
+
+    // Path doubling needs O(log diameter) rounds: walks of length up to 2^r exist after
+    // round r, so a 255-edge path closes in 9 rounds (8 productive and a last, empty one),
+    // where linear recursion takes 255.
+    let graph = gen_path(256);
+    let (_dir, db) = open_graph_db(&graph, "x1_rounds");
+    let mut s = SqlSession::new(Arc::clone(&db));
+    let rows = query_rows(
+        s.execute(
+            "WITH RECURSIVE tc(a, b) AS (SELECT src, dst FROM edges UNION
+            SELECT x.a, y.b FROM tc x JOIN tc y ON x.b = y.a) SELECT COUNT(*) FROM tc",
+        )
+        .unwrap(),
+    );
+    assert_eq!(rows, vec![ints(&[256 * 255 / 2])]);
+    let st = s.last_exec_stats();
+    assert_eq!(st.recursive_rounds, 9, "{st:?}");
+    assert_eq!(st.recursive_frontier_rows, 256 * 255 / 2, "{st:?}");
+    // Rejected forms: non-linear UNION ALL.
+    let err = s
+        .execute(
+            "WITH RECURSIVE tc(a, b) AS (SELECT src, dst FROM edges UNION ALL
+            SELECT x.a, y.b FROM tc x JOIN tc y ON x.b = y.a) SELECT COUNT(*) FROM tc",
+        )
+        .unwrap_err();
+    assert!(err.to_string().contains("UNION ALL"), "{err}");
+}
+
+/// Vertices reachable from `source` by an undirected walk of even and of odd length.
+fn oracle_even_odd(g: &Graph, source: i64) -> (BTreeSet<i64>, BTreeSet<i64>) {
+    let mut adj: BTreeMap<i64, BTreeSet<i64>> = BTreeMap::new();
+    for &(a, b, _) in &g.edges {
+        adj.entry(a).or_default().insert(b);
+        adj.entry(b).or_default().insert(a);
+    }
+    let mut seen = BTreeSet::from([(source, 0u8)]);
+    let mut work = vec![(source, 0u8)];
+    while let Some((v, parity)) = work.pop() {
+        for &u in adj.get(&v).into_iter().flatten() {
+            if seen.insert((u, 1 - parity)) {
+                work.push((u, 1 - parity));
+            }
+        }
+    }
+    let side = |p| seen.iter().filter(|s| s.1 == p).map(|s| s.0).collect();
+    (side(0), side(1))
+}
+
+const X2_MEMBERS: &str = "WITH RECURSIVE
+    ue(a, b) AS (SELECT src, dst FROM edges UNION SELECT dst, src FROM edges),
+    even(v) AS (
+        SELECT CAST($1 AS BIGINT)
+        UNION
+        SELECT u.b FROM odd o JOIN ue u ON u.a = o.v
+    ),
+    odd(v) AS (
+        SELECT u.b FROM even x JOIN ue u ON u.a = x.v
+    )";
+
+#[test]
+fn x2_bipartiteness_by_odd_even_mutual_recursion() {
+    for graph in standard_graphs() {
+        let (_dir, db) = open_recursive_graph_db(&graph, "x2");
+        let (even, odd) = oracle_even_odd(&graph, 0);
+        let members: Vec<Vec<Value>> = even
+            .iter()
+            .map(|&v| vec![Value::VarChar("even".into()), Value::Int64(v)])
+            .chain(
+                odd.iter()
+                    .map(|&v| vec![Value::VarChar("odd".into()), Value::Int64(v)]),
+            )
+            .collect();
+        let sides =
+            format!("{X2_MEMBERS} SELECT 'even', v FROM even UNION ALL SELECT 'odd', v FROM odd");
+        run_query_matrix_params(&db, &graph.name, "X2 sides", &sides, &ints(&[0]), &members);
+        let not_bipartite = even.intersection(&odd).next().is_some();
+        let verdict = format!(
+            "{X2_MEMBERS} SELECT EXISTS (SELECT 1 FROM even JOIN odd ON even.v = odd.v) AS not_bipartite"
+        );
+        run_query_matrix_params(
+            &db,
+            &graph.name,
+            "X2",
+            &verdict,
+            &ints(&[0]),
+            &[vec![Value::Bool(not_bipartite)]],
+        );
+    }
+    // Even cycles and grids are bipartite; odd cycles and triangles are not.
+    for (graph, expected) in [
+        (gen_cycle(12), false),
+        (gen_grid_2d(4, 5), false),
+        (gen_cycle(11), true),
+        (gen_complete(10), true),
+    ] {
+        let (_dir, db) = open_graph_db(&graph, "x2_verdict");
+        let mut s = SqlSession::new(Arc::clone(&db));
+        let rows = query_rows(
+            s.execute_params(
+                &format!(
+                    "{X2_MEMBERS} SELECT EXISTS (SELECT 1 FROM even JOIN odd ON even.v = odd.v)"
+                ),
+                &ints(&[0]),
+            )
+            .unwrap(),
+        );
+        assert_eq!(rows, vec![vec![Value::Bool(expected)]], "{}", graph.name);
+    }
+}
+
+/// Walks from `source` of at most `max_depth` edges following each parallel edge, under
+/// `CYCLE v SET is_cycle USING path`: a walk revisiting a vertex is emitted once, flagged,
+/// and not extended.
+fn oracle_x3_cycle(g: &Graph, source: i64, max_depth: i64) -> Vec<Vec<Value>> {
+    let mut out = Vec::new();
+    let mut work = vec![vec![source]];
+    while let Some(path) = work.pop() {
+        let v = *path.last().unwrap();
+        let depth = path.len() as i64 - 1;
+        let is_cycle = path[..path.len() - 1].contains(&v);
+        out.push(vec![
+            Value::Int64(v),
+            Value::Int64(depth),
+            Value::Bool(is_cycle),
+            i64_list_value(&path),
+        ]);
+        if is_cycle || depth >= max_depth {
+            continue;
+        }
+        for &(a, b, _) in &g.edges {
+            if a == v {
+                let mut next = path.clone();
+                next.push(b);
+                work.push(next);
+            }
+        }
+    }
+    out
+}
+
+#[test]
+fn x3_cycle_detection_with_cycle_clause() {
+    let sql = "WITH RECURSIVE p(v, depth) AS (
+        SELECT CAST($1 AS BIGINT), 0
+        UNION ALL
+        SELECT e.dst, p.depth + 1 FROM p JOIN edges e ON e.src = p.v WHERE p.depth < 4
+    ) CYCLE v SET is_cycle USING path
+    SELECT v, depth, is_cycle, path FROM p";
+    for graph in standard_graphs() {
+        let (_dir, db) = open_recursive_graph_db(&graph, "x3");
+        let expected = oracle_x3_cycle(&graph, 0, 4);
+        run_query_matrix_params(&db, &graph.name, "X3", sql, &ints(&[0]), &expected);
+    }
+
+    // Unbounded depth terminates on its own on cyclic graphs: every walk ends at a repeat.
+    let graph = gen_cycle(12);
+    let (_dir, db) = open_graph_db(&graph, "x3_unbounded");
+    let mut s = SqlSession::new(Arc::clone(&db));
+    let rows = query_rows(
+        s.execute(
+            "WITH RECURSIVE p(v, depth) AS (
+            SELECT CAST(0 AS BIGINT), 0 UNION ALL
+            SELECT e.dst, p.depth + 1 FROM p JOIN edges e ON e.src = p.v
+        ) CYCLE v SET is_cycle USING path SELECT path FROM p WHERE is_cycle",
+        )
+        .unwrap(),
+    );
+    let mut ring: Vec<i64> = (0..12).collect();
+    ring.push(0);
+    assert_eq!(rows, vec![vec![i64_list_value(&ring)]]);
+
+    // Typed marks: `TO 'Y' DEFAULT 'N'` makes the flag a string.
+    let rows = query_rows(
+        s.execute(
+            "WITH RECURSIVE p(v) AS (
+            SELECT CAST(10 AS BIGINT) UNION ALL
+            SELECT e.dst FROM p JOIN edges e ON e.src = p.v
+        ) CYCLE v SET seen TO 'Y' DEFAULT 'N' USING route
+        SELECT v, seen, cardinality(route) FROM p ORDER BY cardinality(route)",
+        )
+        .unwrap(),
+    );
+    assert_eq!(rows.len(), 13);
+    assert_eq!(
+        rows[0],
+        vec![
+            Value::Int64(10),
+            Value::VarChar("N".into()),
+            Value::Int64(1)
+        ]
+    );
+    assert_eq!(
+        rows[12],
+        vec![
+            Value::Int64(10),
+            Value::VarChar("Y".into()),
+            Value::Int64(13)
+        ]
+    );
+    // `CYCLE` is Mode F only.
+    let err = s
+        .execute(
+            "WITH RECURSIVE p(v) USING KEY (v) AS (SELECT CAST(0 AS BIGINT) UNION
+            SELECT e.dst FROM p JOIN edges e ON e.src = p.v) CYCLE v SET c USING path
+            SELECT * FROM p",
+        )
+        .unwrap_err();
+    assert!(err.to_string().contains("CYCLE"), "{err}");
+}
+
+fn explain_text(s: &mut SqlSession, sql: &str) -> String {
+    query_rows(s.execute(sql).unwrap_or_else(|e| panic!("{sql}: {e}")))
+        .into_iter()
+        .map(|r| match &r[0] {
+            Value::VarChar(line) => line.clone(),
+            other => panic!("{other:?}"),
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[test]
+fn eng10_explain_analyze_reports_per_round_recursion_statistics() {
+    let graph = gen_binary_tree(12);
+    let (_dir, db) = open_graph_db(&graph, "eng10");
+    let mut s = SqlSession::new(Arc::clone(&db));
+    s.execute("SET worker_threads = 1").unwrap();
+    let reach = "WITH RECURSIVE r(v) AS (SELECT 0 UNION
+        SELECT e.dst FROM r JOIN edges e ON e.src = r.v) SELECT COUNT(*) FROM r";
+
+    // Frontiers 1, 2, 4, ..., 2048: 12 nonempty frontiers, 12 step rounds (the last one
+    // finds nothing new). θ = 1 keeps every round on the index; θ = 0 hashes them all.
+    s.execute("SET recursive_lazy_build_threshold = 1.0")
+        .unwrap();
+    let text = explain_text(&mut s, &format!("EXPLAIN ANALYZE {reach}"));
+    assert!(
+        text.contains(
+            "Recursion: rounds=12, termination=fixpoint, invariant_builds=0, frontier first=1 last=2048 max=2048 total=4095, histogram=[1:1 2-8:3 9-64:3 65-512:3 513-4096:2]"
+        ),
+        "{text}"
+    );
+    assert!(
+        text.contains("Adaptive: index_rounds=12, hash_rounds=0"),
+        "{text}"
+    );
+    assert!(text.contains("(actual rows=4095,"), "{text}");
+    assert!(text.contains("FinalPipeline: (actual rows=1,"), "{text}");
+    assert!(text.contains("Execution: time="), "{text}");
+    assert!(
+        text.contains("Recursion totals: rounds=12, frontier_rows=4095, max_frontier=2048"),
+        "{text}"
+    );
+    // The statement statistics carry the same counters.
+    let st = s.last_exec_stats();
+    assert_eq!(
+        (
+            st.recursive_rounds,
+            st.recursive_frontier_rows,
+            st.recursive_max_frontier_rows
+        ),
+        (12, 4095, 2048)
+    );
+
+    s.execute("SET recursive_lazy_build_threshold = 0.05")
+        .unwrap();
+    let text = explain_text(&mut s, &format!("EXPLAIN (ANALYZE) {reach}"));
+    let adaptive = text
+        .lines()
+        .find(|l| l.contains("Adaptive:"))
+        .unwrap_or_else(|| panic!("{text}"));
+    assert!(adaptive.contains("switch_round="), "{text}");
+    assert!(text.contains("invariant_builds=1,"), "{text}");
+
+    // UNION ALL ends on an empty frontier; the hoisted `edges` hash build is counted once.
+    s.execute("SET recursive_lazy_build_threshold = 0").unwrap();
+    let text = explain_text(
+        &mut s,
+        "EXPLAIN ANALYZE WITH RECURSIVE r(v) AS (SELECT 0 UNION ALL
+            SELECT e.dst FROM r JOIN edges e ON e.src = r.v) SELECT COUNT(*) FROM r",
+    );
+    assert!(
+        text.contains("Recursion: rounds=12, termination=empty frontier, invariant_builds=1,"),
+        "{text}"
+    );
+    // Mutual recursion reports one group.
+    let text = explain_text(
+        &mut s,
+        "EXPLAIN ANALYZE WITH RECURSIVE
+            even(v) AS (SELECT 0 UNION SELECT e.dst FROM odd o JOIN edges e ON e.src = o.v),
+            odd(v) AS (SELECT e.dst FROM even x JOIN edges e ON e.src = x.v)
+            SELECT COUNT(*) FROM even",
+    );
+    assert!(text.contains("members=[even(mode=UNION"), "{text}");
+    assert!(text.contains("total=4095"), "{text}");
+
+    // Plain EXPLAIN does not run the query; EXPLAIN ANALYZE of a write is refused.
+    let plain = explain_text(&mut s, &format!("EXPLAIN {reach}"));
+    assert!(!plain.contains("actual rows"), "{plain}");
+    let err = s
+        .execute("EXPLAIN ANALYZE INSERT INTO nodes VALUES (100000)")
+        .unwrap_err();
+    assert!(err.to_string().contains("EXPLAIN ANALYZE"), "{err}");
+    assert_eq!(
+        query_rows(
+            s.execute("SELECT COUNT(*) FROM nodes WHERE id = 100000")
+                .unwrap()
+        ),
+        vec![ints(&[0])]
+    );
+
+    // Spill bytes appear under a tight statement memory limit.
+    s.execute("SET statement_memory_limit_bytes = 262144")
+        .unwrap();
+    let text = explain_text(&mut s, &format!("EXPLAIN ANALYZE {X1_TC}"));
+    let spilled = s.last_exec_stats().bytes_spilled;
+    assert!(spilled > 0, "{text}");
+    assert!(
+        text.contains(&format!("spill={spilled} B, spill_files=")),
+        "{text}"
+    );
+    assert_eq!(db.memory_manager().used_bytes(), 0);
+    assert_eq!(db.spill_manager().active_file_count(), 0);
+}
+
+#[test]
+fn eng10_stream_progress_reports_rounds_and_frontiers() {
+    let graph = gen_path(3000);
+    let (_dir, db) = open_graph_db(&graph, "eng10_progress");
+    let s = SqlSession::new(Arc::clone(&db));
+    let sql = "WITH RECURSIVE r(v) AS (SELECT 0 UNION
+        SELECT e.dst FROM r JOIN edges e ON e.src = r.v) SELECT v FROM r";
+
+    // A watcher thread reads the progress while the recursion runs inside
+    // `execute_stream_params_with_token`, before the stream exists.
+    let token = fdb::CancelToken::new();
+    assert_eq!(token.progress(), None);
+    let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let watcher = {
+        let (token, done) = (token.clone(), Arc::clone(&done));
+        std::thread::spawn(move || {
+            let mut seen = Vec::new();
+            while !done.load(Ordering::Acquire) {
+                if let Some(p) = token.progress() {
+                    seen.push(p.rounds_completed);
+                }
+                std::thread::yield_now();
+            }
+            seen
+        })
+    };
+    let mut stream = s
+        .execute_stream_params_with_token(sql, &[], token.clone())
+        .unwrap();
+    done.store(true, Ordering::Release);
+    let seen = watcher.join().unwrap();
+    assert!(seen.windows(2).all(|w| w[0] <= w[1]), "progress went back");
+    let expected = fdb::RecursionProgress {
+        cte_name: "r".into(),
+        rounds_completed: 3000,
+        current_frontier_rows: 0,
+        cumulative_rows: 3000,
+    };
+    assert_eq!(stream.progress(), Some(expected.clone()));
+    assert_eq!(token.progress(), Some(expected));
+    let mut rows = 0;
+    for b in stream.by_ref() {
+        rows += b.unwrap().num_rows();
+    }
+    assert_eq!(rows, 3000);
+    let st = stream.stats();
+    assert_eq!(
+        (st.recursive_rounds, st.recursive_frontier_rows),
+        (3000, 3000)
+    );
+    drop(stream);
+
+    // A stream without recursion reports none, and reusing the token resets it.
+    let stream = s
+        .execute_stream_params_with_token("SELECT COUNT(*) FROM edges", &[], token.clone())
+        .unwrap();
+    assert_eq!(stream.progress(), None);
+    assert_eq!(token.progress(), None);
+    drop(stream);
+    assert_eq!(db.memory_manager().used_bytes(), 0);
+}
