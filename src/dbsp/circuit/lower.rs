@@ -633,14 +633,13 @@ pub fn lower_plan_graph_to_circuit<C: CircuitCatalog + ?Sized>(
                 stream_cols.push(in_cols);
             }
             RelNode::RecursiveGroup { members } => {
-                if members.len() != 1
-                    || members[0].anchors.len() != 1
-                    || members[0].steps.len() != 1
-                {
+                if members.len() != 1 {
                     return Err(Error::ViewNotIncremental(
-                        "mutual or multi-branch recursive CTEs are not yet supported in materialized views".into(),
+                        "mutually recursive CTEs are not yet supported in materialized views"
+                            .into(),
                     ));
                 }
+                check_single_branch_member(&members[0])?;
                 let member = &members[0];
                 let cte_id = &member.cte_id;
                 let base = &member.anchors[0];

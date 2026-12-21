@@ -687,3 +687,27 @@ fn recursive_branches_lower_strata_and_scoped_key_extensions() {
         );
     }
 }
+
+#[test]
+fn a_long_with_recursive_reference_chain_binds_on_two_mib() {
+    // Review 5bd8f2b F-02: ordering the CTEs of a WITH RECURSIVE list by their references
+    // recursed once per CTE in a chain, so a long generated list aborted the process.
+    const N: usize = 50_000;
+    let mut sql = String::from("WITH RECURSIVE ");
+    for i in 0..N {
+        if i > 0 {
+            sql.push_str(", ");
+        }
+        if i + 1 < N {
+            sql.push_str(&format!("c{i} AS (SELECT k FROM c{})", i + 1));
+        } else {
+            sql.push_str(&format!("c{i} AS (SELECT k FROM t1)"));
+        }
+    }
+    sql.push_str(" SELECT k FROM t1");
+    let rows = query_row_count(
+        run_on_stack("cte_chain", sql, MIN_SUPPORTED_STACK)
+            .expect("a long CTE reference chain must bind"),
+    );
+    assert_eq!(rows, 2, "the fixture has two rows");
+}

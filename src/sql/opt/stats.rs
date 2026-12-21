@@ -671,6 +671,15 @@ pub fn compute_meta(graph: &PlanGraph, provider: &dyn TableStatsProvider) -> Res
                         "mutually recursive CTEs are not yet supported in materialized views"
                             .into(),
                     );
+                } else if members.iter().any(|m| m.steps.len() > 1)
+                    && !matches!(compat, DbspCompat::BatchOnly(_))
+                {
+                    // Several anchors are merged before lowering, several recursive terms are
+                    // not. Keep this in step with `check_single_branch_member`.
+                    compat = DbspCompat::BatchOnly(
+                        "recursive CTEs with more than one recursive term are not yet supported in materialized views"
+                            .into(),
+                    );
                 } else if !matches!(compat, DbspCompat::BatchOnly(_)) {
                     compat = merge_compat(&compat, DbspCompat::Stateful);
                 }

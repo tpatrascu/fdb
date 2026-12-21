@@ -52,6 +52,24 @@ pub(super) fn eval_const_nonneg_usize(
     }
 }
 
+/// Check that a recursive member has one anchor and one recursive term, the only shape the
+/// circuit evaluates. [`PlanGraph::merge_recursive_anchors`] has already merged several anchors
+/// into one.
+pub(super) fn check_single_branch_member(m: &crate::sql::ir::RecMember) -> Result<()> {
+    if m.steps.len() != 1 {
+        return Err(Error::ViewNotIncremental(
+            "recursive CTEs with more than one recursive term are not yet supported in materialized views".into(),
+        ));
+    }
+    if m.anchors.len() != 1 {
+        return Err(Error::InvalidSchema(format!(
+            "internal error: recursive CTE reached the circuit with {} anchors",
+            m.anchors.len()
+        )));
+    }
+    Ok(())
+}
+
 /// Validate that `graph` is fully incrementalizable by [`DbspCircuit`] under `refresh_mode`.
 ///
 /// Rejects `DbspCompat::BatchOnly` nodes, undecorrelated `Apply`, query parameters, `_row_id`,
@@ -83,12 +101,7 @@ pub fn validate_dbsp_plan<C: CircuitCatalog + ?Sized>(
                         "USING KEY requires batch execution".into(),
                     ));
                 }
-                if m.anchors.len() != 1 || m.steps.len() != 1 {
-                    return Err(Error::ViewNotIncremental(
-                        "multi-branch recursive CTEs are not yet supported in materialized views"
-                            .into(),
-                    ));
-                }
+                check_single_branch_member(m)?;
                 let step = m.steps[0];
                 let split = graph.split_recursive_group(id)?;
                 let branch = &split.member_splits[0][0];

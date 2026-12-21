@@ -390,7 +390,7 @@ DELETE FROM sales WHERE id = 2;
 
 ## Recursive and temporal maintenance
 
-Incremental views support a single linear fixed-point step. Keyed iteration (`USING KEY`) raises `Error::ViewNotIncremental`, including for `EXPLAIN DBSP`. A keyed replacement can invalidate earlier derivations. The batch state index does not track those dependencies. Multi-branch steps and preserved-side outer joins on feedback also remain batch-only. Maintenance uses the database round limit and preserves its error kind, count and limit when reporting a terminal failure.
+Incremental views support a single linear fixed-point step. A recursive CTE may have several anchors, which the view evaluates as one union, but only one recursive term. Keyed iteration (`USING KEY`) raises `Error::ViewNotIncremental`, including for `EXPLAIN DBSP`. A keyed replacement can invalidate earlier derivations. The batch state index does not track those dependencies. Several recursive terms, mutual recursion and preserved-side outer joins on feedback also remain batch-only. Maintenance uses the database round limit and preserves its error kind, count and limit when reporting a terminal failure.
 
 The [fixed point](../src/dbsp/ops/fixed_point.rs) keeps round-keyed candidate counts, including suppressed discoveries. UNION also indexes discovery rounds. Removing a bridge revisits exclusions at later rounds so unsupported cycles disappear. Only the consolidated outer change reaches readers.
 

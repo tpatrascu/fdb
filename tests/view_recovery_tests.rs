@@ -2163,3 +2163,100 @@ fn repeated_event_time_advances_bound_the_trace_and_leave_the_result_intact() {
             .all(|(_, disk, _)| *disk > 0 && *disk <= series[0].1 * 2)
     );
 }
+
+#[test]
+fn multi_anchor_recursive_views_stay_incremental_across_a_checkpoint_and_reopen() {
+    // Review 5bd8f2b F-01: once the binder kept each anchor branch apart, a recursive CTE with
+    // several anchors was refused as a materialized view. Several recursive terms were never
+    // incremental and are still refused, now with the same reason in the planner and the circuit.
+    let dir = TestDir::new("multi_anchor_recursive");
+    let reach_sql = "WITH RECURSIVE reach(node) AS (
+            SELECT id FROM roots
+            UNION
+            SELECT id + 100 FROM extra_roots
+            UNION
+            SELECT e.dst FROM reach r JOIN edges e ON e.src = r.node
+        ) SELECT node FROM reach";
+    let seq_sql = "WITH RECURSIVE r(n) AS (
+            SELECT 1 UNION ALL SELECT 2 UNION ALL SELECT n + 1 FROM r WHERE n < 5
+        ) SELECT n FROM r";
+    let views = [
+        ("reach_sync", "SYNC", reach_sql),
+        ("reach_async", "ASYNC", reach_sql),
+        ("seq_sync", "SYNC", seq_sql),
+    ];
+    {
+        let mut s = open(&dir);
+        s.execute_batch(
+            "CREATE TABLE roots (id BIGINT);
+             CREATE TABLE extra_roots (id BIGINT);
+             CREATE TABLE edges (src BIGINT, dst BIGINT);
+             INSERT INTO roots VALUES (1);
+             INSERT INTO extra_roots VALUES (0);
+             INSERT INTO edges VALUES (1, 2), (2, 3), (100, 101), (101, 2);",
+        )
+        .unwrap();
+        for (name, mode, sql) in views {
+            s.execute(&format!(
+                "CREATE MATERIALIZED VIEW {name} REFRESH {mode} AS {sql}"
+            ))
+            .unwrap_or_else(|e| panic!("{name}: {e}"));
+            check(&mut s, name, sql, "after create");
+        }
+        // Both anchors feed the bag: 1, 2, 2, 3, 3, 4, 4, 5, 5.
+        assert_eq!(
+            bag(&mut s, "SELECT * FROM seq_sync")
+                .values()
+                .sum::<usize>(),
+            9
+        );
+
+        s.execute_batch(
+            "INSERT INTO edges VALUES (3, 4);
+             DELETE FROM roots WHERE id = 1;
+             INSERT INTO extra_roots VALUES (5);",
+        )
+        .unwrap();
+        for (name, _, sql) in views {
+            check(&mut s, name, sql, "after changes");
+        }
+        for (name, _, _) in views {
+            s.db().checkpoint_view(name).unwrap();
+        }
+        s.execute_batch(
+            "INSERT INTO roots VALUES (4);
+             DELETE FROM edges WHERE src = 101;",
+        )
+        .unwrap();
+        for (name, _, sql) in views {
+            check(&mut s, name, sql, "after the checkpoint");
+        }
+        close(s);
+    }
+
+    let mut s = open(&dir);
+    assert_no_reseed(recovery(&s), views.len() as u64);
+    for (name, _, sql) in views {
+        check(&mut s, name, sql, "after reopen");
+    }
+    s.execute("INSERT INTO edges VALUES (4, 1), (105, 1)")
+        .unwrap();
+    for (name, _, sql) in views {
+        check(&mut s, name, sql, "after reopen and changes");
+    }
+
+    let err = s
+        .execute(
+            "CREATE MATERIALIZED VIEW two_steps AS WITH RECURSIVE r(n) AS (
+                SELECT 1
+                UNION ALL SELECT n + 1 FROM r WHERE n < 5
+                UNION ALL SELECT n + 10 FROM r WHERE n < 3
+            ) SELECT n FROM r",
+        )
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("more than one recursive term"),
+        "unexpected error: {err}"
+    );
+    close(s);
+}

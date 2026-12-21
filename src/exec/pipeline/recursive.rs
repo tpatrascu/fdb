@@ -655,21 +655,17 @@ pub(crate) fn execute_recursive_group_stage(
                 delta_indexes[slot].write().unwrap().append_spool(f, ctx)?;
             }
         }
+        // `R_new = R_old ⊔ Δ` reads the spools of earlier rounds in place, so building it
+        // never copies rows that are already in `R_old`.
+        let share_rows = ctx.target_batch_size() as u64;
         let mut round_new_spools: Vec<Option<Arc<SpoolBuffer>>> = vec![None; num_members];
         for m_idx in 0..num_members {
             if needs_new_spool[m_idx] {
-                let spool = if r_old_counts[m_idx] == 0 {
-                    Arc::clone(&frontiers[m_idx])
-                } else if frontiers[m_idx].is_empty() {
-                    Arc::clone(&old_spools[m_idx])
-                } else {
-                    let combined = Arc::new(SpoolBuffer::new());
-                    append_spool_to_spool(&old_spools[m_idx], &combined, ctx)?;
-                    append_spool_to_spool(&frontiers[m_idx], &combined, ctx)?;
-                    combined.seal_checked(ctx)?;
-                    combined
-                };
-                round_new_spools[m_idx] = Some(spool);
+                round_new_spools[m_idx] = Some(SpoolBuffer::concat(
+                    &[&old_spools[m_idx], &frontiers[m_idx]],
+                    share_rows,
+                    ctx,
+                )?);
             }
         }
 
@@ -711,9 +707,6 @@ pub(crate) fn execute_recursive_group_stage(
                             &adaptive_desc.inlj,
                             desc.members[v.target_member_idx].schema.clone(),
                             &captured,
-                            &frontiers,
-                            &old_spools,
-                            &round_new_spools,
                             states[v.target_member_idx].clone(),
                             &old_indexes,
                             &delta_indexes,
@@ -739,9 +732,6 @@ pub(crate) fn execute_recursive_group_stage(
                     v,
                     desc.members[v.target_member_idx].schema.clone(),
                     &captured,
-                    &frontiers,
-                    &old_spools,
-                    &round_new_spools,
                     states[v.target_member_idx].clone(),
                     &old_indexes,
                     &delta_indexes,
@@ -771,18 +761,25 @@ pub(crate) fn execute_recursive_group_stage(
         }
         for m_idx in 0..num_members {
             if needs_old_spool[m_idx] || needs_new_spool[m_idx] {
-                if let Some(new_sp) = round_new_spools[m_idx].take() {
-                    old_spools[m_idx] = new_sp;
-                } else if !frontiers[m_idx].is_empty() {
-                    if r_old_counts[m_idx] == 0 {
-                        old_spools[m_idx] = Arc::clone(&frontiers[m_idx]);
-                    } else {
-                        let combined = Arc::new(SpoolBuffer::new());
-                        append_spool_to_spool(&old_spools[m_idx], &combined, ctx)?;
-                        append_spool_to_spool(&frontiers[m_idx], &combined, ctx)?;
-                        combined.seal_checked(ctx)?;
-                        old_spools[m_idx] = combined;
-                    }
+                old_spools[m_idx] = match round_new_spools[m_idx].take() {
+                    Some(new_sp) => new_sp,
+                    None => SpoolBuffer::concat(
+                        &[&old_spools[m_idx], &frontiers[m_idx]],
+                        share_rows,
+                        ctx,
+                    )?,
+                };
+                // `R_old` keeps every earlier frontier. Under memory pressure, move the ones
+                // still in memory to disk once instead of holding them until the fixpoint.
+                // Waiting for a share of the trigger keeps each spilled part large, so a long
+                // recursion does not leave a file per round.
+                let memory = ctx.memory_manager();
+                if memory.should_spill()
+                    && old_spools[m_idx].in_memory_bytes() >= memory.spill_trigger_bytes() / 8
+                {
+                    #[cfg(test)]
+                    crate::exec::profile::count("recursive_r_old_spills", 1);
+                    old_spools[m_idx] = old_spools[m_idx].spill_in_memory_parts(ctx)?;
                 }
             }
             r_old_counts[m_idx] = r_old_counts[m_idx].saturating_add(frontiers[m_idx].total_rows());
@@ -817,6 +814,125 @@ pub(crate) fn execute_recursive_group_stage(
 #[cfg(test)]
 mod tests {
     use super::index_probe_round;
+    use crate::exec::profile::measure;
+    use crate::{Database, DbConfig, SqlResult, SqlSession, Value};
+    use std::sync::Arc;
+
+    fn open(tag: &str, tight: bool) -> (std::path::PathBuf, Arc<Database>) {
+        let dir = std::env::temp_dir().join(format!("fdb-recursive-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut cfg = DbConfig {
+            sync_on_commit: false,
+            ..Default::default()
+        };
+        // Profile counters are per thread.
+        cfg.exec.worker_threads = 1;
+        if tight {
+            cfg.exec.memory_limit_bytes = 1 << 20;
+            cfg.exec.spill_trigger_ratio = 0.25;
+            cfg.exec.target_batch_size = 16;
+        }
+        let db = Arc::new(Database::open(&dir, cfg).unwrap());
+        (dir, db)
+    }
+
+    fn rows(result: SqlResult) -> Vec<Vec<Value>> {
+        let SqlResult::Query { rows, .. } = result else {
+            panic!("expected a query result")
+        };
+        rows
+    }
+
+    #[test]
+    fn growing_r_old_is_not_copied_every_round() {
+        // Review 5bd8f2b F-04: each round copied all of R_old into a new spool, twice. Without
+        // an index, both self-references read R_old or R_new through spools, and this
+        // recursion adds one row per round.
+        for tight in [false, true] {
+            let n = 300usize;
+            let (dir, db) = open(&format!("r-old-{tight}"), tight);
+            let mut s = SqlSession::new(db.clone());
+            let sql = format!(
+                "WITH RECURSIVE r(n, pad) AS (
+                    SELECT CAST(1 AS BIGINT), CAST('{}' AS VARCHAR)
+                    UNION
+                    SELECT a.n + 1, a.pad FROM r a, r b WHERE b.n = 1 AND a.n < {n}
+                ) SELECT COUNT(*), MIN(n), MAX(n) FROM r",
+                "x".repeat(2000)
+            );
+            let (result, p) = measure(false, || s.execute(&sql).unwrap());
+            assert_eq!(
+                rows(result),
+                vec![vec![
+                    Value::Int64(n as i64),
+                    Value::Int64(1),
+                    Value::Int64(n as i64)
+                ]],
+                "tight={tight}"
+            );
+            // Copying R_old wrote about n * n rows. Each row is now written a bounded number
+            // of times: the output, and at most once more when memory is tight.
+            let written = p.calls.get("spool_rows_written").copied().unwrap_or(0);
+            eprintln!("tight={tight} n={n}: {written} spool rows written, {p:?}");
+            assert!(
+                written <= 4 * n,
+                "tight={tight}: wrote {written} spool rows"
+            );
+            if tight {
+                assert!(
+                    p.calls
+                        .get("recursive_r_old_spills")
+                        .is_some_and(|&c| c > 0),
+                    "the tight run must move R_old to disk: {p:?}"
+                );
+            }
+            assert_eq!(db.memory_manager().used_bytes(), 0);
+            drop(s);
+            drop(db);
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn many_matches_of_one_key_join_in_chunks() {
+        // Review 5bd8f2b F-05: the R_old / Δ index lookup emitted one batch per matched row.
+        // In the non-linear closure of a path, a node reaches every later node.
+        let m = 64i64;
+        let (dir, db) = open("keyed-lookup", false);
+        let mut s = SqlSession::new(db.clone());
+        s.execute("CREATE TABLE edges(src BIGINT, dst BIGINT)")
+            .unwrap();
+        let values: Vec<String> = (0..m - 1).map(|i| format!("({i},{})", i + 1)).collect();
+        s.execute(&format!("INSERT INTO edges VALUES {}", values.join(",")))
+            .unwrap();
+        let sql = "WITH RECURSIVE p(a, b) AS (
+                SELECT src, dst FROM edges
+                UNION
+                SELECT p1.a, p2.b FROM p p1 JOIN p p2 ON p1.b = p2.a
+            ) SELECT COUNT(*), SUM(b - a) FROM p";
+        let plan = format!("{:?}", s.execute(&format!("EXPLAIN {sql}")).unwrap());
+        assert!(plan.contains("KeyedStateLookupJoin"), "{plan}");
+        let (result, p) = measure(false, || s.execute(sql).unwrap());
+        let pairs = m * (m - 1) / 2;
+        let distance: i64 = (1..m).map(|d| d * (m - d)).sum();
+        assert_eq!(
+            rows(result),
+            vec![vec![Value::Int64(pairs), Value::Int64(distance)]]
+        );
+        // The matches of one probe batch fit in one chunk, so each probe batch yields at most
+        // one output batch. One batch per match was more than the number of pairs.
+        let probes = p.calls["keyed_lookup_probe_batches"];
+        let batches = p.calls["keyed_lookup_output_batches"];
+        eprintln!("{pairs} pairs: {probes} probe batches, {batches} output batches");
+        assert!(
+            batches <= probes && (probes as i64) < pairs,
+            "{batches} lookup output batches for {probes} probe batches and {pairs} pairs"
+        );
+        assert_eq!(db.memory_manager().used_bytes(), 0);
+        drop(s);
+        drop(db);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn index_probe_round_follows_threshold_bounds() {

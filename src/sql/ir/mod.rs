@@ -2239,6 +2239,65 @@ impl PlanGraph {
         })
     }
 
+    /// Give every recursive member that has several anchors a single `UnionAll` anchor over
+    /// them.
+    ///
+    /// The DBSP lowering evaluates one anchor per member. Lowering already coerced every anchor
+    /// to the member's column types, so the union matches columns by position.
+    pub fn merge_recursive_anchors(&mut self) -> Result<()> {
+        let schemas = self.compute_output_schemas()?;
+        for id in self.topological_order()? {
+            let RelNode::RecursiveGroup { members } = self.node(id) else {
+                continue;
+            };
+            let multi: Vec<(usize, Vec<NodeId>)> = members
+                .iter()
+                .enumerate()
+                .filter(|(_, m)| m.anchors.len() > 1)
+                .map(|(i, m)| (i, m.anchors.clone()))
+                .collect();
+            for (member_idx, anchors) in multi {
+                let first = &schemas[anchors[0].0 as usize];
+                let mut output_cols = Vec::with_capacity(first.len());
+                for (pos, &col) in first.iter().enumerate() {
+                    let info = self.col_info(col).clone();
+                    let mut nullable = false;
+                    for anchor in &anchors {
+                        let other = schemas[anchor.0 as usize]
+                            .get(pos)
+                            .map(|&c| self.col_info(c));
+                        match other {
+                            Some(o) if o.data_type == info.data_type => nullable |= o.nullable,
+                            _ => {
+                                return Err(Error::SqlPlan(format!(
+                                    "internal error: anchors of a recursive CTE differ in column {}",
+                                    pos + 1
+                                )));
+                            }
+                        }
+                    }
+                    output_cols.push(self.mint_col(info.name, info.data_type, nullable));
+                }
+                if anchors
+                    .iter()
+                    .any(|a| schemas[a.0 as usize].len() != output_cols.len())
+                {
+                    return Err(Error::SqlPlan(
+                        "internal error: anchors of a recursive CTE differ in width".into(),
+                    ));
+                }
+                let union = self.add_node(RelNode::UnionAll {
+                    inputs: anchors,
+                    output_cols,
+                });
+                if let RelNode::RecursiveGroup { members } = self.node_mut(id) {
+                    members[member_idx].anchors = vec![union];
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Return the set of all nodes inside every `RecursiveGroup`'s steps that depend on any
     /// member of that group. Outer lowerers skip these nodes and lower them inside the
     /// recursive operator instead.

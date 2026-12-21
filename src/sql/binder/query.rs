@@ -189,61 +189,65 @@ fn bind_query_ctx_inner(
 ///
 /// Emits components in reverse topological order: if component A references component B,
 /// B is emitted before A.
+///
+/// The walk keeps its own call stack, so a long chain of CTE references cannot overflow the
+/// thread's stack.
 fn tarjan_scc(n: usize, deps: &[std::collections::BTreeSet<usize>]) -> Vec<Vec<usize>> {
-    struct State<'a> {
-        deps: &'a [std::collections::BTreeSet<usize>],
-        index: usize,
-        indices: Vec<Option<usize>>,
-        lowlink: Vec<usize>,
-        on_stack: Vec<bool>,
-        stack: Vec<usize>,
-        sccs: Vec<Vec<usize>>,
-    }
+    let mut next_index = 0;
+    let mut indices: Vec<Option<usize>> = vec![None; n];
+    let mut lowlink = vec![0; n];
+    let mut on_stack = vec![false; n];
+    let mut stack = Vec::new();
+    let mut sccs = Vec::new();
+    // One frame per vertex being visited, with the dependencies it has yet to visit.
+    let mut call: Vec<(usize, std::collections::btree_set::Iter<'_, usize>)> = Vec::new();
 
-    fn strongconnect(v: usize, st: &mut State<'_>) {
-        st.indices[v] = Some(st.index);
-        st.lowlink[v] = st.index;
-        st.index += 1;
-        st.stack.push(v);
-        st.on_stack[v] = true;
-
-        for &w in &st.deps[v] {
-            if st.indices[w].is_none() {
-                strongconnect(w, st);
-                st.lowlink[v] = st.lowlink[v].min(st.lowlink[w]);
-            } else if st.on_stack[w] {
-                st.lowlink[v] = st.lowlink[v].min(st.indices[w].unwrap());
-            }
+    for root in 0..n {
+        if indices[root].is_some() {
+            continue;
         }
+        indices[root] = Some(next_index);
+        lowlink[root] = next_index;
+        next_index += 1;
+        stack.push(root);
+        on_stack[root] = true;
+        call.push((root, deps[root].iter()));
 
-        if st.lowlink[v] == st.indices[v].unwrap() {
-            let mut comp = Vec::new();
-            while let Some(w) = st.stack.pop() {
-                st.on_stack[w] = false;
-                comp.push(w);
-                if w == v {
-                    break;
+        while let Some((v, pending)) = call.last_mut() {
+            let v = *v;
+            if let Some(&w) = pending.next() {
+                match indices[w] {
+                    None => {
+                        indices[w] = Some(next_index);
+                        lowlink[w] = next_index;
+                        next_index += 1;
+                        stack.push(w);
+                        on_stack[w] = true;
+                        call.push((w, deps[w].iter()));
+                    }
+                    Some(w_index) if on_stack[w] => lowlink[v] = lowlink[v].min(w_index),
+                    Some(_) => {}
                 }
+                continue;
             }
-            st.sccs.push(comp);
+            call.pop();
+            if Some(lowlink[v]) == indices[v] {
+                let mut comp = Vec::new();
+                while let Some(w) = stack.pop() {
+                    on_stack[w] = false;
+                    comp.push(w);
+                    if w == v {
+                        break;
+                    }
+                }
+                sccs.push(comp);
+            }
+            if let Some(&(parent, _)) = call.last() {
+                lowlink[parent] = lowlink[parent].min(lowlink[v]);
+            }
         }
     }
-
-    let mut st = State {
-        deps,
-        index: 0,
-        indices: vec![None; n],
-        lowlink: vec![0; n],
-        on_stack: vec![false; n],
-        stack: Vec::new(),
-        sccs: Vec::new(),
-    };
-    for v in 0..n {
-        if st.indices[v].is_none() {
-            strongconnect(v, &mut st);
-        }
-    }
-    st.sccs
+    sccs
 }
 
 fn collect_cte_refs_in_query(
@@ -2699,4 +2703,51 @@ fn combine_branches(
         right: Box::new(bound_right),
         output_columns,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::tarjan_scc;
+    use std::collections::BTreeSet;
+
+    #[test]
+    fn tarjan_emits_dependencies_before_dependents_and_groups_cycles() {
+        // 0 -> 1 -> 2 -> 1, 3 -> 0, 4 alone.
+        let deps: Vec<BTreeSet<usize>> = vec![
+            BTreeSet::from([1]),
+            BTreeSet::from([2]),
+            BTreeSet::from([1]),
+            BTreeSet::from([0]),
+            BTreeSet::new(),
+        ];
+        let mut sccs = tarjan_scc(deps.len(), &deps);
+        for comp in &mut sccs {
+            comp.sort_unstable();
+        }
+        assert_eq!(sccs, vec![vec![1, 2], vec![0], vec![3], vec![4]]);
+    }
+
+    #[test]
+    fn tarjan_walks_a_long_reference_chain_on_a_small_stack() {
+        // F-02: the recursive version used one stack frame per CTE in the chain.
+        const N: usize = 200_000;
+        let handle = std::thread::Builder::new()
+            .stack_size(256 * 1024)
+            .spawn(|| {
+                let deps: Vec<BTreeSet<usize>> = (0..N)
+                    .map(|i| {
+                        if i + 1 < N {
+                            BTreeSet::from([i + 1])
+                        } else {
+                            BTreeSet::new()
+                        }
+                    })
+                    .collect();
+                tarjan_scc(N, &deps)
+            })
+            .unwrap();
+        let sccs = handle.join().expect("Tarjan must not overflow the stack");
+        assert_eq!(sccs.len(), N);
+        assert!(sccs.iter().rev().map(|c| c[0]).eq(0..N));
+    }
 }

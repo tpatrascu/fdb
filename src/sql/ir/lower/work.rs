@@ -416,25 +416,45 @@ impl Lowerer {
     }
 }
 
-fn find_node_path(
-    graph: &PlanGraph,
-    cur: NodeId,
-    target: NodeId,
-    out: &mut Vec<NodeId>,
-) -> bool {
-    out.push(cur);
-    if cur == target {
+/// Find a path from `root` down to `target`, without entering nested recursive groups, and
+/// write it to `out` root first. Returns `false` if there is none.
+///
+/// The walk keeps its own stack, so a deep step plan cannot overflow the thread's stack, and
+/// it visits each node at most once, so subtrees shared by several parents are not walked
+/// again.
+fn find_node_path(graph: &PlanGraph, root: NodeId, target: NodeId, out: &mut Vec<NodeId>) -> bool {
+    out.clear();
+    if root == target {
+        out.push(root);
         return true;
     }
-    if !matches!(graph.node(cur), RelNode::RecursiveGroup { .. }) {
-        for ch in graph.node(cur).children() {
-            if find_node_path(graph, ch, target, out) {
-                return true;
-            }
+    let mut visited = BTreeSet::from([root]);
+    // `(node, its children, index of the next child to try)`, root first.
+    let mut path: Vec<(NodeId, Vec<NodeId>, usize)> = vec![(root, walk_children(graph, root), 0)];
+    while let Some((_, children, next)) = path.last_mut() {
+        let Some(&child) = children.get(*next) else {
+            path.pop();
+            continue;
+        };
+        *next += 1;
+        if child == target {
+            out.extend(path.iter().map(|(node, ..)| *node));
+            out.push(child);
+            return true;
+        }
+        if visited.insert(child) {
+            path.push((child, walk_children(graph, child), 0));
         }
     }
-    out.pop();
     false
+}
+
+fn walk_children(graph: &PlanGraph, node: NodeId) -> Vec<NodeId> {
+    if matches!(graph.node(node), RelNode::RecursiveGroup { .. }) {
+        Vec::new()
+    } else {
+        graph.node(node).children()
+    }
 }
 
 fn schedule<'a>(
@@ -452,5 +472,79 @@ fn schedule<'a>(
             }
             work.extend([Task::Save(q), Task::Query(q)]);
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sql::binder::JoinKind;
+
+    fn cross(graph: &mut PlanGraph, left: NodeId, right: NodeId) -> NodeId {
+        graph.add_node(RelNode::Join {
+            left,
+            right,
+            kind: JoinKind::Cross,
+            mark_col: None,
+            eq_keys: Vec::new(),
+            residual: Vec::new(),
+            range_pred: None,
+        })
+    }
+
+    #[test]
+    fn cycle_path_search_walks_a_deep_step_plan_on_a_small_stack() {
+        // F-02: the recursive search used one stack frame per plan level.
+        const DEPTH: usize = 200_000;
+        let handle = std::thread::Builder::new()
+            .stack_size(256 * 1024)
+            .spawn(|| {
+                let mut graph = PlanGraph::new();
+                let leaf = graph.add_node(RelNode::Empty { cols: Vec::new() });
+                let mut top = leaf;
+                for _ in 0..DEPTH {
+                    top = graph.add_node(RelNode::Filter {
+                        input: top,
+                        predicates: Vec::new(),
+                    });
+                }
+                let mut path = Vec::new();
+                let found = find_node_path(&graph, top, leaf, &mut path);
+                (
+                    found,
+                    path.len(),
+                    path.first().copied(),
+                    path.last().copied(),
+                    top,
+                    leaf,
+                )
+            })
+            .unwrap();
+        let (found, len, first, last, top, leaf) = handle
+            .join()
+            .expect("the search must not overflow the stack");
+        assert!(found);
+        assert_eq!(len, DEPTH + 1);
+        assert_eq!((first, last), (Some(top), Some(leaf)));
+    }
+
+    #[test]
+    fn cycle_path_search_visits_shared_subtrees_once() {
+        // Each level joins the previous level with itself, so the plan has 2^64 root-to-leaf
+        // paths through 64 nodes. The target hangs off the root's right side, after them all.
+        let mut graph = PlanGraph::new();
+        let mut shared = graph.add_node(RelNode::Empty { cols: Vec::new() });
+        for _ in 0..64 {
+            shared = cross(&mut graph, shared, shared);
+        }
+        let target = graph.add_node(RelNode::Empty { cols: Vec::new() });
+        let root = cross(&mut graph, shared, target);
+        let mut path = Vec::new();
+        assert!(find_node_path(&graph, root, target, &mut path));
+        assert_eq!(path, vec![root, target]);
+
+        let missing = graph.add_node(RelNode::Empty { cols: Vec::new() });
+        assert!(!find_node_path(&graph, root, missing, &mut path));
+        assert!(path.is_empty());
     }
 }

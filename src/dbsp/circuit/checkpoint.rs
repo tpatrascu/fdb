@@ -217,6 +217,31 @@ struct LayoutEncoder<'a> {
     cte_owners: HashMap<CteId, u32>,
 }
 
+/// The byte that opens a node's layout. Each kind has its own, so the bytes after it are read
+/// for one kind only. `None` for a node that has no layout.
+fn node_tag(node: &RelNode) -> Option<u8> {
+    Some(match node {
+        RelNode::Scan { .. } => 0,
+        RelNode::ViewScan { .. } => 1,
+        RelNode::Values { .. } => 2,
+        RelNode::Empty { .. } => 3,
+        RelNode::Filter { .. } => 4,
+        RelNode::Project { .. } => 5,
+        RelNode::UnionAll { .. } => 6,
+        RelNode::Negate { .. } => 7,
+        RelNode::Join { .. } => 8,
+        RelNode::Aggregate { .. } => 9,
+        RelNode::Distinct { .. } => 10,
+        RelNode::Window { .. } => 11,
+        RelNode::TopK { .. } => 12,
+        RelNode::RecursiveGroup { .. } => 13,
+        RelNode::RecursiveSelfRef { .. } => 14,
+        RelNode::TableFunc { .. } => 15,
+        RelNode::RecursiveOutput { .. } => 16,
+        RelNode::Apply { .. } => return None,
+    })
+}
+
 impl LayoutEncoder<'_> {
     fn u8(&mut self, v: u8) {
         self.out.push(v);
@@ -558,6 +583,9 @@ impl LayoutEncoder<'_> {
     }
 
     fn node(&mut self, node: &RelNode, loc: LogicalOpLocation, ops: &[CircuitOp]) -> Result<()> {
+        if let Some(tag) = node_tag(node) {
+            self.u8(tag);
+        }
         match node {
             RelNode::Scan {
                 table_id,
@@ -565,7 +593,6 @@ impl LayoutEncoder<'_> {
                 pushed_filters,
                 ..
             } => {
-                self.u8(0);
                 self.u32(table_id.0);
                 self.len(cols.len());
                 for &(source, col) in cols {
@@ -591,7 +618,6 @@ impl LayoutEncoder<'_> {
                         "circuit does not match the plan it was lowered from".into(),
                     ));
                 };
-                self.u8(1);
                 self.u32(view_id.0);
                 self.len(cols.len());
                 for &(source, col) in cols {
@@ -600,7 +626,6 @@ impl LayoutEncoder<'_> {
                 }
             }
             RelNode::Values { cols, rows } => {
-                self.u8(2);
                 self.cols(cols);
                 self.len(rows.len());
                 for row in rows {
@@ -608,7 +633,6 @@ impl LayoutEncoder<'_> {
                 }
             }
             RelNode::Empty { cols } => {
-                self.u8(3);
                 self.cols(cols);
             }
             RelNode::TableFunc {
@@ -617,7 +641,6 @@ impl LayoutEncoder<'_> {
                 args,
                 output_cols,
             } => {
-                self.u8(15);
                 self.u8(u8::from(input.is_some()));
                 if let Some(inp) = input {
                     self.input(*inp);
@@ -640,12 +663,10 @@ impl LayoutEncoder<'_> {
                 self.cols(output_cols);
             }
             RelNode::Filter { input, predicates } => {
-                self.u8(4);
                 self.input(*input);
                 self.exprs(predicates);
             }
             RelNode::Project { input, exprs } => {
-                self.u8(5);
                 self.input(*input);
                 self.len(exprs.len());
                 for (col, e) in exprs {
@@ -657,7 +678,6 @@ impl LayoutEncoder<'_> {
                 inputs,
                 output_cols,
             } => {
-                self.u8(6);
                 self.len(inputs.len());
                 for &id in inputs {
                     self.input(id);
@@ -665,7 +685,6 @@ impl LayoutEncoder<'_> {
                 self.cols(output_cols);
             }
             RelNode::Negate { input } => {
-                self.u8(7);
                 self.input(*input);
             }
             RelNode::Join {
@@ -677,7 +696,6 @@ impl LayoutEncoder<'_> {
                 residual,
                 range_pred,
             } => {
-                self.u8(8);
                 self.input(*left);
                 self.input(*right);
                 self.join_kind(*kind);
@@ -731,7 +749,6 @@ impl LayoutEncoder<'_> {
                 group_by,
                 aggs,
             } => {
-                self.u8(9);
                 self.input(*input);
                 self.cols(group_by);
                 self.len(aggs.len());
@@ -757,7 +774,6 @@ impl LayoutEncoder<'_> {
                 }
             }
             RelNode::Distinct { input } => {
-                self.u8(10);
                 self.input(*input);
             }
             RelNode::Window {
@@ -766,7 +782,6 @@ impl LayoutEncoder<'_> {
                 order_by,
                 funcs,
             } => {
-                self.u8(11);
                 self.input(*input);
                 self.exprs(partition_by);
                 self.order(order_by);
@@ -799,21 +814,19 @@ impl LayoutEncoder<'_> {
                 limit,
                 offset,
             } => {
-                self.u8(12);
                 self.input(*input);
                 self.order(order_by);
                 self.opt_expr(limit.as_ref());
                 self.opt_expr(offset.as_ref());
             }
             RelNode::RecursiveGroup { members } => {
-                if members.len() != 1
-                    || members[0].anchors.len() != 1
-                    || members[0].steps.len() != 1
-                {
+                if members.len() != 1 {
                     return Err(Error::ViewNotIncremental(
-                        "mutual or multi-branch recursive CTEs are not yet supported in materialized views".into(),
+                        "mutually recursive CTEs are not yet supported in materialized views"
+                            .into(),
                     ));
                 }
+                check_single_branch_member(&members[0])?;
                 let m = &members[0];
                 let LogicalOpLocation::Outer(sid) = loc else {
                     return Err(Error::InvalidSchema(
@@ -830,7 +843,6 @@ impl LayoutEncoder<'_> {
                         "circuit does not match the plan it was lowered from".into(),
                     ));
                 };
-                self.u8(13);
                 self.cte_owner(m.cte_id);
                 self.input(m.anchors[0]);
                 self.input(m.steps[0]);
@@ -868,7 +880,6 @@ impl LayoutEncoder<'_> {
                 cte_id,
                 cols,
             } => {
-                self.u8(15);
                 self.input(*group);
                 self.cte_owner(*cte_id);
                 self.cols(cols);
@@ -879,7 +890,6 @@ impl LayoutEncoder<'_> {
                         "circuit does not match the plan it was lowered from".into(),
                     ));
                 };
-                self.u8(14);
                 self.cte_owner(*cte_id);
                 self.cols(cols);
                 self.u32(owner.0 as u32);
@@ -953,5 +963,119 @@ impl LayoutEncoder<'_> {
         }
         self.bool(spine.bloom_enabled());
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::node_tag;
+    use crate::sql::binder::{CteId, JoinKind, TableFuncKind};
+    use crate::sql::ir::{ApplyKind, NodeId, RecursiveSelfRole, RelNode};
+    use crate::types::{DataType, TableId};
+
+    #[test]
+    fn every_plan_node_kind_has_its_own_layout_tag() {
+        // F-03: RecursiveOutput reused TableFunc's tag. `node_tag` matches exhaustively, so a
+        // new kind must be added here and to the list below.
+        let n = NodeId(0);
+        let nodes = [
+            RelNode::Scan {
+                table_id: TableId(1),
+                table_name: String::new(),
+                schema_version: 0,
+                cols: Vec::new(),
+                row_id_range: None,
+                pushed_filters: Vec::new(),
+                index_hint: None,
+            },
+            RelNode::ViewScan {
+                view_name: String::new(),
+                registration_id: 0,
+                cols: Vec::new(),
+            },
+            RelNode::Values {
+                cols: Vec::new(),
+                rows: Vec::new(),
+            },
+            RelNode::Empty { cols: Vec::new() },
+            RelNode::TableFunc {
+                input: None,
+                kind: TableFuncKind::GenerateSeries {
+                    elem_type: DataType::Int64,
+                    with_ordinality: false,
+                },
+                args: Vec::new(),
+                output_cols: Vec::new(),
+            },
+            RelNode::Filter {
+                input: n,
+                predicates: Vec::new(),
+            },
+            RelNode::Project {
+                input: n,
+                exprs: Vec::new(),
+            },
+            RelNode::UnionAll {
+                inputs: Vec::new(),
+                output_cols: Vec::new(),
+            },
+            RelNode::Negate { input: n },
+            RelNode::Join {
+                left: n,
+                right: n,
+                kind: JoinKind::Inner,
+                mark_col: None,
+                eq_keys: Vec::new(),
+                residual: Vec::new(),
+                range_pred: None,
+            },
+            RelNode::Aggregate {
+                input: n,
+                group_by: Vec::new(),
+                aggs: Vec::new(),
+            },
+            RelNode::Distinct { input: n },
+            RelNode::Window {
+                input: n,
+                partition_by: Vec::new(),
+                order_by: Vec::new(),
+                funcs: Vec::new(),
+            },
+            RelNode::TopK {
+                input: n,
+                order_by: Vec::new(),
+                limit: None,
+                offset: None,
+            },
+            RelNode::RecursiveGroup {
+                members: Vec::new(),
+            },
+            RelNode::RecursiveOutput {
+                group: n,
+                cte_id: CteId(0),
+                cols: Vec::new(),
+            },
+            RelNode::RecursiveSelfRef {
+                role: RecursiveSelfRole::Working,
+                cte_id: CteId(0),
+                cols: Vec::new(),
+            },
+        ];
+        let mut tags: Vec<u8> = nodes
+            .iter()
+            .map(|node| node_tag(node).expect("node kind has a layout"))
+            .collect();
+        tags.sort_unstable();
+        let before = tags.len();
+        tags.dedup();
+        assert_eq!(tags.len(), before, "two plan node kinds share a layout tag");
+
+        let apply = RelNode::Apply {
+            outer: n,
+            inner: n,
+            kind: ApplyKind::Inner,
+            correlated_cols: Vec::new(),
+        };
+        assert_eq!(node_tag(&apply), None);
     }
 }

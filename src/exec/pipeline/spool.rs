@@ -407,6 +407,26 @@ enum SealedSpool {
         offset: usize,
         limit: Option<usize>,
     },
+    /// Sealed in-memory or spilled spools read one after another without copying them.
+    Chain(ChainedSpool),
+}
+
+/// Parts of a [`SealedSpool::Chain`]. Each part is sealed `InMemory` or `SpilledRuns` and holds
+/// rows. A read position counts batches of an in-memory part and blocks of a spilled one.
+struct ChainedSpool {
+    parts: Vec<Arc<SpoolBuffer>>,
+    /// Read positions before the end of each part.
+    ends: Vec<usize>,
+    _reservation: MemoryReservation,
+}
+
+impl ChainedSpool {
+    /// The part holding read position `flat`, and the position within it.
+    fn locate(&self, flat: usize) -> Option<(&SpoolBuffer, usize)> {
+        let part = self.ends.partition_point(|&end| end <= flat);
+        let start = if part == 0 { 0 } else { self.ends[part - 1] };
+        self.parts.get(part).map(|p| (p.as_ref(), flat - start))
+    }
 }
 
 /// Immutable-once-finalized batch buffer shared between a breaker sink (`CteSpoolSink`,
@@ -449,6 +469,127 @@ impl SpoolBuffer {
         }
     }
 
+    /// Memory held by the in-memory parts of this sealed spool.
+    pub(super) fn in_memory_bytes(&self) -> usize {
+        let batch_bytes = |batches: &[ExecBatch]| {
+            batches
+                .iter()
+                .map(|b| b.batch.get_array_memory_size())
+                .sum::<usize>()
+        };
+        match self.finalized.get() {
+            Some(SealedSpool::InMemory { batches }) => batch_bytes(batches),
+            Some(SealedSpool::Chain(chain)) => {
+                chain.parts.iter().map(|p| batch_bytes(p.batches())).sum()
+            }
+            _ => 0,
+        }
+    }
+
+    /// Write the in-memory parts of this sealed spool to disk, in order, and return the
+    /// result. A spool that grows by [`Self::concat`] round after round keeps its parts in
+    /// memory otherwise. Each run of adjacent in-memory parts becomes one spilled part, and
+    /// parts already on disk are kept as they are, so a row is written at most once.
+    pub(super) fn spill_in_memory_parts(
+        self: &Arc<Self>,
+        ctx: &ExecContext<'_>,
+    ) -> Result<Arc<SpoolBuffer>> {
+        let parts: Vec<Arc<SpoolBuffer>> = match self.finalized.get() {
+            Some(SealedSpool::Chain(chain)) => chain.parts.clone(),
+            Some(SealedSpool::InMemory { .. }) => vec![Arc::clone(self)],
+            _ => return Ok(Arc::clone(self)),
+        };
+        let mut out: Vec<Arc<SpoolBuffer>> = Vec::with_capacity(parts.len());
+        let mut pending: Option<Arc<SpoolBuffer>> = None;
+        for part in parts {
+            if let Some(SealedSpool::InMemory { batches }) = part.finalized.get() {
+                let spool = pending.get_or_insert_with(|| Arc::new(SpoolBuffer::new()));
+                spool.spill_batches(batches.clone(), ctx)?;
+                continue;
+            }
+            if let Some(spool) = pending.take() {
+                spool.seal_checked(ctx)?;
+                out.push(spool);
+            }
+            out.push(part);
+        }
+        if let Some(spool) = pending.take() {
+            spool.seal_checked(ctx)?;
+            out.push(spool);
+        }
+        let refs: Vec<&Arc<SpoolBuffer>> = out.iter().collect();
+        Self::concat(&refs, 0, ctx)
+    }
+
+    /// The sealed spools `parts`, in order, as one spool, without copying any row.
+    ///
+    /// If every part stays in memory and they hold at most `share_rows` rows together, the
+    /// result is an in-memory spool sharing their batches, which [`Self::batches`] can borrow.
+    /// Otherwise it is a chain that keeps the parts alive and is read through [`SpoolSource`].
+    /// Either way the cost is bounded by `share_rows` or by the number of parts, not by the
+    /// rows they hold.
+    pub(super) fn concat(
+        parts: &[&Arc<SpoolBuffer>],
+        share_rows: u64,
+        ctx: &ExecContext<'_>,
+    ) -> Result<Arc<SpoolBuffer>> {
+        let mut leaves: Vec<Arc<SpoolBuffer>> = Vec::new();
+        for part in parts {
+            match part.finalized.get() {
+                Some(SealedSpool::Chain(chain)) => leaves.extend(chain.parts.iter().cloned()),
+                Some(SealedSpool::InMemory { .. } | SealedSpool::SpilledRuns(_)) => {
+                    if !part.is_empty() {
+                        leaves.push(Arc::clone(part));
+                    }
+                }
+                Some(SealedSpool::SortedMerge { .. }) | None => {
+                    return Err(Error::SqlExec(
+                        "internal error: only sealed unsorted spools can be concatenated".into(),
+                    ));
+                }
+            }
+        }
+        if leaves.len() <= 1 {
+            return Ok(leaves
+                .pop()
+                .unwrap_or_else(|| Arc::new(Self::from_frontier(Vec::new()))));
+        }
+        let in_memory = leaves
+            .iter()
+            .all(|p| matches!(p.finalized.get(), Some(SealedSpool::InMemory { .. })));
+        if in_memory && leaves.iter().map(|p| p.total_rows()).sum::<u64>() <= share_rows {
+            let batches = leaves
+                .iter()
+                .flat_map(|p| p.batches().iter().cloned())
+                .collect();
+            return Ok(Arc::new(Self::from_frontier(batches)));
+        }
+        let mut reservation = ctx.reserve_memory("spool_chain");
+        reservation.try_grow(
+            leaves
+                .len()
+                .saturating_mul(size_of::<usize>() + size_of::<Arc<SpoolBuffer>>()),
+        )?;
+        let mut ends = Vec::with_capacity(leaves.len());
+        let mut end = 0;
+        for part in &leaves {
+            end += match part.finalized.get() {
+                Some(SealedSpool::InMemory { batches }) => batches.len(),
+                Some(SealedSpool::SpilledRuns(spilled)) => spilled.total_blocks,
+                _ => unreachable!("chain parts are sealed in memory or as spilled runs"),
+            };
+            ends.push(end);
+        }
+        Ok(Arc::new(Self {
+            staged: Mutex::new(SpoolStaging::new()),
+            finalized: OnceLock::from(SealedSpool::Chain(ChainedSpool {
+                parts: leaves,
+                ends,
+                _reservation: reservation,
+            })),
+        }))
+    }
+
     /// A RAM spool already owns its buffers. A spilled pull must admit one whole
     /// serialized block and its decoded buffers before it can return any rows. A lazy merge
     /// keeps one decoded head per run for as long as it is read. `None` before sealing.
@@ -473,6 +614,11 @@ impl SpoolBuffer {
             } else {
                 raw_merge_read_bytes(runs, schema)
             }),
+            SealedSpool::Chain(chain) => chain
+                .parts
+                .iter()
+                .map(|p| p.probe_read_bytes())
+                .try_fold(0, |max, bytes| Some(max.max(bytes?))),
         }
     }
 
@@ -492,6 +638,7 @@ impl SpoolBuffer {
             Some(SealedSpool::SortedMerge { runs, limit, .. }) => {
                 *limit == Some(0) || runs.iter().all(|r| r.row_count() == 0)
             }
+            Some(SealedSpool::Chain(chain)) => chain.parts.iter().all(|p| p.is_empty()),
         }
     }
 
@@ -515,6 +662,7 @@ impl SpoolBuffer {
                 let after_off = raw.saturating_sub(*offset as u64);
                 limit.map_or(after_off, |l| after_off.min(l as u64))
             }
+            Some(SealedSpool::Chain(chain)) => chain.parts.iter().map(|p| p.total_rows()).sum(),
         }
     }
 
@@ -559,6 +707,8 @@ impl SpoolBuffer {
         if batch.is_empty() {
             return Ok(());
         }
+        #[cfg(test)]
+        crate::exec::profile::count("spool_rows_written", batch.num_rows());
         let mut batch = batch.compact_sparse_views()?;
         let mut st = self.staged.lock().unwrap();
         // Mandatory: fund the write workspace before retaining `batch` in RAM or on disk.
@@ -612,6 +762,8 @@ impl SpoolBuffer {
             if batch.is_empty() {
                 continue;
             }
+            #[cfg(test)]
+            crate::exec::profile::count("spool_rows_written", batch.num_rows());
             st.fund_for(&batch, ctx)?;
             st.flush_staged(ctx)?;
             st.runs.append(&batch, "spool_run_index", ctx)?;
@@ -716,12 +868,17 @@ impl SpoolBuffer {
         });
     }
 
-    /// Whether this sealed spool is backed by on-disk `.run` spill file(s).
+    /// Whether this sealed spool must be read through [`SpoolSource`] rather than borrowed with
+    /// [`Self::batches`]: it is backed by on-disk `.run` spill file(s) or is a chain of spools.
     #[inline]
     pub fn is_spilled(&self) -> bool {
         matches!(
             self.finalized.get(),
-            Some(SealedSpool::SpilledRuns(_) | SealedSpool::SortedMerge { .. })
+            Some(
+                SealedSpool::SpilledRuns(_)
+                    | SealedSpool::SortedMerge { .. }
+                    | SealedSpool::Chain(_)
+            )
         )
     }
 
@@ -964,22 +1121,16 @@ impl PipelineSource for SpoolSource {
         crate::exec::pipeline::pressure::acknowledge_current(ctx)?;
         match (self.buffer.finalized.get(), local) {
             (None, _) => Ok(None),
-            (Some(SealedSpool::InMemory { batches, .. }), _) => {
-                let idx = self.next_idx.fetch_add(1, Ordering::Relaxed);
-                Ok(batches.get(idx).cloned())
-            }
-            (Some(SealedSpool::SpilledRuns(spilled)), _) => {
+            (Some(SealedSpool::Chain(chain)), _) => {
                 let flat = self.next_idx.fetch_add(1, Ordering::Relaxed);
-                let Some((run, block_idx)) = spilled.block(flat) else {
-                    return Ok(None);
-                };
-                crate::exec::pipeline::pressure::read_block_with_relief(
-                    run,
-                    block_idx,
-                    "spool_read_block",
-                    ctx,
-                )
-                .map(Some)
+                match chain.locate(flat) {
+                    Some((part, pos)) => read_direct(part, pos, ctx),
+                    None => Ok(None),
+                }
+            }
+            (Some(SealedSpool::InMemory { .. } | SealedSpool::SpilledRuns(_)), _) => {
+                let flat = self.next_idx.fetch_add(1, Ordering::Relaxed);
+                read_direct(&self.buffer, flat, ctx)
             }
             (
                 Some(SealedSpool::SortedMerge { .. }),
@@ -1051,21 +1202,71 @@ impl PipelineSource for SpoolSource {
                 batches.len()
             }
             Some(SealedSpool::SpilledRuns(spilled)) => {
-                let per_worker = spilled
-                    .runs
+                spilled_parallelism(std::slice::from_ref(spilled), spilled.total_blocks, ctx)
+            }
+            Some(SealedSpool::Chain(chain)) => {
+                let spilled: Vec<&SpilledSpool> = chain
+                    .parts
                     .iter()
-                    .map(|r| r.max_block_read_bytes())
-                    .max()
-                    .unwrap_or(1)
-                    .saturating_mul(2)
-                    .max(1);
-                (ctx.memory_manager().available_bytes() / per_worker)
-                    .min(spilled.total_blocks)
-                    .max(1)
+                    .filter_map(|p| match p.finalized.get() {
+                        Some(SealedSpool::SpilledRuns(spilled)) => Some(spilled),
+                        _ => None,
+                    })
+                    .collect();
+                let positions = chain.ends.last().copied().unwrap_or(0);
+                if spilled.is_empty() {
+                    positions.max(1)
+                } else {
+                    spilled_parallelism(spilled, positions, ctx)
+                }
             }
             Some(SealedSpool::SortedMerge { .. }) | None => 1,
         }
     }
+}
+
+/// Read position `flat` of a sealed `InMemory` or `SpilledRuns` spool: a batch or a block.
+fn read_direct(
+    buffer: &SpoolBuffer,
+    flat: usize,
+    ctx: &ExecContext<'_>,
+) -> Result<Option<ExecBatch>> {
+    match buffer.finalized.get() {
+        Some(SealedSpool::InMemory { batches }) => Ok(batches.get(flat).cloned()),
+        Some(SealedSpool::SpilledRuns(spilled)) => {
+            let Some((run, block_idx)) = spilled.block(flat) else {
+                return Ok(None);
+            };
+            crate::exec::pipeline::pressure::read_block_with_relief(
+                run,
+                block_idx,
+                "spool_read_block",
+                ctx,
+            )
+            .map(Some)
+        }
+        _ => Ok(None),
+    }
+}
+
+/// Workers that can each hold a block read from `spilled` within the available memory, at most
+/// one per read position.
+fn spilled_parallelism<'s>(
+    spilled: impl IntoIterator<Item = &'s SpilledSpool>,
+    positions: usize,
+    ctx: &ExecContext<'_>,
+) -> usize {
+    let per_worker = spilled
+        .into_iter()
+        .flat_map(|s| s.runs.iter())
+        .map(|r| r.max_block_read_bytes())
+        .max()
+        .unwrap_or(1)
+        .saturating_mul(2)
+        .max(1);
+    (ctx.memory_manager().available_bytes() / per_worker)
+        .min(positions)
+        .max(1)
 }
 
 // =========================================================================

@@ -1118,9 +1118,6 @@ impl<'a> StepRunner<'a> {
         variant: &'a StepVariantDesc,
         target_schema: SchemaRef,
         captured: &[Arc<SpoolBuffer>],
-        frontiers: &[Arc<SpoolBuffer>],
-        old_spools: &[Arc<SpoolBuffer>],
-        round_new_spools: &[Option<Arc<SpoolBuffer>>],
         state: Option<super::keyed_state::SharedState>,
         old_indexes: &[super::keyed_state::SharedMultiRowState],
         delta_indexes: &[super::keyed_state::SharedMultiRowState],
@@ -1128,18 +1125,16 @@ impl<'a> StepRunner<'a> {
         ctx: &ExecContext<'_>,
     ) -> Result<Self> {
         let plan = &variant.step_plan;
+        // Hoisted stages run here and read only captured outer inputs: a stage that reads any
+        // other external spool varies by round and is never hoisted. `run` binds the rest
+        // before every round, so they start out empty.
+        let empty = Arc::new(SpoolBuffer::from_frontier(Vec::new()));
         let ext_bufs: Vec<Arc<SpoolBuffer>> = variant
             .external_spools
             .iter()
             .map(|&ext| match ext {
-                StepExternalSpool::MemberDelta(m) => Arc::clone(&frontiers[m]),
-                StepExternalSpool::MemberOldScan(m) => Arc::clone(&old_spools[m]),
-                StepExternalSpool::MemberNewScan(m) => round_new_spools[m]
-                    .as_ref()
-                    .map(Arc::clone)
-                    .unwrap_or_else(|| Arc::new(SpoolBuffer::from_frontier(Vec::new()))),
-                StepExternalSpool::KeyedStateScan => Arc::new(SpoolBuffer::new()),
                 StepExternalSpool::CapturedOuter(c) => Arc::clone(&captured[c]),
+                _ => Arc::clone(&empty),
             })
             .collect();
         let mut rt = RuntimeState::new_variant(
@@ -1262,49 +1257,36 @@ impl<'a> StepRunner<'a> {
         let plan = &self.variant.step_plan;
         let mut thin = true;
         let batch_cap = ctx.target_batch_size() as u64;
+        // The only place that binds per-round inputs; `new` binds the captured ones.
         for (slot, &ext) in self.variant.external_spools.iter().enumerate() {
-            match ext {
-                StepExternalSpool::MemberDelta(m) => {
-                    if frontiers[m].total_rows() > batch_cap {
-                        thin = false;
-                    }
-                    self.rt.spools[slot] = Arc::clone(&frontiers[m]);
-                }
-                StepExternalSpool::MemberOldScan(m) => {
-                    if old_spools[m].total_rows() > batch_cap {
-                        thin = false;
-                    }
-                    self.rt.spools[slot] = Arc::clone(&old_spools[m]);
-                }
-                StepExternalSpool::MemberNewScan(m) => {
-                    let sp = round_new_spools[m]
+            let spool = match ext {
+                StepExternalSpool::MemberDelta(m) => Arc::clone(&frontiers[m]),
+                StepExternalSpool::MemberOldScan(m) => Arc::clone(&old_spools[m]),
+                // The driver builds `R_new` only for members some variant reads it for.
+                StepExternalSpool::MemberNewScan(m) => round_new_spools[m]
+                    .as_ref()
+                    .map(Arc::clone)
+                    .unwrap_or_else(|| Arc::new(SpoolBuffer::from_frontier(Vec::new()))),
+                StepExternalSpool::KeyedStateScan if self.variant.scan_state => {
+                    let spool = Arc::new(SpoolBuffer::new());
+                    self.rt
+                        .state
                         .as_ref()
-                        .map(Arc::clone)
-                        .unwrap_or_else(|| Arc::new(SpoolBuffer::from_frontier(Vec::new())));
-                    if sp.total_rows() > batch_cap {
-                        thin = false;
-                    }
-                    self.rt.spools[slot] = sp;
+                        .unwrap()
+                        .read()
+                        .unwrap()
+                        .scan_all(&spool, ctx)?;
+                    spool.seal_checked(ctx)?;
+                    spool
                 }
-                StepExternalSpool::KeyedStateScan => {
-                    if self.variant.scan_state {
-                        let spool = Arc::new(SpoolBuffer::new());
-                        self.rt
-                            .state
-                            .as_ref()
-                            .unwrap()
-                            .read()
-                            .unwrap()
-                            .scan_all(&spool, ctx)?;
-                        spool.seal_checked(ctx)?;
-                        if spool.total_rows() > batch_cap {
-                            thin = false;
-                        }
-                        self.rt.spools[slot] = spool;
-                    }
+                StepExternalSpool::KeyedStateScan | StepExternalSpool::CapturedOuter(_) => {
+                    continue;
                 }
-                StepExternalSpool::CapturedOuter(_) => {}
+            };
+            if spool.total_rows() > batch_cap {
+                thin = false;
             }
+            self.rt.spools[slot] = spool;
         }
         let serial = serial || plan.serial || thin;
 

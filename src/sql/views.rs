@@ -93,6 +93,8 @@ impl BoundViewPlan {
         for (c, meta) in graph.output_cols.iter().zip(&query.output_columns) {
             graph.cols[c.0 as usize].name.clone_from(&meta.name);
         }
+        // The circuit evaluates one anchor per recursive member.
+        graph.merge_recursive_anchors()?;
         Ok(Self {
             graph,
             tables,
