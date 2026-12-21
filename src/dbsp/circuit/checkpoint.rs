@@ -805,13 +805,16 @@ impl LayoutEncoder<'_> {
                 self.opt_expr(limit.as_ref());
                 self.opt_expr(offset.as_ref());
             }
-            RelNode::RecursiveCte {
-                cte_id,
-                base,
-                step,
-                mode,
-                output_cols,
-            } => {
+            RelNode::RecursiveGroup { members } => {
+                if members.len() != 1
+                    || members[0].anchors.len() != 1
+                    || members[0].steps.len() != 1
+                {
+                    return Err(Error::ViewNotIncremental(
+                        "mutual or multi-branch recursive CTEs are not yet supported in materialized views".into(),
+                    ));
+                }
+                let m = &members[0];
                 let LogicalOpLocation::Outer(sid) = loc else {
                     return Err(Error::InvalidSchema(
                         "circuit does not match the plan it was lowered from".into(),
@@ -828,11 +831,11 @@ impl LayoutEncoder<'_> {
                     ));
                 };
                 self.u8(13);
-                self.cte_owner(*cte_id);
-                self.input(*base);
-                self.input(*step);
-                self.bool(mode.distinct());
-                self.cols(output_cols);
+                self.cte_owner(m.cte_id);
+                self.input(m.anchors[0]);
+                self.input(m.steps[0]);
+                self.bool(m.mode.distinct());
+                self.cols(&m.output_cols);
                 self.u32(fp_base.0 as u32);
                 self.len(captured.len());
                 for cap in captured {
@@ -859,6 +862,16 @@ impl LayoutEncoder<'_> {
                         }
                     }
                 }
+            }
+            RelNode::RecursiveOutput {
+                group,
+                cte_id,
+                cols,
+            } => {
+                self.u8(15);
+                self.input(*group);
+                self.cte_owner(*cte_id);
+                self.cols(cols);
             }
             RelNode::RecursiveSelfRef { cte_id, cols, .. } => {
                 let LogicalOpLocation::InnerSelfLeaf { owner } = loc else {

@@ -2929,8 +2929,8 @@ fn p7_3_and_p7_4_recursive_sql_semantics_spill_workers_limits_and_isolation() {
         ) SELECT v FROM reach ORDER BY v";
         let log = explain_logical(&mut s, reach_sql);
         assert!(
-            log.contains("RecursiveCte"),
-            "EXPLAIN LOGICAL missing RecursiveCte:\n{log}"
+            log.contains("RecursiveGroup"),
+            "EXPLAIN LOGICAL missing RecursiveGroup:\n{log}"
         );
         assert!(
             log.contains("RecursiveSelfRef"),
@@ -2946,8 +2946,8 @@ fn p7_3_and_p7_4_recursive_sql_semantics_spill_workers_limits_and_isolation() {
             .collect::<Vec<_>>()
             .join("\n");
         assert!(
-            phys.contains("RecursiveCte"),
-            "EXPLAIN missing RecursiveCte:\n{phys}"
+            phys.contains("RecursiveGroup"),
+            "EXPLAIN missing RecursiveGroup:\n{phys}"
         );
         let got = assert_opt_equiv(&mut s, reach_sql, true);
         assert_eq!(

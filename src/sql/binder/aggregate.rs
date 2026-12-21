@@ -18,7 +18,21 @@ fn remap_post_agg_subquery_depth1(
     target_depth: usize,
 ) -> Result<()> {
     for cte in &mut q.ctes {
-        remap_post_agg_subquery_depth1(&mut cte.query, group_by, target_depth)?;
+        match cte {
+            BoundCte::NonRecursive { query, .. } => {
+                remap_post_agg_subquery_depth1(query, group_by, target_depth)?;
+            }
+            BoundCte::RecursiveGroup(group) => {
+                for m in &mut group.members {
+                    for a in &mut m.anchors {
+                        remap_post_agg_set_expr(a, group_by, target_depth)?;
+                    }
+                    for s in &mut m.steps {
+                        remap_post_agg_set_expr(s, group_by, target_depth)?;
+                    }
+                }
+            }
+        }
     }
     remap_post_agg_set_expr(&mut q.body, group_by, target_depth)?;
     for ob in &mut q.order_by {
@@ -96,10 +110,6 @@ fn remap_post_agg_set_expr(
         BoundSetExpr::SetOperation { left, right, .. } => {
             remap_post_agg_set_expr(left, group_by, target_depth)?;
             remap_post_agg_set_expr(right, group_by, target_depth)
-        }
-        BoundSetExpr::Recursive { base, step, .. } => {
-            remap_post_agg_set_expr(base, group_by, target_depth)?;
-            remap_post_agg_set_expr(step, group_by, target_depth)
         }
         BoundSetExpr::Values { rows, .. } => {
             for r in rows {

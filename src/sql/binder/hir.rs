@@ -1101,10 +1101,40 @@ pub enum SetOpKind {
 }
 
 #[derive(Debug, Clone, PartialEq)]
-pub struct BoundCte {
+pub struct BoundCycleSpec {
+    pub col_idx: usize,
+    pub mark_col: String,
+    pub mark_val: Value,
+    pub default_val: Value,
+    pub mark_type: DataType,
+    pub path_col: String,
+    pub path_type: DataType,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct BoundRecursiveMember {
     pub id: CteId,
     pub name: String,
-    pub query: BoundQuery,
+    pub mode: crate::sql::ir::RecursiveMode,
+    pub anchors: Vec<BoundSetExpr>,
+    pub steps: Vec<BoundSetExpr>,
+    pub cycle: Option<BoundCycleSpec>,
+    pub output_columns: Vec<ColumnMeta>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct BoundRecursiveGroup {
+    pub members: Vec<BoundRecursiveMember>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum BoundCte {
+    NonRecursive {
+        id: CteId,
+        name: String,
+        query: BoundQuery,
+    },
+    RecursiveGroup(BoundRecursiveGroup),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -1259,13 +1289,6 @@ pub enum BoundSetExpr {
         right: Box<BoundSetExpr>,
         output_columns: Vec<ColumnMeta>,
     },
-    Recursive {
-        cte_id: CteId,
-        mode: crate::sql::ir::RecursiveMode,
-        base: Box<BoundSetExpr>,
-        step: Box<BoundSetExpr>,
-        output_columns: Vec<ColumnMeta>,
-    },
     Values {
         rows: Vec<Vec<HirExpr>>,
         output_columns: Vec<ColumnMeta>,
@@ -1278,7 +1301,6 @@ impl BoundSetExpr {
         match self {
             BoundSetExpr::Select(s) => &s.output_columns,
             BoundSetExpr::SetOperation { output_columns, .. }
-            | BoundSetExpr::Recursive { output_columns, .. }
             | BoundSetExpr::Values { output_columns, .. } => output_columns,
             BoundSetExpr::Query(q) => &q.output_columns,
         }
@@ -1289,9 +1311,6 @@ impl BoundSetExpr {
             BoundSetExpr::Select(s) => s.references_outer_depth(depth),
             BoundSetExpr::SetOperation { left, right, .. } => {
                 left.references_outer_depth(depth) || right.references_outer_depth(depth)
-            }
-            BoundSetExpr::Recursive { base, step, .. } => {
-                base.references_outer_depth(depth) || step.references_outer_depth(depth)
             }
             BoundSetExpr::Values { rows, .. } => rows
                 .iter()
@@ -1305,9 +1324,6 @@ impl BoundSetExpr {
             BoundSetExpr::Select(s) => s.references_outer_ge(min_depth),
             BoundSetExpr::SetOperation { left, right, .. } => {
                 left.references_outer_ge(min_depth) || right.references_outer_ge(min_depth)
-            }
-            BoundSetExpr::Recursive { base, step, .. } => {
-                base.references_outer_ge(min_depth) || step.references_outer_ge(min_depth)
             }
             BoundSetExpr::Values { rows, .. } => rows
                 .iter()
@@ -1329,12 +1345,34 @@ pub struct BoundQuery {
     pub output_columns: Vec<ColumnMeta>,
 }
 
+impl BoundCte {
+    pub fn references_outer_depth(&self, depth: usize) -> bool {
+        match self {
+            BoundCte::NonRecursive { query, .. } => query.references_outer_depth(depth),
+            BoundCte::RecursiveGroup(group) => group.members.iter().any(|m| {
+                m.anchors.iter().any(|a| a.references_outer_depth(depth))
+                    || m.steps.iter().any(|s| s.references_outer_depth(depth))
+            }),
+        }
+    }
+
+    pub fn references_outer_ge(&self, min_depth: usize) -> bool {
+        match self {
+            BoundCte::NonRecursive { query, .. } => query.references_outer_ge(min_depth),
+            BoundCte::RecursiveGroup(group) => group.members.iter().any(|m| {
+                m.anchors.iter().any(|a| a.references_outer_ge(min_depth))
+                    || m.steps.iter().any(|s| s.references_outer_ge(min_depth))
+            }),
+        }
+    }
+}
+
 impl BoundQuery {
     pub fn references_outer_depth(&self, depth: usize) -> bool {
         crate::stack::guarded(|| {
             self.ctes
                 .iter()
-                .any(|c| c.query.references_outer_depth(depth))
+                .any(|c| c.references_outer_depth(depth))
                 || self.body.references_outer_depth(depth)
                 || self
                     .order_by
@@ -1347,7 +1385,7 @@ impl BoundQuery {
         crate::stack::guarded(|| {
             self.ctes
                 .iter()
-                .any(|c| c.query.references_outer_ge(min_depth))
+                .any(|c| c.references_outer_ge(min_depth))
                 || self.body.references_outer_ge(min_depth)
                 || self
                     .order_by

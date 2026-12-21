@@ -17,21 +17,21 @@ pub(super) enum CteEntry {
 
 pub(super) struct BinderCtx<'db> {
     db: &'db dyn RelationCatalog,
-    pub(super) keys: &'db CteKeys,
+    pub(super) exts: &'db CteExtensions,
     pub(super) cte_scopes: Vec<HashMap<String, CteEntry>>,
     next_cte_id: u32,
     /// Expression levels open on the current path, see [`MAX_PATH_EXPR_DEPTH`].
     expr_depth: usize,
-    /// Active when probing whether a `WITH RECURSIVE` CTE actually references itself.
+    /// Active when probing whether a `WITH RECURSIVE` CTE actually references its group.
     pub(super) probing_self_ref: bool,
     pub(super) saw_self_ref: bool,
 }
 
 impl<'db> BinderCtx<'db> {
-    pub(super) fn new(db: &'db dyn RelationCatalog, keys: &'db CteKeys) -> Self {
+    pub(super) fn new(db: &'db dyn RelationCatalog, exts: &'db CteExtensions) -> Self {
         Self {
             db,
-            keys,
+            exts,
             cte_scopes: Vec::new(),
             next_cte_id: 0,
             expr_depth: 0,
@@ -732,7 +732,7 @@ pub(super) fn bind_table_factor_query(
                     }
                     CteEntry::Reserved { is_self: false, .. } => {
                         return Err(Error::SqlPlan(format!(
-                            "forward reference to CTE '{tname}' in WITH RECURSIVE is not supported (mutual recursion is not supported)"
+                            "CTE '{tname}' is referenced before its columns are resolved"
                         )));
                     }
                 }

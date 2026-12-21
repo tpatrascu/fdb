@@ -147,7 +147,8 @@ pub fn simplify_exprs(graph: &mut PlanGraph) -> bool {
             | RelNode::UnionAll { .. }
             | RelNode::Negate { .. }
             | RelNode::Distinct { .. }
-            | RelNode::RecursiveCte { .. }
+            | RelNode::RecursiveGroup { .. }
+            | RelNode::RecursiveOutput { .. }
             | RelNode::RecursiveSelfRef { .. }
             | RelNode::Apply { .. } => {}
         }
@@ -1190,9 +1191,9 @@ fn node_output_schema(node: &RelNode, schemas: &[Vec<ColId>]) -> Vec<ColId> {
         | RelNode::Distinct { input }
         | RelNode::TopK { input, .. } => schemas[input.0 as usize].clone(),
         RelNode::Project { exprs, .. } => exprs.iter().map(|(c, _)| *c).collect(),
-        RelNode::UnionAll { output_cols, .. } | RelNode::RecursiveCte { output_cols, .. } => {
-            output_cols.clone()
-        }
+        RelNode::UnionAll { output_cols, .. } => output_cols.clone(),
+        RelNode::RecursiveGroup { .. } => Vec::new(),
+        RelNode::RecursiveOutput { cols, .. } => cols.clone(),
         RelNode::Join {
             left,
             right,
@@ -1414,13 +1415,19 @@ pub fn prune_columns(graph: &mut PlanGraph) -> Result<bool> {
                     o.collect_cols(child);
                 }
             }
-            RelNode::RecursiveCte { base, step, .. } => {
-                // Preserve ALL feedback columns in both base and step, even if an outer consumer
-                // only projects a strict subset, because unprojected columns affect UNION set
-                // identity and step termination conditions.
-                live[base.0 as usize].extend(orig_schemas[base.0 as usize].iter().copied());
-                live[step.0 as usize].extend(orig_schemas[step.0 as usize].iter().copied());
+            RelNode::RecursiveGroup { members } => {
+                // Preserve ALL feedback columns in anchors and steps across every member, because
+                // unprojected columns affect UNION set identity and step termination conditions.
+                for m in members {
+                    for &a in &m.anchors {
+                        live[a.0 as usize].extend(orig_schemas[a.0 as usize].iter().copied());
+                    }
+                    for &s in &m.steps {
+                        live[s.0 as usize].extend(orig_schemas[s.0 as usize].iter().copied());
+                    }
+                }
             }
+            RelNode::RecursiveOutput { .. } => {}
             RelNode::Apply { outer, inner, .. } => {
                 live[outer.0 as usize].extend(orig_schemas[outer.0 as usize].iter().copied());
                 live[inner.0 as usize].extend(orig_schemas[inner.0 as usize].iter().copied());
@@ -1832,36 +1839,50 @@ pub fn eliminate_redundant(
                     step_changed = true;
                 }
             }
-            RelNode::RecursiveCte {
-                base,
-                step,
-                mode,
-                output_cols,
-                ..
+            RelNode::RecursiveOutput {
+                group,
+                cte_id,
+                cols,
             } => {
-                if matches!(graph.node(base), RelNode::Empty { .. }) {
-                    *graph.node_mut(id) = RelNode::Empty { cols: output_cols };
-                    step_changed = true;
-                } else if !mode.is_keyed() && matches!(graph.node(step), RelNode::Empty { .. }) {
-                    let base_cols = meta.output_schema[base.0 as usize].clone();
-                    let proj_exprs: Vec<(ColId, MirExpr)> = output_cols
-                        .iter()
-                        .zip(base_cols.iter())
-                        .map(|(&oc, &bc)| (oc, MirExpr::Col(bc)))
-                        .collect();
-                    if mode.distinct() {
-                        let proj = graph.add_node(RelNode::Project {
-                            input: base,
-                            exprs: proj_exprs,
-                        });
-                        *graph.node_mut(id) = RelNode::Distinct { input: proj };
-                    } else {
-                        *graph.node_mut(id) = RelNode::Project {
-                            input: base,
-                            exprs: proj_exprs,
-                        };
+                if let RelNode::RecursiveGroup { members } = graph.node(group).clone() {
+                    let all_anchors_empty = members.iter().all(|m| {
+                        m.anchors
+                            .iter()
+                            .all(|&a| matches!(graph.node(a), RelNode::Empty { .. }))
+                    });
+                    if all_anchors_empty {
+                        *graph.node_mut(id) = RelNode::Empty { cols };
+                        step_changed = true;
+                    } else if members.len() == 1
+                        && members[0].cte_id == cte_id
+                        && !members[0].mode.is_keyed()
+                        && members[0].anchors.len() == 1
+                        && members[0]
+                            .steps
+                            .iter()
+                            .all(|&s| matches!(graph.node(s), RelNode::Empty { .. }))
+                    {
+                        let base = members[0].anchors[0];
+                        let base_cols = meta.output_schema[base.0 as usize].clone();
+                        let proj_exprs: Vec<(ColId, MirExpr)> = cols
+                            .iter()
+                            .zip(base_cols.iter())
+                            .map(|(&oc, &bc)| (oc, MirExpr::Col(bc)))
+                            .collect();
+                        if members[0].mode.distinct() {
+                            let proj = graph.add_node(RelNode::Project {
+                                input: base,
+                                exprs: proj_exprs,
+                            });
+                            *graph.node_mut(id) = RelNode::Distinct { input: proj };
+                        } else {
+                            *graph.node_mut(id) = RelNode::Project {
+                                input: base,
+                                exprs: proj_exprs,
+                            };
+                        }
+                        step_changed = true;
                     }
-                    step_changed = true;
                 }
             }
             _ => {}
@@ -1887,7 +1908,10 @@ pub fn eliminate_redundant(
             } if !order_by.is_empty() => vec![*input],
             RelNode::Join { left, right, .. } => vec![*left, *right],
             RelNode::UnionAll { inputs, .. } => inputs.clone(),
-            RelNode::RecursiveCte { base, step, .. } => vec![*base, *step],
+            RelNode::RecursiveGroup { members } => members
+                .iter()
+                .flat_map(|m| m.anchors.iter().chain(m.steps.iter()).copied())
+                .collect(),
             _ => Vec::new(),
         };
         for child in non_order_preserving_children {

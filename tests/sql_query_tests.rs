@@ -1264,10 +1264,21 @@ fn g1_session_settings_set_show_reset_and_enforcement() {
             "max_recursion_rounds",
             "max_recursion_rows",
             "random_seed",
+            "recursive_lazy_build_threshold",
             "statement_memory_limit_bytes",
             "worker_threads",
         ]
     );
+    assert_eq!(
+        s.setting("recursive_lazy_build_threshold").unwrap(),
+        Value::Float64(0.05)
+    );
+    s.execute("SET recursive_lazy_build_threshold = 1").unwrap();
+    assert_eq!(
+        s.setting("recursive_lazy_build_threshold").unwrap(),
+        Value::Float64(1.0)
+    );
+    s.execute("RESET recursive_lazy_build_threshold").unwrap();
     assert_eq!(
         query_rows(s.execute("SHOW worker_threads").unwrap()),
         vec![vec![
@@ -1330,6 +1341,9 @@ fn g1_session_settings_set_show_reset_and_enforcement() {
         "SET statement_memory_limit_bytes = 999999999",
         "SET random_seed = 1.5",
         "SET random_seed = -1.5",
+        "SET recursive_lazy_build_threshold = -0.1",
+        "SET recursive_lazy_build_threshold = 1.5",
+        "SET recursive_lazy_build_threshold = NULL",
     ] {
         assert!(s.execute(bad).is_err(), "expected failure for: {bad}");
     }

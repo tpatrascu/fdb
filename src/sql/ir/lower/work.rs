@@ -9,15 +9,16 @@ use super::*;
 
 enum Task<'a> {
     Query(&'a BoundQuery),
-    Cte(&'a BoundCte),
+    NonRecCte(CteId, &'a str, &'a [ColumnMeta]),
+    RecGroup(&'a BoundRecursiveGroup),
+    EnterCycle(CteId, &'a BoundCycleSpec),
+    FinishCycleStep(&'a BoundCycleSpec, &'a [ColumnMeta]),
+    FinishCycleAnchor(&'a BoundCycleSpec, &'a [ColumnMeta]),
+    CoerceBranch(&'a [ColumnMeta]),
+    BuildRecGroup(&'a BoundRecursiveGroup),
     Tail(&'a BoundQuery),
     Body(&'a BoundSetExpr),
     Combine(&'a BoundSetExpr),
-    RecursiveCombine {
-        cte_id: CteId,
-        mode: &'a RecursiveMode,
-        output_columns: &'a [ColumnMeta],
-    },
     From(&'a BoundSelect),
     Aggregate(&'a BoundSelect),
     Project(&'a BoundSelect),
@@ -49,17 +50,118 @@ impl Lowerer {
                     work.push(Task::Tail(q));
                     work.push(Task::Body(&q.body));
                     for cte in q.ctes.iter().rev() {
-                        work.push(Task::Cte(cte));
-                        work.push(Task::Query(&cte.query));
+                        match cte {
+                            BoundCte::NonRecursive { id, name, query } => {
+                                work.push(Task::NonRecCte(*id, name, &query.output_columns));
+                                work.push(Task::Query(query));
+                            }
+                            BoundCte::RecursiveGroup(group) => {
+                                work.push(Task::RecGroup(group));
+                            }
+                        }
                     }
                 }
-                Task::Cte(cte) => {
+                Task::NonRecCte(id, name, output_columns) => {
                     let result = results.pop().unwrap();
-                    for (c, meta) in result.1.iter().zip(&cte.query.output_columns) {
+                    for (c, meta) in result.1.iter().zip(output_columns) {
                         self.graph.cols[c.0 as usize].name.clone_from(&meta.name);
                     }
-                    self.graph.cte_names.insert(cte.id, cte.name.clone());
-                    self.cte_map.insert(cte.id, result);
+                    self.graph.cte_names.insert(id, name.to_string());
+                    self.cte_map.insert(id, CteTarget::Normal(result.0, result.1));
+                }
+                Task::RecGroup(group) => {
+                    work.push(Task::BuildRecGroup(group));
+                    // Push member step and anchor tasks in reverse order so results pop in
+                    // forward order `[m0.anchors..., m0.steps..., m1.anchors..., m1.steps...]`.
+                    for m in group.members.iter().rev() {
+                        let base_len = if m.cycle.is_some() {
+                            m.output_columns.len() - 2
+                        } else {
+                            m.output_columns.len()
+                        };
+                        let base_cols = &m.output_columns[..base_len];
+                        for step in m.steps.iter().rev() {
+                            if let Some(ref spec) = m.cycle {
+                                work.push(Task::FinishCycleStep(spec, base_cols));
+                                work.push(Task::Body(step));
+                                work.push(Task::EnterCycle(m.id, spec));
+                            } else {
+                                work.push(Task::CoerceBranch(base_cols));
+                                work.push(Task::Body(step));
+                            }
+                        }
+                        for anchor in m.anchors.iter().rev() {
+                            if let Some(ref spec) = m.cycle {
+                                work.push(Task::FinishCycleAnchor(spec, base_cols));
+                                work.push(Task::Body(anchor));
+                            } else {
+                                work.push(Task::CoerceBranch(base_cols));
+                                work.push(Task::Body(anchor));
+                            }
+                        }
+                    }
+                }
+                Task::EnterCycle(id, spec) => {
+                    self.active_cycle = Some((id, spec.clone()));
+                    self.cycle_branch_path = None;
+                }
+                Task::CoerceBranch(target) => {
+                    let (mut node, mut cols) = results.pop().unwrap();
+                    node = self.coerce_branch(node, &mut cols, target);
+                    results.push((node, cols));
+                }
+                Task::FinishCycleAnchor(spec, base_target) => {
+                    let (node, cols) = results.pop().unwrap();
+                    let lowered = self.wrap_cycle_anchor(node, cols, spec, base_target);
+                    results.push(lowered);
+                }
+                Task::FinishCycleStep(spec, base_target) => {
+                    self.active_cycle = None;
+                    let (node, cols) = results.pop().unwrap();
+                    let lowered = self.wrap_cycle_step(node, cols, spec, base_target)?;
+                    results.push(lowered);
+                }
+                Task::BuildRecGroup(group) => {
+                    let total_branches: usize = group
+                        .members
+                        .iter()
+                        .map(|m| m.anchors.len() + m.steps.len())
+                        .sum();
+                    let branch_results: Vec<Lowered> =
+                        results.drain(results.len() - total_branches..).collect();
+                    let mut iter = branch_results.into_iter();
+                    let mut ir_members = Vec::with_capacity(group.members.len());
+                    for m in &group.members {
+                        let anchors: Vec<NodeId> =
+                            (0..m.anchors.len()).map(|_| iter.next().unwrap().0).collect();
+                        let steps: Vec<NodeId> =
+                            (0..m.steps.len()).map(|_| iter.next().unwrap().0).collect();
+                        let output_cols: Vec<ColId> = m
+                            .output_columns
+                            .iter()
+                            .map(|c| self.graph.mint_col(&c.name, c.data_type, c.nullable))
+                            .collect();
+                        self.graph.cte_names.insert(m.id, m.name.clone());
+                        ir_members.push(RecMember {
+                            cte_id: m.id,
+                            anchors,
+                            steps,
+                            mode: m.mode.clone(),
+                            output_cols,
+                        });
+                    }
+                    let group_node = self
+                        .graph
+                        .add_node(RelNode::RecursiveGroup { members: ir_members });
+                    for m in &group.members {
+                        self.cte_map.insert(
+                            m.id,
+                            CteTarget::RecursiveMember {
+                                group: group_node,
+                                cte_id: m.id,
+                            },
+                        );
+                    }
                 }
                 Task::Tail(q) => {
                     let result = results.pop().unwrap();
@@ -69,23 +171,6 @@ impl Lowerer {
                     BoundSetExpr::Query(q) => work.push(Task::Query(q)),
                     BoundSetExpr::SetOperation { left, right, .. } => {
                         work.extend([Task::Combine(expr), Task::Body(right), Task::Body(left)]);
-                    }
-                    BoundSetExpr::Recursive {
-                        cte_id,
-                        mode,
-                        base,
-                        step,
-                        output_columns,
-                    } => {
-                        work.extend([
-                            Task::RecursiveCombine {
-                                cte_id: *cte_id,
-                                mode,
-                                output_columns,
-                            },
-                            Task::Body(step),
-                            Task::Body(base),
-                        ]);
                     }
                     BoundSetExpr::Select(sel) => {
                         work.push(Task::From(sel));
@@ -107,28 +192,6 @@ impl Lowerer {
                 Task::Combine(expr) => {
                     let result = self.lower_set_expr(expr, &mut results, &outer)?;
                     results.push(result);
-                }
-                Task::RecursiveCombine {
-                    cte_id,
-                    mode,
-                    output_columns,
-                } => {
-                    let (mut step_node, mut step_cols) = results.pop().unwrap();
-                    let (mut base_node, mut base_cols) = results.pop().unwrap();
-                    base_node = self.coerce_branch(base_node, &mut base_cols, output_columns);
-                    step_node = self.coerce_branch(step_node, &mut step_cols, output_columns);
-                    let out_cols: Vec<ColId> = output_columns
-                        .iter()
-                        .map(|c| self.graph.mint_col(&c.name, c.data_type, c.nullable))
-                        .collect();
-                    let rec_node = self.graph.add_node(RelNode::RecursiveCte {
-                        cte_id,
-                        base: base_node,
-                        step: step_node,
-                        mode: mode.clone(),
-                        output_cols: out_cols.clone(),
-                    });
-                    results.push((rec_node, out_cols));
                 }
                 Task::From(sel) => {
                     let result = match &sel.from {
@@ -199,6 +262,179 @@ impl Lowerer {
         debug_assert_eq!(results.len(), 1);
         Ok(results.pop().unwrap())
     }
+
+    fn wrap_cycle_anchor(
+        &mut self,
+        node: NodeId,
+        cols: Vec<ColId>,
+        spec: &BoundCycleSpec,
+        base_target: &[ColumnMeta],
+    ) -> Lowered {
+        let mut out_cols = Vec::with_capacity(cols.len() + 2);
+        let mut exprs = Vec::with_capacity(cols.len() + 2);
+        let mut used = BTreeSet::new();
+        let mut cycle_val_expr = None;
+        for (i, (&c, meta)) in cols.iter().zip(base_target.iter()).enumerate() {
+            let ci = self.graph.col_info(c).clone();
+            let (out_c, expr) = if ci.data_type == meta.data_type && used.insert(c) {
+                (c, MirExpr::Col(c))
+            } else if ci.data_type == meta.data_type {
+                let nc = self.graph.mint_col(&ci.name, ci.data_type, ci.nullable);
+                used.insert(nc);
+                (nc, MirExpr::Col(c))
+            } else {
+                let nc = self
+                    .graph
+                    .mint_col(&ci.name, meta.data_type, ci.nullable || meta.nullable);
+                used.insert(nc);
+                (
+                    nc,
+                    MirExpr::Cast {
+                        expr: Box::new(MirExpr::Col(c)),
+                        target: meta.data_type,
+                    },
+                )
+            };
+            if i == spec.col_idx {
+                cycle_val_expr = Some(expr.clone());
+            }
+            out_cols.push(out_c);
+            exprs.push((out_c, expr));
+        }
+        let mark_c = self
+            .graph
+            .mint_col(&spec.mark_col, spec.mark_type, false);
+        let path_c = self
+            .graph
+            .mint_col(&spec.path_col, spec.path_type, false);
+        out_cols.push(mark_c);
+        out_cols.push(path_c);
+        exprs.push((mark_c, MirExpr::Literal(spec.default_val.clone())));
+        exprs.push((
+            path_c,
+            MirExpr::ScalarFunc {
+                func: ScalarFunc::MakeArray(spec.path_type),
+                args: vec![cycle_val_expr.unwrap()],
+            },
+        ));
+        let proj = self.graph.add_node(RelNode::Project { input: node, exprs });
+        (proj, out_cols)
+    }
+
+    fn wrap_cycle_step(
+        &mut self,
+        node: NodeId,
+        cols: Vec<ColId>,
+        spec: &BoundCycleSpec,
+        base_target: &[ColumnMeta],
+    ) -> Result<Lowered> {
+        let (start_node, path_col) = self.cycle_branch_path.take().ok_or_else(|| {
+            Error::SqlPlan("internal error: missing recursive self-reference in CYCLE step".into())
+        })?;
+        // Find the linear path from `start_node` up to `node` and carry `path_col` through every
+        // intermediate Project so the final projection can evaluate cycle detection and path append.
+        let mut parent_path = Vec::new();
+        if !find_node_path(&self.graph, node, start_node, &mut parent_path) {
+            return Err(Error::SqlPlan(
+                "internal error: failed to locate CYCLE self-reference on step feedback path"
+                    .into(),
+            ));
+        }
+        // `parent_path` runs root-to-leaf (`[node, ..., start_node]`); skip `start_node`.
+        for &nid in &parent_path[..parent_path.len().saturating_sub(1)] {
+            if let RelNode::Project { exprs, .. } = self.graph.node_mut(nid)
+                && !exprs.iter().any(|(c, _)| *c == path_col)
+            {
+                exprs.push((path_col, MirExpr::Col(path_col)));
+            }
+        }
+
+        let mut out_cols = Vec::with_capacity(cols.len() + 2);
+        let mut exprs = Vec::with_capacity(cols.len() + 2);
+        let mut used = BTreeSet::new();
+        let mut cycle_val_expr = None;
+        for (i, (&c, meta)) in cols.iter().zip(base_target.iter()).enumerate() {
+            let ci = self.graph.col_info(c).clone();
+            let (out_c, expr) = if ci.data_type == meta.data_type && used.insert(c) {
+                (c, MirExpr::Col(c))
+            } else if ci.data_type == meta.data_type {
+                let nc = self.graph.mint_col(&ci.name, ci.data_type, ci.nullable);
+                used.insert(nc);
+                (nc, MirExpr::Col(c))
+            } else {
+                let nc = self
+                    .graph
+                    .mint_col(&ci.name, meta.data_type, ci.nullable || meta.nullable);
+                used.insert(nc);
+                (
+                    nc,
+                    MirExpr::Cast {
+                        expr: Box::new(MirExpr::Col(c)),
+                        target: meta.data_type,
+                    },
+                )
+            };
+            if i == spec.col_idx {
+                cycle_val_expr = Some(expr.clone());
+            }
+            out_cols.push(out_c);
+            exprs.push((out_c, expr));
+        }
+        let val_expr = cycle_val_expr.unwrap();
+        let contains = MirExpr::ScalarFunc {
+            func: ScalarFunc::ArrayContains,
+            args: vec![MirExpr::Col(path_col), val_expr.clone()],
+        };
+        let mark_expr = if spec.mark_type == DataType::Bool
+            && spec.mark_val == Value::Bool(true)
+            && spec.default_val == Value::Bool(false)
+        {
+            contains
+        } else {
+            MirExpr::Case {
+                operand: None,
+                when_then: vec![(contains, MirExpr::Literal(spec.mark_val.clone()))],
+                else_expr: Some(Box::new(MirExpr::Literal(spec.default_val.clone()))),
+            }
+        };
+        let append_expr = MirExpr::ScalarFunc {
+            func: ScalarFunc::ArrayAppend,
+            args: vec![MirExpr::Col(path_col), val_expr],
+        };
+        let mark_c = self
+            .graph
+            .mint_col(&spec.mark_col, spec.mark_type, false);
+        let next_path_c = self
+            .graph
+            .mint_col(&spec.path_col, spec.path_type, false);
+        out_cols.push(mark_c);
+        out_cols.push(next_path_c);
+        exprs.push((mark_c, mark_expr));
+        exprs.push((next_path_c, append_expr));
+        let proj = self.graph.add_node(RelNode::Project { input: node, exprs });
+        Ok((proj, out_cols))
+    }
+}
+
+fn find_node_path(
+    graph: &PlanGraph,
+    cur: NodeId,
+    target: NodeId,
+    out: &mut Vec<NodeId>,
+) -> bool {
+    out.push(cur);
+    if cur == target {
+        return true;
+    }
+    if !matches!(graph.node(cur), RelNode::RecursiveGroup { .. }) {
+        for ch in graph.node(cur).children() {
+            if find_node_path(graph, ch, target, out) {
+                return true;
+            }
+        }
+    }
+    out.pop();
+    false
 }
 
 fn schedule<'a>(

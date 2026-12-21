@@ -22,14 +22,19 @@ use crate::sql::views::view_columns;
 use crate::types::{ColumnDef, DataType, IndexDef, IndexId, TableId, TableSchema, Value, ViewId};
 
 pub fn bind_statement(db: &Database, stmt: AstStmt) -> Result<BoundStatement> {
-    bind_statement_with_ctas(&SessionCatalog::permanent(db), stmt, None, &CteKeys::new())
+    bind_statement_with_ctas(
+        &SessionCatalog::permanent(db),
+        stmt,
+        None,
+        &CteExtensions::default(),
+    )
 }
 
 fn bind_statement_with_ctas(
     db: &SessionCatalog<'_>,
     stmt: AstStmt,
     ctas_aliases: Option<Vec<String>>,
-    keys: &CteKeys,
+    keys: &CteExtensions,
 ) -> Result<BoundStatement> {
     match stmt {
         AstStmt::Query(q) => Ok(BoundStatement::Query(bind_query(db, &q, keys)?)),

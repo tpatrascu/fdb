@@ -503,7 +503,7 @@ pub use nlj::*;
 mod evaluator;
 mod keyed;
 use evaluator::*;
-pub(super) use keyed::KeyedLookup;
+pub(super) use keyed::{KeyedLookup, KeyedLookupBacking};
 mod inlj;
 pub use inlj::*;
 pub mod temporal;

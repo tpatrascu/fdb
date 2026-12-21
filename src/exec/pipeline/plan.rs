@@ -1,6 +1,7 @@
 //! Reusable immutable vectorized pipeline DAG blueprint (`PipelinePlan`) lowered from
 //! `PlanGraph`, plus per-execution runtime compilation, `EXPLAIN` formatting, and streaming/batch entrypoints.
 
+use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::sync::{Arc, Mutex};
 
@@ -16,7 +17,8 @@ use crate::exec::pipeline::join::{
     TemporalJoinMode, TemporalJoinProbeOp, TemporalJoinState,
 };
 use crate::exec::pipeline::recursive::{
-    RecursiveDriverDesc, SchemaAlignOp, execute_recursive_stage,
+    RecursiveGroupDriverDesc, SchemaAlignOp, StepExternalSpool, StepVariantDesc,
+    execute_recursive_group_stage,
 };
 use crate::exec::pipeline::scan::{
     ConcatSource, EmptySource, IndexScanSource, PaxMorselSource, SpineScanSource, ValuesSource,
@@ -151,6 +153,17 @@ pub enum SourceDesc {
     },
 }
 
+/// Target index backing an [`OpDesc::KeyedStateLookupJoin`] inside a recursive step.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecursiveLookupTarget {
+    /// Mode I (`USING KEY`) unique-key state store.
+    KeyedState,
+    /// Mode F semi-naive `R_old` multi-row index at `index_slot`.
+    MemberOld { index_slot: usize },
+    /// Mode F semi-naive `R_new = R_old ⊔ Δ` multi-row index at `index_slot`.
+    MemberNew { index_slot: usize },
+}
+
 #[derive(Debug, Clone)]
 pub enum OpDesc {
     Filter {
@@ -173,6 +186,7 @@ pub enum OpDesc {
         offset: Option<BoundExpr>,
     },
     KeyedStateLookupJoin {
+        target: RecursiveLookupTarget,
         kind: JoinKind,
         left_keys: Vec<VecExpr>,
         null_safe: Vec<bool>,
@@ -228,6 +242,35 @@ pub enum OpDesc {
         output_schema: SchemaRef,
         serial: bool,
     },
+}
+
+impl StreamingStageDesc {
+    /// Whether this stage's source tree (including `Concat` branches) reads a base table,
+    /// index, or view rather than only spools and constants.
+    pub(crate) fn reads_base_table(&self) -> bool {
+        match &self.source {
+            SourceDesc::PaxScan { .. }
+            | SourceDesc::IndexScan { .. }
+            | SourceDesc::ViewScan { .. } => true,
+            SourceDesc::Concat { branches } => branches.iter().any(Self::reads_base_table),
+            SourceDesc::Empty
+            | SourceDesc::Values { .. }
+            | SourceDesc::TableFunc { .. }
+            | SourceDesc::Spool { .. } => false,
+        }
+    }
+
+    /// Whether this stage consumes no spool or join producer, so it computes the same rows
+    /// in every template that contains it.
+    pub(crate) fn is_self_contained(&self) -> bool {
+        let c = StageConsumes::of(self);
+        !c.reads_state
+            && c.multi_row_slots.is_empty()
+            && c.spools.is_empty()
+            && c.hash_joins.is_empty()
+            && c.nljs.is_empty()
+            && c.temporal_joins.is_empty()
+    }
 }
 
 impl OpDesc {
@@ -298,7 +341,7 @@ pub enum SinkDesc {
         order_by: Vec<SortKeySpec>,
         funcs: Vec<VecWindowFunc>,
     },
-    RecursiveCte(Box<RecursiveDriverDesc>),
+    RecursiveGroup(Box<RecursiveGroupDriverDesc>),
 }
 
 // =========================================================================
@@ -309,6 +352,7 @@ pub enum SinkDesc {
 #[derive(Default)]
 struct StageConsumes {
     reads_state: bool,
+    multi_row_slots: Vec<usize>,
     spools: Vec<usize>,
     hash_joins: Vec<usize>,
     nljs: Vec<usize>,
@@ -327,7 +371,14 @@ impl StageConsumes {
     fn push_stage(&mut self, desc: &StreamingStageDesc) {
         for op in &desc.ops {
             match op {
-                OpDesc::KeyedStateLookupJoin { .. } => self.reads_state = true,
+                OpDesc::KeyedStateLookupJoin { target, .. } => {
+                    self.reads_state = true;
+                    if let RecursiveLookupTarget::MemberOld { index_slot }
+                    | RecursiveLookupTarget::MemberNew { index_slot } = *target
+                    {
+                        self.multi_row_slots.push(index_slot);
+                    }
+                }
                 OpDesc::HashJoinProbe { join_id, .. } => self.hash_joins.push(*join_id),
                 OpDesc::NestedLoopJoinProbe { nlj_id, .. } => self.nljs.push(*nlj_id),
                 OpDesc::TemporalJoinProbe { temporal_id, .. } => {
@@ -389,7 +440,7 @@ impl PipelinePlan {
     }
 
     /// Validate a plan where spools `0..external_spools` are pre-populated read-only inputs
-    /// injected by an enclosing driver (e.g., frontier and captured spools of `RecursiveCte`).
+    /// injected by an enclosing driver (e.g., frontier and captured spools of `RecursiveGroup`).
     pub fn validate_with_external_spools(&self, external_spools: usize) -> Result<()> {
         if external_spools > self.num_spools {
             return Err(Error::SqlPlan(format!(
@@ -401,7 +452,18 @@ impl PipelinePlan {
         for (i, st) in self.stages.iter().enumerate() {
             let label = format!("stage #{i} '{}'", st.name);
             Self::check_consumes(&st.stage, &label, Some(i), external_spools, &writers)?;
-            if let SinkDesc::RecursiveCte(desc) = &st.sink {
+            if let SinkDesc::RecursiveGroup(desc) = &st.sink {
+                if desc.members.is_empty() {
+                    return Err(Error::SqlPlan(format!(
+                        "PipelinePlan {label} RecursiveGroup has no members"
+                    )));
+                }
+                for (m_idx, m) in desc.members.iter().enumerate() {
+                    for (a_idx, anchor) in m.anchor_stages.iter().enumerate() {
+                        let a_label = format!("{label} member #{m_idx} anchor #{a_idx}");
+                        Self::check_consumes(anchor, &a_label, Some(i), external_spools, &writers)?;
+                    }
+                }
                 for &cap_spool in &desc.captured_outer_spools {
                     let Some(writer) = writers.spools.get(cap_spool) else {
                         return Err(Error::SqlPlan(format!(
@@ -422,9 +484,77 @@ impl PipelinePlan {
                         }
                     }
                 }
-                desc.step_plan.validate_with_external_spools(
-                    1 + desc.captured_outer_spools.len() + usize::from(desc.mode.is_keyed()),
-                )?;
+                for (slot, spec) in desc.multi_row_indexes.iter().enumerate() {
+                    if spec.member_idx >= desc.members.len() {
+                        return Err(Error::SqlPlan(format!(
+                            "PipelinePlan {label} multi-row index #{slot} references member #{}, but group has {} members",
+                            spec.member_idx,
+                            desc.members.len()
+                        )));
+                    }
+                }
+                // An adaptive variant's index-probing twin is checked like any variant and
+                // must compute the same member's step.
+                let variants = desc.variants.iter().enumerate().flat_map(|(v_idx, v)| {
+                    let twin = v.adaptive.as_deref().map(|a| (v_idx, &a.inlj));
+                    std::iter::once((v_idx, v)).chain(twin)
+                });
+                for (v_idx, v) in variants {
+                    if let Some(a) = &v.adaptive
+                        && (a.inlj.target_member_idx != v.target_member_idx
+                            || a.inlj.adaptive.is_some())
+                    {
+                        return Err(Error::SqlPlan(format!(
+                            "PipelinePlan {label} variant #{v_idx} has a malformed index-probing twin"
+                        )));
+                    }
+                    if v.target_member_idx >= desc.members.len() {
+                        return Err(Error::SqlPlan(format!(
+                            "PipelinePlan {label} variant #{v_idx} targets member #{}, but group has {} members",
+                            v.target_member_idx,
+                            desc.members.len()
+                        )));
+                    }
+                    for &ext in &v.external_spools {
+                        match ext {
+                            StepExternalSpool::MemberDelta(m)
+                            | StepExternalSpool::MemberOldScan(m)
+                            | StepExternalSpool::MemberNewScan(m)
+                                if m >= desc.members.len() =>
+                            {
+                                return Err(Error::SqlPlan(format!(
+                                    "PipelinePlan {label} variant #{v_idx} references member #{m} out of bounds"
+                                )));
+                            }
+                            StepExternalSpool::CapturedOuter(c)
+                                if c >= desc.captured_outer_spools.len() =>
+                            {
+                                return Err(Error::SqlPlan(format!(
+                                    "PipelinePlan {label} variant #{v_idx} references captured spool #{c} out of bounds"
+                                )));
+                            }
+                            _ => {}
+                        }
+                    }
+                    v.step_plan
+                        .validate_with_external_spools(v.external_spools.len())?;
+                    let check_slots = |stage: &StreamingStageDesc| -> Result<()> {
+                        let consumes = StageConsumes::of(stage);
+                        for slot in consumes.multi_row_slots {
+                            if slot >= desc.multi_row_indexes.len() {
+                                return Err(Error::SqlPlan(format!(
+                                    "PipelinePlan {label} variant #{v_idx} probes multi-row index #{slot} out of bounds ({})",
+                                    desc.multi_row_indexes.len()
+                                )));
+                            }
+                        }
+                        Ok(())
+                    };
+                    for vst in &v.step_plan.stages {
+                        check_slots(&vst.stage)?;
+                    }
+                    check_slots(&v.step_plan.final_stage)?;
+                }
             }
         }
         Self::check_consumes(
@@ -465,6 +595,34 @@ impl PipelinePlan {
             temporal_joins: vec![None; self.num_temporal_joins],
         };
         for (i, st) in self.stages.iter().enumerate() {
+            if let SinkDesc::RecursiveGroup(desc) = &st.sink {
+                let declared = writers.spools.len();
+                for m in &desc.members {
+                    let id = m.output_spool_id;
+                    if id < external_spools {
+                        return Err(Error::SqlPlan(format!(
+                            "PipelinePlan stage #{i} '{}' writes read-only external spool #{id}",
+                            st.name
+                        )));
+                    }
+                    let Some(slot) = writers.spools.get_mut(id) else {
+                        return Err(Error::SqlPlan(format!(
+                            "PipelinePlan stage #{i} '{}' writes spool #{id} but the plan declares \
+                             only {declared} of them",
+                            st.name
+                        )));
+                    };
+                    if let Some(prev) = *slot {
+                        return Err(Error::SqlPlan(format!(
+                            "PipelinePlan stage #{i} '{}' writes spool #{id} already written by \
+                             stage #{prev}",
+                            st.name
+                        )));
+                    }
+                    *slot = Some(i);
+                }
+                continue;
+            }
             let (is_spool, what, verb, past, id, slots) = match &st.sink {
                 SinkDesc::CteSpool { spool_id }
                 | SinkDesc::HashAggregate { spool_id, .. }
@@ -479,14 +637,7 @@ impl PipelinePlan {
                     *spool_id,
                     &mut writers.spools,
                 ),
-                SinkDesc::RecursiveCte(desc) => (
-                    true,
-                    "spool",
-                    "writes",
-                    "written",
-                    desc.output_spool_id,
-                    &mut writers.spools,
-                ),
+                SinkDesc::RecursiveGroup(_) => unreachable!(),
                 SinkDesc::HashJoinBuild { join_id, .. } => (
                     false,
                     "hash join",
@@ -746,7 +897,9 @@ impl RequiredProducers {
             | SinkDesc::Sort { spool_id, .. }
             | SinkDesc::TopK { spool_id, .. }
             | SinkDesc::Window { spool_id, .. } => self.spools[*spool_id],
-            SinkDesc::RecursiveCte(desc) => self.spools[desc.output_spool_id],
+            SinkDesc::RecursiveGroup(desc) => {
+                desc.members.iter().any(|m| self.spools[m.output_spool_id])
+            }
             SinkDesc::HashJoinBuild { join_id, .. } => self.hash_joins[*join_id] > 0,
             SinkDesc::NestedLoopJoinBuild { nlj_id, .. } => self.nljs[*nlj_id],
             SinkDesc::TemporalJoinBuild { temporal_id, .. } => self.temporal_joins[*temporal_id],
@@ -813,22 +966,56 @@ fn queue_overflow_bytes(ops: &[OpDesc], ctx: &ExecContext<'_>) -> usize {
         .unwrap_or(0)
 }
 
+pub(crate) struct StepClassification {
+    pub hoisted: Vec<bool>,
+    pub scan_state: bool,
+    pub read_old_scans: Vec<usize>,
+    pub read_new_scans: Vec<usize>,
+}
+
 impl PipelinePlan {
     /// Producer IDs are local to the template. Walk in topological order,
     /// including probes embedded in CONCAT, so a variant breaker taints
     /// every downstream consumer, even one sourced from a captured spool.
-    pub(crate) fn classify_recursive_step(&mut self, state: Option<usize>) -> (Vec<bool>, bool) {
+    pub(crate) fn classify_recursive_step(
+        &mut self,
+        external_spools: &[StepExternalSpool],
+    ) -> StepClassification {
         let mut variant = RequiredProducers::new(self);
-        variant.spools[0] = true;
-        if let Some(i) = state {
-            variant.spools[i] = true;
+        for (idx, ext) in external_spools.iter().enumerate() {
+            if !matches!(ext, StepExternalSpool::CapturedOuter(_)) {
+                variant.spools[idx] = true;
+            }
         }
-        let mut scan = false;
+        let mut scan_state = false;
+        let mut read_old_scans = Vec::new();
+        let mut read_new_scans = Vec::new();
+        let mut record_ext_reads = |spools: &[usize]| {
+            for &s in spools {
+                if let Some(&ext) = external_spools.get(s) {
+                    match ext {
+                        StepExternalSpool::KeyedStateScan => scan_state = true,
+                        StepExternalSpool::MemberOldScan(m) => {
+                            if !read_old_scans.contains(&m) {
+                                read_old_scans.push(m);
+                            }
+                        }
+                        StepExternalSpool::MemberNewScan(m) => {
+                            if !read_new_scans.contains(&m) {
+                                read_new_scans.push(m);
+                            }
+                        }
+                        StepExternalSpool::MemberDelta(_) | StepExternalSpool::CapturedOuter(_) => {
+                        }
+                    }
+                }
+            }
+        };
         let mut hoisted = Vec::new();
         for st in &mut self.stages {
             let reads = StageConsumes::of(&st.stage);
-            scan |= state.is_some_and(|s| reads.spools.contains(&s));
-            let varies = reads.reads_state
+            record_ext_reads(&reads.spools);
+            let mut varies = reads.reads_state
                 || reads.spools.iter().any(|&i| variant.spools[i])
                 || reads.hash_joins.iter().any(|&i| variant.hash_joins[i] != 0)
                 || reads.nljs.iter().any(|&i| variant.nljs[i])
@@ -836,6 +1023,28 @@ impl PipelinePlan {
                     .temporal_joins
                     .iter()
                     .any(|&i| variant.temporal_joins[i]);
+            if let SinkDesc::RecursiveGroup(nested) = &st.sink {
+                for &cap in &nested.captured_outer_spools {
+                    record_ext_reads(&[cap]);
+                    if variant.spools[cap] {
+                        varies = true;
+                    }
+                }
+                for m in &nested.members {
+                    for anchor in &m.anchor_stages {
+                        let ar = StageConsumes::of(anchor);
+                        record_ext_reads(&ar.spools);
+                        if ar.reads_state
+                            || ar.spools.iter().any(|&i| variant.spools[i])
+                            || ar.hash_joins.iter().any(|&i| variant.hash_joins[i] != 0)
+                            || ar.nljs.iter().any(|&i| variant.nljs[i])
+                            || ar.temporal_joins.iter().any(|&i| variant.temporal_joins[i])
+                        {
+                            varies = true;
+                        }
+                    }
+                }
+            }
             hoisted.push(!varies);
             if varies {
                 match &st.sink {
@@ -844,14 +1053,24 @@ impl PipelinePlan {
                     SinkDesc::TemporalJoinBuild { temporal_id, .. } => {
                         variant.temporal_joins[*temporal_id] = true
                     }
+                    SinkDesc::RecursiveGroup(nested) => {
+                        for m in &nested.members {
+                            variant.spools[m.output_spool_id] = true;
+                        }
+                    }
                     sink => variant.spools[spool_output(sink)] = true,
                 }
             } else {
                 st.name.push_str(" [hoisted]");
             }
         }
-        scan |= state.is_some_and(|s| StageConsumes::of(&self.final_stage).spools.contains(&s));
-        (hoisted, scan)
+        record_ext_reads(&StageConsumes::of(&self.final_stage).spools);
+        StepClassification {
+            hoisted,
+            scan_state,
+            read_old_scans,
+            read_new_scans,
+        }
     }
 }
 
@@ -863,9 +1082,14 @@ fn spool_output(sink: &SinkDesc) -> usize {
         | SinkDesc::Sort { spool_id, .. }
         | SinkDesc::TopK { spool_id, .. }
         | SinkDesc::Window { spool_id, .. } => *spool_id,
-        SinkDesc::RecursiveCte(d) => d.output_spool_id,
-        _ => unreachable!("join has no output spool"),
+        _ => unreachable!("sink has no single output spool"),
     }
+}
+
+pub(super) struct SharedHoistedJoin {
+    state: Arc<HashJoinState>,
+    preserve_unmatched: bool,
+    fallback: bool,
 }
 
 struct RoundStage {
@@ -880,29 +1104,56 @@ struct InlineStage {
 }
 
 pub(super) struct StepRunner<'a> {
-    desc: &'a RecursiveDriverDesc,
+    variant: &'a StepVariantDesc,
+    target_schema: SchemaRef,
     rt: RuntimeState,
     required: RequiredProducers,
-    variants: Vec<RoundStage>,
+    round_stages: Vec<RoundStage>,
     inline: Option<InlineStage>,
 }
 
 impl<'a> StepRunner<'a> {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
-        desc: &'a RecursiveDriverDesc,
+        variant: &'a StepVariantDesc,
+        target_schema: SchemaRef,
         captured: &[Arc<SpoolBuffer>],
-        frontier: Arc<SpoolBuffer>,
+        frontiers: &[Arc<SpoolBuffer>],
+        old_spools: &[Arc<SpoolBuffer>],
+        round_new_spools: &[Option<Arc<SpoolBuffer>>],
         state: Option<super::keyed_state::SharedState>,
+        old_indexes: &[super::keyed_state::SharedMultiRowState],
+        delta_indexes: &[super::keyed_state::SharedMultiRowState],
+        shared_hoisted: &mut HashMap<usize, SharedHoistedJoin>,
         ctx: &ExecContext<'_>,
     ) -> Result<Self> {
-        let plan = &desc.step_plan;
-        let mut rt = RuntimeState::new_nested(plan, frontier, captured);
-        rt.state = state;
+        let plan = &variant.step_plan;
+        let ext_bufs: Vec<Arc<SpoolBuffer>> = variant
+            .external_spools
+            .iter()
+            .map(|&ext| match ext {
+                StepExternalSpool::MemberDelta(m) => Arc::clone(&frontiers[m]),
+                StepExternalSpool::MemberOldScan(m) => Arc::clone(&old_spools[m]),
+                StepExternalSpool::MemberNewScan(m) => round_new_spools[m]
+                    .as_ref()
+                    .map(Arc::clone)
+                    .unwrap_or_else(|| Arc::new(SpoolBuffer::from_frontier(Vec::new()))),
+                StepExternalSpool::KeyedStateScan => Arc::new(SpoolBuffer::new()),
+                StepExternalSpool::CapturedOuter(c) => Arc::clone(&captured[c]),
+            })
+            .collect();
+        let mut rt = RuntimeState::new_variant(
+            plan,
+            ext_bufs,
+            state,
+            old_indexes.to_vec(),
+            delta_indexes.to_vec(),
+        );
         let (mut required, order) = rt.requirements(plan, false, ctx)?;
-        let mut variants = Vec::new();
+        let mut round_stages = Vec::new();
         for i in order.into_iter().rev() {
-            if !desc.hoisted[i] {
-                variants.push(RoundStage {
+            if !variant.hoisted[i] {
+                round_stages.push(RoundStage {
                     index: i,
                     group: ThinGroup::template(&plan.stages[i].sink),
                     inline: None,
@@ -912,12 +1163,40 @@ impl<'a> StepRunner<'a> {
             let st = &plan.stages[i];
             if let SinkDesc::HashJoinBuild { join_id, .. } = st.sink {
                 required.reusable[join_id] = true;
+                let shared_key = variant.shared_hoist_keys.get(i).copied().flatten();
+                let candidate_strategy = rt.hash_joins[join_id].as_ref().unwrap().strategy;
+                let preserve_unmatched = required.hash_join_preserve_unmatched[join_id];
+                let fallback = required.hash_join_fallbacks[join_id];
+                if let Some(hkey) = shared_key
+                    && let Some(existing) = shared_hoisted.get(&hkey)
+                    && existing.state.strategy == candidate_strategy
+                    && existing.preserve_unmatched == preserve_unmatched
+                    && existing.fallback == fallback
+                {
+                    rt.hash_joins[join_id] = Some(Arc::clone(&existing.state));
+                    continue;
+                }
                 #[cfg(test)]
                 {
                     Arc::get_mut(rt.hash_joins[join_id].as_mut().unwrap())
                         .unwrap()
                         .recursive_build = true;
                 }
+                rt.run_upstream_stage(st, plan.serial, &required, ctx)?;
+                #[cfg(test)]
+                {
+                    crate::exec::profile::count("recursive_invariant_builds", 1);
+                }
+                if let Some(hkey) = shared_key {
+                    shared_hoisted
+                        .entry(hkey)
+                        .or_insert_with(|| SharedHoistedJoin {
+                            state: Arc::clone(rt.hash_joins[join_id].as_ref().unwrap()),
+                            preserve_unmatched,
+                            fallback,
+                        });
+                }
+                continue;
             }
             rt.run_upstream_stage(st, plan.serial, &required, ctx)?;
             #[cfg(test)]
@@ -935,6 +1214,7 @@ impl<'a> StepRunner<'a> {
                 OpDesc::Project { .. }
                 | OpDesc::Filter { .. }
                 | OpDesc::TableFunc { .. }
+                | OpDesc::IndexNestedLoopJoin { .. }
                 | OpDesc::KeyedStateLookupJoin { .. } => true,
                 OpDesc::HashJoinProbe { join_id, kind, .. } => {
                     *kind != JoinKind::Full
@@ -947,53 +1227,88 @@ impl<'a> StepRunner<'a> {
             }
             let mut ops = rt.build_ops(&stage.ops, vec![]);
             if align {
-                ops.push(BoxedOp::new(SchemaAlignOp::new(desc.schema.clone())));
+                ops.push(BoxedOp::new(SchemaAlignOp::new(target_schema.clone())));
             }
             Ok(Some(InlineStage {
                 input: spool_id,
                 ops: super::scheduler::InlineOps::new(ops, ctx)?,
             }))
         };
-        for variant in &mut variants {
-            if variant.group.is_some() {
-                variant.inline = compile(&plan.stages[variant.index].stage, false)?;
+        for stage in &mut round_stages {
+            if stage.group.is_some() {
+                stage.inline = compile(&plan.stages[stage.index].stage, false)?;
             }
         }
         let inline = compile(&plan.final_stage, true)?;
         Ok(Self {
-            desc,
+            variant,
+            target_schema,
             rt,
             required,
-            variants,
+            round_stages,
             inline,
         })
     }
 
     pub fn run(
         &mut self,
-        frontier: Arc<SpoolBuffer>,
+        frontiers: &[Arc<SpoolBuffer>],
+        old_spools: &[Arc<SpoolBuffer>],
+        round_new_spools: &[Option<Arc<SpoolBuffer>>],
         sink: BoxedSink,
         serial: bool,
         ctx: &ExecContext<'_>,
     ) -> Result<()> {
-        let plan = &self.desc.step_plan;
-        let thin = frontier.total_rows() <= ctx.target_batch_size() as u64;
+        let plan = &self.variant.step_plan;
+        let mut thin = true;
+        let batch_cap = ctx.target_batch_size() as u64;
+        for (slot, &ext) in self.variant.external_spools.iter().enumerate() {
+            match ext {
+                StepExternalSpool::MemberDelta(m) => {
+                    if frontiers[m].total_rows() > batch_cap {
+                        thin = false;
+                    }
+                    self.rt.spools[slot] = Arc::clone(&frontiers[m]);
+                }
+                StepExternalSpool::MemberOldScan(m) => {
+                    if old_spools[m].total_rows() > batch_cap {
+                        thin = false;
+                    }
+                    self.rt.spools[slot] = Arc::clone(&old_spools[m]);
+                }
+                StepExternalSpool::MemberNewScan(m) => {
+                    let sp = round_new_spools[m]
+                        .as_ref()
+                        .map(Arc::clone)
+                        .unwrap_or_else(|| Arc::new(SpoolBuffer::from_frontier(Vec::new())));
+                    if sp.total_rows() > batch_cap {
+                        thin = false;
+                    }
+                    self.rt.spools[slot] = sp;
+                }
+                StepExternalSpool::KeyedStateScan => {
+                    if self.variant.scan_state {
+                        let spool = Arc::new(SpoolBuffer::new());
+                        self.rt
+                            .state
+                            .as_ref()
+                            .unwrap()
+                            .read()
+                            .unwrap()
+                            .scan_all(&spool, ctx)?;
+                        spool.seal_checked(ctx)?;
+                        if spool.total_rows() > batch_cap {
+                            thin = false;
+                        }
+                        self.rt.spools[slot] = spool;
+                    }
+                }
+                StepExternalSpool::CapturedOuter(_) => {}
+            }
+        }
         let serial = serial || plan.serial || thin;
 
-        self.rt.spools[0] = frontier;
-        let state_slot = self.desc.captured_outer_spools.len() + 1;
-        if self.desc.scan_state {
-            let spool = &self.rt.spools[state_slot];
-            self.rt
-                .state
-                .as_ref()
-                .unwrap()
-                .read()
-                .unwrap()
-                .scan_all(spool, ctx)?;
-            spool.seal_checked(ctx)?;
-        }
-        for stage in &mut self.variants {
+        for stage in &mut self.round_stages {
             let st = &plan.stages[stage.index];
             if thin && let Some(spec) = &stage.group {
                 let output = self.rt.spools[spool_output(spec)].clone();
@@ -1025,23 +1340,29 @@ impl<'a> StepRunner<'a> {
                 .execute(self.rt.spools[inline.input].batches(), sink, ctx)?;
         } else {
             let (src, mut ops) = self.rt.build_stage(&plan.final_stage, ctx, None)?;
-            ops.push(BoxedOp::new(SchemaAlignOp::new(self.desc.schema.clone())));
+            ops.push(BoxedOp::new(SchemaAlignOp::new(self.target_schema.clone())));
             execute_pipeline(
-                &Pipeline::new("recursive_step", src, ops, sink).with_serial(serial),
+                &Pipeline::new(self.variant.label.clone(), src, ops, sink).with_serial(serial),
                 ctx,
             )?;
         }
         // Drop all variant producers before admitting the next delta.
-        self.rt.spools[0] = Arc::default();
-        if self.desc.scan_state {
-            self.rt.spools[state_slot] = Arc::default();
+        for (slot, &ext) in self.variant.external_spools.iter().enumerate() {
+            if !matches!(ext, StepExternalSpool::CapturedOuter(_)) {
+                self.rt.spools[slot] = Arc::default();
+            }
         }
-        for stage in &self.variants {
+        for stage in &self.round_stages {
             let st = &plan.stages[stage.index];
             match &st.sink {
                 SinkDesc::HashJoinBuild { .. }
                 | SinkDesc::NestedLoopJoinBuild { .. }
                 | SinkDesc::TemporalJoinBuild { .. } => self.rt.reset_join(plan, st),
+                SinkDesc::RecursiveGroup(nested) => {
+                    for m in &nested.members {
+                        self.rt.spools[m.output_spool_id] = Arc::default();
+                    }
+                }
                 sink => self.rt.spools[spool_output(sink)] = Arc::default(),
             }
         }
@@ -1051,6 +1372,8 @@ impl<'a> StepRunner<'a> {
 
 pub(crate) struct RuntimeState {
     state: Option<super::keyed_state::SharedState>,
+    old_indexes: Vec<super::keyed_state::SharedMultiRowState>,
+    delta_indexes: Vec<super::keyed_state::SharedMultiRowState>,
     spools: Vec<Arc<SpoolBuffer>>,
     hash_joins: Vec<Option<Arc<HashJoinState>>>,
     nljs: Vec<Option<Arc<NestedLoopJoinState>>>,
@@ -1071,24 +1394,27 @@ impl RuntimeState {
         Self::with_spools(plan, spools)
     }
 
-    /// Construct a fresh isolated `RuntimeState` for a nested recursive step round, injecting
-    /// `frontier` as spool `0` and aliasing `captured` read-only into spools `1..=captured.len()`.
-    pub(crate) fn new_nested(
+    /// Construct a fresh isolated `RuntimeState` for a nested recursive step variant, injecting
+    /// pre-populated external spools in `0..external.len()` and attaching shared lookup indexes.
+    fn new_variant(
         plan: &PipelinePlan,
-        frontier: Arc<SpoolBuffer>,
-        captured: &[Arc<SpoolBuffer>],
+        external: Vec<Arc<SpoolBuffer>>,
+        state: Option<super::keyed_state::SharedState>,
+        old_indexes: Vec<super::keyed_state::SharedMultiRowState>,
+        delta_indexes: Vec<super::keyed_state::SharedMultiRowState>,
     ) -> Self {
-        let external = 1 + captured.len();
-        debug_assert!(external <= plan.num_spools);
+        let ext_len = external.len();
+        debug_assert!(ext_len <= plan.num_spools);
         let mut spools = Vec::with_capacity(plan.num_spools);
-        spools.push(frontier);
-        for s in captured {
-            spools.push(Arc::clone(s));
-        }
-        for _ in external..plan.num_spools {
+        spools.extend(external);
+        for _ in ext_len..plan.num_spools {
             spools.push(Arc::new(SpoolBuffer::new()));
         }
-        Self::with_spools(plan, spools)
+        let mut rt = Self::with_spools(plan, spools);
+        rt.state = state;
+        rt.old_indexes = old_indexes;
+        rt.delta_indexes = delta_indexes;
+        rt
     }
 
     #[inline]
@@ -1104,6 +1430,8 @@ impl RuntimeState {
 
         let mut rt = Self {
             state: None,
+            old_indexes: Vec::new(),
+            delta_indexes: Vec::new(),
             spools,
             hash_joins,
             nljs,
@@ -1573,9 +1901,27 @@ impl RuntimeState {
                 OpDesc::LimitOffset { .. } => {
                     BoxedOp::new(limits.pop().expect("resolved LIMIT/OFFSET operator"))
                 }
-                op @ OpDesc::KeyedStateLookupJoin { .. } => {
+                op @ OpDesc::KeyedStateLookupJoin { target, .. } => {
+                    let backing = match *target {
+                        RecursiveLookupTarget::KeyedState => {
+                            super::join::KeyedLookupBacking::Unique(
+                                self.state.clone().expect("lookup inside keyed step"),
+                            )
+                        }
+                        RecursiveLookupTarget::MemberOld { index_slot } => {
+                            super::join::KeyedLookupBacking::MultiOld(Arc::clone(
+                                &self.old_indexes[index_slot],
+                            ))
+                        }
+                        RecursiveLookupTarget::MemberNew { index_slot } => {
+                            super::join::KeyedLookupBacking::MultiNew {
+                                old: Arc::clone(&self.old_indexes[index_slot]),
+                                delta: Arc::clone(&self.delta_indexes[index_slot]),
+                            }
+                        }
+                    };
                     BoxedOp::new(super::join::KeyedLookup {
-                        state: self.state.clone().expect("lookup inside keyed step"),
+                        backing,
                         desc: op.clone(),
                     })
                 }
@@ -1771,9 +2117,9 @@ impl RuntimeState {
                 funcs.clone(),
                 Arc::clone(&self.spools[*spool_id]),
             )),
-            SinkDesc::RecursiveCte(_) => {
+            SinkDesc::RecursiveGroup(_) => {
                 return Err(Error::SqlPlan(
-                    "internal error: RecursiveCte stage must run through execute_recursive_stage"
+                    "internal error: RecursiveGroup stage must run through execute_recursive_group_stage"
                         .into(),
                 ));
             }
@@ -1830,9 +2176,14 @@ impl RuntimeState {
             {
                 continue;
             }
-            if let SinkDesc::RecursiveCte(desc) = &st.sink {
+            if let SinkDesc::RecursiveGroup(desc) = &st.sink {
                 for &cap_spool in &desc.captured_outer_spools {
                     required.spools[cap_spool] = true;
+                }
+                for m in &desc.members {
+                    for anchor in &m.anchor_stages {
+                        self.mark_required(anchor, false, ctx, &mut required)?;
+                    }
                 }
             }
             self.mark_required(&st.stage, false, ctx, &mut required)?;
@@ -1855,8 +2206,13 @@ impl RuntimeState {
         required: &RequiredProducers,
         ctx: &ExecContext<'_>,
     ) -> Result<()> {
-        if let SinkDesc::RecursiveCte(desc) = &st.sink {
-            return execute_recursive_stage(self, &st.name, &st.stage, desc, serial, ctx);
+        if let SinkDesc::RecursiveGroup(desc) = &st.sink {
+            let needed: Vec<bool> = desc
+                .members
+                .iter()
+                .map(|m| required.spools[m.output_spool_id])
+                .collect();
+            return execute_recursive_group_stage(self, &st.name, desc, &needed, serial, ctx);
         }
         let (sink, zero_limit) = self.build_sink(&st.sink, required, ctx)?;
         let (source, ops) = match zero_limit {
@@ -2168,9 +2524,23 @@ impl OpDesc {
                 }
                 let _ = write!(out, "LimitOffset [{}]", parts.join(", "));
             }
-            OpDesc::KeyedStateLookupJoin { kind, .. } => {
-                let _ = write!(out, "KeyedStateLookupJoin [{kind:?}]");
-            }
+            OpDesc::KeyedStateLookupJoin { target, kind, .. } => match target {
+                RecursiveLookupTarget::KeyedState => {
+                    let _ = write!(out, "KeyedStateLookupJoin [{kind:?}]");
+                }
+                RecursiveLookupTarget::MemberOld { index_slot } => {
+                    let _ = write!(
+                        out,
+                        "KeyedStateLookupJoin [{kind:?}, target=old#{index_slot}]"
+                    );
+                }
+                RecursiveLookupTarget::MemberNew { index_slot } => {
+                    let _ = write!(
+                        out,
+                        "KeyedStateLookupJoin [{kind:?}, target=new#{index_slot}]"
+                    );
+                }
+            },
             OpDesc::HashJoinProbe {
                 join_id,
                 kind,
@@ -2346,11 +2716,20 @@ impl SinkDesc {
                     funcs.iter().map(|wf| wf.frame).collect::<Vec<_>>()
                 );
             }
-            SinkDesc::RecursiveCte(desc) => {
-                let mode = &desc.mode;
-                if desc.scan_state {
+            SinkDesc::RecursiveGroup(desc) => {
+                if desc.variants.iter().any(|v| v.scan_state) {
                     let _ = writeln!(out, "{pad}[recurring scan O(|S|)/round]");
                 }
+                let members_str: Vec<String> = desc
+                    .members
+                    .iter()
+                    .map(|m| {
+                        format!(
+                            "{}(mode={}, spool=#{})",
+                            m.cte_name, m.mode, m.output_spool_id
+                        )
+                    })
+                    .collect();
                 let caps: Vec<String> = desc
                     .captured_outer_spools
                     .iter()
@@ -2358,13 +2737,44 @@ impl SinkDesc {
                     .collect();
                 let _ = writeln!(
                     out,
-                    "{pad}=> RecursiveCte [cte={}, mode={mode}, spool=#{}, captured=[{}]]",
-                    desc.cte_name,
-                    desc.output_spool_id,
-                    caps.join(", ")
+                    "{pad}=> RecursiveGroup [members=[{}], captured=[{}], multi_row_indexes={}, variants={}]",
+                    members_str.join(", "),
+                    caps.join(", "),
+                    desc.multi_row_indexes.len(),
+                    desc.variants.len()
                 );
-                let _ = writeln!(out, "{pad}  StepPlan:");
-                desc.step_plan.fmt_explain(out, indent + 2);
+                for m in &desc.members {
+                    for (a_idx, anchor) in m.anchor_stages.iter().enumerate() {
+                        let _ = writeln!(out, "{pad}  Anchor {}#{a_idx}:", m.cte_name);
+                        anchor.fmt_explain(out, indent + 2);
+                        out.push('\n');
+                    }
+                }
+                for (v_idx, v) in desc.variants.iter().enumerate() {
+                    let _ = writeln!(
+                        out,
+                        "{pad}  StepVariant #{v_idx} [target={}, label={}]:",
+                        desc.members[v.target_member_idx].cte_name, v.label
+                    );
+                    v.step_plan.fmt_explain(out, indent + 2);
+                    if let Some(adaptive) = &v.adaptive {
+                        let tables: Vec<&str> = adaptive
+                            .inner_tables
+                            .iter()
+                            .map(|(_, n)| n.as_str())
+                            .collect();
+                        let _ = writeln!(
+                            out,
+                            "\n{pad}  AdaptiveIndexVariant #{v_idx} [tables=[{}], label={}]:",
+                            tables.join(", "),
+                            adaptive.inlj.label
+                        );
+                        adaptive.inlj.step_plan.fmt_explain(out, indent + 2);
+                    }
+                    if v_idx + 1 < desc.variants.len() {
+                        out.push('\n');
+                    }
+                }
             }
         }
     }

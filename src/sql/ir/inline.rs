@@ -15,11 +15,14 @@ pub(crate) fn inline_single_view_scan(
     let mut next_cte_id: u32 = dst
         .nodes
         .iter()
-        .filter_map(|n| match n {
-            RelNode::RecursiveCte { cte_id, .. } | RelNode::RecursiveSelfRef { cte_id, .. } => {
-                Some(cte_id.0.saturating_add(1))
+        .flat_map(|n| match n {
+            RelNode::RecursiveGroup { members } => {
+                members.iter().map(|m| m.cte_id.0.saturating_add(1)).collect()
             }
-            _ => None,
+            RelNode::RecursiveOutput { cte_id, .. } | RelNode::RecursiveSelfRef { cte_id, .. } => {
+                vec![cte_id.0.saturating_add(1)]
+            }
+            _ => Vec::new(),
         })
         .max()
         .unwrap_or(0);
@@ -202,18 +205,26 @@ pub(crate) fn inline_single_view_scan(
                 limit: limit.as_ref().map(|e| e.remap_cols(&col_map)),
                 offset: offset.as_ref().map(|e| e.remap_cols(&col_map)),
             },
-            RelNode::RecursiveCte {
+            RelNode::RecursiveGroup { members } => RelNode::RecursiveGroup {
+                members: members
+                    .iter()
+                    .map(|m| RecMember {
+                        cte_id: map_cte(m.cte_id),
+                        anchors: m.anchors.iter().map(|a| node_map[a]).collect(),
+                        steps: m.steps.iter().map(|s| node_map[s]).collect(),
+                        mode: m.mode.clone(),
+                        output_cols: m.output_cols.iter().map(|&c| map_col(c)).collect(),
+                    })
+                    .collect(),
+            },
+            RelNode::RecursiveOutput {
+                group,
                 cte_id,
-                base,
-                step,
-                mode,
-                output_cols,
-            } => RelNode::RecursiveCte {
+                cols,
+            } => RelNode::RecursiveOutput {
+                group: node_map[group],
                 cte_id: map_cte(*cte_id),
-                base: node_map[base],
-                step: node_map[step],
-                mode: mode.clone(),
-                output_cols: output_cols.iter().map(|&c| map_col(c)).collect(),
+                cols: cols.iter().map(|&c| map_col(c)).collect(),
             },
             RelNode::RecursiveSelfRef { cte_id, cols, role } => RelNode::RecursiveSelfRef {
                 role: *role,

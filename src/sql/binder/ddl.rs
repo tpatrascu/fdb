@@ -192,7 +192,7 @@ pub(super) fn bind_create_table(
     db: &SessionCatalog<'_>,
     ct: ast::CreateTable,
     ctas_aliases: Option<Vec<String>>,
-    keys: &CteKeys,
+    keys: &CteExtensions,
 ) -> Result<BoundStatement> {
     if !ct.temporary && ct.on_commit.is_some() {
         return Err(Error::SqlPlan(

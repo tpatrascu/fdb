@@ -646,36 +646,86 @@ pub fn compute_meta(graph: &PlanGraph, provider: &dyn TableStatsProvider) -> Res
                 };
                 dbsp_compat[idx] = DbspCompat::Linear;
             }
-            RelNode::RecursiveCte {
-                base,
-                step,
-                mode,
-                output_cols,
-                ..
+            RelNode::RecursiveGroup { members } => {
+                let mut compat = DbspCompat::Linear;
+                let mut total_est = 0.0;
+                for m in members {
+                    let base_rows: f64 = m.anchors.iter().map(|a| stats[a.0 as usize].est_rows).sum();
+                    let step_rows: f64 = m.steps.iter().map(|s| stats[s.0 as usize].est_rows).sum();
+                    let est = if base_rows == 0.0 {
+                        step_rows.max(1.0)
+                    } else {
+                        let e = (base_rows * 4.0).max(step_rows).max(1.0);
+                        if e.is_finite() { e } else { 1_000_000.0 }
+                    };
+                    total_est += est;
+                    for &ch in m.anchors.iter().chain(&m.steps) {
+                        compat = merge_compat(&compat, dbsp_compat[ch.0 as usize].clone());
+                    }
+                    if m.mode.is_keyed() {
+                        compat = DbspCompat::BatchOnly("USING KEY requires batch execution".into());
+                    }
+                }
+                if members.len() > 1 && !matches!(compat, DbspCompat::BatchOnly(_)) {
+                    compat = DbspCompat::BatchOnly(
+                        "mutually recursive CTEs are not yet supported in materialized views"
+                            .into(),
+                    );
+                } else if !matches!(compat, DbspCompat::BatchOnly(_)) {
+                    compat = merge_compat(&compat, DbspCompat::Stateful);
+                }
+                stats[idx] = PlanStats {
+                    est_rows: total_est,
+                    est_row_bytes: row_bytes,
+                };
+                dbsp_compat[idx] = compat;
+            }
+            RelNode::RecursiveOutput {
+                group,
+                cte_id,
+                cols,
             } => {
-                let b_idx = base.0 as usize;
-                let s_idx = step.0 as usize;
-                let base_rows = stats[b_idx].est_rows;
-                let step_rows = stats[s_idx].est_rows;
-                let est_rows = if base_rows == 0.0 {
+                let g_idx = group.0 as usize;
+                let RelNode::RecursiveGroup { members } = graph.node(*group) else {
+                    unreachable!()
+                };
+                let member = members.iter().find(|m| m.cte_id == *cte_id).unwrap();
+                let all_anchors_zero = members.iter().all(|m| {
+                    m.anchors
+                        .iter()
+                        .map(|a| stats[a.0 as usize].est_rows)
+                        .sum::<f64>()
+                        == 0.0
+                });
+                let base_rows: f64 = member
+                    .anchors
+                    .iter()
+                    .map(|a| stats[a.0 as usize].est_rows)
+                    .sum();
+                let step_rows: f64 = member
+                    .steps
+                    .iter()
+                    .map(|s| stats[s.0 as usize].est_rows)
+                    .sum();
+                let est_rows = if all_anchors_zero {
                     0.0
                 } else {
                     let est = (base_rows * 4.0).max(step_rows).max(1.0);
                     if est.is_finite() { est } else { 1_000_000.0 }
                 };
-                if mode.distinct() && !output_cols.is_empty() {
-                    unique_keys[idx] = vec![output_cols.clone()];
+                if member.mode.distinct() && !cols.is_empty() {
+                    unique_keys[idx] = vec![cols.clone()];
+                } else if let crate::sql::ir::RecursiveMode::Keyed {
+                    key_col_indices, ..
+                } = &member.mode
+                {
+                    unique_keys[idx] = vec![key_col_indices.iter().map(|&i| cols[i]).collect()];
                 }
                 stats[idx] = PlanStats {
                     est_rows,
                     est_row_bytes: row_bytes,
                 };
-                let child_compat = merge_compat(&dbsp_compat[b_idx], dbsp_compat[s_idx].clone());
-                dbsp_compat[idx] = if mode.is_keyed() {
-                    DbspCompat::BatchOnly("USING KEY requires batch execution".into())
-                } else {
-                    merge_compat(&child_compat, DbspCompat::Stateful)
-                };
+                dbsp_compat[idx] = dbsp_compat[g_idx].clone();
             }
             RelNode::Apply { outer, .. } => {
                 let o_idx = outer.0 as usize;
@@ -760,7 +810,8 @@ fn node_has_non_deterministic_expr(node: &RelNode) -> bool {
         | RelNode::UnionAll { .. }
         | RelNode::Negate { .. }
         | RelNode::Distinct { .. }
-        | RelNode::RecursiveCte { .. }
+        | RelNode::RecursiveGroup { .. }
+        | RelNode::RecursiveOutput { .. }
         | RelNode::RecursiveSelfRef { .. }
         | RelNode::Apply { .. } => false,
     }

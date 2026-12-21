@@ -450,7 +450,7 @@ execution runtime, `src/lib.rs` re-exports the core primitives from [exec/mod.rs
 | `PipelineSource`, `VectorizedOp`, `PipelineSink`, `BoxedSource`, `BoxedOp`, `BoxedSink` | Extensible operator traits and type-erased wrappers. |
 | `VecExpr`, `ColumnarValue` | Vectorized Arrow expression tree and array/scalar evaluation result. |
 | `MemoryManager`, `MemoryReservation`, `SpillManager`, `MergeCursor`, `MergeMode` | Bounded-memory accounting (RAII reservations tied to `ExecutionConfig::memory_limit_bytes`), ephemeral spill files, and k-way sorted run merging. |
-| `ExecutionStats`, `AtomicExecutionStats` | Per-query counters (`rows_scanned`, `batches_processed`, `pipelines_executed`, `peak_memory_bytes`, `bytes_spilled`, `spill_files_created`, `spine_compactions`). |
+| `ExecutionStats`, `AtomicExecutionStats` | Per-query counters (`rows_scanned`, `batches_processed`, `pipelines_executed`, `peak_memory_bytes`, `bytes_spilled`, `spill_files_created`, `spine_compactions`, `grace_hash_builds`, `ram_hash_builds`, and the ENG-4 adaptive recursion counters `recursive_inlj_rounds` / `recursive_hash_rounds`, one per round of an adaptive step variant). |
 
 See [EXECUTION.md](EXECUTION.md) for the full push-pipeline lifecycle and spill protocol.
 
@@ -467,7 +467,7 @@ See [EXECUTION.md](EXECUTION.md) for the full push-pipeline lifecycle and spill 
 | `new` | `(db: Arc<Database>) -> Self` | Create a new autocommit SQL session. |
 | `db` | `(&self) -> &Arc<Database>` | Borrow the underlying `Arc<Database>`. |
 | `in_transaction` | `(&self) -> bool` | `true` when an explicit `BEGIN` transaction is open. |
-| `set_setting` | `(&mut self, name: &str, value: Value) -> Result<()>` | Validate and set a session-scoped setting (`max_recursion_rounds`, `max_recursion_rows`, `random_seed`, `statement_memory_limit_bytes`, `worker_threads`). |
+| `set_setting` | `(&mut self, name: &str, value: Value) -> Result<()>` | Validate and set a session-scoped setting (`max_recursion_rounds`, `max_recursion_rows`, `random_seed`, `recursive_lazy_build_threshold`, `statement_memory_limit_bytes`, `worker_threads`). |
 | `setting` | `(&self, name: &str) -> Result<Value>` | Read the current typed `Value` of a session setting (including active `SET LOCAL` transaction overrides). |
 | `settings` | `(&self) -> &SessionSettings` | Borrow the full `SessionSettings` state for this session. |
 | `last_exec_stats` | `(&self) -> ExecutionStats` | Telemetry from the most recent materialized call (`execute`, `execute_params`, `execute_prepared`, or the final statement of `execute_batch`). Streaming queries report stats via `SqlBatchStream::stats()`. |

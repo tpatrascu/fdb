@@ -1133,6 +1133,16 @@ pub enum ApplyKind {
     },
 }
 
+/// One member of a [`RelNode::RecursiveGroup`] (single or mutually recursive SCC).
+#[derive(Debug, Clone, PartialEq)]
+pub struct RecMember {
+    pub cte_id: CteId,
+    pub anchors: Vec<NodeId>,
+    pub steps: Vec<NodeId>,
+    pub mode: RecursiveMode,
+    pub output_cols: Vec<ColId>,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum RelNode {
     // --- Sources ---
@@ -1219,13 +1229,14 @@ pub enum RelNode {
         offset: Option<MirExpr>,
     },
 
-    // --- Fixed Point (acyclic boundary; P7.3) ---
-    RecursiveCte {
+    // --- Fixed Point (acyclic boundary; P7.3 / G5) ---
+    RecursiveGroup {
+        members: Vec<RecMember>,
+    },
+    RecursiveOutput {
+        group: NodeId,
         cte_id: CteId,
-        base: NodeId,
-        step: NodeId,
-        mode: RecursiveMode,
-        output_cols: Vec<ColId>,
+        cols: Vec<ColId>,
     },
     RecursiveSelfRef {
         role: RecursiveSelfRole,
@@ -1260,7 +1271,11 @@ impl RelNode {
             | RelNode::TopK { input, .. } => vec![*input],
             RelNode::UnionAll { inputs, .. } => inputs.clone(),
             RelNode::Join { left, right, .. } => vec![*left, *right],
-            RelNode::RecursiveCte { base, step, .. } => vec![*base, *step],
+            RelNode::RecursiveGroup { members } => members
+                .iter()
+                .flat_map(|m| m.anchors.iter().chain(m.steps.iter()).copied())
+                .collect(),
+            RelNode::RecursiveOutput { group, .. } => vec![*group],
             RelNode::Apply { outer, inner, .. } => vec![*outer, *inner],
         }
     }
@@ -1305,12 +1320,23 @@ impl RelNode {
                     *right = new;
                 }
             }
-            RelNode::RecursiveCte { base, step, .. } => {
-                if *base == old {
-                    *base = new;
+            RelNode::RecursiveGroup { members } => {
+                for m in members {
+                    for a in &mut m.anchors {
+                        if *a == old {
+                            *a = new;
+                        }
+                    }
+                    for s in &mut m.steps {
+                        if *s == old {
+                            *s = new;
+                        }
+                    }
                 }
-                if *step == old {
-                    *step = new;
+            }
+            RelNode::RecursiveOutput { group, .. } => {
+                if *group == old {
+                    *group = new;
                 }
             }
             RelNode::Apply { outer, inner, .. } => {
@@ -1506,8 +1532,9 @@ impl PlanGraph {
                 | RelNode::Distinct { input }
                 | RelNode::TopK { input, .. } => schemas[input.0 as usize].clone(),
                 RelNode::Project { exprs, .. } => exprs.iter().map(|(c, _)| *c).collect(),
-                RelNode::UnionAll { output_cols, .. }
-                | RelNode::RecursiveCte { output_cols, .. } => output_cols.clone(),
+                RelNode::UnionAll { output_cols, .. } => output_cols.clone(),
+                RelNode::RecursiveGroup { .. } => Vec::new(),
+                RelNode::RecursiveOutput { cols, .. } => cols.clone(),
                 RelNode::Join {
                     left,
                     right,
@@ -1605,9 +1632,18 @@ impl PlanGraph {
                     *left = id_map[left.0 as usize].unwrap();
                     *right = id_map[right.0 as usize].unwrap();
                 }
-                RelNode::RecursiveCte { base, step, .. } => {
-                    *base = id_map[base.0 as usize].unwrap();
-                    *step = id_map[step.0 as usize].unwrap();
+                RelNode::RecursiveGroup { members } => {
+                    for m in members {
+                        for a in &mut m.anchors {
+                            *a = id_map[a.0 as usize].unwrap();
+                        }
+                        for s in &mut m.steps {
+                            *s = id_map[s.0 as usize].unwrap();
+                        }
+                    }
+                }
+                RelNode::RecursiveOutput { group, .. } => {
+                    *group = id_map[group.0 as usize].unwrap();
                 }
                 RelNode::Apply { outer, inner, .. } => {
                     *outer = id_map[outer.0 as usize].unwrap();
@@ -2020,23 +2056,62 @@ impl PlanGraph {
                 let _ = writeln!(out, "{rc_str}{est_str}]");
                 self.fmt_node(out, *input, indent + 1, meta, ref_counts, printed_shared);
             }
-            RelNode::RecursiveCte {
-                cte_id,
-                base,
-                step,
-                mode,
-                output_cols,
-            } => {
-                let cs: Vec<String> = output_cols.iter().map(|&c| fmt_col(c)).collect();
-
+            RelNode::RecursiveGroup { members } => {
+                let summary: Vec<String> = members
+                    .iter()
+                    .map(|m| {
+                        let name = self
+                            .cte_names
+                            .get(&m.cte_id)
+                            .cloned()
+                            .unwrap_or_else(|| format!("cte{}", m.cte_id.0));
+                        format!("{name} ({})", m.mode)
+                    })
+                    .collect();
                 let _ = writeln!(
                     out,
-                    "{pad}{id}: RecursiveCte [cte=cte{}, mode={mode}, out=[{}]{rc_str}{est_str}]",
-                    cte_id.0,
+                    "{pad}{id}: RecursiveGroup [members=[{}]{rc_str}]",
+                    summary.join(", ")
+                );
+                for m in members {
+                    let name = self
+                        .cte_names
+                        .get(&m.cte_id)
+                        .cloned()
+                        .unwrap_or_else(|| format!("cte{}", m.cte_id.0));
+                    let cs: Vec<String> = m.output_cols.iter().map(|&c| fmt_col(c)).collect();
+                    let _ = writeln!(
+                        out,
+                        "{pad}  Member {name} [cte=cte{}, mode={}, out=[{}]]",
+                        m.cte_id.0,
+                        m.mode,
+                        cs.join(", ")
+                    );
+                    for &a in &m.anchors {
+                        self.fmt_node(out, a, indent + 2, meta, ref_counts, printed_shared);
+                    }
+                    for &s in &m.steps {
+                        self.fmt_node(out, s, indent + 2, meta, ref_counts, printed_shared);
+                    }
+                }
+            }
+            RelNode::RecursiveOutput {
+                group,
+                cte_id,
+                cols,
+            } => {
+                let name = self
+                    .cte_names
+                    .get(cte_id)
+                    .cloned()
+                    .unwrap_or_else(|| format!("cte{}", cte_id.0));
+                let cs: Vec<String> = cols.iter().map(|&c| fmt_col(c)).collect();
+                let _ = writeln!(
+                    out,
+                    "{pad}{id}: RecursiveOutput [cte={name}, group={group}, out=[{}]{rc_str}{est_str}]",
                     cs.join(", ")
                 );
-                self.fmt_node(out, *base, indent + 1, meta, ref_counts, printed_shared);
-                self.fmt_node(out, *step, indent + 1, meta, ref_counts, printed_shared);
+                self.fmt_node(out, *group, indent + 1, meta, ref_counts, printed_shared);
             }
             RelNode::RecursiveSelfRef { cte_id, cols, role } => {
                 let cs: Vec<String> = cols.iter().map(|&c| fmt_col(c)).collect();
@@ -2065,93 +2140,113 @@ impl PlanGraph {
         }
     }
 
-    /// Partition a `RelNode::RecursiveCte`'s `step` subgraph into its self-dependent linear
-    /// region and maximal independent captured outer inputs (shared by both batch and DBSP lowerers).
-    pub fn split_recursive_step(&self, owner: NodeId) -> Result<RecursiveStepSplit> {
-        let RelNode::RecursiveCte { cte_id, step, .. } = self.node(owner) else {
+    /// Partition every step branch of a [`RelNode::RecursiveGroup`] into group-dependent nodes
+    /// and maximal independent captured outer inputs (shared by both batch and DBSP lowerers).
+    pub fn split_recursive_group(&self, owner: NodeId) -> Result<RecursiveGroupSplit> {
+        let RelNode::RecursiveGroup { members } = self.node(owner) else {
             return Err(Error::SqlPlan(format!(
-                "split_recursive_step called on non-RecursiveCte node {owner}"
+                "split_recursive_group called on non-RecursiveGroup node {owner}"
             )));
         };
-        let cte_id = *cte_id;
-        let step = *step;
+        let group_ctes: BTreeSet<CteId> = members.iter().map(|m| m.cte_id).collect();
+        let mut group_dependent_set: BTreeSet<NodeId> = BTreeSet::new();
+        let mut captured_seen: BTreeSet<NodeId> = BTreeSet::new();
+        let mut captured_inputs: Vec<NodeId> = Vec::new();
+        let mut member_splits: Vec<Vec<RecursiveStepBranchSplit>> =
+            Vec::with_capacity(members.len());
 
-        // Postorder walk of the `step` subgraph (stopping at nested `RecursiveCte` boundaries
-        // since their internals cannot reference our `cte_id`).
-        let mut state = vec![0u8; self.nodes.len()];
-        let mut step_topo = Vec::new();
-        let mut stack = vec![(step, false)];
-        while let Some((nid, exit)) = stack.pop() {
-            let idx = nid.0 as usize;
-            if exit {
-                state[idx] = 2;
-                step_topo.push(nid);
-                continue;
-            }
-            match state[idx] {
-                2 => continue,
-                1 => {
-                    return Err(Error::SqlPlan(format!(
-                        "PlanGraph contains a cycle involving node {nid}"
-                    )));
+        for m in members {
+            let mut branch_splits = Vec::with_capacity(m.steps.len());
+            for &step in &m.steps {
+                let mut state = vec![0u8; self.nodes.len()];
+                let mut step_topo = Vec::new();
+                let mut stack = vec![(step, false)];
+                while let Some((nid, exit)) = stack.pop() {
+                    let idx = nid.0 as usize;
+                    if exit {
+                        state[idx] = 2;
+                        step_topo.push(nid);
+                        continue;
+                    }
+                    match state[idx] {
+                        2 => continue,
+                        1 => {
+                            return Err(Error::SqlPlan(format!(
+                                "PlanGraph contains a cycle involving node {nid}"
+                            )));
+                        }
+                        _ => state[idx] = 1,
+                    }
+                    stack.push((nid, true));
+                    if !matches!(self.node(nid), RelNode::RecursiveGroup { .. }) {
+                        for ch in self.node(nid).children().into_iter().rev() {
+                            stack.push((ch, false));
+                        }
+                    }
                 }
-                _ => state[idx] = 1,
-            }
-            stack.push((nid, true));
-            if !matches!(self.node(nid), RelNode::RecursiveCte { .. }) {
-                for ch in self.node(nid).children().into_iter().rev() {
-                    stack.push((ch, false));
+
+                let mut dep_set: BTreeSet<NodeId> = BTreeSet::new();
+                let mut self_leaves = Vec::new();
+                let mut dependent_nodes = Vec::new();
+                for &nid in &step_topo {
+                    let is_dep = match self.node(nid) {
+                        RelNode::RecursiveSelfRef {
+                            cte_id: c, role, ..
+                        } if group_ctes.contains(c) => {
+                            self_leaves.push((nid, *c, *role));
+                            true
+                        }
+                        RelNode::RecursiveGroup { .. } => false,
+                        other => other.children().iter().any(|ch| dep_set.contains(ch)),
+                    };
+                    if is_dep {
+                        dep_set.insert(nid);
+                        dependent_nodes.push(nid);
+                    }
                 }
+
+                let mut branch_captured = Vec::new();
+                let mut branch_cap_seen = BTreeSet::new();
+                for &nid in &dependent_nodes {
+                    for ch in self.node(nid).children() {
+                        if !dep_set.contains(&ch) {
+                            if branch_cap_seen.insert(ch) {
+                                branch_captured.push(ch);
+                            }
+                            if captured_seen.insert(ch) {
+                                captured_inputs.push(ch);
+                            }
+                        }
+                    }
+                }
+                group_dependent_set.extend(&dep_set);
+                branch_splits.push(RecursiveStepBranchSplit {
+                    step_root: step,
+                    self_leaves,
+                    dependent_nodes,
+                    dependent_set: dep_set,
+                    captured_inputs: branch_captured,
+                });
             }
+            member_splits.push(branch_splits);
         }
 
-        let mut dep_set: BTreeSet<NodeId> = BTreeSet::new();
-        let mut self_leaves = Vec::new();
-        let mut dependent_nodes = Vec::new();
-        for &nid in &step_topo {
-            let is_dep = match self.node(nid) {
-                RelNode::RecursiveSelfRef {
-                    cte_id: c, role, ..
-                } if *c == cte_id => {
-                    self_leaves.push((nid, *role));
-                    true
-                }
-                RelNode::RecursiveCte { .. } => false,
-                other => other.children().iter().any(|ch| dep_set.contains(ch)),
-            };
-            if is_dep {
-                dep_set.insert(nid);
-                dependent_nodes.push(nid);
-            }
-        }
-
-        let mut captured_seen = BTreeSet::new();
-        let mut captured_inputs = Vec::new();
-        for &nid in &dependent_nodes {
-            for ch in self.node(nid).children() {
-                if !dep_set.contains(&ch) && captured_seen.insert(ch) {
-                    captured_inputs.push(ch);
-                }
-            }
-        }
-
-        Ok(RecursiveStepSplit {
-            cte_id,
-            self_leaves,
-            dependent_nodes,
-            dependent_set: dep_set,
+        Ok(RecursiveGroupSplit {
+            group_ctes,
+            member_splits,
+            dependent_set: group_dependent_set,
             captured_inputs,
         })
     }
 
-    /// Return the set of all nodes inside every `RecursiveCte::step` that depend on that CTE's
-    /// `RecursiveSelfRef`. Outer lowerers skip these nodes and lower them inside the recursive
-    /// operator instead.
+    /// Return the set of all nodes inside every `RecursiveGroup`'s steps that depend on any
+    /// member of that group. Outer lowerers skip these nodes and lower them inside the
+    /// recursive operator instead.
     pub fn all_recursive_dependent_nodes(&self) -> Result<BTreeSet<NodeId>> {
         let mut out = BTreeSet::new();
         for nid in self.topological_order()? {
-            if matches!(self.node(nid), RelNode::RecursiveCte { .. }) {
-                let split = self.split_recursive_step(nid)?;
+            if matches!(self.node(nid), RelNode::RecursiveGroup { .. }) {
+                let split = self.split_recursive_group(nid)?;
                 out.extend(split.dependent_set);
             }
         }
@@ -2159,16 +2254,27 @@ impl PlanGraph {
     }
 }
 
-/// Partition of a `RelNode::RecursiveCte`'s `step` subgraph into self-dependent nodes and
-/// maximal independent outer inputs.
+/// Partition of a single step branch inside a [`RelNode::RecursiveGroup`].
 #[derive(Debug, Clone)]
-pub struct RecursiveStepSplit {
-    pub cte_id: CteId,
-    pub self_leaves: Vec<(NodeId, RecursiveSelfRole)>,
-    /// Self-dependent nodes inside `step` in bottom-up topological order.
+pub struct RecursiveStepBranchSplit {
+    pub step_root: NodeId,
+    /// `(leaf_node_id, target_cte_id, role)` in deterministic bottom-up order.
+    pub self_leaves: Vec<(NodeId, CteId, RecursiveSelfRole)>,
+    /// Group-dependent nodes inside this step branch in bottom-up topological order.
     pub dependent_nodes: Vec<NodeId>,
     pub dependent_set: BTreeSet<NodeId>,
-    /// Maximal independent children referenced by `dependent_nodes`.
+    /// Maximal independent children referenced by `dependent_nodes` in this branch.
+    pub captured_inputs: Vec<NodeId>,
+}
+
+/// Partition of a [`RelNode::RecursiveGroup`]'s step subgraphs across all members.
+#[derive(Debug, Clone)]
+pub struct RecursiveGroupSplit {
+    pub group_ctes: BTreeSet<CteId>,
+    /// Indexed by `[member_idx][branch_idx]`.
+    pub member_splits: Vec<Vec<RecursiveStepBranchSplit>>,
+    pub dependent_set: BTreeSet<NodeId>,
+    /// Deduplicated maximal independent outer inputs referenced by any step branch in the group.
     pub captured_inputs: Vec<NodeId>,
 }
 

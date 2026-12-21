@@ -2,7 +2,7 @@
 //! (with OLTP fast paths, vectorized push pipelines, `IndexScan`, `IndexNestedLoopJoin`,
 //! CTE spooling, and `EXPLAIN`).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write as _;
 use std::sync::{Arc, Weak};
 
@@ -15,7 +15,12 @@ use crate::exec::join_core::{Comparison, resolve_join_key_pair};
 use crate::exec::pipeline::agg::VecAggSpec;
 use crate::exec::pipeline::join::{BandBounds, TemporalJoinMode};
 use crate::exec::pipeline::plan::{
-    OpDesc, PipelinePlan, PipelineStageDesc, SinkDesc, SourceDesc, StreamingStageDesc,
+    OpDesc, PipelinePlan, PipelineStageDesc, RecursiveLookupTarget, SinkDesc, SourceDesc,
+    StreamingStageDesc,
+};
+use crate::exec::pipeline::recursive::{
+    AdaptiveStepDesc, MultiRowIndexSpec, RecMemberDriverDesc, RecursiveGroupDriverDesc,
+    StepExternalSpool, StepVariantDesc,
 };
 use crate::exec::pipeline::sort::SortKeySpec;
 use crate::exec::pipeline::window::VecWindowFunc;
@@ -24,13 +29,13 @@ use crate::page::meta::ViewRefreshMode;
 use crate::sql::binder::{
     AggKind, BoundAlterDatabaseCdc, BoundConflictTarget, BoundDelete, BoundInsert,
     BoundInsertSource, BoundOnConflict, BoundQuery, BoundRelation, BoundRetentionAction,
-    BoundReturning, BoundStatement, BoundTableIndexSpec, BoundUpdate, ExplainMode, JoinKind,
+    BoundReturning, BoundStatement, BoundTableIndexSpec, BoundUpdate, CteId, ExplainMode, JoinKind,
 };
 use crate::sql::expr::{BinaryOp, BoundExpr, combine_conjuncts, split_conjuncts};
 use crate::sql::ir::lower::lower_query;
 use crate::sql::ir::{
     ColId, JoinEqKey, MirExpr, MirRowIdBounds, NodeId, PlanGraph, RangeJoinMode, RangeJoinPred,
-    RelNode, TableColRef,
+    RecursiveSelfRole, RecursiveStepBranchSplit, RelNode, TableColRef,
 };
 use crate::sql::opt::access_path::{
     IndexCandidate, extract_row_id_point_lookup as mir_extract_row_id_point_lookup, pick_index,
@@ -855,7 +860,71 @@ fn try_lower_point_get(
     }))
 }
 
-type StateLookup = (Vec<usize>, Vec<(Vec<usize>, VecExpr)>, Vec<usize>);
+fn strict_leaf_nodes(graph: &PlanGraph, root: NodeId) -> BTreeSet<NodeId> {
+    let mut out = BTreeSet::new();
+    let mut stack = vec![root];
+    let mut visited = BTreeSet::new();
+    while let Some(nid) = stack.pop() {
+        if !visited.insert(nid) {
+            continue;
+        }
+        match graph.node(nid) {
+            RelNode::RecursiveSelfRef { .. } => {
+                out.insert(nid);
+            }
+            RelNode::Filter { input, .. }
+            | RelNode::Project { input, .. }
+            | RelNode::Distinct { input }
+            | RelNode::TopK { input, .. }
+            | RelNode::Window { input, .. }
+            | RelNode::Negate { input } => stack.push(*input),
+            RelNode::TableFunc {
+                input: Some(inp), ..
+            } => stack.push(*inp),
+            RelNode::Aggregate {
+                input, group_by, ..
+            } if !group_by.is_empty() => stack.push(*input),
+            RelNode::Join {
+                left, right, kind, ..
+            } => match kind {
+                JoinKind::Inner | JoinKind::Cross | JoinKind::Semi => {
+                    stack.push(*left);
+                    stack.push(*right);
+                }
+                JoinKind::Left
+                | JoinKind::Anti
+                | JoinKind::Single
+                | JoinKind::Mark { .. }
+                | JoinKind::Asof => {
+                    stack.push(*left);
+                }
+                JoinKind::Full => {}
+            },
+            RelNode::Empty { .. }
+            | RelNode::Values { .. }
+            | RelNode::TableFunc { input: None, .. }
+            | RelNode::Scan { .. }
+            | RelNode::ViewScan { .. }
+            | RelNode::Aggregate { .. }
+            | RelNode::UnionAll { .. }
+            | RelNode::RecursiveGroup { .. }
+            | RelNode::RecursiveOutput { .. }
+            | RelNode::Apply { .. } => {}
+        }
+    }
+    out
+}
+
+/// Sharing key of an invariant hoisted hash build: (input identity, build keys, null-safety,
+/// build schema).
+type HoistSignature = (String, String, Vec<bool>, SchemaRef);
+
+struct RecursiveLookupPlan {
+    target: RecursiveLookupTarget,
+    projection: Vec<usize>,
+    filters: Vec<(Vec<usize>, VecExpr)>,
+    positions: Vec<usize>,
+}
 
 struct PhysicalLowerer<'a> {
     db: &'a SessionCatalog<'a>,
@@ -870,7 +939,38 @@ struct PhysicalLowerer<'a> {
     num_nljs: usize,
     num_temporal_joins: usize,
     state_keys: Vec<usize>,
+    leaf_roles: HashMap<NodeId, (usize, RecursiveSelfRole)>,
+    multi_row_indexes: Option<&'a mut Vec<MultiRowIndexSpec>>,
     spool_ids: BTreeMap<NodeId, (usize, Vec<ColId>, bool)>,
+    group_spools: BTreeMap<NodeId, Vec<usize>>,
+    /// ENG-4: how joins against `adaptive_scans` lower inside a recursive step template.
+    adaptive_mode: AdaptiveLowering,
+    /// Captured indexed base-table scans read directly by this step template instead of
+    /// through a materialized outer spool.
+    adaptive_scans: BTreeSet<NodeId>,
+    /// Tables probed by `IndexNestedLoopJoin`s emitted under [`AdaptiveLowering::Index`].
+    index_join_tables: Vec<(TableId, String)>,
+}
+
+/// Lowering mode of a recursive step template (ENG-4 adaptive frontier expansion).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AdaptiveLowering {
+    /// Every captured input is read from its materialized outer spool.
+    Off,
+    /// Adaptive scans build hoisted hash tables straight from their tables, lazily on the
+    /// first round that needs them.
+    Hash,
+    /// Equi-joins against adaptive scans probe a secondary index per frontier row.
+    Index,
+}
+
+/// Per-group context shared by every step template lowered by `lower_step_variant`.
+struct StepGroupCtx<'g> {
+    members: &'g [crate::sql::ir::RecMember],
+    member_descs: &'g [RecMemberDriverDesc],
+    cte_to_member: &'g HashMap<CteId, usize>,
+    cap_node_to_idx: &'g HashMap<NodeId, usize>,
+    captured_info: &'g [(NodeId, Vec<ColId>, bool)],
 }
 
 fn lower_graph_to_pipeline_plan(
@@ -896,14 +996,24 @@ fn lower_graph_to_pipeline_plan(
         num_nljs: 0,
         num_temporal_joins: 0,
         state_keys: Vec::new(),
+        leaf_roles: HashMap::new(),
+        multi_row_indexes: None,
         spool_ids: BTreeMap::new(),
+        group_spools: BTreeMap::new(),
+        adaptive_mode: AdaptiveLowering::Off,
+        adaptive_scans: BTreeSet::new(),
+        index_join_tables: Vec::new(),
     };
 
-    // Materialize shared DAG nodes (`ref_count > 1`, excluding root and self-dependent step
-    // nodes that live inside a recursive driver) in topological order.
+    // Materialize shared DAG nodes (`ref_count > 1`, excluding root, self-dependent step
+    // nodes that live inside a recursive driver, and `RecursiveGroup` nodes whose per-member
+    // outputs are managed by `lower_recursive_group`) in topological order.
     let rec_dependent = graph.all_recursive_dependent_nodes()?;
     for &id in &topo {
-        if id != graph.root && lowerer.ref_counts[id.0 as usize] > 1 && !rec_dependent.contains(&id)
+        if id != graph.root
+            && lowerer.ref_counts[id.0 as usize] > 1
+            && !rec_dependent.contains(&id)
+            && !matches!(graph.node(id), RelNode::RecursiveGroup { .. })
         {
             let (stage, cols) = lowerer.lower_node_uncached(id, None)?;
             // A breaker (`Aggregate`/`Distinct`/`Window`/`Sort`/`TopK`) already lowers to a
@@ -1696,175 +1806,38 @@ impl<'a> PhysicalLowerer<'a> {
                     Ok((stage, cols))
                 }
             }
-            RelNode::RecursiveCte {
+            RelNode::RecursiveGroup { .. } => Err(Error::SqlPlan(
+                "internal error: RecursiveGroup reached outer physical lowering directly".into(),
+            )),
+            RelNode::RecursiveOutput {
+                group,
                 cte_id,
-                base,
-                step,
-                mode,
-                output_cols,
+                cols,
             } => {
+                let group = *group;
                 let cte_id = *cte_id;
-                let base = *base;
-                let step = *step;
-                let mode = mode.clone();
-                let output_cols = output_cols.clone();
-                let split = self.graph.split_recursive_step(id)?;
-
-                // 1. Materialize every maximal independent captured input once in the outer plan.
-                let mut captured_outer_spools = Vec::with_capacity(split.captured_inputs.len());
-                let mut captured_info = Vec::with_capacity(split.captured_inputs.len());
-                for &cap_id in &split.captured_inputs {
-                    let (outer_spool_id, cap_cols, cap_ordered) =
-                        if let Some(&(sid, ref cols, ord)) = self.spool_ids.get(&cap_id) {
-                            (sid, cols.clone(), ord)
-                        } else {
-                            let (cap_stage, cols) = self.lower_node(cap_id, None)?;
-                            if cap_stage.ops.is_empty()
-                                && let SourceDesc::Spool { spool_id, ordered } = cap_stage.source
-                            {
-                                self.spool_ids
-                                    .insert(cap_id, (spool_id, cols.clone(), ordered));
-                                (spool_id, cols, ordered)
-                            } else {
-                                let ordered =
-                                    matches!(
-                                        cap_stage.source,
-                                        SourceDesc::Spool { ordered: true, .. }
-                                    ) && cap_stage.ops.iter().all(OpDesc::preserves_order);
-                                let spool_id = self.alloc_spool();
-                                self.stages.push(PipelineStageDesc {
-                                    name: format!("recursive_cap_{spool_id}"),
-                                    stage: cap_stage,
-                                    sink: SinkDesc::CteSpool { spool_id },
-                                });
-                                self.spool_ids
-                                    .insert(cap_id, (spool_id, cols.clone(), ordered));
-                                (spool_id, cols, ordered)
-                            }
-                        };
-                    captured_outer_spools.push(outer_spool_id);
-                    captured_info.push((cap_id, cap_cols, cap_ordered));
-                }
-
-                // 2. Lower the anchor stage in the outer namespace, aligning column order to `base`'s schema.
-                let (mut anchor_stage, anchor_cols) = self.lower_node(base, None)?;
-                let base_expected = &self.schemas[base.0 as usize];
-                if &anchor_cols != base_expected {
-                    let slots = cols_to_slot_map(&anchor_cols);
-                    let exprs = base_expected
-                        .iter()
-                        .map(|&c| VecExpr::from_mir(&MirExpr::Col(c), &slots, &self.graph.cols))
-                        .collect::<Result<Vec<_>>>()?;
-                    anchor_stage.ops.push(OpDesc::Project {
-                        exprs,
-                        output_schema: self.schema_for_cols(base_expected),
-                        output_types: self.types_for_cols(base_expected),
-                    });
-                }
-
-                // 3. Lower the recursive step into an isolated nested `PipelinePlan` template:
-                //    local spool 0 = current frontier (`RecursiveSelfRef`),
-                //    local spools 1..=captured.len() = read-only aliases of captured outer spools.
-                let external_spools = 1 + captured_info.len() + usize::from(mode.is_keyed());
-                let mut step_spool_ids = BTreeMap::new();
-                for &(leaf_id, role) in &split.self_leaves {
-                    let leaf_cols = self.schemas[leaf_id.0 as usize].clone();
-                    step_spool_ids.insert(
-                        leaf_id,
-                        (
-                            if role == crate::sql::ir::RecursiveSelfRole::State {
-                                external_spools - 1
-                            } else {
-                                0
-                            },
-                            leaf_cols,
-                            false,
-                        ),
-                    );
-                }
-                for (idx, (cap_id, cap_cols, cap_ordered)) in captured_info.into_iter().enumerate()
-                {
-                    step_spool_ids.insert(cap_id, (1 + idx, cap_cols, cap_ordered));
-                }
-
-                let mut step_lowerer = PhysicalLowerer {
-                    db: self.db,
-                    graph: self.graph,
-                    schemas: self.schemas.clone(),
-                    ref_counts: self.ref_counts.clone(),
-                    optimize_enabled: self.optimize_enabled,
-                    index_stamps: self.index_stamps,
-                    stages: Vec::new(),
-                    num_spools: external_spools,
-                    num_hash_joins: 0,
-                    num_nljs: 0,
-                    num_temporal_joins: 0,
-                    state_keys: match &mode {
-                        crate::sql::ir::RecursiveMode::Keyed {
-                            key_col_indices, ..
-                        } => key_col_indices.clone(),
-                        _ => Vec::new(),
-                    },
-                    spool_ids: step_spool_ids,
+                let cols = cols.clone();
+                let spools = self.lower_recursive_group(group)?;
+                let RelNode::RecursiveGroup { members } = self.graph.node(group) else {
+                    return Err(Error::SqlPlan(format!(
+                        "internal error: RecursiveOutput references non-RecursiveGroup node {group}"
+                    )));
                 };
-                let (mut step_final, step_cols) = step_lowerer.lower_node(step, None)?;
-                let step_expected = &self.schemas[step.0 as usize];
-                if &step_cols != step_expected {
-                    let slots = cols_to_slot_map(&step_cols);
-                    let exprs = step_expected
-                        .iter()
-                        .map(|&c| VecExpr::from_mir(&MirExpr::Col(c), &slots, &self.graph.cols))
-                        .collect::<Result<Vec<_>>>()?;
-                    step_final.ops.push(OpDesc::Project {
-                        exprs,
-                        output_schema: step_lowerer.schema_for_cols(step_expected),
-                        output_types: step_lowerer.types_for_cols(step_expected),
-                    });
-                }
-                let rec_schema = step_lowerer.schema_for_cols(&output_cols);
-                let mut step_plan = PipelinePlan {
-                    num_spools: step_lowerer.num_spools,
-                    num_hash_joins: step_lowerer.num_hash_joins,
-                    num_nljs: step_lowerer.num_nljs,
-                    num_temporal_joins: step_lowerer.num_temporal_joins,
-                    stages: step_lowerer.stages,
-                    final_stage: step_final,
-                    output_schema: Arc::clone(&rec_schema),
-                    serial: false,
-                };
-                step_plan.validate_with_external_spools(external_spools)?;
-                let (hoisted, scan_state) = step_plan
-                    .classify_recursive_step(mode.is_keyed().then_some(external_spools - 1));
-
-                let cte_name = self
-                    .graph
-                    .cte_names
-                    .get(&cte_id)
-                    .cloned()
-                    .unwrap_or_else(|| format!("cte{}", cte_id.0));
-                let output_spool_id = self.alloc_spool();
-                self.stages.push(PipelineStageDesc {
-                    name: format!("recursive_cte_{cte_name}_{output_spool_id}"),
-                    stage: anchor_stage,
-                    sink: SinkDesc::RecursiveCte(Box::new(
-                        crate::exec::pipeline::RecursiveDriverDesc {
-                            output_spool_id,
-                            cte_name,
-                            mode,
-                            schema: rec_schema,
-                            captured_outer_spools,
-                            step_plan,
-                            hoisted,
-                            scan_state,
-                        },
-                    )),
-                });
+                let m_idx = members
+                    .iter()
+                    .position(|m| m.cte_id == cte_id)
+                    .ok_or_else(|| {
+                        Error::SqlPlan(format!(
+                            "internal error: RecursiveOutput references unknown cte{} in group {group}",
+                            cte_id.0
+                        ))
+                    })?;
                 Ok((
                     StreamingStageDesc::from_source(SourceDesc::Spool {
-                        spool_id: output_spool_id,
+                        spool_id: spools[m_idx],
                         ordered: false,
                     }),
-                    output_cols,
+                    cols,
                 ))
             }
             RelNode::RecursiveSelfRef { .. } => Err(Error::SqlPlan(
@@ -1874,6 +1847,504 @@ impl<'a> PhysicalLowerer<'a> {
                 "internal error: undecorrelated Apply reached physical lowering".into(),
             )),
         }
+    }
+
+    fn lower_recursive_group(&mut self, group_id: NodeId) -> Result<Vec<usize>> {
+        if let Some(spools) = self.group_spools.get(&group_id) {
+            return Ok(spools.clone());
+        }
+        let RelNode::RecursiveGroup { members } = self.graph.node(group_id).clone() else {
+            return Err(Error::SqlPlan(format!(
+                "internal error: lower_recursive_group called on non-RecursiveGroup node {group_id}"
+            )));
+        };
+        let cte_to_member: HashMap<CteId, usize> = members
+            .iter()
+            .enumerate()
+            .map(|(i, m)| (m.cte_id, i))
+            .collect();
+        let split = self.graph.split_recursive_group(group_id)?;
+
+        // 1. Materialize every maximal independent captured input once in the outer plan.
+        //    An indexed base-table scan is an ENG-4 candidate instead: step templates may
+        //    probe its index or hash it lazily, so its outer spool is only written (below)
+        //    when some template still reads it.
+        let mut captured_outer_spools = Vec::with_capacity(split.captured_inputs.len());
+        let mut captured_info = Vec::with_capacity(split.captured_inputs.len());
+        let mut cap_node_to_idx = HashMap::with_capacity(split.captured_inputs.len());
+        let mut deferred_caps: Vec<Option<StreamingStageDesc>> =
+            Vec::with_capacity(split.captured_inputs.len());
+        for (idx, &cap_id) in split.captured_inputs.iter().enumerate() {
+            if self.is_adaptive_candidate(cap_id) {
+                // Lowering a `Scan` pushes no stage, so this only resolves its layout.
+                let (cap_stage, cols) = self.lower_node(cap_id, None)?;
+                captured_outer_spools.push(usize::MAX);
+                captured_info.push((cap_id, cols, false));
+                cap_node_to_idx.insert(cap_id, idx);
+                deferred_caps.push(Some(cap_stage));
+                continue;
+            }
+            let (outer_spool_id, cap_cols, cap_ordered) =
+                if let Some(&(sid, ref cols, ord)) = self.spool_ids.get(&cap_id) {
+                    (sid, cols.clone(), ord)
+                } else {
+                    let (cap_stage, cols) = self.lower_node(cap_id, None)?;
+                    if cap_stage.ops.is_empty()
+                        && let SourceDesc::Spool { spool_id, ordered } = cap_stage.source
+                    {
+                        self.spool_ids
+                            .insert(cap_id, (spool_id, cols.clone(), ordered));
+                        (spool_id, cols, ordered)
+                    } else {
+                        let ordered =
+                            matches!(cap_stage.source, SourceDesc::Spool { ordered: true, .. })
+                                && cap_stage.ops.iter().all(OpDesc::preserves_order);
+                        let spool_id = self.alloc_spool();
+                        self.stages.push(PipelineStageDesc {
+                            name: format!("recursive_cap_{spool_id}"),
+                            stage: cap_stage,
+                            sink: SinkDesc::CteSpool { spool_id },
+                        });
+                        self.spool_ids
+                            .insert(cap_id, (spool_id, cols.clone(), ordered));
+                        (spool_id, cols, ordered)
+                    }
+                };
+            captured_outer_spools.push(outer_spool_id);
+            captured_info.push((cap_id, cap_cols, cap_ordered));
+            cap_node_to_idx.insert(cap_id, idx);
+            deferred_caps.push(None);
+        }
+
+        // 2. Lower all anchor stages for every member in the outer namespace.
+        let mut member_descs = Vec::with_capacity(members.len());
+        let mut output_spools = Vec::with_capacity(members.len());
+        for m in &members {
+            let mut anchor_stages = Vec::with_capacity(m.anchors.len());
+            for &anchor_id in &m.anchors {
+                let (mut anchor_stage, anchor_cols) = self.lower_node(anchor_id, None)?;
+                let expected = &self.schemas[anchor_id.0 as usize];
+                if &anchor_cols != expected {
+                    let slots = cols_to_slot_map(&anchor_cols);
+                    let exprs = expected
+                        .iter()
+                        .map(|&c| VecExpr::from_mir(&MirExpr::Col(c), &slots, &self.graph.cols))
+                        .collect::<Result<Vec<_>>>()?;
+                    anchor_stage.ops.push(OpDesc::Project {
+                        exprs,
+                        output_schema: self.schema_for_cols(expected),
+                        output_types: self.types_for_cols(expected),
+                    });
+                }
+                anchor_stages.push(anchor_stage);
+            }
+            let cte_name = self
+                .graph
+                .cte_names
+                .get(&m.cte_id)
+                .cloned()
+                .unwrap_or_else(|| format!("cte{}", m.cte_id.0));
+            let output_spool_id = self.alloc_spool();
+            output_spools.push(output_spool_id);
+            member_descs.push(RecMemberDriverDesc {
+                output_spool_id,
+                cte_name,
+                mode: m.mode.clone(),
+                schema: self.schema_for_cols(&m.output_cols),
+                anchor_stages,
+            });
+        }
+
+        // 3. Lower every step branch into semi-naive evaluation variants.
+        let mut multi_row_indexes: Vec<MultiRowIndexSpec> = Vec::new();
+        let mut shared_hoist_registry: HashMap<HoistSignature, usize> = HashMap::new();
+        let mut variants: Vec<StepVariantDesc> = Vec::new();
+        let group = StepGroupCtx {
+            members: &members,
+            member_descs: &member_descs,
+            cte_to_member: &cte_to_member,
+            cap_node_to_idx: &cap_node_to_idx,
+            captured_info: &captured_info,
+        };
+
+        for (m_idx, (m, branch_splits)) in members.iter().zip(&split.member_splits).enumerate() {
+            for (b_idx, branch_split) in branch_splits.iter().enumerate() {
+                let variant_assignments: Vec<Vec<(NodeId, CteId, RecursiveSelfRole)>> =
+                    if m.mode.is_keyed() {
+                        vec![branch_split.self_leaves.clone()]
+                    } else if branch_split.self_leaves.len() <= 1 {
+                        vec![
+                            branch_split
+                                .self_leaves
+                                .iter()
+                                .map(|&(lid, cid, _)| (lid, cid, RecursiveSelfRole::Delta))
+                                .collect(),
+                        ]
+                    } else {
+                        let k = branch_split.self_leaves.len();
+                        (0..k)
+                            .map(|j| {
+                                branch_split
+                                    .self_leaves
+                                    .iter()
+                                    .enumerate()
+                                    .map(|(idx, &(lid, cid, _))| {
+                                        let role = if idx < j {
+                                            RecursiveSelfRole::New
+                                        } else if idx == j {
+                                            RecursiveSelfRole::Delta
+                                        } else {
+                                            RecursiveSelfRole::Old
+                                        };
+                                        (lid, cid, role)
+                                    })
+                                    .collect()
+                            })
+                            .collect()
+                    };
+                let adaptive_caps: BTreeSet<NodeId> = branch_split
+                    .captured_inputs
+                    .iter()
+                    .copied()
+                    .filter(|c| deferred_caps[cap_node_to_idx[c]].is_some())
+                    .collect();
+
+                for (v_ord, leaf_assignments) in variant_assignments.iter().enumerate() {
+                    let label = format!(
+                        "recursive_step_{}_b{b_idx}_v{v_ord}",
+                        member_descs[m_idx].cte_name
+                    );
+                    let mut variant = None;
+                    if !adaptive_caps.is_empty() {
+                        // Discard index specs registered by a rejected attempt: no accepted
+                        // template reads them, yet the driver would maintain them each round.
+                        let mark = multi_row_indexes.len();
+                        let (twin, tables) = self.lower_step_variant(
+                            &group,
+                            m_idx,
+                            branch_split,
+                            leaf_assignments,
+                            AdaptiveLowering::Index,
+                            &adaptive_caps,
+                            format!("{label}_index"),
+                            &mut multi_row_indexes,
+                            &mut shared_hoist_registry,
+                        )?;
+                        if !tables.is_empty() && twin.reads_tables_only_when_hoisted() {
+                            let (mut hash, _) = self.lower_step_variant(
+                                &group,
+                                m_idx,
+                                branch_split,
+                                leaf_assignments,
+                                AdaptiveLowering::Hash,
+                                &adaptive_caps,
+                                label.clone(),
+                                &mut multi_row_indexes,
+                                &mut shared_hoist_registry,
+                            )?;
+                            if hash.reads_tables_only_when_hoisted() {
+                                hash.adaptive = Some(Box::new(AdaptiveStepDesc {
+                                    inlj: twin,
+                                    inner_tables: tables,
+                                }));
+                                variant = Some(hash);
+                            }
+                        }
+                        if variant.is_none() {
+                            multi_row_indexes.truncate(mark);
+                        }
+                    }
+                    let variant = match variant {
+                        Some(v) => v,
+                        None => {
+                            self.lower_step_variant(
+                                &group,
+                                m_idx,
+                                branch_split,
+                                leaf_assignments,
+                                AdaptiveLowering::Off,
+                                &BTreeSet::new(),
+                                label,
+                                &mut multi_row_indexes,
+                                &mut shared_hoist_registry,
+                            )?
+                            .0
+                        }
+                    };
+                    variants.push(variant);
+                }
+            }
+        }
+
+        // 4. Write the outer spools of deferred candidates some template still reads, and
+        //    drop the captured slots nothing reads.
+        let mut read_caps = vec![false; captured_outer_spools.len()];
+        for v in &variants {
+            for v in std::iter::once(v).chain(v.adaptive.as_deref().map(|a| &a.inlj)) {
+                for ext in &v.external_spools {
+                    if let StepExternalSpool::CapturedOuter(c) = *ext {
+                        read_caps[c] = true;
+                    }
+                }
+            }
+        }
+        let mut cap_remap = vec![usize::MAX; captured_outer_spools.len()];
+        let mut kept_spools = Vec::with_capacity(captured_outer_spools.len());
+        for (idx, deferred) in deferred_caps.into_iter().enumerate() {
+            let spool_id = match deferred {
+                None => captured_outer_spools[idx],
+                Some(_) if !read_caps[idx] => continue,
+                Some(stage) => {
+                    let (cap_id, ref cols, _) = captured_info[idx];
+                    let spool_id = self.alloc_spool();
+                    self.stages.push(PipelineStageDesc {
+                        name: format!("recursive_cap_{spool_id}"),
+                        stage,
+                        sink: SinkDesc::CteSpool { spool_id },
+                    });
+                    self.spool_ids
+                        .insert(cap_id, (spool_id, cols.clone(), false));
+                    spool_id
+                }
+            };
+            cap_remap[idx] = kept_spools.len();
+            kept_spools.push(spool_id);
+        }
+        let captured_outer_spools = kept_spools;
+        for v in &mut variants {
+            let twin = v.adaptive.as_deref_mut().map(|a| &mut a.inlj);
+            for ext in v
+                .external_spools
+                .iter_mut()
+                .chain(twin.into_iter().flat_map(|t| t.external_spools.iter_mut()))
+            {
+                if let StepExternalSpool::CapturedOuter(c) = ext {
+                    *c = cap_remap[*c];
+                }
+            }
+        }
+
+        let stage_name = if member_descs.len() == 1 {
+            format!(
+                "recursive_group_{}_{}",
+                member_descs[0].cte_name, output_spools[0]
+            )
+        } else {
+            let names: Vec<&str> = member_descs.iter().map(|m| m.cte_name.as_str()).collect();
+            format!("recursive_group_{}", names.join("_"))
+        };
+        self.stages.push(PipelineStageDesc {
+            name: stage_name,
+            stage: StreamingStageDesc::from_source(SourceDesc::Empty),
+            sink: SinkDesc::RecursiveGroup(Box::new(RecursiveGroupDriverDesc {
+                members: member_descs,
+                captured_outer_spools,
+                multi_row_indexes,
+                variants,
+            })),
+        });
+        self.group_spools.insert(group_id, output_spools.clone());
+        Ok(output_spools)
+    }
+
+    /// ENG-4: whether captured input `cap_id` is an indexed base-table scan that a step
+    /// template may read directly (probing an index or building a lazy hash table) rather
+    /// than through a spool materialized before the recursion starts.
+    fn is_adaptive_candidate(&self, cap_id: NodeId) -> bool {
+        if !self.optimize_enabled || self.spool_ids.contains_key(&cap_id) {
+            return false;
+        }
+        let RelNode::Scan { table_id, .. } = self.graph.node(cap_id) else {
+            return false;
+        };
+        self.db
+            .list_indexes(*table_id)
+            .is_ok_and(|indexes| !indexes.is_empty())
+    }
+
+    /// Lower one semi-naive evaluation variant of a step branch into its own template.
+    ///
+    /// `mode` and `adaptive_scans` choose how joins against ENG-4 candidates lower; with
+    /// [`AdaptiveLowering::Off`] every captured input reads its outer spool. Returns the
+    /// variant (with `adaptive: None`) and the tables its index joins probe.
+    #[allow(clippy::too_many_arguments)]
+    fn lower_step_variant(
+        &mut self,
+        group: &StepGroupCtx<'_>,
+        m_idx: usize,
+        branch_split: &RecursiveStepBranchSplit,
+        leaf_assignments: &[(NodeId, CteId, RecursiveSelfRole)],
+        mode: AdaptiveLowering,
+        adaptive_scans: &BTreeSet<NodeId>,
+        label: String,
+        multi_row_indexes: &mut Vec<MultiRowIndexSpec>,
+        shared_hoist_registry: &mut HashMap<HoistSignature, usize>,
+    ) -> Result<(StepVariantDesc, Vec<(TableId, String)>)> {
+        let m = &group.members[m_idx];
+        let target_schema = group.member_descs[m_idx].schema.clone();
+        let step_root = branch_split.step_root;
+        let strict_leaves = strict_leaf_nodes(self.graph, step_root);
+
+        let mut external_spools: Vec<StepExternalSpool> = Vec::new();
+        let mut get_ext = |ext: StepExternalSpool| -> usize {
+            if let Some(pos) = external_spools.iter().position(|e| *e == ext) {
+                pos
+            } else {
+                let pos = external_spools.len();
+                external_spools.push(ext);
+                pos
+            }
+        };
+        let mut step_spool_ids = BTreeMap::new();
+        let mut leaf_roles = HashMap::new();
+        let mut non_empty_guards = Vec::new();
+
+        // Register delta / working leaves first so single-member linear steps keep
+        // local spool 0 for the frontier.
+        for &(leaf_id, target_cte_id, role) in leaf_assignments {
+            let target_m = group.cte_to_member[&target_cte_id];
+            leaf_roles.insert(leaf_id, (target_m, role));
+            let ext = match role {
+                RecursiveSelfRole::Working | RecursiveSelfRole::Delta => {
+                    StepExternalSpool::MemberDelta(target_m)
+                }
+                RecursiveSelfRole::State => StepExternalSpool::KeyedStateScan,
+                RecursiveSelfRole::Old => StepExternalSpool::MemberOldScan(target_m),
+                RecursiveSelfRole::New => StepExternalSpool::MemberNewScan(target_m),
+            };
+            let local_spool = get_ext(ext);
+            step_spool_ids.insert(
+                leaf_id,
+                (local_spool, self.schemas[leaf_id.0 as usize].clone(), false),
+            );
+            if strict_leaves.contains(&leaf_id) && role != RecursiveSelfRole::State {
+                let guard = (target_m, role);
+                if !non_empty_guards.contains(&guard) {
+                    non_empty_guards.push(guard);
+                }
+            }
+        }
+        for &cap_id in &branch_split.captured_inputs {
+            // An adaptive scan stays a plain `Scan` node inside this template.
+            if adaptive_scans.contains(&cap_id) {
+                continue;
+            }
+            let cap_idx = group.cap_node_to_idx[&cap_id];
+            let (_, ref cap_cols, cap_ordered) = group.captured_info[cap_idx];
+            let local_spool = get_ext(StepExternalSpool::CapturedOuter(cap_idx));
+            step_spool_ids.insert(cap_id, (local_spool, cap_cols.clone(), cap_ordered));
+        }
+
+        let num_external = external_spools.len();
+        let state_keys = match &m.mode {
+            crate::sql::ir::RecursiveMode::Keyed {
+                key_col_indices, ..
+            } => key_col_indices.clone(),
+            _ => Vec::new(),
+        };
+        let mut step_lowerer = PhysicalLowerer {
+            db: self.db,
+            graph: self.graph,
+            schemas: self.schemas.clone(),
+            ref_counts: self.ref_counts.clone(),
+            optimize_enabled: self.optimize_enabled,
+            index_stamps: self.index_stamps,
+            stages: Vec::new(),
+            num_spools: num_external,
+            num_hash_joins: 0,
+            num_nljs: 0,
+            num_temporal_joins: 0,
+            state_keys,
+            leaf_roles,
+            multi_row_indexes: (!m.mode.is_keyed()).then_some(multi_row_indexes),
+            spool_ids: step_spool_ids,
+            group_spools: BTreeMap::new(),
+            adaptive_mode: mode,
+            adaptive_scans: adaptive_scans.clone(),
+            index_join_tables: Vec::new(),
+        };
+        let (mut step_final, step_cols) = step_lowerer.lower_node(step_root, None)?;
+        let step_expected = &self.schemas[step_root.0 as usize];
+        if &step_cols != step_expected {
+            let slots = cols_to_slot_map(&step_cols);
+            let exprs = step_expected
+                .iter()
+                .map(|&c| VecExpr::from_mir(&MirExpr::Col(c), &slots, &self.graph.cols))
+                .collect::<Result<Vec<_>>>()?;
+            step_final.ops.push(OpDesc::Project {
+                exprs,
+                output_schema: step_lowerer.schema_for_cols(step_expected),
+                output_types: step_lowerer.types_for_cols(step_expected),
+            });
+        }
+        let index_join_tables = std::mem::take(&mut step_lowerer.index_join_tables);
+        let mut step_plan = PipelinePlan {
+            num_spools: step_lowerer.num_spools,
+            num_hash_joins: step_lowerer.num_hash_joins,
+            num_nljs: step_lowerer.num_nljs,
+            num_temporal_joins: step_lowerer.num_temporal_joins,
+            stages: step_lowerer.stages,
+            final_stage: step_final,
+            output_schema: Arc::clone(&target_schema),
+            serial: false,
+        };
+        step_plan.validate_with_external_spools(num_external)?;
+        let cls = step_plan.classify_recursive_step(&external_spools);
+
+        // Invariant hash tables over the same captured input or the same self-contained
+        // base-table read are built once, across product-rule variants and both ENG-4 modes.
+        let mut shared_hoist_keys = vec![None; step_plan.stages.len()];
+        for (st_idx, st) in step_plan.stages.iter().enumerate() {
+            if !cls.hoisted[st_idx] {
+                continue;
+            }
+            let SinkDesc::HashJoinBuild {
+                right_schema,
+                right_keys,
+                null_safe,
+                ..
+            } = &st.sink
+            else {
+                continue;
+            };
+            let source = if st.stage.ops.is_empty()
+                && let SourceDesc::Spool { spool_id, .. } = st.stage.source
+                && let Some(&StepExternalSpool::CapturedOuter(cap_idx)) =
+                    external_spools.get(spool_id)
+            {
+                format!("captured#{cap_idx}")
+            } else if st.stage.is_self_contained() {
+                format!("{:?}", st.stage)
+            } else {
+                continue;
+            };
+            let sig = (
+                source,
+                format!("{right_keys:?}"),
+                null_safe.clone(),
+                Arc::clone(right_schema),
+            );
+            let next_id = shared_hoist_registry.len();
+            let hkey = *shared_hoist_registry.entry(sig).or_insert(next_id);
+            shared_hoist_keys[st_idx] = Some(hkey);
+        }
+
+        Ok((
+            StepVariantDesc {
+                target_member_idx: m_idx,
+                label,
+                external_spools,
+                non_empty_guards,
+                step_plan,
+                hoisted: cls.hoisted,
+                scan_state: cls.scan_state,
+                read_old_scans: cls.read_old_scans,
+                read_new_scans: cls.read_new_scans,
+                shared_hoist_keys,
+                adaptive: None,
+            },
+            index_join_tables,
+        ))
     }
 
     fn can_push_limit_hint(&self, id: NodeId) -> bool {
@@ -1939,7 +2410,8 @@ impl<'a> PhysicalLowerer<'a> {
                 .iter()
                 .all(|&i| self.node_is_filtered_or_selective(i)),
             // Recursive CTEs and amplifying table functions can expand rows, so treat as non-selective.
-            RelNode::RecursiveCte { .. }
+            RelNode::RecursiveGroup { .. }
+            | RelNode::RecursiveOutput { .. }
             | RelNode::RecursiveSelfRef { .. }
             | RelNode::TableFunc { .. } => false,
             // Removed by decorrelation before lowering; `lower_node_uncached` rejects it.
@@ -1947,29 +2419,38 @@ impl<'a> PhysicalLowerer<'a> {
         }
     }
 
-    /// Trace column-only renames and restrictions to the state leaf. A
-    /// partial key or a different comparison family uses the general join.
-    fn state_lookup(
-        &self,
-        mut right: NodeId,
-        stage: &StreamingStageDesc,
-        left_keys: &[VecExpr],
-        right_keys: &[VecExpr],
-    ) -> Option<StateLookup> {
-        if self.state_keys.is_empty() || right_keys.len() < self.state_keys.len() {
-            return None;
-        }
+    fn indexed_rec_leaf(&self, mut node: NodeId) -> Option<(NodeId, usize, RecursiveSelfRole)> {
         loop {
-            match self.graph.node(right) {
-                RelNode::Project { input, .. } | RelNode::Filter { input, .. } => right = *input,
-                RelNode::RecursiveSelfRef {
-                    role: crate::sql::ir::RecursiveSelfRole::State,
-                    ..
-                } => break,
+            match self.graph.node(node) {
+                RelNode::Project { input, .. } | RelNode::Filter { input, .. } => node = *input,
+                RelNode::RecursiveSelfRef { .. } => break,
                 _ => return None,
             }
         }
-        let mut projection: Vec<_> = (0..self.schemas[right.0 as usize].len()).collect();
+        let &(member_idx, role) = self.leaf_roles.get(&node)?;
+        match role {
+            RecursiveSelfRole::State if !self.state_keys.is_empty() => {
+                Some((node, member_idx, role))
+            }
+            RecursiveSelfRole::Old | RecursiveSelfRole::New if self.multi_row_indexes.is_some() => {
+                Some((node, member_idx, role))
+            }
+            _ => None,
+        }
+    }
+
+    /// Trace column-only renames and restrictions to a Mode I `State` leaf or Mode F `Old`/`New`
+    /// leaf so equi-joins probe the persistent recursive index directly instead of scanning all
+    /// accumulated rows each round.
+    fn recursive_lookup(
+        &mut self,
+        right: NodeId,
+        stage: &StreamingStageDesc,
+        left_keys: &[VecExpr],
+        right_keys: &[VecExpr],
+    ) -> Option<RecursiveLookupPlan> {
+        let (leaf, member_idx, role) = self.indexed_rec_leaf(right)?;
+        let mut projection: Vec<_> = (0..self.schemas[leaf.0 as usize].len()).collect();
         let mut filters = Vec::new();
         for op in &stage.ops {
             match op {
@@ -1988,17 +2469,74 @@ impl<'a> PhysicalLowerer<'a> {
                 _ => return None,
             }
         }
-        let positions = self
-            .state_keys
-            .iter()
-            .map(|key| {
-                right_keys.iter().enumerate().position(|(i, e)| {
-                    matches!(e, VecExpr::Column{index,data_type,..}
-                    if projection[*index]==*key && left_keys[i].inferred_type()==Some(*data_type))
+        match role {
+            RecursiveSelfRole::State => {
+                if right_keys.len() < self.state_keys.len() {
+                    return None;
+                }
+                let positions = self
+                    .state_keys
+                    .iter()
+                    .map(|key| {
+                        right_keys.iter().enumerate().position(|(i, e)| {
+                            matches!(e, VecExpr::Column { index, data_type, .. }
+                                if projection[*index] == *key
+                                    && left_keys[i].inferred_type() == Some(*data_type))
+                        })
+                    })
+                    .collect::<Option<_>>()?;
+                Some(RecursiveLookupPlan {
+                    target: RecursiveLookupTarget::KeyedState,
+                    projection,
+                    filters,
+                    positions,
                 })
-            })
-            .collect::<Option<_>>()?;
-        Some((projection, filters, positions))
+            }
+            RecursiveSelfRole::Old | RecursiveSelfRole::New => {
+                let mut key_cols = Vec::new();
+                let mut positions = Vec::new();
+                for (i, e) in right_keys.iter().enumerate() {
+                    if let VecExpr::Column {
+                        index, data_type, ..
+                    } = e
+                        && left_keys[i].inferred_type() == Some(*data_type)
+                    {
+                        let src_col = projection[*index];
+                        if !key_cols.contains(&src_col) {
+                            key_cols.push(src_col);
+                            positions.push(i);
+                        }
+                    }
+                }
+                if key_cols.is_empty() {
+                    return None;
+                }
+                let indexes = self.multi_row_indexes.as_mut()?;
+                let spec = MultiRowIndexSpec {
+                    member_idx,
+                    key_cols,
+                };
+                let index_slot = if let Some(pos) = indexes.iter().position(|s| *s == spec) {
+                    pos
+                } else {
+                    let pos = indexes.len();
+                    indexes.push(spec);
+                    pos
+                };
+                let target = if role == RecursiveSelfRole::Old {
+                    RecursiveLookupTarget::MemberOld { index_slot }
+                } else {
+                    RecursiveLookupTarget::MemberNew { index_slot }
+                };
+                Some(RecursiveLookupPlan {
+                    target,
+                    projection,
+                    filters,
+                    positions,
+                })
+            }
+            _ => None,
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2013,33 +2551,43 @@ impl<'a> PhysicalLowerer<'a> {
         range_pred: Option<&RangeJoinPred>,
     ) -> Result<(StreamingStageDesc, Vec<ColId>)> {
         // An inner join may be oriented either way by the cost model.
-        // Prefer a complete state lookup over materializing the state.
-        if !self.state_keys.is_empty()
+        // Prefer probing a Mode I `State` or Mode F `Old`/`New` index over scanning it.
+        if kind == JoinKind::Inner
+            && range_pred.is_none()
+            && !eq_keys.is_empty()
+            && self.indexed_rec_leaf(left).is_some()
+            && self.indexed_rec_leaf(right).is_none()
+        {
+            let flipped = eq_keys
+                .iter()
+                .map(|k| JoinEqKey {
+                    left: k.right.clone(),
+                    right: k.left.clone(),
+                    null_safe: k.null_safe,
+                })
+                .collect::<Vec<_>>();
+            return self.lower_join(right, left, kind, mark_col, &flipped, residual, None);
+        }
+        // ENG-4: put an adaptive base-table scan on the inner side of an inner equi-join, so
+        // it is either probed through its index or built once into a hoisted hash table
+        // rather than scanned in full every round. A recursive index probe wins over it.
+        if self.adaptive_mode != AdaptiveLowering::Off
             && kind == JoinKind::Inner
             && range_pred.is_none()
             && !eq_keys.is_empty()
+            && self.adaptive_scans.contains(&left)
+            && !self.adaptive_scans.contains(&right)
+            && self.indexed_rec_leaf(right).is_none()
         {
-            let state_leaf = |mut node| loop {
-                match self.graph.node(node) {
-                    RelNode::Project { input, .. } | RelNode::Filter { input, .. } => node = *input,
-                    RelNode::RecursiveSelfRef {
-                        role: crate::sql::ir::RecursiveSelfRole::State,
-                        ..
-                    } => break true,
-                    _ => break false,
-                }
-            };
-            if state_leaf(left) && !state_leaf(right) {
-                let flipped = eq_keys
-                    .iter()
-                    .map(|k| JoinEqKey {
-                        left: k.right.clone(),
-                        right: k.left.clone(),
-                        null_safe: k.null_safe,
-                    })
-                    .collect::<Vec<_>>();
-                return self.lower_join(right, left, kind, mark_col, &flipped, residual, None);
-            }
+            let flipped = eq_keys
+                .iter()
+                .map(|k| JoinEqKey {
+                    left: k.right.clone(),
+                    right: k.left.clone(),
+                    null_safe: k.null_safe,
+                })
+                .collect::<Vec<_>>();
+            return self.lower_join(right, left, kind, mark_col, &flipped, residual, None);
         }
         let can_try_inlj = self.optimize_enabled
             && range_pred.is_none()
@@ -2050,11 +2598,14 @@ impl<'a> PhysicalLowerer<'a> {
                 JoinKind::Inner | JoinKind::Left | JoinKind::Semi | JoinKind::Anti
             );
 
+        // Adaptive scans only take the ENG-4 path below.
         let left_is_scan = self.ref_counts[left.0 as usize] == 1
             && !self.spool_ids.contains_key(&left)
+            && !self.adaptive_scans.contains(&left)
             && matches!(self.graph.node(left), RelNode::Scan { .. });
         let right_is_scan = self.ref_counts[right.0 as usize] == 1
             && !self.spool_ids.contains_key(&right)
+            && !self.adaptive_scans.contains(&right)
             && matches!(self.graph.node(right), RelNode::Scan { .. });
 
         // Cache lowered sides so fallback to HashJoin/NLJ never duplicates upstream stages.
@@ -2063,6 +2614,31 @@ impl<'a> PhysicalLowerer<'a> {
         // Index stamps pushed while speculatively lowering `right` below, held back until
         // that lowered stage is actually consumed. See the comment at the drain site.
         let mut pending_right_stamps: Vec<(IndexId, TableId)> = Vec::new();
+
+        // ENG-4 index template: the frontier-derived outer side probes the adaptive scan's
+        // index. The driver only runs this template while the cumulative frontier is small
+        // relative to the table, so the outer side counts as selective.
+        if can_try_inlj
+            && self.adaptive_mode == AdaptiveLowering::Index
+            && self.adaptive_scans.contains(&right)
+        {
+            let (mut l_stage, l_cols) = self.lower_node(left, None)?;
+            if let Some(out_cols) =
+                self.try_build_inlj(&mut l_stage, &l_cols, right, kind, eq_keys, residual, true)?
+            {
+                if let RelNode::Scan {
+                    table_id,
+                    table_name,
+                    ..
+                } = self.graph.node(right)
+                    && !self.index_join_tables.iter().any(|(t, _)| t == table_id)
+                {
+                    self.index_join_tables.push((*table_id, table_name.clone()));
+                }
+                return Ok((l_stage, out_cols));
+            }
+            lowered_left = Some((l_stage, l_cols));
+        }
 
         // For Inner joins where `right` is already selective while `left` is an unfiltered
         // indexed scan, prefer probing `left`'s index from the selective `right` outer.
@@ -2324,8 +2900,12 @@ impl<'a> PhysicalLowerer<'a> {
             if matches!(
                 kind,
                 JoinKind::Inner | JoinKind::Left | JoinKind::Semi | JoinKind::Anti
-            ) && let Some((projection, filters, positions)) =
-                self.state_lookup(right, &r_stage, &left_keys, &right_keys)
+            ) && let Some(RecursiveLookupPlan {
+                target,
+                projection,
+                filters,
+                positions,
+            }) = self.recursive_lookup(right, &r_stage, &left_keys, &right_keys)
             {
                 for (i, key) in eq_keys.iter().enumerate() {
                     if !positions.contains(&i) {
@@ -2353,6 +2933,7 @@ impl<'a> PhysicalLowerer<'a> {
                 }
                 let residual_on = crate::exec::join_core::conjuncts(res_exprs);
                 l_stage.ops.push(OpDesc::KeyedStateLookupJoin {
+                    target,
                     kind,
                     left_keys: positions.iter().map(|&i| left_keys[i].clone()).collect(),
                     null_safe: positions.iter().map(|&i| null_safe[i]).collect(),
@@ -2430,8 +3011,10 @@ impl<'a> PhysicalLowerer<'a> {
         // Caller invariants. Inlining the inner scan into the join op removes it as a
         // standalone node, so a shared scan would lose a consumer; and the INLJ operator
         // only implements these four join kinds.
-        debug_assert_eq!(
-            self.ref_counts[inner_scan_id.0 as usize], 1,
+        // An ENG-4 adaptive scan is private to its step template, which lowers it per use.
+        debug_assert!(
+            self.ref_counts[inner_scan_id.0 as usize] == 1
+                || self.adaptive_scans.contains(&inner_scan_id),
             "try_build_inlj invariant violated: ref_counts[inner_scan_id] == 1 (the inner \
              scan must have exactly one consumer before it is inlined into the join)"
         );

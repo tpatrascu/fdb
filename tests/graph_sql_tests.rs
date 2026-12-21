@@ -2023,3 +2023,185 @@ fn w16_prepared_client_pagerank_over_temporary_tables() {
         }
     }
 }
+
+/// Complete binary tree with `2^depth - 1` vertices and edges `i -> 2i+1`, `i -> 2i+2`.
+fn gen_binary_tree(depth: u32) -> Graph {
+    let n = (1i64 << depth) - 1;
+    let nodes: Vec<i64> = (0..n).collect();
+    let edges = (0..n)
+        .flat_map(|i| [2 * i + 1, 2 * i + 2].map(|c| (i, c, 1.0)))
+        .filter(|&(_, c, _)| c < n)
+        .collect();
+    Graph {
+        name: format!("binary_tree_{depth}"),
+        nodes,
+        edges,
+    }
+}
+
+/// Run `sql` under `recursive_lazy_build_threshold = theta` and return its rows with the
+/// statement's `(recursive_inlj_rounds, recursive_hash_rounds, hash builds)`.
+fn run_adaptive(s: &mut SqlSession, theta: &str, sql: &str) -> (Vec<Vec<Value>>, u64, u64, u64) {
+    s.execute(&format!("SET recursive_lazy_build_threshold = {theta}"))
+        .unwrap();
+    let rows = query_rows(
+        s.execute(sql)
+            .unwrap_or_else(|e| panic!("θ={theta}: {sql}: {e}")),
+    );
+    let st = s.last_exec_stats();
+    (
+        rows,
+        st.recursive_inlj_rounds,
+        st.recursive_hash_rounds,
+        st.ram_hash_builds + st.grace_hash_builds,
+    )
+}
+
+#[test]
+fn eng4_adaptive_frontier_expansion_switches_from_index_to_lazy_hash() {
+    // 4095 vertices, 4094 edges: frontiers 1, 2, 4, ..., 2048 over 12 rounds. With the
+    // default θ = 0.05 the cumulative frontier passes θ·|E| ≈ 205 after about 8 rounds.
+    let graph = gen_binary_tree(12);
+    let n = graph.nodes.len() as i64;
+    let (_dir, db) = open_graph_db(&graph, "eng4");
+    let mut s = SqlSession::new(Arc::clone(&db));
+    let reach = "WITH RECURSIVE r(v) AS (SELECT 0 UNION
+        SELECT e.dst FROM r JOIN edges e ON e.src = r.v) SELECT COUNT(*), SUM(v) FROM r";
+    let expected = vec![ints(&[n, n * (n - 1) / 2])];
+
+    // Index probes while the frontier is small, then one lazily built hash table.
+    let (rows, inlj, hash, builds) = run_adaptive(&mut s, "0.05", reach);
+    assert_eq!(rows, expected);
+    // Cumulative frontiers 1, 3, ..., 127 stay within θ·|E|; 255 does not (|E| is estimated).
+    assert!((6..=8).contains(&inlj), "inlj={inlj} hash={hash}");
+    assert_eq!(inlj + hash, 12, "one mode per nonempty round");
+    assert_eq!(
+        builds, 1,
+        "the hoisted hash table is built once, at the switch"
+    );
+
+    // θ = 1.0 always probes and never builds; θ = 0.0 always hashes.
+    assert_eq!(
+        run_adaptive(&mut s, "1.0", reach),
+        (expected.clone(), 12, 0, 0)
+    );
+    assert_eq!(
+        run_adaptive(&mut s, "0.0", reach),
+        (expected.clone(), 0, 12, 1)
+    );
+
+    // A small traversal never builds the table: vertex 2046 reaches itself and two leaves.
+    let small = "WITH RECURSIVE r(v) AS (SELECT 2046 UNION
+        SELECT e.dst FROM r JOIN edges e ON e.src = r.v) SELECT v FROM r ORDER BY v";
+    assert_eq!(
+        run_adaptive(&mut s, "0.05", small),
+        (vec![ints(&[2046]), ints(&[4093]), ints(&[4094])], 2, 0, 0)
+    );
+
+    // The plan carries both templates and no outer spool of `edges`.
+    s.execute("RESET recursive_lazy_build_threshold").unwrap();
+    let plan = format!(
+        "{:?}",
+        query_rows(s.execute(&format!("EXPLAIN {reach}")).unwrap())
+    );
+    assert!(plan.contains("AdaptiveIndexVariant"), "{plan}");
+    assert!(plan.contains("IndexNestedLoopJoin"), "{plan}");
+    assert!(!plan.contains("recursive_cap"), "{plan}");
+
+    // Mutual recursion (two adaptive variants) and Mode I keyed BFS agree in every mode.
+    let mutual = "WITH RECURSIVE
+        even(v) AS (SELECT 0 UNION SELECT e.dst FROM odd o JOIN edges e ON e.src = o.v),
+        odd(v) AS (SELECT e.dst FROM even x JOIN edges e ON e.src = x.v)
+        SELECT (SELECT COUNT(*) FROM even), (SELECT COUNT(*) FROM odd)";
+    let keyed = "WITH RECURSIVE bfs(v, d) USING KEY (v) AS (SELECT 0, 0 UNION
+        SELECT e.dst, MIN(b.d) + 1 FROM bfs b JOIN edges e ON e.src = b.v
+        WHERE NOT EXISTS (SELECT 1 FROM recurring.bfs s WHERE s.v = e.dst)
+        GROUP BY e.dst) SELECT MAX(d), COUNT(*) FROM bfs";
+    for (sql, expected) in [
+        (mutual, vec![ints(&[1365, 2730])]),
+        (keyed, vec![ints(&[11, n])]),
+    ] {
+        for theta in ["0.0", "0.05", "1.0"] {
+            let (rows, inlj, hash, builds) = run_adaptive(&mut s, theta, sql);
+            assert_eq!(rows, expected, "θ={theta}: {sql}");
+            // Variants hashing the same table share one build.
+            assert_eq!(builds, u64::from(hash > 0), "θ={theta}: {sql}");
+            match theta {
+                "0.0" => assert!(inlj == 0 && hash > 0, "θ={theta}: {inlj} {hash}"),
+                "1.0" => assert!(inlj > 0 && hash == 0, "θ={theta}: {inlj} {hash}"),
+                _ => assert!(inlj > 0, "θ={theta}: {inlj} {hash}"),
+            }
+        }
+    }
+    assert_eq!(db.memory_manager().used_bytes(), 0);
+    assert_eq!(db.spill_manager().active_file_count(), 0);
+}
+
+#[test]
+fn eng4_index_probes_respect_snapshots_and_plan_invalidation() {
+    let graph = gen_binary_tree(6);
+    let n = graph.nodes.len() as i64;
+    let (_dir, db) = open_graph_db(&graph, "eng4_mvcc");
+    let mut s = SqlSession::new(Arc::clone(&db));
+    let mut other = SqlSession::new(Arc::clone(&db));
+    let reach = "WITH RECURSIVE r(v) AS (SELECT 0 UNION
+        SELECT e.dst FROM r JOIN edges e ON e.src = r.v) SELECT COUNT(*) FROM r";
+    s.execute("SET recursive_lazy_build_threshold = 1.0")
+        .unwrap();
+
+    // Index probes see the transaction's own writes and not another's uncommitted ones.
+    other.execute("BEGIN").unwrap();
+    other
+        .execute(&format!("INSERT INTO edges VALUES ({}, 1000, 1.0)", n - 1))
+        .unwrap();
+    s.execute("BEGIN").unwrap();
+    s.execute(&format!("INSERT INTO edges VALUES ({}, 2000, 1.0)", n - 2))
+        .unwrap();
+    assert_eq!(query_rows(s.execute(reach).unwrap()), vec![ints(&[n + 1])]);
+    assert!(s.last_exec_stats().recursive_inlj_rounds > 0);
+    s.execute("ROLLBACK").unwrap();
+    other.execute("ROLLBACK").unwrap();
+    assert_eq!(query_rows(s.execute(reach).unwrap()), vec![ints(&[n])]);
+
+    // θ is read at run time, so a prepared plan follows it. Dropping the probed index
+    // invalidates the plan; the replanned statement keeps only the hash template.
+    let stmt = s.prepare(reach).unwrap();
+    assert_eq!(
+        query_rows(s.execute_prepared(&stmt, &[]).unwrap()),
+        vec![ints(&[n])]
+    );
+    assert_eq!(s.last_exec_stats().recursive_hash_rounds, 0);
+    s.execute("SET recursive_lazy_build_threshold = 0.0")
+        .unwrap();
+    assert_eq!(
+        query_rows(s.execute_prepared(&stmt, &[]).unwrap()),
+        vec![ints(&[n])]
+    );
+    assert_eq!(s.last_exec_stats().recursive_inlj_rounds, 0);
+    s.execute("SET recursive_lazy_build_threshold = 1.0")
+        .unwrap();
+    s.execute("DROP INDEX edges_src").unwrap();
+    let err = s.execute_prepared(&stmt, &[]).unwrap_err().to_string();
+    assert!(err.contains("invalidated"), "{err}");
+    let stmt = s.prepare(reach).unwrap();
+    assert_eq!(
+        query_rows(s.execute_prepared(&stmt, &[]).unwrap()),
+        vec![ints(&[n])]
+    );
+    let st = s.last_exec_stats();
+    assert_eq!((st.recursive_inlj_rounds, st.recursive_hash_rounds), (0, 0));
+
+    // Indexed temporary tables take the same path.
+    s.execute("CREATE TEMP TABLE tedges (src BIGINT, dst BIGINT)")
+        .unwrap();
+    s.execute("INSERT INTO tedges SELECT src, dst FROM edges")
+        .unwrap();
+    s.execute("CREATE INDEX tedges_src ON tedges (src)")
+        .unwrap();
+    let temp = reach.replace("edges e", "tedges e");
+    assert_eq!(query_rows(s.execute(&temp).unwrap()), vec![ints(&[n])]);
+    assert!(s.last_exec_stats().recursive_inlj_rounds > 0);
+    // The session's temporary store holds its own pages until the session ends.
+    drop((s, other));
+    assert_eq!(db.memory_manager().used_bytes(), 0);
+}

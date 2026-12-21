@@ -1063,14 +1063,14 @@ pub(super) fn parse_single_statement<T>(
     tokens: Vec<sqlparser::tokenizer::TokenWithSpan>,
     empty_msg: &str,
     multi_msg: &str,
-    bind: impl FnOnce(AstStmt, &CteKeys) -> Result<T>,
+    bind: impl FnOnce(AstStmt, &CteExtensions) -> Result<T>,
 ) -> Result<T> {
     let depth = check_token_budget(tokens.iter().map(|t| &t.token))?;
     // sqlparser grows the stack itself, but its debug frames can cross the 128 KiB
     // it keeps free. Reserve the stack up front, and bind inside so that the AST
     // is dropped there as well.
     crate::stack::with_syntax_headroom(depth.recursive, depth.levels, || {
-        let (tokens, keys) = preprocess_cte_extensions(tokens)?;
+        let (tokens, exts) = preprocess_cte_extensions(tokens)?;
         let mut stmts = Parser::new(&PostgreSqlDialect {})
             .with_recursion_limit(384)
             .with_tokens_with_locations(tokens)
@@ -1082,7 +1082,7 @@ pub(super) fn parse_single_statement<T>(
         if stmts.len() > 1 {
             return Err(Error::SqlParse(multi_msg.into()));
         }
-        bind(stmts.remove(0), &keys)
+        bind(stmts.remove(0), &exts)
     })
 }
 
@@ -1230,15 +1230,52 @@ pub(super) struct CteKeySpec {
     pub keep_unchanged: bool,
 }
 
+#[derive(Clone)]
+pub(super) struct CteCycleSpec {
+    pub col: String,
+    pub mark_col: String,
+    pub mark_val: Option<AstExpr>,
+    pub default_val: Option<AstExpr>,
+    pub path_col: String,
+}
+
 // The alias token's source location uniquely identifies (WITH block, ordinal), even
-// for shadowed names and when the binder revisits a nested query during self-probing.
-pub(super) type CteKeys = HashMap<Location, CteKeySpec>;
+// for shadowed names and nested WITH queries.
+#[derive(Default, Clone)]
+pub(super) struct CteExtensions {
+    pub keys: HashMap<Location, CteKeySpec>,
+    pub cycles: HashMap<Location, CteCycleSpec>,
+}
+
 type SpannedTokens = Vec<sqlparser::tokenizer::TokenWithSpan>;
 
-fn preprocess_cte_extensions(mut tokens: SpannedTokens) -> Result<(SpannedTokens, CteKeys)> {
-    let mut keys = CteKeys::new();
-    if !tokens.iter().any(|t| is_unquoted_kw(&t.token, "using")) {
-        return Ok((tokens, keys));
+fn parse_single_expr_tokens(tokens: SpannedTokens, ctx_label: &str) -> Result<AstExpr> {
+    if tokens.is_empty() {
+        return Err(Error::SqlParse(format!("expected expression for {ctx_label}")));
+    }
+    let mut parser = Parser::new(&PostgreSqlDialect {})
+        .with_recursion_limit(128)
+        .with_tokens_with_locations(tokens);
+    let expr = parser
+        .parse_expr()
+        .map_err(|e| Error::SqlParse(format!("invalid {ctx_label} expression: {e}")))?;
+    if parser.peek_token().token != Token::EOF {
+        return Err(Error::SqlParse(format!(
+            "unexpected trailing token '{}' in {ctx_label}",
+            parser.peek_token().token
+        )));
+    }
+    Ok(expr)
+}
+
+fn preprocess_cte_extensions(mut tokens: SpannedTokens) -> Result<(SpannedTokens, CteExtensions)> {
+    let mut exts = CteExtensions::default();
+    if !tokens.iter().any(|t| {
+        is_unquoted_kw(&t.token, "using")
+            || is_unquoted_kw(&t.token, "cycle")
+            || is_unquoted_kw(&t.token, "search")
+    }) {
+        return Ok((tokens, exts));
     }
     let sig: Vec<_> = tokens
         .iter()
@@ -1302,7 +1339,7 @@ fn preprocess_cte_extensions(mut tokens: SpannedTokens) -> Result<(SpannedTokens
                     return Err(Error::SqlParse("expected AS after USING KEY".into()));
                 }
                 strip[from..sig[i].0].fill(true);
-                keys.insert(
+                exts.keys.insert(
                     alias,
                     CteKeySpec {
                         key_cols,
@@ -1321,13 +1358,127 @@ fn preprocess_cte_extensions(mut tokens: SpannedTokens) -> Result<(SpannedTokens
                 i += 1;
             }
             let Some(Some(after)) = end.get(i) else { break };
-            if !matches!(tok(*after), Some(Token::Comma)) {
+            let mut pos = *after;
+            if kw(pos, "search") {
+                return Err(Error::SqlPlan("SEARCH clause is not yet supported".into()));
+            }
+            if kw(pos, "cycle") {
+                let from = sig[pos].0;
+                pos += 1;
+                let mut cycle_cols = Vec::new();
+                loop {
+                    cycle_cols.push(parse_pg_ident(tok(pos).ok_or_else(|| {
+                        Error::SqlParse("expected column name after CYCLE".into())
+                    })?)?);
+                    pos += 1;
+                    if matches!(tok(pos), Some(Token::Comma)) {
+                        pos += 1;
+                    } else {
+                        break;
+                    }
+                }
+                if cycle_cols.len() > 1 {
+                    return Err(Error::SqlPlan(
+                        "multi-column CYCLE clause is not yet supported; specify a single column"
+                            .into(),
+                    ));
+                }
+                if !kw(pos, "set") {
+                    return Err(Error::SqlParse(
+                        "expected SET after CYCLE column".into(),
+                    ));
+                }
+                pos += 1;
+                let mark_col = parse_pg_ident(tok(pos).ok_or_else(|| {
+                    Error::SqlParse("expected mark column name after CYCLE ... SET".into())
+                })?)?;
+                pos += 1;
+                let (mark_val, default_val) = if kw(pos, "to") {
+                    pos += 1;
+                    let mark_start = pos;
+                    let mut pdepth = 0usize;
+                    while pos < sig.len() && !(pdepth == 0 && kw(pos, "default")) {
+                        match tok(pos) {
+                            Some(Token::LParen) => pdepth += 1,
+                            Some(Token::RParen) => pdepth = pdepth.saturating_sub(1),
+                            Some(Token::SemiColon) => break,
+                            _ => {}
+                        }
+                        pos += 1;
+                    }
+                    if pos >= sig.len() || !kw(pos, "default") {
+                        return Err(Error::SqlParse(
+                            "expected DEFAULT after CYCLE ... TO <value>".into(),
+                        ));
+                    }
+                    let mark_tokens: SpannedTokens = sig[mark_start..pos]
+                        .iter()
+                        .map(|(_, t)| (*t).clone())
+                        .collect();
+                    let mark_expr = parse_single_expr_tokens(mark_tokens, "CYCLE TO")?;
+                    pos += 1;
+                    let def_start = pos;
+                    let mut pdepth = 0usize;
+                    while pos < sig.len() && !(pdepth == 0 && kw(pos, "using")) {
+                        match tok(pos) {
+                            Some(Token::LParen) => pdepth += 1,
+                            Some(Token::RParen) => pdepth = pdepth.saturating_sub(1),
+                            Some(Token::SemiColon) => break,
+                            _ => {}
+                        }
+                        pos += 1;
+                    }
+                    if pos >= sig.len() || !kw(pos, "using") {
+                        return Err(Error::SqlParse(
+                            "expected USING after CYCLE ... DEFAULT <value>".into(),
+                        ));
+                    }
+                    let def_tokens: SpannedTokens = sig[def_start..pos]
+                        .iter()
+                        .map(|(_, t)| (*t).clone())
+                        .collect();
+                    let def_expr = parse_single_expr_tokens(def_tokens, "CYCLE DEFAULT")?;
+                    (Some(mark_expr), Some(def_expr))
+                } else if kw(pos, "default") {
+                    return Err(Error::SqlParse(
+                        "CYCLE DEFAULT requires a preceding TO value".into(),
+                    ));
+                } else {
+                    (None, None)
+                };
+                if !kw(pos, "using") {
+                    return Err(Error::SqlParse(
+                        "expected USING <path_column> in CYCLE clause".into(),
+                    ));
+                }
+                pos += 1;
+                let path_col = parse_pg_ident(tok(pos).ok_or_else(|| {
+                    Error::SqlParse("expected path column name after CYCLE ... USING".into())
+                })?)?;
+                let end_tok_idx = sig[pos].0;
+                pos += 1;
+                strip[from..=end_tok_idx].fill(true);
+                exts.cycles.insert(
+                    alias,
+                    CteCycleSpec {
+                        col: cycle_cols.remove(0),
+                        mark_col,
+                        mark_val,
+                        default_val,
+                        path_col,
+                    },
+                );
+            }
+            if kw(pos, "search") {
+                return Err(Error::SqlPlan("SEARCH clause is not yet supported".into()));
+            }
+            if !matches!(tok(pos), Some(Token::Comma)) {
                 break;
             }
-            i = after + 1;
+            i = pos + 1;
         }
     }
     let mut remove = strip.into_iter();
     tokens.retain(|_| !remove.next().unwrap());
-    Ok((tokens, keys))
+    Ok((tokens, exts))
 }

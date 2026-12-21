@@ -6,14 +6,15 @@ use std::collections::{BTreeSet, HashMap};
 
 use crate::error::{Error, Result};
 use crate::sql::binder::{
-    BoundAsofMatch, BoundCte, BoundFrom, BoundJoin, BoundQuery, BoundRelation, BoundSelect,
-    BoundSetExpr, BoundSource, CteId, HirAggregate, HirExpr, HirOrderBy, HirWindowExpr, JoinKind,
-    SetOpKind, collect_hir_chain, fold_balanced_hir,
+    BoundAsofMatch, BoundCte, BoundCycleSpec, BoundFrom, BoundJoin, BoundQuery,
+    BoundRecursiveGroup, BoundRecursiveMember, BoundRelation, BoundSelect, BoundSetExpr,
+    BoundSource, CteId, HirAggregate, HirExpr, HirOrderBy, HirWindowExpr, JoinKind, SetOpKind,
+    collect_hir_chain, fold_balanced_hir,
 };
-use crate::sql::expr::{BinaryOp, UnaryOp};
+use crate::sql::expr::{BinaryOp, ScalarFunc, UnaryOp};
 use crate::sql::ir::{
     ApplyKind, ColId, JoinEqKey, MirAggExpr, MirExpr, MirWindowExpr, NodeId, OrderKey, PlanGraph,
-    RangeJoinMode, RangeJoinPred, RecursiveMode, RecursiveSelfRole, RelNode, TableColRef,
+    RangeJoinMode, RangeJoinPred, RecMember, RecursiveSelfRole, RelNode, TableColRef,
     fold_balanced_mir,
 };
 use crate::sql::types::ColumnMeta;
@@ -26,6 +27,8 @@ pub fn lower_query(query: &BoundQuery) -> Result<PlanGraph> {
         graph: PlanGraph::new(),
         cte_map: HashMap::new(),
         ready: HashMap::new(),
+        active_cycle: None,
+        cycle_branch_path: None,
     };
     let (root, out_cols) = lowerer.lower_query_inner(query, &[])?;
     // `ready` is keyed by address. A leftover entry could match a later temporary.
@@ -36,10 +39,18 @@ pub fn lower_query(query: &BoundQuery) -> Result<PlanGraph> {
 }
 
 type Lowered = (NodeId, Vec<ColId>);
+
+enum CteTarget {
+    Normal(NodeId, Vec<ColId>),
+    RecursiveMember { group: NodeId, cte_id: CteId },
+}
+
 struct Lowerer {
     ready: HashMap<*const BoundQuery, Lowered>,
     graph: PlanGraph,
-    cte_map: HashMap<CteId, (NodeId, Vec<ColId>)>,
+    cte_map: HashMap<CteId, CteTarget>,
+    active_cycle: Option<(CteId, BoundCycleSpec)>,
+    cycle_branch_path: Option<(NodeId, ColId)>,
 }
 
 impl Lowerer {
@@ -99,7 +110,7 @@ impl Lowerer {
         outer_scopes: &[&[ColId]],
     ) -> Result<(NodeId, Vec<ColId>)> {
         match expr {
-            BoundSetExpr::Select(_) | BoundSetExpr::Query(_) | BoundSetExpr::Recursive { .. } => {
+            BoundSetExpr::Select(_) | BoundSetExpr::Query(_) => {
                 unreachable!("separate lowering task")
             }
             BoundSetExpr::Values {
@@ -666,31 +677,51 @@ impl Lowerer {
                 Ok((node, out_ids))
             }
             BoundSource::Cte(cte_id) => {
-                let Some(&(cte_node, ref cte_cols)) = self.cte_map.get(cte_id) else {
+                let Some(target) = self.cte_map.get(cte_id) else {
                     return Err(Error::SqlPlan(format!(
                         "internal error: unresolved CTE id {:?}",
                         cte_id
                     )));
                 };
-                let cte_cols = cte_cols.clone();
-                // Wrap shared CTE node with a consumer renaming Project to preserve SSA ColId uniqueness.
-                let mut out_ids = Vec::with_capacity(rel.columns.len());
-                let mut exprs = Vec::with_capacity(rel.columns.len());
-                for (sc, &src_cid) in rel.columns.iter().zip(cte_cols.iter()) {
-                    let cid = self.graph.mint_col(&sc.name, sc.data_type, sc.nullable);
-                    out_ids.push(cid);
-                    exprs.push((cid, MirExpr::Col(src_cid)));
+                match target {
+                    CteTarget::Normal(cte_node, cte_cols) => {
+                        let cte_node = *cte_node;
+                        let cte_cols = cte_cols.clone();
+                        // Wrap shared CTE node with a consumer renaming Project to preserve SSA ColId uniqueness.
+                        let mut out_ids = Vec::with_capacity(rel.columns.len());
+                        let mut exprs = Vec::with_capacity(rel.columns.len());
+                        for (sc, &src_cid) in rel.columns.iter().zip(cte_cols.iter()) {
+                            let cid = self.graph.mint_col(&sc.name, sc.data_type, sc.nullable);
+                            out_ids.push(cid);
+                            exprs.push((cid, MirExpr::Col(src_cid)));
+                        }
+                        let proj = self.graph.add_node(RelNode::Project {
+                            input: cte_node,
+                            exprs,
+                        });
+                        Ok((proj, out_ids))
+                    }
+                    CteTarget::RecursiveMember { group, cte_id } => {
+                        let group = *group;
+                        let cte_id = *cte_id;
+                        let out_ids: Vec<ColId> = rel
+                            .columns
+                            .iter()
+                            .map(|sc| self.graph.mint_col(&sc.name, sc.data_type, sc.nullable))
+                            .collect();
+                        let node = self.graph.add_node(RelNode::RecursiveOutput {
+                            group,
+                            cte_id,
+                            cols: out_ids.clone(),
+                        });
+                        Ok((node, out_ids))
+                    }
                 }
-                let proj = self.graph.add_node(RelNode::Project {
-                    input: cte_node,
-                    exprs,
-                });
-                Ok((proj, out_ids))
             }
             BoundSource::RecursiveSelf(cte_id) | BoundSource::RecursiveState(cte_id) => {
                 // Each occurrence defines fresh SSA columns. The driver shares
                 // the underlying frontier or snapshot across all occurrences.
-                let cols: Vec<_> = rel
+                let base_cols: Vec<_> = rel
                     .columns
                     .iter()
                     .map(|sc| self.graph.mint_col(&sc.name, sc.data_type, sc.nullable))
@@ -700,12 +731,42 @@ impl Lowerer {
                 } else {
                     RecursiveSelfRole::Working
                 };
+                if matches!(role, RecursiveSelfRole::Working)
+                    && let Some((active_id, spec)) = self.active_cycle.as_ref()
+                    && active_id == cte_id
+                {
+                    let mark_col =
+                        self.graph
+                            .mint_col(&spec.mark_col, spec.mark_type, false);
+                    let path_col =
+                        self.graph
+                            .mint_col(&spec.path_col, spec.path_type, false);
+                    let mut all_cols = base_cols.clone();
+                    all_cols.push(mark_col);
+                    all_cols.push(path_col);
+                    let self_node = self.graph.add_node(RelNode::RecursiveSelfRef {
+                        cte_id: *cte_id,
+                        role,
+                        cols: all_cols,
+                    });
+                    let stop_pred = MirExpr::Binary {
+                        left: Box::new(MirExpr::Col(mark_col)),
+                        op: BinaryOp::Eq,
+                        right: Box::new(MirExpr::Literal(spec.default_val.clone())),
+                    };
+                    let filtered = self.graph.add_node(RelNode::Filter {
+                        input: self_node,
+                        predicates: vec![stop_pred],
+                    });
+                    self.cycle_branch_path = Some((filtered, path_col));
+                    return Ok((filtered, base_cols));
+                }
                 let node = self.graph.add_node(RelNode::RecursiveSelfRef {
                     cte_id: *cte_id,
                     role,
-                    cols: cols.clone(),
+                    cols: base_cols.clone(),
                 });
-                Ok((node, cols))
+                Ok((node, base_cols))
             }
             BoundSource::Derived(subquery) => {
                 let (mut sub_node, mut sub_cols) =
@@ -1887,9 +1948,14 @@ pub(crate) fn collect_subtree_col_refs(
                 }
                 work.push(*input);
             }
-            RelNode::RecursiveCte { base, step, .. } => {
-                work.push(*base);
-                work.push(*step);
+            RelNode::RecursiveGroup { members } => {
+                for m in members {
+                    work.extend(&m.anchors);
+                    work.extend(&m.steps);
+                }
+            }
+            RelNode::RecursiveOutput { group, .. } => {
+                work.push(*group);
             }
             RelNode::Apply {
                 outer,
@@ -2209,10 +2275,35 @@ fn shift_query_for_left_apply(q: &BoundQuery, left_len: usize, cur_depth: usize)
         ctes: q
             .ctes
             .iter()
-            .map(|c| BoundCte {
-                id: c.id,
-                name: c.name.clone(),
-                query: shift_query_for_left_apply(&c.query, left_len, cur_depth),
+            .map(|c| match c {
+                BoundCte::NonRecursive { id, name, query } => BoundCte::NonRecursive {
+                    id: *id,
+                    name: name.clone(),
+                    query: shift_query_for_left_apply(query, left_len, cur_depth),
+                },
+                BoundCte::RecursiveGroup(group) => BoundCte::RecursiveGroup(BoundRecursiveGroup {
+                    members: group
+                        .members
+                        .iter()
+                        .map(|m| BoundRecursiveMember {
+                            id: m.id,
+                            name: m.name.clone(),
+                            mode: m.mode.clone(),
+                            anchors: m
+                                .anchors
+                                .iter()
+                                .map(|a| shift_set_expr_for_left_apply(a, left_len, cur_depth))
+                                .collect(),
+                            steps: m
+                                .steps
+                                .iter()
+                                .map(|s| shift_set_expr_for_left_apply(s, left_len, cur_depth))
+                                .collect(),
+                            cycle: m.cycle.clone(),
+                            output_columns: m.output_columns.clone(),
+                        })
+                        .collect(),
+                }),
             })
             .collect(),
         body: shift_set_expr_for_left_apply(&q.body, left_len, cur_depth),
@@ -2247,19 +2338,6 @@ fn shift_set_expr_for_left_apply(
             all: *all,
             left: Box::new(shift_set_expr_for_left_apply(left, left_len, cur_depth)),
             right: Box::new(shift_set_expr_for_left_apply(right, left_len, cur_depth)),
-            output_columns: output_columns.clone(),
-        },
-        BoundSetExpr::Recursive {
-            cte_id,
-            mode,
-            base,
-            step,
-            output_columns,
-        } => BoundSetExpr::Recursive {
-            cte_id: *cte_id,
-            mode: mode.clone(),
-            base: Box::new(shift_set_expr_for_left_apply(base, left_len, cur_depth)),
-            step: Box::new(shift_set_expr_for_left_apply(step, left_len, cur_depth)),
             output_columns: output_columns.clone(),
         },
         BoundSetExpr::Values {

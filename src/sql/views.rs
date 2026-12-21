@@ -35,11 +35,12 @@ impl BoundViewPlan {
     pub fn bind(db: &Database, query: &BoundQuery, mode: ViewRefreshMode) -> Result<Self> {
         let raw = lower_query(query)?;
         // Reject before simplification, including dead steps and unused CTEs.
-        if raw
-            .nodes
-            .iter()
-            .any(|node| matches!(node,RelNode::RecursiveCte{mode,..} if mode.is_keyed()))
-        {
+        if raw.nodes.iter().any(|node| {
+            matches!(
+                node,
+                RelNode::RecursiveGroup { members } if members.iter().any(|m| m.mode.is_keyed())
+            )
+        }) {
             return Err(Error::ViewNotIncremental(
                 "USING KEY requires batch execution".into(),
             ));

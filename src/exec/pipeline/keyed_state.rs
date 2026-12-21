@@ -17,6 +17,7 @@ use std::sync::Arc;
 // Cached lookup operators keep a stable handle. Only the coordinator writes,
 // between completed rounds, so nested probes never contend with a writer.
 pub(super) type SharedState = Arc<std::sync::RwLock<KeyedStateStore>>;
+pub(super) type SharedMultiRowState = Arc<std::sync::RwLock<MultiRowKeyedStore>>;
 
 struct StoredRow {
     batch: Arc<ExecBatch>,
@@ -322,5 +323,227 @@ impl KeyedStateStore {
             self.charge.shrink(bytes - growth);
         }
         Ok(Some(changed))
+    }
+}
+
+/// Spillable multi-row key index for Mode F semi-naive `R_old` / `Δ` equi-joins (`ENG-5`).
+///
+/// Unlike [`KeyedStateStore`], multiple distinct rows may share the same join key. Rows are
+/// append-only (or cleared wholesale between rounds for `Δ` indexes) and already deduplicated
+/// by the member's full-row `seen` store.
+pub(super) struct MultiRowKeyedStore {
+    schema: SchemaRef,
+    columns: Vec<usize>,
+    pub types: Vec<DataType>,
+    hot: HashMap<Vec<u8>, Vec<StoredRow>>,
+    charge: MemoryReservation,
+    spine: Option<ColumnarSpine>,
+    row_count: u64,
+}
+
+impl MultiRowKeyedStore {
+    pub fn new(schema: SchemaRef, columns: Vec<usize>, ctx: &ExecContext<'_>) -> Result<Self> {
+        let types = columns
+            .iter()
+            .map(|&i| arrow_type_to_fdb(schema.field(i).data_type()))
+            .collect::<Result<_>>()?;
+        Ok(Self {
+            schema,
+            columns,
+            types,
+            hot: HashMap::new(),
+            charge: ctx.reserve_memory("recursive_multi_state"),
+            spine: None,
+            row_count: 0,
+        })
+    }
+
+    pub fn clear(&mut self) {
+        self.hot.clear();
+        self.spine = None;
+        self.row_count = 0;
+        let _ = self.charge.resize(0);
+    }
+
+    fn spill(&mut self, ctx: &ExecContext<'_>) -> Result<()> {
+        let spec = SpineKeySpec::SortPrefix {
+            prefix_cols: self
+                .columns
+                .iter()
+                .map(|&c| (c, SortKeyDir::asc()))
+                .collect(),
+            prefix_types: self.types.clone(),
+            append_row_tiebreaker: true,
+        };
+        let mut spine = ColumnarSpine::new(
+            self.schema.clone(),
+            spec,
+            (ctx.memory_manager().spill_trigger_bytes() / 8).max(1024),
+            ctx.memory_manager().clone(),
+            SpineBacking::ephemeral(ctx.spill_manager().clone()),
+            ctx.target_batch_size(),
+            None,
+        )?;
+        spine.set_query_account(Some(ctx.stats.query_memory_account().clone()));
+        spine.set_enable_bloom(true);
+        let mut rows = Vec::new();
+        let mut res = ctx.reserve_memory("recursive_multi_spill_scan");
+        let budget = ctx.op_context().chunk_budget_bytes(16);
+        for bucket in self.hot.values() {
+            for old in bucket {
+                if ctx.is_cancelled() {
+                    return Err(Error::Cancelled);
+                }
+                let item = old.batch.slice(old.row, 1);
+                let bytes = 192
+                    + item.num_columns() * 32
+                    + crate::exec::spill::logical_exec_batch_bytes(&item) * 2;
+                if !rows.is_empty()
+                    && (rows.len() >= ctx.target_batch_size() || res.reserved() + bytes > budget)
+                {
+                    let combined = ExecBatch::concat(&self.schema, &rows)?;
+                    spine.insert_delta(&combined)?;
+                    rows.clear();
+                    res.resize(0)?;
+                }
+                res.try_grow(bytes)?;
+                rows.push(item);
+            }
+        }
+        if !rows.is_empty() {
+            let combined = ExecBatch::concat(&self.schema, &rows)?;
+            spine.insert_delta(&combined)?;
+        }
+        self.hot = HashMap::new();
+        self.charge.resize(0)?;
+        spine.flush_all_to_disk(false)?;
+        self.spine = Some(spine);
+        Ok(())
+    }
+
+    pub fn append_batch(&mut self, batch: ExecBatch, ctx: &ExecContext<'_>) -> Result<()> {
+        let n = batch.num_rows();
+        if n == 0 {
+            return Ok(());
+        }
+        let projected = batch.batch.project(&self.columns)?;
+        let mut scratch = ctx.reserve_memory("recursive_multi_keys");
+        let spec = SpineKeySpec::FullRow;
+        scratch.try_grow(
+            spec.estimate_encoded_keys_bytes(&projected, 0, n)?
+                .peak_encode_bytes,
+        )?;
+        let keys = spec.encode_keys(&projected)?;
+
+        const SLOT: usize = 160;
+        let batch_bytes = record_batch_memory_bytes(&batch.batch) + 256 + 32 * batch.num_columns();
+        let bytes = batch_bytes + keys.memory_bytes() + n * SLOT;
+        if self.spine.is_none() {
+            let before = self.charge.reserved();
+            if before + bytes > ctx.memory_manager().spill_trigger_bytes() / 4
+                || !matches!(self.charge.try_grow_optional(bytes), Ok(MemoryPressure::Ok))
+            {
+                self.charge.resize(before)?;
+                self.spill(ctx)?;
+            }
+        }
+
+        if let Some(spine) = &mut self.spine {
+            spine.insert_delta(&batch)?;
+        } else {
+            let stored = Arc::new(batch);
+            for i in 0..n {
+                self.hot
+                    .entry(keys.key_at(i).to_vec())
+                    .or_default()
+                    .push(StoredRow {
+                        batch: stored.clone(),
+                        row: i,
+                        batch_bytes,
+                    });
+            }
+        }
+        self.row_count += n as u64;
+        Ok(())
+    }
+
+    pub fn append_spool(&mut self, spool: &Arc<SpoolBuffer>, ctx: &ExecContext<'_>) -> Result<()> {
+        if spool.is_empty() {
+            return Ok(());
+        }
+        if !spool.is_spilled() {
+            for b in spool.batches() {
+                if ctx.is_cancelled() {
+                    return Err(Error::Cancelled);
+                }
+                self.append_batch(b.clone(), ctx)?;
+            }
+            return Ok(());
+        }
+        use super::PipelineSource;
+        let source = super::spool::SpoolSource::new_ordered(Arc::clone(spool));
+        let mut local = source.init_local(ctx)?;
+        while let Some(b) = source.next_batch(&mut local, ctx)? {
+            if ctx.is_cancelled() {
+                return Err(Error::Cancelled);
+            }
+            self.append_batch(b, ctx)?;
+        }
+        Ok(())
+    }
+
+    pub fn lookup_all_batch(
+        &self,
+        keys: &RecordBatch,
+        ctx: &ExecContext<'_>,
+        mut hit: impl FnMut(usize, &ExecBatch, usize) -> Result<bool>,
+    ) -> Result<bool> {
+        let n = keys.num_rows();
+        if n == 0 || self.row_count == 0 {
+            return Ok(true);
+        }
+        let mut res = ctx.reserve_memory("recursive_multi_probe");
+        res.try_grow(
+            SpineKeySpec::FullRow
+                .estimate_encoded_keys_bytes(keys, 0, n)?
+                .peak_encode_bytes
+                + n * size_of::<usize>(),
+        )?;
+        let encoded = SpineKeySpec::FullRow.encode_keys(keys)?;
+        if let Some(spine) = &self.spine {
+            let mut cursor = spine.snapshot().reusable_range_cursor_with_account(
+                ctx.target_batch_size(),
+                Some(ctx.stats.query_memory_account().clone()),
+            )?;
+            let mut order: Vec<_> = (0..n).collect();
+            order.sort_unstable_by(|&a, &b| encoded.key_at(a).cmp(encoded.key_at(b)));
+            for i in order {
+                let prefix = encoded.key_at(i);
+                let upper = crate::index::key::prefix_successor(prefix);
+                cursor.seek_range(prefix, upper.as_deref(), Some(prefix), ctx.cancelled)?;
+                while let Some(eb) = cursor.next_payload_batch(ctx.cancelled)? {
+                    let ws = eb.weights_slice();
+                    for row in 0..eb.num_rows() {
+                        if ws.is_none_or(|s| s[row] > 0) && !hit(i, &eb, row)? {
+                            return Ok(false);
+                        }
+                    }
+                }
+            }
+        } else {
+            for i in 0..n {
+                if i % 256 == 0 && ctx.is_cancelled() {
+                    return Err(Error::Cancelled);
+                }
+                if let Some(bucket) = self.hot.get(encoded.key_at(i)) {
+                    for s in bucket {
+                        if !hit(i, &s.batch, s.row)? {
+                            return Ok(false);
+                        }
+                    }
+                }
+            }
+        }
+        Ok(true)
     }
 }

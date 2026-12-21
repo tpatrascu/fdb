@@ -3,7 +3,7 @@ use super::*;
 pub(super) fn bind_insert(
     db: &SessionCatalog<'_>,
     ins: ast::Insert,
-    keys: &CteKeys,
+    keys: &CteExtensions,
 ) -> Result<BoundInsert> {
     let table_name = match &ins.table {
         ast::TableObject::TableName(obj) => normalize_object_name(obj)?,
@@ -275,7 +275,7 @@ fn bind_on_conflict(
 pub(super) fn bind_update(
     db: &SessionCatalog<'_>,
     upd: ast::Update,
-    keys: &CteKeys,
+    keys: &CteExtensions,
 ) -> Result<BoundUpdate> {
     if !upd.table.joins.is_empty() {
         return Err(Error::SqlPlan(
@@ -404,7 +404,7 @@ fn extract_update_target_col(
 
 fn bind_update_from(
     db: &SessionCatalog<'_>,
-    keys: &CteKeys,
+    keys: &CteExtensions,
     target_factor: ast::TableFactor,
     assignments_ast: Vec<ast::Assignment>,
     from_tables: Vec<ast::TableWithJoins>,
@@ -601,7 +601,7 @@ fn scope_column_at<'a>(scope: &'a Scope<'a>, idx: usize) -> Result<&'a ScopeColu
 pub(super) fn bind_delete(
     db: &SessionCatalog<'_>,
     del: ast::Delete,
-    keys: &CteKeys,
+    keys: &CteExtensions,
 ) -> Result<BoundDelete> {
     if del.limit.is_some() || !del.order_by.is_empty() {
         return Err(Error::SqlPlan(
@@ -669,7 +669,7 @@ pub(super) fn bind_delete(
 
 fn bind_delete_using(
     db: &SessionCatalog<'_>,
-    keys: &CteKeys,
+    keys: &CteExtensions,
     target_factor: ast::TableFactor,
     using_tables: Vec<ast::TableWithJoins>,
     selection: Option<AstExpr>,

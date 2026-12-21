@@ -3,7 +3,7 @@
 //! A typed RAM slot still compares its original integer on collisions. Neither
 //! representation supplies index ordering or full-row DISTINCT equality.
 use super::VecExpr;
-use super::pipeline::plan::{OpDesc, PipelinePlan, SourceDesc, StreamingStageDesc};
+use super::pipeline::plan::{OpDesc, PipelinePlan, SinkDesc, SourceDesc, StreamingStageDesc};
 use crate::types::DataType;
 use arrow_schema::{DataType as ArrowType, SchemaRef};
 
@@ -106,14 +106,18 @@ impl JoinKeys {
             true
         }
         let mut seen = false;
-        if plan
-            .stages
-            .iter()
-            .map(|s| &s.stage)
-            .chain([&plan.final_stage])
-            .all(|s| compatible(s, id, schema, build_type, &mut seen))
-            && seen
-        {
+        let all_ok = plan.stages.iter().all(|s| {
+            compatible(&s.stage, id, schema, build_type, &mut seen)
+                && match &s.sink {
+                    SinkDesc::RecursiveGroup(desc) => desc.members.iter().all(|m| {
+                        m.anchor_stages
+                            .iter()
+                            .all(|a| compatible(a, id, schema, build_type, &mut seen))
+                    }),
+                    _ => true,
+                }
+        }) && compatible(&plan.final_stage, id, schema, build_type, &mut seen);
+        if all_ok && seen {
             Self::Fixed { build }
         } else {
             Self::Encoded

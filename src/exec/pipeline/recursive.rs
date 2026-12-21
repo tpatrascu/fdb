@@ -1,15 +1,17 @@
-//! Semi-naive batch recursion driver (`WITH RECURSIVE`, P7.4).
+//! Semi-naive batch recursion driver (`WITH RECURSIVE`, P7.4 + G5 ENG-5).
 //!
 //! Coordinates anchor evaluation, frontier deduplication/anti-probing (for `UNION`) or bag
-//! propagation (for `UNION ALL`), round budget enforcement, spill-capable `seen` indexing, and
-//! iterative step template execution without growing the Rust call stack.
+//! propagation (for `UNION ALL`), Mode I (`USING KEY`) keyed state upserts, non-linear product
+//! rule evaluation (`R_old` / `R_new = R_old ⊔ Δ`), mutual recursion SCC fixpoints, round/row
+//! budget enforcement, and spill-capable indexing without growing the Rust call stack.
 
-use std::sync::{Arc, Mutex};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, RwLock};
 
 use arrow_schema::SchemaRef;
 
-use super::keyed_state::KeyedStateStore;
-use super::plan::StepRunner;
+use super::keyed_state::{KeyedStateStore, MultiRowKeyedStore, SharedMultiRowState, SharedState};
+use super::plan::{SharedHoistedJoin, StepRunner};
 use crate::dbsp::ops::{PositiveWeightExpander, align_batch_schema};
 use crate::error::{Error, Result};
 use crate::exec::batch::{ExecBatch, PrepareStage, StagedBatch};
@@ -20,32 +22,124 @@ use crate::exec::pipeline::{
     BoxedOp, BoxedSink, ExecContext, PipelineSink, PipelineSource, VectorizedOp,
 };
 use crate::exec::spill::MemoryPressure;
-use crate::sql::ir::RecursiveMode;
+use crate::sql::ir::{RecursiveMode, RecursiveSelfRole};
+use crate::types::TableId;
 
 /// Default upper bound on nonempty frontiers per recursive evaluation (including the anchor).
 pub const DEFAULT_MAX_RECURSION_ROUNDS: usize = 10_000;
 
-/// Immutable blueprint for a coordinator-driven semi-naive recursive stage.
-///
-/// The enclosing [`PipelineStageDesc::stage`] holds the anchor pipeline. All maximal independent
-/// inputs referenced by the recursive step are materialized once into `captured_outer_spools`
-/// before this stage executes. `step_plan` runs in its own isolated producer namespace where:
-/// - local spool `0` is injected with the current round's frontier;
-/// - local spools `1..=captured_outer_spools.len()` alias `captured_outer_spools` read-only.
+/// Default `recursive_lazy_build_threshold` θ (ENG-4): probe a base-table index while the
+/// cumulative frontier stays within 5% of the table's estimated row count.
+pub const DEFAULT_RECURSIVE_LAZY_BUILD_THRESHOLD: f64 = 0.05;
+
+/// Multi-row key index built over `R_old` and `Δ` of one group member for semi-naive
+/// non-linear / mutual Mode F joins.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MultiRowIndexSpec {
+    pub member_idx: usize,
+    pub key_cols: Vec<usize>,
+}
+
+/// Read-only external spool injected into a recursive step variant's nested `PipelinePlan`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StepExternalSpool {
+    /// Current round's delta frontier `Δ_m` for member `m`.
+    MemberDelta(usize),
+    /// Mode I (`USING KEY`) full state scan of `recurring.<cte>`.
+    KeyedStateScan,
+    /// Mode F full scan of `R_old` for member `m` (fallback when not equi-joined via index).
+    MemberOldScan(usize),
+    /// Mode F full scan of `R_new = R_old ⊔ Δ` for member `m` (fallback when not equi-joined).
+    MemberNewScan(usize),
+    /// Read-only alias of `captured_outer_spools[cap_idx]`.
+    CapturedOuter(usize),
+}
+
+/// One semi-naive evaluation variant of a step branch targeting `target_member_idx`.
 #[derive(Debug, Clone)]
-pub struct RecursiveDriverDesc {
+pub struct StepVariantDesc {
+    pub target_member_idx: usize,
+    pub label: String,
+    /// External spool binding for local spools `0..external_spools.len()`.
+    pub external_spools: Vec<StepExternalSpool>,
+    /// `(member_idx, role)` pairs that must be non-empty for this variant to emit any rows.
+    /// Used by the driver to skip empty-delta / empty-`R_old` variants in `O(1)`.
+    pub non_empty_guards: Vec<(usize, RecursiveSelfRole)>,
+    pub step_plan: PipelinePlan,
+    /// Per-stage flag in `step_plan.stages`: `true` if the stage is invariant across rounds.
+    pub hoisted: Vec<bool>,
+    /// True if `step_plan` reads any `KeyedStateScan` external spool.
+    pub scan_state: bool,
+    /// Member indices whose `MemberOldScan` spool is actually read by `step_plan`.
+    pub read_old_scans: Vec<usize>,
+    /// Member indices whose `MemberNewScan` spool is actually read by `step_plan`.
+    pub read_new_scans: Vec<usize>,
+    /// Optional cross-variant sharing key for hoisted invariant `HashJoinBuild` stages in
+    /// `step_plan.stages`, enabling invariant hash tables (e.g. `edges`) to be built once
+    /// across all `k` semi-naive product-rule variants.
+    pub shared_hoist_keys: Vec<Option<usize>>,
+    /// ENG-4 adaptive frontier expansion: an alternative template of this same step that
+    /// probes base-table secondary indexes instead of hashing them. `step_plan` then builds
+    /// those tables' hash tables in lazily run hoisted stages read straight from the tables.
+    pub adaptive: Option<Box<AdaptiveStepDesc>>,
+}
+
+impl StepVariantDesc {
+    /// Whether every stage of `step_plan` that reads a base table, index, or view is hoisted.
+    /// A step template reading a table each round would rescan it per round.
+    pub(crate) fn reads_tables_only_when_hoisted(&self) -> bool {
+        !self.step_plan.final_stage.reads_base_table()
+            && self
+                .step_plan
+                .stages
+                .iter()
+                .zip(&self.hoisted)
+                .all(|(st, &hoisted)| hoisted || !st.stage.reads_base_table())
+    }
+}
+
+/// Index-probing twin of a [`StepVariantDesc`] (ENG-4).
+///
+/// Both templates compute the same step. The driver runs `inlj` while the variant's
+/// cumulative frontier stays within `θ · Σ |inner_tables|`, then switches for good to the hash
+/// template, whose hoisted build stages first run (once) on the switch round.
+#[derive(Debug, Clone)]
+pub struct AdaptiveStepDesc {
+    /// The step with each eligible indexed base-table join lowered to `IndexNestedLoopJoin`.
+    /// Its own `adaptive` is `None`.
+    pub inlj: StepVariantDesc,
+    /// Tables probed by `inlj` (deduplicated). The driver estimates `|E|` as the sum of their
+    /// row counts at the first round under the statement's catalog view.
+    pub inner_tables: Vec<(TableId, String)>,
+}
+
+/// Per-member descriptor inside a [`RecursiveGroupDriverDesc`].
+#[derive(Debug, Clone)]
+pub struct RecMemberDriverDesc {
     pub output_spool_id: usize,
     pub cte_name: String,
     pub mode: RecursiveMode,
     pub schema: SchemaRef,
+    /// Zero or more anchor pipelines executed in the outer `RuntimeState` before round 0.
+    pub anchor_stages: Vec<StreamingStageDesc>,
+}
+
+/// Immutable blueprint for a coordinator-driven semi-naive recursive SCC group stage.
+///
+/// All maximal independent outer inputs referenced by any step branch are materialized once into
+/// `captured_outer_spools` before this stage executes. Each [`StepVariantDesc`] runs in its own
+/// isolated producer namespace where local spools `0..variant.external_spools.len()` are injected
+/// by the driver per round.
+#[derive(Debug, Clone)]
+pub struct RecursiveGroupDriverDesc {
+    pub members: Vec<RecMemberDriverDesc>,
     pub captured_outer_spools: Vec<usize>,
-    pub step_plan: PipelinePlan,
-    pub hoisted: Vec<bool>,
-    pub scan_state: bool,
+    pub multi_row_indexes: Vec<MultiRowIndexSpec>,
+    pub variants: Vec<StepVariantDesc>,
 }
 
 /// Zero-copy schema alignment operator ensuring every anchor and step batch carries the exact
-/// `RecursiveDriverDesc::schema` field names and nullability flags.
+/// member schema field names and nullability flags.
 pub(crate) struct SchemaAlignOp {
     schema: SchemaRef,
 }
@@ -304,113 +398,435 @@ fn upsert_round_with_diff(
     if keep { Ok(raw) } else { changed.finish(ctx) }
 }
 
-pub(crate) fn execute_recursive_stage(
+/// Per-variant ENG-4 join-mode controller, advanced once per round the variant runs.
+#[derive(Default)]
+struct AdaptiveRoundState {
+    /// Exact frontier rows fed to the variant so far, including the current round.
+    cumulative_frontier_rows: u64,
+    /// Estimated `|E|`, resolved on the variant's first round.
+    inner_rows: Option<f64>,
+    /// Once hashed, every later round hashes: the table is already built.
+    switched: bool,
+}
+
+impl AdaptiveRoundState {
+    /// Account this round's frontier and return `true` to probe the index, `false` to hash.
+    fn next_round(
+        &mut self,
+        frontier_rows: u64,
+        inner_tables: &[(TableId, String)],
+        ctx: &ExecContext<'_>,
+    ) -> bool {
+        self.cumulative_frontier_rows = self.cumulative_frontier_rows.saturating_add(frontier_rows);
+        if self.switched {
+            return false;
+        }
+        let inner_rows = *self
+            .inner_rows
+            .get_or_insert_with(|| estimate_inner_rows(inner_tables, ctx));
+        let use_index = index_probe_round(
+            ctx.recursive_lazy_build_threshold(),
+            self.cumulative_frontier_rows,
+            inner_rows,
+        );
+        self.switched = !use_index;
+        use_index
+    }
+}
+
+/// ENG-4 mode rule: probe the index while the cumulative frontier stays within `θ · |E|`.
+/// `θ = 1.0` always probes and `θ = 0.0` always hashes.
+pub(crate) fn index_probe_round(
+    theta: f64,
+    cumulative_frontier_rows: u64,
+    inner_rows: f64,
+) -> bool {
+    if theta >= 1.0 {
+        return true;
+    }
+    if theta <= 0.0 {
+        return false;
+    }
+    (cumulative_frontier_rows as f64) <= theta * inner_rows
+}
+
+/// Sum of the estimated row counts of `tables` under the statement's catalog view (temporary
+/// tables included). An unavailable estimate counts as zero, which hashes as before ENG-4.
+fn estimate_inner_rows(tables: &[(TableId, String)], ctx: &ExecContext<'_>) -> f64 {
+    use crate::sql::opt::stats::TableStatsProvider;
+    let catalog = match ctx.txn() {
+        Ok(txn) => txn.catalog(),
+        Err(_) => match ctx.db() {
+            Ok(db) => crate::sql::temp_store::SessionCatalog::permanent(db),
+            Err(_) => return 0.0,
+        },
+    };
+    tables
+        .iter()
+        .map(|&(tid, _)| catalog.table_stats(tid).map_or(0.0, |s| s.est_rows))
+        .sum()
+}
+
+pub(crate) fn execute_recursive_group_stage(
     outer_rt: &RuntimeState,
     stage_name: &str,
-    anchor_stage: &StreamingStageDesc,
-    desc: &RecursiveDriverDesc,
+    desc: &RecursiveGroupDriverDesc,
+    needed_outputs: &[bool],
     serial: bool,
     ctx: &ExecContext<'_>,
 ) -> Result<()> {
     if ctx.is_cancelled() {
         return Err(Error::Cancelled);
     }
-    let output = outer_rt.spool(desc.output_spool_id);
-    let captured: Vec<_> = desc
+    let num_members = desc.members.len();
+    let outputs: Vec<&Arc<SpoolBuffer>> = desc
+        .members
+        .iter()
+        .map(|m| outer_rt.spool(m.output_spool_id))
+        .collect();
+    let captured: Vec<Arc<SpoolBuffer>> = desc
         .captured_outer_spools
         .iter()
         .map(|&i| outer_rt.spool(i).clone())
         .collect();
-    let new_store = |cols| KeyedStateStore::new(desc.schema.clone(), cols, ctx);
-    let (state, keep) = match &desc.mode {
-        RecursiveMode::Keyed {
-            key_col_indices,
-            keep_unchanged,
-        } => (
-            Some(Arc::new(std::sync::RwLock::new(new_store(
-                key_col_indices.clone(),
-            )?))),
-            *keep_unchanged,
-        ),
-        _ => (None, false),
-    };
-    let results = Arc::new(Mutex::new(RoundOutput {
-        seen: if desc.mode.distinct() {
-            Some(new_store((0..desc.schema.fields().len()).collect())?)
+
+    let mut states: Vec<Option<SharedState>> = Vec::with_capacity(num_members);
+    let mut keeps: Vec<bool> = Vec::with_capacity(num_members);
+    let mut results: Vec<Arc<Mutex<RoundOutput>>> = Vec::with_capacity(num_members);
+    for m in &desc.members {
+        let (st, keep) = match &m.mode {
+            RecursiveMode::Keyed {
+                key_col_indices,
+                keep_unchanged,
+            } => (
+                Some(Arc::new(RwLock::new(KeyedStateStore::new(
+                    m.schema.clone(),
+                    key_col_indices.clone(),
+                    ctx,
+                )?))),
+                *keep_unchanged,
+            ),
+            _ => (None, false),
+        };
+        states.push(st);
+        keeps.push(keep);
+        let seen = if m.mode.distinct() {
+            Some(KeyedStateStore::new(
+                m.schema.clone(),
+                (0..m.schema.fields().len()).collect(),
+                ctx,
+            )?)
         } else {
             None
-        },
-        frontier: FrontierBuf::default(),
-        count_rows: false,
-        step_rows: 0,
-        name: desc.cte_name.clone(),
-    }));
-    let sink = || BoxedSink::new(FusedSeenFrontierSink(results.clone()));
-    {
-        let (src, mut ops) = outer_rt.build_stage(anchor_stage, ctx, None)?;
-        ops.push(BoxedOp::new(SchemaAlignOp::new(desc.schema.clone())));
-        execute_pipeline(
-            &Pipeline::new(format!("{stage_name}_anchor"), src, ops, sink()).with_serial(serial),
-            ctx,
-        )?;
+        };
+        results.push(Arc::new(Mutex::new(RoundOutput {
+            frontier: FrontierBuf::default(),
+            seen,
+            step_rows: 0,
+            count_rows: false,
+            name: m.cte_name.clone(),
+        })));
     }
-    let mut runner = None;
+
+    // 1. Evaluate all anchor pipelines across all members.
+    for (m_idx, m) in desc.members.iter().enumerate() {
+        for (a_idx, anchor_stage) in m.anchor_stages.iter().enumerate() {
+            let (src, mut ops) = outer_rt.build_stage(anchor_stage, ctx, None)?;
+            ops.push(BoxedOp::new(SchemaAlignOp::new(m.schema.clone())));
+            let sink = BoxedSink::new(FusedSeenFrontierSink(results[m_idx].clone()));
+            execute_pipeline(
+                &Pipeline::new(
+                    format!("{stage_name}_m{m_idx}_anchor{a_idx}"),
+                    src,
+                    ops,
+                    sink,
+                )
+                .with_serial(serial),
+                ctx,
+            )?;
+        }
+    }
+
+    // 2. Determine which members need full `R_old`/`R_new` spools (scan fallbacks) and
+    //    initialize multi-row indexes (`old_indexes`, `delta_indexes`).
+    let mut needs_old_spool = vec![false; num_members];
+    let mut needs_new_spool = vec![false; num_members];
+    for v in desc
+        .variants
+        .iter()
+        .flat_map(|v| std::iter::once(v).chain(v.adaptive.as_deref().map(|a| &a.inlj)))
+    {
+        for &m in &v.read_old_scans {
+            needs_old_spool[m] = true;
+        }
+        for &m in &v.read_new_scans {
+            needs_new_spool[m] = true;
+        }
+    }
+    let mut old_indexes: Vec<SharedMultiRowState> =
+        Vec::with_capacity(desc.multi_row_indexes.len());
+    let mut delta_indexes: Vec<SharedMultiRowState> =
+        Vec::with_capacity(desc.multi_row_indexes.len());
+    for spec in &desc.multi_row_indexes {
+        let schema = desc.members[spec.member_idx].schema.clone();
+        old_indexes.push(Arc::new(RwLock::new(MultiRowKeyedStore::new(
+            schema.clone(),
+            spec.key_cols.clone(),
+            ctx,
+        )?)));
+        delta_indexes.push(Arc::new(RwLock::new(MultiRowKeyedStore::new(
+            schema,
+            spec.key_cols.clone(),
+            ctx,
+        )?)));
+    }
+    let mut old_spools: Vec<Arc<SpoolBuffer>> = (0..num_members)
+        .map(|_| Arc::new(SpoolBuffer::from_frontier(Vec::new())))
+        .collect();
+    let mut r_old_counts: Vec<u64> = vec![0; num_members];
+
+    let mut runners: Vec<Option<StepRunner<'_>>> = (0..desc.variants.len()).map(|_| None).collect();
+    let mut index_runners: Vec<Option<StepRunner<'_>>> =
+        (0..desc.variants.len()).map(|_| None).collect();
+    let mut adaptive: Vec<AdaptiveRoundState> = desc
+        .variants
+        .iter()
+        .map(|_| AdaptiveRoundState::default())
+        .collect();
+    let mut shared_hoisted: HashMap<usize, SharedHoistedJoin> = HashMap::new();
+
+    // 3. Semi-naive fixpoint loop across the SCC group.
     for round in 0usize.. {
         if ctx.is_cancelled() {
             return Err(Error::Cancelled);
         }
-        let buf = {
-            let mut res = results.lock().unwrap();
-            res.count_rows = true;
-            std::mem::take(&mut res.frontier)
-        };
-        let mut frontier = buf.finish(ctx)?;
-        if let Some(state) = &state {
-            // All worker pipelines have joined, so no reader can observe an
-            // intermediate update or a partially installed round.
-            frontier = upsert_round_with_diff(
-                &mut state.write().unwrap(),
-                frontier,
-                &desc.cte_name,
-                round,
-                keep || round == 0,
-                ctx,
-            )?;
+        let mut frontiers: Vec<Arc<SpoolBuffer>> = Vec::with_capacity(num_members);
+        for (m_idx, m) in desc.members.iter().enumerate() {
+            let buf = {
+                let mut res = results[m_idx].lock().unwrap();
+                res.count_rows = true;
+                std::mem::take(&mut res.frontier)
+            };
+            let mut frontier = buf.finish(ctx)?;
+            if let Some(state) = &states[m_idx] {
+                // All worker pipelines have joined, so no reader can observe an
+                // intermediate update or a partially installed round.
+                frontier = upsert_round_with_diff(
+                    &mut state.write().unwrap(),
+                    frontier,
+                    &m.cte_name,
+                    round,
+                    keeps[m_idx] || round == 0,
+                    ctx,
+                )?;
+            }
+            frontiers.push(frontier);
         }
-        if frontier.is_empty() {
+        if frontiers.iter().all(|f| f.is_empty()) {
             break;
         }
         if round >= ctx.max_recursion_rounds() {
+            let cte = desc
+                .members
+                .iter()
+                .zip(&frontiers)
+                .find(|(_, f)| !f.is_empty())
+                .map(|(m, _)| m.cte_name.clone())
+                .unwrap_or_else(|| desc.members[0].cte_name.clone());
             return Err(Error::RecursionLimitExceeded {
-                cte: desc.cte_name.clone(),
+                cte,
                 kind: crate::RecursionLimitKind::Rounds,
                 count: round as u64 + 1,
                 limit: ctx.max_recursion_rounds() as u64,
             });
         }
-        if state.is_none() && !desc.mode.distinct() {
-            append_spool_to_spool(&frontier, output, ctx)?;
+        for (m_idx, m) in desc.members.iter().enumerate() {
+            if states[m_idx].is_none()
+                && !m.mode.distinct()
+                && needed_outputs[m_idx]
+                && !frontiers[m_idx].is_empty()
+            {
+                append_spool_to_spool(&frontiers[m_idx], outputs[m_idx], ctx)?;
+            }
         }
-        if runner.is_none() {
-            runner = Some(StepRunner::new(
-                desc,
-                &captured,
-                frontier.clone(),
-                state.clone(),
+        for (slot, spec) in desc.multi_row_indexes.iter().enumerate() {
+            let f = &frontiers[spec.member_idx];
+            if !f.is_empty() {
+                delta_indexes[slot].write().unwrap().append_spool(f, ctx)?;
+            }
+        }
+        let mut round_new_spools: Vec<Option<Arc<SpoolBuffer>>> = vec![None; num_members];
+        for m_idx in 0..num_members {
+            if needs_new_spool[m_idx] {
+                let spool = if r_old_counts[m_idx] == 0 {
+                    Arc::clone(&frontiers[m_idx])
+                } else if frontiers[m_idx].is_empty() {
+                    Arc::clone(&old_spools[m_idx])
+                } else {
+                    let combined = Arc::new(SpoolBuffer::new());
+                    append_spool_to_spool(&old_spools[m_idx], &combined, ctx)?;
+                    append_spool_to_spool(&frontiers[m_idx], &combined, ctx)?;
+                    combined.seal_checked(ctx)?;
+                    combined
+                };
+                round_new_spools[m_idx] = Some(spool);
+            }
+        }
+
+        for (v_idx, v) in desc.variants.iter().enumerate() {
+            let skip = v.non_empty_guards.iter().any(|&(m, role)| match role {
+                RecursiveSelfRole::Working | RecursiveSelfRole::Delta => frontiers[m].is_empty(),
+                RecursiveSelfRole::Old => r_old_counts[m] == 0,
+                RecursiveSelfRole::New => r_old_counts[m] == 0 && frontiers[m].is_empty(),
+                RecursiveSelfRole::State => false,
+            });
+            if skip {
+                continue;
+            }
+            let sink = BoxedSink::new(FusedSeenFrontierSink(results[v.target_member_idx].clone()));
+            if let Some(adaptive_desc) = &v.adaptive {
+                let frontier_rows = v
+                    .external_spools
+                    .iter()
+                    .map(|ext| match *ext {
+                        StepExternalSpool::MemberDelta(m) => frontiers[m].total_rows(),
+                        _ => 0,
+                    })
+                    .sum();
+                let use_index =
+                    adaptive[v_idx].next_round(frontier_rows, &adaptive_desc.inner_tables, ctx);
+                ctx.stats.record_recursive_round(use_index);
+                #[cfg(test)]
+                crate::exec::profile::count(
+                    if use_index {
+                        "recursive_inlj_rounds"
+                    } else {
+                        "recursive_hash_rounds"
+                    },
+                    1,
+                );
+                if use_index {
+                    if index_runners[v_idx].is_none() {
+                        index_runners[v_idx] = Some(StepRunner::new(
+                            &adaptive_desc.inlj,
+                            desc.members[v.target_member_idx].schema.clone(),
+                            &captured,
+                            &frontiers,
+                            &old_spools,
+                            &round_new_spools,
+                            states[v.target_member_idx].clone(),
+                            &old_indexes,
+                            &delta_indexes,
+                            &mut shared_hoisted,
+                            ctx,
+                        )?);
+                    }
+                    index_runners[v_idx].as_mut().unwrap().run(
+                        &frontiers,
+                        &old_spools,
+                        &round_new_spools,
+                        sink,
+                        serial,
+                        ctx,
+                    )?;
+                    continue;
+                }
+                // The switch is final: release the index template's hoisted state.
+                index_runners[v_idx] = None;
+            }
+            if runners[v_idx].is_none() {
+                runners[v_idx] = Some(StepRunner::new(
+                    v,
+                    desc.members[v.target_member_idx].schema.clone(),
+                    &captured,
+                    &frontiers,
+                    &old_spools,
+                    &round_new_spools,
+                    states[v.target_member_idx].clone(),
+                    &old_indexes,
+                    &delta_indexes,
+                    &mut shared_hoisted,
+                    ctx,
+                )?);
+            }
+            runners[v_idx].as_mut().unwrap().run(
+                &frontiers,
+                &old_spools,
+                &round_new_spools,
+                sink,
+                serial,
                 ctx,
-            )?);
+            )?;
         }
-        runner
-            .as_mut()
-            .unwrap()
-            .run(frontier, sink(), serial, ctx)?;
+
+        // Release delta indexes before growing `old_indexes` to minimize peak memory.
+        for delta_idx in &delta_indexes {
+            delta_idx.write().unwrap().clear();
+        }
+        for (slot, spec) in desc.multi_row_indexes.iter().enumerate() {
+            let f = &frontiers[spec.member_idx];
+            if !f.is_empty() {
+                old_indexes[slot].write().unwrap().append_spool(f, ctx)?;
+            }
+        }
+        for m_idx in 0..num_members {
+            if needs_old_spool[m_idx] || needs_new_spool[m_idx] {
+                if let Some(new_sp) = round_new_spools[m_idx].take() {
+                    old_spools[m_idx] = new_sp;
+                } else if !frontiers[m_idx].is_empty() {
+                    if r_old_counts[m_idx] == 0 {
+                        old_spools[m_idx] = Arc::clone(&frontiers[m_idx]);
+                    } else {
+                        let combined = Arc::new(SpoolBuffer::new());
+                        append_spool_to_spool(&old_spools[m_idx], &combined, ctx)?;
+                        append_spool_to_spool(&frontiers[m_idx], &combined, ctx)?;
+                        combined.seal_checked(ctx)?;
+                        old_spools[m_idx] = combined;
+                    }
+                }
+            }
+            r_old_counts[m_idx] = r_old_counts[m_idx].saturating_add(frontiers[m_idx].total_rows());
+        }
     }
-    drop(runner);
-    if let Some(state) = state {
-        state.read().unwrap().scan_all(output, ctx)?;
+
+    drop(index_runners);
+    drop(runners);
+    drop(shared_hoisted);
+    drop(old_indexes);
+    drop(delta_indexes);
+    drop(old_spools);
+
+    for m_idx in 0..num_members {
+        if needed_outputs[m_idx] {
+            if let Some(state) = states[m_idx].take() {
+                state.read().unwrap().scan_all(outputs[m_idx], ctx)?;
+            }
+            if let Some(seen) = results[m_idx].lock().unwrap().seen.take() {
+                seen.scan_all(outputs[m_idx], ctx)?;
+            }
+            outputs[m_idx].seal_checked(ctx)?;
+        } else {
+            let _ = states[m_idx].take();
+            let _ = results[m_idx].lock().unwrap().seen.take();
+            outputs[m_idx].seal();
+        }
     }
-    if let Some(seen) = results.lock().unwrap().seen.take() {
-        seen.scan_all(output, ctx)?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::index_probe_round;
+
+    #[test]
+    fn index_probe_round_follows_threshold_bounds() {
+        // θ = 1.0 always probes and θ = 0.0 always hashes, whatever the sizes.
+        assert!(index_probe_round(1.0, u64::MAX, 0.0));
+        assert!(!index_probe_round(0.0, 0, 1e9));
+        // Otherwise probe while the cumulative frontier is within θ·|E|.
+        assert!(index_probe_round(0.05, 50, 1000.0));
+        assert!(!index_probe_round(0.05, 51, 1000.0));
+        // An unknown (zero) table estimate hashes, as before ENG-4.
+        assert!(!index_probe_round(0.05, 1, 0.0));
     }
-    output.seal_checked(ctx)
 }

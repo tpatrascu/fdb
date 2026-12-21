@@ -632,22 +632,38 @@ pub fn lower_plan_graph_to_circuit<C: CircuitCatalog + ?Sized>(
                 ops.push(CircuitOp::TopK { input: inp_sid, op });
                 stream_cols.push(in_cols);
             }
-            RelNode::RecursiveCte {
-                cte_id,
-                base,
-                step,
-                mode,
-                output_cols,
-            } => {
+            RelNode::RecursiveGroup { members } => {
+                if members.len() != 1
+                    || members[0].anchors.len() != 1
+                    || members[0].steps.len() != 1
+                {
+                    return Err(Error::ViewNotIncremental(
+                        "mutual or multi-branch recursive CTEs are not yet supported in materialized views".into(),
+                    ));
+                }
+                let member = &members[0];
+                let cte_id = &member.cte_id;
+                let base = &member.anchors[0];
+                let step = &member.steps[0];
+                let mode = &member.mode;
+                let output_cols = &member.output_cols;
+
                 is_pure_linear = false;
-                let split = graph.split_recursive_step(node_id)?;
+                let split = graph.split_recursive_group(node_id)?;
+                let branch = &split.member_splits[0][0];
+                if branch.self_leaves.len() > 1 {
+                    return Err(Error::ViewNotIncremental(
+                        "non-linear recursive CTEs are not yet supported in materialized views"
+                            .into(),
+                    ));
+                }
                 let base_sid = node_to_stream[base];
-                let captured_sids: Vec<StreamId> = split
+                let captured_sids: Vec<StreamId> = branch
                     .captured_inputs
                     .iter()
                     .map(|n| node_to_stream[n])
                     .collect();
-                let captured_pos: HashMap<NodeId, usize> = split
+                let captured_pos: HashMap<NodeId, usize> = branch
                     .captured_inputs
                     .iter()
                     .enumerate()
@@ -663,7 +679,7 @@ pub fn lower_plan_graph_to_circuit<C: CircuitCatalog + ?Sized>(
                 let mut inner_chain: Vec<InnerStepOp> = Vec::new();
                 let mut join_specs: Vec<InnerJoinSpec> = Vec::new();
                 let mut always_empty_step = false;
-                let self_schema = if let Some(self_leaf_id) = split.self_leaves.first().map(|p| p.0)
+                let self_schema = if let Some(self_leaf_id) = branch.self_leaves.first().map(|p| p.0)
                 {
                     let RelNode::RecursiveSelfRef {
                         cols: self_cols, ..
@@ -681,7 +697,7 @@ pub fn lower_plan_graph_to_circuit<C: CircuitCatalog + ?Sized>(
                     let mut cur_node = self_leaf_id;
                     let mut cur_cols = self_cols.clone();
 
-                    for &dep_id in &split.dependent_nodes {
+                    for &dep_id in &branch.dependent_nodes {
                         if dep_id == self_leaf_id {
                             continue;
                         }
@@ -835,9 +851,34 @@ pub fn lower_plan_graph_to_circuit<C: CircuitCatalog + ?Sized>(
                 });
                 stream_cols.push(output_cols.clone());
             }
+            RelNode::RecursiveOutput { group, cols, .. } => {
+                let inp_sid = node_to_stream[group];
+                let in_cols = &stream_cols[inp_sid.0];
+                let exprs: Vec<VecExpr> = in_cols
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &c)| {
+                        let ci = graph.col_info(c);
+                        VecExpr::Column {
+                            index: i,
+                            name: ci.name.clone(),
+                            data_type: ci.data_type,
+                        }
+                    })
+                    .collect();
+                let output_schema = schema_for_cols(graph, cols);
+                let output_types = types_for_cols(graph, cols);
+                ops.push(CircuitOp::Project {
+                    input: inp_sid,
+                    exprs,
+                    output_schema,
+                    output_types,
+                });
+                stream_cols.push(cols.clone());
+            }
             RelNode::RecursiveSelfRef { .. } => {
                 return Err(Error::InvalidSchema(
-                    "RecursiveSelfRef escaped its owning RecursiveCte".into(),
+                    "RecursiveSelfRef escaped its owning RecursiveGroup".into(),
                 ));
             }
             RelNode::Apply { .. } => {

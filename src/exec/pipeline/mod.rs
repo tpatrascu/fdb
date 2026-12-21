@@ -39,11 +39,14 @@ pub use join::{
     TemporalJoinMode, TemporalJoinProbeOp, TemporalJoinState,
 };
 pub use plan::{
-    OpDesc, PipelinePlan, PipelineStageDesc, SinkDesc, SourceDesc, StreamingStageDesc,
-    execute_pipeline_plan, open_pipeline_plan_stream,
+    OpDesc, PipelinePlan, PipelineStageDesc, RecursiveLookupTarget, SinkDesc, SourceDesc,
+    StreamingStageDesc, execute_pipeline_plan, open_pipeline_plan_stream,
 };
 pub use pool::ExecThreadPool;
-pub use recursive::{DEFAULT_MAX_RECURSION_ROUNDS, RecursiveDriverDesc};
+pub use recursive::{
+    DEFAULT_MAX_RECURSION_ROUNDS, DEFAULT_RECURSIVE_LAZY_BUILD_THRESHOLD, MultiRowIndexSpec,
+    RecMemberDriverDesc, RecursiveGroupDriverDesc, StepExternalSpool, StepVariantDesc,
+};
 pub use scan::{
     ConcatSource, EmptySource, IndexScanSource, PaxMorselSource, SpineScanSource, ValuesSource,
 };
@@ -256,6 +259,12 @@ impl<'a> ExecContext<'a> {
     #[inline]
     pub fn max_recursion_rows(&self) -> u64 {
         self.session_settings.max_recursion_rows
+    }
+
+    /// Session `recursive_lazy_build_threshold` θ (ENG-4) in `0.0..=1.0`.
+    #[inline]
+    pub fn recursive_lazy_build_threshold(&self) -> f64 {
+        self.session_settings.recursive_lazy_build_threshold
     }
 
     #[inline]

@@ -379,6 +379,8 @@ impl SpineFactory {
             view_checkpoint_delta_bytes: 0,
             max_recursion_rounds: self.max_recursion_rounds,
             max_recursion_rows: 0,
+            recursive_lazy_build_threshold:
+                crate::exec::pipeline::DEFAULT_RECURSIVE_LAZY_BUILD_THRESHOLD,
         }
     }
 }

@@ -90,6 +90,11 @@ pub struct ExecutionConfig {
     pub max_recursion_rounds: usize,
     /// Cumulative step rows per recursive CTE (zero means unlimited).
     pub max_recursion_rows: u64,
+    /// Default `recursive_lazy_build_threshold` session setting θ in `0.0..=1.0` (ENG-4).
+    /// A recursive step joined to an indexed base table probes the index while the
+    /// cumulative frontier stays at most θ times the table's estimated row count, then
+    /// builds the hoisted hash table once. `0.0` always hashes, `1.0` always probes.
+    pub recursive_lazy_build_threshold: f64,
     /// Total RAM budget across active OLAP spills and in-memory DBSP Spine levels (default: 512 MiB).
     pub memory_limit_bytes: usize,
     /// Fraction of `memory_limit_bytes` above which global reservation pressure signals spill
@@ -127,6 +132,7 @@ impl Default for ExecutionConfig {
         Self {
             max_recursion_rounds: pipeline::DEFAULT_MAX_RECURSION_ROUNDS,
             max_recursion_rows: 0,
+            recursive_lazy_build_threshold: pipeline::DEFAULT_RECURSIVE_LAZY_BUILD_THRESHOLD,
             memory_limit_bytes: DEFAULT_MEMORY_LIMIT_BYTES,
             spill_trigger_ratio: DEFAULT_SPILL_TRIGGER_RATIO,
             spill_dir: None,
@@ -159,6 +165,12 @@ impl ExecutionConfig {
             || self.max_recursion_rows > i64::MAX as u64
         {
             return Err(Error::InvalidConfig("invalid recursion limits".into()));
+        }
+        if !(0.0..=1.0).contains(&self.recursive_lazy_build_threshold) {
+            return Err(Error::InvalidConfig(format!(
+                "exec.recursive_lazy_build_threshold must be in [0.0, 1.0], got {}",
+                self.recursive_lazy_build_threshold
+            )));
         }
         if self.memory_limit_bytes == 0 {
             return Err(Error::InvalidConfig(
@@ -216,6 +228,10 @@ pub struct ExecutionStats {
     pub spine_compactions: u64,
     pub grace_hash_builds: u64,
     pub ram_hash_builds: u64,
+    /// Adaptive recursive step rounds that probed a base-table index (ENG-4).
+    pub recursive_inlj_rounds: u64,
+    /// Adaptive recursive step rounds that probed the lazily built hash table (ENG-4).
+    pub recursive_hash_rounds: u64,
 }
 
 /// Thread-safe execution telemetry accumulator updated by parallel pipeline workers.
@@ -230,6 +246,8 @@ pub struct AtomicExecutionStats {
     spine_compactions: AtomicU64,
     grace_hash_builds: AtomicU64,
     ram_hash_builds: AtomicU64,
+    recursive_inlj_rounds: AtomicU64,
+    recursive_hash_rounds: AtomicU64,
     query_mem: Arc<QueryMemoryAccount>,
 }
 
@@ -245,6 +263,8 @@ impl Default for AtomicExecutionStats {
             spine_compactions: AtomicU64::new(0),
             grace_hash_builds: AtomicU64::new(0),
             ram_hash_builds: AtomicU64::new(0),
+            recursive_inlj_rounds: AtomicU64::new(0),
+            recursive_hash_rounds: AtomicU64::new(0),
             query_mem: Arc::new(QueryMemoryAccount::new()),
         }
     }
@@ -262,6 +282,8 @@ impl AtomicExecutionStats {
             spine_compactions: AtomicU64::new(stats.spine_compactions),
             grace_hash_builds: AtomicU64::new(stats.grace_hash_builds),
             ram_hash_builds: AtomicU64::new(stats.ram_hash_builds),
+            recursive_inlj_rounds: AtomicU64::new(stats.recursive_inlj_rounds),
+            recursive_hash_rounds: AtomicU64::new(stats.recursive_hash_rounds),
             query_mem: Arc::new(QueryMemoryAccount::new()),
         }
     }
@@ -288,6 +310,17 @@ impl AtomicExecutionStats {
             &self.grace_hash_builds
         } else {
             &self.ram_hash_builds
+        };
+        counter.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Count one adaptive recursive step round by the join mode it ran with (ENG-4).
+    #[inline]
+    pub(crate) fn record_recursive_round(&self, index_probe: bool) {
+        let counter = if index_probe {
+            &self.recursive_inlj_rounds
+        } else {
+            &self.recursive_hash_rounds
         };
         counter.fetch_add(1, Ordering::Relaxed);
     }
@@ -343,6 +376,8 @@ impl AtomicExecutionStats {
             spine_compactions: self.spine_compactions.load(Ordering::Relaxed),
             grace_hash_builds: self.grace_hash_builds.load(Ordering::Relaxed),
             ram_hash_builds: self.ram_hash_builds.load(Ordering::Relaxed),
+            recursive_inlj_rounds: self.recursive_inlj_rounds.load(Ordering::Relaxed),
+            recursive_hash_rounds: self.recursive_hash_rounds.load(Ordering::Relaxed),
         }
     }
 }
@@ -1899,6 +1934,13 @@ mod tests {
             };
             assert!(matches!(bad_ratio.validate(), Err(Error::InvalidConfig(_))));
         }
+        for theta in [-0.01, 1.01, f64::NAN] {
+            let bad_theta = ExecutionConfig {
+                recursive_lazy_build_threshold: theta,
+                ..ExecutionConfig::default()
+            };
+            assert!(matches!(bad_theta.validate(), Err(Error::InvalidConfig(_))));
+        }
 
         let bad_spine = ExecutionConfig {
             spine_mem_budget_bytes: 0,
@@ -1917,6 +1959,9 @@ mod tests {
         stats.add_bytes_spilled(1024);
         stats.inc_spill_files_created();
         stats.inc_spine_compactions();
+        stats.record_recursive_round(true);
+        stats.record_recursive_round(true);
+        stats.record_recursive_round(false);
         assert_eq!(
             stats.snapshot(),
             ExecutionStats {
@@ -1929,6 +1974,8 @@ mod tests {
                 spine_compactions: 1,
                 grace_hash_builds: 0,
                 ram_hash_builds: 0,
+                recursive_inlj_rounds: 2,
+                recursive_hash_rounds: 1,
             }
         );
     }

@@ -33,10 +33,10 @@ impl ExprFlags {
 pub(super) fn bind_query(
     db: &dyn RelationCatalog,
     query: &ast::Query,
-    keys: &CteKeys,
+    exts: &CteExtensions,
 ) -> Result<BoundQuery> {
     check_ast_query_budget(query)?;
-    let mut ctx = BinderCtx::new(db, keys);
+    let mut ctx = BinderCtx::new(db, exts);
     bind_query_ctx(&mut ctx, query, &[])
 }
 
@@ -58,79 +58,96 @@ fn bind_query_ctx_inner(
         let result = (|| -> Result<BoundQuery> {
             let mut ctes = Vec::with_capacity(with.cte_tables.len());
             if with.recursive {
-                // Pre-check duplicates and reserve every name in the WITH RECURSIVE list so self
-                // or forward references can never accidentally resolve to a catalog table or outer CTE.
-                let mut seen_names =
-                    std::collections::HashSet::with_capacity(with.cte_tables.len());
-                for cte in &with.cte_tables {
+                // Pre-check duplicates, map CTE names to ordinals, and reserve every name in the
+                // WITH RECURSIVE list so self or forward references can never accidentally resolve
+                // to a catalog table or outer CTE.
+                let m = with.cte_tables.len();
+                let mut cte_names = Vec::with_capacity(m);
+                let mut name_to_idx: HashMap<String, usize> = HashMap::with_capacity(m);
+                for (idx, cte) in with.cte_tables.iter().enumerate() {
                     let cte_name = normalize_ident(&cte.alias.name);
-                    if !seen_names.insert(cte_name.clone()) {
+                    if name_to_idx.insert(cte_name.clone(), idx).is_some() {
                         return Err(Error::SqlPlan(format!(
                             "WITH query name '{cte_name}' specified more than once"
                         )));
                     }
+                    cte_names.push(cte_name.clone());
                     ctx.cte_scopes
                         .last_mut()
                         .unwrap()
                         .insert(cte_name, CteEntry::Reserved { is_self: false });
                 }
 
-                for cte in &with.cte_tables {
-                    let cte_name = normalize_ident(&cte.alias.name);
-                    // Mark `cte_name` as the current self-probe target. Try binding normally first
-                    // so ordinary non-recursive CTEs inside `WITH RECURSIVE` (including top-level
-                    // UNIONs with GROUP BY, LIMIT, or branch widening) keep full ordinary semantics.
-                    ctx.cte_scopes
-                        .last_mut()
-                        .unwrap()
-                        .insert(cte_name.clone(), CteEntry::Reserved { is_self: true });
-                    let prev_probing = std::mem::replace(&mut ctx.probing_self_ref, true);
-                    let prev_saw = std::mem::replace(&mut ctx.saw_self_ref, false);
-                    let probe_res = bind_query_ctx(ctx, &cte.query, outer_scopes);
-                    let saw_self = std::mem::replace(&mut ctx.saw_self_ref, prev_saw);
-                    ctx.probing_self_ref = prev_probing;
+                // Build the intra-WITH dependency graph (respecting nested WITH shadowing) and
+                // partition into strongly connected components in topological dependency order.
+                let mut deps: Vec<std::collections::BTreeSet<usize>> =
+                    vec![std::collections::BTreeSet::new(); m];
+                for (idx, cte) in with.cte_tables.iter().enumerate() {
+                    let mut shadowed = std::collections::HashSet::new();
+                    collect_cte_refs_in_query(&cte.query, &name_to_idx, &mut shadowed, &mut deps[idx]);
+                }
 
-                    let (id, bound_cte_query) = match probe_res {
-                        Ok(mut bound) => {
-                            if ctx.keys.contains_key(&cte.alias.name.span.start) {
-                                return Err(Error::SqlPlan(
-                                    "USING KEY requires a recursive step".into(),
-                                ));
-                            }
-                            apply_cte_column_aliases(
-                                &cte_name,
-                                &cte.alias.columns,
-                                &mut bound.output_columns,
-                            )?;
-                            (ctx.alloc_cte_id(), bound)
+                let sccs = tarjan_scc(m, &deps);
+                for mut comp in sccs {
+                    comp.sort_unstable();
+                    let is_recursive = comp.len() > 1 || deps[comp[0]].contains(&comp[0]);
+                    if !is_recursive {
+                        let idx = comp[0];
+                        let cte = &with.cte_tables[idx];
+                        let cte_name = &cte_names[idx];
+                        let loc = cte.alias.name.span.start;
+                        if ctx.exts.keys.contains_key(&loc) {
+                            return Err(Error::SqlPlan(
+                                "USING KEY requires a recursive step".into(),
+                            ));
                         }
-                        Err(_) if saw_self => {
-                            let id = ctx.alloc_cte_id();
-                            let bound = bind_recursive_cte(ctx, id, &cte_name, cte, outer_scopes)?;
-                            (id, bound)
+                        if ctx.exts.cycles.contains_key(&loc) {
+                            return Err(Error::SqlPlan(
+                                "CYCLE clause requires a recursive CTE".into(),
+                            ));
                         }
-                        Err(e) => return Err(e),
-                    };
-
-                    let entry = CteEntry::Defined {
-                        id,
-                        columns: bound_cte_query.output_columns.clone(),
-                    };
-                    ctx.cte_scopes
-                        .last_mut()
-                        .unwrap()
-                        .insert(cte_name.clone(), entry);
-                    ctes.push(BoundCte {
-                        id,
-                        name: cte_name,
-                        query: bound_cte_query,
-                    });
+                        let mut bound = bind_query_ctx(ctx, &cte.query, outer_scopes)?;
+                        apply_cte_column_aliases(
+                            cte_name,
+                            &cte.alias.columns,
+                            &mut bound.output_columns,
+                        )?;
+                        let id = ctx.alloc_cte_id();
+                        ctx.cte_scopes.last_mut().unwrap().insert(
+                            cte_name.clone(),
+                            CteEntry::Defined {
+                                id,
+                                columns: bound.output_columns.clone(),
+                            },
+                        );
+                        ctes.push(BoundCte::NonRecursive {
+                            id,
+                            name: cte_name.clone(),
+                            query: bound,
+                        });
+                    } else {
+                        let group = bind_recursive_group(
+                            ctx,
+                            &comp,
+                            &with.cte_tables,
+                            &cte_names,
+                            &name_to_idx,
+                            outer_scopes,
+                        )?;
+                        ctes.push(BoundCte::RecursiveGroup(group));
+                    }
                 }
             } else {
                 for cte in &with.cte_tables {
                     let cte_name = normalize_ident(&cte.alias.name);
-                    if ctx.keys.contains_key(&cte.alias.name.span.start) {
+                    let loc = cte.alias.name.span.start;
+                    if ctx.exts.keys.contains_key(&loc) {
                         return Err(Error::SqlPlan("USING KEY requires WITH RECURSIVE".into()));
+                    }
+                    if ctx.exts.cycles.contains_key(&loc) {
+                        return Err(Error::SqlPlan(
+                            "CYCLE clause requires WITH RECURSIVE".into(),
+                        ));
                     }
                     if ctx.cte_scopes.last().unwrap().contains_key(&cte_name) {
                         return Err(Error::SqlPlan(format!(
@@ -152,7 +169,7 @@ fn bind_query_ctx_inner(
                         .last_mut()
                         .unwrap()
                         .insert(cte_name.clone(), entry);
-                    ctes.push(BoundCte {
+                    ctes.push(BoundCte::NonRecursive {
                         id,
                         name: cte_name,
                         query: bound_cte_query,
@@ -165,6 +182,305 @@ fn bind_query_ctx_inner(
         result
     } else {
         bind_query_body_and_tail(ctx, query, Vec::new(), outer_scopes)
+    }
+}
+
+/// Tarjan's strongly connected components algorithm.
+///
+/// Emits components in reverse topological order: if component A references component B,
+/// B is emitted before A.
+fn tarjan_scc(n: usize, deps: &[std::collections::BTreeSet<usize>]) -> Vec<Vec<usize>> {
+    struct State<'a> {
+        deps: &'a [std::collections::BTreeSet<usize>],
+        index: usize,
+        indices: Vec<Option<usize>>,
+        lowlink: Vec<usize>,
+        on_stack: Vec<bool>,
+        stack: Vec<usize>,
+        sccs: Vec<Vec<usize>>,
+    }
+
+    fn strongconnect(v: usize, st: &mut State<'_>) {
+        st.indices[v] = Some(st.index);
+        st.lowlink[v] = st.index;
+        st.index += 1;
+        st.stack.push(v);
+        st.on_stack[v] = true;
+
+        for &w in &st.deps[v] {
+            if st.indices[w].is_none() {
+                strongconnect(w, st);
+                st.lowlink[v] = st.lowlink[v].min(st.lowlink[w]);
+            } else if st.on_stack[w] {
+                st.lowlink[v] = st.lowlink[v].min(st.indices[w].unwrap());
+            }
+        }
+
+        if st.lowlink[v] == st.indices[v].unwrap() {
+            let mut comp = Vec::new();
+            while let Some(w) = st.stack.pop() {
+                st.on_stack[w] = false;
+                comp.push(w);
+                if w == v {
+                    break;
+                }
+            }
+            st.sccs.push(comp);
+        }
+    }
+
+    let mut st = State {
+        deps,
+        index: 0,
+        indices: vec![None; n],
+        lowlink: vec![0; n],
+        on_stack: vec![false; n],
+        stack: Vec::new(),
+        sccs: Vec::new(),
+    };
+    for v in 0..n {
+        if st.indices[v].is_none() {
+            strongconnect(v, &mut st);
+        }
+    }
+    st.sccs
+}
+
+fn collect_cte_refs_in_query(
+    query: &ast::Query,
+    target_names: &HashMap<String, usize>,
+    shadowed: &mut std::collections::HashSet<String>,
+    out: &mut std::collections::BTreeSet<usize>,
+) {
+    crate::stack::guarded(|| {
+        let mut added_shadows = Vec::new();
+        if let Some(with) = &query.with {
+            if with.recursive {
+                for cte in &with.cte_tables {
+                    let name = normalize_ident(&cte.alias.name);
+                    if shadowed.insert(name.clone()) {
+                        added_shadows.push(name);
+                    }
+                }
+                for cte in &with.cte_tables {
+                    collect_cte_refs_in_query(&cte.query, target_names, shadowed, out);
+                }
+            } else {
+                for cte in &with.cte_tables {
+                    collect_cte_refs_in_query(&cte.query, target_names, shadowed, out);
+                    let name = normalize_ident(&cte.alias.name);
+                    if shadowed.insert(name.clone()) {
+                        added_shadows.push(name);
+                    }
+                }
+            }
+        }
+        collect_cte_refs_in_set_expr(&query.body, target_names, shadowed, out);
+        if let Some(ob) = &query.order_by
+            && let ast::OrderByKind::Expressions(exprs) = &ob.kind
+        {
+            for o in exprs {
+                collect_cte_refs_in_expr(&o.expr, target_names, shadowed, out);
+            }
+        }
+        for name in added_shadows {
+            shadowed.remove(&name);
+        }
+    })
+}
+
+fn collect_cte_refs_in_set_expr(
+    se: &ast::SetExpr,
+    target_names: &HashMap<String, usize>,
+    shadowed: &mut std::collections::HashSet<String>,
+    out: &mut std::collections::BTreeSet<usize>,
+) {
+    crate::stack::guarded(|| match se {
+        ast::SetExpr::Select(sel) => {
+            for twj in &sel.from {
+                collect_cte_refs_in_table_factor(&twj.relation, target_names, shadowed, out);
+                for j in &twj.joins {
+                    collect_cte_refs_in_table_factor(&j.relation, target_names, shadowed, out);
+                    match &j.join_operator {
+                        ast::JoinOperator::Join(c)
+                        | ast::JoinOperator::Inner(c)
+                        | ast::JoinOperator::Left(c)
+                        | ast::JoinOperator::LeftOuter(c)
+                        | ast::JoinOperator::Right(c)
+                        | ast::JoinOperator::RightOuter(c)
+                        | ast::JoinOperator::FullOuter(c)
+                        | ast::JoinOperator::CrossJoin(c) => {
+                            if let ast::JoinConstraint::On(e) = c {
+                                collect_cte_refs_in_expr(e, target_names, shadowed, out);
+                            }
+                        }
+                        ast::JoinOperator::AsOf {
+                            match_condition,
+                            constraint,
+                        } => {
+                            collect_cte_refs_in_expr(match_condition, target_names, shadowed, out);
+                            if let ast::JoinConstraint::On(e) = constraint {
+                                collect_cte_refs_in_expr(e, target_names, shadowed, out);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            if let Some(sel_expr) = &sel.selection {
+                collect_cte_refs_in_expr(sel_expr, target_names, shadowed, out);
+            }
+            for item in &sel.projection {
+                match item {
+                    ast::SelectItem::UnnamedExpr(e) | ast::SelectItem::ExprWithAlias { expr: e, .. } => {
+                        collect_cte_refs_in_expr(e, target_names, shadowed, out);
+                    }
+                    _ => {}
+                }
+            }
+            if let ast::GroupByExpr::Expressions(exprs, _) = &sel.group_by {
+                for e in exprs {
+                    collect_cte_refs_in_expr(e, target_names, shadowed, out);
+                }
+            }
+            if let Some(having) = &sel.having {
+                collect_cte_refs_in_expr(having, target_names, shadowed, out);
+            }
+        }
+        ast::SetExpr::SetOperation { left, right, .. } => {
+            collect_cte_refs_in_set_expr(left, target_names, shadowed, out);
+            collect_cte_refs_in_set_expr(right, target_names, shadowed, out);
+        }
+        ast::SetExpr::Values(vals) => {
+            for row in &vals.rows {
+                for e in &row.content {
+                    collect_cte_refs_in_expr(e, target_names, shadowed, out);
+                }
+            }
+        }
+        ast::SetExpr::Query(q) => collect_cte_refs_in_query(q, target_names, shadowed, out),
+        _ => {}
+    })
+}
+
+fn collect_cte_refs_in_table_factor(
+    factor: &ast::TableFactor,
+    target_names: &HashMap<String, usize>,
+    shadowed: &mut std::collections::HashSet<String>,
+    out: &mut std::collections::BTreeSet<usize>,
+) {
+    match factor {
+        ast::TableFactor::Table { name, args, .. } => {
+            if let Some(tf_args) = args {
+                for arg in &tf_args.args {
+                    if let ast::FunctionArg::Unnamed(ast::FunctionArgExpr::Expr(e))
+                    | ast::FunctionArg::Named {
+                        arg: ast::FunctionArgExpr::Expr(e),
+                        ..
+                    } = arg
+                    {
+                        collect_cte_refs_in_expr(e, target_names, shadowed, out);
+                    }
+                }
+                return;
+            }
+            let is_single = name.0.len() == 1;
+            let is_recurring = name.0.len() == 2
+                && name.0[0].as_ident().is_some_and(|i| {
+                    i.quote_style.is_none() && i.value.eq_ignore_ascii_case("recurring")
+                });
+            if (is_single || is_recurring)
+                && let Ok(tname) = normalize_object_name(name)
+                && !shadowed.contains(&tname)
+                && let Some(&idx) = target_names.get(&tname)
+            {
+                out.insert(idx);
+            }
+        }
+        ast::TableFactor::Derived { subquery, .. } => {
+            collect_cte_refs_in_query(subquery, target_names, shadowed, out);
+        }
+        ast::TableFactor::Function { args, .. } => {
+            for arg in args {
+                if let ast::FunctionArg::Unnamed(ast::FunctionArgExpr::Expr(e))
+                | ast::FunctionArg::Named {
+                    arg: ast::FunctionArgExpr::Expr(e),
+                    ..
+                } = arg
+                {
+                    collect_cte_refs_in_expr(e, target_names, shadowed, out);
+                }
+            }
+        }
+        ast::TableFactor::UNNEST { array_exprs, .. } => {
+            for e in array_exprs {
+                collect_cte_refs_in_expr(e, target_names, shadowed, out);
+            }
+        }
+        ast::TableFactor::NestedJoin {
+            table_with_joins, ..
+        } => {
+            collect_cte_refs_in_table_factor(&table_with_joins.relation, target_names, shadowed, out);
+            for j in &table_with_joins.joins {
+                collect_cte_refs_in_table_factor(&j.relation, target_names, shadowed, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn collect_cte_refs_in_expr(
+    root: &AstExpr,
+    target_names: &HashMap<String, usize>,
+    shadowed: &mut std::collections::HashSet<String>,
+    out: &mut std::collections::BTreeSet<usize>,
+) {
+    let mut stack = vec![root];
+    while let Some(expr) = stack.pop() {
+        match expr {
+            AstExpr::Subquery(q) | AstExpr::Exists { subquery: q, .. } => {
+                collect_cte_refs_in_query(q, target_names, shadowed, out);
+            }
+            AstExpr::In { expr, target, .. } => {
+                stack.push(expr);
+                match target {
+                    ast::InTarget::Subquery(q) => {
+                        collect_cte_refs_in_query(q, target_names, shadowed, out);
+                    }
+                    ast::InTarget::List(list) => {
+                        for item in list {
+                            stack.push(item);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            AstExpr::Function(f) => {
+                if let ast::FunctionArguments::Subquery(q) = &f.args {
+                    collect_cte_refs_in_query(q, target_names, shadowed, out);
+                } else {
+                    push_ast_function_children(f, &mut stack);
+                }
+                if let Some(ast::WindowType::WindowSpec(spec)) = &f.over {
+                    for p in &spec.partition_by {
+                        stack.push(p);
+                    }
+                    for o in &spec.order_by {
+                        stack.push(&o.expr);
+                    }
+                }
+            }
+            AstExpr::Array(arr) => {
+                for e in &arr.elem {
+                    stack.push(e);
+                }
+            }
+            AstExpr::AnyOp { left, right, .. } | AstExpr::AllOp { left, right, .. } => {
+                stack.push(left);
+                stack.push(right);
+            }
+            other => push_ast_expr_children(other, &mut stack),
+        }
     }
 }
 
@@ -208,106 +524,516 @@ fn is_lossless_recursive_coercion(step_ty: DataType, anchor_ty: DataType) -> boo
     )
 }
 
-fn bind_recursive_cte(
-    ctx: &mut BinderCtx<'_>,
-    id: CteId,
+fn bind_cycle_spec(
     cte_name: &str,
-    cte: &ast::Cte,
+    spec: &CteCycleSpec,
+    base_cols: &[ColumnMeta],
+) -> Result<BoundCycleSpec> {
+    let mut matching = base_cols
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| c.name == spec.col);
+    let Some((col_idx, col_meta)) = matching.next() else {
+        return Err(Error::SqlPlan(format!(
+            "CYCLE column '{}' not found in recursive CTE '{cte_name}'",
+            spec.col
+        )));
+    };
+    if matching.next().is_some() {
+        return Err(Error::SqlPlan(format!(
+            "ambiguous CYCLE column '{}' in recursive CTE '{cte_name}'",
+            spec.col
+        )));
+    }
+    if spec.mark_col == spec.path_col {
+        return Err(Error::SqlPlan(format!(
+            "CYCLE mark column '{}' and path column '{}' must be distinct",
+            spec.mark_col, spec.path_col
+        )));
+    }
+    for existing in base_cols {
+        if existing.name == spec.mark_col {
+            return Err(Error::SqlPlan(format!(
+                "CYCLE mark column '{}' conflicts with existing column of '{cte_name}'",
+                spec.mark_col
+            )));
+        }
+        if existing.name == spec.path_col {
+            return Err(Error::SqlPlan(format!(
+                "CYCLE path column '{}' conflicts with existing column of '{cte_name}'",
+                spec.path_col
+            )));
+        }
+    }
+    let path_type = DataType::list_of(col_meta.data_type)?;
+    let (mark_val, default_val, mark_type) = match (&spec.mark_val, &spec.default_val) {
+        (None, None) => (Value::Bool(true), Value::Bool(false), DataType::Bool),
+        (Some(mark_ast), Some(def_ast)) => {
+            let mark_expr = bind_expr_no_scope(mark_ast)?;
+            let def_expr = bind_expr_no_scope(def_ast)?;
+            if mark_expr.has_params() || def_expr.has_params() {
+                return Err(Error::SqlPlan(
+                    "CYCLE TO / DEFAULT values must be constants without parameters".into(),
+                ));
+            }
+            let raw_mark = eval_expr(&mark_expr, &[], &[])?;
+            let raw_def = eval_expr(&def_expr, &[], &[])?;
+            if matches!(raw_mark, Value::Null) || matches!(raw_def, Value::Null) {
+                return Err(Error::SqlPlan(
+                    "CYCLE mark and default values cannot be NULL".into(),
+                ));
+            }
+            let mark_ty = unify_branch_types([value_data_type(&raw_mark), value_data_type(&raw_def)])
+                .ok_or_else(|| {
+                    Error::SqlPlan(format!(
+                        "CYCLE mark value type {} and default value type {} are incompatible",
+                        raw_mark.type_name(),
+                        raw_def.type_name()
+                    ))
+                })?;
+            let coerced_mark = coerce_value(raw_mark, mark_ty)?;
+            let coerced_def = coerce_value(raw_def, mark_ty)?;
+            if matches!(
+                crate::sql::expr::sql_compare(&coerced_mark, &coerced_def)?,
+                Some(std::cmp::Ordering::Equal)
+            ) {
+                return Err(Error::SqlPlan(
+                    "CYCLE mark and default values must be distinct".into(),
+                ));
+            }
+            (coerced_mark, coerced_def, mark_ty)
+        }
+        _ => unreachable!("preprocess enforces TO and DEFAULT appear together"),
+    };
+    Ok(BoundCycleSpec {
+        col_idx,
+        mark_col: spec.mark_col.clone(),
+        mark_val,
+        default_val,
+        mark_type,
+        path_col: spec.path_col.clone(),
+        path_type,
+    })
+}
+
+fn bind_recursive_group(
+    ctx: &mut BinderCtx<'_>,
+    comp: &[usize],
+    with_ctes: &[ast::Cte],
+    cte_names: &[String],
+    name_to_idx: &HashMap<String, usize>,
     outer_scopes: &[&Scope<'_>],
-) -> Result<BoundQuery> {
-    if cte.query.with.is_some() {
-        return Err(Error::SqlPlan(format!(
-            "recursive CTE '{cte_name}' cannot have a nested WITH clause on the recursive union itself"
-        )));
-    }
-    if cte.query.order_by.is_some() || cte.query.limit_clause.is_some() {
-        return Err(Error::SqlPlan(format!(
-            "ORDER BY / LIMIT / OFFSET on recursive CTE '{cte_name}' is not supported"
-        )));
-    }
+) -> Result<BoundRecursiveGroup> {
     use crate::sql::ir::RecursiveMode;
-    let key = ctx.keys.get(&cte.alias.name.span.start).cloned();
-    let mut branches = Vec::new();
-    let mut body = cte.query.body.as_ref();
-    let mut quantifier = None;
-    while let ast::SetExpr::SetOperation {
-        op: ast::SetOperator::Union,
-        set_quantifier,
-        left,
-        right,
-    } = body
-    {
-        let distinct = match set_quantifier {
-            ast::SetQuantifier::All => false,
-            ast::SetQuantifier::None | ast::SetQuantifier::Distinct => true,
-            other => {
+
+    let is_mutual = comp.len() > 1;
+    let group_idx_set: std::collections::BTreeSet<usize> = comp.iter().copied().collect();
+    let member_ids: Vec<CteId> = comp.iter().map(|_| ctx.alloc_cte_id()).collect();
+    let group_id_set: std::collections::BTreeSet<CteId> = member_ids.iter().copied().collect();
+
+    struct MemberRaw<'a> {
+        id: CteId,
+        name: String,
+        cte: &'a ast::Cte,
+        key_spec: Option<CteKeySpec>,
+        cycle_spec: Option<CteCycleSpec>,
+        anchor_asts: Vec<&'a ast::SetExpr>,
+        step_asts: Vec<&'a ast::SetExpr>,
+    }
+
+    let mut raw_members: Vec<MemberRaw<'_>> = Vec::with_capacity(comp.len());
+    let mut group_quantifier: Option<bool> = None;
+    let mut total_anchors = 0usize;
+
+    for (&with_idx, &id) in comp.iter().zip(&member_ids) {
+        let cte = &with_ctes[with_idx];
+        let cte_name = &cte_names[with_idx];
+        let loc = cte.alias.name.span.start;
+        let key_spec = ctx.exts.keys.get(&loc).cloned();
+        let cycle_spec = ctx.exts.cycles.get(&loc).cloned();
+
+        if is_mutual && key_spec.is_some() {
+            return Err(Error::SqlPlan(format!(
+                "USING KEY is not supported in mutually recursive CTE '{cte_name}'"
+            )));
+        }
+        if is_mutual && cycle_spec.is_some() {
+            return Err(Error::SqlPlan(format!(
+                "CYCLE clause is not supported on mutually recursive CTE '{cte_name}'"
+            )));
+        }
+        if key_spec.is_some() && cycle_spec.is_some() {
+            return Err(Error::SqlPlan(format!(
+                "CYCLE clause is not supported with USING KEY on recursive CTE '{cte_name}'"
+            )));
+        }
+        if cte.query.with.is_some() {
+            return Err(Error::SqlPlan(format!(
+                "recursive CTE '{cte_name}' cannot have a nested WITH clause on the recursive union itself"
+            )));
+        }
+        if cte.query.order_by.is_some() || cte.query.limit_clause.is_some() {
+            return Err(Error::SqlPlan(format!(
+                "ORDER BY / LIMIT / OFFSET on recursive CTE '{cte_name}' is not supported"
+            )));
+        }
+
+        let mut branches = Vec::new();
+        let mut body = cte.query.body.as_ref();
+        while let ast::SetExpr::SetOperation {
+            op: ast::SetOperator::Union,
+            set_quantifier,
+            left,
+            right,
+        } = body
+        {
+            let distinct = match set_quantifier {
+                ast::SetQuantifier::All => false,
+                ast::SetQuantifier::None | ast::SetQuantifier::Distinct => true,
+                other => {
+                    return Err(Error::SqlPlan(format!(
+                        "unsupported recursive quantifier {other}"
+                    )));
+                }
+            };
+            if key_spec.is_none()
+                && group_quantifier
+                    .replace(distinct)
+                    .is_some_and(|prev| prev != distinct)
+            {
+                return Err(Error::SqlPlan(
+                    "cannot mix UNION and UNION ALL in a recursive CTE or group".into(),
+                ));
+            }
+            branches.push(right.as_ref());
+            body = left;
+        }
+        branches.push(body);
+        branches.reverse();
+
+        let mut anchor_asts = Vec::new();
+        let mut step_asts = Vec::new();
+        for br in branches {
+            let mut refs = std::collections::BTreeSet::new();
+            let mut shadowed = std::collections::HashSet::new();
+            collect_cte_refs_in_set_expr(br, name_to_idx, &mut shadowed, &mut refs);
+            if refs.iter().any(|r| group_idx_set.contains(r)) {
+                step_asts.push(br);
+            } else {
+                anchor_asts.push(br);
+            }
+        }
+        if !is_mutual && anchor_asts.is_empty() {
+            return Err(Error::SqlPlan(format!(
+                "recursive CTE '{cte_name}' requires an anchor UNION [ALL] step"
+            )));
+        }
+        if step_asts.is_empty() {
+            return Err(Error::SqlPlan(format!(
+                "recursive CTE '{cte_name}' requires at least one recursive step branch"
+            )));
+        }
+        total_anchors += anchor_asts.len();
+        raw_members.push(MemberRaw {
+            id,
+            name: cte_name.clone(),
+            cte,
+            key_spec,
+            cycle_spec,
+            anchor_asts,
+            step_asts,
+        });
+    }
+
+    if total_anchors == 0 {
+        return Err(Error::SqlPlan(
+            "recursive group requires at least one anchor branch".into(),
+        ));
+    }
+
+    // Default quantifier for a mutual group where every member with >1 branch was omitted:
+    // if any member had UNION / UNION ALL, use that; otherwise UNION (set semantics).
+    let distinct = group_quantifier.unwrap_or(true);
+
+    // Step 1: Bind anchors for every member that has anchor branches and freeze their column types.
+    let mut bound_anchors: Vec<Vec<BoundSetExpr>> = vec![Vec::new(); raw_members.len()];
+    let mut frozen_base_cols: Vec<Option<Vec<ColumnMeta>>> = vec![None; raw_members.len()];
+    let mut modes: Vec<Option<RecursiveMode>> = vec![None; raw_members.len()];
+    let mut bound_cycles: Vec<Option<BoundCycleSpec>> = vec![None; raw_members.len()];
+
+    for (mi, rm) in raw_members.iter().enumerate() {
+        if rm.anchor_asts.is_empty() {
+            continue;
+        }
+        let mut anchors = Vec::with_capacity(rm.anchor_asts.len());
+        for anchor_ast in &rm.anchor_asts {
+            let bound = bind_set_expr(ctx, anchor_ast, outer_scopes)?;
+            if bound.references_outer_ge(1) {
                 return Err(Error::SqlPlan(format!(
-                    "unsupported recursive quantifier {other}"
+                    "correlated outer references are not supported in recursive CTE '{}'",
+                    rm.name
                 )));
             }
-        };
-        if quantifier
-            .replace(distinct)
-            .is_some_and(|prev| prev != distinct)
-            && key.is_none()
-        {
-            return Err(Error::SqlPlan(
-                "cannot mix UNION and UNION ALL in a recursive CTE".into(),
-            ));
+            anchors.push(bound);
         }
-        branches.push(right.as_ref());
-        body = left;
-    }
-    let distinct = quantifier.ok_or_else(|| {
-        Error::SqlPlan(format!(
-            "recursive CTE '{cte_name}' requires an anchor UNION [ALL] step"
-        ))
-    })?;
-    branches.push(body);
-
-    // Probe each branch in the real lexical scope. This respects shadowing and
-    // subqueries, unlike looking for a table name in the unbound syntax tree.
-    let mut anchors = Vec::new();
-    let mut steps = Vec::new();
-    for branch in branches.into_iter().rev() {
-        let prev_probing = std::mem::replace(&mut ctx.probing_self_ref, true);
-        let prev_saw = std::mem::replace(&mut ctx.saw_self_ref, false);
-        let probe = bind_set_expr(ctx, branch, outer_scopes);
-        let saw_self = std::mem::replace(&mut ctx.saw_self_ref, prev_saw);
-        ctx.probing_self_ref = prev_probing;
-        if saw_self {
-            steps.push(branch);
-        } else {
-            anchors.push(probe?);
+        let (mut cols, untyped) = unify_branch_metadata(&anchors, &rm.name)?;
+        apply_cte_column_aliases(&rm.name, &rm.cte.alias.columns, &mut cols)?;
+        for (i, (&is_untyped, col)) in untyped.iter().zip(cols.iter()).enumerate() {
+            if is_untyped {
+                return Err(Error::SqlPlan(format!(
+                    "recursive CTE '{}' column {} ('{}') has an untyped NULL or parameter in the anchor term; add an explicit CAST",
+                    rm.name,
+                    i + 1,
+                    col.name
+                )));
+            }
         }
-    }
-    let bound_anchor = union_branches(anchors)?;
-    if bound_anchor.references_outer_ge(1) {
-        return Err(Error::SqlPlan(format!(
-            "correlated outer references are not supported in recursive CTE '{cte_name}'"
-        )));
+        let mode = build_member_mode(rm.key_spec.as_ref(), &cols, distinct)?;
+        let cycle = rm
+            .cycle_spec
+            .as_ref()
+            .map(|c| bind_cycle_spec(&rm.name, c, &cols))
+            .transpose()?;
+        let feedback_cols = cols
+            .iter()
+            .map(|c| ColumnMeta::new(c.name.clone(), c.data_type, true))
+            .collect();
+        ctx.cte_scopes.last_mut().unwrap().insert(
+            rm.name.clone(),
+            CteEntry::SelfRef {
+                id: rm.id,
+                columns: feedback_cols,
+                keyed: mode.is_keyed(),
+            },
+        );
+        bound_anchors[mi] = anchors;
+        frozen_base_cols[mi] = Some(cols);
+        modes[mi] = Some(mode);
+        bound_cycles[mi] = cycle;
     }
 
-    let mut anchor_cols = bound_anchor.output_columns().to_vec();
-    apply_cte_column_aliases(cte_name, &cte.alias.columns, &mut anchor_cols)?;
-    let anchor_untyped = set_expr_untyped_nulls(&bound_anchor);
-    for (i, (&untyped, col)) in anchor_untyped.iter().zip(anchor_cols.iter()).enumerate() {
-        if untyped {
+    // Step 2: Iteratively resolve types for mutual-recursion members without anchors by binding
+    // any step branch whose group references are all already frozen.
+    let mut frozen_with_indices: std::collections::BTreeSet<usize> = comp
+        .iter()
+        .enumerate()
+        .filter_map(|(mi, &with_idx)| frozen_base_cols[mi].is_some().then_some(with_idx))
+        .collect();
+    loop {
+        let mut progress = false;
+        for (mi, rm) in raw_members.iter().enumerate() {
+            if frozen_base_cols[mi].is_some() {
+                continue;
+            }
+            let mut ready_branches = Vec::new();
+            for step_ast in &rm.step_asts {
+                let mut refs = std::collections::BTreeSet::new();
+                let mut shadowed = std::collections::HashSet::new();
+                collect_cte_refs_in_set_expr(step_ast, name_to_idx, &mut shadowed, &mut refs);
+                let all_group_refs_frozen = refs
+                    .iter()
+                    .filter(|r| group_idx_set.contains(r))
+                    .all(|r| frozen_with_indices.contains(r));
+                if all_group_refs_frozen {
+                    ready_branches.push(bind_set_expr(ctx, step_ast, outer_scopes)?);
+                }
+            }
+            if ready_branches.is_empty() {
+                continue;
+            }
+            let (mut cols, untyped) = unify_branch_metadata(&ready_branches, &rm.name)?;
+            apply_cte_column_aliases(&rm.name, &rm.cte.alias.columns, &mut cols)?;
+            for (i, (&is_untyped, col)) in untyped.iter().zip(cols.iter()).enumerate() {
+                if is_untyped {
+                    return Err(Error::SqlPlan(format!(
+                        "recursive CTE '{}' column {} ('{}') has an untyped NULL or parameter; add an explicit CAST",
+                        rm.name,
+                        i + 1,
+                        col.name
+                    )));
+                }
+            }
+            let mode = RecursiveMode::Fixpoint { distinct };
+            let feedback_cols = cols
+                .iter()
+                .map(|c| ColumnMeta::new(c.name.clone(), c.data_type, true))
+                .collect();
+            ctx.cte_scopes.last_mut().unwrap().insert(
+                rm.name.clone(),
+                CteEntry::SelfRef {
+                    id: rm.id,
+                    columns: feedback_cols,
+                    keyed: false,
+                },
+            );
+            frozen_base_cols[mi] = Some(cols);
+            modes[mi] = Some(mode);
+            frozen_with_indices.insert(comp[mi]);
+            progress = true;
+        }
+        if !progress {
+            break;
+        }
+    }
+
+    for (mi, rm) in raw_members.iter().enumerate() {
+        if frozen_base_cols[mi].is_none() {
             return Err(Error::SqlPlan(format!(
-                "recursive CTE '{cte_name}' column {} ('{}') has an untyped NULL or parameter in the anchor term; add an explicit CAST",
-                i + 1,
-                col.name
+                "cannot infer column types for mutually recursive CTE '{}' without an anchor term",
+                rm.name
             )));
         }
     }
 
-    let mode = if let Some(key) = key {
+    // Step 3: Bind and validate every step branch for every member in the group.
+    let mut members = Vec::with_capacity(raw_members.len());
+    for (mi, rm) in raw_members.into_iter().enumerate() {
+        let base_cols = frozen_base_cols[mi].take().unwrap();
+        let mode = modes[mi].take().unwrap();
+        let cycle = bound_cycles[mi].take();
+        let anchors = std::mem::take(&mut bound_anchors[mi]);
+        let mut output_columns = base_cols.clone();
+        let mut bound_steps = Vec::with_capacity(rm.step_asts.len());
+
+        for step_ast in rm.step_asts {
+            let mut branch = bind_set_expr(ctx, step_ast, outer_scopes)?;
+            if branch.references_outer_ge(1) {
+                return Err(Error::SqlPlan(format!(
+                    "correlated feedback is not supported in recursive CTE '{}'",
+                    rm.name
+                )));
+            }
+            if !mode.is_keyed() {
+                let ref_count = validate_recursive_step_set_expr(
+                    &mut branch,
+                    &group_id_set,
+                    &rm.name,
+                    distinct,
+                )?;
+                if ref_count == 0 {
+                    return Err(Error::SqlPlan(format!(
+                        "recursive step branch of '{}' must reference a recursive group member",
+                        rm.name
+                    )));
+                }
+                if !distinct && ref_count > 1 {
+                    return Err(Error::SqlPlan(format!(
+                        "non-linear recursion in '{}' is not supported under UNION ALL",
+                        rm.name
+                    )));
+                }
+                if cycle.is_some() && ref_count > 1 {
+                    return Err(Error::SqlPlan(format!(
+                        "CYCLE clause is not supported on non-linear recursive CTE '{}'",
+                        rm.name
+                    )));
+                }
+            }
+            if branch.output_columns().len() != base_cols.len() {
+                return Err(Error::SqlPlan(format!(
+                    "recursive CTE '{}' branches must have the same number of columns",
+                    rm.name
+                )));
+            }
+            for (i, (col, untyped)) in branch
+                .output_columns()
+                .iter()
+                .zip(set_expr_untyped_nulls(&branch))
+                .enumerate()
+            {
+                let out = &mut output_columns[i];
+                if !untyped && !is_lossless_recursive_coercion(col.data_type, out.data_type) {
+                    return Err(Error::SqlPlan(format!(
+                        "recursive CTE '{}' column {} ('{}') freezes type {} and cannot losslessly coerce recursive term type {}; add an explicit CAST",
+                        rm.name,
+                        i + 1,
+                        out.name,
+                        out.data_type.name(),
+                        col.data_type.name()
+                    )));
+                }
+                out.nullable |= col.nullable || untyped;
+            }
+            bound_steps.push(branch);
+        }
+
+        if let Some(ref c) = cycle {
+            output_columns.push(ColumnMeta::new(c.mark_col.clone(), c.mark_type, false));
+            output_columns.push(ColumnMeta::new(c.path_col.clone(), c.path_type, false));
+        }
+
+        members.push(BoundRecursiveMember {
+            id: rm.id,
+            name: rm.name,
+            mode,
+            anchors,
+            steps: bound_steps,
+            cycle,
+            output_columns,
+        });
+    }
+
+    // Step 4: Expose all completed group members in the enclosing CTE scope.
+    for m in &members {
+        ctx.cte_scopes.last_mut().unwrap().insert(
+            m.name.clone(),
+            CteEntry::Defined {
+                id: m.id,
+                columns: m.output_columns.clone(),
+            },
+        );
+    }
+
+    Ok(BoundRecursiveGroup { members })
+}
+
+fn unify_branch_metadata(
+    branches: &[BoundSetExpr],
+    cte_name: &str,
+) -> Result<(Vec<ColumnMeta>, Vec<bool>)> {
+    let first = branches
+        .first()
+        .ok_or_else(|| Error::SqlPlan(format!("recursive CTE '{cte_name}' has no branches")))?;
+    let mut cols = first.output_columns().to_vec();
+    let mut untyped = set_expr_untyped_nulls(first);
+    for br in &branches[1..] {
+        let br_cols = br.output_columns();
+        if br_cols.len() != cols.len() {
+            return Err(Error::SqlPlan(format!(
+                "recursive CTE '{cte_name}' branches must have the same number of columns ({} vs {})",
+                cols.len(),
+                br_cols.len()
+            )));
+        }
+        let br_untyped = set_expr_untyped_nulls(br);
+        for i in 0..cols.len() {
+            let ty = unify_column_types(
+                cols[i].data_type,
+                untyped[i],
+                br_cols[i].data_type,
+                br_untyped[i],
+                &format!("recursive CTE '{cte_name}' column {}", i + 1),
+            )?;
+            cols[i].data_type = ty;
+            cols[i].nullable |= br_cols[i].nullable;
+            untyped[i] &= br_untyped[i];
+        }
+    }
+    Ok((cols, untyped))
+}
+
+fn build_member_mode(
+    key: Option<&CteKeySpec>,
+    anchor_cols: &[ColumnMeta],
+    distinct: bool,
+) -> Result<crate::sql::ir::RecursiveMode> {
+    if let Some(key) = key {
         let mut key_col_indices = Vec::new();
-        for name in key.key_cols {
+        for name in &key.key_cols {
             let mut matching = anchor_cols
                 .iter()
                 .enumerate()
-                .filter(|(_, c)| c.name == name);
+                .filter(|(_, c)| &c.name == name);
             let Some((idx, _)) = matching.next() else {
                 return Err(Error::SqlPlan(format!("unknown USING KEY column '{name}'")));
             };
@@ -318,84 +1044,16 @@ fn bind_recursive_cte(
             }
             key_col_indices.push(idx);
         }
-        RecursiveMode::Keyed {
+        Ok(crate::sql::ir::RecursiveMode::Keyed {
             key_col_indices,
             keep_unchanged: key.keep_unchanged,
-        }
+        })
     } else {
-        RecursiveMode::Fixpoint { distinct }
-    };
-    let feedback_cols = anchor_cols
-        .iter()
-        .map(|c| ColumnMeta::new(c.name.clone(), c.data_type, true))
-        .collect();
-    ctx.cte_scopes.last_mut().unwrap().insert(
-        cte_name.to_string(),
-        CteEntry::SelfRef {
-            id,
-            columns: feedback_cols,
-            keyed: mode.is_keyed(),
-        },
-    );
-    let mut output_columns = anchor_cols.clone();
-    let mut bound_steps = Vec::new();
-    for step in steps {
-        let mut branch = bind_set_expr(ctx, step, outer_scopes)?;
-        if branch.references_outer_ge(1) {
-            return Err(Error::SqlPlan(format!(
-                "correlated feedback is not supported in recursive CTE '{cte_name}'"
-            )));
-        }
-        if !mode.is_keyed()
-            && validate_recursive_step_set_expr(&mut branch, id, cte_name, distinct)? != 1
-        {
-            return Err(Error::SqlPlan(format!(
-                "each recursive branch must reference '{cte_name}' exactly once"
-            )));
-        }
-        if branch.output_columns().len() != anchor_cols.len() {
-            return Err(Error::SqlPlan(format!(
-                "recursive CTE '{cte_name}' branches must have the same number of columns"
-            )));
-        }
-        for (i, (col, untyped)) in branch
-            .output_columns()
-            .iter()
-            .zip(set_expr_untyped_nulls(&branch))
-            .enumerate()
-        {
-            let out = &mut output_columns[i];
-            if !untyped && !is_lossless_recursive_coercion(col.data_type, out.data_type) {
-                return Err(Error::SqlPlan(format!(
-                    "recursive CTE '{cte_name}' column {} ('{}') freezes type {} from the anchor and cannot losslessly coerce recursive term type {}; add an explicit CAST",
-                    i + 1,
-                    out.name,
-                    out.data_type.name(),
-                    col.data_type.name()
-                )));
-            }
-            out.nullable |= col.nullable || untyped;
-        }
-        bound_steps.push(branch);
+        Ok(crate::sql::ir::RecursiveMode::Fixpoint { distinct })
     }
-    let bound_step = union_branches(bound_steps)?;
-    Ok(BoundQuery {
-        ctes: Vec::new(),
-        body: BoundSetExpr::Recursive {
-            cte_id: id,
-            mode,
-            base: Box::new(bound_anchor),
-            step: Box::new(bound_step),
-            output_columns: output_columns.clone(),
-        },
-        order_by: Vec::new(),
-        limit: None,
-        offset: None,
-        output_columns,
-    })
 }
 
-fn expr_refs_recursive_self(expr: &HirExpr, cte_id: CteId) -> bool {
+fn expr_refs_recursive_group(expr: &HirExpr, group_ids: &std::collections::BTreeSet<CteId>) -> bool {
     match expr {
         HirExpr::ColumnRef { .. }
         | HirExpr::Param { .. }
@@ -404,30 +1062,32 @@ fn expr_refs_recursive_self(expr: &HirExpr, cte_id: CteId) -> bool {
         HirExpr::Unary { expr, .. }
         | HirExpr::IsNull(expr)
         | HirExpr::IsNotNull(expr)
-        | HirExpr::Cast { expr, .. } => expr_refs_recursive_self(expr, cte_id),
+        | HirExpr::Cast { expr, .. } => expr_refs_recursive_group(expr, group_ids),
         HirExpr::Binary {
             left,
             op: op @ (BinaryOp::And | BinaryOp::Or),
             right,
         } => collect_hir_chain(left, right, *op)
             .into_iter()
-            .any(|e| expr_refs_recursive_self(e, cte_id)),
+            .any(|e| expr_refs_recursive_group(e, group_ids)),
         HirExpr::Binary { left, right, .. } => {
-            expr_refs_recursive_self(left, cte_id) || expr_refs_recursive_self(right, cte_id)
+            expr_refs_recursive_group(left, group_ids)
+                || expr_refs_recursive_group(right, group_ids)
         }
         HirExpr::Between {
             expr, low, high, ..
         } => {
-            expr_refs_recursive_self(expr, cte_id)
-                || expr_refs_recursive_self(low, cte_id)
-                || expr_refs_recursive_self(high, cte_id)
+            expr_refs_recursive_group(expr, group_ids)
+                || expr_refs_recursive_group(low, group_ids)
+                || expr_refs_recursive_group(high, group_ids)
         }
         HirExpr::InList { expr, list, .. } => {
-            expr_refs_recursive_self(expr, cte_id)
-                || list.iter().any(|e| expr_refs_recursive_self(e, cte_id))
+            expr_refs_recursive_group(expr, group_ids)
+                || list.iter().any(|e| expr_refs_recursive_group(e, group_ids))
         }
         HirExpr::Like { expr, pattern, .. } => {
-            expr_refs_recursive_self(expr, cte_id) || expr_refs_recursive_self(pattern, cte_id)
+            expr_refs_recursive_group(expr, group_ids)
+                || expr_refs_recursive_group(pattern, group_ids)
         }
         HirExpr::Case {
             operand,
@@ -436,57 +1096,85 @@ fn expr_refs_recursive_self(expr: &HirExpr, cte_id: CteId) -> bool {
         } => {
             operand
                 .as_deref()
-                .is_some_and(|e| expr_refs_recursive_self(e, cte_id))
+                .is_some_and(|e| expr_refs_recursive_group(e, group_ids))
                 || when_then.iter().any(|(w, t)| {
-                    expr_refs_recursive_self(w, cte_id) || expr_refs_recursive_self(t, cte_id)
+                    expr_refs_recursive_group(w, group_ids)
+                        || expr_refs_recursive_group(t, group_ids)
                 })
                 || else_expr
                     .as_deref()
-                    .is_some_and(|e| expr_refs_recursive_self(e, cte_id))
+                    .is_some_and(|e| expr_refs_recursive_group(e, group_ids))
         }
         HirExpr::ScalarFunc { args, .. } => {
-            args.iter().any(|a| expr_refs_recursive_self(a, cte_id))
+            args.iter().any(|a| expr_refs_recursive_group(a, group_ids))
         }
         HirExpr::ScalarSubquery(q) | HirExpr::Exists { subquery: q, .. } => {
-            query_refs_recursive_self(q, cte_id)
+            query_refs_recursive_group(q, group_ids)
         }
         HirExpr::InSubquery { expr, subquery, .. } => {
-            expr_refs_recursive_self(expr, cte_id) || query_refs_recursive_self(subquery, cte_id)
+            expr_refs_recursive_group(expr, group_ids)
+                || query_refs_recursive_group(subquery, group_ids)
         }
         HirExpr::Window(w) => {
-            w.args.iter().any(|a| expr_refs_recursive_self(a, cte_id))
+            w.args
+                .iter()
+                .any(|a| expr_refs_recursive_group(a, group_ids))
                 || w.partition_by
                     .iter()
-                    .any(|p| expr_refs_recursive_self(p, cte_id))
+                    .any(|p| expr_refs_recursive_group(p, group_ids))
                 || w.order_by
                     .iter()
-                    .any(|o| expr_refs_recursive_self(&o.expr, cte_id))
+                    .any(|o| expr_refs_recursive_group(&o.expr, group_ids))
         }
     }
 }
 
-fn query_refs_recursive_self(q: &BoundQuery, cte_id: CteId) -> bool {
-    q.ctes
-        .iter()
-        .any(|c| query_refs_recursive_self(&c.query, cte_id))
-        || set_expr_refs_recursive_self(&q.body, cte_id)
-        || q.order_by
-            .iter()
-            .any(|o| expr_refs_recursive_self(&o.expr, cte_id))
+fn cte_refs_recursive_group(cte: &BoundCte, group_ids: &std::collections::BTreeSet<CteId>) -> bool {
+    match cte {
+        BoundCte::NonRecursive { query, .. } => query_refs_recursive_group(query, group_ids),
+        BoundCte::RecursiveGroup(group) => group.members.iter().any(|m| {
+            m.anchors
+                .iter()
+                .any(|a| set_expr_refs_recursive_group(a, group_ids))
+                || m.steps
+                    .iter()
+                    .any(|s| set_expr_refs_recursive_group(s, group_ids))
+        }),
+    }
 }
 
-fn set_expr_refs_recursive_self(se: &BoundSetExpr, cte_id: CteId) -> bool {
+fn query_refs_recursive_group(
+    q: &BoundQuery,
+    group_ids: &std::collections::BTreeSet<CteId>,
+) -> bool {
+    q.ctes.iter().any(|c| cte_refs_recursive_group(c, group_ids))
+        || set_expr_refs_recursive_group(&q.body, group_ids)
+        || q.order_by
+            .iter()
+            .any(|o| expr_refs_recursive_group(&o.expr, group_ids))
+}
+
+fn set_expr_refs_recursive_group(
+    se: &BoundSetExpr,
+    group_ids: &std::collections::BTreeSet<CteId>,
+) -> bool {
     match se {
         BoundSetExpr::Select(sel) => {
             if let Some(ref from) = sel.from {
                 for rel in from.relations() {
                     match &rel.source {
-                        BoundSource::RecursiveSelf(id) if *id == cte_id => return true,
-                        BoundSource::Derived(sub) if query_refs_recursive_self(sub, cte_id) => {
+                        BoundSource::RecursiveSelf(id) | BoundSource::RecursiveState(id)
+                            if group_ids.contains(id) =>
+                        {
+                            return true;
+                        }
+                        BoundSource::Derived(sub) if query_refs_recursive_group(sub, group_ids) => {
                             return true;
                         }
                         BoundSource::TableFunc { args, .. }
-                            if args.iter().any(|e| expr_refs_recursive_self(e, cte_id)) =>
+                            if args
+                                .iter()
+                                .any(|e| expr_refs_recursive_group(e, group_ids)) =>
                         {
                             return true;
                         }
@@ -496,7 +1184,7 @@ fn set_expr_refs_recursive_self(se: &BoundSetExpr, cte_id: CteId) -> bool {
                 for j in &from.joins {
                     if j.on
                         .as_ref()
-                        .is_some_and(|e| expr_refs_recursive_self(e, cte_id))
+                        .is_some_and(|e| expr_refs_recursive_group(e, group_ids))
                     {
                         return true;
                     }
@@ -504,67 +1192,65 @@ fn set_expr_refs_recursive_self(se: &BoundSetExpr, cte_id: CteId) -> bool {
             }
             sel.filter
                 .as_ref()
-                .is_some_and(|e| expr_refs_recursive_self(e, cte_id))
+                .is_some_and(|e| expr_refs_recursive_group(e, group_ids))
                 || sel
                     .group_by
                     .iter()
-                    .any(|e| expr_refs_recursive_self(e, cte_id))
+                    .any(|e| expr_refs_recursive_group(e, group_ids))
                 || sel.aggregates.iter().any(|a| {
-                    a.args.iter().any(|e| expr_refs_recursive_self(e, cte_id))
+                    a.args
+                        .iter()
+                        .any(|e| expr_refs_recursive_group(e, group_ids))
                         || a.order_by
                             .iter()
-                            .any(|o| expr_refs_recursive_self(&o.expr, cte_id))
+                            .any(|o| expr_refs_recursive_group(&o.expr, group_ids))
                         || a.filter
                             .as_ref()
-                            .is_some_and(|e| expr_refs_recursive_self(e, cte_id))
+                            .is_some_and(|e| expr_refs_recursive_group(e, group_ids))
                 })
                 || sel
                     .having
                     .as_ref()
-                    .is_some_and(|e| expr_refs_recursive_self(e, cte_id))
+                    .is_some_and(|e| expr_refs_recursive_group(e, group_ids))
                 || sel
                     .select_exprs
                     .iter()
-                    .any(|e| expr_refs_recursive_self(e, cte_id))
+                    .any(|e| expr_refs_recursive_group(e, group_ids))
         }
         BoundSetExpr::SetOperation { left, right, .. } => {
-            set_expr_refs_recursive_self(left, cte_id)
-                || set_expr_refs_recursive_self(right, cte_id)
-        }
-        BoundSetExpr::Recursive { base, step, .. } => {
-            set_expr_refs_recursive_self(base, cte_id) || set_expr_refs_recursive_self(step, cte_id)
+            set_expr_refs_recursive_group(left, group_ids)
+                || set_expr_refs_recursive_group(right, group_ids)
         }
         BoundSetExpr::Values { rows, .. } => rows
             .iter()
-            .any(|r| r.iter().any(|e| expr_refs_recursive_self(e, cte_id))),
-        BoundSetExpr::Query(q) => query_refs_recursive_self(q, cte_id),
+            .any(|r| r.iter().any(|e| expr_refs_recursive_group(e, group_ids))),
+        BoundSetExpr::Query(q) => query_refs_recursive_group(q, group_ids),
     }
 }
 
-/// Validate that every node on the feedback path of `cte_id` is linear and positive,
-/// returning the number of `BoundSource::RecursiveSelf(cte_id)` occurrences found.
+/// Validate that every node on the feedback path of `group_ids` is monotone (positive),
+/// returning the total number of `BoundSource::RecursiveSelf(id ∈ group_ids)` occurrences found.
 fn validate_recursive_step_query(
     q: &mut BoundQuery,
-    cte_id: CteId,
+    group_ids: &std::collections::BTreeSet<CteId>,
     cte_name: &str,
     distinct: bool,
 ) -> Result<usize> {
     for c in &q.ctes {
-        if query_refs_recursive_self(&c.query, cte_id) {
+        if cte_refs_recursive_group(c, group_ids) {
             return Err(Error::SqlPlan(format!(
-                "nested CTE '{}' cannot reference enclosing recursive CTE '{cte_name}'",
-                c.name
+                "nested CTE cannot reference enclosing recursive CTE '{cte_name}'"
             )));
         }
     }
     for o in &q.order_by {
-        if expr_refs_recursive_self(&o.expr, cte_id) {
+        if expr_refs_recursive_group(&o.expr, group_ids) {
             return Err(Error::SqlPlan(format!(
                 "recursive self-reference '{cte_name}' is not supported inside ORDER BY"
             )));
         }
     }
-    let count = validate_recursive_step_set_expr(&mut q.body, cte_id, cte_name, distinct)?;
+    let count = validate_recursive_step_set_expr(&mut q.body, group_ids, cte_name, distinct)?;
     if count > 0 && (!q.order_by.is_empty() || q.limit.is_some() || q.offset.is_some()) {
         return Err(Error::SqlPlan(format!(
             "ORDER BY / LIMIT / OFFSET is not supported on the recursive feedback path of '{cte_name}'; use USING KEY"
@@ -575,7 +1261,7 @@ fn validate_recursive_step_query(
 
 fn validate_recursive_step_set_expr(
     se: &mut BoundSetExpr,
-    cte_id: CteId,
+    group_ids: &std::collections::BTreeSet<CteId>,
     cte_name: &str,
     distinct: bool,
 ) -> Result<usize> {
@@ -583,7 +1269,7 @@ fn validate_recursive_step_set_expr(
         BoundSetExpr::Values { rows, .. } => {
             for r in rows {
                 for e in r {
-                    if expr_refs_recursive_self(e, cte_id) {
+                    if expr_refs_recursive_group(e, group_ids) {
                         return Err(Error::SqlPlan(format!(
                             "recursive self-reference '{cte_name}' is not supported inside VALUES"
                         )));
@@ -593,8 +1279,8 @@ fn validate_recursive_step_set_expr(
             Ok(0)
         }
         BoundSetExpr::SetOperation { left, right, .. } => {
-            if set_expr_refs_recursive_self(left, cte_id)
-                || set_expr_refs_recursive_self(right, cte_id)
+            if set_expr_refs_recursive_group(left, group_ids)
+                || set_expr_refs_recursive_group(right, group_ids)
             {
                 return Err(Error::SqlPlan(format!(
                     "set operations (UNION / INTERSECT / EXCEPT) are not supported on the recursive feedback path of '{cte_name}'; use USING KEY"
@@ -602,64 +1288,56 @@ fn validate_recursive_step_set_expr(
             }
             Ok(0)
         }
-        BoundSetExpr::Recursive { base, step, .. } => {
-            if set_expr_refs_recursive_self(base, cte_id)
-                || set_expr_refs_recursive_self(step, cte_id)
-            {
-                return Err(Error::SqlPlan(format!(
-                    "nested recursion on the feedback path of '{cte_name}' is not supported"
-                )));
-            }
-            Ok(0)
-        }
-        BoundSetExpr::Query(q) => validate_recursive_step_query(q, cte_id, cte_name, distinct),
+        BoundSetExpr::Query(q) => validate_recursive_step_query(q, group_ids, cte_name, distinct),
         BoundSetExpr::Select(sel) => {
-            validate_recursive_step_select(sel, cte_id, cte_name, distinct)
+            validate_recursive_step_select(sel, group_ids, cte_name, distinct)
         }
     }
 }
 
 fn validate_recursive_step_select(
     sel: &mut BoundSelect,
-    cte_id: CteId,
+    group_ids: &std::collections::BTreeSet<CteId>,
     cte_name: &str,
     distinct: bool,
 ) -> Result<usize> {
-    // Reject any self-reference nested inside expression subqueries (EXISTS / IN / scalar).
+    // Reject any recursive group reference nested inside expression subqueries (EXISTS / IN / scalar).
     let expr_has_self = sel
         .filter
         .as_ref()
-        .is_some_and(|e| expr_refs_recursive_self(e, cte_id))
+        .is_some_and(|e| expr_refs_recursive_group(e, group_ids))
         || sel
             .group_by
             .iter()
-            .any(|e| expr_refs_recursive_self(e, cte_id))
+            .any(|e| expr_refs_recursive_group(e, group_ids))
         || sel.aggregates.iter().any(|a| {
-            a.args.iter().any(|e| expr_refs_recursive_self(e, cte_id))
+            a.args
+                .iter()
+                .any(|e| expr_refs_recursive_group(e, group_ids))
                 || a.order_by
                     .iter()
-                    .any(|o| expr_refs_recursive_self(&o.expr, cte_id))
+                    .any(|o| expr_refs_recursive_group(&o.expr, group_ids))
                 || a.filter
                     .as_ref()
-                    .is_some_and(|e| expr_refs_recursive_self(e, cte_id))
+                    .is_some_and(|e| expr_refs_recursive_group(e, group_ids))
         })
         || sel
             .having
             .as_ref()
-            .is_some_and(|e| expr_refs_recursive_self(e, cte_id))
+            .is_some_and(|e| expr_refs_recursive_group(e, group_ids))
         || sel
             .select_exprs
             .iter()
-            .any(|e| expr_refs_recursive_self(e, cte_id))
+            .any(|e| expr_refs_recursive_group(e, group_ids))
         || sel.from.as_ref().is_some_and(|f| {
             f.joins.iter().any(|j| {
                 j.on.as_ref()
-                    .is_some_and(|e| expr_refs_recursive_self(e, cte_id))
+                    .is_some_and(|e| expr_refs_recursive_group(e, group_ids))
             })
         });
     if expr_has_self {
         return Err(Error::SqlPlan(format!(
-            "recursive self-reference '{cte_name}' is not supported inside a subquery"
+            "recursive group reference in '{cte_name}' is not supported inside a subquery"
         )));
     }
 
@@ -669,12 +1347,15 @@ fn validate_recursive_step_select(
 
     let check_rel = |rel: &mut BoundRelation| -> Result<usize> {
         match &mut rel.source {
-            BoundSource::RecursiveSelf(id) if *id == cte_id => Ok(1),
+            BoundSource::RecursiveSelf(id) if group_ids.contains(id) => Ok(1),
             BoundSource::Derived(sub) => {
-                validate_recursive_step_query(sub, cte_id, cte_name, distinct)
+                validate_recursive_step_query(sub, group_ids, cte_name, distinct)
             }
             BoundSource::TableFunc { args, .. } => {
-                if args.iter().any(|e| expr_refs_recursive_self(e, cte_id)) {
+                if args
+                    .iter()
+                    .any(|e| expr_refs_recursive_group(e, group_ids))
+                {
                     return Err(Error::SqlPlan(format!(
                         "recursive self-reference '{cte_name}' is not supported inside a table function argument"
                     )));
@@ -689,8 +1370,8 @@ fn validate_recursive_step_select(
     for j in &mut from.joins {
         let rhs_self = check_rel(&mut j.right)?;
         let touches_self = total_self > 0 || rhs_self > 0;
-        // A derived right input (including a future lateral input) may
-        // depend on outer columns without naming the recursive member.
+        // A derived right input (including a lateral input) may depend on outer
+        // columns without naming any member of the recursive group.
         let preserved = j.kind == JoinKind::Left && !j.right_outer && rhs_self == 0;
         if touches_self && !preserved && !matches!(j.kind, JoinKind::Inner | JoinKind::Cross) {
             return Err(Error::SqlPlan(format!(
@@ -699,11 +1380,6 @@ fn validate_recursive_step_select(
             )));
         }
         total_self += rhs_self;
-        if total_self > 1 {
-            return Err(Error::SqlPlan(format!(
-                "recursive CTE '{cte_name}' cannot reference itself more than once in its recursive term (non-linear recursion is not supported)"
-            )));
-        }
     }
 
     if total_self > 0 {
@@ -992,7 +1668,6 @@ pub(super) fn set_expr_untyped_nulls(expr: &BoundSetExpr) -> Vec<bool> {
             let r = set_expr_untyped_nulls(right);
             l.into_iter().zip(r).map(|(a, b)| a && b).collect()
         }
-        BoundSetExpr::Recursive { output_columns, .. } => vec![false; output_columns.len()],
     }
 }
 
@@ -2024,14 +2699,4 @@ fn combine_branches(
         right: Box::new(bound_right),
         output_columns,
     })
-}
-
-fn union_branches(branches: Vec<BoundSetExpr>) -> Result<BoundSetExpr> {
-    let mut iter = branches.into_iter();
-    let first = iter
-        .next()
-        .ok_or_else(|| Error::SqlPlan("recursive CTE requires an anchor and a step".into()))?;
-    // The driver applies set semantics across *all* branches. Preserve duplicates
-    // here so a keyed driver also sees every collision in the round.
-    iter.try_fold(first, |a, b| combine_branches(a, b, SetOpKind::Union, true))
 }

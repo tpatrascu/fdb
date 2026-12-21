@@ -70,21 +70,42 @@ pub fn validate_dbsp_plan<C: CircuitCatalog + ?Sized>(
             return Err(Error::ViewNotIncremental(reason.clone()));
         }
         match graph.node(id) {
-            RelNode::RecursiveCte { step, mode, .. } => {
-                if mode.is_keyed() {
+            RelNode::RecursiveGroup { members } => {
+                if members.len() != 1 {
+                    return Err(Error::ViewNotIncremental(
+                        "mutually recursive CTEs are not yet supported in materialized views"
+                            .into(),
+                    ));
+                }
+                let m = &members[0];
+                if m.mode.is_keyed() {
                     return Err(Error::ViewNotIncremental(
                         "USING KEY requires batch execution".into(),
                     ));
                 }
-                let split = graph.split_recursive_step(id)?;
-                if split.self_leaves.is_empty() {
-                    if !matches!(graph.node(*step), RelNode::Empty { .. }) {
+                if m.anchors.len() != 1 || m.steps.len() != 1 {
+                    return Err(Error::ViewNotIncremental(
+                        "multi-branch recursive CTEs are not yet supported in materialized views"
+                            .into(),
+                    ));
+                }
+                let step = m.steps[0];
+                let split = graph.split_recursive_group(id)?;
+                let branch = &split.member_splits[0][0];
+                if branch.self_leaves.len() > 1 {
+                    return Err(Error::ViewNotIncremental(
+                        "non-linear recursive CTEs are not yet supported in materialized views"
+                            .into(),
+                    ));
+                }
+                if branch.self_leaves.is_empty() {
+                    if !matches!(graph.node(step), RelNode::Empty { .. }) {
                         return Err(Error::ViewNotIncremental(
                             "recursive CTE step without self-reference must be Empty".into(),
                         ));
                     }
                 } else {
-                    for &dep_id in &split.dependent_nodes {
+                    for &dep_id in &branch.dependent_nodes {
                         match graph.node(dep_id) {
                             RelNode::RecursiveSelfRef { .. }
                             | RelNode::Filter { .. }
@@ -102,7 +123,7 @@ pub fn validate_dbsp_plan<C: CircuitCatalog + ?Sized>(
                     }
                 }
             }
-            RelNode::RecursiveSelfRef { .. } => {}
+            RelNode::RecursiveOutput { .. } | RelNode::RecursiveSelfRef { .. } => {}
             RelNode::Apply { .. } => {
                 return Err(Error::ViewNotIncremental(
                     "correlated subquery (Apply) could not be decorrelated".into(),
