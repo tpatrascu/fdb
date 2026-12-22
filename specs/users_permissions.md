@@ -243,8 +243,8 @@ of a user is a **boundary**. A table ends with the condition of the right. A vie
 with its whole definition, followed by the condition. An expression from outside that
 can fail may only be evaluated on rows that come out of the boundary.
 
-fdb violates this today for views with a lookup. With the data from §2.1, a host
-could offer the tasks of `ana` like this:
+fdb violates this today. With the data from §2.1, a host could offer the tasks of `ana`
+like this:
 
 ```sql
 CREATE VIEW anas AS SELECT space, id, price FROM tasks t
@@ -255,10 +255,13 @@ SELECT id FROM anas WHERE 1 / (price - 778) >= -1000;  -- 1, 2
 ```
 
 The first query fails only because a row that the view leaves out contains 777. An app
-could find any hidden value by guessing. The cause is `pushdown_predicates`, which
-moves every filter on the left input below a semi-join. A view with a plain filter
-does not have this problem, since filters are merged in order. Creating a
-materialized view with such a query fails in the same way.
+could find any hidden value by guessing. There are two causes, described with all
+affected kinds of views in a [bug report](../review/b01b069/FILTER_ORDER_BUG.md):
+
+- `pushdown_predicates` moves conditions below joins and groupings, even if they can
+  fail.
+- `compact_scan_filters` changes the order if there are more than 16 conditions. This
+  also affects plain filters, and therefore the conditions of rights. Fix it first.
 
 Mark the boundaries in the plan. Only predicates that satisfy `is_infallible_pred`
 may move into them, and no join from outside may be ordered inside them.
@@ -291,6 +294,12 @@ the host. Values such as `last_exec_stats` are also meant for the host only.
 A new row must also meet the `SELECT` condition, so that no user can write a row that
 it then cannot see. The exception is a user without any `SELECT` right to the
 relation. It can still insert, like into a letter box.
+
+**Views limit writes as well.** For a session with a user, a new row must also pass the
+filters of every view it is written through, as if each had `WITH CASCADED CHECK
+OPTION`. Otherwise a user with a right to a view of space 1 could insert a row into
+space 2. [ZI-11](zset_ingestion.md#35-views-as-targets) already requires this for
+Z-sets.
 
 A readable row that fails the condition of its action makes the whole statement fail
 with `AccessDenied` (D7). Rows that the user cannot read are not found and therefore
@@ -457,10 +466,10 @@ milestone with the statements that the milestone adds.
 
 | Milestone | Required observations |
 | --- | --- |
-| **M1. Users, rights and reading** (§3–5, UP-19, 20 and 22) | §2.1 for `SELECT`. The comparison with expressions that can fail, joins, subqueries, windows, set operations and recursion, with and without the optimizer. It includes views of the host with lookups, and the two queries of UP-10 give the same kind of result. Every statement type is allowed or refused as in UP-8. A user created again under the same name has no rights. Rights survive a crash at each step of UP-20. A condition that no longer binds grants nothing. |
+| **M1. Users, rights and reading** (§3–5, UP-19, 20 and 22) | §2.1 for `SELECT`. The comparison with expressions that can fail, joins, subqueries, windows, set operations and recursion, with and without the optimizer. It includes views of the host with lookups, joins and `HAVING`, and queries with more than 16 conditions. The two queries of UP-10 give the same kind of result. Every statement type is allowed or refused as in UP-8. A user created again under the same name has no rights. Rights survive a crash at each step of UP-20. A condition that no longer binds grants nothing. |
 | **M2. Z-sets** (UP-12 to 14, 16) | §2.1 for Z-sets. Changes of an app and of the host in one transaction. For random deltas, a model that checks each row by hand agrees. `check_zset` returns what `apply_zset` then returns and changes nothing. |
 | **M3. Views** (§7, UP-21) | Published ordinary and materialized views, nested and with writes. Each kind of revocation makes the view unreadable before `REVOKE` returns, also with open streams, slots and dependent views, and after a crash. `DROP USER` with own views, tables and views of others. |
-| **M4. SQL writes and own tables** (UP-15, UP-7) | §2.1 as SQL. `RETURNING`, `ON CONFLICT` and `MERGE` with hidden rows. DDL by creators and by others. The results of SQL and of the equivalent Z-set agree. |
+| **M4. SQL writes and own tables** (UP-15, UP-7) | §2.1 as SQL. `RETURNING`, `ON CONFLICT` and `MERGE` with hidden rows. Writes through views without a check option that would leave the view fail. DDL by creators and by others. The results of SQL and of the equivalent Z-set agree. |
 | **M5. Subscriptions** (§9) | The copy equals what a `SELECT` of the user returns at the same commit. Revoking the right ends it before the next event. A race between creating the slot and losing the right never delivers a row. |
 | **M6. Cost** | Measure a primary key `SELECT`, a Z-set of one row, and a commit with one filter view: without a user, with a user, and with a condition. An unrestricted session must not become measurably slower. Report results before setting other targets. |
 
