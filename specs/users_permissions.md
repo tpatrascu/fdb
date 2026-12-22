@@ -197,6 +197,10 @@ If `set_user` fails, the session keeps its user. If the user is dropped, every
 further call of the session fails with `UserNotFound`. In no case does an error make
 a session unrestricted.
 
+A prepared statement belongs to the user it was prepared with, or to the host. Running it
+as somebody else fails with `RightsChanged`. Temporary tables of the host do not exist for
+users.
+
 The user belongs to the call and not to the transaction. A host can therefore store
 its own records together with the change of an app:
 
