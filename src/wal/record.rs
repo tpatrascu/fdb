@@ -100,7 +100,8 @@ pub enum WalRecord {
         table_id: TableId,
         page_id: PageId,
         image: Vec<u8>,
-        /// Ascending and unique; the pages of the chains the image abandons.
+        /// Ascending and unique; the pages of the chains the image abandons. If the image
+        /// replaces a whole tree by one leaf, the other pages of that tree.
         retired_overflow: Vec<PageId>,
     },
     TreeSplit {

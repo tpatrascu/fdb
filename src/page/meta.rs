@@ -875,7 +875,9 @@ impl CatalogData {
                 || entry.name.is_empty()
                 || ordinary_views.last().is_some_and(|v| v.view_id >= id)
                 || ordinary_views.iter().any(|v| v.name == entry.name)
-                || tables.iter().any(|t| t.schema.name == entry.name)
+                || tables
+                    .iter()
+                    .any(|t| t.schema.name == entry.name && !t.schema.table_id.is_system())
                 || views
                     .iter()
                     .any(|v| v.name == entry.name || v.view_id == id)

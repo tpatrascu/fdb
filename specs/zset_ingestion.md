@@ -1,7 +1,7 @@
 # Specification for Z-set ingestion
 
-**Status** — Proposed V1 extension, based on `3f28237`. Milestone M1 is
-implemented, see the [results](../plans/zset_ingestion_results.md).
+**Status** — Proposed V1 extension, based on `3f28237`. Milestones M1 and
+M2 are implemented, see the [results](../plans/zset_ingestion_results.md).
 
 **Scope** — Apply signed Z-set deltas to the database as ordinary transactions.
 Two callers need this:
@@ -304,8 +304,8 @@ free again, so an application that must survive this has to keep its batches.
 
 **ZI-19.** Keep positions in a hidden system table with the columns `name`,
 `epoch` and `position`. The rows and the position then commit atomically through
-the existing WAL, and recovery needs no new code. The one-page catalog could not
-hold thousands of streams.
+the existing WAL and its recovery. The one-page catalog could not hold thousands
+of streams.
 
 The table has **no index**. Only an explicit `VACUUM` removes dead index entries,
 and a uniqueness check visits every entry with the same key, so each push would
@@ -323,7 +323,11 @@ same row get a `WriteConflict`, which also enforces ZI-17.
 Create the table on first use. Hide it from `SHOW TABLES`, name resolution,
 `AllTables` capture and user DML. Inserts reclaim dead rows when a leaf is full.
 A long-running query can leave additional leaves behind, so also vacuum the
-table when it is loaded and after every 100,000 changes.
+table when it is loaded and after every 100,000 changes. `VACUUM` alone empties
+leaves but never frees them, and `RowId`s only grow, so empty leaves would pile
+up. If the remaining rows fit in one page, replace the tree by a single leaf and
+free the other pages. One `LeafCompaction` record holds the new leaf and the list
+of freed pages.
 
 ### 4.3 Keeping a local view in sync
 

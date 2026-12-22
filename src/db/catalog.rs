@@ -31,6 +31,29 @@ impl Database {
             version: 1,
             columns,
         };
+        self.create_table_locked(schema)?;
+        Ok(table_id)
+    }
+
+    /// Create a table of the engine itself unless it exists. No name leads to it.
+    pub(crate) fn create_system_table(&self, schema: TableSchema) -> Result<()> {
+        let _checkpoint = self.checkpoint_gate.read().unwrap();
+        let _commit_order = self.commit_ddl_gate.write().unwrap();
+        let _persist = self.catalog_persist_lock.lock().unwrap();
+        if self.system_table_exists(schema.table_id) {
+            return Ok(());
+        }
+        self.create_table_locked(schema)
+    }
+
+    pub(crate) fn system_table_exists(&self, table_id: TableId) -> bool {
+        let catalog = self.catalog.read().unwrap();
+        catalog.tables_by_id.contains_key(&table_id)
+    }
+
+    /// Create a table without indexes. The caller holds the DDL locks and checked the name.
+    fn create_table_locked(&self, schema: TableSchema) -> Result<()> {
+        let table_id = schema.table_id;
         schema.validate()?;
 
         // Reject a catalog that cannot hold the new entry before allocating anything. An
@@ -58,28 +81,28 @@ impl Database {
         // table. Serialization failures reclaim the staged root before anything is queued.
         let staged = [root_page_id];
         let image = self.staged_catalog_image(&[Arc::clone(&handle)], &[], &staged)?;
-        let ddl = self
-            .cdc
-            .recording_policy()
-            .is_all_tables()
-            .then(|| CdcDdlEvent::CreateTable {
-                table_id,
-                schema: schema.clone(),
-            });
+        let record = !table_id.is_system() && self.cdc.recording_policy().is_all_tables();
+        let ddl = record.then(|| CdcDdlEvent::CreateTable {
+            table_id,
+            schema: schema.clone(),
+        });
         let (lsn, pending_ddl) = self.log_catalog_image_with_ddl(&image, ddl)?;
 
         {
             let mut cat = self.catalog.write().unwrap();
             cat.tables_by_id.insert(table_id, handle);
-            cat.table_ids_by_name.insert(name, table_id);
+            if !table_id.is_system() {
+                cat.table_ids_by_name.insert(schema.name.clone(), table_id);
+            }
         }
-        self.cdc.register_table_schema(&schema);
+        if !table_id.is_system() {
+            self.cdc.register_table_schema(&schema);
+        }
 
         if let Err(err) = self.install_logged_catalog_image(image, lsn) {
             return Err(self.degrade_cdc_for_failed_ddl_install(pending_ddl.as_ref(), err));
         }
-        self.append_ddl_cdc_frame(pending_ddl)?;
-        Ok(table_id)
+        self.append_ddl_cdc_frame(pending_ddl)
     }
 
     /// Tables and views share one namespace. Call with `catalog_persist_lock` held, which keeps
@@ -485,7 +508,7 @@ impl Database {
 
     pub fn list_indexes(&self, table_id: TableId) -> Result<Vec<IndexDef>> {
         let cat = self.catalog.read().unwrap();
-        if !cat.tables_by_id.contains_key(&table_id) {
+        if !cat.has_table(table_id) {
             return Err(Error::TableIdNotFound(table_id));
         }
         let mut out = Vec::new();
@@ -1011,7 +1034,17 @@ impl Database {
 }
 
 impl Database {
+    /// The handle of a table that users can refer to. A system table is reported as missing, which
+    /// keeps it out of reach of every public method that takes an ID.
     pub(crate) fn get_table_handle(&self, table_id: TableId) -> Result<Arc<TableHandle>> {
+        if table_id.is_system() {
+            return Err(Error::TableIdNotFound(table_id));
+        }
+        self.any_table_handle(table_id)
+    }
+
+    /// Like [`Self::get_table_handle`], but also finds system tables.
+    pub(super) fn any_table_handle(&self, table_id: TableId) -> Result<Arc<TableHandle>> {
         self.catalog
             .read()
             .unwrap()
@@ -1211,11 +1244,11 @@ pub(crate) fn backfill_index(
 /// Hand out the permanent table or index ID in `next` and advance it.
 ///
 /// Every permanent ID allocation goes through here. The high bit is reserved for session
-/// temporary objects: `TableId::is_temp` routes such IDs to the session store, so a permanent
-/// ID must stay below `TEMP_ID_BIT`.
+/// temporary objects: `TableId::is_temp` routes such IDs to the session store. The IDs directly
+/// below it belong to system tables, and a permanent ID must stay below those.
 pub(super) fn take_permanent_id(next: &mut u32, kind: &str) -> Result<u32> {
     let id = *next;
-    if id >= crate::types::TEMP_ID_BIT {
+    if id >= TableId::POSITIONS.0 {
         return Err(Error::InvalidSchema(format!(
             "{kind} IDs have been exhausted"
         )));

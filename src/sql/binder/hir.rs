@@ -120,6 +120,7 @@ pub enum BoundStatement {
     },
     ShowCdcConfig,
     ShowCdcObjects,
+    ShowIngestStreams,
     DropTable {
         name: String,
         if_exists: bool,

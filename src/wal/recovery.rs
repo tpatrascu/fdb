@@ -413,7 +413,7 @@ pub fn recover(
                     replayed += 1;
                 }
                 max_page_id_seen = max_page_id_seen.max(page_id.0.saturating_add(1));
-                // The record carries the chains the image stops referencing, so redo and
+                // The record carries the pages the image stops referencing, so redo and
                 // reclamation can never disagree: pages the eager in-memory free already
                 // retired are recognized by their free-page header, and the rest are returned
                 // to the free list here instead of being stranded.
@@ -446,7 +446,9 @@ pub fn recover(
                         reason: "invalid dropped table in WAL".into(),
                     });
                 }
-                next_table_id = next_table_id.max(table_id.0.saturating_add(1));
+                if !table_id.is_system() {
+                    next_table_id = next_table_id.max(table_id.0.saturating_add(1));
+                }
                 if apply_page_image(
                     disk,
                     &mut page_cache,
@@ -481,7 +483,9 @@ pub fn recover(
                         reason: "truncated table missing from catalog image in WAL".into(),
                     });
                 }
-                next_table_id = next_table_id.max(table_id.0.saturating_add(1));
+                if !table_id.is_system() {
+                    next_table_id = next_table_id.max(table_id.0.saturating_add(1));
+                }
                 truncated_tables.insert(*table_id, frame.lsn);
                 root_changes.remove(table_id);
                 index_root_changes.retain(|&(tid, _), _| tid != *table_id);
@@ -767,6 +771,13 @@ pub fn recover(
             || truncated_tables
                 .get(&table_id)
                 .is_some_and(|trunc_lsn| frame.lsn < *trunc_lsn)
+        {
+            continue;
+        }
+        // The same holds for the leaves of a collapsed tree.
+        if retired_pages
+            .get(&page_id)
+            .is_some_and(|&(_, retired_lsn)| frame.lsn < retired_lsn)
         {
             continue;
         }

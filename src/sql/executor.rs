@@ -1339,6 +1339,28 @@ fn execute_plan_inner(
                 rows,
             })
         }
+        PhysicalPlan::ShowIngestStreams => {
+            let streams = db.list_ingest_streams()?;
+            Ok(SqlResult::Query {
+                columns: vec![
+                    ColumnMeta::new("stream_name", DataType::VarChar, false),
+                    ColumnMeta::new("epoch", DataType::Int64, false),
+                    ColumnMeta::new("last_seq", DataType::Int64, false),
+                    ColumnMeta::new("as_of_commit_ts", DataType::Int64, false),
+                ],
+                rows: streams
+                    .into_iter()
+                    .map(|stream| {
+                        vec![
+                            Value::VarChar(stream.name),
+                            Value::Int64(stream.epoch as i64),
+                            Value::Int64(stream.position.last_seq as i64),
+                            Value::Int64(stream.position.as_of_commit_ts as i64),
+                        ]
+                    })
+                    .collect(),
+            })
+        }
         PhysicalPlan::DropTable { name, if_exists } => {
             if let Some(store) = temp
                 && let Some(id) = store.id(name)
@@ -1765,7 +1787,8 @@ pub(crate) fn execute_session_stream<'a>(
         | PhysicalPlan::DescribeTable { .. }
         | PhysicalPlan::ShowIndexes { .. }
         | PhysicalPlan::ShowCdcConfig
-        | PhysicalPlan::ShowCdcObjects => {
+        | PhysicalPlan::ShowCdcObjects
+        | PhysicalPlan::ShowIngestStreams => {
             let mut no_txn = None;
             let mut cloned_settings = settings.clone();
             let mut ignored_stats = ExecutionStats::default();

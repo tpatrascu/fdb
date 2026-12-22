@@ -54,7 +54,7 @@ impl Database {
         f: impl FnOnce(&mut CdcConfig) -> Result<()>,
     ) -> Result<CdcConfig> {
         self.apply_cdc_config_mutation(|cfg, cat| {
-            if !cat.tables_by_id.contains_key(&table_id) {
+            if !cat.has_table(table_id) {
                 return Err(Error::TableIdNotFound(table_id));
             }
             f(cfg)
@@ -80,6 +80,7 @@ impl Database {
         let mut out: Vec<(TableId, String)> = cat
             .tables_by_id
             .iter()
+            .filter(|(tid, _)| !tid.is_system())
             .map(|(&tid, h)| (tid, h.schema_snapshot().name))
             .collect();
         out.sort_by_key(|(tid, _)| tid.0);
@@ -105,7 +106,7 @@ impl Database {
         retention: Option<CdcRetentionOverride>,
     ) -> Result<CdcConfig> {
         self.apply_cdc_config_mutation(|cfg, cat| {
-            if !cat.tables_by_id.contains_key(&table_id) {
+            if !cat.has_table(table_id) {
                 return Err(Error::TableIdNotFound(table_id));
             }
             match retention {
@@ -159,13 +160,13 @@ impl Database {
                 candidate.validate()?;
                 if let CdcCaptureMode::Tables(ids) = &candidate.capture {
                     for &tid in ids {
-                        if !cat.tables_by_id.contains_key(&tid) {
+                        if !cat.has_table(tid) {
                             return Err(Error::TableIdNotFound(tid));
                         }
                     }
                 }
                 for &tid in candidate.table_retention.keys() {
-                    if !cat.tables_by_id.contains_key(&tid) {
+                    if !cat.has_table(tid) {
                         return Err(Error::TableIdNotFound(tid));
                     }
                 }

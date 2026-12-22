@@ -251,7 +251,8 @@ pub use exec::{
     execute_pipeline, execute_pipelines,
 };
 pub use ingest::{
-    ConflictKind, IngestConfig, IngestCounts, IngestDelta, IngestTarget, RowConflict,
+    ConflictKind, IngestConfig, IngestCounts, IngestDelta, IngestPosition, IngestStream,
+    IngestStreamInfo, IngestTarget, PushOutcome, RowConflict,
 };
 pub use mvcc::hint_sweeper::{HintSweepResult, HintSweeperConfig, HintSweeperStats};
 pub use page::DEFAULT_PAGE_SIZE;

@@ -152,6 +152,9 @@ What `Database::vacuum` actually does ([`db.rs`](../src/db/mod.rs), [`btree/mod.
 5. **What `VACUUM` does not do:**
    - It does **not** unlink or merge empty `PaxLeaf` pages or shrink `data.pax` on disk. Empty leaves
      remain in the B+ tree and reuse their slots for future inserts in their `RowId` fence range.
+     The internal table that stores the positions of ingest streams is an exception. The engine
+     vacuums it on first use and after every 100,000 changes, and frees all pages but one if the
+     remaining rows fit in it. They do for a few hundred streams with short names.
    - It does **not** compact dead bytes inside `IndexLeaf` pages immediately (pruned index keys add
      to `IndexLeaf::dead_bytes`, which is reclaimed when that index leaf next compacts or splits).
    - It is **completely decoupled from CDC retention**: lagging CDC slots never block `VACUUM`, and

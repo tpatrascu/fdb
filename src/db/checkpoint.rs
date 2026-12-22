@@ -63,6 +63,15 @@ impl Database {
         Ok(stats)
     }
 
+    /// Vacuum a system table and give back the pages it no longer needs, see [`collapse_tree`].
+    pub(crate) fn vacuum_system_table(&self, table_id: TableId) -> Result<()> {
+        let _checkpoint = self.checkpoint_gate.read().unwrap();
+        let handle = self.any_table_handle(table_id)?;
+        vacuum_table_with_sweeper(&self.bp, &self.txn_mgr, &handle, Some(&self.hint_sweeper))?;
+        collapse_tree(&self.bp, &handle)?;
+        Ok(())
+    }
+
     /// Synchronously stamp `xmin_committed_hint` and `max_commit_ts` across all PAX leaf pages
     /// of `table_id` without writing WAL records.
     pub fn sweep_hints(&self, table_id: TableId) -> Result<HintSweepResult> {

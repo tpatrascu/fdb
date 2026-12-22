@@ -3,9 +3,16 @@
 //! [`OwnedTransaction::apply_zset`] changes each target by exactly the given delta, or changes
 //! nothing. `apply.rs` folds and checks the input, finds all conflicts and then writes with the
 //! row operations every other writer uses. `locate.rs` finds the stored rows a delta retracts.
+//!
+//! [`IngestStream`] numbers the deltas of one application and applies each once. `positions.rs`
+//! stores the last number in the transaction that writes the rows.
 
 mod apply;
 mod locate;
+pub(crate) mod positions;
+mod stream;
+
+pub use stream::{IngestPosition, IngestStream, IngestStreamInfo, PushOutcome};
 
 use std::fmt;
 

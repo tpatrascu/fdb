@@ -1,5 +1,7 @@
 use super::*;
 use crate::cdc::log::RecordingPolicy;
+use arrow_array::cast::AsArray;
+use arrow_array::types::UInt64Type;
 
 impl Database {
     /// Begin a Snapshot Isolation read/write transaction borrowed from `&self`.
@@ -34,8 +36,17 @@ pub(super) struct RowStorage<'a> {
     bp: &'a BufferPool,
     txn_mgr: &'a TxnManager,
     sweeper: Option<&'a HintSweeper>,
+    /// Whether system tables can be accessed.
+    system: bool,
 }
 impl<'a> RowStorage<'a> {
+    fn system(db: &'a Database) -> Self {
+        Self {
+            system: true,
+            ..Self::new(db, None)
+        }
+    }
+
     pub(super) fn new(db: &'a Database, temp: Option<&'a SessionTempStore>) -> Self {
         match temp {
             Some(t) => Self {
@@ -44,6 +55,7 @@ impl<'a> RowStorage<'a> {
                 bp: &t.bp,
                 txn_mgr: &t.txn_mgr,
                 sweeper: None,
+                system: false,
             },
             None => Self {
                 db,
@@ -51,12 +63,14 @@ impl<'a> RowStorage<'a> {
                 bp: &db.bp,
                 txn_mgr: &db.txn_mgr,
                 sweeper: Some(&db.hint_sweeper),
+                system: false,
             },
         }
     }
     fn get_table_handle(&self, id: TableId) -> Result<Arc<TableHandle>> {
         match self.temp {
             Some(t) => t.table(id),
+            None if self.system => self.db.any_table_handle(id),
             None => self.db.get_table_handle(id),
         }
     }
@@ -960,7 +974,7 @@ impl TxnState {
         let txn_id = self.snapshot.own_txn_id;
         db.txn_mgr.abort(txn_id, &db.wal)?;
         for (table_id, row_id) in self.written_rows.drain() {
-            let handle = db.get_table_handle(table_id)?;
+            let handle = db.any_table_handle(table_id)?;
             undo_row(&db.bp, &handle, row_id, txn_id)?;
         }
         // Undo only removes slots and index entries, never introduces a prefix, so it needs no
@@ -1178,6 +1192,36 @@ impl<D: std::ops::Deref<Target = Database>> TxnOps<D> {
         let table = storage.get_table_handle(index.table_id())?;
         self.inner
             .check_unique_prefix(&storage, &table, &index, prefix, exclude)
+    }
+
+    /// [`Self::insert`] for a system table.
+    pub(crate) fn insert_system(&mut self, id: TableId, values: Vec<Value>) -> Result<RowId> {
+        let storage = RowStorage::system(&self.db);
+        self.inner.insert(&storage, id, values)
+    }
+
+    /// [`Self::delete`] for a system table.
+    pub(crate) fn delete_system(&mut self, id: TableId, row_id: RowId) -> Result<bool> {
+        let storage = RowStorage::system(&self.db);
+        self.inner.delete(&storage, id, row_id)
+    }
+
+    /// [`Self::get`] for a system table.
+    pub(crate) fn get_system(&self, id: TableId, row_id: RowId) -> Result<Option<Row>> {
+        let storage = RowStorage::system(&self.db);
+        self.inner.get_projected(&storage, id, row_id, None)
+    }
+
+    /// The IDs of all visible rows of a system table.
+    pub(crate) fn system_row_ids(&self, id: TableId) -> Result<Vec<RowId>> {
+        let storage = RowStorage::system(&self.db);
+        let all = RowId(0)..RowId(u64::MAX);
+        let mut row_ids = Vec::new();
+        for batch in self.inner.scan_arrow(&storage, id, all, Some(&[]), true)? {
+            let ids = batch.batch().column(0).as_primitive::<UInt64Type>();
+            row_ids.extend(ids.values().iter().map(|&id| RowId(id)));
+        }
+        Ok(row_ids)
     }
 
     /// Commit the transaction durably to WAL and dispatch consolidated `ArrowZSetBatch` deltas

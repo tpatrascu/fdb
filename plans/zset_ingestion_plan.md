@@ -83,7 +83,8 @@ non-unique index and with a scan. Record the numbers before continuing.
    Exclude it from `RecordingPolicy`, CDC configuration, slots, `SHOW CDC OBJECTS`
    and the public row methods of a transaction.
 3. Load the table once into a map from name to `RowId`, epoch and position.
-   Vacuum it on load and after every 100,000 changes.
+   Vacuum it on load and after every 100,000 changes. Because `VACUUM` never
+   frees leaves, also collapse the tree into one leaf if its rows fit.
 4. Implement `open_ingest_stream`, `position`, `push`, `drop_ingest_stream` and
    `list_ingest_streams`. A push deletes and inserts the position row in the
    same transaction as the data. Change the map only after the commit succeeded.

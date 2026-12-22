@@ -202,6 +202,13 @@ pub enum Error {
     },
     /// The relation cannot be an ingest target, or it changed since the target was resolved.
     IngestTargetInvalid(String),
+    /// A push skipped a number, so a batch is missing. Nothing was written.
+    IngestSequence {
+        expected: u64,
+        got: u64,
+    },
+    /// The ingest stream was opened again or dropped, so this handle no longer owns it.
+    IngestStreamFenced(String),
 }
 
 /// Render an 8-byte file magic as `0x..` hex so a non-ASCII magic is still diagnosable.
@@ -467,6 +474,14 @@ impl fmt::Display for Error {
                 write!(f, "delta for '{relation}' rejected: {reason}")
             }
             Error::IngestTargetInvalid(reason) => write!(f, "invalid ingest target: {reason}"),
+            Error::IngestSequence { expected, got } => write!(
+                f,
+                "batch {got} pushed to an ingest stream that expects batch {expected}"
+            ),
+            Error::IngestStreamFenced(name) => write!(
+                f,
+                "ingest stream '{name}' was opened again or dropped, this handle is no longer valid"
+            ),
             Error::CdcConsumerRaced { txn } => write!(
                 f,
                 "transaction {} is NOT committed: a CDC consumer (durable slot or materialized \

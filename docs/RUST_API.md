@@ -31,7 +31,7 @@ The crate root [lib.rs](../src/lib.rs) re-exports the engine surface by function
 | Execution telemetry | `RecursionProgress`, `ExecutionProgress`, `RecursiveTelemetry`, `RecursionTermination`, `StageTelemetry`, `StageKey`, `AnalyzeTelemetry` | [exec/telemetry.rs](../src/exec/telemetry.rs) |
 | SQL engine | `SqlSession`, `SqlResult`, `SqlBatchStream`, `PreparedStatement`, `ColumnMeta`, `CancelToken`, `ReadOnlyGuard` | [sql/mod.rs](../src/sql/mod.rs), [executor.rs](../src/sql/executor.rs), [planner.rs](../src/sql/planner.rs), [sql/types.rs](../src/sql/types.rs) |
 | Logical CDC | `CdcConfig`, `CdcCaptureMode`, `CdcRecordingScope`, `CdcRetentionOverride`, `CdcEffectiveRetention`, `CdcLog`, `CdcReader`, `CdcBatch`, `CdcEntry`, `CdcDdlEvent`, `CdcSlot`, `CdcViewSnapshot`, `CdcStats`, `ViewCdcStats`, `CdcDegradation`, `DEFAULT_CDC_SEGMENT_SIZE_BYTES`, `DEFAULT_CDC_MAX_RETENTION_BYTES`, `DEFAULT_CDC_WAL_CHUNK_ROWS`, `DEFAULT_CDC_WAL_CHUNK_BYTES`, `MIN_CDC_WAL_CHUNK_BYTES`, `DEFAULT_CDC_MAX_TXN_DELTA_ROWS`, `DEFAULT_CDC_MAX_TXN_DELTA_BYTES`, `MAX_FRAME_PAYLOAD_LEN` | [cdc/mod.rs](../src/cdc/mod.rs), [cdc/log.rs](../src/cdc/log.rs), [cdc/reader.rs](../src/cdc/reader.rs) |
-| Z-set ingestion | `IngestTarget`, `IngestDelta`, `IngestCounts`, `IngestConfig`, `RowConflict`, `ConflictKind` | [ingest/mod.rs](../src/ingest/mod.rs) |
+| Z-set ingestion | `IngestTarget`, `IngestDelta`, `IngestCounts`, `IngestConfig`, `RowConflict`, `ConflictKind`, `IngestStream`, `IngestPosition`, `IngestStreamInfo`, `PushOutcome` | [ingest/mod.rs](../src/ingest/mod.rs) |
 | DBSP, spines & live views | `AbelianGroup`, `ZSet`, `IndexedZSet`, `ArrowZSetBatch`, `Delay`, `Integrate`, `Differentiate`, `IncrementalFilter`, `IncrementalMap`, `IncrementalDistinct`, `IncrementalGroupBy`, `IncrementalJoin`, `AggSpec`, `AggValue`, `ColumnarSpine`, `SpineKeySpec`, `SpineSnapshot`, `SpineStats`, `DbspCircuit`, `MaterializedView`, `ViewSpineStats` | [dbsp/mod.rs](../src/dbsp/mod.rs), [zset.rs](../src/dbsp/zset.rs), [operator.rs](../src/dbsp/operator.rs), [circuit.rs](../src/dbsp/circuit/mod.rs), [view.rs](../src/dbsp/view.rs), [spine.rs](../src/exec/spill/spine/mod.rs) |
 
 Two useful types are public in submodules rather than re-exported at the crate root:
@@ -339,8 +339,8 @@ txn.commit()?;
 - **Updates.** A retraction and an insertion with the same primary key become an update in place if
   no other uniquely indexed column changes. Otherwise the row is deleted and inserted. Rows can
   therefore swap unique values within one call.
-- **Repeated calls.** The call does not remember what it applied. If a commit may have succeeded,
-  check before applying the delta again.
+- **Repeated calls.** The call does not remember what it applied. Use an
+  [ingest stream](#applying-each-batch-once-ingeststreamrs) if you may have to send a delta again.
 
 A retraction is located through the primary key, else a unique index without `NULL` in the key, else
 another index, else a scan. One scan serves all retractions of a table, but it reads the whole
@@ -348,6 +348,46 @@ table. **Create an index on a selective column** of large tables without a prima
 have to be unique. If too many rows share a key, the call gives up on the index and scans. Run
 `VACUUM` on tables whose keys are often deleted and inserted again, because indexes keep the entries
 of deleted rows until then.
+
+### Applying each batch once ([ingest/stream.rs](../src/ingest/stream.rs))
+
+After a crash or a timeout, a caller often does not know whether its last commit succeeded. An
+ingest stream makes it safe to send the batch again. It stores the number of the last batch in the
+same transaction as the rows.
+
+```rust
+let mut stream = db.open_ingest_stream("sensor-7")?;
+let mut seq = stream.position()?.last_seq;
+for batch in batches_after(seq) {
+    seq += 1;
+    match stream.push(seq, &batch)? {
+        PushOutcome::Applied { commit_ts } => {}
+        PushOutcome::AlreadyApplied { as_of_commit_ts } => {}
+    }
+}
+```
+
+| Method | Description |
+| --- | --- |
+| `Database::open_ingest_stream(self: &Arc<Self>, name: &str) -> Result<IngestStream>` | Opens or creates a stream. The name has 1 to 255 bytes. Every application instance needs its own. |
+| `IngestStream::push(&mut self, seq: u64, delta: &[IngestDelta]) -> Result<PushOutcome>` | Applies batch `seq` in a transaction of its own, unless that happened before. |
+| `IngestStream::position(&self) -> Result<IngestPosition>` | The last applied number and a commit by which it was applied. |
+| `Database::drop_ingest_stream(&self, name: &str) -> Result<bool>` | Forgets a stream. The next one with this name starts at 1. |
+| `Database::list_ingest_streams(&self) -> Result<Vec<IngestStreamInfo>>` | All streams. In SQL: `SHOW INGEST STREAMS`. |
+
+- **Numbers** start at 1 and have no gaps. A number that was applied returns `AlreadyApplied` and
+  its rows are ignored. A larger one than the next fails with `Error::IngestSequence`.
+- **Rejected batches** do not use up their number. After an `IngestConflict`, push the corrected
+  batch with the same number. A batch without any effect does use its number.
+- **One handle.** Opening a stream invalidates all earlier handles. They fail with
+  `Error::IngestStreamFenced`, so a hanging instance cannot write after its replacement took over.
+- **Conflicts with other transactions** are retried up to 8 times, for up to 130 ms.
+- **Timestamps.** `as_of_commit_ts` is the commit of the batch, or a later one if the database was
+  reopened since. A CDC feed that has reached it contains the batch.
+- **Errors after the commit.** After `CommittedWithDegradedCdc` the batch is applied. After
+  `CommitOutcomeUnknown` the stream is unusable: reopen the database and read `position`.
+- **Durability.** With `sync_on_commit: false`, a power loss can undo a batch that was reported as
+  applied. Rows and number are lost together, so continue from `position`.
 
 ## Arrow batch scans, cursors, and morsel parallelism
 
@@ -920,7 +960,9 @@ flowchart TD
 | `IngestConflict { read_ts, total, rows }` | Active, nothing was written | The rows changed since you read them. Read the current state up to at least `read_ts`, redo the change and apply it again. |
 | `IngestRejected { relation, reason }` | Active, nothing was written | Fix the delta. It can never apply as it is. |
 | `IngestTargetInvalid(reason)` | Active, or abort-only if a column was added during the writes | Call `Database::ingest_target` again and build the delta for the current columns. |
-| `RecoveryRequired(table_id)` | N/A (table/catalog left in incomplete drop or structural failure) | Drop all handles to `Database` and reopen for recovery. |
+| `IngestSequence { expected, got }` | N/A, nothing was written | A batch is missing. Continue with batch `expected`. |
+| `IngestStreamFenced(name)` | N/A, nothing was written | Another handle owns the stream, or it was dropped. Stop, or open the stream again if this instance should take over. |
+| `RecoveryRequired(table_id)` | N/A (table/catalog left in incomplete drop or structural failure, or an ingest stream whose last commit has an unknown outcome) | Drop all handles to `Database` and reopen for recovery. |
 | `CdcSlotExpired { slot, requested_ts, min_available_ts }` | N/A | Consumer fell behind `cdc.max_retention_bytes` (or used an unpinned ad-hoc reader). Re-bootstrap via `create_cdc_slot_with_snapshot`. |
 | `ScanCursorFailed` | Active | Discard the failed `PaxRangeCursor` and open a new cursor if appropriate. |
 | `Cancelled` | Active (query aborted via `CancelToken`) | Handle cancellation cleanly; the session/transaction remains usable. |

@@ -1,10 +1,10 @@
 # Z-set ingestion — implementation results
 
-- **Snapshot** — 2026-12-22, working tree based on `7bd1973`
+- **Snapshot** — 2026-12-22. Z1 is commit `11333a1`, Z2 is the working tree based on it
 - **Specification** — [Z-set ingestion](../specs/zset_ingestion.md)
 - **Plan** — [Phases Z1–Z8](zset_ingestion_plan.md)
 
-**Current status.** Z1 is implemented. Z2–Z8 are open.
+**Current status.** Z1 and Z2 are implemented. Z3–Z8 are open.
 
 ## 1. Z1 — Apply a delta to base tables
 
@@ -28,7 +28,7 @@ No persisted format changed.
 - **Lookups are grouped by key.** Rows with the same index key are found in one pass over its entries, so many equal keys do not cost quadratic time.
 - **Stale targets.** `CREATE INDEX` and `DROP INDEX` are refused while a transaction is active. During a call, only `ADD COLUMN` and a rename can make a target stale.
 
-## 2. Measurements
+## 2. Z1 — Measurements
 
 One million rows `(id, grp, name, n)`, 32 KiB pages, 4,096 buffer pages, `sync_on_commit` on,
 local ext4, Intel i7-1165G7. Median time of `apply_zset` over 7 runs, without the commit.
@@ -45,7 +45,7 @@ local ext4, Intel i7-1165G7. Median time of `apply_zset` over 7 runs, without th
 - 10,000 deletes through the index on `grp` varied from 61.9 to 319.3 ms between runs.
 - **Switch from an index to the scan.** Visiting one index candidate costs about as much as scanning ten rows. The first version switched only after as many candidates as the table has rows, as the plan said. The last shape then took 1.62–1.65 s, about 11 times as long as without an index. The call now switches after a tenth of the table's rows, which limits the loss to about one extra scan.
 
-## 3. Checks
+## 3. Z1 — Checks
 
 | Check | Result |
 | --- | --- |
@@ -70,3 +70,70 @@ Z6 and Z7 replicate `ADD COLUMN`, so this bug from before Z1 was fixed here.
 ## 5. Open points
 
 - **Very long defaults.** A default longer than an eighth of the page (4 KiB with 32 KiB pages) still makes older rows of the table impossible to update, and `VACUUM` fails with `Unsupported`. Compaction cannot write overflow pages. This also predates Z1.
+
+## 6. Z2 — Ingest streams that apply each batch once
+
+| Step | Place |
+| --- | --- |
+| Streams, numbers, fencing | [`ingest/stream.rs`](../src/ingest/stream.rs) |
+| Stored positions, retries, vacuum. Knows nothing about streams, for Z5 | [`ingest/positions.rs`](../src/ingest/positions.rs) |
+| Reserved table ID and hiding the table | `TableId::POSITIONS` in [`types.rs`](../src/types.rs), [`db/catalog.rs`](../src/db/catalog.rs), [`db/cdc.rs`](../src/db/cdc.rs), [`cdc/log.rs`](../src/cdc/log.rs) |
+| Row access for the engine itself | `insert_system` and others in [`db/txn.rs`](../src/db/txn.rs) |
+| Giving back empty leaves | `collapse_tree` in [`btree/mod.rs`](../src/btree/mod.rs) |
+
+No persisted layout changed. The meaning of the retired pages in `LeafCompaction` was extended to the leaves of a collapsed tree.
+
+### Different from the plan
+
+- **`VACUUM` does not shrink a table.** It never frees empty leaves, so the table could not return to a few pages. After the vacuum, `collapse_tree` now replaces the tree by one leaf and frees the other pages. Recovery skips older changes to the freed pages, because a crash can tear them.
+- **Limit.** This only works if all remaining rows fit in one page. With many streams or long names, leaves emptied after a long-running query stay behind.
+
+### Details the specification leaves open
+
+- **Number 0** fails with `IngestSequence`. It is never `AlreadyApplied`.
+- **Retries.** The first retry is immediate. The others wait 1 to 64 ms, 127 ms in total.
+- **Names** have 1 to 255 bytes, so that no page size needs overflow pages for them.
+- **Unknown outcome.** The stream fails with `RecoveryRequired` until the database is reopened, and so does the list of all streams. The same holds after a panic during the commit. Other streams keep working.
+- **Dropped streams** start again with epoch 1. Older handles stay invalid because they hold the old entry in memory.
+
+### A bug from before Z2
+
+After a crash, a table could hand out `RowId`s that were already in use. The next ID was derived from the rows of the last leaf only, and a vacuum can empty that leaf. It now also uses the lower bound of the leaf. Test: `row_ids_are_not_reused_after_the_last_leaf_was_emptied`.
+
+## 7. Z2 — Measurements
+
+100,000 pushes with one inserted row each, 8 KiB pages, 512 buffer pages, `sync_on_commit` off, local ext4,
+Intel i7-1165G7, release build with LTO off. Mean time per push in each fifth of the run, from six runs.
+The test is `push_time_does_not_grow_with_the_number_of_pushes` in [`ingest_streams.rs`](../src/db/tests/ingest_streams.rs).
+
+| Old snapshot | First fifth | Last fifth | Pages of the table, then after the snapshot ended |
+| --- | --- | --- | --- |
+| No | 10.2–11.1 µs | 10.8–11.9 µs | 1, 1 |
+| Yes | 10.7–12.6 µs | 12.8–14.4 µs | 1,014, 1 |
+
+With an old snapshot, the last fifth was 14–26 % slower than the first in every run. Longer runs of 400,000 pushes show that the table of positions is not the reason:
+
+| 400,000 pushes with an old snapshot | Runs | First eighth | Last eighth |
+| --- | --- | --- | --- |
+| Position only, empty batches, 512 buffer pages | 1 | 10.6 µs | 11.4 µs |
+| With a row, 512 buffer pages | 1 | 12.3 µs | 24.9 µs |
+| With a row, 4,096 buffer pages | 2 | 13.0 and 16.2 µs | 18.1 and 18.7 µs |
+| With a row, 16,384 buffer pages, enough for all pages | 2 | 12.5 and 14.5 µs | 14.3 and 15.5 µs |
+
+- The slowdown started after about 250,000 pushes and only when the buffer pool was too small for all pages. Why it starts there with both 512 and 4,096 pages was not examined.
+- Without an old snapshot, single eighths took up to 72 µs per push. This also happened to commits without a stream. The cause was not examined.
+- These longer runs used a temporary test that is not in the repository.
+
+## 8. Z2 — Checks
+
+| Check | Result |
+| --- | --- |
+| `cargo fmt --all -- --check` | Passed |
+| `cargo clippy --locked --all-targets` | No warnings |
+| `cargo test --locked --all-targets`, 36 binaries, four at a time | 1,376 passed, 7 ignored |
+| `cargo test --locked --release --test concurrency_tests`, LTO off | 22 passed |
+| Doc tests | Passed |
+
+- **Crashes.** The directory of the open database is copied at each of the four commit hooks and opened again. The same batch is then pushed again and must be there once.
+- **Tests that fail without their fix.** This was checked for the reused `RowId`s and for torn pages of a collapsed tree.
+- **Races.** Six threads take two streams from each other while slots, checkpoints and conflicting inserts interfere. Another test vacuums and collapses the table next to pushes and long queries.

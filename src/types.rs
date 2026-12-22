@@ -55,6 +55,15 @@ pub struct TableId(pub u32);
 pub(crate) const TEMP_ID_BIT: u32 = 1 << 31;
 
 impl TableId {
+    /// The table of durable positions, see `ingest/positions.rs`.
+    pub(crate) const POSITIONS: TableId = TableId(TEMP_ID_BIT - 1);
+
+    /// Whether this is a table of the engine itself. Such a table has a fixed ID and is stored in
+    /// the catalog like any other, but names, public methods and CDC do not reach it.
+    pub fn is_system(self) -> bool {
+        self == Self::POSITIONS
+    }
+
     pub fn is_temp(self) -> bool {
         self.0 & TEMP_ID_BIT != 0
     }

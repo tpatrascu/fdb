@@ -128,7 +128,7 @@ Implemented by `MetaPageData` in [`page/meta.rs`](../src/page/meta.rs). Starts i
 | 48     | 4    | `next_page_id`          | Total allocated page count (high-water mark) |
 | 52     | 4    | `free_list_head`        | Head `PageId` of free list (`0` = empty) |
 | 56     | 4    | `catalog_page_id`       | Root `PageId` of catalog (`1`) |
-| 60     | 4    | `next_table_id`         | Next `TableId` to allocate |
+| 60     | 4    | `next_table_id`         | Next `TableId` to allocate. System tables have fixed IDs and do not raise it, see [below](#system-tables) |
 | 64     | 8    | `checkpoint_lsn`        | Last completed checkpoint LSN |
 | 72     | 8    | `next_txn_id`           | Next `TxnId` watermark at checkpoint |
 | 80     | 8    | `next_commit_ts`        | Next `commit_ts` watermark at checkpoint |
@@ -202,6 +202,14 @@ and `IndexDef::encode` in [`types.rs`](../src/types.rs):
      - `table_count`, `index_count`, `view_count`, and the counts inside a view or `cdc_config` record are all bounded against the bytes remaining before anything is reserved for them, so a corrupt count reports `Error::CorruptPage` (top-level counts) or `Error::InvalidSchema` (inner records) instead of attempting a huge allocation.
 
 ---
+
+### System Tables
+
+The engine stores some of its own state in ordinary tables with fixed IDs directly below the range of temporary tables. They have a catalog entry like every table, but no name lookup finds them, and neither CDC frames nor `next_table_id` mention them.
+
+| `TableId` | Name | Columns | Contents |
+| --- | --- | --- | --- |
+| `0x7fff_ffff` | `fdb_positions` | `name VARCHAR`, `epoch BIGINT`, `position BIGINT`, all `NOT NULL` | One row per ingest stream: how often it was opened and the number of its last batch, both as the bits of a `u64`. Created with the first stream. It has no index. |
 
 ## 3. Arrow-Native Mutable PAX Leaf Page (`PageType::PaxLeaf`)
 
@@ -452,7 +460,7 @@ Sequential stream of CRC32C-checksummed frames:
 | 3 | `MarkDeleted` | `table_id: u32`, `page_id: u32`, `slot: u16`, `xmax: u64` |
 | 4 | `ClearSlot` | `table_id: u32`, `page_id: u32`, `slot: u16` |
 | 5 | `PageImage` | `page_id: u32`, `image_len: u32`, full page bytes |
-| 6 | `LeafCompaction` | `table_id: u32`, `page_id: u32`, `image_len: u32`, compacted leaf image, then a retired-page list (`page_encoding: u8`, `0` = list, `1` = bitmap) naming **every page of the overflow chains the image abandons**, not just their heads |
+| 6 | `LeafCompaction` | `table_id: u32`, `page_id: u32`, `image_len: u32`, compacted leaf image, then a retired-page list (`page_encoding: u8`, `0` = list, `1` = bitmap) naming **every page of the overflow chains the image abandons**, not just their heads. If the image replaces a whole system table by one leaf, the list names all other pages of its tree |
 | 7 | `TreeSplit` | `table_id: u32`, `new_root: u32` (`PageId::NONE` if unchanged), `page_count: u32`, then `(page_id: u32, image_len: u32, image)` |
 | 8 | `DropTable` | `table_id: u32`, `catalog_image_len: u32`, catalog image, and a retired-page list (`page_encoding: u8`, `0` = list, `1` = bitmap) of retired table + index pages |
 | 9 | `IndexInsert` | `table_id: u32`, `index_id: u32`, `page_id: u32`, `key_len: u32`, `key` bytes |
@@ -483,7 +491,8 @@ reader rejects a list whose ids are not strictly ascending, rejects an empty bit
 either shape claiming `PageId(0)` or `PageId(1)` (the Meta and Catalog pages, which are never
 retired). `LeafCompaction` enumerates the **whole** overflow chains its image abandons rather than
 their heads, because an eager in-memory reclamation overwrites the `next` links recovery would
-otherwise have to walk.
+otherwise have to walk. Redo skips older slot records of retired pages, because a crash can tear
+those pages while they are written to the free list.
 
 A `DropTable` frame atomically records catalog removal and retired tree/overflow/index pages.
 `IndexBuildBegin` reserves an `IndexId` and its root page before any index page image is logged so

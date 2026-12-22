@@ -1,5 +1,6 @@
 //! `OwnedTransaction::apply_zset` on base tables: a table changes by exactly the delta or not at
-//! all, on every access path, and its CDC feed delivers the same delta.
+//! all, on every access path, and its CDC feed delivers the same delta. Ingest streams apply each
+//! numbered delta once. Their crash tests are in `src/db/tests/ingest_streams.rs`.
 
 use std::collections::BTreeMap;
 use std::ops::Deref;
@@ -11,10 +12,10 @@ use arrow_array::Int64Array;
 use fdb::dbsp::AbelianGroup;
 use fdb::exec::batch::rows_to_record_batch;
 use fdb::{
-    ArrowZSetBatch, CdcCaptureMode, CdcConfig, CdcEntry, ColumnDef, ConflictKind, DataType,
-    Database, DbConfig, Error, ExecBatch, IngestConfig, IngestCounts, IngestDelta,
-    OwnedTransaction, Result, RowConflict, RowTuple, ScalarType, SqlResult, SqlSession, Value,
-    ZSet, values_to_tuple,
+    ArrowZSetBatch, CdcCaptureMode, CdcConfig, CdcEntry, CdcReadEvent, CdcSubscription, ColumnDef,
+    ConflictKind, DataType, Database, DbConfig, Error, ExecBatch, IngestConfig, IngestCounts,
+    IngestDelta, IngestPosition, IngestStream, OwnedTransaction, PushOutcome, Result, RowConflict,
+    RowTuple, ScalarType, SqlResult, SqlSession, Value, ZSet, values_to_tuple,
 };
 
 struct TestDb {
@@ -938,4 +939,312 @@ fn input_that_exceeds_the_memory_limit_fails_cleanly() {
     txn.commit().unwrap();
     assert_eq!(fx.memory_manager().used_bytes(), used);
     assert_eq!(fx.rows("t").total_weight(), 100);
+}
+
+fn query(db: &Arc<Database>, sql: &str) -> Vec<Vec<Value>> {
+    match SqlSession::new(Arc::clone(db)).execute(sql) {
+        Ok(SqlResult::Query { rows, .. }) => rows,
+        other => panic!("{sql}: {other:?}"),
+    }
+}
+
+fn applied(result: Result<PushOutcome>) -> u64 {
+    match result {
+        Ok(PushOutcome::Applied { commit_ts }) => commit_ts,
+        other => panic!("not applied: {other:?}"),
+    }
+}
+
+fn last_seq(stream: &IngestStream) -> u64 {
+    stream.position().unwrap().last_seq
+}
+
+#[test]
+fn a_stream_applies_consecutive_numbers_once() {
+    let mut fx = TestDb::new("stream_numbers");
+    fx.sql("CREATE TABLE t (id BIGINT PRIMARY KEY, n BIGINT)");
+    let mut stream = fx.open_ingest_stream("app").unwrap();
+    assert_eq!(stream.name(), "app");
+    assert_eq!(last_seq(&stream), 0);
+    let add = |id: i64| [fx.delta("t", &[(ints(&[id, 0]), 1)])];
+
+    let out_of_order = |result, expected, got| {
+        assert!(
+            matches!(result, Err(Error::IngestSequence { expected: e, got: g }) if (e, g) == (expected, got)),
+            "{result:?}"
+        );
+    };
+    out_of_order(stream.push(0, &add(1)), 1, 0);
+    out_of_order(stream.push(2, &add(1)), 1, 2);
+    let first = applied(stream.push(1, &add(1)));
+    let second = applied(stream.push(2, &add(2)));
+    assert!(second > first);
+    assert_eq!(second, fx.latest_commit_ts());
+    let position = IngestPosition {
+        last_seq: 2,
+        as_of_commit_ts: second,
+    };
+    assert_eq!(stream.position().unwrap(), position);
+    out_of_order(stream.push(0, &add(3)), 3, 0);
+    out_of_order(stream.push(u64::MAX, &add(3)), 3, u64::MAX);
+
+    // The rows of a repeated number are not looked at, not even those of another table.
+    let again = PushOutcome::AlreadyApplied {
+        as_of_commit_ts: second,
+    };
+    fx.sql("CREATE TABLE gone (id BIGINT)");
+    let stale = [fx.delta("gone", &[(ints(&[1]), 1)])];
+    fx.sql("DROP TABLE gone");
+    for seq in [1, 2] {
+        assert_eq!(stream.push(seq, &stale).unwrap(), again);
+    }
+    assert_eq!(fx.latest_commit_ts(), second);
+    assert_eq!(fx.rows("t").total_weight(), 2);
+
+    // Without the exact commit, a later one is reported.
+    drop(stream);
+    fx.reopen();
+    let mut stream = fx.open_ingest_stream("app").unwrap();
+    let position = stream.position().unwrap();
+    assert_eq!(position.last_seq, 2);
+    assert!((second..=fx.latest_commit_ts()).contains(&position.as_of_commit_ts));
+    assert!(matches!(
+        stream.push(2, &[]),
+        Ok(PushOutcome::AlreadyApplied { as_of_commit_ts }) if as_of_commit_ts >= second
+    ));
+    applied(stream.push(3, &[fx.delta("t", &[(ints(&[3, 0]), 1)])]));
+    assert_eq!(fx.rows("t").total_weight(), 3);
+}
+
+#[test]
+fn a_rejected_batch_keeps_its_number_and_an_empty_one_uses_it() {
+    let fx = TestDb::new("stream_rejected");
+    fx.sql(
+        "CREATE TABLE t (id BIGINT PRIMARY KEY, n BIGINT NOT NULL);
+         INSERT INTO t VALUES (1, 10)",
+    );
+    let mut stream = fx.open_ingest_stream("app").unwrap();
+    let edit = |old, new| [fx.delta("t", &[(ints(&[1, old]), -1), (ints(&[1, new]), 1)])];
+
+    let before = fx.rows("t");
+    assert!(matches!(
+        stream.push(1, &edit(11, 12)),
+        Err(Error::IngestConflict { total: 1, .. })
+    ));
+    assert!(matches!(
+        stream.push(1, &[fx.delta("t", &[(ints(&[2, 0]), 2)])]),
+        Err(Error::IngestRejected { .. })
+    ));
+    let outdated = edit(10, 12);
+    fx.sql("ALTER TABLE t ADD COLUMN extra BIGINT");
+    assert!(matches!(
+        stream.push(1, &outdated),
+        Err(Error::IngestTargetInvalid(_))
+    ));
+    assert_eq!(last_seq(&stream), 0);
+    assert_eq!(fx.rows("t").total_weight(), before.total_weight());
+
+    let old = vec![int(1), int(10), Value::Null];
+    let new = vec![int(1), int(12), Value::Null];
+    applied(stream.push(1, &[fx.delta("t", &[(old, -1), (new.clone(), 1)])]));
+    applied(stream.push(2, &[]));
+    applied(stream.push(3, &[fx.delta("t", &[(new.clone(), 1), (new.clone(), -1)])]));
+    assert_eq!(last_seq(&stream), 3);
+    assert_eq!(fx.rows("t"), zset(&[(new, 1)]));
+}
+
+#[test]
+fn only_the_latest_handle_of_a_stream_is_valid() {
+    let mut fx = TestDb::new("stream_fenced");
+    fx.sql("CREATE TABLE t (n BIGINT)");
+    let add = |n: i64| [fx.delta("t", &[(ints(&[n]), 1)])];
+    let fenced = |stream: &mut IngestStream| {
+        for seq in [1, 2, 7] {
+            let result = stream.push(seq, &add(99));
+            assert!(
+                matches!(&result, Err(Error::IngestStreamFenced(name)) if name == "app"),
+                "{result:?}"
+            );
+        }
+        assert!(matches!(
+            stream.position(),
+            Err(Error::IngestStreamFenced(_))
+        ));
+    };
+    let mut first = fx.open_ingest_stream("app").unwrap();
+    let mut other = fx.open_ingest_stream("other").unwrap();
+    applied(first.push(1, &add(1)));
+    let mut second = fx.open_ingest_stream("app").unwrap();
+    fenced(&mut first);
+    assert_eq!(last_seq(&second), 1);
+    applied(second.push(2, &add(2)));
+    applied(other.push(1, &add(3)));
+
+    // A new stream with the same name does not revive the old handles.
+    assert!(fx.drop_ingest_stream("app").unwrap());
+    assert!(!fx.drop_ingest_stream("app").unwrap());
+    fenced(&mut second);
+    let mut third = fx.open_ingest_stream("app").unwrap();
+    assert_eq!(last_seq(&third), 0);
+    fenced(&mut first);
+    fenced(&mut second);
+    applied(third.push(1, &add(4)));
+    let expected: Vec<_> = (1..=4).map(|n| (ints(&[n]), 1)).collect();
+    assert_eq!(fx.rows("t"), zset(&expected));
+
+    drop((first, second, third, other));
+    fx.reopen();
+    let streams = fx.list_ingest_streams().unwrap();
+    let found: Vec<_> = streams
+        .iter()
+        .map(|s| (s.name.as_str(), s.epoch, s.position.last_seq))
+        .collect();
+    assert_eq!(found, [("app", 1, 1), ("other", 1, 1)]);
+}
+
+#[test]
+fn streams_are_listed_in_sql() {
+    let fx = TestDb::new("stream_sql");
+    assert!(query(&fx, "SHOW INGEST STREAMS").is_empty());
+    assert!(!fx.drop_ingest_stream("b").unwrap());
+    let latest = fx.latest_commit_ts();
+    assert_eq!(latest, 0, "looking does not create the table");
+    let mut b = fx.open_ingest_stream("b").unwrap();
+    let _a = fx.open_ingest_stream("a").unwrap();
+    let ts = applied(b.push(1, &[]));
+    let rows = query(&fx, "show ingest streams");
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0][..3], [text("a"), int(1), int(0)]);
+    assert_eq!(rows[1], [text("b"), int(1), int(1), int(ts as i64)]);
+
+    let mut sql = SqlSession::new(Arc::clone(&fx));
+    let stream = sql.execute_stream("SHOW INGEST STREAMS").unwrap();
+    let names: Vec<_> = stream.columns().iter().map(|c| c.name.clone()).collect();
+    assert_eq!(
+        names,
+        ["stream_name", "epoch", "last_seq", "as_of_commit_ts"]
+    );
+    let count: usize = stream.map(|batch| batch.unwrap().num_rows()).sum();
+    assert_eq!(count, 2);
+    for wrong in ["SHOW INGEST", "SHOW INGEST STREAM", "SHOW INGEST STREAMS x"] {
+        assert!(
+            matches!(sql.execute(wrong), Err(Error::SqlParse(_))),
+            "{wrong}"
+        );
+    }
+
+    for name in ["", &"x".repeat(256)] {
+        assert!(matches!(
+            fx.open_ingest_stream(name),
+            Err(Error::Unsupported(_))
+        ));
+    }
+    let longest = "x".repeat(255);
+    fx.open_ingest_stream(&longest).unwrap();
+    assert_eq!(fx.list_ingest_streams().unwrap()[2].name, longest);
+}
+
+/// The table that stores positions is not a table of the user.
+#[test]
+fn streams_leave_no_trace_in_the_catalog_and_the_change_feed() {
+    let mut fx = TestDb::new("stream_hidden");
+    fx.sql("CREATE TABLE t (n BIGINT)");
+    fx.create_cdc_slot("all", fx.latest_commit_ts() + 1, CdcSubscription::AllTables)
+        .unwrap();
+    let mut stream = fx.open_ingest_stream("app").unwrap();
+    let pushed = applied(stream.push(1, &[fx.delta("t", &[(ints(&[7]), 1)])]));
+    let last = applied(stream.push(2, &[]));
+
+    let mut reader = fx.open_cdc_slot("all").unwrap();
+    let mut commits = Vec::new();
+    let mut progress = 0;
+    while let Some(event) = reader.next_event().unwrap() {
+        match event {
+            CdcReadEvent::Batch(batch) => {
+                assert_eq!(batch.entries.len(), 1);
+                assert!(matches!(batch.entries[0], CdcEntry::ZSetDelta { .. }));
+                commits.push(batch.commit_ts);
+                reader.ack(batch.commit_ts).unwrap();
+            }
+            CdcReadEvent::Progress { through_commit_ts } => {
+                progress = through_commit_ts;
+                reader.ack(through_commit_ts).unwrap();
+            }
+        }
+    }
+    assert_eq!(commits, [pushed]);
+    assert_eq!(progress, last, "commits without rows are progress");
+    drop(reader);
+
+    assert_eq!(query(&fx, "SHOW TABLES").len(), 1);
+    let objects = query(&fx, "SHOW CDC OBJECTS");
+    assert_eq!(objects.len(), 1);
+    assert_eq!(objects[0][2], text("t"));
+    fx.sql("VACUUM; CHECKPOINT");
+
+    // Its name and its ID do not get in the way, also after a reopen.
+    fx.sql("CREATE VIEW fdb_positions AS SELECT n FROM t");
+    drop(stream);
+    fx.reopen();
+    assert_eq!(query(&fx, "SELECT * FROM fdb_positions"), [ints(&[7])]);
+    fx.sql("DROP VIEW fdb_positions; CREATE TABLE fdb_positions (n BIGINT)");
+    let (t, own) = (
+        fx.table_id("t").unwrap(),
+        fx.table_id("fdb_positions").unwrap(),
+    );
+    assert_eq!(own.0, t.0 + 1, "table IDs continue where they were");
+    fx.sql("INSERT INTO fdb_positions VALUES (5)");
+    fx.reopen();
+    assert_eq!(query(&fx, "SELECT n FROM fdb_positions"), [ints(&[5])]);
+    fx.sql("DROP TABLE fdb_positions; CREATE TABLE next (n BIGINT)");
+    assert_eq!(fx.table_id("next").unwrap().0, own.0 + 1);
+    let stream = fx.open_ingest_stream("app").unwrap();
+    assert_eq!(last_seq(&stream), 2);
+}
+
+#[test]
+fn a_push_waits_for_a_concurrent_transaction_and_then_looks_again() {
+    let fx = TestDb::new("stream_retry");
+    fx.sql(
+        "CREATE TABLE t (id BIGINT PRIMARY KEY, n BIGINT);
+         INSERT INTO t VALUES (1, 10)",
+    );
+    let mut stream = fx.open_ingest_stream("app").unwrap();
+    let edit = [fx.delta("t", &[(ints(&[1, 10]), -1), (ints(&[1, 11]), 1)])];
+
+    // Never released: the push gives up and its number stays free.
+    let mut holder = SqlSession::new(Arc::clone(&fx));
+    holder.execute("BEGIN").unwrap();
+    holder.execute("UPDATE t SET n = 20").unwrap();
+    assert!(matches!(
+        stream.push(1, &edit),
+        Err(Error::WriteConflict { .. })
+    ));
+    assert_eq!(last_seq(&stream), 0);
+
+    // Rolled back while the push waits.
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            holder.execute("ROLLBACK").unwrap();
+        });
+        applied(stream.push(1, &edit));
+    });
+    assert_eq!(fx.rows("t"), zset(&[(ints(&[1, 11]), 1)]));
+
+    // Committed while the push waits, which is a real conflict.
+    holder.execute("BEGIN").unwrap();
+    holder.execute("UPDATE t SET n = 30").unwrap();
+    let edit = [fx.delta("t", &[(ints(&[1, 11]), -1), (ints(&[1, 12]), 1)])];
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            holder.execute("COMMIT").unwrap();
+        });
+        let result = stream.push(2, &edit);
+        let conflict = conflicts(result.map(|_| IngestCounts::default())).remove(0);
+        assert_eq!(conflict.kind, ConflictKind::RowChanged);
+        assert_eq!(conflict.current, Some(values_to_tuple(&ints(&[1, 30]))));
+    });
+    assert_eq!(last_seq(&stream), 1);
 }

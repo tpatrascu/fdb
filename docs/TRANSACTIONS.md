@@ -578,7 +578,7 @@ Redo uses a local `page_cache: HashMap<PageId, PageBuf>` and runs in **two passe
   - Reloads `PageId::CATALOG`, installs latest `root_changes` for tables and owner-verified `index_root_changes` for surviving indexes, and writes the updated `CatalogPage` if needed.
 - **Pass 2b (Physiological slot and index records):**
   - Replays `IndexInsert`, `IndexDelete`, `InsertSlot` (skipping empty-value overflow undo anchors), `UpdateColumns` (verifying `is_occupied(slot) && xmin == frame.txn_id`), `MarkDeleted`, and `ClearSlot` whenever `PageHeader::read_lsn(page) < frame.lsn`.
-  - Skips records whose `frame.lsn < drop_lsn` for a dropped table or index.
+  - Skips records whose `frame.lsn < drop_lsn` for a dropped table or index, and slot records older than the retirement of their page.
   - Handles lazy `ALTER TABLE ADD COLUMN` by replaying older records against the `page.num_columns()` prefix stored on the leaf.
   - Retires all pages traced to any `index_builds` entry absent from `surviving_indexes` (reclaiming abandoned `CREATE INDEX` trees).
 

@@ -2501,3 +2501,148 @@ fn query(s: &mut fdb::SqlSession, sql: &str) -> Vec<Vec<Value>> {
         other => panic!("{sql}: {other:?}"),
     }
 }
+
+/// Several threads fight for the same streams while other transactions, a checkpointer and a CDC
+/// consumer get in their way. Every number must be applied exactly once.
+#[test]
+fn racing_handles_apply_every_batch_once() {
+    use fdb::exec::batch::rows_to_record_batch;
+    use fdb::{CdcSubscription, Error, ExecBatch, IngestDelta, PushOutcome};
+    const STREAMS: i64 = 2;
+    const THREADS: usize = 6;
+    const BATCHES: u64 = 300;
+
+    let dir = test_dir("racing_ingest_streams");
+    let config = DbConfig {
+        page_size: 8192,
+        sync_on_commit: false,
+        ..Default::default()
+    };
+    let db = Arc::new(Database::open(&dir, config.clone()).unwrap());
+    let id = db
+        .create_table(
+            "t",
+            vec![
+                ColumnDef::new("stream", DataType::Int64, false),
+                ColumnDef::new("seq", DataType::Int64, false),
+            ],
+        )
+        .unwrap();
+    db.create_index("t_unique", id, vec![0, 1], true).unwrap();
+    let schema = db.table_schema(id).unwrap().to_arrow_schema(None, false);
+    let target = db.ingest_target("t").unwrap();
+
+    let stop = AtomicBool::new(false);
+    let (fenced, duplicates) = (AtomicUsize::new(0), AtomicUsize::new(0));
+    thread::scope(|scope| {
+        let (db, schema, target, stop) = (&db, &schema, &target, &stop);
+        let (fenced, duplicates) = (&fenced, &duplicates);
+        // A slot that comes and goes makes transactions fail with `CdcConsumerRaced`.
+        scope.spawn(move || {
+            while !stop.load(Ordering::Acquire) {
+                let from = db.latest_commit_ts() + 1;
+                let slot = match db.create_cdc_slot("s", from, CdcSubscription::AllTables) {
+                    Ok(slot) => slot,
+                    // A commit was faster.
+                    Err(Error::CdcSlotExpired { .. }) => continue,
+                    Err(e) => panic!("create slot: {e:?}"),
+                };
+                thread::sleep(std::time::Duration::from_millis(2));
+                db.drop_cdc_slot("s", slot.generation).unwrap();
+                db.list_ingest_streams().unwrap();
+                db.checkpoint().unwrap();
+            }
+        });
+        // Holds keys that the streams are about to insert, and rolls back.
+        scope.spawn(move || {
+            let mut n = 0;
+            while !stop.load(Ordering::Acquire) {
+                n += 1;
+                let streams = db.list_ingest_streams().unwrap();
+                let next = streams.first().map_or(1, |s| s.position.last_seq + 2) as i64;
+                let mut txn = db.begin_txn();
+                match txn.insert(id, vec![Value::Int64(n % STREAMS), Value::Int64(next)]) {
+                    Ok(_) => thread::sleep(std::time::Duration::from_millis(1)),
+                    Err(Error::UniqueViolation { .. } | Error::WriteConflict { .. }) => {}
+                    Err(e) => panic!("insert: {e:?}"),
+                }
+                txn.abort().unwrap();
+            }
+        });
+        let pushers: Vec<_> = (0..THREADS)
+            .map(|thread| {
+                scope.spawn(move || {
+                    let number = thread as i64 % STREAMS;
+                    let name = format!("stream-{number}");
+                    'open: loop {
+                        let mut stream = db.open_ingest_stream(&name).unwrap();
+                        // Take turns, but do not wait for each other.
+                        for step in 0.. {
+                            let last = match stream.position() {
+                                Ok(position) => position.last_seq,
+                                Err(Error::IngestStreamFenced(_)) => {
+                                    fenced.fetch_add(1, Ordering::Relaxed);
+                                    // Give the new owner time for some batches.
+                                    thread::sleep(std::time::Duration::from_millis(3));
+                                    continue 'open;
+                                }
+                                Err(e) => panic!("position: {e:?}"),
+                            };
+                            if last == BATCHES {
+                                return;
+                            }
+                            // Now and then, send the last batch again.
+                            let seq = if step % 7 == 3 { last.max(1) } else { last + 1 };
+                            let row = vec![Value::Int64(number), Value::Int64(seq as i64)];
+                            let delta = [IngestDelta {
+                                target: target.clone(),
+                                rows: ExecBatch::new(rows_to_record_batch(schema, &[row]).unwrap()),
+                            }];
+                            match stream.push(seq, &delta) {
+                                Ok(PushOutcome::Applied { .. }) => {}
+                                Ok(PushOutcome::AlreadyApplied { .. }) => {
+                                    duplicates.fetch_add(1, Ordering::Relaxed);
+                                }
+                                Err(
+                                    Error::IngestStreamFenced(_)
+                                    | Error::WriteConflict { .. }
+                                    | Error::CdcConsumerRaced { .. },
+                                ) => {}
+                                Err(e) => panic!("push: {e:?}"),
+                            }
+                        }
+                    }
+                })
+            })
+            .collect();
+        let results: Vec<_> = pushers.into_iter().map(|h| h.join()).collect();
+        stop.store(true, Ordering::Release);
+        for result in results {
+            result.unwrap();
+        }
+    });
+    assert!(fenced.into_inner() > 0, "no handle was fenced");
+    assert!(duplicates.into_inner() > 0, "no batch was repeated");
+
+    let check = |db: &Arc<Database>| {
+        let mut s = fdb::SqlSession::new(Arc::clone(db));
+        let counts = query(
+            &mut s,
+            "SELECT stream, COUNT(*), MIN(seq), MAX(seq) FROM t GROUP BY stream ORDER BY stream",
+        );
+        let expected: Vec<Vec<Value>> = (0..STREAMS)
+            .map(|n| {
+                let all = BATCHES as i64;
+                [n, all, 1, all].map(Value::Int64).to_vec()
+            })
+            .collect();
+        assert_eq!(counts, expected);
+        for stream in db.list_ingest_streams().unwrap() {
+            assert_eq!(stream.position.last_seq, BATCHES);
+        }
+    };
+    check(&db);
+    drop(db);
+    check(&Arc::new(Database::open(&dir, config).unwrap()));
+    std::fs::remove_dir_all(dir).unwrap();
+}

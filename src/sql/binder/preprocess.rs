@@ -112,7 +112,9 @@ fn starts_with_custom_statement(sig: &[&Token]) -> bool {
     }
     if sig.len() >= 2
         && is_unquoted_kw(sig[0], "show")
-        && (is_unquoted_kw(sig[1], "indexes") || is_unquoted_kw(sig[1], "cdc"))
+        && (is_unquoted_kw(sig[1], "indexes")
+            || is_unquoted_kw(sig[1], "cdc")
+            || is_unquoted_kw(sig[1], "ingest"))
     {
         return true;
     }
@@ -501,6 +503,7 @@ fn try_parse_custom_statement(
                 || (sig_prefix.len() >= 2
                     && is_unquoted_kw(sig_prefix[0], "show")
                     && (is_unquoted_kw(sig_prefix[1], "cdc")
+                        || is_unquoted_kw(sig_prefix[1], "ingest")
                         || is_unquoted_kw(sig_prefix[1], "indexes")))
                 || (sig_prefix.len() >= 2
                     && is_unquoted_kw(sig_prefix[0], "alter")
@@ -568,6 +571,14 @@ fn try_parse_custom_statement(
         return Err(Error::SqlParse(
             "expected SHOW CDC CONFIG or SHOW CDC OBJECTS".into(),
         ));
+    }
+
+    // SHOW INGEST STREAMS
+    if sig.len() >= 2 && is_unquoted_kw(sig[0], "show") && is_unquoted_kw(sig[1], "ingest") {
+        if sig.len() == 3 && is_unquoted_kw(sig[2], "streams") {
+            return Ok(Some(BoundStatement::ShowIngestStreams));
+        }
+        return Err(Error::SqlParse("expected SHOW INGEST STREAMS".into()));
     }
 
     // ALTER DATABASE ...

@@ -342,6 +342,7 @@ pub enum PhysicalPlan {
     },
     ShowCdcConfig,
     ShowCdcObjects,
+    ShowIngestStreams,
     DropTable {
         name: String,
         if_exists: bool,
@@ -695,6 +696,7 @@ fn plan_stmt_inner(
         }),
         BoundStatement::ShowCdcConfig => Ok(PhysicalPlan::ShowCdcConfig),
         BoundStatement::ShowCdcObjects => Ok(PhysicalPlan::ShowCdcObjects),
+        BoundStatement::ShowIngestStreams => Ok(PhysicalPlan::ShowIngestStreams),
         BoundStatement::DropTable { name, if_exists } => {
             Ok(PhysicalPlan::DropTable { name, if_exists })
         }
@@ -4816,6 +4818,9 @@ impl PhysicalPlan {
             }
             PhysicalPlan::ShowCdcObjects => {
                 let _ = write!(out, "{pad}ShowCdcObjects");
+            }
+            PhysicalPlan::ShowIngestStreams => {
+                let _ = write!(out, "{pad}ShowIngestStreams");
             }
             PhysicalPlan::DropTable { name, .. } => {
                 let _ = write!(out, "{pad}DropTable [table={name}]");

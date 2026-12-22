@@ -15,9 +15,9 @@ use arrow_array::RecordBatch;
 
 use crate::btree::{
     TableHandle, TableMorselPlan, UniqueCheckOutcome, VacuumStats, check_row_unique_conflict,
-    collect_leaves_in_range, collect_table_pages, delete_row, init_empty_table_root, insert_row,
-    point_get, point_get_with_sweeper, row_has_live_key, split_table_morsels, sweep_table_hints,
-    undo_row, update_row, vacuum_table_with_sweeper,
+    collapse_tree, collect_leaves_in_range, collect_table_pages, delete_row, init_empty_table_root,
+    insert_row, point_get, point_get_with_sweeper, row_has_live_key, split_table_morsels,
+    sweep_table_hints, undo_row, update_row, vacuum_table_with_sweeper,
 };
 use crate::cdc::codec::{encode_cdc_entry, frame_table_bytes, pack_frame_entries};
 use crate::cdc::log::CdcAppendTicket;
@@ -55,6 +55,7 @@ use crate::index::{
     snapshot_index_leaf_entries,
 };
 use crate::ingest::IngestConfig;
+use crate::ingest::positions::Positions;
 use crate::mvcc::hint_sweeper::{
     HintSweepResult, HintSweeper, HintSweeperConfig, HintSweeperStats,
 };
@@ -230,6 +231,13 @@ struct CatalogState {
     cdc_config: CdcConfig,
 }
 
+impl CatalogState {
+    /// Whether a table exists that users can refer to.
+    fn has_table(&self, table_id: TableId) -> bool {
+        !table_id.is_system() && self.tables_by_id.contains_key(&table_id)
+    }
+}
+
 /// Tables whose sampled column statistics [`Database`] keeps at once.
 const COLUMN_STATS_CACHE_TABLES: usize = 1024;
 
@@ -286,6 +294,7 @@ pub struct Database {
     /// Evictions whose views no longer get the changes of transactions.
     handled_evictions: AtomicU64,
     view_recovery: Mutex<ViewRecoveryStats>,
+    positions: Positions,
     spine_compactions: Arc<AtomicU64>,
     /// Sampled column statistics per table (ENG-6), keyed by schema version, structure
     /// epoch and estimated rows. Temporary tables share it: their IDs are never reused.
@@ -524,7 +533,9 @@ impl Database {
             // BEFORE coverage reconciliation, discard, or WAL projection.
             cdc.apply_config(cat.cdc_config.clone());
             for entry in &cat.tables {
-                cdc.register_table_schema(&entry.schema);
+                if !entry.schema.table_id.is_system() {
+                    cdc.register_table_schema(&entry.schema);
+                }
             }
             for view in &cat.views {
                 let tables = transitive_catalog_source_tables(&cat.views, view.view_id);
@@ -653,7 +664,9 @@ impl Database {
 
         for entry in catalog_data.tables {
             let tid = entry.schema.table_id;
-            max_tid = max_tid.max(tid.0 + 1);
+            if !tid.is_system() {
+                max_tid = max_tid.max(tid.0 + 1);
+            }
             // Recover exact max RowId from the rightmost leaf so RowIds never collide after crash.
             let max_existing = find_max_row_id_in_tree(&bp, entry.root_page_id).unwrap_or(0);
             let next_row_id = RowId(entry.next_row_id.0.max(max_existing + 1).max(1));
@@ -665,7 +678,9 @@ impl Database {
                 entry.avg_varlen_budget,
             ));
             tables_by_id.insert(tid, handle);
-            table_ids_by_name.insert(name, tid);
+            if !tid.is_system() {
+                table_ids_by_name.insert(name, tid);
+            }
         }
 
         for entry in catalog_data.indexes {
@@ -786,6 +801,7 @@ impl Database {
             next_in_memory_view_id: AtomicU32::new(crate::types::TEMP_ID_BIT),
             handled_evictions: AtomicU64::new(0),
             view_recovery: Mutex::default(),
+            positions: Positions::default(),
             spine_compactions: Arc::new(AtomicU64::new(0)),
             column_stats_cache: Mutex::default(),
             last_recovery: recovery_opt,
@@ -995,9 +1011,13 @@ impl Database {
         estimate_prefix_ndv(&self.bp, &index, types)
     }
 
+    pub(crate) fn positions(&self) -> &Positions {
+        &self.positions
+    }
+
     pub fn stats(&self) -> DatabaseStats {
         let (next_page_id, _) = self.disk.alloc_state();
-        let table_count = self.catalog.read().unwrap().tables_by_id.len();
+        let table_count = self.catalog.read().unwrap().table_ids_by_name.len();
         let (visibility_fast_path_hits, visibility_slow_path_scans) =
             self.txn_mgr.visibility_stats();
         DatabaseStats {
@@ -1149,7 +1169,9 @@ fn find_max_row_id_in_tree(bp: &BufferPool, root: PageId) -> Result<u64> {
                 let occ = leaf.occupancy_bitmap();
                 let rids = leaf.row_ids();
                 let cap = leaf.slot_capacity();
-                let mut mx = 0u64;
+                // Rows of the leaves to the left are below the fence, which matters if this
+                // leaf is empty.
+                let mut mx = leaf.min_key().0;
                 for (wi, &w) in occ.iter().enumerate() {
                     let mut word = w;
                     let base = wi * 64;
@@ -1199,6 +1221,7 @@ use view_ttl::ViewTtlSweeper;
 pub use view_ttl::{ViewTtl, ViewTtlStats};
 mod txn;
 pub(crate) use txn::OwnedIndexScan;
+pub(crate) use txn::TxnOps;
 use txn::TxnState;
 pub use txn::{OwnedTransaction, Transaction};
 mod checkpoint;

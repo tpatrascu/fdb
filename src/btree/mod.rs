@@ -31,7 +31,9 @@ use crate::index::key::encode_key_prefix;
 use crate::mvcc::hint_sweeper::{HintSweepResult, HintSweeper};
 use crate::mvcc::txn::{Snapshot, TxnManager, UniqueSlotState};
 use crate::page::btree_internal::{BTreeInternalMut, BTreeInternalRef};
-use crate::page::pax_leaf::{PaxLayout, PaxLeafMut, PaxLeafRef, bitmap_get};
+use crate::page::pax_leaf::{
+    NoOverflowReader, NoOverflowWriter, PaxLayout, PaxLeafMut, PaxLeafRef, bitmap_get,
+};
 use crate::page::varlen::{VarKind, overflow_threshold, read_overflow_page};
 use crate::page::{PageBuf, PageHeader, PageType, stamp_page_checksum};
 use crate::storage::buffer_pool::{BufferPool, PageWriteGuard};
@@ -723,23 +725,35 @@ fn publish_compacted_leaf(
     guard: &mut PageWriteGuard<'_>,
     table_id: TableId,
     page_id: PageId,
-    mut compacted: PageBuf,
+    compacted: PageBuf,
     freed_chain_heads: &[PageId],
 ) -> Result<Lsn> {
     let mut retired_overflow = Vec::new();
     for &head in freed_chain_heads {
         bp.collect_overflow_chain(head, &mut retired_overflow)?;
     }
+    publish_leaf_image(bp, guard, table_id, page_id, compacted, retired_overflow)
+}
+
+/// The part of [`publish_compacted_leaf`] after the abandoned pages are known.
+fn publish_leaf_image(
+    bp: &BufferPool,
+    guard: &mut PageWriteGuard<'_>,
+    table_id: TableId,
+    page_id: PageId,
+    mut compacted: PageBuf,
+    mut retired: Vec<PageId>,
+) -> Result<Lsn> {
     // Ascending and unique is the record encoding's contract.
-    retired_overflow.sort_unstable();
-    retired_overflow.dedup();
+    retired.sort_unstable();
+    retired.dedup();
     let lsn = bp.append_wal_buffered(TxnId::NONE, || WalRecord::LeafCompaction {
         table_id,
         page_id,
         image: compacted.as_slice().to_vec(),
-        retired_overflow: retired_overflow.clone(),
+        retired_overflow: retired.clone(),
     })?;
-    if !retired_overflow.is_empty() {
+    if !retired.is_empty() {
         // Reclamation needs this record durable anyway (it frees pages the log must already
         // describe as retired), so paying for it here costs no extra sync and keeps a WAL
         // failure determinate. A compaction that retires nothing stays out of the sync path
@@ -751,8 +765,8 @@ fn publish_compacted_leaf(
         stamp_page_checksum(b);
     });
     guard.replace_buf(compacted, lsn);
-    if !retired_overflow.is_empty() {
-        bp.free_pages(&retired_overflow, lsn)?;
+    if !retired.is_empty() {
+        bp.free_pages(&retired, lsn)?;
     }
     Ok(lsn)
 }
@@ -1517,6 +1531,81 @@ pub(crate) fn vacuum_table_with_sweeper(
     Ok(stats)
 }
 
+/// Turn a tree whose remaining row versions fit in one page into a single leaf and free all other
+/// pages. Returns `false` if they do not fit, or if there is nothing to free.
+///
+/// `RowId`s only grow, so the leaves that a vacuum emptied are never filled again. This gives them
+/// back. The new leaf takes the place of the root page, and one `LeafCompaction` record holds both
+/// its image and the retired pages, so the catalog does not change.
+///
+/// Only for tables without overflow values that no other code reads by remembered page IDs. That
+/// is true for system tables, but not for user tables: scans collect the IDs of leaves first and
+/// read them without `smo_lock`.
+pub(crate) fn collapse_tree(bp: &BufferPool, table: &TableHandle) -> Result<bool> {
+    let _smo = table.smo_lock.write().unwrap();
+    table.ensure_structure_ready()?;
+    let root = table.root_page();
+    let schema = table.schema_snapshot();
+    let layout = PaxLayout::compute(bp.page_size(), &schema, table.avg_varlen_budget)?;
+
+    let leaves = collect_leaf_chain_locked(bp, table, RowId(0), None)?;
+    if leaves == [root] {
+        return Ok(false);
+    }
+    let mut image = PageBuf::new(bp.page_size());
+    image.with_mut(|buf| {
+        let (none, start, end) = (PageId::NONE, RowId(0), RowId(u64::MAX));
+        PaxLeafMut::init(
+            buf,
+            root,
+            &schema,
+            &layout,
+            none,
+            none,
+            start,
+            end,
+            Lsn::ZERO,
+        );
+    });
+    let mut slot = 0usize;
+    for leaf_id in leaves {
+        let guard = bp.fetch_read(leaf_id)?;
+        let leaf = PaxLeafRef::new(&guard)?;
+        if leaf.overflow_ref_count() > 0 {
+            return Ok(false);
+        }
+        for source in (0..leaf.slot_capacity()).filter(|&s| leaf.is_occupied(s)) {
+            if slot == layout.slot_capacity {
+                return Ok(false);
+            }
+            let values = leaf.read_row(&schema, source, None, &NoOverflowReader)?;
+            let written = image.with_mut(|buf| {
+                PaxLeafMut::open(buf)?.insert_row_at_slot(
+                    &schema,
+                    slot as u16,
+                    RowId(leaf.row_ids()[source]),
+                    TxnId(leaf.xmins()[source]),
+                    TxnId(leaf.xmaxs()[source]),
+                    &values,
+                    &mut NoOverflowWriter,
+                )
+            });
+            match written {
+                Ok(()) => slot += 1,
+                Err(Error::PageFull { .. }) => return Ok(false),
+                Err(err) => return Err(err),
+            }
+        }
+    }
+
+    let mut retired = collect_table_pages_locked(bp, table)?;
+    retired.retain(|&page| page != root);
+    let mut guard = bp.fetch_write(root)?;
+    let published = publish_leaf_image(bp, &mut guard, table.table_id, root, image, retired);
+    table.bump_smo_epoch();
+    published.map(|_| true)
+}
+
 /// Synchronously sweep all PAX leaf pages of `table`, stamping committed `xmin_committed_hint`
 /// bits and `max_commit_ts` in-place without writing WAL records.
 pub fn sweep_table_hints(
@@ -1565,6 +1654,11 @@ pub fn free_table_pages(bp: &BufferPool, table: &TableHandle, lsn: Lsn) -> Resul
 /// Caller keeps the table quiescent through catalog publication and reclamation.
 pub(crate) fn collect_table_pages(bp: &BufferPool, table: &TableHandle) -> Result<Vec<PageId>> {
     let _smo = table.smo_lock.write().unwrap();
+    collect_table_pages_locked(bp, table)
+}
+
+/// Caller holds `smo_lock` for writing.
+fn collect_table_pages_locked(bp: &BufferPool, table: &TableHandle) -> Result<Vec<PageId>> {
     table.ensure_structure_ready()?;
     let schema = table.schema_snapshot();
     let mut stack = vec![table.root_page()];
@@ -1655,7 +1749,6 @@ pub(crate) fn collect_table_pages(bp: &BufferPool, table: &TableHandle) -> Resul
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::page::pax_leaf::NoOverflowWriter;
     use crate::storage::disk::DiskManager;
     use crate::types::{ColumnDef, DataType};
     use crate::wal::manager::WalManager;

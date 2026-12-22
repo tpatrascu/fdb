@@ -48,7 +48,7 @@ impl RecordingPolicy {
 
     #[inline]
     pub(crate) fn includes(&self, table_id: TableId) -> bool {
-        self.scope.includes(table_id)
+        !table_id.is_system() && self.scope.includes(table_id)
     }
 
     /// Whether a transaction has to keep the logical changes it makes to `table_id`.

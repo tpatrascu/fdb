@@ -2,6 +2,7 @@ use super::*;
 mod adversarial;
 mod cdc_phase6d;
 mod in_memory_views;
+mod ingest_streams;
 mod view_checkpoint;
 mod view_replication;
 mod view_ttl;
@@ -5821,32 +5822,32 @@ fn async_view_waits_for_spill_held_by_others_and_fails_on_its_own_overflow() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// The high ID bit routes a table or index to the session temp store, so no permanent
-/// allocation path may hand it out.
+/// The high ID bit routes a table or index to the session temp store, and the ID below it belongs
+/// to the table of positions, so no permanent allocation path may hand them out.
 #[test]
-fn permanent_table_and_index_ids_stop_below_the_temporary_bit() {
-    use crate::types::TEMP_ID_BIT;
-    let mut next = TEMP_ID_BIT - 1;
+fn permanent_table_and_index_ids_stop_below_the_reserved_ones() {
+    let limit = TableId::POSITIONS.0;
+    let mut next = limit - 1;
     assert_eq!(
         super::catalog::take_permanent_id(&mut next, "table").unwrap(),
-        TEMP_ID_BIT - 1
+        limit - 1
     );
     assert!(matches!(
         super::catalog::take_permanent_id(&mut next, "table"),
         Err(Error::InvalidSchema(m)) if m == "table IDs have been exhausted"
     ));
-    assert_eq!(next, TEMP_ID_BIT);
+    assert_eq!(next, limit);
 
     let dir = stage3_test_dir("permanent_id_ceiling");
     let db = Database::open(&dir, DbConfig::default()).unwrap();
     let cols = || vec![ColumnDef::new("a", crate::DataType::Int64, false)];
     {
         let mut cat = db.catalog.write().unwrap();
-        cat.next_table_id = TEMP_ID_BIT - 1;
-        cat.next_index_id = TEMP_ID_BIT - 1;
+        cat.next_table_id = limit - 1;
+        cat.next_index_id = limit - 1;
     }
     let last = db.create_table("last", cols()).unwrap();
-    assert!(!last.is_temp());
+    assert!(!last.is_temp() && !last.is_system());
     assert!(db.create_table("over", cols()).is_err());
     let index = db.create_index("last_a", last, vec![0], false).unwrap();
     assert!(!index.is_temp());

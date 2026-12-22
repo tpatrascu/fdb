@@ -186,15 +186,19 @@ All 41 variants of `Error` ([`error.rs`](../src/error.rs)) are grouped below int
 
 ### 9. Z-Set Ingestion
 
-Raised by `OwnedTransaction::apply_zset` and `Database::ingest_target` ([`ingest/`](../src/ingest/mod.rs)).
+Raised by `OwnedTransaction::apply_zset`, `Database::ingest_target` and `IngestStream` ([`ingest/`](../src/ingest/mod.rs)).
 
 | Variant | `Display` Format | Meaning & Modules Raising It | Retryable? | Txn / Session Usability | Recommended Caller Action |
 | --- | --- | --- | --- | --- | --- |
 | `IngestConflict { read_ts, total, rows }` | `<total> row(s) of the delta conflict with the snapshot at commit_ts <read_ts>, first in '<relation>': <kind>` | Retracted rows do not exist as given, or inserted keys are taken. `rows` describes the first 100 conflicts, each with a `ConflictKind`. The message contains no row contents. | Not with the same delta, unless the rows change back. | Txn remains usable. Nothing was written. | Read the current rows, redo the change and apply it again. |
 | `IngestRejected { relation, reason }` | `delta for '<relation>' rejected: <reason>` | The delta can never apply: wrong columns, a missing or overflowing weight, a weight above 1 with a primary key, two inserted rows with the same unique key, two deltas for one table, or more rows than `ingest.max_rows_per_txn`. | No. | Txn remains usable. Nothing was written. | Fix the delta or split it. |
 | `IngestTargetInvalid(String)` | `invalid ingest target: <reason>` | The name belongs to a view, or the table's schema or indexes changed since the target was resolved. | Yes, with a new target. | Txn remains usable, or becomes `abort_only` if a column was added during the writes. | Resolve the target again. |
+| `IngestSequence { expected, got }` | `batch <got> pushed to an ingest stream that expects batch <expected>` | `IngestStream::push` got a number that is neither applied nor the next one. | No. | The stream remains usable. Nothing was written. | Push batch `expected`. |
+| `IngestStreamFenced(String)` | `ingest stream '<name>' was opened again or dropped, this handle is no longer valid` | A later `open_ingest_stream` or `drop_ingest_stream` took the stream away from this handle. | No. | The handle is unusable. Nothing was written. | Stop, or open the stream again to take over. |
 
 `apply_zset` also returns `WriteConflict`, `NotNullViolation`, `IndexKeyTooLarge` and `MemoryLimitExceeded` with their usual meaning. A `WriteConflict` says nothing about the delta: retry it in a new transaction.
+
+`IngestStream::push` runs its own transaction and retries `WriteConflict` and `CdcConsumerRaced` up to 8 times before it returns them. After `CommittedWithDegradedCdc` the batch is applied and its number is used. After `CommitOutcomeUnknown` every use of the stream fails with `RecoveryRequired` until the database is reopened.
 
 ---
 
