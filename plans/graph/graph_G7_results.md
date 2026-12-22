@@ -27,7 +27,8 @@ Tracking [phase G7](graph_plan.md#phase-g7-incremental-views-dbsp--p2-language-c
 - `CircuitOp::TableFunc` maps rows and keeps their weights. `FULL JOIN` tracks matches on both sides.
 - Bitwise aggregates count each bit, so rows can be retracted. `ARG_*` and `ARRAY_AGG` keep their inputs sorted in a spine.
 - The fixed point keeps candidates and discovery rounds per member of a recursive group and evaluates every step with one variant per self-reference.
-- Checkpoints gained the slot roles 10–17. The format version stays V1.
+- Checkpoints gained the slot roles 10–18. The format version stays V1.
+- `VARIANCE`, `STDDEV` and `STRING_AGG` were added to views after the phase was committed. Variances keep retractable exact sums and share the final step with batch queries, so the results have the same bits. `STRING_AGG` keeps its values and separators sorted in a spine (slot role 18), as `ARRAY_AGG` does. Batch `STRING_AGG` now breaks ties between equal values by separator, because arrival order decided them before.
 - `DISTINCT ON ... ORDER BY` is accepted in views. The `ORDER BY` picks the rows, so it does not count as a sort of the result.
 
 ## Recursion and types (G7.2)
@@ -43,20 +44,22 @@ Tracking [phase G7](graph_plan.md#phase-g7-incremental-views-dbsp--p2-language-c
 - `INTERSECT ALL` and `EXCEPT ALL` count rows with the ordinary aggregate, so they spill and work in views.
 - `NTILE`, `PERCENT_RANK` and `CUME_DIST` are expressions over existing window functions. `NTH_VALUE` is a new window function.
 
-## Deviations from the plan
+## Deviations from the original plan
 
-- `ROW` has no Arrow `StructArray` form. It cannot be selected, stored or passed to other functions. All uses that the plan names are covered.
+The [plan](graph_plan.md) and the [requirements](../../specs/graph_reqs.md) now describe the implemented behavior. The original plan differed in these points:
+
+- The original plan asked for Arrow `StructArray` support for run-time `ROW` values. This was dropped: `ROW` works only in comparisons and as an `ARG_MIN` or `ARG_MAX` key. It cannot be selected, stored or passed to other functions. No workload needs that.
 - Variance uses exact sums of `x` and `x²` instead of Chan's or Welford's method. A running mean depends on the order of merges, which would break the determinism contract (ENG-11).
 - `SEARCH BREADTH FIRST` returns only the depth, as the plan says. PostgreSQL also orders by the search columns. `SEARCH DEPTH FIRST` over several columns needs a common type for them.
 - `LIMIT` with `OFFSET` also stops a recursion early. The plan covers only `OFFSET 0`. A `WHERE` between the CTE and the `LIMIT` prevents the early stop.
 - `MERGE` conditions and values cannot contain subqueries, and there is no `merge_action()`.
-- `VARIANCE`, `STDDEV`, `MODE` and `STRING_AGG` are rejected in views.
+- `MODE` is rejected in views.
 
 ## Verification
 
 | Check | Result |
 | --- | --- |
-| All tests of all targets (debug, assertions on) | 1,247 passed, 0 failed, 6 ignored |
+| All tests of all targets (debug, assertions on) | 1,249 passed, 0 failed, 6 ignored (including the later view aggregates) |
 | `cargo clippy --locked --all-targets -- -D warnings` | Passed |
 | `cargo fmt --all -- --check` | Passed |
 | `docs_tests` (part of the full run) | Passed |
@@ -65,7 +68,7 @@ Tracking [phase G7](graph_plan.md#phase-g7-incremental-views-dbsp--p2-language-c
 
 - The tests ran as parallel chunks of the same binaries that `cargo test --locked --all-targets` builds. The number of tests run was compared with the number listed. Databases and spill files were on local ext4.
 - X4, X5, X8 and X9 are checked against Rust oracles. X4, X5 and X8 run with one and four workers and with a 256 KiB limit that forces spills. X9 applies 18 random changes to each of five graphs, with a checkpoint and a reopen that replays changes.
-- `g7_views_match_their_queries_under_random_changes` compares 24 views with their queries after each of 36 random changes, for three seeds, `SYNC` and `ASYNC`, across a checkpoint and a reopen without a reseed.
+- `g7_views_match_their_queries_under_random_changes` compares 28 views with their queries after each of 36 random changes, for three seeds, `SYNC` and `ASYNC`, across a checkpoint and a reopen without a reseed.
 - **Benchmark.** The first scale 12 run missed the gate "configured θ near the faster fixed strategy": the hub traversal took 26.4 ms with a limit of 22.4 ms. Eight alternating runs of this tree and of commit `3360a04` passed the gate every time, with equal timings, so that run was noise. The default scale (`2^16` vertices) was stopped after 280 s in the 64-source query. The rows before it completed, but its gates were not evaluated. Release builds used `CARGO_PROFILE_RELEASE_LTO=off` and `CARGO_PROFILE_RELEASE_CODEGEN_UNITS=8`.
 - **Unrelated test race fixed.** `a_checkpoint_waits_for_output_and_reports_why_it_cannot_go_on` failed once in a full run, and once in 160 runs at commit `3360a04`. An `ASYNC` view could still lack the second commit when the checkpoint began. The test now waits for it.
 - `git diff --check` reports one line in `graph_plan.md`. Its two trailing spaces are a Markdown line break that was there before.

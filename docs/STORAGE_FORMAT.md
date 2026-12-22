@@ -760,8 +760,8 @@ Roles: `0` output, `1` distinct input, `2` join left, `3` join right, `4` join r
 `5` group state, `6` `MIN`/`MAX` values, `7` `DISTINCT` aggregate values, `8` window input,
 `9` top-k input, `10` recursion candidates, `11` recursion discovery rounds, `12` recursion join
 side, `13` recursion join input, `14` `ARG_MIN`/`ARG_MAX` entries, `15` `ARRAY_AGG` elements,
-`16` join left match count of a `FULL JOIN`, `17` recursion join side count. `agg` is the
-aggregate's position for roles `6`, `7`, `14` and `15`.
+`16` join left match count of a `FULL JOIN`, `17` recursion join side count, `18` `STRING_AGG`
+values and separators. `agg` is the aggregate's position for roles `6`, `7`, `14`, `15` and `18`.
 
 Publication order:
 

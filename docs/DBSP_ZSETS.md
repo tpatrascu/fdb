@@ -76,7 +76,7 @@ Live materialized views compile any incrementalizable optimizer `PlanGraph` into
 | --- | --- | --- |
 | `SpineDistinctOp` | `FullRow` | Tracks exact `i64` input multiplicities across L0..Lk runs and emits $\Delta \in \{-1, 0, +1\}$ on $0 \leftrightarrow >0$ transitions. |
 | `SpineBilinearJoinOp` / `SpineOuterJoinOp` / `SpineSemiJoinOp` | `JoinPrefix` (encoded join key + full-row tiebreaker, Bloom-indexed on key prefix) | Supports `Inner`, `Cross`, `Left`, `Full`, `Semi`, and `Anti` joins with NULL sentinels, `IS NOT DISTINCT FROM`, residual predicates, simultaneous left+right mutations, and bounded block-pair tiling. |
-| `SpineGroupByOp` | `SortPrefix` on group key (+ `DISTINCT` / `MIN`/`MAX` secondary spines) | Supports `COUNT(*)`, `COUNT`, `SUM`, `AVG`, `MIN`, `MAX`, `BOOL_*`, `BIT_*`, `ARG_MIN`, `ARG_MAX` and `ARRAY_AGG`, with `FILTER` and `DISTINCT` where SQL allows them. Bitwise aggregates count each bit, so that rows can leave again. `ARG_*` and `ARRAY_AGG` keep their inputs sorted in a secondary spine. Also checked `arrow_buffer::i256` integer overflow pre-WAL, retraction-exact `RetractableFloatSum` (exact cancellation + `NaN`/`±Inf` recovery), and empty-table ungrouped SQL semantics. |
+| `SpineGroupByOp` | `SortPrefix` on group key (+ `DISTINCT` / `MIN`/`MAX` secondary spines) | Supports `COUNT(*)`, `COUNT`, `SUM`, `AVG`, `MIN`, `MAX`, `BOOL_*`, `BIT_*`, `ARG_MIN`, `ARG_MAX`, `ARRAY_AGG`, `STRING_AGG`, `VAR_*` and `STDDEV_*`, with `FILTER` and `DISTINCT` where SQL allows them. Bitwise aggregates count each bit, so that rows can leave again. `ARG_*`, `ARRAY_AGG` and `STRING_AGG` keep their inputs sorted in a secondary spine. The last two rebuild a changed group's result from it. Variances keep a count and the retractable exact sums of `x` and `x²`, and share the final step with batch queries, so a view returns the same bits. Also checked `arrow_buffer::i256` integer overflow pre-WAL, retraction-exact `RetractableFloatSum` (exact cancellation + `NaN`/`±Inf` recovery), and empty-table ungrouped SQL semantics. |
 | `SpineWindowOp` | Self-delimiting partition prefix + order keys + full-row tiebreaker | Re-evaluates only partitions touched by $\Delta$ using the shared `WindowPartition` / `WindowPartitionEvaluator` (with spilled partition replay under tight memory caps). |
 | `SpineTopKOp` | `OrderKey` + full-row tiebreaker | Maintains the full sorted multiset spine and diffs `positive_range_iter(offset, limit)` across old and new snapshots. |
 | `MaterializedView` | Output `FullRow` `ColumnarSpine` + immutable `SpineSnapshot` | Lock-free `snapshot_output()` / `SpineScanSource` reads, Tier-1 lock-free optimistic group-commit path for non-cascading `OptimisticLinear` views, Tier-2 exact topological pre-WAL preparation (`ViewRegistry::commit_deltas_with_publish`) with retired file drops strictly outside `commit_publish_state`, `REFRESH ASYNC` background workers, and bounded `open_view_cdc_reader` fan-out (`ViewCdcHub`). |
@@ -256,7 +256,7 @@ Non-incremental shapes are rejected with `Error::ViewNotIncremental`:
 - `_row_id` references or positional query parameters (`$1`)
 - Un-decorrelated `Apply`, scalar subqueries (`Join(Single)`), or expression-position mark joins (`Join(Mark)`)
 - ASOF equality comparisons requiring deferred cross-family evaluation
-- `STRING_AGG`, `VARIANCE`, `STDDEV` and `MODE`
+- `MODE`
 - Keyed recursion (`USING KEY`)
 - `random()` and `setseed()`
 - `REFRESH SYNC` view depending on a `REFRESH ASYNC` view

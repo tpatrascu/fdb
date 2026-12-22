@@ -1,6 +1,6 @@
 # Specification: SQL Language & Engine Requirements for Graph-Algorithm Workloads
 
-**Status:** Requirements specification (draft v1)
+**Status:** Implemented in phases G1–G7, except DBSP-7 (research). The text describes the implemented behavior. The [plan](../plans/graph/graph_plan.md) links the results of each phase.
 **Target crate:** `fdb` (Rust 2024, `sqlparser 0.64` `PostgreSqlDialect`, `arrow-* 60`, no async runtime)
 **Related documents:** [SQL.md](../docs/SQL.md), [SQL_INTERNALS.md](../docs/SQL_INTERNALS.md), [EXECUTION.md](../docs/EXECUTION.md), [DBSP_ZSETS.md](../docs/DBSP_ZSETS.md), [STORAGE_FORMAT.md](../docs/STORAGE_FORMAT.md), [ERRORS.md](../docs/ERRORS.md)
 
@@ -47,9 +47,9 @@ The following are explicitly **out of scope**:
 
 ---
 
-## 2. Current Baseline and Gaps
+## 2. Baseline and Gaps Before This Work
 
-Several features already exist and are the foundation of this spec:
+This section records the state of the engine before phase G1. These features already existed and are the foundation of this spec:
 
 | Area | Existing capability | Source |
 | :--- | :--- | :--- |
@@ -58,7 +58,7 @@ Several features already exist and are the foundation of this spec:
 | Incremental recursion | `FixedPointOp` maintains linear `UNION` / `UNION ALL` recursive views. | [fixed_point.rs](../src/dbsp/ops/fixed_point.rs) |
 | Relational core | Inner/left/semi/anti/mark joins, decorrelation (including correlated `LIMIT` turned into `ROW_NUMBER`), hash aggregation with exact float sums, windows, spilling for every pipeline breaker. | [SQL_INTERNALS.md](../docs/SQL_INTERNALS.md), [EXECUTION.md](../docs/EXECUTION.md) |
 
-Gaps that block or cripple graph algorithms today:
+Gaps that blocked or crippled graph algorithms:
 
 | Gap | Effect on graph workloads |
 | :--- | :--- |
@@ -136,7 +136,8 @@ The current binder rejects many constructs that are monotone, or that do not tou
 | `LATERAL` derived table whose outer input contains the self-reference and whose body does not reference it | Allowed (per-row function of the recursive row, so linear). This includes `LATERAL (... ORDER BY ... LIMIT k)`. The linearity check runs on HIR before decorrelation turns the `LIMIT` into a window. |
 | `SELECT DISTINCT` on the feedback path | Allowed under `UNION` (no-op on set semantics). Rejected under `UNION ALL`. |
 | Aggregation, `GROUP BY`, windows over the self-reference | Rejected in Mode F. The error message suggests `USING KEY`. |
-| Correlated outer references from the CTE body to an enclosing query | Still rejected (P2, see REC-8). |
+| Correlated outer references from the CTE body to an enclosing query | Allowed in both modes (REC-8). |
+| A nested recursive CTE | Allowed if it does not read a member of the enclosing group. Reading the enclosing recursion needs Mode I (REC-8). |
 
 ### 4.3 Mode F Semantics (Normative)
 
@@ -158,6 +159,7 @@ WITH RECURSIVE name (c1, ..., cn) USING KEY (k1 [, ...]) AS (
 )
 ```
 
+- `USING KEY (...) KEEP UNCHANGED` is an opt-in for DuckDB's propagation rule: `W_{i+1} := R_i`, and iteration stops when `R_i` is empty. The state is still upserted with `C_i` only.
 - `USING KEY` names one or more output columns. `UNION` and `UNION ALL` are accepted and are equivalent in Mode I.
 - Inside `step_query`, the bare name `name` refers to the **working table** `W_i`. The qualified name `recurring.name` refers to the **state table** `S_i`. `recurring.name` is rejected outside the step of `name`.
 - `sqlparser 0.64` has no `USING KEY` in `Cte` (see `ast::Cte` in the crate). The binder's token pre-pass (the mechanism already used for `EXPLAIN LOGICAL` and `CHECKPOINT` in `parse_and_bind`) strips `USING KEY (...)` between the CTE column list and `AS`, records it by CTE position, and parses the remainder. `recurring.name` parses as a two-part table name and is resolved by the binder.
@@ -179,7 +181,7 @@ result(name) := S_final
 ```
 
 - Keys compare with `IS NOT DISTINCT FROM` semantics. `NULL` keys are allowed and form one key.
-- **Deviation from DuckDB:** rows identical to the stored row are dropped from the working table (`C_i`, not `R_i`). Value-stabilizing algorithms then terminate naturally without an explicit change filter. Document this in SQL.md.
+- **Deviation from DuckDB:** rows identical to the stored row are dropped from the working table (`C_i`, not `R_i`). Value-stabilizing algorithms then terminate naturally without an explicit change filter. `KEEP UNCHANGED` restores DuckDB's behavior.
 - **Duplicate keys** in the anchor or in one round's step result fail with a new error variant `Error::DuplicateRecursiveKey { cte, round }` instead of picking an arbitrary winner. Users aggregate with `GROUP BY` on the key.
 - Rows are never deleted from `S`. Algorithms that remove vertices carry a state column (for example `alive BOOLEAN`, see the k-core example in §10.1).
 - The step may reference `name` and `recurring.name` any number of times, including inside subqueries, `LATERAL`, and both sides of joins. It must reference at least one of them.
@@ -234,9 +236,11 @@ WITH RECURSIVE p(v, depth) AS (
 SELECT path FROM p WHERE is_cycle;
 ```
 
-- `CYCLE c SET flag [TO v DEFAULT d] USING path` appends `flag BOOLEAN` (or the type of `v`/`d`) and `path c_type[]`. It requires arrays (TYP-1). Rows whose `c` already occurs in `path` are emitted with `flag = TRUE` and are not expanded further. Only one cycle column is supported until ROW types exist (TYP-5). Multi-column `CYCLE` is P2.
-- `SEARCH DEPTH FIRST BY c SET ord` appends `ord c_type[]` (the path). `SEARCH BREADTH FIRST BY c SET ord` appends `ord BIGINT` (the depth). **Documented deviation:** PostgreSQL uses a ROW value for breadth-first order.
-- Both clauses are Mode F only and are rejected with `USING KEY`.
+- `CYCLE c SET flag [TO v DEFAULT d] USING path` appends `flag BOOLEAN` (or the type of `v`/`d`) and `path c_type[]`. Rows whose `c` already occurs in `path` are emitted with `flag = TRUE` and are not expanded further.
+- `CYCLE a, b SET ...` (P2) compares the columns together. Its `path` is `VARCHAR[]` and holds the text of each row, such as `(1,2)`, because there is no array of rows (TYP-5).
+- `SEARCH DEPTH FIRST BY c SET ord` appends `ord c_type[]` (the path). Several columns need a common type. `SEARCH BREADTH FIRST BY c SET ord` appends `ord BIGINT` (the depth, starting at 0). **Documented deviation:** PostgreSQL uses a ROW value for breadth-first order, which also orders the rows of one level by `c`. Here the query adds `c` to its `ORDER BY`.
+- `SEARCH` goes before `CYCLE` when both are given.
+- Both clauses are Mode F only and are rejected with `USING KEY`, mutual recursion and non-linear recursion.
 
 ### 4.7 REC-6 (P1): Non-Linear Recursion
 
@@ -274,30 +278,30 @@ WITH RECURSIVE
 SELECT EXISTS (SELECT 1 FROM even JOIN odd ON even.v = odd.v) AS not_bipartite;
 ```
 
-### 4.9 REC-8 (P2): Nested and Correlated Recursion in Mode I
+### 4.9 REC-8 (P2): Nested and Correlated Recursion
 
-- Allow a `WITH RECURSIVE` (Mode F or I) **inside** a Mode I step, re-evaluated in each outer round. This enables Borůvka MST (per-round component merge) and coloring-based SCC (per-round backward BFS).
-- Allow `LATERAL` subqueries containing recursive CTEs correlated to an outer row, such as per-source BFS. This depends on QRY-1 and on decorrelating `RecursiveCte` by prepending the correlation domain to every recursive row, analogous to the existing `Window` / `Aggregate` domain rules.
+- A `WITH RECURSIVE` (Mode F or I) **inside** a Mode I step may read the outer working table and `recurring` table. It is re-evaluated to completion in each outer round. This enables Borůvka MST (per-round component merge) and coloring-based SCC (per-round backward BFS). A Mode F step may contain only a nested recursion that does not read the outer one.
+- `LATERAL` and other subqueries may contain recursive CTEs of either mode that are correlated to an outer row, such as per-source BFS. Decorrelation prepends the correlation domain to every anchor, step, self-reference and `USING KEY` key, so the recursions of all distinct outer rows run as one. The recursion limits (REC-4) apply to that combined recursion.
 
 ### 4.10 REC-9 (P2): Early Termination Under an Outer `LIMIT`
 
-For `SELECT ... FROM r LIMIT n` without `ORDER BY`, where `r` is a Mode F `UNION ALL` CTE used once, the driver stops after `n` result rows have been produced ("find any path / k paths").
+For `SELECT ... FROM r LIMIT n [OFFSET m]` without `ORDER BY`, where `r` is a Mode F `UNION ALL` CTE used once, the driver stops after `m + n` result rows have been produced ("find any path / k paths"). Only column expressions may stand between `r` and the `LIMIT`. A `WHERE`, join or aggregate there prevents the early stop. `EXPLAIN` shows `stop_after`.
 
 ---
 
 ## 5. Types and Expressions
 
-### 5.1 TYP-1 (P0): One-Dimensional Arrays (Query-Time)
+### 5.1 TYP-1 (P0): Arrays (Query-Time)
 
-- **Type:** `T[]` / `ARRAY` of any scalar `DataType` element (no nesting, no multi-dimensional arrays). Representation: Arrow `List` with nullable elements.
-- **Type-system impact:** `DataType` is `Copy` and `#[repr(u8)]` ([types.rs](../src/types.rs)). Add a list variant that keeps it `Copy` by carrying a scalar element tag, for example `DataType::List(ScalarType)`. Any persisted encoding gets a two-byte tag (list tag + element tag), described in STORAGE_FORMAT.md.
+- **Type:** `T[]` / `ARRAY` of any scalar `DataType` element, nested up to `MAX_LIST_DEPTH = 4` levels (`T[][]`). Representation: Arrow `List` with nullable elements.
+- **Type-system impact:** `DataType` is `Copy` ([types.rs](../src/types.rs)). The list variant `DataType::List { elem: ScalarType, depth: NonZeroU8 }` keeps it so. The persisted encoding is a two-byte tag (list tag with the depth, then the element tag), described in STORAGE_FORMAT.md.
 - **Literals and constructors:** `ARRAY[e1, ...]`, `ARRAY[]::BIGINT[]`, `'{1,2,3}'::BIGINT[]`, `CAST(x AS T[])`, and `ARRAY(SELECT ...)` (P1).
 - **Semantics:**
   - Element type unification follows `unify_column_types`. Comparing arrays with different element types requires a cast to a common element type.
   - Ordering is lexicographic. Elements compare with `sql_compare` and `total_cmp`, `NULL` elements sort after non-`NULL` elements, and a strict prefix is smaller.
   - For `GROUP BY`, `DISTINCT`, `UNION`, hash joins and spine keys, element-wise equality uses `IS NOT DISTINCT FROM`. Hashing agrees with `SqlNumber` for numeric elements.
   - `=` and `<>` on arrays containing `NULL` elements follow PostgreSQL (arrays are compared element-wise with `NULL` treated as equal for ordering). Document any edge cases.
-  - A per-value cap of `MAX_ARRAY_ELEMENTS = 1 << 24` raises `Error::SqlExec`. All array memory is charged to the query memory account.
+  - A per-value cap of `MAX_ARRAY_ELEMENTS = 1 << 24`, counted over all nesting levels, raises `Error::SqlExec`. All array memory is charged to the query memory account.
 - Array columns cannot be index keys (rejected in `CREATE INDEX`).
 
 ### 5.2 TYP-2 (P0): Array Operators and Functions
@@ -312,7 +316,7 @@ For `SELECT ... FROM r LIMIT n` without `ORDER BY`, where `r` is a Mode F `UNION
 | `e = ANY (a)`, `e <> ALL (a)`, and other comparison operators with `ANY`/`ALL` | 3VL as in PostgreSQL. Vectorized kernel over `List` offsets. |
 | `array_position(a, e)`, `array_contains(a, e)` | Search. `array_contains` is a convenience alias. |
 | `a @> b`, `a <@ b`, `a && b` | Containment and overlap (P1). |
-| `array_distinct(a)`, `array_sort(a)` | P2. |
+| `array_distinct(a)`, `array_sort(a)` | P2. Remove duplicates by `IS NOT DISTINCT FROM`, or sort in SQL total order with `NULL` last. |
 
 ### 5.3 TYP-3 (P0): Table Functions in `FROM`
 
@@ -333,7 +337,12 @@ Both functions may take correlated arguments under `LATERAL` (QRY-1). Lowering t
 
 ### 5.5 TYP-5 (P2): ROW / Composite Values
 
-`ROW(a, b)` values for comparisons, `IN`, multi-column `CYCLE` and `ARG_MIN` with composite keys. Not persisted.
+`ROW(a, b)` and `(a, b)` are syntax for comparing several columns at once, not values of their own:
+
+- **Allowed:** `=`, `<>`, `<`, `<=`, `>`, `>=`, `IS [NOT] DISTINCT FROM`, `IS [NOT] NULL`, `BETWEEN`, `[NOT] IN` over lists and subqueries, `op ANY|ALL` over subqueries, and as the key of `ARG_MIN` / `ARG_MAX`. `ARG_MIN` and `ARG_MAX` skip rows with a `NULL` in any key column.
+- **Semantics:** 3VL as in PostgreSQL. The first pair of fields that is not equal decides an ordering comparison. The rows need the same number of fields.
+- **Evaluation:** the binder expands comparisons into comparisons of the fields, and turns `ARG_*` keys into one order-preserving binary value.
+- **Rejected:** any other use, such as `SELECT ROW(a, b)`, `ARRAY_AGG(ROW(a, b))`, `COUNT(DISTINCT ROW(a, b))` or a stored column. There is no composite `DataType` and no Arrow `StructArray` form. No workload in §10 needs one. Record values would need field access and `unnest` of records to be useful, and are left to a separate specification.
 
 ### 5.6 FN-1 (P0): Math Functions
 
@@ -351,7 +360,7 @@ Variadic functions that use `CASE`/`COALESCE` type unification. Following Postgr
 
 | Function | Semantics |
 | :--- | :--- |
-| `hash64(e1 [, ...])` | Stable `UINT64` hash of the SQL values, identical across platforms, releases of this V1 format and evaluators. Numeric arguments hash through `SqlNumber`, so `hash64(3) = hash64(3.0)`. Specify the algorithm in SQL.md (for example xxh3-64 over the existing key encoding). |
+| `hash64(e1 [, ...])` | Stable `UINT64` hash of the SQL values, identical across platforms, releases of this V1 format and evaluators. Numeric arguments hash through `SqlNumber`, so `hash64(3) = hash64(3.0)`. The algorithm is XXH3-64 with seed 0 and is part of the V1 contract. |
 | `random()` | `FLOAT64` in `[0, 1)`. Non-deterministic unless seeded. |
 | `setseed(x)` / setting `random_seed` | Seeds `random()` per statement. With a seed, the values depend only on `(seed, statement, row position in a deterministic plan)`. Because parallel plans are not row-position-deterministic, the docs must recommend `hash64(seed, key...)` for reproducible sampling. |
 
@@ -379,8 +388,8 @@ Integer operators `&`, `|`, `#` (XOR, PostgreSQL), `~`, `<<`, `>>`, plus `bit_co
 ### 6.3 AGG-3: `ARRAY_AGG` (P0) and `STRING_AGG` (P1)
 
 - `ARRAY_AGG([DISTINCT] e [ORDER BY ...])` returns `T[]`. An empty group yields `NULL`.
-- `STRING_AGG(e, sep [ORDER BY ...])`.
-- Without `ORDER BY`, element order is unspecified. With `ORDER BY`, it is deterministic, and ties fall back to the value order of `e`.
+- `STRING_AGG(e, sep [ORDER BY ...])`. Rows with a `NULL` `e` or `sep` are ignored.
+- Without `ORDER BY`, element order is unspecified. With `ORDER BY`, it is deterministic, and ties fall back to the value order of `e`, then of `sep`.
 
 ### 6.4 AGG-4 (P1): Boolean and Bitwise Aggregates
 
@@ -388,7 +397,9 @@ Integer operators `&`, `|`, `#` (XOR, PostgreSQL), `~`, `<<`, `>>`, plus `bit_co
 
 ### 6.5 AGG-5 (P2): Statistical and Ordered-Set Aggregates
 
-`STDDEV_SAMP`/`STDDEV_POP`/`VAR_SAMP`/`VAR_POP` using exact or compensated accumulation consistent with `SUM`. `MODE() WITHIN GROUP (ORDER BY e)` with smallest-value tie-break.
+- `VAR_POP`, `VAR_SAMP` / `VARIANCE`, `STDDEV_POP` and `STDDEV_SAMP` / `STDDEV` keep exact sums of `x` and `x²`. A running mean (Welford, Chan) would depend on the order of merges and break the determinism contract (ENG-11). The sample forms return `NULL` for a single value.
+- `MODE() WITHIN GROUP (ORDER BY e)` returns the most frequent value. Ties take the value that sorts first.
+- The variances also work in views. `MODE` is batch-only (§9).
 
 ### 6.6 QRY-1 (P0): `LATERAL`
 
@@ -404,24 +415,25 @@ Integer operators `&`, `|`, `#` (XOR, PostgreSQL), `~`, `<<`, `>>`, plus `bit_co
 
 ### 6.8 QRY-3 (P1): `DISTINCT ON (...)`
 
-`SELECT DISTINCT ON (k...) ... ORDER BY k..., tie...` lowers to `ROW_NUMBER() OVER (PARTITION BY k ORDER BY ...) = 1`. Requires the leading `ORDER BY` keys to match the `DISTINCT ON` keys, as in PostgreSQL.
+`SELECT DISTINCT ON (k...) ... ORDER BY k..., tie...` lowers to `ROW_NUMBER() OVER (PARTITION BY k ORDER BY ...) = 1`. Requires the leading `ORDER BY` keys to match the `DISTINCT ON` keys in any order, as in PostgreSQL.
 
 ### 6.9 QRY-4 (P2): Convenience Join Syntax
 
-`JOIN ... USING (cols)` and `NATURAL JOIN`, with PostgreSQL output-column merging rules.
+`JOIN ... USING (cols)` and `NATURAL JOIN`, with PostgreSQL output-column merging rules. The merged column comes first in `SELECT *`. It is the left column, the right one for `RIGHT JOIN`, or `COALESCE(l.c, r.c)` for `FULL JOIN`.
 
 ### 6.10 QRY-5: Quantified Comparisons
 
 - `e op ANY|ALL (array)`: P0 (part of TYP-2).
-- `e op ANY|ALL (subquery)`: P2. Lowered to semi/anti/mark joins with 3VL.
+- `e op ANY|ALL (subquery)`: P2. Lowered to semi/anti/mark joins with 3VL. `e` may be a row (TYP-5).
 
 ### 6.11 QRY-6 (P2): Windows and Set Operations
 
-`NTILE`, `PERCENT_RANK`, `CUME_DIST`, `NTH_VALUE`, named `WINDOW w AS (...)`, `INTERSECT ALL`, `EXCEPT ALL`.
+- `NTILE`, `PERCENT_RANK`, `CUME_DIST`, `NTH_VALUE` and named windows (`WINDOW w AS (...)`, `OVER w`, `OVER (w ...)`).
+- `INTERSECT ALL` and `EXCEPT ALL` return a row that occurs `m` times on the left and `n` times on the right `min(m, n)` or `max(m - n, 0)` times.
 
 ### 6.12 QRY-7 (P2): CTE Materialization Hints
 
-Honor `AS [NOT] MATERIALIZED`, which `sqlparser` already parses into `Cte::materialized`. `NOT MATERIALIZED` lets the optimizer inline a multi-reference CTE so predicates push into it, which helps parameterized neighborhood queries.
+Honor `AS [NOT] MATERIALIZED`, which `sqlparser` already parses into `Cte::materialized`. `NOT MATERIALIZED` copies a non-recursive CTE into each reference so predicates push into it, which helps parameterized neighborhood queries. A CTE with a volatile function still runs once. `MATERIALIZED` spools a CTE even if it has one reference and keeps outer predicates out of it.
 
 ---
 
@@ -433,9 +445,9 @@ Some algorithms are clearer or cheaper as a client-driven loop of statements ove
 
 - `SET [SESSION | LOCAL] name {= | TO} value`, `RESET name`, `RESET ALL`, `SHOW name`, `SHOW ALL`. `LOCAL` lasts until the end of the current explicit transaction.
 - Rust API: `SqlSession::set_setting(&str, Value)`, `SqlSession::setting(&str)`.
-- Initial settings: `max_recursion_rounds`, `max_recursion_rows` (REC-4), `random_seed` (FN-3), `worker_threads` (≤ `ExecutionConfig::worker_threads`), `statement_memory_limit_bytes` (≤ the database `memory_limit_bytes`).
+- Settings: `max_recursion_rounds`, `max_recursion_rows` (REC-4), `recursive_lazy_build_threshold` (ENG-4), `multiway_join` (ENG-8), `random_seed` (FN-3), `worker_threads` (≤ `ExecutionConfig::worker_threads`), `statement_memory_limit_bytes` (≤ the database `memory_limit_bytes`).
 - Unknown names and out-of-range values are rejected. Settings are not persisted and are allowed inside explicit transactions.
-- Settings that affect planning (none initially) must be recorded in `PreparedStatement` stamps. Execution-time settings are read at `execute_prepared`.
+- Settings that affect planning (`multiway_join`) are recorded in `PreparedStatement` stamps. Execution-time settings are read at `execute_prepared`.
 
 ### 7.2 SES-2 (P0): Temporary Tables
 
@@ -451,13 +463,13 @@ DROP TABLE [IF EXISTS] name;   -- resolves temp first
 - **Transactions:** DML on temp tables follows statement atomicity and `ROLLBACK` undo, like permanent tables. Temp DDL (`CREATE`/`DROP`/`TRUNCATE` of temp tables) is **allowed inside explicit transactions**, unlike permanent DDL. A temp table created inside a rolled-back transaction disappears.
 - **Features:** `PRIMARY KEY`, `UNIQUE`, `CREATE INDEX`, `ON CONFLICT`, `RETURNING`, statistics for the optimizer, and arrays (TYP-4).
 - **Restrictions:** temp tables cannot be referenced by materialized views (rejected), by CDC configuration or by replication slots.
-- **Storage design:** a session-owned ephemeral PAX B+ tree file with its own buffer-pool budget charged to `memory_limit_bytes`, reusing the existing page, index and MVCC code with logging disabled. An alternative must meet the same contract. Record the decision in ARCHITECTURE.md.
+- **Storage design:** a session-owned ephemeral PAX B+ tree file with its own buffer-pool budget charged to `memory_limit_bytes`, reusing the existing page, index and MVCC code with logging disabled. See ARCHITECTURE.md.
 
 ### 7.3 SES-3 (P0): `CREATE TABLE ... AS` (CTAS)
 
 - `CREATE [TEMP] TABLE [IF NOT EXISTS] name [(col_aliases)] AS query [WITH [NO] DATA]`. Column types come from the query. Columns are nullable and have no constraints.
 - Permanent CTAS is one WAL-logged bulk-insert transaction. It is still rejected inside explicit transactions, like other permanent DDL.
-- `SELECT ... INTO [TEMP] name FROM ...`: P2.
+- `SELECT ... INTO [TEMP] name FROM ...` (P2) behaves like CTAS. It is allowed only in a top-level `SELECT`.
 
 ### 7.4 SES-4: `TRUNCATE` (P0 for temp tables, P1 for permanent tables)
 
@@ -479,7 +491,17 @@ Rename permanent and temp tables, to double-buffer rank vectors between iteratio
 
 ### 7.7 SES-7 (P2): `MERGE`
 
-`MERGE INTO t USING src ON cond WHEN MATCHED [AND p] THEN UPDATE | DELETE WHEN NOT MATCHED THEN INSERT`, with the standard cardinality violation error.
+```sql
+MERGE INTO t [AS a] USING src ON cond
+{ WHEN MATCHED [AND p] THEN { UPDATE SET ... | DELETE | DO NOTHING }
+| WHEN NOT MATCHED [BY TARGET] [AND p] THEN { INSERT [(cols)] VALUES (...) | DO NOTHING }
+| WHEN NOT MATCHED BY SOURCE [AND p] THEN { UPDATE SET ... | DELETE | DO NOTHING } } [...]
+[RETURNING ...];
+```
+
+- Each joined row takes the first clause that applies to it. All rows are read before the first write.
+- **Cardinality violation:** if two source rows would update or delete the same target row, the statement raises `Error::SqlExec` and changes nothing.
+- **Restrictions:** conditions and values cannot contain subqueries (put them into `src`), and there is no `merge_action()`.
 
 ---
 
@@ -520,7 +542,7 @@ High-diameter graphs (road networks, chains) need thousands of rounds with tiny 
 - Per round, the step chooses between:
   - **index probe** (`IndexNestedLoopJoin` from the frontier), with cost proportional to `|frontier| × log |E| + matches`, and
   - **hoisted hash table** (ENG-1), with a one-time `O(|E|)` build plus cheap probes.
-- The hash table is built **lazily**, the first time the cumulative probed frontier exceeds `θ × |E|` (default `θ = 0.05`, a setting). This is the relational analogue of direction-optimizing BFS: small or early frontiers use the index, and large frontiers use the hash table.
+- The hash table is built **lazily**, the first time the rows that the index probes are expected to fetch exceed `θ × |E|` (default `θ = 0.05`, the setting `recursive_lazy_build_threshold`). The expected rows are the cumulative frontier times the average fanout `|E| / NDV(key)` (ENG-6), or the frontier alone without statistics. This is the relational analogue of direction-optimizing BFS: small or early frontiers use the index, and large frontiers use the hash table.
 - The choice is driven by the **exact** frontier cardinality, which is known at each round boundary.
 
 ### 8.5 ENG-5 (P1): Semi-Naive Evaluation for Non-Linear and Mutual Recursion
@@ -528,7 +550,7 @@ High-diameter graphs (road networks, chains) need thousands of rounds with tiny 
 - For a step with `k` references to group members, the planner generates `k` delta variants. Variant `j` uses `Δ` for reference `j`, `R_new` (including this round's delta) for references `< j`, and `R_old` for references `> j`. This is the standard product rule. Each variant is a separate step template that shares the invariant breakers (ENG-1).
 - Each group member keeps `R_old` (a spillable spine, which doubles as the `UNION` `seen` structure, keyed by full row) and `Δ`. References to `R_old`/`R_new` inside a step are lowered to spine scans or to probes when they are equi-join keyed, using the same `KeyedStateLookupJoin` mechanism as ENG-2 but keyed by the join key.
 - For mutual recursion, all members' delta steps run in the same round against a consistent snapshot of all members. Termination is when all deltas are empty.
-- Logical IR: generalize `RelNode::RecursiveCte { base, step }` into a group node, for example `RecursiveGroup { members: Vec<RecMember { cte_id, anchors, steps, distinct, key: Option<Vec<ColId>> }> }`. `RecursiveSelfRef` gains a `role: Working | State | Old | New | Delta` field. Update `validate.rs` (acyclicity is preserved because feedback edges are implicit), `split_recursive_step`, and `EXPLAIN LOGICAL`.
+- Logical IR: generalize `RelNode::RecursiveCte { base, step }` into a group node, `RecursiveGroup { members: Vec<RecMember> }`, where each member has its CTE ID, anchors, steps and mode (`Fixpoint` or `Keyed`). `RecursiveSelfRef` gains a `role: Working | State | Old | New | Delta` field. Update `validate.rs` (acyclicity is preserved because feedback edges are implicit), `split_recursive_group`, and `EXPLAIN LOGICAL`.
 
 ### 8.6 ENG-6 (P1): Cardinality Estimation for Recursive Relations
 
@@ -547,7 +569,7 @@ High-diameter graphs (road networks, chains) need thousands of rounds with tiny 
 
 - **Detection:** during join ordering ([join_order.rs](../src/sql/opt/join_order.rs)), find cyclic equi-join cores, which are triangles, 4-cycles, cliques and other cyclic hypergraphs of three or more relations over shared variables.
 - **Operator:** a vectorized `MultiwayJoin` implementing Generic Join over lazily built hash tries (a Free Join-style design). Attribute order comes from the cost model. Per-attribute intersections start from the smallest candidate set. Residual and ordering predicates (for example `a < b < c` on oriented edges) are pushed into the attribute loops.
-- **Out of core:** hash-partition on the first attribute when the tries exceed the memory budget.
+- **Out of core:** when the inputs exceed the memory budget, HyperCube partitioning on up to three attributes splits them into disjoint cells. Partitioning on the first attribute alone would broadcast a whole input into every triangle partition.
 - **Cost model:** choose WCOJ when the AGM bound (from NDVs and heavy-hitter statistics) multiplied by a constant is below the best binary plan's estimated intermediate size.
 - **Acceptance:** the triangle-count query (§10.1, W9) on an RMAT graph uses `MultiwayJoin` in `EXPLAIN`, and its peak intermediate row count is ≤ 2 × the output plus the input sizes.
 
@@ -558,7 +580,7 @@ Build a Bloom filter (or a min/max range) over each round's frontier join keys a
 ### 8.10 ENG-10 (P1): Observability
 
 - `EXPLAIN` shows the recursion mode, group members, delta variants, invariant breakers marked `[hoisted]`, `KeyedStateLookupJoin` nodes and `recurring` scans.
-- `EXPLAIN ANALYZE` (currently rejected) executes the statement and annotates operators with actual rows, time, spill bytes and memory peak. Recursive nodes also report per-round frontier sizes (first, last, max, and a histogram summary), the number of rounds, the termination reason, and invariant build counts.
+- `EXPLAIN ANALYZE` executes a query and annotates each pipeline with actual rows, time, spill bytes and memory peak. It rejects DML and DDL. Recursive nodes also report per-round frontier sizes (first, last, max, and a histogram summary), the number of rounds, the termination reason, and invariant build counts.
 - `SqlBatchStream` exposes progress (rounds completed, current frontier rows) for long-running recursive queries.
 
 ### 8.11 ENG-11 (P0): Determinism Contract
@@ -574,7 +596,7 @@ Order-dependent constructs without total ordering (`LIMIT` without `ORDER BY`, `
 ### 8.12 ENG-12 (P0): Resource Governance
 
 - All recursion state is spillable and charged to the statement's memory account: `seen` and `R_old` spines, the Mode I state store, per-round spools, hoisted invariant structures and delta variants.
-- Spill disk usage is bounded by a new `ExecutionConfig::max_spill_bytes` (P1), which defaults to a fraction of free space at open or to unlimited. Exceeding it raises `Error::SpillLimitExceeded` instead of filling the disk.
+- Spill disk usage is bounded by `ExecutionConfig::max_spill_bytes` (P1), which defaults to unlimited. Exceeding it raises `Error::SpillLimitExceeded` instead of filling the disk.
 - Cancellation is checked at least once per batch and per round (existing). Recursive evaluations must release per-round memory before the next round starts (existing behavior, keep it).
 
 ---
@@ -584,10 +606,10 @@ Order-dependent constructs without total ordering (`LIMIT` without `ORDER BY`, `
 | ID | Priority | Requirement |
 | :--- | :--- | :--- |
 | DBSP-1 | P0 | Mode I (`USING KEY`) recursive CTEs, temp tables, `random()` and `setseed` in a view definition are rejected with `Error::ViewNotIncremental`, with a specific message. |
-| DBSP-2 | P1 | New deterministic scalar functions (FN-1, FN-2, FN-4, `hash64`), array operators (TYP-2), `FILTER`, `BOOL_AND`/`BOOL_OR`, `BIT_*` (count-based retraction for `BIT_OR`/`BIT_AND` per bit) and `GREATEST`/`LEAST` are supported in views. |
-| DBSP-3 | P1 | `ARG_MIN`/`ARG_MAX` and `ARRAY_AGG ... ORDER BY` in views: per-group ordered multiset state in a spine keyed by `(group, key, arg)` for exact retraction. |
+| DBSP-2 | P1 | New deterministic scalar functions (FN-1, FN-2, FN-4, `hash64`), array operators (TYP-2), `FILTER`, `BOOL_AND`/`BOOL_OR`, `BIT_*` (count-based retraction for `BIT_OR`/`BIT_AND` per bit) and `GREATEST`/`LEAST` are supported in views. The variances and standard deviations (AGG-5) keep retractable exact sums and return the same bits as their queries. `MODE` is rejected with `Error::ViewNotIncremental`. |
+| DBSP-3 | P1 | `ARG_MIN`/`ARG_MAX`, `ARRAY_AGG ... ORDER BY` and `STRING_AGG ... ORDER BY` in views: per-group ordered multiset state in a spine keyed by `(group, key, arg)` for exact retraction. |
 | DBSP-4 | P1 | `FixedPointOp` supports multi-branch bodies (REC-1) and the lifted Mode F rules (REC-2): lower-stratum subqueries, preserved-side `LEFT JOIN` and self-outer `LATERAL`. |
-| DBSP-5 | P1 | `FULL`/`RIGHT` joins and `LATERAL` (non-recursive) in views. |
+| DBSP-5 | P1 | `FULL`/`RIGHT` joins and `LATERAL` in views, including table functions and correlated Mode F recursion (REC-8). |
 | DBSP-6 | P2 | Non-linear and mutual recursion in `FixedPointOp`, extending the per-round candidate/discovered spine design to `k` delta variants and group members. |
 | DBSP-7 | P2 (research) | Incremental maintenance of lattice recursion (`MIN`/`MAX`, for example SSSP and WCC as views) through a declarative form, with deletion handled by re-derivation of affected keys (DRed-style). Until then, such views are rejected (DBSP-1). |
 
@@ -835,23 +857,25 @@ A new `graph-bench` binary (`src/bin/graph-bench.rs`) generates RMAT and grid gr
 
 | Phase | Contents | Exit criteria |
 | :--- | :--- | :--- |
-| **G1: Language basics** | FN-1, FN-2, AGG-1, AGG-2, QRY-2, SES-1, SES-3, SES-4 (temp), SES-5 | W9, W15 pass. Parity tests pass. Docs updated. |
+| **G1: Language basics** | FN-1, FN-2, AGG-1, AGG-2, QRY-2, SES-1, SES-3 (permanent), SES-4 (permanent), SES-5 | W9, W15 pass. Parity tests pass. Docs updated. |
 | **G2: Iteration core** | REC-1, REC-2, REC-3, REC-4, ENG-1, ENG-2, ENG-3, ENG-11, ENG-12, DBSP-1 | W1–W8, W11, W12 pass. ENG-1 counters hold. Per-round overhead target met. |
 | **G3: Arrays and lateral** | TYP-1, TYP-2, TYP-3, ENG-7, QRY-1, AGG-3 (`ARRAY_AGG`), FN-3 | W10, W13, W14 pass. |
-| **G4: Session tables** | SES-2 (full), SES-4 (permanent), SES-6, TYP-4 | W16 passes. Durability and crash cleanup tests pass. |
+| **G4: Session tables** | SES-2 (full), SES-3 (temp), SES-4 (temp), SES-6, TYP-4 | W16 passes. Durability and crash cleanup tests pass. |
 | **G5: Advanced recursion** | REC-5 (`CYCLE`), REC-6, REC-7, ENG-4, ENG-5, ENG-6, ENG-10 | X1–X3 pass. `EXPLAIN ANALYZE` shows per-round statistics. Lazy-build heuristic is benchmarked. |
 | **G6: Cyclic joins and bitsets** | ENG-8, FN-4, AGG-4, ENG-9 | W9 and X7 use `MultiwayJoin`. X6 passes. |
-| **G7: Incremental and P2** | DBSP-2..6, REC-8, REC-9, QRY-3..7, AGG-5, TYP-5, SES-7 | X4, X5, X8, X9 pass. |
+| **G7: Incremental and P2** | DBSP-2..6, REC-5 (`SEARCH`, multi-column `CYCLE`), REC-8, REC-9, TYP-2 (P2), TYP-5, AGG-5, QRY-3..7, SES-3 (`SELECT INTO`), SES-7 | X4, X5, X8, X9 pass. |
 
 Every phase updates [SQL.md](../docs/SQL.md) (syntax, semantics, the §10 "Not Supported" table), [SQL_INTERNALS.md](../docs/SQL_INTERNALS.md) (IR, rewrites, decorrelation), [EXECUTION.md](../docs/EXECUTION.md) (operators, recursion driver), [ERRORS.md](../docs/ERRORS.md) (new variants), [CONFIGURATION.md](../docs/CONFIGURATION.md) (settings), [DBSP_ZSETS.md](../docs/DBSP_ZSETS.md) where relevant, and [STORAGE_FORMAT.md](../docs/STORAGE_FORMAT.md) for persisted changes. Each phase must keep `cargo test --locked --all-targets`, `cargo clippy --locked --all-targets` and `cargo fmt --all -- --check` clean.
 
 ---
 
-## 12. Open Questions
+## 12. Resolved Questions
 
-1. **Mode I working table.** This spec drops unchanged rows (`C_i`). DuckDB keeps all produced rows (`R_i`). Confirm the deviation, or add an opt-in (`USING KEY (...) KEEP UNCHANGED`).
-2. **Duplicate keys in a Mode I round.** This spec raises an error. The alternative is a declared merge rule (for example `USING KEY (v) MERGE MIN(d)`), which would also give a declarative lattice form for DBSP-7 and let the engine skip the `recurring` change filter.
-3. **Temporary table storage.** Choose between a session-owned ephemeral PAX file (code reuse, indexes for free) and a spillable in-memory columnar heap (lower overhead, but no B+ tree indexes without extra work).
-4. **Array scope.** Is one-dimensional, non-nested sufficient, or do workloads need arrays of arrays (for example path sets per vertex)? Nesting would force `DataType` to become non-`Copy`.
-5. **`hash64` algorithm.** Pick and freeze the algorithm. It becomes part of the V1 contract, because reproducible sampling queries depend on it.
-6. **WCOJ trie source.** Lazily built hash tries only, or also leapfrog over existing composite B+ tree indexes (`edges (src, dst)`), which avoids build cost for base-table inputs?
+The [plan](../plans/graph/graph_plan.md#2-resolved-design-decisions-spec-12-open-questions) gives the reasons.
+
+1. **Mode I working table.** Unchanged rows are dropped by default. `USING KEY (...) KEEP UNCHANGED` keeps them, as DuckDB does (REC-3).
+2. **Duplicate keys in a Mode I round.** They raise an error. A declared merge rule, such as `USING KEY (v) MERGE MIN(d)`, remains an idea for DBSP-7.
+3. **Temporary table storage.** Each session owns an ephemeral PAX file (SES-2).
+4. **Array scope.** Arrays nest up to four levels (TYP-1).
+5. **`hash64` algorithm.** XXH3-64 with seed 0 (FN-3).
+6. **WCOJ trie source.** Lazily built hash tries only (ENG-8).

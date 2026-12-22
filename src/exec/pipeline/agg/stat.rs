@@ -86,6 +86,14 @@ impl Moments {
         Ok(Some(total.max(0.0) / denominator as f64))
     }
 
+    /// The variance, or its square root for the standard deviation.
+    fn finish(&self, sample: bool, sqrt: bool) -> Result<Option<f64>> {
+        // Leave NaN alone: the encoding of a computed NaN is unspecified.
+        Ok(self
+            .variance(sample)?
+            .map(|v| if sqrt && !v.is_nan() { v.sqrt() } else { v }))
+    }
+
     fn encode(&self, out: &mut Vec<u8>, scratch: &mut Vec<u8>) {
         out.clear();
         out.extend_from_slice(&self.count.to_le_bytes());
@@ -105,6 +113,74 @@ impl Moments {
             count,
             sum,
             squares,
+        })
+    }
+}
+
+/// [`Moments`] from which rows can also be removed, for materialized views. Both keep the same
+/// exact sums and share the final step, so a view returns the same bits as its query.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct RetractableMoments {
+    count: i128,
+    sum: RetractableFloatSum,
+    squares: RetractableFloatSum,
+}
+
+impl RetractableMoments {
+    /// Upper bound on the bytes [`Self::encode_canonical`] appends.
+    pub(crate) const MAX_ENCODED_BYTES: usize = 16 + 2 * (6 + size_of::<RetractableFloatSum>());
+
+    /// Add `weight` copies of `x`, or remove them if `weight` is negative.
+    pub(crate) fn add_weighted(&mut self, x: f64, weight: i128) -> Result<()> {
+        self.count = (self.count.checked_add(weight))
+            .ok_or_else(|| Error::SqlExec("variance count overflow".into()))?;
+        self.sum.add_weighted(x, weight)?;
+        if x.is_finite() {
+            // As `add_product`: the rounded square, then its error.
+            let p = x * x;
+            self.squares.add_weighted(p, weight)?;
+            if p.is_finite() {
+                self.squares.add_weighted(x.mul_add(x, -p), weight)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn finish(&self, sample: bool, sqrt: bool) -> Result<Option<f64>> {
+        if self.count <= 0 {
+            return Ok(None);
+        }
+        let moments = Moments {
+            count: u64::try_from(self.count)
+                .map_err(|_| Error::SqlExec("variance count overflow".into()))?,
+            sum: self.sum.to_exact()?,
+            squares: self.squares.to_exact()?,
+        };
+        moments.finish(sample, sqrt)
+    }
+
+    /// Append `[count: i128]`, then each sum as `[len: u32][canonical bytes]`.
+    pub(crate) fn encode_canonical(&self, out: &mut Vec<u8>) {
+        out.extend_from_slice(&self.count.to_le_bytes());
+        let mut buf = Vec::new();
+        for sum in [&self.sum, &self.squares] {
+            sum.encode_canonical(&mut buf);
+            out.extend_from_slice(&(buf.len() as u32).to_le_bytes());
+            out.extend_from_slice(&buf);
+        }
+    }
+
+    /// Read one encoded state and advance `input` past it.
+    pub(crate) fn decode_canonical(input: &mut &[u8]) -> Result<Self> {
+        let count = i128::from_le_bytes(read_slice(input, 16)?.try_into().unwrap());
+        let mut sum = || {
+            let len = read_u32(input)? as usize;
+            RetractableFloatSum::decode_canonical(read_slice(input, len)?)
+        };
+        Ok(Self {
+            count,
+            sum: sum()?,
+            squares: sum()?,
         })
     }
 }
@@ -197,18 +273,10 @@ impl VarianceState {
     pub(super) fn into_arrow_array(self) -> Result<ArrayRef> {
         let mut out = Vec::with_capacity(self.groups.len());
         for group in &self.groups {
-            let var = match group {
-                Some(m) => m.variance(self.sample)?,
+            out.push(match group {
+                Some(m) => m.finish(self.sample, self.sqrt)?,
                 None => None,
-            };
-            // Leave NaN alone: the encoding of a computed NaN is unspecified.
-            out.push(var.map(|v| {
-                if self.sqrt && !v.is_nan() {
-                    v.sqrt()
-                } else {
-                    v
-                }
-            }));
+            });
         }
         Ok(Arc::new(Float64Array::from(out)))
     }
@@ -408,5 +476,68 @@ mod tests {
             );
         }
         assert!(moments(&[1e200, 1.0]).variance(false).is_err());
+    }
+
+    /// After any mix of insertions and removals, the retractable state must give the same bits
+    /// as a fresh batch aggregation of the remaining values, and survive its encoding.
+    #[test]
+    fn retractable_moments_match_batch_moments_bit_for_bit() {
+        let pool = [
+            0.1,
+            -0.0,
+            1e9 + 0.25,
+            -3.5e150,
+            f64::from_bits(1),
+            1e-170,
+            7.0,
+            f64::INFINITY,
+            f64::NAN,
+            1e200,
+        ];
+        let mut live: Vec<f64> = Vec::new();
+        let mut state = RetractableMoments::default();
+        let mut seed = 9u64;
+        for step in 0..4000 {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            let pick = (seed >> 33) as usize;
+            if live.len() > 12 || (pick.is_multiple_of(2) && !live.is_empty()) {
+                let x = live.swap_remove(pick / 2 % live.len());
+                state.add_weighted(x, -1).unwrap();
+            } else {
+                // Rarely pick the values that make the result NaN or an error.
+                let n = if step % 10 == 0 { pool.len() } else { 7 };
+                let x = pool[pick / 2 % n];
+                live.push(x);
+                state.add_weighted(x, 1).unwrap();
+            }
+            let mut encoded = Vec::new();
+            state.encode_canonical(&mut encoded);
+            assert!(encoded.len() <= RetractableMoments::MAX_ENCODED_BYTES);
+            let mut input = encoded.as_slice();
+            assert_eq!(
+                RetractableMoments::decode_canonical(&mut input).unwrap(),
+                state
+            );
+            assert!(input.is_empty());
+
+            let mut batch = Moments::default();
+            live.iter().for_each(|&x| batch.add(x));
+            for (sample, sqrt) in [(false, false), (true, false), (true, true)] {
+                let bits = |r: Result<Option<f64>>| {
+                    r.map(|v| v.map(f64::to_bits)).map_err(|e| e.to_string())
+                };
+                assert_eq!(
+                    bits(state.finish(sample, sqrt)),
+                    bits(batch.finish(sample, sqrt)),
+                    "step {step}: {live:?}"
+                );
+            }
+        }
+        for x in live {
+            state.add_weighted(x, -1).unwrap();
+        }
+        assert_eq!(state, RetractableMoments::default());
     }
 }

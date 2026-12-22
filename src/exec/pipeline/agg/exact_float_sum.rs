@@ -390,6 +390,35 @@ impl RetractableFloatSum {
         round_limbs_to_f64(&self.limbs)
     }
 
+    /// The current total as a plain exact sum, for final steps shared with batch aggregation.
+    pub(super) fn to_exact(&self) -> Result<ExactFloatSum> {
+        let mut special = 0;
+        for (count, flag) in [
+            (self.nan_count, NAN),
+            (self.pos_inf_count, POS_INF),
+            (self.neg_inf_count, NEG_INF),
+        ] {
+            if count != 0 {
+                special |= flag;
+            }
+        }
+        let mut limbs = [0; LIMBS];
+        if special == 0 {
+            limbs.copy_from_slice(&self.limbs[..LIMBS]);
+            let fill = if limbs_is_negative(&limbs) {
+                u64::MAX
+            } else {
+                0
+            };
+            if self.limbs[LIMBS..].iter().any(|&limb| limb != fill) {
+                return Err(Error::SqlExec(
+                    "floating aggregate exact subtotal overflow".into(),
+                ));
+            }
+        }
+        Ok(ExactFloatSum { limbs, special })
+    }
+
     /// Canonical injective byte encoding for group state rows in `ColumnarSpine`.
     pub(crate) fn encode_canonical(&self, out: &mut Vec<u8>) {
         out.clear();

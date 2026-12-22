@@ -9,7 +9,8 @@
 //!   binary64 subtotals, `i128` weights/counts).
 //! - `extremum_spines`: per-`Min`/`Max` sorted spine keyed by `(group_key ASC, val ASC|DESC)`
 //!   for O(log B) `first_positive_under_prefix` lookups after retractions.
-//! - `distinct_spines`: per-`DISTINCT` (`Count`/`Sum`/`Avg`) spine tracking `(group_key, val)`
+//!   `ARRAY_AGG` and `STRING_AGG` keep their inputs there in result order.
+//! - `distinct_spines`: per-`DISTINCT` (`Count`/`Sum`/`Avg`/`Variance`) spine tracking `(group_key, val)`
 //!   multiplicities and feeding `+1`/`-1` transitions on `0 <-> >0` crossings.
 
 use std::sync::Arc;
@@ -25,7 +26,9 @@ use crate::dbsp::retire::RetireSlots;
 use crate::error::{Error, Result};
 use crate::exec::batch::{ExecBatch, extract_value_at, rows_to_record_batch};
 use crate::exec::keys::OrderedPrefix;
-use crate::exec::pipeline::agg::{CANONICAL_NAN_BITS, RetractableFloatSum, VecAggSpec};
+use crate::exec::pipeline::agg::{
+    CANONICAL_NAN_BITS, RetractableFloatSum, RetractableMoments, VecAggSpec,
+};
 use crate::exec::spill::{
     ColumnarSpine, MemoryReservation, PreparedSpineUpdate, ReservationKind, RetiredSpineResources,
     SortKeyDir, SpineBacking, SpinePrefixCursor, SpineRunStager, SpineSnapshot, SpineStats,
@@ -64,7 +67,8 @@ enum AggAccState {
         non_null: i128,
         acc: u64,
     },
-    ArrayAgg(OrdValue),
+    /// Current result of `ARRAY_AGG` or `STRING_AGG`.
+    Collected(OrdValue),
     Count {
         non_null: i128,
     },
@@ -85,6 +89,7 @@ enum AggAccState {
         float_sum: RetractableFloatSum,
         non_null: i128,
     },
+    Variance(Box<RetractableMoments>),
     /// Cached current extremum value and its exact consolidated multiplicity (`> 0`) for this
     /// group (`None` iff no positive-weight non-null values exist in `extremum_spines[i]`).
     Extremum {
@@ -131,7 +136,8 @@ impl AggAccState {
             AggKind::Min | AggKind::Max | AggKind::ArgMin | AggKind::ArgMax => {
                 Self::Extremum { cached: None }
             }
-            AggKind::ArrayAgg => Self::ArrayAgg(OrdValue(Value::Null)),
+            AggKind::ArrayAgg | AggKind::StringAgg => Self::Collected(OrdValue(Value::Null)),
+            AggKind::Variance { .. } => Self::Variance(Box::default()),
             AggKind::BitAnd | AggKind::BitOr => Self::BitCount {
                 non_null: 0,
                 bit_counts: Box::new([0; 64]),
@@ -140,7 +146,7 @@ impl AggAccState {
                 non_null: 0,
                 acc: 0,
             },
-            AggKind::StringAgg | AggKind::Variance { .. } | AggKind::Mode => {
+            AggKind::Mode => {
                 unreachable!("batch-only aggregate rejected by validate_dbsp_plan")
             }
         }
@@ -158,7 +164,8 @@ impl AggAccState {
                 bit_counts,
             } => *non_null == 0 && bit_counts.iter().all(|&c| c == 0),
             Self::BitXor { non_null, acc } => *non_null == 0 && *acc == 0,
-            Self::ArrayAgg(v) => v.0 == Value::Null,
+            Self::Collected(v) => v.0 == Value::Null,
+            Self::Variance(m) => **m == RetractableMoments::default(),
             Self::Extremum { cached } => cached.is_none(),
             Self::Count { non_null } => *non_null == 0,
             Self::SumI64 { sum, non_null } | Self::SumU64 { sum, non_null } => {
@@ -227,7 +234,15 @@ impl AggAccState {
                 }
                 Ok(())
             }
-            Self::ArrayAgg(_) | Self::Extremum { .. } => Ok(()),
+            Self::Collected(_) | Self::Extremum { .. } => Ok(()),
+            Self::Variance(moments) => {
+                let Value::Float64(x) = coerce_value(val.clone(), DataType::Float64)? else {
+                    return Err(Error::InvalidSchema(
+                        "variance argument did not coerce to FLOAT64".into(),
+                    ));
+                };
+                moments.add_weighted(x, weight)
+            }
             Self::Count { non_null } => {
                 *non_null = non_null.checked_add(weight).ok_or_else(|| {
                     Error::SqlExec(if spec.distinct {
@@ -374,7 +389,15 @@ impl AggAccState {
             } else {
                 integer(*acc)
             }),
-            Self::ArrayAgg(value) => Ok(value.0.clone()),
+            Self::Collected(value) => Ok(value.0.clone()),
+            Self::Variance(moments) => {
+                let AggKind::Variance { sample, sqrt } = spec.kind else {
+                    return Err(Error::InvalidSchema("unexpected variance state".into()));
+                };
+                Ok(moments
+                    .finish(sample, sqrt)?
+                    .map_or(Value::Null, Value::Float64))
+            }
             Self::CountStar { matched_count } => {
                 let c = i64::try_from(*matched_count)
                     .map_err(|_| Error::SqlExec("COUNT overflow".into()))?;
@@ -473,9 +496,13 @@ impl AggAccState {
                 out.extend_from_slice(&non_null.to_le_bytes());
                 out.extend_from_slice(&acc.to_le_bytes());
             }
-            Self::ArrayAgg(value) => {
+            Self::Collected(value) => {
                 out.push(10);
                 value.0.encode(out);
+            }
+            Self::Variance(moments) => {
+                out.push(11);
+                moments.encode_canonical(out);
             }
             Self::Count { non_null } => {
                 out.push(1);
@@ -567,7 +594,13 @@ impl AggAccState {
                 let mut slice = &bytes[*pos..];
                 let v = Value::decode(&mut slice)?;
                 *pos = bytes.len() - slice.len();
-                Ok(Self::ArrayAgg(OrdValue(v)))
+                Ok(Self::Collected(OrdValue(v)))
+            }
+            11 => {
+                let mut slice = &bytes[*pos..];
+                let moments = RetractableMoments::decode_canonical(&mut slice)?;
+                *pos = bytes.len() - slice.len();
+                Ok(Self::Variance(Box::new(moments)))
             }
             1 => {
                 let slice = bytes.get(*pos..*pos + 16).ok_or_else(invalid)?;
@@ -694,7 +727,7 @@ impl GroupState {
                 AggAccState::Extremum {
                     cached: Some((v, _, _)),
                 }
-                | AggAccState::ArrayAgg(v) => bytes.saturating_add(value_heap_bytes(&v.0)),
+                | AggAccState::Collected(v) => bytes.saturating_add(value_heap_bytes(&v.0)),
                 _ => bytes,
             })
             .saturating_add(
@@ -718,7 +751,8 @@ impl GroupState {
                 AggAccState::BoolAgg { .. } => 33,
                 AggAccState::BitCount { .. } => 1 + 65 * 16,
                 AggAccState::BitXor { .. } => 25,
-                AggAccState::ArrayAgg(v) => 10usize.saturating_add(value_heap_bytes(&v.0)),
+                AggAccState::Collected(v) => 10usize.saturating_add(value_heap_bytes(&v.0)),
+                AggAccState::Variance(_) => 1 + RetractableMoments::MAX_ENCODED_BYTES,
                 AggAccState::Count { .. } => 17,
                 AggAccState::SumI64 { .. } | AggAccState::SumU64 { .. } => 49,
                 AggAccState::SumF64 { .. } | AggAccState::Avg { .. } => {
@@ -813,8 +847,23 @@ fn ordered_role(spec: &VecAggSpec) -> SlotRole {
     match spec.kind {
         AggKind::ArgMin | AggKind::ArgMax => SlotRole::ArgExtremum,
         AggKind::ArrayAgg => SlotRole::ArrayAgg,
+        AggKind::StringAgg => SlotRole::StringAgg,
         _ => SlotRole::Extremum,
     }
+}
+
+/// Whether the result is built from all inputs of the group, in key order.
+fn collects(spec: &VecAggSpec) -> bool {
+    matches!(spec.kind, AggKind::ArrayAgg | AggKind::StringAgg)
+}
+
+/// One input of an aggregate with an ordered spine.
+struct OrderedInput {
+    val: Value,
+    /// Separator of `STRING_AGG`.
+    sep: Option<Value>,
+    /// Spine key after the group prefix.
+    key: Vec<u8>,
 }
 
 /// Evaluate arguments only for rows where FILTER is TRUE. The optional mapping
@@ -874,7 +923,7 @@ impl AggInput {
             .map_or(Some(row), |indices| indices[row])
     }
 
-    fn ordered(&self, spec: &VecAggSpec, row: usize) -> Result<Option<(Value, Vec<u8>)>> {
+    fn ordered(&self, spec: &VecAggSpec, row: usize) -> Result<Option<OrderedInput>> {
         let ty = if spec.kind == AggKind::ArrayAgg {
             spec.output_type.element_type().unwrap()
         } else {
@@ -882,6 +931,7 @@ impl AggInput {
         };
         let val = coerce_value(self.args[0].value_at(row)?, ty)?;
         let mut key = Vec::new();
+        let mut sep = None;
         match spec.kind {
             AggKind::ArgMin | AggKind::ArgMax => {
                 let k = coerce_value(self.args[1].value_at(row)?, spec.key_type.unwrap())?;
@@ -890,7 +940,14 @@ impl AggInput {
                 }
                 encode_value_ordered(&k, spec.kind == AggKind::ArgMin, false, &mut key);
             }
-            AggKind::ArrayAgg => {
+            AggKind::ArrayAgg | AggKind::StringAgg => {
+                if spec.kind == AggKind::StringAgg {
+                    let s = coerce_value(self.args[1].value_at(row)?, DataType::VarChar)?;
+                    if val == Value::Null || s == Value::Null {
+                        return Ok(None);
+                    }
+                    sep = Some(s);
+                }
                 for (o, cv) in spec.order_by.iter().zip(&self.order) {
                     encode_value_ordered(&cv.value_at(row)?, o.asc, o.nulls_first, &mut key);
                 }
@@ -899,11 +956,15 @@ impl AggInput {
             _ => {}
         }
         encode_value_ordered(&val, spec.kind != AggKind::Max, false, &mut key);
-        Ok(Some((val, key)))
+        if let Some(sep) = &sep {
+            encode_value_ordered(sep, true, false, &mut key);
+        }
+        Ok(Some(OrderedInput { val, sep, key }))
     }
 }
 
-fn collect_array(
+/// The result of `ARRAY_AGG` or `STRING_AGG` for the group with this key prefix.
+fn collect_group(
     spec: &VecAggSpec,
     snap: &SpineSnapshot,
     prefix: &[u8],
@@ -912,6 +973,7 @@ fn collect_array(
 ) -> Result<Value> {
     let mut iter = snap.seek_prefix_iter(prefix, factory.cancelled())?;
     let mut values = Vec::new();
+    let mut text: Option<String> = None;
     let mut seen = std::collections::HashSet::new();
     while let Some(eb) = iter.next_payload_batch()? {
         for row in 0..eb.num_rows() {
@@ -931,6 +993,27 @@ fn collect_array(
             } else {
                 w as usize
             };
+            if spec.kind == AggKind::StringAgg {
+                let sep = extract_value_at(eb.batch.column(2).as_ref(), row)?;
+                let (Value::VarChar(val), Value::VarChar(sep)) = (val, sep) else {
+                    return Err(Error::InvalidSchema("invalid STRING_AGG state".into()));
+                };
+                let added = val.len().saturating_add(sep.len()).saturating_mul(count);
+                if text.as_ref().map_or(0, String::len).saturating_add(added) > i32::MAX as usize {
+                    return Err(Error::SqlExec("STRING_AGG result is too long".into()));
+                }
+                memory.try_grow(added.saturating_mul(2))?;
+                for _ in 0..count {
+                    match &mut text {
+                        None => text = Some(val.clone()),
+                        Some(text) => {
+                            text.push_str(&sep);
+                            text.push_str(&val);
+                        }
+                    }
+                }
+                continue;
+            }
             if values.len().saturating_add(count) > crate::types::MAX_ARRAY_ELEMENTS {
                 return Err(Error::SqlExec(format!(
                     "ARRAY_AGG element count exceeds maximum of {}",
@@ -940,6 +1023,9 @@ fn collect_array(
             memory.try_grow(bytes.saturating_mul(count).saturating_mul(2))?;
             values.extend(std::iter::repeat_n(val, count));
         }
+    }
+    if spec.kind == AggKind::StringAgg {
+        return Ok(text.map_or(Value::Null, Value::VarChar));
     }
     if values.is_empty() {
         return Ok(Value::Null);
@@ -1027,7 +1113,7 @@ fn normalize_distinct_arg(val: Value, spec: &VecAggSpec) -> Result<Value> {
         return Ok(Value::Null);
     }
     match spec.kind {
-        AggKind::Sum => coerce_value(val, spec.output_type),
+        AggKind::Sum | AggKind::Variance { .. } => coerce_value(val, spec.output_type),
         AggKind::Count | AggKind::Avg => Ok(val),
         _ => Ok(val),
     }
@@ -1181,7 +1267,8 @@ impl SpineGroupByOp {
                 | AggKind::Max
                 | AggKind::ArgMin
                 | AggKind::ArgMax
-                | AggKind::ArrayAgg => {
+                | AggKind::ArrayAgg
+                | AggKind::StringAgg => {
                     let dt = if spec.kind == AggKind::ArrayAgg {
                         spec.output_type.element_type().unwrap()
                     } else {
@@ -1210,12 +1297,22 @@ impl SpineGroupByOp {
                         asc: spec.kind != AggKind::Max,
                         nulls_first: false,
                     });
+                    if spec.kind == AggKind::StringAgg {
+                        fields.push(Field::new("separator", ArrowDataType::Utf8View, false));
+                        dirs.push(SortKeyDir::asc());
+                    }
                     let ext_schema = Arc::new(Schema::new(fields));
                     let ext_key_spec = prefix.spine(dirs);
                     extremum_spines.push(Some(factory.create_spine(ext_schema, ext_key_spec)?));
                     distinct_spines.push(None);
                 }
-                AggKind::Count | AggKind::Sum | AggKind::Avg | AggKind::BitXor if spec.distinct => {
+                AggKind::Count
+                | AggKind::Sum
+                | AggKind::Avg
+                | AggKind::BitXor
+                | AggKind::Variance { .. }
+                    if spec.distinct =>
+                {
                     extremum_spines.push(None);
                     let dist_schema = distinct_spine_schema();
                     distinct_spines.push(Some(
@@ -1398,7 +1495,8 @@ impl SpineGroupByOp {
                             let Some(idx) = inputs.index(row) else {
                                 continue;
                             };
-                            let Some((val, key)) = inputs.ordered(spec, idx)? else {
+                            let Some(OrderedInput { val, sep, key }) = inputs.ordered(spec, idx)?
+                            else {
                                 continue;
                             };
                             let gkey = prefix.extract(source.key_at(row))?;
@@ -1407,6 +1505,7 @@ impl SpineGroupByOp {
                             if spec.key_type.is_some() {
                                 payload.push(Value::VarBytes(key));
                             }
+                            payload.extend(sep);
                             rows.push(payload);
                             kept_ws.push(eb.weights_slice().map_or(1, |ws| ws[row]));
                         }
@@ -1653,10 +1752,10 @@ impl SpineGroupByOp {
                     continue;
                 };
                 let spec = &self.aggs[i];
-                if spec.kind == AggKind::ArrayAgg {
+                if collects(spec) {
                     let value =
-                        collect_array(spec, ext_snap, &active.raw_key, factory, &mut array_memory)?;
-                    new_state.aggs[i] = AggAccState::ArrayAgg(OrdValue(value));
+                        collect_group(spec, ext_snap, &active.raw_key, factory, &mut array_memory)?;
+                    new_state.aggs[i] = AggAccState::Collected(OrdValue(value));
                     continue;
                 }
                 let old_cached = match &active.old_state.aggs[i] {
@@ -1885,7 +1984,7 @@ impl SpineGroupByOp {
                 .iter()
                 .enumerate()
                 .map(|(i, spec)| {
-                    if self.distinct_spines[i].is_some() || spec.kind == AggKind::ArrayAgg {
+                    if self.distinct_spines[i].is_some() || collects(spec) {
                         Ok(None)
                     } else {
                         AggInput::eval(spec, &eb.batch).map(Some)
@@ -1992,7 +2091,7 @@ impl SpineGroupByOp {
                         continue;
                     };
                     if self.extremum_spines[i].is_some() {
-                        let Some((_, key)) = inputs.ordered(spec, idx)? else {
+                        let Some(OrderedInput { key, .. }) = inputs.ordered(spec, idx)? else {
                             continue;
                         };
                         match &grp.old_state.aggs[i] {

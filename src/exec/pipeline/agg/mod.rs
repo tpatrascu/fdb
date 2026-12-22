@@ -26,6 +26,7 @@ use distinct_keys::{
 };
 use exact_float_sum::ExactFloatSum;
 pub(crate) use exact_float_sum::{CANONICAL_NAN_BITS, RetractableFloatSum};
+pub(crate) use stat::RetractableMoments;
 
 use crate::error::{Error, Result};
 use crate::exec::batch::{

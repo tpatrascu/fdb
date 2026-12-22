@@ -61,6 +61,8 @@ pub(crate) enum SlotRole {
     ArrayAgg = 15,
     JoinLeftCount = 16,
     FixedPointSideCount = 17,
+    /// Values and separators under a `STRING_AGG`.
+    StringAgg = 18,
 }
 
 impl SlotRole {
@@ -84,6 +86,7 @@ impl SlotRole {
             15 => Self::ArrayAgg,
             16 => Self::JoinLeftCount,
             17 => Self::FixedPointSideCount,
+            18 => Self::StringAgg,
             _ => return None,
         })
     }

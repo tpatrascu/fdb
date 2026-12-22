@@ -504,7 +504,7 @@ Every breaker sink implements `PipelineSink` ([pipeline/mod.rs](../src/exec/pipe
 
 `BOOL_AND` and `EVERY` use Boolean minimum. `BOOL_OR` uses Boolean maximum. The ordinary extremum partials handle parallel merges and spilling. Both Boolean and bitwise aggregates ignore null inputs and return null when no value was seen.
 
-`VAR_*` and `STDDEV_*` ([stat.rs](../src/exec/pipeline/agg/stat.rs)) keep a count and the exact sums of `x` and `x²`, about 0.6 KiB per group. Exact sums merge in any order, so threads and spilling do not change the result. The final step also subtracts exactly, so values close together with a large mean keep their digits. `MODE` keeps a sorted map of value counts per group. Partial maps merge by adding counts and spill as `BinaryView` values.
+`VAR_*` and `STDDEV_*` ([stat.rs](../src/exec/pipeline/agg/stat.rs)) keep a count and the exact sums of `x` and `x²`, about 0.6 KiB per group. Exact sums merge in any order, so threads and spilling do not change the result. The final step also subtracts exactly, so values close together with a large mean keep their digits. Materialized views use a form of this state from which rows can be removed. `MODE` keeps a sorted map of value counts per group. Partial maps merge by adding counts and spill as `BinaryView` values.
 
 - **Per-aggregate `FILTER (WHERE ...)`**: Each `VecAggSpec` carries an optional `filter: Option<VecExpr>`. Before evaluating an aggregate's argument expressions, the sink evaluates `filter` into an active-row mask and runs the argument expressions only on rows where `filter` is `TRUE`, while preserving empty-filter groups via group-presence tracking.
 

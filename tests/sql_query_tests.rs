@@ -2290,16 +2290,38 @@ fn array_agg_string_agg_and_array_subquery_with_spill_and_determinism() {
     assert_eq!(res_parallel.len(), 40);
     assert_eq!(res_parallel, res_serial);
 
-    // 4. ARRAY_AGG is incremental. STRING_AGG remains batch only.
+    // Ties on the sort keys and the value fall back to the separator, not to arrival order.
+    let tie = |rows: &str| {
+        format!("SELECT STRING_AGG(v, s ORDER BY k) FROM (VALUES {rows}) AS r(k, v, s)")
+    };
+    for rows in [
+        "(1, 'a', '-'), (1, 'a', '+'), (1, 'b', '/')",
+        "(1, 'b', '/'), (1, 'a', '+'), (1, 'a', '-')",
+    ] {
+        assert_eq!(
+            query_rows(s.execute(&tie(rows)).unwrap()),
+            vec![vec![Value::VarChar("a-a/b".into())]]
+        );
+    }
+
+    // 4. ARRAY_AGG and STRING_AGG are incremental, also with the tight memory limit.
     s.execute("CREATE MATERIALIZED VIEW mv_aa AS SELECT g, ARRAY_AGG(v) FROM t GROUP BY g")
         .unwrap();
     s.execute("DROP MATERIALIZED VIEW mv_aa").unwrap();
-    assert!(matches!(
-        s.execute(
-            "CREATE MATERIALIZED VIEW mv_sa AS SELECT g, STRING_AGG(lbl, ',') FROM t GROUP BY g"
-        ),
-        Err(Error::ViewNotIncremental(_))
-    ));
+    let joined =
+        "SELECT g, STRING_AGG(s, '|' ORDER BY k ASC) AS a, STDDEV(k) AS d FROM big GROUP BY g";
+    s.execute(&format!("CREATE MATERIALIZED VIEW mv_sa AS {joined}"))
+        .unwrap();
+    for change in [
+        "DELETE FROM big WHERE k % 7 = 3",
+        "UPDATE big SET k = -k WHERE k % 5 = 0",
+    ] {
+        s.execute(change).unwrap();
+        let expected = query_rows(s.execute(&format!("{joined} ORDER BY g")).unwrap());
+        let view = query_rows(s.execute("SELECT * FROM mv_sa ORDER BY g").unwrap());
+        assert_eq!(view, expected, "{change}");
+    }
+    s.execute("DROP MATERIALIZED VIEW mv_sa").unwrap();
 
     // Verify zero leaked memory or active spill files.
     assert_eq!(db.memory_manager().used_bytes(), 0);
@@ -3226,10 +3248,6 @@ fn g7_variance_and_mode_are_exact_across_threads_and_spills() {
     check_errors(
         &mut s,
         &[
-            (
-                "CREATE MATERIALIZED VIEW v AS SELECT g, STDDEV(x) FROM m GROUP BY g",
-                "materialized views",
-            ),
             (
                 "CREATE MATERIALIZED VIEW v AS SELECT MODE() WITHIN GROUP (ORDER BY x) FROM m",
                 "materialized views",

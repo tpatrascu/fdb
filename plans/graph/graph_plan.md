@@ -1,6 +1,7 @@
 # Implementation Plan: SQL Language & Engine Support for Graph-Algorithm Workloads
 
-**Specification:** [specs/graph_reqs.md](../../specs/graph_reqs.md) (draft v1)  
+**Specification:** [specs/graph_reqs.md](../../specs/graph_reqs.md)  
+**Status:** Implemented, except `DBSP-7` (research). Results: [G1](graph_G1_results.md), [G2](graph_G2_results.md), [G3](graph_G3_results.md), [G4](graph_G4_results.md), [G5](graph_G5_results.md), [G6](graph_G6_results.md), [G7](graph_G7_results.md)  
 **Target crate:** `fdb` (Rust 2024, `sqlparser 0.64` `PostgreSqlDialect`, `arrow-* 60`, synchronous / no async runtime)  
 **Scope:** Full end-to-end delivery of all 56 requirements (`REC-1..9`, `TYP-1..5`, `FN-1..4`, `AGG-1..5`, `QRY-1..7`, `SES-1..7`, `ENG-1..12`, `DBSP-1..7`), acceptance suite (`tests/graph_sql_tests.rs`, W1–W16 & X1–X9), benchmark binary (`src/bin/graph-bench.rs`), and lockstep documentation updates across seven phases (**G1–G7**).
 
@@ -26,7 +27,7 @@ Every workstream across G1–G7 must uphold:
 
 ## 2. Resolved Design Decisions (Spec §12 Open Questions)
 
-All six open questions from [specs/graph_reqs.md §12](../../specs/graph_reqs.md#L850-L857) are resolved and frozen for this plan:
+All six open questions from [specs/graph_reqs.md §12](../../specs/graph_reqs.md#12-resolved-questions) are resolved and frozen for this plan:
 
 | # | Question | Frozen Decision | Normative Consequences for Implementation |
 | :--- | :--- | :--- | :--- |
@@ -35,7 +36,7 @@ All six open questions from [specs/graph_reqs.md §12](../../specs/graph_reqs.md
 | **D3** | Temporary table storage (`SES-2`) | **Session-owned ephemeral PAX B+ tree file (WAL disabled, lazily initialized)** | Lazily allocated on a session's first `CREATE TEMP TABLE` as `t_<session_id>_<seq>.pax` under `SpillManager`'s locked spill directory, backed by `BufferPool::new_ephemeral` (`wal: Option<Arc<WalManager>> = None`) with frame budget charged to `Database::memory_manager()`. Reuses `btree/`, `index/`, `page/` (including TYP-4 arrays), `mvcc/` undo, `INLJ`, and optimizer stats directly. |
 | **D4** | Array scope (`TYP-1` / `TYP-4`) | **Bounded-depth nested arrays (`MAX_LIST_DEPTH = 4`), keeping `DataType: Copy`** | `DataType::List { elem: ScalarType, depth: NonZeroU8 }` (`1..=4`, `Copy`, `name()` remains `const fn -> &'static str` across 36 combinations). Persisted tag: 2 bytes (`10..=13` for depth `1..=4` + 1B `ScalarType`), keeping scalars 1 byte (`1..=9`). `Value::List { elem: ScalarType, depth: NonZeroU8, values: Vec<Value> }` is self-describing even when empty. `MAX_ARRAY_ELEMENTS = 1 << 24` bounds total nested elements across all depths per cell to prevent exponential blowup. |
 | **D5** | `hash64` algorithm (`FN-3`) | **Pure-Rust XXH3-64 (seed `0`, zero new Cargo dependencies)** | Implement spec-exact XXH3-64 (xxHash v0.8.2) in a dedicated `src/exec/xxh3.rs` module (~220 LOC), verified against the official XXH3-64 reference test vectors. Inputs are canonical `SqlNumber`-normalized key bytes with argument-count & element framing so `hash64(3) = hash64(3.0)` and multi-arg tuples are domain-separated. Frozen in V1 contract. |
-| **D6** | WCOJ (`MultiwayJoin`, `ENG-8`) trie source | **Lazily built hash tries only (Free Join-style)** | Built exclusively over MVCC-filtered vectorized Arrow inputs (works uniformly for base tables, filtered scans, and CTEs such as undirected `ue`; avoids secondary-index MVCC visibility mismatches). Out-of-core spilling hash-partitions all participating relations on the first attribute in the chosen variable order. |
+| **D6** | WCOJ (`MultiwayJoin`, `ENG-8`) trie source | **Lazily built hash tries only (Free Join-style)** | Built exclusively over MVCC-filtered vectorized Arrow inputs (works uniformly for base tables, filtered scans, and CTEs such as undirected `ue`; avoids secondary-index MVCC visibility mismatches). Out-of-core spilling uses HyperCube partitioning on up to three variables, because partitioning on the first one alone would broadcast a whole input into every triangle partition. |
 
 ---
 
@@ -60,7 +61,7 @@ Direct inspection of `src/` surfaced ten concrete constraints that shape the imp
 8. **Reusable Grace hash builds already exist (`src/exec/pipeline/join/build.rs:16-54`):** `GraceBuildReaderStorage::Reusable` (activated by `planned_probes = None`) already preserves spilled Grace build partitions on disk across arbitrary probe passes — directly unlocking ENG-1 spilled hoisting!
 9. **`SpillManager` orphan allowlist & active disk accounting (`src/exec/spill/manager.rs:458-476`):** `is_spill_file_name` is an allowlist; temp PAX files must be registered as `t_<session_id>_<seq>.pax` there for crash cleanup. For `max_spill_bytes` (ENG-12), `SpillManager` currently tracks only a monotonic `total_bytes_spilled` counter and misses `IndexSpool` (`run_index.rs`); it needs a live `active_spill_bytes: AtomicU64` gauge decremented in `SpillFile::drop`.
 10. **Phase reconciliation (`SES-4` & `REC-2`↔`QRY-1`):**
-    - [specs/graph_reqs.md §11](../../specs/graph_reqs.md#L838-L841) placed `SES-4 (temp)` in G1 and `SES-4 (permanent)` in G4 while `SES-2` (temp tables) is in G4. To avoid untestable dead code in G1, **G1** delivers `TRUNCATE` parsing/binding/planning + **permanent** `TRUNCATE` (unwatched atomic page-reclaim & watched transactional retraction), and **G4** wires the **temp** `TRUNCATE` branch alongside `SES-2`.
+    - [specs/graph_reqs.md §11](../../specs/graph_reqs.md#11-implementation-phases) originally placed `SES-4 (temp)` in G1 and `SES-4 (permanent)` in G4 while `SES-2` (temp tables) is in G4. To avoid untestable dead code in G1, **G1** delivers `TRUNCATE` parsing/binding/planning + **permanent** `TRUNCATE` (unwatched atomic page-reclaim & watched transactional retraction), and **G4** wires the **temp** `TRUNCATE` branch alongside `SES-2`.
     - **G2** adds the `REC-2` feedback-path legality rules (including the HIR linearity hook for `LATERAL`), and **G3** enables `LATERAL` binding/decorrelation (`QRY-1`) and verifies `LATERAL` inside Mode F steps (W14).
 
 ---
@@ -90,7 +91,7 @@ flowchart LR
 | **G4** | `SES-2`, `SES-3` (temp), `SES-4` (temp), `SES-6`, `TYP-4`, `ENG-12` (`max_spill_bytes`) | WAL-disabled `BufferPool`, session ephemeral PAX file + `SessionCatalog` shadowing + `TempTxnJournal` (DML + DDL rollback + `ON COMMIT`), `ALTER TABLE RENAME TO`, PAX/WAL/CDC persisted nested arrays, live `max_spill_bytes` governance | **W16** | W16 passes; reopen durability for CTAS & persisted nested arrays; crash/drop cleanup of `t_*.pax`; `concurrency_tests` release pass; `SpillLimitExceeded` tests |
 | **G5** | `REC-5` (`CYCLE`), `REC-6`, `REC-7`, `ENG-4`, `ENG-5`, `ENG-6`, `ENG-10`, `graph-bench` | `CYCLE` clause, `RelNode::RecursiveGroup` + semi-naive product rule (non-linear & mutual recursion), adaptive INLJ vs lazy-hoisted hash table, recursive cardinality + heavy-hitter/NDV stats, `EXPLAIN ANALYZE` + `SqlBatchStream` progress, `src/bin/graph-bench.rs` | **X1**, **X2**, **X3** | X1–X3 pass; `EXPLAIN ANALYZE` per-round telemetry; ENG-4 lazy-build heuristic benchmarked; `graph-bench` baseline recorded |
 | **G6** | `ENG-8` (Free Join), `FN-4`, `AGG-4`, `ENG-9` | Cyclic core detection + vectorized out-of-core `MultiwayJoin` (lazily built hash tries), bitwise operators & `bit_count`, `BOOL_*` & `BIT_*` aggregates, frontier Bloom/min-max SIP | **X6**, **X7**, **W9** (WCOJ) | W9 & X7 plan `MultiwayJoin` with peak intermediate rows ≤ 2×(|out| + |in|); X6 passes; SIP counter verified |
-| **G7** | `DBSP-2..6`, `DBSP-7` (research boundary), `REC-5` (`SEARCH`, multi-col `CYCLE`), `REC-8`, `REC-9`, `TYP-2` (P2), `TYP-5`, `AGG-5`, `QRY-3..7`, `SES-3` (`SELECT INTO`), `SES-7` (`MERGE`) | Incremental view support for new scalars/arrays/aggs/`FULL`/`LATERAL`/multi-branch/non-linear/mutual `FixedPointOp`; `ROW` values; nested & correlated recursion; `UNION ALL` early `LIMIT` stop; `DISTINCT ON`, `USING`/`NATURAL`, subquery `ANY`/`ALL`, `NTILE`/`PERCENT_RANK`/`CUME_DIST`/`NTH_VALUE`/named `WINDOW`/`INTERSECT|EXCEPT ALL`, `[NOT] MATERIALIZED`, `STDDEV`/`VAR`/`MODE`, `MERGE` | **X4**, **X5**, **X8**, **X9** | X4, X5, X8, X9 pass; view checkpoint/recovery tests pass; full regression & benchmark pass |
+| **G7** | `DBSP-2..6`, `DBSP-7` (research boundary), `REC-5` (`SEARCH`, multi-col `CYCLE`), `REC-8`, `REC-9`, `TYP-2` (P2), `TYP-5`, `AGG-5`, `QRY-3..7`, `SES-3` (`SELECT INTO`), `SES-7` (`MERGE`) | Incremental view support for new scalars/arrays/aggs/`FULL`/`LATERAL`/multi-branch/non-linear/mutual `FixedPointOp`; `ROW` in comparisons and `ARG_*` keys; nested & correlated recursion; `UNION ALL` early `LIMIT` stop; `DISTINCT ON`, `USING`/`NATURAL`, subquery `ANY`/`ALL`, `NTILE`/`PERCENT_RANK`/`CUME_DIST`/`NTH_VALUE`/named `WINDOW`/`INTERSECT|EXCEPT ALL`, `[NOT] MATERIALIZED`, `STDDEV`/`VAR`/`MODE`, `MERGE` | **X4**, **X5**, **X8**, **X9** | X4, X5, X8, X9 pass; view checkpoint/recovery tests pass; full regression & benchmark pass |
 
 ---
 
@@ -244,7 +245,7 @@ flowchart LR
   1. **IR extensions (`ir/mod.rs`):**
      - Add `RecursiveSelfRole { Working, State, Old, New, Delta }` to `RelNode::RecursiveSelfRef { cte_id, role, cols }` (G2 uses `Working` and `State`; G5 uses `Old`, `New`, `Delta`).
      - Extend `RelNode::RecursiveCte` with `mode: RecursiveMode` (`Fixpoint { distinct: bool }` | `Keyed { key_col_indices: Vec<usize>, keep_unchanged: bool }`). (G5 generalizes `RecursiveCte` into `RecursiveGroup` for mutual recursion.)
-     - Generalize `PlanGraph::split_recursive_step` (`ir/mod.rs:1912-1985`) so `self_leaves: Vec<(NodeId, RecursiveSelfRole)>` handles multiple self-references and both `Working` and `State` roles, while classifying every maximal non-self-dependent subtree into `captured_inputs`.
+     - Generalize `PlanGraph::split_recursive_step` (`ir/mod.rs:1912-1985`, replaced by `split_recursive_group` in G5) so `self_leaves: Vec<(NodeId, RecursiveSelfRole)>` handles multiple self-references and both `Working` and `State` roles, while classifying every maximal non-self-dependent subtree into `captured_inputs`.
   2. **Invariance-aware join ordering (`opt/join_order.rs`, ENG-1.3):**
      - Compute `recursive_variant_nodes: HashSet<NodeId>` before `reorder_joins`.
      - Inside a recursive step's join hypergraph, annotate each DP subset with `is_variant: bool`.
@@ -501,7 +502,7 @@ flowchart LR
 #### G5.1 `CYCLE` Clause (`REC-5` P1)
 - **Files:** `src/sql/binder/{preprocess.rs, query.rs, hir.rs}`, `src/sql/ir/lower.rs`
 - **Design:**
-  1. Intercept `CYCLE <col> SET <flag> [TO <mark_val> DEFAULT <default_val>] USING <path_col>` after a CTE's closing `)` in `preprocess.rs` (reject on non-recursive CTEs or Mode I `USING KEY`). Single column in G5 (multi-column deferred to G7 with `TYP-5` `ROW`).
+  1. Intercept `CYCLE <col> SET <flag> [TO <mark_val> DEFAULT <default_val>] USING <path_col>` after a CTE's closing `)` in `preprocess.rs` (reject on non-recursive CTEs or Mode I `USING KEY`). Single column in G5 (multi-column in G7).
   2. Desugar cleanly in binder/HIR lowering (standard SQL:1999 rewrite using G3 arrays!):
      - Append `<flag>` (default `BOOL`: `TRUE`/`FALSE`, or typed `mark_val`/`default_val`) and `<path_col>` (`DataType::list_of(col.type)`).
      - Anchor branches append `(<default_val>, ARRAY[<col>])`.
@@ -518,7 +519,7 @@ flowchart LR
      - Reject non-linear steps (`> 1` group-member references in one step branch) under `UNION ALL` (§4.3).
   2. **Logical IR (`RelNode::RecursiveGroup`):**
      - Generalize `RelNode::RecursiveCte` -> `RelNode::RecursiveGroup { members: Vec<RecMember { cte_id, anchors, steps, mode, output_cols }> }` (removing the old single-member variant per our no-shim V1 policy!).
-     - Update `validate.rs`, `split_recursive_step` (group-scoped), `inline.rs`, `stats.rs`, and `EXPLAIN LOGICAL`.
+     - Update `validate.rs`, `split_recursive_group`, `inline.rs`, `stats.rs`, and `EXPLAIN LOGICAL`.
   3. **Semi-Naive Product Rule Planner & Driver (`ENG-5`):**
      - For a Mode F `UNION` step branch with `k` group-member references `[ref_0, ..., ref_{k-1}]`, generate `k` **delta variant** step templates: in variant `j`, `ref_j` reads `Delta`, `ref_m` (`m < j`) reads `New` (`R_old ∪ Δ`), and `ref_m` (`m > j`) reads `Old` (`R_old`). All `k` variants share the same hoisted invariant breakers (`ENG-1`)!
      - Each member maintains `R_old` (RAM hash set tiering to `ColumnarSpine`, doubling as `seen`) and `Δ`. Equi-joins against `R_old` / `R_new` on a join key lower to an indexed lookup over a key-indexed state/spine (`KeyedStateLookupJoin` generalized to multi-row values per join key) rather than full-relation scans every round.
@@ -531,9 +532,9 @@ flowchart LR
      - the base table + `IndexHandle` (under the statement's MVCC snapshot) for `IndexNestedLoopJoinOp`, and
      - a **lazy** hoisted `HashJoinBuild` descriptor.
   2. Add session setting `recursive_lazy_build_threshold` (default `θ = 0.05`, `0.0..=1.0`, `0.0` = always eager hash build, `1.0` = always INLJ).
-  3. At each round boundary, track `cumulative_frontier_rows` (exact!) vs estimated base table cardinality `|E|`:
-     - While `cumulative_frontier_rows <= θ * |E|` and the hash table has not been built, execute the step join via `IndexNestedLoopJoinOp` (`O(|frontier| log |E| + matches)`).
-     - The first round where `cumulative_frontier_rows > θ * |E|` (or single-round `|frontier|` makes hash cheaper), lazily build and hoist the `HashJoinTable` once, and switch all subsequent rounds to hash probe!
+  3. At each round boundary, estimate the rows fetched by index probes, `cumulative_frontier_rows` (exact!) times the average fanout `|E| / NDV(key)`, vs the base table cardinality `|E|`. Without statistics the fanout is 1. The G5 benchmark showed that the frontier alone switches too late on graphs with a high degree:
+     - While `cumulative_frontier_rows * fanout <= θ * |E|` and the hash table has not been built, execute the step join via `IndexNestedLoopJoinOp` (`O(|frontier| log |E| + matches)`).
+     - The first round where it exceeds `θ * |E|`, lazily build and hoist the `HashJoinTable` once, and switch all subsequent rounds to hash probe!
      - Record switch-round & mode counts in `EXPLAIN ANALYZE` and profile counters (`recursive_inlj_rounds`, `recursive_hash_rounds`).
 
 #### G5.4 Recursive Cardinality & Skew / Heavy-Hitter Stats (`ENG-6`)
@@ -545,15 +546,15 @@ flowchart LR
   2. **Recursive cardinality estimation (`opt/stats.rs:577-610`):**
      - **Mode F `UNION`:** `min(domain_bound, anchor_rows * Σ_{i=0..=d} fanout^i)` where `d = 8` (default), `domain_bound` is the product of source-column NDVs feeding the recursive output columns, and `fanout` is the estimated step-to-input expansion ratio.
      - **Mode I (`USING KEY`):** distinct keys bounded by `min(domain_bound_of_key_cols, estimated_reachable)`.
-     - Use heavy-hitter `max_freq` in `estimate_join_rows`, ENG-4 lazy-build heuristic, and ENG-8 AGM/binary join cost comparison!
+     - Use heavy-hitter `max_freq` in `estimate_join_rows` and the ENG-8 AGM/binary join cost comparison. ENG-4 uses the average fanout, because `max_freq` would make every frontier pay for the hub.
 
 #### G5.5 Observability (`ENG-10`) & Benchmark Binary (`src/bin/graph-bench.rs`)
 - **Files:** `src/sql/binder/{mod.rs, hir.rs, preprocess.rs}`, `src/sql/planner.rs`, `src/sql/executor.rs`, `src/exec/pipeline/{plan.rs, recursive.rs, scheduler/mod.rs}`, `src/bin/graph-bench.rs` (new), `Cargo.toml`
 - **Design:**
   1. **`EXPLAIN` & `EXPLAIN ANALYZE` (`ENG-10`):**
-     - Remove the `EXPLAIN ANALYZE` rejection (`binder/mod.rs:92`). Support `EXPLAIN ANALYZE <stmt>` and `EXPLAIN (ANALYZE) <stmt>` (re-enabling `EXPLAIN` wrapping `SELECT`/DML where safe; reject `EXPLAIN ANALYZE` on DDL).
-     - Instrument `PipelineStageDesc` / operators with an opt-in `Arc<AnalyzeTelemetry>` (zero overhead when `None`!) recording per-operator: `actual_rows`, `wall_time_ns`, `spill_bytes`, `peak_memory_bytes`.
-     - For `RecursiveGroup` stages, record `RecursiveTelemetry`: mode, group members, delta variants, `rounds`, `termination_reason` (`Fixpoint` | `EmptyFrontier` | `RowLimit` | `RoundLimit`), `invariant_builds`, `inlj_rounds` / `hash_rounds`, `first_frontier`, `last_frontier`, `max_frontier`, and a log2 frontier-size histogram (`[1, 2..8, 9..64, 65..512, 513..4096, >4096]`).
+     - Remove the `EXPLAIN ANALYZE` rejection (`binder/mod.rs:92`). Support `EXPLAIN ANALYZE <stmt>` and `EXPLAIN (ANALYZE) <stmt>` for queries (reject `EXPLAIN ANALYZE` on DML and DDL).
+     - Instrument `PipelineStageDesc` / operators with an opt-in `Arc<AnalyzeTelemetry>` (zero overhead when `None`!) recording per pipeline stage: `actual_rows`, `wall_time_ns`, `spill_bytes`, `peak_memory_bytes`.
+     - For `RecursiveGroup` stages, record `RecursiveTelemetry`: mode, group members, delta variants, `rounds`, `termination_reason` (`Fixpoint` | `EmptyFrontier` | `RowLimit`), `invariant_builds`, `inlj_rounds` / `hash_rounds`, `first_frontier`, `last_frontier`, `max_frontier`, and a log2 frontier-size histogram (`[1, 2..8, 9..64, 65..512, 513..4096, >4096]`).
      - Render annotated plan lines in `PipelinePlan::fmt_explain_with_telemetry`.
   2. **`SqlBatchStream` progress API (`ENG-10`):**
      - Add `pub struct RecursionProgress { pub cte_name: String, pub rounds_completed: usize, pub current_frontier_rows: u64, pub cumulative_rows: u64 }` updated via atomics on a shared `Arc<ExecutionProgress>` accessible via `SqlBatchStream::progress()` (and `SqlSession::last_exec_stats()`).
@@ -601,10 +602,10 @@ flowchart LR
   3. **Vectorized `MultiwayJoin` Operator (`src/exec/pipeline/multiway_join.rs`):**
      - **Input staging:** Each participating relation `R_i` is materialized into a pipeline breaker (`SinkDesc::MultiwayBuild { mwj_id, rel_idx }`) with its join-variable keys encoded canonically (fast-pathing `Int32`/`Int64`/`UInt64` keys as raw `u64` just like `JoinKeys::Fixed`!).
      - **Free Join lazy hash tries:**
-       - Level 0 (first variable `v_1` per relation) is indexed directly as a flat hash map `v_1 -> row_range` (for `R_i` containing `v_1`).
-       - Deeper trie levels (`v_2`, `v_3`, ...) are materialized **lazily** on first access for a given parent prefix (avoiding building deep sub-tries for parent values that fail earlier intersections!), stored in compact arena slabs charged to `QueryMemoryAccount`.
+       - Each relation's rows are sorted by the variable order, and a trie node is a row range.
+       - Nodes are searched with binary search. Nodes with at least 64 rows get a child hash map **lazily**, per worker, on first access, charged to `QueryMemoryAccount`.
        - **Vectorized intersection:** At each attribute level `v_k`, pick the participating relation with the **smallest** candidate list for the current prefix, iterate its candidates in vectorized blocks, probe the other participating relations' hash tries, apply any pushed `var_predicates` on `(v_1..=v_k)`, and recurse/advance to `v_{k+1}`. Emit output batches of `target_batch_size` rows by gathering payload columns from the participating relations' stored batches.
-     - **Out-of-core spilling:** If combined build inputs exceed the operator's memory budget, hash-partition all relations containing `v_1` on `v_1` using `RadixPartitionWriter` (`hash_part.rs`), replicate or broadcast relations not containing `v_1` (or fall back to partitioning on the first variable present in all relations, else recursive sub-partitioning), and run the in-memory Free Join independently per partition!
+     - **Out-of-core spilling:** If combined build inputs exceed the operator's memory budget, partition them with HyperCube on up to three grid variables that cover the inputs, using `RadixPartitionWriter` (`hash_part.rs`). Inputs outside the cover load once and are shared. The in-memory Free Join runs independently per cell, and a skewed cell is retried with finer hash buckets.
      - **Parallelism:** Partition `v_1` buckets across worker threads via atomic bucket cursor (each worker holds thread-local scratch & output builder, sharing read-only Level-0 tries and lock-free/per-worker lazy sub-tries).
 
 #### G6.3 Sideways Information Passing (`ENG-9`)
@@ -638,6 +639,7 @@ flowchart LR
   2. **`DBSP-3` (`ARG_MIN`/`ARG_MAX`, `ARRAY_AGG ORDER BY`):**
      - Add `SlotRole::ArgExtremum` spine keyed by `(group_key, key ASC|DESC [NULL key omitted], arg ASC [NULLS LAST])` with cached `(best_key, best_arg, weight)` fast path matching AGG-2 deterministic ties.
      - Add `SlotRole::ArrayAgg` spine keyed by `(group_key, order_keys..., elem ASC [NULLS LAST])` (retaining `NULL` elements); scan group prefix on touched groups to emit updated `Value::List` (update `GroupState` & `value_heap_bytes` for `Value::List`).
+     - `STRING_AGG` works the same way with `SlotRole::StringAgg`, whose key and payload also hold the separator.
   3. **`DBSP-4` & `DBSP-6` (`FixedPointOp` multi-branch, lifted Mode F, non-linear & mutual):**
      - Extend `FixedPointOp` (`dbsp/ops/fixed_point.rs`) from single `inner_chain` to `members: Vec<RecMemberState>` (each with `candidates` + `discovered` spines) and `step_branches: Vec<Vec<InnerStepOp>>`.
      - Extend `InnerJoinState` to support preserved-side `Left` (`self_is_left == true`), `Semi`, and `Anti` joins via per-join `side_count_spine` match-transition tracking (supporting lifted Mode F subqueries & self-outer `LATERAL`, REC-2). Strip `DISTINCT` on feedback path under `UNION`.
@@ -645,32 +647,35 @@ flowchart LR
   4. **`DBSP-5` (`FULL`/`RIGHT` join & non-recursive `LATERAL` in views):**
      - `RIGHT JOIN` already normalizes to `LEFT JOIN`.
      - Extend `SpineOuterJoinOp` (`dbsp/ops/join.rs`) for `JoinKind::Full`: retain `JOIN_NULL_SENTINEL` on both `left_spine` and `right_spine`, guard `prepare_right_count_update` against `JOIN_NULL_SENTINEL`, add symmetric `left_count_spine` (`SlotRole::JoinLeftCount`, `RETIRED_SPINE_COUNT = 4`), add `build_right_null_padded_batch`, and run the symmetric right-unmatched transition pass. Enable `JoinKind::Full` in `stats.rs`, `validate.rs`, `lower.rs`, `checkpoint.rs`.
-     - Add stateless flat-map `CircuitOp::TableFunc` (preserving input Z-set weights) so decorrelated non-recursive `LATERAL` + `unnest`/`generate_series` work in views.
+     - Add stateless flat-map `CircuitOp::TableFunc` (preserving input Z-set weights) so decorrelated non-recursive `LATERAL` + `unnest`/`generate_series` work in views. Correlated Mode F recursion (`REC-8`) works in views as well.
+     - `MODE` stays batch-only and is rejected with `Error::ViewNotIncremental`.
   5. **`DBSP-7` (Research boundary):** Keep Mode I (`USING KEY`) views rejected with `Error::ViewNotIncremental` until a future declarative lattice (`MERGE`) + DRed deletion design is specified.
 
 #### G7.2 P2 Recursion & Type Features (`TYP-5`, `TYP-2` P2, `REC-5` P2, `REC-8`, `REC-9`)
-- **Files:** `src/sql/binder/*`, `src/sql/ir/*`, `src/sql/opt/decorrelate.rs`, `src/exec/pipeline/recursive.rs`, `src/exec/vec_expr/`
-- **Design:**
-  1. **`ROW(a, b)` composite values (`TYP-5`, query-time only):** Transient composite expression for row-wise comparisons `(a, b) < (c, d)`, `(a, b) IN ((1,2), ...)`, multi-column `CYCLE (c1, c2)`, and composite `ARG_MIN` keys (desugared at bind/lowering time into lexicographic predicates/keys where possible, plus Arrow `StructArray` support for runtime `ROW` values).
-  2. **`array_distinct(a)` & `array_sort(a)` (`TYP-2` P2):** Vectorized kernels over Arrow `ListArray` preserving SQL total order / `IS NOT DISTINCT FROM` dedup.
-  3. **`SEARCH DEPTH|BREADTH FIRST BY c SET ord` & multi-column `CYCLE` (`REC-5` P2):** Intercept in `preprocess.rs` and desugar into path arrays (`DEPTH FIRST`) or `BIGINT` depth (`BREADTH FIRST`), plus multi-column `CYCLE` using `ROW`.
+- **Files:** `src/sql/binder/{row,preprocess,query,aggregate}.rs`, `src/sql/ir/{mod,validate,lower}.rs`, `src/sql/opt/decorrelate.rs`, `src/sql/planner.rs`, `src/exec/pipeline/recursive.rs`, `src/sql/expr.rs`, `src/exec/vec_expr/`
+- **Design (as implemented):**
+  1. **`ROW(a, b)` in comparisons (`TYP-5`):** `binder/row.rs` expands `=`, `<>`, `<`, `<=`, `>`, `>=`, `IS [NOT] DISTINCT FROM`, `IS [NOT] NULL`, `BETWEEN` and `IN` lists into comparisons of the fields. Subqueries with `IN`, `ANY` and `ALL` compare several columns. A row key of `ARG_MIN` / `ARG_MAX` becomes one order-preserving binary value (`ScalarFunc::RowKey`). Any other use is rejected at bind time.
+     - **Out of scope:** run-time `ROW` values, that is a composite `DataType` with Arrow `StructArray` support. No workload needs them, and they would touch expression evaluation, sorting, hashing, spilling and result output. Without field access and `unnest` of records, `SELECT ROW(a, b)` would be of little use. Records in arrays (for example the edges of a path) need their own specification.
+  2. **`array_distinct(a)` & `array_sort(a)` (`TYP-2` P2):** Scalar and vectorized evaluation with SQL total order (`NULL` last) and `IS NOT DISTINCT FROM` dedup.
+  3. **`SEARCH DEPTH|BREADTH FIRST BY c SET ord` & multi-column `CYCLE` (`REC-5` P2):** Intercepted in `preprocess.rs`. `DEPTH FIRST` keeps a path array, for which several columns need a common type. `BREADTH FIRST` keeps the `BIGINT` depth only. Multi-column `CYCLE` keeps a `VARCHAR[]` path with the text of each row (`ScalarFunc::RowText`). Both clauses are rejected with `USING KEY`, mutual recursion and non-linear recursion.
   4. **Nested & Correlated Recursion (`REC-8`):**
-     - **Nested recursion in Mode I:** Allow `WITH RECURSIVE` (Mode F or I) inside a Mode I step (unlocking Borůvka MST **X5** and coloring SCC **X4**). `split_recursive_step` keeps nested `RecursiveGroup` inside the step plan; outer Mode I `working`/`state` inputs become captured spools for the inner recursive stage re-run each outer round.
-     - **Correlated `LATERAL` recursion (X8):** Lift `enclosing_corr` clearing in `ir/validate.rs:317` and add `push_dependent_join` rule for `RelNode::RecursiveGroup` in `opt/decorrelate.rs:1165` — prepending the correlation domain `D` to every member's anchor, step, `seen` spine, and `USING KEY` key columns!
-  5. **Early Termination Under Outer `LIMIT` (`REC-9`):** Detect `LimitOffset(offset=0, limit=n)` (without `ORDER BY`) directly over a single-ref Mode F `UNION ALL` `RecursiveGroup`; pass `row_stop_limit: Some(n)` into `RecursiveDriverDesc` so the loop terminates as soon as `output_spool` reaches `n` rows.
+     - **Nested recursion in Mode I:** `split_recursive_group` finds the self-references open at each node. A nested group that reads the outer recursion belongs to the outer step and runs to completion in every outer round. For the nested group itself, the outer `working` and `state` tables are captured inputs. `ir/validate.rs` tracks the set of enclosing recursions. A Mode F step may contain only a nested recursion that does not read the outer one.
+     - **Correlated recursion (X8):** `push_dependent_join` copies the `RecursiveGroup` with the correlation domain `D` in front of every anchor, step, self-reference and `USING KEY` key. A keyed step with an ungrouped aggregate returns a row even for an empty frontier. Such a step is semi-joined to the domain of the frontier, so each outer row stops when it would have stopped alone. The recursion limits apply to the combined recursion.
+  5. **Early Termination Under Outer `LIMIT` (`REC-9`):** `row_stop_group` in `planner.rs` recognizes a `LIMIT n [OFFSET m]` without `ORDER BY` over a single-reference Mode F `UNION ALL` group with only projections in between. The driver gets a `row_stop_limit` and ends after `m + n` returned rows. A filter, join or aggregate in between prevents the early stop. `EXPLAIN` shows `stop_after`, and `EXPLAIN ANALYZE` shows `termination=row limit`.
 
 #### G7.3 P2 Query, Aggregate & DML Completeness (`AGG-5`, `QRY-3..7`, `SES-3` `SELECT INTO`, `SES-7` `MERGE`)
-- **Files:** `src/sql/binder/*`, `src/sql/ir/*`, `src/sql/opt/*`, `src/sql/planner.rs`, `src/sql/executor.rs`, `src/exec/pipeline/{agg/, window/}`
-- **Design:**
-  1. **`AGG-5`:** `STDDEV_SAMP`/`STDDEV_POP`/`VAR_SAMP`/`VAR_POP` (parallel Chan's / compensated online algorithm consistent with `ExactFloatSum`) and `MODE() WITHIN GROUP (ORDER BY e)` (spillable frequency map with smallest-value tie-break).
-  2. **`QRY-3` (`DISTINCT ON`):** Bind `ast::Distinct::On(exprs)`, verify leading `ORDER BY` expressions match `DISTINCT ON` keys (PostgreSQL rule), and lower directly to `Filter(ROW_NUMBER() OVER (PARTITION BY k... ORDER BY ...) = 1)`.
-  3. **`QRY-4` (`USING` / `NATURAL` joins):** Resolve shared column names at bind time in `binder/query.rs:1416`, emit equi-join `ON` predicates, and merge output columns per PostgreSQL `COALESCE(l.c, r.c)` rules for outer joins.
-  4. **`QRY-5` (subquery `ANY`/`ALL`):** Lower `e op ANY|ALL (subquery)` to `Apply(Semi | Anti | Mark)` with exact PostgreSQL 3VL handling for `NULL`s and empty subqueries.
-  5. **`QRY-6` (Windows & Set Ops):** Add `NTILE`, `PERCENT_RANK`, `CUME_DIST`, `NTH_VALUE` + window `FILTER` + named `WINDOW w AS (...)` resolution in `binder/window.rs` & `exec/pipeline/window/`; add `INTERSECT ALL` and `EXCEPT ALL` (bag-multiplicity counters in hash/spill set-op operator).
-  6. **`QRY-7` (`AS [NOT] MATERIALIZED`):** Preserve `cte.materialized` on `BoundCte`; when `Some(NotMaterialized)` (non-recursive CTE), inline the CTE's HIR/IR subgraph at each reference so predicate/column pushdown enters it; when `Some(Materialized)`, force `CteSpool` even for single-reference CTEs.
+- **Files:** `src/sql/binder/*` (new `merge.rs`, `row.rs`), `src/sql/ir/*`, `src/sql/opt/*`, `src/sql/planner.rs`, `src/sql/executor.rs`, `src/exec/pipeline/{agg/ (new stat.rs), window/}`
+- **Design (as implemented):**
+  1. **`AGG-5`:** `VAR_*` and `STDDEV_*` keep exact sums of `x` and `x²` in `ExactFloatSum`. This replaces the planned Chan's algorithm: merging running means depends on the merge order, which breaks the determinism contract (ENG-11). The cost is a larger state per group. `MODE() WITHIN GROUP (ORDER BY e)` keeps a frequency map per group, whose partial maps merge by adding counts. Ties take the value that sorts first. Variances also work in views: `RetractableMoments` keeps the same sums in `RetractableFloatSum` and shares the final step, so a view returns the same bits as its query. `MODE` is batch-only.
+  2. **`QRY-3` (`DISTINCT ON`):** Lowers to `Filter(ROW_NUMBER() OVER (PARTITION BY k... ORDER BY ...) = 1)`. The leading `ORDER BY` expressions must be the keys, in any order. In a view, the `ORDER BY` only picks the rows and does not count as a sort of the result.
+  3. **`QRY-4` (`USING` / `NATURAL` joins):** The binder emits the equi-join predicates and merges the columns: the left one, the right one for `RIGHT`, or `COALESCE(l.c, r.c)` for `FULL`.
+  4. **`QRY-5` (subquery `ANY`/`ALL`):** `x op ANY (q)` generalizes `x IN (q)` to any comparison operator and uses the same semi, anti and mark joins. `x op ALL (q)` is `NOT (x inverse-op ANY (q))`, which gives the 3VL result for `NULL`s and empty subqueries.
+  5. **`QRY-6` (Windows & Set Ops):** `NTILE`, `PERCENT_RANK` and `CUME_DIST` are expressions over existing window functions. `NTH_VALUE` is a new window function. Named windows and window `FILTER` are resolved in `binder/window.rs`. `INTERSECT ALL` and `EXCEPT ALL` count each row per side with the ordinary aggregate and repeat it with `generate_series`, so they spill and work in views without a new operator.
+  6. **`QRY-7` (`AS [NOT] MATERIALIZED`):** `NOT MATERIALIZED` copies a non-recursive CTE into each reference, unless it has a volatile function. `MATERIALIZED` forces a `CteSpool` even for a single reference and keeps outer predicates out of the CTE.
   7. **`SES-3` (`SELECT ... INTO [TEMP] name`) & `SES-7` (`MERGE`):**
-     - `SELECT ... INTO`: bind as CTAS (`temp` or permanent).
-     - `MERGE INTO t USING src ON cond WHEN MATCHED [AND p] THEN UPDATE|DELETE WHEN NOT MATCHED THEN INSERT`: lower to a `LEFT JOIN` of `src` against `t` (carrying `t._row_id`), evaluate `WHEN` clauses in order, enforce cardinality violation (`Error::SqlExec` if two source rows update/delete the same target `_row_id`), and apply collect-then-apply writes under Halloween protection.
+     - `SELECT ... INTO` binds as CTAS (`temp` or permanent), at the top level only.
+     - `MERGE` joins source and target through the optimizer, carrying the target's `_row_id`. The executor reads the whole join before it writes, takes the first clause that applies to each row, and raises `Error::SqlExec` if two source rows would change the same target row.
+     - Beyond the original plan: `WHEN NOT MATCHED BY SOURCE`, `DO NOTHING` and `RETURNING`. Not supported: subqueries in conditions and values, and `merge_action()`.
 
 #### G7 Verification & Doc Gates
 - **Tests:**
@@ -698,7 +703,7 @@ flowchart LR
 | **TYP-2** | P0 / P1 / P2 | G3 / G7 | `\|\|`, `array_*`, `a[i]`, `a[i:j]`, `cardinality`, `ANY`/`ALL`, `@>`/`<@`/`&&`, `array_distinct`/`sort` | `binder/expr.rs`, `sql/expr.rs`, `exec/vec_expr/{scalar,binary,predicates}.rs` | W10, differential parity |
 | **TYP-3** | P0 | G3 | `generate_series` & `unnest ... WITH ORDINALITY` | `binder/scope.rs`, `ir/mod.rs`, `opt/decorrelate.rs`, `exec/pipeline/table_func.rs` | W14, `sql_query_tests.rs` |
 | **TYP-4** | P1 | G4 | Persisted nested array columns (PAX `VarSlot`, WAL, CDC, `.run`, `.spine`) | `page/{pax_leaf,varlen}.rs`, `btree/mod.rs`, `wal/record.rs`, `cdc/codec.rs` | `recovery_tests.rs` |
-| **TYP-5** | P2 | G7 | Transient `ROW(a, b)` composite values | `binder/expr.rs`, `sql/expr.rs`, `exec/vec_expr/` | Multi-col `CYCLE` & `ROW` tests |
+| **TYP-5** | P2 | G7 | `ROW(a, b)` in comparisons and as `ARG_MIN`/`ARG_MAX` key (no run-time values) | `binder/{row,expr,aggregate}.rs`, `sql/expr.rs`, `exec/vec_expr/` | `sql_query_tests::g7_row_values_compare_like_postgres` |
 | **FN-1** | P0 | G1 | Math functions (`POW`, `SQRT`, `LN`, `LOG*`, `ROUND`, `TRUNC`, `FLOOR`, `CEIL`, `SIGN`, `MOD`, `PI`, ...) | `sql/expr.rs`, `binder/{expr,aggregate}.rs`, `exec/vec_expr/scalar.rs` | W6, W9, W12, W13, W14, parity |
 | **FN-2** | P0 | G1 | `GREATEST` / `LEAST` (ignore `NULL`, lossless branch unification) | `sql/{expr,types}.rs`, `opt/rewrite.rs`, `exec/vec_expr/scalar.rs` | Parity & null-rejection tests |
 | **FN-3** | P1 | G3 | Pure-Rust XXH3-64 `hash64`, `random()`, `setseed()` | `exec/xxh3.rs`, `sql/{expr,settings}.rs`, `opt/rewrite.rs`, `dbsp/circuit/validate.rs` | W14, XXH3 official vectors |
@@ -707,21 +712,21 @@ flowchart LR
 | **AGG-2** | P0 | G1 | `ARG_MIN` / `ARG_MAX` (`MIN_BY`/`MAX_BY`) with deterministic ties | `binder/aggregate.rs`, `exec/pipeline/agg/{acc,partials,sink}.rs` | W3, W11, X5 |
 | **AGG-3** | P0 / P1 | G3 | `ARRAY_AGG([DISTINCT] ... [ORDER BY])` & `STRING_AGG` | `binder/aggregate.rs`, `exec/pipeline/agg/{acc,partials,sink}.rs` | W14, spill & order tests |
 | **AGG-4** | P1 | G6 | `BOOL_AND`/`EVERY`, `BOOL_OR`, `BIT_AND`, `BIT_OR`, `BIT_XOR` | `binder/aggregate.rs`, `exec/pipeline/agg/{acc,partials,sink}.rs` | X6, spill tests |
-| **AGG-5** | P2 | G7 | `STDDEV_*`, `VAR_*`, `MODE() WITHIN GROUP` | `binder/aggregate.rs`, `exec/pipeline/agg/` | Statistical agg tests |
+| **AGG-5** | P2 | G7 | `STDDEV_*`, `VAR_*`, `MODE() WITHIN GROUP` | `binder/aggregate.rs`, `exec/pipeline/agg/stat.rs` | `sql_query_tests::g7_variance_and_mode_are_exact_across_threads_and_spills`, `view_recovery_tests::variance_views_forget_special_values_and_survive_overflow` |
 | **QRY-1** | P0 | G3 | `LATERAL` derived tables & implicit lateral table functions | `binder/{scope,query}.rs`, `ir/mod.rs`, `opt/decorrelate.rs` | W13, W14, X8 |
 | **QRY-2** | P0 | G1 | `RIGHT OUTER JOIN` & `FULL OUTER JOIN` | `binder/query.rs`, `opt/{decorrelate,rewrite}.rs`, `exec/pipeline/join/{build,probe,grace,nlj}.rs` | W5, W15, W16, Grace spill |
 | **QRY-3** | P1 | G7 | `DISTINCT ON (...)` | `binder/query.rs`, `ir/lower.rs` | `sql_query_tests.rs` |
 | **QRY-4** | P2 | G7 | `JOIN ... USING (...)` & `NATURAL JOIN` | `binder/query.rs` | `sql_query_tests.rs` |
-| **QRY-5** | P0 / P2 | G3 / G7 | Quantified `ANY`/`ALL` (array G3, subquery G7) | `binder/expr.rs`, `ir/lower.rs`, `exec/vec_expr/predicates.rs` | W10, 3VL tests |
-| **QRY-6** | P2 | G7 | `NTILE`, `PERCENT_RANK`, `CUME_DIST`, `NTH_VALUE`, named `WINDOW`, `INTERSECT/EXCEPT ALL` | `binder/{window,query}.rs`, `exec/pipeline/window/` | Window & set-op tests |
-| **QRY-7** | P2 | G7 | `AS [NOT] MATERIALIZED` CTE hints | `binder/{hir,query}.rs`, `ir/lower.rs`, `sql/planner.rs` | `sql_optimizer_tests.rs` |
+| **QRY-5** | P0 / P2 | G3 / G7 | Quantified `ANY`/`ALL` (array G3, subquery G7) | `binder/{row,expr}.rs`, `ir/lower.rs`, `exec/vec_expr/predicates.rs` | W10, 3VL tests |
+| **QRY-6** | P2 | G7 | `NTILE`, `PERCENT_RANK`, `CUME_DIST`, `NTH_VALUE`, named `WINDOW`, `INTERSECT/EXCEPT ALL` | `binder/{window,query}.rs`, `ir/lower.rs`, `exec/pipeline/window/` | Window & set-op tests |
+| **QRY-7** | P2 | G7 | `AS [NOT] MATERIALIZED` CTE hints | `binder/{hir,query}.rs`, `ir/lower.rs`, `sql/planner.rs` | `sql_query_tests::g7_bag_set_operations_and_materialized_ctes` |
 | **SES-1** | P0 | G1 | `SET`/`RESET`/`SHOW` session & `LOCAL` settings + Rust API | `sql/settings.rs`, `sql/mod.rs`, `binder/mod.rs`, `sql/executor.rs` | W16, `sql_transaction_tests.rs` |
 | **SES-2** | P0 | G4 | Session-private ephemeral PAX temp tables (WAL-disabled, transactional DDL/DML, `ON COMMIT`) | `storage/buffer_pool.rs`, `btree/mod.rs`, `index/mod.rs`, `sql/temp_store.rs`, `exec/spill/manager.rs` | W16, crash cleanup, `concurrency_tests` |
 | **SES-3** | P0 / P2 | G1 / G4 / G7 | `CREATE [TEMP] TABLE AS` (perm G1, temp G4), `SELECT INTO` (G7) | `binder/{preprocess,ddl}.rs`, `sql/executor.rs`, `db/catalog.rs`, `sql/temp_store.rs` | W16, `recovery_tests.rs` |
 | **SES-4** | P0 / P1 | G1 / G4 | `TRUNCATE` (perm + plumbing G1; temp G4) | `binder/mod.rs`, `db/catalog.rs`, `sql/temp_store.rs` | W16, CDC/view retraction |
 | **SES-5** | P0 | G1 | `UPDATE ... FROM` (multi-match error) & `DELETE ... USING` | `binder/dml.rs`, `sql/{planner,executor}.rs` | W16, Halloween & determinism |
 | **SES-6** | P1 | G4 | `ALTER TABLE ... RENAME TO` (perm + temp, view guard, stamp invalidation) | `binder/ddl.rs`, `db/catalog.rs`, `sql/temp_store.rs`, `cdc/codec.rs` | W16, stamp invalidation |
-| **SES-7** | P2 | G7 | `MERGE INTO ...` | `binder/dml.rs`, `sql/{planner,executor}.rs` | `sql_tests.rs` |
+| **SES-7** | P2 | G7 | `MERGE INTO ...` | `binder/merge.rs`, `sql/{planner,executor}.rs` | `sql_query_tests::g7_merge_applies_the_first_matching_clause` |
 | **ENG-1** | P0 | G2 | Loop-invariant breaker hoisting & join orientation in steps | `opt/join_order.rs`, `sql/planner.rs`, `exec/pipeline/{plan,recursive,join/build}.rs` | `recursive_invariant_builds`, 100k path |
 | **ENG-2** | P0 | G2 | Spillable `KeyedStateStore` & `KeyedStateLookupJoin` | `exec/pipeline/keyed_state.rs`, `exec/spill/spine/{probe,snapshot}.rs`, `sql/planner.rs` | W1, W3, W4, W7, W12, spill |
 | **ENG-3** | P0 | G2 | Reusable step template, `FrontierBuf`, fused anti-probe, thin-frontier inline fast path | `exec/pipeline/{recursive,plan,spool}.rs` | ≤ 20 µs/round, 100k BFS < 5 s |
@@ -729,7 +734,7 @@ flowchart LR
 | **ENG-5** | P1 | G5 | Semi-naive product rule for non-linear & mutual `RecursiveGroup` | `ir/mod.rs`, `sql/planner.rs`, `exec/pipeline/recursive.rs` | X1, X2 |
 | **ENG-6** | P1 | G5 | Recursive cardinality + column NDV & heavy-hitter/max-frequency stats | `sql/opt/stats.rs`, `index/mod.rs`, `db/mod.rs`, `sql/temp_store.rs` | `sql_optimizer_tests.rs` |
 | **ENG-7** | P0 | G3 | Vectorized `List` kernels, order/canonical keys, spill `.run` & recursive byte accounting | `exec/vec_expr/`, `index/key.rs`, `exec/spill/{memory,run_file/}`, `cdc/codec.rs` | W10, W14, `spill_tests.rs` |
-| **ENG-8** | P1 | G6 | WCOJ (`MultiwayJoin`, Free Join over lazily built hash tries, hash-partitioned spill) | `opt/join_order.rs`, `ir/mod.rs`, `exec/pipeline/multiway_join.rs` | W9, X7 (peak rows ≤ 2×(|out|+|in|)) |
+| **ENG-8** | P1 | G6 | WCOJ (`MultiwayJoin`, Free Join over lazily built hash tries, HyperCube-partitioned spill) | `opt/join_order.rs`, `ir/mod.rs`, `exec/pipeline/multiway_join.rs` | W9, X7 (peak rows ≤ 2×(|out|+|in|)) |
 | **ENG-9** | P2 | G6 | Frontier Bloom / min-max Sideways Information Passing | `exec/pipeline/{recursive,scan}.rs`, `exec/spill/run_file/bloom.rs` | `sip_rows_skipped` test |
 | **ENG-10** | P1 | G5 | `EXPLAIN` recursion annotations, `EXPLAIN ANALYZE`, `SqlBatchStream` progress | `binder/mod.rs`, `sql/{planner,executor}.rs`, `exec/pipeline/{plan,recursive}.rs` | Telemetry & progress tests |
 | **ENG-11** | P0 | G2 (+all) | Determinism contract across threads, batch sizes & spilling | `agg/acc.rs`, `exec/pipeline/{recursive,keyed_state}.rs`, `sql/executor.rs` | Full W1–W16 & X1–X9 matrix |
@@ -766,7 +771,7 @@ flowchart LR
 - Non-regression checks:
   - **ENG-1:** `invariant_builds` constant independent of round count; path-graph BFS scales linearly with `|V| + |E|`.
   - **ENG-3:** 1-row frontier mean round time ≤ 20 µs (`worker_threads = 1`); 100k-round path-graph BFS < 5 s.
-  - **ENG-4:** Local/short-hop BFS on large indexed `edges` avoids full `|E|` hash build (`inlj_rounds == rounds`, `invariant_builds == 0`), while full-graph BFS transitions automatically to hash build once frontier exceeds `θ * |E|`.
+  - **ENG-4:** Local/short-hop BFS on large indexed `edges` avoids full `|E|` hash build (`inlj_rounds == rounds`, `invariant_builds == 0`), while full-graph BFS transitions automatically to hash build once the expected index fetches exceed `θ * |E|`.
   - **ENG-8:** W9 triangle count on RMAT selects `MultiwayJoin` with peak intermediate rows ≤ `2 × (|output| + |edges|)`.
 
 ---
@@ -781,4 +786,4 @@ flowchart LR
 | **`FULL OUTER JOIN` silent drops in Grace mode / decorrelation** | G1, G7 | Explicitly preserve NULL build keys and `(Some(build), None)` partitions in Grace mode; force `D` pushdown into BOTH sides of `Full` in `decorrelate.rs`; differential-test `FULL JOIN` against NLJ oracle in RAM + forced Grace spill. |
 | **Mode I snapshot violation or stale `recurring` reads under spill** | G2 | Strictly separate round `i` read snapshot (`S_i`) from post-round upsert (`S_i -> S_{i+1}`); validate with W5 (PageRank), W7 (k-core), and W12 (Brandes) under forced low `memory_limit_bytes`. |
 | **Temp table crashes / cross-session leakage / view contamination** | G4 | Tag temp `TableId`/`IndexId` with `TEMP_ID_BIT`, stamp `PreparedStatement` with `session_id`, reject temp tables in views/CDC, register `t_*.pax` in `is_spill_file_name`, and verify with crash-simulation + `--release` concurrency tests. |
-| **Free Join trie memory explosion on skewed RMAT graphs** | G6 | Charge lazy sub-tries to `QueryMemoryAccount`, spill via `v_1` hash partitioning when build inputs exceed budget, and assert peak intermediate rows ≤ `2 × (|output| + |inputs|)` on RMAT W9/X7. |
+| **Free Join trie memory explosion on skewed RMAT graphs** | G6 | Charge lazy sub-tries to `QueryMemoryAccount`, spill via HyperCube partitioning when build inputs exceed budget, and assert peak intermediate rows ≤ `2 × (|output| + |inputs|)` on RMAT W9/X7. |

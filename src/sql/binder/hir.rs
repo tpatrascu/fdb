@@ -398,9 +398,6 @@ impl AggKind {
     /// SQL name of an aggregate without an incremental form, which views reject.
     pub(crate) fn batch_only_name(self) -> Option<&'static str> {
         match self {
-            Self::StringAgg => Some("STRING_AGG"),
-            Self::Variance { sqrt: false, .. } => Some("VAR_POP / VAR_SAMP"),
-            Self::Variance { sqrt: true, .. } => Some("STDDEV_POP / STDDEV_SAMP"),
             Self::Mode => Some("MODE"),
             _ => None,
         }

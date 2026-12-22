@@ -5184,7 +5184,13 @@ fn racing_drops_and_replacements_lose_no_delta_of_a_survivor() {
     for _ in 0..2 {
         let (db, dropped) = (Arc::clone(&db), Arc::clone(&dropped));
         droppers.push(std::thread::spawn(move || {
-            for _ in 0..10 {
+            // A round drops nothing while the other thread is still dropping the view, so
+            // rounds alone do not bound the number of drops.
+            let deadline = Instant::now() + Duration::from_secs(30);
+            let mut rounds = 0;
+            while rounds < 10 || dropped.load(AtomicOrdering::Relaxed) < 10 {
+                assert!(Instant::now() < deadline, "too few drops");
+                rounds += 1;
                 match db.create_materialized_view(
                     "v",
                     "SELECT v, COUNT(*) FROM a GROUP BY v",

@@ -2315,6 +2315,50 @@ fn g7_ordered_aggregates_full_and_lateral_restore_and_retract() {
     close(s);
 }
 
+/// Infinities and NaN must leave no trace once their rows are gone, also after a reopen.
+#[test]
+fn variance_views_forget_special_values_and_survive_overflow() {
+    let dir = TestDir::new("variance_special");
+    let sql = "SELECT g, VAR_POP(x) AS p, VAR_SAMP(x) AS s, STDDEV(x) AS d FROM t GROUP BY g";
+    let mut s = open(&dir);
+    s.execute_batch(
+        "CREATE TABLE t (id BIGINT, g INT, x DOUBLE);
+        INSERT INTO t VALUES (1, 1, 1000000000.1), (2, 1, 1000000000.2), (3, 1, 1e-200), (4, 2, 5);",
+    )
+    .unwrap();
+    s.execute(&format!("CREATE MATERIALIZED VIEW v AS {sql}"))
+        .unwrap();
+    check(&mut s, "v", sql, "bootstrap");
+    let before = bag(&mut s, "SELECT * FROM v");
+    s.db().checkpoint_view("v").unwrap();
+    s.execute("INSERT INTO t VALUES (10, 1, 'Infinity'), (11, 1, 'NaN'), (12, 1, '-Infinity')")
+        .unwrap();
+    check(&mut s, "v", sql, "special values");
+    close(s);
+
+    let mut s = open(&dir);
+    assert_no_reseed(recovery(&s), 1);
+    for id in [11, 10, 12] {
+        s.execute(&format!("DELETE FROM t WHERE id = {id}"))
+            .unwrap();
+        check(&mut s, "v", sql, &format!("without {id}"));
+    }
+    assert_eq!(bag(&mut s, "SELECT * FROM v"), before);
+
+    // The square is out of range, so the query fails and so does the commit that would make
+    // the view wrong.
+    let err = s
+        .execute("INSERT INTO t VALUES (20, 1, 1e200)")
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("variance is out of range"), "{err}");
+    check(&mut s, "v", sql, "after the refused commit");
+    assert_eq!(bag(&mut s, "SELECT * FROM v"), before);
+    s.execute("DELETE FROM t WHERE g = 1").unwrap();
+    check(&mut s, "v", sql, "group gone");
+    close(s);
+}
+
 #[test]
 fn g7_feedback_variants_restore_before_depth_changes() {
     let dir = TestDir::new("g7_rounds");
@@ -2401,6 +2445,22 @@ fn g7_views_match_their_queries_under_random_changes() {
         (
             "total",
             "SELECT ARG_MIN(k, v) AS a, ARRAY_AGG(DISTINCT k ORDER BY k) AS b, BIT_XOR(k) AS c FROM t",
+        ),
+        (
+            "spread",
+            "SELECT g, VAR_POP(v) AS a, VARIANCE(v) AS b, STDDEV(CAST(v AS DOUBLE) * 0.1) AS c, STDDEV_POP(DISTINCT v) AS d, VAR_SAMP(k) FILTER (WHERE f) AS e FROM t GROUP BY g",
+        ),
+        (
+            "spread_total",
+            "SELECT STDDEV_SAMP(v) AS a, VAR_POP(CAST(k AS REAL) / 3) AS b FROM t",
+        ),
+        (
+            "joined",
+            "SELECT g, STRING_AGG(CAST(v AS VARCHAR), '-' ORDER BY k DESC NULLS LAST) AS a, STRING_AGG(CAST(v AS VARCHAR), CAST(k AS VARCHAR) ORDER BY f) AS b, STRING_AGG(DISTINCT CAST(v AS VARCHAR), CAST(k AS VARCHAR) ORDER BY f) FILTER (WHERE k > 1) AS c FROM t GROUP BY g",
+        ),
+        (
+            "joined_total",
+            "SELECT STRING_AGG(CAST(k AS VARCHAR), ',' ORDER BY v) AS a FROM t",
         ),
         (
             "full_on",

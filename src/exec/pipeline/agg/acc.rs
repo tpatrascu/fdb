@@ -1250,6 +1250,8 @@ impl StringAggState {
                     encode_value_ordered(&kv, asc, nulls_first, &mut buf);
                 }
                 encode_value_ordered(&Value::VarChar(val.clone()), true, false, &mut buf);
+                // Equal values with different separators must not depend on arrival order.
+                encode_value_ordered(&Value::VarChar(sep.clone()), true, false, &mut buf);
                 buf
             } else {
                 Vec::new()
