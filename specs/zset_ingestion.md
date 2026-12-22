@@ -1,6 +1,7 @@
 # Specification for Z-set ingestion
 
-**Status** — Proposed V1 extension, based on `3f28237`. Nothing here is implemented.
+**Status** — Proposed V1 extension, based on `3f28237`. Milestone M1 is
+implemented, see the [results](../plans/zset_ingestion_results.md).
 
 **Scope** — Apply signed Z-set deltas to the database as ordinary transactions.
 Two callers need this:

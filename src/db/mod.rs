@@ -54,6 +54,7 @@ use crate::index::{
     index_lookup_prefix, index_scan_range, init_empty_index_root, prune_index_entries,
     snapshot_index_leaf_entries,
 };
+use crate::ingest::IngestConfig;
 use crate::mvcc::hint_sweeper::{
     HintSweepResult, HintSweeper, HintSweeperConfig, HintSweeperStats,
 };
@@ -108,6 +109,8 @@ pub struct DbConfig {
     pub group_commit: GroupCommitConfig,
     /// Unified execution configuration (vectorized batch sizing, scan chunking, parallel workers, memory & spill budgets).
     pub exec: ExecutionConfig,
+    /// Limits of [`OwnedTransaction::apply_zset`].
+    pub ingest: IngestConfig,
 }
 
 impl Default for DbConfig {
@@ -120,6 +123,7 @@ impl Default for DbConfig {
             hint_sweeper: HintSweeperConfig::default(),
             group_commit: GroupCommitConfig::default(),
             exec: ExecutionConfig::default(),
+            ingest: IngestConfig::default(),
         }
     }
 }

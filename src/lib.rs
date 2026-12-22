@@ -17,6 +17,7 @@ pub mod dbsp;
 pub mod error;
 pub mod exec;
 pub mod index;
+pub mod ingest;
 pub mod mvcc;
 pub mod page;
 pub mod sql;
@@ -248,6 +249,9 @@ pub use exec::{
     PipelineBatchIter, PipelineSink, PipelineSource, SpillManager, SpineKeySpec, SpineSnapshot,
     SpineStats, VecExpr, VectorizedOp, aggregate_f64_batches, aggregate_i64_batches,
     execute_pipeline, execute_pipelines,
+};
+pub use ingest::{
+    ConflictKind, IngestConfig, IngestCounts, IngestDelta, IngestTarget, RowConflict,
 };
 pub use mvcc::hint_sweeper::{HintSweepResult, HintSweeperConfig, HintSweeperStats};
 pub use page::DEFAULT_PAGE_SIZE;

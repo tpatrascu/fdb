@@ -18,7 +18,7 @@ thread safety, `Drop` semantics, and conflict-retry patterns.
 
 ## Public API map
 
-The crate root [lib.rs](../src/lib.rs) re-exports the engine surface across nine functional areas:
+The crate root [lib.rs](../src/lib.rs) re-exports the engine surface by functional area:
 
 | Area | Root re-exports (`fdb::*`) | Source module |
 | --- | --- | --- |
@@ -31,6 +31,7 @@ The crate root [lib.rs](../src/lib.rs) re-exports the engine surface across nine
 | Execution telemetry | `RecursionProgress`, `ExecutionProgress`, `RecursiveTelemetry`, `RecursionTermination`, `StageTelemetry`, `StageKey`, `AnalyzeTelemetry` | [exec/telemetry.rs](../src/exec/telemetry.rs) |
 | SQL engine | `SqlSession`, `SqlResult`, `SqlBatchStream`, `PreparedStatement`, `ColumnMeta`, `CancelToken`, `ReadOnlyGuard` | [sql/mod.rs](../src/sql/mod.rs), [executor.rs](../src/sql/executor.rs), [planner.rs](../src/sql/planner.rs), [sql/types.rs](../src/sql/types.rs) |
 | Logical CDC | `CdcConfig`, `CdcCaptureMode`, `CdcRecordingScope`, `CdcRetentionOverride`, `CdcEffectiveRetention`, `CdcLog`, `CdcReader`, `CdcBatch`, `CdcEntry`, `CdcDdlEvent`, `CdcSlot`, `CdcViewSnapshot`, `CdcStats`, `ViewCdcStats`, `CdcDegradation`, `DEFAULT_CDC_SEGMENT_SIZE_BYTES`, `DEFAULT_CDC_MAX_RETENTION_BYTES`, `DEFAULT_CDC_WAL_CHUNK_ROWS`, `DEFAULT_CDC_WAL_CHUNK_BYTES`, `MIN_CDC_WAL_CHUNK_BYTES`, `DEFAULT_CDC_MAX_TXN_DELTA_ROWS`, `DEFAULT_CDC_MAX_TXN_DELTA_BYTES`, `MAX_FRAME_PAYLOAD_LEN` | [cdc/mod.rs](../src/cdc/mod.rs), [cdc/log.rs](../src/cdc/log.rs), [cdc/reader.rs](../src/cdc/reader.rs) |
+| Z-set ingestion | `IngestTarget`, `IngestDelta`, `IngestCounts`, `IngestConfig`, `RowConflict`, `ConflictKind` | [ingest/mod.rs](../src/ingest/mod.rs) |
 | DBSP, spines & live views | `AbelianGroup`, `ZSet`, `IndexedZSet`, `ArrowZSetBatch`, `Delay`, `Integrate`, `Differentiate`, `IncrementalFilter`, `IncrementalMap`, `IncrementalDistinct`, `IncrementalGroupBy`, `IncrementalJoin`, `AggSpec`, `AggValue`, `ColumnarSpine`, `SpineKeySpec`, `SpineSnapshot`, `SpineStats`, `DbspCircuit`, `MaterializedView`, `ViewSpineStats` | [dbsp/mod.rs](../src/dbsp/mod.rs), [zset.rs](../src/dbsp/zset.rs), [operator.rs](../src/dbsp/operator.rs), [circuit.rs](../src/dbsp/circuit/mod.rs), [view.rs](../src/dbsp/view.rs), [spine.rs](../src/exec/spill/spine/mod.rs) |
 
 Two useful types are public in submodules rather than re-exported at the crate root:
@@ -89,6 +90,7 @@ Key behaviors of `Database::open`:
 | `hint_sweeper` | `HintSweeperConfig` | `enabled: true`, `quiet_read_stamping: true`, `sweep_interval_ms: 100`, `max_queue_len: 4096`, `batch_pages_per_tick: 32` | Controls lazy inline quiet-read hint stamping and the background hint-sweeper thread. |
 | `group_commit` | `GroupCommitConfig` | `enabled: true`, `max_delay_us: 0`, `max_batch_size: 64`, `auto_flush_bytes: 1 MiB` | Epoch-based WAL `fdatasync` coalescing when `sync_on_commit` is `true`. |
 | `exec` | `ExecutionConfig` | `memory_limit_bytes: 512 MiB`, `spill_trigger_ratio: 0.75`, `spill_dir: None`, `worker_threads: available_parallelism`, `target_batch_size: 4096`, `cursor_chunk_leaves: 64`, `spine_mem_budget_bytes: 32 MiB`, `view_checkpoint_delta_bytes: 64 MiB`, `in_memory_view_budget_bytes: 256 MiB`, `in_memory_view_default_limit_bytes: 64 MiB` | Parallel pipeline workers, scan batching, memory limits, and spill configuration. |
+| `ingest` | `IngestConfig` | `max_rows_per_txn: 8 Mi` | Limit for one `OwnedTransaction::apply_zset` call. |
 
 Logical CDC settings (`CdcConfig`) are stored internally in `CatalogData` rather than `DbConfig` — inspect and mutate them via `Database::cdc_config()`, `Database::set_cdc_config(...)`, `Database::update_cdc_config(...)`, `Database::set_table_cdc_retention(...)`, `Database::set_view_cdc_retention(...)`, or SQL DDL (`ALTER DATABASE SET CDC`, `ALTER TABLE ... ENABLE/DISABLE CDC`, `ALTER TABLE/MATERIALIZED VIEW ... SET CDC RETENTION`). See [CONFIGURATION.md](CONFIGURATION.md) for validation rules and workload tuning guidance.
 
@@ -239,6 +241,7 @@ Both `Transaction<'db>` and `OwnedTransaction` expose the same core methods (plu
 | `commit` | `(mut self) -> Result<u64>` | Consumes the handle, writes WAL (`LogicalDeltaChunk`s + `TxnCommit`), flushes/syncs via group commit, publishes visibility, appends CDC frame, applies registered DBSP views, and returns `commit_ts`. |
 | `abort` | `(mut self) -> Result<()>` | Consumes the handle, logs `WalRecord::TxnAbort`, undoes all in-page writes, and deletes newly inserted index entries. |
 | `finish_readonly` | `(mut self) -> Result<()>` *(only on `OwnedTransaction`)* | Removes the transaction from the active set without writing a WAL record. If any rows were written, falls back to normal `abort()`. |
+| `apply_zset` | `(&mut self, delta: &[IngestDelta]) -> Result<IngestCounts>` *(only on `OwnedTransaction`)* | Changes tables by exactly the given Z-set deltas or changes nothing. See [Applying Z-set deltas](#applying-z-set-deltas-ingestmodrs). |
 
 ### Insert, update, index lookup, and read example
 
@@ -308,6 +311,43 @@ fn main() -> fdb::Result<()> {
 End read snapshots promptly so `oldest_active_read_ts()` advances, allowing `vacuum()` to reclaim
 dead versions, `checkpoint()` to truncate `wal.log`, and DDL (`create_index`, `drop_index`,
 `drop_table`) to succeed.
+
+### Applying Z-set deltas ([ingest/mod.rs](../src/ingest/mod.rs))
+
+`OwnedTransaction::apply_zset` is the opposite of a CDC feed: it takes signed rows and writes them
+to tables. A row with weight `-k` deletes `k` rows with exactly these contents, a row with weight
+`+k` inserts `k` rows. The caller needs no `RowId`. After the commit, the CDC feed of the table
+delivers the same delta.
+
+```rust
+let target = db.ingest_target("products")?;
+let mut txn = db.begin_owned_txn();
+txn.apply_zset(&[IngestDelta { target, rows }])?;
+txn.commit()?;
+```
+
+- **Input.** `rows` has all columns of the table in order. Without weights, every row counts as
+  `+1`. Equal rows are folded first, so rows that cancel out have no effect. As in the CDC log,
+  `NULL` equals `NULL` and `-0.0` differs from `+0.0`.
+- **Targets.** Permanent tables. Views and temporary tables are not supported. A call can change
+  several tables, each with one delta.
+- **Conflicts.** All conflicts are found before the first write and returned together in
+  `Error::IngestConflict`. The transaction stays usable. An error during the writes makes it
+  abort-only.
+- **Stale targets.** `ADD COLUMN`, a rename and a created or dropped index invalidate an
+  `IngestTarget`. The call fails with `Error::IngestTargetInvalid`. Resolve the target again.
+- **Updates.** A retraction and an insertion with the same primary key become an update in place if
+  no other uniquely indexed column changes. Otherwise the row is deleted and inserted. Rows can
+  therefore swap unique values within one call.
+- **Repeated calls.** The call does not remember what it applied. If a commit may have succeeded,
+  check before applying the delta again.
+
+A retraction is located through the primary key, else a unique index without `NULL` in the key, else
+another index, else a scan. One scan serves all retractions of a table, but it reads the whole
+table. **Create an index on a selective column** of large tables without a primary key. It does not
+have to be unique. If too many rows share a key, the call gives up on the index and scans. Run
+`VACUUM` on tables whose keys are often deleted and inserted again, because indexes keep the entries
+of deleted rows until then.
 
 ## Arrow batch scans, cursors, and morsel parallelism
 
@@ -877,6 +917,9 @@ flowchart TD
 | `TxnNeedsAbort(txn_id)` | Marked abort-only after an unrecoverable write error or delta cap breach | Call `abort()` (or `ROLLBACK` in an explicit `SqlSession` transaction). Every subsequent operation except `abort` / `ROLLBACK` returns `TxnNeedsAbort`. |
 | `CommittedWithDegradedCdc { txn_id, commit_ts, source }` | **Committed and durable** at `commit_ts` | **Do not retry** — replaying could apply the write twice. Record `commit_ts`, alert operators, and reopen the database to re-project the WAL logical tail into `<dir>/cdc/`. |
 | `CommitOutcomeUnknown { txn_id, commit_error, abort_error }` | Unknown (WAL could not confirm commit or abort) | Drop all handles to `Database`, reopen to run WAL recovery, and check application state (for example, an application-generated idempotency key) before deciding whether to retry. |
+| `IngestConflict { read_ts, total, rows }` | Active, nothing was written | The rows changed since you read them. Read the current state up to at least `read_ts`, redo the change and apply it again. |
+| `IngestRejected { relation, reason }` | Active, nothing was written | Fix the delta. It can never apply as it is. |
+| `IngestTargetInvalid(reason)` | Active, or abort-only if a column was added during the writes | Call `Database::ingest_target` again and build the delta for the current columns. |
 | `RecoveryRequired(table_id)` | N/A (table/catalog left in incomplete drop or structural failure) | Drop all handles to `Database` and reopen for recovery. |
 | `CdcSlotExpired { slot, requested_ts, min_available_ts }` | N/A | Consumer fell behind `cdc.max_retention_bytes` (or used an unpinned ad-hoc reader). Re-bootstrap via `create_cdc_slot_with_snapshot`. |
 | `ScanCursorFailed` | Active | Discard the failed `PaxRangeCursor` and open a new cursor if appropriate. |

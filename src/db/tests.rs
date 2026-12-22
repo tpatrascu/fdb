@@ -495,21 +495,25 @@ fn failed_schema_compaction_preserves_unhinted_leaf_until_reopen() {
         let root = db.get_table_handle(tid).unwrap().root_page();
         let before = db.bp.fetch_read(root).unwrap().to_vec();
         assert_eq!(PaxLeafRef::new(&before).unwrap().hinted_xmin_count(), 0);
+        // Compaction cannot write defaults that need overflow pages.
         db.alter_table_add_column(
             tid,
             ColumnDef::new("pad", crate::DataType::VarChar, false)
-                .with_default(Value::VarChar("x".repeat(300))),
+                .with_default(Value::VarChar("x".repeat(2000))),
         )
         .unwrap();
         if insert_path {
             let mut txn = db.begin_txn();
             assert!(matches!(
-                txn.insert(tid, vec![Value::Int64(99), Value::VarChar("x".repeat(300))]),
-                Err(Error::PageFull { .. })
+                txn.insert(
+                    tid,
+                    vec![Value::Int64(99), Value::VarChar("x".repeat(2000))]
+                ),
+                Err(Error::Unsupported(_))
             ));
             txn.abort().unwrap();
         } else {
-            assert!(matches!(db.vacuum(tid), Err(Error::PageFull { .. })));
+            assert!(matches!(db.vacuum(tid), Err(Error::Unsupported(_))));
         }
         assert_eq!(&*db.bp.fetch_read(root).unwrap(), before.as_slice());
         // Force the failed page to disk, then verify the absence of speculative hints

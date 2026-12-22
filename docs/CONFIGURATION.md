@@ -8,11 +8,12 @@ For error handling when validation fails, see the [error reference](ERRORS.md). 
 
 ## Configuration Hierarchy and Open-Time Lifecycle
 
-Embedded callers pass a [`DbConfig`](../src/db/mod.rs) to `Database::open(dir, config)`. `DbConfig` embeds three per-open subsystem structs:
+Embedded callers pass a [`DbConfig`](../src/db/mod.rs) to `Database::open(dir, config)`. `DbConfig` embeds four per-open subsystem structs:
 
 - [`GroupCommitConfig`](../src/wal/manager.rs) (`DbConfig::group_commit`) — WAL sync coalescing and write-only auto-spill thresholds.
 - [`HintSweeperConfig`](../src/mvcc/hint_sweeper.rs) (`DbConfig::hint_sweeper`) — quiet-read and background MVCC visibility hint stamping.
 - [`ExecutionConfig`](../src/exec/mod.rs) (`DbConfig::exec`) — execution RAM budget, spill policy, parallel workers, batch sizing, and scan chunking.
+- [`IngestConfig`](../src/ingest/mod.rs) (`DbConfig::ingest`) — size limit for Z-set deltas applied to tables.
 
 Logical CDC settings ([`CdcConfig`](../src/cdc/mod.rs)) are **not** part of `DbConfig` — `CdcConfig` is an internal database catalog object persisted in WAL-backed `CatalogData` (`PageId(1)`) and configured live via `Database::set_cdc_config` / `update_cdc_config` / `set_table_cdc_retention` / `set_view_cdc_retention` or SQL (`ALTER DATABASE SET CDC`, `ALTER TABLE ... ENABLE/DISABLE CDC`, `ALTER TABLE/MATERIALIZED VIEW ... SET CDC RETENTION`).
 
@@ -58,6 +59,7 @@ Re-exported at the crate root as `fdb::DbConfig` ([`lib.rs`](../src/lib.rs)).
 | `hint_sweeper` | `HintSweeperConfig` | `HintSweeperConfig::default()` | See [`HintSweeperConfig`](#hintsweeperconfig-mvcc-hint-bit-sweeping). | **Per-open**. |
 | `group_commit` | `GroupCommitConfig` | `GroupCommitConfig::default()` | See [`GroupCommitConfig`](#groupcommitconfig-wal-sync-batching). | **Per-open**. |
 | `exec` | `ExecutionConfig` | `ExecutionConfig::default()` | Validated via `ExecutionConfig::validate()`. See [`ExecutionConfig`](#executionconfig-vectorized-execution-and-spilling). | **Per-open**. |
+| `ingest` | `IngestConfig` | `IngestConfig::default()` | `max_rows_per_txn` (default `8_388_608`, `0` = unlimited) limits one [`OwnedTransaction::apply_zset`](RUST_API.md#applying-z-set-deltas-ingestmodrs) call, counted as the sum of absolute weights after folding. A larger delta fails with `Error::IngestRejected` before any write. No validation error. | **Per-open**. |
 
 ### Tuning Notes for `DbConfig`
 

@@ -8,6 +8,7 @@
 //! - O(1) bitmap slot allocation, heap compaction with adaptive `slot_capacity` resizing,
 //!   MVCC dead-slot vacuuming, and version-co-located leaf splitting.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -1129,8 +1130,18 @@ impl<'a> PaxLeafRef<'a> {
         Ok(count.max(1))
     }
 
+    /// Whether all occupied slots still fit in one page once they have all columns of `schema`.
+    pub fn fits_schema(&self, schema: &TableSchema, default_avg_varlen: u32) -> Result<bool> {
+        self.validate_for_schema(schema)?;
+        let slots = collect_occupied_slots(self);
+        Ok(fitting_layout(self, &slots, schema, default_avg_varlen)?.is_some())
+    }
+
     /// Rebuild this page into a compacted Arrow-backed `PageBuf`, upgrading to the latest `schema`
     /// and optionally adapting `slot_capacity` `N` to observed varlen density.
+    ///
+    /// If the rows do not fit with the columns added since, the page keeps the columns it has.
+    /// Splitting it makes room for them.
     pub fn build_compacted(
         &self,
         schema: &TableSchema,
@@ -1154,26 +1165,8 @@ impl<'a> PaxLeafRef<'a> {
             default_avg_varlen
         };
 
-        let mut layout = PaxLayout::compute(page_size, schema, budget)?;
-        if layout.slot_capacity < live_slots.len() {
-            layout = PaxLayout::try_for_capacity(
-                page_size,
-                schema,
-                live_slots.len().max(MIN_SLOT_CAPACITY),
-            );
-        }
-
-        let needed_heap: usize = live_slots
-            .iter()
-            .map(|&s| slot_heap_bytes(r, s as usize, schema))
-            .sum();
-        if page_size.saturating_sub(layout.heap_lower) < needed_heap {
-            layout = PaxLayout::try_for_capacity(
-                page_size,
-                schema,
-                live_slots.len().max(MIN_SLOT_CAPACITY),
-            );
-        }
+        let (schema, layout) = rebuild_layout(r, &live_slots, schema, budget)?;
+        let schema = schema.as_ref();
 
         let mut new_buf = PageBuf::new(page_size);
         new_buf.with_mut(|b| -> Result<()> {
@@ -1199,6 +1192,9 @@ impl<'a> PaxLeafRef<'a> {
     }
 
     /// Split this leaf page into two compacted Arrow-native PAX leaf pages.
+    ///
+    /// Like [`Self::build_compacted`], a half that has no room for the columns added since keeps
+    /// the columns of this page. It has to be split again before it can take a row.
     pub fn split(
         &self,
         schema: &TableSchema,
@@ -1582,24 +1578,11 @@ impl<'a> PaxLeafMut<'a> {
 
     /// Calculate how many local in-page heap bytes `values` require (excluding ≤ 12B inline & overflow).
     pub fn required_heap_bytes(&self, schema: &TableSchema, values: &[Value]) -> usize {
-        let ovf = overflow_threshold(self.buf.len());
-        let mut needed = 0usize;
-        for (col, val) in schema.columns.iter().zip(values.iter()) {
-            if !col.data_type.is_varlen() {
-                continue;
-            }
-            let len = match val {
-                Value::Null => 0,
-                Value::VarChar(s) => s.len(),
-                Value::VarBytes(b) => b.len(),
-                Value::List { values, .. } => super::list::packed_len(values),
-                _ => 0,
-            };
-            if len > INLINE_MAX_LEN && len <= ovf {
-                needed += len;
-            }
-        }
-        needed
+        let columns = schema.columns.iter().zip(values);
+        columns
+            .filter(|(col, _)| col.data_type.is_varlen())
+            .map(|(_, value)| value_heap_bytes(value, self.buf.len()))
+            .sum()
     }
 
     /// Check if inserting `values` fits in this page right now (free slot + heap space + current schema).
@@ -2111,17 +2094,8 @@ fn build_split_half(
     lsn: Lsn,
     page_size: usize,
 ) -> Result<PageBuf> {
-    let mut layout = PaxLayout::compute(page_size, schema, budget)?;
-    if layout.slot_capacity < slots.len() {
-        layout = PaxLayout::try_for_capacity(page_size, schema, slots.len().max(MIN_SLOT_CAPACITY));
-    }
-    let needed_heap: usize = slots
-        .iter()
-        .map(|&s| slot_heap_bytes(src, s as usize, schema))
-        .sum();
-    if page_size.saturating_sub(layout.heap_lower) < needed_heap {
-        layout = PaxLayout::try_for_capacity(page_size, schema, slots.len().max(MIN_SLOT_CAPACITY));
-    }
+    let (schema, layout) = rebuild_layout(src, slots, schema, budget)?;
+    let schema = schema.as_ref();
 
     let mut buf = PageBuf::new(page_size);
     buf.with_mut(|b| -> Result<()> {
@@ -2136,6 +2110,79 @@ fn build_split_half(
         Ok(())
     })?;
     Ok(buf)
+}
+
+/// The schema and layout for a page that takes over `slots` of `src`.
+///
+/// This is `schema` if the rows fit with all its columns, and otherwise the columns that `src`
+/// stores. Those always fit, because `src` holds the same rows in a page of the same size.
+fn rebuild_layout<'s>(
+    src: &PaxLeafRef<'_>,
+    slots: &[u16],
+    schema: &'s TableSchema,
+    budget: u32,
+) -> Result<(Cow<'s, TableSchema>, PaxLayout)> {
+    if let Some(layout) = fitting_layout(src, slots, schema, budget)? {
+        return Ok((Cow::Borrowed(schema), layout));
+    }
+    if src.num_columns() < schema.columns.len() {
+        let stored = TableSchema {
+            columns: schema.columns[..src.num_columns()].to_vec(),
+            version: src.schema_version(),
+            ..schema.clone()
+        };
+        if let Some(layout) = fitting_layout(src, slots, &stored, budget)? {
+            return Ok((Cow::Owned(stored), layout));
+        }
+    }
+    Err(Error::PageFull {
+        page_id: src.page_id(),
+    })
+}
+
+/// A layout with room for `slots` of `src` in the columns of `schema`, if there is one. Prefers
+/// free slots for further rows.
+fn fitting_layout(
+    src: &PaxLeafRef<'_>,
+    slots: &[u16],
+    schema: &TableSchema,
+    budget: u32,
+) -> Result<Option<PaxLayout>> {
+    let page_size = src.buf.len();
+    let added = schema.columns.get(src.num_columns()..).unwrap_or_default();
+    let defaults: usize = added
+        .iter()
+        .filter_map(|col| col.default.as_ref())
+        .map(|value| value_heap_bytes(value, page_size))
+        .sum();
+    let heap: usize = slots
+        .iter()
+        .map(|&s| defaults + slot_heap_bytes(src, s as usize, schema))
+        .sum();
+    let fits = |layout: &PaxLayout| {
+        layout.slot_capacity >= slots.len() && layout.heap_lower + heap <= page_size
+    };
+    let roomy = PaxLayout::compute(page_size, schema, budget)?;
+    if fits(&roomy) {
+        return Ok(Some(roomy));
+    }
+    let tight = PaxLayout::try_for_capacity(page_size, schema, slots.len().max(MIN_SLOT_CAPACITY));
+    Ok(fits(&tight).then_some(tight))
+}
+
+/// Bytes that `value` takes in the heap of a leaf, besides its slot.
+fn value_heap_bytes(value: &Value, page_size: usize) -> usize {
+    let len = match value {
+        Value::VarChar(s) => s.len(),
+        Value::VarBytes(b) => b.len(),
+        Value::List { values, .. } => super::list::packed_len(values),
+        _ => 0,
+    };
+    if len > INLINE_MAX_LEN && len <= overflow_threshold(page_size) {
+        len
+    } else {
+        0
+    }
 }
 
 fn collect_occupied_slots(r: &PaxLeafRef<'_>) -> Vec<u16> {

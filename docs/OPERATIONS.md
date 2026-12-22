@@ -140,7 +140,7 @@ What `Database::vacuum` actually does ([`db.rs`](../src/db/mod.rs), [`btree/mod.
    - At least one dead slot is reclaimable (`reclaimed > 0`),
    - At least one aborted `xmax` can be cleared (`aborted_xmax_cleared > 0`),
    - Reclaimable varlen heap bytes reach `page_size / 8` (`heap_dead_bytes >= page_size / 8`), or
-   - The leaf has an older schema (`leaf.num_columns() < schema.columns.len()` after `ALTER TABLE ADD COLUMN`).
+   - The leaf has an older schema (`leaf.num_columns() < schema.columns.len()` after `ALTER TABLE ADD COLUMN`) and its rows fit in one page with the added columns.
 3. Compaction frees abandoned overflow chains (enumerating every page of each chain in the
    `LeafCompaction` WAL record and pushing them onto the `data.pax` free list), adaptively resizes
    `slot_capacity` (`N`) to observed average varlen size, and stamps exact `xmin_committed_hint`

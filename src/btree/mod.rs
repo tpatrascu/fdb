@@ -873,6 +873,13 @@ fn log_inserted_slot(
     Ok(())
 }
 
+/// Whether `leaf` lacks columns of `schema` and has room to add them for all its rows. Otherwise
+/// it stays as it is until an insert or update splits it.
+fn can_widen(leaf: &PaxLeafRef<'_>, table: &TableHandle, schema: &TableSchema) -> Result<bool> {
+    Ok(leaf.num_columns() < schema.columns.len()
+        && leaf.fits_schema(schema, table.avg_varlen_budget)?)
+}
+
 // Only a full leaf warrants a retry. In particular a rejected overflow allocation
 // must return to the transaction without attempting a compaction or split.
 fn slot_if_fits(result: Result<u16>) -> Result<Option<u16>> {
@@ -895,7 +902,9 @@ fn insert_row_under_smo_write(
 ) -> Result<InsertOutcome> {
     let mut root_changed = false;
 
-    for _attempt in 0..8 {
+    // Each round splits the leaf. Usually one is enough, but a leaf of narrow rows needs several
+    // if many columns were added since.
+    for _attempt in 0..16 {
         let (leaf_id, path) = descend_to_leaf(bp, table, row_id)?;
 
         // Try direct insert first (another thread may have just split before we got SMO lock).
@@ -934,7 +943,7 @@ fn insert_row_under_smo_write(
             let needs_compact = reclaimed > 0
                 || aborted_xmax_cleared > 0
                 || PaxLeafRef::new(&guard)?.heap_dead_bytes() > 0
-                || PaxLeafRef::new(&guard)?.num_columns() < schema.columns.len();
+                || can_widen(&PaxLeafRef::new(&guard)?, table, schema)?;
 
             if needs_compact {
                 // Keep the live frame unchanged until the compacted image is WAL-logged.
@@ -1424,16 +1433,12 @@ pub(crate) fn vacuum_table_with_sweeper(
         let reclaimed = vplan.dead_slots.len();
         let aborted_xmax_cleared = vplan.aborted_xmax_slots.len();
         let mut freed_ovfs = Vec::new();
-        let (dead_bytes, old_schema) = {
+        let (dead_bytes, widen) = {
             let r = PaxLeafRef::new(&guard)?;
-            (r.heap_dead_bytes(), r.num_columns() < schema.columns.len())
+            (r.heap_dead_bytes(), can_widen(&r, table, &schema)?)
         };
 
-        if reclaimed > 0
-            || aborted_xmax_cleared > 0
-            || dead_bytes >= bp.page_size() / 8
-            || old_schema
-        {
+        if reclaimed > 0 || aborted_xmax_cleared > 0 || dead_bytes >= bp.page_size() / 8 || widen {
             // Stage reclamation and hints; errors must leave the live frame untouched.
             let mut staged = PageBuf::from_bytes(&guard);
             staged.with_mut(|b| -> Result<()> {

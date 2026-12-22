@@ -268,7 +268,8 @@ impl TxnState {
         result
     }
 
-    /// Check whether `prefix` conflicts with any visible or concurrent row in unique `index`.
+    /// Check whether `prefix` conflicts with any visible or concurrent row in unique `index`,
+    /// other than the rows for which `exclude` returns `true`.
     /// Returns `Ok(Some(row_id))` on visible conflict, `Err(WriteConflict)` on concurrent conflict,
     /// or `Ok(None)` if clear.
     fn check_unique_prefix(
@@ -277,13 +278,13 @@ impl TxnState {
         table: &TableHandle,
         index: &IndexHandle,
         prefix: &[u8],
-        exclude_row_id: Option<RowId>,
+        exclude: impl Fn(RowId) -> bool,
     ) -> Result<Option<RowId>> {
         let candidates = index_lookup_prefix(db.bp, index, prefix)?;
         let mut concurrent: Option<(RowId, TxnId)> = None;
         let mut seen = HashSet::new();
         for rid in candidates {
-            if Some(rid) == exclude_row_id || !seen.insert(rid) {
+            if exclude(rid) || !seen.insert(rid) {
                 continue;
             }
             match check_row_unique_conflict(
@@ -356,7 +357,7 @@ impl TxnState {
                 if idx.def.unique && !*has_null {
                     let prefix = strip_row_id(entry);
                     if self
-                        .check_unique_prefix(db, &handle, idx, prefix, None)?
+                        .check_unique_prefix(db, &handle, idx, prefix, |_| false)?
                         .is_some()
                     {
                         return Err(Error::UniqueViolation {
@@ -490,7 +491,7 @@ impl TxnState {
             if idx.def.unique && !*has_null {
                 let prefix = strip_row_id(entry);
                 if self
-                    .check_unique_prefix(db, &handle, idx, prefix, Some(row_id))?
+                    .check_unique_prefix(db, &handle, idx, prefix, |rid| rid == row_id)?
                     .is_some()
                 {
                     return Err(Error::UniqueViolation {
@@ -678,7 +679,7 @@ impl TxnState {
         let index = db.get_index_handle(index_id)?;
         let table = db.get_table_handle(index.table_id())?;
         let prefix = encode_key_prefix(key_values);
-        self.check_unique_prefix(db, &table, &index, &prefix, None)
+        self.check_unique_prefix(db, &table, &index, &prefix, |_| false)
     }
 
     /// Consolidate pending per-table deltas into pure Z-set `ExecBatch`es for synchronous views
@@ -1160,6 +1161,23 @@ impl<D: std::ops::Deref<Target = Database>> TxnOps<D> {
     ) -> Result<Option<RowId>> {
         let (state, storage) = self.rows(index_id.is_temp());
         state.find_unique_conflict(&storage, index_id, key_values)
+    }
+
+    /// Find the visible row that keeps the encoded key `prefix` out of a unique index of a
+    /// permanent table, ignoring the rows for which `exclude` returns `true`.
+    /// Fails with [`Error::WriteConflict`] if only a concurrent transaction holds the key.
+    pub(crate) fn unique_key_holder(
+        &self,
+        index_id: IndexId,
+        prefix: &[u8],
+        exclude: impl Fn(RowId) -> bool,
+    ) -> Result<Option<RowId>> {
+        self.inner.ensure_active()?;
+        let storage = RowStorage::new(&self.db, None);
+        let index = storage.get_index_handle(index_id)?;
+        let table = storage.get_table_handle(index.table_id())?;
+        self.inner
+            .check_unique_prefix(&storage, &table, &index, prefix, exclude)
     }
 
     /// Commit the transaction durably to WAL and dispatch consolidated `ArrowZSetBatch` deltas

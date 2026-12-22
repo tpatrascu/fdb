@@ -1122,6 +1122,15 @@ impl Hash for OrdValue {
 /// Ordered tuple of values used as a key in DBSP Z-sets.
 pub type RowTuple = Vec<OrdValue>;
 
+/// Whether two rows are equal under [`OrdValue`]: `NULL` equals `NULL`, `-0.0` differs from `0.0`.
+pub(crate) fn same_values(lhs: &[Value], rhs: &[Value]) -> bool {
+    lhs.len() == rhs.len()
+        && lhs
+            .iter()
+            .zip(rhs)
+            .all(|(l, r)| OrdValue::cmp_value(l, r) == Ordering::Equal)
+}
+
 pub fn values_to_tuple(values: &[Value]) -> RowTuple {
     values.iter().map(|v| OrdValue(v.clone())).collect()
 }

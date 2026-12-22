@@ -184,6 +184,20 @@ All 41 variants of `Error` ([`error.rs`](../src/error.rs)) are grouped below int
 
 ---
 
+### 9. Z-Set Ingestion
+
+Raised by `OwnedTransaction::apply_zset` and `Database::ingest_target` ([`ingest/`](../src/ingest/mod.rs)).
+
+| Variant | `Display` Format | Meaning & Modules Raising It | Retryable? | Txn / Session Usability | Recommended Caller Action |
+| --- | --- | --- | --- | --- | --- |
+| `IngestConflict { read_ts, total, rows }` | `<total> row(s) of the delta conflict with the snapshot at commit_ts <read_ts>, first in '<relation>': <kind>` | Retracted rows do not exist as given, or inserted keys are taken. `rows` describes the first 100 conflicts, each with a `ConflictKind`. The message contains no row contents. | Not with the same delta, unless the rows change back. | Txn remains usable. Nothing was written. | Read the current rows, redo the change and apply it again. |
+| `IngestRejected { relation, reason }` | `delta for '<relation>' rejected: <reason>` | The delta can never apply: wrong columns, a missing or overflowing weight, a weight above 1 with a primary key, two inserted rows with the same unique key, two deltas for one table, or more rows than `ingest.max_rows_per_txn`. | No. | Txn remains usable. Nothing was written. | Fix the delta or split it. |
+| `IngestTargetInvalid(String)` | `invalid ingest target: <reason>` | The name belongs to a view, or the table's schema or indexes changed since the target was resolved. | Yes, with a new target. | Txn remains usable, or becomes `abort_only` if a column was added during the writes. | Resolve the target again. |
+
+`apply_zset` also returns `WriteConflict`, `NotNullViolation`, `IndexKeyTooLarge` and `MemoryLimitExceeded` with their usual meaning. A `WriteConflict` says nothing about the delta: retry it in a new transaction.
+
+---
+
 ## How SQL Errors Surface
 
 ### Through `SqlSession` ([`sql/mod.rs`](../src/sql/mod.rs), [`sql/executor.rs`](../src/sql/executor.rs))

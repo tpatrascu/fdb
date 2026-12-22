@@ -823,6 +823,38 @@ pub struct CdcDegradation {
     pub retryable: bool,
 }
 
+/// Fold equal rows into one weight each and drop those that sum to zero.
+///
+/// This defines row equality for both directions, commit deltas and `apply_zset`. `keep` runs
+/// for every distinct row before it is stored. `overflow` makes the error for a weight that
+/// does not fit `i64`.
+pub(crate) fn fold_weighted_rows(
+    rows: impl IntoIterator<Item = Result<(RowTuple, Weight)>>,
+    mut keep: impl FnMut(&RowTuple) -> Result<()>,
+    overflow: impl Fn() -> Error,
+) -> Result<BTreeMap<RowTuple, Weight>> {
+    use std::collections::btree_map::Entry;
+    let mut folded = BTreeMap::new();
+    for row in rows {
+        let (row, weight) = row?;
+        if weight == 0 {
+            continue;
+        }
+        match folded.entry(row) {
+            Entry::Vacant(entry) => {
+                keep(entry.key())?;
+                entry.insert(weight);
+            }
+            Entry::Occupied(mut entry) => {
+                let sum = entry.get().checked_add(weight).ok_or_else(&overflow)?;
+                entry.insert(sum);
+            }
+        }
+    }
+    folded.retain(|_, weight| *weight != 0);
+    Ok(folded)
+}
+
 /// Consolidate raw per-row transaction mutations `(values, weight)` for a single table into a
 /// pure Z-set `ExecBatch`:
 /// - Pads rows written before an `ALTER TABLE ADD COLUMN` with column defaults.
@@ -839,12 +871,7 @@ pub fn consolidate_pending_deltas(
         return Ok(None);
     }
     let expected_cols = schema.columns.len();
-    let mut folded: BTreeMap<RowTuple, Weight> = BTreeMap::new();
-
-    for (vals, w) in raw {
-        if *w == 0 {
-            continue;
-        }
+    let tuples = raw.iter().map(|(vals, w)| {
         let mut tuple: RowTuple = Vec::with_capacity(expected_cols);
         for v in vals {
             tuple.push(OrdValue(v.clone()));
@@ -854,19 +881,19 @@ pub fn consolidate_pending_deltas(
             let def = col_def.default.clone().unwrap_or(Value::Null);
             tuple.push(OrdValue(def));
         }
-        let entry = folded.entry(tuple).or_insert(0);
-        *entry = entry
-            .checked_add(*w)
-            .ok_or_else(|| Error::SqlExec("Z-set delta weight overflow".into()))?;
-    }
+        Ok((tuple, *w))
+    });
+    let folded = fold_weighted_rows(
+        tuples,
+        |_| Ok(()),
+        || Error::SqlExec("Z-set delta weight overflow".into()),
+    )?;
 
     let mut rows: Vec<Vec<Value>> = Vec::with_capacity(folded.len());
     let mut weights: Vec<i64> = Vec::with_capacity(folded.len());
     for (tuple, w) in folded {
-        if w != 0 {
-            rows.push(tuple.into_iter().map(|ov| ov.0).collect());
-            weights.push(w);
-        }
+        rows.push(tuple.into_iter().map(|ov| ov.0).collect());
+        weights.push(w);
     }
 
     if rows.is_empty() {

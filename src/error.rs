@@ -2,6 +2,7 @@ use std::fmt;
 use std::io;
 use std::path::PathBuf;
 
+use crate::ingest::RowConflict;
 use crate::types::{IndexId, PageId, TableId, TxnId};
 
 pub type Result<T> = std::result::Result<T, Error>;
@@ -186,6 +187,21 @@ pub enum Error {
         event: i64,
         floor: i64,
     },
+    /// Rows changed since the caller of `apply_zset` read them. Nothing was written.
+    IngestConflict {
+        /// The snapshot the delta was compared with.
+        read_ts: u64,
+        total: usize,
+        /// The first [`crate::ingest::MAX_REPORTED_CONFLICTS`] conflicts.
+        rows: Vec<RowConflict>,
+    },
+    /// The delta can never apply, whatever the table contains. Nothing was written.
+    IngestRejected {
+        relation: String,
+        reason: String,
+    },
+    /// The relation cannot be an ingest target, or it changed since the target was resolved.
+    IngestTargetInvalid(String),
 }
 
 /// Render an 8-byte file magic as `0x..` hex so a non-ASCII magic is still diagnosable.
@@ -433,6 +449,24 @@ impl fmt::Display for Error {
                 "event time {event} precedes floor {floor} on table {} column {column}",
                 table.0
             ),
+            Error::IngestConflict {
+                read_ts,
+                total,
+                rows,
+            } => {
+                write!(
+                    f,
+                    "{total} row(s) of the delta conflict with the snapshot at commit_ts {read_ts}"
+                )?;
+                match rows.first() {
+                    Some(row) => write!(f, ", first in '{}': {}", row.relation, row.kind),
+                    None => Ok(()),
+                }
+            }
+            Error::IngestRejected { relation, reason } => {
+                write!(f, "delta for '{relation}' rejected: {reason}")
+            }
+            Error::IngestTargetInvalid(reason) => write!(f, "invalid ingest target: {reason}"),
             Error::CdcConsumerRaced { txn } => write!(
                 f,
                 "transaction {} is NOT committed: a CDC consumer (durable slot or materialized \

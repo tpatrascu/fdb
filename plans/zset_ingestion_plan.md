@@ -54,7 +54,8 @@ Create `src/ingest/` with `mod.rs` (public types), `locate.rs` and `apply.rs`.
 3. Locate retracted rows in the order of ZI-6. An index lookup can return dead
    or outdated `RowId`s. Read each row through the snapshot, compare it
    completely and use no `RowId` twice. Stop using a non-unique index and switch
-   to the scan once more candidates were visited than the table has rows.
+   to the scan once more candidates were visited than a tenth of the table's
+   rows. Visiting a candidate costs about as much as scanning ten rows.
 4. Find all conflicts before writing. Probe each unique index for every new
    row, ignoring rows that the call retracts or moves to another key. Reject
    two new rows with the same key.

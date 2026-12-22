@@ -792,3 +792,188 @@ fn overflow_in_another_column_keeps_views_in_the_page() {
         assert_eq!(in_page.contains(&views), overflowed == 0);
     }
 }
+
+/// Leaves full of narrow rows cannot hold the same rows with many more columns.
+#[test]
+fn rows_of_full_leaves_stay_writable_after_columns_are_added() {
+    let text = "a default value that is stored in the heap of the leaf";
+    let column = |kind: &str, i: usize| {
+        let name = format!("c{i}");
+        match kind {
+            "ints" => ColumnDef::new(name, DataType::Int64, true),
+            "defaults" => {
+                ColumnDef::new(name, DataType::Int32, false).with_default(Value::Int32(i as i32))
+            }
+            _ => ColumnDef::new(name, DataType::VarChar, false)
+                .with_default(Value::VarChar(text.into())),
+        }
+    };
+    for page_size in [8192, 32_768, 65_536] {
+        for kind in ["ints", "defaults", "text"] {
+            // Update after every added column, or only once after all of them.
+            for (every, added) in [(1, 6), (30, 30)] {
+                let case = format!("{kind} {page_size} {every}");
+                let dir = test_dir(&format!("widen_{kind}_{page_size}_{every}"));
+                let config = DbConfig {
+                    page_size,
+                    sync_on_commit: false,
+                    ..Default::default()
+                };
+                let db = Database::open(&dir, config.clone()).unwrap();
+                let narrow = vec![
+                    ColumnDef::new("id", DataType::Int64, false),
+                    ColumnDef::new("n", DataType::Int64, true),
+                ];
+                let table = db.create_table("t", narrow).unwrap();
+                let mut txn = db.begin_txn();
+                let ids: Vec<RowId> = (0..3000)
+                    .map(|i| txn.insert(table, vec![Value::Int64(i), Value::Null]))
+                    .collect::<Result<_, _>>()
+                    .unwrap();
+                txn.commit().unwrap();
+
+                // Rows 0..200 change every time, rows from 2000 are never touched.
+                let mut expected: Vec<Value> = vec![Value::Null; ids.len()];
+                let mut inserted = Vec::new();
+                for i in 0..added {
+                    db.alter_table_add_column(table, column(kind, i)).unwrap();
+                    if (i + 1) % every != 0 {
+                        continue;
+                    }
+                    if i % 2 == 0 {
+                        db.vacuum(table).unwrap();
+                    }
+                    let old = db.begin_txn();
+                    let mut txn = db.begin_txn();
+                    let touched = (0..200).chain((200..2000).step_by(97));
+                    for row in touched {
+                        let n = Value::Int64((i * 10_000 + row) as i64);
+                        let done = txn.update(table, ids[row], &[(1, n.clone())]);
+                        assert!(done.unwrap_or_else(|e| panic!("{case}, column {i}: {e}")));
+                        let before = old.get(table, ids[row]).unwrap().unwrap();
+                        assert_eq!(before.values[1], expected[row], "{case}");
+                        expected[row] = n;
+                    }
+                    let mut values = vec![Value::Int64(-1), Value::Null];
+                    let schema = db.table_schema(table).unwrap();
+                    for col in &schema.columns[2..] {
+                        values.push(col.default.clone().unwrap_or(Value::Null));
+                    }
+                    inserted.push(txn.insert(table, values).unwrap());
+                    old.abort().unwrap();
+                    txn.commit().unwrap();
+                }
+
+                let check = |db: &Database| {
+                    let txn = db.begin_txn();
+                    for (i, &id) in ids.iter().enumerate() {
+                        let row = txn.get(table, id).unwrap().unwrap().values;
+                        assert_eq!(row[..2], [Value::Int64(i as i64), expected[i].clone()]);
+                        assert_eq!(row.len(), 2 + added);
+                        for (c, value) in row[2..].iter().enumerate() {
+                            match kind {
+                                "ints" => assert_eq!(*value, Value::Null),
+                                "defaults" => assert_eq!(*value, Value::Int32(c as i32)),
+                                _ => assert_eq!(*value, Value::VarChar(text.into())),
+                            }
+                        }
+                    }
+                    for &id in &inserted {
+                        assert!(txn.get(table, id).unwrap().is_some());
+                    }
+                    let batches = txn.scan_all_arrow(table, None).unwrap();
+                    let rows: usize = batches.iter().map(|b| b.visible_count()).sum();
+                    assert_eq!(rows, ids.len() + inserted.len(), "{case}");
+                };
+                check(&db);
+                // First replay the log, then read the checkpointed pages after a vacuum.
+                drop(db);
+                let db = Database::open(&dir, config.clone()).unwrap();
+                check(&db);
+                db.vacuum(table).unwrap();
+                check(&db);
+                // Leaves without room for the new columns are not rewritten every time.
+                assert_eq!(db.vacuum(table).unwrap().pages_compacted, 0, "{case}");
+                db.checkpoint().unwrap();
+                drop(db);
+                check(&Database::open(&dir, config).unwrap());
+                std::fs::remove_dir_all(&dir).unwrap();
+            }
+        }
+    }
+}
+
+#[test]
+fn a_leaf_without_room_for_added_columns_keeps_its_own() {
+    let narrow = TableSchema {
+        table_id: TableId(1),
+        name: "t".into(),
+        version: 1,
+        columns: vec![ColumnDef::new("n", DataType::Int64, false)],
+    };
+    let mut wide = narrow.clone();
+    wide.version = 2;
+    for i in 0..10 {
+        wide.columns
+            .push(ColumnDef::new(format!("c{i}"), DataType::Int64, true));
+    }
+    let layout = PaxLayout::compute(8192, &narrow, 32).unwrap();
+    let mut page = PageBuf::new(8192);
+    page.with_mut(|buf| {
+        let mut leaf = PaxLeafMut::init(
+            buf,
+            PageId(2),
+            &narrow,
+            &layout,
+            PageId::NONE,
+            PageId::NONE,
+            RowId(0),
+            RowId(u64::MAX),
+            Lsn(1),
+        );
+        for i in 0..layout.slot_capacity as u64 {
+            let row = [Value::Int64(i as i64)];
+            leaf.insert_row(&narrow, RowId(i), TxnId(1), &row, &mut NoOverflowWriter)
+                .unwrap();
+        }
+        stamp_page_checksum(buf);
+    });
+
+    let rows = |page: &PageBuf| {
+        let leaf = PaxLeafRef::new(page).unwrap();
+        (0..leaf.slot_capacity())
+            .filter(|&slot| leaf.is_occupied(slot))
+            .map(|slot| {
+                let row = leaf.read_row(&wide, slot, None, &NoOverflowReader).unwrap();
+                assert_eq!(row[0], Value::Int64(leaf.row_ids()[slot] as i64));
+                assert!(row[1..].iter().all(|v| *v == Value::Null) && row.len() == 11);
+                leaf.row_ids()[slot]
+            })
+            .collect::<Vec<_>>()
+    };
+    let leaf = PaxLeafRef::new(&page).unwrap();
+    assert!(!leaf.fits_schema(&wide, 32).unwrap());
+    let compacted = leaf.build_compacted(&wide, 32, true, Lsn(2)).unwrap();
+    let kept = PaxLeafRef::new(&compacted).unwrap();
+    assert_eq!((kept.num_columns(), kept.schema_version()), (1, 1));
+    assert_eq!(rows(&compacted), rows(&page));
+
+    // Splitting makes room after a few rounds and loses no row.
+    let mut open = vec![page.clone()];
+    let mut done = Vec::new();
+    let mut splits = 0;
+    while let Some(page) = open.pop() {
+        let leaf = PaxLeafRef::new(&page).unwrap();
+        if leaf.num_columns() == wide.columns.len() {
+            assert_eq!(leaf.schema_version(), 2);
+            done.extend(rows(&page));
+            continue;
+        }
+        let (_, left, right) = leaf.split(&wide, PageId(3), 32, RowId(0), Lsn(3)).unwrap();
+        splits += 1;
+        open.extend([left, right]);
+    }
+    assert!(splits > 1);
+    done.sort_unstable();
+    assert_eq!(done, (0..layout.slot_capacity as u64).collect::<Vec<_>>());
+}
