@@ -618,11 +618,12 @@ See [Copying tables of another database](RUST_API.md#copying-tables-of-another-d
 `pax-inspect <db_dir> summary` lists the subscriptions with their state and slot. While the database is
 open, `SHOW SUBSCRIPTIONS` shows the position and the last error.
 
+- **`Retrying`.** The last attempt failed for a reason that usually passes, and it is repeated at least every 5 seconds. `last_error` has the reason. If it says that transactions are active, a table was dropped on the source and a query here is in the way. All later commits wait for it, so end long queries. On a copy that never has a moment without a query, pause them briefly.
 - **`Halted`.** Read `last_error`, and `failed_commit_ts` for the commit of the source. Remove the cause, then attach the source again. If one of the two databases has lost commits, was restored from an old backup, or if the slot is gone, drop the subscription and create it again.
 - **The lag grows** (`source_commit_ts` minus `position`). Check that the activity is `Running`. Updated and deleted rows are found by the primary key or by a local index. Without either, every commit scans the table, so create an index.
 - **Many changes of the same keys.** Run `VACUUM` on the copies as on the source. Replication does not do it.
-- **A long query on a copy** keeps old row versions. If one row changes very often meanwhile, the subscription can halt with `PageVersionChainFull`. End the query, run `VACUUM` and attach the source again.
-
+- **Halted by a change of the schema.** A view that reads a copy keeps it from being dropped or renamed. A table or view with the name of a new copy is in the way too. Drop or rename it, then attach the source again. `PageFull` means that the catalog page has no space for another table.
+- **A long query on a copy** keeps old row versions. If one row changes very often meanwhile, the subscription can be `Retrying` with the message `cannot split single row <n> MVCC version chain`. End the query and run `VACUUM`. It then continues by itself.
 - **The process ended during the initial copy** (`Bootstrapping`). The tables cannot be read. Attach the source, which starts the copy again, or drop the subscription with `OnDrop::Drop`.
 - **The process ended while the tables were dropped** (`Dropping`). Call `drop_subscription` with `OnDrop::Drop` again.
 - **The source is lost.** `drop_subscription` with `OnDrop::Keep` makes the copies ordinary writable tables.

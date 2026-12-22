@@ -168,3 +168,37 @@ fn a_dropped_subscription_leaves_no_position() {
     drop(db);
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn a_drop_with_an_unknown_outcome_is_not_taken_for_applied() {
+    let dirs =
+        ["source", "copy"].map(|name| stage3_test_dir(&format!("subscription_doubt_{name}")));
+    let [source, copy] = dirs.each_ref().map(|dir| open(dir));
+    let column = || vec![ColumnDef::new("n", DataType::Int64, false)];
+    source.create_table("t", column()).unwrap();
+    let from = || Box::new(crate::DatabaseSource::new(Arc::clone(&source)));
+    let options = crate::SubscriptionOptions::new(ReplicationScope::AllTables);
+    let mut sub = copy.create_subscription("sub", from(), options).unwrap();
+    source.drop_table("t").unwrap();
+    // As if the log had failed while the table was dropped. In memory it is gone.
+    let id = copy.table_id("t").unwrap();
+    copy.catalog.write().unwrap().incomplete_drop = Some(id);
+    for _ in 0..2 {
+        let step = sub.step(std::time::Duration::ZERO);
+        assert!(matches!(step, Err(Error::RecoveryRequired(table)) if table == id));
+    }
+    drop(sub);
+    let attached = copy.attach_subscription("sub", from());
+    assert!(matches!(attached.err(), Some(Error::RecoveryRequired(_))));
+    let slot = source.list_cdc_slots().remove(0);
+    assert!(slot.acked_commit_ts < source.latest_commit_ts());
+    drop(copy);
+    let copy = open(&dirs[1]);
+    let mut sub = copy.attach_subscription("sub", from()).unwrap();
+    sub.step(std::time::Duration::ZERO).unwrap();
+    assert!(copy.list_tables().is_empty());
+    drop((sub, copy, source));
+    for dir in dirs {
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}

@@ -1,7 +1,7 @@
 # Specification for Z-set ingestion
 
 **Status** — Proposed V1 extension, based on `3f28237`. Milestones M1 to
-M5 are implemented, see the
+M6 are implemented, see the
 [results](../plans/zset_ingestion_results.md).
 
 **Scope** — Apply signed Z-set deltas to the database as ordinary transactions.
@@ -494,7 +494,8 @@ created. Reject a subscription to the own database.
 If database A follows all tables of B while B follows all tables of A, every
 copied table would be copied again without end. Reject an `AllTables`
 subscription if the source, directly or indirectly, follows this database.
-Check on creation and on every attach. Lists of tables cannot grow like this
+Check on creation, on every attach and before every replicated `CREATE TABLE`,
+since the source may have begun to follow others meanwhile. Lists of tables cannot grow like this
 and may form a cycle.
 
 ### 6.3 Bootstrap
@@ -551,7 +552,7 @@ Otherwise the check in ZI-31 would report a gap.
 
 | Source event | Local action |
 | --- | --- |
-| `CreateTable` (only with `AllTables`) | Create the table with the prefix and primary key. |
+| `CreateTable` (only with `AllTables`) | Create the table with the prefix and primary key. If the usual name of the key's index is taken, use another one. |
 | `AddColumn` | Add the column. Store the new source schema version. |
 | `RenameTable` | Rename to prefix + new name. |
 | `DropTable` | Drop the table and its mapping. The subscription continues, even with no tables left. |
@@ -574,8 +575,10 @@ This halts the subscription until the view is dropped.
 | Local position above the latest source commit | The source lost commits. |
 
 **ZI-32. Failures.** Retry temporary failures with a delay of 10 ms up to 5 s:
-source I/O, memory pressure, a full buffer pool, write conflicts and local
-transactions that block a drop. Halt on everything else, keep the position and
+source I/O, memory pressure, a full buffer pool, write conflicts, local
+transactions that block a drop, and long queries whose old row versions fill a
+page. A request above a memory limit is not temporary, and neither is local I/O,
+which can leave the log in doubt. Halt on everything else, keep the position and
 show the source commit and the error in `SubscriptionStatus`. Examples are:
 
 - a retracted row that does not exist, which means that the copies differ

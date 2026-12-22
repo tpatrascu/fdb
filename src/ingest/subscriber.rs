@@ -27,7 +27,7 @@ use crate::db::{Database, DdlCaller};
 use crate::error::{Error, Result};
 use crate::exec::ExecBatch;
 use crate::exec::spill::{MemoryReservation, ReservationKind};
-use crate::types::{DatabaseId, SubscriptionId, TableSchema, Value, row_bytes};
+use crate::types::{DatabaseId, SubscriptionId, TableId, TableSchema, Value, row_bytes};
 
 /// Most rows one transaction of the initial copy inserts.
 const LOAD_ROWS: usize = 16 * 1024;
@@ -163,7 +163,7 @@ impl Database {
             database_id: source_id,
             upstream_ids,
             ..
-        } = self.check_source(source.as_mut(), &scope)?;
+        } = self.check_identity(source.identity()?, &scope)?;
         let id = self.take_subscription_id()?;
         let slot_name = format!("fdb_{}_{}", self.database_id(), id.0);
         if source.slot_state(&slot_name)?.is_some() {
@@ -260,7 +260,7 @@ impl Database {
     ) -> Result<()> {
         let id = entry.id;
         if entry.is_loading() {
-            self.check_same_source(entry, source)?;
+            self.check_same_source(entry, source.identity()?)?;
             drop_source_slot(source, &entry.slot_name)?;
             self.drop_copies(id)?;
             if let Err(error) = self.bootstrap(id, source) {
@@ -334,13 +334,12 @@ impl Database {
         }))
     }
 
-    /// The identity of a source, if this database may follow it. The upstream IDs are ascending.
-    fn check_source(
+    /// Fail if this database must not follow a source. The upstream IDs of the result are ascending.
+    fn check_identity(
         &self,
-        source: &mut dyn ReplicationSource,
+        identity: SourceIdentity,
         scope: &ReplicationScope,
     ) -> Result<SourceIdentity> {
-        let identity = source.identity()?;
         let own = self.database_id();
         if identity.database_id == own {
             return Err(invalid(
@@ -360,13 +359,13 @@ impl Database {
         })
     }
 
-    /// Check that a subscription can still follow `source`. Returns the latest commit there.
+    /// Check that a subscription can still follow a source. Returns the latest commit there.
     pub(super) fn check_same_source(
         &self,
         entry: &SubscriptionEntry,
-        source: &mut dyn ReplicationSource,
+        identity: SourceIdentity,
     ) -> Result<u64> {
-        let identity = self.check_source(source, &entry.scope)?;
+        let identity = self.check_identity(identity, &entry.scope)?;
         if identity.database_id != entry.source_id {
             return Err(invalid(format!(
                 "'{}' follows database {}, not {}",
@@ -415,6 +414,51 @@ impl Database {
             Some(_) => Ok(()),
             None => Err(invalid("it was dropped meanwhile")),
         }
+    }
+
+    /// Create the empty copy of a relation. `ddl_ts` is the commit of the source that created it, or
+    /// `None` during the initial copy.
+    pub(super) fn create_copy(
+        &self,
+        entry: &SubscriptionEntry,
+        shape: RelationShape,
+        ddl_ts: Option<u64>,
+    ) -> Result<TableId> {
+        let name = format!("{}{}", entry.name_prefix, shape.name);
+        let mut indexes = Vec::new();
+        if !shape.primary_key.is_empty() {
+            let index = self.free_key_name(&name);
+            indexes.push((index, shape.primary_key, true, true));
+        }
+        let mapping = |local_table| RelationMapping {
+            source: shape.relation,
+            source_version: shape.version,
+            local_table,
+        };
+        let caller = DdlCaller::Applier {
+            id: entry.id,
+            update: &|entry, table_id| {
+                let relations = &mut entry.relations;
+                let at = relations.partition_point(|r| r.source < shape.relation);
+                relations.insert(at, mapping(table_id));
+                entry.ddl_applied_ts = ddl_ts.unwrap_or(entry.ddl_applied_ts);
+            },
+        };
+        let (table_id, _) = self.create_table_as(name, shape.columns, indexes, caller)?;
+        Ok(table_id)
+    }
+
+    /// A name for the primary key index of a new copy. A copy that was renamed since keeps the name
+    /// of its index, so the usual one can be taken. The source does not send its own names.
+    fn free_key_name(&self, table: &str) -> String {
+        let usual = format!("{table}_pkey");
+        if !self.index_exists(&usual) {
+            return usual;
+        }
+        (1u64..)
+            .map(|n| format!("{usual}{n}"))
+            .find(|name| !self.index_exists(name))
+            .expect("fewer indexes than numbers")
     }
 
     fn drop_copies(&self, id: SubscriptionId) -> Result<()> {
@@ -587,27 +631,11 @@ impl<'a> Load<'a> {
                 shape.columns[column].nullable = false;
             }
         }
-        let name = format!("{}{}", self.subscription.name_prefix, shape.name);
-        let mut indexes = Vec::new();
-        if !shape.primary_key.is_empty() {
-            indexes.push((format!("{name}_pkey"), shape.primary_key, true, true));
-        }
-        let mapping = |local_table| RelationMapping {
-            source: shape.relation,
-            source_version: shape.version,
-            local_table,
-        };
-        let caller = DdlCaller::Applier {
-            id: self.subscription.id,
-            // The relations are created in ascending order, as the entry needs them.
-            update: &|entry, table_id| entry.relations.push(mapping(table_id)),
-        };
-        let (table_id, _) = self
-            .db
-            .create_table_as(name, shape.columns, indexes, caller)?;
+        let relation = shape.relation;
+        let table_id = self.db.create_copy(self.subscription, shape, None)?;
         let schema = self.db.table_schema(table_id)?;
         self.tables
-            .insert(shape.relation, LoadedTable { schema, rows: 0 });
+            .insert(relation, LoadedTable { schema, rows: 0 });
         Ok(())
     }
 

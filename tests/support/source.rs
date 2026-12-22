@@ -8,10 +8,11 @@ use std::time::Duration;
 use fdb::ingest::{CommitPart, FrameEntry, encode_snapshot_rows};
 use fdb::{
     Database, DatabaseSource, Frame, FrameDecoder, ReplicationScope, ReplicationSource, Result,
-    SnapshotEvent, SourceEvent, SourceIdentity, SourceSlotState, SubscriptionOptions,
+    SnapshotEvent, SourceEvent, SourceIdentity, SourceSlotState, StepOutcome, Subscription,
+    SubscriptionOptions, SubscriptionStatus,
 };
 
-use super::TestDb;
+use super::{TestDb, query};
 
 pub fn framed(db: &Arc<Database>) -> Box<dyn ReplicationSource> {
     Box::new(FramedSource::new(db, 1 << 16))
@@ -334,4 +335,37 @@ impl<F: FnMut(SourceEvent) -> Vec<SourceEvent> + Send> ReplicationSource for Cha
     fn drop_slot(&mut self, slot: &str, generation: u64) -> Result<()> {
         self.inner.drop_slot(slot, generation)
     }
+}
+
+/// Apply everything the source has. Returns the outcomes except the last one, `Idle`. Ends early
+/// after `Retrying`, which is the last outcome then.
+pub fn drain(subscription: &mut Subscription) -> Result<Vec<StepOutcome>> {
+    let mut outcomes = Vec::new();
+    loop {
+        match subscription.step(Duration::ZERO)? {
+            StepOutcome::Idle => return Ok(outcomes),
+            StepOutcome::Retrying => {
+                outcomes.push(StepOutcome::Retrying);
+                return Ok(outcomes);
+            }
+            outcome => outcomes.push(outcome),
+        }
+    }
+}
+
+pub fn status(db: &Database) -> SubscriptionStatus {
+    let mut all = db.list_subscriptions().unwrap();
+    assert_eq!(all.len(), 1);
+    all.remove(0)
+}
+
+pub fn acked(source: &Database) -> u64 {
+    source.list_cdc_slots()[0].acked_commit_ts
+}
+
+/// The rows of a query, sorted.
+pub fn sorted(db: &Arc<Database>, sql: &str) -> Vec<String> {
+    let mut rows: Vec<_> = query(db, sql).iter().map(|r| format!("{r:?}")).collect();
+    rows.sort();
+    rows
 }

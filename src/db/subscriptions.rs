@@ -113,13 +113,8 @@ impl Database {
     ) -> Result<()> {
         let _checkpoint = self.checkpoint_gate.read().unwrap();
         let _persist = self.catalog_persist_lock.lock().unwrap();
-        let mut subscriptions = {
-            let catalog = self.catalog.read().unwrap();
-            if let Some(table_id) = catalog.incomplete_drop {
-                return Err(Error::RecoveryRequired(table_id));
-            }
-            catalog.subscriptions.clone()
-        };
+        self.check_no_incomplete_drop()?;
+        let mut subscriptions = self.subscriptions();
         change(&mut subscriptions)?;
         let image = self.view_dropper.writer.page(&CatalogChange {
             subscriptions: Some(&subscriptions),
@@ -139,6 +134,14 @@ impl Database {
         self.install_logged_catalog_image(image, lsn)?;
         // The source relies on it, also if commits here are not synced.
         self.wal.sync_up_to(lsn)
+    }
+
+    /// Fail if a table was dropped in memory and nobody knows whether the log has it.
+    pub(crate) fn check_no_incomplete_drop(&self) -> Result<()> {
+        match self.catalog.read().unwrap().incomplete_drop {
+            Some(table_id) => Err(Error::RecoveryRequired(table_id)),
+            None => Ok(()),
+        }
     }
 
     /// Make everything that was committed or stored so far durable.
@@ -181,9 +184,7 @@ impl Database {
         self.check_no_views_read(table_id, "drop", &name)?;
         let seeds = self.seed_admission.lock().unwrap();
         if self.txn_mgr.has_active_except(&seeds.pins) {
-            return Err(Error::SqlExec(format!(
-                "cannot drop table '{name}' while transactions are active"
-            )));
+            return Err(Error::TransactionsActive(format!("drop table '{name}'")));
         }
         Ok(())
     }

@@ -4,6 +4,9 @@
 //! of the subscription. The source gets an acknowledgement only for a position that is durable, so
 //! after a crash it may send a commit again. A commit up to the position is skipped.
 //!
+//! A change of the schema is a commit of its own on the source and is stored together with its
+//! position here, see `ddl.rs`. Failures that pass by themselves are tried again, see `retry.rs`.
+//!
 //! No database is locked and no transaction is open while the source is called, except for the
 //! source of this subscription itself. Two databases in one process can follow each other.
 
@@ -19,9 +22,11 @@ use arrow_schema::{Field, Schema};
 use super::apply::{TargetRows, apply};
 use super::frame::{CommitPart, FrameEntry};
 use super::positions::{Position, PositionValue, SUBSCRIPTION_PREFIX};
+use super::retry::{Retry, is_temporary};
 use super::source::{ReplicationSource, SourceEvent};
 use super::subscription::{RelationId, SubscriptionEntry, SubscriptionState};
 use super::{IngestCounts, IngestTarget};
+use crate::cdc::CdcDdlEvent;
 use crate::db::{Database, OwnedTransaction};
 use crate::error::{Error, Result};
 use crate::exec::ExecBatch;
@@ -147,6 +152,15 @@ pub(super) struct Progress {
     changed: Condvar,
 }
 
+/// What a failure means for a subscription.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum Trouble {
+    #[default]
+    None,
+    Retrying,
+    Halted,
+}
+
 #[derive(Debug, Clone, Default)]
 struct ProgressState {
     /// Whether `position` includes what was stored before the database was opened.
@@ -158,7 +172,7 @@ struct ProgressState {
     applied_commits: u64,
     applied_rows: u64,
     last_applied: Option<SystemTime>,
-    halted: bool,
+    trouble: Trouble,
     failed_commit_ts: Option<u64>,
     last_error: Option<String>,
     dropped: bool,
@@ -171,7 +185,7 @@ impl ProgressState {
     }
 
     fn resolve_error(&mut self) {
-        self.halted = false;
+        self.trouble = Trouble::None;
         self.failed_commit_ts = None;
         self.last_error = None;
     }
@@ -185,8 +199,12 @@ impl Progress {
 
     /// Show that the subscription cannot continue, and at which source commit if that is known.
     pub(super) fn halt(&self, commit_ts: Option<u64>, error: &Error) {
+        self.fail(Trouble::Halted, commit_ts, error);
+    }
+
+    fn fail(&self, trouble: Trouble, commit_ts: Option<u64>, error: &Error) {
         self.change(|state| {
-            state.halted = true;
+            state.trouble = trouble;
             state.failed_commit_ts = commit_ts;
             state.last_error = Some(error.to_string());
         });
@@ -202,6 +220,10 @@ pub enum SubscriptionActivity {
     Detached,
     /// A source is attached and nothing failed.
     Running,
+    /// The last attempt failed for a reason that passes by itself, for example because the source
+    /// cannot be reached or a transaction is in the way. It is repeated after 10 ms, and after up
+    /// to 5 seconds if it keeps failing.
+    Retrying,
     /// The last step or attachment failed. Remove the cause, then attach the source or call
     /// [`Subscription::step`] again.
     Halted,
@@ -226,10 +248,10 @@ pub struct SubscriptionStatus {
     /// Rows inserted, updated and deleted by these commits.
     pub applied_rows: u64,
     pub last_applied: Option<SystemTime>,
-    /// The source commit that could not be applied, if `last_error` is about one.
+    /// The source commit that could not be applied yet, if `last_error` is about one.
     pub failed_commit_ts: Option<u64>,
-    /// Why the subscription is halted, or that the last applied commit is missing in the CDC log of
-    /// this database.
+    /// Why the subscription is halted or has to try again, or that the last applied commit is
+    /// missing in the CDC log of this database.
     pub last_error: Option<String>,
 }
 
@@ -243,10 +265,15 @@ pub enum StepOutcome {
         source_commit_ts: u64,
         commit_ts: u64,
     },
+    /// The schema of the copies was changed as by this commit of the source. It has no rows.
+    SchemaChanged { source_commit_ts: u64 },
     /// The source sent a commit again that had been applied before.
     Skipped { source_commit_ts: u64 },
     /// Nothing in the scope changed up to this commit of the source.
     Progress { source_commit_ts: u64 },
+    /// The last attempt failed for a reason that passes by itself, and the next one was not due in
+    /// time. [`SubscriptionStatus::last_error`] has the reason.
+    Retrying,
 }
 
 /// A subscription with its source. Only one can exist per subscription.
@@ -273,20 +300,26 @@ impl Subscription {
 
     /// Apply the next commit of the source in one transaction, or wait up to `timeout` for one.
     ///
+    /// Failures that pass by themselves are tried again within `timeout`. After that, the result
+    /// is [`StepOutcome::Retrying`], and the next call continues. These are I/O errors of the
+    /// source, too little memory, and transactions that are in the way.
+    ///
     /// After an error, nothing of the commit is applied and its position is kept. Calling `step`
     /// again asks the source for the same commit again. Fails with
     /// [`Error::SubscriptionNotFound`] once the subscription was dropped.
     ///
-    /// Replicating changes of the schema is not possible yet: `CREATE TABLE`, `ALTER TABLE` and
-    /// `DROP TABLE` on the source fail with [`Error::Unsupported`] if they are in the scope.
+    /// `CREATE TABLE`, `ADD COLUMN`, `RENAME` and `DROP TABLE` on the source are repeated here.
+    /// Dropping a table has to wait for a moment without any transaction in this database, so
+    /// **a long query here delays all later commits**. A view that reads a copy keeps it from being
+    /// dropped or renamed, which is an error.
     pub fn step(&mut self, timeout: Duration) -> Result<StepOutcome> {
         self.follower
             .step(timeout, &AtomicBool::new(false))?
             .ok_or_else(|| Error::SubscriptionNotFound(self.follower.name.clone()))
     }
 
-    /// Follow the source on a thread until the worker is stopped or dropped, a step fails, the
-    /// subscription is dropped or the database is closed.
+    /// Follow the source on a thread until the worker is stopped or dropped, a step fails for good,
+    /// the subscription is dropped or the database is closed.
     ///
     /// The thread uses the database only while it applies a commit, so it does not keep the
     /// database open. To open the same directory again right after closing it, stop the worker
@@ -379,6 +412,10 @@ pub(super) struct Follower {
     /// acknowledgement, false if nothing in the scope changed.
     unacknowledged: Option<bool>,
     last_ack: Instant,
+    /// Set after a temporary failure until something succeeds.
+    retry: Option<Retry>,
+    /// Whether the last call of the source failed, see [`Self::ask`].
+    source_failed: bool,
 }
 
 impl Follower {
@@ -402,7 +439,15 @@ impl Follower {
             delivered: 0,
             unacknowledged: None,
             last_ack: Instant::now(),
+            retry: None,
+            source_failed: false,
         }
+    }
+
+    /// Remember whether an answer of the source is an error, which decides what happens next.
+    fn ask<T>(&mut self, answer: Result<T>) -> Result<T> {
+        self.source_failed = answer.is_err();
+        answer
     }
 
     fn dropped(&self) -> Error {
@@ -419,12 +464,13 @@ impl Follower {
         let entry = db
             .subscription_by_id(self.id)
             .ok_or_else(|| self.dropped())?;
-        let latest = db.check_same_source(&entry, source)?;
+        db.check_no_incomplete_drop()?;
+        let latest = db.check_same_source(&entry, self.ask(source.identity())?)?;
         let stored = self.position.get()?.ok_or_else(|| self.dropped())?;
         let position = stored.number.max(entry.ddl_applied_ts);
         let slot = &entry.slot_name;
-        let state = source
-            .slot_state(slot)?
+        let state = self
+            .ask(source.slot_state(slot))?
             .ok_or_else(|| Error::CdcSlotNotFound(slot.clone()))?;
         if state.generation != entry.slot_generation {
             return Err(Error::CdcStaleGeneration(slot.clone()));
@@ -444,39 +490,93 @@ impl Follower {
         if state.bootstrap_pending {
             // If storing the state failed halfway, it may not be durable yet.
             db.sync_wal()?;
-            source.complete_snapshot(slot, entry.slot_generation)?;
+            self.ask(source.complete_snapshot(slot, entry.slot_generation))?;
         }
-        source.resume(slot, entry.slot_generation)?;
+        self.ask(source.resume(slot, entry.slot_generation))?;
 
         self.connected = true;
         self.incomplete = None;
         self.stored = position;
         self.delivered = state.acked_commit_ts;
+        // The time of the last acknowledgement stays. If a commit fails again and again, those
+        // before it are acknowledged at some point nevertheless.
         self.unacknowledged = None;
-        self.last_ack = Instant::now();
+        let retrying = self.retry.is_some();
         self.progress.change(|state| {
             state.loaded = true;
             state.reach(position);
             state.source_commit_ts = state.source_commit_ts.max(latest);
-            state.resolve_error();
+            // Whether the next attempt succeeds is still open.
+            if !retrying {
+                state.resolve_error();
+            }
         });
         Ok(())
     }
 
     /// See [`Subscription::step`]. Returns `None` if the subscription was dropped or the database
-    /// closed, and [`StepOutcome::Idle`] early if `stop` is set.
+    /// closed, and returns early if `stop` is set.
     fn step(&mut self, timeout: Duration, stop: &AtomicBool) -> Result<Option<StepOutcome>> {
-        let result = self.try_step(timeout, stop);
-        if let Err(error) = &result {
+        let deadline = Instant::now().checked_add(timeout);
+        loop {
+            if let Some(ended) = self.wait_to_retry(deadline, stop) {
+                return Ok(ended);
+            }
+            self.source_failed = false;
+            let error = match self.try_step(deadline, stop) {
+                Ok(outcome) => return Ok(outcome),
+                Err(error) => error,
+            };
             let failed = self.incomplete.take().map(|commit| commit.commit_ts);
             self.connected = false;
-            self.progress.halt(failed, error);
+            if !is_temporary(&error, self.source_failed) {
+                self.retry = None;
+                self.progress.halt(failed, &error);
+                return Err(error);
+            }
+            self.retry = Some(Retry::after(self.retry, failed));
+            self.progress.fail(Trouble::Retrying, failed, &error);
         }
-        result
     }
 
-    fn try_step(&mut self, timeout: Duration, stop: &AtomicBool) -> Result<Option<StepOutcome>> {
-        let deadline = Instant::now().checked_add(timeout);
+    /// Wait until the next attempt is due, without holding anything. Returns the result of the step
+    /// if that ends before.
+    fn wait_to_retry(
+        &self,
+        deadline: Option<Instant>,
+        stop: &AtomicBool,
+    ) -> Option<Option<StepOutcome>> {
+        let due = self.retry?.at;
+        loop {
+            if self.db.strong_count() == 0 || self.attachment.lock_last().is_none() {
+                return Some(None);
+            }
+            let now = Instant::now();
+            if now >= due {
+                return None;
+            }
+            let end = deadline.map_or(due, |deadline| deadline.min(due));
+            if now >= end || stop.load(Ordering::Acquire) {
+                return Some(Some(StepOutcome::Retrying));
+            }
+            std::thread::sleep((end - now).min(MAX_WAIT));
+        }
+    }
+
+    /// The failure is over once the source answered and there is no commit left that failed.
+    fn settle(&mut self) {
+        let delivered = self.delivered;
+        let over = |retry: &mut Retry| retry.commit_ts.is_none_or(|ts| ts <= delivered);
+        if self.retry.take_if(over).is_some() {
+            self.progress.change(ProgressState::resolve_error);
+        }
+    }
+
+    fn try_step(
+        &mut self,
+        deadline: Option<Instant>,
+        stop: &AtomicBool,
+    ) -> Result<Option<StepOutcome>> {
         let attachment = Arc::clone(&self.attachment);
         loop {
             // Not held between two events, so that the subscription can be dropped there.
@@ -498,13 +598,13 @@ impl Follower {
             let left = deadline.map_or(MAX_WAIT, |end| end.saturating_duration_since(asked));
             let wait = left.min(MAX_WAIT);
             // The database can be closed during this call.
-            let event = source.next(wait)?;
+            let event = self.ask(source.next(wait))?;
             let Some(db) = self.db.upgrade() else {
                 return Ok(None);
             };
             match event {
                 Some(event) => {
-                    if let Some(outcome) = self.handle(&db, event)? {
+                    if let Some(outcome) = self.handle(&db, source.as_mut(), event)? {
                         return Ok(Some(outcome));
                     }
                 }
@@ -512,6 +612,7 @@ impl Follower {
                     if self.unacknowledged == Some(true) {
                         self.acknowledge(&db, source.as_mut())?;
                     }
+                    self.settle();
                     return Ok(Some(StepOutcome::Idle));
                 }
                 None => {
@@ -531,7 +632,8 @@ impl Follower {
     fn finish(&mut self) {
         let attachment = Arc::clone(&self.attachment);
         let mut source = attachment.lock_last();
-        if self.unacknowledged == Some(true)
+        if self.connected
+            && self.unacknowledged == Some(true)
             && let Some(source) = source.as_mut()
             && let Some(db) = self.db.upgrade()
         {
@@ -566,13 +668,13 @@ impl Follower {
             // Otherwise the source would seem to be ahead after a restart.
             self.advance(db, through, |_| Ok(()))?;
         }
-        if !db.config().sync_on_commit {
-            db.sync_wal()?;
-        }
-        source.ack(through)?;
+        // Commits may not be synced, and a schema change that reported an error may only be in
+        // memory.
+        db.sync_wal()?;
+        self.ask(source.ack(through))?;
         self.unacknowledged = None;
         self.last_ack = Instant::now();
-        let latest = source.identity()?.latest_commit_ts;
+        let latest = self.ask(source.identity())?.latest_commit_ts;
         self.progress
             .change(|state| state.source_commit_ts = state.source_commit_ts.max(latest));
         Ok(())
@@ -607,12 +709,17 @@ impl Follower {
     }
 
     /// Returns `None` after a part of a commit that is not the last one.
-    fn handle(&mut self, db: &Arc<Database>, event: SourceEvent) -> Result<Option<StepOutcome>> {
+    fn handle(
+        &mut self,
+        db: &Arc<Database>,
+        source: &mut dyn ReplicationSource,
+        event: SourceEvent,
+    ) -> Result<Option<StepOutcome>> {
         match event {
             SourceEvent::CommitPart(part) => {
                 let commit = self.collect(part)?;
                 commit
-                    .map(|commit_ts| self.finish_commit(db, commit_ts))
+                    .map(|commit_ts| self.finish_commit(db, source, commit_ts))
                     .transpose()
             }
             SourceEvent::Progress { through_commit_ts } => {
@@ -622,6 +729,7 @@ impl Follower {
                 self.delivered = through_commit_ts;
                 self.unacknowledged.get_or_insert(false);
                 self.progress.change(|state| state.reach(through_commit_ts));
+                self.settle();
                 Ok(Some(StepOutcome::Progress {
                     source_commit_ts: through_commit_ts,
                 }))
@@ -651,7 +759,12 @@ impl Follower {
     }
 
     /// Apply the complete commit in `self.incomplete`, which stays there if that fails.
-    fn finish_commit(&mut self, db: &Arc<Database>, commit_ts: u64) -> Result<StepOutcome> {
+    fn finish_commit(
+        &mut self,
+        db: &Arc<Database>,
+        source: &mut dyn ReplicationSource,
+        commit_ts: u64,
+    ) -> Result<StepOutcome> {
         let outcome = if commit_ts <= self.stored {
             StepOutcome::Skipped {
                 source_commit_ts: commit_ts,
@@ -661,30 +774,80 @@ impl Follower {
                 .subscription_by_id(self.id)
                 .ok_or_else(|| self.dropped())?;
             let commit = self.incomplete.as_mut().expect("complete commit");
-            let changes = changes_by_table(&entry, std::mem::take(&mut commit.entries))?;
-            let id = self.id;
+            let mut entries = std::mem::take(&mut commit.entries);
             let mut counts = IngestCounts::default();
-            let (local, degraded) = self.advance(db, commit_ts, |txn| {
-                txn.act_as(id);
-                counts = write_changes(txn, &changes)?;
-                Ok(())
-            })?;
+            let (outcome, degraded) = if let Some(event) = take_ddl(&mut entries)? {
+                let degraded = self.change_schema(db, source, &entry, event, commit_ts)?;
+                let outcome = StepOutcome::SchemaChanged {
+                    source_commit_ts: commit_ts,
+                };
+                (outcome, degraded)
+            } else {
+                let changes = changes_by_table(&entry, entries)?;
+                let id = self.id;
+                let (local, degraded) = self.advance(db, commit_ts, |txn| {
+                    txn.act_as(id);
+                    counts = write_changes(txn, &changes)?;
+                    Ok(())
+                })?;
+                let outcome = StepOutcome::Applied {
+                    source_commit_ts: commit_ts,
+                    commit_ts: local,
+                };
+                (outcome, degraded)
+            };
+            // If an attempt failed before, it was this commit or not about one.
+            self.retry = None;
             self.progress.change(|state| {
                 state.reach(commit_ts);
                 state.applied_commits += 1;
                 state.applied_rows += counts.inserted + counts.updated + counts.deleted;
                 state.last_applied = Some(SystemTime::now());
+                state.resolve_error();
                 state.last_error = degraded;
             });
-            StepOutcome::Applied {
-                source_commit_ts: commit_ts,
-                commit_ts: local,
-            }
+            outcome
         };
         self.incomplete = None;
         self.delivered = commit_ts;
         self.unacknowledged = Some(true);
         Ok(outcome)
+    }
+
+    /// Repeat a change of the schema. Returns what is wrong with its CDC frame here, if anything.
+    fn change_schema(
+        &mut self,
+        db: &Database,
+        source: &mut dyn ReplicationSource,
+        entry: &SubscriptionEntry,
+        event: CdcDdlEvent,
+        commit_ts: u64,
+    ) -> Result<Option<String>> {
+        if let CdcDdlEvent::CreateTable { .. } = event {
+            // The source may have begun to follow this database, also through others. Then every
+            // new table would come back as another one, without end.
+            db.check_same_source(entry, self.ask(source.identity())?)?;
+        }
+        let degraded = match db.apply_ddl(entry, event, commit_ts) {
+            Ok(()) => None,
+            Err(error @ Error::CommittedWithDegradedCdc { .. }) => Some(error.to_string()),
+            Err(error) => return Err(error),
+        };
+        self.stored = commit_ts;
+        Ok(degraded)
+    }
+}
+
+/// The schema change of a source commit, which then has nothing else.
+fn take_ddl(entries: &mut Vec<FrameEntry>) -> Result<Option<CdcDdlEvent>> {
+    if !entries.iter().any(|e| matches!(e, FrameEntry::Ddl(_))) {
+        return Ok(None);
+    }
+    match (entries.pop(), entries.is_empty()) {
+        (Some(FrameEntry::Ddl(event)), true) => Ok(Some(event)),
+        _ => Err(invalid(
+            "the source sent a change of the schema together with others",
+        )),
     }
 }
 
@@ -704,8 +867,8 @@ fn changes_by_table(
             } => (RelationId::Table(table_id), Some(schema_version), delta),
             FrameEntry::View { view_id, delta } => (RelationId::View(view_id), None, delta),
             FrameEntry::Ddl(event) => {
-                return Err(Error::Unsupported(format!(
-                    "the source changed the schema of table ID {}, which cannot be replicated yet",
+                return Err(invalid(format!(
+                    "the source sent an unexpected change of the schema of table ID {}",
                     event.table_id().0
                 )));
             }
@@ -789,7 +952,14 @@ impl Database {
                 let activity = match entry.state {
                     SubscriptionState::Dropping => SubscriptionActivity::Dropping,
                     SubscriptionState::Bootstrapping => SubscriptionActivity::Bootstrapping,
-                    SubscriptionState::Active if progress.halted => SubscriptionActivity::Halted,
+                    SubscriptionState::Active if progress.trouble == Trouble::Halted => {
+                        SubscriptionActivity::Halted
+                    }
+                    SubscriptionState::Active
+                        if attached && progress.trouble == Trouble::Retrying =>
+                    {
+                        SubscriptionActivity::Retrying
+                    }
                     SubscriptionState::Active if attached => SubscriptionActivity::Running,
                     SubscriptionState::Active => SubscriptionActivity::Detached,
                 };
@@ -815,7 +985,7 @@ impl Database {
     /// before it. A transaction that begins afterwards sees it.
     ///
     /// Returns `false` after `timeout`. Fails if the subscription is halted, does not exist or is
-    /// dropped meanwhile. While no source is attached, it keeps waiting.
+    /// dropped meanwhile. While no source is attached or an attempt is repeated, it keeps waiting.
     pub fn wait_for_source_commit(
         &self,
         name: &str,
@@ -834,7 +1004,7 @@ impl Database {
             if state.position >= commit_ts {
                 return Ok(true);
             }
-            if state.halted {
+            if state.trouble == Trouble::Halted {
                 let error = state.last_error.as_deref().unwrap_or("unknown error");
                 return Err(invalid(format!("'{name}' is halted: {error}")));
             }

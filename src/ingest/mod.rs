@@ -16,10 +16,12 @@
 //! later commits of the source, and `subscription.rs` is their catalog entry.
 
 mod apply;
+mod ddl;
 pub(crate) mod follow;
 mod frame;
 mod locate;
 pub(crate) mod positions;
+mod retry;
 mod source;
 mod stream;
 pub(crate) mod subscriber;

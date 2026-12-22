@@ -445,7 +445,7 @@ fn active_reader_blocks_drop_and_retained_batch_survives_page_reuse() {
         let result = db.drop_table("old");
         finish.send(()).unwrap();
         assert!(
-            matches!(result, Err(fdb::Error::SqlExec(message)) if message.contains("transactions are active"))
+            matches!(result, Err(fdb::Error::TransactionsActive(action)) if action == "drop table 'old'")
         );
         reader.join().unwrap()
     });
@@ -2285,7 +2285,9 @@ fn ordinary_view_ddl_races_other_ddl_reads_and_commits() {
                             loop {
                                 match s.execute(drop) {
                                     // `upper` depends on it, or a snapshot is open.
-                                    Err(Error::SqlExec(_)) => thread::yield_now(),
+                                    Err(Error::SqlExec(_) | Error::TransactionsActive(_)) => {
+                                        thread::yield_now()
+                                    }
                                     // The other thread with this kind of view was faster.
                                     Ok(_) | Err(Error::SqlPlan(_)) => break,
                                     Err(e) => panic!("{drop}: {e:?}"),
@@ -2927,6 +2929,127 @@ fn copies_follow_a_busy_source_while_they_are_read_and_maintained() {
     assert_eq!(view, table);
     drop(session);
     drop((last, middle, source));
+    for dir in dirs {
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+/// The schema of the source changes while others write to it, and while the copy is read, vacuumed
+/// and checkpointed. Dropping a table there has to find a moment between two queries.
+#[test]
+fn copies_follow_changes_of_the_schema_while_they_are_read_and_maintained() {
+    use fdb::{DatabaseSource, Error, ReplicationScope, SqlSession, SubscriptionOptions};
+    const ROUNDS: usize = 25;
+    let dirs = ["source", "copy"].map(|name| test_dir(&format!("follow_ddl_{name}")));
+    let config = DbConfig {
+        sync_on_commit: false,
+        ..Default::default()
+    };
+    let open = |dir| Arc::new(Database::open(dir, config.clone()).unwrap());
+    let [source, copy] = dirs.each_ref().map(open);
+    SqlSession::new(Arc::clone(&source))
+        .execute_batch(
+            "CREATE TABLE x (id BIGINT PRIMARY KEY, n BIGINT NOT NULL);
+             INSERT INTO x SELECT i, 100 FROM generate_series(1, 20) AS g(i)",
+        )
+        .unwrap();
+    let worker = copy
+        .create_subscription(
+            "sub",
+            Box::new(DatabaseSource::new(Arc::clone(&source))),
+            SubscriptionOptions::new(ReplicationScope::AllTables),
+        )
+        .unwrap()
+        .spawn()
+        .unwrap();
+    let stop = AtomicBool::new(false);
+    let pause = |ms| thread::sleep(std::time::Duration::from_millis(ms));
+    thread::scope(|scope| {
+        let (stop, source, copy) = (&stop, &source, &copy);
+        for _ in 0..2 {
+            scope.spawn(move || {
+                let mut session = SqlSession::new(Arc::clone(copy));
+                while !stop.load(Ordering::Acquire) {
+                    let sum = query(&mut session, "SELECT SUM(n) FROM x");
+                    assert_eq!(sum, [[Value::Int64(2000)]]);
+                    for name in copy.list_tables() {
+                        // The table may be gone or have another name by now.
+                        let _ = session.execute(&format!("SELECT * FROM {name}"));
+                    }
+                    pause(2);
+                }
+            });
+        }
+        for db in [source, copy] {
+            scope.spawn(move || {
+                while !stop.load(Ordering::Acquire) {
+                    db.vacuum(db.table_id("x").unwrap()).unwrap();
+                    db.checkpoint().unwrap();
+                    pause(50);
+                }
+            });
+        }
+        scope.spawn(move || {
+            let mut session = SqlSession::new(Arc::clone(source));
+            let mut n = 0;
+            while !stop.load(Ordering::Acquire) {
+                n += 1;
+                let (from, to) = (n % 20 + 1, n * 7 % 20 + 1);
+                let sql = format!(
+                    "UPDATE x SET n = n + CASE WHEN id = {to} THEN 1 ELSE 0 END
+                         - CASE WHEN id = {from} THEN 1 ELSE 0 END WHERE id IN ({from}, {to})"
+                );
+                session.execute(&sql).unwrap();
+                pause(1);
+            }
+        });
+        let changes = scope.spawn(move || {
+            let mut session = SqlSession::new(Arc::clone(source));
+            let mut run = |sql: &str| loop {
+                match session.execute(sql) {
+                    Ok(_) => return,
+                    Err(Error::TransactionsActive(_) | Error::CdcConsumerRaced { .. }) => {
+                        thread::yield_now()
+                    }
+                    Err(e) => panic!("{sql}: {e:?}"),
+                }
+            };
+            for round in 0..ROUNDS {
+                // A renamed table keeps the name of its key, so each needs another one.
+                run(&format!(
+                    "CREATE TABLE t (id BIGINT, n BIGINT, CONSTRAINT k{round} PRIMARY KEY (id))"
+                ));
+                run("INSERT INTO t SELECT i, i FROM generate_series(1, 50) AS g(i)");
+                run("ALTER TABLE t ADD COLUMN c BIGINT NOT NULL DEFAULT 3");
+                run("UPDATE t SET c = n WHERE id > 25");
+                run(&format!("ALTER TABLE t RENAME TO t{round}"));
+                if round >= 3 {
+                    run(&format!("DROP TABLE t{}", round - 3));
+                }
+            }
+        });
+        let changed = changes.join();
+        let latest = source.latest_commit_ts();
+        let minute = Some(std::time::Duration::from_secs(60));
+        let arrived = copy.wait_for_source_commit("sub", latest, minute);
+        stop.store(true, Ordering::Release);
+        changed.unwrap();
+        assert!(arrived.unwrap(), "{:?}", copy.list_subscriptions());
+    });
+    let latest = source.latest_commit_ts();
+    let minute = Some(std::time::Duration::from_secs(60));
+    assert!(copy.wait_for_source_commit("sub", latest, minute).unwrap());
+    worker.stop().unwrap();
+    assert_eq!(source.list_tables(), copy.list_tables());
+    assert_eq!(copy.list_tables().len(), 4);
+    for name in source.list_tables() {
+        let [left, right] = [&source, &copy].map(|db| {
+            let mut session = SqlSession::new(Arc::clone(db));
+            query(&mut session, &format!("SELECT * FROM {name} ORDER BY id"))
+        });
+        assert_eq!(left, right, "{name}");
+    }
+    drop((source, copy));
     for dir in dirs {
         let _ = std::fs::remove_dir_all(dir);
     }

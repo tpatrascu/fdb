@@ -144,6 +144,9 @@ pub enum Error {
     SqlParse(String),
     SqlPlan(String),
     SqlExec(String),
+    /// A schema change needs a moment without active transactions. Holds what was refused, for
+    /// example `drop table 't'`. Nothing was changed.
+    TransactionsActive(String),
     DuplicateRecursiveKey {
         cte: String,
         round: usize,
@@ -409,6 +412,10 @@ impl fmt::Display for Error {
             Error::SqlParse(msg) => write!(f, "SQL parse error: {msg}"),
             Error::SqlPlan(msg) => write!(f, "SQL plan error: {msg}"),
             Error::SqlExec(msg) => write!(f, "SQL execution error: {msg}"),
+            Error::TransactionsActive(action) => write!(
+                f,
+                "SQL execution error: cannot {action} while transactions are active"
+            ),
             Error::DuplicateRecursiveKey { cte, round } => write!(
                 f,
                 "recursive CTE '{cte}' produced duplicate keys in round {round}; group by the key"

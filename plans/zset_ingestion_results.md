@@ -1,10 +1,10 @@
 # Z-set ingestion — implementation results
 
-- **Snapshot** — 2026-12-22. Z1 is commit `11333a1`, Z2 is `16df024`, Z3 is `d5911a5`, Z4 is `ed41fa5`, Z5 is `5865624`, Z6 is the working tree based on it
+- **Snapshot** — 2026-12-22. Z1 is commit `11333a1`, Z2 is `16df024`, Z3 is `d5911a5`, Z4 is `ed41fa5`, Z5 is `5865624`, Z6 is `b01b069`, Z7 is the working tree based on it
 - **Specification** — [Z-set ingestion](../specs/zset_ingestion.md)
 - **Plan** — [Phases Z1–Z8](zset_ingestion_plan.md)
 
-**Current status.** Z1 to Z6 are implemented. Z7 and Z8 are open.
+**Current status.** Z1 to Z7 are implemented. Z8 is open.
 
 ## 1. Z1 — Apply a delta to base tables
 
@@ -337,3 +337,60 @@ No persisted layout changed. The table of positions has rows for subscriptions n
 - **Threads.** `copies_follow_a_busy_source_while_they_are_read_and_maintained` in [`concurrency_tests.rs`](../tests/concurrency_tests.rs) has three writers, two copies in a row, readers, a local view, `VACUUM`, checkpoints, and a worker that is replaced every 200 ms.
 - **Tests that fail without their safeguard.** Checked in a separate copy of the code for: skipping repeated commits, storing progress before acknowledging it, syncing before acknowledging, noticing lost commits, and the 5 seconds. **Not covered:** that `drop_subscription` gets its turn between two steps of a busy worker. The tests also passed without that code.
 - **Changed test.** `a_database_delivers_every_later_change_until_it_is_acknowledged` uses larger frames, because the test source now splits commits into several parts.
+
+## 17. Z7 — Schema changes and failures
+
+A subscription now repeats `CREATE TABLE`, `ADD COLUMN`, a rename and `DROP TABLE` of its source. Failures that pass by themselves are tried again, all others halt it.
+
+| Step | Place |
+| --- | --- |
+| Applying the four events | [`ingest/ddl.rs`](../src/ingest/ddl.rs) |
+| Which failures are temporary, delays | [`ingest/retry.rs`](../src/ingest/retry.rs) |
+| Retrying within `step`, status | [`ingest/follow.rs`](../src/ingest/follow.rs) |
+| Creating a copy, shared with the initial copy | `create_copy` in [`ingest/subscriber.rs`](../src/ingest/subscriber.rs) |
+| `Error::TransactionsActive` | [`db/catalog.rs`](../src/db/catalog.rs), [`db/subscriptions.rs`](../src/db/subscriptions.rs) |
+
+No persisted layout changed.
+
+### Different from the plan
+
+- **`TransactionsActive`** also replaces the general error of `TRUNCATE`, `CREATE INDEX` and `DROP INDEX`. The messages are the same as before.
+- **`PageVersionChainFull` is retried.** This was open since Z6. The subscription waits until the long query has ended and somebody has run `VACUUM`. It does not run `VACUUM` itself, because that can take long on a large table and would be repeated during the whole query.
+- **Local I/O errors halt.** The specification names only I/O of the source. After a failed write here, the log can be in doubt.
+- **Memory.** A request that is larger than the limit by itself halts, since it never fits.
+- **Rings.** Before each replicated `CREATE TABLE`, the cycle check of ZI-25 runs again. Three databases could form a ring without any of them noticing on creation, if they subscribed in a certain order. Before Z7 this was harmless, because a new table halted the subscription.
+
+### Details the specification leaves open
+
+- **New outcomes.** `StepOutcome::SchemaChanged` has no local timestamp, because a schema change only gets one if CDC records it. `StepOutcome::Retrying` is returned if the next attempt is not due within the timeout.
+- **Names of key indexes.** A renamed copy keeps the name of its index. If `<table>_pkey` is taken, the next copy uses `<table>_pkey1` and so on. This also applies to the initial copy, which failed before. No other name could have helped there, since the subscription chooses it.
+- **Listed tables** are followed by their ID. The stored scope keeps the names from the creation.
+- **Untrusted events.** A schema version that is not the next one, an unknown or repeated table, a new table outside the scope, and a schema change together with other entries are refused.
+- **After a drop that failed halfway,** the subscription reports `RecoveryRequired` until the database is reopened. Without this check, it would have acknowledged a drop that may not be in the log.
+- **Synced before every acknowledgement,** also with `sync_on_commit`, for the same reason. This costs nothing if everything is synced already.
+- **`attach_subscription` and `create_subscription`** do not retry. They return the error at once.
+
+### Open points
+
+- **A copy that is never idle.** `DROP TABLE` needs a moment without any transaction. If queries overlap without a gap, replication waits until there is one. The specification accepts this. An alternative would be to hold back new transactions for a short time.
+
+## 18. Z7 — Checks
+
+| Check | Result |
+| --- | --- |
+| `cargo fmt --all -- --check` | Passed |
+| `cargo clippy --locked --all-targets` | No warnings |
+| `cargo test --locked --all-targets`, 41 binaries, four at a time | 1,474 passed, 7 ignored |
+| `cargo test --locked --release`, LTO off: `concurrency_tests`, `replicated_ddl_tests`, `follow_tests`, `subscription_tests` | 25, 16, 19 and 25 passed |
+| Doc tests | Passed |
+
+Two tests of `replicated_ddl_tests` were added after the full run. The suite was then run again in debug, where all 17 passed.
+
+- **Every event.** [`replicated_ddl_tests.rs`](../tests/replicated_ddl_tests.rs) compares columns, primary keys and rows of all tables after 16 scripts, among them swapped names, a dropped table whose name is used again, and a taken index name.
+- **Random changes.** Seeds 101–104 mix schema changes and rows on five names. The first copy must equal the source at every position it reaches, and a copy of that copy after every round.
+- **Crashes.** Following stops before and after every call to the source, which includes the moments right before and after each event is applied. The copy, or both databases, continue from the files of that point, with and without `sync_on_commit`. A crash within one local schema change is not simulated here. It is the same WAL record as for local DDL.
+- **Blocked drop.** It waits while a transaction is open, reports `Retrying` and continues afterwards. Stopping the worker, closing the database and dropping the subscription take less than a second meanwhile.
+- **Halts.** Dependent views, taken names, a full catalog page, wrong events and a slot that disappears. All except the last continue once the cause is gone. The cases of ZI-31 on attach are in `follow_tests.rs` and `subscription_tests.rs`.
+- **Threads.** `copies_follow_changes_of_the_schema_while_they_are_read_and_maintained` in [`concurrency_tests.rs`](../tests/concurrency_tests.rs) changes the schema 25 times over, next to a writer, readers of the copy, `VACUUM` and checkpoints.
+- **Tests that fail without their safeguard.** Checked in a separate copy of the code for: the ring check, the check for a half finished drop, storing the position with the schema change, comparing schema versions, free index names, growing delays, retrying `PageVersionChainFull`, the unchanged status between attempts, and noticing during a delay that the database was closed. **Not covered:** that a worker notices `stop` during a delay at once. Without that code it takes up to one second, and the tests also passed.
+- **Changed tests.** The test that schema changes halt is gone. The long query is now retried instead of halting. A taken index name no longer fails the initial copy.

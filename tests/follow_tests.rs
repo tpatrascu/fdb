@@ -10,9 +10,9 @@ use std::time::{Duration, Instant};
 
 use fdb::ingest::{CommitPart, FrameEntry};
 use fdb::{
-    Database, DatabaseSource, DbConfig, Error, OnDrop, ReplicationScope, Result, SourceEvent,
-    SqlSession, StepOutcome, Subscription, SubscriptionActivity, SubscriptionOptions,
-    SubscriptionStatus, TableId, Value, ViewId,
+    DatabaseSource, DbConfig, Error, OnDrop, ReplicationScope, Result, SourceEvent, SqlSession,
+    StepOutcome, Subscription, SubscriptionActivity, SubscriptionOptions, SubscriptionStatus,
+    TableId, Value, ViewId,
 };
 use support::source::*;
 use support::*;
@@ -23,37 +23,9 @@ const TABLES: &str = "CREATE TABLE a (id BIGINT PRIMARY KEY, grp BIGINT NOT NULL
     INSERT INTO b VALUES (1, 0.5), (1, 0.5), (2, NULL);";
 const LONG: Option<Duration> = Some(Duration::from_secs(60));
 
-/// Apply everything the source has. Returns the outcomes except the last one, `Idle`.
-fn drain(subscription: &mut Subscription) -> Result<Vec<StepOutcome>> {
-    let mut outcomes = Vec::new();
-    loop {
-        match subscription.step(Duration::ZERO)? {
-            StepOutcome::Idle => return Ok(outcomes),
-            outcome => outcomes.push(outcome),
-        }
-    }
-}
-
 fn applied(outcomes: &[StepOutcome]) -> usize {
     let applied = |o: &&StepOutcome| matches!(o, StepOutcome::Applied { .. });
     outcomes.iter().filter(applied).count()
-}
-
-fn status(db: &Database) -> SubscriptionStatus {
-    let mut all = db.list_subscriptions().unwrap();
-    assert_eq!(all.len(), 1);
-    all.remove(0)
-}
-
-fn acked(source: &Database) -> u64 {
-    source.list_cdc_slots()[0].acked_commit_ts
-}
-
-/// The rows of a query, sorted.
-fn sorted(db: &Arc<Database>, sql: &str) -> Vec<String> {
-    let mut rows: Vec<_> = query(db, sql).iter().map(|r| format!("{r:?}")).collect();
-    rows.sort();
-    rows
 }
 
 /// One transaction with one to four random statements on `a` and `b`.
@@ -697,7 +669,7 @@ fn a_subscription_that_cannot_continue_halts_until_the_cause_is_gone() {
 }
 
 #[test]
-fn a_long_query_on_the_copy_can_halt_it_until_the_query_ends() {
+fn a_long_query_on_the_copy_can_delay_it_until_the_query_ends() {
     let source = TestDb::new("hot_source");
     source.sql(TABLES);
     let config = DbConfig {
@@ -712,23 +684,32 @@ fn a_long_query_on_the_copy_can_halt_it_until_the_query_ends() {
     let before = rows(&reader, "a");
     let mut session = SqlSession::new(Arc::clone(&source));
     let mut updates = 0;
-    let error = loop {
+    loop {
         updates += 1;
         assert!(updates < 5000);
         session
             .execute(&format!("UPDATE a SET grp = {updates} WHERE id = 1"))
             .unwrap();
-        if let Err(error) = drain(&mut sub) {
-            break error;
+        if let Some(StepOutcome::Retrying) = drain(&mut sub).unwrap().last() {
+            break;
         }
-    };
-    assert!(
-        matches!(error, Error::PageVersionChainFull { .. }),
-        "{error}"
-    );
+    }
+    let retrying = status(&replica);
+    assert_eq!(retrying.activity, SubscriptionActivity::Retrying);
+    assert_eq!(retrying.failed_commit_ts, Some(source.latest_commit_ts()));
+    let error = retrying.last_error.unwrap();
+    assert!(error.contains("version chain"), "{error}");
     assert_eq!(rows(&reader, "a"), before);
     drop(reader);
     replica.vacuum(replica.table_id("a").unwrap()).unwrap();
+    let outcome = sub.step(Duration::from_secs(20)).unwrap();
+    assert!(
+        matches!(
+            outcome,
+            StepOutcome::Skipped { .. } | StepOutcome::Applied { .. }
+        ),
+        "{outcome:?}"
+    );
     drain(&mut sub).unwrap();
     assert_same(&source, &replica, &["a", "b"], "after the query");
 }
@@ -747,35 +728,6 @@ fn a_commit_above_a_local_limit_halts() {
     let halted = sub.step(Duration::ZERO);
     assert!(matches!(halted, Err(Error::IngestRejected { .. })));
     assert_eq!(status(&replica).applied_commits, 0);
-}
-
-#[test]
-fn changes_of_the_schema_halt_and_change_nothing() {
-    let source = TestDb::new("ddl_source");
-    source.sql(TABLES);
-    let replica = TestDb::new("ddl_replica");
-    let mut everything = replica
-        .create_subscription("all", framed(&source), all())
-        .unwrap();
-    let options = SubscriptionOptions {
-        name_prefix: "one_".into(),
-        ..only(&["a"])
-    };
-    let mut one = replica
-        .create_subscription("one", framed(&source), options)
-        .unwrap();
-    // A new table is only in the scope of the first one.
-    source.sql("CREATE TABLE later (n BIGINT)");
-    assert!(matches!(drain(&mut everything), Err(Error::Unsupported(_))));
-    source.sql("INSERT INTO a VALUES (4, 4, 'four')");
-    assert_eq!(applied(&drain(&mut one).unwrap()), 1);
-    assert_eq!(source.rows("a"), replica.rows("one_a"));
-    source.sql("ALTER TABLE a ADD COLUMN extra BIGINT; INSERT INTO a VALUES (5, 5, 'five', 5)");
-    for _ in 0..2 {
-        assert!(matches!(drain(&mut one), Err(Error::Unsupported(_))));
-    }
-    assert_eq!(replica.rows("one_a").len(), 4);
-    assert!(replica.table_id("later").is_err());
 }
 
 /// What a source must never send. The first event that `change` replaces is the insertion of one

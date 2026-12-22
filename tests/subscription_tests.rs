@@ -387,7 +387,6 @@ fn a_failed_create_leaves_nothing_behind() {
     let replica = TestDb::new("clean_replica");
     replica.sql(
         "CREATE TABLE empty (n BIGINT); CREATE TABLE other (n BIGINT);
-         CREATE INDEX x_b_pkey ON other (n); CREATE INDEX x_a_pkey ON other (n);
          CREATE VIEW w_a AS SELECT n FROM other;",
     );
     let before = sorted_tables(&replica);
@@ -406,8 +405,6 @@ fn a_failed_create_leaves_nothing_behind() {
     let taken = create("sub", "", only(&["a", "empty"]));
     assert!(matches!(taken, Error::TableAlreadyExists(_)), "{taken}");
     create("sub", "w_", all());
-    let taken = create("sub", "x_", all());
-    assert!(matches!(taken, Error::IndexAlreadyExists(_)), "{taken}");
     create("sub", "", only(&["a", "missing"]));
     create("", "p_", all());
     create("sub", "p_", only(&[]));
@@ -429,6 +426,26 @@ fn a_failed_create_leaves_nothing_behind() {
         "{again}"
     );
     assert_one_slot(&source, &replica, "sub", "after failed attempts");
+}
+
+#[test]
+fn a_taken_index_name_does_not_prevent_a_copy() {
+    let source = TestDb::new("index_name_source");
+    source.sql("CREATE TABLE a (id BIGINT PRIMARY KEY); INSERT INTO a VALUES (1)");
+    let replica = TestDb::new("index_name_replica");
+    replica.sql(
+        "CREATE TABLE other (n BIGINT); CREATE INDEX a_pkey ON other (n);
+         CREATE INDEX a_pkey1 ON other (n)",
+    );
+    let _sub = replica
+        .create_subscription("sub", framed(&source), all())
+        .unwrap();
+    let id = replica.table_id("a").unwrap();
+    let indexes = replica.list_indexes(id).unwrap();
+    assert_eq!(indexes.len(), 1);
+    assert!(indexes[0].is_primary);
+    assert_eq!(indexes[0].name, "a_pkey2");
+    assert_same(&source, &replica, &["a"], "with a taken index name");
 }
 
 #[test]

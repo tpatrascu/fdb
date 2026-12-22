@@ -404,9 +404,7 @@ impl Database {
         }
         self.check_complete_table(table_id)?;
         if self.txn_mgr.has_active_txns() {
-            return Err(Error::SqlExec(format!(
-                "cannot create index '{name}' while transactions are active"
-            )));
+            return Err(Error::TransactionsActive(format!("create index '{name}'")));
         }
         if let Some(tid) = self.catalog.read().unwrap().incomplete_drop {
             return Err(Error::RecoveryRequired(tid));
@@ -510,9 +508,7 @@ impl Database {
         let (_checkpoint, _commit_order) = self.ddl_after_seeds();
         let _persist = self.catalog_persist_lock.lock().unwrap();
         if self.txn_mgr.has_active_txns() {
-            return Err(Error::SqlExec(format!(
-                "cannot drop index '{name}' while transactions are active"
-            )));
+            return Err(Error::TransactionsActive(format!("drop index '{name}'")));
         }
         if let Some(table_id) = self.catalog.read().unwrap().incomplete_drop {
             return Err(Error::RecoveryRequired(table_id));
@@ -875,9 +871,7 @@ impl Database {
             self.check_ownership(&handle, caller.applier())?;
         }
         if self.txn_mgr.has_active_txns() {
-            return Err(Error::SqlExec(format!(
-                "cannot drop table '{name}' while transactions are active"
-            )));
+            return Err(Error::TransactionsActive(format!("drop table '{name}'")));
         }
         // `reserve_ddl_commit_ts_locked` below is only reached *inside*
         // `free_pages_with_wal`'s closure, after the in-memory catalog entry has already been
@@ -1090,8 +1084,8 @@ impl Database {
             return Ok(false);
         }
         if self.txn_mgr.has_active_txns() {
-            return Err(Error::SqlExec(format!(
-                "cannot truncate table '{name}' while transactions are active"
+            return Err(Error::TransactionsActive(format!(
+                "truncate table '{name}'"
             )));
         }
         self.txn_mgr.ensure_commit_slots_drained()?;

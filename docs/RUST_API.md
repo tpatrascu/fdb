@@ -558,7 +558,8 @@ worker.stop()?;
   `Error::ReplicatedTableReadOnly`. Reads, other indexes, views, CDC slots, `VACUUM` and checkpoints
   work as for any table.
 - **Cycles.** A database cannot follow itself or a copy of its own files. It cannot follow all tables
-  of a database that follows it, directly or through others.
+  of a database that follows it, directly or through others. If such a ring appears later, one of the
+  subscriptions halts when a table is created on its source.
 - **One source.** Only one `Subscription` can exist for a name at a time. Dropping it detaches the
   source and changes nothing stored.
 - **Slots.** While nothing follows the source, its slot there keeps the change log up to the
@@ -568,10 +569,10 @@ worker.stop()?;
 
 | Item | Description |
 | --- | --- |
-| `Subscription::step(&mut self, timeout) -> Result<StepOutcome>` | Applies the next commit of the source, or waits for one. |
-| `Subscription::spawn(self) -> Result<SubscriptionWorker>` | Calls `step` on a thread until the worker is stopped or dropped, a step fails, the subscription is dropped or the database closes. |
+| `Subscription::step(&mut self, timeout) -> Result<StepOutcome>` | Applies the next commit of the source, or waits for one. `Retrying` means that the last attempt failed for a reason that passes by itself and the next one was not due in time. |
+| `Subscription::spawn(self) -> Result<SubscriptionWorker>` | Calls `step` on a thread until the worker is stopped or dropped, a step fails for good, the subscription is dropped or the database closes. |
 | `SubscriptionWorker::stop(self) -> Result<()>` | Ends the thread and detaches the source. Returns the error if a step failed. `is_finished` tells whether it ended by itself. |
-| `Database::wait_for_source_commit(&self, name, commit_ts, timeout) -> Result<bool>` | Waits until the copies contain a commit of the source. Fails if the subscription is halted or dropped. |
+| `Database::wait_for_source_commit(&self, name, commit_ts, timeout) -> Result<bool>` | Waits until the copies contain a commit of the source, also while attempts are repeated. Fails if the subscription is halted or dropped. |
 | `Database::list_subscriptions(&self) -> Result<Vec<SubscriptionStatus>>` | Position, latest known source commit, counters and the last error. In SQL: `SHOW SUBSCRIPTIONS`. |
 
 - **One commit at a time.** Each commit of the source becomes one local commit, with all its tables.
@@ -582,12 +583,22 @@ worker.stop()?;
 - **Acknowledgements** follow about once per second, when the source has nothing more, and when a worker
   is stopped. If nothing
   in the scope changed, one follows after 5 seconds or later.
-- **Errors.** Nothing of the failed commit is applied, and the subscription is `Halted`. Remove the
-  cause, then attach the source or call `step` again. This tries the same commit again. Commits
-  cannot be skipped. Typical causes are a local synchronous view that rejects the commit, a commit
-  above `ingest.max_rows_per_txn`, and a row that is missing here.
-- **Changes of the schema** are not replicated yet. A new column or name, or a dropped table halts the
-  subscription. With `AllTables`, a new table does too.
+- **Changes of the schema.** `CREATE TABLE` (only with `AllTables`), `ADD COLUMN`, a new table name and
+  `DROP TABLE` are repeated in the order of the source's commits. `step` returns `SchemaChanged` for
+  them. The prefix is put before new names too. A new table gets the primary key of the source, but
+  no other indexes. With `Tables`, the tables are followed by their identity: a renamed one is still
+  copied, and a new one with an old name is not. If all are dropped, the subscription continues.
+- **A dropped table waits** for a moment without any transaction in the database of the copy. Until
+  then all later commits wait too, so **a long query on the copy delays replication**.
+- **Temporary failures** are tried again after 10 ms, and after up to 5 seconds if they continue: I/O
+  errors of the source, too little memory, a full buffer pool, and transactions that are in the way. The
+  subscription is `Retrying` meanwhile, and `last_error` has the reason. A long query on a row that
+  changes often belongs here too, but may also need a `VACUUM`.
+- **Other errors** halt the subscription. Nothing of the failed commit is applied. Remove the cause,
+  then attach the source or call `step` again. This tries the same commit again. Commits cannot be
+  skipped. Typical causes are a local view that reads a table to be dropped or renamed, a local table
+  with the name of a new one, a local synchronous view that rejects the commit, a commit above
+  `ingest.max_rows_per_txn`, and a row that is missing here.
 - **Closing.** A worker does not keep its own database open. It ends within about 100 ms after the last
   other reference is gone. Stop it first to open the same directory again right away. A
   `DatabaseSource` keeps the source open until the worker has ended.
