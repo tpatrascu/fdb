@@ -1182,7 +1182,7 @@ fn leaf_predicate_sql_scans_see_one_snapshot_during_splits_and_payload_rewrites(
 fn view_zset(view: &fdb::MaterializedView) -> fdb::ZSet<RowTuple> {
     use fdb::dbsp::AbelianGroup;
     let cancel = AtomicBool::new(false);
-    let snap = view.snapshot_output();
+    let snap = view.snapshot_output().unwrap();
     let mut iter = snap.scan_all(&cancel).unwrap();
     let mut out = fdb::ZSet::new();
     while let Some((eb, _)) = iter.next_batch().unwrap() {
@@ -2111,5 +2111,118 @@ fn private_temp_trees_and_recursive_scans_share_a_database_with_writers() {
     assert_eq!(db.spill_manager().active_file_count(), 0);
     assert_eq!(db.memory_manager().used_bytes(), 0);
     drop(db);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// Two views that fill up, are evicted, dropped and created again, under concurrent commits,
+/// checkpoints and reads. No commit may fail, and a read gives whole commits or an error.
+#[test]
+fn in_memory_views_come_and_go_under_concurrent_commits_and_reads() {
+    use fdb::Error;
+    const BATCH: i64 = 200;
+    let dir = test_dir("in_memory_views");
+    let cfg = DbConfig {
+        sync_on_commit: false,
+        ..Default::default()
+    };
+    let db = Arc::new(Database::open(&dir, cfg).unwrap());
+    let columns = ["batch", "n"].map(|c| ColumnDef::new(c, DataType::Int64, false));
+    let tid = db.create_table("t", columns.to_vec()).unwrap();
+    let copy = "SELECT batch, n FROM t";
+    let sums = "SELECT batch, COUNT(*) AS c FROM copy GROUP BY batch";
+    let create = || {
+        db.create_in_memory_view("copy", copy, ViewRefreshMode::Sync, Some(1 << 20))?;
+        db.create_in_memory_view("sums", sums, ViewRefreshMode::Sync, Some(1 << 20))
+    };
+    create().unwrap();
+    db.create_in_memory_view("late", copy, ViewRefreshMode::Async, Some(1 << 20))
+        .unwrap();
+
+    let stop = AtomicBool::new(false);
+    let reads = AtomicUsize::new(0);
+    let evicted_reads = AtomicUsize::new(0);
+    thread::scope(|scope| {
+        for reader in 0..2 {
+            let (db, stop, reads, evicted_reads) = (&db, &stop, &reads, &evicted_reads);
+            scope.spawn(move || {
+                while !stop.load(Ordering::Acquire) {
+                    for name in ["copy", "sums", "late"] {
+                        let Some(view) = db.get_view(name) else {
+                            continue;
+                        };
+                        match view.materialize_rows() {
+                            Ok(rows) if name == "sums" => {
+                                assert!(rows.iter().all(|r| r[1] == Value::Int64(BATCH)));
+                            }
+                            Ok(rows) => assert_eq!(rows.len() as i64 % BATCH, 0, "{name}"),
+                            Err(Error::ViewEvicted { .. }) => {
+                                evicted_reads.fetch_add(1, Ordering::Relaxed);
+                            }
+                            Err(err) => panic!("reader {reader}, {name}: {err}"),
+                        }
+                        reads.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            });
+        }
+        let writers: Vec<_> = (0..3i64)
+            .map(|w| {
+                let db = &db;
+                scope.spawn(move || {
+                    for i in 0..150 {
+                        // The change of a policy between begin and commit asks for a retry.
+                        loop {
+                            let mut tx = db.begin_txn();
+                            for n in 0..BATCH {
+                                let row = vec![Value::Int64(w * 1000 + i), Value::Int64(n)];
+                                tx.insert(tid, row).unwrap();
+                            }
+                            match tx.commit() {
+                                Ok(_) => break,
+                                Err(Error::CdcConsumerRaced { .. }) => {}
+                                Err(err) => panic!("commit: {err}"),
+                            }
+                        }
+                    }
+                })
+            })
+            .collect();
+        while !writers.iter().all(|w| w.is_finished()) {
+            db.checkpoint().unwrap();
+            if db.view_memory_stats("copy").unwrap().evicted_at.is_some() {
+                assert!(db.drop_view("sums").unwrap());
+                assert!(db.drop_view("copy").unwrap());
+                match create() {
+                    Ok(_) => {}
+                    // The table has outgrown the limit for good.
+                    Err(Error::ViewMemoryExceeded { .. } | Error::ViewEvicted { .. }) => break,
+                    Err(err) => panic!("create: {err}"),
+                }
+            }
+        }
+        for w in writers {
+            w.join().unwrap();
+        }
+        stop.store(true, Ordering::Release);
+    });
+    assert!(reads.load(Ordering::Relaxed) > 0);
+    assert!(evicted_reads.load(Ordering::Relaxed) > 0);
+    assert!(db.stats().in_memory_views.evictions >= 2);
+    for name in ["sums", "copy", "late"] {
+        db.drop_view(name).unwrap();
+    }
+    assert_eq!(db.stats().in_memory_views.claimed_bytes, 0);
+    assert_eq!(db.cdc_recording_scope(), fdb::CdcRecordingScope::None);
+    drop(Arc::into_inner(db).unwrap());
+
+    let db = Database::open(&dir, DbConfig::default()).unwrap();
+    assert!(db.list_views().is_empty());
+    let mut session = fdb::SqlSession::new(Arc::new(db));
+    let fdb::SqlResult::Query { rows, .. } = session.execute("SELECT COUNT(*) FROM t").unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(rows[0][0], Value::Int64(3 * 150 * BATCH));
+    drop(session);
     std::fs::remove_dir_all(dir).unwrap();
 }

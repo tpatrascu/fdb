@@ -20,17 +20,25 @@ impl Database {
     /// This also constrains transactions already in progress. The SQL result
     /// and CDC positions are unchanged. Reclamation can be retried at the same floor.
     pub fn advance_view_event_time(&self, name: &str, micros: i64) -> Result<()> {
-        let view = {
+        let (view, one) = self.use_view(name)?;
+        one.finish(
+            Self::require_durable(&view, "event-time floors")
+                .and_then(|()| self.advance_event_time_of(&view, micros)),
+        )
+    }
+
+    fn advance_event_time_of(&self, view: &Arc<MaterializedView>, micros: i64) -> Result<()> {
+        {
             let _checkpoint = self.checkpoint_gate.read().unwrap();
             let _commit = self.commit_ddl_gate.write().unwrap();
             let _persist = self.catalog_persist_lock.lock().unwrap();
             if let Some(tid) = self.catalog.read().unwrap().incomplete_drop {
                 return Err(Error::RecoveryRequired(tid));
             }
-            let view = self
-                .get_view(name)
-                .ok_or_else(|| Error::SqlPlan(format!("unknown view '{name}'")))?;
             let id = view.view_id();
+            if !self.views.is_registered(view) {
+                return Err(Error::SqlPlan(format!("unknown view '{}'", view.name())));
+            }
             if view.is_cancelled() || view.has_failed() {
                 return Err(Error::SqlPlan("view is not active".into()));
             }
@@ -41,7 +49,7 @@ impl Database {
                 cut,
                 sources,
             };
-            let mut image = self.catalog_page_with_views(None, None)?;
+            let mut image = self.current_catalog_page()?;
             image.with_mut(|buf| -> Result<()> {
                 let mut cat = CatalogData::read_from(buf)?;
                 if !cat.views.iter().any(|v| v.view_id == id)
@@ -75,8 +83,7 @@ impl Database {
             self.install_logged_catalog_image(image, lsn)?;
             self.wal.sync_up_to(lsn)?;
             view.request_reclaim(micros, cut);
-            view
-        };
+        }
         view.try_reclaim()
     }
 

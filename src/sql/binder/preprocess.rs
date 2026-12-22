@@ -690,6 +690,32 @@ fn try_parse_custom_statement(
             .get_view(&view_name)
             .ok_or_else(|| Error::SqlPlan(format!("materialized view '{view_name}' not found")))?;
         let view_id = view.view_id();
+        let set = idx < sig.len() && is_unquoted_kw(sig[idx], "set");
+        let reset = idx < sig.len() && is_unquoted_kw(sig[idx], "reset");
+        if (set || reset) && matches!(sig.get(idx + 1), Some(Token::LParen)) {
+            let (ttl_secs, end) = if set {
+                let (value, end) = parse_single_option(sig, idx + 1, "ttl_secs")?;
+                (Some(parse_ttl_secs(value)?), end)
+            } else {
+                match sig.get(idx + 1..idx + 4) {
+                    Some([Token::LParen, name, Token::RParen])
+                        if parse_pg_ident(name)? == "ttl_secs" =>
+                    {
+                        (None, idx + 4)
+                    }
+                    _ => return Err(Error::SqlParse("expected RESET (ttl_secs)".into())),
+                }
+            };
+            if let Some(extra) = sig.get(end) {
+                return Err(Error::SqlParse(format!(
+                    "unexpected trailing token '{extra}' after ALTER MATERIALIZED VIEW"
+                )));
+            }
+            return Ok(Some(BoundStatement::AlterViewSetTtl {
+                view_name,
+                ttl_secs,
+            }));
+        }
         if idx + 2 < sig.len()
             && is_unquoted_kw(sig[idx], "set")
             && is_unquoted_kw(sig[idx + 1], "cdc")
@@ -720,7 +746,8 @@ fn try_parse_custom_statement(
             }));
         }
         return Err(Error::SqlParse(
-            "expected SET CDC RETENTION (...) or RESET CDC RETENTION after ALTER MATERIALIZED VIEW"
+            "expected SET (ttl_secs = N), RESET (ttl_secs), SET CDC RETENTION (...) or RESET CDC \
+             RETENTION after ALTER MATERIALIZED VIEW"
                 .into(),
         ));
     }
@@ -778,13 +805,41 @@ fn is_unquoted_kw(tok: &Token, kw: &str) -> bool {
     matches!(tok, Token::Word(w) if w.quote_style.is_none() && w.value.eq_ignore_ascii_case(kw))
 }
 
+/// Parse `(<key> = <value>)` at `idx`. Returns the value and the index after `)`.
+fn parse_single_option<'t>(sig: &[&'t Token], idx: usize, key: &str) -> Result<(&'t Token, usize)> {
+    match sig.get(idx..idx + 5) {
+        Some([Token::LParen, name, Token::Eq, value, Token::RParen])
+            if parse_pg_ident(name)? == key =>
+        {
+            Ok((value, idx + 5))
+        }
+        _ => Err(Error::SqlParse(format!("expected ({key} = <integer>)"))),
+    }
+}
+
+fn parse_ttl_secs(value: &Token) -> Result<u32> {
+    match u32::try_from(parse_u64_token(value, "ttl_secs")?) {
+        Ok(0) => Err(Error::SqlPlan(
+            "ttl_secs must be at least 1; use ALTER MATERIALIZED VIEW ... RESET (ttl_secs) to \
+             remove a TTL"
+                .into(),
+        )),
+        Ok(secs) => Ok(secs),
+        Err(_) => Err(Error::SqlPlan(format!(
+            "ttl_secs must be at most {}",
+            u32::MAX
+        ))),
+    }
+}
+
 type PreprocessedCreateMvTokens = (
     Vec<sqlparser::tokenizer::TokenWithSpan>,
-    Option<(ViewRefreshMode, String)>,
+    Option<(ViewOptions, String)>,
 );
 
-/// Preprocess `CREATE MATERIALIZED VIEW [IF NOT EXISTS] <name> [REFRESH SYNC | ASYNC] AS <query>`
-/// to extract the optional `REFRESH` mode and raw SQL query slice after `AS`.
+/// Preprocess `CREATE MATERIALIZED VIEW [IF NOT EXISTS] <name> [REFRESH SYNC | ASYNC]
+/// [IN MEMORY [(limit_bytes = N)]] [WITH (ttl_secs = N)] AS <query>` to extract the options and the raw SQL query slice after
+/// `AS`. The clauses may come in any order.
 fn preprocess_create_mv_tokens(
     sql: &str,
     tokens: Vec<sqlparser::tokenizer::TokenWithSpan>,
@@ -837,27 +892,73 @@ fn preprocess_create_mv_tokens(
         }
     }
 
-    let mut refresh_mode = ViewRefreshMode::Sync;
-    let mut remove_range: Option<(usize, usize)> = None;
-    if k < sig_indices.len() && is_unquoted_kw(&tokens[sig_indices[k]].token, "refresh") {
-        if k + 1 >= sig_indices.len() {
-            return Err(Error::SqlParse(
-                "expected SYNC or ASYNC after REFRESH in CREATE MATERIALIZED VIEW".into(),
-            ));
-        }
-        let mode_tok = &tokens[sig_indices[k + 1]].token;
-        refresh_mode = if is_unquoted_kw(mode_tok, "sync") {
-            ViewRefreshMode::Sync
-        } else if is_unquoted_kw(mode_tok, "async") {
-            ViewRefreshMode::Async
+    let clauses_start = k;
+    let mut refresh_mode = None;
+    let mut ttl_secs = None;
+    let mut storage = None;
+    let repeated =
+        |clause: &str| Error::SqlParse(format!("{clause} given twice in CREATE MATERIALIZED VIEW"));
+    while k < sig_indices.len() {
+        let tok = &tokens[sig_indices[k]].token;
+        if is_unquoted_kw(tok, "refresh") {
+            if refresh_mode.is_some() {
+                return Err(repeated("REFRESH"));
+            }
+            if k + 1 >= sig_indices.len() {
+                return Err(Error::SqlParse(
+                    "expected SYNC or ASYNC after REFRESH in CREATE MATERIALIZED VIEW".into(),
+                ));
+            }
+            let mode_tok = &tokens[sig_indices[k + 1]].token;
+            refresh_mode = Some(if is_unquoted_kw(mode_tok, "sync") {
+                ViewRefreshMode::Sync
+            } else if is_unquoted_kw(mode_tok, "async") {
+                ViewRefreshMode::Async
+            } else {
+                return Err(Error::SqlParse(format!(
+                    "invalid REFRESH mode '{mode_tok}' in CREATE MATERIALIZED VIEW; expected SYNC or ASYNC"
+                )));
+            });
+            k += 2;
+        } else if is_unquoted_kw(tok, "in") {
+            if storage.is_some() {
+                return Err(repeated("IN MEMORY"));
+            }
+            if !sig_indices
+                .get(k + 1)
+                .is_some_and(|&i| is_unquoted_kw(&tokens[i].token, "memory"))
+            {
+                return Err(Error::SqlParse(
+                    "expected MEMORY after IN in CREATE MATERIALIZED VIEW".into(),
+                ));
+            }
+            k += 2;
+            let mut limit_bytes = None;
+            if sig_indices
+                .get(k)
+                .is_some_and(|&i| matches!(tokens[i].token, Token::LParen))
+            {
+                let sig: Vec<&Token> = sig_indices.iter().map(|&i| &tokens[i].token).collect();
+                let (value, next) = parse_single_option(&sig, k, "limit_bytes")?;
+                let bytes = parse_u64_token(value, "limit_bytes")?;
+                limit_bytes = Some(usize::try_from(bytes).unwrap_or(usize::MAX));
+                k = next;
+            }
+            storage = Some(RequestedStorage::InMemory { limit_bytes });
+        } else if is_unquoted_kw(tok, "with") {
+            if ttl_secs.is_some() {
+                return Err(repeated("WITH"));
+            }
+            let sig: Vec<&Token> = sig_indices.iter().map(|&i| &tokens[i].token).collect();
+            let (value, next) = parse_single_option(&sig, k + 1, "ttl_secs")?;
+            ttl_secs = Some(parse_ttl_secs(value)?);
+            k = next;
         } else {
-            return Err(Error::SqlParse(format!(
-                "invalid REFRESH mode '{mode_tok}' in CREATE MATERIALIZED VIEW; expected SYNC or ASYNC"
-            )));
-        };
-        remove_range = Some((sig_indices[k], sig_indices[k + 1]));
-        k += 2;
+            break;
+        }
     }
+    let remove_range =
+        (k > clauses_start).then(|| (sig_indices[clauses_start], sig_indices[k - 1]));
 
     let sql_definition =
         if k < sig_indices.len() && is_unquoted_kw(&tokens[sig_indices[k]].token, "as") {
@@ -885,7 +986,12 @@ fn preprocess_create_mv_tokens(
         None => tokens,
     };
 
-    Ok((clean_tokens, Some((refresh_mode, sql_definition))))
+    let options = ViewOptions {
+        refresh_mode: refresh_mode.unwrap_or(ViewRefreshMode::Sync),
+        ttl_secs,
+        storage: storage.unwrap_or_default(),
+    };
+    Ok((clean_tokens, Some((options, sql_definition))))
 }
 
 /// Preprocess `CREATE [TEMP|TEMPORARY] TABLE [IF NOT EXISTS] <name> (col1, col2, ...) [ON COMMIT ...] AS <query>`
@@ -1051,14 +1157,14 @@ fn parse_and_bind_tokens(
     })?;
     if let (
         BoundStatement::CreateMaterializedView {
-            refresh_mode,
+            options,
             sql_definition,
             ..
         },
-        Some((mode, def)),
+        Some((given, def)),
     ) = (&mut bound, mv_meta)
     {
-        *refresh_mode = mode;
+        *options = given;
         *sql_definition = def;
     }
     Ok(bound)

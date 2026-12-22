@@ -180,7 +180,7 @@ impl ViewCheckpointer {
             .views
             .views_in_order()
             .into_iter()
-            .filter(|v| !v.has_failed())
+            .filter(|v| !v.is_in_memory() && !v.has_failed())
             .collect();
         self.checkpoint_views(pass, &wanted)?;
         self.covered_bytes.store(bytes, AtomicOrdering::Relaxed);
@@ -438,7 +438,8 @@ impl ViewCheckpointer {
     }
 
     fn run_due(&self, lagging: &mut HashMap<ViewId, u64>) -> Result<()> {
-        let views = self.views.views_in_order();
+        let mut views = self.views.views_in_order();
+        views.retain(|v| !v.is_in_memory());
         for v in &views {
             let _ = v.try_reclaim();
         }
@@ -497,13 +498,21 @@ impl Database {
     /// far as its worker got, without waiting for the latest commit. Commits are held up only
     /// while the state is copied, not while it is written.
     pub fn checkpoint_view(&self, name: &str) -> Result<u64> {
-        let missing = || Error::SqlPlan(format!("materialized view '{name}' not found"));
-        let view = self.views.get_view(name).ok_or_else(missing)?;
+        let (view, one) = self.use_view(name)?;
+        one.finish(
+            Self::require_durable(&view, "checkpoints").and_then(|()| self.checkpoint_one(&view)),
+        )
+    }
+
+    fn checkpoint_one(&self, view: &Arc<MaterializedView>) -> Result<u64> {
         let pass = self.view_checkpoints.lock_pass();
         self.view_checkpoints
-            .checkpoint_views(&pass, std::slice::from_ref(&view))?;
-        if !self.views.is_registered(&view) {
-            return Err(missing());
+            .checkpoint_views(&pass, std::slice::from_ref(view))?;
+        if !self.views.is_registered(view) {
+            return Err(Error::SqlPlan(format!(
+                "materialized view '{}' not found",
+                view.name()
+            )));
         }
         view.store()
             .and_then(|store| store.durable_ts())

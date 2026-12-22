@@ -92,6 +92,23 @@ impl Database {
         Ok(())
     }
 
+    fn check_no_views_read(&self, table_id: TableId, action: &str, table: &str) -> Result<()> {
+        let views: Vec<String> = self
+            .views
+            .views_in_order()
+            .iter()
+            .filter(|v| v.source_table_ids().contains(&table_id))
+            .map(|v| v.name().to_string())
+            .collect();
+        if views.is_empty() {
+            return Ok(());
+        }
+        Err(Error::SqlExec(format!(
+            "cannot {action} table '{table}' because materialized views depend on it: {}",
+            views.join(", ")
+        )))
+    }
+
     /// Create a new table along with initial secondary / primary-key / unique indexes atomically.
     /// Each index spec is `(name, column_indices, unique, is_primary)`.
     pub fn create_table_with_indexes(
@@ -545,12 +562,7 @@ impl Database {
         self.check_no_view_named(&new_name)?;
         let handle = self.get_table_handle(table_id)?;
         let mut candidate = handle.schema_snapshot();
-        if self.views.has_views_for_table(table_id) {
-            return Err(Error::SqlExec(format!(
-                "cannot rename table '{}' because materialized views depend on it",
-                candidate.name
-            )));
-        }
+        self.check_no_views_read(table_id, "rename", &candidate.name)?;
         let old_name = std::mem::replace(&mut candidate.name, new_name.clone());
         candidate.version = candidate
             .version
@@ -717,11 +729,7 @@ impl Database {
             return Err(Error::RecoveryRequired(table_id));
         }
         let table_id = self.table_id(name)?;
-        if self.views.has_views_for_table(table_id) {
-            return Err(Error::SqlExec(format!(
-                "cannot drop table '{name}' because materialized views depend on it"
-            )));
-        }
+        self.check_no_views_read(table_id, "drop", name)?;
         let handle = self.get_table_handle(table_id)?;
         let index_handles = self.table_index_handles(table_id);
         let mut pages = collect_table_pages(&self.bp, &handle)?;
@@ -1051,120 +1059,26 @@ impl Database {
         extra_tables: &[Arc<TableHandle>],
         extra_indexes: &[Arc<IndexHandle>],
     ) -> Result<PageBuf> {
-        self.catalog_page_for(
+        self.view_dropper.writer.page(&CatalogChange {
             excluding_table,
             excluding_index,
             extra_tables,
             extra_indexes,
-            None,
-            None,
-            None,
-        )
+            ..CatalogChange::default()
+        })
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn catalog_page_for(
-        &self,
-        excluding_table: Option<TableId>,
-        excluding_index: Option<IndexId>,
-        extra_tables: &[Arc<TableHandle>],
-        extra_indexes: &[Arc<IndexHandle>],
-        added_view: Option<&ViewCatalogEntry>,
-        removed_view: Option<ViewId>,
-        cdc_config_override: Option<&CdcConfig>,
-    ) -> Result<PageBuf> {
-        let (entries, index_entries, view_entries, next_view_id, cdc_config, event_time) = {
-            let cat = self.catalog.read().unwrap();
-            let mut v = Vec::with_capacity(cat.tables_by_id.len() + extra_tables.len());
-            for handle in cat
-                .tables_by_id
-                .values()
-                .filter(|h| {
-                    Some(h.table_id) != excluding_table
-                        && !extra_tables.iter().any(|e| e.table_id == h.table_id)
-                })
-                .chain(extra_tables)
-            {
-                v.push(TableCatalogEntry {
-                    schema: handle.schema_snapshot(),
-                    root_page_id: handle.root_page(),
-                    next_row_id: RowId(
-                        handle
-                            .next_row_id
-                            .load(std::sync::atomic::Ordering::Acquire),
-                    ),
-                    avg_varlen_budget: handle.avg_varlen_budget,
-                });
-            }
-            v.sort_by_key(|e| e.schema.table_id.0);
-
-            let mut idx = Vec::with_capacity(cat.indexes_by_id.len() + extra_indexes.len());
-            for handle in cat
-                .indexes_by_id
-                .values()
-                .filter(|h| {
-                    Some(h.table_id()) != excluding_table
-                        && Some(h.index_id()) != excluding_index
-                        && !extra_indexes.iter().any(|e| e.index_id() == h.index_id())
-                })
-                .chain(extra_indexes)
-            {
-                idx.push(IndexCatalogEntry {
-                    def: handle.def.clone(),
-                    root_page_id: handle.root_page(),
-                });
-            }
-            idx.sort_by_key(|e| e.def.index_id.0);
-            let mut views: Vec<ViewCatalogEntry> = cat
-                .views_catalog
-                .iter()
-                .filter(|v| Some(v.view_id) != removed_view)
-                .chain(added_view)
-                .cloned()
-                .collect();
-            views.sort_by_key(|e| e.view_id.0);
-            let mut cdc_cfg = cdc_config_override
-                .cloned()
-                .unwrap_or_else(|| cat.cdc_config.clone());
-            if let Some(tid) = excluding_table {
-                cdc_cfg.remove_table(tid);
-            }
-            if let Some(vid) = removed_view {
-                cdc_cfg.remove_view(vid);
-            }
-            // A queued DROP still enforces the floor until the log sync
-            // completes, but no subsequent image can revive the entry.
-            let mut floors = cat.event_time.clone();
-            floors.retain(|id, _| views.iter().any(|v| v.view_id == *id));
-            (v, idx, views, cat.next_view_id, cdc_cfg, floors)
-        };
-
-        let cat_data = CatalogData {
-            tables: entries,
-            indexes: index_entries,
-            views: view_entries,
-            next_view_id,
-            cdc_config,
-            event_time,
-            lsn: Lsn::ZERO,
-        };
-        let mut buf = PageBuf::new(self.config.page_size);
-        buf.with_mut(|b| cat_data.write_to(b))?;
-        Ok(buf)
-    }
-
-    /// Serialize the catalog as it will be once `added` is in it and `removed` is not.
-    pub(super) fn catalog_page_with_views(
-        &self,
-        added: Option<&ViewCatalogEntry>,
-        removed: Option<ViewId>,
-    ) -> Result<PageBuf> {
-        self.catalog_page_for(None, None, &[], &[], added, removed, None)
+    /// Serialize the catalog as it is.
+    pub(super) fn current_catalog_page(&self) -> Result<PageBuf> {
+        self.view_dropper.writer.page(&CatalogChange::default())
     }
 
     /// Serialize the catalog with a prospective `CdcConfig` (for `set_cdc_config` preflight/WAL).
     pub(super) fn catalog_page_with_cdc_config(&self, cdc_config: &CdcConfig) -> Result<PageBuf> {
-        self.catalog_page_for(None, None, &[], &[], None, None, Some(cdc_config))
+        self.view_dropper.writer.page(&CatalogChange {
+            cdc_config: Some(cdc_config),
+            ..CatalogChange::default()
+        })
     }
 
     fn persist_catalog_locked(&self) -> Result<Lsn> {
@@ -1214,20 +1128,13 @@ impl Database {
 }
 
 impl Database {
-    /// Install a logged catalog image into the buffer pool and make its frame durable. Any
-    /// error here is an *uncertain* outcome: the image is already in the log, so recovery may
-    /// still install it and the caller must keep its publication.
+    /// See [`CatalogWriter::install_logged`].
     pub(super) fn install_logged_catalog_image(&self, buf: PageBuf, lsn: Lsn) -> Result<()> {
-        self.install_catalog_page(buf, lsn)?;
-        self.wal.flush_up_to(lsn)
+        self.view_dropper.writer.install_logged(buf, lsn)
     }
 
-    fn install_catalog_page(&self, mut buf: PageBuf, lsn: Lsn) -> Result<()> {
-        buf.with_mut(|b| {
-            PageHeader::write_lsn(b, lsn);
-            stamp_page_checksum(b);
-        });
-        self.bp.replace_page(PageId::CATALOG, buf, lsn)
+    fn install_catalog_page(&self, buf: PageBuf, lsn: Lsn) -> Result<()> {
+        self.view_dropper.writer.install_page(buf, lsn)
     }
 }
 

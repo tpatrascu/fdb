@@ -84,6 +84,7 @@ impl Matrix {
                 spill_trigger_ratio: if spill { 0.4 } else { 0.8 },
                 spine_mem_budget_bytes: 64 * 1024,
                 view_checkpoint_delta_bytes: 0,
+                in_memory_view_budget_bytes: 1 << 30,
                 ..Default::default()
             },
             ..Default::default()
@@ -107,6 +108,7 @@ impl Matrix {
         });
         let mut cases = Vec::new();
         for (i, &sql) in queries.iter().enumerate() {
+            Self::create_in_memory_twins(&dbs[0], i, sql);
             let mut tails = Vec::new();
             for (suffix, mode) in [("s", ViewRefreshMode::Sync), ("a", ViewRefreshMode::Async)] {
                 let name = format!("m{i}_{suffix}");
@@ -158,6 +160,13 @@ impl Matrix {
         m
     }
 
+    fn create_in_memory_twins(db: &Database, i: usize, sql: &str) {
+        for (suffix, mode) in [("s", ViewRefreshMode::Sync), ("a", ViewRefreshMode::Async)] {
+            db.create_in_memory_view(&format!("mem{i}_{suffix}"), sql, mode, Some(64 << 20))
+                .unwrap_or_else(|e| panic!("in memory {sql}: {e}"));
+        }
+    }
+
     fn change(&mut self, mut change: impl FnMut(&Arc<Database>)) {
         // Every other change is replayed on top of an older checkpoint.
         if self.changes.is_multiple_of(2) {
@@ -191,6 +200,7 @@ impl Matrix {
         assert_eq!(recovery.restored as usize, 2 * self.cases.len());
         let head = db.latest_commit_ts();
         for (i, (case, states)) in self.cases.iter_mut().zip(states).enumerate() {
+            Self::create_in_memory_twins(&db, i, &case.sql);
             for (suffix, expected) in ["s", "a"].into_iter().zip(states) {
                 let name = format!("m{i}_{suffix}");
                 assert!(db.wait_for_view_commit_ts(&name, head, None).unwrap());
@@ -213,7 +223,7 @@ impl Matrix {
     fn check(&mut self) {
         let db = &self.dbs[0];
         let ts = db.latest_commit_ts();
-        for case in &mut self.cases {
+        for (i, case) in self.cases.iter_mut().enumerate() {
             let sql = &case.sql;
             let plan = self.ram.prepare_unoptimized(sql).unwrap();
             let expected = rows(
@@ -230,6 +240,16 @@ impl Matrix {
             case.spilled |= self.spill.last_exec_stats().bytes_spilled > 0;
             assert!(actual == expected, "spill mismatch at {ts}, {sql}");
             assert_eq!(self.dbs[1].memory_manager().used_bytes(), 0);
+            for suffix in ["s", "a"] {
+                let name = format!("mem{i}_{suffix}");
+                assert!(db.wait_for_view_commit_ts(&name, ts, None).unwrap());
+                let view = rows(self.ram.execute(&format!("SELECT * FROM {name}")).unwrap());
+                assert!(view == expected, "{name} at {ts}, {sql}");
+                assert_eq!(
+                    db.get_view(&name).unwrap().spine_stats().total_disk_bytes,
+                    0
+                );
+            }
             for tail in &mut case.tails {
                 assert!(db.wait_for_view_commit_ts(&tail.name, ts, None).unwrap());
                 let view = rows(
@@ -477,6 +497,8 @@ fn overflow_class_matches_at_commit_and_async_barrier() {
     let generation = m.dbs[0].open_cdc_slot("m0_s").unwrap().generation();
     m.dbs[0].drop_cdc_slot("m0_s", generation).unwrap();
     m.ram.execute("DROP MATERIALIZED VIEW m0_s").unwrap();
+    check(m.ram.execute(insert).unwrap_err());
+    m.ram.execute("DROP MATERIALIZED VIEW mem0_s").unwrap();
     m.ram.execute(insert).unwrap();
     m.spill.execute(insert).unwrap();
     let plan = m.ram.prepare_unoptimized(sql).unwrap();
@@ -487,6 +509,11 @@ fn overflow_class_matches_at_commit_and_async_barrier() {
         db.wait_for_view_commit_ts("m0_a", db.latest_commit_ts(), None)
             .unwrap_err(),
     );
+    check(
+        db.wait_for_view_commit_ts("mem0_a", db.latest_commit_ts(), None)
+            .unwrap_err(),
+    );
+    check(m.ram.execute("SELECT * FROM mem0_a").unwrap_err());
     check(
         db.open_cdc_slot("m0_a")
             .unwrap()

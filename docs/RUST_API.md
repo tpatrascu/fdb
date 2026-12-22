@@ -88,7 +88,7 @@ Key behaviors of `Database::open`:
 | `sync_on_commit` | `bool` | `true` | Whether durable WAL commits call `fdatasync`. |
 | `hint_sweeper` | `HintSweeperConfig` | `enabled: true`, `quiet_read_stamping: true`, `sweep_interval_ms: 100`, `max_queue_len: 4096`, `batch_pages_per_tick: 32` | Controls lazy inline quiet-read hint stamping and the background hint-sweeper thread. |
 | `group_commit` | `GroupCommitConfig` | `enabled: true`, `max_delay_us: 0`, `max_batch_size: 64`, `auto_flush_bytes: 1 MiB` | Epoch-based WAL `fdatasync` coalescing when `sync_on_commit` is `true`. |
-| `exec` | `ExecutionConfig` | `memory_limit_bytes: 512 MiB`, `spill_trigger_ratio: 0.75`, `spill_dir: None`, `worker_threads: available_parallelism`, `target_batch_size: 4096`, `cursor_chunk_leaves: 64`, `spine_mem_budget_bytes: 32 MiB`, `view_checkpoint_delta_bytes: 64 MiB` | Parallel pipeline workers, scan batching, memory limits, and spill configuration. |
+| `exec` | `ExecutionConfig` | `memory_limit_bytes: 512 MiB`, `spill_trigger_ratio: 0.75`, `spill_dir: None`, `worker_threads: available_parallelism`, `target_batch_size: 4096`, `cursor_chunk_leaves: 64`, `spine_mem_budget_bytes: 32 MiB`, `view_checkpoint_delta_bytes: 64 MiB`, `in_memory_view_budget_bytes: 256 MiB`, `in_memory_view_default_limit_bytes: 64 MiB` | Parallel pipeline workers, scan batching, memory limits, and spill configuration. |
 
 Logical CDC settings (`CdcConfig`) are stored internally in `CatalogData` rather than `DbConfig` — inspect and mutate them via `Database::cdc_config()`, `Database::set_cdc_config(...)`, `Database::update_cdc_config(...)`, `Database::set_table_cdc_retention(...)`, `Database::set_view_cdc_retention(...)`, or SQL DDL (`ALTER DATABASE SET CDC`, `ALTER TABLE ... ENABLE/DISABLE CDC`, `ALTER TABLE/MATERIALIZED VIEW ... SET CDC RETENTION`). See [CONFIGURATION.md](CONFIGURATION.md) for validation rules and workload tuning guidance.
 
@@ -129,6 +129,8 @@ Logical CDC settings (`CdcConfig`) are stored internally in `CatalogData` rather
 | `cdc` | `CdcStats` | `segments`, `bytes_retained`, `last_commit_ts`, `min_available_commit_ts`, `min_pinned_commit_ts`, `total_batches_appended`, `total_bytes_appended`, `segments_gc_deleted`, `segments_gc_unlink_failures`, `degraded`, `degraded_retryable` ([cdc/mod.rs](../src/cdc/mod.rs)). |
 | `view_recovery` | `ViewRecoveryStats` | What this open did for the views: `restored`, `replayed_frames`, `replayed_bytes`, `replay_steps`, `reseeded_no_checkpoint`, `reseeded_missing_history`, `reseeded_unprojected_wal`, `reseeded_upstream`, `base_scans`, `base_rows` ([view_recovery.rs](../src/db/view_recovery.rs)). |
 | `view_checkpoints` | `ViewCheckpointStats` | Since open: `attempts`, `published`, `failures`, `bytes_written`, `runs_written`, `runs_reused`, `last_background_error`, `deferred_unlinks` ([view_checkpoint.rs](../src/db/view_checkpoint.rs)). |
+| `view_ttl` | `ViewTtlStats` | Views dropped because nobody used them, since open: `expired`, `failures`, `last_expired`, `last_error` ([view_ttl.rs](../src/db/view_ttl.rs)). |
+| `in_memory_views` | `InMemoryViewStats` | `views`, `budget_bytes`, `claimed_bytes` (sum of the limits) and `evictions` since open ([db.rs](../src/db/mod.rs)). |
 
 #### Maintenance APIs ([db.rs](../src/db/mod.rs))
 
@@ -714,6 +716,10 @@ committed snapshot, and arms logical delta recording.
 | Method | Signature | Description |
 | --- | --- | --- |
 | `create_materialized_view` | `(&self, name: &str, sql_query: &str, refresh_mode: ViewRefreshMode) -> Result<Arc<MaterializedView>>` | Parse, optimize, validate, seed, save, and register a spine-backed DBSP materialized view (`Sync` or `Async`). Durable when it returns. |
+| `create_in_memory_view` | `(&self, name: &str, sql_query: &str, refresh_mode: ViewRefreshMode, limit_bytes: Option<usize>) -> Result<Arc<MaterializedView>>` | Like `create_materialized_view`, but the view lives in RAM only and is gone when the database closes. `None` uses the configured default limit. See [In-memory views](SQL.md#in-memory-views). |
+| `view_memory_stats` | `(&self, name: &str) -> Result<ViewMemoryStats>` | `limit_bytes`, `used_bytes`, `peak_bytes`, `state_bytes`, `runs` and `evicted_at` of an in-memory view. Fails with `Error::SqlPlan` for other views. |
+| `set_view_ttl` | `(&self, name: &str, ttl: Option<Duration>) -> Result<()>` | Delete `name` once it has not been used for `ttl` (whole seconds). `None` keeps it. **Expiry deletes the definition too**, and reopening the database starts the TTL again. See [Delete unused views](SQL.md#delete-unused-views). |
+| `view_ttl` | `(&self, name: &str) -> Result<Option<ViewTtl>>` | The `ttl` of `name` and how long it has been `idle`, or `None` if it never expires. Asking is not a use. |
 | `get_view` | `(&self, name: &str) -> Option<Arc<MaterializedView>>` | Look up a registered view by name. |
 | `list_views` | `(&self) -> Vec<String>` | Sorted list of registered view names. |
 | `drop_view` | `(&self, name: &str) -> Result<bool>` | Durably removes `name` and deletes its checkpoint (stopping any `Async` worker outside locks); fails with `Error::SqlExec` if dependent views exist or a CDC slot names the view. |
@@ -726,12 +732,12 @@ committed snapshot, and arms logical delta recording.
 
 ### `MaterializedView` handle API ([view.rs](../src/dbsp/view.rs))
 
-- **Metadata:** `name()`, `view_id()`, `registration_id()`, `refresh_mode()`, `sql_definition()`, `output_columns()`, `output_schema()`, `source_table_ids()`, `source_view_ids()`, `commit_mode()`, `explain_dbsp()`.
-- **Lock-free reads & telemetry:** `snapshot_output() -> SpineSnapshot`, `materialize_rows() -> Result<Vec<Vec<Value>>>`, `last_delta() -> Option<SpineSnapshot>`, `steps() -> u64`, `applied_commit_ts() -> u64`, `last_error() -> Option<String>`, `spine_stats() -> ViewSpineStats`, `wait_for_commit_ts(target_ts, timeout)`, `set_cdc_buffer_limits(max_batches, max_bytes)`.
+- **Metadata:** `name()`, `view_id()`, `registration_id()`, `refresh_mode()`, `sql_definition()`, `storage() -> ViewStorage`, `output_columns()`, `output_schema()`, `source_table_ids()`, `source_view_ids()`, `commit_mode()`, `explain_dbsp()`.
+- **Lock-free reads & telemetry:** `snapshot_output() -> Result<SpineSnapshot>` (fails only for an evicted in-memory view), `materialize_rows() -> Result<Vec<Vec<Value>>>`, `last_delta() -> Option<SpineSnapshot>`, `steps() -> u64`, `applied_commit_ts() -> u64`, `last_error() -> Option<String>`, `spine_stats() -> ViewSpineStats`, `wait_for_commit_ts(target_ts, timeout)`, `set_cdc_buffer_limits(max_batches, max_bytes)`.
 
 Important lifecycle notes verified in [db.rs](../src/db/mod.rs) and [view.rs](../src/dbsp/view.rs):
 
-- **Durable across restarts:** `Database::open` restores every view from its checkpoint and the CDC log. See [Keep views across restarts](DBSP_ZSETS.md#keep-views-across-restarts). `registration_id()` is new in every session, `view_id()` stays. A `SpineSnapshot` or `Arc<MaterializedView>` that outlives the `Database` keeps the directory locked, because it may still read the files. Drop it before opening the same directory again.
+- **Durable across restarts:** `Database::open` restores every view except [in-memory ones](SQL.md#in-memory-views) from its checkpoint and the CDC log. See [Keep views across restarts](DBSP_ZSETS.md#keep-views-across-restarts). `registration_id()` is new in every session, `view_id()` stays. A `SpineSnapshot` or `Arc<MaterializedView>` that outlives the `Database` keeps the directory locked, because it may still read the files. Drop it before opening the same directory again.
 - **Table & view drop protection:** `Database::drop_table` fails with `Error::SqlExec` while any registered view references that table, and `Database::drop_view` fails with `Error::SqlExec` while another view depends on it or a CDC slot names it.
 - **Unique view names:** `create_materialized_view` rejects names that collide with an existing table or materialized view.
 - **Standalone DBSP operators:** You can also drive `ZSet<K>`, `IndexedZSet<K, V>`, `ArrowZSetBatch` (including `ArrowZSetBatch::from_unweighted`), `Delay`, `Integrate`, `Differentiate`, `IncrementalFilter`, `IncrementalMap`, `IncrementalDistinct`, `IncrementalGroupBy`, `IncrementalJoin`, and `ColumnarSpine` directly outside `Database`. See [DBSP_ZSETS.md](DBSP_ZSETS.md).

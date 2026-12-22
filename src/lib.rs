@@ -221,8 +221,8 @@ pub use cdc::{
 };
 pub use db::CdcViewSnapshot;
 pub use db::{
-    Database, DatabaseStats, DbConfig, OwnedTransaction, Transaction, ViewCheckpointStats,
-    ViewEventTime, ViewRecoveryStats, ViewSeedStats,
+    Database, DatabaseStats, DbConfig, InMemoryViewStats, OwnedTransaction, Transaction,
+    ViewCheckpointStats, ViewEventTime, ViewRecoveryStats, ViewSeedStats, ViewTtl, ViewTtlStats,
 };
 pub use dbsp::AbelianGroup;
 pub use dbsp::circuit::{DbspCircuit, ViewSpineStats};
@@ -230,7 +230,7 @@ pub use dbsp::operator::{
     AggSpec, AggValue, Delay, Differentiate, IncrementalDistinct, IncrementalFilter,
     IncrementalGroupBy, IncrementalJoin, IncrementalMap, Integrate,
 };
-pub use dbsp::view::MaterializedView;
+pub use dbsp::view::{MaterializedView, ViewMemoryStats};
 pub use dbsp::zset::{ArrowZSetBatch, IndexedZSet, ZSet};
 pub use error::{Error, RecursionLimitKind, Result};
 pub use exec::telemetry::{
@@ -239,18 +239,19 @@ pub use exec::telemetry::{
 };
 pub use exec::{
     ArrowPaxBatch, AtomicExecutionStats, BoxedOp, BoxedSink, BoxedSource, ColumnPredicate,
-    ColumnarSpine, ColumnarValue, DEFAULT_CURSOR_CHUNK_LEAVES, DEFAULT_MEMORY_LIMIT_BYTES,
-    DEFAULT_SPILL_TRIGGER_RATIO, DEFAULT_SPINE_MEM_BUDGET_BYTES, DEFAULT_TARGET_BATCH_BYTES,
-    DEFAULT_TARGET_BATCH_SIZE, ExecBatch, ExecBatchCoalescer, ExecContext, ExecutionConfig,
-    ExecutionStats, MAX_WORKER_THREADS, MIN_TARGET_BATCH_BYTES, MemoryManager, MemoryReservation,
-    MergeCursor, MergeMode, NumericAggSummary, OpContext, PaxRangeCursor, PaxScanConfig, Pipeline,
+    ColumnarSpine, ColumnarValue, DEFAULT_CURSOR_CHUNK_LEAVES, DEFAULT_IN_MEMORY_VIEW_BUDGET_BYTES,
+    DEFAULT_IN_MEMORY_VIEW_LIMIT_BYTES, DEFAULT_MEMORY_LIMIT_BYTES, DEFAULT_SPILL_TRIGGER_RATIO,
+    DEFAULT_SPINE_MEM_BUDGET_BYTES, DEFAULT_TARGET_BATCH_BYTES, DEFAULT_TARGET_BATCH_SIZE,
+    ExecBatch, ExecBatchCoalescer, ExecContext, ExecutionConfig, ExecutionStats,
+    MAX_WORKER_THREADS, MIN_TARGET_BATCH_BYTES, MemoryManager, MemoryReservation, MergeCursor,
+    MergeMode, NumericAggSummary, OpContext, PaxRangeCursor, PaxScanConfig, Pipeline,
     PipelineBatchIter, PipelineSink, PipelineSource, SpillManager, SpineKeySpec, SpineSnapshot,
     SpineStats, VecExpr, VectorizedOp, aggregate_f64_batches, aggregate_i64_batches,
     execute_pipeline, execute_pipelines,
 };
 pub use mvcc::hint_sweeper::{HintSweepResult, HintSweeperConfig, HintSweeperStats};
 pub use page::DEFAULT_PAGE_SIZE;
-pub use page::meta::ViewRefreshMode;
+pub use page::meta::{ViewRefreshMode, ViewStorage};
 pub use sql::planner::PreparedStatement;
 pub use sql::types::ColumnMeta;
 pub use sql::{CancelToken, ReadOnlyGuard, SqlBatchStream, SqlResult, SqlSession};

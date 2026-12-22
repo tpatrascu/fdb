@@ -125,6 +125,9 @@ fn cmd_summary(db_dir: &Path) -> fdb::Result<()> {
             id.0, floor.micros, floor.cut, floor.sources
         );
     }
+    for (id, secs) in &catalog.view_ttl {
+        println!("View {} TTL {} s", id.0, secs);
+    }
     for entry in &catalog.tables {
         let mut leaf_count = 0usize;
         let mut internal_count = 0usize;

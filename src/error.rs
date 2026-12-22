@@ -41,6 +41,22 @@ pub enum Error {
         requested: usize,
         limit: usize,
     },
+    /// A new in-memory view does not fit its memory limit. Nothing was created.
+    ViewMemoryExceeded {
+        view: String,
+        requested: usize,
+        limit: usize,
+    },
+    /// An in-memory view ran out of memory at `at_commit_ts` and gave up its contents, or did so
+    /// because a view it reads from ran out of memory. It has to be dropped and created again.
+    ViewEvicted {
+        view: String,
+        at_commit_ts: u64,
+        /// The view that ran out of memory.
+        full_view: String,
+        requested: usize,
+        limit: usize,
+    },
     SpillLimitExceeded {
         requested: u64,
         active: u64,
@@ -200,6 +216,24 @@ impl fmt::Display for Error {
             Error::MemoryLimitExceeded { requested, limit } => write!(
                 f,
                 "execution memory limit exceeded (requested {requested} bytes, limit {limit} bytes)"
+            ),
+            Error::ViewMemoryExceeded {
+                view,
+                requested,
+                limit,
+            } => write!(
+                f,
+                "in-memory view '{view}' does not fit its limit (requested {requested} bytes, limit_bytes {limit})"
+            ),
+            Error::ViewEvicted {
+                view,
+                at_commit_ts,
+                full_view,
+                requested,
+                limit,
+            } => write!(
+                f,
+                "in-memory view '{view}' was evicted at commit_ts {at_commit_ts} because view '{full_view}' outgrew its limit (requested {requested} bytes, limit_bytes {limit}); drop it and create it again"
             ),
             Error::SpillLimitExceeded {
                 requested,

@@ -23,7 +23,7 @@ use fdb::{
 
 fn view_snapshot_zset(view: &MaterializedView) -> ZSet<RowTuple> {
     let cancel = AtomicBool::new(false);
-    let snap = view.snapshot_output();
+    let snap = view.snapshot_output().unwrap();
     let mut iter = snap.scan_all(&cancel).unwrap();
     let mut out = ZSet::new();
     while let Some((eb, _)) = iter.next_batch().unwrap() {

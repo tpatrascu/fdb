@@ -107,6 +107,9 @@ pub struct SpineFactory {
     pub max_recursion_rounds: usize,
     pub memory: Arc<MemoryManager>,
     pub spill: Arc<SpillManager>,
+    /// Where [`Self::create_spine`] keeps state, if that differs from `memory` and `spill`,
+    /// which serve all other work.
+    state: Option<StatePlacement>,
     /// Keep live spines in directories below this one instead of the spill namespace. Views do
     /// not use it: a checkpoint writes its own copy.
     pub dir_root: Option<PathBuf>,
@@ -126,6 +129,13 @@ pub struct SpineFactory {
     /// Per-operator test hooks of the circuit this factory belongs to.
     #[cfg(test)]
     pub(crate) test_op_hooks: Option<Arc<TestOpHooks>>,
+}
+
+/// The pool that state must stay in, and the manager that refuses to write it to disk.
+#[derive(Clone)]
+struct StatePlacement {
+    memory: Arc<MemoryManager>,
+    spill: Arc<SpillManager>,
 }
 
 /// A one-shot hook run at the start of the next step of a stateful operator kind, and the
@@ -204,6 +214,7 @@ impl SpineFactory {
         Self {
             memory,
             spill,
+            state: None,
             dir_root: None,
             mem_budget_bytes: mem_budget_bytes.max(1),
             max_recursion_rounds: crate::exec::pipeline::DEFAULT_MAX_RECURSION_ROUNDS,
@@ -217,6 +228,33 @@ impl SpineFactory {
             #[cfg(test)]
             test_op_hooks: None,
         }
+    }
+
+    /// Keep all state in RAM, charged to `pool`. Temporary work of a step still uses this
+    /// factory's own memory and may spill, until [`Self::seal_ram_only`]. That lets a view read
+    /// tables larger than its limit while it is created.
+    pub(crate) fn with_ram_only_state(mut self, pool: Arc<MemoryManager>) -> Self {
+        let spill = SpillManager::refusing(Arc::clone(self.spill.fd_pool()), Arc::clone(&pool));
+        self.state = Some(StatePlacement {
+            memory: pool,
+            spill: Arc::new(spill),
+        });
+        self
+    }
+
+    /// From now on, temporary work uses the pool of the state too and creates no files.
+    pub(crate) fn seal_ram_only(&mut self) {
+        if let Some(state) = &self.state {
+            self.memory = Arc::clone(&state.memory);
+            self.spill = Arc::clone(&state.spill);
+            // The pool is the only limit.
+            self.mem_budget_bytes = state.memory.limit_bytes();
+        }
+    }
+
+    /// Whether temporary work of this factory must stay in RAM.
+    pub(crate) fn is_ram_only(&self) -> bool {
+        self.spill.is_refusing()
     }
 
     /// Run one stateful operator step labelled `label`, through the test hook if armed.
@@ -320,13 +358,19 @@ impl SpineFactory {
                     fd_pool: Arc::clone(self.spill.fd_pool()),
                 }
             }
-            None => SpineBacking::ephemeral(Arc::clone(&self.spill)),
+            None => SpineBacking::ephemeral(Arc::clone(
+                self.state.as_ref().map_or(&self.spill, |s| &s.spill),
+            )),
+        };
+        let (memory, budget) = match &self.state {
+            Some(state) => (&state.memory, state.memory.limit_bytes()),
+            None => (&self.memory, self.mem_budget_bytes),
         };
         let mut spine = ColumnarSpine::new(
             schema,
             key_spec,
-            self.mem_budget_bytes,
-            Arc::clone(&self.memory),
+            budget,
+            Arc::clone(memory),
             backing,
             self.target_batch_size,
             self.global_compactions.clone(),
@@ -388,6 +432,8 @@ impl SpineFactory {
             cursor_chunk_leaves: 64,
             spine_mem_budget_bytes: self.mem_budget_bytes,
             view_checkpoint_delta_bytes: 0,
+            in_memory_view_budget_bytes: 0,
+            in_memory_view_default_limit_bytes: crate::exec::DEFAULT_IN_MEMORY_VIEW_LIMIT_BYTES,
             max_recursion_rounds: self.max_recursion_rounds,
             max_recursion_rows: 0,
             recursive_lazy_build_threshold:
@@ -1061,7 +1107,9 @@ impl DeltaConsolidator {
                 None
             } else {
                 let has_disk = snap.runs().iter().any(|r| matches!(r, SpineRun::OnDisk(_)));
-                let sources = if has_disk || snap.run_count() > 8 || self.memory.should_spill() {
+                let sources = if !self.spine.is_ram_only()
+                    && (has_disk || snap.run_count() > 8 || self.memory.should_spill())
+                {
                     drop(snap);
                     match self.spine.compact_into_single_disk_run(true)? {
                         Some(reader) => vec![MergeRunSource::OnDisk(reader)],
@@ -1107,6 +1155,7 @@ impl DeltaConsolidator {
                 WideRun::OnDisk(r) => wide_disk_runs.push(r),
             }
         }
+        // None in a RAM-only step.
         if wide_disk_runs.len() > 16 {
             let dummy_stats = AtomicExecutionStats::default();
             wide_disk_runs = reduce_sorted_runs(
@@ -1404,6 +1453,19 @@ impl DeltaConsolidator {
                     }
                 }
             }
+        }
+
+        if self.spine.is_ram_only() {
+            let merged = self.spine.merge_runs_in_ram(snap.runs(), false)?;
+            return Ok(match merged {
+                Some(run) => SpineSnapshot::from_runs(
+                    self.schema,
+                    vec![SpineRun::InMemory(run)],
+                    self.memory,
+                    self.target_batch_size,
+                ),
+                None => SpineSnapshot::empty(self.schema, self.memory, self.target_batch_size),
+            });
         }
 
         // If any run has already spilled to disk (or memory pressure is active), delegate to

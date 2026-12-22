@@ -29,7 +29,7 @@ fn snapshot_to_zset(snap: &SpineSnapshot) -> ZSet<RowTuple> {
 }
 
 fn view_snapshot_zset(view: &MaterializedView) -> ZSet<RowTuple> {
-    snapshot_to_zset(&view.snapshot_output())
+    snapshot_to_zset(&view.snapshot_output().unwrap())
 }
 
 fn view_last_delta_zset(view: &MaterializedView) -> ZSet<RowTuple> {

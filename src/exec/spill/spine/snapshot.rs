@@ -36,6 +36,15 @@ impl SpineSnapshot {
         }
     }
 
+    /// The same contents, with the work of reading them charged to `memory`. The runs keep
+    /// their own charges.
+    pub(crate) fn with_memory(mut self, memory: &Arc<MemoryManager>) -> Self {
+        if !Arc::ptr_eq(&self.memory, memory) {
+            self.memory = Arc::clone(memory);
+        }
+        self
+    }
+
     #[inline]
     pub fn schema(&self) -> &SchemaRef {
         &self.schema

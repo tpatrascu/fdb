@@ -17,6 +17,7 @@ pub mod views;
 use std::sync::Arc;
 
 use crate::db::{Database, OwnedTransaction};
+use crate::dbsp::usage::ViewUses;
 use crate::error::{Error, Result};
 use crate::exec::ExecutionStats;
 pub use crate::sql::executor::{CancelToken, ReadOnlyGuard, SqlBatchStream};
@@ -355,6 +356,7 @@ impl SqlSession {
         if let Some(txn) = &mut self.active_txn {
             txn.attach_temp(self.temp.as_ref());
         }
+        let uses = self.use_views(stmt)?;
         let result = crate::stack::charging(Some(memory), || {
             execute_session_plan(
                 &self.db,
@@ -366,6 +368,9 @@ impl SqlSession {
                 &mut self.last_exec_stats,
             )
         });
+        if result.is_err() {
+            uses.discard();
+        }
         if self.active_txn.is_none() && self.temp.as_ref().is_some_and(|s| s.is_empty()) {
             self.temp = None;
         }
@@ -397,7 +402,8 @@ impl SqlSession {
         let memory = self
             .settings
             .effective_memory_manager(self.db.memory_manager(), &self.db.config().exec);
-        crate::stack::charging(Some(memory), || {
+        let uses = self.use_views(stmt)?;
+        let stream = crate::stack::charging(Some(memory), || {
             execute_session_stream(
                 &self.db,
                 self.temp.as_ref(),
@@ -408,7 +414,25 @@ impl SqlSession {
                 params,
                 cancel,
             )
-        })
+        });
+        match stream {
+            Ok(mut stream) => {
+                stream.view_uses = uses;
+                Ok(stream)
+            }
+            Err(err) => {
+                uses.discard();
+                Err(err)
+            }
+        }
+    }
+
+    fn use_views(&self, stmt: &PreparedStatement) -> Result<ViewUses> {
+        if stmt.plan.uses_views() {
+            self.db.use_views(&stmt.view_stamps)
+        } else {
+            Ok(ViewUses::default())
+        }
     }
 }
 

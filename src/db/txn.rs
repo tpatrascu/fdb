@@ -154,7 +154,7 @@ pub(super) struct TxnState {
     /// be a silently wrong Z-set.
     recording_policy: Arc<RecordingPolicy>,
     /// Tables for which at least one mutation skipped buffering its logical delta because
-    /// `!recording_policy.includes(table_id)`. `commit` fails closed with `CdcConsumerRaced`
+    /// `!recording_policy.buffers(table_id)`. `commit` fails closed with `CdcConsumerRaced`
     /// only if one of these tables became watched in the meantime.
     pub(super) dropped_delta_tables: HashSet<TableId>,
     /// Total logical mutations produced by this transaction across all tables (watched or
@@ -200,7 +200,7 @@ impl TxnState {
         if table_id.is_temp() {
             return Ok(());
         }
-        if !self.recording_policy.includes(table_id) {
+        if !self.recording_policy.buffers(table_id) {
             // Nothing can consume logical deltas for `table_id` in this transaction's latched
             // scope, so buffering a second copy of the row is pure overhead. `commit` re-checks
             // the live policy per table and fails closed only if `table_id` gained a consumer.
@@ -543,7 +543,7 @@ impl TxnState {
             .is_none()
             .then(|| db.db.checkpoint_gate.read().unwrap());
         let handle = db.get_table_handle(table_id)?;
-        let capture_old_values = !table_id.is_temp() && self.recording_policy.includes(table_id);
+        let capture_old_values = !table_id.is_temp() && self.recording_policy.buffers(table_id);
         let outcome = self.write_row(db, &handle, row_id, |db, snap| {
             delete_row(db.bp, db.txn_mgr, &handle, row_id, snap, capture_old_values)
         })?;
@@ -932,6 +932,7 @@ impl TxnState {
         }
         drop(_ddl_gate);
         drop(_checkpoint);
+        db.stop_feeding_evicted_views();
         if let Err(payload) = view_outcome {
             resume_unwind(payload);
         }

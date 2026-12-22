@@ -1,9 +1,10 @@
 //! `view-cdc-bench`: what durable materialized view slots cost the commits, the view and the
 //! disk. Compares no slot, one slot and four overlapping slots on one view, then measures a
-//! delta larger than the memory budget and a consumer that never comes back.
+//! delta larger than the memory budget and a consumer that never comes back. Last, compares
+//! in-memory views with durable ones.
 //!
-//! Name any of `steady`, `large` and `abandoned` as arguments to run only those parts. All of them
-//! take about three minutes. Uses a directory of its own under `$TMPDIR`, which has to be on a local disk.
+//! Name any of `steady`, `large`, `abandoned` and `memory` as arguments to run only those parts.
+//! All of them take about four minutes. Uses a directory of its own under `$TMPDIR`, which has to be on a local disk.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -38,6 +39,10 @@ fn run(dir: &Path) -> Result<()> {
     }
     if wanted("abandoned") {
         abandoned(dir)?;
+    }
+    if wanted("memory") {
+        in_memory(dir)?;
+        smallest_limits(dir)?;
     }
     Ok(())
 }
@@ -384,4 +389,157 @@ fn abandoned(dir: &Path) -> Result<()> {
         stats.leased_bytes >> 10,
     );
     Ok(())
+}
+
+const VIEWS: [(&str, &str, i64); 3] = [
+    ("sums", "SELECT k, SUM(v) AS s FROM t GROUP BY k", 1000),
+    (
+        "many sums",
+        "SELECT k, SUM(v) AS s FROM t GROUP BY k",
+        100_000,
+    ),
+    ("copy", "SELECT _k, k, v FROM t", 100_000),
+];
+
+#[derive(Default)]
+struct MemoryRun {
+    elapsed: Duration,
+    p50: Duration,
+    p99: Duration,
+    max: Duration,
+    caught_up: Duration,
+    wal_bytes: u64,
+    cdc_bytes: u64,
+    state: usize,
+    peak: usize,
+}
+
+/// Commits of 10 changed rows on a table of `keys` rows, without WAL syncs, which would hide the
+/// cost of the views.
+fn in_memory(dir: &Path) -> Result<()> {
+    const COMMITS: usize = 10_000;
+    println!("\n## In-memory views, {COMMITS} commits, median of {ROUNDS} rounds\n");
+    println!(
+        "| view | rows | storage | mode | commits/s | p50 µs | p99 µs | max ms | applied after ms | \
+         WAL MiB | CDC MiB | state MiB | peak MiB |"
+    );
+    println!("|{}", " --- |".repeat(13));
+    for (name, sql, keys) in VIEWS {
+        let mut runs: Vec<Vec<MemoryRun>> = (0..5).map(|_| Vec::new()).collect();
+        for round in 0..ROUNDS {
+            for i in 0..5 {
+                let case = (i + round) % 5;
+                runs[case].push(in_memory_run(dir, sql, keys, case, 200, COMMITS)?);
+            }
+        }
+        for (case, mut runs) in runs.into_iter().enumerate() {
+            runs.sort_by_key(|r| r.elapsed);
+            let r = &runs[ROUNDS / 2];
+            let mib = |bytes: usize| bytes as f64 / (1 << 20) as f64;
+            println!(
+                "| {name} | {keys} | {} | {} | {:.0} | {:.1} | {:.1} | {:.1} | {:.1} | {:.1} | {:.1} | {:.1} | {:.1} |",
+                ["no view", "durable", "durable", "in memory", "in memory"][case],
+                ["", "sync", "async", "sync", "async"][case],
+                COMMITS as f64 / r.elapsed.as_secs_f64(),
+                r.p50.as_nanos() as f64 / 1e3,
+                r.p99.as_nanos() as f64 / 1e3,
+                r.max.as_secs_f64() * 1e3,
+                r.caught_up.as_secs_f64() * 1e3,
+                mib(r.wal_bytes as usize),
+                mib(r.cdc_bytes as usize),
+                mib(r.state),
+                mib(r.peak),
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Which limits are enough. A larger one than needed costs nothing but budget.
+fn smallest_limits(dir: &Path) -> Result<()> {
+    println!("\n## In-memory views, 5000 commits, by `limit_bytes`\n");
+    println!("| view | rows | limit MiB | result | state MiB | peak MiB | max ms |");
+    println!("|{}", " --- |".repeat(7));
+    for (name, sql, keys) in VIEWS {
+        for limit in [1, 8, 16, 32, 48, 64, 96, 128] {
+            let mib = |bytes: usize| bytes as f64 / (1 << 20) as f64;
+            let (result, r) = match in_memory_run(dir, sql, keys, 3, limit, 5000) {
+                Ok(r) => ("enough", r),
+                Err(Error::ViewMemoryExceeded { .. }) => ("not created", MemoryRun::default()),
+                Err(Error::ViewEvicted { .. }) => ("evicted", MemoryRun::default()),
+                Err(err) => return Err(err),
+            };
+            println!(
+                "| {name} | {keys} | {limit} | {result} | {:.1} | {:.1} | {:.1} |",
+                mib(r.state),
+                mib(r.peak),
+                r.max.as_secs_f64() * 1e3
+            );
+        }
+    }
+    Ok(())
+}
+
+fn in_memory_run(
+    dir: &Path,
+    sql: &str,
+    keys: i64,
+    case: usize,
+    limit_mib: usize,
+    commits: usize,
+) -> Result<MemoryRun> {
+    let dir = fresh(dir, "memory");
+    let config = DbConfig {
+        sync_on_commit: false,
+        ..DbConfig::default()
+    };
+    let db = Database::open(&dir, config)?;
+    let t = db.create_table("t", columns(&["_k", "k", "v"]))?;
+    let mut rows = Vec::with_capacity(keys as usize);
+    for chunk in (0..keys).collect::<Vec<_>>().chunks(10_000) {
+        let mut txn = db.begin_txn();
+        for &k in chunk {
+            rows.push(txn.insert(t, vec![Value::Int64(k), Value::Int64(k), Value::Int64(1)])?);
+        }
+        txn.commit()?;
+    }
+    let mode = [ViewRefreshMode::Sync, ViewRefreshMode::Async][(case + 1) % 2];
+    match case {
+        0 => {}
+        1 | 2 => _ = db.create_materialized_view("v", sql, mode)?,
+        _ => _ = db.create_in_memory_view("v", sql, mode, Some(limit_mib << 20))?,
+    }
+    let before = db.stats();
+    let mut latency = Vec::with_capacity(commits);
+    let start = Instant::now();
+    for i in 0..commits {
+        let mut txn = db.begin_txn();
+        for j in 0..10 {
+            let k = (i * 10 + j) as i64 * 7919 % keys;
+            txn.update(t, rows[k as usize], &[(2, Value::Int64(i as i64))])?;
+        }
+        let at = Instant::now();
+        txn.commit()?;
+        latency.push(at.elapsed());
+    }
+    let elapsed = start.elapsed();
+    let end = Instant::now();
+    if case > 0 {
+        db.wait_for_view_commit_ts("v", db.latest_commit_ts(), None)?;
+    }
+    let caught_up = end.elapsed();
+    let after = db.stats();
+    let memory = (case > 2).then(|| db.view_memory_stats("v")).transpose()?;
+    latency.sort_unstable();
+    Ok(MemoryRun {
+        elapsed,
+        p50: latency[commits / 2],
+        p99: latency[commits * 99 / 100],
+        max: latency[commits - 1],
+        caught_up,
+        wal_bytes: after.wal.bytes_written - before.wal.bytes_written,
+        cdc_bytes: after.cdc.total_bytes_appended - before.cdc.total_bytes_appended,
+        state: memory.map_or(0, |m| m.state_bytes),
+        peak: memory.map_or(0, |m| m.peak_bytes),
+    })
 }

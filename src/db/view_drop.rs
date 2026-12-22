@@ -1,0 +1,300 @@
+//! Writing the catalog and dropping views without a `Database`, for the thread that drops
+//! unused views. That thread cannot hold the `Database`, which has to stop and join it.
+
+use super::*;
+
+/// How the next catalog image differs from the live catalog.
+#[derive(Default)]
+pub(super) struct CatalogChange<'a> {
+    /// Drop a live table and its indexes.
+    pub(super) excluding_table: Option<TableId>,
+    pub(super) excluding_index: Option<IndexId>,
+    /// Each replaces the live entry with the same ID and is always included.
+    pub(super) extra_tables: &'a [Arc<TableHandle>],
+    pub(super) extra_indexes: &'a [Arc<IndexHandle>],
+    pub(super) added_view: Option<&'a ViewCatalogEntry>,
+    pub(super) removed_view: Option<ViewId>,
+    pub(super) cdc_config: Option<&'a CdcConfig>,
+    /// The new TTL of one view, `None` for no TTL.
+    pub(super) view_ttl: Option<(ViewId, Option<u32>)>,
+}
+
+#[derive(Clone)]
+pub(super) struct CatalogWriter {
+    pub(super) catalog: Arc<RwLock<CatalogState>>,
+    pub(super) persist_lock: Arc<Mutex<()>>,
+    pub(super) wal: Arc<WalManager>,
+    pub(super) bp: Arc<BufferPool>,
+    pub(super) page_size: usize,
+}
+
+impl CatalogWriter {
+    /// Serialize the catalog as it will be after `change`.
+    ///
+    /// An entry in `extra_tables` / `extra_indexes` **replaces** the live entry with the same
+    /// id, which is how a schema change validates its own prospective image. Replacing rather
+    /// than filtering also keeps this function from touching the live handle's schema lock,
+    /// which its caller may already hold.
+    pub(super) fn page(&self, change: &CatalogChange<'_>) -> Result<PageBuf> {
+        let cat_data = {
+            let cat = self.catalog.read().unwrap();
+            let mut tables = Vec::with_capacity(cat.tables_by_id.len() + change.extra_tables.len());
+            for handle in cat
+                .tables_by_id
+                .values()
+                .filter(|h| {
+                    Some(h.table_id) != change.excluding_table
+                        && !change.extra_tables.iter().any(|e| e.table_id == h.table_id)
+                })
+                .chain(change.extra_tables)
+            {
+                tables.push(TableCatalogEntry {
+                    schema: handle.schema_snapshot(),
+                    root_page_id: handle.root_page(),
+                    next_row_id: RowId(handle.next_row_id.load(AtomicOrdering::Acquire)),
+                    avg_varlen_budget: handle.avg_varlen_budget,
+                });
+            }
+            tables.sort_by_key(|e| e.schema.table_id.0);
+
+            let mut indexes =
+                Vec::with_capacity(cat.indexes_by_id.len() + change.extra_indexes.len());
+            for handle in cat
+                .indexes_by_id
+                .values()
+                .filter(|h| {
+                    Some(h.table_id()) != change.excluding_table
+                        && Some(h.index_id()) != change.excluding_index
+                        && !change
+                            .extra_indexes
+                            .iter()
+                            .any(|e| e.index_id() == h.index_id())
+                })
+                .chain(change.extra_indexes)
+            {
+                indexes.push(IndexCatalogEntry {
+                    def: handle.def.clone(),
+                    root_page_id: handle.root_page(),
+                });
+            }
+            indexes.sort_by_key(|e| e.def.index_id.0);
+            let mut views: Vec<ViewCatalogEntry> = cat
+                .views_catalog
+                .iter()
+                .filter(|v| Some(v.view_id) != change.removed_view)
+                .chain(change.added_view)
+                .cloned()
+                .collect();
+            views.sort_by_key(|e| e.view_id.0);
+            let mut cdc_config = change
+                .cdc_config
+                .cloned()
+                .unwrap_or_else(|| cat.cdc_config.clone());
+            if let Some(tid) = change.excluding_table {
+                cdc_config.remove_table(tid);
+            }
+            if let Some(vid) = change.removed_view {
+                cdc_config.remove_view(vid);
+            }
+            // A queued DROP still enforces the floor until the log sync
+            // completes, but no subsequent image can revive the entry.
+            let mut event_time = cat.event_time.clone();
+            event_time.retain(|id, _| views.iter().any(|v| v.view_id == *id));
+            let mut view_ttl = cat.view_ttl.clone();
+            match change.view_ttl {
+                Some((id, Some(secs))) => _ = view_ttl.insert(id, secs),
+                Some((id, None)) => _ = view_ttl.remove(&id),
+                None => {}
+            }
+            view_ttl.retain(|id, _| views.iter().any(|v| v.view_id == *id));
+            CatalogData {
+                tables,
+                indexes,
+                views,
+                next_view_id: cat.next_view_id,
+                cdc_config,
+                event_time,
+                view_ttl,
+                lsn: Lsn::ZERO,
+            }
+        };
+        let mut buf = PageBuf::new(self.page_size);
+        buf.with_mut(|b| cat_data.write_to(b))?;
+        Ok(buf)
+    }
+
+    /// Queue a serialized catalog image without auto-spilling the WAL. An ordinary append may
+    /// fail after queuing its record, so reclaiming staged pages on that error would leave a
+    /// future flush able to publish a catalog referencing those freed pages. Publish first and
+    /// report any I/O failure from [`Self::install_logged`] as an uncertain outcome.
+    pub(super) fn log(&self, buf: &PageBuf) -> Result<Lsn> {
+        self.wal.append_buffered(
+            TxnId::NONE,
+            WalRecord::PageImage {
+                page_id: PageId::CATALOG,
+                image: buf.as_slice().to_vec(),
+            },
+        )
+    }
+
+    /// Install a logged catalog image into the buffer pool and make its frame durable. Any
+    /// error here is an *uncertain* outcome: the image is already in the log, so recovery may
+    /// still install it and the caller must keep its publication.
+    pub(super) fn install_logged(&self, buf: PageBuf, lsn: Lsn) -> Result<()> {
+        self.install_page(buf, lsn)?;
+        self.wal.flush_up_to(lsn)
+    }
+
+    pub(super) fn install_page(&self, mut buf: PageBuf, lsn: Lsn) -> Result<()> {
+        buf.with_mut(|b| {
+            PageHeader::write_lsn(b, lsn);
+            stamp_page_checksum(b);
+        });
+        self.bp.replace_page(PageId::CATALOG, buf, lsn)
+    }
+}
+
+/// A catalog image and where the log has it.
+type LoggedImage = (PageBuf, Lsn);
+
+/// A view that is cancelled and out of the durable catalog, but still registered.
+pub(super) struct PendingViewDrop {
+    pub(super) view: Arc<MaterializedView>,
+    /// The catalog image without the view, and whether it reached the page and the log. The
+    /// drop happens either way. `None` for an in-memory view, which the catalog never had.
+    logged: Option<(Lsn, Result<()>)>,
+}
+
+/// What dropping a view needs. Shared by `DROP MATERIALIZED VIEW` and the expiry thread.
+pub(super) struct ViewDropper {
+    pub(super) writer: CatalogWriter,
+    pub(super) views: Arc<ViewRegistry>,
+    pub(super) cdc: Arc<CdcLog>,
+    pub(super) checkpoint_gate: Arc<RwLock<()>>,
+    pub(super) commit_ddl_gate: Arc<RwLock<()>>,
+    pub(super) view_checkpoints: Arc<ViewCheckpointer>,
+    pub(super) published_frontier: Arc<Mutex<u64>>,
+    pub(super) published_frontier_cv: Arc<Condvar>,
+}
+
+impl ViewDropper {
+    /// Commit to dropping `name`. `None` if there is no such view or it is being dropped.
+    ///
+    /// The catalog without the view is queued in the WAL before anything else changes, under
+    /// the same registry lock. If that fails, nothing has happened. Once it is queued, recovery
+    /// may apply it, so the drop goes through whatever happens next.
+    pub(super) fn begin(&self, name: &str) -> Result<Option<PendingViewDrop>> {
+        let _checkpoint = self.checkpoint_gate.read().unwrap();
+        let _persist = self.writer.persist_lock.lock().unwrap();
+        let logged = self.views.begin_drop(name, |view| self.log_drop(view))?;
+        Ok(self.install(logged))
+    }
+
+    /// [`Self::begin`] for a view that nobody uses. `None` if the view is in use, not past its
+    /// TTL, read by another view or a durable slot, or gone.
+    pub(super) fn begin_expiry(
+        &self,
+        view: &Arc<MaterializedView>,
+    ) -> Result<Option<PendingViewDrop>> {
+        let _checkpoint = self.checkpoint_gate.read().unwrap();
+        let _persist = self.writer.persist_lock.lock().unwrap();
+        let logged = self.views.begin_expiry(
+            view,
+            || !self.cdc.references_view(view.view_id()),
+            |view| self.log_drop(view),
+        )?;
+        Ok(self.install(logged))
+    }
+
+    fn log_drop(&self, view: &Arc<MaterializedView>) -> Result<Option<LoggedImage>> {
+        let id = view.view_id();
+        if id.is_in_memory() {
+            return Ok(None);
+        }
+        if self.cdc.references_view(id) {
+            return Err(Error::SqlExec(format!(
+                "drop CDC slots for view '{}' first",
+                view.name()
+            )));
+        }
+        let image = self.writer.page(&CatalogChange {
+            removed_view: Some(id),
+            ..CatalogChange::default()
+        })?;
+        let lsn = self.writer.log(&image)?;
+        let mut cat = self.writer.catalog.write().unwrap();
+        cat.views_catalog.retain(|e| e.view_id != id);
+        cat.cdc_config.remove_view(id);
+        cat.view_ttl.remove(&id);
+        Ok(Some((image, lsn)))
+    }
+
+    fn install(
+        &self,
+        logged: Option<(Arc<MaterializedView>, Option<LoggedImage>)>,
+    ) -> Option<PendingViewDrop> {
+        logged.map(|(view, image)| PendingViewDrop {
+            view,
+            logged: image.map(|(image, lsn)| (lsn, self.writer.install_logged(image, lsn))),
+        })
+    }
+
+    pub(super) fn finish(&self, pending: PendingViewDrop) -> Result<bool> {
+        let PendingViewDrop {
+            view: target,
+            logged,
+        } = pending;
+        // Phase 1: unregister under `checkpoint_gate.read() -> commit_ddl_gate.write()`.
+        let removed = {
+            let _checkpoint = self.checkpoint_gate.read().unwrap();
+            let _commit_order = self.commit_ddl_gate.write().unwrap();
+            self.views.finish_drop(&target)?
+        };
+        let Some(view) = removed else {
+            return Ok(false);
+        };
+        view.mark_dropped_and_close_cdc();
+        self.wake_view_barriers();
+        // Join any background async worker BEFORE releasing pins so an exiting worker cannot
+        // call `update_view_watermark` afterwards and resurrect recording for a dropped view.
+        view.stop_and_join_async_worker(&self.cdc);
+        // Phase 2: until the drop is certain to survive a crash, a reopen may bring the view back
+        // and need its files and base CDC history. An error here leaves both in place.
+        if let Some((lsn, installed)) = logged {
+            installed.and_then(|()| self.writer.wal.sync_up_to(lsn))?;
+        }
+        // Phase 3: release pins and persist cleared coverage floors under
+        // `checkpoint_gate.read() -> commit_ddl_gate.write() -> view_checkpoints.publish`.
+        let released = {
+            let _checkpoint = self.checkpoint_gate.read().unwrap();
+            let _commit_order = self.commit_ddl_gate.write().unwrap();
+            let _publish = self.view_checkpoints.lock_publish();
+            let cfg = self.writer.catalog.read().unwrap().cdc_config.clone();
+            self.cdc.apply_config(cfg);
+            self.writer
+                .catalog
+                .write()
+                .unwrap()
+                .event_time
+                .remove(&view.view_id());
+            self.cdc.release_view(view.view_id())
+        };
+        // Phase 4: reclaim sealed segments owned solely by newly disabled tables off-gate.
+        if released.is_ok() {
+            let _ = self.cdc.collect_garbage();
+        }
+        if let Some(store) = view.store() {
+            store.destroy();
+        }
+        Ok(true)
+    }
+
+    /// Wake synchronous view barriers so they observe a dropped view.
+    pub(super) fn wake_view_barriers(&self) {
+        let _frontier = self
+            .published_frontier
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        self.published_frontier_cv.notify_all();
+    }
+}

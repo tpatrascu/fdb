@@ -7,7 +7,7 @@ use std::io::Read;
 use std::ops::Range;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering as AtomicOrdering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering as AtomicOrdering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock};
 use std::time::{Duration, Instant};
 
@@ -31,14 +31,14 @@ use crate::dbsp::circuit::{
 };
 use crate::dbsp::ops::SpineFactory;
 use crate::dbsp::view::{
-    MaterializedView, RetiredViewResources, ViewCdcSubscription, ViewRegistry,
+    MaterializedView, RetiredViewResources, ViewCdcSubscription, ViewMemoryStats, ViewRegistry,
     build_burst_table_deltas, cdc_burst_byte_cap, count_cdc_batch_rows,
     estimate_burst_concat_bytes, park_async_view_worker,
 };
 use crate::error::{Error, Result};
 use crate::exec::batch::ExecBatch;
 use crate::exec::pipeline::ExecThreadPool;
-use crate::exec::spill::{ReservationKind, RunFdPool, SpineSnapshot};
+use crate::exec::spill::{ReservationKind, RunFdPool, SpineSnapshot, ViewMemoryBudget};
 use crate::exec::{
     ArrowPaxBatch, AtomicExecutionStats, ExecutionConfig, MemoryManager, OwnedPaxCursor,
     PaxCursorTable, PaxRangeCursor, PaxScanConfig, SpillManager,
@@ -61,7 +61,7 @@ use crate::mvcc::txn::{Snapshot, TxnManager};
 use crate::page::btree_internal::BTreeInternalRef;
 use crate::page::meta::{
     CatalogData, EventTimeFloor, IndexCatalogEntry, MetaPageData, TableCatalogEntry,
-    ViewCatalogEntry, ViewRefreshMode,
+    ViewCatalogEntry, ViewOptions, ViewRefreshMode,
 };
 use crate::page::pax_leaf::{DEFAULT_AVG_VARLEN_BUDGET, PaxLeafRef};
 use crate::page::{
@@ -183,6 +183,20 @@ pub struct DatabaseStats {
     pub view_seeds: ViewSeedStats,
     pub view_recovery: ViewRecoveryStats,
     pub view_checkpoints: ViewCheckpointStats,
+    pub view_ttl: ViewTtlStats,
+    pub in_memory_views: InMemoryViewStats,
+}
+
+/// All in-memory views of a database.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct InMemoryViewStats {
+    pub views: usize,
+    /// `exec.in_memory_view_budget_bytes`.
+    pub budget_bytes: usize,
+    /// Sum of the limits of the views, including dropped ones that a reader still holds.
+    pub claimed_bytes: usize,
+    /// Views that ran out of memory since the database was opened.
+    pub evictions: u64,
 }
 
 struct CommitPublishState {
@@ -203,6 +217,8 @@ struct CatalogState {
     /// its registration, right after the catalog image that says so was queued in the WAL.
     views_catalog: Vec<ViewCatalogEntry>,
     event_time: BTreeMap<ViewId, EventTimeFloor>,
+    /// Seconds after which each durable view that has a TTL expires unused.
+    view_ttl: BTreeMap<ViewId, u32>,
     /// Persisted internal CDC configuration stored inside `CatalogData` (Page 1).
     cdc_config: CdcConfig,
 }
@@ -234,8 +250,8 @@ pub struct Database {
     /// Helper threads shared by every query's parallel stages. Joined by `Drop`.
     exec_pool: Arc<ExecThreadPool>,
     txn_mgr: Arc<TxnManager>,
-    catalog: RwLock<CatalogState>,
-    catalog_persist_lock: Mutex<()>,
+    catalog: Arc<RwLock<CatalogState>>,
+    catalog_persist_lock: Arc<Mutex<()>>,
     checkpoint_gate: Arc<RwLock<()>>,
     /// Shared read lock held by concurrent commits; exclusive write lock held by DDL and view
     /// registration/drop to drain in-flight commits cleanly.
@@ -253,9 +269,15 @@ pub struct Database {
     /// then `published_frontier`) and read by view barriers without the sequencer lock, so a
     /// barrier never waits behind an in-progress Stage 3.
     published_frontier: Arc<Mutex<u64>>,
-    published_frontier_cv: Condvar,
+    published_frontier_cv: Arc<Condvar>,
     views: Arc<ViewRegistry>,
     view_checkpoints: Arc<ViewCheckpointer>,
+    view_dropper: Arc<ViewDropper>,
+    view_ttl: Arc<ViewTtlSweeper>,
+    view_memory: Arc<ViewMemoryBudget>,
+    next_in_memory_view_id: AtomicU32,
+    /// Evictions whose views no longer get the changes of transactions.
+    handled_evictions: AtomicU64,
     view_recovery: Mutex<ViewRecoveryStats>,
     spine_compactions: Arc<AtomicU64>,
     /// Sampled column statistics per table (ENG-6), keyed by schema version, structure
@@ -324,6 +346,8 @@ pub struct Database {
 
 impl Drop for Database {
     fn drop(&mut self) {
+        // First, because an expiry in progress needs everything below.
+        self.view_ttl.stop();
         self.cdc.close();
         for v in self.views.views_in_order() {
             if let Some(e) = v.epoch() {
@@ -334,7 +358,7 @@ impl Drop for Database {
         // Cancels every view, which also ends a checkpoint being written.
         self.views.stop_all_async_workers(&self.cdc);
         self.view_checkpoints.stop();
-        self.wake_view_barriers();
+        self.view_dropper.wake_view_barriers();
         self.exec_pool.shutdown();
     }
 }
@@ -442,6 +466,9 @@ impl Database {
         acquire_directory_lock(&directory_lock)?;
 
         let memory_mgr = Arc::new(MemoryManager::from_config(&config.exec));
+        let view_memory = Arc::new(ViewMemoryBudget::new(
+            config.exec.in_memory_view_budget_bytes,
+        ));
         let spill_mgr = Arc::new(SpillManager::open_for_database(
             &dir,
             config.exec.spill_dir.as_deref(),
@@ -682,6 +709,42 @@ impl Database {
         let exec_pool = Arc::new(ExecThreadPool::new(config.exec.worker_threads));
 
         let has_age_retention = catalog_data.cdc_config.has_age_retention();
+        let has_view_ttl = !catalog_data.view_ttl.is_empty();
+        let catalog = Arc::new(RwLock::new(CatalogState {
+            next_table_id: max_tid.max(1),
+            next_index_id: max_iid.max(1),
+            next_view_id: max_vid.max(1),
+            incomplete_drop: None,
+            tables_by_id,
+            table_ids_by_name,
+            indexes_by_id,
+            index_ids_by_name,
+            table_indexes,
+            views_catalog: catalog_data.views,
+            event_time: catalog_data.event_time,
+            view_ttl: catalog_data.view_ttl,
+            cdc_config: catalog_data.cdc_config,
+        }));
+        let catalog_persist_lock = Arc::new(Mutex::new(()));
+        let published_frontier = Arc::new(Mutex::new(committed_head));
+        let published_frontier_cv = Arc::new(Condvar::new());
+        let view_dropper = Arc::new(ViewDropper {
+            writer: CatalogWriter {
+                catalog: Arc::clone(&catalog),
+                persist_lock: Arc::clone(&catalog_persist_lock),
+                wal: Arc::clone(&wal),
+                bp: Arc::clone(&bp),
+                page_size: config.page_size,
+            },
+            views: Arc::clone(&views),
+            cdc: Arc::clone(&cdc),
+            checkpoint_gate: Arc::clone(&checkpoint_gate),
+            commit_ddl_gate: Arc::clone(&commit_ddl_gate),
+            view_checkpoints: Arc::clone(&view_checkpoints),
+            published_frontier: Arc::clone(&published_frontier),
+            published_frontier_cv: Arc::clone(&published_frontier_cv),
+        });
+        let view_ttl = Arc::new(ViewTtlSweeper::new(Arc::clone(&view_dropper)));
         let db = Self {
             hint_sweeper,
             dir,
@@ -694,21 +757,8 @@ impl Database {
             spill_mgr,
             exec_pool,
             txn_mgr,
-            catalog: RwLock::new(CatalogState {
-                next_table_id: max_tid.max(1),
-                next_index_id: max_iid.max(1),
-                next_view_id: max_vid.max(1),
-                incomplete_drop: None,
-                tables_by_id,
-                table_ids_by_name,
-                indexes_by_id,
-                index_ids_by_name,
-                table_indexes,
-                views_catalog: catalog_data.views,
-                event_time: catalog_data.event_time,
-                cdc_config: catalog_data.cdc_config,
-            }),
-            catalog_persist_lock: Mutex::new(()),
+            catalog,
+            catalog_persist_lock,
             checkpoint_gate,
             commit_ddl_gate,
             seed_admission: Mutex::new(SeedAdmission::default()),
@@ -717,10 +767,15 @@ impl Database {
             commit_assign_lock: Mutex::new(()),
             commit_publish_state: Mutex::new(CommitPublishState { next_publish_ts }),
             commit_publish_cv: Condvar::new(),
-            published_frontier: Arc::new(Mutex::new(committed_head)),
-            published_frontier_cv: Condvar::new(),
+            published_frontier,
+            published_frontier_cv,
             views,
             view_checkpoints,
+            view_dropper,
+            view_ttl,
+            view_memory,
+            next_in_memory_view_id: AtomicU32::new(crate::types::TEMP_ID_BIT),
+            handled_evictions: AtomicU64::new(0),
             view_recovery: Mutex::default(),
             spine_compactions: Arc::new(AtomicU64::new(0)),
             column_stats_cache: Mutex::default(),
@@ -762,6 +817,13 @@ impl Database {
         db.recover_views()?;
         if has_age_retention {
             db.view_checkpoints.ensure_running()?;
+        }
+        if has_view_ttl {
+            // Recovery is not idle time.
+            for view in db.views.views_in_order() {
+                view.usage().touch();
+            }
+            db.view_ttl.ensure_running()?;
         }
         // Now that view recovery has replaced provisional `0` pins with real checkpoint cuts,
         // enforce configured age/byte retention and disabled-table reclamation eagerly on open
@@ -829,15 +891,6 @@ impl Database {
             *frontier = published;
             self.published_frontier_cv.notify_all();
         }
-    }
-
-    /// Wake synchronous view barriers so they observe a dropped view.
-    fn wake_view_barriers(&self) {
-        let _frontier = self
-            .published_frontier
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        self.published_frontier_cv.notify_all();
     }
 
     pub fn hint_sweeper_stats(&self) -> HintSweeperStats {
@@ -953,6 +1006,34 @@ impl Database {
             view_seeds: *self.view_seeds.lock().unwrap(),
             view_recovery: *self.view_recovery.lock().unwrap(),
             view_checkpoints: self.view_checkpoints.stats(),
+            view_ttl: self.view_ttl.stats(),
+            in_memory_views: InMemoryViewStats {
+                views: self
+                    .views
+                    .views_in_order()
+                    .iter()
+                    .filter(|v| v.is_in_memory())
+                    .count(),
+                budget_bytes: self.view_memory.total(),
+                claimed_bytes: self.view_memory.claimed(),
+                evictions: self.view_memory.evictions.load(AtomicOrdering::Relaxed),
+            },
+        }
+    }
+
+    /// Transactions need not keep their changes for a view that was evicted. Called after a
+    /// commit has released its locks, which costs one comparison if nothing was evicted.
+    fn stop_feeding_evicted_views(&self) {
+        let evictions = self.view_memory.evictions.load(AtomicOrdering::Acquire);
+        if self.handled_evictions.load(AtomicOrdering::Acquire) < evictions
+            && self
+                .handled_evictions
+                .fetch_max(evictions, AtomicOrdering::AcqRel)
+                < evictions
+        {
+            for id in self.views.gone_sync_views() {
+                self.cdc.stop_feeding_view(id);
+            }
         }
     }
 }
@@ -1096,9 +1177,14 @@ pub use view_replication::CdcViewSnapshot;
 mod view_recovery;
 pub use view_recovery::ViewRecoveryStats;
 mod event_time;
+mod view_drop;
+mod view_ttl;
 mod views;
 use commit::*;
 pub use event_time::ViewEventTime;
+use view_drop::{CatalogChange, CatalogWriter, ViewDropper};
+use view_ttl::ViewTtlSweeper;
+pub use view_ttl::{ViewTtl, ViewTtlStats};
 mod txn;
 pub(crate) use txn::OwnedIndexScan;
 use txn::TxnState;

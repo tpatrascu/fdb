@@ -969,7 +969,7 @@ fn a_snapshot_of_restored_runs_outlives_replacement_and_drop() {
     for drop_view in [false, true] {
         let mut s = open(&dir);
         let view = s.db().get_view("l").unwrap();
-        let snapshot = view.snapshot_output();
+        let snapshot = view.snapshot_output().unwrap();
         let views = dir.join(format!("views/v_{}", view.view_id().0));
         let rows = view.materialize_rows().unwrap().len();
         drop(view);

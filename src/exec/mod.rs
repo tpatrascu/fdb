@@ -81,6 +81,16 @@ pub const DEFAULT_SPINE_MEM_BUDGET_BYTES: usize = 32 * 1024 * 1024;
 /// Default amount of new CDC data between background checkpoints of materialized views (64 MiB).
 pub const DEFAULT_VIEW_CHECKPOINT_DELTA_BYTES: u64 = 64 * 1024 * 1024;
 
+/// Default bound on the sum of the limits of all in-memory views (256 MiB).
+pub const DEFAULT_IN_MEMORY_VIEW_BUDGET_BYTES: usize = 256 * 1024 * 1024;
+
+/// Default limit of an in-memory view that names none (64 MiB).
+pub const DEFAULT_IN_MEMORY_VIEW_LIMIT_BYTES: usize = 64 * 1024 * 1024;
+
+/// Limits an in-memory view can have. One run addresses its keys with 32-bit offsets.
+pub(crate) const IN_MEMORY_VIEW_LIMIT_RANGE: std::ops::RangeInclusive<usize> =
+    1024 * 1024..=u32::MAX as usize;
+
 /// Maximum allowed parallel pipeline worker threads per query execution.
 pub const MAX_WORKER_THREADS: usize = 256;
 
@@ -122,6 +132,11 @@ pub struct ExecutionConfig {
     /// trigger off. Explicit and database checkpoints, and the first one of a new view, still
     /// run.
     pub view_checkpoint_delta_bytes: u64,
+    /// Bound on the sum of the limits of all in-memory views (default: 256 MiB). It comes on
+    /// top of `memory_limit_bytes`. Zero turns in-memory views off.
+    pub in_memory_view_budget_bytes: usize,
+    /// Limit of an in-memory view created without `limit_bytes` (default: 64 MiB).
+    pub in_memory_view_default_limit_bytes: usize,
 }
 
 impl Default for ExecutionConfig {
@@ -144,6 +159,8 @@ impl Default for ExecutionConfig {
             cursor_chunk_leaves: DEFAULT_CURSOR_CHUNK_LEAVES,
             spine_mem_budget_bytes: DEFAULT_SPINE_MEM_BUDGET_BYTES,
             view_checkpoint_delta_bytes: DEFAULT_VIEW_CHECKPOINT_DELTA_BYTES,
+            in_memory_view_budget_bytes: DEFAULT_IN_MEMORY_VIEW_BUDGET_BYTES,
+            in_memory_view_default_limit_bytes: DEFAULT_IN_MEMORY_VIEW_LIMIT_BYTES,
         }
     }
 }
@@ -201,6 +218,14 @@ impl ExecutionConfig {
             return Err(Error::InvalidConfig(format!(
                 "exec.target_batch_bytes must be >= {MIN_TARGET_BATCH_BYTES}, got {}",
                 self.target_batch_bytes
+            )));
+        }
+        if !IN_MEMORY_VIEW_LIMIT_RANGE.contains(&self.in_memory_view_default_limit_bytes) {
+            return Err(Error::InvalidConfig(format!(
+                "exec.in_memory_view_default_limit_bytes must be from {} to {}, got {}",
+                IN_MEMORY_VIEW_LIMIT_RANGE.start(),
+                IN_MEMORY_VIEW_LIMIT_RANGE.end(),
+                self.in_memory_view_default_limit_bytes
             )));
         }
         if self.worker_threads > MAX_WORKER_THREADS {

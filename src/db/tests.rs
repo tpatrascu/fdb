@@ -1,8 +1,10 @@
 use super::*;
 mod adversarial;
 mod cdc_phase6d;
+mod in_memory_views;
 mod view_checkpoint;
 mod view_replication;
+mod view_ttl;
 
 #[test]
 fn historical_cursor_retains_overflow_versions_between_chunks() {
@@ -2468,7 +2470,7 @@ fn async_view_barrier_fails_instead_of_crossing_lost_cdc_frame_after_empty_commi
         "the view advanced across the lost commit {lost}: {}",
         view.applied_commit_ts()
     );
-    assert_eq!(snapshot_weight_total(&view.snapshot_output()), 1);
+    assert_eq!(snapshot_weight_total(&view.snapshot_output().unwrap()), 1);
     drop(view);
     drop(db);
     std::fs::remove_dir_all(dir).unwrap();
@@ -2488,7 +2490,7 @@ fn async_view_seed_watermark_does_not_let_another_view_cross_lost_cdc_frame() {
         .create_materialized_view("v2", "SELECT n FROM t", ViewRefreshMode::Async)
         .unwrap();
     assert!(seeded.applied_commit_ts() >= lost);
-    assert_eq!(snapshot_weight_total(&seeded.snapshot_output()), 1);
+    assert_eq!(snapshot_weight_total(&seeded.snapshot_output().unwrap()), 1);
     assert!(seeded.last_error().is_none());
 
     let err = db
@@ -2496,7 +2498,7 @@ fn async_view_seed_watermark_does_not_let_another_view_cross_lost_cdc_frame() {
         .expect_err("a barrier across a lost CDC frame must fail");
     assert!(err.to_string().contains("CDC log gap"), "{err}");
     assert!(view.applied_commit_ts() < lost);
-    assert_eq!(snapshot_weight_total(&view.snapshot_output()), 0);
+    assert_eq!(snapshot_weight_total(&view.snapshot_output().unwrap()), 0);
     drop((view, seeded));
     drop(db);
     std::fs::remove_dir_all(dir).unwrap();
@@ -2689,7 +2691,7 @@ fn drop_view_cancels_in_flight_async_window_replay() {
     );
     let applied_before = view.applied_commit_ts();
     let steps_before = view.steps();
-    assert_eq!(snapshot_weight_total(&view.snapshot_output()), 1);
+    assert_eq!(snapshot_weight_total(&view.snapshot_output().unwrap()), 1);
 
     let (entered_tx, entered_rx) = std::sync::mpsc::channel();
     let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
@@ -2726,7 +2728,7 @@ fn drop_view_cancels_in_flight_async_window_replay() {
     });
     assert_eq!(view.applied_commit_ts(), applied_before);
     assert_eq!(view.steps(), steps_before);
-    assert_eq!(snapshot_weight_total(&view.snapshot_output()), 1);
+    assert_eq!(snapshot_weight_total(&view.snapshot_output().unwrap()), 1);
     assert!(view.last_error().is_none(), "{:?}", view.last_error());
     drop(view);
     drop(db);
@@ -2960,7 +2962,7 @@ fn optimistic_init_bound_counts_constant_weight_not_rows() {
         crate::dbsp::circuit::CircuitCommitMode::OptimisticLinear
     );
     let expect_initial = |view: &MaterializedView| {
-        let snap = view.snapshot_output();
+        let snap = view.snapshot_output().unwrap();
         let cancelled = AtomicBool::new(false);
         let mut iter = snap.scan_all(&cancelled).unwrap();
         let mut total = 0i128;
@@ -3237,7 +3239,7 @@ fn async_view_recovers_from_first_frame_lookahead_and_concat_pressure() {
         let (phase, resume) = pressure.recv_timeout(Duration::from_secs(10)).unwrap();
         assert_eq!(phase, "first");
         check_progress(&db, &view, seed_ts);
-        assert!(view.snapshot_output().is_physically_empty());
+        assert!(view.snapshot_output().unwrap().is_physically_empty());
         assert_eq!(view.applied_commit_ts(), seed_ts);
         assert!(
             view.last_error().is_none(),
@@ -3810,7 +3812,7 @@ fn assert_commit_lands_while_view_seeds(mode: ViewRefreshMode) {
             .unwrap()
     );
     // The commit that landed mid-seed is in the view exactly once.
-    assert_eq!(snapshot_weight_total(&view.snapshot_output()), 41);
+    assert_eq!(snapshot_weight_total(&view.snapshot_output().unwrap()), 41);
     assert!(!db.txn_mgr.has_active_txns(), "the seeding snapshot leaked");
     if mode == ViewRefreshMode::Sync {
         assert_eq!(
@@ -3854,7 +3856,10 @@ fn chained_sync_seed_merges_mixed_commit_once_and_recovers_from_eviction() {
                 ViewRefreshMode::Sync,
             )
             .unwrap();
-        assert_eq!(snapshot_weight_total(&joined.snapshot_output()), 42);
+        assert_eq!(
+            snapshot_weight_total(&joined.snapshot_output().unwrap()),
+            42
+        );
         assert_eq!(joined.applied_commit_ts(), db.latest_commit_ts());
         let stats = db.stats().view_seeds;
         assert_eq!(stats.fresh_snapshots, u64::from(evict));
@@ -3914,7 +3919,7 @@ fn ddl_waits_for_internal_seed_without_holding_commit_gates() {
             release.send(()).unwrap();
             ddl.join().unwrap().unwrap();
             let view = seed.join().unwrap().unwrap();
-            assert_eq!(snapshot_weight_total(&view.snapshot_output()), 41);
+            assert_eq!(snapshot_weight_total(&view.snapshot_output().unwrap()), 41);
         });
         assert!(!db.txn_mgr.has_active_txns());
         a4_cleanup(dir, db);
@@ -3945,7 +3950,7 @@ fn sync_seed_retries_first_frame_lookahead_concat_and_prepare_once() {
             }
         };
         let view = v.unwrap();
-        assert_eq!(snapshot_weight_total(&view.snapshot_output()), 43);
+        assert_eq!(snapshot_weight_total(&view.snapshot_output().unwrap()), 43);
         assert_eq!(view.applied_commit_ts(), db.latest_commit_ts());
         assert_eq!(db.stats().view_seeds.replay_frames, 3);
         assert!(db.seed_admission.lock().unwrap().pins.is_empty());
@@ -3980,7 +3985,7 @@ fn every_refused_seed_admission_is_exact_or_clean() {
     let upstream = db
         .create_materialized_view("u", "SELECT k, v FROM a", ViewRefreshMode::Sync)
         .unwrap();
-    let upstream_rows = snapshot_weight_total(&upstream.snapshot_output());
+    let upstream_rows = snapshot_weight_total(&upstream.snapshot_output().unwrap());
     let sql = "SELECT u.v, b.w FROM u JOIN b ON u.k = b.k";
     let baseline = db.memory_manager().used_bytes();
     // Each attempt commits a matching pair under its own key, so `expected` grows by one.
@@ -4023,7 +4028,7 @@ fn every_refused_seed_admission_is_exact_or_clean() {
     let (view, labels, _) = attempt(0, None);
     expected += 1;
     assert_eq!(
-        snapshot_weight_total(&view.unwrap().snapshot_output()),
+        snapshot_weight_total(&view.unwrap().snapshot_output().unwrap()),
         expected
     );
     assert!(db.drop_view("j").unwrap());
@@ -4037,7 +4042,7 @@ fn every_refused_seed_admission_is_exact_or_clean() {
         match result {
             Ok(view) => {
                 assert_eq!(
-                    snapshot_weight_total(&view.snapshot_output()),
+                    snapshot_weight_total(&view.snapshot_output().unwrap()),
                     expected,
                     "admission {n} {fired:?}"
                 );
@@ -4057,7 +4062,7 @@ fn every_refused_seed_admission_is_exact_or_clean() {
     assert!(refused < labels.len());
     // Every hook committed exactly one row to the upstream's table.
     assert_eq!(
-        snapshot_weight_total(&upstream.snapshot_output()),
+        snapshot_weight_total(&upstream.snapshot_output().unwrap()),
         upstream_rows + (expected - 40)
     );
     // Only the upstream state, which grew with the commits, remains charged.
@@ -4100,7 +4105,7 @@ fn steady_writers_get_a_short_gated_replay_instead_of_a_gated_scan() {
     let calls = db.test_seed_register_calls.load(AtomicOrdering::Relaxed);
     assert_eq!(calls, 1);
     assert_eq!(
-        snapshot_weight_total(&view.snapshot_output()),
+        snapshot_weight_total(&view.snapshot_output().unwrap()),
         40 + calls as i64
     );
     assert_eq!(view.applied_commit_ts(), db.latest_commit_ts());
@@ -4114,7 +4119,7 @@ fn steady_writers_get_a_short_gated_replay_instead_of_a_gated_scan() {
     *db.test_seed_register_hook.lock().unwrap() = None;
     commit_pair(&db, a, 9, -1);
     assert_eq!(
-        snapshot_weight_total(&view.snapshot_output()),
+        snapshot_weight_total(&view.snapshot_output().unwrap()),
         41 + calls as i64
     );
     assert_seed_released(&db, "steady");
@@ -4160,7 +4165,7 @@ fn wide_steady_writers_are_chased_then_finished_under_the_gate() {
         .unwrap();
     let calls = db.test_seed_register_calls.load(AtomicOrdering::Relaxed);
     assert_eq!(
-        snapshot_weight_total(&view.snapshot_output()),
+        snapshot_weight_total(&view.snapshot_output().unwrap()),
         60 * calls as i64
     );
     let stats = db.stats().view_seeds;
@@ -4208,7 +4213,7 @@ fn refused_gated_tail_replay_is_exact_or_clean() {
         match &result {
             Ok(view) => {
                 assert_eq!(
-                    snapshot_weight_total(&view.snapshot_output()),
+                    snapshot_weight_total(&view.snapshot_output().unwrap()),
                     40 + calls as i64
                 );
                 assert_eq!(view.applied_commit_ts(), db.latest_commit_ts());
@@ -4271,7 +4276,7 @@ fn cancelled_seed_under_pressure_is_exact_or_clean() {
     let (view, labels) = record_admission_labels(create);
     expected += 1;
     assert_eq!(
-        snapshot_weight_total(&view.unwrap().snapshot_output()),
+        snapshot_weight_total(&view.unwrap().snapshot_output().unwrap()),
         expected
     );
     assert!(db.drop_view("j").unwrap());
@@ -4308,7 +4313,7 @@ fn cancelled_seed_under_pressure_is_exact_or_clean() {
             match result {
                 Ok(view) => {
                     assert_eq!(
-                        snapshot_weight_total(&view.snapshot_output()),
+                        snapshot_weight_total(&view.snapshot_output().unwrap()),
                         expected,
                         "{context}"
                     );
@@ -4443,7 +4448,7 @@ fn ddl_crossed_with_seed_pressure_completes_without_deadlock() {
         match &result {
             // Four groups and the one committed while the DDL waited.
             Ok(view) => assert_eq!(
-                snapshot_weight_total(&view.snapshot_output()),
+                snapshot_weight_total(&view.snapshot_output().unwrap()),
                 5,
                 "{context}"
             ),
@@ -4567,7 +4572,7 @@ fn seed_rejects_a_recreated_upstream_and_if_not_exists_returns_the_winner() {
     let view = db
         .create_materialized_view("j", "SELECT v FROM u", ViewRefreshMode::Sync)
         .unwrap();
-    assert_eq!(snapshot_weight_total(&view.snapshot_output()), 41);
+    assert_eq!(snapshot_weight_total(&view.snapshot_output().unwrap()), 41);
 
     let other = Arc::clone(&db);
     *db.test_view_seed_hook.lock().unwrap() = Some(Box::new(move || {
@@ -4624,7 +4629,7 @@ fn sync_seed_rejects_an_oversized_commit_and_releases_pins() {
     let view = db
         .create_materialized_view("v", "SELECT k FROM wide", ViewRefreshMode::Sync)
         .unwrap();
-    assert_eq!(snapshot_weight_total(&view.snapshot_output()), 48);
+    assert_eq!(snapshot_weight_total(&view.snapshot_output().unwrap()), 48);
     drop(view);
     a4_cleanup(dir, db);
 }
@@ -4712,12 +4717,12 @@ fn view_creation_rejects_a_plan_bound_to_a_replaced_upstream_registration() {
         else {
             unreachable!()
         };
-        let plan = BoundViewPlan::bind(&db, &query, mode).unwrap();
+        let plan = BoundViewPlan::bind(&db, &query, mode.into()).unwrap();
         assert!(db.drop_view("u").unwrap());
         db.create_materialized_view("u", "SELECT k, v FROM a", ViewRefreshMode::Sync)
             .unwrap();
         let err = db
-            .create_materialized_view_from_graph("w", sql.into(), plan, mode, false, None)
+            .create_materialized_view_from_graph("w", sql.into(), plan, mode.into(), false, None)
             .err()
             .expect("a stale upstream registration must be rejected");
         assert!(err.to_string().contains("stale"), "{mode:?}: {err}");
@@ -4904,8 +4909,8 @@ fn cancellation_without_drop_aborts_before_wal_and_stale_drop_cannot_remove_repl
         .unwrap();
     assert!(matches!(txn.commit(), Err(Error::Cancelled)));
     assert_eq!(db.latest_commit_ts(), before);
-    assert_eq!(snapshot_weight_total(&view.snapshot_output()), 40);
-    let pending = db.begin_view_drop("v").unwrap().unwrap().view;
+    assert_eq!(snapshot_weight_total(&view.snapshot_output().unwrap()), 40);
+    let pending = db.view_dropper.begin("v").unwrap().unwrap().view;
     assert!(!db.drop_view("v").unwrap());
     assert!(db.views.finish_drop(&pending).unwrap().is_some());
     let next = db
@@ -4913,7 +4918,7 @@ fn cancellation_without_drop_aborts_before_wal_and_stale_drop_cannot_remove_repl
         .unwrap();
     assert!(db.views.finish_drop(&pending).unwrap().is_none());
     assert!(Arc::ptr_eq(&db.views.get_view("v").unwrap(), &next));
-    assert_eq!(snapshot_weight_total(&next.snapshot_output()), 40);
+    assert_eq!(snapshot_weight_total(&next.snapshot_output().unwrap()), 40);
     drop((pending, view, next));
     a4_cleanup(dir, db);
 }
@@ -4924,7 +4929,7 @@ fn queued_flush_failure_releases_optimistic_writers_and_old_snapshot() {
     let view = db
         .create_materialized_view("v", "SELECT k, v FROM a", ViewRefreshMode::Sync)
         .unwrap();
-    let old = view.snapshot_output();
+    let old = view.snapshot_output().unwrap();
     let (paused, waiting) = std::sync::mpsc::channel();
     let (resume, go) = std::sync::mpsc::channel();
     *db.test_before_publish_hook.lock().unwrap() = Some(Box::new(move |_| {
@@ -4963,7 +4968,7 @@ fn queued_flush_failure_releases_optimistic_writers_and_old_snapshot() {
     });
     assert_eq!(snapshot_weight_total(&old), 40);
     drop(old);
-    assert_eq!(snapshot_weight_total(&view.snapshot_output()), 61);
+    assert_eq!(snapshot_weight_total(&view.snapshot_output().unwrap()), 61);
     assert_eq!(view.in_flight_reservations(), 0);
     assert!(!view.exact_in_progress());
     drop(view);
@@ -5012,7 +5017,10 @@ fn commit_refused_memory_pauses_async_workers_and_retries() {
             Err(Error::MemoryLimitExceeded { .. }) => refused.push(label.unwrap()),
             Err(error) => panic!("{n} {label:?}: {error}"),
         }
-        assert_eq!(snapshot_weight_total(&sync.snapshot_output()), groups);
+        assert_eq!(
+            snapshot_weight_total(&sync.snapshot_output().unwrap()),
+            groups
+        );
         assert!(!db.views.async_gate().is_paused());
     }
     eprintln!("commit admissions={labels:?} refused={refused:?}");
@@ -5023,7 +5031,10 @@ fn commit_refused_memory_pauses_async_workers_and_retries() {
             .wait_for_commit_ts(last, Some(Duration::from_secs(10)))
             .unwrap()
     );
-    assert_eq!(snapshot_weight_total(&lagging.snapshot_output()), groups);
+    assert_eq!(
+        snapshot_weight_total(&lagging.snapshot_output().unwrap()),
+        groups
+    );
     drop((sync, lagging));
     a4_cleanup(dir, db);
 }
@@ -5056,14 +5067,17 @@ fn commit_waits_for_the_memory_of_a_running_async_step() {
     commit_pair(&db, a, 50, 1);
     holding.recv_timeout(Duration::from_secs(10)).unwrap();
     commit_pair(&db, a, 51, 1);
-    assert_eq!(snapshot_weight_total(&sync.snapshot_output()), 6);
+    assert_eq!(snapshot_weight_total(&sync.snapshot_output().unwrap()), 6);
     let last = db.latest_commit_ts();
     assert!(
         lagging
             .wait_for_commit_ts(last, Some(Duration::from_secs(10)))
             .unwrap()
     );
-    assert_eq!(snapshot_weight_total(&lagging.snapshot_output()), 6);
+    assert_eq!(
+        snapshot_weight_total(&lagging.snapshot_output().unwrap()),
+        6
+    );
     drop((sync, lagging));
     a4_cleanup(dir, db);
 }
@@ -5078,7 +5092,7 @@ fn sustained_optimistic_stream_never_overtakes_queued_flushes() {
     let view = db
         .create_materialized_view("v", "SELECT k, v FROM a", ViewRefreshMode::Sync)
         .unwrap();
-    let old = view.snapshot_output();
+    let old = view.snapshot_output().unwrap();
     let stop = Arc::new(AtomicBool::new(false));
     let rows = Arc::new(std::sync::atomic::AtomicI64::new(40));
     let mut writers = Vec::new();
@@ -5139,13 +5153,19 @@ fn sustained_optimistic_stream_never_overtakes_queued_flushes() {
     );
     drop(old);
     let expected = rows.load(AtomicOrdering::Relaxed);
-    assert_eq!(snapshot_weight_total(&view.snapshot_output()), expected);
+    assert_eq!(
+        snapshot_weight_total(&view.snapshot_output().unwrap()),
+        expected
+    );
     assert_eq!(view.applied_commit_ts(), db.latest_commit_ts());
     assert_eq!(view.in_flight_reservations(), 0);
     view.flush_all_spines_to_disk(false).unwrap();
     assert_eq!(view.spine_stats().mem_runs, 0);
     commit_pair(&db, a, 1, 1);
-    assert_eq!(snapshot_weight_total(&view.snapshot_output()), expected + 1);
+    assert_eq!(
+        snapshot_weight_total(&view.snapshot_output().unwrap()),
+        expected + 1
+    );
     drop(view);
     a4_cleanup(dir, db);
 }
@@ -5214,11 +5234,17 @@ fn racing_drops_and_replacements_lose_no_delta_of_a_survivor() {
     join_within(writers, Duration::from_secs(60), "writers");
     assert!(dropped.load(AtomicOrdering::Relaxed) >= 10);
     let expected = rows.load(AtomicOrdering::Relaxed);
-    assert_eq!(snapshot_weight_total(&survivor.snapshot_output()), expected);
+    assert_eq!(
+        snapshot_weight_total(&survivor.snapshot_output().unwrap()),
+        expected
+    );
     for view in [&survivor, &dependent] {
         assert_eq!(view.applied_commit_ts(), db.latest_commit_ts());
     }
-    assert_eq!(snapshot_weight_total(&dependent.snapshot_output()), 4);
+    assert_eq!(
+        snapshot_weight_total(&dependent.snapshot_output().unwrap()),
+        4
+    );
     assert_seed_released(&db, "drop race");
     drop((survivor, dependent));
     a4_cleanup(dir, db);
@@ -5253,7 +5279,7 @@ fn shutdown_races_flushes_readers_and_waiters_without_hanging() {
                     }
                     1 => {
                         for _ in 0..20 {
-                            assert!(snapshot_weight_total(&view.snapshot_output()) <= 5);
+                            assert!(snapshot_weight_total(&view.snapshot_output().unwrap()) <= 5);
                         }
                     }
                     // Never reached: only shutdown or the deadline can end this wait.
@@ -5281,7 +5307,7 @@ fn shutdown_races_flushes_readers_and_waiters_without_hanging() {
             .create_materialized_view("v", "SELECT k, v FROM a", ViewRefreshMode::Sync)
             .unwrap();
         assert_eq!(
-            snapshot_weight_total(&view.snapshot_output()),
+            snapshot_weight_total(&view.snapshot_output().unwrap()),
             40 + round * 4
         );
         drop(view);
@@ -5340,7 +5366,7 @@ fn view_flush_waits_for_an_in_flight_exact_commit() {
     });
     assert_eq!(view.spine_stats().mem_runs, 0, "flush left in-memory runs");
     // The flush republished the output: readers no longer pin the pre-flush runs.
-    let published = view.snapshot_output();
+    let published = view.snapshot_output().unwrap();
     assert!(
         published
             .runs()
@@ -5363,7 +5389,7 @@ fn view_flush_waits_for_an_in_flight_exact_commit() {
     }
     let mut seen = BTreeMap::new();
     let cancelled = AtomicBool::new(false);
-    let snap = view.snapshot_output();
+    let snap = view.snapshot_output().unwrap();
     let mut iter = snap.scan_all(&cancelled).unwrap();
     while let Some((eb, _)) = iter.next_batch().unwrap() {
         let cols: Vec<&arrow_array::Int64Array> = (0..3)
@@ -5380,7 +5406,7 @@ fn view_flush_waits_for_an_in_flight_exact_commit() {
     txn.insert(a, vec![Value::Int64(0), Value::Int64(5)])
         .unwrap();
     txn.commit().unwrap();
-    assert_eq!(snapshot_weight_total(&view.snapshot_output()), 4);
+    assert_eq!(snapshot_weight_total(&view.snapshot_output().unwrap()), 4);
     drop((iter, snap, view));
     a4_cleanup(dir, db);
 }
@@ -5513,13 +5539,13 @@ fn a_view_being_dropped_accepts_no_dependents() {
     let u = db
         .create_materialized_view("u", "SELECT k, v FROM a", ViewRefreshMode::Sync)
         .unwrap();
-    let pending = db.begin_view_drop("u").unwrap().unwrap();
+    let pending = db.view_dropper.begin("u").unwrap().unwrap();
     let err = db
         .create_materialized_view("w", "SELECT k FROM u", ViewRefreshMode::Sync)
         .err()
         .expect("a dependent of a view being dropped was registered");
     assert!(err.to_string().contains("being dropped"), "{err}");
-    assert!(db.finish_view_drop(pending).unwrap());
+    assert!(db.view_dropper.finish(pending).unwrap());
     drop(u);
     a4_cleanup(dir, db);
 }
@@ -5625,7 +5651,7 @@ fn event_time_sync_failure_arms_writers_but_defers_reclamation() {
     let db = Database::open(&dir, DbConfig::default()).unwrap();
     check_late(&db);
     assert_eq!(
-        snapshot_weight_total(&db.get_view("v").unwrap().snapshot_output()),
+        snapshot_weight_total(&db.get_view("v").unwrap().snapshot_output().unwrap()),
         2
     );
     fail_sync(&db);

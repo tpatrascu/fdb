@@ -199,7 +199,7 @@ fn reordered_linear_and_exact_commits_during_an_active_sort_spill() {
     tx.commit().unwrap();
     let linear = db.get_view("linear_v").unwrap();
     let exact = db.get_view("exact_v").unwrap();
-    let old = exact.snapshot_output();
+    let old = exact.snapshot_output().unwrap();
     let (active, started) = mpsc::channel();
     let (resume, park) = mpsc::channel();
     // Cross the soft trigger to force the first sort run. Release this

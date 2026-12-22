@@ -29,6 +29,11 @@ impl SpineBacking {
         }
     }
 
+    /// Whether [`Self::create_writer`] always fails, because the state must stay in RAM.
+    pub(super) fn is_refusing(&self) -> bool {
+        matches!(self, Self::Ephemeral { spill, .. } if spill.is_refusing())
+    }
+
     pub(super) fn create_writer(
         &self,
         schema: SchemaRef,

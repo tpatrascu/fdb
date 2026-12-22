@@ -1,0 +1,482 @@
+//! In-memory views with refused memory, failed commits and races forced by hooks.
+
+use super::*;
+use crate::exec::MemoryReservation;
+use crate::exec::spill::memory::refuse_nth_admission;
+use crate::{SqlResult, SqlSession};
+
+struct Fixture {
+    dir: PathBuf,
+    db: Arc<Database>,
+    /// Views to compare with the queries they were created from.
+    views: Vec<(String, String)>,
+}
+
+impl Fixture {
+    fn new(name: &str) -> Self {
+        Self::with_config(name, DbConfig::default())
+    }
+
+    fn with_config(name: &str, config: DbConfig) -> Self {
+        let dir = std::env::temp_dir().join(format!("fdb_imv_{name}_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let db = Arc::new(Database::open(&dir, config).unwrap());
+        let fx = Self {
+            dir,
+            db,
+            views: Vec::new(),
+        };
+        fx.sql("CREATE TABLE t (id BIGINT PRIMARY KEY, g BIGINT NOT NULL, s VARCHAR)");
+        fx.sql("CREATE TABLE u (g BIGINT PRIMARY KEY, name VARCHAR)");
+        fx.sql("INSERT INTO t VALUES (1, 1, 'a'), (2, 1, 'b'), (3, 2, NULL)");
+        fx.sql("INSERT INTO u VALUES (1, 'one'), (3, 'three')");
+        fx
+    }
+
+    fn view(&mut self, name: &str, query: &str) -> Arc<MaterializedView> {
+        let view = self
+            .db
+            .create_in_memory_view(name, query, ViewRefreshMode::Sync, Some(1 << 20))
+            .unwrap_or_else(|e| panic!("{query}: {e}"));
+        self.views.push((name.into(), query.into()));
+        view
+    }
+
+    fn run(&self, sql: &str) -> Result<SqlResult> {
+        SqlSession::new(Arc::clone(&self.db)).execute(sql)
+    }
+
+    fn sql(&self, sql: &str) {
+        self.run(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+
+    fn rows(&self, sql: &str) -> Vec<String> {
+        let SqlResult::Query { rows, .. } = self.run(sql).unwrap_or_else(|e| panic!("{sql}: {e}"))
+        else {
+            panic!("expected rows")
+        };
+        let mut rows: Vec<String> = rows.iter().map(|r| format!("{r:?}")).collect();
+        rows.sort();
+        rows
+    }
+
+    fn check(&self) {
+        for (name, query) in &self.views {
+            if self.db.get_view(name).unwrap().check_live().is_ok() {
+                assert_eq!(
+                    self.rows(&format!("SELECT * FROM {name}")),
+                    self.rows(query),
+                    "{name}"
+                );
+            }
+        }
+    }
+
+    fn assert_evicted(&self, name: &str, full: &str, ts: u64) {
+        let evicted = |err: Error| {
+            assert!(
+                matches!(&err, Error::ViewEvicted { view, at_commit_ts, full_view, .. }
+                    if view == name && *at_commit_ts == ts && full_view == full),
+                "{err:?}"
+            )
+        };
+        evicted(self.run(&format!("SELECT * FROM {name}")).unwrap_err());
+        evicted(self.db.view_applied_commit_ts(name).unwrap_err());
+        evicted(self.db.wait_for_view_commit_ts(name, 1, None).unwrap_err());
+        evicted(self.db.open_view_cdc_reader(name).err().unwrap());
+        let view = self.db.get_view(name).unwrap();
+        evicted(view.snapshot_output().unwrap_err());
+        evicted(view.materialize_rows().unwrap_err());
+        let stats = self.db.view_memory_stats(name).unwrap();
+        assert_eq!((stats.evicted_at, stats.state_bytes), (Some(ts), 0));
+    }
+
+    fn close(self) {
+        assert!(Arc::into_inner(self.db).is_some(), "database still shared");
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+/// Take all but `leave` bytes of the view's memory.
+fn hog(view: &MaterializedView, leave: usize) -> MemoryReservation {
+    let pool = view.memory_for_test();
+    let mut res = pool.reserve("test_hog", None);
+    res.try_grow(pool.available_bytes() - leave).unwrap();
+    res
+}
+
+const QUERIES: [(&str, &str); 9] = [
+    ("linear", "SELECT id, s FROM t WHERE g > 0"),
+    (
+        "agg",
+        "SELECT g, COUNT(*) AS c, SUM(id) AS n, MIN(s) AS m FROM t GROUP BY g",
+    ),
+    ("joined", "SELECT t.id, u.name FROM t JOIN u ON t.g = u.g"),
+    (
+        "outer_joined",
+        "SELECT t.id, u.name FROM t FULL JOIN u ON t.g = u.g",
+    ),
+    ("semi", "SELECT id FROM t WHERE g IN (SELECT g FROM u)"),
+    (
+        "anti",
+        "SELECT id FROM t WHERE NOT EXISTS (SELECT 1 FROM u WHERE u.g = t.g)",
+    ),
+    ("distinct_g", "SELECT DISTINCT g FROM t"),
+    ("top", "SELECT id, g FROM t ORDER BY g DESC, id LIMIT 3"),
+    (
+        "win",
+        "SELECT id, SUM(id) OVER (PARTITION BY g ORDER BY id) AS r FROM t",
+    ),
+];
+
+#[test]
+fn steps_never_try_to_write_files_and_match_the_query() {
+    let mut fx = Fixture::new("no_files");
+    for (name, query) in QUERIES {
+        fx.view(name, query);
+    }
+    fx.view("over_agg", "SELECT c, COUNT(*) AS n FROM agg GROUP BY c");
+    fx.view("same_agg", "SELECT * FROM agg");
+    let recorded = fx.db.cdc.bytes_appended();
+    let mut seed = 7u64;
+    let mut random = |n: u64| {
+        seed = seed
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        (seed >> 33) % n
+    };
+    for step in 0..400 {
+        let (id, g) = (random(60), random(8));
+        match random(5) {
+            0 => fx.sql(&format!("DELETE FROM t WHERE id = {id}")),
+            1 => fx.sql(&format!(
+                "UPDATE t SET g = {g}, s = 'u{step}' WHERE id = {id}"
+            )),
+            2 => fx.sql(&format!("DELETE FROM u WHERE g = {g}")),
+            3 => fx.sql(&format!(
+                "INSERT INTO u VALUES ({g}, 'n{step}') ON CONFLICT DO NOTHING"
+            )),
+            _ => fx.sql(&format!(
+                "INSERT INTO t VALUES ({id}, {g}, 's{step}') ON CONFLICT DO NOTHING"
+            )),
+        }
+        if step % 40 == 39 {
+            fx.check();
+        }
+    }
+    for (name, _) in &fx.views {
+        let view = fx.db.get_view(name).unwrap();
+        assert_eq!(view.files_refused(), 0, "{name}");
+        assert_eq!(view.spine_stats().disk_runs, 0, "{name}");
+    }
+    assert_eq!(fx.db.stats().in_memory_views.evictions, 0);
+    assert_eq!(fx.db.cdc.bytes_appended(), recorded, "nothing was recorded");
+    fx.close();
+}
+
+/// The first refusal merges the state and tries again, so it does not cost the view.
+#[test]
+fn one_refused_allocation_neither_fails_the_commit_nor_evicts() {
+    let mut fx = Fixture::new("refuse_one");
+    fx.view("agg", QUERIES[1].1);
+    fx.view("joined", QUERIES[2].1);
+    let table = fx.db.table_id("t").unwrap();
+    let mut refused_by_views = 0;
+    for nth in 0.. {
+        let mut txn = fx.db.begin_txn();
+        let id = 100 + nth as i64;
+        txn.insert(table, vec![Value::Int64(id), Value::Int64(1), Value::Null])
+            .unwrap();
+        let (committed, refused) = refuse_nth_admission(nth, || txn.commit());
+        committed.unwrap_or_else(|e| panic!("admission {nth} ({refused:?}): {e}"));
+        fx.check();
+        if refused.is_none() {
+            break;
+        }
+        refused_by_views += 1;
+    }
+    assert!(refused_by_views > 10, "{refused_by_views}");
+    assert_eq!(fx.db.stats().in_memory_views.evictions, 0);
+    fx.close();
+}
+
+#[test]
+fn a_full_view_is_evicted_with_its_dependents_and_the_commit_succeeds() {
+    let mut fx = Fixture::new("evict");
+    let agg = fx.view("agg", QUERIES[1].1);
+    fx.view("over_agg", "SELECT c, COUNT(*) AS n FROM agg GROUP BY c");
+    fx.view("joined", QUERIES[2].1);
+    fx.sql("CREATE MATERIALIZED VIEW kept AS SELECT g, COUNT(*) AS c FROM t GROUP BY g");
+    let mut reader = fx.db.open_view_cdc_reader("agg").unwrap();
+    fx.sql("INSERT INTO t VALUES (10, 5, 'x')");
+    let old = agg.snapshot_output().unwrap();
+
+    let hogged = hog(&agg, 64);
+    fx.sql("INSERT INTO t VALUES (11, 6, 'y')");
+    let ts = fx.db.latest_commit_ts();
+    fx.assert_evicted("agg", "agg", ts);
+    fx.assert_evicted("over_agg", "agg", ts);
+    assert_eq!(fx.db.stats().in_memory_views.evictions, 2);
+    fx.check();
+    assert_eq!(fx.rows("SELECT * FROM kept").len(), 4);
+    // The subscriber gets what was queued, then the reason.
+    assert!(reader.next_batch().unwrap().is_some());
+    assert!(matches!(
+        reader.next_batch(),
+        Err(Error::ViewEvicted { .. })
+    ));
+    // A reader that started before is not disturbed.
+    let cancel = AtomicBool::new(false);
+    let mut rows = 0;
+    let mut scan = old.scan_all(&cancel).unwrap();
+    while let Some((batch, _)) = scan.next_batch().unwrap() {
+        rows += batch.num_rows();
+    }
+    assert_eq!(rows, 3);
+    drop(scan);
+
+    // Later commits and checkpoints go on, and transactions stop keeping changes for nobody.
+    fx.sql("DELETE FROM t WHERE id = 11");
+    fx.db.checkpoint().unwrap();
+    fx.check();
+    assert!(
+        fx.db
+            .create_in_memory_view("late", "SELECT * FROM agg", ViewRefreshMode::Sync, None)
+            .is_err()
+    );
+    let err = fx.run("DROP TABLE t").unwrap_err().to_string();
+    assert!(err.contains("agg"), "{err}");
+    drop((hogged, old, reader, agg));
+    for view in ["over_agg", "agg"] {
+        fx.sql(&format!("DROP MATERIALIZED VIEW {view}"));
+    }
+    fx.views.retain(|(name, _)| name == "joined");
+    assert_eq!(fx.db.stats().in_memory_views.claimed_bytes, 1 << 20);
+    fx.view("agg", QUERIES[1].1);
+    fx.sql("INSERT INTO t VALUES (12, 6, 'z')");
+    fx.check();
+    fx.close();
+}
+
+#[test]
+fn a_commit_that_fails_after_preparing_an_eviction_leaves_the_view() {
+    let mut fx = Fixture::with_config(
+        "failed_commit",
+        DbConfig {
+            sync_on_commit: true,
+            ..Default::default()
+        },
+    );
+    let agg = fx.view("agg", QUERIES[1].1);
+    let before = fx.rows("SELECT * FROM agg");
+    let table = fx.db.table_id("t").unwrap();
+    let hogged = hog(&agg, 64);
+    let mut txn = fx.db.begin_txn();
+    txn.insert(table, vec![Value::Int64(9), Value::Int64(9), Value::Null])
+        .unwrap();
+    *fx.db.wal.test_sync_hook.lock().unwrap() = Some(Box::new(|| panic!("injected sync panic")));
+    assert!(catch_unwind(AssertUnwindSafe(|| txn.commit())).is_err());
+    assert!(!agg.exact_in_progress());
+    assert_eq!(fx.rows("SELECT * FROM agg"), before);
+    drop(hogged);
+    fx.sql("INSERT INTO t VALUES (9, 9, NULL)");
+    fx.check();
+    assert_eq!(fx.db.stats().in_memory_views.evictions, 0);
+    drop(agg);
+    fx.close();
+}
+
+#[test]
+fn publishing_an_eviction_does_not_allocate() {
+    let mut fx = Fixture::new("no_alloc");
+    let agg = fx.view("agg", QUERIES[1].1);
+    fx.view("over_agg", "SELECT c, COUNT(*) AS n FROM agg GROUP BY c");
+    let reader = fx.db.open_view_cdc_reader("agg").unwrap();
+    let hogged = hog(&agg, 64);
+    reset_stage3_alloc_probe(&fx.db);
+    fx.sql("INSERT INTO t VALUES (9, 9, NULL)");
+    assert_eq!(stage3_alloc_probe(&fx.db), (0, 1));
+    assert_eq!(fx.db.stats().in_memory_views.evictions, 2);
+    drop((hogged, reader, agg));
+    fx.close();
+}
+
+/// A commit that chose its views before another one evicted them.
+#[test]
+fn a_commit_waiting_behind_an_eviction_skips_the_view() {
+    let mut fx = Fixture::new("race");
+    let agg = fx.view("agg", QUERIES[1].1);
+    let hogged = hog(&agg, 64);
+    let table = fx.db.table_id("t").unwrap();
+    let insert = move |db: &Database, id: i64| {
+        let mut txn = db.begin_txn();
+        txn.insert(table, vec![Value::Int64(id), Value::Int64(id), Value::Null])
+            .unwrap();
+        txn.commit().unwrap()
+    };
+    let (started, second) = std::sync::mpsc::channel();
+    let db = Arc::clone(&fx.db);
+    fx.db
+        .views
+        .set_test_after_fallback_locks_hook(Box::new(move || {
+            let thread = std::thread::spawn(move || insert(&db, 21));
+            // Long enough for it to queue up behind the lock this commit holds.
+            std::thread::sleep(Duration::from_millis(300));
+            started.send(thread).unwrap();
+        }));
+    let ts = insert(&fx.db, 20);
+    assert_eq!(second.recv().unwrap().join().unwrap(), ts + 1);
+    fx.assert_evicted("agg", "agg", ts);
+    assert_eq!(fx.rows("SELECT id FROM t WHERE id >= 20").len(), 2);
+    drop((hogged, agg));
+    fx.close();
+}
+
+/// Nothing but running out of memory costs the view. Errors of the query fail the commit.
+#[test]
+fn an_overflowing_sum_still_fails_the_commit() {
+    let mut fx = Fixture::new("overflow");
+    fx.view("agg", "SELECT SUM(id) AS n FROM t");
+    fx.sql(&format!(
+        "INSERT INTO t VALUES ({}, 1, NULL)",
+        i64::MAX - 10
+    ));
+    assert!(fx.run("INSERT INTO t VALUES (100, 1, NULL)").is_err());
+    assert_eq!(fx.db.stats().in_memory_views.evictions, 0);
+    fx.check();
+    fx.close();
+}
+
+#[test]
+fn a_full_async_view_is_evicted_and_gives_up_its_history() {
+    let fx = Fixture::new("async");
+    let view = fx
+        .db
+        .create_in_memory_view("a", QUERIES[1].1, ViewRefreshMode::Async, Some(1 << 20))
+        .unwrap();
+    let ts = fx.db.latest_commit_ts();
+    assert!(
+        fx.db
+            .cdc
+            .recording_policy()
+            .includes(fx.db.table_id("t").unwrap())
+    );
+    let hogged = hog(&view, 64);
+    fx.sql("INSERT INTO t VALUES (9, 9, NULL)");
+    let pin_gone = |fx: &Fixture| {
+        !fx.db
+            .cdc
+            .recording_policy()
+            .includes(fx.db.table_id("t").unwrap())
+    };
+    // The worker waits for whoever holds the memory, here for good, until it is given back.
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(view.check_live().is_ok());
+    drop(hogged);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    assert!(
+        fx.db
+            .wait_for_view_commit_ts("a", ts + 1, Some(Duration::from_secs(20)))
+            .unwrap()
+    );
+    assert_eq!(fx.rows("SELECT * FROM a"), fx.rows(QUERIES[1].1));
+
+    view.record_async_error(&Error::MemoryLimitExceeded {
+        requested: 2,
+        limit: 1,
+    });
+    fx.assert_evicted("a", "a", ts + 1);
+    fx.sql("INSERT INTO t VALUES (10, 9, NULL)");
+    drop(view);
+    fx.sql("DROP MATERIALIZED VIEW a");
+    assert!(pin_gone(&fx) && Instant::now() < deadline);
+    fx.close();
+}
+
+#[test]
+fn an_unused_in_memory_view_expires() {
+    let mut fx = Fixture::new("ttl");
+    fx.view("v", QUERIES[1].1);
+    let lsn = fx.db.stats().current_lsn;
+    fx.sql("ALTER MATERIALIZED VIEW v SET (ttl_secs = 100)");
+    fx.db.views.usage_clock().skip(Duration::from_secs(60));
+    fx.check();
+    fx.db.views.usage_clock().skip(Duration::from_secs(60));
+    fx.db.view_ttl.sweep();
+    assert!(fx.db.get_view("v").is_some(), "it was read a minute ago");
+    fx.db.views.usage_clock().skip(Duration::from_secs(60));
+    fx.db.view_ttl.sweep();
+    assert!(fx.db.get_view("v").is_none());
+    assert_eq!(fx.db.stats().view_ttl.expired, 1);
+    assert_eq!(fx.db.stats().in_memory_views.claimed_bytes, 0);
+    assert_eq!(fx.db.stats().current_lsn, lsn, "the catalog never had it");
+    fx.close();
+}
+
+/// Queued changes are charged to the view, so a subscriber that never reads must lose first.
+#[test]
+fn a_stalled_subscriber_is_cut_off_before_it_costs_the_view() {
+    let mut fx = Fixture::new("stalled");
+    fx.view("v", "SELECT id, s FROM t WHERE id < 50");
+    let mut reader = fx.db.open_view_cdc_reader("v").unwrap();
+    let text = "x".repeat(20_000);
+    for step in 0..100 {
+        fx.sql(&format!("UPDATE t SET s = '{step}{text}' WHERE id = 1"));
+    }
+    let stats = fx.db.view_memory_stats("v").unwrap();
+    assert_eq!(stats.evicted_at, None);
+    // Only a few old versions of the one long row are left.
+    assert!(stats.state_bytes < 256 << 10, "{stats:?}");
+    fx.check();
+    assert!(matches!(
+        reader.next_batch(),
+        Err(Error::CdcSlotExpired { .. })
+    ));
+    drop(reader);
+    fx.close();
+}
+
+/// Reading an evicted view fails, which is not a use. It expires and gives its budget back.
+#[test]
+fn an_evicted_view_expires_after_its_last_successful_use() {
+    let mut fx = Fixture::new("ttl_evicted");
+    let view = fx.view("v", QUERIES[1].1);
+    fx.db
+        .set_view_ttl("v", Some(Duration::from_secs(100)))
+        .unwrap();
+    let hogged = hog(&view, 64);
+    fx.sql("INSERT INTO t VALUES (9, 9, NULL)");
+    drop((hogged, view));
+    fx.db.views.usage_clock().skip(Duration::from_secs(60));
+    fx.assert_evicted("v", "v", fx.db.latest_commit_ts());
+    fx.db.views.usage_clock().skip(Duration::from_secs(60));
+    fx.db.view_ttl.sweep();
+    assert!(fx.db.get_view("v").is_none());
+    let stats = fx.db.stats().in_memory_views;
+    assert_eq!((stats.views, stats.claimed_bytes), (0, 0));
+    fx.view("v", QUERIES[1].1);
+    fx.check();
+    fx.close();
+}
+
+/// Merging keeps the retractions of a small view that changes all the time from piling up.
+#[test]
+fn constant_updates_do_not_use_up_a_small_view() {
+    let mut fx = Fixture::new("space");
+    fx.view("agg", QUERIES[1].1);
+    fx.view("copy", "SELECT * FROM t");
+    for step in 0..2000 {
+        fx.sql(&format!(
+            "UPDATE t SET s = 'step {step}' WHERE id = {}",
+            step % 3 + 1
+        ));
+    }
+    fx.check();
+    for view in ["agg", "copy"] {
+        let stats = fx.db.view_memory_stats(view).unwrap();
+        assert!(stats.runs <= 64, "{view}: {stats:?}");
+        assert!(stats.state_bytes < 64 << 10, "{view}: {stats:?}");
+        assert!(stats.peak_bytes < 256 << 10, "{view}: {stats:?}");
+    }
+    fx.close();
+}

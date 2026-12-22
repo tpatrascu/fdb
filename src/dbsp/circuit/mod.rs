@@ -215,6 +215,69 @@ enum CircuitOp {
     },
 }
 
+impl CircuitOp {
+    fn add_stats(&self, stats: &mut ViewSpineStats) {
+        match self {
+            CircuitOp::Distinct { op, .. } => stats.add_spine(op.stats()),
+            CircuitOp::BilinearJoin { op, .. } => {
+                let (l, r) = op.stats();
+                stats.add_spine(l);
+                stats.add_spine(r);
+            }
+            CircuitOp::OuterJoin { op, .. } => {
+                use crate::dbsp::ops::StateSlots;
+                for (_, _, spine) in op.slots() {
+                    stats.add_spine(spine.stats());
+                }
+            }
+            CircuitOp::SemiJoin { op, .. } => {
+                let (l, r, rc) = op.stats();
+                stats.add_spine(l);
+                stats.add_spine(r);
+                if let Some(rc) = rc {
+                    stats.add_spine(rc);
+                }
+            }
+            CircuitOp::GroupBy { op, .. } => {
+                for s in op.stats() {
+                    stats.add_spine(s);
+                }
+            }
+            CircuitOp::Window { op, .. } => stats.add_spine(op.stats()),
+            CircuitOp::TopK { op, .. } => stats.add_spine(op.stats()),
+            CircuitOp::FixedPoint { op, .. } => {
+                for s in op.stats() {
+                    stats.add_spine(s);
+                }
+            }
+            CircuitOp::Scan { .. }
+            | CircuitOp::ViewScan { .. }
+            | CircuitOp::Values { .. }
+            | CircuitOp::Empty { .. }
+            | CircuitOp::RecursiveOutput { .. }
+            | CircuitOp::TableFunc { .. }
+            | CircuitOp::Filter { .. }
+            | CircuitOp::Project { .. }
+            | CircuitOp::UnionAll { .. }
+            | CircuitOp::Negate { .. } => {}
+        }
+    }
+
+    fn flush_to_disk(&mut self, sync_data: bool) -> Result<()> {
+        match self {
+            CircuitOp::Distinct { op, .. } => op.flush_to_disk(sync_data),
+            CircuitOp::BilinearJoin { op, .. } => op.flush_to_disk(sync_data),
+            CircuitOp::OuterJoin { op, .. } => op.flush_to_disk(sync_data),
+            CircuitOp::SemiJoin { op, .. } => op.flush_to_disk(sync_data),
+            CircuitOp::GroupBy { op, .. } => op.flush_to_disk(sync_data),
+            CircuitOp::Window { op, .. } => op.flush_to_disk(sync_data),
+            CircuitOp::TopK { op, .. } => op.flush_to_disk(sync_data),
+            CircuitOp::FixedPoint { op, .. } => op.flush_to_disk(sync_data),
+            _ => Ok(()),
+        }
+    }
+}
+
 enum PreparedOpStep {
     Distinct(StreamId, PreparedDistinctStep),
     BilinearJoin(StreamId, PreparedJoinStep),
@@ -472,13 +535,22 @@ impl DbspCircuit {
                     ..
                 } => match view_deltas.get(view_id) {
                     Some(vd) if !vd.is_physically_empty() => {
-                        if *is_full_identity && vd.schema() == output_schema {
+                        // A RAM-only circuit copies the delta. It may be on disk, and the
+                        // runs would stay charged to the view they came from.
+                        if *is_full_identity
+                            && vd.schema() == output_schema
+                            && !self.factory.is_ram_only()
+                        {
                             vd.clone()
                         } else {
                             let mut cons = self
                                 .factory
                                 .create_temp_consolidator(Arc::clone(output_schema));
-                            let mut iter = vd.scan_all(cancelled)?;
+                            // Reading another view's delta is work of this one.
+                            let mut iter = vd
+                                .clone()
+                                .with_memory(&self.factory.memory)
+                                .scan_all(cancelled)?;
                             while let Some(eb) = iter.next_payload_batch()? {
                                 if eb.is_empty() {
                                     continue;
@@ -831,6 +903,31 @@ impl DbspCircuit {
         Ok(())
     }
 
+    /// Allow a circuit whose state is RAM-only no other memory and no files from now on. The
+    /// bootstrap before this may use both for its input.
+    pub(crate) fn seal_ram_only(&mut self) {
+        self.factory.seal_ram_only();
+        if self.factory.is_ram_only() {
+            if let Some(eval) = &mut self.linear_eval {
+                let eval = Arc::make_mut(eval);
+                eval.spill = Arc::clone(&self.factory.spill);
+                eval.optimistic_budget_bytes = self.factory.mem_budget_bytes;
+            }
+            debug_assert_eq!(self.spine_stats().total_disk_bytes, 0);
+        }
+    }
+
+    /// Whether this circuit was sealed by [`Self::seal_ram_only`].
+    pub(crate) fn is_ram_only(&self) -> bool {
+        self.factory.is_ram_only()
+    }
+
+    /// Files that steps of a sealed circuit tried to create.
+    #[cfg(test)]
+    pub(crate) fn files_refused(&self) -> u64 {
+        self.factory.spill.files_refused()
+    }
+
     /// Accept deltas from now on. The constant rows are part of the state just installed.
     fn finish_bootstrap(&mut self) {
         self.bootstrapped = true;
@@ -845,71 +942,31 @@ impl DbspCircuit {
     pub fn spine_stats(&self) -> ViewSpineStats {
         let mut stats = ViewSpineStats::default();
         for op in &self.ops {
-            match op {
-                CircuitOp::Distinct { op, .. } => stats.add_spine(op.stats()),
-                CircuitOp::BilinearJoin { op, .. } => {
-                    let (l, r) = op.stats();
-                    stats.add_spine(l);
-                    stats.add_spine(r);
-                }
-                CircuitOp::OuterJoin { op, .. } => {
-                    use crate::dbsp::ops::StateSlots;
-                    for (_, _, spine) in op.slots() {
-                        stats.add_spine(spine.stats());
-                    }
-                }
-                CircuitOp::SemiJoin { op, .. } => {
-                    let (l, r, rc) = op.stats();
-                    stats.add_spine(l);
-                    stats.add_spine(r);
-                    if let Some(rc) = rc {
-                        stats.add_spine(rc);
-                    }
-                }
-                CircuitOp::GroupBy { op, .. } => {
-                    for s in op.stats() {
-                        stats.add_spine(s);
-                    }
-                }
-                CircuitOp::Window { op, .. } => stats.add_spine(op.stats()),
-                CircuitOp::TopK { op, .. } => stats.add_spine(op.stats()),
-                CircuitOp::FixedPoint { op, .. } => {
-                    for s in op.stats() {
-                        stats.add_spine(s);
-                    }
-                }
-                CircuitOp::Scan { .. }
-                | CircuitOp::ViewScan { .. }
-                | CircuitOp::Values { .. }
-                | CircuitOp::Empty { .. }
-                | CircuitOp::RecursiveOutput { .. }
-                | CircuitOp::TableFunc { .. }
-                | CircuitOp::Filter { .. }
-                | CircuitOp::Project { .. }
-                | CircuitOp::UnionAll { .. }
-                | CircuitOp::Negate { .. } => {}
-            }
+            op.add_stats(&mut stats);
         }
         stats.add_spine(self.output_spine.stats());
         stats
     }
 
-    /// Flush all in-memory runs across every spine in this circuit to disk, to free memory.
+    /// Flush all in-memory runs across every spine in this circuit to disk, to free memory. A
+    /// RAM-only circuit merges the runs of each spine instead, as far as there is room.
     pub fn flush_all_spines_to_disk(&mut self, sync_data: bool) -> Result<()> {
-        for op in &mut self.ops {
-            match op {
-                CircuitOp::Distinct { op, .. } => op.flush_to_disk(sync_data)?,
-                CircuitOp::BilinearJoin { op, .. } => op.flush_to_disk(sync_data)?,
-                CircuitOp::OuterJoin { op, .. } => op.flush_to_disk(sync_data)?,
-                CircuitOp::SemiJoin { op, .. } => op.flush_to_disk(sync_data)?,
-                CircuitOp::GroupBy { op, .. } => op.flush_to_disk(sync_data)?,
-                CircuitOp::Window { op, .. } => op.flush_to_disk(sync_data)?,
-                CircuitOp::TopK { op, .. } => op.flush_to_disk(sync_data)?,
-                CircuitOp::FixedPoint { op, .. } => op.flush_to_disk(sync_data)?,
-                _ => {}
+        // The smallest first: what they give back is room for merging the larger ones.
+        let mut order: Vec<(usize, usize)> = (0..self.ops.len())
+            .map(|i| {
+                let mut stats = ViewSpineStats::default();
+                self.ops[i].add_stats(&mut stats);
+                (stats.total_mem_bytes, i)
+            })
+            .collect();
+        order.push((self.output_spine.stats().total_mem_bytes, self.ops.len()));
+        order.sort_unstable();
+        for (_, i) in order {
+            match self.ops.get_mut(i) {
+                Some(op) => op.flush_to_disk(sync_data)?,
+                None => _ = self.output_spine.flush_all_to_disk(sync_data)?,
             }
         }
-        let _ = self.output_spine.flush_all_to_disk(sync_data)?;
         Ok(())
     }
 

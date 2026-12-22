@@ -31,8 +31,7 @@ use crate::exec::pipeline::agg::{
 };
 use crate::exec::spill::{
     ColumnarSpine, MemoryReservation, PreparedSpineUpdate, ReservationKind, RetiredSpineResources,
-    SortKeyDir, SpineBacking, SpinePrefixCursor, SpineRunStager, SpineSnapshot, SpineStats,
-    SpineWeightProbe,
+    SortKeyDir, SpinePrefixCursor, SpineRunStager, SpineSnapshot, SpineStats, SpineWeightProbe,
 };
 use crate::exec::vec_expr::{ColumnarValue, VecExpr};
 use crate::index::key::{encode_row_key_columns, encode_value_ordered};
@@ -1437,14 +1436,9 @@ impl SpineGroupByOp {
         let prefix = OrderedPrefix::group(&self.group_types);
         // 1. Sort incoming `delta` by `encoded_group_key || full_row` in a bounded ephemeral spine
         //    so we stream one group at a time in O(1) RAM regardless of group cardinality.
-        let mut temp_sort_spine = ColumnarSpine::new(
+        let mut temp_sort_spine = factory.create_temp_spine(
             Arc::clone(&self.input_schema),
             prefix.spine([SortKeyDir::asc()]),
-            factory.mem_budget_bytes,
-            Arc::clone(&factory.memory),
-            SpineBacking::ephemeral(Arc::clone(&factory.spill)),
-            factory.target_batch_size,
-            None,
         )?;
         temp_sort_spine.set_enable_bloom(false);
         let group_by = &self.group_by;

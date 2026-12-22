@@ -385,7 +385,7 @@ Because this repository has no CI workflow file, this test acts as the in-repo g
 cargo run --release --bin pax-bench
 ```
 
-[src/bin/view-cdc-bench.rs](../src/bin/view-cdc-bench.rs) measures what [durable view subscriptions](CDC.md#durable-view-subscriptions) cost commits, async views and the disk. It takes about three minutes, or name any of its parts `steady`, `large` and `abandoned`. It uses and deletes its own directory under `TMPDIR`, which must be on a local disk:
+[src/bin/view-cdc-bench.rs](../src/bin/view-cdc-bench.rs) measures what [durable view subscriptions](CDC.md#durable-view-subscriptions) cost commits, async views and the disk, and compares [in-memory views](SQL.md#in-memory-views) with durable ones. It takes about four minutes, or name any of its parts `steady`, `large`, `abandoned` and `memory`. It uses and deletes its own directory under `TMPDIR`, which must be on a local disk:
 
 ```bash
 TMPDIR=/var/tmp cargo run --release --bin view-cdc-bench

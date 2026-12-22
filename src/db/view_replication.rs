@@ -120,13 +120,13 @@ impl Database {
                     ViewRefreshMode::Async => {
                         // Recovered output can be ahead of the recovered state.
                         view.wait_for_commit_ts(durable, None)?;
-                        view.at_output(|ts, s| (ts, s))
+                        view.at_output(|ts, s| (ts, s))?
                     }
                     ViewRefreshMode::Sync => {
                         let _gate = self.commit_ddl_gate.write().unwrap();
                         (
                             self.published_view_frontier().min(self.latest_commit_ts()),
-                            view.snapshot_output(),
+                            view.snapshot_uncounted()?,
                         )
                     }
                 };
@@ -182,7 +182,22 @@ impl Database {
         f: impl FnOnce(&Arc<MaterializedView>, CdcSlot, Predicates) -> Result<T>,
     ) -> Result<T> {
         let invalid = || Error::CdcInvalidSubscription(format!("no durable view '{view_name}'"));
-        let view = self.get_view(view_name).ok_or_else(invalid)?;
+        let (view, one) = self.try_use_view(view_name).ok_or_else(invalid)?;
+        one.finish(
+            Self::require_durable(&view, "durable CDC slots")
+                .and_then(|()| self.with_slot_on(&view, name, predicate, f)),
+        )
+    }
+
+    fn with_slot_on<T>(
+        &self,
+        view: &Arc<MaterializedView>,
+        name: &str,
+        predicate: Option<&str>,
+        f: impl FnOnce(&Arc<MaterializedView>, CdcSlot, Predicates) -> Result<T>,
+    ) -> Result<T> {
+        let invalid =
+            || Error::CdcInvalidSubscription(format!("no durable view '{}'", view.name()));
         let _serialize = view.lock_enrollment();
         let id = view.view_id();
         struct Reserved<'a>(&'a CdcLog, &'a str);
@@ -194,7 +209,7 @@ impl Database {
         let generation = self.cdc.reserve_view_slot(name, id)?;
         let _reserved = Reserved(&self.cdc, name);
         {
-            if !self.views.is_registered(&view) || view.store().is_none() {
+            if !self.views.is_registered(view) || view.store().is_none() {
                 return Err(invalid());
             }
             let entry = self
@@ -220,11 +235,11 @@ impl Database {
                 view_epoch: None,
                 expired_at: None,
                 definition,
-                schemas: vec![output_binding(&view)],
+                schemas: vec![output_binding(view)],
             };
             let predicates =
                 crate::stack::preparing(&self.memory_mgr, || Predicates::compile(&slot))?;
-            f(&view, slot, predicates)
+            f(view, slot, predicates)
         }
     }
 
@@ -306,7 +321,8 @@ impl Database {
                                 let _order = order.write().unwrap();
                                 arm(sync_cut());
                             } else {
-                                view.at_output(|ts, _| arm(ts));
+                                // Only an in-memory view has no output, and those have no slots.
+                                let _ = view.at_output(|ts, _| arm(ts));
                             }
                         });
                         sync_wal().map(|()| through)

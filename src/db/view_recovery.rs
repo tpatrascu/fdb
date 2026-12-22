@@ -10,6 +10,7 @@ use super::view_replication::Backlog;
 use super::*;
 use crate::cdc::view_log::{Epoch, Output};
 use crate::dbsp::checkpoint::{ViewManifest, ViewStore, sweep_dropped_views};
+use crate::dbsp::usage::ViewUsage;
 use crate::page::meta::ViewTableBinding;
 use crate::sql::binder::{SavedCatalog, bind_view_definition};
 
@@ -243,7 +244,7 @@ impl Database {
             for (column, name) in query.output_columns.iter_mut().zip(&entry.output_names) {
                 column.name.clone_from(name);
             }
-            BoundViewPlan::bind(self, &query, entry.refresh_mode)
+            BoundViewPlan::bind(self, &query, entry.refresh_mode.into())
         })?;
         if !plan.views.keys().eq(&entry.source_view_ids)
             || !plan
@@ -265,7 +266,8 @@ impl Database {
         };
         let meta = compute_meta(&graph, &CatalogStats(self))?;
         validate_dbsp_plan(&graph, &meta, self, entry.refresh_mode)?;
-        let circuit = self.lower_view_circuit(&graph, &meta, entry.refresh_mode, &plan.tables)?;
+        let circuit =
+            self.lower_view_circuit(&graph, &meta, entry.refresh_mode, &plan.tables, None)?;
         let layout = circuit.describe_layout(&graph)?;
         Ok(PlannedView {
             graph,
@@ -502,7 +504,17 @@ impl Database {
             Arc::new(planned.graph),
             planned.circuit,
             Arc::clone(&self.memory_mgr),
+            None,
             self.config.exec.target_batch_size,
+            ViewUsage::new(
+                Arc::clone(self.views.usage_clock()),
+                self.catalog
+                    .read()
+                    .unwrap()
+                    .view_ttl
+                    .get(&entry.view_id)
+                    .copied(),
+            ),
         ));
         view.attach_store(Arc::clone(&store));
         // Downstream definitions are planned against the registry.
@@ -705,6 +717,7 @@ impl Database {
                 reader,
                 Arc::clone(self.views.async_gate()),
                 Arc::clone(&self.spill_mgr),
+                Arc::clone(&self.commit_ddl_gate),
             )?
             .start();
         }

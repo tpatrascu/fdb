@@ -12,6 +12,7 @@ use arrow_schema::{Field, Schema, SchemaRef};
 use super::temp_store::{SessionCatalog, SessionTempStore, TempTxnJournal};
 use crate::cdc::{CdcCaptureMode, CdcConfig, CdcRecordingScope, CdcRetentionOverride};
 use crate::db::{Database, OwnedTransaction};
+use crate::dbsp::usage::ViewUses;
 use crate::dbsp::view::MaterializedView;
 use crate::error::{Error, Result};
 use crate::exec::batch::{ExecBatch, rows_to_record_batch, zero_col_record_batch};
@@ -227,6 +228,8 @@ pub struct SqlBatchStream<'a> {
     schema: SchemaRef,
     stats: AtomicExecutionStats,
     cancelled: CancelToken,
+    /// Keeps the views of the statement from expiring until the stream is dropped.
+    pub(crate) view_uses: ViewUses,
 }
 
 impl<'a> SqlBatchStream<'a> {
@@ -563,11 +566,13 @@ fn execute_plan_inner(
             for t in db.list_tables() {
                 rows.push(vec![Value::VarChar(t), Value::VarChar("TABLE".into())]);
             }
-            for v in db.list_views() {
-                rows.push(vec![
-                    Value::VarChar(v),
-                    Value::VarChar("MATERIALIZED VIEW".into()),
-                ]);
+            for (name, in_memory) in db.list_views_and_storage() {
+                let kind = if in_memory {
+                    "IN MEMORY MATERIALIZED VIEW"
+                } else {
+                    "MATERIALIZED VIEW"
+                };
+                rows.push(vec![Value::VarChar(name), Value::VarChar(kind.into())]);
             }
             Ok(SqlResult::Query {
                 columns: vec![
@@ -1120,17 +1125,31 @@ fn execute_plan_inner(
                 tag: "ALTER TABLE".into(),
             })
         }
+        PhysicalPlan::AlterViewSetTtl {
+            view_name,
+            ttl_secs,
+        } => {
+            ensure_no_open_txn(active_txn, "ALTER MATERIALIZED VIEW")?;
+            db.set_view_ttl(
+                view_name,
+                ttl_secs.map(|s| std::time::Duration::from_secs(s.into())),
+            )?;
+            Ok(SqlResult::CommandOk {
+                tag: "ALTER MATERIALIZED VIEW".into(),
+            })
+        }
         PhysicalPlan::AlterViewSetCdcRetention {
-            view_id, action, ..
+            view_id,
+            view_name,
+            action,
         } => {
             ensure_no_open_txn(active_txn, "ALTER MATERIALIZED VIEW")?;
             let vid = *view_id;
-            match action {
-                BoundRetentionAction::Reset => {
-                    db.set_view_cdc_retention(vid, None)?;
-                }
-                BoundRetentionAction::Set(updates) => {
-                    db.update_view_cdc_config(vid, |cfg| {
+            let (_, one) = db.use_view(view_name)?;
+            let altered = match action {
+                BoundRetentionAction::Reset => db.set_view_cdc_retention(vid, None).map(drop),
+                BoundRetentionAction::Set(updates) => db
+                    .update_view_cdc_config(vid, |cfg| {
                         let mut ov = cfg.view_retention.get(&vid).copied().unwrap_or_default();
                         apply_retention_updates(&mut ov, updates);
                         if ov.is_empty() {
@@ -1139,9 +1158,10 @@ fn execute_plan_inner(
                             cfg.view_retention.insert(vid, ov);
                         }
                         Ok(())
-                    })?;
-                }
-            }
+                    })
+                    .map(drop),
+            };
+            one.finish(altered)?;
             Ok(SqlResult::CommandOk {
                 tag: "ALTER MATERIALIZED VIEW".into(),
             })
@@ -1338,7 +1358,7 @@ fn execute_plan_inner(
             name,
             sql_definition,
             query,
-            refresh_mode,
+            options,
             if_not_exists,
         } => {
             ensure_no_open_txn(active_txn, "CREATE MATERIALIZED VIEW")?;
@@ -1348,7 +1368,7 @@ fn execute_plan_inner(
                 name,
                 sql_definition.clone(),
                 query,
-                *refresh_mode,
+                *options,
                 *if_not_exists,
                 Some(&view_stats),
             )?;
@@ -1580,6 +1600,7 @@ pub(crate) fn execute_session_stream<'a>(
                 schema: Arc::clone(&pipe_plan.output_schema),
                 stats,
                 cancelled: cancel,
+                view_uses: ViewUses::default(),
                 inner,
             })
         }
@@ -1623,6 +1644,7 @@ pub(crate) fn execute_session_stream<'a>(
                 schema,
                 stats: AtomicExecutionStats::from_stats(stats_val),
                 cancelled: cancel,
+                view_uses: ViewUses::default(),
                 inner: StreamInner::Static(batches.into_iter()),
             })
         }
@@ -1649,6 +1671,7 @@ pub(crate) fn execute_session_stream<'a>(
                 schema,
                 stats: AtomicExecutionStats::default(),
                 cancelled: cancel,
+                view_uses: ViewUses::default(),
                 inner: StreamInner::Static(batches.into_iter()),
             })
         }
@@ -1694,6 +1717,7 @@ pub(crate) fn execute_session_stream<'a>(
                 schema,
                 stats: AtomicExecutionStats::default(),
                 cancelled: cancel,
+                view_uses: ViewUses::default(),
                 inner: StreamInner::Static(batches.into_iter()),
             })
         }
@@ -1923,11 +1947,13 @@ pub(crate) fn prepared_view(
 ) -> Result<Arc<MaterializedView>> {
     db.get_view(name)
         .filter(|view| view.registration_id() == registration_id)
-        .ok_or_else(|| {
-            Error::SqlExec(format!(
-                "prepared statement invalidated: materialized view '{name}' was dropped or replaced"
-            ))
-        })
+        .ok_or_else(|| stale_view(name))
+}
+
+pub(crate) fn stale_view(name: &str) -> Error {
+    Error::SqlExec(format!(
+        "prepared statement invalidated: materialized view '{name}' was dropped or replaced"
+    ))
 }
 
 fn execute_read_plan(

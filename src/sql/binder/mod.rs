@@ -11,7 +11,9 @@ use sqlparser::tokenizer::{Location, Token, Tokenizer};
 use super::temp_store::SessionCatalog;
 use crate::db::Database;
 use crate::error::{Error, Result};
-use crate::page::meta::{ViewCatalogEntry, ViewRefreshMode, ViewTableBinding};
+use crate::page::meta::{
+    RequestedStorage, ViewCatalogEntry, ViewOptions, ViewRefreshMode, ViewTableBinding,
+};
 use crate::sql::expr::{BinaryOp, BoundExpr, ScalarFunc, UnaryOp, eval_expr, fold_balanced_bound};
 use crate::sql::types::{
     ColumnMeta, ExprType, coerce_value, infer_binary_type, infer_unary_type, normalize_ident,
@@ -89,7 +91,7 @@ fn bind_statement_with_ctas(
                 name,
                 sql_definition: String::new(),
                 query,
-                refresh_mode: ViewRefreshMode::Sync,
+                options: ViewRefreshMode::Sync.into(),
                 if_not_exists: cv.if_not_exists,
             })
         }

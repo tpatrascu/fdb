@@ -866,7 +866,7 @@ fn view_selection_scratch(batch: &RecordBatch) -> usize {
 }
 
 /// Interleave rows `(batch_idx, row_idx)` from `batches` into a single compact `RecordBatch`.
-fn gather_interleaved(
+pub(in crate::exec::spill) fn gather_interleaved(
     schema: &SchemaRef,
     batches: &[RecordBatch],
     picks: &[(usize, usize)],

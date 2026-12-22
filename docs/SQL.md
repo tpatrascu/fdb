@@ -306,6 +306,8 @@ ALTER MATERIALIZED VIEW view_name SET CDC RETENTION (option = value | DEFAULT [,
 ALTER MATERIALIZED VIEW view_name RESET CDC RETENTION;
 ```
 
+`ALTER MATERIALIZED VIEW` also sets the [TTL](#delete-unused-views) of a view.
+
 - Persists internal `CdcConfig` settings in WAL-backed `CatalogData` (`segment_size_bytes`, `min_retention_secs`, `max_retention_secs`, `max_retention_bytes`, `view_min_retention_secs`, `view_max_retention_secs`, `view_max_retention_bytes`, `wal_chunk_rows`, `wal_chunk_bytes`, `max_txn_frame_bytes`, `max_txn_delta_rows`, `max_txn_delta_bytes`, `sync_on_append`).
 - `ALTER MATERIALIZED VIEW ... SET/RESET CDC RETENTION` configures per-view 6C output log retention (`min_retention_secs`, `max_retention_secs`, `max_retention_bytes`). All CDC DDL must run outside an explicit transaction.
 
@@ -336,14 +338,24 @@ DROP INDEX [IF EXISTS] index_name;
 #### `CREATE MATERIALIZED VIEW` & `DROP MATERIALIZED VIEW`
 
 ```sql
-CREATE MATERIALIZED VIEW [IF NOT EXISTS] view_name [REFRESH SYNC | REFRESH ASYNC] AS
-    select_query;
+CREATE MATERIALIZED VIEW [IF NOT EXISTS] view_name
+    [REFRESH SYNC | REFRESH ASYNC]
+    [IN MEMORY [(limit_bytes = N)]]
+    [WITH (ttl_secs = N)]
+    AS select_query;
+
+ALTER MATERIALIZED VIEW view_name SET (ttl_secs = N);
+ALTER MATERIALIZED VIEW view_name RESET (ttl_secs);
 
 DROP [MATERIALIZED] VIEW [IF EXISTS] view_name;
 ```
 
+The options may come in any order, each at most once.
+
 - Compiles any incrementalizable SQL query through the optimizer (`PlanGraph -> DbspCircuit`) into a unified out-of-core spine-backed `MaterializedView` (`REFRESH SYNC` by default; `REFRESH ASYNC` spawns a background worker tailing CDC). See [§9](#9-sql--live-dbsp-materialized-views) for the exact supported constructs and `Error::ViewNotIncremental` rules.
-- Both statements are durable when they return. The view's text is stored in the catalog page, which all tables, indexes and views share. If it does not fit, the statement fails with `Error::PageFull`.
+- `IN MEMORY` keeps the view in RAM only and deletes it when the database closes. See [In-memory views](#in-memory-views).
+- `ttl_secs` deletes the view after it has not been used for that long. See [Delete unused views](#delete-unused-views).
+- For views without `IN MEMORY`, these statements are durable when they return. The view's text is stored in the catalog page, which all tables, indexes and views share. If it does not fit, the statement fails with `Error::PageFull`.
 - `DROP VIEW` is accepted as an alias for `DROP MATERIALIZED VIEW`. Dropping a view referenced by another view, or named by a [durable subscription](CDC.md#durable-view-subscriptions), fails with `Error::SqlExec`.
 
 #### Introspection, Session Settings & Maintenance
@@ -1037,6 +1049,44 @@ Constructs that cannot be maintained incrementally (unbounded `ORDER BY` without
 
 **Lifecycle:** Creating a view seeds it from a consistent MVCC snapshot at the current `commit_ts`. The view and its contents survive restarts, including crashes. `CHECKPOINT` also saves the state of all views, which shortens the next open. See [Keep views across restarts](DBSP_ZSETS.md#keep-views-across-restarts). A view's output columns are fixed at creation: `ALTER TABLE ADD COLUMN` on a source table preserves existing view bindings and continues maintaining them cleanly.
 
+### In-memory views
+
+```sql
+CREATE MATERIALIZED VIEW hot IN MEMORY (limit_bytes = 16777216) AS
+    SELECT g, COUNT(*) AS n FROM t GROUP BY g;
+```
+
+An in-memory view accepts the same queries as any other view and is read the same way. The differences:
+
+- **Nothing survives a restart.** The view is not in the catalog or the WAL. After a close or a crash it is gone, and the application has to create it again.
+- **Its contents never go to disk.** Commits do no extra I/O for a `REFRESH SYNC` view. A `REFRESH ASYNC` view still needs the CDC log of its source tables. While the view is being created, reading its input may use temporary files.
+- **Its memory has a hard limit**, `limit_bytes`, from 1 MiB to 4 GiB minus one byte. The default is `exec.in_memory_view_default_limit_bytes`. The limits of all in-memory views together must fit `exec.in_memory_view_budget_bytes`, which is separate from the memory of queries.
+- **A view that outgrows its limit is evicted.** The commit succeeds. The view gives up its contents, and so does every in-memory view that reads it. From then on, reading it fails with `Error::ViewEvicted`, never with old or missing rows. Drop it and create it again, with a larger limit if needed. `IF NOT EXISTS` does not replace an evicted view.
+- **A view that does not fit when it is created** fails with `Error::ViewMemoryExceeded`.
+- Changes queued for a [change subscription](RUST_API.md) count towards the limit. By default a subscriber may hold a quarter of the limit. One that falls further behind gets `Error::CdcSlotExpired`, and the view stays.
+- A durable view cannot read an in-memory one. The opposite works.
+- A transaction that wrote to a source table before the view was created, and commits afterwards, can fail with `Error::CdcConsumerRaced`. This holds for every view, but in-memory views are created at each start. Create them before you let writers in.
+- Checkpoints of the view, durable CDC slots, view CDC retention and event-time floors are not supported.
+
+`SHOW TABLES` lists these views as `IN MEMORY MATERIALIZED VIEW`, and `EXPLAIN DBSP` shows their storage. For sizing, see [OPERATIONS.md](OPERATIONS.md#size-in-memory-views).
+
+### Delete unused views
+
+```sql
+CREATE MATERIALIZED VIEW report WITH (ttl_secs = 604800) AS SELECT ...;
+ALTER MATERIALIZED VIEW report SET (ttl_secs = 86400);
+ALTER MATERIALIZED VIEW report RESET (ttl_secs);
+```
+
+A view with a TTL is dropped once nobody has used it for `ttl_secs` seconds. Without a TTL it stays until you drop it.
+
+> [!WARNING]
+> Expiry is a real `DROP MATERIALIZED VIEW`. The definition and all saved state are deleted, and cannot be brought back.
+
+- **Use** is what users do with the view: queries that read it, reads and waits from Rust, open change subscriptions, `ALTER`, and an explicit checkpoint of the view. Changes to its source tables, background work, `SHOW` and `DESCRIBE` are not use.
+- A view does not expire while a query reads it, another view reads it, or a durable CDC slot names it.
+- **Opening the database gives every view its full TTL again.** Only the TTL is saved, not the time a view has been unused. A database that is reopened more often than the TTL never deletes the view.
+
 ---
 
 ## 10. Not Supported
@@ -1051,7 +1101,7 @@ The SQL binder ([`src/sql/binder/mod.rs`](../src/sql/binder/mod.rs)), IR lowerin
 | **Aggregates & Windows** | `IGNORE NULLS` / `RESPECT NULLS`; `DISTINCT` inside window functions or `ARG_MIN`/`ARG_MAX`; `GROUPS` window frames; ordered-set aggregates other than `MODE`. |
 | **Expressions & Functions** | Date/time functions (`NOW`, `EXTRACT`, `DATE_TRUNC`); trigonometric/hyperbolic math functions (`SIN`, `COS`, `TAN`, etc.); string functions beyond `LOWER`/`UPPER`/`LENGTH`/`SUBSTRING`/`TRIM`/`CONCAT` (no `REPLACE`, `SPLIT_PART`, `POSITION`, `LPAD`/`RPAD`, regex `~`/`SIMILAR TO`); the `^` spelling for XOR (use `#`); `?` / `:name` parameter placeholders (use `$1`, `$2`, ...); 3+ part compound identifiers (`schema.table.col`). |
 | **Transactions & `EXPLAIN`** | Nested transactions / `SAVEPOINT` / `RELEASE SAVEPOINT` / `ROLLBACK TO`; permanent DDL, permanent `TRUNCATE`, `VACUUM`, or `CHECKPOINT` inside an open transaction; `EXPLAIN ANALYZE` of DML or DDL; `EXPLAIN VERBOSE`, `EXPLAIN QUERY PLAN`, `EXPLAIN ESTIMATE`, `EXPLAIN FORMAT ...`, `EXPLAIN (...)` options other than `ANALYZE`, and nested `EXPLAIN`. |
-| **Materialized Views** | Non-incremental constructs (`Error::ViewNotIncremental`): unbounded `ORDER BY` without `LIMIT`, `OFFSET` without `LIMIT`, `_row_id`, query parameters `$1`, scalar subqueries (`Join(Single)`), expression-position mark joins (`Join(Mark)`), recursion with `USING KEY`, `MODE`, non-deterministic functions (`random`/`setseed`), `REFRESH SYNC` depending on `REFRESH ASYNC`; manual `REFRESH MATERIALIZED VIEW` statement. |
+| **Materialized Views** | Non-incremental constructs (`Error::ViewNotIncremental`): unbounded `ORDER BY` without `LIMIT`, `OFFSET` without `LIMIT`, `_row_id`, query parameters `$1`, scalar subqueries (`Join(Single)`), expression-position mark joins (`Join(Mark)`), recursion with `USING KEY`, `MODE`, non-deterministic functions (`random`/`setseed`), `REFRESH SYNC` depending on `REFRESH ASYNC`, a durable view depending on an in-memory one; manual `REFRESH MATERIALIZED VIEW` statement. |
 
 ---
 

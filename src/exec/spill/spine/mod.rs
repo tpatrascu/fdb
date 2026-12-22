@@ -393,6 +393,8 @@ pub struct ColumnarSpine {
     total_mem_bytes: usize,
     memory: Arc<MemoryManager>,
     backing: SpineBacking,
+    /// The backing refuses to create files (see [`ram`]).
+    ram_only: bool,
     target_batch_size: usize,
     enable_bloom: bool,
     compactions: u64,
@@ -430,6 +432,7 @@ impl ColumnarSpine {
             mem_budget_bytes: mem_budget_bytes.max(1),
             total_mem_bytes: 0,
             memory,
+            ram_only: backing.is_refusing(),
             backing,
             target_batch_size: target_batch_size.max(1),
             enable_bloom: true,
@@ -629,6 +632,11 @@ impl ColumnarSpine {
             .saturating_add(pending_mem_bytes)
             .saturating_add(incoming_mem_bytes)
             > self.mem_budget_bytes
+        {
+            return false;
+        }
+        if self.ram_only
+            && self.is_ram_merge_due(pending_mem_bytes.saturating_add(incoming_mem_bytes))
         {
             return false;
         }
@@ -933,6 +941,13 @@ impl ColumnarSpine {
         while next_levels.len() < 3 {
             next_levels.push(Vec::new());
         }
+        if self.ram_only {
+            for run in staged_runs {
+                next_levels[0].extend(self.adopt_run(run)?);
+            }
+            let merges = self.settle_ram_levels(&mut next_levels)?;
+            return self.finish_update(next_levels, merges);
+        }
         let mut next_mem_bytes = self.total_mem_bytes;
         let mut added_compactions = 0u64;
 
@@ -1017,9 +1032,27 @@ impl ColumnarSpine {
             added_compactions += 1;
             lvl += 1;
         }
+        debug_assert_eq!(
+            next_mem_bytes,
+            next_levels
+                .iter()
+                .flatten()
+                .map(SpineRun::mem_bytes)
+                .sum::<usize>()
+        );
+        self.finish_update(next_levels, added_compactions)
+    }
+
+    /// Build everything Stage 3 needs to install `next_levels`.
+    fn finish_update(
+        &self,
+        mut next_levels: Vec<Vec<SpineRun>>,
+        added_compactions: u64,
+    ) -> Result<PreparedSpineUpdate> {
         while next_levels.len() > 3 && next_levels.last().is_some_and(Vec::is_empty) {
             next_levels.pop();
         }
+        let next_mem_bytes = next_levels.iter().flatten().map(SpineRun::mem_bytes).sum();
         // `reserve` is relative to `len`, so ask for the shortfall against `len` to guarantee
         // `capacity >= LEVEL_FANOUT`: Tier-1 `apply_optimistic_l0_run` pushes into L0 at Stage 3
         // and relies on this headroom to never reallocate.
@@ -1090,7 +1123,22 @@ impl ColumnarSpine {
     /// Move all runs into one on-disk run of this spine's own backing, optionally calling
     /// `fdatasync`. The contents do not change. This frees memory; a view checkpoint copies
     /// the state instead and leaves the live spine alone (see [`SpineCapture::export`]).
+    ///
+    /// A RAM-only spine merges its runs into one in RAM instead, if there is room.
     pub fn flush_all_to_disk(&mut self, sync_data: bool) -> Result<Vec<Arc<RunFileReader>>> {
+        if self.ram_only {
+            let merged = match self.merge_runs_in_ram(&self.published_runs, true) {
+                Err(Error::MemoryLimitExceeded { .. }) => return Ok(Vec::new()),
+                merged => merged?,
+            };
+            let mut levels = vec![Vec::new(), Vec::new(), Vec::new()];
+            levels[2].extend(merged.map(SpineRun::InMemory));
+            let update = self.finish_update(levels, 1)?;
+            let version = self.content_version;
+            let _retired = self.apply_prepared(update);
+            self.content_version = version;
+            return Ok(Vec::new());
+        }
         let mut all_runs: Vec<SpineRun> = Vec::new();
         for level in &self.levels {
             all_runs.extend(level.iter().cloned());
@@ -1161,6 +1209,16 @@ impl ColumnarSpine {
         all_runs.retain(|r| !r.is_empty());
         if all_runs.len() <= 1 {
             return Ok(update);
+        }
+        if self.ram_only {
+            let merged = match self.merge_runs_in_ram(&all_runs, true) {
+                // The unmerged runs hold the same rows.
+                Err(Error::MemoryLimitExceeded { .. }) => return Ok(update),
+                merged => merged?,
+            };
+            let mut levels = vec![Vec::new(), Vec::new(), Vec::new()];
+            levels[2].extend(merged.map(SpineRun::InMemory));
+            return self.finish_update(levels, update.added_compactions.saturating_add(1));
         }
         let mut next_levels = vec![
             Vec::with_capacity(LEVEL_FANOUT),
@@ -1302,7 +1360,7 @@ impl ColumnarSpine {
         let mut key_res = self.reserve("spine_key_encode");
         if let Err(err) = key_res.try_grow(est.peak_encode_bytes) {
             return match err {
-                Error::MemoryLimitExceeded { .. } => self
+                Error::MemoryLimitExceeded { .. } if !self.ram_only => self
                     .spill_oversized_batch(batch, ChunkKeys::Encode(&self.key_spec))
                     .map(|opt| opt.map(SpineRun::OnDisk)),
                 other => Err(other),
@@ -1317,7 +1375,9 @@ impl ColumnarSpine {
             Ok(Some(mem_run)) => {
                 // Encoded input keys are no longer needed once `mem_run` owns its consolidated keys.
                 drop(owned_keys);
-                if mem_run.mem_bytes <= self.mem_budget_bytes && !self.memory.should_spill() {
+                if self.ram_only
+                    || mem_run.mem_bytes <= self.mem_budget_bytes && !self.memory.should_spill()
+                {
                     Ok(Some(SpineRun::InMemory(mem_run)))
                 } else {
                     match self.write_single_mem_run_to_disk(mem_run) {
@@ -1330,7 +1390,7 @@ impl ColumnarSpine {
                 }
             }
             Ok(None) => Ok(None),
-            Err(Error::MemoryLimitExceeded { .. }) => {
+            Err(Error::MemoryLimitExceeded { .. }) if !self.ram_only => {
                 // Retry chunked staging while `owned_keys` stays charged in its own reservation;
                 // if holding the full key buffer still leaves too little room, release it and
                 // re-encode per admitted chunk.
@@ -1358,7 +1418,9 @@ impl ColumnarSpine {
         let build_res = self.reserve("spine_mem_run");
         match self.try_build_mem_run_keyed_with_res(batch, keys, true, build_res) {
             Ok(Some(mem_run)) => {
-                if mem_run.mem_bytes <= self.mem_budget_bytes && !self.memory.should_spill() {
+                if self.ram_only
+                    || mem_run.mem_bytes <= self.mem_budget_bytes && !self.memory.should_spill()
+                {
                     Ok(Some(SpineRun::InMemory(mem_run)))
                 } else {
                     match self.write_single_mem_run_to_disk(mem_run) {
@@ -1371,7 +1433,7 @@ impl ColumnarSpine {
                 }
             }
             Ok(None) => Ok(None),
-            Err(Error::MemoryLimitExceeded { .. }) => {
+            Err(Error::MemoryLimitExceeded { .. }) if !self.ram_only => {
                 // Oversized incoming delta: chunk into admitted slices, spill each chunk, and merge.
                 self.spill_oversized_batch(batch, ChunkKeys::Encoded(keys))
                     .map(|opt| opt.map(SpineRun::OnDisk))
@@ -1412,6 +1474,9 @@ mod checkpoint;
 pub(crate) use checkpoint::*;
 mod compact;
 use compact::*;
+mod ram;
+#[cfg(test)]
+use ram::RAM_MAX_RUNS;
 mod retain;
 #[cfg(test)]
 mod tests;

@@ -60,9 +60,16 @@ impl TableId {
     }
 }
 
-/// Durable materialized view identifier in the catalog.
+/// Materialized view identifier. The IDs of durable views are in the catalog.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
 pub struct ViewId(pub u32);
+
+impl ViewId {
+    /// Whether this ID belongs to an in-memory view. Such IDs are never written to disk.
+    pub fn is_in_memory(self) -> bool {
+        self.0 & TEMP_ID_BIT != 0
+    }
+}
 
 /// Secondary index identifier in the catalog. `IndexId(0)` denotes "no index".
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]

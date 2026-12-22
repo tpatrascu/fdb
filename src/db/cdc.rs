@@ -69,12 +69,7 @@ impl Database {
         f: impl FnOnce(&mut CdcConfig) -> Result<()>,
     ) -> Result<CdcConfig> {
         self.apply_cdc_config_mutation(|cfg, cat| {
-            if !cat.views_catalog.iter().any(|v| v.view_id == view_id) {
-                return Err(Error::SqlPlan(format!(
-                    "materialized view ID {} not found",
-                    view_id.0
-                )));
-            }
+            require_cataloged_view(cat, view_id)?;
             f(cfg)
         })
     }
@@ -132,12 +127,7 @@ impl Database {
         retention: Option<CdcRetentionOverride>,
     ) -> Result<CdcConfig> {
         self.apply_cdc_config_mutation(|cfg, cat| {
-            if !cat.views_catalog.iter().any(|v| v.view_id == view_id) {
-                return Err(Error::SqlPlan(format!(
-                    "materialized view ID {} not found",
-                    view_id.0
-                )));
-            }
+            require_cataloged_view(cat, view_id)?;
             match retention {
                 Some(ov) if !ov.is_empty() => {
                     cfg.view_retention.insert(view_id, ov);
@@ -396,6 +386,10 @@ impl Database {
             let view = self.views.get_view_by_id(id);
             let _enroll = view.as_ref().map(|view| view.lock_enrollment());
             self.cdc.drop_slot(name, generation)?;
+            if let Some(view) = &view {
+                // The slot kept the view in use until now.
+                view.usage().touch();
+            }
             if let Some(view) = &view
                 && let Some(epoch) = view.epoch()
                 && slot.view_epoch == Some(epoch.id())
@@ -528,18 +522,9 @@ impl Database {
         }
     }
 
-    /// Queue a serialized catalog image without auto-spilling the WAL. An ordinary append may
-    /// fail after queuing its record, so reclaiming staged pages on that error would leave a
-    /// future flush able to publish a catalog referencing those freed pages. Publish first and
-    /// report any I/O failure from `install_logged_catalog_image` as an uncertain outcome.
+    /// See [`CatalogWriter::log`].
     pub(super) fn log_catalog_image(&self, buf: &PageBuf) -> Result<Lsn> {
-        self.wal.append_buffered(
-            TxnId::NONE,
-            WalRecord::PageImage {
-                page_id: PageId::CATALOG,
-                image: buf.as_slice().to_vec(),
-            },
-        )
+        self.view_dropper.writer.log(buf)
     }
 
     /// Report a DDL catalog-install failure that left a reserved-and-published CDC `commit_ts`
@@ -607,6 +592,21 @@ pub(super) fn check_cdc_frame_fits(cdc: &CdcConfig, frame_len: usize) -> Result<
             "transaction CDC frame is {frame_len} bytes, which exceeds the \
              {limit} byte per-transaction limit (cdc.max_txn_frame_bytes); \
              split the transaction into smaller commits"
+        )));
+    }
+    Ok(())
+}
+
+fn require_cataloged_view(cat: &CatalogState, view_id: ViewId) -> Result<()> {
+    if view_id.is_in_memory() {
+        return Err(Error::SqlPlan(
+            "in-memory views do not support CDC retention".into(),
+        ));
+    }
+    if !cat.views_catalog.iter().any(|v| v.view_id == view_id) {
+        return Err(Error::SqlPlan(format!(
+            "materialized view ID {} not found",
+            view_id.0
         )));
     }
     Ok(())

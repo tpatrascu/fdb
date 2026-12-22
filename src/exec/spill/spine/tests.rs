@@ -2190,3 +2190,293 @@ fn p7_2_failed_reseeks_corrupt_fences_and_cancellation_release_cleanly() {
         assert_eq!(mem.used_bytes(), 0);
     }
 }
+
+// ---- RAM-only spines ----
+
+fn ram_spine(limit: usize) -> (Arc<MemoryManager>, Arc<SpillManager>, ColumnarSpine) {
+    let mem = Arc::new(MemoryManager::new(limit, 1.0));
+    let spill = Arc::new(SpillManager::refusing(
+        Arc::new(RunFdPool::default()),
+        Arc::clone(&mem),
+    ));
+    let spine = ColumnarSpine::new(
+        kv_schema(),
+        SpineKeySpec::FullRow,
+        limit,
+        Arc::clone(&mem),
+        SpineBacking::ephemeral(Arc::clone(&spill)),
+        64,
+        None,
+    )
+    .unwrap();
+    assert!(spine.is_ram_only());
+    (mem, spill, spine)
+}
+
+fn spillable_spine(budget: usize) -> (Arc<MemoryManager>, ColumnarSpine) {
+    let mem = Arc::new(MemoryManager::new(64 << 20, 0.75));
+    let spine = ColumnarSpine::new(
+        kv_schema(),
+        SpineKeySpec::FullRow,
+        budget,
+        Arc::clone(&mem),
+        SpineBacking::ephemeral(Arc::new(SpillManager::ephemeral())),
+        64,
+        None,
+    )
+    .unwrap();
+    (mem, spine)
+}
+
+/// Deterministic inserts, updates and deletes that keep about `keys` rows alive.
+type ChurnRow = (Option<i64>, Option<String>, i64);
+
+fn churn(seed: u64, keys: i64, steps: usize) -> Vec<Vec<ChurnRow>> {
+    let mut state = seed | 1;
+    let mut next = move || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state
+    };
+    let mut live: std::collections::BTreeMap<i64, String> = Default::default();
+    (0..steps)
+        .map(|_| {
+            let mut delta = Vec::new();
+            for _ in 0..1 + next() % 5 {
+                let k = (next() % keys as u64) as i64;
+                if let Some(old) = live.remove(&k) {
+                    delta.push((Some(k), Some(old), -1));
+                }
+                if !next().is_multiple_of(4) {
+                    let v = format!("value-{}-{}", next() % 1000, "x".repeat((k % 40) as usize));
+                    live.insert(k, v.clone());
+                    delta.push((Some(k), Some(v), 1));
+                }
+            }
+            delta
+        })
+        .collect()
+}
+
+fn insert_rows(spine: &mut ColumnarSpine, rows: &[(Option<i64>, Option<String>, i64)]) {
+    let rows: Vec<_> = rows
+        .iter()
+        .map(|(k, v, w)| (*k, v.as_deref(), *w))
+        .collect();
+    if !rows.is_empty() {
+        let batch = make_kv_batch(&kv_schema(), &rows);
+        spine.insert_delta(&batch).unwrap();
+    }
+}
+
+#[test]
+fn a_ram_only_spine_holds_the_same_rows_as_a_spilling_one() {
+    for seed in 1..=8 {
+        let (mem, spill, mut ram) = ram_spine(32 << 20);
+        let (_mem, mut disk) = spillable_spine(8 << 10);
+        for (step, delta) in churn(seed * 7919, 300, 400).iter().enumerate() {
+            insert_rows(&mut ram, delta);
+            insert_rows(&mut disk, delta);
+            if step % 57 == 0 {
+                assert_eq!(drain_kv(&ram.snapshot()), drain_kv(&disk.snapshot()));
+            }
+            if step == 200 {
+                assert!(ram.flush_all_to_disk(false).unwrap().is_empty());
+                assert!(ram.stats().mem_runs <= 1);
+            }
+        }
+        assert!(disk.stats().disk_runs > 0, "the other spine must spill");
+        assert_eq!(drain_kv(&ram.snapshot()), drain_kv(&disk.snapshot()));
+        assert_eq!(ram.stats().disk_runs, 0);
+        assert_eq!(spill.files_refused(), 0);
+        drop(ram);
+        assert_eq!(mem.used_bytes(), 0);
+    }
+}
+
+#[test]
+fn a_ram_only_spine_merges_split_weights_exactly() {
+    let (_, _, mut spine) = ram_spine(8 << 20);
+    let schema = kv_schema();
+    for w in [i64::MAX, i64::MAX, 5, i64::MIN, -3] {
+        let batch = make_kv_batch(&schema, &[(Some(1), Some("a"), w), (Some(2), None, 1)]);
+        spine.insert_delta(&batch).unwrap();
+    }
+    // One more than a scan can return, so it takes two rows until a later delta lowers it.
+    spine.flush_all_to_disk(false).unwrap();
+    assert_eq!(spine.published_runs.len(), 1);
+    assert_eq!(spine.published_runs[0].row_count(), 3);
+    let batch = make_kv_batch(&schema, &[(Some(1), Some("a"), -10)]);
+    spine.insert_delta(&batch).unwrap();
+    spine.flush_all_to_disk(false).unwrap();
+    assert_eq!(
+        drain_kv(&spine.snapshot()),
+        vec![
+            (Some(1), Some("a".into()), i64::MAX - 9),
+            (Some(2), None, 5)
+        ]
+    );
+}
+
+#[test]
+fn a_small_ram_only_spine_does_not_grow_with_its_history() {
+    let (mem, spill, mut spine) = ram_spine(16 << 20);
+    let mut most = 0;
+    for (step, delta) in churn(42, 200, 12_000).iter().enumerate() {
+        insert_rows(&mut spine, delta);
+        if step > 1000 {
+            most = most.max(mem.used_bytes());
+        }
+        assert!(spine.published_runs.len() <= RAM_MAX_RUNS);
+    }
+    spine.flush_all_to_disk(false).unwrap();
+    let compact = mem.used_bytes();
+    // Half again for later runs, and small fixed costs of up to a dozen runs.
+    assert!(
+        most <= compact * 2 + 32 * 1024,
+        "{most} bytes at most, {compact} when compact"
+    );
+    assert_eq!(spill.files_refused(), 0);
+}
+
+#[test]
+fn a_ram_only_spine_puts_off_merges_that_do_not_fit() {
+    let (mem, _, mut spine) = ram_spine(4 << 20);
+    let rows: Vec<_> = (0..4000)
+        .map(|k| (Some(k), Some(format!("{k:0>100}")), 1))
+        .collect();
+    insert_rows(&mut spine, &rows);
+    // Leave room for small deltas but not for a second copy of the state.
+    let mut other = mem.reserve("other", None);
+    other
+        .try_grow(mem.limit_bytes() - mem.used_bytes() - 200_000)
+        .unwrap();
+    let mut refused = None;
+    let mut inserted = 4000;
+    for chunk in 0..200 {
+        let rows: Vec<_> = (0..20)
+            .map(|i| (Some(10_000 + chunk * 20 + i), Some("y".repeat(20)), 1))
+            .collect();
+        let rows: Vec<_> = rows
+            .iter()
+            .map(|(k, v, w)| (*k, v.as_deref(), *w))
+            .collect();
+        match spine.prepare_delta(&make_kv_batch(&kv_schema(), &rows)) {
+            Ok(update) => {
+                drop(spine.apply_prepared(update));
+                inserted += 20;
+            }
+            Err(err) => {
+                refused = Some(err);
+                break;
+            }
+        }
+    }
+    assert!(
+        matches!(refused, Some(Error::MemoryLimitExceeded { .. })),
+        "{refused:?}"
+    );
+    assert_eq!(drain_kv(&spine.snapshot()).len(), inserted);
+    // With room again, the same spine goes on.
+    drop(other);
+    insert_rows(&mut spine, &[(Some(-1), None, 1)]);
+    assert_eq!(drain_kv(&spine.snapshot()).len(), inserted + 1);
+}
+
+#[test]
+fn a_ram_only_spine_adopts_foreign_and_disk_runs() {
+    let rows: Vec<_> = (0..500)
+        .map(|k| (Some(k), Some(format!("row {k} {}", "z".repeat(30))), 1))
+        .collect();
+    for budget in [1usize << 20, 1024] {
+        let (foreign, mut source) = spillable_spine(budget);
+        insert_rows(&mut source, &rows);
+        let on_disk = source.stats().disk_runs > 0;
+        assert_eq!(on_disk, budget == 1024);
+
+        let (mem, spill, mut spine) = ram_spine(8 << 20);
+        let runs = source.snapshot().runs().to_vec();
+        let update = spine.prepare_from_staged_runs(runs).unwrap();
+        drop(spine.apply_prepared(update));
+        let expected = drain_kv(&source.snapshot());
+        drop(source);
+        assert_eq!(foreign.used_bytes(), 0, "the source is free again");
+        assert!(mem.used_bytes() > 0);
+        assert_eq!(drain_kv(&spine.snapshot()), expected);
+
+        // Its own runs stay as they are.
+        let own = spine.snapshot().runs()[0].clone();
+        let SpineRun::InMemory(own) = own else {
+            panic!("on disk")
+        };
+        let adopted = spine
+            .adopt_run(SpineRun::InMemory(Arc::clone(&own)))
+            .unwrap();
+        assert!(matches!(adopted, Some(SpineRun::InMemory(m)) if Arc::ptr_eq(&m, &own)));
+        assert_eq!(spill.files_refused(), 0);
+    }
+}
+
+#[test]
+fn ram_staging_merges_many_batches_into_one_run() {
+    let (mem, spill, spine) = ram_spine(32 << 20);
+    let schema = kv_schema();
+    let mut stager = spine.run_stager();
+    for chunk in 0..300i64 {
+        let rows: Vec<_> = (0..50)
+            .map(|i| (Some((i * 7919 + chunk) % 5000), Some("v"), 1))
+            .collect();
+        let batch = make_kv_batch(&schema, &rows);
+        let keys = SpineKeySpec::FullRow.encode_keys(&batch.batch).unwrap();
+        stager.push(&batch, &keys).unwrap();
+    }
+    let runs = stager.finish().unwrap();
+    assert_eq!(runs.len(), 1);
+    let snap = SpineSnapshot::from_runs(schema, runs, Arc::clone(&mem), 64);
+    assert_eq!(drain_kv(&snap).iter().map(|r| r.2).sum::<i64>(), 15_000);
+    assert_eq!(spill.files_refused(), 0);
+    drop(snap);
+    assert_eq!(mem.used_bytes(), 0);
+}
+
+/// Every refused allocation of an update is a clean error or a merge put off, never a changed
+/// spine or a lost row.
+#[test]
+fn a_ram_only_update_survives_the_refusal_of_any_allocation() {
+    use crate::exec::spill::memory::refuse_nth_admission;
+    let deltas = churn(99, 50, 40);
+    let (last, before) = deltas.split_last().unwrap();
+    let rows: Vec<_> = last
+        .iter()
+        .map(|(k, v, w)| (*k, v.as_deref(), *w))
+        .collect();
+    let batch = make_kv_batch(&kv_schema(), &rows);
+    let (_mem, mut reference) = spillable_spine(8 << 20);
+    deltas.iter().for_each(|d| insert_rows(&mut reference, d));
+    let expected = drain_kv(&reference.snapshot());
+    let mut completed = false;
+    for n in 1..200 {
+        let (_, _, mut spine) = ram_spine(8 << 20);
+        before.iter().for_each(|d| insert_rows(&mut spine, d));
+        let old = drain_kv(&spine.snapshot());
+        let (result, label) = refuse_nth_admission(n, || spine.prepare_delta(&batch));
+        match result {
+            Ok(update) => {
+                assert_eq!(drain_kv(&spine.snapshot()), old);
+                drop(spine.apply_prepared(update));
+            }
+            Err(Error::MemoryLimitExceeded { .. }) => {
+                assert_eq!(drain_kv(&spine.snapshot()), old, "{label:?}");
+                spine.insert_delta(&batch).unwrap();
+            }
+            Err(err) => panic!("{label:?}: {err}"),
+        }
+        assert_eq!(drain_kv(&spine.snapshot()), expected, "{label:?}");
+        if label.is_none() {
+            completed = true;
+            break;
+        }
+    }
+    assert!(completed);
+}

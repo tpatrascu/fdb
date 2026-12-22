@@ -30,6 +30,8 @@ use crate::types::{TableId, TableSchema, TxnId, ViewId};
 #[derive(Debug, Clone)]
 pub(crate) struct RecordingPolicy {
     pub(crate) scope: CdcRecordingScope,
+    /// Tables whose changes commits hand to in-memory views. They are not recorded for that.
+    feeds: Vec<TableId>,
     pub(crate) config: Arc<CdcConfig>,
 }
 
@@ -47,6 +49,12 @@ impl RecordingPolicy {
     #[inline]
     pub(crate) fn includes(&self, table_id: TableId) -> bool {
         self.scope.includes(table_id)
+    }
+
+    /// Whether a transaction has to keep the logical changes it makes to `table_id`.
+    #[inline]
+    pub(crate) fn buffers(&self, table_id: TableId) -> bool {
+        self.includes(table_id) || self.feeds.binary_search(&table_id).is_ok()
     }
 }
 
@@ -72,6 +80,8 @@ struct ViewPins {
     positions: HashMap<ViewId, (u64, Vec<TableId>)>,
     /// Cut and transitive base tables of the durable checkpoint a reopen would restore.
     checkpoints: HashMap<ViewId, (u64, Vec<TableId>)>,
+    /// Transitive base tables of the `Sync` in-memory views. Those read no history.
+    feeds: HashMap<ViewId, Vec<TableId>>,
 }
 
 impl ViewPins {
@@ -601,6 +611,7 @@ impl CdcLog {
         let config = Arc::new(config);
         let initial_scope = Self::desired_scope_for(&config, &manifest.slots, &ViewPins::default());
         let initial_policy = Arc::new(RecordingPolicy {
+            feeds: Vec::new(),
             scope: initial_scope,
             config: Arc::clone(&config),
         });
@@ -749,6 +760,15 @@ impl CdcLog {
     fn sync_policy_locked(&self, guard: &CdcLogInner) {
         let policy = Arc::new(RecordingPolicy {
             scope: Self::effective_scope_locked(guard),
+            feeds: canonical_table_list(
+                &guard
+                    .view_pins
+                    .feeds
+                    .values()
+                    .flatten()
+                    .copied()
+                    .collect::<Vec<_>>(),
+            ),
             config: Arc::clone(&guard.config),
         });
         *self
@@ -2145,6 +2165,25 @@ impl CdcLog {
         self.sync_policy_locked(&guard);
     }
 
+    /// Have transactions keep their changes to `tables` for a `Sync` in-memory view, without
+    /// recording them. The view is fed by commits and never reads the log.
+    pub(crate) fn feed_view(&self, view_id: ViewId, tables: &[TableId]) {
+        let mut guard = self.lock_inner();
+        guard
+            .view_pins
+            .feeds
+            .insert(view_id, canonical_table_list(tables));
+        self.sync_policy_locked(&guard);
+    }
+
+    /// Undo [`Self::feed_view`].
+    pub(crate) fn stop_feeding_view(&self, view_id: ViewId) {
+        let mut guard = self.lock_inner();
+        if guard.view_pins.feeds.remove(&view_id).is_some() {
+            self.sync_policy_locked(&guard);
+        }
+    }
+
     /// Release every pin kept for `view_id` and reconcile coverage floors at `head`.
     ///
     /// Enforces the persist-before-stop invariant: if persisting the cleared coverage floors
@@ -2155,6 +2194,7 @@ impl CdcLog {
         guard.view_pins.seeds.remove(&view_id);
         guard.view_pins.positions.remove(&view_id);
         guard.view_pins.checkpoints.remove(&view_id);
+        guard.view_pins.feeds.remove(&view_id);
         let head = guard.last_commit_ts.max(guard.observed_commit_ts);
         self.persist_reconciled_coverage_locked(&mut guard, head)
     }

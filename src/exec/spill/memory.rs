@@ -3,7 +3,7 @@
 
 use std::mem::size_of;
 use std::ops::Deref;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -116,6 +116,68 @@ impl QueryMemoryAccount {
     }
 }
 
+/// Bounds the sum of the limits of all in-memory views of a database.
+#[derive(Debug)]
+pub(crate) struct ViewMemoryBudget {
+    total: usize,
+    claimed: AtomicUsize,
+    /// Views that ran out of memory since the database was opened.
+    pub(crate) evictions: AtomicU64,
+}
+
+impl ViewMemoryBudget {
+    pub(crate) fn new(total: usize) -> Self {
+        Self {
+            total,
+            claimed: AtomicUsize::new(0),
+            evictions: AtomicU64::new(0),
+        }
+    }
+
+    pub(crate) fn total(&self) -> usize {
+        self.total
+    }
+
+    pub(crate) fn claimed(&self) -> usize {
+        self.claimed.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn claim(self: &Arc<Self>, bytes: usize) -> Result<BudgetClaim> {
+        if self.total == 0 {
+            return Err(Error::InvalidConfig(
+                "in-memory views are turned off: exec.in_memory_view_budget_bytes is 0".into(),
+            ));
+        }
+        self.claimed
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |claimed| {
+                claimed.checked_add(bytes).filter(|&sum| sum <= self.total)
+            })
+            .map_err(|claimed| {
+                Error::InvalidConfig(format!(
+                    "no room for an in-memory view with limit_bytes {bytes}: exec.in_memory_view_budget_bytes is {} and other views claim {claimed}",
+                    self.total
+                ))
+            })?;
+        Ok(BudgetClaim {
+            budget: Arc::clone(self),
+            bytes,
+        })
+    }
+}
+
+/// Part of a [`ViewMemoryBudget`], given back on drop.
+#[derive(Debug)]
+pub(crate) struct BudgetClaim {
+    budget: Arc<ViewMemoryBudget>,
+    bytes: usize,
+}
+
+impl Drop for BudgetClaim {
+    fn drop(&mut self) {
+        self.budget.claimed.fetch_sub(self.bytes, Ordering::AcqRel);
+    }
+}
+
 /// Lock-free database-wide execution memory budget tracker.
 ///
 /// Enforces a hard `limit_bytes` cap across all concurrent OLAP operators (and Phase 5 DBSP
@@ -140,6 +202,9 @@ pub struct MemoryManager {
     release_cv: Condvar,
     /// Bounded record of refusals, loans and fallbacks (A1.2 diagnostics).
     trace: AdmissionTrace,
+    /// The part of a budget that this manager may use. Every reservation holds its manager, so
+    /// the claim lasts until the last one is gone.
+    _claim: Option<BudgetClaim>,
     #[cfg(test)]
     res_ops: AtomicUsize,
 }
@@ -185,9 +250,18 @@ impl MemoryManager {
             release_lock: Mutex::new(()),
             release_cv: Condvar::new(),
             trace: AdmissionTrace::new(),
+            _claim: None,
             #[cfg(test)]
             res_ops: AtomicUsize::new(0),
         }
+    }
+
+    /// The pool of one in-memory view. It never signals spill pressure, because nothing in it
+    /// may spill.
+    pub(crate) fn for_view(claim: BudgetClaim) -> Self {
+        let mut this = Self::new(claim.bytes, 1.0);
+        this._claim = Some(claim);
+        this
     }
 
     /// The bounded admission trace shared by every reservation of this manager.

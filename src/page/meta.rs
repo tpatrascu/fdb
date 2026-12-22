@@ -205,6 +205,49 @@ pub struct ViewTableBinding {
     pub visible_columns: u32,
 }
 
+/// Where a materialized view keeps its state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ViewStorage {
+    /// Checkpoints and history on disk bring the view back when the database opens.
+    Durable,
+    /// In RAM only, up to `limit_bytes`. The view is gone once the database closes.
+    InMemory { limit_bytes: usize },
+}
+
+/// The storage a statement asks for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RequestedStorage {
+    #[default]
+    Durable,
+    /// `None` takes `exec.in_memory_view_default_limit_bytes`.
+    InMemory { limit_bytes: Option<usize> },
+}
+
+impl RequestedStorage {
+    pub fn is_in_memory(self) -> bool {
+        matches!(self, Self::InMemory { .. })
+    }
+}
+
+/// How `CREATE MATERIALIZED VIEW` was asked to maintain a view, apart from its query.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ViewOptions {
+    pub refresh_mode: ViewRefreshMode,
+    /// Drop the view after this many seconds without use.
+    pub ttl_secs: Option<u32>,
+    pub storage: RequestedStorage,
+}
+
+impl From<ViewRefreshMode> for ViewOptions {
+    fn from(refresh_mode: ViewRefreshMode) -> Self {
+        Self {
+            refresh_mode,
+            ttl_secs: None,
+            storage: RequestedStorage::Durable,
+        }
+    }
+}
+
 /// Persistent catalog entry for one durable DBSP materialized view.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ViewCatalogEntry {
@@ -349,6 +392,9 @@ pub struct CatalogData {
     /// retention overrides).
     pub cdc_config: CdcConfig,
     pub event_time: BTreeMap<ViewId, EventTimeFloor>,
+    /// Seconds without use after which a view is dropped. Not part of [`ViewCatalogEntry`],
+    /// whose encoding every view checkpoint and durable slot is compared with.
+    pub view_ttl: BTreeMap<ViewId, u32>,
     pub lsn: Lsn,
 }
 
@@ -383,6 +429,11 @@ impl CatalogData {
                 payload.extend_from_slice(&table.0.to_le_bytes());
                 payload.extend_from_slice(&col.to_le_bytes());
             }
+        }
+        payload.extend_from_slice(&(self.view_ttl.len() as u32).to_le_bytes());
+        for (id, secs) in &self.view_ttl {
+            payload.extend_from_slice(&id.0.to_le_bytes());
+            payload.extend_from_slice(&secs.to_le_bytes());
         }
         let max_payload = buf.len() - PAGE_HEADER_SIZE - 4;
         if payload.len() > max_payload {
@@ -545,6 +596,24 @@ impl CatalogData {
                 },
             );
         }
+        let count = read_u32(&mut slice)? as usize;
+        if count > views.len() || count > slice.len() / 8 {
+            return Err(corrupt("invalid view TTL count".into()));
+        }
+        let mut view_ttl: BTreeMap<ViewId, u32> = BTreeMap::new();
+        for _ in 0..count {
+            let id = ViewId(read_u32(&mut slice)?);
+            let secs = read_u32(&mut slice)?;
+            if secs == 0
+                || !views.iter().any(|v| v.view_id == id)
+                || view_ttl
+                    .last_key_value()
+                    .is_some_and(|(prev, _)| *prev >= id)
+            {
+                return Err(corrupt(format!("invalid TTL of view ID {}", id.0)));
+            }
+            view_ttl.insert(id, secs);
+        }
         if !slice.is_empty() {
             return Err(corrupt(format!(
                 "{} unexpected bytes after the catalog payload",
@@ -590,6 +659,7 @@ impl CatalogData {
             next_view_id,
             cdc_config,
             event_time,
+            view_ttl,
             lsn: hdr.lsn,
         })
     }
@@ -680,6 +750,7 @@ mod tests {
             next_view_id: 7,
             cdc_config: CdcConfig::default(),
             event_time: Default::default(),
+            view_ttl: Default::default(),
             lsn: Lsn(3),
         };
         let mut buf = vec![0u8; 4096];
@@ -688,6 +759,40 @@ mod tests {
         assert_eq!(back.tables.len(), 1);
         assert_eq!(back.tables[0].schema.name, "t");
         assert_eq!(back.next_view_id, 7);
+    }
+
+    #[test]
+    fn view_ttls_round_trip_and_damage_is_refused() {
+        let mut cat = CatalogData {
+            views: vec![
+                view_entry(3, ViewRefreshMode::Sync),
+                view_entry(5, ViewRefreshMode::Async),
+            ],
+            next_view_id: 6,
+            ..CatalogData::default()
+        };
+        cat.view_ttl = BTreeMap::from([(ViewId(3), 60), (ViewId(5), u32::MAX)]);
+        let mut buf = vec![0u8; 4096];
+        cat.write_to(&mut buf).unwrap();
+        assert_eq!(CatalogData::read_from(&buf).unwrap().view_ttl, cat.view_ttl);
+        for bad in [
+            BTreeMap::from([(ViewId(3), 0)]),
+            BTreeMap::from([(ViewId(4), 60)]),
+        ] {
+            cat.view_ttl = bad;
+            cat.write_to(&mut buf).unwrap();
+            assert!(CatalogData::read_from(&buf).is_err(), "{:?}", cat.view_ttl);
+        }
+        // The same ID twice.
+        cat.view_ttl = BTreeMap::from([(ViewId(3), 60), (ViewId(5), 61)]);
+        cat.write_to(&mut buf).unwrap();
+        let at = buf
+            .windows(8)
+            .rposition(|w| w == [5, 0, 0, 0, 61, 0, 0, 0])
+            .unwrap();
+        buf[at] = 3;
+        crate::page::stamp_page_checksum(&mut buf);
+        assert!(CatalogData::read_from(&buf).is_err());
     }
 
     fn view_entry(id: u32, mode: ViewRefreshMode) -> ViewCatalogEntry {

@@ -107,6 +107,11 @@ pub enum BoundStatement {
         table_id: TableId,
         action: BoundRetentionAction,
     },
+    /// `None` removes the TTL.
+    AlterViewSetTtl {
+        view_name: String,
+        ttl_secs: Option<u32>,
+    },
     AlterViewSetCdcRetention {
         view_name: String,
         view_id: ViewId,
@@ -138,7 +143,7 @@ pub enum BoundStatement {
         name: String,
         sql_definition: String,
         query: BoundQuery,
-        refresh_mode: ViewRefreshMode,
+        options: ViewOptions,
         if_not_exists: bool,
     },
     DropMaterializedView {

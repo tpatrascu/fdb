@@ -27,6 +27,7 @@ use crate::dbsp::circuit::{
 };
 use crate::dbsp::ops::extract_row_values;
 use crate::dbsp::retire::RetireSlots;
+use crate::dbsp::usage::{UsageClock, ViewUsage};
 use crate::error::{Error, Result};
 use crate::exec::AtomicExecutionStats;
 use crate::exec::batch::{ExecBatch, compact_owned_byte_view_record_batch, zero_col_record_batch};
@@ -34,9 +35,9 @@ use crate::exec::spill::spine::runs_key_weight_bound;
 use crate::exec::spill::{
     ColumnarSpine, MemSpineRun, MemoryManager, MemoryReservation, ReservationKind,
     RetiredSpineResources, SpillManager, SpineRun, SpineRunList, SpineRuns, SpineSnapshot,
-    exec_batch_memory_bytes,
+    ViewMemoryBudget, exec_batch_memory_bytes,
 };
-use crate::page::meta::ViewRefreshMode;
+use crate::page::meta::{ViewRefreshMode, ViewStorage};
 use crate::sql::ir::PlanGraph;
 use crate::sql::types::ColumnMeta;
 use crate::types::{TableId, TxnId, Value, ViewId};
@@ -98,11 +99,48 @@ enum ViewTerminalErrorKind {
         limit: u64,
     },
     Io(std::io::ErrorKind),
+    /// An in-memory view that ran out of memory.
+    Evicted(Arc<EvictionInfo>),
     /// Any other variant: surfaced as [`Error::SqlExec`] naming the view, as before.
     Other,
 }
 
+#[derive(Debug)]
+struct EvictionInfo {
+    /// Set when the eviction is published. The commit gets its number after this is built.
+    at_commit_ts: AtomicU64,
+    full_view: String,
+    requested: usize,
+    limit: usize,
+}
+
+impl EvictionInfo {
+    fn to_error(&self, view_name: &str) -> Error {
+        Error::ViewEvicted {
+            view: view_name.to_string(),
+            at_commit_ts: self.at_commit_ts.load(Ordering::Acquire),
+            full_view: self.full_view.clone(),
+            requested: self.requested,
+            limit: self.limit,
+        }
+    }
+}
+
 impl ViewTerminalError {
+    fn evicted(info: Arc<EvictionInfo>) -> Self {
+        Self {
+            kind: ViewTerminalErrorKind::Evicted(info),
+            message: String::new(),
+        }
+    }
+
+    fn message(&self, view_name: &str) -> String {
+        match &self.kind {
+            ViewTerminalErrorKind::Evicted(info) => info.to_error(view_name).to_string(),
+            _ => self.message.clone(),
+        }
+    }
+
     pub(crate) fn from_error(err: &Error) -> Self {
         let kind = match err {
             Error::CdcSlotExpired {
@@ -213,6 +251,7 @@ impl ViewTerminalError {
                 count: *count,
                 limit: *limit,
             },
+            ViewTerminalErrorKind::Evicted(info) => info.to_error(view_name),
             ViewTerminalErrorKind::Io(kind) => Error::Io(std::io::Error::new(
                 *kind,
                 format!(
@@ -279,7 +318,7 @@ struct ViewCdcHubInner {
     pending_enrollments: usize,
     /// Set once the async worker terminates with an error. Every subscriber drains its queue,
     /// then receives this error instead of blocking for events that will never arrive.
-    terminal: Option<ViewTerminalError>,
+    terminal: Option<Arc<ViewTerminalError>>,
 }
 
 /// Fan-out publication hub for live [`CdcEntry::ViewZSetDelta`] subscribers attached to one
@@ -302,13 +341,14 @@ impl ViewCdcHub {
         let item_bytes = size_of::<QueuedViewCdcItem>().max(1);
         let default_batches =
             DEFAULT_VIEW_CDC_MAX_BATCHES.min((memory.limit_bytes() / 8 / item_bytes).max(16));
-        Self::with_limits(
-            view_id,
-            view_name,
-            memory,
-            default_batches,
-            DEFAULT_VIEW_CDC_MAX_BYTES,
-        )
+        let max_bytes = if view_id.is_in_memory() {
+            // Queued deltas are charged to the view. Give up a slow subscriber before it costs
+            // the view its room.
+            DEFAULT_VIEW_CDC_MAX_BYTES.min(memory.limit_bytes() / 4)
+        } else {
+            DEFAULT_VIEW_CDC_MAX_BYTES
+        };
+        Self::with_limits(view_id, view_name, memory, default_batches, max_bytes)
     }
 
     pub(crate) fn with_limits(
@@ -539,14 +579,15 @@ impl ViewCdcHub {
     }
 
     /// Record that the async worker terminated with `err` and wake every blocked tail. The first
-    /// terminal error wins.
-    fn fail(&self, err: &ViewTerminalError) {
+    /// terminal error wins. Allocates nothing for a view without a durable epoch, so an
+    /// eviction can call it at Stage 3.
+    fn fail(&self, err: &Arc<ViewTerminalError>) {
         let mut guard = self.inner.lock().unwrap();
         if let Some(epoch) = &guard.epoch {
-            epoch.terminal(err.clone());
+            epoch.terminal(ViewTerminalError::clone(err));
         }
         if guard.terminal.is_none() {
-            guard.terminal = Some(err.clone());
+            guard.terminal = Some(Arc::clone(err));
         }
         self.cv.notify_all();
     }
@@ -629,6 +670,12 @@ impl ViewCdcSubscription {
                 requested_ts: sub.expired_requested_ts,
                 min_available_ts: sub.expired_min_avail_ts,
             });
+        }
+        // The changes from the terminal error on are missing. They may be before `through`.
+        if sub.queue.is_empty()
+            && let Some(err) = &hub.terminal
+        {
+            return Err(err.to_error(&self.view_name));
         }
         Ok(sub
             .queue
@@ -765,6 +812,8 @@ pub(crate) struct RetiredViewResources {
 /// Everything one view's publication retires. Fixed size: no per-publication allocation.
 #[derive(Default)]
 struct RetiredViewPublication {
+    /// All state of a view that gave it up.
+    _released: Option<DbspCircuit>,
     _circuit: Option<RetiredCircuitResources>,
     _spine: Option<RetiredSpineResources>,
     _old_output: Option<SpineSnapshot>,
@@ -815,7 +864,8 @@ struct ViewReservationState {
 }
 
 struct CircuitState {
-    circuit: DbspCircuit,
+    /// `None` once an in-memory view has given up its contents.
+    circuit: Option<DbspCircuit>,
     last_delta: Option<SpineSnapshot>,
     steps: u64,
     /// Conservative upper bound on the absolute logical weight of any key in `output_spine`
@@ -824,9 +874,69 @@ struct CircuitState {
     max_abs_weight_upper_bound: u128,
 }
 
+impl CircuitState {
+    /// The circuit of a view that has a prepared step or another reservation, which keeps it
+    /// from being evicted.
+    fn reserved(&self) -> &DbspCircuit {
+        self.circuit
+            .as_ref()
+            .expect("a view with a reservation is live")
+    }
+
+    fn reserved_mut(&mut self) -> &mut DbspCircuit {
+        self.circuit
+            .as_mut()
+            .expect("a view with a reservation is live")
+    }
+}
+
+/// What readers of a view get.
+enum OutputState {
+    Live(SpineSnapshot),
+    /// An in-memory view that gave up its contents.
+    Gone(Arc<ViewTerminalError>),
+}
+
+impl OutputState {
+    fn live(&self, view_name: &str) -> Result<&SpineSnapshot> {
+        match self {
+            OutputState::Live(snap) => Ok(snap),
+            OutputState::Gone(err) => Err(err.to_error(view_name)),
+        }
+    }
+
+    fn into_live(self) -> Option<SpineSnapshot> {
+        match self {
+            OutputState::Live(snap) => Some(snap),
+            OutputState::Gone(_) => None,
+        }
+    }
+}
+
+/// What an in-memory view may use.
+pub(crate) struct InMemoryPool {
+    pub(crate) pool: Arc<MemoryManager>,
+    pub(crate) budget: Arc<ViewMemoryBudget>,
+}
+
+/// Memory of one in-memory view.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ViewMemoryStats {
+    pub limit_bytes: usize,
+    /// Everything charged to the view. What exceeds `state_bytes` is work in progress and old
+    /// contents that readers still hold.
+    pub used_bytes: usize,
+    pub peak_bytes: usize,
+    /// Current contents of the view and its operators.
+    pub state_bytes: usize,
+    pub runs: usize,
+    /// The commit at which the view ran out of memory.
+    pub evicted_at: Option<u64>,
+}
+
 struct ViewProgress {
     applied_commit_ts: u64,
-    last_error: Option<ViewTerminalError>,
+    last_error: Option<Arc<ViewTerminalError>>,
     dropped: bool,
 }
 
@@ -855,7 +965,13 @@ pub struct MaterializedView {
     optimized_graph: Arc<PlanGraph>,
     commit_mode: CircuitCommitMode,
     linear_eval: Option<Arc<LinearCircuitEval>>,
+    /// Charged for the state, the steps and the subscribers of this view. An in-memory view has
+    /// its own.
     memory: Arc<MemoryManager>,
+    /// Charged for reading this view.
+    reader_memory: Arc<MemoryManager>,
+    /// Set for an in-memory view.
+    memory_budget: Option<Arc<ViewMemoryBudget>>,
     target_batch_size: usize,
     /// The circuit's cancellation token (see [`DbspCircuit::cancellation`]), also the async
     /// worker's stop flag. Set by DROP and database shutdown; every operator, spine scan,
@@ -863,6 +979,7 @@ pub struct MaterializedView {
     cancel: Arc<AtomicBool>,
     /// Irreversible intent for this registration alone, set under the registry lock.
     dropping: AtomicBool,
+    usage: Arc<ViewUsage>,
 
     // Lock order: `reservations` -> `circuit` -> `output_snapshot` -> `progress` -> `cdc_hub`.
     /// Serializes Tier-2 exact commits of this view across their WAL sync. Commits take the
@@ -876,7 +993,9 @@ pub struct MaterializedView {
     // exclusive admission as flushes, never through commit publication.
     event_request: Mutex<Option<(i64, u64)>>,
     reclaimed: Mutex<Option<i64>>,
-    output_snapshot: RwLock<SpineSnapshot>,
+    output_snapshot: RwLock<OutputState>,
+    /// Mirrors [`OutputState::Gone`]. It never becomes live again.
+    gone: AtomicBool,
     progress: Mutex<ViewProgress>,
     progress_cv: Condvar,
     pub(crate) cdc_hub: Arc<ViewCdcHub>,
@@ -923,16 +1042,22 @@ impl MaterializedView {
         source_view_ids: Vec<ViewId>,
         optimized_graph: Arc<PlanGraph>,
         circuit: DbspCircuit,
-        memory: Arc<MemoryManager>,
+        shared_memory: Arc<MemoryManager>,
+        in_memory: Option<InMemoryPool>,
         target_batch_size: usize,
+        usage: Arc<ViewUsage>,
     ) -> Self {
+        let (memory, memory_budget) = match in_memory {
+            Some(InMemoryPool { pool, budget }) => (pool, Some(budget)),
+            None => (Arc::clone(&shared_memory), None),
+        };
         let registration_id = NEXT_VIEW_REGISTRATION_ID.fetch_add(1, Ordering::Relaxed);
         let output_columns = circuit.output_columns().to_vec();
         let output_schema = Arc::clone(circuit.output_schema());
         let source_table_ids = circuit.source_table_ids().to_vec();
         let commit_mode = circuit.commit_mode();
         let linear_eval = circuit.linear_eval().cloned();
-        let init_snap = circuit.snapshot_output();
+        let init_snap = circuit.snapshot_output().with_memory(&shared_memory);
         // Per-run weight bounds, not row counts: one consolidated row (e.g. a shared constant
         // `UNION ALL` subgraph) can already carry a near-`i64::MAX` multiplicity (F-016).
         let init_weight_bound = runs_key_weight_bound(init_snap.runs());
@@ -953,21 +1078,25 @@ impl MaterializedView {
             commit_mode,
             linear_eval,
             memory,
+            reader_memory: shared_memory,
+            memory_budget,
             target_batch_size,
             cancel,
             dropping: AtomicBool::new(false),
+            usage,
             fallback_lock: Mutex::new(()),
             reservations: Mutex::new(ViewReservationState::default()),
             reservations_cv: Condvar::new(),
             event_request: Mutex::new(None),
             reclaimed: Mutex::new(None),
             circuit: Mutex::new(CircuitState {
-                circuit,
+                circuit: Some(circuit),
                 last_delta: None,
                 steps: 0,
                 max_abs_weight_upper_bound: init_weight_bound,
             }),
-            output_snapshot: RwLock::new(init_snap),
+            output_snapshot: RwLock::new(OutputState::Live(init_snap)),
+            gone: AtomicBool::new(false),
             progress: Mutex::new(ViewProgress {
                 applied_commit_ts: 0,
                 last_error: None,
@@ -1050,7 +1179,7 @@ impl MaterializedView {
     #[cfg(test)]
     pub(crate) fn set_test_window_replay_hook(&self, hook: Box<dyn FnOnce() + Send>) {
         let st = self.circuit.lock().unwrap();
-        assert!(st.circuit.set_test_window_replay_hook(hook));
+        assert!(st.reserved().set_test_window_replay_hook(hook));
     }
 
     #[cfg(test)]
@@ -1164,19 +1293,114 @@ impl MaterializedView {
             .unwrap()
             .last_error
             .as_ref()
-            .map(|e| e.message.clone())
+            .map(|e| e.message(&self.name))
     }
 
     /// Constant-time lock-free snapshot clone of the materialized view's current output spine.
+    ///
+    /// Counts as use of the view (see [`crate::Database::set_view_ttl`]).
+    pub fn snapshot_output(&self) -> Result<SpineSnapshot> {
+        self.counted(|view| view.snapshot_uncounted())
+    }
+
+    /// [`Self::snapshot_output`] for the engine itself, and for SQL scans, whose statement
+    /// already holds a use. Reading a view for a user through this alone would let the view
+    /// expire while it is in use.
+    pub(crate) fn snapshot_uncounted(&self) -> Result<SpineSnapshot> {
+        // Checked and read under one lock: a separate check could be followed by an eviction,
+        // and the view would seem to be empty.
+        let out = self.output_snapshot.read().unwrap();
+        out.live(&self.name).cloned()
+    }
+
+    /// Where the view keeps its state.
+    pub fn storage(&self) -> ViewStorage {
+        match self.memory_budget {
+            Some(_) => ViewStorage::InMemory {
+                limit_bytes: self.memory.limit_bytes(),
+            },
+            None => ViewStorage::Durable,
+        }
+    }
+
     #[inline]
-    pub fn snapshot_output(&self) -> SpineSnapshot {
-        self.output_snapshot.read().unwrap().clone()
+    pub(crate) fn is_in_memory(&self) -> bool {
+        self.memory_budget.is_some()
+    }
+
+    /// Whether this in-memory view gave up its contents.
+    #[inline]
+    pub(crate) fn is_gone(&self) -> bool {
+        self.gone.load(Ordering::Acquire)
+    }
+
+    /// The error that readers get if [`Self::is_gone`].
+    pub(crate) fn check_live(&self) -> Result<()> {
+        if !self.is_gone() {
+            return Ok(());
+        }
+        let out = self.output_snapshot.read().unwrap();
+        out.live(&self.name).map(|_| ())
+    }
+
+    pub(crate) fn memory_stats(&self) -> Option<ViewMemoryStats> {
+        if !self.is_in_memory() {
+            return None;
+        }
+        let spines = self.spine_stats();
+        let evicted_at = match &*self.output_snapshot.read().unwrap() {
+            OutputState::Gone(err) => match &err.kind {
+                ViewTerminalErrorKind::Evicted(info) => {
+                    Some(info.at_commit_ts.load(Ordering::Acquire))
+                }
+                _ => None,
+            },
+            OutputState::Live(_) => None,
+        };
+        Some(ViewMemoryStats {
+            limit_bytes: self.memory.limit_bytes(),
+            used_bytes: self.memory.used_bytes(),
+            peak_bytes: self.memory.peak_bytes(),
+            state_bytes: spines.total_mem_bytes,
+            runs: spines.mem_runs,
+            evicted_at,
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn memory_for_test(&self) -> &Arc<MemoryManager> {
+        &self.memory
+    }
+
+    #[cfg(test)]
+    pub(crate) fn files_refused(&self) -> u64 {
+        self.circuit.lock().unwrap().reserved().files_refused()
+    }
+
+    /// Run a user operation on this handle. It works on a dropped view as well, whose usage
+    /// nobody looks at any more.
+    fn counted<T>(&self, f: impl FnOnce(&Self) -> Result<T>) -> Result<T> {
+        let one = self.usage.begin();
+        let result = f(self);
+        match one {
+            Some(one) => one.finish(result),
+            None => result,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn usage(&self) -> &Arc<ViewUsage> {
+        &self.usage
     }
 
     /// Materialize all positive-weight rows of the current published snapshot (expanding
     /// multiplicities) into plain SQL rows.
     pub fn materialize_rows(&self) -> Result<Vec<Vec<Value>>> {
-        let snap = self.snapshot_output();
+        self.counted(Self::materialize_rows_uncounted)
+    }
+
+    fn materialize_rows_uncounted(&self) -> Result<Vec<Vec<Value>>> {
+        let snap = self.snapshot_uncounted()?;
         let cancelled = AtomicBool::new(false);
         let mut iter = snap.scan_all(&cancelled)?;
         let mut rows = Vec::new();
@@ -1203,20 +1427,26 @@ impl MaterializedView {
 
     /// Format the DBSP circuit plan for `EXPLAIN DBSP`.
     pub fn explain_dbsp(&self) -> String {
-        self.circuit
-            .lock()
-            .unwrap()
-            .circuit
-            .explain_dbsp(self.refresh_mode)
+        match &self.circuit.lock().unwrap().circuit {
+            Some(circuit) => {
+                circuit.explain_dbsp(self.refresh_mode) + &storage_line(self.storage())
+            }
+            None => self.last_error().unwrap_or_default(),
+        }
     }
 
     /// Aggregated memory, disk, run, and compaction telemetry across all spines of this view.
     pub fn spine_stats(&self) -> ViewSpineStats {
-        self.circuit.lock().unwrap().circuit.spine_stats()
+        let st = self.circuit.lock().unwrap();
+        st.circuit
+            .as_ref()
+            .map(DbspCircuit::spine_stats)
+            .unwrap_or_default()
     }
 
     pub(crate) fn event_sources(&self, floor: i64) -> Result<Vec<(TableId, u32)>> {
-        self.circuit.lock().unwrap().circuit.event_sources(floor)
+        self.check_live()?;
+        self.circuit.lock().unwrap().reserved().event_sources(floor)
     }
 
     pub(crate) fn request_reclaim(&self, floor: i64, cut: u64) {
@@ -1242,7 +1472,10 @@ impl MaterializedView {
             if *self.event_request.lock().unwrap() != Some((floor, cut)) {
                 return Ok(());
             }
-            let retired = state.circuit.reclaim(floor)?;
+            let Some(circuit) = &mut state.circuit else {
+                return Ok(());
+            };
+            let retired = circuit.reclaim(floor)?;
             *self.reclaimed.lock().unwrap() = Some(floor);
             let mut req = self.event_request.lock().unwrap();
             if *req == Some((floor, cut)) {
@@ -1256,11 +1489,16 @@ impl MaterializedView {
 
     pub(crate) fn event_stats(&self) -> (Option<i64>, Vec<u64>, usize, u64) {
         let st = self.circuit.lock().unwrap();
-        let (rows, ram, disk) = st.circuit.temporal_stats();
+        let (rows, ram, disk) = st
+            .circuit
+            .as_ref()
+            .map(DbspCircuit::temporal_stats)
+            .unwrap_or_default();
         (*self.reclaimed.lock().unwrap(), rows, ram, disk)
     }
 
-    /// Flush all internal and output spines to disk, to free memory.
+    /// Flush all internal and output spines to disk, to free memory. An in-memory view merges
+    /// the runs of each spine in RAM instead, as far as there is room.
     ///
     /// Coordinated with commits (F-025): waits until no optimistic reservation is in flight
     /// and no exact step sits between preparation and publication, and keeps new steps out
@@ -1269,16 +1507,29 @@ impl MaterializedView {
     /// optimistic weight bound from the flushed runs.
     pub fn flush_all_spines_to_disk(&self, sync_data: bool) -> Result<()> {
         let _flush = self.begin_flush();
-        let (result, old_snap) = {
+        let (result, _old) = {
             let mut st = self.circuit.lock().unwrap();
-            let result = st.circuit.flush_all_spines_to_disk(sync_data);
+            // Keeps runs in memory that the merges replace.
+            let old_delta = if self.is_in_memory() {
+                st.last_delta.take()
+            } else {
+                None
+            };
+            let Some(circuit) = &mut st.circuit else {
+                return Ok(());
+            };
+            // Runs that only the published snapshot shares go once they are merged.
+            let result = circuit.flush_all_spines_to_disk(sync_data);
             // Republish even after a partial failure: the spines may already reference new runs.
-            st.max_abs_weight_upper_bound = st.circuit.output_spine().key_weight_bound();
-            let new_snap = st.circuit.snapshot_output();
-            let old = std::mem::replace(&mut *self.output_snapshot.write().unwrap(), new_snap);
-            (result, old)
+            let bound = circuit.output_spine().key_weight_bound();
+            let new_snap = self.readable(circuit.snapshot_output());
+            st.max_abs_weight_upper_bound = bound;
+            let old = std::mem::replace(
+                &mut *self.output_snapshot.write().unwrap(),
+                OutputState::Live(new_snap),
+            );
+            (result, (old, old_delta))
         };
-        drop(old_snap);
         result
     }
 
@@ -1373,6 +1624,7 @@ impl MaterializedView {
     }
 
     pub(crate) fn open_cdc_subscription(&self) -> Result<ViewCdcSubscription> {
+        self.check_live()?;
         let ring = self.cdc_hub.prepare_subscriber_ring()?;
         let enrollment = self.cdc_hub.begin_enrollment();
         #[cfg(test)]
@@ -1380,7 +1632,8 @@ impl MaterializedView {
         // `progress` and `cdc_hub` are independent leaf locks (never nested), both acquired under
         // `output_snapshot`. Publishers hold `output_snapshot.write()` across swap, CDC enqueue,
         // and progress advance, so the position read here and subscription share one boundary.
-        let _snap_guard = self.output_snapshot.read().unwrap();
+        let out = self.output_snapshot.read().unwrap();
+        out.live(&self.name)?;
         let pos = self.progress.lock().unwrap().applied_commit_ts;
         Ok(enrollment.subscribe(pos, ring))
     }
@@ -1388,6 +1641,7 @@ impl MaterializedView {
     pub(crate) fn open_cdc_subscription_with_snapshot(
         &self,
     ) -> Result<(ViewCdcSubscription, SpineSnapshot)> {
+        self.check_live()?;
         let ring = self.cdc_hub.prepare_subscriber_ring()?;
         let enrollment = self.cdc_hub.begin_enrollment();
         #[cfg(test)]
@@ -1396,7 +1650,7 @@ impl MaterializedView {
         // CDC enqueue, so holding `output_snapshot.read()` here observes all three at one commit
         // boundary: zero gap and zero duplicate between `snap` and `sub`.
         let snap_guard = self.output_snapshot.read().unwrap();
-        let snap = snap_guard.clone();
+        let snap = snap_guard.live(&self.name)?.clone();
         let pos = self.progress.lock().unwrap().applied_commit_ts;
         let sub = enrollment.subscribe(pos, ring);
         Ok((sub, snap))
@@ -1472,10 +1726,11 @@ impl MaterializedView {
         drop(old);
     }
     /// Serialize with a publication, including empty async progress.
-    pub(crate) fn at_output<T>(&self, f: impl FnOnce(u64, SpineSnapshot) -> T) -> T {
-        let snap = self.output_snapshot.read().unwrap();
+    pub(crate) fn at_output<T>(&self, f: impl FnOnce(u64, SpineSnapshot) -> T) -> Result<T> {
+        let out = self.output_snapshot.read().unwrap();
+        let snap = out.live(&self.name)?;
         let progress = self.progress.lock().unwrap();
-        f(progress.applied_commit_ts, snap.clone())
+        Ok(f(progress.applied_commit_ts, snap.clone()))
     }
     pub(crate) fn attach_store(&self, store: Arc<ViewStore>) {
         let _ = self.store.set(store);
@@ -1488,7 +1743,7 @@ impl MaterializedView {
     /// Seed, restore or replay into the circuit of a view that nothing else can step yet.
     /// [`Self::finish_seeding`] publishes the result.
     pub(crate) fn with_private_circuit<T>(&self, f: impl FnOnce(&mut DbspCircuit) -> T) -> T {
-        f(&mut self.circuit.lock().unwrap().circuit)
+        f(self.circuit.lock().unwrap().reserved_mut())
     }
 
     /// Copy the view's state together with the cut it reflects. A `Sync` view is copied at
@@ -1514,12 +1769,14 @@ impl MaterializedView {
                 ViewRefreshMode::Async => progress.applied_commit_ts,
             }
         };
+        // An evicted view has a `last_error`.
+        let circuit = st.reserved();
         Ok((
             ViewCapture {
                 checkpoint_ts,
-                slots: st.circuit.capture_slots()?,
+                slots: circuit.capture_slots()?,
             },
-            st.circuit.snapshot_output(),
+            circuit.snapshot_output(),
         ))
     }
 
@@ -1533,9 +1790,9 @@ impl MaterializedView {
             let mut st = self.circuit.lock().unwrap();
             st.steps = 0;
             st.last_delta = None;
-            st.max_abs_weight_upper_bound = st.circuit.output_spine().key_weight_bound();
-            let snap = st.circuit.snapshot_output();
-            *self.output_snapshot.write().unwrap() = snap;
+            st.max_abs_weight_upper_bound = st.reserved().output_spine().key_weight_bound();
+            let snap = self.readable(st.reserved().snapshot_output());
+            *self.output_snapshot.write().unwrap() = OutputState::Live(snap);
         }
         let mut prog = self.progress.lock().unwrap();
         prog.applied_commit_ts = seed_ts;
@@ -1559,8 +1816,31 @@ impl MaterializedView {
     /// The view's CDC watermark deliberately stays where the worker left it until DROP: it only
     /// pins history the view has not applied, `max_retention_bytes` still bounds it, and
     /// releasing it would let GC reclaim frames a retry of this registration would need.
+    ///
+    /// An in-memory view has no such retry. It gives up its contents, and the worker thread its
+    /// history. Running out of memory is an eviction, as for a `Sync` view.
     pub(crate) fn record_async_error(&self, err: &Error) {
-        let terminal = ViewTerminalError::from_error(err);
+        if self.is_in_memory() {
+            let terminal = match err {
+                Error::MemoryLimitExceeded { requested, limit } => {
+                    ViewTerminalError::evicted(Arc::new(EvictionInfo {
+                        at_commit_ts: AtomicU64::new(self.applied_commit_ts()),
+                        full_view: self.name.clone(),
+                        requested: *requested,
+                        limit: *limit,
+                    }))
+                }
+                err => ViewTerminalError::from_error(err),
+            };
+            let _flush = self.begin_flush();
+            let released = {
+                let mut st = self.circuit.lock().unwrap();
+                self.release_locked(&mut st, &Arc::new(terminal))
+            };
+            drop(released);
+            return;
+        }
+        let terminal = Arc::new(ViewTerminalError::from_error(err));
         // Fail the CDC hub before waking `wait_for_commit_ts` so callers observing the barrier
         // error immediately see the terminal status on non-blocking CDC reads as well.
         self.cdc_hub.fail(&terminal);
@@ -1569,6 +1849,45 @@ impl MaterializedView {
             prog.last_error = Some(terminal);
         }
         self.progress_cv.notify_all();
+    }
+
+    /// Give up all contents of an in-memory view and tell everybody who uses it. Allocates
+    /// nothing. The caller drops what this returns outside of all locks.
+    fn release_locked(
+        &self,
+        st: &mut CircuitState,
+        err: &Arc<ViewTerminalError>,
+    ) -> RetiredViewPublication {
+        debug_assert!(self.is_in_memory());
+        let released = st.circuit.take();
+        let old_last = st.last_delta.take();
+        let mut out = self.output_snapshot.write().unwrap();
+        let old = std::mem::replace(&mut *out, OutputState::Gone(Arc::clone(err)));
+        self.gone.store(true, Ordering::Release);
+        self.cdc_hub.fail(err);
+        {
+            let mut prog = self.progress.lock().unwrap();
+            if prog.last_error.is_none() {
+                prog.last_error = Some(Arc::clone(err));
+            }
+            self.progress_cv.notify_all();
+        }
+        drop(out);
+        if let (Some(budget), ViewTerminalErrorKind::Evicted(_)) = (&self.memory_budget, &err.kind)
+        {
+            budget.evictions.fetch_add(1, Ordering::Relaxed);
+        }
+        RetiredViewPublication {
+            _released: released,
+            _old_output: old.into_live(),
+            _old_last_delta: old_last,
+            ..RetiredViewPublication::default()
+        }
+    }
+
+    /// Reading an in-memory view is not charged to the view.
+    fn readable(&self, snap: SpineSnapshot) -> SpineSnapshot {
+        snap.with_memory(&self.reader_memory)
     }
 
     pub(crate) fn mark_dropped_and_close_cdc(&self) {
@@ -1606,7 +1925,10 @@ impl MaterializedView {
     fn release_avoidable_async_workspace(&self) -> usize {
         let _ = self.flush_all_spines_to_disk(false);
         let st = self.circuit.lock().unwrap();
-        let circuit_res = st.circuit.spine_stats().total_reserved_bytes;
+        let circuit_res = st
+            .circuit
+            .as_ref()
+            .map_or(0, |c| c.spine_stats().total_reserved_bytes);
         let last_delta_res = st
             .last_delta
             .as_ref()
@@ -1632,7 +1954,8 @@ impl MaterializedView {
             let empty_views = HashMap::new();
             let mut st = self.circuit.lock().unwrap();
             // `stop` is this view's cancellation token, which the circuit polls throughout.
-            let step = st.circuit.prepare_step(&table_deltas, &empty_views)?;
+            // Only this thread releases the state of an async view.
+            let step = st.reserved().prepare_step(&table_deltas, &empty_views)?;
             // Release input burst batches and their `ViewCdc` reservation before publishing so
             // waiters waking from `wait_for_view_commit_ts` observe the charge already freed.
             drop(table_deltas);
@@ -1658,10 +1981,10 @@ impl MaterializedView {
         txn_id: TxnId,
         retired: &mut RetiredViewResources,
     ) {
-        let (out_delta, retired_circuit) = st.circuit.apply_prepared(step);
+        let (out_delta, retired_circuit) = st.reserved_mut().apply_prepared(step);
         // Recompute from the installed runs rather than accumulating a delta bound, so one
         // spilled exact step does not pin the view on the fallback path forever (F-016).
-        st.max_abs_weight_upper_bound = st.circuit.output_spine().key_weight_bound();
+        st.max_abs_weight_upper_bound = st.reserved().output_spine().key_weight_bound();
         let mut rec = self.publish_locked(st, out_delta, commit_ts, txn_id);
         rec._circuit = Some(retired_circuit);
         retired.push(rec);
@@ -1677,10 +2000,11 @@ impl MaterializedView {
         txn_id: TxnId,
     ) -> RetiredViewPublication {
         st.steps += 1;
-        let new_snap = st.circuit.snapshot_output();
+        let new_snap = self.readable(st.reserved().snapshot_output());
+        let out_delta = self.readable(out_delta);
         let old_last = st.last_delta.replace(out_delta.clone());
         let mut out_guard = self.output_snapshot.write().unwrap();
-        let old_snap = std::mem::replace(&mut *out_guard, new_snap);
+        let old_snap = std::mem::replace(&mut *out_guard, OutputState::Live(new_snap));
         self.run_test_publication_hook();
         // Enqueue the delta into subscriber queues before advancing `applied_commit_ts` and waking
         // `wait_for_commit_ts`, so callers returning from the barrier observe the delta via
@@ -1695,10 +2019,9 @@ impl MaterializedView {
         }
         drop(out_guard);
         RetiredViewPublication {
-            _circuit: None,
-            _spine: None,
-            _old_output: Some(old_snap),
+            _old_output: old_snap.into_live(),
             _old_last_delta: old_last,
+            ..RetiredViewPublication::default()
         }
     }
 
@@ -1743,7 +2066,11 @@ impl MaterializedView {
             return Ok(OptimisticReserveOutcome::NeedsExactFallback);
         }
         let st = self.circuit.lock().unwrap();
-        let spine = st.circuit.output_spine();
+        // Evicted since the caller looked. The exact path will skip it.
+        let Some(circuit) = &st.circuit else {
+            return Ok(OptimisticReserveOutcome::NeedsExactFallback);
+        };
+        let spine = circuit.output_spine();
         if !spine.can_accept_optimistic_l0(
             res.pending_l0_slots,
             res.pending_mem_bytes,
@@ -1824,13 +2151,52 @@ impl MaterializedView {
         let marker = ExactInProgress { view: self };
         let step = {
             let st = self.circuit.lock().unwrap();
-            st.circuit.prepare_step(table_deltas, view_deltas)?
+            st.reserved().prepare_step(table_deltas, view_deltas)?
         };
         Ok(PreparedExactViewDelta {
             view: self,
             marker,
             step,
         })
+    }
+
+    /// [`Self::prepare_exact`] for an in-memory view. If the step does not fit even after the
+    /// state was merged, prepare to give the view up rather than fail the commit.
+    fn prepare_or_evict<'a>(
+        &'a self,
+        table_deltas: &HashMap<TableId, ExecBatch>,
+        view_deltas: &HashMap<ViewId, SpineSnapshot>,
+    ) -> Result<PreparedView<'a>> {
+        match self.prepare_exact(table_deltas, view_deltas) {
+            // The step is gone, and with it the marker that merging waits for. Merging changes
+            // no contents, so it does not matter whether this commit succeeds. If it does not
+            // help, the next attempt says why.
+            Err(Error::MemoryLimitExceeded { .. }) => _ = self.flush_all_spines_to_disk(false),
+            prepared => return prepared.map(PreparedView::Step),
+        }
+        match self.prepare_exact(table_deltas, view_deltas) {
+            Err(Error::MemoryLimitExceeded { requested, limit }) => Ok(PreparedView::Eviction(
+                self.prepare_eviction(Arc::new(EvictionInfo {
+                    at_commit_ts: AtomicU64::new(0),
+                    full_view: self.name.clone(),
+                    requested,
+                    limit,
+                })),
+            )),
+            prepared => prepared.map(PreparedView::Step),
+        }
+    }
+
+    /// Prepare to give up this in-memory view when the commit is published. Until then no step
+    /// can run, and if the commit fails the view stays as it is.
+    fn prepare_eviction(&self, info: Arc<EvictionInfo>) -> PreparedEviction<'_> {
+        self.admit_exclusive().exact_in_progress = true;
+        PreparedEviction {
+            view: self,
+            marker: ExactInProgress { view: self },
+            err: Arc::new(ViewTerminalError::evicted(Arc::clone(&info))),
+            info,
+        }
     }
 
     #[cfg(test)]
@@ -1933,12 +2299,11 @@ impl ReservedLinearDelta {
         let mut res = self.view.reservations.lock().unwrap();
         {
             let mut st = self.view.circuit.lock().unwrap();
-            let ret_spine = st.circuit.output_spine_mut().apply_optimistic_l0_run(
-                run,
-                next_runs,
-                next_runs_res,
-            );
-            st.max_abs_weight_upper_bound = st.circuit.output_spine().key_weight_bound();
+            let ret_spine = st
+                .reserved_mut()
+                .output_spine_mut()
+                .apply_optimistic_l0_run(run, next_runs, next_runs_res);
+            st.max_abs_weight_upper_bound = st.reserved().output_spine().key_weight_bound();
             let mut rec = self
                 .view
                 .publish_locked(&mut st, delta_snap, commit_ts, txn_id);
@@ -1991,6 +2356,40 @@ impl PreparedExactViewDelta<'_> {
         }
         // Published: re-admit optimistic writers (after `circuit` is released; lock order).
         drop(marker);
+    }
+}
+
+/// The end of an in-memory view, published in commit order like a step.
+struct PreparedEviction<'a> {
+    view: &'a MaterializedView,
+    marker: ExactInProgress<'a>,
+    err: Arc<ViewTerminalError>,
+    info: Arc<EvictionInfo>,
+}
+
+impl PreparedEviction<'_> {
+    fn apply(self, commit_ts: u64, retired: &mut RetiredViewResources) {
+        self.info.at_commit_ts.store(commit_ts, Ordering::Release);
+        {
+            let mut st = self.view.circuit.lock().unwrap();
+            retired.push(self.view.release_locked(&mut st, &self.err));
+        }
+        drop(self.marker);
+    }
+}
+
+/// What one commit does to one view.
+enum PreparedView<'a> {
+    Step(PreparedExactViewDelta<'a>),
+    Eviction(PreparedEviction<'a>),
+}
+
+pub(crate) fn storage_line(storage: ViewStorage) -> String {
+    match storage {
+        ViewStorage::Durable => String::new(),
+        ViewStorage::InMemory { limit_bytes } => {
+            format!("  Storage: InMemory(limit_bytes={limit_bytes})\n")
+        }
     }
 }
 
@@ -2112,6 +2511,7 @@ pub(crate) fn park_async_view_worker(
     reader: CdcReader,
     gate: Arc<AsyncStepGate>,
     spill: Arc<SpillManager>,
+    commit_ddl_gate: Arc<RwLock<()>>,
 ) -> Result<ParkedAsyncWorker> {
     // The worker's stop flag is the view's cancellation token, so stopping the worker also
     // cancels any step it is preparing.
@@ -2123,7 +2523,20 @@ pub(crate) fn park_async_view_worker(
         .name(thread_name)
         .spawn(move || {
             if started.recv().is_ok() {
-                async_view_worker_loop(view_worker, cdc, reader, stop_worker, &gate, &spill);
+                let view = Arc::clone(&view_worker);
+                async_view_worker_loop(
+                    view_worker,
+                    Arc::clone(&cdc),
+                    reader,
+                    stop_worker,
+                    &gate,
+                    &spill,
+                );
+                if view.is_gone() {
+                    // No commit may decide to record for this view and then find its pin gone.
+                    let _order = commit_ddl_gate.write().unwrap_or_else(|e| e.into_inner());
+                    let _ = cdc.release_view(view.view_id());
+                }
             }
         })?;
     Ok(ParkedAsyncWorker {
@@ -2874,7 +3287,9 @@ impl ViewRegistryInner {
 
     fn has_sync_dependents(&self, view_id: ViewId) -> bool {
         self.views_by_id.values().any(|v| {
-            v.refresh_mode() == ViewRefreshMode::Sync && v.source_view_ids().contains(&view_id)
+            v.refresh_mode() == ViewRefreshMode::Sync
+                && v.source_view_ids().contains(&view_id)
+                && !v.is_gone()
         })
     }
 }
@@ -2884,6 +3299,7 @@ impl ViewRegistryInner {
 pub struct ViewRegistry {
     inner: RwLock<ViewRegistryInner>,
     async_gate: Arc<AsyncStepGate>,
+    usage_clock: Arc<UsageClock>,
     #[cfg(test)]
     test_after_fallback_locks_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
@@ -2895,6 +3311,10 @@ impl ViewRegistry {
 
     pub(crate) fn async_gate(&self) -> &Arc<AsyncStepGate> {
         &self.async_gate
+    }
+
+    pub(crate) fn usage_clock(&self) -> &Arc<UsageClock> {
+        &self.usage_clock
     }
 
     fn has_async_views(&self) -> bool {
@@ -2934,6 +3354,11 @@ impl ViewRegistry {
                 )));
             }
         }
+        for upstream in view.source_view_ids() {
+            if let Some(u) = guard.views_by_id.get(upstream) {
+                u.check_live()?;
+            }
+        }
         if guard.views.contains_key(view.name()) {
             return Err(Error::InvalidSchema(format!(
                 "materialized view '{}' already exists",
@@ -2948,6 +3373,7 @@ impl ViewRegistry {
             )));
         }
         let published = publish()?;
+        view.usage.touch();
         guard
             .views
             .insert(view.name().to_string(), Arc::clone(&view));
@@ -2990,6 +3416,50 @@ impl ViewRegistry {
         Ok(Some((Arc::clone(target), published)))
     }
 
+    /// [`Self::begin_drop`] for `view`, if no user uses it and it is past its TTL. `Ok(None)`
+    /// if it stays. The decision and the start of the drop are one step under the registry
+    /// write lock, so an operation either started before and keeps the view, or finds it gone.
+    pub(crate) fn begin_expiry<T>(
+        &self,
+        view: &Arc<MaterializedView>,
+        unreferenced: impl FnOnce() -> bool,
+        publish: impl FnOnce(&Arc<MaterializedView>) -> Result<T>,
+    ) -> Result<Option<(Arc<MaterializedView>, T)>> {
+        // Changes nothing here, but keeps out users who look the view up again.
+        #[allow(clippy::readonly_write_lock)]
+        let guard = self.inner.write().unwrap();
+        if guard
+            .views
+            .get(view.name())
+            .is_none_or(|v| !Arc::ptr_eq(v, view))
+            || view.dropping.load(Ordering::Acquire)
+            || guard
+                .check_no_dependents(view.name(), view.view_id())
+                .is_err()
+            || !unreferenced()
+            || !view.usage.close_if_expired()
+        {
+            return Ok(None);
+        }
+        match publish(view) {
+            Ok(published) => {
+                view.dropping.store(true, Ordering::Release);
+                view.cancel();
+                Ok(Some((Arc::clone(view), published)))
+            }
+            Err(err) => {
+                view.usage.reopen();
+                Err(err)
+            }
+        }
+    }
+
+    /// Whether `view` is dropped or about to be. Waits for a drop that is being decided.
+    pub(crate) fn is_being_dropped(&self, view: &MaterializedView) -> bool {
+        let _guard = self.inner.read().unwrap();
+        view.dropping.load(Ordering::Acquire)
+    }
+
     pub fn get_view_by_id(&self, id: ViewId) -> Option<Arc<MaterializedView>> {
         self.inner.read().unwrap().views_by_id.get(&id).cloned()
     }
@@ -3000,6 +3470,17 @@ impl ViewRegistry {
         self.get_view_by_id(view.view_id())
             .is_some_and(|v| Arc::ptr_eq(&v, view))
             && !view.dropping.load(Ordering::Acquire)
+    }
+
+    /// In-memory `Sync` views that gave up their contents.
+    pub(crate) fn gone_sync_views(&self) -> Vec<ViewId> {
+        let guard = self.inner.read().unwrap();
+        guard
+            .views_by_id
+            .values()
+            .filter(|v| v.is_gone() && v.refresh_mode() == ViewRefreshMode::Sync)
+            .map(|v| v.view_id())
+            .collect()
     }
 
     /// Applying commit `ts` panicked, so any of the `Sync` views may not have handed off its
@@ -3015,7 +3496,7 @@ impl ViewRegistry {
         }
     }
 
-    /// `Sync` views that read `id` directly and are not being dropped.
+    /// Durable `Sync` views that read `id` directly and are not being dropped.
     pub(crate) fn sync_children(&self, id: ViewId) -> Vec<Arc<MaterializedView>> {
         let guard = self.inner.read().unwrap();
         guard
@@ -3024,19 +3505,22 @@ impl ViewRegistry {
             .filter(|v| {
                 v.refresh_mode() == ViewRefreshMode::Sync
                     && v.source_view_ids().contains(&id)
+                    && !v.is_in_memory()
                     && !v.dropping.load(Ordering::Acquire)
             })
             .cloned()
             .collect()
     }
 
-    /// The `Sync` views among `wanted` and all `Sync` views downstream of them, in order.
+    /// The durable `Sync` views among `wanted` and all durable `Sync` views downstream of them,
+    /// in order. In-memory views have nothing to save, and an evicted one cannot be captured.
     pub(crate) fn sync_closure(&self, wanted: &HashSet<ViewId>) -> Vec<Arc<MaterializedView>> {
         let mut reached = wanted.clone();
         self.views_in_order()
             .into_iter()
             .filter(|v| {
                 let hit = v.refresh_mode() == ViewRefreshMode::Sync
+                    && !v.is_in_memory()
                     && (reached.contains(&v.view_id())
                         || v.source_view_ids().iter().any(|u| reached.contains(u)));
                 if hit {
@@ -3122,7 +3606,9 @@ impl ViewRegistry {
 
     pub fn has_sync_views_for(&self, table_id: TableId) -> bool {
         self.inner.read().unwrap().views_by_id.values().any(|v| {
-            v.refresh_mode() == ViewRefreshMode::Sync && v.source_table_ids().contains(&table_id)
+            v.refresh_mode() == ViewRefreshMode::Sync
+                && v.source_table_ids().contains(&table_id)
+                && !v.is_gone()
         })
     }
 
@@ -3137,6 +3623,7 @@ impl ViewRegistry {
         self.inner.read().unwrap().views_by_id.values().any(|v| {
             v.refresh_mode() == ViewRefreshMode::Sync
                 && v.source_table_ids().iter().any(|t| tables.contains(t))
+                && !v.is_gone()
         })
     }
 
@@ -3228,6 +3715,7 @@ impl ViewRegistry {
                 let view = &guard.views_by_id[&vid];
                 if view.refresh_mode() != ViewRefreshMode::Sync
                     || view.dropping.load(Ordering::Acquire)
+                    || view.is_gone()
                 {
                     continue;
                 }
@@ -3314,10 +3802,28 @@ impl ViewRegistry {
 
         let mut propagated_view_deltas: HashMap<ViewId, SpineSnapshot> = HashMap::new();
         let mut touched_view_ids: HashSet<ViewId> = HashSet::new();
-        let mut prepared: Vec<PreparedExactViewDelta<'_>> = Vec::new();
+        let mut prepared: Vec<PreparedView<'_>> = Vec::new();
+        let mut evicted: HashMap<ViewId, Arc<EvictionInfo>> = HashMap::new();
         let mut pause = None;
 
         for view in &ordered_sync_views {
+            // Another commit may have evicted it before this one got its fallback lock.
+            if view.is_gone() {
+                continue;
+            }
+            // This view would miss the changes of an upstream view that is given up. Only
+            // in-memory views can read one.
+            if let Some(cause) = view.source_view_ids().iter().find_map(|v| evicted.get(v)) {
+                let info = Arc::new(EvictionInfo {
+                    at_commit_ts: AtomicU64::new(0),
+                    full_view: cause.full_view.clone(),
+                    requested: cause.requested,
+                    limit: cause.limit,
+                });
+                evicted.insert(view.view_id(), Arc::clone(&info));
+                prepared.push(PreparedView::Eviction(view.prepare_eviction(info)));
+                continue;
+            }
             let hit_table = view
                 .source_table_ids()
                 .iter()
@@ -3335,15 +3841,24 @@ impl ViewRegistry {
                 }
                 return Err(Error::Cancelled);
             }
-            let mut attempt = view.prepare_exact(deltas, &propagated_view_deltas);
+            // An in-memory view uses its own memory, which async workers do not have.
+            let mut attempt = if view.is_in_memory() {
+                view.prepare_or_evict(deltas, &propagated_view_deltas)
+            } else {
+                view.prepare_exact(deltas, &propagated_view_deltas)
+                    .map(PreparedView::Step)
+            };
             if matches!(attempt, Err(Error::MemoryLimitExceeded { .. }))
+                && !view.is_in_memory()
                 && pause.is_none()
                 && self.has_async_views()
             {
                 // Preparation is private and published nothing, so it can run again. Workers
                 // stay out until every view of this commit is prepared.
                 pause = Some(self.async_gate.pause(ASYNC_PAUSE_TIMEOUT));
-                attempt = view.prepare_exact(deltas, &propagated_view_deltas);
+                attempt = view
+                    .prepare_exact(deltas, &propagated_view_deltas)
+                    .map(PreparedView::Step);
             }
             let prep = match attempt {
                 Ok(prep) => prep,
@@ -3352,9 +3867,16 @@ impl ViewRegistry {
                 Err(Error::Cancelled) if view.dropping.load(Ordering::Acquire) => continue,
                 Err(err) => return Err(err),
             };
-            if !prep.out_delta().is_physically_empty() {
-                touched_view_ids.insert(view.view_id());
-                propagated_view_deltas.insert(view.view_id(), prep.out_delta().clone());
+            match &prep {
+                PreparedView::Step(step) => {
+                    if !step.out_delta().is_physically_empty() {
+                        touched_view_ids.insert(view.view_id());
+                        propagated_view_deltas.insert(view.view_id(), step.out_delta().clone());
+                    }
+                }
+                PreparedView::Eviction(e) => {
+                    evicted.insert(view.view_id(), Arc::clone(&e.info));
+                }
             }
             prepared.push(prep);
         }
@@ -3362,13 +3884,19 @@ impl ViewRegistry {
 
         let compactions: u64 = prepared
             .iter()
-            .map(|p| p.step.added_compactions())
+            .map(|p| match p {
+                PreparedView::Step(p) => p.step.added_compactions(),
+                PreparedView::Eviction(_) => 0,
+            })
             .fold(0u64, u64::saturating_add);
         // Retirement storage for every prepared view is allocated here, before WAL.
         let mut retired = RetiredViewResources::with_capacity(prepared.len());
         commit(Box::new(move |commit_ts, txn_id| {
             for p in prepared {
-                p.apply(commit_ts, txn_id, &mut retired);
+                match p {
+                    PreparedView::Step(p) => p.apply(commit_ts, txn_id, &mut retired),
+                    PreparedView::Eviction(p) => p.apply(commit_ts, &mut retired),
+                }
             }
             if let Some(st) = stats {
                 st.add_spine_compactions(compactions);
@@ -3390,7 +3918,10 @@ impl ViewRegistry {
             let Some(v) = guard.views_by_id.get(vid) else {
                 continue;
             };
-            if v.refresh_mode() != ViewRefreshMode::Sync || v.dropping.load(Ordering::Acquire) {
+            if v.refresh_mode() != ViewRefreshMode::Sync
+                || v.dropping.load(Ordering::Acquire)
+                || v.is_gone()
+            {
                 continue;
             }
             let hit = v.source_table_ids().iter().any(|t| deltas.contains_key(t))

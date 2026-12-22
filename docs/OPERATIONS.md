@@ -29,7 +29,7 @@ The SQL CLI (`fdb-sql`) accepts `--page-size <8192|16384|32768|65536>` when crea
 | `sync_on_commit` | `true` | Boolean | Calls `fdatasync` on `wal.log` before publishing a commit. Setting `false` writes to the OS page cache only and weakens crash durability. |
 | `group_commit` | Enabled, `max_delay_us = 0`, `max_batch_size = 64`, `auto_flush_bytes = 1 MiB` | [`GroupCommitConfig`](../src/wal/manager.rs) | Shares one `fdatasync` epoch among concurrent durable commits. `max_delay_us = 0` adds zero wait for a single writer while still batching concurrent arrivals during an active sync. |
 | `hint_sweeper` | Background + quiet-read enabled, `sweep_interval_ms = 100`, `max_queue_len = 4096`, `batch_pages_per_tick = 32` | [`HintSweeperConfig`](../src/mvcc/hint_sweeper.rs) | Stamps `xmin_committed_hint` and `max_commit_ts` onto resident PAX leaves with zero WAL writes and zero CoW clones. |
-| `exec` | `memory_limit_bytes = 512 MiB`, `spill_trigger_ratio = 0.75`, `spill_dir = None`, `worker_threads = available_parallelism` (1..=256), `target_batch_size = 4096`, `cursor_chunk_leaves = 64`, `spine_mem_budget_bytes = 32 MiB` | Validated by `ExecutionConfig::validate` in [`exec/mod.rs`](../src/exec/mod.rs) | Tracked execution memory budget, spill location (`<db_dir>/tmp_spill` by default), morsel parallelism, and batch sizing. |
+| `exec` | `memory_limit_bytes = 512 MiB`, `spill_trigger_ratio = 0.75`, `spill_dir = None`, `worker_threads = available_parallelism` (1..=256), `target_batch_size = 4096`, `cursor_chunk_leaves = 64`, `spine_mem_budget_bytes = 32 MiB`, `in_memory_view_budget_bytes = 256 MiB`, `in_memory_view_default_limit_bytes = 64 MiB` | Validated by `ExecutionConfig::validate` in [`exec/mod.rs`](../src/exec/mod.rs) | Tracked execution memory budget, spill location (`<db_dir>/tmp_spill` by default), morsel parallelism, and batch sizing. |
 
 Persisted logical CDC settings live inside `CatalogData` (`CdcConfig`, default `CdcCaptureMode::Auto`) rather than `DbConfig` — inspect via `SHOW CDC CONFIG` / `SHOW CDC OBJECTS` or `Database::cdc_config()` and tune live via `ALTER DATABASE SET CDC` / `ALTER TABLE ... SET CDC RETENTION` / `ALTER MATERIALIZED VIEW ... SET CDC RETENTION` (see [CDC configuration](CDC.md)).
 
@@ -52,7 +52,8 @@ Embedded Rust applications inspect the full telemetry surface through [`Database
 
 | Entry point | Return type | Scope |
 | --- | --- | --- |
-| `Database::stats()` | [`DatabaseStats`](../src/db/mod.rs) | Database high-water marks, `BufferPoolStats`, MVCC visibility fast/slow counts, `HintSweeperStats`, `WalStats`, `CdcStats`, `ViewRecoveryStats` (what this open did for the views), and `ViewCheckpointStats`. |
+| `Database::stats()` | [`DatabaseStats`](../src/db/mod.rs) | Database high-water marks, `BufferPoolStats`, MVCC visibility fast/slow counts, `HintSweeperStats`, `WalStats`, `CdcStats`, `ViewRecoveryStats` (what this open did for the views), `ViewCheckpointStats`, `ViewTtlStats` (views deleted because nobody used them), and `InMemoryViewStats`. |
+| `Database::view_memory_stats(name)` | [`ViewMemoryStats`](../src/dbsp/view.rs) | Limit, current and peak memory of one in-memory view, and the commit at which it was evicted. |
 | `Database::wal_stats()` | [`WalStats`](../src/wal/manager.rs) | WAL append volume, write flushes, group-commit sync epochs, piggybacking, and sync errors. |
 | `Database::cdc_stats()` | [`CdcStats`](../src/cdc/mod.rs) | Retained `.clog` segments/bytes, watermark floors, GC deletions/unlink failures, and degradation flags. |
 | `Database::view_cdc_stats(name)` | `Option<ViewCdcStats>` ([`view_log/mod.rs`](../src/cdc/view_log/mod.rs)) | Lag, retained output, repairs and failures of one durably subscribed view. |
@@ -563,6 +564,33 @@ nothing was changed or deleted. With every process that uses the database stoppe
    computes the view from its base tables. Sync views that read from it may be computed again too.
 
 ---
+
+### Size in-memory views
+
+An [in-memory view](SQL.md#in-memory-views) that reaches its `limit_bytes` is evicted, so leave room.
+Merging the state of a view needs the old and the new copy at the same time. A reasonable limit is
+about 2.5 times the live state plus the largest change one commit makes. As a first guess, a
+`SUM` with `GROUP BY` takes about 300 bytes of state per group, so the default of 64 MiB is enough for
+about 100,000 groups. `state_bytes` of
+`db.view_memory_stats(name)` shows the live state, `peak_bytes` the most the view ever used. Create
+the view with a generous limit first, run a normal load, then read both.
+
+A reader that holds an old snapshot of the view keeps that memory charged to the view. Finish long
+scans of in-memory views soon.
+
+`db.stats().in_memory_views.evictions` counts views that ran out of memory. To bring one back:
+
+1. Read `full_view` in the `Error::ViewEvicted` error. That view needs the larger limit, not always
+   the one you read.
+2. Drop the evicted views, those that read others first.
+3. Create them again. If `claimed_bytes` is close to `budget_bytes`, raise
+   `exec.in_memory_view_budget_bytes` and reopen the database.
+
+### Find out why a materialized view is gone
+
+A view with a [TTL](SQL.md#delete-unused-views) is deleted when nobody uses it.
+`db.stats().view_ttl` shows `expired`, `last_expired`, `failures` and `last_error` since the
+database was opened. In-memory views are also gone after every restart.
 
 ### Replicate a materialized view
 

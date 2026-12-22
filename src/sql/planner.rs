@@ -25,7 +25,7 @@ use crate::exec::pipeline::recursive::{
 use crate::exec::pipeline::sort::SortKeySpec;
 use crate::exec::pipeline::window::VecWindowFunc;
 use crate::exec::vec_expr::VecExpr;
-use crate::page::meta::ViewRefreshMode;
+use crate::page::meta::{RequestedStorage, ViewOptions, ViewRefreshMode};
 use crate::sql::binder::{
     AggKind, BoundAlterDatabaseCdc, BoundConflictTarget, BoundDelete, BoundInsert,
     BoundInsertSource, BoundMerge, BoundOnConflict, BoundQuery, BoundRelation,
@@ -81,6 +81,15 @@ pub(crate) struct NameStamp {
 }
 
 impl PhysicalPlan {
+    /// Whether running this plan is use of the views it was planned against. Explaining a query
+    /// reads no rows, and creating a view reads its sources for the engine.
+    pub(crate) fn uses_views(&self) -> bool {
+        !matches!(
+            self,
+            Self::Explain(_) | Self::ExplainText(_) | Self::CreateMaterializedView { .. }
+        )
+    }
+
     /// The `(name, is_index)` pairs this plan resolves at execution time.
     pub(crate) fn resolved_names(&self) -> Vec<(&str, bool)> {
         match self {
@@ -243,6 +252,10 @@ pub enum PhysicalPlan {
         table_id: TableId,
         action: BoundRetentionAction,
     },
+    AlterViewSetTtl {
+        view_name: String,
+        ttl_secs: Option<u32>,
+    },
     AlterViewSetCdcRetention {
         view_name: String,
         view_id: ViewId,
@@ -273,7 +286,7 @@ pub enum PhysicalPlan {
         name: String,
         sql_definition: String,
         query: Box<BoundQuery>,
-        refresh_mode: ViewRefreshMode,
+        options: ViewOptions,
         if_not_exists: bool,
     },
     DropMaterializedView {
@@ -515,6 +528,13 @@ fn plan_stmt_inner(
                 action,
             })
         }
+        BoundStatement::AlterViewSetTtl {
+            view_name,
+            ttl_secs,
+        } => Ok(PhysicalPlan::AlterViewSetTtl {
+            view_name,
+            ttl_secs,
+        }),
         BoundStatement::AlterViewSetCdcRetention {
             view_name,
             view_id,
@@ -556,7 +576,7 @@ fn plan_stmt_inner(
             name,
             sql_definition,
             query,
-            refresh_mode,
+            options,
             if_not_exists,
         } => {
             // Collect stamps by lowering the view query (validating references).
@@ -571,7 +591,7 @@ fn plan_stmt_inner(
                 name,
                 sql_definition,
                 query: Box::new(query),
-                refresh_mode,
+                options,
                 if_not_exists,
             })
         }
@@ -708,17 +728,13 @@ fn plan_stmt_inner(
                 BoundStatement::Query(q) => {
                     let raw = lower_query(&q)?;
                     collect_graph_stamps(&raw, stamps, view_stamps);
-                    let text = explain_dbsp_query(db, &q, ViewRefreshMode::Sync)?;
+                    let text = explain_dbsp_query(db, &q, ViewRefreshMode::Sync.into())?;
                     Ok(PhysicalPlan::ExplainText(text))
                 }
-                BoundStatement::CreateMaterializedView {
-                    query,
-                    refresh_mode,
-                    ..
-                } => {
+                BoundStatement::CreateMaterializedView { query, options, .. } => {
                     let raw = lower_query(&query)?;
                     collect_graph_stamps(&raw, stamps, view_stamps);
-                    let text = explain_dbsp_query(db, &query, refresh_mode)?;
+                    let text = explain_dbsp_query(db, &query, options)?;
                     Ok(PhysicalPlan::ExplainText(text))
                 }
                 _ => Err(Error::SqlPlan(
@@ -4445,6 +4461,15 @@ impl PhysicalPlan {
                     "{pad}AlterTableSetCdcRetention [table={table_name}, action={action:?}]"
                 );
             }
+            PhysicalPlan::AlterViewSetTtl {
+                view_name,
+                ttl_secs,
+            } => {
+                let _ = write!(
+                    out,
+                    "{pad}AlterViewSetTtl [view={view_name}, ttl_secs={ttl_secs:?}]"
+                );
+            }
             PhysicalPlan::AlterViewSetCdcRetention {
                 view_name, action, ..
             } => {
@@ -4479,13 +4504,22 @@ impl PhysicalPlan {
             PhysicalPlan::ShowIndexes { table_name } => {
                 let _ = write!(out, "{pad}ShowIndexes [table={table_name:?}]");
             }
-            PhysicalPlan::CreateMaterializedView {
-                name, refresh_mode, ..
-            } => {
+            PhysicalPlan::CreateMaterializedView { name, options, .. } => {
                 let _ = write!(
                     out,
-                    "{pad}CreateMaterializedView [view={name}, refresh={refresh_mode:?}]"
+                    "{pad}CreateMaterializedView [view={name}, refresh={:?}",
+                    options.refresh_mode
                 );
+                if let RequestedStorage::InMemory { limit_bytes } = options.storage {
+                    out.push_str(", in_memory");
+                    if let Some(bytes) = limit_bytes {
+                        let _ = write!(out, ", limit_bytes={bytes}");
+                    }
+                }
+                if let Some(ttl) = options.ttl_secs {
+                    let _ = write!(out, ", ttl_secs={ttl}");
+                }
+                out.push(']');
             }
             PhysicalPlan::DropMaterializedView { name, .. } => {
                 let _ = write!(out, "{pad}DropMaterializedView [view={name}]");

@@ -179,6 +179,16 @@ A view is computed from its tables again, at the latest commit, when
 
 `DatabaseStats::view_recovery` counts restored views, replayed frames, these four reasons and the rows scanned for them. A damaged checkpoint is not one of the reasons: `open` fails with `Error::ViewCheckpointCorrupt` and changes nothing. See [Operations](OPERATIONS.md#restore-or-rebuild-a-materialized-view).
 
+### Views that are not kept
+
+A view created with `IN MEMORY` takes no part in any of this. Its spines keep their runs in memory
+that only this view uses, and merge them there instead of writing `.spine` files. No checkpoint is
+written, and `REFRESH SYNC` views need no CDC history: a transaction keeps its changes until the
+commit has applied them. If a commit cannot prepare its change to such a view within the limit, the
+view's runs are merged and the change is prepared once more. If that fails too, the view is evicted
+as part of the commit, together with the in-memory views that read it. See
+[In-memory views](SQL.md#in-memory-views).
+
 ### Replicate a view
 
 `create_view_cdc_slot_with_snapshot` copies a view to another system and keeps the copy current across restarts and disconnections. See [durable view subscriptions](CDC.md#durable-view-subscriptions) for the API and the consumer's duties. For the view this means:

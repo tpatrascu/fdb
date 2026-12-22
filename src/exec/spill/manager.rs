@@ -16,8 +16,9 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::exec::AtomicExecutionStats;
+use crate::exec::spill::memory::MemoryManager;
 use crate::exec::spill::run_file::RunFdPool;
 
 const LOCK_NAME: &str = ".fdb-spill.lock";
@@ -150,9 +151,44 @@ pub struct SpillManager {
     next_file_seq: AtomicU64,
     total_files_created: AtomicU64,
     total_bytes_spilled: AtomicU64,
+    /// Set for in-memory views, which must not write files. Creating one then fails as if this
+    /// pool were full, which it is unless a caller spills for another reason.
+    refuses_for: Option<Arc<MemoryManager>>,
+    files_refused: AtomicU64,
 }
 
 impl SpillManager {
+    /// A manager that creates no files. Whoever tries gets [`Error::MemoryLimitExceeded`]
+    /// about `pool`.
+    pub(crate) fn refusing(fd_pool: Arc<RunFdPool>, pool: Arc<MemoryManager>) -> Self {
+        let mut this = Self::new(SpillDirectory::new(PathBuf::new(), false), fd_pool);
+        this.refuses_for = Some(pool);
+        this
+    }
+
+    #[inline]
+    pub(crate) fn is_refusing(&self) -> bool {
+        self.refuses_for.is_some()
+    }
+
+    /// Files somebody tried to create. A test with ample memory must not see any.
+    #[cfg(test)]
+    pub(crate) fn files_refused(&self) -> u64 {
+        self.files_refused.load(Ordering::Relaxed)
+    }
+
+    fn admit_file(&self) -> Result<()> {
+        if let Some(pool) = &self.refuses_for {
+            self.files_refused.fetch_add(1, Ordering::Relaxed);
+            return Err(Error::MemoryLimitExceeded {
+                requested: pool.used_bytes().saturating_add(1),
+                limit: pool.limit_bytes(),
+            });
+        }
+        self.directory.acquire(true)?;
+        Ok(())
+    }
+
     /// Open a spill manager rooted at `dir`.
     ///
     /// With `sweep_orphans`, lock an existing directory and remove regular files named
@@ -211,6 +247,8 @@ impl SpillManager {
             next_file_seq: AtomicU64::new(1),
             total_files_created: AtomicU64::new(0),
             total_bytes_spilled: AtomicU64::new(0),
+            refuses_for: None,
+            files_refused: AtomicU64::new(0),
         }
     }
 
@@ -265,7 +303,7 @@ impl SpillManager {
     }
 
     pub(crate) fn create_temp_pax_file(&self, session_id: u64) -> Result<(Arc<SpillFile>, File)> {
-        self.directory.acquire(true)?;
+        self.admit_file()?;
         let seq = self.next_file_seq.fetch_add(1, Ordering::Relaxed);
         let path = self.dir().join(format!("t_{session_id}_{seq}.pax"));
         let file = private_file_options().create_new(true).open(&path)?;
@@ -303,7 +341,7 @@ impl SpillManager {
         query_id: u64,
         stats: &AtomicExecutionStats,
     ) -> Result<(Arc<SpillFile>, File)> {
-        self.directory.acquire(true)?;
+        self.admit_file()?;
         let seq = self.next_file_seq.fetch_add(1, Ordering::Relaxed);
         let path = self.dir().join(format!("q_{query_id}_{seq}.run"));
         let file = private_file_options().create_new(true).open(&path)?;
@@ -320,7 +358,7 @@ impl SpillManager {
 
     /// Create a new unique ephemeral spine file `<dir>/s_<spine_id>_<run_id>.spine` opened read+write.
     pub fn create_spine_file(&self, spine_id: u64, run_id: u64) -> Result<(Arc<SpillFile>, File)> {
-        self.directory.acquire(true)?;
+        self.admit_file()?;
         let path = self.dir().join(format!("s_{spine_id}_{run_id}.spine"));
         let file = private_file_options().create_new(true).open(&path)?;
         self.directory.active_files.fetch_add(1, Ordering::Relaxed);
@@ -337,7 +375,7 @@ impl SpillManager {
     /// wide block-index entries into it before sealing; it unlinks when the handle drops and is
     /// swept as an orphan after a crash.
     pub(crate) fn create_index_file(&self) -> Result<(Arc<SpillFile>, File)> {
-        self.directory.acquire(true)?;
+        self.admit_file()?;
         let seq = self.next_file_seq.fetch_add(1, Ordering::Relaxed);
         let path = self.dir().join(format!("x_{seq}.idx"));
         let file = private_file_options().create_new(true).open(&path)?;

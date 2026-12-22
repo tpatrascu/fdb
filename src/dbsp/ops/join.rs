@@ -26,9 +26,9 @@ use crate::exec::join_core::conjuncts;
 use crate::exec::keys::JoinLayout;
 use crate::exec::spill::run_file::spill_gather_row_bytes;
 use crate::exec::spill::{
-    BloomKeyExtractor, ColumnarSpine, JOIN_NULL_SENTINEL, LEVEL_FANOUT, MemoryManager,
-    PreparedSpineUpdate, ReservationKind, RetiredSpineResources, SortKeyDir, SpineKeySpec,
-    SpineRun, SpineSnapshot, SpineStats, SpineWeightProbe, record_batch_memory_bytes,
+    BloomKeyExtractor, ColumnarSpine, JOIN_NULL_SENTINEL, MemoryManager, PreparedSpineUpdate,
+    ReservationKind, RetiredSpineResources, SortKeyDir, SpineKeySpec, SpineRunStager,
+    SpineSnapshot, SpineStats, SpineWeightProbe, record_batch_memory_bytes,
 };
 use crate::exec::vec_expr::{ColumnarValue, VecExpr};
 use crate::index::key::{TAG_NON_NULL, encode_ordered_bytes, encode_row_key_columns};
@@ -792,9 +792,7 @@ pub(super) fn prepare_right_count_update(
         return rc_spine.prepare_delta(&ExecBatch::empty(Arc::clone(rc_spine.schema())));
     }
     let mut iter = staged_right_snap.scan_all(cancelled)?;
-    let mut mem_runs: Vec<SpineRun> = Vec::new();
-    let mut disk_runs: Vec<SpineRun> = Vec::new();
-    let mut staged_mem_bytes = 0usize;
+    let mut stager = rc_spine.run_stager();
     let mut builder = BinaryViewBuilder::new();
     let mut weights: Vec<i64> = Vec::new();
     let mut cur_prefix: Option<Vec<u8>> = None;
@@ -802,9 +800,7 @@ pub(super) fn prepare_right_count_update(
 
     let flush_batch = |builder: &mut BinaryViewBuilder,
                        weights: &mut Vec<i64>,
-                       mem_runs: &mut Vec<SpineRun>,
-                       disk_runs: &mut Vec<SpineRun>,
-                       staged_mem_bytes: &mut usize|
+                       stager: &mut SpineRunStager<'_>|
      -> Result<()> {
         if weights.is_empty() {
             return Ok(());
@@ -814,35 +810,14 @@ pub(super) fn prepare_right_count_update(
         let rb = RecordBatch::try_new(Arc::clone(rc_spine.schema()), vec![Arc::new(arr)])?;
         let eb = ExecBatch::with_weights(rb, Int64Array::from(ws))?;
         let enc_keys = rc_spine.key_spec().encode_keys(&eb.batch)?;
-        if let Some(run) = rc_spine.stage_incoming_keyed_batch(&eb, &enc_keys)? {
-            match &run {
-                SpineRun::InMemory(m) => {
-                    *staged_mem_bytes = staged_mem_bytes.saturating_add(m.mem_bytes());
-                    mem_runs.push(run);
-                    if *staged_mem_bytes > rc_spine.mem_budget_bytes()
-                        || rc_spine.memory().should_spill()
-                        || mem_runs.len() >= LEVEL_FANOUT
-                    {
-                        let to_spill = std::mem::take(mem_runs);
-                        *staged_mem_bytes = 0;
-                        if let Some(d) = rc_spine.compact_runs_to_disk(to_spill, false)? {
-                            disk_runs.push(SpineRun::OnDisk(d));
-                        }
-                    }
-                }
-                SpineRun::OnDisk(_) => disk_runs.push(run),
-            }
-        }
-        Ok(())
+        stager.push(&eb, &enc_keys)
     };
 
     let push_prefix_sum = |prefix: &[u8],
                            mut rem: i128,
                            builder: &mut BinaryViewBuilder,
                            weights: &mut Vec<i64>,
-                           mem_runs: &mut Vec<SpineRun>,
-                           disk_runs: &mut Vec<SpineRun>,
-                           staged_mem_bytes: &mut usize|
+                           stager: &mut SpineRunStager<'_>|
      -> Result<()> {
         while rem != 0 {
             let piece = if rem > i128::from(i64::MAX) {
@@ -856,7 +831,7 @@ pub(super) fn prepare_right_count_update(
             builder.append_value(prefix);
             weights.push(piece);
             if weights.len() >= target_batch_size {
-                flush_batch(builder, weights, mem_runs, disk_runs, staged_mem_bytes)?;
+                flush_batch(builder, weights, stager)?;
             }
         }
         Ok(())
@@ -885,15 +860,7 @@ pub(super) fn prepare_right_count_update(
                 if let Some(prev) = cur_prefix.take()
                     && cur_sum != 0
                 {
-                    push_prefix_sum(
-                        &prev,
-                        cur_sum,
-                        &mut builder,
-                        &mut weights,
-                        &mut mem_runs,
-                        &mut disk_runs,
-                        &mut staged_mem_bytes,
-                    )?;
+                    push_prefix_sum(&prev, cur_sum, &mut builder, &mut weights, &mut stager)?;
                 }
                 cur_prefix = Some(prefix.to_vec());
                 cur_sum = w;
@@ -903,29 +870,12 @@ pub(super) fn prepare_right_count_update(
     if let Some(prev) = cur_prefix.take()
         && cur_sum != 0
     {
-        push_prefix_sum(
-            &prev,
-            cur_sum,
-            &mut builder,
-            &mut weights,
-            &mut mem_runs,
-            &mut disk_runs,
-            &mut staged_mem_bytes,
-        )?;
+        push_prefix_sum(&prev, cur_sum, &mut builder, &mut weights, &mut stager)?;
     }
-    flush_batch(
-        &mut builder,
-        &mut weights,
-        &mut mem_runs,
-        &mut disk_runs,
-        &mut staged_mem_bytes,
-    )?;
+    flush_batch(&mut builder, &mut weights, &mut stager)?;
     drop(iter);
 
-    let mut staged_runs = Vec::with_capacity(mem_runs.len() + disk_runs.len());
-    staged_runs.extend(mem_runs);
-    staged_runs.extend(disk_runs);
-    rc_spine.prepare_from_staged_runs_inner(staged_runs, false)
+    rc_spine.prepare_from_staged_runs_inner(stager.finish()?, false)
 }
 
 #[allow(clippy::too_many_arguments)]

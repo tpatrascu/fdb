@@ -6,10 +6,10 @@ use std::sync::Arc;
 use crate::db::Database;
 use crate::dbsp::circuit::lower_plan_graph_to_circuit;
 use crate::dbsp::ops::SpineFactory;
-use crate::dbsp::view::MaterializedView;
+use crate::dbsp::view::{MaterializedView, storage_line};
 use crate::error::{Error, Result};
 use crate::exec::AtomicExecutionStats;
-use crate::page::meta::ViewRefreshMode;
+use crate::page::meta::{ViewOptions, ViewRefreshMode};
 use crate::sql::binder::BoundQuery;
 use crate::sql::ir::lower::lower_query;
 use crate::sql::ir::{PlanGraph, RelNode};
@@ -32,7 +32,8 @@ pub(crate) struct BoundViewPlan {
 }
 
 impl BoundViewPlan {
-    pub fn bind(db: &Database, query: &BoundQuery, mode: ViewRefreshMode) -> Result<Self> {
+    pub fn bind(db: &Database, query: &BoundQuery, options: ViewOptions) -> Result<Self> {
+        let mode = options.refresh_mode;
         let unsorted;
         let query = if query.sorts_only_for_distinct_on() {
             unsorted = BoundQuery {
@@ -87,6 +88,13 @@ impl BoundViewPlan {
                             "SYNC materialized view cannot depend on ASYNC view '{view_name}'"
                         )));
                     }
+                    if v.is_in_memory() && !options.storage.is_in_memory() {
+                        return Err(Error::ViewNotIncremental(format!(
+                            "a durable materialized view cannot depend on in-memory view \
+                             '{view_name}', which is gone after a restart"
+                        )));
+                    }
+                    v.check_live()?;
                     views.insert(v.view_id(), *registration_id);
                 }
                 _ => {}
@@ -121,16 +129,16 @@ pub fn create_dbsp_materialized_view(
     name: &str,
     sql_definition: String,
     query: &BoundQuery,
-    refresh_mode: ViewRefreshMode,
+    options: ViewOptions,
     if_not_exists: bool,
     stats: Option<&AtomicExecutionStats>,
 ) -> Result<()> {
-    let plan = BoundViewPlan::bind(db, query, refresh_mode)?;
+    let plan = BoundViewPlan::bind(db, query, options)?;
     let _ = db.create_materialized_view_from_graph(
         name,
         sql_definition,
         plan,
-        refresh_mode,
+        options,
         if_not_exists,
         stats,
     )?;
@@ -142,9 +150,11 @@ pub fn create_dbsp_materialized_view(
 pub fn explain_dbsp_query(
     db: &Database,
     query: &BoundQuery,
-    refresh_mode: ViewRefreshMode,
+    options: ViewOptions,
 ) -> Result<String> {
-    let plan = BoundViewPlan::bind(db, query, refresh_mode)?;
+    let refresh_mode = options.refresh_mode;
+    let storage = db.resolve_storage(options.storage)?;
+    let plan = BoundViewPlan::bind(db, query, options)?;
     let graph = plan.graph;
     let graph = if refresh_mode == ViewRefreshMode::Async {
         db.inline_async_view_scans(graph)?
@@ -162,5 +172,5 @@ pub fn explain_dbsp_query(
     )
     .with_target_batch_bytes(cfg.target_batch_bytes);
     let circuit = lower_plan_graph_to_circuit(&graph, &meta, db, refresh_mode, factory)?;
-    Ok(circuit.explain_dbsp(refresh_mode))
+    Ok(circuit.explain_dbsp(refresh_mode) + &storage_line(storage))
 }

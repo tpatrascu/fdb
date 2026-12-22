@@ -801,7 +801,8 @@ impl PipelineSource for SpineScanSource {
             local.initialized = true;
             let db = ctx.db()?;
             let view = prepared_view(db, &self.view_name, self.registration_id)?;
-            let snap = view.snapshot_output();
+            // The statement holds the use of the view.
+            let snap = view.snapshot_uncounted()?;
             if snap.schema().fields().len() != self.width {
                 return Err(Error::SqlExec(format!(
                     "materialized view '{}' returned a different row width than the bound schema",

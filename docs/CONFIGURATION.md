@@ -129,6 +129,8 @@ Defined in [`exec/mod.rs`](../src/exec/mod.rs) and re-exported as `fdb::Executio
 | `cursor_chunk_leaves` | `usize` | `64` (`DEFAULT_CURSOR_CHUNK_LEAVES`) | Must be `> 0`. Otherwise `Error::InvalidConfig("exec.cursor_chunk_leaves must be > 0")`. | Per-open |
 | `spine_mem_budget_bytes` | `usize` | `33_554_432` (`DEFAULT_SPINE_MEM_BUDGET_BYTES`, 32 MiB) | Must be `> 0`. Otherwise `Error::InvalidConfig("exec.spine_mem_budget_bytes must be > 0")`. In-RAM run budget of each DBSP `ColumnarSpine`; runs past it, or past the global spill trigger, are compacted into `.spine` files. | Per-open |
 | `view_checkpoint_delta_bytes` | `u64` | `67_108_864` (64 MiB) | Any value. `0` disables the trigger. Growth of the CDC log after which a background thread checkpoints all materialized views. Smaller values shorten the replay at open and the history the log keeps, and rewrite changed view state more often. See [view checkpoints](DBSP_ZSETS.md#keep-views-across-restarts). | Per-open |
+| `in_memory_view_budget_bytes` | `usize` | `268_435_456` (`DEFAULT_IN_MEMORY_VIEW_BUDGET_BYTES`, 256 MiB) | Any value. `0` turns in-memory views off. Bounds the sum of the limits of all in-memory views. It is not part of `memory_limit_bytes`, so plan for both. | Per-open |
+| `in_memory_view_default_limit_bytes` | `usize` | `67_108_864` (`DEFAULT_IN_MEMORY_VIEW_LIMIT_BYTES`, 64 MiB) | Must be from 1 MiB to `u32::MAX`. Otherwise `Error::InvalidConfig`. Limit of an in-memory view created without `limit_bytes`. See [sizing](OPERATIONS.md#size-in-memory-views). | Per-open |
 
 ### Behavioral Details and Tuning
 
@@ -303,6 +305,8 @@ fn build_custom_config(spill_root: PathBuf) -> DbConfig {
             cursor_chunk_leaves: 32,
             spine_mem_budget_bytes: 16 * 1024 * 1024,
             view_checkpoint_delta_bytes: 64 * 1024 * 1024,
+            in_memory_view_budget_bytes: 128 * 1024 * 1024, // On top of memory_limit_bytes
+            in_memory_view_default_limit_bytes: 32 * 1024 * 1024,
         },
     }
 }

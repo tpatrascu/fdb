@@ -15,6 +15,7 @@ use crate::cdc::codec::{unpack_frame_entries, unpack_frame_entries_admitted};
 use crate::cdc::log::{CdcLog, SlotHead};
 use crate::cdc::segment::{RawFrameHeader, SegmentReader, segment_filename};
 use crate::cdc::{CdcBatch, CdcDdlEvent, CdcEntry};
+use crate::dbsp::usage::ViewUse;
 use crate::dbsp::view::ViewCdcSubscription;
 use crate::error::{Error, Result};
 use crate::exec::spill::{
@@ -53,6 +54,8 @@ enum CdcReaderInner {
 /// (base tables / DDL) or a live materialized view (`open_view_cdc_reader`).
 pub struct CdcReader {
     inner: CdcReaderInner,
+    /// Keeps a view from expiring while somebody subscribes to it.
+    _view_use: Option<ViewUse>,
 }
 
 impl CdcReader {
@@ -69,12 +72,14 @@ impl CdcReader {
                 slot_name,
                 table_filter,
             )?),
+            _view_use: None,
         })
     }
 
-    pub(crate) fn from_view_subscription(sub: ViewCdcSubscription) -> Self {
+    pub(crate) fn from_view_subscription(sub: ViewCdcSubscription, one: ViewUse) -> Self {
         Self {
             inner: CdcReaderInner::View(sub),
+            _view_use: Some(one),
         }
     }
 

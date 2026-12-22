@@ -18,6 +18,9 @@ impl SpineRunStager<'_> {
             SpineRun::InMemory(m) => {
                 self.staged_mem_bytes = self.staged_mem_bytes.saturating_add(m.mem_bytes);
                 self.mem_runs.push(run);
+                if self.spine.is_ram_only() {
+                    return self.merge_small_runs();
+                }
                 if self.staged_mem_bytes > self.spine.mem_budget_bytes
                     || self.spine.memory.should_spill()
                     || self.mem_runs.len() >= LEVEL_FANOUT
@@ -40,6 +43,29 @@ impl SpineRunStager<'_> {
         Ok(())
     }
 
+    /// Keep the number of staged RAM runs small. The latest runs are merged as far as they are
+    /// no larger than the ones after them together, so every row is merged O(log n) times.
+    fn merge_small_runs(&mut self) -> Result<()> {
+        if self.mem_runs.len() < super::ram::RAM_MAX_RUNS {
+            return Ok(());
+        }
+        let mut start = self.mem_runs.len() - 1;
+        let mut after = self.mem_runs[start].mem_bytes();
+        while start > 0
+            && (self.mem_runs.len() - start < LEVEL_FANOUT
+                || self.mem_runs[start - 1].mem_bytes() <= after)
+        {
+            start -= 1;
+            after = after.saturating_add(self.mem_runs[start].mem_bytes());
+        }
+        let merged = self
+            .spine
+            .merge_runs_in_ram(&self.mem_runs[start..], true)?;
+        self.mem_runs.truncate(start);
+        self.mem_runs.extend(merged.map(SpineRun::InMemory));
+        Ok(())
+    }
+
     /// The staged delta as at most one consolidated run.
     pub(crate) fn finish(self) -> Result<Vec<SpineRun>> {
         let Self {
@@ -52,6 +78,9 @@ impl SpineRunStager<'_> {
             disk_runs.extend(mem_runs);
             let merged = spine.compact_runs_to_disk(disk_runs, false)?;
             return Ok(merged.map(SpineRun::OnDisk).into_iter().collect());
+        }
+        if spine.is_ram_only() {
+            return Ok(spine.merge_runs(mem_runs)?.into_iter().collect());
         }
         if mem_runs.len() <= 1 {
             return Ok(mem_runs.pop().into_iter().collect());

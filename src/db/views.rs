@@ -1,19 +1,14 @@
 use super::*;
 use crate::dbsp::checkpoint::{ViewCapture, ViewStore};
-use crate::dbsp::view::ParkedAsyncWorker;
+use crate::dbsp::usage::ViewUsage;
+use crate::dbsp::view::{InMemoryPool, ParkedAsyncWorker};
+use crate::exec::IN_MEMORY_VIEW_LIMIT_RANGE;
+use crate::page::meta::{RequestedStorage, ViewStorage};
 
 /// The store of a view that is not registered yet. Its files go with it unless it is kept.
 struct DraftStore {
     store: Arc<ViewStore>,
     kept: bool,
-}
-
-/// A view that is cancelled and out of the durable catalog, but still registered.
-pub(super) struct PendingViewDrop {
-    pub(super) view: Arc<MaterializedView>,
-    lsn: Lsn,
-    /// Whether the catalog image reached the page and the log. The drop happens either way.
-    installed: Result<()>,
 }
 
 impl DraftStore {
@@ -24,6 +19,20 @@ impl DraftStore {
     fn keep(mut self) -> Arc<ViewStore> {
         self.kept = true;
         Arc::clone(&self.store)
+    }
+}
+
+/// What a durable view needs beyond its circuit, before it is registered.
+struct DurableDraft {
+    entry: ViewCatalogEntry,
+    layout: Vec<u8>,
+}
+
+impl DurableDraft {
+    /// The store for a view seeded at `seed_ts`.
+    fn store(&mut self, db: &Database, seed_ts: u64) -> DraftStore {
+        self.entry.created_at_commit_ts = seed_ts;
+        DraftStore::new(db.view_store(&self.entry, self.layout.clone()))
     }
 }
 
@@ -44,93 +53,28 @@ impl Database {
         self.views.list_views()
     }
 
+    /// The names of [`Self::list_views`], each with whether it is an in-memory view.
+    pub(crate) fn list_views_and_storage(&self) -> Vec<(String, bool)> {
+        let mut views: Vec<_> = self
+            .views
+            .views_in_order()
+            .iter()
+            .map(|v| (v.name().to_string(), v.is_in_memory()))
+            .collect();
+        views.sort_unstable();
+        views
+    }
+
     /// Drop a registered materialized view by name.
     ///
     /// Returns `Ok(true)` if dropped, `Ok(false)` if not found, or `Err(Error::SqlExec)` if
     /// another materialized view depends on it. Stops and joins any background `Async` worker
     /// outside DDL and registry locks.
     pub fn drop_view(&self, name: &str) -> Result<bool> {
-        match self.begin_view_drop(name)? {
-            Some(pending) => self.finish_view_drop(pending),
+        match self.view_dropper.begin(name)? {
+            Some(pending) => self.view_dropper.finish(pending),
             None => Ok(false),
         }
-    }
-
-    /// Commit to dropping `name`. `None` if there is no such view or it is being dropped.
-    ///
-    /// The catalog without the view is queued in the WAL before anything else changes, under
-    /// the same registry lock. If that fails, nothing has happened. Once it is queued, recovery
-    /// may apply it, so the drop goes through whatever happens next.
-    pub(super) fn begin_view_drop(&self, name: &str) -> Result<Option<PendingViewDrop>> {
-        let _checkpoint = self.checkpoint_gate.read().unwrap();
-        let _persist = self.catalog_persist_lock.lock().unwrap();
-        let logged = self.views.begin_drop(name, |view| {
-            let id = view.view_id();
-            if self.cdc.references_view(id) {
-                return Err(Error::SqlExec(format!(
-                    "drop CDC slots for view '{name}' first"
-                )));
-            }
-            let image = self.catalog_page_with_views(None, Some(id))?;
-            let lsn = self.log_catalog_image(&image)?;
-            let mut cat = self.catalog.write().unwrap();
-            cat.views_catalog.retain(|e| e.view_id != id);
-            cat.cdc_config.remove_view(id);
-            Ok((image, lsn))
-        })?;
-        Ok(logged.map(|(view, (image, lsn))| PendingViewDrop {
-            view,
-            lsn,
-            installed: self.install_logged_catalog_image(image, lsn),
-        }))
-    }
-
-    pub(super) fn finish_view_drop(&self, pending: PendingViewDrop) -> Result<bool> {
-        let PendingViewDrop {
-            view: target,
-            lsn,
-            installed,
-        } = pending;
-        // Phase 1: unregister under `checkpoint_gate.read() -> commit_ddl_gate.write()`.
-        let removed = {
-            let _checkpoint = self.checkpoint_gate.read().unwrap();
-            let _commit_order = self.commit_ddl_gate.write().unwrap();
-            self.views.finish_drop(&target)?
-        };
-        let Some(view) = removed else {
-            return Ok(false);
-        };
-        view.mark_dropped_and_close_cdc();
-        self.wake_view_barriers();
-        // Join any background async worker BEFORE releasing pins so an exiting worker cannot
-        // call `update_view_watermark` afterwards and resurrect recording for a dropped view.
-        view.stop_and_join_async_worker(&self.cdc);
-        // Phase 2: until the drop is certain to survive a crash, a reopen may bring the view back
-        // and need its files and base CDC history. An error here leaves both in place.
-        installed.and_then(|()| self.wal.sync_up_to(lsn))?;
-        // Phase 3: release pins and persist cleared coverage floors under
-        // `checkpoint_gate.read() -> commit_ddl_gate.write() -> view_checkpoints.publish`.
-        let released = {
-            let _checkpoint = self.checkpoint_gate.read().unwrap();
-            let _commit_order = self.commit_ddl_gate.write().unwrap();
-            let _publish = self.view_checkpoints.lock_publish();
-            let cfg = self.cdc_config();
-            self.cdc.apply_config(cfg);
-            self.catalog
-                .write()
-                .unwrap()
-                .event_time
-                .remove(&view.view_id());
-            self.cdc.release_view(view.view_id())
-        };
-        // Phase 4: reclaim sealed segments owned solely by newly disabled tables off-gate.
-        if released.is_ok() {
-            let _ = self.cdc.collect_garbage();
-        }
-        if let Some(store) = view.store() {
-            store.destroy();
-        }
-        Ok(true)
     }
 
     /// Create, seed, and register a live spine-backed DBSP materialized view from a SQL query.
@@ -140,6 +84,35 @@ impl Database {
         sql_query: &str,
         refresh_mode: ViewRefreshMode,
     ) -> Result<Arc<MaterializedView>> {
+        self.create_view_from_sql(name, sql_query, refresh_mode.into())
+    }
+
+    /// Create a materialized view that lives in RAM only and is gone when the database closes.
+    /// `limit_bytes` bounds its memory, by default to
+    /// `exec.in_memory_view_default_limit_bytes`.
+    ///
+    /// A view that outgrows its limit is evicted: commits go on, and everything that reads it
+    /// gets [`Error::ViewEvicted`] until it is dropped and created again.
+    pub fn create_in_memory_view(
+        &self,
+        name: &str,
+        sql_query: &str,
+        refresh_mode: ViewRefreshMode,
+        limit_bytes: Option<usize>,
+    ) -> Result<Arc<MaterializedView>> {
+        let options = ViewOptions {
+            storage: RequestedStorage::InMemory { limit_bytes },
+            ..refresh_mode.into()
+        };
+        self.create_view_from_sql(name, sql_query, options)
+    }
+
+    fn create_view_from_sql(
+        &self,
+        name: &str,
+        sql_query: &str,
+        options: ViewOptions,
+    ) -> Result<Arc<MaterializedView>> {
         let graph = crate::stack::preparing(self.memory_manager(), || {
             let stmt = crate::sql::binder::parse_and_bind(self, sql_query)?;
             let crate::sql::binder::BoundStatement::Query(query) = stmt else {
@@ -147,16 +120,54 @@ impl Database {
                     "create_materialized_view requires a SQL SELECT/query".into(),
                 ));
             };
-            BoundViewPlan::bind(self, &query, refresh_mode)
+            BoundViewPlan::bind(self, &query, options)
         })?;
         self.create_materialized_view_from_graph(
             name,
             sql_query.trim().trim_end_matches(';').trim().to_string(),
             graph,
-            refresh_mode,
+            options,
             false,
             None,
         )
+    }
+
+    /// Memory use of in-memory view `name`.
+    pub fn view_memory_stats(&self, name: &str) -> Result<ViewMemoryStats> {
+        let view = self
+            .views
+            .get_view(name)
+            .ok_or_else(|| Error::SqlPlan(format!("materialized view '{name}' not found")))?;
+        view.memory_stats()
+            .ok_or_else(|| Error::SqlPlan(format!("view '{name}' is not an in-memory view")))
+    }
+
+    /// Apply the configured default and check the range.
+    pub(crate) fn resolve_storage(&self, requested: RequestedStorage) -> Result<ViewStorage> {
+        let RequestedStorage::InMemory { limit_bytes } = requested else {
+            return Ok(ViewStorage::Durable);
+        };
+        let limit_bytes =
+            limit_bytes.unwrap_or(self.config.exec.in_memory_view_default_limit_bytes);
+        if !IN_MEMORY_VIEW_LIMIT_RANGE.contains(&limit_bytes) {
+            return Err(Error::InvalidConfig(format!(
+                "limit_bytes of an in-memory view must be from {} to {}, got {limit_bytes}",
+                IN_MEMORY_VIEW_LIMIT_RANGE.start(),
+                IN_MEMORY_VIEW_LIMIT_RANGE.end()
+            )));
+        }
+        Ok(ViewStorage::InMemory { limit_bytes })
+    }
+
+    /// `operation` needs state on disk, which an in-memory view does not have.
+    pub(super) fn require_durable(view: &MaterializedView, operation: &str) -> Result<()> {
+        if view.is_in_memory() {
+            return Err(Error::SqlPlan(format!(
+                "in-memory view '{}' does not support {operation}",
+                view.name()
+            )));
+        }
+        Ok(())
     }
 
     /// Return the highest `commit_ts` applied to materialized view `name`.
@@ -165,6 +176,8 @@ impl Database {
             .views
             .get_view(name)
             .ok_or_else(|| Error::SqlPlan(format!("materialized view '{name}' not found")))?;
+        // The frontier goes on after an eviction.
+        view.check_live()?;
         if view.refresh_mode() == ViewRefreshMode::Sync {
             Ok(view.applied_commit_ts().max(self.published_view_frontier()))
         } else {
@@ -180,10 +193,16 @@ impl Database {
         target_ts: u64,
         timeout: Option<Duration>,
     ) -> Result<bool> {
-        let view = self
-            .views
-            .get_view(name)
-            .ok_or_else(|| Error::SqlPlan(format!("materialized view '{name}' not found")))?;
+        let (view, one) = self.use_view(name)?;
+        one.finish(self.wait_for_commit_on(&view, target_ts, timeout))
+    }
+
+    fn wait_for_commit_on(
+        &self,
+        view: &MaterializedView,
+        target_ts: u64,
+        timeout: Option<Duration>,
+    ) -> Result<bool> {
         if view.refresh_mode() == ViewRefreshMode::Sync {
             // Sync views publish inside Stage 3, after the MVCC watermark advances. Wait on the
             // published frontier, which only moves past a commit once every synchronous view has
@@ -194,6 +213,7 @@ impl Database {
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             loop {
+                view.check_live()?;
                 if *frontier >= target_ts {
                     return Ok(true);
                 }
@@ -228,13 +248,14 @@ impl Database {
     /// Open a live [`CdcReader`] streaming future [`CdcEntry::ViewZSetDelta`] changes emitted by
     /// materialized view `name`.
     pub fn open_view_cdc_reader(&self, name: &str) -> Result<CdcReader> {
-        let view = self
-            .views
-            .get_view(name)
-            .ok_or_else(|| Error::SqlPlan(format!("materialized view '{name}' not found")))?;
-        Ok(CdcReader::from_view_subscription(
-            view.open_cdc_subscription()?,
-        ))
+        let (view, one) = self.use_view(name)?;
+        match view.open_cdc_subscription() {
+            Ok(sub) => Ok(CdcReader::from_view_subscription(sub, one)),
+            Err(err) => {
+                one.discard();
+                Err(err)
+            }
+        }
     }
 
     /// Atomically capture materialized view `name`'s current [`SpineSnapshot`] and subscribe a
@@ -243,12 +264,14 @@ impl Database {
         &self,
         name: &str,
     ) -> Result<(CdcReader, SpineSnapshot)> {
-        let view = self
-            .views
-            .get_view(name)
-            .ok_or_else(|| Error::SqlPlan(format!("materialized view '{name}' not found")))?;
-        let (sub, snap) = view.open_cdc_subscription_with_snapshot()?;
-        Ok((CdcReader::from_view_subscription(sub), snap))
+        let (view, one) = self.use_view(name)?;
+        match view.open_cdc_subscription_with_snapshot() {
+            Ok((sub, snap)) => Ok((CdcReader::from_view_subscription(sub, one), snap)),
+            Err(err) => {
+                one.discard();
+                Err(err)
+            }
+        }
     }
 
     /// Clone each upstream DAG once. Each reference has a separate projection
@@ -343,13 +366,17 @@ impl Database {
     ///   views start their worker from `seed_ts + 1`. [`Self::publish_view`] makes the view
     ///   durable and visible on every path.
     ///
+    /// An in-memory view skips everything that serves a reopen. Its budget is claimed before the
+    /// scan. If its state does not fit, that ends the creation at once with
+    /// [`Error::ViewMemoryExceeded`]: neither waiting nor another scan could help.
+    ///
     /// Chained Sync inputs enroll snapshot-plus-delta readers at the same cut.
     pub(crate) fn create_materialized_view_from_graph(
         &self,
         name: &str,
         sql_definition: String,
         plan: BoundViewPlan,
-        refresh_mode: ViewRefreshMode,
+        options: ViewOptions,
         if_not_exists: bool,
         stats: Option<&AtomicExecutionStats>,
     ) -> Result<Arc<MaterializedView>> {
@@ -358,6 +385,11 @@ impl Database {
             tables: table_stamps,
             views: view_stamps,
         } = plan;
+        let ViewOptions {
+            refresh_mode,
+            storage,
+            ..
+        } = options;
         let direct_source_view_ids = view_stamps.keys().copied().collect::<Vec<_>>();
 
         // ---- Phase A ----
@@ -379,30 +411,55 @@ impl Database {
         };
         let meta = compute_meta(&effective_graph, &CatalogStats(self))?;
         validate_dbsp_plan(&effective_graph, &meta, self, refresh_mode)?;
-        let view_id = self.allocate_view_id()?;
-        let mut entry = self.draft_view_entry(
-            view_id,
-            name,
-            &sql_definition,
-            refresh_mode,
-            &effective_graph,
-            &table_stamps,
-            &view_stamps,
-        )?;
-        // Plan the stored form as a reopen would, and refuse a view it could not bring back.
-        let reloaded = self.plan_saved_view(&entry)?;
-        let mut circuit =
-            self.lower_view_circuit(&effective_graph, &meta, refresh_mode, &table_stamps)?;
-        let layout = circuit.describe_layout(&effective_graph)?;
-        if reloaded.layout != layout {
-            return Err(Error::SqlPlan(format!(
-                "materialized view '{name}' cannot be reloaded from its definition"
-            )));
-        }
-        drop(reloaded);
-        entry.source_table_ids = circuit.source_table_ids().to_vec();
-        // Find out that the catalog page is full before the scan rather than after it.
-        self.catalog_page_with_views(Some(&entry), None)?;
+        let pool = match self.resolve_storage(storage)? {
+            ViewStorage::Durable => None,
+            ViewStorage::InMemory { limit_bytes } => Some(Arc::new(MemoryManager::for_view(
+                self.view_memory.claim(limit_bytes)?,
+            ))),
+        };
+        // Every circuit of this creation keeps its state in the same pool.
+        let lower = || {
+            self.lower_view_circuit(
+                &effective_graph,
+                &meta,
+                refresh_mode,
+                &table_stamps,
+                pool.as_ref(),
+            )
+        };
+        // The shared limit can be refused as well while the view reads its input.
+        let out_of_memory = |err| match (err, &pool) {
+            (Error::MemoryLimitExceeded { requested, limit }, Some(pool))
+                if limit == pool.limit_bytes() =>
+            {
+                Error::ViewMemoryExceeded {
+                    view: name.to_string(),
+                    requested,
+                    limit,
+                }
+            }
+            (err, _) => err,
+        };
+        let mut circuit = lower()?;
+        let (view_id, mut draft) = if pool.is_some() {
+            (self.allocate_in_memory_view_id()?, None)
+        } else {
+            let draft = self.draft_durable_view(
+                name,
+                &sql_definition,
+                options,
+                &effective_graph,
+                &circuit,
+                &table_stamps,
+                &view_stamps,
+            )?;
+            // Checking the stored form lowered another circuit.
+            #[cfg(test)]
+            {
+                *self.test_seed_cancel.lock().unwrap() = Some(Arc::clone(circuit.cancellation()));
+            }
+            (draft.entry.view_id, Some(draft))
+        };
 
         let mut retries = 0;
         let mut gates = (checkpoint, commit_lock);
@@ -420,21 +477,23 @@ impl Database {
                     Err(Error::MemoryLimitExceeded { .. }) => {
                         drop((upstream, subscriptions));
                         self.view_seeds.lock().unwrap().gated_enrollment_failures += 1;
-                        let seed_ts = self.seed_view_circuit_locked(&mut circuit, false)?;
-                        entry.created_at_commit_ts = seed_ts;
-                        let store = DraftStore::new(self.view_store(&entry, layout));
+                        let seed_ts = self
+                            .seed_view_circuit_locked(&mut circuit, false)
+                            .map_err(out_of_memory)?;
+                        let store = draft.as_mut().map(|d| d.store(self, seed_ts));
                         let view = self.new_materialized_view(
                             view_id,
                             name,
                             sql_definition,
-                            refresh_mode,
+                            options,
                             direct_source_view_ids,
                             effective_graph,
                             circuit,
+                            pool,
                             seed_ts,
                             stats,
                         );
-                        self.publish_view(&view, entry, store, None)?;
+                        self.publish_view(&view, draft.zip(store), None)?;
                         return Ok(view);
                     }
                     Err(err) => return Err(err),
@@ -487,19 +546,21 @@ impl Database {
                     hook();
                 }
             }
-            self.bootstrap_view_circuit(&mut circuit, &snapshot, &upstream, false)?;
+            self.bootstrap_view_circuit(&mut circuit, &snapshot, &upstream, false)
+                .map_err(out_of_memory)?;
             drop(upstream);
             pin.finish_txn();
-            entry.created_at_commit_ts = seed_ts;
-            let store = DraftStore::new(self.view_store(&entry, layout.clone()));
-            let capture = ViewCapture {
-                checkpoint_ts: seed_ts,
-                slots: circuit.capture_slots()?,
-            };
-            match self.view_checkpoints.write_initial(&store.store, capture) {
-                // Registration asks the maintenance thread for a first checkpoint instead.
-                Ok(()) | Err(Error::MemoryLimitExceeded { .. }) => {}
-                Err(err) => return Err(err),
+            let store = draft.as_mut().map(|d| d.store(self, seed_ts));
+            if let Some(store) = &store {
+                let capture = ViewCapture {
+                    checkpoint_ts: seed_ts,
+                    slots: circuit.capture_slots()?,
+                };
+                match self.view_checkpoints.write_initial(&store.store, capture) {
+                    // Registration asks the maintenance thread for a first checkpoint instead.
+                    Ok(()) | Err(Error::MemoryLimitExceeded { .. }) => {}
+                    Err(err) => return Err(err),
+                }
             }
             let mut complete = true;
             let (mut rounds, mut stalled, mut pressure_rounds) = (0, 0, 0);
@@ -526,6 +587,7 @@ impl Database {
                     complete = gap.is_none() && !self.cdc.is_degraded();
                     if complete {
                         match self.replay_view_seed_tail(
+                            name,
                             &mut circuit,
                             &mut reader,
                             &table_stamps,
@@ -591,10 +653,11 @@ impl Database {
                         view_id,
                         name,
                         sql_definition,
-                        refresh_mode,
+                        options,
                         direct_source_view_ids,
                         effective_graph,
                         circuit,
+                        pool,
                         seed_ts,
                         stats,
                     );
@@ -608,8 +671,9 @@ impl Database {
                         reader,
                         Arc::clone(self.views.async_gate()),
                         Arc::clone(&self.spill_mgr),
+                        Arc::clone(&self.commit_ddl_gate),
                     )?;
-                    self.publish_view(&view, entry, store, Some(worker))?;
+                    self.publish_view(&view, draft.zip(store), Some(worker))?;
                     return Ok(view);
                 }
 
@@ -644,6 +708,7 @@ impl Database {
                     // round, while the fallback rescans whole tables. Nothing waits for memory
                     // here, and a refusal leaves the private circuit to the paths below.
                     match self.replay_view_seed_tail(
+                        name,
                         &mut circuit,
                         &mut reader,
                         &table_stamps,
@@ -684,12 +749,7 @@ impl Database {
                             return Ok(existing);
                         }
                         self.validate_view_plan_stamps(&table_stamps, &view_stamps)?;
-                        circuit = self.lower_view_circuit(
-                            &effective_graph,
-                            &meta,
-                            refresh_mode,
-                            &table_stamps,
-                        )?;
+                        circuit = lower()?;
                         continue 'snapshot;
                     }
                     if long_tail {
@@ -697,35 +757,70 @@ impl Database {
                     } else {
                         self.view_seeds.lock().unwrap().gated_history_gaps += 1;
                     }
-                    circuit = self.lower_view_circuit(
-                        &effective_graph,
-                        &meta,
-                        refresh_mode,
-                        &table_stamps,
-                    )?;
-                    let seed_ts = self.seed_view_circuit_locked(&mut circuit, false)?;
-                    entry.created_at_commit_ts = seed_ts;
-                    (seed_ts, DraftStore::new(self.view_store(&entry, layout)))
+                    circuit = lower()?;
+                    let seed_ts = self
+                        .seed_view_circuit_locked(&mut circuit, false)
+                        .map_err(out_of_memory)?;
+                    (seed_ts, draft.as_mut().map(|d| d.store(self, seed_ts)))
                 };
                 let view = self.new_materialized_view(
                     view_id,
                     name,
                     sql_definition,
-                    refresh_mode,
+                    options,
                     direct_source_view_ids,
                     effective_graph,
                     circuit,
+                    pool,
                     seeded_at,
                     stats,
                 );
-                self.publish_view(&view, entry, store, None)?;
+                self.publish_view(&view, draft.zip(store), None)?;
                 return Ok(view);
             }
         }
     }
 
-    /// Make a seeded view durable and visible. Every path of CREATE ends here, with
-    /// `checkpoint_gate.read()` and `commit_ddl_gate.write()` held.
+    /// The catalog entry and state layout of a new durable view, checked to be reloadable.
+    #[allow(clippy::too_many_arguments)]
+    fn draft_durable_view(
+        &self,
+        name: &str,
+        sql_definition: &str,
+        options: ViewOptions,
+        graph: &PlanGraph,
+        circuit: &DbspCircuit,
+        tables: &BTreeMap<TableId, u32>,
+        views: &BTreeMap<ViewId, u64>,
+    ) -> Result<DurableDraft> {
+        let mut entry = self.draft_view_entry(
+            self.allocate_view_id()?,
+            name,
+            sql_definition,
+            options.refresh_mode,
+            graph,
+            tables,
+            views,
+        )?;
+        // Plan the stored form as a reopen would, and refuse a view it could not bring back.
+        let layout = circuit.describe_layout(graph)?;
+        if self.plan_saved_view(&entry)?.layout != layout {
+            return Err(Error::SqlPlan(format!(
+                "materialized view '{name}' cannot be reloaded from its definition"
+            )));
+        }
+        entry.source_table_ids = circuit.source_table_ids().to_vec();
+        // Find out that the catalog page is full before the scan rather than after it.
+        self.view_dropper.writer.page(&CatalogChange {
+            added_view: Some(&entry),
+            view_ttl: Some((entry.view_id, options.ttl_secs)),
+            ..CatalogChange::default()
+        })?;
+        Ok(DurableDraft { entry, layout })
+    }
+
+    /// Make a seeded view visible, and durable if it has a `draft`. Every path of CREATE ends
+    /// here, with `checkpoint_gate.read()` and `commit_ddl_gate.write()` held.
     ///
     /// Everything that can fail cleanly comes before the catalog image is queued. An error after
     /// that leaves the outcome to recovery: the image may or may not survive a crash, so the
@@ -733,13 +828,19 @@ impl Database {
     fn publish_view(
         &self,
         view: &Arc<MaterializedView>,
-        entry: ViewCatalogEntry,
-        store: DraftStore,
+        draft: Option<(DurableDraft, DraftStore)>,
         worker: Option<ParkedAsyncWorker>,
     ) -> Result<()> {
+        let Some((DurableDraft { entry, .. }, store)) = draft else {
+            return self.publish_in_memory_view(view, worker);
+        };
         let id = view.view_id();
         let seeded_at = view.applied_commit_ts();
         self.view_checkpoints.ensure_running()?;
+        if view.usage().ttl_secs().is_some() {
+            // Poked below, once the thread can find the view.
+            self.view_ttl.ensure_running()?;
+        }
         view.attach_store(Arc::clone(&store.store));
         let publish = self.view_checkpoints.lock_publish();
         // An upstream view may have been checkpointed past this view's seed meanwhile. Replay
@@ -773,9 +874,19 @@ impl Database {
         }
         let _persist = self.catalog_persist_lock.lock().unwrap();
         let logged = self.views.register_with(Arc::clone(view), || {
-            let image = self.catalog_page_with_views(Some(&entry), None)?;
-            let lsn = self.log_catalog_image(&image)?;
-            self.catalog.write().unwrap().views_catalog.push(entry);
+            let ttl_secs = view.usage().ttl_secs();
+            let writer = &self.view_dropper.writer;
+            let image = writer.page(&CatalogChange {
+                added_view: Some(&entry),
+                view_ttl: Some((id, ttl_secs)),
+                ..CatalogChange::default()
+            })?;
+            let lsn = writer.log(&image)?;
+            let mut cat = self.catalog.write().unwrap();
+            cat.views_catalog.push(entry);
+            if let Some(secs) = ttl_secs {
+                cat.view_ttl.insert(id, secs);
+            }
             Ok((image, lsn))
         });
         drop(publish);
@@ -793,8 +904,52 @@ impl Database {
         if store.durable_ts().is_none() {
             self.view_checkpoints.poke();
         }
+        if view.usage().ttl_secs().is_some() {
+            self.view_ttl.poke();
+        }
         self.install_logged_catalog_image(image, lsn)?;
         self.wal.sync_up_to(lsn)
+    }
+
+    /// [`Self::publish_view`] for an in-memory view, which leaves nothing on disk.
+    fn publish_in_memory_view(
+        &self,
+        view: &Arc<MaterializedView>,
+        worker: Option<ParkedAsyncWorker>,
+    ) -> Result<()> {
+        let id = view.view_id();
+        if view.usage().ttl_secs().is_some() {
+            self.view_ttl.ensure_running()?;
+        }
+        {
+            // Creating a table checks for a view of the same name under this lock.
+            let _persist = self.catalog_persist_lock.lock().unwrap();
+            if self.table_exists(view.name()) {
+                return Err(table_has_name(view.name()));
+            }
+            self.views.register(Arc::clone(view))?;
+        }
+        let tables = self
+            .views
+            .transitive_source_table_ids_for_spec(view.source_table_ids(), view.source_view_ids());
+        match worker {
+            Some(worker) => {
+                self.cdc
+                    .update_view_watermark(id, view.applied_commit_ts(), &tables);
+                worker.start();
+            }
+            None => {
+                // From here on commits hand their changes to the view, and nothing has to be
+                // recorded for it. No commit is between deciding to record and publication. If
+                // this fails to write the manifest, the tables stay recorded for a while.
+                let _ = self.cdc.release_view(id);
+                self.cdc.feed_view(id, &tables);
+            }
+        }
+        if view.usage().ttl_secs().is_some() {
+            self.view_ttl.poke();
+        }
+        Ok(())
     }
 
     /// `Some(existing)` when `if_not_exists` and a view named `name` already exists; an error
@@ -805,13 +960,17 @@ impl Database {
         if_not_exists: bool,
     ) -> Result<Option<Arc<MaterializedView>>> {
         if self.table_exists(name) {
-            return Err(Error::SqlPlan(format!(
-                "cannot create materialized view '{name}': a table with that name already exists"
-            )));
+            return Err(table_has_name(name));
         }
-        if let Some(existing) = self.views.get_view(name) {
+        if if_not_exists && let Some((existing, _use)) = self.try_use_view(name) {
+            return Ok(Some(existing));
+        }
+        if self.views.get_view(name).is_some() {
             if if_not_exists {
-                return Ok(Some(existing));
+                // It expired a moment ago, so it cannot stand for the view asked for.
+                return Err(Error::SqlPlan(format!(
+                    "materialized view '{name}' is being dropped"
+                )));
             }
             return Err(Error::SqlPlan(format!(
                 "materialized view '{name}' already exists"
@@ -850,6 +1009,7 @@ impl Database {
         meta: &crate::sql::ir::PlanMeta,
         refresh_mode: ViewRefreshMode,
         tables: &BTreeMap<TableId, u32>,
+        state_pool: Option<&Arc<MemoryManager>>,
     ) -> Result<DbspCircuit> {
         let mut factory = SpineFactory::ephemeral(
             Arc::clone(&self.memory_mgr),
@@ -860,6 +1020,9 @@ impl Database {
         )
         .with_target_batch_bytes(self.config.exec.target_batch_bytes);
         factory.max_recursion_rounds = self.config.exec.max_recursion_rounds;
+        if let Some(pool) = state_pool {
+            factory = factory.with_ram_only_state(Arc::clone(pool));
+        }
         #[cfg(test)]
         let factory = {
             let mut factory = factory;
@@ -877,12 +1040,17 @@ impl Database {
 
     fn allocate_view_id(&self) -> Result<ViewId> {
         let mut cat = self.catalog.write().unwrap();
-        let id = ViewId(cat.next_view_id);
-        cat.next_view_id = cat
-            .next_view_id
-            .checked_add(1)
-            .ok_or_else(|| Error::InvalidSchema("materialized view ID space exhausted".into()))?;
-        Ok(id)
+        super::catalog::take_permanent_id(&mut cat.next_view_id, "materialized view").map(ViewId)
+    }
+
+    /// IDs of in-memory views count up from `TEMP_ID_BIT` and start again at every open.
+    fn allocate_in_memory_view_id(&self) -> Result<ViewId> {
+        self.next_in_memory_view_id
+            .try_update(AtomicOrdering::Relaxed, AtomicOrdering::Relaxed, |id| {
+                id.checked_add(1)
+            })
+            .map(ViewId)
+            .map_err(|_| Error::InvalidSchema("in-memory view IDs have been exhausted".into()))
     }
 
     /// Seed `circuit` at the latest commit with `commit_ddl_gate.write()` held by the caller,
@@ -899,7 +1067,7 @@ impl Database {
                 .views
                 .get_view_by_id(*id)
                 .ok_or_else(|| Error::SqlPlan("missing upstream materialized view".into()))?;
-            upstream.insert(*id, v.snapshot_output());
+            upstream.insert(*id, v.snapshot_uncounted()?);
         }
         let snap = self.txn_mgr.snapshot_at(seed_ts);
         self.bootstrap_view_circuit(circuit, &snap, &upstream, recovering)?;
@@ -942,13 +1110,17 @@ impl Database {
                 )
             },
             upstream,
-        )
+        )?;
+        // Everything the view has read is part of its state now. The rest has to fit.
+        circuit.seal_ram_only();
+        Ok(())
     }
 
     /// One sampled frontier per round. Between bursts the cursor is always the last
     /// applied boundary. No lookahead or private output survives a failed preparation.
     fn replay_view_seed_tail(
         &self,
+        view_name: &str,
         circuit: &mut DbspCircuit,
         reader: &mut CdcReader,
         tables: &BTreeMap<TableId, u32>,
@@ -959,6 +1131,7 @@ impl Database {
         let byte_cap = cdc_burst_byte_cap(memory);
         let row_cap = self.config.exec.target_batch_size.max(1).saturating_mul(16);
         let mut applied = 0;
+        let mut merged = false;
         let mut frame_cap = VIEW_SEED_STEP_FRAMES;
         while reader.position() < through {
             let start = reader.position().saturating_add(1);
@@ -1070,7 +1243,23 @@ impl Database {
                 concat.try_grow(estimate_burst_concat_bytes(&burst))?;
                 let (deltas, charge) = build_burst_table_deltas(burst, Some(concat), memory)?;
                 if !deltas.is_empty() || !deltas_by_view.is_empty() {
-                    let step = circuit.prepare_step(&deltas, &deltas_by_view)?;
+                    let step = circuit
+                        .prepare_step(&deltas, &deltas_by_view)
+                        .map_err(|err| {
+                            match err {
+                                // Such a circuit uses only its own memory.
+                                Error::MemoryLimitExceeded { requested, limit }
+                                    if circuit.is_ram_only() =>
+                                {
+                                    Error::ViewMemoryExceeded {
+                                        view: view_name.to_string(),
+                                        requested,
+                                        limit,
+                                    }
+                                }
+                                err => err,
+                            }
+                        })?;
                     drop(deltas);
                     drop(charge);
                     drop(circuit.apply_prepared(step));
@@ -1079,12 +1268,18 @@ impl Database {
             })();
             if let Err(err) = result {
                 reader.rewind_to(start);
-                if count > 1 && matches!(err, Error::MemoryLimitExceeded { .. }) {
+                let full = matches!(err, Error::ViewMemoryExceeded { .. });
+                if count > 1 && (full || matches!(err, Error::MemoryLimitExceeded { .. })) {
                     frame_cap = count / 2;
+                    continue;
+                }
+                if full && !std::mem::replace(&mut merged, true) {
+                    circuit.flush_all_spines_to_disk(false)?;
                     continue;
                 }
                 return Err(err);
             }
+            merged = false;
             if !deltas_by_view.is_empty() {
                 for id in deltas_by_view.keys() {
                     let sub = subscriptions.get_mut(id).unwrap();
@@ -1109,10 +1304,11 @@ impl Database {
         view_id: ViewId,
         name: &str,
         sql_definition: String,
-        refresh_mode: ViewRefreshMode,
+        options: ViewOptions,
         direct_source_view_ids: Vec<ViewId>,
         graph: PlanGraph,
         circuit: DbspCircuit,
+        pool: Option<Arc<MemoryManager>>,
         seed_ts: u64,
         stats: Option<&AtomicExecutionStats>,
     ) -> Arc<MaterializedView> {
@@ -1120,12 +1316,17 @@ impl Database {
             view_id,
             name.to_string(),
             sql_definition,
-            refresh_mode,
+            options.refresh_mode,
             direct_source_view_ids,
             Arc::new(graph),
             circuit,
             Arc::clone(&self.memory_mgr),
+            pool.map(|pool| InMemoryPool {
+                pool,
+                budget: Arc::clone(&self.view_memory),
+            }),
             self.config.exec.target_batch_size,
+            ViewUsage::new(Arc::clone(self.views.usage_clock()), options.ttl_secs),
         ));
         view.finish_seeding(seed_ts);
         if let Some(st) = stats {
@@ -1133,6 +1334,12 @@ impl Database {
         }
         view
     }
+}
+
+fn table_has_name(name: &str) -> Error {
+    Error::SqlPlan(format!(
+        "cannot create materialized view '{name}': a table with that name already exists"
+    ))
 }
 
 impl CircuitCatalog for Database {

@@ -945,7 +945,8 @@ fn out_of_core_spine_stress_and_spilled_window_partition() {
          ) t WHERE rn <= 3",
     );
     // Verify CDC reconstructed Z-set of mv_win matches mv_win's snapshot!
-    let mv_win_snap_zset = snapshot_to_zset(&db.get_view("mv_win").unwrap().snapshot_output());
+    let mv_win_snap_zset =
+        snapshot_to_zset(&db.get_view("mv_win").unwrap().snapshot_output().unwrap());
     assert_eq!(win_cdc_zset, mv_win_snap_zset);
 
     // Drop all views and verify ZERO memory or .spine file leaks!
@@ -1028,7 +1029,7 @@ fn concurrent_htap_group_commit_lock_free_reads_and_memory_pressure() {
         .unwrap();
 
     // Hold an old SpineSnapshot across concurrent writers + compactions!
-    let pinned_old_snap = db.get_view("mv_agg").unwrap().snapshot_output();
+    let pinned_old_snap = db.get_view("mv_agg").unwrap().snapshot_output().unwrap();
     let pinned_before_rows = snapshot_to_zset(&pinned_old_snap);
 
     let tid = db.table_id("orders").unwrap();
@@ -1129,7 +1130,7 @@ fn concurrent_htap_group_commit_lock_free_reads_and_memory_pressure() {
             (
                 name,
                 view.applied_commit_ts(),
-                snapshot_to_zset(&view.snapshot_output()),
+                snapshot_to_zset(&view.snapshot_output().unwrap()),
             )
         })
         .collect();
@@ -1171,7 +1172,7 @@ fn concurrent_htap_group_commit_lock_free_reads_and_memory_pressure() {
     for (name, watermark, rows) in before {
         let view = db.get_view(name).unwrap();
         assert_eq!(view.applied_commit_ts(), watermark);
-        assert_eq!(snapshot_to_zset(&view.snapshot_output()), rows);
+        assert_eq!(snapshot_to_zset(&view.snapshot_output().unwrap()), rows);
     }
     assert_view_matches_sql(&mut setup, "mv_lin", lin_sql);
     assert_view_matches_sql(&mut setup, "mv_agg", agg_sql);
@@ -1431,7 +1432,8 @@ fn live_view_cdc_streaming_snapshot_plus_delta_and_eviction() {
         }
     }
 
-    let expected_zset = snapshot_to_zset(&db.get_view("mv_sync").unwrap().snapshot_output());
+    let expected_zset =
+        snapshot_to_zset(&db.get_view("mv_sync").unwrap().snapshot_output().unwrap());
     assert_eq!(sync_state, expected_zset);
     assert_eq!(async_state, expected_zset);
     assert_view_matches_sql(&mut s, "mv_sync", sql);
