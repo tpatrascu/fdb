@@ -236,6 +236,15 @@ pub(super) fn bind_table_factor_dml(
     factor: ast::TableFactor,
     offset: usize,
 ) -> Result<BoundRelation> {
+    let (name, alias) = dml_table_factor(factor)?;
+    reject_view_target(db, &name)?;
+    bind_relation(db, &name, alias.as_ref().map(|a| &a.name), offset)
+}
+
+/// Name and alias of the target of a write.
+pub(super) fn dml_table_factor(
+    factor: ast::TableFactor,
+) -> Result<(String, Option<ast::TableAlias>)> {
     match factor {
         ast::TableFactor::Table {
             name,
@@ -261,9 +270,7 @@ pub(super) fn bind_table_factor_dml(
                 &index_directives,
                 inheritance.as_ref(),
             )?;
-            let tname = normalize_object_name(&name)?;
-            reject_view_target(db, &tname)?;
-            bind_relation(db, &tname, alias.as_ref().map(|a| &a.name), offset)
+            Ok((normalize_object_name(&name)?, alias))
         }
         other => Err(Error::SqlPlan(format!(
             "unsupported target table factor: {other}"
@@ -858,7 +865,7 @@ pub(super) fn bind_table_factor_query(
     }
 }
 
-fn derived_relation(
+pub(super) fn derived_relation(
     query: BoundQuery,
     name: String,
     alias: String,
@@ -925,6 +932,14 @@ impl<'a> Scope<'a> {
             unqualified_primary_only: false,
             merged: &[],
             star: None,
+        }
+    }
+
+    /// Unqualified names only reach the first relation.
+    pub(super) fn primary_only(relations: Vec<&'a BoundRelation>) -> Self {
+        Self {
+            unqualified_primary_only: true,
+            ..Self::new(relations)
         }
     }
 

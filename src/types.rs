@@ -739,6 +739,15 @@ pub fn validate_list_element_count(values: &[Value]) -> Result<usize> {
     Ok(total)
 }
 
+/// Approximate bytes of a row held as a `Vec<Value>`.
+pub(crate) fn row_bytes<'v>(values: impl IntoIterator<Item = &'v Value>) -> usize {
+    values
+        .into_iter()
+        .map(|v| size_of::<Value>() + value_heap_bytes(v))
+        .sum::<usize>()
+        + size_of::<Vec<Value>>()
+}
+
 /// Approximate heap bytes owned by a `Value` (recursive for `Value::List`).
 pub(crate) fn value_heap_bytes(v: &Value) -> usize {
     match v {

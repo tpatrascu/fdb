@@ -6,7 +6,7 @@
 
 **Current status.** The working tree implements phases N1–N6: ordinary view
 creation, reads, inspection, dependency protection and durable removal. The
-[write proposal](../specs/update_views.md) covers automatic updates, check
+[write specification](../specs/update_views.md) covers automatic updates, check
 options and triggers in later milestones.
 
 ## 1. Progress by phase

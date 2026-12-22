@@ -217,6 +217,8 @@ struct CatalogState {
     /// its registration, right after the catalog image that says so was queued in the WAL.
     views_catalog: Vec<ViewCatalogEntry>,
     ordinary_views: Vec<OrdinaryViewEntry>,
+    /// Missing for a view whose triggers have not changed since the database opened.
+    trigger_generations: HashMap<ViewId, TriggerGenerations>,
     event_time: BTreeMap<ViewId, EventTimeFloor>,
     /// Seconds after which each durable view that has a TTL expires unused.
     view_ttl: BTreeMap<ViewId, u32>,
@@ -723,6 +725,7 @@ impl Database {
             table_indexes,
             views_catalog: catalog_data.views,
             ordinary_views: catalog_data.ordinary_views,
+            trigger_generations: HashMap::new(),
             event_time: catalog_data.event_time,
             view_ttl: catalog_data.view_ttl,
             cdc_config: catalog_data.cdc_config,
@@ -1172,6 +1175,7 @@ use cdc::*;
 mod catalog;
 mod ordinary_views;
 pub(crate) use catalog::backfill_index;
+pub(crate) use ordinary_views::TriggerGenerations;
 mod commit;
 mod view_checkpoint;
 mod view_replication;

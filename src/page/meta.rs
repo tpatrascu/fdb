@@ -10,7 +10,7 @@ use crate::types::{
     DataType, IndexDef, Lsn, PageId, RowId, TableId, TableSchema, TxnId, ViewId, decode_str,
     encode_str, read_u8, read_u32, read_u64,
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 pub const FILE_MAGIC: &[u8; 8] = b"PAXDB002";
 /// Historical magics that must fail closed, never be reinterpreted: `format_version` numbers
@@ -382,16 +382,147 @@ impl ViewCatalogEntry {
     }
 }
 
+/// Which filters a new row written through a view must satisfy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[repr(u8)]
+pub enum ViewCheckOption {
+    #[default]
+    None = 0,
+    /// The view's own filter, and whatever the views below it ask for themselves.
+    Local = 1,
+    /// The view's own filter and every filter below it.
+    Cascaded = 2,
+}
+
+/// The statement an `INSTEAD OF` trigger replaces.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[repr(u8)]
+pub enum TriggerEvent {
+    Insert = 0,
+    Update = 1,
+    Delete = 2,
+}
+
+impl TriggerEvent {
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Insert => "INSERT",
+            Self::Update => "UPDATE",
+            Self::Delete => "DELETE",
+        }
+    }
+}
+
+/// One statement of a trigger body and the part of its target table it was bound against.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TriggerAction {
+    pub sql: String,
+    pub table_id: TableId,
+    pub schema_version: u32,
+    pub visible_columns: u32,
+    /// Columns an `INSERT` supplies or an `UPDATE` assigns, in statement order. A positional
+    /// `INSERT` keeps its meaning after `ADD COLUMN` because of them.
+    pub target_ordinals: Vec<u32>,
+}
+
+/// An `INSTEAD OF` trigger, stored in the entry of the view that owns it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ViewTrigger {
+    pub name: String,
+    pub event: TriggerEvent,
+    /// The `WHEN` predicate without its parentheses.
+    pub condition: Option<String>,
+    pub actions: Vec<TriggerAction>,
+}
+
+impl ViewTrigger {
+    fn encode(&self, out: &mut Vec<u8>) {
+        encode_str(&self.name, out);
+        out.push(self.event as u8);
+        out.push(u8::from(self.condition.is_some()));
+        if let Some(condition) = &self.condition {
+            encode_str(condition, out);
+        }
+        out.extend_from_slice(&(self.actions.len() as u32).to_le_bytes());
+        for action in &self.actions {
+            encode_str(&action.sql, out);
+            out.extend_from_slice(&action.table_id.0.to_le_bytes());
+            out.extend_from_slice(&action.schema_version.to_le_bytes());
+            out.extend_from_slice(&action.visible_columns.to_le_bytes());
+            out.extend_from_slice(&(action.target_ordinals.len() as u32).to_le_bytes());
+            for ordinal in &action.target_ordinals {
+                out.extend_from_slice(&ordinal.to_le_bytes());
+            }
+        }
+    }
+
+    fn decode(input: &mut &[u8]) -> Result<Self> {
+        let invalid = |what: &str| Error::InvalidSchema(format!("invalid view trigger {what}"));
+        let name = decode_str(input)?;
+        if name.is_empty() {
+            return Err(invalid("name"));
+        }
+        let event = match read_u8(input)? {
+            0 => TriggerEvent::Insert,
+            1 => TriggerEvent::Update,
+            2 => TriggerEvent::Delete,
+            _ => return Err(invalid("event")),
+        };
+        let condition = match read_u8(input)? {
+            0 => None,
+            1 => Some(decode_str(input)?),
+            _ => return Err(invalid("condition")),
+        };
+        let count = read_bounded_count(input, 5 * 4, "trigger actions")?;
+        if count == 0 {
+            return Err(invalid("body"));
+        }
+        let mut actions = Vec::with_capacity(count);
+        for _ in 0..count {
+            let sql = decode_str(input)?;
+            let table_id = TableId(read_u32(input)?);
+            let schema_version = read_u32(input)?;
+            let visible_columns = read_u32(input)?;
+            let count = read_bounded_count(input, 4, "trigger target_ordinals")?;
+            let mut target_ordinals = Vec::with_capacity(count);
+            for _ in 0..count {
+                target_ordinals.push(read_u32(input)?);
+            }
+            let distinct: BTreeSet<_> = target_ordinals.iter().collect();
+            if distinct.len() != count || target_ordinals.iter().any(|&o| o >= visible_columns) {
+                return Err(invalid("target columns"));
+            }
+            actions.push(TriggerAction {
+                sql,
+                table_id,
+                schema_version,
+                visible_columns,
+                target_ordinals,
+            });
+        }
+        Ok(Self {
+            name,
+            event,
+            condition,
+            actions,
+        })
+    }
+}
+
 /// A stored SQL query. Ordinary views share the durable view ID allocator,
 /// but have no refresh state, CDC retention or checkpoint directory.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OrdinaryViewEntry {
     pub view_id: ViewId,
     pub name: String,
+    /// The query alone, without a check clause.
     pub sql_definition: String,
     pub columns: Vec<ColumnMeta>,
     pub source_view_ids: Vec<ViewId>,
     pub table_bindings: Vec<ViewTableBinding>,
+    pub check_option: ViewCheckOption,
+    /// At most one per event, with distinct names.
+    pub triggers: Vec<ViewTrigger>,
 }
 
 impl OrdinaryViewEntry {
@@ -406,6 +537,15 @@ impl OrdinaryViewEntry {
             out.push(u8::from(col.nullable));
         }
         encode_view_dependencies(out, &self.source_view_ids, &self.table_bindings);
+        out.push(self.check_option as u8);
+        out.extend_from_slice(&(self.triggers.len() as u32).to_le_bytes());
+        for trigger in &self.triggers {
+            trigger.encode(out);
+        }
+    }
+
+    pub(crate) fn trigger(&self, event: TriggerEvent) -> Option<&ViewTrigger> {
+        self.triggers.iter().find(|t| t.event == event)
     }
 
     fn decode(input: &mut &[u8]) -> Result<Self> {
@@ -429,6 +569,29 @@ impl OrdinaryViewEntry {
             columns.push(ColumnMeta::new(column, ty, nullable));
         }
         let (source_view_ids, table_bindings) = decode_view_dependencies(input)?;
+        let check_option = match read_u8(input)? {
+            0 => ViewCheckOption::None,
+            1 => ViewCheckOption::Local,
+            2 => ViewCheckOption::Cascaded,
+            _ => return Err(Error::InvalidSchema("invalid view check option".into())),
+        };
+        // Name length, event, condition tag and action count.
+        let count = read_bounded_count(input, 4 + 1 + 1 + 4, "triggers")?;
+        let mut triggers: Vec<ViewTrigger> = Vec::with_capacity(count);
+        for _ in 0..count {
+            let trigger = ViewTrigger::decode(input)?;
+            if triggers
+                .iter()
+                .any(|t| t.name == trigger.name || t.event == trigger.event)
+                || (check_option != ViewCheckOption::None && trigger.event != TriggerEvent::Delete)
+            {
+                return Err(Error::InvalidSchema(format!(
+                    "conflicting trigger '{}' on view '{name}'",
+                    trigger.name
+                )));
+            }
+            triggers.push(trigger);
+        }
         Ok(Self {
             view_id,
             name,
@@ -436,6 +599,8 @@ impl OrdinaryViewEntry {
             columns,
             source_view_ids,
             table_bindings,
+            check_option,
+            triggers,
         })
     }
 }
@@ -687,8 +852,9 @@ impl CatalogData {
             }
             view_ttl.insert(id, secs);
         }
-        // ID, two string lengths, and the column and dependency counts.
-        const MIN_ORDINARY_VIEW_BYTES: usize = 6 * 4;
+        // ID, two string lengths, the column and dependency counts, the check option and the
+        // trigger count.
+        const MIN_ORDINARY_VIEW_BYTES: usize = 7 * 4 + 1;
         let count = read_u32(&mut slice)? as usize;
         if count > slice.len() / MIN_ORDINARY_VIEW_BYTES {
             return Err(too_many(
@@ -717,6 +883,11 @@ impl CatalogData {
                     .source_view_ids
                     .iter()
                     .any(|dep| !ordinary_views.iter().any(|v| v.view_id == *dep))
+                || entry
+                    .triggers
+                    .iter()
+                    .flat_map(|t| &t.actions)
+                    .any(|a| !tables.iter().any(|t| t.schema.table_id == a.table_id))
             {
                 return Err(corrupt(format!("invalid ordinary view '{}'", entry.name)));
             }
@@ -880,6 +1051,8 @@ mod tests {
             columns: vec![ColumnMeta::new("n", DataType::Int32, false)],
             source_view_ids: vec![],
             table_bindings: vec![],
+            check_option: ViewCheckOption::None,
+            triggers: vec![],
         };
         let mut cat = CatalogData {
             ordinary_views: vec![
@@ -939,6 +1112,8 @@ mod tests {
             columns: vec![ColumnMeta::new("n", DataType::Int32, true)],
             source_view_ids: sources,
             table_bindings: vec![],
+            check_option: ViewCheckOption::None,
+            triggers: vec![],
         };
         let cat = CatalogData {
             ordinary_views: vec![entry(1, "v", vec![]), entry(2, "w", vec![ViewId(1)])],
@@ -956,20 +1131,22 @@ mod tests {
         }
 
         // Damage one record's counts and its nullability tag. The record ends with the
-        // nullability byte and two empty dependency lists.
+        // nullability byte, two empty dependency lists, the check option and no triggers.
         let mut record = Vec::new();
         cat.ordinary_views[0].encode(&mut record);
         let end = record.len();
-        let columns = end - 8 - 1 - 1 - (4 + 1) - 4;
+        let columns = end - 5 - 8 - 1 - 1 - (4 + 1) - 4;
         assert_eq!(record[columns..columns + 4], 1u32.to_le_bytes());
-        for at in [columns, end - 8, end - 4] {
+        for at in [columns, end - 13, end - 9, end - 4] {
             let mut bad = record.clone();
             bad[at..at + 4].copy_from_slice(&u32::MAX.to_le_bytes());
             assert!(OrdinaryViewEntry::decode(&mut bad.as_slice()).is_err());
         }
-        let mut bad = record.clone();
-        bad[end - 9] = 2;
-        assert!(OrdinaryViewEntry::decode(&mut bad.as_slice()).is_err());
+        for (at, tag) in [(end - 14, 2), (end - 5, 3)] {
+            let mut bad = record.clone();
+            bad[at] = tag;
+            assert!(OrdinaryViewEntry::decode(&mut bad.as_slice()).is_err());
+        }
         for len in 0..end {
             assert!(OrdinaryViewEntry::decode(&mut &record[..len]).is_err());
         }
@@ -977,6 +1154,84 @@ mod tests {
             OrdinaryViewEntry::decode(&mut record.as_slice()).unwrap(),
             cat.ordinary_views[0]
         );
+    }
+
+    #[test]
+    fn view_triggers_round_trip_and_damage_is_refused() {
+        let action = TriggerAction {
+            sql: "INSERT INTO t VALUES (NEW.n)".into(),
+            table_id: TableId(1),
+            schema_version: 1,
+            visible_columns: 2,
+            target_ordinals: vec![1, 0],
+        };
+        let trigger = |name: &str, event, condition: Option<&str>| ViewTrigger {
+            name: name.into(),
+            event,
+            condition: condition.map(Into::into),
+            actions: vec![action.clone(), action.clone()],
+        };
+        let entry = OrdinaryViewEntry {
+            view_id: ViewId(1),
+            name: "v".into(),
+            sql_definition: "SELECT 1 AS n".into(),
+            columns: vec![ColumnMeta::new("n", DataType::Int32, true)],
+            source_view_ids: vec![],
+            table_bindings: vec![],
+            check_option: ViewCheckOption::None,
+            triggers: vec![
+                trigger("a", TriggerEvent::Insert, Some("NEW.n > 0")),
+                trigger("b", TriggerEvent::Update, None),
+                trigger("c", TriggerEvent::Delete, None),
+            ],
+        };
+        let decode = |entry: &OrdinaryViewEntry| {
+            let mut record = Vec::new();
+            entry.encode(&mut record);
+            for len in 0..record.len() {
+                assert!(OrdinaryViewEntry::decode(&mut &record[..len]).is_err());
+            }
+            OrdinaryViewEntry::decode(&mut record.as_slice())
+        };
+        assert_eq!(decode(&entry).unwrap(), entry);
+        let mut checked = entry.clone();
+        checked.check_option = ViewCheckOption::Local;
+        checked.triggers.drain(..2);
+        assert_eq!(decode(&checked).unwrap(), checked);
+
+        type Damage = fn(&mut OrdinaryViewEntry);
+        let cases: [(&str, Damage); 7] = [
+            ("empty name", |v| v.triggers[0].name.clear()),
+            ("duplicate name", |v| v.triggers[1].name = "a".into()),
+            ("duplicate event", |v| {
+                v.triggers[1].event = TriggerEvent::Insert
+            }),
+            ("no action", |v| v.triggers[0].actions.clear()),
+            ("ordinal past the table", |v| {
+                v.triggers[0].actions[0].target_ordinals[0] = 2
+            }),
+            ("duplicate ordinal", |v| {
+                v.triggers[0].actions[1].target_ordinals[0] = 0
+            }),
+            ("checked view", |v| {
+                v.check_option = ViewCheckOption::Cascaded
+            }),
+        ];
+        for (what, damage) in cases {
+            let mut bad = entry.clone();
+            damage(&mut bad);
+            assert!(decode(&bad).is_err(), "{what}");
+        }
+
+        // The action's table is not in this catalog.
+        let cat = CatalogData {
+            ordinary_views: vec![entry],
+            next_view_id: 2,
+            ..CatalogData::default()
+        };
+        let mut buf = vec![0; 4096];
+        cat.write_to(&mut buf).unwrap();
+        assert!(CatalogData::read_from(&buf).is_err());
     }
 
     #[test]

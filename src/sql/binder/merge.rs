@@ -186,6 +186,7 @@ pub(super) fn bind_merge(
     ctx.bindings.record(&target);
     let query = BoundQuery {
         bindings: Some(Box::new(ctx.bindings)),
+        expanded_view: None,
         ctes: Vec::new(),
         body: BoundSetExpr::Select(Box::new(BoundSelect {
             from: Some(from),

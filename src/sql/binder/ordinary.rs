@@ -1,4 +1,6 @@
 //! Expand a stored query like a derived table, in an isolated name scope.
+use super::trigger::bind_stored_trigger;
+use super::view_dml::{ExpandedView, is_plain_select, validate_check_option};
 use super::*;
 use crate::sql::ir::lower::{collect_subtree_col_refs, lower_query};
 use crate::sql::ir::{NodeId, RelNode, TableColRef};
@@ -41,16 +43,25 @@ impl QueryBindings {
 
 pub(super) fn reject_view_target(db: &SessionCatalog<'_>, name: &str) -> Result<()> {
     if !db.table_exists(name) && db.ordinary_view_id(name).is_some() {
-        return Err(Error::SqlPlan(format!("view '{name}' is read-only")));
+        return Err(Error::SqlPlan(format!(
+            "view '{name}' cannot be the target of this statement"
+        )));
     }
     Ok(())
+}
+
+/// What the token scan of `CREATE VIEW` found. The parser does not keep the query text, and does
+/// not know the check clause.
+pub(super) struct ViewDefinition {
+    pub sql: String,
+    pub check_option: ViewCheckOption,
 }
 
 pub(super) fn bind_create_view(
     db: &SessionCatalog<'_>,
     cv: ast::CreateView,
     keys: &CteExtensions,
-    definition: Option<&str>,
+    definition: Option<&ViewDefinition>,
 ) -> Result<BoundStatement> {
     if cv.or_replace
         || cv.or_alter
@@ -74,10 +85,12 @@ pub(super) fn bind_create_view(
     if name.is_empty() {
         return Err(Error::SqlPlan("view name cannot be empty".into()));
     }
-    let sql_definition = definition
-        .map(str::to_owned)
-        .unwrap_or_else(|| cv.query.to_string());
-    definition_tokens(&sql_definition)?;
+    let (sql_definition, check_option) = match definition {
+        Some(d) => (d.sql.clone(), d.check_option),
+        None => (cv.query.to_string(), ViewCheckOption::None),
+    };
+    let tokens = definition_tokens(&sql_definition, "views")?;
+    let plain = is_plain_select(&cv.query, has_limit_all(&tokens));
     let mut query = bind_query(db, &cv.query, keys)?;
     if !cv.columns.is_empty() && cv.columns.len() != query.output_columns.len() {
         return Err(Error::SqlPlan(
@@ -88,20 +101,24 @@ pub(super) fn bind_create_view(
         col.name = normalize_ident(&alias.name);
     }
     validate_definition(&query)?;
-    let bindings = query.bindings.expect("root query");
+    let bindings = query.bindings.take().expect("root query");
     if bindings.materialized || bindings.tables.keys().any(|id| id.is_temp()) {
         return Err(Error::SqlPlan(
             "ordinary views may only reference permanent tables and ordinary views".into(),
         ));
     }
-    let entry = OrdinaryViewEntry {
+    let mut entry = OrdinaryViewEntry {
         view_id: ViewId::default(),
         name,
         sql_definition,
-        columns: query.output_columns,
+        columns: Vec::new(),
         source_view_ids: bindings.view_ids(),
         table_bindings: bindings.tables.into_values().collect(),
+        check_option,
+        triggers: Vec::new(),
     };
+    validate_check_option(db, &entry, &query, plain)?;
+    entry.columns = query.output_columns;
     Ok(BoundStatement::CreateView {
         sources: bindings.views.into_iter().collect(),
         entry: Box::new(entry),
@@ -149,7 +166,22 @@ fn validate_definition(query: &BoundQuery) -> Result<()> {
     Ok(())
 }
 
-fn definition_tokens(sql: &str) -> Result<Vec<sqlparser::tokenizer::TokenWithSpan>> {
+/// The parser drops `LIMIT ALL`, which still makes a view read-only.
+fn has_limit_all(tokens: &[sqlparser::tokenizer::TokenWithSpan]) -> bool {
+    let sig: Vec<&Token> = tokens
+        .iter()
+        .map(|t| &t.token)
+        .filter(|t| !matches!(t, Token::Whitespace(_)))
+        .collect();
+    sig.windows(2)
+        .any(|w| is_unquoted_kw(w[0], "limit") && is_unquoted_kw(w[1], "all"))
+}
+
+/// Tokens of SQL that the catalog stores. `owner` says whose, for errors.
+pub(super) fn definition_tokens(
+    sql: &str,
+    owner: &str,
+) -> Result<Vec<sqlparser::tokenizer::TokenWithSpan>> {
     let tokens = Tokenizer::new(&PostgreSqlDialect {}, sql)
         .tokenize_with_location()
         .map_err(|e| Error::SqlParse(e.to_string()))?;
@@ -157,7 +189,9 @@ fn definition_tokens(sql: &str) -> Result<Vec<sqlparser::tokenizer::TokenWithSpa
         .iter()
         .any(|t| matches!(t.token, Token::Placeholder(_)))
     {
-        return Err(Error::SqlPlan("parameters are not allowed in views".into()));
+        return Err(Error::SqlPlan(format!(
+            "parameters are not allowed in {owner}"
+        )));
     }
     Ok(tokens)
 }
@@ -186,12 +220,11 @@ impl RelationCatalog for OrdinaryCatalog<'_> {
             .find(|b| b.table_id == table.table_id)
             .ok_or_else(|| Error::InvalidSchema(format!("unknown view dependency '{name}'")))?;
         let visible = binding.visible_columns as usize;
-        if binding.schema_version == 0
-            || binding.schema_version > table.schema.version
-            || visible > table.schema.columns.len()
-            || table.schema.columns.len() - visible
-                != (table.schema.version - binding.schema_version) as usize
-        {
+        if !is_schema_prefix(
+            binding.schema_version,
+            binding.visible_columns,
+            &table.schema,
+        ) {
             return Err(Error::InvalidSchema(format!(
                 "invalid view binding for '{name}'"
             )));
@@ -203,15 +236,42 @@ impl RelationCatalog for OrdinaryCatalog<'_> {
     }
 }
 
-#[derive(Default)]
-pub(super) struct ViewExpansion {
-    depth: usize,
-    count: usize,
+/// Whether a table had `columns` columns at `version`, given that every version since has
+/// appended one.
+pub(super) fn is_schema_prefix(version: u32, columns: u32, schema: &TableSchema) -> bool {
+    version > 0
+        && schema
+            .version
+            .checked_sub(version)
+            .is_some_and(|added| schema.columns.len() == columns as usize + added as usize)
 }
 
+#[derive(Default)]
+pub(super) struct ViewExpansion {
+    pub(super) depth: usize,
+    pub(super) count: usize,
+}
+
+/// Bind everything the catalog stores about a view: its query, check option and triggers.
 pub(crate) fn validate_ordinary_view(db: &Database, entry: &OrdinaryViewEntry) -> Result<()> {
     let bound = expand_view(db, entry, &mut 0, &mut ViewExpansion::default())?;
-    validate_definition(&bound)
+    validate_definition(&bound)?;
+    let plain = bound.expanded_view.is_some_and(|v| v.plain);
+    validate_check_option(db, entry, &bound, plain)?;
+    for trigger in &entry.triggers {
+        validate_trigger(db, entry, trigger)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_trigger(
+    db: &Database,
+    entry: &OrdinaryViewEntry,
+    trigger: &ViewTrigger,
+) -> Result<()> {
+    bind_stored_trigger(db, entry, trigger)
+        .map(|_| ())
+        .map_err(|e| Error::InvalidSchema(format!("trigger '{}': {e}", trigger.name)))
 }
 
 pub(super) fn expand_view(
@@ -227,7 +287,8 @@ pub(super) fn expand_view(
         ));
     }
     let catalog = OrdinaryCatalog { db, entry };
-    let tokens = definition_tokens(&entry.sql_definition)?;
+    let tokens = definition_tokens(&entry.sql_definition, "views")?;
+    let limit_all = has_limit_all(&tokens);
     parse_single_statement(
         tokens,
         "empty view definition",
@@ -237,6 +298,7 @@ pub(super) fn expand_view(
                 return Err(Error::SqlPlan("a view definition must be a query".into()));
             };
             check_ast_query_budget(&query)?;
+            let plain = is_plain_select(&query, limit_all);
             let mut ctx = BinderCtx::new(&catalog, keys);
             ctx.next_cte_id = *next_cte_id;
             ctx.expansion = ViewExpansion {
@@ -269,6 +331,10 @@ pub(super) fn expand_view(
                     )));
                 }
             }
+            bound.expanded_view = Some(ExpandedView {
+                id: entry.view_id,
+                plain,
+            });
             Ok(bound)
         },
     )
@@ -287,10 +353,19 @@ impl BoundStatement {
             Self::Update(BoundUpdate::Joined(u)) => &u.query,
             Self::Delete(BoundDelete::Joined(d)) => &d.query,
             Self::Merge(m) => &m.query,
+            Self::ViewWrite(w) => return Some(&w.bindings),
             Self::Explain { statement, .. } => return statement.query_bindings(),
             _ => return None,
         };
         q.bindings.as_deref()
+    }
+
+    pub(crate) fn trigger_stamps(&self) -> &[TriggerStamp] {
+        match self {
+            Self::ViewWrite(w) => &w.stamps,
+            Self::Explain { statement, .. } => statement.trigger_stamps(),
+            _ => &[],
+        }
     }
 }
 

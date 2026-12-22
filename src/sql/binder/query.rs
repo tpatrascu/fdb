@@ -35,8 +35,19 @@ pub(super) fn bind_query(
     query: &ast::Query,
     exts: &CteExtensions,
 ) -> Result<BoundQuery> {
+    bind_query_after(db, query, exts, ViewExpansion::default())
+}
+
+/// [`bind_query`] for a statement that has already expanded the views in `expansion`.
+pub(super) fn bind_query_after(
+    db: &dyn RelationCatalog,
+    query: &ast::Query,
+    exts: &CteExtensions,
+    expansion: ViewExpansion,
+) -> Result<BoundQuery> {
     check_ast_query_budget(query)?;
     let mut ctx = BinderCtx::new(db, exts);
+    ctx.expansion = expansion;
     let mut result = bind_query_ctx(&mut ctx, query, &[])?;
     result.bindings = Some(Box::new(ctx.bindings));
     Ok(result)
@@ -1564,6 +1575,7 @@ fn bind_query_body_and_tail(
 
     Ok(BoundQuery {
         bindings: None,
+        expanded_view: None,
         ctes,
         body: bound_body,
         order_by,

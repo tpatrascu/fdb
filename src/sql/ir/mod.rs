@@ -681,6 +681,11 @@ impl MirExpr {
                     "unexpected column reference '{name}' in constant expression"
                 )));
             }
+            BoundExpr::Transition { name, .. } => {
+                return Err(Error::SqlPlan(format!(
+                    "trigger row field '{name}' is not allowed in a query"
+                )));
+            }
             BoundExpr::Param { index } => MirExpr::Param { index: *index },
             BoundExpr::Literal(v) => MirExpr::Literal(v.clone()),
             BoundExpr::Unary { op, expr } => MirExpr::Unary {

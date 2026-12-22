@@ -110,6 +110,8 @@ fn cmd_summary(db_dir: &Path) -> fdb::Result<()> {
         catalog.views.len() + catalog.ordinary_views.len()
     );
     println!("Ordinary views   : {}", catalog.ordinary_views.len());
+    let triggers = catalog.ordinary_views.iter().map(|v| v.triggers.len());
+    println!("View triggers    : {}", triggers.sum::<usize>());
     println!(
         "CDC Config       : capture={:?} min_ret={}s max_ret={}s max_bytes={}B view_min={}s view_max={}s view_bytes={}B table_overrides={} view_overrides={}",
         catalog.cdc_config.capture,

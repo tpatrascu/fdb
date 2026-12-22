@@ -4956,3 +4956,111 @@ fn phase6d_acceptance_scenario_end_to_end() {
     assert!(!audit_id.0.to_string().is_empty());
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+/// Writes through a view, and by its triggers, leave the same log and the same materialized
+/// views as the statements they stand for.
+#[test]
+fn view_writes_record_only_the_changes_of_their_tables() {
+    use fdb::SqlSession;
+    let schema = "CREATE TABLE t (id INT PRIMARY KEY, x INT);
+        CREATE TABLE log (id INT, x INT);
+        CREATE VIEW plain AS SELECT id AS k, x FROM t WHERE x >= 0 WITH CHECK OPTION;
+        CREATE VIEW fired AS SELECT id AS k, x FROM t;
+        CREATE TRIGGER change INSTEAD OF UPDATE ON fired FOR EACH ROW WHEN (NEW.x <> OLD.x) BEGIN
+            UPDATE t SET x = NEW.x + 1 WHERE id = OLD.k;
+            UPDATE t SET x = NEW.x WHERE id = OLD.k;
+            INSERT INTO log VALUES (OLD.k, OLD.x);
+        END;
+        CREATE MATERIALIZED VIEW now AS SELECT x, COUNT(*) AS n FROM t GROUP BY x;
+        CREATE MATERIALIZED VIEW later REFRESH ASYNC AS SELECT x, COUNT(*) AS n FROM t GROUP BY x;";
+    let steps = [
+        (
+            "INSERT INTO plain VALUES (1, 5), (2, 5), (3, 7)",
+            "INSERT INTO t VALUES (1, 5), (2, 5), (3, 7)",
+        ),
+        (
+            "UPDATE plain SET x = x + 1 WHERE k > 1",
+            "UPDATE t SET x = x + 1 WHERE id > 1",
+        ),
+        // Two writes of one row in one transaction fold into one change.
+        (
+            "UPDATE fired SET x = 9 WHERE k = 1",
+            "BEGIN; UPDATE t SET x = 9 WHERE id = 1; INSERT INTO log VALUES (1, 5); COMMIT",
+        ),
+        (
+            "BEGIN; UPDATE fired SET x = 0; DELETE FROM plain; ROLLBACK",
+            "BEGIN; ROLLBACK",
+        ),
+        (
+            "DELETE FROM plain WHERE k = 2",
+            "DELETE FROM t WHERE id = 2",
+        ),
+    ];
+    let run = |name: &str, through_views: bool| {
+        let dir = test_dir(name);
+        let db = Arc::new(Database::open(&dir, DbConfig::default()).unwrap());
+        db.update_cdc_config(|c| c.capture = CdcCaptureMode::AllTables)
+            .unwrap();
+        let mut s = SqlSession::new(Arc::clone(&db));
+        s.execute_batch(schema).unwrap();
+        let mut states = Vec::new();
+        for (views, direct) in steps {
+            s.execute_batch(if through_views { views } else { direct })
+                .unwrap();
+            if through_views {
+                for refused in [
+                    "UPDATE plain SET x = -1",
+                    "UPDATE fired SET x = x WHERE k = 1 RETURNING 1 / 0",
+                ] {
+                    assert!(s.execute(refused).is_err() || refused.contains("fired"));
+                }
+            }
+            let head = db.latest_commit_ts();
+            let timeout = Some(Duration::from_secs(30));
+            assert!(db.wait_for_view_commit_ts("later", head, timeout).unwrap());
+            let rows = ["now", "later"].map(|view| {
+                let sql = format!("SELECT x, n FROM {view} ORDER BY x");
+                format!("{:?}", s.execute(&sql).unwrap())
+            });
+            assert_eq!(rows[0], rows[1]);
+            states.push(rows);
+        }
+        // A frame without entries is DDL or an empty commit.
+        let deltas: Vec<_> = drain_frames(&db, 1)
+            .into_iter()
+            .map(|(_, entries)| entries)
+            .filter(|entries| !entries.is_empty())
+            .collect();
+        for view in ["now", "later"] {
+            for sql in [
+                format!("INSERT INTO {view} VALUES (1, 1)"),
+                format!("UPDATE {view} SET x = 1"),
+                format!("DELETE FROM {view}"),
+                format!(
+                    "CREATE TRIGGER no INSTEAD OF DELETE ON {view} FOR EACH ROW
+                     BEGIN DELETE FROM log; END"
+                ),
+            ] {
+                let err = s.execute(&sql).expect_err(&sql);
+                assert!(
+                    matches!(err, Error::SqlPlan(_) | Error::TableNotFound(_)),
+                    "{sql}: {err:?}"
+                );
+            }
+        }
+        drop((s, db));
+        // Replay runs no trigger.
+        let db = Arc::new(Database::open(&dir, DbConfig::default()).unwrap());
+        let mut s = SqlSession::new(Arc::clone(&db));
+        let tables = ["t", "log"].map(|t| {
+            let sql = format!("SELECT * FROM {t} ORDER BY id, x");
+            format!("{:?}", s.execute(&sql).unwrap())
+        });
+        drop((s, db));
+        let _ = std::fs::remove_dir_all(&dir);
+        (states, deltas, tables)
+    };
+    let (views, direct) = (run("view_writes", true), run("direct_writes", false));
+    assert_eq!(views, direct);
+    assert_eq!(views.1.len(), 4);
+}

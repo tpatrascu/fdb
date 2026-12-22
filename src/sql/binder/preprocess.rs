@@ -116,6 +116,9 @@ fn starts_with_custom_statement(sig: &[&Token]) -> bool {
     {
         return true;
     }
+    if is_create_trigger(sig) || is_trigger_command(sig) {
+        return true;
+    }
     if sig.len() >= 3
         && is_unquoted_kw(sig[0], "create")
         && is_unquoted_kw(sig[1], "materialized")
@@ -153,7 +156,61 @@ fn starts_with_custom_statement(sig: &[&Token]) -> bool {
     false
 }
 
-fn parse_pg_ident(tok: &Token) -> Result<String> {
+/// `DROP TRIGGER` or `SHOW TRIGGERS`.
+fn is_trigger_command(sig: &[&Token]) -> bool {
+    matches!(sig, [verb, object, ..]
+        if (is_unquoted_kw(verb, "drop") && is_unquoted_kw(object, "trigger"))
+            || (is_unquoted_kw(verb, "show") && is_unquoted_kw(object, "triggers")))
+}
+
+fn parse_trigger_command(sig: &[&Token]) -> Result<BoundStatement> {
+    let show = is_unquoted_kw(sig[0], "show");
+    let mut k = 2;
+    let mut if_exists = false;
+    let mut name = String::new();
+    if !show {
+        if let Some([a, b]) = sig.get(k..k + 2)
+            && is_unquoted_kw(a, "if")
+            && is_unquoted_kw(b, "exists")
+        {
+            if_exists = true;
+            k += 2;
+        }
+        let token = sig
+            .get(k)
+            .ok_or_else(|| Error::SqlParse("expected a trigger name".into()))?;
+        name = parse_pg_ident(token)?;
+        k += 1;
+    }
+    let mut view = None;
+    if sig.get(k).is_some_and(|t| is_unquoted_kw(t, "on")) {
+        let (name, after) = consume_object_name(sig, k + 1)?;
+        view = Some(name);
+        k = after;
+    }
+    if let Some(extra) = sig.get(k) {
+        return Err(Error::SqlParse(format!(
+            "unexpected '{extra}' after {}",
+            if show {
+                "SHOW TRIGGERS"
+            } else {
+                "DROP TRIGGER"
+            }
+        )));
+    }
+    if show {
+        return Ok(BoundStatement::ShowTriggers { view });
+    }
+    Ok(BoundStatement::DropTrigger {
+        view: view.ok_or_else(|| {
+            Error::SqlParse("DROP TRIGGER requires ON and the name of its view".into())
+        })?,
+        name,
+        if_exists,
+    })
+}
+
+pub(super) fn parse_pg_ident(tok: &Token) -> Result<String> {
     match tok {
         Token::Word(w) => {
             if w.quote_style.is_some() {
@@ -171,7 +228,7 @@ fn parse_pg_ident(tok: &Token) -> Result<String> {
     }
 }
 
-fn consume_object_name(sig: &[&Token], mut idx: usize) -> Result<(String, usize)> {
+pub(super) fn consume_object_name(sig: &[&Token], mut idx: usize) -> Result<(String, usize)> {
     if idx >= sig.len() {
         return Err(Error::SqlParse("expected object name".into()));
     }
@@ -438,32 +495,33 @@ fn try_parse_custom_statement(
         .copied()
         .take_while(|t| !matches!(t, Token::SemiColon))
         .collect();
-    let is_custom = !sig_prefix.is_empty()
-        && ((sig_prefix.len() == 1 && is_unquoted_kw(sig_prefix[0], "checkpoint"))
-            || (sig_prefix.len() >= 2
-                && is_unquoted_kw(sig_prefix[0], "show")
-                && (is_unquoted_kw(sig_prefix[1], "cdc")
-                    || is_unquoted_kw(sig_prefix[1], "indexes")))
-            || (sig_prefix.len() >= 2
-                && is_unquoted_kw(sig_prefix[0], "alter")
-                && (is_unquoted_kw(sig_prefix[1], "database")
-                    || (sig_prefix.len() >= 3
-                        && is_unquoted_kw(sig_prefix[1], "materialized")
-                        && is_unquoted_kw(sig_prefix[2], "view"))
-                    || (is_unquoted_kw(sig_prefix[1], "table")
-                        && consume_object_name(&sig_prefix, 2)
-                            .ok()
-                            .is_some_and(|(_, idx)| {
-                                sig_prefix.get(idx).is_some_and(|next| {
-                                    is_unquoted_kw(next, "enable")
-                                        || is_unquoted_kw(next, "disable")
-                                        || ((is_unquoted_kw(next, "set")
-                                            || is_unquoted_kw(next, "reset"))
-                                            && sig_prefix
-                                                .get(idx + 1)
-                                                .is_some_and(|t| is_unquoted_kw(t, "cdc")))
-                                })
-                            })))));
+    let is_custom = is_trigger_command(&sig_prefix)
+        || !sig_prefix.is_empty()
+            && ((sig_prefix.len() == 1 && is_unquoted_kw(sig_prefix[0], "checkpoint"))
+                || (sig_prefix.len() >= 2
+                    && is_unquoted_kw(sig_prefix[0], "show")
+                    && (is_unquoted_kw(sig_prefix[1], "cdc")
+                        || is_unquoted_kw(sig_prefix[1], "indexes")))
+                || (sig_prefix.len() >= 2
+                    && is_unquoted_kw(sig_prefix[0], "alter")
+                    && (is_unquoted_kw(sig_prefix[1], "database")
+                        || (sig_prefix.len() >= 3
+                            && is_unquoted_kw(sig_prefix[1], "materialized")
+                            && is_unquoted_kw(sig_prefix[2], "view"))
+                        || (is_unquoted_kw(sig_prefix[1], "table")
+                            && consume_object_name(&sig_prefix, 2).ok().is_some_and(
+                                |(_, idx)| {
+                                    sig_prefix.get(idx).is_some_and(|next| {
+                                        is_unquoted_kw(next, "enable")
+                                            || is_unquoted_kw(next, "disable")
+                                            || ((is_unquoted_kw(next, "set")
+                                                || is_unquoted_kw(next, "reset"))
+                                                && sig_prefix
+                                                    .get(idx + 1)
+                                                    .is_some_and(|t| is_unquoted_kw(t, "cdc")))
+                                    })
+                                },
+                            )))));
     if !is_custom {
         return Ok(None);
     }
@@ -472,6 +530,9 @@ fn try_parse_custom_statement(
     }
     let _depth = check_token_budget(tokens.iter().map(|t| &t.token))?;
     let sig = &non_ws;
+    if is_trigger_command(sig) {
+        return parse_trigger_command(sig).map(Some);
+    }
 
     // CHECKPOINT
     if sig.len() == 1 && is_unquoted_kw(sig[0], "checkpoint") {
@@ -801,7 +862,7 @@ fn location_to_byte_offset(sql: &str, loc: Location) -> usize {
     sql.len()
 }
 
-fn is_unquoted_kw(tok: &Token, kw: &str) -> bool {
+pub(super) fn is_unquoted_kw(tok: &Token, kw: &str) -> bool {
     matches!(tok, Token::Word(w) if w.quote_style.is_none() && w.value.eq_ignore_ascii_case(kw))
 }
 
@@ -834,7 +895,7 @@ fn parse_ttl_secs(value: &Token) -> Result<u32> {
 
 type PreprocessedCreateViewTokens = (
     Vec<sqlparser::tokenizer::TokenWithSpan>,
-    Option<(ViewOptions, String)>,
+    Option<(ViewOptions, ViewDefinition)>,
 );
 
 /// Preprocess `CREATE [MATERIALIZED] VIEW [IF NOT EXISTS] <name> [REFRESH SYNC | ASYNC]
@@ -958,17 +1019,39 @@ fn preprocess_create_view_tokens(
             break;
         }
     }
-    let remove_range =
+    let mut remove_range =
         (k > clauses_start).then(|| (sig_indices[clauses_start], sig_indices[k - 1]));
 
+    let mut check_option = ViewCheckOption::None;
     let sql_definition =
         if k < sig_indices.len() && is_unquoted_kw(&tokens[sig_indices[k]].token, "as") {
             let as_end = location_to_byte_offset(sql, tokens[sig_indices[k]].span.end);
-            let end = tokens
+            // The end of the query, as a position in `sig_indices`.
+            let mut last = (k + 1..sig_indices.len())
+                .find(|&i| matches!(tokens[sig_indices[i]].token, Token::SemiColon))
+                .unwrap_or(sig_indices.len());
+            let query: Vec<&Token> = sig_indices[k + 1..last]
                 .iter()
-                .skip(sig_indices[k] + 1)
-                .find(|t| matches!(t.token, Token::SemiColon))
-                .map_or(sql.len(), |t| location_to_byte_offset(sql, t.span.start));
+                .map(|&i| &tokens[i].token)
+                .collect();
+            if let Some((option, len)) = trailing_check_clause(&query) {
+                if materialized {
+                    return Err(Error::SqlParse(
+                        "a materialized view cannot have a check option".into(),
+                    ));
+                }
+                if trailing_check_clause(&query[..query.len() - len]).is_some() {
+                    return Err(Error::SqlParse(
+                        "WITH CHECK OPTION given twice in CREATE VIEW".into(),
+                    ));
+                }
+                check_option = option;
+                remove_range = Some((sig_indices[last - len], sig_indices[last - 1]));
+                last -= len;
+            }
+            let end = sig_indices.get(last).map_or(sql.len(), |&i| {
+                location_to_byte_offset(sql, tokens[i].span.start)
+            });
             sql[as_end..end]
                 .trim()
                 .trim_end_matches(';')
@@ -992,7 +1075,33 @@ fn preprocess_create_view_tokens(
         ttl_secs,
         storage: storage.unwrap_or_default(),
     };
-    Ok((clean_tokens, Some((options, sql_definition))))
+    let definition = ViewDefinition {
+        sql: sql_definition,
+        check_option,
+    };
+    Ok((clean_tokens, Some((options, definition))))
+}
+
+/// The `WITH [LOCAL | CASCADED] CHECK OPTION` that ends `query`, and its token count. Being last,
+/// it cannot be nested in anything.
+fn trailing_check_clause(query: &[&Token]) -> Option<(ViewCheckOption, usize)> {
+    let (rest, [check, option]) = query.split_last_chunk::<2>()?;
+    if !is_unquoted_kw(check, "check") || !is_unquoted_kw(option, "option") {
+        return None;
+    }
+    match rest {
+        [.., with] if is_unquoted_kw(with, "with") => Some((ViewCheckOption::Cascaded, 3)),
+        [.., with, mode] if is_unquoted_kw(with, "with") => {
+            if is_unquoted_kw(mode, "local") {
+                Some((ViewCheckOption::Local, 4))
+            } else if is_unquoted_kw(mode, "cascaded") {
+                Some((ViewCheckOption::Cascaded, 4))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
 }
 
 /// Preprocess `CREATE [TEMP|TEMPORARY] TABLE [IF NOT EXISTS] <name> (col1, col2, ...) [ON COMMIT ...] AS <query>`
@@ -1148,6 +1257,16 @@ fn parse_and_bind_tokens(
     empty_msg: &str,
     multi_msg: &str,
 ) -> Result<BoundStatement> {
+    let start: Vec<&Token> = tokens
+        .iter()
+        .map(|t| &t.token)
+        .filter(|t| !matches!(t, Token::Whitespace(_)))
+        .skip_while(|t| matches!(t, Token::SemiColon))
+        .take(2)
+        .collect();
+    if is_create_trigger(&start) {
+        return bind_create_trigger(db, parse_create_trigger(sql, &tokens)?);
+    }
     if let Some(custom) = try_parse_custom_statement(db, &tokens, multi_msg)? {
         return Ok(custom);
     }
@@ -1159,7 +1278,7 @@ fn parse_and_bind_tokens(
             stmt,
             ctas_aliases,
             keys,
-            view_meta.as_ref().map(|(_, sql)| sql.as_str()),
+            view_meta.as_ref().map(|(_, definition)| definition),
         )
     })?;
     if let (
@@ -1172,7 +1291,7 @@ fn parse_and_bind_tokens(
     ) = (&mut bound, view_meta)
     {
         *options = given;
-        *sql_definition = def;
+        *sql_definition = def.sql;
     }
     Ok(bound)
 }
@@ -1230,9 +1349,11 @@ pub fn parse_sql_statements(sql: &str) -> Result<Vec<String>> {
     let mut statements = Vec::new();
     let mut start = 0;
     let mut has_statement = false;
+    let mut scanner = StatementScanner::default();
     for token in tokens {
+        let ends = scanner.push(&token.token);
         match token.token {
-            Token::SemiColon => {
+            Token::SemiColon if ends => {
                 let (_, offset, _) = semicolons
                     .find(|(loc, _, _)| *loc == token.span.start)
                     .ok_or_else(|| {
@@ -1260,10 +1381,15 @@ pub fn statement_buffer_complete(sql: &str) -> bool {
     Tokenizer::new(&PostgreSqlDialect {}, sql)
         .tokenize()
         .is_ok_and(|tokens| {
-            tokens
-                .iter()
-                .rfind(|token| !matches!(token, Token::Whitespace(_)))
-                .is_none_or(|token| matches!(token, Token::SemiColon))
+            let mut scanner = StatementScanner::default();
+            let mut complete = true;
+            for token in &tokens {
+                let ends = scanner.push(token);
+                if !matches!(token, Token::Whitespace(_)) {
+                    complete = ends;
+                }
+            }
+            complete
         })
 }
 

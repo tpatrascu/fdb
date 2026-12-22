@@ -680,7 +680,8 @@ impl VecExpr {
                 index: *index,
                 name: name.clone(),
                 data_type: *data_type,
-            }
+            },
+            BoundExpr::Transition { index, .. } => Self::Param { index: *index }
         )
     }
 

@@ -2726,7 +2726,7 @@ fn ordinary_views_survive_unrelated_catalog_changes_and_never_reuse_an_id() {
 
 #[test]
 fn a_damaged_ordinary_view_fails_open_without_running_its_text() {
-    use fdb::page::meta::{CatalogData, OrdinaryViewEntry};
+    use fdb::page::meta::{CatalogData, OrdinaryViewEntry, TriggerEvent, ViewCheckOption};
     use fdb::storage::disk::DiskManager;
     let dir = TestDir::new("ordinary_damage");
     let mut s = open(&dir);
@@ -2736,12 +2736,16 @@ fn a_damaged_ordinary_view_fails_open_without_running_its_text() {
          CREATE TABLE u (a INT, b INT);
          CREATE VIEW v AS SELECT a, b FROM t;
          CREATE VIEW w AS SELECT a FROM v;
+         CREATE TRIGGER g INSTEAD OF DELETE ON v FOR EACH ROW WHEN (OLD.a = 1) BEGIN
+             INSERT INTO u VALUES (OLD.a, OLD.b);
+             DELETE FROM t WHERE a = OLD.a;
+         END;
          CHECKPOINT;",
     )
     .unwrap();
     close(s);
     type Damage = fn(&mut Vec<OrdinaryViewEntry>);
-    let cases: [(&str, Damage); 14] = [
+    let cases: [(&str, Damage); 26] = [
         ("not a query", |v| {
             v[1].sql_definition = "DELETE FROM t".into()
         }),
@@ -2772,6 +2776,42 @@ fn a_damaged_ordinary_view_fails_open_without_running_its_text() {
         }),
         ("version", |v| v[0].table_bindings[0].schema_version = 0),
         ("output", |v| v[1].columns[0].data_type = DataType::VarChar),
+        ("check on a view with a trigger", |v| {
+            v[0].triggers[0].event = TriggerEvent::Insert;
+            v[0].check_option = ViewCheckOption::Cascaded
+        }),
+        ("check on a query without a mapping", |v| {
+            v[1].sql_definition = "SELECT DISTINCT a FROM v".into();
+            v[1].check_option = ViewCheckOption::Local
+        }),
+        ("another event", |v| {
+            v[0].triggers[0].event = TriggerEvent::Insert
+        }),
+        ("condition", |v| {
+            v[0].triggers[0].condition = Some("OLD.c = 1".into())
+        }),
+        ("condition with a tail", |v| {
+            v[0].triggers[0].condition = Some("TRUE; DROP TABLE t".into())
+        }),
+        ("no action", |v| v[0].triggers[0].actions.clear()),
+        ("another action", |v| {
+            v[0].triggers[0].actions[0].sql = "DROP TABLE t".into()
+        }),
+        ("two actions in one", |v| {
+            v[0].triggers[0].actions[1].sql.push_str("; DELETE FROM u")
+        }),
+        ("action table", |v| {
+            v[0].triggers[0].actions[1].table_id = v[0].triggers[0].actions[0].table_id
+        }),
+        ("action version", |v| {
+            v[0].triggers[0].actions[0].schema_version = 7
+        }),
+        ("action width", |v| {
+            v[0].triggers[0].actions[0].visible_columns = 1
+        }),
+        ("action ordinals", |v| {
+            v[0].triggers[0].actions[0].target_ordinals = vec![0, 9]
+        }),
     ];
     for (what, damage) in cases {
         let copy = TestDir::new("ordinary_damage_copy");
@@ -2780,24 +2820,20 @@ fn a_damaged_ordinary_view_fails_open_without_running_its_text() {
             let (disk, _) =
                 DiskManager::open_or_create(copy.join("data.pax"), config().page_size).unwrap();
             let mut page = disk.read_page(fdb::PageId::CATALOG).unwrap();
+            let saved = page.clone();
             let mut catalog = CatalogData::read_from(&page).unwrap();
-            let saved = catalog.ordinary_views.clone();
             damage(&mut catalog.ordinary_views);
             page.with_mut(|b| catalog.write_to(b)).unwrap();
             disk.write_page(fdb::PageId::CATALOG, &mut page).unwrap();
             saved
         };
-        let saved = edit(damage);
+        let mut saved = edit(damage);
         assert!(Database::open(&*copy, config()).is_err(), "{what}");
-        // Put the definitions back. The failed open changed nothing else.
+        // Put the page back. The failed open changed nothing else.
         {
             let (disk, _) =
                 DiskManager::open_or_create(copy.join("data.pax"), config().page_size).unwrap();
-            let mut page = disk.read_page(fdb::PageId::CATALOG).unwrap();
-            let mut catalog = CatalogData::read_from(&page).unwrap();
-            catalog.ordinary_views = saved;
-            page.with_mut(|b| catalog.write_to(b)).unwrap();
-            disk.write_page(fdb::PageId::CATALOG, &mut page).unwrap();
+            disk.write_page(fdb::PageId::CATALOG, &mut saved).unwrap();
         }
         let mut s = open(&copy);
         assert_eq!(
@@ -2806,6 +2842,132 @@ fn a_damaged_ordinary_view_fails_open_without_running_its_text() {
             "{what}"
         );
         assert_eq!(bag(&mut s, "SELECT * FROM w").len(), 1, "{what}");
+        close(s);
+    }
+}
+
+/// The state after a crash is the state after a clean close, with the WAL replayed or not.
+#[test]
+fn view_triggers_and_checks_survive_wal_replay_and_checkpoint() {
+    let dir = TestDir::new("triggers");
+    let mut s = open(&dir);
+    s.execute_batch(
+        "CREATE TABLE t (id INT PRIMARY KEY, x INT, hidden INT DEFAULT 1);
+         CREATE TABLE audit (id INT, was INT);
+         CREATE TABLE spare (id INT);
+         CREATE VIEW checked AS SELECT id, x FROM t WHERE hidden > 0 AND x < 100 WITH CHECK OPTION;
+         CREATE VIEW \"Fired\" AS SELECT id, x FROM t;
+         CREATE TRIGGER \"Up; date\" INSTEAD OF UPDATE ON \"Fired\" FOR EACH ROW
+             WHEN (NEW.x <> OLD.x) BEGIN
+             INSERT INTO audit VALUES (OLD.id, OLD.x);
+             UPDATE t SET x = NEW.x WHERE id = OLD.id;
+         END;
+         CREATE TRIGGER gone INSTEAD OF DELETE ON \"Fired\" FOR EACH ROW BEGIN
+             DELETE FROM spare; END;
+         DROP TRIGGER gone ON \"Fired\";
+         CREATE VIEW dropped AS SELECT id FROM t;
+         CREATE TRIGGER g INSTEAD OF INSERT ON dropped FOR EACH ROW BEGIN
+             DELETE FROM spare; END;
+         DROP VIEW dropped;
+         INSERT INTO t (id, x) VALUES (1, 10), (2, 20);
+         UPDATE \"Fired\" SET x = x + 1;",
+    )
+    .unwrap();
+    // The positional insert keeps its meaning when its table grows.
+    let stale = s.prepare("UPDATE \"Fired\" SET x = 0").unwrap();
+    s.execute("ALTER TABLE audit ADD COLUMN note VARCHAR DEFAULT 'later'")
+        .unwrap();
+    assert!(s.execute_prepared(&stale, &[]).is_err());
+    s.execute("UPDATE \"Fired\" SET x = 5 WHERE id = 2")
+        .unwrap();
+
+    // Neither change fits the rules or the page, and neither leaves a trace.
+    assert!(
+        s.execute(
+            "CREATE TRIGGER no INSTEAD OF INSERT ON checked FOR EACH ROW BEGIN DELETE FROM spare; END"
+        )
+        .is_err()
+    );
+    assert!(
+        s.execute("CREATE VIEW no AS SELECT * FROM \"Fired\" WHERE x > 0 WITH LOCAL CHECK OPTION")
+            .is_err()
+    );
+    let padding = "p".repeat(9000);
+    let big = format!(
+        "CREATE TRIGGER big INSTEAD OF INSERT ON \"Fired\" FOR EACH ROW BEGIN
+         DELETE FROM t WHERE '{padding}' = 'x'; END"
+    );
+    assert!(matches!(s.execute(&big), Err(Error::PageFull { .. })));
+    // Uncommitted work of a trigger is not recovered either.
+    s.execute_batch("BEGIN; UPDATE \"Fired\" SET x = 77")
+        .unwrap();
+    let crash = TestDir::new("triggers_wal");
+    crash_copy(&dir, &crash);
+    s.execute("ROLLBACK").unwrap();
+    s.db().checkpoint().unwrap();
+    close(s);
+
+    for path in [&dir, &crash] {
+        for _ in 0..2 {
+            let mut s = open(path);
+            assert_eq!(
+                bag(&mut s, "SELECT * FROM t"),
+                bag(
+                    &mut s,
+                    "VALUES (1::INT, 11::INT, 1::INT), (2::INT, 5::INT, 1::INT)"
+                )
+            );
+            assert_eq!(
+                bag(&mut s, "SELECT * FROM audit"),
+                bag(
+                    &mut s,
+                    "VALUES (1::INT, 10::INT, 'later'), (2::INT, 20::INT, 'later'),
+                     (2::INT, 21::INT, 'later')"
+                )
+            );
+            assert_eq!(
+                bag(&mut s, "SHOW TRIGGERS"),
+                bag(
+                    &mut s,
+                    "VALUES ('Fired', 'Up; date', 'UPDATE', 'INSTEAD OF')"
+                )
+            );
+            close(s);
+        }
+        let mut s = open(path);
+        s.execute_batch("ALTER TABLE audit ADD COLUMN more INT DEFAULT 9")
+            .unwrap();
+        s.execute("UPDATE \"Fired\" SET x = id").unwrap();
+        assert_eq!(
+            bag(
+                &mut s,
+                "SELECT was FROM audit WHERE note = 'later' AND more = 9"
+            )
+            .len(),
+            5
+        );
+        for sql in [
+            "INSERT INTO checked VALUES (3, 100)",
+            "INSERT INTO checked VALUES (3, NULL)",
+            "UPDATE checked SET x = 100",
+            "UPDATE checked SET x = NULL",
+        ] {
+            let err = s.execute(sql).expect_err(sql);
+            assert!(
+                matches!(&err, Error::SqlExec(m) if m.contains("view 'checked'")),
+                "{sql}: {err:?}"
+            );
+        }
+        s.execute("INSERT INTO checked VALUES (3, 30)").unwrap();
+        // Rows that another column hides are out of reach.
+        s.execute("UPDATE t SET hidden = NULL WHERE id = 3")
+            .unwrap();
+        s.execute("DELETE FROM checked").unwrap();
+        assert_eq!(bag(&mut s, "SELECT id FROM t").len(), 1);
+        s.execute("DROP TABLE spare").unwrap();
+        assert!(s.execute("DROP TABLE audit").is_err());
+        s.execute_batch("DROP VIEW \"Fired\"; DROP TABLE audit; DROP VIEW checked; DROP TABLE t")
+            .unwrap();
         close(s);
     }
 }

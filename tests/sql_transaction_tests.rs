@@ -692,3 +692,119 @@ fn temporary_objects_created_and_dropped_in_one_transaction_roll_back_and_commit
     assert_eq!(db.spill_manager().active_file_count(), 0);
     assert_eq!(db.memory_manager().used_bytes(), baseline);
 }
+
+const VIEW_ROUTES: &str = "CREATE TABLE t (id INT PRIMARY KEY, x INT NOT NULL);
+    CREATE TABLE log (x INT NOT NULL);
+    INSERT INTO t VALUES (1, 10), (2, 20);
+    CREATE VIEW plain AS SELECT id, x FROM t WHERE x < 100 WITH CHECK OPTION;
+    CREATE VIEW fired AS SELECT id, x FROM t;
+    CREATE TRIGGER change INSTEAD OF UPDATE ON fired FOR EACH ROW BEGIN
+        UPDATE t SET x = NEW.x WHERE id = OLD.id;
+        INSERT INTO log VALUES (100 / (NEW.x - 21));
+    END;
+    CREATE TRIGGER add INSTEAD OF INSERT ON fired FOR EACH ROW BEGIN
+        INSERT INTO log VALUES (NEW.x);
+    END;";
+
+#[test]
+fn a_view_write_is_all_or_nothing_on_both_routes() {
+    let dir = TestDir::new();
+    let db = dir.open();
+    let mut session = SqlSession::new(Arc::clone(&db));
+    session.execute_batch(VIEW_ROUTES).unwrap();
+    let state = |s: &mut SqlSession| {
+        [
+            "SELECT * FROM t ORDER BY id",
+            "SELECT x FROM log ORDER BY x",
+        ]
+        .map(|sql| rows(s.execute(sql).unwrap()))
+    };
+    let before = state(&mut session);
+
+    // Each fails before it has changed anything.
+    let early = [
+        "UPDATE plain SET x = x * 6",
+        "UPDATE plain SET x = 1 / (x - 20)",
+        "INSERT INTO plain VALUES (3, 1), (4, 1000)",
+        "INSERT INTO plain SELECT id + 2, x * 6 FROM plain",
+        "INSERT INTO fired VALUES (3, 1), (4, 1 / 0)",
+        "UPDATE fired SET x = 1 / (x - 20)",
+        "INSERT INTO fired VALUES (3, NULL)",
+    ];
+    // In order: a duplicate key on the second row, `RETURNING` on either row, a later action of
+    // the first row, an action of the second row, and `RETURNING` after all actions.
+    let late = [
+        "INSERT INTO plain VALUES (3, 1), (2, 1)",
+        "UPDATE plain SET x = x + 1 RETURNING 1 / (x - 11)",
+        "DELETE FROM plain RETURNING 1 / (x - 20)",
+        "UPDATE fired SET x = 21 WHERE id = 1",
+        "UPDATE fired SET x = x + 1",
+        "INSERT INTO fired VALUES (3, 1), (4, 5) RETURNING 1 / (x - 5)",
+    ];
+    for sql in early.iter().chain(&late) {
+        assert!(session.execute(sql).is_err(), "{sql}");
+        assert_eq!(state(&mut session), before, "{sql}");
+    }
+    for sql in early {
+        session.execute("BEGIN").unwrap();
+        session.execute("INSERT INTO log VALUES (7)").unwrap();
+        assert!(session.execute(sql).is_err(), "{sql}");
+        session
+            .execute("DELETE FROM log WHERE x = 7")
+            .unwrap_or_else(|e| panic!("{sql}: {e}"));
+        session.execute("COMMIT").unwrap();
+        assert_eq!(state(&mut session), before, "{sql}");
+    }
+    for sql in late {
+        session.execute("BEGIN").unwrap();
+        session.execute("INSERT INTO log VALUES (7)").unwrap();
+        let stmt = session.prepare(sql).unwrap();
+        assert!(session.execute_prepared(&stmt, &[]).is_err(), "{sql}");
+        for blocked in ["SELECT 1", "COMMIT"] {
+            assert!(
+                matches!(session.execute(blocked), Err(Error::TxnNeedsAbort(_))),
+                "{sql}"
+            );
+        }
+        session.execute("ROLLBACK").unwrap();
+        assert_eq!(state(&mut session), before, "{sql}");
+    }
+    assert_eq!(db.memory_manager().used_bytes(), 0);
+}
+
+#[test]
+fn view_writes_read_their_own_transaction_and_keep_write_conflicts() {
+    let dir = TestDir::new();
+    let db = dir.open();
+    let mut a = SqlSession::new(Arc::clone(&db));
+    let mut b = SqlSession::new(db);
+    a.execute_batch(VIEW_ROUTES).unwrap();
+    for (mine, theirs) in [("plain", "fired"), ("fired", "plain"), ("fired", "t")] {
+        a.execute("BEGIN").unwrap();
+        b.execute("BEGIN").unwrap();
+        let x = rows(b.execute("SELECT x FROM fired WHERE id = 1").unwrap());
+        a.execute(&format!("UPDATE {mine} SET x = x + 1 WHERE id = 1"))
+            .unwrap();
+        let seen = rows(a.execute("SELECT x FROM plain WHERE id = 1").unwrap());
+        assert_ne!(seen, x);
+        assert_eq!(
+            rows(b.execute("SELECT x FROM fired WHERE id = 1").unwrap()),
+            x
+        );
+        a.execute("COMMIT").unwrap();
+        let conflict = b
+            .execute(&format!("UPDATE {theirs} SET x = x + 1 WHERE id = 1"))
+            .and_then(|_| b.execute("COMMIT"));
+        assert!(
+            matches!(conflict, Err(Error::WriteConflict { .. })),
+            "{mine} against {theirs}: {conflict:?}"
+        );
+        if b.in_transaction() {
+            b.execute("ROLLBACK").unwrap();
+        }
+        assert_eq!(
+            rows(b.execute("SELECT x FROM fired WHERE id = 1").unwrap()),
+            seen
+        );
+    }
+}

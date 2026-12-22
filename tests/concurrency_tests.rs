@@ -2386,6 +2386,115 @@ fn ordinary_view_ddl_races_other_ddl_reads_and_commits() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// Triggers come and go under prepared writes to their view. Each statement takes one route for
+/// all its rows, or fails before it changes anything.
+#[test]
+fn trigger_ddl_never_splits_a_running_view_write() {
+    use fdb::{Error, SqlSession};
+    let dir = test_dir("trigger_ddl_race");
+    let cfg = DbConfig {
+        sync_on_commit: false,
+        ..Default::default()
+    };
+    let db = Arc::new(Database::open(&dir, cfg).unwrap());
+    const ROWS: i64 = 40;
+    const WRITERS: i64 = 3;
+    const ROUNDS: i64 = 400;
+    SqlSession::new(db.clone())
+        .execute_batch(&format!(
+            "CREATE TABLE t (w BIGINT, x BIGINT);
+             CREATE INDEX t_w ON t (w);
+             CREATE TABLE log (x BIGINT);
+             CREATE INDEX log_x ON log (x);
+             INSERT INTO t SELECT n % {WRITERS}, -1
+                 FROM generate_series(0, {}) AS g(n);
+             CREATE VIEW low AS SELECT w, x FROM t;
+             CREATE VIEW v AS SELECT * FROM low;",
+            ROWS * WRITERS - 1
+        ))
+        .unwrap();
+    let stop = AtomicBool::new(false);
+    let [automatic, triggered, stale] = [const { AtomicUsize::new(0) }; 3];
+    thread::scope(|scope| {
+        let (db, stop) = (&db, &stop);
+        let (automatic, triggered, stale) = (&automatic, &triggered, &stale);
+        for view in ["v", "low"] {
+            scope.spawn(move || {
+                let mut s = SqlSession::new(db.clone());
+                let create = format!(
+                    "CREATE TRIGGER g INSTEAD OF UPDATE ON {view} FOR EACH ROW BEGIN
+                     INSERT INTO log VALUES (NEW.x); END"
+                );
+                while !stop.load(Ordering::Acquire) {
+                    s.execute(&create).unwrap();
+                    thread::sleep(std::time::Duration::from_micros(300));
+                    s.execute(&format!("DROP TRIGGER g ON {view}")).unwrap();
+                    thread::sleep(std::time::Duration::from_micros(300));
+                }
+            });
+        }
+        let writers: Vec<_> = (0..WRITERS)
+            .map(|w| {
+                scope.spawn(move || {
+                    let mut s = SqlSession::new(db.clone());
+                    let sql = "UPDATE v SET x = $1 WHERE w = $2";
+                    let mut stmt = None;
+                    for round in 0..ROUNDS {
+                        let x = round * WRITERS + w;
+                        if stmt.is_none() {
+                            stmt = match s.prepare(sql) {
+                                Ok(stmt) => Some(stmt),
+                                // The trigger below stands alone right now.
+                                Err(Error::SqlPlan(_)) => continue,
+                                Err(e) => panic!("prepare: {e:?}"),
+                            };
+                        }
+                        let args = [Value::Int64(x), Value::Int64(w)];
+                        let done = match s.execute_prepared(stmt.as_ref().unwrap(), &args) {
+                            Ok(_) => true,
+                            Err(Error::SqlExec(m))
+                                if m.starts_with("prepared statement invalidated:") =>
+                            {
+                                stale.fetch_add(1, Ordering::Relaxed);
+                                stmt = None;
+                                false
+                            }
+                            Err(e) => panic!("update: {e:?}"),
+                        };
+                        let count = |s: &mut SqlSession, table: &str| {
+                            let sql = format!("SELECT COUNT(*) FROM {table} WHERE x = {x}");
+                            match query(s, &sql)[0][0] {
+                                Value::Int64(n) => n,
+                                ref v => panic!("{v:?}"),
+                            }
+                        };
+                        match (done, count(&mut s, "t"), count(&mut s, "log")) {
+                            (true, ROWS, 0) => automatic.fetch_add(1, Ordering::Relaxed),
+                            (true, 0, ROWS) => triggered.fetch_add(1, Ordering::Relaxed),
+                            (false, 0, 0) => 0,
+                            split => panic!("round {round} of writer {w}: {split:?}"),
+                        };
+                    }
+                })
+            })
+            .collect();
+        let results: Vec<_> = writers.into_iter().map(|h| h.join()).collect();
+        stop.store(true, Ordering::Release);
+        for r in results {
+            r.unwrap();
+        }
+    });
+    for (what, n) in [
+        ("automatic", automatic),
+        ("triggered", triggered),
+        ("stale", stale),
+    ] {
+        assert!(n.into_inner() > 0, "no {what} write");
+    }
+    drop(db);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 fn query(s: &mut fdb::SqlSession, sql: &str) -> Vec<Vec<Value>> {
     match s.execute(sql) {
         Ok(fdb::SqlResult::Query { rows, .. }) => rows,

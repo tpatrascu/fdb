@@ -25,12 +25,15 @@ use crate::exec::pipeline::recursive::{
 use crate::exec::pipeline::sort::SortKeySpec;
 use crate::exec::pipeline::window::VecWindowFunc;
 use crate::exec::vec_expr::VecExpr;
-use crate::page::meta::{OrdinaryViewEntry, RequestedStorage, ViewOptions, ViewRefreshMode};
+use crate::page::meta::{
+    OrdinaryViewEntry, RequestedStorage, TriggerEvent, ViewOptions, ViewRefreshMode, ViewTrigger,
+};
 use crate::sql::binder::{
     AggKind, BoundAlterDatabaseCdc, BoundConflictTarget, BoundDelete, BoundInsert,
     BoundInsertSource, BoundMerge, BoundOnConflict, BoundQuery, BoundRelation,
-    BoundRetentionAction, BoundReturning, BoundStatement, BoundTableIndexSpec, BoundUpdate, CteId,
-    ExplainMode, JoinKind,
+    BoundRetentionAction, BoundReturning, BoundStatement, BoundTableIndexSpec, BoundTriggerInput,
+    BoundUpdate, BoundViewRoute, BoundViewWrite, CteId, ExplainMode, JoinKind, TriggerStamp,
+    ViewCheck,
 };
 use crate::sql::expr::{BinaryOp, BoundExpr, combine_conjuncts, split_conjuncts};
 use crate::sql::ir::lower::lower_query;
@@ -56,6 +59,8 @@ pub struct PreparedStatement {
     /// Named view registrations referenced by the bound statement.
     pub view_stamps: Vec<(String, u64)>,
     pub(crate) ordinary_stamps: Vec<(String, ViewId)>,
+    /// Triggers, or their absence, that the write route depends on.
+    pub(crate) trigger_stamps: Vec<TriggerStamp>,
     /// When a query expands a view, only its own names can be shadowed.
     pub(crate) direct_tables: Vec<TableId>,
     /// `(index_id, table_id)` pairs validated before execution.
@@ -108,10 +113,63 @@ impl PhysicalPlan {
             PhysicalPlan::Vacuum { table_name } | PhysicalPlan::ShowIndexes { table_name } => {
                 table_name.iter().map(|n| (n.as_str(), false)).collect()
             }
+            PhysicalPlan::DropTrigger { view, .. } => vec![(view, false)],
+            PhysicalPlan::ShowTriggers { view } => {
+                view.iter().map(|n| (n.as_str(), false)).collect()
+            }
             PhysicalPlan::DropIndex { name, .. } => vec![(name, true)],
             _ => vec![],
         }
     }
+}
+
+#[derive(Debug, Clone)]
+pub struct ViewWritePlan {
+    pub view: String,
+    pub event: TriggerEvent,
+    pub route: ViewRoutePlan,
+}
+
+#[derive(Debug, Clone)]
+pub enum ViewRoutePlan {
+    /// A write of the table below the view.
+    Automatic {
+        table: String,
+        /// Bound to table columns for an `INSERT`, and to the scanned columns for an `UPDATE`.
+        checks: Vec<ViewCheck>,
+        plan: Box<PhysicalPlan>,
+    },
+    Trigger(TriggerPlan),
+}
+
+/// See [`crate::sql::binder::BoundTriggerWrite`].
+#[derive(Debug, Clone)]
+pub struct TriggerPlan {
+    pub trigger: String,
+    pub columns: Vec<ColumnMeta>,
+    pub input: TriggerInputPlan,
+    pub condition: Option<BoundExpr>,
+    pub actions: Vec<PhysicalPlan>,
+    pub returning: Option<BoundReturning>,
+}
+
+#[derive(Debug, Clone)]
+pub enum TriggerInputPlan {
+    Values {
+        rows: Vec<Vec<BoundExpr>>,
+        mapping: Vec<Option<usize>>,
+    },
+    Query {
+        plan: Box<PipelinePlan>,
+        mapping: Vec<Option<usize>>,
+    },
+    Update {
+        plan: Box<PipelinePlan>,
+        assignments: Vec<(usize, BoundExpr)>,
+    },
+    Delete {
+        plan: Box<PipelinePlan>,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -214,6 +272,21 @@ pub enum PhysicalPlan {
         plan: Box<PipelinePlan>,
     },
     /// `MERGE`. `plan` returns the rows of `merge.query`.
+    /// A write whose target is an ordinary view.
+    ViewWrite(Box<ViewWritePlan>),
+    CreateTrigger {
+        view_id: ViewId,
+        view: String,
+        trigger: Box<ViewTrigger>,
+    },
+    DropTrigger {
+        view: String,
+        name: String,
+        if_exists: bool,
+    },
+    ShowTriggers {
+        view: Option<String>,
+    },
     Merge {
         merge: Box<BoundMerge>,
         plan: Box<PipelinePlan>,
@@ -368,6 +441,14 @@ pub(crate) fn plan_statement_with_mode(
     if let BoundStatement::CreateView { sources, entry, .. } = &stmt {
         ordinary_stamps.clone_from(sources);
         direct_tables.extend(entry.table_bindings.iter().map(|b| b.table_id));
+    } else if let BoundStatement::CreateTrigger {
+        view_id,
+        view,
+        trigger,
+    } = &stmt
+    {
+        ordinary_stamps.push((view.clone(), *view_id));
+        direct_tables.extend(trigger.actions.iter().map(|a| a.table_id));
     } else if let Some(bindings) = stmt.query_bindings().filter(|b| !b.views.is_empty()) {
         ordinary_stamps.extend(bindings.views.iter().map(|(name, id)| (name.clone(), *id)));
         direct_tables.extend(bindings.tables.keys().copied());
@@ -375,6 +456,7 @@ pub(crate) fn plan_statement_with_mode(
             direct_tables.push(insert.table_id);
         }
     }
+    let trigger_stamps = stmt.trigger_stamps().to_vec();
     let mut stamps = Vec::new();
     let mut view_stamps = Vec::new();
     let mut index_stamps = Vec::new();
@@ -390,6 +472,7 @@ pub(crate) fn plan_statement_with_mode(
         plan,
         schema_stamps: stamps,
         ordinary_stamps,
+        trigger_stamps,
         direct_tables,
         view_stamps,
         index_stamps,
@@ -435,12 +518,50 @@ fn plan_stmt_inner(
         BoundStatement::Insert(ins) => {
             plan_insert(db, ins, optimize_enabled, stamps, view_stamps, index_stamps)
         }
-        BoundStatement::Update(upd) => {
-            plan_update(db, upd, optimize_enabled, stamps, view_stamps, index_stamps)
-        }
+        BoundStatement::Update(upd) => plan_update(
+            db,
+            upd,
+            &mut [],
+            optimize_enabled,
+            stamps,
+            view_stamps,
+            index_stamps,
+        ),
         BoundStatement::Delete(del) => {
             plan_delete(db, del, optimize_enabled, stamps, view_stamps, index_stamps)
         }
+        BoundStatement::ViewWrite(write) => plan_view_write(
+            db,
+            *write,
+            optimize_enabled,
+            stamps,
+            view_stamps,
+            index_stamps,
+        ),
+        BoundStatement::CreateTrigger {
+            view_id,
+            view,
+            trigger,
+        } => {
+            for action in &trigger.actions {
+                push_stamp(stamps, action.table_id, action.schema_version);
+            }
+            Ok(PhysicalPlan::CreateTrigger {
+                view_id,
+                view,
+                trigger,
+            })
+        }
+        BoundStatement::DropTrigger {
+            view,
+            name,
+            if_exists,
+        } => Ok(PhysicalPlan::DropTrigger {
+            view,
+            name,
+            if_exists,
+        }),
+        BoundStatement::ShowTriggers { view } => Ok(PhysicalPlan::ShowTriggers { view }),
         BoundStatement::Merge(merge) => {
             push_stamp(stamps, merge.table_id, merge.schema.version);
             let raw = lower_query(&merge.query)?;
@@ -3679,20 +3800,11 @@ fn plan_insert(
             returning: ins.returning,
         }),
         BoundInsertSource::Query(q) => {
-            let raw = lower_query(&q)?;
-            collect_graph_stamps(&raw, stamps, view_stamps);
-            let graph = if optimize_enabled {
-                opt::optimize(raw, db)?
-            } else {
-                opt::decorrelate_only(raw)?
-            };
-            collect_graph_stamps(&graph, stamps, view_stamps);
-            let mut plan =
-                lower_graph_to_pipeline_plan(db, &graph, optimize_enabled, index_stamps)?;
             // `execute_insert_or_upsert_row` assigns `RowId`s in the order the source rows are
             // produced, so a parallel source scan would make the persisted `RowId`s (and any
             // later unordered scan of the target) race-dependent.
-            plan.serial = true;
+            let plan =
+                plan_serial_query(db, &q, optimize_enabled, stamps, view_stamps, index_stamps)?;
             Ok(PhysicalPlan::InsertSelect {
                 table_id: ins.table_id,
                 table_name: ins.table_name,
@@ -3706,9 +3818,121 @@ fn plan_insert(
     }
 }
 
+/// Plan a query whose rows a write consumes in the order they are produced.
+fn plan_serial_query(
+    db: &SessionCatalog<'_>,
+    query: &BoundQuery,
+    optimize_enabled: bool,
+    stamps: &mut Vec<(TableId, u32)>,
+    view_stamps: &mut Vec<(String, u64)>,
+    index_stamps: &mut Vec<(IndexId, TableId)>,
+) -> Result<PipelinePlan> {
+    let raw = lower_query(query)?;
+    collect_graph_stamps(&raw, stamps, view_stamps);
+    let graph = if optimize_enabled {
+        opt::optimize(raw, db)?
+    } else {
+        opt::decorrelate_only(raw)?
+    };
+    collect_graph_stamps(&graph, stamps, view_stamps);
+    let mut plan = lower_graph_to_pipeline_plan(db, &graph, optimize_enabled, index_stamps)?;
+    plan.serial = true;
+    Ok(plan)
+}
+
+fn plan_view_write(
+    db: &SessionCatalog<'_>,
+    write: BoundViewWrite,
+    optimize_enabled: bool,
+    stamps: &mut Vec<(TableId, u32)>,
+    view_stamps: &mut Vec<(String, u64)>,
+    index_stamps: &mut Vec<(IndexId, TableId)>,
+) -> Result<PhysicalPlan> {
+    let route = match write.route {
+        BoundViewRoute::Automatic {
+            table,
+            mut checks,
+            statement,
+        } => {
+            let plan = match *statement {
+                BoundStatement::Update(upd) => plan_update(
+                    db,
+                    upd,
+                    &mut checks,
+                    optimize_enabled,
+                    stamps,
+                    view_stamps,
+                    index_stamps,
+                )?,
+                other => plan_stmt_inner(
+                    db,
+                    other,
+                    optimize_enabled,
+                    stamps,
+                    view_stamps,
+                    index_stamps,
+                )?,
+            };
+            ViewRoutePlan::Automatic {
+                table,
+                checks,
+                plan: Box::new(plan),
+            }
+        }
+        BoundViewRoute::Trigger(trigger) => {
+            let mut plan_query = |q: &BoundQuery| {
+                plan_serial_query(db, q, optimize_enabled, stamps, view_stamps, index_stamps)
+                    .map(Box::new)
+            };
+            let input = match trigger.input {
+                BoundTriggerInput::Insert { source, mapping } => match source {
+                    BoundInsertSource::Values(rows) => TriggerInputPlan::Values { rows, mapping },
+                    BoundInsertSource::Query(q) => TriggerInputPlan::Query {
+                        plan: plan_query(&q)?,
+                        mapping,
+                    },
+                },
+                BoundTriggerInput::Update { query, assignments } => TriggerInputPlan::Update {
+                    plan: plan_query(&query)?,
+                    assignments,
+                },
+                BoundTriggerInput::Delete { query } => TriggerInputPlan::Delete {
+                    plan: plan_query(&query)?,
+                },
+            };
+            let mut actions = Vec::with_capacity(trigger.actions.len());
+            for action in trigger.actions {
+                actions.push(plan_stmt_inner(
+                    db,
+                    action,
+                    optimize_enabled,
+                    stamps,
+                    view_stamps,
+                    index_stamps,
+                )?);
+            }
+            ViewRoutePlan::Trigger(TriggerPlan {
+                trigger: trigger.trigger,
+                columns: trigger.columns,
+                input,
+                condition: trigger.condition,
+                actions,
+                returning: trigger.returning,
+            })
+        }
+    };
+    Ok(PhysicalPlan::ViewWrite(Box::new(ViewWritePlan {
+        view: write.view,
+        event: write.event,
+        route,
+    })))
+}
+
+/// `checks` are remapped from table columns to the slots of the planned scan.
 fn plan_update(
     db: &SessionCatalog<'_>,
     upd: BoundUpdate,
+    checks: &mut [ViewCheck],
     optimize_enabled: bool,
     stamps: &mut Vec<(TableId, u32)>,
     view_stamps: &mut Vec<(String, u64)>,
@@ -3718,7 +3942,8 @@ fn plan_update(
         BoundUpdate::Single(upd) => {
             push_stamp(stamps, upd.table_id, upd.schema.version);
             let row_id_slot = upd.relation.user_col_count;
-            if let Some(ref filter) = upd.filter
+            if checks.is_empty()
+                && let Some(ref filter) = upd.filter
                 && let Some((row_id_expr, residual)) =
                     extract_row_id_point_lookup(filter, row_id_slot)
             {
@@ -3734,8 +3959,15 @@ fn plan_update(
             }
 
             let row_id_slot = upd.relation.user_col_count;
-            let exprs = upd.assignments.iter().map(|(_, rhs)| rhs);
+            let exprs = upd
+                .assignments
+                .iter()
+                .map(|(_, rhs)| rhs)
+                .chain(checks.iter().map(|c| &c.predicate));
             let layout = DmlRowLayout::new(row_id_slot, exprs, upd.returning.as_ref());
+            for check in checks {
+                check.predicate = layout.remap(&check.predicate)?;
+            }
             let scan = build_mapped_scan_for_dml(
                 db,
                 &upd.relation,
@@ -4322,6 +4554,62 @@ fn has_no_col_refs(expr: &BoundExpr) -> bool {
 // EXPLAIN Formatting
 // =========================================================================
 
+impl ViewWritePlan {
+    fn fmt_explain(&self, out: &mut String, indent: usize) {
+        let pad = "  ".repeat(indent);
+        let (view, event) = (&self.view, self.event.name());
+        let (condition, input, actions) = match &self.route {
+            ViewRoutePlan::Automatic {
+                table,
+                checks,
+                plan,
+            } => {
+                let _ = writeln!(
+                    out,
+                    "{pad}ViewWrite [view={view}, event={event}, route=automatic, table={table}]"
+                );
+                for check in checks {
+                    let _ = writeln!(
+                        out,
+                        "{pad}  Check [view={}, filter={}]",
+                        check.view, check.predicate
+                    );
+                }
+                return plan.fmt_explain(out, indent + 1);
+            }
+            ViewRoutePlan::Trigger(t) => {
+                let _ = writeln!(
+                    out,
+                    "{pad}ViewWrite [view={view}, event={event}, route=trigger, trigger={}]",
+                    t.trigger
+                );
+                (&t.condition, &t.input, &t.actions)
+            }
+        };
+        if let Some(condition) = condition {
+            let _ = writeln!(out, "{pad}  When [{condition}]");
+        }
+        match input {
+            TriggerInputPlan::Values { rows, .. } => {
+                let _ = writeln!(out, "{pad}  Rows [values={}]", rows.len());
+            }
+            TriggerInputPlan::Query { plan, .. }
+            | TriggerInputPlan::Update { plan, .. }
+            | TriggerInputPlan::Delete { plan } => {
+                let _ = writeln!(out, "{pad}  Rows");
+                plan.fmt_explain(out, indent + 2);
+            }
+        }
+        for (i, action) in actions.iter().enumerate() {
+            if !out.ends_with('\n') {
+                out.push('\n');
+            }
+            let _ = writeln!(out, "{pad}  Action {}", i + 1);
+            action.fmt_explain(out, indent + 2);
+        }
+    }
+}
+
 impl PhysicalPlan {
     /// Format a human-readable tree for `EXPLAIN <statement>`.
     pub fn explain(&self) -> String {
@@ -4569,6 +4857,22 @@ impl PhysicalPlan {
             PhysicalPlan::CreateView { entry, .. } => {
                 let _ = write!(out, "{pad}CreateView [view={}]", entry.name);
             }
+            PhysicalPlan::CreateTrigger { view, trigger, .. } => {
+                let _ = write!(
+                    out,
+                    "{pad}CreateTrigger [trigger={}, view={view}, event={}, actions={}]",
+                    trigger.name,
+                    trigger.event.name(),
+                    trigger.actions.len()
+                );
+            }
+            PhysicalPlan::DropTrigger { view, name, .. } => {
+                let _ = write!(out, "{pad}DropTrigger [trigger={name}, view={view}]");
+            }
+            PhysicalPlan::ShowTriggers { view } => {
+                let _ = write!(out, "{pad}ShowTriggers [view={view:?}]");
+            }
+            PhysicalPlan::ViewWrite(write) => write.fmt_explain(out, indent),
             PhysicalPlan::DropView { name, .. } => {
                 let _ = write!(out, "{pad}DropView [view={name}]");
             }

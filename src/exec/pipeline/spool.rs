@@ -28,7 +28,7 @@ use crate::exec::spill::{
 };
 use crate::exec::vec_expr::VecExpr;
 use crate::sql::types::append_record_batch_rows;
-use crate::types::{DataType, Value};
+use crate::types::{DataType, Value, row_bytes};
 
 // =========================================================================
 // SpoolBuffer, CteSpoolSink & SpoolSource
@@ -1354,7 +1354,11 @@ impl PipelineSink for ResultSink {
 }
 
 /// Convert each final SQL batch to owned values so output rows do not pin spill buffers.
-pub(crate) struct RowResultSink(pub Arc<Mutex<Vec<Vec<Value>>>>);
+pub(crate) struct RowResultSink {
+    pub rows: Arc<Mutex<Vec<Vec<Value>>>>,
+    /// Pays for the rows, if the statement keeps an account of them.
+    pub memory: Option<Arc<Mutex<MemoryReservation>>>,
+}
 
 impl PipelineSink for RowResultSink {
     type LocalState = Vec<Vec<Value>>;
@@ -1369,13 +1373,18 @@ impl PipelineSink for RowResultSink {
         local: &mut Self::LocalState,
         _ctx: &ExecContext<'_>,
     ) -> Result<bool> {
+        let before = local.len();
         append_record_batch_rows(&batch.batch, local)?;
+        if let Some(memory) = &self.memory {
+            let bytes = local[before..].iter().map(row_bytes).sum();
+            memory.lock().unwrap().try_grow(bytes)?;
+        }
         Ok(true)
     }
 
     fn combine(&self, mut local: Self::LocalState, _ctx: &ExecContext<'_>) -> Result<()> {
         if !local.is_empty() {
-            self.0.lock().unwrap().append(&mut local);
+            self.rows.lock().unwrap().append(&mut local);
         }
         Ok(())
     }

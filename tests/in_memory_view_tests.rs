@@ -676,3 +676,50 @@ fn truncate_and_add_column_keep_views_correct() {
     }
     close(s);
 }
+
+#[test]
+fn writes_through_ordinary_views_maintain_views_that_stay_read_only() {
+    let dir = TestDir::new("view_writes");
+    let mut s = setup(&dir);
+    s.execute_batch(&format!(
+        "CREATE MATERIALIZED VIEW a IN MEMORY AS {TOTALS};
+         CREATE MATERIALIZED VIEW b IN MEMORY REFRESH ASYNC AS {TOTALS};
+         CREATE VIEW plain AS SELECT id AS k, g FROM t WHERE g < 100 WITH CHECK OPTION;
+         CREATE VIEW fired AS SELECT g, COUNT(*) AS n FROM t GROUP BY g;
+         CREATE TRIGGER drop_group INSTEAD OF DELETE ON fired FOR EACH ROW BEGIN
+             DELETE FROM t WHERE g = OLD.g;
+             INSERT INTO t VALUES (OLD.g + 1000, 1);
+         END;"
+    ))
+    .unwrap();
+    for sql in [
+        "INSERT INTO plain VALUES (4, 10), (5, 30)",
+        "UPDATE plain SET g = g + 1 WHERE k <= 2",
+        "DELETE FROM fired WHERE n = 2",
+        "DELETE FROM plain WHERE k = 2",
+    ] {
+        assert!(s.execute("UPDATE plain SET g = 100").is_err());
+        s.execute(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+        let head = s.db().latest_commit_ts();
+        for view in ["a", "b"] {
+            assert!(s.db().wait_for_view_commit_ts(view, head, None).unwrap());
+            let shown = rows(&mut s, &format!("SELECT * FROM {view}"));
+            assert_eq!(shown, rows(&mut s, TOTALS), "{view} after {sql}");
+        }
+    }
+    for sql in [
+        "INSERT INTO a SELECT * FROM a",
+        "UPDATE a SET g = 1",
+        "DELETE FROM b",
+        "CREATE TRIGGER no INSTEAD OF DELETE ON a FOR EACH ROW BEGIN DELETE FROM t; END",
+        "DROP TRIGGER IF EXISTS no ON b",
+        "SHOW TRIGGERS ON a",
+    ] {
+        let err = error(&mut s, sql);
+        assert!(
+            matches!(err, Error::SqlPlan(_) | Error::TableNotFound(_)),
+            "{sql}: {err:?}"
+        );
+    }
+    close(s);
+}

@@ -393,6 +393,19 @@ pub(super) fn check_ast_query_budget(root: &ast::Query) -> Result<()> {
 ///
 /// Flat chains of the same `AND` / `OR` operator do not increment nesting depth (they are
 /// unwound iteratively and folded into balanced trees), while all other nesting increments depth.
+/// The limits of [`check_ast_expr_budget`] for an expression put together by the binder.
+pub(super) fn check_expr_size(nodes: usize, depth: usize) -> Result<()> {
+    if nodes > MAX_EXPR_NODES {
+        return Err(Error::SqlPlan(
+            "expression complexity limit exceeded".into(),
+        ));
+    }
+    if depth > MAX_EXPR_DEPTH {
+        return Err(Error::SqlPlan("expression nesting too deep".into()));
+    }
+    Ok(())
+}
+
 pub(super) fn check_ast_expr_budget(root: &AstExpr) -> Result<()> {
     let mut stack: Vec<(&AstExpr, usize)> = vec![(root, 0)];
     let mut node_count: usize = 0;

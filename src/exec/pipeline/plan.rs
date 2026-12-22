@@ -40,6 +40,7 @@ use crate::exec::pipeline::window::{VecWindowFunc, WindowSink};
 use crate::exec::pipeline::{
     BoxedOp, BoxedSink, BoxedSource, ExecContext, PipelineSink, PipelineSource, VectorizedOp,
 };
+use crate::exec::spill::MemoryReservation;
 use crate::exec::telemetry::{AnalyzeTelemetry, RecursiveTelemetry, StageKey, StageTelemetry};
 use crate::exec::vec_expr::VecExpr;
 use crate::sql::binder::{JoinKind, TableFuncKind};
@@ -2424,12 +2425,25 @@ pub fn execute_pipeline_plan(plan: &PipelinePlan, ctx: &ExecContext<'_>) -> Resu
     Ok(out_buf.take_batches())
 }
 
+///
+/// The rows are charged to `memory` if there is one. After an error they are not.
 pub(crate) fn execute_pipeline_plan_to_rows(
     plan: &PipelinePlan,
     ctx: &ExecContext<'_>,
+    memory: Option<&mut MemoryReservation>,
 ) -> Result<Vec<Vec<Value>>> {
     let rows = Arc::new(Mutex::new(Vec::new()));
-    execute_pipeline_plan_with_sink(plan, ctx, BoxedSink::new(RowResultSink(Arc::clone(&rows))))?;
+    let charged = memory
+        .as_ref()
+        .map(|m| Arc::new(Mutex::new(m.sibling(m.label()))));
+    let sink = RowResultSink {
+        rows: Arc::clone(&rows),
+        memory: charged.clone(),
+    };
+    execute_pipeline_plan_with_sink(plan, ctx, BoxedSink::new(sink))?;
+    if let (Some(memory), Some(charged)) = (memory, charged) {
+        memory.absorb(&mut charged.lock().unwrap());
+    }
     Ok(std::mem::take(&mut *rows.lock().unwrap()))
 }
 

@@ -515,6 +515,7 @@ Every `PreparedStatement` ([`planner.rs`](../src/sql/planner.rs)) records the fo
 | `plan_settings_stamp: u64` | `SqlSession::prepare` snapshots the session's planner settings stamp | Changing the effective `multiway_join` setting advances the stamp. |
 | `schema_stamps: Vec<(TableId, u32)>` | `collect_graph_stamps` (on **both** raw and optimized `PlanGraph`s so even constant-folded/eliminated scans stay guarded) and DML/DDL planners | Table is dropped or altered (`ALTER TABLE ADD COLUMN` increments `schema.version`). |
 | `ordinary_stamps: Vec<(String, ViewId)>` | Direct ordinary view references captured during binding | Dropping or recreating a named view invalidates the plan. Dependency checks prevent replacing a nested view while its parent exists. |
+| `trigger_stamps: Vec<TriggerStamp>` | A write to an ordinary view: every view on an automatic path, or the view whose trigger runs | A trigger for the same event was created or dropped on one of those views, even if the state is the same again. The catalog counts these changes per view and event in memory. |
 | `view_stamps: Vec<(String, u64)>` | `collect_graph_stamps` (`RelNode::ViewScan`) | Referenced materialized view is dropped or replaced with a new `registration_id`. |
 | `index_stamps: Vec<(IndexId, TableId)>` | `IndexScan`, `IndexNestedLoopJoin`, `dml_index_candidates`, `ON CONFLICT` index target | Referenced secondary index is dropped (or its `table_id` mismatches). |
 
@@ -547,6 +548,17 @@ fn run_prepared_example(db: Arc<Database>) -> fdb::Result<()> {
     Ok(())
 }
 ```
+
+### Writes to Ordinary Views
+
+[`view_dml.rs`](../src/sql/binder/view_dml.rs) binds an `INSERT`, `UPDATE` or `DELETE` whose target is an ordinary view into `BoundStatement::ViewWrite`. The statement is bound against the published columns of the view and then takes one of two routes, which the plan fixes.
+
+- **Automatic.** `ViewMapping` walks the expanded definition from the view to its table. `expand_view` marks each derived relation with the view it came from, so a view reference differs from an equivalent subquery. Clauses that the bound query no longer shows, such as `LIMIT ALL`, are found in the stored text. Assignments, predicates and `RETURNING` are composed through the projections into expressions over table columns, within the usual expression limits. The result is an ordinary table statement, so index selection works as for direct DML. `ViewCheck` predicates hold the filters of the check options, innermost first.
+- **Trigger.** [`trigger.rs`](../src/sql/binder/trigger.rs) binds the stored condition and actions. `OLD` and `NEW` fields become `BoundExpr::Transition` slots, which read the row image that the executor passes in place of the statement parameters. Each action is planned once per statement.
+
+[`view_write.rs`](../src/sql/view_write.rs) runs both. It collects all source rows, evaluates checks or builds the images, and only then writes. One reservation tree pays for candidates, images, actions and results, and is released on every exit.
+
+`StatementScanner` decides where a statement ends, for scripts, the REPL and the trigger parser alike. It recognizes `BEGIN` and `END` of a trigger body only at the start of an action, so `CASE ... END` cannot close it. A malformed trigger extends too far instead of releasing its actions as separate statements.
 
 ### Execution Lifecycle (`src/sql/executor.rs`)
 

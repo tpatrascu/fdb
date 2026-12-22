@@ -10,6 +10,7 @@ use arrow_array::RecordBatch;
 use arrow_schema::{Field, Schema, SchemaRef};
 
 use super::temp_store::{SessionCatalog, SessionTempStore, TempTxnJournal};
+use super::view_write::{ViewGuard, execute_view_write, insert_checked_rows};
 use crate::cdc::{CdcCaptureMode, CdcConfig, CdcRecordingScope, CdcRetentionOverride};
 use crate::db::{Database, OwnedTransaction};
 use crate::dbsp::usage::ViewUses;
@@ -20,7 +21,7 @@ use crate::exec::pipeline::plan::{
     PipelinePlan, execute_pipeline_plan_to_rows, open_pipeline_plan_stream,
 };
 use crate::exec::pipeline::{ExecContext, PipelineBatchIter};
-use crate::exec::spill::MemoryManager;
+use crate::exec::spill::{MemoryManager, MemoryReservation};
 use crate::exec::telemetry::{ExecutionProgress, RecursionProgress};
 use crate::exec::{AtomicExecutionStats, ExecutionConfig, ExecutionStats};
 use crate::sql::SqlResult;
@@ -810,7 +811,8 @@ fn execute_plan_inner(
             // partial table and no read transaction overlaps with table creation DDL.
             let (raw_rows, stats) = {
                 let guard = ReadOnlyGuard::new(begin_session_txn(db, temp));
-                let res = run_pipeline_to_rows(db, guard.require_txn()?, settings, plan, params);
+                let res =
+                    run_pipeline_to_rows(db, guard.require_txn()?, settings, plan, params, None);
                 let pair = res?;
                 guard.finish()?;
                 pair
@@ -1381,6 +1383,53 @@ fn execute_plan_inner(
                 tag: "DROP VIEW".into(),
             })
         }
+        PhysicalPlan::CreateTrigger {
+            view_id,
+            view,
+            trigger,
+        } => {
+            ensure_no_open_txn(active_txn, "CREATE TRIGGER")?;
+            db.create_view_trigger(*view_id, view, (**trigger).clone())?;
+            Ok(SqlResult::CommandOk {
+                tag: "CREATE TRIGGER".into(),
+            })
+        }
+        PhysicalPlan::DropTrigger {
+            view,
+            name,
+            if_exists,
+        } => {
+            ensure_no_open_txn(active_txn, "DROP TRIGGER")?;
+            require_ordinary_view(&catalog, view, *if_exists)?;
+            if !db.drop_view_trigger(view, name)? && !*if_exists {
+                return Err(Error::SqlPlan(format!(
+                    "trigger '{name}' on view '{view}' not found"
+                )));
+            }
+            Ok(SqlResult::CommandOk {
+                tag: "DROP TRIGGER".into(),
+            })
+        }
+        PhysicalPlan::ShowTriggers { view } => {
+            if let Some(view) = view {
+                require_ordinary_view(&catalog, view, false)?;
+            }
+            let rows = db
+                .view_triggers(view.as_deref())
+                .into_iter()
+                .map(|(view, name, event)| {
+                    [view, name, event.name().into(), "INSTEAD OF".into()]
+                        .map(Value::VarChar)
+                        .to_vec()
+                })
+                .collect();
+            Ok(SqlResult::Query {
+                columns: ["view_name", "trigger_name", "event", "timing"]
+                    .map(|name| ColumnMeta::new(name, DataType::VarChar, false))
+                    .to_vec(),
+                rows,
+            })
+        }
         PhysicalPlan::CreateMaterializedView {
             name,
             sql_definition,
@@ -1488,14 +1537,16 @@ fn execute_plan_inner(
         | PhysicalPlan::PointDelete { .. }
         | PhysicalPlan::ScanDelete { .. }
         | PhysicalPlan::JoinDelete { .. }
-        | PhysicalPlan::Merge { .. } => {
+        | PhysicalPlan::Merge { .. }
+        | PhysicalPlan::ViewWrite(_) => {
             if let Some(txn) = active_txn.as_mut() {
                 txn.write_statement(|txn| {
-                    execute_write_plan(db, txn, settings, plan, params, last_stats)
+                    execute_write_plan(db, txn, settings, plan, params, last_stats, None)
                 })
             } else {
                 let mut txn = begin_session_txn(db, temp);
-                let res = execute_write_plan(db, &mut txn, settings, plan, params, last_stats);
+                let res =
+                    execute_write_plan(db, &mut txn, settings, plan, params, last_stats, None);
                 match res {
                     Ok(result) => {
                         let commit_stats = AtomicExecutionStats::default();
@@ -1832,17 +1883,21 @@ fn explain_analyze(
     Ok(text)
 }
 
-fn run_pipeline_to_rows(
+pub(super) fn run_pipeline_to_rows(
     db: &Database,
     txn: &OwnedTransaction,
     settings: &SessionSettings,
     plan: &PipelinePlan,
     params: &[Value],
+    rows_memory: Option<&mut MemoryReservation>,
 ) -> Result<(Vec<Vec<Value>>, ExecutionStats)> {
     let stats = AtomicExecutionStats::default();
     let cancelled = AtomicBool::new(false);
     let exec_config = settings.effective_exec_config(&db.config().exec);
-    let memory = settings.effective_memory_manager(db.memory_manager(), &db.config().exec);
+    let memory = rows_memory.as_ref().map_or_else(
+        || settings.effective_memory_manager(db.memory_manager(), &db.config().exec),
+        |m| Arc::clone(m.manager()),
+    );
     let query_id = db.spill_manager().alloc_query_id();
     let ctx = ExecContext::new_with_session(
         db,
@@ -1855,7 +1910,7 @@ fn run_pipeline_to_rows(
         memory,
         settings.exec_settings(),
     );
-    let rows = execute_pipeline_plan_to_rows(plan, &ctx)?;
+    let rows = execute_pipeline_plan_to_rows(plan, &ctx, rows_memory)?;
     Ok((rows, stats.snapshot()))
 }
 
@@ -1867,6 +1922,17 @@ fn apply_retention_updates(ov: &mut CdcRetentionOverride, updates: &[BoundRetent
             BoundRetentionFieldUpdate::MaxRetentionBytes(v) => ov.max_retention_bytes = v,
         }
     }
+}
+
+/// Fail if `name` is another kind of relation, or nothing at all unless that is `missing_ok`.
+fn require_ordinary_view(catalog: &SessionCatalog<'_>, name: &str, missing_ok: bool) -> Result<()> {
+    if catalog.table_exists(name) || catalog.get_view(name).is_some() {
+        return Err(Error::SqlPlan(format!("'{name}' is not an ordinary view")));
+    }
+    if !missing_ok && catalog.ordinary_view_id(name).is_none() {
+        return Err(Error::SqlPlan(format!("view '{name}' not found")));
+    }
+    Ok(())
 }
 
 fn ensure_no_open_txn(active_txn: &Option<OwnedTransaction>, op: &str) -> Result<()> {
@@ -2071,7 +2137,7 @@ fn execute_read_plan(
             plan,
             output_columns,
         } => {
-            let (rows, stats) = run_pipeline_to_rows(db, txn, settings, plan, params)?;
+            let (rows, stats) = run_pipeline_to_rows(db, txn, settings, plan, params, None)?;
             *last_stats = stats;
             Ok(SqlResult::Query {
                 columns: output_columns.clone(),
@@ -2082,15 +2148,19 @@ fn execute_read_plan(
     }
 }
 
-fn execute_write_plan(
+pub(super) fn execute_write_plan(
     db: &Database,
     txn: &mut OwnedTransaction,
     settings: &SessionSettings,
     plan: &PhysicalPlan,
     params: &[Value],
     last_stats: &mut ExecutionStats,
+    mut view: Option<&mut ViewGuard<'_>>,
 ) -> Result<SqlResult> {
     match plan {
+        PhysicalPlan::ViewWrite(write) => {
+            execute_view_write(db, txn, settings, write, params, last_stats)
+        }
         PhysicalPlan::ValuesInsert {
             table_id,
             schema,
@@ -2100,6 +2170,21 @@ fn execute_write_plan(
             returning,
             ..
         } => {
+            if let Some(view) = view {
+                let sources = rows
+                    .iter()
+                    .map(|row| row.iter().map(|e| eval_expr(e, &[], params)).collect());
+                return insert_checked_rows(
+                    txn,
+                    *table_id,
+                    schema,
+                    col_mapping,
+                    sources,
+                    returning.as_ref(),
+                    params,
+                    view,
+                );
+            }
             let mut affected = 0u64;
             let mut ret_rows = Vec::new();
             let mut updated_in_stmt = HashSet::new();
@@ -2134,8 +2219,21 @@ fn execute_write_plan(
             ..
         } => {
             // Materialize SELECT first so `INSERT INTO t SELECT * FROM t` never loops forever.
-            let (src_rows, stats) = run_pipeline_to_rows(db, txn, settings, plan, params)?;
+            let memory = view.as_deref_mut().map(|v| &mut v.memory);
+            let (src_rows, stats) = run_pipeline_to_rows(db, txn, settings, plan, params, memory)?;
             *last_stats = stats;
+            if let Some(view) = view {
+                return insert_checked_rows(
+                    txn,
+                    *table_id,
+                    schema,
+                    col_mapping,
+                    src_rows.into_iter().map(Ok),
+                    returning.as_ref(),
+                    params,
+                    view,
+                );
+            }
             let mut affected = 0u64;
             let mut ret_rows = Vec::new();
             let mut updated_in_stmt = HashSet::new();
@@ -2207,7 +2305,8 @@ fn execute_write_plan(
             ..
         } => {
             // Collect all matched rows first (Halloween-problem protection & releases smo_lock before writing).
-            let (matched, stats) = run_pipeline_to_rows(db, txn, settings, scan, params)?;
+            let memory = view.as_deref_mut().map(|v| &mut v.memory);
+            let (matched, stats) = run_pipeline_to_rows(db, txn, settings, scan, params, memory)?;
             *last_stats = stats;
             let mut planned_updates = Vec::with_capacity(matched.len());
             for mut row in matched {
@@ -2220,6 +2319,10 @@ fn execute_write_plan(
                         row[slot] = val.clone();
                     }
                 }
+                if let Some(view) = &mut view {
+                    view.check(&row)?;
+                    view.charge(updates.iter().map(|(_, value)| value))?;
+                }
                 planned_updates.push((row_id, updates, row));
             }
 
@@ -2229,7 +2332,11 @@ fn execute_write_plan(
                 if txn.update(*table_id, row_id, &updates)? {
                     updated_count += 1;
                     if let Some(ret) = returning {
-                        ret_rows.push(eval_returning_row(ret, new_vals, row_id, params)?);
+                        let out = eval_returning_row(ret, new_vals, row_id, params)?;
+                        if let Some(view) = &mut view {
+                            view.charge(&out)?;
+                        }
+                        ret_rows.push(out);
                     }
                 }
             }
@@ -2245,7 +2352,7 @@ fn execute_write_plan(
             plan,
             ..
         } => {
-            let (matched, stats) = run_pipeline_to_rows(db, txn, settings, plan, params)?;
+            let (matched, stats) = run_pipeline_to_rows(db, txn, settings, plan, params, None)?;
             *last_stats = stats;
             let expected_width = 1 + assign_cols.len() + ret_ref_cols.len();
             let mut seen_rids = HashSet::with_capacity(matched.len());
@@ -2358,7 +2465,8 @@ fn execute_write_plan(
             cols,
             ..
         } => {
-            let (matched, stats) = run_pipeline_to_rows(db, txn, settings, scan, params)?;
+            let memory = view.as_deref_mut().map(|v| &mut v.memory);
+            let (matched, stats) = run_pipeline_to_rows(db, txn, settings, scan, params, memory)?;
             *last_stats = stats;
             let mut deleted_count = 0u64;
             let mut ret_rows = Vec::new();
@@ -2368,7 +2476,11 @@ fn execute_write_plan(
                     deleted_count += 1;
                     if let Some(ret) = returning {
                         row.truncate(cols.len());
-                        ret_rows.push(eval_returning_row(ret, row, row_id, params)?);
+                        let out = eval_returning_row(ret, row, row_id, params)?;
+                        if let Some(view) = &mut view {
+                            view.charge(&out)?;
+                        }
+                        ret_rows.push(out);
                     }
                 }
             }
@@ -2380,7 +2492,7 @@ fn execute_write_plan(
             plan,
             ..
         } => {
-            let (matched, stats) = run_pipeline_to_rows(db, txn, settings, plan, params)?;
+            let (matched, stats) = run_pipeline_to_rows(db, txn, settings, plan, params, None)?;
             *last_stats = stats;
             let mut seen_rids = HashSet::with_capacity(matched.len());
             let mut deleted_count = 0u64;
@@ -2422,7 +2534,7 @@ fn execute_write_plan(
             }
         }
         PhysicalPlan::Merge { merge, plan } => {
-            let (rows, stats) = run_pipeline_to_rows(db, txn, settings, plan, params)?;
+            let (rows, stats) = run_pipeline_to_rows(db, txn, settings, plan, params, None)?;
             *last_stats = stats;
             execute_merge(txn, merge, rows, params)
         }
@@ -2684,7 +2796,7 @@ fn dml_scan_row_id(full_row: &[Value], n_user: usize) -> Result<RowId> {
     }
 }
 
-fn finish_dml_result(
+pub(super) fn finish_dml_result(
     rows_affected: u64,
     returning: Option<&BoundReturning>,
     ret_rows: Vec<Vec<Value>>,
@@ -2699,7 +2811,7 @@ fn finish_dml_result(
     }
 }
 
-fn build_insert_row(
+pub(super) fn build_insert_row(
     schema: &TableSchema,
     col_mapping: &[Option<usize>],
     src_values: &[Value],
@@ -2733,7 +2845,7 @@ fn eval_assignments(
     Ok(updates)
 }
 
-fn eval_returning_row(
+pub(super) fn eval_returning_row(
     ret: &BoundReturning,
     mut user_values: Vec<Value>,
     row_id: RowId,

@@ -1,5 +1,18 @@
 //! Ordinary views live entirely in the catalog. Only DDL writes their definitions.
 use super::*;
+use crate::page::meta::{TriggerEvent, ViewCheckOption, ViewTrigger};
+use crate::sql::binder::TriggerStamp;
+
+/// How often a trigger was created or dropped on one view, for each event. Prepared statements
+/// compare it, and cannot outlive the database handle, so it is not stored.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct TriggerGenerations([u64; 3]);
+
+impl TriggerGenerations {
+    pub(crate) fn of(self, event: TriggerEvent) -> u64 {
+        self.0[event as usize]
+    }
+}
 
 impl Database {
     pub(crate) fn ordinary_view(&self, name: &str) -> Option<OrdinaryViewEntry> {
@@ -20,6 +33,60 @@ impl Database {
             .iter()
             .find(|v| v.name == name)
             .map(|v| v.view_id)
+    }
+
+    /// A view and the generations of the triggers it has at the same moment.
+    pub(crate) fn ordinary_view_state(
+        &self,
+        id: ViewId,
+    ) -> Option<(OrdinaryViewEntry, TriggerGenerations)> {
+        let catalog = self.catalog.read().unwrap();
+        let entry = catalog.ordinary_views.iter().find(|v| v.view_id == id)?;
+        let generations = catalog.trigger_generations.get(&id).copied();
+        Some((entry.clone(), generations.unwrap_or_default()))
+    }
+
+    /// Fail if a trigger was created or dropped since `stamps` were taken, or a view is gone.
+    pub(crate) fn validate_trigger_stamps(&self, stamps: &[TriggerStamp]) -> Result<()> {
+        if stamps.is_empty() {
+            return Ok(());
+        }
+        let catalog = self.catalog.read().unwrap();
+        for stamp in stamps {
+            let Some(view) = catalog
+                .ordinary_views
+                .iter()
+                .find(|v| v.view_id == stamp.view)
+            else {
+                return Err(Error::SqlExec(
+                    "prepared statement invalidated: a view it writes through was dropped".into(),
+                ));
+            };
+            let now = catalog.trigger_generations.get(&stamp.view);
+            if now.copied().unwrap_or_default().of(stamp.event) != stamp.generation {
+                return Err(Error::SqlExec(format!(
+                    "prepared statement invalidated: {} triggers of view '{}' changed",
+                    stamp.event.name(),
+                    view.name
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// `(view, trigger, event)` ordered by view and trigger name.
+    pub(crate) fn view_triggers(&self, view: Option<&str>) -> Vec<(String, String, TriggerEvent)> {
+        let mut triggers: Vec<_> = self
+            .catalog
+            .read()
+            .unwrap()
+            .ordinary_views
+            .iter()
+            .filter(|v| view.is_none_or(|name| v.name == name))
+            .flat_map(|v| (v.triggers.iter()).map(|t| (v.name.clone(), t.name.clone(), t.event)))
+            .collect();
+        triggers.sort();
+        triggers
     }
 
     pub(crate) fn ordinary_view_names(&self) -> Vec<String> {
@@ -95,7 +162,84 @@ impl Database {
             catalog.ordinary_views.clone()
         };
         entries.push(entry);
-        self.publish_ordinary_views(entries)
+        self.publish_ordinary_views(entries, None)
+    }
+
+    pub(crate) fn create_view_trigger(
+        &self,
+        view_id: ViewId,
+        view: &str,
+        trigger: ViewTrigger,
+    ) -> Result<()> {
+        let _checkpoint = self.checkpoint_gate.read().unwrap();
+        let _order = self.commit_ddl_gate.write().unwrap();
+        let _persist = self.catalog_persist_lock.lock().unwrap();
+        let mut entries = self.catalog.read().unwrap().ordinary_views.clone();
+        let Some(pos) = entries.iter().position(|v| v.view_id == view_id) else {
+            return Err(Error::SqlExec(format!(
+                "view '{view}' was dropped while creating trigger '{}'",
+                trigger.name
+            )));
+        };
+        let event = trigger.event;
+        if entries[pos].triggers.iter().any(|t| t.name == trigger.name) {
+            return Err(Error::SqlPlan(format!(
+                "trigger '{}' on view '{view}' already exists",
+                trigger.name
+            )));
+        }
+        if let Some(other) = entries[pos].trigger(event) {
+            return Err(Error::SqlPlan(format!(
+                "view '{view}' already has the {} trigger '{}'",
+                event.name(),
+                other.name
+            )));
+        }
+        if event != TriggerEvent::Delete
+            && let Some(checked) = checked_view_over(&entries, view_id)
+        {
+            return Err(Error::SqlPlan(format!(
+                "cannot create an {} trigger on view '{view}': writes that WITH CHECK OPTION of \
+                 view '{checked}' covers pass through it",
+                event.name()
+            )));
+        }
+        // As for the sources of a view: bind the stored text again now that nothing can change.
+        for action in &trigger.actions {
+            if self.table_schema_version(action.table_id).ok() != Some(action.schema_version) {
+                return Err(Error::SqlExec(format!(
+                    "schema changed while creating trigger '{}'",
+                    trigger.name
+                )));
+            }
+        }
+        crate::sql::binder::validate_trigger(self, &entries[pos], &trigger).map_err(
+            |e| match e {
+                Error::InvalidSchema(e) => Error::SqlExec(format!(
+                    "tables changed while creating a trigger on view '{view}': {e}"
+                )),
+                e => e,
+            },
+        )?;
+        entries[pos].triggers.push(trigger);
+        self.publish_ordinary_views(entries, Some((view_id, event)))
+    }
+
+    /// Returns whether the trigger existed.
+    pub(crate) fn drop_view_trigger(&self, view: &str, name: &str) -> Result<bool> {
+        let _checkpoint = self.checkpoint_gate.read().unwrap();
+        let _order = self.commit_ddl_gate.write().unwrap();
+        let _persist = self.catalog_persist_lock.lock().unwrap();
+        let mut entries = self.catalog.read().unwrap().ordinary_views.clone();
+        let Some(owner) = entries.iter_mut().find(|v| v.name == view) else {
+            return Ok(false);
+        };
+        let Some(pos) = owner.triggers.iter().position(|t| t.name == name) else {
+            return Ok(false);
+        };
+        let changed = (owner.view_id, owner.triggers.remove(pos).event);
+        self.publish_ordinary_views(entries, Some(changed))?;
+        Ok(true)
     }
 
     pub(crate) fn drop_ordinary_view(&self, name: &str, if_exists: bool) -> Result<()> {
@@ -119,17 +263,52 @@ impl Database {
                 dep.name
             )));
         }
-        self.publish_ordinary_views(entries)
+        self.publish_ordinary_views(entries, None)
     }
 
-    fn publish_ordinary_views(&self, entries: Vec<OrdinaryViewEntry>) -> Result<()> {
+    /// `trigger` is the event of a view that gains or loses a trigger.
+    fn publish_ordinary_views(
+        &self,
+        entries: Vec<OrdinaryViewEntry>,
+        trigger: Option<(ViewId, TriggerEvent)>,
+    ) -> Result<()> {
         let writer = &self.view_dropper.writer;
         let image = writer.page(&CatalogChange {
             ordinary_views: Some(&entries),
             ..CatalogChange::default()
         })?;
         let lsn = writer.log(&image)?;
-        self.catalog.write().unwrap().ordinary_views = entries;
+        {
+            let mut catalog = self.catalog.write().unwrap();
+            if let Some((view, event)) = trigger {
+                let generations = catalog.trigger_generations.entry(view).or_default();
+                generations.0[event as usize] += 1;
+            }
+            catalog
+                .trigger_generations
+                .retain(|id, _| entries.iter().any(|v| v.view_id == *id));
+            catalog.ordinary_views = entries;
+        }
         writer.install_logged(image, lsn)
     }
+}
+
+/// A view with a check option whose automatic writes pass through `id`. Such a view reads one
+/// table or one other view.
+fn checked_view_over(entries: &[OrdinaryViewEntry], id: ViewId) -> Option<&str> {
+    let find = |id: ViewId| entries.iter().find(|v| v.view_id == id);
+    entries
+        .iter()
+        .filter(|v| v.check_option != ViewCheckOption::None)
+        .find(|checked| {
+            let mut level = Some(*checked);
+            while let Some(view) = level {
+                if view.view_id == id {
+                    return true;
+                }
+                level = view.source_view_ids.first().and_then(|&id| find(id));
+            }
+            false
+        })
+        .map(|v| v.name.as_str())
 }

@@ -1,87 +1,58 @@
 # Updatable views and INSTEAD OF triggers — implementation results
 
-- **Snapshot** — 2026-12-22, working tree based on `aa87325`
+- **Snapshot** — 2026-12-22, working tree based on `1be4416`
 - **Specification** — [Updatable views and INSTEAD OF triggers](../specs/update_views.md)
 - **Plan** — [Phases W0–W7](update_views_plan.md)
 
-**Current status.** Ordinary views work as read sources. The specification
-and implementation plan are written. Automatic writes, check options and
-`INSTEAD OF` triggers are unimplemented. All four focused prerequisite tests
-passed. The CLI still rejects writes through a simple view.
+**Current status.** Phases W0–W7 are implemented. All tests, formatting and
+Clippy pass. §4 lists what differs from the specification or stays open.
 
 ## 1. Progress by phase
 
-| Phase | State | Evidence or remaining work |
+| Phase | State | Evidence |
 | --- | --- | --- |
-| W0 — Ordinary reads | Implemented, focused checks passed | [Ordinary view results](non_materialized_views_results.md) record the broader baseline and remaining verification. See §2 for the rerun. |
-| W1 — Target binding | Pending | [Insert binding](../src/sql/binder/dml.rs) and [shared target resolution](../src/sql/binder/scope.rs) still call [`reject_view_target`](../src/sql/binder/ordinary.rs). There is no event-specific mapping. |
-| W2 — Automatic DML | Pending | [Table DML](../src/sql/executor.rs) provides mutation and result handling. View candidates, private row identities, write mapping and result projection still need integration. |
-| W3 — Check options | Pending | [`OrdinaryViewEntry`](../src/page/meta.rs) stores the definition, schema and read dependencies. It has no check mode. The check clause failed the CLI probe. |
-| W4 — Trigger language | Pending | The [statement parser](../src/sql/binder/preprocess.rs) rejected the trigger block in §3. Transition scopes and action binding remain to be added. |
-| W5 — Catalog and recovery | Pending | [Ordinary DDL](../src/db/ordinary_views.rs) publishes and validates view definitions. Trigger ownership, action dependencies, inspection and validation on reopen are outstanding. |
-| W6 — Trigger execution | Pending | The [planner](../src/sql/planner.rs) tracks ordinary view identities. Event-specific invalidation, pinned routes, image evaluation and action execution remain to be implemented. |
-| W7 — Integration | Pending | Neither write route is available for transaction, concurrency, resource, CDC, DBSP or crash testing. |
+| W0 — Ordinary reads | Unchanged | The existing ordinary view tests pass. The rejections of writes moved to a join view. |
+| W1 — Target binding | Implemented | [`view_dml.rs`](../src/sql/binder/view_dml.rs) classifies each level and composes expressions down to the table. A test covers 22 shapes without a mapping, each directly and below another view, with statements that match nothing. |
+| W2 — Automatic DML | Implemented | Binds to ordinary table statements. `writes_through_views_match_direct_dml` compares results and table contents with direct DML. |
+| W3 — Check options | Implemented | Stored in the catalog entry, evaluated innermost first for all rows before the first write. |
+| W4 — Trigger language | Implemented | [`trigger.rs`](../src/sql/binder/trigger.rs) finds statement ends, parses and binds. One scanner serves scripts, the REPL and the parser. |
+| W5 — Catalog and recovery | Implemented | Triggers live in the entry of their view. Recovery tests cover WAL replay, a checkpoint, twelve kinds of damage to a trigger or check, a full catalog page and `ADD COLUMN`. |
+| W6 — Trigger execution | Implemented | [`view_write.rs`](../src/sql/view_write.rs) freezes the images, then runs the planned actions. Prepared writes compare a generation per view and event. |
+| W7 — Integration | Implemented | Transactions, write conflicts, a DDL race, memory limits, CDC and both kinds of materialized view have tests. |
 
-The intended targets are ordinary views only. Durable and in-memory DBSP
-views stay read-only and cannot own triggers. W7 will verify their maintenance
-when writes through ordinary views change the underlying tables.
+**Compatibility.** The [V1 catalog layout](../docs/STORAGE_FORMAT.md) changed
+in place. Databases with ordinary views from the previous layout must be recreated.
 
-## 2. Automated baseline checks
+## 2. Automated checks
 
-Reran the following commands on local ext4 storage under `/var/tmp` with
-four test threads and debug information disabled.
+The test databases used local ext4 storage under `/var/tmp`, with debug
+information disabled. The debug binaries were built once with
+`cargo test --locked --all-targets --no-run` and run four at a time.
 
-```sh
-cargo test --locked --test sql_tests --test view_recovery_tests ordinary_
-cargo test --locked --lib page::meta::tests::ordinary_views_require_distinct_names_and_older_dependencies
-```
+| Check | Result |
+| --- | --- |
+| All debug test binaries | 1,338 passed, 1 failed, 6 ignored. The failure was a wrong `INSERT` in the setup of the new recovery test. |
+| `sql_tests`, `view_recovery_tests` and `docs_tests` after correcting that test and adding a case for the expression limit | 68 passed, 0 failed, 3 ignored |
+| `cargo test --locked --release --test concurrency_tests` | 21 passed, 0 failed |
+| `cargo fmt --all -- --check` | Passed |
+| `cargo clippy --locked --all-targets` | Passed without warnings |
 
-| Test | Result | What it establishes |
-| --- | --- | --- |
-| [`ordinary_views_expand_in_the_callers_snapshot`](../tests/sql_tests.rs) | Passed | Nested reads, snapshots, read-your-writes, rollback, DML sources, inspection and invalidation of prepared reads and streams. |
-| [`ordinary_views_protect_dependencies_and_keep_saved_names_private`](../tests/sql_tests.rs) | Passed | Dependency guards, namespace rules, shadowing and the current rejection of simple view writes and check options. |
-| [`ordinary_view_definitions_survive_wal_replay_and_checkpoint`](../tests/view_recovery_tests.rs) | Passed | Stable output after `ADD COLUMN`, catalog overflow handling, durable drops and ordinary definitions restored from checkpoint and WAL. |
-| [`ordinary_views_require_distinct_names_and_older_dependencies`](../src/page/meta.rs) | Passed | Catalog validation rejects duplicate names and references to later views. |
+Only test files changed between the first two rows.
 
-The earlier release run of `cargo test --locked --release --test concurrency_tests`
-finished with 19 passed and 0 failed. That build began before the last ordinary
-view validation changes. It provides historical baseline evidence only.
-The full W7 checks still need to run against the implementation of view writes.
+## 3. New tests
 
-## 3. Manual SQL baseline
+| Suite | Tests |
+| --- | --- |
+| [SQL](../tests/sql_tests.rs) | The examples of spec §§1.1, 1.2, 4 and 5.2, mapping rules, comparison with direct DML, images and results, trigger DDL, checked chains, prepared routes, statement boundaries, expansion, expression and memory limits |
+| [Transactions](../tests/sql_transaction_tests.rs) | Failures before and after the first change on both routes, own writes, write conflicts |
+| [Recovery](../tests/view_recovery_tests.rs) | Triggers and checks after WAL replay and checkpoint, damaged records |
+| [Concurrency](../tests/concurrency_tests.rs) | Trigger DDL against prepared writes. Every statement takes one route for all rows or changes nothing. |
+| [CDC](../tests/cdc_tests.rs), [in-memory views](../tests/in_memory_view_tests.rs) | Same deltas and materialized rows as direct DML, no extra events, materialized targets refused |
 
-Ran each statement separately with `fdb-sql -c` against one fresh local
-database. The setup succeeded.
+## 4. Remaining differences
 
-```sql
-CREATE TABLE t (id INT NOT NULL, x INT);
-INSERT INTO t VALUES (1, 10);
-CREATE VIEW v AS SELECT id, x FROM t;
-```
-
-| Statement | Observed result | Planned change |
-| --- | --- | --- |
-| `INSERT INTO v VALUES (2, 20)` | SQL plan error, view 'v' is read-only | W2 inserts one base row. |
-| `UPDATE v SET x=11 WHERE id=1` | Same read-only error | W2 updates the matched row. |
-| `DELETE FROM v WHERE id=1` | Same read-only error | W2 deletes the matched row. |
-| `CREATE VIEW pos AS SELECT * FROM t WHERE x > 0 WITH CHECK OPTION` | SQL parse error at `WITH` | W3 saves a cascaded check. |
-| `CREATE TRIGGER ins INSTEAD OF INSERT ON v FOR EACH ROW BEGIN INSERT INTO t VALUES (NEW.id, NEW.x); END;` | SQL parse error at end of input | W4–W6 bind, store and run the override on subsequent inserts. |
-| `SHOW TRIGGERS` | SQL plan error, unrecognized configuration parameter 'triggers' | W5 lists trigger metadata. |
-
-The final `SELECT * FROM t` returned only `(1, 10)`. These rejections
-document the starting behavior. No successful view write or trigger firing
-has been verified.
-
-## 4. Next implementation steps
-
-1. Start W1 with binder tests for a direct projection, nested aliases,
-   duplicate bare references, a computed output and a join. Check that a
-   zero-match statement still validates the target.
-2. In W2 move the three rejection assertions on simple `v` to an untriggered
-   join. Add positive projection tests for all three events and retain the
-   existing read, dependency and shadowing assertions. In W3 replace the
-   simple check-clause rejection with positive and ineligible cases.
-3. For each completed phase, record the source revision, exact checks,
-   results and outstanding failures here. Use [spec §8](../specs/update_views.md#8-delivery-and-acceptance-tests)
-   and the [W7 checks](update_views_plan.md#9-w7--integration-and-release-checks)
-   for final acceptance.
+- **Cancellation.** The session API has cancel tokens for streams only, so a running view write cannot be cancelled. This is the same for table DML.
+- **Memory.** Candidate rows, images and results do not spill. A write that does not fit `statement_memory_limit_bytes` fails with `Error::MemoryLimitExceeded` before or after its first change, and is rolled back. Sorts, joins and aggregates that feed it can spill as usual.
+- **`EXPLAIN LOGICAL`.** A view write shows the route and the physical plans of its parts, not a `PlanGraph`.
+- **Materialized targets.** `INSERT`, `UPDATE` and `DELETE` on a materialized view still fail with `Error::TableNotFound`, as before.
+- **Table inserts.** `INSERT INTO t VALUES ... LIMIT n`, or with `ORDER BY` or `OFFSET`, used to ignore those clauses. It now applies them, because view and table inserts share the code that reads the source.

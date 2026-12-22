@@ -12,8 +12,8 @@ use super::temp_store::SessionCatalog;
 use crate::db::Database;
 use crate::error::{Error, Result};
 use crate::page::meta::{
-    OrdinaryViewEntry, RequestedStorage, ViewCatalogEntry, ViewOptions, ViewRefreshMode,
-    ViewTableBinding,
+    OrdinaryViewEntry, RequestedStorage, TriggerEvent, ViewCatalogEntry, ViewCheckOption,
+    ViewOptions, ViewRefreshMode, ViewTableBinding, ViewTrigger,
 };
 use crate::sql::expr::{BinaryOp, BoundExpr, ScalarFunc, UnaryOp, eval_expr, fold_balanced_bound};
 use crate::sql::types::{
@@ -39,7 +39,7 @@ fn bind_statement_with_ctas(
     stmt: AstStmt,
     ctas_aliases: Option<Vec<String>>,
     keys: &CteExtensions,
-    definition: Option<&str>,
+    definition: Option<&ViewDefinition>,
 ) -> Result<BoundStatement> {
     match stmt {
         AstStmt::Query(mut q) => match take_select_into(&mut q) {
@@ -103,9 +103,36 @@ fn bind_statement_with_ctas(
                 if_not_exists: cv.if_not_exists,
             })
         }
-        AstStmt::Insert(ins) => Ok(BoundStatement::Insert(bind_insert(db, ins, keys)?)),
-        AstStmt::Update(upd) => Ok(BoundStatement::Update(bind_update(db, upd, keys)?)),
-        AstStmt::Delete(del) => Ok(BoundStatement::Delete(bind_delete(db, del, keys)?)),
+        AstStmt::Insert(ins) => {
+            let view = match &ins.table {
+                ast::TableObject::TableName(name) => {
+                    view_target(db, &normalize_object_name(name)?, TriggerEvent::Insert)
+                }
+                _ => None,
+            };
+            match view {
+                Some(view) => view.bind_insert(db, ins, keys),
+                None => Ok(BoundStatement::Insert(bind_insert(db, ins, keys)?)),
+            }
+        }
+        AstStmt::Update(upd) => {
+            match factor_view_target(db, &upd.table.relation, TriggerEvent::Update)? {
+                Some(view) => view.bind_update(db, upd, keys),
+                None => Ok(BoundStatement::Update(bind_update(db, upd, keys)?)),
+            }
+        }
+        AstStmt::Delete(del) => {
+            let (ast::FromTable::WithFromKeyword(from) | ast::FromTable::WithoutKeyword(from)) =
+                &del.from;
+            let view = match from.as_slice() {
+                [target] => factor_view_target(db, &target.relation, TriggerEvent::Delete)?,
+                _ => None,
+            };
+            match view {
+                Some(view) => view.bind_delete(db, del, keys),
+                None => Ok(BoundStatement::Delete(bind_delete(db, del, keys)?)),
+            }
+        }
         AstStmt::StartTransaction { .. } => Ok(BoundStatement::BeginTxn),
         AstStmt::Commit { .. } => Ok(BoundStatement::CommitTxn),
         AstStmt::Rollback { .. } => Ok(BoundStatement::RollbackTxn),
@@ -288,8 +315,8 @@ fn bind_statement_with_ctas(
 }
 
 mod ordinary;
-pub(crate) use ordinary::validate_ordinary_view;
 use ordinary::*;
+pub(crate) use ordinary::{validate_ordinary_view, validate_trigger};
 mod catalog;
 pub(crate) use catalog::*;
 mod hir;
@@ -302,6 +329,10 @@ mod scope;
 use scope::*;
 mod dml;
 use dml::*;
+mod trigger;
+use trigger::*;
+mod view_dml;
+use view_dml::*;
 mod merge;
 use merge::*;
 mod query;

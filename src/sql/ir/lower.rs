@@ -2485,6 +2485,7 @@ fn shift_order_by_for_left_apply(ob: &HirOrderBy, left_len: usize, cur_depth: us
 fn shift_query_for_left_apply(q: &BoundQuery, left_len: usize, cur_depth: usize) -> BoundQuery {
     BoundQuery {
         bindings: q.bindings.clone(),
+        expanded_view: q.expanded_view,
         ctes: q
             .ctes
             .iter()

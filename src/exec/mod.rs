@@ -275,6 +275,18 @@ pub struct ExecutionStats {
     pub multiway_peak_rows: u64,
 }
 
+impl ExecutionStats {
+    /// Add what a later part of the same statement did.
+    pub(crate) fn absorb(&mut self, other: &Self) {
+        self.rows_scanned += other.rows_scanned;
+        self.batches_processed += other.batches_processed;
+        self.pipelines_executed += other.pipelines_executed;
+        self.peak_memory_bytes = self.peak_memory_bytes.max(other.peak_memory_bytes);
+        self.bytes_spilled += other.bytes_spilled;
+        self.spill_files_created += other.spill_files_created;
+    }
+}
+
 /// Thread-safe execution telemetry accumulator updated by parallel pipeline workers.
 #[derive(Debug)]
 pub struct AtomicExecutionStats {

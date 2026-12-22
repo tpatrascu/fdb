@@ -17,88 +17,34 @@ pub(super) fn bind_insert(
     let table_id = db.table_id(&table_name)?;
     let schema = db.table_schema(table_id)?;
 
-    let col_mapping = if ins.columns.is_empty() {
-        (0..schema.columns.len()).map(Some).collect()
+    let rel = bind_relation(
+        db,
+        &table_name,
+        ins.table_alias.as_ref().map(|a| &a.alias),
+        0,
+    )?;
+    let ordinals = if ins.columns.is_empty() {
+        (0..schema.columns.len()).collect()
     } else {
-        let mut mapping = vec![None; schema.columns.len()];
-        for (src_pos, col_obj) in ins.columns.iter().enumerate() {
-            let cname = normalize_object_name(col_obj)?;
-            if cname == "_row_id" {
-                return Err(Error::SqlPlan(format!(
-                    "cannot insert into system column '{cname}'"
-                )));
-            }
-            let idx = schema.column_index(&cname).ok_or_else(|| {
-                Error::SqlPlan(format!(
-                    "unknown column '{cname}' in table '{}'",
-                    schema.name
-                ))
-            })?;
-            if mapping[idx].is_some() {
-                return Err(Error::SqlPlan(format!(
-                    "duplicate target column '{cname}' in INSERT"
-                )));
-            }
-            mapping[idx] = Some(src_pos);
-        }
-        for (idx, col) in schema.columns.iter().enumerate() {
-            if mapping[idx].is_none() && !col.nullable && col.default.is_none() {
-                return Err(Error::NotNullViolation {
-                    column: col.name.clone(),
-                });
-            }
-        }
-        mapping
+        insert_ordinals(&rel, "table", &ins.columns)?
     };
-
-    let expected_arity = if ins.columns.is_empty() {
-        schema.columns.len()
-    } else {
-        ins.columns.len()
-    };
+    let col_mapping = insert_mapping(&schema, &ordinals)?;
 
     let query = ins
         .source
         .ok_or_else(|| Error::SqlPlan("INSERT requires VALUES or a SELECT source".into()))?;
+    let source = bind_insert_source(
+        db,
+        *query,
+        keys,
+        ordinals.len(),
+        ViewExpansion::default(),
+        &bind_expr_no_scope,
+    )?;
 
-    let source = match *query.body {
-        ast::SetExpr::Values(values) => {
-            let mut bound_rows = Vec::with_capacity(values.rows.len());
-            for row in values.rows {
-                let row_exprs = row.content;
-                if row_exprs.len() != expected_arity {
-                    return Err(Error::SqlPlan(format!(
-                        "INSERT VALUES row has {} expressions, expected {expected_arity}",
-                        row_exprs.len()
-                    )));
-                }
-                let mut bound_row = Vec::with_capacity(row_exprs.len());
-                for expr in row_exprs {
-                    bound_row.push(bind_expr_no_scope(&expr)?);
-                }
-                bound_rows.push(bound_row);
-            }
-            BoundInsertSource::Values(bound_rows)
-        }
-        _ => {
-            let bound_q = bind_query(db, &query, keys)?;
-            if bound_q.output_columns.len() != expected_arity {
-                return Err(Error::SqlPlan(format!(
-                    "INSERT SELECT returns {} columns, expected {expected_arity}",
-                    bound_q.output_columns.len()
-                )));
-            }
-            BoundInsertSource::Query(Box::new(bound_q))
-        }
-    };
-
-    let target_alias = ins.table_alias.as_ref().map(|a| &a.alias);
     let on_conflict = match ins.on {
         None => None,
-        Some(ast::OnInsert::OnConflict(oc)) => {
-            let rel = bind_relation(db, &table_name, target_alias, 0)?;
-            Some(bind_on_conflict(&schema, &rel, oc)?)
-        }
+        Some(ast::OnInsert::OnConflict(oc)) => Some(bind_on_conflict(&schema, &rel, oc)?),
         Some(other) => {
             return Err(Error::SqlPlan(format!(
                 "unsupported INSERT ON clause: {other} (use ON CONFLICT)"
@@ -106,12 +52,10 @@ pub(super) fn bind_insert(
         }
     };
 
-    let returning = if let Some(items) = ins.returning {
-        let rel = bind_relation(db, &table_name, target_alias, 0)?;
-        Some(bind_returning(&rel, items)?)
-    } else {
-        None
-    };
+    let returning = ins
+        .returning
+        .map(|items| bind_returning(&rel, items))
+        .transpose()?;
 
     Ok(BoundInsert {
         table_id,
@@ -122,6 +66,112 @@ pub(super) fn bind_insert(
         on_conflict,
         returning,
     })
+}
+
+/// Positions in `rel` of the columns an `INSERT` lists.
+pub(super) fn insert_ordinals(
+    rel: &BoundRelation,
+    kind: &str,
+    columns: &[ast::ObjectName],
+) -> Result<Vec<usize>> {
+    let mut ordinals = Vec::with_capacity(columns.len());
+    for column in columns {
+        let cname = normalize_object_name(column)?;
+        if cname == "_row_id" {
+            return Err(Error::SqlPlan(format!(
+                "cannot insert into system column '{cname}'"
+            )));
+        }
+        let idx = user_column(rel, kind, &cname)?;
+        if ordinals.contains(&idx) {
+            return Err(Error::SqlPlan(format!(
+                "duplicate target column '{cname}' in INSERT"
+            )));
+        }
+        ordinals.push(idx);
+    }
+    Ok(ordinals)
+}
+
+fn user_column(rel: &BoundRelation, kind: &str, name: &str) -> Result<usize> {
+    rel.columns
+        .iter()
+        .position(|c| !c.is_system && c.name == name)
+        .ok_or_else(|| Error::SqlPlan(format!("unknown column '{name}' in {kind} '{}'", rel.name)))
+}
+
+/// For each table column, the source position that supplies it. A column without one must have
+/// a default or accept NULL.
+pub(super) fn insert_mapping(
+    schema: &TableSchema,
+    ordinals: &[usize],
+) -> Result<Vec<Option<usize>>> {
+    let mut mapping = vec![None; schema.columns.len()];
+    for (src_pos, &idx) in ordinals.iter().enumerate() {
+        mapping[idx] = Some(src_pos);
+    }
+    for (col, source) in schema.columns.iter().zip(&mapping) {
+        if source.is_none() && !col.nullable && col.default.is_none() {
+            return Err(Error::NotNullViolation {
+                column: col.name.clone(),
+            });
+        }
+    }
+    Ok(mapping)
+}
+
+/// Whether `query` is a `VALUES` list and nothing else.
+pub(super) fn is_plain_values(query: &ast::Query) -> bool {
+    matches!(*query.body, ast::SetExpr::Values(_))
+        && query.with.is_none()
+        && query.order_by.is_none()
+        && query.limit_clause.is_none()
+        && query.fetch.is_none()
+}
+
+pub(super) fn bind_values_rows(
+    values: ast::Values,
+    arity: usize,
+    bind: &dyn Fn(&AstExpr) -> Result<BoundExpr>,
+) -> Result<Vec<Vec<BoundExpr>>> {
+    let mut rows = Vec::with_capacity(values.rows.len());
+    for row in values.rows {
+        if row.content.len() != arity {
+            return Err(Error::SqlPlan(format!(
+                "INSERT VALUES row has {} expressions, expected {arity}",
+                row.content.len()
+            )));
+        }
+        rows.push(row.content.iter().map(bind).collect::<Result<_>>()?);
+    }
+    Ok(rows)
+}
+
+/// `bind` binds the expressions of a `VALUES` list. `expansion` counts the views the target
+/// has already expanded.
+pub(super) fn bind_insert_source(
+    db: &SessionCatalog<'_>,
+    query: ast::Query,
+    keys: &CteExtensions,
+    arity: usize,
+    expansion: ViewExpansion,
+    bind: &dyn Fn(&AstExpr) -> Result<BoundExpr>,
+) -> Result<BoundInsertSource> {
+    if is_plain_values(&query)
+        && let ast::SetExpr::Values(values) = *query.body
+    {
+        return Ok(BoundInsertSource::Values(bind_values_rows(
+            values, arity, bind,
+        )?));
+    }
+    let bound = bind_query_after(db, &query, keys, expansion)?;
+    if bound.output_columns.len() != arity {
+        return Err(Error::SqlPlan(format!(
+            "INSERT SELECT returns {} columns, expected {arity}",
+            bound.output_columns.len()
+        )));
+    }
+    Ok(BoundInsertSource::Query(Box::new(bound)))
 }
 
 fn bind_on_conflict(
@@ -273,11 +323,7 @@ fn bind_on_conflict(
     Ok(BoundOnConflict { target, action })
 }
 
-pub(super) fn bind_update(
-    db: &SessionCatalog<'_>,
-    upd: ast::Update,
-    keys: &CteExtensions,
-) -> Result<BoundUpdate> {
+pub(super) fn check_update_form(upd: &ast::Update) -> Result<()> {
     if !upd.table.joins.is_empty() {
         return Err(Error::SqlPlan(
             "UPDATE with JOIN on the target table is not supported; use UPDATE ... FROM".into(),
@@ -288,6 +334,36 @@ pub(super) fn bind_update(
             "UPDATE with ORDER BY / LIMIT is not supported".into(),
         ));
     }
+    Ok(())
+}
+
+/// Bind the `SET` list of an `UPDATE` as `(column of rel, value)` pairs.
+pub(super) fn bind_assignments(
+    assignments: Vec<ast::Assignment>,
+    rel: &BoundRelation,
+    kind: &str,
+    bind: &dyn Fn(&AstExpr) -> Result<BoundExpr>,
+) -> Result<Vec<(usize, BoundExpr)>> {
+    let mut bound: Vec<(usize, BoundExpr)> = Vec::with_capacity(assignments.len());
+    for asgn in assignments {
+        let cname = extract_update_target_col(&asgn.target, rel)?;
+        let col_idx = user_column(rel, kind, &cname)?;
+        if bound.iter().any(|(col, _)| *col == col_idx) {
+            return Err(Error::SqlPlan(format!(
+                "column '{cname}' assigned multiple times in UPDATE"
+            )));
+        }
+        bound.push((col_idx, bind(&asgn.value)?));
+    }
+    Ok(bound)
+}
+
+pub(super) fn bind_update(
+    db: &SessionCatalog<'_>,
+    upd: ast::Update,
+    keys: &CteExtensions,
+) -> Result<BoundUpdate> {
+    check_update_form(&upd)?;
     if let Some(from_kind) = upd.from {
         let from_tables = match from_kind {
             ast::UpdateTableFromKind::BeforeSet(t) | ast::UpdateTableFromKind::AfterSet(t) => t,
@@ -323,25 +399,9 @@ pub(super) fn bind_update(
     let schema = db.table_schema(table_id)?;
     let scope = Scope::from_single(&rel);
 
-    let mut assignments = Vec::with_capacity(upd.assignments.len());
-    let mut seen_cols = Vec::new();
-    for asgn in upd.assignments {
-        let cname = extract_update_target_col(&asgn.target, &rel)?;
-        let col_idx = schema.column_index(&cname).ok_or_else(|| {
-            Error::SqlPlan(format!(
-                "unknown column '{cname}' in table '{}'",
-                schema.name
-            ))
-        })?;
-        if seen_cols.contains(&col_idx) {
-            return Err(Error::SqlPlan(format!(
-                "column '{cname}' assigned multiple times in UPDATE"
-            )));
-        }
-        seen_cols.push(col_idx);
-        let rhs = bind_scalar_expr(&asgn.value, &scope)?;
-        assignments.push((col_idx, rhs));
-    }
+    let assignments = bind_assignments(upd.assignments, &rel, "table", &|e| {
+        bind_scalar_expr(e, &scope)
+    })?;
 
     let filter = upd
         .selection
@@ -557,6 +617,7 @@ fn bind_update_from(
 
     let query = BoundQuery {
         bindings: Some(Box::new(ctx.bindings)),
+        expanded_view: None,
         ctes: Vec::new(),
         body: BoundSetExpr::Select(Box::new(BoundSelect {
             from: Some(bound_from),
@@ -599,6 +660,17 @@ pub(super) fn scope_column_at<'a>(scope: &'a Scope<'a>, idx: usize) -> Result<&'
     )))
 }
 
+pub(super) fn delete_target(from: ast::FromTable) -> Result<ast::TableFactor> {
+    let (ast::FromTable::WithFromKeyword(mut tables) | ast::FromTable::WithoutKeyword(mut tables)) =
+        from;
+    match tables.pop() {
+        Some(target) if tables.is_empty() && target.joins.is_empty() => Ok(target.relation),
+        _ => Err(Error::SqlPlan(
+            "DELETE supports a single target table".into(),
+        )),
+    }
+}
+
 pub(super) fn bind_delete(
     db: &SessionCatalog<'_>,
     del: ast::Delete,
@@ -609,15 +681,7 @@ pub(super) fn bind_delete(
             "DELETE with ORDER BY / LIMIT is not supported".into(),
         ));
     }
-    let from_tables = match del.from {
-        ast::FromTable::WithFromKeyword(t) | ast::FromTable::WithoutKeyword(t) => t,
-    };
-    if from_tables.len() != 1 || !from_tables[0].joins.is_empty() {
-        return Err(Error::SqlPlan(
-            "DELETE supports a single target table".into(),
-        ));
-    }
-    let target_factor = from_tables.into_iter().next().unwrap().relation;
+    let target_factor = delete_target(del.from)?;
     if let Some(using_tables) = del.using {
         if using_tables.is_empty() {
             return Err(Error::SqlPlan(
@@ -836,6 +900,7 @@ fn bind_delete_using(
 
     let query = BoundQuery {
         bindings: Some(Box::new(ctx.bindings)),
+        expanded_view: None,
         ctes: Vec::new(),
         body: BoundSetExpr::Select(Box::new(BoundSelect {
             from: Some(bound_from),
@@ -958,7 +1023,10 @@ pub(super) fn bind_returning_multi(
     Ok(BoundReturning { columns, exprs })
 }
 
-fn bind_returning(rel: &BoundRelation, items: Vec<ast::SelectItem>) -> Result<BoundReturning> {
+pub(super) fn bind_returning(
+    rel: &BoundRelation,
+    items: Vec<ast::SelectItem>,
+) -> Result<BoundReturning> {
     let scope = Scope::from_single(rel);
     let mut columns = Vec::new();
     let mut exprs = Vec::new();

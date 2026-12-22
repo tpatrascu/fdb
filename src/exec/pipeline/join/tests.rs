@@ -1200,9 +1200,10 @@ fn assert_grace_output(
         "grace output test",
         source(),
         vec![BoxedOp::new(op())],
-        BoxedSink::new(crate::exec::pipeline::spool::RowResultSink(Arc::clone(
-            &pushed,
-        ))),
+        BoxedSink::new(crate::exec::pipeline::spool::RowResultSink {
+            rows: Arc::clone(&pushed),
+            memory: None,
+        }),
     );
     execute_pipelines(&[pipeline], ctx).unwrap();
     let rows = std::mem::take(&mut *pushed.lock().unwrap());

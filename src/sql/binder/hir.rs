@@ -1,3 +1,4 @@
+use super::view_dml::ExpandedView;
 use super::*;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -159,9 +160,24 @@ pub enum BoundStatement {
         name: String,
         if_exists: bool,
     },
+    CreateTrigger {
+        view_id: ViewId,
+        view: String,
+        trigger: Box<ViewTrigger>,
+    },
+    DropTrigger {
+        view: String,
+        name: String,
+        if_exists: bool,
+    },
+    ShowTriggers {
+        view: Option<String>,
+    },
     Insert(BoundInsert),
     Update(BoundUpdate),
     Delete(BoundDelete),
+    /// `INSERT`, `UPDATE` or `DELETE` with an ordinary view as its target.
+    ViewWrite(Box<BoundViewWrite>),
     Merge(Box<BoundMerge>),
     BeginTxn,
     CommitTxn,
@@ -1508,6 +1524,8 @@ impl BoundSetExpr {
 pub struct BoundQuery {
     /// Direct catalog references at the query root, before simplification.
     pub(crate) bindings: Option<Box<QueryBindings>>,
+    /// Set if this is the definition of a view that the statement names.
+    pub(crate) expanded_view: Option<ExpandedView>,
     pub ctes: Vec<BoundCte>,
     pub body: BoundSetExpr,
     /// Always bound against the body's projected slots (`0..select_exprs.len()` for `Select`,
@@ -1720,6 +1738,76 @@ pub struct BoundMerge {
     pub clauses: Vec<BoundMergeClause>,
     pub returning: Option<BoundReturning>,
     pub query: Box<BoundQuery>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct BoundViewWrite {
+    pub view: String,
+    pub event: TriggerEvent,
+    /// The target and what the statement itself names. The names inside the view and its
+    /// trigger are not the caller's.
+    pub(crate) bindings: QueryBindings,
+    pub(crate) stamps: Vec<TriggerStamp>,
+    pub route: BoundViewRoute,
+}
+
+/// Whether a view has a trigger for an event, as a number that changes whenever one is created
+/// or dropped. An automatic write depends on every view it passes having none.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct TriggerStamp {
+    pub view: ViewId,
+    pub event: TriggerEvent,
+    pub generation: u64,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum BoundViewRoute {
+    /// The statement rewritten to write the table at the bottom of the view chain.
+    Automatic {
+        table: String,
+        checks: Vec<ViewCheck>,
+        statement: Box<BoundStatement>,
+    },
+    Trigger(BoundTriggerWrite),
+}
+
+/// A filter that a new table row must satisfy because of a `WITH CHECK OPTION`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ViewCheck {
+    pub view: String,
+    /// Over the columns of the table.
+    pub predicate: BoundExpr,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct BoundTriggerWrite {
+    pub trigger: String,
+    /// Columns of the view, and so of `OLD` and `NEW`.
+    pub columns: Vec<ColumnMeta>,
+    pub input: BoundTriggerInput,
+    pub condition: Option<BoundExpr>,
+    /// Statements whose [`BoundExpr::Transition`] slots index `OLD` followed by `NEW`, or the
+    /// one of them that the event has.
+    pub actions: Vec<BoundStatement>,
+    /// Over the columns of the view.
+    pub returning: Option<BoundReturning>,
+}
+
+/// Where the rows that fire a trigger come from.
+#[derive(Debug, Clone, PartialEq)]
+pub enum BoundTriggerInput {
+    Insert {
+        source: BoundInsertSource,
+        /// For each view column, its position in a source row.
+        mapping: Vec<Option<usize>>,
+    },
+    Update {
+        query: Box<BoundQuery>,
+        assignments: Vec<(usize, BoundExpr)>,
+    },
+    Delete {
+        query: Box<BoundQuery>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq)]

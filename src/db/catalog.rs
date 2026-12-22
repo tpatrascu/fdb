@@ -1,4 +1,5 @@
 use super::*;
+use crate::page::meta::ViewTrigger;
 
 impl Database {
     /// Create a new table.
@@ -106,6 +107,15 @@ impl Database {
                 "cannot {action} table '{table}' because view '{}' depends on it",
                 view.name
             )));
+        }
+        for view in &self.catalog.read().unwrap().ordinary_views {
+            let writes = |t: &&ViewTrigger| t.actions.iter().any(|a| a.table_id == table_id);
+            if let Some(trigger) = view.triggers.iter().find(writes) {
+                return Err(Error::SqlExec(format!(
+                    "cannot {action} table '{table}' because trigger '{}' on view '{}' writes to it",
+                    trigger.name, view.name
+                )));
+            }
         }
         let views: Vec<String> = self
             .views

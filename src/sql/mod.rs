@@ -12,6 +12,7 @@ pub mod planner;
 pub mod settings;
 pub(crate) mod temp_store;
 pub mod types;
+mod view_write;
 pub mod views;
 
 use std::sync::Arc;
@@ -323,6 +324,7 @@ impl SqlSession {
                 ));
             }
         }
+        self.db.validate_trigger_stamps(&stmt.trigger_stamps)?;
         // Validated in place: this runs on every execution, so it must not clone the stamps.
         validate_stamps(
             &self.db,

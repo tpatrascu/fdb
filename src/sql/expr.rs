@@ -269,6 +269,14 @@ pub enum BoundExpr {
     Param {
         index: usize,
     },
+    /// Field of a trigger's `OLD` or `NEW` row, by its slot in the event's row image. The image
+    /// takes the place of the statement parameters, which a trigger body cannot have.
+    Transition {
+        index: usize,
+        /// Qualified, as in `NEW.price`.
+        name: String,
+        data_type: DataType,
+    },
     Literal(Value),
     Unary {
         op: UnaryOp,
@@ -317,7 +325,9 @@ impl BoundExpr {
     /// Infer the static `DataType` of an expression if known at bind/plan time.
     pub fn inferred_type(&self) -> Option<DataType> {
         match self {
-            BoundExpr::ColumnRef { data_type, .. } => Some(*data_type),
+            BoundExpr::ColumnRef { data_type, .. } | BoundExpr::Transition { data_type, .. } => {
+                Some(*data_type)
+            }
             BoundExpr::Param { .. } => None,
             BoundExpr::Literal(v) => value_data_type(v),
             BoundExpr::Unary { op, expr } => infer_unary_type(*op, || expr.inferred_type()),
@@ -356,10 +366,13 @@ impl BoundExpr {
         });
     }
 
-    /// Whether the value of `self` depends on a statement parameter.
+    /// Whether the value of `self` depends on a statement parameter or a trigger's row, which
+    /// are only known when the plan runs.
     pub(crate) fn has_params(&self) -> bool {
         let mut found = false;
-        self.visit_nodes(&mut |leaf| found |= matches!(leaf, BoundExpr::Param { .. }));
+        self.visit_nodes(&mut |leaf| {
+            found |= matches!(leaf, BoundExpr::Param { .. } | BoundExpr::Transition { .. });
+        });
         found
     }
 
@@ -367,7 +380,10 @@ impl BoundExpr {
     pub(crate) fn visit_nodes(&self, visit: &mut dyn FnMut(&BoundExpr)) {
         visit(self);
         match self {
-            BoundExpr::ColumnRef { .. } | BoundExpr::Param { .. } | BoundExpr::Literal(_) => {}
+            BoundExpr::ColumnRef { .. }
+            | BoundExpr::Param { .. }
+            | BoundExpr::Transition { .. }
+            | BoundExpr::Literal(_) => {}
             BoundExpr::Unary { expr, .. }
             | BoundExpr::IsNull(expr)
             | BoundExpr::IsNotNull(expr)
@@ -428,21 +444,93 @@ impl BoundExpr {
 
     /// Remap all `ColumnRef` indices using `remap` (returns `None` if an index is unmapped).
     pub fn remap_columns(&self, remap: &[Option<usize>]) -> Option<BoundExpr> {
+        self.replace_columns(&|index, name, data_type| {
+            Some(BoundExpr::ColumnRef {
+                index: (*remap.get(index)?)?,
+                name: name.to_string(),
+                data_type,
+            })
+        })
+    }
+
+    /// Nodes in `self` and its nesting depth. An AND/OR chain counts as one level, as in the
+    /// limits on parsed expressions.
+    pub(crate) fn size(&self) -> (usize, usize) {
+        let (mut nodes, mut deepest) = (0usize, 0);
+        let mut stack = vec![(self, 1usize)];
+        while let Some((expr, depth)) = stack.pop() {
+            nodes += 1;
+            deepest = deepest.max(depth);
+            let mut push = |e| stack.push((e, depth + 1));
+            match expr {
+                BoundExpr::ColumnRef { .. }
+                | BoundExpr::Param { .. }
+                | BoundExpr::Transition { .. }
+                | BoundExpr::Literal(_) => {}
+                BoundExpr::Unary { expr, .. }
+                | BoundExpr::IsNull(expr)
+                | BoundExpr::IsNotNull(expr)
+                | BoundExpr::Cast { expr, .. } => push(expr),
+                BoundExpr::Binary {
+                    left,
+                    op: op @ (BinaryOp::And | BinaryOp::Or),
+                    right,
+                } => collect_bound_chain(left, right, *op)
+                    .into_iter()
+                    .for_each(push),
+                BoundExpr::Binary { left, right, .. } => {
+                    push(left);
+                    push(right);
+                }
+                BoundExpr::Between {
+                    expr, low, high, ..
+                } => {
+                    push(expr);
+                    push(low);
+                    push(high);
+                }
+                BoundExpr::InList { expr, list, .. } => {
+                    push(expr);
+                    list.iter().for_each(push);
+                }
+                BoundExpr::Like { expr, pattern, .. } => {
+                    push(expr);
+                    push(pattern);
+                }
+                BoundExpr::Case {
+                    operand,
+                    when_then,
+                    else_expr,
+                } => operand
+                    .as_deref()
+                    .into_iter()
+                    .chain(when_then.iter().flat_map(|(w, t)| [w, t]))
+                    .chain(else_expr.as_deref())
+                    .for_each(push),
+                BoundExpr::ScalarFunc { args, .. } => args.iter().for_each(push),
+            }
+        }
+        (nodes, deepest)
+    }
+
+    /// Replace every `ColumnRef` by `replace(index, name, data_type)`. Returns `None` if one
+    /// of them has no replacement.
+    pub(crate) fn replace_columns(
+        &self,
+        replace: &dyn Fn(usize, &str, DataType) -> Option<BoundExpr>,
+    ) -> Option<BoundExpr> {
         Some(match self {
             BoundExpr::ColumnRef {
                 index,
                 name,
                 data_type,
-            } => BoundExpr::ColumnRef {
-                index: (*remap.get(*index)?)?,
-                name: name.clone(),
-                data_type: *data_type,
-            },
+            } => replace(*index, name, *data_type)?,
             BoundExpr::Param { index } => BoundExpr::Param { index: *index },
+            BoundExpr::Transition { .. } => self.clone(),
             BoundExpr::Literal(v) => BoundExpr::Literal(v.clone()),
             BoundExpr::Unary { op, expr } => BoundExpr::Unary {
                 op: *op,
-                expr: Box::new(expr.remap_columns(remap)?),
+                expr: Box::new(expr.replace_columns(replace)?),
             },
             BoundExpr::Binary {
                 left,
@@ -452,26 +540,26 @@ impl BoundExpr {
                 let chain = collect_bound_chain(left, right, *op);
                 let mut remapped = Vec::with_capacity(chain.len());
                 for item in chain {
-                    remapped.push(item.remap_columns(remap)?);
+                    remapped.push(item.replace_columns(replace)?);
                 }
                 fold_balanced_bound(remapped, *op)
             }
             BoundExpr::Binary { left, op, right } => BoundExpr::Binary {
-                left: Box::new(left.remap_columns(remap)?),
+                left: Box::new(left.replace_columns(replace)?),
                 op: *op,
-                right: Box::new(right.remap_columns(remap)?),
+                right: Box::new(right.replace_columns(replace)?),
             },
-            BoundExpr::IsNull(e) => BoundExpr::IsNull(Box::new(e.remap_columns(remap)?)),
-            BoundExpr::IsNotNull(e) => BoundExpr::IsNotNull(Box::new(e.remap_columns(remap)?)),
+            BoundExpr::IsNull(e) => BoundExpr::IsNull(Box::new(e.replace_columns(replace)?)),
+            BoundExpr::IsNotNull(e) => BoundExpr::IsNotNull(Box::new(e.replace_columns(replace)?)),
             BoundExpr::Between {
                 expr,
                 low,
                 high,
                 negated,
             } => BoundExpr::Between {
-                expr: Box::new(expr.remap_columns(remap)?),
-                low: Box::new(low.remap_columns(remap)?),
-                high: Box::new(high.remap_columns(remap)?),
+                expr: Box::new(expr.replace_columns(replace)?),
+                low: Box::new(low.replace_columns(replace)?),
+                high: Box::new(high.replace_columns(replace)?),
                 negated: *negated,
             },
             BoundExpr::InList {
@@ -481,10 +569,10 @@ impl BoundExpr {
             } => {
                 let mut new_list = Vec::with_capacity(list.len());
                 for item in list {
-                    new_list.push(item.remap_columns(remap)?);
+                    new_list.push(item.replace_columns(replace)?);
                 }
                 BoundExpr::InList {
-                    expr: Box::new(expr.remap_columns(remap)?),
+                    expr: Box::new(expr.replace_columns(replace)?),
                     list: new_list,
                     negated: *negated,
                 }
@@ -495,8 +583,8 @@ impl BoundExpr {
                 negated,
                 case_insensitive,
             } => BoundExpr::Like {
-                expr: Box::new(expr.remap_columns(remap)?),
-                pattern: Box::new(pattern.remap_columns(remap)?),
+                expr: Box::new(expr.replace_columns(replace)?),
+                pattern: Box::new(pattern.replace_columns(replace)?),
                 negated: *negated,
                 case_insensitive: *case_insensitive,
             },
@@ -506,15 +594,15 @@ impl BoundExpr {
                 else_expr,
             } => {
                 let operand = match operand {
-                    Some(op) => Some(Box::new(op.remap_columns(remap)?)),
+                    Some(op) => Some(Box::new(op.replace_columns(replace)?)),
                     None => None,
                 };
                 let mut wt = Vec::with_capacity(when_then.len());
                 for (w, t) in when_then {
-                    wt.push((w.remap_columns(remap)?, t.remap_columns(remap)?));
+                    wt.push((w.replace_columns(replace)?, t.replace_columns(replace)?));
                 }
                 let else_expr = match else_expr {
-                    Some(e) => Some(Box::new(e.remap_columns(remap)?)),
+                    Some(e) => Some(Box::new(e.replace_columns(replace)?)),
                     None => None,
                 };
                 BoundExpr::Case {
@@ -524,13 +612,13 @@ impl BoundExpr {
                 }
             }
             BoundExpr::Cast { expr, target } => BoundExpr::Cast {
-                expr: Box::new(expr.remap_columns(remap)?),
+                expr: Box::new(expr.replace_columns(replace)?),
                 target: *target,
             },
             BoundExpr::ScalarFunc { func, args } => {
                 let mut new_args = Vec::with_capacity(args.len());
                 for a in args {
-                    new_args.push(a.remap_columns(remap)?);
+                    new_args.push(a.replace_columns(replace)?);
                 }
                 BoundExpr::ScalarFunc {
                     func: *func,
@@ -546,6 +634,7 @@ impl fmt::Display for BoundExpr {
         match self {
             BoundExpr::ColumnRef { name, .. } => write!(f, "{name}"),
             BoundExpr::Param { index } => write!(f, "${}", index + 1),
+            BoundExpr::Transition { name, .. } => write!(f, "{name}"),
             BoundExpr::Literal(v) => format_expr_literal(f, v),
             BoundExpr::Unary { op, expr } => op.format(f, expr),
             BoundExpr::Binary {
@@ -637,6 +726,10 @@ pub fn eval_expr(expr: &BoundExpr, row: &[Value], params: &[Value]) -> Result<Va
             .get(*index)
             .cloned()
             .ok_or_else(|| Error::SqlExec(format!("missing SQL parameter ${}", index + 1))),
+        BoundExpr::Transition { index, name, .. } => params
+            .get(*index)
+            .cloned()
+            .ok_or_else(|| Error::SqlExec(format!("missing trigger row field {name}"))),
         BoundExpr::Literal(v) => Ok(v.clone()),
         BoundExpr::Unary { op, expr } => eval_unary_scalar(*op, eval_expr(expr, row, params)?),
         BoundExpr::Binary { left, op, right } => match op {

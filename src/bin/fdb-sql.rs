@@ -222,7 +222,11 @@ fn handle_dot_command(session: &mut SqlSession, cmd: &str, show_timing: &mut boo
                  ALTER DATABASE SET/RESET CDC, ALTER TABLE ... ENABLE/DISABLE CDC | SET/RESET CDC RETENTION,\n\
                  ALTER MATERIALIZED VIEW ... SET/RESET CDC RETENTION, SHOW CDC CONFIG/OBJECTS,\n\
                  CREATE [UNIQUE] INDEX, DROP INDEX,\n\
-                 CREATE VIEW [IF NOT EXISTS] name [(columns)] AS query,\n\
+                 CREATE VIEW [IF NOT EXISTS] name [(columns)] AS query\n\
+                     [WITH [LOCAL | CASCADED] CHECK OPTION],\n\
+                 CREATE TRIGGER name INSTEAD OF INSERT | UPDATE | DELETE ON view\n\
+                     FOR EACH ROW [WHEN (condition)] BEGIN statement; ... END,\n\
+                 DROP TRIGGER [IF EXISTS] name ON view, SHOW TRIGGERS [ON view],\n\
                  CREATE MATERIALIZED VIEW [IF NOT EXISTS] name [REFRESH SYNC | REFRESH ASYNC] AS query,\n\
                  DROP [MATERIALIZED] VIEW [IF EXISTS] name,\n\
                  INSERT [... ON CONFLICT DO NOTHING/UPDATE] / UPDATE / DELETE [RETURNING],\n\

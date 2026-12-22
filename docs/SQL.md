@@ -338,13 +338,16 @@ DROP INDEX [IF EXISTS] index_name;
 #### `CREATE VIEW` and `DROP VIEW`
 
 ```sql
-CREATE VIEW [IF NOT EXISTS] view_name [(column_name [, ...])] AS query;
+CREATE VIEW [IF NOT EXISTS] view_name [(column_name [, ...])] AS query
+    [WITH [LOCAL | CASCADED] CHECK OPTION];
 DROP VIEW [IF EXISTS] view_name;
 ```
 
 An ordinary view saves a query in the catalog. Each reference runs the query
 in the caller's transaction, including its uncommitted changes. Ordinary views
-are read-only and have no refresh process, storage for rows, CDC pin or TTL.
+have no refresh process, storage for rows, CDC pin or TTL. `INSERT`, `UPDATE`
+and `DELETE` work on [simple views](#writes-through-ordinary-views) and on views
+with an [`INSTEAD OF` trigger](#create-trigger-and-drop-trigger).
 
 ```sql
 CREATE TABLE stock (sku INT PRIMARY KEY, qty BIGINT);
@@ -357,8 +360,72 @@ DROP VIEW available;
 - A definition can read permanent tables and other ordinary views. Joins, grouping, filters, subqueries and CTEs use the normal query binder. A single statement may expand up to 256 ordinary view references with at most 32 levels of nesting.
 - Use unique output names and explicit casts for untyped nulls. A column list must name every output in order. The output schema and the expansion of `*` are fixed on creation, even after `ALTER TABLE ADD COLUMN` and restart.
 - Parameters, system columns, volatile functions, temporary tables and materialized views are rejected in definitions. A materialized view cannot depend on an ordinary view. A regular query can combine both. Caller aliases, CTEs and temporary tables cannot redirect a stored reference.
-- Create and drop outside explicit transactions. Drop dependent views first, including before dropping or renaming their source tables. `DROP VIEW` only removes ordinary views. Use `DROP MATERIALIZED VIEW` for DBSP views. `DROP TABLE`, `TRUNCATE`, `ALTER TABLE`, `CREATE INDEX` and `VACUUM` reject an ordinary view with `Error::SqlPlan`, and so does every DML target. A definition that would overflow the shared catalog page fails with `Error::PageFull`.
-- Use `SHOW TABLES` to list views, `DESCRIBE` to inspect columns and `EXPLAIN SELECT ...` to see the expanded plan. The [write specification](../specs/update_views.md) describes proposed extensions.
+- Create and drop outside explicit transactions. Drop dependent views first, including before dropping or renaming their source tables. `DROP VIEW` only removes ordinary views. Use `DROP MATERIALIZED VIEW` for DBSP views. `DROP TABLE`, `TRUNCATE`, `ALTER TABLE`, `CREATE INDEX` and `VACUUM` reject an ordinary view with `Error::SqlPlan`. A definition that would overflow the shared catalog page fails with `Error::PageFull`.
+- Use `SHOW TABLES` to list views, `DESCRIBE` to inspect columns and `EXPLAIN SELECT ...` to see the expanded plan.
+
+#### Writes through ordinary views
+
+A write to a simple view changes the table below it. A view is simple if it and
+every view below it is one `SELECT` over a single table or view with an optional
+`WHERE` and at least one writable output. Joins, subqueries, CTEs, grouping, aggregates,
+window functions, `DISTINCT`, set operations, `ORDER BY`, `LIMIT` and `OFFSET`
+make a view read-only, even where they have no effect.
+
+```sql
+CREATE TABLE products (id BIGINT PRIMARY KEY, price BIGINT NOT NULL,
+                       listed BOOLEAN DEFAULT TRUE);
+CREATE VIEW catalog (sku, price, listed, double_price) AS
+    SELECT id, price, listed, price * 2 FROM products WHERE listed
+    WITH CHECK OPTION;
+INSERT INTO catalog (sku, price) VALUES (10, 25) RETURNING *;  -- (10, 25, true, 50)
+UPDATE catalog SET price = price + 5 WHERE sku = 10;           -- 1 row
+UPDATE catalog SET listed = FALSE WHERE sku = 10;              -- fails the check
+```
+
+- An output is writable if it is a plain column that no other output of that view repeats. Expressions and casts are read-only. Assigning to them fails with `Error::SqlPlan`, even if no row matches. An `INSERT` without a column list names every column of the view.
+- `INSERT` fills table columns that the view does not show with their defaults. A hidden `NOT NULL` column without a default makes the insert fail. `UPDATE` and `DELETE` only reach rows that the view shows, and keep hidden columns as they are.
+- `RETURNING` and the affected count describe the changed table rows as the view would compute them, including rows that no longer satisfy its filter.
+- `WITH CHECK OPTION` rejects a new row that the view's filter does not accept, with `Error::SqlExec` naming the view. `FALSE` and `NULL` both fail. `CASCADED`, the default, also checks every view below. `LOCAL` checks this view and those below that have a check option of their own. Only a simple view can have the option. It does not constrain writes made directly to the table.
+- `ON CONFLICT`, `DEFAULT`, `DEFAULT VALUES`, `UPDATE ... FROM`, `DELETE ... USING` and `MERGE` do not accept a view as target. Reading a view in those statements is allowed.
+- The rows to change are chosen before the first write, so `INSERT INTO v SELECT ... FROM v` reads the view once. Those rows and the `RETURNING` results are held in memory and count toward `statement_memory_limit_bytes`.
+
+#### `CREATE TRIGGER` and `DROP TRIGGER`
+
+```sql
+CREATE TRIGGER trigger_name INSTEAD OF {INSERT | UPDATE | DELETE} ON view_name
+    FOR EACH ROW [WHEN (condition)]
+    BEGIN
+        action;
+        [action; ...]
+    END;
+DROP TRIGGER [IF EXISTS] trigger_name ON view_name;
+SHOW TRIGGERS [ON view_name];
+```
+
+A trigger replaces one kind of write to an ordinary view of any shape. Its
+actions run once for each row of the view that the statement would write.
+
+```sql
+CREATE TABLE people (id BIGINT PRIMARY KEY, name VARCHAR NOT NULL);
+CREATE TABLE phones (person_id BIGINT PRIMARY KEY, phone VARCHAR NOT NULL);
+CREATE VIEW contacts AS
+    SELECT p.id, p.name, t.phone FROM people p JOIN phones t ON p.id = t.person_id;
+CREATE TRIGGER add_contact INSTEAD OF INSERT ON contacts FOR EACH ROW
+BEGIN
+    INSERT INTO people VALUES (NEW.id, NEW.name);
+    INSERT INTO phones VALUES (NEW.id, NEW.phone);
+END;
+INSERT INTO contacts VALUES (7, 'Ada', '123');  -- 1 row
+```
+
+- `NEW` is the proposed row of an `INSERT` or `UPDATE` and `OLD` the existing row of an `UPDATE` or `DELETE`. Always qualify their columns. Columns that an `INSERT` omits are `NULL` in `NEW`. An `UPDATE` can assign to any column of the view, including computed ones.
+- Actions are `INSERT ... VALUES`, `UPDATE` and `DELETE` on permanent tables. Subqueries, parameters, volatile functions, `RETURNING` and writes to views are rejected when the trigger is created, as is everything that a view target rejects.
+- All rows are read before the first action. For each row, a `WHEN` condition that is false or `NULL` skips the row. Otherwise the actions run in order and see what earlier ones wrote. If any fails, the whole statement fails.
+- Every row whose actions ran counts as one, whatever the actions changed. `RETURNING` reports `NEW`, or `OLD` for `DELETE`, and does not read the view again.
+- A view has at most one trigger per event. Names are unique within a view. A trigger takes precedence over the automatic write. A trigger on a view below makes the automatic write of that event through an outer view fail, so write to the inner view or give the outer one a trigger too.
+- A view with a check option, and the views below it, cannot have `INSERT` or `UPDATE` triggers.
+- Create and drop triggers outside explicit transactions. A table that an action writes cannot be dropped or renamed while the trigger exists. `DROP VIEW` drops the triggers of the view.
+- Materialized views cannot be written and cannot have triggers. They follow the table changes that a view write or a trigger makes.
 
 #### `CREATE MATERIALIZED VIEW` & `DROP MATERIALIZED VIEW`
 
@@ -401,6 +468,7 @@ CHECKPOINT;
 
 - **`SHOW TABLES`:** Returns `(name VARCHAR, type VARCHAR)` with `type` in `{'TABLE', 'TEMPORARY TABLE', 'VIEW', 'MATERIALIZED VIEW', 'IN MEMORY MATERIALIZED VIEW'}`.
 - **`SHOW INDEXES [ON | FROM table]`:** Returns `(index_name VARCHAR, table_name VARCHAR, columns VARCHAR, unique BOOL, primary BOOL)`.
+- **`SHOW TRIGGERS [ON view]`:** Returns `(view_name VARCHAR, trigger_name VARCHAR, event VARCHAR, timing VARCHAR)`, ordered by view and trigger name.
 - **`SHOW CDC CONFIG`:** Returns `(setting VARCHAR, value VARCHAR)` rows for all persisted database-wide `CdcConfig` fields plus `effective_scope`. Supported in both `execute` and `execute_stream`.
 - **`SHOW CDC OBJECTS`:** Returns `(object_type VARCHAR, object_id INT64, object_name VARCHAR, explicit BOOLEAN, views INT64, slots INT64, enabled BOOLEAN, complete_from INT64, min_available INT64, min_retention_secs INT64, max_retention_secs INT64, max_retention_bytes INT64)` for base tables and materialized views. Supported in both `execute` and `execute_stream`.
 - **`SET` / `RESET` / `SHOW` (Session Settings):** Configures session settings (`max_recursion_rounds`, `max_recursion_rows`, `multiway_join`, `random_seed`, `recursive_lazy_build_threshold`, `statement_memory_limit_bytes`, `worker_threads`). Settings are non-persistent and allowed inside explicit transactions. `SET LOCAL` applies until the enclosing explicit transaction ends (`COMMIT` or `ROLLBACK`); outside an explicit transaction it validates the value and acts as a no-op. `SHOW <name>` returns `(name VARCHAR, value VARCHAR)` and `SHOW ALL` returns sorted `(name VARCHAR, value VARCHAR, description VARCHAR)`. See [CONFIGURATION.md](CONFIGURATION.md#session-settings-set--show--reset).
@@ -1001,7 +1069,8 @@ Statistics are measured per pipeline, not per operator, and times cover executio
 - a session stamp for changes to `multiway_join`,
 - `(TableId, schema_version)` for every referenced base table,
 - `(IndexId, TableId)` for every referenced secondary index (`IndexScan`, `IndexNestedLoopJoin`, `ON CONFLICT`),
-- catalog identity for ordinary views and registration identity for materialized views, and
+- catalog identity for ordinary views and registration identity for materialized views,
+- for a write to an ordinary view, whether each view on its path has a trigger for that event, and
 - a weak pointer to the `Database` handle.
 
 `execute_prepared(&stmt, params)` validates these stamps in place and executes with zero re-parsing or re-planning. If a referenced table is altered (`ALTER TABLE`) or dropped (`DROP TABLE`), a referenced index is dropped (`DROP INDEX`), or a referenced view is dropped or recreated, `execute_prepared` returns `Error::SqlExec` instead of reading stale metadata. Incremental row changes to tables or views preserve the binding.
@@ -1120,8 +1189,8 @@ The SQL binder ([`src/sql/binder/mod.rs`](../src/sql/binder/mod.rs)), IR lowerin
 
 | Category | Unsupported Features |
 | :--- | :--- |
-| **DDL & Constraints** | Array-valued index keys; `CREATE OR REPLACE VIEW`, temporary views and `WITH CHECK OPTION`; `CREATE TABLE` with table-level `CHECK` or `FOREIGN KEY` constraints; `UNIQUE NULLS NOT DISTINCT`; `DEFERRABLE` / `INITIALLY DEFERRED` / `NOT ENFORCED` constraints; `PRIMARY KEY` / `UNIQUE` / `CREATE INDEX` `INCLUDE (...)`; `ALTER TABLE` operations other than a single `ADD COLUMN` or `RENAME TO` (no `DROP COLUMN`, `RENAME COLUMN`, `ALTER COLUMN`, or adding constraints via `ALTER TABLE`); `DROP` of multiple objects in one statement; `CREATE INDEX` with non-`BTREE` `USING` methods, `DESC`, `NULLS FIRST`, expressions, operator classes, partial `WHERE` predicates, or `CONCURRENTLY`; `TRUNCATE` modifiers (`RESTART/CONTINUE IDENTITY`, `CASCADE/RESTRICT`, `ONLY`); `CREATE SCHEMA` / multi-schema namespaces; `CREATE SEQUENCE`; triggers; stored procedures. |
-| **DML** | Tuple assignments (`SET (a, b) = (1, 2)`); subqueries in `MERGE` conditions and values, `merge_action()`; `COPY`; partial index predicates in `ON CONFLICT (...) WHERE ...`; `ON DUPLICATE KEY UPDATE` (use `ON CONFLICT`); `INSERT` / `UPDATE` / `DELETE` targeting an ordinary or materialized view. |
+| **DDL & Constraints** | Array-valued index keys; `CREATE OR REPLACE VIEW` and temporary views; `CREATE TABLE` with table-level `CHECK` or `FOREIGN KEY` constraints; `UNIQUE NULLS NOT DISTINCT`; `DEFERRABLE` / `INITIALLY DEFERRED` / `NOT ENFORCED` constraints; `PRIMARY KEY` / `UNIQUE` / `CREATE INDEX` `INCLUDE (...)`; `ALTER TABLE` operations other than a single `ADD COLUMN` or `RENAME TO` (no `DROP COLUMN`, `RENAME COLUMN`, `ALTER COLUMN`, or adding constraints via `ALTER TABLE`); `DROP` of multiple objects in one statement; `CREATE INDEX` with non-`BTREE` `USING` methods, `DESC`, `NULLS FIRST`, expressions, operator classes, partial `WHERE` predicates, or `CONCURRENTLY`; `TRUNCATE` modifiers (`RESTART/CONTINUE IDENTITY`, `CASCADE/RESTRICT`, `ONLY`); `CREATE SCHEMA` / multi-schema namespaces; `CREATE SEQUENCE`; triggers on tables, `BEFORE`, `AFTER` and statement-level triggers; stored procedures. |
+| **DML** | Tuple assignments (`SET (a, b) = (1, 2)`); subqueries in `MERGE` conditions and values, `merge_action()`; `COPY`; partial index predicates in `ON CONFLICT (...) WHERE ...`; `ON DUPLICATE KEY UPDATE` (use `ON CONFLICT`); `INSERT` / `UPDATE` / `DELETE` on a materialized view, or on an ordinary view that is neither [simple](#writes-through-ordinary-views) nor has a trigger for the event. |
 | **Queries & Joins** | Non-linear `UNION ALL` recursion; references to a CTE's own recursive group inside a subquery; keyed iteration (`USING KEY`) inside a mutual recursion group; `SEARCH` and `CYCLE` with `USING KEY`, mutual or non-linear recursion; a recursive CTE that reads an enclosing `UNION` or `UNION ALL` recursion; `ROW(...)` as a value of its own; `RIGHT`/`FULL`/`ASOF JOIN LATERAL`; mixing comma-joins with explicit `JOIN`s; `GROUP BY ALL` / `ROLLUP` / `CUBE` / `GROUPING SETS`; `ORDER BY ALL`; table-valued functions other than `generate_series` and `unnest`, `TABLESAMPLE`, time-travel / `VERSION`, `PARTITION`, `JSON` paths, `WITH` hints, index directives, and `ONLY`/`*` inheritance modifiers in `FROM`; `SELECT *` / `t.*` in grouped queries; subqueries inside `CROSS JOIN` or non-`INNER`/`LEFT` `JOIN ON`; `FOR UPDATE` / `FOR SHARE` row locking. |
 | **Aggregates & Windows** | `IGNORE NULLS` / `RESPECT NULLS`; `DISTINCT` inside window functions or `ARG_MIN`/`ARG_MAX`; `GROUPS` window frames; ordered-set aggregates other than `MODE`. |
 | **Expressions & Functions** | Date/time functions (`NOW`, `EXTRACT`, `DATE_TRUNC`); trigonometric/hyperbolic math functions (`SIN`, `COS`, `TAN`, etc.); string functions beyond `LOWER`/`UPPER`/`LENGTH`/`SUBSTRING`/`TRIM`/`CONCAT` (no `REPLACE`, `SPLIT_PART`, `POSITION`, `LPAD`/`RPAD`, regex `~`/`SIMILAR TO`); the `^` spelling for XOR (use `#`); `?` / `:name` parameter placeholders (use `$1`, `$2`, ...); 3+ part compound identifiers (`schema.table.col`). |
@@ -1201,7 +1270,7 @@ cargo run --locked --bin fdb-sql -- /tmp/my_fdb < schema_and_seed.sql
 
 ### Prompts & Multi-Line Buffering
 
-- **Prompts (TTY only):** `fdb> ` (autocommit), `fdb*> ` (inside an explicit `BEGIN` transaction), `...> ` (multi-line SQL continuation until a terminating `;` is lexed by `statement_buffer_complete`).
+- **Prompts (TTY only):** `fdb> ` (autocommit), `fdb*> ` (inside an explicit `BEGIN` transaction), `...> ` (multi-line SQL continuation until a terminating `;` is lexed by `statement_buffer_complete`; the `;` after a trigger action does not end the statement).
 - **EOF behavior:** On EOF (`Ctrl-D` or end of piped script), any trailing buffered SQL without a final `;` is still executed before exiting.
 - **Error handling:** In interactive TTY mode, SQL errors print to `stderr` and the REPL continues; in `-c` and piped `stdin` mode, execution stops immediately with exit code `1`.
 
