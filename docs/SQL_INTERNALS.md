@@ -83,7 +83,7 @@ The budgets do not fit every caller's stack, so two mechanisms cover the recursi
 
 ### Lexical Scopes, Relations, and `_row_id`
 
-`BinderCtx` tracks a stack of CTE scopes (`cte_scopes: Vec<HashMap<String, CteEntry>>`) and monotonically allocates `CteId` values. When binding a table reference in `FROM`, [`bind_table_factor_query`](../src/sql/binder/mod.rs) checks `ctx.lookup_cte` from innermost to outermost scope before calling [`bind_relation`](../src/sql/binder/mod.rs), which checks base tables (`db.table_id`) and then live materialized views (`db.get_view`).
+`BinderCtx` tracks a stack of CTE scopes (`cte_scopes: Vec<HashMap<String, CteEntry>>`) and monotonically allocates `CteId` values. When binding a table reference in `FROM`, [`bind_table_factor_query`](../src/sql/binder/mod.rs) checks `ctx.lookup_cte` from innermost to outermost scope before calling [`bind_relation`](../src/sql/binder/mod.rs), which checks base tables (`db.table_id`) and then live materialized views (`db.get_view`). [Ordinary views](../src/sql/binder/ordinary.rs) expand as `BoundSource::Derived` with a fresh scope and the caller’s CTE ID allocator. Each expansion resolves permanent source IDs and the original column prefixes while retaining live table versions for plan validation. The caller’s temporary namespace applies only to names written in the caller’s query.
 
 For each base table, `bind_relation` constructs a `BoundRelation` of width `user_col_count + 1`, appending a virtual system column `_row_id` (`DataType::UInt64`, `nullable: false`, `is_system: true`) at local index `user_col_count`. Views, CTEs, and derived tables do not carry `_row_id`. Wildcards (`SELECT *` and `SELECT alias.*`) skip `is_system` columns, and DDL/DML target column lists reject `_row_id`.
 
@@ -514,6 +514,7 @@ Every `PreparedStatement` ([`planner.rs`](../src/sql/planner.rs)) records the fo
 | `database: Option<Weak<Database>>` | `SqlSession::prepare` | Executed on a different `Database` handle (including one reopened at the same directory). |
 | `plan_settings_stamp: u64` | `SqlSession::prepare` snapshots the session's planner settings stamp | Changing the effective `multiway_join` setting advances the stamp. |
 | `schema_stamps: Vec<(TableId, u32)>` | `collect_graph_stamps` (on **both** raw and optimized `PlanGraph`s so even constant-folded/eliminated scans stay guarded) and DML/DDL planners | Table is dropped or altered (`ALTER TABLE ADD COLUMN` increments `schema.version`). |
+| `ordinary_stamps: Vec<(String, ViewId)>` | Direct ordinary view references captured during binding | Dropping or recreating a named view invalidates the plan. Dependency checks prevent replacing a nested view while its parent exists. |
 | `view_stamps: Vec<(String, u64)>` | `collect_graph_stamps` (`RelNode::ViewScan`) | Referenced materialized view is dropped or replaced with a new `registration_id`. |
 | `index_stamps: Vec<(IndexId, TableId)>` | `IndexScan`, `IndexNestedLoopJoin`, `dml_index_candidates`, `ON CONFLICT` index target | Referenced secondary index is dropped (or its `table_id` mismatches). |
 

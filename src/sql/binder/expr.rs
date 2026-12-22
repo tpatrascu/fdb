@@ -1418,6 +1418,7 @@ pub(super) fn wrap_array_subquery_hir(mut bound_sub: BoundQuery) -> Result<HirEx
         output_columns: out_meta.clone(),
     };
     let wrapper_query = BoundQuery {
+        bindings: None,
         ctes: Vec::new(),
         body: BoundSetExpr::Select(Box::new(wrapper_select)),
         order_by: Vec::new(),

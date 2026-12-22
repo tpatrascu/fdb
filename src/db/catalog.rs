@@ -84,6 +84,7 @@ impl Database {
     /// Tables and views share one namespace. Call with `catalog_persist_lock` held, which keeps
     /// a view of that name from being registered meanwhile.
     fn check_no_view_named(&self, name: &str) -> Result<()> {
+        self.check_no_ordinary_view(name)?;
         if self.views.get_view(name).is_some() {
             return Err(Error::SqlPlan(format!(
                 "cannot create table '{name}': a materialized view with that name already exists"
@@ -93,6 +94,19 @@ impl Database {
     }
 
     fn check_no_views_read(&self, table_id: TableId, action: &str, table: &str) -> Result<()> {
+        if let Some(view) = self
+            .catalog
+            .read()
+            .unwrap()
+            .ordinary_views
+            .iter()
+            .find(|view| view.table_bindings.iter().any(|b| b.table_id == table_id))
+        {
+            return Err(Error::SqlExec(format!(
+                "cannot {action} table '{table}' because view '{}' depends on it",
+                view.name
+            )));
+        }
         let views: Vec<String> = self
             .views
             .views_in_order()

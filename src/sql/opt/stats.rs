@@ -1129,7 +1129,7 @@ pub(crate) fn subplan_is_non_deterministic(graph: &PlanGraph, root: NodeId) -> b
     false
 }
 
-fn node_has_non_deterministic_expr(node: &RelNode) -> bool {
+pub(crate) fn node_has_non_deterministic_expr(node: &RelNode) -> bool {
     match node {
         RelNode::Scan { pushed_filters, .. } => {
             pushed_filters.iter().any(MirExpr::is_non_deterministic)

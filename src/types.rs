@@ -60,7 +60,7 @@ impl TableId {
     }
 }
 
-/// Materialized view identifier. The IDs of durable views are in the catalog.
+/// View identifier. Ordinary and durable materialized views share a catalog allocator.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
 pub struct ViewId(pub u32);
 

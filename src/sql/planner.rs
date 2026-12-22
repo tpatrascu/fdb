@@ -25,7 +25,7 @@ use crate::exec::pipeline::recursive::{
 use crate::exec::pipeline::sort::SortKeySpec;
 use crate::exec::pipeline::window::VecWindowFunc;
 use crate::exec::vec_expr::VecExpr;
-use crate::page::meta::{RequestedStorage, ViewOptions, ViewRefreshMode};
+use crate::page::meta::{OrdinaryViewEntry, RequestedStorage, ViewOptions, ViewRefreshMode};
 use crate::sql::binder::{
     AggKind, BoundAlterDatabaseCdc, BoundConflictTarget, BoundDelete, BoundInsert,
     BoundInsertSource, BoundMerge, BoundOnConflict, BoundQuery, BoundRelation,
@@ -55,6 +55,9 @@ pub struct PreparedStatement {
     pub schema_stamps: Vec<(TableId, u32)>,
     /// Named view registrations referenced by the bound statement.
     pub view_stamps: Vec<(String, u64)>,
+    pub(crate) ordinary_stamps: Vec<(String, ViewId)>,
+    /// When a query expands a view, only its own names can be shadowed.
+    pub(crate) direct_tables: Vec<TableId>,
     /// `(index_id, table_id)` pairs validated before execution.
     pub index_stamps: Vec<(IndexId, TableId)>,
     /// Snapshot of [`crate::sql::settings::SessionSettings::plan_settings_stamp`] at prepare time.
@@ -93,7 +96,10 @@ impl PhysicalPlan {
     /// The `(name, is_index)` pairs this plan resolves at execution time.
     pub(crate) fn resolved_names(&self) -> Vec<(&str, bool)> {
         match self {
-            PhysicalPlan::DropTable { name, .. } | PhysicalPlan::DescribeTable { name } => {
+            PhysicalPlan::DropTable { name, .. }
+            | PhysicalPlan::DropView { name, .. }
+            | PhysicalPlan::DropMaterializedView { name, .. }
+            | PhysicalPlan::DescribeTable { name } => {
                 vec![(name, false)]
             }
             PhysicalPlan::Truncate { tables } => {
@@ -282,6 +288,14 @@ pub enum PhysicalPlan {
     ShowIndexes {
         table_name: Option<String>,
     },
+    CreateView {
+        entry: Box<OrdinaryViewEntry>,
+        if_not_exists: bool,
+    },
+    DropView {
+        name: String,
+        if_exists: bool,
+    },
     CreateMaterializedView {
         name: String,
         sql_definition: String,
@@ -349,6 +363,18 @@ pub(crate) fn plan_statement_with_mode(
     stmt: BoundStatement,
     optimize_enabled: bool,
 ) -> Result<PreparedStatement> {
+    let mut ordinary_stamps = Vec::new();
+    let mut direct_tables = Vec::new();
+    if let BoundStatement::CreateView { sources, entry, .. } = &stmt {
+        ordinary_stamps.clone_from(sources);
+        direct_tables.extend(entry.table_bindings.iter().map(|b| b.table_id));
+    } else if let Some(bindings) = stmt.query_bindings().filter(|b| !b.views.is_empty()) {
+        ordinary_stamps.extend(bindings.views.iter().map(|(name, id)| (name.clone(), *id)));
+        direct_tables.extend(bindings.tables.keys().copied());
+        if let BoundStatement::Insert(insert) = &stmt {
+            direct_tables.push(insert.table_id);
+        }
+    }
     let mut stamps = Vec::new();
     let mut view_stamps = Vec::new();
     let mut index_stamps = Vec::new();
@@ -363,6 +389,8 @@ pub(crate) fn plan_statement_with_mode(
     Ok(PreparedStatement {
         plan,
         schema_stamps: stamps,
+        ordinary_stamps,
+        direct_tables,
         view_stamps,
         index_stamps,
         plan_settings_stamp: 0,
@@ -572,6 +600,22 @@ fn plan_stmt_inner(
             Ok(PhysicalPlan::DropIndex { name, if_exists })
         }
         BoundStatement::ShowIndexes { table_name } => Ok(PhysicalPlan::ShowIndexes { table_name }),
+        BoundStatement::CreateView {
+            entry,
+            if_not_exists,
+            ..
+        } => {
+            for b in &entry.table_bindings {
+                push_stamp(stamps, b.table_id, b.schema_version);
+            }
+            Ok(PhysicalPlan::CreateView {
+                entry,
+                if_not_exists,
+            })
+        }
+        BoundStatement::DropView { name, if_exists } => {
+            Ok(PhysicalPlan::DropView { name, if_exists })
+        }
         BoundStatement::CreateMaterializedView {
             name,
             sql_definition,
@@ -579,6 +623,7 @@ fn plan_stmt_inner(
             options,
             if_not_exists,
         } => {
+            query.reject_ordinary_sources()?;
             // Collect stamps by lowering the view query (validating references).
             let raw = lower_query(&query)?;
             collect_graph_stamps(&raw, stamps, view_stamps);
@@ -4520,6 +4565,12 @@ impl PhysicalPlan {
                     let _ = write!(out, ", ttl_secs={ttl}");
                 }
                 out.push(']');
+            }
+            PhysicalPlan::CreateView { entry, .. } => {
+                let _ = write!(out, "{pad}CreateView [view={}]", entry.name);
+            }
+            PhysicalPlan::DropView { name, .. } => {
+                let _ = write!(out, "{pad}DropView [view={name}]");
             }
             PhysicalPlan::DropMaterializedView { name, .. } => {
                 let _ = write!(out, "{pad}DropMaterializedView [view={name}]");

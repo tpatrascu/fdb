@@ -536,9 +536,16 @@ impl<'a> SessionCatalog<'a> {
         }
     }
     pub fn table_id(&self, name: &str) -> Result<TableId> {
-        self.temp
-            .and_then(|t| t.id(name))
-            .map_or_else(|| self.db.table_id(name), Ok)
+        if let Some(id) = self.temp.and_then(|t| t.id(name)) {
+            return Ok(id);
+        }
+        self.db.table_id(name).map_err(|e| {
+            if self.db.ordinary_view_id(name).is_some() {
+                Error::SqlPlan(format!("'{name}' is a view, not a table"))
+            } else {
+                e
+            }
+        })
     }
     pub fn table_exists(&self, name: &str) -> bool {
         self.table_id(name).is_ok()

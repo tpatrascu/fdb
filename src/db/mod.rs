@@ -60,8 +60,8 @@ use crate::mvcc::hint_sweeper::{
 use crate::mvcc::txn::{Snapshot, TxnManager};
 use crate::page::btree_internal::BTreeInternalRef;
 use crate::page::meta::{
-    CatalogData, EventTimeFloor, IndexCatalogEntry, MetaPageData, TableCatalogEntry,
-    ViewCatalogEntry, ViewOptions, ViewRefreshMode,
+    CatalogData, EventTimeFloor, IndexCatalogEntry, MetaPageData, OrdinaryViewEntry,
+    TableCatalogEntry, ViewCatalogEntry, ViewOptions, ViewRefreshMode,
 };
 use crate::page::pax_leaf::{DEFAULT_AVG_VARLEN_BUDGET, PaxLeafRef};
 use crate::page::{
@@ -216,6 +216,7 @@ struct CatalogState {
     /// The durable definition of every registered view. An entry joins or leaves together with
     /// its registration, right after the catalog image that says so was queued in the WAL.
     views_catalog: Vec<ViewCatalogEntry>,
+    ordinary_views: Vec<OrdinaryViewEntry>,
     event_time: BTreeMap<ViewId, EventTimeFloor>,
     /// Seconds after which each durable view that has a TTL expires unused.
     view_ttl: BTreeMap<ViewId, u32>,
@@ -721,6 +722,7 @@ impl Database {
             index_ids_by_name,
             table_indexes,
             views_catalog: catalog_data.views,
+            ordinary_views: catalog_data.ordinary_views,
             event_time: catalog_data.event_time,
             view_ttl: catalog_data.view_ttl,
             cdc_config: catalog_data.cdc_config,
@@ -814,6 +816,7 @@ impl Database {
         if !db.cdc.list_slots().is_empty() {
             db.wal.sync_recovered()?;
         }
+        db.validate_ordinary_views()?;
         db.recover_views()?;
         if has_age_retention {
             db.view_checkpoints.ensure_running()?;
@@ -1167,6 +1170,7 @@ fn find_max_row_id_in_tree(bp: &BufferPool, root: PageId) -> Result<u64> {
 mod cdc;
 use cdc::*;
 mod catalog;
+mod ordinary_views;
 pub(crate) use catalog::backfill_index;
 mod commit;
 mod view_checkpoint;

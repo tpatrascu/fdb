@@ -183,7 +183,9 @@ pub(super) fn bind_merge(
         });
     }
     drop(scope);
+    ctx.bindings.record(&target);
     let query = BoundQuery {
+        bindings: Some(Box::new(ctx.bindings)),
         ctes: Vec::new(),
         body: BoundSetExpr::Select(Box::new(BoundSelect {
             from: Some(from),

@@ -105,7 +105,11 @@ fn cmd_summary(db_dir: &Path) -> fdb::Result<()> {
     println!("CDC Flushed TS   : {}", meta.cdc_flushed_commit_ts);
     println!("Tables           : {}", catalog.tables.len());
     println!("Indexes          : {}", catalog.indexes.len());
-    println!("Views            : {}", catalog.views.len());
+    println!(
+        "Views            : {}",
+        catalog.views.len() + catalog.ordinary_views.len()
+    );
+    println!("Ordinary views   : {}", catalog.ordinary_views.len());
     println!(
         "CDC Config       : capture={:?} min_ret={}s max_ret={}s max_bytes={}B view_min={}s view_max={}s view_bytes={}B table_overrides={} view_overrides={}",
         catalog.cdc_config.capture,

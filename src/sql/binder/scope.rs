@@ -19,7 +19,9 @@ pub(super) struct BinderCtx<'db> {
     db: &'db dyn RelationCatalog,
     pub(super) exts: &'db CteExtensions,
     pub(super) cte_scopes: Vec<HashMap<String, CteEntry>>,
-    next_cte_id: u32,
+    pub(super) next_cte_id: u32,
+    pub(super) bindings: QueryBindings,
+    pub(super) expansion: ViewExpansion,
     /// Expression levels open on the current path, see [`MAX_PATH_EXPR_DEPTH`].
     expr_depth: usize,
     /// Active when probing whether a `WITH RECURSIVE` CTE actually references its group.
@@ -36,6 +38,8 @@ impl<'db> BinderCtx<'db> {
             exts,
             cte_scopes: Vec::new(),
             next_cte_id: 0,
+            bindings: Default::default(),
+            expansion: Default::default(),
             expr_depth: 0,
             probing_self_ref: false,
             saw_self_ref: false,
@@ -258,6 +262,7 @@ pub(super) fn bind_table_factor_dml(
                 inheritance.as_ref(),
             )?;
             let tname = normalize_object_name(&name)?;
+            reject_view_target(db, &tname)?;
             bind_relation(db, &tname, alias.as_ref().map(|a| &a.name), offset)
         }
         other => Err(Error::SqlPlan(format!(
@@ -740,7 +745,41 @@ pub(super) fn bind_table_factor_query(
                     }
                 }
             }
-            let mut rel = bind_relation(ctx.db, &tname, alias.as_ref().map(|a| &a.name), offset)?;
+            let ident = alias.as_ref().map(|a| &a.name);
+            let mut rel = match bind_relation(ctx.db, &tname, ident, offset) {
+                Ok(rel) => {
+                    ctx.bindings.record(&rel);
+                    rel
+                }
+                Err(Error::TableNotFound(_)) => {
+                    let db = ctx
+                        .db
+                        .ordinary_database()
+                        .ok_or_else(|| Error::TableNotFound(tname.clone()))?;
+                    let entry = db
+                        .ordinary_view(&tname)
+                        .ok_or_else(|| Error::TableNotFound(tname.clone()))?;
+                    if let Some(previous) = ctx.bindings.views.insert(tname.clone(), entry.view_id)
+                        && previous != entry.view_id
+                    {
+                        return Err(Error::SqlPlan(format!(
+                            "view '{tname}' changed during binding"
+                        )));
+                    }
+                    let query = expand_view(db, &entry, &mut ctx.next_cte_id, &mut ctx.expansion)
+                        .map_err(|e| {
+                        // Nothing protects the sources once the view itself is dropped.
+                        if db.ordinary_view_id(&tname) == Some(entry.view_id) {
+                            e
+                        } else {
+                            Error::SqlPlan(format!("view '{tname}' changed during binding"))
+                        }
+                    })?;
+                    let qualifier = ident.map(normalize_ident).unwrap_or_else(|| tname.clone());
+                    derived_relation(query, tname, qualifier, offset)
+                }
+                Err(e) => return Err(e),
+            };
             apply_column_aliases(
                 &mut rel.columns,
                 rel.user_col_count,
@@ -799,39 +838,53 @@ pub(super) fn bind_table_factor_query(
                 .as_ref()
                 .map(|a| normalize_ident(&a.name))
                 .unwrap_or_default();
-            let user_col_count = bound_sub.output_columns.len();
-            let mut columns: Vec<ScopeColumn> = bound_sub
-                .output_columns
-                .iter()
-                .map(|c| ScopeColumn {
-                    name: c.name.clone(),
-                    data_type: c.data_type,
-                    nullable: c.nullable,
-                    is_system: false,
-                })
-                .collect();
-            let col_alias_ctx = if rel_alias.is_empty() {
+            let mut rel = derived_relation(bound_sub, rel_alias.clone(), rel_alias, offset);
+            let col_alias_ctx = if rel.alias.is_empty() {
                 "derived table"
             } else {
-                &rel_alias
+                &rel.alias
             };
-            apply_column_aliases(&mut columns, user_col_count, alias.as_ref(), col_alias_ctx)?;
-            let width = columns.len();
-            Ok(BoundRelation {
-                source: BoundSource::Derived(Box::new(bound_sub)),
-                name: rel_alias.clone(),
-                alias: rel_alias,
-                offset,
-                width,
-                user_col_count,
-                columns,
-                schema_version: None,
-                indexes: Vec::new(),
-            })
+            apply_column_aliases(
+                &mut rel.columns,
+                rel.user_col_count,
+                alias.as_ref(),
+                col_alias_ctx,
+            )?;
+            Ok(rel)
         }
         other => Err(Error::SqlPlan(format!(
             "unsupported FROM table factor: {other}"
         ))),
+    }
+}
+
+fn derived_relation(
+    query: BoundQuery,
+    name: String,
+    alias: String,
+    offset: usize,
+) -> BoundRelation {
+    let width = query.output_columns.len();
+    let columns = query
+        .output_columns
+        .iter()
+        .map(|c| ScopeColumn {
+            name: c.name.clone(),
+            data_type: c.data_type,
+            nullable: c.nullable,
+            is_system: false,
+        })
+        .collect();
+    BoundRelation {
+        source: BoundSource::Derived(Box::new(query)),
+        name,
+        alias,
+        offset,
+        width,
+        user_col_count: width,
+        columns,
+        schema_version: None,
+        indexes: Vec::new(),
     }
 }
 

@@ -2602,3 +2602,210 @@ fn g7_views_match_their_queries_under_random_changes() {
         close(s);
     }
 }
+
+#[test]
+fn ordinary_view_definitions_survive_wal_replay_and_checkpoint() {
+    let dir = TestDir::new("ordinary");
+    let crash = TestDir::new("ordinary_wal");
+    let mut s = open(&dir);
+    s.execute_batch(
+        "CREATE TABLE t (a INT, b VARCHAR);
+         INSERT INTO t VALUES (1, 'λ;é');
+         CREATE VIEW \"Selected\" (k, txt) AS SELECT * FROM t WHERE b = 'λ;é';
+         CREATE VIEW nested AS SELECT * FROM \"Selected\";
+         CREATE VIEW gone AS SELECT 1 AS k;
+         DROP VIEW gone;",
+    )
+    .unwrap();
+    assert!(s.execute(r#"CREATE VIEW "" AS SELECT 1 AS one"#).is_err());
+    let stmt = s.prepare("SELECT * FROM nested").unwrap();
+    s.execute("ALTER TABLE t ADD COLUMN extra INT DEFAULT 3")
+        .unwrap();
+    assert!(s.execute_prepared(&stmt, &[]).is_err());
+    assert_eq!(
+        bag(&mut s, "SELECT * FROM nested"),
+        bag(&mut s, "SELECT a,b FROM t")
+    );
+    let padding = "p".repeat(9000);
+    assert!(matches!(
+        s.execute(&format!("CREATE VIEW big AS SELECT '{padding}' AS txt")),
+        Err(Error::PageFull { .. })
+    ));
+    crash_copy(&dir, &crash);
+    s.db().checkpoint().unwrap();
+    close(s);
+    for path in [&dir, &crash] {
+        let mut s = open(path);
+        assert!(s.execute("SELECT * FROM gone").is_err());
+        assert!(s.execute("SELECT * FROM big").is_err());
+        assert!(s.execute("SELECT extra FROM nested").is_err());
+        s.execute("INSERT INTO t (a, b) VALUES (2, 'λ;é')").unwrap();
+        assert_eq!(
+            bag(&mut s, "SELECT * FROM nested"),
+            bag(&mut s, "SELECT a,b FROM t")
+        );
+        assert!(s.execute("DROP VIEW \"Selected\"").is_err());
+        s.execute_batch("DROP VIEW nested; DROP VIEW \"Selected\"; DROP TABLE t")
+            .unwrap();
+        close(s);
+        let mut s = open(path);
+        assert!(s.execute("SELECT * FROM nested").is_err());
+    }
+}
+
+fn stored_catalog(dir: &Path) -> fdb::page::meta::CatalogData {
+    use fdb::storage::disk::DiskManager;
+    let disk = DiskManager::open_readonly(dir.join("data.pax"), config().page_size).unwrap();
+    let page = disk.read_page(fdb::PageId::CATALOG).unwrap();
+    fdb::page::meta::CatalogData::read_from(&page).unwrap()
+}
+
+#[test]
+fn ordinary_views_survive_unrelated_catalog_changes_and_never_reuse_an_id() {
+    let dir = TestDir::new("ordinary_mixed");
+    let mut s = open(&dir);
+    s.execute_batch(
+        "CREATE TABLE t (a INT, b INT);
+         INSERT INTO t VALUES (1, 2);
+         CREATE VIEW v AS SELECT * FROM t;
+         CREATE MATERIALIZED VIEW m WITH (ttl_secs = 1000) AS SELECT a FROM t;
+         CREATE VIEW w AS SELECT a AS k FROM v;",
+    )
+    .unwrap();
+    let before = {
+        s.db().checkpoint().unwrap();
+        stored_catalog(&dir).ordinary_views
+    };
+    for sql in [
+        "CREATE TABLE other (x INT)",
+        "CREATE INDEX t_a ON t (a)",
+        "ALTER TABLE t ADD COLUMN c INT",
+        "ALTER MATERIALIZED VIEW m SET (ttl_secs = 2000)",
+        "ALTER DATABASE SET CDC CAPTURE TABLES (t)",
+        "ALTER TABLE other RENAME TO renamed",
+        "DROP INDEX t_a",
+        "DROP TABLE renamed",
+        "DROP MATERIALIZED VIEW m",
+        "TRUNCATE t",
+        "INSERT INTO t VALUES (1, 2, 3)",
+        "CHECKPOINT",
+    ] {
+        s.execute(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+        let crash = TestDir::new("ordinary_mixed_crash");
+        crash_copy(&dir, &crash);
+        let mut copy = open(&crash);
+        let views = bag(&mut copy, "SHOW TABLES");
+        assert!(bag(&mut copy, "DESCRIBE v").len() == 2, "{sql}: {views:?}");
+        assert_eq!(
+            bag(&mut copy, "SELECT k FROM w"),
+            bag(&mut copy, "SELECT a FROM t"),
+            "{sql}"
+        );
+        copy.db().checkpoint().unwrap();
+        close(copy);
+        assert_eq!(stored_catalog(&crash).ordinary_views, before, "{sql}");
+    }
+
+    // Drop the highest ID, recover from the log alone, and create again.
+    s.execute("CREATE VIEW last AS SELECT 1 AS one").unwrap();
+    s.db().checkpoint().unwrap();
+    let retired = stored_catalog(&dir).ordinary_views.last().unwrap().view_id;
+    s.execute("DROP VIEW last").unwrap();
+    let crash = TestDir::new("ordinary_ids_crash");
+    crash_copy(&dir, &crash);
+    close(s);
+    for path in [&dir, &crash] {
+        let mut s = open(path);
+        s.execute_batch("CREATE VIEW last AS SELECT 1 AS one; CHECKPOINT")
+            .unwrap();
+        close(s);
+        let id = stored_catalog(path).ordinary_views.last().unwrap().view_id;
+        assert!(id > retired, "{id:?} reuses {retired:?}");
+    }
+}
+
+#[test]
+fn a_damaged_ordinary_view_fails_open_without_running_its_text() {
+    use fdb::page::meta::{CatalogData, OrdinaryViewEntry};
+    use fdb::storage::disk::DiskManager;
+    let dir = TestDir::new("ordinary_damage");
+    let mut s = open(&dir);
+    s.execute_batch(
+        "CREATE TABLE t (a INT, b INT);
+         INSERT INTO t VALUES (1, 2);
+         CREATE TABLE u (a INT, b INT);
+         CREATE VIEW v AS SELECT a, b FROM t;
+         CREATE VIEW w AS SELECT a FROM v;
+         CHECKPOINT;",
+    )
+    .unwrap();
+    close(s);
+    type Damage = fn(&mut Vec<OrdinaryViewEntry>);
+    let cases: [(&str, Damage); 14] = [
+        ("not a query", |v| {
+            v[1].sql_definition = "DELETE FROM t".into()
+        }),
+        ("ddl", |v| v[1].sql_definition = "DROP TABLE t".into()),
+        ("two statements", |v| {
+            v[1].sql_definition.push_str("; DELETE FROM t")
+        }),
+        ("into", |v| {
+            v[1].sql_definition = "SELECT a INTO x FROM v".into()
+        }),
+        ("syntax", |v| {
+            v[1].sql_definition = "SELECT FROM WHERE".into()
+        }),
+        ("empty", |v| v[1].sql_definition.clear()),
+        ("another table", |v| {
+            v[0].sql_definition = "SELECT a, b FROM u".into()
+        }),
+        ("missing source", |v| {
+            v[1].sql_definition = "SELECT a FROM gone".into()
+        }),
+        ("volatile", |v| {
+            v[1].sql_definition = "SELECT a FROM v WHERE random() < 2".into()
+        }),
+        ("unlisted view", |v| v[1].source_view_ids.clear()),
+        ("prefix", |v| v[0].table_bindings[0].visible_columns = 1),
+        ("wide prefix", |v| {
+            v[0].table_bindings[0].visible_columns = 9
+        }),
+        ("version", |v| v[0].table_bindings[0].schema_version = 0),
+        ("output", |v| v[1].columns[0].data_type = DataType::VarChar),
+    ];
+    for (what, damage) in cases {
+        let copy = TestDir::new("ordinary_damage_copy");
+        crash_copy(&dir, &copy);
+        let edit = |damage: Damage| {
+            let (disk, _) =
+                DiskManager::open_or_create(copy.join("data.pax"), config().page_size).unwrap();
+            let mut page = disk.read_page(fdb::PageId::CATALOG).unwrap();
+            let mut catalog = CatalogData::read_from(&page).unwrap();
+            let saved = catalog.ordinary_views.clone();
+            damage(&mut catalog.ordinary_views);
+            page.with_mut(|b| catalog.write_to(b)).unwrap();
+            disk.write_page(fdb::PageId::CATALOG, &mut page).unwrap();
+            saved
+        };
+        let saved = edit(damage);
+        assert!(Database::open(&*copy, config()).is_err(), "{what}");
+        // Put the definitions back. The failed open changed nothing else.
+        {
+            let (disk, _) =
+                DiskManager::open_or_create(copy.join("data.pax"), config().page_size).unwrap();
+            let mut page = disk.read_page(fdb::PageId::CATALOG).unwrap();
+            let mut catalog = CatalogData::read_from(&page).unwrap();
+            catalog.ordinary_views = saved;
+            page.with_mut(|b| catalog.write_to(b)).unwrap();
+            disk.write_page(fdb::PageId::CATALOG, &mut page).unwrap();
+        }
+        let mut s = open(&copy);
+        assert_eq!(
+            bag(&mut s, "SELECT * FROM t"),
+            bag(&mut s, "VALUES (1::INT, 2::INT)"),
+            "{what}"
+        );
+        assert_eq!(bag(&mut s, "SELECT * FROM w").len(), 1, "{what}");
+        close(s);
+    }
+}

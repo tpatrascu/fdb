@@ -33,6 +33,7 @@ pub(crate) struct BoundViewPlan {
 
 impl BoundViewPlan {
     pub fn bind(db: &Database, query: &BoundQuery, options: ViewOptions) -> Result<Self> {
+        query.reject_ordinary_sources()?;
         let mode = options.refresh_mode;
         let unsorted;
         let query = if query.sorts_only_for_distinct_on() {

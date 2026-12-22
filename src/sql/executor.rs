@@ -34,7 +34,7 @@ use crate::sql::planner::PhysicalPlan;
 use crate::sql::settings::{SessionExecSettings, SessionSettings, SettingKey};
 use crate::sql::types::{ColumnMeta, coerce_value, format_value, row_id_comparison_pivot};
 use crate::sql::views::{create_dbsp_materialized_view, view_columns};
-use crate::types::{DataType, IndexId, RowId, TableId, TableSchema, Value};
+use crate::types::{DataType, IndexId, RowId, TableId, TableSchema, Value, ViewId};
 
 #[derive(Default)]
 struct CancelState {
@@ -239,7 +239,7 @@ impl<'a> SqlBatchStream<'a> {
             return self.finish(None);
         }
         // Re-check the catalog stamps before producing another pipeline batch: this stream can
-        // outlive an `ALTER TABLE ADD COLUMN` or a `DROP MATERIALIZED VIEW`, neither of which is
+        // outlive an `ALTER TABLE ADD COLUMN` or a view drop, neither of which is
         // blocked by its read snapshot. Terminating through `finish` keeps the MVCC snapshot
         // release on this path identical to every other failure exit.
         //
@@ -566,6 +566,9 @@ fn execute_plan_inner(
             for t in db.list_tables() {
                 rows.push(vec![Value::VarChar(t), Value::VarChar("TABLE".into())]);
             }
+            for name in db.ordinary_view_names() {
+                rows.push(vec![Value::VarChar(name), Value::VarChar("VIEW".into())]);
+            }
             for (name, in_memory) in db.list_views_and_storage() {
                 let kind = if in_memory {
                     "IN MEMORY MATERIALIZED VIEW"
@@ -606,8 +609,11 @@ fn execute_plan_inner(
                     rows,
                 });
             }
-            if let Some(view) = db.get_view(name) {
-                let cols = view_columns(&view);
+            if let Some(cols) = db
+                .ordinary_view(name)
+                .map(|v| v.columns)
+                .or_else(|| db.get_view(name).map(|view| view_columns(&view)))
+            {
                 let rows = cols
                     .into_iter()
                     .map(|c| {
@@ -1341,17 +1347,38 @@ fn execute_plan_inner(
                 });
             }
             ensure_no_open_txn(active_txn, "DROP TABLE")?;
-            if !db.table_exists(name) {
-                if *if_exists {
+            match catalog.table_id(name) {
+                Ok(_) => {}
+                Err(Error::TableNotFound(_)) if *if_exists => {
                     return Ok(SqlResult::CommandOk {
                         tag: "DROP TABLE".into(),
                     });
                 }
-                return Err(Error::TableNotFound(name.clone()));
+                Err(e) => return Err(e),
             }
             db.drop_table(name)?;
             Ok(SqlResult::CommandOk {
                 tag: "DROP TABLE".into(),
+            })
+        }
+        PhysicalPlan::CreateView {
+            entry,
+            if_not_exists,
+        } => {
+            ensure_no_open_txn(active_txn, "CREATE VIEW")?;
+            db.create_ordinary_view((**entry).clone(), *if_not_exists)?;
+            Ok(SqlResult::CommandOk {
+                tag: "CREATE VIEW".into(),
+            })
+        }
+        PhysicalPlan::DropView { name, if_exists } => {
+            ensure_no_open_txn(active_txn, "DROP VIEW")?;
+            if catalog.table_exists(name) {
+                return Err(Error::SqlPlan(format!("'{name}' is not an ordinary view")));
+            }
+            db.drop_ordinary_view(name, *if_exists)?;
+            Ok(SqlResult::CommandOk {
+                tag: "DROP VIEW".into(),
             })
         }
         PhysicalPlan::CreateMaterializedView {
@@ -1379,6 +1406,11 @@ fn execute_plan_inner(
         }
         PhysicalPlan::DropMaterializedView { name, if_exists } => {
             ensure_no_open_txn(active_txn, "DROP MATERIALIZED VIEW")?;
+            if catalog.table_exists(name) || db.ordinary_view_id(name).is_some() {
+                return Err(Error::SqlPlan(format!(
+                    "'{name}' is not a materialized view"
+                )));
+            }
             let dropped = db.drop_view(name)?;
             if !dropped && !*if_exists {
                 return Err(Error::SqlPlan(format!(
@@ -1863,6 +1895,7 @@ fn ensure_no_open_txn(active_txn: &Option<OwnedTransaction>, op: &str) -> Result
 pub struct PreparedStamps {
     schema: Vec<(TableId, u32)>,
     views: Vec<(String, u64)>,
+    ordinary: Vec<(String, ViewId)>,
     indexes: Vec<(IndexId, TableId)>,
 }
 
@@ -1872,18 +1905,20 @@ impl PreparedStamps {
     pub fn new(
         schema: Vec<(TableId, u32)>,
         views: Vec<(String, u64)>,
+        ordinary: Vec<(String, ViewId)>,
         indexes: Vec<(IndexId, TableId)>,
     ) -> Self {
         Self {
             schema,
             views,
+            ordinary,
             indexes,
         }
     }
 
     /// Re-check every stamp against the live catalog.
     pub fn validate(&self, db: &Database) -> Result<()> {
-        validate_stamps(db, &self.schema, &self.views, &self.indexes)
+        validate_stamps(db, &self.schema, &self.views, &self.ordinary, &self.indexes)
     }
 }
 
@@ -1895,11 +1930,12 @@ impl PreparedStamps {
 ///
 /// It takes borrowed slices rather than a [`PreparedStamps`] so the pre-execution check can
 /// validate a `PreparedStatement` in place: that path runs on every OLTP execution and must not
-/// allocate just to read three stamp lists.
+/// allocate just to read the stamp lists.
 pub(crate) fn validate_stamps(
     db: &Database,
     schema: &[(TableId, u32)],
     views: &[(String, u64)],
+    ordinary: &[(String, ViewId)],
     indexes: &[(IndexId, TableId)],
 ) -> Result<()> {
     let vanished = |tid: TableId| {
@@ -1922,6 +1958,13 @@ pub(crate) fn validate_stamps(
     }
     for (name, registration_id) in views {
         prepared_view(db, name, *registration_id)?;
+    }
+    for (name, id) in ordinary {
+        if db.ordinary_view_id(name) != Some(*id) {
+            return Err(Error::SqlExec(format!(
+                "prepared statement invalidated: view '{name}' was dropped or replaced"
+            )));
+        }
     }
     for &(iid, expected_tid) in indexes {
         let def = db.index_def(iid).map_err(|_| {

@@ -14,6 +14,7 @@ pub(super) struct CatalogChange<'a> {
     pub(super) extra_indexes: &'a [Arc<IndexHandle>],
     pub(super) added_view: Option<&'a ViewCatalogEntry>,
     pub(super) removed_view: Option<ViewId>,
+    pub(super) ordinary_views: Option<&'a [OrdinaryViewEntry]>,
     pub(super) cdc_config: Option<&'a CdcConfig>,
     /// The new TTL of one view, `None` for no TTL.
     pub(super) view_ttl: Option<(ViewId, Option<u32>)>,
@@ -111,6 +112,10 @@ impl CatalogWriter {
                 tables,
                 indexes,
                 views,
+                ordinary_views: change
+                    .ordinary_views
+                    .unwrap_or(&cat.ordinary_views)
+                    .to_vec(),
                 next_view_id: cat.next_view_id,
                 cdc_config,
                 event_time,

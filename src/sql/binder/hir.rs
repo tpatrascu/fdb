@@ -139,6 +139,15 @@ pub enum BoundStatement {
     ShowIndexes {
         table_name: Option<String>,
     },
+    CreateView {
+        sources: Vec<(String, ViewId)>,
+        entry: Box<OrdinaryViewEntry>,
+        if_not_exists: bool,
+    },
+    DropView {
+        name: String,
+        if_exists: bool,
+    },
     CreateMaterializedView {
         name: String,
         sql_definition: String,
@@ -1497,6 +1506,8 @@ impl BoundSetExpr {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct BoundQuery {
+    /// Direct catalog references at the query root, before simplification.
+    pub(crate) bindings: Option<Box<QueryBindings>>,
     pub ctes: Vec<BoundCte>,
     pub body: BoundSetExpr,
     /// Always bound against the body's projected slots (`0..select_exprs.len()` for `Select`,

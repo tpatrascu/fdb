@@ -86,7 +86,7 @@ Literal binding is implemented in `bind_literal_value_hir` and `bind_hir_expr_in
 - **Table aliases (`BoundRelation::matches_qualifier`, [`src/sql/binder/mod.rs`](../src/sql/binder/mod.rs)):** An explicit table alias hides the underlying table/CTE/view name within that query block (`FROM items AS i` requires `i.price`, not `items.price`). Unaliased derived tables (`FROM (SELECT 1 AS x)`) have no qualifier.
 - **Virtual system column (`_row_id`):** Every base table exposes a read-only virtual column `_row_id: UINT64` holding the stable clustered B+ tree `RowId`.
   - Excluded from `SELECT *`, `SELECT t.*`, and `RETURNING *`.
-  - Rejected as a column name in `CREATE TABLE`, `ALTER TABLE ADD COLUMN`, `CREATE INDEX`, `INSERT`, `UPDATE`, `ON CONFLICT DO UPDATE`, and `CREATE MATERIALIZED VIEW` (`WHERE`, `GROUP BY`, `SELECT`, or `JOIN ON`).
+  - Rejected as a column name in `CREATE TABLE`, `ALTER TABLE ADD COLUMN`, `CREATE INDEX`, `INSERT`, `UPDATE`, `ON CONFLICT DO UPDATE`, `CREATE VIEW`, and `CREATE MATERIALIZED VIEW` (`WHERE`, `GROUP BY`, `SELECT`, or `JOIN ON`).
   - Readable everywhere else: `SELECT _row_id`, `WHERE _row_id = 42`, `JOIN ... ON o.user_id = u._row_id`, `ORDER BY _row_id`, and `RETURNING _row_id, *`.
 - **Reserved column name (`_weight`):** `RESERVED_COLUMN_NAMES` ([`src/sql/binder/mod.rs`](../src/sql/binder/mod.rs)) reserves both `_row_id` and `_weight` against being created as user columns in `CREATE TABLE` or `ALTER TABLE ADD COLUMN`. Unlike `_row_id`, `_weight` is not a readable column (`SELECT _weight` fails with `unknown column '_weight'`); Z-set weights travel out-of-band in the CDC log (see [CDC.md](CDC.md)).
 
@@ -260,7 +260,7 @@ CREATE TABLE [IF NOT EXISTS] table_name [(col_alias [, ...])] AS
 - `UNIQUE` creates a unique secondary B+ tree index (default name `<table>_<col1>_<col2>_key`) with `NULLS DISTINCT` semantics.
 - Constraint enforcement is **immediate on every write**. `NOT DEFERRABLE` and `INITIALLY IMMEDIATE` are accepted; `DEFERRABLE`, `INITIALLY DEFERRED`, `NOT ENFORCED`, `NULLS NOT DISTINCT`, `INCLUDE (...)`, and non-`BTREE` `USING` methods are rejected at bind time.
 - **`CREATE TABLE ... AS` (CTAS):** Infers column types from `select_query` (rejecting untyped `NULL` or parameter output columns without an explicit `CAST`) and creates nullable columns with no constraints. Optional bare column aliases `(col_alias, ...)` override output column names. `WITH NO DATA` creates an empty table without executing the query; `IF NOT EXISTS` short-circuits before running `select_query` when the table already exists. Permanent CTAS materializes the query, creates the table, and populates it in one WAL-logged bulk-insert transaction (rejected inside explicit transactions).
-- Permanent table creation fails if a materialized view with the same name already exists.
+- Permanent tables, ordinary views and materialized views share a namespace.
 
 #### Session temporary tables
 
@@ -271,7 +271,7 @@ CREATE {TEMP | TEMPORARY} TABLE [IF NOT EXISTS] name [(col_alias [, ...])]
     AS select_query [WITH [NO] DATA];
 ```
 
-A temporary table is private to its `SqlSession`. Its name shadows a permanent table or materialized view until the temporary table is dropped or renamed. `SHOW TABLES` identifies it as `TEMPORARY TABLE`. Use `DESCRIBE` and `SHOW INDEXES` to inspect it. Prepared statements that reference it work only in the creating session. Re-prepare after a rename, drop or change in name resolution. `DROP TABLE`, `DROP INDEX`, `TRUNCATE`, `VACUUM`, `DESCRIBE` and `SHOW INDEXES` look their target up by name on every run, so a prepared `DROP TABLE IF EXISTS t` can run again after `t` was dropped or recreated. Such a statement fails only if the name moves between a temporary and a permanent object, so it never reaches the permanent table that a temporary table shadowed.
+A temporary table is private to its `SqlSession`. Its name shadows a permanent table or view until the temporary table is dropped or renamed. `SHOW TABLES` identifies it as `TEMPORARY TABLE`. Use `DESCRIBE` and `SHOW INDEXES` to inspect it. Prepared statements that reference it work only in the creating session. Re-prepare after a rename, drop or change in name resolution. `DROP TABLE`, `DROP INDEX`, `TRUNCATE`, `VACUUM`, `DESCRIBE` and `SHOW INDEXES` look their target up by name on every run, so a prepared `DROP TABLE IF EXISTS t` can run again after `t` was dropped or recreated. Such a statement fails only if the name moves between a temporary and a permanent object, so it never reaches the permanent table that a temporary table shadowed.
 
 Temporary tables support arrays, primary keys, unique constraints, secondary indexes on scalar columns, `ON CONFLICT` and `RETURNING`. Inside `BEGIN` you can create, populate, truncate, rename and drop them, and create or drop their indexes. `ROLLBACK` reverses these changes. `ON COMMIT PRESERVE ROWS` is the default. `DELETE ROWS` empties the table at each commit and `DROP` removes it. Autocommit applies these actions at statement completion, so use an explicit transaction to use an `ON COMMIT DROP` table across statements.
 
@@ -290,7 +290,7 @@ ALTER TABLE table_name SET CDC RETENTION (option = value | DEFAULT [, ...]);
 ALTER TABLE table_name RESET CDC RETENTION;
 ```
 
-- `RENAME TO` preserves the table ID, rows and indexes, and increments the schema version. A permanent rename fails if a table or view already owns the target name or if a materialized view depends on the source. A temporary rename can shadow a permanent object. Only `RENAME TO` is supported on temporary tables.
+- `RENAME TO` preserves the table ID, rows and indexes, and increments the schema version. A permanent rename fails if a table or view already owns the target name or if an ordinary or materialized view depends on the source. A temporary rename can shadow a permanent object. Only `RENAME TO` is supported on temporary tables.
 - `ADD COLUMN` uses `fdb`'s lazy schema evolution without rewriting existing PAX leaf pages (existing rows read the new column's `DEFAULT`, or `NULL` if nullable). Only one `ALTER TABLE` operation per statement is supported; adding `PRIMARY KEY` or `UNIQUE` inline is rejected (use `CREATE UNIQUE INDEX` instead).
 - `ENABLE CDC` / `DISABLE CDC` add or remove the table from `CdcConfig::capture` (`DISABLE CDC` is rejected when database capture is `ALL TABLES`).
 - `SET CDC RETENTION (...)` / `RESET CDC RETENTION` configure per-table `min_retention_secs`, `max_retention_secs`, and `max_retention_bytes` overrides (passing `DEFAULT` clears an individual field back to the database default). Must run outside an explicit transaction.
@@ -318,7 +318,7 @@ DROP TABLE [IF EXISTS] table_name;
 TRUNCATE [TABLE] table_name [, ...];
 ```
 
-- **`DROP TABLE`:** Reclaims all table internal, leaf, overflow, and secondary index pages to the free list. For permanent tables, blocked while any transaction (including an active `SqlBatchStream`) is open or while any materialized view depends on the table.
+- **`DROP TABLE`:** Reclaims all table internal, leaf, overflow, and secondary index pages to the free list. For permanent tables, blocked while any transaction (including an active `SqlBatchStream`) is open or while any ordinary or materialized view depends on the table.
 - **`TRUNCATE`:** Removes all rows from one or more tables. A temporary table gets fresh roots and retains its schema and indexes. Only lists of exclusively temporary tables are allowed inside explicit transactions. When a permanent table has CDC capture enabled or dependent materialized views, `TRUNCATE` executes a transactional full-table retraction emitting exact `-1` Z-set deltas. Otherwise, it atomically swaps in empty table and index root pages, logs `WalRecord::TruncateTable`, resets `_row_id` to `1`, and reclaims old pages without per-row work (requiring no active transactions).
 
 #### `CREATE INDEX` & `DROP INDEX`
@@ -335,6 +335,31 @@ DROP INDEX [IF EXISTS] index_name;
 - Primary-key indexes cannot be dropped independently via `DROP INDEX`; they are removed with `DROP TABLE`.
 - See [INDEXES.md](INDEXES.md) for index layout, leftmost-prefix lookup rules, and maintenance details.
 
+#### `CREATE VIEW` and `DROP VIEW`
+
+```sql
+CREATE VIEW [IF NOT EXISTS] view_name [(column_name [, ...])] AS query;
+DROP VIEW [IF EXISTS] view_name;
+```
+
+An ordinary view saves a query in the catalog. Each reference runs the query
+in the caller's transaction, including its uncommitted changes. Ordinary views
+are read-only and have no refresh process, storage for rows, CDC pin or TTL.
+
+```sql
+CREATE TABLE stock (sku INT PRIMARY KEY, qty BIGINT);
+CREATE VIEW available (item, units) AS SELECT sku, qty FROM stock WHERE qty > 0;
+INSERT INTO stock VALUES (1, 5), (2, 0);
+SELECT * FROM available;  -- (1, 5)
+DROP VIEW available;
+```
+
+- A definition can read permanent tables and other ordinary views. Joins, grouping, filters, subqueries and CTEs use the normal query binder. A single statement may expand up to 256 ordinary view references with at most 32 levels of nesting.
+- Use unique output names and explicit casts for untyped nulls. A column list must name every output in order. The output schema and the expansion of `*` are fixed on creation, even after `ALTER TABLE ADD COLUMN` and restart.
+- Parameters, system columns, volatile functions, temporary tables and materialized views are rejected in definitions. A materialized view cannot depend on an ordinary view. A regular query can combine both. Caller aliases, CTEs and temporary tables cannot redirect a stored reference.
+- Create and drop outside explicit transactions. Drop dependent views first, including before dropping or renaming their source tables. `DROP VIEW` only removes ordinary views. Use `DROP MATERIALIZED VIEW` for DBSP views. `DROP TABLE`, `TRUNCATE`, `ALTER TABLE`, `CREATE INDEX` and `VACUUM` reject an ordinary view with `Error::SqlPlan`, and so does every DML target. A definition that would overflow the shared catalog page fails with `Error::PageFull`.
+- Use `SHOW TABLES` to list views, `DESCRIBE` to inspect columns and `EXPLAIN SELECT ...` to see the expanded plan. The [write specification](../specs/update_views.md) describes proposed extensions.
+
 #### `CREATE MATERIALIZED VIEW` & `DROP MATERIALIZED VIEW`
 
 ```sql
@@ -347,7 +372,7 @@ CREATE MATERIALIZED VIEW [IF NOT EXISTS] view_name
 ALTER MATERIALIZED VIEW view_name SET (ttl_secs = N);
 ALTER MATERIALIZED VIEW view_name RESET (ttl_secs);
 
-DROP [MATERIALIZED] VIEW [IF EXISTS] view_name;
+DROP MATERIALIZED VIEW [IF EXISTS] view_name;
 ```
 
 The options may come in any order, each at most once.
@@ -356,7 +381,7 @@ The options may come in any order, each at most once.
 - `IN MEMORY` keeps the view in RAM only and deletes it when the database closes. See [In-memory views](#in-memory-views).
 - `ttl_secs` deletes the view after it has not been used for that long. See [Delete unused views](#delete-unused-views).
 - For views without `IN MEMORY`, these statements are durable when they return. The view's text is stored in the catalog page, which all tables, indexes and views share. If it does not fit, the statement fails with `Error::PageFull`.
-- `DROP VIEW` is accepted as an alias for `DROP MATERIALIZED VIEW`. Dropping a view referenced by another view, or named by a [durable subscription](CDC.md#durable-view-subscriptions), fails with `Error::SqlExec`.
+- Dropping a view referenced by another view, or named by a [durable subscription](CDC.md#durable-view-subscriptions), fails with `Error::SqlExec`.
 
 #### Introspection, Session Settings & Maintenance
 
@@ -374,12 +399,12 @@ VACUUM [table_name];
 CHECKPOINT;
 ```
 
-- **`SHOW TABLES`:** Returns `(name VARCHAR, type VARCHAR)` with `type` in `{'TABLE', 'MATERIALIZED VIEW'}`.
+- **`SHOW TABLES`:** Returns `(name VARCHAR, type VARCHAR)` with `type` in `{'TABLE', 'TEMPORARY TABLE', 'VIEW', 'MATERIALIZED VIEW', 'IN MEMORY MATERIALIZED VIEW'}`.
 - **`SHOW INDEXES [ON | FROM table]`:** Returns `(index_name VARCHAR, table_name VARCHAR, columns VARCHAR, unique BOOL, primary BOOL)`.
 - **`SHOW CDC CONFIG`:** Returns `(setting VARCHAR, value VARCHAR)` rows for all persisted database-wide `CdcConfig` fields plus `effective_scope`. Supported in both `execute` and `execute_stream`.
 - **`SHOW CDC OBJECTS`:** Returns `(object_type VARCHAR, object_id INT64, object_name VARCHAR, explicit BOOLEAN, views INT64, slots INT64, enabled BOOLEAN, complete_from INT64, min_available INT64, min_retention_secs INT64, max_retention_secs INT64, max_retention_bytes INT64)` for base tables and materialized views. Supported in both `execute` and `execute_stream`.
 - **`SET` / `RESET` / `SHOW` (Session Settings):** Configures session settings (`max_recursion_rounds`, `max_recursion_rows`, `multiway_join`, `random_seed`, `recursive_lazy_build_threshold`, `statement_memory_limit_bytes`, `worker_threads`). Settings are non-persistent and allowed inside explicit transactions. `SET LOCAL` applies until the enclosing explicit transaction ends (`COMMIT` or `ROLLBACK`); outside an explicit transaction it validates the value and acts as a no-op. `SHOW <name>` returns `(name VARCHAR, value VARCHAR)` and `SHOW ALL` returns sorted `(name VARCHAR, value VARCHAR, description VARCHAR)`. See [CONFIGURATION.md](CONFIGURATION.md#session-settings-set--show--reset).
-- **`DESCRIBE` / `DESC`:** Returns `(column_name VARCHAR, data_type VARCHAR, nullable BOOL, default VARCHAR)` for either a base table or a materialized view (excludes `_row_id`).
+- **`DESCRIBE` / `DESC`:** Returns `(column_name VARCHAR, data_type VARCHAR, nullable BOOL, default VARCHAR)` for a table, ordinary view or materialized view (excludes `_row_id`).
 - **`EXPLAIN` / `EXPLAIN ANALYZE` / `EXPLAIN LOGICAL` / `EXPLAIN DBSP`:** Returns `(QUERY PLAN VARCHAR)`. `EXPLAIN` prints the physical execution plan (OLTP fast path or `PipelinePlan`); `EXPLAIN ANALYZE` (also `EXPLAIN (ANALYZE)` and `EXPLAIN (ANALYZE TRUE)`) runs a query and prints the physical plan with measured rows, time, spill and peak memory per pipeline and the per-round statistics of each recursion (see [Reading `EXPLAIN ANALYZE` output](#reading-explain-analyze-output)); `EXPLAIN LOGICAL` prints the optimized logical `PlanGraph` IR; `EXPLAIN DBSP` validates incrementalizability and prints the compiled `DbspCircuit` operator DAG, spine key specs, and commit mode (works on queries and `CREATE MATERIALIZED VIEW ...` without registering the view). `EXPLAIN ANALYZE` accepts queries only (`SELECT`, `VALUES`, `WITH`); it rejects DML and DDL rather than writing. Other modifiers (`VERBOSE`, `QUERY PLAN`, `ESTIMATE`, `FORMAT`, any other `EXPLAIN (...)` option) and nested `EXPLAIN` are rejected at bind time.
 - **`VACUUM [table]`:** Reclaims dead MVCC versions below `oldest_active_read_ts()`, compacts fragmented PAX leaves, and prunes dead secondary index entries. Without a table name, vacuums all tables.
 - **`CHECKPOINT`:** Flushes dirty buffer-pool frames, writes a durable WAL checkpoint, and truncates the WAL when idle. See [OPERATIONS.md](OPERATIONS.md).
@@ -976,10 +1001,10 @@ Statistics are measured per pipeline, not per operator, and times cover executio
 - a session stamp for changes to `multiway_join`,
 - `(TableId, schema_version)` for every referenced base table,
 - `(IndexId, TableId)` for every referenced secondary index (`IndexScan`, `IndexNestedLoopJoin`, `ON CONFLICT`),
-- registration identity for every referenced materialized view, and
+- catalog identity for ordinary views and registration identity for materialized views, and
 - a weak pointer to the `Database` handle.
 
-`execute_prepared(&stmt, params)` validates these stamps in place and executes with zero re-parsing or re-planning. If a referenced table is altered (`ALTER TABLE`) or dropped (`DROP TABLE`), a referenced index is dropped (`DROP INDEX`), or a referenced materialized view is dropped or recreated, `execute_prepared` returns `Error::SqlExec` instead of reading stale metadata. Incremental row changes to tables or views preserve the binding.
+`execute_prepared(&stmt, params)` validates these stamps in place and executes with zero re-parsing or re-planning. If a referenced table is altered (`ALTER TABLE`) or dropped (`DROP TABLE`), a referenced index is dropped (`DROP INDEX`), or a referenced view is dropped or recreated, `execute_prepared` returns `Error::SqlExec` instead of reading stale metadata. Incremental row changes to tables or views preserve the binding.
 
 For a costed parameterized index range, `EXPLAIN` marks the provisional choice with `recheck_at_bind`. After stamp validation, execution estimates the concrete index bounds against current table statistics and chooses between the index and a PAX scan. Both retain the residual filters. If estimates are unavailable, execution keeps the planned choice.
 
@@ -1095,8 +1120,8 @@ The SQL binder ([`src/sql/binder/mod.rs`](../src/sql/binder/mod.rs)), IR lowerin
 
 | Category | Unsupported Features |
 | :--- | :--- |
-| **DDL & Constraints** | Array-valued index keys; `CREATE VIEW` (non-materialized views); `CREATE TABLE` with table-level `CHECK` or `FOREIGN KEY` constraints; `UNIQUE NULLS NOT DISTINCT`; `DEFERRABLE` / `INITIALLY DEFERRED` / `NOT ENFORCED` constraints; `PRIMARY KEY` / `UNIQUE` / `CREATE INDEX` `INCLUDE (...)`; `ALTER TABLE` operations other than a single `ADD COLUMN` or `RENAME TO` (no `DROP COLUMN`, `RENAME COLUMN`, `ALTER COLUMN`, or adding constraints via `ALTER TABLE`); `DROP` of multiple objects in one statement; `CREATE INDEX` with non-`BTREE` `USING` methods, `DESC`, `NULLS FIRST`, expressions, operator classes, partial `WHERE` predicates, or `CONCURRENTLY`; `TRUNCATE` modifiers (`RESTART/CONTINUE IDENTITY`, `CASCADE/RESTRICT`, `ONLY`); `CREATE SCHEMA` / multi-schema namespaces; `CREATE SEQUENCE`; triggers; stored procedures. |
-| **DML** | Tuple assignments (`SET (a, b) = (1, 2)`); subqueries in `MERGE` conditions and values, `merge_action()`; `COPY`; partial index predicates in `ON CONFLICT (...) WHERE ...`; `ON DUPLICATE KEY UPDATE` (use `ON CONFLICT`); `INSERT` / `UPDATE` / `DELETE` targeting a materialized view. |
+| **DDL & Constraints** | Array-valued index keys; `CREATE OR REPLACE VIEW`, temporary views and `WITH CHECK OPTION`; `CREATE TABLE` with table-level `CHECK` or `FOREIGN KEY` constraints; `UNIQUE NULLS NOT DISTINCT`; `DEFERRABLE` / `INITIALLY DEFERRED` / `NOT ENFORCED` constraints; `PRIMARY KEY` / `UNIQUE` / `CREATE INDEX` `INCLUDE (...)`; `ALTER TABLE` operations other than a single `ADD COLUMN` or `RENAME TO` (no `DROP COLUMN`, `RENAME COLUMN`, `ALTER COLUMN`, or adding constraints via `ALTER TABLE`); `DROP` of multiple objects in one statement; `CREATE INDEX` with non-`BTREE` `USING` methods, `DESC`, `NULLS FIRST`, expressions, operator classes, partial `WHERE` predicates, or `CONCURRENTLY`; `TRUNCATE` modifiers (`RESTART/CONTINUE IDENTITY`, `CASCADE/RESTRICT`, `ONLY`); `CREATE SCHEMA` / multi-schema namespaces; `CREATE SEQUENCE`; triggers; stored procedures. |
+| **DML** | Tuple assignments (`SET (a, b) = (1, 2)`); subqueries in `MERGE` conditions and values, `merge_action()`; `COPY`; partial index predicates in `ON CONFLICT (...) WHERE ...`; `ON DUPLICATE KEY UPDATE` (use `ON CONFLICT`); `INSERT` / `UPDATE` / `DELETE` targeting an ordinary or materialized view. |
 | **Queries & Joins** | Non-linear `UNION ALL` recursion; references to a CTE's own recursive group inside a subquery; keyed iteration (`USING KEY`) inside a mutual recursion group; `SEARCH` and `CYCLE` with `USING KEY`, mutual or non-linear recursion; a recursive CTE that reads an enclosing `UNION` or `UNION ALL` recursion; `ROW(...)` as a value of its own; `RIGHT`/`FULL`/`ASOF JOIN LATERAL`; mixing comma-joins with explicit `JOIN`s; `GROUP BY ALL` / `ROLLUP` / `CUBE` / `GROUPING SETS`; `ORDER BY ALL`; table-valued functions other than `generate_series` and `unnest`, `TABLESAMPLE`, time-travel / `VERSION`, `PARTITION`, `JSON` paths, `WITH` hints, index directives, and `ONLY`/`*` inheritance modifiers in `FROM`; `SELECT *` / `t.*` in grouped queries; subqueries inside `CROSS JOIN` or non-`INNER`/`LEFT` `JOIN ON`; `FOR UPDATE` / `FOR SHARE` row locking. |
 | **Aggregates & Windows** | `IGNORE NULLS` / `RESPECT NULLS`; `DISTINCT` inside window functions or `ARG_MIN`/`ARG_MAX`; `GROUPS` window frames; ordered-set aggregates other than `MODE`. |
 | **Expressions & Functions** | Date/time functions (`NOW`, `EXTRACT`, `DATE_TRUNC`); trigonometric/hyperbolic math functions (`SIN`, `COS`, `TAN`, etc.); string functions beyond `LOWER`/`UPPER`/`LENGTH`/`SUBSTRING`/`TRIM`/`CONCAT` (no `REPLACE`, `SPLIT_PART`, `POSITION`, `LPAD`/`RPAD`, regex `~`/`SIMILAR TO`); the `^` spelling for XOR (use `#`); `?` / `:name` parameter placeholders (use `$1`, `$2`, ...); 3+ part compound identifiers (`schema.table.col`). |
@@ -1187,9 +1212,9 @@ Dot-commands are recognized on any line starting with `.` when the multi-line SQ
 | Command | Aliases | Arguments | Action |
 | :--- | :--- | :--- | :--- |
 | `.help` | `.h` | None | Print dot-command list and supported SQL summary |
-| `.tables` | — | None | Run `SHOW TABLES` (lists base tables and live DBSP materialized views) |
+| `.tables` | — | None | Run `SHOW TABLES` (lists tables and views) |
 | `.indexes` | — | `[table]` | Run `SHOW INDEXES` or `SHOW INDEXES ON <table>` |
-| `.schema` | — | `[name]` | Run `DESCRIBE <name>`, or describe every base table and materialized view in the database if `<name>` is omitted |
+| `.schema` | — | `[name]` | Run `DESCRIBE <name>` (a quoted name may contain spaces), or describe all tables and views if `<name>` is omitted |
 | `.stats` | — | None | Print `page_size`, `pages_allocated`, `tables`, `commit_ts`, `lsn`, and buffer pool metrics (`resident`/`capacity`, `hits`, `misses`, `inplace_mutations`, `cow_clones`, `evictions`) |
 | `.timing` | — | None | Toggle per-statement execution timing display (`µs` below 1 ms, `ms` otherwise); defaults to off |
 | `.checkpoint` | — | None | Run `CHECKPOINT` |

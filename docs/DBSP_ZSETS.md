@@ -108,7 +108,7 @@ The diagram below traces a view from registration through commit-time maintenanc
 flowchart TB
     CREATE["Create and populate a materialized view\nPhase A under the write gate validates stamps, pins a snapshot and CDC watermark,\nand enrolls Sync upstream subscriptions at that cut.\nPhase B scans and replays bounded CDC bursts outside the gate.\nPhase B also writes the first checkpoint.\nPhase C rechecks continuity and stamps, logs the catalog, starts any Async worker and registers."]
 
-    LIVE["Live Spine-Backed State in ViewRegistry\nQueryable lock-free via SELECT ... FROM view_name (SpineScanSource)\nStreamable via open_view_cdc_reader[_with_snapshot]\nProtected from DROP TABLE and dependent DROP VIEW (Error::SqlExec);\nALTER TABLE ADD COLUMN allowed"]
+    LIVE["Live Spine-Backed State in ViewRegistry\nQueryable lock-free via SELECT ... FROM view_name (SpineScanSource)\nStreamable via open_view_cdc_reader[_with_snapshot]\nProtected from DROP TABLE and dependent DROP MATERIALIZED VIEW (Error::SqlExec);\nALTER TABLE ADD COLUMN allowed"]
 
     COMMIT["Maintain on Commit (TxnState::commit)\n1. Consolidate pending_deltas -> ExecBatch per TableId\n2. Tier-1 fast path (group commit + non-cascading OptimisticLinear):\n   ViewRegistry::prepare_for_group_commit reserves L0/weight headroom lock-free\n   Tier-2 exact path (stateful/cascading/tight headroom): per-view fallback_locks +\n   ViewRegistry::commit_deltas_with_publish prepares & spills pre-WAL\n3. Stage 3 (commit_publish_state, strict commit_ts order):\n   publish_commit -> cdc.append_committed -> infallible swap (apply_views)\n   Drop commit_publish_state BEFORE dropping retired spine runs/files"]
 

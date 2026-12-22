@@ -13,6 +13,7 @@ pub(super) fn bind_insert(
             )));
         }
     };
+    reject_view_target(db, &table_name)?;
     let table_id = db.table_id(&table_name)?;
     let schema = db.table_schema(table_id)?;
 
@@ -415,6 +416,7 @@ fn bind_update_from(
     let mut bound_from = bind_from_clauses(&mut ctx, &from_tables, &[])?;
     let target_offset: usize = bound_from.relations().map(|r| r.width).sum();
     let target_rel = bind_table_factor_dml(db, target_factor, target_offset)?;
+    ctx.bindings.record(&target_rel);
     let table_id = match target_rel.source {
         BoundSource::Table(tid) => tid,
         BoundSource::View { .. }
@@ -554,6 +556,7 @@ fn bind_update_from(
     }
 
     let query = BoundQuery {
+        bindings: Some(Box::new(ctx.bindings)),
         ctes: Vec::new(),
         body: BoundSetExpr::Select(Box::new(BoundSelect {
             from: Some(bound_from),
@@ -677,6 +680,7 @@ fn bind_delete_using(
     let mut bound_from = bind_from_clauses(&mut ctx, &using_tables, &[])?;
     let target_offset: usize = bound_from.relations().map(|r| r.width).sum();
     let target_rel = bind_table_factor_dml(db, target_factor, target_offset)?;
+    ctx.bindings.record(&target_rel);
     let table_id = match target_rel.source {
         BoundSource::Table(tid) => tid,
         BoundSource::View { .. }
@@ -831,6 +835,7 @@ fn bind_delete_using(
     };
 
     let query = BoundQuery {
+        bindings: Some(Box::new(ctx.bindings)),
         ctes: Vec::new(),
         body: BoundSetExpr::Select(Box::new(BoundSelect {
             from: Some(bound_from),

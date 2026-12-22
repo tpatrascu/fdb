@@ -12,7 +12,8 @@ use super::temp_store::SessionCatalog;
 use crate::db::Database;
 use crate::error::{Error, Result};
 use crate::page::meta::{
-    RequestedStorage, ViewCatalogEntry, ViewOptions, ViewRefreshMode, ViewTableBinding,
+    OrdinaryViewEntry, RequestedStorage, ViewCatalogEntry, ViewOptions, ViewRefreshMode,
+    ViewTableBinding,
 };
 use crate::sql::expr::{BinaryOp, BoundExpr, ScalarFunc, UnaryOp, eval_expr, fold_balanced_bound};
 use crate::sql::types::{
@@ -29,6 +30,7 @@ pub fn bind_statement(db: &Database, stmt: AstStmt) -> Result<BoundStatement> {
         stmt,
         None,
         &CteExtensions::default(),
+        None,
     )
 }
 
@@ -37,6 +39,7 @@ fn bind_statement_with_ctas(
     stmt: AstStmt,
     ctas_aliases: Option<Vec<String>>,
     keys: &CteExtensions,
+    definition: Option<&str>,
 ) -> Result<BoundStatement> {
     match stmt {
         AstStmt::Query(mut q) => match take_select_into(&mut q) {
@@ -52,6 +55,7 @@ fn bind_statement_with_ctas(
         AstStmt::AlterTable(at) => bind_alter_table(db, at),
         AstStmt::Drop {
             object_type,
+            cascade,
             if_exists,
             names,
             ..
@@ -65,7 +69,13 @@ fn bind_statement_with_ctas(
             match object_type {
                 ast::ObjectType::Table => Ok(BoundStatement::DropTable { name, if_exists }),
                 ast::ObjectType::Index => Ok(BoundStatement::DropIndex { name, if_exists }),
-                ast::ObjectType::MaterializedView | ast::ObjectType::View => {
+                ast::ObjectType::View => {
+                    if cascade {
+                        return Err(Error::SqlPlan("DROP VIEW CASCADE is not supported".into()));
+                    }
+                    Ok(BoundStatement::DropView { name, if_exists })
+                }
+                ast::ObjectType::MaterializedView => {
                     Ok(BoundStatement::DropMaterializedView { name, if_exists })
                 }
                 other => Err(Error::SqlPlan(format!("DROP {other} is not supported"))),
@@ -73,9 +83,7 @@ fn bind_statement_with_ctas(
         }
         AstStmt::CreateView(cv) => {
             if !cv.materialized {
-                return Err(Error::SqlPlan(
-                    "use CREATE MATERIALIZED VIEW to create a live DBSP view".into(),
-                ));
+                return bind_create_view(db, cv, keys, definition);
             }
             let name = normalize_object_name(&cv.name)?;
             let mut query = bind_query(db, &cv.query, keys)?;
@@ -260,7 +268,7 @@ fn bind_statement_with_ctas(
                     "EXPLAIN FORMAT {fmt} is not supported"
                 )));
             }
-            let inner = bind_statement_with_ctas(db, *statement, ctas_aliases, keys)?;
+            let inner = bind_statement_with_ctas(db, *statement, ctas_aliases, keys, definition)?;
             if matches!(inner, BoundStatement::Explain { .. }) {
                 return Err(Error::SqlPlan("nested EXPLAIN is not supported".into()));
             }
@@ -279,6 +287,9 @@ fn bind_statement_with_ctas(
     }
 }
 
+mod ordinary;
+pub(crate) use ordinary::validate_ordinary_view;
+use ordinary::*;
 mod catalog;
 pub(crate) use catalog::*;
 mod hir;

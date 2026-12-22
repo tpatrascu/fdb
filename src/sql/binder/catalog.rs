@@ -18,9 +18,15 @@ pub(crate) struct RelationView {
 pub(crate) trait RelationCatalog {
     fn relation_table(&self, name: &str) -> Result<Option<RelationTable>>;
     fn relation_view(&self, name: &str) -> Option<RelationView>;
+    fn ordinary_database(&self) -> Option<&Database> {
+        None
+    }
 }
 
 impl RelationCatalog for Database {
+    fn ordinary_database(&self) -> Option<&Database> {
+        Some(self)
+    }
     fn relation_table(&self, name: &str) -> Result<Option<RelationTable>> {
         SessionCatalog::permanent(self).relation_table(name)
     }
@@ -30,6 +36,9 @@ impl RelationCatalog for Database {
 }
 
 impl RelationCatalog for SessionCatalog<'_> {
+    fn ordinary_database(&self) -> Option<&Database> {
+        Some(self.db)
+    }
     fn relation_table(&self, name: &str) -> Result<Option<RelationTable>> {
         let Ok(table_id) = self.table_id(name) else {
             return Ok(None);

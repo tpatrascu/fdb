@@ -924,6 +924,7 @@ impl Database {
         {
             // Creating a table checks for a view of the same name under this lock.
             let _persist = self.catalog_persist_lock.lock().unwrap();
+            self.check_no_ordinary_view(view.name())?;
             if self.table_exists(view.name()) {
                 return Err(table_has_name(view.name()));
             }
@@ -959,6 +960,7 @@ impl Database {
         name: &str,
         if_not_exists: bool,
     ) -> Result<Option<Arc<MaterializedView>>> {
+        self.check_no_ordinary_view(name)?;
         if self.table_exists(name) {
             return Err(table_has_name(name));
         }

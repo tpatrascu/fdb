@@ -832,33 +832,34 @@ fn parse_ttl_secs(value: &Token) -> Result<u32> {
     }
 }
 
-type PreprocessedCreateMvTokens = (
+type PreprocessedCreateViewTokens = (
     Vec<sqlparser::tokenizer::TokenWithSpan>,
     Option<(ViewOptions, String)>,
 );
 
-/// Preprocess `CREATE MATERIALIZED VIEW [IF NOT EXISTS] <name> [REFRESH SYNC | ASYNC]
+/// Preprocess `CREATE [MATERIALIZED] VIEW [IF NOT EXISTS] <name> [REFRESH SYNC | ASYNC]
 /// [IN MEMORY [(limit_bytes = N)]] [WITH (ttl_secs = N)] AS <query>` to extract the options and the raw SQL query slice after
 /// `AS`. The clauses may come in any order.
-fn preprocess_create_mv_tokens(
+fn preprocess_create_view_tokens(
     sql: &str,
     tokens: Vec<sqlparser::tokenizer::TokenWithSpan>,
-) -> Result<PreprocessedCreateMvTokens> {
+) -> Result<PreprocessedCreateViewTokens> {
     let sig_indices: Vec<usize> = tokens
         .iter()
         .enumerate()
         .filter_map(|(idx, twl)| (!matches!(twl.token, Token::Whitespace(_))).then_some(idx))
         .skip_while(|&idx| matches!(tokens[idx].token, Token::SemiColon))
         .collect();
-    if sig_indices.len() < 4
-        || !is_unquoted_kw(&tokens[sig_indices[0]].token, "create")
-        || !is_unquoted_kw(&tokens[sig_indices[1]].token, "materialized")
-        || !is_unquoted_kw(&tokens[sig_indices[2]].token, "view")
-    {
+    if sig_indices.len() < 4 || !is_unquoted_kw(&tokens[sig_indices[0]].token, "create") {
+        return Ok((tokens, None));
+    }
+    let materialized = is_unquoted_kw(&tokens[sig_indices[1]].token, "materialized");
+    let view_idx = 1 + usize::from(materialized);
+    if !is_unquoted_kw(&tokens[sig_indices[view_idx]].token, "view") {
         return Ok((tokens, None));
     }
 
-    let mut k = 3usize;
+    let mut k = view_idx + 1;
     if k + 2 < sig_indices.len()
         && is_unquoted_kw(&tokens[sig_indices[k]].token, "if")
         && is_unquoted_kw(&tokens[sig_indices[k + 1]].token, "not")
@@ -898,7 +899,7 @@ fn preprocess_create_mv_tokens(
     let mut storage = None;
     let repeated =
         |clause: &str| Error::SqlParse(format!("{clause} given twice in CREATE MATERIALIZED VIEW"));
-    while k < sig_indices.len() {
+    while materialized && k < sig_indices.len() {
         let tok = &tokens[sig_indices[k]].token;
         if is_unquoted_kw(tok, "refresh") {
             if refresh_mode.is_some() {
@@ -1150,10 +1151,16 @@ fn parse_and_bind_tokens(
     if let Some(custom) = try_parse_custom_statement(db, &tokens, multi_msg)? {
         return Ok(custom);
     }
-    let (clean_tokens, mv_meta) = preprocess_create_mv_tokens(sql, tokens)?;
+    let (clean_tokens, view_meta) = preprocess_create_view_tokens(sql, tokens)?;
     let (clean_tokens, ctas_aliases) = preprocess_ctas_tokens(clean_tokens)?;
     let mut bound = parse_single_statement(clean_tokens, empty_msg, multi_msg, |stmt, keys| {
-        bind_statement_with_ctas(db, stmt, ctas_aliases, keys)
+        bind_statement_with_ctas(
+            db,
+            stmt,
+            ctas_aliases,
+            keys,
+            view_meta.as_ref().map(|(_, sql)| sql.as_str()),
+        )
     })?;
     if let (
         BoundStatement::CreateMaterializedView {
@@ -1162,7 +1169,7 @@ fn parse_and_bind_tokens(
             ..
         },
         Some((given, def)),
-    ) = (&mut bound, mv_meta)
+    ) = (&mut bound, view_meta)
     {
         *options = given;
         *sql_definition = def;

@@ -2226,3 +2226,169 @@ fn in_memory_views_come_and_go_under_concurrent_commits_and_reads() {
     drop(session);
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+/// Tables, ordinary views and materialized views race for one name while readers expand a view
+/// over it. Each name has at most one owner, and a read gives whole commits or an error.
+#[test]
+fn ordinary_view_ddl_races_other_ddl_reads_and_commits() {
+    use fdb::{Error, SqlResult, SqlSession};
+    let dir = test_dir("ordinary_view_ddl");
+    let cfg = DbConfig {
+        sync_on_commit: false,
+        ..Default::default()
+    };
+    let db = Arc::new(Database::open(&dir, cfg.clone()).unwrap());
+    SqlSession::new(db.clone())
+        .execute_batch(
+            "CREATE TABLE t (batch BIGINT, n BIGINT);
+             CREATE VIEW stable AS SELECT batch, COUNT(*) AS c FROM t GROUP BY batch;",
+        )
+        .unwrap();
+    const ROUNDS: usize = 600;
+    let stop = AtomicBool::new(false);
+    let [created, reads] = [const { AtomicUsize::new(0) }; 2];
+    thread::scope(|scope| {
+        let ddl: Vec<_> = [
+            (
+                "CREATE VIEW name AS SELECT batch, n FROM t",
+                "DROP VIEW name",
+            ),
+            (
+                "CREATE VIEW name AS SELECT n, batch FROM t",
+                "DROP VIEW name",
+            ),
+            (
+                "CREATE TABLE name (batch BIGINT, n BIGINT)",
+                "DROP TABLE name",
+            ),
+            (
+                "CREATE MATERIALIZED VIEW name IN MEMORY AS SELECT batch, n FROM t",
+                "DROP MATERIALIZED VIEW name",
+            ),
+        ]
+        .into_iter()
+        .map(|(create, drop)| {
+            let (db, created) = (&db, &created);
+            scope.spawn(move || {
+                let mut s = SqlSession::new(db.clone());
+                for _ in 0..ROUNDS {
+                    match s.execute(create) {
+                        Ok(_) => {
+                            created.fetch_add(1, Ordering::Relaxed);
+                            let owners = query(&mut s, "SHOW TABLES")
+                                .iter()
+                                .filter(|r| r[0] == Value::VarChar("name".into()))
+                                .count();
+                            assert!(owners <= 1, "{owners} relations share a name");
+                            loop {
+                                match s.execute(drop) {
+                                    // `upper` depends on it, or a snapshot is open.
+                                    Err(Error::SqlExec(_)) => thread::yield_now(),
+                                    // The other thread with this kind of view was faster.
+                                    Ok(_) | Err(Error::SqlPlan(_)) => break,
+                                    Err(e) => panic!("{drop}: {e:?}"),
+                                }
+                            }
+                        }
+                        Err(
+                            Error::SqlPlan(_) | Error::SqlExec(_) | Error::TableAlreadyExists(_),
+                        ) => thread::yield_now(),
+                        Err(e) => panic!("{create}: {e:?}"),
+                    }
+                }
+            })
+        })
+        .collect();
+        // A second level, whose source comes and goes.
+        let (db, stop, reads) = (&db, &stop, &reads);
+        scope.spawn(move || {
+            let mut s = SqlSession::new(db.clone());
+            while !stop.load(Ordering::Acquire) {
+                match s.execute("CREATE VIEW upper AS SELECT n, batch FROM name") {
+                    Ok(_) => {
+                        s.execute("SELECT n, batch FROM upper").unwrap();
+                        s.execute("DROP VIEW upper").unwrap();
+                    }
+                    // The last one is a table dropped between looking up its ID and its schema.
+                    Err(
+                        Error::SqlPlan(_)
+                        | Error::SqlExec(_)
+                        | Error::TableNotFound(_)
+                        | Error::TableIdNotFound(_),
+                    ) => thread::yield_now(),
+                    Err(e) => panic!("create upper: {e:?}"),
+                }
+            }
+        });
+        for _ in 0..2 {
+            scope.spawn(move || {
+                let mut s = SqlSession::new(db.clone());
+                while !stop.load(Ordering::Acquire) {
+                    for row in query(&mut s, "SELECT c FROM stable") {
+                        assert_eq!(row[0], Value::Int64(20));
+                    }
+                    match s.execute("SELECT COUNT(*) AS c FROM upper GROUP BY batch") {
+                        Ok(SqlResult::Query { rows, .. }) => {
+                            assert!(rows.iter().all(|r| r[0] == Value::Int64(20)));
+                            reads.fetch_add(1, Ordering::Relaxed);
+                        }
+                        Ok(other) => panic!("{other:?}"),
+                        Err(
+                            Error::SqlPlan(_)
+                            | Error::SqlExec(_)
+                            | Error::TableNotFound(_)
+                            | Error::TableIdNotFound(_),
+                        ) => {}
+                        Err(e) => panic!("read upper: {e:?}"),
+                    }
+                }
+            });
+        }
+        scope.spawn(move || {
+            let mut s = SqlSession::new(db.clone());
+            let mut batch = 0;
+            while !stop.load(Ordering::Acquire) {
+                let rows: Vec<_> = (0..20).map(|n| format!("({batch}, {n})")).collect();
+                let sql = format!("INSERT INTO t VALUES {}", rows.join(","));
+                match s.execute(&sql) {
+                    Ok(_) => batch += 1,
+                    Err(Error::CdcConsumerRaced { .. } | Error::SqlExec(_)) => {}
+                    Err(e) => panic!("insert: {e:?}"),
+                }
+                if batch % 16 == 0 {
+                    db.checkpoint().unwrap();
+                }
+                thread::sleep(std::time::Duration::from_millis(1));
+            }
+        });
+        let results: Vec<_> = ddl.into_iter().map(|h| h.join()).collect();
+        stop.store(true, Ordering::Release);
+        for r in results {
+            r.unwrap();
+        }
+    });
+    assert!(created.load(Ordering::Relaxed) > 0);
+    assert!(reads.load(Ordering::Relaxed) > 0);
+    let mut s = SqlSession::new(db.clone());
+    let live = query(&mut s, "SHOW TABLES");
+    let rows = query(&mut s, "SELECT * FROM stable ORDER BY batch");
+    drop(s);
+    drop(Arc::into_inner(db).unwrap());
+    let mut s = SqlSession::new(Arc::new(Database::open(&dir, cfg).unwrap()));
+    let durable = |rows: Vec<Vec<Value>>| -> Vec<_> {
+        rows.into_iter()
+            .filter(|r| r[1] != Value::VarChar("IN MEMORY MATERIALIZED VIEW".into()))
+            .collect()
+    };
+    assert_eq!(durable(query(&mut s, "SHOW TABLES")), durable(live));
+    assert_eq!(query(&mut s, "SELECT * FROM stable ORDER BY batch"), rows);
+    drop(s);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+fn query(s: &mut fdb::SqlSession, sql: &str) -> Vec<Vec<Value>> {
+    match s.execute(sql) {
+        Ok(fdb::SqlResult::Query { rows, .. }) => rows,
+        other => panic!("{sql}: {other:?}"),
+    }
+}

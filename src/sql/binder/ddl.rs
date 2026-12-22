@@ -20,7 +20,7 @@ struct InlineColumnConstraint {
 /// `ON CONFLICT DO UPDATE` assignment targets) keep testing `_row_id` alone: that one really is
 /// a system column there, whereas `_weight` names nothing, so those sites correctly fall
 /// through to their "unknown column" error rather than claiming `_weight` is a system column.
-const RESERVED_COLUMN_NAMES: [&str; 2] = ["_row_id", "_weight"];
+pub(super) const RESERVED_COLUMN_NAMES: [&str; 2] = ["_row_id", "_weight"];
 
 fn bind_column_def(c: ast::ColumnDef) -> Result<(ColumnDef, Vec<InlineColumnConstraint>)> {
     let name = normalize_ident(&c.name);
@@ -658,7 +658,8 @@ pub(super) fn bind_truncate(db: &SessionCatalog<'_>, tr: ast::Truncate) -> Resul
                     "cannot TRUNCATE materialized view '{name}'"
                 )));
             }
-            return Err(Error::TableNotFound(name));
+            // Reports an ordinary view as the wrong kind of object.
+            db.table_id(&name)?;
         }
         tables.push(name);
     }

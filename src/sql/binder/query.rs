@@ -37,7 +37,9 @@ pub(super) fn bind_query(
 ) -> Result<BoundQuery> {
     check_ast_query_budget(query)?;
     let mut ctx = BinderCtx::new(db, exts);
-    bind_query_ctx(&mut ctx, query, &[])
+    let mut result = bind_query_ctx(&mut ctx, query, &[])?;
+    result.bindings = Some(Box::new(ctx.bindings));
+    Ok(result)
 }
 
 pub(super) fn bind_query_ctx(
@@ -1561,6 +1563,7 @@ fn bind_query_body_and_tail(
     };
 
     Ok(BoundQuery {
+        bindings: None,
         ctes,
         body: bound_body,
         order_by,

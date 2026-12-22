@@ -210,9 +210,9 @@ fn handle_dot_command(session: &mut SqlSession, cmd: &str, show_timing: &mut boo
         ".help" | ".h" => {
             println!(
                 "Commands:\n\
-                 \x20 .tables           List tables and live DBSP materialized views\n\
+                 \x20 .tables           List tables and views\n\
                  \x20 .indexes [table]  List secondary, UNIQUE, and PRIMARY KEY indexes\n\
-                 \x20 .schema [name]    Describe one table/view or all tables\n\
+                 \x20 .schema [name]    Describe one or all tables and views\n\
                  \x20 .stats            Show database & buffer pool statistics\n\
                  \x20 .timing           Toggle per-query timing display\n\
                  \x20 .checkpoint       Run durable WAL checkpoint\n\
@@ -222,6 +222,7 @@ fn handle_dot_command(session: &mut SqlSession, cmd: &str, show_timing: &mut boo
                  ALTER DATABASE SET/RESET CDC, ALTER TABLE ... ENABLE/DISABLE CDC | SET/RESET CDC RETENTION,\n\
                  ALTER MATERIALIZED VIEW ... SET/RESET CDC RETENTION, SHOW CDC CONFIG/OBJECTS,\n\
                  CREATE [UNIQUE] INDEX, DROP INDEX,\n\
+                 CREATE VIEW [IF NOT EXISTS] name [(columns)] AS query,\n\
                  CREATE MATERIALIZED VIEW [IF NOT EXISTS] name [REFRESH SYNC | REFRESH ASYNC] AS query,\n\
                  DROP [MATERIALIZED] VIEW [IF EXISTS] name,\n\
                  INSERT [... ON CONFLICT DO NOTHING/UPDATE] / UPDATE / DELETE [RETURNING],\n\
@@ -243,21 +244,32 @@ fn handle_dot_command(session: &mut SqlSession, cmd: &str, show_timing: &mut boo
         }
         ".schema" => {
             if parts.len() >= 2 {
-                let sql = format!("DESCRIBE {}", parts[1]);
+                // A quoted name may contain spaces.
+                let name = cmd.trim().strip_prefix(parts[0]).unwrap_or(parts[1]);
+                let sql = format!("DESCRIBE {}", name.trim());
                 let _ = run_sql_chunk(session, &sql, *show_timing);
             } else {
-                let tables = session.db().list_tables();
-                let views = session.db().list_views();
-                if tables.is_empty() && views.is_empty() {
-                    println!("(no tables or materialized views)");
-                }
-                for t in tables {
-                    println!("-- TABLE {t}");
-                    let _ = run_sql_chunk(session, &format!("DESCRIBE {t}"), false);
-                }
-                for v in views {
-                    println!("-- MATERIALIZED VIEW {v}");
-                    let _ = run_sql_chunk(session, &format!("DESCRIBE {v}"), false);
+                match session.execute("SHOW TABLES") {
+                    Ok(fdb::SqlResult::Query { rows, .. }) => {
+                        if rows.is_empty() {
+                            println!("(no tables or views)");
+                        }
+                        for row in rows {
+                            if let [fdb::Value::VarChar(name), fdb::Value::VarChar(kind)] =
+                                row.as_slice()
+                            {
+                                println!("-- {kind} {name}");
+                                let quoted = name.replace('"', "\"\"");
+                                let _ = run_sql_chunk(
+                                    session,
+                                    &format!("DESCRIBE \"{quoted}\""),
+                                    false,
+                                );
+                            }
+                        }
+                    }
+                    Ok(_) => unreachable!("SHOW TABLES returns rows"),
+                    Err(e) => eprintln!("{e}"),
                 }
             }
         }

@@ -866,3 +866,438 @@ fn weight_is_a_reserved_column_name_but_not_a_virtual_column() {
     drop(db);
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn ordinary_views_expand_in_the_callers_snapshot() {
+    let dir = fresh_dir("ordinary");
+    {
+        let db = Arc::new(Database::open(&dir, DbConfig::default()).unwrap());
+        let mut s = SqlSession::new(db.clone());
+        let mut other = SqlSession::new(db.clone());
+        s.execute_batch(
+            "CREATE TABLE stock (sku INT PRIMARY KEY, qty BIGINT);
+             INSERT INTO stock VALUES (1, 2), (2, 0), (3, 5);
+             CREATE VIEW available (item, units) AS
+                 WITH items AS (SELECT * FROM stock WHERE qty > 0) SELECT * FROM items;
+             CREATE VIEW totals AS SELECT SUM(units) AS total FROM available;
+             CREATE VIEW IF NOT EXISTS totals AS SELECT 0 AS changed;",
+        )
+        .unwrap();
+        assert!(db.list_views().is_empty());
+        assert_eq!(db.cdc_stats().min_pinned_commit_ts, None);
+        let rows = query_rows(s.execute("SHOW TABLES").unwrap());
+        assert!(rows.contains(&vec![
+            Value::VarChar("available".into()),
+            Value::VarChar("VIEW".into())
+        ]));
+        let cols = query_rows(s.execute("DESCRIBE available").unwrap());
+        assert_eq!(cols.len(), 2);
+        assert_eq!(cols[1][0], Value::VarChar("units".into()));
+        let result = s
+            .execute(
+                "WITH items AS (SELECT 1 AS k)
+             SELECT b.units FROM available a JOIN available b ON a.item = b.item
+             JOIN items ON items.k = a.item",
+            )
+            .unwrap();
+        assert_eq!(query_rows(result), vec![vec![Value::Int64(2)]]);
+        let prepared = s.prepare("SELECT total FROM totals").unwrap();
+        s.execute("BEGIN").unwrap();
+        other
+            .execute("UPDATE stock SET qty = 10 WHERE sku = 1")
+            .unwrap();
+        s.execute("UPDATE stock SET qty = 7 WHERE sku = 3").unwrap();
+        assert_eq!(
+            query_rows(s.execute_prepared(&prepared, &[]).unwrap()),
+            vec![vec![Value::Int64(9)]]
+        );
+        s.execute("ROLLBACK").unwrap();
+        assert_eq!(
+            query_rows(s.execute_prepared(&prepared, &[]).unwrap()),
+            vec![vec![Value::Int64(15)]]
+        );
+        s.execute("CREATE TABLE copies AS SELECT * FROM available")
+            .unwrap();
+        assert_eq!(
+            mutation_count(
+                s.execute("INSERT INTO copies SELECT * FROM available")
+                    .unwrap()
+            ),
+            2
+        );
+        let mut stream = s.execute_stream("SELECT * FROM available").unwrap();
+        other.execute_batch("DROP VIEW totals; DROP VIEW available; CREATE VIEW available AS SELECT * FROM stock").unwrap();
+        assert!(
+            matches!(stream.next_batch(), Some(Err(Error::SqlExec(msg))) if msg.starts_with("prepared statement invalidated:"))
+        );
+        drop(stream);
+        assert!(s.execute_prepared(&prepared, &[]).is_err());
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn ordinary_views_protect_dependencies_and_keep_saved_names_private() {
+    let dir = fresh_dir("ordinary_names");
+    {
+        let mut s = SqlSession::new(Arc::new(Database::open(&dir, DbConfig::default()).unwrap()));
+        s.execute_batch(
+            "CREATE TABLE t (x INT);
+             INSERT INTO t VALUES (8);
+             CREATE VIEW v AS SELECT * FROM t;
+             CREATE VIEW w AS SELECT * FROM v;
+             CREATE MATERIALIZED VIEW m AS SELECT * FROM t;",
+        )
+        .unwrap();
+        for sql in [
+            "DROP VIEW v",
+            "DROP VIEW m",
+            "DROP MATERIALIZED VIEW IF EXISTS v",
+            "DROP TABLE t",
+            "ALTER TABLE t RENAME TO r",
+            "CREATE TABLE v (x INT)",
+            "CREATE MATERIALIZED VIEW v AS SELECT 1 AS x",
+            "CREATE VIEW m AS SELECT 1 AS x",
+            "CREATE VIEW t AS SELECT 1 AS x",
+            "CREATE VIEW v AS SELECT * FROM t",
+            "CREATE VIEW bad AS SELECT * FROM m",
+            "CREATE MATERIALIZED VIEW bad AS SELECT * FROM v",
+            "CREATE VIEW bad AS SELECT $1::INT AS x",
+            "CREATE VIEW bad AS SELECT random() AS x",
+            "CREATE VIEW bad AS SELECT x FROM t WHERE _row_id = 1",
+            "CREATE VIEW bad AS SELECT x FROM t LIMIT $1",
+            "CREATE VIEW bad AS SELECT x INTO written FROM t",
+            "CREATE VIEW bad AS SELECT * FROM t WITH CHECK OPTION",
+            "CREATE VIEW bad AS SELECT x AS _weight FROM t",
+            "DROP VIEW w CASCADE",
+            "CREATE VIEW bad AS SELECT _row_id AS x FROM t",
+            "CREATE VIEW bad AS SELECT NULL AS x",
+            "CREATE VIEW bad AS SELECT x, x FROM t",
+            "CREATE VIEW bad(a,b) AS SELECT x FROM t",
+            "CREATE OR REPLACE VIEW v AS SELECT 1 AS x",
+            "CREATE TEMP VIEW bad AS SELECT 1 AS x",
+            "CREATE VIEW bad AS SELECT * FROM bad",
+            "INSERT INTO v VALUES (2)",
+            "UPDATE v SET x = 1",
+            "DELETE FROM v",
+            "SELECT _row_id FROM v",
+        ] {
+            assert!(s.execute(sql).is_err(), "{sql}");
+        }
+        let ddl = s
+            .prepare("CREATE VIEW dependent AS SELECT * FROM v")
+            .unwrap();
+        let read = s.prepare("SELECT x FROM w").unwrap();
+        let direct = s.prepare("SELECT x FROM v").unwrap();
+        s.execute_batch("CREATE TEMP TABLE t (x INT); CREATE TEMP TABLE v (x INT)")
+            .unwrap();
+        assert!(s.execute("CREATE VIEW bad AS SELECT * FROM t").is_err());
+        assert!(s.execute_prepared(&direct, &[]).is_err());
+        assert!(s.execute_prepared(&ddl, &[]).is_err());
+        assert_eq!(
+            query_rows(s.execute_prepared(&read, &[]).unwrap()),
+            vec![vec![Value::Int32(8)]]
+        );
+        assert_eq!(
+            query_rows(
+                s.execute("WITH t AS (SELECT 0 AS x) SELECT * FROM w")
+                    .unwrap()
+            ),
+            vec![vec![Value::Int32(8)]]
+        );
+        s.execute_batch("DROP TABLE t; DROP TABLE v; BEGIN")
+            .unwrap();
+        assert!(s.execute("DROP VIEW w").is_err());
+        assert!(s.execute("CREATE VIEW more AS SELECT 1 AS x").is_err());
+        s.execute_batch("ROLLBACK; DROP VIEW w; DROP VIEW v; CREATE VIEW v AS SELECT * FROM t")
+            .unwrap();
+        assert!(
+            matches!(s.execute_prepared(&direct, &[]), Err(Error::SqlExec(msg)) if msg.starts_with("prepared statement invalidated:"))
+        );
+        s.execute_batch(
+            "DROP VIEW v; DROP VIEW IF EXISTS v; DROP MATERIALIZED VIEW m; DROP TABLE t",
+        )
+        .unwrap();
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Rows as an order-independent list that keeps duplicates.
+fn row_bag(s: &mut SqlSession, sql: &str) -> Vec<String> {
+    let result = s.execute(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+    let mut rows: Vec<_> = query_rows(result)
+        .iter()
+        .map(|r| format!("{r:?}"))
+        .collect();
+    rows.sort();
+    rows
+}
+
+#[test]
+fn ordinary_views_return_the_rows_of_their_defining_queries() {
+    let dir = fresh_dir("ordinary_shapes");
+    {
+        let mut s = SqlSession::new(Arc::new(Database::open(&dir, DbConfig::default()).unwrap()));
+        s.execute_batch(
+            "CREATE TABLE t (id INT PRIMARY KEY, g INT, x BIGINT, name VARCHAR);
+             INSERT INTO t VALUES (1, 1, 10, 'a'), (2, 1, 20, 'b'), (3, 2, 20, NULL), (4, 2, 40, 'a');
+             CREATE TABLE e (src INT, dst INT);
+             INSERT INTO e VALUES (1, 2), (2, 3), (3, 4), (4, 1);
+             CREATE VIEW base AS SELECT * FROM t;
+             CREATE MATERIALIZED VIEW mat AS SELECT id, x FROM t;",
+        )
+        .unwrap();
+        for (i, sql) in [
+            "SELECT 1 AS one, 'x;y' AS txt",
+            "VALUES (1, 'a'), (1, 'a'), (2, NULL)",
+            "SELECT g FROM t UNION ALL SELECT g FROM base",
+            "SELECT id FROM t EXCEPT SELECT src FROM e WHERE dst > 2",
+            "SELECT a.id, b.id AS other FROM base a JOIN base b ON a.g = b.g",
+            "SELECT t.id, e.dst FROM t LEFT JOIN e ON t.id = e.src AND e.dst > 2",
+            "SELECT g, COUNT(*) AS n, SUM(x) AS total FROM base GROUP BY g HAVING COUNT(*) > 1",
+            "SELECT id, ROW_NUMBER() OVER (PARTITION BY g ORDER BY x DESC, id) AS rn FROM t",
+            "SELECT id, (SELECT MAX(b.x) FROM base b WHERE b.g = t.g) AS top FROM t",
+            "SELECT id FROM t WHERE EXISTS (SELECT 1 FROM e WHERE e.src = t.id AND e.dst > 2)",
+            "SELECT id FROM t WHERE id NOT IN (SELECT dst FROM e WHERE src < 3)",
+            "SELECT DISTINCT name FROM t",
+            "SELECT id, x FROM t ORDER BY x DESC, id LIMIT 2 OFFSET 1",
+            "WITH unused AS (SELECT * FROM e), q AS (SELECT id FROM base) SELECT * FROM q",
+            "WITH RECURSIVE r(n) AS (SELECT 1 UNION SELECT e.dst FROM r JOIN e ON e.src = r.n)
+             SELECT n FROM r",
+            "SELECT ARRAY(SELECT id FROM base ORDER BY id) AS ids",
+            "SELECT id /* kept; */ FROM t -- trailing",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let want = row_bag(&mut s, sql);
+            s.execute(&format!("CREATE VIEW q{i} AS {sql}"))
+                .unwrap_or_else(|e| panic!("{sql}: {e}"));
+            assert_eq!(
+                row_bag(&mut s, &format!("SELECT * FROM q{i}")),
+                want,
+                "{sql}"
+            );
+            let mut twice = [want.clone(), want].concat();
+            twice.sort();
+            let sql = format!("SELECT * FROM q{i} UNION ALL SELECT * FROM q{i}");
+            assert_eq!(row_bag(&mut s, &sql), twice, "{sql}");
+        }
+
+        // The limit picks its rows before the caller filters them.
+        s.execute("CREATE VIEW firsts AS SELECT id FROM t ORDER BY id LIMIT 2")
+            .unwrap();
+        assert!(row_bag(&mut s, "SELECT id FROM firsts WHERE id > 2").is_empty());
+        assert_eq!(
+            row_bag(&mut s, "SELECT m.x FROM firsts f JOIN mat m ON m.id = f.id"),
+            row_bag(&mut s, "SELECT x FROM t WHERE id <= 2")
+        );
+        let by_id = s.prepare("SELECT name FROM base WHERE id = $1").unwrap();
+        for (id, name) in [(1, "a"), (2, "b")] {
+            assert_eq!(
+                query_rows(s.execute_prepared(&by_id, &[Value::Int32(id)]).unwrap()),
+                vec![vec![Value::VarChar(name.into())]]
+            );
+        }
+        let plan = row_bag(&mut s, "EXPLAIN SELECT name FROM base WHERE id = 3").join("\n");
+        assert!(plan.contains("t_pkey"), "{plan}");
+        assert!(s.execute("EXPLAIN DBSP SELECT * FROM base").is_err());
+        assert!(
+            s.db()
+                .create_materialized_view("bad", "SELECT * FROM base", Default::default())
+                .is_err()
+        );
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn ordinary_views_are_dml_sources_but_never_targets() {
+    let dir = fresh_dir("ordinary_dml");
+    {
+        let mut s = SqlSession::new(Arc::new(Database::open(&dir, DbConfig::default()).unwrap()));
+        s.execute_batch(
+            "CREATE TABLE t (id INT PRIMARY KEY, x INT);
+             INSERT INTO t VALUES (1, 10), (2, 20);
+             CREATE VIEW v AS SELECT * FROM t;
+             CREATE TABLE copy (id INT PRIMARY KEY, x INT);",
+        )
+        .unwrap();
+        for sql in [
+            "INSERT INTO v VALUES (3, 30)",
+            "INSERT INTO v SELECT * FROM t",
+            "UPDATE v SET x = 0",
+            "UPDATE v SET x = 0 FROM copy WHERE copy.id = v.id",
+            "DELETE FROM v WHERE id = 99",
+            "DELETE FROM v USING copy WHERE copy.id = v.id",
+            "MERGE INTO v USING copy c ON v.id = c.id WHEN MATCHED THEN DELETE",
+            "TRUNCATE v",
+            "TRUNCATE t, v",
+            "ALTER TABLE v ADD COLUMN y INT",
+            "ALTER TABLE v RENAME TO w",
+            "ALTER TABLE v ENABLE CDC",
+            "CREATE INDEX i ON v (x)",
+            "VACUUM v",
+            "DROP TABLE v",
+            "DROP TABLE IF EXISTS v",
+        ] {
+            let err = s.execute(sql).expect_err(sql);
+            assert!(
+                matches!(&err, Error::SqlPlan(m) if m.contains("view")),
+                "{sql}: {err:?}"
+            );
+        }
+        let rows = row_bag(&mut s, "SELECT * FROM t");
+        assert_eq!(
+            rows,
+            row_bag(&mut s, "VALUES (1::INT, 10::INT), (2::INT, 20::INT)")
+        );
+        assert_eq!(rows, row_bag(&mut s, "SELECT * FROM v"));
+
+        for (sql, count) in [
+            ("INSERT INTO copy SELECT id, 0 FROM v", 2),
+            ("UPDATE copy SET x = v.x FROM v WHERE v.id = copy.id", 2),
+            (
+                "DELETE FROM copy USING v WHERE v.id = copy.id AND v.x > 10",
+                1,
+            ),
+            (
+                "MERGE INTO copy c USING v ON v.id = c.id
+                 WHEN MATCHED THEN UPDATE SET x = c.x + v.x
+                 WHEN NOT MATCHED THEN INSERT VALUES (v.id, v.x)",
+                2,
+            ),
+        ] {
+            assert_eq!(mutation_count(s.execute(sql).unwrap()), count, "{sql}");
+        }
+        assert_eq!(
+            row_bag(&mut s, "SELECT * FROM copy"),
+            row_bag(&mut s, "VALUES (1::INT, 20::INT), (2::INT, 20::INT)")
+        );
+        // A temporary table of the same name is an ordinary target.
+        s.execute_batch(
+            "CREATE TEMP TABLE v (id INT); INSERT INTO v VALUES (7); UPDATE v SET id = 8;
+             TRUNCATE v; VACUUM v; DROP TABLE v",
+        )
+        .unwrap();
+        assert_eq!(rows, row_bag(&mut s, "SELECT * FROM v"));
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn ordinary_view_expansion_is_bounded_in_depth_and_count() {
+    let dir = fresh_dir("ordinary_limits");
+    {
+        let mut s = SqlSession::new(Arc::new(Database::open(&dir, DbConfig::default()).unwrap()));
+        let limit = |r: fdb::Result<SqlResult>| matches!(r, Err(Error::SqlPlan(m)) if m.contains("expansion limit"));
+        s.execute("CREATE VIEW v1 AS SELECT 1 AS n").unwrap();
+        for i in 2..=32 {
+            s.execute(&format!("CREATE VIEW v{i} AS SELECT * FROM v{}", i - 1))
+                .unwrap();
+        }
+        assert_eq!(row_bag(&mut s, "SELECT * FROM v32").len(), 1);
+        assert!(limit(s.execute("CREATE VIEW v33 AS SELECT * FROM v32")));
+
+        s.execute("CREATE VIEW r0 AS SELECT 1 AS n").unwrap();
+        for i in 1..=7 {
+            let p = i - 1;
+            s.execute(&format!(
+                "CREATE VIEW r{i} AS SELECT * FROM r{p} UNION ALL SELECT * FROM r{p}"
+            ))
+            .unwrap();
+        }
+        // r7 expands 255 views, so one more reference fits and two do not.
+        assert_eq!(row_bag(&mut s, "SELECT * FROM r7, v1").len(), 128);
+        assert!(limit(s.execute("SELECT * FROM r7, v2")));
+        s.execute("CREATE TABLE sink (n INT)").unwrap();
+        assert!(limit(s.execute("INSERT INTO sink SELECT r7.n FROM r7, r1")));
+        assert!(row_bag(&mut s, "SELECT * FROM sink").is_empty());
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Every definition has its own syntax budget, so a chain multiplies the nesting that one
+/// statement may have. It must succeed or fail with an error on a small stack.
+#[test]
+fn a_chain_of_deeply_nested_ordinary_views_does_not_overflow_the_stack() {
+    let run = |name: &str, levels: usize, open: &str, close: &str| {
+        let dir = fresh_dir(&format!("ordinary_deep_{name}"));
+        // The definitions share one catalog page.
+        let config = DbConfig {
+            page_size: 65536,
+            ..Default::default()
+        };
+        let mut s = SqlSession::new(Arc::new(Database::open(&dir, config.clone()).unwrap()));
+        s.execute_batch("CREATE TABLE t (n INT); INSERT INTO t VALUES (1)")
+            .unwrap();
+        let mut source = "t".to_string();
+        for i in 1..=32 {
+            let (open, close) = (open.repeat(levels), close.repeat(levels));
+            let sql = format!("CREATE VIEW {name}{i} AS {open}SELECT n FROM {source}{close}");
+            s.execute(&sql).unwrap_or_else(|e| panic!("{name}{i}: {e}"));
+            source = format!("{name}{i}");
+        }
+        let sql = format!("SELECT * FROM {source}");
+        assert_eq!(
+            query_rows(s.execute(&sql).unwrap()),
+            vec![vec![Value::Int32(1)]]
+        );
+        drop(s);
+        drop(Database::open(&dir, config).unwrap());
+        let _ = std::fs::remove_dir_all(dir);
+    };
+    let shapes = [
+        ("derived", 40, "SELECT n FROM (", ") q"),
+        ("semi", 10, "SELECT n FROM t WHERE n IN (", ")"),
+        (
+            "scalar",
+            10,
+            "SELECT (SELECT MAX(n) FROM (",
+            ") q) AS n FROM t",
+        ),
+    ];
+    std::thread::scope(|scope| {
+        for (name, levels, open, close) in shapes {
+            std::thread::Builder::new()
+                .stack_size(2 << 20)
+                .spawn_scoped(scope, move || run(name, levels, open, close))
+                .unwrap();
+        }
+    });
+}
+
+#[test]
+fn cancelling_an_ordinary_view_stream_releases_its_snapshot() {
+    let dir = fresh_dir("ordinary_cancel");
+    {
+        let mut config = DbConfig::default();
+        config.exec.target_batch_size = 16;
+        let db = Arc::new(Database::open(&dir, config).unwrap());
+        let mut s = SqlSession::new(Arc::clone(&db));
+        s.execute_batch(
+            "CREATE TABLE t (n BIGINT);
+             INSERT INTO t SELECT * FROM generate_series(1, 5000);
+             CREATE VIEW v AS SELECT a.n FROM t a JOIN t b ON a.n = b.n;",
+        )
+        .unwrap();
+        let token = fdb::CancelToken::new();
+        let mut stream = s
+            .execute_stream_params_with_token("SELECT * FROM v", &[], token.clone())
+            .unwrap();
+        let first = stream.next_batch().unwrap().unwrap().num_rows();
+        assert!(first < 5000, "the whole result came in one batch");
+        // DROP TABLE refuses to run while any transaction is open.
+        let mut other = SqlSession::new(Arc::clone(&db));
+        other.execute("CREATE TABLE spare (n INT)").unwrap();
+        assert!(other.execute("DROP TABLE spare").is_err());
+        token.cancel();
+        assert!(stream.next_batch().is_none());
+        other
+            .execute_batch("DROP TABLE spare; DROP VIEW v; DROP TABLE t")
+            .unwrap();
+        drop(stream);
+        assert_eq!(db.memory_manager().used_bytes(), 0);
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}

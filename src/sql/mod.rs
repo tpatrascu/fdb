@@ -237,6 +237,7 @@ impl SqlSession {
         PreparedStamps::new(
             stmt.schema_stamps.clone(),
             stmt.view_stamps.clone(),
+            stmt.ordinary_stamps.clone(),
             stmt.index_stamps.clone(),
         )
     }
@@ -295,6 +296,9 @@ impl SqlSession {
         }
         if let Some(t) = &self.temp {
             for &(id, _) in &stmt.schema_stamps {
+                if !stmt.ordinary_stamps.is_empty() && !stmt.direct_tables.contains(&id) {
+                    continue;
+                }
                 if self
                     .db
                     .get_table_handle(id)
@@ -309,6 +313,10 @@ impl SqlSession {
                 .view_stamps
                 .iter()
                 .any(|(name, _)| t.id(name).is_some())
+                || stmt
+                    .ordinary_stamps
+                    .iter()
+                    .any(|(name, _)| t.id(name).is_some())
             {
                 return Err(Error::SqlExec(
                     "prepared statement invalidated: temporary table shadows a view".into(),
@@ -320,6 +328,7 @@ impl SqlSession {
             &self.db,
             &stmt.schema_stamps,
             &stmt.view_stamps,
+            &stmt.ordinary_stamps,
             &stmt.index_stamps,
         )
     }

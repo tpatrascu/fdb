@@ -5,9 +5,10 @@ use crate::error::{Error, Result};
 use crate::page::{
     PAGE_HEADER_SIZE, PageHeader, PageType, stamp_page_checksum, verify_page_checksum,
 };
+use crate::sql::types::ColumnMeta;
 use crate::types::{
-    IndexDef, Lsn, PageId, RowId, TableId, TableSchema, TxnId, ViewId, decode_str, encode_str,
-    read_u8, read_u32, read_u64,
+    DataType, IndexDef, Lsn, PageId, RowId, TableId, TableSchema, TxnId, ViewId, decode_str,
+    encode_str, read_u8, read_u32, read_u64,
 };
 use std::collections::BTreeMap;
 
@@ -291,6 +292,46 @@ fn check_ascending<T: Ord>(items: &[T], what: &str) -> Result<()> {
     Ok(())
 }
 
+fn encode_view_dependencies(out: &mut Vec<u8>, views: &[ViewId], tables: &[ViewTableBinding]) {
+    out.extend_from_slice(&(views.len() as u32).to_le_bytes());
+    for vid in views {
+        out.extend_from_slice(&vid.0.to_le_bytes());
+    }
+    out.extend_from_slice(&(tables.len() as u32).to_le_bytes());
+    for b in tables {
+        out.extend_from_slice(&b.table_id.0.to_le_bytes());
+        out.extend_from_slice(&b.schema_version.to_le_bytes());
+        out.extend_from_slice(&b.visible_columns.to_le_bytes());
+    }
+}
+
+fn decode_view_dependencies(input: &mut &[u8]) -> Result<(Vec<ViewId>, Vec<ViewTableBinding>)> {
+    let count = read_bounded_count(input, 4, "source_view_ids")?;
+    let mut source_view_ids = Vec::with_capacity(count);
+    for _ in 0..count {
+        source_view_ids.push(ViewId(read_u32(input)?));
+    }
+    check_ascending(&source_view_ids, "source_view_ids")?;
+    let count = read_bounded_count(input, 12, "table_bindings")?;
+    let mut table_bindings = Vec::with_capacity(count);
+    for _ in 0..count {
+        table_bindings.push(ViewTableBinding {
+            table_id: TableId(read_u32(input)?),
+            schema_version: read_u32(input)?,
+            visible_columns: read_u32(input)?,
+        });
+    }
+    if table_bindings
+        .windows(2)
+        .any(|w| w[0].table_id >= w[1].table_id)
+    {
+        return Err(Error::InvalidSchema(
+            "view table_bindings are not ascending and unique".into(),
+        ));
+    }
+    Ok((source_view_ids, table_bindings))
+}
+
 impl ViewCatalogEntry {
     pub fn encode(&self, out: &mut Vec<u8>) {
         out.extend_from_slice(&self.view_id.0.to_le_bytes());
@@ -306,16 +347,7 @@ impl ViewCatalogEntry {
         for name in &self.output_names {
             encode_str(name, out);
         }
-        out.extend_from_slice(&(self.source_view_ids.len() as u32).to_le_bytes());
-        for vid in &self.source_view_ids {
-            out.extend_from_slice(&vid.0.to_le_bytes());
-        }
-        out.extend_from_slice(&(self.table_bindings.len() as u32).to_le_bytes());
-        for b in &self.table_bindings {
-            out.extend_from_slice(&b.table_id.0.to_le_bytes());
-            out.extend_from_slice(&b.schema_version.to_le_bytes());
-            out.extend_from_slice(&b.visible_columns.to_le_bytes());
-        }
+        encode_view_dependencies(out, &self.source_view_ids, &self.table_bindings);
     }
 
     pub fn decode(input: &mut &[u8]) -> Result<Self> {
@@ -335,29 +367,7 @@ impl ViewCatalogEntry {
         for _ in 0..count {
             output_names.push(decode_str(input)?);
         }
-        let count = read_bounded_count(input, 4, "source_view_ids")?;
-        let mut source_view_ids = Vec::with_capacity(count);
-        for _ in 0..count {
-            source_view_ids.push(ViewId(read_u32(input)?));
-        }
-        check_ascending(&source_view_ids, "source_view_ids")?;
-        let count = read_bounded_count(input, 12, "table_bindings")?;
-        let mut table_bindings = Vec::with_capacity(count);
-        for _ in 0..count {
-            table_bindings.push(ViewTableBinding {
-                table_id: TableId(read_u32(input)?),
-                schema_version: read_u32(input)?,
-                visible_columns: read_u32(input)?,
-            });
-        }
-        if table_bindings
-            .windows(2)
-            .any(|w| w[0].table_id >= w[1].table_id)
-        {
-            return Err(Error::InvalidSchema(
-                "view table_bindings are not ascending and unique".into(),
-            ));
-        }
+        let (source_view_ids, table_bindings) = decode_view_dependencies(input)?;
         Ok(Self {
             view_id,
             name,
@@ -366,6 +376,64 @@ impl ViewCatalogEntry {
             source_table_ids,
             created_at_commit_ts,
             output_names,
+            source_view_ids,
+            table_bindings,
+        })
+    }
+}
+
+/// A stored SQL query. Ordinary views share the durable view ID allocator,
+/// but have no refresh state, CDC retention or checkpoint directory.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OrdinaryViewEntry {
+    pub view_id: ViewId,
+    pub name: String,
+    pub sql_definition: String,
+    pub columns: Vec<ColumnMeta>,
+    pub source_view_ids: Vec<ViewId>,
+    pub table_bindings: Vec<ViewTableBinding>,
+}
+
+impl OrdinaryViewEntry {
+    fn encode(&self, out: &mut Vec<u8>) {
+        out.extend_from_slice(&self.view_id.0.to_le_bytes());
+        encode_str(&self.name, out);
+        encode_str(&self.sql_definition, out);
+        out.extend_from_slice(&(self.columns.len() as u32).to_le_bytes());
+        for col in &self.columns {
+            encode_str(&col.name, out);
+            col.data_type.encode(out);
+            out.push(u8::from(col.nullable));
+        }
+        encode_view_dependencies(out, &self.source_view_ids, &self.table_bindings);
+    }
+
+    fn decode(input: &mut &[u8]) -> Result<Self> {
+        let view_id = ViewId(read_u32(input)?);
+        let name = decode_str(input)?;
+        let sql_definition = decode_str(input)?;
+        let count = read_bounded_count(input, 6, "columns")?;
+        let mut columns = Vec::with_capacity(count);
+        for _ in 0..count {
+            let column = decode_str(input)?;
+            let ty = DataType::decode(input)?;
+            let nullable = match read_u8(input)? {
+                0 => false,
+                1 => true,
+                _ => {
+                    return Err(Error::InvalidSchema(
+                        "invalid view column nullability".into(),
+                    ));
+                }
+            };
+            columns.push(ColumnMeta::new(column, ty, nullable));
+        }
+        let (source_view_ids, table_bindings) = decode_view_dependencies(input)?;
+        Ok(Self {
+            view_id,
+            name,
+            sql_definition,
+            columns,
             source_view_ids,
             table_bindings,
         })
@@ -385,6 +453,7 @@ pub struct CatalogData {
     pub tables: Vec<TableCatalogEntry>,
     pub indexes: Vec<IndexCatalogEntry>,
     pub views: Vec<ViewCatalogEntry>,
+    pub ordinary_views: Vec<OrdinaryViewEntry>,
     /// One past the highest view ID ever assigned, so a dropped view's ID stays retired even
     /// when no checkpoint wrote the meta page since. Zero in a catalog that never had a view.
     pub next_view_id: u32,
@@ -434,6 +503,10 @@ impl CatalogData {
         for (id, secs) in &self.view_ttl {
             payload.extend_from_slice(&id.0.to_le_bytes());
             payload.extend_from_slice(&secs.to_le_bytes());
+        }
+        payload.extend_from_slice(&(self.ordinary_views.len() as u32).to_le_bytes());
+        for entry in &self.ordinary_views {
+            entry.encode(&mut payload);
         }
         let max_payload = buf.len() - PAGE_HEADER_SIZE - 4;
         if payload.len() > max_payload {
@@ -614,6 +687,41 @@ impl CatalogData {
             }
             view_ttl.insert(id, secs);
         }
+        // ID, two string lengths, and the column and dependency counts.
+        const MIN_ORDINARY_VIEW_BYTES: usize = 6 * 4;
+        let count = read_u32(&mut slice)? as usize;
+        if count > slice.len() / MIN_ORDINARY_VIEW_BYTES {
+            return Err(too_many(
+                "ordinary view",
+                count,
+                slice.len(),
+                MIN_ORDINARY_VIEW_BYTES,
+            ));
+        }
+        let mut ordinary_views: Vec<OrdinaryViewEntry> = Vec::with_capacity(count);
+        for _ in 0..count {
+            let entry = OrdinaryViewEntry::decode(&mut slice)?;
+            let id = entry.view_id;
+            // Direct dependencies always predate their owner. This also excludes cycles.
+            if id.0 == 0
+                || id.is_in_memory()
+                || id.0 >= next_view_id
+                || entry.name.is_empty()
+                || ordinary_views.last().is_some_and(|v| v.view_id >= id)
+                || ordinary_views.iter().any(|v| v.name == entry.name)
+                || tables.iter().any(|t| t.schema.name == entry.name)
+                || views
+                    .iter()
+                    .any(|v| v.name == entry.name || v.view_id == id)
+                || entry
+                    .source_view_ids
+                    .iter()
+                    .any(|dep| !ordinary_views.iter().any(|v| v.view_id == *dep))
+            {
+                return Err(corrupt(format!("invalid ordinary view '{}'", entry.name)));
+            }
+            ordinary_views.push(entry);
+        }
         if !slice.is_empty() {
             return Err(corrupt(format!(
                 "{} unexpected bytes after the catalog payload",
@@ -656,6 +764,7 @@ impl CatalogData {
             tables,
             indexes,
             views,
+            ordinary_views,
             next_view_id,
             cdc_config,
             event_time,
@@ -747,6 +856,7 @@ mod tests {
             }],
             indexes: Vec::new(),
             views: Vec::new(),
+            ordinary_views: Vec::new(),
             next_view_id: 7,
             cdc_config: CdcConfig::default(),
             event_time: Default::default(),
@@ -759,6 +869,114 @@ mod tests {
         assert_eq!(back.tables.len(), 1);
         assert_eq!(back.tables[0].schema.name, "t");
         assert_eq!(back.next_view_id, 7);
+    }
+
+    #[test]
+    fn ordinary_views_require_distinct_names_and_older_dependencies() {
+        let view = OrdinaryViewEntry {
+            view_id: ViewId(1),
+            name: "v".into(),
+            sql_definition: "SELECT 1 AS n".into(),
+            columns: vec![ColumnMeta::new("n", DataType::Int32, false)],
+            source_view_ids: vec![],
+            table_bindings: vec![],
+        };
+        let mut cat = CatalogData {
+            ordinary_views: vec![
+                view.clone(),
+                OrdinaryViewEntry {
+                    view_id: ViewId(2),
+                    name: "w".into(),
+                    sql_definition: "SELECT * FROM v".into(),
+                    source_view_ids: vec![ViewId(1)],
+                    ..view
+                },
+            ],
+            next_view_id: 3,
+            ..CatalogData::default()
+        };
+        let mut buf = vec![0; 4096];
+        cat.write_to(&mut buf).unwrap();
+        assert_eq!(
+            CatalogData::read_from(&buf).unwrap().ordinary_views,
+            cat.ordinary_views
+        );
+        cat.ordinary_views[0].source_view_ids = vec![ViewId(2)];
+        cat.write_to(&mut buf).unwrap();
+        assert!(CatalogData::read_from(&buf).is_err());
+        cat.ordinary_views[0].source_view_ids.clear();
+        cat.ordinary_views[1].name = "v".into();
+        cat.write_to(&mut buf).unwrap();
+        assert!(CatalogData::read_from(&buf).is_err());
+    }
+
+    #[test]
+    fn damaged_ordinary_view_records_are_refused() {
+        type Damage = fn(&mut CatalogData);
+        let cases: [(&str, Damage); 9] = [
+            ("zero ID", |c| c.ordinary_views[0].view_id = ViewId(0)),
+            ("in-memory ID", |c| {
+                c.ordinary_views[1].view_id = ViewId(1 | crate::types::TEMP_ID_BIT)
+            }),
+            ("ID past the high-water mark", |c| c.next_view_id = 2),
+            ("duplicate ID", |c| c.ordinary_views[1].view_id = ViewId(1)),
+            ("descending IDs", |c| c.ordinary_views.swap(0, 1)),
+            ("empty name", |c| c.ordinary_views[0].name.clear()),
+            ("missing dependency", |c| {
+                c.ordinary_views.remove(0);
+            }),
+            ("self-reference", |c| {
+                c.ordinary_views[1].source_view_ids = vec![ViewId(2)]
+            }),
+            ("unsorted dependencies", |c| {
+                c.ordinary_views[1].source_view_ids = vec![ViewId(1), ViewId(1)]
+            }),
+        ];
+        let entry = |id: u32, name: &str, sources: Vec<ViewId>| OrdinaryViewEntry {
+            view_id: ViewId(id),
+            name: name.into(),
+            sql_definition: "SELECT 1 AS n".into(),
+            columns: vec![ColumnMeta::new("n", DataType::Int32, true)],
+            source_view_ids: sources,
+            table_bindings: vec![],
+        };
+        let cat = CatalogData {
+            ordinary_views: vec![entry(1, "v", vec![]), entry(2, "w", vec![ViewId(1)])],
+            next_view_id: 3,
+            ..CatalogData::default()
+        };
+        let mut buf = vec![0; 4096];
+        cat.write_to(&mut buf).unwrap();
+        CatalogData::read_from(&buf).unwrap();
+        for (what, damage) in cases {
+            let mut cat = cat.clone();
+            damage(&mut cat);
+            cat.write_to(&mut buf).unwrap();
+            assert!(CatalogData::read_from(&buf).is_err(), "{what}");
+        }
+
+        // Damage one record's counts and its nullability tag. The record ends with the
+        // nullability byte and two empty dependency lists.
+        let mut record = Vec::new();
+        cat.ordinary_views[0].encode(&mut record);
+        let end = record.len();
+        let columns = end - 8 - 1 - 1 - (4 + 1) - 4;
+        assert_eq!(record[columns..columns + 4], 1u32.to_le_bytes());
+        for at in [columns, end - 8, end - 4] {
+            let mut bad = record.clone();
+            bad[at..at + 4].copy_from_slice(&u32::MAX.to_le_bytes());
+            assert!(OrdinaryViewEntry::decode(&mut bad.as_slice()).is_err());
+        }
+        let mut bad = record.clone();
+        bad[end - 9] = 2;
+        assert!(OrdinaryViewEntry::decode(&mut bad.as_slice()).is_err());
+        for len in 0..end {
+            assert!(OrdinaryViewEntry::decode(&mut &record[..len]).is_err());
+        }
+        assert_eq!(
+            OrdinaryViewEntry::decode(&mut record.as_slice()).unwrap(),
+            cat.ordinary_views[0]
+        );
     }
 
     #[test]
