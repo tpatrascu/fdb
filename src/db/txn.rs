@@ -74,6 +74,25 @@ impl<'a> RowStorage<'a> {
             None => self.db.get_table_handle(id),
         }
     }
+    /// The table, if `txn` may change its rows.
+    fn writable_table(&self, id: TableId, txn: &TxnState) -> Result<Arc<TableHandle>> {
+        let table = self.get_table_handle(id)?;
+        self.db.check_ownership(&table, txn.applier)?;
+        Ok(table)
+    }
+    /// The table, if the snapshot of `txn` shows it completely.
+    fn readable_table(&self, id: TableId, txn: &TxnState) -> Result<Arc<TableHandle>> {
+        let table = self.get_table_handle(id)?;
+        self.db
+            .check_visible(&table, txn.snapshot.read_ts, txn.applier)?;
+        Ok(table)
+    }
+    /// The index, if the snapshot of `txn` shows its table completely.
+    fn readable_index(&self, id: IndexId, txn: &TxnState) -> Result<Arc<IndexHandle>> {
+        let index = self.get_index_handle(id)?;
+        self.readable_table(index.table_id(), txn)?;
+        Ok(index)
+    }
     fn table_index_handles(&self, id: TableId) -> Vec<Arc<IndexHandle>> {
         match self.temp {
             Some(t) => t.indexes(id).expect("live session table"),
@@ -181,6 +200,8 @@ pub(super) struct TxnState {
     /// `cdc.max_txn_delta_bytes`. Only accumulated for watched tables.
     pub(super) delta_bytes: usize,
     abort_only: bool,
+    /// Set if the applier of this subscription runs the transaction.
+    pub(super) applier: Option<SubscriptionId>,
 }
 
 impl TxnState {
@@ -199,6 +220,7 @@ impl TxnState {
             buffered_delta_rows: 0,
             delta_bytes: 0,
             abort_only: false,
+            applier: None,
         }
     }
 
@@ -339,7 +361,7 @@ impl TxnState {
             .temp
             .is_none()
             .then(|| db.db.checkpoint_gate.read().unwrap());
-        let handle = db.get_table_handle(table_id)?;
+        let handle = db.writable_table(table_id, self)?;
         let schema = handle.schema_snapshot();
         schema.validate_row(&values)?;
 
@@ -418,7 +440,7 @@ impl TxnState {
         projection: Option<&[usize]>,
     ) -> Result<Option<Row>> {
         self.ensure_active()?;
-        let handle = db.get_table_handle(table_id)?;
+        let handle = db.readable_table(table_id, self)?;
         point_get_with_sweeper(
             db.bp,
             db.txn_mgr,
@@ -442,7 +464,7 @@ impl TxnState {
             .temp
             .is_none()
             .then(|| db.db.checkpoint_gate.read().unwrap());
-        let handle = db.get_table_handle(table_id)?;
+        let handle = db.writable_table(table_id, self)?;
         let indexes = db.table_index_handles(table_id);
 
         if indexes.is_empty() {
@@ -557,7 +579,7 @@ impl TxnState {
             .temp
             .is_none()
             .then(|| db.db.checkpoint_gate.read().unwrap());
-        let handle = db.get_table_handle(table_id)?;
+        let handle = db.writable_table(table_id, self)?;
         let capture_old_values = !table_id.is_temp() && self.recording_policy.buffers(table_id);
         let outcome = self.write_row(db, &handle, row_id, |db, snap| {
             delete_row(db.bp, db.txn_mgr, &handle, row_id, snap, capture_old_values)
@@ -578,7 +600,7 @@ impl TxnState {
         include_row_id: bool,
     ) -> Result<PaxRangeCursor<'a>> {
         self.ensure_active()?;
-        let handle = db.get_table_handle(table_id)?;
+        let handle = db.readable_table(table_id, self)?;
         let schema = handle.schema_snapshot();
         if let Some(columns) = projection
             && let Some(column) = columns
@@ -613,7 +635,7 @@ impl TxnState {
         include_row_id: bool,
     ) -> Result<Vec<ArrowPaxBatch>> {
         self.ensure_active()?;
-        let handle = db.get_table_handle(table_id)?;
+        let handle = db.readable_table(table_id, self)?;
         scan_arrow_batches_with_sweeper(
             db.bp,
             db.txn_mgr,
@@ -639,7 +661,7 @@ impl TxnState {
         on_batch: impl FnMut(ArrowPaxBatch) -> Result<bool>,
     ) -> Result<()> {
         self.ensure_active()?;
-        let handle = db.get_table_handle(table_id)?;
+        let handle = db.readable_table(table_id, self)?;
         scan_arrow_batches_streaming_with_sweeper(
             db.bp,
             db.txn_mgr,
@@ -664,7 +686,7 @@ impl TxnState {
         on_row_id: impl FnMut(RowId) -> Result<bool>,
     ) -> Result<()> {
         self.ensure_active()?;
-        let index = db.get_index_handle(index_id)?;
+        let index = db.readable_index(index_id, self)?;
         index_scan_range(db.bp, &index, lower, upper, on_row_id)
     }
 
@@ -675,7 +697,7 @@ impl TxnState {
         key_values: &[Value],
     ) -> Result<Vec<RowId>> {
         self.ensure_active()?;
-        let index = db.get_index_handle(index_id)?;
+        let index = db.readable_index(index_id, self)?;
         let prefix = encode_key_prefix(key_values);
         index_lookup_prefix(db.bp, &index, &prefix)
     }
@@ -691,7 +713,7 @@ impl TxnState {
             return Ok(None);
         }
         let index = db.get_index_handle(index_id)?;
-        let table = db.get_table_handle(index.table_id())?;
+        let table = db.readable_table(index.table_id(), self)?;
         let prefix = encode_key_prefix(key_values);
         self.check_unique_prefix(db, &table, &index, &prefix, |_| false)
     }
@@ -1371,7 +1393,8 @@ impl OwnedTransaction {
         scan_config: PaxScanConfig,
     ) -> Result<OwnedPaxCursor> {
         self.inner.ensure_active()?;
-        let handle = self.rows(table_id.is_temp()).1.get_table_handle(table_id)?;
+        let (state, storage) = self.rows(table_id.is_temp());
+        let handle = storage.readable_table(table_id, state)?;
         let schema = handle.schema_snapshot();
         if let Some(columns) = projection
             && let Some(column) = columns
@@ -1425,7 +1448,8 @@ impl OwnedTransaction {
                 index.def.name, table_id.0
             )));
         }
-        let table = self.rows(table_id.is_temp()).1.get_table_handle(table_id)?;
+        let (state, storage) = self.rows(table_id.is_temp());
+        let table = storage.readable_table(table_id, state)?;
         let schema = table.schema_snapshot();
         let mut projected_slots = vec![None; schema.columns.len()];
         for (slot, &column) in projection.iter().enumerate() {

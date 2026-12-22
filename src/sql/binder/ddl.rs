@@ -518,6 +518,9 @@ pub(super) fn bind_create_index(
     }
     let table_name = normalize_object_name(&ci.table_name)?;
     let table_id = db.table_id(&table_name)?;
+    if ci.unique {
+        db.check_local_write(table_id)?;
+    }
     let schema = db.table_schema(table_id)?;
     if ci.columns.is_empty() {
         return Err(Error::SqlPlan(
@@ -568,6 +571,7 @@ pub(super) fn bind_alter_table(
 ) -> Result<BoundStatement> {
     let table_name = normalize_object_name(&at.name)?;
     let table_id = db.table_id(&table_name)?;
+    db.check_local_write(table_id)?;
     let schema_version = db.table_schema(table_id)?.version;
     if at.operations.len() != 1 {
         return Err(Error::SqlPlan(
@@ -661,6 +665,7 @@ pub(super) fn bind_truncate(db: &SessionCatalog<'_>, tr: ast::Truncate) -> Resul
             // Reports an ordinary view as the wrong kind of object.
             db.table_id(&name)?;
         }
+        db.check_local_write(db.table_id(&name)?)?;
         tables.push(name);
     }
     Ok(BoundStatement::Truncate { tables })

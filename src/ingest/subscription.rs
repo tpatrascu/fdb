@@ -57,12 +57,15 @@ pub enum ReplicationScope {
     },
 }
 
-/// Whether the initial copy of a subscription is complete.
+/// How far a subscription is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub enum SubscriptionState {
+    /// The initial copy is not complete. After a restart it starts again.
     Bootstrapping = 0,
     Active = 1,
+    /// Its tables are being dropped one by one. Only dropping it again finishes that.
+    Dropping = 2,
 }
 
 /// One relation of the source and the local table with its copy.
@@ -87,7 +90,7 @@ pub struct SubscriptionEntry {
     pub upstream_ids: Vec<DatabaseId>,
     /// The CDC slot on the source.
     pub slot_name: String,
-    /// `0` until the initial copy is complete.
+    /// `0` until the initial copy is complete. Nobody can read the tables until then.
     pub slot_generation: u64,
     pub state: SubscriptionState,
     /// The source commit of the last DDL applied here, or the cut of the initial copy.
@@ -131,6 +134,13 @@ fn check_names<'a>(names: impl IntoIterator<Item = &'a String>, what: &str) -> R
 }
 
 impl ReplicationScope {
+    /// Fail if the scope could not be read back from the catalog.
+    pub(super) fn check(&self) -> Result<()> {
+        let mut bytes = Vec::new();
+        self.encode(&mut bytes);
+        Self::decode(&mut &bytes[..]).map(|_| ())
+    }
+
     fn encode(&self, out: &mut Vec<u8>) {
         match self {
             Self::AllTables => out.push(0),
@@ -195,6 +205,11 @@ impl ReplicationScope {
 }
 
 impl SubscriptionEntry {
+    /// Whether the tables do not have their initial copy yet.
+    pub(crate) fn is_loading(&self) -> bool {
+        self.slot_generation == 0
+    }
+
     /// Forget the relation that is copied into `local_table`, if it is one of this subscription.
     pub(crate) fn remove_table(&mut self, local_table: TableId) {
         self.relations.retain(|r| r.local_table != local_table);
@@ -242,9 +257,15 @@ impl SubscriptionEntry {
         let state = match read_u8(input)? {
             0 => SubscriptionState::Bootstrapping,
             1 => SubscriptionState::Active,
+            2 => SubscriptionState::Dropping,
             tag => return Err(invalid(&format!("state tag {tag}"))),
         };
-        if (slot_generation == 0) != (state == SubscriptionState::Bootstrapping) {
+        let fits = match state {
+            SubscriptionState::Bootstrapping => slot_generation == 0,
+            SubscriptionState::Active => slot_generation != 0,
+            SubscriptionState::Dropping => true,
+        };
+        if !fits {
             return Err(invalid("slot generation does not match the state"));
         }
         let ddl_applied_ts = read_u64(input)?;
@@ -356,6 +377,17 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn a_copy_can_be_dropped_before_and_after_it_was_complete() {
+        for generation in [0, 8] {
+            let mut entry = entries().swap_remove(0);
+            entry.state = SubscriptionState::Dropping;
+            entry.slot_generation = generation;
+            let decoded = SubscriptionEntry::decode(&mut &encoded(&entry)[..]);
+            assert_eq!(decoded.unwrap(), entry);
         }
     }
 

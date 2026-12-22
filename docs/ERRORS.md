@@ -186,7 +186,7 @@ All 41 variants of `Error` ([`error.rs`](../src/error.rs)) are grouped below int
 
 ### 9. Z-Set Ingestion
 
-Raised by `OwnedTransaction::apply_zset`, `Database::ingest_target` and `IngestStream` ([`ingest/`](../src/ingest/mod.rs)).
+Raised by `OwnedTransaction::apply_zset`, `Database::ingest_target`, `IngestStream` and [subscriptions](RUST_API.md#copying-tables-of-another-database-ingestsubscriberrs) ([`ingest/`](../src/ingest/mod.rs)).
 
 | Variant | `Display` Format | Meaning & Modules Raising It | Retryable? | Txn / Session Usability | Recommended Caller Action |
 | --- | --- | --- | --- | --- | --- |
@@ -196,6 +196,11 @@ Raised by `OwnedTransaction::apply_zset`, `Database::ingest_target` and `IngestS
 | `IngestSequence { expected, got }` | `batch <got> pushed to an ingest stream that expects batch <expected>` | `IngestStream::push` got a number that is neither applied nor the next one. | No. | The stream remains usable. Nothing was written. | Push batch `expected`. |
 | `IngestFrameCorrupt(String)` | `corrupt frame: <reason>` | `FrameDecoder::decode` or `frame_len` got a damaged, incomplete or malformed frame, or a part of a commit out of order. | Not with the same bytes. | Nothing was written. | Discard the incomplete commit and request it again. |
 | `IngestStreamFenced(String)` | `ingest stream '<name>' was opened again or dropped, this handle is no longer valid` | A later `open_ingest_stream` or `drop_ingest_stream` took the stream away from this handle. | No. | The handle is unusable. Nothing was written. | Stop, or open the stream again to take over. |
+| `ReplicatedTableReadOnly { table, subscription }` | `table '<table>' is a copy that only subscription '<subscription>' may change, write at the source instead` | A write or DDL on a table that a subscription owns, from SQL, a view, a trigger, a stream or Rust. | No. | Txn remains usable. Nothing was written. | Write at the source, or drop the subscription with `OnDrop::Keep`. |
+| `SubscriptionNotReady(String)` | `the initial copy of subscription '<name>' is not complete in this snapshot` | A read, index, view or CDC slot on a table that is still loading, or a read in a transaction older than the complete copy. Also dropping a subscription during its initial copy, or keeping its tables before it is complete. | Yes, in a new transaction once the copy is complete. | Txn remains usable for other tables. | Wait for `create_subscription` or `attach_subscription`. |
+| `SubscriptionNotFound(String)` | `subscription '<name>' not found` | `attach_subscription` or `drop_subscription` with an unknown name. | No. | Nothing changed. | Create the subscription. |
+| `SubscriptionAlreadyExists(String)` | `subscription '<name>' already exists` | `create_subscription` with a used name. | No. | Nothing changed. | Attach it, or use another name. |
+| `SubscriptionInvalid(String)` | `invalid subscription: <reason>` | A wrong name or scope, a source that is this database, another database than before or part of a cycle, a snapshot that is not what was asked for, a second attachment, or a subscription that is partly dropped. | Not without a change. | Nothing changed, except that an incomplete copy may remain, as after any error of `create_subscription`. | Fix what the reason names. |
 
 `apply_zset` also returns `WriteConflict`, `NotNullViolation`, `IndexKeyTooLarge` and `MemoryLimitExceeded` with their usual meaning. A `WriteConflict` says nothing about the delta: retry it in a new transaction.
 

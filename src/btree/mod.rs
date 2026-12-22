@@ -47,8 +47,10 @@ pub struct TableHandle {
     pub root_page_id: AtomicU32,
     pub next_row_id: AtomicU64,
     pub avg_varlen_budget: u32,
-    /// The subscription that fills this table, `None` for any other table.
-    pub owner: Option<SubscriptionId>,
+    /// The subscription that fills this table, `0` for any other table.
+    owner: AtomicU32,
+    /// Snapshots before this commit see a copy that is not complete. `u64::MAX` while it loads.
+    complete_from: AtomicU64,
     /// Spans a base-row mutation and the secondary index maintenance that belongs to it.
     ///
     /// Indexed writers hold it **shared** for that whole span; `VACUUM` holds it
@@ -97,7 +99,8 @@ impl TableHandle {
             root_page_id: AtomicU32::new(root_page_id.0),
             next_row_id: AtomicU64::new(next_row_id.0.max(1)),
             avg_varlen_budget,
-            owner,
+            owner: AtomicU32::new(owner.map_or(0, |id| id.0)),
+            complete_from: AtomicU64::new(0),
             index_maintenance_lock: RwLock::new(()),
             unique_lock: Mutex::new(()),
             smo_lock: RwLock::new(()),
@@ -107,6 +110,31 @@ impl TableHandle {
             #[cfg(test)]
             test_split_snapshot_hook: Mutex::new(None),
         }
+    }
+
+    /// The subscription that fills this table, `None` for any other table.
+    #[inline]
+    pub fn owner(&self) -> Option<SubscriptionId> {
+        match self.owner.load(Ordering::Acquire) {
+            0 => None,
+            id => Some(SubscriptionId(id)),
+        }
+    }
+
+    /// Make the copy an ordinary table.
+    pub(crate) fn clear_owner(&self) {
+        self.owner.store(0, Ordering::Release);
+    }
+
+    /// The first commit whose snapshot shows the complete table. Everyone but the owner has to
+    /// treat it as unreadable before that.
+    #[inline]
+    pub(crate) fn complete_from(&self) -> u64 {
+        self.complete_from.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn set_complete_from(&self, commit_ts: u64) {
+        self.complete_from.store(commit_ts, Ordering::Release);
     }
 
     #[inline]

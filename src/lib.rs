@@ -251,8 +251,10 @@ pub use exec::{
     execute_pipeline, execute_pipelines,
 };
 pub use ingest::{
-    ConflictKind, Frame, FrameDecoder, IngestConfig, IngestCounts, IngestDelta, IngestPosition,
-    IngestStream, IngestStreamInfo, IngestTarget, PushOutcome, RowConflict,
+    AbandonedSlot, ConflictKind, DatabaseSource, Frame, FrameDecoder, IngestConfig, IngestCounts,
+    IngestDelta, IngestPosition, IngestStream, IngestStreamInfo, IngestTarget, OnDrop, PushOutcome,
+    ReplicationScope, ReplicationSource, RowConflict, SnapshotEvent, SourceEvent, SourceIdentity,
+    SourceSlotState, Subscription, SubscriptionEntry, SubscriptionOptions, SubscriptionState,
 };
 pub use mvcc::hint_sweeper::{HintSweepResult, HintSweeperConfig, HintSweeperStats};
 pub use page::DEFAULT_PAGE_SIZE;

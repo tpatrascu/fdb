@@ -27,6 +27,10 @@ impl CdcViewSnapshot {
     pub fn schema(&self) -> &arrow_schema::SchemaRef {
         self.snapshot.schema()
     }
+    /// The columns of the view, as the slot stores them.
+    pub(crate) fn binding(&self) -> &TableSchema {
+        &self.slot.schemas[0]
+    }
     pub fn view_id(&self) -> ViewId {
         self.slot.view_id().unwrap()
     }

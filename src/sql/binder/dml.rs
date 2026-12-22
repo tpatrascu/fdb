@@ -15,6 +15,7 @@ pub(super) fn bind_insert(
     };
     reject_view_target(db, &table_name)?;
     let table_id = db.table_id(&table_name)?;
+    db.check_local_write(table_id)?;
     let schema = db.table_schema(table_id)?;
 
     let rel = bind_relation(

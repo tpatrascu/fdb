@@ -57,6 +57,7 @@ impl CdcSubscription {
                     ));
                 }
                 schemas.push(db.table_schema(t.table_id)?);
+                db.check_complete_table(t.table_id)?;
             }
         }
         let slot = CdcSlot {

@@ -303,6 +303,9 @@ impl Database {
                 .collect::<Result<Vec<_>>>()?,
         };
         tables.sort_by_key(|s| s.table_id);
+        for table in &tables {
+            self.check_complete_table(table.table_id)?;
+        }
         let primary_keys = tables
             .iter()
             .map(|table| {
@@ -435,6 +438,11 @@ impl Database {
         }
         let _ = self.cdc.collect_garbage();
         Ok(())
+    }
+
+    /// Fail if a slot was replaced or can no longer deliver all changes after its position.
+    pub(crate) fn check_cdc_slot(&self, slot: &CdcSlot) -> Result<()> {
+        self.cdc.check_slot(slot)
     }
 
     /// List all durable CDC slots.

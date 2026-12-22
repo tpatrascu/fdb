@@ -238,6 +238,8 @@ Multiple statements in one script (via `SqlSession::execute_batch` or `fdb-sql`)
 
 > **Transaction restriction:** Permanent DDL (including `TRUNCATE` of any permanent table), `VACUUM`, and `CHECKPOINT` is rejected inside an explicit `BEGIN ... COMMIT` block (`Error::SqlExec`).
 
+> **Copies of another database:** Only its subscription may change a [copied table](RUST_API.md#copying-tables-of-another-database-ingestsubscriberrs). DML on it, directly or through a view, `TRUNCATE`, `DROP TABLE`, `ADD COLUMN`, a rename and `CREATE UNIQUE INDEX` fail with `Error::ReplicatedTableReadOnly`. Subscriptions are created in Rust, not in SQL.
+
 #### `CREATE TABLE`
 
 ```sql

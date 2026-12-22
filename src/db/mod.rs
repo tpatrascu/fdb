@@ -56,6 +56,7 @@ use crate::index::{
 };
 use crate::ingest::IngestConfig;
 use crate::ingest::positions::Positions;
+use crate::ingest::subscriber::Attachments;
 use crate::ingest::subscription::SubscriptionEntry;
 use crate::mvcc::hint_sweeper::{
     HintSweepResult, HintSweeper, HintSweeperConfig, HintSweeperStats,
@@ -76,8 +77,8 @@ use crate::sql::views::BoundViewPlan;
 use crate::storage::buffer_pool::{BufferPool, BufferPoolStats};
 use crate::storage::disk::DiskManager;
 use crate::types::{
-    ColumnDef, DataType, DatabaseId, IndexDef, IndexId, Lsn, PageId, Row, RowId, TableId,
-    TableSchema, TxnId, Value, ViewId, Weight,
+    ColumnDef, DataType, DatabaseId, IndexDef, IndexId, Lsn, PageId, Row, RowId, SubscriptionId,
+    TableId, TableSchema, TxnId, Value, ViewId, Weight,
 };
 use crate::wal::manager::{GroupCommitConfig, WalManager, WalStats};
 use crate::wal::record::WalRecord;
@@ -299,6 +300,7 @@ pub struct Database {
     handled_evictions: AtomicU64,
     view_recovery: Mutex<ViewRecoveryStats>,
     positions: Positions,
+    attachments: Attachments,
     spine_compactions: Arc<AtomicU64>,
     /// Sampled column statistics per table (ENG-6), keyed by schema version, structure
     /// epoch and estimated rows. Temporary tables share it: their IDs are never reused.
@@ -682,6 +684,10 @@ impl Database {
                 entry.avg_varlen_budget,
                 entry.owner,
             ));
+            let mut subscriptions = catalog_data.subscriptions.iter();
+            if subscriptions.any(|s| Some(s.id) == entry.owner && s.is_loading()) {
+                handle.set_complete_from(u64::MAX);
+            }
             tables_by_id.insert(tid, handle);
             if !tid.is_system() {
                 table_ids_by_name.insert(name, tid);
@@ -810,6 +816,7 @@ impl Database {
             handled_evictions: AtomicU64::new(0),
             view_recovery: Mutex::default(),
             positions: Positions::default(),
+            attachments: Attachments::default(),
             spine_compactions: Arc::new(AtomicU64::new(0)),
             column_stats_cache: Mutex::default(),
             last_recovery: recovery_opt,
@@ -1024,6 +1031,10 @@ impl Database {
         estimate_prefix_ndv(&self.bp, &index, types)
     }
 
+    pub(crate) fn attachments(&self) -> &Attachments {
+        &self.attachments
+    }
+
     pub(crate) fn positions(&self) -> &Positions {
         &self.positions
     }
@@ -1213,7 +1224,7 @@ mod cdc;
 use cdc::*;
 mod catalog;
 mod ordinary_views;
-pub(crate) use catalog::backfill_index;
+pub(crate) use catalog::{DdlCaller, backfill_index};
 pub(crate) use ordinary_views::TriggerGenerations;
 mod commit;
 mod view_checkpoint;
@@ -1238,6 +1249,7 @@ pub(crate) use txn::TxnOps;
 use txn::TxnState;
 pub use txn::{OwnedTransaction, Transaction};
 mod checkpoint;
+mod subscriptions;
 use crate::sql::ir::inline::inline_single_view_scan;
 #[cfg(test)]
 mod tests;

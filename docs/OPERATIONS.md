@@ -612,6 +612,17 @@ Watch `db.view_cdc_stats(name)` and `db.list_cdc_slots()` for each view with dur
 - **`Error::CdcCorrupt` for a file below `views/`** while opening. Preserve a copy of the database directory and check the storage. If the error reports view output beyond the committed head, restore the whole database from a consistent backup. For damage confined to one output file, restore that file from a matching copy. There is no way to repair the log in place.
 - **Acknowledge in groups.** Each `ack` rewrites and syncs the slot directory, and commits wait for that. Acknowledging every few hundred commits is enough.
 
+### Maintain copies of another database
+
+See [Copying tables of another database](RUST_API.md#copying-tables-of-another-database-ingestsubscriberrs).
+`pax-inspect <db_dir> summary` lists the subscriptions with their state and slot.
+
+- **The process ended during the initial copy** (`Bootstrapping`). The tables cannot be read. Attach the source, which starts the copy again, or drop the subscription with `OnDrop::Drop`.
+- **The process ended while the tables were dropped** (`Dropping`). Call `drop_subscription` with `OnDrop::Drop` again.
+- **The source is lost.** `drop_subscription` with `OnDrop::Keep` makes the copies ordinary writable tables.
+- **`drop_subscription` returned an `AbandonedSlot`.** Drop this slot on the source with `drop_cdc_slot`. Until then the source keeps its CDC history up to the retention limits. Its name is `fdb_<database ID>_<subscription ID>`, with the ID of the database that has the copy.
+- **A database restored from a cold copy** has the ID and the subscriptions of the original. Never run both with the same source, since they would share one slot.
+
 ---
 
 ## Troubleshooting playbook

@@ -211,6 +211,18 @@ pub enum Error {
     IngestStreamFenced(String),
     /// A serialized frame is damaged, incomplete or out of order.
     IngestFrameCorrupt(String),
+    /// Only the subscription may change this copy of a table. Write at the source instead.
+    ReplicatedTableReadOnly {
+        table: String,
+        subscription: String,
+    },
+    /// The initial copy of the named subscription is not complete, or was not yet complete in the
+    /// snapshot of this transaction.
+    SubscriptionNotReady(String),
+    SubscriptionNotFound(String),
+    SubscriptionAlreadyExists(String),
+    /// The subscription cannot be created or continued like this.
+    SubscriptionInvalid(String),
 }
 
 /// Render an 8-byte file magic as `0x..` hex so a non-ASCII magic is still diagnosable.
@@ -485,6 +497,23 @@ impl fmt::Display for Error {
                 "ingest stream '{name}' was opened again or dropped, this handle is no longer valid"
             ),
             Error::IngestFrameCorrupt(reason) => write!(f, "corrupt frame: {reason}"),
+            Error::ReplicatedTableReadOnly {
+                table,
+                subscription,
+            } => write!(
+                f,
+                "table '{table}' is a copy that only subscription '{subscription}' may change, \
+                 write at the source instead"
+            ),
+            Error::SubscriptionNotReady(name) => write!(
+                f,
+                "the initial copy of subscription '{name}' is not complete in this snapshot"
+            ),
+            Error::SubscriptionNotFound(name) => write!(f, "subscription '{name}' not found"),
+            Error::SubscriptionAlreadyExists(name) => {
+                write!(f, "subscription '{name}' already exists")
+            }
+            Error::SubscriptionInvalid(reason) => write!(f, "invalid subscription: {reason}"),
             Error::CdcConsumerRaced { txn } => write!(
                 f,
                 "transaction {} is NOT committed: a CDC consumer (durable slot or materialized \

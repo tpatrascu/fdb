@@ -3,6 +3,7 @@ mod adversarial;
 mod cdc_phase6d;
 mod in_memory_views;
 mod ingest_streams;
+mod subscriptions;
 mod view_checkpoint;
 mod view_replication;
 mod view_ttl;

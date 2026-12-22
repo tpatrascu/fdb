@@ -210,11 +210,11 @@ and `IndexDef::encode` in [`types.rs`](../src/types.rs):
      - The prefix for the names of the local tables.
      - The 16-byte `database_id` of the source, then a `u32` count and the ascending IDs of the databases that the source follows itself.
      - The name of the CDC slot on the source and `slot_generation: u64`.
-     - `state: u8`: `0` while the initial copy is incomplete, `1` after that. The generation is `0` exactly in the first state.
+     - `state: u8`: `0` while the initial copy is incomplete, `1` after that, `2` while its tables are being dropped one by one. The generation is `0` in the first state, not `0` in the second, and either in the third.
      - `ddl_applied_ts: u64`, the source commit of the last applied DDL, or the cut of the initial copy.
      - A `u32` count of relations, ascending by source. Each holds the source as `kind: u8` (`0` table, `1` view) and `id: u32`, the `u32` schema version of the source and the `u32` ID of the local table. The kind has to fit the scope. Every local table exists, is the copy of only one relation and has this subscription as its `owner`.
 
-     This and `owner` extend the V1 layout in place. Recreate databases written with the previous layout. Nothing creates subscriptions yet.
+     This and `owner` extend the V1 layout in place. Recreate databases written with the previous layout.
 
    Notes for the whole catalog:
      - In-memory views leave no trace in any file. Their IDs have the highest bit set, and no stored view ID has.

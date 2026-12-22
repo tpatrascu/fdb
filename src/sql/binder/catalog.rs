@@ -44,6 +44,7 @@ impl RelationCatalog for SessionCatalog<'_> {
         let Ok(table_id) = self.table_id(name) else {
             return Ok(None);
         };
+        self.check_complete_table(table_id)?;
         Ok(Some(RelationTable {
             table_id,
             schema: self.table_schema(table_id)?,

@@ -451,10 +451,26 @@ fn owners_and_subscriptions_survive_every_catalog_change() {
     let before = stored(&dir).subscriptions;
     let db = Database::open(&dir, cfg.clone()).unwrap();
     let a = db.table_id("a").unwrap();
-    db.alter_table_add_column(a, ColumnDef::new("w", DataType::Int64, true))
-        .unwrap();
-    db.rename_table(a, "renamed".into()).unwrap();
-    db.truncate_table("b").unwrap();
+    let own = db.table_id("own").unwrap();
+    let column = || ColumnDef::new("w", DataType::Int64, true);
+    let read_only = [
+        db.alter_table_add_column(a, column()).map(|_| ()),
+        db.rename_table(a, "renamed".into()),
+        db.truncate_table("b"),
+        db.drop_table("b"),
+        db.create_index("i", a, vec![0], true).map(|_| ()),
+    ];
+    for result in read_only {
+        assert!(
+            matches!(&result, Err(fdb::Error::ReplicatedTableReadOnly { subscription, .. })
+                if subscription == "sub"),
+            "{result:?}"
+        );
+    }
+    db.create_index("i", a, vec![0], false).unwrap();
+    db.alter_table_add_column(own, column()).unwrap();
+    db.rename_table(own, "renamed".into()).unwrap();
+    db.truncate_table("renamed").unwrap();
     drop(db);
     let db = Database::open(&dir, cfg.clone()).unwrap();
     db.checkpoint().unwrap();
@@ -483,9 +499,11 @@ fn owners_and_subscriptions_survive_every_catalog_change() {
     }
     run_pax_inspect_verify(&dir);
 
-    // Without its copy, a relation has no mapping either. The ID is never used again.
+    // The ID is never used again.
     let db = Database::open(&dir, cfg.clone()).unwrap();
     db.drop_table("renamed").unwrap();
+    let slot = db.drop_subscription("sub", fdb::OnDrop::Keep).unwrap();
+    assert_eq!(slot.unwrap().slot_name, "sub_slot");
     drop(db);
     let db = Database::open(&dir, cfg).unwrap();
     db.create_table("c", vec![ColumnDef::new("v", DataType::Int64, false)])
@@ -493,7 +511,9 @@ fn owners_and_subscriptions_survive_every_catalog_change() {
     db.checkpoint().unwrap();
     drop(db);
     let catalog = stored(&dir);
-    assert_eq!(catalog.subscriptions[0].relations, before[0].relations[1..]);
+    assert_eq!(catalog.subscriptions, []);
+    assert!(catalog.tables.iter().all(|t| t.owner.is_none()));
+    assert_eq!(catalog.tables.len(), 3);
     assert_eq!(catalog.next_subscription_id, 5);
     std::fs::remove_dir_all(dir).unwrap();
 }

@@ -1,7 +1,8 @@
 # Specification for Z-set ingestion
 
 **Status** — Proposed V1 extension, based on `3f28237`. Milestones M1 to
-M4 are implemented, see the [results](../plans/zset_ingestion_results.md).
+M4 and the initial copy of M5 are implemented, see the
+[results](../plans/zset_ingestion_results.md).
 
 **Scope** — Apply signed Z-set deltas to the database as ordinary transactions.
 Two callers need this:
@@ -409,7 +410,8 @@ impl Database {
     pub fn attach_subscription(
         self: &Arc<Self>, name: &str, source: Box<dyn ReplicationSource>,
     ) -> Result<Subscription>;
-    pub fn drop_subscription(&self, name: &str, tables: OnDrop) -> Result<()>; // Keep or Drop
+    /// Keep or drop the tables. Returns the slot if it is left on the source.
+    pub fn drop_subscription(&self, name: &str, tables: OnDrop) -> Result<Option<AbandonedSlot>>;
     pub fn list_subscriptions(&self) -> Vec<SubscriptionStatus>;
     pub fn wait_for_source_commit(&self, name: &str, ts: u64, timeout: Option<Duration>) -> Result<bool>;
 }
@@ -464,7 +466,7 @@ processes or machines needs a network implementation of this trait.
 
 **ZI-22. Catalog.** Extend the V1 catalog in place. Store per subscription its
 ID, name, scope, prefix, source database ID and upstream IDs, slot name and
-generation, state (`Bootstrapping` or `Active`), `ddl_applied_ts`, and per
+generation, state (`Bootstrapping`, `Active` or `Dropping`), `ddl_applied_ts`, and per
 relation the source ID, source schema version and local `TableId`.
 
 **ZI-23. Position.** The position is the highest source `commit_ts` that is

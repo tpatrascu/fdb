@@ -267,7 +267,7 @@ fn bounded(count: usize, min_len: usize, input: &[u8], what: &str) -> Result<usi
 }
 
 /// The batch with explicit weights.
-fn weighted(rows: &ExecBatch) -> Result<Cow<'_, ExecBatch>> {
+pub(super) fn weighted(rows: &ExecBatch) -> Result<Cow<'_, ExecBatch>> {
     if rows.weights.is_some() {
         return Ok(Cow::Borrowed(rows));
     }

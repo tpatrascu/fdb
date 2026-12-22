@@ -1,10 +1,10 @@
 # Z-set ingestion — implementation results
 
-- **Snapshot** — 2026-12-22. Z1 is commit `11333a1`, Z2 is `16df024`, Z3 is `d5911a5`, Z4 is the working tree based on it
+- **Snapshot** — 2026-12-22. Z1 is commit `11333a1`, Z2 is `16df024`, Z3 is `d5911a5`, Z4 is `ed41fa5`, Z5 is the working tree based on it
 - **Specification** — [Z-set ingestion](../specs/zset_ingestion.md)
 - **Plan** — [Phases Z1–Z8](zset_ingestion_plan.md)
 
-**Current status.** Z1 to Z4 are implemented. Z5–Z8 are open.
+**Current status.** Z1 to Z5 are implemented. Z6–Z8 are open.
 
 ## 1. Z1 — Apply a delta to base tables
 
@@ -230,3 +230,56 @@ The hex dump of a CDC frame lacked the field `wall_time_ms`. It was captured aga
 - **Database ID.** It survives a reopen, a checkpoint and a meta page that is restored from the WAL. Two new databases get different IDs.
 - **Catalog.** Nine kinds of damage to owners and subscriptions are refused on open. Owners and subscriptions survive `ADD COLUMN`, a rename, `TRUNCATE`, `DROP` and a reopen. The entries are written by the test, since nothing creates them yet.
 - **Not tested.** The operating system refusing a random number.
+
+## 13. Z5 — Subscriptions, read-only copies and the initial copy
+
+A subscription now copies tables or a view of another database, and only it may change the copies. **It does not apply later changes yet.** That is Z6. Until then its slot keeps the change log of the source up to the retention limits.
+
+| Step | Place |
+| --- | --- |
+| `ReplicationSource` and its types, `DatabaseSource` | [`ingest/source.rs`](../src/ingest/source.rs) |
+| Creating, attaching and dropping, loading a snapshot, identity and cycles | [`ingest/subscriber.rs`](../src/ingest/subscriber.rs) |
+| Who may read and write, changes of the stored subscriptions | [`db/subscriptions.rs`](../src/db/subscriptions.rs) |
+| Checks of rows, applier mark | `writable_table`, `readable_table` and `readable_index` in [`db/txn.rs`](../src/db/txn.rs) |
+| Checks of DDL, `DdlCaller` | [`db/catalog.rs`](../src/db/catalog.rs) |
+| Early checks | [`sql/binder/`](../src/sql/binder/mod.rs), `apply_zset`, CDC slots |
+| Source that sends everything through frames | [`tests/support/source.rs`](../tests/support/source.rs) |
+
+The catalog has a new subscription state. The layout and the version of all formats stay the same.
+
+### Different from the plan
+
+- **Return value.** `drop_subscription` returns `Result<Option<AbandonedSlot>>`. The specification asks to report the name of a slot that is left on the source, but its signature had no place for it.
+- **Third state.** `Dropping` is stored before the first table is dropped. Without it, a crash in the middle would leave an active subscription without some of its tables, and attaching it would look correct.
+- **More API.** `Database::subscription(name)` and `Subscription::entry()` return the stored entry. Callers need it to see what is left after an error. `list_subscriptions` with the lag follows in Z6.
+- **`DdlCaller` for `ADD COLUMN` and renames** is in place but has only local callers until Z7.
+
+### Details the specification leaves open
+
+- **Old snapshots.** A transaction that began before the copy was complete also gets `SubscriptionNotReady`. It would see only the part that was loaded when it began.
+- **Failed creation.** `create_subscription` drops the slot, the tables and the entry again. If that fails too, the entry stays, so that attaching or dropping can finish it. A failure after step 5 never removes the copy.
+- **Failed attachment.** The entry stays. The new slot is dropped if possible, so that it does not hold back the log of the source.
+- **Loads** commit after 16,384 rows or 8 MiB, or earlier if the CDC limits of the copy require it. A single larger row gets its own transaction.
+- **Untrusted snapshots.** The receiver checks the source ID, the names and kinds of the relations, column types, positive weights, the order of events and the row counts.
+- **Keys of views.** The columns in `key` become `NOT NULL`. A `NULL` or a repeated key fails the copy.
+- **Dropping with a reader.** `OnDrop::Drop` has the limits of `DROP TABLE`: it is refused while a view reads a copy or a transaction is active. Both are checked before anything changes. `OnDrop::Keep` has neither limit.
+- **Refused before waiting.** `DROP TABLE` and `CREATE UNIQUE INDEX` on a copy report `ReplicatedTableReadOnly` even while transactions are active, because waiting for these would not help.
+- **One attachment.** A second `Subscription` for the same entry is refused while the first exists.
+
+## 14. Z5 — Checks
+
+| Check | Result |
+| --- | --- |
+| `cargo fmt --all -- --check` | Passed |
+| `cargo clippy --locked --all-targets` | No warnings |
+| `cargo test --locked --all-targets`, 39 binaries, four at a time | 1,433 passed, 7 ignored |
+| `cargo test --locked --release`, LTO off: `concurrency_tests`, `subscription_tests` | 23 and 24 passed |
+| Doc tests | Passed |
+
+- **Crashes.** [`subscription_tests.rs`](../tests/subscription_tests.rs) stops the initial copy before and after every call to the source and every event of the snapshot, and copies the files of both databases at that point. Then the copy, the source or both continue from these files. The source also changes before the subscription is attached again. Each time there must be exactly one slot, and the copy must equal the old snapshot if step 5 was durable, or a new one if not. One run uses a copy with `sync_on_commit` off. Another fails repeatedly while starting again, each time one point later.
+- **Not covered by these points:** a crash between two local steps without a call to the source, for example between two `CREATE TABLE`s of the copy. [`db/tests/subscriptions.rs`](../src/db/tests/subscriptions.rs) reopens a database with partial copies and crashes between two dropped tables.
+- **Ownership.** 19 SQL statements, among them writes through a view and a new trigger, and all row and DDL functions of Rust, `apply_zset` on a table and two views, and a stream must fail and change nothing, also after a reopen. `DROP INDEX` on the primary key fails as for any table.
+- **Loading.** After every event of the snapshot, queries, views, indexes, CDC slots and Rust reads must fail. A thread that queries the copy all the time must see an error or the sum of a complete snapshot, while another thread writes to the source (generator seed `0x5eed`, but the interleaving is not reproducible).
+- **Full catalog page.** An 8 KiB catalog page is filled with tables, which are then dropped one at a time. Every attempt must fail with `PageFull` and leave nothing on either side, until one succeeds.
+- **Wrong snapshots.** 19 kinds are refused and leave nothing behind.
+- **Changed test.** The test that owners survive every catalog change used local DDL on owned tables, which is now refused. It checks the refusal and changes other tables instead.

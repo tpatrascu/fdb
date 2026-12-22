@@ -9,14 +9,19 @@
 //! stores the last number in the transaction that writes the rows.
 //!
 //! `frame.rs` encodes everything that crosses a process boundary: pushed deltas, and the snapshot
-//! and commits that one database copies from another. `subscription.rs` has the catalog entries for
-//! such copies.
+//! and commits that one database copies from another.
+//!
+//! A subscription copies tables of another database. `source.rs` is what it needs from that
+//! database, `subscriber.rs` creates, continues and drops subscriptions, and `subscription.rs` is
+//! their catalog entry.
 
 mod apply;
 mod frame;
 mod locate;
 pub(crate) mod positions;
+mod source;
 mod stream;
+pub(crate) mod subscriber;
 pub(crate) mod subscription;
 mod view;
 
@@ -24,7 +29,11 @@ pub use frame::{
     CommitPart, FRAME_HEADER_LEN, Frame, FrameDecoder, FrameEntry, PushBatch, PushDelta,
     RelationShape, encode_commit, encode_snapshot_rows, frame_len,
 };
+pub use source::{
+    DatabaseSource, ReplicationSource, SnapshotEvent, SourceEvent, SourceIdentity, SourceSlotState,
+};
 pub use stream::{IngestPosition, IngestStream, IngestStreamInfo, PushOutcome};
+pub use subscriber::{AbandonedSlot, OnDrop, Subscription, SubscriptionOptions};
 pub use subscription::{
     RelationId, RelationMapping, ReplicationScope, SubscriptionEntry, SubscriptionState,
 };

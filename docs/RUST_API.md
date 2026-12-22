@@ -32,6 +32,7 @@ The crate root [lib.rs](../src/lib.rs) re-exports the engine surface by function
 | SQL engine | `SqlSession`, `SqlResult`, `SqlBatchStream`, `PreparedStatement`, `ColumnMeta`, `CancelToken`, `ReadOnlyGuard` | [sql/mod.rs](../src/sql/mod.rs), [executor.rs](../src/sql/executor.rs), [planner.rs](../src/sql/planner.rs), [sql/types.rs](../src/sql/types.rs) |
 | Logical CDC | `CdcConfig`, `CdcCaptureMode`, `CdcRecordingScope`, `CdcRetentionOverride`, `CdcEffectiveRetention`, `CdcLog`, `CdcReader`, `CdcBatch`, `CdcEntry`, `CdcDdlEvent`, `CdcSlot`, `CdcViewSnapshot`, `CdcStats`, `ViewCdcStats`, `CdcDegradation`, `DEFAULT_CDC_SEGMENT_SIZE_BYTES`, `DEFAULT_CDC_MAX_RETENTION_BYTES`, `DEFAULT_CDC_WAL_CHUNK_ROWS`, `DEFAULT_CDC_WAL_CHUNK_BYTES`, `MIN_CDC_WAL_CHUNK_BYTES`, `DEFAULT_CDC_MAX_TXN_DELTA_ROWS`, `DEFAULT_CDC_MAX_TXN_DELTA_BYTES`, `MAX_FRAME_PAYLOAD_LEN` | [cdc/mod.rs](../src/cdc/mod.rs), [cdc/log.rs](../src/cdc/log.rs), [cdc/reader.rs](../src/cdc/reader.rs) |
 | Z-set ingestion | `IngestTarget`, `IngestDelta`, `IngestCounts`, `IngestConfig`, `RowConflict`, `ConflictKind`, `IngestStream`, `IngestPosition`, `IngestStreamInfo`, `PushOutcome` | [ingest/mod.rs](../src/ingest/mod.rs) |
+| Copies of other databases | `Subscription`, `SubscriptionOptions`, `ReplicationScope`, `SubscriptionEntry`, `SubscriptionState`, `OnDrop`, `AbandonedSlot`, `ReplicationSource`, `DatabaseSource`, `SnapshotEvent`, `SourceEvent`, `SourceIdentity`, `SourceSlotState` | [ingest/subscriber.rs](../src/ingest/subscriber.rs), [ingest/source.rs](../src/ingest/source.rs) |
 | DBSP, spines & live views | `AbelianGroup`, `ZSet`, `IndexedZSet`, `ArrowZSetBatch`, `Delay`, `Integrate`, `Differentiate`, `IncrementalFilter`, `IncrementalMap`, `IncrementalDistinct`, `IncrementalGroupBy`, `IncrementalJoin`, `AggSpec`, `AggValue`, `ColumnarSpine`, `SpineKeySpec`, `SpineSnapshot`, `SpineStats`, `DbspCircuit`, `MaterializedView`, `ViewSpineStats` | [dbsp/mod.rs](../src/dbsp/mod.rs), [zset.rs](../src/dbsp/zset.rs), [operator.rs](../src/dbsp/operator.rs), [circuit.rs](../src/dbsp/circuit/mod.rs), [view.rs](../src/dbsp/view.rs), [spine.rs](../src/exec/spill/spine/mod.rs) |
 
 Two useful types are public in submodules rather than re-exported at the crate root:
@@ -515,6 +516,51 @@ if let Frame::Push(push) = decoder.decode(&bytes)? {
 - **Incomplete commits.** Apply the parts of a commit together, once the one with `last` arrived.
 - **Column names** are part of a push. In snapshots and commits, rows have the columns `c0`, `c1`
   and so on. The names are in the `RelationShape` and in DDL events.
+
+### Copying tables of another database ([ingest/subscriber.rs](../src/ingest/subscriber.rs))
+
+A subscription copies tables, or the output of one materialized view, into new tables of this
+database. Only the subscription may change these tables.
+
+**The copy does not follow the source yet.** `create_subscription` makes the initial copy and keeps
+the slot from which later changes can be read, but nothing applies them.
+
+```rust
+let source = Box::new(DatabaseSource::new(primary));
+let options = SubscriptionOptions::new(ReplicationScope::AllTables);
+let subscription = replica.create_subscription("primary", source, options)?;
+```
+
+| Item | Description |
+| --- | --- |
+| `Database::create_subscription(self: &Arc<Self>, name, source, options) -> Result<Subscription>` | Returns when the initial copy is complete. |
+| `Database::attach_subscription(self: &Arc<Self>, name, source) -> Result<Subscription>` | Continues a stored subscription, for example after a restart. An incomplete initial copy starts again. |
+| `Database::drop_subscription(&self, name, OnDrop) -> Result<Option<AbandonedSlot>>` | `Keep` makes the copies ordinary tables, `Drop` removes them. A slot that is left on the source is in the result. |
+| `Database::subscription(&self, name) -> Option<SubscriptionEntry>` | The stored state. |
+| `ReplicationScope` | `AllTables`, `Tables` with an optional predicate for each, or `View` with an optional predicate and the columns that become the primary key. |
+| `SubscriptionOptions::name_prefix` | Put before the name of every copied table. |
+| `ReplicationSource` | What a source has to provide. `DatabaseSource` does so for a database in the same process. For another process, implement it over your connection and send [frames](#frames-for-another-process-ingestframers). |
+
+- **New tables only.** The names of the copies must be free. Columns, defaults and the primary key are
+  copied, other indexes are not. Create useful ones locally.
+- **Rows.** A table without a primary key, or a view without `key`, keeps equal rows as often as the
+  source has them. If two rows of a view have the same `key`, the copy fails with
+  `Error::UniqueViolation`.
+- **While loading,** reading the tables fails with `Error::SubscriptionNotReady`. So do views, indexes
+  and CDC slots on them, and a slot for all tables of this database. A transaction that began before
+  the copy was complete keeps failing with this error.
+- **After an error** in `create_subscription`, there is usually nothing left. If cleaning up failed
+  too, for example because the source is unreachable or a transaction is active, the subscription
+  still exists. Attach it again or drop it.
+- **Writes.** Changing rows, `TRUNCATE`, `DROP`, a rename, `ADD COLUMN` and a unique index fail with
+  `Error::ReplicatedTableReadOnly`. Reads, other indexes, views, CDC slots, `VACUUM` and checkpoints
+  work as for any table.
+- **Cycles.** A database cannot follow itself or a copy of its own files. It cannot follow all tables
+  of a database that follows it, directly or through others.
+- **One source.** Only one `Subscription` can exist for a name at a time. Dropping it detaches the
+  source and changes nothing stored.
+- **Slots.** Until the copy follows the source, its slot there keeps the change log up to the
+  retention limits. Drop subscriptions you do not need.
 
 ## Arrow batch scans, cursors, and morsel parallelism
 
@@ -1091,6 +1137,9 @@ flowchart TD
 | `IngestSequence { expected, got }` | N/A, nothing was written | A batch is missing. Continue with batch `expected`. |
 | `IngestFrameCorrupt(reason)` | N/A, nothing was written | Discard the frame and the incomplete commit it belongs to. Request them again with a new `FrameDecoder`. |
 | `IngestStreamFenced(name)` | N/A, nothing was written | Another handle owns the stream, or it was dropped. Stop, or open the stream again if this instance should take over. |
+| `ReplicatedTableReadOnly { table, subscription }` | Active, nothing was written | Write at the source, or end the subscription with `OnDrop::Keep`. |
+| `SubscriptionNotReady(name)` | Active | Wait until `create_subscription` or `attach_subscription` returns, then begin a new transaction. |
+| `SubscriptionInvalid(reason)` | N/A | The subscription cannot be created or continued like this. Fix what the reason names. |
 | `RecoveryRequired(table_id)` | N/A (table/catalog left in incomplete drop or structural failure, or an ingest stream whose last commit has an unknown outcome) | Drop all handles to `Database` and reopen for recovery. |
 | `CdcSlotExpired { slot, requested_ts, min_available_ts }` | N/A | Consumer fell behind `cdc.max_retention_bytes` (or used an unpinned ad-hoc reader). Re-bootstrap via `create_cdc_slot_with_snapshot`. |
 | `ScanCursorFailed` | Active | Discard the failed `PaxRangeCursor` and open a new cursor if appropriate. |

@@ -256,6 +256,9 @@ fn apply_checked(
     delta: &[IngestDelta],
     memory: &mut MemoryReservation,
 ) -> Result<IngestCounts> {
+    for delta in delta {
+        txn.check_write(delta.target.table_id)?;
+    }
     let mut tables = fold_input(txn.db(), delta, memory)?;
     // Until the rows are written.
     let _uses = delta

@@ -635,6 +635,7 @@ impl ViewTarget {
             e => e,
         })?;
         mapping.reject_lower_trigger(self.event)?;
+        db.check_local_write(mapping.schema.table_id)?;
         Ok(Route::Automatic(Box::new(mapping)))
     }
 

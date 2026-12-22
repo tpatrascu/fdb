@@ -681,6 +681,7 @@ fn action_target(
             "a trigger action cannot write to temporary table '{name}'"
         )));
     }
+    db.check_local_write(table_id)?;
     let rel = bind_relation(db, name, alias, 0)?;
     let schema = db.table_schema(table_id)?;
     if rel.source != BoundSource::Table(table_id) || rel.schema_version != Some(schema.version) {

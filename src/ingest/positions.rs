@@ -25,7 +25,7 @@ use crate::types::{ColumnDef, DataType, RowId, TableId, TableSchema, Value};
 const CHANGES_PER_VACUUM: u64 = 100_000;
 /// Longest name in bytes. Every page size stores a value of this length without overflow pages.
 const MAX_NAME_LEN: usize = 255;
-/// How often [`Position::advance`] retries after a conflict with another transaction.
+/// How often [`retry_conflicts`] tries again.
 const MAX_RETRIES: u32 = 8;
 
 /// The positions of a database.
@@ -68,6 +68,25 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+/// Run a transaction again if it conflicts with a concurrent one.
+pub(super) fn retry_conflicts<T>(mut run: impl FnMut() -> Result<T>) -> Result<T> {
+    let mut retries = 0;
+    loop {
+        match run() {
+            Err(Error::WriteConflict { .. } | Error::CdcConsumerRaced { .. })
+                if retries < MAX_RETRIES =>
+            {
+                // The other transaction has often committed already. If not, give it time.
+                if retries > 0 {
+                    std::thread::sleep(Duration::from_millis(1 << (retries - 1)));
+                }
+                retries += 1;
+            }
+            result => return result,
+        }
+    }
+}
+
 impl State {
     /// The current row, or `None` if the position was dropped.
     fn current(&self) -> Result<Option<(RowId, PositionValue)>> {
@@ -100,21 +119,7 @@ impl Position {
         mut apply: impl FnMut(&mut OwnedTransaction, Option<PositionValue>) -> Result<Option<u64>>,
     ) -> Result<Option<u64>> {
         let mut state = lock(&self.state);
-        let mut retries = 0;
-        let result = loop {
-            match Self::try_advance(&mut state, name, db, &mut apply) {
-                Err(Error::WriteConflict { .. } | Error::CdcConsumerRaced { .. })
-                    if retries < MAX_RETRIES =>
-                {
-                    // The other transaction has often committed already. If not, give it time.
-                    if retries > 0 {
-                        std::thread::sleep(Duration::from_millis(1 << (retries - 1)));
-                    }
-                    retries += 1;
-                }
-                result => break result,
-            }
-        };
+        let result = retry_conflicts(|| Self::try_advance(&mut state, name, db, &mut apply));
         drop(state);
         if matches!(
             result,

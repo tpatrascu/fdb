@@ -1,10 +1,11 @@
 //! Shared by the ingestion tests. Each of them uses only a part.
 #![allow(dead_code)]
 
+pub mod source;
 pub mod view_client;
 
 use std::ops::Deref;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
 use arrow_array::Int64Array;
@@ -39,6 +40,29 @@ impl TestDb {
         let config = db.config().clone();
         drop(db);
         self.db = Some(Arc::new(Database::open(&self.dir, config).unwrap()));
+    }
+
+    /// Open the files as a crash right now would leave them. This database stays open.
+    pub fn crash(&self, name: &str) -> Self {
+        let dir = self.crash_files(name);
+        Self::open_files(dir, self.config().clone())
+    }
+
+    /// Copy the files for [`Self::open_files`].
+    pub fn crash_files(&self, name: &str) -> PathBuf {
+        let dir = self.dir.with_extension(name);
+        let _ = std::fs::remove_dir_all(&dir);
+        crash_copy(&self.dir, &dir);
+        dir
+    }
+
+    pub fn open_files(dir: PathBuf, config: DbConfig) -> Self {
+        let db = Some(Arc::new(Database::open(&dir, config).unwrap()));
+        Self { dir, db }
+    }
+
+    pub fn dir(&self) -> &Path {
+        &self.dir
     }
 
     pub fn sql(&self, sql: &str) {
@@ -76,6 +100,19 @@ impl Drop for TestDb {
         self.db = None;
         if !std::thread::panicking() {
             let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+}
+
+pub fn crash_copy(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for entry in std::fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        let target = to.join(entry.file_name());
+        if entry.file_type().unwrap().is_dir() {
+            crash_copy(&entry.path(), &target);
+        } else if entry.file_name() != "fdb.lock" {
+            std::fs::copy(entry.path(), target).unwrap();
         }
     }
 }

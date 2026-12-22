@@ -1,6 +1,29 @@
 use super::*;
 use crate::page::meta::ViewTrigger;
 
+/// Who changes the schema of a table.
+#[derive(Clone, Copy)]
+pub(crate) enum DdlCaller<'a> {
+    /// A user of this database. The copies of subscriptions are out of reach.
+    Local,
+    /// The applier of a subscription, which owns the tables it creates.
+    Applier {
+        id: SubscriptionId,
+        /// Changes the stored subscription in the same catalog image as the DDL. Gets the ID of
+        /// the table.
+        update: &'a dyn Fn(&mut SubscriptionEntry, TableId),
+    },
+}
+
+impl DdlCaller<'_> {
+    fn applier(self) -> Option<SubscriptionId> {
+        match self {
+            Self::Local => None,
+            Self::Applier { id, .. } => Some(id),
+        }
+    }
+}
+
 impl Database {
     /// Create a new table.
     pub fn create_table(
@@ -68,6 +91,7 @@ impl Database {
                 None,
             ))],
             &[],
+            None,
         )?;
 
         let root_page_id = init_empty_table_root(&self.bp, &schema, self.config.avg_varlen_budget)?;
@@ -82,7 +106,7 @@ impl Database {
         // Determinate stage: log the prospective catalog before any live map can observe the
         // table. Serialization failures reclaim the staged root before anything is queued.
         let staged = [root_page_id];
-        let image = self.staged_catalog_image(&[Arc::clone(&handle)], &[], &staged)?;
+        let image = self.staged_catalog_image(&[Arc::clone(&handle)], &[], None, &staged)?;
         let record = !table_id.is_system() && self.cdc.recording_policy().is_all_tables();
         let ddl = record.then(|| CdcDdlEvent::CreateTable {
             table_id,
@@ -120,7 +144,20 @@ impl Database {
         Ok(())
     }
 
-    fn check_no_views_read(&self, table_id: TableId, action: &str, table: &str) -> Result<()> {
+    /// Fail if a table or view has this name.
+    pub(crate) fn check_name_free(&self, name: &str) -> Result<()> {
+        if self.table_exists(name) {
+            return Err(Error::TableAlreadyExists(name.into()));
+        }
+        self.check_no_view_named(name)
+    }
+
+    pub(super) fn check_no_views_read(
+        &self,
+        table_id: TableId,
+        action: &str,
+        table: &str,
+    ) -> Result<()> {
         if let Some(view) = self
             .catalog
             .read()
@@ -167,9 +204,18 @@ impl Database {
         columns: Vec<ColumnDef>,
         index_specs: Vec<(String, Vec<usize>, bool, bool)>,
     ) -> Result<(TableId, Vec<IndexId>)> {
+        self.create_table_as(name.into(), columns, index_specs, DdlCaller::Local)
+    }
+
+    pub(crate) fn create_table_as(
+        &self,
+        name: String,
+        columns: Vec<ColumnDef>,
+        index_specs: Vec<(String, Vec<usize>, bool, bool)>,
+        caller: DdlCaller<'_>,
+    ) -> Result<(TableId, Vec<IndexId>)> {
         let _checkpoint = self.checkpoint_gate.read().unwrap();
         let _commit_order = self.commit_ddl_gate.write().unwrap();
-        let name = name.into();
         let _persist = self.catalog_persist_lock.lock().unwrap();
 
         {
@@ -235,6 +281,9 @@ impl Database {
             index_defs.push(def);
         }
 
+        let owner = caller.applier();
+        let subscriptions = self.subscriptions_after(caller, table_id)?;
+
         // Reject a catalog that cannot hold the table and all of its indexes before allocating
         // anything, so a failed atomic creation stages no pages at all.
         self.prospective_catalog_page(
@@ -243,12 +292,13 @@ impl Database {
                 PageId::NONE,
                 RowId(1),
                 self.config.avg_varlen_budget,
-                None,
+                owner,
             ))],
             &index_defs
                 .iter()
                 .map(|def| Arc::new(IndexHandle::new(def.clone(), PageId::NONE)))
                 .collect::<Vec<_>>(),
+            subscriptions.as_deref(),
         )?;
 
         let root_page_id = init_empty_table_root(&self.bp, &schema, self.config.avg_varlen_budget)?;
@@ -257,8 +307,12 @@ impl Database {
             root_page_id,
             RowId(1),
             self.config.avg_varlen_budget,
-            None,
+            owner,
         ));
+        let mut entries = subscriptions.iter().flatten();
+        if entries.any(|s| Some(s.id) == owner && s.is_loading()) {
+            handle.set_complete_from(u64::MAX);
+        }
 
         let mut staged = vec![root_page_id];
         let mut index_handles = Vec::with_capacity(index_defs.len());
@@ -274,8 +328,12 @@ impl Database {
 
         // Determinate stage: validate and log the prospective catalog before the table or any
         // of its indexes becomes visible, so a failed creation publishes nothing at all.
-        let image =
-            self.staged_catalog_image(std::slice::from_ref(&handle), &index_handles, &staged)?;
+        let image = self.staged_catalog_image(
+            std::slice::from_ref(&handle),
+            &index_handles,
+            subscriptions.as_deref(),
+            &staged,
+        )?;
         let ddl = self
             .cdc
             .recording_policy()
@@ -294,6 +352,9 @@ impl Database {
             let mut cat = self.catalog.write().unwrap();
             cat.tables_by_id.insert(table_id, handle);
             cat.table_ids_by_name.insert(name, table_id);
+            if let Some(subscriptions) = subscriptions {
+                cat.subscriptions = subscriptions;
+            }
             for ih in index_handles {
                 let iid = ih.index_id();
                 cat.index_ids_by_name.insert(ih.def.name.clone(), iid);
@@ -336,6 +397,12 @@ impl Database {
         let (_checkpoint, _commit_order) = self.ddl_after_seeds();
         let _persist = self.catalog_persist_lock.lock().unwrap();
         let name = name.into();
+        // First, because waiting for the transactions would not help.
+        if unique || is_primary {
+            // A valid commit of the source could violate it.
+            self.check_local_write(table_id)?;
+        }
+        self.check_complete_table(table_id)?;
         if self.txn_mgr.has_active_txns() {
             return Err(Error::SqlExec(format!(
                 "cannot create index '{name}' while transactions are active"
@@ -389,7 +456,7 @@ impl Database {
         // anything. An entry's encoded size does not depend on its root page, so a provisional
         // handle validates exactly the image the successful publication will write.
         let provisional = Arc::new(IndexHandle::new(def.clone(), PageId::NONE));
-        self.prospective_catalog_page(&[], std::slice::from_ref(&provisional))?;
+        self.prospective_catalog_page(&[], std::slice::from_ref(&provisional), None)?;
         drop(provisional);
 
         let root_page_id = begin_index_build(&self.bp, table_id, index_id)?;
@@ -411,7 +478,7 @@ impl Database {
         // entry leaves the index published nowhere and
         // returns its whole backfilled tree to the free list.
         let logged = self
-            .prospective_catalog_page(&[], std::slice::from_ref(&index_handle))
+            .prospective_catalog_page(&[], std::slice::from_ref(&index_handle), None)
             .and_then(|image| {
                 let lsn = self.log_catalog_image(&image)?;
                 Ok((image, lsn))
@@ -468,7 +535,7 @@ impl Database {
 
         let table_id = handle.table_id();
         let pages = collect_index_pages(&self.bp, &handle)?;
-        let catalog_page = self.catalog_page(None, Some(index_id))?;
+        let catalog_page = self.catalog_page(Some(index_id))?;
         let lsn = self.bp.free_pages_with_wal(&pages, || {
             {
                 let mut cat = self.catalog.write().unwrap();
@@ -541,6 +608,15 @@ impl Database {
     /// Schema evolution: append a new column (with optional default value) and increment `schema_version`.
     /// Existing PAX leaf pages remain readable without eager rewrite and upgrade lazily on write/vacuum.
     pub fn alter_table_add_column(&self, table_id: TableId, col: ColumnDef) -> Result<u32> {
+        self.add_column_as(table_id, col, DdlCaller::Local)
+    }
+
+    pub(crate) fn add_column_as(
+        &self,
+        table_id: TableId,
+        col: ColumnDef,
+        caller: DdlCaller<'_>,
+    ) -> Result<u32> {
         let _checkpoint = self.checkpoint_gate.read().unwrap();
         let _commit_order = self.commit_ddl_gate.write().unwrap();
         let _persist = self.catalog_persist_lock.lock().unwrap();
@@ -551,6 +627,8 @@ impl Database {
         // appear in between.
         self.txn_mgr.ensure_commit_slots_drained()?;
         let handle = self.get_table_handle(table_id)?;
+        self.check_ownership(&handle, caller.applier())?;
+        let subscriptions = self.subscriptions_after(caller, table_id)?;
         let (new_version, updated_schema, added_col) = {
             let mut schema = handle.schema.write().unwrap();
             if !col.nullable && col.default.is_none() {
@@ -580,15 +658,19 @@ impl Database {
                             .load(std::sync::atomic::Ordering::Acquire),
                     ),
                     handle.avg_varlen_budget,
-                    handle.owner,
+                    handle.owner(),
                 ))],
                 &[],
+                subscriptions.as_deref(),
             )?;
             *schema = candidate;
             (schema.version, schema.clone(), added_col)
         };
+        if let Some(subscriptions) = subscriptions {
+            self.catalog.write().unwrap().subscriptions = subscriptions;
+        }
         self.cdc.register_table_schema(&updated_schema);
-        let image = self.catalog_page(None, None)?;
+        let image = self.catalog_page(None)?;
         let ddl =
             self.cdc
                 .recording_policy()
@@ -609,15 +691,23 @@ impl Database {
     /// Log the prospective catalog before switching names. The tree and all indexes
     /// retain their identities. Stored view SQL still binds tables by name.
     pub fn rename_table(&self, table_id: TableId, new_name: String) -> Result<()> {
+        self.rename_table_as(table_id, new_name, DdlCaller::Local)
+    }
+
+    pub(crate) fn rename_table_as(
+        &self,
+        table_id: TableId,
+        new_name: String,
+        caller: DdlCaller<'_>,
+    ) -> Result<()> {
         let _checkpoint = self.checkpoint_gate.read().unwrap();
         let _ddl = self.commit_ddl_gate.write().unwrap();
         let _persist = self.catalog_persist_lock.lock().unwrap();
         self.txn_mgr.ensure_commit_slots_drained()?;
-        if self.table_exists(&new_name) {
-            return Err(Error::TableAlreadyExists(new_name));
-        }
-        self.check_no_view_named(&new_name)?;
+        self.check_name_free(&new_name)?;
         let handle = self.get_table_handle(table_id)?;
+        self.check_ownership(&handle, caller.applier())?;
+        let subscriptions = self.subscriptions_after(caller, table_id)?;
         let mut candidate = handle.schema_snapshot();
         self.check_no_views_read(table_id, "rename", &candidate.name)?;
         let old_name = std::mem::replace(&mut candidate.name, new_name.clone());
@@ -632,9 +722,10 @@ impl Database {
                 handle.root_page(),
                 RowId(handle.next_row_id.load(AtomicOrdering::Acquire)),
                 handle.avg_varlen_budget,
-                handle.owner,
+                handle.owner(),
             ))],
             &[],
+            subscriptions.as_deref(),
         )?;
         let ddl =
             self.cdc
@@ -652,6 +743,9 @@ impl Database {
             *handle.schema.write().unwrap() = candidate.clone();
             catalog.table_ids_by_name.remove(&old_name);
             catalog.table_ids_by_name.insert(new_name, table_id);
+            if let Some(subscriptions) = subscriptions {
+                catalog.subscriptions = subscriptions;
+            }
         }
         self.cdc.register_table_schema(&candidate);
         if let Err(err) = self.install_logged_catalog_image(image, lsn) {
@@ -767,10 +861,19 @@ impl Database {
     /// Drop a table, persist the updated catalog, and reclaim its B+ tree and overflow pages.
     /// Rejects dropping while any transaction is active or while DBSP materialized views depend on it.
     pub fn drop_table(&self, name: &str) -> Result<()> {
+        self.drop_table_as(name, DdlCaller::Local)
+    }
+
+    /// The mapping of a dropped copy also leaves its subscription, whatever the caller changes.
+    pub(crate) fn drop_table_as(&self, name: &str, caller: DdlCaller<'_>) -> Result<()> {
         // Exclude transaction admission, commits and abort cleanup, as well as
         // standalone scans and maintenance, through physical reclamation.
         let (_checkpoint, _commit_order) = self.ddl_after_seeds();
         let _persist = self.catalog_persist_lock.lock().unwrap();
+        // First, because waiting for the transactions would not help.
+        if let Ok(handle) = self.table_id(name).and_then(|id| self.get_table_handle(id)) {
+            self.check_ownership(&handle, caller.applier())?;
+        }
         if self.txn_mgr.has_active_txns() {
             return Err(Error::SqlExec(format!(
                 "cannot drop table '{name}' while transactions are active"
@@ -787,8 +890,9 @@ impl Database {
             return Err(Error::RecoveryRequired(table_id));
         }
         let table_id = self.table_id(name)?;
-        self.check_no_views_read(table_id, "drop", name)?;
         let handle = self.get_table_handle(table_id)?;
+        self.check_no_views_read(table_id, "drop", name)?;
+        let mut subscriptions = self.subscriptions_after(caller, table_id)?;
         let index_handles = self.table_index_handles(table_id);
         let mut pages = collect_table_pages(&self.bp, &handle)?;
         for ih in &index_handles {
@@ -796,7 +900,11 @@ impl Database {
         }
         pages.sort_unstable();
         pages.dedup();
-        let catalog_page = self.catalog_page(Some(table_id), None)?;
+        let catalog_page = self.view_dropper.writer.page(&CatalogChange {
+            excluding_table: Some(table_id),
+            subscriptions: subscriptions.as_deref(),
+            ..CatalogChange::default()
+        })?;
         let emit_ddl = self.cdc.recording_policy().includes(table_id);
         let mut pending_ddl: Option<PendingDdlFrame<'_>> = None;
         let mut updated_cdc_cfg: Option<CdcConfig> = None;
@@ -809,6 +917,9 @@ impl Database {
                 cat.incomplete_drop = Some(table_id);
                 cat.table_ids_by_name.remove(name);
                 cat.tables_by_id.remove(&table_id);
+                if let Some(subscriptions) = subscriptions.take() {
+                    cat.subscriptions = subscriptions;
+                }
                 cat.subscriptions
                     .iter_mut()
                     .for_each(|s| s.remove_table(table_id));
@@ -897,6 +1008,7 @@ impl Database {
         let mut seen = HashSet::with_capacity(names.len());
         for name in names {
             let tid = self.table_id(name)?;
+            self.check_local_write(tid)?;
             if seen.insert(tid) {
                 targets.push((name.clone(), tid));
             }
@@ -987,6 +1099,7 @@ impl Database {
             return Err(Error::RecoveryRequired(tid));
         }
         let handle = self.get_table_handle(table_id)?;
+        self.check_ownership(&handle, None)?;
         let schema = handle.schema_snapshot();
         let index_handles = self.table_index_handles(table_id);
 
@@ -1004,7 +1117,7 @@ impl Database {
             new_root,
             RowId(1),
             handle.avg_varlen_budget,
-            handle.owner,
+            None,
         ));
         let mut staged = vec![new_root];
         let mut new_index_handles = Vec::with_capacity(index_handles.len());
@@ -1021,6 +1134,7 @@ impl Database {
         let catalog_page = self.staged_catalog_image(
             std::slice::from_ref(&new_table_handle),
             &new_index_handles,
+            None,
             &staged,
         )?;
         let lsn = self.bp.free_pages_with_wal(&old_pages, || {
@@ -1095,16 +1209,20 @@ impl Database {
         Ok(())
     }
 
-    fn catalog_page(
-        &self,
-        excluding_table: Option<TableId>,
-        excluding_index: Option<IndexId>,
-    ) -> Result<PageBuf> {
-        self.catalog_page_with(excluding_table, excluding_index, &[], &[])
+    fn catalog_page(&self, excluding_index: Option<IndexId>) -> Result<PageBuf> {
+        self.view_dropper.writer.page(&CatalogChange {
+            excluding_index,
+            ..CatalogChange::default()
+        })
     }
 
     /// Serialize the catalog page that *would* result from adding `extra_tables` and
-    /// `extra_indexes` to the live catalog, without publishing any of them.
+    /// `extra_indexes` to the live catalog, without publishing any of them. `subscriptions`
+    /// replaces all subscriptions if given.
+    ///
+    /// An entry with the ID of a live one **replaces** it, which is how a schema change validates
+    /// its own image. Its live handle is not read, so the caller may hold that handle's schema
+    /// lock.
     ///
     /// A determinate capacity failure (`PageFull`) is reported here, before any live map,
     /// query plan or constraint can observe the new object. See `persist_catalog_image_locked`
@@ -1113,29 +1231,12 @@ impl Database {
         &self,
         extra_tables: &[Arc<TableHandle>],
         extra_indexes: &[Arc<IndexHandle>],
-    ) -> Result<PageBuf> {
-        self.catalog_page_with(None, None, extra_tables, extra_indexes)
-    }
-
-    /// Serialize a catalog page.
-    ///
-    /// `excluding_table` / `excluding_index` drop a live object (and, for a table, its
-    /// indexes). An entry in `extra_tables` / `extra_indexes` **replaces** the live entry with
-    /// the same id and is always included, which is how a schema change validates its own
-    /// prospective image. Replacing rather than filtering also keeps this function from
-    /// touching the live handle's schema lock, which its caller may already hold.
-    fn catalog_page_with(
-        &self,
-        excluding_table: Option<TableId>,
-        excluding_index: Option<IndexId>,
-        extra_tables: &[Arc<TableHandle>],
-        extra_indexes: &[Arc<IndexHandle>],
+        subscriptions: Option<&[SubscriptionEntry]>,
     ) -> Result<PageBuf> {
         self.view_dropper.writer.page(&CatalogChange {
-            excluding_table,
-            excluding_index,
             extra_tables,
             extra_indexes,
+            subscriptions,
             ..CatalogChange::default()
         })
     }
@@ -1154,7 +1255,7 @@ impl Database {
     }
 
     fn persist_catalog_locked(&self) -> Result<Lsn> {
-        self.persist_catalog_image_locked(self.catalog_page(None, None)?)
+        self.persist_catalog_image_locked(self.catalog_page(None)?)
     }
 
     /// Durably publish an already-serialized catalog image.
@@ -1178,9 +1279,10 @@ impl Database {
         &self,
         extra_tables: &[Arc<TableHandle>],
         extra_indexes: &[Arc<IndexHandle>],
+        subscriptions: Option<&[SubscriptionEntry]>,
         staged_pages: &[PageId],
     ) -> Result<PageBuf> {
-        self.prospective_catalog_page(extra_tables, extra_indexes)
+        self.prospective_catalog_page(extra_tables, extra_indexes, subscriptions)
             .map_err(|err| self.abandon_staged_pages(staged_pages, err))
     }
 

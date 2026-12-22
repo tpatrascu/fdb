@@ -238,6 +238,9 @@ pub(super) fn bind_table_factor_dml(
 ) -> Result<BoundRelation> {
     let (name, alias) = dml_table_factor(factor)?;
     reject_view_target(db, &name)?;
+    if let Ok(table_id) = db.table_id(&name) {
+        db.check_local_write(table_id)?;
+    }
     bind_relation(db, &name, alias.as_ref().map(|a| &a.name), offset)
 }
 

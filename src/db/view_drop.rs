@@ -19,6 +19,8 @@ pub(super) struct CatalogChange<'a> {
     /// The new TTL of one view, `None` for no TTL.
     pub(super) view_ttl: Option<(ViewId, Option<u32>)>,
     pub(super) subscriptions: Option<&'a [SubscriptionEntry]>,
+    /// The copies of this subscription become ordinary tables.
+    pub(super) released: Option<SubscriptionId>,
 }
 
 #[derive(Clone)]
@@ -55,7 +57,7 @@ impl CatalogWriter {
                     root_page_id: handle.root_page(),
                     next_row_id: RowId(handle.next_row_id.load(AtomicOrdering::Acquire)),
                     avg_varlen_budget: handle.avg_varlen_budget,
-                    owner: handle.owner,
+                    owner: handle.owner().filter(|id| Some(*id) != change.released),
                 });
             }
             tables.sort_by_key(|e| e.schema.table_id.0);
