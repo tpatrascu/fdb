@@ -32,6 +32,10 @@ name = "view-cdc-bench"
 path = "src/bin/view-cdc-bench.rs"
 
 [[bin]]
+name = "ingest-bench"
+path = "src/bin/ingest-bench.rs"
+
+[[bin]]
 name = "fdb-sql"
 path = "src/bin/fdb-sql.rs"
 

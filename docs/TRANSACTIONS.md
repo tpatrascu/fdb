@@ -473,6 +473,7 @@ sequenceDiagram
    - If Stage 1 crossed `auto_flush_bytes` (minimum 4096 B, default 1 MiB), calls `wal.flush_write_only(target)` outside `commit_assign_lock`.
    - Calls `wal.flush_up_to(lsn)`:
      - When `sync_on_commit == false`, performs write-only `flush_write_only(lsn)` (no `fdatasync`).
+     - For a commit that a subscription replicates, calls `wal.flush_commit_unsynced(lsn)` instead, which is write-only whatever `sync_on_commit` says and remembers `lsn` before the commit is published. Whatever gives commits to somebody who may store them calls `wal.sync_commits()` first, which syncs through that LSN: durable CDC slots before each delivery and when they are created, the output of durable view slots, and `drop_subscription` with `OnDrop::Keep`. It does nothing if there was no such commit since the last sync. View checkpoints and database checkpoints sync the whole log anyway.
      - When `sync_on_commit == true` and `group_commit.enabled == true`:
        1. Lock-free fast path checks `durable_lsn >= lsn && !dir_sync_pending` (`fast_path_syncs`).
        2. Otherwise acquires `sync_coord`, increments `waiting_syncers`, and subscribes to `coord.next_error` (`Arc<OnceLock<SyncEpochError>>`).

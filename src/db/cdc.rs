@@ -252,9 +252,7 @@ impl Database {
             });
         }
         slot.acked_commit_ts = from_commit_ts.saturating_sub(1);
-        if !self.config.sync_on_commit {
-            self.wal.flush_sync()?;
-        }
+        self.wal.sync_commits()?;
         self.cdc.create_slot_acked(slot, latest)
     }
 
@@ -314,9 +312,7 @@ impl Database {
                 Ok(key.map_or_else(Vec::new, |index| index.column_indices))
             })
             .collect::<Result<_>>()?;
-        if !self.config.sync_on_commit {
-            self.wal.flush_sync()?;
-        }
+        self.wal.sync_commits()?;
         // The commit sequencer is taken only long enough to read a snapshot that coincides with
         // a quiescent publish cursor, then released *before* `create_slot_acked` -- which calls
         // `write_manifest_atomic` and therefore fsyncs twice. Holding `commit_publish_state`
@@ -401,7 +397,7 @@ impl Database {
             self.cdc.clone(),
             self.memory_mgr.clone(),
             slot,
-            (!self.config.sync_on_commit).then(|| Arc::downgrade(&self.wal)),
+            Arc::downgrade(&self.wal),
             epoch,
         )
     }

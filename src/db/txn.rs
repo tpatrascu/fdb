@@ -200,7 +200,8 @@ pub(super) struct TxnState {
     /// `cdc.max_txn_delta_bytes`. Only accumulated for watched tables.
     pub(super) delta_bytes: usize,
     abort_only: bool,
-    /// Set if the applier of this subscription runs the transaction.
+    /// Set if the applier of this subscription runs the transaction. Its commit does not wait for
+    /// a WAL sync, also if `sync_on_commit` is set.
     pub(super) applier: Option<SubscriptionId>,
 }
 
@@ -871,7 +872,12 @@ impl TxnState {
         let _checkpoint = db.checkpoint_gate.read().unwrap();
         let _ddl_gate = db.commit_ddl_gate.read().unwrap();
         let txn_id = self.snapshot.own_txn_id;
-        let serialize_sync = !db.config.group_commit.enabled;
+        let sync = CommitSync {
+            serialize: !db.config.group_commit.enabled,
+            // The source sends a commit that a power loss undoes again, because its position is
+            // undone with it and was not acknowledged.
+            wait: self.applier.is_none(),
+        };
 
         // Sample the live per-table recording policy under `commit_ddl_gate.read()`.
         let live_policy = db.cdc.recording_policy();
@@ -918,18 +924,18 @@ impl TxnState {
         } = if view_deltas.is_empty() {
             db.execute_commit_stages(
                 txn_id,
-                serialize_sync,
+                sync,
                 &wal_chunks,
                 cdc_frame_ref,
                 &mut self.finished,
                 |_, _| RetiredViewResources::default(),
             )?
-        } else if serialize_sync {
+        } else if sync.serialize {
             db.views
                 .commit_deltas_with_publish(&view_deltas, stats, |apply_views| {
                     db.execute_commit_stages(
                         txn_id,
-                        true,
+                        sync,
                         &wal_chunks,
                         cdc_frame_ref,
                         &mut self.finished,
@@ -939,7 +945,7 @@ impl TxnState {
         } else if let Some(prepared) = db.views.prepare_for_group_commit(&view_deltas)? {
             db.execute_commit_stages(
                 txn_id,
-                false,
+                sync,
                 &wal_chunks,
                 cdc_frame_ref,
                 &mut self.finished,
@@ -951,7 +957,7 @@ impl TxnState {
                 .commit_deltas_with_publish(&view_deltas, stats, |apply_views| {
                     db.execute_commit_stages(
                         txn_id,
-                        false,
+                        sync,
                         &wal_chunks,
                         cdc_frame_ref,
                         &mut self.finished,

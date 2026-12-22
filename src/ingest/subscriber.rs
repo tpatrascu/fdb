@@ -316,6 +316,10 @@ impl Database {
                 self.drop_copies(id)?;
             }
         }
+        if tables == OnDrop::Keep {
+            // Without the slot, the source cannot send a commit again.
+            self.sync_commits()?;
+        }
         // The slot goes before the entry. After a crash in between, the entry still names it.
         let error = match source.as_mut() {
             Some(source) => drop_source_slot(source.as_mut(), &entry.slot_name)

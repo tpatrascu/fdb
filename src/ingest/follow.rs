@@ -4,6 +4,11 @@
 //! of the subscription. The source gets an acknowledgement only for a position that is durable, so
 //! after a crash it may send a commit again. A commit up to the position is skipped.
 //!
+//! These commits do not wait for a WAL sync, also with `sync_on_commit`. The WAL is synced before
+//! every acknowledgement, after a failure and when the source is detached. A power loss undoes
+//! only commits after the last sync, together with their positions, and the source sends them
+//! again. Everything else that relies on a commit calls `WalManager::sync_commits` first.
+//!
 //! A change of the schema is a commit of its own on the source and is stored together with its
 //! position here, see `ddl.rs`. Failures that pass by themselves are tried again, see `retry.rs`.
 //!
@@ -527,6 +532,8 @@ impl Follower {
                 Ok(outcome) => return Ok(outcome),
                 Err(error) => error,
             };
+            // It can take long until the next acknowledgement.
+            self.sync_applied();
             let failed = self.incomplete.take().map(|commit| commit.commit_ts);
             self.connected = false;
             if !is_temporary(&error, self.source_failed) {
@@ -638,6 +645,14 @@ impl Follower {
             && let Some(db) = self.db.upgrade()
         {
             let _ = self.acknowledge(&db, source.as_mut());
+        }
+    }
+
+    /// Make what was applied durable if there may be no acknowledgement soon. If this fails, the
+    /// next acknowledgement fails too and reports it.
+    fn sync_applied(&self) {
+        if let Some(db) = self.db.upgrade() {
+            let _ = db.sync_commits();
         }
     }
 
@@ -838,6 +853,14 @@ impl Follower {
     }
 }
 
+impl Drop for Follower {
+    fn drop(&mut self) {
+        if !std::thread::panicking() {
+            self.sync_applied();
+        }
+    }
+}
+
 /// The schema change of a source commit, which then has nothing else.
 fn take_ddl(entries: &mut Vec<FrameEntry>) -> Result<Option<CdcDdlEvent>> {
     if !entries.iter().any(|e| matches!(e, FrameEntry::Ddl(_))) {
@@ -982,7 +1005,8 @@ impl Database {
     }
 
     /// Wait until the copies of a subscription contain source commit `commit_ts` and everything
-    /// before it. A transaction that begins afterwards sees it.
+    /// before it. A transaction that begins afterwards sees it. A power loss within about the next
+    /// second can undo it until the source has sent it again.
     ///
     /// Returns `false` after `timeout`. Fails if the subscription is halted, does not exist or is
     /// dropped meanwhile. While no source is attached or an attempt is repeated, it keeps waiting.

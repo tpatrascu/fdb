@@ -602,7 +602,7 @@ pub struct CdcSlotReader {
     predicates: Predicates,
     delivered: u64,
     stats: CdcSlotReaderStats,
-    wal: Option<Weak<WalManager>>,
+    wal: Weak<WalManager>,
 }
 
 enum SlotSource {
@@ -615,7 +615,7 @@ impl CdcSlotReader {
         log: Arc<CdcLog>,
         memory: Arc<MemoryManager>,
         slot: CdcSlot,
-        wal: Option<Weak<WalManager>>,
+        wal: Weak<WalManager>,
         view: Option<Arc<super::view_log::Epoch>>,
     ) -> Result<Self> {
         if slot.view_epoch.is_some() {
@@ -750,12 +750,11 @@ impl CdcSlotReader {
         if head < first || self.log.is_closed() {
             return Ok(None);
         }
-        // A relaxed-sync database must fence the sampled prefix before exporting it.
-        if let Some(wal) = &self.wal {
-            let Some(wal) = wal.upgrade() else {
-                return Ok(None);
-            };
-            wal.flush_sync()?;
+        // The consumer may store what it gets, so it must not see a commit that a power loss can
+        // still undo.
+        match self.wal.upgrade() {
+            Some(wal) => wal.sync_commits()?,
+            None => return Ok(None),
         }
         for i in 0..64 {
             let next = cursor.next_commit_ts;

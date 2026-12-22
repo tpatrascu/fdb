@@ -1,8 +1,9 @@
 # Specification for Z-set ingestion
 
-**Status** — Proposed V1 extension, based on `3f28237`. Milestones M1 to
-M6 are implemented, see the
-[results](../plans/zset_ingestion_results.md).
+**Status** — Proposed V1 extension, based on `3f28237`. All milestones,
+M1 to M7, are implemented, see the
+[results](../plans/zset_ingestion_results.md). §11 was added
+after M7 and is implemented too.
 
 **Scope** — Apply signed Z-set deltas to the database as ordinary transactions.
 Two callers need this:
@@ -27,6 +28,7 @@ subscriptions](../docs/CDC.md). This specification adds the opposite direction.
 | D7 | Transaction mapping | One source commit becomes exactly one local commit. | Proposed |
 | D8 | An application changes the key of a view row | Delete and insert. Hidden columns get their defaults (ZI-10). | User |
 | D9 | Synchronization logic for applications | A documented example with a tested reference implementation, not a public type (§4.3). | User |
+| D10 | Durability of replicated commits | They do not wait for a WAL sync, whatever `sync_on_commit` says (§11). | User |
 
 ## 2. Overview
 
@@ -540,8 +542,8 @@ subscriptions have no common cut. Local `commit_ts` values differ from those of
 the source.
 
 **ZI-29. Redelivery and acknowledgement.** Skip events up to the position.
-Acknowledge only after the position is durable locally, and sync the WAL first
-if `sync_on_commit` is off. A slot accepts only the latest delivered boundary,
+Acknowledge only after the position is durable locally, so sync the WAL first.
+The commits themselves do not wait for a sync (§11). A slot accepts only the latest delivered boundary,
 so acknowledge before requesting the next event, at most once per second and
 when idle. If only `Progress` arrived, acknowledge every 5 seconds at most:
 storing it is a local commit, and two databases that follow each other would
@@ -601,7 +603,10 @@ attached. If that fails, report the slot name, because **an abandoned slot makes
 the source keep its CDC history** up to the retention limits.
 
 **ZI-34. Chains.** Applied commits enter the local CDC log like all others. A
-third instance can follow the copy.
+third instance can follow the copy. While a new subscription of the middle
+instance loads, its rows arrive at the third one in several commits. The third
+one does not know that they belong together, so **it can show a part of a table
+until the middle one has finished loading**.
 
 ## 7. Errors and monitoring
 
@@ -674,6 +679,50 @@ replicating secondary indexes, views or CDC settings, and skipping commits.
 - **Copied databases.** A file copy keeps its `database_id`. If a source is
   restored from an old copy and then moves past the replica's position, ZI-31
   does not notice. Recreate subscriptions after restoring a source.
-- **Catch-up speed.** One commit at a time means one WAL sync per source commit.
-  M7 shows whether this is a problem. Combining several source commits into one
-  local commit would be faster, but gives up part of ZI-28.
+- **Power loss on a copy.** It undoes up to about one second of replicated commits
+  (§11). The source sends them again, unless it is lost at the same time.
+
+## 11. Replicated commits do not wait for a sync
+
+Added after M7. It keeps D7 and ZI-28: one source commit stays one local commit.
+
+**Problem.** The source shares one WAL sync among commits of several threads. The
+applier commits one at a time, so it needed one sync for each. With 8 threads on
+the source, the copy applied 473 commits per second while the source made 1,911,
+and the lag grew without limit.
+
+**ZI-35. Commit without waiting.** The commits of the applier are written to the
+WAL, but do not wait for a sync, whatever `sync_on_commit` says. This includes
+the rows of the initial copy. All other commits of the database are as durable
+as before.
+
+This is safe because ZI-29 syncs the WAL before every acknowledgement. Rows and
+position are in one transaction. If a power loss undoes the last replicated
+commits, the position goes back with them, and the source sends them again,
+since they were never acknowledged. The WAL is written in order, so a local
+commit that is durable never depends on a replicated one that is not.
+
+**ZI-36. Sync before anybody relies on it.** Sync the WAL up to the last
+replicated commit
+
+- before a durable CDC slot delivers an event, and when one is created. Otherwise
+  the next database of a chain could be ahead of the copy after a power loss
+- before the output of a durable view slot is stored
+- before `OnDrop::Keep` drops the slot on the source, which could not send
+  anything again after that
+- when a step fails and when the source is detached, since the next
+  acknowledgement can be far away
+
+This must cost nothing in a database without replicated commits.
+
+**What changes for users.** After a power loss, a copy can show a state that is up
+to about one second older than what a query saw before. `wait_for_source_commit`
+does not mean that the commit is durable on the copy. If the source is lost in
+the same second, these commits are lost too. Ad-hoc CDC readers do not sync.
+
+**Not chosen**
+
+- **`sync_on_commit: false` for the copy.** This also makes local commits of that
+  database less durable.
+- **Several source commits in one local commit.** This also saves syncs, but gives
+  up ZI-28.

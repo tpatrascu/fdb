@@ -140,7 +140,7 @@ Out-of-core hash-join spill strategy implemented by `HashJoinBuildSink` and `Has
 - **Docs:** [EXECUTION.md](EXECUTION.md)
 
 ### Group commit
-Leader-follower WAL durability batching in `WalManager` (configured by `GroupCommitConfig`, enabled by default with `max_delay_us = 0`). Concurrent threads committing with `sync_on_commit = true` append their WAL records to the in-memory append buffer and then share a single leader `write_all` + `fdatasync` call per sync epoch rather than issuing one disk sync per transaction. Setting `max_delay_us > 0` adds an optional leader coalescing window (bounded by `max_batch_size`); setting `enabled = false` serializes `fdatasync` per commit for benchmarking.
+Leader-follower WAL durability batching in `WalManager` (configured by `GroupCommitConfig`, enabled by default with `max_delay_us = 0`). Concurrent threads committing with `sync_on_commit = true`, except for replicated commits, append their WAL records to the in-memory append buffer and then share a single leader `write_all` + `fdatasync` call per sync epoch rather than issuing one disk sync per transaction. Setting `max_delay_us > 0` adds an optional leader coalescing window (bounded by `max_batch_size`); setting `enabled = false` serializes `fdatasync` per commit for benchmarking.
 - **Code:** [src/wal/manager.rs](../src/wal/manager.rs) (`WalManager`, `GroupCommitConfig`, `WalStats`)
 - **Docs:** [TRANSACTIONS.md](TRANSACTIONS.md), [CONFIGURATION.md](CONFIGURATION.md), [OPERATIONS.md](OPERATIONS.md)
 
@@ -171,6 +171,11 @@ Oldest timestamp still needed by any live transaction snapshot or non-transactio
 ---
 
 ## I
+
+### Ingest stream (`IngestStream`)
+A named sequence of numbered Z-set deltas. The number of the last applied batch is stored in the same transaction as its rows, so a batch that is sent again is applied once.
+- **Code:** [src/ingest/stream.rs](../src/ingest/stream.rs), [src/ingest/positions.rs](../src/ingest/positions.rs)
+- **Docs:** [RUST_API.md](RUST_API.md#applying-each-batch-once-ingeststreamrs)
 
 ### Index Nested-Loop Join (INLJ)
 Streaming join operator (`IndexNestedLoopJoinOp`) selected when a join can probe a secondary B+ tree index on the inner table using keys from each outer `ExecBatch`. Unlike `HashJoin`, INLJ requires no build-side pipeline breaker and streams matching inner rows via secondary-index lookups followed by MVCC snapshot recheck and residual predicate evaluation.

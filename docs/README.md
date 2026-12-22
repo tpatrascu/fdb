@@ -16,6 +16,8 @@
 | If you want to… | Start here |
 | --- | --- |
 | Build a CDC consumer that bootstraps and resumes after a restart | [Change data capture](CDC.md) |
+| Apply signed row changes to tables or views, each batch once | [Applying Z-set deltas](RUST_API.md#applying-z-set-deltas-ingestmodrs) |
+| Copy tables or a view of another database and keep them up to date | [Copying tables of another database](RUST_API.md#copying-tables-of-another-database-ingestsubscriberrs) |
 | Understand DBSP Z-sets, incremental operators, and materialized views | [DBSP Z-sets and incremental views](DBSP_ZSETS.md) |
 
 ## Engine Internals & On-Disk Format

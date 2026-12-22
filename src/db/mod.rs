@@ -104,7 +104,8 @@ pub struct DbConfig {
     pub buffer_pool_pages: usize,
     /// Default estimated local heap bytes reserved per varlen column per slot.
     pub avg_varlen_budget: u32,
-    /// Whether WAL flushes call `fdatasync` on commit.
+    /// Whether WAL flushes call `fdatasync` on commit. The commits of a [`crate::Subscription`] do
+    /// not wait for it either way, since its source sends lost ones again.
     pub sync_on_commit: bool,
     /// Configuration for lazy quiet-read and background MVCC hint-bit sweeping.
     pub hint_sweeper: HintSweeperConfig,

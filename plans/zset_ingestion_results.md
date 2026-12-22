@@ -1,10 +1,10 @@
 # Z-set ingestion — implementation results
 
-- **Snapshot** — 2026-12-22. Z1 is commit `11333a1`, Z2 is `16df024`, Z3 is `d5911a5`, Z4 is `ed41fa5`, Z5 is `5865624`, Z6 is `b01b069`, Z7 is the working tree based on it
+- **Snapshot** — 2026-12-23. Z1 is commit `11333a1`, Z2 is `16df024`, Z3 is `d5911a5`, Z4 is `ed41fa5`, Z5 is `5865624`, Z6 is `b01b069`, Z7 is `dc7b1a1`, Z8 is the working tree based on it
 - **Specification** — [Z-set ingestion](../specs/zset_ingestion.md)
 - **Plan** — [Phases Z1–Z8](zset_ingestion_plan.md)
 
-**Current status.** Z1 to Z7 are implemented. Z8 is open.
+**Current status.** Z1 to Z8 are implemented, and so is [section 11 of the specification](../specs/zset_ingestion.md#11-replicated-commits-do-not-wait-for-a-sync), which was decided after Z8. See [section 23](#23-replicated-commits-without-waiting-for-a-sync).
 
 ## 1. Z1 — Apply a delta to base tables
 
@@ -394,3 +394,158 @@ Two tests of `replicated_ddl_tests` were added after the full run. The suite was
 - **Threads.** `copies_follow_changes_of_the_schema_while_they_are_read_and_maintained` in [`concurrency_tests.rs`](../tests/concurrency_tests.rs) changes the schema 25 times over, next to a writer, readers of the copy, `VACUUM` and checkpoints.
 - **Tests that fail without their safeguard.** Checked in a separate copy of the code for: the ring check, the check for a half finished drop, storing the position with the schema change, comparing schema versions, free index names, growing delays, retrying `PageVersionChainFull`, the unchanged status between attempts, and noticing during a delay that the database was closed. **Not covered:** that a worker notices `stop` during a delay at once. Without that code it takes up to one second, and the tests also passed.
 - **Changed tests.** The test that schema changes halt is gone. The long query is now retried instead of halting. A taken index name no longer fails the initial copy.
+
+## 19. Z8 — Measurements
+
+[`ingest-bench`](../src/bin/ingest-bench.rs), release profile of the repository (thin LTO), 32 KiB pages, 4,096 buffer pages, local ext4, Intel i7-1165G7 (virtual machine with 8 cores), idle desktop. Rows are `(id, grp, name, n)`. All parts take 2:12 minutes and at most 1,103 MiB of disk space. The benchmark checks that every copy has all updates.
+
+### Applying a delta to 1,000,000 rows
+
+`sync_on_commit` on. Median of 21 calls with one row and 7 calls with 10,000 rows, in ms, as `apply_zset` / commit.
+
+| Rows found through | Update 1 | Delete 1 | Insert 1 | Update 10,000 | Delete 10,000 | Insert 10,000 |
+| --- | --- | --- | --- | --- | --- | --- |
+| Primary key | 0.024 / 1.1 | 0.015 / 1.1 | 0.015 / 1.1 | 86.6 / 3.1 | 42.0 / 2.5 | 66.1 / 5.3 |
+| Index, 10 rows per key | 0.033 / 1.1 | 0.034 / 1.1 | 0.010 / 1.1 | 126.5 / 10.6 | 258.1 / 7.4 | 30.5 / 5.6 |
+| Scan | 49.9 / 1.8 | 107.9 / 6.9 | 0.029 / 1.5 | 174.3 / 9.7 | 156.8 / 7.4 | 21.3 / 4.6 |
+
+A scan ends once all rows are found. The updated rows are anywhere in the table, so the median is half a scan. The deleted rows had just been updated and are at the end.
+
+### Pushes from several streams
+
+Updates of one of 100,000 rows by primary key, compared with updates by row ID in a plain transaction. Commits per second, median of 3 rounds.
+
+| Threads, one stream each | Row ID, synced | Stream, synced | Row ID, not synced | Stream, not synced |
+| --- | --- | --- | --- | --- |
+| 1 | 885 | 839 | 89,239 | 46,655 |
+| 2 | 1,001 | 897 | 74,663 | 55,951 |
+| 4 | 1,752 | 1,715 | 68,225 | 74,284 |
+| 8 | 3,376 | 3,297 | 59,650 | 59,968 |
+
+With syncs, streams share them like all other commits: 3.9 commits per sync with 8 threads, against 4.0.
+
+### Catching up
+
+A copy of a table with 100,000 rows that was detached while the source committed updates.
+
+| Rows found through | Source commits × rows | `sync_on_commit` of the copy | Time | Commits/s | WAL syncs |
+| --- | --- | --- | --- | --- | --- |
+| Primary key | 100,000 × 1 | off | 5.3 s | 18,865 | 5 |
+| Primary key | 10,000 × 1 | on | 12.2 s | 818 | 10,000 |
+| Primary key | 10,000 × 10 | off | 1.9 s | 5,277 | 1 |
+| Primary key | 1,000 × 10 | on | 1.4 s | 708 | 1,000 |
+| Index, 10 rows per key | 10,000 × 1 | off | 0.6 s | 17,402 | 0 |
+| Scan | 1,000 × 1 | off | 6.1 s | 165 | 5 |
+
+An earlier run with 100,000 synced commits took 140.6 s, or 711 commits per second. The largest case took 137 MiB on the source and 121 MiB on the copy.
+
+### Following a source that is written
+
+The source syncs its commits. Both databases use the same disk. Median of 3 rounds of one second.
+
+| Threads on the source | `sync_on_commit` of the copy | Source commits/s | Applied/s | Commits behind at the end |
+| --- | --- | --- | --- | --- |
+| 1 | on | 465 | 463 | 2 |
+| 1 | off | 849 | 848 | 1 |
+| 8 | on | 1,911 | 473 | 1,439 |
+| 8 | off | 3,321 | 3,316 | 4 |
+
+### Databases without streams and subscriptions
+
+The new version against `3f28237`, both built with the same profile.
+
+| Operation | Instructions before | Instructions now | Change | Median time, 28 alternating runs |
+| --- | --- | --- | --- | --- |
+| Empty transaction | 2,165 | 2,166 | 0.0% | +1.3% |
+| `get` | 11,223 | 11,258 | +0.3% | +1.8% |
+| Update and commit | 56,768 | 57,879 | +2.0% | −0.9% |
+| SQL `INSERT` | 93,433 | 93,511 | +0.1% | +2.7% |
+| SQL `SELECT` by key | 484,289 | 473,950 | −2.1% | −0.1% |
+| SQL `UPDATE` by key | 185,750 | 197,137 | +6.1% | +6.2% |
+| SQL `SUM` over 100,000 rows | 6,859,569 | 6,860,240 | 0.0% | +1.7% |
+
+- **The times prove little.** Single runs of the same version differed by 25 to 74%, so changes of a few percent cannot be seen in them. The instruction counts repeat within 2%.
+- **The checks cost up to about 0.5%.** With the allocator's cache switched off (`glibc.malloc.tcache_count=0`), SQL `UPDATE` takes 0.5% more instructions than before, and update and commit 0.6%.
+- **The remaining difference of `UPDATE` comes from the allocator.** Both versions request the same number of blocks of the same sizes per statement, 325.5. The profile shows the additional instructions in a loop of glibc 2.43 that goes through a list of free large blocks. Its length depends on what the process allocated before. With other cache sizes the difference is between 2% and 168%, always in the same direction. Nothing was changed for this, since fdb does the same work.
+
+## 20. Z8 — Is one commit per source commit fast enough?
+
+**Applying is fast enough, waiting for the disk is not.** Without syncs, a copy applies about 19,000 commits per second. With `sync_on_commit`, it is limited to one commit per WAL sync. A source with several writing threads shares syncs and is faster, so the lag grows without limit.
+
+The plan asks for a proposal before any change. It was to keep one local commit per source commit, but not to wait for a sync, because the position is synced before the source is told anyway. The proposal was accepted, see [section 23](#23-replicated-commits-without-waiting-for-a-sync). The measurements in section 19 are from before.
+
+## 21. Z8 — Code review of the whole change
+
+Reviewed: all changes since `3f28237`, by reading, with tests where something was unclear. No bug that needed a change of the code was found.
+
+- **A chain can show an incomplete table.** If the middle one of three databases starts a new subscription, the last one receives the initial copy in several commits. A probe with 60,000 rows saw 0, 16,384, 32,768 and 49,152 rows there, while the middle one refused to read the table. No data is wrong at the end. Now documented as a limitation in the Rust API and in ZI-34. A fix would need a marker in the CDC log that holds back the table until it is complete.
+- **A commit that needs too much memory in total is retried without end.** Only a single request above the limit halts the subscription. The status is `Retrying` with the reason. Operations and Errors now say to raise `exec.memory_limit_bytes`.
+- **Checked without findings:** position locking and fencing, finding rows and falling back to a scan, unique keys, translation of view rows, limits of the frame decoder, ownership checks on every write path, catalog images with schema changes, retries, syncing before slots deliver, and `collapse_tree`. There is no new `unsafe` code.
+
+### Documentation
+
+- **Operations:** promoting a copy, a source or copy restored from a backup, slots of a lost copy, commits that need too much memory, and syncs as the reason for a growing lag.
+- **Rust API:** costs per access path, speed of subscriptions, chains.
+- **Configuration, CDC, Errors, Contributing, Glossary, README files:** the points above and where to find ingestion.
+- **SQL and Storage format** already described everything. They were compared with the code and not changed.
+
+## 22. Z8 — Checks
+
+| Check | Result |
+| --- | --- |
+| `cargo fmt --all -- --check` | Passed |
+| `cargo clippy --locked --all-targets` | No warnings |
+| `cargo test --locked --all-targets`, 42 binaries, four at a time | 1,475 passed, **1 failed**, 7 ignored |
+| `cargo test --locked --release --test concurrency_tests`, LTO off | 25 passed |
+| Doc tests | Passed |
+| `ingest-bench`, all parts | Passed its own checks |
+
+- **The failed test is not related to ingestion.** `g7_variance_and_mode_are_exact_across_threads_and_spills` in [`sql_query_tests.rs`](../tests/sql_query_tests.rs) runs a query with two threads and a limit of 256 KiB, and failed with `execution memory limit exceeded (requested 262264 bytes, limit 262144 bytes)`. Alone it passed 10 of 10 times. With 12 processes at once it failed 2 of 48 times, and 3 of 48 times in `3f28237`, before the first phase. It was not changed.
+- **No new tests.** Z8 changes no engine code.
+
+## 23. Replicated commits without waiting for a sync
+
+| Step | Place |
+| --- | --- |
+| Commit without a sync, and remember it | `flush_commit_unsynced`, `sync_commits` in [`wal/manager.rs`](../src/wal/manager.rs), `CommitSync` in [`db/commit.rs`](../src/db/commit.rs) |
+| Only for transactions of an applier | `commit_with_stats` in [`db/txn.rs`](../src/db/txn.rs) |
+| Slots and view outputs sync first | [`cdc/reader.rs`](../src/cdc/reader.rs), [`db/cdc.rs`](../src/db/cdc.rs), [`db/view_replication.rs`](../src/db/view_replication.rs) |
+| Sync after a failure, on detaching and before promoting | [`ingest/follow.rs`](../src/ingest/follow.rs), [`ingest/subscriber.rs`](../src/ingest/subscriber.rs) |
+
+No persisted layout changed.
+
+### Different from the proposal
+
+- **Promoting a copy** syncs before the slot on the source is dropped. Otherwise a power loss could undo commits that nobody can send again. The proposal had missed this.
+- **After a failure and on detaching** the log is synced too. Otherwise the last commits could stay unsynced for as long as the source cannot be reached.
+- **Other databases do not pay.** The log remembers the last commit that did not wait. Slots and views sync only up to that one, and do nothing if there is none.
+
+### Measurements
+
+Same benchmark, machine and settings as in section 19. Both rows of each pair now do the same work.
+
+| Case | `sync_on_commit` of the copy | Before | Now |
+| --- | --- | --- | --- |
+| Catching up, 1 row per commit | on | 818 commits/s | 25,812 commits/s |
+| Catching up, 1 row per commit | off | 18,865 commits/s | 25,542 commits/s |
+| Catching up, 10 rows per commit | on | 708 commits/s | 5,540 commits/s |
+| Catching up, 10 rows per commit | off | 5,277 commits/s | 5,677 commits/s |
+| Following 8 writing threads | on | 473 of 1,911 commits/s | 3,126 of 3,126 commits/s |
+| Following 8 writing threads | off | 3,316 of 3,321 commits/s | 3,199 of 3,206 commits/s |
+
+Nothing changed for copies with `sync_on_commit` off, so the differences there show how much the machine varies.
+
+### Checks
+
+| Check | Result |
+| --- | --- |
+| `cargo fmt --all -- --check` | Passed |
+| `cargo clippy --locked --all-targets` | No warnings |
+| `cargo test --locked --all-targets`, 42 binaries, four at a time | 1,483 passed, 7 ignored |
+| `cargo test --locked --release`, LTO off: `concurrency_tests`, `replicated_ddl_tests`, `follow_tests`, `subscription_tests` | 25, 17, 19 and 25 passed |
+| New tests, 30 runs in debug and release, eight at a time | Passed |
+| Doc tests | Passed |
+
+- **Power loss.** [`unsynced_commits.rs`](../src/db/tests/unsynced_commits.rs) copies the files of a database and cuts the log after the last synced record. All other files keep what was written, which is the worst case for the CDC log and view output. The copy then continues from there. The tests cover a chain of three databases, durable slots of both kinds of views, new slots, promotion, a source that fails, and local commits.
+- **Tests that fail without their safeguard.** Checked in a separate copy of the code for each sync of ZI-36, the sync before an acknowledgement, the commit without waiting, and that other databases do not sync more than before.
+- **The intermittent failure of section 22** did not occur in this run. Nothing was changed about it.

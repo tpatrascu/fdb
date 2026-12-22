@@ -288,18 +288,16 @@ impl Database {
         let order = self.commit_ddl_gate.clone();
         let checkpoint = self.checkpoint_gate.clone();
         let wal = self.wal.clone();
-        let relaxed = !self.config.sync_on_commit;
         let sync = view.refresh_mode() == ViewRefreshMode::Sync;
         let sync_cut = move || {
             (*frontier.lock().unwrap_or_else(|e| e.into_inner())).min(txn.latest_commit_ts())
         };
-        // Output must never outlive the commits it belongs to. Otherwise a published commit is
-        // durable already.
+        // Output must never outlive the commits it belongs to.
         let sync_wal = move || {
-            if relaxed {
+            if wal.has_unsynced_commits() {
                 // A reset between sampling a cut and this syncs the whole old WAL itself.
                 let _reset = checkpoint.read().unwrap();
-                wal.flush_sync()?;
+                wal.sync_commits()?;
             }
             Ok(())
         };

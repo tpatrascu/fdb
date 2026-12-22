@@ -352,6 +352,15 @@ have to be unique. If too many rows share a key, the call gives up on the index 
 `VACUUM` on tables whose keys are often deleted and inserted again, because indexes keep the entries
 of deleted rows until then.
 
+**What it costs.** Median time of `apply_zset` in a table of 1,000,000 rows, without the commit,
+from [`ingest-bench`](CONTRIBUTING.md#benchmarks-pax-bench-view-cdc-bench-ingest-bench) on a laptop:
+
+| Rows found through | Update 1 row | Update 10,000 rows | Delete 10,000 rows |
+| --- | --- | --- | --- |
+| Primary key | 0.02 ms | 87 ms | 42 ms |
+| Index with ten rows per key | 0.03 ms | 126 ms | 258 ms |
+| Scan | 50 ms, up to 110 ms | 174 ms | 157 ms |
+
 #### Views as targets
 
 An application that shows a view can send its edits as rows of that view:
@@ -590,6 +599,14 @@ worker.stop()?;
   copied, and a new one with an old name is not. If all are dropped, the subscription continues.
 - **A dropped table waits** for a moment without any transaction in the database of the copy. Until
   then all later commits wait too, so **a long query on the copy delays replication**.
+- **Durability.** Applied commits do not wait for a WAL sync, whatever `sync_on_commit` says. The log
+  is synced about once per second, before each acknowledgement, after a failure and when the source is
+  detached. If you call `step` yourself, this happens only during these calls. **A power loss can
+  undo about the last second of replicated commits**, also after `wait_for_source_commit`. The source
+  sends them again once it is attached. They are lost only if the source is lost at the same time.
+  Commits of your own transactions are durable as usual, with everything they have read.
+- **Speed.** In a test with 8 writing threads the source made 3,126 commits per second, and the copy
+  kept up. When catching up it applied 25,812 commits per second.
 - **Temporary failures** are tried again after 10 ms, and after up to 5 seconds if they continue: I/O
   errors of the source, too little memory, a full buffer pool, and transactions that are in the way. The
   subscription is `Retrying` meanwhile, and `last_error` has the reason. A long query on a row that
@@ -603,6 +620,10 @@ worker.stop()?;
   other reference is gone. Stop it first to open the same directory again right away. A
   `DatabaseSource` keeps the source open until the worker has ended.
 - **Chains.** The applied commits are in the CDC log of the copy, so another database can follow it.
+  If the middle database starts a new subscription, the last one receives its initial copy in several
+  commits and **can show a part of a table until that copy is complete**. A durable slot on a copy
+  delivers only commits that a power loss cannot undo. Ad-hoc readers (`open_cdc_reader`,
+  `open_view_cdc_reader`) do not promise that, so do not store what they deliver from a copy.
   Two databases can also follow single tables of each other.
 
 ## Arrow batch scans, cursors, and morsel parallelism

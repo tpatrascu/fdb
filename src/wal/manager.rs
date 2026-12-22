@@ -126,6 +126,9 @@ pub struct WalManager {
     append_buf: Mutex<AppendState>,
     flushed_lsn: AtomicU64,
     durable_lsn: AtomicU64,
+    /// The last commit that was published without waiting for a sync although `sync_on_flush` is
+    /// set, see [`Self::flush_commit_unsynced`]. `0` if there was none.
+    unsynced_commit: AtomicU64,
     dir_sync_pending: AtomicBool,
     records_appended: AtomicU64,
     bytes_written: AtomicU64,
@@ -248,6 +251,7 @@ impl WalManager {
             }),
             flushed_lsn: AtomicU64::new(0),
             durable_lsn: AtomicU64::new(0),
+            unsynced_commit: AtomicU64::new(0),
             dir_sync_pending: AtomicBool::new(false),
             records_appended: AtomicU64::new(0),
             bytes_written: AtomicU64::new(0),
@@ -500,6 +504,31 @@ impl WalManager {
             return self.flush_write_only(target);
         }
         self.sync_up_to_impl(target)
+    }
+
+    /// Write a commit without waiting until it is durable. Call this before the commit is
+    /// published, so that whoever sees the commit also finds it in [`Self::sync_commits`].
+    pub(crate) fn flush_commit_unsynced(&self, commit: Lsn) -> Result<()> {
+        self.unsynced_commit.fetch_max(commit.0, Ordering::AcqRel);
+        self.flush_write_only(commit)
+    }
+
+    /// Whether a published commit may not be durable yet.
+    pub(crate) fn has_unsynced_commits(&self) -> bool {
+        let commit = Lsn(self.unsynced_commit.load(Ordering::Acquire));
+        !self.sync_on_flush || (commit > Lsn::ZERO && !self.is_durable(commit))
+    }
+
+    /// Make every commit that the caller can see durable. Needed before anything that outlives a
+    /// power loss refers to it. Costs nothing if every commit waited for its own sync.
+    pub(crate) fn sync_commits(&self) -> Result<()> {
+        if !self.has_unsynced_commits() {
+            Ok(())
+        } else if self.sync_on_flush {
+            self.sync_up_to(Lsn(self.unsynced_commit.load(Ordering::Acquire)))
+        } else {
+            self.flush_sync().map(|_| ())
+        }
     }
 
     pub(crate) fn flush_write_only(&self, target: Lsn) -> Result<()> {

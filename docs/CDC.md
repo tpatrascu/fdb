@@ -249,6 +249,8 @@ If the destination does not need changes from while it was away, use `open_view_
 
 ## Build a crash-safe CDC consumer end to end
 
+> **If the destination is another `fdb` database,** use a [subscription](RUST_API.md#copying-tables-of-another-database-ingestsubscriberrs). It does everything below, including schema changes. To apply rows of a feed to `fdb` tables yourself, use [`apply_zset`](RUST_API.md#applying-z-set-deltas-ingestmodrs) with an [ingest stream](RUST_API.md#applying-each-batch-once-ingeststreamrs), whose position serves as the receipt.
+
 A production consumer needs **at-least-once delivery from `fdb` + idempotent apply at the destination** to achieve gap-free, duplicate-free replication:
 
 1. Create a pending generation. Enumerate `snapshot.schemas()` to include empty tables. `snapshot.primary_keys()` has the primary key columns of each. Stream all visible matching rows at weight +1 with `snapshot.scan`. The scan consumes the snapshot and releases its MVCC pin.
@@ -622,7 +624,7 @@ Counters start at zero when the database is opened or the view gets its first sl
 2. **Recovery and WAL-tail projection (`Database::open` in [`db.rs`](../src/db/mod.rs)):**
    - First opens and sanitizes `<db_dir>/cdc/` (`CdcLog::open`): loads `manifest.current` (falling back to the newest CRC-valid `manifest.<seq>.tmp` before sweeping `.tmp` files, or rebuilding from on-disk `.clog` segments if no manifest decodes), reconciles any missing/short segment tail, seals any non-final unsealed segment, and truncates any torn active tail via `sanitize_active_segment`.
    - Next runs WAL recovery (`recover(&disk, &wal, cdc_last_ts)` in [`recovery.rs`](../src/wal/recovery.rs)), collecting all committed transactions' `LogicalDeltaChunk`s (validating contiguous `seq` and `is_last`) and committed `LogicalDdl`s (discarding any `LogicalDdl` whose immediately following catalog/drop commit frame was torn) sorted by `commit_ts`.
-   - Cuts `cdc/` back to the recovered committed head (`CdcLog::discard_after`). With `sync_on_commit = false`, a rotation or checkpoint can sync `.clog` frames before the WAL records of the same commits, so a power loss can leave frames for commits the database no longer has. Their timestamps are handed out again. A **base slot** acknowledged past the recovered head is removed and named in `cdc_degradation()`, because its destination holds commits that no longer exist. Readers sync the WAL before delivery, so this requires losing WAL bytes that were already synced.
+   - Cuts `cdc/` back to the recovered committed head (`CdcLog::discard_after`). With `sync_on_commit = false`, or for commits that a [subscription](RUST_API.md#following-the-source-ingestfollowrs) replicated, a rotation or checkpoint can sync `.clog` frames before the WAL records of the same commits, so a power loss can leave frames for commits the database no longer has. Their timestamps are handed out again. A **base slot** acknowledged past the recovered head is removed and named in `cdc_degradation()`, because its destination holds commits that no longer exist. Readers sync the WAL before delivery, so this requires losing WAL bytes that were already synced.
    - Projects every `RecoveredCdcFrame` with `commit_ts > cdc_last_ts` into `CdcLog` via `append_recovered`, then calls `cdc.flush_and_sync()` if at least one frame was projected.
    - Checks each **view slot** that has not expired against its output manifest. If durable view output extends past the recovered head, `Database::open` fails with `Error::CdcCorrupt` even if the consumer never acknowledged that output. Recovery preserves the slot and its output files for diagnosis. Reopening the same files fails again.
 3. **Checkpoint interlock (`Database::checkpoint` in [`db.rs`](../src/db/mod.rs)):**
@@ -703,6 +705,7 @@ Verification PASSED.
 - [STORAGE_FORMAT.md](STORAGE_FORMAT.md) — Exact `.clog` segment, frame, sparse index, footer, `manifest.current`, and WAL wire formats.
 - [ARCHITECTURE.md](ARCHITECTURE.md) — Three-layer architecture and group-commit pipeline.
 - [TRANSACTIONS.md](TRANSACTIONS.md) — MVCC snapshot isolation and commit sequencing.
+- [RUST_API.md](RUST_API.md#applying-z-set-deltas-ingestmodrs) — The opposite direction: applying Z-set deltas and copying tables of another database.
 - [OPERATIONS.md](OPERATIONS.md) — Checkpointing, vacuuming, and operational recovery.
 - [ERRORS.md](ERRORS.md) — Full `fdb::Error` catalog.
 

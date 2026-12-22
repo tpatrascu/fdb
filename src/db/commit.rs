@@ -37,13 +37,14 @@ impl Database {
     /// 1. Stage 1 (`commit_assign_lock`): reserve monotonic `commit_ts` and atomically *buffer*
     ///    `LogicalDeltaChunk`(s) + `TxnCommit` via `wal.buffer_batch_with_tail`. No I/O and no
     ///    payload copying happen under the lock.
-    /// 2. Stage 2 (unlocked when group commit is enabled): single durable WAL `fdatasync` epoch.
+    /// 2. Stage 2 (unlocked when group commit is enabled): single durable WAL `fdatasync` epoch,
+    ///    or only a write if `sync` does not wait for it.
     /// 3. Stage 3 (`commit_publish_state`): publish `Committed`, append committed frame to
     ///    `CdcLog`, and apply synchronous DBSP views in strict `commit_ts` order.
     pub(super) fn execute_commit_stages(
         &self,
         txn_id: TxnId,
-        serialize_sync: bool,
+        sync: CommitSync,
         wal_delta_chunks: &[WalRecord],
         cdc_frame_payload: Option<CdcFrameRef<'_>>,
         finished: &mut bool,
@@ -74,18 +75,22 @@ impl Database {
             let (lsn, spill_target) =
                 self.wal
                     .buffer_batch_with_tail(txn_id, wal_delta_chunks, commit_rec)?;
-            if !serialize_sync {
+            if !sync.serialize {
                 drop(assign_guard.take());
             }
             // Both the auto-spill `write(2)` and the durability flush happen *after*
             // `commit_assign_lock` is released, so Stage 1's hold time is a few `memcpy`s and
             // stays in the nanosecond range no matter how large the transaction is. When
-            // `serialize_sync` is set the guard is deliberately held through Stage 2, exactly as
+            // `sync.serialize` is set the guard is deliberately held through Stage 2, exactly as
             // before.
             if let Some(target) = spill_target {
                 self.wal.flush_write_only(target)?;
             }
-            self.wal.flush_up_to(lsn)?;
+            if sync.wait {
+                self.wal.flush_up_to(lsn)?;
+            } else {
+                self.wal.flush_commit_unsynced(lsn)?;
+            }
             Ok(lsn)
         }));
         let (error, panic) = match durability {
@@ -129,6 +134,15 @@ impl Database {
         }
         Err(error)
     }
+}
+
+/// How Stage 2 of a commit syncs the WAL.
+#[derive(Clone, Copy)]
+pub(super) struct CommitSync {
+    /// Whether commits sync one after the other instead of in groups.
+    pub(super) serialize: bool,
+    /// Whether the commit is published only once it is durable, if `sync_on_commit` is set.
+    pub(super) wait: bool,
 }
 
 /// What the 3-stage commit pipeline reports once the WAL commit itself did not fail outright.

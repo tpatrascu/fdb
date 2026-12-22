@@ -149,6 +149,11 @@ impl Database {
         self.wal.flush_sync().map(|_| ())
     }
 
+    /// Make every commit that was published so far durable, but not what else was stored.
+    pub(crate) fn sync_commits(&self) -> Result<()> {
+        self.wal.sync_commits()
+    }
+
     /// The subscriptions after the change that `caller` makes along with DDL on `table_id`.
     /// Call with `catalog_persist_lock` held until they are stored.
     pub(super) fn subscriptions_after(
@@ -191,7 +196,8 @@ impl Database {
 }
 
 impl OwnedTransaction {
-    /// Let this transaction read and write the tables of a subscription.
+    /// Let this transaction read and write the tables of a subscription. Its commit does not wait
+    /// until it is durable.
     pub(crate) fn act_as(&mut self, applier: SubscriptionId) {
         self.inner.applier = Some(applier);
     }

@@ -33,7 +33,7 @@ Direct runtime dependencies in [Cargo.toml](../Cargo.toml) are intentionally sma
 | [src/dbsp/](../src/dbsp/) | `AbelianGroup`, `ZSet`, `IndexedZSet`, `ArrowZSetBatch`, out-of-core spine operators (`ops/`), `DbspCircuit`, unified `MaterializedView` (`Sync` / `Async`), `ViewRegistry` | [DBSP_ZSETS.md](DBSP_ZSETS.md) |
 | [src/exec/](../src/exec/) | `ExecBatch`, `ArrowPaxBatch`, `PaxRangeCursor`, `VecExpr`, morsel-driven push pipelines (`pipeline/`), bounded-memory spill layer (`spill/`) | [EXECUTION.md](EXECUTION.md), [CONFIGURATION.md](CONFIGURATION.md) |
 | [src/sql/](../src/sql/) | SQL binder/HIR, `PlanGraph` logical IR (`ir/`), 4-phase stratified optimizer (`opt/`), physical planner, `SqlSession`, `SqlBatchStream`, SQL views | [SQL.md](SQL.md), [SQL_INTERNALS.md](SQL_INTERNALS.md) |
-| [src/bin/](../src/bin/) | `fdb-sql` REPL/script CLI, `pax-inspect` on-disk verifier/inspector, `pax-bench` benchmark suite, `view-cdc-bench` for durable view subscriptions | [SQL.md](SQL.md), [OPERATIONS.md](OPERATIONS.md) |
+| [src/bin/](../src/bin/) | `fdb-sql` REPL/script CLI, `pax-inspect` on-disk verifier/inspector, `pax-bench` benchmark suite, `view-cdc-bench` for durable view subscriptions, `ingest-bench` for Z-set ingestion and replication | [SQL.md](SQL.md), [OPERATIONS.md](OPERATIONS.md) |
 | [tests/](../tests/) | End-to-end integration, recovery, concurrency, optimizer, spill, CDC, and docs-gate test suites | See [Integration test suites](#integration-test-suites) |
 
 ---
@@ -384,7 +384,7 @@ Because this repository has no CI workflow file, this test acts as the in-repo g
 
 ---
 
-## Benchmarks (`pax-bench`, `view-cdc-bench`)
+## Benchmarks (`pax-bench`, `view-cdc-bench`, `ingest-bench`)
 
 [src/bin/pax-bench.rs](../src/bin/pax-bench.rs) is a self-contained HTAP and durability benchmark harness. Run it in release mode (`Cargo.toml` configures `opt-level = 3`, `lto = "thin"`, `codegen-units = 1`):
 
@@ -396,6 +396,12 @@ cargo run --release --bin pax-bench
 
 ```bash
 TMPDIR=/var/tmp cargo run --release --bin view-cdc-bench
+```
+
+[src/bin/ingest-bench.rs](../src/bin/ingest-bench.rs) measures [Z-set ingestion](RUST_API.md#applying-z-set-deltas-ingestmodrs): single rows and 10,000 rows per delta on each access path, pushes from several streams, and copies that catch up with or follow a source. It takes about two minutes and up to 1.1 GiB of disk space. Name any of its parts `apply`, `streams`, `catchup` and `live` to run only those. `commits=<n>` sets how many source commits to catch up with. It uses and deletes its own directory under `TMPDIR`:
+
+```bash
+TMPDIR=/var/tmp cargo run --release --bin ingest-bench -- apply streams
 ```
 
 ### Flags and temporary directories
