@@ -13,7 +13,7 @@ use crate::index::key::{
     encode_key_prefix, encode_row_key_prefix, encode_sort_key_columns_flat, prefix_successor,
     row_key_has_null,
 };
-use crate::types::{IndexDef, IndexId, RowId, Value, same_values};
+use crate::types::{IndexDef, IndexId, Row, RowId, Value, same_values};
 
 /// Approximate bytes of one entry of [`Located::rows`] and of the row ID set built from it.
 const LOCATED_ROW_BYTES: usize = 48;
@@ -96,17 +96,18 @@ impl Wanted {
         located: &mut Located,
         conflicts: &mut Conflicts,
         memory: &mut MemoryReservation,
-    ) {
+    ) -> Result<()> {
         for &(position, missing) in &self.rows {
             let (row, copies) = &table.old[position];
             if missing == *copies {
-                conflicts.add_old(table, ConflictKind::RowMissing, row, None);
+                conflicts.add_old(table, ConflictKind::RowMissing, row, None)?;
             } else if missing > 0 {
-                conflicts.add_old(table, ConflictKind::TooFewCopies, row, Some(row));
+                conflicts.add_old(table, ConflictKind::TooFewCopies, row, Some(row))?;
             }
         }
         memory.shrink(self.bytes);
         located.rows.extend(self.found);
+        Ok(())
     }
 
     fn discard(self, memory: &mut MemoryReservation) {
@@ -151,27 +152,19 @@ pub(super) fn locate(
     }
 
     for ((index_id, key), old) in unique {
-        let columns = table.index_columns(index_id);
-        let mut holder = None;
-        let upper = prefix_successor(&key);
-        txn.index_scan_range(index_id, &key, upper.as_deref(), |row_id| {
-            let row = txn.get_projected(table.id, row_id, Some(&table.columns))?;
-            // The entry may belong to an older version of the row.
-            holder = row.filter(|row| encode_row_key_prefix(&row.values, columns) == key);
-            Ok(holder.is_none())
-        })?;
+        let holder = key_holder(txn, table, index_id, &key)?;
         for position in old {
             let (row, copies) = &table.old[position];
             let Some(holder) = &holder else {
-                conflicts.add_old(table, ConflictKind::RowMissing, row, None);
+                conflicts.add_old(table, ConflictKind::RowMissing, row, None)?;
                 continue;
             };
             memory.try_grow(LOCATED_ROW_BYTES)?;
             if !same_values(&holder.values, row) {
-                conflicts.add_old(table, ConflictKind::RowChanged, row, Some(&holder.values));
+                conflicts.add_old(table, ConflictKind::RowChanged, row, Some(&holder.values))?;
                 located.changed.push(holder.row_id);
             } else if *copies > 1 {
-                conflicts.add_old(table, ConflictKind::TooFewCopies, row, Some(row));
+                conflicts.add_old(table, ConflictKind::TooFewCopies, row, Some(row))?;
                 located.changed.push(holder.row_id);
             } else {
                 located.rows.push((position, holder.row_id));
@@ -210,7 +203,7 @@ pub(super) fn locate(
             wanted.discard(memory);
             scan.extend(old);
         } else {
-            wanted.finish(table, &mut located, conflicts, memory);
+            wanted.finish(table, &mut located, conflicts, memory)?;
         }
     }
     memory.shrink(key_bytes);
@@ -219,13 +212,32 @@ pub(super) fn locate(
         scan.sort_unstable();
         let mut wanted = Wanted::new(table, &scan, memory)?;
         scan_table(txn, table, &mut wanted, memory)?;
-        wanted.finish(table, &mut located, conflicts, memory);
+        wanted.finish(table, &mut located, conflicts, memory)?;
         #[cfg(test)]
         {
             located.scanned = true;
         }
     }
     Ok(located)
+}
+
+/// The visible row with the complete key `key` in a unique index. There is at most one.
+pub(super) fn key_holder(
+    txn: &OwnedTransaction,
+    table: &TableDelta,
+    index_id: IndexId,
+    key: &[u8],
+) -> Result<Option<Row>> {
+    let columns = table.index_columns(index_id);
+    let mut holder = None;
+    let upper = prefix_successor(key);
+    txn.index_scan_range(index_id, key, upper.as_deref(), |row_id| {
+        let row = txn.get_projected(table.id, row_id, Some(&table.columns))?;
+        // The entry may belong to an older version of the row.
+        holder = row.filter(|row| encode_row_key_prefix(&row.values, columns) == key);
+        Ok(holder.is_none())
+    })?;
+    Ok(holder)
 }
 
 /// The primary key, or else a unique index in which the key of `row` has no `NULL`. At most one

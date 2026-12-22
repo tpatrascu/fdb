@@ -3,6 +3,7 @@
 //! [`OwnedTransaction::apply_zset`] changes each target by exactly the given delta, or changes
 //! nothing. `apply.rs` folds and checks the input, finds all conflicts and then writes with the
 //! row operations every other writer uses. `locate.rs` finds the stored rows a delta retracts.
+//! `view.rs` turns the rows of a view into rows of its table.
 //!
 //! [`IngestStream`] numbers the deltas of one application and applies each once. `positions.rs`
 //! stores the last number in the transaction that writes the rows.
@@ -11,15 +12,20 @@ mod apply;
 mod locate;
 pub(crate) mod positions;
 mod stream;
+mod view;
 
 pub use stream::{IngestPosition, IngestStream, IngestStreamInfo, PushOutcome};
 
 use std::fmt;
+use std::sync::Arc;
+
+use arrow_schema::SchemaRef;
 
 use crate::db::{Database, OwnedTransaction};
 use crate::error::{Error, Result};
 use crate::exec::ExecBatch;
 use crate::types::{IndexDef, IndexId, RowTuple, TableId, TableSchema};
+use view::{ResolvedView, ViewTarget};
 
 /// Conflicts that [`Error::IngestConflict`] describes in detail. It counts all of them.
 pub const MAX_REPORTED_CONFLICTS: usize = 100;
@@ -40,16 +46,22 @@ impl Default for IngestConfig {
     }
 }
 
-/// A table that deltas can be applied to, as it was when [`Database::ingest_target`] resolved it.
+/// A table or view that deltas can be applied to, as it was when [`Database::ingest_target`]
+/// resolved it.
 ///
-/// `ADD COLUMN`, a rename and a created or dropped index make it stale. Applying to a stale
-/// target fails with [`Error::IngestTargetInvalid`]. Resolve it again then.
+/// `ADD COLUMN`, a rename and a created or dropped index make it stale, for a view also a created
+/// or dropped trigger and a view that was dropped. Applying to a stale target fails with
+/// [`Error::IngestTargetInvalid`]. Resolve it again then.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IngestTarget {
     relation: String,
+    schema: SchemaRef,
+    /// The table that is written. For a view, the one it reads.
+    table: String,
     table_id: TableId,
     schema_version: u32,
     index_ids: Vec<IndexId>,
+    view: Option<Arc<ViewTarget>>,
 }
 
 impl IngestTarget {
@@ -58,17 +70,25 @@ impl IngestTarget {
         &self.relation
     }
 
-    /// The current schema and indexes, if they are still those the target was resolved with.
+    /// The columns that the rows of a delta must have.
+    pub fn schema(&self) -> &SchemaRef {
+        &self.schema
+    }
+
+    /// The current schema and indexes of the table, if they are still those the target was
+    /// resolved with.
     fn check(&self, db: &Database) -> Result<(TableSchema, Vec<IndexDef>)> {
-        let stale = |change: &str| {
-            Error::IngestTargetInvalid(format!("table '{}' {change}", self.relation))
-        };
+        if let Some(view) = &self.view {
+            view.check(db)?;
+        }
+        let stale =
+            |change: &str| Error::IngestTargetInvalid(format!("table '{}' {change}", self.table));
         let missing = |err| match err {
             Error::TableIdNotFound(_) => stale("no longer exists"),
             err => err,
         };
         let schema = db.table_schema(self.table_id).map_err(missing)?;
-        if schema.version != self.schema_version || schema.name != self.relation {
+        if schema.version != self.schema_version || schema.name != self.table {
             return Err(stale("has a new schema"));
         }
         let indexes = db.list_indexes(self.table_id).map_err(missing)?;
@@ -106,7 +126,7 @@ pub struct IngestCounts {
 pub enum ConflictKind {
     /// The key of a retracted row exists with other values.
     RowChanged,
-    /// The retracted row does not exist.
+    /// The retracted row does not exist, or the filter of the view excludes it now.
     RowMissing,
     /// Fewer equal rows exist than the delta retracts.
     TooFewCopies,
@@ -140,34 +160,49 @@ pub struct RowConflict {
     pub kind: ConflictKind,
     /// The retracted row. `None` if an inserted row caused the conflict.
     pub expected: Option<RowTuple>,
-    /// The row that exists instead, or that holds the key of the inserted row.
+    /// The row that exists instead, or that holds the key of the inserted row. Contains only what
+    /// the relation shows, and is `None` if a view does not show the row at all.
     pub current: Option<RowTuple>,
 }
 
 impl Database {
-    /// Resolve a permanent table by name as a target for [`OwnedTransaction::apply_zset`].
-    /// Views are not supported.
+    /// Resolve a permanent table or a view by name as a target for
+    /// [`OwnedTransaction::apply_zset`].
+    ///
+    /// An ordinary or materialized view qualifies if it is a projection and filter of one table,
+    /// directly or through other views, without `INSTEAD OF` triggers on any of them. It must
+    /// also show what identifies a row: the primary key, all columns of a unique index over
+    /// `NOT NULL` columns, or every column of the table. Fails with
+    /// [`Error::IngestTargetInvalid`] and the reason otherwise.
     pub fn ingest_target(&self, relation: &str) -> Result<IngestTarget> {
-        let table_id = match self.table_id(relation) {
-            Err(Error::TableNotFound(_))
-                if self.ordinary_view_id(relation).is_some()
-                    || self.get_view(relation).is_some() =>
-            {
-                return Err(Error::IngestTargetInvalid(format!(
-                    "'{relation}' is a view, only tables can be targets"
-                )));
+        let (table, indexes, schema, view) = match self.table_id(relation) {
+            Ok(table_id) => {
+                let table = self.table_schema(table_id)?;
+                let schema = table.to_arrow_schema(None, false);
+                (table, self.list_indexes(table_id)?, schema, None)
             }
-            found => found?,
+            Err(not_found @ Error::TableNotFound(_)) => {
+                let Some(resolved) = ViewTarget::resolve(self, relation)? else {
+                    return Err(not_found);
+                };
+                let ResolvedView {
+                    target,
+                    columns,
+                    table,
+                    indexes,
+                } = resolved;
+                (table, indexes, columns, Some(Arc::new(target)))
+            }
+            Err(err) => return Err(err),
         };
         Ok(IngestTarget {
             relation: relation.into(),
-            table_id,
-            schema_version: self.table_schema_version(table_id)?,
-            index_ids: self
-                .list_indexes(table_id)?
-                .iter()
-                .map(|index| index.index_id)
-                .collect(),
+            schema,
+            table_id: table.table_id,
+            schema_version: table.version,
+            table: table.name,
+            index_ids: indexes.iter().map(|index| index.index_id).collect(),
+            view,
         })
     }
 }
@@ -180,8 +215,12 @@ impl OwnedTransaction {
     /// [`Error::IngestConflict`] and [`Error::IngestRejected`]. An error after the first write
     /// makes it abort-only, as for a failed SQL statement.
     ///
-    /// Each table may appear once per call. The call does not remember what it applied: calling
-    /// it again applies the delta again.
+    /// A delta for a view changes the rows of its table. A retraction and an insertion with the
+    /// same key change one row, whose hidden columns keep their values. Every other inserted row
+    /// gets the defaults of the hidden columns, **also if its key was changed**.
+    ///
+    /// Each table may appear once per call, also below a view. The call does not remember what it
+    /// applied: calling it again applies the delta again.
     ///
     /// ```
     /// # let dir = std::env::temp_dir().join(format!("fdb_doc_ingest_{}", std::process::id()));

@@ -1,4 +1,5 @@
 use super::*;
+use crate::dbsp::view::MaterializedView;
 
 /// Base table metadata a relation reference binds against.
 pub(crate) struct RelationTable {
@@ -78,6 +79,15 @@ impl<'a> SavedCatalog<'a> {
             views: &entry.source_view_ids,
         }
     }
+
+    /// The same for a registered view. An in-memory view has no catalog entry.
+    pub(super) fn of_view(db: &'a Database, view: &'a MaterializedView) -> Self {
+        Self {
+            db,
+            tables: view.table_bindings(),
+            views: view.source_view_ids(),
+        }
+    }
 }
 
 impl RelationCatalog for SavedCatalog<'_> {
@@ -120,15 +130,27 @@ impl RelationCatalog for SavedCatalog<'_> {
 /// Bind the stored text of a view definition. Only a single query is accepted, so a catalog
 /// page can never make recovery run DDL or DML. The parser limits are those of `CREATE`.
 pub(crate) fn bind_view_definition(catalog: &dyn RelationCatalog, sql: &str) -> Result<BoundQuery> {
+    bind_classified_definition(catalog, sql).map(|(query, _)| query)
+}
+
+/// Like [`bind_view_definition`], and tell whether the query [is plain](is_plain_select).
+pub(super) fn bind_classified_definition(
+    catalog: &dyn RelationCatalog,
+    sql: &str,
+) -> Result<(BoundQuery, bool)> {
     let tokens = Tokenizer::new(&PostgreSqlDialect {}, sql)
         .tokenize_with_location()
         .map_err(|e| Error::SqlParse(e.to_string()))?;
+    let limit_all = has_limit_all(&tokens);
     parse_single_statement(
         tokens,
         "empty materialized view definition",
         "a materialized view definition must be a single query",
         |stmt, keys| match stmt {
-            AstStmt::Query(query) => bind_query(catalog, &query, keys),
+            AstStmt::Query(query) => {
+                let plain = is_plain_select(&query, limit_all);
+                Ok((bind_query(catalog, &query, keys)?, plain))
+            }
             _ => Err(Error::SqlPlan(
                 "a materialized view definition must be a query".into(),
             )),

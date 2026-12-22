@@ -286,7 +286,7 @@ impl Database {
         sql_definition: &str,
         refresh_mode: ViewRefreshMode,
         graph: &PlanGraph,
-        tables: &BTreeMap<TableId, u32>,
+        table_bindings: Vec<ViewTableBinding>,
         views: &BTreeMap<ViewId, u64>,
     ) -> Result<ViewCatalogEntry> {
         Ok(ViewCatalogEntry {
@@ -302,17 +302,26 @@ impl Database {
                 .map(|&c| graph.col_info(c).name.clone())
                 .collect(),
             source_view_ids: views.keys().copied().collect(),
-            table_bindings: tables
-                .iter()
-                .map(|(&table_id, &schema_version)| {
-                    Ok(ViewTableBinding {
-                        table_id,
-                        schema_version,
-                        visible_columns: self.table_schema(table_id)?.columns.len() as u32,
-                    })
-                })
-                .collect::<Result<_>>()?,
+            table_bindings,
         })
+    }
+
+    /// What a view about to be created sees of the tables it names. Call under
+    /// `commit_ddl_gate` once `tables`, the plan's versions, are known to be current.
+    pub(super) fn view_table_bindings(
+        &self,
+        tables: &BTreeMap<TableId, u32>,
+    ) -> Result<Vec<ViewTableBinding>> {
+        tables
+            .iter()
+            .map(|(&table_id, &schema_version)| {
+                Ok(ViewTableBinding {
+                    table_id,
+                    schema_version,
+                    visible_columns: self.table_schema(table_id)?.columns.len() as u32,
+                })
+            })
+            .collect()
     }
 
     pub(super) fn view_store(&self, entry: &ViewCatalogEntry, layout: Vec<u8>) -> Arc<ViewStore> {
@@ -501,6 +510,7 @@ impl Database {
             entry.sql_definition.clone(),
             entry.refresh_mode,
             entry.source_view_ids.clone(),
+            entry.table_bindings.clone(),
             Arc::new(planned.graph),
             planned.circuit,
             Arc::clone(&self.memory_mgr),

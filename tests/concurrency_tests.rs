@@ -4,6 +4,8 @@
 //! 1 maintenance thread (periodic vacuum & checkpoint) +
 //! live DBSP Group-By Materialized View equivalence check at the end!
 
+mod support;
+
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -2644,5 +2646,113 @@ fn racing_handles_apply_every_batch_once() {
     check(&db);
     drop(db);
     check(&Arc::new(Database::open(&dir, config).unwrap()));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// Applications edit a synchronous and a lagging view of one table while SQL changes the same
+/// rows. Each client checks after every step that it shows no edit twice. In the end, all clients
+/// show what the views contain.
+#[test]
+fn clients_of_views_converge_while_others_write() {
+    use support::view_client::ViewClient;
+    use support::{PRODUCTS, Rng, random_change};
+    const STEPS: usize = 600;
+
+    let dir = test_dir("view_clients");
+    let config = DbConfig {
+        page_size: 8192,
+        sync_on_commit: false,
+        ..Default::default()
+    };
+    let db = Arc::new(Database::open(&dir, config).unwrap());
+    let mut sql = fdb::SqlSession::new(Arc::clone(&db));
+    sql.execute_batch(PRODUCTS).unwrap();
+    sql.execute_batch(
+        "INSERT INTO products SELECT n, 'start', n, n, TRUE FROM generate_series(3, 40) AS g(n);
+         CREATE MATERIALIZED VIEW current REFRESH SYNC AS
+             SELECT id, name, price FROM products WHERE listed;
+         CREATE MATERIALIZED VIEW lagging REFRESH ASYNC AS
+             SELECT id, name, price FROM products WHERE listed",
+    )
+    .unwrap();
+
+    let stop = AtomicBool::new(false);
+    let shapes = [
+        ("current", false),
+        ("current", true),
+        ("lagging", false),
+        ("lagging", true),
+    ];
+    let mut clients: Vec<_> = thread::scope(|scope| {
+        let (db, stop) = (&db, &stop);
+        scope.spawn(move || {
+            let mut rng = Rng(71);
+            let mut sql = fdb::SqlSession::new(Arc::clone(db));
+            for step in 0.. {
+                if stop.load(Ordering::Acquire) {
+                    break;
+                }
+                let change = match rng.below(3) {
+                    0 => "listed = NOT listed, name = name || '!'".into(),
+                    _ => format!("name = 'table-{step}', cost = cost + 1"),
+                };
+                let id = rng.below(40);
+                match sql.execute(&format!("UPDATE products SET {change} WHERE id = {id}")) {
+                    Ok(_) | Err(fdb::Error::WriteConflict { .. }) => {}
+                    Err(e) => panic!("update: {e:?}"),
+                }
+                thread::sleep(std::time::Duration::from_micros(300));
+            }
+        });
+        scope.spawn(move || {
+            let table = db.table_id("products").unwrap();
+            while !stop.load(Ordering::Acquire) {
+                db.vacuum(table).unwrap();
+                db.checkpoint().unwrap();
+                thread::sleep(std::time::Duration::from_millis(5));
+            }
+        });
+        let workers: Vec<_> = (shapes.into_iter().enumerate())
+            .map(|(i, (view, durable))| {
+                scope.spawn(move || {
+                    let mut rng = Rng(72 + i as u64);
+                    let mut client = ViewClient::new(db, &format!("client-{i}"), view, durable);
+                    for step in 0..STEPS {
+                        match rng.below(20) {
+                            0..=6 => client.edit(random_change(&mut rng, i, step)),
+                            7..=12 => _ = client.push(),
+                            13..=17 => client.receive(),
+                            18 => client.push_without_answer(),
+                            _ => client.reconnect(),
+                        }
+                        client.check();
+                    }
+                    client
+                })
+            })
+            .collect();
+        let results: Vec<_> = workers.into_iter().map(|h| h.join()).collect();
+        stop.store(true, Ordering::Release);
+        results.into_iter().map(|r| r.unwrap()).collect()
+    });
+
+    for client in &mut clients {
+        client.settle();
+        client.check();
+    }
+    let last = db.latest_commit_ts();
+    let rows = query(
+        &mut sql,
+        "SELECT id, name, price FROM products WHERE listed",
+    );
+    let expected = fdb::ZSet::from_pairs(rows.iter().map(|row| (fdb::values_to_tuple(row), 1)));
+    for client in &mut clients {
+        client.catch_up(last);
+        assert_eq!(client.displayed(), expected);
+    }
+    let conflicts: usize = clients.iter().map(|client| client.conflicts).sum();
+    println!("{conflicts} conflicts");
+    assert!(conflicts > 0);
+    drop((clients, sql, db));
     std::fs::remove_dir_all(dir).unwrap();
 }

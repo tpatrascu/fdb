@@ -37,7 +37,7 @@ use crate::exec::spill::{
     RetiredSpineResources, SpillManager, SpineRun, SpineRunList, SpineRuns, SpineSnapshot,
     ViewMemoryBudget, exec_batch_memory_bytes,
 };
-use crate::page::meta::{ViewRefreshMode, ViewStorage};
+use crate::page::meta::{ViewRefreshMode, ViewStorage, ViewTableBinding};
 use crate::sql::ir::PlanGraph;
 use crate::sql::types::ColumnMeta;
 use crate::types::{TableId, TxnId, Value, ViewId};
@@ -962,6 +962,7 @@ pub struct MaterializedView {
     output_schema: SchemaRef,
     source_table_ids: Vec<TableId>,
     source_view_ids: Vec<ViewId>,
+    table_bindings: Vec<ViewTableBinding>,
     optimized_graph: Arc<PlanGraph>,
     commit_mode: CircuitCommitMode,
     linear_eval: Option<Arc<LinearCircuitEval>>,
@@ -1040,6 +1041,7 @@ impl MaterializedView {
         sql_definition: String,
         refresh_mode: ViewRefreshMode,
         source_view_ids: Vec<ViewId>,
+        table_bindings: Vec<ViewTableBinding>,
         optimized_graph: Arc<PlanGraph>,
         circuit: DbspCircuit,
         shared_memory: Arc<MemoryManager>,
@@ -1074,6 +1076,7 @@ impl MaterializedView {
             output_schema,
             source_table_ids,
             source_view_ids,
+            table_bindings,
             optimized_graph,
             commit_mode,
             linear_eval,
@@ -1246,6 +1249,11 @@ impl MaterializedView {
     #[inline]
     pub fn source_view_ids(&self) -> &[ViewId] {
         &self.source_view_ids
+    }
+
+    /// The tables the definition names directly, as they were when the view was created.
+    pub(crate) fn table_bindings(&self) -> &[ViewTableBinding] {
+        &self.table_bindings
     }
 
     #[inline]

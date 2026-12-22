@@ -117,6 +117,16 @@ fn every_user_operation_is_use() {
     assert!(
         fx.is_use(|fx| { fx.sql("CREATE MATERIALIZED VIEW IF NOT EXISTS v AS SELECT id FROM t") })
     );
+    // A delta for the view, but not looking it up.
+    let empty = |view: &str| crate::IngestDelta {
+        target: db.ingest_target(view).unwrap(),
+        rows: crate::ExecBatch::new(arrow_array::RecordBatch::new_empty(Arc::clone(
+            db.ingest_target(view).unwrap().schema(),
+        ))),
+    };
+    let push = |delta| _ = db.begin_owned_txn().apply_zset(&[delta]).unwrap();
+    assert!(fx.is_use(|_| push(empty("v"))));
+    assert!(!fx.is_use(|_| _ = db.ingest_target("v").unwrap()));
     let (slot, _snap) = db.create_view_cdc_slot_with_snapshot("s", "v").unwrap();
     assert!(fx.is_use(|_| db.drop_cdc_slot("s", slot.generation).unwrap()));
     fx.close();

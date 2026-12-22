@@ -333,6 +333,7 @@ mod trigger;
 use trigger::*;
 mod view_dml;
 use view_dml::*;
+pub(crate) use view_dml::{ViewChain, ViewIdentity, resolve_view_chain};
 mod merge;
 use merge::*;
 mod query;

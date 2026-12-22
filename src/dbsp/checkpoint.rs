@@ -736,8 +736,10 @@ impl Drop for StagedRuns {
 /// A complete, synced checkpoint that is not current yet. Dropping it discards it.
 pub(crate) struct StagedCheckpoint<'a> {
     store: &'a ViewStore,
-    st: MutexGuard<'a, StoreState>,
+    /// Before `st`, so that the files are gone when a waiting [`ViewStore::destroy`] gets the
+    /// lock and removes the directory.
     staged: StagedRuns,
+    st: MutexGuard<'a, StoreState>,
     tmp: PathBuf,
     slots: Vec<(SlotId, u64, Option<RunRecord>)>,
     outcome: CheckpointOutcome,

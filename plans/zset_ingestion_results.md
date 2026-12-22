@@ -1,10 +1,10 @@
 # Z-set ingestion — implementation results
 
-- **Snapshot** — 2026-12-22. Z1 is commit `11333a1`, Z2 is the working tree based on it
+- **Snapshot** — 2026-12-22. Z1 is commit `11333a1`, Z2 is `16df024`, Z3 is the working tree based on it
 - **Specification** — [Z-set ingestion](../specs/zset_ingestion.md)
 - **Plan** — [Phases Z1–Z8](zset_ingestion_plan.md)
 
-**Current status.** Z1 and Z2 are implemented. Z3–Z8 are open.
+**Current status.** Z1 to Z3 are implemented. Z4–Z8 are open.
 
 ## 1. Z1 — Apply a delta to base tables
 
@@ -137,3 +137,46 @@ With an old snapshot, the last fifth was 14–26 % slower than the first in ever
 - **Crashes.** The directory of the open database is copied at each of the four commit hooks and opened again. The same batch is then pushed again and must be there once.
 - **Tests that fail without their fix.** This was checked for the reused `RowId`s and for torn pages of a collapsed tree.
 - **Races.** Six threads take two streams from each other while slots, checkpoints and conflicting inserts interfere. Another test vacuums and collapses the table next to pushes and long queries.
+
+## 9. Z3 — Views as targets
+
+| Step | Place |
+| --- | --- |
+| Conditions, pairing by key, hidden columns, check of the new rows | [`ingest/view.rs`](../src/ingest/view.rs) |
+| Walk from a view to its table, also through materialized views | `ViewMapping` and `resolve_view_chain` in [`sql/binder/view_dml.rs`](../src/sql/binder/view_dml.rs) |
+| Binding a saved definition with the columns of its time | `SavedCatalog::of_view` in [`sql/binder/catalog.rs`](../src/sql/binder/catalog.rs) |
+| Reference client | [`tests/support/view_client.rs`](../tests/support/view_client.rs), described in the [Rust API](../docs/RUST_API.md#keeping-a-local-copy-of-a-view-in-sync) |
+
+No persisted format changed. `IngestTarget::schema()` is a new public method. It returns the columns that a delta for the table or view must have.
+
+### Different from the plan
+
+- **Saved columns of in-memory views.** These views have no catalog entry to bind their definition with. Every `MaterializedView` now keeps the bindings of its tables in memory.
+
+### Details the specification leaves open
+
+- **One conflict per edit.** As for tables, the insertion that belongs to a conflicting retraction is not reported again.
+- **Failing expressions.** If an expression of the view fails for a row of the delta, the call returns `IngestRejected` without the cause, because the cause could contain a hidden value. If it fails for a stored row, which only happens with ordinary views, the call returns `SqlExec`, also without the cause.
+- **Views without a key.** The rows they show contain the whole stored row. A retraction that the view could never show is a `RowMissing` conflict.
+- **`ADD COLUMN`.** A view that shows all columns but no key can no longer be a target after a column is added.
+- **TTL.** Resolving a target is not a use of the view. Applying a delta is one, even an empty delta.
+
+### A bug from before Z3
+
+Dropping a view while its checkpoint was being written could leave an empty `views/v_<id>` directory until the next open. The checkpoint released its lock before it deleted its files, so the drop could not remove the directory. `StagedCheckpoint` now deletes the files first. The test `drop_wins_over_a_checkpoint_in_progress` found this. With eight copies running at once, it failed in 41 of 473 runs on unmodified `16df024`, in 98 of 973 with Z3, and in none of 937 after the fix.
+
+## 10. Z3 — Checks
+
+| Check | Result |
+| --- | --- |
+| `cargo fmt --all -- --check` | Passed |
+| `cargo clippy --locked --all-targets` | No warnings |
+| `cargo test --locked --all-targets`, 37 binaries, four at a time | 1,390 passed, 7 ignored |
+| `cargo test --locked --release --test concurrency_tests`, LTO off | 23 passed |
+| Doc tests | Passed |
+
+- **Views.** [`ingest_view_tests.rs`](../tests/ingest_view_tests.rs) runs the example of the specification on ordinary, sync, async and in-memory views, each directly on the table and as a chain of two. The feed of each materialized view must deliver exactly the pushed rows.
+- **Random deltas.** Seeds 51–55, one for each kind of view, 120 deltas each. An independent model decides whether a delta fits. An accepted delta must change the view and its feed by exactly its rows, and hidden columns must keep their values or get their defaults.
+- **Hidden values.** Tests check that they do not appear in conflicts, or in the error when an expression fails for a stored row.
+- **Clients.** Three clients per view with random edits, conflicts, lost answers and reconnects, seeds 61–66, on sync, async and in-memory views. Sync and async views also run with durable slots. After every step each client checks that it shows no edit twice, and in the end all copies equal the view.
+- **Threads.** `clients_of_views_converge_while_others_write` in [`concurrency_tests.rs`](../tests/concurrency_tests.rs) runs four clients on a sync and an async view next to SQL updates, `VACUUM` and checkpoints, seeds 71–75.

@@ -46,6 +46,16 @@ impl Database {
         Some((entry.clone(), generations.unwrap_or_default()))
     }
 
+    /// The generations alone. `None` if the view does not exist.
+    pub(crate) fn trigger_generations(&self, id: ViewId) -> Option<TriggerGenerations> {
+        let catalog = self.catalog.read().unwrap();
+        let exists = catalog.ordinary_views.iter().any(|v| v.view_id == id);
+        exists.then(|| {
+            let generations = catalog.trigger_generations.get(&id).copied();
+            generations.unwrap_or_default()
+        })
+    }
+
     /// Fail if a trigger was created or dropped since `stamps` were taken, or a view is gone.
     pub(crate) fn validate_trigger_stamps(&self, stamps: &[TriggerStamp]) -> Result<()> {
         if stamps.is_empty() {

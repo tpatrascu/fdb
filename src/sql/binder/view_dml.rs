@@ -3,9 +3,13 @@
 //! A trigger for the event on the named view handles the statement. Otherwise a chain of simple
 //! projections and filters over one table is rewritten into a statement on that table. The
 //! rewrite composes expressions down to base columns, so it keeps the table's index paths.
+//!
+//! [`resolve_view_chain`] classifies materialized views the same way, for Z-set deltas. SQL
+//! statements cannot write to them.
 use super::trigger::{bind_stored_trigger, nullable_columns, reject_default};
 use super::*;
 use crate::db::TriggerGenerations;
+use crate::dbsp::view::MaterializedView;
 use crate::page::meta::{TriggerEvent, ViewCheckOption};
 use crate::sql::expr::combine_conjuncts;
 
@@ -36,6 +40,7 @@ pub(super) fn is_plain_select(query: &ast::Query, limit_all: bool) -> bool {
 }
 
 /// One view between the target and the table.
+#[derive(Default)]
 struct ViewLevel {
     id: ViewId,
     name: String,
@@ -45,6 +50,8 @@ struct ViewLevel {
     /// Output expressions and the filter, over the columns of the level below.
     outputs: Vec<BoundExpr>,
     filter: Option<BoundExpr>,
+    /// Set for a materialized view.
+    registration_id: Option<u64>,
 }
 
 /// An automatically updatable view.
@@ -53,6 +60,10 @@ struct ViewMapping {
     levels: Vec<ViewLevel>,
     /// The table column each output of the named view writes, unless it is read-only.
     writable: Vec<Option<usize>>,
+    /// The table column each output shows unchanged. Unlike `writable`, several can show one.
+    bare: Vec<Option<usize>>,
+    /// The columns of the table that the lowest view can see.
+    visible_columns: usize,
     relation: BoundRelation,
     schema: TableSchema,
 }
@@ -110,6 +121,35 @@ fn typed(expr: BoundExpr, data_type: DataType) -> BoundExpr {
     }
 }
 
+impl ViewLevel {
+    fn ordinary(entry: &OrdinaryViewEntry, generations: TriggerGenerations) -> Self {
+        let triggers = entry.triggers.iter();
+        Self {
+            id: entry.view_id,
+            name: entry.name.clone(),
+            check: entry.check_option,
+            triggers: triggers.map(|t| (t.event, t.name.clone())).collect(),
+            generations,
+            ..Self::default()
+        }
+    }
+
+    fn materialized(view: &MaterializedView) -> Self {
+        Self {
+            id: view.view_id(),
+            name: view.name().into(),
+            registration_id: Some(view.registration_id()),
+            ..Self::default()
+        }
+    }
+}
+
+/// Bind the definition of a materialized view against the columns its tables had when it was
+/// created, and tell whether it [is plain](is_plain_select).
+fn bind_materialized(db: &Database, view: &MaterializedView) -> Result<(BoundQuery, bool)> {
+    bind_classified_definition(&SavedCatalog::of_view(db, view), view.sql_definition())
+}
+
 impl ViewMapping {
     /// Classify the view `entry`, whose bound definition is `query`. The entry need not be in
     /// the catalog yet.
@@ -120,11 +160,19 @@ impl ViewMapping {
         query: &BoundQuery,
         plain: bool,
     ) -> Result<Self> {
+        Self::walk(db, ViewLevel::ordinary(entry, generations), query, plain)
+    }
+
+    /// Follow the definitions from the view `top` down to the table.
+    fn walk(db: &Database, top: ViewLevel, query: &BoundQuery, plain: bool) -> Result<Self> {
+        let top_name = top.name.clone();
         let mut levels = Vec::new();
-        let mut next = Some((entry.clone(), generations, plain));
+        let mut next = Some((top, plain));
         let mut query = query;
+        // A materialized view is not expanded where it is read, so its definition is bound here.
+        let mut stored;
         let table = loop {
-            let (level, generations, plain) = next.take().expect("set before each round");
+            let (level, plain) = next.take().expect("set before each round");
             let (rel, outputs, filter) = simple_select(query, plain).map_err(|why| {
                 let who = if levels.is_empty() {
                     "it".to_string()
@@ -132,49 +180,56 @@ impl ViewMapping {
                     format!("view '{}' below it", level.name)
                 };
                 Error::SqlPlan(format!(
-                    "view '{}' is not automatically updatable: {who} {why}",
-                    entry.name
+                    "view '{top_name}' is not automatically updatable: {who} {why}"
                 ))
             })?;
             levels.push(ViewLevel {
-                id: level.view_id,
-                check: level.check_option,
-                triggers: level
-                    .triggers
-                    .iter()
-                    .map(|t| (t.event, t.name.clone()))
-                    .collect(),
-                name: level.name,
-                generations,
                 outputs,
                 filter,
+                ..level
             });
             match &rel.source {
                 BoundSource::Table(_) => break rel,
+                BoundSource::View { registration_id } => {
+                    let view = db
+                        .get_view(&rel.name)
+                        .filter(|view| view.registration_id() == *registration_id)
+                        .ok_or_else(|| changed(&rel.name))?;
+                    let plain;
+                    (stored, plain) = bind_materialized(db, &view)?;
+                    next = Some((ViewLevel::materialized(&view), plain));
+                    query = &stored;
+                }
                 BoundSource::Derived(q) if q.expanded_view.is_some() => {
                     let source = q.expanded_view.expect("checked");
                     let (level, generations) = db
                         .ordinary_view_state(source.id)
                         .ok_or_else(|| changed(&rel.name))?;
-                    next = Some((level, generations, source.plain));
+                    next = Some((ViewLevel::ordinary(&level, generations), source.plain));
                     query = q;
                 }
                 _ => {
                     return Err(Error::SqlPlan(format!(
-                        "view '{}' is not automatically updatable: '{}' is not a table or view",
-                        entry.name, rel.name
+                        "view '{top_name}' is not automatically updatable: '{}' is not a table or \
+                         view",
+                        rel.name
                     )));
                 }
             }
         };
 
         let mut writable: Vec<_> = (0..table.user_col_count).map(Some).collect();
+        let mut bare = writable.clone();
         for level in levels.iter().rev() {
-            let bare = |e: &BoundExpr| match e {
-                BoundExpr::ColumnRef { index, .. } => writable.get(*index).copied().flatten(),
-                _ => None,
+            let through = |columns: &[Option<usize>]| -> Vec<Option<usize>> {
+                let column = |e: &BoundExpr| match e {
+                    BoundExpr::ColumnRef { index, .. } => columns.get(*index).copied().flatten(),
+                    _ => None,
+                };
+                level.outputs.iter().map(column).collect()
             };
-            let mapped: Vec<_> = level.outputs.iter().map(bare).collect();
+            bare = through(&bare);
+            let mapped = through(&writable);
             // Two outputs could be given different values for the same column.
             writable = mapped
                 .iter()
@@ -182,20 +237,23 @@ impl ViewMapping {
                 .collect();
             if writable.iter().all(Option::is_none) {
                 return Err(Error::SqlPlan(format!(
-                    "view '{}' is not automatically updatable: view '{}' has no writable column",
-                    entry.name, level.name
+                    "view '{top_name}' is not automatically updatable: view '{}' has no writable \
+                     column",
+                    level.name
                 )));
             }
         }
 
-        // The definition only sees the columns the table had when the view was created.
+        // The definition only sees the columns the table had when the view was created. That of a
+        // materialized view was also bound with the version from then. Columns are only appended.
+        let saved = levels.iter().any(|level| level.registration_id.is_some());
         let relation = bind_relation(db, &table.name, None, 0)?;
         let BoundSource::Table(table_id) = relation.source else {
             return Err(changed(&table.name));
         };
         let schema = db.table_schema(table_id)?;
         if relation.source != table.source
-            || relation.schema_version != table.schema_version
+            || relation.schema_version != table.schema_version && !saved
             || relation.schema_version != Some(schema.version)
         {
             return Err(changed(&table.name));
@@ -203,6 +261,8 @@ impl ViewMapping {
         Ok(Self {
             levels,
             writable,
+            bare,
+            visible_columns: table.user_col_count,
             relation,
             schema,
         })
@@ -320,6 +380,113 @@ impl ViewMapping {
 
 fn changed(name: &str) -> Error {
     Error::SqlPlan(format!("relation '{name}' changed during binding"))
+}
+
+/// A chain of views that Z-set deltas can be written through, see [`crate::ingest`].
+pub(crate) struct ViewChain {
+    /// The columns of the named view.
+    pub columns: Vec<ColumnMeta>,
+    /// The table at the bottom.
+    pub table: TableSchema,
+    /// From the view that reads the table up to the named one.
+    pub levels: Vec<ViewChainLevel>,
+    /// The table column each output writes, unless it is read-only.
+    pub writable: Vec<Option<usize>>,
+    /// The table column each output shows unchanged.
+    pub bare: Vec<Option<usize>>,
+}
+
+pub(crate) struct ViewChainLevel {
+    pub name: String,
+    pub identity: ViewIdentity,
+    /// Over the columns of the level below.
+    pub filter: Option<BoundExpr>,
+    /// Each has the type of its column, see [`typed`].
+    pub outputs: Vec<BoundExpr>,
+}
+
+/// What a view was when it was resolved.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ViewIdentity {
+    Ordinary {
+        id: ViewId,
+        generations: TriggerGenerations,
+    },
+    Materialized {
+        name: String,
+        registration_id: u64,
+    },
+}
+
+/// Classify the ordinary or materialized view `name`. `None` if there is no such view.
+///
+/// Fails with [`Error::SqlPlan`] if deltas cannot be written through it.
+pub(crate) fn resolve_view_chain(db: &Database, name: &str) -> Result<Option<ViewChain>> {
+    let mapping;
+    let columns;
+    if let Some(id) = db.ordinary_view_id(name) {
+        let (entry, generations) = db.ordinary_view_state(id).ok_or_else(|| changed(name))?;
+        let query = expand_view(db, &entry, &mut 0, &mut ViewExpansion::default())?;
+        let plain = query.expanded_view.is_some_and(|view| view.plain);
+        mapping = ViewMapping::new(db, &entry, generations, &query, plain)?;
+        columns = entry.columns;
+    } else if let Some(view) = db.get_view(name) {
+        let (query, plain) = bind_materialized(db, &view)?;
+        mapping = ViewMapping::walk(db, ViewLevel::materialized(&view), &query, plain)?;
+        columns = view_columns(&view);
+    } else {
+        return Ok(None);
+    }
+    // A delta can contain any change, and a trigger may do something else with it.
+    for level in &mapping.levels {
+        if let Some((event, trigger)) = level.triggers.first() {
+            return Err(Error::SqlPlan(format!(
+                "view '{}' has the INSTEAD OF {} trigger '{trigger}'",
+                level.name,
+                event.name()
+            )));
+        }
+    }
+
+    let mut levels = Vec::with_capacity(mapping.levels.len());
+    let mut width = mapping.visible_columns;
+    for level in mapping.levels.into_iter().rev() {
+        let mut in_range = true;
+        for expr in level.outputs.iter().chain(&level.filter) {
+            expr.visit_nodes(&mut |node| {
+                in_range &= !matches!(node, BoundExpr::ColumnRef { index, .. } if *index >= width);
+            });
+        }
+        if !in_range {
+            return Err(Error::SqlPlan(format!(
+                "view '{}' reads a system column",
+                level.name
+            )));
+        }
+        width = level.outputs.len();
+        levels.push(ViewChainLevel {
+            identity: match level.registration_id {
+                Some(registration_id) => ViewIdentity::Materialized {
+                    name: level.name.clone(),
+                    registration_id,
+                },
+                None => ViewIdentity::Ordinary {
+                    id: level.id,
+                    generations: level.generations,
+                },
+            },
+            name: level.name,
+            filter: level.filter,
+            outputs: level.outputs,
+        });
+    }
+    Ok(Some(ViewChain {
+        columns,
+        table: mapping.schema,
+        levels,
+        writable: mapping.writable,
+        bare: mapping.bare,
+    }))
 }
 
 /// Only a view that accepts automatic inserts and updates can promise to check them.

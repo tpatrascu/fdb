@@ -1,10 +1,13 @@
 //! Check a delta against the snapshot of a transaction, then write it.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::Arc;
 
 use arrow_array::Array;
+use arrow_schema::{Field, Schema as ArrowSchema, SchemaRef};
 
 use super::locate::{Located, locate};
+use super::view::{ViewTarget, translate};
 use super::{ConflictKind, IngestCounts, IngestDelta, MAX_REPORTED_CONFLICTS, RowConflict};
 use crate::cdc::fold_weighted_rows;
 use crate::db::{Database, OwnedTransaction};
@@ -19,14 +22,20 @@ use crate::types::{
 };
 
 /// Input rows converted at a time.
-const CHUNK_ROWS: usize = 1024;
+pub(super) const CHUNK_ROWS: usize = 1024;
 /// Approximate bytes a stored row or key needs in a map besides its own contents.
-const ENTRY_BYTES: usize = 64;
+pub(super) const ENTRY_BYTES: usize = 64;
 
 /// A folded delta for one table and how it will be written.
+///
+/// The rows of a delta for a view are those of the view until [`translate`] has replaced them.
 pub(super) struct TableDelta {
     relation: String,
     pub(super) id: TableId,
+    pub(super) schema: TableSchema,
+    pub(super) view: Option<Arc<ViewTarget>>,
+    /// The columns of the relation that the delta names.
+    pub(super) shown_columns: SchemaRef,
     /// The positions of all columns of the target. Reads use it as their projection, so that a
     /// column added during the call cannot make a stored row look different.
     pub(super) columns: Vec<usize>,
@@ -34,7 +43,7 @@ pub(super) struct TableDelta {
     /// Retracted rows and their number of copies.
     pub(super) old: Vec<(Vec<Value>, u64)>,
     /// Inserted rows and their number of copies.
-    new: Vec<(Vec<Value>, u64)>,
+    pub(super) new: Vec<(Vec<Value>, u64)>,
     /// For every unique index, the keys without `NULL` of the inserted rows.
     new_keys: Vec<(IndexId, BTreeMap<Vec<u8>, usize>)>,
     /// Retracted rows that turn into an inserted row in place. Positions in `old` and `new`.
@@ -51,8 +60,16 @@ impl TableDelta {
         &index.expect("index of this table").column_indices
     }
 
-    fn rejected(&self, reason: impl Into<String>) -> Error {
+    pub(super) fn rejected(&self, reason: impl Into<String>) -> Error {
         rejected(&self.relation, reason)
+    }
+
+    /// A stored row as the relation shows it. `None` if a filter of the view excludes it.
+    fn shown(&self, row: &[Value]) -> Result<Option<Vec<Value>>> {
+        match &self.view {
+            Some(view) => view.image(row),
+            None => Ok(Some(row.to_vec())),
+        }
     }
 
     /// Check everything about the inserted rows that does not depend on stored rows, and pair
@@ -142,11 +159,12 @@ impl Conflicts {
         self.total == 0
     }
 
-    pub(super) fn add_old(
+    /// Add a conflict with rows as the relation shows them.
+    pub(super) fn add(
         &mut self,
         table: &TableDelta,
         kind: ConflictKind,
-        expected: &[Value],
+        expected: Option<&[Value]>,
         current: Option<&[Value]>,
     ) {
         self.total += 1;
@@ -154,10 +172,36 @@ impl Conflicts {
             self.rows.push(RowConflict {
                 relation: table.relation.clone(),
                 kind,
-                expected: Some(values_to_tuple(expected)),
+                expected: expected.map(values_to_tuple),
                 current: current.map(values_to_tuple),
             });
         }
+    }
+
+    /// Add a conflict of a retracted row, with rows as they are stored.
+    pub(super) fn add_old(
+        &mut self,
+        table: &TableDelta,
+        kind: ConflictKind,
+        expected: &[Value],
+        current: Option<&[Value]>,
+    ) -> Result<()> {
+        if self.rows.len() >= MAX_REPORTED_CONFLICTS {
+            self.total += 1;
+            return Ok(());
+        }
+        let expected = table.shown(expected)?;
+        let shown = match current {
+            Some(row) => table.shown(row)?,
+            None => None,
+        };
+        let kind = match kind {
+            // The view does not show the changed row.
+            ConflictKind::RowChanged if shown.is_none() => ConflictKind::RowMissing,
+            kind => kind,
+        };
+        self.add(table, kind, expected.as_deref(), shown.as_deref());
+        Ok(())
     }
 
     fn add_new(
@@ -167,27 +211,27 @@ impl Conflicts {
         index: &IndexDef,
         holder: RowId,
     ) -> Result<()> {
-        self.total += 1;
-        if self.rows.len() < MAX_REPORTED_CONFLICTS {
-            let current = txn.get_projected(table.id, holder, Some(&table.columns))?;
-            self.rows.push(RowConflict {
-                relation: table.relation.clone(),
-                kind: if index.is_primary {
-                    ConflictKind::KeyExists
-                } else {
-                    ConflictKind::UniqueTaken(index.name.clone())
-                },
-                expected: None,
-                current: current.map(|row| values_to_tuple(&row.values)),
-            });
+        let mut current = None;
+        if self.rows.len() < MAX_REPORTED_CONFLICTS
+            && let Some(row) = txn.get_projected(table.id, holder, Some(&table.columns))?
+        {
+            current = table.shown(&row.values)?;
         }
+        let kind = if index.is_primary {
+            ConflictKind::KeyExists
+        } else {
+            ConflictKind::UniqueTaken(index.name.clone())
+        };
+        self.add(table, kind, None, current.as_deref());
         Ok(())
     }
 }
 
 pub(super) fn apply(txn: &mut OwnedTransaction, delta: &[IngestDelta]) -> Result<IngestCounts> {
-    let mut memory = txn.db().memory_manager().reserve("ingest", None);
-    apply_checked(txn, delta, &mut memory).map_err(|err| {
+    let manager = Arc::clone(txn.db().memory_manager());
+    let mut memory = manager.reserve("ingest", None);
+    let result = crate::stack::charging(Some(manager), || apply_checked(txn, delta, &mut memory));
+    result.map_err(|err| {
         // A schema change does not wait for this transaction. If one caused the error, say so
         // instead of blaming the rows.
         let may_be_stale = matches!(
@@ -212,13 +256,25 @@ fn apply_checked(
     delta: &[IngestDelta],
     memory: &mut MemoryReservation,
 ) -> Result<IngestCounts> {
-    let tables = fold_input(txn.db(), delta, memory)?;
+    let mut tables = fold_input(txn.db(), delta, memory)?;
+    // Until the rows are written.
+    let _uses = delta
+        .iter()
+        .filter_map(|delta| delta.target.view.as_ref())
+        .map(|view| view.begin_use(txn.db()))
+        .collect::<Result<Vec<_>>>()?;
 
     let mut conflicts = Conflicts::default();
     let mut concurrent = None;
     let mut located = Vec::with_capacity(tables.len());
-    for table in &tables {
-        let found = locate(txn, table, &mut conflicts, memory)?;
+    for table in &mut tables {
+        let found = if table.view.is_some() {
+            let found = translate(txn, table, &mut conflicts, memory)?;
+            table.plan_new_rows(txn.db().config().page_size, memory)?;
+            found
+        } else {
+            locate(txn, table, &mut conflicts, memory)?
+        };
         concurrent = concurrent.or(probe_new_keys(txn, table, &found, &mut conflicts)?);
         located.push(found);
     }
@@ -257,12 +313,15 @@ fn fold_input(
         let (schema, indexes) = target.check(db)?;
         let relation = target.relation();
         if !seen.insert(target.table_id) {
-            return Err(rejected(relation, "the call has two deltas for this table"));
+            return Err(rejected(
+                relation,
+                format!("the call has two deltas for table '{}'", schema.name),
+            ));
         }
-        check_shape(relation, &schema, rows)?;
+        check_shape(relation, &target.schema, rows)?;
 
         let folded = fold_weighted_rows(
-            input_rows(&schema, rows),
+            input_rows(target.view.is_none().then_some(&schema), rows),
             |row| {
                 let bytes = ENTRY_BYTES + row_bytes(row.iter().map(|value| &value.0));
                 memory.try_grow(bytes).map(|_| ())
@@ -272,15 +331,22 @@ fn fold_input(
         let mut table = TableDelta {
             relation: relation.into(),
             id: target.table_id,
+            view: target.view.clone(),
+            shown_columns: Arc::clone(&target.schema),
             columns: (0..schema.columns.len()).collect(),
+            schema,
             indexes,
             old: Vec::new(),
             new: Vec::new(),
             new_keys: Vec::new(),
             updates: HashMap::new(),
         };
+        let keyed_view = table.view.as_ref().is_some_and(|view| view.has_key());
         for (row, weight) in folded {
             let copies = weight.unsigned_abs();
+            if keyed_view && copies > 1 {
+                return Err(table.rejected("a row of a view with a key has a weight above 1"));
+            }
             total = match total.checked_add(copies) {
                 Some(total) if total <= limit => total,
                 _ => {
@@ -297,36 +363,37 @@ fn fold_input(
             };
             side.push((row, copies));
         }
-        table.plan_new_rows(db.config().page_size, memory)?;
+        if table.view.is_none() {
+            table.plan_new_rows(db.config().page_size, memory)?;
+        }
         tables.push(table);
     }
     Ok(tables)
 }
 
-fn check_shape(relation: &str, schema: &TableSchema, rows: &ExecBatch) -> Result<()> {
+fn check_shape(relation: &str, schema: &ArrowSchema, rows: &ExecBatch) -> Result<()> {
     let batch = rows.batch.schema();
-    if batch.fields().len() != schema.columns.len() {
+    if batch.fields().len() != schema.fields().len() {
         return Err(rejected(
             relation,
             format!(
-                "the delta has {} columns, the table has {}",
+                "the delta has {} columns, the target has {}",
                 batch.fields().len(),
-                schema.columns.len()
+                schema.fields().len()
             ),
         ));
     }
-    for (field, column) in batch.fields().iter().zip(&schema.columns) {
-        if *field.name() != column.name
-            || DataType::from_arrow_type(field.data_type()) != Some(column.data_type)
-        {
+    for (field, column) in batch.fields().iter().zip(schema.fields()) {
+        let fdb_type = |field: &Field| DataType::from_arrow_type(field.data_type());
+        if field.name() != column.name() || fdb_type(field) != fdb_type(column) {
             return Err(rejected(
                 relation,
                 format!(
                     "column '{}' of type {} does not match column '{}' of type {}",
                     field.name(),
                     field.data_type(),
-                    column.name,
-                    column.data_type.name()
+                    column.name(),
+                    fdb_type(column).map_or("unknown", DataType::name)
                 ),
             ));
         }
@@ -340,9 +407,9 @@ fn check_shape(relation: &str, schema: &TableSchema, rows: &ExecBatch) -> Result
     Ok(())
 }
 
-/// The rows of a batch with their weights, checked against the table's columns.
+/// The rows of a batch with their weights, checked against the columns of `schema` if given.
 fn input_rows<'a>(
-    schema: &'a TableSchema,
+    schema: Option<&'a TableSchema>,
     rows: &'a ExecBatch,
 ) -> impl Iterator<Item = Result<(RowTuple, Weight)>> + 'a {
     let weights = rows.weights_slice();
@@ -356,7 +423,9 @@ fn input_rows<'a>(
                 .map(Err)
                 .into_iter()
                 .chain(values.into_iter().enumerate().map(move |(row, values)| {
-                    schema.validate_row(&values)?;
+                    if let Some(schema) = schema {
+                        schema.validate_row(&values)?;
+                    }
                     let weight = weights.map_or(1, |weights| weights[start + row]);
                     Ok((values.into_iter().map(OrdValue).collect(), weight))
                 }))

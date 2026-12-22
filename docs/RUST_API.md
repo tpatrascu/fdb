@@ -326,16 +326,17 @@ txn.apply_zset(&[IngestDelta { target, rows }])?;
 txn.commit()?;
 ```
 
-- **Input.** `rows` has all columns of the table in order. Without weights, every row counts as
+- **Input.** `rows` has the columns of `IngestTarget::schema()` in order. Without weights, every row counts as
   `+1`. Equal rows are folded first, so rows that cancel out have no effect. As in the CDC log,
   `NULL` equals `NULL` and `-0.0` differs from `+0.0`.
-- **Targets.** Permanent tables. Views and temporary tables are not supported. A call can change
-  several tables, each with one delta.
+- **Targets.** Permanent tables and [some views](#views-as-targets). A call can change several
+  tables, each with one delta.
 - **Conflicts.** All conflicts are found before the first write and returned together in
   `Error::IngestConflict`. The transaction stays usable. An error during the writes makes it
   abort-only.
 - **Stale targets.** `ADD COLUMN`, a rename and a created or dropped index invalidate an
-  `IngestTarget`. The call fails with `Error::IngestTargetInvalid`. Resolve the target again.
+  `IngestTarget`. For a view, so do a created or dropped trigger and dropping the view. The call
+  fails with `Error::IngestTargetInvalid`. Resolve the target again.
 - **Updates.** A retraction and an insertion with the same primary key become an update in place if
   no other uniquely indexed column changes. Otherwise the row is deleted and inserted. Rows can
   therefore swap unique values within one call.
@@ -348,6 +349,53 @@ table. **Create an index on a selective column** of large tables without a prima
 have to be unique. If too many rows share a key, the call gives up on the index and scans. Run
 `VACUUM` on tables whose keys are often deleted and inserted again, because indexes keep the entries
 of deleted rows until then.
+
+#### Views as targets
+
+An application that shows a view can send its edits as rows of that view:
+
+```rust
+// CREATE TABLE products (id BIGINT PRIMARY KEY, name VARCHAR NOT NULL, price BIGINT NOT NULL,
+//                        cost BIGINT NOT NULL DEFAULT 0, listed BOOLEAN NOT NULL DEFAULT TRUE);
+// CREATE MATERIALIZED VIEW catalog AS SELECT id, name, price FROM products WHERE listed;
+let target = db.ingest_target("catalog")?;
+// -1 (1, 'Pen', 20)
+// +1 (1, 'Pen', 25)
+txn.apply_zset(&[IngestDelta { target, rows }])?;
+```
+
+This sets the price of product 1. `cost` keeps its value although the view does not show it.
+
+`Database::ingest_target` accepts an ordinary or materialized view if all of these hold. Otherwise
+it fails with the reason.
+
+- The view is a projection and filter of one table, directly or through other views. These are the
+  [views that SQL can write to](SQL.md#writes-through-ordinary-views). SQL statements still cannot
+  write to a materialized view.
+- No view on the way to the table has an `INSTEAD OF` trigger.
+- The view shows what identifies a row: the primary key, all columns of a unique index over
+  `NOT NULL` columns, or every column of the table.
+
+| Rows in the delta | Effect on the table |
+| --- | --- |
+| Retraction and insertion with the same key | The row is updated. Hidden columns keep their values. |
+| Insertion only | A new row. Hidden columns get their defaults. |
+| Retraction only | The row is deleted. |
+| Retraction and insertion with another key | The row is deleted and a new one inserted. **Hidden columns lose their values and get their defaults.** |
+
+In the last case, the delta does not say that both rows are the same product. In the example,
+changing `id` from 1 to 2 sets `cost` to 0. To keep hidden values, change the key in the table.
+
+- **The view must show each new row as it was sent.** A row that the filter excludes, or whose
+  computed column has another value than its expression, fails with `Error::IngestRejected`. If two
+  columns of the view show the same column of the table, neither can be changed.
+- **Conflicts** report rows as the view shows them. `KeyExists` without a `current` row means that
+  the key belongs to a row the view hides.
+- **Lagging views.** The delta is compared with the table, not with the stored view. An edit of an
+  outdated row of a `REFRESH ASYNC` view is a conflict, never a wrong write.
+- **Errors of the commit.** A materialized view can refuse a commit, for example with
+  `Error::LateEvent`. The caller gets this error unchanged.
+- **TTL.** Applying a delta counts as a use of the view. `ingest_target` alone does not.
 
 ### Applying each batch once ([ingest/stream.rs](../src/ingest/stream.rs))
 
@@ -388,6 +436,44 @@ for batch in batches_after(seq) {
   `CommitOutcomeUnknown` the stream is unusable: reopen the database and read `position`.
 - **Durability.** With `sync_on_commit: false`, a power loss can undo a batch that was reported as
   applied. Rows and number are lost together, so continue from `position`.
+
+### Keeping a local copy of a view in sync
+
+An application can follow a view through its feed and edit it through an ingest stream. fdb does not
+contain this client, but the tests have a complete one in
+[view_client.rs](../tests/support/view_client.rs). It keeps two things:
+
+- `confirmed`: the view as the feed delivered it, up to commit `through`
+- `pending`: its own edits in order, each with a number, a delta and later its `commit_ts`
+
+It displays `confirmed` plus the deltas in `pending`. An edit is therefore visible at once.
+
+1. **Start.** Call `open_view_cdc_reader_with_snapshot`, or create a
+   [durable view slot](CDC.md#durable-view-subscriptions). Both give a snapshot and a feed that
+   starts right after it.
+2. **Edit.** Append the delta to `pending` with the next number.
+3. **Push** the oldest edit that has no `commit_ts`. After `PushOutcome::Applied`, store its
+   `commit_ts` with the edit. Send the next edit only after the result of this one.
+4. **Receive** an event of the feed. In one step, add its rows to `confirmed`, set `through` to its
+   commit, and remove all edits with `commit_ts <= through`.
+5. **After `IngestConflict`,** read the feed until `through >= read_ts`. Then redo the edit against
+   `confirmed`, or ask the user, and push it with the same number. Review later edits too, since
+   they may depend on it. If the edit is given up, push an empty batch with its number.
+6. **After a lost connection,** open the stream again and read `position`. Read the feed until
+   `through >= as_of_commit_ts`. Only then remove all edits up to `last_seq`, and continue with
+   step 3.
+
+The feed delivers exactly the rows that were pushed, so removing the edit and adding the event
+cancel out. Two rules prevent an edit from being displayed twice:
+
+- **Do not process events while a push is in flight.** The application could not recognize its own
+  commit yet.
+- **Compare with `<=`.** The feed of a `REFRESH ASYNC` view without a durable slot can combine
+  several commits into one event.
+
+`CdcReader` does not report commits that leave the view unchanged. To reach a commit with it, call
+`wait_for_view_commit_ts`, then `next_batch` until it returns `None`. A slot reports such commits as
+`CdcReadEvent::Progress`.
 
 ## Arrow batch scans, cursors, and morsel parallelism
 

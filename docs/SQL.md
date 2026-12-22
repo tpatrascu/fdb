@@ -425,7 +425,7 @@ INSERT INTO contacts VALUES (7, 'Ada', '123');  -- 1 row
 - A view has at most one trigger per event. Names are unique within a view. A trigger takes precedence over the automatic write. A trigger on a view below makes the automatic write of that event through an outer view fail, so write to the inner view or give the outer one a trigger too.
 - A view with a check option, and the views below it, cannot have `INSERT` or `UPDATE` triggers.
 - Create and drop triggers outside explicit transactions. A table that an action writes cannot be dropped or renamed while the trigger exists. `DROP VIEW` drops the triggers of the view.
-- Materialized views cannot be written and cannot have triggers. They follow the table changes that a view write or a trigger makes.
+- SQL cannot write to materialized views, and they cannot have triggers. They follow the table changes that a view write or a trigger makes. From Rust, simple ones accept [Z-set deltas](RUST_API.md#views-as-targets).
 
 #### `CREATE MATERIALIZED VIEW` & `DROP MATERIALIZED VIEW`
 
@@ -1179,7 +1179,7 @@ A view with a TTL is dropped once nobody has used it for `ttl_secs` seconds. Wit
 > [!WARNING]
 > Expiry is a real `DROP MATERIALIZED VIEW`. The definition and all saved state are deleted, and cannot be brought back.
 
-- **Use** is what users do with the view: queries that read it, reads and waits from Rust, open change subscriptions, `ALTER`, and an explicit checkpoint of the view. Changes to its source tables, background work, `SHOW` and `DESCRIBE` are not use.
+- **Use** is what users do with the view: queries that read it, reads and waits from Rust, [deltas applied to it](RUST_API.md#views-as-targets), open change subscriptions, `ALTER`, and an explicit checkpoint of the view. Changes to its source tables, background work, `SHOW` and `DESCRIBE` are not use.
 - A view does not expire while a query reads it, another view reads it, or a durable CDC slot names it.
 - **Opening the database gives every view its full TTL again.** Only the TTL is saved, not the time a view has been unused. A database that is reopened more often than the TTL never deletes the view.
 

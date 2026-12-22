@@ -167,7 +167,7 @@ fn validate_definition(query: &BoundQuery) -> Result<()> {
 }
 
 /// The parser drops `LIMIT ALL`, which still makes a view read-only.
-fn has_limit_all(tokens: &[sqlparser::tokenizer::TokenWithSpan]) -> bool {
+pub(super) fn has_limit_all(tokens: &[sqlparser::tokenizer::TokenWithSpan]) -> bool {
     let sig: Vec<&Token> = tokens
         .iter()
         .map(|t| &t.token)

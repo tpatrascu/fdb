@@ -2,9 +2,9 @@
 //! all, on every access path, and its CDC feed delivers the same delta. Ingest streams apply each
 //! numbered delta once. Their crash tests are in `src/db/tests/ingest_streams.rs`.
 
+mod support;
+
 use std::collections::BTreeMap;
-use std::ops::Deref;
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -13,156 +13,11 @@ use fdb::dbsp::AbelianGroup;
 use fdb::exec::batch::rows_to_record_batch;
 use fdb::{
     ArrowZSetBatch, CdcCaptureMode, CdcConfig, CdcEntry, CdcReadEvent, CdcSubscription, ColumnDef,
-    ConflictKind, DataType, Database, DbConfig, Error, ExecBatch, IngestConfig, IngestCounts,
-    IngestDelta, IngestPosition, IngestStream, OwnedTransaction, PushOutcome, Result, RowConflict,
-    RowTuple, ScalarType, SqlResult, SqlSession, Value, ZSet, values_to_tuple,
+    ConflictKind, DataType, Error, ExecBatch, IngestConfig, IngestCounts, IngestDelta,
+    IngestPosition, IngestStream, PushOutcome, Result, RowConflict, RowTuple, ScalarType,
+    SqlResult, SqlSession, Value, ZSet, values_to_tuple,
 };
-
-struct TestDb {
-    dir: PathBuf,
-    db: Option<Arc<Database>>,
-}
-
-impl TestDb {
-    fn new(name: &str) -> Self {
-        Self::with_config(name, config())
-    }
-
-    fn with_config(name: &str, config: DbConfig) -> Self {
-        let dir = std::env::temp_dir().join(format!("fdb_ingest_{name}_{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        let db = Some(Arc::new(Database::open(&dir, config).unwrap()));
-        Self { dir, db }
-    }
-
-    fn reopen(&mut self) {
-        let db = Arc::into_inner(self.db.take().unwrap()).expect("database still shared");
-        let config = db.config().clone();
-        drop(db);
-        self.db = Some(Arc::new(Database::open(&self.dir, config).unwrap()));
-    }
-
-    fn sql(&self, sql: &str) {
-        SqlSession::new(Arc::clone(self))
-            .execute_batch(sql)
-            .unwrap_or_else(|e| panic!("{sql}: {e}"));
-    }
-
-    fn delta(&self, table: &str, rows: &[(Vec<Value>, i64)]) -> IngestDelta {
-        delta(self, table, rows)
-    }
-
-    /// Apply in a transaction of its own.
-    fn apply(&self, delta: &[IngestDelta]) -> Result<IngestCounts> {
-        let mut txn = self.begin_owned_txn();
-        let counts = txn.apply_zset(delta)?;
-        txn.commit()?;
-        Ok(counts)
-    }
-
-    fn rows(&self, table: &str) -> ZSet<RowTuple> {
-        rows(&self.begin_owned_txn(), table)
-    }
-}
-
-impl Deref for TestDb {
-    type Target = Arc<Database>;
-    fn deref(&self) -> &Self::Target {
-        self.db.as_ref().unwrap()
-    }
-}
-
-impl Drop for TestDb {
-    fn drop(&mut self) {
-        self.db = None;
-        if !std::thread::panicking() {
-            let _ = std::fs::remove_dir_all(&self.dir);
-        }
-    }
-}
-
-fn config() -> DbConfig {
-    DbConfig {
-        sync_on_commit: false,
-        ..DbConfig::default()
-    }
-}
-
-fn delta(db: &Database, table: &str, rows: &[(Vec<Value>, i64)]) -> IngestDelta {
-    let schema = db.table_schema(db.table_id(table).unwrap()).unwrap();
-    let values: Vec<_> = rows.iter().map(|(row, _)| row.clone()).collect();
-    let batch = rows_to_record_batch(&schema.to_arrow_schema(None, false), &values).unwrap();
-    let weights = Int64Array::from_iter_values(rows.iter().map(|(_, weight)| *weight));
-    IngestDelta {
-        target: db.ingest_target(table).unwrap(),
-        rows: ExecBatch::with_weights(batch, weights).unwrap(),
-    }
-}
-
-fn rows(txn: &OwnedTransaction, table: &str) -> ZSet<RowTuple> {
-    let id = txn.db().table_id(table).unwrap();
-    let mut rows = ZSet::new();
-    for batch in txn.scan_all_arrow(id, None).unwrap() {
-        let batch = ArrowZSetBatch::from_unweighted(batch.into_record_batch());
-        rows.add_assign(&batch.to_zset().unwrap());
-    }
-    rows
-}
-
-fn zset(rows: &[(Vec<Value>, i64)]) -> ZSet<RowTuple> {
-    ZSet::from_pairs(
-        rows.iter()
-            .map(|(row, weight)| (values_to_tuple(row), *weight)),
-    )
-}
-
-fn int(value: i64) -> Value {
-    Value::Int64(value)
-}
-
-fn text(value: &str) -> Value {
-    Value::VarChar(value.into())
-}
-
-fn ints(values: &[i64]) -> Vec<Value> {
-    values.iter().copied().map(int).collect()
-}
-
-fn conflicts(result: Result<IngestCounts>) -> Vec<RowConflict> {
-    match result {
-        Err(Error::IngestConflict { total, rows, .. }) => {
-            assert_eq!(total, rows.len());
-            rows
-        }
-        other => panic!("expected a conflict, got {other:?}"),
-    }
-}
-
-fn rejection(result: Result<IngestCounts>) -> String {
-    match result {
-        Err(Error::IngestRejected { reason, .. }) => reason,
-        other => panic!("expected a rejection, got {other:?}"),
-    }
-}
-
-fn is_stale(result: Result<IngestCounts>) -> bool {
-    matches!(result, Err(Error::IngestTargetInvalid(_)))
-}
-
-struct Rng(u64);
-
-impl Rng {
-    fn below(&mut self, n: usize) -> usize {
-        self.0 ^= self.0 >> 12;
-        self.0 ^= self.0 << 25;
-        self.0 ^= self.0 >> 27;
-        ((self.0.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 33) % n as u64) as usize
-    }
-
-    fn pick<T: Clone>(&mut self, values: &[T]) -> T {
-        values[self.below(values.len())].clone()
-    }
-}
+use support::*;
 
 /// One table shape for the random test.
 struct Shape {
@@ -812,21 +667,12 @@ fn schema_changes_invalidate_targets() {
 }
 
 #[test]
-fn only_permanent_tables_are_targets() {
+fn temporary_tables_and_unknown_names_are_no_targets() {
     let fx = TestDb::new("targets");
     let mut session = SqlSession::new(Arc::clone(&fx));
     session
-        .execute_batch(
-            "CREATE TABLE t (id BIGINT PRIMARY KEY);
-             CREATE VIEW plain AS SELECT id FROM t;
-             CREATE MATERIALIZED VIEW stored AS SELECT id FROM t;
-             CREATE TEMP TABLE own (id BIGINT)",
-        )
+        .execute("CREATE TEMP TABLE own (id BIGINT)")
         .unwrap();
-    for view in ["plain", "stored"] {
-        let err = fx.ingest_target(view).unwrap_err();
-        assert!(matches!(err, Error::IngestTargetInvalid(_)), "{err}");
-    }
     for name in ["own", "nothing"] {
         let err = fx.ingest_target(name).unwrap_err();
         assert!(matches!(err, Error::TableNotFound(_)), "{err}");
@@ -939,13 +785,6 @@ fn input_that_exceeds_the_memory_limit_fails_cleanly() {
     txn.commit().unwrap();
     assert_eq!(fx.memory_manager().used_bytes(), used);
     assert_eq!(fx.rows("t").total_weight(), 100);
-}
-
-fn query(db: &Arc<Database>, sql: &str) -> Vec<Vec<Value>> {
-    match SqlSession::new(Arc::clone(db)).execute(sql) {
-        Ok(SqlResult::Query { rows, .. }) => rows,
-        other => panic!("{sql}: {other:?}"),
-    }
 }
 
 fn applied(result: Result<PushOutcome>) -> u64 {

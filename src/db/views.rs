@@ -3,7 +3,7 @@ use crate::dbsp::checkpoint::{ViewCapture, ViewStore};
 use crate::dbsp::usage::ViewUsage;
 use crate::dbsp::view::{InMemoryPool, ParkedAsyncWorker};
 use crate::exec::IN_MEMORY_VIEW_LIMIT_RANGE;
-use crate::page::meta::{RequestedStorage, ViewStorage};
+use crate::page::meta::{RequestedStorage, ViewStorage, ViewTableBinding};
 
 /// The store of a view that is not registered yet. Its files go with it unless it is kept.
 struct DraftStore {
@@ -409,6 +409,7 @@ impl Database {
         } else {
             graph
         };
+        let table_bindings = self.view_table_bindings(&table_stamps)?;
         let meta = compute_meta(&effective_graph, &CatalogStats(self))?;
         validate_dbsp_plan(&effective_graph, &meta, self, refresh_mode)?;
         let pool = match self.resolve_storage(storage)? {
@@ -450,7 +451,7 @@ impl Database {
                 options,
                 &effective_graph,
                 &circuit,
-                &table_stamps,
+                table_bindings.clone(),
                 &view_stamps,
             )?;
             // Checking the stored form lowered another circuit.
@@ -487,6 +488,7 @@ impl Database {
                             sql_definition,
                             options,
                             direct_source_view_ids,
+                            table_bindings,
                             effective_graph,
                             circuit,
                             pool,
@@ -655,6 +657,7 @@ impl Database {
                         sql_definition,
                         options,
                         direct_source_view_ids,
+                        table_bindings,
                         effective_graph,
                         circuit,
                         pool,
@@ -769,6 +772,7 @@ impl Database {
                     sql_definition,
                     options,
                     direct_source_view_ids,
+                    table_bindings,
                     effective_graph,
                     circuit,
                     pool,
@@ -790,7 +794,7 @@ impl Database {
         options: ViewOptions,
         graph: &PlanGraph,
         circuit: &DbspCircuit,
-        tables: &BTreeMap<TableId, u32>,
+        table_bindings: Vec<ViewTableBinding>,
         views: &BTreeMap<ViewId, u64>,
     ) -> Result<DurableDraft> {
         let mut entry = self.draft_view_entry(
@@ -799,7 +803,7 @@ impl Database {
             sql_definition,
             options.refresh_mode,
             graph,
-            tables,
+            table_bindings,
             views,
         )?;
         // Plan the stored form as a reopen would, and refuse a view it could not bring back.
@@ -1308,6 +1312,7 @@ impl Database {
         sql_definition: String,
         options: ViewOptions,
         direct_source_view_ids: Vec<ViewId>,
+        table_bindings: Vec<ViewTableBinding>,
         graph: PlanGraph,
         circuit: DbspCircuit,
         pool: Option<Arc<MemoryManager>>,
@@ -1320,6 +1325,7 @@ impl Database {
             sql_definition,
             options.refresh_mode,
             direct_source_view_ids,
+            table_bindings,
             Arc::new(graph),
             circuit,
             Arc::clone(&self.memory_mgr),

@@ -181,8 +181,8 @@ impl Database {
     /// Drop view `name` once no user has used it for `ttl`. `None` keeps it until it is
     /// dropped by hand, which is the default.
     ///
-    /// Reads, open subscriptions, durable slots and `ALTER` count as use. Changes to the source
-    /// tables do not. A view that another view reads does not expire. The expiry is a real
+    /// Reads, deltas applied to the view, open subscriptions, durable slots and `ALTER` count as
+    /// use. Changes to the source tables do not. A view that another view reads does not expire. The expiry is a real
     /// drop: **the definition and all saved state are deleted**. A reopened database gives
     /// every view its full TTL again.
     pub fn set_view_ttl(&self, name: &str, ttl: Option<Duration>) -> Result<()> {
