@@ -1,7 +1,7 @@
 # Specification for Z-set ingestion
 
 **Status** — Proposed V1 extension, based on `3f28237`. Milestones M1 to
-M4 and the initial copy of M5 are implemented, see the
+M5 are implemented, see the
 [results](../plans/zset_ingestion_results.md).
 
 **Scope** — Apply signed Z-set deltas to the database as ordinary transactions.
@@ -412,7 +412,7 @@ impl Database {
     ) -> Result<Subscription>;
     /// Keep or drop the tables. Returns the slot if it is left on the source.
     pub fn drop_subscription(&self, name: &str, tables: OnDrop) -> Result<Option<AbandonedSlot>>;
-    pub fn list_subscriptions(&self) -> Vec<SubscriptionStatus>;
+    pub fn list_subscriptions(&self) -> Result<Vec<SubscriptionStatus>>;
     pub fn wait_for_source_commit(&self, name: &str, ts: u64, timeout: Option<Duration>) -> Result<bool>;
 }
 
@@ -436,7 +436,7 @@ impl Subscription {
     /// Apply at most one source event on the calling thread.
     pub fn step(&mut self, timeout: Duration) -> Result<StepOutcome>;
     /// Run `step` on a background thread until stopped or the database closes.
-    pub fn spawn(self) -> SubscriptionWorker;
+    pub fn spawn(self) -> Result<SubscriptionWorker>;
 }
 ```
 
@@ -542,7 +542,9 @@ the source.
 Acknowledge only after the position is durable locally, and sync the WAL first
 if `sync_on_commit` is off. A slot accepts only the latest delivered boundary,
 so acknowledge before requesting the next event, at most once per second and
-when idle. Store `Progress` as a position too before acknowledging it.
+when idle. If only `Progress` arrived, acknowledge every 5 seconds at most:
+storing it is a local commit, and two databases that follow each other would
+otherwise answer each other's commits without end. Store `Progress` as a position too before acknowledging it.
 Otherwise the check in ZI-31 would report a gap.
 
 **ZI-30. DDL.** Apply schema events through the existing DDL functions.
@@ -614,7 +616,7 @@ Constraint, memory and storage errors keep their existing types.
 `IngestFrameCorrupt` reports a malformed frame.
 
 `SubscriptionStatus` contains the state (`Bootstrapping`, `Detached`, `Running`,
-`Retrying` or `Halted`), position, latest known source commit, applied commits
+`Retrying`, `Halted` or `Dropping`), position, latest known source commit, applied commits
 and rows, the time of the last apply and the last error. `SHOW SUBSCRIPTIONS`
 and `SHOW INGEST STREAMS` expose the same data in SQL.
 

@@ -72,6 +72,10 @@ impl Database {
             .cloned()
     }
 
+    pub(crate) fn subscriptions(&self) -> Vec<SubscriptionEntry> {
+        self.catalog.read().unwrap().subscriptions.clone()
+    }
+
     pub(crate) fn subscription_by_id(&self, id: SubscriptionId) -> Option<SubscriptionEntry> {
         let catalog = self.catalog.read().unwrap();
         catalog.subscriptions.iter().find(|s| s.id == id).cloned()

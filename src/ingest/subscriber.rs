@@ -11,14 +11,15 @@
 //! 6. Tell the source that the snapshot is complete.
 //!
 //! After a crash before step 5, attaching starts again at step 3. After a later one, it repeats
-//! step 6.
+//! step 6. `follow.rs` continues from there.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::sync::{Arc, Mutex, MutexGuard, TryLockError, Weak};
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
+use super::follow::{Follower, Subscription, position_name};
 use super::frame::RelationShape;
 use super::positions::retry_conflicts;
-use super::source::{ReplicationSource, SnapshotEvent, add_weights};
+use super::source::{ReplicationSource, SnapshotEvent, SourceIdentity, add_weights};
 use super::subscription::{
     RelationId, RelationMapping, ReplicationScope, SubscriptionEntry, SubscriptionState,
 };
@@ -34,8 +35,6 @@ const LOAD_ROWS: usize = 16 * 1024;
 const LOAD_BYTES: usize = 8 * 1024 * 1024;
 /// Rows that are converted at a time.
 const CHUNK_ROWS: usize = 1024;
-
-type Source = Box<dyn ReplicationSource>;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SubscriptionOptions {
@@ -72,55 +71,6 @@ pub struct AbandonedSlot {
     pub generation: u64,
     /// Why the source did not drop it, `None` if no source was attached.
     pub error: Option<Error>,
-}
-
-/// A subscription with its source. Only one can exist per subscription.
-pub struct Subscription {
-    db: Arc<Database>,
-    id: SubscriptionId,
-    name: String,
-    _attachment: Arc<Attachment>,
-}
-
-impl Subscription {
-    pub fn name(&self) -> &str {
-        &self.name
-    }
-
-    /// The stored state, `None` if the subscription was dropped.
-    pub fn entry(&self) -> Option<SubscriptionEntry> {
-        self.db.subscription_by_id(self.id)
-    }
-}
-
-/// The source of a subscription, `None` once it was dropped. Locked while anything uses it.
-#[derive(Default)]
-struct Attachment {
-    source: Mutex<Option<Source>>,
-}
-
-impl Attachment {
-    fn lock(&self) -> MutexGuard<'_, Option<Source>> {
-        self.source.lock().unwrap_or_else(|e| e.into_inner())
-    }
-}
-
-/// The attached subscriptions of a database.
-#[derive(Default)]
-pub(crate) struct Attachments(Mutex<HashMap<SubscriptionId, Weak<Attachment>>>);
-
-impl Attachments {
-    /// The attachment of a subscription and whether this call created it.
-    fn get(&self, id: SubscriptionId) -> (Arc<Attachment>, bool) {
-        let mut map = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        map.retain(|_, attachment| attachment.strong_count() > 0);
-        if let Some(attachment) = map.get(&id).and_then(Weak::upgrade) {
-            return (attachment, false);
-        }
-        let attachment = Arc::<Attachment>::default();
-        map.insert(id, Arc::downgrade(&attachment));
-        (attachment, true)
-    }
 }
 
 fn invalid(what: impl Into<String>) -> Error {
@@ -209,7 +159,11 @@ impl Database {
                 self.check_name_free(&format!("{name_prefix}{name}"))?;
             }
         }
-        let (source_id, upstream_ids) = self.check_source(source.as_mut(), &scope)?;
+        let SourceIdentity {
+            database_id: source_id,
+            upstream_ids,
+            ..
+        } = self.check_source(source.as_mut(), &scope)?;
         let id = self.take_subscription_id()?;
         let slot_name = format!("fdb_{}_{}", self.database_id(), id.0);
         if source.slot_state(&slot_name)?.is_some() {
@@ -237,23 +191,38 @@ impl Database {
             });
             Ok(())
         });
-        if let Err(error) = stored.and_then(|()| self.bootstrap(id, source.as_mut())) {
+        let followed = stored.and_then(|()| {
+            let (position, _) = self.open_position(&position_name(id))?;
+            self.bootstrap(id, source.as_mut())?;
+            let mut follower = Follower::new(self, id, name, Arc::clone(&attachment), position);
+            follower.connect(self, source.as_mut())?;
+            Ok(follower)
+        });
+        let follower = followed.inspect_err(|error| {
             // What cannot be removed now stays known, so attaching or dropping can do it.
             if let Some(entry) = self.subscription_by_id(id).filter(|e| e.is_loading()) {
                 let _ = drop_source_slot(source.as_mut(), &entry.slot_name)
                     .and_then(|()| self.drop_copies(id))
                     .and_then(|()| self.forget_subscription(id, None));
             }
-            return Err(error);
-        }
+            if self.subscription_by_id(id).is_some() {
+                self.attachments().progress(id).halt(None, error);
+            } else {
+                self.attachments().forget(id);
+            }
+        })?;
         *attached = Some(source);
         drop(attached);
-        Ok(self.attached(id, name, attachment))
+        Ok(Subscription::new(Arc::clone(self), follower))
     }
 
     /// Continue an existing subscription, for example after a restart. `source` has to be the
     /// database that the subscription was created with. If the initial copy was not complete, it
-    /// starts again.
+    /// starts again. Otherwise [`Subscription::step`] continues after the last applied commit.
+    ///
+    /// Fails if the source is another database, no longer has the changes that are missing here, or
+    /// if one of the two databases has lost commits that the other one relied on, for example
+    /// because it was restored from an old backup. Drop the subscription and create it again then.
     pub fn attach_subscription(
         self: &Arc<Self>,
         name: &str,
@@ -273,36 +242,37 @@ impl Database {
                 "'{name}' is partly dropped, drop it again to finish"
             )));
         }
-        let (source_id, upstream_ids) = self.check_source(source.as_mut(), &entry.scope)?;
-        if source_id != entry.source_id {
-            return Err(invalid(format!(
-                "'{name}' follows database {}, not {source_id}",
-                entry.source_id
-            )));
-        }
-        if upstream_ids != entry.upstream_ids {
-            self.change_subscriptions(None, |entries| {
-                entry_of(entries, id)?.upstream_ids = upstream_ids;
-                Ok(())
-            })?;
-        }
+        let (position, _) = self.open_position(&position_name(id))?;
+        let mut follower = Follower::new(self, id, name, Arc::clone(&attachment), position);
+        self.restart(&entry, source.as_mut())
+            .and_then(|()| follower.connect(self, source.as_mut()))
+            .inspect_err(|error| self.attachments().progress(id).halt(None, error))?;
+        *attached = Some(source);
+        drop(attached);
+        Ok(Subscription::new(Arc::clone(self), follower))
+    }
+
+    /// Repeat the initial copy if it was not complete.
+    fn restart(
+        self: &Arc<Self>,
+        entry: &SubscriptionEntry,
+        source: &mut dyn ReplicationSource,
+    ) -> Result<()> {
+        let id = entry.id;
         if entry.is_loading() {
-            drop_source_slot(source.as_mut(), &entry.slot_name)?;
+            self.check_same_source(entry, source)?;
+            drop_source_slot(source, &entry.slot_name)?;
             self.drop_copies(id)?;
-            if let Err(error) = self.bootstrap(id, source.as_mut()) {
+            if let Err(error) = self.bootstrap(id, source) {
                 if self.subscription_by_id(id).is_some_and(|e| e.is_loading()) {
                     // The next attempt cannot use the slot. Until then it would hold back the log
                     // of the source.
-                    let _ = drop_source_slot(source.as_mut(), &entry.slot_name);
+                    let _ = drop_source_slot(source, &entry.slot_name);
                 }
                 return Err(error);
             }
-        } else {
-            self.follow(&entry, source.as_mut())?;
         }
-        *attached = Some(source);
-        drop(attached);
-        Ok(self.attached(id, name, attachment))
+        Ok(())
     }
 
     /// End a subscription. Its slot on the source is dropped if a source is attached. Otherwise,
@@ -316,16 +286,13 @@ impl Database {
         let id = self.subscription(name).ok_or_else(not_found)?.id;
         // Without a source this creates an empty attachment, which keeps others from attaching.
         let (attachment, _) = self.attachments().get(id);
-        let mut source = match attachment.source.try_lock() {
-            Ok(source) => source,
-            Err(TryLockError::Poisoned(e)) => e.into_inner(),
+        let mut source = match attachment.try_lock() {
+            Some(source) => source,
             // The initial copy can take long. It cannot be interrupted here.
-            Err(TryLockError::WouldBlock)
-                if self.subscription_by_id(id).is_some_and(|e| e.is_loading()) =>
-            {
+            None if self.subscription_by_id(id).is_some_and(|e| e.is_loading()) => {
                 return Err(Error::SubscriptionNotReady(name.into()));
             }
-            Err(TryLockError::WouldBlock) => attachment.lock(),
+            None => attachment.lock_next(),
         };
         let entry = self.subscription_by_id(id).ok_or_else(not_found)?;
         match (tables, entry.state) {
@@ -358,6 +325,7 @@ impl Database {
         };
         self.forget_subscription(id, (tables == OnDrop::Keep).then_some(id))?;
         *source = None;
+        self.attachments().forget(id);
         Ok(error.map(|error| AbandonedSlot {
             source_id: entry.source_id,
             slot_name: entry.slot_name,
@@ -366,26 +334,12 @@ impl Database {
         }))
     }
 
-    fn attached(
-        self: &Arc<Self>,
-        id: SubscriptionId,
-        name: &str,
-        attachment: Arc<Attachment>,
-    ) -> Subscription {
-        Subscription {
-            db: Arc::clone(self),
-            id,
-            name: name.into(),
-            _attachment: attachment,
-        }
-    }
-
-    /// The ID of a source and of all databases it follows, if this database may follow it.
+    /// The identity of a source, if this database may follow it. The upstream IDs are ascending.
     fn check_source(
         &self,
         source: &mut dyn ReplicationSource,
         scope: &ReplicationScope,
-    ) -> Result<(DatabaseId, Vec<DatabaseId>)> {
+    ) -> Result<SourceIdentity> {
         let identity = source.identity()?;
         let own = self.database_id();
         if identity.database_id == own {
@@ -400,10 +354,35 @@ impl Database {
             ));
         }
         let upstream: BTreeSet<_> = identity.upstream_ids.into_iter().collect();
-        Ok((identity.database_id, upstream.into_iter().collect()))
+        Ok(SourceIdentity {
+            upstream_ids: upstream.into_iter().collect(),
+            ..identity
+        })
     }
 
-    /// Steps 3 to 6 of the initial copy. There must be no slot and no tables yet.
+    /// Check that a subscription can still follow `source`. Returns the latest commit there.
+    pub(super) fn check_same_source(
+        &self,
+        entry: &SubscriptionEntry,
+        source: &mut dyn ReplicationSource,
+    ) -> Result<u64> {
+        let identity = self.check_source(source, &entry.scope)?;
+        if identity.database_id != entry.source_id {
+            return Err(invalid(format!(
+                "'{}' follows database {}, not {}",
+                entry.name, entry.source_id, identity.database_id
+            )));
+        }
+        if identity.upstream_ids != entry.upstream_ids {
+            self.change_subscriptions(None, |entries| {
+                entry_of(entries, entry.id)?.upstream_ids = identity.upstream_ids;
+                Ok(())
+            })?;
+        }
+        Ok(identity.latest_commit_ts)
+    }
+
+    /// Steps 3 to 5 of the initial copy. There must be no slot and no tables yet.
     fn bootstrap(
         self: &Arc<Self>,
         id: SubscriptionId,
@@ -433,23 +412,9 @@ impl Database {
         }
         stored?;
         match entry {
-            Some(entry) => self.follow(&entry, source),
+            Some(_) => Ok(()),
             None => Err(invalid("it was dropped meanwhile")),
         }
-    }
-
-    /// Continue the slot of a complete copy, whether the source knows that it is complete or not.
-    fn follow(&self, entry: &SubscriptionEntry, source: &mut dyn ReplicationSource) -> Result<()> {
-        let slot = &entry.slot_name;
-        if source
-            .slot_state(slot)?
-            .is_some_and(|state| state.bootstrap_pending)
-        {
-            // If storing the state failed halfway, it may not be durable yet.
-            self.sync_wal()?;
-            source.complete_snapshot(slot, entry.slot_generation)?;
-        }
-        source.resume(slot, entry.slot_generation)
     }
 
     fn drop_copies(&self, id: SubscriptionId) -> Result<()> {
@@ -471,7 +436,12 @@ impl Database {
         self.change_subscriptions(released, |entries| {
             entries.retain(|entry| entry.id != id);
             Ok(())
-        })
+        })?;
+        // After the entry, so that a crash cannot leave a subscription without its position. IDs
+        // are not used again, so a position that stays behind only takes up space until the next
+        // subscription is dropped.
+        let _ = self.drop_unused_positions();
+        Ok(())
     }
 }
 

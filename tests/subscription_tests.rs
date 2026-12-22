@@ -19,7 +19,7 @@ use fdb::{
     SourceEvent, SqlSession, Subscription, SubscriptionOptions, SubscriptionState, TableId, Value,
     ZSet,
 };
-use support::source::{FramedSource, HookedSource};
+use support::source::*;
 use support::*;
 
 const TABLES: &str = "CREATE TABLE a (id BIGINT PRIMARY KEY, name VARCHAR);
@@ -27,27 +27,6 @@ const TABLES: &str = "CREATE TABLE a (id BIGINT PRIMARY KEY, name VARCHAR);
     CREATE TABLE empty (k VARCHAR NOT NULL, l BIGINT NOT NULL, PRIMARY KEY (l, k));
     INSERT INTO a VALUES (1, 'one'), (2, NULL), (3, 'three');
     INSERT INTO b VALUES (1, 0.5), (1, 0.5), (2, NULL);";
-
-fn framed(db: &Arc<Database>) -> Box<dyn ReplicationSource> {
-    Box::new(FramedSource::new(db, 1 << 16))
-}
-
-fn all() -> SubscriptionOptions {
-    SubscriptionOptions::new(ReplicationScope::AllTables)
-}
-
-fn only(tables: &[&str]) -> SubscriptionOptions {
-    let tables = tables.iter().map(|&name| (name.into(), None)).collect();
-    SubscriptionOptions::new(ReplicationScope::Tables(tables))
-}
-
-fn view(name: &str, predicate: Option<&str>, key: &[&str]) -> SubscriptionOptions {
-    SubscriptionOptions::new(ReplicationScope::View {
-        name: name.into(),
-        predicate: predicate.map(Into::into),
-        key: key.iter().map(|&name| name.into()).collect(),
-    })
-}
 
 fn run(db: &Arc<Database>, sql: &str) -> Result<()> {
     SqlSession::new(Arc::clone(db)).execute_batch(sql).map(drop)
@@ -57,13 +36,6 @@ fn sorted_tables(db: &Database) -> Vec<String> {
     let mut tables = db.list_tables();
     tables.sort();
     tables
-}
-
-fn assert_same(source: &TestDb, replica: &TestDb, tables: &[&str], when: &str) {
-    for table in tables {
-        let (left, right) = (source.rows(table), replica.rows(table));
-        assert_eq!(left, right, "{table} {when}");
-    }
 }
 
 /// The only slot of `source` belongs to subscription `name` of `replica` and is in use.
@@ -1271,7 +1243,7 @@ fn a_database_delivers_every_later_change_until_it_is_acknowledged() {
         ("view", view_scope),
     ] {
         let is_view = slot == "view";
-        let mut source = FramedSource::new(&db, 1 << 16);
+        let mut source = FramedSource::new(&db, 1 << 20);
         source.snapshot(slot, &scope, &mut |_| Ok(())).unwrap();
         let state = source.slot_state(slot).unwrap().unwrap();
         assert!(state.bootstrap_pending && !state.expired);

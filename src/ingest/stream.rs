@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use super::IngestDelta;
-use super::positions::{Position, PositionValue};
+use super::positions::{Position, PositionValue, SUBSCRIPTION_PREFIX};
 use crate::db::Database;
 use crate::error::{Error, Result};
 
@@ -91,6 +91,11 @@ impl Database {
     /// # Ok::<(), fdb::Error>(())
     /// ```
     pub fn open_ingest_stream(self: &Arc<Self>, name: &str) -> Result<IngestStream> {
+        if name.starts_with(SUBSCRIPTION_PREFIX) {
+            return Err(Error::Unsupported(
+                "a stream name must not start with a NUL character".into(),
+            ));
+        }
         let (position, epoch) = self.open_position(name)?;
         Ok(IngestStream {
             db: Arc::clone(self),
@@ -103,12 +108,15 @@ impl Database {
     /// Forget a stream and its position. Returns `false` if it does not exist. A stream that is
     /// opened with this name later starts at number 1 again.
     pub fn drop_ingest_stream(&self, name: &str) -> Result<bool> {
+        if name.starts_with(SUBSCRIPTION_PREFIX) {
+            return Ok(false);
+        }
         self.drop_position(name)
     }
 
     /// All ingest streams, ordered by name.
     pub fn list_ingest_streams(&self) -> Result<Vec<IngestStreamInfo>> {
-        let positions = self.list_positions()?;
+        let positions = self.list_positions(|name| !name.starts_with(SUBSCRIPTION_PREFIX))?;
         Ok(positions
             .into_iter()
             .map(|(name, value)| IngestStreamInfo {

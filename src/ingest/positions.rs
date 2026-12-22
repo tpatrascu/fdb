@@ -3,6 +3,8 @@
 //! A position says how far a numbered input was applied. It commits in the same transaction as the
 //! rows of that input, so after a crash both exist or neither does.
 //!
+//! Ingest streams and subscriptions share the names, see [`SUBSCRIPTION_PREFIX`].
+//!
 //! The positions are the rows of [`TableId::POSITIONS`], a system table that is created on first
 //! use. It has no index: only `VACUUM` removes dead index entries, so each change of a position
 //! would be slower than the one before. Instead, the table is read once and [`Positions`] keeps
@@ -25,6 +27,8 @@ use crate::types::{ColumnDef, DataType, RowId, TableId, TableSchema, Value};
 const CHANGES_PER_VACUUM: u64 = 100_000;
 /// Longest name in bytes. Every page size stores a value of this length without overflow pages.
 const MAX_NAME_LEN: usize = 255;
+/// The names of the positions of subscriptions start with this, the names of streams must not.
+pub(super) const SUBSCRIPTION_PREFIX: char = '\0';
 /// How often [`retry_conflicts`] tries again.
 const MAX_RETRIES: u32 = 8;
 
@@ -301,12 +305,27 @@ impl Database {
         Ok(true)
     }
 
-    /// All positions, ordered by name.
-    pub(crate) fn list_positions(&self) -> Result<Vec<(String, PositionValue)>> {
+    /// The value of the position `name`, or `None` if it does not exist.
+    pub(crate) fn position_value(&self, name: &str) -> Result<Option<PositionValue>> {
+        let mut by_name = lock(&self.positions().by_name);
+        match self.load_positions(&mut by_name)?.get(name) {
+            Some(position) => position.get(),
+            None => Ok(None),
+        }
+    }
+
+    /// The positions whose names `select` accepts, ordered by name. Waits for a change of one of
+    /// them that is in progress, but not for others.
+    pub(crate) fn list_positions(
+        &self,
+        select: impl Fn(&str) -> bool,
+    ) -> Result<Vec<(String, PositionValue)>> {
         let mut by_name = lock(&self.positions().by_name);
         let mut positions = Vec::new();
         for (name, position) in self.load_positions(&mut by_name)? {
-            if let Some(value) = position.get()? {
+            if select(name)
+                && let Some(value) = position.get()?
+            {
                 positions.push((name.clone(), value));
             }
         }

@@ -12,10 +12,11 @@
 //! and commits that one database copies from another.
 //!
 //! A subscription copies tables of another database. `source.rs` is what it needs from that
-//! database, `subscriber.rs` creates, continues and drops subscriptions, and `subscription.rs` is
-//! their catalog entry.
+//! database, `subscriber.rs` creates, continues and drops subscriptions, `follow.rs` applies the
+//! later commits of the source, and `subscription.rs` is their catalog entry.
 
 mod apply;
+pub(crate) mod follow;
 mod frame;
 mod locate;
 pub(crate) mod positions;
@@ -25,6 +26,9 @@ pub(crate) mod subscriber;
 pub(crate) mod subscription;
 mod view;
 
+pub use follow::{
+    StepOutcome, Subscription, SubscriptionActivity, SubscriptionStatus, SubscriptionWorker,
+};
 pub use frame::{
     CommitPart, FRAME_HEADER_LEN, Frame, FrameDecoder, FrameEntry, PushBatch, PushDelta,
     RelationShape, encode_commit, encode_snapshot_rows, frame_len,
@@ -33,7 +37,7 @@ pub use source::{
     DatabaseSource, ReplicationSource, SnapshotEvent, SourceEvent, SourceIdentity, SourceSlotState,
 };
 pub use stream::{IngestPosition, IngestStream, IngestStreamInfo, PushOutcome};
-pub use subscriber::{AbandonedSlot, OnDrop, Subscription, SubscriptionOptions};
+pub use subscriber::{AbandonedSlot, OnDrop, SubscriptionOptions};
 pub use subscription::{
     RelationId, RelationMapping, ReplicationScope, SubscriptionEntry, SubscriptionState,
 };
@@ -47,6 +51,7 @@ use crate::db::{Database, OwnedTransaction};
 use crate::error::{Error, Result};
 use crate::exec::ExecBatch;
 use crate::types::{IndexDef, IndexId, RowTuple, TableId, TableSchema};
+use apply::TargetRows;
 use view::{ResolvedView, ViewTarget};
 
 /// Conflicts that [`Error::IngestConflict`] describes in detail. It counts all of them.
@@ -197,34 +202,44 @@ impl Database {
     /// `NOT NULL` columns, or every column of the table. Fails with
     /// [`Error::IngestTargetInvalid`] and the reason otherwise.
     pub fn ingest_target(&self, relation: &str) -> Result<IngestTarget> {
-        let (table, indexes, schema, view) = match self.table_id(relation) {
-            Ok(table_id) => {
-                let table = self.table_schema(table_id)?;
-                let schema = table.to_arrow_schema(None, false);
-                (table, self.list_indexes(table_id)?, schema, None)
-            }
+        let ResolvedView {
+            target,
+            columns,
+            table,
+            indexes,
+        } = match self.table_id(relation) {
+            Ok(table_id) => return self.table_target(table_id),
             Err(not_found @ Error::TableNotFound(_)) => {
                 let Some(resolved) = ViewTarget::resolve(self, relation)? else {
                     return Err(not_found);
                 };
-                let ResolvedView {
-                    target,
-                    columns,
-                    table,
-                    indexes,
-                } = resolved;
-                (table, indexes, columns, Some(Arc::new(target)))
+                resolved
             }
             Err(err) => return Err(err),
         };
         Ok(IngestTarget {
             relation: relation.into(),
-            schema,
+            schema: columns,
             table_id: table.table_id,
             schema_version: table.version,
             table: table.name,
             index_ids: indexes.iter().map(|index| index.index_id).collect(),
-            view,
+            view: Some(Arc::new(target)),
+        })
+    }
+
+    /// A permanent table as a target.
+    fn table_target(&self, table_id: TableId) -> Result<IngestTarget> {
+        let table = self.table_schema(table_id)?;
+        let indexes = self.list_indexes(table_id)?;
+        Ok(IngestTarget {
+            relation: table.name.clone(),
+            schema: table.to_arrow_schema(None, false),
+            table_id,
+            schema_version: table.version,
+            table: table.name,
+            index_ids: indexes.iter().map(|index| index.index_id).collect(),
+            view: None,
         })
     }
 }
@@ -277,6 +292,13 @@ impl OwnedTransaction {
     /// ```
     pub fn apply_zset(&mut self, delta: &[IngestDelta]) -> Result<IngestCounts> {
         self.ensure_active()?;
-        self.write_statement(|txn| apply::apply(txn, delta))
+        let delta: Vec<_> = delta
+            .iter()
+            .map(|delta| TargetRows {
+                target: &delta.target,
+                batches: std::slice::from_ref(&delta.rows),
+            })
+            .collect();
+        self.write_statement(|txn| apply::apply(txn, &delta))
     }
 }

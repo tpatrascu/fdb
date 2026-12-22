@@ -8,7 +8,7 @@ use arrow_schema::{Field, Schema as ArrowSchema, SchemaRef};
 
 use super::locate::{Located, locate};
 use super::view::{ViewTarget, translate};
-use super::{ConflictKind, IngestCounts, IngestDelta, MAX_REPORTED_CONFLICTS, RowConflict};
+use super::{ConflictKind, IngestCounts, IngestTarget, MAX_REPORTED_CONFLICTS, RowConflict};
 use crate::cdc::fold_weighted_rows;
 use crate::db::{Database, OwnedTransaction};
 use crate::error::{Error, Result};
@@ -25,6 +25,12 @@ use crate::types::{
 pub(super) const CHUNK_ROWS: usize = 1024;
 /// Approximate bytes a stored row or key needs in a map besides its own contents.
 pub(super) const ENTRY_BYTES: usize = 64;
+
+/// The changes for one target, which may be split over several batches.
+pub(super) struct TargetRows<'a> {
+    pub(super) target: &'a IngestTarget,
+    pub(super) batches: &'a [ExecBatch],
+}
 
 /// A folded delta for one table and how it will be written.
 ///
@@ -227,7 +233,7 @@ impl Conflicts {
     }
 }
 
-pub(super) fn apply(txn: &mut OwnedTransaction, delta: &[IngestDelta]) -> Result<IngestCounts> {
+pub(super) fn apply(txn: &mut OwnedTransaction, delta: &[TargetRows<'_>]) -> Result<IngestCounts> {
     let manager = Arc::clone(txn.db().memory_manager());
     let mut memory = manager.reserve("ingest", None);
     let result = crate::stack::charging(Some(manager), || apply_checked(txn, delta, &mut memory));
@@ -253,7 +259,7 @@ pub(super) fn apply(txn: &mut OwnedTransaction, delta: &[IngestDelta]) -> Result
 
 fn apply_checked(
     txn: &mut OwnedTransaction,
-    delta: &[IngestDelta],
+    delta: &[TargetRows<'_>],
     memory: &mut MemoryReservation,
 ) -> Result<IngestCounts> {
     for delta in delta {
@@ -302,7 +308,7 @@ fn apply_checked(
 /// Fold and check the input without reading any row from storage.
 fn fold_input(
     db: &Database,
-    delta: &[IngestDelta],
+    delta: &[TargetRows<'_>],
     memory: &mut MemoryReservation,
 ) -> Result<Vec<TableDelta>> {
     let limit = match db.config().ingest.max_rows_per_txn {
@@ -312,7 +318,7 @@ fn fold_input(
     let mut total = 0u64;
     let mut seen = HashSet::new();
     let mut tables = Vec::with_capacity(delta.len());
-    for IngestDelta { target, rows } in delta {
+    for TargetRows { target, batches } in delta {
         let (schema, indexes) = target.check(db)?;
         let relation = target.relation();
         if !seen.insert(target.table_id) {
@@ -321,10 +327,13 @@ fn fold_input(
                 format!("the call has two deltas for table '{}'", schema.name),
             ));
         }
-        check_shape(relation, &target.schema, rows)?;
+        for rows in *batches {
+            check_shape(relation, &target.schema, rows)?;
+        }
+        let checked = target.view.is_none().then_some(&schema);
 
         let folded = fold_weighted_rows(
-            input_rows(target.view.is_none().then_some(&schema), rows),
+            batches.iter().flat_map(|rows| input_rows(checked, rows)),
             |row| {
                 let bytes = ENTRY_BYTES + row_bytes(row.iter().map(|value| &value.0));
                 memory.try_grow(bytes).map(|_| ())
@@ -541,6 +550,9 @@ pub(super) fn table_delta(
     let schema = schema.to_arrow_schema(None, false);
     let batch = crate::exec::batch::rows_to_record_batch(&schema, &rows).unwrap();
     let rows = ExecBatch::with_weights(batch, weights.into()).unwrap();
-    let delta = [IngestDelta { target, rows }];
+    let delta = [TargetRows {
+        target: &target,
+        batches: &[rows],
+    }];
     fold_input(db, &delta, memory).unwrap().remove(0)
 }

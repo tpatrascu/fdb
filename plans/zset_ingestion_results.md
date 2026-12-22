@@ -1,10 +1,10 @@
 # Z-set ingestion — implementation results
 
-- **Snapshot** — 2026-12-22. Z1 is commit `11333a1`, Z2 is `16df024`, Z3 is `d5911a5`, Z4 is `ed41fa5`, Z5 is the working tree based on it
+- **Snapshot** — 2026-12-22. Z1 is commit `11333a1`, Z2 is `16df024`, Z3 is `d5911a5`, Z4 is `ed41fa5`, Z5 is `5865624`, Z6 is the working tree based on it
 - **Specification** — [Z-set ingestion](../specs/zset_ingestion.md)
 - **Plan** — [Phases Z1–Z8](zset_ingestion_plan.md)
 
-**Current status.** Z1 to Z5 are implemented. Z6–Z8 are open.
+**Current status.** Z1 to Z6 are implemented. Z7 and Z8 are open.
 
 ## 1. Z1 — Apply a delta to base tables
 
@@ -233,7 +233,7 @@ The hex dump of a CDC frame lacked the field `wall_time_ms`. It was captured aga
 
 ## 13. Z5 — Subscriptions, read-only copies and the initial copy
 
-A subscription now copies tables or a view of another database, and only it may change the copies. **It does not apply later changes yet.** That is Z6. Until then its slot keeps the change log of the source up to the retention limits.
+A subscription now copies tables or a view of another database, and only it may change the copies. Later changes follow in Z6.
 
 | Step | Place |
 | --- | --- |
@@ -283,3 +283,57 @@ The catalog has a new subscription state. The layout and the version of all form
 - **Full catalog page.** An 8 KiB catalog page is filled with tables, which are then dropped one at a time. Every attempt must fail with `PageFull` and leave nothing on either side, until one succeeds.
 - **Wrong snapshots.** 19 kinds are refused and leave nothing behind.
 - **Changed test.** The test that owners survive every catalog change used local DDL on owned tables, which is now refused. It checks the refusal and changes other tables instead.
+
+## 15. Z6 — Following the source
+
+A subscription now applies the later commits of its source, one local commit for each. **Changes of the schema are not replicated yet.** They halt the subscription until Z7.
+
+| Step | Place |
+| --- | --- |
+| `step`, `spawn`, acknowledgements, checks on attach, status | [`ingest/follow.rs`](../src/ingest/follow.rs) |
+| Deltas in several batches | `TargetRows` in [`ingest/apply.rs`](../src/ingest/apply.rs) |
+| Positions of subscriptions | [`ingest/positions.rs`](../src/ingest/positions.rs), in the same table as those of streams |
+| `SHOW SUBSCRIPTIONS` | [`sql/`](../src/sql/executor.rs) |
+
+No persisted layout changed. The table of positions has rows for subscriptions now, whose names start with a NUL character. Streams cannot use such names.
+
+### Different from the plan
+
+- **Progress is acknowledged every 5 seconds at most,** not every second. Storing it is a local commit. Two databases that follow each other would answer each other's commits without end.
+- **Progress is stored only right before it is acknowledged.** `position` in the status and `wait_for_source_commit` count it at once.
+- **A worker acknowledges when it is stopped.** Without this, workers that ran for less than a second never acknowledged anything, and each new one had to skip all earlier commits again. The concurrency test found this.
+- **Signatures.** `list_subscriptions` and `spawn` return a `Result`. The first may have to read the table of positions, the second can fail to start a thread.
+- **`Retrying`** is not a state yet. Every error halts, and the next step or attachment tries the same commit again. Z7 adds the delays.
+- **`Dropping`** is shown as a state, since the catalog has it since Z5.
+
+### Details the specification leaves open
+
+- **After an error,** the next step connects again and repeats the checks of ZI-31.
+- **`CommittedWithDegradedCdc`** counts as applied. The message is in `last_error` until the next applied commit.
+- **Untrusted changes.** Parts out of order, unknown relations, another schema version and another number of columns are refused.
+- **Waiting.** `wait_for_source_commit` fails if the subscription is halted or dropped. While no source is attached, it keeps waiting.
+- **Workers.** Dropping the handle stops the thread. One wait for the source takes at most 100 ms, so stopping, dropping the subscription and closing the database take effect soon.
+- **Local indexes** are looked up inside the transaction. `CREATE INDEX` is refused while a transaction is active, so on a busy copy it may have to be repeated.
+
+### Open points
+
+- **Long queries on the copy.** If a row changes very often during a long query, the subscription halts with `PageVersionChainFull`. It continues after the query ended and the table was vacuumed. Z7 has to decide whether to retry this.
+
+## 16. Z6 — Checks
+
+| Check | Result |
+| --- | --- |
+| `cargo fmt --all -- --check` | Passed |
+| `cargo clippy --locked --all-targets` | No warnings |
+| `cargo test --locked --all-targets`, 40 binaries, four at a time | 1,453 passed, 2 failed, 7 ignored |
+| Library tests with 4 threads, next to those of `5865624` | 880 passed, and 879 for `5865624` |
+| `cargo test --locked --release`, LTO off: `concurrency_tests`, `follow_tests`, `subscription_tests` | 24, 20 and 24 passed |
+| Doc tests | Passed |
+
+- **The failures** were `one_delta_larger_than_the_queue_is_replayed_async`, as in Z1, and `constrained_memory_and_descriptors_only_slow_output_down_async`. Both depend on the load. They passed in the run next to the previous commit.
+- **Lighter test.** After the full run, the concurrency test for copies was given fewer commits, because catching up took 82 s on the busy machine. It was then run again with its whole suite, in debug and release builds.
+- **Every commit.** [`follow_tests.rs`](../tests/follow_tests.rs) runs random transactions, seeds 81–83, and compares five copies with the source at every position they reach: all tables, row predicates, a view with a key, one without, and an aggregate. Copies fall behind, are attached again and the database is reopened in between.
+- **Crashes.** Following stops before and after every call to the source. Then the copy, or both databases, continue from the files of that point, with and without `sync_on_commit`. The rows must be equal, and there must be one slot.
+- **Threads.** `copies_follow_a_busy_source_while_they_are_read_and_maintained` in [`concurrency_tests.rs`](../tests/concurrency_tests.rs) has three writers, two copies in a row, readers, a local view, `VACUUM`, checkpoints, and a worker that is replaced every 200 ms.
+- **Tests that fail without their safeguard.** Checked in a separate copy of the code for: skipping repeated commits, storing progress before acknowledging it, syncing before acknowledging, noticing lost commits, and the 5 seconds. **Not covered:** that `drop_subscription` gets its turn between two steps of a busy worker. The tests also passed without that code.
+- **Changed test.** `a_database_delivers_every_later_change_until_it_is_acknowledged` uses larger frames, because the test source now splits commits into several parts.

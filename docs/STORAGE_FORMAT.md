@@ -229,7 +229,7 @@ The engine stores some of its own state in ordinary tables with fixed IDs direct
 
 | `TableId` | Name | Columns | Contents |
 | --- | --- | --- | --- |
-| `0x7fff_ffff` | `fdb_positions` | `name VARCHAR`, `epoch BIGINT`, `position BIGINT`, all `NOT NULL` | One row per ingest stream: how often it was opened and the number of its last batch, both as the bits of a `u64`. Created with the first stream. It has no index. |
+| `0x7fff_ffff` | `fdb_positions` | `name VARCHAR`, `epoch BIGINT`, `position BIGINT`, all `NOT NULL` | One row per ingest stream: how often it was opened and the number of its last batch, both as the bits of a `u64`. A subscription has a row named `\0subscription/<id>` with how often it was attached and the last source commit whose rows were applied. Its position is the larger of that and `ddl_applied_ts` in its catalog entry. Created with the first stream or subscription. It has no index. |
 
 ## 3. Arrow-Native Mutable PAX Leaf Page (`PageType::PaxLeaf`)
 

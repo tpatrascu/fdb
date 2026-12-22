@@ -1361,6 +1361,44 @@ fn execute_plan_inner(
                     .collect(),
             })
         }
+        PhysicalPlan::ShowSubscriptions => {
+            let optional = |value: Option<Value>| value.unwrap_or(Value::Null);
+            let rows = db
+                .list_subscriptions()?
+                .into_iter()
+                .map(|status| {
+                    let last_applied = status.last_applied.and_then(|at| {
+                        let since = at.duration_since(std::time::UNIX_EPOCH).ok()?;
+                        i64::try_from(since.as_micros()).ok()
+                    });
+                    vec![
+                        Value::VarChar(status.name),
+                        Value::VarChar(format!("{:?}", status.activity)),
+                        Value::Int64(status.position as i64),
+                        Value::Int64(status.source_commit_ts as i64),
+                        Value::Int64(status.applied_commits as i64),
+                        Value::Int64(status.applied_rows as i64),
+                        optional(last_applied.map(Value::Timestamp)),
+                        optional(status.failed_commit_ts.map(|ts| Value::Int64(ts as i64))),
+                        optional(status.last_error.map(Value::VarChar)),
+                    ]
+                })
+                .collect();
+            Ok(SqlResult::Query {
+                columns: vec![
+                    ColumnMeta::new("subscription_name", DataType::VarChar, false),
+                    ColumnMeta::new("activity", DataType::VarChar, false),
+                    ColumnMeta::new("position", DataType::Int64, false),
+                    ColumnMeta::new("source_commit_ts", DataType::Int64, false),
+                    ColumnMeta::new("applied_commits", DataType::Int64, false),
+                    ColumnMeta::new("applied_rows", DataType::Int64, false),
+                    ColumnMeta::new("last_applied", DataType::Timestamp, true),
+                    ColumnMeta::new("failed_commit_ts", DataType::Int64, true),
+                    ColumnMeta::new("last_error", DataType::VarChar, true),
+                ],
+                rows,
+            })
+        }
         PhysicalPlan::DropTable { name, if_exists } => {
             if let Some(store) = temp
                 && let Some(id) = store.id(name)
@@ -1788,7 +1826,8 @@ pub(crate) fn execute_session_stream<'a>(
         | PhysicalPlan::ShowIndexes { .. }
         | PhysicalPlan::ShowCdcConfig
         | PhysicalPlan::ShowCdcObjects
-        | PhysicalPlan::ShowIngestStreams => {
+        | PhysicalPlan::ShowIngestStreams
+        | PhysicalPlan::ShowSubscriptions => {
             let mut no_txn = None;
             let mut cloned_settings = settings.clone();
             let mut ignored_stats = ExecutionStats::default();

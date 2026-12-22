@@ -55,8 +55,8 @@ use crate::index::{
     snapshot_index_leaf_entries,
 };
 use crate::ingest::IngestConfig;
+use crate::ingest::follow::Attachments;
 use crate::ingest::positions::Positions;
-use crate::ingest::subscriber::Attachments;
 use crate::ingest::subscription::SubscriptionEntry;
 use crate::mvcc::hint_sweeper::{
     HintSweepResult, HintSweeper, HintSweeperConfig, HintSweeperStats,

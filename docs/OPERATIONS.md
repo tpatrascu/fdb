@@ -615,7 +615,13 @@ Watch `db.view_cdc_stats(name)` and `db.list_cdc_slots()` for each view with dur
 ### Maintain copies of another database
 
 See [Copying tables of another database](RUST_API.md#copying-tables-of-another-database-ingestsubscriberrs).
-`pax-inspect <db_dir> summary` lists the subscriptions with their state and slot.
+`pax-inspect <db_dir> summary` lists the subscriptions with their state and slot. While the database is
+open, `SHOW SUBSCRIPTIONS` shows the position and the last error.
+
+- **`Halted`.** Read `last_error`, and `failed_commit_ts` for the commit of the source. Remove the cause, then attach the source again. If one of the two databases has lost commits, was restored from an old backup, or if the slot is gone, drop the subscription and create it again.
+- **The lag grows** (`source_commit_ts` minus `position`). Check that the activity is `Running`. Updated and deleted rows are found by the primary key or by a local index. Without either, every commit scans the table, so create an index.
+- **Many changes of the same keys.** Run `VACUUM` on the copies as on the source. Replication does not do it.
+- **A long query on a copy** keeps old row versions. If one row changes very often meanwhile, the subscription can halt with `PageVersionChainFull`. End the query, run `VACUUM` and attach the source again.
 
 - **The process ended during the initial copy** (`Bootstrapping`). The tables cannot be read. Attach the source, which starts the copy again, or drop the subscription with `OnDrop::Drop`.
 - **The process ended while the tables were dropped** (`Dropping`). Call `drop_subscription` with `OnDrop::Drop` again.

@@ -2756,3 +2756,178 @@ fn clients_of_views_converge_while_others_write() {
     drop((clients, sql, db));
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+/// Two copies in a row follow a source that several threads write. Every commit keeps the sum over
+/// two tables, so a reader notices a commit that is applied in part, twice or out of order.
+#[test]
+fn copies_follow_a_busy_source_while_they_are_read_and_maintained() {
+    use fdb::{DatabaseSource, Error, ReplicationScope, SqlSession, SubscriptionOptions};
+    const ACCOUNTS: u64 = 60;
+    const SUM: &str = "SELECT (SELECT SUM(n) FROM x) + (SELECT SUM(n) FROM y)";
+    let dirs = ["source", "middle", "last"].map(|name| test_dir(&format!("follow_{name}")));
+    let config = DbConfig {
+        page_size: 8192,
+        sync_on_commit: false,
+        ..Default::default()
+    };
+    let open = |dir| Arc::new(Database::open(dir, config.clone()).unwrap());
+    let [source, middle, last] = dirs.each_ref().map(open);
+    SqlSession::new(Arc::clone(&source))
+        .execute_batch(&format!(
+            "CREATE TABLE x (id BIGINT PRIMARY KEY, n BIGINT NOT NULL);
+             CREATE TABLE y (id BIGINT NOT NULL, n BIGINT NOT NULL);
+             INSERT INTO x SELECT i, 100 FROM generate_series(1, {ACCOUNTS}) AS g(i);
+             INSERT INTO y SELECT i, 100 FROM generate_series(1, {ACCOUNTS}) AS g(i);"
+        ))
+        .unwrap();
+    let total = Value::Int64(200 * ACCOUNTS as i64);
+    let from = |db: &Arc<Database>| Box::new(DatabaseSource::new(Arc::clone(db)));
+    let all = || SubscriptionOptions::new(ReplicationScope::AllTables);
+    let near = middle.create_subscription("sub", from(&source), all());
+    let near = near.unwrap().spawn().unwrap();
+    let far = last.create_subscription("sub", from(&middle), all());
+    let far = far.unwrap().spawn().unwrap();
+    SqlSession::new(Arc::clone(&middle))
+        .execute("CREATE MATERIALIZED VIEW per_id REFRESH SYNC AS SELECT id, SUM(n) AS n FROM y GROUP BY id")
+        .unwrap();
+
+    let stop = AtomicBool::new(false);
+    let reads = AtomicUsize::new(0);
+    thread::scope(|scope| {
+        let (stop, reads, total) = (&stop, &reads, &total);
+        for db in [&middle, &last] {
+            scope.spawn(move || {
+                let mut session = SqlSession::new(Arc::clone(db));
+                while !stop.load(Ordering::Acquire) {
+                    assert_eq!(query(&mut session, SUM), [[total.clone()]]);
+                    reads.fetch_add(1, Ordering::Relaxed);
+                }
+            });
+            scope.spawn(move || {
+                let tables = ["x", "y"].map(|name| db.table_id(name).unwrap());
+                while !stop.load(Ordering::Acquire) {
+                    for table in tables {
+                        db.vacuum(table).unwrap();
+                    }
+                    db.checkpoint().unwrap();
+                    db.list_subscriptions().unwrap();
+                    thread::sleep(std::time::Duration::from_millis(100));
+                }
+            });
+        }
+        scope.spawn(|| {
+            while !stop.load(Ordering::Acquire) {
+                source.checkpoint().unwrap();
+                thread::sleep(std::time::Duration::from_millis(100));
+            }
+        });
+        // One worker is replaced now and then.
+        let restarts = scope.spawn(|| {
+            let mut near = Some(near);
+            while !stop.load(Ordering::Acquire) {
+                thread::sleep(std::time::Duration::from_millis(200));
+                near.take().unwrap().stop().unwrap();
+                let sub = middle.attach_subscription("sub", from(&source)).unwrap();
+                near = Some(sub.spawn().unwrap());
+            }
+            near.unwrap()
+        });
+        let writers: Vec<_> = (0..3u64)
+            .map(|writer| {
+                let source = &source;
+                scope.spawn(move || {
+                    let mut session = SqlSession::new(Arc::clone(source));
+                    let mut state = 0x9e37_79b9 * (writer + 1);
+                    let mut below = |n: u64| {
+                        state ^= state << 13;
+                        state ^= state >> 7;
+                        state ^= state << 17;
+                        state % n
+                    };
+                    let mut commits = 0;
+                    while commits < 200 {
+                        let (from, to) = (below(ACCOUNTS) + 1, below(ACCOUNTS) + 1);
+                        // The second table has no key and several rows with the same ID.
+                        let second = match commits % 5 {
+                            0 => format!("INSERT INTO y VALUES ({to}, 1)"),
+                            _ => format!("UPDATE y SET n = n + 1 WHERE id = {to}"),
+                        };
+                        let mut transfer = || {
+                            session.execute("BEGIN")?;
+                            let added = match session.execute(&second)? {
+                                fdb::SqlResult::Mutation { rows_affected, .. } => rows_affected,
+                                other => panic!("{other:?}"),
+                            };
+                            session.execute(&format!(
+                                "UPDATE x SET n = n - {added} WHERE id = {from}"
+                            ))?;
+                            session.execute("COMMIT")
+                        };
+                        match transfer() {
+                            Ok(_) => commits += 1,
+                            Err(Error::WriteConflict { .. } | Error::CdcConsumerRaced { .. }) => {
+                                let _ = session.execute("ROLLBACK");
+                            }
+                            Err(e) => panic!("transfer: {e:?}"),
+                        }
+                    }
+                })
+            })
+            .collect();
+        let results: Vec<_> = writers.into_iter().map(|h| h.join()).collect();
+        // How long this takes depends on the load, but it must not stall.
+        let arrive = |copy: &Database, commit_ts| {
+            let second = Some(std::time::Duration::from_secs(1));
+            let (mut position, mut stalled) = (0, 0);
+            while !copy.wait_for_source_commit("sub", commit_ts, second)? {
+                let status = copy.list_subscriptions()?.remove(0);
+                stalled = if status.position > position {
+                    0
+                } else {
+                    stalled + 1
+                };
+                position = status.position;
+                if stalled == 60 {
+                    return Err(Error::SqlExec(format!(
+                        "no progress to {commit_ts}: {status:?}"
+                    )));
+                }
+            }
+            Ok(())
+        };
+        let began = std::time::Instant::now();
+        let arrived = arrive(&middle, source.latest_commit_ts())
+            .and_then(|()| arrive(&last, middle.latest_commit_ts()));
+        println!("caught up in {:?}", began.elapsed());
+        stop.store(true, Ordering::Release);
+        let near = restarts.join().unwrap();
+        for result in results {
+            result.unwrap();
+        }
+        arrived.unwrap();
+        near.stop().unwrap();
+        far.stop().unwrap();
+    });
+    assert!(reads.into_inner() > 0);
+    for sql in [
+        "SELECT id, n FROM x ORDER BY id",
+        "SELECT id, n FROM y ORDER BY id, n",
+    ] {
+        let [expected, near, far] =
+            [&source, &middle, &last].map(|db| query(&mut SqlSession::new(Arc::clone(db)), sql));
+        assert_eq!(expected, near, "{sql}");
+        assert_eq!(expected, far, "{sql}");
+    }
+    let mut session = SqlSession::new(Arc::clone(&middle));
+    let view = query(&mut session, "SELECT id, n FROM per_id ORDER BY id");
+    let table = query(
+        &mut session,
+        "SELECT id, SUM(n) FROM y GROUP BY id ORDER BY id",
+    );
+    assert_eq!(view, table);
+    drop(session);
+    drop((last, middle, source));
+    for dir in dirs {
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}

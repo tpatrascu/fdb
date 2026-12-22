@@ -32,7 +32,7 @@ The crate root [lib.rs](../src/lib.rs) re-exports the engine surface by function
 | SQL engine | `SqlSession`, `SqlResult`, `SqlBatchStream`, `PreparedStatement`, `ColumnMeta`, `CancelToken`, `ReadOnlyGuard` | [sql/mod.rs](../src/sql/mod.rs), [executor.rs](../src/sql/executor.rs), [planner.rs](../src/sql/planner.rs), [sql/types.rs](../src/sql/types.rs) |
 | Logical CDC | `CdcConfig`, `CdcCaptureMode`, `CdcRecordingScope`, `CdcRetentionOverride`, `CdcEffectiveRetention`, `CdcLog`, `CdcReader`, `CdcBatch`, `CdcEntry`, `CdcDdlEvent`, `CdcSlot`, `CdcViewSnapshot`, `CdcStats`, `ViewCdcStats`, `CdcDegradation`, `DEFAULT_CDC_SEGMENT_SIZE_BYTES`, `DEFAULT_CDC_MAX_RETENTION_BYTES`, `DEFAULT_CDC_WAL_CHUNK_ROWS`, `DEFAULT_CDC_WAL_CHUNK_BYTES`, `MIN_CDC_WAL_CHUNK_BYTES`, `DEFAULT_CDC_MAX_TXN_DELTA_ROWS`, `DEFAULT_CDC_MAX_TXN_DELTA_BYTES`, `MAX_FRAME_PAYLOAD_LEN` | [cdc/mod.rs](../src/cdc/mod.rs), [cdc/log.rs](../src/cdc/log.rs), [cdc/reader.rs](../src/cdc/reader.rs) |
 | Z-set ingestion | `IngestTarget`, `IngestDelta`, `IngestCounts`, `IngestConfig`, `RowConflict`, `ConflictKind`, `IngestStream`, `IngestPosition`, `IngestStreamInfo`, `PushOutcome` | [ingest/mod.rs](../src/ingest/mod.rs) |
-| Copies of other databases | `Subscription`, `SubscriptionOptions`, `ReplicationScope`, `SubscriptionEntry`, `SubscriptionState`, `OnDrop`, `AbandonedSlot`, `ReplicationSource`, `DatabaseSource`, `SnapshotEvent`, `SourceEvent`, `SourceIdentity`, `SourceSlotState` | [ingest/subscriber.rs](../src/ingest/subscriber.rs), [ingest/source.rs](../src/ingest/source.rs) |
+| Copies of other databases | `Subscription`, `StepOutcome`, `SubscriptionWorker`, `SubscriptionStatus`, `SubscriptionActivity`, `SubscriptionOptions`, `ReplicationScope`, `SubscriptionEntry`, `SubscriptionState`, `OnDrop`, `AbandonedSlot`, `ReplicationSource`, `DatabaseSource`, `SnapshotEvent`, `SourceEvent`, `SourceIdentity`, `SourceSlotState` | [ingest/subscriber.rs](../src/ingest/subscriber.rs), [ingest/source.rs](../src/ingest/source.rs) |
 | DBSP, spines & live views | `AbelianGroup`, `ZSet`, `IndexedZSet`, `ArrowZSetBatch`, `Delay`, `Integrate`, `Differentiate`, `IncrementalFilter`, `IncrementalMap`, `IncrementalDistinct`, `IncrementalGroupBy`, `IncrementalJoin`, `AggSpec`, `AggValue`, `ColumnarSpine`, `SpineKeySpec`, `SpineSnapshot`, `SpineStats`, `DbspCircuit`, `MaterializedView`, `ViewSpineStats` | [dbsp/mod.rs](../src/dbsp/mod.rs), [zset.rs](../src/dbsp/zset.rs), [operator.rs](../src/dbsp/operator.rs), [circuit.rs](../src/dbsp/circuit/mod.rs), [view.rs](../src/dbsp/view.rs), [spine.rs](../src/exec/spill/spine/mod.rs) |
 
 Two useful types are public in submodules rather than re-exported at the crate root:
@@ -522,19 +522,21 @@ if let Frame::Push(push) = decoder.decode(&bytes)? {
 A subscription copies tables, or the output of one materialized view, into new tables of this
 database. Only the subscription may change these tables.
 
-**The copy does not follow the source yet.** `create_subscription` makes the initial copy and keeps
-the slot from which later changes can be read, but nothing applies them.
-
 ```rust
 let source = Box::new(DatabaseSource::new(primary));
 let options = SubscriptionOptions::new(ReplicationScope::AllTables);
 let subscription = replica.create_subscription("primary", source, options)?;
+let worker = subscription.spawn()?;
+
+let commit_ts = write_something_at_the_source();
+replica.wait_for_source_commit("primary", commit_ts, None)?;
+worker.stop()?;
 ```
 
 | Item | Description |
 | --- | --- |
 | `Database::create_subscription(self: &Arc<Self>, name, source, options) -> Result<Subscription>` | Returns when the initial copy is complete. |
-| `Database::attach_subscription(self: &Arc<Self>, name, source) -> Result<Subscription>` | Continues a stored subscription, for example after a restart. An incomplete initial copy starts again. |
+| `Database::attach_subscription(self: &Arc<Self>, name, source) -> Result<Subscription>` | Continues a stored subscription, for example after a restart. An incomplete initial copy starts again. Fails if the source is another database or if commits are missing on either side. |
 | `Database::drop_subscription(&self, name, OnDrop) -> Result<Option<AbandonedSlot>>` | `Keep` makes the copies ordinary tables, `Drop` removes them. A slot that is left on the source is in the result. |
 | `Database::subscription(&self, name) -> Option<SubscriptionEntry>` | The stored state. |
 | `ReplicationScope` | `AllTables`, `Tables` with an optional predicate for each, or `View` with an optional predicate and the columns that become the primary key. |
@@ -559,8 +561,38 @@ let subscription = replica.create_subscription("primary", source, options)?;
   of a database that follows it, directly or through others.
 - **One source.** Only one `Subscription` can exist for a name at a time. Dropping it detaches the
   source and changes nothing stored.
-- **Slots.** Until the copy follows the source, its slot there keeps the change log up to the
+- **Slots.** While nothing follows the source, its slot there keeps the change log up to the
   retention limits. Drop subscriptions you do not need.
+
+### Following the source ([ingest/follow.rs](../src/ingest/follow.rs))
+
+| Item | Description |
+| --- | --- |
+| `Subscription::step(&mut self, timeout) -> Result<StepOutcome>` | Applies the next commit of the source, or waits for one. |
+| `Subscription::spawn(self) -> Result<SubscriptionWorker>` | Calls `step` on a thread until the worker is stopped or dropped, a step fails, the subscription is dropped or the database closes. |
+| `SubscriptionWorker::stop(self) -> Result<()>` | Ends the thread and detaches the source. Returns the error if a step failed. `is_finished` tells whether it ended by itself. |
+| `Database::wait_for_source_commit(&self, name, commit_ts, timeout) -> Result<bool>` | Waits until the copies contain a commit of the source. Fails if the subscription is halted or dropped. |
+| `Database::list_subscriptions(&self) -> Result<Vec<SubscriptionStatus>>` | Position, latest known source commit, counters and the last error. In SQL: `SHOW SUBSCRIPTIONS`. |
+
+- **One commit at a time.** Each commit of the source becomes one local commit, with all its tables.
+  A local snapshot always shows the state of one source commit. Tables of different subscriptions
+  have no common state. The timestamps of local commits differ from those of the source.
+- **After a crash,** the source may send commits again. They are skipped, because the position is
+  stored in the same transaction as the rows.
+- **Acknowledgements** follow about once per second, when the source has nothing more, and when a worker
+  is stopped. If nothing
+  in the scope changed, one follows after 5 seconds or later.
+- **Errors.** Nothing of the failed commit is applied, and the subscription is `Halted`. Remove the
+  cause, then attach the source or call `step` again. This tries the same commit again. Commits
+  cannot be skipped. Typical causes are a local synchronous view that rejects the commit, a commit
+  above `ingest.max_rows_per_txn`, and a row that is missing here.
+- **Changes of the schema** are not replicated yet. A new column or name, or a dropped table halts the
+  subscription. With `AllTables`, a new table does too.
+- **Closing.** A worker does not keep its own database open. It ends within about 100 ms after the last
+  other reference is gone. Stop it first to open the same directory again right away. A
+  `DatabaseSource` keeps the source open until the worker has ended.
+- **Chains.** The applied commits are in the CDC log of the copy, so another database can follow it.
+  Two databases can also follow single tables of each other.
 
 ## Arrow batch scans, cursors, and morsel parallelism
 

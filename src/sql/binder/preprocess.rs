@@ -114,7 +114,8 @@ fn starts_with_custom_statement(sig: &[&Token]) -> bool {
         && is_unquoted_kw(sig[0], "show")
         && (is_unquoted_kw(sig[1], "indexes")
             || is_unquoted_kw(sig[1], "cdc")
-            || is_unquoted_kw(sig[1], "ingest"))
+            || is_unquoted_kw(sig[1], "ingest")
+            || is_unquoted_kw(sig[1], "subscriptions"))
     {
         return true;
     }
@@ -504,6 +505,7 @@ fn try_parse_custom_statement(
                     && is_unquoted_kw(sig_prefix[0], "show")
                     && (is_unquoted_kw(sig_prefix[1], "cdc")
                         || is_unquoted_kw(sig_prefix[1], "ingest")
+                        || is_unquoted_kw(sig_prefix[1], "subscriptions")
                         || is_unquoted_kw(sig_prefix[1], "indexes")))
                 || (sig_prefix.len() >= 2
                     && is_unquoted_kw(sig_prefix[0], "alter")
@@ -579,6 +581,14 @@ fn try_parse_custom_statement(
             return Ok(Some(BoundStatement::ShowIngestStreams));
         }
         return Err(Error::SqlParse("expected SHOW INGEST STREAMS".into()));
+    }
+
+    // SHOW SUBSCRIPTIONS
+    if sig.len() >= 2 && is_unquoted_kw(sig[0], "show") && is_unquoted_kw(sig[1], "subscriptions") {
+        if sig.len() == 2 {
+            return Ok(Some(BoundStatement::ShowSubscriptions));
+        }
+        return Err(Error::SqlParse("expected SHOW SUBSCRIPTIONS".into()));
     }
 
     // ALTER DATABASE ...

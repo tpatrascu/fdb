@@ -149,3 +149,22 @@ fn an_applier_changes_only_its_own_tables() {
     drop(db);
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn a_dropped_subscription_leaves_no_position() {
+    let dir = stage3_test_dir("subscription_position");
+    let db = open(&dir);
+    with_copies(&db, 7);
+    // A crash between dropping a subscription and its position leaves the first one.
+    let names = ["\0subscription/9", "\0subscription/1", "stream"];
+    for name in names {
+        db.open_position(name).unwrap();
+    }
+    let left = db.drop_subscription("sub", OnDrop::Keep).unwrap();
+    assert_eq!(left.unwrap().slot_name, "slot");
+    let positions = db.list_positions(|_| true).unwrap();
+    let left: Vec<_> = positions.iter().map(|(name, _)| name.as_str()).collect();
+    assert_eq!(left, ["stream"]);
+    drop(db);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
