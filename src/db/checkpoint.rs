@@ -166,6 +166,7 @@ impl Database {
             next_commit_ts,
             committed_head,
             cdc_flushed_commit_ts,
+            database_id: self.database_id,
             lsn: Lsn(approx_lsn.0 + 1),
         };
         let mut meta_buf = PageBuf::new(self.config.page_size);

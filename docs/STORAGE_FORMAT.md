@@ -52,6 +52,9 @@ UPDATE items SET price = 25 WHERE id = 2;
 CHECKPOINT;
 ```
 
+For the dumps of the meta page, the WAL and the CDC log, `ALTER DATABASE SET CDC CAPTURE ALL TABLES`
+ran before these statements.
+
 ---
 
 ## 0.5 Checksum Algorithm and Coverage
@@ -136,31 +139,33 @@ Implemented by `MetaPageData` in [`page/meta.rs`](../src/page/meta.rs). Starts i
 | 92     | 4    | `next_view_id`          | Next `ViewId` to allocate |
 | 96     | 8    | `cdc_flushed_commit_ts` | Highest `commit_ts` durably flushed in `<db_dir>/cdc/` at checkpoint |
 | 104 | 8 | `committed_head` | Highest committed timestamp including paired logical DDL |
+| 112 | 16 | `database_id` | Random ID, drawn from the operating system when the database is created. It never changes, and a copy of the files has the same one. Zero is refused with `Error::CorruptPage` |
 
-Bytes `112..page_size` are zero-filled.
+Bytes `128..page_size` are zero-filled.
 
-### Annotated Hex Dump: Meta Page (`data.pax`, offset `0x0000..0x0070`)
+### Annotated Hex Dump: Meta Page (`data.pax`, offset `0x0000..0x0080`)
 
-Example v1 checkpoint image with committed head 3.
+Captured with `xxd -l 128 data.pax` after the checkpoint.
 
 ```text
-00000000: 5000 0000 1601 7870 0000 0000 0000 0000  P.....xp........
-00000010: 1e00 0000 0000 0000 0100 0000 0000 0000  ................
+00000000: 5000 0000 494a 98c3 0000 0000 0000 0000  P...IJ..........
+00000010: 1f00 0000 0000 0000 0100 0000 0000 0000  ................
 00000020: 5041 5844 4230 3032 0100 0000 0020 0000  PAXDB002..... ..
 00000030: 0500 0000 0000 0000 0100 0000 0200 0000  ................
-00000040: 1d00 0000 0000 0000 0300 0000 0000 0000  ................
+00000040: 1e00 0000 0000 0000 0300 0000 0000 0000  ................
 00000050: 0400 0000 0000 0000 0300 0000 0100 0000  ................
 00000060: 0300 0000 0000 0000 0300 0000 0000 0000  ................
+00000070: 4f0c dd32 fdd4 872e 82fa 0a54 ee54 776c  O..2.......T.Twl
 ```
 
 | Offset | Hex bytes (LE) | Field | Decoded value |
 | ---: | --- | --- | --- |
 | `0..2` | `50 00` | `page_magic_type` | `0x50` (`'P'`), `PageType::Meta` (`0`) |
 | `2..4` | `00 00` | `flags` | `0` |
-| `4..8` | `16 01 78 70` | `checksum` | `0x70780116` (verified CRC32C of 8192 B page with `4..8` zeroed) |
+| `4..8` | `49 4a 98 c3` | `checksum` | `0xc3984a49` (verified CRC32C of 8192 B page with `4..8` zeroed) |
 | `8..12` | `00 00 00 00` | `page_id` | `PageId(0)` |
 | `12..16` | `00 00 00 00` | `table_id` | `TableId(0)` |
-| `16..24` | `1e 00 00 00 00 00 00 00` | `lsn` | `Lsn(30)` (LSN of checkpoint's `PageImage(META)` frame) |
+| `16..24` | `1f 00 00 00 00 00 00 00` | `lsn` | `Lsn(31)` (LSN of checkpoint's `PageImage(META)` frame) |
 | `24..28` | `01 00 00 00` | `schema_version` | `1` (`FORMAT_VERSION`) |
 | `28..32` | `00 00 00 00` | `reserved` | `0` |
 | `32..40` | `50 41 58 44 42 30 30 32` | `file_magic` | `"PAXDB002"` |
@@ -170,13 +175,14 @@ Example v1 checkpoint image with committed head 3.
 | `52..56` | `00 00 00 00` | `free_list_head` | `PageId(0)` (empty free list) |
 | `56..60` | `01 00 00 00` | `catalog_page_id` | `PageId(1)` |
 | `60..64` | `02 00 00 00` | `next_table_id` | `2` (`items` took `TableId(1)`) |
-| `64..72` | `1d 00 00 00 00 00 00 00` | `checkpoint_lsn` | `Lsn(29)` |
+| `64..72` | `1e 00 00 00 00 00 00 00` | `checkpoint_lsn` | `Lsn(30)` |
 | `72..80` | `03 00 00 00 00 00 00 00` | `next_txn_id` | `TxnId(3)` |
 | `80..88` | `04 00 00 00 00 00 00 00` | `next_commit_ts` | `4` |
 | `88..92` | `03 00 00 00` | `next_index_id` | `3` (`items_pkey` = 1, `idx_cat_price` = 2) |
 | `92..96` | `01 00 00 00` | `next_view_id` | `1` |
 | `96..104` | `03 00 00 00 00 00 00 00` | `cdc_flushed_commit_ts` | `3` |
 | `104..112` | `03 00 00 00 00 00 00 00` | `committed_head` | `3` |
+| `112..128` | `4f 0c dd 32 fd d4 87 2e 82 fa 0a 54 ee 54 77 6c` | `database_id` | `4f0cdd32fdd4872e82fa0a54ee54776c`, random |
 
 ### Catalog Page (`PageId(1)`, `PageType::Catalog`)
 
@@ -184,7 +190,8 @@ Implemented by `CatalogData` in [`page/meta.rs`](../src/page/meta.rs) using `Tab
 and `IndexDef::encode` in [`types.rs`](../src/types.rs):
 - Bytes `32..36`: `payload_len: u32`
 - Bytes `36..36 + payload_len`:
-  1. `table_count: u32`, followed by `TableCatalogEntry` records (`TableSchema`, `root_page_id: u32`, `next_row_id: u64`, `avg_varlen_budget: u32`)
+  1. `table_count: u32`, followed by `TableCatalogEntry` records (`TableSchema`, `root_page_id: u32`, `next_row_id: u64`, `avg_varlen_budget: u32`, `owner: u32`)
+     - `owner` is the ID of the subscription that fills the table, or `0`. It has to agree with the relations of that subscription in item 9.
      - `TableSchema`: `table_id: u32`, `version: u32`, `name` (`u32` len + UTF-8), `col_count: u16`, per-column `ColumnDef` (`name`, `data_type` via `DataType::encode` [1 byte `1..=9` for scalars, or 2 bytes `[9 + depth, elem]` with `depth ∈ 1..=4` for `List`], `nullable: u8`, `has_default: u8`, optional encoded `Value`).
   2. `index_count: u32`, followed by `IndexCatalogEntry` records (`IndexDef`, `root_page_id: u32`)
      - `IndexDef`: `index_id: u32`, `table_id: u32`, `name` (`u32` len + UTF-8), `col_count: u16`, `[col_idx: u16; col_count]`, `unique: u8`, `is_primary: u8`.
@@ -197,9 +204,22 @@ and `IndexDef::encode` in [`types.rs`](../src/types.rs):
   7. View TTL count (`u32`), then entries sorted by view ID, without duplicates. Each entry holds `view_id: u32` and `ttl_secs: u32` (at least 1). Views without a TTL have no entry. Only CREATE, ALTER and DROP change it. The time since a view was last used is not stored. This changes the v1 catalog layout in place. Recreate older databases.
   8. Ordinary view count (`u32`), then `OrdinaryViewEntry` records in ascending durable view ID order. Each holds a `view_id: u32`, name and defining query (each a `u32` byte length and UTF-8 bytes), a `u32` output count and, per column, its length-prefixed name, encoded `DataType` and `nullable: u8` (0 or 1). Next come a `u32` count of direct ordinary view dependencies and their `u32` IDs, then a `u32` table binding count and the same triples as in item 3. Then `check_option: u8` (0 none, 1 local, 2 cascaded) and a `u32` trigger count with the trigger records described below. Both ID lists are strictly ascending. Every referenced view has a lower ID. Ordinary views share `next_view_id` with durable materialized views. On open, the engine rebinds the queries against the saved column prefixes and verifies dependencies, outputs, check options and triggers. It never runs a trigger. No rows, checkpoint or CDC history belong to an ordinary view. This extends the V1 layout in place. Recreate databases written with the previous layout.
      - A trigger record holds its name, `event: u8` (0 insert, 1 update, 2 delete), a `u8` flag and, if it is 1, the text of the `WHEN` condition, and a `u32` action count of at least 1. Each action holds its SQL text, `table_id: u32`, `schema_version: u32`, `visible_columns: u32`, and a `u32` count of the zero-based `u32` ordinals of the columns it writes. The ordinals keep an `INSERT` without a column list correct after `ADD COLUMN`. Strings are length-prefixed as above. Names and events are unique within a view.
+  9. Subscription count (`u32`), then `SubscriptionEntry` records in ascending ID order, then `next_subscription_id: u32`, one past the highest ID ever assigned, or `0` if there never was one. IDs are not reused. Each record, implemented in [`ingest/subscription.rs`](../src/ingest/subscription.rs), holds:
+     - `subscription_id: u32` and the unique, nonempty name.
+     - The scope: `tag: u8`. `0` stands for all tables. `1` is followed by a `u32` count of at least 1 and that many table names, each with an optional predicate. `2` is followed by the name of a view, an optional predicate, a `u32` count and that many key column names. An optional string is a `u8` flag and, if it is 1, the string.
+     - The prefix for the names of the local tables.
+     - The 16-byte `database_id` of the source, then a `u32` count and the ascending IDs of the databases that the source follows itself.
+     - The name of the CDC slot on the source and `slot_generation: u64`.
+     - `state: u8`: `0` while the initial copy is incomplete, `1` after that. The generation is `0` exactly in the first state.
+     - `ddl_applied_ts: u64`, the source commit of the last applied DDL, or the cut of the initial copy.
+     - A `u32` count of relations, ascending by source. Each holds the source as `kind: u8` (`0` table, `1` view) and `id: u32`, the `u32` schema version of the source and the `u32` ID of the local table. The kind has to fit the scope. Every local table exists, is the copy of only one relation and has this subscription as its `owner`.
+
+     This and `owner` extend the V1 layout in place. Recreate databases written with the previous layout. Nothing creates subscriptions yet.
+
+   Notes for the whole catalog:
      - In-memory views leave no trace in any file. Their IDs have the highest bit set, and no stored view ID has.
      - The catalog alone decides which views exist and what CDC configuration is active. CREATE, DROP, and CDC config mutations log its page image before they return. The saved materialized view state is in [`views/`](#86-view-checkpoints-viewsv_id).
-     - `table_count`, `index_count`, `view_count`, and the counts inside a view or `cdc_config` record are all bounded against the bytes remaining before anything is reserved for them, so a corrupt count reports `Error::CorruptPage` (top-level counts) or `Error::InvalidSchema` (inner records) instead of attempting a huge allocation.
+     - `table_count`, `index_count`, `view_count`, the subscription count, and the counts inside a view, subscription or `cdc_config` record are all bounded against the bytes remaining before anything is reserved for them, so a corrupt count reports `Error::CorruptPage` (top-level counts) or `Error::InvalidSchema` (inner records) instead of attempting a huge allocation.
 
 ---
 
@@ -504,9 +524,9 @@ interrupted builds reclaim cleanly. Checkpoint WALs also retain a checksummed `P
 Example checkpoint frame with a 32-byte header and an 80-byte payload. The meta image follows at `0x0070`.
 
 ```text
-00000000: 324c 4157 786d b7a9 1d00 0000 0000 0000  2LAWxm..........
+00000000: 324c 4157 755b 9579 1e00 0000 0000 0000  2LAWu[.y........
 00000010: 0000 0000 0000 0000 1200 0000 5000 0000  ............P...
-00000020: 1d00 0000 0000 0000 0300 0000 0000 0000  ................
+00000020: 1e00 0000 0000 0000 0300 0000 0000 0000  ................
 00000030: 0400 0000 0000 0000 0300 0000 0000 0000  ................
 00000040: 0300 0000 0000 0000 0200 0000 0200 0000  ................
 00000050: 0000 0000 0300 0000 0000 0000 0100 0000  ................
@@ -516,13 +536,13 @@ Example checkpoint frame with a 32-byte header and an 80-byte payload. The meta 
 | Offset | Hex bytes (LE) | Field | Decoded value |
 | ---: | --- | --- | --- |
 | `0..4` | `32 4c 41 57` | `magic` | `0x57414C32` (`"WAL2"` stored LE -> raw ASCII `"2LAW"`) |
-| `4..8` | `78 6d b7 a9` | `crc32c` | `0xa9b76d78` (verified CRC32C over bytes `8..112`) |
-| `8..16` | `1d 00 00 00 00 00 00 00` | `lsn` | `Lsn(29)` |
+| `4..8` | `75 5b 95 79` | `crc32c` | `0x79955b75` (verified CRC32C over bytes `8..112`) |
+| `8..16` | `1e 00 00 00 00 00 00 00` | `lsn` | `Lsn(30)` |
 | `16..24` | `00 00 00 00 00 00 00 00` | `txn_id` | `TxnId(0)` (`TxnId::NONE`) |
 | `24` | `12` | `record_type` | `18` (`WalRecordType::Checkpoint`) |
 | `25..28` | `00 00 00` | `reserved` | `0` |
 | `28..32` | `50 00 00 00` | `payload_len` | `80` (`0x50`) |
-| `32..40` | `1d 00 00 00 00 00 00 00` | `checkpoint_lsn` | `Lsn(29)` |
+| `32..40` | `1e 00 00 00 00 00 00 00` | `checkpoint_lsn` | `Lsn(30)` |
 | `40..48` | `03 00 00 00 00 00 00 00` | `next_txn_id` | `TxnId(3)` |
 | `48..56` | `04 00 00 00 00 00 00 00` | `next_commit_ts` | `4` |
 | `56..64` | `03 00 00 00 00 00 00 00` | `committed_head` | `3` |
@@ -546,7 +566,7 @@ Persisted in `<db_dir>/cdc/` as append-only CRC32C-checksummed `.clog` segment f
 - **Header (32 B):** `magic ("FDBC")`, `version = 1u32`, `seg_id: u64`, `first_commit_ts: u64`, `reserved: u32`, `header_crc32c: u32` (CRC32C over `[0..28]`, including `magic`).
 - **Frames (36 B header + payload):** `frame_magic ("CFRM")`, `crc32c: u32` (over `[8..36 + payload_len]`, i.e., `commit_ts || txn_id || wall_time_ms || payload_len || payload`), `commit_ts: u64`, `txn_id: u64`, `wall_time_ms: u64` (monotonic UTC Unix milliseconds), `payload_len: u32`, followed by `[entry_count: u32, CdcEntry...]`:
   - `CdcEntry::ZSetDelta`: `entry_tag = 1u8`, `table_id: u32`, `schema_version: u32`, followed by one self-describing `ColumnarBlock` (see below).
-  - `CdcEntry::Ddl`: `entry_tag = 2u8`, `ddl_tag: u8` (`1 = CreateTable` -> `table_id: u32`, `TableSchema`; `2 = AddColumn` -> `table_id: u32`, `schema_version: u32`, `ColumnDef`; `3 = DropTable` -> `table_id: u32`; `4 = RenameTable` -> `table_id: u32`, `schema_version: u32`, old and new names in that order, each a `u32` byte length followed by UTF-8).
+  - `CdcEntry::Ddl`: `entry_tag = 2u8`, `ddl_tag: u8` (`1 = CreateTable` -> `table_id: u32`, `TableSchema`, `u16` count and `u16` ordinals of the primary key columns in key order; `2 = AddColumn` -> `table_id: u32`, `schema_version: u32`, `ColumnDef`; `3 = DropTable` -> `table_id: u32`; `4 = RenameTable` -> `table_id: u32`, `schema_version: u32`, old and new names in that order, each a `u32` byte length followed by UTF-8).
 - **Sealed Trailer (written on segment rotation):**
   - Sparse timestamp index at `index_offset` (not checksummed): `magic ("CIDX")`, `entry_count: u32`, `[(commit_ts: u64, file_offset: u64); entry_count]`.
   - Footer (36 B at EOF − 36): `index_offset: u64`, `min_commit_ts: u64`, `max_commit_ts: u64`, `frame_count: u32`, `magic ("FDBC")`, `footer_crc32c: u32` (CRC32C over `[0..32]`, including `magic`).
@@ -581,41 +601,42 @@ or `.spine` file has no outer checksum of its own.
 > fail the checksum. Phase 4A is pre-release and the `FILE_MAGIC`/`WAL_MAGIC` bump already
 > invalidates such databases, so there is no migration: recreate the directory.
 
-#### Annotated Hex Dump: CDC Frame + `ColumnarBlock` Header (`cdc/seg_0000000000000001.clog`, offset `0x0088..0x00d0`)
+#### Annotated Hex Dump: CDC Frame + `ColumnarBlock` Header (`cdc/seg_0000000000000001.clog`, offset `0x0094..0x00e4`)
 
-Captured with `xxd -s 0x88 -l 72 cdc/seg_0000000000000001.clog` from the reference database
+Captured with `xxd -s 0x94 -l 80 cdc/seg_0000000000000001.clog` from the reference database
 (Frame 1: `commit_ts = 2`, `txn_id = 1`, 4-row `INSERT` into `items`, with `NULL` in `note` on row
-3). The 24-byte `ColumnarBlock` header begins at file offset `0x00b1` (`"FDBB"`):
+3). The 24-byte `ColumnarBlock` header begins at file offset `0x00c5` (`"FDBB"`):
 
 ```text
-00000088: 4346 524d ce35 ea2a 0200 0000 0000 0000  CFRM.5.*........
-00000098: 0100 0000 0000 0000 d800 0000 0100 0000  ................
-000000a8: 0101 0000 0001 0000 0046 4442 4204 0000  .........FDBB...
-000000b8: 0004 0000 0001 0000 00b3 0000 0027 9537  .............'.7
-000000c8: 6602 0802 080c 0801                      f.......
+00000094: 4346 524d 067f 663b 0200 0000 0000 0000  CFRM..f;........
+000000a4: 0100 0000 0000 0000 1adc 2c9f a201 0000  ..........,.....
+000000b4: d800 0000 0100 0000 0101 0000 0001 0000  ................
+000000c4: 0046 4442 4204 0000 0004 0000 0001 0000  .FDBB...........
+000000d4: 00b3 0000 0027 9537 6602 0802 080c 0801  .....'.7f.......
 ```
 
 | File offset | Block offset | Hex bytes (LE) | Field | Decoded value |
 | ---: | ---: | --- | --- | --- |
-| `0x0088..0x008c` | — | `43 46 52 4d` | `frame_magic` | `"CFRM"` |
-| `0x008c..0x0090` | — | `ce 35 ea 2a` | `frame_crc32c` | `0x2aea35ce` (verified CRC32C over `0x0090..0x017c`) |
-| `0x0090..0x0098` | — | `02 00 00 00 00 00 00 00` | `commit_ts` | `2` |
-| `0x0098..0x00a0` | — | `01 00 00 00 00 00 00 00` | `txn_id` | `TxnId(1)` |
-| `0x00a0..0x00a4` | — | `d8 00 00 00` | `payload_len` | `216` (`0xd8`; frame ends at `0x017c`) |
-| `0x00a4..0x00a8` | — | `01 00 00 00` | `entry_count` | `1` |
-| `0x00a8` | — | `01` | `entry_tag` | `1` (`CdcEntry::ZSetDelta`) |
-| `0x00a9..0x00ad` | — | `01 00 00 00` | `table_id` | `TableId(1)` (`items`) |
-| `0x00ad..0x00b1` | — | `01 00 00 00` | `schema_version` | `1` |
-| `0x00b1..0x00b5` | `0..4` | `46 44 42 42` | `ColumnarBlock::magic` | `"FDBB"` |
-| `0x00b5..0x00b9` | `4..8` | `04 00 00 00` | `row_count` | `4` |
-| `0x00b9..0x00bd` | `8..12` | `04 00 00 00` | `col_count` | `4` |
-| `0x00bd..0x00c1` | `12..16` | `01 00 00 00` | `flags` | `0x00000001` (`FLAG_HAS_WEIGHTS`) |
-| `0x00c1..0x00c5` | `16..20` | `b3 00 00 00` | `payload_len` | `179` (`0xb3`; block ends at `0x017c`) |
-| `0x00c5..0x00c9` | `20..24` | `27 95 37 66` | `crc32c` | `0x66379527` (verified CRC32C over `[4..20] \|\| [24..203]`) |
-| `0x00c9..0x00cd` | `24..28` | `02 08 02 08` | `col_types` | `[Int32(2), VarChar(8), Int32(2), VarChar(8)]` |
-| `0x00cd` | `28` | `0c` | `nullable_bits` | `0b0000_1100` (columns 2 `price` and 3 `note` nullable) |
-| `0x00ce` | `29` | `08` | `has_nulls_bits` | `0b0000_1000` (column 3 `note` carries a validity bitmap) |
-| `0x00cf` | `30` | `01` | start of `col[0]` data | First byte of `id[0] = Int32(1)` (`01 00 00 00`) |
+| `0x0094..0x0098` | — | `43 46 52 4d` | `frame_magic` | `"CFRM"` |
+| `0x0098..0x009c` | — | `06 7f 66 3b` | `frame_crc32c` | `0x3b667f06` (verified CRC32C over `0x009c..0x0190`) |
+| `0x009c..0x00a4` | — | `02 00 00 00 00 00 00 00` | `commit_ts` | `2` |
+| `0x00a4..0x00ac` | — | `01 00 00 00 00 00 00 00` | `txn_id` | `TxnId(1)` |
+| `0x00ac..0x00b4` | — | `1a dc 2c 9f a2 01 00 00` | `wall_time_ms` | `1797966847002` |
+| `0x00b4..0x00b8` | — | `d8 00 00 00` | `payload_len` | `216` (`0xd8`; frame ends at `0x0190`) |
+| `0x00b8..0x00bc` | — | `01 00 00 00` | `entry_count` | `1` |
+| `0x00bc` | — | `01` | `entry_tag` | `1` (`CdcEntry::ZSetDelta`) |
+| `0x00bd..0x00c1` | — | `01 00 00 00` | `table_id` | `TableId(1)` (`items`) |
+| `0x00c1..0x00c5` | — | `01 00 00 00` | `schema_version` | `1` |
+| `0x00c5..0x00c9` | `0..4` | `46 44 42 42` | `ColumnarBlock::magic` | `"FDBB"` |
+| `0x00c9..0x00cd` | `4..8` | `04 00 00 00` | `row_count` | `4` |
+| `0x00cd..0x00d1` | `8..12` | `04 00 00 00` | `col_count` | `4` |
+| `0x00d1..0x00d5` | `12..16` | `01 00 00 00` | `flags` | `0x00000001` (`FLAG_HAS_WEIGHTS`) |
+| `0x00d5..0x00d9` | `16..20` | `b3 00 00 00` | `payload_len` | `179` (`0xb3`; block ends at `0x0190`) |
+| `0x00d9..0x00dd` | `20..24` | `27 95 37 66` | `crc32c` | `0x66379527` (verified CRC32C over `[4..20] \|\| [24..203]`) |
+| `0x00dd..0x00e1` | `24..28` | `02 08 02 08` | `col_types` | `[Int32(2), VarChar(8), Int32(2), VarChar(8)]` |
+| `0x00e1` | `28` | `0c` | `nullable_bits` | `0b0000_1100` (columns 2 `price` and 3 `note` nullable) |
+| `0x00e2` | `29` | `08` | `has_nulls_bits` | `0b0000_1000` (column 3 `note` carries a validity bitmap) |
+| `0x00e3` | `30` | `01` | start of `col[0]` data | First byte of `id[0] = Int32(1)` (`01 00 00 00`) |
 
 ### 8.2 Manifest (`cdc/manifest.current`)
 
@@ -849,6 +870,39 @@ floor moves, and files are deleted after that, once their last reader is done.
 
 Opening checks the identity, the framing and every checksum of the committed range. Damage there is
 `Error::CdcCorrupt`, and nothing is deleted. Logs that no usable slot refers to are removed.
+
+### 8.8 Frames for other processes (`"FDBZ"` Format v1)
+
+These frames are never stored by fdb. They carry deltas, snapshots and commits to another process,
+see the [Rust API](RUST_API.md#frames-for-another-process-ingestframers). Implemented in
+[`ingest/frame.rs`](../src/ingest/frame.rs).
+
+| Offset | Size | Field |
+| ---: | ---: | --- |
+| 0 | 4 | `magic` = `"FDBZ"` |
+| 4 | 4 | `version: u32` = 1 |
+| 8 | 1 | `kind: u8` |
+| 9 | 3 | Zero |
+| 12 | 4 | `payload_len: u32`, at most 256 MiB |
+| 16 | 4 | `crc32c: u32` over bytes `4..16` and the payload |
+| 20 | `payload_len` | Payload |
+
+A string is a `u32` byte length and UTF-8. A relation is `kind: u8` (`0` table, `1` view) and
+`id: u32`, not zero. Every `ColumnarBlock` has weights, none of them zero.
+
+| Kind | Payload |
+| --- | --- |
+| 1 `Push` | Stream name, `epoch: u64`, `seq: u64`, `u32` count of deltas. Each delta: name of the table or view, `u16` column count, column names, `ColumnarBlock` |
+| 2 `SnapshotBegin` | 16-byte `database_id`, `slot_generation: u64`, `cut: u64`, `u32` count of shapes. Each shape: relation, name, `version: u32`, `u16` column count, `ColumnDef`s, `u16` count and `u16` ordinals of the primary key columns |
+| 3 `SnapshotRows` | Relation, `ColumnarBlock` with positive weights only |
+| 4 `SnapshotEnd` | `u32` count of relations, each with the sum of its weights as `u64` |
+| 5 `CommitPart` | `commit_ts: u64`, `txn_id: u64`, `part: u32` from 0, `last: u8` (0 or 1), `u32` count of entries |
+| 6 `Progress` | `through_commit_ts: u64` |
+
+An entry of a `CommitPart` is encoded [as in a `.clog` file](#81-segment-file-clog). In addition,
+tag `3u8` stands for rows of a view: `view_id: u32` and a `ColumnarBlock`. A `.clog` file with this
+tag is corrupt. The schemas in a `SnapshotBegin`, the counts in a `SnapshotEnd` and each DDL entry
+take at most 256 KiB, more than a catalog page can hold.
 
 ---
 

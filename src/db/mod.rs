@@ -56,6 +56,7 @@ use crate::index::{
 };
 use crate::ingest::IngestConfig;
 use crate::ingest::positions::Positions;
+use crate::ingest::subscription::SubscriptionEntry;
 use crate::mvcc::hint_sweeper::{
     HintSweepResult, HintSweeper, HintSweeperConfig, HintSweeperStats,
 };
@@ -75,8 +76,8 @@ use crate::sql::views::BoundViewPlan;
 use crate::storage::buffer_pool::{BufferPool, BufferPoolStats};
 use crate::storage::disk::DiskManager;
 use crate::types::{
-    ColumnDef, DataType, IndexDef, IndexId, Lsn, PageId, Row, RowId, TableId, TableSchema, TxnId,
-    Value, ViewId, Weight,
+    ColumnDef, DataType, DatabaseId, IndexDef, IndexId, Lsn, PageId, Row, RowId, TableId,
+    TableSchema, TxnId, Value, ViewId, Weight,
 };
 use crate::wal::manager::{GroupCommitConfig, WalManager, WalStats};
 use crate::wal::record::WalRecord;
@@ -227,6 +228,8 @@ struct CatalogState {
     event_time: BTreeMap<ViewId, EventTimeFloor>,
     /// Seconds after which each durable view that has a TTL expires unused.
     view_ttl: BTreeMap<ViewId, u32>,
+    subscriptions: Vec<SubscriptionEntry>,
+    next_subscription_id: u32,
     /// Persisted internal CDC configuration stored inside `CatalogData` (Page 1).
     cdc_config: CdcConfig,
 }
@@ -254,6 +257,7 @@ type ColumnStatsCache = Mutex<
 pub struct Database {
     // Dropped first so the background sweeper thread exits before storage handles close.
     hint_sweeper: HintSweeper,
+    database_id: DatabaseId,
     dir: PathBuf,
     config: DbConfig,
     disk: Arc<DiskManager>,
@@ -512,7 +516,7 @@ impl Database {
         )?);
 
         let (recovery_opt, meta, catalog_data) = if created {
-            let meta = MetaPageData::new(config.page_size);
+            let meta = MetaPageData::new(config.page_size, DatabaseId::random()?);
             let mut meta_buf = PageBuf::new(config.page_size);
             meta_buf.with_mut(|b| meta.write_to(b));
             disk.write_page_prechecksummed(PageId::META, &meta_buf)?;
@@ -676,6 +680,7 @@ impl Database {
                 entry.root_page_id,
                 next_row_id,
                 entry.avg_varlen_budget,
+                entry.owner,
             ));
             tables_by_id.insert(tid, handle);
             if !tid.is_system() {
@@ -747,6 +752,8 @@ impl Database {
             trigger_generations: HashMap::new(),
             event_time: catalog_data.event_time,
             view_ttl: catalog_data.view_ttl,
+            subscriptions: catalog_data.subscriptions,
+            next_subscription_id: catalog_data.next_subscription_id.max(1),
             cdc_config: catalog_data.cdc_config,
         }));
         let catalog_persist_lock = Arc::new(Mutex::new(()));
@@ -771,6 +778,7 @@ impl Database {
         let view_ttl = Arc::new(ViewTtlSweeper::new(Arc::clone(&view_dropper)));
         let db = Self {
             hint_sweeper,
+            database_id: meta.database_id,
             dir,
             config,
             disk,
@@ -868,6 +876,11 @@ impl Database {
 
     pub fn config(&self) -> &DbConfig {
         &self.config
+    }
+
+    /// The random ID that this database got when it was created. A copy of its files has the same.
+    pub fn database_id(&self) -> DatabaseId {
+        self.database_id
     }
 
     pub fn memory_manager(&self) -> &Arc<MemoryManager> {

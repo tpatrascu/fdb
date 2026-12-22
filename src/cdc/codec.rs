@@ -59,7 +59,8 @@ use crate::error::{Error, Result};
 use crate::exec::batch::{ExecBatch, arrow_type_to_fdb, value_to_array, zero_col_record_batch};
 use crate::exec::spill::{MemoryReservation, exec_batch_memory_bytes};
 use crate::types::{
-    ColumnDef, DataType, TableId, TableSchema, Value, read_i64, read_slice, read_u8, read_u32,
+    ColumnDef, DataType, TableId, TableSchema, Value, decode_key_columns, encode_key_columns,
+    read_i64, read_slice, read_u8, read_u32,
 };
 
 pub const BLOCK_MAGIC: [u8; 4] = *b"FDBB";
@@ -280,8 +281,11 @@ fn block_crc(covered_header: &[u8], payload: &[u8]) -> u32 {
     crc32c_update(crc32c(covered_header), payload)
 }
 
-const ENTRY_TAG_ZSET_DELTA: u8 = 1;
-const ENTRY_TAG_DDL: u8 = 2;
+pub(crate) const ENTRY_TAG_ZSET_DELTA: u8 = 1;
+pub(crate) const ENTRY_TAG_DDL: u8 = 2;
+/// Rows of a materialized view. Only `FDBZ` frames contain it. Every decoder of `.clog` files in
+/// this module rejects it as unknown.
+pub(crate) const ENTRY_TAG_VIEW_ROWS: u8 = 3;
 
 /// Smallest number of bytes any `CdcEntry` can occupy, used to bound an untrusted entry count
 /// before reserving for it.
@@ -290,7 +294,7 @@ const ENTRY_TAG_DDL: u8 = 2;
 /// `CdcEntry::Ddl(CdcDdlEvent::DropTable)` = entry tag (1) + DDL tag (1) + `table_id` u32 (4).
 /// Every other variant is strictly larger (`ZSetDelta` alone carries a 24-byte `ColumnarBlock`
 /// header), so this is a true lower bound.
-const MIN_CDC_ENTRY_ENCODED_LEN: usize = 6;
+pub(crate) const MIN_CDC_ENTRY_ENCODED_LEN: usize = 6;
 
 const DDL_TAG_CREATE_TABLE: u8 = 1;
 const DDL_TAG_ADD_COLUMN: u8 = 2;
@@ -1104,6 +1108,43 @@ fn validate_offsets(offsets: &[u32]) -> Result<()> {
     Ok(())
 }
 
+/// Refuse to encode a delta without weights or with a weight of 0.
+///
+/// Enforced here, not only in [`decode_zset_block`]: a 0-weight row is not a Z-set member, and
+/// letting one be *written* produces a durable frame that every reader rejects forever --
+/// poisoning the stream from that point instead of failing the offending commit (F-028). The
+/// decode-side check stays as defence in depth against a foreign or corrupted producer.
+pub(crate) fn check_weights(delta: &ExecBatch) -> Result<()> {
+    let Some(weights) = delta.weights.as_ref() else {
+        return Err(Error::InvalidSchema(
+            "a Z-set delta must carry explicit weights".into(),
+        ));
+    };
+    if let Some(row) = weights.values().iter().position(|&w| w == 0) {
+        return Err(Error::InvalidSchema(format!(
+            "row {row} has weight 0; a Z-set delta must not carry zero-weight rows"
+        )));
+    }
+    Ok(())
+}
+
+/// Decode a block that must have weights, none of them 0.
+pub(crate) fn decode_zset_block(
+    input: &mut &[u8],
+    col_names: Option<&[String]>,
+) -> Result<ExecBatch> {
+    let delta = decode_exec_batch_with_names(input, col_names)?;
+    let weights = delta
+        .weights_slice()
+        .ok_or_else(|| Error::InvalidSchema("Z-set delta missing HAS_WEIGHTS flag".into()))?;
+    if weights.contains(&0) {
+        return Err(Error::InvalidSchema(
+            "Z-set delta contains zero-weight row".into(),
+        ));
+    }
+    Ok(delta)
+}
+
 /// Encode a single [`CdcEntry`] (`ZSetDelta` or `Ddl`) into `out`.
 pub fn encode_cdc_entry(entry: &CdcEntry, out: &mut Vec<u8>) -> Result<()> {
     match entry {
@@ -1112,22 +1153,7 @@ pub fn encode_cdc_entry(entry: &CdcEntry, out: &mut Vec<u8>) -> Result<()> {
             schema_version,
             delta,
         } => {
-            let Some(weights) = delta.weights.as_ref() else {
-                return Err(Error::InvalidSchema(
-                    "CdcEntry::ZSetDelta must carry explicit Z-set weights".into(),
-                ));
-            };
-            // Enforced here, not only in `decode_cdc_entry`: a 0-weight row is not a Z-set
-            // member, and letting one be *written* produces a durable frame that every reader
-            // rejects forever -- poisoning the stream from that point instead of failing the
-            // offending commit (F-028). The decode-side check stays as defence in depth against
-            // a foreign or corrupted producer.
-            if let Some(row) = weights.values().iter().position(|&w| w == 0) {
-                return Err(Error::InvalidSchema(format!(
-                    "CdcEntry::ZSetDelta row {row} has weight 0; a Z-set delta must not carry \
-                     zero-weight rows"
-                )));
-            }
+            check_weights(delta)?;
             out.push(ENTRY_TAG_ZSET_DELTA);
             out.extend_from_slice(&table_id.0.to_le_bytes());
             out.extend_from_slice(&schema_version.to_le_bytes());
@@ -1146,10 +1172,15 @@ pub fn encode_cdc_entry(entry: &CdcEntry, out: &mut Vec<u8>) -> Result<()> {
 /// Encode a [`CdcDdlEvent`] into `out`.
 pub fn encode_cdc_ddl(ddl: &CdcDdlEvent, out: &mut Vec<u8>) -> Result<()> {
     match ddl {
-        CdcDdlEvent::CreateTable { table_id, schema } => {
+        CdcDdlEvent::CreateTable {
+            table_id,
+            schema,
+            primary_key,
+        } => {
             out.push(DDL_TAG_CREATE_TABLE);
             out.extend_from_slice(&table_id.0.to_le_bytes());
             schema.encode(out);
+            encode_key_columns(primary_key, out);
             Ok(())
         }
         CdcDdlEvent::AddColumn {
@@ -1191,7 +1222,12 @@ pub fn decode_cdc_ddl(input: &mut &[u8]) -> Result<CdcDdlEvent> {
         DDL_TAG_CREATE_TABLE => {
             let table_id = TableId(read_u32(input)?);
             let schema = TableSchema::decode(input)?;
-            Ok(CdcDdlEvent::CreateTable { table_id, schema })
+            let primary_key = decode_key_columns(input, &schema.columns)?;
+            Ok(CdcDdlEvent::CreateTable {
+                table_id,
+                schema,
+                primary_key,
+            })
         }
         DDL_TAG_ADD_COLUMN => {
             let table_id = TableId(read_u32(input)?);
@@ -1231,15 +1267,7 @@ where
             let table_id = TableId(read_u32(input)?);
             let schema_version = read_u32(input)?;
             let names = name_resolver(table_id, schema_version);
-            let delta = decode_exec_batch_with_names(input, names.as_deref())?;
-            let weights = delta.weights_slice().ok_or_else(|| {
-                Error::InvalidSchema("CdcEntry::ZSetDelta missing HAS_WEIGHTS flag".into())
-            })?;
-            if weights.contains(&0) {
-                return Err(Error::InvalidSchema(
-                    "CdcEntry::ZSetDelta contains zero-weight row".into(),
-                ));
-            }
+            let delta = decode_zset_block(input, names.as_deref())?;
             Ok(CdcEntry::ZSetDelta {
                 table_id,
                 schema_version,
@@ -1444,6 +1472,35 @@ pub(crate) fn decoded_columnar_block_bound(input: &[u8]) -> Result<(usize, usize
     Ok((total_encoded, bound))
 }
 
+/// [`decoded_columnar_block_bound`] for a block from an untrusted source. First rejects counts
+/// that the block cannot hold, because the bound is proportional to them.
+pub(crate) fn untrusted_zset_block_bound(input: &[u8]) -> Result<(usize, usize)> {
+    let mut header = read_slice(&mut &input[..], BLOCK_HEADER_LEN)?;
+    read_slice(&mut header, BLOCK_MAGIC.len())?;
+    let rows = read_u32(&mut header)? as usize;
+    let columns = read_u32(&mut header)? as usize;
+    let flags = read_u32(&mut header)?;
+    let payload_len = read_u32(&mut header)? as usize;
+    if flags != FLAG_HAS_WEIGHTS {
+        return Err(Error::InvalidSchema(format!(
+            "ColumnarBlock flags 0x{flags:x} are not those of a Z-set delta"
+        )));
+    }
+    // Every column has a type, every row a weight and every variable-length value an offset.
+    let fits = columns <= payload_len.min(usize::from(u16::MAX)) && rows <= payload_len / 8;
+    let mut varlen = 0;
+    let mut types = &input[BLOCK_HEADER_LEN..];
+    for _ in 0..if fits { columns } else { 0 } {
+        varlen += usize::from(DataType::decode(&mut types)?.is_varlen());
+    }
+    if !fits || varlen.saturating_mul(rows) > payload_len / 4 {
+        return Err(Error::InvalidSchema(format!(
+            "ColumnarBlock with {payload_len} bytes cannot hold {columns} columns and {rows} rows"
+        )));
+    }
+    decoded_columnar_block_bound(input)
+}
+
 /// Decode [`CdcEntry`] items from a `.clog` frame payload under `reservation`, pre-admitting
 /// each matching `ZSetDelta` block before decoding Arrow columns and skipping non-matching tables
 /// when `table_filter` is provided.
@@ -1491,15 +1548,7 @@ where
                 *peak_frame_needed = (*peak_frame_needed).max(needed_now);
                 reservation.try_grow(decode_bound)?;
                 let names = name_resolver(table_id, schema_version);
-                let delta = decode_exec_batch_with_names(&mut cur, names.as_deref())?;
-                let weights = delta.weights_slice().ok_or_else(|| {
-                    Error::InvalidSchema("CdcEntry::ZSetDelta missing HAS_WEIGHTS flag".into())
-                })?;
-                if weights.contains(&0) {
-                    return Err(Error::InvalidSchema(
-                        "CdcEntry::ZSetDelta contains zero-weight row".into(),
-                    ));
-                }
+                let delta = decode_zset_block(&mut cur, names.as_deref())?;
                 let actual = exec_batch_memory_bytes(&delta);
                 if actual < decode_bound {
                     reservation.shrink(decode_bound - actual);
@@ -1818,6 +1867,23 @@ mod tests {
             }
             other => panic!("expected a bounded offset count error, got {other:?}"),
         }
+    }
+
+    /// Rows of views have a tag of their own in frames for other processes. A `.clog` file with
+    /// that tag is damaged.
+    #[test]
+    fn clog_decoders_refuse_the_tag_of_view_rows() {
+        let mut entry = vec![ENTRY_TAG_VIEW_ROWS];
+        entry.extend_from_slice(&7u32.to_le_bytes());
+        encode_exec_batch(&weighted_batch(&[1], vec![1]), &mut entry).unwrap();
+        let refused = |result: Result<()>| {
+            let err = result.unwrap_err().to_string();
+            assert!(err.contains("tag 3"), "{err}");
+        };
+        refused(decode_cdc_entry(&mut &entry[..], |_, _| None).map(drop));
+        let payload = pack_frame_entries(&[entry]).unwrap();
+        refused(unpack_frame_entries(&payload, |_, _| None).map(drop));
+        refused(frame_table_bytes(&payload).map(drop));
     }
 
     /// Companion to the above for the frame-level entry count, which has no CRC of its own (the

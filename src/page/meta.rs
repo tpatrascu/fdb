@@ -2,13 +2,14 @@
 
 use crate::cdc::{CdcCaptureMode, CdcConfig};
 use crate::error::{Error, Result};
+use crate::ingest::subscription::{MIN_ENCODED_SUBSCRIPTION_LEN, SubscriptionEntry};
 use crate::page::{
     PAGE_HEADER_SIZE, PageHeader, PageType, stamp_page_checksum, verify_page_checksum,
 };
 use crate::sql::types::ColumnMeta;
 use crate::types::{
-    DataType, IndexDef, Lsn, PageId, RowId, TableId, TableSchema, TxnId, ViewId, decode_str,
-    encode_str, read_u8, read_u32, read_u64,
+    DataType, DatabaseId, IndexDef, Lsn, PageId, RowId, SubscriptionId, TableId, TableSchema,
+    TxnId, ViewId, decode_str, encode_str, read_u8, read_u32, read_u64,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -28,9 +29,9 @@ pub const FORMAT_VERSION: u32 = 1;
 /// Smallest on-disk size of one encoded `TableCatalogEntry`, used to bound an untrusted entry
 /// count before reserving for it: `TableSchema` at its minimum (`table_id` u32 + `version` u32 +
 /// an empty `name`'s u32 length prefix + `columns` u16 count = 14) + `root_page_id` (u32) +
-/// `next_row_id` (u64) + `avg_varlen_budget` (u32). A real entry is larger, so this is a true
-/// lower bound.
-const MIN_ENCODED_TABLE_ENTRY_LEN: usize = 14 + 4 + 8 + 4;
+/// `next_row_id` (u64) + `avg_varlen_budget` (u32) + `owner` (u32). A real entry is larger, so
+/// this is a true lower bound.
+const MIN_ENCODED_TABLE_ENTRY_LEN: usize = 14 + 4 + 8 + 4 + 4;
 
 /// Smallest on-disk size of one encoded `IndexCatalogEntry`: `IndexDef` at its minimum
 /// (`index_id` u32 + `table_id` u32 + an empty `name`'s u32 length prefix + `column_indices` u16
@@ -57,11 +58,12 @@ pub struct MetaPageData {
     pub next_commit_ts: u64,
     pub committed_head: u64,
     pub cdc_flushed_commit_ts: u64,
+    pub database_id: DatabaseId,
     pub lsn: Lsn,
 }
 
 impl MetaPageData {
-    pub fn new(page_size: usize) -> Self {
+    pub fn new(page_size: usize, database_id: DatabaseId) -> Self {
         Self {
             page_size: page_size as u32,
             next_page_id: 2, // Page 0 = Meta, Page 1 = Catalog
@@ -75,6 +77,7 @@ impl MetaPageData {
             next_commit_ts: 1,
             committed_head: 0,
             cdc_flushed_commit_ts: 0,
+            database_id,
             lsn: Lsn::ZERO,
         }
     }
@@ -105,6 +108,7 @@ impl MetaPageData {
         buf[92..96].copy_from_slice(&self.next_view_id.to_le_bytes());
         buf[104..112].copy_from_slice(&self.committed_head.to_le_bytes());
         buf[96..104].copy_from_slice(&self.cdc_flushed_commit_ts.to_le_bytes());
+        buf[112..128].copy_from_slice(&self.database_id.0);
         stamp_page_checksum(buf);
     }
 
@@ -138,6 +142,14 @@ impl MetaPageData {
                 expected: FORMAT_VERSION,
             });
         }
+        let database_id = DatabaseId(buf[112..128].try_into().unwrap());
+        if database_id.is_zero() {
+            return Err(Error::CorruptPage {
+                page_id: PageId::META,
+                reason: "the database has no ID; if an earlier build created it, create it again"
+                    .into(),
+            });
+        }
         Ok(Self {
             page_size: u32::from_le_bytes(buf[44..48].try_into().unwrap()),
             next_page_id: u32::from_le_bytes(buf[48..52].try_into().unwrap()),
@@ -151,6 +163,7 @@ impl MetaPageData {
             next_commit_ts: u64::from_le_bytes(buf[80..88].try_into().unwrap()),
             committed_head: u64::from_le_bytes(buf[104..112].try_into().unwrap()),
             cdc_flushed_commit_ts: u64::from_le_bytes(buf[96..104].try_into().unwrap()),
+            database_id,
             lsn: hdr.lsn,
         })
     }
@@ -163,6 +176,8 @@ pub struct TableCatalogEntry {
     pub root_page_id: PageId,
     pub next_row_id: RowId,
     pub avg_varlen_budget: u32,
+    /// The subscription that fills this table. Stored as `0` for any other table.
+    pub owner: Option<SubscriptionId>,
 }
 
 /// Persistent catalog entry for one secondary index.
@@ -272,21 +287,21 @@ pub struct ViewCatalogEntry {
 
 /// Read a `u32` count of items that each take at least `min_len` bytes, rejecting one the rest
 /// of `input` cannot hold before anything is allocated for it.
-fn read_bounded_count(input: &mut &[u8], min_len: usize, what: &str) -> Result<usize> {
+pub(crate) fn read_bounded_count(input: &mut &[u8], min_len: usize, what: &str) -> Result<usize> {
     let count = read_u32(input)? as usize;
     if count > input.len() / min_len {
         return Err(Error::InvalidSchema(format!(
-            "view {what} count {count} exceeds the {} bytes remaining",
+            "{what} count {count} exceeds the {} bytes remaining",
             input.len()
         )));
     }
     Ok(count)
 }
 
-fn check_ascending<T: Ord>(items: &[T], what: &str) -> Result<()> {
+pub(crate) fn check_ascending<T: Ord>(items: &[T], what: &str) -> Result<()> {
     if items.windows(2).any(|w| w[0] >= w[1]) {
         return Err(Error::InvalidSchema(format!(
-            "view {what} are not ascending and unique"
+            "{what} are not ascending and unique"
         )));
     }
     Ok(())
@@ -306,13 +321,13 @@ fn encode_view_dependencies(out: &mut Vec<u8>, views: &[ViewId], tables: &[ViewT
 }
 
 fn decode_view_dependencies(input: &mut &[u8]) -> Result<(Vec<ViewId>, Vec<ViewTableBinding>)> {
-    let count = read_bounded_count(input, 4, "source_view_ids")?;
+    let count = read_bounded_count(input, 4, "view source_view_ids")?;
     let mut source_view_ids = Vec::with_capacity(count);
     for _ in 0..count {
         source_view_ids.push(ViewId(read_u32(input)?));
     }
-    check_ascending(&source_view_ids, "source_view_ids")?;
-    let count = read_bounded_count(input, 12, "table_bindings")?;
+    check_ascending(&source_view_ids, "view source_view_ids")?;
+    let count = read_bounded_count(input, 12, "view table_bindings")?;
     let mut table_bindings = Vec::with_capacity(count);
     for _ in 0..count {
         table_bindings.push(ViewTableBinding {
@@ -355,14 +370,14 @@ impl ViewCatalogEntry {
         let name = decode_str(input)?;
         let sql_definition = decode_str(input)?;
         let refresh_mode = ViewRefreshMode::from_u8(read_u8(input)?)?;
-        let count = read_bounded_count(input, 4, "source_table_ids")?;
+        let count = read_bounded_count(input, 4, "view source_table_ids")?;
         let mut source_table_ids = Vec::with_capacity(count);
         for _ in 0..count {
             source_table_ids.push(TableId(read_u32(input)?));
         }
-        check_ascending(&source_table_ids, "source_table_ids")?;
+        check_ascending(&source_table_ids, "view source_table_ids")?;
         let created_at_commit_ts = read_u64(input)?;
-        let count = read_bounded_count(input, 4, "output_names")?;
+        let count = read_bounded_count(input, 4, "view output_names")?;
         let mut output_names = Vec::with_capacity(count);
         for _ in 0..count {
             output_names.push(decode_str(input)?);
@@ -473,7 +488,7 @@ impl ViewTrigger {
             1 => Some(decode_str(input)?),
             _ => return Err(invalid("condition")),
         };
-        let count = read_bounded_count(input, 5 * 4, "trigger actions")?;
+        let count = read_bounded_count(input, 5 * 4, "view trigger actions")?;
         if count == 0 {
             return Err(invalid("body"));
         }
@@ -483,7 +498,7 @@ impl ViewTrigger {
             let table_id = TableId(read_u32(input)?);
             let schema_version = read_u32(input)?;
             let visible_columns = read_u32(input)?;
-            let count = read_bounded_count(input, 4, "trigger target_ordinals")?;
+            let count = read_bounded_count(input, 4, "view trigger target_ordinals")?;
             let mut target_ordinals = Vec::with_capacity(count);
             for _ in 0..count {
                 target_ordinals.push(read_u32(input)?);
@@ -552,7 +567,7 @@ impl OrdinaryViewEntry {
         let view_id = ViewId(read_u32(input)?);
         let name = decode_str(input)?;
         let sql_definition = decode_str(input)?;
-        let count = read_bounded_count(input, 6, "columns")?;
+        let count = read_bounded_count(input, 6, "view columns")?;
         let mut columns = Vec::with_capacity(count);
         for _ in 0..count {
             let column = decode_str(input)?;
@@ -576,7 +591,7 @@ impl OrdinaryViewEntry {
             _ => return Err(Error::InvalidSchema("invalid view check option".into())),
         };
         // Name length, event, condition tag and action count.
-        let count = read_bounded_count(input, 4 + 1 + 1 + 4, "triggers")?;
+        let count = read_bounded_count(input, 4 + 1 + 1 + 4, "view triggers")?;
         let mut triggers: Vec<ViewTrigger> = Vec::with_capacity(count);
         for _ in 0..count {
             let trigger = ViewTrigger::decode(input)?;
@@ -629,6 +644,10 @@ pub struct CatalogData {
     /// Seconds without use after which a view is dropped. Not part of [`ViewCatalogEntry`],
     /// whose encoding every view checkpoint and durable slot is compared with.
     pub view_ttl: BTreeMap<ViewId, u32>,
+    /// Ascending by ID.
+    pub subscriptions: Vec<SubscriptionEntry>,
+    /// One past the highest subscription ID ever assigned. Zero if there never was one.
+    pub next_subscription_id: u32,
     pub lsn: Lsn,
 }
 
@@ -641,6 +660,7 @@ impl CatalogData {
             payload.extend_from_slice(&entry.root_page_id.0.to_le_bytes());
             payload.extend_from_slice(&entry.next_row_id.0.to_le_bytes());
             payload.extend_from_slice(&entry.avg_varlen_budget.to_le_bytes());
+            payload.extend_from_slice(&entry.owner.map_or(0, |id| id.0).to_le_bytes());
         }
         payload.extend_from_slice(&(self.indexes.len() as u32).to_le_bytes());
         for entry in &self.indexes {
@@ -673,6 +693,11 @@ impl CatalogData {
         for entry in &self.ordinary_views {
             entry.encode(&mut payload);
         }
+        payload.extend_from_slice(&(self.subscriptions.len() as u32).to_le_bytes());
+        for entry in &self.subscriptions {
+            entry.encode(&mut payload);
+        }
+        payload.extend_from_slice(&self.next_subscription_id.to_le_bytes());
         let max_payload = buf.len() - PAGE_HEADER_SIZE - 4;
         if payload.len() > max_payload {
             return Err(Error::PageFull {
@@ -743,11 +768,16 @@ impl CatalogData {
             let root_page_id = PageId(read_u32(&mut slice)?);
             let next_row_id = RowId(read_u64(&mut slice)?);
             let avg_varlen_budget = read_u32(&mut slice)?;
+            let owner = match read_u32(&mut slice)? {
+                0 => None,
+                id => Some(SubscriptionId(id)),
+            };
             tables.push(TableCatalogEntry {
                 schema,
                 root_page_id,
                 next_row_id,
                 avg_varlen_budget,
+                owner,
             });
         }
         let index_count = read_u32(&mut slice)? as usize;
@@ -895,6 +925,21 @@ impl CatalogData {
             }
             ordinary_views.push(entry);
         }
+        let count = read_u32(&mut slice)? as usize;
+        if count > slice.len() / MIN_ENCODED_SUBSCRIPTION_LEN {
+            return Err(too_many(
+                "subscription",
+                count,
+                slice.len(),
+                MIN_ENCODED_SUBSCRIPTION_LEN,
+            ));
+        }
+        let mut subscriptions = Vec::with_capacity(count);
+        for _ in 0..count {
+            subscriptions.push(SubscriptionEntry::decode(&mut slice)?);
+        }
+        let next_subscription_id = read_u32(&mut slice)?;
+        check_subscriptions(&subscriptions, next_subscription_id, &tables).map_err(corrupt)?;
         if !slice.is_empty() {
             return Err(corrupt(format!(
                 "{} unexpected bytes after the catalog payload",
@@ -942,8 +987,52 @@ impl CatalogData {
             cdc_config,
             event_time,
             view_ttl,
+            subscriptions,
+            next_subscription_id,
             lsn: hdr.lsn,
         })
+    }
+}
+
+/// Every table with an owner is the copy of exactly one relation of that subscription, and every
+/// copy has the subscription as its owner.
+fn check_subscriptions(
+    subscriptions: &[SubscriptionEntry],
+    next_id: u32,
+    tables: &[TableCatalogEntry],
+) -> std::result::Result<(), String> {
+    let mut names = BTreeSet::new();
+    let mut previous = SubscriptionId(0);
+    let mut copies = BTreeMap::new();
+    for entry in subscriptions {
+        if entry.id <= previous || entry.id.0 >= next_id || !names.insert(&entry.name) {
+            return Err(format!(
+                "invalid ID or name of subscription '{}'",
+                entry.name
+            ));
+        }
+        previous = entry.id;
+        for relation in &entry.relations {
+            if copies.insert(relation.local_table, entry.id).is_some() {
+                return Err(format!(
+                    "table ID {} is the copy of two relations",
+                    relation.local_table.0
+                ));
+            }
+        }
+    }
+    for table in tables {
+        let id = table.schema.table_id;
+        if copies.remove(&id) != table.owner || (id.is_system() && table.owner.is_some()) {
+            return Err(format!("table ID {} has a wrong owner", id.0));
+        }
+    }
+    match copies.first_key_value() {
+        Some((id, _)) => Err(format!(
+            "a subscription references unknown table ID {}",
+            id.0
+        )),
+        None => Ok(()),
     }
 }
 
@@ -1026,6 +1115,7 @@ mod tests {
                 root_page_id: PageId(5),
                 next_row_id: RowId(9),
                 avg_varlen_budget: 16,
+                owner: None,
             }],
             indexes: Vec::new(),
             views: Vec::new(),
@@ -1034,6 +1124,8 @@ mod tests {
             cdc_config: CdcConfig::default(),
             event_time: Default::default(),
             view_ttl: Default::default(),
+            subscriptions: Vec::new(),
+            next_subscription_id: 0,
             lsn: Lsn(3),
         };
         let mut buf = vec![0u8; 4096];

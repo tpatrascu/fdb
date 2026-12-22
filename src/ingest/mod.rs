@@ -7,14 +7,27 @@
 //!
 //! [`IngestStream`] numbers the deltas of one application and applies each once. `positions.rs`
 //! stores the last number in the transaction that writes the rows.
+//!
+//! `frame.rs` encodes everything that crosses a process boundary: pushed deltas, and the snapshot
+//! and commits that one database copies from another. `subscription.rs` has the catalog entries for
+//! such copies.
 
 mod apply;
+mod frame;
 mod locate;
 pub(crate) mod positions;
 mod stream;
+pub(crate) mod subscription;
 mod view;
 
+pub use frame::{
+    CommitPart, FRAME_HEADER_LEN, Frame, FrameDecoder, FrameEntry, PushBatch, PushDelta,
+    RelationShape, encode_commit, encode_snapshot_rows, frame_len,
+};
 pub use stream::{IngestPosition, IngestStream, IngestStreamInfo, PushOutcome};
+pub use subscription::{
+    RelationId, RelationMapping, ReplicationScope, SubscriptionEntry, SubscriptionState,
+};
 
 use std::fmt;
 use std::sync::Arc;

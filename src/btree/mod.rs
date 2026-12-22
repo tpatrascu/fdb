@@ -37,7 +37,7 @@ use crate::page::pax_leaf::{
 use crate::page::varlen::{VarKind, overflow_threshold, read_overflow_page};
 use crate::page::{PageBuf, PageHeader, PageType, stamp_page_checksum};
 use crate::storage::buffer_pool::{BufferPool, PageWriteGuard};
-use crate::types::{Lsn, PageId, Row, RowId, TableId, TableSchema, TxnId, Value};
+use crate::types::{Lsn, PageId, Row, RowId, SubscriptionId, TableId, TableSchema, TxnId, Value};
 use crate::wal::record::WalRecord;
 
 /// Live in-memory handle for a table's clustered B+ tree.
@@ -47,6 +47,8 @@ pub struct TableHandle {
     pub root_page_id: AtomicU32,
     pub next_row_id: AtomicU64,
     pub avg_varlen_budget: u32,
+    /// The subscription that fills this table, `None` for any other table.
+    pub owner: Option<SubscriptionId>,
     /// Spans a base-row mutation and the secondary index maintenance that belongs to it.
     ///
     /// Indexed writers hold it **shared** for that whole span; `VACUUM` holds it
@@ -86,6 +88,7 @@ impl TableHandle {
         root_page_id: PageId,
         next_row_id: RowId,
         avg_varlen_budget: u32,
+        owner: Option<SubscriptionId>,
     ) -> Self {
         let table_id = schema.table_id;
         Self {
@@ -94,6 +97,7 @@ impl TableHandle {
             root_page_id: AtomicU32::new(root_page_id.0),
             next_row_id: AtomicU64::new(next_row_id.0.max(1)),
             avg_varlen_budget,
+            owner,
             index_maintenance_lock: RwLock::new(()),
             unique_lock: Mutex::new(()),
             smo_lock: RwLock::new(()),
@@ -1772,7 +1776,7 @@ mod tests {
             columns: vec![ColumnDef::new("v", DataType::Int64, false)],
         };
         let root = init_empty_table_root(&bp, &schema, 32).unwrap();
-        let table = TableHandle::new(schema.clone(), root, RowId(1), 32);
+        let table = TableHandle::new(schema.clone(), root, RowId(1), 32, None);
         let bound = RowId(u64::MAX);
         // Build an on-page leaf at the sentinel to distinguish a complete
         // structural traversal from one limited by a row scan's upper bound.
@@ -1821,7 +1825,7 @@ mod tests {
             columns: vec![ColumnDef::new("v", DataType::Int64, false)],
         };
         let root = init_empty_table_root(&bp, &schema, 32).unwrap();
-        let table = TableHandle::new(schema.clone(), root, RowId(2), 32);
+        let table = TableHandle::new(schema.clone(), root, RowId(2), 32, None);
         let snapshot = manager.begin();
         bp.fetch_write(root).unwrap().with_mut(|bytes| {
             PaxLeafMut::open(bytes)
@@ -1885,7 +1889,7 @@ mod tests {
             ],
         };
         let root = init_empty_table_root(&bp, &schema, 64).unwrap();
-        let table = TableHandle::new(schema.clone(), root, RowId(1), 64);
+        let table = TableHandle::new(schema.clone(), root, RowId(1), 64, None);
 
         let before = bp.stats();
         let empty = split_table_morsels(&bp, &table, RowId(1)..RowId(1), 4).unwrap();

@@ -77,6 +77,7 @@ pub enum CdcDdlEvent {
     CreateTable {
         table_id: TableId,
         schema: TableSchema,
+        primary_key: Vec<usize>,
     },
     AddColumn {
         table_id: TableId,
@@ -112,7 +113,7 @@ pub struct CdcSlot {
 | `CdcEntry::ZSetDelta` | Pure Feldera-style Z-set delta: `delta` is an [`ExecBatch`](../src/exec/batch.rs) containing **only user columns** (no `_row_id`, no before/after envelope) plus an explicit `Int64Array` of **strictly non-zero weights** (`delta.weights_slice()`). Zero-weight rows are rejected on both encode (`encode_cdc_entry`) and decode (`decode_cdc_entry`) in [`codec.rs`](../src/cdc/codec.rs). |
 | Chunk coalescing | A large transaction may be split into multiple `LogicalDeltaChunk`s in `wal.log` and in the `.clog` frame payload, but `unpack_frame_entries` ([`codec.rs`](../src/cdc/codec.rs)) coalesces consecutive `ZSetDelta` chunks with the same `(table_id, schema_version)` back into a **single** `CdcEntry::ZSetDelta` per table per `CdcBatch`, ordered by ascending `TableId`. |
 | Column name resolution | Because `ColumnarBlock` embeds column types and nullability (but not names), `CdcReader` ([`reader.rs`](../src/cdc/reader.rs)) resolves Arrow field names in priority order: (1) `local_col_names` tracked from `CreateTable` / `AddColumn` events seen by that reader, (2) `CdcLog::table_column_names(table_id)` populated from the live catalog on `Database::open` / DDL, (3) synthetic fallback names `c0`, `c1`, ... (for example, when replaying history of a table dropped before reopen without having read its `CreateTable` event). |
-| `CdcDdlEvent::CreateTable` | Carries the initial `table_id` and full `TableSchema` (`version == 1`). Logged on both `Database::create_table` and `Database::create_table_with_indexes`. |
+| `CdcDdlEvent::CreateTable` | Carries the initial `table_id`, the full `TableSchema` (`version == 1`) and the ordinals of the primary key columns in key order, none for a table without a primary key. Other indexes are not reported. Logged on both `Database::create_table` and `Database::create_table_with_indexes`. |
 | `CdcDdlEvent::AddColumn` | Carries `table_id`, the incremented `schema_version`, and the appended `ColumnDef` (including `nullable` and optional `default`). Guaranteed to appear at an earlier `commit_ts` than the first `ZSetDelta` bearing the new `schema_version`. |
 | `CdcDdlEvent::RenameTable` | The table ID and row shape stay the same. Update the name and schema version. Slots continue following the ID. |
 | `CdcDdlEvent::DropTable` | Carries only `table_id`. **Emits no `-1` per-row retractions** for surviving rows of the dropped table — consumers must clear their local state for `table_id` upon receiving `DropTable`. |
@@ -136,7 +137,7 @@ All row mutations go through `TxnState::{insert, update, delete}` ([`db.rs`](../
 | `INSERT ... ON CONFLICT DO NOTHING` (unique conflict hit) | Nothing (`execute_insert_or_upsert_row` returns early in [`executor.rs`](../src/sql/executor.rs)) | **Nothing logged** for the skipped row. |
 | `INSERT ... ON CONFLICT DO UPDATE` (conflict hit, `WHERE` false or null) | Nothing | **Nothing logged** for the skipped row. |
 | `INSERT ... ON CONFLICT DO UPDATE` (conflict hit, `WHERE` true or omitted) | `(old_values, -1)` and `(new_values, +1)` via `txn.update` | Same as `UPDATE` (including zero-weight cancellation if values are unchanged). |
-| `CREATE TABLE` (`create_table` / `create_table_with_indexes`) | N/A (DDL) | Single-entry `CdcBatch` with `txn_id = TxnId::NONE`, `CdcEntry::Ddl(CdcDdlEvent::CreateTable { table_id, schema })` only when the effective recording scope is `CdcRecordingScope::AllTables`. `IF NOT EXISTS` on an existing table emits nothing. |
+| `CREATE TABLE` (`create_table` / `create_table_with_indexes`) | N/A (DDL) | Single-entry `CdcBatch` with `txn_id = TxnId::NONE`, `CdcEntry::Ddl(CdcDdlEvent::CreateTable { table_id, schema, primary_key })` only when the effective recording scope is `CdcRecordingScope::AllTables`. `IF NOT EXISTS` on an existing table emits nothing. |
 | `ALTER TABLE ... ADD COLUMN` (`alter_table_add_column`) | N/A (DDL) | Single-entry `CdcBatch` with `txn_id = TxnId::NONE`, `CdcEntry::Ddl(CdcDdlEvent::AddColumn { table_id, schema_version, column })` only when `table_id` is in the effective recording scope. |
 | `ALTER TABLE ... RENAME TO` (`rename_table`) | N/A (DDL) | One `RenameTable` event with old and new names and the new schema version if the table is in scope. No row deltas. |
 | `DROP TABLE` (`drop_table`) | N/A (DDL) | Single-entry `CdcBatch` with `txn_id = TxnId::NONE`, `CdcEntry::Ddl(CdcDdlEvent::DropTable { table_id })` only when `table_id` is in the effective recording scope; also strips `table_id` from persisted `CdcConfig` (`capture` and `table_retention`). **No `-1` row retractions.** `IF EXISTS` on a missing table emits nothing. |
@@ -250,8 +251,8 @@ If the destination does not need changes from while it was away, use `open_view_
 
 A production consumer needs **at-least-once delivery from `fdb` + idempotent apply at the destination** to achieve gap-free, duplicate-free replication:
 
-1. Create a pending generation. Enumerate `snapshot.schemas()` to include empty tables. Stream all visible matching rows at weight +1 with `snapshot.scan`. The scan consumes the snapshot and releases its MVCC pin.
-2. Install the snapshot, generation and watermark atomically at the destination. Call `complete()` on the returned handle only after the installation is durable. Reopen after an uncertain completion to inspect the generation. Drop and replace an interrupted pending bootstrap.
+1. Create a pending generation. Enumerate `snapshot.schemas()` to include empty tables. `snapshot.primary_keys()` has the primary key columns of each. Stream all visible matching rows at weight +1 with `snapshot.scan`. The scan consumes the snapshot and releases its MVCC pin.
+2. Install the snapshot, generation and watermark atomically at the destination. Call `complete()` on the returned handle only after the installation is durable. If the handle is lost, for example in a restart after the installation, call `Database::complete_cdc_bootstrap(slot, generation)`. It can be repeated. Drop and replace an interrupted pending bootstrap.
 3. For each matching commit, persist the changes and a receipt keyed by `(slot_name, generation, commit_ts)` in one destination transaction. A crash before acknowledgement can redeliver the commit. Check the receipt before applying signed weights again.
 4. Persist progress after all earlier destination writes. Acknowledge the latest delivered boundary. If retention or permanent history loss expires the slot, drop its exact generation and bootstrap again.
 
@@ -504,7 +505,7 @@ fn main() -> fdb::Result<()> {
 }
 ```
 
-If a process crashes *before* `install_snapshot` succeeds, the slot was persisted in `manifest.current` without a complete destination snapshot. On restart, inspect your destination's `bootstrapped` state: if bootstrap never finished, drop the abandoned slot (or create a new slot name, bootstrap, and drop the old one) so its retention pin does not accumulate unacknowledged segments.
+If a process crashes *before* `install_snapshot` succeeds, the slot was persisted in `manifest.current` without a complete destination snapshot. On restart, inspect your destination's `bootstrapped` state: if the snapshot is installed, call `complete_cdc_bootstrap` with its generation. If bootstrap never finished, drop the abandoned slot (or create a new slot name, bootstrap, and drop the old one) so its retention pin does not accumulate unacknowledged segments.
 
 ---
 

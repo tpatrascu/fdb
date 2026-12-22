@@ -251,8 +251,8 @@ pub use exec::{
     execute_pipeline, execute_pipelines,
 };
 pub use ingest::{
-    ConflictKind, IngestConfig, IngestCounts, IngestDelta, IngestPosition, IngestStream,
-    IngestStreamInfo, IngestTarget, PushOutcome, RowConflict,
+    ConflictKind, Frame, FrameDecoder, IngestConfig, IngestCounts, IngestDelta, IngestPosition,
+    IngestStream, IngestStreamInfo, IngestTarget, PushOutcome, RowConflict,
 };
 pub use mvcc::hint_sweeper::{HintSweepResult, HintSweeperConfig, HintSweeperStats};
 pub use page::DEFAULT_PAGE_SIZE;
@@ -262,8 +262,8 @@ pub use sql::types::ColumnMeta;
 pub use sql::{CancelToken, ReadOnlyGuard, SqlBatchStream, SqlResult, SqlSession};
 pub use storage::buffer_pool::{BufferPoolStats, FetchHint};
 pub use types::{
-    ColumnDef, DataType, IndexDef, IndexId, Lsn, MAX_ARRAY_ELEMENTS, MAX_LIST_DEPTH, OrdValue,
-    PageId, Row, RowId, RowTuple, ScalarType, TableId, TableSchema, TxnId, Value, ViewId, Weight,
-    values_to_tuple,
+    ColumnDef, DataType, DatabaseId, IndexDef, IndexId, Lsn, MAX_ARRAY_ELEMENTS, MAX_LIST_DEPTH,
+    OrdValue, PageId, Row, RowId, RowTuple, ScalarType, SubscriptionId, TableId, TableSchema,
+    TxnId, Value, ViewId, Weight, values_to_tuple,
 };
 pub use wal::manager::{GroupCommitConfig, WalStats};

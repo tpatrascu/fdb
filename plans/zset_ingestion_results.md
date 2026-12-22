@@ -1,10 +1,10 @@
 # Z-set ingestion — implementation results
 
-- **Snapshot** — 2026-12-22. Z1 is commit `11333a1`, Z2 is `16df024`, Z3 is the working tree based on it
+- **Snapshot** — 2026-12-22. Z1 is commit `11333a1`, Z2 is `16df024`, Z3 is `d5911a5`, Z4 is the working tree based on it
 - **Specification** — [Z-set ingestion](../specs/zset_ingestion.md)
 - **Plan** — [Phases Z1–Z8](zset_ingestion_plan.md)
 
-**Current status.** Z1 to Z3 are implemented. Z4–Z8 are open.
+**Current status.** Z1 to Z4 are implemented. Z5–Z8 are open.
 
 ## 1. Z1 — Apply a delta to base tables
 
@@ -180,3 +180,53 @@ Dropping a view while its checkpoint was being written could leave an empty `vie
 - **Hidden values.** Tests check that they do not appear in conflicts, or in the error when an expression fails for a stored row.
 - **Clients.** Three clients per view with random edits, conflicts, lost answers and reconnects, seeds 61–66, on sync, async and in-memory views. Sync and async views also run with durable slots. After every step each client checks that it shows no edit twice, and in the end all copies equal the view.
 - **Threads.** `clients_of_views_converge_while_others_write` in [`concurrency_tests.rs`](../tests/concurrency_tests.rs) runs four clients on a sync and an async view next to SQL updates, `VACUUM` and checkpoints, seeds 71–75.
+
+## 11. Z4 — Formats
+
+**Existing databases have to be created again.** All formats keep version 1. Opening an older database fails with `the database has no ID; if an earlier build created it, create it again`.
+
+| Step | Place |
+| --- | --- |
+| `database_id`, `Database::database_id()` | Bytes 112–127 of the meta page, [`page/meta.rs`](../src/page/meta.rs) |
+| Table owner | `TableCatalogEntry` and `TableHandle` |
+| Subscriptions and their next ID | [`ingest/subscription.rs`](../src/ingest/subscription.rs), `CatalogData`, `CatalogChange` |
+| Primary key columns | `CdcDdlEvent::CreateTable`, `CdcSnapshot::primary_keys()` |
+| `Database::complete_cdc_bootstrap` | [`db/cdc.rs`](../src/db/cdc.rs) |
+| Frames, splitting of commits and snapshots | [`ingest/frame.rs`](../src/ingest/frame.rs), described in the [Rust API](../docs/RUST_API.md#frames-for-another-process-ingestframers) and the [storage format](../docs/STORAGE_FORMAT.md#88-frames-for-other-processes-fdbz-format-v1) |
+
+Nothing creates subscriptions or owned tables yet, and nothing enforces ownership. That is Z5.
+
+### Different from the plan
+
+- **New direct dependency.** `getrandom` provides the ID. It was already compiled as a dependency of Arrow.
+- **Owner.** The entry stores a subscription ID or `0`. System tables are recognized by their fixed IDs, as before, so they have no owner of their own.
+
+### Details the specification leaves open
+
+- **Checks on open.** The owner of each table and the relations of the subscriptions must agree in both directions. The slot generation is `0` exactly while the state is `Bootstrapping`, because ZI-27 stores both in the same step.
+- **Dropped copies.** Dropping an owned table also removes its relation from the subscription. Otherwise the catalog could not be opened again.
+- **Schemas in frames** are limited to 256 KiB per DDL event or `SnapshotBegin`. A catalog has to fit in one page of at most 64 KiB. Without this limit, a default value could need 32 times its size in memory.
+- **Memory.** Decoded rows keep their memory reserved until they are dropped. `MemoryLimitExceeded` is the only error of the decoder besides `IngestFrameCorrupt`.
+- **Part numbers** start at 0. The decoder keeps the state of one connection and rejects other frames between the parts of a commit.
+- **Row counts** in `SnapshotEnd` are sums of weights. The receiver compares them in Z5.
+- **Oversized rows.** A row that does not fit in the requested frame size gets a frame of its own. Beyond 256 MiB, encoding fails.
+- **Push targets.** `PushBatch::resolve` finds the targets by name. `apply_zset` already compared all column names and types, so the frame code does not repeat it.
+
+### Outdated documentation
+
+The hex dump of a CDC frame lacked the field `wall_time_ms`. It was captured again, like those of the meta page and the WAL.
+
+## 12. Z4 — Checks
+
+| Check | Result |
+| --- | --- |
+| `cargo fmt --all -- --check` | Passed |
+| `cargo clippy --locked --all-targets` | No warnings |
+| `cargo test --locked --all-targets`, 38 binaries, four at a time | 1,405 passed, 7 ignored |
+| Doc tests | Passed |
+
+- **Frames.** [`ingest_frame_tests.rs`](../tests/ingest_frame_tests.rs) takes frames of every kind with all column types and tries every truncation, every single bit flip and six extreme values at every offset. Bit flips run without a correction, with a corrected frame checksum, and with corrected checksums of the blocks inside as well. No single allocation may exceed 64 times the frame plus 4 KiB. With corrected checksums, a flip can give another valid frame, so these cases only require that nothing panics or allocates too much.
+- **Real data.** A snapshot, an update of 500 rows, a `CREATE TABLE` and the changes of a view go through small frames and must arrive complete.
+- **Database ID.** It survives a reopen, a checkpoint and a meta page that is restored from the WAL. Two new databases get different IDs.
+- **Catalog.** Nine kinds of damage to owners and subscriptions are refused on open. Owners and subscriptions survive `ADD COLUMN`, a rename, `TRUNCATE`, `DROP` and a reopen. The entries are written by the test, since nothing creates them yet.
+- **Not tested.** The operating system refusing a random number.

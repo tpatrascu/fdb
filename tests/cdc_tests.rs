@@ -641,8 +641,13 @@ fn ddl_events_schema_evolution_normalization_and_post_drop_history() {
     // exactly what `normalize_delta_to_schema` needs as `recorded_schema` below -- taken from
     // the stream itself rather than a local, since the table no longer exists in the catalog.
     let v1_schema = match &batches[0].entries[0] {
-        CdcEntry::Ddl(CdcDdlEvent::CreateTable { table_id, schema }) => {
+        CdcEntry::Ddl(CdcDdlEvent::CreateTable {
+            table_id,
+            schema,
+            primary_key,
+        }) => {
             assert_eq!(*table_id, tid);
+            assert!(primary_key.is_empty());
             assert_eq!(schema.version, 1);
             schema.clone()
         }
@@ -5063,4 +5068,78 @@ fn view_writes_record_only_the_changes_of_their_tables() {
     let (views, direct) = (run("view_writes", true), run("direct_writes", false));
     assert_eq!(views, direct);
     assert_eq!(views.1.len(), 4);
+}
+
+/// A consumer that lost its handle, for example in a restart, completes its slot by name.
+#[test]
+fn a_bootstrap_is_completed_by_name_and_generation() {
+    let dir = test_dir("complete_by_name");
+    let db = Arc::new(Database::open(&dir, DbConfig::default()).unwrap());
+    db.update_cdc_config(|c| c.capture = CdcCaptureMode::AllTables)
+        .unwrap();
+    let t = db
+        .create_table("t", vec![ColumnDef::new("n", DataType::Int64, false)])
+        .unwrap();
+    db.create_materialized_view("v", "SELECT n FROM t", fdb::ViewRefreshMode::Sync)
+        .unwrap();
+    let (tables, snapshot) = db
+        .create_cdc_slot_with_snapshot("tables", fdb::CdcSubscription::AllTables)
+        .unwrap();
+    drop(snapshot);
+    let (view, snapshot) = db.create_view_cdc_slot_with_snapshot("view", "v").unwrap();
+    drop(snapshot);
+    drop(db);
+    let db = Arc::new(Database::open(&dir, DbConfig::default()).unwrap());
+    for (name, generation) in [("tables", tables.generation), ("view", view.generation)] {
+        for wrong in [0, generation + 1] {
+            assert!(matches!(
+                db.complete_cdc_bootstrap(name, wrong),
+                Err(Error::CdcStaleGeneration(_))
+            ));
+        }
+        assert!(matches!(
+            db.open_cdc_slot(name),
+            Err(Error::CdcBootstrapPending(_))
+        ));
+        db.complete_cdc_bootstrap(name, generation).unwrap();
+    }
+    assert!(matches!(
+        db.complete_cdc_bootstrap("missing", 1),
+        Err(Error::CdcSlotNotFound(_))
+    ));
+    drop(db);
+    let db = Arc::new(Database::open(&dir, DbConfig::default()).unwrap());
+    let mut txn = db.begin_txn();
+    txn.insert(t, vec![Value::Int64(1)]).unwrap();
+    let committed = txn.commit().unwrap();
+    for (name, generation) in [("tables", tables.generation), ("view", view.generation)] {
+        // The answer to the first call may have been lost.
+        db.complete_cdc_bootstrap(name, generation).unwrap();
+        let mut reader = db.open_cdc_slot(name).unwrap();
+        let commit = loop {
+            match reader
+                .next_event_blocking(Some(Duration::from_secs(8)))
+                .unwrap()
+            {
+                Some(fdb::CdcReadEvent::Batch(batch)) => break batch.commit_ts,
+                Some(fdb::CdcReadEvent::Progress { through_commit_ts }) => {
+                    assert!(through_commit_ts < committed, "{name}");
+                }
+                None => panic!("{name}: no commit"),
+            }
+        };
+        assert_eq!(commit, committed);
+    }
+    // A slot that replaced the completed one has a generation of its own.
+    db.drop_cdc_slot("tables", tables.generation).unwrap();
+    let (next, _) = db
+        .create_cdc_slot_with_snapshot("tables", fdb::CdcSubscription::AllTables)
+        .unwrap();
+    assert_ne!(next.generation, tables.generation);
+    assert!(matches!(
+        db.complete_cdc_bootstrap("tables", tables.generation),
+        Err(Error::CdcStaleGeneration(_))
+    ));
+    drop(db);
+    std::fs::remove_dir_all(dir).unwrap();
 }

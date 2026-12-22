@@ -65,6 +65,7 @@ impl Database {
                 PageId::NONE,
                 RowId(1),
                 self.config.avg_varlen_budget,
+                None,
             ))],
             &[],
         )?;
@@ -75,6 +76,7 @@ impl Database {
             root_page_id,
             RowId(1),
             self.config.avg_varlen_budget,
+            None,
         ));
 
         // Determinate stage: log the prospective catalog before any live map can observe the
@@ -85,6 +87,7 @@ impl Database {
         let ddl = record.then(|| CdcDdlEvent::CreateTable {
             table_id,
             schema: schema.clone(),
+            primary_key: Vec::new(),
         });
         let (lsn, pending_ddl) = self.log_catalog_image_with_ddl(&image, ddl)?;
 
@@ -240,6 +243,7 @@ impl Database {
                 PageId::NONE,
                 RowId(1),
                 self.config.avg_varlen_budget,
+                None,
             ))],
             &index_defs
                 .iter()
@@ -253,6 +257,7 @@ impl Database {
             root_page_id,
             RowId(1),
             self.config.avg_varlen_budget,
+            None,
         ));
 
         let mut staged = vec![root_page_id];
@@ -278,6 +283,10 @@ impl Database {
             .then(|| CdcDdlEvent::CreateTable {
                 table_id,
                 schema: schema.clone(),
+                primary_key: index_handles
+                    .iter()
+                    .find(|index| index.def.is_primary)
+                    .map_or_else(Vec::new, |index| index.def.column_indices.clone()),
             });
         let (lsn, pending_ddl) = self.log_catalog_image_with_ddl(&image, ddl)?;
 
@@ -571,6 +580,7 @@ impl Database {
                             .load(std::sync::atomic::Ordering::Acquire),
                     ),
                     handle.avg_varlen_budget,
+                    handle.owner,
                 ))],
                 &[],
             )?;
@@ -622,6 +632,7 @@ impl Database {
                 handle.root_page(),
                 RowId(handle.next_row_id.load(AtomicOrdering::Acquire)),
                 handle.avg_varlen_budget,
+                handle.owner,
             ))],
             &[],
         )?;
@@ -798,6 +809,9 @@ impl Database {
                 cat.incomplete_drop = Some(table_id);
                 cat.table_ids_by_name.remove(name);
                 cat.tables_by_id.remove(&table_id);
+                cat.subscriptions
+                    .iter_mut()
+                    .for_each(|s| s.remove_table(table_id));
                 if cat.cdc_config.remove_table(table_id) {
                     updated_cdc_cfg = Some(cat.cdc_config.clone());
                 }
@@ -990,6 +1004,7 @@ impl Database {
             new_root,
             RowId(1),
             handle.avg_varlen_budget,
+            handle.owner,
         ));
         let mut staged = vec![new_root];
         let mut new_index_handles = Vec::with_capacity(index_handles.len());

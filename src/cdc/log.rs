@@ -1862,8 +1862,16 @@ impl CdcLog {
         self.validate_slot(&self.lock_inner(), slot).map(|_| ())
     }
 
+    /// Allow the slot of `handle` to be opened. Does nothing if that happened before.
     pub(crate) fn complete_bootstrap(&self, handle: &CdcSlot) -> Result<()> {
         let mut guard = self.lock_inner();
+        if guard.manifest.slots.iter().any(|slot| {
+            slot.name == handle.name
+                && slot.generation == handle.generation
+                && !slot.bootstrap_pending
+        }) {
+            return Ok(());
+        }
         if handle.view_epoch.is_none() {
             self.check_projection(&guard)?;
         }

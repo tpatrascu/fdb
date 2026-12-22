@@ -102,6 +102,7 @@ Logical CDC settings (`CdcConfig`) are stored internally in `CatalogData` rather
 | --- | --- | --- |
 | `dir` | `(&self) -> &Path` | Database directory path. |
 | `config` | `(&self) -> &DbConfig` | Effective `DbConfig` (with on-disk `page_size` resolved). |
+| `database_id` | `(&self) -> DatabaseId` | Random 128-bit ID from the creation of the database. A copy of its files has the same one. |
 | `memory_manager` | `(&self) -> &Arc<MemoryManager>` | Shared execution memory tracker. |
 | `spill_manager` | `(&self) -> &Arc<SpillManager>` | Shared temporary spill file manager. |
 | `last_recovery` | `(&self) -> Option<&RecoveryResult>` | Recovery report from `Database::open` (`None` for a freshly created database). |
@@ -475,6 +476,46 @@ cancel out. Two rules prevent an edit from being displayed twice:
 `wait_for_view_commit_ts`, then `next_batch` until it returns `None`. A slot reports such commits as
 `CdcReadEvent::Progress`.
 
+### Frames for another process ([ingest/frame.rs](../src/ingest/frame.rs))
+
+fdb has no server. To send deltas over your own connection, turn them into `Frame`s, which are
+self-contained byte strings. The layout is in [Storage format](STORAGE_FORMAT.md#88-frames-for-other-processes-fdbz-format-v1).
+
+```rust
+// Client
+let push = PushBatch { stream: "sensor-7".into(), epoch, seq, deltas: vec![PushDelta { relation: "t".into(), rows }] };
+connection.write_all(&Frame::Push(push).encode()?)?;
+
+// Server, for each connection
+let mut decoder = FrameDecoder::new(db.memory_manager());
+if let Frame::Push(push) = decoder.decode(&bytes)? {
+    stream.push(push.seq, &push.resolve(&db)?)?;
+}
+```
+
+| Item | Description |
+| --- | --- |
+| `Frame::encode(&self) -> Result<Vec<u8>>` | One frame. Its payload is limited to 256 MiB. |
+| `frame_len(header: &[u8]) -> Result<usize>` | The length of a frame from its first `FRAME_HEADER_LEN` bytes, to cut a byte stream into frames. |
+| `FrameDecoder::decode(&mut self, bytes: &[u8]) -> Result<Frame>` | Decodes exactly one frame and checks that the parts of a commit arrive without gaps. |
+| `encode_commit(batch, max_bytes, emit) -> Result<()>` | A `CdcBatch` of a slot as `CommitPart` frames. Changes of a view are read piece by piece and may exceed memory. |
+| `encode_snapshot_rows(relation, rows, max_bytes, emit) -> Result<()>` | Rows of a slot's snapshot as `SnapshotRows` frames. |
+| `RelationShape::of_table(schema, primary_key)` | The columns of a table for `SnapshotBegin`. |
+| `PushBatch::resolve(&self, db) -> Result<Vec<IngestDelta>>` | Finds the targets by name. The push then compares all column names and types. |
+
+- **Untrusted input.** The decoder checks every length against the received bytes and never panics.
+  Everything wrong is `Error::IngestFrameCorrupt`. The checksum detects damage, not tampering, so
+  authenticate and encrypt the connection yourself.
+- **Limit the input.** `frame_len` can return up to 256 MiB. Set a lower limit for your connection
+  and do not allocate the whole length before the bytes arrive.
+- **Memory.** Decoded rows are counted by the given `MemoryManager` until they are dropped. If they
+  do not fit, `decode` returns `Error::MemoryLimitExceeded`, and the same frame can be tried again.
+- **Epoch.** `PushBatch::epoch` is only transported. Compare it with `IngestPosition::epoch` to
+  refuse a client whose stream was opened again.
+- **Incomplete commits.** Apply the parts of a commit together, once the one with `last` arrived.
+- **Column names** are part of a push. In snapshots and commits, rows have the columns `c0`, `c1`
+  and so on. The names are in the `RelationShape` and in DDL events.
+
 ## Arrow batch scans, cursors, and morsel parallelism
 
 Both `Transaction<'db>` and `OwnedTransaction` expose four Arrow-native scan methods over
@@ -779,6 +820,7 @@ retention model, degradation semantics, and on-disk segment lifecycle.
 | --- | --- | --- |
 | `create_cdc_slot` | `(&self, name: &str, from_commit_ts: u64, subscription: CdcSubscription) -> Result<CdcSlot>` | Inclusive covered start for an initialized replica. |
 | `create_cdc_slot_with_snapshot` | `(self: &Arc<Self>, name: &str, subscription: CdcSubscription) -> Result<(CdcSlot, CdcSnapshot)>` | Freeze selected schemas and visible rows at the pending slot cut. |
+| `complete_cdc_bootstrap` | `(&self, slot: &str, generation: u64) -> Result<()>` | Completes the bootstrap of a table or view slot without its `CdcBootstrap` handle, for example after a restart. Call it only once the snapshot is durable at the destination. Can be repeated. Fails with `CdcStaleGeneration` for any other generation. |
 | `create_view_cdc_slot_with_snapshot` | `(&self, name: &str, view_name: &str) -> Result<(CdcSlot, CdcViewSnapshot)>` | Subscribe durably to the output of a materialized view. See [durable view subscriptions](CDC.md#durable-view-subscriptions). |
 | `create_filtered_view_cdc_slot_with_snapshot` | `(&self, name: &str, view_name: &str, predicate: &str) -> Result<(CdcSlot, CdcViewSnapshot)>` | The same for the output rows that satisfy a SQL expression. |
 | `create_view_cdc_slot` | `(&self, name: &str, view_name: &str, from_commit_ts: u64, predicate: Option<&str>) -> Result<CdcSlot>` | Inclusive start in output that another slot still retains, for an initialized replica. |
@@ -803,7 +845,7 @@ retention model, degradation semantics, and on-disk segment lifecycle.
 | `CdcReader::position(&self) -> u64` | Highest `commit_ts` returned or skipped so far (`0` before reading commit 1). |
 | `CdcBatch` | `{ commit_ts: u64, txn_id: TxnId, entries: Vec<CdcEntry> }` — one atomic committed transaction or DDL event. |
 | `CdcEntry` | `ZSetDelta { table_id: TableId, schema_version: u32, delta: ExecBatch }` or `Ddl(CdcDdlEvent)`. |
-| `CdcDdlEvent` | `CreateTable { table_id, schema }`, `AddColumn { table_id, schema_version, column }`, or `DropTable { table_id }`. Provides `table_id(&self) -> TableId`. |
+| `CdcDdlEvent` | `CreateTable { table_id, schema, primary_key }`, `AddColumn { table_id, schema_version, column }`, or `DropTable { table_id }`. Provides `table_id(&self) -> TableId`. |
 | `CdcSlot` | Public fields are `name`, `acked_commit_ts`, `generation`, `subscription` and `bootstrap_pending`. |
 | `CdcSlotReader` | `next_event()` and `next_event_blocking(timeout)` yield `CdcReadEvent::Batch` or `Progress`. Use `generation()`, `position()`, `stats()` and `ack(ts)`. See [scoping and receipts](CDC.md#scope-and-durable-events). |
 
@@ -1047,6 +1089,7 @@ flowchart TD
 | `IngestRejected { relation, reason }` | Active, nothing was written | Fix the delta. It can never apply as it is. |
 | `IngestTargetInvalid(reason)` | Active, or abort-only if a column was added during the writes | Call `Database::ingest_target` again and build the delta for the current columns. |
 | `IngestSequence { expected, got }` | N/A, nothing was written | A batch is missing. Continue with batch `expected`. |
+| `IngestFrameCorrupt(reason)` | N/A, nothing was written | Discard the frame and the incomplete commit it belongs to. Request them again with a new `FrameDecoder`. |
 | `IngestStreamFenced(name)` | N/A, nothing was written | Another handle owns the stream, or it was dropped. Stop, or open the stream again if this instance should take over. |
 | `RecoveryRequired(table_id)` | N/A (table/catalog left in incomplete drop or structural failure, or an ingest stream whose last commit has an unknown outcome) | Drop all handles to `Database` and reopen for recovery. |
 | `CdcSlotExpired { slot, requested_ts, min_available_ts }` | N/A | Consumer fell behind `cdc.max_retention_bytes` (or used an unpinned ad-hoc reader). Re-bootstrap via `create_cdc_slot_with_snapshot`. |

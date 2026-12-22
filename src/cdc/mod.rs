@@ -726,6 +726,8 @@ pub enum CdcDdlEvent {
     CreateTable {
         table_id: TableId,
         schema: TableSchema,
+        /// Ordinals of the primary key columns in key order. Empty without a primary key.
+        primary_key: Vec<usize>,
     },
     AddColumn {
         table_id: TableId,

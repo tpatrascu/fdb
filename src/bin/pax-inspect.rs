@@ -90,6 +90,7 @@ fn cmd_summary(db_dir: &Path) -> fdb::Result<()> {
     // Printed so an operator can tell which build can open a file before swapping binaries;
     // `MetaPageData::read_from` only accepts an exact match, so reaching here proves equality.
     println!("Format Version   : {}", fdb::page::meta::FORMAT_VERSION);
+    println!("Database ID      : {}", meta.database_id);
     println!("Page Size        : {} bytes", meta.page_size);
     println!(
         "Pages on Disk    : {} (next_page_id={})",
@@ -112,6 +113,7 @@ fn cmd_summary(db_dir: &Path) -> fdb::Result<()> {
     println!("Ordinary views   : {}", catalog.ordinary_views.len());
     let triggers = catalog.ordinary_views.iter().map(|v| v.triggers.len());
     println!("View triggers    : {}", triggers.sum::<usize>());
+    println!("Subscriptions    : {}", catalog.subscriptions.len());
     println!(
         "CDC Config       : capture={:?} min_ret={}s max_ret={}s max_bytes={}B view_min={}s view_max={}s view_bytes={}B table_overrides={} view_overrides={}",
         catalog.cdc_config.capture,
@@ -133,6 +135,28 @@ fn cmd_summary(db_dir: &Path) -> fdb::Result<()> {
     }
     for (id, secs) in &catalog.view_ttl {
         println!("View {} TTL {} s", id.0, secs);
+    }
+    for entry in &catalog.subscriptions {
+        println!(
+            "Subscription '{}' (id={}, {:?}, source={}, slot='{}' generation {}, DDL applied up to {})",
+            entry.name,
+            entry.id.0,
+            entry.state,
+            entry.source_id,
+            entry.slot_name,
+            entry.slot_generation,
+            entry.ddl_applied_ts
+        );
+        println!("  Prefix '{}', {:?}", entry.name_prefix, entry.scope);
+        for id in &entry.upstream_ids {
+            println!("  Upstream database {id}");
+        }
+        for relation in &entry.relations {
+            println!(
+                "  {:?} version {} -> table {}",
+                relation.source, relation.source_version, relation.local_table.0
+            );
+        }
     }
     for entry in &catalog.tables {
         let mut leaf_count = 0usize;
@@ -156,12 +180,15 @@ fn cmd_summary(db_dir: &Path) -> fdb::Result<()> {
             0.0
         };
         println!(
-            "\n  Table '{}' (id={}, schema_v={}, root=Page {}, height={})",
+            "\n  Table '{}' (id={}, schema_v={}, root=Page {}, height={}{})",
             entry.schema.name,
             entry.schema.table_id.0,
             entry.schema.version,
             entry.root_page_id.0,
-            height
+            height,
+            entry
+                .owner
+                .map_or_else(String::new, |id| format!(", owner=subscription {}", id.0))
         );
         println!(
             "    Nodes: {} internal, {} PAX leaves | Occupied slots: {}/{} ({:.1}% fill)",

@@ -18,6 +18,7 @@ pub(super) struct CatalogChange<'a> {
     pub(super) cdc_config: Option<&'a CdcConfig>,
     /// The new TTL of one view, `None` for no TTL.
     pub(super) view_ttl: Option<(ViewId, Option<u32>)>,
+    pub(super) subscriptions: Option<&'a [SubscriptionEntry]>,
 }
 
 #[derive(Clone)]
@@ -54,6 +55,7 @@ impl CatalogWriter {
                     root_page_id: handle.root_page(),
                     next_row_id: RowId(handle.next_row_id.load(AtomicOrdering::Acquire)),
                     avg_varlen_budget: handle.avg_varlen_budget,
+                    owner: handle.owner,
                 });
             }
             tables.sort_by_key(|e| e.schema.table_id.0);
@@ -108,6 +110,10 @@ impl CatalogWriter {
                 None => {}
             }
             view_ttl.retain(|id, _| views.iter().any(|v| v.view_id == *id));
+            let mut subscriptions = change.subscriptions.unwrap_or(&cat.subscriptions).to_vec();
+            if let Some(tid) = change.excluding_table {
+                subscriptions.iter_mut().for_each(|s| s.remove_table(tid));
+            }
             CatalogData {
                 tables,
                 indexes,
@@ -120,6 +126,8 @@ impl CatalogWriter {
                 cdc_config,
                 event_time,
                 view_ttl,
+                subscriptions,
+                next_subscription_id: cat.next_subscription_id,
                 lsn: Lsn::ZERO,
             }
         };

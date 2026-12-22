@@ -324,6 +324,226 @@ fn checkpoint_wal_can_restore_the_meta_page() {
 }
 
 #[test]
+fn the_database_id_survives_a_checkpoint_a_reopen_and_a_lost_meta_page() {
+    use std::os::unix::fs::FileExt;
+
+    let cfg = DbConfig {
+        page_size: 8192,
+        ..Default::default()
+    };
+    let dir = test_dir("database_id");
+    let other_dir = test_dir("database_id_other");
+    let db = Database::open(&dir, cfg.clone()).unwrap();
+    let id = db.database_id();
+    let other = Database::open(&other_dir, cfg.clone()).unwrap();
+    assert_ne!(other.database_id(), id);
+    drop(other);
+    db.create_table("t", vec![ColumnDef::new("v", DataType::Int64, false)])
+        .unwrap();
+    db.checkpoint().unwrap();
+    assert_eq!(db.database_id(), id);
+    drop(db);
+    let db = Database::open(&dir, cfg.clone()).unwrap();
+    assert_eq!(db.database_id(), id);
+    db.checkpoint().unwrap();
+    drop(db);
+
+    // The crash tore the meta page. Its bytes with the ID exist only in the WAL.
+    let data = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(dir.join("data.pax"))
+        .unwrap();
+    let mut meta = vec![0; cfg.page_size];
+    data.read_exact_at(&mut meta, 0).unwrap();
+    assert_eq!(meta[112..128], id.0);
+    data.write_all_at(&[0; 16], 112).unwrap();
+    let db = Database::open(&dir, cfg.clone()).unwrap();
+    assert_eq!(db.database_id(), id);
+    assert!(db.table_id("t").is_ok());
+    drop(db);
+    let mut restored = vec![0; cfg.page_size];
+    data.read_exact_at(&mut restored, 0).unwrap();
+    assert_eq!(restored, meta);
+
+    // An intact page without an ID is from an earlier build.
+    let old_build = fdb::page::meta::MetaPageData::new(cfg.page_size, fdb::DatabaseId([0; 16]));
+    let mut page = fdb::page::PageBuf::new(cfg.page_size);
+    page.with_mut(|bytes| old_build.write_to(bytes));
+    let err = fdb::page::meta::MetaPageData::read_from(&page).unwrap_err();
+    assert!(err.to_string().contains("no ID"), "{err}");
+    std::fs::remove_dir_all(dir).unwrap();
+    std::fs::remove_dir_all(other_dir).unwrap();
+}
+
+/// Change the stored catalog of a closed database that was just checkpointed.
+fn edit_catalog(dir: &std::path::Path, edit: impl FnOnce(&mut fdb::page::meta::CatalogData)) {
+    let path = dir.join("data.pax");
+    let (disk, _) = fdb::storage::disk::DiskManager::open_or_create(path, 8192).unwrap();
+    let mut page = disk.read_page(PageId::CATALOG).unwrap();
+    let mut catalog = fdb::page::meta::CatalogData::read_from(&page).unwrap();
+    edit(&mut catalog);
+    page.with_mut(|bytes| catalog.write_to(bytes)).unwrap();
+    disk.write_page(PageId::CATALOG, &mut page).unwrap();
+}
+
+/// The state of a database that copies two tables of another one.
+fn add_subscription(catalog: &mut fdb::page::meta::CatalogData) {
+    use fdb::ingest::{
+        RelationId, RelationMapping, ReplicationScope, SubscriptionEntry, SubscriptionState,
+    };
+    use fdb::{DatabaseId, SubscriptionId, TableId};
+
+    let relations = catalog.tables[..2]
+        .iter_mut()
+        .enumerate()
+        .map(|(i, table)| {
+            table.owner = Some(SubscriptionId(4));
+            RelationMapping {
+                source: RelationId::Table(TableId(i as u32 + 1)),
+                source_version: 1,
+                local_table: table.schema.table_id,
+            }
+        })
+        .collect();
+    catalog.subscriptions = vec![SubscriptionEntry {
+        id: SubscriptionId(4),
+        name: "sub".into(),
+        scope: ReplicationScope::AllTables,
+        name_prefix: String::new(),
+        source_id: DatabaseId([0xab; 16]),
+        upstream_ids: vec![DatabaseId([0xcd; 16])],
+        slot_name: "sub_slot".into(),
+        slot_generation: 5,
+        state: SubscriptionState::Active,
+        ddl_applied_ts: 6,
+        relations,
+    }];
+    catalog.next_subscription_id = 5;
+}
+
+fn database_with_subscription(name: &str) -> (std::path::PathBuf, DbConfig) {
+    let dir = test_dir(name);
+    let cfg = DbConfig {
+        page_size: 8192,
+        ..Default::default()
+    };
+    let db = Database::open(&dir, cfg.clone()).unwrap();
+    for table in ["a", "b", "own"] {
+        db.create_table(table, vec![ColumnDef::new("v", DataType::Int64, false)])
+            .unwrap();
+    }
+    db.checkpoint().unwrap();
+    drop(db);
+    edit_catalog(&dir, add_subscription);
+    (dir, cfg)
+}
+
+#[test]
+fn owners_and_subscriptions_survive_every_catalog_change() {
+    let (dir, cfg) = database_with_subscription("subscription_catalog");
+    let stored = |dir: &std::path::Path| {
+        let disk =
+            fdb::storage::disk::DiskManager::open_readonly(dir.join("data.pax"), 8192).unwrap();
+        let page = disk.read_page(PageId::CATALOG).unwrap();
+        fdb::page::meta::CatalogData::read_from(&page).unwrap()
+    };
+    let before = stored(&dir).subscriptions;
+    let db = Database::open(&dir, cfg.clone()).unwrap();
+    let a = db.table_id("a").unwrap();
+    db.alter_table_add_column(a, ColumnDef::new("w", DataType::Int64, true))
+        .unwrap();
+    db.rename_table(a, "renamed".into()).unwrap();
+    db.truncate_table("b").unwrap();
+    drop(db);
+    let db = Database::open(&dir, cfg.clone()).unwrap();
+    db.checkpoint().unwrap();
+    drop(db);
+    let catalog = stored(&dir);
+    assert_eq!(catalog.subscriptions, before);
+    let owners: Vec<_> = catalog.tables.iter().map(|t| t.owner).collect();
+    let owner = Some(fdb::SubscriptionId(4));
+    assert_eq!(owners, [owner, owner, None]);
+
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_pax-inspect"))
+        .arg(&dir)
+        .arg("summary")
+        .output()
+        .unwrap();
+    let out = String::from_utf8(out.stdout).unwrap();
+    for expected in [
+        "Database ID      : ",
+        "Subscriptions    : 1",
+        "Subscription 'sub' (id=4, Active, source=abababababababababababababababab, \
+         slot='sub_slot' generation 5",
+        "Upstream database cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd",
+        "owner=subscription 4",
+    ] {
+        assert!(out.contains(expected), "{expected} in:\n{out}");
+    }
+    run_pax_inspect_verify(&dir);
+
+    // Without its copy, a relation has no mapping either. The ID is never used again.
+    let db = Database::open(&dir, cfg.clone()).unwrap();
+    db.drop_table("renamed").unwrap();
+    drop(db);
+    let db = Database::open(&dir, cfg).unwrap();
+    db.create_table("c", vec![ColumnDef::new("v", DataType::Int64, false)])
+        .unwrap();
+    db.checkpoint().unwrap();
+    drop(db);
+    let catalog = stored(&dir);
+    assert_eq!(catalog.subscriptions[0].relations, before[0].relations[1..]);
+    assert_eq!(catalog.next_subscription_id, 5);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_damaged_subscription_in_the_catalog_is_refused_on_open() {
+    use fdb::page::meta::CatalogData;
+    use fdb::{SubscriptionId, TableId};
+
+    let (dir, cfg) = database_with_subscription("subscription_damage");
+    type Damage = fn(&mut CatalogData);
+    let cases: [(&str, Damage); 9] = [
+        ("ID beyond the next one", |c| c.next_subscription_id = 4),
+        ("ID 0", |c| c.subscriptions[0].id = SubscriptionId(0)),
+        ("repeated name", |c| {
+            let mut copy = c.subscriptions[0].clone();
+            copy.id = SubscriptionId(5);
+            copy.relations.clear();
+            c.next_subscription_id = 6;
+            c.subscriptions.push(copy);
+        }),
+        ("table without its owner", |c| c.tables[0].owner = None),
+        ("table with an unknown owner", |c| {
+            c.tables[2].owner = Some(SubscriptionId(9))
+        }),
+        ("table that is not a copy", |c| {
+            c.tables[2].owner = Some(SubscriptionId(4))
+        }),
+        ("unknown table", |c| {
+            c.subscriptions[0].relations[1].local_table = TableId(99)
+        }),
+        ("two copies in one table", |c| {
+            let relations = &mut c.subscriptions[0].relations;
+            relations[1].local_table = relations[0].local_table;
+        }),
+        ("no name", |c| c.subscriptions[0].name.clear()),
+    ];
+    let path = dir.join("data.pax");
+    let intact = std::fs::read(&path).unwrap();
+    for (what, damage) in cases {
+        edit_catalog(&dir, damage);
+        assert!(Database::open(&dir, cfg.clone()).is_err(), "{what}");
+        std::fs::write(&path, &intact).unwrap();
+        Database::open(&dir, cfg.clone()).unwrap();
+        std::fs::write(&path, &intact).unwrap();
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn recovering_at_the_split_frame_restores_the_new_root_and_existing_rows() {
     use fdb::wal::record::{WalRecord, decode_wal_frame};
 

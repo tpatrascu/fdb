@@ -69,6 +69,53 @@ impl TableId {
     }
 }
 
+/// Tells databases apart. Drawn at random when a database is created and never changed, so a
+/// copy of the files has the ID of the original.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct DatabaseId(pub [u8; 16]);
+
+impl DatabaseId {
+    /// Draw an ID from the random numbers of the operating system.
+    pub(crate) fn random() -> Result<Self> {
+        let mut id = [0; 16];
+        getrandom::fill(&mut id).map_err(|err| {
+            Error::Io(std::io::Error::other(format!(
+                "no random database ID from the operating system: {err}"
+            )))
+        })?;
+        Ok(Self(id))
+    }
+
+    /// Zero marks a file without an ID.
+    pub(crate) fn is_zero(self) -> bool {
+        self.0 == [0; 16]
+    }
+
+    pub(crate) fn decode(input: &mut &[u8]) -> Result<Self> {
+        let id = Self(read_exact(input)?);
+        if id.is_zero() {
+            return Err(Error::InvalidSchema("database ID is zero".into()));
+        }
+        Ok(id)
+    }
+}
+
+impl std::fmt::Display for DatabaseId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.iter().try_for_each(|byte| write!(f, "{byte:02x}"))
+    }
+}
+
+impl std::fmt::Debug for DatabaseId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "DatabaseId({self})")
+    }
+}
+
+/// A subscription of this database to another one. IDs start at 1 and are never reused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct SubscriptionId(pub u32);
+
 /// View identifier. Ordinary and durable materialized views share a catalog allocator.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
 pub struct ViewId(pub u32);
@@ -187,6 +234,37 @@ impl IndexDef {
             is_primary,
         })
     }
+}
+
+/// Append the ordinals of primary key columns, none for a table without a primary key.
+pub(crate) fn encode_key_columns(columns: &[usize], out: &mut Vec<u8>) {
+    out.extend_from_slice(&(columns.len() as u16).to_le_bytes());
+    for &column in columns {
+        out.extend_from_slice(&(column as u16).to_le_bytes());
+    }
+}
+
+/// Read what [`encode_key_columns`] wrote for a relation with these columns.
+pub(crate) fn decode_key_columns(input: &mut &[u8], columns: &[ColumnDef]) -> Result<Vec<usize>> {
+    let count = read_u16(input)? as usize;
+    if count > input.len() / 2 {
+        return Err(Error::InvalidSchema("truncated primary key columns".into()));
+    }
+    let mut key = Vec::with_capacity(count);
+    let mut seen = vec![false; columns.len()];
+    for _ in 0..count {
+        let ordinal = usize::from(read_u16(input)?);
+        let valid = columns
+            .get(ordinal)
+            .is_some_and(|column| !column.nullable && !column.data_type.is_list());
+        if !valid || std::mem::replace(&mut seen[ordinal], true) {
+            return Err(Error::InvalidSchema(format!(
+                "invalid primary key column {ordinal}"
+            )));
+        }
+        key.push(ordinal);
+    }
+    Ok(key)
 }
 
 /// Signed multiplicity weight for DBSP Z-sets (`+1` insert, `-1` delete, `0` absent).

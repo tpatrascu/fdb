@@ -238,7 +238,7 @@ impl SessionTempStore {
         }
         let root = btree::init_empty_table_root(&self.bp, &schema, self.budget)?;
         let mut table = TempTable {
-            handle: Arc::new(TableHandle::new(schema, root, RowId(1), self.budget)),
+            handle: Arc::new(TableHandle::new(schema, root, RowId(1), self.budget, None)),
             indexes: vec![],
             action,
         };

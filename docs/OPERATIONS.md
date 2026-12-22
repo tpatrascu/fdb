@@ -299,22 +299,29 @@ CHECKPOINT;
 ### `pax-inspect <db_dir> summary`
 
 Reads `MetaPage` (`PageId(0)`) and `CatalogPage` (`PageId(1)`), then walks every table and
-secondary index B+ tree to report format version, page size, allocation/free-list state, checkpoint
-and CDC watermarks, schemas, tree heights, and leaf fill factors.
+secondary index B+ tree to report format version, database ID, page size, allocation/free-list
+state, checkpoint and CDC watermarks, subscriptions to other databases with the owners of their
+tables, schemas, tree heights, and leaf fill factors.
 
 ```text
 === fdb Database Summary: /path/to/demo_db ===
 Format Version   : 1
+Database ID      : 4f0cdd32fdd4872e82fa0a54ee54776c
 Page Size        : 8192 bytes
 Pages on Disk    : 5 (next_page_id=5)
 Free List Head   : 0
-Checkpoint LSN   : 29
+Checkpoint LSN   : 30
 Next TxnId       : 3
 Next Commit TS   : 4
 Next View Id     : 1
 CDC Flushed TS   : 3
 Tables           : 1
 Indexes          : 2
+Views            : 0
+Ordinary views   : 0
+View triggers    : 0
+Subscriptions    : 0
+CDC Config       : capture=AllTables ...
 
   Table 'items' (id=1, schema_v=1, root=Page 2, height=1)
     Nodes: 0 internal, 1 PAX leaves | Occupied slots: 5/62 (8.1% fill)

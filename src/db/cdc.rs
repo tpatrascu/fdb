@@ -303,6 +303,14 @@ impl Database {
                 .collect::<Result<Vec<_>>>()?,
         };
         tables.sort_by_key(|s| s.table_id);
+        let primary_keys = tables
+            .iter()
+            .map(|table| {
+                let indexes = self.list_indexes(table.table_id)?;
+                let key = indexes.into_iter().find(|index| index.is_primary);
+                Ok(key.map_or_else(Vec::new, |index| index.column_indices))
+            })
+            .collect::<Result<_>>()?;
         if !self.config.sync_on_commit {
             self.wal.flush_sync()?;
         }
@@ -336,12 +344,27 @@ impl Database {
             CdcSnapshot {
                 txn,
                 tables,
+                primary_keys,
                 predicates,
                 slot,
                 log: self.cdc.clone(),
                 memory: self.memory_mgr.clone(),
             },
         ))
+    }
+
+    /// Complete the initial copy of a slot by name and generation, so that the slot can be opened.
+    ///
+    /// Does the same as [`crate::CdcBootstrap::complete`] for a consumer that no longer has that
+    /// handle, for example after a restart. Call it only after the complete snapshot is durable at
+    /// the destination. Completing a generation again succeeds. Fails with
+    /// [`Error::CdcStaleGeneration`] if the slot has another generation.
+    pub fn complete_cdc_bootstrap(&self, slot: &str, generation: u64) -> Result<()> {
+        let current = self.cdc.get_slot(slot)?;
+        if current.generation != generation {
+            return Err(Error::CdcStaleGeneration(slot.into()));
+        }
+        self.cdc.complete_bootstrap(&current)
     }
 
     /// Open an ad-hoc logical Z-set CDC reader starting at `from_commit_ts` (inclusive).

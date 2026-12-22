@@ -220,7 +220,9 @@ impl LogCdcReader {
         for entry in entries {
             if let CdcEntry::Ddl(ddl) = entry {
                 match ddl {
-                    CdcDdlEvent::CreateTable { table_id, schema } => {
+                    CdcDdlEvent::CreateTable {
+                        table_id, schema, ..
+                    } => {
                         self.local_col_names.insert(
                             *table_id,
                             schema.columns.iter().map(|c| c.name.clone()).collect(),

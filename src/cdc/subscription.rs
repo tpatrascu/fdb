@@ -281,6 +281,7 @@ impl Predicates {
 pub struct CdcSnapshot {
     pub(crate) txn: OwnedTransaction,
     pub(crate) tables: Vec<TableSchema>,
+    pub(crate) primary_keys: Vec<Vec<usize>>,
     pub(crate) predicates: Predicates,
     pub(crate) log: Arc<CdcLog>,
     pub(crate) memory: Arc<MemoryManager>,
@@ -302,6 +303,11 @@ impl CdcSnapshot {
     }
     pub fn schemas(&self) -> &[TableSchema] {
         &self.tables
+    }
+    /// The ordinals of each table's primary key columns in key order, in schemas() order. Empty
+    /// for a table without a primary key.
+    pub fn primary_keys(&self) -> &[Vec<usize>] {
+        &self.primary_keys
     }
     /// Visit every table in schemas() order. Empty tables produce no row callbacks.
     pub fn scan(
