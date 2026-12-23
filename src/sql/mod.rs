@@ -157,6 +157,7 @@ impl SqlSession {
             user: user.id,
             last: Arc::clone(&self.last_original_error),
             call,
+            written: None,
         })
     }
 
@@ -275,7 +276,12 @@ impl SqlSession {
     fn prepare_mode(&self, sql: &str, optimize: bool) -> Result<PreparedStatement> {
         let reads_views = Cell::new(false);
         let statement = self.prepare_inner(sql, optimize, &reads_views);
-        self.returned(statement, Call::statement(reads_views.get()))
+        // Planning only starts once `reads_views` is set.
+        let call = match reads_views.get() {
+            true => Call::StatementWithViews,
+            false => Call::Binding,
+        };
+        self.returned(statement, call)
     }
 
     /// The temporary tables that a statement can name. Users have none.
@@ -475,14 +481,24 @@ impl SqlSession {
         stmt: &PreparedStatement,
         params: &[Value],
     ) -> Result<SqlResult> {
-        let result = self.execute_prepared_inner(stmt, params);
-        self.returned(result, Call::statement(stmt.reads_ordinary_views()))
+        let committing = Cell::new(false);
+        let result = self.execute_prepared_inner(stmt, params, &committing);
+        // A commit updates the views of everybody, so its errors can come from any of them.
+        let call = Call::statement(stmt.reads_ordinary_views() || committing.get());
+        match self.errors(call) {
+            Some(errors) if result.is_err() => {
+                let written = stmt.plan.written().cloned();
+                UserErrors { written, ..errors }.convert(&self.db, result)
+            }
+            _ => result,
+        }
     }
 
     fn execute_prepared_inner(
         &mut self,
         stmt: &PreparedStatement,
         params: &[Value],
+        committing: &Cell<bool>,
     ) -> Result<SqlResult> {
         let rights = self.rights()?;
         let caller = rights.as_ref().map(caller);
@@ -522,6 +538,7 @@ impl SqlSession {
                 &stmt.plan,
                 params,
                 &mut self.last_exec_stats,
+                committing,
             )
         });
         if result.is_err() {

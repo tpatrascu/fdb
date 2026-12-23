@@ -72,7 +72,7 @@ fn dropping_the_copies_continues_after_a_crash_between_two_tables() {
         })
         .unwrap();
         let update = &|_: &mut SubscriptionEntry, _| {};
-        db.drop_table_as("a", DdlCaller::Applier { id: SUB, update })
+        db.drop_table_as("a", DdlCaller::Applier { id: SUB, update }, None)
             .unwrap();
 
         // The files as they are, without closing the database.

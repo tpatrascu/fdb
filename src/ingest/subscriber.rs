@@ -471,7 +471,7 @@ impl Database {
             let name = self.table_schema(relation.local_table)?.name;
             // The entry loses the relation along with the table.
             let update = &|_: &mut SubscriptionEntry, _| {};
-            self.drop_table_as(&name, DdlCaller::Applier { id, update })?;
+            self.drop_table_as(&name, DdlCaller::Applier { id, update }, None)?;
         }
         Ok(())
     }

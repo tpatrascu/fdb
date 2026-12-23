@@ -247,7 +247,19 @@ With a user, `bind_table_factor_query` asks `RelationCatalog::read_access` befor
 - **Plans belong to a user and a version of the rights** (`PreparedStatement::rights`). A stream compares the version before every batch.
 - **Errors pass through one function** without a wildcard, in [`rights/errors.rs`](../src/rights/errors.rs). What may name something hidden becomes `Error::Withheld`.
 
-SQL of users cannot write yet, only that of the host through a view of a user. Such a write carries the rights of every creator in between as a `WritePolicy`, all of which must allow the row. [Z-sets](RUST_API.md#z-sets-of-a-user) can, and their rows are checked twice against the same `WritePolicy` ([`rights/policy.rs`](../src/rights/policy.rs)):
+### Writes of a User
+
+Everything that a user writes is checked against a `WritePolicy` ([`rights/policy.rs`](../src/rights/policy.rs)) in `TxnState`. It has the rights of the user, the rights of every creator of a view in between and the filters of these views. All of them must allow the row. A write of the host through a view of a user has one too, without the rights of a writer.
+
+- **While a statement is bound** ([`binder/user_dml.rs`](../src/sql/binder/user_dml.rs)), the rights are checked before anything else can fail because of the relation. `ScopeColumn::hidden` removes columns from the scope of the target without moving the others, so the plan is the same as for the host. Their names fail like unknown ones.
+- **The target only has the rows that the user reads.** For `UPDATE` and `DELETE`, the condition of the right is the first part of the filter. In `UPDATE ... FROM`, `DELETE ... USING` and `MERGE`, the target becomes a `BoundSource::Restricted`.
+- **`BoundViewRoute::Table`** runs a write to a table with its policies, in the same `ViewWrite` as writes to views. `refused_for_users` refuses a write without this wrapper, and the executor runs all writes of a user with an empty list of policies until the wrapper sets its own.
+- **`ON CONFLICT`** checks the new row before it looks for a conflict (`OwnedTransaction::check_insert`), and then whether the user reads the row that it found (`BoundOnConflict::visible`).
+- **Rows are written in the order of their row IDs.** Otherwise an index that the user cannot read could decide which row fails first, and whether another one has changed before.
+- **`Written`** tells `rights/errors.rs` which names the user knows for the columns of the table below a view. Errors of a commit can come from views of others and are withheld.
+- **Tables have a creator** (`TableHandle::creator`). `Caller::own` allows a change of the schema only to the creator. What is dropped or truncated by its name must still have the ID that was checked.
+
+The rows of [Z-sets](RUST_API.md#z-sets-of-a-user) are checked twice:
 
 - **While planning,** in [`ingest/view.rs`](../src/ingest/view.rs), before the first write and before anything tells whether a key is taken. For this, `resolve_view_chain` adds the right as the highest level of the chain of views.
 - **In `TxnState`,** which does not rely on the first check. While a call with policies runs, `insert`, `update`, `delete` and `replace` check each row before they change it. **A table without a policy is refused.** `OwnedTransaction::with_policies` removes them at the end, also after an error or a panic.

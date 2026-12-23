@@ -13,7 +13,7 @@ use crate::error::{Error, Result};
 use crate::exec::xxh3::xxh3_64;
 use crate::ingest::RelationId;
 use crate::page::meta::{ViewCreator, ViewTableBinding};
-use crate::types::{TableId, UserId, ViewId};
+use crate::types::{IndexId, TableId, UserId, ViewId};
 
 /// The creator of a view and its current rights.
 pub(crate) struct Creator {
@@ -139,7 +139,12 @@ impl Rights {
 
     /// Whether `user` may create views.
     pub(crate) fn creates_views(&self, user: UserId) -> bool {
-        let right = self.rights.get(&(user, None, Action::CreateView));
+        self.creates(user, Action::CreateView)
+    }
+
+    /// `action` is one of those for the database.
+    pub(crate) fn creates(&self, user: UserId, action: Action) -> bool {
+        let right = self.rights.get(&(user, None, action));
         self.users.contains_key(&user) && right.is_some_and(|right| right.problem.is_none())
     }
 }
@@ -147,32 +152,52 @@ impl Rights {
 impl Caller<'_> {
     /// Fail unless the user may create views.
     pub(crate) fn check_create_view(&self) -> Result<()> {
-        if self.rights.creates_views(self.user) {
+        self.check_creates(Action::CreateView)
+    }
+
+    /// Fail unless the user may create tables.
+    pub(crate) fn check_create_table(&self) -> Result<()> {
+        self.check_creates(Action::CreateTable)
+    }
+
+    fn check_creates(&self, action: Action) -> Result<()> {
+        if self.rights.creates(self.user, action) {
             return Ok(());
         }
         Err(Error::AccessDenied {
-            action: Action::CreateView.name().into(),
+            action: action.name().into(),
             relation: None,
         })
     }
 
-    /// The view `name` if the user created it and may drop it. `None` if there is no such view that
-    /// it knows. If it only has rights to the relation, `action` is denied.
+    /// The view `name` if the user created it and may drop it, see [`Self::own`].
     pub(crate) fn droppable(
         &self,
         db: &Database,
         name: &str,
         action: &str,
     ) -> Result<Option<ViewId>> {
+        Ok(match self.own(db, name, action)? {
+            Some(RelationId::View(id)) => Some(id),
+            Some(RelationId::Table(_)) | None => None,
+        })
+    }
+
+    /// The relation `name` if the user created it, so that it may drop it and change its schema
+    /// (UP-7). `None` if there is no such relation that it knows. If it only has rights to the
+    /// relation, `action` is denied.
+    pub(crate) fn own(
+        &self,
+        db: &Database,
+        name: &str,
+        action: &str,
+    ) -> Result<Option<RelationId>> {
         let Ok(relation) = db.relation_id(name) else {
             return Ok(None);
         };
         let creator = db.relation_creator(relation);
         if creator == Some(self.user) {
-            return Ok(match relation {
-                RelationId::View(id) => Some(id),
-                RelationId::Table(_) => None,
-            });
+            return Ok(Some(relation));
         }
         match (self.rights).access(self.user, relation, creator, Action::Select) {
             Access::Hidden => Ok(None),
@@ -181,5 +206,80 @@ impl Caller<'_> {
                 relation: Some(name.into()),
             }),
         }
+    }
+
+    /// The table `name`, which the user must have created. Another relation fails like a missing
+    /// one, unless the user has rights to it.
+    pub(crate) fn own_table(&self, db: &Database, name: &str, action: &str) -> Result<TableId> {
+        match self.own(db, name, action)? {
+            Some(RelationId::Table(id)) => Ok(id),
+            Some(RelationId::View(_)) | None => Err(Error::TableNotFound(name.into())),
+        }
+    }
+
+    /// The index `name`, which must belong to a table that the user created. It is only known to a
+    /// user that reads all its columns, as in `SHOW INDEXES`.
+    pub(crate) fn own_index(&self, db: &Database, name: &str, action: &str) -> Result<IndexId> {
+        let missing = || Error::IndexNotFound(name.into());
+        let def = db.index_by_name(name)?;
+        let table = RelationId::Table(def.table_id);
+        if db.relation_creator(table) == Some(self.user) {
+            return Ok(def.index_id);
+        }
+        let table = db.relation_name(table).ok_or_else(missing)?;
+        if self.can_read_index(db, &table, &def) {
+            return Err(Error::AccessDenied {
+                action: action.into(),
+                relation: Some(table),
+            });
+        }
+        Err(missing())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::SqlSession;
+    use crate::db::DdlCaller;
+    use crate::types::{ColumnDef, DataType};
+
+    /// These changes can come between the check of a statement and what it does.
+    #[test]
+    fn ddl_of_a_user_only_changes_the_table_that_was_checked() {
+        let dir = std::env::temp_dir().join(format!("fdb_creator_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let db = Arc::new(Database::open(&dir, crate::DbConfig::default()).unwrap());
+        let mut host = SqlSession::new(Arc::clone(&db));
+        let create = "CREATE TABLE t (a BIGINT PRIMARY KEY); CREATE INDEX i ON t (a)";
+        host.execute_batch(create).unwrap();
+        let (table, index) = (db.table_id("t").unwrap(), db.index_by_name("i").unwrap());
+        host.execute_batch(&format!("DROP TABLE t; {create}"))
+            .unwrap();
+
+        let dropped = db.drop_index_if("i", Some(index.index_id));
+        assert!(matches!(dropped, Err(Error::IndexNotFound(_))));
+        let dropped = db.drop_table_as("t", DdlCaller::Local, Some(table));
+        assert!(matches!(dropped, Err(Error::TableNotFound(_))));
+        assert!(db.table_exists("t") && db.index_exists("i"));
+
+        host.execute_batch("CREATE USER u; GRANT CREATE TABLE ON DATABASE TO u")
+            .unwrap();
+        let user = db.rights().current().user("u").unwrap();
+        let columns = || vec![ColumnDef::new("a", DataType::Int64, true)];
+        let create = |name: &str| {
+            let caller = DdlCaller::User(user);
+            db.create_table_as(name.into(), columns(), Vec::new(), caller)
+        };
+        create("theirs").unwrap();
+        let theirs = RelationId::Table(db.table_id("theirs").unwrap());
+        assert_eq!(db.relation_creator(theirs), Some(user));
+        for change in ["REVOKE CREATE TABLE ON DATABASE FROM u", "DROP USER u"] {
+            host.execute(change).unwrap();
+            assert!(matches!(create("late"), Err(Error::RightsChanged(_))));
+        }
+        assert!(!db.table_exists("late"));
+        drop((host, db));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

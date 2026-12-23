@@ -397,6 +397,7 @@ pub(super) fn nullable_columns(columns: &[ColumnMeta]) -> Vec<ScopeColumn> {
             data_type: c.data_type,
             nullable: true,
             is_system: false,
+            hidden: false,
         })
         .collect()
 }
@@ -552,14 +553,17 @@ fn bind_action(
                         saved.map_or(schema.columns.len(), |a| a.visible_columns as usize);
                     (0..visible.min(schema.columns.len())).collect()
                 } else {
-                    insert_ordinals(&rel, "table", &ins.columns)?
+                    insert_ordinals(&rel, None, "table", &ins.columns)?
                 };
                 let scope = BodyScope::new(entry, event, None);
                 let rows = bind_values_rows(values, ordinals.len(), &|e| scope.bind(e))?;
+                let missing = |column: usize| Error::NotNullViolation {
+                    column: schema.columns[column].name.clone(),
+                };
                 let bound = BoundStatement::Insert(BoundInsert {
                     table_id: schema.table_id,
                     table_name: schema.name.clone(),
-                    col_mapping: insert_mapping(&schema, &ordinals)?,
+                    col_mapping: insert_mapping(&schema, &ordinals, &missing)?,
                     schema: schema.clone(),
                     source: BoundInsertSource::Values(rows),
                     on_conflict: None,
@@ -591,7 +595,7 @@ fn bind_action(
                 }
                 let scope = BodyScope::new(entry, event, Some(&rel));
                 let assignments =
-                    bind_assignments(upd.assignments, &rel, "table", &|e| scope.bind(e))?;
+                    bind_assignments(upd.assignments, &rel, None, "table", &|e| scope.bind(e))?;
                 let filter = upd
                     .selection
                     .as_ref()

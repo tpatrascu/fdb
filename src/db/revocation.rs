@@ -226,6 +226,23 @@ impl Database {
         Ok(())
     }
 
+    /// The views that read the table `id` directly, or have a trigger that writes to it.
+    pub(crate) fn views_over_table(&self, id: TableId) -> Vec<RelationId> {
+        let ordinary = self.catalog.read().unwrap().ordinary_views.clone();
+        let ordinary = (ordinary.iter())
+            .filter(|view| {
+                let mut actions = view.triggers.iter().flat_map(|trigger| &trigger.actions);
+                view.table_bindings.iter().any(|b| b.table_id == id)
+                    || actions.any(|action| action.table_id == id)
+            })
+            .map(|view| view.view_id);
+        let materialized = self.views.views_in_order();
+        let materialized = (materialized.iter())
+            .filter(|view| view.source_table_ids().contains(&id))
+            .map(|view| view.view_id());
+        ordinary.chain(materialized).map(RelationId::View).collect()
+    }
+
     /// The relations that read the view `id` directly.
     pub(crate) fn views_over(&self, id: ViewId) -> Vec<RelationId> {
         let ordinary = self.catalog.read().unwrap().ordinary_views.clone();

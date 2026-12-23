@@ -303,7 +303,7 @@ impl BoundRelation {
     /// Scope slots and columns that `SELECT *` shows.
     pub(crate) fn user_slots(&self) -> impl Iterator<Item = (usize, &ScopeColumn)> {
         (self.columns.iter().enumerate())
-            .filter(|(_, c)| !c.is_system)
+            .filter(|(_, c)| !c.is_system && !c.hidden)
             .map(|(i, c)| (self.offset + i, c))
     }
 
@@ -323,6 +323,9 @@ pub struct ScopeColumn {
     pub data_type: DataType,
     pub nullable: bool,
     pub is_system: bool,
+    /// Set for a column of the target of a write that the user may not read. No name leads to it, but
+    /// it keeps its slot.
+    pub hidden: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1664,6 +1667,9 @@ pub enum BoundConflictAction {
 pub struct BoundOnConflict {
     pub target: BoundConflictTarget,
     pub action: BoundConflictAction,
+    /// Over the columns of the table. A conflicting row for which this is not `TRUE` is hidden from
+    /// the user.
+    pub(crate) visible: Option<BoundExpr>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -1790,8 +1796,10 @@ pub struct BoundViewWrite {
     /// trigger are not the caller's.
     pub(crate) bindings: QueryBindings,
     pub(crate) stamps: Vec<TriggerStamp>,
-    /// What the creators of the views may write to the table of an automatic write.
+    /// What the user and the creators of the views may write to the table of an automatic write.
     pub(crate) policies: Option<Arc<crate::rights::WritePolicies>>,
+    /// Set for an automatic write of a user.
+    pub(crate) written: Option<Arc<crate::rights::Written>>,
     pub route: BoundViewRoute,
 }
 
@@ -1806,6 +1814,10 @@ pub(crate) struct TriggerStamp {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum BoundViewRoute {
+    /// There is no view. The statement of a user writes to a table that it names.
+    Table {
+        statement: Box<BoundStatement>,
+    },
     /// The statement rewritten to write the table at the bottom of the view chain.
     Automatic {
         table: String,
@@ -1830,6 +1842,8 @@ pub struct BoundTriggerWrite {
     pub columns: Vec<ColumnMeta>,
     pub input: BoundTriggerInput,
     pub condition: Option<BoundExpr>,
+    /// What the user may write to the view. `None` for the host.
+    pub(crate) policy: Option<Arc<crate::rights::WritePolicy>>,
     /// Statements whose [`BoundExpr::Transition`] slots index `OLD` followed by `NEW`, or the
     /// one of them that the event has.
     pub actions: Vec<BoundStatement>,

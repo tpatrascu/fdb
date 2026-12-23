@@ -106,7 +106,7 @@ impl Database {
                 let name = self.table_schema(copy)?.name;
                 // The mapping goes along with the table.
                 let update = &update(None);
-                self.drop_table_as(&name, DdlCaller::Applier { id, update })
+                self.drop_table_as(&name, DdlCaller::Applier { id, update }, None)
             }
         }
     }

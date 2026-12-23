@@ -1,10 +1,10 @@
 # Users and permissions — implementation results
 
-- **Snapshot** — 2026-12-23. U1 is `58c3c8e`, U2 `3f05cbb`, U3 `4df86bd`, U4 `f4110d6`, U5 the commit after it
+- **Snapshot** — 2026-12-23. U1 is `58c3c8e`, U2 `3f05cbb`, U3 `4df86bd`, U4 `f4110d6`, U5 `b65bf64`, U6 the commit after it
 - **Specification** — [Users and permissions](../specs/users_permissions.md)
 - **Plan** — [Phases U1–U8](user_permissions_plan.md)
 
-**Current status.** U1 to U5 are implemented. Users can read, apply Z-sets and create views. Their SQL cannot write before U6.
+**Current status.** U1 to U6 are implemented. Users can read and write with SQL and Z-sets, and create tables and views. Subscriptions (U7) and the costs (U8) are missing.
 
 ## 1. U1 — Conditions run in the right order
 
@@ -464,3 +464,92 @@ At least one test failed for each of these. The refusal while a user is being dr
 - **Any larger right drops materialized views too,** because their hash changes (UP-21). Grant rights before the user builds views with them.
 - **Dropping views is not part of the change of rights.** A failure is not reported, only repaired later.
 - **Building a view again is up to the application.** Nothing remembers that it existed.
+
+## 17. U6 — SQL writes and own tables
+
+| Step | Place |
+| --- | --- |
+| Rights before any other error, columns, visible rows, policy of a table | [`binder/user_dml.rs`](../src/sql/binder/user_dml.rs) |
+| Hidden columns in a scope | `ScopeColumn::hidden` in [`binder/hir.rs`](../src/sql/binder/hir.rs) |
+| Writes to views, rows that a trigger gets | [`binder/view_dml.rs`](../src/sql/binder/view_dml.rs) |
+| `ON CONFLICT`, order of the rows, DDL | [`executor.rs`](../src/sql/executor.rs) |
+| Creators of tables, DDL on own tables | `Caller::own` in [`rights/creator.rs`](../src/rights/creator.rs), `DdlCaller::User` in [`db/catalog.rs`](../src/db/catalog.rs) |
+| Names in errors | `Written` in [`rights/errors.rs`](../src/rights/errors.rs) |
+| Allowed statements | [`binder/user.rs`](../src/sql/binder/user.rs) |
+
+### Differences from the plan
+
+- **A table is not bound as a view.** `INSERT`, `UPDATE` and `DELETE` on a table use the code for tables with the condition as the first filter, so that their plans stay those of the host. Only the policy and the wrapper, `ViewWrite`, are shared with views.
+- **Hidden columns stay in the scope, but have no name.** Removing them would have moved all positions behind them.
+- **Rows of a user are written in the order of their row IDs.** The comparison showed that a hidden index could decide which row fails first. Whether the transaction was still usable then depended on it.
+- **The new row of `ON CONFLICT` is checked before the conflict is looked for.** Otherwise a user could find keys that it may not insert (§13). `DO NOTHING` also fails with `UniqueViolation` for a hidden row.
+- **For users, the filters of views are part of the policy.** A new row that leaves a view fails with `AccessDenied`, not with the error of the check option.
+- **Errors while committing are withheld,** except for some without names. They can come from any materialized view.
+- **Statements that name a table to drop or truncate** check its ID again. A new table with the same name is not touched.
+- **A creator who is dropped while creating a table** gets `RightsChanged`. If the table was first, it stays and belongs to the host, as in U5.
+
+### What U7 should know
+
+- **Users cannot write to a copy.** The error is withheld, because it names the subscription.
+- **`WriteAccess::visible_rows` and `ReadAccess::condition`** have the condition of a right as an expression, not as text.
+- **`refused_for_users`** needs no change for U7, which adds no SQL for users.
+
+## 18. U6 — Checks
+
+| Check | Result |
+| --- | --- |
+| `cargo fmt --all -- --check` | Passed |
+| `cargo clippy --locked --all-targets` | No warnings |
+| `cargo test --locked --all-targets`, 48 binaries, four at a time next to a release build | 1,595 passed, 0 failed, 7 ignored |
+| `cargo test --locked --release --test concurrency_tests` | 27 passed |
+
+### Random tests
+
+| Test | Seeds | Number | Result |
+| --- | --- | --- | --- |
+| Comparison of two databases with writes | 1001–1200 | 20,000 pairs of statements: 18,125 done, 21,875 errors, 4,511 pairs with changes, 3,109 hidden changes | Passed |
+| SQL and the Z-set that says the same | 5001–5200 | 20,000: 3,435 applied, 16,565 refused by both | Passed |
+| Comparison with queries and views | 3001–3040 | 10,000: 4,334 with rows, 4,074 without, 1,592 errors, 1,647 views | Passed |
+| Comparison with Z-sets | 3001–3100 | 10,000 pairs: 2,812 applied, 17,188 errors | Passed |
+
+- **The comparison with writes** runs each pair in a transaction, in both databases, optimized and not. The results must be the same, and so must every changed value in the three tables, as the host sees them. The statements use `RETURNING`, `ON CONFLICT`, `FROM`, `USING` and `MERGE`.
+- **SQL and Z-sets** are compared for changes that keep the key. With another key, a Z-set deletes and inserts a row, and SQL updates it.
+- **Three failures were errors of the test:** the order of the changes in its output, hidden values in a row with a new key, and expressions that failed for rows that the user can read.
+
+`cargo test` runs 2,000 pairs of writes and 3,000 comparisons of SQL with Z-sets. `FDB_PERMISSION_WRITES`, `FDB_PERMISSION_DELTAS` and `FDB_PERMISSION_SEED` change this.
+
+### Tests
+
+- **[`permission_write_tests.rs`](../tests/permission_write_tests.rs)** — The example of §2.1 as SQL, columns, inserts without `SELECT`, rows that must not change, `ON CONFLICT`, joined writes, `MERGE`, views of the host and of users, triggers, prepared statements, errors. Each of nine DDL statements as the creator, the host, a user with all other rights, one without any, and a new user with the name of the creator, with and without reopening the database.
+- **[`permission_read_tests.rs`](../tests/permission_read_tests.rs)** — Who may run each kind of statement, and that a refused one does not show which relations exist.
+- **[`rights/creator.rs`](../src/rights/creator.rs)** — Tables and rights that change between the check and the DDL.
+- **[`rights/errors.rs`](../src/rights/errors.rs)** — Names of columns and indexes below a view.
+
+### Removed protections
+
+Each was removed in a separate copy of the code.
+
+| Area | Removed |
+| --- | --- |
+| Rights | To the action, to `SELECT`, to columns in `SET` and in `INSERT` with and without a list |
+| Rows | The condition for `UPDATE` and `DELETE`, for joined writes, for views and for triggers |
+| Policy | All its checks, that of a table, of a view and of the rows for a trigger, lifting it for the actions of a trigger |
+| `ON CONFLICT` | The check of the new row before the conflict, of the row in the way, and of the index that is named |
+| Names | Hidden columns, columns that are missing in an `INSERT`, tables, indexes and views in errors, errors while committing |
+| DDL | The right `CREATE TABLE`, also a second time while creating, the creator, who created an index, storing the creator, the ID of a dropped table or index, forms of `ALTER TABLE` |
+| Other | The order of the rows, the check of the first words |
+
+At least one test failed for each of these. The error for a view that cannot be written, the second check of the right and the IDs first went unnoticed and have tests now.
+
+Two removals go unnoticed, because another check does the same:
+
+- **The empty list of policies** that applies until a statement sets its own. Every write of a user has the wrapper that does this, and `refused_for_users` refuses one without it.
+- **The early refusal of temporary tables.** The last check of the bound statement refuses them too.
+
+## 19. U6 — Open points
+
+- **Which of several errors a statement returns can depend on the plan,** for example of `INSERT ... SELECT`. This is the same as for reading.
+- **A user can find out whether a key exists,** if it may insert a row with it (§13).
+- **Dropping a table shows that hidden views read it,** but not which.
+- **DDL of a user needs a moment without open transactions,** like that of the host. A user can therefore see that others have some open.
+- **The cost was not measured.** M6 does.

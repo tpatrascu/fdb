@@ -2,14 +2,16 @@
 
 use std::sync::{Arc, Mutex};
 
-use super::Caller;
+use super::{Action, Caller};
 use crate::db::Database;
 use crate::error::{Error, Result};
-use crate::types::{TxnId, UserId};
+use crate::types::{TableId, TxnId, UserId};
 
 /// What failed. It decides which texts can only name what the user knows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Call {
+    /// The statement could not be bound. Nothing has run yet.
+    Binding,
     Statement,
     /// The statement was bound and contains the definition of an ordinary view. That names hidden
     /// relations, and its expressions see hidden rows, so an error may quote a value from one.
@@ -29,11 +31,25 @@ impl Call {
     }
 }
 
+/// The table that a statement writes for a user, and what the user knows about it.
+#[derive(Debug, PartialEq)]
+pub(crate) struct Written {
+    /// The relation that the statement names. It can be a view over the table.
+    pub(crate) relation: String,
+    pub(crate) table: TableId,
+    pub(crate) table_name: String,
+    /// The name of each column, and under which name the user knows it, if at all.
+    pub(crate) columns: Vec<(String, Option<String>)>,
+    /// The columns that the user reads.
+    pub(crate) readable: Vec<bool>,
+}
+
 /// What decides how much of an error a user may see.
 struct ErrorScope<'a> {
     db: &'a Database,
     caller: Caller<'a>,
     call: Call,
+    written: Option<&'a Written>,
 }
 
 impl ErrorScope<'_> {
@@ -43,7 +59,7 @@ impl ErrorScope<'_> {
     /// [`Error::Withheld`]: the host still finds the original in
     /// [`SqlSession::last_original_error`](crate::sql::SqlSession::last_original_error).
     fn for_user(&self, error: &Error) -> Error {
-        let plain = self.call == Call::Statement;
+        let plain = matches!(self.call, Call::Statement | Call::Binding);
         let zset = self.call == Call::Zset;
         match error {
             // These name only what the statement itself names, or limits that the host chose.
@@ -148,8 +164,30 @@ impl ErrorScope<'_> {
             },
             Error::UniqueViolation { index, table } => self.unique_violation(index, table),
 
-            Error::NotNullViolation { column } if zset => Error::NotNullViolation {
-                column: column.clone(),
+            // While a statement is bound, only the target can cause this, and the binder already
+            // uses the names that the user knows.
+            Error::NotNullViolation { column } if zset || self.call == Call::Binding => {
+                Error::NotNullViolation {
+                    column: column.clone(),
+                }
+            }
+            Error::NotNullViolation { column } => match self.known_column(column) {
+                Some(Ok(column)) => Error::NotNullViolation { column },
+                Some(Err(denied)) => denied,
+                None => Error::Withheld,
+            },
+            Error::TypeMismatch {
+                column,
+                expected,
+                actual,
+            } => match self.known_column(column) {
+                Some(Ok(column)) => Error::TypeMismatch {
+                    column,
+                    expected,
+                    actual,
+                },
+                Some(Err(denied)) => denied,
+                None => Error::Withheld,
             },
             Error::IngestRejected { relation, reason } if zset => Error::IngestRejected {
                 relation: relation.clone(),
@@ -168,13 +206,11 @@ impl ErrorScope<'_> {
                     .into(),
             ),
 
-            // The column may be hidden, and nothing here says which table it belongs to. U6 decides
-            // while it checks the row.
-            Error::NotNullViolation { .. } | Error::TypeMismatch { .. } => Error::Withheld,
-            // Can name anything, or show how much hidden data there is. U6 and U7 let through what
-            // their statements need.
-            Error::TransactionsActive(_)
-            | Error::ViewEvicted { .. }
+            // What was refused is in the statement of the user.
+            Error::TransactionsActive(_) => Error::TransactionsActive("run this statement".into()),
+            // Can name anything, or show how much hidden data there is. U7 lets through what its
+            // statements need.
+            Error::ViewEvicted { .. }
             | Error::LateEvent { .. }
             | Error::ReplicatedTableReadOnly { .. }
             | Error::IngestConflict { .. }
@@ -218,9 +254,35 @@ impl ErrorScope<'_> {
         }
     }
 
-    /// Names the index only if the user reads all its columns, and nothing if it does not read the
-    /// table.
+    /// The name under which the user knows a column of the written table. `Err` if it does not know
+    /// the column, `None` if the error cannot be about that table.
+    fn known_column(&self, column: &str) -> Option<std::result::Result<String, Error>> {
+        let written = self.written?;
+        let (_, known) = written.columns.iter().find(|(name, _)| name == column)?;
+        Some(known.clone().ok_or_else(|| Error::AccessDenied {
+            action: Action::Insert.name().into(),
+            relation: Some(written.relation.clone()),
+        }))
+    }
+
+    /// Names the relation of the statement, and the index only if the user reads all its columns.
+    /// Another table is only named if the user reads it.
     fn unique_violation(&self, index: &str, table: &str) -> Error {
+        if let Some(written) = self.written.filter(|written| written.table_name == table) {
+            let readable = |&c: &usize| written.readable.get(c).copied().unwrap_or(false);
+            let shown = (self.db.all_indexes().iter()).any(|def| {
+                def.name == index
+                    && def.table_id == written.table
+                    && def.column_indices.iter().all(readable)
+            });
+            return Error::UniqueViolation {
+                index: if shown { index.into() } else { String::new() },
+                table: written.relation.clone(),
+            };
+        }
+        if self.call == Call::StatementWithViews {
+            return Error::Withheld;
+        }
         if !self.caller.can_read(self.db, table) {
             return Error::Withheld;
         }
@@ -240,6 +302,8 @@ pub(crate) struct UserErrors {
     /// Shared by the session and its streams.
     pub(crate) last: Arc<Mutex<Option<Arc<Error>>>>,
     pub(crate) call: Call,
+    /// Set while a statement writes to a table without a trigger.
+    pub(crate) written: Option<Arc<Written>>,
 }
 
 impl UserErrors {
@@ -255,6 +319,7 @@ impl UserErrors {
                 db,
                 caller,
                 call: self.call,
+                written: self.written.as_deref(),
             };
             let shown = scope.for_user(&error);
             *self.last.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(error));
@@ -392,7 +457,7 @@ mod tests {
         Error::SqlPlan(_) => KeptOutsideViews, Error::SqlPlan(secret());
         Error::SqlExec(_) => KeptOutsideViews, Error::SqlExec(secret());
         Error::StatementInvalidated(_) => Cleaned, Error::StatementInvalidated(secret());
-        Error::TransactionsActive(_) => Withheld, Error::TransactionsActive(secret());
+        Error::TransactionsActive(_) => Cleaned, Error::TransactionsActive(secret());
         Error::DuplicateRecursiveKey { .. } => KeptOutsideViews,
             Error::DuplicateRecursiveKey { cte: secret(), round: 1 };
         Error::RecursionLimitExceeded { .. } => KeptOutsideViews,
@@ -463,12 +528,22 @@ mod tests {
 
     /// What the user `u` sees of `error`.
     fn shown(db: &Database, error: &Error, call: Call) -> Error {
+        shown_for(db, error, call, None)
+    }
+
+    /// The same if the statement writes to `written`.
+    fn shown_for(db: &Database, error: &Error, call: Call, written: Option<&Written>) -> Error {
         let rights = db.rights().current();
         let caller = Caller {
             user: rights.user("u").unwrap(),
             rights: &rights,
         };
-        let scope = ErrorScope { db, caller, call };
+        let scope = ErrorScope {
+            db,
+            caller,
+            call,
+            written,
+        };
         scope.for_user(error)
     }
 
@@ -538,6 +613,33 @@ mod tests {
         db.change_rights(&["GRANT SELECT (a) ON t TO u"]).unwrap();
         assert!(text("by_a").contains("by_a"));
         assert!(!text("by_ab").contains("by_ab") && text("by_ab").contains("'t'"));
+
+        // Through a view, the statement names the view, and its columns have other names.
+        let written = Written {
+            relation: "v".into(),
+            table: db.table_id("t").unwrap(),
+            table_name: "t".into(),
+            columns: vec![("a".into(), Some("x".into())), ("b".into(), None)],
+            readable: vec![true, false],
+        };
+        let text = |error: Error| {
+            let shown = shown_for(&db, &error, Call::StatementWithViews, Some(&written));
+            shown.to_string()
+        };
+        let unique = |index: &str, table: &str| {
+            let (index, table) = (index.into(), table.into());
+            text(Error::UniqueViolation { index, table })
+        };
+        assert!(unique("by_a", "t").contains("by_a") && unique("by_a", "t").contains("'v'"));
+        assert!(!unique("by_ab", "t").contains("by_ab") && unique("by_ab", "t").contains("'v'"));
+        assert_eq!(unique("by_a", "other"), Error::Withheld.to_string());
+        let null = |column: &str| {
+            let column = column.into();
+            text(Error::NotNullViolation { column })
+        };
+        assert!(null("a").contains("'x'"), "{}", null("a"));
+        assert!(null("b").contains("access denied") && !null("b").contains("'b'"));
+        assert_eq!(null("other"), Error::Withheld.to_string());
         drop(session);
         drop(db);
         std::fs::remove_dir_all(dir).unwrap();

@@ -126,6 +126,7 @@ pub(super) fn bind_relation(
                 data_type: c.data_type,
                 nullable: c.nullable,
                 is_system: false,
+                hidden: false,
             });
         }
         columns.push(ScopeColumn {
@@ -133,6 +134,7 @@ pub(super) fn bind_relation(
             data_type: DataType::UInt64,
             nullable: false,
             is_system: true,
+            hidden: false,
         });
         let width = columns.len();
         return Ok(BoundRelation {
@@ -159,6 +161,7 @@ pub(super) fn bind_relation(
                 data_type: c.data_type,
                 nullable: c.nullable,
                 is_system: false,
+                hidden: false,
             })
             .collect();
         let width = columns.len();
@@ -233,19 +236,6 @@ fn reject_unsupported_table_modifiers(
         ));
     }
     Ok(())
-}
-
-pub(super) fn bind_table_factor_dml(
-    db: &SessionCatalog<'_>,
-    factor: ast::TableFactor,
-    offset: usize,
-) -> Result<BoundRelation> {
-    let (name, alias) = dml_table_factor(factor)?;
-    reject_view_target(db, &name)?;
-    if let Ok(table_id) = db.table_id(&name) {
-        db.check_local_write(table_id)?;
-    }
-    bind_relation(db, &name, alias.as_ref().map(|a| &a.name), offset)
 }
 
 /// Name and alias of the target of a write.
@@ -478,6 +468,7 @@ fn bind_generate_series_factor(
         data_type: elem_type,
         nullable: false,
         is_system: false,
+        hidden: false,
     }];
     if with_ordinality {
         columns.push(ScopeColumn {
@@ -485,6 +476,7 @@ fn bind_generate_series_factor(
             data_type: DataType::Int64,
             nullable: false,
             is_system: false,
+            hidden: false,
         });
     }
     let user_col_count = columns.len();
@@ -559,6 +551,7 @@ fn bind_unnest_factor(
             data_type: dt,
             nullable: true,
             is_system: false,
+            hidden: false,
         });
     }
     if with_ordinality {
@@ -567,6 +560,7 @@ fn bind_unnest_factor(
             data_type: DataType::Int64,
             nullable: false,
             is_system: false,
+            hidden: false,
         });
     }
     let user_col_count = columns.len();
@@ -683,6 +677,7 @@ pub(super) fn bind_table_factor_query(
                                 data_type: c.data_type,
                                 nullable: c.nullable,
                                 is_system: false,
+                                hidden: false,
                             })
                             .collect();
                         apply_column_aliases(
@@ -722,6 +717,7 @@ pub(super) fn bind_table_factor_query(
                                 data_type: c.data_type,
                                 nullable: c.nullable,
                                 is_system: false,
+                                hidden: false,
                             })
                             .collect();
                         apply_column_aliases(
@@ -920,6 +916,7 @@ pub(super) fn derived_relation(
             data_type: c.data_type,
             nullable: c.nullable,
             is_system: false,
+            hidden: false,
         })
         .collect();
     BoundRelation {
@@ -1145,7 +1142,9 @@ impl<'a> Scope<'a> {
                 (rel.columns.iter().enumerate()).map(move |(i, c)| (offset + i, c))
             })
             .filter(|(index, c)| {
-                c.name == col_name && !self.merged.iter().any(|m| m.hides.contains(index))
+                c.name == col_name
+                    && !c.hidden
+                    && !self.merged.iter().any(|m| m.hides.contains(index))
             })
             .map(|(index, c)| ResolvedColumn::Slot(index, c));
         for candidate in merged.chain(slots) {
@@ -1174,7 +1173,7 @@ impl<'a> Scope<'a> {
         let rel = matched_rel
             .ok_or_else(|| Error::SqlPlan(format!("unknown table qualifier '{qualifier}'")))?;
         for (local_idx, col) in rel.columns.iter().enumerate() {
-            if col.name == col_name {
+            if col.name == col_name && !col.hidden {
                 return Ok((rel.offset + local_idx, col));
             }
         }

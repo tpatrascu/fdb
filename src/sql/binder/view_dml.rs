@@ -6,6 +6,8 @@
 //!
 //! [`resolve_view_chain`] classifies materialized views the same way, for Z-set deltas. SQL
 //! statements cannot write to them. For a user, its right to the relation is one more view on top.
+//!
+//! A user only gets general errors about the views and tables below the one that it names.
 use std::sync::Arc;
 
 use super::trigger::{bind_stored_trigger, nullable_columns, reject_default};
@@ -14,7 +16,10 @@ use crate::db::TriggerGenerations;
 use crate::dbsp::view::MaterializedView;
 use crate::ingest::RelationId;
 use crate::page::meta::{TriggerEvent, ViewCheckOption};
-use crate::rights::{Creator, WriteAccess, WritePolicies, WritePolicy, row_condition, unbound};
+use crate::rights::{
+    Action, Creator, WriteAccess, WritePolicies, WritePolicy, Written, rights_changed,
+    row_condition, unbound,
+};
 use crate::sql::expr::combine_conjuncts;
 use crate::types::UserId;
 
@@ -182,7 +187,7 @@ impl ViewLevel {
         };
         Ok(Self {
             name: relation.name.clone(),
-            filter: row_condition(access.read.right(), &columns)?,
+            filter: row_condition(access.read_right(), &columns)?,
             outputs: restricted.columns.iter().map(output).collect(),
             right: Some(CreatorRight { access, columns }),
             ..Self::default()
@@ -440,7 +445,7 @@ impl ViewMapping {
                 access,
                 columns,
                 &self.writable,
-                self.visible(row_condition(access.read.right(), columns)?)?,
+                self.visible(row_condition(access.read_right(), columns)?)?,
                 &self.schema,
                 |condition| self.compose(condition, 0),
             )?;
@@ -459,17 +464,21 @@ impl ViewMapping {
         Ok(policy.has_limits().then_some(policy))
     }
 
-    /// [`Self::policy`] for a statement of the host.
-    fn policies(&self, name: &str) -> Result<Option<Arc<WritePolicies>>> {
-        let policy = self.policy(name, None)?;
+    /// [`Self::policy`] for a statement. `user` is `None` for the host.
+    fn policies(&self, name: &str, user: Option<&UserWrite>) -> Result<Option<Arc<WritePolicies>>> {
+        let access = user.map(|user| (&user.access, user.columns.as_slice()));
+        let policy = self.policy(name, access)?;
         let table = |policy| [(self.schema.table_id, Arc::new(policy))].into();
         Ok(policy.map(table).map(Arc::new))
     }
 
-    /// The filters of all levels, innermost first, and then the caller's predicate.
-    fn visible(&self, predicate: Option<BoundExpr>) -> Result<Option<BoundExpr>> {
+    /// The filters of all levels, innermost first, and then the caller's predicates.
+    fn visible(
+        &self,
+        predicates: impl IntoIterator<Item = BoundExpr>,
+    ) -> Result<Option<BoundExpr>> {
         let mut terms = self.filters(0)?;
-        if let Some(predicate) = predicate {
+        for predicate in predicates {
             terms.push(self.compose(predicate, 0)?);
         }
         Ok(combine_conjuncts(terms))
@@ -493,6 +502,38 @@ impl ViewMapping {
         }
         required.reverse();
         Ok(required)
+    }
+
+    /// Which rows an `UPDATE` or `DELETE` finds. The condition of the user hides the others from
+    /// `predicate`.
+    fn found(
+        &self,
+        user: Option<&UserWrite>,
+        predicate: Option<BoundExpr>,
+    ) -> Result<Option<BoundExpr>> {
+        let condition = match user {
+            Some(user) => user.access.visible_rows(&user.columns)?,
+            None => None,
+        };
+        self.visible(condition.into_iter().chain(predicate))
+    }
+
+    /// The checks of the views, which the [`WritePolicy`] of a user already contains.
+    fn checks_for(&self, user: Option<&UserWrite>) -> Result<Vec<ViewCheck>> {
+        match user {
+            Some(_) => Ok(Vec::new()),
+            None => self.checks(),
+        }
+    }
+
+    /// The error for an `INSERT` that leaves out a column of the table that needs a value.
+    fn missing_value(&self, user: Option<&UserWrite>, column: usize) -> Error {
+        match user {
+            Some(user) => user.missing_value(self.writable.iter().position(|c| *c == Some(column))),
+            None => Error::NotNullViolation {
+                column: self.schema.columns[column].name.clone(),
+            },
+        }
     }
 
     fn base_column(&self, ordinal: usize, columns: &[ColumnMeta]) -> Result<usize> {
@@ -618,11 +659,11 @@ pub(crate) fn resolve_view_chain(
     let mut shown: Vec<usize> = (0..columns.len()).collect();
     if let Some(access) = access {
         // The name was looked up twice.
-        if access.read.relation != relation {
+        if access.relation != relation {
             return Err(changed(name));
         }
-        shown.retain(|&column| access.read.shows_column(column));
-        let filter = row_condition(access.read.right(), &columns)?;
+        shown.retain(|&column| access.shows_column(column));
+        let filter = row_condition(access.read_right(), &columns)?;
         let output = |&index: &usize| BoundExpr::ColumnRef {
             index,
             name: columns[index].name.clone(),
@@ -715,6 +756,8 @@ pub(super) struct ViewTarget {
     entry: OrdinaryViewEntry,
     generations: TriggerGenerations,
     event: TriggerEvent,
+    /// `None` for the host.
+    user: Option<UserWrite>,
 }
 
 pub(super) fn view_target(
@@ -730,6 +773,7 @@ pub(super) fn view_target(
         entry,
         generations,
         event,
+        user: None,
     })
 }
 
@@ -765,11 +809,22 @@ impl ExpandedTarget {
 
     /// The target as a trigger's row image.
     fn image(&self) -> BoundRelation {
+        let mut columns = nullable_columns(&self.query().output_columns);
+        for (column, shown) in columns.iter_mut().zip(&self.relation.columns) {
+            column.hidden = shown.hidden;
+        }
         BoundRelation {
-            columns: nullable_columns(&self.query().output_columns),
+            columns,
             ..self.relation.clone()
         }
     }
+}
+
+/// What applies to an automatic write besides the statement itself.
+#[derive(Default)]
+struct Limits {
+    policies: Option<Arc<WritePolicies>>,
+    written: Option<Arc<Written>>,
 }
 
 enum Route {
@@ -782,6 +837,39 @@ enum Route {
 }
 
 impl ViewTarget {
+    /// Check the rights of the user before anything else can fail because of the view.
+    fn authorize(&mut self, db: &SessionCatalog<'_>, reads: bool) -> Result<()> {
+        let action = match self.event {
+            TriggerEvent::Insert => Action::Insert,
+            TriggerEvent::Update => Action::Update,
+            TriggerEvent::Delete => Action::Delete,
+        };
+        self.user = UserWrite::new(db, &self.entry.name, &[action], reads)?;
+        // The name was looked up twice.
+        match &self.user {
+            Some(user) if user.access.relation != RelationId::View(self.entry.view_id) => {
+                Err(changed(&self.entry.name))
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// An error about the definition or a trigger, which can name what the user must not know.
+    fn general(&self, err: Error) -> Error {
+        let name = &self.entry.name;
+        if self.user.is_none() {
+            return err;
+        }
+        match err {
+            Error::RightsChanged(_) => rights_changed(name),
+            Error::Io(_)
+            | Error::MemoryLimitExceeded { .. }
+            | Error::Cancelled
+            | Error::ReplicatedTableReadOnly { .. } => err,
+            _ => Error::SqlPlan(format!("view '{name}' is not automatically updatable")),
+        }
+    }
+
     fn unsupported<T>(&self, what: &str) -> Result<T> {
         Err(Error::SqlPlan(format!(
             "{what} is not supported with view '{}' as its target",
@@ -792,18 +880,29 @@ impl ViewTarget {
     fn expand(&self, db: &Database, alias: Option<&ast::Ident>) -> Result<ExpandedTarget> {
         let mut next_cte_id = 0;
         let mut expansion = ViewExpansion::default();
-        let query = expand_view(db, &self.entry, false, &mut next_cte_id, &mut expansion)?;
+        let query = expand_view(db, &self.entry, false, &mut next_cte_id, &mut expansion);
+        let query = query.map_err(|err| self.general(err))?;
         let name = self.entry.name.clone();
         let alias = alias.map_or_else(|| name.clone(), normalize_ident);
+        let plain = query.expanded_view.is_some_and(|v| v.plain);
+        let mut relation = derived_relation(query, name, alias, 0);
+        if let Some(user) = &self.user {
+            user.hide(&mut relation.columns);
+        }
         Ok(ExpandedTarget {
-            plain: query.expanded_view.is_some_and(|v| v.plain),
-            relation: derived_relation(query, name, alias, 0),
+            plain,
+            relation,
             next_cte_id,
             expansion,
         })
     }
 
     fn route(&self, db: &Database, target: &ExpandedTarget) -> Result<Route> {
+        let route = self.resolve_route(db, target);
+        route.map_err(|err| self.general(err))
+    }
+
+    fn resolve_route(&self, db: &Database, target: &ExpandedTarget) -> Result<Route> {
         if let Some(trigger) = self.entry.trigger(self.event) {
             let body = bind_stored_trigger(db, &self.entry, trigger)?;
             return Ok(Route::Trigger {
@@ -831,12 +930,52 @@ impl ViewTarget {
         Ok(Route::Automatic(Box::new(mapping)))
     }
 
+    /// What runs `statement` on the table below the view.
+    fn finish_automatic(
+        self,
+        sources: QueryBindings,
+        mapping: &ViewMapping,
+        checks: Vec<ViewCheck>,
+        statement: BoundStatement,
+    ) -> Result<BoundStatement> {
+        let user = self.user.as_ref();
+        let limits = Limits {
+            policies: mapping.policies(&self.entry.name, user)?,
+            written: user.map(|user| Arc::new(user.written(&mapping.schema, &mapping.writable))),
+        };
+        let route = BoundViewRoute::Automatic {
+            table: mapping.schema.name.clone(),
+            checks,
+            statement: Box::new(statement),
+        };
+        let stamps = mapping.stamps(self.event);
+        self.finish(sources, stamps, limits, route)
+    }
+
+    /// What the user may write to the view, for the rows that a trigger gets.
+    fn trigger_policy(&self) -> Result<Option<Arc<WritePolicy>>> {
+        let Some(user) = &self.user else {
+            return Ok(None);
+        };
+        // A row image can have `NULL` anywhere, which is also what a missing value is.
+        let columns = user.columns.iter();
+        let row = TableSchema {
+            table_id: TableId(0),
+            name: self.entry.name.clone(),
+            columns: columns
+                .map(|c| ColumnDef::new(c.name.clone(), c.data_type, true))
+                .collect(),
+            version: 0,
+        };
+        Ok(Some(Arc::new(WritePolicy::direct(&user.access, &row)?)))
+    }
+
     /// `sources` are the names the rest of the statement used.
     fn finish(
         self,
         mut sources: QueryBindings,
         stamps: Vec<TriggerStamp>,
-        policies: Option<Arc<WritePolicies>>,
+        limits: Limits,
         route: BoundViewRoute,
     ) -> Result<BoundStatement> {
         let id = self.entry.view_id;
@@ -853,7 +992,8 @@ impl ViewTarget {
             event: self.event,
             bindings: sources,
             stamps,
-            policies,
+            policies: limits.policies,
+            written: limits.written,
             route,
         })))
     }
@@ -867,11 +1007,12 @@ impl ViewTarget {
     }
 
     pub(super) fn bind_insert(
-        self,
+        mut self,
         db: &SessionCatalog<'_>,
         ins: ast::Insert,
         keys: &CteExtensions,
     ) -> Result<BoundStatement> {
+        self.authorize(db, ins.returning.is_some())?;
         if ins.on.is_some() {
             return self.unsupported("INSERT ... ON CONFLICT");
         }
@@ -879,10 +1020,11 @@ impl ViewTarget {
             return self.unsupported("INSERT without VALUES or a query");
         };
         let target = self.expand(db, ins.table_alias.as_ref().map(|a| &a.alias))?;
+        let user = self.user.as_ref();
         let ordinals = if ins.columns.is_empty() {
-            (0..self.entry.columns.len()).collect()
+            insert_columns(self.entry.columns.len(), user)?
         } else {
-            insert_ordinals(&target.relation, "view", &ins.columns)?
+            insert_ordinals(&target.relation, user, "view", &ins.columns)?
         };
         let route = self.route(db, &target)?;
         let base_columns = match &route {
@@ -914,23 +1056,18 @@ impl ViewTarget {
         };
         match route {
             Route::Automatic(mapping) => {
+                let missing = |column: usize| mapping.missing_value(user, column);
                 let statement = BoundStatement::Insert(BoundInsert {
                     table_id: mapping.schema.table_id,
                     table_name: mapping.schema.name.clone(),
                     schema: mapping.schema.clone(),
-                    col_mapping: insert_mapping(&mapping.schema, &base_columns)?,
+                    col_mapping: insert_mapping(&mapping.schema, &base_columns, &missing)?,
                     source,
                     on_conflict: None,
                     returning: mapping.compose_returning(returning)?,
                 });
-                let route = BoundViewRoute::Automatic {
-                    table: mapping.schema.name.clone(),
-                    checks: mapping.checks()?,
-                    statement: Box::new(statement),
-                };
-                let stamps = mapping.stamps(self.event);
-                let policies = mapping.policies(&self.entry.name)?;
-                self.finish(sources, stamps, policies, route)
+                let checks = mapping.checks_for(user)?;
+                self.finish_automatic(sources, &mapping, checks, statement)
             }
             Route::Trigger {
                 name,
@@ -947,20 +1084,22 @@ impl ViewTarget {
                     columns: self.entry.columns.clone(),
                     input: BoundTriggerInput::Insert { source, mapping },
                     condition,
+                    policy: self.trigger_policy()?,
                     actions,
                     returning,
                 });
-                self.finish(sources, stamps, None, route)
+                self.finish(sources, stamps, Limits::default(), route)
             }
         }
     }
 
     pub(super) fn bind_update(
-        self,
+        mut self,
         db: &SessionCatalog<'_>,
         upd: ast::Update,
         keys: &CteExtensions,
     ) -> Result<BoundStatement> {
+        self.authorize(db, true)?;
         check_update_form(&upd)?;
         if upd.from.is_some() {
             return self.unsupported("UPDATE ... FROM");
@@ -968,10 +1107,12 @@ impl ViewTarget {
         let (_, alias) = dml_table_factor(upd.table.relation)?;
         let target = self.expand(db, self.target_alias(alias.as_ref())?)?;
         let scope = Scope::from_single(&target.relation);
-        let assignments = bind_assignments(upd.assignments, &target.relation, "view", &|e| {
-            reject_default(e)?;
-            bind_scalar_expr(e, &scope)
-        })?;
+        let user = self.user.as_ref();
+        let assignments =
+            bind_assignments(upd.assignments, &target.relation, user, "view", &|e| {
+                reject_default(e)?;
+                bind_scalar_expr(e, &scope)
+            })?;
         match self.route(db, &target)? {
             Route::Automatic(mapping) => {
                 let assignments = assignments
@@ -998,17 +1139,11 @@ impl ViewTarget {
                     schema: mapping.schema.clone(),
                     relation: mapping.relation.clone(),
                     assignments,
-                    filter: mapping.visible(predicate)?,
+                    filter: mapping.found(user, predicate)?,
                     returning: mapping.compose_returning(returning)?,
                 }));
-                let route = BoundViewRoute::Automatic {
-                    table: mapping.schema.name.clone(),
-                    checks: mapping.checks()?,
-                    statement: Box::new(statement),
-                };
-                let stamps = mapping.stamps(self.event);
-                let policies = mapping.policies(&self.entry.name)?;
-                self.finish(QueryBindings::default(), stamps, policies, route)
+                let checks = mapping.checks_for(user)?;
+                self.finish_automatic(QueryBindings::default(), &mapping, checks, statement)
             }
             Route::Trigger {
                 name,
@@ -1026,20 +1161,22 @@ impl ViewTarget {
                     columns: self.entry.columns.clone(),
                     input: BoundTriggerInput::Update { query, assignments },
                     condition,
+                    policy: self.trigger_policy()?,
                     actions,
                     returning,
                 });
-                self.finish(QueryBindings::default(), stamps, None, route)
+                self.finish(QueryBindings::default(), stamps, Limits::default(), route)
             }
         }
     }
 
     pub(super) fn bind_delete(
-        self,
+        mut self,
         db: &SessionCatalog<'_>,
         del: ast::Delete,
         keys: &CteExtensions,
     ) -> Result<BoundStatement> {
+        self.authorize(db, true)?;
         if del.limit.is_some() || !del.order_by.is_empty() {
             return self.unsupported("DELETE with ORDER BY / LIMIT");
         }
@@ -1048,6 +1185,7 @@ impl ViewTarget {
         }
         let (_, alias) = dml_table_factor(delete_target(del.from)?)?;
         let target = self.expand(db, self.target_alias(alias.as_ref())?)?;
+        let user = self.user.as_ref();
         match self.route(db, &target)? {
             Route::Automatic(mapping) => {
                 let scope = Scope::from_single(&target.relation);
@@ -1066,17 +1204,10 @@ impl ViewTarget {
                         table_name: mapping.schema.name.clone(),
                         schema: mapping.schema.clone(),
                         relation: mapping.relation.clone(),
-                        filter: mapping.visible(predicate)?,
+                        filter: mapping.found(user, predicate)?,
                         returning: mapping.compose_returning(returning)?,
                     })));
-                let route = BoundViewRoute::Automatic {
-                    table: mapping.schema.name.clone(),
-                    checks: Vec::new(),
-                    statement: Box::new(statement),
-                };
-                let stamps = mapping.stamps(self.event);
-                let policies = mapping.policies(&self.entry.name)?;
-                self.finish(QueryBindings::default(), stamps, policies, route)
+                self.finish_automatic(QueryBindings::default(), &mapping, Vec::new(), statement)
             }
             Route::Trigger {
                 name,
@@ -1094,10 +1225,11 @@ impl ViewTarget {
                     columns: self.entry.columns.clone(),
                     input: BoundTriggerInput::Delete { query },
                     condition,
+                    policy: self.trigger_policy()?,
                     actions,
                     returning,
                 });
-                self.finish(QueryBindings::default(), stamps, None, route)
+                self.finish(QueryBindings::default(), stamps, Limits::default(), route)
             }
         }
     }
@@ -1112,7 +1244,8 @@ impl ViewTarget {
         }
     }
 
-    /// `SELECT * FROM view WHERE predicate`, which keeps every occurrence of a repeated row.
+    /// `SELECT * FROM view WHERE predicate`, which keeps every occurrence of a repeated row. A user
+    /// only finds the rows that it reads, but the trigger gets all their columns.
     fn candidates(
         &self,
         db: &SessionCatalog<'_>,
@@ -1122,13 +1255,34 @@ impl ViewTarget {
     ) -> Result<Box<BoundQuery>> {
         let mut ctx = BinderCtx::new(db, keys);
         ctx.next_cte_id = target.next_cte_id;
-        let from = BoundFrom::new(target.relation);
+        let mut relation = target.relation;
+        if let Some(user) = &self.user {
+            relation = BoundRelation {
+                source: BoundSource::Restricted(Box::new(RestrictedRelation {
+                    columns: (0..relation.width).collect(),
+                    condition: user.access.read_condition()?,
+                    relation: relation.clone(),
+                })),
+                boundary: true,
+                ..relation
+            };
+        }
+        let from = BoundFrom::new(relation);
         let scope = Scope::of_from(&from);
         let filter = predicate
             .map(|e| bind_hir_expr(&mut ctx, e, &scope, &[], ExprFlags::SCALAR_ONLY))
             .transpose()?;
-        let (output_columns, select_exprs): (Vec<_>, Vec<_>) =
-            scope.star_columns(None).into_iter().unzip();
+        let all = |(index, c): (usize, &ScopeColumn)| {
+            let column = HirExpr::ColumnRef {
+                depth: 0,
+                index,
+                name: c.name.clone(),
+                data_type: c.data_type,
+            };
+            (ColumnMeta::new(&c.name, c.data_type, c.nullable), column)
+        };
+        let columns = from.base.columns.iter().enumerate();
+        let (output_columns, select_exprs): (Vec<_>, Vec<_>) = columns.map(all).unzip();
         Ok(Box::new(BoundQuery {
             bindings: None,
             expanded_view: None,

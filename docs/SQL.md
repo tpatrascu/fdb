@@ -467,7 +467,7 @@ SHOW GRANTS [ON relation | FOR user];
 ```
 
 > [!IMPORTANT]
-> **A session has every right until the host calls [`SqlSession::set_user`](RUST_API.md#sessions-with-a-user).** With a user, SQL can so far only read and create views, even with a right to write or to create tables. [Z-sets](RUST_API.md#z-sets-of-a-user) can already write.
+> **A session has every right until the host calls [`SqlSession::set_user`](RUST_API.md#sessions-with-a-user).** With a user, SQL and [Z-sets](RUST_API.md#z-sets-of-a-user) can only do what its rights allow.
 
 A user stands for a program whose SQL the host runs, not for a person. `action` is `SELECT`, `INSERT`, `UPDATE` or `DELETE`, and `relation` is a permanent table, an ordinary view or a materialized view. Temporary tables are never meant, even if one has the same name.
 
@@ -479,9 +479,31 @@ A user stands for a program whose SQL the host runs, not for a person. `action` 
 - **When it applies.** A change is durable when the statement returns, also if `sync_on_commit` is off. The statements must run outside an explicit transaction, except for `SHOW`. [`Database::change_rights`](RUST_API.md#users-and-rights-rightsstorers) runs several of them as one change.
 - **Reading as a user.** Without a right, a relation does not exist for the user (`table 't' not found`). With other rights than `SELECT`, reading fails with `access denied`. Otherwise the relation has only the readable columns and rows. `SELECT *` leaves the others out, and naming one fails as if it did not exist. This also applies to `_row_id`, always.
 - **Views run with the rights of whoever created them.** A user needs a right to the view, but not to what the view reads. The host has every right, for users see [Views of a user](#views-of-a-user). The definition of a view runs in full before the conditions of the user, so **no expression in a statement can fail because of a hidden row**. This can cost time, see [Boundaries](SQL_INTERNALS.md#boundaries).
-- **Statements of a user.** Allowed are `SELECT` (without `INTO`), `BEGIN`, `COMMIT`, `ROLLBACK`, `SHOW TABLES`, `SHOW INDEXES`, `DESCRIBE`, and `CREATE` and `DROP` of [views](#views-of-a-user). Everything else fails with `access denied`, also `EXPLAIN` and `SET`. The three introspection statements only show what the user can read, and an index only if the user reads all its columns. Temporary tables of the session do not exist for users.
+- **Statements of a user.** Allowed are `SELECT`, [writes](#writes-of-a-user), `BEGIN`, `COMMIT`, `ROLLBACK`, `SHOW TABLES`, `SHOW INDEXES`, `DESCRIBE`, `CREATE` and `DROP` of [views](#views-of-a-user), and creating and changing [its own tables](#tables-of-a-user). Everything else fails with `access denied`, also `EXPLAIN` and `SET`. The three introspection statements only show what the user can read, and an index only if the user reads all its columns. Temporary tables of the session do not exist for users.
 - **`SHOW USERS`:** Returns `(user_name VARCHAR)`, ordered by name.
 - **`SHOW GRANTS`:** Returns `(user_name VARCHAR, action VARCHAR, relation_name VARCHAR, columns VARCHAR, condition VARCHAR, problem VARCHAR)`, ordered by user and relation. `relation_name` is `NULL` for the database, and `columns` is `NULL` for all columns. **If `problem` is not `NULL`, the right grants nothing.** The stored right is then damaged, or its condition can no longer be bound. Run the `GRANT` again.
+
+##### Writes of a user
+
+`INSERT`, `UPDATE`, `DELETE` and `MERGE` need the right to every action that they contain, also if it never runs. The same applies to `ON CONFLICT DO UPDATE`.
+
+- **Columns.** Every column that a statement reads needs `SELECT`, also in `WHERE`, `SET` and `RETURNING`. `UPDATE` needs the right to all columns in `SET`, even if their values stay the same. `INSERT` can only name columns with the `INSERT` right, and the others get their defaults. Without a list, it means the columns of `SELECT *`.
+- **Rows that the user cannot read are not found.** They count as missing for `WHERE`, `FROM`, `USING` and `MERGE`.
+- **Rows that it can read but not write fail the whole statement** with `access denied`. An `UPDATE` checks the condition of the right for the old and the new row, a `DELETE` for the old one and an `INSERT` for the new one. A new row must also be readable afterwards.
+- **Inserting without `SELECT`** works, if the statement reads nothing of the table: no `RETURNING`, no `DO UPDATE` and no named conflict target. Any row that the `INSERT` right allows can then be written.
+- **Views.** A new row must stay visible in every view that it is written through, as if all had `WITH CASCADED CHECK OPTION`.
+- **Triggers.** The rights apply to the rows of the view that an `INSTEAD OF` trigger gets. Its statements belong to the host and have no limits.
+- **Hidden rows can cause conflicts.** An `INSERT` then fails with a violation of the unique constraint, also with `ON CONFLICT`, even with `DO NOTHING`. **So a user can find out whether a key exists.** But the condition for new rows is checked first, so this only works for keys that it may insert. Use keys that contain what the condition checks, such as `(space, id)`.
+
+##### Tables of a user
+
+With the right `CREATE TABLE`, a user can create permanent tables, also with `CREATE TABLE ... AS` and `SELECT ... INTO`. It has all rights to them.
+
+- **Only the creator and the host** can use `ALTER TABLE ... ADD COLUMN`, `ALTER TABLE ... RENAME TO`, `CREATE INDEX`, `DROP INDEX`, `TRUNCATE` and `DROP TABLE` on a table. For other users with a right to it this fails with `access denied`, and for the rest the table does not exist.
+- **Only the host can grant rights,** also to the tables of a user.
+- **Losing the right `CREATE TABLE`** has no effect on existing tables. **After `DROP USER`, they stay** and belong to the host. A new user of the same name does not get them.
+- **Views of others.** A table cannot be dropped or renamed while a view reads it. The error only names views that the user can read, but it shows that there are others.
+- **Users cannot create temporary tables.**
 
 ##### Views of a user
 

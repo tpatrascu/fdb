@@ -1,11 +1,16 @@
 use super::*;
 use crate::page::meta::ViewTrigger;
+use crate::rights::Action;
+use crate::types::UserId;
 
 /// Who changes the schema of a table.
 #[derive(Clone, Copy)]
 pub(crate) enum DdlCaller<'a> {
-    /// A user of this database. The copies of subscriptions are out of reach.
+    /// The host. The copies of subscriptions are out of reach.
     Local,
+    /// A user of this database, which can only create tables this way. Who may change or drop one
+    /// is checked before.
+    User(UserId),
     /// The applier of a subscription, which owns the tables it creates.
     Applier {
         id: SubscriptionId,
@@ -18,8 +23,16 @@ pub(crate) enum DdlCaller<'a> {
 impl DdlCaller<'_> {
     fn applier(self) -> Option<SubscriptionId> {
         match self {
-            Self::Local => None,
+            Self::Local | Self::User(_) => None,
             Self::Applier { id, .. } => Some(id),
+        }
+    }
+
+    /// Who the tables that it creates belong to.
+    fn creator(self) -> Option<UserId> {
+        match self {
+            Self::User(id) => Some(id),
+            Self::Local | Self::Applier { .. } => None,
         }
     }
 }
@@ -219,6 +232,10 @@ impl Database {
         let _checkpoint = self.checkpoint_gate.read().unwrap();
         let _commit_order = self.commit_ddl_gate.write().unwrap();
         let _persist = self.catalog_persist_lock.lock().unwrap();
+        let creator = caller.creator();
+        if creator.is_some_and(|user| !self.rights().current().creates(user, Action::CreateTable)) {
+            return Err(Error::RightsChanged("the statement".into()));
+        }
 
         {
             let cat = self.catalog.read().unwrap();
@@ -295,7 +312,7 @@ impl Database {
                 RowId(1),
                 self.config.avg_varlen_budget,
                 owner,
-                None,
+                creator,
             ))],
             &index_defs
                 .iter()
@@ -311,7 +328,7 @@ impl Database {
             RowId(1),
             self.config.avg_varlen_budget,
             owner,
-            None,
+            creator,
         ));
         let mut entries = subscriptions.iter().flatten();
         if entries.any(|s| Some(s.id) == owner && s.is_loading()) {
@@ -509,6 +526,11 @@ impl Database {
     /// Drop a secondary index, persist the updated catalog, and reclaim all its B+ tree pages.
     /// Rejects dropping while any transaction is active or if the index backs a PRIMARY KEY.
     pub fn drop_index(&self, name: &str) -> Result<()> {
+        self.drop_index_if(name, None)
+    }
+
+    /// Drop the index only if it still is `expected`. Otherwise it is missing.
+    pub(crate) fn drop_index_if(&self, name: &str, expected: Option<IndexId>) -> Result<()> {
         let (_checkpoint, _commit_order) = self.ddl_after_seeds();
         let _persist = self.catalog_persist_lock.lock().unwrap();
         if self.txn_mgr.has_active_txns() {
@@ -523,6 +545,7 @@ impl Database {
             let iid = *cat
                 .index_ids_by_name
                 .get(name)
+                .filter(|id| expected.is_none_or(|expected| **id == expected))
                 .ok_or_else(|| Error::IndexNotFound(name.to_string()))?;
             let h = Arc::clone(cat.indexes_by_id.get(&iid).unwrap());
             (iid, h)
@@ -863,15 +886,25 @@ impl Database {
     /// Drop a table, persist the updated catalog, and reclaim its B+ tree and overflow pages.
     /// Rejects dropping while any transaction is active or while DBSP materialized views depend on it.
     pub fn drop_table(&self, name: &str) -> Result<()> {
-        self.drop_table_as(name, DdlCaller::Local)
+        self.drop_table_as(name, DdlCaller::Local, None)
     }
 
-    /// The mapping of a dropped copy also leaves its subscription, whatever the caller changes.
-    pub(crate) fn drop_table_as(&self, name: &str, caller: DdlCaller<'_>) -> Result<()> {
+    /// Drop the table only if it still is `expected`, unless that is `None`. Otherwise it is
+    /// missing. The mapping of a dropped copy also leaves its subscription, whatever the caller
+    /// changes.
+    pub(crate) fn drop_table_as(
+        &self,
+        name: &str,
+        caller: DdlCaller<'_>,
+        expected: Option<TableId>,
+    ) -> Result<()> {
         // Exclude transaction admission, commits and abort cleanup, as well as
         // standalone scans and maintenance, through physical reclamation.
         let (_checkpoint, _commit_order) = self.ddl_after_seeds();
         let _persist = self.catalog_persist_lock.lock().unwrap();
+        if expected.is_some_and(|id| self.table_id(name).ok() != Some(id)) {
+            return Err(Error::TableNotFound(name.into()));
+        }
         // First, because waiting for the transactions would not help.
         if let Ok(handle) = self.table_id(name).and_then(|id| self.get_table_handle(id)) {
             self.check_ownership(&handle, caller.applier())?;
@@ -1001,18 +1034,19 @@ impl Database {
 
     /// Truncate one or more permanent tables (`TRUNCATE [TABLE] t1, t2, ...`).
     pub fn truncate_tables(&self, names: &[String]) -> Result<()> {
-        if names.is_empty() {
-            return Ok(());
-        }
+        let found = names
+            .iter()
+            .map(|name| Ok((name.clone(), self.table_id(name)?)));
+        self.truncate_found(found.collect::<Result<_>>()?)
+    }
+
+    /// Truncate permanent tables that were already looked up by their names.
+    pub(crate) fn truncate_found(&self, mut targets: Vec<(String, TableId)>) -> Result<()> {
         // Validate and deduplicate all table targets before mutating any table.
-        let mut targets: Vec<(String, TableId)> = Vec::with_capacity(names.len());
-        let mut seen = HashSet::with_capacity(names.len());
-        for name in names {
-            let tid = self.table_id(name)?;
-            self.check_local_write(tid)?;
-            if seen.insert(tid) {
-                targets.push((name.clone(), tid));
-            }
+        let mut seen = HashSet::with_capacity(targets.len());
+        targets.retain(|(_, tid)| seen.insert(*tid));
+        for (_, tid) in &targets {
+            self.check_local_write(*tid)?;
         }
 
         let mut watched = Vec::new();

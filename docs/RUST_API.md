@@ -840,10 +840,10 @@ if result.is_err() {
 session.set_user(None)?;
 ```
 
-- **The user belongs to each call, not to the transaction.** A host can begin a transaction, let a user read and apply Z-sets in it and commit it afterwards. The user also sees what the host changed in it, as far as its rights go.
+- **The user belongs to each call, not to the transaction.** A host can begin a transaction, let a user read and write in it and commit it afterwards. The user also sees what the host changed in it, as far as its rights go.
 - **An unknown user** fails with `UserNotFound` and the session keeps its user. If the user is dropped later, every further call fails, also after a new user got the same name.
 - **A change of rights applies to the next call.** Statements that a user prepared before and open streams then fail with `RightsChanged`. This also happens if the rights of another user changed. A prepared statement only runs for whoever prepared it.
-- **A user can create views.** `CdcReader`s, slots and `MaterializedView` handles of such a view fail with `RightsChanged` once its creator lost a right that it was built with. Prepared statements and streams of the host that use an ordinary view of a user fail after any change of rights.
+- **A user can create tables and views.** `CdcReader`s, slots and `MaterializedView` handles of such a view fail with `RightsChanged` once its creator lost a right that it was built with. Prepared statements and streams of the host that use an ordinary view of a user fail after any change of rights.
 - **Only SQL and Z-sets are restricted.** Never let the app reach the `SqlSession` or the `Database` itself: `db`, `set_setting`, `last_exec_stats` and `SqlBatchStream::stats` work as before, and the counters include hidden rows.
 - **Time is not hidden.** How long a statement takes can depend on hidden rows.
 

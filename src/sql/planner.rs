@@ -28,7 +28,7 @@ use crate::exec::vec_expr::VecExpr;
 use crate::page::meta::{
     OrdinaryViewEntry, RequestedStorage, TriggerEvent, ViewOptions, ViewRefreshMode, ViewTrigger,
 };
-use crate::rights::{RightsStamp, RightsStatement, WritePolicies};
+use crate::rights::{RightsStamp, RightsStatement, WritePolicies, WritePolicy, Written};
 use crate::sql::binder::{
     AggKind, BoundAlterDatabaseCdc, BoundConflictTarget, BoundDelete, BoundInsert,
     BoundInsertSource, BoundMerge, BoundOnConflict, BoundQuery, BoundRelation,
@@ -112,6 +112,14 @@ impl PhysicalPlan {
         )
     }
 
+    /// What errors may say about the table that a statement of a user writes.
+    pub(crate) fn written(&self) -> Option<&Arc<Written>> {
+        match self {
+            Self::ViewWrite(write) => write.written.as_ref(),
+            _ => None,
+        }
+    }
+
     /// Whether this only reads tables and views.
     pub(crate) fn is_query(&self) -> bool {
         matches!(self, Self::PointGet { .. } | Self::Query { .. })
@@ -146,13 +154,17 @@ impl PhysicalPlan {
 pub struct ViewWritePlan {
     pub view: String,
     pub event: TriggerEvent,
-    /// What the creators of the views may write to the table of an automatic write.
+    /// What the user and the creators of the views may write to the table of an automatic write.
     pub(crate) policies: Option<Arc<WritePolicies>>,
+    /// Set for an automatic write of a user.
+    pub(crate) written: Option<Arc<Written>>,
     pub route: ViewRoutePlan,
 }
 
 #[derive(Debug, Clone)]
 pub enum ViewRoutePlan {
+    /// A write of a user to a table that it names.
+    Table(Box<PhysicalPlan>),
     /// A write of the table below the view.
     Automatic {
         table: String,
@@ -170,6 +182,8 @@ pub struct TriggerPlan {
     pub columns: Vec<ColumnMeta>,
     pub input: TriggerInputPlan,
     pub condition: Option<BoundExpr>,
+    /// What the user may write to the view. `None` for the host.
+    pub(crate) policy: Option<Arc<WritePolicy>>,
     pub actions: Vec<PhysicalPlan>,
     pub returning: Option<BoundReturning>,
 }
@@ -3894,6 +3908,14 @@ fn plan_view_write(
     index_stamps: &mut Vec<(IndexId, TableId)>,
 ) -> Result<PhysicalPlan> {
     let route = match write.route {
+        BoundViewRoute::Table { statement } => ViewRoutePlan::Table(Box::new(plan_stmt_inner(
+            db,
+            *statement,
+            optimize_enabled,
+            stamps,
+            view_stamps,
+            index_stamps,
+        )?)),
         BoundViewRoute::Automatic {
             table,
             mut checks,
@@ -3961,6 +3983,7 @@ fn plan_view_write(
                 columns: trigger.columns,
                 input,
                 condition: trigger.condition,
+                policy: trigger.policy,
                 actions,
                 returning: trigger.returning,
             })
@@ -3970,6 +3993,7 @@ fn plan_view_write(
         view: write.view,
         event: write.event,
         policies: write.policies,
+        written: write.written,
         route,
     })))
 }
@@ -4605,6 +4629,10 @@ impl ViewWritePlan {
         let pad = "  ".repeat(indent);
         let (view, event) = (&self.view, self.event.name());
         let (condition, input, actions) = match &self.route {
+            ViewRoutePlan::Table(plan) => {
+                let _ = writeln!(out, "{pad}TableWrite [table={view}, event={event}]");
+                return plan.fmt_explain(out, indent + 1);
+            }
             ViewRoutePlan::Automatic {
                 table,
                 checks,

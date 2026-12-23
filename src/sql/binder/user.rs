@@ -22,14 +22,26 @@ pub(super) fn check_user_command(sig: &[&Token]) -> Result<()> {
     };
     const QUERY: [&str; 4] = ["select", "with", "values", "table"];
     const TRANSACTION: [&str; 5] = ["begin", "start", "commit", "end", "rollback"];
+    const WRITE: [&str; 5] = ["insert", "update", "delete", "merge", "truncate"];
     let allowed = match sig.first() {
         // An empty statement is a syntax error.
         None | Some(Token::LParen) => true,
         Some(_) if word(0, &["show"]) => word(1, &["tables", "indexes"]),
         Some(_) if word(0, &["create", "drop"]) => {
-            word(1, &["view"]) || word(1, &["materialized"]) && word(2, &["view"])
+            word(1, &["view", "table", "index"])
+                || word(1, &["materialized"]) && word(2, &["view"])
+                || word(1, &["unique"]) && word(2, &["index"])
         }
-        Some(_) => word(0, &QUERY) || word(0, &TRANSACTION) || word(0, &["describe", "desc"]),
+        // `ALTER TABLE ... CDC` looks up the table before the statement is bound.
+        Some(_) if word(0, &["alter"]) => {
+            word(1, &["table"]) && !super::preprocess::starts_with_custom_statement(sig)
+        }
+        Some(_) => {
+            word(0, &QUERY)
+                || word(0, &TRANSACTION)
+                || word(0, &WRITE)
+                || word(0, &["describe", "desc"])
+        }
     };
     if allowed {
         return Ok(());
@@ -54,10 +66,35 @@ pub(super) fn check_user_statement(stmt: &AstStmt) -> Result<()> {
         | AstStmt::ShowTables { .. }
         | AstStmt::ExplainTable { .. }
         | AstStmt::CreateView(_)
+        | AstStmt::Insert(_)
+        | AstStmt::Update(_)
+        | AstStmt::Delete(_)
+        | AstStmt::Merge(_)
+        | AstStmt::Truncate(_)
+        | AstStmt::CreateIndex(_)
         | AstStmt::Drop {
-            object_type: ast::ObjectType::View | ast::ObjectType::MaterializedView,
+            object_type:
+                ast::ObjectType::View
+                | ast::ObjectType::MaterializedView
+                | ast::ObjectType::Table
+                | ast::ObjectType::Index,
             ..
         } => Ok(()),
+        AstStmt::CreateTable(ct) if ct.temporary => Err(refused_statement("CREATE TEMP TABLE")),
+        AstStmt::CreateTable(_) => Ok(()),
+        AstStmt::AlterTable(at) => {
+            let allowed = |op: &ast::AlterTableOperation| {
+                matches!(
+                    op,
+                    ast::AlterTableOperation::AddColumn { .. }
+                        | ast::AlterTableOperation::RenameTable { .. }
+                )
+            };
+            match at.operations.iter().all(allowed) {
+                true => Ok(()),
+                false => Err(refused_statement("this form of ALTER TABLE")),
+            }
+        }
         AstStmt::Explain { .. } => Err(refused_statement("EXPLAIN")),
         _ => Err(refused_statement("this statement")),
     }
@@ -67,8 +104,8 @@ impl BoundStatement {
     /// `None` if users may run the statement, otherwise its name. There is no wildcard, so that a
     /// new statement does not compile until someone decides.
     ///
-    /// What is allowed here still has to be checked: queries and new views while they are bound,
-    /// `SHOW`, `DESCRIBE` and `DROP` while they run.
+    /// What is allowed here still has to be checked: queries, writes and new relations while they
+    /// are bound, `SHOW`, `DESCRIBE`, `DROP` and `TRUNCATE` while they run.
     pub(crate) fn refused_for_users(&self) -> Option<&'static str> {
         match self {
             Self::Query(_)
@@ -81,20 +118,23 @@ impl BoundStatement {
             | Self::CreateView { .. }
             | Self::CreateMaterializedView { .. }
             | Self::DropView { .. }
-            | Self::DropMaterializedView { .. } => None,
+            | Self::DropMaterializedView { .. }
+            | Self::RenameTable { .. }
+            | Self::AlterTableAddColumn { .. }
+            | Self::DropTable { .. }
+            | Self::Truncate { .. }
+            | Self::CreateIndex { .. }
+            | Self::DropIndex { .. } => None,
+            Self::CreateTable { temporary, .. } | Self::CreateTableAs { temporary, .. } => {
+                temporary.as_ref().map(|_| "CREATE TEMP TABLE")
+            }
 
-            // U6 checks these.
+            // Every write of a user is wrapped together with the limits of the user.
+            Self::ViewWrite(_) => None,
             Self::Insert(_) => Some("INSERT"),
             Self::Update(_) => Some("UPDATE"),
             Self::Delete(_) => Some("DELETE"),
             Self::Merge(_) => Some("MERGE"),
-            Self::ViewWrite(_) => Some("a write to a view"),
-            Self::CreateTable { .. } | Self::CreateTableAs { .. } => Some("CREATE TABLE"),
-            Self::RenameTable { .. } | Self::AlterTableAddColumn { .. } => Some("ALTER TABLE"),
-            Self::DropTable { .. } => Some("DROP TABLE"),
-            Self::Truncate { .. } => Some("TRUNCATE"),
-            Self::CreateIndex { .. } => Some("CREATE INDEX"),
-            Self::DropIndex { .. } => Some("DROP INDEX"),
 
             // Only for the host. Plans and row counts reveal hidden rows, and settings are limits
             // that the host chose.
@@ -146,6 +186,10 @@ mod tests {
             "CREATE MATERIALIZED VIEW v AS SELECT a FROM t",
             "DROP VIEW v",
             "DROP MATERIALIZED VIEW v",
+            "CREATE TABLE n (a BIGINT)",
+            "SELECT a INTO n FROM t",
+            "DROP TABLE t",
+            "TRUNCATE t",
         ] {
             let bound = parse_and_bind(&db, sql).unwrap();
             assert_eq!(bound.refused_for_users(), None, "{sql}");
@@ -154,8 +198,9 @@ mod tests {
             ("INSERT INTO t VALUES (1)", "INSERT"),
             ("UPDATE t SET a = 1", "UPDATE"),
             ("DELETE FROM t", "DELETE"),
-            ("DROP TABLE t", "DROP TABLE"),
-            ("SELECT a INTO n FROM t", "CREATE TABLE"),
+            // Without a user, they carry no limits.
+            ("CREATE TEMP TABLE n (a BIGINT)", "CREATE TEMP TABLE"),
+            ("SELECT a INTO TEMP n FROM t", "CREATE TEMP TABLE"),
             ("GRANT SELECT ON t TO u", "a change of rights"),
             ("SET worker_threads = 1", "SET"),
             ("EXPLAIN SELECT a FROM t", "EXPLAIN"),

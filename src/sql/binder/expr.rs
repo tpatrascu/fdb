@@ -1368,6 +1368,7 @@ pub(super) fn wrap_array_subquery_hir(mut bound_sub: BoundQuery) -> Result<HirEx
             data_type: c.data_type,
             nullable: c.nullable,
             is_system: false,
+            hidden: false,
         })
         .collect();
     let width = sub_cols.len();

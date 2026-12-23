@@ -225,6 +225,9 @@ At this point FRT can start.
 
 ## 8. U6 — SQL writes and own tables
 
+**Done.** Differences from these steps and what U7 should know are in the
+[results](user_permissions_results.md#17-u6--sql-writes-and-own-tables).
+
 1. Route `INSERT`, `UPDATE` and `DELETE` on a table through the code for views, with the
    right as the only level. The policy of U4 applies.
 2. `ON CONFLICT`, `MERGE`, `UPDATE ... FROM` and `DELETE ... USING` do not accept views.

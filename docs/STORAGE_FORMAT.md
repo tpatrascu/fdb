@@ -192,7 +192,7 @@ and `IndexDef::encode` in [`types.rs`](../src/types.rs):
 - Bytes `36..36 + payload_len`:
   1. `table_count: u32`, followed by `TableCatalogEntry` records (`TableSchema`, `root_page_id: u32`, `next_row_id: u64`, `avg_varlen_budget: u32`, `owner: u32`, `creator: u32`)
      - `owner` is the ID of the subscription that fills the table, or `0`. It has to agree with the relations of that subscription in item 10.
-     - `creator` is the ID of the [user](SQL.md#users-and-rights) who created the table, or `0` for the host. The user may have been dropped since. IDs of users are not reused. It is always `0` so far, because users can only create views.
+     - `creator` is the ID of the [user](SQL.md#users-and-rights) who created the table, or `0` for the host. The user may have been dropped since. IDs of users are not reused.
      - `TableSchema`: `table_id: u32`, `version: u32`, `name` (`u32` len + UTF-8), `col_count: u16`, per-column `ColumnDef` (`name`, `data_type` via `DataType::encode` [1 byte `1..=9` for scalars, or 2 bytes `[9 + depth, elem]` with `depth ∈ 1..=4` for `List`], `nullable: u8`, `has_default: u8`, optional encoded `Value`).
   2. `index_count: u32`, followed by `IndexCatalogEntry` records (`IndexDef`, `root_page_id: u32`)
      - `IndexDef`: `index_id: u32`, `table_id: u32`, `name` (`u32` len + UTF-8), `col_count: u16`, `[col_idx: u16; col_count]`, `unique: u8`, `is_primary: u8`.

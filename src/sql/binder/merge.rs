@@ -5,6 +5,7 @@
 //! applies to each row. Clause expressions are evaluated only for the rows that use them.
 
 use super::*;
+use crate::rights::Action;
 
 /// Name of the column that is NULL when the join found no source row.
 const SOURCE_MARKER: &str = "__merge_source";
@@ -13,7 +14,7 @@ pub(super) fn bind_merge(
     db: &SessionCatalog<'_>,
     merge: ast::Merge,
     keys: &CteExtensions,
-) -> Result<BoundMerge> {
+) -> Result<BoundStatement> {
     let mut ctx = BinderCtx::new(db, keys);
     let has = |kinds: &[ast::MergeClauseKind]| {
         (merge.clauses.iter()).any(|c| kinds.contains(&c.clause_kind))
@@ -41,20 +42,24 @@ pub(super) fn bind_merge(
         source_rel.user_col_count -= 1;
     }
     let target_offset = source_rel.width;
-    let target = bind_table_factor_dml(db, merge.table, target_offset)?;
-    let BoundSource::Table(table_id) = target.source else {
-        return Err(Error::SqlPlan(format!(
-            "cannot MERGE into '{}'",
-            target.name
-        )));
-    };
+    let mut actions = Vec::new();
+    for clause in &merge.clauses {
+        actions.extend(match clause.action {
+            ast::MergeAction::Insert(_) => Some(Action::Insert),
+            ast::MergeAction::Update(_) => Some(Action::Update),
+            ast::MergeAction::Delete { .. } => Some(Action::Delete),
+            ast::MergeAction::DoNothing { .. } => None,
+        });
+    }
+    let table = TableTarget::of_factor(db, merge.table, "MERGE into", &actions)?;
+    let target = table.joined(target_offset)?;
     if source_rel.alias == target.alias {
         return Err(Error::SqlPlan(format!(
             "table name '{}' specified more than once in MERGE; use a distinct table alias",
             target.alias
         )));
     }
-    let schema = db.table_schema(table_id)?;
+    let schema = &table.schema;
     let row_id_slot = target_offset + target.user_col_count;
     let scope_width = target_offset + target.width;
 
@@ -120,10 +125,8 @@ pub(super) fn bind_merge(
         let action = match clause.action {
             ast::MergeAction::DoNothing { .. } => BoundMergeAction::DoNothing,
             ast::MergeAction::Delete { .. } => BoundMergeAction::Delete,
-            ast::MergeAction::Update(update) => {
-                bind_merge_update(update, &schema, &target, &clause_scope)?
-            }
-            ast::MergeAction::Insert(insert) => bind_merge_insert(insert, &schema, &clause_scope)?,
+            ast::MergeAction::Update(update) => bind_merge_update(update, &table, &clause_scope)?,
+            ast::MergeAction::Insert(insert) => bind_merge_insert(insert, &table, &clause_scope)?,
         };
         clauses.push(BoundMergeClause {
             when,
@@ -183,7 +186,7 @@ pub(super) fn bind_merge(
         });
     }
     drop(scope);
-    ctx.bindings.record(&target);
+    ctx.bindings.record(&table.relation);
     let query = BoundQuery {
         bindings: Some(Box::new(ctx.bindings)),
         expanded_view: None,
@@ -205,10 +208,10 @@ pub(super) fn bind_merge(
         offset: None,
         output_columns,
     };
-    Ok(BoundMerge {
-        table_id,
+    let bound = BoundMerge {
+        table_id: table.table_id,
         table_name: schema.name.clone(),
-        schema,
+        schema: schema.clone(),
         target_offset,
         scope_width,
         source_marker: marker,
@@ -216,7 +219,8 @@ pub(super) fn bind_merge(
         clauses,
         returning,
         query: Box::new(query),
-    })
+    };
+    table.finish(BoundStatement::Merge(Box::new(bound)))
 }
 
 /// Wrap `source` as `(SELECT *, TRUE AS marker FROM source) AS name`.
@@ -255,8 +259,7 @@ fn mark_source(source: ast::TableFactor) -> Result<ast::TableFactor> {
 
 fn bind_merge_update(
     update: ast::MergeUpdateExpr,
-    schema: &TableSchema,
-    target: &BoundRelation,
+    table: &TableTarget,
     scope: &Scope<'_>,
 ) -> Result<BoundMergeAction> {
     if update.update_predicate.is_some() || update.delete_predicate.is_some() {
@@ -271,8 +274,8 @@ fn bind_merge_update(
     };
     let mut sets: Vec<(usize, BoundExpr)> = Vec::with_capacity(assignments.len());
     for assignment in assignments {
-        let name = extract_update_target_col(&assignment.target, target)?;
-        let col = merge_column(schema, &name)?;
+        let name = extract_update_target_col(&assignment.target, &table.relation)?;
+        let col = table.column(Action::Update, &name)?;
         if sets.iter().any(|(c, _)| *c == col) {
             return Err(Error::SqlPlan(format!(
                 "column '{name}' assigned multiple times in MERGE UPDATE"
@@ -285,7 +288,7 @@ fn bind_merge_update(
 
 fn bind_merge_insert(
     insert: ast::MergeInsertExpr,
-    schema: &TableSchema,
+    table: &TableTarget,
     scope: &Scope<'_>,
 ) -> Result<BoundMergeAction> {
     if insert.insert_predicate.is_some() {
@@ -301,8 +304,9 @@ fn bind_merge_insert(
             "MERGE INSERT takes exactly one VALUES row".into(),
         ));
     };
+    let schema = &table.schema;
     let columns = if insert.columns.is_empty() {
-        (0..schema.columns.len()).collect()
+        insert_columns(schema.columns.len(), table.user.as_ref())?
     } else {
         let mut columns = Vec::with_capacity(insert.columns.len());
         for name in &insert.columns {
@@ -312,7 +316,7 @@ fn bind_merge_insert(
                     "cannot insert into system column '{name}'"
                 )));
             }
-            let col = merge_column(schema, &name)?;
+            let col = table.column(Action::Insert, &name)?;
             if columns.contains(&col) {
                 return Err(Error::SqlPlan(format!(
                     "duplicate target column '{name}' in MERGE INSERT"
@@ -333,23 +337,12 @@ fn bind_merge_insert(
     for (expr, col) in row.content.iter().zip(columns) {
         bound[col] = Some(bind_scalar_expr(expr, scope)?);
     }
-    for (value, col) in bound.iter().zip(&schema.columns) {
+    for (i, (value, col)) in bound.iter().zip(&schema.columns).enumerate() {
         if value.is_none() && !col.nullable && col.default.is_none() {
-            return Err(Error::NotNullViolation {
-                column: col.name.clone(),
-            });
+            return Err(table.missing_value(i));
         }
     }
     Ok(BoundMergeAction::Insert(bound))
-}
-
-fn merge_column(schema: &TableSchema, name: &str) -> Result<usize> {
-    schema.column_index(name).ok_or_else(|| {
-        Error::SqlPlan(format!(
-            "unknown column '{name}' in table '{}'",
-            schema.name
-        ))
-    })
 }
 
 /// Bind `RETURNING` over the source and the new target row. As in PostgreSQL, `*` lists the

@@ -11,6 +11,7 @@ use sqlparser::tokenizer::{Location, Token, Tokenizer};
 use super::temp_store::SessionCatalog;
 use crate::db::Database;
 use crate::error::{Error, Result};
+use crate::ingest::RelationId;
 use crate::page::meta::{
     OrdinaryViewEntry, RequestedStorage, TriggerEvent, ViewCatalogEntry, ViewCheckOption,
     ViewOptions, ViewRefreshMode, ViewTableBinding, ViewTrigger,
@@ -47,13 +48,10 @@ fn bind_statement_with_ctas(
     }
     match stmt {
         AstStmt::Query(mut q) => match take_select_into(&mut q) {
-            Some(_) if db.caller.is_some() => Err(refused_statement("SELECT INTO")),
             Some(into) => bind_select_into(db, into, &q, keys),
             None => Ok(BoundStatement::Query(bind_query(db, &q, keys)?)),
         },
-        AstStmt::Merge(merge) => Ok(BoundStatement::Merge(Box::new(bind_merge(
-            db, merge, keys,
-        )?))),
+        AstStmt::Merge(merge) => bind_merge(db, merge, keys),
         AstStmt::CreateTable(ct) => bind_create_table(db, ct, ctas_aliases, keys),
         AstStmt::Truncate(tr) => bind_truncate(db, tr),
         AstStmt::CreateIndex(ci) => bind_create_index(db, ci),
@@ -71,6 +69,7 @@ fn bind_statement_with_ctas(
                 ));
             }
             let name = normalize_object_name(&names[0])?;
+            // Dropping a table or index is checked while it runs, like a view.
             match object_type {
                 ast::ObjectType::Table => Ok(BoundStatement::DropTable { name, if_exists }),
                 ast::ObjectType::Index => Ok(BoundStatement::DropIndex { name, if_exists }),
@@ -120,13 +119,13 @@ fn bind_statement_with_ctas(
             };
             match view {
                 Some(view) => view.bind_insert(db, ins, keys),
-                None => Ok(BoundStatement::Insert(bind_insert(db, ins, keys)?)),
+                None => bind_insert(db, ins, keys),
             }
         }
         AstStmt::Update(upd) => {
             match factor_view_target(db, &upd.table.relation, TriggerEvent::Update)? {
                 Some(view) => view.bind_update(db, upd, keys),
-                None => Ok(BoundStatement::Update(bind_update(db, upd, keys)?)),
+                None => bind_update(db, upd, keys),
             }
         }
         AstStmt::Delete(del) => {
@@ -138,7 +137,7 @@ fn bind_statement_with_ctas(
             };
             match view {
                 Some(view) => view.bind_delete(db, del, keys),
-                None => Ok(BoundStatement::Delete(bind_delete(db, del, keys)?)),
+                None => bind_delete(db, del, keys),
             }
         }
         AstStmt::StartTransaction { .. } => Ok(BoundStatement::BeginTxn),
@@ -339,6 +338,8 @@ mod dml;
 use dml::*;
 mod user;
 use user::*;
+mod user_dml;
+use user_dml::*;
 mod rights;
 pub(crate) use rights::parse_rights_statement;
 use rights::*;

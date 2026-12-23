@@ -273,6 +273,12 @@ pub(super) fn bind_select_into(
     query: &ast::Query,
     keys: &CteExtensions,
 ) -> Result<BoundStatement> {
+    if let Some(caller) = &db.caller {
+        if into.temporary {
+            return Err(refused_statement("SELECT INTO TEMP"));
+        }
+        caller.check_create_table()?;
+    }
     if into.unlogged {
         return Err(Error::SqlPlan("UNLOGGED tables are not supported".into()));
     }
@@ -300,6 +306,9 @@ pub(super) fn bind_create_table(
     ctas_aliases: Option<Vec<String>>,
     keys: &CteExtensions,
 ) -> Result<BoundStatement> {
+    if let Some(caller) = &db.caller {
+        caller.check_create_table()?;
+    }
     if !ct.temporary && ct.on_commit.is_some() {
         return Err(Error::SqlPlan(
             "ON COMMIT requires a temporary table".into(),
@@ -490,6 +499,14 @@ pub(super) fn bind_create_table(
     })
 }
 
+/// The table `name`, whose schema `action` changes. For that, a user must have created it.
+fn changed_table(db: &SessionCatalog<'_>, name: &str, action: &str) -> Result<TableId> {
+    match &db.caller {
+        Some(caller) => caller.own_table(db.db, name, action),
+        None => db.table_id(name),
+    }
+}
+
 pub(super) fn bind_create_index(
     db: &SessionCatalog<'_>,
     ci: ast::CreateIndex,
@@ -517,7 +534,7 @@ pub(super) fn bind_create_index(
         ));
     }
     let table_name = normalize_object_name(&ci.table_name)?;
-    let table_id = db.table_id(&table_name)?;
+    let table_id = changed_table(db, &table_name, "CREATE INDEX")?;
     if ci.unique {
         db.check_local_write(table_id)?;
     }
@@ -570,7 +587,7 @@ pub(super) fn bind_alter_table(
     at: ast::AlterTable,
 ) -> Result<BoundStatement> {
     let table_name = normalize_object_name(&at.name)?;
-    let table_id = db.table_id(&table_name)?;
+    let table_id = changed_table(db, &table_name, "ALTER TABLE")?;
     db.check_local_write(table_id)?;
     let schema_version = db.table_schema(table_id)?.version;
     if at.operations.len() != 1 {
@@ -656,6 +673,9 @@ pub(super) fn bind_truncate(db: &SessionCatalog<'_>, tr: ast::Truncate) -> Resul
             ));
         }
         let name = normalize_object_name(&target.name)?;
+        if db.caller.is_some() {
+            changed_table(db, &name, "TRUNCATE")?;
+        }
         if !db.table_exists(&name) {
             if db.get_view(&name).is_some() {
                 return Err(Error::SqlPlan(format!(

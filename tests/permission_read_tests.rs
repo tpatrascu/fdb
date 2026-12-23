@@ -512,84 +512,108 @@ fn every_method_of_a_session_runs_as_its_user() {
     assert_eq!(lines(s.execute("SELECT id FROM tasks")), ["1"]);
 }
 
-/// One statement of every kind, and whether a user may run it.
-const STATEMENTS: [(&str, &str, bool); 47] = [
-    ("Query", "SELECT 1", true),
-    ("CreateTable", "CREATE TABLE n (a BIGINT)", false),
-    ("CreateTableAs", "CREATE TABLE n AS SELECT 1 AS a", false),
-    ("Truncate", "TRUNCATE t", false),
-    ("RenameTable", "ALTER TABLE t RENAME TO n", false),
+/// Who may run a statement.
+#[derive(Clone, Copy, PartialEq)]
+enum For {
+    /// A user with every right that the host can grant.
+    Users,
+    /// The host and the creator of the relation.
+    Creator,
+    Host,
+}
+
+/// One statement of every kind, and who may run it.
+const STATEMENTS: [(&str, &str, For); 49] = [
+    ("Query", "SELECT 1", For::Users),
+    ("CreateTable", "CREATE TABLE n (a BIGINT)", For::Users),
+    (
+        "CreateTableAs",
+        "CREATE TABLE n2 AS SELECT 1 AS a",
+        For::Users,
+    ),
+    ("Truncate", "TRUNCATE t", For::Creator),
+    ("RenameTable", "ALTER TABLE t RENAME TO n4", For::Creator),
     (
         "AlterTableAddColumn",
         "ALTER TABLE t ADD COLUMN z BIGINT",
-        false,
+        For::Creator,
     ),
-    ("AlterDatabaseSetCdc", "ALTER DATABASE RESET CDC", false),
-    ("AlterTableSetCdc", "ALTER TABLE t ENABLE CDC", false),
+    ("AlterDatabaseSetCdc", "ALTER DATABASE RESET CDC", For::Host),
+    ("AlterTableSetCdc", "ALTER TABLE t ENABLE CDC", For::Host),
     (
         "AlterTableSetCdcRetention",
         "ALTER TABLE t RESET CDC RETENTION",
-        false,
+        For::Host,
     ),
     (
         "AlterViewSetTtl",
         "ALTER MATERIALIZED VIEW m SET (ttl_secs = 60)",
-        false,
+        For::Host,
     ),
     (
         "AlterViewSetCdcRetention",
         "ALTER MATERIALIZED VIEW m RESET CDC RETENTION",
-        false,
+        For::Host,
     ),
-    ("ShowCdcConfig", "SHOW CDC CONFIG", false),
-    ("ShowCdcObjects", "SHOW CDC OBJECTS", false),
-    ("ShowIngestStreams", "SHOW INGEST STREAMS", false),
-    ("ShowSubscriptions", "SHOW SUBSCRIPTIONS", false),
-    ("ChangeRights", "GRANT SELECT ON t TO u", false),
-    ("ShowUsers", "SHOW USERS", false),
-    ("ShowGrants", "SHOW GRANTS", false),
-    ("DropTable", "DROP TABLE t", false),
-    ("CreateIndex", "CREATE INDEX i ON t (a)", false),
-    ("DropIndex", "DROP INDEX t_pkey", false),
-    ("ShowIndexes", "SHOW INDEXES", true),
-    ("CreateView", "CREATE VIEW n AS SELECT a FROM t", true),
-    ("DropView", "DROP VIEW v", false),
+    ("ShowCdcConfig", "SHOW CDC CONFIG", For::Host),
+    ("ShowCdcObjects", "SHOW CDC OBJECTS", For::Host),
+    ("ShowIngestStreams", "SHOW INGEST STREAMS", For::Host),
+    ("ShowSubscriptions", "SHOW SUBSCRIPTIONS", For::Host),
+    ("ChangeRights", "GRANT SELECT ON t TO u", For::Host),
+    ("ShowUsers", "SHOW USERS", For::Host),
+    ("ShowGrants", "SHOW GRANTS", For::Host),
+    ("DropTable", "DROP TABLE t", For::Creator),
+    ("CreateIndex", "CREATE INDEX i ON t (a)", For::Creator),
+    ("DropIndex", "DROP INDEX t_pkey", For::Creator),
+    ("ShowIndexes", "SHOW INDEXES", For::Users),
+    (
+        "CreateView",
+        "CREATE VIEW nv AS SELECT a FROM t",
+        For::Users,
+    ),
+    ("DropView", "DROP VIEW v", For::Creator),
     (
         "CreateMaterializedView",
         "CREATE MATERIALIZED VIEW nm AS SELECT a FROM t",
-        true,
+        For::Users,
     ),
-    ("DropMaterializedView", "DROP MATERIALIZED VIEW m", false),
+    (
+        "DropMaterializedView",
+        "DROP MATERIALIZED VIEW m",
+        For::Creator,
+    ),
     (
         "CreateTrigger",
         "CREATE TRIGGER g INSTEAD OF DELETE ON v FOR EACH ROW BEGIN DELETE FROM t; END",
-        false,
+        For::Host,
     ),
-    ("DropTrigger", "DROP TRIGGER g ON v", false),
-    ("ShowTriggers", "SHOW TRIGGERS", false),
-    ("Insert", "INSERT INTO t VALUES (1, 1)", false),
-    ("Update", "UPDATE t SET b = 1", false),
-    ("Delete", "DELETE FROM t", false),
-    ("ViewWrite", "UPDATE v SET b = 1", false),
+    ("DropTrigger", "DROP TRIGGER g ON v", For::Host),
+    ("ShowTriggers", "SHOW TRIGGERS", For::Host),
+    ("Insert", "INSERT INTO t VALUES (1, 1)", For::Users),
+    ("Update", "UPDATE t SET b = 1", For::Users),
+    ("Delete", "DELETE FROM t", For::Users),
+    ("ViewWrite", "UPDATE v SET b = 1", For::Users),
     (
         "Merge",
         "MERGE INTO t USING t AS s ON t.a = s.a WHEN MATCHED THEN DELETE",
-        false,
+        For::Users,
     ),
-    ("BeginTxn", "BEGIN", true),
-    ("CommitTxn", "COMMIT", true),
-    ("RollbackTxn", "ROLLBACK", true),
-    ("ShowTables", "SHOW TABLES", true),
-    ("DescribeTable", "DESCRIBE t", true),
-    ("Vacuum", "VACUUM", false),
-    ("Checkpoint", "CHECKPOINT", false),
-    ("SetSetting", "SET worker_threads = 1", false),
-    ("ResetSetting", "RESET ALL", false),
-    ("ShowSetting", "SHOW ALL", false),
-    ("Explain", "EXPLAIN SELECT 1", false),
+    ("BeginTxn", "BEGIN", For::Users),
+    ("CommitTxn", "COMMIT", For::Users),
+    ("RollbackTxn", "ROLLBACK", For::Users),
+    ("ShowTables", "SHOW TABLES", For::Users),
+    ("DescribeTable", "DESCRIBE t", For::Users),
+    ("Vacuum", "VACUUM", For::Host),
+    ("Checkpoint", "CHECKPOINT", For::Host),
+    ("SetSetting", "SET worker_threads = 1", For::Host),
+    ("ResetSetting", "RESET ALL", For::Host),
+    ("ShowSetting", "SHOW ALL", For::Host),
+    ("Explain", "EXPLAIN SELECT 1", For::Host),
     // Further forms.
-    ("CreateTableAs", "SELECT a INTO n FROM t", false),
-    ("Explain", "DESCRIBE SELECT 1", false),
+    ("CreateTableAs", "SELECT a INTO n3 FROM t", For::Users),
+    ("Explain", "DESCRIBE SELECT 1", For::Host),
+    ("CreateTable", "CREATE TEMP TABLE n5 (a BIGINT)", For::Host),
+    ("CreateTableAs", "SELECT a INTO TEMP n6 FROM t", For::Host),
 ];
 
 /// Without a wildcard, so that a new statement needs an entry above.
@@ -656,7 +680,8 @@ fn every_kind_of_statement_is_allowed_or_refused() {
          GRANT SELECT ON m TO u; GRANT CREATE TABLE, CREATE VIEW ON DATABASE TO u",
     );
     let mut kinds = std::collections::BTreeSet::new();
-    for (name, sql, allowed) in STATEMENTS {
+    for (name, sql, who) in STATEMENTS {
+        let allowed = who == For::Users;
         let bound = parse_and_bind(&db, sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
         assert_eq!(kind(&bound), name, "{sql}");
         kinds.insert(name);
@@ -669,8 +694,8 @@ fn every_kind_of_statement_is_allowed_or_refused() {
             Ok(_) => assert!(allowed, "{sql} was accepted"),
             Err(e) => assert!(!allowed && is_denied(e), "{sql}: {e:?}"),
         }
-        // Who created the view is only known when it is dropped.
-        if name.starts_with("Drop") && name.ends_with("View") {
+        // Who created the relation is only looked at when it is dropped.
+        if name.starts_with("Drop") && who == For::Creator {
             assert!(s.prepare(sql).is_ok(), "{sql}");
             continue;
         }
@@ -678,10 +703,13 @@ fn every_kind_of_statement_is_allowed_or_refused() {
         if !allowed {
             assert!(is_denied(&s.execute_stream(sql).err().unwrap()), "{sql}");
             // The refusal does not depend on whether the relations exist.
-            let hidden = error(&db, "blind", sql).to_string();
+            let mut hidden = error(&db, "blind", sql).to_string();
+            for name in ["'t'", "'t_pkey'"] {
+                hidden = hidden.replace(name, "'nothing'");
+            }
             let renamed = (sql.split(' '))
                 .map(|word| match word {
-                    "t" | "v" | "m" | "t;" => "nothing",
+                    "t" | "v" | "m" | "t;" | "t_pkey" => "nothing",
                     word => word,
                 })
                 .collect::<Vec<_>>()
@@ -692,10 +720,10 @@ fn every_kind_of_statement_is_allowed_or_refused() {
             }
         }
     }
-    // Two entries are further forms of a statement.
-    assert_eq!(kinds.len(), STATEMENTS.len() - 2);
+    // Four entries are further forms of a statement.
+    assert_eq!(kinds.len(), STATEMENTS.len() - 4);
     // Nothing else had an effect.
-    assert_eq!(db.list_tables(), ["t"]);
+    assert_eq!(db.list_tables(), ["n", "n2", "n3", "t"]);
     assert_eq!(db.list_views(), ["m", "nm"]);
 }
 
@@ -703,7 +731,7 @@ fn every_kind_of_statement_is_allowed_or_refused() {
 fn a_refused_statement_does_not_show_which_relations_exist() {
     let db = TestDb::new("read_refused");
     db.sql(EXAMPLE);
-    db.sql("CREATE USER u; CREATE VIEW v AS SELECT id FROM tasks");
+    db.sql("CREATE USER u; CREATE VIEW shown AS SELECT id FROM tasks");
     for sql in [
         "DESCRIBE DROP TABLE @",
         "DESCRIBE UPDATE @ SET id = 1",
@@ -730,6 +758,19 @@ fn a_refused_statement_does_not_show_which_relations_exist() {
         "SHOW INDEXES ON @",
         "DESCRIBE @",
         "; ; DROP TABLE @",
+        "DROP TABLE @",
+        "DROP VIEW @",
+        "TRUNCATE @",
+        "ALTER TABLE @ RENAME TO x",
+        "ALTER TABLE @ DROP COLUMN id",
+        "ALTER TABLE @ ENABLE CDC",
+        "CREATE INDEX x ON @ (id)",
+        "UPDATE @ SET id = 1",
+        "DELETE FROM @",
+        "INSERT INTO @ VALUES (1)",
+        "INSERT INTO @ (nothing) VALUES (1) RETURNING *",
+        "UPDATE s SET id = 1 FROM @",
+        "MERGE INTO @ USING (SELECT 1 AS id) AS s ON TRUE WHEN MATCHED THEN DELETE",
     ] {
         let of = |name: &str| {
             let text = error(&db, "u", &sql.replace('@', name)).to_string();
@@ -737,7 +778,7 @@ fn a_refused_statement_does_not_show_which_relations_exist() {
             text.replace(name, "@")
         };
         let missing = of("nothing");
-        for name in ["tasks", "v", "members"] {
+        for name in ["tasks", "shown", "members"] {
             assert_eq!(of(name), missing, "{sql} with {name}");
         }
     }

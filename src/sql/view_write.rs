@@ -69,6 +69,13 @@ pub(super) fn execute_view_write(
     let manager = settings.effective_memory_manager(db.memory_manager(), &db.config().exec);
     let memory = manager.reserve("view_write", None);
     match &write.route {
+        ViewRoutePlan::Table(plan) => {
+            // Without policies, the user must not write anything.
+            let policies = write.policies.clone().unwrap_or_default();
+            txn.with_policies(Some(policies), |txn| {
+                execute_write_plan(db, txn, settings, plan, params, last_stats, None)
+            })
+        }
         ViewRoutePlan::Automatic { checks, plan, .. } => {
             let mut guard = ViewGuard {
                 checks,
@@ -203,6 +210,21 @@ fn fire_trigger(
         }
     }
     drop(source_memory);
+    // All of them before the first action, so that a refused row changes nothing.
+    if let Some(policy) = &trigger.policy {
+        for image in &images {
+            match &trigger.input {
+                TriggerInputPlan::Values { .. } | TriggerInputPlan::Query { .. } => {
+                    policy.check_insert_image(image)?;
+                }
+                TriggerInputPlan::Update { .. } => {
+                    let (old, new) = image.split_at(columns.len());
+                    policy.check_update(old, new)?;
+                }
+                TriggerInputPlan::Delete { .. } => policy.check_delete(image)?,
+            }
+        }
+    }
 
     let mut fired = 0;
     let mut returned = Vec::new();

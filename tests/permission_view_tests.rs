@@ -206,7 +206,7 @@ fn creating_and_dropping_views_needs_the_rights() {
     for sql in [
         "ALTER MATERIALIZED VIEW h SET (ttl_secs = 1)",
         "CREATE TRIGGER g INSTEAD OF DELETE ON h FOR EACH ROW BEGIN DELETE FROM items; END",
-        "DROP TABLE hidden",
+        "ALTER TABLE hidden ENABLE CDC",
     ] {
         assert!(matches!(
             error(&db, "app", sql),

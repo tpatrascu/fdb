@@ -116,7 +116,7 @@ pub(crate) fn parse_session(db: &SessionCatalog<'_>, sql: &str) -> Result<BoundS
     )
 }
 
-fn starts_with_custom_statement(sig: &[&Token]) -> bool {
+pub(super) fn starts_with_custom_statement(sig: &[&Token]) -> bool {
     if sig.is_empty() {
         return false;
     }
@@ -1494,6 +1494,7 @@ pub(crate) fn bind_row_predicate<T>(
                 data_type: c.data_type,
                 nullable: c.nullable,
                 is_system: false,
+                hidden: false,
             })
             .collect();
         let relation = BoundRelation {

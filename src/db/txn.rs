@@ -380,17 +380,23 @@ impl TxnState {
         Ok(None)
     }
 
+    /// Fail if a user may not insert the row, before anything tells whether its keys are taken.
+    fn check_insert(&self, db: &RowStorage<'_>, table_id: TableId, values: &[Value]) -> Result<()> {
+        if let Some(policy) = self.policy(table_id)? {
+            let schema = db.writable_table(table_id, self)?.schema_snapshot();
+            schema.validate_row(values)?;
+            policy.check_insert(&schema, values)?;
+        }
+        Ok(())
+    }
+
     pub(super) fn insert(
         &mut self,
         db: &RowStorage<'_>,
         table_id: TableId,
         values: Vec<Value>,
     ) -> Result<RowId> {
-        if let Some(policy) = self.policy(table_id)? {
-            let schema = db.writable_table(table_id, self)?.schema_snapshot();
-            schema.validate_row(&values)?;
-            policy.check_insert(&schema, &values)?;
-        }
+        self.check_insert(db, table_id, &values)?;
         self.insert_checked(db, table_id, values)
     }
 
@@ -1317,6 +1323,13 @@ impl<D: std::ops::Deref<Target = Database>> TxnOps<D> {
         state.find_unique_conflict(&storage, index_id, key_values)
     }
 
+    /// The check of a row that [`Self::insert`] would make for the limits of
+    /// [`Self::with_policies`]. For a statement that looks for a conflict first.
+    pub(crate) fn check_insert(&self, table_id: TableId, values: &[Value]) -> Result<()> {
+        let (state, storage) = self.rows(table_id.is_temp());
+        state.check_insert(&storage, table_id, values)
+    }
+
     /// Find the visible row that keeps the encoded key `prefix` out of a unique index of a
     /// permanent table, ignoring the rows for which `exclude` returns `true`.
     /// Fails with [`Error::WriteConflict`] if only a concurrent transaction holds the key.
@@ -1470,6 +1483,11 @@ impl OwnedTransaction {
     ) -> Result<Option<RowId>> {
         let storage = RowStorage::new(&self.db, None);
         self.inner.replace(&storage, table_id, rows)
+    }
+
+    /// Whether the limits of [`Self::with_policies`] apply.
+    pub(crate) fn has_policies(&self) -> bool {
+        self.inner.policies.is_some()
     }
 
     /// Run `write` with only what `policies` allow, or without limits for `None`. Afterwards the

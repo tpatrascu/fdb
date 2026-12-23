@@ -9,41 +9,139 @@ use std::sync::Arc;
 use super::{Access, Action, Caller, ReadAccess, Right, RightsStamp};
 use crate::db::Database;
 use crate::error::{Error, Result};
+use crate::ingest::RelationId;
 use crate::sql::expr::{BoundExpr, eval_predicate};
-use crate::sql::ir::{ColId, ColInfo};
+use crate::sql::ir::{ColId, ColInfo, MirExpr};
 use crate::sql::types::ColumnMeta;
 use crate::types::{TableId, TableSchema, Value, same_values};
 
 /// The tables that a call may write. Every other table is refused.
 pub(crate) type WritePolicies = HashMap<TableId, Arc<WritePolicy>>;
 
-/// The rights of a user to a relation that it reads and wants to write.
+/// The rights of a user to a relation that it wants to write.
 pub(crate) struct WriteAccess {
-    pub(crate) read: ReadAccess,
+    pub(crate) relation: RelationId,
+    /// `None` if the user may not read the relation, but only insert into it.
+    read: Option<ReadAccess>,
     pub(crate) stamp: RightsStamp,
     /// The granted actions. Without a right, there is no limit.
     actions: Vec<(Action, Option<Arc<Right>>)>,
 }
 
 impl Caller<'_> {
-    /// How the user writes the permanent relation `name` through a view or with Z-sets, which needs
-    /// `SELECT` (UP-14). Whether it has any right to write is decided when it does.
+    /// How the user writes the permanent relation `name` with Z-sets, or the creator of a view what
+    /// the view reads. This needs `SELECT` (UP-14). Whether there is any right to write is decided
+    /// when it is used.
     pub(crate) fn write(&self, db: &Database, name: &str) -> Result<WriteAccess> {
         let read = self.read(db, name)?;
-        let creator = db.relation_creator(read.relation);
-        let actions = [Action::Insert, Action::Update, Action::Delete];
-        let granted = |action| match self
-            .rights
-            .access(self.user, read.relation, creator, action)
-        {
+        Ok(self.write_access(db, read.relation, Some(read)))
+    }
+
+    /// The rights for a statement that writes to the permanent relation `name`, which needs all of
+    /// `actions`. `SELECT` is only optional if the statement just inserts and `reads` nothing of the
+    /// relation (UP-12). A hidden relation fails like a missing one.
+    pub(crate) fn write_with(
+        &self,
+        db: &Database,
+        name: &str,
+        actions: &[Action],
+        reads: bool,
+    ) -> Result<WriteAccess> {
+        let relation = db.relation_id(name)?;
+        let creator = db.relation_creator(relation);
+        for &action in actions {
+            match (self.rights).access(self.user, relation, creator, action) {
+                Access::Granted(_) => {}
+                Access::Denied => return Err(denied(action, name)),
+                Access::Hidden => return Err(Error::TableNotFound(name.into())),
+            }
+        }
+        let select = (self.rights).access(self.user, relation, creator, Action::Select);
+        let read = match select {
+            Access::Granted(right) => Some(ReadAccess { relation, right }),
+            Access::Hidden => return Err(Error::TableNotFound(name.into())),
+            Access::Denied if reads || actions != [Action::Insert] => {
+                return Err(denied(Action::Select, name));
+            }
+            Access::Denied => None,
+        };
+        Ok(self.write_access(db, relation, read))
+    }
+
+    fn write_access(
+        &self,
+        db: &Database,
+        relation: RelationId,
+        read: Option<ReadAccess>,
+    ) -> WriteAccess {
+        let creator = db.relation_creator(relation);
+        let granted = |action| match (self.rights).access(self.user, relation, creator, action) {
             Access::Granted(right) => Some((action, right)),
             Access::Denied | Access::Hidden => None,
         };
-        Ok(WriteAccess {
-            actions: actions.into_iter().filter_map(granted).collect(),
-            stamp: self.stamp(),
+        let actions = [Action::Insert, Action::Update, Action::Delete];
+        WriteAccess {
+            relation,
             read,
+            stamp: self.stamp(),
+            actions: actions.into_iter().filter_map(granted).collect(),
+        }
+    }
+}
+
+fn denied(action: Action, relation: &str) -> Error {
+    Error::AccessDenied {
+        action: action.name().into(),
+        relation: Some(relation.into()),
+    }
+}
+
+impl WriteAccess {
+    /// The right to read. `None` if there is no limit, or no right at all.
+    pub(crate) fn read_right(&self) -> Option<&Right> {
+        self.read.as_ref()?.right()
+    }
+
+    /// The rows that the user reads. Only call this if it [can](Self::can_read) read at all.
+    pub(crate) fn read_condition(&self) -> Result<Option<Arc<MirExpr>>> {
+        match &self.read {
+            Some(read) => read.condition(),
+            None => Err(Error::SqlExec("the relation is not readable".into())),
+        }
+    }
+
+    pub(crate) fn can_read(&self) -> bool {
+        self.read.is_some()
+    }
+
+    pub(crate) fn shows_column(&self, position: usize) -> bool {
+        let read = self.read.as_ref();
+        read.is_some_and(|read| read.shows_column(position))
+    }
+
+    /// Whether `action` may set the column at `position`.
+    pub(crate) fn may_set(&self, action: Action, position: usize) -> bool {
+        let mut actions = self.actions.iter();
+        let granted = actions.find(|(granted, _)| *granted == action);
+        granted.is_some_and(|(_, right)| {
+            let right = right.as_ref();
+            right.is_none_or(|right| right.has_column(position))
         })
+    }
+
+    /// Whether some right of the user tells it that the column at `position` exists.
+    pub(crate) fn knows_column(&self, position: usize) -> bool {
+        self.shows_column(position)
+            || self.may_set(Action::Insert, position)
+            || self.may_set(Action::Update, position)
+    }
+
+    /// The stored rows that the user can see, over the `columns` of the relation. `None` for all.
+    pub(crate) fn visible_rows(&self, columns: &[ColumnMeta]) -> Result<Option<BoundExpr>> {
+        match self.can_read() {
+            true => row_condition(self.read_right(), columns),
+            false => Ok(Some(BoundExpr::Literal(Value::Bool(false)))),
+        }
     }
 }
 
@@ -100,6 +198,19 @@ impl WritePolicy {
         }
     }
 
+    /// The policy of a user that names the table itself, or a view whose rows a trigger gets. The
+    /// view is described like a table then.
+    pub(crate) fn direct(access: &WriteAccess, table: &TableSchema) -> Result<Self> {
+        let columns: Vec<_> = (table.columns.iter())
+            .map(|c| ColumnMeta::new(c.name.clone(), c.data_type, c.nullable))
+            .collect();
+        let writable: Vec<_> = (0..columns.len()).map(Some).collect();
+        let readable = row_condition(access.read_right(), &columns)?;
+        let mut policy = Self::new(&table.name);
+        policy.limit(access, &columns, &writable, readable, table, Ok)?;
+        Ok(policy)
+    }
+
     /// Also require the rights in `access` to a relation with these `columns`. `writable` has the
     /// table column that each of them writes, and `compose` turns an expression over them into one
     /// over the table.
@@ -141,10 +252,7 @@ impl WritePolicy {
     }
 
     pub(crate) fn denied(&self, action: Action) -> Error {
-        Error::AccessDenied {
-            action: action.name().into(),
-            relation: Some(self.relation.clone()),
-        }
+        denied(action, &self.relation)
     }
 
     /// Fail unless `holds` is true for the rights of every user to `action`.
@@ -168,10 +276,18 @@ impl WritePolicy {
 
     /// Columns without the right must hold their defaults.
     pub(crate) fn check_insert(&self, table: &TableSchema, new: &[Value]) -> Result<()> {
-        let is_default = |c: usize| {
-            let default = table.columns[c].default.as_ref().unwrap_or(&Value::Null);
-            same_values(&new[c..=c], std::slice::from_ref(default))
-        };
+        self.check_new(new, |c| {
+            table.columns[c].default.as_ref().unwrap_or(&Value::Null)
+        })
+    }
+
+    /// [`Self::check_insert`] for the row that a trigger gets. There, no column has a default.
+    pub(crate) fn check_insert_image(&self, new: &[Value]) -> Result<()> {
+        self.check_new(new, |_| &Value::Null)
+    }
+
+    fn check_new<'v>(&self, new: &[Value], default: impl Fn(usize) -> &'v Value) -> Result<()> {
+        let is_default = |c: usize| same_values(&new[c..=c], std::slice::from_ref(default(c)));
         self.require(Action::Insert, |limit, allowed| {
             (0..new.len()).all(|c| allowed.may_set(c) || is_default(c))
                 && limit.admits(allowed, new)

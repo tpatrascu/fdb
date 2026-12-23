@@ -14,7 +14,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 pub(crate) use creator::{Creator, ViewSources, rights_changed, unbound};
-pub(crate) use errors::{Call, UserErrors};
+pub(crate) use errors::{Call, UserErrors, Written};
 pub(crate) use policy::{WriteAccess, WritePolicies, WritePolicy, row_condition};
 pub(crate) use store::RightsStore;
 pub use store::{TABLE_NAME, describe_row};

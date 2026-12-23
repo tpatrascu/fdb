@@ -1,6 +1,7 @@
 //! Synchronous SQL physical plan executor operating directly on `Database` and `OwnedTransaction`,
 //! delegating analytical and general queries to the vectorized push-pipeline engine.
 
+use std::cell::Cell;
 use std::cmp::Ordering;
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
@@ -12,7 +13,7 @@ use arrow_schema::{Field, Schema, SchemaRef};
 use super::temp_store::{SessionCatalog, SessionTempStore, TempTxnJournal};
 use super::view_write::{ViewGuard, execute_view_write, insert_checked_rows};
 use crate::cdc::{CdcCaptureMode, CdcConfig, CdcRecordingScope, CdcRetentionOverride};
-use crate::db::{Database, OwnedTransaction};
+use crate::db::{Database, DdlCaller, OwnedTransaction};
 use crate::dbsp::usage::ViewUses;
 use crate::dbsp::view::MaterializedView;
 use crate::error::{Error, Result};
@@ -38,7 +39,7 @@ use crate::sql::planner::PhysicalPlan;
 use crate::sql::settings::{SessionExecSettings, SessionSettings, SettingKey};
 use crate::sql::types::{ColumnMeta, coerce_value, format_value, row_id_comparison_pivot};
 use crate::sql::views::{create_dbsp_materialized_view, view_columns};
-use crate::types::{DataType, IndexId, RowId, TableId, TableSchema, Value, ViewId};
+use crate::types::{ColumnDef, DataType, IndexId, RowId, TableId, TableSchema, Value, ViewId};
 
 #[derive(Default)]
 struct CancelState {
@@ -415,7 +416,15 @@ pub fn execute_plan(
     last_stats: &mut ExecutionStats,
 ) -> Result<SqlResult> {
     execute_session_plan(
-        db, None, None, active_txn, settings, plan, params, last_stats,
+        db,
+        None,
+        None,
+        active_txn,
+        settings,
+        plan,
+        params,
+        last_stats,
+        &Cell::new(false),
     )
 }
 
@@ -429,6 +438,7 @@ pub(crate) fn execute_session_plan(
     plan: &PhysicalPlan,
     params: &[Value],
     last_stats: &mut ExecutionStats,
+    committing: &Cell<bool>,
 ) -> Result<SqlResult> {
     let stmt_state = Arc::new(crate::exec::xxh3::StatementExecState::new(
         settings.random_seed(),
@@ -436,7 +446,7 @@ pub(crate) fn execute_session_plan(
     let res = {
         let _stmt_guard = crate::exec::xxh3::StatementExecGuard::enter(&stmt_state);
         execute_plan_inner(
-            db, temp, caller, active_txn, settings, plan, params, last_stats,
+            db, temp, caller, active_txn, settings, plan, params, last_stats, committing,
         )
     };
     // A user cannot change settings, so its `setseed` ends with the statement.
@@ -459,6 +469,7 @@ fn execute_plan_inner(
     plan: &PhysicalPlan,
     params: &[Value],
     last_stats: &mut ExecutionStats,
+    committing: &Cell<bool>,
 ) -> Result<SqlResult> {
     // Users cannot name the temporary tables of the host. Its transactions still serve them.
     let visible_temp = temp.filter(|_| caller.is_none());
@@ -495,6 +506,7 @@ fn execute_plan_inner(
             };
             settings.leave_txn();
             let commit_stats = AtomicExecutionStats::default();
+            committing.set(true);
             let ts = txn.commit_with_stats(&commit_stats)?;
             *last_stats = commit_stats.snapshot();
             // The timestamp counts the commits of everybody.
@@ -778,7 +790,14 @@ fn execute_plan_inner(
                 });
             }
             ensure_no_open_txn(active_txn, "ALTER TABLE")?;
-            db.rename_table(*table_id, new_name.clone())?;
+            let renamed = db.rename_table(*table_id, new_name.clone());
+            renamed.map_err(|err| match caller {
+                Some(caller) => {
+                    let err = taken_name_error(db, new_name, err);
+                    used_table_error(db, caller, *table_id, "renamed", err)
+                }
+                None => err,
+            })?;
             Ok(SqlResult::CommandOk {
                 tag: "ALTER TABLE".into(),
             })
@@ -792,7 +811,8 @@ fn execute_plan_inner(
             if_not_exists,
         } => {
             ensure_no_open_txn(active_txn, "CREATE TABLE")?;
-            if db.table_exists(name) {
+            // A user does not learn what kind of relation has the name.
+            if db.table_exists(name) || caller.is_some() && db.check_name_free(name).is_err() {
                 if *if_not_exists {
                     return Ok(SqlResult::CommandOk {
                         tag: "CREATE TABLE".into(),
@@ -805,22 +825,18 @@ fn execute_plan_inner(
                     "a materialized view named '{name}' already exists"
                 )));
             }
-            if indexes.is_empty() {
-                db.create_table(name.clone(), columns.clone())?;
-            } else {
-                let specs = indexes
-                    .iter()
-                    .map(|idx| {
-                        (
-                            idx.name.clone(),
-                            idx.column_indices.clone(),
-                            idx.unique,
-                            idx.is_primary,
-                        )
-                    })
-                    .collect();
-                db.create_table_with_indexes(name.clone(), columns.clone(), specs)?;
-            }
+            let specs = indexes
+                .iter()
+                .map(|idx| {
+                    (
+                        idx.name.clone(),
+                        idx.column_indices.clone(),
+                        idx.unique,
+                        idx.is_primary,
+                    )
+                })
+                .collect();
+            create_permanent_table(db, caller, name, columns, specs)?;
             Ok(SqlResult::CommandOk {
                 tag: "CREATE TABLE".into(),
             })
@@ -834,7 +850,8 @@ fn execute_plan_inner(
             with_data,
         } => {
             ensure_no_open_txn(active_txn, "CREATE TABLE")?;
-            if db.table_exists(name) {
+            // A user does not learn what kind of relation has the name.
+            if db.table_exists(name) || caller.is_some() && db.check_name_free(name).is_err() {
                 if *if_not_exists {
                     return Ok(SqlResult::CommandOk {
                         tag: "CREATE TABLE".into(),
@@ -848,7 +865,7 @@ fn execute_plan_inner(
                 )));
             }
             if !*with_data {
-                db.create_table(name.clone(), columns.clone())?;
+                create_permanent_table(db, caller, name, columns, Vec::new())?;
                 return Ok(SqlResult::CommandOk {
                     tag: "CREATE TABLE".into(),
                 });
@@ -885,7 +902,7 @@ fn execute_plan_inner(
                 coerced_rows.push(out);
             }
 
-            let tid = db.create_table(name.clone(), columns.clone())?;
+            let tid = create_permanent_table(db, caller, name, columns, Vec::new())?;
             if !coerced_rows.is_empty() {
                 let mut txn = begin_session_txn(db, temp);
                 let insert_res: Result<()> = (|| {
@@ -898,7 +915,7 @@ fn execute_plan_inner(
                     Ok(()) => {
                         let commit_stats = AtomicExecutionStats::default();
                         if let Err(err) = txn.commit_with_stats(&commit_stats) {
-                            let _ = db.drop_table(name);
+                            let _ = db.drop_table_as(name, DdlCaller::Local, Some(tid));
                             return Err(err);
                         }
                         last_stats.spine_compactions = last_stats
@@ -907,7 +924,7 @@ fn execute_plan_inner(
                     }
                     Err(err) => {
                         let _ = txn.abort();
-                        let _ = db.drop_table(name);
+                        let _ = db.drop_table_as(name, DdlCaller::Local, Some(tid));
                         return Err(err);
                     }
                 }
@@ -948,7 +965,18 @@ fn execute_plan_inner(
                 }
             }
             ensure_no_open_txn(active_txn, "TRUNCATE")?;
-            db.truncate_tables(tables)?;
+            if let Some(caller) = caller {
+                let own = |name: &String| {
+                    let id = caller.own_table(db, name, "TRUNCATE")?;
+                    Ok((name.clone(), id))
+                };
+                let own = tables.iter().map(own).collect::<Result<_>>()?;
+                // This can commit the deletion of all rows, which somebody's view can refuse.
+                committing.set(true);
+                db.truncate_found(own)?;
+            } else {
+                db.truncate_tables(tables)?;
+            }
             Ok(SqlResult::CommandOk {
                 tag: "TRUNCATE TABLE".into(),
             })
@@ -999,6 +1027,14 @@ fn execute_plan_inner(
                 });
             }
             ensure_no_open_txn(active_txn, "DROP INDEX")?;
+            let expected = match caller.map(|caller| caller.own_index(db, name, "DROP INDEX")) {
+                Some(Err(Error::IndexNotFound(_))) if *if_exists => {
+                    return Ok(SqlResult::CommandOk {
+                        tag: "DROP INDEX".into(),
+                    });
+                }
+                own => own.transpose()?,
+            };
             if !db.index_exists(name) {
                 if *if_exists {
                     return Ok(SqlResult::CommandOk {
@@ -1007,7 +1043,7 @@ fn execute_plan_inner(
                 }
                 return Err(Error::IndexNotFound(name.clone()));
             }
-            db.drop_index(name)?;
+            db.drop_index_if(name, expected)?;
             Ok(SqlResult::CommandOk {
                 tag: "DROP INDEX".into(),
             })
@@ -1504,16 +1540,25 @@ fn execute_plan_inner(
                 });
             }
             ensure_no_open_txn(active_txn, "DROP TABLE")?;
-            match catalog.table_id(name) {
-                Ok(_) => {}
+            let found = match caller {
+                Some(caller) => caller.own_table(db, name, "DROP TABLE"),
+                None => catalog.table_id(name),
+            };
+            let id = match found {
+                Ok(id) => id,
                 Err(Error::TableNotFound(_)) if *if_exists => {
                     return Ok(SqlResult::CommandOk {
                         tag: "DROP TABLE".into(),
                     });
                 }
                 Err(e) => return Err(e),
+            };
+            match caller {
+                Some(caller) => db
+                    .drop_table_as(name, DdlCaller::Local, Some(id))
+                    .map_err(|err| used_table_error(db, caller, id, "dropped", err))?,
+                None => db.drop_table(name)?,
             }
-            db.drop_table(name)?;
             Ok(SqlResult::CommandOk {
                 tag: "DROP TABLE".into(),
             })
@@ -1717,17 +1762,22 @@ fn execute_plan_inner(
         | PhysicalPlan::JoinDelete { .. }
         | PhysicalPlan::Merge { .. }
         | PhysicalPlan::ViewWrite(_) => {
-            if let Some(txn) = active_txn.as_mut() {
-                txn.write_statement(|txn| {
+            let mut write = |txn: &mut OwnedTransaction| match caller {
+                // Whatever the plan does not explicitly allow is refused.
+                Some(_) => txn.with_policies(Some(Arc::default()), |txn| {
                     execute_write_plan(db, txn, settings, plan, params, last_stats, None)
-                })
+                }),
+                None => execute_write_plan(db, txn, settings, plan, params, last_stats, None),
+            };
+            if let Some(txn) = active_txn.as_mut() {
+                txn.write_statement(write)
             } else {
                 let mut txn = begin_session_txn(db, temp);
-                let res =
-                    execute_write_plan(db, &mut txn, settings, plan, params, last_stats, None);
+                let res = write(&mut txn);
                 match res {
                     Ok(result) => {
                         let commit_stats = AtomicExecutionStats::default();
+                        committing.set(true);
                         txn.commit_with_stats(&commit_stats)?;
                         last_stats.spine_compactions = last_stats
                             .spine_compactions
@@ -1966,6 +2016,7 @@ pub(crate) fn execute_session_stream<'a>(
                 plan,
                 params,
                 &mut ignored_stats,
+                &Cell::new(false),
             )?
             else {
                 unreachable!();
@@ -2142,6 +2193,17 @@ fn missing_view(tag: &str, if_exists: bool, message: impl FnOnce() -> String) ->
     Err(Error::SqlPlan(message()))
 }
 
+/// The end of an error that lists `relations`, with only those that the user can read.
+fn readable_names(db: &Database, caller: Caller<'_>, relations: Vec<RelationId>) -> String {
+    let names = relations.into_iter().filter_map(|id| db.relation_name(id));
+    let mut names: Vec<_> = names.filter(|name| caller.can_read(db, name)).collect();
+    names.sort_unstable();
+    match names.is_empty() {
+        true => String::new(),
+        false => format!(": {}", names.join(", ")),
+    }
+}
+
 /// If a user cannot drop a view because others use it, name only those that the user can read.
 fn used_view_error(
     db: &Database,
@@ -2156,16 +2218,59 @@ fn used_view_error(
     if above.is_empty() {
         return err;
     }
-    let names = above.into_iter().filter_map(|id| db.relation_name(id));
-    let mut names: Vec<_> = names.filter(|name| caller.can_read(db, name)).collect();
-    names.sort_unstable();
-    let names = match names.is_empty() {
-        true => String::new(),
-        false => format!(": {}", names.join(", ")),
-    };
+    let names = readable_names(db, caller, above);
     Error::SqlExec(format!(
         "the view cannot be dropped because other views read it{names}"
     ))
+}
+
+/// If a user cannot change a table because views need it, name only those that the user can read.
+fn used_table_error(
+    db: &Database,
+    caller: Caller<'_>,
+    table: TableId,
+    change: &str,
+    err: Error,
+) -> Error {
+    // Only views cause this error, and its text names them.
+    if !matches!(err, Error::SqlExec(_)) {
+        return err;
+    }
+    let names = readable_names(db, caller, db.views_over_table(table));
+    Error::SqlExec(format!(
+        "the table cannot be {change} because views depend on it{names}"
+    ))
+}
+
+/// The same error for a taken name, whatever kind of relation has it.
+fn taken_name_error(db: &Database, name: &str, err: Error) -> Error {
+    match err {
+        Error::SqlPlan(_) if db.check_name_free(name).is_err() => {
+            Error::TableAlreadyExists(name.into())
+        }
+        err => err,
+    }
+}
+
+/// Create a table that belongs to the user, or to the host without one.
+fn create_permanent_table(
+    db: &Database,
+    caller: Option<Caller<'_>>,
+    name: &str,
+    columns: &[ColumnDef],
+    indexes: Vec<(String, Vec<usize>, bool, bool)>,
+) -> Result<TableId> {
+    let Some(caller) = caller else {
+        return match indexes.is_empty() {
+            true => db.create_table(name, columns.to_vec()),
+            false => (db.create_table_with_indexes(name, columns.to_vec(), indexes))
+                .map(|(table, _)| table),
+        };
+    };
+    let user = DdlCaller::User(caller.user);
+    let created = db.create_table_as(name.into(), columns.to_vec(), indexes, user);
+    let (table, _) = created.map_err(|err| taken_name_error(db, name, err))?;
+    Ok(table)
 }
 
 /// The catalog stamps a prepared statement was planned against.
@@ -2543,8 +2648,10 @@ pub(super) fn execute_write_plan(
         } => {
             // Collect all matched rows first (Halloween-problem protection & releases smo_lock before writing).
             let memory = view.as_deref_mut().map(|v| &mut v.memory);
-            let (matched, stats) = run_pipeline_to_rows(db, txn, settings, scan, params, memory)?;
+            let (mut matched, stats) =
+                run_pipeline_to_rows(db, txn, settings, scan, params, memory)?;
             *last_stats = stats;
+            fix_write_order(txn, &mut matched, cols.len());
             let mut planned_updates = Vec::with_capacity(matched.len());
             for mut row in matched {
                 let row_id = dml_scan_row_id(&row, cols.len())?;
@@ -2589,8 +2696,9 @@ pub(super) fn execute_write_plan(
             plan,
             ..
         } => {
-            let (matched, stats) = run_pipeline_to_rows(db, txn, settings, plan, params, None)?;
+            let (mut matched, stats) = run_pipeline_to_rows(db, txn, settings, plan, params, None)?;
             *last_stats = stats;
+            fix_write_order(txn, &mut matched, 0);
             let expected_width = 1 + assign_cols.len() + ret_ref_cols.len();
             let mut seen_rids = HashSet::with_capacity(matched.len());
             let mut planned = Vec::with_capacity(matched.len());
@@ -2703,8 +2811,10 @@ pub(super) fn execute_write_plan(
             ..
         } => {
             let memory = view.as_deref_mut().map(|v| &mut v.memory);
-            let (matched, stats) = run_pipeline_to_rows(db, txn, settings, scan, params, memory)?;
+            let (mut matched, stats) =
+                run_pipeline_to_rows(db, txn, settings, scan, params, memory)?;
             *last_stats = stats;
+            fix_write_order(txn, &mut matched, cols.len());
             let mut deleted_count = 0u64;
             let mut ret_rows = Vec::new();
             for mut row in matched {
@@ -2729,8 +2839,9 @@ pub(super) fn execute_write_plan(
             plan,
             ..
         } => {
-            let (matched, stats) = run_pipeline_to_rows(db, txn, settings, plan, params, None)?;
+            let (mut matched, stats) = run_pipeline_to_rows(db, txn, settings, plan, params, None)?;
             *last_stats = stats;
+            fix_write_order(txn, &mut matched, 0);
             let mut seen_rids = HashSet::with_capacity(matched.len());
             let mut deleted_count = 0u64;
             let mut ret_rows = Vec::new();
@@ -2771,8 +2882,9 @@ pub(super) fn execute_write_plan(
             }
         }
         PhysicalPlan::Merge { merge, plan } => {
-            let (rows, stats) = run_pipeline_to_rows(db, txn, settings, plan, params, None)?;
+            let (mut rows, stats) = run_pipeline_to_rows(db, txn, settings, plan, params, None)?;
             *last_stats = stats;
+            fix_write_order(txn, &mut rows, 0);
             execute_merge(txn, merge, rows, params)
         }
         _ => unreachable!(),
@@ -2928,13 +3040,15 @@ fn execute_insert_or_upsert_row(
         return Ok(());
     };
 
-    let conflict_row_id = match &oc.target {
+    txn.check_insert(table_id, &values)?;
+    let conflict = match &oc.target {
         BoundConflictTarget::Index {
             index_id,
             column_indices,
         } => {
             let key_vals: Vec<Value> = column_indices.iter().map(|&i| values[i].clone()).collect();
-            txn.find_unique_conflict(*index_id, &key_vals)?
+            let found = txn.find_unique_conflict(*index_id, &key_vals)?;
+            found.map(|row_id| (row_id, *index_id))
         }
         BoundConflictTarget::AnyUnique => {
             let mut found = None;
@@ -2948,7 +3062,7 @@ fn execute_insert_or_upsert_row(
                     .map(|&i| values[i].clone())
                     .collect();
                 if let Some(rid) = txn.find_unique_conflict(idx.index_id, &key_vals)? {
-                    found = Some(rid);
+                    found = Some((rid, idx.index_id));
                     break;
                 }
             }
@@ -2956,7 +3070,7 @@ fn execute_insert_or_upsert_row(
         }
     };
 
-    let Some(conflict_rid) = conflict_row_id else {
+    let Some((conflict_rid, conflict_index)) = conflict else {
         let row_id = txn.insert(table_id, values.clone())?;
         updated_in_stmt.insert(row_id);
         *affected += 1;
@@ -2965,6 +3079,17 @@ fn execute_insert_or_upsert_row(
         }
         return Ok(());
     };
+    if let Some(visible) = &oc.visible {
+        let row = txn.get(table_id, conflict_rid)?;
+        let visible =
+            row.is_some_and(|row| eval_predicate(visible, &row.values, &[]).unwrap_or(false));
+        if !visible {
+            return Err(Error::UniqueViolation {
+                index: txn.catalog().index_def(conflict_index)?.name,
+                table: schema.name.clone(),
+            });
+        }
+    }
 
     match &oc.action {
         BoundConflictAction::DoNothing => Ok(()),
@@ -3009,6 +3134,18 @@ fn execute_insert_or_upsert_row(
             }
             Ok(())
         }
+    }
+}
+
+/// Write the rows of a user in the order of the row IDs at `slot`. If a statement fails, its first
+/// refused row decides about the error and whether something was changed before. The order of the
+/// plan could depend on indexes and rows that the user cannot read.
+fn fix_write_order(txn: &OwnedTransaction, rows: &mut [Vec<Value>], slot: usize) {
+    if txn.has_policies() {
+        rows.sort_by_key(|row| match row.get(slot) {
+            Some(Value::UInt64(id)) => Some(*id),
+            _ => None,
+        });
     }
 }
 

@@ -1,10 +1,11 @@
 use super::*;
+use crate::rights::Action;
 
 pub(super) fn bind_insert(
     db: &SessionCatalog<'_>,
     ins: ast::Insert,
     keys: &CteExtensions,
-) -> Result<BoundInsert> {
+) -> Result<BoundStatement> {
     let table_name = match &ins.table {
         ast::TableObject::TableName(obj) => normalize_object_name(obj)?,
         other => {
@@ -13,23 +14,23 @@ pub(super) fn bind_insert(
             )));
         }
     };
-    reject_view_target(db, &table_name)?;
-    let table_id = db.table_id(&table_name)?;
-    db.check_local_write(table_id)?;
-    let schema = db.table_schema(table_id)?;
-
-    let rel = bind_relation(
-        db,
-        &table_name,
-        ins.table_alias.as_ref().map(|a| &a.alias),
-        0,
-    )?;
+    // A conflict that is named or updates its row tells something about that row.
+    let (mut actions, mut reads) = (vec![Action::Insert], ins.returning.is_some());
+    if let Some(ast::OnInsert::OnConflict(oc)) = &ins.on {
+        reads |= oc.conflict_target.is_some();
+        if matches!(oc.action, ast::OnConflictAction::DoUpdate(_)) {
+            actions.push(Action::Update);
+        }
+    }
+    let alias = ins.table_alias.as_ref().map(|a| &a.alias);
+    let target = TableTarget::new(db, &table_name, alias, "INSERT into", &actions, reads)?;
+    let user = target.user.as_ref();
     let ordinals = if ins.columns.is_empty() {
-        (0..schema.columns.len()).collect()
+        insert_columns(target.schema.columns.len(), user)?
     } else {
-        insert_ordinals(&rel, "table", &ins.columns)?
+        insert_ordinals(&target.relation, user, "table", &ins.columns)?
     };
-    let col_mapping = insert_mapping(&schema, &ordinals)?;
+    let col_mapping = target.insert_mapping(&ordinals)?;
 
     let query = ins
         .source
@@ -45,7 +46,7 @@ pub(super) fn bind_insert(
 
     let on_conflict = match ins.on {
         None => None,
-        Some(ast::OnInsert::OnConflict(oc)) => Some(bind_on_conflict(&schema, &rel, oc)?),
+        Some(ast::OnInsert::OnConflict(oc)) => Some(bind_on_conflict(&target, oc)?),
         Some(other) => {
             return Err(Error::SqlPlan(format!(
                 "unsupported INSERT ON clause: {other} (use ON CONFLICT)"
@@ -55,23 +56,25 @@ pub(super) fn bind_insert(
 
     let returning = ins
         .returning
-        .map(|items| bind_returning(&rel, items))
+        .map(|items| bind_returning(&target.relation, items))
         .transpose()?;
 
-    Ok(BoundInsert {
-        table_id,
+    let insert = BoundInsert {
+        table_id: target.table_id,
         table_name,
-        schema,
+        schema: target.schema.clone(),
         col_mapping,
         source,
         on_conflict,
         returning,
-    })
+    };
+    target.finish(BoundStatement::Insert(insert))
 }
 
 /// Positions in `rel` of the columns an `INSERT` lists.
 pub(super) fn insert_ordinals(
     rel: &BoundRelation,
+    user: Option<&UserWrite>,
     kind: &str,
     columns: &[ast::ObjectName],
 ) -> Result<Vec<usize>> {
@@ -83,7 +86,7 @@ pub(super) fn insert_ordinals(
                 "cannot insert into system column '{cname}'"
             )));
         }
-        let idx = user_column(rel, kind, &cname)?;
+        let idx = written_column(rel, user, Action::Insert, kind, &cname)?;
         if ordinals.contains(&idx) {
             return Err(Error::SqlPlan(format!(
                 "duplicate target column '{cname}' in INSERT"
@@ -94,28 +97,20 @@ pub(super) fn insert_ordinals(
     Ok(ordinals)
 }
 
-fn user_column(rel: &BoundRelation, kind: &str, name: &str) -> Result<usize> {
-    rel.columns
-        .iter()
-        .position(|c| !c.is_system && c.name == name)
-        .ok_or_else(|| Error::SqlPlan(format!("unknown column '{name}' in {kind} '{}'", rel.name)))
-}
-
 /// For each table column, the source position that supplies it. A column without one must have
-/// a default or accept NULL.
+/// a default or accept NULL. Otherwise the error is the result of `missing`.
 pub(super) fn insert_mapping(
     schema: &TableSchema,
     ordinals: &[usize],
+    missing: &dyn Fn(usize) -> Error,
 ) -> Result<Vec<Option<usize>>> {
     let mut mapping = vec![None; schema.columns.len()];
     for (src_pos, &idx) in ordinals.iter().enumerate() {
         mapping[idx] = Some(src_pos);
     }
-    for (col, source) in schema.columns.iter().zip(&mapping) {
+    for (i, (col, source)) in schema.columns.iter().zip(&mapping).enumerate() {
         if source.is_none() && !col.nullable && col.default.is_none() {
-            return Err(Error::NotNullViolation {
-                column: col.name.clone(),
-            });
+            return Err(missing(i));
         }
     }
     Ok(mapping)
@@ -175,11 +170,9 @@ pub(super) fn bind_insert_source(
     Ok(BoundInsertSource::Query(Box::new(bound)))
 }
 
-fn bind_on_conflict(
-    schema: &TableSchema,
-    target_rel: &BoundRelation,
-    oc: ast::OnConflict,
-) -> Result<BoundOnConflict> {
+fn bind_on_conflict(table: &TableTarget, oc: ast::OnConflict) -> Result<BoundOnConflict> {
+    let (schema, target_rel) = (&table.schema, &table.relation);
+    let shown = |column: usize| !target_rel.columns[column].hidden;
     let target = match oc.conflict_target {
         None => {
             if matches!(oc.action, ast::OnConflictAction::DoUpdate(_)) {
@@ -204,7 +197,8 @@ fn bind_on_conflict(
             let mut target_cols = Vec::with_capacity(columns.len());
             for ident in &columns {
                 let cname = normalize_ident(ident);
-                let idx = schema.column_index(&cname).ok_or_else(|| {
+                let idx = schema.column_index(&cname).filter(|c| shown(*c));
+                let idx = idx.ok_or_else(|| {
                     Error::SqlPlan(format!(
                         "unknown column '{cname}' in ON CONFLICT target for table '{}'",
                         schema.name
@@ -238,6 +232,7 @@ fn bind_on_conflict(
             let idx = target_rel
                 .indexes
                 .iter()
+                .filter(|idx| idx.column_indices.iter().all(|c| shown(*c)))
                 .find(|idx| idx.unique && idx.name == cname)
                 .ok_or_else(|| {
                     Error::SqlPlan(format!(
@@ -255,16 +250,7 @@ fn bind_on_conflict(
     let action = match oc.action {
         ast::OnConflictAction::DoNothing => BoundConflictAction::DoNothing,
         ast::OnConflictAction::DoUpdate(do_upd) => {
-            let excluded_cols = schema
-                .columns
-                .iter()
-                .map(|c| ScopeColumn {
-                    name: c.name.clone(),
-                    data_type: c.data_type,
-                    nullable: c.nullable,
-                    is_system: false,
-                })
-                .collect::<Vec<_>>();
+            let excluded_cols = target_rel.columns[..target_rel.user_col_count].to_vec();
             let excluded_rel = BoundRelation {
                 source: target_rel.source.clone(),
                 name: "excluded".to_string(),
@@ -295,12 +281,7 @@ fn bind_on_conflict(
                         "cannot UPDATE system column '{cname}'"
                     )));
                 }
-                let col_idx = schema.column_index(&cname).ok_or_else(|| {
-                    Error::SqlPlan(format!(
-                        "unknown column '{cname}' in table '{}'",
-                        schema.name
-                    ))
-                })?;
+                let col_idx = table.column(Action::Update, &cname)?;
                 if seen_cols.contains(&col_idx) {
                     return Err(Error::SqlPlan(format!(
                         "column '{cname}' assigned multiple times in ON CONFLICT DO UPDATE"
@@ -322,7 +303,11 @@ fn bind_on_conflict(
         }
     };
 
-    Ok(BoundOnConflict { target, action })
+    Ok(BoundOnConflict {
+        target,
+        action,
+        visible: table.visible(None)?,
+    })
 }
 
 pub(super) fn check_update_form(upd: &ast::Update) -> Result<()> {
@@ -343,13 +328,14 @@ pub(super) fn check_update_form(upd: &ast::Update) -> Result<()> {
 pub(super) fn bind_assignments(
     assignments: Vec<ast::Assignment>,
     rel: &BoundRelation,
+    user: Option<&UserWrite>,
     kind: &str,
     bind: &dyn Fn(&AstExpr) -> Result<BoundExpr>,
 ) -> Result<Vec<(usize, BoundExpr)>> {
     let mut bound: Vec<(usize, BoundExpr)> = Vec::with_capacity(assignments.len());
     for asgn in assignments {
         let cname = extract_update_target_col(&asgn.target, rel)?;
-        let col_idx = user_column(rel, kind, &cname)?;
+        let col_idx = written_column(rel, user, Action::Update, kind, &cname)?;
         if bound.iter().any(|(col, _)| *col == col_idx) {
             return Err(Error::SqlPlan(format!(
                 "column '{cname}' assigned multiple times in UPDATE"
@@ -364,7 +350,7 @@ pub(super) fn bind_update(
     db: &SessionCatalog<'_>,
     upd: ast::Update,
     keys: &CteExtensions,
-) -> Result<BoundUpdate> {
+) -> Result<BoundStatement> {
     check_update_form(&upd)?;
     if let Some(from_kind) = upd.from {
         let from_tables = match from_kind {
@@ -386,23 +372,12 @@ pub(super) fn bind_update(
         );
     }
 
-    let rel = bind_table_factor_dml(db, upd.table.relation, 0)?;
-    let table_id = match rel.source {
-        BoundSource::Table(tid) => tid,
-        BoundSource::View { .. }
-        | BoundSource::Cte(_)
-        | BoundSource::RecursiveSelf(_)
-        | BoundSource::RecursiveState(_)
-        | BoundSource::Derived(_)
-        | BoundSource::Restricted(_)
-        | BoundSource::TableFunc { .. } => {
-            return Err(Error::SqlPlan(format!("cannot UPDATE '{}'", rel.name)));
-        }
-    };
-    let schema = db.table_schema(table_id)?;
-    let scope = Scope::from_single(&rel);
+    let target = TableTarget::of_factor(db, upd.table.relation, "UPDATE", &[Action::Update])?;
+    let rel = &target.relation;
+    let scope = Scope::from_single(rel);
 
-    let assignments = bind_assignments(upd.assignments, &rel, "table", &|e| {
+    let user = target.user.as_ref();
+    let assignments = bind_assignments(upd.assignments, rel, user, "table", &|e| {
         bind_scalar_expr(e, &scope)
     })?;
 
@@ -414,18 +389,19 @@ pub(super) fn bind_update(
 
     let returning = upd
         .returning
-        .map(|items| bind_returning(&rel, items))
+        .map(|items| bind_returning(rel, items))
         .transpose()?;
 
-    Ok(BoundUpdate::Single(BoundSingleUpdate {
-        table_id,
-        table_name: schema.name.clone(),
-        schema,
-        relation: rel,
+    let update = BoundUpdate::Single(BoundSingleUpdate {
+        table_id: target.table_id,
+        table_name: target.schema.name.clone(),
+        schema: target.schema.clone(),
+        relation: rel.clone(),
         assignments,
-        filter,
+        filter: target.visible(filter)?,
         returning,
-    }))
+    });
+    target.finish(BoundStatement::Update(update))
 }
 
 pub(super) fn extract_update_target_col(
@@ -474,34 +450,20 @@ fn bind_update_from(
     from_tables: Vec<ast::TableWithJoins>,
     selection: Option<AstExpr>,
     returning_ast: Option<Vec<ast::SelectItem>>,
-) -> Result<BoundUpdate> {
+) -> Result<BoundStatement> {
     let mut ctx = BinderCtx::new(db, keys);
     let mut bound_from = bind_from_clauses(&mut ctx, &from_tables, &[])?;
     let target_offset: usize = bound_from.relations().map(|r| r.width).sum();
-    let target_rel = bind_table_factor_dml(db, target_factor, target_offset)?;
-    ctx.bindings.record(&target_rel);
-    let table_id = match target_rel.source {
-        BoundSource::Table(tid) => tid,
-        BoundSource::View { .. }
-        | BoundSource::Cte(_)
-        | BoundSource::RecursiveSelf(_)
-        | BoundSource::RecursiveState(_)
-        | BoundSource::Derived(_)
-        | BoundSource::Restricted(_)
-        | BoundSource::TableFunc { .. } => {
-            return Err(Error::SqlPlan(format!(
-                "cannot UPDATE '{}'",
-                target_rel.name
-            )));
-        }
-    };
+    let target = TableTarget::of_factor(db, target_factor, "UPDATE", &[Action::Update])?;
+    ctx.bindings.record(&target.relation);
+    let target_rel = target.joined(target_offset)?;
     if bound_from.relations().any(|r| r.alias == target_rel.alias) {
         return Err(Error::SqlPlan(format!(
             "table name '{}' specified more than once in UPDATE ... FROM; use a distinct table alias",
             target_rel.alias
         )));
     }
-    let schema = db.table_schema(table_id)?;
+    let schema = &target.schema;
     let target_user_cols = target_rel.user_col_count;
     let target_row_id_slot = target_offset + target_user_cols;
     let target_alias_for_check = target_rel.clone();
@@ -523,12 +485,7 @@ fn bind_update_from(
     let mut assign_exprs = Vec::with_capacity(assignments_ast.len());
     for asgn in assignments_ast {
         let cname = extract_update_target_col(&asgn.target, &target_alias_for_check)?;
-        let col_idx = schema.column_index(&cname).ok_or_else(|| {
-            Error::SqlPlan(format!(
-                "unknown column '{cname}' in table '{}'",
-                schema.name
-            ))
-        })?;
+        let col_idx = target.column(Action::Update, &cname)?;
         if assign_cols.contains(&col_idx) {
             return Err(Error::SqlPlan(format!(
                 "column '{cname}' assigned multiple times in UPDATE"
@@ -641,16 +598,17 @@ fn bind_update_from(
         output_columns,
     };
 
-    Ok(BoundUpdate::Joined(BoundJoinUpdate {
-        table_id,
+    let update = BoundUpdate::Joined(BoundJoinUpdate {
+        table_id: target.table_id,
         table_name: schema.name.clone(),
-        schema,
+        schema: schema.clone(),
         target_offset,
         assign_cols,
         ret_ref_cols,
         returning,
         query: Box::new(query),
-    }))
+    });
+    target.finish(BoundStatement::Update(update))
 }
 
 pub(super) fn scope_column_at<'a>(scope: &'a Scope<'a>, idx: usize) -> Result<&'a ScopeColumn> {
@@ -679,7 +637,7 @@ pub(super) fn bind_delete(
     db: &SessionCatalog<'_>,
     del: ast::Delete,
     keys: &CteExtensions,
-) -> Result<BoundDelete> {
+) -> Result<BoundStatement> {
     if del.limit.is_some() || !del.order_by.is_empty() {
         return Err(Error::SqlPlan(
             "DELETE with ORDER BY / LIMIT is not supported".into(),
@@ -702,21 +660,9 @@ pub(super) fn bind_delete(
         );
     }
 
-    let rel = bind_table_factor_dml(db, target_factor, 0)?;
-    let table_id = match rel.source {
-        BoundSource::Table(tid) => tid,
-        BoundSource::View { .. }
-        | BoundSource::Cte(_)
-        | BoundSource::RecursiveSelf(_)
-        | BoundSource::RecursiveState(_)
-        | BoundSource::Derived(_)
-        | BoundSource::Restricted(_)
-        | BoundSource::TableFunc { .. } => {
-            return Err(Error::SqlPlan(format!("cannot DELETE from '{}'", rel.name)));
-        }
-    };
-    let schema = db.table_schema(table_id)?;
-    let scope = Scope::from_single(&rel);
+    let target = TableTarget::of_factor(db, target_factor, "DELETE from", &[Action::Delete])?;
+    let rel = &target.relation;
+    let scope = Scope::from_single(rel);
     let filter = del
         .selection
         .as_ref()
@@ -724,17 +670,18 @@ pub(super) fn bind_delete(
         .transpose()?;
     let returning = del
         .returning
-        .map(|items| bind_returning(&rel, items))
+        .map(|items| bind_returning(rel, items))
         .transpose()?;
 
-    Ok(BoundDelete::Single(Box::new(BoundSingleDelete {
-        table_id,
-        table_name: schema.name.clone(),
-        schema,
-        relation: rel,
-        filter,
+    let delete = BoundDelete::Single(Box::new(BoundSingleDelete {
+        table_id: target.table_id,
+        table_name: target.schema.name.clone(),
+        schema: target.schema.clone(),
+        relation: rel.clone(),
+        filter: target.visible(filter)?,
         returning,
-    })))
+    }));
+    target.finish(BoundStatement::Delete(delete))
 }
 
 fn bind_delete_using(
@@ -744,34 +691,19 @@ fn bind_delete_using(
     using_tables: Vec<ast::TableWithJoins>,
     selection: Option<AstExpr>,
     returning_ast: Option<Vec<ast::SelectItem>>,
-) -> Result<BoundDelete> {
+) -> Result<BoundStatement> {
     let mut ctx = BinderCtx::new(db, keys);
     let mut bound_from = bind_from_clauses(&mut ctx, &using_tables, &[])?;
     let target_offset: usize = bound_from.relations().map(|r| r.width).sum();
-    let target_rel = bind_table_factor_dml(db, target_factor, target_offset)?;
-    ctx.bindings.record(&target_rel);
-    let table_id = match target_rel.source {
-        BoundSource::Table(tid) => tid,
-        BoundSource::View { .. }
-        | BoundSource::Cte(_)
-        | BoundSource::RecursiveSelf(_)
-        | BoundSource::RecursiveState(_)
-        | BoundSource::Derived(_)
-        | BoundSource::Restricted(_)
-        | BoundSource::TableFunc { .. } => {
-            return Err(Error::SqlPlan(format!(
-                "cannot DELETE from '{}'",
-                target_rel.name
-            )));
-        }
-    };
+    let target = TableTarget::of_factor(db, target_factor, "DELETE from", &[Action::Delete])?;
+    ctx.bindings.record(&target.relation);
+    let target_rel = target.joined(target_offset)?;
     if bound_from.relations().any(|r| r.alias == target_rel.alias) {
         return Err(Error::SqlPlan(format!(
             "table name '{}' specified more than once in DELETE ... USING; use a distinct table alias",
             target_rel.alias
         )));
     }
-    let schema = db.table_schema(table_id)?;
     let target_row_id_slot = target_offset + target_rel.user_col_count;
     let target_rel_copy = target_rel.clone();
 
@@ -848,16 +780,13 @@ fn bind_delete_using(
                             "unknown table or alias '{qname}' in RETURNING {qname}.*"
                         ))
                     })?;
-                    for (i, c) in rel.columns.iter().enumerate() {
-                        if c.is_system {
-                            continue;
-                        }
+                    for (index, c) in rel.user_slots() {
                         let meta = ColumnMeta::new(&c.name, c.data_type, c.nullable);
                         ret_cols.push(meta.clone());
                         output_columns.push(meta);
                         select_exprs.push(HirExpr::ColumnRef {
                             depth: 0,
-                            index: rel.offset + i,
+                            index,
                             name: c.name.clone(),
                             data_type: c.data_type,
                         });
@@ -926,13 +855,14 @@ fn bind_delete_using(
         output_columns,
     };
 
-    Ok(BoundDelete::Joined(BoundJoinDelete {
-        table_id,
-        table_name: schema.name.clone(),
-        schema,
+    let delete = BoundDelete::Joined(BoundJoinDelete {
+        table_id: target.table_id,
+        table_name: target.schema.name.clone(),
+        schema: target.schema.clone(),
         returning_columns,
         query: Box::new(query),
-    }))
+    });
+    target.finish(BoundStatement::Delete(delete))
 }
 
 pub(super) fn bind_returning_multi(
@@ -982,13 +912,10 @@ pub(super) fn bind_returning_multi(
                         "unknown table or alias '{qname}' in RETURNING {qname}.*"
                     ))
                 })?;
-                for (i, c) in rel.columns.iter().enumerate() {
-                    if c.is_system {
-                        continue;
-                    }
+                for (index, c) in rel.user_slots() {
                     columns.push(ColumnMeta::new(&c.name, c.data_type, c.nullable));
                     exprs.push(BoundExpr::ColumnRef {
-                        index: rel.offset + i,
+                        index,
                         name: c.name.clone(),
                         data_type: c.data_type,
                     });
@@ -1039,13 +966,10 @@ pub(super) fn bind_returning(
     for item in items {
         match item {
             ast::SelectItem::Wildcard(_) => {
-                for (i, c) in rel.columns.iter().enumerate() {
-                    if c.is_system {
-                        continue;
-                    }
+                for (index, c) in rel.user_slots() {
                     columns.push(ColumnMeta::new(&c.name, c.data_type, c.nullable));
                     exprs.push(BoundExpr::ColumnRef {
-                        index: i,
+                        index,
                         name: c.name.clone(),
                         data_type: c.data_type,
                     });

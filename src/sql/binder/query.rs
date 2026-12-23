@@ -1606,6 +1606,7 @@ fn bind_output_only_order_by(
                 data_type: c.data_type,
                 nullable: c.nullable,
                 is_system: false,
+                hidden: false,
             })
             .collect(),
         schema_version: None,
@@ -1997,14 +1998,11 @@ fn bind_select_inner(
                 let rel = matched_rel.ok_or_else(|| {
                     Error::SqlPlan(format!("unknown table qualifier '{qual}' in {qual}.*"))
                 })?;
-                for (local_idx, c) in rel.columns.iter().enumerate() {
-                    if c.is_system {
-                        continue;
-                    }
+                for (index, c) in rel.user_slots() {
                     output_columns.push(ColumnMeta::new(&c.name, c.data_type, c.nullable));
                     select_exprs.push(HirExpr::ColumnRef {
                         depth: 0,
-                        index: rel.offset + local_idx,
+                        index,
                         name: c.name.clone(),
                         data_type: c.data_type,
                     });
