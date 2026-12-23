@@ -26,8 +26,8 @@ pub(crate) struct WriteAccess {
 }
 
 impl Caller<'_> {
-    /// How the user writes the permanent relation `name` with Z-sets, which needs `SELECT`
-    /// (UP-14). Whether it has any right to write is decided when it does.
+    /// How the user writes the permanent relation `name` through a view or with Z-sets, which needs
+    /// `SELECT` (UP-14). Whether it has any right to write is decided when it does.
     pub(crate) fn write(&self, db: &Database, name: &str) -> Result<WriteAccess> {
         let read = self.read(db, name)?;
         let creator = db.relation_creator(read.relation);
@@ -66,17 +66,25 @@ pub(crate) fn row_condition(
     expr.to_bound_expr(&slots, &columns).map(Some)
 }
 
-#[derive(Debug)]
+/// The rights that a write needs. Through views, these can be the rights of several users: of the one
+/// that writes to the view, and of the creator of each view to what this view reads (UP-17).
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) struct WritePolicy {
-    /// The relation that the user names. The table may be hidden.
+    /// The relation that the statement names. The others may be hidden.
     relation: String,
-    /// The user reads the rows for which this is `TRUE`: the filters of all views and the
-    /// condition of its `SELECT` right.
+    limits: Vec<WriteLimit>,
+}
+
+/// What one user may write.
+#[derive(Debug, Clone, PartialEq)]
+struct WriteLimit {
+    /// The user reads the rows for which this is `TRUE`: the filters of all views below its
+    /// relation and the condition of its `SELECT` right.
     readable: Option<BoundExpr>,
     allowed: Vec<(Action, Allowed)>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone, PartialEq)]
 struct Allowed {
     /// For each column of the table, whether the action may set it.
     columns: Vec<bool>,
@@ -84,17 +92,26 @@ struct Allowed {
 }
 
 impl WritePolicy {
-    /// `columns` are those of the relation. `writable` has the table column that each of them
-    /// writes, and `compose` turns an expression over them into one over the table.
-    pub(crate) fn new(
-        relation: &str,
+    /// Without a limit, everything is allowed.
+    pub(crate) fn new(relation: &str) -> Self {
+        Self {
+            relation: relation.into(),
+            limits: Vec::new(),
+        }
+    }
+
+    /// Also require the rights in `access` to a relation with these `columns`. `writable` has the
+    /// table column that each of them writes, and `compose` turns an expression over them into one
+    /// over the table.
+    pub(crate) fn limit(
+        &mut self,
         access: &WriteAccess,
         columns: &[ColumnMeta],
         writable: &[Option<usize>],
         readable: Option<BoundExpr>,
         table: &TableSchema,
         compose: impl Fn(BoundExpr) -> Result<BoundExpr>,
-    ) -> Result<Self> {
+    ) -> Result<()> {
         let allow = |(action, right): &(Action, Option<Arc<Right>>)| {
             let right = right.as_deref();
             let mut set = vec![false; table.columns.len()];
@@ -112,11 +129,15 @@ impl WritePolicy {
                 },
             ))
         };
-        Ok(Self {
-            relation: relation.into(),
+        self.limits.push(WriteLimit {
             readable,
             allowed: access.actions.iter().map(allow).collect::<Result<_>>()?,
-        })
+        });
+        Ok(())
+    }
+
+    pub(crate) fn has_limits(&self) -> bool {
+        !self.limits.is_empty()
     }
 
     pub(crate) fn denied(&self, action: Action) -> Error {
@@ -126,57 +147,59 @@ impl WritePolicy {
         }
     }
 
-    /// Fail unless the user has some right to `action`. The rows can still be refused.
-    pub(crate) fn check_granted(&self, action: Action) -> Result<()> {
-        self.allowed(action).map(|_| ())
-    }
-
-    fn allowed(&self, action: Action) -> Result<&Allowed> {
-        let mut allowed = self.allowed.iter();
-        let found = allowed.find(|(granted, _)| *granted == action);
-        found
-            .map(|(_, allowed)| allowed)
-            .ok_or_else(|| self.denied(action))
-    }
-
-    /// Whether the user reads `row` and the condition of the action holds. An expression of a view
-    /// can fail, which counts as no.
-    fn admits(&self, allowed: &Allowed, row: &[Value]) -> bool {
-        let conditions = [&self.readable, &allowed.condition];
-        (conditions.into_iter().flatten()).all(|c| eval_predicate(c, row, &[]).unwrap_or(false))
-    }
-
-    fn require(&self, action: Action, holds: bool) -> Result<()> {
-        if holds {
+    /// Fail unless `holds` is true for the rights of every user to `action`.
+    fn require(&self, action: Action, holds: impl Fn(&WriteLimit, &Allowed) -> bool) -> Result<()> {
+        let granted = |limit: &WriteLimit| {
+            let mut allowed = limit.allowed.iter();
+            let found = allowed.find(|(granted, _)| *granted == action);
+            found.is_some_and(|(_, allowed)| holds(limit, allowed))
+        };
+        if self.limits.iter().all(granted) {
             Ok(())
         } else {
             Err(self.denied(action))
         }
     }
 
+    /// Fail unless there is some right to `action`. The rows can still be refused.
+    pub(crate) fn check_granted(&self, action: Action) -> Result<()> {
+        self.require(action, |_, _| true)
+    }
+
     /// Columns without the right must hold their defaults.
     pub(crate) fn check_insert(&self, table: &TableSchema, new: &[Value]) -> Result<()> {
-        let allowed = self.allowed(Action::Insert)?;
         let is_default = |c: usize| {
             let default = table.columns[c].default.as_ref().unwrap_or(&Value::Null);
             same_values(&new[c..=c], std::slice::from_ref(default))
         };
-        let columns = (0..new.len()).all(|c| allowed.may_set(c) || is_default(c));
-        self.require(Action::Insert, columns && self.admits(allowed, new))
+        self.require(Action::Insert, |limit, allowed| {
+            (0..new.len()).all(|c| allowed.may_set(c) || is_default(c))
+                && limit.admits(allowed, new)
+        })
     }
 
     /// Only columns with the right may differ.
     pub(crate) fn check_update(&self, old: &[Value], new: &[Value]) -> Result<()> {
-        let allowed = self.allowed(Action::Update)?;
-        let columns = old.len() == new.len()
-            && (0..new.len()).all(|c| allowed.may_set(c) || same_values(&old[c..=c], &new[c..=c]));
-        let rows = self.admits(allowed, old) && self.admits(allowed, new);
-        self.require(Action::Update, columns && rows)
+        self.require(Action::Update, |limit, allowed| {
+            old.len() == new.len()
+                && (0..new.len())
+                    .all(|c| allowed.may_set(c) || same_values(&old[c..=c], &new[c..=c]))
+                && limit.admits(allowed, old)
+                && limit.admits(allowed, new)
+        })
     }
 
     pub(crate) fn check_delete(&self, old: &[Value]) -> Result<()> {
-        let allowed = self.allowed(Action::Delete)?;
-        self.require(Action::Delete, self.admits(allowed, old))
+        self.require(Action::Delete, |limit, allowed| limit.admits(allowed, old))
+    }
+}
+
+impl WriteLimit {
+    /// Whether the user reads `row` and the condition of the action holds. An expression of a view
+    /// can fail, which counts as no.
+    fn admits(&self, allowed: &Allowed, row: &[Value]) -> bool {
+        let conditions = [&self.readable, &allowed.condition];
+        (conditions.into_iter().flatten()).all(|c| eval_predicate(c, row, &[]).unwrap_or(false))
     }
 }
 

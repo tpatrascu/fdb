@@ -342,6 +342,9 @@ pub struct Database {
     /// Operator step hooks attached to every view circuit lowered from now on.
     #[cfg(test)]
     test_op_hooks: Mutex<Option<Arc<crate::dbsp::ops::TestOpHooks>>>,
+    /// Runs at every step of a change of rights, with its name.
+    #[cfg(test)]
+    test_rights_hook: Mutex<Option<RightsHook>>,
     /// One-shot test hook fired in Stage 3 right before `cdc.append_committed`.
     ///
     /// * `Ok(false)` skips the CDC append without degrading the log (simulating a crash between
@@ -408,6 +411,9 @@ type BeforePublishHook = Box<dyn FnOnce(u64) + Send>;
 /// Receives `(published_frontier, ddl_ts)`.
 #[cfg(test)]
 type BeforeDdlCdcAppendHook = Box<dyn FnOnce(u64, u64) + Send>;
+
+#[cfg(test)]
+type RightsHook = Box<dyn FnMut(&'static str) + Send>;
 
 /// A DDL event whose `commit_ts` is reserved and visible in MVCC but whose CDC frame is not yet
 /// appended. `published_frontier` moves past `ddl_ts` only when this drops: after the WAL write
@@ -846,6 +852,8 @@ impl Database {
             #[cfg(test)]
             test_op_hooks: Mutex::new(None),
             #[cfg(test)]
+            test_rights_hook: Mutex::new(None),
+            #[cfg(test)]
             test_before_cdc_append_hook: Mutex::new(None),
             #[cfg(test)]
             test_before_publish_hook: Mutex::new(None),
@@ -861,8 +869,12 @@ impl Database {
         if !db.cdc.list_slots().is_empty() {
             db.wal.sync_recovered()?;
         }
-        db.validate_ordinary_views()?;
         db.load_rights()?;
+        if db.knows_all_users() {
+            // Left behind by a crash after `DROP USER`.
+            db.drop_ordinary_views_without_creator()?;
+        }
+        db.validate_ordinary_views()?;
         db.recover_views()?;
         db.finish_loading_rights();
         if has_age_retention {
@@ -1245,6 +1257,7 @@ pub use view_replication::CdcViewSnapshot;
 mod view_recovery;
 pub use view_recovery::ViewRecoveryStats;
 mod event_time;
+mod revocation;
 mod view_drop;
 mod view_ttl;
 mod views;

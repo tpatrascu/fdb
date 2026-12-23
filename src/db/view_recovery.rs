@@ -11,8 +11,10 @@ use super::*;
 use crate::cdc::view_log::{Epoch, Output};
 use crate::dbsp::checkpoint::{ViewManifest, ViewStore, sweep_dropped_views};
 use crate::dbsp::usage::ViewUsage;
+use crate::ingest::RelationId;
 use crate::page::meta::ViewTableBinding;
 use crate::sql::binder::{SavedCatalog, bind_view_definition};
+use crate::types::UserId;
 
 /// What opening this database handle did to bring its materialized views back.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -229,11 +231,15 @@ pub(super) fn replay_through<E: std::ops::Deref<Target = Epoch>>(
 
 impl Database {
     /// Plan the view `entry` describes exactly as a reopen will: from the stored text, against
-    /// the columns its tables had then.
-    pub(super) fn plan_saved_view(&self, entry: &ViewCatalogEntry) -> Result<PlannedView> {
+    /// the columns its tables had then, with the rights that `creator` has now.
+    pub(super) fn plan_saved_view(
+        &self,
+        entry: &ViewCatalogEntry,
+        creator: Option<UserId>,
+    ) -> Result<PlannedView> {
         let plan = crate::stack::preparing(&self.memory_mgr, || {
-            let mut query =
-                bind_view_definition(&SavedCatalog::new(self, entry), &entry.sql_definition)?;
+            let catalog = SavedCatalog::new(self, entry, creator)?;
+            let mut query = bind_view_definition(&catalog, &entry.sql_definition)?;
             if query.output_columns.len() != entry.output_names.len() {
                 return Err(Error::InvalidSchema(format!(
                     "the definition has {} output columns, the catalog names {}",
@@ -362,8 +368,15 @@ impl Database {
         self.check_view_entries(&entries, head)?;
 
         let mut views = Vec::with_capacity(entries.len());
+        let mut stale = Vec::new();
         for entry in &entries {
+            // The rights to the views before it are loaded, because it can depend on them.
+            if self.is_stale_view(entry, &stale) {
+                stale.push(entry.view_id);
+                continue;
+            }
             let planned = self.replan_view(entry, head)?;
+            self.load_rights_to(entry.view_id);
             if let Some(floor) = self.catalog.read().unwrap().event_time.get(&entry.view_id)
                 && (floor.cut > head || planned.view.event_sources(floor.micros)? != floor.sources)
             {
@@ -373,6 +386,10 @@ impl Database {
             }
             views.push(planned);
         }
+        // Before anything of these views is checked, because nobody will read them.
+        self.drop_stale_views(&stale)?;
+        entries.retain(|entry| !stale.contains(&entry.view_id));
+        let slots = self.cdc.list_slots();
         // Resolve all referenced epochs before deleting any private files or
         // allowing a reseed to replace the only replay baseline.
         for (v, entry) in views.iter().zip(&entries) {
@@ -492,11 +509,14 @@ impl Database {
 
     /// Plan one view, register it without state and read its manifest.
     fn replan_view(&self, entry: &ViewCatalogEntry, head: u64) -> Result<RecoveringView> {
-        let planned = self.plan_saved_view(entry).map_err(|err| match err {
-            // Not a statement about the definition.
-            Error::Io(_) | Error::MemoryLimitExceeded { .. } => err,
-            err => unusable(entry, err),
-        })?;
+        let creator = self.relation_creator(RelationId::View(entry.view_id));
+        let planned = self
+            .plan_saved_view(entry, creator)
+            .map_err(|err| match err {
+                // Not a statement about the definition.
+                Error::Io(_) | Error::MemoryLimitExceeded { .. } => err,
+                err => unusable(entry, err),
+            })?;
         if planned.circuit.source_table_ids() != entry.source_table_ids {
             return Err(unusable(
                 entry,

@@ -1790,6 +1790,8 @@ pub struct BoundViewWrite {
     /// trigger are not the caller's.
     pub(crate) bindings: QueryBindings,
     pub(crate) stamps: Vec<TriggerStamp>,
+    /// What the creators of the views may write to the table of an automatic write.
+    pub(crate) policies: Option<Arc<crate::rights::WritePolicies>>,
     pub route: BoundViewRoute,
 }
 

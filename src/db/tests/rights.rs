@@ -435,18 +435,53 @@ fn repeated_changes_do_not_grow_the_table() {
     fx.close();
 }
 
-/// Users cannot create anything yet, so the creators are set by hand.
+impl Fixture {
+    fn sql_as(&self, user: &str, sql: &str) -> Result<SqlResult> {
+        let mut session = SqlSession::new(Arc::clone(&self.db));
+        session.set_user(Some(user))?;
+        session.execute(sql)
+    }
+
+    /// Open what a crash right now would leave.
+    fn crashed(&self) -> Self {
+        let copy = self.dir.with_extension("copy");
+        let _ = std::fs::remove_dir_all(&copy);
+        crash_copy(&self.dir, &copy);
+        Self {
+            db: open(&copy),
+            dir: copy,
+        }
+    }
+
+    fn slots(&self) -> Vec<String> {
+        let slots = self.db.list_cdc_slots().into_iter();
+        slots.map(|slot| slot.name).collect()
+    }
+}
+
+/// Users cannot create tables yet, so the creator of the table is set by hand.
 #[test]
 fn creators_survive_every_change_of_the_catalog() {
     let fx = Fixture::new("creators");
-    fx.change(&["CREATE USER old"]);
+    fx.sql("DROP VIEW v");
+    fx.sql("DROP MATERIALIZED VIEW m");
+    fx.change(&[
+        "CREATE USER one",
+        "GRANT CREATE VIEW ON DATABASE TO one",
+        "GRANT SELECT (a) ON t TO one WHERE a > 1",
+    ]);
+    for sql in [
+        "CREATE VIEW v AS SELECT a FROM t",
+        "CREATE MATERIALIZED VIEW m AS SELECT a, COUNT(*) AS n FROM t GROUP BY a",
+    ] {
+        fx.sql_as("one", sql).unwrap();
+    }
     let db = &fx.db;
+    // A user that does not exist anymore.
     let creator = Some(UserId(41));
     let view = db.get_view("m").unwrap().view_id();
-    let by = ViewCreator {
-        user: UserId(42),
-        rights_hash: 7,
-    };
+    let by = db.catalog.read().unwrap().view_creators[&view];
+    assert_eq!(by.user, UserId(1));
     let schema = TableSchema {
         table_id: TableId(90),
         name: "c".into(),
@@ -460,9 +495,16 @@ fn creators_survive_every_change_of_the_catalog() {
         catalog.tables_by_id.insert(TableId(90), Arc::new(handle));
         catalog.table_ids_by_name.insert("c".into(), TableId(90));
         catalog.next_table_id = 91;
-        catalog.ordinary_views[0].creator = creator;
-        catalog.view_creators.insert(view, by);
     }
+    let check = |db: &Database, table: &str, sql: &str| {
+        let id = db.table_id(table).unwrap();
+        assert_eq!(db.get_table_handle(id).unwrap().creator(), creator, "{sql}");
+        let ordinary = db.ordinary_view("v").unwrap();
+        assert_eq!(ordinary.creator, Some(UserId(1)), "{sql}");
+        let catalog = db.catalog.read().unwrap();
+        assert_eq!(catalog.view_creators, BTreeMap::from([(view, by)]), "{sql}");
+    };
+    let mut name = "c";
     for sql in [
         "ALTER TABLE c ADD COLUMN b BIGINT",
         "ALTER TABLE c RENAME TO d",
@@ -477,32 +519,266 @@ fn creators_survive_every_change_of_the_catalog() {
         "DROP MATERIALIZED VIEW n",
     ] {
         fx.sql(sql);
-        // What a crash right after the statement leaves.
-        let copy = fx.dir.with_extension("copy");
-        let _ = std::fs::remove_dir_all(&copy);
-        crash_copy(&fx.dir, &copy);
-        let crashed = open(&copy);
-        let handle = crashed.get_table_handle(TableId(90)).unwrap();
-        assert_eq!(handle.creator(), creator, "{sql}");
-        drop(handle);
-        drop(crashed);
-        let _ = std::fs::remove_dir_all(&copy);
+        if sql.contains("RENAME") {
+            name = "d";
+        }
+        check(&fx.db, name, sql);
+        let crashed = fx.crashed();
+        check(&crashed.db, name, sql);
+        crashed.close();
     }
-    let check = |db: &Database| {
-        let id = db.table_id("d").unwrap();
-        assert_eq!(db.get_table_handle(id).unwrap().creator(), creator);
-        assert_eq!(db.ordinary_view("v").unwrap().creator, creator);
-        let catalog = db.catalog.read().unwrap();
-        assert_eq!(catalog.view_creators, BTreeMap::from([(view, by)]));
-    };
-    check(&fx.db);
     let fx = fx.reopen();
-    check(&fx.db);
-    // No user has the ID of a creator.
+    check(&fx.db, "d", "reopen");
+    // The ID of a creator is not used again.
     fx.change(&["CREATE USER new"]);
-    assert_eq!(fx.db.rights().user_id("new"), Some(43));
+    assert_eq!(fx.db.rights().user_id("new"), Some(42));
     fx.sql("DROP MATERIALIZED VIEW m");
     assert!(fx.db.catalog.read().unwrap().view_creators.is_empty());
+    fx.close();
+}
+
+/// `m`, `above` and `lazy` depend on the rights of `one`, each with a slot. `other` does not.
+fn with_dependent_views(name: &str) -> Fixture {
+    let fx = Fixture::new(name);
+    fx.change(&[
+        "CREATE USER one",
+        "CREATE USER two",
+        "GRANT CREATE VIEW ON DATABASE TO one",
+        "GRANT SELECT (a) ON t TO one WHERE a > 1",
+    ]);
+    fx.sql("INSERT INTO t VALUES (1, 'x'), (2, 'y'), (3, 'z')");
+    for sql in [
+        "CREATE VIEW plain AS SELECT a FROM t",
+        "CREATE VIEW nested AS SELECT a FROM plain",
+        "CREATE MATERIALIZED VIEW mine AS SELECT a FROM t",
+        "CREATE MATERIALIZED VIEW above AS SELECT COUNT(*) AS n FROM mine",
+        "CREATE MATERIALIZED VIEW lazy REFRESH ASYNC AS SELECT a FROM mine",
+    ] {
+        fx.sql_as("one", sql).unwrap();
+    }
+    fx.change(&[
+        "GRANT SELECT ON above TO two",
+        "GRANT SELECT ON plain TO two",
+    ]);
+    for view in ["mine", "above", "lazy", "m"] {
+        let name = format!("slot_{view}");
+        let (slot, snapshot) = (fx.db)
+            .create_view_cdc_slot_with_snapshot(&name, view)
+            .unwrap();
+        snapshot.scan(|_| Ok(())).unwrap();
+        fx.db
+            .complete_cdc_bootstrap(&name, slot.generation)
+            .unwrap();
+    }
+    fx
+}
+
+#[test]
+fn a_crash_at_every_step_after_a_change_leaves_no_view_with_old_rights() {
+    for (name, change, dropped_user) in [
+        ("revoke", "REVOKE SELECT ON t FROM one", false),
+        (
+            "condition",
+            "GRANT SELECT (a) ON t TO one WHERE a > 2",
+            false,
+        ),
+        ("user", "DROP USER one", true),
+    ] {
+        let mut step = 0;
+        // Until no step is left.
+        loop {
+            let fx = with_dependent_views(&format!("steps_{name}_{step}"));
+            let copy = fx.dir.with_extension("copy");
+            let _ = std::fs::remove_dir_all(&copy);
+            let steps = Arc::new(Mutex::new(Vec::new()));
+            *fx.db.test_rights_hook.lock().unwrap() = Some(Box::new({
+                let (from, to, steps) = (fx.dir.clone(), copy.clone(), Arc::clone(&steps));
+                move |what| {
+                    // Nothing is stored yet.
+                    if what == "users checked" {
+                        return;
+                    }
+                    let mut steps = steps.lock().unwrap();
+                    if steps.len() == step {
+                        crash_copy(&from, &to);
+                    }
+                    steps.push(what);
+                }
+            }));
+            fx.change(&[change]);
+            let steps = steps.lock().unwrap().clone();
+            let Some(what) = steps.get(step) else {
+                assert_eq!(steps.len(), 9, "{steps:?}");
+                fx.close();
+                break;
+            };
+            let what = format!("{change}: {what} ({step})");
+            let crashed = Fixture {
+                db: open(&copy),
+                dir: copy,
+            };
+            for fx in [&fx, &crashed] {
+                assert_eq!(fx.db.list_views(), ["m"], "{what}");
+                assert_eq!(fx.slots(), ["slot_m"], "{what}");
+                let plain = SqlSession::new(Arc::clone(&fx.db)).execute("SELECT * FROM nested");
+                match (dropped_user, name) {
+                    (true, _) => {
+                        assert!(matches!(plain, Err(Error::TableNotFound(_))), "{what}");
+                        assert!(fx.db.ordinary_view("plain").is_none(), "{what}");
+                    }
+                    (_, "revoke") => {
+                        assert!(matches!(plain, Err(Error::RightsChanged(_))), "{what}");
+                    }
+                    _ => match plain.unwrap() {
+                        SqlResult::Query { rows, .. } => assert_eq!(rows.len(), 1, "{what}"),
+                        other => panic!("{what}: {other:?}"),
+                    },
+                }
+                fx.sql("INSERT INTO t VALUES (9, 'new')");
+                fx.sql("SELECT * FROM m");
+            }
+            // The first change afterwards removes what is left of the rights to dropped views.
+            crashed.change(&["CREATE USER three"]);
+            fx.change(&["CREATE USER three"]);
+            assert_eq!(crashed.state(), fx.state(), "{what}");
+            assert!(!fx.state().contains(" above "));
+            let crashed = crashed.reopen();
+            assert_eq!(crashed.state(), fx.state(), "{what}");
+            assert_eq!(crashed.db.list_views(), ["m"], "{what}");
+            crashed.close();
+            fx.close();
+            step += 1;
+        }
+    }
+}
+
+/// If the views cannot be dropped, they are unreadable all the same, and the next change or open
+/// drops them.
+#[test]
+fn a_view_that_cannot_be_dropped_yet_is_unreadable() {
+    let fx = with_dependent_views("undroppable");
+    let view = fx.db.get_view("mine").unwrap();
+    // As if a slot could not be removed.
+    (fx.db.cdc.reserve_view_slot("stuck", view.view_id())).unwrap();
+    fx.change(&["REVOKE SELECT ON t FROM one"]);
+    assert_eq!(fx.db.list_views(), ["m", "mine"]);
+    let failed = SqlSession::new(Arc::clone(&fx.db)).execute("SELECT * FROM mine");
+    assert!(matches!(failed, Err(Error::RightsChanged(_))), "{failed:?}");
+    assert!(matches!(
+        view.snapshot_output(),
+        Err(Error::RightsChanged(_))
+    ));
+    // Nothing can be built on it. Commits still work.
+    for sql in [
+        "CREATE MATERIALIZED VIEW x AS SELECT a FROM mine",
+        "CREATE MATERIALIZED VIEW x REFRESH ASYNC AS SELECT a FROM mine",
+    ] {
+        let failed = SqlSession::new(Arc::clone(&fx.db)).execute(sql);
+        assert!(matches!(failed, Err(Error::RightsChanged(_))), "{failed:?}");
+    }
+    fx.sql("INSERT INTO t VALUES (9, 'new')");
+    fx.db.checkpoint().unwrap();
+    let crashed = fx.crashed();
+    assert_eq!(crashed.db.list_views(), ["m"]);
+    crashed.close();
+    fx.db.cdc.release_view_slot("stuck");
+    drop(view);
+    fx.change(&["CREATE USER three"]);
+    assert_eq!(fx.db.list_views(), ["m"]);
+    fx.close();
+}
+
+/// The rights change after the query of a new view was bound.
+#[test]
+fn a_view_that_is_being_created_fails_if_its_rights_change() {
+    for (mode, change) in [
+        ("", "REVOKE SELECT ON t FROM one"),
+        (" REFRESH ASYNC", "GRANT SELECT ON t TO one"),
+        (" IN MEMORY", "REVOKE CREATE VIEW ON DATABASE FROM one"),
+        ("", "DROP USER one"),
+    ] {
+        let fx = with_dependent_views("creating");
+        let db = Arc::downgrade(&fx.db);
+        *fx.db.test_view_seed_hook.lock().unwrap() = Some(Box::new(move || {
+            db.upgrade().unwrap().change_rights(&[change]).unwrap();
+        }));
+        let sql = format!("CREATE MATERIALIZED VIEW x{mode} AS SELECT a FROM t");
+        let failed = fx.sql_as("one", &sql);
+        assert!(
+            matches!(&failed, Err(Error::RightsChanged(what)) if what == "view 'x'"),
+            "{change}: {failed:?}"
+        );
+        assert!(fx.db.get_view("x").is_none());
+        fx.sql("CREATE MATERIALIZED VIEW x AS SELECT a FROM t");
+        let fx = fx.reopen();
+        assert!(fx.db.get_view("x").is_some());
+        fx.close();
+    }
+    // The host builds on a view that is dropped meanwhile.
+    for change in ["REVOKE SELECT ON t FROM one", "DROP USER one"] {
+        let fx = with_dependent_views("creating_above");
+        let db = Arc::downgrade(&fx.db);
+        *fx.db.test_view_seed_hook.lock().unwrap() = Some(Box::new(move || {
+            db.upgrade().unwrap().change_rights(&[change]).unwrap();
+        }));
+        let sql = "CREATE MATERIALIZED VIEW x AS SELECT a FROM mine";
+        let failed = SqlSession::new(Arc::clone(&fx.db)).execute(sql);
+        assert!(failed.is_err());
+        assert_eq!(fx.db.list_views(), ["m"], "{change}");
+        fx.reopen().close();
+    }
+}
+
+/// After `DROP USER` has found no view of others, there is no new one either.
+#[test]
+fn nobody_builds_on_the_views_of_a_user_that_is_being_dropped() {
+    let fx = with_dependent_views("dropping_user");
+    let db = Arc::downgrade(&fx.db);
+    let failed = Arc::new(Mutex::new(Vec::new()));
+    *fx.db.test_rights_hook.lock().unwrap() = Some(Box::new({
+        let failed = Arc::clone(&failed);
+        move |what| {
+            if what != "users checked" {
+                return;
+            }
+            let mut session = SqlSession::new(db.upgrade().unwrap());
+            for sql in [
+                "CREATE VIEW x AS SELECT a FROM nested",
+                "CREATE MATERIALIZED VIEW x AS SELECT a FROM mine",
+                "CREATE MATERIALIZED VIEW x IN MEMORY AS SELECT a FROM mine",
+            ] {
+                failed.lock().unwrap().push(session.execute(sql));
+            }
+            // Other views have nothing to do with it.
+            session.execute("CREATE VIEW y AS SELECT a FROM t").unwrap();
+        }
+    }));
+    fx.change(&["DROP USER one"]);
+    for result in failed.lock().unwrap().drain(..) {
+        assert!(
+            matches!(&result, Err(Error::RightsChanged(what)) if what == "view 'x'"),
+            "{result:?}"
+        );
+    }
+    *fx.db.test_rights_hook.lock().unwrap() = None;
+    assert_eq!(fx.db.list_views(), ["m"]);
+    let fx = fx.reopen();
+    assert!(fx.db.ordinary_view("y").is_some() && fx.db.ordinary_view("x").is_none());
+    fx.close();
+}
+
+/// A damaged table of rights must not cost anybody a view that could be repaired.
+#[test]
+fn ordinary_views_stay_if_their_creator_cannot_be_read() {
+    let fx = with_dependent_views("damaged_user");
+    let row = [Value::Int64(1), Value::Int64(1)];
+    fx.damage(&row, |row| row[2] = Value::Null);
+    let fx = fx.reopen();
+    assert!(fx.db.ordinary_view("plain").is_some());
+    let failed = SqlSession::new(Arc::clone(&fx.db)).execute("SELECT * FROM plain");
+    assert!(matches!(failed, Err(Error::RightsChanged(_))), "{failed:?}");
+    // They can only be computed again with rights that are known.
+    assert_eq!(fx.db.list_views(), ["m"]);
     fx.close();
 }
 

@@ -341,7 +341,12 @@ fn ensure_dir(dir: &Path) -> Result<()> {
         Err(e) if e.kind() == ErrorKind::NotFound => {}
         Err(e) => return Err(e.into()),
     }
-    DirBuilder::new().mode(0o700).create(dir)?;
+    match DirBuilder::new().mode(0o700).create(dir) {
+        // The first two views of a database can get here together. The other one may not have
+        // synced the entry yet.
+        Err(e) if e.kind() == ErrorKind::AlreadyExists && dir.symlink_metadata()?.is_dir() => {}
+        created => created?,
+    }
     sync_dir(dir.parent().expect("a view directory has a parent"))
 }
 

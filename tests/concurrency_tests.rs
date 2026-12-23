@@ -3063,3 +3063,374 @@ fn copies_follow_changes_of_the_schema_while_they_are_read_and_maintained() {
         let _ = std::fs::remove_dir_all(dir);
     }
 }
+
+/// One thread grants and revokes while others create views, read, stream, follow changes and
+/// write. Nobody sees a row of a view after a change of rights has returned that hides it.
+#[test]
+fn no_reader_sees_a_row_after_its_right_was_revoked() {
+    use fdb::exec::batch::rows_to_record_batch;
+    use fdb::{CdcEntry, CdcReadEvent, CdcSubscription, Error, ExecBatch, IngestDelta};
+    use fdb::{SqlResult, SqlSession};
+    use std::sync::atomic::AtomicU64;
+    use std::time::Duration;
+
+    /// What `app` may read: nothing, or the rows of one space. Each differs from the one before.
+    const SPACES: [Option<i64>; 3] = [Some(1), None, Some(2)];
+    const CHANGES: usize = 159;
+    /// Changes that have begun and that have returned. The number of the last one says what is
+    /// allowed as long as no other one has begun.
+    struct Phase {
+        begun: AtomicU64,
+        returned: AtomicU64,
+    }
+    impl Phase {
+        /// `see` returns the spaces of the rows it saw. `None` if it failed.
+        fn check(&self, what: &str, see: impl FnOnce() -> Option<Vec<i64>>) -> bool {
+            let before = self.returned.load(Ordering::SeqCst);
+            let seen = see();
+            // Anything between these two changes may have been in effect.
+            let after = self.begun.load(Ordering::SeqCst);
+            let Some(seen) = seen else { return false };
+            let allowed: Vec<_> = (before..=after)
+                .filter_map(|n| SPACES[n as usize % SPACES.len()])
+                .collect();
+            assert!(
+                seen.iter().all(|space| allowed.contains(space)),
+                "{what} saw {seen:?} between the changes {before} and {after}"
+            );
+            !seen.is_empty()
+        }
+    }
+    fn spaces(rows: &[Vec<Value>]) -> Vec<i64> {
+        let space = |row: &Vec<Value>| match row[0] {
+            Value::Int64(space) => space,
+            ref other => panic!("{other:?}"),
+        };
+        rows.iter().map(space).collect()
+    }
+    /// The errors of losing against a change of rights or another thread that drops the view.
+    fn is_race(error: &Error) -> bool {
+        matches!(
+            error,
+            Error::RightsChanged(_)
+                | Error::TableNotFound(_)
+                | Error::TableIdNotFound(_)
+                | Error::StatementInvalidated(_)
+                | Error::SqlPlan(_)
+                | Error::SqlExec(_)
+                | Error::AccessDenied { .. }
+                | Error::TransactionsActive(_)
+                | Error::CdcInvalidSubscription(_)
+                | Error::CdcStaleGeneration(_)
+                | Error::CdcSlotNotFound(_)
+                | Error::CdcConsumerRaced { .. }
+                | Error::IngestTargetInvalid(_)
+                | Error::IngestConflict { .. }
+        )
+    }
+    #[track_caller]
+    fn or_race<T>(result: fdb::Result<T>) -> Option<T> {
+        match result {
+            Ok(value) => Some(value),
+            Err(error) if is_race(&error) => None,
+            Err(error) => panic!("{error:?}"),
+        }
+    }
+
+    let dir = test_dir("rights_race");
+    let cfg = DbConfig {
+        sync_on_commit: false,
+        ..Default::default()
+    };
+    let db = Arc::new(Database::open(&dir, cfg.clone()).unwrap());
+    let as_app = |db: &Arc<Database>| {
+        let mut session = SqlSession::new(Arc::clone(db));
+        session.set_user(Some("app")).unwrap();
+        session
+    };
+    SqlSession::new(Arc::clone(&db))
+        .execute_batch(
+            "CREATE TABLE t (space BIGINT NOT NULL, id BIGINT PRIMARY KEY, n BIGINT NOT NULL);
+             CREATE USER app; GRANT CREATE VIEW ON DATABASE TO app;
+             GRANT SELECT, INSERT ON t TO app WHERE space = 1;
+             INSERT INTO t VALUES (1, 1, 0), (2, 2, 0), (3, 3, 0);",
+        )
+        .unwrap();
+    as_app(&db)
+        .execute("CREATE VIEW plain AS SELECT space, id, n FROM t")
+        .unwrap();
+    let phase = Phase {
+        begun: AtomicU64::new(0),
+        returned: AtomicU64::new(0),
+    };
+    let stop = AtomicBool::new(false);
+    let counts = [const { AtomicUsize::new(0) }; 7];
+    let [created, reads, streams, changes, slots, builds, writes] = &counts;
+    let count = |counter: &AtomicUsize, seen: bool| {
+        counter.fetch_add(usize::from(seen), Ordering::Relaxed);
+    };
+    thread::scope(|scope| {
+        let (db, phase, stop, as_app) = (&db, &phase, &stop, &as_app);
+        let changer = scope.spawn(move || {
+            for i in 1..=CHANGES {
+                let change = match SPACES[i % SPACES.len()] {
+                    None => "REVOKE SELECT, INSERT ON t FROM app".to_string(),
+                    Some(space) => {
+                        format!("GRANT SELECT, INSERT ON t TO app WHERE space = {space}")
+                    }
+                };
+                phase.begun.store(i as u64, Ordering::SeqCst);
+                db.change_rights(&[change.as_str()]).unwrap();
+                phase.returned.store(i as u64, Ordering::SeqCst);
+                // Every view with other rights is gone or unreadable.
+                thread::sleep(Duration::from_millis([0, 10, 10, 60][i % 4]));
+            }
+        });
+        // Views of the user, and one of the host above them.
+        for (name, mode) in [
+            ("m", ""),
+            ("lazy", " REFRESH ASYNC"),
+            ("memory", " IN MEMORY"),
+        ] {
+            scope.spawn(move || {
+                let mut app = as_app(db);
+                let mut host = SqlSession::new(Arc::clone(db));
+                let sql = format!("CREATE MATERIALIZED VIEW {name}{mode} AS SELECT * FROM t");
+                let above = format!(
+                    "CREATE MATERIALIZED VIEW {name}_above{mode} AS SELECT space, id FROM {name}"
+                );
+                while !stop.load(Ordering::Acquire) {
+                    count(created, or_race(app.execute(&sql)).is_some());
+                    count(builds, or_race(host.execute(&above)).is_some());
+                    thread::sleep(Duration::from_millis(1));
+                }
+            });
+        }
+        for user in [true, false] {
+            scope.spawn(move || {
+                let mut session = match user {
+                    true => as_app(db),
+                    false => SqlSession::new(Arc::clone(db)),
+                };
+                while !stop.load(Ordering::Acquire) {
+                    for name in ["m", "lazy", "memory", "plain", "t", "m_above", "lazy_above"] {
+                        // The host reads all of the table.
+                        if name == "t" && !user {
+                            continue;
+                        }
+                        let sql = format!("SELECT space FROM {name}");
+                        let seen = phase.check(name, || match or_race(session.execute(&sql))? {
+                            SqlResult::Query { rows, .. } => Some(spaces(&rows)),
+                            other => panic!("{other:?}"),
+                        });
+                        count(reads, seen);
+                    }
+                }
+            });
+        }
+        // A stream sees what was allowed when it began, but nothing once a change has returned.
+        scope.spawn(move || {
+            let session = as_app(db);
+            while !stop.load(Ordering::Acquire) {
+                for name in ["m", "plain", "t"] {
+                    let start = phase.returned.load(Ordering::SeqCst);
+                    let sql = format!("SELECT space FROM {name}");
+                    let Some(mut stream) = or_race(session.execute_stream(&sql)) else {
+                        continue;
+                    };
+                    let begun = phase.begun.load(Ordering::SeqCst);
+                    if start % 2 == 0 {
+                        thread::sleep(Duration::from_millis(2));
+                    }
+                    let returned = phase.returned.load(Ordering::SeqCst);
+                    if let Some(Ok(_)) = stream.next() {
+                        assert!(returned <= begun, "a stream of {name} outlived a change");
+                        count(streams, true);
+                    }
+                }
+            }
+        });
+        // Changes of a view, by subscription and by slot.
+        let see = |batch: fdb::CdcBatch| {
+            let mut rows = Vec::new();
+            for entry in batch.entries {
+                if let CdcEntry::ViewZSetDelta { delta, .. } = entry {
+                    let cancelled = AtomicBool::new(false);
+                    let mut scan = delta.scan_all(&cancelled).unwrap();
+                    while let Some(batch) = scan.next_payload_batch().unwrap() {
+                        batch.append_rows(&mut rows).unwrap();
+                    }
+                }
+            }
+            spaces(&rows)
+        };
+        scope.spawn(move || {
+            while !stop.load(Ordering::Acquire) {
+                for name in ["m", "lazy", "memory"] {
+                    let Some(mut reader) = or_race(db.open_view_cdc_reader(name)) else {
+                        continue;
+                    };
+                    for _ in 0..20 {
+                        let mut ended = false;
+                        let seen = phase.check(name, || {
+                            let wait = Some(Duration::from_millis(5));
+                            let read = or_race(reader.next_batch_blocking(wait));
+                            ended = read.is_none();
+                            Some(see(read??))
+                        });
+                        count(changes, seen);
+                        if ended {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+        scope.spawn(move || {
+            let mut number = 0;
+            while !stop.load(Ordering::Acquire) {
+                for name in ["m", "lazy"] {
+                    number += 1;
+                    let slot = format!("slot_{number}");
+                    let created = or_race(db.create_view_cdc_slot_with_snapshot(&slot, name));
+                    let Some((created, snapshot)) = created else {
+                        continue;
+                    };
+                    let seen = phase.check(name, || {
+                        let mut rows = Vec::new();
+                        or_race(snapshot.scan(|batch| batch.append_rows(&mut rows)))?;
+                        Some(spaces(&rows))
+                    });
+                    count(slots, seen);
+                    let generation = created.generation;
+                    if or_race(db.complete_cdc_bootstrap(&slot, generation)).is_none() {
+                        continue;
+                    }
+                    let Some(mut reader) = or_race(db.open_cdc_slot(&slot)) else {
+                        continue;
+                    };
+                    for _ in 0..10 {
+                        let mut ended = false;
+                        phase.check(name, || {
+                            let wait = Some(Duration::from_millis(5));
+                            let read = or_race(reader.next_event_blocking(wait));
+                            ended = read.is_none();
+                            match read?? {
+                                CdcReadEvent::Batch(batch) => Some(see(batch)),
+                                CdcReadEvent::Progress { .. } => None,
+                            }
+                        });
+                        if ended {
+                            break;
+                        }
+                    }
+                    if number % 3 != 0 {
+                        or_race(db.drop_cdc_slot(&slot, generation));
+                    }
+                }
+            }
+        });
+        // The host changes rows of both spaces. The user writes through a view.
+        scope.spawn(move || {
+            let mut host = SqlSession::new(Arc::clone(db));
+            let mut id = 100;
+            while !stop.load(Ordering::Acquire) {
+                id += 1;
+                let space = 1 + id % 2;
+                let old = id - 50;
+                for sql in [
+                    format!("INSERT INTO t VALUES ({space}, {id}, 0)"),
+                    format!("DELETE FROM t WHERE id = {old}"),
+                ] {
+                    or_race(host.execute(&sql));
+                }
+                if id % 64 == 0 {
+                    db.checkpoint().unwrap();
+                }
+                thread::sleep(Duration::from_millis(1));
+            }
+        });
+        scope.spawn(move || {
+            let mut app = as_app(db);
+            let mut id = 1_000_000;
+            while !stop.load(Ordering::Acquire) {
+                id += 1;
+                let space = 1 + id % 2;
+                let seen = phase.check("a write", || {
+                    let target = or_race(app.ingest_target("plain"))?;
+                    let row = vec![Value::Int64(space), Value::Int64(id), Value::Int64(0)];
+                    let rows = rows_to_record_batch(target.schema(), &[row]).unwrap();
+                    let weights = arrow_array::Int64Array::from(vec![1]);
+                    let rows = ExecBatch::with_weights(rows, weights).unwrap();
+                    or_race(app.apply_zset(&[IngestDelta { target, rows }]))?;
+                    Some(vec![space])
+                });
+                count(writes, seen);
+            }
+        });
+        let changed = changer.join();
+        stop.store(true, Ordering::Release);
+        changed.unwrap();
+    });
+    let counts = counts.each_ref().map(|c| c.load(Ordering::Relaxed));
+    println!("created, reads, streams, changes, slots, above, writes: {counts:?}");
+    assert!(counts.iter().all(|&count| count > 0), "{counts:?}");
+
+    // What is left has the rights of now, and so it has after a restart.
+    let mut host = SqlSession::new(Arc::clone(&db));
+    let allowed = SPACES[CHANGES % SPACES.len()].unwrap();
+    let truth = format!("SELECT id FROM t WHERE space = {allowed} ORDER BY id");
+    let truth = query(&mut host, &truth);
+    let check = |db: &Arc<Database>| {
+        let mut host = SqlSession::new(Arc::clone(db));
+        for name in db.list_views() {
+            let now = db.latest_commit_ts();
+            assert!(db.wait_for_view_commit_ts(&name, now, None).unwrap());
+            let sql = format!("SELECT id FROM {name} ORDER BY id");
+            assert_eq!(query(&mut host, &sql), truth, "{name}");
+        }
+        assert_eq!(query(&mut host, "SELECT id FROM plain ORDER BY id"), truth);
+        let views = db.list_views();
+        for slot in db.list_cdc_slots() {
+            let CdcSubscription::View { view_id, .. } = slot.subscription else {
+                panic!("{slot:?}")
+            };
+            let mut views = views.iter().map(|name| db.get_view(name).unwrap());
+            assert!(views.any(|view| view.view_id() == view_id), "{slot:?}");
+        }
+    };
+    check(&db);
+    drop(host);
+    drop(Arc::into_inner(db).unwrap());
+    let db = Arc::new(Database::open(&dir, cfg).unwrap());
+    check(&db);
+    drop(db);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// The first materialized views of a database share the creation of their directory.
+#[test]
+fn the_first_views_can_be_created_at_the_same_time() {
+    for round in 0..20 {
+        let dir = test_dir("first_views");
+        let db = Arc::new(Database::open(&dir, DbConfig::default()).unwrap());
+        fdb::SqlSession::new(Arc::clone(&db))
+            .execute("CREATE TABLE t (a BIGINT)")
+            .unwrap();
+        let start = std::sync::Barrier::new(4);
+        thread::scope(|scope| {
+            for i in 0..4 {
+                let (db, start) = (&db, &start);
+                scope.spawn(move || {
+                    let mut session = fdb::SqlSession::new(Arc::clone(db));
+                    start.wait();
+                    let sql = format!("CREATE MATERIALIZED VIEW m{i} AS SELECT a FROM t");
+                    let created = session.execute(&sql);
+                    created.unwrap_or_else(|e| panic!("round {round}: {e}"));
+                });
+            }
+        });
+        drop(db);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}

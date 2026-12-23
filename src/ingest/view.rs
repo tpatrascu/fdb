@@ -47,13 +47,11 @@ pub(super) struct ViewTarget {
     bare: Vec<Option<usize>>,
     key: Option<ViewKey>,
     /// Set if the target belongs to a user. The last level is then what the user reads.
-    pub(super) right: Option<TargetRight>,
-}
-
-#[derive(Debug)]
-pub(super) struct TargetRight {
-    pub(super) stamp: RightsStamp,
-    pub(super) policy: Arc<WritePolicy>,
+    pub(super) user: Option<RightsStamp>,
+    /// What the user and the creators of the views may write. `None` without either.
+    pub(super) policy: Option<Arc<WritePolicy>>,
+    /// The version of the rights in `policy`.
+    rights: u64,
 }
 
 /// A unique index that identifies the stored row behind a row of the view.
@@ -67,7 +65,7 @@ struct ViewKey {
 #[derive(Debug)]
 struct Level {
     name: String,
-    /// `None` for the right of a user.
+    /// `None` for the right of a user or a creator.
     identity: Option<ViewIdentity>,
     filter: Option<VecExpr>,
     outputs: Vec<(VecExpr, DataType)>,
@@ -81,8 +79,10 @@ impl PartialEq for ViewTarget {
             let levels = target.levels.iter();
             levels.map(|level| level.identity.clone()).collect()
         };
-        let stamp = |target: &Self| target.right.as_ref().map(|right| right.stamp);
-        identities(self) == identities(other) && stamp(self) == stamp(other)
+        let rights = |target: &Self| target.policy.as_ref().map(|_| target.rights);
+        identities(self) == identities(other)
+            && self.user == other.user
+            && rights(self) == rights(other)
     }
 }
 
@@ -103,6 +103,11 @@ impl ViewTarget {
         name: &str,
         access: Option<&WriteAccess>,
     ) -> Result<Option<ResolvedView>> {
+        // Before the rights are used, so that a change in between is noticed.
+        let rights = match access {
+            Some(access) => access.stamp.version,
+            None => db.rights().version(),
+        };
         let resolve = || resolve_view_chain(db, name, access);
         let chain = crate::stack::preparing(db.memory_manager(), resolve);
         let chain = chain.map_err(|err| match err {
@@ -179,10 +184,9 @@ impl ViewTarget {
                 writable,
                 bare,
                 key,
-                right: access.zip(policy).map(|(access, policy)| TargetRight {
-                    stamp: access.stamp,
-                    policy: Arc::new(policy),
-                }),
+                user: access.map(|access| access.stamp),
+                policy: policy.map(Arc::new),
+                rights,
             },
             columns: Arc::new(ArrowSchema::new(shown)),
             table,
@@ -190,10 +194,13 @@ impl ViewTarget {
         }))
     }
 
-    /// Fail if a view of the chain is not the one the target was resolved from.
+    /// Fail if a view of the chain is not the one the target was resolved from, or if rights that
+    /// it depends on may have changed.
     pub(super) fn check(&self, db: &Database) -> Result<()> {
+        if self.policy.is_some() && self.rights != db.rights().version() {
+            return Err(Error::IngestTargetInvalid("the rights changed".into()));
+        }
         for level in &self.levels {
-            // The rights are compared with those of the call, see `apply.rs`.
             let Some(identity) = &level.identity else {
                 continue;
             };
@@ -352,7 +359,7 @@ pub(super) fn translate(
     // Insertions that belong to a conflicting retraction. One edit is reported once.
     let mut skipped = vec![false; new.len()];
     let mut located = Located::default();
-    let policy = view.right.as_ref().map(|right| right.policy.as_ref());
+    let policy = view.policy.as_deref();
     #[cfg(test)]
     let policy = policy.filter(|_| !tests::UNCHECKED.get());
     // Missing rights are reported before anything is read.
@@ -530,7 +537,7 @@ pub(super) fn translate(
 /// The error for an inserted row that the table cannot store. A user only learns about columns of
 /// the target.
 fn invalid(table: &TableDelta, view: &ViewTarget, err: Error) -> Error {
-    let Some(right) = &view.right else {
+    let (Some(_), Some(policy)) = (view.user, &view.policy) else {
         return err;
     };
     let Error::NotNullViolation { column } = &err else {
@@ -543,7 +550,7 @@ fn invalid(table: &TableDelta, view: &ViewTarget, err: Error) -> Error {
         Some(shown) => Error::NotNullViolation {
             column: table.shown_columns.field(shown).name().clone(),
         },
-        None => right.policy.denied(Action::Insert),
+        None => policy.denied(Action::Insert),
     }
 }
 
@@ -575,11 +582,13 @@ fn check_image(
     image: Image<'_>,
 ) -> Result<()> {
     let image = image.map_err(|level| match table.policy() {
-        // The user could not read its own row.
+        // The user, or the creator of a view, could not read its own row.
         Some(policy) if level.identity.is_none() => policy.denied(action),
         // The view can be a hidden one below the target.
-        Some(_) => table.rejected("the filter of a view excludes an inserted row"),
-        None => table.rejected(format!(
+        _ if table.user_view().is_some() => {
+            table.rejected("the filter of a view excludes an inserted row")
+        }
+        _ => table.rejected(format!(
             "the filter of view '{}' excludes an inserted row",
             level.name
         )),

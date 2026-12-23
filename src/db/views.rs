@@ -3,7 +3,8 @@ use crate::dbsp::checkpoint::{ViewCapture, ViewStore};
 use crate::dbsp::usage::ViewUsage;
 use crate::dbsp::view::{InMemoryPool, ParkedAsyncWorker};
 use crate::exec::IN_MEMORY_VIEW_LIMIT_RANGE;
-use crate::page::meta::{RequestedStorage, ViewStorage, ViewTableBinding};
+use crate::page::meta::{RequestedStorage, ViewCreator, ViewStorage, ViewTableBinding};
+use crate::rights::ViewSources;
 
 /// The store of a view that is not registered yet. Its files go with it unless it is kept.
 struct DraftStore {
@@ -44,6 +45,15 @@ impl Drop for DraftStore {
     }
 }
 
+/// The tables and views that a materialized view names.
+fn view_sources(view: &MaterializedView) -> ViewSources {
+    ViewSources::new(view.table_bindings(), view.source_view_ids())
+}
+
+fn entry_sources(entry: &ViewCatalogEntry) -> ViewSources {
+    ViewSources::new(&entry.table_bindings, &entry.source_view_ids)
+}
+
 impl Database {
     pub fn get_view(&self, name: &str) -> Option<Arc<MaterializedView>> {
         self.views.get_view(name)
@@ -71,7 +81,12 @@ impl Database {
     /// another materialized view depends on it. Stops and joins any background `Async` worker
     /// outside DDL and registry locks.
     pub fn drop_view(&self, name: &str) -> Result<bool> {
-        let dropped = match self.view_dropper.begin(name)? {
+        self.drop_view_if(name, None)
+    }
+
+    /// [`Self::drop_view`], which fails if `name` is not the view `expected`.
+    pub(crate) fn drop_view_if(&self, name: &str, expected: Option<ViewId>) -> Result<bool> {
+        let dropped = match self.view_dropper.begin_if(name, expected)? {
             Some(pending) => self.view_dropper.finish(pending)?,
             None => false,
         };
@@ -388,6 +403,7 @@ impl Database {
             graph,
             tables: table_stamps,
             views: view_stamps,
+            creator,
         } = plan;
         let ViewOptions {
             refresh_mode,
@@ -457,6 +473,7 @@ impl Database {
                 &circuit,
                 table_bindings.clone(),
                 &view_stamps,
+                creator,
             )?;
             // Checking the stored form lowered another circuit.
             #[cfg(test)]
@@ -499,7 +516,7 @@ impl Database {
                             seed_ts,
                             stats,
                         );
-                        self.publish_view(&view, draft.zip(store), None)?;
+                        self.publish_view(&view, creator, draft.zip(store), None)?;
                         return Ok(view);
                     }
                     Err(err) => return Err(err),
@@ -680,7 +697,7 @@ impl Database {
                         Arc::clone(&self.spill_mgr),
                         Arc::clone(&self.commit_ddl_gate),
                     )?;
-                    self.publish_view(&view, draft.zip(store), Some(worker))?;
+                    self.publish_view(&view, creator, draft.zip(store), Some(worker))?;
                     return Ok(view);
                 }
 
@@ -783,7 +800,7 @@ impl Database {
                     seeded_at,
                     stats,
                 );
-                self.publish_view(&view, draft.zip(store), None)?;
+                self.publish_view(&view, creator, draft.zip(store), None)?;
                 return Ok(view);
             }
         }
@@ -800,6 +817,7 @@ impl Database {
         circuit: &DbspCircuit,
         table_bindings: Vec<ViewTableBinding>,
         views: &BTreeMap<ViewId, u64>,
+        creator: Option<ViewCreator>,
     ) -> Result<DurableDraft> {
         let mut entry = self.draft_view_entry(
             self.allocate_view_id()?,
@@ -812,7 +830,10 @@ impl Database {
         )?;
         // Plan the stored form as a reopen would, and refuse a view it could not bring back.
         let layout = circuit.describe_layout(graph)?;
-        if self.plan_saved_view(&entry)?.layout != layout {
+        let saved = self.plan_saved_view(&entry, creator.map(|creator| creator.user));
+        // Bound with the rights of now, so with others it is a different view.
+        self.check_view_creator(&entry_sources(&entry), name, creator)?;
+        if saved?.layout != layout {
             return Err(Error::SqlPlan(format!(
                 "materialized view '{name}' cannot be reloaded from its definition"
             )));
@@ -821,6 +842,7 @@ impl Database {
         // Find out that the catalog page is full before the scan rather than after it.
         self.view_dropper.writer.page(&CatalogChange {
             added_view: Some(&entry),
+            view_creator: creator,
             view_ttl: Some((entry.view_id, options.ttl_secs)),
             ..CatalogChange::default()
         })?;
@@ -836,11 +858,12 @@ impl Database {
     fn publish_view(
         &self,
         view: &Arc<MaterializedView>,
+        creator: Option<ViewCreator>,
         draft: Option<(DurableDraft, DraftStore)>,
         worker: Option<ParkedAsyncWorker>,
     ) -> Result<()> {
         let Some((DurableDraft { entry, .. }, store)) = draft else {
-            return self.publish_in_memory_view(view, worker);
+            return self.publish_in_memory_view(view, creator, worker);
         };
         let id = view.view_id();
         let seeded_at = view.applied_commit_ts();
@@ -881,11 +904,13 @@ impl Database {
             return Err(err);
         }
         let _persist = self.catalog_persist_lock.lock().unwrap();
-        let logged = self.views.register_with(Arc::clone(view), || {
+        let allowed = self.check_view_creator(&view_sources(view), view.name(), creator);
+        let register = || {
             let ttl_secs = view.usage().ttl_secs();
             let writer = &self.view_dropper.writer;
             let image = writer.page(&CatalogChange {
                 added_view: Some(&entry),
+                view_creator: creator,
                 view_ttl: Some((id, ttl_secs)),
                 ..CatalogChange::default()
             })?;
@@ -895,8 +920,12 @@ impl Database {
             if let Some(secs) = ttl_secs {
                 cat.view_ttl.insert(id, secs);
             }
+            if let Some(creator) = creator {
+                cat.view_creators.insert(id, creator);
+            }
             Ok((image, lsn))
-        });
+        };
+        let logged = allowed.and_then(|()| self.views.register_with(Arc::clone(view), register));
         drop(publish);
         let (image, lsn) = match logged {
             Ok(logged) => logged,
@@ -923,6 +952,7 @@ impl Database {
     fn publish_in_memory_view(
         &self,
         view: &Arc<MaterializedView>,
+        creator: Option<ViewCreator>,
         worker: Option<ParkedAsyncWorker>,
     ) -> Result<()> {
         let id = view.view_id();
@@ -936,7 +966,14 @@ impl Database {
             if self.table_exists(view.name()) {
                 return Err(table_has_name(view.name()));
             }
-            self.views.register(Arc::clone(view))?;
+            self.check_view_creator(&view_sources(view), view.name(), creator)?;
+            self.views.register_with(Arc::clone(view), || {
+                if let Some(creator) = creator {
+                    let mut cat = self.catalog.write().unwrap();
+                    cat.view_creators.insert(id, creator);
+                }
+                Ok(())
+            })?;
         }
         let tables = self
             .views

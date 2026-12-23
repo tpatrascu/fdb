@@ -9,7 +9,8 @@ use crate::dbsp::ops::SpineFactory;
 use crate::dbsp::view::{MaterializedView, storage_line};
 use crate::error::{Error, Result};
 use crate::exec::AtomicExecutionStats;
-use crate::page::meta::{ViewOptions, ViewRefreshMode};
+use crate::page::meta::{ViewCreator, ViewOptions, ViewRefreshMode};
+use crate::rights::{Caller, ViewSources};
 use crate::sql::binder::BoundQuery;
 use crate::sql::ir::lower::lower_query;
 use crate::sql::ir::{PlanGraph, RelNode};
@@ -29,6 +30,8 @@ pub(crate) struct BoundViewPlan {
     pub graph: PlanGraph,
     pub tables: BTreeMap<TableId, u32>,
     pub views: BTreeMap<ViewId, u64>,
+    /// The user who creates the view, and the rights in `graph`. `None` for the host.
+    pub creator: Option<ViewCreator>,
 }
 
 impl BoundViewPlan {
@@ -119,14 +122,17 @@ impl BoundViewPlan {
             graph,
             tables,
             views,
+            creator: None,
         })
     }
 }
 
 /// Compile, validate, seed, and register a SQL `CREATE MATERIALIZED VIEW` using the unified
-/// `PlanGraph -> DbspCircuit` engine.
-pub fn create_dbsp_materialized_view(
+/// `PlanGraph -> DbspCircuit` engine. `query` must be bound with the rights of `caller`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn create_dbsp_materialized_view(
     db: &Database,
+    caller: Option<Caller<'_>>,
     name: &str,
     sql_definition: String,
     query: &BoundQuery,
@@ -134,7 +140,11 @@ pub fn create_dbsp_materialized_view(
     if_not_exists: bool,
     stats: Option<&AtomicExecutionStats>,
 ) -> Result<()> {
-    let plan = BoundViewPlan::bind(db, query, options)?;
+    let mut plan = BoundViewPlan::bind(db, query, options)?;
+    plan.creator = caller.map(|caller| {
+        let sources = ViewSources::of(plan.tables.keys(), plan.views.keys());
+        (caller.rights).view_creator(db, caller.user, &sources)
+    });
     let _ = db.create_materialized_view_from_graph(
         name,
         sql_definition,

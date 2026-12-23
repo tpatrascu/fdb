@@ -15,6 +15,15 @@ fn mir_expr_reject_params(expr: &MirExpr) -> Result<()> {
     Ok(())
 }
 
+/// The kind of an operator without its contents. These can include the conditions of a right, which
+/// the user who creates the view must not see in an error.
+pub(super) fn operator_name(node: &RelNode) -> String {
+    let mut name = format!("{node:?}");
+    let end = name.find(|c: char| !c.is_alphanumeric());
+    name.truncate(end.unwrap_or(name.len()));
+    name
+}
+
 pub(super) fn eval_const_nonneg_usize(
     expr: &MirExpr,
     cols: &[crate::sql::ir::ColInfo],
@@ -108,7 +117,8 @@ pub fn validate_dbsp_plan<C: CircuitCatalog + ?Sized>(
                                 } if !branch.dependent_set.contains(right) => {}
                                 other => {
                                     return Err(Error::ViewNotIncremental(format!(
-                                        "unsupported operator on recursive feedback path: {other:?}"
+                                        "unsupported operator on recursive feedback path: {}",
+                                        operator_name(other)
                                     )));
                                 }
                             }

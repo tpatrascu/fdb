@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::ingest::RelationId;
-use crate::rights::RightsStore;
+use crate::rights::{RightsStore, rights_changed};
 use crate::types::UserId;
 
 impl Database {
@@ -54,6 +54,14 @@ impl Database {
             Some(view) => view.creator,
             None => catalog.view_creators.get(&id).map(|creator| creator.user),
         }
+    }
+
+    /// Fail if a revoked right ended this registration of a materialized view.
+    pub(crate) fn check_view_not_revoked(&self, name: &str, registration_id: u64) -> Result<()> {
+        if self.views.was_revoked(registration_id) {
+            return Err(rights_changed(name));
+        }
+        Ok(())
     }
 
     /// The highest ID of a user, dropped or not, that the catalog mentions. 0 if there is none.

@@ -293,6 +293,8 @@ impl SqlSession {
     ) -> Result<PreparedStatement> {
         let rights = self.rights()?;
         let caller = rights.as_ref().map(caller);
+        // Before views are bound with them, so that a change in between is noticed.
+        let version = self.db.rights().version();
         let catalog = temp_store::SessionCatalog {
             db: &self.db,
             temp: self.visible_temp().map(Arc::as_ref),
@@ -332,6 +334,9 @@ impl SqlSession {
         }
         statement.database = Some(Arc::downgrade(&self.db));
         statement.rights = caller.map(|caller| caller.stamp());
+        let mut views = statement.ordinary_stamps.iter().map(|(_, id)| *id);
+        statement.creators =
+            (caller.is_none() && self.db.views_have_creators(&mut views)).then_some(version);
         statement.plan_settings_stamp = self.settings.plan_settings_stamp();
         Ok(statement)
     }
@@ -356,6 +361,7 @@ impl SqlSession {
             stmt.index_stamps.clone(),
         );
         stamps.rights = stmt.rights;
+        stamps.creators = stmt.creators;
         stamps
     }
 
@@ -367,6 +373,11 @@ impl SqlSession {
         // First, because the plan may contain what somebody else must not see.
         if stmt.rights != caller.map(|caller| caller.stamp()) {
             return Err(Error::RightsChanged("the prepared statement".into()));
+        }
+        if (stmt.creators).is_some_and(|version| version != self.db.rights().version()) {
+            return Err(Error::RightsChanged(
+                "a view in the prepared statement".into(),
+            ));
         }
         if stmt
             .database
@@ -519,7 +530,21 @@ impl SqlSession {
         if self.active_txn.is_none() && self.temp.as_ref().is_some_and(|s| s.is_empty()) {
             self.temp = None;
         }
+        // Rows that were read before a right was revoked are not returned after that. A write that
+        // is running finishes.
+        if result.is_ok() && stmt.plan.is_query() {
+            self.check_still_readable(stmt)?;
+        }
         result
+    }
+
+    fn check_still_readable(&self, stmt: &PreparedStatement) -> Result<()> {
+        let version = stmt.rights.map(|stamp| stamp.version).or(stmt.creators);
+        if version.is_some_and(|version| version != self.db.rights().version()) {
+            return Err(Error::RightsChanged("the statement".into()));
+        }
+        let mut views = stmt.view_stamps.iter();
+        views.try_for_each(|(name, id)| self.db.check_view_not_revoked(name, *id))
     }
 
     /// Execute a previously prepared read-only statement as a lazy vectorized [`SqlBatchStream`].

@@ -3,6 +3,8 @@
 //! Every row the statement will handle is collected before the first write, so neither a check
 //! nor a trigger condition can depend on what the statement itself has written, and a statement
 //! that reads its own target ends.
+use std::sync::Arc;
+
 use super::executor::{
     build_insert_row, eval_returning_row, execute_write_plan, finish_dml_result,
     run_pipeline_to_rows,
@@ -73,15 +75,14 @@ pub(super) fn execute_view_write(
                 event: write.event,
                 memory,
             };
-            execute_write_plan(
-                db,
-                txn,
-                settings,
-                plan,
-                params,
-                last_stats,
-                Some(&mut guard),
-            )
+            let mut run = |txn: &mut OwnedTransaction| {
+                let guard = Some(&mut guard);
+                execute_write_plan(db, txn, settings, plan, params, last_stats, guard)
+            };
+            match &write.policies {
+                Some(policies) => txn.with_policies(Some(Arc::clone(policies)), run),
+                None => run(txn),
+            }
         }
         ViewRoutePlan::Trigger(trigger) => {
             fire_trigger(db, txn, settings, trigger, params, last_stats, memory)
@@ -219,15 +220,11 @@ fn fire_trigger(
             };
             let mut stats = ExecutionStats::default();
             // The image takes the place of the statement parameters, see `BoundExpr::Transition`.
-            execute_write_plan(
-                db,
-                txn,
-                settings,
-                action,
-                &image,
-                &mut stats,
-                Some(&mut guard),
-            )?;
+            // A trigger belongs to the host, whoever fires it.
+            txn.with_policies(None, |txn| {
+                let guard = Some(&mut guard);
+                execute_write_plan(db, txn, settings, action, &image, &mut stats, guard)
+            })?;
             last_stats.absorb(&stats);
         }
         fired += 1;

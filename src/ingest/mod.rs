@@ -87,7 +87,8 @@ impl Default for IngestConfig {
 ///
 /// A target from [`SqlSession::ingest_target`](crate::SqlSession::ingest_target) belongs to the
 /// user of the session. It contains only what this user reads, fails the same way for anybody else
-/// and becomes stale with every change of rights.
+/// and becomes stale with every change of rights. So does a target through a view that a user
+/// created, because the view writes with the rights of its creator.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IngestTarget {
     relation: String,
@@ -113,8 +114,7 @@ impl IngestTarget {
 
     /// The user that the target belongs to.
     fn stamp(&self) -> Option<RightsStamp> {
-        let right = self.view.as_ref()?.right.as_ref()?;
-        Some(right.stamp)
+        self.view.as_ref()?.user
     }
 
     /// The current schema and indexes of the table, if they are still those the target was

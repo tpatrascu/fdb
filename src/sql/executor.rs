@@ -1530,10 +1530,21 @@ fn execute_plan_inner(
         }
         PhysicalPlan::DropView { name, if_exists } => {
             ensure_no_open_txn(active_txn, "DROP VIEW")?;
+            // First, because the errors below tell what kind of relation it is.
+            let expected = match &caller {
+                Some(caller) => caller.droppable(db, name, "DROP VIEW")?,
+                None => None,
+            };
+            if caller.is_some() && expected.is_none() {
+                return missing_view("DROP VIEW", *if_exists, || {
+                    format!("view '{name}' not found")
+                });
+            }
             if catalog.table_exists(name) {
                 return Err(Error::SqlPlan(format!("'{name}' is not an ordinary view")));
             }
-            db.drop_ordinary_view(name, *if_exists)?;
+            db.drop_ordinary_view(name, expected, *if_exists)
+                .map_err(|err| used_view_error(db, caller, expected, err))?;
             Ok(SqlResult::CommandOk {
                 tag: "DROP VIEW".into(),
             })
@@ -1596,6 +1607,7 @@ fn execute_plan_inner(
             let view_stats = AtomicExecutionStats::default();
             create_dbsp_materialized_view(
                 db,
+                caller,
                 name,
                 sql_definition.clone(),
                 query,
@@ -1610,12 +1622,23 @@ fn execute_plan_inner(
         }
         PhysicalPlan::DropMaterializedView { name, if_exists } => {
             ensure_no_open_txn(active_txn, "DROP MATERIALIZED VIEW")?;
+            let expected = match &caller {
+                Some(caller) => caller.droppable(db, name, "DROP MATERIALIZED VIEW")?,
+                None => None,
+            };
+            if caller.is_some() && expected.is_none() {
+                return missing_view("DROP MATERIALIZED VIEW", *if_exists, || {
+                    format!("materialized view '{name}' not found")
+                });
+            }
             if catalog.table_exists(name) || db.ordinary_view_id(name).is_some() {
                 return Err(Error::SqlPlan(format!(
                     "'{name}' is not a materialized view"
                 )));
             }
-            let dropped = db.drop_view(name)?;
+            let dropped = db
+                .drop_view_if(name, expected)
+                .map_err(|err| used_view_error(db, caller, expected, err))?;
             if !dropped && !*if_exists {
                 return Err(Error::SqlPlan(format!(
                     "materialized view '{name}' not found"
@@ -2111,6 +2134,40 @@ fn ensure_no_open_txn(active_txn: &Option<OwnedTransaction>, op: &str) -> Result
     Ok(())
 }
 
+/// The result of dropping a view that does not exist for the user.
+fn missing_view(tag: &str, if_exists: bool, message: impl FnOnce() -> String) -> Result<SqlResult> {
+    if if_exists {
+        return Ok(SqlResult::CommandOk { tag: tag.into() });
+    }
+    Err(Error::SqlPlan(message()))
+}
+
+/// If a user cannot drop a view because others use it, name only those that the user can read.
+fn used_view_error(
+    db: &Database,
+    caller: Option<Caller<'_>>,
+    view: Option<ViewId>,
+    err: Error,
+) -> Error {
+    let (Some(caller), Some(id), Error::SqlExec(_)) = (caller, view, &err) else {
+        return err;
+    };
+    let above = db.views_over(id);
+    if above.is_empty() {
+        return err;
+    }
+    let names = above.into_iter().filter_map(|id| db.relation_name(id));
+    let mut names: Vec<_> = names.filter(|name| caller.can_read(db, name)).collect();
+    names.sort_unstable();
+    let names = match names.is_empty() {
+        true => String::new(),
+        false => format!(": {}", names.join(", ")),
+    };
+    Error::SqlExec(format!(
+        "the view cannot be dropped because other views read it{names}"
+    ))
+}
+
 /// The catalog stamps a prepared statement was planned against.
 ///
 /// [`crate::sql::SqlSession::execute_prepared`] checks these once, immediately before running
@@ -2128,6 +2185,8 @@ fn ensure_no_open_txn(active_txn: &Option<OwnedTransaction>, op: &str) -> Result
 pub struct PreparedStamps {
     /// The user and the version of the rights.
     pub(crate) rights: Option<RightsStamp>,
+    /// See [`PreparedStatement::creators`](crate::sql::planner::PreparedStatement).
+    pub(crate) creators: Option<u64>,
     schema: Vec<(TableId, u32)>,
     views: Vec<(String, u64)>,
     ordinary: Vec<(String, ViewId)>,
@@ -2145,6 +2204,7 @@ impl PreparedStamps {
     ) -> Self {
         Self {
             rights: None,
+            creators: None,
             schema,
             views,
             ordinary,
@@ -2161,12 +2221,11 @@ impl PreparedStamps {
 
 impl PreparedStamps {
     fn validate_rights(&self, db: &Database) -> Result<()> {
-        match self.rights {
-            Some(stamp) if stamp.version != db.rights().version() => {
-                Err(Error::RightsChanged("the stream".into()))
-            }
-            _ => Ok(()),
+        let version = self.rights.map(|stamp| stamp.version).or(self.creators);
+        if version.is_some_and(|version| version != db.rights().version()) {
+            return Err(Error::RightsChanged("the stream".into()));
         }
+        Ok(())
     }
 }
 
@@ -2229,9 +2288,12 @@ pub(crate) fn prepared_view(
     name: &str,
     registration_id: u64,
 ) -> Result<Arc<MaterializedView>> {
-    db.get_view(name)
-        .filter(|view| view.registration_id() == registration_id)
-        .ok_or_else(|| stale_view(name))
+    let view = db
+        .get_view(name)
+        .filter(|view| view.registration_id() == registration_id);
+    // Also if the view is still there: it is unreadable before it is dropped.
+    db.check_view_not_revoked(name, registration_id)?;
+    view.ok_or_else(|| stale_view(name))
 }
 
 pub(crate) fn stale_view(name: &str) -> Error {

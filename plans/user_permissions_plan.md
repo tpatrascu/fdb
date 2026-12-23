@@ -193,6 +193,9 @@ of the code: the check in `TxnState` must still refuse every forbidden write.
 
 ## 7. U5 — Views and revocation
 
+**Done.** Differences from these steps and what U6 should know are in the
+[results](user_permissions_results.md#14-u5--views-and-revocation).
+
 1. Allow `CREATE VIEW`, `CREATE MATERIALIZED VIEW` and dropping them by their creator.
    Store the creator.
 2. In `expand_view`, bind the definition with the current rights of its creator. Return

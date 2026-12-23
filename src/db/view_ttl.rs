@@ -276,6 +276,7 @@ impl Database {
                         one.discard();
                     }
                     uses.discard();
+                    self.check_view_not_revoked(name, *registration_id)?;
                     return Err(crate::sql::executor::stale_view(name));
                 }
             }

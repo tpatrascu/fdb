@@ -1,6 +1,8 @@
 use super::*;
 use crate::dbsp::view::MaterializedView;
-use crate::rights::{Caller, ReadAccess};
+use crate::ingest::RelationId;
+use crate::rights::{Caller, Creator, ReadAccess};
+use crate::types::UserId;
 
 /// Base table metadata a relation reference binds against.
 pub(crate) struct RelationTable {
@@ -27,8 +29,13 @@ pub(crate) trait RelationCatalog {
     fn view_boundaries(&self) -> bool {
         false
     }
-    /// How the user of a statement reads a relation, or an error if it may not. `None` without a
-    /// user, also while a definition is bound that runs with the rights of the host.
+    /// The registration of a materialized view that a name can refer to.
+    fn registered_view(&self, id: ViewId) -> Option<u64> {
+        let view = self.ordinary_database()?.view_by_id(id)?;
+        Some(view.registration_id())
+    }
+    /// How the user of a statement or the creator of a definition reads a relation, or an error if
+    /// it may not. `None` for the host.
     fn read_access(&self, _name: &str) -> Result<Option<ReadAccess>> {
         Ok(None)
     }
@@ -87,28 +94,47 @@ pub(crate) struct SavedCatalog<'a> {
     db: &'a Database,
     tables: &'a [ViewTableBinding],
     views: &'a [ViewId],
+    creator: Option<Creator>,
 }
 
 impl<'a> SavedCatalog<'a> {
-    pub(crate) fn new(db: &'a Database, entry: &'a ViewCatalogEntry) -> Self {
-        Self {
+    /// The view need not be in the catalog yet. Fails if `creator` no longer exists.
+    pub(crate) fn new(
+        db: &'a Database,
+        entry: &'a ViewCatalogEntry,
+        creator: Option<UserId>,
+    ) -> Result<Self> {
+        Ok(Self {
             db,
             tables: &entry.table_bindings,
             views: &entry.source_view_ids,
-        }
+            creator: Creator::of(db, creator, &entry.name)?,
+        })
     }
 
     /// The same for a registered view. An in-memory view has no catalog entry.
-    pub(super) fn of_view(db: &'a Database, view: &'a MaterializedView) -> Self {
-        Self {
+    pub(super) fn of_view(db: &'a Database, view: &'a MaterializedView) -> Result<Self> {
+        let creator = db.relation_creator(RelationId::View(view.view_id()));
+        Ok(Self {
             db,
             tables: view.table_bindings(),
             views: view.source_view_ids(),
-        }
+            creator: Creator::of(db, creator, view.name())?,
+        })
     }
 }
 
 impl RelationCatalog for SavedCatalog<'_> {
+    fn registered_view(&self, id: ViewId) -> Option<u64> {
+        let view = self.db.view_by_id(id)?;
+        Some(view.registration_id())
+    }
+
+    fn read_access(&self, name: &str) -> Result<Option<ReadAccess>> {
+        let read = |creator: &Creator| creator.read(self.db, name);
+        self.creator.as_ref().map(read).transpose()
+    }
+
     fn relation_table(&self, name: &str) -> Result<Option<RelationTable>> {
         let Some(mut table) = self.db.relation_table(name)? else {
             return Ok(None);

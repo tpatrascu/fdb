@@ -1,6 +1,6 @@
 use super::*;
 use crate::ingest::RelationId;
-use crate::rights::ReadAccess;
+use crate::rights::{ReadAccess, rights_changed};
 
 #[derive(Debug, Clone)]
 pub(super) enum CteEntry {
@@ -795,7 +795,14 @@ pub(super) fn bind_table_factor_query(
                         &mut ctx.expansion,
                     )
                     .map_err(|e| {
-                        if access.is_some() && !matches!(e, Error::MemoryLimitExceeded { .. }) {
+                        if access.is_some() && matches!(e, Error::RightsChanged(_)) {
+                            // The view that lost its right can be a hidden one below this one.
+                            return rights_changed(&tname);
+                        }
+                        if access.is_some()
+                            && !ctx.expansion.exceeded
+                            && !matches!(e, Error::MemoryLimitExceeded { .. })
+                        {
                             // It can name what the user does not see. Users only get to know
                             // that something is wrong with the schema.
                             return Error::InvalidSchema(format!("view '{tname}': {e}"));
@@ -939,9 +946,9 @@ fn restricted_relation(
     // The name was looked up twice.
     let same = match (&relation.source, access.relation) {
         (BoundSource::Table(table), RelationId::Table(id)) => *table == id,
-        (BoundSource::View { registration_id }, RelationId::View(id)) => (db.ordinary_database())
-            .and_then(|db| db.view_by_id(id))
-            .is_some_and(|view| view.registration_id() == *registration_id),
+        (BoundSource::View { registration_id }, RelationId::View(id)) => {
+            db.registered_view(id) == Some(*registration_id)
+        }
         (BoundSource::Derived(query), RelationId::View(id)) => {
             query.expanded_view.as_ref().is_some_and(|v| v.id == id)
         }

@@ -189,7 +189,12 @@ impl Database {
         let (view, one) = self.try_use_view(view_name).ok_or_else(invalid)?;
         one.finish(
             Self::require_durable(&view, "durable CDC slots")
-                .and_then(|()| self.with_slot_on(&view, name, predicate, f)),
+                .and_then(|()| self.with_slot_on(&view, name, predicate, f))
+                // Once the view is revoked, its output stops, which fails in several ways.
+                .map_err(|e| match view.check_not_revoked() {
+                    Err(revoked) if !matches!(e, Error::Io(_)) => revoked,
+                    _ => e,
+                }),
         )
     }
 

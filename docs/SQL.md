@@ -467,21 +467,33 @@ SHOW GRANTS [ON relation | FOR user];
 ```
 
 > [!IMPORTANT]
-> **A session has every right until the host calls [`SqlSession::set_user`](RUST_API.md#sessions-with-a-user).** With a user, SQL can only read so far, even with a right to write or to change the schema. [Z-sets](RUST_API.md#z-sets-of-a-user) can already write.
+> **A session has every right until the host calls [`SqlSession::set_user`](RUST_API.md#sessions-with-a-user).** With a user, SQL can so far only read and create views, even with a right to write or to create tables. [Z-sets](RUST_API.md#z-sets-of-a-user) can already write.
 
 A user stands for a program whose SQL the host runs, not for a person. `action` is `SELECT`, `INSERT`, `UPDATE` or `DELETE`, and `relation` is a permanent table, an ordinary view or a materialized view. Temporary tables are never meant, even if one has the same name.
 
-- **Users.** Names follow the rules for table names, in a namespace of their own. A new user has no rights. Dropping a user removes its rights, and a new user with the same name does not get them back.
+- **Users.** Names follow the rules for table names, in a namespace of their own. A new user has no rights. Dropping a user removes its rights and [its views](#views-of-a-user), and a new user with the same name does not get them back.
 - **One right per user, relation and action.** A later `GRANT` of the same action replaces its columns and its condition. Revoking a right that does not exist succeeds. `REVOKE` always removes the right to all columns.
 - **Columns.** `SELECT`, `INSERT` and `UPDATE` can be limited to columns. Without a list, the right covers all of them, also those added later.
 - **Condition.** It limits every action of the statement to rows for which it is `TRUE`. It is a Boolean expression on the columns of the relation, also those that the user may not read. **It must not be able to fail**, so only comparisons, `BETWEEN`, `IN` lists of literals, `LIKE` and `IS NULL` on columns and literals of matching types are allowed, combined with `AND`, `OR` and `NOT`. Arithmetic, casts, functions, subqueries and parameters are not. A string is not converted either: write `TIMESTAMP '2026-01-01 00:00:00'` instead of the string alone.
 - **Renamed and dropped relations.** A right follows a renamed relation. Its condition may keep using the old name. Dropping a relation removes the rights to it, and a new one of the same name starts without any. The rights to an in-memory view end when the database closes.
 - **When it applies.** A change is durable when the statement returns, also if `sync_on_commit` is off. The statements must run outside an explicit transaction, except for `SHOW`. [`Database::change_rights`](RUST_API.md#users-and-rights-rightsstorers) runs several of them as one change.
 - **Reading as a user.** Without a right, a relation does not exist for the user (`table 't' not found`). With other rights than `SELECT`, reading fails with `access denied`. Otherwise the relation has only the readable columns and rows. `SELECT *` leaves the others out, and naming one fails as if it did not exist. This also applies to `_row_id`, always.
-- **Views read with the rights of the host.** A user needs a right to the view, but not to what the view reads. Its definition runs in full before the conditions of the user, so **no expression in a statement can fail because of a hidden row**. This can cost time, see [Boundaries](SQL_INTERNALS.md#boundaries).
-- **Statements of a user.** Allowed are `SELECT` (without `INTO`), `BEGIN`, `COMMIT`, `ROLLBACK`, `SHOW TABLES`, `SHOW INDEXES` and `DESCRIBE`. Everything else fails with `access denied`, also `EXPLAIN` and `SET`. The three introspection statements only show what the user can read, and an index only if the user reads all its columns. Temporary tables of the session do not exist for users.
+- **Views run with the rights of whoever created them.** A user needs a right to the view, but not to what the view reads. The host has every right, for users see [Views of a user](#views-of-a-user). The definition of a view runs in full before the conditions of the user, so **no expression in a statement can fail because of a hidden row**. This can cost time, see [Boundaries](SQL_INTERNALS.md#boundaries).
+- **Statements of a user.** Allowed are `SELECT` (without `INTO`), `BEGIN`, `COMMIT`, `ROLLBACK`, `SHOW TABLES`, `SHOW INDEXES`, `DESCRIBE`, and `CREATE` and `DROP` of [views](#views-of-a-user). Everything else fails with `access denied`, also `EXPLAIN` and `SET`. The three introspection statements only show what the user can read, and an index only if the user reads all its columns. Temporary tables of the session do not exist for users.
 - **`SHOW USERS`:** Returns `(user_name VARCHAR)`, ordered by name.
 - **`SHOW GRANTS`:** Returns `(user_name VARCHAR, action VARCHAR, relation_name VARCHAR, columns VARCHAR, condition VARCHAR, problem VARCHAR)`, ordered by user and relation. `relation_name` is `NULL` for the database, and `columns` is `NULL` for all columns. **If `problem` is not `NULL`, the right grants nothing.** The stored right is then damaged, or its condition can no longer be bound. Run the `GRANT` again.
+
+##### Views of a user
+
+With the right `CREATE VIEW`, a user can create ordinary and materialized views over everything that it reads. It has all rights to them and is the only user who can drop them. The host can too.
+
+- **A view reads and writes with the rights that its creator has now,** whoever uses it. To let somebody else use it, the host grants a right to the view. That can limit columns and rows further, but it never adds what the creator lacks. This also applies to the host: a write through the view fails with `access denied` if the creator could not make it. The statements of an `INSTEAD OF` trigger belong to the host and have no limits.
+- **An ordinary view follows every change of rights.** It fails with [`RightsChanged`](ERRORS.md) as long as its creator lacks a right that the view needs. It also does if the view uses `SELECT *` and the creator now reads other columns than before. It works again once the rights are back.
+- **A materialized view is dropped if a `SELECT` right that it was built with changes,** because it contains rows that the creator could read before. Its columns and its condition count, a larger right too. Durable slots of the view and all materialized views above it go with it, also those of the host. **Nobody can read it anymore when `GRANT` or `REVOKE` returns.** Prepared statements, streams, slots and waiting readers then fail with `RightsChanged`. A crash changes nothing about this: the rights are compared again before the database opens.
+- **Losing the right `CREATE VIEW`** has no effect on existing views.
+- **`DROP USER` drops the views of the user.** If somebody else has a view that reads one of them, it fails, names both views and changes nothing. Several users can be dropped in [one change](RUST_API.md#users-and-rights-rightsstorers).
+- **Error messages do not name hidden relations.** If a view cannot be dropped because others read it, only those are named that the user can read. **A name that is taken by a hidden relation cannot be hidden:** creating a view of that name fails.
+- **Users cannot create triggers or use `ALTER MATERIALIZED VIEW`.**
 
 #### Introspection, Session Settings & Maintenance
 

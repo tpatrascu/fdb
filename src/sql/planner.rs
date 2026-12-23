@@ -28,7 +28,7 @@ use crate::exec::vec_expr::VecExpr;
 use crate::page::meta::{
     OrdinaryViewEntry, RequestedStorage, TriggerEvent, ViewOptions, ViewRefreshMode, ViewTrigger,
 };
-use crate::rights::{RightsStamp, RightsStatement};
+use crate::rights::{RightsStamp, RightsStatement, WritePolicies};
 use crate::sql::binder::{
     AggKind, BoundAlterDatabaseCdc, BoundConflictTarget, BoundDelete, BoundInsert,
     BoundInsertSource, BoundMerge, BoundOnConflict, BoundQuery, BoundRelation,
@@ -76,6 +76,10 @@ pub struct PreparedStatement {
     pub(crate) database: Option<Weak<Database>>,
     /// The user that the statement was prepared for, `None` for the host.
     pub(crate) rights: Option<RightsStamp>,
+    /// The version of the rights if the statement of the host uses a view that a user created,
+    /// which runs with the rights of this user. Materialized views are not included: they are
+    /// dropped if rights that they depend on change.
+    pub(crate) creators: Option<u64>,
 }
 
 impl PreparedStatement {
@@ -108,6 +112,11 @@ impl PhysicalPlan {
         )
     }
 
+    /// Whether this only reads tables and views.
+    pub(crate) fn is_query(&self) -> bool {
+        matches!(self, Self::PointGet { .. } | Self::Query { .. })
+    }
+
     /// The `(name, is_index)` pairs this plan resolves at execution time.
     pub(crate) fn resolved_names(&self) -> Vec<(&str, bool)> {
         match self {
@@ -137,6 +146,8 @@ impl PhysicalPlan {
 pub struct ViewWritePlan {
     pub view: String,
     pub event: TriggerEvent,
+    /// What the creators of the views may write to the table of an automatic write.
+    pub(crate) policies: Option<Arc<WritePolicies>>,
     pub route: ViewRoutePlan,
 }
 
@@ -497,6 +508,7 @@ pub(crate) fn plan_statement_with_mode(
         plan_settings_stamp: 0,
         database: None,
         rights: None,
+        creators: None,
         session_id: None,
         temp_schema_stamps: vec![],
         temp_index_stamps: vec![],
@@ -3957,6 +3969,7 @@ fn plan_view_write(
     Ok(PhysicalPlan::ViewWrite(Box::new(ViewWritePlan {
         view: write.view,
         event: write.event,
+        policies: write.policies,
         route,
     })))
 }

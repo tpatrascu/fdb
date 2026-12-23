@@ -71,6 +71,19 @@ impl ErrorScope<'_> {
                 len: *len,
                 max: *max,
             },
+            // Only `CREATE MATERIALIZED VIEW` fails like this. The reason is about the kinds of
+            // operators, and contains no name or value that is not in the statement.
+            Error::ViewNotIncremental(reason) => Error::ViewNotIncremental(reason.clone()),
+            // The view that the statement creates, and what the user itself reads.
+            Error::ViewMemoryExceeded {
+                view,
+                requested,
+                limit,
+            } => Error::ViewMemoryExceeded {
+                view: view.clone(),
+                requested: *requested,
+                limit: *limit,
+            },
             Error::Cancelled => Error::Cancelled,
             Error::Withheld => Error::Withheld,
 
@@ -158,11 +171,9 @@ impl ErrorScope<'_> {
             // The column may be hidden, and nothing here says which table it belongs to. U6 decides
             // while it checks the row.
             Error::NotNullViolation { .. } | Error::TypeMismatch { .. } => Error::Withheld,
-            // Can name anything, or show how much hidden data there is. U5 to U7 let through what
+            // Can name anything, or show how much hidden data there is. U6 and U7 let through what
             // their statements need.
             Error::TransactionsActive(_)
-            | Error::ViewNotIncremental(_)
-            | Error::ViewMemoryExceeded { .. }
             | Error::ViewEvicted { .. }
             | Error::LateEvent { .. }
             | Error::ReplicatedTableReadOnly { .. }
@@ -318,8 +329,8 @@ mod tests {
             Error::CorruptWal { offset: NUMBER, reason: secret() };
         Error::MemoryLimitExceeded { .. } => Kept,
             Error::MemoryLimitExceeded { requested: 1, limit: 2 };
-        Error::ViewMemoryExceeded { .. } => Withheld,
-            Error::ViewMemoryExceeded { view: secret(), requested: 1, limit: 2 };
+        Error::ViewMemoryExceeded { .. } => Kept,
+            Error::ViewMemoryExceeded { view: "new".into(), requested: 1, limit: 2 };
         Error::ViewEvicted { .. } => Withheld,
             Error::ViewEvicted {
                 view: secret(),
@@ -391,7 +402,7 @@ mod tests {
                 count: NUMBER,
                 limit: 1,
             };
-        Error::ViewNotIncremental(_) => Withheld, Error::ViewNotIncremental(secret());
+        Error::ViewNotIncremental(_) => Kept, Error::ViewNotIncremental("a kind".into());
         Error::Cancelled => Kept, Error::Cancelled;
         Error::CommitOutcomeUnknown { .. } => Cleaned,
             Error::CommitOutcomeUnknown {

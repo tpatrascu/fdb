@@ -38,6 +38,7 @@ use crate::exec::spill::{
     ViewMemoryBudget, exec_batch_memory_bytes,
 };
 use crate::page::meta::{ViewRefreshMode, ViewStorage, ViewTableBinding};
+use crate::rights::rights_changed;
 use crate::sql::ir::PlanGraph;
 use crate::sql::types::ColumnMeta;
 use crate::types::{TableId, TxnId, Value, ViewId};
@@ -319,6 +320,8 @@ struct ViewCdcHubInner {
     /// Set once the async worker terminates with an error. Every subscriber drains its queue,
     /// then receives this error instead of blocking for events that will never arrive.
     terminal: Option<Arc<ViewTerminalError>>,
+    /// Set by [`MaterializedView::revoke`]. Unlike `terminal`, it comes before what is queued.
+    revoked: bool,
 }
 
 /// Fan-out publication hub for live [`CdcEntry::ViewZSetDelta`] subscribers attached to one
@@ -375,6 +378,7 @@ impl ViewCdcHub {
                 epoch: None,
                 pending_enrollments: 0,
                 terminal: None,
+                revoked: false,
             }),
             cv: Condvar::new(),
         }
@@ -512,7 +516,7 @@ impl ViewCdcHub {
         if let Some(epoch) = &guard.epoch {
             epoch.enqueue(commit_ts, txn_id, delta);
         }
-        if guard.closed || guard.subscribers.is_empty() {
+        if guard.closed || guard.revoked || guard.subscribers.is_empty() {
             return;
         }
         for sub in guard.subscribers.values_mut() {
@@ -554,6 +558,21 @@ impl ViewCdcHub {
         let mut guard = self.inner.lock().unwrap();
         guard.closed = true;
         self.cv.notify_all();
+    }
+
+    /// Fail all subscribers from now on, without what they have not read yet. Returns that, to be
+    /// dropped outside of all locks. A durable epoch goes on until its slots are dropped.
+    fn revoke(&self) -> Vec<(VecDeque<QueuedViewCdcItem>, Option<MemoryReservation>)> {
+        let mut guard = self.inner.lock().unwrap();
+        guard.revoked = true;
+        let subscribers = guard.subscribers.values_mut();
+        let queued = subscribers.map(|sub| {
+            sub.queued_bytes = 0;
+            (std::mem::take(&mut sub.queue), sub.ring_res.take())
+        });
+        let queued = queued.collect();
+        self.cv.notify_all();
+        queued
     }
 
     /// Total `ViewCdc` reservation bytes held by active subscriber rings on this view.
@@ -664,6 +683,9 @@ impl ViewCdcSubscription {
             .subscribers
             .get(&self.sub_id)
             .ok_or_else(|| Error::SqlPlan("stale upstream materialized view".into()))?;
+        if hub.revoked {
+            return Err(rights_changed(&self.view_name));
+        }
         if sub.expired {
             return Err(Error::CdcSlotExpired {
                 slot: format!("view:{}", self.view_name),
@@ -690,6 +712,9 @@ impl ViewCdcSubscription {
         let Some(sub) = inner.subscribers.get_mut(&self.sub_id) else {
             return Some(Ok(None));
         };
+        if inner.revoked {
+            return Some(Err(rights_changed(&self.view_name)));
+        }
         if let Some(item) = sub.queue.pop_front() {
             sub.queued_bytes = sub.queued_bytes.saturating_sub(item.est_bytes);
             sub.last_delivered_ts = item.commit_ts;
@@ -997,6 +1022,10 @@ pub struct MaterializedView {
     output_snapshot: RwLock<OutputState>,
     /// Mirrors [`OutputState::Gone`]. It never becomes live again.
     gone: AtomicBool,
+    /// The creator lost a right that the view was built with. Nobody may read it anymore, and it
+    /// is about to be dropped. Set under `output_snapshot.write()`, and never reset. Commits
+    /// maintain the view until it is dropped.
+    revoked: AtomicBool,
     progress: Mutex<ViewProgress>,
     progress_cv: Condvar,
     pub(crate) cdc_hub: Arc<ViewCdcHub>,
@@ -1100,6 +1129,7 @@ impl MaterializedView {
             }),
             output_snapshot: RwLock::new(OutputState::Live(init_snap)),
             gone: AtomicBool::new(false),
+            revoked: AtomicBool::new(false),
             progress: Mutex::new(ViewProgress {
                 applied_commit_ts: 0,
                 last_error: None,
@@ -1318,7 +1348,35 @@ impl MaterializedView {
         // Checked and read under one lock: a separate check could be followed by an eviction,
         // and the view would seem to be empty.
         let out = self.output_snapshot.read().unwrap();
-        out.live(&self.name).cloned()
+        self.live(&out).cloned()
+    }
+
+    /// What readers get of `out`, the locked output of this view.
+    fn live<'a>(&self, out: &'a OutputState) -> Result<&'a SpineSnapshot> {
+        self.check_not_revoked()?;
+        out.live(&self.name)
+    }
+
+    pub(crate) fn check_not_revoked(&self) -> Result<()> {
+        if self.revoked.load(Ordering::Acquire) {
+            return Err(rights_changed(&self.name));
+        }
+        Ok(())
+    }
+
+    /// Make the view unreadable, because its creator lost a right that it was built with. When this
+    /// returns, nobody gets a row anymore, not even one that is queued for a subscriber.
+    pub(crate) fn revoke(&self) {
+        // Publications and readers that take a snapshot finish first.
+        let out = self.output_snapshot.write().unwrap();
+        self.revoked.store(true, Ordering::Release);
+        let queued = self.cdc_hub.revoke();
+        {
+            let _progress = self.progress.lock().unwrap();
+            self.progress_cv.notify_all();
+        }
+        drop(out);
+        drop(queued);
     }
 
     /// Where the view keeps its state.
@@ -1342,8 +1400,9 @@ impl MaterializedView {
         self.gone.load(Ordering::Acquire)
     }
 
-    /// The error that readers get if [`Self::is_gone`].
+    /// The error that readers get if [`Self::is_gone`] or after [`Self::revoke`].
     pub(crate) fn check_live(&self) -> Result<()> {
+        self.check_not_revoked()?;
         if !self.is_gone() {
             return Ok(());
         }
@@ -1600,6 +1659,7 @@ impl MaterializedView {
         let deadline = timeout.map(|d| Instant::now() + d);
         let mut guard = self.progress.lock().unwrap();
         loop {
+            self.check_not_revoked()?;
             if let Some(ref err) = guard.last_error {
                 return Err(err.to_error(&self.name));
             }
@@ -1641,7 +1701,7 @@ impl MaterializedView {
         // `output_snapshot`. Publishers hold `output_snapshot.write()` across swap, CDC enqueue,
         // and progress advance, so the position read here and subscription share one boundary.
         let out = self.output_snapshot.read().unwrap();
-        out.live(&self.name)?;
+        self.live(&out)?;
         let pos = self.progress.lock().unwrap().applied_commit_ts;
         Ok(enrollment.subscribe(pos, ring))
     }
@@ -1658,7 +1718,7 @@ impl MaterializedView {
         // CDC enqueue, so holding `output_snapshot.read()` here observes all three at one commit
         // boundary: zero gap and zero duplicate between `snap` and `sub`.
         let snap_guard = self.output_snapshot.read().unwrap();
-        let snap = snap_guard.live(&self.name)?.clone();
+        let snap = self.live(&snap_guard)?.clone();
         let pos = self.progress.lock().unwrap().applied_commit_ts;
         let sub = enrollment.subscribe(pos, ring);
         Ok((sub, snap))
@@ -1736,7 +1796,7 @@ impl MaterializedView {
     /// Serialize with a publication, including empty async progress.
     pub(crate) fn at_output<T>(&self, f: impl FnOnce(u64, SpineSnapshot) -> T) -> Result<T> {
         let out = self.output_snapshot.read().unwrap();
-        let snap = out.live(&self.name)?;
+        let snap = self.live(&out)?;
         let progress = self.progress.lock().unwrap();
         Ok(f(progress.applied_commit_ts, snap.clone()))
     }
@@ -3306,6 +3366,9 @@ impl ViewRegistryInner {
 #[derive(Default)]
 pub struct ViewRegistry {
     inner: RwLock<ViewRegistryInner>,
+    /// The registrations that [`MaterializedView::revoke`] ended, for statements that were
+    /// prepared before. They are never used again, so this only grows, by a few bytes each.
+    revoked: RwLock<HashSet<u64>>,
     async_gate: Arc<AsyncStepGate>,
     usage_clock: Arc<UsageClock>,
     #[cfg(test)]
@@ -3470,6 +3533,17 @@ impl ViewRegistry {
 
     pub fn get_view_by_id(&self, id: ViewId) -> Option<Arc<MaterializedView>> {
         self.inner.read().unwrap().views_by_id.get(&id).cloned()
+    }
+
+    /// Make `view` unreadable, see [`MaterializedView::revoke`].
+    pub(crate) fn revoke(&self, view: &MaterializedView) {
+        self.revoked.write().unwrap().insert(view.registration_id());
+        view.revoke();
+    }
+
+    /// Whether this registration ended or ends because a right was revoked.
+    pub(crate) fn was_revoked(&self, registration_id: u64) -> bool {
+        self.revoked.read().unwrap().contains(&registration_id)
     }
 
     /// Whether `view` itself, not a later view of the same name, is registered and not being

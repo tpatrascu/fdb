@@ -186,6 +186,8 @@ db.change_rights(&[
 
 The change is durable when the call returns, also if `sync_on_commit` is off. After `CommitOutcomeUnknown` or an I/O error of the log, the old rights stay in effect and further changes fail until the database is reopened. They apply to [sessions with a user](#sessions-with-a-user).
 
+A change can also drop [views that users created](SQL.md#views-of-a-user). They are unreadable when the call returns. If removing one from disk fails, the call still succeeds, and the next change or the next open removes it.
+
 ### Data types and `Value` mapping ([types.rs](../src/types.rs))
 
 Every `ColumnDef` pairs a column name, `DataType`, `nullable: bool`, and optional `default: Option<Value>`
@@ -841,6 +843,7 @@ session.set_user(None)?;
 - **The user belongs to each call, not to the transaction.** A host can begin a transaction, let a user read and apply Z-sets in it and commit it afterwards. The user also sees what the host changed in it, as far as its rights go.
 - **An unknown user** fails with `UserNotFound` and the session keeps its user. If the user is dropped later, every further call fails, also after a new user got the same name.
 - **A change of rights applies to the next call.** Statements that a user prepared before and open streams then fail with `RightsChanged`. This also happens if the rights of another user changed. A prepared statement only runs for whoever prepared it.
+- **A user can create views.** `CdcReader`s, slots and `MaterializedView` handles of such a view fail with `RightsChanged` once its creator lost a right that it was built with. Prepared statements and streams of the host that use an ordinary view of a user fail after any change of rights.
 - **Only SQL and Z-sets are restricted.** Never let the app reach the `SqlSession` or the `Database` itself: `db`, `set_setting`, `last_exec_stats` and `SqlBatchStream::stats` work as before, and the counters include hidden rows.
 - **Time is not hidden.** How long a statement takes can depend on hidden rows.
 
@@ -867,7 +870,7 @@ For a user, a table or view behaves like a [view](#views-as-targets) that shows 
 Old and new rows must meet the condition of the action and that of `SELECT`. If one row does not, nothing is written and the call fails with `AccessDenied`. The transaction remains usable.
 
 - **Hidden rows do not exist.** Retracting one is a `RowMissing` conflict without a `current` row. Inserting its key is a conflict too, so **a user can find out that a key is taken**. It cannot do so for keys that its rights would not let it insert.
-- **A target belongs to its user and the current rights.** For anybody else, also for the host, and after any `GRANT` or `REVOKE` it fails with `IngestTargetInvalid`. Resolve it again. A user cannot use a target from `Database::ingest_target` either.
+- **A target belongs to its user and the current rights.** For anybody else, also for the host, and after any `GRANT` or `REVOKE` it fails with `IngestTargetInvalid`. Resolve it again. This also applies to a target of the host if a user created the view or one below it. A user cannot use a target from `Database::ingest_target` either.
 - **`check_zset` also accepts tables that a subscription owns.** A host can check a change of a user there and then make it at the source. It does not see what only fails while writing or committing, such as a `WriteConflict`.
 
 ### `SqlResult` variants ([sql/mod.rs](../src/sql/mod.rs))

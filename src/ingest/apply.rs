@@ -76,19 +76,21 @@ impl TableDelta {
         rejected(&self.relation, reason)
     }
 
-    /// What the user of the call may write.
+    /// What the user of the call and the creators of the views may write.
     pub(super) fn policy(&self) -> Option<&Arc<WritePolicy>> {
-        let right = self.view.as_ref()?.right.as_ref()?;
-        Some(&right.policy)
+        self.view.as_ref()?.policy.as_ref()
+    }
+
+    /// The target as the user of the call sees it. `None` for the host.
+    pub(super) fn user_view(&self) -> Option<&ViewTarget> {
+        self.view.as_deref().filter(|view| view.user.is_some())
     }
 
     /// The name of an index for an error. A user only learns it if the target is the table itself
     /// and shows all columns of the index.
     fn index_name<'i>(&self, index: &'i IndexDef) -> Option<&'i str> {
-        let known = match &self.view {
-            Some(view) if view.right.is_some() => view.is_table() && view.shows_index(index),
-            _ => true,
-        };
+        let known =
+            (self.user_view()).is_none_or(|view| view.is_table() && view.shows_index(index));
         known.then_some(index.name.as_str())
     }
 
@@ -271,7 +273,7 @@ impl Conflicts {
         {
             current = table.shown(&row.values)?;
         }
-        let known = (table.policy().and(table.view.as_ref())).is_none_or(|v| v.shows_index(index));
+        let known = table.user_view().is_none_or(|v| v.shows_index(index));
         let kind = if index.is_primary && known {
             ConflictKind::KeyExists
         } else {
@@ -311,13 +313,19 @@ pub(super) fn apply(
             txn.check_write(delta.target.table_id)?;
         }
         let planned = plan(txn, delta, memory)?;
-        let policies = |_| {
-            let policy = |table: &TableDelta| Some((table.id, Arc::clone(table.policy()?)));
-            let policies = planned.tables.iter().filter_map(|(table, _)| policy(table));
-            Arc::new(policies.collect())
+        let policy = |(table, _): &(TableDelta, Located)| {
+            let policy = match (table.policy(), caller) {
+                (Some(policy), _) => Arc::clone(policy),
+                // The host may write this table, and another one through a view of a user.
+                (None, None) => Arc::new(WritePolicy::new(&table.relation)),
+                (None, Some(_)) => return None,
+            };
+            Some((table.id, policy))
         };
+        let limited = |(table, _): &(TableDelta, Located)| table.policy().is_some();
         // Every row was checked already. The transaction checks again what is really written.
-        let policies = caller.map(policies);
+        let policies = (caller.is_some() || planned.tables.iter().any(limited))
+            .then(|| Arc::new(planned.tables.iter().filter_map(policy).collect()));
         txn.with_policies(policies, |txn| planned.write(txn))
     })
 }

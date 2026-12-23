@@ -232,18 +232,22 @@ Without a boundary, `pushdown_predicates` can evaluate a condition on rows that 
 - **It disappears if it is not needed.** `eliminate_redundant` removes it once it contains only projections above one scan. The scan evaluates its own filters first and passes on only rows for which each is `TRUE`. A remaining `Filter` node keeps the boundary: merged filters become one `AND`, which still evaluates the second condition if the first is `NULL`.
 - **It has no physical operator.** The operators of its content run before those above it.
 
+The circuit of a materialized view evaluates all filters of a scan as one `AND`. `lower_plan_graph_to_circuit` therefore turns `NULL` into `FALSE` for each filter that comes before one that can fail.
+
 In a [session with a user](SQL.md#users-and-rights), every ordinary view is a boundary, also inside other views, and so is every relation that the statement names. The internal test switch `SqlSession::set_view_boundaries` does the first without a user.
 
 ### Relations Read by a User
 
 With a user, `bind_table_factor_query` asks `RelationCatalog::read_access` before it looks at the relation. It then wraps the relation in `BoundSource::Restricted`, which only has the readable columns. Lowering puts the condition of the right in a `Filter` directly above the scan or the view, then a `Boundary`. There is no projection, so a filtered scan can still use an index and be the inner side of an index join.
 
-- **The definition of a view is bound without the user**, since views read with the rights of the host.
+- **The definition of a view is bound with the current rights of its creator** ([`rights/creator.rs`](../src/rights/creator.rs)), with the same code. If a user created it and it no longer binds, the error is `RightsChanged` and names only the view.
+- **A materialized view stores a hash of the rights that it was built with** (`ViewCreator`). `change_rights` puts the new rights into effect, compares the hashes and drops the views that differ ([`db/revocation.rs`](../src/db/revocation.rs)): first all become unreadable, then their slots and the views themselves go. `CREATE` compares the rights again under `catalog_persist_lock`, which `change_rights` takes after the new rights are in effect. So a view is either found or not created. `Database::open` compares them before it binds a definition.
+- **A host statement over an ordinary view of a user** stores the version of the rights too (`PreparedStatement::creators`).
 - **Statements are refused before their names are looked up** ([`binder/user.rs`](../src/sql/binder/user.rs)), because an error for a missing relation would show which relations exist. `BoundStatement::refused_for_users` then decides once more, without a wildcard.
 - **Plans belong to a user and a version of the rights** (`PreparedStatement::rights`). A stream compares the version before every batch.
 - **Errors pass through one function** without a wildcard, in [`rights/errors.rs`](../src/rights/errors.rs). What may name something hidden becomes `Error::Withheld`.
 
-SQL of users cannot write yet. [Z-sets](RUST_API.md#z-sets-of-a-user) can, and their rows are checked twice against the same `WritePolicy` ([`rights/policy.rs`](../src/rights/policy.rs)):
+SQL of users cannot write yet, only that of the host through a view of a user. Such a write carries the rights of every creator in between as a `WritePolicy`, all of which must allow the row. [Z-sets](RUST_API.md#z-sets-of-a-user) can, and their rows are checked twice against the same `WritePolicy` ([`rights/policy.rs`](../src/rights/policy.rs)):
 
 - **While planning,** in [`ingest/view.rs`](../src/ingest/view.rs), before the first write and before anything tells whether a key is taken. For this, `resolve_view_chain` adds the right as the highest level of the chain of views.
 - **In `TxnState`,** which does not rely on the first check. While a call with policies runs, `insert`, `update`, `delete` and `replace` check each row before they change it. **A table without a policy is refused.** `OwnedTransaction::with_policies` removes them at the end, also after an error or a panic.

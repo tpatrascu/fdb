@@ -2,6 +2,7 @@
 use super::trigger::bind_stored_trigger;
 use super::view_dml::{ExpandedView, is_plain_select, validate_check_option};
 use super::*;
+use crate::rights::{Creator, ReadAccess, unbound};
 use crate::sql::ir::lower::{collect_subtree_col_refs, lower_query};
 use crate::sql::ir::{NodeId, RelNode, TableColRef};
 use crate::sql::opt::stats::node_has_non_deterministic_expr;
@@ -89,6 +90,9 @@ pub(super) fn bind_create_view(
         Some(d) => (d.sql.clone(), d.check_option),
         None => (cv.query.to_string(), ViewCheckOption::None),
     };
+    if let Some(caller) = &db.caller {
+        caller.check_create_view()?;
+    }
     let tokens = definition_tokens(&sql_definition, "views")?;
     let plain = is_plain_select(&cv.query, has_limit_all(&tokens));
     let mut query = bind_query(db, &cv.query, keys)?;
@@ -116,7 +120,7 @@ pub(super) fn bind_create_view(
         table_bindings: bindings.tables.into_values().collect(),
         check_option,
         triggers: Vec::new(),
-        creator: None,
+        creator: db.caller.map(|caller| caller.user),
     };
     validate_check_option(db, &entry, &query, plain)?;
     entry.columns = query.output_columns;
@@ -200,10 +204,15 @@ pub(super) fn definition_tokens(
 struct OrdinaryCatalog<'a> {
     db: &'a Database,
     entry: &'a OrdinaryViewEntry,
+    creator: Option<Creator>,
     boundaries: bool,
 }
 
 impl RelationCatalog for OrdinaryCatalog<'_> {
+    fn read_access(&self, name: &str) -> Result<Option<ReadAccess>> {
+        let read = |creator: &Creator| creator.read(self.db, name);
+        self.creator.as_ref().map(read).transpose()
+    }
     fn ordinary_database(&self) -> Option<&Database> {
         Some(self.db)
     }
@@ -251,10 +260,12 @@ pub(super) fn is_schema_prefix(version: u32, columns: u32, schema: &TableSchema)
             .is_some_and(|added| schema.columns.len() == columns as usize + added as usize)
 }
 
-#[derive(Default)]
+#[derive(Clone, Copy, Default)]
 pub(super) struct ViewExpansion {
     pub(super) depth: usize,
     pub(super) count: usize,
+    /// Set if a limit is the reason why the statement cannot be bound.
+    pub(super) exceeded: bool,
 }
 
 /// Bind everything the catalog stores about a view: its query, check option and triggers.
@@ -279,8 +290,29 @@ pub(crate) fn validate_trigger(
         .map_err(|e| Error::InvalidSchema(format!("trigger '{}': {e}", trigger.name)))
 }
 
-/// Bind the definition of a view. `boundaries` applies to the views that it reads.
+/// Bind the definition of a view with the current rights of its creator. `boundaries` applies to
+/// the views that it reads.
+///
+/// If a user created the view and the definition no longer binds, this is
+/// [`Error::RightsChanged`]: with the same rights, nothing that a view depends on can change so
+/// that it stops to bind.
 pub(super) fn expand_view(
+    db: &Database,
+    entry: &OrdinaryViewEntry,
+    boundaries: bool,
+    next_cte_id: &mut u32,
+    expansion: &mut ViewExpansion,
+) -> Result<BoundQuery> {
+    expand_definition(db, entry, boundaries, next_cte_id, expansion).map_err(|err| {
+        if entry.creator.is_none() || expansion.exceeded {
+            err
+        } else {
+            unbound(&entry.name, err)
+        }
+    })
+}
+
+fn expand_definition(
     db: &Database,
     entry: &OrdinaryViewEntry,
     boundaries: bool,
@@ -289,6 +321,7 @@ pub(super) fn expand_view(
 ) -> Result<BoundQuery> {
     // Limit both chains and exponentially branching graphs before building HIR.
     if expansion.depth >= 32 || expansion.count >= 256 {
+        expansion.exceeded = true;
         return Err(Error::SqlPlan(
             "ordinary view expansion limit exceeded".into(),
         ));
@@ -296,6 +329,7 @@ pub(super) fn expand_view(
     let catalog = OrdinaryCatalog {
         db,
         entry,
+        creator: Creator::of(db, entry.creator, &entry.name)?,
         boundaries,
     };
     let tokens = definition_tokens(&entry.sql_definition, "views")?;
@@ -315,10 +349,15 @@ pub(super) fn expand_view(
             ctx.expansion = ViewExpansion {
                 depth: expansion.depth + 1,
                 count: expansion.count + 1,
+                ..*expansion
             };
-            let mut bound = bind_query_ctx(&mut ctx, &query, &[])?;
+            let bound = bind_query_ctx(&mut ctx, &query, &[]);
             *next_cte_id = ctx.next_cte_id;
-            expansion.count = ctx.expansion.count;
+            *expansion = ViewExpansion {
+                depth: expansion.depth,
+                ..ctx.expansion
+            };
+            let mut bound = bound?;
             if ctx.bindings.view_ids() != entry.source_view_ids
                 || !ctx
                     .bindings

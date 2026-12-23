@@ -26,6 +26,9 @@ pub(super) fn check_user_command(sig: &[&Token]) -> Result<()> {
         // An empty statement is a syntax error.
         None | Some(Token::LParen) => true,
         Some(_) if word(0, &["show"]) => word(1, &["tables", "indexes"]),
+        Some(_) if word(0, &["create", "drop"]) => {
+            word(1, &["view"]) || word(1, &["materialized"]) && word(2, &["view"])
+        }
         Some(_) => word(0, &QUERY) || word(0, &TRANSACTION) || word(0, &["describe", "desc"]),
     };
     if allowed {
@@ -49,7 +52,12 @@ pub(super) fn check_user_statement(stmt: &AstStmt) -> Result<()> {
         | AstStmt::Commit { .. }
         | AstStmt::Rollback { .. }
         | AstStmt::ShowTables { .. }
-        | AstStmt::ExplainTable { .. } => Ok(()),
+        | AstStmt::ExplainTable { .. }
+        | AstStmt::CreateView(_)
+        | AstStmt::Drop {
+            object_type: ast::ObjectType::View | ast::ObjectType::MaterializedView,
+            ..
+        } => Ok(()),
         AstStmt::Explain { .. } => Err(refused_statement("EXPLAIN")),
         _ => Err(refused_statement("this statement")),
     }
@@ -59,8 +67,8 @@ impl BoundStatement {
     /// `None` if users may run the statement, otherwise its name. There is no wildcard, so that a
     /// new statement does not compile until someone decides.
     ///
-    /// What is allowed here still has to be checked: a query while it is bound, `SHOW` and
-    /// `DESCRIBE` while they run.
+    /// What is allowed here still has to be checked: queries and new views while they are bound,
+    /// `SHOW`, `DESCRIBE` and `DROP` while they run.
     pub(crate) fn refused_for_users(&self) -> Option<&'static str> {
         match self {
             Self::Query(_)
@@ -69,9 +77,13 @@ impl BoundStatement {
             | Self::RollbackTxn
             | Self::ShowTables
             | Self::ShowIndexes { .. }
-            | Self::DescribeTable { .. } => None,
+            | Self::DescribeTable { .. }
+            | Self::CreateView { .. }
+            | Self::CreateMaterializedView { .. }
+            | Self::DropView { .. }
+            | Self::DropMaterializedView { .. } => None,
 
-            // U4 to U6 check these.
+            // U6 checks these.
             Self::Insert(_) => Some("INSERT"),
             Self::Update(_) => Some("UPDATE"),
             Self::Delete(_) => Some("DELETE"),
@@ -83,10 +95,6 @@ impl BoundStatement {
             Self::Truncate { .. } => Some("TRUNCATE"),
             Self::CreateIndex { .. } => Some("CREATE INDEX"),
             Self::DropIndex { .. } => Some("DROP INDEX"),
-            Self::CreateView { .. } => Some("CREATE VIEW"),
-            Self::CreateMaterializedView { .. } => Some("CREATE MATERIALIZED VIEW"),
-            Self::DropView { .. } => Some("DROP VIEW"),
-            Self::DropMaterializedView { .. } => Some("DROP MATERIALIZED VIEW"),
 
             // Only for the host. Plans and row counts reveal hidden rows, and settings are limits
             // that the host chose.
@@ -129,7 +137,16 @@ mod tests {
         let db = std::sync::Arc::new(Database::open(&dir, crate::DbConfig::default()).unwrap());
         let mut session = crate::SqlSession::new(std::sync::Arc::clone(&db));
         session.execute("CREATE TABLE t (a BIGINT)").unwrap();
-        for sql in ["SELECT a FROM t", "BEGIN", "SHOW TABLES", "DESCRIBE t"] {
+        for sql in [
+            "SELECT a FROM t",
+            "BEGIN",
+            "SHOW TABLES",
+            "DESCRIBE t",
+            "CREATE VIEW v AS SELECT a FROM t",
+            "CREATE MATERIALIZED VIEW v AS SELECT a FROM t",
+            "DROP VIEW v",
+            "DROP MATERIALIZED VIEW v",
+        ] {
             let bound = parse_and_bind(&db, sql).unwrap();
             assert_eq!(bound.refused_for_users(), None, "{sql}");
         }

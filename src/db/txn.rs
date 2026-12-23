@@ -1472,30 +1472,38 @@ impl OwnedTransaction {
         self.inner.replace(&storage, table_id, rows)
     }
 
-    /// Run `write` with only what `policies` allow, or without limits for `None`. The limits end
-    /// with this call, also after an error or a panic.
+    /// Run `write` with only what `policies` allow, or without limits for `None`. Afterwards the
+    /// limits of the caller apply again, also after an error or a panic.
+    ///
+    /// These limits replace those of the caller, so this is only for the statements of a trigger,
+    /// which belong to the host, and for calls without other limits.
     pub(crate) fn with_policies<T>(
         &mut self,
         policies: Option<Arc<WritePolicies>>,
         write: impl FnOnce(&mut Self) -> Result<T>,
     ) -> Result<T> {
-        struct Limited<'a>(&'a mut OwnedTransaction);
+        struct Limited<'a> {
+            txn: &'a mut OwnedTransaction,
+            before: Option<Arc<WritePolicies>>,
+        }
         impl Limited<'_> {
             fn set(&mut self, policies: Option<Arc<WritePolicies>>) {
-                if let Some(temp) = &mut self.0.temp {
+                if let Some(temp) = &mut self.txn.temp {
                     temp.state.policies = policies.clone();
                 }
-                self.0.inner.policies = policies;
+                self.txn.inner.policies = policies;
             }
         }
         impl Drop for Limited<'_> {
             fn drop(&mut self) {
-                self.set(None);
+                let before = self.before.take();
+                self.set(before);
             }
         }
-        let mut limited = Limited(self);
+        let before = self.inner.policies.clone();
+        let mut limited = Limited { txn: self, before };
         limited.set(policies);
-        write(&mut *limited.0)
+        write(&mut *limited.txn)
     }
 
     pub(crate) fn ensure_active(&self) -> Result<()> {

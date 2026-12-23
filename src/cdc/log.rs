@@ -162,6 +162,10 @@ struct CdcLogInner {
     /// In memory only: a reopen installs them again from the catalog and the view manifests.
     view_pins: ViewPins,
     enrolling: HashMap<String, ViewId>,
+    /// Views that became unreadable because a right was revoked, with their names. Their slots
+    /// deliver nothing more and are about to be dropped, and there are no new ones. IDs of views
+    /// are never used again.
+    revoked_views: HashMap<ViewId, String>,
     /// Table column names keyed by `TableId` for readable Arrow schemas during CDC decode.
     table_column_names: HashMap<TableId, Vec<String>>,
     degradation: Option<CdcDegradation>,
@@ -637,6 +641,7 @@ impl CdcLog {
                 bytes_reclaimed_by_compaction: 0,
                 view_pins: ViewPins::default(),
                 enrolling: HashMap::new(),
+                revoked_views: HashMap::new(),
                 table_column_names: HashMap::new(),
                 degradation,
                 appends_blocked,
@@ -1748,9 +1753,23 @@ impl CdcLog {
             || g.manifest.slots.iter().any(|s| s.view_id() == Some(id))
     }
 
+    /// Fail all slots of a view from now on, also for readers that already wait.
+    pub(crate) fn revoke_view(&self, id: ViewId, name: &str) {
+        self.lock_inner().revoked_views.insert(id, name.into());
+        self.notify_cv.notify_all();
+    }
+
+    fn check_not_revoked(guard: &CdcLogInner, view: Option<ViewId>) -> Result<()> {
+        match view.and_then(|id| guard.revoked_views.get(&id)) {
+            Some(name) => Err(crate::rights::rights_changed(name)),
+            None => Ok(()),
+        }
+    }
+
     /// Reserve the ID on disk before even creating a private output directory.
     pub(crate) fn reserve_view_slot(&self, name: &str, id: ViewId) -> Result<u64> {
         let mut g = self.lock_inner();
+        Self::check_not_revoked(&g, Some(id))?;
         if name.is_empty() || name.len() > super::manifest::MAX_SLOT_NAME_LEN {
             return Err(Error::CdcInvalidSubscription("invalid slot name".into()));
         }
@@ -1773,6 +1792,7 @@ impl CdcLog {
 
     pub(crate) fn install_view_slot(&self, slot: &CdcSlot) -> Result<()> {
         let mut g = self.lock_inner();
+        Self::check_not_revoked(&g, slot.view_id())?;
         if g.enrolling.get(&slot.name).copied() != slot.view_id() || slot.view_epoch.is_none() {
             return Err(Error::CdcStaleGeneration(slot.name.clone()));
         }
@@ -1830,6 +1850,7 @@ impl CdcLog {
     }
 
     fn validate_slot<'a>(&self, guard: &'a CdcLogInner, handle: &CdcSlot) -> Result<&'a CdcSlot> {
+        Self::check_not_revoked(guard, handle.view_id())?;
         let slot = guard
             .manifest
             .slots

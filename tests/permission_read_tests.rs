@@ -552,12 +552,12 @@ const STATEMENTS: [(&str, &str, bool); 47] = [
     ("CreateIndex", "CREATE INDEX i ON t (a)", false),
     ("DropIndex", "DROP INDEX t_pkey", false),
     ("ShowIndexes", "SHOW INDEXES", true),
-    ("CreateView", "CREATE VIEW n AS SELECT a FROM t", false),
+    ("CreateView", "CREATE VIEW n AS SELECT a FROM t", true),
     ("DropView", "DROP VIEW v", false),
     (
         "CreateMaterializedView",
-        "CREATE MATERIALIZED VIEW n AS SELECT a FROM t",
-        false,
+        "CREATE MATERIALIZED VIEW nm AS SELECT a FROM t",
+        true,
     ),
     ("DropMaterializedView", "DROP MATERIALIZED VIEW m", false),
     (
@@ -669,6 +669,11 @@ fn every_kind_of_statement_is_allowed_or_refused() {
             Ok(_) => assert!(allowed, "{sql} was accepted"),
             Err(e) => assert!(!allowed && is_denied(e), "{sql}: {e:?}"),
         }
+        // Who created the view is only known when it is dropped.
+        if name.starts_with("Drop") && name.ends_with("View") {
+            assert!(s.prepare(sql).is_ok(), "{sql}");
+            continue;
+        }
         assert_eq!(s.prepare(sql).is_ok(), allowed, "{sql}");
         if !allowed {
             assert!(is_denied(&s.execute_stream(sql).err().unwrap()), "{sql}");
@@ -689,9 +694,9 @@ fn every_kind_of_statement_is_allowed_or_refused() {
     }
     // Two entries are further forms of a statement.
     assert_eq!(kinds.len(), STATEMENTS.len() - 2);
-    // Nothing had an effect.
+    // Nothing else had an effect.
     assert_eq!(db.list_tables(), ["t"]);
-    assert_eq!(db.list_views(), ["m"]);
+    assert_eq!(db.list_views(), ["m", "nm"]);
 }
 
 #[test]

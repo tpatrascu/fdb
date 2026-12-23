@@ -1,5 +1,7 @@
 use super::*;
 use crate::sql::binder::AggKind;
+use crate::sql::expr::ScalarFunc;
+use crate::sql::opt::rewrite::is_infallible_pred;
 
 pub(super) fn project_view_batch(
     batch: &RecordBatch,
@@ -239,15 +241,28 @@ pub fn lower_plan_graph_to_circuit<C: CircuitCatalog + ?Sized>(
                 }
                 let output_schema = schema_for_cols(graph, &out_cids);
                 let slots = cols_to_slot_map(&out_cids);
-                let mut vec_preds = pushed_filters
+                let vec_preds = pushed_filters
                     .iter()
                     .map(|f| VecExpr::from_mir(f, &slots, &graph.cols))
                     .collect::<Result<Vec<_>>>()?;
-                let pushed_filter = match vec_preds.len() {
-                    0 => None,
-                    1 => Some(vec_preds.pop().unwrap()),
-                    _ => Some(VecExpr::AndChain(vec_preds).compile()),
-                };
+                // Only rows for which a filter is TRUE may reach the next one. `AND` alone would
+                // also pass on those for which it is NULL, and a later filter that fails for such
+                // a row would show a user that a right hides it.
+                let last_fallible = pushed_filters
+                    .iter()
+                    .rposition(|f| !is_infallible_pred(f, &graph.cols))
+                    .unwrap_or(0);
+                let vec_preds = vec_preds.into_iter().enumerate().map(|(i, pred)| {
+                    if i < last_fallible {
+                        VecExpr::ScalarFunc {
+                            func: ScalarFunc::Coalesce,
+                            args: vec![pred, VecExpr::Literal(Value::Bool(false))],
+                        }
+                    } else {
+                        pred
+                    }
+                });
+                let pushed_filter = conjuncts(vec_preds.collect());
                 if is_pure_linear {
                     linear_ops.push(LinearOpSpec::Scan {
                         table_id: *table_id,
@@ -855,7 +870,8 @@ pub fn lower_plan_graph_to_circuit<C: CircuitCatalog + ?Sized>(
                                     }
                                     other => {
                                         return Err(Error::ViewNotIncremental(format!(
-                                            "unsupported feedback step {other:?}"
+                                            "unsupported feedback step {}",
+                                            operator_name(other)
                                         )));
                                     }
                                 };

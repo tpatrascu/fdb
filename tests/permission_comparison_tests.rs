@@ -2,7 +2,8 @@
 //!
 //! Every world has random tables, views and rights for a user. Its second database is a copy in
 //! which only things differ that this user cannot read. Every random statement of the user must
-//! then return the same rows or the same error in both, with and without the optimizer.
+//! then return the same rows or the same error in both, with and without the optimizer. So must
+//! creating, reading and dropping a view of the statement.
 //!
 //! The same holds for random Z-sets, for which the user also has rights to write.
 //!
@@ -376,7 +377,7 @@ impl World {
         if writes {
             grant_writes(rng, &mut relations);
         }
-        let mut setup = String::from("CREATE USER u;\n");
+        let mut setup = String::from("CREATE USER u; GRANT CREATE VIEW ON DATABASE TO u;\n");
         for table in ["t0", "t1", "t2"] {
             write!(
                 setup,
@@ -876,6 +877,8 @@ struct Totals {
     empty: AtomicU64,
     errors: AtomicU64,
     changes: AtomicU64,
+    /// Views of the user that were read.
+    views: AtomicU64,
 }
 
 /// Random changes of rows that the user reads, claims about others, and new rows.
@@ -1089,6 +1092,45 @@ fn compare(seed: u64, statements: u64, totals: &Totals) {
         };
         count.fetch_add(1, Ordering::Relaxed);
         totals.statements.fetch_add(1, Ordering::Relaxed);
+        if i % 5 == 0 {
+            let what = format!("seed {seed}, statement {i}");
+            compare_views(&mut sessions, &sql, expected.as_ref().ok(), &what, totals);
+        }
+    }
+}
+
+/// The user creates views of a query. Creating, reading and dropping them must not tell the
+/// databases apart either, and the views show what the query returns.
+fn compare_views(
+    sessions: &mut [SqlSession; 2],
+    query: &str,
+    rows: Option<&Vec<String>>,
+    what: &str,
+    totals: &Totals,
+) {
+    for (kind, name) in [
+        ("VIEW", "mine"),
+        ("MATERIALIZED VIEW", "mine_m"),
+        ("MATERIALIZED VIEW", "mine_a"),
+    ] {
+        let options = if name == "mine_a" { " IN MEMORY" } else { "" };
+        let mut created = false;
+        for sql in [
+            format!("CREATE {kind} {name}{options} AS {query}"),
+            format!("SELECT * FROM {name}"),
+            format!("DROP {kind} {name}"),
+        ] {
+            let [a, b] = sessions.each_mut().map(|s| text(s.execute(&sql)));
+            assert!(a == b, "{what}: {sql}\none   {a:?}\nother {b:?}");
+            if sql.starts_with("CREATE") {
+                created = a.is_ok();
+            } else if let (true, true, Ok(found), Some(rows)) =
+                (created, sql.starts_with("SELECT"), &a, rows)
+            {
+                assert_eq!(found[1..], rows[1..], "{what}: {sql} of {query}");
+                totals.views.fetch_add(1, Ordering::Relaxed);
+            }
+        }
     }
 }
 
@@ -1124,20 +1166,22 @@ fn a_user_cannot_tell_a_database_from_one_with_other_hidden_data() {
     let totals = in_worlds(statements, STATEMENTS_PER_WORLD, |world, count, totals| {
         compare(first + world, count, totals)
     });
-    let [count, rows, empty, errors, changes] = [
+    let [count, rows, empty, errors, changes, views] = [
         &totals.statements,
         &totals.rows,
         &totals.empty,
         &totals.errors,
         &totals.changes,
+        &totals.views,
     ]
     .map(|total| total.load(Ordering::Relaxed));
     println!(
         "seeds {first} to {}: {count} statements, {rows} with rows, {empty} without, {errors} \
-         errors, {changes} hidden changes",
+         errors, {views} views, {changes} hidden changes",
         first + worlds - 1
     );
     assert_eq!(count, statements);
+    assert!(views * 10 > count, "too few views");
     // The comparison is worth nothing if there is nothing to find.
     assert!(rows * 3 > count, "too few statements return rows");
     assert!(changes > 5 * worlds, "too few hidden changes");

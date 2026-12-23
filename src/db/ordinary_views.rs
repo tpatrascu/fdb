@@ -1,6 +1,7 @@
 //! Ordinary views live entirely in the catalog. Only DDL writes their definitions.
 use super::*;
 use crate::page::meta::{TriggerEvent, ViewCheckOption, ViewTrigger};
+use crate::rights::{ViewSources, rights_changed};
 use crate::sql::binder::TriggerStamp;
 
 /// How often a trigger was created or dropped on one view, for each event. Prepared statements
@@ -112,6 +113,24 @@ impl Database {
         names
     }
 
+    /// Whether one of these views, or one that they read, was created by a user. Then what they show
+    /// depends on the rights.
+    pub(crate) fn views_have_creators(&self, ids: impl Iterator<Item = ViewId>) -> bool {
+        let catalog = self.catalog.read().unwrap();
+        let mut pending: Vec<_> = ids.collect();
+        let mut seen = HashSet::new();
+        while let Some(id) = pending.pop() {
+            let view = catalog.ordinary_views.iter().find(|v| v.view_id == id);
+            if let Some(view) = view.filter(|_| seen.insert(id)) {
+                if view.creator.is_some() {
+                    return true;
+                }
+                pending.extend(&view.source_view_ids);
+            }
+        }
+        false
+    }
+
     pub(super) fn check_no_ordinary_view(&self, name: &str) -> Result<()> {
         if self.ordinary_view_id(name).is_some() {
             return Err(Error::SqlPlan(format!("view '{name}' already exists")));
@@ -122,10 +141,14 @@ impl Database {
     pub(super) fn validate_ordinary_views(&self) -> Result<()> {
         let entries = self.catalog.read().unwrap().ordinary_views.clone();
         for entry in entries {
-            crate::stack::preparing(self.memory_manager(), || {
+            let valid = crate::stack::preparing(self.memory_manager(), || {
                 crate::sql::binder::validate_ordinary_view(self, &entry)
-            })
-            .map_err(|e| {
+            });
+            if matches!(valid, Err(Error::RightsChanged(_))) {
+                // Every use fails until the creator has its rights back.
+                continue;
+            }
+            valid.map_err(|e| {
                 Error::InvalidSchema(format!("cannot restore view '{}': {e}", entry.name))
             })?;
         }
@@ -148,6 +171,15 @@ impl Database {
             return Ok(());
         }
         self.check_no_ordinary_view(name)?;
+        let rights = self.rights().current();
+        if entry
+            .creator
+            .is_some_and(|user| !rights.creates_views(user))
+        {
+            return Err(rights_changed(name));
+        }
+        let sources = ViewSources::new(&entry.table_bindings, &entry.source_view_ids);
+        self.check_view_creator(&sources, name, None)?;
         // Recheck the stored text, including unused CTEs, under the same gates
         // as publication. Do not let a concurrent DROP/CREATE redirect it.
         for b in &entry.table_bindings {
@@ -252,13 +284,24 @@ impl Database {
         Ok(true)
     }
 
-    pub(crate) fn drop_ordinary_view(&self, name: &str, if_exists: bool) -> Result<()> {
-        self.drop_ordinary_view_locked(name, if_exists)?;
+    /// With `expected`, fails if `name` is another view.
+    pub(crate) fn drop_ordinary_view(
+        &self,
+        name: &str,
+        expected: Option<ViewId>,
+        if_exists: bool,
+    ) -> Result<()> {
+        self.drop_ordinary_view_locked(name, expected, if_exists)?;
         self.remove_rights_to_dropped();
         Ok(())
     }
 
-    fn drop_ordinary_view_locked(&self, name: &str, if_exists: bool) -> Result<()> {
+    fn drop_ordinary_view_locked(
+        &self,
+        name: &str,
+        expected: Option<ViewId>,
+        if_exists: bool,
+    ) -> Result<()> {
         let _checkpoint = self.checkpoint_gate.read().unwrap();
         let _order = self.commit_ddl_gate.write().unwrap();
         let _persist = self.catalog_persist_lock.lock().unwrap();
@@ -273,6 +316,9 @@ impl Database {
             return Err(Error::SqlPlan(format!("view '{name}' not found")));
         };
         let id = entries.remove(pos).view_id;
+        if expected.is_some_and(|expected| expected != id) {
+            return Err(Error::SqlPlan(format!("view '{name}' was created again")));
+        }
         if let Some(dep) = entries.iter().find(|v| v.source_view_ids.contains(&id)) {
             return Err(Error::SqlExec(format!(
                 "cannot drop view '{name}' because view '{}' depends on it",
@@ -283,7 +329,7 @@ impl Database {
     }
 
     /// `trigger` is the event of a view that gains or loses a trigger.
-    fn publish_ordinary_views(
+    pub(super) fn publish_ordinary_views(
         &self,
         entries: Vec<OrdinaryViewEntry>,
         trigger: Option<(ViewId, TriggerEvent)>,

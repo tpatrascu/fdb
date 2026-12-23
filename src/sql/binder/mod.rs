@@ -90,6 +90,9 @@ fn bind_statement_with_ctas(
             if !cv.materialized {
                 return bind_create_view(db, cv, keys, definition);
             }
+            if let Some(caller) = &db.caller {
+                caller.check_create_view()?;
+            }
             let name = normalize_object_name(&cv.name)?;
             let mut query = bind_query(db, &cv.query, keys)?;
             if cv.columns.len() > query.output_columns.len() {

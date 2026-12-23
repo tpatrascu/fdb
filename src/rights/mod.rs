@@ -1,10 +1,11 @@
 //! Users and what they may do.
 //!
 //! All users and rights are in one immutable [`Rights`], which every change replaces. `store.rs`
-//! loads and changes them, `condition.rs` checks the row conditions, and `policy.rs` decides which
-//! rows a user may write.
+//! loads and changes them, `condition.rs` checks the row conditions, `policy.rs` decides which
+//! rows a user may write, and `creator.rs` with which rights a view runs.
 
 mod condition;
+mod creator;
 mod errors;
 mod policy;
 mod store;
@@ -12,6 +13,7 @@ mod store;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+pub(crate) use creator::{Creator, ViewSources, rights_changed, unbound};
 pub(crate) use errors::{Call, UserErrors};
 pub(crate) use policy::{WriteAccess, WritePolicies, WritePolicy, row_condition};
 pub(crate) use store::RightsStore;

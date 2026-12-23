@@ -6,14 +6,17 @@
 //!
 //! [`resolve_view_chain`] classifies materialized views the same way, for Z-set deltas. SQL
 //! statements cannot write to them. For a user, its right to the relation is one more view on top.
+use std::sync::Arc;
+
 use super::trigger::{bind_stored_trigger, nullable_columns, reject_default};
 use super::*;
 use crate::db::TriggerGenerations;
 use crate::dbsp::view::MaterializedView;
 use crate::ingest::RelationId;
 use crate::page::meta::{TriggerEvent, ViewCheckOption};
-use crate::rights::{WriteAccess, WritePolicy, row_condition};
+use crate::rights::{Creator, WriteAccess, WritePolicies, WritePolicy, row_condition, unbound};
 use crate::sql::expr::combine_conjuncts;
+use crate::types::UserId;
 
 /// What the binder has to know about a view reference that it expanded.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -41,11 +44,16 @@ pub(super) fn is_plain_select(query: &ast::Query, limit_all: bool) -> bool {
             if e.is_empty() && m.is_empty())
 }
 
-/// One view between the target and the table.
+/// One view between the target and the table, or what the creator of a view reads of the relation
+/// below it.
 #[derive(Default)]
 struct ViewLevel {
     id: ViewId,
     name: String,
+    /// The user that created the view.
+    creator: Option<UserId>,
+    /// Set if this is not a view, but the rights of the creator of the view above to `name`.
+    right: Option<CreatorRight>,
     check: ViewCheckOption,
     triggers: Vec<(TriggerEvent, String)>,
     generations: TriggerGenerations,
@@ -56,6 +64,12 @@ struct ViewLevel {
     registration_id: Option<u64>,
 }
 
+struct CreatorRight {
+    access: WriteAccess,
+    /// All columns of the relation.
+    columns: Vec<ColumnMeta>,
+}
+
 /// An automatically updatable view.
 struct ViewMapping {
     /// From the named view down to the one that reads the table.
@@ -64,6 +78,9 @@ struct ViewMapping {
     writable: Vec<Option<usize>>,
     /// The table column each output shows unchanged. Unlike `writable`, several can show one.
     bare: Vec<Option<usize>>,
+    /// For the position of each [`CreatorRight`] in `levels`, the table column that each column of
+    /// its relation writes.
+    writable_below: Vec<(usize, Vec<Option<usize>>)>,
     /// The columns of the table that the lowest view can see.
     visible_columns: usize,
     relation: BoundRelation,
@@ -129,6 +146,7 @@ impl ViewLevel {
         Self {
             id: entry.view_id,
             name: entry.name.clone(),
+            creator: entry.creator,
             check: entry.check_option,
             triggers: triggers.map(|t| (t.event, t.name.clone())).collect(),
             generations,
@@ -136,20 +154,53 @@ impl ViewLevel {
         }
     }
 
-    fn materialized(view: &MaterializedView) -> Self {
+    fn materialized(db: &Database, view: &MaterializedView) -> Self {
         Self {
             id: view.view_id(),
             name: view.name().into(),
+            creator: db.relation_creator(RelationId::View(view.view_id())),
             registration_id: Some(view.registration_id()),
             ..Self::default()
         }
+    }
+
+    /// What `creator` reads of a relation below its view.
+    fn restriction(
+        db: &Database,
+        creator: &Creator,
+        restricted: &RestrictedRelation,
+    ) -> Result<Self> {
+        let relation = &restricted.relation;
+        let columns: Vec<_> = (relation.columns[..relation.user_col_count].iter())
+            .map(|c| ColumnMeta::new(c.name.clone(), c.data_type, c.nullable))
+            .collect();
+        let access = creator.write(db, &relation.name)?;
+        let output = |&index: &usize| BoundExpr::ColumnRef {
+            index,
+            name: columns[index].name.clone(),
+            data_type: columns[index].data_type,
+        };
+        Ok(Self {
+            name: relation.name.clone(),
+            filter: row_condition(access.read.right(), &columns)?,
+            outputs: restricted.columns.iter().map(output).collect(),
+            right: Some(CreatorRight { access, columns }),
+            ..Self::default()
+        })
+    }
+
+    fn is_view(&self) -> bool {
+        self.right.is_none()
     }
 }
 
 /// Bind the definition of a materialized view against the columns its tables had when it was
 /// created, and tell whether it [is plain](is_plain_select).
 fn bind_materialized(db: &Database, view: &MaterializedView) -> Result<(BoundQuery, bool)> {
-    bind_classified_definition(&SavedCatalog::of_view(db, view), view.sql_definition())
+    // Its rows are gone or about to be if its creator lost a right.
+    view.check_live()?;
+    let catalog = SavedCatalog::of_view(db, view)?;
+    bind_classified_definition(&catalog, view.sql_definition())
 }
 
 impl ViewMapping {
@@ -185,11 +236,23 @@ impl ViewMapping {
                     "view '{top_name}' is not automatically updatable: {who} {why}"
                 ))
             })?;
+            let creator = level.creator;
             levels.push(ViewLevel {
                 outputs,
                 filter,
                 ..level
             });
+            let rel = match &rel.source {
+                BoundSource::Restricted(restricted) => {
+                    let creator = Creator::of(db, creator, &top_name)?;
+                    let creator = creator.ok_or_else(|| changed(&rel.name))?;
+                    // Its rights can have changed since the definition was bound.
+                    let level = ViewLevel::restriction(db, &creator, restricted);
+                    levels.push(level.map_err(|e| unbound(&top_name, e))?);
+                    &restricted.relation
+                }
+                _ => rel,
+            };
             match &rel.source {
                 BoundSource::Table(_) => break rel,
                 BoundSource::View { registration_id } => {
@@ -199,7 +262,7 @@ impl ViewMapping {
                         .ok_or_else(|| changed(&rel.name))?;
                     let plain;
                     (stored, plain) = bind_materialized(db, &view)?;
-                    next = Some((ViewLevel::materialized(&view), plain));
+                    next = Some((ViewLevel::materialized(db, &view), plain));
                     query = &stored;
                 }
                 BoundSource::Derived(q) if q.expanded_view.is_some() => {
@@ -222,7 +285,11 @@ impl ViewMapping {
 
         let mut writable: Vec<_> = (0..table.user_col_count).map(Some).collect();
         let mut bare = writable.clone();
-        for level in levels.iter().rev() {
+        let mut writable_below = Vec::new();
+        for (i, level) in levels.iter().enumerate().rev() {
+            if level.right.is_some() {
+                writable_below.push((i, writable.clone()));
+            }
             let through = |columns: &[Option<usize>]| -> Vec<Option<usize>> {
                 let column = |e: &BoundExpr| match e {
                     BoundExpr::ColumnRef { index, .. } => columns.get(*index).copied().flatten(),
@@ -264,6 +331,7 @@ impl ViewMapping {
             levels,
             writable,
             bare,
+            writable_below,
             visible_columns: table.user_col_count,
             relation,
             schema,
@@ -285,6 +353,7 @@ impl ViewMapping {
             levels: Vec::new(),
             writable: columns.clone(),
             bare: columns,
+            writable_below: Vec::new(),
             visible_columns: relation.user_col_count,
             relation,
             schema,
@@ -347,25 +416,71 @@ impl ViewMapping {
             .transpose()
     }
 
-    /// The filters of all levels, innermost first, and then the caller's predicate.
-    fn visible(&self, predicate: Option<BoundExpr>) -> Result<Option<BoundExpr>> {
+    /// The filters of the levels from `first` down to the table, innermost first.
+    fn filters(&self, first: usize) -> Result<Vec<BoundExpr>> {
         let mut terms = Vec::new();
-        for (i, level) in self.levels.iter().enumerate().rev() {
+        for (i, level) in self.levels.iter().enumerate().skip(first).rev() {
             if let Some(filter) = &level.filter {
                 terms.push(self.compose(filter.clone(), i + 1)?);
             }
         }
+        Ok(terms)
+    }
+
+    /// What the creators of the views may write, each to the relation that its view reads, and what
+    /// `access` allows for the named relation, whose columns are `columns`.
+    fn policy(
+        &self,
+        name: &str,
+        access: Option<(&WriteAccess, &[ColumnMeta])>,
+    ) -> Result<Option<WritePolicy>> {
+        let mut policy = WritePolicy::new(name);
+        if let Some((access, columns)) = access {
+            policy.limit(
+                access,
+                columns,
+                &self.writable,
+                self.visible(row_condition(access.read.right(), columns)?)?,
+                &self.schema,
+                |condition| self.compose(condition, 0),
+            )?;
+        }
+        for (level, writable) in &self.writable_below {
+            let right = self.levels[*level].right.as_ref().expect("recorded for it");
+            policy.limit(
+                &right.access,
+                &right.columns,
+                writable,
+                combine_conjuncts(self.filters(*level)?),
+                &self.schema,
+                |condition| self.compose(condition, level + 1),
+            )?;
+        }
+        Ok(policy.has_limits().then_some(policy))
+    }
+
+    /// [`Self::policy`] for a statement of the host.
+    fn policies(&self, name: &str) -> Result<Option<Arc<WritePolicies>>> {
+        let policy = self.policy(name, None)?;
+        let table = |policy| [(self.schema.table_id, Arc::new(policy))].into();
+        Ok(policy.map(table).map(Arc::new))
+    }
+
+    /// The filters of all levels, innermost first, and then the caller's predicate.
+    fn visible(&self, predicate: Option<BoundExpr>) -> Result<Option<BoundExpr>> {
+        let mut terms = self.filters(0)?;
         if let Some(predicate) = predicate {
             terms.push(self.compose(predicate, 0)?);
         }
         Ok(combine_conjuncts(terms))
     }
 
-    /// Filters a new row must pass, innermost first.
+    /// Filters a new row must pass, innermost first. The rights of creators are not among them, see
+    /// [`Self::policy`].
     fn checks(&self) -> Result<Vec<ViewCheck>> {
         let mut cascade = false;
         let mut required = Vec::new();
-        for (i, level) in self.levels.iter().enumerate() {
+        for (i, level) in (self.levels.iter().enumerate()).filter(|(_, level)| level.is_view()) {
             cascade |= level.check == ViewCheckOption::Cascaded;
             if (cascade || level.check == ViewCheckOption::Local)
                 && let Some(filter) = &level.filter
@@ -392,6 +507,7 @@ impl ViewMapping {
     fn stamps(&self, event: TriggerEvent) -> Vec<TriggerStamp> {
         self.levels
             .iter()
+            .filter(|level| level.is_view())
             .map(|l| TriggerStamp {
                 view: l.id,
                 event,
@@ -411,20 +527,20 @@ pub(crate) struct ViewChain {
     pub columns: Vec<ColumnMeta>,
     /// The table at the bottom.
     pub table: TableSchema,
-    /// From the view that reads the table up to the named one. For a user, its right to read the
-    /// named relation follows.
+    /// From the view that reads the table up to the named one, each with the right of its creator
+    /// below it. For a user, its right to read the named relation follows.
     pub levels: Vec<ViewChainLevel>,
     /// The table column each output writes, unless it is read-only.
     pub writable: Vec<Option<usize>>,
     /// The table column each output shows unchanged.
     pub bare: Vec<Option<usize>>,
-    /// What the user may write to the table.
+    /// What the user and the creators of the views may write to the table.
     pub policy: Option<WritePolicy>,
 }
 
 pub(crate) struct ViewChainLevel {
     pub name: String,
-    /// `None` for the right of a user.
+    /// `None` for the right of a user or a creator.
     pub identity: Option<ViewIdentity>,
     /// Over the columns of the level below.
     pub filter: Option<BoundExpr>,
@@ -479,7 +595,7 @@ pub(crate) fn resolve_view_chain(
         columns = entry.columns;
     } else if let Some(view) = db.get_view(name) {
         let (query, plain) = bind_materialized(db, &view)?;
-        mapping = ViewMapping::walk(db, ViewLevel::materialized(&view), &query, plain)?;
+        mapping = ViewMapping::walk(db, ViewLevel::materialized(db, &view), &query, plain)?;
         columns = view_columns(&view);
         relation = RelationId::View(view.view_id());
     } else {
@@ -496,7 +612,7 @@ pub(crate) fn resolve_view_chain(
         }
     }
 
-    let mut policy = None;
+    let policy = mapping.policy(name, access.map(|access| (access, columns.as_slice())))?;
     let mut right = None;
     // The outputs of the named relation that the chain shows.
     let mut shown: Vec<usize> = (0..columns.len()).collect();
@@ -507,15 +623,6 @@ pub(crate) fn resolve_view_chain(
         }
         shown.retain(|&column| access.read.shows_column(column));
         let filter = row_condition(access.read.right(), &columns)?;
-        policy = Some(WritePolicy::new(
-            name,
-            access,
-            &columns,
-            &mapping.writable,
-            mapping.visible(filter.clone())?,
-            &mapping.schema,
-            |condition| mapping.compose(condition, 0),
-        )?);
         let output = |&index: &usize| BoundExpr::ColumnRef {
             index,
             name: columns[index].name.clone(),
@@ -547,16 +654,17 @@ pub(crate) fn resolve_view_chain(
         }
         width = level.outputs.len();
         levels.push(ViewChainLevel {
-            identity: Some(match level.registration_id {
-                Some(registration_id) => ViewIdentity::Materialized {
+            identity: match level.registration_id {
+                Some(registration_id) => Some(ViewIdentity::Materialized {
                     name: level.name.clone(),
                     registration_id,
-                },
-                None => ViewIdentity::Ordinary {
+                }),
+                None if level.is_view() => Some(ViewIdentity::Ordinary {
                     id: level.id,
                     generations: level.generations,
-                },
-            }),
+                }),
+                None => None,
+            },
             name: level.name,
             filter: level.filter,
             outputs: level.outputs,
@@ -728,6 +836,7 @@ impl ViewTarget {
         self,
         mut sources: QueryBindings,
         stamps: Vec<TriggerStamp>,
+        policies: Option<Arc<WritePolicies>>,
         route: BoundViewRoute,
     ) -> Result<BoundStatement> {
         let id = self.entry.view_id;
@@ -744,6 +853,7 @@ impl ViewTarget {
             event: self.event,
             bindings: sources,
             stamps,
+            policies,
             route,
         })))
     }
@@ -819,7 +929,8 @@ impl ViewTarget {
                     statement: Box::new(statement),
                 };
                 let stamps = mapping.stamps(self.event);
-                self.finish(sources, stamps, route)
+                let policies = mapping.policies(&self.entry.name)?;
+                self.finish(sources, stamps, policies, route)
             }
             Route::Trigger {
                 name,
@@ -839,7 +950,7 @@ impl ViewTarget {
                     actions,
                     returning,
                 });
-                self.finish(sources, stamps, route)
+                self.finish(sources, stamps, None, route)
             }
         }
     }
@@ -896,7 +1007,8 @@ impl ViewTarget {
                     statement: Box::new(statement),
                 };
                 let stamps = mapping.stamps(self.event);
-                self.finish(QueryBindings::default(), stamps, route)
+                let policies = mapping.policies(&self.entry.name)?;
+                self.finish(QueryBindings::default(), stamps, policies, route)
             }
             Route::Trigger {
                 name,
@@ -917,7 +1029,7 @@ impl ViewTarget {
                     actions,
                     returning,
                 });
-                self.finish(QueryBindings::default(), stamps, route)
+                self.finish(QueryBindings::default(), stamps, None, route)
             }
         }
     }
@@ -963,7 +1075,8 @@ impl ViewTarget {
                     statement: Box::new(statement),
                 };
                 let stamps = mapping.stamps(self.event);
-                self.finish(QueryBindings::default(), stamps, route)
+                let policies = mapping.policies(&self.entry.name)?;
+                self.finish(QueryBindings::default(), stamps, policies, route)
             }
             Route::Trigger {
                 name,
@@ -984,7 +1097,7 @@ impl ViewTarget {
                     actions,
                     returning,
                 });
-                self.finish(QueryBindings::default(), stamps, route)
+                self.finish(QueryBindings::default(), stamps, None, route)
             }
         }
     }

@@ -1,10 +1,10 @@
 # Users and permissions — implementation results
 
-- **Snapshot** — 2026-12-23. U1 is `58c3c8e`, U2 the working tree based on it
+- **Snapshot** — 2026-12-23. U1 is `58c3c8e`, U2 `3f05cbb`, U3 `4df86bd`, U4 `f4110d6`, U5 the commit after it
 - **Specification** — [Users and permissions](../specs/users_permissions.md)
 - **Plan** — [Phases U1–U8](user_permissions_plan.md)
 
-**Current status.** U1 and U2 are implemented. Boundaries work, but only a test switch marks relations until U3. Users and rights are stored and can be changed, but **nothing enforces them** before U3.
+**Current status.** U1 to U5 are implemented. Users can read, apply Z-sets and create views. Their SQL cannot write before U6.
 
 ## 1. U1 — Conditions run in the right order
 
@@ -388,3 +388,79 @@ At least one test failed for each of these. The check for missing rights first w
 - **An expression of a view of the host that fails** for a hidden value fails the call of the user, without the message. This is the same as for reading.
 - **Conditions of `INSERT`, `UPDATE` and `DELETE` can use hidden columns.** Whether a write is refused then tells something about their values, as the host decided with the condition.
 - **The cost was not measured.** Each row of a user is checked twice and its old version is read once more. M6 measures it.
+
+## 14. U5 — Views and revocation
+
+| Step | Place |
+| --- | --- |
+| Rights of creators, `CREATE` and `DROP` by users | [`rights/creator.rs`](../src/rights/creator.rs), `create_dbsp_materialized_view` in [`sql/views.rs`](../src/sql/views.rs) |
+| Definitions bound with the rights of the creator | `expand_view` in [`binder/ordinary.rs`](../src/sql/binder/ordinary.rs), `SavedCatalog` in [`binder/catalog.rs`](../src/sql/binder/catalog.rs) |
+| Writes through views | `ViewMapping::policy` in [`binder/view_dml.rs`](../src/sql/binder/view_dml.rs), `ViewWritePlan::policies` |
+| Unreadable, drop, compare on open | [`db/revocation.rs`](../src/db/revocation.rs) |
+| `DROP USER` | `RightsStatement::DropUser` in [`rights/store.rs`](../src/rights/store.rs) |
+
+### Differences from the plan
+
+- **`SELECT *` counts too.** If the creator of an ordinary view reads other columns than before, a view with `SELECT *` would change its shape. It fails with `RightsChanged` until the old rights are back.
+- **Statements of the host can go stale.** A prepared statement or stream over an ordinary view of a user, and a Z-set target through one, end with every change of rights, because their plans contain the old ones.
+- **`REVOKE` succeeds even if a view cannot be dropped from disk.** The view is unreadable anyway. The next change or the next open drops it.
+- **If the stored rights are damaged,** ordinary views of users that are not known stay, but are unreadable. A materialized view whose hash differs is dropped. It can be created again, an ordinary view could not.
+- **Tables of a dropped user stay.** Their creator ID is never used again, so they belong to the host.
+- **`DROP` by a user names only the views above that it can read.** If there are others, it still fails.
+- **`ALTER MATERIALIZED VIEW`, triggers and `EXPLAIN` stay with the host.**
+- **A filter that can be `NULL` no longer lets a later one fail.** Circuits evaluate the filters of a scan as one `AND`, so a condition that was `NULL` did not protect the next filter. `lower.rs` now turns `NULL` into `FALSE` there.
+
+### What U6 should know
+
+- **`Caller::write` only needs `SELECT`,** and says nothing about missing rights to write until a row is checked. A statement must refuse them earlier.
+- **`ViewMapping::policy` already takes the right of a user** besides those of the creators. Only Z-sets use it so far.
+- **Triggers run without policies,** also inside a statement with some. Until users can write, nothing tests this.
+- **`Caller::droppable`** is the check of UP-7, for views only.
+- **Tables can store a creator,** but no table has one yet.
+
+## 15. U5 — Checks
+
+| Check | Result |
+| --- | --- |
+| `cargo fmt --all -- --check` | Passed |
+| `cargo clippy --locked --all-targets` | One warning about a type for tests, fixed after the run. None since |
+| `cargo test --locked --all-targets`, 47 binaries, four at a time next to a release build | 1,576 passed, 2 failed, 7 ignored |
+| `cargo test --locked --release --test concurrency_tests` | 27 passed |
+
+Both failures also happen without U5. `readers_never_see_an_evicted_view_as_empty` needs an eviction within 20 ms: eight at a time, it failed in 6 of 20 runs of unmodified `f4110d6` and in 5 of 20 with U5. `g7_variance_and_mode_are_exact_across_threads_and_spills` exceeds its memory limit under load, as in U1. It passed 15 of 15 runs alone.
+
+### Random tests
+
+| Test | Seeds | Statements | Result |
+| --- | --- | --- | --- |
+| Comparison of two databases, now with views that the user creates | 1–12 | 3,000: 1,378 with rows, 1,132 without, 490 errors, 448 views, 184 hidden changes of rights | Passed |
+| The same | 501–512 | 3,000: 1,297 with rows, 1,276 without, 427 errors, 463 views, 166 hidden changes of rights | Passed |
+| Race of `REVOKE` with readers, streams, slots, writes and new views | 8 runs | About 3,000 reads, 1,100 streams, 800 changes and 800 writes each | Passed |
+
+### Tests
+
+- **[`permission_view_tests.rs`](../tests/permission_view_tests.rs)** — Creating and dropping views, reading and writing with the rights of the creator, every kind of revocation under open statements, streams and slots, `DROP USER`, definitions that would fail on hidden rows.
+- **[`db/tests/rights.rs`](../src/db/tests/rights.rs)** — A crash at every step after a change of rights, a view that cannot be dropped, a view that is created meanwhile, damaged rights.
+- **[`concurrency_tests.rs`](../tests/concurrency_tests.rs)** — The race.
+
+### Removed protections
+
+Each was removed in a separate copy of the code.
+
+| Area | Removed |
+| --- | --- |
+| Binding | The rights of the creator for ordinary views and for stored definitions, and for writes through views |
+| `CREATE` and `DROP` | The right `CREATE VIEW`, the check of the creator, the comparison of the rights before a view is registered, the refusal while a user is being dropped |
+| Revocation | Making views unreadable, ending their readers and slots, dropping the views above, the comparison on open, dropping ordinary views of dropped users |
+| Host | Ending prepared statements, streams and targets, the check after a query has run |
+| Other | The check for views of others in `DROP USER`, names of hidden views in errors, `NULL` as `FALSE` |
+
+At least one test failed for each of these. The refusal while a user is being dropped and the check after a query first went unnoticed and have tests now.
+
+**One removal goes unnoticed:** lifting the policies while a trigger runs. Before U6, no statement that fires a trigger has any.
+
+## 16. U5 — Open points
+
+- **Any larger right drops materialized views too,** because their hash changes (UP-21). Grant rights before the user builds views with them.
+- **Dropping views is not part of the change of rights.** A failure is not reported, only repaired later.
+- **Building a view again is up to the application.** Nothing remembers that it existed.

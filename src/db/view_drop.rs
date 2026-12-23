@@ -13,6 +13,8 @@ pub(super) struct CatalogChange<'a> {
     pub(super) extra_tables: &'a [Arc<TableHandle>],
     pub(super) extra_indexes: &'a [Arc<IndexHandle>],
     pub(super) added_view: Option<&'a ViewCatalogEntry>,
+    /// The creator of `added_view`, `None` for the host.
+    pub(super) view_creator: Option<ViewCreator>,
     pub(super) removed_view: Option<ViewId>,
     pub(super) ordinary_views: Option<&'a [OrdinaryViewEntry]>,
     pub(super) cdc_config: Option<&'a CdcConfig>,
@@ -114,6 +116,9 @@ impl CatalogWriter {
             }
             view_ttl.retain(|id, _| views.iter().any(|v| v.view_id == *id));
             let mut view_creators = cat.view_creators.clone();
+            if let (Some(view), Some(creator)) = (change.added_view, change.view_creator) {
+                view_creators.insert(view.view_id, creator);
+            }
             view_creators.retain(|id, _| views.iter().any(|v| v.view_id == *id));
             let mut subscriptions = change.subscriptions.unwrap_or(&cat.subscriptions).to_vec();
             if let Some(tid) = change.excluding_table {
@@ -174,7 +179,7 @@ impl CatalogWriter {
 }
 
 /// A catalog image and where the log has it.
-type LoggedImage = (PageBuf, Lsn);
+pub(super) type LoggedImage = (PageBuf, Lsn);
 
 /// A view that is cancelled and out of the durable catalog, but still registered.
 pub(super) struct PendingViewDrop {
@@ -197,19 +202,37 @@ pub(super) struct ViewDropper {
 }
 
 impl ViewDropper {
+    #[cfg(test)]
+    pub(super) fn begin(&self, name: &str) -> Result<Option<PendingViewDrop>> {
+        self.begin_if(name, None)
+    }
+
     /// Commit to dropping `name`. `None` if there is no such view or it is being dropped.
     ///
     /// The catalog without the view is queued in the WAL before anything else changes, under
     /// the same registry lock. If that fails, nothing has happened. Once it is queued, recovery
     /// may apply it, so the drop goes through whatever happens next.
-    pub(super) fn begin(&self, name: &str) -> Result<Option<PendingViewDrop>> {
+    ///
+    /// With `expected`, fails if `name` is another view.
+    pub(super) fn begin_if(
+        &self,
+        name: &str,
+        expected: Option<ViewId>,
+    ) -> Result<Option<PendingViewDrop>> {
         let _checkpoint = self.checkpoint_gate.read().unwrap();
         let _persist = self.writer.persist_lock.lock().unwrap();
-        let logged = self.views.begin_drop(name, |view| self.log_drop(view))?;
+        let logged = self.views.begin_drop(name, |view| {
+            if expected.is_some_and(|id| id != view.view_id()) {
+                return Err(Error::SqlPlan(format!(
+                    "materialized view '{name}' was created again"
+                )));
+            }
+            self.log_drop(view)
+        })?;
         Ok(self.install(logged))
     }
 
-    /// [`Self::begin`] for a view that nobody uses. `None` if the view is in use, not past its
+    /// [`Self::begin_if`] for a view that nobody uses. `None` if the view is in use, not past its
     /// TTL, read by another view or a durable slot, or gone.
     pub(super) fn begin_expiry(
         &self,
@@ -228,6 +251,8 @@ impl ViewDropper {
     fn log_drop(&self, view: &Arc<MaterializedView>) -> Result<Option<LoggedImage>> {
         let id = view.view_id();
         if id.is_in_memory() {
+            let mut cat = self.writer.catalog.write().unwrap();
+            cat.view_creators.remove(&id);
             return Ok(None);
         }
         if self.cdc.references_view(id) {
@@ -236,6 +261,12 @@ impl ViewDropper {
                 view.name()
             )));
         }
+        self.log_removal(id).map(Some)
+    }
+
+    /// Queue the catalog without a durable view, and remove its entry. Its event time stays, see
+    /// [`CatalogWriter::page`].
+    pub(super) fn log_removal(&self, id: ViewId) -> Result<LoggedImage> {
         let image = self.writer.page(&CatalogChange {
             removed_view: Some(id),
             ..CatalogChange::default()
@@ -246,7 +277,7 @@ impl ViewDropper {
         cat.cdc_config.remove_view(id);
         cat.view_ttl.remove(&id);
         cat.view_creators.remove(&id);
-        Ok(Some((image, lsn)))
+        Ok((image, lsn))
     }
 
     fn install(

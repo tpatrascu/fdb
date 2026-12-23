@@ -35,6 +35,8 @@ pub(crate) struct RightsStore {
     /// Locked during a change, also while conditions are bound. A relation that is dropped
     /// meanwhile loses its rights afterwards. Lock order: this lock, then the locks of DDL.
     stored: Mutex<Stored>,
+    /// Users that a change is about to drop. Nobody may create a view over one of theirs anymore.
+    dropping: Mutex<Vec<UserId>>,
 }
 
 /// What the table holds.
@@ -45,6 +47,8 @@ struct Stored {
     rows: BTreeMap<RowKey, Vec<RowId>>,
     /// Nobody knows what the table holds, for this reason.
     unknown: Option<String>,
+    /// Some rows could not be read, so a user can be missing that was never dropped.
+    damaged: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -77,6 +81,16 @@ impl RightsStore {
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .version
+    }
+
+    /// Whether a change is about to drop this user. `None` is the host.
+    pub(crate) fn is_being_dropped(&self, user: Option<UserId>) -> bool {
+        let dropping = self.dropping.lock().unwrap_or_else(|e| e.into_inner());
+        user.is_some_and(|user| dropping.contains(&user))
+    }
+
+    fn set_dropping(&self, users: Vec<UserId>) {
+        *self.dropping.lock().unwrap_or_else(|e| e.into_inner()) = users;
     }
 
     #[cfg(test)]
@@ -306,6 +320,11 @@ impl Database {
     /// When this returns, the change is durable, also if `sync_on_commit` is off. It applies to
     /// every later call, also in a transaction that is already open.
     ///
+    /// A materialized view that a user created contains what this user could read. If a change
+    /// affects that, it drops the view, its durable slots and all materialized views above it.
+    /// Their readers get [`Error::RightsChanged`]. `DROP USER` also drops the views of the user, and
+    /// fails if somebody else has a view over one of them.
+    ///
     /// After [`Error::CommitOutcomeUnknown`] or a failure to sync the log, the old rights stay
     /// in effect and further changes are refused. Reopening the database shows whether the change
     /// was stored.
@@ -317,14 +336,41 @@ impl Database {
     pub(crate) fn apply_rights_statements(&self, statements: &[RightsStatement]) -> Result<()> {
         let mut stored = lock(&self.rights().stored);
         stored.check_known()?;
-        let mut rights = Rights::clone(&self.rights().current());
+        let before = self.rights().current();
+        let mut rights = Rights::clone(&before);
         self.forget_dropped(&mut rights);
         crate::stack::preparing(self.memory_manager(), || {
             let mut statements = statements.iter();
             statements.try_for_each(|statement| self.apply(&mut rights, statement))
         })?;
+        struct Dropping<'a>(&'a RightsStore);
+        impl Drop for Dropping<'_> {
+            fn drop(&mut self) {
+                self.0.set_dropping(Vec::new());
+            }
+        }
+        let mut dropped = before.users.keys().copied().collect::<Vec<_>>();
+        dropped.retain(|user| !rights.users.contains_key(user));
+        // First, so that no such view appears after the check.
+        self.rights().set_dropping(dropped.clone());
+        let _dropping = Dropping(self.rights());
+        if !dropped.is_empty()
+            && let Some((view, below)) = self.view_over_views_of(&dropped)
+        {
+            return Err(Error::SqlExec(format!(
+                "cannot drop the user who created view '{below}' because view '{view}' of somebody \
+                 else depends on it"
+            )));
+        }
+        #[cfg(test)]
+        self.run_test_rights_hook("users checked");
         self.store_rights(&mut stored, &rights)?;
         self.rights().replace(rights);
+        #[cfg(test)]
+        self.run_test_rights_hook("rights replaced");
+        if self.drop_views_without_rights() {
+            self.forget_rights_to_dropped(&mut stored);
+        }
         Ok(())
     }
 
@@ -479,12 +525,15 @@ impl Database {
     /// An error is not reported, because the relation is gone in any case. Its ID is never used
     /// again, so what stays in the table is harmless, and the next change removes it.
     pub(crate) fn remove_rights_to_dropped(&self) {
-        let mut stored = lock(&self.rights().stored);
+        self.forget_rights_to_dropped(&mut lock(&self.rights().stored));
+    }
+
+    fn forget_rights_to_dropped(&self, stored: &mut Stored) {
         let mut rights = Rights::clone(&self.rights().current());
         self.forget_dropped(&mut rights);
         let rights = self.rights().replace(rights);
         if stored.check_known().is_ok() {
-            let _ = self.store_rights(&mut stored, &rights);
+            let _ = self.store_rights(stored, &rights);
         }
     }
 
@@ -519,10 +568,14 @@ impl Database {
         let mut rights = Rights::default();
         for row_id in row_ids {
             let row = match txn.get_system(TableId::RIGHTS, row_id) {
-                Err(Error::CorruptPage { .. } | Error::InvalidSchema(_)) => continue,
+                Err(Error::CorruptPage { .. } | Error::InvalidSchema(_)) => {
+                    stored.damaged = true;
+                    continue;
+                }
                 row => row?,
             };
             let Some(row) = row.and_then(|row| decode(&row.values)) else {
+                stored.damaged = true;
                 continue;
             };
             let (key, user) = match row {
@@ -557,17 +610,34 @@ impl Database {
         rights
             .rights
             .retain(|(user, ..), _| users.contains_key(user));
-        self.check_loaded(&mut rights, |_| true);
+        self.check_loaded(&mut rights, |_, _| true);
         stored.rights = Arc::new(rights.clone());
         self.rights().replace(rights);
         Ok(())
+    }
+
+    /// Whether every user that exists was loaded.
+    pub(crate) fn knows_all_users(&self) -> bool {
+        let stored = lock(&self.rights().stored);
+        stored.unknown.is_none() && !stored.damaged
+    }
+
+    /// Bind the rights to a materialized view that was just registered, so that the views above it
+    /// can be restored with them.
+    pub(crate) fn load_rights_to(&self, view: ViewId) {
+        let mut stored = lock(&self.rights().stored);
+        let mut rights = Rights::clone(&self.rights().current());
+        self.check_loaded(&mut rights, |relation, right| {
+            relation == RelationId::View(view) && right.problem.as_deref() == Some(VIEW_NOT_LOADED)
+        });
+        stored.rights = self.rights().replace(rights);
     }
 
     /// The part of [`Self::load_rights`] that needs the materialized views.
     pub(crate) fn finish_loading_rights(&self) {
         let mut stored = lock(&self.rights().stored);
         let mut rights = Rights::clone(&self.rights().current());
-        self.check_loaded(&mut rights, |right| {
+        self.check_loaded(&mut rights, |_, right| {
             right.problem.as_deref() == Some(VIEW_NOT_LOADED)
         });
         stored.rights = self.rights().replace(rights);
@@ -580,9 +650,9 @@ impl Database {
     }
 
     /// Set the problems of the rights that `select` accepts.
-    fn check_loaded(&self, rights: &mut Rights, select: impl Fn(&Right) -> bool) {
+    fn check_loaded(&self, rights: &mut Rights, select: impl Fn(RelationId, &Right) -> bool) {
         for ((_, relation, _), right) in &mut rights.rights {
-            let Some(relation) = relation.filter(|_| select(right)) else {
+            let Some(relation) = relation.filter(|id| select(*id, right)) else {
                 continue;
             };
             let right = Arc::make_mut(right);
