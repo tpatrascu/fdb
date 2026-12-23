@@ -245,6 +245,9 @@ same rows or both fail. Try every DDL statement as creator, as another user and 
 
 ## 9. U7 — Subscriptions
 
+**Done.** Differences from these steps and what U8 should know are in the
+[results](user_permissions_results.md#20-u7--subscriptions).
+
 1. Implement `restrict_scope`. Combine both conditions as text in parentheses. Bind the
    result once more, because a condition may use an older name of its table.
 2. Implement `check` by comparing the user's right to each relation with the one that was

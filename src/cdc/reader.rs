@@ -670,6 +670,10 @@ impl CdcSlotReader {
     pub fn generation(&self) -> u64 {
         self.slot.generation
     }
+    /// The slot as it was when this reader was opened.
+    pub(crate) fn slot(&self) -> &CdcSlot {
+        &self.slot
+    }
     pub fn position(&self) -> u64 {
         self.delivered
     }

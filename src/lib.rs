@@ -261,6 +261,7 @@ pub use ingest::{
 pub use mvcc::hint_sweeper::{HintSweepResult, HintSweeperConfig, HintSweeperStats};
 pub use page::DEFAULT_PAGE_SIZE;
 pub use page::meta::{ViewRefreshMode, ViewStorage};
+pub use rights::{RestrictedScope, SlotRights};
 pub use sql::planner::PreparedStatement;
 pub use sql::types::ColumnMeta;
 pub use sql::{CancelToken, ReadOnlyGuard, SqlBatchStream, SqlResult, SqlSession};

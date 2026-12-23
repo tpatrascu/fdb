@@ -23,7 +23,7 @@ use crate::dbsp::usage::ViewUses;
 use crate::error::{Error, Result};
 use crate::exec::ExecutionStats;
 use crate::ingest::{ApplyContext, IngestCounts, IngestDelta, IngestTarget};
-use crate::rights::{Call, Caller, Rights, UserErrors};
+use crate::rights::{Call, Caller, NamedUser, Rights, UserErrors};
 pub use crate::sql::executor::{CancelToken, ReadOnlyGuard, SqlBatchStream};
 use crate::sql::executor::{
     PreparedStamps, execute_session_plan, execute_session_stream, validate_stamps,
@@ -69,13 +69,8 @@ pub struct SqlSession {
     settings: SessionSettings,
     last_exec_stats: ExecutionStats,
     view_boundaries: bool,
-    user: Option<SessionUser>,
+    user: Option<NamedUser>,
     last_original_error: Arc<Mutex<Option<Arc<Error>>>>,
-}
-
-struct SessionUser {
-    id: UserId,
-    name: String,
 }
 
 impl SqlSession {
@@ -119,11 +114,7 @@ impl SqlSession {
     /// **Only SQL is restricted.** Methods such as [`Self::db`], [`Self::set_setting`] and
     /// [`Self::last_exec_stats`] are for the host and stay as they are.
     pub fn set_user(&mut self, user: Option<&str>) -> Result<()> {
-        let find = |name: &str| -> Result<SessionUser> {
-            let id = self.db.rights().current().user(name)?;
-            let name = name.into();
-            Ok(SessionUser { id, name })
-        };
+        let find = |name| NamedUser::find(&self.db, name);
         self.user = user.map(find).transpose()?;
         Ok(())
     }
@@ -145,11 +136,7 @@ impl SqlSession {
         let Some(user) = &self.user else {
             return Ok(None);
         };
-        let rights = self.db.rights().current();
-        if !rights.users.contains_key(&user.id) {
-            return Err(Error::UserNotFound(user.name.clone()));
-        }
-        Ok(Some((user.id, rights)))
+        Ok(Some((user.id, user.rights(&self.db)?)))
     }
 
     fn errors(&self, call: Call) -> Option<UserErrors> {

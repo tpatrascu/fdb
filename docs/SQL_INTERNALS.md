@@ -247,6 +247,19 @@ With a user, `bind_table_factor_query` asks `RelationCatalog::read_access` befor
 - **Plans belong to a user and a version of the rights** (`PreparedStatement::rights`). A stream compares the version before every batch.
 - **Errors pass through one function** without a wildcard, in [`rights/errors.rs`](../src/rights/errors.rs). What may name something hidden becomes `Error::Withheld`.
 
+### Subscriptions of a User
+
+A [subscription with the rights of a user](RUST_API.md#copies-with-the-rights-of-a-user-rightsscopers) has them in the predicate of its slot, as text ([`rights/scope.rs`](../src/rights/scope.rs)):
+
+```sql
+COALESCE((<condition of the right>), FALSE) AND (<predicate of the subscription>)
+```
+
+- **`COALESCE`** keeps the second part away from hidden rows. `AND` evaluates it for `NULL` too, and it may fail.
+- **Both texts are bound on their own first.** Otherwise `TRUE) OR (TRUE` could close the parenthesis. Each ends with a line break, which ends a `--` comment.
+- **A right without a condition is `TRUE`.** So every slot says which condition it was created with, and `SlotRights::of_slot` compares it with the current right after a restart. It goes by the IDs in the slot, because the names in the scope may belong to other tables by then.
+- **`SlotRights::check` runs after an event was read** and before it is handed out. The rights may have changed while the source waited for it.
+
 ### Writes of a User
 
 Everything that a user writes is checked against a `WritePolicy` ([`rights/policy.rs`](../src/rights/policy.rs)) in `TxnState`. It has the rights of the user, the rights of every creator of a view in between and the filters of these views. All of them must allow the row. A write of the host through a view of a user has one too, without the rights of a writer.

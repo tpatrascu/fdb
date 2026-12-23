@@ -3408,6 +3408,180 @@ fn no_reader_sees_a_row_after_its_right_was_revoked() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// The right of a user changes while subscriptions are created and followed with it. No event
+/// arrives after a change has returned that hides one of its rows.
+#[test]
+fn no_subscription_delivers_a_row_after_its_right_was_revoked() {
+    use fdb::ingest::FrameEntry;
+    use fdb::{DatabaseSource, Error, ReplicationScope, ReplicationSource};
+    use fdb::{ExecBatch, SnapshotEvent, SourceEvent, SqlSession};
+    use std::sync::atomic::AtomicU64;
+    use std::time::{Duration, Instant};
+
+    /// The space that `app` reads after each change. Each differs from the one before.
+    const SPACES: [Option<i64>; 4] = [Some(1), None, Some(2), Some(1 << 40)];
+    const CHANGES: u64 = 240;
+    /// How often each case has to occur. On a busy machine, this takes more changes.
+    const ENOUGH: usize = 11;
+
+    fn spaces(rows: &ExecBatch) -> Vec<i64> {
+        let mut values = Vec::new();
+        rows.append_rows(&mut values).unwrap();
+        let space = |row: &Vec<Value>| match row[0] {
+            Value::Int64(space) => space,
+            ref other => panic!("{other:?}"),
+        };
+        values.iter().map(space).collect()
+    }
+    let dir = test_dir("subscription_rights_race");
+    let cfg = DbConfig {
+        sync_on_commit: false,
+        ..Default::default()
+    };
+    let db = Arc::new(Database::open(&dir, cfg).unwrap());
+    let grant = |space: i64| {
+        let to = format!("TO app WHERE space = {space}");
+        [
+            format!("GRANT SELECT ON t {to}"),
+            format!("GRANT SELECT ON v {to}"),
+        ]
+    };
+    let mut host = SqlSession::new(Arc::clone(&db));
+    host.execute_batch(
+        "CREATE TABLE t (space BIGINT NOT NULL, id BIGINT PRIMARY KEY);
+         INSERT INTO t VALUES (1, 1), (2, 2), (3, 3);
+         CREATE MATERIALIZED VIEW v AS SELECT space, id FROM t;
+         CREATE USER app;",
+    )
+    .unwrap();
+    host.execute_batch(&grant(1).join(";")).unwrap();
+    drop(host);
+    let (begun, returned) = (AtomicU64::new(0), AtomicU64::new(0));
+    let stop = AtomicBool::new(false);
+    let counts = [const { AtomicUsize::new(0) }; 4];
+    let [copied, changed_rows, refused, ended] = &counts;
+    thread::scope(|scope| {
+        let (db, stop, begun, returned) = (&db, &stop, &begun, &returned);
+        let counts = &counts;
+        let changer = scope.spawn(move || {
+            let enough = || counts.iter().all(|c| c.load(Ordering::Relaxed) >= ENOUGH);
+            let deadline = Instant::now() + Duration::from_secs(120);
+            for i in 1.. {
+                if i > CHANGES && (enough() || Instant::now() > deadline) {
+                    break;
+                }
+                let change = match SPACES[i as usize % SPACES.len()] {
+                    None => ["t", "v"].map(|name| format!("REVOKE ALL ON {name} FROM app")),
+                    Some(space) => grant(space),
+                };
+                begun.store(i, Ordering::SeqCst);
+                db.change_rights(&change.each_ref().map(String::as_str))
+                    .unwrap();
+                returned.store(i, Ordering::SeqCst);
+                thread::sleep(Duration::from_millis([0, 3, 10, 30][i as usize % 4]));
+            }
+        });
+        scope.spawn(move || {
+            let mut host = SqlSession::new(Arc::clone(db));
+            let mut id = 100;
+            while !stop.load(Ordering::Acquire) {
+                id += 1;
+                for sql in [
+                    format!("INSERT INTO t VALUES ({}, {id})", 1 + id % 2),
+                    format!("DELETE FROM t WHERE id = {}", id - 50),
+                ] {
+                    host.execute(&sql).unwrap();
+                }
+            }
+        });
+        for (number, relation) in ["t", "v", "t", "v"].into_iter().enumerate() {
+            scope.spawn(move || {
+                // `before` is the last change that had returned when the event was asked for.
+                let check = |before: u64, seen: &[i64], counter: &AtomicUsize| {
+                    let after = begun.load(Ordering::SeqCst);
+                    let allowed: Vec<_> = (before..=after)
+                        .filter_map(|i| SPACES[i as usize % SPACES.len()])
+                        .collect();
+                    assert!(
+                        seen.iter().all(|space| allowed.contains(space)),
+                        "{relation} sent {seen:?} between the changes {before} and {after}"
+                    );
+                    counter.fetch_add(seen.len(), Ordering::Relaxed);
+                };
+                // Whether to go on. The only errors are those of losing the right.
+                let or_ended = |result: fdb::Result<()>| match result {
+                    Ok(()) => true,
+                    Err(Error::RightsChanged(_)) => {
+                        ended.fetch_add(1, Ordering::Relaxed);
+                        false
+                    }
+                    Err(Error::TableNotFound(_)) => {
+                        refused.fetch_add(1, Ordering::Relaxed);
+                        thread::sleep(Duration::from_millis(1));
+                        false
+                    }
+                    Err(error) => panic!("{relation}: {error:?}"),
+                };
+                let name = relation.to_string();
+                let replicated = match relation {
+                    "t" => ReplicationScope::Tables(vec![(name, None)]),
+                    _ => ReplicationScope::View {
+                        name,
+                        predicate: None,
+                        key: Vec::new(),
+                    },
+                };
+                let slot = format!("slot_{number}");
+                let follow = |source: &mut DatabaseSource| -> fdb::Result<()> {
+                    let mut before = returned.load(Ordering::SeqCst);
+                    source.snapshot(&slot, &replicated, &mut |event| {
+                        if let SnapshotEvent::Rows { rows, .. } = event {
+                            check(before, &spaces(&rows), copied);
+                        }
+                        before = returned.load(Ordering::SeqCst);
+                        Ok(())
+                    })?;
+                    let generation = source.slot_state(&slot)?.unwrap().generation;
+                    source.complete_snapshot(&slot, generation)?;
+                    source.resume(&slot, generation)?;
+                    while !stop.load(Ordering::Acquire) {
+                        let before = returned.load(Ordering::SeqCst);
+                        let event = source.next(Duration::from_millis(5))?;
+                        let Some(SourceEvent::CommitPart(part)) = event else {
+                            continue;
+                        };
+                        for entry in part.entries {
+                            let (FrameEntry::Table { delta, .. } | FrameEntry::View { delta, .. }) =
+                                entry
+                            else {
+                                panic!("{entry:?}")
+                            };
+                            check(before, &spaces(&delta), changed_rows);
+                        }
+                    }
+                    Ok(())
+                };
+                while !stop.load(Ordering::Acquire) {
+                    let mut source = DatabaseSource::with_user(Arc::clone(db), "app").unwrap();
+                    or_ended(follow(&mut source));
+                    if let Some(state) = source.slot_state(&slot).unwrap() {
+                        source.drop_slot(&slot, state.generation).unwrap();
+                    }
+                }
+            });
+        }
+        let changed = changer.join();
+        stop.store(true, Ordering::Release);
+        changed.unwrap();
+    });
+    let counts = counts.each_ref().map(|c| c.load(Ordering::Relaxed));
+    println!("copied, changed, refused, ended: {counts:?}");
+    assert!(counts.iter().all(|&count| count >= ENOUGH), "{counts:?}");
+    assert!(db.list_cdc_slots().is_empty());
+    drop(db);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// The first materialized views of a database share the creation of their directory.
 #[test]
 fn the_first_views_can_be_created_at_the_same_time() {

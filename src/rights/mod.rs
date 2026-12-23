@@ -2,12 +2,14 @@
 //!
 //! All users and rights are in one immutable [`Rights`], which every change replaces. `store.rs`
 //! loads and changes them, `condition.rs` checks the row conditions, `policy.rs` decides which
-//! rows a user may write, and `creator.rs` with which rights a view runs.
+//! rows a user may write, `creator.rs` with which rights a view runs, and `scope.rs` what a
+//! subscription of a user copies.
 
 mod condition;
 mod creator;
 mod errors;
 mod policy;
+mod scope;
 mod store;
 
 use std::collections::BTreeMap;
@@ -16,6 +18,7 @@ use std::sync::Arc;
 pub(crate) use creator::{Creator, ViewSources, rights_changed, unbound};
 pub(crate) use errors::{Call, UserErrors, Written};
 pub(crate) use policy::{WriteAccess, WritePolicies, WritePolicy, row_condition};
+pub use scope::{RestrictedScope, SlotRights};
 pub(crate) use store::RightsStore;
 pub use store::{TABLE_NAME, describe_row};
 
@@ -179,6 +182,31 @@ enum Access {
     /// The user has another right to the relation, so it may know that it exists.
     Denied,
     Hidden,
+}
+
+/// The user that a session or a source works for. A new user with the same name is somebody else.
+#[derive(Debug, Clone)]
+pub(crate) struct NamedUser {
+    pub(crate) id: UserId,
+    pub(crate) name: String,
+}
+
+impl NamedUser {
+    pub(crate) fn find(db: &Database, name: &str) -> Result<Self> {
+        Ok(Self {
+            id: db.rights().current().user(name)?,
+            name: name.into(),
+        })
+    }
+
+    /// The rights of now. Fails if the user was dropped.
+    pub(crate) fn rights(&self, db: &Database) -> Result<Arc<Rights>> {
+        let rights = db.rights().current();
+        if !rights.users.contains_key(&self.id) {
+            return Err(Error::UserNotFound(self.name.clone()));
+        }
+        Ok(rights)
+    }
 }
 
 /// A user and the rights that apply to one call.

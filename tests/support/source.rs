@@ -18,6 +18,12 @@ pub fn framed(db: &Arc<Database>) -> Box<dyn ReplicationSource> {
     Box::new(FramedSource::new(db, 1 << 16))
 }
 
+/// The same with the rights of a user.
+pub fn framed_as(db: &Arc<Database>, user: &str) -> Box<dyn ReplicationSource> {
+    let inner = DatabaseSource::with_user(Arc::clone(db), user).unwrap();
+    Box::new(FramedSource::over(inner, db, 1 << 16))
+}
+
 pub fn all() -> SubscriptionOptions {
     SubscriptionOptions::new(ReplicationScope::AllTables)
 }
@@ -55,8 +61,12 @@ pub struct FramedSource {
 
 impl FramedSource {
     pub fn new(db: &Arc<Database>, max_bytes: usize) -> Self {
+        Self::over(DatabaseSource::new(Arc::clone(db)), db, max_bytes)
+    }
+
+    pub fn over(inner: DatabaseSource, db: &Arc<Database>, max_bytes: usize) -> Self {
         Self {
-            inner: DatabaseSource::new(Arc::clone(db)),
+            inner,
             decoder: FrameDecoder::new(db.memory_manager()),
             memory: Arc::clone(db.memory_manager()),
             max_bytes,

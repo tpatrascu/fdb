@@ -32,7 +32,7 @@ The crate root [lib.rs](../src/lib.rs) re-exports the engine surface by function
 | SQL engine | `SqlSession`, `SqlResult`, `SqlBatchStream`, `PreparedStatement`, `ColumnMeta`, `CancelToken`, `ReadOnlyGuard` | [sql/mod.rs](../src/sql/mod.rs), [executor.rs](../src/sql/executor.rs), [planner.rs](../src/sql/planner.rs), [sql/types.rs](../src/sql/types.rs) |
 | Logical CDC | `CdcConfig`, `CdcCaptureMode`, `CdcRecordingScope`, `CdcRetentionOverride`, `CdcEffectiveRetention`, `CdcLog`, `CdcReader`, `CdcBatch`, `CdcEntry`, `CdcDdlEvent`, `CdcSlot`, `CdcViewSnapshot`, `CdcStats`, `ViewCdcStats`, `CdcDegradation`, `DEFAULT_CDC_SEGMENT_SIZE_BYTES`, `DEFAULT_CDC_MAX_RETENTION_BYTES`, `DEFAULT_CDC_WAL_CHUNK_ROWS`, `DEFAULT_CDC_WAL_CHUNK_BYTES`, `MIN_CDC_WAL_CHUNK_BYTES`, `DEFAULT_CDC_MAX_TXN_DELTA_ROWS`, `DEFAULT_CDC_MAX_TXN_DELTA_BYTES`, `MAX_FRAME_PAYLOAD_LEN` | [cdc/mod.rs](../src/cdc/mod.rs), [cdc/log.rs](../src/cdc/log.rs), [cdc/reader.rs](../src/cdc/reader.rs) |
 | Z-set ingestion | `IngestTarget`, `IngestDelta`, `IngestCounts`, `IngestConfig`, `RowConflict`, `ConflictKind`, `IngestStream`, `IngestPosition`, `IngestStreamInfo`, `PushOutcome` | [ingest/mod.rs](../src/ingest/mod.rs) |
-| Copies of other databases | `Subscription`, `StepOutcome`, `SubscriptionWorker`, `SubscriptionStatus`, `SubscriptionActivity`, `SubscriptionOptions`, `ReplicationScope`, `SubscriptionEntry`, `SubscriptionState`, `OnDrop`, `AbandonedSlot`, `ReplicationSource`, `DatabaseSource`, `SnapshotEvent`, `SourceEvent`, `SourceIdentity`, `SourceSlotState` | [ingest/subscriber.rs](../src/ingest/subscriber.rs), [ingest/source.rs](../src/ingest/source.rs) |
+| Copies of other databases | `Subscription`, `StepOutcome`, `SubscriptionWorker`, `SubscriptionStatus`, `SubscriptionActivity`, `SubscriptionOptions`, `ReplicationScope`, `SubscriptionEntry`, `SubscriptionState`, `OnDrop`, `AbandonedSlot`, `ReplicationSource`, `DatabaseSource`, `SnapshotEvent`, `SourceEvent`, `SourceIdentity`, `SourceSlotState`, `RestrictedScope`, `SlotRights` | [ingest/subscriber.rs](../src/ingest/subscriber.rs), [ingest/source.rs](../src/ingest/source.rs), [rights/scope.rs](../src/rights/scope.rs) |
 | DBSP, spines & live views | `AbelianGroup`, `ZSet`, `IndexedZSet`, `ArrowZSetBatch`, `Delay`, `Integrate`, `Differentiate`, `IncrementalFilter`, `IncrementalMap`, `IncrementalDistinct`, `IncrementalGroupBy`, `IncrementalJoin`, `AggSpec`, `AggValue`, `ColumnarSpine`, `SpineKeySpec`, `SpineSnapshot`, `SpineStats`, `DbspCircuit`, `MaterializedView`, `ViewSpineStats` | [dbsp/mod.rs](../src/dbsp/mod.rs), [zset.rs](../src/dbsp/zset.rs), [operator.rs](../src/dbsp/operator.rs), [circuit.rs](../src/dbsp/circuit/mod.rs), [view.rs](../src/dbsp/view.rs), [spine.rs](../src/exec/spill/spine/mod.rs) |
 
 Two useful types are public in submodules rather than re-exported at the crate root:
@@ -567,6 +567,7 @@ worker.stop()?;
 | `ReplicationScope` | `AllTables`, `Tables` with an optional predicate for each, or `View` with an optional predicate and the columns that become the primary key. |
 | `SubscriptionOptions::name_prefix` | Put before the name of every copied table. |
 | `ReplicationSource` | What a source has to provide. `DatabaseSource` does so for a database in the same process. For another process, implement it over your connection and send [frames](#frames-for-another-process-ingestframers). |
+| `DatabaseSource::with_user(db, user) -> Result<Self>` | A source that delivers only what a user may read, see [below](#copies-with-the-rights-of-a-user-rightsscopers). |
 
 - **New tables only.** The names of the copies must be free. Columns, defaults and the primary key are
   copied, other indexes are not. Create useful ones locally.
@@ -659,6 +660,48 @@ followed by the projected user columns. All returned `RecordBatch`es are **detac
 buffer pool (page buffers are released before the batch is handed back, and `Utf8View`/`BinaryView`
 columns are compacted via `.gc()`), so batches own their data and may safely outlive the
 transaction.
+
+#### Copies with the rights of a user ([rights/scope.rs](../src/rights/scope.rs))
+
+A host can fill a second database with exactly what one [user](SQL.md#users-and-rights) may read, for
+example for the heavy reports of an app:
+
+```rust
+let source = Box::new(DatabaseSource::with_user(primary, "reports")?);
+let tasks = ("tasks".to_string(), Some("done".to_string()));
+let options = SubscriptionOptions::new(ReplicationScope::Tables(vec![tasks]));
+let subscription = replica.create_subscription("tasks", source, options)?;
+```
+
+- **The copy equals a `SELECT` of the user** at every commit of the source. The condition of the
+  right is added to the predicate of the slot. A predicate of the subscription is not evaluated on
+  hidden rows, so it cannot show one by failing.
+- **The user needs `SELECT` without a list of columns,** because a subscription copies whole rows and
+  follows `ADD COLUMN`. Otherwise it fails with `AccessDenied`. To leave out columns, grant a right to
+  a materialized view. `AllTables` is refused too, because it would include future tables.
+- **The subscription halts with `RightsChanged` once the right changes,** also if the user may read
+  more than before. No event arrives after `GRANT` or `REVOKE` has returned, not even one with a
+  commit from before. The copy stays as it is. Drop the subscription and create it again. This may
+  then be refused.
+- **Dropping one of its relations ends it too,** because the rights end with the relation. So
+  `DROP TABLE` is not repeated in the copy. `ADD COLUMN` and a rename are.
+- **Other changes of rights do not matter,** nor does granting the same condition again.
+- **Attach with the same user after a restart.** The slot still has the condition, and it is compared
+  with the current right. A source without a user would accept the slot as well, and one with a user
+  refuses a slot that was created without one.
+- **After a rename,** a condition such as `old_name.space = 1` cannot be used for a new subscription.
+  Grant the right again with the new name.
+
+If you create the slot yourself instead of using `DatabaseSource`:
+
+| Method | Description |
+| --- | --- |
+| `Database::restrict_scope(self: &Arc<Self>, user, &ReplicationScope) -> Result<RestrictedScope>` | Adds the rights of the user, or refuses the scope. `RestrictedScope::scope` is what to create the slot with. |
+| `Database::slot_rights(self: &Arc<Self>, user, &CdcSlot) -> Result<SlotRights>` | Call it after creating the slot, before handing out any row, and again after a restart. Fails with `RightsChanged` if the slot does not have the current rights of the user. |
+| `SlotRights::check(&self) -> Result<()>` | Call it for every event, **after** reading the event and before handing it out. |
+| `RestrictedScope::check(&self) -> Result<()>` | The same without a slot. It also fails if a name in the scope now belongs to another relation. |
+
+A subscription of the host itself, with `DatabaseSource::new`, has no limits.
 
 ### `PaxRangeCursor<'a>` and `ArrowPaxBatch` ([exec/mod.rs](../src/exec/mod.rs))
 

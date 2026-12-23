@@ -2,8 +2,8 @@
 
 **Status** — Proposed V1 extension, based on `5865624` and on
 [Z-set ingestion](zset_ingestion.md) as specified. Rights can be stored and
-limit what a session with a user reads and writes. Subscriptions of users are still
-missing, see the [results](../plans/user_permissions_results.md).
+limit what a session or a subscription with a user reads and writes. The costs are not
+measured yet, see the [results](../plans/user_permissions_results.md).
 
 **Scope** — Limit what each app can read and change when several apps share one
 database. A **user** in fdb stands for a program, such as an app or a plugin,
@@ -411,6 +411,9 @@ impl Database {
     pub fn restrict_scope(
         self: &Arc<Self>, user: &str, scope: &ReplicationScope,
     ) -> Result<RestrictedScope>;
+    /// The rights that a slot was created with. Fails with `RightsChanged` if the user has
+    /// other rights now.
+    pub fn slot_rights(self: &Arc<Self>, user: &str, slot: &CdcSlot) -> Result<SlotRights>;
 }
 impl RestrictedScope {
     /// The scope to create the slot with.
@@ -418,16 +421,23 @@ impl RestrictedScope {
     /// Fails with `RightsChanged` once the rights that were added have changed.
     pub fn check(&self) -> Result<()>;
 }
+impl SlotRights {
+    /// The same for the relations that the slot really has.
+    pub fn check(&self) -> Result<()>;
+}
 ```
 
-`DatabaseSource::with_user` uses both. A host with its own `ReplicationSource` calls
-them itself: `check` once after the slot was created and then before it hands out each
-event.
+`DatabaseSource::with_user` uses them. A host with its own `ReplicationSource` calls them
+itself: `slot_rights` after the slot was created and after a restart, and then
+`SlotRights::check` for each event, between reading it and handing it out. A scope has
+names, which can belong to other tables by the time the slot is created. The slot has IDs.
 
 **UP-23. Rules.** Combine the requested predicate with the condition by `AND`. The user
 needs `SELECT` without a column list, since a subscription copies whole rows and
 follows `ADD COLUMN`. To leave out columns, subscribe to a view. `AllTables` is
-refused, because it would include future tables.
+refused, because it would include future tables. The predicate must not see hidden rows,
+because it can fail (UP-10). Dropping a relation removes its rights, so it ends the
+subscription too.
 
 Subscriptions of the host itself are not restricted. A host that sends rows to other
 devices chooses the predicate itself, such as `space = 1`, and decides who receives

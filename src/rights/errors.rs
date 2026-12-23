@@ -208,8 +208,8 @@ impl ErrorScope<'_> {
 
             // What was refused is in the statement of the user.
             Error::TransactionsActive(_) => Error::TransactionsActive("run this statement".into()),
-            // Can name anything, or show how much hidden data there is. U7 lets through what its
-            // statements need.
+            // Can name anything, or show how much hidden data there is. Subscriptions are created
+            // by the host, also those of a user.
             Error::ViewEvicted { .. }
             | Error::LateEvent { .. }
             | Error::ReplicatedTableReadOnly { .. }

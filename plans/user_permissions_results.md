@@ -1,10 +1,10 @@
 # Users and permissions — implementation results
 
-- **Snapshot** — 2026-12-23. U1 is `58c3c8e`, U2 `3f05cbb`, U3 `4df86bd`, U4 `f4110d6`, U5 `b65bf64`, U6 the commit after it
+- **Snapshot** — 2026-12-23. U1 is `58c3c8e`, U2 `3f05cbb`, U3 `4df86bd`, U4 `f4110d6`, U5 `b65bf64`, U6 `2109e6c`, U7 the commit after it
 - **Specification** — [Users and permissions](../specs/users_permissions.md)
 - **Plan** — [Phases U1–U8](user_permissions_plan.md)
 
-**Current status.** U1 to U6 are implemented. Users can read and write with SQL and Z-sets, and create tables and views. Subscriptions (U7) and the costs (U8) are missing.
+**Current status.** U1 to U7 are implemented. Users can read and write with SQL and Z-sets, create tables and views, and be the source of a subscription. The costs (U8) are missing.
 
 ## 1. U1 — Conditions run in the right order
 
@@ -553,3 +553,73 @@ Two removals go unnoticed, because another check does the same:
 - **Dropping a table shows that hidden views read it,** but not which.
 - **DDL of a user needs a moment without open transactions,** like that of the host. A user can therefore see that others have some open.
 - **The cost was not measured.** M6 does.
+
+## 20. U7 — Subscriptions
+
+| Step | Place |
+| --- | --- |
+| `restrict_scope`, the predicate of a slot, checking the rights | [`rights/scope.rs`](../src/rights/scope.rs) |
+| `DatabaseSource::with_user` | [`ingest/source.rs`](../src/ingest/source.rs) |
+
+### Differences from the plan
+
+- **Two texts in parentheses are not enough.** `AND` evaluates its right side for `NULL` too, so a predicate such as `1 / (price - 777) > 0` could fail for a hidden row and show it (UP-10). The predicate is `COALESCE((condition), FALSE) AND (requested)`.
+- **The requested predicate is bound on its own first.** `TRUE) OR (TRUE` would otherwise have lifted the condition. Both texts end with a line break because of `--` comments.
+- **New: `Database::slot_rights`.** A scope has names and a slot has IDs. If tables exchange their names before the slot is created, the condition of one would filter the other. After a restart, there is no scope at all, only the slot. So `DatabaseSource` compares the slot itself with the current rights, after creating and when resuming it. `RestrictedScope::check` stays as in the specification and also fails if a name has another meaning now.
+- **A right without a condition adds `TRUE`.** Without that, a slot would not show that the right had no condition when it was created. The format of slots did not change.
+- **The check comes after an event was read, not before.** The rights can change while the source waits. The event is then lost, so the slot has to be resumed.
+- **The conditions are compared as texts.** Granting the same condition again changes nothing, the same rows in other words end the subscription.
+- **Dropping a relation ends the subscription** with `RightsChanged`, because its rights are gone. `DROP TABLE` does not reach the copy.
+
+### What U8 should know
+
+- **Every event compares the rights,** with one lookup per relation in the scope. This was not measured.
+- **`restrict_scope`, `slot_rights` and `with_user` are for the host.** They take a predicate, names of relations and a slot, so they belong in the review of public methods.
+
+## 21. U7 — Checks
+
+| Check | Result |
+| --- | --- |
+| `cargo fmt --all -- --check` | Passed |
+| `cargo clippy --locked --all-targets` | No warnings |
+| `cargo test --locked --all-targets`, 49 binaries, four at a time next to a release build | 1,606 passed, 1 failed, 7 ignored |
+| `cargo test --locked --release --test concurrency_tests` | 28 passed |
+
+**The failure was in the new race test,** which found no wrong row. Under load, it had seen only 7 changed rows and wants at least 11, because refused subscriptions tried again without a pause. They wait a millisecond now, and the rights go on changing until every case occurred often enough. After that, the debug suite passed 28 of 28, and the race three more times. The other binaries did not run again.
+
+### Random tests
+
+| Test | Seeds | Number | Result |
+| --- | --- | --- | --- |
+| Copies of a user against its `SELECT` | 1001–1200 | 14,460 commits with 214,092 rows, 3,114 subscriptions ended | Passed |
+
+Each seed copies two tables and two materialized views with random conditions and predicates. Some predicates fail for hidden rows. The copy is compared at every commit of the source. Rights change while a copy is behind, and both databases are reopened once. `cargo test` runs 8 seeds, `FDB_PERMISSION_COPIES` and `FDB_PERMISSION_SEED` change this.
+
+### Tests
+
+- **[`permission_subscription_tests.rs`](../tests/permission_subscription_tests.rs)** — What is copied and later changed, refused scopes and predicates, every kind of change of a right with and without reopening, changes that do not matter, renamed and dropped relations, slots that a host creates itself. A right is revoked at every point between two calls to the source and between two events of a snapshot, and while the source waits.
+- **[`concurrency_tests.rs`](../tests/concurrency_tests.rs)** — 240 changes of a right while four subscriptions to a table and a view are created and followed. No row arrives that no right in effect allowed.
+- **[`rights/scope.rs`](../src/rights/scope.rs)** — A predicate is only accepted for the condition that it was made with, also for conditions that contain parentheses, comments and the text of a predicate.
+
+### Removed protections
+
+Each was removed in a separate copy of the code.
+
+| Area | Removed |
+| --- | --- |
+| Predicate | The condition, `COALESCE`, the order of the two parts, both line breaks, binding the requested part on its own |
+| Scope | The refusal of a list of columns and of `AllTables`, the comparison of names |
+| Slot | Comparing it after it was created and when it is resumed, the current condition, the rest of its predicate |
+| Events | The check for a snapshot, for later events, after waiting instead of before, giving up the reader after an error |
+| `check` | All of it, that the user exists |
+
+At least one test failed for each of these. A dropped user with a table of its own, the check after waiting and giving up the reader went unnoticed at first and have tests now.
+
+One removal goes unnoticed: that `check` looks whether the relation still exists. `DROP TABLE` removes the rights to it shortly afterwards, so this only decides about the moment in between.
+
+## 22. U7 — Open points
+
+- **A host has to pass the same user again after a restart.** A source without a user accepts the slot too. It then still has its old condition, but nobody checks the rights.
+- **A new user with the name and the rights of a dropped one** can go on with its slot after a restart. It reads the same rows.
+- **The copy keeps its rows** when the subscription ends. The host decides whether to drop them.
+- **A condition that names its table** cannot be used for new subscriptions after a rename. The error says to grant the right again.
