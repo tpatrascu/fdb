@@ -33,9 +33,9 @@ use crate::exec::AtomicExecutionStats;
 use crate::exec::batch::{ExecBatch, compact_owned_byte_view_record_batch, zero_col_record_batch};
 use crate::exec::spill::spine::runs_key_weight_bound;
 use crate::exec::spill::{
-    ColumnarSpine, MemSpineRun, MemoryManager, MemoryReservation, ReservationKind,
-    RetiredSpineResources, SpillManager, SpineRun, SpineRunList, SpineRuns, SpineSnapshot,
-    ViewMemoryBudget, exec_batch_memory_bytes,
+    ColumnarSpine, CommitMergeBudget, MemSpineRun, MemoryManager, MemoryReservation,
+    ReservationKind, RetiredSpineResources, SpillManager, SpineRun, SpineRunList, SpineRuns,
+    SpineSnapshot, ViewMemoryBudget, exec_batch_memory_bytes,
 };
 use crate::page::meta::{ViewRefreshMode, ViewStorage, ViewTableBinding};
 use crate::rights::rights_changed;
@@ -4004,6 +4004,7 @@ impl ViewRegistry {
         let mut prepared: Vec<PreparedView<'_>> = Vec::new();
         let mut evicted: HashMap<ViewId, Arc<EvictionInfo>> = HashMap::new();
         let mut pause = None;
+        let merge_budget = CommitMergeBudget::start();
 
         for view in &ordered_sync_views {
             // Another commit may have evicted it before this one got its fallback lock.
@@ -4074,6 +4075,7 @@ impl ViewRegistry {
             }
             prepared.push(prep);
         }
+        drop(merge_budget);
         drop(pause);
 
         let compactions: u64 = prepared

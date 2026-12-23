@@ -1475,6 +1475,7 @@ pub(crate) use checkpoint::*;
 mod compact;
 use compact::*;
 mod ram;
+pub(crate) use ram::CommitMergeBudget;
 #[cfg(test)]
 use ram::RAM_MAX_RUNS;
 mod retain;

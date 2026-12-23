@@ -1,0 +1,287 @@
+//! `ORDER BY ... LIMIT` views under random changes. A model sorts all rows after every commit.
+
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+
+use fdb::sql::types::append_record_batch_rows;
+use fdb::{
+    CdcEntry, CdcReader, Database, DbConfig, RowId, SpineSnapshot, SqlResult, SqlSession, Value,
+};
+
+/// `(n, s)`, a row of table `t`. Few different values, so rows and sort values repeat.
+type Row = (i64, String);
+type Bag = BTreeMap<Row, i64>;
+
+struct TestDir(PathBuf);
+
+impl Drop for TestDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+struct Rng(u64);
+
+impl Rng {
+    fn below(&mut self, n: u64) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0 % n
+    }
+}
+
+struct Limit {
+    /// What follows `SELECT n, s FROM t`.
+    sql: &'static str,
+    keep: fn(&Row) -> bool,
+    order: fn(&Row, &Row) -> std::cmp::Ordering,
+    offset: usize,
+    limit: usize,
+}
+
+/// Rows with equal sort values are ordered by all their columns.
+const VIEWS: [Limit; 6] = [
+    Limit {
+        sql: "ORDER BY n, s LIMIT 5",
+        keep: |_| true,
+        order: |a, b| a.cmp(b),
+        offset: 0,
+        limit: 5,
+    },
+    Limit {
+        sql: "ORDER BY n DESC LIMIT 7 OFFSET 3",
+        keep: |_| true,
+        order: |a, b| b.0.cmp(&a.0).then_with(|| a.cmp(b)),
+        offset: 3,
+        limit: 7,
+    },
+    Limit {
+        sql: "ORDER BY s DESC, n LIMIT 1",
+        keep: |_| true,
+        order: |a, b| b.1.cmp(&a.1).then_with(|| a.cmp(b)),
+        offset: 0,
+        limit: 1,
+    },
+    Limit {
+        sql: "ORDER BY n LIMIT 40 OFFSET 20",
+        keep: |_| true,
+        order: |a, b| a.cmp(b),
+        offset: 20,
+        limit: 40,
+    },
+    // Often has fewer rows than the limit.
+    Limit {
+        sql: "WHERE n < 3 ORDER BY s, n LIMIT 20",
+        keep: |row| row.0 < 3,
+        order: |a, b| a.1.cmp(&b.1).then_with(|| a.cmp(b)),
+        offset: 0,
+        limit: 20,
+    },
+    Limit {
+        sql: "LIMIT 10 OFFSET 1",
+        keep: |_| true,
+        order: |a, b| a.cmp(b),
+        offset: 1,
+        limit: 10,
+    },
+];
+
+fn expected(view: &Limit, rows: &[(RowId, Row)]) -> Bag {
+    let mut rows: Vec<&Row> = rows
+        .iter()
+        .map(|r| &r.1)
+        .filter(|r| (view.keep)(r))
+        .collect();
+    rows.sort_unstable_by(|a, b| (view.order)(a, b));
+    let mut bag = Bag::new();
+    for row in rows.into_iter().skip(view.offset).take(view.limit) {
+        *bag.entry(row.clone()).or_default() += 1;
+    }
+    bag
+}
+
+fn add(bag: &mut Bag, row: &[Value], weight: i64) {
+    let [Value::Int64(n), Value::VarChar(s)] = row else {
+        panic!("{row:?}")
+    };
+    let key = (*n, s.to_string());
+    let count = bag.entry(key.clone()).or_default();
+    *count += weight;
+    if *count == 0 {
+        bag.remove(&key);
+    }
+}
+
+fn apply(snapshot: &SpineSnapshot, bag: &mut Bag) {
+    let cancel = AtomicBool::new(false);
+    let mut scan = snapshot.scan_all(&cancel).unwrap();
+    while let Some(batch) = scan.next_payload_batch().unwrap() {
+        let mut rows = Vec::new();
+        append_record_batch_rows(&batch.batch, &mut rows).unwrap();
+        for (i, row) in rows.iter().enumerate() {
+            add(bag, row, batch.weights_slice().map_or(1, |w| w[i]));
+        }
+    }
+}
+
+struct Tail {
+    name: String,
+    view: usize,
+    reader: CdcReader,
+    /// The first contents and all changes since.
+    state: Bag,
+}
+
+fn open(dir: &TestDir) -> Arc<Database> {
+    let mut config = DbConfig {
+        sync_on_commit: false,
+        ..DbConfig::default()
+    };
+    config.exec.in_memory_view_default_limit_bytes = 8 << 20;
+    // A checkpoint of the views at every occasion, so that most reopen from one.
+    config.exec.view_checkpoint_delta_bytes = 0;
+    Arc::new(Database::open(&dir.0, config).unwrap())
+}
+
+/// Create the in-memory views, and the durable ones as well for a new database.
+fn tails(db: &Arc<Database>, new: bool) -> Vec<Tail> {
+    let mut session = SqlSession::new(Arc::clone(db));
+    let mut tails = Vec::new();
+    for (view, limit) in VIEWS.iter().enumerate() {
+        for (name, storage) in [(format!("m{view}"), "IN MEMORY"), (format!("d{view}"), "")] {
+            if new || !storage.is_empty() {
+                session
+                    .execute(&format!(
+                        "CREATE MATERIALIZED VIEW {name} REFRESH SYNC {storage} AS
+                         SELECT n, s FROM t {}",
+                        limit.sql
+                    ))
+                    .unwrap();
+            }
+            let (reader, snapshot) = db.open_view_cdc_reader_with_snapshot(&name).unwrap();
+            let mut state = Bag::new();
+            apply(&snapshot, &mut state);
+            tails.push(Tail {
+                name,
+                view,
+                reader,
+                state,
+            });
+        }
+    }
+    tails
+}
+
+fn check(db: &Arc<Database>, tails: &mut [Tail], rows: &[(RowId, Row)], context: &str) {
+    for (view, limit) in VIEWS.iter().enumerate() {
+        let expected = expected(limit, rows);
+        for tail in tails.iter_mut().filter(|tail| tail.view == view) {
+            let mut contents = Bag::new();
+            let output = db.get_view(&tail.name).unwrap().snapshot_output().unwrap();
+            apply(&output, &mut contents);
+            assert_eq!(contents, expected, "{} {context}", tail.name);
+            while let Some(batch) = tail.reader.next_batch().unwrap() {
+                for entry in batch.entries {
+                    let CdcEntry::ViewZSetDelta { delta, .. } = entry else {
+                        panic!("not a change of a view")
+                    };
+                    apply(&delta, &mut tail.state);
+                }
+            }
+            assert_eq!(tail.state, expected, "changes of {} {context}", tail.name);
+        }
+    }
+}
+
+/// `FDB_LIMIT_CHANGES` and `FDB_LIMIT_SEED` select the number of changes and the seed.
+#[test]
+fn limit_views_equal_their_queries_after_every_commit() {
+    let number = |name: &str, default: u64| -> u64 {
+        std::env::var(name).map_or(default, |value| value.parse().unwrap())
+    };
+    let changes = number("FDB_LIMIT_CHANGES", 1_500);
+    let seed = number("FDB_LIMIT_SEED", 0xF3);
+    println!("seed {seed}, {changes} changes");
+    let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+
+    let dir =
+        TestDir(std::env::temp_dir().join(format!("fdb_limit_{}_{seed}", std::process::id())));
+    let _ = std::fs::remove_dir_all(&dir.0);
+    let mut db = open(&dir);
+    SqlSession::new(Arc::clone(&db))
+        .execute("CREATE TABLE t (n BIGINT NOT NULL, s VARCHAR NOT NULL)")
+        .unwrap();
+    let table = db.table_id("t").unwrap();
+    let mut views = tails(&db, true);
+    let mut rows: Vec<(RowId, Row)> = Vec::new();
+    let mut size = 50;
+    let mut done = 0;
+    let mut reopened = 0;
+    while done < changes {
+        let context = format!("after {done} changes, seed {seed}");
+        if done * 5 / changes > reopened {
+            reopened += 1;
+            if reopened % 2 == 0 {
+                db.checkpoint().unwrap();
+            }
+            drop(views);
+            assert!(Arc::into_inner(db).is_some(), "still shared");
+            db = open(&dir);
+            views = tails(&db, false);
+            check(&db, &mut views, &rows, &format!("reopened {context}"));
+        }
+        // Sizes at which windows are empty, partly filled and full.
+        if rng.below(100) == 0 {
+            size = [0, 8, 50, 300][rng.below(4) as usize];
+        }
+        let mut txn = db.begin_txn();
+        for _ in 0..1 + rng.below(3) {
+            let row = (rng.below(12) as i64, ["a", "b", "c"][rng.below(3) as usize]);
+            let values = [Value::Int64(row.0), Value::VarChar(row.1.into())];
+            let row = (row.0, row.1.to_string());
+            let old = (!rows.is_empty()).then(|| rng.below(rows.len() as u64) as usize);
+            match (old, rng.below(10)) {
+                (Some(i), 0..=3) => {
+                    let [n, s] = values;
+                    txn.update(table, rows[i].0, &[(0, n), (1, s)]).unwrap();
+                    rows[i].1 = row;
+                }
+                (Some(i), kind) if (kind < 9) == (rows.len() > size) => {
+                    txn.delete(table, rows[i].0).unwrap();
+                    rows.swap_remove(i);
+                }
+                _ => rows.push((txn.insert(table, values.to_vec()).unwrap(), row)),
+            }
+            done += 1;
+        }
+        txn.commit().unwrap();
+        check(&db, &mut views, &rows, &context);
+        if rng.below(200) == 0 {
+            compare_with_queries(&db, &context);
+        }
+    }
+    compare_with_queries(&db, "at the end");
+    assert_eq!(reopened, 4);
+}
+
+/// The model could be wrong in the same way as the views.
+fn compare_with_queries(db: &Arc<Database>, context: &str) {
+    let mut session = SqlSession::new(Arc::clone(db));
+    let mut read = |sql: &str| {
+        let SqlResult::Query { rows, .. } = session.execute(sql).unwrap() else {
+            panic!("no rows")
+        };
+        let mut bag = Bag::new();
+        rows.iter().for_each(|row| add(&mut bag, row, 1));
+        bag
+    };
+    // Only these name all columns, so their queries have a single answer.
+    for view in [0, 2, 4] {
+        let query = read(&format!("SELECT n, s FROM t {}", VIEWS[view].sql));
+        assert_eq!(read(&format!("SELECT * FROM m{view}")), query, "{context}");
+        assert_eq!(read(&format!("SELECT * FROM d{view}")), query, "{context}");
+    }
+}

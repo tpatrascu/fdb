@@ -2343,17 +2343,20 @@ fn a_small_ram_only_spine_does_not_grow_with_its_history() {
 #[test]
 fn a_ram_only_spine_puts_off_merges_that_do_not_fit() {
     let (mem, _, mut spine) = ram_spine(4 << 20);
-    let rows: Vec<_> = (0..4000)
+    let rows: Vec<_> = (0..1000)
         .map(|k| (Some(k), Some(format!("{k:0>100}")), 1))
         .collect();
     insert_rows(&mut spine, &rows);
-    // Leave room for small deltas but not for a second copy of the state.
+    let SpineRun::InMemory(base) = spine.published_runs[0].clone() else {
+        panic!("on disk")
+    };
+    // Leave room for deltas half as large as the state, but not for a second copy of it.
     let mut other = mem.reserve("other", None);
     other
-        .try_grow(mem.limit_bytes() - mem.used_bytes() - 200_000)
+        .try_grow(mem.limit_bytes() - mem.used_bytes() - 160_000)
         .unwrap();
     let mut refused = None;
-    let mut inserted = 4000;
+    let mut inserted = 1000;
     for chunk in 0..200 {
         let rows: Vec<_> = (0..20)
             .map(|i| (Some(10_000 + chunk * 20 + i), Some("y".repeat(20)), 1))
@@ -2377,10 +2380,16 @@ fn a_ram_only_spine_puts_off_merges_that_do_not_fit() {
         matches!(refused, Some(Error::MemoryLimitExceeded { .. })),
         "{refused:?}"
     );
-    assert_eq!(drain_kv(&spine.snapshot()).len(), inserted);
+    assert!(has_run(&spine, &base));
+    assert!(
+        spine.total_mem_bytes > base.mem_bytes() * 3 / 2,
+        "no merge was due"
+    );
     // With room again, the same spine goes on.
     drop(other);
+    assert_eq!(drain_kv(&spine.snapshot()).len(), inserted);
     insert_rows(&mut spine, &[(Some(-1), None, 1)]);
+    assert!(!has_run(&spine, &base));
     assert_eq!(drain_kv(&spine.snapshot()).len(), inserted + 1);
 }
 
@@ -2479,4 +2488,170 @@ fn a_ram_only_update_survives_the_refusal_of_any_allocation() {
         }
     }
     assert!(completed);
+}
+
+/// Whether `spine` still holds the very run `base`.
+fn has_run(spine: &ColumnarSpine, base: &Arc<MemSpineRun>) -> bool {
+    let runs = spine.published_runs.iter();
+    runs.clone()
+        .any(|run| matches!(run, SpineRun::InMemory(r) if Arc::ptr_eq(r, base)))
+}
+
+/// A RAM-only spine with `rows` rows in one run, and that run.
+fn ram_spine_with_base(rows: i64) -> (ColumnarSpine, Arc<MemSpineRun>) {
+    let (_, _, mut spine) = ram_spine(32 << 20);
+    let rows: Vec<_> = (0..rows)
+        .map(|k| (Some(k), Some(format!("row {k}")), 1))
+        .collect();
+    insert_rows(&mut spine, &rows);
+    let SpineRun::InMemory(base) = spine.published_runs[0].clone() else {
+        panic!("on disk")
+    };
+    (spine, base)
+}
+
+/// What an update of row `k` does to the state.
+fn update_row(k: i64) -> [ChurnRow; 2] {
+    [
+        (Some(k), Some(format!("row {k}")), -1),
+        (Some(k), Some(format!("new {k}")), 1),
+    ]
+}
+
+#[test]
+fn a_few_changes_never_rewrite_a_large_run() {
+    let (mut spine, base) = ram_spine_with_base(10_000);
+    assert!(spine.levels[0].is_empty(), "the large run is in no level");
+    let mut rewritten = None;
+    for k in 0..10_000 {
+        insert_rows(&mut spine, &update_row(k));
+        assert!(spine.published_runs.len() <= 1 + 3 * 6);
+        if !has_run(&spine, &base) {
+            rewritten = Some(k);
+            break;
+        }
+    }
+    // Each update adds two rows, so that is half of the large run, less what small runs cost.
+    let rewritten = rewritten.expect("many changes do rewrite it");
+    assert!((1_500..=2_600).contains(&rewritten), "after {rewritten}");
+    assert_eq!(spine.published_runs.len(), 1);
+    assert_eq!(drain_kv(&spine.snapshot()).len(), 10_000);
+}
+
+#[test]
+fn merges_of_many_spines_are_spread_over_commits() {
+    const SPINES: usize = 16;
+    let mut spines: Vec<_> = (0..SPINES).map(|_| ram_spine_with_base(8_000)).collect();
+    let (_, mut reference) = spillable_spine(8 << 20);
+    let rows: Vec<_> = (0..8_000)
+        .map(|k| (Some(k), Some(format!("row {k}")), 1))
+        .collect();
+    insert_rows(&mut reference, &rows);
+    // Bytes that each commit merged: with the budget, and what all spines at once would take.
+    let (mut most, mut largest_merge, mut put_off) = (0, 0, 0);
+    for k in 0..1_100 {
+        insert_rows(&mut reference, &update_row(k));
+        let budget = CommitMergeBudget::start();
+        let mut merged = 0;
+        for (spine, _) in &mut spines {
+            let before: Vec<_> = spine.levels.iter().map(Vec::len).collect();
+            let old = spine.snapshot();
+            insert_rows(spine, &update_row(k));
+            // Runs that are gone were merged. Those of up to 64 KiB do not count.
+            let gone: usize = old
+                .runs()
+                .iter()
+                .filter(|run| matches!(run, SpineRun::InMemory(r) if !has_run(spine, r)))
+                .map(SpineRun::mem_bytes)
+                .sum();
+            if gone > 128 << 10 {
+                merged += gone;
+                largest_merge = largest_merge.max(gone);
+            }
+            put_off += usize::from(
+                before.iter().skip(1).any(|&runs| runs >= LEVEL_FANOUT) && gone < 64 << 10,
+            );
+            assert!(spine.published_runs.len() < RAM_MAX_RUNS);
+        }
+        drop(budget);
+        most = most.max(merged);
+    }
+    assert!(largest_merge > 0 && put_off > 0);
+    assert!(
+        most <= (1 << 20) + largest_merge,
+        "one commit merged {most} bytes, the largest merge has {largest_merge}"
+    );
+    assert!(most < SPINES * largest_merge / 2);
+    let expected = drain_kv(&reference.snapshot());
+    for (spine, base) in &spines {
+        assert!(has_run(spine, base));
+        assert_eq!(drain_kv(&spine.snapshot()), expected);
+    }
+}
+
+#[test]
+fn a_spine_that_never_gets_its_turn_merges_before_it_has_too_many_runs() {
+    let (mut spine, _) = ram_spine_with_base(20_000);
+    let mut most = 0;
+    for commit in 0..60 {
+        let budget = CommitMergeBudget::start();
+        // Another view has used up the whole budget.
+        CommitMergeBudget::spend(usize::MAX);
+        let rows: Vec<_> = (0..400)
+            .map(|i| (Some(100_000 + commit * 400 + i), Some("x".repeat(50)), 1))
+            .collect();
+        insert_rows(&mut spine, &rows);
+        drop(budget);
+        most = most.max(spine.published_runs.len());
+        assert!(
+            spine.levels[0].len() < LEVEL_FANOUT,
+            "optimistic commits need room"
+        );
+    }
+    assert!((LEVEL_FANOUT + 1..RAM_MAX_RUNS).contains(&most), "{most}");
+    assert_eq!(drain_kv(&spine.snapshot()).len(), 20_000 + 60 * 400);
+}
+
+#[test]
+fn a_spine_with_too_many_runs_merges_only_its_smallest_full_level() {
+    let (spine, base) = ram_spine_with_base(20_000);
+    let run = |i: i64| {
+        let rows: Vec<_> = (0..200).map(|k| (Some(i * 200 + k), None, 1)).collect();
+        let run = spine.build_mem_run(&make_kv_batch(&kv_schema(), &rows));
+        SpineRun::InMemory(run.unwrap().unwrap())
+    };
+    let levels = |small: i64, large: i64| {
+        vec![
+            Vec::new(),
+            (0..small).map(run).collect::<Vec<_>>(),
+            (0..large).map(run).collect(),
+            vec![SpineRun::InMemory(Arc::clone(&base))],
+        ]
+    };
+    let settle = |mut levels: Vec<Vec<SpineRun>>| {
+        let merges = spine.settle_ram_levels(&mut levels).unwrap();
+        (merges, levels.iter().map(Vec::len).collect::<Vec<_>>())
+    };
+    let _budget = CommitMergeBudget::start();
+    CommitMergeBudget::spend(usize::MAX);
+    assert_eq!(settle(levels(6, 6)), (0, vec![0, 6, 6, 1]));
+    assert_eq!(settle(levels(12, 12)), (1, vec![0, 0, 13, 1]));
+    // One level is not enough here.
+    assert_eq!(settle(levels(4, 27)), (2, vec![0, 0, 0, 2]));
+}
+
+#[test]
+fn a_window_reads_no_more_rows_at_once_than_it_needs() {
+    let (mut spine, _) = ram_spine_with_base(500);
+    insert_rows(&mut spine, &update_row(3));
+    let cancelled = AtomicBool::new(false);
+    let snapshot = spine.snapshot();
+    assert_eq!(snapshot.run_count(), 2, "the scan has to merge");
+    for (offset, limit, rows) in [(1, 2, 3), (0, 1, 1), (10, 1000, 64), (0, usize::MAX, 64)] {
+        let mut window = snapshot
+            .positive_range_iter(offset, limit, &cancelled)
+            .unwrap();
+        let batch = window.inner.next_payload_batch().unwrap().unwrap();
+        assert_eq!(batch.num_rows(), rows, "OFFSET {offset} LIMIT {limit}");
+    }
 }

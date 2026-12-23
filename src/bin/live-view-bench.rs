@@ -5,7 +5,7 @@
 //! | --- | --- |
 //! | `views` | Commits with 0 to 100 views on one table |
 //! | `limit` | Commits with one `ORDER BY ... LIMIT` view (FI-9) |
-//! | `merge` | The slowest of many commits, when views merge their runs (FI-10) |
+//! | `merge` | The slowest of many commits, when views merge their runs, and reads in between (FI-10) |
 //! | `step` | A commit that makes one view compute much (FI-2) |
 //! | `create` | How long creating an expensive view takes (FI-3) |
 //! | `maintenance` | Commits during `CHECKPOINT`, `VACUUM`, `CREATE INDEX` and creating a view (FI-11) |
@@ -295,6 +295,36 @@ fn merge(dir: &Path) -> Result<()> {
             .commits(commits, |i| i * STRIDE % rows)?
             .print(&format!("{count} views with {rows} rows"));
     }
+    // Once the changed rows are half as large as a view, it is written again as a whole.
+    for (count, rows, commits) in [(1, 100_000, 40_000), (10, 20_000, 10_000)] {
+        let mut tasks = Tasks::new(dir, rows, config())?;
+        for k in 0..count {
+            tasks.sql(&live(&format!("v{k}"), "n >= 0"))?;
+        }
+        tasks
+            .commits(commits, |i| i * STRIDE % rows)?
+            .print(&format!("{count} views with {rows} rows, all rewritten"));
+    }
+
+    const VIEWS: usize = 50;
+    const ROWS: usize = 20_000;
+    title("Reading one of 50 views with 20,000 rows after every 10 commits");
+    times_header();
+    let mut tasks = Tasks::new(dir, ROWS, config())?;
+    for k in 0..VIEWS {
+        tasks.sql(&live(&format!("v{k}"), "n >= 0"))?;
+    }
+    let mut reads = Vec::new();
+    for i in 0..4500 {
+        tasks.change(i * STRIDE % ROWS)?;
+        if i % 10 == 9 {
+            let view = i / 10 % VIEWS;
+            let start = Instant::now();
+            tasks.sql(&format!("SELECT SUM(n), MAX(title) FROM v{view}"))?;
+            reads.push(start.elapsed());
+        }
+    }
+    reads.into_iter().collect::<Times>().print("all rows");
     Ok(())
 }
 

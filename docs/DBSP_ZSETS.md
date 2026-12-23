@@ -78,7 +78,7 @@ Live materialized views compile any incrementalizable optimizer `PlanGraph` into
 | `SpineBilinearJoinOp` / `SpineOuterJoinOp` / `SpineSemiJoinOp` | `JoinPrefix` (encoded join key + full-row tiebreaker, Bloom-indexed on key prefix) | Supports `Inner`, `Cross`, `Left`, `Full`, `Semi`, and `Anti` joins with NULL sentinels, `IS NOT DISTINCT FROM`, residual predicates, simultaneous left+right mutations, and bounded block-pair tiling. |
 | `SpineGroupByOp` | `SortPrefix` on group key (+ `DISTINCT` / `MIN`/`MAX` secondary spines) | Supports `COUNT(*)`, `COUNT`, `SUM`, `AVG`, `MIN`, `MAX`, `BOOL_*`, `BIT_*`, `ARG_MIN`, `ARG_MAX`, `ARRAY_AGG`, `STRING_AGG`, `VAR_*` and `STDDEV_*`, with `FILTER` and `DISTINCT` where SQL allows them. Bitwise aggregates count each bit, so that rows can leave again. `ARG_*`, `ARRAY_AGG` and `STRING_AGG` keep their inputs sorted in a secondary spine. The last two rebuild a changed group's result from it. Variances keep a count and the retractable exact sums of `x` and `x²`, and share the final step with batch queries, so a view returns the same bits. Also checked `arrow_buffer::i256` integer overflow pre-WAL, retraction-exact `RetractableFloatSum` (exact cancellation + `NaN`/`±Inf` recovery), and empty-table ungrouped SQL semantics. |
 | `SpineWindowOp` | Self-delimiting partition prefix + order keys + full-row tiebreaker | Re-evaluates only partitions touched by $\Delta$ using the shared `WindowPartition` / `WindowPartitionEvaluator` (with spilled partition replay under tight memory caps). |
-| `SpineTopKOp` | `OrderKey` + full-row tiebreaker | Maintains the full sorted multiset spine and diffs `positive_range_iter(offset, limit)` across old and new snapshots. |
+| `SpineTopKOp` | `OrderKey` + full-row tiebreaker | Maintains the full sorted multiset spine and diffs `positive_range_iter(offset, limit)` across old and new snapshots. Each scan prepares at most `offset + limit` rows at once. If the window is full and every change sorts after its last row, neither scan runs. |
 | `MaterializedView` | Output `FullRow` `ColumnarSpine` + immutable `SpineSnapshot` | Lock-free `snapshot_output()` / `SpineScanSource` reads, Tier-1 lock-free optimistic group-commit path for non-cascading `OptimisticLinear` views, Tier-2 exact topological pre-WAL preparation (`ViewRegistry::commit_deltas_with_publish`) with retired file drops strictly outside `commit_publish_state`, `REFRESH ASYNC` background workers, and bounded `open_view_cdc_reader` fan-out (`ViewCdcHub`). |
 
 `EXPLAIN DBSP` inspects the lowered graph without evaluating it. View creation calls `bootstrap_from_snapshot` once. Each table supplies the union of required columns to all its scans. Each scan maps those slots to its own schema, including the zero-column case, and stages spillable input. Aggregates finalize only after the full snapshot has been staged. Live deltas and async CDC replay use the original table slots. Bound table versions and view registrations survive optimization, even if `LIMIT 0` removes the scan.
@@ -184,7 +184,15 @@ A view is computed from its tables again, at the latest commit, when
 A view created with `IN MEMORY` takes no part in any of this. Its spines keep their runs in memory
 that only this view uses, and merge them there instead of writing `.spine` files. No checkpoint is
 written, and `REFRESH SYNC` views need no CDC history: a transaction keeps its changes until the
-commit has applied them. If a commit cannot prepare its change to such a view within the limit, the
+commit has applied them.
+
+The runs are merged in levels, like those on disk. The largest run is left out as long as it is larger
+than all others together, so a few changes never rewrite the contents of a view. Once the others hold
+more than half of its size, everything is merged into one run in a single commit. The smaller merges
+of all views share a budget of 512 KiB per commit. What does not fit waits for a later commit, unless a
+spine has 24 runs or more. Merges of the first level and those of up to 16 KiB never wait.
+
+If a commit cannot prepare its change to such a view within the limit, the
 view's runs are merged and the change is prepared once more. If that fails too, or if the query of
 the view fails, the view is evicted as part of the commit, together with the in-memory views that
 read it. Errors of storage, such as reading the changes of a durable view, still fail the commit. See

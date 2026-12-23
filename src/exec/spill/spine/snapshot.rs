@@ -123,7 +123,7 @@ impl SpineSnapshot {
         &self,
         reservation: MemoryReservation,
     ) -> Result<OwnedSpineScanCursor> {
-        let inner = self.build_scan_inner(reservation, None)?;
+        let inner = self.build_scan_inner(reservation, None, self.target_batch_size)?;
         Ok(OwnedSpineScanCursor { inner })
     }
 
@@ -141,7 +141,7 @@ impl SpineSnapshot {
         let res = self
             .memory
             .reserve_with_kind("spine_scan_cursor", kind, query_account);
-        let inner = self.build_scan_inner(res, None)?;
+        let inner = self.build_scan_inner(res, None, self.target_batch_size)?;
         Ok(SpineScanIter { inner, cancelled })
     }
 
@@ -153,7 +153,7 @@ impl SpineSnapshot {
         let res = self
             .memory
             .reserve_with_kind("spine_scan_cursor", ReservationKind::Spine, None);
-        let inner = self.build_scan_inner(res, skip)?;
+        let inner = self.build_scan_inner(res, skip, self.target_batch_size)?;
         Ok(SpineScanIter { inner, cancelled })
     }
 
@@ -161,6 +161,7 @@ impl SpineSnapshot {
         &self,
         res: MemoryReservation,
         skip: Option<super::super::merge::BlockSkip>,
+        batch_size: usize,
     ) -> Result<SpineScanInner> {
         if self.runs.is_empty() {
             return Ok(SpineScanInner::Empty);
@@ -173,7 +174,7 @@ impl SpineSnapshot {
                 run: Arc::clone(mem),
                 offset: 0,
                 end: mem.batch.num_rows(),
-                target_batch_size: self.target_batch_size,
+                target_batch_size: batch_size,
             });
         }
         let sources: Vec<MergeRunSource> = self
@@ -191,7 +192,7 @@ impl SpineSnapshot {
             MergeMode::SpineConsolidate {
                 split_overflow_pieces: false,
             },
-            self.target_batch_size,
+            batch_size,
             skip,
             res,
         )?;
@@ -777,7 +778,8 @@ impl SpineSnapshot {
     }
 
     /// Stream the positive-weight slice `[offset, offset + limit)` in sorted key order,
-    /// accounting for row multiplicities without expanding weights into repeated rows.
+    /// accounting for row multiplicities without expanding weights into repeated rows. Reads in
+    /// batches of at most `offset + limit` rows, since preparing a batch costs as much as its size.
     pub fn positive_range_iter<'a>(
         &self,
         offset: usize,
@@ -790,7 +792,17 @@ impl SpineSnapshot {
                 cancelled,
             }
         } else {
-            self.scan_all(cancelled)?
+            let batch_size = offset
+                .saturating_add(limit)
+                .min(self.target_batch_size)
+                .max(1);
+            let res =
+                self.memory
+                    .reserve_with_kind("spine_scan_cursor", ReservationKind::Spine, None);
+            SpineScanIter {
+                inner: self.build_scan_inner(res, None, batch_size)?,
+                cancelled,
+            }
         };
         Ok(SpinePositiveRangeIter {
             inner,
@@ -936,13 +948,19 @@ impl SpineScanIter<'_> {
 /// Streaming iterator emitting the exact `[offset, offset + limit)` positive-weight window of a
 /// [`SpineSnapshot`] (counting multiplicities toward `offset` and `limit`).
 pub struct SpinePositiveRangeIter<'a> {
-    inner: SpineScanIter<'a>,
+    pub(super) inner: SpineScanIter<'a>,
     memory: Arc<MemoryManager>,
     skip_remaining: u128,
     take_remaining: u128,
 }
 
 impl SpinePositiveRangeIter<'_> {
+    /// Whether the window is full. Otherwise the snapshot has no more rows for it, once the
+    /// iterator has ended.
+    pub(crate) fn is_complete(&self) -> bool {
+        self.take_remaining == 0
+    }
+
     fn collect_positive_indices(&mut self, eb: &ExecBatch) -> (Vec<u32>, Vec<i64>) {
         let n = eb.num_rows();
         let ws = eb.weights_slice();

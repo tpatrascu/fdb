@@ -4,15 +4,15 @@
 - **Specification** — [Improvements for FRT](../specs/frt_improvements.md)
 - **Plan** — [Phases F1–F12](frt_improvements_plan.md)
 
-**Current status.** F1 and F2 are implemented. The rest of F2 after `a5a2b7c` (tests, documentation) is not committed. Decisions D2 to D5 wait for confirmation.
+**Current status.** F1 to F3 are implemented. F3 is not committed. Decisions D2 to D5 wait for confirmation.
 
 ## 1. Progress
 
 | Phase | Items | State | Commit | Section |
 | --- | --- | --- | --- | --- |
 | F1 — Benchmark, private files, no wakeups | FI-8, FI-12 | Done | `a5a2b7c` | [5](#5-f1--benchmark-private-files-no-wakeups) |
-| F2 — Failing views | FI-1 | Done | `a5a2b7c`, rest not committed | [6](#6-f2--failing-views) |
-| F3 — `LIMIT` views, merging | FI-9, FI-10 | Not started | | |
+| F2 — Failing views | FI-1 | Done | `a5a2b7c`, `b3ff810` | [6](#6-f2--failing-views) |
+| F3 — `LIMIT` views, merging | FI-9, FI-10 | Done | Not committed | [7](#7-f3--limit-views-and-merging) |
 | F4 — Time limit for views | FI-2 | Not started | | |
 | F5 — Cancelling statements | FI-3 | Not started | | |
 | F6 — Kinds of statements, readers of a user | FI-5, FI-4 | Not started | | |
@@ -52,10 +52,10 @@ The targets are from the specification. "Before" is what it measured at `7017bb2
 | FI-6 | 100 small views of one user fit into 64 MiB | 4 views with default settings | |
 | FI-7 | A full database is usable again after deleting rows | No limit | |
 | FI-8 | Files `0600`, directories `0700` | `664`, `775` | `600`, `700` |
-| FI-9 | Change outside the window below 0.15 ms | 1.32 to 1.46 ms with `LIMIT 10` | |
-| FI-10 | Slowest commit up to 5 ms, 1 view with 100,000 rows | 8 to 9 ms | |
-| FI-10 | The same, 10 views with 100,000 rows | 81 to 85 ms | |
-| FI-10 | The same, 50 views with 20,000 rows | 65 to 93 ms | |
+| FI-9 | Change outside the window below 0.15 ms | 1.32 to 1.46 ms with `LIMIT 10` | 0.03 ms with every limit |
+| FI-10 | Slowest commit up to 5 ms, 1 view with 100,000 rows | 8 to 9 ms | 0.6 to 0.8 ms |
+| FI-10 | The same, 10 views with 100,000 rows | 81 to 85 ms | 1.1 to 1.7 ms |
+| FI-10 | The same, 50 views with 20,000 rows | 65 to 93 ms | 3.8 to 4.9 ms |
 | FI-11 | Longest wait up to 10 ms at 1,000,000 rows, `CHECKPOINT` | 328 ms at 300,000 rows | |
 | FI-11 | The same, `VACUUM` | 236 ms at 300,000 rows | |
 | FI-11 | The same, `CREATE INDEX` | 264 ms at 300,000 rows | |
@@ -248,3 +248,99 @@ The first version of `failing_queries...` did not notice the missing fallback. I
 - **A panic while a view is evaluated** still fails the commit. The plan leaves it out in section 14.
 - **`GRANT CREATE VIEW` also allows durable views,** which still make commits fail. The store has to create the views of apps itself.
 - **`in_memory_views_come_and_go_under_concurrent_commits_and_reads` takes between 2 s and more than 2 minutes,** also at `7017bb2` (2 to 65 s). It writes checkpoints without a pause, and commits wait for them.
+
+## 7. F3 — `LIMIT` views and merging
+
+### Where it is
+
+| Step | Code |
+| --- | --- |
+| Small batches | `positive_range_iter` in [`snapshot.rs`](../src/exec/spill/spine/snapshot.rs) |
+| Last row of the window | `window_end`, `is_after_window` and `last_key` in [`topk.rs`](../src/dbsp/ops/topk.rs). `apply_prepared` installs it |
+| Largest run left out, levels in order after creating a view | `settle_ram_levels` in [`ram.rs`](../src/exec/spill/spine/ram.rs) |
+| Budget of a commit | `CommitMergeBudget` in the same file, started by `commit_deltas_with_publish` in [`dbsp/view.rs`](../src/dbsp/view.rs) |
+| Tests | [`limit_view_tests.rs`](../tests/limit_view_tests.rs), unit tests in `topk.rs` and [`spine/tests.rs`](../src/exec/spill/spine/tests.rs), `views_take_turns_with_large_merges` in [`db/tests/in_memory_views.rs`](../src/db/tests/in_memory_views.rs) |
+| Benchmark | Part `merge` of [`live-view-bench`](../src/bin/live-view-bench.rs) has two more cases: rewriting a view of which most rows changed, and reading views between commits |
+
+### Differences from the plan
+
+- **Creating a view needs no extra step** to bring the levels in order. The run with the first contents is larger than all others together, so the usual rule moves it out of L0.
+- **The budget is 512 KiB per commit, and some merges are exempt.** The last merge may exceed it, so that a large one gets its turn too. Three versions were measured with 50 views before this one:
+
+  | Version | Median | Slowest | Problem |
+  | --- | --- | --- | --- |
+  | 1 MiB, merges up to 64 KiB exempt | 0.45 ms | 8.7 ms | 50 merges of just under 64 KiB in one commit |
+  | 512 KiB, up to 8 KiB exempt | 1.07 ms | 3.3 ms | Merges of L0 waited, so nearly every commit had to take the exact path |
+  | 512 KiB, only L0 exempt | 0.55 ms | 10.8 ms | Fixed costs of tiny runs used up the budget. The last views never got a turn, until all merged at once |
+
+  Now merges of L0 and those up to 16 KiB never wait and are not counted.
+- **A spine with 24 runs merges only its smallest full level** and then counts again. A healthy spine reaches 24 runs after about 4,200 commits. Merging every full level then took 8 to 11 ms with 50 views.
+- **The budget applies to `SYNC` views only.** No commit waits for an `ASYNC` view.
+- **A test changed.** `a_ram_only_spine_puts_off_merges_that_do_not_fit` relied on the largest run being merged with others. It now has a state for which a merge is due and does not fit.
+
+### Measurements
+
+Same machine and settings as in F1, both versions in turns, two runs each. Commits in ms, as median / p99 / slowest. "F3" includes F1 and F2:
+
+| Case | `7017bb2` | F3 |
+| --- | --- | --- |
+| No view | 0.007 / 0.017 / 0.033 and 0.008 / 0.019 / 0.058 | 0.007 / 0.020 / 0.037 and 0.008 / 0.020 / 0.050 |
+| `LIMIT 10`, change outside | 1.067 / 1.629 / 4.223 and 1.084 / 2.007 / 2.638 | 0.026 / 0.054 / 0.106 and 0.028 / 0.056 / 0.104 |
+| `LIMIT 10`, change inside | 1.050 / 1.939 / 2.335 and 1.022 / 1.466 / 1.660 | 0.104 / 0.165 / 0.506 and 0.120 / 0.220 / 0.290 |
+| `LIMIT 100`, change outside | 1.076 / 1.685 / 2.113 and 1.121 / 1.965 / 2.897 | 0.026 / 0.061 / 0.106 and 0.029 / 0.083 / 0.142 |
+| `LIMIT 100`, change inside | 1.145 / 2.039 / 2.950 and 1.100 / 1.539 / 1.791 | 0.237 / 0.419 / 0.560 and 0.282 / 0.632 / 0.770 |
+| `LIMIT 1000`, change outside | 1.214 / 1.714 / 2.138 and 1.268 / 2.221 / 2.583 | 0.025 / 0.053 / 0.112 and 0.028 / 0.099 / 0.142 |
+| `LIMIT 1000`, change inside | 1.472 / 2.327 / 2.616 and 1.381 / 2.871 / 3.006 | 0.700 / 1.452 / 1.519 and 0.960 / 1.863 / 2.058 |
+| Merging, 1 view with 100,000 rows | 0.020 / 0.090 / 6.418 and 0.019 / 0.076 / 7.195 | 0.019 / 0.061 / 0.625 and 0.022 / 0.076 / 0.706 |
+| Merging, 10 views with 100,000 rows | 0.100 / 0.504 / 74.615 and 0.083 / 0.405 / 88.184 | 0.108 / 0.560 / 1.120 and 0.124 / 0.680 / 1.452 |
+| Merging, 50 views with 20,000 rows | 0.429 / 2.371 / 117.926 and 0.413 / 2.382 / 92.208 | 0.400 / 2.227 / 3.758 and 0.486 / 3.063 / 4.546 |
+| 1 view, all 20,000 rows match, 300 commits | 0.019 / 0.947 / 0.990 and 0.035 / 1.777 / 1.841 | 0.022 / 0.088 / 0.134 and 0.030 / 0.094 / 0.168 |
+| The same, 10 views | 0.090 / 10.021 / 12.320 and 0.083 / 9.099 / 11.573 | 0.116 / 0.493 / 0.729 and 0.082 / 0.368 / 0.614 |
+| The same, 100 views | 0.759 / 96.965 / 158.041 and 0.967 / 104.137 / 127.721 | 0.748 / 3.048 / 3.541 and 0.830 / 3.645 / 4.059 |
+
+The merging cases ran twice more later. The slowest commits were then 0.8 and 0.6 ms with 1 view, 1.4 and 1.7 ms with 10, and 4.9 and 4.6 ms with 50. The last one is close to the target of 5 ms, and the slowest of 4,500 commits varies.
+
+**Known limit.** Once more than half of a view has changed, one commit rewrites it. The budget does not cover this, and views that are alike get there in the same commit. Slowest commit in ms:
+
+| Case | `7017bb2` | F3 |
+| --- | --- | --- |
+| 1 view with 100,000 rows, 40,000 commits | 8.1, 6.0, 6.4 and 6.7 | 7.5, 8.3, 12.0 and 8.7 |
+| 10 views with 20,000 rows, 10,000 commits | 17.0 and 15.2 | 6.7 and 10.8 |
+
+**Reading got slower.** Changed rows now stay in runs of their own for longer. Reading all rows of one of the 50 views has a median of 3.6 to 4.5 ms in four runs, before 3.2 to 3.6 ms.
+
+**100 views in 4,500 commits** are not a target. While the budget was tuned, their slowest commit took 8 to 10 ms, most of it for the many small merges.
+
+**Memory,** `view-cdc-bench memory`, peak in MiB, F2 and F3: `sums` 0.7 and 0.7, `many sums` 65.9 and 63.5, `copy` 17.9 and 17.7. Each view needs the same `limit_bytes` as before. With only 16 MiB, `copy` peaked at 15.2 and now at 16.0, and still was not evicted.
+
+### Checks
+
+| Check | Result |
+| --- | --- |
+| `cargo fmt --all -- --check`, `cargo clippy --locked --all-targets` | Clean |
+| All test binaries of `cargo test --locked --all-targets`, four at a time | 1,641 passed, 7 ignored |
+| `cargo test --locked --release --test concurrency_tests`, LTO off | 29 passed |
+| `limit_view_tests` with 100,000 changes, release, seeds 243, 1 and 2 | Passed, 73 to 90 s each |
+
+An earlier run of the whole suite had one failure, in the new test `views_take_turns_with_large_merges`. It expected that views which had waited get back into step. They stay out of step, which spreads later merges as well. Another run had three failures, because it used the test binary of a copy without the budget: both had the same `CARGO_TARGET_DIR`. After `cargo clean -p fdb`, everything passed.
+
+**Protections removed.** Each was switched off in a separate copy, and a test failed for that reason:
+
+| Removed | Test that failed |
+| --- | --- |
+| An equal key does not count as after the window | `only_changes_after_a_full_window_skip_the_scans`, `limit_views_equal_their_queries_after_every_commit` |
+| Only a full window has a last row | The same two |
+| Skipping the scans | `only_changes_after_a_full_window_skip_the_scans` |
+| Small batches | `a_window_reads_no_more_rows_at_once_than_it_needs` |
+| Leaving out the largest run | `a_few_changes_never_rewrite_a_large_run` and two more |
+| The budget in a commit | `views_take_turns_with_large_merges` |
+| Counting what was merged | The same, `merges_of_many_spines_are_spread_over_commits` and one more |
+| Merging at 24 runs, only the smallest full level, coming back to a level that waited | `a_spine_with_too_many_runs_merges_only_its_smallest_full_level`, once for each |
+| L0 never waits | `a_spine_that_never_gets_its_turn_merges_before_it_has_too_many_runs` |
+
+### For the next phases
+
+- **F4:** a step now depends on what other views of the commit have merged, so its time varies. Merging counts towards the time of the view that does it.
+- **F7:** `is_ram_merge_due` and the rule of half the size are unchanged. With a pool, the rewrite of a view competes with the other views of its user for memory. That is also the place to spread these rewrites over commits.
+- **The budget is a value of the thread** that prepares the commit. If steps ever run on several threads, it has to be passed on.
+- **Copies need a `CARGO_TARGET_DIR` of their own.** Otherwise cargo can run the binary of the copy when you test the repository. Leave out `target` when copying, it has 51 GB.

@@ -604,3 +604,62 @@ fn constant_updates_do_not_use_up_a_small_view() {
     }
     fx.close();
 }
+
+/// Views on one table see the same commits. They would always have the same number of runs, and
+/// merge them in the same commit, if they did not share a budget.
+#[test]
+fn views_take_turns_with_large_merges() {
+    const VIEWS: usize = 8;
+    const ROWS: i64 = 2_000;
+    let mut config = DbConfig {
+        sync_on_commit: false,
+        ..DbConfig::default()
+    };
+    config.exec.in_memory_view_default_limit_bytes = 16 << 20;
+    let mut fx = Fixture::with_config("turns", config);
+    let table = fx.db.table_id("t").unwrap();
+    let text = |id: i64, change: usize| {
+        let text = format!("{id} {change} {}", "x".repeat(1000));
+        (2usize, Value::VarChar(text))
+    };
+    let mut txn = fx.db.begin_txn();
+    let rows: Vec<_> = (0..ROWS)
+        .map(|id| {
+            let row = vec![Value::Int64(10 + id), Value::Int64(1), text(id, 0).1];
+            txn.insert(table, row).unwrap()
+        })
+        .collect();
+    txn.commit().unwrap();
+    for i in 0..VIEWS {
+        let (name, query) = (format!("v{i}"), format!("SELECT * FROM t WHERE id > {i}"));
+        let mode = ViewRefreshMode::Sync;
+        fx.db
+            .create_in_memory_view(&name, &query, mode, None)
+            .unwrap();
+        fx.views.push((name, query));
+    }
+    let runs = |fx: &Fixture| -> Vec<usize> {
+        let views = fx.views.iter();
+        views
+            .map(|(name, _)| fx.db.get_view(name).unwrap().spine_stats().mem_runs)
+            .collect()
+    };
+    assert_eq!(runs(&fx), [1; VIEWS]);
+    let (mut apart, mut most) = (0, 0);
+    for change in 0..400 {
+        let id = change * 7 % ROWS as usize;
+        let mut txn = fx.db.begin_txn();
+        txn.update(table, rows[id], &[text(id as i64, change)])
+            .unwrap();
+        txn.commit().unwrap();
+        let runs = runs(&fx);
+        apart += usize::from(runs.iter().any(|&n| n != runs[0]));
+        most = most.max(runs.into_iter().max().unwrap());
+    }
+    // Those that waited are out of step from then on, which spreads later merges as well.
+    assert!(apart > 0);
+    assert!(most < 24, "{most} runs");
+    fx.check();
+    assert_eq!(fx.db.stats().in_memory_views.evictions, 0);
+    fx.close();
+}

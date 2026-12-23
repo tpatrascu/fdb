@@ -44,7 +44,9 @@ pub use spine::{
     RetiredSpineResources, SpineBacking, SpineKeySpec, SpinePositiveRangeIter, SpineRun,
     SpineRunList, SpineRuns, SpineScanIter, SpineSnapshot, SpineStats,
 };
-pub(crate) use spine::{SpineCapture, SpinePrefixCursor, SpineRunStager, SpineWeightProbe};
+pub(crate) use spine::{
+    CommitMergeBudget, SpineCapture, SpinePrefixCursor, SpineRunStager, SpineWeightProbe,
+};
 pub use workspace::{ADMISSION_TRACE_CAPACITY, AdmissionEvent, AdmissionOutcome, RefusalCause};
 
 /// Shared bounded-execution context threaded across spillable storage, pipeline operators,
