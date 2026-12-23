@@ -390,11 +390,8 @@ impl IndexSpool {
                     std::process::id(),
                     super::run_file::next_run_uid(),
                 ));
-                let mut options = std::fs::OpenOptions::new();
-                options.read(true).write(true).create_new(true);
-                #[cfg(unix)]
-                std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-                let ((), file) = pool.open_new(|| Ok(((), options.open(&path)?)))?;
+                let ((), file) =
+                    pool.open_new(|| Ok(((), crate::private_fs::create_new(&path)?)))?;
                 let file = WritableRun::new(pool, file).inspect_err(|_| {
                     let _ = std::fs::remove_file(&path);
                 })?;

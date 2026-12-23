@@ -1,5 +1,6 @@
 use super::codec::{Buffer, Window};
 use super::*;
+use crate::private_fs;
 use crate::types::{read_u32, read_u64};
 
 const MAX_MANIFEST: usize = 64 * 1024 * 1024;
@@ -190,7 +191,8 @@ impl Binding {
         let tmp = self.dir.join("manifest.tmp");
         reached(&self.dir, Step::ManifestWrite)?;
         self.pool.with_permit(|| {
-            let mut f = File::create(&tmp)?;
+            let mut f = private_fs::create(&tmp)?;
+            private_fs::keep_mode(&f, self.current())?;
             f.write_all(&v)?;
             f.sync_all()?;
             Ok(())

@@ -40,6 +40,10 @@ name = "rights-bench"
 path = "src/bin/rights-bench.rs"
 
 [[bin]]
+name = "live-view-bench"
+path = "src/bin/live-view-bench.rs"
+
+[[bin]]
 name = "fdb-sql"
 path = "src/bin/fdb-sql.rs"
 

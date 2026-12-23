@@ -15,6 +15,7 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use crate::error::{Error, Result};
+use crate::private_fs;
 use crate::types::{Lsn, PageId, TxnId};
 use crate::wal::record::{
     WAL_FRAME_HEADER_SIZE, WalFrame, WalRecord, decode_wal_frame_body, decode_wal_frame_header,
@@ -216,12 +217,7 @@ impl WalManager {
         group_commit: GroupCommitConfig,
     ) -> Result<Self> {
         let path = path.as_ref().to_path_buf();
-        let mut file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(&path)?;
+        let mut file = private_fs::open_or_create(&path)?;
         file.seek(SeekFrom::End(0))?;
         Ok(Self {
             path,
@@ -870,7 +866,7 @@ impl WalManager {
             let path =
                 self.path
                     .with_extension(format!("checkpoint.{}.{}", std::process::id(), id));
-            match OpenOptions::new().write(true).create_new(true).open(&path) {
+            match private_fs::create_new(&path) {
                 Ok(file) => break (path, file),
                 Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
                 Err(err) => return Err(err.into()),
@@ -878,6 +874,7 @@ impl WalManager {
         };
 
         let install = (|| -> std::io::Result<()> {
+            private_fs::keep_mode(&replacement, &self.path)?;
             replacement.write_all(&frame_bytes)?;
             replacement.sync_all()
         })();

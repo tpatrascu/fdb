@@ -183,6 +183,8 @@ An `fdb` database directory contains five storage areas with distinct growth and
 | `tmp_spill/` (or `<exec.spill_dir>/fdb-spill-<hash>/`) | No | Queries whose sort, hash join, hash aggregate, or window operator exceeds `memory_limit_bytes * spill_trigger_ratio`. Files named `q_<query_id>_<seq>.run`. | Created lazily on first spill (Unix mode `0700` dir, `0600` files, locked via `.fdb-spill.lock`). Unlinked immediately when the last `Arc<SpillFile>` drops (including on early `LIMIT`, cancel, error, or panic). Crash orphans are swept on next `Database::open`. Never `fsync`ed. |
 | `fdb.lock` | No | 0-byte advisory exclusive lock file. | Remains on disk (0 bytes) after clean close. Never delete it while a process may hold it. |
 
+**File modes.** On Unix, `fdb` creates files with mode `0600` and directories with `0700`, whatever the umask is, including missing directories above the database. Existing files and directories keep their modes. If you share a database with a group, the files that a checkpoint or a new manifest replaces (`wal.log`, `manifest.current`, `generation.floor`) take over the mode of the old file, but **new files, such as the next segment of the log, are private again**.
+
 ### Sizing notes to watch
 
 - **Variable-length overflow threshold:** Any `VarChar`/`VarBytes` value longer than `page_size / 8`
@@ -615,7 +617,7 @@ See [Users and Rights](SQL.md#users-and-rights) and [A host with two users](RUST
 - **A failed call of an app** is explained by `SqlSession::last_original_error`. Keep it out of the reach of the app.
 - **Check `SHOW GRANTS` after renaming or repairing something.** A right with a `problem` grants nothing.
 - **Every change of rights invalidates the prepared statements of all users.** Change them only when apps are installed, updated or removed, and use one `change_rights` for all rights of an app.
-- **What rights cost.** With 100 users and 2,000 rights, opening the database takes about 20 ms longer and a `GRANT` takes about 2 ms ([measured](../plans/user_permissions_results.md) on a virtual disk). Reading by primary key becomes about 3 µs slower with a condition, and writing a row 2 to 10 µs. Measure your case with [`rights-bench`](CONTRIBUTING.md#benchmarks-pax-bench-view-cdc-bench-ingest-bench-rights-bench).
+- **What rights cost.** With 100 users and 2,000 rights, opening the database takes about 20 ms longer and a `GRANT` takes about 2 ms ([measured](../plans/user_permissions_results.md) on a virtual disk). Reading by primary key becomes about 3 µs slower with a condition, and writing a row 2 to 10 µs. Measure your case with [`rights-bench`](CONTRIBUTING.md#benchmarks).
 
 ### Replicate a materialized view
 
@@ -756,9 +758,11 @@ budgets:
   - If your strings average 100–500 bytes, raising `avg_varlen_budget` avoids early `PageFull`
     compactions on freshly split leaves.
 - **`HintSweeperConfig`:** Keep both `enabled = true` and `quiet_read_stamping = true` for HTAP
-  workloads. If background wakeups are undesirable on an idle embedded device, increase
-  `sweep_interval_ms` (default `100` ms) or set `enabled = false` while keeping
-  `quiet_read_stamping = true` (or call `sweep_all_hints()` after batch loads).
+  workloads. The background thread sleeps while the database is idle, as do the threads for
+  view output, checkpoints and the age of the CDC log. After a commit it looks at all
+  resident pages again, `batch_pages_per_tick` every `sweep_interval_ms`. If even that is
+  undesirable, set `enabled = false` while keeping `quiet_read_stamping = true` (or call
+  `sweep_all_hints()` after batch loads).
 
 ### 5. Tune CDC overhead (`CdcConfig`)
 

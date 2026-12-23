@@ -154,7 +154,7 @@ Per-slot commit-status cache bits stored in two 16-byte-aligned bitmaps inside e
 - **Docs:** [TRANSACTIONS.md](TRANSACTIONS.md), [STORAGE_FORMAT.md](STORAGE_FORMAT.md)
 
 ### Hint sweeper
-Subcomponent (`HintSweeper`, configured by `HintSweeperConfig`) that lazily stamps `xmin_committed_hint` and `max_commit_ts` onto resident `PaxLeaf` pages through both a background worker thread (default `sweep_interval_ms = 100`) and non-blocking quiet-read inline stamping during scans. Every stamp holds `checkpoint_gate.try_read()` and uses a latch-only non-blocking page acquisition that skips busy latches and Arrow-snapshot-shared pages so it causes **zero CoW clones**. Cumulative activity is exposed via `HintSweeperStats`, and callers can also run explicit synchronous sweeps (`HintSweepResult`).
+Subcomponent (`HintSweeper`, configured by `HintSweeperConfig`) that lazily stamps `xmin_committed_hint` and `max_commit_ts` onto resident `PaxLeaf` pages through both a background worker thread (default `sweep_interval_ms = 100`, asleep while the database is idle) and non-blocking quiet-read inline stamping during scans. Every stamp holds `checkpoint_gate.try_read()` and uses a latch-only non-blocking page acquisition that skips busy latches and Arrow-snapshot-shared pages so it causes **zero CoW clones**. Cumulative activity is exposed via `HintSweeperStats`, and callers can also run explicit synchronous sweeps (`HintSweepResult`).
 - **Code:** [src/mvcc/hint_sweeper.rs](../src/mvcc/hint_sweeper.rs) (`HintSweeper`, `HintSweeperConfig`, `HintSweeperStats`, `HintSweepResult`)
 - **Docs:** [TRANSACTIONS.md](TRANSACTIONS.md), [CONFIGURATION.md](CONFIGURATION.md), [OPERATIONS.md](OPERATIONS.md)
 

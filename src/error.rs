@@ -13,6 +13,49 @@ pub enum RecursionLimitKind {
     Rows,
 }
 
+/// Why an in-memory view gave up its contents, see [`Error::ViewEvicted`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EvictionReason {
+    OutOfMemory {
+        requested: usize,
+        limit: usize,
+    },
+    /// The text of the error that its query failed with, for example a division by zero. Cut off
+    /// after 1,000 bytes, because it can quote a value.
+    Failed(String),
+}
+
+impl EvictionReason {
+    pub(crate) fn of(err: &Error) -> Self {
+        const MAX_TEXT: usize = 1000;
+        if let Error::MemoryLimitExceeded { requested, limit } = err {
+            return Self::OutOfMemory {
+                requested: *requested,
+                limit: *limit,
+            };
+        }
+        let mut text = err.to_string();
+        if text.len() > MAX_TEXT {
+            text.truncate(text.floor_char_boundary(MAX_TEXT));
+            text.push('…');
+            text.shrink_to_fit();
+        }
+        Self::Failed(text)
+    }
+}
+
+impl fmt::Display for EvictionReason {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::OutOfMemory { requested, limit } => write!(
+                f,
+                "outgrew its limit (requested {requested} bytes, limit_bytes {limit})"
+            ),
+            Self::Failed(text) => write!(f, "failed ({text})"),
+        }
+    }
+}
+
 #[derive(Debug)]
 pub enum Error {
     Io(io::Error),
@@ -48,15 +91,15 @@ pub enum Error {
         requested: usize,
         limit: usize,
     },
-    /// An in-memory view ran out of memory at `at_commit_ts` and gave up its contents, or did so
-    /// because a view it reads from ran out of memory. It has to be dropped and created again.
+    /// An in-memory view could not follow the commit at `at_commit_ts` and gave up its contents, or
+    /// did so because a view it reads from could not. It has to be dropped and created again.
     ViewEvicted {
         view: String,
         at_commit_ts: u64,
-        /// The view that ran out of memory.
-        full_view: String,
-        requested: usize,
-        limit: usize,
+        /// The view where it started: this one, or one that it reads from.
+        cause: String,
+        /// What happened to `cause`.
+        reason: EvictionReason,
     },
     SpillLimitExceeded {
         requested: u64,
@@ -298,12 +341,11 @@ impl fmt::Display for Error {
             Error::ViewEvicted {
                 view,
                 at_commit_ts,
-                full_view,
-                requested,
-                limit,
+                cause,
+                reason,
             } => write!(
                 f,
-                "in-memory view '{view}' was evicted at commit_ts {at_commit_ts} because view '{full_view}' outgrew its limit (requested {requested} bytes, limit_bytes {limit}); drop it and create it again"
+                "in-memory view '{view}' was evicted at commit_ts {at_commit_ts} because view '{cause}' {reason}; drop it and create it again"
             ),
             Error::SpillLimitExceeded {
                 requested,

@@ -12,7 +12,7 @@
 use std::collections::{HashMap, HashSet};
 use std::ops::Deref;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::sync::{Arc, Condvar, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard, TryLockError};
 
 use arrow_buffer::Buffer;
 
@@ -78,6 +78,15 @@ struct PoolState {
 
 #[cfg(test)]
 type TestIoHook = Box<dyn FnOnce() + Send>;
+
+/// What [`BufferPool::sample_resident_leaf_pages`] found.
+pub(crate) struct ResidentSample {
+    pub(crate) pages: Vec<PageId>,
+    /// Frames looked at.
+    pub(crate) frames: usize,
+    /// Somebody used a page, so it is not in `pages`.
+    pub(crate) busy: bool,
+}
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct BufferPoolStats {
@@ -614,23 +623,32 @@ impl BufferPool {
     }
 
     fn is_resident_leaf(frame: &Frame, page_id: PageId) -> bool {
-        frame.data.try_read().is_ok_and(|data| {
-            PageHeader::read_from(&data, Some(page_id))
-                .is_ok_and(|hdr| hdr.page_type == PageType::PaxLeaf)
-        })
+        Self::holds_leaf(frame, page_id) == Some(true)
+    }
+
+    /// Whether `frame` holds a leaf. `None` if a writer has it, so that nobody can tell.
+    fn holds_leaf(frame: &Frame, page_id: PageId) -> Option<bool> {
+        let data = match frame.data.try_read() {
+            Ok(data) => data,
+            Err(TryLockError::WouldBlock) => return None,
+            Err(TryLockError::Poisoned(_)) => return Some(false),
+        };
+        let header = PageHeader::read_from(&data, Some(page_id));
+        Some(header.is_ok_and(|hdr| hdr.page_type == PageType::PaxLeaf))
     }
 
     /// Sample up to `max_count` currently-resident `PageId`s starting from `*cursor`, advancing
     /// `*cursor` clock-style across buffer pool frames without holding `PoolState` across I/O.
     pub fn sample_resident_pages(&self, cursor: &mut usize, max_count: usize) -> Vec<PageId> {
-        self.sample_resident(cursor, max_count, false)
+        self.sample_resident(cursor, max_count, false).pages
     }
 
+    /// The leaves among the next `max_count` frames after `*cursor` that nobody uses.
     pub(crate) fn sample_resident_leaf_pages(
         &self,
         cursor: &mut usize,
         max_count: usize,
-    ) -> Vec<PageId> {
+    ) -> ResidentSample {
         self.sample_resident(cursor, max_count, true)
     }
 
@@ -639,24 +657,31 @@ impl BufferPool {
         cursor: &mut usize,
         max_count: usize,
         leaf_only: bool,
-    ) -> Vec<PageId> {
+    ) -> ResidentSample {
         let n = self.frames.len();
         let scan_len = max_count.min(n);
         let mut out = Vec::with_capacity(scan_len);
+        let mut busy = false;
         for _ in 0..scan_len {
             let idx = *cursor % n;
             *cursor = (idx + 1) % n;
             let frame = &self.frames[idx];
             let raw = frame.page_id.load(Ordering::Acquire);
-            if raw != INVALID_PAGE_RAW
-                && raw >= 2
-                && frame.pin_count.load(Ordering::Acquire) == 0
-                && (!leaf_only || Self::is_resident_leaf(frame, PageId(raw)))
-            {
-                out.push(PageId(raw));
+            if raw == INVALID_PAGE_RAW || raw < 2 {
+                continue;
+            }
+            let pinned = frame.pin_count.load(Ordering::Acquire) != 0;
+            match leaf_only.then(|| Self::holds_leaf(frame, PageId(raw))) {
+                Some(Some(false)) => {}
+                None | Some(Some(true)) if !pinned => out.push(PageId(raw)),
+                _ => busy = true,
             }
         }
-        out
+        ResidentSample {
+            pages: out,
+            frames: scan_len,
+            busy,
+        }
     }
 
     /// Allocate a brand-new page in the buffer pool (without reading from disk).
@@ -1327,7 +1352,10 @@ mod tests {
         let wal = Arc::new(WalManager::open_or_create(dir.join("wal.log"), false).unwrap());
         let pool = BufferPool::new(16, Arc::clone(&disk), Arc::clone(&wal));
         let candidate = init_empty_table_root(&pool, &test_leaf_schema(), 32).unwrap();
-        assert_eq!(pool.sample_resident_leaf_pages(&mut 0, 16), vec![candidate]);
+        assert_eq!(
+            pool.sample_resident_leaf_pages(&mut 0, 16).pages,
+            vec![candidate]
+        );
 
         // The leaf-specific path still supports quiet PAX writes and excludes readers.
         assert!(pool.try_fetch_leaf_write_if_quiet(candidate).is_some());
@@ -1368,7 +1396,10 @@ mod tests {
         assert!(sampled.contains(&head));
         assert!(sampled.contains(&tail));
         let leaf = init_empty_table_root(&pool, &test_leaf_schema(), 32).unwrap();
-        assert_eq!(pool.sample_resident_leaf_pages(&mut 0, 16), vec![leaf]);
+        assert_eq!(
+            pool.sample_resident_leaf_pages(&mut 0, 16).pages,
+            vec![leaf]
+        );
         for pid in [head, tail] {
             assert!(pool.try_fetch_leaf_write_if_quiet(pid).is_none());
             assert!(pool.with_quiet_leaf_for_hint(pid, |_| ()).is_none());

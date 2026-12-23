@@ -4,13 +4,13 @@
 - **Specification** — [Improvements for FRT](../specs/frt_improvements.md)
 - **Plan** — [Phases F1–F12](frt_improvements_plan.md)
 
-**Current status.** Nothing is implemented yet. The plan is written, and decisions D1 to D6 wait for confirmation.
+**Current status.** F1 is implemented but not committed. Decisions D1 to D5 wait for confirmation.
 
 ## 1. Progress
 
 | Phase | Items | State | Commit | Section |
 | --- | --- | --- | --- | --- |
-| F1 — Benchmark, private files, no wakeups | FI-8, FI-12 | Not started | | |
+| F1 — Benchmark, private files, no wakeups | FI-8, FI-12 | Done | Not committed | [5](#5-f1--benchmark-private-files-no-wakeups) |
 | F2 — Failing views | FI-1 | Not started | | |
 | F3 — `LIMIT` views, merging | FI-9, FI-10 | Not started | | |
 | F4 — Time limit for views | FI-2 | Not started | | |
@@ -36,7 +36,7 @@ They are explained in [section 2 of the plan](frt_improvements_plan.md#2-decisio
 | D3 | A sixth kind of statement, `Admin` | Proposed |
 | D4 | `VACUUM` frees empty pages of user tables | Proposed |
 | D5 | Writers maintain an index while it is being built | Proposed |
-| D6 | The other two threads that poll are changed too | Proposed |
+| D6 | The other two threads that poll are changed too | Implemented in F1, with a third one |
 
 ## 3. Done when
 
@@ -51,7 +51,7 @@ The targets are from the specification. "Before" is what it measured at `7017bb2
 | FI-5 | Each kind of statement is tested against each set | No such setting | |
 | FI-6 | 100 small views of one user fit into 64 MiB | 4 views with default settings | |
 | FI-7 | A full database is usable again after deleting rows | No limit | |
-| FI-8 | Files `0600`, directories `0700` | `664`, `775` | |
+| FI-8 | Files `0600`, directories `0700` | `664`, `775` | `600`, `700` |
 | FI-9 | Change outside the window below 0.15 ms | 1.32 to 1.46 ms with `LIMIT 10` | |
 | FI-10 | Slowest commit up to 5 ms, 1 view with 100,000 rows | 8 to 9 ms | |
 | FI-10 | The same, 10 views with 100,000 rows | 81 to 85 ms | |
@@ -59,7 +59,7 @@ The targets are from the specification. "Before" is what it measured at `7017bb2
 | FI-11 | Longest wait up to 10 ms at 1,000,000 rows, `CHECKPOINT` | 328 ms at 300,000 rows | |
 | FI-11 | The same, `VACUUM` | 236 ms at 300,000 rows | |
 | FI-11 | The same, `CREATE INDEX` | 264 ms at 300,000 rows | |
-| FI-12 | Less than one wakeup per minute | 10.1 per second | |
+| FI-12 | Less than one wakeup per minute | 10.0 per second, up to 33.9 with an `ASYNC` view | None in 60 s |
 | FI-13 | A specification | None | |
 
 ## 4. Findings while planning
@@ -70,3 +70,109 @@ Found by reading the code at `7017bb2`. Nothing was run or measured for the plan
 - **Deleted rows do not give pages back.** `VACUUM` leaves empty pages in the tree of a user table, and new rows never use them. Without a change, FI-7 cannot reach its goal.
 - **Two apps with equal contents can have different hashes.** `view_creator` distinguishes the owner of a table from a user who may read all of it. With FI-4 as written, these two could not share a view.
 - **The sweeper is not the only thread that polls.** The writer of view output wakes up every 100 ms, and the checkpoint worker every 250 ms, if the database uses these features.
+
+## 5. F1 — Benchmark, private files, no wakeups
+
+### Where it is
+
+| Step | Code |
+| --- | --- |
+| Benchmark | [`live-view-bench`](../src/bin/live-view-bench.rs), parts `views`, `limit`, `merge`, `step`, `create`, `maintenance`, `idle` |
+| FI-8 | [`private_fs.rs`](../src/private_fs.rs). Everything in `src/` that creates a file or directory of a database uses it. `keep_mode` gives a replacement the mode of the old file |
+| Sweeper | `background_sweep_loop` and `CandidateQueue` in [`hint_sweeper.rs`](../src/mvcc/hint_sweeper.rs), `sample_resident_leaf_pages` in [`buffer_pool.rs`](../src/storage/buffer_pool.rs) |
+| Writer of view output | `Writers` in [`view_log/mod.rs`](../src/cdc/view_log/mod.rs), `Epoch::start` in [`writer.rs`](../src/cdc/view_log/writer.rs) |
+| Checkpoint worker | `maintain`, `next_look` and `note_commit` in [`view_checkpoint.rs`](../src/db/view_checkpoint.rs), `CdcLog::next_expiry` in [`log.rs`](../src/cdc/log.rs) |
+| Every commit wakes them | `Database::advance_published_frontier` in [`db/mod.rs`](../src/db/mod.rs) |
+| Tests | [`file_mode_tests.rs`](../tests/file_mode_tests.rs), [`idle_tests.rs`](../tests/idle_tests.rs), two unit tests in `hint_sweeper.rs` |
+
+### Differences from the plan
+
+- **A third thread polled.** The worker of each `ASYNC` view woke up every 50 ms, more often than everything in the plan. It now waits for the next commit.
+- **The remaining 0.1 wakeups per second were not from fdb.** They belonged to the thread that measured. The threads of fdb had none without the sweeper.
+- **A rollback starts a sweep too.** While a row of a page is being deleted, the page gets no hints. If the delete is undone, no commit follows that would tell the sweeper. Before, it found the page by polling.
+- **Sleeping until something expires is limited to ten minutes.** The clock can be set, and a suspended computer does not count its sleep.
+- **The worker still polls while it waits for something,** every 250 ms: while an `ASYNC` view is behind, or while a request to free event-time state is pending. Both end by themselves.
+- **A test outside this phase changed.** In `replicated_ddl_tests`, the number of schema changes depended on timing, also at `7017bb2` (25 to 33 for seed 103), and once it was too low. Reconnecting now has random numbers of its own, so a seed always gives the same statements: 33, 30, 20 and 30 changes for seeds 101 to 104. The test asks for at least 15 instead of more than 20.
+
+### Measurements
+
+Virtual machine with 8 cores, local disk, release build with LTO off. Both versions ran one after the other with the same benchmark. `views` and `limit` ran twice, everything else once, so small differences mean nothing.
+
+Wakeups per second of an open database that nobody uses, counted for 60 s:
+
+| Case | `7017bb2` | F1 |
+| --- | --- | --- |
+| Sweeper off | 0 | 0 |
+| Sweeper on | 10.0 | 0 |
+| Durable view slot, `SYNC` | 14.0 | 0 |
+| Durable view slot, `ASYNC` | 33.9 | 0 |
+| Maximum age of the log | 4.0 | 0 |
+
+Commits in ms, as median / p99 / slowest. F1 was not meant to change them:
+
+| Case | `7017bb2` | F1 |
+| --- | --- | --- |
+| No view | 0.010 / 0.018 / 0.032 | 0.010 / 0.020 / 0.043 |
+| 1 view, all 20,000 rows match | 0.019 / 0.795 / 1.055 | 0.021 / 1.010 / 1.080 |
+| 10 views | 0.098 / 10.433 / 17.121 | 0.098 / 11.096 / 18.065 |
+| 100 views | 1.066 / 92.346 / 111.694 | 0.719 / 92.010 / 160.191 |
+| 100 views with 200 rows each | 0.325 / 0.754 / 0.777 | 0.317 / 0.998 / 1.054 |
+| 100 views, no row matches | 0.309 / 0.525 / 0.835 | 0.305 / 0.350 / 0.579 |
+| `LIMIT 10`, change outside | 1.006 / 1.195 / 1.552 | 1.019 / 1.492 / 2.905 |
+| `LIMIT 10`, change inside | 1.052 / 1.781 / 2.144 | 1.005 / 1.521 / 3.850 |
+| `LIMIT 1000`, change outside | 1.310 / 1.994 / 5.364 | 1.161 / 1.631 / 2.006 |
+| Merging, 1 view with 100,000 rows | 0.034 / 0.108 / 10.833 | 0.020 / 0.070 / 5.619 |
+| Merging, 10 views with 100,000 rows | 0.097 / 0.514 / 74.426 | 0.093 / 0.443 / 73.252 |
+| Merging, 50 views with 20,000 rows | 0.359 / 1.883 / 70.497 | 0.407 / 2.145 / 79.044 |
+
+The slowest of a few hundred commits varies a lot. For 100 views it was 112 and 115 ms at `7017bb2`, and 160 and 114 ms with F1.
+
+Work that blocks others, in ms:
+
+| Case | `7017bb2` | F1 |
+| --- | --- | --- |
+| Commit of 200 rows with the view of FI-2 | 868 | 900 |
+| Second commit to the same table, 0.1 s later | 761 | 773 |
+| Second commit to another table | 0.1 | 0.1 |
+| Commit of 200 rows, `DROP` after 0.2 s | 201 | 205 |
+| Creating a view of all pairs of 1,000 rows | 2,133 | 2,166 |
+| `CHECKPOINT`, 300,000 rows, longest commit | 289 | 283 |
+| `VACUUM`, longest commit | 192 | 197 |
+| `CREATE INDEX`, longest commit | 249 | 261 |
+| Creating a view, longest commit | 11 | 12 |
+
+### Checks
+
+| Check | Result |
+| --- | --- |
+| `cargo fmt --all -- --check`, `cargo clippy --locked --all-targets` | Clean |
+| All test binaries of `cargo test --locked --all-targets`, four at a time | 1,622 passed, 7 ignored |
+| `cargo test --locked --release --test concurrency_tests`, LTO off | 28 passed |
+
+Two earlier runs of the whole suite failed. In the first, `copies_equal_the_source_at_every_commit_while_the_schema_changes` saw 20 schema changes for seed 102. In the second, it saw 20 for seed 103, because its new threshold was still missing, and the spilling test described below failed. The cause of both is older than F1.
+
+**Protections removed.** Each was removed in a separate copy, and a test failed for that reason:
+
+| Removed | Test that failed |
+| --- | --- |
+| Mode `0600`, mode `0700` | `nobody_else_can_use_the_files_of_a_new_database` |
+| `keep_mode` | `an_existing_database_keeps_its_modes` |
+| Creating a file without `private_fs` | `only_private_fs_creates_files` |
+| Sweeper sleeps, report after a rollback | `sweeper_sleeps_and_wakes_up_for_commits_and_rollbacks` |
+| A busy page counts as something to do | `sleeping_worker_finds_pages_that_were_busy_or_dropped_by_a_full_queue` |
+| A page that a full queue drops asks for a sweep | `a_page_that_does_not_fit_the_queue_still_asks_for_a_sweep` |
+| Writer of view output: sleeps, notices commits, notices an `ASYNC` view | `output_writer_sleeps_and_records_commits_with_and_without_output` |
+| Worker of an `ASYNC` view sleeps | `async_view_without_slot_sleeps_catches_up_and_can_be_dropped` |
+| Checkpoint worker: sleeps, notices commits | `enough_new_changes_wake_the_checkpoint_worker` |
+| Expiry of view output, of the log, and a shorter limit while asleep | `old_changes_expire_while_idle` |
+
+The first version of the sweeper tests did not notice the full queue. The second unit test was added for it. The test of the rollback found that the first version of that fix did nothing, because deletes do not record their page.
+
+### For the next phases
+
+- **New files in a shared database are private.** Only replaced files keep the mode of the old one. A group that should read a database must get new segments and checkpoints another way.
+- **Missing directories above a new database** are created with `0700` as well.
+- **Two other timers remain.** The thread for views with `ttl` wakes up every 1 to 60 s, depending on the `ttl`. A reader that waits for a durable view slot without a time limit looks again every second.
+- **A thread that waits has to be woken.** Whoever adds work for one of these threads must also call `poke`, `note_published` or `note_commit`. `idle_tests.rs` is the place to test it.
+- **A copy of `7017bb2` with the benchmark** is in `/var/tmp/fdb-frt/base`, built in `target-base` next to it.
+- **`spill_tests` can fail on a very busy machine.** `external_sort_and_large_topk_match_in_memory_byte_for_byte` then exceeds its limit of 256 KiB by 1,004 bytes. With 28 copies at once, this happened in 1 of 121 runs at `7017bb2` and in 2 of 120 with F1.

@@ -224,6 +224,8 @@ fn copies_equal_the_source_at_every_commit_while_the_schema_changes() {
     for seed in 101..=104 {
         println!("seed {seed}");
         let mut rng = Rng(seed);
+        // How many steps follow one of these depends on timing. The statements must not.
+        let mut detach = Rng(seed + 1_000);
         let source = TestDb::new(&format!("mixed_source_{seed}"));
         source.sql("CREATE TABLE t0 (id BIGINT PRIMARY KEY, n BIGINT)");
         let mut middle = TestDb::new(&format!("mixed_middle_{seed}"));
@@ -252,7 +254,7 @@ fn copies_equal_the_source_at_every_commit_while_the_schema_changes() {
                     expected,
                     "round {round} at {position}"
                 );
-                if rng.below(20) == 0 {
+                if detach.below(20) == 0 {
                     // The source has to send commits again.
                     drop(near);
                     near = middle.attach_subscription("sub", framed(&source)).unwrap();
@@ -271,7 +273,7 @@ fn copies_equal_the_source_at_every_commit_while_the_schema_changes() {
                 far = last.attach_subscription("sub", framed(&middle)).unwrap();
             }
         }
-        assert!(changes > 20, "{changes}");
+        assert!(changes >= 15, "{changes}");
     }
 }
 

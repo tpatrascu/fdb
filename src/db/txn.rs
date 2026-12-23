@@ -150,7 +150,7 @@ impl TempTxn {
             }
             for (tid, rid) in state.written_rows.drain() {
                 if let Ok(table) = s.table(tid) {
-                    first = first.and(undo_row(&s.bp, &table, rid, id));
+                    first = first.and(undo_row(&s.bp, &table, rid, id).map(drop));
                 }
             }
             for (iid, tid, rid, key) in state.written_index_entries.drain(..) {
@@ -1117,9 +1117,10 @@ impl TxnState {
         let _checkpoint = db.checkpoint_gate.read().unwrap();
         let txn_id = self.snapshot.own_txn_id;
         db.txn_mgr.abort(txn_id, &db.wal)?;
+        let mut undone_pages = HashSet::new();
         for (table_id, row_id) in self.written_rows.drain() {
             let handle = db.any_table_handle(table_id)?;
-            undo_row(&db.bp, &handle, row_id, txn_id)?;
+            undone_pages.extend(undo_row(&db.bp, &handle, row_id, txn_id)?);
         }
         // Undo only removes slots and index entries, never introduces a prefix, so it needs no
         // `index_maintenance_lock` (see the invariant on `btree::row_has_live_key`). A vacuum
@@ -1133,6 +1134,8 @@ impl TxnState {
             }
         }
         self.inserted_rows.clear();
+        // A delete that was undone may have been all that kept a page from getting its hints.
+        db.hint_sweeper.enqueue_pages(undone_pages);
         self.pending_deltas.clear();
         Ok(())
     }

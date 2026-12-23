@@ -358,7 +358,7 @@ When all four hold, `build_visibility` copies `occupancy_bitmap` directly as the
 
 ```mermaid
 flowchart TD
-    Commit["Commit Stage 3 finishes"] -->|"enqueue written_leaf_pages"| Queue["CandidateQueue (dedup FIFO, bounded)"]
+    Commit["Commit Stage 3 or rollback finishes"] -->|"enqueue written_leaf_pages"| Queue["CandidateQueue (dedup FIFO, bounded)"]
     PointGet["OLTP point_get sees unhinted committed slot"] -->|"on_point_read_unhinted_leaf"| Queue
     Scan["Arrow scan finishes leaf and drops Buffer"] -->|"has_unhinted_committed?"| QuietTry{"quiet_read_stamping enabled?"}
     QuietTry -->|"yes: try_stamp_page_if_quiet"| QuietRes{"StampOutcome"}
@@ -367,7 +367,7 @@ flowchart TD
     QuietTry -->|"no"| Queue
 
     Queue --> Worker["Background thread: fdb-hint-sweeper"]
-    Timer["Periodic sweep_interval_ms tick"] -->|"sample_resident_leaf_pages (clock cursor)"| Worker
+    Timer["Every sweep_interval_ms until all resident pages have nothing to do"] -->|"sample_resident_leaf_pages (clock cursor)"| Worker
     Worker -->|"try_stamp_page_if_quiet (zero-CoW, zero-WAL)"| Done
 
     Vacuum["Database::vacuum / inline compaction"] -->|"plan_hint_stamps_exact (tightens max_commit_ts)"| Done
@@ -376,8 +376,9 @@ flowchart TD
 
 1. **Quiet-read inline stamping (`HintSweeper::on_quiet_scan_leaf`):** After an Arrow scan drops its `arrow_buffer::Buffer` snapshot of a leaf whose `VisibilityMask::has_unhinted_committed` was `true`, it attempts a non-blocking, zero-CoW stamp if `quiet_read_stamping` is enabled. If the page is busy (pinned, shared with another scan, or checkpoint is running), it enqueues the `PageId` for the background thread instead.
 2. **Background sweeper thread (`fdb-hint-sweeper`, [hint_sweeper.rs](../src/mvcc/hint_sweeper.rs)):**
-   - Wakes when the deduplicated `CandidateQueue` transitions from empty to non-empty (fed by commits' `written_leaf_pages`, OLTP `point_get` unhinted hits, and busy quiet scans), draining up to `batch_pages_per_tick` candidates per loop.
+   - Wakes when the deduplicated `CandidateQueue` transitions from empty to non-empty (fed by the `written_leaf_pages` of commits and rollbacks, OLTP `point_get` unhinted hits, and busy quiet scans), draining up to `batch_pages_per_tick` candidates per loop.
    - Independently runs a resident buffer-pool clock sweep (`BufferPool::sample_resident_leaf_pages`) every `sweep_interval_ms`, even under continuous queue traffic, recovering busy/overflowed candidates and rows migrated to sibling leaves by splits before their creator committed. It never reads evicted pages from disk.
+   - Waits without a time limit once the clock sweep has looked at every frame in a row and found nothing to do, so an idle database causes no wakeups. A page that was busy counts as something to do. Every report of a page starts a new sweep of all frames, also if the queue is full and drops the page. A page that is read from disk without its hints is only noticed if the read reports it, as scans and point reads do, or with the next commit.
    - Stops cleanly in `HintSweeper::drop` (dropped first inside `Database`, before `BufferPool` and `DiskManager`).
 3. **Vacuum and inline compaction ([btree/mod.rs](../src/btree/mod.rs)):** While holding `smo_lock.write()` and the leaf's exclusive latch, compaction runs `TxnManager::plan_hint_stamps_exact` across all surviving slots (which can also **tighten** `max_commit_ts` downward after newer dead versions are removed) and clears aborted `xmax` marks so `active_delete_count` can return to `0`. Leaves that need no compaction during `vacuum` still get in-place `plan_hint_stamps` + `bump_wal_lsn`.
 4. **Explicit synchronous sweep (`Database::sweep_hints` / `sweep_all_hints`):** Walks every leaf under `smo_lock.read()`, takes blocking `fetch_write`, stamps `plan_hint_stamps`, and advances `bump_wal_lsn` without writing WAL records.
@@ -399,7 +400,7 @@ Hint stamping writes **no WAL records** and triggers **zero Arrow CoW clones** o
 | --- | :---: | --- | --- |
 | `enabled` | `true` | `bool` | Spawn the `fdb-hint-sweeper` background worker thread |
 | `quiet_read_stamping` | `true` | `bool` | Allow Arrow scans to stamp quiet leaves inline after dropping their snapshot |
-| `sweep_interval_ms` | `100` | `>= 1` | Periodic resident buffer-pool sweep interval (ms) |
+| `sweep_interval_ms` | `100` | `>= 1` | Time between two batches of the resident buffer-pool sweep (ms), until nothing is left to do |
 | `max_queue_len` | `4096` | `>= 16` | Maximum deduplicated candidate `PageId`s in the queue |
 | `batch_pages_per_tick` | `32` | `1..=min(buffer_pool_pages, 4096)` | Max pages inspected per candidate drain or resident sweep tick |
 

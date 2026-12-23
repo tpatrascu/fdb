@@ -230,14 +230,11 @@ impl RunFileWriter {
         reservation: MemoryReservation,
     ) -> Result<Self> {
         if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
+            crate::private_fs::create_dir_all(parent)?;
         }
         let tmp_path = staging_tmp_path(&path);
-        let mut open = OpenOptions::new();
-        open.read(true).write(true).create_new(true);
-        #[cfg(unix)]
-        open.mode(0o600);
-        let ((), file) = fd_pool.open_new(|| Ok(((), open.open(&tmp_path)?)))?;
+        let ((), file) =
+            fd_pool.open_new(|| Ok(((), crate::private_fs::create_new(&tmp_path)?)))?;
         let pending_guard = PendingFileGuard::new(tmp_path.clone());
         Self::new_inner(
             None,

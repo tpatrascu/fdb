@@ -103,7 +103,7 @@ Defined in [`mvcc/hint_sweeper.rs`](../src/mvcc/hint_sweeper.rs) and re-exported
 | --- | --- | --- | --- | --- |
 | `enabled` | `bool` | `true` | Any `bool`. No validation error. When `true`, spawns a background thread named `"fdb-hint-sweeper"`; thread-spawn failure returns `Error::Io`. | Per-open |
 | `quiet_read_stamping` | `bool` | `true` | Any `bool`. No validation error. | Per-open |
-| `sweep_interval_ms` | `u64` | `100` | Silently clamped to `sweep_interval_ms.max(1)` in `HintSweeper::start_with_spawner`. No validation error. | Per-open |
+| `sweep_interval_ms` | `u64` | `100` | Time between two batches of resident pages while there can be some without hints. An idle database does not sweep. Silently clamped to `sweep_interval_ms.max(1)` in `HintSweeper::start_with_spawner`. No validation error. | Per-open |
 | `max_queue_len` | `usize` | `4096` | Silently clamped to `max_queue_len.max(16)` in `HintSweeper::start_with_spawner`. Initial queue allocation is capped at `max_queue_len.min(1024)`. No validation error. | Per-open |
 | `batch_pages_per_tick` | `usize` | `32` | Silently clamped to `batch_pages_per_tick.clamp(1, bp.stats().capacity_pages.min(4096))` at startup. No validation error. | Per-open |
 

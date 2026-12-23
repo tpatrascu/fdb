@@ -110,8 +110,8 @@ impl Database {
     /// `limit_bytes` bounds its memory, by default to
     /// `exec.in_memory_view_default_limit_bytes`.
     ///
-    /// A view that outgrows its limit is evicted: commits go on, and everything that reads it
-    /// gets [`Error::ViewEvicted`] until it is dropped and created again.
+    /// A view that outgrows its limit or whose query fails is evicted: commits go on, and
+    /// everything that reads it gets [`Error::ViewEvicted`] until it is dropped and created again.
     pub fn create_in_memory_view(
         &self,
         name: &str,

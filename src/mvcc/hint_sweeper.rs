@@ -5,6 +5,10 @@
 //! Arrow scans, maximizing hits on `TxnManager::build_visibility`'s $O(N/64)$ all-visible
 //! fast path.
 //!
+//! The background thread waits without a time limit once it has looked at every resident page in
+//! a row and found nothing to do. Whoever reports a page wakes it: commits, transactions that
+//! end without one, and reads that meet a row without its hint.
+//!
 //! Safety invariants:
 //! - Holds `checkpoint_gate.try_read()` around every quiet/background stamp to exclude DDL
 //!   reclamation and checkpointing.
@@ -32,8 +36,8 @@ pub struct HintSweeperConfig {
     /// Allow scans to perform non-blocking, zero-CoW inline hint stamping on quiet leaves.
     /// Point reads only enqueue candidates, and only when the background worker is enabled.
     pub quiet_read_stamping: bool,
-    /// Periodic wakeup interval in milliseconds for resident buffer-pool sweeps.
-    /// A zero interval uses 1 ms.
+    /// Milliseconds between two batches of resident pages, as long as there can be pages without
+    /// their hints. After that the worker sleeps until the next commit. A zero interval uses 1 ms.
     pub sweep_interval_ms: u64,
     /// Maximum deduplicated candidate `PageId`s kept in the background sweeper queue.
     /// Values below 16 use a capacity of 16.
@@ -93,6 +97,9 @@ struct CandidateQueue {
     deque: VecDeque<PageId>,
     set: HashSet<PageId>,
     max_len: usize,
+    /// A page was reported since the worker last looked. It then looks at all resident pages
+    /// again, because the page may be busy, not fit the queue, or have moved rows to another.
+    sweep: bool,
 }
 
 impl CandidateQueue {
@@ -102,11 +109,16 @@ impl CandidateQueue {
             deque: VecDeque::with_capacity(cap),
             set: HashSet::with_capacity(cap),
             max_len,
+            sweep: false,
         }
     }
 
     fn push(&mut self, page_id: PageId) -> bool {
-        if page_id.0 < 2 || self.deque.len() >= self.max_len {
+        if page_id.0 < 2 {
+            return false;
+        }
+        self.sweep = true;
+        if self.deque.len() >= self.max_len {
             return false;
         }
         if self.set.insert(page_id) {
@@ -127,8 +139,8 @@ impl CandidateQueue {
         }
     }
 
-    fn is_empty(&self) -> bool {
-        self.deque.is_empty()
+    fn has_work(&self) -> bool {
+        self.sweep || !self.deque.is_empty()
     }
 }
 
@@ -328,12 +340,11 @@ impl HintSweeper {
 
     fn enqueue_batch(&self, pages: &[PageId]) {
         let mut q = self.shared.queue.lock().unwrap();
-        let was_empty = q.is_empty();
-        let mut pushed = false;
+        let had_work = q.has_work();
         for &pid in pages {
-            pushed |= q.push(pid);
+            q.push(pid);
         }
-        if pushed && was_empty {
+        if !had_work && q.has_work() {
             self.shared.wake_cv.notify_one();
         }
     }
@@ -417,6 +428,9 @@ fn background_sweep_loop(shared: Arc<HintSweeperShared>, interval: Duration, bat
     let mut batch = Vec::with_capacity(batch_size.min(1024));
     let mut last_resident_sweep = Instant::now();
     let mut resident_cursor = 0usize;
+    // Frames looked at in a row, since the last report of a page, that had nothing to do.
+    let mut quiet_frames = 0usize;
+    let all_frames = shared.bp.stats().capacity_pages;
 
     loop {
         if shared.stop.load(Ordering::Acquire) {
@@ -425,15 +439,22 @@ fn background_sweep_loop(shared: Arc<HintSweeperShared>, interval: Duration, bat
 
         {
             let mut q = shared.queue.lock().unwrap();
-            if q.is_empty() && !shared.stop.load(Ordering::Acquire) {
+            while !q.has_work() && !shared.stop.load(Ordering::Acquire) {
+                if quiet_frames >= all_frames {
+                    q = shared.wake_cv.wait(q).unwrap();
+                    continue;
+                }
                 let remaining = interval.saturating_sub(last_resident_sweep.elapsed());
-                let (guard, _) = shared.wake_cv.wait_timeout(q, remaining).unwrap();
-                q = guard;
-                q.drain_batch(batch_size, &mut batch);
-            } else {
-                q.drain_batch(batch_size, &mut batch);
+                if remaining.is_zero() {
+                    break;
+                }
+                q = shared.wake_cv.wait_timeout(q, remaining).unwrap().0;
             }
-        };
+            if std::mem::take(&mut q.sweep) {
+                quiet_frames = 0;
+            }
+            q.drain_batch(batch_size, &mut batch);
+        }
 
         if shared.stop.load(Ordering::Acquire) {
             break;
@@ -460,15 +481,22 @@ fn background_sweep_loop(shared: Arc<HintSweeperShared>, interval: Duration, bat
         // candidates and rows migrated to sibling leaves before their creator commits.
         if last_resident_sweep.elapsed() >= interval {
             last_resident_sweep = Instant::now();
-            let sampled = shared
+            let sample = shared
                 .bp
                 .sample_resident_leaf_pages(&mut resident_cursor, batch_size);
-            for pid in sampled {
+            let mut found = sample.busy;
+            for pid in sample.pages {
                 if shared.stop.load(Ordering::Acquire) {
                     return;
                 }
-                shared.try_stamp_page_if_quiet(pid, StampSource::Background);
+                found |= shared.try_stamp_page_if_quiet(pid, StampSource::Background)
+                    != StampOutcome::NoOp;
             }
+            quiet_frames = if found {
+                0
+            } else {
+                quiet_frames.saturating_add(sample.frames)
+            };
         }
     }
 }
@@ -708,6 +736,101 @@ mod tests {
         drop(bp);
         drop(wal);
         drop(disk);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_page_that_does_not_fit_the_queue_still_asks_for_a_sweep() {
+        let mut q = CandidateQueue::new(16);
+        for i in 0..16 {
+            assert!(q.push(PageId(10 + i)));
+        }
+        // The worker has seen the reports so far, and maybe passed the frame of the next page.
+        assert!(std::mem::take(&mut q.sweep));
+        assert!(!q.push(PageId(100)));
+        assert!(std::mem::take(&mut q.sweep));
+        // A page that waits already may have changed since.
+        assert!(!q.push(PageId(10)));
+        assert!(q.sweep);
+    }
+
+    /// The worker is asleep each time. Nothing but the first report tells it about a page.
+    #[test]
+    fn sleeping_worker_finds_pages_that_were_busy_or_dropped_by_a_full_queue() {
+        let dir = std::env::temp_dir().join(format!("fdb_sweeper_asleep_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (disk, _) = DiskManager::open_or_create(dir.join("data.pax"), 8192).unwrap();
+        let wal = Arc::new(WalManager::open_or_create(dir.join("wal.log"), false).unwrap());
+        let bp = Arc::new(BufferPool::new(64, Arc::new(disk), Arc::clone(&wal)));
+        let txn_mgr = Arc::new(TxnManager::new(TxnId(1), 1, HashMap::new()));
+        let schema = TableSchema {
+            table_id: TableId(1),
+            name: "t".into(),
+            version: 1,
+            columns: vec![ColumnDef::new("v", DataType::Int64, false)],
+        };
+        let page = init_empty_table_root(&bp, &schema, 32).unwrap();
+        let sweeper = HintSweeper::start(
+            HintSweeperConfig {
+                sweep_interval_ms: 1,
+                max_queue_len: 16,
+                ..Default::default()
+            },
+            Arc::clone(&bp),
+            Arc::clone(&txn_mgr),
+            Arc::new(RwLock::new(())),
+        )
+        .unwrap();
+        let write = |row| {
+            let txn = txn_mgr.begin();
+            bp.fetch_write(page).unwrap().with_mut(|b| {
+                PaxLeafMut::open(b)
+                    .unwrap()
+                    .insert_row(
+                        &schema,
+                        RowId(row),
+                        txn.own_txn_id,
+                        &[Value::Int64(7)],
+                        &mut NoOverflowWriter,
+                    )
+                    .unwrap();
+            });
+            txn_mgr.commit(txn.own_txn_id, &wal).unwrap();
+        };
+        let eventually = |done: &dyn Fn(HintSweeperStats) -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !done(sweeper.stats()) {
+                assert!(Instant::now() < deadline, "{:?}", sweeper.stats());
+                thread::sleep(Duration::from_millis(1));
+            }
+        };
+        let falls_asleep = || {
+            eventually(&|before| {
+                thread::sleep(Duration::from_millis(100));
+                before.pages_inspected == sweeper.stats().pages_inspected
+            })
+        };
+        falls_asleep();
+
+        write(1);
+        // Pages that do not exist fill the queue.
+        sweeper.enqueue_pages((0..16).map(|i| PageId(10_000 + i)).chain([page]));
+        eventually(&|stats| stats.slots_hinted == 1);
+        falls_asleep();
+
+        write(2);
+        let pin = bp.fetch_read(page).unwrap();
+        let skipped = sweeper.stats().skipped_busy_pages;
+        sweeper.enqueue_pages([page]);
+        // It gives up on the candidate, but not on looking.
+        eventually(&|stats| stats.skipped_busy_pages > skipped);
+        thread::sleep(Duration::from_millis(200));
+        assert_eq!(sweeper.stats().slots_hinted, 1);
+        drop(pin);
+        eventually(&|stats| stats.slots_hinted == 2);
+        falls_asleep();
+        drop(sweeper);
         std::fs::remove_dir_all(dir).unwrap();
     }
 

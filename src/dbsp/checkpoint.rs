@@ -13,9 +13,8 @@
 //! [`DbspCircuit::describe_layout`]: crate::dbsp::circuit::DbspCircuit::describe_layout
 
 use std::collections::{HashMap, HashSet};
-use std::fs::{DirBuilder, File, OpenOptions};
+use std::fs::File;
 use std::io::{ErrorKind, Read, Write};
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
@@ -26,6 +25,7 @@ use crate::dbsp::circuit::SlotId;
 use crate::dbsp::ops::SlotRole;
 use crate::error::{Error, Result};
 use crate::exec::spill::{MemoryManager, RunFdPool, RunFileReader, SpillManager, SpineCapture};
+use crate::private_fs;
 use crate::types::{ViewId, read_slice, read_u8, read_u32, read_u64};
 
 pub(crate) const VIEW_MANIFEST_MAGIC: [u8; 4] = *b"FDBV";
@@ -341,7 +341,7 @@ fn ensure_dir(dir: &Path) -> Result<()> {
         Err(e) if e.kind() == ErrorKind::NotFound => {}
         Err(e) => return Err(e.into()),
     }
-    match DirBuilder::new().mode(0o700).create(dir) {
+    match private_fs::create_dir(dir) {
         // The first two views of a database can get here together. The other one may not have
         // synced the entry yet.
         Err(e) if e.kind() == ErrorKind::AlreadyExists && dir.symlink_metadata()?.is_dir() => {}
@@ -673,12 +673,9 @@ impl ViewStore {
             .join(format!("manifest.{}.tmp", capture.checkpoint_ts));
         // Only this store writes here, so a file of that name is what an earlier failure left.
         remove_regular_file(&tmp)?;
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&tmp)?;
+        let mut file = private_fs::create_new(&tmp)?;
         staged.0.push(tmp.clone());
+        private_fs::keep_mode(&file, self.dir.join(MANIFEST_CURRENT))?;
         file.write_all(&bytes)?;
         file.sync_all()?;
         Ok(StagedCheckpoint {

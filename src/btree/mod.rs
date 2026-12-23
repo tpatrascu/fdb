@@ -1411,12 +1411,13 @@ pub fn delete_row(
 }
 
 /// Immediately undo an aborted transaction's in-page modifications (in reverse order).
+/// Returns the page that had some.
 pub(crate) fn undo_row(
     bp: &BufferPool,
     table: &TableHandle,
     row_id: RowId,
     txn_id: TxnId,
-) -> Result<()> {
+) -> Result<Option<PageId>> {
     let _smo = table.smo_lock.write().unwrap();
     let schema = table.schema_snapshot();
     let (page_id, _) = descend_to_leaf(bp, table, row_id)?;
@@ -1429,7 +1430,7 @@ pub(crate) fn undo_row(
         page.xmins()[slot] == txn_id.0 || page.xmaxs()[slot] == txn_id.0
     });
     if matches.is_empty() {
-        return Ok(());
+        return Ok(None);
     }
 
     let mut image = PageBuf::from_bytes(&guard);
@@ -1454,7 +1455,7 @@ pub(crate) fn undo_row(
         &freed_overflows,
     )?;
     table.bump_smo_epoch();
-    Ok(())
+    Ok(Some(page_id))
 }
 
 /// Vacuum all dead MVCC versions below `gc_horizon`, reclaim overflow chains, compact

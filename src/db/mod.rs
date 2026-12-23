@@ -2,7 +2,7 @@
 //! clustered PAX B+ trees, MVCC, WAL + Checkpointing, and DBSP Materialized Views.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::fs::{File, OpenOptions};
+use std::fs::File;
 use std::io::Read;
 use std::ops::Range;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
@@ -71,6 +71,7 @@ use crate::page::pax_leaf::{DEFAULT_AVG_VARLEN_BUDGET, PaxLeafRef};
 use crate::page::{
     DEFAULT_PAGE_SIZE, PageBuf, PageHeader, PageType, stamp_page_checksum, validate_page_size,
 };
+use crate::private_fs;
 use crate::rights::RightsStore;
 use crate::sql::ir::{MirExpr, NodeId, PlanGraph, RelNode};
 use crate::sql::opt::stats::{CatalogStats, compute_meta};
@@ -204,8 +205,12 @@ pub struct InMemoryViewStats {
     pub budget_bytes: usize,
     /// Sum of the limits of the views, including dropped ones that a reader still holds.
     pub claimed_bytes: usize,
-    /// Views that ran out of memory since the database was opened.
+    /// Views evicted since the database was opened: the sum of the fields below. A view that was
+    /// given up because of one that it reads counts under the reason of that one.
     pub evictions: u64,
+    pub evicted_out_of_memory: u64,
+    /// The query of the view failed, for example with a division by zero.
+    pub evicted_failed: u64,
 }
 
 struct CommitPublishState {
@@ -488,13 +493,8 @@ impl Database {
         validate_page_size(config.page_size)?;
         config.exec.validate()?;
         let dir = dir.as_ref().to_path_buf();
-        std::fs::create_dir_all(&dir)?;
-        let directory_lock = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(dir.join("fdb.lock"))?;
+        private_fs::create_dir_all(&dir)?;
+        let directory_lock = private_fs::open_or_create(dir.join("fdb.lock"))?;
         acquire_directory_lock(&directory_lock)?;
 
         let memory_mgr = Arc::new(MemoryManager::from_config(&config.exec));
@@ -957,6 +957,9 @@ impl Database {
         if published > *frontier {
             *frontier = published;
             self.published_frontier_cv.notify_all();
+            drop(frontier);
+            self.cdc.view_writers.note_published();
+            self.view_checkpoints.note_commit();
         }
     }
 
@@ -1082,24 +1085,32 @@ impl Database {
             view_recovery: *self.view_recovery.lock().unwrap(),
             view_checkpoints: self.view_checkpoints.stats(),
             view_ttl: self.view_ttl.stats(),
-            in_memory_views: InMemoryViewStats {
-                views: self
-                    .views
-                    .views_in_order()
-                    .iter()
-                    .filter(|v| v.is_in_memory())
-                    .count(),
-                budget_bytes: self.view_memory.total(),
-                claimed_bytes: self.view_memory.claimed(),
-                evictions: self.view_memory.evictions.load(AtomicOrdering::Relaxed),
-            },
+            in_memory_views: self.in_memory_view_stats(),
+        }
+    }
+
+    fn in_memory_view_stats(&self) -> InMemoryViewStats {
+        let evicted_out_of_memory = self.view_memory.evicted_out_of_memory();
+        let evicted_failed = self.view_memory.evicted_failed();
+        InMemoryViewStats {
+            views: self
+                .views
+                .views_in_order()
+                .iter()
+                .filter(|v| v.is_in_memory())
+                .count(),
+            budget_bytes: self.view_memory.total(),
+            claimed_bytes: self.view_memory.claimed(),
+            evictions: evicted_out_of_memory + evicted_failed,
+            evicted_out_of_memory,
+            evicted_failed,
         }
     }
 
     /// Transactions need not keep their changes for a view that was evicted. Called after a
     /// commit has released its locks, which costs one comparison if nothing was evicted.
     fn stop_feeding_evicted_views(&self) {
-        let evictions = self.view_memory.evictions.load(AtomicOrdering::Acquire);
+        let evictions = self.view_memory.evictions();
         if self.handled_evictions.load(AtomicOrdering::Acquire) < evictions
             && self
                 .handled_evictions

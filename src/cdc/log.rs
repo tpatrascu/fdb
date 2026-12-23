@@ -1,5 +1,6 @@
 //! Thread-safe logical CDC log coordinator (`CdcLog`) managing `<db_dir>/cdc/`.
 
+use super::view_log::Writers;
 use super::view_log::fault::{Step, reached};
 use std::cell::Cell;
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -154,7 +155,6 @@ struct CdcLogInner {
     pending_disable_all: bool,
     pending_disable_tables: HashSet<TableId>,
     total_batches_appended: u64,
-    total_bytes_appended: u64,
     segments_gc_deleted: u64,
     segments_gc_unlink_failures: u64,
     segments_compacted: u64,
@@ -284,6 +284,12 @@ pub struct CdcLog {
     compact_lock: Mutex<()>,
     notify_cv: Condvar,
     closed: AtomicBool,
+    /// Changed under `inner`, but every commit reads it.
+    bytes_appended: AtomicU64,
+    /// Whether the config limits how old anything gets, from or up to some age.
+    has_age_retention: AtomicBool,
+    /// Writers of durable view output, which follow the published commits.
+    pub(crate) view_writers: Writers,
     /// Deterministic test clock override in UTC Unix ms (`0` = real `SystemTime`).
     clock_override_ms: AtomicU64,
 
@@ -332,7 +338,7 @@ impl CdcLog {
     /// prevent, so an operator is asked to look instead.
     pub fn open(cdc_dir: PathBuf, config: CdcConfig) -> Result<Self> {
         config.validate()?;
-        std::fs::create_dir_all(&cdc_dir)?;
+        crate::private_fs::create_dir_all(&cdc_dir)?;
 
         // The last rename may not have been synced before a crash. Slots must not go back behind
         // what is done from here on because of what this manifest says.
@@ -614,6 +620,7 @@ impl CdcLog {
         let appends_blocked = degradation.as_ref().is_some_and(|d| d.retryable);
         let config = Arc::new(config);
         let initial_scope = Self::desired_scope_for(&config, &manifest.slots, &ViewPins::default());
+        let has_age_retention = config.has_age_retention();
         let initial_policy = Arc::new(RecordingPolicy {
             feeds: Vec::new(),
             scope: initial_scope,
@@ -634,7 +641,6 @@ impl CdcLog {
                 pending_disable_all: false,
                 pending_disable_tables: HashSet::new(),
                 total_batches_appended: 0,
-                total_bytes_appended: 0,
                 segments_gc_deleted: 0,
                 segments_gc_unlink_failures: 0,
                 segments_compacted: 0,
@@ -651,6 +657,9 @@ impl CdcLog {
             rotate_lock: Mutex::new(()),
             compact_lock: Mutex::new(()),
             closed: AtomicBool::new(false),
+            bytes_appended: AtomicU64::new(0),
+            has_age_retention: AtomicBool::new(has_age_retention),
+            view_writers: Writers::default(),
             clock_override_ms: AtomicU64::new(0),
 
             #[cfg(test)]
@@ -780,6 +789,8 @@ impl CdcLog {
             .recording_policy
             .write()
             .unwrap_or_else(|p| p.into_inner()) = policy;
+        self.has_age_retention
+            .store(guard.config.has_age_retention(), Ordering::Release);
     }
 
     /// Reconcile a candidate manifest's continuity floors (`all_tables_complete_from` and
@@ -1568,7 +1579,8 @@ impl CdcLog {
             };
         }
         guard.total_batches_appended += 1;
-        guard.total_bytes_appended += frame_bytes;
+        self.bytes_appended
+            .fetch_add(frame_bytes, Ordering::Release);
         Ok(())
     }
 
@@ -2307,7 +2319,51 @@ impl CdcLog {
 
     /// Frame bytes appended through this handle, which retention never reduces.
     pub(crate) fn bytes_appended(&self) -> u64 {
-        self.lock_inner().total_bytes_appended
+        self.bytes_appended.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub(crate) fn has_age_retention(&self) -> bool {
+        self.has_age_retention.load(Ordering::Acquire)
+    }
+
+    /// How long to sleep until the wall clock says `at_ms`. It can be less, since the clock may be
+    /// set, and since sleeping does not count the time a computer is suspended.
+    pub(crate) fn time_until(&self, at_ms: u64) -> Duration {
+        const LONGEST: Duration = Duration::from_secs(600);
+        Duration::from_millis(at_ms.saturating_sub(self.now_ms())).min(LONGEST)
+    }
+
+    /// Time until a segment next gets old enough for [`Self::collect_garbage`] to remove some of
+    /// it. Call it after that, so that what is old enough now can only wait for something else.
+    pub(crate) fn next_expiry(&self) -> Option<Duration> {
+        let guard = self.lock_inner();
+        let now_ms = self.now_ms();
+        let config = &guard.config;
+        let written = (guard.manifest.segments.iter())
+            .filter(|seg| seg.frame_count > 0 && seg.max_wall_time_ms > 0);
+        let ages = written.flat_map(|seg| {
+            let tables = seg.table_bytes.iter().map(|&(tid, _)| {
+                let retention = config.effective_table_retention(tid);
+                (retention.min_retention_secs, retention.max_retention_secs)
+            });
+            let all = seg
+                .table_bytes
+                .is_empty()
+                .then_some((config.min_retention_secs, config.max_retention_secs));
+            tables.chain(all).flat_map(move |(min, max)| {
+                // The active segment is only ever removed for its maximum age.
+                let min = if seg.sealed { min } else { 0 };
+                [min, max]
+                    .into_iter()
+                    .filter(|&secs| secs > 0)
+                    .map(move |secs| {
+                        (seg.max_wall_time_ms).saturating_add(secs.saturating_mul(1000))
+                    })
+            })
+        });
+        let next = ages.filter(|&at| at > now_ms).min()?;
+        Some(self.time_until(next))
     }
 
     /// Snapshot current operational statistics.
@@ -2323,7 +2379,7 @@ impl CdcLog {
             min_available_commit_ts: guard.manifest.min_available_commit_ts,
             min_pinned_commit_ts,
             total_batches_appended: guard.total_batches_appended,
-            total_bytes_appended: guard.total_bytes_appended,
+            total_bytes_appended: self.bytes_appended(),
             segments_gc_deleted: guard.segments_gc_deleted,
             segments_gc_unlink_failures: guard.segments_gc_unlink_failures,
             degraded: guard.degradation.is_some(),

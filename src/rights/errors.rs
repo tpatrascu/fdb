@@ -331,7 +331,7 @@ impl UserErrors {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::error::RecursionLimitKind;
+    use crate::error::{EvictionReason, RecursionLimitKind};
     use crate::ingest::{ConflictKind, RowConflict};
     use crate::types::{IndexId, PageId, TableId};
 
@@ -400,9 +400,8 @@ mod tests {
             Error::ViewEvicted {
                 view: secret(),
                 at_commit_ts: NUMBER,
-                full_view: secret(),
-                requested: 1,
-                limit: 2,
+                cause: secret(),
+                reason: EvictionReason::Failed(secret()),
             };
         Error::SpillLimitExceeded { .. } => Kept,
             Error::SpillLimitExceeded { requested: 1, active: 2, limit: 3 };

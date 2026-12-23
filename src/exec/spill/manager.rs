@@ -4,12 +4,12 @@
 //! `ExecutionConfig::spill_dir`. Their namespace is locked until the last manager or file
 //! handle drops. Spill files are never `fsync`ed, unlink on drop, and are swept on reopen.
 
-use std::fs::{self, DirBuilder, File, Metadata, OpenOptions};
+use std::fs::{self, File, Metadata, OpenOptions};
 use std::io::{self, ErrorKind};
 #[cfg(unix)]
 use std::os::unix::ffi::OsStrExt;
 #[cfg(unix)]
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 #[cfg(windows)]
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
@@ -20,6 +20,7 @@ use crate::error::{Error, Result};
 use crate::exec::AtomicExecutionStats;
 use crate::exec::spill::memory::MemoryManager;
 use crate::exec::spill::run_file::RunFdPool;
+use crate::private_fs;
 
 const LOCK_NAME: &str = ".fdb-spill.lock";
 
@@ -110,11 +111,7 @@ impl SpillDirectory {
         let metadata = match directory_metadata(&self.path)? {
             Some(metadata) => metadata,
             None if create => {
-                let mut builder = DirBuilder::new();
-                builder.recursive(true);
-                #[cfg(unix)]
-                builder.mode(0o700);
-                builder.create(&self.path)?;
+                private_fs::create_dir_all(&self.path)?;
                 directory_metadata(&self.path)?.ok_or(ErrorKind::NotFound)?
             }
             None => return Ok(()),
@@ -306,7 +303,7 @@ impl SpillManager {
         self.admit_file()?;
         let seq = self.next_file_seq.fetch_add(1, Ordering::Relaxed);
         let path = self.dir().join(format!("t_{session_id}_{seq}.pax"));
-        let file = private_file_options().create_new(true).open(&path)?;
+        let file = private_fs::create_new(&path)?;
         self.directory.active_files.fetch_add(1, Ordering::Relaxed);
         self.total_files_created.fetch_add(1, Ordering::Relaxed);
         Ok((
@@ -344,7 +341,7 @@ impl SpillManager {
         self.admit_file()?;
         let seq = self.next_file_seq.fetch_add(1, Ordering::Relaxed);
         let path = self.dir().join(format!("q_{query_id}_{seq}.run"));
-        let file = private_file_options().create_new(true).open(&path)?;
+        let file = private_fs::create_new(&path)?;
         self.directory.active_files.fetch_add(1, Ordering::Relaxed);
         self.total_files_created.fetch_add(1, Ordering::Relaxed);
         stats.inc_spill_files_created();
@@ -360,7 +357,7 @@ impl SpillManager {
     pub fn create_spine_file(&self, spine_id: u64, run_id: u64) -> Result<(Arc<SpillFile>, File)> {
         self.admit_file()?;
         let path = self.dir().join(format!("s_{spine_id}_{run_id}.spine"));
-        let file = private_file_options().create_new(true).open(&path)?;
+        let file = private_fs::create_new(&path)?;
         self.directory.active_files.fetch_add(1, Ordering::Relaxed);
         self.total_files_created.fetch_add(1, Ordering::Relaxed);
         let handle = Arc::new(SpillFile {
@@ -378,7 +375,7 @@ impl SpillManager {
         self.admit_file()?;
         let seq = self.next_file_seq.fetch_add(1, Ordering::Relaxed);
         let path = self.dir().join(format!("x_{seq}.idx"));
-        let file = private_file_options().create_new(true).open(&path)?;
+        let file = private_fs::create_new(&path)?;
         self.directory.active_files.fetch_add(1, Ordering::Relaxed);
         self.total_files_created.fetch_add(1, Ordering::Relaxed);
         let handle = Arc::new(SpillFile {
@@ -455,14 +452,6 @@ fn directory_metadata(dir: &Path) -> io::Result<Option<Metadata>> {
     }
 }
 
-fn private_file_options() -> OpenOptions {
-    let mut options = OpenOptions::new();
-    options.read(true).write(true);
-    #[cfg(unix)]
-    options.mode(0o600);
-    options
-}
-
 fn restrict_directory_permissions(dir: &Path, metadata: &Metadata) -> io::Result<()> {
     #[cfg(unix)]
     {
@@ -481,8 +470,7 @@ fn restrict_directory_permissions(dir: &Path, metadata: &Metadata) -> io::Result
 
 fn lock_directory(dir: &Path) -> io::Result<File> {
     let path = dir.join(LOCK_NAME);
-    let options = private_file_options();
-    let file = match options.clone().create_new(true).open(&path) {
+    let file = match private_fs::create_new(&path) {
         Ok(file) => file,
         Err(err) if err.kind() == ErrorKind::AlreadyExists => {
             // Check the existing leaf before opening it without truncation.
@@ -493,7 +481,7 @@ fn lock_directory(dir: &Path) -> io::Result<File> {
                     format!("spill lock '{}' must be a regular file", path.display()),
                 ));
             }
-            let file = options.open(&path)?;
+            let file = OpenOptions::new().read(true).write(true).open(&path)?;
             #[cfg(unix)]
             verify_file_identity(&path, &metadata, &file)?;
             file

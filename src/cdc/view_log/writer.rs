@@ -6,7 +6,7 @@ use crate::cdc::CdcConfig;
 pub(crate) const RING: usize = 256;
 const FIRST_BACKOFF: Duration = Duration::from_millis(10);
 const MAX_BACKOFF: Duration = Duration::from_secs(2);
-/// How often an idle writer looks for progress that had no output.
+/// How long the writer gathers commits without output before it records that it covers them.
 const IDLE: Duration = Duration::from_millis(100);
 
 /// Output retained for a snapshot that has no slot yet. The caller holds the enrollment lock
@@ -67,6 +67,7 @@ impl Epoch {
             missing: None,
             replay: None,
             poked: false,
+            published: false,
             high_water: (0, 0),
             charge,
         };
@@ -126,6 +127,9 @@ impl Epoch {
         let cap = retention.max_retention_bytes as u64;
         st.retention = retention;
         st.target = Self::segment_target(config.segment_size_bytes, cap);
+        drop(st);
+        // Its output may expire earlier now.
+        self.poke();
     }
 
     fn has_reclaimable_segment(
@@ -208,7 +212,7 @@ impl Epoch {
     pub(crate) fn initialize(&self, slot: &CdcSlot) -> Result<()> {
         let dir = &self.binding.dir;
         let root = dir.parent().unwrap();
-        fs::create_dir_all(dir)?;
+        crate::private_fs::create_dir_all(dir)?;
         if !root.symlink_metadata()?.is_dir() {
             return Err(corrupt(root, 0, "invalid output directory"));
         }
@@ -258,6 +262,30 @@ impl Epoch {
     fn poke(&self) {
         lock(&self.queue).poked = true;
         self.wake.notify_all();
+    }
+
+    /// Commits were published that may have had no output. Called for every commit, so it wakes
+    /// the writer only once per step.
+    pub(crate) fn note_published(&self) {
+        let mut q = lock(&self.queue);
+        if !std::mem::replace(&mut q.published, true) {
+            drop(q);
+            self.wake.notify_one();
+        }
+    }
+
+    /// Time until the oldest output is too old to keep.
+    fn next_expiry(&self) -> Option<Duration> {
+        let st = lock(&self.state);
+        // `collect_retention` leaves an unsettled publication alone. The next output settles it.
+        if st.retention.max_retention_secs == 0 || st.pending.is_some() {
+            return None;
+        }
+        let oldest = st.current.segments.first()?.max_wall_time_ms;
+        let max_ms = st.retention.max_retention_secs.saturating_mul(1000);
+        // If it could not be removed just now, do not try again at once.
+        let left = self.log.time_until(oldest.saturating_add(max_ms));
+        Some(left.max(IDLE))
     }
 
     /// Wake blocked readers so that they look at their slot again. Going through the state
@@ -663,16 +691,17 @@ impl Epoch {
     }
 
     /// Run `step` in the background, whenever there can be something to write, until shutdown.
-    /// It returns the error of a view that has
-    /// stopped for good, once all output from before that is durable.
+    /// It returns the error of a view that has stopped for good, once all output from before
+    /// that is durable.
     pub(crate) fn start(
         self: &Arc<Self>,
         mut step: impl FnMut(&Self) -> Result<Option<String>> + Send + 'static,
     ) -> Result<()> {
-        let this = self.clone();
+        let running = Running::new(self);
         let thread = std::thread::Builder::new()
             .name("fdb-view-output".into())
             .spawn(move || {
+                let this = &running.0;
                 let mut backoff = FIRST_BACKOFF;
                 while !this.stopped() && !this.log.is_closed() {
                     let attempt = {
@@ -680,9 +709,14 @@ impl Epoch {
                         st.attempts += 1;
                         st.attempts
                     };
-                    lock(&this.queue).poked = false;
+                    {
+                        // Before the step reads how far commits are published.
+                        let mut q = lock(&this.queue);
+                        q.poked = false;
+                        q.published = false;
+                    }
                     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        let outcome = step(&this)?;
+                        let outcome = step(this)?;
                         if outcome.is_none() {
                             this.collect_retention()?;
                         }
@@ -717,30 +751,36 @@ impl Epoch {
                         st.stalled = backoff == MAX_BACKOFF;
                         st.ended = ended;
                     }
-                    let mut q = lock(&this.queue);
-                    let delay = if failed {
+                    if failed {
                         this.counters.failures.fetch_add(1, Ordering::Relaxed);
-                        backoff
-                    } else {
-                        // The handoff precedes the publication of its commit by an instant.
-                        if q.items.is_empty() {
-                            IDLE
-                        } else {
-                            Duration::from_millis(1)
-                        }
-                    };
-                    let until = Instant::now() + delay;
+                    }
+                    let expiry = if ended { None } else { this.next_expiry() };
+                    let start = Instant::now();
+                    let mut q = lock(&this.queue);
+                    // The handoff precedes the publication of its commit by an instant.
+                    let handed_off = !q.items.is_empty();
                     while !q.poked && !this.stopped() {
-                        let now = Instant::now();
-                        // New output does not cut a backoff short. A fence does.
-                        if now >= until || (!failed && delay == IDLE && !q.items.is_empty()) {
+                        let delay = if failed && !ended {
+                            // New output does not cut a backoff short. A fence does.
+                            Some(backoff)
+                        } else if handed_off {
+                            Some(Duration::from_millis(1))
+                        } else if !q.items.is_empty() {
                             break;
-                        }
-                        q = this
-                            .wake
-                            .wait_timeout(q, until - now)
-                            .unwrap_or_else(|e| e.into_inner())
-                            .0;
+                        } else if q.published || q.missing.is_some() || q.replay.is_some() {
+                            Some(expiry.map_or(IDLE, |expiry| expiry.min(IDLE)))
+                        } else {
+                            // Until something is published, or some output is too old.
+                            expiry
+                        };
+                        q = match delay.map(|delay| delay.saturating_sub(start.elapsed())) {
+                            Some(Duration::ZERO) => break,
+                            Some(left) => {
+                                let waited = this.wake.wait_timeout(q, left);
+                                waited.unwrap_or_else(|e| e.into_inner()).0
+                            }
+                            None => this.wake.wait(q).unwrap_or_else(|e| e.into_inner()),
+                        };
                     }
                 }
             })?;

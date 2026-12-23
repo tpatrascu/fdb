@@ -12,7 +12,7 @@ use std::thread::JoinHandle;
 
 /// Passes that may start over because a dependent view appeared while files were written.
 const DEPENDENT_RETRIES: usize = 4;
-/// How often the maintenance thread looks at the amount of new CDC data.
+/// How often the maintenance thread looks for work at most, and while it waits for a view.
 const POLL: Duration = Duration::from_millis(250);
 const FIRST_BACKOFF: Duration = Duration::from_secs(1);
 const MAX_BACKOFF: Duration = Duration::from_secs(60);
@@ -66,6 +66,10 @@ pub(super) struct ViewCheckpointer {
     publish: Mutex<()>,
     control: Mutex<Control>,
     wake: Condvar,
+    /// Whether the thread was started, so that commits do nothing without it.
+    running: AtomicBool,
+    /// A commit may have made work for the thread since it last looked.
+    due: AtomicBool,
     /// `CdcLog::bytes_appended` when the last complete pass copied its state.
     covered_bytes: AtomicU64,
     /// Bytes recovery replayed on top of that, until the first complete pass.
@@ -107,6 +111,8 @@ impl ViewCheckpointer {
             publish: Mutex::new(()),
             control: Mutex::default(),
             wake: Condvar::new(),
+            running: AtomicBool::new(false),
+            due: AtomicBool::new(false),
             stats: Mutex::default(),
         }
     }
@@ -377,6 +383,7 @@ impl ViewCheckpointer {
                     .name("fdb-view-ckpt".into())
                     .spawn(move || this.maintain())?,
             );
+            self.running.store(true, AtomicOrdering::Release);
         }
         Ok(())
     }
@@ -389,6 +396,27 @@ impl ViewCheckpointer {
     pub(super) fn poke(&self) {
         self.control.lock().unwrap().poked = true;
         self.wake.notify_all();
+    }
+
+    /// Frame bytes that recovery would have to replay for the views.
+    fn new_bytes(&self) -> u64 {
+        self.cdc
+            .bytes_appended()
+            .saturating_sub(self.covered_bytes.load(AtomicOrdering::Relaxed))
+            .saturating_add(self.replayed_bytes.load(AtomicOrdering::Relaxed))
+    }
+
+    /// A commit was published. Wakes the thread if there can be work for it now.
+    pub(super) fn note_commit(&self) {
+        if self.running.load(AtomicOrdering::Acquire)
+            && (self.threshold_bytes > 0 && self.new_bytes() >= self.threshold_bytes
+                || self.cdc.has_age_retention())
+            && !self.due.swap(true, AtomicOrdering::AcqRel)
+        {
+            // Not between the thread's look at `due` and its wait.
+            drop(self.control.lock());
+            self.wake.notify_all();
+        }
     }
 
     /// Stop and join the thread. The caller cancelled the views first, which ends a pass in
@@ -412,14 +440,24 @@ impl ViewCheckpointer {
         // Async views whose last checkpoint was behind the log, and the cut it fell short of.
         let mut lagging: HashMap<ViewId, u64> = HashMap::new();
         let mut backoff = None;
+        // Until the next look, if nothing happens. The first one is for what recovery left.
+        let mut pause = Some(POLL);
         loop {
+            let start = Instant::now();
             {
                 let mut control = self.control.lock().unwrap();
-                if !control.stop && !control.poked {
-                    let should_poll =
-                        self.threshold_bytes > 0 || self.cdc.config().has_age_retention();
-                    control = match backoff.or(should_poll.then_some(POLL)) {
-                        Some(delay) => self.wake.wait_timeout(control, delay).unwrap().0,
+                while !control.stop && !control.poked {
+                    let delay = match backoff {
+                        // Commits do not cut this short.
+                        Some(_) => backoff,
+                        None if self.due.load(AtomicOrdering::Acquire) => {
+                            Some(pause.map_or(POLL, |pause| pause.min(POLL)))
+                        }
+                        None => pause,
+                    };
+                    control = match delay.map(|delay| delay.saturating_sub(start.elapsed())) {
+                        Some(Duration::ZERO) => break,
+                        Some(left) => self.wake.wait_timeout(control, left).unwrap().0,
                         None => self.wake.wait(control).unwrap(),
                     };
                 }
@@ -428,13 +466,48 @@ impl ViewCheckpointer {
                 }
                 control.poked = false;
             }
-            let Err(err) = self.run_due(&mut lagging) else {
-                backoff = None;
-                continue;
-            };
-            self.stats.lock().unwrap().last_background_error = Some(err.to_string());
-            backoff = Some(backoff.map_or(FIRST_BACKOFF, |d: Duration| (d * 2).min(MAX_BACKOFF)));
+            // Before looking, so that a commit after that is not missed.
+            self.due.swap(false, AtomicOrdering::AcqRel);
+            match self.run_due(&mut lagging) {
+                Ok(()) => {
+                    backoff = None;
+                    let collected = if self.cdc.has_age_retention() {
+                        self.cdc.collect_garbage()
+                    } else {
+                        Ok(())
+                    };
+                    pause = self.next_look(&lagging);
+                    if collected.is_err() {
+                        pause = Some(pause.map_or(MAX_BACKOFF, |pause| pause.min(MAX_BACKOFF)));
+                    }
+                }
+                Err(err) => {
+                    self.stats.lock().unwrap().last_background_error = Some(err.to_string());
+                    backoff =
+                        Some(backoff.map_or(FIRST_BACKOFF, |d: Duration| (d * 2).min(MAX_BACKOFF)));
+                }
+            }
         }
+    }
+
+    /// When there can be work without a commit or a call of [`Self::poke`], now that everything
+    /// is done that could be.
+    fn next_look(&self, lagging: &HashMap<ViewId, u64>) -> Option<Duration> {
+        let ages = self.cdc.has_age_retention();
+        let head = self.txn_mgr.latest_commit_ts();
+        let waits_for = |v: &Arc<MaterializedView>| {
+            let durable = !v.is_in_memory();
+            let behind = v.refresh_mode() == ViewRefreshMode::Async && v.applied_commit_ts() < head;
+            !v.has_failed()
+                && !v.is_cancelled()
+                && (durable && (lagging.contains_key(&v.view_id()) || v.has_reclaim_request())
+                    // It keeps history that is old enough to go.
+                    || ages && behind)
+        };
+        if self.views.views_in_order().iter().any(waits_for) {
+            return Some(POLL);
+        }
+        ages.then(|| self.cdc.next_expiry()).flatten()
     }
 
     fn run_due(&self, lagging: &mut HashMap<ViewId, u64>) -> Result<()> {
@@ -443,12 +516,8 @@ impl ViewCheckpointer {
         for v in &views {
             let _ = v.try_reclaim();
         }
-        let new_bytes = self
-            .cdc
-            .bytes_appended()
-            .saturating_sub(self.covered_bytes.load(AtomicOrdering::Relaxed))
-            .saturating_add(self.replayed_bytes.load(AtomicOrdering::Relaxed));
-        if self.threshold_bytes > 0 && new_bytes >= self.threshold_bytes && !views.is_empty() {
+        if self.threshold_bytes > 0 && self.new_bytes() >= self.threshold_bytes && !views.is_empty()
+        {
             let head = self.txn_mgr.latest_commit_ts();
             self.checkpoint_all(&self.lock_pass())?;
             lagging.clear();
@@ -472,18 +541,12 @@ impl ViewCheckpointer {
                 })
                 .collect();
             if due.is_empty() {
-                if self.cdc.config().has_age_retention() {
-                    let _ = self.cdc.collect_garbage();
-                }
                 return Ok(());
             }
             self.checkpoint_views(&self.lock_pass(), &due)?;
             for view in &due {
                 lagging.remove(&view.view_id());
             }
-        }
-        if self.cdc.config().has_age_retention() {
-            let _ = self.cdc.collect_garbage();
         }
         self.stats.lock().unwrap().last_background_error = None;
         Ok(())

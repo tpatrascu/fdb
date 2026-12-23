@@ -28,7 +28,7 @@ use crate::dbsp::circuit::{
 use crate::dbsp::ops::extract_row_values;
 use crate::dbsp::retire::RetireSlots;
 use crate::dbsp::usage::{UsageClock, ViewUsage};
-use crate::error::{Error, Result};
+use crate::error::{Error, EvictionReason, Result};
 use crate::exec::AtomicExecutionStats;
 use crate::exec::batch::{ExecBatch, compact_owned_byte_view_record_batch, zero_col_record_batch};
 use crate::exec::spill::spine::runs_key_weight_bound;
@@ -100,7 +100,7 @@ enum ViewTerminalErrorKind {
         limit: u64,
     },
     Io(std::io::ErrorKind),
-    /// An in-memory view that ran out of memory.
+    /// An in-memory view that gave up its contents.
     Evicted(Arc<EvictionInfo>),
     /// Any other variant: surfaced as [`Error::SqlExec`] naming the view, as before.
     Other,
@@ -110,20 +110,117 @@ enum ViewTerminalErrorKind {
 struct EvictionInfo {
     /// Set when the eviction is published. The commit gets its number after this is built.
     at_commit_ts: AtomicU64,
-    full_view: String,
-    requested: usize,
-    limit: usize,
+    /// The view where it started.
+    cause: String,
+    reason: EvictionReason,
 }
 
 impl EvictionInfo {
+    fn new(cause: &str, reason: EvictionReason) -> Self {
+        Self {
+            at_commit_ts: AtomicU64::new(0),
+            cause: cause.to_string(),
+            reason,
+        }
+    }
+
     fn to_error(&self, view_name: &str) -> Error {
         Error::ViewEvicted {
             view: view_name.to_string(),
             at_commit_ts: self.at_commit_ts.load(Ordering::Acquire),
-            full_view: self.full_view.clone(),
-            requested: self.requested,
-            limit: self.limit,
+            cause: self.cause.clone(),
+            reason: self.reason.clone(),
         }
+    }
+}
+
+/// Whether an in-memory view that fails with `err` is given up, instead of the commit.
+///
+/// The query of a view must not be able to stop writes, so everything that evaluating it can
+/// report evicts. The commit fails if storage does or if the step was cancelled. Errors that a
+/// step cannot return do not evict either: they mean that something else is wrong.
+///
+/// There is no wildcard, so that every new error gets a decision.
+fn evicts(err: &Error) -> bool {
+    match err {
+        // Reading the changes of a durable view.
+        Error::Arrow(arrow_schema::ArrowError::IoError(..)) => false,
+
+        Error::Arrow(_)
+        | Error::MemoryLimitExceeded { .. }
+        | Error::InvalidConfig(_)
+        | Error::InvalidSchema(_)
+        | Error::TypeMismatch { .. }
+        | Error::NotNullViolation { .. }
+        | Error::IndexKeyTooLarge { .. }
+        | Error::Unsupported(_)
+        | Error::SqlParse(_)
+        | Error::SqlPlan(_)
+        | Error::SqlExec(_)
+        | Error::DuplicateRecursiveKey { .. }
+        | Error::RecursionLimitExceeded { .. }
+        | Error::ViewNotIncremental(_) => true,
+
+        // Storage, and a full disk or spill limit.
+        Error::Io(_)
+        | Error::CorruptPage { .. }
+        | Error::CorruptWal { .. }
+        | Error::CdcCorrupt { .. }
+        | Error::ViewCheckpointCorrupt { .. }
+        | Error::SpillCorrupt { .. }
+        | Error::SpillLimitExceeded { .. }
+        | Error::UnsupportedFileFormat { .. }
+        | Error::UnsupportedFormatVersion { .. }
+        | Error::RecoveryRequired(_)
+        | Error::BufferPoolFull
+        | Error::ScanCursorFailed
+        | Error::PagePinned(_)
+        | Error::PageFull { .. }
+        | Error::PageVersionChainFull { .. }
+        | Error::Cancelled => false,
+
+        // Not from a step.
+        Error::ViewMemoryExceeded { .. }
+        | Error::ViewEvicted { .. }
+        | Error::CdcSlotExpired { .. }
+        | Error::CdcSlotNotFound(_)
+        | Error::CdcSlotAlreadyExists(_)
+        | Error::CdcInvalidSubscription(_)
+        | Error::CdcBootstrapPending(_)
+        | Error::CdcStaleGeneration(_)
+        | Error::CdcRepairRequired { .. }
+        | Error::CdcInvalidAck { .. }
+        | Error::TableNotFound(_)
+        | Error::TableIdNotFound(_)
+        | Error::TableAlreadyExists(_)
+        | Error::IndexNotFound(_)
+        | Error::IndexIdNotFound(_)
+        | Error::IndexAlreadyExists(_)
+        | Error::UniqueViolation { .. }
+        | Error::WriteConflict { .. }
+        | Error::TxnNotActive(_)
+        | Error::TxnNeedsAbort(_)
+        | Error::StatementInvalidated(_)
+        | Error::TransactionsActive(_)
+        | Error::CommitOutcomeUnknown { .. }
+        | Error::CommittedWithDegradedCdc { .. }
+        | Error::CdcConsumerRaced { .. }
+        | Error::LateEvent { .. }
+        | Error::IngestConflict { .. }
+        | Error::IngestRejected { .. }
+        | Error::IngestTargetInvalid(_)
+        | Error::IngestSequence { .. }
+        | Error::IngestStreamFenced(_)
+        | Error::IngestFrameCorrupt(_)
+        | Error::ReplicatedTableReadOnly { .. }
+        | Error::SubscriptionNotReady(_)
+        | Error::SubscriptionNotFound(_)
+        | Error::SubscriptionAlreadyExists(_)
+        | Error::SubscriptionInvalid(_)
+        | Error::UserNotFound(_)
+        | Error::AccessDenied { .. }
+        | Error::RightsChanged(_)
+        | Error::Withheld => false,
     }
 }
 
@@ -554,6 +651,15 @@ impl ViewCdcHub {
         self.cv.notify_all();
     }
 
+    /// Tell the writer of a durable epoch that an `Async` view has got further, or has failed.
+    fn note_progress(&self) {
+        if self.subscriber_count.load(Ordering::Acquire) > 0
+            && let Some(epoch) = &self.inner.lock().unwrap().epoch
+        {
+            epoch.note_published();
+        }
+    }
+
     pub(crate) fn close(&self) {
         let mut guard = self.inner.lock().unwrap();
         guard.closed = true;
@@ -955,7 +1061,7 @@ pub struct ViewMemoryStats {
     /// Current contents of the view and its operators.
     pub state_bytes: usize,
     pub runs: usize,
-    /// The commit at which the view ran out of memory.
+    /// The commit at which the view was evicted.
     pub evicted_at: Option<u64>,
 }
 
@@ -1523,6 +1629,10 @@ impl MaterializedView {
         }
     }
 
+    pub(crate) fn has_reclaim_request(&self) -> bool {
+        self.event_request.lock().unwrap().is_some()
+    }
+
     pub(crate) fn try_reclaim(&self) -> Result<()> {
         let Some((floor, cut)) = *self.event_request.lock().unwrap() else {
             return Ok(());
@@ -1875,6 +1985,7 @@ impl MaterializedView {
             self.progress_cv.notify_all();
         }
         drop(prog);
+        self.cdc_hub.note_progress();
         let _ = self.try_reclaim();
     }
 
@@ -1886,19 +1997,15 @@ impl MaterializedView {
     /// releasing it would let GC reclaim frames a retry of this registration would need.
     ///
     /// An in-memory view has no such retry. It gives up its contents, and the worker thread its
-    /// history. Running out of memory is an eviction, as for a `Sync` view.
+    /// history. If its query is to blame, that is an eviction, as for a `Sync` view.
     pub(crate) fn record_async_error(&self, err: &Error) {
         if self.is_in_memory() {
-            let terminal = match err {
-                Error::MemoryLimitExceeded { requested, limit } => {
-                    ViewTerminalError::evicted(Arc::new(EvictionInfo {
-                        at_commit_ts: AtomicU64::new(self.applied_commit_ts()),
-                        full_view: self.name.clone(),
-                        requested: *requested,
-                        limit: *limit,
-                    }))
-                }
-                err => ViewTerminalError::from_error(err),
+            let terminal = if evicts(err) {
+                let mut info = EvictionInfo::new(&self.name, EvictionReason::of(err));
+                *info.at_commit_ts.get_mut() = self.applied_commit_ts();
+                ViewTerminalError::evicted(Arc::new(info))
+            } else {
+                ViewTerminalError::from_error(err)
             };
             let _flush = self.begin_flush();
             let released = {
@@ -1917,6 +2024,8 @@ impl MaterializedView {
             prog.last_error = Some(terminal);
         }
         self.progress_cv.notify_all();
+        drop(prog);
+        self.cdc_hub.note_progress();
     }
 
     /// Give up all contents of an in-memory view and tell everybody who uses it. Allocates
@@ -1941,9 +2050,10 @@ impl MaterializedView {
             self.progress_cv.notify_all();
         }
         drop(out);
-        if let (Some(budget), ViewTerminalErrorKind::Evicted(_)) = (&self.memory_budget, &err.kind)
+        if let (Some(budget), ViewTerminalErrorKind::Evicted(info)) =
+            (&self.memory_budget, &err.kind)
         {
-            budget.evictions.fetch_add(1, Ordering::Relaxed);
+            budget.note_eviction(&info.reason);
         }
         RetiredViewPublication {
             _released: released,
@@ -2084,6 +2194,10 @@ impl MaterializedView {
                 prog.applied_commit_ts = commit_ts;
             }
             self.progress_cv.notify_all();
+        }
+        if self.refresh_mode == ViewRefreshMode::Async {
+            // For a `Sync` view, the commit does this once it is published.
+            self.cdc_hub.note_progress();
         }
         drop(out_guard);
         RetiredViewPublication {
@@ -2229,28 +2343,28 @@ impl MaterializedView {
     }
 
     /// [`Self::prepare_exact`] for an in-memory view. If the step does not fit even after the
-    /// state was merged, prepare to give the view up rather than fail the commit.
+    /// state was merged, or if the query fails, prepare to give the view up rather than fail the
+    /// commit.
     fn prepare_or_evict<'a>(
         &'a self,
         table_deltas: &HashMap<TableId, ExecBatch>,
         view_deltas: &HashMap<ViewId, SpineSnapshot>,
     ) -> Result<PreparedView<'a>> {
-        match self.prepare_exact(table_deltas, view_deltas) {
+        let mut attempt = self.prepare_exact(table_deltas, view_deltas);
+        if matches!(attempt, Err(Error::MemoryLimitExceeded { .. })) {
             // The step is gone, and with it the marker that merging waits for. Merging changes
             // no contents, so it does not matter whether this commit succeeds. If it does not
             // help, the next attempt says why.
-            Err(Error::MemoryLimitExceeded { .. }) => _ = self.flush_all_spines_to_disk(false),
-            prepared => return prepared.map(PreparedView::Step),
+            _ = self.flush_all_spines_to_disk(false);
+            attempt = self.prepare_exact(table_deltas, view_deltas);
         }
-        match self.prepare_exact(table_deltas, view_deltas) {
-            Err(Error::MemoryLimitExceeded { requested, limit }) => Ok(PreparedView::Eviction(
-                self.prepare_eviction(Arc::new(EvictionInfo {
-                    at_commit_ts: AtomicU64::new(0),
-                    full_view: self.name.clone(),
-                    requested,
-                    limit,
-                })),
-            )),
+        match attempt {
+            Err(err) if evicts(&err) => {
+                let info = EvictionInfo::new(&self.name, EvictionReason::of(&err));
+                Ok(PreparedView::Eviction(
+                    self.prepare_eviction(Arc::new(info)),
+                ))
+            }
             prepared => prepared.map(PreparedView::Step),
         }
     }
@@ -2711,11 +2825,8 @@ fn async_view_worker_loop(
                     }
                     step = None;
                     let target = caught_up_ts.max(view.applied_commit_ts()).saturating_add(1);
-                    let _ = cdc.wait_for_observed_commit_ts_or_stop(
-                        target,
-                        Some(Duration::from_millis(50)),
-                        &stop,
-                    );
+                    // Whoever sets `stop` wakes the waiters of the log.
+                    let _ = cdc.wait_for_observed_commit_ts_or_stop(target, None, &stop);
                     continue;
                 }
                 Ok(AdmittedReadOutcome::PermanentlyOversized { needed, limit }) => {
@@ -3832,14 +3943,20 @@ impl ViewRegistry {
 
         let mut reserved = Vec::with_capacity(sorted.len());
         for view in sorted {
-            match view.try_reserve_optimistic(deltas)? {
-                OptimisticReserveOutcome::Empty => {}
-                OptimisticReserveOutcome::Reserved(r) => reserved.push(r),
-                OptimisticReserveOutcome::NeedsExactFallback => {
+            match view.try_reserve_optimistic(deltas) {
+                Ok(OptimisticReserveOutcome::Empty) => {}
+                Ok(OptimisticReserveOutcome::Reserved(r)) => reserved.push(r),
+                Ok(OptimisticReserveOutcome::NeedsExactFallback) => {
                     // Drop all partial reservations cleanly before returning `Ok(None)`.
                     drop(reserved);
                     return Ok(None);
                 }
+                // Only the exact path gives up a view.
+                Err(err) if view.is_in_memory() && evicts(&err) => {
+                    drop(reserved);
+                    return Ok(None);
+                }
+                Err(err) => return Err(err),
             }
         }
         Ok(Some(PreparedGroupCommitViews::new(reserved)))
@@ -3896,12 +4013,7 @@ impl ViewRegistry {
             // This view would miss the changes of an upstream view that is given up. Only
             // in-memory views can read one.
             if let Some(cause) = view.source_view_ids().iter().find_map(|v| evicted.get(v)) {
-                let info = Arc::new(EvictionInfo {
-                    at_commit_ts: AtomicU64::new(0),
-                    full_view: cause.full_view.clone(),
-                    requested: cause.requested,
-                    limit: cause.limit,
-                });
+                let info = Arc::new(EvictionInfo::new(&cause.cause, cause.reason.clone()));
                 evicted.insert(view.view_id(), Arc::clone(&info));
                 prepared.push(PreparedView::Eviction(view.prepare_eviction(info)));
                 continue;

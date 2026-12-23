@@ -1,6 +1,6 @@
 # Improvements for FRT: performance and security
 
-**Status:** proposed, 2026-12-23. Nothing here is implemented.
+**Status:** proposed, 2026-12-23. FI-8 and FI-12 are implemented ([results](../plans/frt_improvements_results.md)). The text below describes the state before that.
 **Based on:** commit `7017bb2`, its code and documentation, and measurements ([appendix A](#appendix-a-measurements)).
 
 The [FRT runtime](../../frt/specs/frt_design_v1.md) uses fdb inside a **store**: one process per database that runs the queries, live queries and changes of several apps. The apps may be hostile. A live query is a materialized view `REFRESH SYNC IN MEMORY`, which the store creates with the rights of the app.

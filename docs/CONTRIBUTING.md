@@ -34,7 +34,7 @@ Direct runtime dependencies in [Cargo.toml](../Cargo.toml) are intentionally sma
 | [src/dbsp/](../src/dbsp/) | `AbelianGroup`, `ZSet`, `IndexedZSet`, `ArrowZSetBatch`, out-of-core spine operators (`ops/`), `DbspCircuit`, unified `MaterializedView` (`Sync` / `Async`), `ViewRegistry` | [DBSP_ZSETS.md](DBSP_ZSETS.md) |
 | [src/exec/](../src/exec/) | `ExecBatch`, `ArrowPaxBatch`, `PaxRangeCursor`, `VecExpr`, morsel-driven push pipelines (`pipeline/`), bounded-memory spill layer (`spill/`) | [EXECUTION.md](EXECUTION.md), [CONFIGURATION.md](CONFIGURATION.md) |
 | [src/sql/](../src/sql/) | SQL binder/HIR, `PlanGraph` logical IR (`ir/`), 4-phase stratified optimizer (`opt/`), physical planner, `SqlSession`, `SqlBatchStream`, SQL views | [SQL.md](SQL.md), [SQL_INTERNALS.md](SQL_INTERNALS.md) |
-| [src/bin/](../src/bin/) | `fdb-sql` REPL/script CLI, `pax-inspect` on-disk verifier/inspector, `pax-bench` benchmark suite, `view-cdc-bench` for durable view subscriptions, `ingest-bench` for Z-set ingestion and replication, `rights-bench` for users and rights | [SQL.md](SQL.md), [OPERATIONS.md](OPERATIONS.md) |
+| [src/bin/](../src/bin/) | `fdb-sql` REPL/script CLI, `pax-inspect` on-disk verifier/inspector, `pax-bench` benchmark suite, `view-cdc-bench` for durable view subscriptions, `ingest-bench` for Z-set ingestion and replication, `rights-bench` for users and rights, `live-view-bench` for commits with in-memory views and during maintenance | [SQL.md](SQL.md), [OPERATIONS.md](OPERATIONS.md) |
 | [tests/](../tests/) | End-to-end integration, recovery, concurrency, optimizer, spill, CDC, and docs-gate test suites | See [Integration test suites](#integration-test-suites) |
 
 ---
@@ -45,7 +45,7 @@ Always pass `--locked` so Cargo builds against the pinned [Cargo.lock](../Cargo.
 
 | Task | Command | Notes |
 | --- | --- | --- |
-| Build library and all binaries | `cargo build --locked` | Builds `fdb`, `fdb-sql`, `pax-inspect`, `pax-bench`, `view-cdc-bench`, `ingest-bench`, and `rights-bench`. |
+| Build library and all binaries | `cargo build --locked` | Builds `fdb`, `fdb-sql`, `pax-inspect`, `pax-bench`, `view-cdc-bench`, `ingest-bench`, `rights-bench`, and `live-view-bench`. |
 | Run all unit and integration tests | `cargo test --locked --all-targets` | Runs the unit tests under `src/` and every integration suite under `tests/`. |
 | Run unit tests only | `cargo test --locked --lib` | Add a path filter such as `cargo test --locked --lib wal::manager` to scope to one module. |
 | Run one integration suite | `cargo test --locked --test recovery_tests` | Replace `recovery_tests` with any file stem under `tests/`. |
@@ -79,8 +79,10 @@ Every file in [tests/](../tests/) compiles as its own Cargo integration test tar
 | [differential_tests.rs](../tests/differential_tests.rs) | Seeded random transactions, checked after every commit in SQL with ample memory, SQL that must spill, sync and async views, and plain Rust over tables rebuilt from the signed change log. |
 | [docs_tests.rs](../tests/docs_tests.rs) | Documentation gate checking `docs/*.md`, `README.md`, and `AGENTS.md` against `FORBIDDEN_IDENTIFIERS`. See [Maintaining the documentation gate](#maintaining-the-documentation-gate). |
 | [exec_pool_tests.rs](../tests/exec_pool_tests.rs) | Dropping a `Database` joins every pipeline worker. Counts the threads of the whole process, so this binary holds one test. |
+| [file_mode_tests.rs](../tests/file_mode_tests.rs) | Files `0600` and directories `0700` for every kind of file with a umask of 0, an existing database that keeps its modes, and a search of `src/` for code that creates files without `private_fs`. |
 | [group_commit_tests.rs](../tests/group_commit_tests.rs) | Concurrent durable `Transaction::commit()` surviving reopen without checkpoint; serial (`group_commit.enabled = false`) vs grouped syncs; prefix-consistent MVCC snapshots under group commit; live DBSP views and pre-commit `SUM` overflow rejection; checkpoint WAL replacement between commit waves; DDL + view registration + checkpoint concurrency; durable concurrent `SqlSession`s. |
 | [hint_sweeper_tests.rs](../tests/hint_sweeper_tests.rs) | Background and quiet-read MVCC hint-bit stamping and `TxnManager::build_visibility` $O(N/64)$ all-visible fast path: zero-CoW quiet stamping, `all_visible_ts` under concurrent writers, deletes disabling and vacuum restoring the fast path, hint persistence across checkpoint/reopen, `DROP TABLE` during active background sweeping, aborted `xmax` cleanup, explicit vs background stats, and view-seeding isolation. |
+| [idle_tests.rs](../tests/idle_tests.rs) | Threads of an idle database do not wake up, and each notices what it is there for: commits with and without output, rollbacks, busy pages, enough new changes for a checkpoint, and changes that get too old. Counts the wakeups of its own process, so its tests take turns. |
 | [index_tests.rs](../tests/index_tests.rs) | Secondary B+ tree indexes: multi-level splits, composite keys, `pax-inspect verify`, immunity to PAX compaction/splits/`ALTER TABLE`, MVCC snapshot recheck/abort/vacuum, crash recovery without checkpoint, drop page reclamation, unique `NULL`s and cross-txn conflicts, failed/dropped index identity retention, and full-catalog atomic failure handling. |
 | [ingest_tests.rs](../tests/ingest_tests.rs) | `apply_zset` on tables: seeded random deltas against a `ZSet` model and the CDC feed on every access path, conflict kinds, swapped unique values, limits, stale targets, a race with `ADD COLUMN`. Ingest streams: numbers, rejected batches, fencing, retries, `SHOW INGEST STREAMS`. Their crash tests are in [src/db/tests/ingest_streams.rs](../src/db/tests/ingest_streams.rs), which also has an ignored test that times 100,000 pushes |
 | [ingest_frame_tests.rs](../tests/ingest_frame_tests.rs) | `FDBZ` frames: round trips, every truncation and bit flip with and without corrected checksums, extreme counts, the size of allocations, order of commit parts, memory reservations. A snapshot and commits of a real database through frames. |
@@ -392,7 +394,7 @@ Because this repository has no CI workflow file, this test acts as the in-repo g
 
 ---
 
-## Benchmarks (`pax-bench`, `view-cdc-bench`, `ingest-bench`, `rights-bench`)
+## Benchmarks
 
 [src/bin/pax-bench.rs](../src/bin/pax-bench.rs) is a self-contained HTAP and durability benchmark harness. Run it in release mode (`Cargo.toml` configures `opt-level = 3`, `lto = "thin"`, `codegen-units = 1`):
 
@@ -416,6 +418,12 @@ TMPDIR=/var/tmp cargo run --release --bin ingest-bench -- apply streams
 
 ```bash
 TMPDIR=/var/tmp cargo run --release --bin rights-bench
+```
+
+[src/bin/live-view-bench.rs](../src/bin/live-view-bench.rs) measures how long the commits of an application take that changes one row at a time: with many in-memory views, with `LIMIT` views, while views merge, with a view that computes much, and during `CHECKPOINT`, `VACUUM` and `CREATE INDEX`. It also counts how often the threads of an idle database wake up. All parts take about five minutes. Name any of `views`, `limit`, `merge`, `step`, `create`, `maintenance` and `idle` to run only those. `rows=N` sets the size of the table for `create` and `maintenance`, `secs=N` how long `idle` counts:
+
+```bash
+TMPDIR=/var/tmp cargo run --release --bin live-view-bench -- idle secs=60
 ```
 
 ### Flags and temporary directories

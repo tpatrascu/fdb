@@ -68,11 +68,7 @@ impl<'a> Sink<'a> {
     fn write_at(&self, at: u64, bytes: &[u8]) -> Result<()> {
         reached(&self.path, Step::Write)?;
         self.binding.pool.with_permit(|| {
-            let mut f = OpenOptions::new()
-                .create(true)
-                .truncate(false)
-                .write(true)
-                .open(&self.path)?;
+            let mut f = crate::private_fs::open_or_create(&self.path)?;
             f.seek(SeekFrom::Start(at))?;
             f.write_all(bytes)?;
             Ok(())

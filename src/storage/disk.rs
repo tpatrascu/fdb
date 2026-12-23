@@ -76,12 +76,7 @@ impl DiskManager {
     pub fn open_or_create(path: impl AsRef<Path>, page_size: usize) -> Result<(Self, bool)> {
         let path = path.as_ref().to_path_buf();
         let exists = path.exists() && std::fs::metadata(&path)?.len() > 0;
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(&path)?;
+        let file = crate::private_fs::open_or_create(&path)?;
 
         let file_len = file.metadata()?.len();
         let next_page_id = if exists {

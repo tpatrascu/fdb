@@ -369,7 +369,7 @@ have to be unique. If too many rows share a key, the call gives up on the index 
 of deleted rows until then.
 
 **What it costs.** Median time of `apply_zset` in a table of 1,000,000 rows, without the commit,
-from [`ingest-bench`](CONTRIBUTING.md#benchmarks-pax-bench-view-cdc-bench-ingest-bench-rights-bench) on a laptop:
+from [`ingest-bench`](CONTRIBUTING.md#benchmarks) on a laptop:
 
 | Rows found through | Update 1 row | Update 10,000 rows | Delete 10,000 rows |
 | --- | --- | --- | --- |

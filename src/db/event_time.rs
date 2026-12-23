@@ -84,7 +84,12 @@ impl Database {
             self.wal.sync_up_to(lsn)?;
             view.request_reclaim(micros, cut);
         }
-        view.try_reclaim()
+        let reclaimed = view.try_reclaim();
+        if view.has_reclaim_request() {
+            // It failed, or the view has not applied enough commits yet.
+            self.view_checkpoints.poke();
+        }
+        reclaimed
     }
 
     pub fn view_event_time(&self, name: &str) -> Result<Option<ViewEventTime>> {

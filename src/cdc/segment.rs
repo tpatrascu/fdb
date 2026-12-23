@@ -181,12 +181,7 @@ pub struct SegmentWriter {
 impl SegmentWriter {
     /// Create a new `.clog` segment file, write and sync its 32-byte header.
     pub fn create(path: PathBuf, seg_id: u64, first_commit_ts: u64) -> Result<Self> {
-        let mut file = OpenOptions::new()
-            .create(true)
-            .truncate(true)
-            .read(true)
-            .write(true)
-            .open(&path)?;
+        let mut file = crate::private_fs::create(&path)?;
         let hdr = encode_segment_header(seg_id, first_commit_ts);
         file.write_all(&hdr)?;
         file.sync_data()?;

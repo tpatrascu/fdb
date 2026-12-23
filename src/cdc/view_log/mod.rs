@@ -25,7 +25,7 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{
     Arc, Condvar, Mutex, MutexGuard,
-    atomic::{AtomicBool, AtomicU64, Ordering},
+    atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
 };
 use std::time::{Duration, Instant};
 
@@ -165,8 +165,50 @@ struct Queue {
     /// queue alone cannot certify anything until the output is durable through it.
     replay: Option<u64>,
     poked: bool,
+    /// Commits were published since the last step began. They may have had no output, but the
+    /// epoch still has to record how far it covers.
+    published: bool,
     high_water: (usize, usize),
     charge: MemoryReservation,
+}
+
+/// The epochs of a database whose writers run, so that a published commit can wake them.
+#[derive(Default)]
+pub(crate) struct Writers {
+    epochs: Mutex<Vec<Arc<Epoch>>>,
+    /// Length of `epochs`, so that commits take no lock without any.
+    count: AtomicUsize,
+}
+
+impl Writers {
+    /// Commits were published, with all `Sync` views.
+    pub(crate) fn note_published(&self) {
+        if self.count.load(Ordering::Acquire) > 0 {
+            for epoch in lock(&self.epochs).iter() {
+                epoch.note_published();
+            }
+        }
+    }
+}
+
+/// Lists an epoch in [`Writers`] while its writer thread runs.
+struct Running(Arc<Epoch>);
+
+impl Running {
+    fn new(epoch: &Arc<Epoch>) -> Self {
+        let writers = &epoch.log.view_writers;
+        lock(&writers.epochs).push(Arc::clone(epoch));
+        writers.count.fetch_add(1, Ordering::AcqRel);
+        Self(Arc::clone(epoch))
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        let writers = &self.0.log.view_writers;
+        lock(&writers.epochs).retain(|epoch| !Arc::ptr_eq(epoch, &self.0));
+        writers.count.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 #[derive(Default)]

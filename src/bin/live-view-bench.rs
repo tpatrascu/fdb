@@ -1,0 +1,545 @@
+//! `live-view-bench`: what in-memory views and maintenance cost the commits of an application that
+//! changes one row at a time. Its cases are those of `specs/frt_improvements.md`.
+//!
+//! | Part | Measures |
+//! | --- | --- |
+//! | `views` | Commits with 0 to 100 views on one table |
+//! | `limit` | Commits with one `ORDER BY ... LIMIT` view (FI-9) |
+//! | `merge` | The slowest of many commits, when views merge their runs (FI-10) |
+//! | `step` | A commit that makes one view compute much (FI-2) |
+//! | `create` | How long creating an expensive view takes (FI-3) |
+//! | `maintenance` | Commits during `CHECKPOINT`, `VACUUM`, `CREATE INDEX` and creating a view (FI-11) |
+//! | `idle` | Wakeups per second of an open database that nobody uses (FI-12, Linux only) |
+//!
+//! Name parts as arguments to run only those. `rows=N` sets the size of the table for
+//! `maintenance` and for `create`, and `secs=N` how long `idle` counts. All parts take about five
+//! minutes. Uses up to about 1 GiB of memory and of disk space, in a directory of its own under
+//! `$TMPDIR`, which has to be on a local disk.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use fdb::{Database, DbConfig, Error, Result, RowId, SqlSession, TableId, Value};
+
+/// Lists of table `tasks`, which take turns.
+const LISTS: i64 = 100;
+/// Has no common factor with any table size used here, so its multiples visit every row.
+const STRIDE: usize = 61_803;
+const PARTS: [&str; 7] = [
+    "views",
+    "limit",
+    "merge",
+    "step",
+    "create",
+    "maintenance",
+    "idle",
+];
+
+fn main() -> Result<()> {
+    let dir = std::env::temp_dir().join(format!("fdb_live_view_bench_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let result = run(&dir);
+    let _ = std::fs::remove_dir_all(&dir);
+    result
+}
+
+fn run(dir: &Path) -> Result<()> {
+    let mut parts = Vec::new();
+    let (mut rows, mut secs) = (None, 20);
+    for arg in std::env::args().skip(1) {
+        let number = |text: &str| text.parse().ok().filter(|&n: &u32| n > 0);
+        let known = match arg.split_once('=') {
+            Some(("rows", n)) => {
+                rows = number(n);
+                rows.is_some()
+            }
+            Some(("secs", n)) => number(n).map(|n| secs = n).is_some(),
+            _ => PARTS.contains(&arg.as_str()),
+        };
+        if !known {
+            eprintln!(
+                "usage: live-view-bench [{}] [rows=N] [secs=N]",
+                PARTS.join("] [")
+            );
+            std::process::exit(2);
+        }
+        if !arg.contains('=') {
+            parts.push(arg);
+        }
+    }
+    let wanted = |part: &str| parts.is_empty() || parts.iter().any(|p| p == part);
+    if wanted("views") {
+        views(dir)?;
+    }
+    if wanted("limit") {
+        limit(dir)?;
+    }
+    if wanted("merge") {
+        merge(dir)?;
+    }
+    if wanted("step") {
+        step(dir)?;
+    }
+    if wanted("create") {
+        create(dir, rows.unwrap_or(1_000) as usize)?;
+    }
+    if wanted("maintenance") {
+        maintenance(dir, rows.unwrap_or(300_000) as usize)?;
+    }
+    if wanted("idle") {
+        idle(dir, Duration::from_secs(secs.into()))?;
+    }
+    Ok(())
+}
+
+/// Commits are not synced, because the disk would hide everything else, and the sweeper is off as
+/// in FRT. The budget has room for the views of every case, which use far less than their limits.
+fn config() -> DbConfig {
+    let mut config = DbConfig {
+        sync_on_commit: false,
+        buffer_pool_pages: 4096,
+        ..DbConfig::default()
+    };
+    config.hint_sweeper.enabled = false;
+    config.exec.in_memory_view_budget_bytes = 4 << 30;
+    config.exec.in_memory_view_default_limit_bytes = 32 << 20;
+    config
+}
+
+/// A new database with the table `tasks`.
+struct Tasks {
+    db: Arc<Database>,
+    session: SqlSession,
+    table: TableId,
+    rows: Vec<RowId>,
+    dir: PathBuf,
+    changes: i64,
+}
+
+impl Drop for Tasks {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn task(id: usize, n: i64, title: i64) -> Vec<Value> {
+    vec![
+        Value::Int64(id as i64),
+        Value::Int64(id as i64 % LISTS),
+        Value::Int64(n),
+        Value::Bool(false),
+        new_title(title).1,
+    ]
+}
+
+/// Column `title` and its value.
+fn new_title(title: i64) -> (usize, Value) {
+    (4, Value::VarChar(format!("title {title}")))
+}
+
+impl Tasks {
+    fn new(dir: &Path, count: usize, config: DbConfig) -> Result<Self> {
+        let dir = dir.join("db");
+        let _ = std::fs::remove_dir_all(&dir);
+        let db = Arc::new(Database::open(&dir, config)?);
+        let mut session = SqlSession::new(Arc::clone(&db));
+        session.execute(
+            "CREATE TABLE tasks (id BIGINT PRIMARY KEY, list BIGINT NOT NULL, n BIGINT NOT NULL,
+                                 done BOOLEAN NOT NULL, title VARCHAR NOT NULL)",
+        )?;
+        let table = db.table_id("tasks")?;
+        let mut rows = Vec::with_capacity(count);
+        while rows.len() < count {
+            let mut txn = db.begin_txn();
+            for id in rows.len()..count.min(rows.len() + 20_000) {
+                rows.push(txn.insert(table, task(id, id as i64, 0))?);
+            }
+            txn.commit()?;
+        }
+        Ok(Self {
+            db,
+            session,
+            table,
+            rows,
+            dir,
+            changes: 0,
+        })
+    }
+
+    fn sql(&mut self, sql: &str) -> Result<()> {
+        self.session.execute(sql).map(|_| ())
+    }
+
+    /// Change the title of row `id` in a commit of its own.
+    fn change(&mut self, id: usize) -> Result<Duration> {
+        self.changes += 1;
+        change(&self.db, self.table, self.rows[id], self.changes)
+    }
+
+    /// Change `count` rows, one per commit, chosen by `row`.
+    fn commits(&mut self, count: usize, row: impl Fn(usize) -> usize) -> Result<Times> {
+        (0..count).map(|i| self.change(row(i))).collect()
+    }
+}
+
+fn change(db: &Database, table: TableId, row: RowId, title: i64) -> Result<Duration> {
+    let start = Instant::now();
+    let mut txn = db.begin_txn();
+    txn.update(table, row, &[new_title(title)])?;
+    txn.commit()?;
+    Ok(start.elapsed())
+}
+
+struct Times(Vec<Duration>);
+
+impl FromIterator<Duration> for Times {
+    fn from_iter<T: IntoIterator<Item = Duration>>(times: T) -> Self {
+        let mut times: Vec<_> = times.into_iter().collect();
+        times.sort_unstable();
+        Self(times)
+    }
+}
+
+impl Times {
+    fn print(&self, name: &str) {
+        let at = |per_mille: usize| ms(self.0[(self.0.len() - 1) * per_mille / 1000]);
+        println!(
+            "| {name} | {} | {:.3} | {:.3} | {:.3} |",
+            self.0.len(),
+            at(500),
+            at(990),
+            at(1000)
+        );
+    }
+}
+
+fn ms(time: Duration) -> f64 {
+    time.as_secs_f64() * 1e3
+}
+
+fn title(text: &str) {
+    println!("\n## {text}\n");
+}
+
+fn times_header() {
+    println!("| Case | Commits | Median ms | p99 ms | Slowest ms |");
+    println!("| --- | --- | --- | --- | --- |");
+}
+
+fn views(dir: &Path) -> Result<()> {
+    const ROWS: usize = 20_000;
+    title("Views on one table with 20,000 rows, a commit changes one row");
+    times_header();
+    for (name, condition) in [
+        ("all rows match", "n >= 0"),
+        ("200 rows each", "list = $k"),
+        ("no row matches", "list = 1000 + $k"),
+    ] {
+        for count in [0, 1, 10, 100] {
+            let mut tasks = Tasks::new(dir, ROWS, config())?;
+            for k in 0..count {
+                let condition = condition.replace("$k", &k.to_string());
+                tasks.sql(&live(&format!("v{k}"), &condition))?;
+            }
+            tasks
+                .commits(300, |i| i * STRIDE % ROWS)?
+                .print(&format!("{count} views, {name}"));
+        }
+    }
+    Ok(())
+}
+
+fn live(name: &str, condition: &str) -> String {
+    format!(
+        "CREATE MATERIALIZED VIEW {name} REFRESH SYNC IN MEMORY AS
+         SELECT id, n, title FROM tasks WHERE {condition}"
+    )
+}
+
+fn limit(dir: &Path) -> Result<()> {
+    const ROWS: usize = 20_000;
+    title("One view with ORDER BY n, id LIMIT on 20,000 rows");
+    times_header();
+    Tasks::new(dir, ROWS, config())?
+        .commits(1000, |i| i * STRIDE % ROWS)?
+        .print("no view");
+    for limit in [10, 100, 1000] {
+        let mut tasks = Tasks::new(dir, ROWS, config())?;
+        tasks.sql(&format!(
+            "CREATE MATERIALIZED VIEW top REFRESH SYNC IN MEMORY AS
+             SELECT id, n, title FROM tasks ORDER BY n, id LIMIT {limit}"
+        ))?;
+        // Rows are ordered by their ID.
+        tasks
+            .commits(1000, |i| limit + i * STRIDE % (ROWS - limit))?
+            .print(&format!("LIMIT {limit}, change outside"));
+        tasks
+            .commits(1000, |i| i * STRIDE % limit)?
+            .print(&format!("LIMIT {limit}, change inside"));
+    }
+    Ok(())
+}
+
+fn merge(dir: &Path) -> Result<()> {
+    title("Many commits, each changes one row in all views");
+    times_header();
+    for (count, rows, commits) in [(1, 100_000, 4500), (10, 100_000, 4500), (50, 20_000, 4500)] {
+        let mut tasks = Tasks::new(dir, rows, config())?;
+        for k in 0..count {
+            tasks.sql(&live(&format!("v{k}"), "n >= 0"))?;
+        }
+        tasks
+            .commits(commits, |i| i * STRIDE % rows)?
+            .print(&format!("{count} views with {rows} rows"));
+    }
+    Ok(())
+}
+
+fn step(dir: &Path) -> Result<()> {
+    title("A view that compares every changed row with 500,000 numbers");
+    println!("| Case | ms |");
+    println!("| --- | --- |");
+    let slow = "CREATE MATERIALIZED VIEW slow REFRESH SYNC IN MEMORY (limit_bytes = 268435456) AS
+                SELECT t.id FROM tasks t, generate_series(1, 500000) AS g(i) WHERE g.i + t.n = -1";
+    // The commit of 200 rows alone, with another one 0.1 s later, and with DROP 0.2 s later.
+    for case in 0..4 {
+        // Few rows, because creating the view compares those too.
+        let mut tasks = Tasks::new(dir, 10, config())?;
+        tasks.sql("CREATE TABLE other (id BIGINT PRIMARY KEY)")?;
+        tasks.sql(slow)?;
+        let (db, table) = (Arc::clone(&tasks.db), tasks.table);
+        let other = db.table_id("other")?;
+        let writer = thread::spawn({
+            let db = Arc::clone(&db);
+            move || -> Result<Duration> {
+                let start = Instant::now();
+                let mut txn = db.begin_txn();
+                for id in 0..200 {
+                    txn.insert(table, task(1_000_000 + id, id as i64, 0))?;
+                }
+                txn.commit()?;
+                Ok(start.elapsed())
+            }
+        });
+        let second = |name: &str, table: TableId, values: Vec<Value>| -> Result<()> {
+            thread::sleep(Duration::from_millis(100));
+            let start = Instant::now();
+            let mut txn = db.begin_txn();
+            txn.insert(table, values)?;
+            txn.commit()?;
+            println!("| {name} | {:.1} |", ms(start.elapsed()));
+            Ok(())
+        };
+        let name = match case {
+            0 => "commit of 200 rows",
+            1 => {
+                let row = task(2_000_000, 1, 0);
+                second("commit to the same table, 0.1 s later", table, row)?;
+                ""
+            }
+            2 => {
+                let row = vec![Value::Int64(1)];
+                second("commit to a different table, 0.1 s later", other, row)?;
+                ""
+            }
+            _ => {
+                thread::sleep(Duration::from_millis(200));
+                tasks.sql("DROP MATERIALIZED VIEW slow")?;
+                "commit of 200 rows, DROP after 0.2 s"
+            }
+        };
+        let took = writer.join().expect("writer panicked")?;
+        if !name.is_empty() {
+            println!("| {name} | {:.1} |", ms(took));
+        }
+    }
+    Ok(())
+}
+
+fn create(dir: &Path, rows: usize) -> Result<()> {
+    title("Creating a view of all pairs of rows, which nothing can cancel today");
+    let mut config = config();
+    config.exec.in_memory_view_default_limit_bytes = 1 << 30;
+    let mut tasks = Tasks::new(dir, rows, config)?;
+    let start = Instant::now();
+    let created = tasks.sql(
+        "CREATE MATERIALIZED VIEW pairs REFRESH SYNC IN MEMORY AS
+         SELECT a.id AS x, b.id AS y FROM tasks a, tasks b",
+    );
+    match &created {
+        Ok(()) | Err(Error::MemoryLimitExceeded { .. } | Error::ViewMemoryExceeded { .. }) => {}
+        Err(_) => return created,
+    }
+    println!(
+        "{rows} rows: {:.0} ms, {}",
+        ms(start.elapsed()),
+        if created.is_ok() {
+            "created"
+        } else {
+            "out of memory"
+        }
+    );
+    Ok(())
+}
+
+fn maintenance(dir: &Path, rows: usize) -> Result<()> {
+    title(&format!(
+        "Longest wait of a commit during maintenance, {rows} rows, all changed before"
+    ));
+    println!("| Work | Took ms | Longest commit ms | Commits |");
+    println!("| --- | --- | --- | --- |");
+    for (name, work) in [
+        ("CHECKPOINT", "CHECKPOINT"),
+        ("VACUUM", "VACUUM tasks"),
+        ("CREATE INDEX", "CREATE INDEX tasks_n ON tasks (n)"),
+        ("creating a view", ""),
+    ] {
+        let mut tasks = Tasks::new(dir, rows, config())?;
+        for from in (0..rows).step_by(20_000) {
+            let mut txn = tasks.db.begin_txn();
+            for id in from..rows.min(from + 20_000) {
+                txn.update(tasks.table, tasks.rows[id], &[new_title(1)])?;
+            }
+            txn.commit()?;
+        }
+        let stop = Arc::new(AtomicBool::new(false));
+        let writer = thread::spawn({
+            let (db, table, stop) = (Arc::clone(&tasks.db), tasks.table, Arc::clone(&stop));
+            let rows = tasks.rows.clone();
+            move || -> Result<Vec<(Instant, Duration)>> {
+                let mut times = Vec::new();
+                while !stop.load(Ordering::Relaxed) {
+                    let row = rows[times.len() * STRIDE % rows.len()];
+                    let start = Instant::now();
+                    // The first view ends the transactions that began before it.
+                    while let Err(e) = change(&db, table, row, 2) {
+                        if !matches!(e, Error::CdcConsumerRaced { .. }) {
+                            return Err(e);
+                        }
+                    }
+                    times.push((start, start.elapsed()));
+                    // `CREATE INDEX` fails as long as any transaction is active.
+                    thread::sleep(Duration::from_micros(500));
+                }
+                Ok(times)
+            }
+        });
+        thread::sleep(Duration::from_millis(100));
+        let work = match work {
+            "" => live("v", "n >= 0").replace("IN MEMORY", "IN MEMORY (limit_bytes = 1073741824)"),
+            work => work.to_string(),
+        };
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let (start, result) = loop {
+            let start = Instant::now();
+            let result = tasks.sql(&work);
+            if result.is_ok() || Instant::now() >= deadline {
+                break (start, result);
+            }
+        };
+        let end = Instant::now();
+        thread::sleep(Duration::from_millis(100));
+        stop.store(true, Ordering::Relaxed);
+        let times = writer.join().expect("writer panicked")?;
+        result?;
+        let during: Vec<_> = times
+            .iter()
+            .filter(|(at, took)| *at + *took >= start && *at <= end)
+            .map(|&(_, took)| took)
+            .collect();
+        println!(
+            "| {name} | {:.0} | {:.0} | {} |",
+            ms(end - start),
+            ms(during.iter().max().copied().unwrap_or_default()),
+            during.len()
+        );
+    }
+    Ok(())
+}
+
+fn idle(dir: &Path, time: Duration) -> Result<()> {
+    title(&format!(
+        "Wakeups per second while idle, counted for {} s, 1,000 rows",
+        time.as_secs()
+    ));
+    println!("| Case | Per second | By thread |");
+    println!("| --- | --- | --- |");
+    let sweeper = |on| {
+        let mut config = config();
+        config.hint_sweeper.enabled = on;
+        config
+    };
+    for (name, config, sql) in [
+        ("sweeper off", sweeper(false), ""),
+        ("sweeper on", sweeper(true), ""),
+        ("durable view slot, SYNC", sweeper(false), "SYNC"),
+        ("durable view slot, ASYNC", sweeper(false), "ASYNC"),
+        (
+            "maximum age of the log",
+            sweeper(false),
+            "ALTER DATABASE SET CDC (max_retention_secs = 86400)",
+        ),
+    ] {
+        let mut tasks = Tasks::new(dir, 1_000, config)?;
+        match sql {
+            "" => {}
+            "SYNC" | "ASYNC" => {
+                tasks.sql(&format!(
+                    "CREATE MATERIALIZED VIEW v REFRESH {sql} AS
+                     SELECT list, SUM(n) AS n FROM tasks GROUP BY list"
+                ))?;
+                let (_, snapshot) = tasks.db.create_view_cdc_slot_with_snapshot("s", "v")?;
+                snapshot.scan(|_| Ok(()))?.complete()?;
+            }
+            _ => tasks.sql(sql)?,
+        }
+        tasks.commits(100, |i| i)?;
+        // Until the threads are done with these commits.
+        thread::sleep(Duration::from_secs(20));
+        let before = wakeups();
+        thread::sleep(time);
+        let mut threads = Vec::new();
+        let mut total = 0;
+        for (tid, name, count) in wakeups() {
+            // This thread itself wakes up once to look.
+            if tid == std::process::id() {
+                continue;
+            }
+            let old = before.iter().find(|t| t.0 == tid).map_or(0, |t| t.2);
+            if count > old {
+                threads.push(format!("{name} {}", count - old));
+                total += count - old;
+            }
+        }
+        println!(
+            "| {name} | {:.3} | {} |",
+            total as f64 / time.as_secs_f64(),
+            threads.join(", ")
+        );
+    }
+    Ok(())
+}
+
+/// ID, name and context switches of every thread of this process. A thread that waits gives up
+/// its processor once per wakeup. Empty where there is no `/proc`.
+fn wakeups() -> Vec<(u32, String, u64)> {
+    let Ok(tasks) = std::fs::read_dir("/proc/self/task") else {
+        return Vec::new();
+    };
+    let read = |task: std::fs::DirEntry| {
+        let status = std::fs::read_to_string(task.path().join("status")).ok()?;
+        let field = |name| {
+            let line = status.lines().find_map(|line| line.strip_prefix(name))?;
+            Some(line.trim().to_string())
+        };
+        Some((
+            field("Pid:")?.parse().ok()?,
+            field("Name:")?,
+            field("voluntary_ctxt_switches:")?.parse().ok()?,
+        ))
+    };
+    tasks.flatten().filter_map(read).collect()
+}

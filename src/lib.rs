@@ -20,6 +20,7 @@ pub mod index;
 pub mod ingest;
 pub mod mvcc;
 pub mod page;
+mod private_fs;
 pub mod rights;
 pub mod sql;
 mod stack;
@@ -234,7 +235,7 @@ pub use dbsp::operator::{
 };
 pub use dbsp::view::{MaterializedView, ViewMemoryStats};
 pub use dbsp::zset::{ArrowZSetBatch, IndexedZSet, ZSet};
-pub use error::{Error, RecursionLimitKind, Result};
+pub use error::{Error, EvictionReason, RecursionLimitKind, Result};
 pub use exec::telemetry::{
     AnalyzeTelemetry, ExecutionProgress, RecursionProgress, RecursionTermination,
     RecursiveTelemetry, StageKey, StageTelemetry,

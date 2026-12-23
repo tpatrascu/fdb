@@ -1,13 +1,14 @@
 //! Atomic, checksummed manifest persistence for the logical CDC log (`cdc/manifest.current`).
 
 use super::view_log::fault::{Step, reached};
-use std::fs::{File, OpenOptions};
+use std::fs::File;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use crate::cdc::{CdcSlot, CdcSubscription, CdcTableSubscription};
 use crate::checksum::crc32c;
 use crate::error::{Error, Result};
+use crate::private_fs;
 use crate::types::{
     TableId, TableSchema, decode_str, encode_str, read_slice, read_u8, read_u32, read_u64,
 };
@@ -687,12 +688,14 @@ fn decode_bounded_str(cur: &mut &[u8], max: usize) -> Result<String> {
 /// publishing a generation so even that fallback cannot reuse a destination receipt.
 pub(super) fn reserve_generation(dir: &Path, next: u64) -> Result<()> {
     let path = dir.join("generation.tmp");
-    let mut f = File::create(&path)?;
+    let current = dir.join("generation.floor");
+    let mut f = private_fs::create(&path)?;
+    private_fs::keep_mode(&f, &current)?;
     let bytes = next.to_le_bytes();
     f.write_all(&bytes)?;
     f.write_all(&crc32c(&bytes).to_le_bytes())?;
     f.sync_all()?;
-    std::fs::rename(path, dir.join("generation.floor"))?;
+    std::fs::rename(path, current)?;
     sync_dir(dir)
 }
 
@@ -722,11 +725,8 @@ pub fn write_manifest_atomic(cdc_dir: &Path, manifest: &mut CdcManifest) -> Resu
 
     reached(cdc_dir, Step::SlotsWrite)?;
     {
-        let mut f = OpenOptions::new()
-            .create(true)
-            .truncate(true)
-            .write(true)
-            .open(&tmp_path)?;
+        let mut f = private_fs::create(&tmp_path)?;
+        private_fs::keep_mode(&f, &current_path)?;
         f.write_all(&bytes)?;
         f.sync_all()?;
     }

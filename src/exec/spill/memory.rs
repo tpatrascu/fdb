@@ -13,7 +13,7 @@ use arrow_array::{Array, GenericByteViewArray, RecordBatch};
 use arrow_schema::DataType as ArrowDataType;
 
 use crate::cdc::codec::EncodedKeys;
-use crate::error::{Error, Result};
+use crate::error::{Error, EvictionReason, Result};
 use crate::exec::ExecutionConfig;
 use crate::exec::batch::ExecBatch;
 use crate::exec::spill::workspace::{
@@ -121,8 +121,10 @@ impl QueryMemoryAccount {
 pub(crate) struct ViewMemoryBudget {
     total: usize,
     claimed: AtomicUsize,
-    /// Views that ran out of memory since the database was opened.
-    pub(crate) evictions: AtomicU64,
+    /// Views evicted since the database was opened, by [`EvictionReason`]. A view that was given up
+    /// because of another one counts under the reason of that one.
+    evicted_out_of_memory: AtomicU64,
+    evicted_failed: AtomicU64,
 }
 
 impl ViewMemoryBudget {
@@ -130,8 +132,30 @@ impl ViewMemoryBudget {
         Self {
             total,
             claimed: AtomicUsize::new(0),
-            evictions: AtomicU64::new(0),
+            evicted_out_of_memory: AtomicU64::new(0),
+            evicted_failed: AtomicU64::new(0),
         }
+    }
+
+    pub(crate) fn note_eviction(&self, reason: &EvictionReason) {
+        match reason {
+            EvictionReason::OutOfMemory { .. } => &self.evicted_out_of_memory,
+            EvictionReason::Failed(_) => &self.evicted_failed,
+        }
+        .fetch_add(1, Ordering::AcqRel);
+    }
+
+    pub(crate) fn evicted_out_of_memory(&self) -> u64 {
+        self.evicted_out_of_memory.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn evicted_failed(&self) -> u64 {
+        self.evicted_failed.load(Ordering::Acquire)
+    }
+
+    /// All evictions. Never decreases.
+    pub(crate) fn evictions(&self) -> u64 {
+        self.evicted_out_of_memory() + self.evicted_failed()
     }
 
     pub(crate) fn total(&self) -> usize {
