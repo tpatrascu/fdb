@@ -278,6 +278,53 @@ fn a_target_ends_with_the_rights_and_the_user_it_was_made_for() {
 }
 
 /// Nothing about them may be known before the write: not that the key is taken, nor by which row.
+/// The databases have the same relations and users, and so the same IDs and numbers.
+#[test]
+fn a_target_does_not_outlive_its_database() {
+    let mut db = TestDb::new("zset_reopened");
+    let other = TestDb::new("zset_other");
+    for db in [&db, &other] {
+        db.sql(
+            "CREATE TABLE t (id BIGINT PRIMARY KEY, space BIGINT NOT NULL);
+             CREATE USER app; CREATE USER second",
+        );
+    }
+    db.sql("GRANT SELECT, INSERT ON t TO app WHERE space = 2");
+    other.sql("GRANT SELECT, INSERT ON t TO app WHERE space = 1");
+    let assert_invalid = |db: &TestDb, delta: &IngestDelta| {
+        let mut session = session(db, Some("app"));
+        for result in [
+            session.check_zset(std::slice::from_ref(delta)),
+            session.apply_zset(std::slice::from_ref(delta)),
+        ] {
+            assert!(
+                matches!(result, Err(Error::IngestTargetInvalid(_))),
+                "{result:?}"
+            );
+        }
+        assert_eq!(query(db, "SELECT * FROM t").len(), 0);
+    };
+    let row = [(vec![int(1), int(2)], 1)];
+    assert_invalid(&other, &delta_of(&session(&db, Some("app")), "t", &row));
+
+    // The right changes after the target was resolved, and the number of changes since the last
+    // reopen is the same again.
+    db.reopen();
+    let old = delta_of(&session(&db, Some("app")), "t", &row);
+    db.sql("GRANT SELECT, INSERT ON t TO app WHERE space = 1");
+    assert_invalid(&db, &old);
+    db.reopen();
+    assert_invalid(&db, &old);
+    // Even if nothing has changed.
+    let same = delta_of(
+        &session(&db, Some("app")),
+        "t",
+        &[(vec![int(1), int(1)], 1)],
+    );
+    db.reopen();
+    assert_invalid(&db, &same);
+}
+
 #[test]
 fn keys_that_a_user_may_not_insert_are_not_probed() {
     let db = TestDb::new("zset_probe");

@@ -45,9 +45,9 @@ impl CdcViewSnapshot {
             if self.log.is_closed() {
                 return Err(Error::Cancelled);
             }
+            let table = self.slot.schemas[0].table_id;
             if let Some(selected) =
-                self.predicates
-                    .select(self.slot.schemas[0].table_id, 1, &b, &self.memory)?
+                (self.predicates).select_from_snapshot(table, 1, &b, &self.memory)?
             {
                 on_batch(selected)?;
             }

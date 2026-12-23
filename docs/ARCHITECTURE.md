@@ -298,6 +298,33 @@ See [SQL.md](SQL.md) for the full SQL dialect, function/operator reference, and 
 
 ---
 
+### Users and rights ([`src/rights/`](../src/rights/))
+
+The boundary is between the **host**, the process that opens the database, and the **apps** whose SQL and Z-sets it runs. A user stands for an app. The host sets the user on a session, and whoever holds a `Database` can do everything. [What an app may reach](RUST_API.md#what-an-app-may-reach) lists both sides.
+
+```mermaid
+flowchart LR
+    APP["SQL or Z-set of an app"] --> S["SqlSession\nwith a user"]
+    R["Rights (rights/mod.rs)\nimmutable, one version per change"] --> B
+    R --> W
+    R --> C
+    S --> B["Binder\nreadable columns, conditions, boundaries"]
+    B --> O["Optimizer and pipelines"]
+    S --> W["TxnState\nWritePolicy for each written row"]
+    SUB["DatabaseSource::with_user"] --> C["CDC slot\ncondition as its predicate"]
+    O --> E["Errors and batches\nwithout anything hidden"]
+    W --> E
+```
+
+- **Reading** is limited while a statement is bound. A relation gets only the readable columns and a filter below a [boundary](SQL_INTERNALS.md#boundaries), so nothing above it runs on a hidden row. The pipelines know nothing of rights.
+- **Writing** is checked in `TxnState`, which every row of SQL, a trigger or a Z-set passes. In a session with a user, writing to a table without a policy fails.
+- **Statements are refused unless they are on a list,** also those that are added later.
+- **Results leave through few places.** `rights/errors.rs` decides what an error may say, and `ExecBatch::detached` copies batches, because Arrow arrays can share buffers with rows that a filter has removed.
+- **A change of rights replaces them as a whole** under a new version. Prepared statements, streams and ingest targets carry the version that they were made with. Materialized views store a hash of the rights that they were built with and are dropped if it changes, also while the database opens.
+- **Rights are rows** of the internal table [`fdb_rights`](STORAGE_FORMAT.md), so recovery treats them like other data.
+
+See [SQL_INTERNALS.md](SQL_INTERNALS.md#relations-read-by-a-user) for the steps in the binder.
+
 ### Session-owned temporary PAX tables
 
 [SessionTempStore](../src/sql/temp_store.rs) reuses the clustered PAX tree, secondary indexes, MVCC visibility and optimizer statistics. This keeps eviction, uniqueness and scan behavior consistent across temporary and permanent tables. A session allocates its store on demand. The store owns a private spill file through its disk manager, a memory-charged buffer pool and a local transaction manager. WAL helpers take lazy record builders. With WAL disabled they skip record construction, page image copies and synchronization. Checkpoint and recovery only see the durable catalog.

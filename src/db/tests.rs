@@ -1,6 +1,8 @@
 use super::*;
 mod adversarial;
 mod cdc_phase6d;
+#[path = "../../tests/support/crash_copy.rs"]
+mod crash_copy;
 mod in_memory_views;
 mod ingest_streams;
 mod rights;

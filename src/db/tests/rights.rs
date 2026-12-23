@@ -1,6 +1,6 @@
 //! Users and rights under crashes and damage, and the creators in the catalog.
 
-use super::ingest_streams::crash_copy;
+use super::crash_copy::crash_copy;
 use super::*;
 use crate::btree::init_empty_table_root;
 use std::sync::atomic::AtomicBool;
@@ -220,10 +220,11 @@ fn a_failed_commit_changes_nothing() {
     assert_eq!(fx.db.rights().version(), version);
     // The ID that the failed change took for `three` is still free.
     fx.change(&["CREATE USER other"]);
-    assert_eq!(fx.db.rights().version(), version + 1);
+    let changed = fx.db.rights().version();
+    assert!(changed > version);
     // Nothing changes, so what depends on the version stays valid.
     fx.change(&["REVOKE ALL ON v FROM one", "GRANT DELETE ON v TO two"]);
-    assert_eq!(fx.db.rights().version(), version + 1);
+    assert_eq!(fx.db.rights().version(), changed);
     fx.close();
 }
 

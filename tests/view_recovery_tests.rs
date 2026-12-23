@@ -4,6 +4,9 @@
 //! from before the checkpoint. A view whose output was restored but whose operator state was not
 //! would still pass the first comparison.
 
+#[path = "support/crash_copy.rs"]
+mod crash_copy;
+
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -14,6 +17,8 @@ use fdb::{
     ColumnDef, DataType, Database, DbConfig, Error, RowTuple, SqlResult, SqlSession, Value,
     ViewRecoveryStats, values_to_tuple,
 };
+
+use crash_copy::crash_copy;
 
 struct TestDir(PathBuf);
 
@@ -66,20 +71,6 @@ fn close(s: SqlSession) {
         Arc::into_inner(db).is_some(),
         "the database is still shared"
     );
-}
-
-/// What a crash right now would leave: the files as they are, with no destructor run.
-fn crash_copy(from: &Path, to: &Path) {
-    std::fs::create_dir_all(to).unwrap();
-    for entry in std::fs::read_dir(from).unwrap() {
-        let entry = entry.unwrap();
-        let target = to.join(entry.file_name());
-        if entry.file_type().unwrap().is_dir() {
-            crash_copy(&entry.path(), &target);
-        } else if entry.file_name() != "fdb.lock" {
-            std::fs::copy(entry.path(), target).unwrap();
-        }
-    }
 }
 
 fn bag(s: &mut SqlSession, sql: &str) -> BTreeMap<RowTuple, usize> {

@@ -192,6 +192,23 @@ impl Predicates {
         Ok(Self(map))
     }
 
+    /// Like [`Self::select`], for a batch that can share buffers with others. If the predicate is
+    /// true for all of its rows, those can still belong to rows that the slot does not have.
+    pub(crate) fn select_from_snapshot(
+        &self,
+        table: TableId,
+        version: u32,
+        input: &ExecBatch,
+        memory: &Arc<MemoryManager>,
+    ) -> Result<Option<ExecBatch>> {
+        match self.select(table, version, input, memory)? {
+            Some(all) if all.num_rows() == input.num_rows() && self.0.contains_key(&table) => {
+                Ok(Some(all.detached()?))
+            }
+            selected => Ok(selected),
+        }
+    }
+
     /// The input already has a decode or scan reservation. A partial selection must
     /// detach even a contiguous range because consumers can inspect Arrow backings.
     pub(crate) fn select(
@@ -338,7 +355,7 @@ impl CdcSnapshot {
                     )?;
                     let input = ExecBatch::with_weights(rb, Int64Array::from_value(1, n))?;
                     let input = retain_shared_batch_reservation(input, Arc::new(res))?;
-                    if let Some(out) = self.predicates.select(
+                    if let Some(out) = self.predicates.select_from_snapshot(
                         table.table_id,
                         table.version,
                         &input,

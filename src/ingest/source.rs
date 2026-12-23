@@ -109,6 +109,23 @@ pub enum SourceEvent {
     Progress { through_commit_ts: u64 },
 }
 
+impl SourceEvent {
+    /// The same event without values of other rows in its buffers.
+    fn detached(mut self) -> Result<Self> {
+        if let Self::CommitPart(part) = &mut self {
+            for entry in &mut part.entries {
+                match entry {
+                    FrameEntry::Table { delta, .. } | FrameEntry::View { delta, .. } => {
+                        *delta = delta.detached()?;
+                    }
+                    FrameEntry::Ddl(_) => {}
+                }
+            }
+        }
+        Ok(self)
+    }
+}
+
 /// A source in the same process.
 pub struct DatabaseSource {
     db: Arc<Database>,
@@ -174,8 +191,17 @@ impl DatabaseSource {
     ) -> Result<impl FnMut(SnapshotEvent) -> Result<()> + use<'a>> {
         let rights = self.slot_rights(slot)?;
         Ok(move |event| {
-            rights.as_ref().map_or(Ok(()), SlotRights::check)?;
-            sink(event)
+            let Some(rights) = &rights else {
+                return sink(event);
+            };
+            rights.check()?;
+            sink(match event {
+                SnapshotEvent::Rows { relation, rows } => SnapshotEvent::Rows {
+                    relation,
+                    rows: rows.detached()?,
+                },
+                SnapshotEvent::Begin { .. } | SnapshotEvent::End { .. } => event,
+            })
         })
     }
 
@@ -451,13 +477,16 @@ impl ReplicationSource for DatabaseSource {
         let db = Arc::clone(&self.db);
         let resumed = self.resumed()?;
         let event = resumed.next(&db, timeout);
+        let Some(rights) = &resumed.rights else {
+            return event;
+        };
         // Not before, because the rights can change while this waits.
-        let checked = resumed.rights.as_ref().map_or(Ok(()), SlotRights::check);
-        if checked.is_err() {
+        if let Err(changed) = rights.check() {
             // The event is lost, so only the slot knows where to go on.
             self.resumed = None;
+            return Err(changed);
         }
-        checked.and(event)
+        event?.map(SourceEvent::detached).transpose()
     }
 
     fn ack(&mut self, through_commit_ts: u64) -> Result<()> {

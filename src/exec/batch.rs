@@ -1499,6 +1499,28 @@ impl ExecBatch {
         ))
     }
 
+    /// A copy whose buffers contain nothing but the values of its rows. The buffers of `self` can
+    /// also hold rows that a filter removed, or what is behind a `NULL`. The values do not show that,
+    /// but buffers can be written out as a whole, for example as Arrow IPC or into shared memory.
+    ///
+    /// What a session or a source with a user returns is already a copy like this.
+    pub fn detached(&self) -> Result<Self> {
+        let columns = self.batch.columns().iter().map(detached_array);
+        let columns = columns.collect::<Result<_>>()?;
+        let weights = self.weights.as_ref();
+        let weights = weights.map(|weights| Int64Array::from(weights.values().to_vec()));
+        let options = RecordBatchOptions::new().with_row_count(Some(self.num_rows()));
+        let batch = RecordBatch::try_new_with_options(self.schema(), columns, &options)?;
+        if !self.is_charged_or_pinned() {
+            return Ok(Self {
+                batch,
+                weights,
+                ownership: BatchOwnership::Uncharged,
+            });
+        }
+        Ok(Self::from_derived(batch, weights, &[self], None))
+    }
+
     /// Compact view columns when keeping this batch would retain disproportionately large buffers.
     pub(crate) fn compact_sparse_views(self) -> Result<Self> {
         if !has_byte_view_columns(&self.batch) {
@@ -2640,6 +2662,45 @@ pub fn zero_col_record_batch(schema: SchemaRef, row_count: usize) -> Result<Reco
     )?)
 }
 
+/// See [`ExecBatch::detached`].
+fn detached_array(array: &ArrayRef) -> Result<ArrayRef> {
+    // For an index that is null and out of bounds, `take` writes a default value. If the index were
+    // in bounds, it would copy what is behind the `NULL`.
+    let indices: UInt32Array = match array.nulls().filter(|nulls| nulls.null_count() > 0) {
+        None => UInt32Array::from_iter_values(0..array.len() as u32),
+        Some(nulls) => UInt32Array::new(
+            (0..array.len())
+                .map(|row| match nulls.is_valid(row) {
+                    true => row as u32,
+                    false => u32::MAX,
+                })
+                .collect(),
+            Some(nulls.clone()),
+        ),
+    };
+    let taken = take::take(array, &indices, None)?;
+    let compacted = match taken.data_type() {
+        // `take` still shares the texts.
+        ArrowDataType::Utf8View => {
+            let views = taken.as_any().downcast_ref::<StringViewArray>();
+            compact_byte_view_array(views.expect("the type says so"), true)?
+        }
+        ArrowDataType::BinaryView => {
+            let views = taken.as_any().downcast_ref::<BinaryViewArray>();
+            compact_byte_view_array(views.expect("the type says so"), true)?
+        }
+        ArrowDataType::List(field) => {
+            let lists = taken.as_any().downcast_ref::<ListArray>();
+            let (_, offsets, values, nulls) = lists.expect("the type says so").clone().into_parts();
+            let values = detached_array(&values)?;
+            let lists = ListArray::try_new(Arc::clone(field), offsets, values, nulls)?;
+            Some(Arc::new(lists) as ArrayRef)
+        }
+        _ => None,
+    };
+    Ok(compacted.unwrap_or(taken))
+}
+
 /// Compact `Utf8View`/`BinaryView` columns of a `RecordBatch` via `.gc()`.
 pub fn compact_byte_view_record_batch(batch: &RecordBatch) -> Result<RecordBatch> {
     compact_owned_byte_view_record_batch(batch.clone())
@@ -3718,6 +3779,92 @@ mod tests {
             zout.push(b.num_rows());
         }
         assert_eq!(zout, vec![3, 3, 1]);
+    }
+
+    /// All bytes that `array` refers to, also those that are not part of a value.
+    fn buffer_bytes(array: &ArrayRef) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        let mut parts = vec![array.to_data()];
+        while let Some(part) = parts.pop() {
+            for buffer in part.buffers() {
+                bytes.extend_from_slice(buffer);
+            }
+            parts.extend_from_slice(part.child_data());
+        }
+        bytes
+    }
+
+    #[test]
+    fn a_detached_batch_has_no_bytes_of_other_rows_or_behind_nulls() {
+        const NUMBER: i64 = 0x5EC2_E75E_C2E7;
+        let secret = "secret of another row";
+        let has = |array: &ArrayRef, bytes: &[u8]| {
+            let all = buffer_bytes(array);
+            all.windows(bytes.len()).any(|window| window == bytes)
+        };
+        let texts: ArrayRef = Arc::new(StringViewArray::from(vec![
+            Some("the text of a row"),
+            Some(secret),
+            None,
+            Some("short"),
+        ]));
+        // `NULL` in the third row, but the number is still there.
+        let nulls = NullBuffer::from(vec![true, true, false, true]);
+        let numbers = ScalarBuffer::from(vec![1, NUMBER, NUMBER, 4]);
+        let numbers: ArrayRef = Arc::new(Int64Array::new(numbers, Some(nulls.clone())));
+        let lists = |values: &ArrayRef| -> ArrayRef {
+            let field = Arc::new(Field::new("item", values.data_type().clone(), true));
+            let offsets = OffsetBuffer::new(vec![0, 1, 3, 4, 4].into());
+            let nulls = Some(nulls.clone());
+            Arc::new(ListArray::new(field, offsets, Arc::clone(values), nulls))
+        };
+        let nested = lists(&lists(&texts).slice(0, 4));
+        let flags = vec![Some(true), None, None, Some(false)];
+        let columns = [
+            ("texts", Arc::clone(&texts)),
+            ("numbers", Arc::clone(&numbers)),
+            ("flags", Arc::new(BooleanArray::from(flags)) as ArrayRef),
+            ("lists of texts", lists(&texts)),
+            ("lists of numbers", lists(&numbers)),
+            ("nested lists", nested),
+        ];
+        let schema = columns
+            .iter()
+            .map(|(name, column)| Field::new(*name, column.data_type().clone(), true));
+        let schema = Arc::new(Schema::new(schema.collect::<Vec<_>>()));
+        let arrays = columns.iter().map(|(_, column)| Arc::clone(column));
+        let batch = RecordBatch::try_new(schema, arrays.collect()).unwrap();
+        let weights = Int64Array::from(vec![1, NUMBER, 2, 3]);
+        let all = ExecBatch::with_weights(batch, weights).unwrap();
+
+        // The first row and the last two, without and with a copy by `take`.
+        let first = all.slice(0, 1);
+        let last = all.slice(2, 2);
+        let mask = BooleanArray::from(vec![true, false, true, true]);
+        for rows in [first, last, all.filter(&mask).unwrap()] {
+            let detached = rows.detached().unwrap();
+            let values = |batch: &ExecBatch| {
+                let mut values = Vec::new();
+                batch.append_rows(&mut values).unwrap();
+                values
+            };
+            assert_eq!(values(&detached), values(&rows));
+            assert_eq!(detached.weights_slice(), rows.weights_slice());
+            assert_eq!(detached.schema(), rows.schema());
+            for column in detached.batch.columns() {
+                assert!(!has(column, secret.as_bytes()), "{:?}", column.data_type());
+                assert!(!has(column, &NUMBER.to_le_bytes()), "{column:?}");
+            }
+        }
+        // Otherwise the test would show nothing.
+        let shared = all.slice(0, 1);
+        assert!(has(shared.batch.column(0), secret.as_bytes()));
+        assert!(has(shared.batch.column(2), secret.as_bytes()));
+        assert!(has(all.slice(2, 2).batch.column(1), &NUMBER.to_le_bytes()));
+
+        let none = ExecBatch::new_zero_column(3, None).unwrap();
+        assert_eq!(none.detached().unwrap().num_rows(), 3);
+        assert_eq!(all.slice(0, 0).detached().unwrap().num_rows(), 0);
     }
 
     fn view_batch(tag: u8) -> ExecBatch {

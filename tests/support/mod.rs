@@ -1,6 +1,7 @@
 //! Shared by the ingestion tests. Each of them uses only a part.
 #![allow(dead_code)]
 
+pub mod crash_copy;
 pub mod source;
 pub mod view_client;
 
@@ -9,6 +10,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
 use arrow_array::Int64Array;
+use crash_copy::crash_copy;
 use fdb::dbsp::AbelianGroup;
 use fdb::exec::batch::rows_to_record_batch;
 use fdb::{
@@ -104,17 +106,20 @@ impl Drop for TestDb {
     }
 }
 
-pub fn crash_copy(from: &Path, to: &Path) {
-    std::fs::create_dir_all(to).unwrap();
-    for entry in std::fs::read_dir(from).unwrap() {
-        let entry = entry.unwrap();
-        let target = to.join(entry.file_name());
-        if entry.file_type().unwrap().is_dir() {
-            crash_copy(&entry.path(), &target);
-        } else if entry.file_name() != "fdb.lock" {
-            std::fs::copy(entry.path(), target).unwrap();
+/// Whether the buffers of a batch contain `bytes` anywhere, also outside the values of its rows.
+pub fn buffers_contain(batch: &ExecBatch, bytes: &[u8]) -> bool {
+    let arrays = batch.batch.columns().iter();
+    let mut parts: Vec<_> = arrays.map(|array| array.to_data()).collect();
+    while let Some(part) = parts.pop() {
+        for buffer in part.buffers() {
+            let mut windows = buffer.windows(bytes.len());
+            if windows.any(|window| window == bytes) {
+                return true;
+            }
         }
+        parts.extend_from_slice(part.child_data());
     }
+    false
 }
 
 pub fn config() -> DbConfig {

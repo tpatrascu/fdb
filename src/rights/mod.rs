@@ -121,7 +121,9 @@ impl Eq for Condition {}
 
 #[derive(Debug, Clone)]
 pub(crate) struct Rights {
-    /// Incremented by every change since the database was opened.
+    /// No other rights in this process have it, also not those of another database or of the same
+    /// one after it was opened again. So a program cannot use a target from there. 0 means that
+    /// there have never been any users.
     pub(crate) version: u64,
     pub(crate) users: BTreeMap<UserId, String>,
     pub(crate) rights: BTreeMap<RightKey, Arc<Right>>,

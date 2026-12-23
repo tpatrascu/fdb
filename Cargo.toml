@@ -36,6 +36,10 @@ name = "ingest-bench"
 path = "src/bin/ingest-bench.rs"
 
 [[bin]]
+name = "rights-bench"
+path = "src/bin/rights-bench.rs"
+
+[[bin]]
 name = "fdb-sql"
 path = "src/bin/fdb-sql.rs"
 

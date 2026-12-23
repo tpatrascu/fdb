@@ -1,9 +1,8 @@
 # Filters run in the wrong order
 
-**Status:** F-01 fixed on 2026-12-23. The mechanism against F-02 is in place since the same
-day, but until milestone M1 of the permissions only a test switch uses it. The limits for
-ordinary queries are documented in `docs/SQL.md`. Found on 2026-12-22, line numbers refer to
-`b01b069`.
+**Status:** Both fixed on 2026-12-23. F-01 is fixed for all queries (`58c3c8e`). F-02 is fixed
+for sessions with a user (`4df86bd`). Queries without a user keep the old behavior of F-02 on
+purpose, as documented in `docs/SQL.md`. Found on 2026-12-22, line numbers refer to `b01b069`.
 
 ## Summary
 
@@ -155,8 +154,8 @@ joins and subqueries, and that `CASE` should protect such expressions.
 
 1. **F-01 now.** It is a small change and breaks correct queries today. *Done.*
 2. **F-02 with milestone M1** of the permissions, before anything relies on a view or a
-   row condition to hide data. *Boundaries are done, U3 of the
-   [plan](../../plans/user_permissions_plan.md) turns them on for users.*
+   row condition to hide data. *Done. U1 of the
+   [plan](../../plans/user_permissions_plan.md) added boundaries, U3 turned them on for users.*
 
 ## Tests to add
 
@@ -169,10 +168,16 @@ joins and subqueries, and that `CASE` should protect such expressions.
   hidden row and once with one that does not exist. Both must give the same result.
   *Done* in `tests/sql_optimizer_tests.rs`, in the tests that start with `view_boundary_`.
 - **Both:** the comparison of two databases from §12 of the permissions specification,
-  including queries with more than 16 conditions.
+  including queries with more than 16 conditions. *Done* in
+  `tests/permission_comparison_tests.rs`.
 
 ## How this was checked
 
 With the release `fdb-sql` built on 2026-12-22 at 15:56, on throwaway databases that have
 been deleted. `rewrite.rs` has not changed since `9af53f1`, so both causes are still in
-`b01b069`. The fix for F-02 is a proposal and has not been tried.
+`b01b069`.
+
+The fixes were checked again on `4df86bd`, with the tests above and with the shell as a
+restricted user: 11 kinds of views, including `DISTINCT` and window functions, and 3 row
+conditions, each with 0, 15 and 40 more conditions. The prices 777 and 778 gave the same result
+in all 294 cases.

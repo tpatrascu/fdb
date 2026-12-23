@@ -369,7 +369,7 @@ have to be unique. If too many rows share a key, the call gives up on the index 
 of deleted rows until then.
 
 **What it costs.** Median time of `apply_zset` in a table of 1,000,000 rows, without the commit,
-from [`ingest-bench`](CONTRIBUTING.md#benchmarks-pax-bench-view-cdc-bench-ingest-bench) on a laptop:
+from [`ingest-bench`](CONTRIBUTING.md#benchmarks-pax-bench-view-cdc-bench-ingest-bench-rights-bench) on a laptop:
 
 | Rows found through | Update 1 row | Update 10,000 rows | Delete 10,000 rows |
 | --- | --- | --- | --- |
@@ -701,6 +701,10 @@ If you create the slot yourself instead of using `DatabaseSource`:
 | `SlotRights::check(&self) -> Result<()>` | Call it for every event, **after** reading the event and before handing it out. |
 | `RestrictedScope::check(&self) -> Result<()>` | The same without a slot. It also fails if a name in the scope now belongs to another relation. |
 
+The batches of such a slot contain no rows that it does not have, but a number behind a `NULL` can
+still be in their buffers, for example the one that `NULLIF` in a view has removed. Call
+`ExecBatch::detached` before writing the buffers out. `DatabaseSource::with_user` does it for you.
+
 A subscription of the host itself, with `DatabaseSource::new`, has no limits.
 
 ### `PaxRangeCursor<'a>` and `ArrowPaxBatch` ([exec/mod.rs](../src/exec/mod.rs))
@@ -887,8 +891,139 @@ session.set_user(None)?;
 - **An unknown user** fails with `UserNotFound` and the session keeps its user. If the user is dropped later, every further call fails, also after a new user got the same name.
 - **A change of rights applies to the next call.** Statements that a user prepared before and open streams then fail with `RightsChanged`. This also happens if the rights of another user changed. A prepared statement only runs for whoever prepared it.
 - **A user can create tables and views.** `CdcReader`s, slots and `MaterializedView` handles of such a view fail with `RightsChanged` once its creator lost a right that it was built with. Prepared statements and streams of the host that use an ordinary view of a user fail after any change of rights.
-- **Only SQL and Z-sets are restricted.** Never let the app reach the `SqlSession` or the `Database` itself: `db`, `set_setting`, `last_exec_stats` and `SqlBatchStream::stats` work as before, and the counters include hidden rows.
+- **An app can end a transaction.** `COMMIT` and `ROLLBACK` of a user also end one that the host has begun. Check `in_transaction` after each call if yours must stay open, or do not pass such statements on.
+- **Batches contain nothing else.** The buffers of a batch from a stream of a user hold only the values of its rows, so they can be written into shared memory or sent as Arrow IPC. Batches of the host can share buffers with rows that a filter has removed. `ExecBatch::detached` makes such a copy of any batch.
+- **Only SQL and Z-sets are restricted.** Never let the app reach the `SqlSession` or the `Database` itself, see [What an app may reach](#what-an-app-may-reach).
 - **Time is not hidden.** How long a statement takes can depend on hidden rows.
+
+#### A host with two users
+
+The host below runs the SQL of two apps. Each app has a session of its own, so that one cannot end the transaction of the other.
+
+```rust
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use fdb::exec::batch::rows_to_record_batch;
+use fdb::{Database, DbConfig, Error, ExecBatch, IngestDelta, SqlResult, SqlSession, Value};
+
+struct Host {
+    db: Arc<Database>,
+    /// One session for each installed app.
+    apps: BTreeMap<String, SqlSession>,
+}
+
+impl Host {
+    fn install(&mut self, app: &str, rights: &[&str]) -> fdb::Result<()> {
+        // `app` is a name that the host has checked, not input from the app.
+        let create = format!("CREATE USER {app}");
+        let mut change = vec![create.as_str()];
+        change.extend(rights);
+        // Either all of it applies or nothing.
+        self.db.change_rights(&change)?;
+        let mut session = SqlSession::new(Arc::clone(&self.db));
+        session.set_user(Some(app))?;
+        self.apps.insert(app.into(), session);
+        Ok(())
+    }
+
+    /// Runs what an app has sent. How the host knows which app it was is its own task.
+    fn call(&mut self, app: &str, sql: &str, params: &[Value]) -> fdb::Result<SqlResult> {
+        let session = self.apps.get_mut(app).expect("an installed app");
+        let result = session.execute_params(sql, params);
+        if let Err(error) = &result {
+            // The app gets `error`. The original can name what it must not know.
+            eprintln!("{app}: {error} ({:?})", session.last_original_error());
+        }
+        result
+    }
+
+    fn uninstall(&mut self, app: &str) -> fdb::Result<()> {
+        self.apps.remove(app);
+        self.db.change_rights(&[&format!("DROP USER {app}")])
+    }
+}
+
+fn main() -> fdb::Result<()> {
+    let dir = std::env::temp_dir().join("fdb_two_users");
+    let _ = std::fs::remove_dir_all(&dir);
+    let db = Arc::new(Database::open(&dir, DbConfig::default())?);
+
+    // The tables of the host come first, so that no app can take their names.
+    let mut host = SqlSession::new(Arc::clone(&db));
+    host.execute_batch(
+        "CREATE TABLE tasks (space BIGINT, id BIGINT, title VARCHAR NOT NULL,
+             price BIGINT NOT NULL DEFAULT 0, done BOOLEAN NOT NULL DEFAULT FALSE,
+             PRIMARY KEY (space, id));
+         INSERT INTO tasks VALUES (1, 1, 'Paint', 50, FALSE), (2, 1, 'Gift', 777, FALSE);",
+    )?;
+
+    let mut hosted = Host { db: Arc::clone(&db), apps: BTreeMap::new() };
+    hosted.install("tasks_app", &["GRANT SELECT, INSERT, UPDATE, DELETE ON tasks TO tasks_app"])?;
+    hosted.install(
+        "reports",
+        &[
+            "GRANT SELECT (space, id, title, done), UPDATE (done) ON tasks TO reports
+                 WHERE space = 1",
+            "GRANT CREATE VIEW ON DATABASE TO reports",
+        ],
+    )?;
+
+    // Both send the same query, but `reports` sees one row and no price.
+    let all = "SELECT * FROM tasks";
+    let SqlResult::Query { rows, .. } = hosted.call("tasks_app", all, &[])? else { panic!() };
+    assert_eq!((rows.len(), rows[0].len()), (2, 5));
+    let SqlResult::Query { rows, .. } = hosted.call("reports", all, &[])? else { panic!() };
+    assert_eq!((rows.len(), rows[0].len()), (1, 4));
+
+    // A hidden column does not exist, a hidden row is not found, the rest is denied.
+    assert!(hosted.call("reports", "SELECT price FROM tasks", &[]).is_err());
+    let sql = "UPDATE tasks SET done = TRUE WHERE space = $1";
+    let done = hosted.call("reports", sql, &[Value::Int64(2)])?;
+    assert!(matches!(done, SqlResult::Mutation { rows_affected: 0 }));
+    let denied = hosted.call("reports", "DELETE FROM tasks", &[]);
+    assert!(matches!(denied, Err(Error::AccessDenied { .. })));
+
+    // A Z-set has the columns that the user reads. The price stays as it is.
+    let session = hosted.apps.get_mut("reports").expect("installed");
+    let target = session.ingest_target("tasks")?;
+    let task = |done| {
+        let title = Value::VarChar("Paint".into());
+        vec![Value::Int64(1), Value::Int64(1), title, Value::Bool(done)]
+    };
+    let rows = rows_to_record_batch(target.schema(), &[task(false), task(true)])?;
+    let rows = ExecBatch::with_weights(rows, vec![-1, 1].into())?;
+    assert_eq!(session.apply_zset(&[IngestDelta { target, rows }])?.updated, 1);
+
+    // The view shows what `reports` may read, also to `tasks_app`.
+    hosted.call("reports", "CREATE MATERIALIZED VIEW open_tasks AS
+        SELECT space, COUNT(*) AS n FROM tasks WHERE NOT done GROUP BY space", &[])?;
+    db.change_rights(&["GRANT SELECT ON open_tasks TO tasks_app"])?;
+    hosted.call("tasks_app", "SELECT * FROM open_tasks", &[])?;
+
+    // Its views go with an app.
+    hosted.uninstall("reports")?;
+    let gone = hosted.call("tasks_app", "SELECT * FROM open_tasks", &[]);
+    assert!(matches!(gone, Err(Error::TableNotFound(_))));
+
+    drop((hosted, host, db));
+    std::fs::remove_dir_all(&dir)?;
+    Ok(())
+}
+```
+
+#### What an app may reach
+
+Every method that takes SQL, a name or an ID either checks the user of its session or is only for the host:
+
+| With the rights of the user | Only for the host |
+| --- | --- |
+| `SqlSession`: `execute`, `execute_params`, `execute_batch`, `prepare`, all `execute_prepared*` and `execute_stream*` | `SqlSession`: `set_user`, `db`, `set_setting`, `setting`, `settings`, `last_exec_stats`, `last_original_error` |
+| `SqlSession`: `ingest_target`, `apply_zset`, `check_zset` | `SqlBatchStream`: `stats` and `progress`, whose counters include hidden rows |
+| `DatabaseSource::with_user`, [as a source of copies](#copies-with-the-rights-of-a-user-rightsscopers) | `DatabaseSource::new` |
+| | All of `Database`, also `get_view`, `ingest_target`, CDC readers and slots. `restrict_scope` and `slot_rights` check a user that the host names. |
+| | All of `OwnedTransaction`, `Transaction`, `IngestStream`, `Subscription` and `MaterializedView` |
+| | The functions of the modules, such as `sql::binder::parse_and_bind` and `sql::executor::execute_plan` |
 
 #### Z-sets of a user
 
@@ -913,7 +1048,7 @@ For a user, a table or view behaves like a [view](#views-as-targets) that shows 
 Old and new rows must meet the condition of the action and that of `SELECT`. If one row does not, nothing is written and the call fails with `AccessDenied`. The transaction remains usable.
 
 - **Hidden rows do not exist.** Retracting one is a `RowMissing` conflict without a `current` row. Inserting its key is a conflict too, so **a user can find out that a key is taken**. It cannot do so for keys that its rights would not let it insert.
-- **A target belongs to its user and the current rights.** For anybody else, also for the host, and after any `GRANT` or `REVOKE` it fails with `IngestTargetInvalid`. Resolve it again. This also applies to a target of the host if a user created the view or one below it. A user cannot use a target from `Database::ingest_target` either.
+- **A target belongs to its user and the current rights.** For anybody else, also for the host, after any `GRANT` or `REVOKE`, and after the database was opened again it fails with `IngestTargetInvalid`. Resolve it again. This also applies to a target of the host if a user created the view or one below it. A user cannot use a target from `Database::ingest_target` either.
 - **`check_zset` also accepts tables that a subscription owns.** A host can check a change of a user there and then make it at the source. It does not see what only fails while writing or committing, such as a `WriteConflict`.
 
 ### `SqlResult` variants ([sql/mod.rs](../src/sql/mod.rs))

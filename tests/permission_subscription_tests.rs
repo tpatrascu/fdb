@@ -8,11 +8,12 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
+use fdb::ingest::FrameEntry;
 use fdb::{
-    CdcSlot, CdcSubscription, CdcTableSubscription, Database, DatabaseSource, Error, OnDrop,
-    ReplicationScope, ReplicationSource, Result, SnapshotEvent, SourceEvent, SourceIdentity,
-    SourceSlotState, SqlResult, SqlSession, StepOutcome, Subscription, SubscriptionActivity,
-    SubscriptionOptions,
+    CdcSlot, CdcSubscription, CdcTableSubscription, Database, DatabaseSource, Error, ExecBatch,
+    OnDrop, ReplicationScope, ReplicationSource, Result, SnapshotEvent, SourceEvent,
+    SourceIdentity, SourceSlotState, SqlResult, SqlSession, StepOutcome, Subscription,
+    SubscriptionActivity, SubscriptionOptions, Value,
 };
 use support::source::*;
 use support::*;
@@ -492,6 +493,131 @@ fn dropping_a_relation_ends_the_subscription() {
     source.sql("DROP USER app");
     assert_changed(of_own.step(Duration::ZERO), "own");
     assert!(replica.rows("o_own").is_empty());
+}
+
+/// A host can write the buffers of a batch out as they are, for example as Arrow IPC.
+#[test]
+fn events_have_no_bytes_of_hidden_rows() {
+    const HIDDEN: &str = "the text of a hidden row";
+    const PRICE: i64 = 0x5EC2_E75E_C2E7;
+    let mut config = config();
+    // Then batches are parts of larger ones.
+    config.exec.target_batch_size = 100;
+    let source = TestDb::with_config("rights_buffers", config);
+    source.sql(&format!(
+        "CREATE TABLE hidden (name VARCHAR);
+         CREATE TABLE t (id BIGINT PRIMARY KEY, space BIGINT, name VARCHAR, price BIGINT);
+         CREATE MATERIALIZED VIEW m AS SELECT id, space, name FROM t;
+         CREATE MATERIALIZED VIEW prices AS SELECT id, NULLIF(price, {PRICE}) AS price FROM t;
+         CREATE USER app;
+         GRANT SELECT ON t TO app WHERE space = 0;
+         GRANT SELECT ON m TO app WHERE space = 0;
+         GRANT SELECT ON prices TO app WHERE id <> 3004",
+    ));
+    let table = source.table_id("t").unwrap();
+    let hidden = source.table_id("hidden").unwrap();
+    let insert = |ids: std::ops::Range<i64>| {
+        let first = ids.start;
+        let mut txn = source.begin_txn();
+        for id in ids {
+            // Commits of several sizes, because sparse buffers are copied anyway.
+            if [4, 12, 40, 400].contains(&(id - first)) {
+                std::mem::replace(&mut txn, source.begin_txn())
+                    .commit()
+                    .unwrap();
+            }
+            // Many batches without hidden rows, and some with them.
+            let (space, name, price) = match id - first >= 3000 && id % 4 == 0 {
+                true => (1, HIDDEN.to_string(), PRICE),
+                false => (0, format!("the text of row number {id}"), id),
+            };
+            if id % 100 == 0 {
+                let name = Value::VarChar(HIDDEN.into());
+                txn.insert(hidden, vec![name]).unwrap();
+            }
+            let name = Value::VarChar(name);
+            let row = vec![
+                Value::Int64(id),
+                Value::Int64(space),
+                name,
+                Value::Int64(price),
+            ];
+            txn.insert(table, row).unwrap();
+        }
+        txn.commit().unwrap();
+    };
+    insert(0..4000);
+    let mut next = 4000;
+    for (slot, scope, all) in [
+        ("of_table", tables(&[("t", None)]), false),
+        ("of_view", view("m", None, &[]).scope, false),
+        ("of_prices", view("prices", None, &[]).scope, true),
+    ] {
+        let mut user = DatabaseSource::with_user(Arc::clone(&source), "app").unwrap();
+        let mut rows_seen = 0;
+        let mut check = |rows: &ExecBatch, event: &str| {
+            let found = buffers_contain(rows, HIDDEN.as_bytes())
+                || buffers_contain(rows, &PRICE.to_le_bytes());
+            assert!(!found, "{slot}: {event}");
+            rows_seen += rows.num_rows();
+        };
+        user.snapshot(slot, &scope, &mut |event| {
+            if let SnapshotEvent::Rows { rows, .. } = event {
+                check(&rows, "snapshot");
+            }
+            Ok(())
+        })
+        .unwrap();
+        let generation = user.slot_state(slot).unwrap().unwrap().generation;
+        user.complete_snapshot(slot, generation).unwrap();
+        insert(next..next + 4000);
+        next += 4000;
+        let latest = source.latest_commit_ts();
+        user.resume(slot, generation).unwrap();
+        loop {
+            match user.next(Duration::from_secs(20)).unwrap().unwrap() {
+                SourceEvent::CommitPart(part) => {
+                    for entry in part.entries {
+                        match entry {
+                            FrameEntry::Table { delta, .. } | FrameEntry::View { delta, .. } => {
+                                check(&delta, "changes");
+                            }
+                            FrameEntry::Ddl(_) => {}
+                        }
+                    }
+                    if part.last && part.commit_ts >= latest {
+                        break;
+                    }
+                }
+                SourceEvent::Progress { through_commit_ts } if through_commit_ts >= latest => break,
+                SourceEvent::Progress { .. } => {}
+            }
+        }
+        let expected = if all { next - 1 } else { next / 16 * 15 };
+        assert_eq!(rows_seen as i64, expected, "{slot}");
+    }
+
+    // A host that reads slots with a predicate itself. The contents of `later` are in one piece.
+    source.sql("CREATE MATERIALIZED VIEW later AS SELECT id, space, name FROM t");
+    let check = |rows: ExecBatch, relation: &str| {
+        let found = buffers_contain(&rows, HIDDEN.as_bytes());
+        assert!(!found, "{relation}: own");
+        Ok(())
+    };
+    for relation in ["m", "later"] {
+        let (_, snapshot) = source
+            .create_filtered_view_cdc_slot_with_snapshot(relation, relation, "space = 0")
+            .unwrap();
+        snapshot.scan(|rows| check(rows, relation)).unwrap();
+    }
+    let only = CdcTableSubscription {
+        table_id: table,
+        predicate: Some("space = 0".into()),
+    };
+    let (_, snapshot) = source
+        .create_cdc_slot_with_snapshot("t", CdcSubscription::Tables(vec![only]))
+        .unwrap();
+    snapshot.scan(|_, rows| check(rows, "t")).unwrap();
 }
 
 #[test]

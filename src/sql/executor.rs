@@ -241,10 +241,13 @@ pub struct SqlBatchStream<'a> {
 
 impl<'a> SqlBatchStream<'a> {
     /// Pull the next non-empty [`ExecBatch`], returning `None` when exhausted or cancelled.
+    ///
+    /// If the session has a user, the buffers of the batch contain nothing that the user cannot
+    /// read. Without a user, they can also hold values of rows that are not in the batch.
     pub fn next_batch(&mut self) -> Option<Result<ExecBatch>> {
         let batch = self.next_batch_inner()?;
         Some(match &self.user {
-            Some(user) => user.convert(&self.db, batch),
+            Some(user) => user.convert(&self.db, batch.and_then(|batch| batch.detached())),
             None => batch,
         })
     }

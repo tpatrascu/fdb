@@ -2,6 +2,7 @@
 
 use std::sync::atomic::Ordering;
 
+use super::crash_copy::crash_copy;
 use super::*;
 use crate::exec::batch::rows_to_record_batch;
 use crate::{CdcSubscription, IngestDelta, IngestPosition, IngestStream, PushOutcome, SqlSession};
@@ -58,19 +59,6 @@ impl Fixture {
     fn close(self) {
         drop(self.db);
         let _ = std::fs::remove_dir_all(&self.dir);
-    }
-}
-
-pub(super) fn crash_copy(from: &Path, to: &Path) {
-    std::fs::create_dir_all(to).unwrap();
-    for entry in std::fs::read_dir(from).unwrap() {
-        let entry = entry.unwrap();
-        let target = to.join(entry.file_name());
-        if entry.file_type().unwrap().is_dir() {
-            crash_copy(&entry.path(), &target);
-        } else if entry.file_name() != "fdb.lock" {
-            std::fs::copy(entry.path(), target).unwrap();
-        }
     }
 }
 

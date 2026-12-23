@@ -244,7 +244,8 @@ With a user, `bind_table_factor_query` asks `RelationCatalog::read_access` befor
 - **A materialized view stores a hash of the rights that it was built with** (`ViewCreator`). `change_rights` puts the new rights into effect, compares the hashes and drops the views that differ ([`db/revocation.rs`](../src/db/revocation.rs)): first all become unreadable, then their slots and the views themselves go. `CREATE` compares the rights again under `catalog_persist_lock`, which `change_rights` takes after the new rights are in effect. So a view is either found or not created. `Database::open` compares them before it binds a definition.
 - **A host statement over an ordinary view of a user** stores the version of the rights too (`PreparedStatement::creators`).
 - **Statements are refused before their names are looked up** ([`binder/user.rs`](../src/sql/binder/user.rs)), because an error for a missing relation would show which relations exist. `BoundStatement::refused_for_users` then decides once more, without a wildcard.
-- **Plans belong to a user and a version of the rights** (`PreparedStatement::rights`). A stream compares the version before every batch.
+- **Plans belong to a user and a version of the rights** (`PreparedStatement::rights`). A stream compares the version before every batch. No two rights in a process have the same version, also not those of two databases or of one that was opened again.
+- **Batches are copied before a user gets them** (`ExecBatch::detached`). A filter over a materialized view leaves the text of hidden rows in the buffers that the batch shares with the view.
 - **Errors pass through one function** without a wildcard, in [`rights/errors.rs`](../src/rights/errors.rs). What may name something hidden becomes `Error::Withheld`.
 
 ### Subscriptions of a User

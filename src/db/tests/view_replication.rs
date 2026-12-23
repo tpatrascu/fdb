@@ -10,6 +10,8 @@ use std::sync::atomic::AtomicUsize;
 
 const SUMS: &str = "SELECT k, SUM(v) AS s FROM a GROUP BY k";
 const WAIT: Duration = Duration::from_secs(20);
+/// For output that is really missing. A large change on a busy machine can take half a minute.
+const OUTPUT_WAIT: Duration = Duration::from_secs(120);
 const MODES: [ViewRefreshMode; 2] = [ViewRefreshMode::Sync, ViewRefreshMode::Async];
 
 /// Rows and weights.
@@ -156,7 +158,7 @@ impl World {
 
     fn check_reader(&self, reader: &mut CdcSlotReader) {
         let from = reader.position();
-        let got = drain(reader, self.db.latest_commit_ts());
+        let got = drain(&self.db, reader, self.db.latest_commit_ts());
         let want: Vec<_> = self.changes.iter().filter(|c| c.0 > from).collect();
         assert_eq!(got.iter().collect::<Vec<_>>(), want);
     }
@@ -255,14 +257,18 @@ fn offline_verification_reads_shared_output_once_and_checks_every_live_slot() {
 }
 
 /// All batches through `through`, tolerating reported production failures.
-fn drain(reader: &mut CdcSlotReader, through: u64) -> Vec<Change> {
-    let deadline = Instant::now() + WAIT;
+fn drain(db: &Database, reader: &mut CdcSlotReader, through: u64) -> Vec<Change> {
+    let deadline = Instant::now() + OUTPUT_WAIT;
     let mut out = Vec::new();
     while reader.position() < through {
         assert!(
             Instant::now() < deadline,
-            "stalled at {}",
-            reader.position()
+            "at {} instead of {through} after {OUTPUT_WAIT:?}: {:#?}",
+            reader.position(),
+            db.list_views()
+                .iter()
+                .map(|view| (view, db.view_cdc_stats(view)))
+                .collect::<Vec<_>>()
         );
         match reader.next_event_blocking(Some(Duration::from_millis(200))) {
             Ok(Some(CdcReadEvent::Batch(b))) => {
@@ -616,7 +622,7 @@ fn a_synchronous_cascade_is_replayed_for_parent_and_child() {
             })
             .filter(|c: &Change| !c.2.is_empty())
             .collect();
-        assert_eq!(drain(&mut child, w.db.latest_commit_ts()), want);
+        assert_eq!(drain(&w.db, &mut child, w.db.latest_commit_ts()), want);
         drop(child);
         until("no repair", || {
             let stats = w.db.view_cdc_stats("c").unwrap().unwrap();
@@ -856,7 +862,7 @@ fn oversized_repair_input_expires_the_slot_and_releases_the_checkpoint() {
     assert_eq!(w.stats().active_slots, 1);
     drop(pressure);
     let mut reader = w.db.open_cdc_slot("s").unwrap();
-    assert_eq!(drain(&mut reader, first)[0].0, first);
+    assert_eq!(drain(&w.db, &mut reader, first)[0].0, first);
     drop(reader);
     until("repair did not finish", || w.stats().last_error.is_none());
     let ts = miss(1 << 20);
@@ -982,7 +988,7 @@ fn output_of_a_commit_whose_view_update_panicked_is_not_certified_as_empty() {
     assert!(result.is_err());
     let last = w.db.latest_commit_ts();
     let mut reader = w.db.open_cdc_slot("s").unwrap();
-    let got = drain(&mut reader, last);
+    let got = drain(&w.db, &mut reader, last);
     let (ts, _, bag) = got.last().unwrap();
     assert_eq!(*ts, last);
     let want = Bag::from([(vec![0, 10], -1), (vec![0, 17], 1)]);
@@ -1171,7 +1177,7 @@ fn enrollment_joins_snapshot_and_tail_whatever_happens_in_between() {
                 done.complete().unwrap();
                 let mut reader = w.db.open_cdc_slot("s").unwrap();
                 assert_eq!(reader.position(), slot.acked_commit_ts);
-                for (_, _, change) in drain(&mut reader, w.db.latest_commit_ts()) {
+                for (_, _, change) in drain(&w.db, &mut reader, w.db.latest_commit_ts()) {
                     for (row, weight) in change {
                         add(&mut state, row, weight);
                     }
@@ -1195,7 +1201,7 @@ fn retention_keeps_files_that_are_being_read() {
     w.slot("fast");
     let first = w.commit(&[(0, 1)], 0);
     let mut fast = w.db.open_cdc_slot("fast").unwrap();
-    assert_eq!(drain(&mut fast, first).len(), 1);
+    assert_eq!(drain(&w.db, &mut fast, first).len(), 1);
     fast.ack(first).unwrap();
     let path = w
         .view_dir()
@@ -1210,7 +1216,7 @@ fn retention_keeps_files_that_are_being_read() {
     gate.reached();
     for i in 0..10 {
         let last = w.commit(&[(0, i)], 0);
-        drain(&mut fast, last);
+        drain(&w.db, &mut fast, last);
         fast.ack(last).unwrap();
     }
     // Forced out of the manifest, still there for the reader.
@@ -1268,7 +1274,7 @@ fn retention_does_not_pass_a_slot_whose_expiry_is_not_durable() {
         assert!(stats.retained_bytes <= 1200);
         // All that was published can still be read.
         let mut reader = w.db.open_cdc_slot("s").unwrap();
-        let got = drain(&mut reader, stats.durable_commit_ts);
+        let got = drain(&w.db, &mut reader, stats.durable_commit_ts);
         assert!(!got.is_empty());
         assert_eq!(got[..], w.changes[w.changes.len() - 22..][..got.len()]);
         drop(reader);
@@ -1302,7 +1308,7 @@ fn retention_is_exact_at_the_floor() {
     w.db.checkpoint_view("g").unwrap();
     let mut reader = w.db.open_cdc_slot("s").unwrap();
     let ack = w.changes[25].0;
-    drain(&mut reader, ack);
+    drain(&w.db, &mut reader, ack);
     assert_eq!(w.stats().min_available_commit_ts, slot.acked_commit_ts + 1);
     reader.ack(ack).unwrap();
     let floor = w.stats().min_available_commit_ts;
@@ -1401,7 +1407,7 @@ fn slots_on_either_side_of_the_checkpoint_resume_independently() {
         drop(unfinished);
         let ack_at = |w: &World, name: &str, ts: u64| {
             let mut r = w.db.open_cdc_slot(name).unwrap();
-            drain(&mut r, ts);
+            drain(&w.db, &mut r, ts);
             let at = r.position();
             r.ack(at).unwrap();
             at
@@ -1445,7 +1451,7 @@ fn slots_on_either_side_of_the_checkpoint_resume_independently() {
             }
             // The other view never changes, but its progress is as good as any.
             let mut r = w.db.open_cdc_slot("elsewhere").unwrap();
-            assert!(drain(&mut r, w.db.latest_commit_ts()).is_empty());
+            assert!(drain(&w.db, &mut r, w.db.latest_commit_ts()).is_empty());
             let mut base = w.db.open_cdc_slot("base").unwrap();
             let mut commits = 0;
             while let Some(event) = base.next_event().unwrap() {
@@ -1508,7 +1514,7 @@ fn a_failed_async_step_is_reported_and_never_certified() {
     for _ in 0..2 {
         assert!(w.db.wait_for_view_commit_ts("g", bad, Some(WAIT)).is_err());
         let mut r = w.db.open_cdc_slot("s").unwrap();
-        let got = drain(&mut r, good);
+        let got = drain(&w.db, &mut r, good);
         assert_eq!(got, w.changes[1..], "all but the commit before the slot");
         assert_eq!(r.position(), good);
         let start = Instant::now();

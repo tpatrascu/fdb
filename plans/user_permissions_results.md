@@ -1,10 +1,10 @@
 # Users and permissions — implementation results
 
-- **Snapshot** — 2026-12-23. U1 is `58c3c8e`, U2 `3f05cbb`, U3 `4df86bd`, U4 `f4110d6`, U5 `b65bf64`, U6 `2109e6c`, U7 the commit after it
+- **Snapshot** — 2026-12-23. U1 is `58c3c8e`, U2 `3f05cbb`, U3 `4df86bd`, U4 `f4110d6`, U5 `b65bf64`, U6 `2109e6c`, U7 `8c69495`, U8 the commit after it
 - **Specification** — [Users and permissions](../specs/users_permissions.md)
 - **Plan** — [Phases U1–U8](user_permissions_plan.md)
 
-**Current status.** U1 to U7 are implemented. Users can read and write with SQL and Z-sets, create tables and views, and be the source of a subscription. The costs (U8) are missing.
+**Current status.** All phases are implemented. Users can read and write with SQL and Z-sets, create tables and views, and be the source of a subscription. Sessions without a user are as fast as before.
 
 ## 1. U1 — Conditions run in the right order
 
@@ -253,11 +253,11 @@ An earlier run under more load had six failures. Two were tests that still expec
 
 | Test | Failure | Failed runs without U3 | With U3 |
 | --- | --- | --- | --- |
-| `one_delta_larger_than_the_queue_is_replayed_async` | Stalls under load | 6 of 6 | 6 of 6 |
-| `constrained_memory_and_descriptors_only_slow_output_down_async` | Stalls under load | 5 of 6 | 6 of 6 |
+| `one_delta_larger_than_the_queue_is_replayed_async` | Takes longer than 20 s under load | 6 of 6 | 6 of 6 |
+| `constrained_memory_and_descriptors_only_slow_output_down_async` | Takes longer than 20 s under load | 5 of 6 | 6 of 6 |
 | `the_output_of_a_view_on_a_copy_never_outlives_the_commits_it_belongs_to` | Mostly "inconsistent cuts" | 5 of 63 | 2 of 63 |
 
-**The last one deserves a look,** although U3 does not affect it. The test notes how far the log is synced and copies the files afterwards. A background sync in between could explain the failure, but this was not examined.
+All three are errors of the tests. The first two [give up too early](../review/3f05cbb/VIEW_REPAIR_TEST_TIMEOUT_BUG.md), the last one [copies files that do not fit together](../review/3f05cbb/POWER_LOSS_TEST_RACE_BUG.md).
 
 ### The comparison of two databases
 

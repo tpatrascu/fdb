@@ -603,6 +603,20 @@ A view with a [TTL](SQL.md#delete-unused-views) is deleted when nobody uses it.
 `db.stats().view_ttl` shows `expired`, `last_expired`, `failures` and `last_error` since the
 database was opened. In-memory views are also gone after every restart.
 
+### Run the SQL of several apps
+
+See [Users and Rights](SQL.md#users-and-rights) and [A host with two users](RUST_API.md#a-host-with-two-users).
+
+- **Create your own tables before you grant `CREATE TABLE` or `CREATE VIEW`.** Relations of all users share one namespace. Otherwise an app can take a name first, and your `CREATE TABLE IF NOT EXISTS` then finds its table.
+- **Let keys begin with what the condition checks,** such as `(space, id)`. Otherwise an app can find out by inserting which keys are taken.
+- **`GRANT CREATE VIEW` lets an app take part in every commit** to what it reads. A `REFRESH SYNC` view whose expression fails makes the commits of everybody fail. If commits suddenly fail with an error such as `division by zero`, look for the view with `SHOW TABLES` and drop it.
+- **In-memory views of all users share `exec.in_memory_view_budget_bytes`,** and each app chooses its own `limit_bytes`. The default budget has room for four views with the default limit. Later ones fail for the app with `Withheld`.
+- **There are no limits for time or memory per user.** Set `statement_memory_limit_bytes` and `worker_threads` for each session, and stop queries that take too long with a `CancelToken`.
+- **A failed call of an app** is explained by `SqlSession::last_original_error`. Keep it out of the reach of the app.
+- **Check `SHOW GRANTS` after renaming or repairing something.** A right with a `problem` grants nothing.
+- **Every change of rights invalidates the prepared statements of all users.** Change them only when apps are installed, updated or removed, and use one `change_rights` for all rights of an app.
+- **What rights cost.** With 100 users and 2,000 rights, opening the database takes about 20 ms longer and a `GRANT` takes less than 2 ms ([measured](../plans/user_permissions_results.md) on a virtual disk). Reading by primary key becomes about 2 µs slower with a condition, and a written row about 2 to 7 µs. Measure your case with [`rights-bench`](CONTRIBUTING.md#benchmarks-pax-bench-view-cdc-bench-ingest-bench-rights-bench).
+
 ### Replicate a materialized view
 
 Watch `db.view_cdc_stats(name)` and `db.list_cdc_slots()` for each view with durable slots.

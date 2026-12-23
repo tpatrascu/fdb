@@ -78,7 +78,7 @@ fn dropping_the_copies_continues_after_a_crash_between_two_tables() {
         // The files as they are, without closing the database.
         let copy = dir.with_extension("crash");
         let _ = std::fs::remove_dir_all(&copy);
-        ingest_streams::crash_copy(&dir, &copy);
+        crash_copy::crash_copy(&dir, &copy);
         drop(db);
 
         let db = open(&copy);

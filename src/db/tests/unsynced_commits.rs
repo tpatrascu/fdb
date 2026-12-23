@@ -37,10 +37,22 @@ impl Node {
     /// Open the files as a power loss right now may leave them: without the part of the log that
     /// was not synced, but with everything else that was written.
     fn power_loss(&self) -> Self {
+        self.slow_power_loss(Duration::ZERO)
+    }
+
+    /// Pauses between any two steps, so that the threads of the database can write in between.
+    fn slow_power_loss(&self, pause: Duration) -> Self {
         let dir = self.dir.with_extension("lost");
         let _ = std::fs::remove_dir_all(&dir);
+        let mut between = || std::thread::sleep(pause);
+        // A checkpoint could remove commits from the log that the copied pages do not have.
+        let no_checkpoint = self.db.checkpoint_gate.read().unwrap();
+        crash_copy::copy_all_but_log(&self.dir, &dir, &mut between);
+        // Only now, because the copied files may refer to commits that were synced meanwhile.
         let durable = self.db.wal.durable_lsn();
-        ingest_streams::crash_copy(&self.dir, &dir);
+        between();
+        crash_copy::copy_log(&self.dir, &dir);
+        drop(no_checkpoint);
         let log = dir.join("wal.log");
         let mut frames = WalFrameIter::open(&log).unwrap();
         let mut synced = 0;
@@ -314,6 +326,52 @@ fn the_output_of_a_view_on_a_copy_never_outlives_the_commits_it_belongs_to() {
             lost.close();
         }
         copy.db.drop_cdc_slot("out", slot.generation).unwrap();
+        drop(subscription);
+        copy.close();
+        source.close();
+    }
+}
+
+/// The same while commits are applied and their output is published during the whole copy.
+#[test]
+fn output_published_during_a_power_loss_fits_the_commits_that_are_left() {
+    for mode in [ViewRefreshMode::Sync, ViewRefreshMode::Async] {
+        let source = Node::new(&format!("busy_source_{mode:?}"));
+        let copy = Node::new(&format!("busy_copy_{mode:?}"));
+        source.table("t");
+        let mut subscription = copy.follow(source.source());
+        let sql = "SELECT n FROM t WHERE n >= 0";
+        copy.db.create_materialized_view("v", sql, mode).unwrap();
+        let (_, snapshot) = copy
+            .db
+            .create_view_cdc_slot_with_snapshot("out", "v")
+            .unwrap();
+        snapshot.scan(|_| Ok(())).unwrap().complete().unwrap();
+        std::thread::scope(|s| {
+            let losses = s.spawn(|| {
+                for _ in 0..2 {
+                    // Opening fails if the files do not fit together.
+                    let lost = copy.slow_power_loss(Duration::from_millis(30));
+                    let n = lost.numbers("t").len() as i64;
+                    assert_eq!(lost.numbers("t"), (0..n).collect::<Vec<_>>());
+                    let mut reader = lost.db.open_cdc_slot("out").unwrap();
+                    let (mut sum, end) = (0, Instant::now() + WAIT);
+                    while reader.position() < lost.db.latest_commit_ts() && Instant::now() < end {
+                        read(&mut reader, &mut sum);
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    assert_eq!(sum, n * (n - 1) / 2);
+                    drop(reader);
+                    lost.close();
+                }
+            });
+            let mut next = 0;
+            while !losses.is_finished() {
+                source.insert("t", next..next + 1);
+                apply(&mut subscription, 1);
+                next += 1;
+            }
+        });
         drop(subscription);
         copy.close();
         source.close();

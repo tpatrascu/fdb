@@ -34,7 +34,7 @@ Direct runtime dependencies in [Cargo.toml](../Cargo.toml) are intentionally sma
 | [src/dbsp/](../src/dbsp/) | `AbelianGroup`, `ZSet`, `IndexedZSet`, `ArrowZSetBatch`, out-of-core spine operators (`ops/`), `DbspCircuit`, unified `MaterializedView` (`Sync` / `Async`), `ViewRegistry` | [DBSP_ZSETS.md](DBSP_ZSETS.md) |
 | [src/exec/](../src/exec/) | `ExecBatch`, `ArrowPaxBatch`, `PaxRangeCursor`, `VecExpr`, morsel-driven push pipelines (`pipeline/`), bounded-memory spill layer (`spill/`) | [EXECUTION.md](EXECUTION.md), [CONFIGURATION.md](CONFIGURATION.md) |
 | [src/sql/](../src/sql/) | SQL binder/HIR, `PlanGraph` logical IR (`ir/`), 4-phase stratified optimizer (`opt/`), physical planner, `SqlSession`, `SqlBatchStream`, SQL views | [SQL.md](SQL.md), [SQL_INTERNALS.md](SQL_INTERNALS.md) |
-| [src/bin/](../src/bin/) | `fdb-sql` REPL/script CLI, `pax-inspect` on-disk verifier/inspector, `pax-bench` benchmark suite, `view-cdc-bench` for durable view subscriptions, `ingest-bench` for Z-set ingestion and replication | [SQL.md](SQL.md), [OPERATIONS.md](OPERATIONS.md) |
+| [src/bin/](../src/bin/) | `fdb-sql` REPL/script CLI, `pax-inspect` on-disk verifier/inspector, `pax-bench` benchmark suite, `view-cdc-bench` for durable view subscriptions, `ingest-bench` for Z-set ingestion and replication, `rights-bench` for users and rights | [SQL.md](SQL.md), [OPERATIONS.md](OPERATIONS.md) |
 | [tests/](../tests/) | End-to-end integration, recovery, concurrency, optimizer, spill, CDC, and docs-gate test suites | See [Integration test suites](#integration-test-suites) |
 
 ---
@@ -45,13 +45,13 @@ Always pass `--locked` so Cargo builds against the pinned [Cargo.lock](../Cargo.
 
 | Task | Command | Notes |
 | --- | --- | --- |
-| Build library and all binaries | `cargo build --locked` | Builds `fdb`, `fdb-sql`, `pax-inspect`, `pax-bench`, and `view-cdc-bench`. |
+| Build library and all binaries | `cargo build --locked` | Builds `fdb`, `fdb-sql`, `pax-inspect`, `pax-bench`, `view-cdc-bench`, `ingest-bench`, and `rights-bench`. |
 | Run all unit and integration tests | `cargo test --locked --all-targets` | Runs the unit tests under `src/` and every integration suite under `tests/`. |
 | Run unit tests only | `cargo test --locked --lib` | Add a path filter such as `cargo test --locked --lib wal::manager` to scope to one module. |
 | Run one integration suite | `cargo test --locked --test recovery_tests` | Replace `recovery_tests` with any file stem under `tests/`. |
 | Run concurrency stress in release mode | `cargo test --locked --release --test concurrency_tests` | Required for concurrency, latch, buffer-pool, or MVCC changes. |
 | Run the documentation identifier gate | `cargo test --locked --test docs_tests` | Checks `docs/*.md`, `README.md`, and `AGENTS.md` against removed identifiers. |
-| Lint everything with Clippy | `cargo clippy --locked --all-targets -- -D warnings` | Lints the library, all three binaries, and every test target. Any warning fails the check. |
+| Lint everything with Clippy | `cargo clippy --locked --all-targets -- -D warnings` | Lints the library, all binaries, and every test target. Any warning fails the check. |
 | Check formatting | `cargo fmt --all -- --check` | Standard `rustfmt` (4-space indentation); the whole repository is formatted, so any diff comes from your patch. |
 | Open interactive SQL REPL or run SQL | `cargo run --locked --bin fdb-sql -- /path/to/db` | Supports `--page-size <8192\|16384\|32768\|65536>` and `-c "<sql>"`. |
 | Verify on-disk database integrity | `cargo run --bin pax-inspect -- /path/to/db verify` | Subcommands: `summary`, `verify`, `tree <table>`, `page <id>`, `wal`. |
@@ -392,7 +392,7 @@ Because this repository has no CI workflow file, this test acts as the in-repo g
 
 ---
 
-## Benchmarks (`pax-bench`, `view-cdc-bench`, `ingest-bench`)
+## Benchmarks (`pax-bench`, `view-cdc-bench`, `ingest-bench`, `rights-bench`)
 
 [src/bin/pax-bench.rs](../src/bin/pax-bench.rs) is a self-contained HTAP and durability benchmark harness. Run it in release mode (`Cargo.toml` configures `opt-level = 3`, `lto = "thin"`, `codegen-units = 1`):
 
@@ -410,6 +410,12 @@ TMPDIR=/var/tmp cargo run --release --bin view-cdc-bench
 
 ```bash
 TMPDIR=/var/tmp cargo run --release --bin ingest-bench -- apply streams
+```
+
+[src/bin/rights-bench.rs](../src/bin/rights-bench.rs) measures what [users and rights](SQL.md#users-and-rights) cost: calls of the host, of a user and of a user with a condition, commits with a view, reading a slot, and a database with up to 100 users. It takes about half a minute. Name any of its parts `calls`, `views`, `events` and `many` to run only those. It uses and deletes its own directory under `TMPDIR`:
+
+```bash
+TMPDIR=/var/tmp cargo run --release --bin rights-bench
 ```
 
 ### Flags and temporary directories

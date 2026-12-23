@@ -259,6 +259,9 @@ source commit. Revoke between every two calls to the source: no further row arri
 
 ## 10. U8 — Costs and release checks
 
+**Done.** Measurements, findings and the list of public methods are in the
+[results](user_permissions_results.md#23-u8--costs-and-release-checks).
+
 1. Measure the cases of M6 with a small benchmark in `src/bin/`, against `dc7b1a1` for
    sessions without a user. Also measure a live view with a condition, and 100 users with 20
    rights each.

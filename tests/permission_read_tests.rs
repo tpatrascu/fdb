@@ -2,10 +2,11 @@
 
 mod support;
 
+use std::num::NonZeroU8;
 use std::sync::Arc;
 
 use fdb::sql::binder::{BoundStatement, parse_and_bind};
-use fdb::{Error, Result, SqlResult, SqlSession, Value};
+use fdb::{Error, Result, ScalarType, SqlResult, SqlSession, Value};
 use support::*;
 
 /// The example of the specification, §2.1.
@@ -844,6 +845,83 @@ fn invalidated_statements_do_not_name_the_relations_below_a_view() {
     let original = s.last_original_error().unwrap();
     assert!(original.to_string().contains("below"), "{original}");
     assert_eq!(lines(s.execute("SELECT * FROM v")), ["1"]);
+}
+
+/// A host can write the buffers of a batch out as they are, for example as Arrow IPC.
+#[test]
+fn batches_of_a_user_have_no_bytes_of_hidden_rows() {
+    let db = TestDb::new("read_buffers");
+    db.sql(
+        "CREATE TABLE t (id BIGINT PRIMARY KEY, space BIGINT, name VARCHAR, other VARCHAR,
+            names VARCHAR[]);
+         CREATE MATERIALIZED VIEW m AS SELECT id, space, name, names FROM t;
+         CREATE USER app",
+    );
+    let table = db.table_id("t").unwrap();
+    let mut txn = db.begin_txn();
+    for id in 0..2000 {
+        // Few hidden rows and commits of several sizes, because sparse buffers are copied anyway.
+        let hidden = id % 4 == 0;
+        if [4, 12, 40, 400].contains(&id) {
+            std::mem::replace(&mut txn, db.begin_txn())
+                .commit()
+                .unwrap();
+        }
+        let name = match hidden {
+            true => "the text of a hidden row".to_string(),
+            false => format!("the text of row number {id}"),
+        };
+        let names = Value::List {
+            elem: ScalarType::VarChar,
+            depth: NonZeroU8::MIN,
+            values: vec![Value::VarChar(name.clone())],
+        };
+        let row = vec![
+            Value::Int64(id),
+            Value::Int64(i64::from(hidden)),
+            Value::VarChar(name),
+            Value::VarChar("the text of a hidden column".into()),
+            names,
+        ];
+        txn.insert(table, row).unwrap();
+    }
+    txn.commit().unwrap();
+    db.sql(
+        "GRANT SELECT (id, space, name, names) ON t TO app WHERE space = 0;
+         GRANT SELECT (id, space, name, names) ON m TO app WHERE space = 0",
+    );
+    let columns_of = |session: &SqlSession, sql: &str| {
+        let mut stream = session.execute_stream(sql).unwrap();
+        let mut found = [false; 2];
+        let mut rows = 0;
+        while let Some(batch) = stream.next_batch() {
+            let batch = batch.unwrap();
+            rows += batch.num_rows();
+            found[0] |= buffers_contain(&batch, b"the text of a hidden row");
+            found[1] |= buffers_contain(&batch, b"the text of a hidden column");
+        }
+        assert!(rows > 0, "{sql}");
+        found
+    };
+    let app = session(&db, Some("app"));
+    for relation in ["t", "m"] {
+        for sql in [
+            "SELECT name, names FROM r",
+            "SELECT * FROM r WHERE id > 7",
+            "SELECT name FROM r LIMIT 3",
+            "SELECT name FROM r WHERE id = 7",
+            "SELECT name FROM r UNION ALL SELECT name FROM r",
+            "SELECT a.name, b.names FROM r a LEFT JOIN r b ON a.id = b.id + 1",
+            "SELECT CASE WHEN id < 9 THEN name END FROM r",
+        ] {
+            let sql = sql.replace(" r", &format!(" {relation}"));
+            assert_eq!(columns_of(&app, &sql), [false; 2], "{sql}");
+        }
+    }
+    // Otherwise the test would show nothing: the host gets the shared buffers.
+    let host = session(&db, None);
+    let sql = "SELECT name FROM m WHERE space = 0";
+    assert_eq!(columns_of(&host, sql), [true, false]);
 }
 
 #[test]

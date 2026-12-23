@@ -2,8 +2,8 @@
 
 **Status** — Proposed V1 extension, based on `5865624` and on
 [Z-set ingestion](zset_ingestion.md) as specified. Rights can be stored and
-limit what a session or a subscription with a user reads and writes. The costs are not
-measured yet, see the [results](../plans/user_permissions_results.md).
+limit what a session or a subscription with a user reads and writes. The
+[results](../plans/user_permissions_results.md) contain the measured costs.
 
 **Scope** — Limit what each app can read and change when several apps share one
 database. A **user** in fdb stands for a program, such as an app or a plugin,
@@ -516,6 +516,9 @@ threads of a session, and cancels queries that take too long.
 - **Published views.** A view created by an app shows its rows to every user with a
   right to it, whatever that user may read in the tables. The host should show this
   when it grants the right.
+- **Synchronous views of an app** are part of the commits of everybody. If the expression of
+  such a view fails for a new row, the commit fails. `CREATE VIEW` is only for apps that may
+  do that.
 - **Every change of rights** invalidates the prepared statements of all users. That is
   simple and safe, and rights change only when apps are installed, changed or removed.
 

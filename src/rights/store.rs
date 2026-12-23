@@ -7,6 +7,7 @@
 //! A row that makes no sense grants nothing. It never keeps a database from opening.
 
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 
 use super::{Action, Condition, Right, RightKey, Rights, RightsStatement, condition};
@@ -111,7 +112,8 @@ impl RightsStore {
             || current.users != rights.users
             || current.rights != rights.rights
         {
-            rights.version = current.version + 1;
+            static LAST: AtomicU64 = AtomicU64::new(0);
+            rights.version = LAST.fetch_add(1, Ordering::Relaxed) + 1;
             *current = Arc::new(rights);
         }
         Arc::clone(&current)
