@@ -24,6 +24,14 @@ use std::path::Path;
 /// Describe a removed design in prose instead (see the banner in `docs/IMPLEMENTATION_PLAN.md`).
 const FORBIDDEN_IDENTIFIERS: &[(&str, &str)] = &[
     (
+        "compact_scan_filters",
+        "scan filters stay flat and in their written order",
+    ),
+    (
+        "MAX_FLAT_SCAN_FILTERS",
+        "scan filters stay flat and in their written order",
+    ),
+    (
         "RecursiveCte`",
         "replaced by RelNode::RecursiveGroup and RelNode::RecursiveOutput",
     ),

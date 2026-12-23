@@ -215,6 +215,7 @@ SELECT
 | `NULL` | `NULL` | `NULL` | `NULL` | `NULL` |
 
 - **Short-circuiting:** Both `eval_expr` and `eval_bool_chain` short-circuit left-to-right for `FALSE AND <fallible>` and `TRUE OR <fallible>` (e.g., `x != 0 AND 10 / x > 1` skips division when `x = 0`). Rows where the left side is `NULL` still evaluate the right side because `NULL AND FALSE` is `FALSE` and `NULL OR TRUE` is `TRUE`.
+- **Order across joins and subqueries:** The order of conditions is only guaranteed among conditions on the same table. The optimizer may evaluate a condition below a join, grouping, `EXISTS` or `IN (SELECT ...)`, and therefore on rows which these would remove. This also applies to conditions on a view that contains them. Protect an expression that can fail with `CASE`, for example `CASE WHEN x <> 0 THEN 10 / x > 1 END`.
 - **Predicate positions (`WHERE`, `HAVING`, `JOIN ON`, searched `CASE WHEN`):** Only `TRUE` passes; both `FALSE` and `NULL` are treated as falsy (`eval_predicate`). Non-boolean expressions in boolean positions raise `Error::SqlExec`.
 - **Standard comparisons vs. `IS [NOT] DISTINCT FROM`:** `=`, `!=`/`<>`, `<`, `<=`, `>`, `>=` return `NULL` whenever either side is `NULL` (`NULL = NULL` → `NULL`). `IS DISTINCT FROM` and `IS NOT DISTINCT FROM` always return a non-null `BOOL` (`NULL IS NOT DISTINCT FROM NULL` → `true`).
 - **`BETWEEN`:** `x BETWEEN lo AND hi` evaluates `(x >= lo) AND (x <= hi)` under 3VL: `5 BETWEEN NULL AND 10` → `NULL`, while `15 BETWEEN NULL AND 10` → `false` (because `15 <= 10` is `false`). `NOT BETWEEN` negates that 3VL result.

@@ -941,6 +941,9 @@ impl Lowerer {
                     });
                     sub_cols = new_cols;
                 }
+                if rel.boundary {
+                    sub_node = self.graph.add_node(RelNode::Boundary { input: sub_node });
+                }
                 Ok((sub_node, sub_cols))
             }
             BoundSource::TableFunc { kind, args } => {
@@ -2033,7 +2036,9 @@ pub(crate) fn collect_subtree_col_refs(
                     work.push(child);
                 }
             }
-            RelNode::Negate { input } | RelNode::Distinct { input } => {
+            RelNode::Negate { input }
+            | RelNode::Boundary { input }
+            | RelNode::Distinct { input } => {
                 work.push(*input);
             }
             RelNode::MultiwayJoin {
@@ -2608,6 +2613,7 @@ fn shift_relation_for_left_apply(
         columns: rel.columns.clone(),
         schema_version: rel.schema_version,
         indexes: rel.indexes.clone(),
+        boundary: rel.boundary,
     }
 }
 

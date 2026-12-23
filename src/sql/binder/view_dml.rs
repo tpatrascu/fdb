@@ -426,7 +426,7 @@ pub(crate) fn resolve_view_chain(db: &Database, name: &str) -> Result<Option<Vie
     let columns;
     if let Some(id) = db.ordinary_view_id(name) {
         let (entry, generations) = db.ordinary_view_state(id).ok_or_else(|| changed(name))?;
-        let query = expand_view(db, &entry, &mut 0, &mut ViewExpansion::default())?;
+        let query = expand_view(db, &entry, false, &mut 0, &mut ViewExpansion::default())?;
         let plain = query.expanded_view.is_some_and(|view| view.plain);
         mapping = ViewMapping::new(db, &entry, generations, &query, plain)?;
         columns = entry.columns;
@@ -600,7 +600,7 @@ impl ViewTarget {
     fn expand(&self, db: &Database, alias: Option<&ast::Ident>) -> Result<ExpandedTarget> {
         let mut next_cte_id = 0;
         let mut expansion = ViewExpansion::default();
-        let query = expand_view(db, &self.entry, &mut next_cte_id, &mut expansion)?;
+        let query = expand_view(db, &self.entry, false, &mut next_cte_id, &mut expansion)?;
         let name = self.entry.name.clone();
         let alias = alias.map_or_else(|| name.clone(), normalize_ident);
         Ok(ExpandedTarget {

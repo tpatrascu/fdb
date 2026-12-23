@@ -48,7 +48,7 @@ pub fn simplify_exprs(graph: &mut PlanGraph) -> bool {
                 row_id_range,
                 ..
             } => {
-                changed |= simplify_scan_pred_list(pushed_filters, &cols);
+                changed |= simplify_pred_list(pushed_filters, &cols);
                 if let Some(rr) = row_id_range {
                     if let Some((ref mut e, _)) = rr.lower {
                         changed |= simplify_expr_in_place(e, &cols);
@@ -154,6 +154,7 @@ pub fn simplify_exprs(graph: &mut PlanGraph) -> bool {
             | RelNode::Empty { .. }
             | RelNode::UnionAll { .. }
             | RelNode::Negate { .. }
+            | RelNode::Boundary { .. }
             | RelNode::Distinct { .. }
             | RelNode::RecursiveGroup { .. }
             | RelNode::RecursiveOutput { .. }
@@ -163,49 +164,6 @@ pub fn simplify_exprs(graph: &mut PlanGraph) -> bool {
     }
 
     changed
-}
-
-const MAX_FLAT_SCAN_FILTERS: usize = 16;
-
-fn is_access_path_candidate(pred: &MirExpr) -> bool {
-    matches!(
-        pred,
-        MirExpr::Binary {
-            op: BinaryOp::Eq | BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge,
-            ..
-        } | MirExpr::Between { negated: false, .. }
-            | MirExpr::InList { negated: false, .. }
-            | MirExpr::IsNull(_)
-    )
-}
-
-/// Keep access-path candidates at top level (up to `MAX_FLAT_SCAN_FILTERS`) and fold any excess
-/// scan conjuncts into a single balanced `AND` tree so downstream vectorized `ColumnPredicate`
-/// folding in `PaxScan` never builds a deep linear chain.
-fn compact_scan_filters(preds: &mut Vec<MirExpr>) {
-    if preds.len() <= MAX_FLAT_SCAN_FILTERS {
-        return;
-    }
-    let mut kept = Vec::with_capacity(MAX_FLAT_SCAN_FILTERS + 1);
-    let mut bulk = Vec::with_capacity(preds.len());
-    for p in preds.drain(..) {
-        if kept.len() < MAX_FLAT_SCAN_FILTERS && is_access_path_candidate(&p) {
-            kept.push(p);
-        } else {
-            bulk.push(p);
-        }
-    }
-    if !bulk.is_empty() {
-        kept.push(fold_balanced_mir(bulk, BinaryOp::And));
-    }
-    *preds = kept;
-}
-
-fn simplify_scan_pred_list(preds: &mut Vec<MirExpr>, cols: &[ColInfo]) -> bool {
-    let orig = preds.clone();
-    simplify_pred_list(preds, cols);
-    compact_scan_filters(preds);
-    *preds != orig
 }
 
 fn simplify_pred_list(preds: &mut Vec<MirExpr>, cols: &[ColInfo]) -> bool {
@@ -784,6 +742,7 @@ pub fn pushdown_predicates(graph: &mut PlanGraph) -> Result<bool> {
             RelNode::Scan {
                 mut pushed_filters, ..
             } => {
+                // Append in order. An earlier conjunct may guard a later one that can fail.
                 let mut flat = Vec::with_capacity(pushed_filters.len() + predicates.len());
                 for existing in pushed_filters.drain(..) {
                     for c in MirExpr::split_conjuncts(existing) {
@@ -799,7 +758,6 @@ pub fn pushdown_predicates(graph: &mut PlanGraph) -> Result<bool> {
                         }
                     }
                 }
-                compact_scan_filters(&mut flat);
                 if let RelNode::Scan {
                     pushed_filters: pf, ..
                 } = graph.node_mut(input)
@@ -1065,6 +1023,25 @@ pub fn pushdown_predicates(graph: &mut PlanGraph) -> Result<bool> {
                 replace_node_uses(graph, id, input);
                 step_changed = true;
             }
+            RelNode::Boundary { input: inner_in } => {
+                // The content is evaluated after the predicate from here on, so only one that
+                // cannot fail may see its rows.
+                let (pushable, kept): (Vec<_>, Vec<_>) = predicates
+                    .into_iter()
+                    .partition(|p| is_infallible_pred(p, &graph.cols));
+                if !pushable.is_empty() {
+                    let new_in = add_filter_node(graph, &mut schemas, inner_in, pushable);
+                    if let RelNode::Boundary { input: bi } = graph.node_mut(input) {
+                        *bi = new_in;
+                    }
+                    if kept.is_empty() {
+                        replace_node_uses(graph, id, input);
+                    } else if let RelNode::Filter { predicates: fp, .. } = graph.node_mut(id) {
+                        *fp = kept;
+                    }
+                    step_changed = true;
+                }
+            }
             RelNode::Aggregate {
                 input: agg_in,
                 group_by,
@@ -1202,6 +1179,7 @@ fn node_output_schema(node: &RelNode, schemas: &[Vec<ColId>]) -> Vec<ColId> {
         }
         RelNode::Filter { input, .. }
         | RelNode::Negate { input }
+        | RelNode::Boundary { input }
         | RelNode::Distinct { input }
         | RelNode::TopK { input, .. } => schemas[input.0 as usize].clone(),
         RelNode::Project { exprs, .. } => exprs.iter().map(|(c, _)| *c).collect(),
@@ -1332,6 +1310,9 @@ pub fn prune_columns(graph: &mut PlanGraph) -> Result<bool> {
                         }
                     }
                 }
+            }
+            RelNode::Boundary { input } => {
+                live[input.0 as usize].extend(cur_live.iter().copied());
             }
             RelNode::Negate { input } | RelNode::Distinct { input } => {
                 // All columns of Distinct/Negate determine tuple identity!
@@ -1746,6 +1727,15 @@ pub fn eliminate_redundant(
                     step_changed = true;
                 }
             }
+            RelNode::Boundary { input } => {
+                if matches!(graph.node(input), RelNode::Empty { .. }) {
+                    *graph.node_mut(id) = RelNode::Empty { cols: out_cols };
+                    step_changed = true;
+                } else if !hides_rows(graph, input) {
+                    replace_node_uses(graph, id, input);
+                    step_changed = true;
+                }
+            }
             RelNode::TableFunc {
                 input: Some(input), ..
             } => {
@@ -1965,7 +1955,7 @@ pub fn eliminate_redundant(
                     break;
                 }
                 match graph.node(cur).clone() {
-                    RelNode::Project { input, .. } => {
+                    RelNode::Project { input, .. } | RelNode::Boundary { input } => {
                         parent = cur;
                         cur = input;
                     }
@@ -1992,6 +1982,40 @@ pub fn eliminate_redundant(
     Ok(changed)
 }
 
+/// Whether an expression above `id` could see a row that `id` removes, if no boundary kept it
+/// out.
+///
+/// It cannot if there are only projections above a scan. The scan runs its own filters first and
+/// in order, and passes on only the rows for which each of them is TRUE. A `Filter` node does not
+/// do: two that are merged become one `AND`, which evaluates the second condition even if the
+/// first is NULL.
+fn hides_rows(graph: &PlanGraph, mut id: NodeId) -> bool {
+    loop {
+        match graph.node(id) {
+            RelNode::Project { input, .. } => id = *input,
+            RelNode::Scan { .. } | RelNode::ViewScan { .. } | RelNode::Boundary { .. } => {
+                return false;
+            }
+            RelNode::Values { .. }
+            | RelNode::Empty { .. }
+            | RelNode::TableFunc { .. }
+            | RelNode::Filter { .. }
+            | RelNode::UnionAll { .. }
+            | RelNode::Negate { .. }
+            | RelNode::Join { .. }
+            | RelNode::MultiwayJoin { .. }
+            | RelNode::Aggregate { .. }
+            | RelNode::Distinct { .. }
+            | RelNode::Window { .. }
+            | RelNode::TopK { .. }
+            | RelNode::RecursiveGroup { .. }
+            | RelNode::RecursiveOutput { .. }
+            | RelNode::RecursiveSelfRef { .. }
+            | RelNode::Apply { .. } => return true,
+        }
+    }
+}
+
 fn replace_node_uses(graph: &mut PlanGraph, old: NodeId, new: NodeId) {
     if graph.root == old {
         graph.root = new;
@@ -2006,16 +2030,31 @@ fn replace_node_uses(graph: &mut PlanGraph, old: NodeId, new: NodeId) {
     }
 }
 
-/// Conservative check whether evaluating a predicate cannot raise a runtime error (division by
-/// zero, integer/timestamp overflow, fallible cast, or cross-family comparison error).
+/// Conservative check whether evaluating `expr` as a condition cannot raise a runtime error
+/// (division by zero, integer/timestamp overflow, fallible cast, cross-family comparison, or a
+/// value that is not a Boolean).
 fn is_infallible_pred(expr: &MirExpr, cols: &[ColInfo]) -> bool {
+    let is_bool = match expr {
+        MirExpr::Literal(Value::Null) => true,
+        _ => expr.inferred_type(cols) == Some(DataType::Bool),
+    };
+    is_bool && is_infallible_value(expr, cols)
+}
+
+/// Like [`is_infallible_pred`], for an operand of any type.
+fn is_infallible_value(expr: &MirExpr, cols: &[ColInfo]) -> bool {
+    let comparable = |l: &MirExpr, r: &MirExpr| {
+        matches!(
+            resolve_join_key_pair(l.inferred_type(cols), r.inferred_type(cols)),
+            Comparison::Fixed(_)
+        )
+    };
     match expr {
         MirExpr::Col(_) | MirExpr::Literal(_) | MirExpr::Duration(_) | MirExpr::Param { .. } => {
             true
         }
-        MirExpr::IsNull(e)
-        | MirExpr::IsNotNull(e)
-        | MirExpr::Unary {
+        MirExpr::IsNull(e) | MirExpr::IsNotNull(e) => is_infallible_value(e, cols),
+        MirExpr::Unary {
             op: UnaryOp::Not,
             expr: e,
         } => is_infallible_pred(e, cols),
@@ -2037,31 +2076,30 @@ fn is_infallible_pred(expr: &MirExpr, cols: &[ColInfo]) -> bool {
                 | BinaryOp::IsNotDistinctFrom,
             right,
         } => {
-            is_infallible_pred(left, cols)
-                && is_infallible_pred(right, cols)
-                && matches!(
-                    resolve_join_key_pair(left.inferred_type(cols), right.inferred_type(cols)),
-                    Comparison::Fixed(_)
-                )
+            is_infallible_value(left, cols)
+                && is_infallible_value(right, cols)
+                && comparable(left, right)
         }
         MirExpr::Between {
             expr, low, high, ..
         } => {
-            is_infallible_pred(expr, cols)
-                && is_infallible_pred(low, cols)
-                && is_infallible_pred(high, cols)
-                && matches!(
-                    resolve_join_key_pair(expr.inferred_type(cols), low.inferred_type(cols)),
-                    Comparison::Fixed(_)
-                )
-                && matches!(
-                    resolve_join_key_pair(expr.inferred_type(cols), high.inferred_type(cols)),
-                    Comparison::Fixed(_)
-                )
+            is_infallible_value(expr, cols)
+                && is_infallible_value(low, cols)
+                && is_infallible_value(high, cols)
+                && comparable(expr, low)
+                && comparable(expr, high)
+        }
+        MirExpr::InList { expr, list, .. } => {
+            is_infallible_value(expr, cols)
+                && list.iter().all(|item| match item {
+                    MirExpr::Literal(Value::Null) => true,
+                    MirExpr::Literal(_) => comparable(expr, item),
+                    _ => false,
+                })
         }
         MirExpr::Like { expr, pattern, .. } => {
-            is_infallible_pred(expr, cols)
-                && is_infallible_pred(pattern, cols)
+            is_infallible_value(expr, cols)
+                && is_infallible_value(pattern, cols)
                 && expr.inferred_type(cols) == Some(DataType::VarChar)
                 && pattern.inferred_type(cols) == Some(DataType::VarChar)
         }
@@ -3575,5 +3613,115 @@ mod tests {
             1,
             "unused window order col sc[1] must be pruned"
         );
+    }
+
+    #[test]
+    fn only_conditions_that_cannot_fail_are_infallible() {
+        let mut g = PlanGraph::new();
+        let mut col = |name, ty| MirExpr::Col(g.mint_col(name, ty, true));
+        let int = col("int", DataType::Int64);
+        let text = col("text", DataType::VarChar);
+        let flag = col("flag", DataType::Bool);
+        let at = col("at", DataType::Timestamp);
+        let lit = |v| MirExpr::Literal(v);
+        let bin = |l: &MirExpr, op, r: &MirExpr| MirExpr::Binary {
+            left: Box::new(l.clone()),
+            op,
+            right: Box::new(r.clone()),
+        };
+        let not = |e: &MirExpr| MirExpr::Unary {
+            op: UnaryOp::Not,
+            expr: Box::new(e.clone()),
+        };
+        let is_in = |e: &MirExpr, list: &[MirExpr]| MirExpr::InList {
+            expr: Box::new(e.clone()),
+            list: list.to_vec(),
+            negated: false,
+        };
+        let [one, null, word] = [
+            lit(Value::Int64(1)),
+            lit(Value::Null),
+            lit(Value::VarChar("a".into())),
+        ];
+        let param = MirExpr::Param { index: 1 };
+        let division = bin(&one, BinaryOp::Div, &int);
+
+        for safe in [
+            flag.clone(),
+            null.clone(),
+            not(&flag),
+            bin(&flag, BinaryOp::And, &null),
+            bin(&int, BinaryOp::Lt, &one),
+            is_in(&int, &[one.clone(), lit(Value::Float64(2.5)), null.clone()]),
+            is_in(&text, &[word.clone(), null.clone()]),
+            is_in(&int, &[]),
+            MirExpr::IsNull(Box::new(param.clone())),
+        ] {
+            assert!(is_infallible_pred(&safe, &g.cols), "{safe:?}");
+        }
+        for fallible in [
+            // Not a Boolean, which fails for each row where it is not NULL.
+            int.clone(),
+            param.clone(),
+            not(&text),
+            bin(&flag, BinaryOp::Or, &text),
+            // The comparison can fail, or an operand.
+            bin(&int, BinaryOp::Eq, &word),
+            bin(&int, BinaryOp::Lt, &param),
+            bin(&division, BinaryOp::Lt, &one),
+            is_in(&int, &[one.clone(), word.clone()]),
+            is_in(&at, std::slice::from_ref(&word)),
+            is_in(&int, &[one.clone(), int.clone()]),
+            is_in(&int, std::slice::from_ref(&division)),
+            is_in(&division, std::slice::from_ref(&one)),
+            MirExpr::IsNull(Box::new(division.clone())),
+        ] {
+            assert!(!is_infallible_pred(&fallible, &g.cols), "{fallible:?}");
+        }
+    }
+
+    #[test]
+    fn boundary_stays_unless_a_scan_does_all_the_filtering() {
+        let greater = |c, v| MirExpr::Binary {
+            left: Box::new(MirExpr::Col(c)),
+            op: BinaryOp::Gt,
+            right: Box::new(MirExpr::Literal(Value::Int64(v))),
+        };
+        // Column pruning and removal work through the boundary, `keep` puts a filter inside that
+        // a scan has not taken over.
+        for keep in [false, true] {
+            let mut g = PlanGraph::new();
+            let (scan, c) = make_table_scan(&mut g, 1, "t", 3, true);
+            let mut inner = scan;
+            if keep {
+                inner = g.add_node(RelNode::Filter {
+                    input: scan,
+                    predicates: vec![greater(c[0], 1)],
+                });
+            } else if let RelNode::Scan { pushed_filters, .. } = g.node_mut(scan) {
+                pushed_filters.push(greater(c[0], 1));
+            }
+            let content = g.add_node(RelNode::Project {
+                input: inner,
+                exprs: c.iter().map(|&c| (c, MirExpr::Col(c))).collect(),
+            });
+            let boundary = g.add_node(RelNode::Boundary { input: content });
+            g.root = boundary;
+            g.output_cols = vec![c[1]];
+            validate(&g, false).unwrap();
+
+            assert!(prune_columns(&mut g).unwrap());
+            let RelNode::Scan { cols, .. } = g.node(scan) else {
+                unreachable!()
+            };
+            assert_eq!(cols.len(), 2, "the filter column and the output column");
+
+            eliminate_redundant(&mut g, &StaticStatsProvider::default()).unwrap();
+            validate(&g, false).unwrap();
+            let kept = (g.topological_order().unwrap())
+                .into_iter()
+                .any(|id| matches!(g.node(id), RelNode::Boundary { .. }));
+            assert_eq!(kept, keep);
+        }
     }
 }

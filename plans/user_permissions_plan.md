@@ -19,8 +19,8 @@
 | U8 | M6 | Costs, documentation and release checks | §12, §13 | U6, U7 |
 
 [FRT](../../frt/specs/frt_design_v1.md) needs U1–U5 for its first step. U1 is useful
-on its own, since F-01 breaks correct queries today. Step 1 of U1 can be a separate
-commit. Each phase leaves the full test suite passing and can be one commit.
+on its own and done, see the [results](user_permissions_results.md). Each phase leaves the full test suite
+passing and can be one commit.
 
 **A statement stays refused until the phase that checks it.** After U3, a session with a
 user can only read. U4 adds Z-sets, U5 adds views, U6 adds the rest. No commit in between
@@ -51,8 +51,11 @@ These facts were checked at `dc7b1a1` and shape the steps below.
 
 ## 3. U1 — Conditions run in the right order
 
-1. **F-01.** Give `compact_scan_filters` the columns and keep a comparison in front only
-   if it cannot fail or no other condition was set aside before it, as in the report.
+**Done.** Decisions, measurements and what U3 should know are in the
+[results](user_permissions_results.md).
+
+1. **F-01. Done.** `compact_scan_filters` is removed, so conditions on a table keep their
+   written order, as described in the report.
 2. Let `is_infallible_pred` accept `IN` lists of literals (UP-5).
 3. **F-02.** Add `RelNode::Boundary { input }`. The binder marks a relation, the lowering
    to the plan emits the node. `pushdown_predicates` moves a condition into it only if it
@@ -60,10 +63,11 @@ These facts were checked at `dc7b1a1` and shape the steps below.
    multiway join across it. Column pruning still works.
 4. **Remove needless boundaries** before join ordering. If one contains only filters and
    projections of a single scan, the order within the scan is enough. This keeps index
-   joins and join ordering for tables with rights, which is the normal case.
+   joins and join ordering for tables with rights, which is the normal case. *The scan must
+   have taken over all filters first, see the results.*
 5. Go through every `match` on `RelNode` in `src/sql/opt/`, `src/sql/ir/` and the
    [planner](../src/sql/planner.rs) and note the decision for each.
-6. State in [`docs/SQL.md`](../docs/SQL.md) that ordinary queries have no fixed order
+6. **Done.** State in [`docs/SQL.md`](../docs/SQL.md) that ordinary queries have no fixed order
    across joins and subqueries.
 
 Until U3, only a test switch marks relations. It treats every ordinary view as a boundary.

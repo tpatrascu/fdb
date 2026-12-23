@@ -589,7 +589,7 @@ pub fn compute_meta(graph: &PlanGraph, provider: &dyn TableStatsProvider) -> Res
                 };
                 dbsp_compat[idx] = compat;
             }
-            RelNode::Negate { input } => {
+            RelNode::Negate { input } | RelNode::Boundary { input } => {
                 let in_idx = input.0 as usize;
                 unique_keys[idx] = unique_keys[in_idx].clone();
                 stats[idx] = PlanStats {
@@ -1193,6 +1193,7 @@ pub(crate) fn node_has_non_deterministic_expr(node: &RelNode) -> bool {
         | RelNode::Empty { .. }
         | RelNode::UnionAll { .. }
         | RelNode::Negate { .. }
+        | RelNode::Boundary { .. }
         | RelNode::Distinct { .. }
         | RelNode::RecursiveGroup { .. }
         | RelNode::RecursiveOutput { .. }

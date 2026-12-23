@@ -257,6 +257,9 @@ pub struct BoundRelation {
     pub columns: Vec<ScopeColumn>,
     pub schema_version: Option<u32>,
     pub indexes: Vec<IndexDef>,
+    /// Lower a derived relation below a [`RelNode::Boundary`](crate::sql::ir::RelNode::Boundary),
+    /// because it hides rows from the statement that reads it.
+    pub boundary: bool,
 }
 
 impl BoundRelation {

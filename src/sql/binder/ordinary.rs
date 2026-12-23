@@ -199,11 +199,15 @@ pub(super) fn definition_tokens(
 struct OrdinaryCatalog<'a> {
     db: &'a Database,
     entry: &'a OrdinaryViewEntry,
+    boundaries: bool,
 }
 
 impl RelationCatalog for OrdinaryCatalog<'_> {
     fn ordinary_database(&self) -> Option<&Database> {
         Some(self.db)
+    }
+    fn view_boundaries(&self) -> bool {
+        self.boundaries
     }
     fn relation_view(&self, _: &str) -> Option<RelationView> {
         None
@@ -254,7 +258,7 @@ pub(super) struct ViewExpansion {
 
 /// Bind everything the catalog stores about a view: its query, check option and triggers.
 pub(crate) fn validate_ordinary_view(db: &Database, entry: &OrdinaryViewEntry) -> Result<()> {
-    let bound = expand_view(db, entry, &mut 0, &mut ViewExpansion::default())?;
+    let bound = expand_view(db, entry, false, &mut 0, &mut ViewExpansion::default())?;
     validate_definition(&bound)?;
     let plain = bound.expanded_view.is_some_and(|v| v.plain);
     validate_check_option(db, entry, &bound, plain)?;
@@ -274,9 +278,11 @@ pub(crate) fn validate_trigger(
         .map_err(|e| Error::InvalidSchema(format!("trigger '{}': {e}", trigger.name)))
 }
 
+/// Bind the definition of a view. `boundaries` applies to the views that it reads.
 pub(super) fn expand_view(
     db: &Database,
     entry: &OrdinaryViewEntry,
+    boundaries: bool,
     next_cte_id: &mut u32,
     expansion: &mut ViewExpansion,
 ) -> Result<BoundQuery> {
@@ -286,7 +292,11 @@ pub(super) fn expand_view(
             "ordinary view expansion limit exceeded".into(),
         ));
     }
-    let catalog = OrdinaryCatalog { db, entry };
+    let catalog = OrdinaryCatalog {
+        db,
+        entry,
+        boundaries,
+    };
     let tokens = definition_tokens(&entry.sql_definition, "views")?;
     let limit_all = has_limit_all(&tokens);
     parse_single_statement(

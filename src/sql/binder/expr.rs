@@ -1381,6 +1381,7 @@ pub(super) fn wrap_array_subquery_hir(mut bound_sub: BoundQuery) -> Result<HirEx
         columns: sub_cols,
         schema_version: None,
         indexes: Vec::new(),
+        boundary: false,
     };
     let agg = HirAggregate {
         kind: AggKind::ArrayAgg,

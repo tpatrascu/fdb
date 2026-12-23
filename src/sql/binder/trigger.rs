@@ -384,6 +384,7 @@ fn unnamed_relation(name: &str, offset: usize, width: usize) -> BoundRelation {
         columns: Vec::new(),
         schema_version: None,
         indexes: Vec::new(),
+        boundary: false,
     }
 }
 

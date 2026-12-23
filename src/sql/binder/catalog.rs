@@ -22,6 +22,10 @@ pub(crate) trait RelationCatalog {
     fn ordinary_database(&self) -> Option<&Database> {
         None
     }
+    /// Whether every ordinary view is a boundary (UP-10), see `SqlSession::set_view_boundaries`.
+    fn view_boundaries(&self) -> bool {
+        false
+    }
 }
 
 impl RelationCatalog for Database {
@@ -39,6 +43,9 @@ impl RelationCatalog for Database {
 impl RelationCatalog for SessionCatalog<'_> {
     fn ordinary_database(&self) -> Option<&Database> {
         Some(self.db)
+    }
+    fn view_boundaries(&self) -> bool {
+        self.view_boundaries
     }
     fn relation_table(&self, name: &str) -> Result<Option<RelationTable>> {
         let Ok(table_id) = self.table_id(name) else {

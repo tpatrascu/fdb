@@ -242,6 +242,7 @@ fn node_tag(node: &RelNode) -> Option<u8> {
         RelNode::RecursiveSelfRef { .. } => 14,
         RelNode::TableFunc { .. } => 15,
         RelNode::RecursiveOutput { .. } => 16,
+        RelNode::Boundary { .. } => 17,
         RelNode::Apply { .. } | RelNode::MultiwayJoin { .. } => return None,
     })
 }
@@ -680,7 +681,7 @@ impl LayoutEncoder<'_> {
                 }
                 self.cols(output_cols);
             }
-            RelNode::Negate { input } => {
+            RelNode::Negate { input } | RelNode::Boundary { input } => {
                 self.input(*input);
             }
             RelNode::Join {
@@ -1017,6 +1018,7 @@ mod tests {
                 output_cols: Vec::new(),
             },
             RelNode::Negate { input: n },
+            RelNode::Boundary { input: n },
             RelNode::Join {
                 left: n,
                 right: n,

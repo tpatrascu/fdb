@@ -141,6 +141,7 @@ fn defined_cols(node: &RelNode) -> Vec<ColId> {
             .collect(),
         RelNode::Filter { .. }
         | RelNode::Negate { .. }
+        | RelNode::Boundary { .. }
         | RelNode::MultiwayJoin { .. }
         | RelNode::Distinct { .. }
         | RelNode::TopK { .. } => Vec::new(),
@@ -255,6 +256,9 @@ fn clone_node(
             output_cols: output_cols.iter().map(|&c| map_col(c)).collect(),
         },
         RelNode::Negate { input } => RelNode::Negate {
+            input: node_map[input],
+        },
+        RelNode::Boundary { input } => RelNode::Boundary {
             input: node_map[input],
         },
         RelNode::MultiwayJoin {

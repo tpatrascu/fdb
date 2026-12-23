@@ -435,6 +435,7 @@ fn execute_plan_inner(
         db,
         temp: temp.map(Arc::as_ref),
         multiway_join: settings.multiway_join(),
+        view_boundaries: false,
     };
     *last_stats = ExecutionStats::default();
     if !matches!(plan, PhysicalPlan::RollbackTxn)

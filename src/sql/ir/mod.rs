@@ -1182,6 +1182,15 @@ pub enum RelNode {
     Negate {
         input: NodeId,
     },
+    /// Rows bound with rights of their own. Returns `input` unchanged. An expression from
+    /// outside that can fail runs only on rows that come out, because its error would reveal
+    /// a row that the content removes. Predicates that cannot fail may move in, and nothing
+    /// else crosses it: no join order, subquery or multiway join.
+    /// `opt::rewrite::eliminate_redundant` removes it once the order of the filters inside a
+    /// scan is enough.
+    Boundary {
+        input: NodeId,
+    },
 
     // --- Bilinear ---
     Join {
@@ -1268,6 +1277,7 @@ impl RelNode {
             RelNode::Filter { input, .. }
             | RelNode::Project { input, .. }
             | RelNode::Negate { input }
+            | RelNode::Boundary { input }
             | RelNode::Aggregate { input, .. }
             | RelNode::Distinct { input }
             | RelNode::Window { input, .. }
@@ -1301,6 +1311,7 @@ impl RelNode {
             RelNode::Filter { input, .. }
             | RelNode::Project { input, .. }
             | RelNode::Negate { input }
+            | RelNode::Boundary { input }
             | RelNode::Aggregate { input, .. }
             | RelNode::Distinct { input }
             | RelNode::Window { input, .. }
@@ -1561,6 +1572,7 @@ impl PlanGraph {
                 }
                 RelNode::Filter { input, .. }
                 | RelNode::Negate { input }
+                | RelNode::Boundary { input }
                 | RelNode::Distinct { input }
                 | RelNode::TopK { input, .. } => schemas[input.0 as usize].clone(),
                 RelNode::Project { exprs, .. } => exprs.iter().map(|(c, _)| *c).collect(),
@@ -1653,6 +1665,7 @@ impl PlanGraph {
                 RelNode::Filter { input, .. }
                 | RelNode::Project { input, .. }
                 | RelNode::Negate { input }
+                | RelNode::Boundary { input }
                 | RelNode::Aggregate { input, .. }
                 | RelNode::Distinct { input }
                 | RelNode::Window { input, .. }
@@ -1921,6 +1934,10 @@ impl PlanGraph {
             }
             RelNode::Negate { input } => {
                 let _ = writeln!(out, "{pad}{id}: Negate [{rc_str}{est_str}]");
+                self.fmt_node(out, *input, indent + 1, meta, ref_counts, printed_shared);
+            }
+            RelNode::Boundary { input } => {
+                let _ = writeln!(out, "{pad}{id}: Boundary [{rc_str}{est_str}]");
                 self.fmt_node(out, *input, indent + 1, meta, ref_counts, printed_shared);
             }
             RelNode::Join {

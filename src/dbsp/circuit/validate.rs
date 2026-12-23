@@ -168,7 +168,10 @@ pub fn validate_dbsp_plan<C: CircuitCatalog + ?Sized>(
                     }
                 }
             }
-            RelNode::Empty { .. } | RelNode::Negate { .. } | RelNode::Distinct { .. } => {}
+            RelNode::Empty { .. }
+            | RelNode::Negate { .. }
+            | RelNode::Boundary { .. }
+            | RelNode::Distinct { .. } => {}
             RelNode::TableFunc { args, .. } => {
                 for arg in args {
                     mir_expr_reject_params(arg)?;

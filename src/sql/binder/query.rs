@@ -1610,6 +1610,7 @@ fn bind_output_only_order_by(
             .collect(),
         schema_version: None,
         indexes: Vec::new(),
+        boundary: false,
     };
     let out_scope = Scope::from_single(&synthetic_rel);
     let mut order_by = Vec::with_capacity(order_by_asts.len());

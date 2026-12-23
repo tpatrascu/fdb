@@ -3882,3 +3882,540 @@ fn eng6_recursive_cardinality_uses_domain_bounds_and_fanout() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn scan_filters_keep_their_order_for_any_number_of_conditions() {
+    let dir = temp_dir("filter_order");
+    {
+        let db = Arc::new(Database::open(&dir, DbConfig::default()).unwrap());
+        let mut s = SqlSession::new(Arc::clone(&db));
+        s.execute(
+            "CREATE TABLE n (id BIGINT PRIMARY KEY, x BIGINT NOT NULL, y BIGINT NOT NULL, \
+             empty BOOLEAN NOT NULL, tag VARCHAR NOT NULL, usable BOOLEAN)",
+        )
+        .unwrap();
+        s.execute(
+            "INSERT INTO n VALUES (1, 0, 1, TRUE, 'no', NULL), (2, 5, 1, FALSE, 'yes', TRUE)",
+        )
+        .unwrap();
+
+        let only_2 = vec![vec![Value::Int64(2)]];
+        let mut next_id = 10;
+        for (g, guard) in ["NOT empty", "x <> 0", "tag LIKE 'y%'", "tag <> 'no'"]
+            .into_iter()
+            .enumerate()
+        {
+            s.execute(&format!(
+                "CREATE VIEW guarded_{g} AS SELECT id, x, y FROM n WHERE {guard}"
+            ))
+            .unwrap();
+            for extra in [0, 14, 15, 40] {
+                let more: String = (0..extra)
+                    .map(|i| format!(" AND y < {}", 1001 + i))
+                    .collect();
+                let case = format!("guard `{guard}` with {extra} more conditions");
+
+                for fallible in ["10 / x > 1", "10 / x <> 7"] {
+                    for filter in [
+                        format!("{guard} AND {fallible}{more}"),
+                        format!("y > 0{more} AND {guard} AND {fallible}"),
+                    ] {
+                        let sql = format!("SELECT id FROM n WHERE {filter}");
+                        assert_eq!(assert_opt_equiv(&mut s, &sql, false), only_2, "{case}");
+                    }
+                    let sql = format!("SELECT id FROM guarded_{g} WHERE {fallible}{more}");
+                    assert_eq!(assert_opt_equiv(&mut s, &sql, false), only_2, "{case}");
+                }
+
+                // The same conditions protect creating a materialized view and later writes.
+                s.execute(&format!(
+                    "CREATE MATERIALIZED VIEW mv AS SELECT id FROM n \
+                     WHERE {guard} AND 10 / x > 1{more}"
+                ))
+                .unwrap_or_else(|e| panic!("creating a view failed for {case}: {e}"));
+                s.execute(&format!(
+                    "INSERT INTO n VALUES ({next_id}, 0, 1, TRUE, 'no', NULL)"
+                ))
+                .unwrap_or_else(|e| panic!("INSERT failed for {case}: {e}"));
+                next_id += 1;
+                assert_eq!(
+                    query_rows(s.execute("SELECT id FROM mv").unwrap()),
+                    only_2,
+                    "{case}"
+                );
+                s.execute("DROP MATERIALIZED VIEW mv").unwrap();
+            }
+        }
+
+        // A guard that is NULL removes the row before the next condition, however many follow.
+        for extra in [0, 14, 15, 40] {
+            let more: String = (0..extra)
+                .map(|i| format!(" AND y <> {}", 1001 + i))
+                .collect();
+            let sql = format!("SELECT id FROM n WHERE usable AND 10 / x <> 7{more}");
+            assert_eq!(query_rows(s.execute(&sql).unwrap()), only_2, "{extra} more");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn index_lookup_is_found_among_many_conditions() {
+    let dir = temp_dir("filter_order_index");
+    {
+        let db = Arc::new(Database::open(&dir, DbConfig::default()).unwrap());
+        let mut s = SqlSession::new(Arc::clone(&db));
+        s.execute("CREATE TABLE n (id BIGINT PRIMARY KEY, y BIGINT NOT NULL, empty BOOLEAN)")
+            .unwrap();
+        s.execute("INSERT INTO n SELECT i, i, FALSE FROM generate_series(1, 5000) AS g(i)")
+            .unwrap();
+        let more: String = (0..40).map(|i| format!(" AND y < {}", 9001 + i)).collect();
+        let filter = format!("NOT empty{more} AND id = ");
+
+        let plan = query_rows(
+            s.execute(&format!("EXPLAIN SELECT y FROM n WHERE {filter}7"))
+                .unwrap(),
+        );
+        assert!(format!("{plan:?}").contains("IndexScan"), "{plan:?}");
+
+        let stmt = s
+            .prepare(&format!("SELECT y FROM n WHERE {filter}$1"))
+            .unwrap();
+        let rows = query_rows(s.execute_prepared(&stmt, &[Value::Int64(7)]).unwrap());
+        assert_eq!(rows, vec![vec![Value::Int64(7)]]);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Views on `tasks` for which only the rows 1 and 2 are visible. The hidden rows have the price
+/// 777, and no row has the price 778.
+const HIDING_VIEWS: &[(&str, &str)] = &[
+    (
+        "exists",
+        "SELECT id, price, at FROM tasks t WHERE EXISTS \
+         (SELECT 1 FROM members m WHERE m.space = t.space AND m.person = 'ana')",
+    ),
+    (
+        "in_list",
+        "SELECT id, price, at FROM tasks WHERE space IN \
+         (SELECT space FROM members WHERE person = 'ana')",
+    ),
+    (
+        "not_exists",
+        "SELECT id, price, at FROM tasks t WHERE NOT EXISTS \
+         (SELECT 1 FROM members m WHERE m.space = t.space AND m.person = 'bob')",
+    ),
+    (
+        "not_in",
+        "SELECT id, price, at FROM tasks WHERE space NOT IN \
+         (SELECT space FROM members WHERE person = 'bob')",
+    ),
+    (
+        "joined",
+        "SELECT t.id, t.price, t.at FROM tasks t JOIN members m \
+         ON m.space = t.space WHERE m.person = 'ana'",
+    ),
+    (
+        "left_joined",
+        "SELECT t.id, t.price, t.at FROM tasks t LEFT JOIN members m \
+         ON m.space = t.space AND m.person = 'ana' WHERE m.person IS NOT NULL",
+    ),
+    (
+        "grouped",
+        "SELECT MIN(id) AS id, price, MIN(at) AS at FROM tasks \
+         GROUP BY price HAVING MAX(space) = 1",
+    ),
+    ("on_view", "SELECT id, price, at FROM joined WHERE id > 0"),
+    (
+        "counted",
+        "SELECT id, price, at FROM tasks t WHERE \
+         (SELECT COUNT(*) FROM members m WHERE m.space = t.space AND m.person = 'ana') > 0",
+    ),
+    (
+        "compared",
+        "SELECT id, price, at FROM tasks WHERE space = 1",
+    ),
+    (
+        "negated",
+        "SELECT id, price, at FROM tasks WHERE NOT archived",
+    ),
+    ("null_guard", "SELECT id, price, at FROM tasks WHERE usable"),
+    (
+        "null_guard_computed",
+        "SELECT id, price, at FROM (SELECT id, price, at, \
+         CASE WHEN space = 1 THEN TRUE END AS mine FROM tasks) t WHERE mine",
+    ),
+    (
+        "filtered_groups",
+        "SELECT MIN(id) AS id, price, MIN(at) AS at FROM tasks WHERE usable GROUP BY price",
+    ),
+    (
+        "filtered_union",
+        "SELECT id, price, at FROM tasks WHERE usable AND id = 1 \
+         UNION ALL SELECT id, price, at FROM tasks WHERE usable AND id <> 1",
+    ),
+    (
+        "except",
+        "SELECT id, price, at FROM tasks EXCEPT SELECT id, price, at FROM tasks WHERE space = 2",
+    ),
+    (
+        "distinct_rows",
+        "SELECT DISTINCT t.id, t.price, t.at FROM tasks t JOIN members m \
+         ON m.space = t.space AND m.person = 'ana'",
+    ),
+    (
+        "windowed",
+        "SELECT id, price, at FROM (SELECT id, price, at, \
+         MAX(space) OVER (PARTITION BY price) AS space FROM tasks) t WHERE space = 1",
+    ),
+    (
+        "first_two",
+        "SELECT id, price, at FROM tasks ORDER BY id LIMIT 2",
+    ),
+];
+
+/// Every place where a query on `{v}` can put a condition `{c}` or a value `{e}` that divides by
+/// `price - {n}`. `{more}` is a list of further conditions.
+const PROBES: &[&str] = &[
+    "SELECT id FROM {v} v WHERE {c}{more}",
+    "SELECT id FROM {v} v WHERE id > 0{more} AND {c}",
+    "SELECT id, {e} FROM {v} v WHERE id > 0{more}",
+    "SELECT id FROM {v} v WHERE id > 0{more} ORDER BY {e}, id",
+    "SELECT id FROM (SELECT id, {e} AS x FROM {v} v) s WHERE x > -1000 AND id > 0",
+    "SELECT SUM({e}) FROM {v} v WHERE id > 0{more}",
+    "SELECT COUNT(*) FILTER (WHERE {c}) FROM {v} v WHERE id > 0{more}",
+    "SELECT {e}, COUNT(*) FROM {v} v WHERE id > 0{more} GROUP BY {e}",
+    "SELECT id FROM {v} v GROUP BY id, price HAVING {c}{more}",
+    "SELECT price FROM {v} v GROUP BY price HAVING MIN(1 / (v.price - {n})) > -1000{more}",
+    "SELECT id, RANK() OVER (ORDER BY {e}) FROM {v} v WHERE id > 0{more}",
+    "WITH w AS (SELECT * FROM {v}) SELECT v.id FROM w v JOIN w x ON x.id = v.id WHERE {c}{more}",
+    "SELECT id FROM {v} v WHERE {c}{more} UNION ALL SELECT id FROM {v} v WHERE NOT {c}",
+    // Hash and index nested-loop joins, `others` has an index on `k`.
+    "SELECT v.id, o.k FROM {v} v JOIN others o ON o.k = v.id AND {c}{more}",
+    "SELECT v.id, o.k FROM others o JOIN {v} v ON o.k = v.id AND {c}{more}",
+    "SELECT v.id, o.k FROM {v} v JOIN others o ON o.k = v.id WHERE {c}{more}",
+    "SELECT v.id, o.n FROM {v} v JOIN others o ON o.n = {e}",
+    "SELECT v.id, o.n FROM others o JOIN {v} v ON o.n = v.id AND o.n + {e} > 0{more}",
+    "SELECT v.id, o.k FROM {v} v LEFT JOIN others o ON o.k = v.id AND {c}{more}",
+    "SELECT v.id, o.k FROM others o LEFT JOIN {v} v ON o.k = v.id AND {c}{more}",
+    "SELECT v.id, o.k FROM {v} v RIGHT JOIN others o ON o.k = v.id AND {c}{more}",
+    "SELECT v.id, o.n FROM {v} v FULL JOIN others o ON o.n = v.id AND {c}{more}",
+    "SELECT v.id, o.n FROM others o FULL JOIN {v} v ON o.n = v.id AND {c}{more}",
+    // Nested-loop joins.
+    "SELECT v.id, o.k FROM {v} v JOIN others o ON o.k <> v.id AND {c}{more}",
+    "SELECT v.id, o.k FROM others o JOIN {v} v ON o.k <> v.id AND {c}{more}",
+    "SELECT v.id, o.k FROM {v} v CROSS JOIN others o WHERE o.k + {e} > 0{more}",
+    // Semi, anti, mark and single joins.
+    "SELECT k FROM others o WHERE EXISTS (SELECT 1 FROM {v} v WHERE v.id = o.k AND {c}{more})",
+    "SELECT k FROM others o WHERE NOT EXISTS (SELECT 1 FROM {v} v WHERE v.id = o.k AND {c}{more})",
+    "SELECT k FROM others o WHERE k IN (SELECT id FROM {v} v WHERE {c}{more})",
+    "SELECT k FROM others o WHERE k NOT IN (SELECT id FROM {v} v WHERE {c}{more})",
+    "SELECT k, k IN (SELECT {e} FROM {v} v) FROM others o",
+    "SELECT k, (SELECT {e} FROM {v} v WHERE v.id = o.k) FROM others o",
+    "SELECT id FROM {v} v WHERE EXISTS (SELECT 1 FROM others o WHERE o.k = v.id AND {c}){more}",
+    "SELECT v.id, s.x FROM {v} v, LATERAL (SELECT o.n + {e} AS x FROM others o WHERE o.k = v.id) s",
+    // Temporal joins.
+    "SELECT v.id, o.k FROM {v} v JOIN others o \
+     ON o.at BETWEEN v.at - INTERVAL '1' SECOND AND v.at + INTERVAL '1' SECOND AND {c}{more}",
+    "SELECT v.id, o.k FROM others o JOIN {v} v \
+     ON v.at BETWEEN o.at - INTERVAL '1' SECOND AND o.at + INTERVAL '1' SECOND AND {c}{more}",
+    "SELECT v.id, o.k FROM {v} v ASOF JOIN others o MATCH_CONDITION (v.at >= o.at) WHERE {c}{more}",
+    "SELECT v.id, o.k FROM others o ASOF JOIN {v} v MATCH_CONDITION (o.at >= v.at) \
+     WHERE o.k > 0 AND COALESCE({e}, 0) > -1000",
+    // Multiway joins over a cycle.
+    "SELECT v.id, a.k, b.k FROM {v} v, others a, others b \
+     WHERE v.id = a.k AND a.n = b.n AND b.k = v.id AND a.n = v.id AND {c}{more}",
+    "SELECT a.k, v.id, x.id FROM others a, {v} v, {v} x \
+     WHERE a.k = v.id AND v.price = x.price AND x.id = a.n AND {c}{more}",
+];
+
+fn hiding_session(tag: &str) -> (PathBuf, SqlSession) {
+    let dir = temp_dir(tag);
+    let db = Arc::new(Database::open(&dir, DbConfig::default()).unwrap());
+    let mut s = SqlSession::new(db);
+    for sql in [
+        "CREATE TABLE members (space BIGINT, person VARCHAR, PRIMARY KEY (space, person))",
+        "CREATE TABLE tasks (space BIGINT NOT NULL, id BIGINT PRIMARY KEY, \
+         price BIGINT NOT NULL, archived BOOLEAN NOT NULL, usable BOOLEAN, note VARCHAR, \
+         at TIMESTAMP NOT NULL)",
+        "CREATE TABLE others (k BIGINT PRIMARY KEY, n BIGINT, at TIMESTAMP NOT NULL)",
+        "INSERT INTO members VALUES (1, 'ana'), (2, 'bob')",
+        "INSERT INTO tasks VALUES \
+         (1, 1, 50, FALSE, TRUE, NULL, TIMESTAMP '2026-01-01 00:00:01'), \
+         (1, 2, 10, FALSE, TRUE, NULL, TIMESTAMP '2026-01-01 00:00:02'), \
+         (2, 3, 777, TRUE, NULL, 'x', TIMESTAMP '2026-01-01 00:00:03'), \
+         (2, 4, 777, TRUE, NULL, 'x', TIMESTAMP '2026-01-01 00:00:04')",
+        "INSERT INTO others SELECT i, i, TIMESTAMP '2026-01-01 00:00:03' \
+         FROM generate_series(1, 6) AS g(i)",
+        "SET multiway_join = on",
+    ] {
+        s.execute(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+    for (name, definition) in HIDING_VIEWS {
+        s.execute(&format!("CREATE VIEW {name} AS {definition}"))
+            .unwrap_or_else(|e| panic!("{name}: {e}"));
+    }
+    s.set_view_boundaries(true);
+    (dir, s)
+}
+
+/// Fill in a probe that divides by `price - n`.
+fn probe_sql(probe: &str, view: &str, n: i64, extra: usize) -> String {
+    let more: String = (0..extra)
+        .map(|i| format!(" AND v.price < {}", 10_001 + i))
+        .collect();
+    probe
+        .replace("{more}", &more)
+        .replace("{c}", "1 / (v.price - {n}) >= -1000")
+        .replace("{e}", "(1 / (v.price - {n}))")
+        .replace("{n}", &n.to_string())
+        .replace("{v}", view)
+}
+
+/// A value that exists only in hidden rows must have the same effect as one that does not exist.
+fn assert_probes_reveal_nothing(extra: usize) {
+    let (dir, mut s) = hiding_session(&format!("hiding_{extra}"));
+    let mut plans = String::new();
+    let mut problems = Vec::new();
+    for (view, _) in HIDING_VIEWS {
+        for probe in PROBES {
+            let mut run = |n| -> Vec<Result<Vec<Vec<OrdValue>>, String>> {
+                let sql = probe_sql(probe, view, n, extra);
+                [s.prepare(&sql), s.prepare_unoptimized(&sql)]
+                    .into_iter()
+                    .map(|stmt| {
+                        let rows = stmt.and_then(|stmt| s.execute_prepared(&stmt, &[]));
+                        rows.map(|rows| canonicalize_rows(&query_rows(rows), false))
+                            .map_err(|e| e.to_string())
+                    })
+                    .collect()
+            };
+            let absent = run(778);
+            let hidden = run(777);
+            if absent[0].is_err() || absent[0] != absent[1] || hidden != absent {
+                problems.push(format!(
+                    "view {view}, probe `{probe}`:\n absent {absent:?}\n hidden {hidden:?}"
+                ));
+            }
+            let sql = probe_sql(probe, view, 777, extra);
+            plans += &format!("{:?}", s.execute(&format!("EXPLAIN {sql}")));
+        }
+    }
+    assert!(
+        problems.is_empty(),
+        "{} problems with {extra} more conditions:\n{}",
+        problems.len(),
+        problems.join("\n")
+    );
+    for join in [
+        "HashJoin [",
+        "NestedLoopJoin",
+        "IndexNestedLoopJoin [Inner",
+        "IndexNestedLoopJoin [Semi",
+        "IndexNestedLoopJoin [Anti",
+        "TemporalJoinProbe [",
+        "MultiwayJoin [",
+    ] {
+        assert!(plans.contains(join), "no probe runs a {join}");
+    }
+    drop(s);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn view_boundary_hides_rows_from_conditions() {
+    assert_probes_reveal_nothing(0);
+}
+
+#[test]
+fn view_boundary_hides_rows_with_14_more_conditions() {
+    assert_probes_reveal_nothing(14);
+}
+
+#[test]
+fn view_boundary_hides_rows_with_15_more_conditions() {
+    assert_probes_reveal_nothing(15);
+}
+
+#[test]
+fn view_boundary_hides_rows_with_40_more_conditions() {
+    assert_probes_reveal_nothing(40);
+}
+
+/// The condition can also belong to a view that reads the view hiding the rows.
+#[test]
+fn view_boundary_hides_rows_from_other_views() {
+    let (dir, mut s) = hiding_session("hiding_nested");
+    for (view, _) in HIDING_VIEWS {
+        let mut run = |n| {
+            s.execute(&format!(
+                "CREATE VIEW outer_{n} AS SELECT id FROM {view} WHERE 1 / (price - {n}) >= -1000"
+            ))
+            .unwrap();
+            let sql = format!("SELECT id FROM outer_{n}");
+            let rows = [s.prepare(&sql), s.prepare_unoptimized(&sql)].map(|stmt| {
+                let rows = s.execute_prepared(&stmt.unwrap(), &[]);
+                let rows = rows.unwrap_or_else(|e| panic!("{view} with {n}: {e}"));
+                canonicalize_rows(&query_rows(rows), false)
+            });
+            s.execute(&format!("DROP VIEW outer_{n}")).unwrap();
+            rows
+        };
+        assert_eq!(run(777), run(778), "{view}");
+    }
+    drop(s);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn view_boundary_admits_only_conditions_that_cannot_fail() {
+    let (dir, mut s) = hiding_session("hiding_pushdown");
+    s.execute(
+        "CREATE VIEW notes AS SELECT t.id, t.price, t.note FROM tasks t \
+         JOIN members m ON m.space = t.space WHERE m.person = 'ana'",
+    )
+    .unwrap();
+
+    for (condition, moves_in) in [
+        ("price < 40", true),
+        ("price IN (10, 40)", true),
+        ("price NOT IN (10, NULL)", true),
+        ("note LIKE 'a%' OR price BETWEEN 1 AND 20", true),
+        ("price * 2 < 40", false),
+        ("price IN (10, 1 / (id - 1))", false),
+        ("price IN (10, id)", false),
+        ("NOT (price < 40 AND 1 / id = 1)", false),
+    ] {
+        let plan = explain_logical(&mut s, &format!("SELECT id FROM notes WHERE {condition}"));
+        let (outside, _) = plan.split_once("Boundary [").expect("a boundary");
+        assert_eq!(
+            !outside.contains("Filter ["),
+            moves_in,
+            "`{condition}`:\n{plan}"
+        );
+    }
+
+    // The conditions that can move do so, even if one that cannot stands before them.
+    let plan = explain_logical(
+        &mut s,
+        "SELECT id FROM notes WHERE 1 / (price - 777) > -5 AND price < 40",
+    );
+    let (outside, inside) = plan.split_once("Boundary [").unwrap();
+    assert!(
+        outside.contains("777") && !outside.contains("< 40"),
+        "{plan}"
+    );
+    assert!(inside.contains("< 40") && !inside.contains("777"), "{plan}");
+
+    // A text that is used as a condition fails where it is not NULL, which only hidden rows are.
+    let text = s.execute("SELECT id FROM notes WHERE id > 0 AND note");
+    assert!(query_rows(text.unwrap()).is_empty());
+    let stmt = s
+        .prepare("SELECT id FROM notes WHERE note IS NULL AND price < $1 ORDER BY id")
+        .unwrap();
+    assert_eq!(
+        query_rows(s.execute_prepared(&stmt, &[Value::Int64(40)]).unwrap()),
+        [[Value::Int64(2)]]
+    );
+    drop(s);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn view_boundary_over_a_filtered_table_does_not_change_the_plan() {
+    let dir = temp_dir("plain_boundary");
+    {
+        let db = Arc::new(Database::open(&dir, DbConfig::default()).unwrap());
+        let mut s = SqlSession::new(db);
+        for sql in [
+            "CREATE TABLE users (id BIGINT PRIMARY KEY, space BIGINT NOT NULL, name VARCHAR)",
+            "CREATE TABLE orders (id BIGINT PRIMARY KEY, uid BIGINT NOT NULL, \
+             space BIGINT NOT NULL, price BIGINT NOT NULL, open BOOLEAN)",
+            "CREATE TABLE items (id BIGINT PRIMARY KEY, oid BIGINT NOT NULL, \
+             space BIGINT NOT NULL, n BIGINT NOT NULL)",
+            "CREATE INDEX orders_uid ON orders (uid)",
+            "CREATE INDEX items_oid ON items (oid)",
+            "INSERT INTO users SELECT i, i % 4, 'u' FROM generate_series(1, 500) AS g(i)",
+            "INSERT INTO orders SELECT i, i % 500, i % 4, i % 97, i % 3 = 0 \
+             FROM generate_series(1, 3000) AS g(i)",
+            "INSERT INTO items SELECT i, i % 3000, i % 4, i % 7 \
+             FROM generate_series(1, 6000) AS g(i)",
+            "CREATE VIEW v_users AS SELECT id, name, space FROM users WHERE space = 1",
+            "CREATE VIEW v_orders AS SELECT * FROM orders WHERE open AND space = 1",
+            "CREATE VIEW v_items AS SELECT * FROM items WHERE space IN (1, 2) AND n <> 3",
+            "CREATE VIEW v_all AS SELECT id AS oid, price FROM orders",
+            "CREATE VIEW v_some AS SELECT price, uid FROM orders WHERE open",
+            "CREATE VIEW v_nested AS SELECT uid, id, price + 1 AS more FROM v_orders \
+             WHERE price > 5",
+            "CREATE VIEW v_deep AS SELECT uid AS who, id FROM v_nested WHERE id > 10",
+        ] {
+            s.execute(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+        }
+        for (sql, plan_has) in [
+            (
+                "SELECT u.name, o.* FROM v_users u LEFT JOIN v_orders o ON o.uid = u.id \
+                 WHERE u.id = 5",
+                "IndexNestedLoopJoin",
+            ),
+            (
+                "SELECT i.*, o.price FROM v_orders o LEFT JOIN v_items i ON i.oid = o.id \
+                 AND 100 / (i.n + 1) > 2 WHERE o.uid = 9",
+                "IndexNestedLoopJoin",
+            ),
+            (
+                "SELECT COUNT(*) FROM v_items i, v_users u, v_orders o \
+                 WHERE i.oid = o.id AND o.uid = u.id AND 10 / u.id >= 0",
+                "Join",
+            ),
+            (
+                "SELECT d.id, a.price FROM v_deep d JOIN v_all a ON a.oid = d.id WHERE d.who = 9",
+                "Join",
+            ),
+            (
+                "SELECT more FROM v_nested WHERE uid = 7 AND 1 / id >= 0",
+                "IndexScan",
+            ),
+            // A `Project` above the scan rules out an index join, with and without a boundary.
+            (
+                "SELECT o.price, u.name FROM v_some o JOIN v_users u ON o.uid = u.id",
+                "Join",
+            ),
+            ("SELECT id FROM v_items WHERE id = 7", "IndexScan"),
+            ("SELECT oid FROM v_all ORDER BY oid LIMIT 3", "limit"),
+            (
+                "SELECT id FROM v_users u WHERE EXISTS \
+                 (SELECT 1 FROM v_orders o WHERE o.uid = u.id AND o.price > 3)",
+                "Join",
+            ),
+            (
+                "SELECT a.price FROM v_all a WHERE a.price > \
+                 (SELECT AVG(price) FROM v_orders o WHERE o.id = a.oid)",
+                "Join",
+            ),
+        ] {
+            let mut rows = Vec::new();
+            let mut plans = Vec::new();
+            for on in [false, true] {
+                s.set_view_boundaries(on);
+                let explain = s.prepare(&format!("EXPLAIN {sql}")).unwrap();
+                plans.push(query_rows(s.execute_prepared(&explain, &[]).unwrap()));
+                assert!(!explain_logical(&mut s, sql).contains("Boundary"), "{sql}");
+                rows.push(query_rows(s.execute(sql).unwrap()));
+            }
+            assert_eq!(plans[0], plans[1], "{sql}");
+            assert!(
+                format!("{:?}", plans[1])
+                    .to_lowercase()
+                    .contains(&plan_has.to_lowercase()),
+                "{sql}: {:?}",
+                plans[1]
+            );
+            assert_eq!(
+                canonicalize_rows(&rows[0], false),
+                canonicalize_rows(&rows[1], false),
+                "{sql}"
+            );
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

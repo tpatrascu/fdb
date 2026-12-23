@@ -484,7 +484,7 @@ fn validate_scope(
                 work.push((ch, enclosing_corr.clone(), active.clone()));
             }
         }
-        RelNode::Negate { input } | RelNode::Distinct { input } => {
+        RelNode::Negate { input } | RelNode::Boundary { input } | RelNode::Distinct { input } => {
             work.push((*input, enclosing_corr.clone(), active.clone()));
         }
         RelNode::MultiwayJoin {

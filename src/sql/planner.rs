@@ -1159,6 +1159,7 @@ pub(crate) fn strict_leaf_nodes(graph: &PlanGraph, root: NodeId) -> BTreeSet<Nod
             | RelNode::Distinct { input }
             | RelNode::TopK { input, .. }
             | RelNode::Window { input, .. }
+            | RelNode::Boundary { input }
             | RelNode::Negate { input } => stack.push(*input),
             RelNode::TableFunc {
                 input: Some(inp), ..
@@ -1933,6 +1934,9 @@ impl<'a> PhysicalLowerer<'a> {
                 stage.ops.push(OpDesc::Negate);
                 Ok((stage, in_cols))
             }
+            // The operators of the content run before those above, and nothing in the physical
+            // plan moves an expression down again.
+            RelNode::Boundary { input } => self.lower_node(*input, limit_hint),
             RelNode::UnionAll {
                 inputs,
                 output_cols,
@@ -2801,7 +2805,7 @@ impl<'a> PhysicalLowerer<'a> {
                 return None;
             }
             match self.graph.node(id) {
-                RelNode::Project { input, .. } => id = *input,
+                RelNode::Project { input, .. } | RelNode::Boundary { input } => id = *input,
                 RelNode::RecursiveOutput { group, .. } => {
                     let RelNode::RecursiveGroup { members } = self.graph.node(*group) else {
                         return None;
@@ -2823,7 +2827,9 @@ impl<'a> PhysicalLowerer<'a> {
         }
         match self.graph.node(id) {
             RelNode::Scan { .. } => true,
-            RelNode::Project { input, .. } => self.can_push_limit_hint(*input),
+            RelNode::Project { input, .. } | RelNode::Boundary { input } => {
+                self.can_push_limit_hint(*input)
+            }
             _ => false,
         }
     }
@@ -2856,6 +2862,7 @@ impl<'a> PhysicalLowerer<'a> {
             // Row-count preserving: inherit the input's selectivity.
             RelNode::Project { input, .. }
             | RelNode::Window { input, .. }
+            | RelNode::Boundary { input }
             | RelNode::Negate { input } => self.node_is_filtered_or_selective(*input),
             // Inherently row-reducing: one output row per group / per distinct key,
             // however unselective the input was.

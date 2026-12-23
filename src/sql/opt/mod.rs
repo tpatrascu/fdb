@@ -8,8 +8,8 @@ pub mod stats;
 pub mod wcoj;
 
 use crate::error::Result;
-use crate::sql::ir::PlanGraph;
 use crate::sql::ir::validate::validate;
+use crate::sql::ir::{PlanGraph, RelNode};
 use crate::sql::opt::stats::TableStatsProvider;
 
 #[derive(Debug, Clone)]
@@ -63,8 +63,12 @@ pub fn optimize_with_config(
         validate(&graph, false)?;
     }
 
-    // Phase 2: Fixed-point logical rewrites
-    for _ in 0..cfg.max_rewrite_rounds {
+    // Phase 2: Fixed-point logical rewrites. Nested boundaries disappear from the inside out,
+    // each after its filters have reached the scan, which can take two rounds.
+    let boundaries = (graph.nodes.iter())
+        .filter(|n| matches!(n, RelNode::Boundary { .. }))
+        .count();
+    for _ in 0..cfg.max_rewrite_rounds + 2 * boundaries {
         let mut changed = false;
         if rewrite::simplify_exprs(&mut graph) {
             changed = true;

@@ -1457,6 +1457,7 @@ pub(crate) fn bind_cdc_predicate(
                 .collect(),
             schema_version: Some(schema.version),
             indexes: vec![],
+            boundary: false,
         };
         let expr = bind_scalar_expr(&ast, &Scope::from_single(&relation))?;
         if expr.inferred_type() != Some(DataType::Bool) || expr.has_params() {

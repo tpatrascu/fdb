@@ -1,6 +1,9 @@
 # Filters run in the wrong order
 
-**Status:** open, nothing fixed. Found on 2026-12-22, line numbers refer to `b01b069`.
+**Status:** F-01 fixed on 2026-12-23. The mechanism against F-02 is in place since the same
+day, but until milestone M1 of the permissions only a test switch uses it. The limits for
+ordinary queries are documented in `docs/SQL.md`. Found on 2026-12-22, line numbers refer to
+`b01b069`.
 
 ## Summary
 
@@ -85,9 +88,24 @@ SELECT id FROM n WHERE NOT empty AND 10 / x > 1
 - A normal query with `x <> 0` still worked with 15 more conditions. The scan probably
   runs simple comparisons with a constant first, which would hide the problem there.
 
-**Fix.** Keep a comparison among the first conditions only if it cannot fail, or if no
-other condition was set aside before it. `is_infallible_pred` already answers the first
-question:
+**Fixed** by removing `compact_scan_filters`. Conditions on a table now keep their written
+order, however many there are. The function was only there because the scan used to build
+a deeply nested predicate from a long list. The scan has since learned to build a balanced
+one itself.
+
+This differs from the original proposal below, which would have kept two problems:
+
+- A comparison with a parameter counts as one that can fail. With more than 16 conditions
+  it could have lost its index.
+- Inside the combined condition, a row whose protecting condition is `NULL` was still
+  passed to the next one. With up to 16 conditions it is not.
+
+It also fixes a slow plan: an index lookup such as `id = 7` after 16 other comparisons was
+not found, and the whole table was read.
+
+**Original proposal, not used.** Keep a comparison among the first conditions only if it
+cannot fail, or if no other condition was set aside before it. `is_infallible_pred`
+already answers the first question:
 
 ```rust
 if kept.len() < MAX_FLAT_SCAN_FILTERS
@@ -135,16 +153,21 @@ joins and subqueries, and that `CASE` should protect such expressions.
 
 ## Order of work
 
-1. **F-01 now.** It is a small change and breaks correct queries today.
+1. **F-01 now.** It is a small change and breaks correct queries today. *Done.*
 2. **F-02 with milestone M1** of the permissions, before anything relies on a view or a
-   row condition to hide data.
+   row condition to hide data. *Boundaries are done, U3 of the
+   [plan](../../plans/user_permissions_plan.md) turns them on for users.*
 
 ## Tests to add
 
 - **F-01:** the three cases in its table with 0, 14, 15 and 40 more conditions, with the
   protecting condition as `NOT`, `<>` and `LIKE`. Also the `INSERT` described above.
+  *Done* in `tests/sql_optimizer_tests.rs`:
+  `scan_filters_keep_their_order_for_any_number_of_conditions` and
+  `index_lookup_is_found_among_many_conditions`.
 - **F-02:** every kind of view in its table, once with a value that exists only in a
   hidden row and once with one that does not exist. Both must give the same result.
+  *Done* in `tests/sql_optimizer_tests.rs`, in the tests that start with `view_boundary_`.
 - **Both:** the comparison of two databases from §12 of the permissions specification,
   including queries with more than 16 conditions.
 
@@ -152,4 +175,4 @@ joins and subqueries, and that `CASE` should protect such expressions.
 
 With the release `fdb-sql` built on 2026-12-22 at 15:56, on throwaway databases that have
 been deleted. `rewrite.rs` has not changed since `9af53f1`, so both causes are still in
-`b01b069`. The fixes are proposals and have not been tried.
+`b01b069`. The fix for F-02 is a proposal and has not been tried.

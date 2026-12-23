@@ -259,13 +259,13 @@ SELECT id FROM anas WHERE 1 / (price - 778) >= -1000;  -- 1, 2
 ```
 
 The first query fails only because a row that the view leaves out contains 777. An app
-could find any hidden value by guessing. There are two causes, described with all
+could find any hidden value by guessing. There were two causes, described with all
 affected kinds of views in a [bug report](../review/b01b069/FILTER_ORDER_BUG.md):
 
 - `pushdown_predicates` moves conditions below joins and groupings, even if they can
   fail.
-- `compact_scan_filters` changes the order if there are more than 16 conditions. This
-  also affects plain filters, and therefore the conditions of rights. Fix it first.
+- `compact_scan_filters` changed the order if there were more than 16 conditions. This
+  also affected plain filters, and therefore the conditions of rights. It is fixed.
 
 Mark the boundaries in the plan. Only predicates that satisfy `is_infallible_pred`
 may move into them, and no join from outside may be ordered inside them.

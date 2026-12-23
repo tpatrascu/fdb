@@ -65,6 +65,7 @@ pub struct SqlSession {
     temp_ids: Arc<temp_store::TempIds>,
     settings: SessionSettings,
     last_exec_stats: ExecutionStats,
+    view_boundaries: bool,
 }
 
 impl SqlSession {
@@ -79,6 +80,7 @@ impl SqlSession {
             temp_ids: Arc::default(),
             settings,
             last_exec_stats: ExecutionStats::default(),
+            view_boundaries: false,
         }
     }
 
@@ -182,11 +184,20 @@ impl SqlSession {
         self.prepare_mode(sql, false)
     }
 
+    /// Internal testing hook: prepare later statements as if every ordinary view hid rows from
+    /// them, so that a condition outside the view never fails because of a row that the view
+    /// removes.
+    #[doc(hidden)]
+    pub fn set_view_boundaries(&mut self, on: bool) {
+        self.view_boundaries = on;
+    }
+
     fn prepare_mode(&self, sql: &str, optimize: bool) -> Result<PreparedStatement> {
         let catalog = temp_store::SessionCatalog {
             db: &self.db,
             temp: self.temp.as_deref(),
             multiway_join: self.settings.multiway_join(),
+            view_boundaries: self.view_boundaries,
         };
         let mut statement = crate::stack::preparing(self.db.memory_manager(), || {
             let bound = binder::parse_session(&catalog, sql)?;

@@ -431,6 +431,14 @@ pub fn lower_plan_graph_to_circuit<C: CircuitCatalog + ?Sized>(
                 });
                 stream_cols.push(in_cols);
             }
+            RelNode::Boundary { input } => {
+                // No operator of its own. Its readers read the input's stream instead.
+                let inp_sid = node_to_stream[input];
+                ref_counts[inp_sid.0] += rc - 1;
+                node_to_stream.insert(node_id, inp_sid);
+                logical_op_map.insert(node_id, LogicalOpLocation::Outer(inp_sid));
+                continue;
+            }
             RelNode::Distinct { input } => {
                 is_pure_linear = false;
                 let inp_sid = node_to_stream[input];

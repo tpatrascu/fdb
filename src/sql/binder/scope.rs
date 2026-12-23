@@ -143,6 +143,7 @@ pub(super) fn bind_relation(
             columns,
             schema_version: Some(schema.version),
             indexes,
+            boundary: false,
         });
     }
 
@@ -171,6 +172,7 @@ pub(super) fn bind_relation(
             columns,
             schema_version: None,
             indexes: Vec::new(),
+            boundary: false,
         });
     }
 
@@ -502,6 +504,7 @@ fn bind_generate_series_factor(
         columns,
         schema_version: None,
         indexes: Vec::new(),
+        boundary: false,
     })
 }
 
@@ -580,6 +583,7 @@ fn bind_unnest_factor(
         columns,
         schema_version: None,
         indexes: Vec::new(),
+        boundary: false,
     })
 }
 
@@ -696,6 +700,7 @@ pub(super) fn bind_table_factor_query(
                             columns,
                             schema_version: None,
                             indexes: Vec::new(),
+                            boundary: false,
                         });
                     }
                     CteEntry::SelfRef {
@@ -738,6 +743,7 @@ pub(super) fn bind_table_factor_query(
                             columns,
                             schema_version: None,
                             indexes: Vec::new(),
+                            boundary: false,
                         });
                     }
                     CteEntry::Reserved { is_self: true } => {
@@ -776,8 +782,15 @@ pub(super) fn bind_table_factor_query(
                             "view '{tname}' changed during binding"
                         )));
                     }
-                    let query = expand_view(db, &entry, &mut ctx.next_cte_id, &mut ctx.expansion)
-                        .map_err(|e| {
+                    let boundary = ctx.db.view_boundaries();
+                    let query = expand_view(
+                        db,
+                        &entry,
+                        boundary,
+                        &mut ctx.next_cte_id,
+                        &mut ctx.expansion,
+                    )
+                    .map_err(|e| {
                         // Nothing protects the sources once the view itself is dropped.
                         if db.ordinary_view_id(&tname) == Some(entry.view_id) {
                             e
@@ -786,7 +799,10 @@ pub(super) fn bind_table_factor_query(
                         }
                     })?;
                     let qualifier = ident.map(normalize_ident).unwrap_or_else(|| tname.clone());
-                    derived_relation(query, tname, qualifier, offset)
+                    BoundRelation {
+                        boundary,
+                        ..derived_relation(query, tname, qualifier, offset)
+                    }
                 }
                 Err(e) => return Err(e),
             };
@@ -895,6 +911,7 @@ pub(super) fn derived_relation(
         columns,
         schema_version: None,
         indexes: Vec::new(),
+        boundary: false,
     }
 }
 

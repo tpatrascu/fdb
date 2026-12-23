@@ -905,6 +905,14 @@ fn push_dependent_join(
                 let neg = graph.add_node(RelNode::Negate { input: child });
                 (neg, cur_d, child_cols, child_remap)
             }
+            RelNode::Boundary { .. } => {
+                // Views and tables never read an outer row, so `D` normally joins above. If one
+                // ever does, only its own expressions see `D`.
+                let (child, cur_d, child_cols, child_remap) =
+                    children.next().expect("scheduled dependent input");
+                let boundary = graph.add_node(RelNode::Boundary { input: child });
+                (boundary, cur_d, child_cols, child_remap)
+            }
             RelNode::UnionAll {
                 inputs,
                 output_cols,

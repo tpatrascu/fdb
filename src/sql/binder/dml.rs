@@ -275,6 +275,7 @@ fn bind_on_conflict(
                 columns: excluded_cols,
                 schema_version: target_rel.schema_version,
                 indexes: Vec::new(),
+                boundary: false,
             };
             let scope = Scope::for_on_conflict_update(target_rel, &excluded_rel);
 

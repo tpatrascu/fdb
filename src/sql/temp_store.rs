@@ -520,6 +520,8 @@ pub(crate) struct SessionCatalog<'a> {
     pub temp: Option<&'a SessionTempStore>,
     /// The session's `multiway_join` setting, read by the optimizer (ENG-8).
     pub multiway_join: crate::sql::settings::MultiwayJoinMode,
+    /// Bind every ordinary view as a boundary (UP-10).
+    pub view_boundaries: bool,
 }
 impl Deref for SessionCatalog<'_> {
     type Target = Database;
@@ -533,6 +535,7 @@ impl<'a> SessionCatalog<'a> {
             db,
             temp: None,
             multiway_join: Default::default(),
+            view_boundaries: false,
         }
     }
     pub fn table_id(&self, name: &str) -> Result<TableId> {
