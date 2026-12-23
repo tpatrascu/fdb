@@ -3823,10 +3823,10 @@ mod tests {
         let columns = [
             ("texts", Arc::clone(&texts)),
             ("numbers", Arc::clone(&numbers)),
-            ("flags", Arc::new(BooleanArray::from(flags)) as ArrayRef),
             ("lists of texts", lists(&texts)),
             ("lists of numbers", lists(&numbers)),
             ("nested lists", nested),
+            ("flags", Arc::new(BooleanArray::from(flags)) as ArrayRef),
         ];
         let schema = columns
             .iter()

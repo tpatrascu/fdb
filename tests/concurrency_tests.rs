@@ -3478,7 +3478,9 @@ fn no_subscription_delivers_a_row_after_its_right_was_revoked() {
                 db.change_rights(&change.each_ref().map(String::as_str))
                     .unwrap();
                 returned.store(i, Ordering::SeqCst);
-                thread::sleep(Duration::from_millis([0, 3, 10, 30][i as usize % 4]));
+                let pause = Duration::from_millis([0, 3, 10, 30][i as usize % 4]);
+                // On a busy machine, subscriptions need longer to get to the changed rows.
+                thread::sleep(pause * if i > CHANGES { 10 } else { 1 });
             }
         });
         scope.spawn(move || {

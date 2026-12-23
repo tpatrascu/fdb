@@ -492,6 +492,7 @@ A user stands for a program whose SQL the host runs, not for a person. `action` 
 - **Rows that it can read but not write fail the whole statement** with `access denied`. An `UPDATE` checks the condition of the right for the old and the new row, a `DELETE` for the old one and an `INSERT` for the new one. A new row must also be readable afterwards.
 - **Inserting without `SELECT`** works, if the statement reads nothing of the table: no `RETURNING`, no `DO UPDATE` and no named conflict target. Any row that the `INSERT` right allows can then be written.
 - **Views.** A new row must stay visible in every view that it is written through, as if all had `WITH CASCADED CHECK OPTION`.
+- **Writing can make more rows readable.** If a user may read a view and also write a column that this view filters by, it can bring rows into the view and then read them there. Do not grant writing to such a column if the view is meant to hide those rows.
 - **Triggers.** The rights apply to the rows of the view that an `INSTEAD OF` trigger gets. Its statements belong to the host and have no limits.
 - **Hidden rows can cause conflicts.** An `INSERT` then fails with a violation of the unique constraint, also with `ON CONFLICT`, even with `DO NOTHING`. **So a user can find out whether a key exists.** But the condition for new rows is checked first, so this only works for keys that it may insert. Use keys that contain what the condition checks, such as `(space, id)`.
 

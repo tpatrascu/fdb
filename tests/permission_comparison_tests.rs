@@ -1143,6 +1143,43 @@ fn changes(before: &Tables, after: &Tables) -> Vec<String> {
     found
 }
 
+/// What a write did in one of the databases.
+struct Changed {
+    before: Tables,
+    after: Tables,
+    changes: Vec<String>,
+}
+
+impl Changed {
+    /// Whether both changed the same. If a value that the user cannot read already was what the
+    /// write sets in one of them, only the other one has a change there.
+    fn agrees(&self, other: &Self) -> bool {
+        let covered = |x: &Self, y: &Self| {
+            let missing = x.changes.iter().filter(|c| !y.changes.contains(c));
+            let mut missing = missing.peekable();
+            if missing.peek().is_none() {
+                return true;
+            }
+            let mut kept = BTreeSet::new();
+            for (table, (before, after)) in y.before.iter().zip(&y.after).enumerate() {
+                for (row_id, old) in before {
+                    let new = after.get(row_id).into_iter().flatten();
+                    for (column, (old, new)) in old.iter().zip(new).enumerate() {
+                        if old == new {
+                            kept.insert(format!(
+                                "t{table}: {}.{column} = {new}",
+                                before[row_id][0]
+                            ));
+                        }
+                    }
+                }
+            }
+            missing.all(|change| kept.contains(change))
+        };
+        covered(self, other) && covered(other, self)
+    }
+}
+
 /// Run `write` in a transaction, and return its results with everything that it changed, unless
 /// the transaction can only be rolled back.
 fn changed_by<T>(
@@ -1160,6 +1197,62 @@ fn changed_by<T>(
     (result, changed)
 }
 
+/// What the user may read of everything but materialized views, which do not show changes of an open
+/// transaction. The host reads it without any right.
+fn readable_rows(world: &World, host: &mut SqlSession) -> Vec<Vec<String>> {
+    let relations = world.relations.iter().filter(|r| !r.materialized);
+    let read = |sql: String| {
+        let SqlResult::Query { rows, .. } = host.execute(&sql).unwrap() else {
+            unreachable!()
+        };
+        let mut rows: Vec<_> = rows.iter().map(|row| format!("{row:?}")).collect();
+        rows.sort_unstable();
+        rows
+    };
+    relations.filter_map(Relation::truth).map(read).collect()
+}
+
+/// The result of a statement in a transaction, and unless the transaction can only be rolled back,
+/// what was changed since its start and what the user may read now.
+type Step = (
+    Result<Vec<String>, String>,
+    Option<(Changed, Vec<Vec<String>>)>,
+);
+
+fn write_steps(
+    world: &World,
+    session: &mut SqlSession,
+    before: &Tables,
+    initial: &[Vec<String>],
+    statements: &[String],
+    optimize: bool,
+) -> Vec<Step> {
+    session.execute("BEGIN").unwrap();
+    let mut steps = Vec::new();
+    for sql in statements {
+        session.set_user(Some("u")).unwrap();
+        let result = run(session, sql, optimize, false);
+        session.set_user(None).unwrap();
+        let usable = session.execute("SELECT COUNT(*) FROM t0").is_ok();
+        let state = usable.then(|| {
+            let after = tables(session);
+            let changed = Changed {
+                changes: changes(before, &after),
+                before: before.clone(),
+                after,
+            };
+            let readable = match changed.changes.is_empty() {
+                true => initial.to_vec(),
+                false => readable_rows(world, session),
+            };
+            (changed, readable)
+        });
+        steps.push((result, state));
+    }
+    session.execute("ROLLBACK").unwrap();
+    steps
+}
+
 fn compare_writes(seed: u64, writes: u64, totals: &Totals) {
     let (world, hidden) = World::new(seed, "writes");
     totals.changes.fetch_add(hidden, Ordering::Relaxed);
@@ -1168,6 +1261,11 @@ fn compare_writes(seed: u64, writes: u64, totals: &Totals) {
     }
     let mut sessions = (world.dbs.each_ref()).map(|db| SqlSession::new(Arc::clone(db)));
     let before = sessions.each_mut().map(tables);
+    let [initial, copy] = (sessions.each_mut()).map(|session| readable_rows(&world, session));
+    assert_eq!(
+        initial, copy,
+        "seed {seed}: the user can tell them apart by reading"
+    );
     let differing = world.differing_keys();
     let rng = &mut Rng::new(seed ^ 0x7777_1111);
     for i in 0..writes {
@@ -1181,36 +1279,60 @@ fn compare_writes(seed: u64, writes: u64, totals: &Totals) {
             };
             queries.write(&differing)
         });
-        let mut outcome = |side: usize, optimize: bool| {
+        let mut steps = |side: usize, optimize: bool| {
             let session: &mut SqlSession = &mut sessions[side];
-            let (results, changed) = changed_by(session, &before[side], |session| {
-                let run = |sql: &String| run(session, sql, optimize, false);
-                statements.each_ref().map(run)
-            });
-            (results, changed)
+            write_steps(
+                &world,
+                session,
+                &before[side],
+                &initial,
+                &statements,
+                optimize,
+            )
         };
-        let expected = outcome(0, true);
+        let expected = steps(0, true);
         for (name, side, optimize) in [
             ("the copy", 1, true),
             ("the copy, not optimized", 1, false),
             ("the database, not optimized", 0, false),
         ] {
-            let found = outcome(side, optimize);
-            assert!(
-                found == expected,
-                "seed {seed}, writes {i}: {name} differs\n{}\nexpected {expected:?}\nfound    \
-                 {found:?}",
-                statements.join(";\n")
-            );
+            let found = steps(side, optimize);
+            for (step, (expected, found)) in expected.iter().zip(&found).enumerate() {
+                let same = match (&expected.1, &found.1) {
+                    (Some((expected, _)), Some((found, _))) => expected.agrees(found),
+                    (expected, found) => expected.is_none() && found.is_none(),
+                };
+                let shown = |step: &Step| {
+                    let changes = step.1.as_ref().map(|(changed, _)| &changed.changes);
+                    format!("{:?} {changes:?}", step.0)
+                };
+                assert!(
+                    same && found.0 == expected.0,
+                    "seed {seed}, writes {i}, statement {step}: {name} differs\n{}\nexpected {}\n\
+                     found    {}",
+                    statements.join(";\n"),
+                    shown(expected),
+                    shown(found)
+                );
+                // Whoever may write a column that a view checks can show itself other rows of the
+                // view. If they had different values, the next statement can have another result.
+                let readable = |step: &Step| step.1.as_ref().map(|(_, rows)| rows.clone());
+                if readable(expected) != readable(found) {
+                    assert_ne!(side, 0, "seed {seed}, writes {i}: the plan matters");
+                    totals.shown.fetch_add(1, Ordering::Relaxed);
+                    break;
+                }
+            }
         }
-        for result in &expected.0 {
+        for (result, _) in &expected {
             let count = match result {
                 Ok(_) => &totals.rows,
                 Err(_) => &totals.errors,
             };
             count.fetch_add(1, Ordering::Relaxed);
         }
-        if expected.1.is_some_and(|changed| !changed.is_empty()) {
+        let last = expected.last().and_then(|(_, state)| state.as_ref());
+        if last.is_some_and(|(changed, _)| !changed.changes.is_empty()) {
             totals.changed.fetch_add(1, Ordering::Relaxed);
         }
         totals.statements.fetch_add(1, Ordering::Relaxed);
@@ -1382,6 +1504,8 @@ struct Totals {
     changes: AtomicU64,
     /// Pairs of writes that changed something.
     changed: AtomicU64,
+    /// Comparisons that ended early, because a write showed the user rows that differ.
+    shown: AtomicU64,
     /// Views of the user that were read.
     views: AtomicU64,
 }
@@ -1709,22 +1833,24 @@ fn a_user_cannot_tell_them_apart_with_writes_either() {
     let totals = in_worlds(writes, DELTAS_PER_WORLD, |world, count, totals| {
         compare_writes(first + world, count, totals)
     });
-    let [count, done, errors, changed, hidden] = [
+    let [count, done, errors, changed, hidden, shown] = [
         &totals.statements,
         &totals.rows,
         &totals.errors,
         &totals.changed,
         &totals.changes,
+        &totals.shown,
     ]
     .map(|total| total.load(Ordering::Relaxed));
     println!(
         "seeds {first} to {}: {count} pairs of writes, {done} statements done, {errors} errors, \
-         {changed} pairs with changes, {hidden} hidden changes",
+         {changed} pairs with changes, {hidden} hidden changes, {shown} comparisons ended early",
         first + worlds - 1
     );
     assert!(count * 10 > writes * 9, "too few worlds with a target");
     assert!(changed * 5 > count, "too few writes change something");
     assert!(hidden > 3 * worlds, "too few hidden changes");
+    assert!(shown * 20 < count, "too many comparisons end early");
 }
 
 #[test]

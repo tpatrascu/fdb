@@ -516,6 +516,8 @@ threads of a session, and cancels queries that take too long.
 - **Published views.** A view created by an app shows its rows to every user with a
   right to it, whatever that user may read in the tables. The host should show this
   when it grants the right.
+- **Writing can show more.** If an app may write a column that the filter of a view checks and
+  may read the view, it can bring other rows into it. Every right alone is respected.
 - **Synchronous views of an app** are part of the commits of everybody. If the expression of
   such a view fails for a new row, the commit fails. `CREATE VIEW` is only for apps that may
   do that.

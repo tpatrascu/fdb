@@ -1,6 +1,6 @@
 # Users and permissions — implementation results
 
-- **Snapshot** — 2026-12-23. U1 is `58c3c8e`, U2 `3f05cbb`, U3 `4df86bd`, U4 `f4110d6`, U5 `b65bf64`, U6 `2109e6c`, U7 `8c69495`, U8 the commit after it
+- **Snapshot** — 2026-12-23. U1 is `58c3c8e`, U2 `3f05cbb`, U3 `4df86bd`, U4 `f4110d6`, U5 `b65bf64`, U6 `2109e6c`, U7 `8c69495`, U8 `b0aeb63` and the commit after it
 - **Specification** — [Users and permissions](../specs/users_permissions.md)
 - **Plan** — [Phases U1–U8](user_permissions_plan.md)
 
@@ -623,3 +623,166 @@ One removal goes unnoticed: that `check` looks whether the relation still exists
 - **A new user with the name and the rights of a dropped one** can go on with its slot after a restart. It reads the same rows.
 - **The copy keeps its rows** when the subscription ends. The host decides whether to drop them.
 - **A condition that names its table** cannot be used for new subscriptions after a rename. The error says to grant the right again.
+
+## 23. U8 — Costs and release checks
+
+| Step | Place |
+| --- | --- |
+| Benchmark | [`src/bin/rights-bench.rs`](../src/bin/rights-bench.rs) |
+| Copies of batches for users | `ExecBatch::detached` in [`exec/batch.rs`](../src/exec/batch.rs), used in [`sql/executor.rs`](../src/sql/executor.rs) and [`ingest/source.rs`](../src/ingest/source.rs) |
+| Copies for slots with a predicate | `select_from_snapshot` in [`cdc/subscription.rs`](../src/cdc/subscription.rs) |
+| Versions of the rights | [`rights/store.rs`](../src/rights/store.rs) |
+| A host with two users | [`docs/RUST_API.md`](../docs/RUST_API.md#a-host-with-two-users) |
+
+No persisted format changed. F-01 and F-02 are marked as fixed in the [bug report](../review/b01b069/FILTER_ORDER_BUG.md).
+
+## 24. U8 — Measurements
+
+`rights-bench` on a virtual machine with 8 cores and a virtual disk, release build, `sync_on_commit` off, 100,000 rows. Each run gives the median of 31 rounds in µs. The tables show the median of all runs and in parentheses the fastest one. The three versions ran in turns, the calls 32 times and the rest nine times.
+
+**Sessions without a user did not become slower.** `dc7b1a1` is the version that the plan names. `0f5f564` is the last commit before U1 and already contains the last phase of Z-set ingestion.
+
+| Without a user | `dc7b1a1` | `0f5f564` | U8 |
+| --- | --- | --- | --- |
+| `SELECT` by primary key, prepared | 7.3 (6.4) | 8.1 (6.2) | 7.2 (6.3) |
+| The same as text | 101 (88) | 107 (88) | 105 (92) |
+| Join of 100 rows by primary key, prepared | 990 (783) | 1,014 (730) | 1,041 (759) |
+| `SUM` over 50,000 rows, prepared | 646 (517) | 676 (516) | 608 (520) |
+| `UPDATE` by primary key, prepared | 23.8 (19.5) | 26.1 (19.0) | 24.1 (19.0) |
+| Z-set that updates one row | 19.2 (15.7) | 20.1 (15.7) | 19.1 (15.7) |
+| The same with a durable filter view | 66.8 (57.4) | 62.3 (51.9) | 71.3 (60.0) |
+| The same with a filter view in memory | 55.6 (49.0) | 45.0 (42.4) | 50.2 (41.0) |
+| Reading a commit from a slot | 9.6 (7.9) | 9.2 (7.9) | 9.9 (8.1) |
+| The same with a predicate | 10.4 (8.7) | 10.4 (8.6) | 10.8 (8.9) |
+
+The machine is noisy: two runs of the same version differ by 10 to 40 %, more than the versions do. So preparing and running single statements was measured again in slices of ten calls, 12 times for each version. The fastest twentieth took 61 µs as text and 5.0 µs prepared in all three. `perf` counts about 3 % more instructions than before U1.
+
+**With a user:**
+
+| | Host | Host, view with the condition | User | User with a condition |
+| --- | --- | --- | --- | --- |
+| `SELECT` by primary key, prepared | 7.1 | 10.4 | 7.2 | 10.4 |
+| The same as text | 106 | 186 | 125 | 161 |
+| Join of 100 rows by primary key, prepared | 894 | 978 | 890 | 988 |
+| `SUM` over 50,000 rows, prepared | 574 | 558 | 569 | 567 |
+| `UPDATE` by primary key, prepared | 23.6 | 25.0 | 25.9 | 27.7 |
+| Z-set that updates one row | 19.1 | 25.9 | 26.2 | 29.6 |
+| The same with a durable view of the host, `WHERE space = 1` | 71.3 | 78.1 | 82.1 | 83.7 |
+| The same with a durable view of a user with that condition | 68.2 | 78.4 | 80.6 | 82.3 |
+| The same with such a view of the host in memory | 50.2 | 57.3 | 58.8 | 62.1 |
+| The same with such a view of a user in memory | 53.3 | 60.5 | 59.3 | 63.9 |
+| Reading a commit from a slot | 9.9 | 10.8 | 15.3 | 16.0 |
+
+For the slot, the second column is one with the condition as its predicate.
+
+- **A condition costs about 3 µs** for a prepared `SELECT` by primary key, as much as a view of the host with the same condition.
+- **SQL as text costs 20 to 55 µs more,** because the names, the columns and the condition are bound each time. Prepared statements avoid it.
+- **A written row costs 2 to 10 µs more,** for the check of the old and the new row.
+- **A view with a condition costs a commit as much as the same view of the host,** durable or in memory.
+- **An event of a slot costs about 5 µs more** with a user, for comparing the rights and copying the batch.
+
+**Many users,** each with 20 rights with a condition, in ms. Median of three runs:
+
+| Users | Rights | All rights at once | Open | One `GRANT` | The same with a materialized view of each user | `SELECT` by primary key, prepared | The same as text |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| 1 | 20 | 4.0 | 7.4 | 1.15 | 1.19 | 0.0056 | 0.120 |
+| 10 | 200 | 5.9 | 11.4 | 1.22 | 1.27 | 0.0059 | 0.128 |
+| 100 | 2,000 | 28.4 | 27.5 | 1.98 | 2.10 | 0.0051 | 0.119 |
+
+**The number of users does not matter for reading.** The rights are read once when the database opens and looked up by key afterwards. Nothing here is slow enough to need a target, so none is set.
+
+## 25. U8 — Search for ways around the checks
+
+### Methods that take SQL, a name or an ID
+
+| Methods | Who may call them |
+| --- | --- |
+| `SqlSession`: `execute`, `execute_params`, `execute_batch`, `execute_stream`, `execute_stream_params`, `execute_stream_params_with_token`, `prepare`, `prepare_unoptimized` | A user. The SQL is bound with its rights. |
+| `SqlSession`: `execute_prepared`, `execute_prepared_stream`, `execute_prepared_stream_with_token` | A user, if the statement was prepared for it with the current rights and in the same database |
+| `SqlSession`: `ingest_target`, `apply_zset`, `check_zset` | A user. The target has its rights. |
+| `DatabaseSource::with_user` | The host for a user. The slot has the rights, and each event compares them. |
+| `Database`: `restrict_scope`, `slot_rights` | The host for a user |
+| `SqlSession`: `set_user`, `db`, `set_setting`, `setting`, `settings`, `last_exec_stats`, `last_original_error`, `set_view_boundaries` | The host |
+| `Database`, tables and indexes: `create_table`, `create_table_with_indexes`, `alter_table_add_column`, `rename_table`, `drop_table`, `truncate_table`, `truncate_tables`, `table_id`, `table_schema`, `table_schema_version`, `table_exists`, `list_tables`, `create_index`, `drop_index`, `index_exists`, `index_by_name`, `index_def`, `list_indexes`, `all_indexes`, `vacuum`, `sweep_hints`, `split_table_morsels` | The host |
+| `Database`, views: `create_materialized_view`, `create_in_memory_view`, `get_view`, `list_views`, `drop_view`, `checkpoint_view`, `view_checkpoint_commit_ts`, `view_memory_stats`, `view_applied_commit_ts`, `wait_for_view_commit_ts`, `set_view_ttl`, `view_ttl`, `advance_view_event_time`, `view_event_time` | The host |
+| `Database`, changes: `open_cdc_reader`, `open_view_cdc_reader`, `open_view_cdc_reader_with_snapshot`, `create_cdc_slot`, `create_cdc_slot_with_snapshot`, `create_view_cdc_slot`, `create_view_cdc_slot_with_snapshot`, `create_filtered_view_cdc_slot_with_snapshot`, `complete_cdc_bootstrap`, `open_cdc_slot`, `drop_cdc_slot`, `list_cdc_slots`, `view_cdc_stats`, `set_cdc_config`, `update_cdc_config`, `set_table_cdc_retention`, `set_view_cdc_retention` | The host |
+| `Database`, ingestion and copies: `ingest_target`, `open_ingest_stream`, `drop_ingest_stream`, `create_subscription`, `attach_subscription`, `drop_subscription`, `wait_for_source_commit`, `DatabaseSource::new` | The host |
+| `Database::change_rights` | The host. In a session with a user, the same statements are refused. |
+| `Transaction` and `OwnedTransaction`: everything, also `apply_zset` | The host |
+| `MaterializedView`, `IngestStream`, `Subscription`: everything | The host |
+| `sql::binder::parse_and_bind`, `sql::executor::execute_plan` and `execute_plan_stream`, `sql::views::explain_dbsp_query` | The host. They bind and run without a user. |
+
+The [Rust API](../docs/RUST_API.md#what-an-app-may-reach) contains a short form of this table.
+
+### Findings
+
+| Finding | Repair | Regression test |
+| --- | --- | --- |
+| **Batches contained text of hidden rows.** A filter over a materialized view does not copy text, so the batches of `execute_stream` referred to buffers that also held rows that the user cannot read. No value showed them, but a host that passes buffers on as a whole, as shared memory or Arrow IPC, would have given them to the app. The same applied to numbers behind a `NULL` in events of a subscription, such as those that `NULLIF` in a view hides. | Users get copies with nothing but their rows | `batches_of_a_user_have_no_bytes_of_hidden_rows`, `events_have_no_bytes_of_hidden_rows`, `a_detached_batch_has_no_bytes_of_other_rows_or_behind_nulls` |
+| **The snapshot of a slot with a predicate could do so too,** if the predicate was true for a whole batch. This concerns hosts that read a slot themselves. | Such a batch is copied as well | `events_have_no_bytes_of_hidden_rows` |
+| **An ingest target worked in another database, and after a reopen.** It knows its user and the version of the rights, but versions started at 1 in each database. A host that kept a target could apply a delta with rights that were no longer valid. | No two rights in a process have the same version | `a_target_does_not_outlive_its_database` |
+
+All three need a host that keeps a target or passes whole buffers on. With SQL or Z-sets alone, no way around the checks was found:
+
+| Tried | Result |
+| --- | --- |
+| Eight conditions that are `NULL` for hidden rows, with 64 statements each that could fail for a hidden value, optimized and not | No error or row differs from a database without that value |
+| 100 statements about names, columns, indexes, views and metadata, in a database with hidden relations and one without | Same results |
+| About 85 extreme statements: deep nesting, huge literals and numbers, long lists, recursion without end | An error or a result each time, no crash |
+
+These were probes and are not part of the test suite. The comparison covers their cases with random statements.
+
+### What stays as it is
+
+- **Writing can make rows readable.** If an app may write a column that the filter of a view checks, and may read the view, it can bring other rows into the view. The comparison of two databases came across this, see the random tests below. Each right alone is respected, and the documentation now says so.
+- **A view with `REFRESH SYNC` of an app can make commits of the host fail,** if its expression fails for a new row. This follows from running in the commit. Only `CREATE VIEW` allows it, and the documentation now says so.
+- **`COMMIT` and `ROLLBACK` of an app end a transaction of the host.** UP-8 allows both statements.
+- **An app with `CREATE TABLE` can take a name before the host does.** The host should create its tables first.
+- **In-memory views share one budget.** One app can use it up.
+
+## 26. U8 — Checks
+
+| Check | Result |
+| --- | --- |
+| `cargo fmt --all -- --check` | Passed |
+| `cargo clippy --locked --all-targets` | No warnings |
+| `cargo test --locked --all-targets`, 50 binaries, four at a time | 1,609 passed, 2 failed, 7 ignored |
+| `cargo test --locked --release --test concurrency_tests` | 28 passed |
+| The example with two users, as printed in the documentation | Runs |
+
+An earlier run of the suite, before the last changes of tests, passed with 1,611 tests. **Neither failure is about a wrong row.** Both tests need something to happen often enough, which it did not under load:
+
+- `no_subscription_delivers_a_row_after_its_right_was_revoked` (from U7) had seen 10 changed rows and wants 11. Its rights now stay ten times as long once the first 240 changes were not enough. It then passed three times next to 16 busy processes.
+- `readers_never_see_an_evicted_view_as_empty` in `in_memory_view_tests.rs` has nothing to do with rights. Its readers have 20 ms to find an evicted view. It passed when repeated alone and was not changed.
+
+After that correction, the debug concurrency suite failed once and passed once with all 28 tests. **The failure was in `ordinary_view_ddl_races_other_ddl_reads_and_commits`,** which has nothing to do with rights either. Its table grows as long as the test runs. Under load it became too large for an in-memory view of 64 MiB, and `CREATE MATERIALIZED VIEW` failed with `ViewMemoryExceeded`. This happened again in one of four suites that ran in pairs, and never in 39 runs of this test without the others. It was not changed.
+
+`b0aeb63` contains a new unit test with a wrong column number, `a_detached_batch_has_no_bytes_of_other_rows_or_behind_nulls`. It fails there and is corrected in the commit after it.
+
+### Random tests
+
+All in release mode.
+
+| Test | Seeds | Number | Result |
+| --- | --- | --- | --- |
+| Comparison of two databases with queries and views | 10001–14000 | 1,000,000: 430,585 with rows, 411,666 without, 157,749 errors, 161,336 views, 61,753 hidden changes | Passed |
+| Comparison with Z-sets | 20001–21000 | 100,000 pairs: 28,753 applied, 171,247 errors | Passed |
+| Comparison with writes | 20001–21000 | 100,000 pairs of statements: 90,732 done, 109,268 errors, 23,567 pairs with changes | Four worlds failed, passed after correcting the test |
+| SQL and the Z-set that says the same | 20001–21000 | 99,800: 17,618 applied, 82,182 refused by both | Passed |
+
+**The four failures (seeds 20224, 20254, 20460 and 20482) were errors of the test:**
+
+- **Two had made rows readable** by writing a column that the filter of a view checks, see above. The rows had different values in the two databases, as intended for hidden ones. The host now reads after every statement what the user may read, without using any right. Once that differs, the comparison of this pair ends. It happened in 450 of 300,000 comparisons, and the result of the statement itself is still compared.
+- **Two had set a hidden value to `NULL`** that already was `NULL` in one of the databases. The test took this for a missing change.
+
+The corrected test still finds a lifted condition for writes and an optimizer that moves every condition across a boundary.
+
+### Removed protections
+
+Each was removed in a separate copy of the code, and at least one test failed for each: the copy of a batch in a stream, in the snapshot and in later events of a source with a user, in the snapshot of a slot of the host, and the versions of the rights. The copy in the snapshot went unnoticed at first, because `select_from_snapshot` had already copied the batches of the test. The test has a condition now that keeps a part of a batch.
+
+## 27. U8 — Open points
+
+- **Batches of a slot that the host reads itself** can still have numbers behind a `NULL`. The host has to call `ExecBatch::detached` before it writes their buffers out.
+- **Times, counters and memory are not hidden,** and there are no limits for time, memory or storage per user (§13).
+- **One line of defence.** The boundary is inside one process. Data that a hostile app must never see belongs in another database.

@@ -615,7 +615,7 @@ See [Users and Rights](SQL.md#users-and-rights) and [A host with two users](RUST
 - **A failed call of an app** is explained by `SqlSession::last_original_error`. Keep it out of the reach of the app.
 - **Check `SHOW GRANTS` after renaming or repairing something.** A right with a `problem` grants nothing.
 - **Every change of rights invalidates the prepared statements of all users.** Change them only when apps are installed, updated or removed, and use one `change_rights` for all rights of an app.
-- **What rights cost.** With 100 users and 2,000 rights, opening the database takes about 20 ms longer and a `GRANT` takes less than 2 ms ([measured](../plans/user_permissions_results.md) on a virtual disk). Reading by primary key becomes about 2 µs slower with a condition, and a written row about 2 to 7 µs. Measure your case with [`rights-bench`](CONTRIBUTING.md#benchmarks-pax-bench-view-cdc-bench-ingest-bench-rights-bench).
+- **What rights cost.** With 100 users and 2,000 rights, opening the database takes about 20 ms longer and a `GRANT` takes about 2 ms ([measured](../plans/user_permissions_results.md) on a virtual disk). Reading by primary key becomes about 3 µs slower with a condition, and writing a row 2 to 10 µs. Measure your case with [`rights-bench`](CONTRIBUTING.md#benchmarks-pax-bench-view-cdc-bench-ingest-bench-rights-bench).
 
 ### Replicate a materialized view
 
