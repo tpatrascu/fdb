@@ -71,10 +71,14 @@ impl Database {
     /// another materialized view depends on it. Stops and joins any background `Async` worker
     /// outside DDL and registry locks.
     pub fn drop_view(&self, name: &str) -> Result<bool> {
-        match self.view_dropper.begin(name)? {
-            Some(pending) => self.view_dropper.finish(pending),
-            None => Ok(false),
+        let dropped = match self.view_dropper.begin(name)? {
+            Some(pending) => self.view_dropper.finish(pending)?,
+            None => false,
+        };
+        if dropped {
+            self.remove_rights_to_dropped();
         }
+        Ok(dropped)
     }
 
     /// Create, seed, and register a live spine-backed DBSP materialized view from a SQL query.

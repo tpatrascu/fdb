@@ -57,11 +57,13 @@ pub(crate) const TEMP_ID_BIT: u32 = 1 << 31;
 impl TableId {
     /// The table of durable positions, see `ingest/positions.rs`.
     pub(crate) const POSITIONS: TableId = TableId(TEMP_ID_BIT - 1);
+    /// The table of users and rights, see `rights/store.rs`. The lowest ID of a system table.
+    pub(crate) const RIGHTS: TableId = TableId(TEMP_ID_BIT - 2);
 
     /// Whether this is a table of the engine itself. Such a table has a fixed ID and is stored in
     /// the catalog like any other, but names, public methods and CDC do not reach it.
     pub fn is_system(self) -> bool {
-        self == Self::POSITIONS
+        self == Self::POSITIONS || self == Self::RIGHTS
     }
 
     pub fn is_temp(self) -> bool {
@@ -115,6 +117,10 @@ impl std::fmt::Debug for DatabaseId {
 /// A subscription of this database to another one. IDs start at 1 and are never reused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct SubscriptionId(pub u32);
+
+/// A database user. IDs start at 1 and are never reused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct UserId(pub u32);
 
 /// View identifier. Ordinary and durable materialized views share a catalog allocator.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]

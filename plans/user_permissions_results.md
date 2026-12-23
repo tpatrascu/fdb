@@ -1,10 +1,10 @@
 # Users and permissions — implementation results
 
-- **Snapshot** — 2026-12-23. U1 is the working tree based on `0f5f564`
+- **Snapshot** — 2026-12-23. U1 is `58c3c8e`, U2 the working tree based on it
 - **Specification** — [Users and permissions](../specs/users_permissions.md)
 - **Plan** — [Phases U1–U8](user_permissions_plan.md)
 
-**Current status.** U1 is implemented. Boundaries work, but only a test switch marks relations until U3.
+**Current status.** U1 and U2 are implemented. Boundaries work, but only a test switch marks relations until U3. Users and rights are stored and can be changed, but **nothing enforces them** before U3.
 
 ## 1. U1 — Conditions run in the right order
 
@@ -109,8 +109,85 @@ Each was removed in a separate copy of the code, and at least one test failed.
 | Items of an `IN` list must be literals | Separate test |
 | Mark on views inside views | Separate test, added because this first went unnoticed |
 
-## 4. Open points
+## 4. U1 — Open points
 
 - **Writes.** The switch does not cover the target of `INSERT`, `UPDATE` and `DELETE` through a view. U6 routes them.
 - **Materialized views as a source** with a filter that can be `NULL` cannot be tested yet, because ordinary views cannot read them. U3 can.
 - **Not hidden.** The plan and the time of a query still depend on hidden rows, which §13 of the specification allows.
+
+## 5. U2 — Users and rights are stored
+
+| Step | Place |
+| --- | --- |
+| Syntax | [`binder/rights.rs`](../src/sql/binder/rights.rs) |
+| Rights in memory | [`rights/mod.rs`](../src/rights/mod.rs) |
+| Loading, changing, `Database::change_rights` | [`rights/store.rs`](../src/rights/store.rs) |
+| Checking a condition | [`rights/condition.rs`](../src/rights/condition.rs) and `bind_row_predicate` in [`binder/preprocess.rs`](../src/sql/binder/preprocess.rs), shared with `bind_cdc_predicate` |
+| Names, IDs and creators of relations | [`db/rights.rs`](../src/db/rights.rs) |
+| Creators in the catalog | [`page/meta.rs`](../src/page/meta.rs) |
+
+**The disk format changed, so databases must be recreated.** [`STORAGE_FORMAT.md`](../docs/STORAGE_FORMAT.md#system-tables) describes the table `fdb_rights` and the creators in the catalog. The later phases need no further change.
+
+### Differences from the plan
+
+- **The statements are parsed before `try_parse_custom_statement`**, in `parse_rights_command`. The text of a condition is stored as written, and only this place has it, as for `CREATE TRIGGER`.
+- **Rights to materialized views load in two steps.** Their columns are only known after `recover_views`. Until then they grant nothing. A right to a view that failed to load stays without effect.
+- **Conditions are checked before they are simplified.** Otherwise `false AND id / 0 = 1` would be accepted. A minus sign in front of a literal is allowed, unless it overflows, because `-5` is not a literal for the parser. This also lets U1 move such conditions into a view.
+- **Rights to in-memory views are not stored**, since the IDs of these views are used again after a restart. They end with the view.
+- **An uncertain write blocks further changes.** If the log cannot be synced or the outcome of the commit is unknown, the old rights stay in effect and every change fails until the database is reopened.
+- **An unreadable page** of `fdb_rights` lets the database open without any rights. `SHOW USERS`, `SHOW GRANTS` and every change then fail, so that nobody overwrites what could still be repaired. A damaged row only affects that row.
+- **The table is vacuumed** when the database opens. Between that, the engine reuses the space of deleted rows: 800 changes with a condition of 5 KB each kept 58 pages.
+
+### What U3 should know
+
+- **Bound conditions are not kept.** `Right` has the text, the columns and `problem`. U3 has to bind the condition for a query, or keep the bound form in `Right`. **A right with a `problem` must grant nothing.**
+- **Every creator is still the host.** `create_table_as`, the creation of views and `TableHandle::new` need the user from the session. DDL, `RENAME` and `TRUNCATE` already keep it.
+- **Dropped relations.** Their rights are removed right after the drop. In between, and after a view with a TTL expired, a right can point to a relation that is gone. IDs of stored relations are not reused, so this grants nothing.
+- **`Rights::version`** only grows if a change has an effect. Plans can use it as a stamp.
+
+## 6. U2 — Checks
+
+| Check | Result |
+| --- | --- |
+| `cargo fmt --all -- --check` | Passed |
+| `cargo clippy --locked --all-targets` | No warnings |
+| `cargo test --locked --all-targets`, 43 binaries, four at a time | 1,516 passed, 4 failed, 7 ignored. The four passed when their suites ran again alone |
+| `cargo test --locked --release --test concurrency_tests` | 25 passed |
+
+The failures under load, compared with unmodified `58c3c8e`:
+
+| Test | Failure | Failed runs without U2 | With U2 |
+| --- | --- | --- | --- |
+| `a_snapshot_and_large_commits_of_a_database_arrive_complete` | Timing, see [U1](#3-u1--checks) | 70 of 600 at `0f5f564` | Not measured |
+| `g7_variance_and_mode_are_exact_across_threads_and_spills` | Memory limit of 256 KiB with several threads | 2 of 24 | 3 of 24 |
+| `a_worker_ends_soon_while_it_waits_to_try_again` | Dropping a subscription took more than a second | 0 of 84 | 0 of 84 |
+| `x7_four_cycles_and_four_cliques_with_multiway_join` | Memory limit of 64 KiB with four threads | 0 of 508 | 1 of 492 |
+
+`ordinary_view_ddl_races_other_ddl_reads_and_commits` in [`concurrency_tests.rs`](../tests/concurrency_tests.rs) failed in an earlier run with `ViewMemoryExceeded`, while other tests used all cores. Its table grows until its DDL is done, and each statement takes longer the larger the table is. So it takes 3 s or many minutes, and in the second case the in-memory view passes its limit of 64 MiB. **This does not depend on U2**: with two to four copies running at once, it took more than 60 s in 4 of 16 runs on unmodified `58c3c8e` and in 1 of 16 with U2.
+
+### Tests
+
+- **[`permission_tests.rs`](../tests/permission_tests.rs)** — Every form of the statements and malformed ones, 20 allowed and 61 refused conditions, replacing and revoking, `change_rights` with a failing statement, 1,000 rights with long conditions, renamed, dropped and recreated relations of all kinds, IDs of dropped users, and a CDC slot for `AllTables`.
+- **[`db/tests/rights.rs`](../src/db/tests/rights.rs)** — Crashes before and after the commit of a change, also of the first one, which creates the table. A failed commit and a failed sync. 24 kinds of damaged rows, rights stored twice, a lost counter and unreadable pages. Creators after a crash behind each kind of DDL. A grant that races with a drop.
+
+### Removed protections
+
+Each was removed in a separate copy of the code, and at least one test failed.
+
+| Area | Removed |
+| --- | --- |
+| Conditions | Check that they cannot fail, when granted and when loaded. No parameters. For CDC slots, no `random()` |
+| Changes | Sync before a change applies. Old rights stay in effect until then. No further change after an uncertain one or after unreadable pages |
+| Loading | Damaged rows, positions without a column, rights stored twice and rights of missing users grant nothing. The second step for materialized views. Removing rights to relations that are gone. Vacuum |
+| Dropped relations | Removing the rights after a drop. Removing those that are left with the next change |
+| IDs of users | Counter. IDs of stored users and of creators as a lower limit |
+| Creators | `TRUNCATE`, `RENAME`, every other write of the catalog, creators of materialized views |
+| System table | Not found by name. IDs of other relations stay below it. Rights to in-memory views are not stored |
+
+Four of these first went unnoticed: `RENAME`, parameters, rights to in-memory views, and rights to relations that are gone. They have tests now.
+
+## 7. U2 — Open points
+
+- **The rights hash of a materialized view** is only stored. U5 defines it.
+- **`SHOW GRANTS` for hosts only.** Like the other statements, it needs a session without a user once U3 adds users to sessions.
+- **Two failures are not explained.** `x7_four_cycles…` and `a_worker_ends_soon…` failed once each in the full suite, and never on unmodified code. U2 changes nothing that they run: in `src/exec` only a unit test changed, and the change to the optimizer only concerns minus signs in front of literals. Such rare failures cannot be ruled out by these numbers of runs, though.

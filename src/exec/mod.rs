@@ -1965,7 +1965,7 @@ mod tests {
             ],
         };
         let root = init_empty_table_root(&bp, &schema, 32).unwrap();
-        let table = TableHandle::new(schema, root, RowId(1), 32, None);
+        let table = TableHandle::new(schema, root, RowId(1), 32, None, None);
 
         let snap_w = mgr.begin();
         for i in 0..1200i64 {

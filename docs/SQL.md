@@ -453,6 +453,33 @@ The options may come in any order, each at most once.
 - For views without `IN MEMORY`, these statements are durable when they return. The view's text is stored in the catalog page, which all tables, indexes and views share. If it does not fit, the statement fails with `Error::PageFull`.
 - Dropping a view referenced by another view, or named by a [durable subscription](CDC.md#durable-view-subscriptions), fails with `Error::SqlExec`.
 
+#### Users and Rights
+
+```sql
+CREATE USER name;
+DROP USER name;
+GRANT action [(column [, ...])] [, ...] ON relation TO user [WHERE condition];
+GRANT { CREATE TABLE | CREATE VIEW } [, ...] ON DATABASE TO user;
+REVOKE { action [, ...] | ALL } ON relation FROM user;
+REVOKE { CREATE TABLE | CREATE VIEW } [, ...] ON DATABASE FROM user;
+SHOW USERS;
+SHOW GRANTS [ON relation | FOR user];
+```
+
+> [!IMPORTANT]
+> Rights are stored but **not enforced yet**: a session cannot act for a user, and every session may do everything.
+
+A user stands for a program whose SQL the host runs, not for a person. `action` is `SELECT`, `INSERT`, `UPDATE` or `DELETE`, and `relation` is a permanent table, an ordinary view or a materialized view. Temporary tables are never meant, even if one has the same name.
+
+- **Users.** Names follow the rules for table names, in a namespace of their own. A new user has no rights. Dropping a user removes its rights, and a new user with the same name does not get them back.
+- **One right per user, relation and action.** A later `GRANT` of the same action replaces its columns and its condition. Revoking a right that does not exist succeeds. `REVOKE` always removes the right to all columns.
+- **Columns.** `SELECT`, `INSERT` and `UPDATE` can be limited to columns. Without a list, the right covers all of them, also those added later.
+- **Condition.** It limits every action of the statement to rows for which it is `TRUE`. It is a Boolean expression on the columns of the relation, also those that the user may not read. **It must not be able to fail**, so only comparisons, `BETWEEN`, `IN` lists of literals, `LIKE` and `IS NULL` on columns and literals of matching types are allowed, combined with `AND`, `OR` and `NOT`. Arithmetic, casts, functions, subqueries and parameters are not. A string is not converted either: write `TIMESTAMP '2026-01-01 00:00:00'` instead of the string alone.
+- **Renamed and dropped relations.** A right follows a renamed relation. Its condition may keep using the old name. Dropping a relation removes the rights to it, and a new one of the same name starts without any. The rights to an in-memory view end when the database closes.
+- **When it applies.** A change is durable when the statement returns, also if `sync_on_commit` is off. The statements must run outside an explicit transaction, except for `SHOW`. [`Database::change_rights`](RUST_API.md#users-and-rights-rightsstorers) runs several of them as one change.
+- **`SHOW USERS`:** Returns `(user_name VARCHAR)`, ordered by name.
+- **`SHOW GRANTS`:** Returns `(user_name VARCHAR, action VARCHAR, relation_name VARCHAR, columns VARCHAR, condition VARCHAR, problem VARCHAR)`, ordered by user and relation. `relation_name` is `NULL` for the database, and `columns` is `NULL` for all columns. **If `problem` is not `NULL`, the right grants nothing.** The stored right is then damaged, or its condition can no longer be bound. Run the `GRANT` again.
+
 #### Introspection, Session Settings & Maintenance
 
 ```sql
@@ -462,6 +489,8 @@ SHOW CDC CONFIG;
 SHOW CDC OBJECTS;
 SHOW INGEST STREAMS;
 SHOW SUBSCRIPTIONS;
+SHOW USERS;
+SHOW GRANTS [ON relation | FOR user];
 SHOW { setting_name | ALL };
 SET [SESSION | LOCAL] setting_name { = | TO } { literal | DEFAULT };
 RESET { setting_name | ALL };

@@ -1,0 +1,599 @@
+//! Users and rights under crashes and damage, and the creators in the catalog.
+
+use super::ingest_streams::crash_copy;
+use super::*;
+use crate::btree::init_empty_table_root;
+use std::sync::atomic::AtomicBool;
+
+use crate::types::UserId;
+use crate::{SqlResult, SqlSession};
+
+const RIGHTS: TableId = TableId::RIGHTS;
+
+struct Fixture {
+    dir: PathBuf,
+    db: Arc<Database>,
+}
+
+fn open(dir: &Path) -> Arc<Database> {
+    let config = DbConfig {
+        page_size: 8192,
+        // The change itself has to sync.
+        sync_on_commit: false,
+        ..DbConfig::default()
+    };
+    Arc::new(Database::open(dir, config).unwrap())
+}
+
+impl Fixture {
+    fn new(name: &str) -> Self {
+        let dir = stage3_test_dir(&format!("rights_{name}"));
+        let db = open(&dir);
+        let fx = Self { dir, db };
+        fx.sql("CREATE TABLE t (a BIGINT, b VARCHAR)");
+        fx.sql("CREATE VIEW v AS SELECT a FROM t");
+        fx.sql("CREATE MATERIALIZED VIEW m AS SELECT a, COUNT(*) AS n FROM t GROUP BY a");
+        fx
+    }
+
+    fn sql(&self, sql: &str) -> SqlResult {
+        let mut session = SqlSession::new(Arc::clone(&self.db));
+        session
+            .execute(sql)
+            .unwrap_or_else(|e| panic!("{sql}: {e}"))
+    }
+
+    fn change(&self, statements: &[&str]) {
+        self.db.change_rights(statements).unwrap();
+    }
+
+    fn reopen(self) -> Self {
+        let Self { dir, db } = self;
+        drop(Arc::into_inner(db).expect("database still shared"));
+        let db = open(&dir);
+        Self { dir, db }
+    }
+
+    /// Users and rights, one per line.
+    fn state(&self) -> String {
+        state(&self.db)
+    }
+
+    /// The rows of the table, with their IDs.
+    fn rows(&self) -> Vec<(RowId, Vec<Value>)> {
+        let txn = self.db.begin_txn();
+        let ids = txn.system_row_ids(RIGHTS).unwrap();
+        let row = |id| txn.get_system(RIGHTS, id).unwrap().unwrap().values;
+        ids.into_iter().map(|id| (id, row(id))).collect()
+    }
+
+    /// Replace the row that starts with these values.
+    fn damage(&self, start: &[Value], change: impl Fn(&mut Vec<Value>)) {
+        let mut rows = self.rows();
+        rows.retain(|(_, row)| row.starts_with(start));
+        assert_eq!(rows.len(), 1, "{start:?}");
+        let (id, mut row) = rows.remove(0);
+        change(&mut row);
+        let mut txn = self.db.begin_txn();
+        assert!(txn.delete_system(RIGHTS, id).unwrap());
+        txn.insert_system(RIGHTS, row).unwrap();
+        txn.commit().unwrap();
+    }
+
+    fn close(self) {
+        drop(self.db);
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn state(db: &Database) -> String {
+    let mut lines = db.list_users().unwrap();
+    for g in db.list_grants(None, None).unwrap() {
+        lines.push(format!(
+            "{} {} {} {:?} {:?}{}",
+            g.user,
+            g.action.name(),
+            g.relation.as_deref().unwrap_or("-"),
+            g.columns,
+            g.condition,
+            g.problem.map_or(String::new(), |p| format!(" !{p}"))
+        ));
+    }
+    lines.join("\n")
+}
+
+const BEFORE: &[&str] = &[
+    "CREATE USER one",
+    "CREATE USER two",
+    "GRANT SELECT ON t TO one WHERE a > 1",
+    "GRANT SELECT (a) ON m TO one WHERE n > 1",
+    "GRANT DELETE ON v TO two",
+    "GRANT CREATE TABLE ON DATABASE TO two",
+];
+const CHANGE: &[&str] = &[
+    "GRANT SELECT (b), UPDATE (a) ON t TO one WHERE a > 2",
+    "REVOKE SELECT ON m FROM one",
+    "DROP USER two",
+    "CREATE USER three",
+    "GRANT INSERT ON v TO three",
+];
+
+#[test]
+fn a_crash_at_every_step_of_a_change_leaves_all_of_it_or_none() {
+    // The number says whether the change is durable when the hook runs.
+    for (hook, first, durable) in [
+        ("prepare", false, false),
+        ("publish", false, true),
+        // The table does not exist yet.
+        ("prepare", true, false),
+        ("publish", true, true),
+    ] {
+        let fx = Fixture::new(&format!("crash_{hook}_{first}"));
+        let change = if first { BEFORE } else { CHANGE };
+        if !first {
+            fx.change(BEFORE);
+        }
+        let before = fx.state();
+        let copy = fx.dir.with_extension("copy");
+        let _ = std::fs::remove_dir_all(&copy);
+        let seen = Arc::new(Mutex::new(String::new()));
+        let crash = {
+            let (from, to) = (fx.dir.clone(), copy.clone());
+            let (db, seen) = (Arc::downgrade(&fx.db), Arc::clone(&seen));
+            move || {
+                crash_copy(&from, &to);
+                // Until the change is durable, the old rights apply.
+                let db = db.upgrade().unwrap();
+                *seen.lock().unwrap() = format!("{}", db.rights().version());
+            }
+        };
+        let version = format!("{}", fx.db.rights().version());
+        match hook {
+            "prepare" => {
+                *fx.db.test_after_view_prepare_hook.lock().unwrap() = Some(Box::new(crash));
+            }
+            _ => {
+                *fx.db.test_before_publish_hook.lock().unwrap() = Some(Box::new(move |_| crash()));
+            }
+        }
+        fx.change(change);
+        let after = fx.state();
+        assert_ne!(before, after);
+        assert_eq!(*seen.lock().unwrap(), version, "{hook}");
+        let crashed = Fixture {
+            db: open(&copy),
+            dir: copy,
+        };
+        let expected = if durable { &after } else { &before };
+        assert_eq!(crashed.state(), *expected, "{hook} {first}");
+        // And a crash right after the call.
+        let last = fx.dir.with_extension("last");
+        let _ = std::fs::remove_dir_all(&last);
+        crash_copy(&fx.dir, &last);
+        let last = Fixture {
+            db: open(&last),
+            dir: last,
+        };
+        assert_eq!(last.state(), after);
+        // Everything can go on.
+        crashed.change(&["CREATE USER four", "GRANT SELECT ON m TO four WHERE n = 1"]);
+        let state = crashed.state();
+        let crashed = crashed.reopen();
+        assert_eq!(crashed.state(), state);
+        crashed.close();
+        last.close();
+        fx.close();
+    }
+}
+
+#[test]
+fn a_returned_change_is_synced_although_commits_are_not() {
+    let fx = Fixture::new("synced");
+    fx.change(BEFORE);
+    let synced = Arc::new(AtomicBool::new(false));
+    let hook = {
+        let synced = Arc::clone(&synced);
+        move || {
+            synced.store(true, AtomicOrdering::Release);
+            Ok(())
+        }
+    };
+    *fx.db.wal.test_sync_hook.lock().unwrap() = Some(Box::new(hook));
+    fx.sql("INSERT INTO t VALUES (1, 'x')");
+    assert!(!synced.load(AtomicOrdering::Acquire));
+    fx.change(CHANGE);
+    assert!(synced.load(AtomicOrdering::Acquire));
+    fx.close();
+}
+
+#[test]
+fn a_failed_commit_changes_nothing() {
+    let fx = Fixture::new("failed");
+    fx.change(BEFORE);
+    let (before, version) = (fx.state(), fx.db.rights().version());
+    // After the first good statements.
+    let mut change = CHANGE.to_vec();
+    change.push("GRANT SELECT ON t TO nobody");
+    let err = fx.db.change_rights(&change).unwrap_err();
+    assert!(matches!(err, Error::UserNotFound(name) if name == "nobody"));
+    assert_eq!(fx.state(), before);
+    assert_eq!(fx.db.rights().version(), version);
+    // The ID that the failed change took for `three` is still free.
+    fx.change(&["CREATE USER other"]);
+    assert_eq!(fx.db.rights().version(), version + 1);
+    // Nothing changes, so what depends on the version stays valid.
+    fx.change(&["REVOKE ALL ON v FROM one", "GRANT DELETE ON v TO two"]);
+    assert_eq!(fx.db.rights().version(), version + 1);
+    fx.close();
+}
+
+/// Nobody knows whether the change will survive, so the old rights stay until a reopen.
+#[test]
+fn an_unsynced_change_is_not_put_into_effect() {
+    let fx = Fixture::new("unknown");
+    fx.change(BEFORE);
+    let before = fx.state();
+    *fx.db.wal.test_sync_hook.lock().unwrap() =
+        Some(Box::new(|| Err(std::io::Error::other("sync failed"))));
+    let version = fx.db.rights().version();
+    let err = fx.db.change_rights(CHANGE).unwrap_err();
+    assert!(matches!(err, Error::Io(_)), "{err}");
+    assert_eq!(fx.db.rights().version(), version);
+    assert_eq!(fx.db.rights().user_id("two"), Some(2));
+    assert!(fx.db.change_rights(&["CREATE USER four"]).is_err());
+    assert!(fx.db.list_grants(None, None).is_err());
+    let fx = fx.reopen();
+    assert_ne!(fx.state(), before);
+    fx.change(&["CREATE USER four"]);
+    fx.close();
+}
+
+fn int(n: i64) -> Value {
+    Value::Int64(n)
+}
+
+/// Each damage and what is left of [`BEFORE`].
+#[test]
+fn a_damaged_row_grants_nothing_and_the_database_opens() {
+    type Damage = fn(&mut Vec<Value>);
+    let on_t = [int(2), int(1), Value::VarChar("t".into())];
+    let select_t = "one SELECT t None Some(\"a > 1\")";
+    let two = [int(1), int(2)];
+    // The row, the damage, and the lines that must be gone. The last one may show a problem.
+    let cases: Vec<(&str, &[Value], Damage)> = vec![
+        ("kind", &on_t, |r| r[0] = int(9)),
+        ("no user", &on_t, |r| r[1] = int(77)),
+        ("user 0", &on_t, |r| r[1] = int(0)),
+        ("huge user", &on_t, |r| r[1] = int(i64::MAX)),
+        ("no condition", &on_t, |r| r[7] = Value::Null),
+        ("no alias", &on_t, |r| r[2] = Value::Null),
+        ("unbound", &on_t, |r| r[7] = Value::VarChar("zz > 1".into())),
+        ("syntax", &on_t, |r| r[7] = Value::VarChar("a > ".into())),
+        ("can fail", &on_t, |r| {
+            r[7] = Value::VarChar("1 / a > 1".into())
+        }),
+        ("wrong alias", &on_t, |r| {
+            r[2] = Value::VarChar("x".into());
+            r[7] = Value::VarChar("t.a > 1".into());
+        }),
+        ("relation kind", &on_t, |r| r[3] = int(5)),
+        ("no relation", &on_t, |r| r[3] = Value::Null),
+        ("relation ID", &on_t, |r| r[4] = int(4000)),
+        ("itself", &on_t, |r| r[4] = int(RIGHTS.0.into())),
+        ("action", &on_t, |r| r[5] = int(6)),
+        ("no action", &on_t, |r| r[5] = Value::Null),
+        ("database action", &on_t, |r| r[5] = int(4)),
+        ("no column", &on_t, |r| r[6] = Value::VarBytes(vec![])),
+        ("half a column", &on_t, |r| {
+            r[6] = Value::VarBytes(vec![0, 0, 0])
+        }),
+        ("column past the end", &on_t, |r| {
+            r[6] = Value::VarBytes(vec![2, 0, 0, 0])
+        }),
+        ("column twice", &on_t, |r| {
+            r[6] = Value::VarBytes(vec![0, 0, 0, 0, 0, 0, 0, 0])
+        }),
+        ("user without a name", &two, |r| r[2] = Value::Null),
+        ("user with an empty name", &two, |r| {
+            r[2] = Value::VarChar("".into())
+        }),
+        ("user with a used name", &two, |r| {
+            r[2] = Value::VarChar("one".into())
+        }),
+    ];
+    let fx = Fixture::new("damage");
+    fx.change(BEFORE);
+    let good = fx.state();
+    fx.db.checkpoint().unwrap();
+    for (what, start, damage) in cases {
+        let dir = fx.dir.with_extension("damaged");
+        let _ = std::fs::remove_dir_all(&dir);
+        crash_copy(&fx.dir, &dir);
+        let copy = Fixture {
+            db: open(&dir),
+            dir,
+        };
+        copy.damage(start, damage);
+        let copy = copy.reopen();
+        let state = copy.state();
+        let granted: Vec<_> = state.lines().filter(|l| !l.contains(" !")).collect();
+        let lost: Vec<_> = good.lines().filter(|l| !granted.contains(l)).collect();
+        assert!(
+            granted.iter().all(|l| good.lines().any(|g| g == *l)),
+            "{what}: {state}"
+        );
+        if start == on_t {
+            assert_eq!(lost, [select_t], "{what}: {state}");
+            // A new statement repairs it.
+            copy.change(&["GRANT SELECT ON t TO one WHERE a > 1"]);
+        } else {
+            assert_eq!(lost.len(), 3, "{what}: {state}");
+            copy.change(&[
+                "CREATE USER two",
+                "GRANT DELETE ON v TO two",
+                "GRANT CREATE TABLE ON DATABASE TO two",
+            ]);
+            assert_eq!(copy.db.rights().user_id("two"), Some(3), "{what}");
+        }
+        assert_eq!(copy.state(), good, "{what}");
+        let copy = copy.reopen();
+        assert_eq!(copy.state(), good, "{what}");
+        copy.close();
+    }
+    fx.close();
+}
+
+#[test]
+fn a_right_that_is_stored_twice_grants_nothing() {
+    let fx = Fixture::new("twice");
+    fx.change(BEFORE);
+    let good = fx.state();
+    let rows = fx.rows();
+    let (_, row) = rows.iter().find(|(_, r)| r[0] == int(2)).unwrap();
+    let mut row = row.clone();
+    row[7] = Value::VarChar("a > 0".into());
+    let mut txn = fx.db.begin_txn();
+    txn.insert_system(RIGHTS, row).unwrap();
+    txn.commit().unwrap();
+    let fx = fx.reopen();
+    assert!(fx.state().contains("!the right is stored twice"));
+    fx.change(&["GRANT SELECT ON t TO one WHERE a > 1"]);
+    assert_eq!(fx.state(), good);
+    let fx = fx.reopen();
+    assert_eq!(fx.state(), good);
+    fx.close();
+}
+
+/// Without the row of the counter, the other rows and the creators still protect used IDs.
+#[test]
+fn ids_are_not_reused_even_without_the_counter() {
+    let fx = Fixture::new("counter");
+    fx.change(BEFORE);
+    fx.damage(&[int(0)], |r| r[0] = int(7));
+    let fx = fx.reopen();
+    fx.change(&["CREATE USER three"]);
+    assert_eq!(fx.db.rights().user_id("three"), Some(3));
+    fx.close();
+}
+
+#[test]
+fn unreadable_pages_leave_no_rights_and_no_changes() {
+    let fx = Fixture::new("pages");
+    fx.change(BEFORE);
+    fx.db.checkpoint().unwrap();
+    let root = fx.db.any_table_handle(RIGHTS).unwrap().root_page();
+    let Fixture { dir, db } = fx;
+    drop(db);
+    let data = dir.join("data.pax");
+    let mut bytes = std::fs::read(&data).unwrap();
+    bytes[root.0 as usize * 8192 + 5000] ^= 0xff;
+    std::fs::write(&data, bytes).unwrap();
+    let fx = Fixture {
+        db: open(&dir),
+        dir,
+    };
+    assert!(fx.db.list_users().is_err());
+    assert!(fx.db.list_grants(None, None).is_err());
+    assert!(fx.db.change_rights(&["CREATE USER one"]).is_err());
+    // The rest works, also what removes rights.
+    fx.sql("INSERT INTO t VALUES (1, 'x')");
+    fx.sql("DROP VIEW v");
+    fx.close();
+}
+
+/// A deleted row must not keep its space, neither within a session nor across reopens.
+#[test]
+fn repeated_changes_do_not_grow_the_table() {
+    let mut fx = Fixture::new("grow");
+    fx.change(BEFORE);
+    let pages = |fx: &Fixture| {
+        let handle = fx.db.any_table_handle(RIGHTS).unwrap();
+        collect_table_pages(&fx.db.bp, &handle).unwrap().len()
+    };
+    // Also those that are not pages of the table, but hold its long conditions.
+    let allocated = |fx: &Fixture| fx.db.disk.alloc_state().0;
+    let start = allocated(&fx);
+    let long = |n| {
+        let names: Vec<_> = (0..500).map(|i| format!("'{n}_{i}'")).collect();
+        format!("GRANT SELECT ON t TO one WHERE b IN ({})", names.join(","))
+    };
+    for round in 0..3 {
+        for n in 0..200 {
+            fx.change(&[&long(n)]);
+            fx.change(&[&format!("GRANT DELETE ON t TO two WHERE a = {n}")]);
+        }
+        let most = allocated(&fx) - start;
+        assert!(most < 100, "round {round}: {most} pages");
+        fx = fx.reopen();
+        assert!(pages(&fx) <= 3, "round {round}: {} pages", pages(&fx));
+    }
+    fx.close();
+}
+
+/// Users cannot create anything yet, so the creators are set by hand.
+#[test]
+fn creators_survive_every_change_of_the_catalog() {
+    let fx = Fixture::new("creators");
+    fx.change(&["CREATE USER old"]);
+    let db = &fx.db;
+    let creator = Some(UserId(41));
+    let view = db.get_view("m").unwrap().view_id();
+    let by = ViewCreator {
+        user: UserId(42),
+        rights_hash: 7,
+    };
+    let schema = TableSchema {
+        table_id: TableId(90),
+        name: "c".into(),
+        version: 1,
+        columns: vec![ColumnDef::new("a", crate::DataType::Int64, false)],
+    };
+    let root = init_empty_table_root(&db.bp, &schema, 32).unwrap();
+    let handle = TableHandle::new(schema, root, RowId(1), 32, None, creator);
+    {
+        let mut catalog = db.catalog.write().unwrap();
+        catalog.tables_by_id.insert(TableId(90), Arc::new(handle));
+        catalog.table_ids_by_name.insert("c".into(), TableId(90));
+        catalog.next_table_id = 91;
+        catalog.ordinary_views[0].creator = creator;
+        catalog.view_creators.insert(view, by);
+    }
+    for sql in [
+        "ALTER TABLE c ADD COLUMN b BIGINT",
+        "ALTER TABLE c RENAME TO d",
+        "TRUNCATE d",
+        "CREATE INDEX i ON d (a)",
+        "CREATE VIEW w AS SELECT * FROM v",
+        "CREATE MATERIALIZED VIEW n AS SELECT a FROM t",
+        "CREATE TRIGGER g INSTEAD OF DELETE ON v FOR EACH ROW
+            BEGIN DELETE FROM t WHERE a = OLD.a; END",
+        "ALTER MATERIALIZED VIEW m SET (ttl_secs = 1000)",
+        "DROP VIEW w",
+        "DROP MATERIALIZED VIEW n",
+    ] {
+        fx.sql(sql);
+        // What a crash right after the statement leaves.
+        let copy = fx.dir.with_extension("copy");
+        let _ = std::fs::remove_dir_all(&copy);
+        crash_copy(&fx.dir, &copy);
+        let crashed = open(&copy);
+        let handle = crashed.get_table_handle(TableId(90)).unwrap();
+        assert_eq!(handle.creator(), creator, "{sql}");
+        drop(handle);
+        drop(crashed);
+        let _ = std::fs::remove_dir_all(&copy);
+    }
+    let check = |db: &Database| {
+        let id = db.table_id("d").unwrap();
+        assert_eq!(db.get_table_handle(id).unwrap().creator(), creator);
+        assert_eq!(db.ordinary_view("v").unwrap().creator, creator);
+        let catalog = db.catalog.read().unwrap();
+        assert_eq!(catalog.view_creators, BTreeMap::from([(view, by)]));
+    };
+    check(&fx.db);
+    let fx = fx.reopen();
+    check(&fx.db);
+    // No user has the ID of a creator.
+    fx.change(&["CREATE USER new"]);
+    assert_eq!(fx.db.rights().user_id("new"), Some(43));
+    fx.sql("DROP MATERIALIZED VIEW m");
+    assert!(fx.db.catalog.read().unwrap().view_creators.is_empty());
+    fx.close();
+}
+
+/// The thread that drops unused views cannot change rights. They must be gone all the same.
+#[test]
+fn an_expired_view_leaves_no_usable_right() {
+    let fx = Fixture::new("expired");
+    fx.change(BEFORE);
+    let rows = fx.rows().len();
+    let view = fx.db.get_view("m").unwrap();
+    let pending = fx.db.view_dropper.begin("m").unwrap().unwrap();
+    drop(view);
+    assert!(fx.db.view_dropper.finish(pending).unwrap());
+    assert!(!fx.state().contains(" m "));
+    let rights = fx.rows().len();
+    assert_eq!(rights, rows);
+    fx.change(&["CREATE USER three"]);
+    // One user more, one right less.
+    assert_eq!(fx.rows().len(), rows);
+    let fx = fx.reopen();
+    assert!(!fx.state().contains(" m "));
+    fx.close();
+}
+
+/// A crash after the relation was dropped, but before its rights were removed.
+#[test]
+fn rights_to_a_relation_that_is_gone_end_when_the_database_opens() {
+    let fx = Fixture::new("leftover");
+    fx.change(BEFORE);
+    let rows = fx.rows().len();
+    let table = |id: i64| {
+        [
+            Value::Int64(2),
+            Value::Int64(1),
+            Value::VarChar("t".into()),
+            Value::Int64(id),
+        ]
+    };
+    // Tables and views that do not exist.
+    fx.damage(&table(0), |row| row[4] = Value::Int64(5000));
+    let fx = fx.reopen();
+    assert!(!fx.state().contains(" t "), "{}", fx.state());
+    assert_eq!(fx.rows().len(), rows - 1);
+    fx.damage(
+        &[
+            Value::Int64(2),
+            Value::Int64(2),
+            Value::Null,
+            Value::Int64(1),
+        ],
+        |row| row[4] = Value::Int64(5001),
+    );
+    let fx = fx.reopen();
+    assert!(!fx.state().contains(" v "), "{}", fx.state());
+    assert_eq!(fx.rows().len(), rows - 2);
+    fx.close();
+}
+
+/// The IDs of in-memory views are used again, so nothing about them may reach the disk.
+#[test]
+fn a_right_to_an_in_memory_view_is_not_stored() {
+    let fx = Fixture::new("memory");
+    fx.change(BEFORE);
+    let rows = fx.rows();
+    fx.sql("CREATE MATERIALIZED VIEW mem IN MEMORY AS SELECT a FROM t");
+    fx.change(&["GRANT SELECT ON mem TO one"]);
+    assert!(fx.state().contains("one SELECT mem "), "{}", fx.state());
+    assert_eq!(fx.rows(), rows);
+    fx.change(&["REVOKE SELECT ON mem FROM one"]);
+    assert!(!fx.state().contains(" mem "));
+    fx.close();
+}
+
+/// Dropping a relation while rights to it are granted must not leave a right behind.
+#[test]
+fn a_grant_that_races_with_a_drop_leaves_no_right() {
+    let fx = Fixture::new("race");
+    fx.change(BEFORE);
+    for round in 0..40 {
+        fx.sql("CREATE TABLE r (a BIGINT)");
+        let start = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            let granted = scope.spawn(|| {
+                start.wait();
+                fx.db.change_rights(&["GRANT SELECT ON r TO one"])
+            });
+            start.wait();
+            while let Err(err) = fx.db.drop_table("r") {
+                assert!(matches!(err, Error::TransactionsActive(_)), "{err}");
+            }
+            if let Err(err) = granted.join().unwrap() {
+                assert!(matches!(err, Error::TableNotFound(_)), "{err}");
+            }
+        });
+        assert_eq!(fx.rows().len(), 7, "round {round}");
+        assert_eq!(fx.db.rights().len(), 4, "round {round}");
+    }
+    fx.close();
+}

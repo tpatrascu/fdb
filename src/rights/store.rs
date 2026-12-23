@@ -1,0 +1,705 @@
+//! Loading and changing users and rights.
+//!
+//! They are the rows of [`TableId::RIGHTS`], a system table that is created on first use. Every
+//! user and every right is one row, and one more row holds the ID of the next user: without it,
+//! the ID of a dropped user could be used again.
+//!
+//! A row that makes no sense grants nothing. It never keeps a database from opening.
+
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex, MutexGuard, RwLock};
+
+use super::{Action, Condition, Right, RightKey, Rights, RightsStatement, condition};
+use crate::db::Database;
+use crate::error::{Error, Result};
+use crate::ingest::RelationId;
+use crate::sql::binder::parse_rights_statement;
+use crate::sql::types::ColumnMeta;
+use crate::sql::views::view_columns;
+use crate::types::{ColumnDef, DataType, RowId, TableId, TableSchema, UserId, Value, ViewId};
+
+/// The name of the table in the catalog. No statement finds it.
+pub const TABLE_NAME: &str = "fdb_rights";
+
+const NEXT_USER: i64 = 0;
+const USER: i64 = 1;
+const RIGHT: i64 = 2;
+
+const VIEW_NOT_LOADED: &str = "the materialized view is not loaded";
+
+/// The users and rights of a database.
+#[derive(Default)]
+pub(crate) struct RightsStore {
+    /// Replaced as a whole.
+    current: RwLock<Arc<Rights>>,
+    /// Locked during a change, also while conditions are bound. A relation that is dropped
+    /// meanwhile loses its rights afterwards. Lock order: this lock, then the locks of DDL.
+    stored: Mutex<Stored>,
+}
+
+/// What the table holds.
+#[derive(Default)]
+struct Stored {
+    rights: Arc<Rights>,
+    /// More than one row only after damage.
+    rows: BTreeMap<RowKey, Vec<RowId>>,
+    /// Nobody knows what the table holds, for this reason.
+    unknown: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum RowKey {
+    NextUser,
+    User(UserId),
+    Right(RightKey),
+}
+
+impl RowKey {
+    /// Rights to an in-memory view end with the view, at the latest when the database closes.
+    fn is_stored(&self) -> bool {
+        !matches!(self, Self::Right((_, Some(RelationId::View(id)), _)) if id.is_in_memory())
+    }
+}
+
+/// The locks protect values that are replaced as a whole or marked as unknown before a change, so
+/// a panic leaves nothing half done.
+fn lock(stored: &Mutex<Stored>) -> MutexGuard<'_, Stored> {
+    stored.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+impl RightsStore {
+    fn current(&self) -> Arc<Rights> {
+        Arc::clone(&self.current.read().unwrap_or_else(|e| e.into_inner()))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn version(&self) -> u64 {
+        self.current().version
+    }
+
+    #[cfg(test)]
+    pub(crate) fn user_id(&self, name: &str) -> Option<u32> {
+        self.current().user(name).ok().map(|id| id.0)
+    }
+
+    /// The number of rights.
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.current().rights.len()
+    }
+
+    /// Put `rights` into effect unless nothing changed.
+    fn replace(&self, mut rights: Rights) -> Arc<Rights> {
+        let mut current = self.current.write().unwrap_or_else(|e| e.into_inner());
+        if current.next_user != rights.next_user
+            || current.users != rights.users
+            || current.rights != rights.rights
+        {
+            rights.version = current.version + 1;
+            *current = Arc::new(rights);
+        }
+        Arc::clone(&current)
+    }
+}
+
+fn unreadable(reason: &str) -> Error {
+    Error::InvalidSchema(format!("table of users and rights: {reason}"))
+}
+
+fn schema() -> TableSchema {
+    let column = |name: &str, ty, nullable| ColumnDef::new(name, ty, nullable);
+    TableSchema {
+        table_id: TableId::RIGHTS,
+        name: TABLE_NAME.into(),
+        version: 1,
+        columns: vec![
+            column("kind", DataType::Int64, false),
+            column("user_id", DataType::Int64, false),
+            column("name", DataType::VarChar, true),
+            column("relation_kind", DataType::Int64, true),
+            column("relation_id", DataType::Int64, true),
+            column("action", DataType::Int64, true),
+            column("columns", DataType::VarBytes, true),
+            column("condition", DataType::VarChar, true),
+        ],
+    }
+}
+
+/// A row of the table.
+enum StoredRow {
+    /// Holds the ID.
+    NextUser(u32),
+    User(UserId, String),
+    /// The names of the columns are not checked yet, nor is the condition.
+    Right(RightKey, Right),
+}
+
+fn encode_user(id: UserId, name: &str) -> Vec<Value> {
+    let mut row = vec![
+        Value::Int64(USER),
+        Value::Int64(id.0.into()),
+        Value::VarChar(name.into()),
+    ];
+    row.resize(8, Value::Null);
+    row
+}
+
+fn encode_next_user(id: u32) -> Vec<Value> {
+    let mut row = vec![Value::Int64(NEXT_USER), Value::Int64(id.into())];
+    row.resize(8, Value::Null);
+    row
+}
+
+fn encode_right((user, relation, action): RightKey, right: &Right) -> Vec<Value> {
+    let (kind, id) = match relation {
+        None => (Value::Null, Value::Null),
+        Some(RelationId::Table(id)) => (Value::Int64(0), Value::Int64(id.0.into())),
+        Some(RelationId::View(id)) => (Value::Int64(1), Value::Int64(id.0.into())),
+    };
+    let columns = right.columns.as_ref().map(|columns| {
+        let bytes = columns.iter().flat_map(|c| c.to_le_bytes()).collect();
+        Value::VarBytes(bytes)
+    });
+    let (name, sql) = right.condition.as_ref().map_or_else(
+        || (Value::Null, Value::Null),
+        |c| {
+            let name = Value::VarChar(c.relation_name.clone());
+            (name, Value::VarChar(c.sql.clone()))
+        },
+    );
+    vec![
+        Value::Int64(RIGHT),
+        Value::Int64(user.0.into()),
+        name,
+        kind,
+        id,
+        Value::Int64(action as i64),
+        columns.unwrap_or(Value::Null),
+        sql,
+    ]
+}
+
+/// `None` if the row does not even say what it is about.
+fn decode(row: &[Value]) -> Option<StoredRow> {
+    let id = |value: &Value| match value {
+        Value::Int64(id) => u32::try_from(*id).ok().filter(|id| *id != 0),
+        _ => None,
+    };
+    let [
+        Value::Int64(row_kind),
+        user,
+        name,
+        kind,
+        relation,
+        action,
+        columns,
+        sql,
+    ] = row
+    else {
+        return None;
+    };
+    let user = id(user)?;
+    match (*row_kind, name) {
+        (NEXT_USER, _) => return Some(StoredRow::NextUser(user)),
+        (USER, Value::VarChar(name)) if !name.is_empty() => {
+            return Some(StoredRow::User(UserId(user), name.clone()));
+        }
+        (RIGHT, _) => {}
+        _ => return None,
+    }
+    let relation = match kind {
+        Value::Null => None,
+        Value::Int64(0) => Some(RelationId::Table(TableId(id(relation)?))),
+        Value::Int64(1) => Some(RelationId::View(ViewId(id(relation)?))),
+        _ => return None,
+    };
+    let Value::Int64(action) = action else {
+        return None;
+    };
+    let action = Action::ALL.into_iter().find(|a| *a as i64 == *action)?;
+    if action.is_for_database() != relation.is_none() {
+        return None;
+    }
+    let mut damaged = false;
+    let columns = match columns {
+        Value::Null => None,
+        Value::VarBytes(bytes) => {
+            let (positions, rest) = bytes.as_chunks::<4>();
+            let positions: Vec<_> = positions.iter().map(|p| u32::from_le_bytes(*p)).collect();
+            damaged |= positions.is_empty()
+                || !rest.is_empty()
+                || !positions.is_sorted_by(|a, b| a < b)
+                || action == Action::Delete;
+            Some(positions)
+        }
+        _ => {
+            damaged = true;
+            None
+        }
+    };
+    let condition = match (name, sql) {
+        (Value::Null, Value::Null) => None,
+        (Value::VarChar(name), Value::VarChar(sql)) => Some(Condition {
+            sql: sql.clone(),
+            relation_name: name.clone(),
+        }),
+        _ => {
+            damaged = true;
+            None
+        }
+    };
+    damaged |= relation.is_none() && (columns.is_some() || condition.is_some());
+    let right = Right {
+        columns,
+        condition,
+        problem: damaged.then(|| "the stored right is damaged".into()),
+    };
+    Some(StoredRow::Right((UserId(user), relation, action), right))
+}
+
+/// What `pax-inspect` prints about a row of the table.
+pub fn describe_row(row: &[Value]) -> String {
+    let (key, right) = match decode(row) {
+        None => return "damaged row".into(),
+        Some(StoredRow::NextUser(id)) => return format!("next user ID {id}"),
+        Some(StoredRow::User(id, name)) => return format!("user '{name}' (id={})", id.0),
+        Some(StoredRow::Right(key, right)) => (key, right),
+    };
+    let (user, relation, action) = key;
+    let mut text = format!("user {} may {}", user.0, action.name());
+    if let Some(columns) = right.columns {
+        text += &format!(" columns {columns:?}");
+    }
+    text += &match relation {
+        None => String::new(),
+        Some(RelationId::Table(id)) => format!(" on table {}", id.0),
+        Some(RelationId::View(id)) => format!(" on view {}", id.0),
+    };
+    if let Some(condition) = right.condition {
+        text += &format!(" where {} [{}]", condition.sql, condition.relation_name);
+    }
+    if let Some(problem) = right.problem {
+        text += &format!(" ({problem})");
+    }
+    text
+}
+
+/// One row of `SHOW GRANTS`.
+pub(crate) struct GrantInfo {
+    pub(crate) user: String,
+    /// `None` for the database.
+    pub(crate) relation: Option<String>,
+    pub(crate) action: Action,
+    /// `None` for all.
+    pub(crate) columns: Option<Vec<String>>,
+    pub(crate) condition: Option<String>,
+    pub(crate) problem: Option<String>,
+}
+
+impl Database {
+    /// Run `CREATE USER`, `DROP USER`, `GRANT` and `REVOKE` statements as one change. If one
+    /// fails, none applies.
+    ///
+    /// When this returns, the change is durable, also if `sync_on_commit` is off. It applies to
+    /// every later call, also in a transaction that is already open.
+    ///
+    /// After [`Error::CommitOutcomeUnknown`] or a failure to sync the log, the old rights stay
+    /// in effect and further changes are refused. Reopening the database shows whether the change
+    /// was stored.
+    pub fn change_rights(&self, statements: &[&str]) -> Result<()> {
+        let statements = statements.iter().map(|sql| parse_rights_statement(sql));
+        self.apply_rights_statements(&statements.collect::<Result<Vec<_>>>()?)
+    }
+
+    pub(crate) fn apply_rights_statements(&self, statements: &[RightsStatement]) -> Result<()> {
+        let mut stored = lock(&self.rights().stored);
+        stored.check_known()?;
+        let mut rights = Rights::clone(&self.rights().current());
+        self.forget_dropped(&mut rights);
+        crate::stack::preparing(self.memory_manager(), || {
+            let mut statements = statements.iter();
+            statements.try_for_each(|statement| self.apply(&mut rights, statement))
+        })?;
+        self.store_rights(&mut stored, &rights)?;
+        self.rights().replace(rights);
+        Ok(())
+    }
+
+    /// Change `rights` in memory.
+    fn apply(&self, rights: &mut Rights, statement: &RightsStatement) -> Result<()> {
+        match statement {
+            RightsStatement::CreateUser(name) => {
+                if rights.user(name).is_ok() {
+                    return Err(Error::SqlPlan(format!("user '{name}' already exists")));
+                }
+                let id = rights.next_user;
+                rights.next_user = id
+                    .checked_add(1)
+                    .ok_or_else(|| Error::SqlPlan("user IDs are exhausted".into()))?;
+                rights.users.insert(UserId(id), name.clone());
+            }
+            RightsStatement::DropUser(name) => {
+                let user = rights.user(name)?;
+                rights.users.remove(&user);
+                rights.rights.retain(|(owner, _, _), _| *owner != user);
+            }
+            RightsStatement::Grant {
+                actions,
+                relation,
+                user,
+                condition,
+            } => {
+                let user = rights.user(user)?;
+                let (relation, all) = match relation {
+                    Some(name) => {
+                        let id = self.relation_id(name)?;
+                        let columns = self.relation_columns(id);
+                        let columns = columns.ok_or_else(|| Error::TableNotFound(name.clone()))?;
+                        (Some((id, name)), columns)
+                    }
+                    None => (None, Vec::new()),
+                };
+                let condition = match (condition, relation) {
+                    (Some(sql), Some((_, name))) => {
+                        let condition = Condition {
+                            sql: sql.clone(),
+                            relation_name: name.clone(),
+                        };
+                        condition::check(&condition, &all)?;
+                        Some(condition)
+                    }
+                    _ => None,
+                };
+                for (action, columns) in actions {
+                    let columns = columns.as_ref();
+                    let right = Right {
+                        columns: columns.map(|names| positions(names, &all)).transpose()?,
+                        condition: condition.clone(),
+                        problem: None,
+                    };
+                    let key = (user, relation.map(|(id, _)| id), *action);
+                    rights.rights.insert(key, Arc::new(right));
+                }
+            }
+            RightsStatement::Revoke {
+                actions,
+                relation,
+                user,
+            } => {
+                let user = rights.user(user)?;
+                let relation = relation.as_ref();
+                let relation = relation.map(|name| self.relation_id(name)).transpose()?;
+                for action in actions {
+                    rights.rights.remove(&(user, relation, *action));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Make the table hold `rights`, durably. If this fails, it still holds the old rights, unless
+    /// `stored` is marked as unknown.
+    fn store_rights(&self, stored: &mut Stored, rights: &Rights) -> Result<()> {
+        let old = Arc::clone(&stored.rights);
+        let deleted: Vec<RowKey> = (stored.rows.keys().copied())
+            .filter(|key| match key {
+                RowKey::NextUser => rights.next_user != old.next_user,
+                RowKey::User(id) => match (rights.users.get(id), old.users.get(id)) {
+                    (Some(new), Some(old)) => new != old,
+                    _ => true,
+                },
+                RowKey::Right(key) => match (rights.rights.get(key), old.rights.get(key)) {
+                    (Some(new), Some(old)) => new != old,
+                    _ => true,
+                },
+            })
+            .collect();
+        let mut inserted = Vec::new();
+        let mut insert = |key: RowKey, row: &dyn Fn() -> Vec<Value>| {
+            let missing = !stored.rows.contains_key(&key) || deleted.binary_search(&key).is_ok();
+            if missing && key.is_stored() {
+                inserted.push((key, row()));
+            }
+        };
+        if !rights.users.is_empty() || rights.next_user != 1 {
+            insert(RowKey::NextUser, &|| encode_next_user(rights.next_user));
+        }
+        for (&id, name) in &rights.users {
+            insert(RowKey::User(id), &|| encode_user(id, name));
+        }
+        for (&key, right) in &rights.rights {
+            insert(RowKey::Right(key), &|| encode_right(key, right));
+        }
+        if deleted.is_empty() && inserted.is_empty() {
+            return Ok(());
+        }
+        if !self.system_table_exists(TableId::RIGHTS) {
+            self.create_system_table(schema())?;
+        }
+
+        let mut txn = self.begin_txn();
+        for row_id in deleted.iter().flat_map(|key| &stored.rows[key]) {
+            if !txn.delete_system(TableId::RIGHTS, *row_id)? {
+                return Err(unreadable("a stored row disappeared"));
+            }
+        }
+        let mut rows = Vec::with_capacity(inserted.len());
+        for (key, row) in inserted {
+            rows.push((key, txn.insert_system(TableId::RIGHTS, row)?));
+        }
+        // Stays if the commit panics.
+        stored.unknown = Some("a change was interrupted, reopen the database".into());
+        match txn.commit() {
+            Ok(_) | Err(Error::CommittedWithDegradedCdc { .. }) => {}
+            Err(err) => {
+                if !matches!(err, Error::CommitOutcomeUnknown { .. }) {
+                    stored.unknown = None;
+                }
+                return Err(err);
+            }
+        }
+        // Also if commits do not wait for it.
+        self.sync_commits()?;
+        stored.unknown = None;
+        for key in &deleted {
+            stored.rows.remove(key);
+        }
+        let rows = rows.into_iter().map(|(key, row_id)| (key, vec![row_id]));
+        stored.rows.extend(rows);
+        stored.rights = Arc::new(rights.clone());
+        Ok(())
+    }
+
+    /// Remove the rights to relations that no longer exist. Call without any DDL lock.
+    ///
+    /// An error is not reported, because the relation is gone in any case. Its ID is never used
+    /// again, so what stays in the table is harmless, and the next change removes it.
+    pub(crate) fn remove_rights_to_dropped(&self) {
+        let mut stored = lock(&self.rights().stored);
+        let mut rights = Rights::clone(&self.rights().current());
+        self.forget_dropped(&mut rights);
+        let rights = self.rights().replace(rights);
+        if stored.check_known().is_ok() {
+            let _ = self.store_rights(&mut stored, &rights);
+        }
+    }
+
+    fn forget_dropped(&self, rights: &mut Rights) {
+        let mut last = (None, true);
+        rights.rights.retain(|(_, relation, _), _| {
+            if last.0 != *relation {
+                last = (
+                    *relation,
+                    relation.is_none_or(|id| self.relation_name(id).is_some()),
+                );
+            }
+            last.1
+        });
+    }
+
+    /// Read users and rights. Those to materialized views, and to relations that no longer exist,
+    /// grant nothing before [`Self::finish_loading_rights`] binds or removes them.
+    pub(crate) fn load_rights(&self) -> Result<()> {
+        if !self.system_table_exists(TableId::RIGHTS) {
+            return Ok(());
+        }
+        let mut stored = lock(&self.rights().stored);
+        let txn = self.begin_txn();
+        let row_ids = match txn.system_row_ids(TableId::RIGHTS) {
+            Err(err @ (Error::CorruptPage { .. } | Error::InvalidSchema(_))) => {
+                stored.unknown = Some(err.to_string());
+                return Ok(());
+            }
+            row_ids => row_ids?,
+        };
+        let mut rights = Rights::default();
+        for row_id in row_ids {
+            let row = match txn.get_system(TableId::RIGHTS, row_id) {
+                Err(Error::CorruptPage { .. } | Error::InvalidSchema(_)) => continue,
+                row => row?,
+            };
+            let Some(row) = row.and_then(|row| decode(&row.values)) else {
+                continue;
+            };
+            let (key, user) = match row {
+                StoredRow::NextUser(id) => {
+                    rights.next_user = rights.next_user.max(id);
+                    (RowKey::NextUser, None)
+                }
+                StoredRow::User(id, name) => {
+                    if rights.user(&name).is_err() {
+                        rights.users.entry(id).or_insert(name);
+                    }
+                    (RowKey::User(id), Some(id))
+                }
+                StoredRow::Right(key, mut right) => {
+                    if rights.rights.contains_key(&key) {
+                        right.problem = Some("the right is stored twice".into());
+                    }
+                    rights.rights.insert(key, Arc::new(right));
+                    (RowKey::Right(key), Some(key.0))
+                }
+            };
+            // In case the counter is damaged.
+            if let Some(id) = user {
+                rights.next_user = rights.next_user.max(id.0.saturating_add(1));
+            }
+            stored.rows.entry(key).or_default().push(row_id);
+        }
+        rights.next_user = rights.next_user.max(self.max_creator().saturating_add(1));
+        drop(txn);
+
+        let users = &rights.users;
+        rights
+            .rights
+            .retain(|(user, ..), _| users.contains_key(user));
+        self.check_loaded(&mut rights, |_| true);
+        stored.rights = Arc::new(rights.clone());
+        self.rights().replace(rights);
+        Ok(())
+    }
+
+    /// The part of [`Self::load_rights`] that needs the materialized views.
+    pub(crate) fn finish_loading_rights(&self) {
+        let mut stored = lock(&self.rights().stored);
+        let mut rights = Rights::clone(&self.rights().current());
+        self.check_loaded(&mut rights, |right| {
+            right.problem.as_deref() == Some(VIEW_NOT_LOADED)
+        });
+        stored.rights = self.rights().replace(rights);
+        if self.system_table_exists(TableId::RIGHTS) && stored.check_known().is_ok() {
+            // Later changes reuse the space of deleted rows once a page is full.
+            let _ = self.vacuum_system_table(TableId::RIGHTS);
+        }
+        drop(stored);
+        self.remove_rights_to_dropped();
+    }
+
+    /// Set the problems of the rights that `select` accepts.
+    fn check_loaded(&self, rights: &mut Rights, select: impl Fn(&Right) -> bool) {
+        for ((_, relation, _), right) in &mut rights.rights {
+            let Some(relation) = relation.filter(|_| select(right)) else {
+                continue;
+            };
+            let right = Arc::make_mut(right);
+            let Some(columns) = self.relation_columns(relation) else {
+                right.problem = Some(VIEW_NOT_LOADED.into());
+                continue;
+            };
+            if right.problem.as_deref() == Some(VIEW_NOT_LOADED) {
+                right.problem = None;
+            }
+            if right.problem.is_some() {
+                continue;
+            }
+            let last = right.columns.as_ref().and_then(|columns| columns.last());
+            if last.is_some_and(|last| *last as usize >= columns.len()) {
+                right.problem = Some("a column does not exist".into());
+            } else if let Some(condition) = &right.condition {
+                let checked = crate::stack::preparing(self.memory_manager(), || {
+                    condition::check(condition, &columns)
+                });
+                right.problem = checked
+                    .err()
+                    .map(|err| format!("the condition cannot be bound: {err}"));
+            }
+        }
+    }
+
+    /// The names of all users, sorted.
+    pub(crate) fn list_users(&self) -> Result<Vec<String>> {
+        self.check_rights_known()?;
+        let mut names: Vec<_> = self.rights().current().users.values().cloned().collect();
+        names.sort();
+        Ok(names)
+    }
+
+    /// The rights to one relation or of one user, if given, sorted by user and relation.
+    pub(crate) fn list_grants(
+        &self,
+        relation: Option<&str>,
+        user: Option<&str>,
+    ) -> Result<Vec<GrantInfo>> {
+        self.check_rights_known()?;
+        let rights = self.rights().current();
+        let relation = relation.map(|name| self.relation_id(name)).transpose()?;
+        let user = user.map(|name| rights.user(name)).transpose()?;
+        let mut grants = Vec::new();
+        for ((owner, target, action), right) in &rights.rights {
+            if relation.is_some() && *target != relation || user.is_some_and(|user| user != *owner)
+            {
+                continue;
+            }
+            let name = target.map(|id| self.relation_name(id));
+            // Dropped since.
+            if name == Some(None) {
+                continue;
+            }
+            let all = target.and_then(|id| self.relation_columns(id));
+            let columns = right.columns.as_ref().map(|columns| {
+                let name = |c: &u32| {
+                    let column = all.as_ref().and_then(|all| all.get(*c as usize));
+                    column.map_or_else(|| format!("?{c}"), |column| column.name.clone())
+                };
+                columns.iter().map(name).collect()
+            });
+            grants.push(GrantInfo {
+                user: rights.users[owner].clone(),
+                relation: name.flatten(),
+                action: *action,
+                columns,
+                condition: right.condition.as_ref().map(|c| c.sql.clone()),
+                problem: right.problem.clone(),
+            });
+        }
+        // Stable, so the actions keep their order.
+        grants.sort_by(|a, b| (&a.user, &a.relation).cmp(&(&b.user, &b.relation)));
+        Ok(grants)
+    }
+
+    fn check_rights_known(&self) -> Result<()> {
+        lock(&self.rights().stored).check_known()
+    }
+
+    fn relation_columns(&self, id: RelationId) -> Option<Vec<ColumnMeta>> {
+        match id {
+            RelationId::Table(id) => {
+                let columns = self.table_schema(id).ok()?.columns.into_iter();
+                let columns = columns.map(|c| ColumnMeta::new(c.name, c.data_type, c.nullable));
+                Some(columns.collect())
+            }
+            RelationId::View(id) => match self.ordinary_view_state(id) {
+                Some((view, _)) => Some(view.columns),
+                None => self.view_by_id(id).map(|view| view_columns(&view)),
+            },
+        }
+    }
+}
+
+impl Stored {
+    fn check_known(&self) -> Result<()> {
+        match &self.unknown {
+            Some(reason) => Err(unreadable(reason)),
+            None => Ok(()),
+        }
+    }
+}
+
+/// The sorted positions of `names`.
+fn positions(names: &[String], columns: &[ColumnMeta]) -> Result<Vec<u32>> {
+    let mut positions = Vec::with_capacity(names.len());
+    for name in names {
+        let mut found = (0..).zip(columns).filter(|(_, c)| c.name == *name);
+        let position = match (found.next(), found.next()) {
+            (Some((position, _)), None) => position,
+            (None, _) => return Err(Error::SqlPlan(format!("unknown column '{name}'"))),
+            _ => return Err(Error::SqlPlan(format!("column '{name}' is ambiguous"))),
+        };
+        if positions.contains(&position) {
+            return Err(Error::SqlPlan(format!("column '{name}' is listed twice")));
+        }
+        positions.push(position);
+    }
+    positions.sort_unstable();
+    Ok(positions)
+}

@@ -109,6 +109,7 @@ pub(super) fn is_temporary(error: &Error, of_source: bool) -> bool {
         | Error::ReplicatedTableReadOnly { .. }
         | Error::SubscriptionNotReady(_)
         | Error::SubscriptionNotFound(_)
+        | Error::UserNotFound(_)
         | Error::SubscriptionAlreadyExists(_)
         | Error::SubscriptionInvalid(_) => false,
     }

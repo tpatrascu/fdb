@@ -122,6 +122,13 @@ pub enum BoundStatement {
     ShowCdcObjects,
     ShowIngestStreams,
     ShowSubscriptions,
+    ChangeRights(RightsStatement),
+    ShowUsers,
+    /// Only the rights to one relation or of one user, if given.
+    ShowGrants {
+        relation: Option<String>,
+        user: Option<String>,
+    },
     DropTable {
         name: String,
         if_exists: bool,

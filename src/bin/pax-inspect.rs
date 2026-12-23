@@ -20,11 +20,11 @@ use fdb::index::key::decode_entry_row_id;
 use fdb::page::btree_internal::BTreeInternalRef;
 use fdb::page::index_page::{IndexInternalRef, IndexLeafRef, index_page_owner};
 use fdb::page::meta::{CatalogData, MetaPageData};
-use fdb::page::pax_leaf::{NoOverflowReader, PaxLeafRef};
+use fdb::page::pax_leaf::{NoOverflowReader, OverflowReader, PaxLeafRef};
 use fdb::page::varlen::{VarKind, read_overflow_page};
 use fdb::page::{PageHeader, PageType, read_free_page_next, verify_page_checksum};
 use fdb::storage::disk::DiskManager;
-use fdb::types::{IndexId, PageId, RowId, TableId};
+use fdb::types::{IndexId, PageId, RowId, TableId, TableSchema};
 use fdb::wal::manager::WalManager;
 
 fn main() {
@@ -136,6 +136,23 @@ fn cmd_summary(db_dir: &Path) -> fdb::Result<()> {
     for (id, secs) in &catalog.view_ttl {
         println!("View {} TTL {} s", id.0, secs);
     }
+    for entry in &catalog.ordinary_views {
+        if let Some(user) = entry.creator {
+            println!("View {} created by user {}", entry.view_id.0, user.0);
+        }
+    }
+    for (id, creator) in &catalog.view_creators {
+        println!(
+            "View {} created by user {}, rights hash {:016x}",
+            id.0, creator.user.0, creator.rights_hash
+        );
+    }
+    for entry in &catalog.tables {
+        if entry.schema.table_id.is_system() && entry.schema.name == fdb::rights::TABLE_NAME {
+            println!("Users and rights at the last checkpoint:");
+            print_rights(&disk, &entry.schema, entry.root_page_id)?;
+        }
+    }
     for entry in &catalog.subscriptions {
         println!(
             "Subscription '{}' (id={}, {:?}, source={}, slot='{}' generation {}, DDL applied up to {})",
@@ -180,7 +197,7 @@ fn cmd_summary(db_dir: &Path) -> fdb::Result<()> {
             0.0
         };
         println!(
-            "\n  Table '{}' (id={}, schema_v={}, root=Page {}, height={}{})",
+            "\n  Table '{}' (id={}, schema_v={}, root=Page {}, height={}{}{})",
             entry.schema.name,
             entry.schema.table_id.0,
             entry.schema.version,
@@ -188,7 +205,10 @@ fn cmd_summary(db_dir: &Path) -> fdb::Result<()> {
             height,
             entry
                 .owner
-                .map_or_else(String::new, |id| format!(", owner=subscription {}", id.0))
+                .map_or_else(String::new, |id| format!(", owner=subscription {}", id.0)),
+            entry
+                .creator
+                .map_or_else(String::new, |id| format!(", creator=user {}", id.0))
         );
         println!(
             "    Nodes: {} internal, {} PAX leaves | Occupied slots: {}/{} ({:.1}% fill)",
@@ -244,6 +264,55 @@ fn cmd_summary(db_dir: &Path) -> fdb::Result<()> {
                 idx_leaves,
                 idx_entries
             );
+        }
+    }
+    Ok(())
+}
+
+struct OverflowPages<'a>(&'a DiskManager);
+
+impl OverflowReader for OverflowPages<'_> {
+    fn read_overflow(&self, first_page: PageId, total_len: usize) -> fdb::Result<Vec<u8>> {
+        let mut data = Vec::new();
+        let mut next = first_page;
+        while data.len() < total_len {
+            let buf = self.0.read_page(next)?;
+            let (after, part) = read_overflow_page(&buf, next)?;
+            if part.is_empty() {
+                return Err(fdb::Error::CorruptPage {
+                    page_id: next,
+                    reason: "empty overflow page".into(),
+                });
+            }
+            data.extend_from_slice(part);
+            next = after;
+        }
+        data.truncate(total_len);
+        Ok(data)
+    }
+}
+
+/// Print the rows that nobody deleted.
+fn print_rights(disk: &DiskManager, schema: &TableSchema, page_id: PageId) -> fdb::Result<()> {
+    let buf = disk.read_page(page_id)?;
+    if PageHeader::read_from(&buf, Some(page_id))?.page_type == PageType::BTreeInternal {
+        let internal = BTreeInternalRef::new(&buf)?;
+        print_rights(disk, schema, internal.leftmost_child())?;
+        for entry in internal.entries() {
+            print_rights(disk, schema, PageId(entry.child))?;
+        }
+        return Ok(());
+    }
+    let leaf = PaxLeafRef::new(&buf)?;
+    leaf.validate_for_schema(schema)?;
+    for slot in (0..leaf.slot_capacity()).filter(|&slot| leaf.is_occupied(slot)) {
+        if leaf.xmaxs()[slot] == 0 {
+            let row = leaf.read_row(schema, slot, None, &OverflowPages(disk));
+            let text = row.map_or_else(
+                |err| format!("damaged row: {err}"),
+                |row| fdb::rights::describe_row(&row),
+            );
+            println!("  {text}");
         }
     }
     Ok(())

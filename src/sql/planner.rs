@@ -28,6 +28,7 @@ use crate::exec::vec_expr::VecExpr;
 use crate::page::meta::{
     OrdinaryViewEntry, RequestedStorage, TriggerEvent, ViewOptions, ViewRefreshMode, ViewTrigger,
 };
+use crate::rights::RightsStatement;
 use crate::sql::binder::{
     AggKind, BoundAlterDatabaseCdc, BoundConflictTarget, BoundDelete, BoundInsert,
     BoundInsertSource, BoundMerge, BoundOnConflict, BoundQuery, BoundRelation,
@@ -344,6 +345,12 @@ pub enum PhysicalPlan {
     ShowCdcObjects,
     ShowIngestStreams,
     ShowSubscriptions,
+    ChangeRights(RightsStatement),
+    ShowUsers,
+    ShowGrants {
+        relation: Option<String>,
+        user: Option<String>,
+    },
     DropTable {
         name: String,
         if_exists: bool,
@@ -699,6 +706,11 @@ fn plan_stmt_inner(
         BoundStatement::ShowCdcObjects => Ok(PhysicalPlan::ShowCdcObjects),
         BoundStatement::ShowIngestStreams => Ok(PhysicalPlan::ShowIngestStreams),
         BoundStatement::ShowSubscriptions => Ok(PhysicalPlan::ShowSubscriptions),
+        BoundStatement::ChangeRights(statement) => Ok(PhysicalPlan::ChangeRights(statement)),
+        BoundStatement::ShowUsers => Ok(PhysicalPlan::ShowUsers),
+        BoundStatement::ShowGrants { relation, user } => {
+            Ok(PhysicalPlan::ShowGrants { relation, user })
+        }
         BoundStatement::DropTable { name, if_exists } => {
             Ok(PhysicalPlan::DropTable { name, if_exists })
         }
@@ -4833,6 +4845,15 @@ impl PhysicalPlan {
             }
             PhysicalPlan::ShowSubscriptions => {
                 let _ = write!(out, "{pad}ShowSubscriptions");
+            }
+            PhysicalPlan::ChangeRights(statement) => {
+                let _ = write!(out, "{pad}ChangeRights [{}]", statement.tag());
+            }
+            PhysicalPlan::ShowUsers => {
+                let _ = write!(out, "{pad}ShowUsers");
+            }
+            PhysicalPlan::ShowGrants { .. } => {
+                let _ = write!(out, "{pad}ShowGrants");
             }
             PhysicalPlan::DropTable { name, .. } => {
                 let _ = write!(out, "{pad}DropTable [table={name}]");

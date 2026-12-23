@@ -18,8 +18,8 @@
 | U7 | M5 | Subscriptions with the rights of a user | UP-23 | U5 |
 | U8 | M6 | Costs, documentation and release checks | §12, §13 | U6, U7 |
 
-[FRT](../../frt/specs/frt_design_v1.md) needs U1–U5 for its first step. U1 is useful
-on its own and done, see the [results](user_permissions_results.md). Each phase leaves the full test suite
+[FRT](../../frt/specs/frt_design_v1.md) needs U1–U5 for its first step. U1 and U2 are
+done, see the [results](user_permissions_results.md). Each phase leaves the full test suite
 passing and can be one commit.
 
 **A statement stays refused until the phase that checks it.** After U3, a session with a
@@ -81,6 +81,9 @@ tests changes, except for F-01. Compare the times of a two-table index join over
 with plain filters with the switch on and off, and record them.
 
 ## 4. U2 — Users and rights
+
+**Done.** Differences from these steps and what U3 should know are in the
+[results](user_permissions_results.md).
 
 Create `src/rights/` with `mod.rs` (rights in memory), `store.rs` (loading and changing)
 and `condition.rs`.

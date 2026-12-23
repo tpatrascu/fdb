@@ -23,7 +23,7 @@ The crate root [lib.rs](../src/lib.rs) re-exports the engine surface by function
 | Area | Root re-exports (`fdb::*`) | Source module |
 | --- | --- | --- |
 | Database & transactions | `Database`, `DbConfig`, `DatabaseStats`, `ViewCheckpointStats`, `ViewRecoveryStats`, `Transaction`, `OwnedTransaction` | [db.rs](../src/db/mod.rs) |
-| Schema & values | `TableId`, `IndexId`, `ViewId`, `RowId`, `TxnId`, `PageId`, `Lsn`, `Weight`, `DataType`, `ColumnDef`, `TableSchema`, `IndexDef`, `Value`, `OrdValue`, `Row`, `RowTuple`, `values_to_tuple` | [types.rs](../src/types.rs) |
+| Schema & values | `TableId`, `IndexId`, `ViewId`, `UserId`, `RowId`, `TxnId`, `PageId`, `Lsn`, `Weight`, `DataType`, `ColumnDef`, `TableSchema`, `IndexDef`, `Value`, `OrdValue`, `Row`, `RowTuple`, `values_to_tuple` | [types.rs](../src/types.rs) |
 | Errors | `Error`, `Result` | [error.rs](../src/error.rs) |
 | Storage, WAL & hints | `DEFAULT_PAGE_SIZE`, `BufferPoolStats`, `FetchHint`, `GroupCommitConfig`, `WalStats`, `HintSweeperConfig`, `HintSweeperStats`, `HintSweepResult`, `VacuumStats`, `TableMorselPlan`, `ViewRefreshMode` | [page/mod.rs](../src/page/mod.rs), [buffer_pool.rs](../src/storage/buffer_pool.rs), [manager.rs](../src/wal/manager.rs), [hint_sweeper.rs](../src/mvcc/hint_sweeper.rs), [btree/mod.rs](../src/btree/mod.rs), [meta.rs](../src/page/meta.rs) |
 | Arrow scans & predicates | `ArrowPaxBatch`, `PaxRangeCursor`, `PaxScanConfig`, `ColumnPredicate`, `NumericAggSummary`, `aggregate_i64_batches`, `aggregate_f64_batches`, `DEFAULT_CURSOR_CHUNK_LEAVES`, `DEFAULT_TARGET_BATCH_SIZE` | [exec/mod.rs](../src/exec/mod.rs) |
@@ -171,6 +171,20 @@ updates with commits. Operations that rebuild or reclaim trees (`create_index`, 
 | `index_def` | `(&self, index_id: IndexId) -> Result<IndexDef>` | Returns the `IndexDef` for `index_id` (`Error::IndexIdNotFound` if missing). |
 | `list_indexes` | `(&self, table_id: TableId) -> Result<Vec<IndexDef>>` | Lists all indexes attached to `table_id` (`Error::TableIdNotFound` if missing). |
 | `all_indexes` | `(&self) -> Vec<IndexDef>` | Lists all indexes across all tables, sorted by `IndexId`. |
+
+#### Users and rights ([rights/store.rs](../src/rights/store.rs))
+
+`Database::change_rights(&self, statements: &[&str]) -> Result<()>` runs `CREATE USER`, `DROP USER`, `GRANT` and `REVOKE` statements as one change, see [SQL.md](SQL.md#users-and-rights). If one fails, none applies. Each string holds one statement, and later ones see the effect of earlier ones.
+
+```rust
+db.change_rights(&[
+    "CREATE USER notes",
+    "GRANT SELECT, INSERT, UPDATE (body) ON notes TO notes WHERE app = 'notes'",
+    "GRANT CREATE VIEW ON DATABASE TO notes",
+])?;
+```
+
+The change is durable when the call returns, also if `sync_on_commit` is off. After `CommitOutcomeUnknown` or an I/O error of the log, the old rights stay in effect and further changes fail until the database is reopened. Rights are not enforced yet.
 
 ### Data types and `Value` mapping ([types.rs](../src/types.rs))
 

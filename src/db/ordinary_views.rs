@@ -253,6 +253,12 @@ impl Database {
     }
 
     pub(crate) fn drop_ordinary_view(&self, name: &str, if_exists: bool) -> Result<()> {
+        self.drop_ordinary_view_locked(name, if_exists)?;
+        self.remove_rights_to_dropped();
+        Ok(())
+    }
+
+    fn drop_ordinary_view_locked(&self, name: &str, if_exists: bool) -> Result<()> {
         let _checkpoint = self.checkpoint_gate.read().unwrap();
         let _order = self.commit_ddl_gate.write().unwrap();
         let _persist = self.catalog_persist_lock.lock().unwrap();

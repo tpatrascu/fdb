@@ -1400,6 +1400,48 @@ fn execute_plan_inner(
                 rows,
             })
         }
+        PhysicalPlan::ChangeRights(statement) => {
+            let tag = statement.tag();
+            ensure_no_open_txn(active_txn, tag)?;
+            db.apply_rights_statements(std::slice::from_ref(statement))?;
+            Ok(SqlResult::CommandOk { tag: tag.into() })
+        }
+        PhysicalPlan::ShowUsers => Ok(SqlResult::Query {
+            columns: vec![ColumnMeta::new("user_name", DataType::VarChar, false)],
+            rows: (db.list_users()?.into_iter())
+                .map(|name| vec![Value::VarChar(name)])
+                .collect(),
+        }),
+        PhysicalPlan::ShowGrants { relation, user } => {
+            let optional = |value: Option<String>| value.map_or(Value::Null, Value::VarChar);
+            let rows = db
+                .list_grants(relation.as_deref(), user.as_deref())?
+                .into_iter()
+                .map(|grant| {
+                    vec![
+                        Value::VarChar(grant.user),
+                        Value::VarChar(grant.action.name().into()),
+                        optional(grant.relation),
+                        optional(grant.columns.map(|names| names.join(", "))),
+                        optional(grant.condition),
+                        optional(grant.problem),
+                    ]
+                })
+                .collect();
+            Ok(SqlResult::Query {
+                columns: [
+                    ("user_name", false),
+                    ("action", false),
+                    ("relation_name", true),
+                    ("columns", true),
+                    ("condition", true),
+                    ("problem", true),
+                ]
+                .map(|(name, nullable)| ColumnMeta::new(name, DataType::VarChar, nullable))
+                .to_vec(),
+                rows,
+            })
+        }
         PhysicalPlan::DropTable { name, if_exists } => {
             if let Some(store) = temp
                 && let Some(id) = store.id(name)
@@ -1828,7 +1870,9 @@ pub(crate) fn execute_session_stream<'a>(
         | PhysicalPlan::ShowCdcConfig
         | PhysicalPlan::ShowCdcObjects
         | PhysicalPlan::ShowIngestStreams
-        | PhysicalPlan::ShowSubscriptions => {
+        | PhysicalPlan::ShowSubscriptions
+        | PhysicalPlan::ShowUsers
+        | PhysicalPlan::ShowGrants { .. } => {
             let mut no_txn = None;
             let mut cloned_settings = settings.clone();
             let mut ignored_stats = ExecutionStats::default();

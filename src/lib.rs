@@ -20,6 +20,7 @@ pub mod index;
 pub mod ingest;
 pub mod mvcc;
 pub mod page;
+pub mod rights;
 pub mod sql;
 mod stack;
 pub mod storage;
@@ -267,6 +268,6 @@ pub use storage::buffer_pool::{BufferPoolStats, FetchHint};
 pub use types::{
     ColumnDef, DataType, DatabaseId, IndexDef, IndexId, Lsn, MAX_ARRAY_ELEMENTS, MAX_LIST_DEPTH,
     OrdValue, PageId, Row, RowId, RowTuple, ScalarType, SubscriptionId, TableId, TableSchema,
-    TxnId, Value, ViewId, Weight, values_to_tuple,
+    TxnId, UserId, Value, ViewId, Weight, values_to_tuple,
 };
 pub use wal::manager::{GroupCommitConfig, WalStats};

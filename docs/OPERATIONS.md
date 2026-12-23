@@ -154,7 +154,8 @@ What `Database::vacuum` actually does ([`db.rs`](../src/db/mod.rs), [`btree/mod.
      remain in the B+ tree and reuse their slots for future inserts in their `RowId` fence range.
      The internal table that stores the positions of ingest streams is an exception. The engine
      vacuums it on first use and after every 100,000 changes, and frees all pages but one if the
-     remaining rows fit in it. They do for a few hundred streams with short names.
+     remaining rows fit in it. They do for a few hundred streams with short names. The table of users
+     and rights is vacuumed when the database opens.
    - It does **not** compact dead bytes inside `IndexLeaf` pages immediately (pruned index keys add
      to `IndexLeaf::dead_bytes`, which is reclaimed when that index leaf next compacts or splits).
    - It is **completely decoupled from CDC retention**: lagging CDC slots never block `VACUUM`, and
@@ -301,7 +302,7 @@ CHECKPOINT;
 Reads `MetaPage` (`PageId(0)`) and `CatalogPage` (`PageId(1)`), then walks every table and
 secondary index B+ tree to report format version, database ID, page size, allocation/free-list
 state, checkpoint and CDC watermarks, subscriptions to other databases with the owners of their
-tables, schemas, tree heights, and leaf fill factors.
+tables, users and their rights as of the last checkpoint, creators of tables and views, schemas, tree heights, and leaf fill factors.
 
 ```text
 === fdb Database Summary: /path/to/demo_db ===

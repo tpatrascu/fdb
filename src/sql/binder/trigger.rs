@@ -137,7 +137,7 @@ pub(super) fn is_create_trigger(sig: &[&Token]) -> bool {
 }
 
 /// Byte ranges of `tokens` in `sql`. The tokenizer counts characters, not bytes.
-fn token_ranges(sql: &str, tokens: &[&TokenWithSpan]) -> Vec<Range<usize>> {
+pub(super) fn token_ranges(sql: &str, tokens: &[&TokenWithSpan]) -> Vec<Range<usize>> {
     let mut at = Location::from((1, 1));
     let mut chars = sql.char_indices();
     let mut offset = 0;

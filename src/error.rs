@@ -223,6 +223,8 @@ pub enum Error {
     /// snapshot of this transaction.
     SubscriptionNotReady(String),
     SubscriptionNotFound(String),
+    /// There is no database user with this name.
+    UserNotFound(String),
     SubscriptionAlreadyExists(String),
     /// The subscription cannot be created or continued like this.
     SubscriptionInvalid(String),
@@ -516,6 +518,7 @@ impl fmt::Display for Error {
                 f,
                 "the initial copy of subscription '{name}' is not complete in this snapshot"
             ),
+            Error::UserNotFound(name) => write!(f, "user '{name}' not found"),
             Error::SubscriptionNotFound(name) => write!(f, "subscription '{name}' not found"),
             Error::SubscriptionAlreadyExists(name) => {
                 write!(f, "subscription '{name}' already exists")

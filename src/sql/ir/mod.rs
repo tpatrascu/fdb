@@ -671,11 +671,21 @@ impl MirExpr {
     }
 
     pub fn from_bound_expr_no_cols(expr: &BoundExpr) -> Result<MirExpr> {
-        crate::stack::try_guarded(|| Self::from_bound_node(expr))
+        Self::from_bound(expr, false)
     }
 
-    fn from_bound_node(expr: &BoundExpr) -> Result<MirExpr> {
+    /// Lower an expression over the columns of one relation. Column `i` becomes `ColId(i)`.
+    pub(crate) fn from_bound_expr(expr: &BoundExpr) -> Result<MirExpr> {
+        Self::from_bound(expr, true)
+    }
+
+    fn from_bound(expr: &BoundExpr, cols: bool) -> Result<MirExpr> {
+        crate::stack::try_guarded(|| Self::from_bound_node(expr, cols))
+    }
+
+    fn from_bound_node(expr: &BoundExpr, cols: bool) -> Result<MirExpr> {
         Ok(match expr {
+            BoundExpr::ColumnRef { index, .. } if cols => MirExpr::Col(ColId(*index as u32)),
             BoundExpr::ColumnRef { name, .. } => {
                 return Err(Error::SqlPlan(format!(
                     "unexpected column reference '{name}' in constant expression"
@@ -690,7 +700,7 @@ impl MirExpr {
             BoundExpr::Literal(v) => MirExpr::Literal(v.clone()),
             BoundExpr::Unary { op, expr } => MirExpr::Unary {
                 op: *op,
-                expr: Box::new(Self::from_bound_expr_no_cols(expr)?),
+                expr: Box::new(Self::from_bound(expr, cols)?),
             },
             BoundExpr::Binary {
                 left,
@@ -700,28 +710,26 @@ impl MirExpr {
                 let chain = collect_bound_chain(left, right, *op);
                 let mut mirs = Vec::with_capacity(chain.len());
                 for item in chain {
-                    mirs.push(Self::from_bound_expr_no_cols(item)?);
+                    mirs.push(Self::from_bound(item, cols)?);
                 }
                 fold_balanced_mir(mirs, *op)
             }
             BoundExpr::Binary { left, op, right } => MirExpr::Binary {
-                left: Box::new(Self::from_bound_expr_no_cols(left)?),
+                left: Box::new(Self::from_bound(left, cols)?),
                 op: *op,
-                right: Box::new(Self::from_bound_expr_no_cols(right)?),
+                right: Box::new(Self::from_bound(right, cols)?),
             },
-            BoundExpr::IsNull(e) => MirExpr::IsNull(Box::new(Self::from_bound_expr_no_cols(e)?)),
-            BoundExpr::IsNotNull(e) => {
-                MirExpr::IsNotNull(Box::new(Self::from_bound_expr_no_cols(e)?))
-            }
+            BoundExpr::IsNull(e) => MirExpr::IsNull(Box::new(Self::from_bound(e, cols)?)),
+            BoundExpr::IsNotNull(e) => MirExpr::IsNotNull(Box::new(Self::from_bound(e, cols)?)),
             BoundExpr::Between {
                 expr,
                 low,
                 high,
                 negated,
             } => MirExpr::Between {
-                expr: Box::new(Self::from_bound_expr_no_cols(expr)?),
-                low: Box::new(Self::from_bound_expr_no_cols(low)?),
-                high: Box::new(Self::from_bound_expr_no_cols(high)?),
+                expr: Box::new(Self::from_bound(expr, cols)?),
+                low: Box::new(Self::from_bound(low, cols)?),
+                high: Box::new(Self::from_bound(high, cols)?),
                 negated: *negated,
             },
             BoundExpr::InList {
@@ -731,10 +739,10 @@ impl MirExpr {
             } => {
                 let mut out = Vec::with_capacity(list.len());
                 for item in list {
-                    out.push(Self::from_bound_expr_no_cols(item)?);
+                    out.push(Self::from_bound(item, cols)?);
                 }
                 MirExpr::InList {
-                    expr: Box::new(Self::from_bound_expr_no_cols(expr)?),
+                    expr: Box::new(Self::from_bound(expr, cols)?),
                     list: out,
                     negated: *negated,
                 }
@@ -745,8 +753,8 @@ impl MirExpr {
                 negated,
                 case_insensitive,
             } => MirExpr::Like {
-                expr: Box::new(Self::from_bound_expr_no_cols(expr)?),
-                pattern: Box::new(Self::from_bound_expr_no_cols(pattern)?),
+                expr: Box::new(Self::from_bound(expr, cols)?),
+                pattern: Box::new(Self::from_bound(pattern, cols)?),
                 negated: *negated,
                 case_insensitive: *case_insensitive,
             },
@@ -757,18 +765,15 @@ impl MirExpr {
             } => {
                 let operand = operand
                     .as_ref()
-                    .map(|o| Self::from_bound_expr_no_cols(o).map(Box::new))
+                    .map(|o| Self::from_bound(o, cols).map(Box::new))
                     .transpose()?;
                 let mut wt = Vec::with_capacity(when_then.len());
                 for (w, t) in when_then {
-                    wt.push((
-                        Self::from_bound_expr_no_cols(w)?,
-                        Self::from_bound_expr_no_cols(t)?,
-                    ));
+                    wt.push((Self::from_bound(w, cols)?, Self::from_bound(t, cols)?));
                 }
                 let else_expr = else_expr
                     .as_ref()
-                    .map(|e| Self::from_bound_expr_no_cols(e).map(Box::new))
+                    .map(|e| Self::from_bound(e, cols).map(Box::new))
                     .transpose()?;
                 MirExpr::Case {
                     operand,
@@ -777,13 +782,13 @@ impl MirExpr {
                 }
             }
             BoundExpr::Cast { expr, target } => MirExpr::Cast {
-                expr: Box::new(Self::from_bound_expr_no_cols(expr)?),
+                expr: Box::new(Self::from_bound(expr, cols)?),
                 target: *target,
             },
             BoundExpr::ScalarFunc { func, args } => {
                 let mut out = Vec::with_capacity(args.len());
                 for a in args {
-                    out.push(Self::from_bound_expr_no_cols(a)?);
+                    out.push(Self::from_bound(a, cols)?);
                 }
                 MirExpr::ScalarFunc {
                     func: *func,

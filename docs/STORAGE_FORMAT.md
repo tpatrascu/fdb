@@ -190,8 +190,9 @@ Implemented by `CatalogData` in [`page/meta.rs`](../src/page/meta.rs) using `Tab
 and `IndexDef::encode` in [`types.rs`](../src/types.rs):
 - Bytes `32..36`: `payload_len: u32`
 - Bytes `36..36 + payload_len`:
-  1. `table_count: u32`, followed by `TableCatalogEntry` records (`TableSchema`, `root_page_id: u32`, `next_row_id: u64`, `avg_varlen_budget: u32`, `owner: u32`)
-     - `owner` is the ID of the subscription that fills the table, or `0`. It has to agree with the relations of that subscription in item 9.
+  1. `table_count: u32`, followed by `TableCatalogEntry` records (`TableSchema`, `root_page_id: u32`, `next_row_id: u64`, `avg_varlen_budget: u32`, `owner: u32`, `creator: u32`)
+     - `owner` is the ID of the subscription that fills the table, or `0`. It has to agree with the relations of that subscription in item 10.
+     - `creator` is the ID of the [user](SQL.md#users-and-rights) who created the table, or `0` for the host. The user may have been dropped since. IDs of users are not reused. It is always `0` so far, like the other creators below, because users cannot create anything yet.
      - `TableSchema`: `table_id: u32`, `version: u32`, `name` (`u32` len + UTF-8), `col_count: u16`, per-column `ColumnDef` (`name`, `data_type` via `DataType::encode` [1 byte `1..=9` for scalars, or 2 bytes `[9 + depth, elem]` with `depth ∈ 1..=4` for `List`], `nullable: u8`, `has_default: u8`, optional encoded `Value`).
   2. `index_count: u32`, followed by `IndexCatalogEntry` records (`IndexDef`, `root_page_id: u32`)
      - `IndexDef`: `index_id: u32`, `table_id: u32`, `name` (`u32` len + UTF-8), `col_count: u16`, `[col_idx: u16; col_count]`, `unique: u8`, `is_primary: u8`.
@@ -202,9 +203,10 @@ and `IndexDef::encode` in [`types.rs`](../src/types.rs):
   5. `cdc_config`: persisted `CdcConfig` record (`capture_tag: u8` [`0 = Auto`, `1 = AllTables`, `2 = Tables` + `u32` count + ascending `TableId`s], `segment_size_bytes: u64`, `min_retention_secs: u64`, `max_retention_secs: u64`, `max_retention_bytes: u64`, `view_min_retention_secs: u64`, `view_max_retention_secs: u64`, `view_max_retention_bytes: u64`, `wal_chunk_rows: u64`, `wal_chunk_bytes: u64`, `max_txn_frame_bytes: u64`, `max_txn_delta_rows: u64`, `max_txn_delta_bytes: u64`, `sync_on_append: u8`, `table_retention_count: u32` + `(table_id: u32, flags: u8, optional u64 fields)`, `view_retention_count: u32` + `(view_id: u32, flags: u8, optional u64 fields)`). Validated on decode against live `tables` and `views` IDs and `CdcConfig::validate()`.
   6. Event-time floor count (`u32`), then entries sorted by immutable view ID. Each entry holds `view_id: u32`, `floor_micros: i64`, `effective_commit_ts: u64`, a `u32` source count and strictly sorted pairs of `table_id: u32` and zero-based `column: u32`. The catalog page WAL image carries the update. Recovery checks the cut and rebinds direct non-null timestamp sources. This changes the v1 catalog layout in place. Recreate older databases.
   7. View TTL count (`u32`), then entries sorted by view ID, without duplicates. Each entry holds `view_id: u32` and `ttl_secs: u32` (at least 1). Views without a TTL have no entry. Only CREATE, ALTER and DROP change it. The time since a view was last used is not stored. This changes the v1 catalog layout in place. Recreate older databases.
-  8. Ordinary view count (`u32`), then `OrdinaryViewEntry` records in ascending durable view ID order. Each holds a `view_id: u32`, name and defining query (each a `u32` byte length and UTF-8 bytes), a `u32` output count and, per column, its length-prefixed name, encoded `DataType` and `nullable: u8` (0 or 1). Next come a `u32` count of direct ordinary view dependencies and their `u32` IDs, then a `u32` table binding count and the same triples as in item 3. Then `check_option: u8` (0 none, 1 local, 2 cascaded) and a `u32` trigger count with the trigger records described below. Both ID lists are strictly ascending. Every referenced view has a lower ID. Ordinary views share `next_view_id` with durable materialized views. On open, the engine rebinds the queries against the saved column prefixes and verifies dependencies, outputs, check options and triggers. It never runs a trigger. No rows, checkpoint or CDC history belong to an ordinary view. This extends the V1 layout in place. Recreate databases written with the previous layout.
+  8. View creator count (`u32`), then entries sorted by view ID, without duplicates. Each entry holds `view_id: u32`, the ID of the user who created the view (`u32`, at least 1) and `rights_hash: u64`, a hash of the rights that the view was built with. Views of the host have no entry.
+  9. Ordinary view count (`u32`), then `OrdinaryViewEntry` records in ascending durable view ID order. Each holds a `view_id: u32`, name and defining query (each a `u32` byte length and UTF-8 bytes), a `u32` output count and, per column, its length-prefixed name, encoded `DataType` and `nullable: u8` (0 or 1). Next come a `u32` count of direct ordinary view dependencies and their `u32` IDs, then a `u32` table binding count and the same triples as in item 3. Then `check_option: u8` (0 none, 1 local, 2 cascaded) and a `u32` trigger count with the trigger records described below, and last `creator: u32` as in item 1. Both ID lists are strictly ascending. Every referenced view has a lower ID. Ordinary views share `next_view_id` with durable materialized views. On open, the engine rebinds the queries against the saved column prefixes and verifies dependencies, outputs, check options and triggers. It never runs a trigger. No rows, checkpoint or CDC history belong to an ordinary view. This extends the V1 layout in place. Recreate databases written with the previous layout.
      - A trigger record holds its name, `event: u8` (0 insert, 1 update, 2 delete), a `u8` flag and, if it is 1, the text of the `WHEN` condition, and a `u32` action count of at least 1. Each action holds its SQL text, `table_id: u32`, `schema_version: u32`, `visible_columns: u32`, and a `u32` count of the zero-based `u32` ordinals of the columns it writes. The ordinals keep an `INSERT` without a column list correct after `ADD COLUMN`. Strings are length-prefixed as above. Names and events are unique within a view.
-  9. Subscription count (`u32`), then `SubscriptionEntry` records in ascending ID order, then `next_subscription_id: u32`, one past the highest ID ever assigned, or `0` if there never was one. IDs are not reused. Each record, implemented in [`ingest/subscription.rs`](../src/ingest/subscription.rs), holds:
+  10. Subscription count (`u32`), then `SubscriptionEntry` records in ascending ID order, then `next_subscription_id: u32`, one past the highest ID ever assigned, or `0` if there never was one. IDs are not reused. Each record, implemented in [`ingest/subscription.rs`](../src/ingest/subscription.rs), holds:
      - `subscription_id: u32` and the unique, nonempty name.
      - The scope: `tag: u8`. `0` stands for all tables. `1` is followed by a `u32` count of at least 1 and that many table names, each with an optional predicate. `2` is followed by the name of a view, an optional predicate, a `u32` count and that many key column names. An optional string is a `u8` flag and, if it is 1, the string.
      - The prefix for the names of the local tables.
@@ -214,7 +216,7 @@ and `IndexDef::encode` in [`types.rs`](../src/types.rs):
      - `ddl_applied_ts: u64`, the source commit of the last applied DDL, or the cut of the initial copy.
      - A `u32` count of relations, ascending by source. Each holds the source as `kind: u8` (`0` table, `1` view) and `id: u32`, the `u32` schema version of the source and the `u32` ID of the local table. The kind has to fit the scope. Every local table exists, is the copy of only one relation and has this subscription as its `owner`.
 
-     This and `owner` extend the V1 layout in place. Recreate databases written with the previous layout.
+     This, `owner` and every creator extend the V1 layout in place. Recreate databases written with the previous layout.
 
    Notes for the whole catalog:
      - In-memory views leave no trace in any file. Their IDs have the highest bit set, and no stored view ID has.
@@ -225,11 +227,22 @@ and `IndexDef::encode` in [`types.rs`](../src/types.rs):
 
 ### System Tables
 
-The engine stores some of its own state in ordinary tables with fixed IDs directly below the range of temporary tables. They have a catalog entry like every table, but no name lookup finds them, and neither CDC frames nor `next_table_id` mention them.
+The engine stores some of its own state in ordinary tables with fixed IDs directly below the range of temporary tables. They have a catalog entry like every table, but no name lookup finds them, and neither CDC frames nor `next_table_id` mention them. The IDs of other tables, indexes and views stay below `0x7fff_fffe`.
 
 | `TableId` | Name | Columns | Contents |
 | --- | --- | --- | --- |
 | `0x7fff_ffff` | `fdb_positions` | `name VARCHAR`, `epoch BIGINT`, `position BIGINT`, all `NOT NULL` | One row per ingest stream: how often it was opened and the number of its last batch, both as the bits of a `u64`. A subscription has a row named `\0subscription/<id>` with how often it was attached and the last source commit whose rows were applied. Its position is the larger of that and `ddl_applied_ts` in its catalog entry. Created with the first stream or subscription. It has no index. |
+| `0x7fff_fffe` | `fdb_rights` | `kind BIGINT NOT NULL`, `user_id BIGINT NOT NULL`, `name VARCHAR`, `relation_kind BIGINT`, `relation_id BIGINT`, `action BIGINT`, `columns VARBYTES`, `condition VARCHAR` | Users and their rights, see below. Created with the first user. It has no index. |
+
+The rows of `fdb_rights` are written by [`rights/store.rs`](../src/rights/store.rs). `kind` says what a row is, and columns that are not mentioned are `NULL`:
+
+| `kind` | Row | Columns |
+| --- | --- | --- |
+| `0` | The ID of the next user, exactly one row | `user_id`. Without it, the ID of a dropped user could be used again. |
+| `1` | A user | `user_id` (at least 1) and `name` |
+| `2` | A right, at most one for each user, relation and action | `user_id`. `relation_kind`: `0` table, `1` view, `NULL` the database. `relation_id`: the ID of the relation, or `NULL`. `action`: `0` `SELECT`, `1` `INSERT`, `2` `UPDATE`, `3` `DELETE`, and for the database `4` `CREATE TABLE`, `5` `CREATE VIEW`. `columns`: the ascending zero-based positions as `u32`, little-endian, or `NULL` for all columns. `condition`: the text after `WHERE`, or `NULL`. `name`: the name that the relation had when the condition was written, `NULL` without a condition. |
+
+A change deletes and inserts rows in one transaction, whose commit is synced before the change applies. When the database opens, it binds every condition again. A row that makes no sense, a right that is stored twice and a condition that cannot be bound grant nothing and do not keep the database from opening. Rights to relations or users that do not exist are deleted then. If a page of the table cannot be read, nobody has any rights and every change of rights fails. Rights to in-memory views are not stored.
 
 ## 3. Arrow-Native Mutable PAX Leaf Page (`PageType::PaxLeaf`)
 

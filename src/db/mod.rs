@@ -65,12 +65,13 @@ use crate::mvcc::txn::{Snapshot, TxnManager};
 use crate::page::btree_internal::BTreeInternalRef;
 use crate::page::meta::{
     CatalogData, EventTimeFloor, IndexCatalogEntry, MetaPageData, OrdinaryViewEntry,
-    TableCatalogEntry, ViewCatalogEntry, ViewOptions, ViewRefreshMode,
+    TableCatalogEntry, ViewCatalogEntry, ViewCreator, ViewOptions, ViewRefreshMode,
 };
 use crate::page::pax_leaf::{DEFAULT_AVG_VARLEN_BUDGET, PaxLeafRef};
 use crate::page::{
     DEFAULT_PAGE_SIZE, PageBuf, PageHeader, PageType, stamp_page_checksum, validate_page_size,
 };
+use crate::rights::RightsStore;
 use crate::sql::ir::{MirExpr, NodeId, PlanGraph, RelNode};
 use crate::sql::opt::stats::{CatalogStats, compute_meta};
 use crate::sql::views::BoundViewPlan;
@@ -230,6 +231,7 @@ struct CatalogState {
     event_time: BTreeMap<ViewId, EventTimeFloor>,
     /// Seconds after which each durable view that has a TTL expires unused.
     view_ttl: BTreeMap<ViewId, u32>,
+    view_creators: BTreeMap<ViewId, ViewCreator>,
     subscriptions: Vec<SubscriptionEntry>,
     next_subscription_id: u32,
     /// Persisted internal CDC configuration stored inside `CatalogData` (Page 1).
@@ -301,6 +303,7 @@ pub struct Database {
     handled_evictions: AtomicU64,
     view_recovery: Mutex<ViewRecoveryStats>,
     positions: Positions,
+    rights: RightsStore,
     attachments: Attachments,
     spine_compactions: Arc<AtomicU64>,
     /// Sampled column statistics per table (ENG-6), keyed by schema version, structure
@@ -684,6 +687,7 @@ impl Database {
                 next_row_id,
                 entry.avg_varlen_budget,
                 entry.owner,
+                entry.creator,
             ));
             let mut subscriptions = catalog_data.subscriptions.iter();
             if subscriptions.any(|s| Some(s.id) == entry.owner && s.is_loading()) {
@@ -759,6 +763,7 @@ impl Database {
             trigger_generations: HashMap::new(),
             event_time: catalog_data.event_time,
             view_ttl: catalog_data.view_ttl,
+            view_creators: catalog_data.view_creators,
             subscriptions: catalog_data.subscriptions,
             next_subscription_id: catalog_data.next_subscription_id.max(1),
             cdc_config: catalog_data.cdc_config,
@@ -817,6 +822,7 @@ impl Database {
             handled_evictions: AtomicU64::new(0),
             view_recovery: Mutex::default(),
             positions: Positions::default(),
+            rights: RightsStore::default(),
             attachments: Attachments::default(),
             spine_compactions: Arc::new(AtomicU64::new(0)),
             column_stats_cache: Mutex::default(),
@@ -856,7 +862,9 @@ impl Database {
             db.wal.sync_recovered()?;
         }
         db.validate_ordinary_views()?;
+        db.load_rights()?;
         db.recover_views()?;
+        db.finish_loading_rights();
         if has_age_retention {
             db.view_checkpoints.ensure_running()?;
         }
@@ -1225,6 +1233,7 @@ mod cdc;
 use cdc::*;
 mod catalog;
 mod ordinary_views;
+mod rights;
 pub(crate) use catalog::{DdlCaller, backfill_index};
 pub(crate) use ordinary_views::TriggerGenerations;
 mod commit;

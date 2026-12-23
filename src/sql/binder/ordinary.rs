@@ -116,6 +116,7 @@ pub(super) fn bind_create_view(
         table_bindings: bindings.tables.into_values().collect(),
         check_option,
         triggers: Vec::new(),
+        creator: None,
     };
     validate_check_option(db, &entry, &query, plain)?;
     entry.columns = query.output_columns;

@@ -9,7 +9,7 @@ use crate::page::{
 use crate::sql::types::ColumnMeta;
 use crate::types::{
     DataType, DatabaseId, IndexDef, Lsn, PageId, RowId, SubscriptionId, TableId, TableSchema,
-    TxnId, ViewId, decode_str, encode_str, read_u8, read_u32, read_u64,
+    TxnId, UserId, ViewId, decode_str, encode_str, read_u8, read_u32, read_u64,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -29,9 +29,9 @@ pub const FORMAT_VERSION: u32 = 1;
 /// Smallest on-disk size of one encoded `TableCatalogEntry`, used to bound an untrusted entry
 /// count before reserving for it: `TableSchema` at its minimum (`table_id` u32 + `version` u32 +
 /// an empty `name`'s u32 length prefix + `columns` u16 count = 14) + `root_page_id` (u32) +
-/// `next_row_id` (u64) + `avg_varlen_budget` (u32) + `owner` (u32). A real entry is larger, so
-/// this is a true lower bound.
-const MIN_ENCODED_TABLE_ENTRY_LEN: usize = 14 + 4 + 8 + 4 + 4;
+/// `next_row_id` (u64) + `avg_varlen_budget` (u32) + `owner` (u32) + `creator` (u32). A real entry
+/// is larger, so this is a true lower bound.
+const MIN_ENCODED_TABLE_ENTRY_LEN: usize = 14 + 4 + 8 + 4 + 4 + 4;
 
 /// Smallest on-disk size of one encoded `IndexCatalogEntry`: `IndexDef` at its minimum
 /// (`index_id` u32 + `table_id` u32 + an empty `name`'s u32 length prefix + `column_indices` u16
@@ -178,6 +178,8 @@ pub struct TableCatalogEntry {
     pub avg_varlen_budget: u32,
     /// The subscription that fills this table. Stored as `0` for any other table.
     pub owner: Option<SubscriptionId>,
+    /// The user who created the table, `None` for the host. The user may be dropped by now.
+    pub creator: Option<UserId>,
 }
 
 /// Persistent catalog entry for one secondary index.
@@ -538,6 +540,8 @@ pub struct OrdinaryViewEntry {
     pub check_option: ViewCheckOption,
     /// At most one per event, with distinct names.
     pub triggers: Vec<ViewTrigger>,
+    /// The user who created the view, `None` for the host.
+    pub creator: Option<UserId>,
 }
 
 impl OrdinaryViewEntry {
@@ -557,6 +561,7 @@ impl OrdinaryViewEntry {
         for trigger in &self.triggers {
             trigger.encode(out);
         }
+        encode_creator(self.creator, out);
     }
 
     pub(crate) fn trigger(&self, event: TriggerEvent) -> Option<&ViewTrigger> {
@@ -607,6 +612,7 @@ impl OrdinaryViewEntry {
             }
             triggers.push(trigger);
         }
+        let creator = decode_creator(input)?;
         Ok(Self {
             view_id,
             name,
@@ -616,8 +622,24 @@ impl OrdinaryViewEntry {
             table_bindings,
             check_option,
             triggers,
+            creator,
         })
     }
+}
+
+fn encode_creator(creator: Option<UserId>, out: &mut Vec<u8>) {
+    out.extend_from_slice(&creator.map_or(0, |id| id.0).to_le_bytes());
+}
+
+fn decode_creator(input: &mut &[u8]) -> Result<Option<UserId>> {
+    Ok(Some(UserId(read_u32(input)?)).filter(|id| id.0 != 0))
+}
+
+/// Who created a materialized view, and a hash of the rights it was built with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ViewCreator {
+    pub user: UserId,
+    pub rights_hash: u64,
 }
 
 /// Durable promise for a view's direct base timestamp columns.
@@ -644,6 +666,8 @@ pub struct CatalogData {
     /// Seconds without use after which a view is dropped. Not part of [`ViewCatalogEntry`],
     /// whose encoding every view checkpoint and durable slot is compared with.
     pub view_ttl: BTreeMap<ViewId, u32>,
+    /// Every view that a user created. Not part of [`ViewCatalogEntry`] either.
+    pub view_creators: BTreeMap<ViewId, ViewCreator>,
     /// Ascending by ID.
     pub subscriptions: Vec<SubscriptionEntry>,
     /// One past the highest subscription ID ever assigned. Zero if there never was one.
@@ -661,6 +685,7 @@ impl CatalogData {
             payload.extend_from_slice(&entry.next_row_id.0.to_le_bytes());
             payload.extend_from_slice(&entry.avg_varlen_budget.to_le_bytes());
             payload.extend_from_slice(&entry.owner.map_or(0, |id| id.0).to_le_bytes());
+            encode_creator(entry.creator, &mut payload);
         }
         payload.extend_from_slice(&(self.indexes.len() as u32).to_le_bytes());
         for entry in &self.indexes {
@@ -688,6 +713,12 @@ impl CatalogData {
         for (id, secs) in &self.view_ttl {
             payload.extend_from_slice(&id.0.to_le_bytes());
             payload.extend_from_slice(&secs.to_le_bytes());
+        }
+        payload.extend_from_slice(&(self.view_creators.len() as u32).to_le_bytes());
+        for (id, creator) in &self.view_creators {
+            payload.extend_from_slice(&id.0.to_le_bytes());
+            payload.extend_from_slice(&creator.user.0.to_le_bytes());
+            payload.extend_from_slice(&creator.rights_hash.to_le_bytes());
         }
         payload.extend_from_slice(&(self.ordinary_views.len() as u32).to_le_bytes());
         for entry in &self.ordinary_views {
@@ -772,12 +803,14 @@ impl CatalogData {
                 0 => None,
                 id => Some(SubscriptionId(id)),
             };
+            let creator = decode_creator(&mut slice)?;
             tables.push(TableCatalogEntry {
                 schema,
                 root_page_id,
                 next_row_id,
                 avg_varlen_budget,
                 owner,
+                creator,
             });
         }
         let index_count = read_u32(&mut slice)? as usize;
@@ -882,9 +915,28 @@ impl CatalogData {
             }
             view_ttl.insert(id, secs);
         }
-        // ID, two string lengths, the column and dependency counts, the check option and the
-        // trigger count.
-        const MIN_ORDINARY_VIEW_BYTES: usize = 7 * 4 + 1;
+        let count = read_u32(&mut slice)? as usize;
+        if count > views.len() || count > slice.len() / 16 {
+            return Err(corrupt("invalid view creator count".into()));
+        }
+        let mut view_creators: BTreeMap<ViewId, ViewCreator> = BTreeMap::new();
+        for _ in 0..count {
+            let id = ViewId(read_u32(&mut slice)?);
+            let user = UserId(read_u32(&mut slice)?);
+            let rights_hash = read_u64(&mut slice)?;
+            if user.0 == 0
+                || !views.iter().any(|v| v.view_id == id)
+                || view_creators
+                    .last_key_value()
+                    .is_some_and(|(prev, _)| *prev >= id)
+            {
+                return Err(corrupt(format!("invalid creator of view ID {}", id.0)));
+            }
+            view_creators.insert(id, ViewCreator { user, rights_hash });
+        }
+        // ID, two string lengths, the column and dependency counts, the check option, the trigger
+        // count and the creator.
+        const MIN_ORDINARY_VIEW_BYTES: usize = 8 * 4 + 1;
         let count = read_u32(&mut slice)? as usize;
         if count > slice.len() / MIN_ORDINARY_VIEW_BYTES {
             return Err(too_many(
@@ -987,6 +1039,7 @@ impl CatalogData {
             cdc_config,
             event_time,
             view_ttl,
+            view_creators,
             subscriptions,
             next_subscription_id,
             lsn: hdr.lsn,
@@ -1116,6 +1169,7 @@ mod tests {
                 next_row_id: RowId(9),
                 avg_varlen_budget: 16,
                 owner: None,
+                creator: None,
             }],
             indexes: Vec::new(),
             views: Vec::new(),
@@ -1124,6 +1178,7 @@ mod tests {
             cdc_config: CdcConfig::default(),
             event_time: Default::default(),
             view_ttl: Default::default(),
+            view_creators: Default::default(),
             subscriptions: Vec::new(),
             next_subscription_id: 0,
             lsn: Lsn(3),
@@ -1147,6 +1202,7 @@ mod tests {
             table_bindings: vec![],
             check_option: ViewCheckOption::None,
             triggers: vec![],
+            creator: None,
         };
         let mut cat = CatalogData {
             ordinary_views: vec![
@@ -1208,6 +1264,7 @@ mod tests {
             table_bindings: vec![],
             check_option: ViewCheckOption::None,
             triggers: vec![],
+            creator: None,
         };
         let cat = CatalogData {
             ordinary_views: vec![entry(1, "v", vec![]), entry(2, "w", vec![ViewId(1)])],
@@ -1225,18 +1282,19 @@ mod tests {
         }
 
         // Damage one record's counts and its nullability tag. The record ends with the
-        // nullability byte, two empty dependency lists, the check option and no triggers.
+        // nullability byte, two empty dependency lists, the check option, no triggers
+        // and no creator.
         let mut record = Vec::new();
         cat.ordinary_views[0].encode(&mut record);
         let end = record.len();
-        let columns = end - 5 - 8 - 1 - 1 - (4 + 1) - 4;
+        let columns = end - 4 - 5 - 8 - 1 - 1 - (4 + 1) - 4;
         assert_eq!(record[columns..columns + 4], 1u32.to_le_bytes());
-        for at in [columns, end - 13, end - 9, end - 4] {
+        for at in [columns, end - 17, end - 13, end - 8] {
             let mut bad = record.clone();
             bad[at..at + 4].copy_from_slice(&u32::MAX.to_le_bytes());
             assert!(OrdinaryViewEntry::decode(&mut bad.as_slice()).is_err());
         }
-        for (at, tag) in [(end - 14, 2), (end - 5, 3)] {
+        for (at, tag) in [(end - 18, 2), (end - 9, 3)] {
             let mut bad = record.clone();
             bad[at] = tag;
             assert!(OrdinaryViewEntry::decode(&mut bad.as_slice()).is_err());
@@ -1278,6 +1336,7 @@ mod tests {
                 trigger("b", TriggerEvent::Update, None),
                 trigger("c", TriggerEvent::Delete, None),
             ],
+            creator: Some(UserId(7)),
         };
         let decode = |entry: &OrdinaryViewEntry| {
             let mut record = Vec::new();
@@ -1360,6 +1419,55 @@ mod tests {
         buf[at] = 3;
         crate::page::stamp_page_checksum(&mut buf);
         assert!(CatalogData::read_from(&buf).is_err());
+    }
+
+    #[test]
+    fn creators_round_trip_and_damage_is_refused() {
+        let creator = |user, rights_hash| ViewCreator {
+            user: UserId(user),
+            rights_hash,
+        };
+        let mut cat = CatalogData {
+            views: vec![
+                view_entry(3, ViewRefreshMode::Sync),
+                view_entry(5, ViewRefreshMode::Async),
+            ],
+            next_view_id: 6,
+            ..CatalogData::default()
+        };
+        for (id, user) in [(1, None), (2, Some(UserId(9)))] {
+            cat.tables.push(TableCatalogEntry {
+                schema: TableSchema {
+                    table_id: TableId(id),
+                    name: format!("t{id}"),
+                    version: 1,
+                    columns: vec![crate::ColumnDef::new("c", DataType::Int64, false)],
+                },
+                root_page_id: PageId(5),
+                next_row_id: RowId(9),
+                avg_varlen_budget: 16,
+                owner: None,
+                creator: user,
+            });
+        }
+        cat.view_creators =
+            BTreeMap::from([(ViewId(3), creator(1, 60)), (ViewId(5), creator(1, 61))]);
+        let mut buf = vec![0u8; 4096];
+        cat.write_to(&mut buf).unwrap();
+        let back = CatalogData::read_from(&buf).unwrap();
+        assert_eq!(back.tables, cat.tables);
+        assert_eq!(back.view_creators, cat.view_creators);
+        // The same ID twice.
+        let last = [5, 0, 0, 0, 1, 0, 0, 0, 61, 0, 0, 0, 0, 0, 0, 0];
+        let at = buf.windows(16).rposition(|w| w == last).unwrap();
+        buf[at] = 3;
+        crate::page::stamp_page_checksum(&mut buf);
+        assert!(CatalogData::read_from(&buf).is_err());
+        for (id, user) in [(3, 0), (4, 1)] {
+            cat.view_creators = BTreeMap::from([(ViewId(id), creator(user, 0))]);
+            cat.write_to(&mut buf).unwrap();
+            assert!(CatalogData::read_from(&buf).is_err(), "{id} {user}");
+        }
     }
 
     fn view_entry(id: u32, mode: ViewRefreshMode) -> ViewCatalogEntry {

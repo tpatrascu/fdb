@@ -89,6 +89,7 @@ impl Database {
                 RowId(1),
                 self.config.avg_varlen_budget,
                 None,
+                None,
             ))],
             &[],
             None,
@@ -100,6 +101,7 @@ impl Database {
             root_page_id,
             RowId(1),
             self.config.avg_varlen_budget,
+            None,
             None,
         ));
 
@@ -293,6 +295,7 @@ impl Database {
                 RowId(1),
                 self.config.avg_varlen_budget,
                 owner,
+                None,
             ))],
             &index_defs
                 .iter()
@@ -308,6 +311,7 @@ impl Database {
             RowId(1),
             self.config.avg_varlen_budget,
             owner,
+            None,
         ));
         let mut entries = subscriptions.iter().flatten();
         if entries.any(|s| Some(s.id) == owner && s.is_loading()) {
@@ -655,6 +659,7 @@ impl Database {
                     ),
                     handle.avg_varlen_budget,
                     handle.owner(),
+                    handle.creator(),
                 ))],
                 &[],
                 subscriptions.as_deref(),
@@ -719,6 +724,7 @@ impl Database {
                 RowId(handle.next_row_id.load(AtomicOrdering::Acquire)),
                 handle.avg_varlen_budget,
                 handle.owner(),
+                handle.creator(),
             ))],
             &[],
             subscriptions.as_deref(),
@@ -979,6 +985,7 @@ impl Database {
         if needs_gc {
             let _ = self.cdc.collect_garbage();
         }
+        self.remove_rights_to_dropped();
         Ok(())
     }
 
@@ -1112,6 +1119,7 @@ impl Database {
             RowId(1),
             handle.avg_varlen_budget,
             None,
+            handle.creator(),
         ));
         let mut staged = vec![new_root];
         let mut new_index_handles = Vec::with_capacity(index_handles.len());
@@ -1359,7 +1367,7 @@ pub(crate) fn backfill_index(
 /// below it belong to system tables, and a permanent ID must stay below those.
 pub(super) fn take_permanent_id(next: &mut u32, kind: &str) -> Result<u32> {
     let id = *next;
-    if id >= TableId::POSITIONS.0 {
+    if id >= TableId::RIGHTS.0 {
         return Err(Error::InvalidSchema(format!(
             "{kind} IDs have been exhausted"
         )));

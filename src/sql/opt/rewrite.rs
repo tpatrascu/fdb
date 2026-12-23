@@ -2033,12 +2033,22 @@ fn replace_node_uses(graph: &mut PlanGraph, old: NodeId, new: NodeId) {
 /// Conservative check whether evaluating `expr` as a condition cannot raise a runtime error
 /// (division by zero, integer/timestamp overflow, fallible cast, cross-family comparison, or a
 /// value that is not a Boolean).
-fn is_infallible_pred(expr: &MirExpr, cols: &[ColInfo]) -> bool {
+pub(crate) fn is_infallible_pred(expr: &MirExpr, cols: &[ColInfo]) -> bool {
     let is_bool = match expr {
         MirExpr::Literal(Value::Null) => true,
         _ => expr.inferred_type(cols) == Some(DataType::Bool),
     };
     is_bool && is_infallible_value(expr, cols)
+}
+
+/// The parser has no negative literals, only this below a minus.
+fn is_negatable_literal(expr: &MirExpr) -> bool {
+    match expr {
+        MirExpr::Literal(Value::Int32(n)) => *n != i32::MIN,
+        MirExpr::Literal(Value::Int64(n)) => *n != i64::MIN,
+        MirExpr::Literal(value) => matches!(value, Value::Float32(_) | Value::Float64(_)),
+        _ => false,
+    }
 }
 
 /// Like [`is_infallible_pred`], for an operand of any type.
@@ -2053,6 +2063,10 @@ fn is_infallible_value(expr: &MirExpr, cols: &[ColInfo]) -> bool {
         MirExpr::Col(_) | MirExpr::Literal(_) | MirExpr::Duration(_) | MirExpr::Param { .. } => {
             true
         }
+        MirExpr::Unary {
+            op: UnaryOp::Neg,
+            expr: e,
+        } => is_negatable_literal(e),
         MirExpr::IsNull(e) | MirExpr::IsNotNull(e) => is_infallible_value(e, cols),
         MirExpr::Unary {
             op: UnaryOp::Not,
@@ -2094,6 +2108,10 @@ fn is_infallible_value(expr: &MirExpr, cols: &[ColInfo]) -> bool {
                 && list.iter().all(|item| match item {
                     MirExpr::Literal(Value::Null) => true,
                     MirExpr::Literal(_) => comparable(expr, item),
+                    MirExpr::Unary {
+                        op: UnaryOp::Neg,
+                        expr: e,
+                    } => is_negatable_literal(e) && comparable(expr, item),
                     _ => false,
                 })
         }
@@ -3633,6 +3651,10 @@ mod tests {
             op: UnaryOp::Not,
             expr: Box::new(e.clone()),
         };
+        let neg = |e: &MirExpr| MirExpr::Unary {
+            op: UnaryOp::Neg,
+            expr: Box::new(e.clone()),
+        };
         let is_in = |e: &MirExpr, list: &[MirExpr]| MirExpr::InList {
             expr: Box::new(e.clone()),
             list: list.to_vec(),
@@ -3656,6 +3678,8 @@ mod tests {
             is_in(&text, &[word.clone(), null.clone()]),
             is_in(&int, &[]),
             MirExpr::IsNull(Box::new(param.clone())),
+            bin(&int, BinaryOp::Lt, &neg(&one)),
+            is_in(&int, &[neg(&one), neg(&lit(Value::Float64(2.5)))]),
         ] {
             assert!(is_infallible_pred(&safe, &g.cols), "{safe:?}");
         }
@@ -3675,6 +3699,11 @@ mod tests {
             is_in(&int, std::slice::from_ref(&division)),
             is_in(&division, std::slice::from_ref(&one)),
             MirExpr::IsNull(Box::new(division.clone())),
+            // Overflows for some rows, or always.
+            bin(&int, BinaryOp::Lt, &neg(&int)),
+            bin(&int, BinaryOp::Lt, &neg(&lit(Value::Int64(i64::MIN)))),
+            bin(&int, BinaryOp::Lt, &neg(&word)),
+            is_in(&text, &[neg(&one)]),
         ] {
             assert!(!is_infallible_pred(&fallible, &g.cols), "{fallible:?}");
         }

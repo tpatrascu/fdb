@@ -15,6 +15,7 @@ use crate::page::meta::{
     OrdinaryViewEntry, RequestedStorage, TriggerEvent, ViewCatalogEntry, ViewCheckOption,
     ViewOptions, ViewRefreshMode, ViewTableBinding, ViewTrigger,
 };
+use crate::rights::RightsStatement;
 use crate::sql::expr::{BinaryOp, BoundExpr, ScalarFunc, UnaryOp, eval_expr, fold_balanced_bound};
 use crate::sql::types::{
     ColumnMeta, ExprType, coerce_value, infer_binary_type, infer_unary_type, normalize_ident,
@@ -329,6 +330,9 @@ mod scope;
 use scope::*;
 mod dml;
 use dml::*;
+mod rights;
+pub(crate) use rights::parse_rights_statement;
+use rights::*;
 mod trigger;
 use trigger::*;
 mod view_dml;

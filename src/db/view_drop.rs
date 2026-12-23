@@ -58,6 +58,7 @@ impl CatalogWriter {
                     next_row_id: RowId(handle.next_row_id.load(AtomicOrdering::Acquire)),
                     avg_varlen_budget: handle.avg_varlen_budget,
                     owner: handle.owner().filter(|id| Some(*id) != change.released),
+                    creator: handle.creator(),
                 });
             }
             tables.sort_by_key(|e| e.schema.table_id.0);
@@ -112,6 +113,8 @@ impl CatalogWriter {
                 None => {}
             }
             view_ttl.retain(|id, _| views.iter().any(|v| v.view_id == *id));
+            let mut view_creators = cat.view_creators.clone();
+            view_creators.retain(|id, _| views.iter().any(|v| v.view_id == *id));
             let mut subscriptions = change.subscriptions.unwrap_or(&cat.subscriptions).to_vec();
             if let Some(tid) = change.excluding_table {
                 subscriptions.iter_mut().for_each(|s| s.remove_table(tid));
@@ -128,6 +131,7 @@ impl CatalogWriter {
                 cdc_config,
                 event_time,
                 view_ttl,
+                view_creators,
                 subscriptions,
                 next_subscription_id: cat.next_subscription_id,
                 lsn: Lsn::ZERO,
@@ -241,6 +245,7 @@ impl ViewDropper {
         cat.views_catalog.retain(|e| e.view_id != id);
         cat.cdc_config.remove_view(id);
         cat.view_ttl.remove(&id);
+        cat.view_creators.remove(&id);
         Ok(Some((image, lsn)))
     }
 
