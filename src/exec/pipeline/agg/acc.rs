@@ -1448,6 +1448,19 @@ pub(super) enum ColAggAcc {
     Mode(stat::ModeState),
 }
 
+/// Bytes of exact sums that `spec` keeps for each group, however small its input is. The state of
+/// other aggregates is close to the size of their input.
+pub(super) fn group_state_bytes(spec: &VecAggSpec) -> usize {
+    match spec.kind {
+        AggKind::Sum if matches!(spec.output_type, DataType::Float64 | DataType::Float32) => {
+            size_of::<ExactFloatSum>()
+        }
+        AggKind::Avg => size_of::<ExactFloatSum>(),
+        AggKind::Variance { .. } => size_of::<stat::Moments>(),
+        _ => 0,
+    }
+}
+
 fn merge_float_sum(dst: &mut Option<Box<ExactFloatSum>>, src: &mut Option<Box<ExactFloatSum>>) {
     if let Some(dst) = dst {
         if let Some(src) = src {

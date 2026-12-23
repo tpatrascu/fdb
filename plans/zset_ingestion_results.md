@@ -500,7 +500,7 @@ Reviewed: all changes since `3f28237`, by reading, with tests where something wa
 | Doc tests | Passed |
 | `ingest-bench`, all parts | Passed its own checks |
 
-- **The failed test is not related to ingestion.** `g7_variance_and_mode_are_exact_across_threads_and_spills` in [`sql_query_tests.rs`](../tests/sql_query_tests.rs) runs a query with two threads and a limit of 256 KiB, and failed with `execution memory limit exceeded (requested 262264 bytes, limit 262144 bytes)`. Alone it passed 10 of 10 times. With 12 processes at once it failed 2 of 48 times, and 3 of 48 times in `3f28237`, before the first phase. It was not changed.
+- **The failed test is not related to ingestion.** `g7_variance_and_mode_are_exact_across_threads_and_spills` in [`sql_query_tests.rs`](../tests/sql_query_tests.rs) runs a query with two threads and a limit of 256 KiB, and failed with `execution memory limit exceeded (requested 262264 bytes, limit 262144 bytes)`. Alone it passed 10 of 10 times. With 12 processes at once it failed 2 of 48 times, and 3 of 48 times in `3f28237`, before the first phase. It was not changed then. The cause was in the engine and is fixed since: one batch could grow the table of a worker far past the spill trigger, because its steps did not count the exact sums of new groups.
 - **No new tests.** Z8 changes no engine code.
 
 ## 23. Replicated commits without waiting for a sync

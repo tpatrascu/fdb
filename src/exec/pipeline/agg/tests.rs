@@ -861,6 +861,76 @@ fn grouped_spill_converts_group_ranges_when_whole_table_is_refused() {
     assert_eq!(actual, expected);
 }
 
+/// The exact sums of a new group are far larger than its row. A worker still spills soon after
+/// the trigger, so a sibling with a table of its own leaves it the room to do so.
+#[test]
+fn groups_with_exact_sums_do_not_outgrow_the_memory_within_one_batch() {
+    const GROUPS: i64 = 64;
+    let col = |index: usize, name: &str, data_type: DataType| {
+        VecExpr::from_bound(&BoundExpr::ColumnRef {
+            index,
+            name: name.into(),
+            data_type,
+        })
+    };
+    let cfg = ExecutionConfig {
+        memory_limit_bytes: 256 * 1024,
+        spill_trigger_ratio: 0.1,
+        ..ExecutionConfig::default()
+    };
+    let double = DataType::Float64;
+    for kind in [
+        AggKind::Variance {
+            sample: true,
+            sqrt: false,
+        },
+        AggKind::Avg,
+        AggKind::Sum,
+    ] {
+        let schema = arrow_schema_from_types(&[("g", DataType::Int64, false), ("f", double, true)]);
+        let columns: Vec<ArrayRef> = vec![
+            Arc::new(Int64Array::from_iter_values(0..GROUPS)),
+            Arc::new(Float64Array::from_iter_values(
+                (0..GROUPS).map(|g| g as f64 * 0.1),
+            )),
+        ];
+        let input = ExecBatch::new(RecordBatch::try_new(schema, columns).unwrap());
+        let stats = AtomicExecutionStats::default();
+        let cancelled = AtomicBool::new(false);
+        let ctx = ExecContext::for_test(&[], &cfg, &stats, &cancelled);
+        let aggs: Vec<_> = (0..10)
+            .map(|_| VecAggSpec {
+                kind,
+                args: vec![col(1, "f", double)],
+                filter: None,
+                distinct: false,
+                output_type: double,
+                key_type: None,
+                order_by: Vec::new(),
+            })
+            .collect();
+        let mut fields = vec![("g", DataType::Int64, false)];
+        fields.extend(aggs.iter().map(|_| ("a", double, true)));
+        let sink = HashAggregateSink::new(
+            vec![col(0, "g", DataType::Int64)],
+            vec![DataType::Int64],
+            aggs,
+            arrow_schema_from_types(&fields),
+            Arc::new(SpoolBuffer::new()),
+        );
+        let mut local = sink.init_local(&ctx).unwrap();
+        sink.consume(input, &mut local, &ctx).unwrap();
+        let manager = ctx.memory_manager();
+        assert!(sink.spilled.load(AtomicOrdering::Acquire), "{kind:?}");
+        assert!(
+            manager.peak_bytes() < manager.limit_bytes() / 2,
+            "{kind:?}: {} of {}",
+            manager.peak_bytes(),
+            manager.limit_bytes()
+        );
+    }
+}
+
 /// A1.3.1: a worker's grouped table answers another worker's relief request. Without a
 /// relief hook the aggregate published no estimate and was acknowledged with zero, so a
 /// refused projection upstream of `GROUP BY` failed with `NoRelief` while the sibling's

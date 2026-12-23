@@ -1022,11 +1022,17 @@ impl PipelineSink for HashAggregateSink {
         // Group state can grow by a multiple of the input (e.g. MIN and MAX each copy a string),
         // so a wide batch is aggregated in byte-bounded slices: no worker's table can jump far
         // past the spill trigger between checks and leave no headroom to convert it (`F-009`).
+        // Each row can also start a group, whose exact sums are far larger than the row.
         let budget = ctx.op_context().chunk_budget_bytes(32);
+        let state_bytes = match self.group_by.is_empty() {
+            true => 0,
+            false => self.aggs.iter().map(group_state_bytes).sum::<usize>(),
+        };
+        let max_rows = budget.checked_div(state_bytes).unwrap_or(n);
         let sizer = BatchRowSizer::from_exec_batch(&batch);
         let mut offset = 0usize;
         while offset < n {
-            let (rows, _) = sizer.next_chunk(offset, n, budget);
+            let (rows, _) = sizer.next_chunk(offset, max_rows, budget);
             if rows == n {
                 self.consume_ordinary_chunk(&batch, local, ctx)?;
             } else {

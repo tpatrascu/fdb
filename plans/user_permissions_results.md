@@ -427,7 +427,7 @@ At least one test failed for each of these. The check for missing rights first w
 | `cargo test --locked --all-targets`, 47 binaries, four at a time next to a release build | 1,576 passed, 2 failed, 7 ignored |
 | `cargo test --locked --release --test concurrency_tests` | 27 passed |
 
-Both failures also happen without U5. `readers_never_see_an_evicted_view_as_empty` needs an eviction within 20 ms: eight at a time, it failed in 6 of 20 runs of unmodified `f4110d6` and in 5 of 20 with U5. `g7_variance_and_mode_are_exact_across_threads_and_spills` exceeds its memory limit under load, as in U1. It passed 15 of 15 runs alone.
+Both failures also happen without U5. `readers_never_see_an_evicted_view_as_empty` needs an eviction within 20 ms: eight at a time, it failed in 6 of 20 runs of unmodified `f4110d6` and in 5 of 20 with U5. `g7_variance_and_mode_are_exact_across_threads_and_spills` exceeds its memory limit under load, as in U1. It passed 15 of 15 runs alone. Its cause, an error of the engine, was fixed after U8.
 
 ### Random tests
 
