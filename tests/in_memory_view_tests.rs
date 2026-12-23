@@ -3,7 +3,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use fdb::{
     Database, DbConfig, Error, ExecutionConfig, SqlResult, SqlSession, ViewRefreshMode, ViewStorage,
@@ -607,6 +607,7 @@ fn readers_never_see_an_evicted_view_as_empty() {
     let db = Arc::clone(s.db());
     let stop = AtomicBool::new(false);
     let evictions = AtomicU64::new(0);
+    let mut rounds_read = 0;
     std::thread::scope(|scope| {
         for _ in 0..3 {
             scope.spawn(|| {
@@ -635,13 +636,19 @@ fn readers_never_see_an_evicted_view_as_empty() {
                 n += 1;
                 assert!(n < 200, "round {round} did not fill the view");
             }
-            std::thread::sleep(Duration::from_millis(20));
+            // On a busy machine, it can take long until a reader gets to the evicted view.
+            let before = evictions.load(Ordering::Relaxed);
+            let deadline = Instant::now() + Duration::from_secs(60);
+            while evictions.load(Ordering::Relaxed) == before && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            rounds_read += u32::from(evictions.load(Ordering::Relaxed) > before);
             db.drop_view("m").unwrap();
             writer.execute("DELETE FROM t WHERE id >= 1000").unwrap();
         }
         stop.store(true, Ordering::Relaxed);
     });
-    assert!(evictions.load(Ordering::Relaxed) > 0);
+    assert_eq!(rounds_read, 4, "no reader met the evicted view");
     assert_eq!(db.stats().in_memory_views.evictions, 4);
     drop(db);
     close(s);

@@ -2247,7 +2247,11 @@ fn ordinary_view_ddl_races_other_ddl_reads_and_commits() {
         )
         .unwrap();
     const ROUNDS: usize = 600;
-    let stop = AtomicBool::new(false);
+    /// Batches of 20 rows in the table, before each new one replaces the oldest.
+    const KEPT: i64 = 200;
+    /// How often dropping the table may be refused before the other threads let it through.
+    const REFUSED: usize = 5;
+    let [stop, quiet] = [const { AtomicBool::new(false) }; 2];
     let [created, reads] = [const { AtomicUsize::new(0) }; 2];
     thread::scope(|scope| {
         let ddl: Vec<_> = [
@@ -2270,7 +2274,7 @@ fn ordinary_view_ddl_races_other_ddl_reads_and_commits() {
         ]
         .into_iter()
         .map(|(create, drop)| {
-            let (db, created) = (&db, &created);
+            let (db, created, quiet) = (&db, &created, &quiet);
             scope.spawn(move || {
                 let mut s = SqlSession::new(db.clone());
                 for _ in 0..ROUNDS {
@@ -2282,18 +2286,28 @@ fn ordinary_view_ddl_races_other_ddl_reads_and_commits() {
                                 .filter(|r| r[0] == Value::VarChar("name".into()))
                                 .count();
                             assert!(owners <= 1, "{owners} relations share a name");
+                            let mut refused = 0;
                             loop {
                                 match s.execute(drop) {
-                                    // `upper` depends on it, or a snapshot is open.
-                                    Err(
-                                        Error::SqlExec(_)
-                                        | Error::StatementInvalidated(_)
-                                        | Error::TransactionsActive(_),
-                                    ) => thread::yield_now(),
+                                    // `upper` depends on it.
+                                    Err(Error::SqlExec(_) | Error::StatementInvalidated(_)) => {
+                                        thread::yield_now()
+                                    }
+                                    // On a busy machine, some snapshot is open almost always.
+                                    Err(Error::TransactionsActive(_)) => {
+                                        refused += 1;
+                                        if refused == REFUSED {
+                                            quiet.store(true, Ordering::Release);
+                                        }
+                                        thread::yield_now();
+                                    }
                                     // The other thread with this kind of view was faster.
                                     Ok(_) | Err(Error::SqlPlan(_)) => break,
                                     Err(e) => panic!("{drop}: {e:?}"),
                                 }
+                            }
+                            if refused >= REFUSED {
+                                quiet.store(false, Ordering::Release);
                             }
                         }
                         Err(
@@ -2310,9 +2324,16 @@ fn ordinary_view_ddl_races_other_ddl_reads_and_commits() {
         .collect();
         // A second level, whose source comes and goes.
         let (db, stop, reads) = (&db, &stop, &reads);
+        // Whether to go on, after waiting for a refused `DROP TABLE`.
+        let go_on = || {
+            while quiet.load(Ordering::Acquire) && !stop.load(Ordering::Acquire) {
+                thread::sleep(std::time::Duration::from_millis(1));
+            }
+            !stop.load(Ordering::Acquire)
+        };
         scope.spawn(move || {
             let mut s = SqlSession::new(db.clone());
-            while !stop.load(Ordering::Acquire) {
+            while go_on() {
                 match s.execute("CREATE VIEW upper AS SELECT n, batch FROM name") {
                     Ok(_) => {
                         s.execute("SELECT n, batch FROM upper").unwrap();
@@ -2333,7 +2354,7 @@ fn ordinary_view_ddl_races_other_ddl_reads_and_commits() {
         for _ in 0..2 {
             scope.spawn(move || {
                 let mut s = SqlSession::new(db.clone());
-                while !stop.load(Ordering::Acquire) {
+                while go_on() {
                     for row in query(&mut s, "SELECT c FROM stable") {
                         assert_eq!(row[0], Value::Int64(20));
                     }
@@ -2357,18 +2378,25 @@ fn ordinary_view_ddl_races_other_ddl_reads_and_commits() {
         }
         scope.spawn(move || {
             let mut s = SqlSession::new(db.clone());
-            let mut batch = 0;
-            while !stop.load(Ordering::Acquire) {
-                let rows: Vec<_> = (0..20).map(|n| format!("({batch}, {n})")).collect();
-                let sql = format!("INSERT INTO t VALUES {}", rows.join(","));
+            let (mut oldest, mut batch) = (0, 0);
+            while go_on() {
+                // Without a limit, a slow run fills the table, which slows it down further.
+                let full = batch - oldest == KEPT;
+                let sql = if full {
+                    format!("DELETE FROM t WHERE batch = {oldest}")
+                } else {
+                    let rows: Vec<_> = (0..20).map(|n| format!("({batch}, {n})")).collect();
+                    format!("INSERT INTO t VALUES {}", rows.join(","))
+                };
                 match s.execute(&sql) {
+                    Ok(_) if full => oldest += 1,
                     Ok(_) => batch += 1,
                     Err(
                         Error::CdcConsumerRaced { .. }
                         | Error::SqlExec(_)
                         | Error::StatementInvalidated(_),
                     ) => {}
-                    Err(e) => panic!("insert: {e:?}"),
+                    Err(e) => panic!("{sql}: {e:?}"),
                 }
                 if batch % 16 == 0 {
                     db.checkpoint().unwrap();
