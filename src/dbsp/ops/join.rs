@@ -889,9 +889,13 @@ fn eval_residual_tile_matches(
     est_bytes: usize,
     residual: &[VecExpr],
     memory: &Arc<MemoryManager>,
+    cancelled: &AtomicBool,
     matched: &mut [bool],
     remaining: &mut usize,
 ) -> Result<()> {
+    if cancelled.load(std::sync::atomic::Ordering::Relaxed) {
+        return Err(Error::Cancelled);
+    }
     let mut tile_res = memory.reserve_with_kind("dbsp_join_res_tile", ReservationKind::Spine, None);
     match tile_res.try_grow(est_bytes.max(64)) {
         Ok(_) => {}
@@ -916,6 +920,7 @@ fn eval_residual_tile_matches(
                     joined_pair_bytes(left_rb, right_rb, l, r),
                     residual,
                     memory,
+                    cancelled,
                     matched,
                     remaining,
                 )?;
@@ -1032,6 +1037,7 @@ fn compute_left_batch_residual_matches(
                         tile_est_bytes,
                         residual,
                         memory,
+                        cancelled,
                         &mut matched,
                         &mut remaining,
                     )?;
@@ -1056,6 +1062,7 @@ fn compute_left_batch_residual_matches(
                         tile_est_bytes,
                         residual,
                         memory,
+                        cancelled,
                         &mut matched,
                         &mut remaining,
                     )?;
@@ -1082,6 +1089,7 @@ fn compute_left_batch_residual_matches(
                 tile_est_bytes,
                 residual,
                 memory,
+                cancelled,
                 &mut matched,
                 &mut remaining,
             )?;

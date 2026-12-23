@@ -12,6 +12,7 @@ use crate::types::{
     TxnId, UserId, ViewId, decode_str, encode_str, read_u8, read_u32, read_u64,
 };
 use std::collections::{BTreeMap, BTreeSet};
+use std::time::Duration;
 
 pub const FILE_MAGIC: &[u8; 8] = b"PAXDB002";
 /// Historical magics that must fail closed, never be reinterpreted: `format_version` numbers
@@ -229,7 +230,11 @@ pub enum ViewStorage {
     /// Checkpoints and history on disk bring the view back when the database opens.
     Durable,
     /// In RAM only, up to `limit_bytes`. The view is gone once the database closes.
-    InMemory { limit_bytes: usize },
+    InMemory {
+        limit_bytes: usize,
+        /// Computing time that the view may use in one commit.
+        limit_step: Option<Duration>,
+    },
 }
 
 /// The storage a statement asks for.
@@ -237,8 +242,12 @@ pub enum ViewStorage {
 pub enum RequestedStorage {
     #[default]
     Durable,
-    /// `None` takes `exec.in_memory_view_default_limit_bytes`.
-    InMemory { limit_bytes: Option<usize> },
+    InMemory {
+        /// `None` takes `exec.in_memory_view_default_limit_bytes`.
+        limit_bytes: Option<usize>,
+        /// `None` takes `exec.in_memory_view_default_limit_step_ms`, and zero is no limit.
+        limit_step_ms: Option<u32>,
+    },
 }
 
 impl RequestedStorage {

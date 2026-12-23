@@ -133,6 +133,7 @@ Defined in [`exec/mod.rs`](../src/exec/mod.rs) and re-exported as `fdb::Executio
 | `view_checkpoint_delta_bytes` | `u64` | `67_108_864` (64 MiB) | Any value. `0` disables the trigger. Growth of the CDC log after which a background thread checkpoints all materialized views. Smaller values shorten the replay at open and the history the log keeps, and rewrite changed view state more often. See [view checkpoints](DBSP_ZSETS.md#keep-views-across-restarts). | Per-open |
 | `in_memory_view_budget_bytes` | `usize` | `268_435_456` (`DEFAULT_IN_MEMORY_VIEW_BUDGET_BYTES`, 256 MiB) | Any value. `0` turns in-memory views off. Bounds the sum of the limits of all in-memory views. It is not part of `memory_limit_bytes`, so plan for both. | Per-open |
 | `in_memory_view_default_limit_bytes` | `usize` | `67_108_864` (`DEFAULT_IN_MEMORY_VIEW_LIMIT_BYTES`, 64 MiB) | Must be from 1 MiB to `u32::MAX`. Otherwise `Error::InvalidConfig`. Limit of an in-memory view created without `limit_bytes`. See [sizing](OPERATIONS.md#size-in-memory-views). | Per-open |
+| `in_memory_view_default_limit_step_ms` | `u32` | `0` | Computing time in milliseconds that an in-memory `REFRESH SYNC` view created without `limit_step_ms` may use in one commit. `0` means no limit. Other values need Linux or Android, otherwise `Error::Unsupported`. See [time limits](SQL.md#limit-the-time-of-a-view). | Per-open |
 
 ### Behavioral Details and Tuning
 
@@ -309,6 +310,7 @@ fn build_custom_config(spill_root: PathBuf) -> DbConfig {
             view_checkpoint_delta_bytes: 64 * 1024 * 1024,
             in_memory_view_budget_bytes: 128 * 1024 * 1024, // On top of memory_limit_bytes
             in_memory_view_default_limit_bytes: 32 * 1024 * 1024,
+            in_memory_view_default_limit_step_ms: 100,
         },
     }
 }

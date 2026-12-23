@@ -32,7 +32,8 @@ use arrow_select::take;
 
 use crate::error::{Error, Result};
 use crate::exec::batch::{
-    arrow_type_to_fdb, extract_value_at, value_to_array, zero_col_record_batch,
+    arrow_type_to_fdb, extract_value_at, has_long_columns, row_long_bytes, value_to_array,
+    zero_col_record_batch,
 };
 /// Optional precompiled pattern payload for direct construction of [`VecExpr::Like`].
 pub use crate::sql::expr::like::CompiledLike;
@@ -185,6 +186,46 @@ impl ColumnarValue {
 
 /// Convert a nullable 3-valued `BooleanArray` into a non-null filter mask (`NULL -> false`).
 #[inline]
+fn concat_arrays(parts: &[impl Array]) -> Result<ArrayRef> {
+    let parts: Vec<&dyn Array> = parts.iter().map(|part| part as &dyn Array).collect();
+    Ok(arrow_select::concat::concat(&parts)?)
+}
+
+/// The values of consecutive parts of a batch, each with its number of rows.
+fn concat_columnar(
+    parts: impl Iterator<Item = Result<(ColumnarValue, usize)>>,
+) -> Result<ColumnarValue> {
+    let parts = parts.collect::<Result<Vec<_>>>()?;
+    if let Some((ColumnarValue::Scalar(first), _)) = parts.first()
+        && parts
+            .iter()
+            .all(|(part, _)| matches!(part, ColumnarValue::Scalar(v) if v == first))
+    {
+        return Ok(ColumnarValue::Scalar(first.clone()));
+    }
+    let arrays: Vec<&ArrayRef> = parts
+        .iter()
+        .filter_map(|(part, _)| match part {
+            ColumnarValue::Array(array) => Some(array),
+            _ => None,
+        })
+        .collect();
+    if arrays.len() == parts.len()
+        && arrays
+            .windows(2)
+            .all(|pair| pair[0].data_type() == pair[1].data_type())
+    {
+        return Ok(ColumnarValue::Array(concat_arrays(&arrays)?));
+    }
+    let mut values = Vec::with_capacity(parts.iter().map(|(_, rows)| rows).sum());
+    for (part, rows) in &parts {
+        for row in 0..*rows {
+            values.push(part.value_at(row)?);
+        }
+    }
+    Ok(ColumnarValue::Dynamic(values))
+}
+
 fn bool_3vl_to_mask(arr: &BooleanArray) -> BooleanArray {
     match arr.nulls() {
         None => arr.clone(),
@@ -1434,6 +1475,13 @@ impl VecExpr {
                 None => ColumnarValue::Dynamic(Vec::new()),
             });
         }
+        if let Some(parts) = self.stoppable_parts(batch) {
+            return concat_columnar(parts.into_iter().map(|part| {
+                let value =
+                    self.eval_with_branch_types(&part, params, BranchTypes::LosslessArrow)?;
+                Ok((value, part.num_rows()))
+            }));
+        }
         self.eval_with_branch_types(batch, params, BranchTypes::LosslessArrow)
     }
 
@@ -1448,6 +1496,13 @@ impl VecExpr {
         if len == 0 {
             return Ok(new_empty_array(&target_type.to_arrow_type()));
         }
+        if let Some(parts) = self.stoppable_parts(batch) {
+            let parts = parts
+                .iter()
+                .map(|part| self.eval_array(part, params, target_type))
+                .collect::<Result<Vec<_>>>()?;
+            return concat_arrays(&parts);
+        }
         self.eval_non_empty(batch, params)?
             .into_array(len, target_type)
     }
@@ -1457,6 +1512,13 @@ impl VecExpr {
         let len = batch.num_rows();
         if len == 0 {
             return Ok(BooleanArray::from(Vec::<bool>::new()));
+        }
+        if let Some(parts) = self.stoppable_parts(batch) {
+            let parts = parts
+                .iter()
+                .map(|part| self.eval_bool_mask(part, params))
+                .collect::<Result<Vec<_>>>()?;
+            return Ok(concat_arrays(&parts)?.as_boolean().clone());
         }
         self.eval_non_empty(batch, params)?.into_bool_mask(len)
     }
@@ -1478,12 +1540,46 @@ impl VecExpr {
         self.eval_with_branch_types(batch, params, BranchTypes::Exact)
     }
 
+    /// Parts of `batch` to evaluate one after the other, so that this ends soon if the thread is
+    /// [stopped](crate::exec::stop) while the rows have long texts or arrays. `None` if the whole
+    /// batch is evaluated at once.
+    fn stoppable_parts(&self, batch: &RecordBatch) -> Option<Vec<RecordBatch>> {
+        /// Bytes that a slow function handles in a few milliseconds.
+        const PART: usize = 256 * 1024;
+        let trivial = matches!(
+            self,
+            Self::Column { .. } | Self::Literal(_) | Self::Param { .. }
+        );
+        let rows = batch.num_rows();
+        if trivial || rows <= 1 || !crate::exec::stop::is_polling() {
+            return None;
+        }
+        let row_bytes = |row| row_long_bytes(batch, row);
+        if !has_long_columns(batch) || (0..rows).map(row_bytes).sum::<usize>() <= PART {
+            return None;
+        }
+        let mut parts = Vec::new();
+        let (mut start, mut bytes) = (0, 0);
+        for row in 0..rows {
+            let more = row_bytes(row);
+            // A part has one row or at most `PART` bytes, so it is not split again.
+            if row > start && bytes + more > PART {
+                parts.push(batch.slice(start, row - start));
+                (start, bytes) = (row, 0);
+            }
+            bytes += more;
+        }
+        parts.push(batch.slice(start, rows - start));
+        Some(parts)
+    }
+
     fn eval_with_branch_types(
         &self,
         batch: &RecordBatch,
         params: &[Value],
         branch_types: BranchTypes,
     ) -> Result<ColumnarValue> {
+        crate::exec::stop::check()?;
         crate::stack::try_guarded(|| self.eval_node(batch, params, branch_types))
     }
 

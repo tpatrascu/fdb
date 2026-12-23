@@ -435,7 +435,7 @@ INSERT INTO contacts VALUES (7, 'Ada', '123');  -- 1 row
 ```sql
 CREATE MATERIALIZED VIEW [IF NOT EXISTS] view_name
     [REFRESH SYNC | REFRESH ASYNC]
-    [IN MEMORY [(limit_bytes = N)]]
+    [IN MEMORY [(limit_bytes = N, limit_step_ms = N)]]
     [WITH (ttl_secs = N)]
     AS select_query;
 
@@ -445,7 +445,7 @@ ALTER MATERIALIZED VIEW view_name RESET (ttl_secs);
 DROP MATERIALIZED VIEW [IF EXISTS] view_name;
 ```
 
-The options may come in any order, each at most once.
+The options may come in any order, each at most once. So may the limits, and either can be left out.
 
 - Compiles any incrementalizable SQL query through the optimizer (`PlanGraph -> DbspCircuit`) into a unified out-of-core spine-backed `MaterializedView` (`REFRESH SYNC` by default; `REFRESH ASYNC` spawns a background worker tailing CDC). See [§9](#9-sql--live-dbsp-materialized-views) for the exact supported constructs and `Error::ViewNotIncremental` rules.
 - `IN MEMORY` keeps the view in RAM only and deletes it when the database closes. See [In-memory views](#in-memory-views).
@@ -1232,13 +1232,31 @@ An in-memory view accepts the same queries as any other view and is read the sam
 - **Its memory has a hard limit**, `limit_bytes`, from 1 MiB to 4 GiB minus one byte. The default is `exec.in_memory_view_default_limit_bytes`. The limits of all in-memory views together must fit `exec.in_memory_view_budget_bytes`, which is separate from the memory of queries.
 - **A view that outgrows its limit is evicted.** The commit succeeds. The view gives up its contents, and so does every in-memory view that reads it. From then on, reading it fails with `Error::ViewEvicted`, never with old or missing rows. Drop it and create it again, with a larger limit if needed. `IF NOT EXISTS` does not replace an evicted view.
 - **So is a view whose query fails for a new row,** for example with a division by zero, an overflow or a recursion limit. The commit succeeds, and `Error::ViewEvicted` tells why. A durable `REFRESH SYNC` view makes the commit fail instead.
+- **Its work can have a time limit.** See [Limit the time of a view](#limit-the-time-of-a-view).
 - **A view that does not fit when it is created** fails with `Error::ViewMemoryExceeded`.
 - Changes queued for a [change subscription](RUST_API.md) count towards the limit. By default a subscriber may hold a quarter of the limit. One that falls further behind gets `Error::CdcSlotExpired`, and the view stays.
 - A durable view cannot read an in-memory one. The opposite works.
 - A transaction that wrote to a source table before the view was created, and commits afterwards, can fail with `Error::CdcConsumerRaced`. This holds for every view, but in-memory views are created at each start. Create them before you let writers in.
 - Checkpoints of the view, durable CDC slots, view CDC retention and event-time floors are not supported.
 
-`SHOW TABLES` lists these views as `IN MEMORY MATERIALIZED VIEW`, and `EXPLAIN DBSP` shows their storage. For sizing, see [OPERATIONS.md](OPERATIONS.md#size-in-memory-views).
+`SHOW TABLES` lists these views as `IN MEMORY MATERIALIZED VIEW`, and `EXPLAIN DBSP` shows their storage and limits. For sizing, see [OPERATIONS.md](OPERATIONS.md#size-in-memory-views).
+
+#### Limit the time of a view
+
+```sql
+CREATE MATERIALIZED VIEW hot IN MEMORY (limit_step_ms = 50) AS
+    SELECT a.id, b.id AS other FROM t a JOIN t b ON a.n < b.n;
+```
+
+A commit computes the changes of every `REFRESH SYNC` view of its tables. Until that is done, other commits to these tables wait. `limit_step_ms` bounds the time that one view may take for this in one commit.
+
+- **A view that needs more is evicted,** like one that outgrows its memory. The commit succeeds, usually a few milliseconds after the limit. `Error::ViewEvicted` has the reason `EvictionReason::TooSlow`.
+- **It counts the computing time of the committing thread.** A busy or suspended computer does not make a view slow. If a commit tries a view more than once, all attempts share the limit.
+- **It is per view.** A commit that changes the tables of ten views can take ten times as long.
+- **`0` means no limit.** That is also the default, which `exec.in_memory_view_default_limit_step_ms` changes.
+- **One transaction can use another limit,** for example for a large import: `Transaction::set_view_step_limit`.
+- **Creating the view is not limited.** `REFRESH ASYNC` views have no such limit either, because no commit waits for them. Setting one is an error, and the default does not apply to them.
+- **Time limits need Linux or Android.** On other systems, a limit fails with `Error::Unsupported`.
 
 ### Delete unused views
 

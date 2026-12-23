@@ -24,6 +24,7 @@ use arrow_array::{
 use arrow_schema::{DataType as ArrowDataType, TimeUnit};
 
 use crate::error::{Error, Result};
+use crate::exec::stop;
 use crate::types::{DataType, RowId, Value};
 
 pub const TAG_NULL_FIRST: u8 = 0x00;
@@ -470,12 +471,14 @@ fn add_encoded_sort_key_column_lengths(
         }
         ArrowDataType::Utf8View => {
             let a = array.as_any().downcast_ref::<StringViewArray>().unwrap();
+            let mut poller = stop::Poller::default();
             for (i, l) in row_lens.iter_mut().enumerate() {
                 let r = offset + i;
                 if a.is_null(r) {
                     *l += 1;
                 } else {
                     let b = a.value(r).as_bytes();
+                    poller.spend(b.len())?;
                     let zeros = b.iter().filter(|&&x| x == 0).count();
                     *l += 3 + b.len() + zeros;
                 }
@@ -483,12 +486,14 @@ fn add_encoded_sort_key_column_lengths(
         }
         ArrowDataType::BinaryView => {
             let a = array.as_any().downcast_ref::<BinaryViewArray>().unwrap();
+            let mut poller = stop::Poller::default();
             for (i, l) in row_lens.iter_mut().enumerate() {
                 let r = offset + i;
                 if a.is_null(r) {
                     *l += 1;
                 } else {
                     let b = a.value(r);
+                    poller.spend(b.len())?;
                     let zeros = b.iter().filter(|&&x| x == 0).count();
                     *l += 3 + b.len() + zeros;
                 }
@@ -496,7 +501,9 @@ fn add_encoded_sort_key_column_lengths(
         }
         ArrowDataType::List(_) => {
             let a = array.as_any().downcast_ref::<ListArray>().unwrap();
+            let mut poller = stop::Poller::default();
             for (i, l) in row_lens.iter_mut().enumerate() {
+                poller.spend(a.value_length(offset + i) as usize * 8)?;
                 *l += encoded_arrow_value_len(a, offset + i)?;
             }
         }
@@ -523,17 +530,27 @@ fn encode_sort_key_column_into_flat(
     } else {
         TAG_NULL
     };
+    let mut poller = stop::Poller::default();
     #[inline]
-    fn write_ordered_bytes_flat(bytes: &[u8], asc: bool, dst: &mut [u8], pos: &mut usize) {
+    fn write_ordered_bytes_flat(
+        bytes: &[u8],
+        asc: bool,
+        dst: &mut [u8],
+        pos: &mut usize,
+        poller: &mut stop::Poller,
+    ) -> Result<()> {
         let start = *pos;
-        for &b in bytes {
-            if b == 0x00 {
-                dst[*pos] = 0x00;
-                dst[*pos + 1] = 0xFF;
-                *pos += 2;
-            } else {
-                dst[*pos] = b;
-                *pos += 1;
+        for piece in bytes.chunks(64 * 1024) {
+            poller.spend(piece.len())?;
+            for &b in piece {
+                if b == 0x00 {
+                    dst[*pos] = 0x00;
+                    dst[*pos + 1] = 0xFF;
+                    *pos += 2;
+                } else {
+                    dst[*pos] = b;
+                    *pos += 1;
+                }
             }
         }
         dst[*pos] = 0x00;
@@ -544,6 +561,7 @@ fn encode_sort_key_column_into_flat(
                 *b = !*b;
             }
         }
+        Ok(())
     }
 
     match array.data_type() {
@@ -705,7 +723,7 @@ fn encode_sort_key_column_into_flat(
                 } else {
                     buf[*p] = TAG_NON_NULL;
                     *p += 1;
-                    write_ordered_bytes_flat(a.value(r).as_bytes(), asc, buf, p);
+                    write_ordered_bytes_flat(a.value(r).as_bytes(), asc, buf, p, &mut poller)?;
                 }
             }
         }
@@ -719,7 +737,7 @@ fn encode_sort_key_column_into_flat(
                 } else {
                     buf[*p] = TAG_NON_NULL;
                     *p += 1;
-                    write_ordered_bytes_flat(a.value(r), asc, buf, p);
+                    write_ordered_bytes_flat(a.value(r), asc, buf, p, &mut poller)?;
                 }
             }
         }
@@ -734,6 +752,7 @@ fn encode_sort_key_column_into_flat(
                     buf[*p] = TAG_NON_NULL;
                     *p += 1;
                     let start = *p;
+                    poller.spend(a.value_length(r) as usize * 8)?;
                     write_arrow_list_payload_asc_flat(a, r, buf, p)?;
                     if !asc {
                         for b in &mut buf[start..*p] {
@@ -762,9 +781,15 @@ pub(crate) fn encode_sort_key_columns_flat(
     if len == 0 {
         return Ok(crate::cdc::codec::EncodedKeys::new());
     }
+    // Rows between two looks at whether to stop.
+    const CHUNK: usize = 4096;
     let mut cursors = vec![0usize; len];
-    for &(col, _, _) in cols {
-        add_encoded_sort_key_column_lengths(col, offset, len, &mut cursors)?;
+    for (i, cursors) in cursors.chunks_mut(CHUNK).enumerate() {
+        stop::check()?;
+        for &(col, _, _) in cols {
+            let offset = offset + i * CHUNK;
+            add_encoded_sort_key_column_lengths(col, offset, cursors.len(), cursors)?;
+        }
     }
     let mut offsets = Vec::with_capacity(len + 1);
     let mut total = 0usize;
@@ -780,16 +805,19 @@ pub(crate) fn encode_sort_key_columns_flat(
         offsets.push(off_u32);
     }
     let mut bytes = vec![0u8; total];
-    for &(col, asc, nulls_first) in cols {
-        encode_sort_key_column_into_flat(
-            col,
-            offset,
-            len,
-            asc,
-            nulls_first,
-            &mut bytes,
-            &mut cursors,
-        )?;
+    for (i, cursors) in cursors.chunks_mut(CHUNK).enumerate() {
+        stop::check()?;
+        for &(col, asc, nulls_first) in cols {
+            encode_sort_key_column_into_flat(
+                col,
+                offset + i * CHUNK,
+                cursors.len(),
+                asc,
+                nulls_first,
+                &mut bytes,
+                cursors,
+            )?;
+        }
     }
     debug_assert!(
         cursors

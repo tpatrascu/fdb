@@ -220,10 +220,12 @@ dependencies = [
  "arrow-arith",
  "arrow-array",
  "arrow-buffer",
+ "arrow-data",
  "arrow-ord",
  "arrow-schema",
  "arrow-select",
  "getrandom",
+ "libc",
  "sqlparser",
  "stacker",
 ]

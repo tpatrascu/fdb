@@ -2249,6 +2249,178 @@ fn failing_in_memory_views_never_fail_concurrent_commits() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Commits of writers are quick, too slow for some views, fail, or both of the latter, while the
+/// views are dropped and created again. A commit fails only for its own error, and a view that is
+/// still there afterwards follows the next commit. `FDB_STEP_SEED` selects the seed.
+#[test]
+fn time_limits_race_drops_and_failing_commits() {
+    use fdb::{Error, EvictionReason, SqlResult, SqlSession};
+    const WRITERS: i64 = 4;
+    const ROUNDS: usize = 24;
+    // Takes a few milliseconds.
+    const LARGE: i64 = if cfg!(debug_assertions) {
+        10_000
+    } else {
+        60_000
+    };
+    let seed: u64 = std::env::var("FDB_STEP_SEED").map_or(0xF4, |seed| seed.parse().unwrap());
+    println!("seed {seed}");
+    let dir = test_dir("step_limits");
+    let mut cfg = DbConfig {
+        sync_on_commit: false,
+        ..Default::default()
+    };
+    // Room for creating a view while there are large rows.
+    cfg.exec.in_memory_view_budget_bytes = 4 << 30;
+    cfg.exec.in_memory_view_default_limit_bytes = 512 << 20;
+    let db = Arc::new(Database::open(&dir, cfg).unwrap());
+    let columns = ["id", "d", "n"].map(|c| ColumnDef::new(c, DataType::Int64, false));
+    let tid = db.create_table("t", columns.to_vec()).unwrap();
+    let series = "FROM t, generate_series(1, t.n) AS x(i)";
+    // The first takes the fast path as long as the second is not there.
+    let limited = [
+        ("linear", format!("SELECT t.id {series} WHERE x.i = 2")),
+        (
+            "counted",
+            format!("SELECT t.d, COUNT(*) AS c {series} GROUP BY t.d"),
+        ),
+        ("generous", "SELECT id, n FROM t WHERE d > 0".to_string()),
+    ];
+    let create = |session: &mut SqlSession, view: usize| {
+        let (name, query) = &limited[view];
+        let limit = if view == 2 { 600_000 } else { 1 };
+        session.execute(&format!(
+            "CREATE MATERIALIZED VIEW {name} IN MEMORY (limit_step_ms = {limit}) AS {query}"
+        ))
+    };
+    let mut session = SqlSession::new(Arc::clone(&db));
+    for view in 0..limited.len() {
+        create(&mut session, view).unwrap();
+    }
+    // Views in memory never fail a commit, so a durable one does. It reads another view, so its turn
+    // comes after the others.
+    let quotient = "SELECT id, 10 / d AS q FROM t";
+    for (name, query) in [
+        ("base", "SELECT id, d FROM t"),
+        ("durable", "SELECT id, 10 / d AS q FROM base"),
+    ] {
+        session
+            .execute(&format!("CREATE MATERIALIZED VIEW {name} AS {query}"))
+            .unwrap();
+    }
+
+    let slow = AtomicUsize::new(0);
+    let failed = AtomicUsize::new(0);
+    let stop = AtomicBool::new(false);
+    // Returns the new row. `None` if the commit failed, as it had to.
+    let commit = |id: i64, d: i64, n: i64, delete: Option<RowId>| loop {
+        let mut tx = db.begin_txn();
+        let row = tx
+            .insert(tid, [id, d, n].map(Value::Int64).to_vec())
+            .unwrap();
+        if let Some(row) = delete {
+            tx.delete(tid, row).unwrap();
+        }
+        match tx.commit() {
+            Ok(_) => {
+                assert_ne!(d, 0, "a commit that had to fail");
+                return Some(row);
+            }
+            // A view was created between begin and commit.
+            Err(Error::CdcConsumerRaced { .. }) => {}
+            Err(Error::SqlExec(text)) if d == 0 && text == "division by zero" => {
+                failed.fetch_add(1, Ordering::Relaxed);
+                return None;
+            }
+            Err(err) => panic!("commit: {err:?}"),
+        }
+    };
+    thread::scope(|scope| {
+        let writers: Vec<_> = (0..WRITERS)
+            .map(|writer| {
+                let (commit, slow, stop) = (&commit, &slow, &stop);
+                scope.spawn(move || {
+                    let mut random = (seed ^ writer as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+                    let mut large = None;
+                    let mut id = writer;
+                    while !stop.load(Ordering::Acquire) {
+                        random ^= random << 13;
+                        random ^= random >> 7;
+                        random ^= random << 17;
+                        let n = if random.is_multiple_of(10) {
+                            slow.fetch_add(1, Ordering::Relaxed);
+                            LARGE
+                        } else {
+                            3
+                        };
+                        let d = i64::from(!(random >> 8).is_multiple_of(4));
+                        // Large rows go soon, so that the views can be created again.
+                        let row = commit(id, d, n, large);
+                        id += WRITERS;
+                        // Creating a view repeats the work of the commits that come meanwhile.
+                        thread::sleep(std::time::Duration::from_millis(1));
+                        if row.is_some() {
+                            large = row.filter(|_| n > 3);
+                        }
+                    }
+                    commit(id, 1, 3, large);
+                })
+            })
+            .collect();
+        for round in 0..ROUNDS {
+            let view = round % 2;
+            let name = limited[view].0;
+            // Also while it is in use.
+            if db.get_view(name).is_some() {
+                db.drop_view(name).unwrap();
+            }
+            create(&mut session, view).unwrap();
+            // Time for commits that find the new view.
+            thread::sleep(std::time::Duration::from_millis(round as u64 * 7 % 40));
+        }
+        stop.store(true, Ordering::Release);
+        for writer in writers {
+            writer.join().unwrap();
+        }
+    });
+    let evicted = db.stats().in_memory_views;
+    println!("{slow:?} slow and {failed:?} failed commits, {evicted:?}");
+    assert!(evicted.evicted_too_slow > 3 && failed.load(Ordering::Relaxed) > 0);
+    assert_eq!(evicted.evictions, evicted.evicted_too_slow, "{evicted:?}");
+
+    let mut rows = |sql: &str| match session.execute(sql) {
+        Ok(SqlResult::Query { rows, .. }) => {
+            let mut rows: Vec<_> = rows.iter().map(|r| format!("{r:?}")).collect();
+            rows.sort();
+            Ok(rows)
+        }
+        Ok(other) => panic!("{other:?}"),
+        Err(err) => Err(err),
+    };
+    // Neither a stopped step nor a failed commit may stop a view that is still there.
+    for next in 0..3 {
+        commit(1_000_000 + next, 1, 3, None).unwrap();
+        for (name, query) in &limited {
+            match rows(&format!("SELECT * FROM {name}")) {
+                Ok(found) => assert_eq!(found, rows(query).unwrap(), "{name}"),
+                Err(Error::ViewEvicted { reason, .. }) => {
+                    assert!(
+                        matches!(reason, EvictionReason::TooSlow { .. }) && *name != "generous"
+                    );
+                }
+                Err(err) => panic!("{name}: {err:?}"),
+            }
+        }
+        assert_eq!(
+            rows("SELECT * FROM durable").unwrap(),
+            rows(quotient).unwrap()
+        );
+    }
+    drop(session);
+    drop(Arc::into_inner(db).unwrap());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Two views that fill up, are evicted, dropped and created again, under concurrent commits,
 /// checkpoints and reads. No commit may fail, and a read gives whole commits or an error.
 #[test]

@@ -29,7 +29,7 @@ The SQL CLI (`fdb-sql`) accepts `--page-size <8192|16384|32768|65536>` when crea
 | `sync_on_commit` | `true` | Boolean | Calls `fdatasync` on `wal.log` before publishing a commit. Setting `false` writes to the OS page cache only and weakens crash durability. [Replicated commits](RUST_API.md#following-the-source-ingestfollowrs) never wait for a sync. |
 | `group_commit` | Enabled, `max_delay_us = 0`, `max_batch_size = 64`, `auto_flush_bytes = 1 MiB` | [`GroupCommitConfig`](../src/wal/manager.rs) | Shares one `fdatasync` epoch among concurrent durable commits. `max_delay_us = 0` adds zero wait for a single writer while still batching concurrent arrivals during an active sync. |
 | `hint_sweeper` | Background + quiet-read enabled, `sweep_interval_ms = 100`, `max_queue_len = 4096`, `batch_pages_per_tick = 32` | [`HintSweeperConfig`](../src/mvcc/hint_sweeper.rs) | Stamps `xmin_committed_hint` and `max_commit_ts` onto resident PAX leaves with zero WAL writes and zero CoW clones. |
-| `exec` | `memory_limit_bytes = 512 MiB`, `spill_trigger_ratio = 0.75`, `spill_dir = None`, `worker_threads = available_parallelism` (1..=256), `target_batch_size = 4096`, `cursor_chunk_leaves = 64`, `spine_mem_budget_bytes = 32 MiB`, `in_memory_view_budget_bytes = 256 MiB`, `in_memory_view_default_limit_bytes = 64 MiB` | Validated by `ExecutionConfig::validate` in [`exec/mod.rs`](../src/exec/mod.rs) | Tracked execution memory budget, spill location (`<db_dir>/tmp_spill` by default), morsel parallelism, and batch sizing. |
+| `exec` | `memory_limit_bytes = 512 MiB`, `spill_trigger_ratio = 0.75`, `spill_dir = None`, `worker_threads = available_parallelism` (1..=256), `target_batch_size = 4096`, `cursor_chunk_leaves = 64`, `spine_mem_budget_bytes = 32 MiB`, `in_memory_view_budget_bytes = 256 MiB`, `in_memory_view_default_limit_bytes = 64 MiB`, `in_memory_view_default_limit_step_ms = 0` | Validated by `ExecutionConfig::validate` in [`exec/mod.rs`](../src/exec/mod.rs) | Tracked execution memory budget, spill location (`<db_dir>/tmp_spill` by default), morsel parallelism, and batch sizing. |
 
 Persisted logical CDC settings live inside `CatalogData` (`CdcConfig`, default `CdcCaptureMode::Auto`) rather than `DbConfig` — inspect via `SHOW CDC CONFIG` / `SHOW CDC OBJECTS` or `Database::cdc_config()` and tune live via `ALTER DATABASE SET CDC` / `ALTER TABLE ... SET CDC RETENTION` / `ALTER MATERIALIZED VIEW ... SET CDC RETENTION` (see [CDC configuration](CDC.md)).
 
@@ -591,8 +591,15 @@ the view with a generous limit first, run a normal load, then read both.
 A reader that holds an old snapshot of the view keeps that memory charged to the view. Finish long
 scans of in-memory views soon.
 
-`db.stats().in_memory_views` counts evicted views, in `evicted_out_of_memory` if they ran out of memory
-and in `evicted_failed` if their query failed. To bring one back:
+To find a good [`limit_step_ms`](SQL.md#limit-the-time-of-a-view), create the view with a generous one
+and run a normal load. `db.view_memory_stats(name)` then shows `last_step` and `slowest_step`, the
+computing time of the view in one commit. They are `None` for a view without a time limit, which is not
+measured. The largest commits count, so include imports, or lift the limit for those with
+`Transaction::set_view_step_limit`.
+
+`db.stats().in_memory_views` counts evicted views, in `evicted_out_of_memory` if they ran out of
+memory, in `evicted_failed` if their query failed, and in `evicted_too_slow` if they exceeded their
+time limit. To bring one back:
 
 1. Read `cause` and `reason` in the `Error::ViewEvicted` error. The view named by `cause` needs the
    larger limit or another query, not always the one you read.
@@ -614,6 +621,7 @@ See [Users and Rights](SQL.md#users-and-rights) and [A host with two users](RUST
 - **Let keys begin with what the condition checks,** such as `(space, id)`. Otherwise an app can find out by inserting which keys are taken.
 - **`GRANT CREATE VIEW` lets an app take part in every commit** to what it reads. A durable `REFRESH SYNC` view whose expression fails makes the commits of everybody fail. An [in-memory view](SQL.md#in-memory-views) is evicted instead, but the right allows both kinds. To rule out durable ones, create the views of apps yourself. If commits suddenly fail with an error such as `division by zero`, look for the durable view with `SHOW TABLES` and drop it.
 - **In-memory views of all users share `exec.in_memory_view_budget_bytes`,** and each app chooses its own `limit_bytes`. The default budget has room for four views with the default limit. Later ones fail for the app with `Withheld`.
+- **A view of an app can slow down the commits of others.** Set `exec.in_memory_view_default_limit_step_ms`, and refuse or lower a `limit_step_ms` of the app: `0` turns the limit off. Creating a view has no time limit.
 - **There are no limits for time or memory per user.** Set `statement_memory_limit_bytes` and `worker_threads` for each session, and stop queries that take too long with a `CancelToken`.
 - **A failed call of an app** is explained by `SqlSession::last_original_error`. Keep it out of the reach of the app.
 - **Check `SHOW GRANTS` after renaming or repairing something.** A right with a `problem` grants nothing.

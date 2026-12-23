@@ -40,6 +40,7 @@ use crate::exec::spill::run_file::{
     SortKeyDir, batch_reservation_overhead, retain_shared_batch_reservation,
 };
 use crate::exec::spill::workspace::SpillWorkspace;
+use crate::exec::stop;
 use crate::index::key::{
     encode_sort_key_columns_flat, encoded_sort_key_column_total_bytes, prefix_successor,
 };

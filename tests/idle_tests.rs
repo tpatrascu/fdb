@@ -306,3 +306,29 @@ fn old_changes_expire_while_idle() {
         f.db.stats().cdc.bytes_retained == 0
     });
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn the_time_limit_of_a_view_wakes_no_thread_without_commits() {
+    let mut f = fixture("steps", "", |_| {});
+    assert!(
+        !wakeups()
+            .keys()
+            .any(|thread| thread.starts_with("fdb-view-steps"))
+    );
+    for limit in [30, 3_600_000] {
+        f.sql
+            .execute(&format!(
+                "CREATE MATERIALIZED VIEW v{limit} IN MEMORY (limit_step_ms = {limit}) AS
+                 SELECT t.id FROM t, generate_series(1, t.n) AS x(i) WHERE x.i = 1"
+            ))
+            .unwrap();
+    }
+    sleeps(&["fdb-view-steps"]);
+    f.sql.execute("INSERT INTO t VALUES (3, 3)").unwrap();
+    sleeps(&["fdb-view-steps"]);
+    // It still wakes up for a step that takes too long.
+    f.sql.execute("INSERT INTO t VALUES (4, 3000000)").unwrap();
+    assert_eq!(f.db.stats().in_memory_views.evicted_too_slow, 1);
+    sleeps(&["fdb-view-steps"]);
+}

@@ -359,7 +359,7 @@ impl ColumnarSpine {
                 self.memory
                     .reserve_with_kind("spine_l1_concat", ReservationKind::Spine, None);
             concat_res.try_grow(batches_bytes)?;
-            let concat = arrow_select::concat::concat_batches(&self.schema, &batches)?;
+            let concat = stop::concat_batches(&self.schema, &batches)?;
             let compacted = compact_owned_byte_view_record_batch(concat)?;
             drop(batches);
             acc_res.shrink(batches_bytes);

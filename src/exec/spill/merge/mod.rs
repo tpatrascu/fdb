@@ -29,6 +29,7 @@ use crate::exec::spill::run_file::{
     spill_gather_row_bytes, spill_schema_bytes, spill_write_row_headroom,
 };
 use crate::exec::spill::workspace::{SpillWorkspace, admission_scope};
+use crate::exec::stop;
 use crate::index::key::{
     TAG_NON_NULL, TAG_NULL, encode_ordered_bytes, encode_value, prefix_successor,
 };
@@ -882,6 +883,7 @@ pub(in crate::exec::spill) fn gather_interleaved(
         for b in batches {
             col_refs.push(b.column(c).as_ref());
         }
+        stop::check()?;
         let arr = interleave(&col_refs, picks)?;
         cols.push(arr);
     }

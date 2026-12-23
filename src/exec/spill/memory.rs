@@ -125,6 +125,7 @@ pub(crate) struct ViewMemoryBudget {
     /// because of another one counts under the reason of that one.
     evicted_out_of_memory: AtomicU64,
     evicted_failed: AtomicU64,
+    evicted_too_slow: AtomicU64,
 }
 
 impl ViewMemoryBudget {
@@ -134,6 +135,7 @@ impl ViewMemoryBudget {
             claimed: AtomicUsize::new(0),
             evicted_out_of_memory: AtomicU64::new(0),
             evicted_failed: AtomicU64::new(0),
+            evicted_too_slow: AtomicU64::new(0),
         }
     }
 
@@ -141,6 +143,7 @@ impl ViewMemoryBudget {
         match reason {
             EvictionReason::OutOfMemory { .. } => &self.evicted_out_of_memory,
             EvictionReason::Failed(_) => &self.evicted_failed,
+            EvictionReason::TooSlow { .. } => &self.evicted_too_slow,
         }
         .fetch_add(1, Ordering::AcqRel);
     }
@@ -153,9 +156,13 @@ impl ViewMemoryBudget {
         self.evicted_failed.load(Ordering::Acquire)
     }
 
+    pub(crate) fn evicted_too_slow(&self) -> u64 {
+        self.evicted_too_slow.load(Ordering::Acquire)
+    }
+
     /// All evictions. Never decreases.
     pub(crate) fn evictions(&self) -> u64 {
-        self.evicted_out_of_memory() + self.evicted_failed()
+        self.evicted_out_of_memory() + self.evicted_failed() + self.evicted_too_slow()
     }
 
     pub(crate) fn total(&self) -> usize {

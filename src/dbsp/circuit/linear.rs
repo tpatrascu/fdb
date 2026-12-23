@@ -1,4 +1,5 @@
 use super::*;
+use crate::exec::stop;
 
 #[derive(Debug, Clone)]
 pub(super) enum ScanColSource {
@@ -84,13 +85,15 @@ pub enum LinearEvalOutcome {
 }
 
 impl LinearCircuitEval {
+    /// Returns [`Error::Cancelled`] soon after `cancelled` is set.
     pub fn eval_table_deltas(
         &self,
         table_deltas: &HashMap<TableId, ExecBatch>,
         memory: &Arc<MemoryManager>,
+        cancelled: &AtomicBool,
     ) -> Result<LinearEvalOutcome> {
         match crate::stack::charging(Some(Arc::clone(memory)), || {
-            self.eval_streams(table_deltas, memory)
+            self.eval_streams(table_deltas, memory, cancelled)
         }) {
             Ok(outcome) => Ok(outcome),
             Err(Error::MemoryLimitExceeded { .. }) => Ok(LinearEvalOutcome::NeedsExactFallback),
@@ -102,13 +105,13 @@ impl LinearCircuitEval {
         &self,
         table_deltas: &HashMap<TableId, ExecBatch>,
         memory: &Arc<MemoryManager>,
+        cancelled: &AtomicBool,
     ) -> Result<LinearEvalOutcome> {
-        let cancelled = AtomicBool::new(false);
         let op_ctx = OpContext::from_engine(
             memory,
             &self.spill,
             None,
-            &cancelled,
+            cancelled,
             self.target_batch_size,
             self.target_batch_bytes,
             0,
@@ -300,7 +303,7 @@ fn concat_charged(
         zero_col_record_batch(Arc::clone(output_schema), total_rows)?
     } else {
         let rbs: Vec<RecordBatch> = chunks.iter().map(|eb| eb.batch.clone()).collect();
-        let c = arrow_select::concat::concat_batches(output_schema, &rbs)?;
+        let c = stop::concat_batches(output_schema, &rbs)?;
         compact_owned_byte_view_record_batch(c)?
     };
     drop(chunks);

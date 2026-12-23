@@ -760,9 +760,12 @@ impl SpineSnapshot {
     /// retaining its batch ownership until the caller drops it (`F-003`).
     ///
     /// Used by `SpineGroupByOp` for retraction-safe O(log B) `MIN`/`MAX` queries.
-    pub fn first_positive_under_prefix(&self, prefix: &[u8]) -> Result<Option<(ExecBatch, usize)>> {
-        let cancelled = AtomicBool::new(false);
-        let mut iter = self.seek_prefix_iter_with_batch_size(prefix, 16, &cancelled)?;
+    pub fn first_positive_under_prefix(
+        &self,
+        prefix: &[u8],
+        cancelled: &AtomicBool,
+    ) -> Result<Option<(ExecBatch, usize)>> {
+        let mut iter = self.seek_prefix_iter_with_batch_size(prefix, 16, cancelled)?;
         while let Some(eb) = iter.next_payload_batch()? {
             if let Some(ws) = eb.weights_slice() {
                 for (i, &w) in ws.iter().enumerate() {

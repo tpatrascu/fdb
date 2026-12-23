@@ -1,0 +1,786 @@
+//! Time limits for the work of in-memory views in a commit (`limit_step_ms`).
+//!
+//! How exactly the limit is kept is measured by a test that needs an idle computer:
+//! `cargo test --release --test view_step_limit_tests -- --ignored --nocapture`
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+use fdb::{
+    Database, DbConfig, Error, EvictionReason, GroupCommitConfig, SqlResult, SqlSession, Value,
+    ViewStorage,
+};
+
+struct TestDb {
+    dir: PathBuf,
+    s: SqlSession,
+}
+
+impl TestDb {
+    fn new(name: &str, change: impl FnOnce(&mut DbConfig)) -> Self {
+        static SEQ: AtomicU64 = AtomicU64::new(1);
+        let n = SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("fdb_step_{name}_{}_{n}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut config = DbConfig {
+            sync_on_commit: false,
+            ..Default::default()
+        };
+        config.exec.in_memory_view_budget_bytes = 4 << 30;
+        change(&mut config);
+        let db = Database::open(&dir, config).unwrap();
+        Self {
+            dir,
+            s: SqlSession::new(Arc::new(db)),
+        }
+    }
+
+    fn sql(&mut self, sql: &str) {
+        self.s.execute(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+
+    /// `t` for the views, and `long` with long values to fill it.
+    fn with_tables(name: &str, change: impl FnOnce(&mut DbConfig)) -> Self {
+        let mut db = Self::new(name, change);
+        db.sql("CREATE TABLE t (id BIGINT PRIMARY KEY, g BIGINT, n BIGINT, s VARCHAR, a BIGINT[])");
+        db.sql("CREATE TABLE long (l VARCHAR, a BIGINT[])");
+        db.sql(
+            "INSERT INTO long SELECT STRING_AGG('a', ''), ARRAY_AGG(i)
+             FROM generate_series(1, 3000) AS x(i)",
+        );
+        db
+    }
+
+    fn error(&mut self, sql: &str) -> Error {
+        match self.s.execute(sql) {
+            Ok(_) => panic!("{sql} succeeded"),
+            Err(err) => err,
+        }
+    }
+
+    /// `limit` in milliseconds, 0 for none.
+    fn view(&mut self, name: &str, limit: u64, query: &str) {
+        self.sql(&format!(
+            "CREATE MATERIALIZED VIEW {name}
+             IN MEMORY (limit_bytes = 1073741824, limit_step_ms = {limit}) AS {query}"
+        ));
+    }
+
+    /// The view is there and has the rows of its query.
+    fn check(&mut self, view: &str, query: &str) {
+        let rows = self.rows(&format!("SELECT * FROM {view}"));
+        assert!(rows == self.rows(query), "{view} differs from its query");
+    }
+
+    /// The view was given up because `cause` was too slow. Returns the limit.
+    fn too_slow(&mut self, view: &str, cause: &str) -> Duration {
+        match self.error(&format!("SELECT * FROM {view}")) {
+            Error::ViewEvicted {
+                reason: EvictionReason::TooSlow { limit },
+                cause: by,
+                ..
+            } if by == cause => limit,
+            err => panic!("{view}: {err:?}"),
+        }
+    }
+
+    fn slowest(&self, view: &str) -> Option<Duration> {
+        self.s.db().view_memory_stats(view).unwrap().slowest_step
+    }
+
+    fn count(&mut self) -> String {
+        self.rows("SELECT COUNT(*) FROM t").remove(0)
+    }
+
+    /// Both paths of a commit: without `group` every view takes the exact one.
+    fn grouping(config: &mut DbConfig, group: bool) {
+        config.group_commit = GroupCommitConfig {
+            enabled: group,
+            ..Default::default()
+        };
+    }
+
+    fn rows(&mut self, sql: &str) -> Vec<String> {
+        match self.s.execute(sql).unwrap_or_else(|e| panic!("{sql}: {e}")) {
+            SqlResult::Query { rows, .. } => {
+                let mut rows: Vec<String> = rows.iter().map(|r| format!("{r:?}")).collect();
+                rows.sort();
+                rows
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+}
+
+impl Drop for TestDb {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+/// A view that takes long for `change`.
+struct Slow {
+    name: &'static str,
+    /// Creates the view on tables that need little time.
+    query: &'static str,
+    before: &'static str,
+    change: &'static str,
+}
+
+const fn slow(
+    name: &'static str,
+    query: &'static str,
+    before: &'static str,
+    change: &'static str,
+) -> Slow {
+    Slow {
+        name,
+        query,
+        before,
+        change,
+    }
+}
+
+const MANY: &str =
+    "INSERT INTO t (id, g, n) SELECT i, i % 100, i FROM generate_series(1, 60000) AS x(i)";
+const ONE_GROUP: &str = "INSERT INTO t (id, g, n) SELECT i, 1, (i * 7919) % 60013 FROM generate_series(1, 60000) AS x(i)";
+
+const SLOW: &[Slow] = &[
+    slow(
+        "the view of FI-2",
+        "SELECT t.id FROM t, generate_series(1, 500000) AS g(i) WHERE g.i + t.n = -1",
+        "",
+        "INSERT INTO t (id, g, n) SELECT i, 1, i FROM generate_series(1, 200) AS x(i)",
+    ),
+    slow(
+        "all pairs",
+        "SELECT a.id, b.id AS other FROM t a JOIN t b ON a.n + b.n = -1",
+        "",
+        "INSERT INTO t (id, g, n) SELECT i, 1, i FROM generate_series(1, 6000) AS x(i)",
+    ),
+    slow(
+        "all pairs, counted",
+        "SELECT COUNT(*) AS c FROM t a JOIN t b ON a.n < b.n",
+        "",
+        "INSERT INTO t (id, g, n) SELECT i, 1, i FROM generate_series(1, 3000) AS x(i)",
+    ),
+    slow(
+        "equal keys",
+        "SELECT a.g, SUM(a.n * b.n) AS c FROM t a JOIN t b ON a.g = b.g GROUP BY a.g",
+        "",
+        "INSERT INTO t (id, g, n) SELECT i, 1, i FROM generate_series(1, 3000) AS x(i)",
+    ),
+    slow(
+        "outer join",
+        "SELECT a.id, b.id AS other FROM t a FULL JOIN t b ON a.g = b.g AND a.n < b.n - 2990",
+        "",
+        "INSERT INTO t (id, g, n) SELECT i, 1, i FROM generate_series(1, 3000) AS x(i)",
+    ),
+    slow(
+        "not exists",
+        "SELECT a.id FROM t a WHERE NOT EXISTS (SELECT 1 FROM t b WHERE a.g = b.g AND b.n + a.n = -1)",
+        "",
+        "INSERT INTO t (id, g, n) SELECT i, 1, i FROM generate_series(1, 4000) AS x(i)",
+    ),
+    slow(
+        "recursion, many rounds",
+        "WITH RECURSIVE r(id, i) AS (SELECT id, 0 FROM t UNION ALL SELECT id, i + 1 FROM r WHERE i < 400)
+         SELECT COUNT(*) AS c, SUM(i) AS s FROM r",
+        "",
+        "INSERT INTO t (id, g, n) SELECT i, 1, i FROM generate_series(1, 500) AS x(i)",
+    ),
+    slow(
+        "recursion, closure",
+        "WITH RECURSIVE r(a, b) AS (SELECT g, n FROM t UNION SELECT r.a, t.n FROM r JOIN t ON r.b = t.g)
+         SELECT COUNT(*) AS c FROM r",
+        "",
+        "INSERT INTO t (id, g, n) SELECT i, i, (i % 500) + 1 FROM generate_series(1, 500) AS x(i)",
+    ),
+    slow(
+        "running sum",
+        "SELECT id, SUM(n) OVER (PARTITION BY g ORDER BY n) AS s FROM t",
+        "",
+        ONE_GROUP,
+    ),
+    slow(
+        "rank",
+        "SELECT id, RANK() OVER (PARTITION BY g ORDER BY n) AS s, NTILE(7) OVER (PARTITION BY g ORDER BY n) AS q FROM t",
+        "",
+        ONE_GROUP,
+    ),
+    slow(
+        "sliding maximum",
+        "SELECT id, MAX(n) OVER (PARTITION BY g ORDER BY id ROWS BETWEEN 2000 PRECEDING AND 2000 FOLLOWING) AS s FROM t",
+        "",
+        ONE_GROUP,
+    ),
+    slow(
+        "one row of a large window",
+        "SELECT id, SUM(n) OVER (PARTITION BY g ORDER BY n DESC) AS s FROM t",
+        ONE_GROUP,
+        "INSERT INTO t (id, g, n) VALUES (0, 1, 1000000)",
+    ),
+    slow(
+        "STRING_AGG",
+        "SELECT g, STRING_AGG(s, ',' ORDER BY n) AS l FROM t GROUP BY g",
+        "",
+        "INSERT INTO t (id, g, n, s) SELECT i, 1, (i * 7919) % 60013, 'some text ' || CAST(i AS VARCHAR)
+         FROM generate_series(1, 60000) AS x(i)",
+    ),
+    slow(
+        "one row of STRING_AGG",
+        "SELECT g, STRING_AGG(s, ',' ORDER BY n) AS l FROM t GROUP BY g",
+        "INSERT INTO t (id, g, n, s) SELECT i, 1, (i * 7919) % 90001, 'some text ' || CAST(i AS VARCHAR)
+         FROM generate_series(1, 90000) AS x(i)",
+        "INSERT INTO t (id, g, n, s) VALUES (0, 1, 50, 'x')",
+    ),
+    slow(
+        "ARRAY_AGG",
+        "SELECT g, ARRAY_AGG(n ORDER BY n) AS l FROM t GROUP BY g",
+        "",
+        ONE_GROUP,
+    ),
+    slow(
+        "MIN with many deletions",
+        "SELECT g, MIN(n) AS lo, MAX(n) AS hi FROM t GROUP BY g",
+        ONE_GROUP,
+        "DELETE FROM t WHERE n < 59000",
+    ),
+    slow(
+        "distinct values",
+        "SELECT g, COUNT(DISTINCT n) AS c, SUM(DISTINCT n) AS s FROM t GROUP BY g",
+        "",
+        ONE_GROUP,
+    ),
+    slow("many groups", "SELECT n, COUNT(*) AS c, AVG(id) AS a, MIN(id) AS m FROM t GROUP BY n", "", MANY),
+    slow("DISTINCT", "SELECT DISTINCT n, g FROM t", "", MANY),
+    slow("LIMIT", "SELECT id, n FROM t ORDER BY n DESC, id LIMIT 20000", "", MANY),
+    slow("a copy", "SELECT id, g, n, s FROM t", "", MANY),
+    slow(
+        "a copy of long texts",
+        "SELECT id, s FROM t",
+        "",
+        "INSERT INTO t (id, g, n, s) SELECT i, 1, i, l.l || CAST(i AS VARCHAR)
+         FROM generate_series(1, 4000) AS x(i), long l",
+    ),
+    slow(
+        "a table function",
+        "SELECT t.id, x.i FROM t, generate_series(1, t.n) AS x(i) WHERE x.i % 1000 = 0",
+        "",
+        "INSERT INTO t (id, g, n) VALUES (1, 1, 30000000)",
+    ),
+    slow(
+        "many rows from one",
+        "SELECT t.id, x.i FROM t, generate_series(1, t.n) AS x(i)",
+        "",
+        "INSERT INTO t (id, g, n) VALUES (1, 1, 3000000)",
+    ),
+    slow(
+        "many texts from one",
+        "SELECT t.id, x.i, t.s FROM t, generate_series(1, t.n) AS x(i)",
+        "",
+        "INSERT INTO t (id, g, n, s) SELECT 1, 1, 100000, l.l FROM long l",
+    ),
+    slow(
+        "a copy of many rows",
+        "SELECT id, g, n, s FROM t",
+        "",
+        "INSERT INTO t (id, g, n) SELECT i, i % 100, (i * 7919) % 600011 FROM generate_series(1, 600000) AS x(i)",
+    ),
+    slow(
+        "unnest",
+        "SELECT t.id, e.e FROM t, unnest(t.a) AS e(e) WHERE e.e < 0",
+        "",
+        "INSERT INTO t (id, g, n, a) SELECT i, 1, i, l.a FROM generate_series(1, 200) AS x(i), long l",
+    ),
+    slow(
+        "a long expression",
+        "SELECT id, POWER(SQRT(EXP(LN(n + 1.5))), CBRT(ABS(SQRT(n) + LN(n + 2.0)))) AS p FROM t
+         WHERE LN(n + 1.0) * EXP(LN(n + 1.0)) + SQRT(n) > -1.0 AND POWER(n + 1.0, 0.37) > 0.0",
+        "",
+        MANY,
+    ),
+    slow(
+        "a slow pattern",
+        "SELECT id FROM t WHERE s LIKE '%a%a%a%a%a%a%ab%a%'",
+        "",
+        "INSERT INTO t (id, g, n, s) SELECT i, 1, i, l.l FROM generate_series(1, 3000) AS x(i), long l",
+    ),
+    slow(
+        "slow list functions",
+        "SELECT t.id FROM t WHERE t.a && ARRAY[t.n, -1, -2] AND CARDINALITY(ARRAY_DISTINCT(t.a)) = 3",
+        "",
+        "INSERT INTO t (id, g, n, a) SELECT i, 1, i, l.a FROM generate_series(1, 200) AS x(i), long l",
+    ),
+    slow(
+        "UNION and EXCEPT",
+        "SELECT n, g FROM t UNION SELECT g, n FROM t EXCEPT SELECT id, n FROM t WHERE n % 2 = 0",
+        "",
+        MANY,
+    ),
+];
+
+/// Commits `case` with a view that may use `limit` milliseconds. Returns the time that the view
+/// has used and the time of the commit, and whether the view was given up.
+fn run(case: &Slow, limit: u64, group: bool) -> (Duration, Duration, bool) {
+    let mut db = TestDb::with_tables("slow", |config| TestDb::grouping(config, group));
+    // Linear, or no view could take the fast path.
+    let other = "SELECT id, n FROM t WHERE g > 0";
+    if !case.before.is_empty() {
+        db.sql(case.before);
+    }
+    db.view("v", limit, case.query);
+    db.view("other", 0, other);
+    db.sql("BEGIN");
+    db.sql(case.change);
+    let start = Instant::now();
+    db.sql("COMMIT");
+    let wall = start.elapsed();
+    let used = db.slowest("v").unwrap();
+    let evicted = db.s.db().stats().in_memory_views.evicted_too_slow == 1;
+    if evicted {
+        assert_eq!(db.too_slow("v", "v"), Duration::from_millis(limit));
+        assert!(used >= Duration::from_millis(limit), "{}", case.name);
+    } else {
+        db.sql("SELECT * FROM v LIMIT 1");
+    }
+    db.check("other", other);
+    (used, wall, evicted)
+}
+
+/// `LIMITS=5,20` selects the limits and `ONLY` a part of the names.
+#[test]
+#[ignore = "timing, run in release mode on an idle host"]
+fn the_limit_is_kept_to_a_few_milliseconds() {
+    let only = std::env::var("ONLY").unwrap_or_default();
+    let limits = std::env::var("LIMITS").unwrap_or("50".into());
+    let ms = |time: Duration| time.as_secs_f64() * 1e3;
+    let mut late = Vec::new();
+    for case in SLOW.iter().filter(|case| case.name.contains(&only)) {
+        let mut line = format!("{:28}", case.name);
+        for limit in limits.split(',').map(|limit| limit.parse().unwrap()) {
+            for group in [true, false] {
+                let (used, wall, evicted) = run(case, limit, group);
+                let result = if evicted { "slow" } else { "ok" };
+                line += &format!(" | {limit}: {:6.1} {:6.1} {result:4}", ms(used), ms(wall));
+                if evicted && used > Duration::from_millis(limit + 10) {
+                    late.push(format!("{} at {limit} ms: {used:?}", case.name));
+                }
+            }
+        }
+        println!("{line}");
+    }
+    assert!(late.is_empty(), "{late:#?}");
+}
+
+fn slow_views_are_given_up(group: bool) {
+    for name in [
+        "the view of FI-2",
+        "all pairs",
+        "not exists",
+        "recursion, many rounds",
+        "running sum",
+        "STRING_AGG",
+        "MIN with many deletions",
+        "a table function",
+        "many texts from one",
+        "unnest",
+    ] {
+        let case = SLOW.iter().find(|case| case.name == name).unwrap();
+        let (used, _, evicted) = run(case, 20, group);
+        assert!(evicted, "{name} took only {used:?}");
+        // Generous, because other tests run and the build may not be optimized.
+        assert!(used < Duration::from_millis(1_500), "{name}: {used:?}");
+    }
+}
+
+#[test]
+fn slow_views_of_every_kind_are_given_up_on_the_fast_path() {
+    slow_views_are_given_up(true);
+}
+
+#[test]
+fn slow_views_of_every_kind_are_given_up_on_the_exact_path() {
+    slow_views_are_given_up(false);
+}
+
+/// A linear view that needs much time and little memory, so that nothing but its time takes it off
+/// the fast path. Its time grows with `terms`.
+fn slow_patterns(terms: usize) -> String {
+    let terms: Vec<_> = (0..terms)
+        .map(|i| format!("s LIKE '%a%a%a%a%a%a%b{i}%a%'"))
+        .collect();
+    format!("SELECT id FROM t WHERE {}", terms.join(" OR "))
+}
+
+const LONG_TEXTS: &str = "INSERT INTO t (id, g, n, s) SELECT i, 1, i, l.l
+    FROM generate_series(1, 3000) AS x(i), long l";
+
+/// Computing time of this thread.
+#[cfg(target_os = "linux")]
+fn cpu_time() -> Duration {
+    let stat = std::fs::read_to_string("/proc/thread-self/schedstat").unwrap();
+    Duration::from_nanos(stat.split(' ').next().unwrap().parse().unwrap())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn both_paths_share_the_limit() {
+    let limit = Duration::from_millis(400);
+    let mut db = TestDb::with_tables("shared", |_| {});
+    db.view("v", 400, &slow_patterns(300));
+    db.sql("BEGIN");
+    db.sql(LONG_TEXTS);
+    let start = cpu_time();
+    db.sql("COMMIT");
+    let used = cpu_time() - start;
+    assert_eq!(db.too_slow("v", "v"), limit);
+    db.sql("DELETE FROM t");
+    db.sql("BEGIN");
+    db.sql(LONG_TEXTS);
+    let start = cpu_time();
+    db.sql("COMMIT");
+    let rest = cpu_time() - start;
+    println!("{used:?}, without the view {rest:?}");
+    // The fast path has used the limit, so the exact path must not begin.
+    assert!(
+        used - rest < limit + limit / 2,
+        "{used:?}, without the view {rest:?}"
+    );
+}
+
+const TOTALS: &str = "SELECT g, COUNT(*) AS c, SUM(n) AS s FROM t GROUP BY g";
+
+#[test]
+fn the_options_are_checked_and_shown() {
+    let mut db = TestDb::with_tables("options", |_| {});
+    for (i, (options, bytes, step)) in [
+        ("(limit_step_ms = 50)", 64 << 20, 50),
+        ("(LIMIT_STEP_MS = 7, limit_bytes = 2097152)", 2 << 20, 7),
+        ("(limit_bytes = 2097152, limit_step_ms = 0)", 2 << 20, 0),
+        ("", 64 << 20, 0),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        db.sql(&format!(
+            "CREATE MATERIALIZED VIEW v{i} IN MEMORY {options} AS {TOTALS}"
+        ));
+        let expected = ViewStorage::InMemory {
+            limit_bytes: bytes,
+            limit_step: (step > 0).then(|| Duration::from_millis(step)),
+        };
+        assert_eq!(
+            db.s.db().get_view(&format!("v{i}")).unwrap().storage(),
+            expected
+        );
+        let plan = db.rows(&format!(
+            "EXPLAIN DBSP CREATE MATERIALIZED VIEW x IN MEMORY {options} AS {TOTALS}"
+        ));
+        let shown = format!("limit_step_ms={step})");
+        assert_eq!(plan.join("\n").contains(&shown), step > 0, "{plan:?}");
+    }
+    for bad in [
+        "IN MEMORY (limit_step_ms = -1)",
+        "IN MEMORY (limit_step_ms = 4294967296)",
+        "IN MEMORY (limit_step_ms = 5, limit_step_ms = 5)",
+        "IN MEMORY (limit_step_ms = 5,)",
+        "IN MEMORY (limit_step_ms)",
+        "IN MEMORY (limit_step_ms = 5) REFRESH ASYNC",
+        "WITH (limit_step_ms = 5)",
+    ] {
+        let err = db.error(&format!("CREATE MATERIALIZED VIEW w {bad} AS {TOTALS}"));
+        assert!(
+            matches!(err, Error::SqlParse(_) | Error::SqlPlan(_)),
+            "{bad}: {err:?}"
+        );
+    }
+    db.sql(&format!(
+        "CREATE MATERIALIZED VIEW w IN MEMORY (limit_step_ms = 0) REFRESH ASYNC AS {TOTALS}"
+    ));
+
+    let mut db = TestDb::with_tables("default", |config| {
+        config.exec.in_memory_view_default_limit_step_ms = 60_000;
+    });
+    for (name, clauses, limit) in [
+        ("a", "IN MEMORY", Some(60)),
+        ("b", "IN MEMORY REFRESH ASYNC", None),
+        ("c", "IN MEMORY (limit_step_ms = 0)", None),
+    ] {
+        db.sql(&format!(
+            "CREATE MATERIALIZED VIEW {name} {clauses} AS {TOTALS}"
+        ));
+        let ViewStorage::InMemory { limit_step, .. } = db.s.db().get_view(name).unwrap().storage()
+        else {
+            panic!("{name} is durable");
+        };
+        assert_eq!(limit_step, limit.map(Duration::from_secs), "{name}");
+    }
+}
+
+#[test]
+fn only_views_with_a_limit_are_measured() {
+    let mut db = TestDb::with_tables("measured", |_| {});
+    db.view("limited", 60_000, TOTALS);
+    db.view("free", 0, TOTALS);
+    let times = |db: &TestDb, view: &str| {
+        let stats = db.s.db().view_memory_stats(view).unwrap();
+        (stats.last_step, stats.slowest_step)
+    };
+    assert_eq!(times(&db, "limited"), (None, None));
+    db.sql("INSERT INTO t (id, g, n) SELECT i, i % 7, i FROM generate_series(1, 5000) AS x(i)");
+    let (last, slowest) = times(&db, "limited");
+    assert!(last.unwrap() > Duration::ZERO && last == slowest);
+    db.sql("INSERT INTO t (id, g, n) VALUES (0, 1, 1)");
+    let (small, still) = times(&db, "limited");
+    assert!(
+        small.unwrap() < still.unwrap() && still == slowest,
+        "{small:?} {still:?}"
+    );
+    assert_eq!(times(&db, "free"), (None, None));
+    for view in ["limited", "free"] {
+        db.check(view, TOTALS);
+    }
+}
+
+/// Views with a limit copy, sort and compute in pieces that can be interrupted.
+#[test]
+fn a_limit_does_not_change_the_contents() {
+    let queries = [
+        "SELECT id, g, n, s, a FROM t",
+        "SELECT s, a, COUNT(*) AS c FROM t GROUP BY s, a",
+        "SELECT DISTINCT s FROM t",
+        "SELECT id, s || '!' AS s, UPPER(s) AS u, LENGTH(s) AS l FROM t",
+        "SELECT id, CASE WHEN id % 2 = 0 THEN 1 WHEN id > 300 THEN 2.5 END AS c, LENGTH(s) + 1 AS l FROM t",
+        "SELECT id, COALESCE(s, 'none') AS s, CARDINALITY(a) AS c FROM t WHERE s LIKE '%a_' OR s IS NULL",
+        "SELECT l.l, CARDINALITY(l.a) AS c, e.e FROM long l, unnest(l.a) AS e(e)",
+        "SELECT t.id, t.s, x.i FROM t, generate_series(1, t.n) AS x(i)",
+        "SELECT x.id, y.s FROM t x JOIN t y ON x.id = y.id + 1 AND x.s > y.s",
+    ];
+    for group in [true, false] {
+        let mut db = TestDb::with_tables("contents", |config| TestDb::grouping(config, group));
+        for (i, query) in queries.iter().enumerate() {
+            db.sql(&format!(
+                "CREATE MATERIALIZED VIEW v{i}
+                 IN MEMORY (limit_bytes = 469762048, limit_step_ms = 600000) AS {query}"
+            ));
+        }
+        // Long, short and missing values, and one row that makes many.
+        for change in [
+            "INSERT INTO t (id, g, n, s, a)
+             SELECT i, i % 7, CASE WHEN i = 21 THEN 100000 ELSE i % 3 END,
+                    CASE WHEN i % 5 = 0 THEN NULL WHEN i % 5 = 1 THEN 'a' || CAST(i AS VARCHAR)
+                         ELSE l.l || CAST(i % 50 AS VARCHAR) END,
+                    CASE WHEN i % 4 = 0 THEN NULL WHEN i % 4 = 1 THEN ARRAY[i, NULL] ELSE l.a END
+             FROM generate_series(1, 400) AS x(i), long l",
+            "UPDATE t SET s = 'b' || s WHERE id % 3 = 0",
+            "DELETE FROM t WHERE id % 4 = 1",
+            "INSERT INTO long SELECT l || 'b', ARRAY_APPEND(a, NULL) FROM long",
+            "DELETE FROM long WHERE LENGTH(l) = 3000",
+        ] {
+            db.sql(change);
+            for (i, query) in queries.iter().enumerate() {
+                db.check(&format!("v{i}"), query);
+            }
+        }
+        assert_eq!(db.s.db().stats().in_memory_views.evictions, 0);
+    }
+}
+
+#[test]
+fn a_view_that_is_given_up_takes_its_dependents_along_and_can_be_created_again() {
+    let mut db = TestDb::with_tables("again", |_| {});
+    let pairs = "SELECT a.g, COUNT(*) AS c FROM t a JOIN t b ON a.n < b.n GROUP BY a.g";
+    db.view("v", 20, pairs);
+    db.view("top", 60_000, "SELECT SUM(c) AS s FROM v");
+    db.view("other", 60_000, TOTALS);
+    db.sql("INSERT INTO t (id, g, n) VALUES (-1, 1, 1), (-2, 2, 2)");
+    db.check("v", pairs);
+    db.sql("INSERT INTO t (id, g, n) SELECT i, 1, i FROM generate_series(1, 4000) AS x(i)");
+    assert_eq!(db.too_slow("v", "v"), Duration::from_millis(20));
+    assert_eq!(db.too_slow("top", "v"), Duration::from_millis(20));
+    db.check("other", TOTALS);
+    let stats = db.s.db().stats().in_memory_views;
+    assert_eq!(
+        (stats.evicted_too_slow, stats.evictions),
+        (2, 2),
+        "{stats:?}"
+    );
+    let shown = db.error("SELECT * FROM v").to_string();
+    assert!(shown.contains("too slow (limit_step_ms 20)"), "{shown}");
+
+    // It costs commits nothing any more.
+    let used = db.slowest("v");
+    db.sql("DELETE FROM t WHERE id > 100");
+    assert_eq!(db.slowest("v"), used);
+    db.sql("DROP MATERIALIZED VIEW top");
+    db.sql("DROP MATERIALIZED VIEW v");
+    db.view("v", 60_000, pairs);
+    db.sql("INSERT INTO t (id, g, n) VALUES (5000, 5, 5)");
+    db.check("v", pairs);
+}
+
+#[test]
+fn one_transaction_can_replace_the_limits() {
+    let mut db = TestDb::with_tables("transaction", |_| {});
+    let query = format!("{} OR id > 0", slow_patterns(100));
+    db.view("strict", 20, &query);
+    db.view("lenient", 60_000, &query);
+    db.view("free", 0, &query);
+    let table = db.s.db().table_id("t").unwrap();
+    // Takes a view more than 20 ms, and far less than a minute.
+    let commit = |db: &TestDb, first: i64, limit: Option<Option<Duration>>| {
+        let mut txn = db.s.db().begin_txn();
+        if let Some(limit) = limit {
+            txn.set_view_step_limit(limit);
+        }
+        for id in first..first + 200 {
+            let text = Value::VarChar("a".repeat(3000));
+            let row = vec![
+                Value::Int64(id),
+                Value::Null,
+                Value::Null,
+                text,
+                Value::Null,
+            ];
+            txn.insert(table, row).unwrap();
+        }
+        txn.commit().unwrap();
+    };
+    commit(&db, 1000, Some(None));
+    assert!(db.slowest("strict").unwrap() > Duration::from_millis(20));
+    commit(&db, 2000, Some(Some(Duration::from_secs(100))));
+    for view in ["strict", "lenient", "free"] {
+        db.check(view, "SELECT id FROM t");
+    }
+    assert_eq!(db.slowest("free"), None);
+    // Only for that one.
+    commit(&db, 3000, None);
+    db.too_slow("strict", "strict");
+    db.check("lenient", "SELECT id FROM t");
+    commit(&db, 4000, Some(Some(Duration::from_millis(10))));
+    assert_eq!(db.too_slow("lenient", "lenient"), Duration::from_millis(10));
+    db.check("free", "SELECT id FROM t");
+}
+
+#[test]
+fn a_view_that_was_too_slow_for_a_failing_commit_lives_on() {
+    for group in [true, false] {
+        for (kind, query) in [
+            (
+                "linear",
+                "SELECT t.id FROM t, generate_series(1, t.n) AS x(i) WHERE x.i = 5",
+            ),
+            (
+                "counted",
+                "SELECT t.g, COUNT(*) AS c FROM t, generate_series(1, t.n) AS x(i) GROUP BY t.g",
+            ),
+        ] {
+            let mut db = TestDb::with_tables("failing", |config| TestDb::grouping(config, group));
+            db.view("v", 100, query);
+            // A view of a view comes after `v`, so it fails when the time of `v` is used up already.
+            db.sql("CREATE MATERIALIZED VIEW base AS SELECT id, g FROM t");
+            let quotient = "SELECT id, 10 / g AS q FROM t";
+            db.sql("CREATE MATERIALIZED VIEW durable AS SELECT id, 10 / g AS q FROM base");
+            for id in 1..4 {
+                let err = db.error(&format!(
+                    "INSERT INTO t (id, g, n) VALUES ({id}, 0, 30000000)"
+                ));
+                assert!(err.to_string().contains("division by zero"), "{err:?}");
+                assert!(db.slowest("v").unwrap() >= Duration::from_millis(100));
+                db.sql(&format!("INSERT INTO t (id, g, n) VALUES ({id}, 1, 6)"));
+                db.check("v", query);
+                db.check("durable", quotient);
+            }
+            assert_eq!(db.s.db().stats().in_memory_views.evictions, 0, "{kind}");
+            db.sql("INSERT INTO t (id, g, n) VALUES (9, 1, 30000000)");
+            db.too_slow("v", "v");
+            db.check("durable", quotient);
+        }
+    }
+}
+
+#[test]
+fn dropping_a_view_stops_its_step_on_both_paths() {
+    // Hours of work.
+    let row = "INSERT INTO t (id, g, n) VALUES (1, 1, 1000000000000)";
+    let series = "FROM t, generate_series(1, t.n) AS x(i) WHERE x.i < 0";
+    let linear = format!("SELECT t.id {series}");
+    let counted = format!("SELECT COUNT(*) AS c {series}");
+    for (query, limit, change) in [
+        // Soon runs out of memory on the fast path, so it is stopped on the exact one.
+        (&linear, 0, row),
+        (&counted, 0, row),
+        (&counted, 3_600_000, row),
+        // Stays on the fast path for several seconds.
+        (&slow_patterns(1000), 3_600_000, LONG_TEXTS),
+    ] {
+        let mut db = TestDb::with_tables("drop", |_| {});
+        db.view("v", limit, query);
+        let mut session = SqlSession::new(Arc::clone(db.s.db()));
+        session.execute("BEGIN").unwrap();
+        session.execute(change).unwrap();
+        std::thread::scope(|scope| {
+            let writer = scope.spawn(|| session.execute("COMMIT").map(|_| ()));
+            std::thread::sleep(Duration::from_millis(300));
+            assert!(!writer.is_finished());
+            let start = Instant::now();
+            db.sql("DROP MATERIALIZED VIEW v");
+            writer.join().unwrap().unwrap();
+            assert!(
+                start.elapsed() < Duration::from_secs(2),
+                "{query:.60}: {:?}",
+                start.elapsed()
+            );
+        });
+        assert_ne!(db.count(), "[Int64(0)]");
+    }
+}
+
+#[test]
+fn a_busy_computer_does_not_make_a_view_slow() {
+    let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
+    let mut db = TestDb::with_tables("busy", |_| {});
+    let query = "SELECT t.id FROM t, generate_series(1, t.n) AS x(i) WHERE x.i = 5";
+    db.view("v", 60_000, query);
+    let rows = if cfg!(debug_assertions) {
+        100_000
+    } else {
+        2_000_000
+    };
+    let mut id = 0;
+    let mut commit = |db: &mut TestDb| {
+        id += 1;
+        let start = Instant::now();
+        db.sql(&format!(
+            "INSERT INTO t (id, g, n) VALUES ({id}, 1, {rows})"
+        ));
+        (
+            start.elapsed(),
+            db.s.db().view_memory_stats("v").unwrap().last_step.unwrap(),
+        )
+    };
+    let alone = commit(&mut db).1;
+    // Threads on one core slow each other down, and cores differ, but not that much.
+    let limit = alone * 8;
+    db.sql("DROP MATERIALIZED VIEW v");
+    db.view("v", limit.as_millis().max(1) as u64, query);
+    let done = AtomicBool::new(false);
+    let longest = std::thread::scope(|scope| {
+        for _ in 0..cores * 10 {
+            scope.spawn(|| {
+                while !done.load(Ordering::Relaxed) {
+                    std::hint::spin_loop();
+                }
+            });
+        }
+        let longest = (0..2).map(|_| commit(&mut db).0).max().unwrap();
+        done.store(true, Ordering::Relaxed);
+        longest
+    });
+    println!("{alone:?} alone, {longest:?} at most on a busy computer, limit {limit:?}");
+    db.check("v", query);
+    assert_eq!(db.s.db().stats().in_memory_views.evictions, 0);
+}

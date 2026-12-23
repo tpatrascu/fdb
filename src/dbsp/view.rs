@@ -27,6 +27,7 @@ use crate::dbsp::circuit::{
 };
 use crate::dbsp::ops::extract_row_values;
 use crate::dbsp::retire::RetireSlots;
+use crate::dbsp::step::{CommitSteps, StepControl, StepLimit, StepTimer};
 use crate::dbsp::usage::{UsageClock, ViewUsage};
 use crate::error::{Error, EvictionReason, Result};
 use crate::exec::AtomicExecutionStats;
@@ -1048,6 +1049,7 @@ impl OutputState {
 pub(crate) struct InMemoryPool {
     pub(crate) pool: Arc<MemoryManager>,
     pub(crate) budget: Arc<ViewMemoryBudget>,
+    pub(crate) step_limit: Option<StepLimit>,
 }
 
 /// Memory of one in-memory view.
@@ -1063,6 +1065,10 @@ pub struct ViewMemoryStats {
     pub runs: usize,
     /// The commit at which the view was evicted.
     pub evicted_at: Option<u64>,
+    /// Computing time of the view in the last commit that changed what it reads, and the most in
+    /// any commit. Only measured for a view with a time limit, and `None` before its first commit.
+    pub last_step: Option<Duration>,
+    pub slowest_step: Option<Duration>,
 }
 
 struct ViewProgress {
@@ -1075,11 +1081,6 @@ struct ViewProgress {
 pub(crate) type AsyncStepHook = Box<dyn FnOnce(usize) + Send>;
 #[cfg(test)]
 type PressurePause = (&'static str, std::sync::mpsc::Sender<()>);
-
-struct AsyncWorkerHandle {
-    stop: Arc<AtomicBool>,
-    thread: Option<JoinHandle<()>>,
-}
 
 /// Unified out-of-core spine-backed DBSP materialized view supporting both `REFRESH SYNC` and
 /// `REFRESH ASYNC`, composable SQL queries, lock-free snapshot reads, and view CDC streaming.
@@ -1105,10 +1106,13 @@ pub struct MaterializedView {
     /// Set for an in-memory view.
     memory_budget: Option<Arc<ViewMemoryBudget>>,
     target_batch_size: usize,
-    /// The circuit's cancellation token (see [`DbspCircuit::cancellation`]), also the async
-    /// worker's stop flag. Set by DROP and database shutdown; every operator, spine scan,
-    /// compaction and window replay of this view then returns [`Error::Cancelled`].
-    cancel: Arc<AtomicBool>,
+    /// Owns the circuit's cancellation token (see [`DbspCircuit::cancellation`]), which is also the
+    /// async worker's stop flag. Set by DROP and database shutdown, and during a step that takes
+    /// too long; every operator, spine scan, compaction and window replay of this view then returns
+    /// [`Error::Cancelled`].
+    control: StepControl,
+    /// Set for a `Sync` in-memory view that may use only so much computing time in a commit.
+    step_limit: Option<StepLimit>,
     /// Irreversible intent for this registration alone, set under the registry lock.
     dropping: AtomicBool,
     usage: Arc<ViewUsage>,
@@ -1135,7 +1139,7 @@ pub struct MaterializedView {
     progress: Mutex<ViewProgress>,
     progress_cv: Condvar,
     pub(crate) cdc_hub: Arc<ViewCdcHub>,
-    async_worker: Mutex<Option<AsyncWorkerHandle>>,
+    async_worker: Mutex<Option<JoinHandle<()>>>,
     /// Serializes creating and removing durable slots. Taken before any database lock.
     enrollment: Mutex<()>,
     /// Durable state of this view. Unset for a view that only lives in memory, as in tests.
@@ -1184,9 +1188,13 @@ impl MaterializedView {
         target_batch_size: usize,
         usage: Arc<ViewUsage>,
     ) -> Self {
-        let (memory, memory_budget) = match in_memory {
-            Some(InMemoryPool { pool, budget }) => (pool, Some(budget)),
-            None => (Arc::clone(&shared_memory), None),
+        let (memory, memory_budget, step_limit) = match in_memory {
+            Some(InMemoryPool {
+                pool,
+                budget,
+                step_limit,
+            }) => (pool, Some(budget), step_limit),
+            None => (Arc::clone(&shared_memory), None, None),
         };
         let registration_id = NEXT_VIEW_REGISTRATION_ID.fetch_add(1, Ordering::Relaxed);
         let output_columns = circuit.output_columns().to_vec();
@@ -1199,7 +1207,7 @@ impl MaterializedView {
         // `UNION ALL` subgraph) can already carry a near-`i64::MAX` multiplicity (F-016).
         let init_weight_bound = runs_key_weight_bound(init_snap.runs());
         let cdc_hub = Arc::new(ViewCdcHub::new(view_id, name.clone(), Arc::clone(&memory)));
-        let cancel = Arc::clone(circuit.cancellation());
+        let control = StepControl::new(Arc::clone(circuit.cancellation()));
 
         Self {
             view_id,
@@ -1219,7 +1227,8 @@ impl MaterializedView {
             reader_memory: shared_memory,
             memory_budget,
             target_batch_size,
-            cancel,
+            control,
+            step_limit,
             dropping: AtomicBool::new(false),
             usage,
             fallback_lock: Mutex::new(()),
@@ -1415,13 +1424,14 @@ impl MaterializedView {
     /// Cancel every in-flight and future step of this view (DROP or shutdown). Preparation
     /// observes the token at the next batch, prefix or block boundary and publishes nothing.
     pub(crate) fn cancel(&self) {
-        self.cancel.store(true, Ordering::Release);
+        self.control.stop_for_good();
         self.memory.notify_waiters();
     }
 
+    /// Whether [`Self::cancel`] was called.
     #[inline]
     pub(crate) fn is_cancelled(&self) -> bool {
-        self.cancel.load(Ordering::Acquire)
+        self.control.is_stopped_for_good()
     }
 
     /// Whether this view has been dropped or its database closed.
@@ -1490,6 +1500,7 @@ impl MaterializedView {
         match self.memory_budget {
             Some(_) => ViewStorage::InMemory {
                 limit_bytes: self.memory.limit_bytes(),
+                limit_step: self.step_limit.as_ref().map(|limit| limit.limit),
             },
             None => ViewStorage::Durable,
         }
@@ -1530,6 +1541,7 @@ impl MaterializedView {
             },
             OutputState::Live(_) => None,
         };
+        let (last_step, slowest_step) = self.control.times();
         Some(ViewMemoryStats {
             limit_bytes: self.memory.limit_bytes(),
             used_bytes: self.memory.used_bytes(),
@@ -1537,6 +1549,8 @@ impl MaterializedView {
             state_bytes: spines.total_mem_bytes,
             runs: spines.mem_runs,
             evicted_at,
+            last_step,
+            slowest_step,
         })
     }
 
@@ -1683,6 +1697,11 @@ impl MaterializedView {
     /// pre-flush in-memory runs and their reservations are released here, and recomputes the
     /// optimistic weight bound from the flushed runs.
     pub fn flush_all_spines_to_disk(&self, sync_data: bool) -> Result<()> {
+        self.flush_all_spines(sync_data, &mut StepTimer::off())
+    }
+
+    /// [`Self::flush_all_spines_to_disk`] as a part of the step that `timer` limits.
+    fn flush_all_spines(&self, sync_data: bool, timer: &mut StepTimer) -> Result<()> {
         let _flush = self.begin_flush();
         let (result, _old) = {
             let mut st = self.circuit.lock().unwrap();
@@ -1696,7 +1715,9 @@ impl MaterializedView {
                 return Ok(());
             };
             // Runs that only the published snapshot shares go once they are merged.
-            let result = circuit.flush_all_spines_to_disk(sync_data);
+            let result = timer.run(self.control.exact(), || {
+                circuit.flush_all_spines_to_disk(sync_data)
+            });
             // Republish even after a partial failure: the spines may already reference new runs.
             let bound = circuit.output_spine().key_weight_bound();
             let new_snap = self.readable(circuit.snapshot_output());
@@ -2075,25 +2096,20 @@ impl MaterializedView {
         self.progress_cv.notify_all();
     }
 
-    pub(crate) fn attach_async_worker(&self, stop: Arc<AtomicBool>, thread: JoinHandle<()>) {
-        *self.async_worker.lock().unwrap() = Some(AsyncWorkerHandle {
-            stop,
-            thread: Some(thread),
-        });
+    pub(crate) fn attach_async_worker(&self, thread: JoinHandle<()>) {
+        *self.async_worker.lock().unwrap() = Some(thread);
     }
 
     /// Signal the background `AsyncViewWorker` to stop, wake `CdcLog` and `MemoryManager`
     /// waiters immediately, and join it.
     /// Must be called OUTSIDE `ViewRegistry::inner` and `commit_ddl_gate`.
     pub(crate) fn stop_and_join_async_worker(&self, cdc: &CdcLog) {
-        let handle = self.async_worker.lock().unwrap().take();
-        if let Some(mut h) = handle {
-            h.stop.store(true, Ordering::Release);
+        let thread = self.async_worker.lock().unwrap().take();
+        if let Some(thread) = thread {
+            self.control.stop_for_good();
             cdc.notify_waiters();
             self.memory.notify_waiters();
-            if let Some(t) = h.thread.take() {
-                let _ = t.join();
-            }
+            let _ = thread.join();
         }
     }
 
@@ -2212,29 +2228,43 @@ impl MaterializedView {
     fn try_reserve_optimistic(
         self: &Arc<Self>,
         table_deltas: &HashMap<TableId, ExecBatch>,
+        timer: &mut StepTimer,
     ) -> Result<OptimisticReserveOutcome> {
         let Some(ref eval) = self.linear_eval else {
             return Ok(OptimisticReserveOutcome::NeedsExactFallback);
         };
         // Lock-free evaluation & standalone MemSpineRun construction outside all view locks!
-        let out_eb = match eval.eval_table_deltas(table_deltas, &self.memory)? {
-            LinearEvalOutcome::Output(eb) => eb,
-            LinearEvalOutcome::Empty => return Ok(OptimisticReserveOutcome::Empty),
-            LinearEvalOutcome::NeedsExactFallback => {
-                return Ok(OptimisticReserveOutcome::NeedsExactFallback);
+        let step = self.control.begin_fast();
+        let cancelled = step.flag().polled();
+        let built = timer.run(step.flag(), || {
+            let out_eb = match eval.eval_table_deltas(table_deltas, &self.memory, cancelled)? {
+                LinearEvalOutcome::Output(eb) => eb,
+                LinearEvalOutcome::Empty => return Ok(Err(OptimisticReserveOutcome::Empty)),
+                LinearEvalOutcome::NeedsExactFallback => {
+                    return Ok(Err(OptimisticReserveOutcome::NeedsExactFallback));
+                }
+            };
+            match ColumnarSpine::build_standalone_fullrow_mem_run(
+                &self.output_schema,
+                &self.memory,
+                &out_eb,
+            ) {
+                Ok(Some(run)) => Ok(Ok(run)),
+                Ok(None) => Ok(Err(OptimisticReserveOutcome::Empty)),
+                Err(Error::MemoryLimitExceeded { .. }) => {
+                    Ok(Err(OptimisticReserveOutcome::NeedsExactFallback))
+                }
+                Err(err) => Err(err),
             }
-        };
-        let mem_run = match ColumnarSpine::build_standalone_fullrow_mem_run(
-            &self.output_schema,
-            &self.memory,
-            &out_eb,
-        ) {
-            Ok(Some(r)) => r,
-            Ok(None) => return Ok(OptimisticReserveOutcome::Empty),
-            Err(Error::MemoryLimitExceeded { .. }) => {
-                return Ok(OptimisticReserveOutcome::NeedsExactFallback);
-            }
-            Err(e) => return Err(e),
+        });
+        drop(step);
+        // Only the exact path gives up a view.
+        if timer.exceeded().is_some() {
+            return Ok(OptimisticReserveOutcome::NeedsExactFallback);
+        }
+        let mem_run = match built? {
+            Ok(run) => run,
+            Err(outcome) => return Ok(outcome),
         };
         let run_max_abs = mem_run.key_weight_bound();
         let run_mem_bytes = mem_run.mem_bytes();
@@ -2322,6 +2352,7 @@ impl MaterializedView {
         &'a self,
         table_deltas: &HashMap<TableId, ExecBatch>,
         view_deltas: &HashMap<ViewId, SpineSnapshot>,
+        timer: &mut StepTimer,
     ) -> Result<PreparedExactViewDelta<'a>> {
         // Drain any in-flight Tier-1 optimistic commits (and any other exact step) before
         // inspecting exact state, then admit this step by setting `exact_in_progress` and
@@ -2333,7 +2364,9 @@ impl MaterializedView {
         let marker = ExactInProgress { view: self };
         let step = {
             let st = self.circuit.lock().unwrap();
-            st.reserved().prepare_step(table_deltas, view_deltas)?
+            timer.run(self.control.exact(), || {
+                st.reserved().prepare_step(table_deltas, view_deltas)
+            })?
         };
         Ok(PreparedExactViewDelta {
             view: self,
@@ -2343,30 +2376,43 @@ impl MaterializedView {
     }
 
     /// [`Self::prepare_exact`] for an in-memory view. If the step does not fit even after the
-    /// state was merged, or if the query fails, prepare to give the view up rather than fail the
-    /// commit.
+    /// state was merged, if the query fails, or if the time of the view is used up, prepare to give
+    /// the view up rather than fail the commit.
     fn prepare_or_evict<'a>(
         &'a self,
         table_deltas: &HashMap<TableId, ExecBatch>,
         view_deltas: &HashMap<ViewId, SpineSnapshot>,
+        timer: &mut StepTimer,
     ) -> Result<PreparedView<'a>> {
-        let mut attempt = self.prepare_exact(table_deltas, view_deltas);
-        if matches!(attempt, Err(Error::MemoryLimitExceeded { .. })) {
+        // The fast path may have used up the time.
+        let mut attempt = match timer.exceeded() {
+            Some(_) => Err(Error::Cancelled),
+            None => self.prepare_exact(table_deltas, view_deltas, timer),
+        };
+        if matches!(attempt, Err(Error::MemoryLimitExceeded { .. })) && timer.exceeded().is_none() {
             // The step is gone, and with it the marker that merging waits for. Merging changes
             // no contents, so it does not matter whether this commit succeeds. If it does not
             // help, the next attempt says why.
-            _ = self.flush_all_spines_to_disk(false);
-            attempt = self.prepare_exact(table_deltas, view_deltas);
+            _ = self.flush_all_spines(false, timer);
+            attempt = match timer.exceeded() {
+                Some(_) => Err(Error::Cancelled),
+                None => self.prepare_exact(table_deltas, view_deltas, timer),
+            };
         }
-        match attempt {
-            Err(err) if evicts(&err) => {
-                let info = EvictionInfo::new(&self.name, EvictionReason::of(&err));
-                Ok(PreparedView::Eviction(
-                    self.prepare_eviction(Arc::new(info)),
-                ))
-            }
-            prepared => prepared.map(PreparedView::Step),
-        }
+        let reason = match (&attempt, timer.exceeded()) {
+            // The commit skips it.
+            (Err(Error::Cancelled), _) if self.is_cancelled() => return Err(Error::Cancelled),
+            // Also if the step is ready. The next one like it would take as long.
+            (Ok(_) | Err(Error::Cancelled), Some(limit)) => EvictionReason::TooSlow { limit },
+            (Err(err), _) if evicts(err) => EvictionReason::of(err),
+            _ => return attempt.map(PreparedView::Step),
+        };
+        // Preparing the eviction waits until no step is prepared.
+        drop(attempt);
+        let info = EvictionInfo::new(&self.name, reason);
+        Ok(PreparedView::Eviction(
+            self.prepare_eviction(Arc::new(info)),
+        ))
     }
 
     /// Prepare to give up this in-memory view when the commit is published. Until then no step
@@ -2569,8 +2615,14 @@ enum PreparedView<'a> {
 pub(crate) fn storage_line(storage: ViewStorage) -> String {
     match storage {
         ViewStorage::Durable => String::new(),
-        ViewStorage::InMemory { limit_bytes } => {
-            format!("  Storage: InMemory(limit_bytes={limit_bytes})\n")
+        ViewStorage::InMemory {
+            limit_bytes,
+            limit_step,
+        } => {
+            let time = limit_step
+                .map(|limit| format!(", limit_step_ms={}", limit.as_millis()))
+                .unwrap_or_default();
+            format!("  Storage: InMemory(limit_bytes={limit_bytes}{time})\n")
         }
     }
 }
@@ -2679,8 +2731,7 @@ impl ParkedAsyncWorker {
     /// Let the worker run. From here on the view must be stopped with
     /// [`MaterializedView::stop_and_join_async_worker`].
     pub(crate) fn start(self) {
-        self.view
-            .attach_async_worker(Arc::clone(&self.view.cancel), self.thread);
+        self.view.attach_async_worker(self.thread);
         let _ = self.start.send(());
     }
 }
@@ -2697,7 +2748,7 @@ pub(crate) fn park_async_view_worker(
 ) -> Result<ParkedAsyncWorker> {
     // The worker's stop flag is the view's cancellation token, so stopping the worker also
     // cancels any step it is preparing.
-    let stop_worker = Arc::clone(&view.cancel);
+    let stop_worker = Arc::clone(view.control.exact().polled());
     let (start, started) = std::sync::mpsc::sync_channel(1);
     let view_worker = Arc::clone(&view);
     let thread_name = format!("fdb-view-{}", view.name());
@@ -3897,6 +3948,7 @@ impl ViewRegistry {
     pub(crate) fn prepare_for_group_commit(
         &self,
         deltas: &HashMap<TableId, ExecBatch>,
+        steps: &mut CommitSteps,
     ) -> Result<Option<PreparedGroupCommitViews>> {
         if deltas.is_empty() {
             return Ok(Some(PreparedGroupCommitViews::new(Vec::new())));
@@ -3942,8 +3994,11 @@ impl ViewRegistry {
         sorted.sort_unstable_by_key(|v| v.view_id());
 
         let mut reserved = Vec::with_capacity(sorted.len());
-        for view in sorted {
-            match view.try_reserve_optimistic(deltas) {
+        for view in &sorted {
+            let mut timer = steps.timer(view.view_id(), view.step_limit.as_ref());
+            let outcome = view.try_reserve_optimistic(deltas, &mut timer);
+            steps.keep(view.view_id(), &timer);
+            match outcome {
                 Ok(OptimisticReserveOutcome::Empty) => {}
                 Ok(OptimisticReserveOutcome::Reserved(r)) => reserved.push(r),
                 Ok(OptimisticReserveOutcome::NeedsExactFallback) => {
@@ -3956,8 +4011,15 @@ impl ViewRegistry {
                     drop(reserved);
                     return Ok(None);
                 }
+                // `begin_drop` stopped it. The drop can no longer fail, so this commit skips it.
+                Err(Error::Cancelled) if view.dropping.load(Ordering::Acquire) => {}
                 Err(err) => return Err(err),
             }
+        }
+        for view in &sorted {
+            steps
+                .timer(view.view_id(), view.step_limit.as_ref())
+                .note_in(&view.control);
         }
         Ok(Some(PreparedGroupCommitViews::new(reserved)))
     }
@@ -3974,6 +4036,7 @@ impl ViewRegistry {
     pub(crate) fn commit_deltas_with_publish<T>(
         &self,
         deltas: &HashMap<TableId, ExecBatch>,
+        steps: &mut CommitSteps,
         stats: Option<&AtomicExecutionStats>,
         commit: impl FnOnce(Box<dyn FnOnce(u64, TxnId) -> RetiredViewResources + '_>) -> Result<T>,
     ) -> Result<T> {
@@ -4038,9 +4101,12 @@ impl ViewRegistry {
             }
             // An in-memory view uses its own memory, which async workers do not have.
             let mut attempt = if view.is_in_memory() {
-                view.prepare_or_evict(deltas, &propagated_view_deltas)
+                let mut timer = steps.timer(view.view_id(), view.step_limit.as_ref());
+                let attempt = view.prepare_or_evict(deltas, &propagated_view_deltas, &mut timer);
+                timer.note_in(&view.control);
+                attempt
             } else {
-                view.prepare_exact(deltas, &propagated_view_deltas)
+                view.prepare_exact(deltas, &propagated_view_deltas, &mut StepTimer::off())
                     .map(PreparedView::Step)
             };
             if matches!(attempt, Err(Error::MemoryLimitExceeded { .. }))
@@ -4052,7 +4118,7 @@ impl ViewRegistry {
                 // stay out until every view of this commit is prepared.
                 pause = Some(self.async_gate.pause(ASYNC_PAUSE_TIMEOUT));
                 attempt = view
-                    .prepare_exact(deltas, &propagated_view_deltas)
+                    .prepare_exact(deltas, &propagated_view_deltas, &mut StepTimer::off())
                     .map(PreparedView::Step);
             }
             let prep = match attempt {

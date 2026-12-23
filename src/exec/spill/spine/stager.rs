@@ -220,16 +220,17 @@ pub(super) fn build_mem_run_keyed_range(
             order.push(local as u32);
         }
     }
-    order.sort_unstable_by(|&a, &b| {
+    stop::sort(&mut order, range_key_payload_bytes, |&a, &b| {
         keys.key_at(keys_offset + a as usize)
             .cmp(keys.key_at(keys_offset + b as usize))
             .then_with(|| a.cmp(&b))
-    });
+    })?;
 
     let mut picks: Vec<u32> = Vec::with_capacity(order.len());
     let mut out_weights: Vec<i64> = Vec::with_capacity(order.len());
     let mut out_keys = EncodedKeys::with_capacity(order.len(), range_key_payload_bytes);
     let mut has_split_pieces = false;
+    let mut poller = stop::Poller::default();
 
     let mut i = 0usize;
     while i < order.len() {
@@ -238,7 +239,9 @@ pub(super) fn build_mem_run_keyed_range(
         let k = keys.key_at(keys_offset + rep_local);
         let mut acc = i128::from(weights.map_or(1i64, |ws| ws[rep_batch_idx]));
         let mut j = i + 1;
+        poller.spend(k.len())?;
         while j < order.len() && keys.key_at(keys_offset + order[j] as usize) == k {
+            poller.spend(k.len())?;
             let w = weights.map_or(1i64, |ws| ws[offset + order[j] as usize]);
             acc = acc.checked_add(i128::from(w)).ok_or_else(|| {
                 Error::SqlExec("Z-set weight overflow while consolidating spine run".into())
@@ -284,7 +287,7 @@ pub(super) fn build_mem_run_keyed_range(
         zero_col_record_batch(Arc::clone(schema), picks.len())?
     } else {
         let idx_arr = UInt32Array::from(picks);
-        let taken = take_record_batch(&batch.batch, &idx_arr)?;
+        let taken = stop::take_batch(&batch.batch, &idx_arr)?;
         compact_owned_byte_view_record_batch(taken)?
     };
     let out_eb = ExecBatch::with_weights(rb, Int64Array::from(out_weights))?;

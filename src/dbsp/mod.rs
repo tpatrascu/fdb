@@ -6,6 +6,7 @@ pub mod circuit;
 pub mod operator;
 pub mod ops;
 pub mod retire;
+pub(crate) mod step;
 pub(crate) mod usage;
 pub mod view;
 pub mod zset;

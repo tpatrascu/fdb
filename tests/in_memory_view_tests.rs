@@ -117,7 +117,13 @@ fn clauses_come_in_any_order_and_the_storage_is_shown() {
         .unwrap_or_else(|e| panic!("{clauses}: {e}"));
         let limit = if i == 0 { 64 * MIB } else { 2 * MIB };
         let view = s.db().get_view(&format!("v{i}")).unwrap();
-        assert_eq!(view.storage(), ViewStorage::InMemory { limit_bytes: limit });
+        assert_eq!(
+            view.storage(),
+            ViewStorage::InMemory {
+                limit_bytes: limit,
+                limit_step: None
+            }
+        );
         assert!(view.view_id().is_in_memory());
         assert!(!view.sql_definition().to_lowercase().contains("memory"));
     }

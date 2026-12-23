@@ -912,6 +912,47 @@ fn parse_single_option<'t>(sig: &[&'t Token], idx: usize, key: &str) -> Result<(
     }
 }
 
+/// Parse `(limit_bytes = N, limit_step_ms = N)` at `idx`, with one or both of them in any order.
+/// Returns them and the position after the closing parenthesis.
+fn parse_in_memory_limits(
+    sig: &[&Token],
+    mut idx: usize,
+) -> Result<(Option<usize>, Option<u32>, usize)> {
+    let (mut limit_bytes, mut limit_step_ms) = (None, None);
+    // After `(` or `,`, which the caller and the end of this loop have checked.
+    while let Some([name, Token::Eq, value, end]) = sig.get(idx + 1..idx + 5) {
+        let repeated = match parse_pg_ident(name)?.as_str() {
+            key @ "limit_bytes" => {
+                let bytes = parse_u64_token(value, key)?;
+                limit_bytes
+                    .replace(usize::try_from(bytes).unwrap_or(usize::MAX))
+                    .is_some()
+            }
+            key @ "limit_step_ms" => {
+                let ms = u32::try_from(parse_u64_token(value, key)?).map_err(|_| {
+                    Error::SqlPlan(format!("limit_step_ms must be at most {}", u32::MAX))
+                })?;
+                limit_step_ms.replace(ms).is_some()
+            }
+            _ => break,
+        };
+        if repeated {
+            return Err(Error::SqlParse(format!(
+                "{name} given twice in CREATE MATERIALIZED VIEW"
+            )));
+        }
+        idx += 4;
+        match end {
+            Token::Comma => {}
+            Token::RParen => return Ok((limit_bytes, limit_step_ms, idx + 1)),
+            _ => break,
+        }
+    }
+    Err(Error::SqlParse(
+        "expected (limit_bytes = <integer>, limit_step_ms = <integer>), or one of them".into(),
+    ))
+}
+
 fn parse_ttl_secs(value: &Token) -> Result<u32> {
     match u32::try_from(parse_u64_token(value, "ttl_secs")?) {
         Ok(0) => Err(Error::SqlPlan(
@@ -933,8 +974,9 @@ type PreprocessedCreateViewTokens = (
 );
 
 /// Preprocess `CREATE [MATERIALIZED] VIEW [IF NOT EXISTS] <name> [REFRESH SYNC | ASYNC]
-/// [IN MEMORY [(limit_bytes = N)]] [WITH (ttl_secs = N)] AS <query>` to extract the options and the raw SQL query slice after
-/// `AS`. The clauses may come in any order.
+/// [IN MEMORY [(limit_bytes = N, limit_step_ms = N)]] [WITH (ttl_secs = N)] AS <query>` to extract
+/// the options and the raw SQL query slice after `AS`. The clauses, and the limits, may come in any
+/// order.
 fn preprocess_create_view_tokens(
     sql: &str,
     tokens: Vec<sqlparser::tokenizer::TokenWithSpan>,
@@ -1029,18 +1071,18 @@ fn preprocess_create_view_tokens(
                 ));
             }
             k += 2;
-            let mut limit_bytes = None;
+            let (mut limit_bytes, mut limit_step_ms) = (None, None);
             if sig_indices
                 .get(k)
                 .is_some_and(|&i| matches!(tokens[i].token, Token::LParen))
             {
                 let sig: Vec<&Token> = sig_indices.iter().map(|&i| &tokens[i].token).collect();
-                let (value, next) = parse_single_option(&sig, k, "limit_bytes")?;
-                let bytes = parse_u64_token(value, "limit_bytes")?;
-                limit_bytes = Some(usize::try_from(bytes).unwrap_or(usize::MAX));
-                k = next;
+                (limit_bytes, limit_step_ms, k) = parse_in_memory_limits(&sig, k)?;
             }
-            storage = Some(RequestedStorage::InMemory { limit_bytes });
+            storage = Some(RequestedStorage::InMemory {
+                limit_bytes,
+                limit_step_ms,
+            });
         } else if is_unquoted_kw(tok, "with") {
             if ttl_secs.is_some() {
                 return Err(repeated("WITH"));

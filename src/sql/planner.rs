@@ -4932,10 +4932,17 @@ impl PhysicalPlan {
                     "{pad}CreateMaterializedView [view={name}, refresh={:?}",
                     options.refresh_mode
                 );
-                if let RequestedStorage::InMemory { limit_bytes } = options.storage {
+                if let RequestedStorage::InMemory {
+                    limit_bytes,
+                    limit_step_ms,
+                } = options.storage
+                {
                     out.push_str(", in_memory");
                     if let Some(bytes) = limit_bytes {
                         let _ = write!(out, ", limit_bytes={bytes}");
+                    }
+                    if let Some(ms) = limit_step_ms {
+                        let _ = write!(out, ", limit_step_ms={ms}");
                     }
                 }
                 if let Some(ttl) = options.ttl_secs {

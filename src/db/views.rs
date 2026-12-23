@@ -1,5 +1,6 @@
 use super::*;
 use crate::dbsp::checkpoint::{ViewCapture, ViewStore};
+use crate::dbsp::step::{StepLimit, check_time_limits_supported};
 use crate::dbsp::usage::ViewUsage;
 use crate::dbsp::view::{InMemoryPool, ParkedAsyncWorker};
 use crate::exec::IN_MEMORY_VIEW_LIMIT_RANGE;
@@ -120,7 +121,10 @@ impl Database {
         limit_bytes: Option<usize>,
     ) -> Result<Arc<MaterializedView>> {
         let options = ViewOptions {
-            storage: RequestedStorage::InMemory { limit_bytes },
+            storage: RequestedStorage::InMemory {
+                limit_bytes,
+                limit_step_ms: None,
+            },
             ..refresh_mode.into()
         };
         self.create_view_from_sql(name, sql_query, options)
@@ -162,8 +166,12 @@ impl Database {
     }
 
     /// Apply the configured default and check the range.
-    pub(crate) fn resolve_storage(&self, requested: RequestedStorage) -> Result<ViewStorage> {
-        let RequestedStorage::InMemory { limit_bytes } = requested else {
+    pub(crate) fn resolve_storage(&self, options: ViewOptions) -> Result<ViewStorage> {
+        let RequestedStorage::InMemory {
+            limit_bytes,
+            limit_step_ms,
+        } = options.storage
+        else {
             return Ok(ViewStorage::Durable);
         };
         let limit_bytes =
@@ -175,7 +183,26 @@ impl Database {
                 IN_MEMORY_VIEW_LIMIT_RANGE.end()
             )));
         }
-        Ok(ViewStorage::InMemory { limit_bytes })
+        let limit_step_ms = match options.refresh_mode {
+            ViewRefreshMode::Sync => {
+                limit_step_ms.unwrap_or(self.config.exec.in_memory_view_default_limit_step_ms)
+            }
+            ViewRefreshMode::Async if limit_step_ms.is_some_and(|ms| ms > 0) => {
+                return Err(Error::SqlPlan(
+                    "limit_step_ms needs REFRESH SYNC, because no commit waits for an ASYNC view"
+                        .into(),
+                ));
+            }
+            ViewRefreshMode::Async => 0,
+        };
+        if limit_step_ms > 0 {
+            check_time_limits_supported()?;
+        }
+        Ok(ViewStorage::InMemory {
+            limit_bytes,
+            limit_step: (limit_step_ms > 0)
+                .then(|| Duration::from_millis(u64::from(limit_step_ms))),
+        })
     }
 
     /// `operation` needs state on disk, which an in-memory view does not have.
@@ -405,11 +432,7 @@ impl Database {
             views: view_stamps,
             creator,
         } = plan;
-        let ViewOptions {
-            refresh_mode,
-            storage,
-            ..
-        } = options;
+        let refresh_mode = options.refresh_mode;
         let direct_source_view_ids = view_stamps.keys().copied().collect::<Vec<_>>();
 
         // ---- Phase A ----
@@ -432,11 +455,21 @@ impl Database {
         let table_bindings = self.view_table_bindings(&table_stamps)?;
         let meta = compute_meta(&effective_graph, &CatalogStats(self))?;
         validate_dbsp_plan(&effective_graph, &meta, self, refresh_mode)?;
-        let pool = match self.resolve_storage(storage)? {
-            ViewStorage::Durable => None,
-            ViewStorage::InMemory { limit_bytes } => Some(Arc::new(MemoryManager::for_view(
-                self.view_memory.claim(limit_bytes)?,
-            ))),
+        let (pool, step_limit) = match self.resolve_storage(options)? {
+            ViewStorage::Durable => (None, None),
+            ViewStorage::InMemory {
+                limit_bytes,
+                limit_step,
+            } => {
+                let pool = MemoryManager::for_view(self.view_memory.claim(limit_bytes)?);
+                let step_limit = limit_step
+                    .map(|limit| {
+                        let watcher = self.view_steps.start()?;
+                        Ok::<_, Error>(StepLimit { limit, watcher })
+                    })
+                    .transpose()?;
+                (Some(Arc::new(pool)), step_limit)
+            }
         };
         // Every circuit of this creation keeps its state in the same pool.
         let lower = || {
@@ -513,6 +546,7 @@ impl Database {
                             effective_graph,
                             circuit,
                             pool,
+                            step_limit,
                             seed_ts,
                             stats,
                         );
@@ -682,6 +716,7 @@ impl Database {
                         effective_graph,
                         circuit,
                         pool,
+                        step_limit,
                         seed_ts,
                         stats,
                     );
@@ -797,6 +832,7 @@ impl Database {
                     effective_graph,
                     circuit,
                     pool,
+                    step_limit,
                     seeded_at,
                     stats,
                 );
@@ -1357,6 +1393,7 @@ impl Database {
         graph: PlanGraph,
         circuit: DbspCircuit,
         pool: Option<Arc<MemoryManager>>,
+        step_limit: Option<StepLimit>,
         seed_ts: u64,
         stats: Option<&AtomicExecutionStats>,
     ) -> Arc<MaterializedView> {
@@ -1373,6 +1410,7 @@ impl Database {
             pool.map(|pool| InMemoryPool {
                 pool,
                 budget: Arc::clone(&self.view_memory),
+                step_limit,
             }),
             self.config.exec.target_batch_size,
             ViewUsage::new(Arc::clone(self.views.usage_clock()), options.ttl_secs),

@@ -1546,7 +1546,8 @@ fn linear_selected_projection_preserves_signed_weights() {
     };
     for baseline in [true, false] {
         let (out, p) = crate::exec::profile::measure(baseline, || {
-            eval.eval_table_deltas(&deltas, &factory.memory).unwrap()
+            eval.eval_table_deltas(&deltas, &factory.memory, factory.cancelled())
+                .unwrap()
         });
         let LinearEvalOutcome::Output(out) = out else {
             panic!("expected linear output")
@@ -1615,7 +1616,9 @@ fn linear_eval_falls_back_when_step_exceeds_optimistic_budget() {
     let memory = Arc::clone(&factory.memory);
     let before = memory.used_bytes();
 
-    let small = eval(8 * 1024).eval_table_deltas(&deltas, &memory).unwrap();
+    let small = eval(8 * 1024)
+        .eval_table_deltas(&deltas, &memory, factory.cancelled())
+        .unwrap();
     assert!(
         matches!(small, LinearEvalOutcome::NeedsExactFallback),
         "{small:?}"
@@ -1623,7 +1626,7 @@ fn linear_eval_falls_back_when_step_exceeds_optimistic_budget() {
     assert_eq!(memory.used_bytes(), before);
 
     match eval(4 * 1024 * 1024)
-        .eval_table_deltas(&deltas, &memory)
+        .eval_table_deltas(&deltas, &memory, factory.cancelled())
         .unwrap()
     {
         LinearEvalOutcome::Output(out) => {

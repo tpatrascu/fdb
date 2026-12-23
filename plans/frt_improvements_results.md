@@ -1,10 +1,10 @@
 # FRT improvements — implementation results
 
-- **Snapshot** — 2026-12-23, plan written at `7017bb2`
+- **Snapshot** — 2026-12-24, plan written at `7017bb2`
 - **Specification** — [Improvements for FRT](../specs/frt_improvements.md)
 - **Plan** — [Phases F1–F12](frt_improvements_plan.md)
 
-**Current status.** F1 to F3 are implemented. F3 is not committed. Decisions D2 to D5 wait for confirmation.
+**Current status.** F1 to F4 are implemented. F4 is not committed. Decisions D3 to D5 wait for confirmation, and D2 is implemented as proposed.
 
 ## 1. Progress
 
@@ -12,8 +12,8 @@
 | --- | --- | --- | --- | --- |
 | F1 — Benchmark, private files, no wakeups | FI-8, FI-12 | Done | `a5a2b7c` | [5](#5-f1--benchmark-private-files-no-wakeups) |
 | F2 — Failing views | FI-1 | Done | `a5a2b7c`, `b3ff810` | [6](#6-f2--failing-views) |
-| F3 — `LIMIT` views, merging | FI-9, FI-10 | Done | Not committed | [7](#7-f3--limit-views-and-merging) |
-| F4 — Time limit for views | FI-2 | Not started | | |
+| F3 — `LIMIT` views, merging | FI-9, FI-10 | Done | `4a1a9c1` | [7](#7-f3--limit-views-and-merging) |
+| F4 — Time limit for views | FI-2 | Done | Not committed | [8](#8-f4--time-limit-for-views) |
 | F5 — Cancelling statements | FI-3 | Not started | | |
 | F6 — Kinds of statements, readers of a user | FI-5, FI-4 | Not started | | |
 | F7 — Memory per user | FI-6 | Not started | | |
@@ -32,7 +32,7 @@ They are explained in [section 2 of the plan](frt_improvements_plan.md#2-decisio
 | # | Decision | State |
 | --- | --- | --- |
 | D1 | All errors of a step evict an in-memory view, except those on a list | Implemented in F2 |
-| D2 | The time limit applies to `REFRESH SYNC` only, once for all attempts of a commit | Proposed |
+| D2 | The time limit applies to `REFRESH SYNC` only, once for all attempts of a commit | Implemented in F4 as proposed, not confirmed |
 | D3 | A sixth kind of statement, `Admin` | Proposed |
 | D4 | `VACUUM` frees empty pages of user tables | Proposed |
 | D5 | Writers maintain an index while it is being built | Proposed |
@@ -45,7 +45,7 @@ The targets are from the specification. "Before" is what it measured at `7017bb2
 | Item | Target | Before | After |
 | --- | --- | --- | --- |
 | FI-1 | The commit succeeds for each kind of expression error | Fails | Succeeds in 22 cases, on both paths if the query is linear |
-| FI-2 | Commit of 200 rows ends within the limit plus 10 ms | 1.2 s, no limit | |
+| FI-2 | Commit of 200 rows ends within the limit plus 10 ms | 1.2 s, no limit | 54 ms with a limit of 50 ms |
 | FI-3 | Every statement ends within 50 ms after `cancel()` | Creating a view: 132 s | |
 | FI-4 | Nothing is delivered to an app after its rights were revoked | Delivery goes on | |
 | FI-5 | Each kind of statement is tested against each set | No such setting | |
@@ -344,3 +344,115 @@ An earlier run of the whole suite had one failure, in the new test `views_take_t
 - **F7:** `is_ram_merge_due` and the rule of half the size are unchanged. With a pool, the rewrite of a view competes with the other views of its user for memory. That is also the place to spread these rewrites over commits.
 - **The budget is a value of the thread** that prepares the commit. If steps ever run on several threads, it has to be passed on.
 - **Copies need a `CARGO_TARGET_DIR` of their own.** Otherwise cargo can run the binary of the copy when you test the repository. Leave out `target` when copying, it has 51 GB.
+
+## 8. F4 — Time limit for views
+
+### Where it is
+
+| Step | Code |
+| --- | --- |
+| Flags, thread clock, the thread that watches, time of a commit | [`dbsp/step.rs`](../src/dbsp/step.rs) |
+| Both paths, eviction, statistics | `try_reserve_optimistic`, `prepare_or_evict` and `ViewMemoryStats` in [`dbsp/view.rs`](../src/dbsp/view.rs) |
+| Looking at the flag deep inside of loops | [`exec/stop.rs`](../src/exec/stop.rs), used by the key encoder, sorting, merging, copying of batches, expressions and table functions |
+| Options | `parse_in_memory_limits` in [`preprocess.rs`](../src/sql/binder/preprocess.rs), `resolve_storage` in [`db/views.rs`](../src/db/views.rs), `in_memory_view_default_limit_step_ms` in `ExecutionConfig`, `set_view_step_limit` in [`db/txn.rs`](../src/db/txn.rs) |
+| Tests | [`view_step_limit_tests.rs`](../tests/view_step_limit_tests.rs), `time_limits_race_drops_and_failing_commits` in [`concurrency_tests.rs`](../tests/concurrency_tests.rs), one test in [`idle_tests.rs`](../tests/idle_tests.rs), unit tests in `step.rs` and `stop.rs` |
+| Benchmark | Parts `step` and `views` of [`live-view-bench`](../src/bin/live-view-bench.rs) have cases with a time limit |
+
+### Differences from the plan
+
+- **The fast path has a flag for each commit.** Several commits compute a view at once there. With one flag, a slow commit would stop the others.
+- **`DROP` could indeed not stop the fast path,** as suspected in section 4. In the measurement of FI-2 the step had left it, because it ran out of memory. Now `DROP` stops both paths.
+- **`is_cancelled` of a view means dropped or closed only.** A step that ran out of time never counts as cancelled.
+- **Many loops did not look at the flag,** not only `first_positive_under_prefix`, which only tests use. The worst were a residual join condition (200 ms), long texts from a table function (900 ms) and `unnest` (up to 115 ms). They get no flag passed, so `exec/stop.rs` finds it through the thread. Only a step with a time limit sets it.
+- **A table function returns smaller batches for rows with long values,** at most 1 MiB of repeated values each. Before, 4,096 rows with an array of 3,000 numbers made a batch of about 100 MB. This also applies to queries.
+- **A step that ends after its limit evicts too.** The next one like it would take as long.
+- **Only views with a limit are measured.** `last_step` and `slowest_step` are `None` for others.
+- **`set_view_step_limit` gives no limit to a view without one.** `None` turns the limits off.
+- **An explicit limit on an `ASYNC` view is an error.** The default does not apply to such views.
+- **Limits need Linux or Android,** because other systems have no clock for the CPU time of another thread that is read the same way. They fail with `Error::Unsupported`. macOS and Windows would need code of their own.
+- **New direct dependencies:** `libc` for the clock and `arrow-data` for copying in pieces. Both were in `Cargo.lock` already.
+
+### Measurements
+
+Same machine and settings as before, release build with LTO off. `live-view-bench step`, in ms:
+
+| Case | `7017bb2` | F4 |
+| --- | --- | --- |
+| Commit of 200 rows with the view of FI-2 | 1,111 | 1,016 |
+| The same, `limit_step_ms = 50` | No such option | 54 |
+| The same, no limit, `DROP` after 0.2 s | 209 | 206 |
+
+**A commit without a limit is not slower.** `live-view-bench views`, F3 and F4 in turns, two runs each, median / p99 in ms. All rows match:
+
+| Views | F3 | F4 | F4 with a limit |
+| --- | --- | --- | --- |
+| 1 | 0.029 / 0.085 and 0.026 / 0.083 | 0.026 / 0.080 and 0.026 / 0.088 | 0.029 / 0.092 and 0.029 / 0.115 |
+| 10 | 0.129 / 0.570 and 0.105 / 0.455 | 0.117 / 0.499 and 0.116 / 0.474 | 0.130 / 0.541 and 0.131 / 0.562 |
+| 100 | 0.989 / 4.774 and 0.990 / 4.351 | 1.077 / 4.608 and 0.971 / 4.245 | 1.391 / 7.790 and 1.118 / 4.439 |
+
+A limit costs a commit about 1 to 4 µs per view.
+
+**How closely the limit is kept.** `the_limit_is_kept_to_a_few_milliseconds` runs 31 kinds of views with a limit of 50 ms. Computing time of the view / time of the whole commit, in ms:
+
+| View | Fast path | Exact path |
+| --- | --- | --- |
+| The view of FI-2 | 52.6 / 53.8 | 50.1 / 53.1 |
+| Join of all pairs | Not linear | 51.7 / 56.3 |
+| Recursion, many rounds | Not linear | 50.3 / 50.8 |
+| Running sum, 60,000 new rows | Not linear | 50.1 / 107.8 |
+| Running sum, one row into 60,000 | Not linear | 50.2 / 50.4 |
+| `STRING_AGG`, 60,000 new rows | Not linear | 51.0 / 117.0 |
+| `STRING_AGG`, one row into 90,000 | Not linear | 51.4 / 52.7 |
+| `MIN`, 59,000 deletions | Not linear | 50.3 / 107.1 |
+| Table function | 55.4 / 55.6 | 50.4 / 50.7 |
+| Worst of all 31, many long texts from one row | 57.4 / 57.6 | 52.7 / 53.0 |
+
+- **No view exceeded its limit by more than 7.4 ms.** On the fast path, most of that is probably giving back the memory of the output so far.
+- **Commits of 60,000 rows take longer than 60 ms as a whole.** The rest is work of the commit itself, mainly writing the rows. The limit does not cover it.
+- With limits of 5 and 20 ms, the last runs exceeded them by up to 9 ms while other programs ran.
+
+### Checks
+
+| Check | Result |
+| --- | --- |
+| `cargo fmt --all -- --check`, `cargo clippy --locked --all-targets` | Clean |
+| All test binaries of `cargo test --locked --all-targets`, four at a time | 1,659 passed, 1 failed, 8 ignored |
+| `cargo test --locked --release --test concurrency_tests`, LTO off | 30 passed |
+| `time_limits_race_drops_and_failing_commits`, release, seeds 1 to 4 and 244 | Passed, 2 to 10 s each |
+| The same, debug, seed 244 | Passed |
+| `view_step_limit_tests`, debug and release | 11 passed. The ignored one passed in release mode, alone |
+| `docs_tests` and `idle_tests` after the last change | Passed |
+
+- **The failure is older than F4.** `a_snapshot_and_large_commits_of_a_database_arrive_complete` in `ingest_frame_tests` reads the output of a durable view without waiting for it. With eight copies at once it failed 4 of 40 times at `4a1a9c1` and 2 of 40 times with F4. It was not changed.
+- **After the full run, three tests were made stricter,** `a_limit_does_not_change_the_contents` was added, and `one_transaction_can_replace_the_limits` was rewritten because it used more than 1 GB. The code in `src/` stayed the same. The changed tests ran again, the full suite did not.
+- **Earlier versions of the race test failed for reasons of their own:** the views ran out of memory, or writers without a pause kept `CREATE` busy for minutes.
+
+**Protections removed.** Each was switched off in a separate copy, and a test failed for that reason:
+
+| Removed | Test that failed |
+| --- | --- |
+| The end of a step clears the flag | `a_view_that_was_too_slow_for_a_failing_commit_lives_on` |
+| It does not clear the flag of a dropped view | `the_end_of_a_step_never_takes_back_a_drop` |
+| The exact path knows the time of the fast path | `both_paths_share_the_limit` |
+| `DROP` and the limit reach the fast path | `dropping_a_view_stops_its_step_on_both_paths` |
+| Computing time instead of real time | `a_busy_computer_does_not_make_a_view_slow` |
+| The limit of one transaction | `one_transaction_can_replace_the_limits` |
+| Sleeping without a running step | `the_time_limit_of_a_view_wakes_no_thread_without_commits` |
+| Deep loops look at the flag | Three unit tests in `step.rs` and `stop.rs` |
+| A stopped step evicts the view | `a_view_that_is_given_up_takes_its_dependents_along_and_can_be_created_again` |
+
+The first versions of three tests did not notice the missing protection. Two used a view that leaves the fast path for lack of memory. In the third, the failing view was computed before the slow one.
+
+### Remaining risks
+
+- **Creating a view has no limit,** and it holds up commits at the end while it repeats what they changed. F5 makes it possible to cancel it.
+- **An app can write `limit_step_ms = 0`.** A store has to check the options of an app, or set them itself.
+- **The limit is per view.** Many views that each stay just below it still add up.
+- **`DROP` of a view without a limit** stops the fast path only between batches of up to 4,096 rows.
+- **Copying one column of a batch cannot be interrupted.** Columns of several million rows could exceed the limit by more than 10 ms. No case that was measured did.
+
+### For the next phases
+
+- **F5** can use `exec/stop.rs` for statements: run the work inside of `stop::polling` with the flag of the statement. Work on other threads needs its own call, because the flag belongs to the thread.
+- **F5** adds the third cause, a cancelled statement, to `StepFlag`.
+- **F6:** `TooSlow` reaches a user as `Withheld`, like the other reasons.

@@ -30,6 +30,7 @@ use crate::dbsp::circuit::{
     CircuitCatalog, DbspCircuit, ViewLookupInfo, lower_plan_graph_to_circuit, validate_dbsp_plan,
 };
 use crate::dbsp::ops::SpineFactory;
+use crate::dbsp::step::StepWatcher;
 use crate::dbsp::view::{
     MaterializedView, RetiredViewResources, ViewCdcSubscription, ViewMemoryStats, ViewRegistry,
     build_burst_table_deltas, cdc_burst_byte_cap, count_cdc_batch_rows,
@@ -211,6 +212,8 @@ pub struct InMemoryViewStats {
     pub evicted_out_of_memory: u64,
     /// The query of the view failed, for example with a division by zero.
     pub evicted_failed: u64,
+    /// The view needed more than its `limit_step_ms`.
+    pub evicted_too_slow: u64,
 }
 
 struct CommitPublishState {
@@ -303,6 +306,8 @@ pub struct Database {
     view_dropper: Arc<ViewDropper>,
     view_ttl: Arc<ViewTtlSweeper>,
     view_memory: Arc<ViewMemoryBudget>,
+    /// Stops views that take too long in a commit.
+    view_steps: StepWatcher,
     next_in_memory_view_id: AtomicU32,
     /// Evictions whose views no longer get the changes of transactions.
     handled_evictions: AtomicU64,
@@ -824,6 +829,7 @@ impl Database {
             view_dropper,
             view_ttl,
             view_memory,
+            view_steps: StepWatcher::default(),
             next_in_memory_view_id: AtomicU32::new(crate::types::TEMP_ID_BIT),
             handled_evictions: AtomicU64::new(0),
             view_recovery: Mutex::default(),
@@ -1092,6 +1098,7 @@ impl Database {
     fn in_memory_view_stats(&self) -> InMemoryViewStats {
         let evicted_out_of_memory = self.view_memory.evicted_out_of_memory();
         let evicted_failed = self.view_memory.evicted_failed();
+        let evicted_too_slow = self.view_memory.evicted_too_slow();
         InMemoryViewStats {
             views: self
                 .views
@@ -1101,9 +1108,10 @@ impl Database {
                 .count(),
             budget_bytes: self.view_memory.total(),
             claimed_bytes: self.view_memory.claimed(),
-            evictions: evicted_out_of_memory + evicted_failed,
+            evictions: evicted_out_of_memory + evicted_failed + evicted_too_slow,
             evicted_out_of_memory,
             evicted_failed,
+            evicted_too_slow,
         }
     }
 

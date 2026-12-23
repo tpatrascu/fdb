@@ -6,7 +6,7 @@ use std::sync::Arc;
 #[cfg(test)]
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use arrow_array::builder::{BinaryViewBuilder, StringViewBuilder};
+use arrow_array::builder::{BinaryViewBuilder, StringViewBuilder, make_view};
 use arrow_array::types::ByteViewType;
 use arrow_array::{
     Array, ArrayRef, BinaryViewArray, BooleanArray, Float32Array, Float64Array,
@@ -2760,6 +2760,49 @@ fn compact_byte_views(batch: RecordBatch, force_payload: bool) -> Result<RecordB
     )?)
 }
 
+/// [`GenericByteViewArray::gc`], which ends early if the work of this thread is stopped.
+fn copy_byte_views<T: ByteViewType>(
+    array: &GenericByteViewArray<T>,
+) -> Result<GenericByteViewArray<T>> {
+    /// Below this, the copy takes less than a millisecond.
+    const QUICK: usize = 1 << 20;
+    const MAX_BUFFER: usize = i32::MAX as usize;
+    let mut left = array.total_buffer_bytes_used();
+    if left <= QUICK || !super::stop::is_polling() {
+        return Ok(array.gc());
+    }
+    let mut poller = super::stop::Poller::default();
+    let mut buffers: Vec<Buffer> = Vec::new();
+    let mut current: Vec<u8> = Vec::with_capacity(left.min(MAX_BUFFER));
+    let mut views: Vec<u128> = Vec::with_capacity(array.len());
+    for (row, &view) in array.views().iter().enumerate() {
+        // The length is in the low 32 bits. Up to 12 bytes are in the view itself.
+        if view as u32 <= 12 || array.is_null(row) {
+            views.push(if array.is_null(row) { 0 } else { view });
+            continue;
+        }
+        let value: &[u8] = array.value(row).as_ref();
+        if current.len() + value.len() > MAX_BUFFER {
+            buffers.push(std::mem::take(&mut current).into());
+            current.reserve_exact(left.min(MAX_BUFFER));
+        }
+        views.push(make_view(value, buffers.len() as u32, current.len() as u32));
+        for piece in value.chunks(QUICK) {
+            poller.spend(piece.len())?;
+            current.extend_from_slice(piece);
+        }
+        left -= value.len();
+    }
+    if !current.is_empty() {
+        buffers.push(current.into());
+    }
+    Ok(GenericByteViewArray::try_new(
+        views.into(),
+        buffers,
+        array.nulls().cloned(),
+    )?)
+}
+
 fn compact_byte_view_array<T: ByteViewType>(
     array: &GenericByteViewArray<T>,
     force_payload: bool,
@@ -2786,8 +2829,8 @@ fn compact_byte_view_array<T: ByteViewType>(
         .nulls()
         .filter(|nulls| retained_bytes(nulls.buffer()) > null_bytes_limit);
 
-    let compacted = compact_payload.then(|| {
-        let gc_arr = array.gc();
+    let compacted = if compact_payload {
+        let gc_arr = copy_byte_views(array)?;
         #[cfg(test)]
         {
             record_batch_copy(gc_arr.get_array_memory_size());
@@ -2800,8 +2843,10 @@ fn compact_byte_view_array<T: ByteViewType>(
                 gc_arr.total_buffer_bytes_used(),
             );
         }
-        gc_arr
-    });
+        Some(gc_arr)
+    } else {
+        None
+    };
     let source = compacted.as_ref().unwrap_or(array);
     let compact_views = retained_bytes(source.views().inner()) > view_bytes_limit;
     if !compact_views && compact_nulls.is_none() {
@@ -2828,6 +2873,34 @@ fn compact_byte_view_array<T: ByteViewType>(
         Arc::clone(source.data_buffers()),
         nulls,
     )?)))
+}
+
+/// Whether a value of `batch` can have any length.
+pub(crate) fn has_long_columns(batch: &RecordBatch) -> bool {
+    batch.schema_ref().fields().iter().any(|field| {
+        matches!(
+            field.data_type(),
+            ArrowDataType::Utf8View | ArrowDataType::BinaryView | ArrowDataType::List(_)
+        )
+    })
+}
+
+/// About how many bytes the texts, blobs and arrays of a row have.
+pub(crate) fn row_long_bytes(batch: &RecordBatch, row: usize) -> usize {
+    fn value_bytes(column: &dyn Array, row: usize) -> usize {
+        if let Some(texts) = column.as_any().downcast_ref::<StringViewArray>() {
+            // The length is in the low 32 bits.
+            texts.views()[row] as u32 as usize
+        } else if let Some(blobs) = column.as_any().downcast_ref::<BinaryViewArray>() {
+            blobs.views()[row] as u32 as usize
+        } else if let Some(lists) = column.as_any().downcast_ref::<ListArray>() {
+            lists.value_length(row) as usize * 16
+        } else {
+            0
+        }
+    }
+    let columns = batch.columns().iter();
+    columns.map(|c| value_bytes(c.as_ref(), row)).sum()
 }
 
 /// Build an Arrow `SchemaRef` from `(name, DataType, nullable)` triples.

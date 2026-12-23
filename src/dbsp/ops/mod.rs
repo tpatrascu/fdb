@@ -32,6 +32,7 @@ use crate::exec::spill::{
     SpineSnapshot, exec_batch_memory_bytes, logical_record_batch_bytes, record_batch_memory_bytes,
     reduce_sorted_runs,
 };
+use crate::exec::stop;
 use crate::exec::vec_expr::ColumnarValue;
 use crate::exec::{AtomicExecutionStats, ExecutionConfig};
 use crate::index::key::encode_row_key_columns;
@@ -434,6 +435,7 @@ impl SpineFactory {
             view_checkpoint_delta_bytes: 0,
             in_memory_view_budget_bytes: 0,
             in_memory_view_default_limit_bytes: crate::exec::DEFAULT_IN_MEMORY_VIEW_LIMIT_BYTES,
+            in_memory_view_default_limit_step_ms: 0,
             max_recursion_rounds: self.max_recursion_rounds,
             max_recursion_rows: 0,
             recursive_lazy_build_threshold:
@@ -650,7 +652,7 @@ fn package_sorted_consolidated_ram(
         let rb = if schema.fields().is_empty() {
             zero_col_record_batch(Arc::clone(schema), ws.len())?
         } else {
-            let c = arrow_select::concat::concat_batches(schema, &rbs)?;
+            let c = stop::concat_batches(schema, &rbs)?;
             compact_owned_byte_view_record_batch(c)?
         };
         let combined_eb = ExecBatch::with_weights(rb, Int64Array::from(ws))?;
@@ -1228,7 +1230,7 @@ impl DeltaConsolidator {
             } else if rbs.len() == 1 {
                 compact_owned_byte_view_record_batch(rbs.into_iter().next().unwrap())?
             } else {
-                let c = arrow_select::concat::concat_batches(schema, &rbs)?;
+                let c = stop::concat_batches(schema, &rbs)?;
                 compact_owned_byte_view_record_batch(c)?
             };
             let eb = ExecBatch::with_weights(rb, Int64Array::from(ws))?;

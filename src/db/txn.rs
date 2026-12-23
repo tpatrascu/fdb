@@ -1,5 +1,6 @@
 use super::*;
 use crate::cdc::log::RecordingPolicy;
+use crate::dbsp::step::CommitSteps;
 use crate::rights::{WritePolicies, WritePolicy};
 use arrow_array::cast::AsArray;
 use arrow_array::types::UInt64Type;
@@ -207,6 +208,8 @@ pub(super) struct TxnState {
     /// Set while a call with a user writes. Then every row is checked, and a table without a policy
     /// is refused (UP-13).
     policies: Option<Arc<WritePolicies>>,
+    /// Set if the commit replaces the time limits of views, with `None` for no limit.
+    view_step_limit: Option<Option<Duration>>,
 }
 
 impl TxnState {
@@ -227,6 +230,7 @@ impl TxnState {
             abort_only: false,
             applier: None,
             policies: None,
+            view_step_limit: None,
         }
     }
 
@@ -1033,6 +1037,7 @@ impl TxnState {
             .zip(cdc_ticket.as_ref())
             .map(|(payload, ticket)| CdcFrameRef { payload, ticket });
 
+        let mut steps = CommitSteps::new(self.view_step_limit);
         let CommitStagesOk {
             commit_ts,
             view_outcome,
@@ -1048,7 +1053,7 @@ impl TxnState {
             )?
         } else if sync.serialize {
             db.views
-                .commit_deltas_with_publish(&view_deltas, stats, |apply_views| {
+                .commit_deltas_with_publish(&view_deltas, &mut steps, stats, |apply_views| {
                     db.execute_commit_stages(
                         txn_id,
                         sync,
@@ -1058,7 +1063,10 @@ impl TxnState {
                         apply_views,
                     )
                 })?
-        } else if let Some(prepared) = db.views.prepare_for_group_commit(&view_deltas)? {
+        } else if let Some(prepared) = db
+            .views
+            .prepare_for_group_commit(&view_deltas, &mut steps)?
+        {
             db.execute_commit_stages(
                 txn_id,
                 sync,
@@ -1070,7 +1078,7 @@ impl TxnState {
         } else {
             // Exact validation and topological preparation, serialized per view before TxnCommit.
             db.views
-                .commit_deltas_with_publish(&view_deltas, stats, |apply_views| {
+                .commit_deltas_with_publish(&view_deltas, &mut steps, stats, |apply_views| {
                     db.execute_commit_stages(
                         txn_id,
                         sync,
@@ -1378,6 +1386,13 @@ impl<D: std::ops::Deref<Target = Database>> TxnOps<D> {
             row_ids.extend(ids.values().iter().map(|&id| RowId(id)));
         }
         Ok(row_ids)
+    }
+
+    /// Replace the time limit (`limit_step_ms`) of every view that has one while this transaction
+    /// commits, for example for a large import. `None` turns the limits off. A view without a limit
+    /// does not get one.
+    pub fn set_view_step_limit(&mut self, limit: Option<Duration>) {
+        self.inner.view_step_limit = Some(limit);
     }
 
     /// Commit the transaction durably to WAL and dispatch consolidated `ArrowZSetBatch` deltas

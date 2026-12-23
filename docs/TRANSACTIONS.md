@@ -420,6 +420,7 @@ Monitor effectiveness via `Database::stats()`: compare `visibility_fast_path_hit
 4. **DBSP view validation:**
    - If `group_commit.enabled` and subscribed synchronous views exist, `ViewRegistry::prepare_for_group_commit` runs the Tier-1 lock-free optimistic path for non-cascading `OptimisticLinear` `MaterializedView`s, evaluating deltas and reserving L0 spine run/weight headroom without holding view circuit locks across WAL `fdatasync`.
    - For stateful or cascading synchronous views (or when headroom is tight / `group_commit.enabled == false`), the committer collects the affected `Sync` views (and their `Sync` dependents) under a brief `ViewRegistry` read lock, takes each view's `fallback_lock` in ascending `ViewId` order and holds them across WAL sync, then runs `ViewRegistry::commit_deltas_with_publish` for exact topological pre-WAL preparation and overflow validation. All retired spine runs and files are dropped strictly after `commit_publish_state` is released.
+   - An in-memory view with a [time limit](SQL.md#limit-the-time-of-a-view) that is reached here is evicted when the commit is published. Both paths share the limit. If the commit fails, the view stays as it was.
 
 ### Three-stage commit pipeline
 

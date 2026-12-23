@@ -186,6 +186,19 @@ that only this view uses, and merge them there instead of writing `.spine` files
 written, and `REFRESH SYNC` views need no CDC history: a transaction keeps its changes until the
 commit has applied them.
 
+### Stop a view that takes too long
+
+Everything that computes the changes of a view polls a flag. [`dbsp/step.rs`](../src/dbsp/step.rs) is the only place that sets and clears it, for one of two reasons:
+
+- **The view is dropped or the database closes.** The flag stays set.
+- **The view has used up its [time limit](SQL.md#limit-the-time-of-a-view).** The end of the step clears the flag, so a view whose commit fails can go on.
+
+The exact path uses one flag per view, which all its operators and spines share, because only one exact step runs at a time. Several commits can be on the fast path at once, so each has its own flag, and `DROP` sets all of them.
+
+The thread `fdb-view-steps` measures the steps. It starts with the first view that has a time limit, reads the CPU clock of the committing thread, and sleeps until the limit could be reached. Without a running step it does not wake up. Commits of views without a limit do none of this.
+
+A loop that can run for more than a few milliseconds has to look at the flag. Encoding keys, sorting, copying batches and evaluating expressions get no flag passed. They use [`exec/stop.rs`](../src/exec/stop.rs), which finds the flag of the current step through the thread.
+
 The runs are merged in levels, like those on disk. The largest run is left out as long as it is larger
 than all others together, so a few changes never rewrite the contents of a view. Once the others hold
 more than half of its size, everything is merged into one run in a single commit. The smaller merges

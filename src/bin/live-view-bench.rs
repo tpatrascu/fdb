@@ -249,6 +249,16 @@ fn views(dir: &Path) -> Result<()> {
                 .print(&format!("{count} views, {name}"));
         }
     }
+    for count in [1, 10, 100] {
+        let mut tasks = Tasks::new(dir, ROWS, config())?;
+        for k in 0..count {
+            let view = live(&format!("v{k}"), "n >= 0");
+            tasks.sql(&view.replace("IN MEMORY", "IN MEMORY (limit_step_ms = 1000)"))?;
+        }
+        tasks
+            .commits(300, |i| i * STRIDE % ROWS)?
+            .print(&format!("{count} views with a time limit, all rows match"));
+    }
     Ok(())
 }
 
@@ -334,12 +344,17 @@ fn step(dir: &Path) -> Result<()> {
     println!("| --- | --- |");
     let slow = "CREATE MATERIALIZED VIEW slow REFRESH SYNC IN MEMORY (limit_bytes = 268435456) AS
                 SELECT t.id FROM tasks t, generate_series(1, 500000) AS g(i) WHERE g.i + t.n = -1";
-    // The commit of 200 rows alone, with another one 0.1 s later, and with DROP 0.2 s later.
-    for case in 0..4 {
+    // The commit of 200 rows alone, with another one 0.1 s later, with DROP 0.2 s later, and with a
+    // time limit.
+    for case in 0..5 {
         // Few rows, because creating the view compares those too.
         let mut tasks = Tasks::new(dir, 10, config())?;
         tasks.sql("CREATE TABLE other (id BIGINT PRIMARY KEY)")?;
-        tasks.sql(slow)?;
+        if case == 4 {
+            tasks.sql(&slow.replace("268435456", "268435456, limit_step_ms = 50"))?;
+        } else {
+            tasks.sql(slow)?;
+        }
         let (db, table) = (Arc::clone(&tasks.db), tasks.table);
         let other = db.table_id("other")?;
         let writer = thread::spawn({
@@ -375,6 +390,7 @@ fn step(dir: &Path) -> Result<()> {
                 second("commit to a different table, 0.1 s later", other, row)?;
                 ""
             }
+            4 => "commit of 200 rows, limit of 50 ms",
             _ => {
                 thread::sleep(Duration::from_millis(200));
                 tasks.sql("DROP MATERIALIZED VIEW slow")?;

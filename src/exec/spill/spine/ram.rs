@@ -329,11 +329,13 @@ impl ColumnarSpine {
             .collect();
         let mut next_row = vec![0usize; mem.len()];
         let mut merged_keys = 0usize;
+        let mut poller = stop::Poller::default();
         while let Some(&Reverse((key, first))) = heap.peek() {
             if merged_keys.is_multiple_of(CANCEL_INTERVAL) && self.cancel.load(Ordering::Acquire) {
                 return Err(Error::Cancelled);
             }
             merged_keys += 1;
+            poller.spend(key.len())?;
             let pick = (first, next_row[first]);
             let mut sum = 0i128;
             while let Some(mut top) = heap.peek_mut() {
@@ -349,6 +351,7 @@ impl ColumnarSpine {
                         .checked_add(i128::from(ws.map_or(1, |w| w[row])))
                         .ok_or_else(overflow)?;
                     row += 1;
+                    poller.spend(key.len())?;
                 }
                 next_row[i] = row;
                 if row < run.keys.len() {
@@ -390,7 +393,9 @@ impl ColumnarSpine {
         res.try_grow(output)?;
         let mut out_keys = EncodedKeys::with_capacity(picks.len(), key_bytes);
         for &(run, row) in &picks {
-            out_keys.push_key(mem[run].keys.key_at(row))?;
+            let key = mem[run].keys.key_at(row);
+            poller.spend(key.len())?;
+            out_keys.push_key(key)?;
         }
         let batch = gather_interleaved(&self.schema, &sources, &picks)?;
         drop((sources, picks));

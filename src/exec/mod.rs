@@ -10,6 +10,7 @@ pub mod pipeline;
 pub(crate) mod profile;
 pub(crate) mod selection;
 pub mod spill;
+pub(crate) mod stop;
 pub mod telemetry;
 pub mod vec_expr;
 pub mod xxh3;
@@ -137,6 +138,10 @@ pub struct ExecutionConfig {
     pub in_memory_view_budget_bytes: usize,
     /// Limit of an in-memory view created without `limit_bytes` (default: 64 MiB).
     pub in_memory_view_default_limit_bytes: usize,
+    /// Computing time that a `REFRESH SYNC` in-memory view created without `limit_step_ms` may use
+    /// in one commit, in milliseconds (default: 0, no limit). A view that needs more is evicted.
+    /// Needs Linux or Android.
+    pub in_memory_view_default_limit_step_ms: u32,
 }
 
 impl Default for ExecutionConfig {
@@ -161,6 +166,7 @@ impl Default for ExecutionConfig {
             view_checkpoint_delta_bytes: DEFAULT_VIEW_CHECKPOINT_DELTA_BYTES,
             in_memory_view_budget_bytes: DEFAULT_IN_MEMORY_VIEW_BUDGET_BYTES,
             in_memory_view_default_limit_bytes: DEFAULT_IN_MEMORY_VIEW_LIMIT_BYTES,
+            in_memory_view_default_limit_step_ms: 0,
         }
     }
 }
@@ -227,6 +233,9 @@ impl ExecutionConfig {
                 IN_MEMORY_VIEW_LIMIT_RANGE.end(),
                 self.in_memory_view_default_limit_bytes
             )));
+        }
+        if self.in_memory_view_default_limit_step_ms > 0 {
+            crate::dbsp::step::check_time_limits_supported()?;
         }
         if self.worker_threads > MAX_WORKER_THREADS {
             return Err(Error::InvalidConfig(format!(

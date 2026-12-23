@@ -901,6 +901,7 @@ Embedded in `DbConfig::exec` and validated on `Database::open()` (`ExecutionConf
 | `spine_mem_budget_bytes` | `32 MiB` (`DEFAULT_SPINE_MEM_BUDGET_BYTES`) | `> 0` | Per-DBSP-Spine in-memory run budget |
 | `in_memory_view_budget_bytes` | `256 MiB` (`DEFAULT_IN_MEMORY_VIEW_BUDGET_BYTES`) | Any, `0` turns them off | Sum of the limits of all in-memory views, separate from `memory_limit_bytes` |
 | `in_memory_view_default_limit_bytes` | `64 MiB` (`DEFAULT_IN_MEMORY_VIEW_LIMIT_BYTES`) | 1 MiB to `u32::MAX` | Limit of an in-memory view created without `limit_bytes` |
+| `in_memory_view_default_limit_step_ms` | `0` | Any, `0` means no limit | Computing time per commit of an in-memory `REFRESH SYNC` view created without `limit_step_ms` |
 
 See [CONFIGURATION.md](CONFIGURATION.md) for full `DbConfig` tuning guidance and [ERRORS.md](ERRORS.md) for handling `Error::MemoryLimitExceeded`, `Error::Cancelled`, `Error::SpillCorrupt`, and `Error::ScanCursorFailed`.
 

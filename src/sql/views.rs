@@ -164,7 +164,7 @@ pub fn explain_dbsp_query(
     options: ViewOptions,
 ) -> Result<String> {
     let refresh_mode = options.refresh_mode;
-    let storage = db.resolve_storage(options.storage)?;
+    let storage = db.resolve_storage(options)?;
     let plan = BoundViewPlan::bind(db, query, options)?;
     let graph = plan.graph;
     let graph = if refresh_mode == ViewRefreshMode::Async {

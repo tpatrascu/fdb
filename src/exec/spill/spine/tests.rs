@@ -468,7 +468,10 @@ fn prefix_seek_exact_weight_first_positive_extremum_and_topk_range_across_mixed_
         let mut p1 = Vec::new();
         encode_value(&Value::Int64(1), &mut p1);
         let snap = spine.snapshot();
-        let (eb, idx) = snap.first_positive_under_prefix(&p1).unwrap().unwrap();
+        let (eb, idx) = snap
+            .first_positive_under_prefix(&p1, &AtomicBool::new(false))
+            .unwrap()
+            .unwrap();
         let v = eb
             .batch
             .column(1)
@@ -483,7 +486,10 @@ fn prefix_seek_exact_weight_first_positive_extremum_and_topk_range_across_mixed_
             .insert_delta(&make_gv(&[(1, expected_initial, -1)]))
             .unwrap();
         let snap2 = spine.snapshot();
-        let (eb2, idx2) = snap2.first_positive_under_prefix(&p1).unwrap().unwrap();
+        let (eb2, idx2) = snap2
+            .first_positive_under_prefix(&p1, &AtomicBool::new(false))
+            .unwrap()
+            .unwrap();
         let v2 = eb2
             .batch
             .column(1)

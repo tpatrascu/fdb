@@ -1,6 +1,7 @@
 use std::fmt;
 use std::io;
 use std::path::PathBuf;
+use std::time::Duration;
 
 use crate::ingest::RowConflict;
 use crate::types::{IndexId, PageId, TableId, TxnId};
@@ -23,6 +24,10 @@ pub enum EvictionReason {
     /// The text of the error that its query failed with, for example a division by zero. Cut off
     /// after 1,000 bytes, because it can quote a value.
     Failed(String),
+    /// Its work in one commit needed at least this much computing time.
+    TooSlow {
+        limit: Duration,
+    },
 }
 
 impl EvictionReason {
@@ -52,6 +57,11 @@ impl fmt::Display for EvictionReason {
                 "outgrew its limit (requested {requested} bytes, limit_bytes {limit})"
             ),
             Self::Failed(text) => write!(f, "failed ({text})"),
+            Self::TooSlow { limit } => write!(
+                f,
+                "was too slow (limit_step_ms {})",
+                limit.as_secs_f64() * 1000.0
+            ),
         }
     }
 }

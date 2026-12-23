@@ -396,7 +396,7 @@ impl SpineWindowOp {
                     .is_ok()
                 {
                     let rbs: Vec<_> = staged.iter().map(|s| s.batch().batch.clone()).collect();
-                    let c = arrow_select::concat::concat_batches(schema, rbs.iter())?;
+                    let c = crate::exec::stop::concat_batches(schema, &rbs)?;
                     drop(rbs);
                     drop(staged);
                     let combined = crate::exec::batch::compact_owned_byte_view_record_batch(c)?;

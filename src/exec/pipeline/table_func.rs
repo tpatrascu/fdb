@@ -18,8 +18,9 @@ use arrow_schema::SchemaRef;
 use arrow_select::take;
 
 use crate::error::{Error, Result};
-use crate::exec::batch::{ExecBatch, values_to_arrow_array};
+use crate::exec::batch::{ExecBatch, has_long_columns, row_long_bytes, values_to_arrow_array};
 use crate::exec::pipeline::{ExecContext, PipelineSource, VectorizedOp};
+use crate::exec::stop;
 use crate::exec::vec_expr::VecExpr;
 use crate::sql::binder::TableFuncKind;
 use crate::sql::expr::{BoundExpr, eval_expr};
@@ -371,8 +372,42 @@ impl TableFuncOp {
         extra_cols: Vec<ArrayRef>,
         emit: &mut dyn FnMut(ExecBatch) -> Result<bool>,
     ) -> Result<bool> {
-        let idx_arr = UInt32Array::from(std::mem::take(in_indices));
-        let left_taken = input_batch.take(&idx_arr)?;
+        let indices = std::mem::take(in_indices);
+        // A row with a long array is copied for every element, so a chunk has fewer rows then.
+        let mut parts = Vec::new();
+        let (mut start, mut bytes) = (0, 0usize);
+        if has_long_columns(&input_batch.batch) {
+            for (i, &row) in indices.iter().enumerate() {
+                let more = row_long_bytes(&input_batch.batch, row as usize);
+                if i > start && bytes.saturating_add(more) > MAX_CHUNK_BYTES {
+                    parts.push(start..i);
+                    (start, bytes) = (i, 0);
+                }
+                bytes = bytes.saturating_add(more);
+            }
+        }
+        parts.push(start..indices.len());
+        for part in parts {
+            stop::check()?;
+            let extra = extra_cols
+                .iter()
+                .map(|column| column.slice(part.start, part.len()))
+                .collect();
+            if !self.emit_rows(input_batch, &indices[part], extra, emit)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    fn emit_rows(
+        &self,
+        input_batch: &ExecBatch,
+        indices: &[u32],
+        extra_cols: Vec<ArrayRef>,
+        emit: &mut dyn FnMut(ExecBatch) -> Result<bool>,
+    ) -> Result<bool> {
+        let left_taken = input_batch.take(&UInt32Array::from(indices.to_vec()))?;
         let mut cols = Vec::with_capacity(left_taken.batch.num_columns() + extra_cols.len());
         cols.extend(left_taken.batch.columns().iter().cloned());
         cols.extend(extra_cols);
@@ -384,6 +419,9 @@ impl TableFuncOp {
         emit(out)
     }
 }
+
+/// Bytes of the texts and arrays that the rows of one output chunk repeat.
+const MAX_CHUNK_BYTES: usize = 1 << 20;
 
 impl VectorizedOp for TableFuncOp {
     type LocalState = ();

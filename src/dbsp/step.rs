@@ -1,0 +1,641 @@
+//! Stopping the work of a view in a commit: because the view is dropped, or because the work needs
+//! more computing time than the view may use.
+//!
+//! Everything that a step does polls one flag. Only this module changes it, so a step that was
+//! stopped for its time leaves nothing behind, and a dropped view stays stopped.
+//!
+//! # Threads
+//! The committing thread does all the work of a step, so its CPU time is the time of the step. A
+//! view that waits, or a computer that is busy or was suspended, uses none. A thread cannot look at
+//! its own clock everywhere, so a [`StepWatcher`] does.
+//!
+//! Lock order: `WatchShared::state` or `StepControl::fast`, then `StepFlag::state`.
+
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use crate::error::{Error, Result};
+use crate::exec::stop;
+use crate::types::ViewId;
+
+/// The shortest sleep between two looks at the same clock.
+const MIN_SLEEP: Duration = Duration::from_micros(200);
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    // Nothing here can panic halfway through a change.
+    mutex.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+// ============================================================================
+// CPU time of a thread
+// ============================================================================
+
+/// The clock that counts the CPU time of one thread, readable from every other thread.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+#[derive(Clone, Copy)]
+struct ThreadClock(libc::clockid_t);
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+impl ThreadClock {
+    const SUPPORTED: bool = true;
+
+    fn current() -> Option<Self> {
+        thread_local! {
+            static CLOCK: Option<ThreadClock> = {
+                let mut id: libc::clockid_t = 0;
+                // SAFETY: `pthread_self` is the calling thread, which exists, and `id` is valid
+                // for a write of its type.
+                let failed = unsafe { libc::pthread_getcpuclockid(libc::pthread_self(), &mut id) };
+                (failed == 0).then_some(ThreadClock(id))
+            };
+        }
+        CLOCK.with(|clock| *clock)
+    }
+
+    /// `None` if the thread has ended.
+    fn read(self) -> Option<Duration> {
+        let mut time = std::mem::MaybeUninit::<libc::timespec>::uninit();
+        // SAFETY: `time` is valid for a write of its type. An ID of a thread that has ended is an
+        // error and not undefined behavior.
+        let failed = unsafe { libc::clock_gettime(self.0, time.as_mut_ptr()) };
+        if failed != 0 {
+            return None;
+        }
+        // SAFETY: `clock_gettime` succeeded, so it has written `time`.
+        let time = unsafe { time.assume_init() };
+        Some(Duration::new(time.tv_sec as u64, time.tv_nsec as u32))
+    }
+}
+
+/// Without a way to read the clock of another thread there are no time limits.
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+#[derive(Clone, Copy)]
+struct ThreadClock;
+
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+impl ThreadClock {
+    const SUPPORTED: bool = false;
+
+    fn current() -> Option<Self> {
+        None
+    }
+
+    fn read(self) -> Option<Duration> {
+        None
+    }
+}
+
+/// Fails if this system cannot limit the time of a step.
+pub(crate) fn check_time_limits_supported() -> Result<()> {
+    if ThreadClock::SUPPORTED {
+        return Ok(());
+    }
+    Err(Error::Unsupported(
+        "a time limit for views (limit_step_ms) needs Linux or Android".into(),
+    ))
+}
+
+// ============================================================================
+// Flags
+// ============================================================================
+
+/// A flag that work polls, and why it is set.
+pub(crate) struct StepFlag {
+    polled: Arc<AtomicBool>,
+    state: Mutex<FlagState>,
+}
+
+#[derive(Default)]
+struct FlagState {
+    /// The view is dropped or the database closed. Stays.
+    dropped: bool,
+}
+
+impl StepFlag {
+    fn new(polled: Arc<AtomicBool>) -> Arc<Self> {
+        Arc::new(Self {
+            polled,
+            state: Mutex::default(),
+        })
+    }
+
+    pub(crate) fn polled(&self) -> &Arc<AtomicBool> {
+        &self.polled
+    }
+
+    /// Stop the current step. [`Self::end_step`] takes it back.
+    fn stop_step(&self) {
+        let _state = lock(&self.state);
+        self.polled.store(true, Ordering::Release);
+    }
+
+    fn stop_for_good(&self) {
+        let mut state = lock(&self.state);
+        state.dropped = true;
+        self.polled.store(true, Ordering::Release);
+    }
+
+    /// The step has ended, and nobody will call [`Self::stop_step`] for it any more.
+    fn end_step(&self) {
+        // Under the lock, so that a drop is never undone.
+        let state = lock(&self.state);
+        if !state.dropped {
+            self.polled.store(false, Ordering::Release);
+        }
+    }
+}
+
+/// Stops the work of one view.
+pub(crate) struct StepControl {
+    dropped: AtomicBool,
+    /// Wraps the token of the circuit, which all its operators and spines share. Only one exact
+    /// step runs at a time.
+    exact: Arc<StepFlag>,
+    /// One flag for each running step of the fast path. Several commits run them at once, and one
+    /// that takes too long must not stop the others.
+    fast: Mutex<Vec<Arc<StepFlag>>>,
+    /// In nanoseconds. Zero as long as no step was measured.
+    last: AtomicU64,
+    slowest: AtomicU64,
+}
+
+impl StepControl {
+    /// `token` is the cancellation token of the circuit.
+    pub(crate) fn new(token: Arc<AtomicBool>) -> Self {
+        Self {
+            dropped: AtomicBool::new(false),
+            exact: StepFlag::new(token),
+            fast: Mutex::default(),
+            last: AtomicU64::new(0),
+            slowest: AtomicU64::new(0),
+        }
+    }
+
+    /// Stop everything that runs now or later. Cannot be undone.
+    pub(crate) fn stop_for_good(&self) {
+        let fast = lock(&self.fast);
+        self.dropped.store(true, Ordering::Release);
+        for flag in &*fast {
+            flag.stop_for_good();
+        }
+        self.exact.stop_for_good();
+    }
+
+    /// Whether [`Self::stop_for_good`] was called. A step that takes too long does not count.
+    #[inline]
+    pub(crate) fn is_stopped_for_good(&self) -> bool {
+        self.dropped.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn exact(&self) -> &Arc<StepFlag> {
+        &self.exact
+    }
+
+    /// Start a step of the fast path.
+    pub(crate) fn begin_fast(&self) -> FastStep<'_> {
+        let flag = StepFlag::new(Arc::default());
+        let mut fast = lock(&self.fast);
+        if self.is_stopped_for_good() {
+            flag.stop_for_good();
+        }
+        fast.push(Arc::clone(&flag));
+        FastStep {
+            control: self,
+            flag,
+        }
+    }
+
+    /// The time of the last and of the slowest step, if one was measured.
+    pub(crate) fn times(&self) -> (Option<Duration>, Option<Duration>) {
+        let get = |time: &AtomicU64| match time.load(Ordering::Relaxed) {
+            0 => None,
+            nanos => Some(Duration::from_nanos(nanos)),
+        };
+        (get(&self.last), get(&self.slowest))
+    }
+
+    fn note_time(&self, time: Duration) {
+        let nanos = u64::try_from(time.as_nanos()).unwrap_or(u64::MAX).max(1);
+        self.last.store(nanos, Ordering::Relaxed);
+        self.slowest.fetch_max(nanos, Ordering::Relaxed);
+    }
+}
+
+/// A running step of the fast path.
+pub(crate) struct FastStep<'a> {
+    control: &'a StepControl,
+    flag: Arc<StepFlag>,
+}
+
+impl FastStep<'_> {
+    pub(crate) fn flag(&self) -> &Arc<StepFlag> {
+        &self.flag
+    }
+}
+
+impl Drop for FastStep<'_> {
+    fn drop(&mut self) {
+        lock(&self.control.fast).retain(|flag| !Arc::ptr_eq(flag, &self.flag));
+    }
+}
+
+// ============================================================================
+// Watching steps
+// ============================================================================
+
+/// The time limit of a view, and who enforces it.
+#[derive(Clone)]
+pub(crate) struct StepLimit {
+    pub(crate) limit: Duration,
+    pub(crate) watcher: Arc<WatchShared>,
+}
+
+/// Stops steps that have used up their time. Its thread starts with the first view that has a
+/// limit. It sleeps without a time limit while no step runs.
+#[derive(Default)]
+pub(crate) struct StepWatcher {
+    shared: Arc<WatchShared>,
+    thread: Mutex<Option<JoinHandle<()>>>,
+}
+
+#[derive(Default)]
+pub(crate) struct WatchShared {
+    state: Mutex<WatchState>,
+    cv: Condvar,
+}
+
+#[derive(Default)]
+struct WatchState {
+    closed: bool,
+    next_id: u64,
+    steps: Vec<WatchedStep>,
+    /// When the thread looks again. `None` while it waits for a step.
+    wakes_at: Option<Instant>,
+}
+
+struct WatchedStep {
+    id: u64,
+    /// The clock of a thread that lives, because the step is taken out before it returns.
+    clock: ThreadClock,
+    /// Where `clock` is when the time is used up.
+    stop_at: Duration,
+    /// CPU time is never faster than real time, so there is no need to look earlier. `None` once
+    /// the step was stopped.
+    look_at: Option<Instant>,
+    flag: Arc<StepFlag>,
+}
+
+impl StepWatcher {
+    pub(crate) fn start(&self) -> Result<Arc<WatchShared>> {
+        let mut thread = lock(&self.thread);
+        if thread.is_none() {
+            let shared = Arc::clone(&self.shared);
+            *thread = Some(
+                std::thread::Builder::new()
+                    .name("fdb-view-steps".into())
+                    .spawn(move || shared.run())?,
+            );
+        }
+        Ok(Arc::clone(&self.shared))
+    }
+}
+
+impl Drop for StepWatcher {
+    fn drop(&mut self) {
+        lock(&self.shared.state).closed = true;
+        self.shared.cv.notify_all();
+        if let Some(thread) = lock(&self.thread).take() {
+            _ = thread.join();
+        }
+    }
+}
+
+impl WatchShared {
+    fn run(&self) {
+        let mut state = lock(&self.state);
+        while !state.closed {
+            let now = Instant::now();
+            for step in &mut state.steps {
+                if step.look_at.is_none_or(|at| at > now) {
+                    continue;
+                }
+                // It ends when the thread does, which is after the step.
+                let used = step.clock.read().unwrap_or(Duration::MAX);
+                step.look_at = match step.stop_at.checked_sub(used) {
+                    Some(left) if !left.is_zero() => Some(now + left.max(MIN_SLEEP)),
+                    _ => {
+                        step.flag.stop_step();
+                        None
+                    }
+                };
+            }
+            let next = state.steps.iter().filter_map(|step| step.look_at).min();
+            state.wakes_at = next;
+            state = match next {
+                None => self.cv.wait(state).unwrap_or_else(|p| p.into_inner()),
+                Some(at) => {
+                    let sleep = at.saturating_duration_since(Instant::now());
+                    self.cv
+                        .wait_timeout(state, sleep)
+                        .unwrap_or_else(|p| p.into_inner())
+                        .0
+                }
+            };
+        }
+    }
+
+    /// Stop `flag` once this thread has used `left`, unless [`Self::remove`] comes first.
+    fn add(&self, clock: ThreadClock, now: Duration, left: Duration, flag: &Arc<StepFlag>) -> u64 {
+        let look_at = Instant::now() + left;
+        let mut state = lock(&self.state);
+        let id = state.next_id;
+        state.next_id += 1;
+        state.steps.push(WatchedStep {
+            id,
+            clock,
+            stop_at: now + left,
+            look_at: Some(look_at),
+            flag: Arc::clone(flag),
+        });
+        // Most steps end long before their limit. The thread then wakes up once per limit at most,
+        // and not for each of them.
+        if state.wakes_at.is_none_or(|at| look_at < at) {
+            state.wakes_at = Some(look_at);
+            self.cv.notify_all();
+        }
+        id
+    }
+
+    fn remove(&self, id: u64) {
+        let mut state = lock(&self.state);
+        if let Some(at) = state.steps.iter().position(|step| step.id == id) {
+            state.steps.swap_remove(at);
+        }
+    }
+}
+
+// ============================================================================
+// Time of one commit
+// ============================================================================
+
+/// The time that the views of one commit have used. The fast path, the exact path and a second
+/// attempt share the limit of a view, or a step could take three times as long.
+#[derive(Default)]
+pub(crate) struct CommitSteps {
+    /// `Some` if the transaction replaces the limits of its views, with `None` for no limit.
+    limit: Option<Option<Duration>>,
+    used: Vec<(ViewId, Duration)>,
+}
+
+impl CommitSteps {
+    pub(crate) fn new(limit: Option<Option<Duration>>) -> Self {
+        Self {
+            limit,
+            used: Vec::new(),
+        }
+    }
+
+    /// The time of `view`, which has the limit `own`. A view without one is not measured either,
+    /// so it costs nothing.
+    pub(crate) fn timer(&self, view: ViewId, own: Option<&StepLimit>) -> StepTimer {
+        StepTimer {
+            watch: own.map(|own| StepWatch {
+                limit: self.limit.unwrap_or(Some(own.limit)),
+                watcher: Arc::clone(&own.watcher),
+            }),
+            used: self
+                .used
+                .iter()
+                .find(|(id, _)| *id == view)
+                .map_or(Duration::ZERO, |(_, used)| *used),
+        }
+    }
+
+    /// Keep the time for another attempt of this commit.
+    pub(crate) fn keep(&mut self, view: ViewId, timer: &StepTimer) {
+        if timer.watch.is_none() {
+            return;
+        }
+        match self.used.iter_mut().find(|(id, _)| *id == view) {
+            Some((_, used)) => *used = timer.used,
+            None => self.used.push((view, timer.used)),
+        }
+    }
+}
+
+struct StepWatch {
+    limit: Option<Duration>,
+    watcher: Arc<WatchShared>,
+}
+
+/// Measures and limits the work of one view in one commit.
+pub(crate) struct StepTimer {
+    watch: Option<StepWatch>,
+    used: Duration,
+}
+
+impl StepTimer {
+    /// Neither measures nor limits anything.
+    pub(crate) fn off() -> Self {
+        Self {
+            watch: None,
+            used: Duration::ZERO,
+        }
+    }
+
+    /// The limit, if it is used up.
+    pub(crate) fn exceeded(&self) -> Option<Duration> {
+        let limit = self.watch.as_ref()?.limit?;
+        (self.used >= limit).then_some(limit)
+    }
+
+    /// Run a part of the step that polls `flag`. The caller makes sure that nothing else polls the
+    /// flag meanwhile. If the time is used up, the part stops early or its result is not used, see
+    /// [`Self::exceeded`].
+    pub(crate) fn run<T>(&mut self, flag: &Arc<StepFlag>, part: impl FnOnce() -> T) -> T {
+        let Some(watch) = &self.watch else {
+            return part();
+        };
+        let Some((clock, start)) =
+            ThreadClock::current().and_then(|clock| Some((clock, clock.read()?)))
+        else {
+            return part();
+        };
+        let id = watch.limit.map(|limit| {
+            let left = limit.saturating_sub(self.used);
+            watch.watcher.add(clock, start, left, flag)
+        });
+        // Dropped on a panic as well.
+        let _running = Running {
+            clock,
+            start,
+            watched: id.map(|id| (&*watch.watcher, id)),
+            flag,
+            used: &mut self.used,
+        };
+        if watch.limit.is_some() {
+            stop::polling(&flag.polled, part)
+        } else {
+            part()
+        }
+    }
+
+    pub(crate) fn note_in(&self, control: &StepControl) {
+        if self.watch.is_some() && !self.used.is_zero() {
+            control.note_time(self.used);
+        }
+    }
+}
+
+struct Running<'a> {
+    clock: ThreadClock,
+    start: Duration,
+    watched: Option<(&'a WatchShared, u64)>,
+    flag: &'a StepFlag,
+    used: &'a mut Duration,
+}
+
+impl Drop for Running<'_> {
+    fn drop(&mut self) {
+        if let Some((watcher, id)) = self.watched {
+            watcher.remove(id);
+            self.flag.end_step();
+        }
+        if let Some(end) = self.clock.read() {
+            *self.used += end.saturating_sub(self.start);
+        }
+    }
+}
+
+#[cfg(all(test, any(target_os = "linux", target_os = "android")))]
+mod tests {
+    use super::*;
+
+    fn is_set(flag: &Arc<StepFlag>) -> bool {
+        flag.polled().load(Ordering::Acquire)
+    }
+
+    /// Use CPU time until `done`, or fail after 20 s.
+    fn work(mut done: impl FnMut() -> bool) {
+        let start = Instant::now();
+        while !done() {
+            assert!(start.elapsed() < Duration::from_secs(20));
+            std::hint::spin_loop();
+        }
+    }
+
+    fn limited(watcher: &StepWatcher, millis: u64) -> StepLimit {
+        StepLimit {
+            limit: Duration::from_millis(millis),
+            watcher: watcher.start().unwrap(),
+        }
+    }
+
+    #[test]
+    fn the_end_of_a_step_never_takes_back_a_drop() {
+        let control = StepControl::new(Arc::default());
+        control.exact().stop_step();
+        assert!(is_set(control.exact()) && !control.is_stopped_for_good());
+        control.exact().end_step();
+        assert!(!is_set(control.exact()));
+
+        let running = control.begin_fast();
+        control.exact().stop_step();
+        control.stop_for_good();
+        control.exact().end_step();
+        running.flag().end_step();
+        let late = control.begin_fast();
+        for flag in [control.exact(), running.flag(), late.flag()] {
+            assert!(is_set(flag));
+        }
+        assert!(control.is_stopped_for_good());
+        drop((running, late));
+        assert!(lock(&control.fast).is_empty());
+    }
+
+    #[test]
+    fn a_step_only_stops_itself_and_leaves_nothing_behind() {
+        let watcher = StepWatcher::default();
+        let control = StepControl::new(Arc::default());
+        let own = limited(&watcher, 20);
+        let (slow, quick) = (control.begin_fast(), control.begin_fast());
+        let mut timer = CommitSteps::default().timer(ViewId(1), Some(&own));
+        timer.run(slow.flag(), || {
+            work(|| is_set(slow.flag()));
+            // Loops that know no flag notice it as well.
+            assert!(matches!(stop::check(), Err(Error::Cancelled)));
+        });
+        assert_eq!(timer.exceeded(), Some(own.limit));
+        assert!(!is_set(quick.flag()) && !is_set(slow.flag()) && !control.is_stopped_for_good());
+        assert!(stop::check().is_ok());
+        let state = lock(&watcher.shared.state);
+        assert!(state.steps.is_empty());
+    }
+
+    #[test]
+    fn a_step_that_panics_is_no_longer_watched() {
+        let watcher = StepWatcher::default();
+        let control = StepControl::new(Arc::default());
+        let own = limited(&watcher, 5);
+        let mut timer = CommitSteps::default().timer(ViewId(1), Some(&own));
+        let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            timer.run(control.exact(), || {
+                work(|| is_set(control.exact()));
+                std::panic::resume_unwind(Box::new(()))
+            })
+        }));
+        assert!(unwound.is_err());
+        assert!(lock(&watcher.shared.state).steps.is_empty());
+        assert!(!is_set(control.exact()));
+    }
+
+    #[test]
+    fn waiting_uses_no_time_and_attempts_share_the_limit() {
+        let watcher = StepWatcher::default();
+        let control = StepControl::new(Arc::default());
+        let own = limited(&watcher, 60);
+        let mut steps = CommitSteps::default();
+        let flag = control.exact();
+
+        let mut first = steps.timer(ViewId(1), Some(&own));
+        first.run(flag, || std::thread::sleep(Duration::from_millis(200)));
+        assert_eq!(first.exceeded(), None);
+        assert!(first.used < Duration::from_millis(30), "{:?}", first.used);
+        first.run(flag, || {
+            let clock = ThreadClock::current().unwrap();
+            let start = clock.read().unwrap();
+            work(|| clock.read().unwrap() - start > Duration::from_millis(30));
+        });
+        assert_eq!(first.exceeded(), None);
+        steps.keep(ViewId(1), &first);
+
+        let mut second = steps.timer(ViewId(1), Some(&own));
+        assert_eq!(second.used, first.used);
+        let before = second.used;
+        second.run(flag, || work(|| is_set(flag)));
+        assert_eq!(second.exceeded(), Some(own.limit));
+        assert!(
+            second.used - before < Duration::from_millis(50),
+            "{:?}",
+            second.used
+        );
+        assert_eq!(steps.timer(ViewId(2), Some(&own)).used, Duration::ZERO);
+    }
+
+    #[test]
+    fn a_transaction_replaces_the_limits_of_views_that_have_one() {
+        let watcher = StepWatcher::default();
+        let own = limited(&watcher, 20);
+        let limit = |replaced, own: Option<&StepLimit>| {
+            let timer = CommitSteps::new(replaced).timer(ViewId(1), own);
+            timer.watch.map(|watch| watch.limit)
+        };
+        let other = Duration::from_secs(9);
+        assert_eq!(limit(None, Some(&own)), Some(Some(own.limit)));
+        assert_eq!(limit(Some(Some(other)), Some(&own)), Some(Some(other)));
+        assert_eq!(limit(Some(None), Some(&own)), Some(None));
+        assert_eq!(limit(Some(Some(other)), None), None);
+    }
+}

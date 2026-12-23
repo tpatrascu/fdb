@@ -8,12 +8,16 @@ description = "OLTP/HTAP storage engine with Arrow-native mutable PAX pages in a
 arrow-array = "60"
 arrow-arith = "60"
 arrow-buffer = "60"
+arrow-data = "60"
 arrow-ord = "60"
 arrow-schema = "60"
 arrow-select = "60"
 sqlparser = "0.64"
 getrandom = "0.4"
 stacker = "0.1"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 
 [lib]
 name = "fdb"
