@@ -628,20 +628,46 @@ fn a_right_can_change_while_the_source_waits() {
     waiting.snapshot("s", &scope, &mut |_| Ok(())).unwrap();
     let generation = waiting.slot_state("s").unwrap().unwrap().generation;
     waiting.complete_snapshot("s", generation).unwrap();
-    waiting.resume("s", generation).unwrap();
-    while waiting.next(Duration::ZERO).unwrap().is_some() {}
-    let (mut waiting, event) = std::thread::scope(|scope| {
-        let thread = scope.spawn(|| {
-            let event = waiting.next(Duration::from_secs(20));
-            (waiting, event)
+    // A change of rights is committed before it takes effect. Until `REVOKE` returns, the source may
+    // report this commit, but nothing later. That is rare, unless the source checks the rights too
+    // early. So it must stop without such a report in one of a few rounds.
+    let mut inserted = 0;
+    loop {
+        waiting.resume("s", generation).unwrap();
+        while waiting.next(Duration::ZERO).unwrap().is_some() {}
+        let (events, revoked) = std::thread::scope(|scope| {
+            let thread = scope.spawn(|| {
+                let mut reported = Vec::new();
+                loop {
+                    match waiting.next(Duration::from_secs(20)) {
+                        Ok(Some(SourceEvent::Progress { through_commit_ts })) => {
+                            reported.push(through_commit_ts);
+                        }
+                        event => break (reported, event),
+                    }
+                }
+            });
+            std::thread::sleep(Duration::from_millis(200));
+            source.sql("REVOKE SELECT ON items FROM app");
+            let revoked = source.latest_commit_ts();
+            let id = 9 + inserted;
+            source.sql(&format!("INSERT INTO items VALUES ({id}, 1, 1, 'new')"));
+            (thread.join().unwrap(), revoked)
         });
-        std::thread::sleep(Duration::from_millis(200));
-        source.sql("REVOKE SELECT ON items FROM app; INSERT INTO items VALUES (9, 1, 1, 'new')");
-        thread.join().unwrap()
-    });
-    assert_changed(event, "while waiting");
+        inserted += 1;
+        let (reported, event) = events;
+        assert_changed(event, "while waiting");
+        assert!(
+            reported.iter().all(|&commit| commit <= revoked),
+            "{reported:?} after {revoked}"
+        );
+        source.sql("GRANT SELECT ON items TO app WHERE space = 1");
+        if reported.is_empty() {
+            break;
+        }
+        assert!(inserted < 5, "it always reports the change of rights");
+    }
     // That event is lost. With the same right again, the slot sends it once more.
-    source.sql("GRANT SELECT ON items TO app WHERE space = 1");
     assert!(matches!(
         waiting.next(Duration::ZERO),
         Err(Error::SubscriptionInvalid(_))
@@ -653,7 +679,7 @@ fn a_right_can_change_while_the_source_waits() {
             rows += part.entries.len();
         }
     }
-    assert_eq!(rows, 1);
+    assert_eq!(rows, inserted);
 }
 
 /// Changes a right at one of the points between the calls of a source and the events of its
