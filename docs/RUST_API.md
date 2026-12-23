@@ -806,6 +806,9 @@ See [EXECUTION.md](EXECUTION.md) for the full push-pipeline lifecycle and spill 
 | `set_user` | `(&mut self, user: Option<&str>) -> Result<()>` | Run the following calls with the rights of a user, or without limits for `None`. See [below](#sessions-with-a-user). |
 | `user` | `(&self) -> Option<&str>` | The user that calls run as. |
 | `last_original_error` | `(&self) -> Option<Arc<Error>>` | The full error behind the last one that a call or stream with a user returned. |
+| `ingest_target` | `(&self, relation: &str) -> Result<IngestTarget>` | Like `Database::ingest_target`, but with a user only for [what it reads](#z-sets-of-a-user). |
+| `apply_zset` | `(&mut self, delta: &[IngestDelta]) -> Result<IngestCounts>` | Like `OwnedTransaction::apply_zset`, in the open transaction or in one of its own. With a user, checks every row. |
+| `check_zset` | `(&mut self, delta: &[IngestDelta]) -> Result<IngestCounts>` | The counts or the error of `apply_zset`, without writing. |
 | `set_setting` | `(&mut self, name: &str, value: Value) -> Result<()>` | Validate and set a session-scoped setting (`max_recursion_rounds`, `max_recursion_rows`, `random_seed`, `recursive_lazy_build_threshold`, `statement_memory_limit_bytes`, `worker_threads`). |
 | `setting` | `(&self, name: &str) -> Result<Value>` | Read the current typed `Value` of a session setting (including active `SET LOCAL` transaction overrides). |
 | `settings` | `(&self) -> &SessionSettings` | Borrow the full `SessionSettings` state for this session. |
@@ -835,11 +838,37 @@ if result.is_err() {
 session.set_user(None)?;
 ```
 
-- **The user belongs to each call, not to the transaction.** A host can begin a transaction, let a user read in it and commit it afterwards. The user also sees what the host changed in it, as far as its rights go.
+- **The user belongs to each call, not to the transaction.** A host can begin a transaction, let a user read and apply Z-sets in it and commit it afterwards. The user also sees what the host changed in it, as far as its rights go.
 - **An unknown user** fails with `UserNotFound` and the session keeps its user. If the user is dropped later, every further call fails, also after a new user got the same name.
 - **A change of rights applies to the next call.** Statements that a user prepared before and open streams then fail with `RightsChanged`. This also happens if the rights of another user changed. A prepared statement only runs for whoever prepared it.
-- **Only SQL is restricted.** Never let the app reach the `SqlSession` or the `Database` itself: `db`, `set_setting`, `last_exec_stats` and `SqlBatchStream::stats` work as before, and the counters include hidden rows.
+- **Only SQL and Z-sets are restricted.** Never let the app reach the `SqlSession` or the `Database` itself: `db`, `set_setting`, `last_exec_stats` and `SqlBatchStream::stats` work as before, and the counters include hidden rows.
 - **Time is not hidden.** How long a statement takes can depend on hidden rows.
+
+#### Z-sets of a user
+
+```rust
+// GRANT SELECT (space, id, title, done), UPDATE (done) ON tasks TO reports WHERE space = 1;
+session.set_user(Some("reports"))?;
+let target = session.ingest_target("tasks")?; // space, id, title, done
+// -1 (1, 7, 'Paint', FALSE)
+// +1 (1, 7, 'Paint', TRUE)
+let counts = session.apply_zset(&[IngestDelta { target, rows }])?;
+```
+
+For a user, a table or view behaves like a [view](#views-as-targets) that shows only the readable columns and rows. The target needs the `SELECT` right, and the readable columns must identify a row: the primary key, a unique index over `NOT NULL` columns, or every column.
+
+| Rows in the delta | Needs | Hidden columns |
+| --- | --- | --- |
+| Insertion only | `INSERT`. Columns without this right must hold their defaults. | Get their defaults |
+| Retraction and insertion with the same key | `UPDATE` for the columns that differ | Keep their values |
+| Retraction only | `DELETE` | |
+| Retraction and insertion with another key | `DELETE` and `INSERT` | **Get their defaults** |
+
+Old and new rows must meet the condition of the action and that of `SELECT`. If one row does not, nothing is written and the call fails with `AccessDenied`. The transaction remains usable.
+
+- **Hidden rows do not exist.** Retracting one is a `RowMissing` conflict without a `current` row. Inserting its key is a conflict too, so **a user can find out that a key is taken**. It cannot do so for keys that its rights would not let it insert.
+- **A target belongs to its user and the current rights.** For anybody else, also for the host, and after any `GRANT` or `REVOKE` it fails with `IngestTargetInvalid`. Resolve it again. A user cannot use a target from `Database::ingest_target` either.
+- **`check_zset` also accepts tables that a subscription owns.** A host can check a change of a user there and then make it at the source. It does not see what only fails while writing or committing, such as a `WriteConflict`.
 
 ### `SqlResult` variants ([sql/mod.rs](../src/sql/mod.rs))
 

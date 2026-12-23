@@ -166,6 +166,9 @@ user. Revoke a right between preparing and executing, and between two batches of
 
 ## 6. U4 — Z-sets
 
+**Done.** Differences from these steps and what U5 should know are in the
+[results](user_permissions_results.md#11-u4--z-sets-of-a-user).
+
 1. Add `src/rights/policy.rs`. A **write policy** says for one table which rows and columns
    a call may insert, update and delete, in terms of the table's own columns. It is built
    when the target is resolved.

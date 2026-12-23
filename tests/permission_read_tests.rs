@@ -492,6 +492,17 @@ fn every_method_of_a_session_runs_as_its_user() {
             check("execute_prepared_stream_with_token", count(stream));
         }
     }
+    // `permission_zset_tests.rs` has more about these.
+    let target = s.ingest_target("tasks").unwrap();
+    let columns = target.schema().fields().iter();
+    let columns: Vec<_> = columns.map(|c| c.name().as_str()).collect();
+    assert_eq!(columns, ["space", "id", "title", "done"]);
+    let error = s.ingest_target("members").unwrap_err().to_string();
+    assert!(error.contains("table 'members' not found"), "{error}");
+    let of_host = [db.delta("tasks", &[])];
+    for result in [s.check_zset(&of_host), s.apply_zset(&of_host)] {
+        assert!(matches!(result, Err(Error::IngestTargetInvalid(_))));
+    }
     // These are for the host and do not depend on the user.
     assert!(Arc::ptr_eq(s.db(), &db));
     s.set_setting("worker_threads", Value::Int64(1)).unwrap();

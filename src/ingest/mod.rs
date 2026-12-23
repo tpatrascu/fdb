@@ -3,7 +3,8 @@
 //! [`OwnedTransaction::apply_zset`] changes each target by exactly the given delta, or changes
 //! nothing. `apply.rs` folds and checks the input, finds all conflicts and then writes with the
 //! row operations every other writer uses. `locate.rs` finds the stored rows a delta retracts.
-//! `view.rs` turns the rows of a view into rows of its table.
+//! `view.rs` turns the rows of a view into rows of its table. It also applies the rights of a user,
+//! for whom every relation is such a view.
 //!
 //! [`IngestStream`] numbers the deltas of one application and applies each once. `positions.rs`
 //! stores the last number in the transaction that writes the rows.
@@ -52,7 +53,9 @@ use arrow_schema::SchemaRef;
 use crate::db::{Database, OwnedTransaction};
 use crate::error::{Error, Result};
 use crate::exec::ExecBatch;
+use crate::rights::{RightsStamp, WriteAccess};
 use crate::types::{IndexDef, IndexId, RowTuple, TableId, TableSchema};
+pub(crate) use apply::ApplyContext;
 use apply::TargetRows;
 use view::{ResolvedView, ViewTarget};
 
@@ -81,6 +84,10 @@ impl Default for IngestConfig {
 /// `ADD COLUMN`, a rename and a created or dropped index make it stale, for a view also a created
 /// or dropped trigger and a view that was dropped. Applying to a stale target fails with
 /// [`Error::IngestTargetInvalid`]. Resolve it again then.
+///
+/// A target from [`SqlSession::ingest_target`](crate::SqlSession::ingest_target) belongs to the
+/// user of the session. It contains only what this user reads, fails the same way for anybody else
+/// and becomes stale with every change of rights.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IngestTarget {
     relation: String,
@@ -102,6 +109,12 @@ impl IngestTarget {
     /// The columns that the rows of a delta must have.
     pub fn schema(&self) -> &SchemaRef {
         &self.schema
+    }
+
+    /// The user that the target belongs to.
+    fn stamp(&self) -> Option<RightsStamp> {
+        let right = self.view.as_ref()?.right.as_ref()?;
+        Some(right.stamp)
     }
 
     /// The current schema and indexes of the table, if they are still those the target was
@@ -161,7 +174,8 @@ pub enum ConflictKind {
     TooFewCopies,
     /// The primary key of an inserted row is taken.
     KeyExists,
-    /// The named unique index already contains the key of an inserted row.
+    /// The named unique index already contains the key of an inserted row. The name is empty if a
+    /// user must not know it.
     UniqueTaken(String),
 }
 
@@ -172,6 +186,9 @@ impl fmt::Display for ConflictKind {
             Self::RowMissing => write!(f, "a retracted row does not exist"),
             Self::TooFewCopies => write!(f, "fewer copies of a row exist than were retracted"),
             Self::KeyExists => write!(f, "the primary key of an inserted row is taken"),
+            Self::UniqueTaken(index) if index.is_empty() => {
+                write!(f, "a unique index contains the key of an inserted row")
+            }
             Self::UniqueTaken(index) => {
                 write!(
                     f,
@@ -204,21 +221,34 @@ impl Database {
     /// `NOT NULL` columns, or every column of the table. Fails with
     /// [`Error::IngestTargetInvalid`] and the reason otherwise.
     pub fn ingest_target(&self, relation: &str) -> Result<IngestTarget> {
+        match self.table_id(relation) {
+            Ok(table_id) => self.table_target(table_id),
+            Err(Error::TableNotFound(_)) => self.resolved_target(relation, None),
+            Err(err) => Err(err),
+        }
+    }
+
+    /// The same for a user, which sees the relation as a view of what it reads.
+    pub(crate) fn ingest_target_for(
+        &self,
+        relation: &str,
+        access: &WriteAccess,
+    ) -> Result<IngestTarget> {
+        self.resolved_target(relation, Some(access))
+    }
+
+    fn resolved_target(
+        &self,
+        relation: &str,
+        access: Option<&WriteAccess>,
+    ) -> Result<IngestTarget> {
+        let resolved = ViewTarget::resolve(self, relation, access)?;
         let ResolvedView {
             target,
             columns,
             table,
             indexes,
-        } = match self.table_id(relation) {
-            Ok(table_id) => return self.table_target(table_id),
-            Err(not_found @ Error::TableNotFound(_)) => {
-                let Some(resolved) = ViewTarget::resolve(self, relation)? else {
-                    return Err(not_found);
-                };
-                resolved
-            }
-            Err(err) => return Err(err),
-        };
+        } = resolved.ok_or_else(|| Error::TableNotFound(relation.into()))?;
         Ok(IngestTarget {
             relation: relation.into(),
             schema: columns,
@@ -293,14 +323,35 @@ impl OwnedTransaction {
     /// # Ok::<(), fdb::Error>(())
     /// ```
     pub fn apply_zset(&mut self, delta: &[IngestDelta]) -> Result<IngestCounts> {
-        self.ensure_active()?;
-        let delta: Vec<_> = delta
-            .iter()
-            .map(|delta| TargetRows {
-                target: &delta.target,
-                batches: std::slice::from_ref(&delta.rows),
-            })
-            .collect();
-        self.write_statement(|txn| apply::apply(txn, &delta))
+        let context = ApplyContext::host(self.db());
+        self.apply_zset_with(delta, context)
     }
+
+    /// The same with the rights of a user.
+    pub(crate) fn apply_zset_with(
+        &mut self,
+        delta: &[IngestDelta],
+        context: ApplyContext,
+    ) -> Result<IngestCounts> {
+        self.ensure_active()?;
+        self.write_statement(|txn| apply::apply(txn, &target_rows(delta), context))
+    }
+
+    /// What [`Self::apply_zset_with`] would return, without writing.
+    pub(crate) fn check_zset(
+        &self,
+        delta: &[IngestDelta],
+        context: ApplyContext,
+    ) -> Result<IngestCounts> {
+        self.ensure_active()?;
+        apply::check(self, &target_rows(delta), context)
+    }
+}
+
+fn target_rows(delta: &[IngestDelta]) -> Vec<TargetRows<'_>> {
+    let rows = delta.iter().map(|delta| TargetRows {
+        target: &delta.target,
+        batches: std::slice::from_ref(&delta.rows),
+    });
+    rows.collect()
 }

@@ -25,7 +25,7 @@ use crate::exec::spill::{MemoryManager, MemoryReservation};
 use crate::exec::telemetry::{ExecutionProgress, RecursionProgress};
 use crate::exec::{AtomicExecutionStats, ExecutionConfig, ExecutionStats};
 use crate::ingest::RelationId;
-use crate::rights::{Caller, UserErrors};
+use crate::rights::{Caller, RightsStamp, UserErrors};
 use crate::sql::SqlResult;
 use crate::sql::binder::RelationCatalog;
 use crate::sql::binder::{
@@ -38,7 +38,7 @@ use crate::sql::planner::PhysicalPlan;
 use crate::sql::settings::{SessionExecSettings, SessionSettings, SettingKey};
 use crate::sql::types::{ColumnMeta, coerce_value, format_value, row_id_comparison_pivot};
 use crate::sql::views::{create_dbsp_materialized_view, view_columns};
-use crate::types::{DataType, IndexId, RowId, TableId, TableSchema, UserId, Value, ViewId};
+use crate::types::{DataType, IndexId, RowId, TableId, TableSchema, Value, ViewId};
 
 #[derive(Default)]
 struct CancelState {
@@ -2168,13 +2168,6 @@ impl PreparedStamps {
             _ => Ok(()),
         }
     }
-}
-
-/// The user that a statement was prepared for, and the version of the rights it was bound with.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct RightsStamp {
-    pub user: UserId,
-    pub version: u64,
 }
 
 /// Re-check a prepared statement's catalog stamps against the live catalog.

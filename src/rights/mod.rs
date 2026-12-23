@@ -1,16 +1,19 @@
 //! Users and what they may do.
 //!
 //! All users and rights are in one immutable [`Rights`], which every change replaces. `store.rs`
-//! loads and changes them, `condition.rs` checks the row conditions.
+//! loads and changes them, `condition.rs` checks the row conditions, and `policy.rs` decides which
+//! rows a user may write.
 
 mod condition;
 mod errors;
+mod policy;
 mod store;
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-pub(crate) use errors::UserErrors;
+pub(crate) use errors::{Call, UserErrors};
+pub(crate) use policy::{WriteAccess, WritePolicies, WritePolicy, row_condition};
 pub(crate) use store::RightsStore;
 pub use store::{TABLE_NAME, describe_row};
 
@@ -70,6 +73,25 @@ pub(crate) struct Right {
     pub(crate) condition: Option<Condition>,
     /// Why the right grants nothing, if something is wrong with it.
     pub(crate) problem: Option<String>,
+}
+
+impl Right {
+    /// Whether the right covers the column at `position` of the relation.
+    fn has_column(&self, position: usize) -> bool {
+        self.columns.as_ref().is_none_or(|columns| {
+            u32::try_from(position).is_ok_and(|p| columns.binary_search(&p).is_ok())
+        })
+    }
+
+    /// The bound condition. The right covers the rows for which it is `TRUE`.
+    fn condition(&self) -> Result<Option<Arc<MirExpr>>> {
+        let bound = |condition: &Condition| {
+            // A right whose condition was not bound has a problem and grants nothing.
+            let expr = condition.expr.clone();
+            expr.ok_or_else(|| Error::InvalidSchema("a condition is not bound".into()))
+        };
+        self.condition.as_ref().map(bound).transpose()
+    }
 }
 
 /// Only rows for which the condition is `TRUE` may be used.
@@ -164,6 +186,13 @@ pub(crate) struct Caller<'a> {
     pub(crate) rights: &'a Rights,
 }
 
+/// The user that something was made for, and the version of the rights it was made with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct RightsStamp {
+    pub(crate) user: UserId,
+    pub(crate) version: u64,
+}
+
 /// What a user reads of one relation (UP-9).
 pub(crate) struct ReadAccess {
     pub(crate) relation: RelationId,
@@ -173,26 +202,29 @@ pub(crate) struct ReadAccess {
 
 impl ReadAccess {
     pub(crate) fn shows_column(&self, position: usize) -> bool {
-        let columns = self.right.as_ref().and_then(|right| right.columns.as_ref());
-        columns.is_none_or(|columns| {
-            u32::try_from(position).is_ok_and(|p| columns.binary_search(&p).is_ok())
-        })
+        let right = self.right.as_ref();
+        right.is_none_or(|right| right.has_column(position))
     }
 
     /// The rows for which this is `TRUE` are readable.
     pub(crate) fn condition(&self) -> Result<Option<Arc<MirExpr>>> {
         let right = self.right.as_ref();
-        let Some(condition) = right.and_then(|right| right.condition.as_ref()) else {
-            return Ok(None);
-        };
-        // A right whose condition was not bound has a problem and grants nothing.
-        let expr = condition.expr.clone();
-        let expr = expr.ok_or_else(|| Error::InvalidSchema("a condition is not bound".into()))?;
-        Ok(Some(expr))
+        Ok(right.map(|right| right.condition()).transpose()?.flatten())
+    }
+
+    pub(crate) fn right(&self) -> Option<&Right> {
+        self.right.as_deref()
     }
 }
 
 impl Caller<'_> {
+    pub(crate) fn stamp(&self) -> RightsStamp {
+        RightsStamp {
+            user: self.user,
+            version: self.rights.version,
+        }
+    }
+
     /// How the user reads the permanent relation `name`. A hidden relation fails like a missing
     /// one.
     pub(crate) fn read(&self, db: &Database, name: &str) -> Result<ReadAccess> {

@@ -4,6 +4,9 @@
 //! single rows. [`translate`] turns the rows of a delta into rows of the table, which are then
 //! checked and written like those of any table. The stored contents of a materialized view are
 //! never read: the snapshot of the transaction decides what the view contains.
+//!
+//! What a user may read of a table or view is one more view on top of it. [`translate`] then also
+//! checks each row against the rights of the user, before anything tells whether its key is taken.
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
@@ -22,14 +25,14 @@ use crate::exec::batch::rows_to_record_batch;
 use crate::exec::vec_expr::VecExpr;
 use crate::exec::{ExecBatch, MemoryReservation};
 use crate::index::key::encode_row_key_prefix;
+use crate::rights::{Action, RightsStamp, WriteAccess, WritePolicy};
 use crate::sql::binder::{ViewChain, ViewIdentity, resolve_view_chain};
 use crate::types::{
     ColumnDef, DataType, IndexDef, IndexId, TableSchema, Value, row_bytes, same_values,
 };
 
-/// What a view shows for a row of its table: a row, or the name of the view whose filter
-/// excludes it.
-type Image<'v> = std::result::Result<Vec<Value>, &'v str>;
+/// What a view shows for a row of its table: a row, or the level whose filter excludes it.
+type Image<'v> = std::result::Result<Vec<Value>, &'v Level>;
 
 /// A resolved view, ready to translate rows.
 #[derive(Debug)]
@@ -43,13 +46,20 @@ pub(super) struct ViewTarget {
     /// The table column each output shows unchanged. Without a key, this covers all of them.
     bare: Vec<Option<usize>>,
     key: Option<ViewKey>,
+    /// Set if the target belongs to a user. The last level is then what the user reads.
+    pub(super) right: Option<TargetRight>,
+}
+
+#[derive(Debug)]
+pub(super) struct TargetRight {
+    pub(super) stamp: RightsStamp,
+    pub(super) policy: Arc<WritePolicy>,
 }
 
 /// A unique index that identifies the stored row behind a row of the view.
 #[derive(Debug)]
 struct ViewKey {
     index_id: IndexId,
-    index_name: String,
     /// The outputs that show the columns of the index, in its order.
     outputs: Vec<usize>,
 }
@@ -57,20 +67,22 @@ struct ViewKey {
 #[derive(Debug)]
 struct Level {
     name: String,
-    identity: ViewIdentity,
+    /// `None` for the right of a user.
+    identity: Option<ViewIdentity>,
     filter: Option<VecExpr>,
     outputs: Vec<(VecExpr, DataType)>,
     columns: SchemaRef,
 }
 
-/// Targets are equal if they were resolved from the same views.
+/// Targets are equal if they were resolved from the same views, for the same user and rights.
 impl PartialEq for ViewTarget {
     fn eq(&self, other: &Self) -> bool {
-        let identities = |target: &Self| -> Vec<ViewIdentity> {
+        let identities = |target: &Self| -> Vec<Option<ViewIdentity>> {
             let levels = target.levels.iter();
             levels.map(|level| level.identity.clone()).collect()
         };
-        identities(self) == identities(other)
+        let stamp = |target: &Self| target.right.as_ref().map(|right| right.stamp);
+        identities(self) == identities(other) && stamp(self) == stamp(other)
     }
 }
 
@@ -85,10 +97,15 @@ pub(super) struct ResolvedView {
 }
 
 impl ViewTarget {
-    /// `None` if there is no view `name`.
-    pub(super) fn resolve(db: &Database, name: &str) -> Result<Option<ResolvedView>> {
-        let chain = crate::stack::preparing(db.memory_manager(), || resolve_view_chain(db, name))
-            .map_err(|err| match err {
+    /// `None` if there is no view `name`. With `access`, `name` can also be a table.
+    pub(super) fn resolve(
+        db: &Database,
+        name: &str,
+        access: Option<&WriteAccess>,
+    ) -> Result<Option<ResolvedView>> {
+        let resolve = || resolve_view_chain(db, name, access);
+        let chain = crate::stack::preparing(db.memory_manager(), resolve);
+        let chain = chain.map_err(|err| match err {
             Error::SqlPlan(reason) => Error::IngestTargetInvalid(reason),
             err => err,
         })?;
@@ -98,6 +115,7 @@ impl ViewTarget {
             levels,
             writable,
             bare,
+            policy,
         }) = chain
         else {
             return Ok(None);
@@ -106,8 +124,13 @@ impl ViewTarget {
         let key = find_key(&table, &indexes, &bare);
         if key.is_none() && !(0..table.columns.len()).all(|column| bare.contains(&Some(column))) {
             return Err(Error::IngestTargetInvalid(format!(
-                "view '{name}' does not identify the rows of table '{0}': it must show the \
-                 primary key, a unique index over NOT NULL columns, or every column of '{0}'",
+                "{} '{name}' does not identify the rows of table '{1}': it must show the \
+                 primary key, a unique index over NOT NULL columns, or every column of '{1}'",
+                if access.is_some() {
+                    "what the user reads of"
+                } else {
+                    "view"
+                },
                 table.name
             )));
         }
@@ -156,6 +179,10 @@ impl ViewTarget {
                 writable,
                 bare,
                 key,
+                right: access.zip(policy).map(|(access, policy)| TargetRight {
+                    stamp: access.stamp,
+                    policy: Arc::new(policy),
+                }),
             },
             columns: Arc::new(ArrowSchema::new(shown)),
             table,
@@ -166,7 +193,11 @@ impl ViewTarget {
     /// Fail if a view of the chain is not the one the target was resolved from.
     pub(super) fn check(&self, db: &Database) -> Result<()> {
         for level in &self.levels {
-            let change = match &level.identity {
+            // The rights are compared with those of the call, see `apply.rs`.
+            let Some(identity) = &level.identity else {
+                continue;
+            };
+            let change = match identity {
                 ViewIdentity::Ordinary { id, generations } => match db.trigger_generations(*id) {
                     Some(now) if now == *generations => continue,
                     Some(_) => "has other triggers",
@@ -194,7 +225,7 @@ impl ViewTarget {
         let stamps: Vec<_> = self
             .levels
             .iter()
-            .filter_map(|level| match &level.identity {
+            .filter_map(|level| match level.identity.as_ref()? {
                 ViewIdentity::Ordinary { .. } => None,
                 ViewIdentity::Materialized {
                     name,
@@ -213,6 +244,16 @@ impl ViewTarget {
         self.key.is_some()
     }
 
+    pub(super) fn shows_index(&self, index: &IndexDef) -> bool {
+        let mut columns = index.column_indices.iter();
+        columns.all(|column| self.bare.contains(&Some(*column)))
+    }
+
+    /// Whether the target is a table itself, as a user sees it.
+    pub(super) fn is_table(&self) -> bool {
+        self.levels.iter().all(|level| level.identity.is_none())
+    }
+
     /// What the view shows for rows of the table. Uses the evaluator of the circuits, so that
     /// computed values are the same bit by bit, and like them evaluates no output for a row that
     /// a filter excludes.
@@ -228,7 +269,7 @@ impl ViewTarget {
                 kept.retain(|&image| {
                     let passes = passes.next().expect("a value for each row");
                     if !passes {
-                        images[image] = Err(&level.name);
+                        images[image] = Err(level);
                     }
                     passes
                 });
@@ -278,7 +319,6 @@ fn find_key(table: &TableSchema, indexes: &[IndexDef], bare: &[Option<usize>]) -
         };
         Some(ViewKey {
             index_id: index.index_id,
-            index_name: index.name.clone(),
             outputs: index
                 .column_indices
                 .iter()
@@ -296,7 +336,8 @@ fn find_key(table: &TableSchema, indexes: &[IndexDef], bare: &[Option<usize>]) -
 /// Replace the rows of the view in `table` by rows of the table, and find the retracted ones.
 ///
 /// A retraction and an insertion with the same key belong to one stored row: the insertion keeps
-/// the columns that the view does not show. Any other inserted row gets their defaults.
+/// the columns that the view does not show. Any other inserted row gets their defaults. For the
+/// rights of a user, the first is an update.
 pub(super) fn translate(
     txn: &OwnedTransaction,
     table: &mut TableDelta,
@@ -311,6 +352,11 @@ pub(super) fn translate(
     // Insertions that belong to a conflicting retraction. One edit is reported once.
     let mut skipped = vec![false; new.len()];
     let mut located = Located::default();
+    let policy = view.right.as_ref().map(|right| right.policy.as_ref());
+    #[cfg(test)]
+    let policy = policy.filter(|_| !tests::UNCHECKED.get());
+    // Missing rights are reported before anything is read.
+    let require = |action| policy.map_or(Ok(()), |policy| policy.check_granted(action));
 
     if let Some(key) = &view.key {
         let mut new_keys = HashMap::with_capacity(new.len());
@@ -318,10 +364,7 @@ pub(super) fn translate(
             let contents = encode_row_key_prefix(row, &key.outputs);
             memory.try_grow(ENTRY_BYTES + contents.capacity())?;
             if new_keys.insert(contents, position).is_some() {
-                return Err(table.rejected(format!(
-                    "two inserted rows have the same key in unique index '{}'",
-                    key.index_name
-                )));
+                return Err(table.duplicate_key(key.index_id));
             }
         }
         let mut old_keys: BTreeMap<Vec<u8>, Vec<usize>> = BTreeMap::new();
@@ -329,6 +372,15 @@ pub(super) fn translate(
             let contents = encode_row_key_prefix(row, &key.outputs);
             memory.try_grow(ENTRY_BYTES + contents.capacity())?;
             old_keys.entry(contents).or_default().push(position);
+        }
+        for contents in old_keys.keys() {
+            require(match new_keys.contains_key(contents) {
+                true => Action::Update,
+                false => Action::Delete,
+            })?;
+        }
+        if new_keys.keys().any(|key| !old_keys.contains_key(key)) {
+            require(Action::Insert)?;
         }
         let mut old_keys = old_keys.into_iter();
         loop {
@@ -375,6 +427,8 @@ pub(super) fn translate(
                     (Some(_), Some((row_id, row, _))) => {
                         if let Some(inserted) = inserted {
                             changes[inserted] = Some(table.old.len());
+                        } else if let Some(policy) = policy {
+                            policy.check_delete(&row)?;
                         }
                         located.rows.push((table.old.len(), row_id));
                         table.old.push((row, 1));
@@ -389,6 +443,12 @@ pub(super) fn translate(
             }
         }
     } else {
+        if !old.is_empty() {
+            require(Action::Delete)?;
+        }
+        if !new.is_empty() {
+            require(Action::Insert)?;
+        }
         // Every column is shown, so the row of the view contains the whole stored row.
         for chunk in old.chunks(CHUNK_ROWS) {
             let mut stored = Vec::with_capacity(chunk.len());
@@ -411,6 +471,11 @@ pub(super) fn translate(
             }
         }
         located = locate(txn, table, conflicts, memory)?;
+        if let Some(policy) = policy {
+            for (position, _) in &located.rows {
+                policy.check_delete(&table.old[*position].0)?;
+            }
+        }
     }
 
     let defaults: Vec<Value> = (table.schema.columns.iter())
@@ -428,9 +493,10 @@ pub(super) fn translate(
                 None => defaults.clone(),
             };
             overlay(&mut whole, row, &view.writable);
-            table.schema.validate_row(&whole)?;
-            memory.try_grow(ENTRY_BYTES + row_bytes(&whole))?;
-            pushed.push((row, *copies));
+            let valid = table.schema.validate_row(&whole);
+            valid.map_err(|err| invalid(table, &view, err))?;
+            memory.try_grow(2 * ENTRY_BYTES + row_bytes(&whole))?;
+            pushed.push((row, *copies, *change));
             rows.push(whole);
         }
         if rows.is_empty() {
@@ -439,15 +505,46 @@ pub(super) fn translate(
         let images = view
             .images(&rows)
             .map_err(|err| failed(table, err, "an inserted"))?;
-        for ((expected, _), image) in pushed.iter().zip(images) {
-            check_image(table, expected, image)?;
+        for ((expected, _, change), image) in pushed.iter().zip(images) {
+            let action = match change {
+                Some(_) => Action::Update,
+                None => Action::Insert,
+            };
+            check_image(table, action, expected, image)?;
         }
-        let rows = rows.into_iter().zip(pushed);
-        table
-            .new
-            .extend(rows.map(|(row, (_, copies))| (row, copies)));
+        for (row, (_, copies, change)) in rows.into_iter().zip(pushed) {
+            match (policy, change) {
+                (Some(policy), Some(old)) => policy.check_update(&table.old[old].0, &row)?,
+                (Some(policy), None) => policy.check_insert(&table.schema, &row)?,
+                (None, _) => {}
+            }
+            if let Some(old) = change {
+                table.pairs.insert(old, table.new.len());
+            }
+            table.new.push((row, copies));
+        }
     }
     Ok(located)
+}
+
+/// The error for an inserted row that the table cannot store. A user only learns about columns of
+/// the target.
+fn invalid(table: &TableDelta, view: &ViewTarget, err: Error) -> Error {
+    let Some(right) = &view.right else {
+        return err;
+    };
+    let Error::NotNullViolation { column } = &err else {
+        return err;
+    };
+    let columns = &table.schema.columns;
+    let shown = (view.writable.iter())
+        .position(|written| written.is_some_and(|written| columns[written].name == *column));
+    match shown {
+        Some(shown) => Error::NotNullViolation {
+            column: table.shown_columns.field(shown).name().clone(),
+        },
+        None => right.policy.denied(Action::Insert),
+    }
 }
 
 /// The error for a row whose image cannot be computed. Leaves out the cause, which could contain a
@@ -471,11 +568,21 @@ fn overlay(whole: &mut [Value], row: &[Value], columns: &[Option<usize>]) {
 }
 
 /// Fail unless the view will show the inserted row as it was pushed.
-fn check_image(table: &TableDelta, pushed: &[Value], image: Image<'_>) -> Result<()> {
-    let image = image.map_err(|view| {
-        table.rejected(format!(
-            "the filter of view '{view}' excludes an inserted row"
-        ))
+fn check_image(
+    table: &TableDelta,
+    action: Action,
+    pushed: &[Value],
+    image: Image<'_>,
+) -> Result<()> {
+    let image = image.map_err(|level| match table.policy() {
+        // The user could not read its own row.
+        Some(policy) if level.identity.is_none() => policy.denied(action),
+        // The view can be a hidden one below the target.
+        Some(_) => table.rejected("the filter of a view excludes an inserted row"),
+        None => table.rejected(format!(
+            "the filter of view '{}' excludes an inserted row",
+            level.name
+        )),
     })?;
     let differs = (0..image.len()).find(|&c| !same_values(&image[c..=c], &pushed[c..=c]));
     match differs {
@@ -484,5 +591,88 @@ fn check_image(table: &TableDelta, pushed: &[Value], image: Image<'_>) -> Result
             "read-only column '{}' of an inserted row does not have the value the view computes",
             table.shown_columns.field(column).name()
         ))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+
+    use super::*;
+    use crate::SqlSession;
+    use crate::ingest::{IngestCounts, IngestDelta};
+
+    thread_local! {
+        /// Let [`translate`] pass rows without comparing them with the rights.
+        pub(super) static UNCHECKED: Cell<bool> = const { Cell::new(false) };
+    }
+
+    /// The transaction has to refuse what the first check misses, and in the next call as well.
+    #[test]
+    fn a_session_hands_the_rights_to_the_transaction() {
+        let dir = std::env::temp_dir().join(format!("fdb_unchecked_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let db = Arc::new(Database::open(&dir, crate::DbConfig::default()).unwrap());
+        let mut session = SqlSession::new(Arc::clone(&db));
+        session
+            .execute_batch(
+                "CREATE TABLE t (id BIGINT PRIMARY KEY, a BIGINT, code BIGINT);
+                 CREATE UNIQUE INDEX t_code ON t (code);
+                 CREATE MATERIALIZED VIEW m AS SELECT id AS i, a AS x, code AS c FROM t;
+                 INSERT INTO t VALUES (1, 1, 1), (2, 2, 2);
+                 CREATE USER u;
+                 GRANT SELECT, INSERT (id), UPDATE (a), DELETE ON t TO u WHERE id <> 2;
+                 GRANT SELECT, INSERT (i), UPDATE (x), DELETE ON m TO u;
+                 GRANT UPDATE (x), DELETE ON m TO u WHERE i <> 2",
+            )
+            .unwrap();
+        let row = |id, a, code: Option<i64>| {
+            vec![
+                Value::Int64(id),
+                Value::Int64(a),
+                code.map_or(Value::Null, Value::Int64),
+            ]
+        };
+        let new = row(3, 1, None);
+        let old = row(1, 1, Some(1));
+        let forbidden = [
+            ("INSERT", vec![(new, 1)]),
+            // Once in place, and once with another unique key.
+            ("UPDATE", vec![(old.clone(), -1), (row(1, 1, None), 1)]),
+            ("UPDATE", vec![(old.clone(), -1), (row(1, 5, Some(9)), 1)]),
+        ];
+        let hidden = [("DELETE", vec![(row(2, 2, Some(2)), -1)])];
+        session.set_user(Some("u")).unwrap();
+        for relation in ["t", "m"] {
+            // The table hides the second row from the user, so only the view gets this far.
+            let more = if relation == "m" { &hidden[..] } else { &[] };
+            for (action, rows) in forbidden.iter().chain(more) {
+                let target = session.ingest_target(relation).unwrap();
+                let (values, weights): (Vec<_>, Vec<i64>) = rows.iter().cloned().unzip();
+                let batch = rows_to_record_batch(target.schema(), &values).unwrap();
+                let rows = ExecBatch::with_weights(batch, weights.into()).unwrap();
+                let delta = [IngestDelta { target, rows }];
+                let denied = |result: Result<IngestCounts>| match result {
+                    Err(Error::AccessDenied { action: found, .. }) => assert_eq!(found, *action),
+                    other => panic!("{relation} {action}: {other:?}"),
+                };
+                denied(session.apply_zset(&delta));
+                UNCHECKED.set(true);
+                let passed = session.check_zset(&delta);
+                let result = session.apply_zset(&delta);
+                UNCHECKED.set(false);
+                passed.unwrap();
+                denied(result);
+            }
+        }
+        session.set_user(None).unwrap();
+        let rows = session.execute("SELECT * FROM t WHERE a = id AND code = id");
+        let crate::SqlResult::Query { rows, .. } = rows.unwrap() else {
+            unreachable!();
+        };
+        assert_eq!(rows.len(), 2);
+        drop(session);
+        drop(db);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

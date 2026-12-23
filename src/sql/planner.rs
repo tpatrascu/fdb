@@ -28,7 +28,7 @@ use crate::exec::vec_expr::VecExpr;
 use crate::page::meta::{
     OrdinaryViewEntry, RequestedStorage, TriggerEvent, ViewOptions, ViewRefreshMode, ViewTrigger,
 };
-use crate::rights::RightsStatement;
+use crate::rights::{RightsStamp, RightsStatement};
 use crate::sql::binder::{
     AggKind, BoundAlterDatabaseCdc, BoundConflictTarget, BoundDelete, BoundInsert,
     BoundInsertSource, BoundMerge, BoundOnConflict, BoundQuery, BoundRelation,
@@ -36,7 +36,6 @@ use crate::sql::binder::{
     BoundUpdate, BoundViewRoute, BoundViewWrite, CteId, ExplainMode, JoinKind, TriggerStamp,
     ViewCheck,
 };
-use crate::sql::executor::RightsStamp;
 use crate::sql::expr::{BinaryOp, BoundExpr, combine_conjuncts, split_conjuncts};
 use crate::sql::ir::lower::lower_query;
 use crate::sql::ir::{

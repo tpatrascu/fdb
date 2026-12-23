@@ -7,13 +7,33 @@ use crate::db::Database;
 use crate::error::{Error, Result};
 use crate::types::{TxnId, UserId};
 
+/// What failed. It decides which texts can only name what the user knows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Call {
+    Statement,
+    /// The statement was bound and contains the definition of an ordinary view. That names hidden
+    /// relations, and its expressions see hidden rows, so an error may quote a value from one.
+    StatementWithViews,
+    /// `src/ingest/` words the errors about a delta for what the user sees of the target. Anything
+    /// else can come from a view or from the table below it.
+    Zset,
+}
+
+impl Call {
+    pub(crate) fn statement(reads_views: bool) -> Self {
+        if reads_views {
+            Self::StatementWithViews
+        } else {
+            Self::Statement
+        }
+    }
+}
+
 /// What decides how much of an error a user may see.
 struct ErrorScope<'a> {
     db: &'a Database,
     caller: Caller<'a>,
-    /// The statement was bound and contains the definition of an ordinary view. That names hidden
-    /// relations, and its expressions see hidden rows, so an error may quote a value from one.
-    reads_views: bool,
+    call: Call,
 }
 
 impl ErrorScope<'_> {
@@ -23,6 +43,8 @@ impl ErrorScope<'_> {
     /// [`Error::Withheld`]: the host still finds the original in
     /// [`SqlSession::last_original_error`](crate::sql::SqlSession::last_original_error).
     fn for_user(&self, error: &Error) -> Error {
+        let plain = self.call == Call::Statement;
+        let zset = self.call == Call::Zset;
         match error {
             // These name only what the statement itself names, or limits that the host chose.
             Error::SqlParse(message) => Error::SqlParse(message.clone()),
@@ -53,29 +75,23 @@ impl ErrorScope<'_> {
             Error::Withheld => Error::Withheld,
 
             // Outside of views, these are about names in the statement and rows of the user.
-            Error::TableNotFound(name) if !self.reads_views => Error::TableNotFound(name.clone()),
-            Error::TableAlreadyExists(name) if !self.reads_views => {
-                Error::TableAlreadyExists(name.clone())
-            }
-            Error::IndexNotFound(name) if !self.reads_views => Error::IndexNotFound(name.clone()),
-            Error::IndexAlreadyExists(name) if !self.reads_views => {
-                Error::IndexAlreadyExists(name.clone())
-            }
-            Error::SqlPlan(message) if !self.reads_views => Error::SqlPlan(message.clone()),
-            Error::SqlExec(message) if !self.reads_views => Error::SqlExec(message.clone()),
-            Error::Arrow(error) if !self.reads_views => Error::SqlExec(error.to_string()),
-            Error::DuplicateRecursiveKey { cte, round } if !self.reads_views => {
-                Error::DuplicateRecursiveKey {
-                    cte: cte.clone(),
-                    round: *round,
-                }
-            }
+            Error::TableNotFound(name) if plain => Error::TableNotFound(name.clone()),
+            Error::TableAlreadyExists(name) if plain => Error::TableAlreadyExists(name.clone()),
+            Error::IndexNotFound(name) if plain => Error::IndexNotFound(name.clone()),
+            Error::IndexAlreadyExists(name) if plain => Error::IndexAlreadyExists(name.clone()),
+            Error::SqlPlan(message) if plain => Error::SqlPlan(message.clone()),
+            Error::SqlExec(message) if plain => Error::SqlExec(message.clone()),
+            Error::Arrow(error) if plain => Error::SqlExec(error.to_string()),
+            Error::DuplicateRecursiveKey { cte, round } if plain => Error::DuplicateRecursiveKey {
+                cte: cte.clone(),
+                round: *round,
+            },
             Error::RecursionLimitExceeded {
                 cte,
                 kind,
                 count,
                 limit,
-            } if !self.reads_views => Error::RecursionLimitExceeded {
+            } if plain => Error::RecursionLimitExceeded {
                 cte: cte.clone(),
                 kind: *kind,
                 count: *count,
@@ -119,10 +135,30 @@ impl ErrorScope<'_> {
             },
             Error::UniqueViolation { index, table } => self.unique_violation(index, table),
 
-            // The column may be hidden, and nothing here says which table it belongs to. U4 and U6
-            // decide while they check the row.
+            Error::NotNullViolation { column } if zset => Error::NotNullViolation {
+                column: column.clone(),
+            },
+            Error::IngestRejected { relation, reason } if zset => Error::IngestRejected {
+                relation: relation.clone(),
+                reason: reason.clone(),
+            },
+            // The timestamp counts the commits of everybody.
+            Error::IngestConflict { total, rows, .. } if zset => Error::IngestConflict {
+                read_ts: 0,
+                total: *total,
+                rows: rows.clone(),
+            },
+            // The reason can name the table below a view.
+            Error::IngestTargetInvalid(_) => Error::IngestTargetInvalid(
+                "deltas cannot be applied to the relation with these rights, or something that it \
+                 depends on was changed since the target was resolved"
+                    .into(),
+            ),
+
+            // The column may be hidden, and nothing here says which table it belongs to. U6 decides
+            // while it checks the row.
             Error::NotNullViolation { .. } | Error::TypeMismatch { .. } => Error::Withheld,
-            // Can name anything, or show how much hidden data there is. U4 to U7 let through what
+            // Can name anything, or show how much hidden data there is. U5 to U7 let through what
             // their statements need.
             Error::TransactionsActive(_)
             | Error::ViewNotIncremental(_)
@@ -132,7 +168,6 @@ impl ErrorScope<'_> {
             | Error::ReplicatedTableReadOnly { .. }
             | Error::IngestConflict { .. }
             | Error::IngestRejected { .. }
-            | Error::IngestTargetInvalid(_)
             | Error::IngestSequence { .. }
             | Error::IngestStreamFenced(_)
             | Error::IngestFrameCorrupt(_)
@@ -193,8 +228,7 @@ pub(crate) struct UserErrors {
     pub(crate) user: UserId,
     /// Shared by the session and its streams.
     pub(crate) last: Arc<Mutex<Option<Arc<Error>>>>,
-    /// See [`ErrorScope::reads_views`].
-    pub(crate) reads_views: bool,
+    pub(crate) call: Call,
 }
 
 impl UserErrors {
@@ -209,7 +243,7 @@ impl UserErrors {
             let scope = ErrorScope {
                 db,
                 caller,
-                reads_views: self.reads_views,
+                call: self.call,
             };
             let shown = scope.for_user(&error);
             *self.last.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(error));
@@ -231,6 +265,8 @@ mod tests {
         Kept,
         /// Like `Kept`, but withheld if the statement contains the definition of a view.
         KeptOutsideViews,
+        /// The user sees it if a delta caused it, except for a timestamp. Otherwise withheld.
+        KeptForZsets,
         /// The same error without names, numbers and texts.
         Cleaned,
         Withheld,
@@ -318,7 +354,7 @@ mod tests {
         Error::InvalidSchema(_) => Withheld, Error::InvalidSchema(secret());
         Error::TypeMismatch { .. } => Withheld,
             Error::TypeMismatch { column: secret(), expected: "a", actual: "b" };
-        Error::NotNullViolation { .. } => Withheld, Error::NotNullViolation { column: secret() };
+        Error::NotNullViolation { .. } => KeptForZsets, Error::NotNullViolation { column: secret() };
         Error::TableNotFound(_) => KeptOutsideViews, Error::TableNotFound(secret());
         Error::TableIdNotFound(_) => Withheld, Error::TableIdNotFound(TableId(NUMBER as _));
         Error::TableAlreadyExists(_) => KeptOutsideViews, Error::TableAlreadyExists(secret());
@@ -372,7 +408,7 @@ mod tests {
         Error::CdcConsumerRaced { .. } => Cleaned, Error::CdcConsumerRaced { txn: TxnId(NUMBER) };
         Error::LateEvent { .. } => Withheld,
             Error::LateEvent { table: TableId(NUMBER as _), column: 1, event: 2, floor: 3 };
-        Error::IngestConflict { .. } => Withheld,
+        Error::IngestConflict { .. } => KeptForZsets,
             Error::IngestConflict {
                 read_ts: NUMBER,
                 total: 1,
@@ -383,9 +419,9 @@ mod tests {
                     current: None,
                 }],
             };
-        Error::IngestRejected { .. } => Withheld,
+        Error::IngestRejected { .. } => KeptForZsets,
             Error::IngestRejected { relation: secret(), reason: secret() };
-        Error::IngestTargetInvalid(_) => Withheld, Error::IngestTargetInvalid(secret());
+        Error::IngestTargetInvalid(_) => Cleaned, Error::IngestTargetInvalid(secret());
         Error::IngestSequence { .. } => Withheld,
             Error::IngestSequence { expected: NUMBER, got: NUMBER };
         Error::IngestStreamFenced(_) => Withheld, Error::IngestStreamFenced(secret());
@@ -415,17 +451,13 @@ mod tests {
     }
 
     /// What the user `u` sees of `error`.
-    fn shown(db: &Database, error: &Error, reads_views: bool) -> Error {
+    fn shown(db: &Database, error: &Error, call: Call) -> Error {
         let rights = db.rights().current();
         let caller = Caller {
             user: rights.user("u").unwrap(),
             rights: &rights,
         };
-        let scope = ErrorScope {
-            db,
-            caller,
-            reads_views,
-        };
+        let scope = ErrorScope { db, caller, call };
         scope.for_user(error)
     }
 
@@ -435,25 +467,31 @@ mod tests {
         db.change_rights(&["CREATE USER u"]).unwrap();
         for (name, treatment, error) in examples() {
             let original = error.to_string();
-            for reads_views in [false, true] {
-                let shown = shown(&db, &error, reads_views);
+            for call in [Call::Statement, Call::StatementWithViews, Call::Zset] {
+                let shown = shown(&db, &error, call);
                 let text = shown.to_string();
                 let same = std::mem::discriminant(&shown) == std::mem::discriminant(&error);
                 let withheld = matches!(shown, Error::Withheld);
                 match treatment {
                     Kept => assert!(same && text == original, "{name}: {text}"),
-                    KeptOutsideViews if !reads_views => {
+                    KeptOutsideViews if call == Call::Statement => {
                         assert!(same && text == original, "{name}: {text}");
+                    }
+                    KeptForZsets if call == Call::Zset => {
+                        assert!(same && !text.contains("4711"), "{name}: {text}");
+                        continue;
                     }
                     Cleaned => {
                         assert!(
-                            !withheld || (reads_views && name.contains("Arrow")),
+                            !withheld || (call != Call::Statement && name.contains("Arrow")),
                             "{name}"
                         );
                     }
-                    KeptOutsideViews | Withheld => assert!(withheld, "{name}: {text}"),
+                    KeptOutsideViews | KeptForZsets | Withheld => {
+                        assert!(withheld, "{name}: {text}")
+                    }
                 }
-                if treatment != KeptOutsideViews || reads_views {
+                if treatment != KeptOutsideViews || call != Call::Statement {
                     let details = format!("{text} {shown:?}");
                     assert!(!details.contains("secret"), "{name}: {details}");
                     assert!(!details.contains("4711"), "{name}: {details}");
@@ -476,7 +514,12 @@ mod tests {
             .unwrap();
         let text = |index: &str| {
             let (index, table) = (index.into(), "t".into());
-            shown(&db, &Error::UniqueViolation { index, table }, false).to_string()
+            shown(
+                &db,
+                &Error::UniqueViolation { index, table },
+                Call::Statement,
+            )
+            .to_string()
         };
         assert_eq!(text("by_a"), Error::Withheld.to_string());
         db.change_rights(&["GRANT INSERT ON t TO u"]).unwrap();

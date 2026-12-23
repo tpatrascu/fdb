@@ -243,6 +243,11 @@ With a user, `bind_table_factor_query` asks `RelationCatalog::read_access` befor
 - **Plans belong to a user and a version of the rights** (`PreparedStatement::rights`). A stream compares the version before every batch.
 - **Errors pass through one function** without a wildcard, in [`rights/errors.rs`](../src/rights/errors.rs). What may name something hidden becomes `Error::Withheld`.
 
+SQL of users cannot write yet. [Z-sets](RUST_API.md#z-sets-of-a-user) can, and their rows are checked twice against the same `WritePolicy` ([`rights/policy.rs`](../src/rights/policy.rs)):
+
+- **While planning,** in [`ingest/view.rs`](../src/ingest/view.rs), before the first write and before anything tells whether a key is taken. For this, `resolve_view_chain` adds the right as the highest level of the chain of views.
+- **In `TxnState`,** which does not rely on the first check. While a call with policies runs, `insert`, `update`, `delete` and `replace` check each row before they change it. **A table without a policy is refused.** `OwnedTransaction::with_policies` removes them at the end, also after an error or a panic.
+
 ### Structural and Semantic Validation (`src/sql/ir/validate.rs`)
 
 [`validate(graph, allow_apply)`](../src/sql/ir/validate.rs) enforces five invariants and runs after **every** individual optimizer sub-pass by default (`OptimizeConfig::validate_each_pass = true`):

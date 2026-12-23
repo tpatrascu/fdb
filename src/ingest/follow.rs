@@ -24,7 +24,7 @@ use std::time::{Duration, Instant, SystemTime};
 use arrow_array::{RecordBatch, RecordBatchOptions};
 use arrow_schema::{Field, Schema};
 
-use super::apply::{TargetRows, apply};
+use super::apply::{ApplyContext, TargetRows, apply};
 use super::frame::{CommitPart, FrameEntry};
 use super::positions::{Position, PositionValue, SUBSCRIPTION_PREFIX};
 use super::retry::{Retry, is_temporary};
@@ -932,7 +932,8 @@ fn write_changes(
         .iter()
         .map(|(target, batches)| TargetRows { target, batches })
         .collect();
-    txn.write_statement(|txn| apply(txn, &delta))
+    let context = ApplyContext::host(txn.db());
+    txn.write_statement(|txn| apply(txn, &delta, context))
 }
 
 /// `rows` with the column names of `target`. Rows from frames do not have the real ones.

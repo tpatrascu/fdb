@@ -22,10 +22,11 @@ use crate::db::{Database, OwnedTransaction};
 use crate::dbsp::usage::ViewUses;
 use crate::error::{Error, Result};
 use crate::exec::ExecutionStats;
-use crate::rights::{Caller, Rights, UserErrors};
+use crate::ingest::{ApplyContext, IngestCounts, IngestDelta, IngestTarget};
+use crate::rights::{Call, Caller, Rights, UserErrors};
 pub use crate::sql::executor::{CancelToken, ReadOnlyGuard, SqlBatchStream};
 use crate::sql::executor::{
-    PreparedStamps, RightsStamp, execute_session_plan, execute_session_stream, validate_stamps,
+    PreparedStamps, execute_session_plan, execute_session_stream, validate_stamps,
 };
 use crate::sql::planner::{NameStamp, PhysicalPlan, PreparedStatement, plan_statement_with_mode};
 pub use crate::sql::settings::{SessionSettings, SettingKey};
@@ -103,6 +104,11 @@ impl SqlSession {
         self.active_txn.is_some()
     }
 
+    #[cfg(test)]
+    pub(crate) fn active_txn_mut(&mut self) -> Option<&mut OwnedTransaction> {
+        self.active_txn.as_mut()
+    }
+
     /// Run all following calls with the rights of this [user](Database::change_rights). `None` lifts
     /// every restriction.
     ///
@@ -146,18 +152,18 @@ impl SqlSession {
         Ok(Some((user.id, rights)))
     }
 
-    fn errors(&self, reads_views: bool) -> Option<UserErrors> {
+    fn errors(&self, call: Call) -> Option<UserErrors> {
         self.user.as_ref().map(|user| UserErrors {
             user: user.id,
             last: Arc::clone(&self.last_original_error),
-            reads_views,
+            call,
         })
     }
 
     /// What a public method returns: an error that a user may see. Every method that runs or
-    /// prepares SQL ends here.
-    fn returned<T>(&self, result: Result<T>, reads_views: bool) -> Result<T> {
-        match self.errors(reads_views) {
+    /// prepares SQL or applies a delta ends here.
+    fn returned<T>(&self, result: Result<T>, call: Call) -> Result<T> {
+        match self.errors(call) {
             Some(errors) if result.is_err() => errors.convert(&self.db, result),
             _ => result,
         }
@@ -238,7 +244,7 @@ impl SqlSession {
         let stmts = self
             .rights()
             .and_then(|_| crate::sql::binder::parse_sql_statements(sql));
-        let stmts = self.returned(stmts, false)?;
+        let stmts = self.returned(stmts, Call::Statement)?;
         let mut results = Vec::with_capacity(stmts.len());
         for s in stmts {
             results.push(self.execute(&s)?);
@@ -269,7 +275,7 @@ impl SqlSession {
     fn prepare_mode(&self, sql: &str, optimize: bool) -> Result<PreparedStatement> {
         let reads_views = Cell::new(false);
         let statement = self.prepare_inner(sql, optimize, &reads_views);
-        self.returned(statement, reads_views.get())
+        self.returned(statement, Call::statement(reads_views.get()))
     }
 
     /// The temporary tables that a statement can name. Users have none.
@@ -325,7 +331,7 @@ impl SqlSession {
             statement.session_id = Some(self.session_id);
         }
         statement.database = Some(Arc::downgrade(&self.db));
-        statement.rights = caller.map(rights_stamp);
+        statement.rights = caller.map(|caller| caller.stamp());
         statement.plan_settings_stamp = self.settings.plan_settings_stamp();
         Ok(statement)
     }
@@ -359,7 +365,7 @@ impl SqlSession {
         caller: Option<Caller<'_>>,
     ) -> Result<()> {
         // First, because the plan may contain what somebody else must not see.
-        if stmt.rights != caller.map(rights_stamp) {
+        if stmt.rights != caller.map(|caller| caller.stamp()) {
             return Err(Error::RightsChanged("the prepared statement".into()));
         }
         if stmt
@@ -459,7 +465,7 @@ impl SqlSession {
         params: &[Value],
     ) -> Result<SqlResult> {
         let result = self.execute_prepared_inner(stmt, params);
-        self.returned(result, stmt.reads_ordinary_views())
+        self.returned(result, Call::statement(stmt.reads_ordinary_views()))
     }
 
     fn execute_prepared_inner(
@@ -538,7 +544,7 @@ impl SqlSession {
         cancel: CancelToken,
     ) -> Result<SqlBatchStream<'_>> {
         let stream = self.open_stream(stmt, params, cancel);
-        self.returned(stream, stmt.reads_ordinary_views())
+        self.returned(stream, Call::statement(stmt.reads_ordinary_views()))
     }
 
     fn open_stream(
@@ -570,7 +576,7 @@ impl SqlSession {
         match stream {
             Ok(mut stream) => {
                 stream.view_uses = uses;
-                stream.user = self.errors(stmt.reads_ordinary_views());
+                stream.user = self.errors(Call::statement(stmt.reads_ordinary_views()));
                 Ok(stream)
             }
             Err(err) => {
@@ -578,6 +584,86 @@ impl SqlSession {
                 Err(err)
             }
         }
+    }
+
+    /// Resolve a permanent table or a view as a target for [`Self::apply_zset`].
+    ///
+    /// Without a user, this is [`Database::ingest_target`]. A user needs the `SELECT` right, and
+    /// the target has only the columns and rows that it reads. They must include the primary key, or
+    /// all columns of a unique index over `NOT NULL` columns, or else every column.
+    ///
+    /// The target belongs to the user. After a change of rights, resolve it again.
+    pub fn ingest_target(&self, relation: &str) -> Result<IngestTarget> {
+        // Until the rights are checked, an error can only be about the relation itself.
+        let call = Cell::new(Call::Statement);
+        let resolve = || {
+            let Some(rights) = self.rights()? else {
+                return self.db.ingest_target(relation);
+            };
+            let access = caller(&rights).write(&self.db, relation)?;
+            call.set(Call::Zset);
+            self.db.ingest_target_for(relation, &access)
+        };
+        self.returned(resolve(), call.get())
+    }
+
+    /// [`OwnedTransaction::apply_zset`] in the open transaction of the session, or in one of its
+    /// own.
+    ///
+    /// With a user, all targets must come from [`Self::ingest_target`] with the same user and
+    /// rights, otherwise the call fails with [`Error::IngestTargetInvalid`]. Every row is checked:
+    /// - A new row needs `INSERT`. Columns without this right must hold their defaults.
+    /// - A retraction and an insertion with the same key need `UPDATE` for the columns that differ.
+    ///   With another key, or if the target has none, they need `DELETE` and `INSERT`.
+    /// - Old and new rows must meet the conditions of the action and of `SELECT`.
+    ///
+    /// If one row is not allowed, nothing is written and the call fails with
+    /// [`Error::AccessDenied`].
+    pub fn apply_zset(&mut self, delta: &[IngestDelta]) -> Result<IngestCounts> {
+        let result = self.apply_zset_inner(delta);
+        self.returned(result, Call::Zset)
+    }
+
+    fn apply_zset_inner(&mut self, delta: &[IngestDelta]) -> Result<IngestCounts> {
+        let context = self.apply_context()?;
+        if let Some(txn) = &mut self.active_txn {
+            return txn.apply_zset_with(delta, context);
+        }
+        let mut txn = self.db.begin_owned_txn();
+        let counts = txn.apply_zset_with(delta, context)?;
+        txn.commit()?;
+        Ok(counts)
+    }
+
+    /// Everything that [`Self::apply_zset`] checks, with the same counts or errors, but without
+    /// writing. Also accepts tables that a [subscription](crate::Subscription) owns, for a host that
+    /// then makes the change at their source.
+    ///
+    /// It does not notice what only fails while writing or committing, such as a conflict with a
+    /// transaction that is still open.
+    pub fn check_zset(&mut self, delta: &[IngestDelta]) -> Result<IngestCounts> {
+        let result = self.check_zset_inner(delta);
+        self.returned(result, Call::Zset)
+    }
+
+    fn check_zset_inner(&self, delta: &[IngestDelta]) -> Result<IngestCounts> {
+        let context = self.apply_context()?;
+        if let Some(txn) = &self.active_txn {
+            return txn.check_zset(delta, context);
+        }
+        let txn = self.db.begin_owned_txn();
+        let counts = txn.check_zset(delta, context);
+        txn.finish_readonly()?;
+        counts
+    }
+
+    fn apply_context(&self) -> Result<ApplyContext> {
+        let rights = self.rights()?;
+        let base = &self.db.config().exec;
+        Ok(ApplyContext {
+            caller: rights.as_ref().map(|rights| caller(rights).stamp()),
+            memory: (self.settings).effective_memory_manager(self.db.memory_manager(), base),
+        })
     }
 
     fn use_views(&self, stmt: &PreparedStatement) -> Result<ViewUses> {
@@ -593,13 +679,6 @@ fn caller((user, rights): &(UserId, Arc<Rights>)) -> Caller<'_> {
     Caller {
         user: *user,
         rights,
-    }
-}
-
-fn rights_stamp(caller: Caller<'_>) -> RightsStamp {
-    RightsStamp {
-        user: caller.user,
-        version: caller.rights.version,
     }
 }
 

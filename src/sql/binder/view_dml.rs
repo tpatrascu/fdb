@@ -5,12 +5,14 @@
 //! rewrite composes expressions down to base columns, so it keeps the table's index paths.
 //!
 //! [`resolve_view_chain`] classifies materialized views the same way, for Z-set deltas. SQL
-//! statements cannot write to them.
+//! statements cannot write to them. For a user, its right to the relation is one more view on top.
 use super::trigger::{bind_stored_trigger, nullable_columns, reject_default};
 use super::*;
 use crate::db::TriggerGenerations;
 use crate::dbsp::view::MaterializedView;
+use crate::ingest::RelationId;
 use crate::page::meta::{TriggerEvent, ViewCheckOption};
+use crate::rights::{WriteAccess, WritePolicy, row_condition};
 use crate::sql::expr::combine_conjuncts;
 
 /// What the binder has to know about a view reference that it expanded.
@@ -268,6 +270,27 @@ impl ViewMapping {
         })
     }
 
+    /// The table `name` itself, without any view.
+    fn of_table(db: &Database, name: &str) -> Result<Self> {
+        let relation = bind_relation(db, name, None, 0)?;
+        let BoundSource::Table(table_id) = relation.source else {
+            return Err(changed(name));
+        };
+        let schema = db.table_schema(table_id)?;
+        if relation.schema_version != Some(schema.version) {
+            return Err(changed(name));
+        }
+        let columns: Vec<_> = (0..relation.user_col_count).map(Some).collect();
+        Ok(Self {
+            levels: Vec::new(),
+            writable: columns.clone(),
+            bare: columns,
+            visible_columns: relation.user_col_count,
+            relation,
+            schema,
+        })
+    }
+
     /// Fail if a view below the named one has a trigger for `event`. An automatic write would
     /// pass it by.
     fn reject_lower_trigger(&self, event: TriggerEvent) -> Result<()> {
@@ -384,21 +407,25 @@ fn changed(name: &str) -> Error {
 
 /// A chain of views that Z-set deltas can be written through, see [`crate::ingest`].
 pub(crate) struct ViewChain {
-    /// The columns of the named view.
+    /// The columns of the highest level.
     pub columns: Vec<ColumnMeta>,
     /// The table at the bottom.
     pub table: TableSchema,
-    /// From the view that reads the table up to the named one.
+    /// From the view that reads the table up to the named one. For a user, its right to read the
+    /// named relation follows.
     pub levels: Vec<ViewChainLevel>,
     /// The table column each output writes, unless it is read-only.
     pub writable: Vec<Option<usize>>,
     /// The table column each output shows unchanged.
     pub bare: Vec<Option<usize>>,
+    /// What the user may write to the table.
+    pub policy: Option<WritePolicy>,
 }
 
 pub(crate) struct ViewChainLevel {
     pub name: String,
-    pub identity: ViewIdentity,
+    /// `None` for the right of a user.
+    pub identity: Option<ViewIdentity>,
     /// Over the columns of the level below.
     pub filter: Option<BoundExpr>,
     /// Each has the type of its column, see [`typed`].
@@ -420,11 +447,31 @@ pub(crate) enum ViewIdentity {
 
 /// Classify the ordinary or materialized view `name`. `None` if there is no such view.
 ///
+/// With `access`, the relation is the one that a user names, which can also be a table. The chain
+/// then only shows what the user reads.
+///
 /// Fails with [`Error::SqlPlan`] if deltas cannot be written through it.
-pub(crate) fn resolve_view_chain(db: &Database, name: &str) -> Result<Option<ViewChain>> {
+pub(crate) fn resolve_view_chain(
+    db: &Database,
+    name: &str,
+    access: Option<&WriteAccess>,
+) -> Result<Option<ViewChain>> {
     let mapping;
-    let columns;
-    if let Some(id) = db.ordinary_view_id(name) {
+    let mut columns;
+    let relation;
+    if access.is_some()
+        && let Ok(id) = db.table_id(name)
+    {
+        mapping = ViewMapping::of_table(db, name)?;
+        if mapping.schema.table_id != id {
+            return Err(changed(name));
+        }
+        relation = RelationId::Table(id);
+        columns = (mapping.schema.columns.iter())
+            .map(|c| ColumnMeta::new(c.name.clone(), c.data_type, c.nullable))
+            .collect();
+    } else if let Some(id) = db.ordinary_view_id(name) {
+        relation = RelationId::View(id);
         let (entry, generations) = db.ordinary_view_state(id).ok_or_else(|| changed(name))?;
         let query = expand_view(db, &entry, false, &mut 0, &mut ViewExpansion::default())?;
         let plain = query.expanded_view.is_some_and(|view| view.plain);
@@ -434,6 +481,7 @@ pub(crate) fn resolve_view_chain(db: &Database, name: &str) -> Result<Option<Vie
         let (query, plain) = bind_materialized(db, &view)?;
         mapping = ViewMapping::walk(db, ViewLevel::materialized(&view), &query, plain)?;
         columns = view_columns(&view);
+        relation = RelationId::View(view.view_id());
     } else {
         return Ok(None);
     }
@@ -448,7 +496,41 @@ pub(crate) fn resolve_view_chain(db: &Database, name: &str) -> Result<Option<Vie
         }
     }
 
-    let mut levels = Vec::with_capacity(mapping.levels.len());
+    let mut policy = None;
+    let mut right = None;
+    // The outputs of the named relation that the chain shows.
+    let mut shown: Vec<usize> = (0..columns.len()).collect();
+    if let Some(access) = access {
+        // The name was looked up twice.
+        if access.read.relation != relation {
+            return Err(changed(name));
+        }
+        shown.retain(|&column| access.read.shows_column(column));
+        let filter = row_condition(access.read.right(), &columns)?;
+        policy = Some(WritePolicy::new(
+            name,
+            access,
+            &columns,
+            &mapping.writable,
+            mapping.visible(filter.clone())?,
+            &mapping.schema,
+            |condition| mapping.compose(condition, 0),
+        )?);
+        let output = |&index: &usize| BoundExpr::ColumnRef {
+            index,
+            name: columns[index].name.clone(),
+            data_type: columns[index].data_type,
+        };
+        right = Some(ViewChainLevel {
+            name: name.into(),
+            identity: None,
+            filter,
+            outputs: shown.iter().map(output).collect(),
+        });
+        columns = shown.iter().map(|&c| columns[c].clone()).collect();
+    }
+
+    let mut levels = Vec::with_capacity(mapping.levels.len() + 1);
     let mut width = mapping.visible_columns;
     for level in mapping.levels.into_iter().rev() {
         let mut in_range = true;
@@ -465,7 +547,7 @@ pub(crate) fn resolve_view_chain(db: &Database, name: &str) -> Result<Option<Vie
         }
         width = level.outputs.len();
         levels.push(ViewChainLevel {
-            identity: match level.registration_id {
+            identity: Some(match level.registration_id {
                 Some(registration_id) => ViewIdentity::Materialized {
                     name: level.name.clone(),
                     registration_id,
@@ -474,18 +556,20 @@ pub(crate) fn resolve_view_chain(db: &Database, name: &str) -> Result<Option<Vie
                     id: level.id,
                     generations: level.generations,
                 },
-            },
+            }),
             name: level.name,
             filter: level.filter,
             outputs: level.outputs,
         });
     }
+    levels.extend(right);
     Ok(Some(ViewChain {
         columns,
         table: mapping.schema,
         levels,
-        writable: mapping.writable,
-        bare: mapping.bare,
+        writable: shown.iter().map(|&c| mapping.writable[c]).collect(),
+        bare: shown.iter().map(|&c| mapping.bare[c]).collect(),
+        policy,
     }))
 }
 

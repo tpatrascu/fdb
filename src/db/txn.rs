@@ -1,5 +1,6 @@
 use super::*;
 use crate::cdc::log::RecordingPolicy;
+use crate::rights::{WritePolicies, WritePolicy};
 use arrow_array::cast::AsArray;
 use arrow_array::types::UInt64Type;
 
@@ -203,6 +204,9 @@ pub(super) struct TxnState {
     /// Set if the applier of this subscription runs the transaction. Its commit does not wait for
     /// a WAL sync, also if `sync_on_commit` is set.
     pub(super) applier: Option<SubscriptionId>,
+    /// Set while a call with a user writes. Then every row is checked, and a table without a policy
+    /// is refused (UP-13).
+    policies: Option<Arc<WritePolicies>>,
 }
 
 impl TxnState {
@@ -222,7 +226,32 @@ impl TxnState {
             delta_bytes: 0,
             abort_only: false,
             applier: None,
+            policies: None,
         }
+    }
+
+    /// What the user of the current call may do with a table. `None` without a user.
+    fn policy(&self, table_id: TableId) -> Result<Option<Arc<WritePolicy>>> {
+        let Some(policies) = &self.policies else {
+            return Ok(None);
+        };
+        let policy = policies.get(&table_id).cloned();
+        // The table may be hidden, so the error does not name it.
+        policy.map(Some).ok_or_else(|| Error::AccessDenied {
+            action: "a write to another table".into(),
+            relation: None,
+        })
+    }
+
+    /// The row as this transaction sees it before a user changes it.
+    fn row_to_check(
+        &self,
+        db: &RowStorage<'_>,
+        table_id: TableId,
+        row_id: RowId,
+    ) -> Result<Option<Vec<Value>>> {
+        let row = self.get_projected(db, table_id, row_id, None)?;
+        Ok(row.map(|row| row.values))
     }
 
     /// Buffer one logical Z-set delta row for `table_id`, or record that it was deliberately
@@ -357,6 +386,20 @@ impl TxnState {
         table_id: TableId,
         values: Vec<Value>,
     ) -> Result<RowId> {
+        if let Some(policy) = self.policy(table_id)? {
+            let schema = db.writable_table(table_id, self)?.schema_snapshot();
+            schema.validate_row(&values)?;
+            policy.check_insert(&schema, &values)?;
+        }
+        self.insert_checked(db, table_id, values)
+    }
+
+    fn insert_checked(
+        &mut self,
+        db: &RowStorage<'_>,
+        table_id: TableId,
+        values: Vec<Value>,
+    ) -> Result<RowId> {
         self.ensure_active()?;
         let _checkpoint = db
             .temp
@@ -454,6 +497,28 @@ impl TxnState {
     }
 
     fn update(
+        &mut self,
+        db: &RowStorage<'_>,
+        table_id: TableId,
+        row_id: RowId,
+        updates: &[(usize, Value)],
+    ) -> Result<bool> {
+        if let Some(policy) = self.policy(table_id)? {
+            let Some(old) = self.row_to_check(db, table_id, row_id)? else {
+                return Ok(false);
+            };
+            let mut new = old.clone();
+            for (column, value) in updates {
+                *new.get_mut(*column).ok_or_else(|| {
+                    Error::InvalidSchema(format!("column index {column} out of bounds"))
+                })? = value.clone();
+            }
+            policy.check_update(&old, &new)?;
+        }
+        self.update_checked(db, table_id, row_id, updates)
+    }
+
+    fn update_checked(
         &mut self,
         db: &RowStorage<'_>,
         table_id: TableId,
@@ -571,10 +636,55 @@ impl TxnState {
         Ok(true)
     }
 
+    fn delete(&mut self, db: &RowStorage<'_>, table_id: TableId, row_id: RowId) -> Result<bool> {
+        if let Some(policy) = self.policy(table_id)? {
+            let Some(old) = self.row_to_check(db, table_id, row_id)? else {
+                return Ok(false);
+            };
+            policy.check_delete(&old)?;
+        }
+        self.delete_checked(db, table_id, row_id)
+    }
+
+    /// Replace each row by the values next to it. First deletes all of them, so that they can
+    /// exchange the values of a unique index. For the rights of a user, each is an update.
+    ///
+    /// Returns the ID of a row that does not exist, if there is one. The rows before it can be gone
+    /// then.
+    fn replace(
+        &mut self,
+        db: &RowStorage<'_>,
+        table_id: TableId,
+        rows: Vec<(RowId, Vec<Value>)>,
+    ) -> Result<Option<RowId>> {
+        if let Some(policy) = self.policy(table_id)? {
+            for (row_id, new) in &rows {
+                let Some(old) = self.row_to_check(db, table_id, *row_id)? else {
+                    return Ok(Some(*row_id));
+                };
+                policy.check_update(&old, new)?;
+            }
+        }
+        for (row_id, _) in &rows {
+            if !self.delete_checked(db, table_id, *row_id)? {
+                return Ok(Some(*row_id));
+            }
+        }
+        for (_, new) in rows {
+            self.insert_checked(db, table_id, new)?;
+        }
+        Ok(None)
+    }
+
     /// Marks the row's version deleted without clearing its slot, so the row's indexed
     /// prefixes are unchanged and no `index_maintenance_lock` is needed (see the invariant on
     /// `btree::row_has_live_key`).
-    fn delete(&mut self, db: &RowStorage<'_>, table_id: TableId, row_id: RowId) -> Result<bool> {
+    fn delete_checked(
+        &mut self,
+        db: &RowStorage<'_>,
+        table_id: TableId,
+        row_id: RowId,
+    ) -> Result<bool> {
         self.ensure_active()?;
         let _checkpoint = db
             .temp
@@ -1350,6 +1460,42 @@ impl OwnedTransaction {
     pub(crate) fn temp_ddl(&mut self) -> (&mut TempTxnJournal, &Snapshot) {
         let t = self.temp.as_mut().expect("session temp store attached");
         (&mut t.ddl, &t.state.snapshot)
+    }
+
+    /// Replace rows of a permanent table by others, see [`TxnState::replace`].
+    pub(crate) fn replace(
+        &mut self,
+        table_id: TableId,
+        rows: Vec<(RowId, Vec<Value>)>,
+    ) -> Result<Option<RowId>> {
+        let storage = RowStorage::new(&self.db, None);
+        self.inner.replace(&storage, table_id, rows)
+    }
+
+    /// Run `write` with only what `policies` allow, or without limits for `None`. The limits end
+    /// with this call, also after an error or a panic.
+    pub(crate) fn with_policies<T>(
+        &mut self,
+        policies: Option<Arc<WritePolicies>>,
+        write: impl FnOnce(&mut Self) -> Result<T>,
+    ) -> Result<T> {
+        struct Limited<'a>(&'a mut OwnedTransaction);
+        impl Limited<'_> {
+            fn set(&mut self, policies: Option<Arc<WritePolicies>>) {
+                if let Some(temp) = &mut self.0.temp {
+                    temp.state.policies = policies.clone();
+                }
+                self.0.inner.policies = policies;
+            }
+        }
+        impl Drop for Limited<'_> {
+            fn drop(&mut self) {
+                self.set(None);
+            }
+        }
+        let mut limited = Limited(self);
+        limited.set(policies);
+        write(&mut *limited.0)
     }
 
     pub(crate) fn ensure_active(&self) -> Result<()> {

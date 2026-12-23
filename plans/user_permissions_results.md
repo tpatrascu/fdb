@@ -304,3 +304,87 @@ Three removals go unnoticed:
 - **Time and counters.** How long a statement takes can depend on hidden rows. `last_exec_stats` and `SqlBatchStream::stats` include them, and are for the host only.
 - **Any change of rights ends the statements of all users.** The version counts for all of them. `execute` can fail with `RightsChanged` too, if the rights change between planning and running, and does not try again by itself.
 - **The planner keeps some boundaries that cost time,** see [U1](#2-u1--measurements). U3 did not measure this again.
+
+## 11. U4 — Z-sets of a user
+
+| Step | Place |
+| --- | --- |
+| Write policy | [`rights/policy.rs`](../src/rights/policy.rs) |
+| Checks in the transaction | `TxnState::policy`, `insert`, `update`, `delete` and `replace` in [`db/txn.rs`](../src/db/txn.rs). `OwnedTransaction::with_policies` sets and removes the policies |
+| The right as the highest view | `resolve_view_chain` in [`binder/view_dml.rs`](../src/sql/binder/view_dml.rs) |
+| Checks before the first write | `translate` in [`ingest/view.rs`](../src/ingest/view.rs) |
+| Planning and writing apart | `plan` and `Planned::write` in [`ingest/apply.rs`](../src/ingest/apply.rs) |
+| `ingest_target`, `apply_zset`, `check_zset` | [`sql/mod.rs`](../src/sql/mod.rs) |
+| Errors | `Call` in [`rights/errors.rs`](../src/rights/errors.rs) |
+
+### Differences from the plan
+
+- **The right is a level of `ViewChain`, not of `ViewMapping`.** Z-sets only need the chain. For a user, a table is a chain without views, so tables and views share all code.
+- **Rows are checked before their keys are looked up.** Otherwise a user could find out whether a key exists that its condition does not let it insert (§13).
+- **An update that changes another unique column stays an update.** ZI-8 deletes and inserts such a row, because two rows can exchange their values. That would need the `DELETE` and `INSERT` rights. The new `TxnState::replace` checks the row as an `UPDATE` and then does the same as before.
+- **`TxnState` returns no old rows.** It reads and checks the old row itself, before it writes. A refused row therefore changes nothing and leaves the transaction usable.
+- **`check_zset` returns the counts of the plan,** and so does `apply_zset`. They were counted while writing before.
+- **Errors about a delta are not withheld,** as `src/ingest/` words them for the target. They name no hidden view, table, column or index. `IngestConflict` has the timestamp 0, because it counts the commits of everybody. `IngestTargetInvalid` always has the same text for a user.
+- **A target of a user does not work for the host either.** It contains only what the user reads.
+
+### What U5 should know
+
+- **A target holds its rights until the version changes.** Revoking them while a call runs does not stop this call, only the next one.
+- **`Caller::write` treats the creator as somebody without limits,** as `Rights::access` does. Its policies have no conditions then, but still name the only table that a call may write.
+- **`WritePolicy` works for SQL too** (U6). Triggers are not covered: Z-sets do not run them, and a view with an `INSTEAD OF` trigger cannot be a target.
+- **`TxnState::insert` with policies is for permanent tables.** Temporary tables of the host are refused like any table without a policy.
+
+## 12. U4 — Checks
+
+| Check | Result |
+| --- | --- |
+| `cargo fmt --all -- --check` | Passed |
+| `cargo clippy --locked --all-targets` | No warnings |
+| `cargo test --locked --all-targets`, 46 binaries, four at a time next to a release build | 1,557 passed, 2 failed, 7 ignored |
+| `cargo test --locked --release --test concurrency_tests` | 25 passed |
+
+The two failures were the two tests of `permission_comparison_tests.rs`. They run at the same time and used the same directories. Now each has its own, and both pass together. The other binaries did not run again after this change to the test.
+
+### Random tests
+
+| Test | Seeds | Deltas | Result |
+| --- | --- | --- | --- |
+| [Model](../tests/permission_zset_tests.rs) that decides about each row | 1001–2000 | 60,000: 12,798 applied, 31,444 denied, 4,905 conflicts, 10,853 rejected | Passed |
+| [Comparison](../tests/permission_comparison_tests.rs) of two databases | 1001–1200 | 40,000, in 20,000 transactions of two: 5,439 applied, 34,561 errors | Passed |
+| Model, with only the checks in `TxnState` | 1–334 | 20,040: 4,264 applied, 7,898 denied, 3,773 conflicts, 4,105 rejected | Passed |
+
+- **The model** covers tables, ordinary views, chains of two, and synchronous and asynchronous materialized views, with a primary key, a unique index or no key. Each delta runs through `check_zset`, which must change nothing, and then through `apply_zset`, which must return the same.
+- **The comparison** also checks the rows that the user reads after each delta. It keeps the hidden values that a condition or filter uses for a readable row, because they decide what the user may write. New rows only use keys for which both databases agree (§13). Retracted rows also use the others.
+- **The last row is the exit check.** In a separate copy, every check of the rights before the first write was removed. `TxnState` alone still refused every forbidden write. Only the comparison with `check_zset` had to go, since that does not write.
+
+`cargo test` runs 6,000 deltas against the model and 6,000 in the comparison. `FDB_PERMISSION_ZSETS`, `FDB_PERMISSION_DELTAS` (transactions) and `FDB_PERMISSION_SEED` change this. A failure names its seed.
+
+### Tests
+
+- **[`permission_zset_tests.rs`](../tests/permission_zset_tests.rs)** — The example of §2.1, targets and what makes them stale, keys that a user may not insert, exchanged unique values, defaults, errors, two users and the host in one transaction with calls that fail before and during the write, copies of a subscription, sessions without a user, the model.
+- **[`rights/policy.rs`](../src/rights/policy.rs)** — `TxnState` with policies but nothing in front of it: every kind of refused row, tables without a policy, temporary tables, the end of the limits after an error and a panic.
+- **[`ingest/view.rs`](../src/ingest/view.rs)** — A test switch turns off the first check. The transaction must then refuse the same deltas.
+- **[`rights/errors.rs`](../src/rights/errors.rs)** — The treatment of every error for Z-sets.
+
+### Removed protections
+
+Each was removed in a separate copy of the code.
+
+| Area | Removed |
+| --- | --- |
+| Transaction | All its checks, refusing tables without a policy, handing over the policies, removing them after the call, the check in `replace` |
+| Policy | Defaults for `INSERT`, columns of `UPDATE`, readable rows, the condition of the action, the condition for the old and for the new row of an update, the condition of `DELETE` |
+| Before the first write | All checks of the policy, the check of new rows before their keys are looked up, the check for missing rights, hidden rows, hidden columns, updates of unique columns |
+| Targets | The stamp, its version, its part in the comparison of targets |
+| Errors | The conversion, the timestamp, names of indexes, tables, views and hidden columns, the reason of an invalid target |
+| Session | Its memory limit, `check_zset` for replicated tables |
+
+At least one test failed for each of these. The check for missing rights first went unnoticed and has a test now. The comparison did not notice hidden rows at first. It does since its deltas also retract rows that only one database has.
+
+**One removal goes unnoticed:** the comparison of the relation that was found with the one whose rights were checked. It matters only if a relation is renamed or created again between the two lookups of its name.
+
+## 13. U4 — Open points
+
+- **An expression of a view of the host that fails** for a hidden value fails the call of the user, without the message. This is the same as for reading.
+- **Conditions of `INSERT`, `UPDATE` and `DELETE` can use hidden columns.** Whether a write is refused then tells something about their values, as the host decided with the condition.
+- **The cost was not measured.** Each row of a user is checked twice and its old version is read once more. M6 measures it.

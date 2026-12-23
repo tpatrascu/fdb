@@ -4,8 +4,10 @@
 //! which only things differ that this user cannot read. Every random statement of the user must
 //! then return the same rows or the same error in both, with and without the optimizer.
 //!
-//! `FDB_PERMISSION_STATEMENTS` sets the number of statements and `FDB_PERMISSION_SEED` the first
-//! seed. A failure names the seed of its world.
+//! The same holds for random Z-sets, for which the user also has rights to write.
+//!
+//! `FDB_PERMISSION_STATEMENTS` sets the number of statements, `FDB_PERMISSION_DELTAS` that of the
+//! Z-sets and `FDB_PERMISSION_SEED` the first seed. A failure names the seed of its world.
 
 mod support;
 
@@ -19,6 +21,7 @@ use fdb::{SqlResult, SqlSession, Value};
 use support::*;
 
 const STATEMENTS_PER_WORLD: u64 = 250;
+const DELTAS_PER_WORLD: u64 = 100;
 const THREADS: u64 = 4;
 
 struct Rng(u64);
@@ -59,6 +62,8 @@ struct Relation {
     materialized: bool,
     columns: Vec<(&'static str, Ty)>,
     access: Access,
+    /// The rights to write, as `INSERT (id) ON t0 TO u WHERE a > 1`.
+    writes: Vec<String>,
 }
 
 enum Access {
@@ -94,7 +99,26 @@ impl Relation {
         }
         Some(sql)
     }
+
+    fn filter(&self) -> &str {
+        let definition = self.definition.as_deref().unwrap_or_default();
+        definition.split_once(" WHERE ").map_or("", |(_, f)| f)
+    }
+
+    /// The relation that a table, or a view that only filters, reads directly.
+    fn source(&self) -> &str {
+        match &self.definition {
+            None => &self.name,
+            Some(definition) => {
+                let (_, from) = definition.split_once(" FROM ").unwrap();
+                from.split_once(' ').unwrap().0
+            }
+        }
+    }
 }
+
+/// Relations that Z-sets can be written to, if they do not read another view than `v_filter`.
+const TARGETS: [&str; 6] = ["t0", "t1", "t2", "v_filter", "v_nested", "m_filter"];
 
 const TABLE: [(&str, Ty); 7] = [
     ("id", Ty::Int),
@@ -149,6 +173,7 @@ fn relations(rng: &mut Rng) -> Vec<Relation> {
             materialized: name.starts_with('m'),
             columns: columns.to_vec(),
             access: Access::Hidden,
+            writes: Vec::new(),
         });
     };
     for name in ["t0", "t1", "t2"] {
@@ -257,6 +282,39 @@ fn relations(rng: &mut Rng) -> Vec<Relation> {
     all
 }
 
+/// Let the user write to the relations that it reads.
+fn grant_writes(rng: &mut Rng, relations: &mut [Relation]) {
+    for relation in relations {
+        let Access::Read { columns, .. } = &mut relation.access else {
+            continue;
+        };
+        if !TARGETS.contains(&relation.name.as_str()) {
+            continue;
+        }
+        if !columns.contains(&0) && rng.percent(90) {
+            columns.insert(0, 0);
+        }
+        for action in ["INSERT", "UPDATE", "DELETE"] {
+            if rng.percent(15) {
+                continue;
+            }
+            let mut names: Vec<_> = relation.columns.iter().map(|c| c.0).collect();
+            if rng.percent(40) {
+                names.retain(|name| *name == "id" || rng.percent(70));
+            }
+            let columns = match action {
+                "DELETE" => String::new(),
+                _ => format!(" ({})", names.join(", ")),
+            };
+            let mut right = format!("{action}{columns} ON {} TO u", relation.name);
+            if rng.percent(50) {
+                write!(right, " WHERE {}", condition(rng, &relation.columns, "")).unwrap();
+            }
+            relation.writes.push(right);
+        }
+    }
+}
+
 fn literal(rng: &mut Rng, name: &str, ty: Ty, secrets: bool) -> String {
     match ty {
         Ty::Int if secrets && rng.percent(70) => rng.pick(&SECRETS).to_string(),
@@ -312,9 +370,12 @@ struct World {
 
 impl World {
     /// Also returns how many changes the copy has.
-    fn new(seed: u64) -> (Self, u64) {
+    fn new(seed: u64, writes: bool) -> (Self, u64) {
         let rng = &mut Rng::new(seed);
-        let relations = relations(rng);
+        let mut relations = relations(rng);
+        if writes {
+            grant_writes(rng, &mut relations);
+        }
         let mut setup = String::from("CREATE USER u;\n");
         for table in ["t0", "t1", "t2"] {
             write!(
@@ -359,9 +420,14 @@ impl World {
                     setup.push(';');
                 }
             }
+            for right in &relation.writes {
+                write!(setup, "GRANT {right};").unwrap();
+            }
         }
         let dbs = ["a", "b"].map(|side| {
-            let db = TestDb::new(&format!("compare_{seed}_{side}"));
+            // The tests of this file run at the same time.
+            let kind = if writes { "deltas" } else { "statements" };
+            let db = TestDb::new(&format!("compare_{kind}_{seed}_{side}"));
             db.sql(&setup);
             db
         });
@@ -378,7 +444,48 @@ impl World {
 
     fn visible(&self, host: &mut SqlSession) -> Vec<Vec<String>> {
         let truths = self.relations.iter().filter_map(Relation::truth);
-        truths.map(|sql| rows_only(host.execute(&sql))).collect()
+        let decisive = self.relations.iter().filter_map(|r| self.decisive(r));
+        let all = truths.chain(decisive);
+        all.map(|sql| rows_only(host.execute(&sql))).collect()
+    }
+
+    fn relation(&self, name: &str) -> &Relation {
+        self.relations.iter().find(|r| r.name == name).unwrap()
+    }
+
+    /// The columns of readable rows that decide what the user may write, also hidden ones. They
+    /// may show in the result.
+    fn decisive(&self, relation: &Relation) -> Option<String> {
+        if relation.writes.is_empty() {
+            return None;
+        }
+        let (_, condition) = relation.readable()?;
+        let mut texts = vec![condition.unwrap_or_default()];
+        let writes = relation.writes.iter();
+        texts.extend(writes.filter_map(|w| w.split_once(" WHERE ")).map(|w| w.1));
+        let mut table = relation;
+        while table.definition.is_some() {
+            texts.push(table.filter());
+            table = self.relation(table.source());
+            if !TARGETS.contains(&table.name.as_str()) {
+                return None;
+            }
+        }
+        let is_name = |c: char| c.is_ascii_alphanumeric() || c == '_';
+        let words = texts.iter().flat_map(|t| t.split(move |c| !is_name(c)));
+        let words: BTreeSet<_> = words.collect();
+        let names = TABLE.iter().map(|c| c.0);
+        let names: Vec<_> = names.filter(|n| *n == "id" || words.contains(n)).collect();
+        let rows = match &relation.definition {
+            Some(definition) => format!("({definition}) AS r"),
+            None => relation.name.clone(),
+        };
+        Some(format!(
+            "SELECT {} FROM {} WHERE id IN (SELECT id FROM {rows} WHERE {})",
+            names.join(", "),
+            table.name,
+            condition.unwrap_or("TRUE")
+        ))
     }
 
     /// Try random changes of the copy and keep those that the user cannot notice.
@@ -771,8 +878,168 @@ struct Totals {
     changes: AtomicU64,
 }
 
+/// Random changes of rows that the user reads, claims about others, and new rows.
+fn random_delta(
+    rng: &mut Rng,
+    columns: &[(String, Ty)],
+    visible: &[Vec<Value>],
+    differing: &[i64],
+    free: &dyn Fn(&mut Rng) -> i64,
+) -> Vec<(Vec<Value>, i64)> {
+    let value = |rng: &mut Rng, name: &str, ty: Ty| match ty {
+        _ if name == "id" => Value::Int64(free(rng)),
+        _ if rng.percent(10) => Value::Null,
+        Ty::Int => Value::Int64(rng.below(10) as i64),
+        Ty::Text => Value::VarChar(rng.below(40).to_string()),
+        Ty::Bool => Value::Bool(rng.percent(50)),
+    };
+    let new_row = |rng: &mut Rng, nulls: usize| -> Vec<Value> {
+        let columns = columns.iter();
+        let row = columns.map(|(name, ty)| match name != "id" && rng.percent(nulls) {
+            true => Value::Null,
+            false => value(rng, name, *ty),
+        });
+        row.collect()
+    };
+    let mut delta = Vec::new();
+    for _ in 0..1 + rng.below(3) {
+        let kind = rng.below(10);
+        if kind >= 7 || visible.is_empty() {
+            // Columns without a right have to be NULL, which is their default.
+            let nulls = *rng.pick(&[0, 50, 100]);
+            delta.push((new_row(rng, nulls), 1));
+            continue;
+        }
+        let mut old = rng.pick(visible).clone();
+        if rng.percent(20) {
+            old = new_row(rng, 20);
+            // Unlike for a new row, that a key exists must not show here.
+            if columns[0].0 == "id" && !differing.is_empty() && rng.percent(70) {
+                old[0] = Value::Int64(*rng.pick(differing));
+            }
+        }
+        delta.push((old.clone(), -1));
+        if kind < 5 {
+            for _ in 0..1 + rng.below(2) {
+                let column = rng.below(columns.len());
+                let (name, ty) = &columns[column];
+                if name != "id" || rng.percent(20) {
+                    old[column] = value(rng, name, *ty);
+                }
+            }
+            delta.push((old, 1));
+        }
+    }
+    delta
+}
+
+fn compare_deltas(seed: u64, deltas: u64, totals: &Totals) {
+    let (world, changes) = World::new(seed, true);
+    totals.changes.fetch_add(changes, Ordering::Relaxed);
+    let mut sessions = world.dbs.each_ref().map(|db| {
+        let mut session = SqlSession::new(Arc::clone(db));
+        session.set_user(Some("u")).unwrap();
+        session
+    });
+    let mut targets = Vec::new();
+    let names = world.relations.iter().map(|r| r.name.as_str());
+    for name in names.chain(["secret", "v_secret", "nothing"]) {
+        let [found, copy] = [0, 1].map(|side| sessions[side].ingest_target(name));
+        match (found, copy) {
+            (Ok(found), Ok(copy)) => {
+                assert_eq!(found.schema(), copy.schema(), "seed {seed}: {name}");
+                targets.push((world.relation(name), [found, copy]));
+            }
+            (Err(found), Err(copy)) => {
+                assert_eq!(found.to_string(), copy.to_string(), "seed {seed}: {name}");
+            }
+            other => panic!("seed {seed}: {name}: {other:?}"),
+        }
+    }
+    if targets.is_empty() {
+        return;
+    }
+    // Whether a key exists is known to show (§13), so new rows only have keys for which the
+    // databases agree.
+    let ids = |table: &str| -> Vec<i64> {
+        let [a, b] = world.dbs.each_ref().map(|db| {
+            let ids = query(db, &format!("SELECT id FROM {table}"));
+            let id = |row: &Vec<Value>| match row[0] {
+                Value::Int64(id) => id,
+                _ => unreachable!(),
+            };
+            ids.iter().map(id).collect::<BTreeSet<_>>()
+        });
+        a.symmetric_difference(&b).copied().collect()
+    };
+    let differing = ["t0", "t1", "t2"].map(ids);
+    let rng = &mut Rng::new(seed ^ 0x1234_5678);
+    for i in 0..deltas {
+        let (relation, target) = rng.pick(&targets);
+        let mut table = *relation;
+        while table.definition.is_some() {
+            table = world.relation(table.source());
+        }
+        let differing = &differing[table.name[1..].parse::<usize>().unwrap()];
+        let free = |rng: &mut Rng| loop {
+            let id = *rng.pick(&[30, 200, 2000]);
+            let id = rng.below(id) as i64;
+            if !differing.contains(&id) {
+                return id;
+            }
+        };
+        let (shown, _) = relation.readable().unwrap();
+        let columns = shown.iter().map(|&c| relation.columns[c]);
+        let columns: Vec<_> = columns.map(|(name, ty)| (name.to_string(), ty)).collect();
+        let read = format!("SELECT * FROM {}", relation.name);
+        for session in &mut sessions {
+            session.execute("BEGIN").unwrap();
+        }
+        // The second delta finds the changes of the first one.
+        for part in 0..2 {
+            let Ok(SqlResult::Query { rows, .. }) = sessions[0].execute(&read) else {
+                panic!("seed {seed}: {read}");
+            };
+            let delta = random_delta(rng, &columns, &rows, differing, &free);
+            let mut results = Vec::new();
+            for (session, target) in sessions.iter_mut().zip(target) {
+                let delta = [delta_for(target, &delta)];
+                let checked = session.check_zset(&delta);
+                let applied = session.apply_zset(&delta);
+                let read = text(session.execute(&read));
+                results.push((
+                    format!("{checked:?}"),
+                    format!("{applied:?}"),
+                    applied.map_err(|e| e.to_string()),
+                    read,
+                ));
+            }
+            assert!(
+                results[0] == results[1],
+                "seed {seed}, delta {i}.{part}: the copy differs\n{}: {delta:?}\n{:?}\n\
+                 expected {:?}\nfound    {:?}",
+                relation.name,
+                relation.writes,
+                results[0],
+                results[1]
+            );
+            assert_eq!(results[0].0, results[0].1, "seed {seed}, delta {i}.{part}");
+            let count = match &results[0].2 {
+                Ok(_) => &totals.rows,
+                Err(_) => &totals.errors,
+            };
+            count.fetch_add(1, Ordering::Relaxed);
+        }
+        // Later, other relations could show which hidden values the changed rows have.
+        for session in &mut sessions {
+            session.execute("ROLLBACK").unwrap();
+        }
+        totals.statements.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
 fn compare(seed: u64, statements: u64, totals: &Totals) {
-    let (world, changes) = World::new(seed);
+    let (world, changes) = World::new(seed, false);
     totals.changes.fetch_add(changes, Ordering::Relaxed);
     let mut sessions = world.dbs.each_ref().map(|db| {
         let mut session = SqlSession::new(Arc::clone(db));
@@ -829,11 +1096,8 @@ fn from_env(name: &str, default: u64) -> u64 {
     std::env::var(name).map_or(default, |value| value.parse().unwrap())
 }
 
-#[test]
-fn a_user_cannot_tell_a_database_from_one_with_other_hidden_data() {
-    let statements = from_env("FDB_PERMISSION_STATEMENTS", 3_000);
-    let first = from_env("FDB_PERMISSION_SEED", 1);
-    let worlds = statements.div_ceil(STATEMENTS_PER_WORLD);
+/// Divide `all` among worlds and threads.
+fn in_worlds(all: u64, per_world: u64, run: impl Fn(u64, u64, &Totals) + Sync) -> Totals {
     let next = AtomicU64::new(0);
     let totals = Totals::default();
     std::thread::scope(|scope| {
@@ -841,14 +1105,24 @@ fn a_user_cannot_tell_a_database_from_one_with_other_hidden_data() {
             scope.spawn(|| {
                 loop {
                     let world = next.fetch_add(1, Ordering::Relaxed);
-                    if world >= worlds {
+                    if world >= all.div_ceil(per_world) {
                         return;
                     }
-                    let count = STATEMENTS_PER_WORLD.min(statements - world * STATEMENTS_PER_WORLD);
-                    compare(first + world, count, &totals);
+                    run(world, per_world.min(all - world * per_world), &totals);
                 }
             });
         }
+    });
+    totals
+}
+
+#[test]
+fn a_user_cannot_tell_a_database_from_one_with_other_hidden_data() {
+    let statements = from_env("FDB_PERMISSION_STATEMENTS", 3_000);
+    let first = from_env("FDB_PERMISSION_SEED", 1);
+    let worlds = statements.div_ceil(STATEMENTS_PER_WORLD);
+    let totals = in_worlds(statements, STATEMENTS_PER_WORLD, |world, count, totals| {
+        compare(first + world, count, totals)
     });
     let [count, rows, empty, errors, changes] = [
         &totals.statements,
@@ -867,4 +1141,29 @@ fn a_user_cannot_tell_a_database_from_one_with_other_hidden_data() {
     // The comparison is worth nothing if there is nothing to find.
     assert!(rows * 3 > count, "too few statements return rows");
     assert!(changes > 5 * worlds, "too few hidden changes");
+}
+
+#[test]
+fn a_user_cannot_tell_them_apart_with_deltas_either() {
+    let deltas = from_env("FDB_PERMISSION_DELTAS", 3_000);
+    let first = from_env("FDB_PERMISSION_SEED", 1);
+    let worlds = deltas.div_ceil(DELTAS_PER_WORLD);
+    let totals = in_worlds(deltas, DELTAS_PER_WORLD, |world, count, totals| {
+        compare_deltas(first + world, count, totals)
+    });
+    let [count, applied, errors, changes] = [
+        &totals.statements,
+        &totals.rows,
+        &totals.errors,
+        &totals.changes,
+    ]
+    .map(|total| total.load(Ordering::Relaxed));
+    println!(
+        "seeds {first} to {}: {count} pairs of deltas, {applied} applied, {errors} errors, \
+         {changes} hidden changes",
+        first + worlds - 1
+    );
+    assert!(count * 10 > deltas * 9, "too few worlds with a target");
+    assert!(applied * 8 > count, "too few deltas are applied");
+    assert!(changes > 3 * worlds, "too few hidden changes");
 }

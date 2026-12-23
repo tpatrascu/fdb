@@ -11,11 +11,14 @@ use super::view::{ViewTarget, translate};
 use super::{ConflictKind, IngestCounts, IngestTarget, MAX_REPORTED_CONFLICTS, RowConflict};
 use crate::cdc::fold_weighted_rows;
 use crate::db::{Database, OwnedTransaction};
+use crate::dbsp::usage::ViewUses;
 use crate::error::{Error, Result};
+use crate::exec::spill::MemoryManager;
 use crate::exec::{ExecBatch, MemoryReservation};
 use crate::index::key::{
     encode_row_index_entry, encode_row_key_prefix, row_key_has_null, strip_row_id,
 };
+use crate::rights::{RightsStamp, WritePolicy};
 use crate::types::{
     DataType, IndexDef, IndexId, OrdValue, RowId, RowTuple, TableId, TableSchema, Value, Weight,
     row_bytes, same_values, values_to_tuple,
@@ -52,7 +55,10 @@ pub(super) struct TableDelta {
     pub(super) new: Vec<(Vec<Value>, u64)>,
     /// For every unique index, the keys without `NULL` of the inserted rows.
     new_keys: Vec<(IndexId, BTreeMap<Vec<u8>, usize>)>,
-    /// Retracted rows that turn into an inserted row in place. Positions in `old` and `new`.
+    /// Retracted rows and the inserted rows that they turn into, which have the same key. Positions
+    /// in `old` and `new`.
+    pub(super) pairs: HashMap<usize, usize>,
+    /// Those of `pairs` that are updated in place. The others change a unique key.
     updates: HashMap<usize, usize>,
 }
 
@@ -68,6 +74,43 @@ impl TableDelta {
 
     pub(super) fn rejected(&self, reason: impl Into<String>) -> Error {
         rejected(&self.relation, reason)
+    }
+
+    /// What the user of the call may write.
+    pub(super) fn policy(&self) -> Option<&Arc<WritePolicy>> {
+        let right = self.view.as_ref()?.right.as_ref()?;
+        Some(&right.policy)
+    }
+
+    /// The name of an index for an error. A user only learns it if the target is the table itself
+    /// and shows all columns of the index.
+    fn index_name<'i>(&self, index: &'i IndexDef) -> Option<&'i str> {
+        let known = match &self.view {
+            Some(view) if view.right.is_some() => view.is_table() && view.shows_index(index),
+            _ => true,
+        };
+        known.then_some(index.name.as_str())
+    }
+
+    /// The error for two inserted rows that exclude each other.
+    pub(super) fn duplicate_key(&self, id: IndexId) -> Error {
+        let index = self.indexes.iter().find(|index| index.index_id == id);
+        match index.and_then(|index| self.index_name(index)) {
+            Some(name) => self.rejected(format!(
+                "two inserted rows have the same key in unique index '{name}'"
+            )),
+            None => self.rejected("two inserted rows have the same key in a unique index"),
+        }
+    }
+
+    /// The length of a key can depend on columns that a user does not see.
+    fn key_too_large(&self, index: &IndexDef, err: Error) -> Error {
+        match err {
+            Error::IndexKeyTooLarge { .. } if self.index_name(index).is_none() => {
+                self.rejected("an inserted row is too large for an index")
+            }
+            err => err,
+        }
     }
 
     /// A stored row as the relation shows it. `None` if a filter of the view excludes it.
@@ -95,18 +138,15 @@ impl TableDelta {
             let mut keys = BTreeMap::new();
             for (position, (row, copies)) in self.new.iter().enumerate() {
                 // The same limit applies to every row ID, so this fails before the first write.
-                let entry =
-                    encode_row_index_entry(row, &index.column_indices, RowId(0), page_size)?;
+                let entry = encode_row_index_entry(row, &index.column_indices, RowId(0), page_size)
+                    .map_err(|err| self.key_too_large(index, err))?;
                 if !index.unique || row_key_has_null(row, &index.column_indices) {
                     continue;
                 }
                 let key = strip_row_id(&entry).to_vec();
                 memory.try_grow(ENTRY_BYTES + key.capacity())?;
                 if *copies > 1 || keys.insert(key, position).is_some() {
-                    return Err(self.rejected(format!(
-                        "two inserted rows have the same key in unique index '{}'",
-                        index.name
-                    )));
+                    return Err(self.duplicate_key(index.index_id));
                 }
             }
             if index.unique {
@@ -122,6 +162,7 @@ impl TableDelta {
             .iter()
             .find(|(id, _)| *id == key.index_id)
             .expect("primary keys are unique");
+        let mut pairs = HashMap::new();
         let mut updates = HashMap::new();
         for (old_position, (old, _)) in self.old.iter().enumerate() {
             let old_key = encode_row_key_prefix(old, &key.column_indices);
@@ -135,10 +176,17 @@ impl TableDelta {
                     .iter()
                     .all(|&c| same_values(&old[c..=c], &new[c..=c]))
             };
+            if self.view.is_none() {
+                memory.try_grow(ENTRY_BYTES)?;
+                pairs.insert(old_position, new_position);
+            }
             if self.indexes.iter().filter(|i| i.unique).all(same_key) {
                 memory.try_grow(ENTRY_BYTES)?;
                 updates.insert(old_position, new_position);
             }
+        }
+        if self.view.is_none() {
+            self.pairs = pairs;
         }
         self.updates = updates;
         Ok(())
@@ -223,20 +271,86 @@ impl Conflicts {
         {
             current = table.shown(&row.values)?;
         }
-        let kind = if index.is_primary {
+        let known = (table.policy().and(table.view.as_ref())).is_none_or(|v| v.shows_index(index));
+        let kind = if index.is_primary && known {
             ConflictKind::KeyExists
         } else {
-            ConflictKind::UniqueTaken(index.name.clone())
+            ConflictKind::UniqueTaken(table.index_name(index).unwrap_or_default().into())
         };
         self.add(table, kind, None, current.as_deref());
         Ok(())
     }
 }
 
-pub(super) fn apply(txn: &mut OwnedTransaction, delta: &[TargetRows<'_>]) -> Result<IngestCounts> {
-    let manager = Arc::clone(txn.db().memory_manager());
-    let mut memory = manager.reserve("ingest", None);
-    let result = crate::stack::charging(Some(manager), || apply_checked(txn, delta, &mut memory));
+/// For whom a delta is applied, and what it may use.
+#[derive(Clone)]
+pub(crate) struct ApplyContext {
+    /// The user of the call and its rights. `None` for the host.
+    pub(crate) caller: Option<RightsStamp>,
+    pub(crate) memory: Arc<MemoryManager>,
+}
+
+impl ApplyContext {
+    pub(super) fn host(db: &Database) -> Self {
+        Self {
+            caller: None,
+            memory: Arc::clone(db.memory_manager()),
+        }
+    }
+}
+
+pub(super) fn apply(
+    txn: &mut OwnedTransaction,
+    delta: &[TargetRows<'_>],
+    context: ApplyContext,
+) -> Result<IngestCounts> {
+    let db = Arc::clone(txn.db());
+    let caller = context.caller;
+    checked(&db, delta, context, |memory| {
+        for delta in delta {
+            txn.check_write(delta.target.table_id)?;
+        }
+        let planned = plan(txn, delta, memory)?;
+        let policies = |_| {
+            let policy = |table: &TableDelta| Some((table.id, Arc::clone(table.policy()?)));
+            let policies = planned.tables.iter().filter_map(|(table, _)| policy(table));
+            Arc::new(policies.collect())
+        };
+        // Every row was checked already. The transaction checks again what is really written.
+        let policies = caller.map(policies);
+        txn.with_policies(policies, |txn| planned.write(txn))
+    })
+}
+
+/// Everything [`apply`] does before its first write, with the counts it would return. Accepts
+/// tables that a subscription owns.
+pub(super) fn check(
+    txn: &OwnedTransaction,
+    delta: &[TargetRows<'_>],
+    context: ApplyContext,
+) -> Result<IngestCounts> {
+    checked(txn.db(), delta, context, |memory| {
+        Ok(plan(txn, delta, memory)?.counts())
+    })
+}
+
+fn checked<T>(
+    db: &Database,
+    delta: &[TargetRows<'_>],
+    context: ApplyContext,
+    run: impl FnOnce(&mut MemoryReservation) -> Result<T>,
+) -> Result<T> {
+    // A target contains what its user reads, so nobody else can use it, not even the host.
+    for TargetRows { target, .. } in delta {
+        if target.stamp() != context.caller {
+            return Err(Error::IngestTargetInvalid(format!(
+                "'{}' was resolved for another user or with other rights",
+                target.relation
+            )));
+        }
+    }
+    let mut memory = context.memory.reserve("ingest", None);
+    let result = crate::stack::charging(Some(context.memory), || run(&mut memory));
     result.map_err(|err| {
         // A schema change does not wait for this transaction. If one caused the error, say so
         // instead of blaming the rows.
@@ -251,23 +365,47 @@ pub(super) fn apply(txn: &mut OwnedTransaction, delta: &[TargetRows<'_>]) -> Res
                 | Error::IndexIdNotFound(_)
         );
         let stale = may_be_stale
-            .then(|| delta.iter().find_map(|d| d.target.check(txn.db()).err()))
+            .then(|| delta.iter().find_map(|d| d.target.check(db).err()))
             .flatten();
         stale.unwrap_or(err)
     })
 }
 
-fn apply_checked(
-    txn: &mut OwnedTransaction,
+/// Rows to write that have no conflict and that the user may write.
+struct Planned {
+    tables: Vec<(TableDelta, Located)>,
+    /// Until the rows are written.
+    _uses: Vec<ViewUses>,
+}
+
+impl Planned {
+    fn counts(&self) -> IngestCounts {
+        let mut counts = IngestCounts::default();
+        for (table, found) in &self.tables {
+            let updated = table.updates.len() as u64;
+            counts.updated += updated;
+            counts.deleted += found.rows.len() as u64 - updated;
+            counts.inserted += table.new.iter().map(|(_, copies)| copies).sum::<u64>() - updated;
+        }
+        counts
+    }
+
+    fn write(self, txn: &mut OwnedTransaction) -> Result<IngestCounts> {
+        let counts = self.counts();
+        for (table, found) in self.tables {
+            write(txn, table, &found)?;
+        }
+        Ok(counts)
+    }
+}
+
+fn plan(
+    txn: &OwnedTransaction,
     delta: &[TargetRows<'_>],
     memory: &mut MemoryReservation,
-) -> Result<IngestCounts> {
-    for delta in delta {
-        txn.check_write(delta.target.table_id)?;
-    }
+) -> Result<Planned> {
     let mut tables = fold_input(txn.db(), delta, memory)?;
-    // Until the rows are written.
-    let _uses = delta
+    let uses = delta
         .iter()
         .filter_map(|delta| delta.target.view.as_ref())
         .map(|view| view.begin_use(txn.db()))
@@ -298,11 +436,10 @@ fn apply_checked(
         return Err(err);
     }
 
-    let mut counts = IngestCounts::default();
-    for (table, found) in tables.into_iter().zip(located) {
-        write(txn, table, &found, &mut counts)?;
-    }
-    Ok(counts)
+    Ok(Planned {
+        tables: tables.into_iter().zip(located).collect(),
+        _uses: uses,
+    })
 }
 
 /// Fold and check the input without reading any row from storage.
@@ -324,7 +461,11 @@ fn fold_input(
         if !seen.insert(target.table_id) {
             return Err(rejected(
                 relation,
-                format!("the call has two deltas for table '{}'", schema.name),
+                match target.stamp() {
+                    // The table may be hidden behind two views.
+                    Some(_) => "the call has two deltas for the same table".into(),
+                    None => format!("the call has two deltas for table '{}'", schema.name),
+                },
             ));
         }
         for rows in *batches {
@@ -351,13 +492,18 @@ fn fold_input(
             old: Vec::new(),
             new: Vec::new(),
             new_keys: Vec::new(),
+            pairs: HashMap::new(),
             updates: HashMap::new(),
         };
         let keyed_view = table.view.as_ref().is_some_and(|view| view.has_key());
+        let view_is_table = table.view.as_ref().is_some_and(|view| view.is_table());
         for (row, weight) in folded {
             let copies = weight.unsigned_abs();
             if keyed_view && copies > 1 {
-                return Err(table.rejected("a row of a view with a key has a weight above 1"));
+                let what = if view_is_table { "table" } else { "view" };
+                return Err(
+                    table.rejected(format!("a row of a {what} with a key has a weight above 1"))
+                );
             }
             total = match total.checked_add(copies) {
                 Some(total) if total <= limit => total,
@@ -487,27 +633,31 @@ fn probe_new_keys(
 }
 
 /// Delete first, so that an inserted row can take over a unique key of a deleted one.
-fn write(
-    txn: &mut OwnedTransaction,
-    table: TableDelta,
-    located: &Located,
-    counts: &mut IngestCounts,
-) -> Result<()> {
+fn write(txn: &mut OwnedTransaction, mut table: TableDelta, located: &Located) -> Result<()> {
+    let relation = table.relation.clone();
     let gone = |row_id: RowId| {
         Error::SqlExec(format!(
             "row {} of '{}' disappeared from the snapshot",
-            row_id.0, table.relation
+            row_id.0, relation
         ))
     };
+    let mut updated = HashSet::with_capacity(table.pairs.len());
+    let mut replaced = Vec::new();
     for &(position, row_id) in &located.rows {
-        if !table.updates.contains_key(&position) {
-            if !txn.delete(table.id, row_id)? {
-                return Err(gone(row_id));
-            }
-            counts.deleted += 1;
+        if table.updates.contains_key(&position) {
+            continue;
+        }
+        if let Some(&new_position) = table.pairs.get(&position) {
+            let new = std::mem::take(&mut table.new[new_position].0);
+            replaced.push((row_id, new));
+            updated.insert(new_position);
+        } else if !txn.delete(table.id, row_id)? {
+            return Err(gone(row_id));
         }
     }
-    let mut updated = HashSet::with_capacity(table.updates.len());
+    if let Some(row_id) = txn.replace(table.id, replaced)? {
+        return Err(gone(row_id));
+    }
     for &(position, row_id) in &located.rows {
         let Some(&new_position) = table.updates.get(&position) else {
             continue;
@@ -521,7 +671,6 @@ fn write(
             return Err(gone(row_id));
         }
         updated.insert(new_position);
-        counts.updated += 1;
     }
     for (position, (row, copies)) in table.new.into_iter().enumerate() {
         if updated.contains(&position) {
@@ -531,7 +680,6 @@ fn write(
             txn.insert(table.id, row.clone())?;
         }
         txn.insert(table.id, row)?;
-        counts.inserted += copies;
     }
     Ok(())
 }

@@ -467,7 +467,7 @@ SHOW GRANTS [ON relation | FOR user];
 ```
 
 > [!IMPORTANT]
-> **A session has every right until the host calls [`SqlSession::set_user`](RUST_API.md#sessions-with-a-user).** With a user, it can read so far, but not write or change the schema yet, even with a right to do so.
+> **A session has every right until the host calls [`SqlSession::set_user`](RUST_API.md#sessions-with-a-user).** With a user, SQL can only read so far, even with a right to write or to change the schema. [Z-sets](RUST_API.md#z-sets-of-a-user) can already write.
 
 A user stands for a program whose SQL the host runs, not for a person. `action` is `SELECT`, `INSERT`, `UPDATE` or `DELETE`, and `relation` is a permanent table, an ordinary view or a materialized view. Temporary tables are never meant, even if one has the same name.
 

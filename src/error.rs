@@ -195,7 +195,7 @@ pub enum Error {
     },
     /// Rows changed since the caller of `apply_zset` read them. Nothing was written.
     IngestConflict {
-        /// The snapshot the delta was compared with.
+        /// The snapshot the delta was compared with. 0 in a session with a user.
         read_ts: u64,
         total: usize,
         /// The first [`crate::ingest::MAX_REPORTED_CONFLICTS`] conflicts.
@@ -529,10 +529,11 @@ impl fmt::Display for Error {
                 total,
                 rows,
             } => {
-                write!(
-                    f,
-                    "{total} row(s) of the delta conflict with the snapshot at commit_ts {read_ts}"
-                )?;
+                write!(f, "{total} row(s) of the delta conflict with the snapshot")?;
+                // Withheld from a user.
+                if *read_ts != 0 {
+                    write!(f, " at commit_ts {read_ts}")?;
+                }
                 match rows.first() {
                     Some(row) => write!(f, ", first in '{}': {}", row.relation, row.kind),
                     None => Ok(()),
