@@ -232,7 +232,16 @@ Without a boundary, `pushdown_predicates` can evaluate a condition on rows that 
 - **It disappears if it is not needed.** `eliminate_redundant` removes it once it contains only projections above one scan. The scan evaluates its own filters first and passes on only rows for which each is `TRUE`. A remaining `Filter` node keeps the boundary: merged filters become one `AND`, which still evaluates the second condition if the first is `NULL`.
 - **It has no physical operator.** The operators of its content run before those above it.
 
-Only an internal test switch, `SqlSession::set_view_boundaries`, marks relations so far. It marks every ordinary view, including those inside other views. The [plan for permissions](../plans/user_permissions_plan.md) will mark relations that are read with the rights of a user.
+In a [session with a user](SQL.md#users-and-rights), every ordinary view is a boundary, also inside other views, and so is every relation that the statement names. The internal test switch `SqlSession::set_view_boundaries` does the first without a user.
+
+### Relations Read by a User
+
+With a user, `bind_table_factor_query` asks `RelationCatalog::read_access` before it looks at the relation. It then wraps the relation in `BoundSource::Restricted`, which only has the readable columns. Lowering puts the condition of the right in a `Filter` directly above the scan or the view, then a `Boundary`. There is no projection, so a filtered scan can still use an index and be the inner side of an index join.
+
+- **The definition of a view is bound without the user**, since views read with the rights of the host.
+- **Statements are refused before their names are looked up** ([`binder/user.rs`](../src/sql/binder/user.rs)), because an error for a missing relation would show which relations exist. `BoundStatement::refused_for_users` then decides once more, without a wildcard.
+- **Plans belong to a user and a version of the rights** (`PreparedStatement::rights`). A stream compares the version before every batch.
+- **Errors pass through one function** without a wildcard, in [`rights/errors.rs`](../src/rights/errors.rs). What may name something hidden becomes `Error::Withheld`.
 
 ### Structural and Semantic Validation (`src/sql/ir/validate.rs`)
 

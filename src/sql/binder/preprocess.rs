@@ -16,6 +16,19 @@ pub(crate) fn parse_session(db: &SessionCatalog<'_>, sql: &str) -> Result<BoundS
         .filter(|token| !matches!(token, Token::Whitespace(_) | Token::SemiColon))
         .collect();
 
+    if db.caller.is_some() {
+        check_user_command(&significant)?;
+        let messages = (
+            "empty SQL statement",
+            "expected a single SQL statement per execute call",
+        );
+        let bound = parse_and_bind_tokens(db, sql, tokens, messages.0, messages.1)?;
+        return match bound.refused_for_users() {
+            None => Ok(bound),
+            Some(name) => Err(refused_statement(name)),
+        };
+    }
+
     if significant.len() >= 2
         && matches!(significant[0], Token::Word(w) if w.quote_style.is_none() && w.value.eq_ignore_ascii_case("explain"))
         && matches!(significant[1], Token::Word(w) if w.quote_style.is_none() && w.value.eq_ignore_ascii_case("explain"))

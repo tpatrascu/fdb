@@ -131,6 +131,9 @@ A CDC slot for `AllTables` sees nothing of all this.
 
 ## 5. U3 — Sessions and reading
 
+**Done.** Differences from these steps and what U4 should know are in the
+[results](user_permissions_results.md).
+
 1. Add `set_user`, `user` and `last_original_error` to `SqlSession`. Put the user and the
    rights at the start of the call into `SessionCatalog`. Ignore temporary tables of the
    host while a user is set, also for names.

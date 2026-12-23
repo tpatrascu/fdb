@@ -1,7 +1,7 @@
 //! Interactive SQL REPL and script runner for `fdb`.
 //!
 //! Usage:
-//!   fdb-sql <db_dir> [--page-size <bytes>] [-c "<sql>"]
+//!   fdb-sql <db_dir> [--page-size <bytes>] [--user <name>] [-c "<sql>"]
 
 use std::env;
 use std::io::{self, BufRead, IsTerminal, Write};
@@ -14,10 +14,12 @@ use fdb::{DEFAULT_PAGE_SIZE, Database, DbConfig, SqlSession};
 
 fn usage() {
     eprintln!(
-        "Usage: fdb-sql <db_dir> [--page-size <8192|16384|32768|65536>] [-c \"<sql>\"]\n\
+        "Usage: fdb-sql <db_dir> [--page-size <8192|16384|32768|65536>] [--user <name>] [-c \"<sql>\"]\n\
          \n\
          Opens (or creates) an fdb database directory and starts an interactive SQL REPL,\n\
-         or executes SQL statements from -c or piped stdin."
+         or executes SQL statements from -c or piped stdin.\n\
+         \n\
+         With --user, SQL runs with the rights of this database user."
     );
 }
 
@@ -31,6 +33,7 @@ fn main() {
     let mut db_dir: Option<String> = None;
     let mut page_size: usize = DEFAULT_PAGE_SIZE;
     let mut command_sql: Option<String> = None;
+    let mut user: Option<String> = None;
 
     let mut i = 0;
     while i < args.len() {
@@ -42,6 +45,14 @@ fn main() {
                     process::exit(2);
                 }
                 command_sql = Some(args[i].clone());
+            }
+            "--user" => {
+                i += 1;
+                if i >= args.len() {
+                    eprintln!("Error: --user requires the name of a database user");
+                    process::exit(2);
+                }
+                user = Some(args[i].clone());
             }
             "--page-size" => {
                 i += 1;
@@ -88,6 +99,10 @@ fn main() {
     };
 
     let mut session = SqlSession::new(Arc::clone(&db));
+    if let Err(e) = session.set_user(user.as_deref()) {
+        eprintln!("Error: {e}");
+        process::exit(1);
+    }
 
     if let Some(sql) = command_sql {
         if !run_sql_chunk(&mut session, &sql, false) {

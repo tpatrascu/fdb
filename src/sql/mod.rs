@@ -15,20 +15,22 @@ pub mod types;
 mod view_write;
 pub mod views;
 
-use std::sync::Arc;
+use std::cell::Cell;
+use std::sync::{Arc, Mutex};
 
 use crate::db::{Database, OwnedTransaction};
 use crate::dbsp::usage::ViewUses;
 use crate::error::{Error, Result};
 use crate::exec::ExecutionStats;
+use crate::rights::{Caller, Rights, UserErrors};
 pub use crate::sql::executor::{CancelToken, ReadOnlyGuard, SqlBatchStream};
 use crate::sql::executor::{
-    PreparedStamps, execute_session_plan, execute_session_stream, validate_stamps,
+    PreparedStamps, RightsStamp, execute_session_plan, execute_session_stream, validate_stamps,
 };
 use crate::sql::planner::{NameStamp, PhysicalPlan, PreparedStatement, plan_statement_with_mode};
 pub use crate::sql::settings::{SessionSettings, SettingKey};
 use crate::sql::types::{ColumnMeta, format_value};
-use crate::types::Value;
+use crate::types::{UserId, Value};
 
 /// Result of executing a single SQL statement through [`SqlSession`].
 #[derive(Debug, Clone, PartialEq)]
@@ -66,6 +68,13 @@ pub struct SqlSession {
     settings: SessionSettings,
     last_exec_stats: ExecutionStats,
     view_boundaries: bool,
+    user: Option<SessionUser>,
+    last_original_error: Arc<Mutex<Option<Arc<Error>>>>,
+}
+
+struct SessionUser {
+    id: UserId,
+    name: String,
 }
 
 impl SqlSession {
@@ -81,6 +90,8 @@ impl SqlSession {
             settings,
             last_exec_stats: ExecutionStats::default(),
             view_boundaries: false,
+            user: None,
+            last_original_error: Arc::default(),
         }
     }
 
@@ -90,6 +101,66 @@ impl SqlSession {
 
     pub fn in_transaction(&self) -> bool {
         self.active_txn.is_some()
+    }
+
+    /// Run all following calls with the rights of this [user](Database::change_rights). `None` lifts
+    /// every restriction.
+    ///
+    /// The user belongs to each call and not to the transaction, so this may be called while one is
+    /// open. If the user does not exist, this fails with [`Error::UserNotFound`] and the session
+    /// keeps its user. If the user is dropped later, every further call fails with that error.
+    ///
+    /// **Only SQL is restricted.** Methods such as [`Self::db`], [`Self::set_setting`] and
+    /// [`Self::last_exec_stats`] are for the host and stay as they are.
+    pub fn set_user(&mut self, user: Option<&str>) -> Result<()> {
+        let find = |name: &str| -> Result<SessionUser> {
+            let id = self.db.rights().current().user(name)?;
+            let name = name.into();
+            Ok(SessionUser { id, name })
+        };
+        self.user = user.map(find).transpose()?;
+        Ok(())
+    }
+
+    /// The user that calls run as, if they are restricted.
+    pub fn user(&self) -> Option<&str> {
+        self.user.as_ref().map(|user| user.name.as_str())
+    }
+
+    /// The error behind the last one that this session or one of its streams returned while it had
+    /// a user. It can name what the user must not know, so it is only for the log of the host.
+    pub fn last_original_error(&self) -> Option<Arc<Error>> {
+        let last = self.last_original_error.lock();
+        last.unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// The rights at the start of a call, or `None` without a user.
+    fn rights(&self) -> Result<Option<(UserId, Arc<Rights>)>> {
+        let Some(user) = &self.user else {
+            return Ok(None);
+        };
+        let rights = self.db.rights().current();
+        if !rights.users.contains_key(&user.id) {
+            return Err(Error::UserNotFound(user.name.clone()));
+        }
+        Ok(Some((user.id, rights)))
+    }
+
+    fn errors(&self, reads_views: bool) -> Option<UserErrors> {
+        self.user.as_ref().map(|user| UserErrors {
+            user: user.id,
+            last: Arc::clone(&self.last_original_error),
+            reads_views,
+        })
+    }
+
+    /// What a public method returns: an error that a user may see. Every method that runs or
+    /// prepares SQL ends here.
+    fn returned<T>(&self, result: Result<T>, reads_views: bool) -> Result<T> {
+        match self.errors(reads_views) {
+            Some(errors) if result.is_err() => errors.convert(&self.db, result),
+            _ => result,
+        }
     }
 
     /// Set a session-level runtime configuration setting by name.
@@ -164,7 +235,10 @@ impl SqlSession {
 
     /// Execute one or more semicolon-separated SQL statements sequentially, returning all results.
     pub fn execute_batch(&mut self, sql: &str) -> Result<Vec<SqlResult>> {
-        let stmts = crate::sql::binder::parse_sql_statements(sql)?;
+        let stmts = self
+            .rights()
+            .and_then(|_| crate::sql::binder::parse_sql_statements(sql));
+        let stmts = self.returned(stmts, false)?;
         let mut results = Vec::with_capacity(stmts.len());
         for s in stmts {
             results.push(self.execute(&s)?);
@@ -193,14 +267,36 @@ impl SqlSession {
     }
 
     fn prepare_mode(&self, sql: &str, optimize: bool) -> Result<PreparedStatement> {
+        let reads_views = Cell::new(false);
+        let statement = self.prepare_inner(sql, optimize, &reads_views);
+        self.returned(statement, reads_views.get())
+    }
+
+    /// The temporary tables that a statement can name. Users have none.
+    fn visible_temp(&self) -> Option<&Arc<temp_store::SessionTempStore>> {
+        self.temp.as_ref().filter(|_| self.user.is_none())
+    }
+
+    /// Sets `reads_views` once the statement is bound and contains the definition of a view, about
+    /// which planning can fail.
+    fn prepare_inner(
+        &self,
+        sql: &str,
+        optimize: bool,
+        reads_views: &Cell<bool>,
+    ) -> Result<PreparedStatement> {
+        let rights = self.rights()?;
+        let caller = rights.as_ref().map(caller);
         let catalog = temp_store::SessionCatalog {
             db: &self.db,
-            temp: self.temp.as_deref(),
+            temp: self.visible_temp().map(Arc::as_ref),
             multiway_join: self.settings.multiway_join(),
-            view_boundaries: self.view_boundaries,
+            view_boundaries: self.view_boundaries || caller.is_some(),
+            caller,
         };
         let mut statement = crate::stack::preparing(self.db.memory_manager(), || {
             let bound = binder::parse_session(&catalog, sql)?;
+            reads_views.set(bound.query_bindings().is_some_and(|b| !b.views.is_empty()));
             plan_statement_with_mode(&catalog, bound, optimize)
         })?;
         // Streams borrow the session, so only permanent stamps can change mid-stream.
@@ -229,12 +325,13 @@ impl SqlSession {
             statement.session_id = Some(self.session_id);
         }
         statement.database = Some(Arc::downgrade(&self.db));
+        statement.rights = caller.map(rights_stamp);
         statement.plan_settings_stamp = self.settings.plan_settings_stamp();
         Ok(statement)
     }
 
     fn resolves_to_temp(&self, name: &str, index: bool) -> bool {
-        self.temp.as_ref().is_some_and(|t| {
+        self.visible_temp().is_some_and(|t| {
             if index {
                 t.named_index(name).is_some()
             } else {
@@ -246,15 +343,25 @@ impl SqlSession {
     /// The catalog stamps `stmt` was planned against, in the form the stream keeps for its
     /// per-batch re-check.
     fn stamps_of(stmt: &PreparedStatement) -> PreparedStamps {
-        PreparedStamps::new(
+        let mut stamps = PreparedStamps::new(
             stmt.schema_stamps.clone(),
             stmt.view_stamps.clone(),
             stmt.ordinary_stamps.clone(),
             stmt.index_stamps.clone(),
-        )
+        );
+        stamps.rights = stmt.rights;
+        stamps
     }
 
-    fn validate_prepared(&self, stmt: &PreparedStatement) -> Result<()> {
+    fn validate_prepared(
+        &self,
+        stmt: &PreparedStatement,
+        caller: Option<Caller<'_>>,
+    ) -> Result<()> {
+        // First, because the plan may contain what somebody else must not see.
+        if stmt.rights != caller.map(rights_stamp) {
+            return Err(Error::RightsChanged("the prepared statement".into()));
+        }
         if stmt
             .database
             .as_ref()
@@ -265,8 +372,8 @@ impl SqlSession {
             ));
         }
         if stmt.plan_settings_stamp != self.settings.plan_settings_stamp() {
-            return Err(Error::SqlExec(
-                "prepared statement invalidated: planner-affecting session settings changed".into(),
+            return Err(Error::StatementInvalidated(
+                "planner-affecting session settings changed".into(),
             ));
         }
         if let Some(owner) = stmt.session_id {
@@ -275,9 +382,7 @@ impl SqlSession {
                     "prepared statement belongs to a different session".into(),
                 ));
             }
-            let invalid = || {
-                Error::SqlExec("prepared statement invalidated: temporary schema changed".into())
-            };
+            let invalid = || Error::StatementInvalidated("temporary schema changed".into());
             let t = self.temp.as_ref().ok_or_else(invalid)?;
             for &(id, version) in &stmt.temp_schema_stamps {
                 if t.table(id)
@@ -300,13 +405,13 @@ impl SqlSession {
         for stamp in &stmt.name_stamps {
             if self.resolves_to_temp(&stamp.name, stamp.index) != stamp.temp {
                 let now = if stamp.temp { "permanent" } else { "temporary" };
-                return Err(Error::SqlExec(format!(
-                    "prepared statement invalidated: '{}' now names a {now} object",
+                return Err(Error::StatementInvalidated(format!(
+                    "'{}' now names a {now} object",
                     stamp.name
                 )));
             }
         }
-        if let Some(t) = &self.temp {
+        if let Some(t) = self.visible_temp() {
             for &(id, _) in &stmt.schema_stamps {
                 if !stmt.ordinary_stamps.is_empty() && !stmt.direct_tables.contains(&id) {
                     continue;
@@ -316,8 +421,8 @@ impl SqlSession {
                     .get_table_handle(id)
                     .is_ok_and(|table| t.id(&table.schema.read().unwrap().name).is_some())
                 {
-                    return Err(Error::SqlExec(
-                        "prepared statement invalidated: temporary table shadows a relation".into(),
+                    return Err(Error::StatementInvalidated(
+                        "temporary table shadows a relation".into(),
                     ));
                 }
             }
@@ -330,8 +435,8 @@ impl SqlSession {
                     .iter()
                     .any(|(name, _)| t.id(name).is_some())
             {
-                return Err(Error::SqlExec(
-                    "prepared statement invalidated: temporary table shadows a view".into(),
+                return Err(Error::StatementInvalidated(
+                    "temporary table shadows a view".into(),
                 ));
             }
         }
@@ -353,7 +458,18 @@ impl SqlSession {
         stmt: &PreparedStatement,
         params: &[Value],
     ) -> Result<SqlResult> {
-        self.validate_prepared(stmt)?;
+        let result = self.execute_prepared_inner(stmt, params);
+        self.returned(result, stmt.reads_ordinary_views())
+    }
+
+    fn execute_prepared_inner(
+        &mut self,
+        stmt: &PreparedStatement,
+        params: &[Value],
+    ) -> Result<SqlResult> {
+        let rights = self.rights()?;
+        let caller = rights.as_ref().map(caller);
+        self.validate_prepared(stmt, caller)?;
         let memory = self
             .settings
             .effective_memory_manager(self.db.memory_manager(), &self.db.config().exec);
@@ -383,6 +499,7 @@ impl SqlSession {
             execute_session_plan(
                 &self.db,
                 self.temp.as_ref(),
+                caller,
                 &mut self.active_txn,
                 &mut self.settings,
                 &stmt.plan,
@@ -420,7 +537,19 @@ impl SqlSession {
         params: &[Value],
         cancel: CancelToken,
     ) -> Result<SqlBatchStream<'_>> {
-        self.validate_prepared(stmt)?;
+        let stream = self.open_stream(stmt, params, cancel);
+        self.returned(stream, stmt.reads_ordinary_views())
+    }
+
+    fn open_stream(
+        &self,
+        stmt: &PreparedStatement,
+        params: &[Value],
+        cancel: CancelToken,
+    ) -> Result<SqlBatchStream<'_>> {
+        let rights = self.rights()?;
+        let caller = rights.as_ref().map(caller);
+        self.validate_prepared(stmt, caller)?;
         let memory = self
             .settings
             .effective_memory_manager(self.db.memory_manager(), &self.db.config().exec);
@@ -429,6 +558,7 @@ impl SqlSession {
             execute_session_stream(
                 &self.db,
                 self.temp.as_ref(),
+                caller,
                 &self.active_txn,
                 &self.settings,
                 &stmt.plan,
@@ -440,6 +570,7 @@ impl SqlSession {
         match stream {
             Ok(mut stream) => {
                 stream.view_uses = uses;
+                stream.user = self.errors(stmt.reads_ordinary_views());
                 Ok(stream)
             }
             Err(err) => {
@@ -455,6 +586,20 @@ impl SqlSession {
         } else {
             Ok(ViewUses::default())
         }
+    }
+}
+
+fn caller((user, rights): &(UserId, Arc<Rights>)) -> Caller<'_> {
+    Caller {
+        user: *user,
+        rights,
+    }
+}
+
+fn rights_stamp(caller: Caller<'_>) -> RightsStamp {
+    RightsStamp {
+        user: caller.user,
+        version: caller.rights.version,
     }
 }
 

@@ -68,13 +68,15 @@ fn lock(stored: &Mutex<Stored>) -> MutexGuard<'_, Stored> {
 }
 
 impl RightsStore {
-    fn current(&self) -> Arc<Rights> {
+    pub(crate) fn current(&self) -> Arc<Rights> {
         Arc::clone(&self.current.read().unwrap_or_else(|e| e.into_inner()))
     }
 
-    #[cfg(test)]
     pub(crate) fn version(&self) -> u64 {
-        self.current().version
+        self.current
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .version
     }
 
     #[cfg(test)]
@@ -242,6 +244,7 @@ fn decode(row: &[Value]) -> Option<StoredRow> {
         (Value::VarChar(name), Value::VarChar(sql)) => Some(Condition {
             sql: sql.clone(),
             relation_name: name.clone(),
+            expr: None,
         }),
         _ => {
             damaged = true;
@@ -361,11 +364,12 @@ impl Database {
                 };
                 let condition = match (condition, relation) {
                     (Some(sql), Some((_, name))) => {
-                        let condition = Condition {
+                        let mut condition = Condition {
                             sql: sql.clone(),
                             relation_name: name.clone(),
+                            expr: None,
                         };
-                        condition::check(&condition, &all)?;
+                        condition.expr = Some(Arc::new(condition::bind(&condition, &all)?));
                         Some(condition)
                     }
                     _ => None,
@@ -595,13 +599,16 @@ impl Database {
             let last = right.columns.as_ref().and_then(|columns| columns.last());
             if last.is_some_and(|last| *last as usize >= columns.len()) {
                 right.problem = Some("a column does not exist".into());
-            } else if let Some(condition) = &right.condition {
-                let checked = crate::stack::preparing(self.memory_manager(), || {
-                    condition::check(condition, &columns)
+            } else if let Some(condition) = &mut right.condition {
+                let bound = crate::stack::preparing(self.memory_manager(), || {
+                    condition::bind(condition, &columns)
                 });
-                right.problem = checked
-                    .err()
-                    .map(|err| format!("the condition cannot be bound: {err}"));
+                match bound {
+                    Ok(expr) => condition.expr = Some(Arc::new(expr)),
+                    Err(err) => {
+                        right.problem = Some(format!("the condition cannot be bound: {err}"));
+                    }
+                }
             }
         }
     }
@@ -661,7 +668,7 @@ impl Database {
         lock(&self.rights().stored).check_known()
     }
 
-    fn relation_columns(&self, id: RelationId) -> Option<Vec<ColumnMeta>> {
+    pub(crate) fn relation_columns(&self, id: RelationId) -> Option<Vec<ColumnMeta>> {
         match id {
             RelationId::Table(id) => {
                 let columns = self.table_schema(id).ok()?.columns.into_iter();

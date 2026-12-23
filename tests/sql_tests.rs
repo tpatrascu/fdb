@@ -240,7 +240,7 @@ fn sql_oltp_fast_paths_and_prepared_statements() {
         .unwrap();
     assert!(matches!(
         s.execute_prepared(&prep_get, &[id1]),
-        Err(Error::SqlExec(_))
+        Err(Error::StatementInvalidated(_))
     ));
 
     let _ = std::fs::remove_dir_all(&dir);
@@ -927,9 +927,10 @@ fn ordinary_views_expand_in_the_callers_snapshot() {
         );
         let mut stream = s.execute_stream("SELECT * FROM available").unwrap();
         other.execute_batch("DROP VIEW totals; DROP VIEW available; CREATE VIEW available AS SELECT * FROM stock").unwrap();
-        assert!(
-            matches!(stream.next_batch(), Some(Err(Error::SqlExec(msg))) if msg.starts_with("prepared statement invalidated:"))
-        );
+        assert!(matches!(
+            stream.next_batch(),
+            Some(Err(Error::StatementInvalidated(_)))
+        ));
         drop(stream);
         assert!(s.execute_prepared(&prepared, &[]).is_err());
     }
@@ -1012,9 +1013,10 @@ fn ordinary_views_protect_dependencies_and_keep_saved_names_private() {
         assert!(s.execute("CREATE VIEW more AS SELECT 1 AS x").is_err());
         s.execute_batch("ROLLBACK; DROP VIEW w; DROP VIEW v; CREATE VIEW v AS SELECT * FROM t")
             .unwrap();
-        assert!(
-            matches!(s.execute_prepared(&direct, &[]), Err(Error::SqlExec(msg)) if msg.starts_with("prepared statement invalidated:"))
-        );
+        assert!(matches!(
+            s.execute_prepared(&direct, &[]),
+            Err(Error::StatementInvalidated(_))
+        ));
         s.execute_batch(
             "DROP VIEW v; DROP VIEW IF EXISTS v; DROP MATERIALIZED VIEW m; DROP TABLE t",
         )
@@ -2206,7 +2208,7 @@ fn a_prepared_view_write_keeps_its_route_or_fails() {
                  BEGIN INSERT INTO log VALUES (NEW.x); END"
             )
         };
-        let stale = |r: fdb::Result<SqlResult>| matches!(r, Err(Error::SqlExec(m)) if m.starts_with("prepared statement invalidated:"));
+        let stale = |r: fdb::Result<SqlResult>| matches!(r, Err(Error::StatementInvalidated(_)));
         let update = "UPDATE outer_v SET x = x + 1 WHERE id = 1";
         let up = s.prepare(update).unwrap();
         let del = s.prepare("DELETE FROM outer_v WHERE id = 99").unwrap();

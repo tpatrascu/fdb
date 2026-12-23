@@ -1,5 +1,6 @@
 use super::*;
 use crate::dbsp::view::MaterializedView;
+use crate::rights::{Caller, ReadAccess};
 
 /// Base table metadata a relation reference binds against.
 pub(crate) struct RelationTable {
@@ -26,6 +27,11 @@ pub(crate) trait RelationCatalog {
     fn view_boundaries(&self) -> bool {
         false
     }
+    /// How the user of a statement reads a relation, or an error if it may not. `None` without a
+    /// user, also while a definition is bound that runs with the rights of the host.
+    fn read_access(&self, _name: &str) -> Result<Option<ReadAccess>> {
+        Ok(None)
+    }
 }
 
 impl RelationCatalog for Database {
@@ -46,6 +52,10 @@ impl RelationCatalog for SessionCatalog<'_> {
     }
     fn view_boundaries(&self) -> bool {
         self.view_boundaries
+    }
+    fn read_access(&self, name: &str) -> Result<Option<ReadAccess>> {
+        let read = |caller: Caller<'_>| caller.read(self.db, name);
+        self.caller.map(read).transpose()
     }
     fn relation_table(&self, name: &str) -> Result<Option<RelationTable>> {
         let Ok(table_id) = self.table_id(name) else {

@@ -1,8 +1,8 @@
 # Specification for users and permissions
 
 **Status** — Proposed V1 extension, based on `5865624` and on
-[Z-set ingestion](zset_ingestion.md) as specified. Rights can be stored but are not
-enforced yet, see the [results](../plans/user_permissions_results.md).
+[Z-set ingestion](zset_ingestion.md) as specified. Rights can be stored and
+limit what a session with a user reads. Users cannot write yet, see the [results](../plans/user_permissions_results.md).
 
 **Scope** — Limit what each app can read and change when several apps share one
 database. A **user** in fdb stands for a program, such as an app or a plugin,

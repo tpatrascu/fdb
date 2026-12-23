@@ -144,6 +144,9 @@ pub enum Error {
     SqlParse(String),
     SqlPlan(String),
     SqlExec(String),
+    /// A relation, index or trigger that a prepared statement or an open stream uses was changed or
+    /// dropped. Prepare the statement again.
+    StatementInvalidated(String),
     /// A schema change needs a moment without active transactions. Holds what was refused, for
     /// example `drop table 't'`. Nothing was changed.
     TransactionsActive(String),
@@ -223,11 +226,36 @@ pub enum Error {
     /// snapshot of this transaction.
     SubscriptionNotReady(String),
     SubscriptionNotFound(String),
-    /// There is no database user with this name.
+    /// There is no database user with this name, or not anymore.
     UserNotFound(String),
+    /// The user has some right to the relation, but not this one. Or, without a relation, users
+    /// cannot run such a statement at all.
+    AccessDenied {
+        action: String,
+        relation: Option<String>,
+    },
+    /// The named thing, such as a prepared statement, was made with other rights than those that
+    /// apply now, or by somebody else. Make it again, which may then be refused.
+    RightsChanged(String),
+    /// Only the host may see why a call of a session with a user failed, with
+    /// [`SqlSession::last_original_error`](crate::sql::SqlSession::last_original_error).
+    Withheld,
     SubscriptionAlreadyExists(String),
     /// The subscription cannot be created or continued like this.
     SubscriptionInvalid(String),
+}
+
+/// A transaction, or none if its ID is withheld from a user.
+struct Txn(TxnId);
+
+impl fmt::Display for Txn {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.0.is_none() {
+            write!(f, "the transaction")
+        } else {
+            write!(f, "transaction {}", self.0.0)
+        }
+    }
 }
 
 /// Render an 8-byte file magic as `0x..` hex so a non-ASCII magic is still diagnosable.
@@ -371,6 +399,12 @@ impl fmt::Display for Error {
             Error::IndexNotFound(name) => write!(f, "index '{name}' not found"),
             Error::IndexIdNotFound(id) => write!(f, "index id {} not found", id.0),
             Error::IndexAlreadyExists(name) => write!(f, "index '{name}' already exists"),
+            Error::UniqueViolation { index, table } if index.is_empty() => {
+                write!(
+                    f,
+                    "duplicate key value violates a unique constraint on table '{table}'"
+                )
+            }
             Error::UniqueViolation { index, table } => {
                 write!(
                     f,
@@ -383,6 +417,9 @@ impl fmt::Display for Error {
                     "index key length {len} bytes exceeds maximum {max} bytes"
                 )
             }
+            Error::WriteConflict { holder, .. } if holder.is_none() => {
+                write!(f, "MVCC write-write conflict")
+            }
             Error::WriteConflict { row_id, holder } => {
                 write!(
                     f,
@@ -390,9 +427,9 @@ impl fmt::Display for Error {
                     holder.0
                 )
             }
-            Error::TxnNotActive(txn) => write!(f, "transaction {} is not active", txn.0),
+            Error::TxnNotActive(txn) => write!(f, "{} is not active", Txn(*txn)),
             Error::TxnNeedsAbort(txn) => {
-                write!(f, "transaction {} must abort after a failed write", txn.0)
+                write!(f, "{} must abort after a failed write", Txn(*txn))
             }
             Error::PageFull { page_id } => write!(f, "page {} is full", page_id.0),
             Error::PageVersionChainFull { page_id, row_id } => {
@@ -414,6 +451,9 @@ impl fmt::Display for Error {
             Error::SqlParse(msg) => write!(f, "SQL parse error: {msg}"),
             Error::SqlPlan(msg) => write!(f, "SQL plan error: {msg}"),
             Error::SqlExec(msg) => write!(f, "SQL execution error: {msg}"),
+            Error::StatementInvalidated(reason) => {
+                write!(f, "prepared statement invalidated: {reason}")
+            }
             Error::TransactionsActive(action) => write!(
                 f,
                 "SQL execution error: cannot {action} while transactions are active"
@@ -445,8 +485,13 @@ impl fmt::Display for Error {
                 abort_error,
             } => write!(
                 f,
-                "transaction {} outcome is unknown; reopen for recovery (commit: {commit_error}, abort: {abort_error})",
-                txn_id.0
+                "{} outcome is unknown; reopen for recovery (commit: {commit_error}, abort: {abort_error})",
+                Txn(*txn_id)
+            ),
+            Error::CommittedWithDegradedCdc { commit_ts: 0, .. } => write!(
+                f,
+                "the transaction IS COMMITTED and durable -- do NOT retry it; only the logical CDC \
+                 stream is affected"
             ),
             Error::CommittedWithDegradedCdc {
                 txn_id,
@@ -519,6 +564,19 @@ impl fmt::Display for Error {
                 "the initial copy of subscription '{name}' is not complete in this snapshot"
             ),
             Error::UserNotFound(name) => write!(f, "user '{name}' not found"),
+            Error::AccessDenied {
+                action,
+                relation: Some(relation),
+            } => write!(f, "access denied: no {action} right to '{relation}'"),
+            Error::AccessDenied {
+                action,
+                relation: None,
+            } => write!(f, "access denied: a user cannot run {action}"),
+            Error::RightsChanged(what) => write!(
+                f,
+                "{what} was made with other rights than those that apply now, make it again"
+            ),
+            Error::Withheld => write!(f, "the statement failed, only the host can see why"),
             Error::SubscriptionNotFound(name) => write!(f, "subscription '{name}' not found"),
             Error::SubscriptionAlreadyExists(name) => {
                 write!(f, "subscription '{name}' already exists")
@@ -526,11 +584,11 @@ impl fmt::Display for Error {
             Error::SubscriptionInvalid(reason) => write!(f, "invalid subscription: {reason}"),
             Error::CdcConsumerRaced { txn } => write!(
                 f,
-                "transaction {} is NOT committed: a CDC consumer (durable slot or materialized \
+                "{} is NOT committed: a CDC consumer (durable slot or materialized \
                  view) was registered after the transaction had already discarded its logical \
                  deltas, so it cannot emit a correct change frame -- abort and retry it; the \
                  retry records its deltas",
-                txn.0
+                Txn(*txn)
             ),
         }
     }

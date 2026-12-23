@@ -946,6 +946,20 @@ impl Lowerer {
                 }
                 Ok((sub_node, sub_cols))
             }
+            BoundSource::Restricted(restricted) => {
+                let (mut node, cols) = self.lower_relation(&restricted.relation, outer_scopes)?;
+                // Directly above the scan and without a projection, so that the optimizer still
+                // sees a filtered scan and can use its indexes.
+                if let Some(condition) = &restricted.condition {
+                    let map = (0..).map(ColId).zip(cols.iter().copied()).collect();
+                    node = self.graph.add_node(RelNode::Filter {
+                        input: node,
+                        predicates: MirExpr::split_conjuncts(condition.remap_cols(&map)),
+                    });
+                }
+                node = self.graph.add_node(RelNode::Boundary { input: node });
+                Ok((node, restricted.columns.iter().map(|&i| cols[i]).collect()))
+            }
             BoundSource::TableFunc { kind, args } => {
                 let mut mir_args = Vec::with_capacity(args.len());
                 for arg in args {

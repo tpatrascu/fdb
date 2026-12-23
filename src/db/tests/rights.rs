@@ -324,6 +324,11 @@ fn a_damaged_row_grants_nothing_and_the_database_opens() {
         );
         if start == on_t {
             assert_eq!(lost, [select_t], "{what}: {state}");
+            let mut session = SqlSession::new(Arc::clone(&copy.db));
+            session.set_user(Some("one")).unwrap();
+            let read = session.execute("SELECT * FROM t");
+            assert!(matches!(read, Err(Error::TableNotFound(_))), "{what}");
+            drop(session);
             // A new statement repairs it.
             copy.change(&["GRANT SELECT ON t TO one WHERE a > 1"]);
         } else {

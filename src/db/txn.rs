@@ -1051,6 +1051,7 @@ impl<D: std::ops::Deref<Target = Database>> TxnOps<D> {
             temp: self.temp.as_ref().map(|t| t.store.as_ref()),
             multiway_join: Default::default(),
             view_boundaries: false,
+            caller: None,
         }
     }
 

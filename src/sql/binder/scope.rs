@@ -1,4 +1,6 @@
 use super::*;
+use crate::ingest::RelationId;
+use crate::rights::ReadAccess;
 
 #[derive(Debug, Clone)]
 pub(super) enum CteEntry {
@@ -762,7 +764,9 @@ pub(super) fn bind_table_factor_query(
                 }
             }
             let ident = alias.as_ref().map(|a| &a.name);
-            let mut rel = match bind_relation(ctx.db, &tname, ident, offset) {
+            // Before anything else, so that a hidden relation never shows in another error.
+            let access = ctx.db.read_access(&tname)?;
+            let rel = match bind_relation(ctx.db, &tname, ident, offset) {
                 Ok(rel) => {
                     ctx.bindings.record(&rel);
                     rel
@@ -791,6 +795,11 @@ pub(super) fn bind_table_factor_query(
                         &mut ctx.expansion,
                     )
                     .map_err(|e| {
+                        if access.is_some() && !matches!(e, Error::MemoryLimitExceeded { .. }) {
+                            // It can name what the user does not see. Users only get to know
+                            // that something is wrong with the schema.
+                            return Error::InvalidSchema(format!("view '{tname}': {e}"));
+                        }
                         // Nothing protects the sources once the view itself is dropped.
                         if db.ordinary_view_id(&tname) == Some(entry.view_id) {
                             e
@@ -800,11 +809,16 @@ pub(super) fn bind_table_factor_query(
                     })?;
                     let qualifier = ident.map(normalize_ident).unwrap_or_else(|| tname.clone());
                     BoundRelation {
-                        boundary,
+                        // A restricted relation is one as a whole.
+                        boundary: boundary && access.is_none(),
                         ..derived_relation(query, tname, qualifier, offset)
                     }
                 }
                 Err(e) => return Err(e),
+            };
+            let mut rel = match access {
+                Some(access) => restricted_relation(ctx.db, rel, &access)?,
+                None => rel,
             };
             apply_column_aliases(
                 &mut rel.columns,
@@ -913,6 +927,53 @@ pub(super) fn derived_relation(
         indexes: Vec::new(),
         boundary: false,
     }
+}
+
+/// `relation` with the columns and rows that `access` allows. `_row_id` is not among them: its gaps
+/// show how many hidden rows there are.
+fn restricted_relation(
+    db: &dyn RelationCatalog,
+    relation: BoundRelation,
+    access: &ReadAccess,
+) -> Result<BoundRelation> {
+    // The name was looked up twice.
+    let same = match (&relation.source, access.relation) {
+        (BoundSource::Table(table), RelationId::Table(id)) => *table == id,
+        (BoundSource::View { registration_id }, RelationId::View(id)) => (db.ordinary_database())
+            .and_then(|db| db.view_by_id(id))
+            .is_some_and(|view| view.registration_id() == *registration_id),
+        (BoundSource::Derived(query), RelationId::View(id)) => {
+            query.expanded_view.as_ref().is_some_and(|v| v.id == id)
+        }
+        _ => false,
+    };
+    if !same {
+        return Err(Error::SqlPlan(format!(
+            "relation '{}' changed during binding",
+            relation.name
+        )));
+    }
+    let shown = |(i, column): &(usize, &ScopeColumn)| !column.is_system && access.shows_column(*i);
+    let (positions, columns): (Vec<_>, Vec<_>) = (relation.columns.iter().enumerate())
+        .filter(shown)
+        .map(|(i, column)| (i, column.clone()))
+        .unzip();
+    Ok(BoundRelation {
+        name: relation.name.clone(),
+        alias: relation.alias.clone(),
+        offset: relation.offset,
+        width: columns.len(),
+        user_col_count: columns.len(),
+        columns,
+        schema_version: None,
+        indexes: Vec::new(),
+        boundary: true,
+        source: BoundSource::Restricted(Box::new(RestrictedRelation {
+            relation,
+            columns: positions,
+            condition: access.condition()?,
+        })),
+    })
 }
 
 pub(super) struct Scope<'a> {

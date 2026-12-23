@@ -195,12 +195,12 @@ impl Lowerer {
                     BoundSetExpr::Select(sel) => {
                         work.push(Task::From(sel));
                         if let Some(from) = &sel.from {
-                            if let BoundSource::Derived(q) = &from.base.source {
+                            if let Some(q) = from.base.source.derived_query() {
                                 work.extend([Task::Save(q), Task::Query(q)]);
                             }
                             for j in &from.joins {
                                 if !j.is_lateral
-                                    && let BoundSource::Derived(q) = &j.right.source
+                                    && let Some(q) = j.right.source.derived_query()
                                 {
                                     work.extend([Task::Save(q), Task::Query(q)]);
                                 }

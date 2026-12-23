@@ -1,5 +1,8 @@
+use std::sync::Arc;
+
 use super::view_dml::ExpandedView;
 use super::*;
+use crate::sql::ir::MirExpr;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExplainMode {
@@ -249,6 +252,33 @@ pub enum BoundSource {
         kind: TableFuncKind,
         args: Vec<HirExpr>,
     },
+    /// What a user reads of a table or view (UP-9), always a
+    /// [`RelNode::Boundary`](crate::sql::ir::RelNode::Boundary).
+    Restricted(Box<RestrictedRelation>),
+}
+
+impl BoundSource {
+    /// The query of a derived table or an ordinary view.
+    pub(crate) fn derived_query(&self) -> Option<&BoundQuery> {
+        match self {
+            Self::Derived(query) => Some(query),
+            Self::Restricted(restricted) => match &restricted.relation.source {
+                Self::Derived(query) => Some(query),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct RestrictedRelation {
+    /// The table or view as the host reads it. It refers to nothing outside.
+    pub relation: BoundRelation,
+    /// The positions in `relation` of the columns that the user reads.
+    pub(crate) columns: Vec<usize>,
+    /// Only rows for which this is `TRUE`. `ColId(i)` is column `i` of `relation`.
+    pub(crate) condition: Option<Arc<MirExpr>>,
 }
 
 #[derive(Debug, Clone, PartialEq)]

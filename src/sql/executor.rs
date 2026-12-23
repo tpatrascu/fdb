@@ -24,7 +24,10 @@ use crate::exec::pipeline::{ExecContext, PipelineBatchIter};
 use crate::exec::spill::{MemoryManager, MemoryReservation};
 use crate::exec::telemetry::{ExecutionProgress, RecursionProgress};
 use crate::exec::{AtomicExecutionStats, ExecutionConfig, ExecutionStats};
+use crate::ingest::RelationId;
+use crate::rights::{Caller, UserErrors};
 use crate::sql::SqlResult;
+use crate::sql::binder::RelationCatalog;
 use crate::sql::binder::{
     BoundAlterDatabaseCdc, BoundCdcDbOption, BoundConflictAction, BoundConflictTarget, BoundMerge,
     BoundMergeAction, BoundOnConflict, BoundRetentionAction, BoundRetentionFieldUpdate,
@@ -35,7 +38,7 @@ use crate::sql::planner::PhysicalPlan;
 use crate::sql::settings::{SessionExecSettings, SessionSettings, SettingKey};
 use crate::sql::types::{ColumnMeta, coerce_value, format_value, row_id_comparison_pivot};
 use crate::sql::views::{create_dbsp_materialized_view, view_columns};
-use crate::types::{DataType, IndexId, RowId, TableId, TableSchema, Value, ViewId};
+use crate::types::{DataType, IndexId, RowId, TableId, TableSchema, UserId, Value, ViewId};
 
 #[derive(Default)]
 struct CancelState {
@@ -231,13 +234,29 @@ pub struct SqlBatchStream<'a> {
     cancelled: CancelToken,
     /// Keeps the views of the statement from expiring until the stream is dropped.
     pub(crate) view_uses: ViewUses,
+    /// Set if the stream belongs to a session with a user.
+    pub(crate) user: Option<UserErrors>,
 }
 
 impl<'a> SqlBatchStream<'a> {
     /// Pull the next non-empty [`ExecBatch`], returning `None` when exhausted or cancelled.
     pub fn next_batch(&mut self) -> Option<Result<ExecBatch>> {
+        let batch = self.next_batch_inner()?;
+        Some(match &self.user {
+            Some(user) => user.convert(&self.db, batch),
+            None => batch,
+        })
+    }
+
+    fn next_batch_inner(&mut self) -> Option<Result<ExecBatch>> {
         if self.cancelled.is_cancelled() {
             return self.finish(None);
+        }
+        // Also for batches that already exist: no row reaches a user after its right is gone.
+        if !matches!(self.inner, StreamInner::Done)
+            && let Err(e) = self.stamps.validate_rights(&self.db)
+        {
+            return self.finish(Some(e));
         }
         // Re-check the catalog stamps before producing another pipeline batch: this stream can
         // outlive an `ALTER TABLE ADD COLUMN` or a view drop, neither of which is
@@ -395,12 +414,16 @@ pub fn execute_plan(
     params: &[Value],
     last_stats: &mut ExecutionStats,
 ) -> Result<SqlResult> {
-    execute_session_plan(db, None, active_txn, settings, plan, params, last_stats)
+    execute_session_plan(
+        db, None, None, active_txn, settings, plan, params, last_stats,
+    )
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn execute_session_plan(
     db: &Arc<Database>,
     temp: Option<&Arc<SessionTempStore>>,
+    caller: Option<Caller<'_>>,
     active_txn: &mut Option<OwnedTransaction>,
     settings: &mut SessionSettings,
     plan: &PhysicalPlan,
@@ -412,9 +435,13 @@ pub(crate) fn execute_session_plan(
     ));
     let res = {
         let _stmt_guard = crate::exec::xxh3::StatementExecGuard::enter(&stmt_state);
-        execute_plan_inner(db, temp, active_txn, settings, plan, params, last_stats)
+        execute_plan_inner(
+            db, temp, caller, active_txn, settings, plan, params, last_stats,
+        )
     };
+    // A user cannot change settings, so its `setseed` ends with the statement.
     if res.is_ok()
+        && caller.is_none()
         && let Some(seed) = stmt_state.take_pending_seed()
     {
         settings.set(SettingKey::RandomSeed, &Value::Float64(seed), false)?;
@@ -422,20 +449,25 @@ pub(crate) fn execute_session_plan(
     res
 }
 
+#[allow(clippy::too_many_arguments)]
 fn execute_plan_inner(
     db: &Arc<Database>,
     temp: Option<&Arc<SessionTempStore>>,
+    caller: Option<Caller<'_>>,
     active_txn: &mut Option<OwnedTransaction>,
     settings: &mut SessionSettings,
     plan: &PhysicalPlan,
     params: &[Value],
     last_stats: &mut ExecutionStats,
 ) -> Result<SqlResult> {
+    // Users cannot name the temporary tables of the host. Its transactions still serve them.
+    let visible_temp = temp.filter(|_| caller.is_none());
     let catalog = SessionCatalog {
         db,
-        temp: temp.map(Arc::as_ref),
+        temp: visible_temp.map(Arc::as_ref),
         multiway_join: settings.multiway_join(),
         view_boundaries: false,
+        caller,
     };
     *last_stats = ExecutionStats::default();
     if !matches!(plan, PhysicalPlan::RollbackTxn)
@@ -465,9 +497,12 @@ fn execute_plan_inner(
             let commit_stats = AtomicExecutionStats::default();
             let ts = txn.commit_with_stats(&commit_stats)?;
             *last_stats = commit_stats.snapshot();
-            Ok(SqlResult::CommandOk {
-                tag: format!("COMMIT (ts={ts})"),
-            })
+            // The timestamp counts the commits of everybody.
+            let tag = match caller {
+                Some(_) => "COMMIT".into(),
+                None => format!("COMMIT (ts={ts})"),
+            };
+            Ok(SqlResult::CommandOk { tag })
         }
         PhysicalPlan::RollbackTxn => {
             let Some(txn) = active_txn.take() else {
@@ -556,8 +591,9 @@ fn execute_plan_inner(
             })
         }
         PhysicalPlan::ShowTables => {
+            let shown = |name: &String| caller.is_none_or(|caller| caller.can_read(db, name));
             let mut rows = Vec::new();
-            if let Some(store) = temp {
+            if let Some(store) = visible_temp {
                 for name in store.names() {
                     rows.push(vec![
                         Value::VarChar(name),
@@ -565,13 +601,14 @@ fn execute_plan_inner(
                     ]);
                 }
             }
-            for t in db.list_tables() {
+            for t in db.list_tables().into_iter().filter(shown) {
                 rows.push(vec![Value::VarChar(t), Value::VarChar("TABLE".into())]);
             }
-            for name in db.ordinary_view_names() {
+            for name in db.ordinary_view_names().into_iter().filter(shown) {
                 rows.push(vec![Value::VarChar(name), Value::VarChar("VIEW".into())]);
             }
-            for (name, in_memory) in db.list_views_and_storage() {
+            let views = db.list_views_and_storage().into_iter();
+            for (name, in_memory) in views.filter(|(name, _)| shown(name)) {
                 let kind = if in_memory {
                     "IN MEMORY MATERIALIZED VIEW"
                 } else {
@@ -588,10 +625,18 @@ fn execute_plan_inner(
             })
         }
         PhysicalPlan::DescribeTable { name } => {
-            if let Ok(tid) = catalog.table_id(name) {
+            let access = catalog.read_access(name)?;
+            let shown = |i: usize| access.as_ref().is_none_or(|access| access.shows_column(i));
+            // The name could mean something else by now, so a user sees what was checked.
+            let table = match access.as_ref().map(|access| access.relation) {
+                Some(RelationId::Table(id)) => Some(id),
+                Some(RelationId::View(_)) => None,
+                None => catalog.table_id(name).ok(),
+            };
+            if let Some(tid) = table {
                 let schema = catalog.table_schema(tid)?;
                 let mut rows = Vec::with_capacity(schema.columns.len());
-                for c in &schema.columns {
+                for (_, c) in schema.columns.iter().enumerate().filter(|(i, _)| shown(*i)) {
                     rows.push(vec![
                         Value::VarChar(c.name.clone()),
                         Value::VarChar(c.data_type.name().to_string()),
@@ -611,14 +656,15 @@ fn execute_plan_inner(
                     rows,
                 });
             }
-            if let Some(cols) = db
-                .ordinary_view(name)
-                .map(|v| v.columns)
-                .or_else(|| db.get_view(name).map(|view| view_columns(&view)))
-            {
-                let rows = cols
-                    .into_iter()
-                    .map(|c| {
+            let cols = match &access {
+                Some(access) => db.relation_columns(access.relation),
+                None => (db.ordinary_view(name).map(|v| v.columns))
+                    .or_else(|| db.get_view(name).map(|view| view_columns(&view))),
+            };
+            if let Some(cols) = cols {
+                let rows = (cols.into_iter().enumerate())
+                    .filter(|(i, _)| shown(*i))
+                    .map(|(_, c)| {
                         vec![
                             Value::VarChar(c.name),
                             Value::VarChar(c.data_type.name().to_string()),
@@ -969,6 +1015,7 @@ fn execute_plan_inner(
         PhysicalPlan::ShowIndexes { table_name } => {
             let defs = match table_name {
                 Some(tname) => {
+                    catalog.read_access(tname)?;
                     let tid = catalog.table_id(tname)?;
                     catalog.list_indexes(tid)?
                 }
@@ -977,6 +1024,11 @@ fn execute_plan_inner(
             let mut rows = Vec::with_capacity(defs.len());
             for def in defs {
                 let schema = catalog.table_schema(def.table_id)?;
+                if let Some(caller) = caller
+                    && !caller.can_read_index(db, &schema.name, &def)
+                {
+                    continue;
+                }
                 let col_names: Vec<&str> = def
                     .column_indices
                     .iter()
@@ -1718,13 +1770,16 @@ pub fn execute_plan_stream<'a>(
     params: &[Value],
     cancel: CancelToken,
 ) -> Result<SqlBatchStream<'a>> {
-    execute_session_stream(db, None, active_txn, settings, plan, stamps, params, cancel)
+    execute_session_stream(
+        db, None, None, active_txn, settings, plan, stamps, params, cancel,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn execute_session_stream<'a>(
     db: &Arc<Database>,
     temp: Option<&Arc<SessionTempStore>>,
+    caller: Option<Caller<'_>>,
     active_txn: &'a Option<OwnedTransaction>,
     settings: &SessionSettings,
     plan: &PhysicalPlan,
@@ -1787,6 +1842,7 @@ pub(crate) fn execute_session_stream<'a>(
                 stats,
                 cancelled: cancel,
                 view_uses: ViewUses::default(),
+                user: None,
                 inner,
             })
         }
@@ -1831,6 +1887,7 @@ pub(crate) fn execute_session_stream<'a>(
                 stats: AtomicExecutionStats::from_stats(stats_val),
                 cancelled: cancel,
                 view_uses: ViewUses::default(),
+                user: None,
                 inner: StreamInner::Static(batches.into_iter()),
             })
         }
@@ -1858,6 +1915,7 @@ pub(crate) fn execute_session_stream<'a>(
                 stats: AtomicExecutionStats::default(),
                 cancelled: cancel,
                 view_uses: ViewUses::default(),
+                user: None,
                 inner: StreamInner::Static(batches.into_iter()),
             })
         }
@@ -1879,6 +1937,7 @@ pub(crate) fn execute_session_stream<'a>(
             let SqlResult::Query { columns, rows } = execute_session_plan(
                 db,
                 temp,
+                caller,
                 &mut no_txn,
                 &mut cloned_settings,
                 plan,
@@ -1908,6 +1967,7 @@ pub(crate) fn execute_session_stream<'a>(
                 stats: AtomicExecutionStats::default(),
                 cancelled: cancel,
                 view_uses: ViewUses::default(),
+                user: None,
                 inner: StreamInner::Static(batches.into_iter()),
             })
         }
@@ -2066,6 +2126,8 @@ fn ensure_no_open_txn(active_txn: &Option<OwnedTransaction>, op: &str) -> Result
 /// after the schema it was planned against is gone.
 #[derive(Debug, Clone, Default)]
 pub struct PreparedStamps {
+    /// The user and the version of the rights.
+    pub(crate) rights: Option<RightsStamp>,
     schema: Vec<(TableId, u32)>,
     views: Vec<(String, u64)>,
     ordinary: Vec<(String, ViewId)>,
@@ -2082,6 +2144,7 @@ impl PreparedStamps {
         indexes: Vec<(IndexId, TableId)>,
     ) -> Self {
         Self {
+            rights: None,
             schema,
             views,
             ordinary,
@@ -2091,8 +2154,27 @@ impl PreparedStamps {
 
     /// Re-check every stamp against the live catalog.
     pub fn validate(&self, db: &Database) -> Result<()> {
+        self.validate_rights(db)?;
         validate_stamps(db, &self.schema, &self.views, &self.ordinary, &self.indexes)
     }
+}
+
+impl PreparedStamps {
+    fn validate_rights(&self, db: &Database) -> Result<()> {
+        match self.rights {
+            Some(stamp) if stamp.version != db.rights().version() => {
+                Err(Error::RightsChanged("the stream".into()))
+            }
+            _ => Ok(()),
+        }
+    }
+}
+
+/// The user that a statement was prepared for, and the version of the rights it was bound with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct RightsStamp {
+    pub user: UserId,
+    pub version: u64,
 }
 
 /// Re-check a prepared statement's catalog stamps against the live catalog.
@@ -2111,12 +2193,8 @@ pub(crate) fn validate_stamps(
     ordinary: &[(String, ViewId)],
     indexes: &[(IndexId, TableId)],
 ) -> Result<()> {
-    let vanished = |tid: TableId| {
-        Error::SqlExec(format!(
-            "prepared statement invalidated: table id {} no longer exists",
-            tid.0
-        ))
-    };
+    let vanished =
+        |tid: TableId| Error::StatementInvalidated(format!("table id {} no longer exists", tid.0));
     for &(tid, expected_ver) in schema {
         let version = db.table_schema_version(tid).map_err(|_| vanished(tid))?;
         if version != expected_ver {
@@ -2124,8 +2202,8 @@ pub(crate) fn validate_stamps(
             // table also vanishes in that window, report that instead of naming it by id
             // inside a "schema changed" message.
             let name = db.table_schema(tid).map_err(|_| vanished(tid))?.name;
-            return Err(Error::SqlExec(format!(
-                "prepared statement invalidated: schema of table '{name}' changed (v{expected_ver} -> v{version})"
+            return Err(Error::StatementInvalidated(format!(
+                "schema of table '{name}' changed (v{expected_ver} -> v{version})"
             )));
         }
     }
@@ -2134,21 +2212,18 @@ pub(crate) fn validate_stamps(
     }
     for (name, id) in ordinary {
         if db.ordinary_view_id(name) != Some(*id) {
-            return Err(Error::SqlExec(format!(
-                "prepared statement invalidated: view '{name}' was dropped or replaced"
+            return Err(Error::StatementInvalidated(format!(
+                "view '{name}' was dropped or replaced"
             )));
         }
     }
     for &(iid, expected_tid) in indexes {
         let def = db.index_def(iid).map_err(|_| {
-            Error::SqlExec(format!(
-                "prepared statement invalidated: index id {} no longer exists",
-                iid.0
-            ))
+            Error::StatementInvalidated(format!("index id {} no longer exists", iid.0))
         })?;
         if def.table_id != expected_tid {
-            return Err(Error::SqlExec(format!(
-                "prepared statement invalidated: index '{}' no longer belongs to table {}",
+            return Err(Error::StatementInvalidated(format!(
+                "index '{}' no longer belongs to table {}",
                 def.name, expected_tid.0
             )));
         }
@@ -2167,8 +2242,8 @@ pub(crate) fn prepared_view(
 }
 
 pub(crate) fn stale_view(name: &str) -> Error {
-    Error::SqlExec(format!(
-        "prepared statement invalidated: materialized view '{name}' was dropped or replaced"
+    Error::StatementInvalidated(format!(
+        "materialized view '{name}' was dropped or replaced"
     ))
 }
 

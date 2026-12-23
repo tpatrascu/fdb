@@ -5,14 +5,16 @@ use crate::sql::ir::{ColInfo, MirExpr};
 use crate::sql::opt::rewrite::is_infallible_pred;
 use crate::sql::types::ColumnMeta;
 
-/// Fail unless `condition` can decide about rows with these columns.
+/// Bind `condition` over rows with these columns. Column `i` becomes `ColId(i)`.
 ///
 /// It must not be able to fail either: an error for a hidden row would show that the row exists.
 /// The optimizer decides that, as for the filters of a query, but before it simplifies anything:
 /// `false AND 1 / a = 1` is refused as well.
-pub(super) fn check(condition: &Condition, columns: &[ColumnMeta]) -> Result<()> {
+pub(super) fn bind(condition: &Condition, columns: &[ColumnMeta]) -> Result<MirExpr> {
     const ROLE: &str = "the condition of a right";
-    let Condition { sql, relation_name } = condition;
+    let Condition {
+        sql, relation_name, ..
+    } = condition;
     bind_row_predicate(relation_name, columns.iter().cloned(), sql, ROLE, |expr| {
         let columns: Vec<_> = columns
             .iter()
@@ -22,8 +24,9 @@ pub(super) fn check(condition: &Condition, columns: &[ColumnMeta]) -> Result<()>
                 nullable: c.nullable,
             })
             .collect();
-        if is_infallible_pred(&MirExpr::from_bound_expr(&expr)?, &columns) {
-            return Ok(());
+        let expr = MirExpr::from_bound_expr(&expr)?;
+        if is_infallible_pred(&expr, &columns) {
+            return Ok(expr);
         }
         Err(Error::SqlPlan(format!(
             "{ROLE} must not be able to fail: use only comparisons, BETWEEN, IN lists of literals, \

@@ -42,8 +42,12 @@ fn bind_statement_with_ctas(
     keys: &CteExtensions,
     definition: Option<&ViewDefinition>,
 ) -> Result<BoundStatement> {
+    if db.caller.is_some() {
+        check_user_statement(&stmt)?;
+    }
     match stmt {
         AstStmt::Query(mut q) => match take_select_into(&mut q) {
+            Some(_) if db.caller.is_some() => Err(refused_statement("SELECT INTO")),
             Some(into) => bind_select_into(db, into, &q, keys),
             None => Ok(BoundStatement::Query(bind_query(db, &q, keys)?)),
         },
@@ -330,6 +334,8 @@ mod scope;
 use scope::*;
 mod dml;
 use dml::*;
+mod user;
+use user::*;
 mod rights;
 pub(crate) use rights::parse_rights_statement;
 use rights::*;

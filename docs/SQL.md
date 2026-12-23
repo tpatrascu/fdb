@@ -467,7 +467,7 @@ SHOW GRANTS [ON relation | FOR user];
 ```
 
 > [!IMPORTANT]
-> Rights are stored but **not enforced yet**: a session cannot act for a user, and every session may do everything.
+> **A session has every right until the host calls [`SqlSession::set_user`](RUST_API.md#sessions-with-a-user).** With a user, it can read so far, but not write or change the schema yet, even with a right to do so.
 
 A user stands for a program whose SQL the host runs, not for a person. `action` is `SELECT`, `INSERT`, `UPDATE` or `DELETE`, and `relation` is a permanent table, an ordinary view or a materialized view. Temporary tables are never meant, even if one has the same name.
 
@@ -477,6 +477,9 @@ A user stands for a program whose SQL the host runs, not for a person. `action` 
 - **Condition.** It limits every action of the statement to rows for which it is `TRUE`. It is a Boolean expression on the columns of the relation, also those that the user may not read. **It must not be able to fail**, so only comparisons, `BETWEEN`, `IN` lists of literals, `LIKE` and `IS NULL` on columns and literals of matching types are allowed, combined with `AND`, `OR` and `NOT`. Arithmetic, casts, functions, subqueries and parameters are not. A string is not converted either: write `TIMESTAMP '2026-01-01 00:00:00'` instead of the string alone.
 - **Renamed and dropped relations.** A right follows a renamed relation. Its condition may keep using the old name. Dropping a relation removes the rights to it, and a new one of the same name starts without any. The rights to an in-memory view end when the database closes.
 - **When it applies.** A change is durable when the statement returns, also if `sync_on_commit` is off. The statements must run outside an explicit transaction, except for `SHOW`. [`Database::change_rights`](RUST_API.md#users-and-rights-rightsstorers) runs several of them as one change.
+- **Reading as a user.** Without a right, a relation does not exist for the user (`table 't' not found`). With other rights than `SELECT`, reading fails with `access denied`. Otherwise the relation has only the readable columns and rows. `SELECT *` leaves the others out, and naming one fails as if it did not exist. This also applies to `_row_id`, always.
+- **Views read with the rights of the host.** A user needs a right to the view, but not to what the view reads. Its definition runs in full before the conditions of the user, so **no expression in a statement can fail because of a hidden row**. This can cost time, see [Boundaries](SQL_INTERNALS.md#boundaries).
+- **Statements of a user.** Allowed are `SELECT` (without `INTO`), `BEGIN`, `COMMIT`, `ROLLBACK`, `SHOW TABLES`, `SHOW INDEXES` and `DESCRIBE`. Everything else fails with `access denied`, also `EXPLAIN` and `SET`. The three introspection statements only show what the user can read, and an index only if the user reads all its columns. Temporary tables of the session do not exist for users.
 - **`SHOW USERS`:** Returns `(user_name VARCHAR)`, ordered by name.
 - **`SHOW GRANTS`:** Returns `(user_name VARCHAR, action VARCHAR, relation_name VARCHAR, columns VARCHAR, condition VARCHAR, problem VARCHAR)`, ordered by user and relation. `relation_name` is `NULL` for the database, and `columns` is `NULL` for all columns. **If `problem` is not `NULL`, the right grants nothing.** The stored right is then damaged, or its condition can no longer be bound. Run the `GRANT` again.
 
@@ -1109,13 +1112,13 @@ Statistics are measured per pipeline, not per operator, and times cover executio
 - for a write to an ordinary view, whether each view on its path has a trigger for that event, and
 - a weak pointer to the `Database` handle.
 
-`execute_prepared(&stmt, params)` validates these stamps in place and executes with zero re-parsing or re-planning. If a referenced table is altered (`ALTER TABLE`) or dropped (`DROP TABLE`), a referenced index is dropped (`DROP INDEX`), or a referenced view is dropped or recreated, `execute_prepared` returns `Error::SqlExec` instead of reading stale metadata. Incremental row changes to tables or views preserve the binding.
+`execute_prepared(&stmt, params)` validates these stamps in place and executes with zero re-parsing or re-planning. If a referenced table is altered (`ALTER TABLE`) or dropped (`DROP TABLE`), a referenced index is dropped (`DROP INDEX`), or a referenced view is dropped or recreated, `execute_prepared` returns `Error::StatementInvalidated` instead of reading stale metadata. Incremental row changes to tables or views preserve the binding.
 
 For a costed parameterized index range, `EXPLAIN` marks the provisional choice with `recheck_at_bind`. After stamp validation, execution estimates the concrete index bounds against current table statistics and chooses between the index and a PAX scan. Both retain the residual filters. If estimates are unavailable, execution keeps the planned choice.
 
 ### Diagnosing prepared statement invalidation
 
-When `execute_prepared` returns `Error::SqlExec`, check whether the message begins with `prepared statement invalidated:` (stale table, index, or view binding) or `prepared statement belongs to a different database handle` (including a database reopened at the same path). Re-prepare the SQL against the current catalog and adjust the query if the schema changed.
+`execute_prepared` returns `Error::StatementInvalidated` for a stale table, index, or view binding, `Error::RightsChanged` if the statement was prepared for another user or before a change of rights, and `Error::SqlExec` with `prepared statement belongs to a different database handle` for another handle (including a database reopened at the same path). Re-prepare the SQL against the current catalog and adjust the query if the schema changed.
 
 ```rust
 use fdb::{Error, SqlSession, Value};
@@ -1130,7 +1133,7 @@ fn refresh_after_schema_change(session: &mut SqlSession) -> fdb::Result<()> {
     session.execute("ALTER TABLE readings ADD COLUMN label VARCHAR")?;
     assert!(matches!(
         session.execute_prepared(&prepared, &params),
-        Err(Error::SqlExec(message)) if message.starts_with("prepared statement invalidated:")
+        Err(Error::StatementInvalidated(_))
     ));
 
     let refreshed = session.prepare(query)?;
@@ -1293,6 +1296,7 @@ cargo run --locked --bin fdb-sql -- /tmp/my_fdb < schema_and_seed.sql
 | :--- | :--- | :--- | :--- |
 | `<db_dir>` | Yes | — | Path to an existing or new `fdb` database directory (exactly one positional argument) |
 | `--page-size <bytes>` | No | `DEFAULT_PAGE_SIZE` (`32768`) | Page size in bytes when creating a new database (`8192`, `16384`, `32768`, `65536`) |
+| `--user <name>` | No | — | Run all SQL with the rights of this [user](#users-and-rights). `.stats` still counts the whole database |
 | `-c "<sql>"`, `--command "<sql>"` | No | — | Execute one or more semicolon-separated SQL statements non-interactively and exit (dot-commands are not interpreted in `-c` mode) |
 | `-h`, `--help` | No | — | Print usage information to `stderr` and exit with status `0` |
 
@@ -1301,7 +1305,7 @@ cargo run --locked --bin fdb-sql -- /tmp/my_fdb < schema_and_seed.sql
 | Exit Code | Meaning |
 | :--- | :--- |
 | `0` | Success (including `-h` / `--help`) |
-| `1` | Failed to open database, I/O error, or SQL error in `-c` or non-interactive piped `stdin` mode |
+| `1` | Failed to open database, unknown `--user`, I/O error, or SQL error in `-c` or non-interactive piped `stdin` mode |
 | `2` | Invalid CLI usage (missing `<db_dir>`, unknown flag, missing flag value, invalid `--page-size`, or extra positional argument) |
 
 ### Prompts & Multi-Line Buffering

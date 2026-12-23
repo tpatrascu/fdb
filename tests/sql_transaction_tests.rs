@@ -157,7 +157,7 @@ fn prepared_view_queries_pin_the_binding_across_commits_but_reject_replacement()
     ddl.execute("DROP MATERIALIZED VIEW live").unwrap();
     assert!(matches!(
         query.execute_prepared(&select, &[Value::Int32(1)]),
-        Err(Error::SqlExec(message)) if message.contains("invalidated")
+        Err(Error::StatementInvalidated(_))
     ));
 
     // Replacing a registration invalidates plans even when the schema is unchanged.
@@ -170,7 +170,7 @@ fn prepared_view_queries_pin_the_binding_across_commits_but_reject_replacement()
     ] {
         assert!(matches!(
             query.execute_prepared(stmt, params),
-            Err(Error::SqlExec(message)) if message.contains("invalidated")
+            Err(Error::StatementInvalidated(_))
         ));
     }
     assert!(rows(query.execute("SELECT * FROM sink").unwrap()).is_empty());
@@ -183,7 +183,7 @@ fn prepared_view_queries_pin_the_binding_across_commits_but_reject_replacement()
     .unwrap();
     assert!(matches!(
         query.execute_prepared(&first_definition, &[]),
-        Err(Error::SqlExec(message)) if message.contains("invalidated")
+        Err(Error::StatementInvalidated(_))
     ));
     assert_eq!(
         rows(
@@ -232,7 +232,7 @@ fn materialized_view_shape_and_retractions_survive_alter_table() {
         .unwrap();
     assert!(matches!(
         session.execute_prepared(&create_before_alter, &[]),
-        Err(Error::SqlExec(message)) if message.contains("invalidated")
+        Err(Error::StatementInvalidated(_))
     ));
 
     let distinct = vec![
@@ -373,7 +373,7 @@ fn prepared_alter_rejects_changed_or_dropped_table() {
     session.execute("ALTER TABLE t ADD COLUMN z INT").unwrap();
     assert!(matches!(
         session.execute_prepared(&alter, &[]),
-        Err(Error::SqlExec(message)) if message.contains("invalidated")
+        Err(Error::StatementInvalidated(_))
     ));
     assert_eq!(
         session
@@ -389,7 +389,7 @@ fn prepared_alter_rejects_changed_or_dropped_table() {
     session.execute_prepared(&alter, &[]).unwrap();
     assert!(matches!(
         session.execute_prepared(&alter, &[]),
-        Err(Error::SqlExec(message)) if message.contains("invalidated")
+        Err(Error::StatementInvalidated(_))
     ));
 
     let stale = session.prepare("ALTER TABLE t ADD COLUMN w INT").unwrap();
@@ -397,7 +397,7 @@ fn prepared_alter_rejects_changed_or_dropped_table() {
     session.execute("CREATE TABLE t (replacement INT)").unwrap();
     assert!(matches!(
         session.execute_prepared(&stale, &[]),
-        Err(Error::SqlExec(message)) if message.contains("invalidated")
+        Err(Error::StatementInvalidated(_))
     ));
     assert_eq!(
         session
@@ -597,7 +597,7 @@ fn prepared_name_resolved_ddl_never_crosses_between_temporary_and_permanent_name
     s.execute("CREATE TEMP TABLE t (v BIGINT)").unwrap();
     assert!(matches!(
         s.execute_prepared(&drop_permanent, &[]),
-        Err(Error::SqlExec(m)) if m.contains("invalidated")
+        Err(Error::StatementInvalidated(_))
     ));
     assert!(s.execute("SELECT v FROM t").is_ok());
 
@@ -609,7 +609,7 @@ fn prepared_name_resolved_ddl_never_crosses_between_temporary_and_permanent_name
     for stmt in [&drop_temp, &truncate_temp] {
         assert!(matches!(
             s.execute_prepared(stmt, &[]),
-            Err(Error::SqlExec(m)) if m.contains("invalidated")
+            Err(Error::StatementInvalidated(_))
         ));
     }
     assert_eq!(
@@ -633,7 +633,7 @@ fn prepared_name_resolved_ddl_never_crosses_between_temporary_and_permanent_name
     s.execute("CREATE INDEX ix ON l (v)").unwrap();
     assert!(matches!(
         s.execute_prepared(&drop_index, &[]),
-        Err(Error::SqlExec(m)) if m.contains("invalidated")
+        Err(Error::StatementInvalidated(_))
     ));
     assert_eq!(
         rows(s.execute("SHOW INDEXES ON l").unwrap()).len(),

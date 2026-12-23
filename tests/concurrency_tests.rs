@@ -2285,9 +2285,11 @@ fn ordinary_view_ddl_races_other_ddl_reads_and_commits() {
                             loop {
                                 match s.execute(drop) {
                                     // `upper` depends on it, or a snapshot is open.
-                                    Err(Error::SqlExec(_) | Error::TransactionsActive(_)) => {
-                                        thread::yield_now()
-                                    }
+                                    Err(
+                                        Error::SqlExec(_)
+                                        | Error::StatementInvalidated(_)
+                                        | Error::TransactionsActive(_),
+                                    ) => thread::yield_now(),
                                     // The other thread with this kind of view was faster.
                                     Ok(_) | Err(Error::SqlPlan(_)) => break,
                                     Err(e) => panic!("{drop}: {e:?}"),
@@ -2295,7 +2297,10 @@ fn ordinary_view_ddl_races_other_ddl_reads_and_commits() {
                             }
                         }
                         Err(
-                            Error::SqlPlan(_) | Error::SqlExec(_) | Error::TableAlreadyExists(_),
+                            Error::SqlPlan(_)
+                            | Error::SqlExec(_)
+                            | Error::StatementInvalidated(_)
+                            | Error::TableAlreadyExists(_),
                         ) => thread::yield_now(),
                         Err(e) => panic!("{create}: {e:?}"),
                     }
@@ -2317,6 +2322,7 @@ fn ordinary_view_ddl_races_other_ddl_reads_and_commits() {
                     Err(
                         Error::SqlPlan(_)
                         | Error::SqlExec(_)
+                        | Error::StatementInvalidated(_)
                         | Error::TableNotFound(_)
                         | Error::TableIdNotFound(_),
                     ) => thread::yield_now(),
@@ -2340,6 +2346,7 @@ fn ordinary_view_ddl_races_other_ddl_reads_and_commits() {
                         Err(
                             Error::SqlPlan(_)
                             | Error::SqlExec(_)
+                            | Error::StatementInvalidated(_)
                             | Error::TableNotFound(_)
                             | Error::TableIdNotFound(_),
                         ) => {}
@@ -2356,7 +2363,11 @@ fn ordinary_view_ddl_races_other_ddl_reads_and_commits() {
                 let sql = format!("INSERT INTO t VALUES {}", rows.join(","));
                 match s.execute(&sql) {
                     Ok(_) => batch += 1,
-                    Err(Error::CdcConsumerRaced { .. } | Error::SqlExec(_)) => {}
+                    Err(
+                        Error::CdcConsumerRaced { .. }
+                        | Error::SqlExec(_)
+                        | Error::StatementInvalidated(_),
+                    ) => {}
                     Err(e) => panic!("insert: {e:?}"),
                 }
                 if batch % 16 == 0 {
@@ -2456,9 +2467,7 @@ fn trigger_ddl_never_splits_a_running_view_write() {
                         let args = [Value::Int64(x), Value::Int64(w)];
                         let done = match s.execute_prepared(stmt.as_ref().unwrap(), &args) {
                             Ok(_) => true,
-                            Err(Error::SqlExec(m))
-                                if m.starts_with("prepared statement invalidated:") =>
-                            {
+                            Err(Error::StatementInvalidated(_)) => {
                                 stale.fetch_add(1, Ordering::Relaxed);
                                 stmt = None;
                                 false

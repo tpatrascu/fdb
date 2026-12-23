@@ -283,7 +283,7 @@ fn sql_index_scan_planner_explain_cross_numeric_and_invalidation() {
     s.execute("DROP INDEX idx_cat_price").unwrap();
     assert!(matches!(
         s.execute_prepared(&prep, &[Value::VarChar("book".into()), Value::Int64(20)]),
-        Err(Error::SqlExec(msg)) if msg.contains("invalidated")
+        Err(Error::StatementInvalidated(_))
     ));
 
     let _ = std::fs::remove_dir_all(&dir);
@@ -1211,7 +1211,7 @@ fn prepared_plans_are_invalidated_for_every_index_consumer() {
         .unwrap();
 
     let invalidated = |res: Result<SqlResult, Error>, what: &str| match res {
-        Err(Error::SqlExec(msg)) if msg.contains("invalidated") => {}
+        Err(Error::StatementInvalidated(_)) => {}
         other => panic!("{what} should have been invalidated, got {other:?}"),
     };
 

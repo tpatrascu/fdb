@@ -4,17 +4,21 @@
 //! loads and changes them, `condition.rs` checks the row conditions.
 
 mod condition;
+mod errors;
 mod store;
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+pub(crate) use errors::UserErrors;
 pub(crate) use store::RightsStore;
 pub use store::{TABLE_NAME, describe_row};
 
+use crate::db::Database;
 use crate::error::{Error, Result};
 use crate::ingest::RelationId;
-use crate::types::UserId;
+use crate::sql::ir::MirExpr;
+use crate::types::{IndexDef, UserId};
 
 /// What a right allows. The discriminants are stored.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -69,12 +73,24 @@ pub(crate) struct Right {
 }
 
 /// Only rows for which the condition is `TRUE` may be used.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub(crate) struct Condition {
     pub(crate) sql: String,
     /// The name of the relation when the condition was written. It stays an alias after a rename.
     pub(crate) relation_name: String,
+    /// The condition over the columns of the relation, where `ColId(i)` is column `i`. It stays
+    /// valid like the positions of columns. `None` until it was bound.
+    pub(crate) expr: Option<Arc<MirExpr>>,
 }
+
+/// The bound form follows from the text.
+impl PartialEq for Condition {
+    fn eq(&self, other: &Self) -> bool {
+        self.sql == other.sql && self.relation_name == other.relation_name
+    }
+}
+
+impl Eq for Condition {}
 
 #[derive(Debug, Clone)]
 pub(crate) struct Rights {
@@ -102,6 +118,106 @@ impl Rights {
         let mut users = self.users.iter();
         let user = users.find(|(_, n)| *n == name).map(|(id, _)| *id);
         user.ok_or_else(|| Error::UserNotFound(name.into()))
+    }
+
+    /// What `user` may do to `relation`. Its creator may do everything (UP-6).
+    fn access(
+        &self,
+        user: UserId,
+        relation: RelationId,
+        creator: Option<UserId>,
+        action: Action,
+    ) -> Access {
+        if creator == Some(user) {
+            return Access::Granted(None);
+        }
+        let right = |action| {
+            let right = self.rights.get(&(user, Some(relation), action));
+            right.filter(|right| right.problem.is_none())
+        };
+        if let Some(right) = right(action) {
+            return Access::Granted(Some(Arc::clone(right)));
+        }
+        if Action::ALL
+            .into_iter()
+            .any(|action| right(action).is_some())
+        {
+            Access::Denied
+        } else {
+            Access::Hidden
+        }
+    }
+}
+
+enum Access {
+    /// Without a right, there is no limit.
+    Granted(Option<Arc<Right>>),
+    /// The user has another right to the relation, so it may know that it exists.
+    Denied,
+    Hidden,
+}
+
+/// A user and the rights that apply to one call.
+#[derive(Clone, Copy)]
+pub(crate) struct Caller<'a> {
+    pub(crate) user: UserId,
+    pub(crate) rights: &'a Rights,
+}
+
+/// What a user reads of one relation (UP-9).
+pub(crate) struct ReadAccess {
+    pub(crate) relation: RelationId,
+    /// `None` if the user may read everything.
+    right: Option<Arc<Right>>,
+}
+
+impl ReadAccess {
+    pub(crate) fn shows_column(&self, position: usize) -> bool {
+        let columns = self.right.as_ref().and_then(|right| right.columns.as_ref());
+        columns.is_none_or(|columns| {
+            u32::try_from(position).is_ok_and(|p| columns.binary_search(&p).is_ok())
+        })
+    }
+
+    /// The rows for which this is `TRUE` are readable.
+    pub(crate) fn condition(&self) -> Result<Option<Arc<MirExpr>>> {
+        let right = self.right.as_ref();
+        let Some(condition) = right.and_then(|right| right.condition.as_ref()) else {
+            return Ok(None);
+        };
+        // A right whose condition was not bound has a problem and grants nothing.
+        let expr = condition.expr.clone();
+        let expr = expr.ok_or_else(|| Error::InvalidSchema("a condition is not bound".into()))?;
+        Ok(Some(expr))
+    }
+}
+
+impl Caller<'_> {
+    /// How the user reads the permanent relation `name`. A hidden relation fails like a missing
+    /// one.
+    pub(crate) fn read(&self, db: &Database, name: &str) -> Result<ReadAccess> {
+        let relation = db.relation_id(name)?;
+        let creator = db.relation_creator(relation);
+        match (self.rights).access(self.user, relation, creator, Action::Select) {
+            Access::Granted(right) => Ok(ReadAccess { relation, right }),
+            Access::Denied => Err(Error::AccessDenied {
+                action: Action::Select.name().into(),
+                relation: Some(name.into()),
+            }),
+            Access::Hidden => Err(Error::TableNotFound(name.into())),
+        }
+    }
+
+    pub(crate) fn can_read(&self, db: &Database, name: &str) -> bool {
+        self.read(db, name).is_ok()
+    }
+
+    /// Whether the user reads all columns of an index on `table`.
+    pub(crate) fn can_read_index(&self, db: &Database, table: &str, def: &IndexDef) -> bool {
+        self.read(db, table).is_ok_and(|access| {
+            access.relation == RelationId::Table(def.table_id)
+                && def.column_indices.iter().all(|&c| access.shows_column(c))
+        })
     }
 }
 

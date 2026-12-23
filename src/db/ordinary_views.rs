@@ -68,14 +68,14 @@ impl Database {
                 .iter()
                 .find(|v| v.view_id == stamp.view)
             else {
-                return Err(Error::SqlExec(
-                    "prepared statement invalidated: a view it writes through was dropped".into(),
+                return Err(Error::StatementInvalidated(
+                    "a view it writes through was dropped".into(),
                 ));
             };
             let now = catalog.trigger_generations.get(&stamp.view);
             if now.copied().unwrap_or_default().of(stamp.event) != stamp.generation {
-                return Err(Error::SqlExec(format!(
-                    "prepared statement invalidated: {} triggers of view '{}' changed",
+                return Err(Error::StatementInvalidated(format!(
+                    "{} triggers of view '{}' changed",
                     stamp.event.name(),
                     view.name
                 )));

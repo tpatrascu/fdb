@@ -220,8 +220,8 @@ Track temporary shadowing only for names resolved in the caller's scope.
 
 Validate at execution and before each additional pipeline batch. If a
 referenced view was dropped or recreated, the caller's name resolution
-changed or a schema or index stamp is stale, return `Error::SqlExec` with
-the `prepared statement invalidated:` prefix. Do not silently rebind.
+changed or a schema or index stamp is stale, return
+`Error::StatementInvalidated`. Do not silently rebind.
 Ordinary row changes preserve the plan. Repreparing after `ADD COLUMN`
 must still produce the saved view schema.
 

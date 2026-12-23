@@ -93,6 +93,7 @@ pub(super) fn is_temporary(error: &Error, of_source: bool) -> bool {
         | Error::SqlPlan(_)
         // Also a view that depends on a table to be dropped or renamed.
         | Error::SqlExec(_)
+        | Error::StatementInvalidated(_)
         | Error::DuplicateRecursiveKey { .. }
         | Error::RecursionLimitExceeded { .. }
         | Error::ViewNotIncremental(_)
@@ -110,6 +111,9 @@ pub(super) fn is_temporary(error: &Error, of_source: bool) -> bool {
         | Error::SubscriptionNotReady(_)
         | Error::SubscriptionNotFound(_)
         | Error::UserNotFound(_)
+        | Error::AccessDenied { .. }
+        | Error::RightsChanged(_)
+        | Error::Withheld
         | Error::SubscriptionAlreadyExists(_)
         | Error::SubscriptionInvalid(_) => false,
     }

@@ -184,7 +184,7 @@ db.change_rights(&[
 ])?;
 ```
 
-The change is durable when the call returns, also if `sync_on_commit` is off. After `CommitOutcomeUnknown` or an I/O error of the log, the old rights stay in effect and further changes fail until the database is reopened. Rights are not enforced yet.
+The change is durable when the call returns, also if `sync_on_commit` is off. After `CommitOutcomeUnknown` or an I/O error of the log, the old rights stay in effect and further changes fail until the database is reopened. They apply to [sessions with a user](#sessions-with-a-user).
 
 ### Data types and `Value` mapping ([types.rs](../src/types.rs))
 
@@ -803,6 +803,9 @@ See [EXECUTION.md](EXECUTION.md) for the full push-pipeline lifecycle and spill 
 | `new` | `(db: Arc<Database>) -> Self` | Create a new autocommit SQL session. |
 | `db` | `(&self) -> &Arc<Database>` | Borrow the underlying `Arc<Database>`. |
 | `in_transaction` | `(&self) -> bool` | `true` when an explicit `BEGIN` transaction is open. |
+| `set_user` | `(&mut self, user: Option<&str>) -> Result<()>` | Run the following calls with the rights of a user, or without limits for `None`. See [below](#sessions-with-a-user). |
+| `user` | `(&self) -> Option<&str>` | The user that calls run as. |
+| `last_original_error` | `(&self) -> Option<Arc<Error>>` | The full error behind the last one that a call or stream with a user returned. |
 | `set_setting` | `(&mut self, name: &str, value: Value) -> Result<()>` | Validate and set a session-scoped setting (`max_recursion_rounds`, `max_recursion_rows`, `random_seed`, `recursive_lazy_build_threshold`, `statement_memory_limit_bytes`, `worker_threads`). |
 | `setting` | `(&self, name: &str) -> Result<Value>` | Read the current typed `Value` of a session setting (including active `SET LOCAL` transaction overrides). |
 | `settings` | `(&self) -> &SessionSettings` | Borrow the full `SessionSettings` state for this session. |
@@ -817,6 +820,26 @@ See [EXECUTION.md](EXECUTION.md) for the full push-pipeline lifecycle and spill 
 | `execute_stream_params_with_token` | `(&self, sql: &str, params: &[Value], cancel: CancelToken) -> Result<SqlBatchStream<'_>>` | Like `execute_stream_params`, with a caller-supplied `CancelToken` active during eager upstream pipeline breakers (sorts, hash builds, CTE spools) as well as subsequent batch pulls. |
 | `execute_prepared_stream` | `(&self, stmt: &PreparedStatement, params: &[Value]) -> Result<SqlBatchStream<'_>>` | Stream a previously prepared read-only statement. |
 | `execute_prepared_stream_with_token` | `(&self, stmt: &PreparedStatement, params: &[Value], cancel: CancelToken) -> Result<SqlBatchStream<'_>>` | Stream a prepared read-only statement with an upfront `CancelToken`. |
+
+### Sessions with a user
+
+A host that runs the SQL of an app sets the [user](SQL.md#users-and-rights) of this app first:
+
+```rust
+session.set_user(Some("reports"))?;
+let result = session.execute(sql_of_the_app);
+if result.is_err() {
+    // Can name what the app must not know.
+    eprintln!("{:?}", session.last_original_error());
+}
+session.set_user(None)?;
+```
+
+- **The user belongs to each call, not to the transaction.** A host can begin a transaction, let a user read in it and commit it afterwards. The user also sees what the host changed in it, as far as its rights go.
+- **An unknown user** fails with `UserNotFound` and the session keeps its user. If the user is dropped later, every further call fails, also after a new user got the same name.
+- **A change of rights applies to the next call.** Statements that a user prepared before and open streams then fail with `RightsChanged`. This also happens if the rights of another user changed. A prepared statement only runs for whoever prepared it.
+- **Only SQL is restricted.** Never let the app reach the `SqlSession` or the `Database` itself: `db`, `set_setting`, `last_exec_stats` and `SqlBatchStream::stats` work as before, and the counters include hidden rows.
+- **Time is not hidden.** How long a statement takes can depend on hidden rows.
 
 ### `SqlResult` variants ([sql/mod.rs](../src/sql/mod.rs))
 

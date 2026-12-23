@@ -14,6 +14,7 @@ use crate::db::{Database, backfill_index};
 use crate::error::{Error, Result};
 use crate::index::{self, IndexHandle};
 use crate::mvcc::txn::{Snapshot, TxnManager};
+use crate::rights::Caller;
 use crate::storage::{buffer_pool::BufferPool, disk::DiskManager};
 use crate::types::{
     ColumnDef, DataType, IndexDef, IndexId, Lsn, PageId, RowId, TEMP_ID_BIT, TableId, TableSchema,
@@ -529,6 +530,9 @@ pub(crate) struct SessionCatalog<'a> {
     pub multiway_join: crate::sql::settings::MultiwayJoinMode,
     /// Bind every ordinary view as a boundary (UP-10).
     pub view_boundaries: bool,
+    /// The user that the statement runs as. Then `temp` is `None`, because the temporary tables of
+    /// the host do not exist for users.
+    pub caller: Option<Caller<'a>>,
 }
 impl Deref for SessionCatalog<'_> {
     type Target = Database;
@@ -543,6 +547,7 @@ impl<'a> SessionCatalog<'a> {
             temp: None,
             multiway_join: Default::default(),
             view_boundaries: false,
+            caller: None,
         }
     }
     pub fn table_id(&self, name: &str) -> Result<TableId> {

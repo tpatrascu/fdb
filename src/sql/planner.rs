@@ -36,6 +36,7 @@ use crate::sql::binder::{
     BoundUpdate, BoundViewRoute, BoundViewWrite, CteId, ExplainMode, JoinKind, TriggerStamp,
     ViewCheck,
 };
+use crate::sql::executor::RightsStamp;
 use crate::sql::expr::{BinaryOp, BoundExpr, combine_conjuncts, split_conjuncts};
 use crate::sql::ir::lower::lower_query;
 use crate::sql::ir::{
@@ -74,6 +75,15 @@ pub struct PreparedStatement {
     /// Names that DDL resolves again on every run. See [`NameStamp`].
     pub(crate) name_stamps: Vec<NameStamp>,
     pub(crate) database: Option<Weak<Database>>,
+    /// The user that the statement was prepared for, `None` for the host.
+    pub(crate) rights: Option<RightsStamp>,
+}
+
+impl PreparedStatement {
+    /// Whether the definition of an ordinary view is part of the statement.
+    pub(crate) fn reads_ordinary_views(&self) -> bool {
+        !self.ordinary_stamps.is_empty()
+    }
 }
 
 /// A table or index name that a DDL statement looks up when it runs, and whether it named a
@@ -487,6 +497,7 @@ pub(crate) fn plan_statement_with_mode(
         index_stamps,
         plan_settings_stamp: 0,
         database: None,
+        rights: None,
         session_id: None,
         temp_schema_stamps: vec![],
         temp_index_stamps: vec![],

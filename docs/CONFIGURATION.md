@@ -256,7 +256,7 @@ Public inside `fdb::sql::opt::OptimizeConfig` (not re-exported at the crate root
 The [`fdb-sql`](../src/bin/fdb-sql.rs) binary exposes one storage configuration flag:
 
 ```bash
-fdb-sql <db_dir> [--page-size <8192|16384|32768|65536>] [-c "<sql>"]
+fdb-sql <db_dir> [--page-size <8192|16384|32768|65536>] [--user <name>] [-c "<sql>"]
 ```
 
 - `--page-size <bytes>` sets `DbConfig::page_size` (default `32768`). All other `DbConfig` fields use `DbConfig::default()`.

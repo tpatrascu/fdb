@@ -3,6 +3,7 @@
 use super::*;
 use crate::ingest::RelationId;
 use crate::rights::RightsStore;
+use crate::types::UserId;
 
 impl Database {
     pub(crate) fn rights(&self) -> &RightsStore {
@@ -40,6 +41,19 @@ impl Database {
             }
         }
         self.view_by_id(id).map(|view| view.name().into())
+    }
+
+    /// `None` if the host created the relation, or if it is gone.
+    pub(crate) fn relation_creator(&self, id: RelationId) -> Option<UserId> {
+        let id = match id {
+            RelationId::Table(id) => return self.get_table_handle(id).ok()?.creator(),
+            RelationId::View(id) => id,
+        };
+        let catalog = self.catalog.read().unwrap();
+        match catalog.ordinary_views.iter().find(|v| v.view_id == id) {
+            Some(view) => view.creator,
+            None => catalog.view_creators.get(&id).map(|creator| creator.user),
+        }
     }
 
     /// The highest ID of a user, dropped or not, that the catalog mentions. 0 if there is none.

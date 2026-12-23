@@ -494,8 +494,7 @@ invalidate the write.
 Validate the route and retain a consistent set of definitions before reading
 candidates or starting actions. Concurrent DDL must either precede validation
 or leave this execution on its pinned route for all rows. A stale plan fails
-with `Error::SqlExec` and the `prepared statement invalidated:` prefix before
-side effects. Repreparing selects the current route.
+with `Error::StatementInvalidated` before side effects. Repreparing selects the current route.
 
 **UV-25.** Report `VIEW` in `SHOW TABLES`. `DESCRIBE` uses the saved output
 schema and null defaults. `SHOW TRIGGERS` returns `(view_name, trigger_name,

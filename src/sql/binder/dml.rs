@@ -394,6 +394,7 @@ pub(super) fn bind_update(
         | BoundSource::RecursiveSelf(_)
         | BoundSource::RecursiveState(_)
         | BoundSource::Derived(_)
+        | BoundSource::Restricted(_)
         | BoundSource::TableFunc { .. } => {
             return Err(Error::SqlPlan(format!("cannot UPDATE '{}'", rel.name)));
         }
@@ -486,6 +487,7 @@ fn bind_update_from(
         | BoundSource::RecursiveSelf(_)
         | BoundSource::RecursiveState(_)
         | BoundSource::Derived(_)
+        | BoundSource::Restricted(_)
         | BoundSource::TableFunc { .. } => {
             return Err(Error::SqlPlan(format!(
                 "cannot UPDATE '{}'",
@@ -708,6 +710,7 @@ pub(super) fn bind_delete(
         | BoundSource::RecursiveSelf(_)
         | BoundSource::RecursiveState(_)
         | BoundSource::Derived(_)
+        | BoundSource::Restricted(_)
         | BoundSource::TableFunc { .. } => {
             return Err(Error::SqlPlan(format!("cannot DELETE from '{}'", rel.name)));
         }
@@ -754,6 +757,7 @@ fn bind_delete_using(
         | BoundSource::RecursiveSelf(_)
         | BoundSource::RecursiveState(_)
         | BoundSource::Derived(_)
+        | BoundSource::Restricted(_)
         | BoundSource::TableFunc { .. } => {
             return Err(Error::SqlPlan(format!(
                 "cannot DELETE from '{}'",

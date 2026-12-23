@@ -1,0 +1,491 @@
+//! What a session with a user says about an error (UP-11).
+
+use std::sync::{Arc, Mutex};
+
+use super::Caller;
+use crate::db::Database;
+use crate::error::{Error, Result};
+use crate::types::{TxnId, UserId};
+
+/// What decides how much of an error a user may see.
+struct ErrorScope<'a> {
+    db: &'a Database,
+    caller: Caller<'a>,
+    /// The statement was bound and contains the definition of an ordinary view. That names hidden
+    /// relations, and its expressions see hidden rows, so an error may quote a value from one.
+    reads_views: bool,
+}
+
+impl ErrorScope<'_> {
+    /// `error` without anything that the user cannot read.
+    ///
+    /// There is no wildcard, so that every new error gets a decision. When in doubt, the answer is
+    /// [`Error::Withheld`]: the host still finds the original in
+    /// [`SqlSession::last_original_error`](crate::sql::SqlSession::last_original_error).
+    fn for_user(&self, error: &Error) -> Error {
+        match error {
+            // These name only what the statement itself names, or limits that the host chose.
+            Error::SqlParse(message) => Error::SqlParse(message.clone()),
+            Error::UserNotFound(name) => Error::UserNotFound(name.clone()),
+            Error::RightsChanged(what) => Error::RightsChanged(what.clone()),
+            Error::AccessDenied { action, relation } => Error::AccessDenied {
+                action: action.clone(),
+                relation: relation.clone(),
+            },
+            Error::MemoryLimitExceeded { requested, limit } => Error::MemoryLimitExceeded {
+                requested: *requested,
+                limit: *limit,
+            },
+            Error::SpillLimitExceeded {
+                requested,
+                active,
+                limit,
+            } => Error::SpillLimitExceeded {
+                requested: *requested,
+                active: *active,
+                limit: *limit,
+            },
+            Error::IndexKeyTooLarge { len, max } => Error::IndexKeyTooLarge {
+                len: *len,
+                max: *max,
+            },
+            Error::Cancelled => Error::Cancelled,
+            Error::Withheld => Error::Withheld,
+
+            // Outside of views, these are about names in the statement and rows of the user.
+            Error::TableNotFound(name) if !self.reads_views => Error::TableNotFound(name.clone()),
+            Error::TableAlreadyExists(name) if !self.reads_views => {
+                Error::TableAlreadyExists(name.clone())
+            }
+            Error::IndexNotFound(name) if !self.reads_views => Error::IndexNotFound(name.clone()),
+            Error::IndexAlreadyExists(name) if !self.reads_views => {
+                Error::IndexAlreadyExists(name.clone())
+            }
+            Error::SqlPlan(message) if !self.reads_views => Error::SqlPlan(message.clone()),
+            Error::SqlExec(message) if !self.reads_views => Error::SqlExec(message.clone()),
+            Error::Arrow(error) if !self.reads_views => Error::SqlExec(error.to_string()),
+            Error::DuplicateRecursiveKey { cte, round } if !self.reads_views => {
+                Error::DuplicateRecursiveKey {
+                    cte: cte.clone(),
+                    round: *round,
+                }
+            }
+            Error::RecursionLimitExceeded {
+                cte,
+                kind,
+                count,
+                limit,
+            } if !self.reads_views => Error::RecursionLimitExceeded {
+                cte: cte.clone(),
+                kind: *kind,
+                count: *count,
+                limit: *limit,
+            },
+            Error::TableNotFound(_)
+            | Error::TableAlreadyExists(_)
+            | Error::IndexNotFound(_)
+            | Error::IndexAlreadyExists(_)
+            | Error::SqlPlan(_)
+            | Error::SqlExec(_)
+            | Error::Arrow(_)
+            | Error::DuplicateRecursiveKey { .. }
+            | Error::RecursionLimitExceeded { .. } => Error::Withheld,
+
+            // Without the names and IDs. A row ID shows how many hidden rows there are.
+            Error::StatementInvalidated(_) => {
+                Error::StatementInvalidated("something that it depends on was changed".into())
+            }
+            Error::WriteConflict { .. } => Error::WriteConflict {
+                row_id: 0,
+                holder: TxnId::NONE,
+            },
+            Error::TxnNotActive(_) => Error::TxnNotActive(TxnId::NONE),
+            Error::TxnNeedsAbort(_) => Error::TxnNeedsAbort(TxnId::NONE),
+            Error::CdcConsumerRaced { .. } => Error::CdcConsumerRaced { txn: TxnId::NONE },
+            Error::CommitOutcomeUnknown {
+                commit_error,
+                abort_error,
+                ..
+            } => Error::CommitOutcomeUnknown {
+                txn_id: TxnId::NONE,
+                commit_error: Box::new(self.for_user(commit_error)),
+                abort_error: Box::new(self.for_user(abort_error)),
+            },
+            // The caller has to know that the transaction is committed.
+            Error::CommittedWithDegradedCdc { source, .. } => Error::CommittedWithDegradedCdc {
+                txn_id: TxnId::NONE,
+                commit_ts: 0,
+                source: Box::new(self.for_user(source)),
+            },
+            Error::UniqueViolation { index, table } => self.unique_violation(index, table),
+
+            // The column may be hidden, and nothing here says which table it belongs to. U4 and U6
+            // decide while they check the row.
+            Error::NotNullViolation { .. } | Error::TypeMismatch { .. } => Error::Withheld,
+            // Can name anything, or show how much hidden data there is. U4 to U7 let through what
+            // their statements need.
+            Error::TransactionsActive(_)
+            | Error::ViewNotIncremental(_)
+            | Error::ViewMemoryExceeded { .. }
+            | Error::ViewEvicted { .. }
+            | Error::LateEvent { .. }
+            | Error::ReplicatedTableReadOnly { .. }
+            | Error::IngestConflict { .. }
+            | Error::IngestRejected { .. }
+            | Error::IngestTargetInvalid(_)
+            | Error::IngestSequence { .. }
+            | Error::IngestStreamFenced(_)
+            | Error::IngestFrameCorrupt(_)
+            | Error::SubscriptionNotReady(_)
+            | Error::SubscriptionNotFound(_)
+            | Error::SubscriptionAlreadyExists(_)
+            | Error::SubscriptionInvalid(_)
+            | Error::TableIdNotFound(_)
+            | Error::IndexIdNotFound(_) => Error::Withheld,
+
+            // Storage, corruption and internal errors.
+            Error::Io(_)
+            | Error::InvalidConfig(_)
+            | Error::InvalidSchema(_)
+            | Error::Unsupported(_)
+            | Error::CorruptPage { .. }
+            | Error::UnsupportedFileFormat { .. }
+            | Error::UnsupportedFormatVersion { .. }
+            | Error::CorruptWal { .. }
+            | Error::SpillCorrupt { .. }
+            | Error::CdcCorrupt { .. }
+            | Error::ViewCheckpointCorrupt { .. }
+            | Error::CdcSlotExpired { .. }
+            | Error::CdcSlotNotFound(_)
+            | Error::CdcSlotAlreadyExists(_)
+            | Error::CdcInvalidSubscription(_)
+            | Error::CdcBootstrapPending(_)
+            | Error::CdcStaleGeneration(_)
+            | Error::CdcRepairRequired { .. }
+            | Error::CdcInvalidAck { .. }
+            | Error::PageFull { .. }
+            | Error::PageVersionChainFull { .. }
+            | Error::BufferPoolFull
+            | Error::ScanCursorFailed
+            | Error::PagePinned(_)
+            | Error::RecoveryRequired(_) => Error::Withheld,
+        }
+    }
+
+    /// Names the index only if the user reads all its columns, and nothing if it does not read the
+    /// table.
+    fn unique_violation(&self, index: &str, table: &str) -> Error {
+        if !self.caller.can_read(self.db, table) {
+            return Error::Withheld;
+        }
+        let shown = (self.db.all_indexes().iter())
+            .any(|def| def.name == index && self.caller.can_read_index(self.db, table, def));
+        Error::UniqueViolation {
+            index: if shown { index.into() } else { String::new() },
+            table: table.into(),
+        }
+    }
+}
+
+/// The user of a session and the last error that it caused.
+#[derive(Clone)]
+pub(crate) struct UserErrors {
+    pub(crate) user: UserId,
+    /// Shared by the session and its streams.
+    pub(crate) last: Arc<Mutex<Option<Arc<Error>>>>,
+    /// See [`ErrorScope::reads_views`].
+    pub(crate) reads_views: bool,
+}
+
+impl UserErrors {
+    /// Keep the original error for the host, and return what the user may see of it.
+    pub(crate) fn convert<T>(&self, db: &Database, result: Result<T>) -> Result<T> {
+        result.map_err(|error| {
+            let rights = db.rights().current();
+            let caller = Caller {
+                user: self.user,
+                rights: &rights,
+            };
+            let scope = ErrorScope {
+                db,
+                caller,
+                reads_views: self.reads_views,
+            };
+            let shown = scope.for_user(&error);
+            *self.last.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(error));
+            shown
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::error::RecursionLimitKind;
+    use crate::ingest::{ConflictKind, RowConflict};
+    use crate::types::{IndexId, PageId, TableId};
+
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum Treatment {
+        /// The user sees it as it is.
+        Kept,
+        /// Like `Kept`, but withheld if the statement contains the definition of a view.
+        KeptOutsideViews,
+        /// The same error without names, numbers and texts.
+        Cleaned,
+        Withheld,
+    }
+    use Treatment::*;
+
+    /// One example of every error. The patterns also make up a `match` without a wildcard, so a new
+    /// error does not compile until it has an entry here.
+    macro_rules! examples {
+        ($($pattern:pat => $treatment:expr, $example:expr;)*) => {
+            #[allow(dead_code)]
+            fn all_are_listed(error: &Error) {
+                #[deny(unreachable_patterns)]
+                match error { $($pattern => {})* }
+            }
+
+            fn examples() -> Vec<(&'static str, Treatment, Error)> {
+                vec![$({
+                    let example = $example;
+                    assert!(matches!(&example, $pattern), "{}", stringify!($pattern));
+                    (stringify!($pattern), $treatment, example)
+                }),*]
+            }
+        };
+    }
+
+    const NUMBER: u64 = 4711;
+
+    fn secret() -> String {
+        "secret".into()
+    }
+
+    fn inner() -> Box<Error> {
+        Box::new(Error::InvalidSchema(secret()))
+    }
+
+    examples! {
+        Error::Io(_) => Withheld, Error::Io(std::io::Error::other("secret"));
+        Error::Arrow(_) => Cleaned,
+            Error::Arrow(arrow_schema::ArrowError::DivideByZero);
+        Error::InvalidConfig(_) => Withheld, Error::InvalidConfig(secret());
+        Error::CorruptPage { .. } => Withheld,
+            Error::CorruptPage { page_id: PageId(NUMBER as _), reason: secret() };
+        Error::UnsupportedFileFormat { .. } => Withheld,
+            Error::UnsupportedFileFormat { found: [1; 8], expected: &[2; 8] };
+        Error::UnsupportedFormatVersion { .. } => Withheld,
+            Error::UnsupportedFormatVersion { found: 1, expected: 2 };
+        Error::CorruptWal { .. } => Withheld,
+            Error::CorruptWal { offset: NUMBER, reason: secret() };
+        Error::MemoryLimitExceeded { .. } => Kept,
+            Error::MemoryLimitExceeded { requested: 1, limit: 2 };
+        Error::ViewMemoryExceeded { .. } => Withheld,
+            Error::ViewMemoryExceeded { view: secret(), requested: 1, limit: 2 };
+        Error::ViewEvicted { .. } => Withheld,
+            Error::ViewEvicted {
+                view: secret(),
+                at_commit_ts: NUMBER,
+                full_view: secret(),
+                requested: 1,
+                limit: 2,
+            };
+        Error::SpillLimitExceeded { .. } => Kept,
+            Error::SpillLimitExceeded { requested: 1, active: 2, limit: 3 };
+        Error::SpillCorrupt { .. } => Withheld,
+            Error::SpillCorrupt { path: "secret".into(), reason: secret() };
+        Error::CdcCorrupt { .. } => Withheld,
+            Error::CdcCorrupt { path: "secret".into(), offset: NUMBER, reason: secret() };
+        Error::ViewCheckpointCorrupt { .. } => Withheld,
+            Error::ViewCheckpointCorrupt {
+                view: secret(),
+                path: "secret".into(),
+                reason: secret(),
+            };
+        Error::CdcSlotExpired { .. } => Withheld,
+            Error::CdcSlotExpired { slot: secret(), requested_ts: 1, min_available_ts: NUMBER };
+        Error::CdcSlotNotFound(_) => Withheld, Error::CdcSlotNotFound(secret());
+        Error::CdcSlotAlreadyExists(_) => Withheld, Error::CdcSlotAlreadyExists(secret());
+        Error::CdcInvalidSubscription(_) => Withheld, Error::CdcInvalidSubscription(secret());
+        Error::CdcBootstrapPending(_) => Withheld, Error::CdcBootstrapPending(secret());
+        Error::CdcStaleGeneration(_) => Withheld, Error::CdcStaleGeneration(secret());
+        Error::CdcRepairRequired { .. } => Withheld,
+            Error::CdcRepairRequired { at_commit_ts: NUMBER, reason: secret() };
+        Error::CdcInvalidAck { .. } => Withheld,
+            Error::CdcInvalidAck { slot: secret(), requested: 1, delivered: NUMBER };
+        Error::InvalidSchema(_) => Withheld, Error::InvalidSchema(secret());
+        Error::TypeMismatch { .. } => Withheld,
+            Error::TypeMismatch { column: secret(), expected: "a", actual: "b" };
+        Error::NotNullViolation { .. } => Withheld, Error::NotNullViolation { column: secret() };
+        Error::TableNotFound(_) => KeptOutsideViews, Error::TableNotFound(secret());
+        Error::TableIdNotFound(_) => Withheld, Error::TableIdNotFound(TableId(NUMBER as _));
+        Error::TableAlreadyExists(_) => KeptOutsideViews, Error::TableAlreadyExists(secret());
+        Error::IndexNotFound(_) => KeptOutsideViews, Error::IndexNotFound(secret());
+        Error::IndexIdNotFound(_) => Withheld, Error::IndexIdNotFound(IndexId(NUMBER as _));
+        Error::IndexAlreadyExists(_) => KeptOutsideViews, Error::IndexAlreadyExists(secret());
+        // `a_unique_violation_names_only_a_readable_index` covers a readable table.
+        Error::UniqueViolation { .. } => Withheld,
+            Error::UniqueViolation { index: secret(), table: secret() };
+        Error::IndexKeyTooLarge { .. } => Kept, Error::IndexKeyTooLarge { len: 1, max: 2 };
+        Error::WriteConflict { .. } => Cleaned,
+            Error::WriteConflict { row_id: NUMBER, holder: TxnId(NUMBER) };
+        Error::TxnNotActive(_) => Cleaned, Error::TxnNotActive(TxnId(NUMBER));
+        Error::TxnNeedsAbort(_) => Cleaned, Error::TxnNeedsAbort(TxnId(NUMBER));
+        Error::PageFull { .. } => Withheld, Error::PageFull { page_id: PageId(NUMBER as _) };
+        Error::PageVersionChainFull { .. } => Withheld,
+            Error::PageVersionChainFull { page_id: PageId(NUMBER as _), row_id: NUMBER };
+        Error::BufferPoolFull => Withheld, Error::BufferPoolFull;
+        Error::ScanCursorFailed => Withheld, Error::ScanCursorFailed;
+        Error::PagePinned(_) => Withheld, Error::PagePinned(PageId(NUMBER as _));
+        Error::RecoveryRequired(_) => Withheld, Error::RecoveryRequired(TableId(NUMBER as _));
+        Error::Unsupported(_) => Withheld, Error::Unsupported(secret());
+        Error::SqlParse(_) => Kept, Error::SqlParse("text of the user".into());
+        Error::SqlPlan(_) => KeptOutsideViews, Error::SqlPlan(secret());
+        Error::SqlExec(_) => KeptOutsideViews, Error::SqlExec(secret());
+        Error::StatementInvalidated(_) => Cleaned, Error::StatementInvalidated(secret());
+        Error::TransactionsActive(_) => Withheld, Error::TransactionsActive(secret());
+        Error::DuplicateRecursiveKey { .. } => KeptOutsideViews,
+            Error::DuplicateRecursiveKey { cte: secret(), round: 1 };
+        Error::RecursionLimitExceeded { .. } => KeptOutsideViews,
+            Error::RecursionLimitExceeded {
+                cte: secret(),
+                kind: RecursionLimitKind::Rows,
+                count: NUMBER,
+                limit: 1,
+            };
+        Error::ViewNotIncremental(_) => Withheld, Error::ViewNotIncremental(secret());
+        Error::Cancelled => Kept, Error::Cancelled;
+        Error::CommitOutcomeUnknown { .. } => Cleaned,
+            Error::CommitOutcomeUnknown {
+                txn_id: TxnId(NUMBER),
+                commit_error: inner(),
+                abort_error: inner(),
+            };
+        Error::CommittedWithDegradedCdc { .. } => Cleaned,
+            Error::CommittedWithDegradedCdc {
+                txn_id: TxnId(NUMBER),
+                commit_ts: NUMBER,
+                source: inner(),
+            };
+        Error::CdcConsumerRaced { .. } => Cleaned, Error::CdcConsumerRaced { txn: TxnId(NUMBER) };
+        Error::LateEvent { .. } => Withheld,
+            Error::LateEvent { table: TableId(NUMBER as _), column: 1, event: 2, floor: 3 };
+        Error::IngestConflict { .. } => Withheld,
+            Error::IngestConflict {
+                read_ts: NUMBER,
+                total: 1,
+                rows: vec![RowConflict {
+                    relation: secret(),
+                    kind: ConflictKind::RowMissing,
+                    expected: None,
+                    current: None,
+                }],
+            };
+        Error::IngestRejected { .. } => Withheld,
+            Error::IngestRejected { relation: secret(), reason: secret() };
+        Error::IngestTargetInvalid(_) => Withheld, Error::IngestTargetInvalid(secret());
+        Error::IngestSequence { .. } => Withheld,
+            Error::IngestSequence { expected: NUMBER, got: NUMBER };
+        Error::IngestStreamFenced(_) => Withheld, Error::IngestStreamFenced(secret());
+        Error::IngestFrameCorrupt(_) => Withheld, Error::IngestFrameCorrupt(secret());
+        Error::ReplicatedTableReadOnly { .. } => Withheld,
+            Error::ReplicatedTableReadOnly { table: secret(), subscription: secret() };
+        Error::SubscriptionNotReady(_) => Withheld, Error::SubscriptionNotReady(secret());
+        Error::SubscriptionNotFound(_) => Withheld, Error::SubscriptionNotFound(secret());
+        Error::UserNotFound(_) => Kept, Error::UserNotFound("the user".into());
+        Error::AccessDenied { .. } => Kept,
+            Error::AccessDenied { action: "SELECT".into(), relation: Some("t".into()) };
+        Error::RightsChanged(_) => Kept, Error::RightsChanged("the stream".into());
+        Error::Withheld => Withheld, Error::Withheld;
+        Error::SubscriptionAlreadyExists(_) => Withheld,
+            Error::SubscriptionAlreadyExists(secret());
+        Error::SubscriptionInvalid(_) => Withheld, Error::SubscriptionInvalid(secret());
+    }
+
+    fn database(name: &str) -> (std::path::PathBuf, Arc<Database>) {
+        let dir = std::env::temp_dir().join(format!("fdb_errors_{name}_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let config = crate::DbConfig {
+            page_size: 8192,
+            ..Default::default()
+        };
+        (dir.clone(), Arc::new(Database::open(&dir, config).unwrap()))
+    }
+
+    /// What the user `u` sees of `error`.
+    fn shown(db: &Database, error: &Error, reads_views: bool) -> Error {
+        let rights = db.rights().current();
+        let caller = Caller {
+            user: rights.user("u").unwrap(),
+            rights: &rights,
+        };
+        let scope = ErrorScope {
+            db,
+            caller,
+            reads_views,
+        };
+        scope.for_user(error)
+    }
+
+    #[test]
+    fn every_error_has_its_treatment() {
+        let (dir, db) = database("treatments");
+        db.change_rights(&["CREATE USER u"]).unwrap();
+        for (name, treatment, error) in examples() {
+            let original = error.to_string();
+            for reads_views in [false, true] {
+                let shown = shown(&db, &error, reads_views);
+                let text = shown.to_string();
+                let same = std::mem::discriminant(&shown) == std::mem::discriminant(&error);
+                let withheld = matches!(shown, Error::Withheld);
+                match treatment {
+                    Kept => assert!(same && text == original, "{name}: {text}"),
+                    KeptOutsideViews if !reads_views => {
+                        assert!(same && text == original, "{name}: {text}");
+                    }
+                    Cleaned => {
+                        assert!(
+                            !withheld || (reads_views && name.contains("Arrow")),
+                            "{name}"
+                        );
+                    }
+                    KeptOutsideViews | Withheld => assert!(withheld, "{name}: {text}"),
+                }
+                if treatment != KeptOutsideViews || reads_views {
+                    let details = format!("{text} {shown:?}");
+                    assert!(!details.contains("secret"), "{name}: {details}");
+                    assert!(!details.contains("4711"), "{name}: {details}");
+                }
+            }
+        }
+        drop(db);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_unique_violation_names_only_a_readable_index() {
+        let (dir, db) = database("unique");
+        let mut session = crate::SqlSession::new(Arc::clone(&db));
+        session
+            .execute_batch(
+                "CREATE TABLE t (a BIGINT, b BIGINT); CREATE UNIQUE INDEX by_a ON t (a);
+                 CREATE UNIQUE INDEX by_ab ON t (a, b); CREATE USER u",
+            )
+            .unwrap();
+        let text = |index: &str| {
+            let (index, table) = (index.into(), "t".into());
+            shown(&db, &Error::UniqueViolation { index, table }, false).to_string()
+        };
+        assert_eq!(text("by_a"), Error::Withheld.to_string());
+        db.change_rights(&["GRANT INSERT ON t TO u"]).unwrap();
+        assert_eq!(text("by_a"), Error::Withheld.to_string());
+        db.change_rights(&["GRANT SELECT (a) ON t TO u"]).unwrap();
+        assert!(text("by_a").contains("by_a"));
+        assert!(!text("by_ab").contains("by_ab") && text("by_ab").contains("'t'"));
+        drop(session);
+        drop(db);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}

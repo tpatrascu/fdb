@@ -191,3 +191,116 @@ Four of these first went unnoticed: `RENAME`, parameters, rights to in-memory vi
 - **The rights hash of a materialized view** is only stored. U5 defines it.
 - **`SHOW GRANTS` for hosts only.** Like the other statements, it needs a session without a user once U3 adds users to sessions.
 - **Two failures are not explained.** `x7_four_cycles…` and `a_worker_ends_soon…` failed once each in the full suite, and never on unmodified code. U2 changes nothing that they run: in `src/exec` only a unit test changed, and the change to the optimizer only concerns minus signs in front of literals. Such rare failures cannot be ruled out by these numbers of runs, though.
+
+## 8. U3 — Sessions with a user can read
+
+| Step | Place |
+| --- | --- |
+| `set_user`, `user`, `last_original_error` | [`sql/mod.rs`](../src/sql/mod.rs) |
+| What a user may read | `Rights::access` and `Caller::read` in [`rights/mod.rs`](../src/rights/mod.rs) |
+| Readable columns and rows of a relation | `restricted_relation` in [`binder/scope.rs`](../src/sql/binder/scope.rs), `BoundSource::Restricted`, lowered in [`ir/lower.rs`](../src/sql/ir/lower.rs) |
+| Allowed statements | [`binder/user.rs`](../src/sql/binder/user.rs) |
+| Prepared statements and streams | `RightsStamp` in [`sql/executor.rs`](../src/sql/executor.rs) |
+| `SHOW` and `DESCRIBE` | [`sql/executor.rs`](../src/sql/executor.rs) |
+| Errors | [`rights/errors.rs`](../src/rights/errors.rs) |
+| `--user` | [`fdb-sql.rs`](../src/bin/fdb-sql.rs) |
+
+### Differences from the plan
+
+- **No derived relation.** A `SELECT` around the table would add a projection, and the planner only uses an index join if the inner side is a filtered scan. The condition is therefore a filter directly above the scan, and hidden columns are only left out of the scope.
+- **Statements are refused three times.** Binding `ALTER TABLE x …` fails differently for a missing and for a hidden table. So the first words and the parsed statement are checked before any name is looked up. The `match` on `BoundStatement` follows after binding.
+- **The right is checked before the relation is looked at.** An incomplete copy of a table would otherwise fail with `SubscriptionNotReady`, which shows that it exists.
+- **Errors of statements with views are withheld,** if they carry a text. The expressions of a view see hidden rows, and a message such as `cannot cast 'x' to INT64` quotes their values.
+- **`COMMIT` returns no timestamp** to a user, because it counts the commits of everybody. **`setseed`** ends with the statement, because it would change a setting of the session.
+- **New errors:** `AccessDenied`, `RightsChanged`, `Withheld` and `StatementInvalidated`. The last one was a text in `SqlExec` before.
+
+### Direct uses of the `Database` in `src/sql`
+
+Statements that users cannot run yet need no check here. U4 to U6 have to look at theirs. These are left:
+
+| Use | Why it is safe |
+| --- | --- |
+| `binder/catalog.rs`, `bind_relation`: `relation_table`, `get_view`, `ordinary_view_state` | Runs after `read_access`. The relation that was found must be the one that was checked |
+| `binder/ordinary.rs`, `expand_view` | Definitions of the host run with its rights. Errors are withheld |
+| `binder/scope.rs`: `view_by_id` | Only for that comparison |
+| `temp_store.rs`, `SessionCatalog`: lookups by name | Users have no temporary tables. Reads go through `read_access` first |
+| `temp_store.rs`, `planner.rs`, `opt/stats.rs`: statistics, samples, `list_indexes`, `index_matches`, `table_schema`, versions | By ID of a relation that was bound. They only affect the plan, which users cannot see. **They can affect how long it takes** |
+| `executor.rs`: `prepared_view`, `use_view`, `validate_stamps` | By name and registration ID of a view that was bound |
+| `executor.rs`: `begin_owned_txn`, transactions | Rows are read by the plan |
+| `executor.rs`: `config`, `memory_manager`, `spill_manager` | Limits of the host. Errors show the limit, not what others use, except `active` of `SpillLimitExceeded` |
+| `executor.rs`, `SHOW TABLES`: `list_tables`, `ordinary_view_names`, `list_views_and_storage` | Each name passes `can_read` |
+| `executor.rs`, `SHOW INDEXES`: `all_indexes`, `list_indexes`, `table_schema` | `read_access` for a named table, `can_read_index` for each index |
+| `executor.rs`, `DESCRIBE`: `table_schema`, `relation_columns` | By the ID from `read_access`, filtered by column |
+| `mod.rs`: `rights`, `validate_trigger_stamps` | The rights themselves. Triggers only concern writes |
+
+### What U4 should know
+
+- **`BoundStatement::refused_for_users`** is the list to extend. `check_user_command` and `check_user_statement` in the same file also have to let a statement pass. **Whatever then binds must check the right before any other error about the relation.**
+- **`NotNullViolation` and `TypeMismatch` are withheld.** They name a column but not the table, so `errors.rs` cannot decide. A check of the row can. `IngestConflict` and `IngestRejected` are withheld too.
+- **`UniqueViolation`** is withheld if the user has no `SELECT` right to the table. An app that may only insert does not learn why that failed.
+- **`Rights::access`** treats the creator as somebody without limits. No relation has a user as its creator yet.
+
+## 9. U3 — Checks
+
+| Check | Result |
+| --- | --- |
+| `cargo fmt --all -- --check` | Passed |
+| `cargo clippy --locked --all-targets` | No warnings |
+| `cargo test --locked --all-targets`, 45 binaries, four at a time next to a release build | 1,540 passed, 2 failed, 7 ignored |
+| `cargo test --locked --release --test concurrency_tests` | 25 passed |
+
+An earlier run under more load had six failures. Two were tests that still expected `SqlExec` instead of `StatementInvalidated`. The others passed when they ran again alone. Three tests were compared with unmodified `3f05cbb`, both versions at the same time:
+
+| Test | Failure | Failed runs without U3 | With U3 |
+| --- | --- | --- | --- |
+| `one_delta_larger_than_the_queue_is_replayed_async` | Stalls under load | 6 of 6 | 6 of 6 |
+| `constrained_memory_and_descriptors_only_slow_output_down_async` | Stalls under load | 5 of 6 | 6 of 6 |
+| `the_output_of_a_view_on_a_copy_never_outlives_the_commits_it_belongs_to` | Mostly "inconsistent cuts" | 5 of 63 | 2 of 63 |
+
+**The last one deserves a look,** although U3 does not affect it. The test notes how far the log is synced and copies the files afterwards. A background sync in between could explain the failure, but this was not examined.
+
+### The comparison of two databases
+
+[`permission_comparison_tests.rs`](../tests/permission_comparison_tests.rs) creates worlds of 3 tables, 7 views, 2 materialized views and random rights. In the second database it changes random rows, and keeps only what the user cannot notice. Each statement runs in both, optimized and not, and must return the same rows or the same error. The expressions fail for values that only hidden rows can have. The rows of each relation are also compared with what the host reads with the same condition.
+
+| Seeds | Statements | With rows | Without rows | Errors | Result |
+| --- | --- | --- | --- | --- | --- |
+| 1–200 and 1001–1200 | 100,000 | 42,777 | 41,299 | 15,924 | Passed |
+| 5001–5200 and 6001–6200, final code | 100,000 | 42,298 | 41,780 | 15,922 | Passed |
+
+`cargo test` runs 3,000 statements. `FDB_PERMISSION_STATEMENTS=100000` runs all of them, in about four minutes with a release build. `FDB_PERMISSION_SEED` sets the first seed, and a failure names its seed.
+
+The first run of 100,000 failed for three seeds. It was an error of the test: some expressions overflowed for rows that the user can read, and such an error may depend on the plan.
+
+### Tests
+
+- **[`permission_read_tests.rs`](../tests/permission_read_tests.rs)** — The example of §2.1, hidden and denied relations, views, UP-10, renamed relations, metadata, temporary tables, users per call, dropped users, prepared statements and streams after a revoked right, 45 kinds of statements, 25 refused statements with existing and missing names, all methods of `SqlSession`, index joins and the command line.
+- **[`rights/errors.rs`](../src/rights/errors.rs)** — An example of every error and its treatment. A new error does not compile without one.
+- **[`db/tests/rights.rs`](../src/db/tests/rights.rs)** — A damaged right also grants nothing to a session.
+
+### Removed protections
+
+Each was removed in a separate copy of the code.
+
+| Area | Removed |
+| --- | --- |
+| Reading | All rights, the condition, the hidden columns, `_row_id`, the boundary, boundaries of views inside views, `TableNotFound` for hidden relations, rights with a `problem` |
+| Statements | The check of the first words, the check of the parsed statement, `SELECT INTO`, all of them together |
+| Rights that change | Stamp of prepared statements, check before each batch, check for dropped users |
+| Sessions | Temporary tables of the host, `COMMIT` without a timestamp, `setseed` |
+| Metadata | Filters of `SHOW TABLES`, `SHOW INDEXES`, `SHOW INDEXES ON` and `DESCRIBE` |
+| Errors | The conversion, withholding errors of views |
+
+At least one test failed for each of these. **The comparison fails** without rights, without conditions, with hidden columns and without boundaries. It did not notice `_row_id`, which has its own test. Boundaries inside views and errors of views first went unnoticed and have tests now.
+
+Three removals go unnoticed:
+
+- **The last check of a bound statement.** The two checks before it already refuse everything. A unit test calls it directly.
+- **Withholding errors while a view is expanded or planned.** No statement was found that fails there with something hidden, since `CREATE VIEW` already binds and plans the definition. The checks stay in case one exists.
+
+## 10. U3 — Open points
+
+- **An error inside a view of the host still shows that there is one.** If its own expression fails on a hidden row, the statement of the user fails too, only without the message. Hosts should not offer such views.
+- **Time and counters.** How long a statement takes can depend on hidden rows. `last_exec_stats` and `SqlBatchStream::stats` include them, and are for the host only.
+- **Any change of rights ends the statements of all users.** The version counts for all of them. `execute` can fail with `RightsChanged` too, if the rights change between planning and running, and does not try again by itself.
+- **The planner keeps some boundaries that cost time,** see [U1](#2-u1--measurements). U3 did not measure this again.
