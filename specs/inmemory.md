@@ -141,7 +141,7 @@ pub struct ViewMemoryStats {
 }
 ```
 
-`used_bytes - state_bytes` is workspace plus old runs that readers still hold (§5.4). `DatabaseStats` gains `in_memory_views { views, budget_bytes, claimed_bytes, evictions }` and `view_ttl { expired, failures, last_expired, last_error }`.
+`used_bytes - state_bytes` is workspace plus old runs that readers still hold (§5.4). `DatabaseStats` gains `in_memory_views { views, budget_bytes, claimed_bytes, evictions, evicted_out_of_memory, evicted_failed }` and `view_ttl { expired, failures, last_expired, last_error }`.
 
 ### 3.3 Configuration (`ExecutionConfig`)
 
@@ -157,7 +157,7 @@ This budget comes **on top of** `exec.memory_limit_bytes` (512 MiB by default). 
 | Error | When |
 | :--- | :--- |
 | `ViewMemoryExceeded { view, requested, limit }` (new) | `CREATE` could not fit the view into its limit. Nothing is registered |
-| `ViewEvicted { view, at_commit_ts, full_view, requested, limit }` (new) | Any read, barrier or subscription on an evicted view. `full_view` is the view that ran out of memory: this one, or one it reads |
+| `ViewEvicted { view, at_commit_ts, cause, reason }` (new) | Any read, barrier or subscription on an evicted view. `cause` is the view where it started: this one, or one it reads. `reason` is `OutOfMemory { requested, limit }` or `Failed(text)` |
 | `InvalidConfig` | `limit_bytes` out of range, or the budget has no room for the claim. The message gives budget, claimed and requested bytes |
 | `ViewNotIncremental` | A durable view reads an in-memory view |
 | `SqlPlan` | An operation that needs durable state (§4.3) |
@@ -265,7 +265,7 @@ Readers hold `Arc`s to immutable runs, so a slow `SELECT` keeps old runs alive a
 
 **IMV-24.** Stage 3 stays infallible and does not allocate. The view's state moves into `RetiredViewResources` and is freed after `commit_publish_state` is released.
 
-**IMV-25.** Only memory exhaustion evicts. Other errors, such as `SUM` overflow or a recursion limit, fail the commit as they do for a durable `SYNC` view. Exhaustion is recognized at one place: `prepare_step` of a RAM-only circuit maps it to `ViewMemoryExceeded`.
+**IMV-25.** *Replaced on 2026-12-23 by [FI-1](frt_improvements.md#fi-1-a-failing-view-must-not-stop-commits).* Before, only memory exhaustion evicted, and other errors failed the commit. Now everything that evaluating the query can report evicts, such as `SUM` overflow or a recursion limit. The commit still fails for errors of storage, for a full spill space and for a cancelled step. Merging and preparing again (steps 1 and 2) happens only if memory ran out.
 
 **IMV-26.** The async pause (`AsyncStepGate::pause`) is skipped for these views. Async workers do not use this pool, so pausing them frees nothing here.
 
@@ -279,7 +279,7 @@ stateDiagram-v2
     Seeding --> [*]: does not fit (ViewMemoryExceeded)
     Seeding --> Live: registered
     Live --> Live: commit applied
-    Live --> Evicted: memory exhausted at commit N
+    Live --> Evicted: memory exhausted or query failed at commit N
     Live --> [*]: DROP or close
     Evicted --> [*]: DROP or close
 ```
@@ -413,7 +413,7 @@ Databases under test use a local disk, not tmpfs or NFS. Limits are small (1 to 
 | **RAM paths** | Each row of IMV-14 has a test that used to reach the disk path, with the backstop assertion active |
 | **Eviction** | The commit succeeds and the base rows survive a reopen. Reads, barriers and subscriptions return `ViewEvicted`. Downstream views are evicted at the same `commit_ts`. Other views stay correct |
 | **Eviction is undone by abort** | Inject a WAL failure after the eviction was prepared. The view stays live and matches a batch query |
-| **Error separation** | `SUM` overflow still fails the commit and does not evict |
+| **Error separation** | Each kind of error in a query evicts the view and those that read it, on both commit paths. An I/O error while reading a durable view fails the commit and does not evict |
 | **Isolation of pools** | A query that exhausts `memory_limit_bytes` never evicts a view |
 | **Space** | A small view updated many times stays within the bound of §5.3 |
 | **Creation** | `COUNT(*)` over a table far larger than the limit succeeds. A view that does not fit fails without a gated scan, returns its claim and leaves no files |

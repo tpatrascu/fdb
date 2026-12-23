@@ -497,9 +497,16 @@ fn overflow_class_matches_at_commit_and_async_barrier() {
     let generation = m.dbs[0].open_cdc_slot("m0_s").unwrap().generation();
     m.dbs[0].drop_cdc_slot("m0_s", generation).unwrap();
     m.ram.execute("DROP MATERIALIZED VIEW m0_s").unwrap();
-    check(m.ram.execute(insert).unwrap_err());
-    m.ram.execute("DROP MATERIALIZED VIEW mem0_s").unwrap();
+    // The in-memory view has no veto. It is evicted with the same error.
     m.ram.execute(insert).unwrap();
+    let check_evicted = |e: fdb::Error| {
+        assert!(
+            matches!(&e, fdb::Error::ViewEvicted { reason: fdb::EvictionReason::Failed(msg), .. }
+                if msg.contains("overflow")),
+            "{e:?}"
+        )
+    };
+    check_evicted(m.ram.execute("SELECT * FROM mem0_s").unwrap_err());
     m.spill.execute(insert).unwrap();
     let plan = m.ram.prepare_unoptimized(sql).unwrap();
     check(m.ram.execute_prepared(&plan, &[]).unwrap_err());
@@ -509,11 +516,11 @@ fn overflow_class_matches_at_commit_and_async_barrier() {
         db.wait_for_view_commit_ts("m0_a", db.latest_commit_ts(), None)
             .unwrap_err(),
     );
-    check(
+    check_evicted(
         db.wait_for_view_commit_ts("mem0_a", db.latest_commit_ts(), None)
             .unwrap_err(),
     );
-    check(m.ram.execute("SELECT * FROM mem0_a").unwrap_err());
+    check_evicted(m.ram.execute("SELECT * FROM mem0_a").unwrap_err());
     check(
         db.open_cdc_slot("m0_a")
             .unwrap()

@@ -660,3 +660,26 @@ impl From<arrow_schema::ArrowError> for Error {
         Error::Arrow(e)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_reason_of_an_eviction_does_not_quote_a_long_value() {
+        let text = |err: Error| match EvictionReason::of(&err) {
+            EvictionReason::Failed(text) => text,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(
+            text(Error::SqlExec("division by zero".into())),
+            "SQL execution error: division by zero"
+        );
+        // Neither cut inside of a character nor longer than the limit.
+        for shift in 0..4 {
+            let long = format!("{}{}", "x".repeat(shift), "é€".repeat(100_000));
+            let text = text(Error::SqlExec(long));
+            assert!(text.ends_with('…') && (990..=1003).contains(&text.len()));
+        }
+    }
+}

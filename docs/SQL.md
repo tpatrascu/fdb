@@ -516,7 +516,7 @@ With the right `CREATE VIEW`, a user can create ordinary and materialized views 
 - **Losing the right `CREATE VIEW`** has no effect on existing views.
 - **`DROP USER` drops the views of the user.** If somebody else has a view that reads one of them, it fails, names both views and changes nothing. Several users can be dropped in [one change](RUST_API.md#users-and-rights-rightsstorers).
 - **Error messages do not name hidden relations.** If a view cannot be dropped because others read it, only those are named that the user can read. **A name that is taken by a hidden relation cannot be hidden:** creating a view of that name fails.
-- **A view with `REFRESH SYNC` is part of every commit to its sources.** If its expression fails for a new row, such as `1 / (n - 5)`, the commit fails, **also one of the host or of another user**. It also makes these commits slower. Grant `CREATE VIEW` only to users that may do that.
+- **A view with `REFRESH SYNC` is part of every commit to its sources.** If its expression fails for a new row, such as `1 / (n - 5)`, the commit fails, **also one of the host or of another user**. Only an [in-memory view](#in-memory-views) is given up instead. Both kinds make these commits slower. Grant `CREATE VIEW` only to users that may do that.
 - **Users cannot create triggers or use `ALTER MATERIALIZED VIEW`.**
 
 #### Introspection, Session Settings & Maintenance
@@ -1231,6 +1231,7 @@ An in-memory view accepts the same queries as any other view and is read the sam
 - **Its contents never go to disk.** Commits do no extra I/O for a `REFRESH SYNC` view. A `REFRESH ASYNC` view still needs the CDC log of its source tables. While the view is being created, reading its input may use temporary files.
 - **Its memory has a hard limit**, `limit_bytes`, from 1 MiB to 4 GiB minus one byte. The default is `exec.in_memory_view_default_limit_bytes`. The limits of all in-memory views together must fit `exec.in_memory_view_budget_bytes`, which is separate from the memory of queries.
 - **A view that outgrows its limit is evicted.** The commit succeeds. The view gives up its contents, and so does every in-memory view that reads it. From then on, reading it fails with `Error::ViewEvicted`, never with old or missing rows. Drop it and create it again, with a larger limit if needed. `IF NOT EXISTS` does not replace an evicted view.
+- **So is a view whose query fails for a new row,** for example with a division by zero, an overflow or a recursion limit. The commit succeeds, and `Error::ViewEvicted` tells why. A durable `REFRESH SYNC` view makes the commit fail instead.
 - **A view that does not fit when it is created** fails with `Error::ViewMemoryExceeded`.
 - Changes queued for a [change subscription](RUST_API.md) count towards the limit. By default a subscriber may hold a quarter of the limit. One that falls further behind gets `Error::CdcSlotExpired`, and the view stays.
 - A durable view cannot read an in-memory one. The opposite works.

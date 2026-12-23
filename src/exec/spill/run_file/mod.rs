@@ -155,6 +155,42 @@ pub(crate) fn fail_run_write_after<T>(writes: usize, run: impl FnOnce() -> T) ->
     run()
 }
 
+#[cfg(test)]
+thread_local! {
+    static RUN_READS_BEFORE_FAILURE: std::cell::Cell<Option<usize>> = const {
+        std::cell::Cell::new(None)
+    };
+}
+
+/// Count one read of a run file, failing it when due.
+#[cfg(test)]
+fn injected_run_read() -> std::io::Result<()> {
+    match RUN_READS_BEFORE_FAILURE.get() {
+        Some(0) => Err(std::io::Error::other("injected run read failure")),
+        left => {
+            RUN_READS_BEFORE_FAILURE.set(left.map(|left| left - 1));
+            Ok(())
+        }
+    }
+}
+
+/// Run `run` with all reads of run files on this thread failing after the first `reads`. Also
+/// returns how many reads there were before the first failure.
+#[cfg(test)]
+pub(crate) fn fail_run_reads_after<T>(reads: usize, run: impl FnOnce() -> T) -> (T, usize) {
+    struct Restore(Option<usize>);
+
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            RUN_READS_BEFORE_FAILURE.set(self.0);
+        }
+    }
+
+    let _restore = Restore(RUN_READS_BEFORE_FAILURE.replace(Some(reads)));
+    let value = run();
+    (value, reads - RUN_READS_BEFORE_FAILURE.get().unwrap())
+}
+
 /// Run `run` and count the run-file block writes it made on this thread.
 #[cfg(test)]
 pub(crate) fn count_run_writes<T>(run: impl FnOnce() -> T) -> (T, usize) {

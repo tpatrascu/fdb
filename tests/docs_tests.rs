@@ -24,6 +24,10 @@ use std::path::Path;
 /// Describe a removed design in prose instead (see the banner in `docs/IMPLEMENTATION_PLAN.md`).
 const FORBIDDEN_IDENTIFIERS: &[(&str, &str)] = &[
     (
+        "full_view",
+        "Error::ViewEvicted has `cause`, the view where it started, and `reason`",
+    ),
+    (
         "compact_scan_filters",
         "scan filters stay flat and in their written order",
     ),

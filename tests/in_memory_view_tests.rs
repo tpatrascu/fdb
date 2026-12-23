@@ -6,7 +6,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use fdb::{
-    Database, DbConfig, Error, ExecutionConfig, SqlResult, SqlSession, ViewRefreshMode, ViewStorage,
+    Database, DbConfig, Error, EvictionReason, ExecutionConfig, GroupCommitConfig, SqlResult,
+    SqlSession, ViewRefreshMode, ViewStorage,
 };
 
 struct TestDir(PathBuf);
@@ -728,5 +729,417 @@ fn writes_through_ordinary_views_maintain_views_that_stay_read_only() {
             "{sql}: {err:?}"
         );
     }
+    close(s);
+}
+
+/// A query that fails for some rows.
+struct Failing {
+    name: &'static str,
+    query: &'static str,
+    /// Rows for which it works.
+    good: &'static str,
+    /// Rows for which it fails, with this text.
+    bad: &'static str,
+    text: &'static str,
+    /// Whether comparing the view with its query takes too long, because it counts pairs of pairs.
+    huge: bool,
+}
+
+const fn failing(
+    name: &'static str,
+    query: &'static str,
+    good: &'static str,
+    bad: &'static str,
+    text: &'static str,
+) -> Failing {
+    Failing {
+        name,
+        query,
+        good,
+        bad,
+        text,
+        huge: false,
+    }
+}
+
+/// Each group of `r` with `n` rows has a row with the weight `n` to the power of 10.
+const TENTH_POWER: &str = "WITH w1 AS (SELECT n FROM r),
+    w2 AS (SELECT a.n FROM w1 a JOIN w1 b ON a.n = b.n),
+    w4 AS (SELECT a.n FROM w2 a JOIN w2 b ON a.n = b.n),
+    w5 AS (SELECT a.n FROM w4 a JOIN w1 b ON a.n = b.n),
+    w10 AS (SELECT a.n FROM w5 a JOIN w5 b ON a.n = b.n)";
+
+/// The columns of `r` are `id`, `n` BIGINT, `i` INT, `u` UINT64, `f` DOUBLE, `s` VARCHAR, `ts`
+/// TIMESTAMP and `b` VARBYTES.
+fn failing_queries() -> Vec<Failing> {
+    let n = "INSERT INTO r (id, n) VALUES (1, 1), (2, 7)";
+    let mut cases = vec![
+        failing(
+            "division",
+            "SELECT id, 10 / (n - 5) AS x FROM r",
+            n,
+            "INSERT INTO r (id, n) VALUES (10, 6), (11, 5)",
+            "division by zero",
+        ),
+        failing(
+            "modulo in WHERE",
+            "SELECT id FROM r WHERE 10 % (n - 5) = 0",
+            n,
+            "UPDATE r SET n = 5 WHERE id = 2",
+            "modulo by zero",
+        ),
+        failing(
+            "INT32",
+            "SELECT id, i + i AS x FROM r",
+            "INSERT INTO r (id, i) VALUES (1, 1)",
+            "INSERT INTO r (id, i) VALUES (10, 2000000000)",
+            "INT32 arithmetic overflow",
+        ),
+        failing(
+            "INT64",
+            "SELECT id, n * n AS x FROM r",
+            n,
+            "INSERT INTO r (id, n) VALUES (10, 9000000000000000000)",
+            "INT64 arithmetic overflow",
+        ),
+        failing(
+            "INT64 negation",
+            "SELECT id, -n AS x FROM r",
+            n,
+            "INSERT INTO r (id, n) VALUES (10, -9223372036854775807 - 1)",
+            "INT64 negation overflow",
+        ),
+        failing(
+            "UINT64",
+            "SELECT id, u + u AS x FROM r",
+            "INSERT INTO r (id, u) VALUES (1, 1)",
+            "INSERT INTO r (id, u) VALUES (10, 18446744073709551615)",
+            "UINT64 arithmetic overflow",
+        ),
+        failing(
+            "TIMESTAMP",
+            "SELECT id, ts + INTERVAL '400 days' AS x FROM r",
+            "INSERT INTO r (id, ts) VALUES (1, TIMESTAMP '2026-01-01')",
+            "INSERT INTO r (id, ts) VALUES (10, CAST(9223372036854775000 AS TIMESTAMP))",
+            "TIMESTAMP arithmetic overflow",
+        ),
+        failing(
+            "float to integer",
+            "SELECT id, CAST(f AS BIGINT) AS x FROM r",
+            "INSERT INTO r (id, f) VALUES (1, 1.5)",
+            "INSERT INTO r (id, f) VALUES (10, 1e300)",
+            "out of range",
+        ),
+        failing(
+            "integer to integer",
+            "SELECT id, CAST(n AS INT) AS x FROM r",
+            n,
+            "INSERT INTO r (id, n) VALUES (10, 3000000000)",
+            "out of range for INT32",
+        ),
+        failing(
+            "text to number",
+            "SELECT id, CAST(s AS BIGINT) AS x FROM r",
+            "INSERT INTO r (id, s) VALUES (1, '12')",
+            "INSERT INTO r (id, s) VALUES (10, 'twelve')",
+            "cannot cast 'twelve' to INT64",
+        ),
+        failing(
+            "text to time",
+            "SELECT id, CAST(s AS TIMESTAMP) AS x FROM r",
+            "INSERT INTO r (id, s) VALUES (1, '2026-01-01')",
+            "INSERT INTO r (id, s) VALUES (10, '2026-13-01')",
+            "TIMESTAMP '2026-13-01'",
+        ),
+        failing(
+            "bytes to text",
+            "SELECT id, CAST(b AS VARCHAR) AS x FROM r",
+            "INSERT INTO r (id, b) VALUES (1, X'41')",
+            "INSERT INTO r (id, b) VALUES (10, X'FF')",
+            "invalid UTF-8",
+        ),
+        failing(
+            "function",
+            "SELECT id, SQRT(f) AS x FROM r",
+            "INSERT INTO r (id, f) VALUES (1, 4.0)",
+            "INSERT INTO r (id, f) VALUES (10, -4.0)",
+            "SQRT of negative number",
+        ),
+        failing(
+            "table function",
+            "SELECT r.id, g.x FROM r, generate_series(1, 3, r.n - 5) AS g(x)",
+            n,
+            "INSERT INTO r (id, n) VALUES (10, 5)",
+            "generate_series step cannot be zero",
+        ),
+        failing(
+            "SUM of INT64",
+            "SELECT i, SUM(n) AS x FROM r GROUP BY i",
+            n,
+            "INSERT INTO r (id, n) VALUES (10, 9223372036854775807)",
+            "SUM(INT64) overflow",
+        ),
+        failing(
+            "SUM of UINT64",
+            "SELECT i, SUM(u) AS x FROM r GROUP BY i",
+            "INSERT INTO r (id, u) VALUES (1, 1)",
+            "INSERT INTO r (id, u) VALUES (10, 18446744073709551615)",
+            "SUM(UINT64) overflow",
+        ),
+        failing(
+            "argument of an aggregate",
+            "SELECT i, MAX(10 / (n - 5)) AS x FROM r GROUP BY i",
+            n,
+            "INSERT INTO r (id, n) VALUES (10, 5)",
+            "division by zero",
+        ),
+        failing(
+            "key of a join",
+            "SELECT r.id, o.g FROM r JOIN t o ON o.g = 10 / (r.n - 5)",
+            n,
+            "INSERT INTO r (id, n) VALUES (10, 5)",
+            "division by zero",
+        ),
+        failing(
+            "window",
+            "SELECT id, SUM(n) OVER (ORDER BY id) AS x FROM r",
+            n,
+            "INSERT INTO r (id, n) VALUES (10, 9223372036854775807)",
+            "SUM(INT64) overflow",
+        ),
+        failing(
+            "recursion limit",
+            "WITH RECURSIVE c(n) AS (SELECT n FROM r UNION ALL SELECT n + 1 FROM c WHERE n < 8)
+             SELECT n FROM c",
+            n,
+            "INSERT INTO r (id, n) VALUES (10, -9000000)",
+            "exceeded max_recursion_rounds limit",
+        ),
+    ];
+    let rows = |groups: std::ops::Range<i64>| {
+        let values: Vec<String> = groups
+            .flat_map(|n| (0..64).map(move |i| format!("({}, {n})", n * 64 + i)))
+            .collect();
+        let sql = format!("INSERT INTO r (id, n) VALUES {}", values.join(", "));
+        &*sql.leak()
+    };
+    // Seven groups count 7 * 2^60 rows, and eight count one too many.
+    cases.push(Failing {
+        huge: true,
+        ..failing(
+            "COUNT",
+            format!("{TENTH_POWER} SELECT COUNT(*) AS x FROM w10").leak(),
+            rows(0..7),
+            rows(7..8),
+            "COUNT overflow",
+        )
+    });
+    cases.push(Failing {
+        huge: true,
+        ..failing(
+            "weight",
+            format!("{TENTH_POWER} SELECT a.n FROM w10 a JOIN w5 b ON a.n = b.n").leak(),
+            "INSERT INTO r (id, n) VALUES (1000, 1)",
+            rows(1..2),
+            "weight overflow",
+        )
+    });
+    cases
+}
+
+/// Whatever fails in the query of an in-memory view costs that view, and those that read it, but
+/// neither the commit nor any other view. Without `group_commit` every commit takes the exact
+/// path. With it, a linear view without others on top is tried on the fast path first.
+fn failing_queries_only_cost_their_views(group_commit: bool) {
+    let dir = TestDir::new("failing");
+    let config = DbConfig {
+        sync_on_commit: false,
+        group_commit: GroupCommitConfig {
+            enabled: group_commit,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut s = SqlSession::new(Arc::new(Database::open(&*dir, config).unwrap()));
+    let mut evictions = 0;
+    for case in failing_queries() {
+        for on_top in [false, true] {
+            let at = format!("{}, on top: {on_top}", case.name);
+            s.execute_batch(
+                "CREATE TABLE t (g BIGINT PRIMARY KEY); INSERT INTO t VALUES (5), (10);
+                 CREATE TABLE r (id BIGINT PRIMARY KEY, n BIGINT, i INT, u UINT64, f DOUBLE,
+                                 s VARCHAR, ts TIMESTAMP, b VARBYTES);",
+            )
+            .unwrap();
+            s.execute(case.good).unwrap_or_else(|e| panic!("{at}: {e}"));
+            let create = format!("CREATE MATERIALIZED VIEW bad IN MEMORY AS {}", case.query);
+            s.execute(&create).unwrap_or_else(|e| panic!("{at}: {e}"));
+            // The grouped view would keep the commit from trying the fast path.
+            let others = [
+                ("plain", "SELECT id, n FROM r WHERE id > 1"),
+                ("counted", "SELECT n, COUNT(*) AS c FROM r GROUP BY n"),
+            ];
+            let others = &others[..1 + usize::from(on_top)];
+            for (name, query) in others {
+                s.execute(&format!(
+                    "CREATE MATERIALIZED VIEW {name} IN MEMORY AS {query}"
+                ))
+                .unwrap();
+                s.execute(&format!("CREATE MATERIALIZED VIEW {name}_d AS {query}"))
+                    .unwrap();
+            }
+            if on_top {
+                s.execute(
+                    "CREATE MATERIALIZED VIEW top IN MEMORY AS SELECT COUNT(*) AS c FROM bad",
+                )
+                .unwrap();
+            }
+            if !case.huge {
+                s.execute("INSERT INTO r (id) VALUES (3)")
+                    .unwrap_or_else(|e| panic!("{at}: {e}"));
+                assert_eq!(
+                    rows(&mut s, "SELECT * FROM bad"),
+                    rows(&mut s, case.query),
+                    "{at}"
+                );
+            }
+            let mut reader = s.db().open_view_cdc_reader("bad").unwrap();
+
+            s.execute(case.bad)
+                .unwrap_or_else(|e| panic!("{at}: the commit failed: {e}"));
+            let ts = s.db().latest_commit_ts();
+            let check = |err: Error, name: &str| match err {
+                Error::ViewEvicted {
+                    view,
+                    at_commit_ts,
+                    cause,
+                    reason: EvictionReason::Failed(text),
+                } => {
+                    assert_eq!((view.as_str(), cause.as_str()), (name, "bad"), "{at}");
+                    assert_eq!(at_commit_ts, ts, "{at}");
+                    assert!(text.contains(case.text), "{at}: {text}");
+                }
+                other => panic!("{at}: {other:?}"),
+            };
+            check(error(&mut s, "SELECT * FROM bad"), "bad");
+            check(reader.next_batch().err().unwrap(), "bad");
+            evictions += 1;
+            if on_top {
+                check(error(&mut s, "SELECT * FROM top"), "top");
+                evictions += 1;
+            }
+            let stats = s.db().stats().in_memory_views;
+            assert_eq!(
+                (stats.evicted_failed, stats.evicted_out_of_memory),
+                (evictions, 0),
+                "{at}"
+            );
+            // The next commit does not meet the evicted views, and all others are right.
+            s.execute("INSERT INTO r (id, n) VALUES (9999, 1)").unwrap();
+            for (name, query) in others {
+                let expected = rows(&mut s, query);
+                for view in [name.to_string(), format!("{name}_d")] {
+                    assert_eq!(
+                        rows(&mut s, &format!("SELECT * FROM {view}")),
+                        expected,
+                        "{at}: {view}"
+                    );
+                }
+            }
+            drop(reader);
+            if on_top {
+                s.execute("DROP MATERIALIZED VIEW top").unwrap();
+            }
+            // Without the rows that it fails for, it can be created again.
+            s.execute("DROP MATERIALIZED VIEW bad").unwrap();
+            assert!(s.execute(&create).is_err(), "{at}");
+            s.execute("DELETE FROM r").unwrap();
+            s.execute(case.good).unwrap();
+            s.execute(&create).unwrap_or_else(|e| panic!("{at}: {e}"));
+            s.execute("DROP MATERIALIZED VIEW bad").unwrap();
+            for (name, _) in others {
+                s.execute_batch(&format!(
+                    "DROP MATERIALIZED VIEW {name}; DROP MATERIALIZED VIEW {name}_d"
+                ))
+                .unwrap();
+            }
+            s.execute_batch("DROP TABLE r; DROP TABLE t").unwrap();
+        }
+    }
+    close(s);
+}
+
+#[test]
+fn failing_queries_only_cost_their_views_with_group_commit() {
+    failing_queries_only_cost_their_views(true);
+}
+
+#[test]
+fn failing_queries_only_cost_their_views_without_group_commit() {
+    failing_queries_only_cost_their_views(false);
+}
+
+/// The fast path meets the in-memory view first, and the exact path then the durable one.
+#[test]
+fn a_durable_view_with_the_same_error_still_fails_the_commit() {
+    let dir = TestDir::new("durable_error");
+    let mut s = setup(&dir);
+    let query = "SELECT id, 10 / (g - 5) AS q FROM t";
+    s.execute(&format!("CREATE MATERIALIZED VIEW m IN MEMORY AS {query}"))
+        .unwrap();
+    s.execute(&format!("CREATE MATERIALIZED VIEW d AS {query}"))
+        .unwrap();
+    let insert = "INSERT INTO t VALUES (9, 5)";
+    for _ in 0..2 {
+        let err = error(&mut s, insert);
+        assert!(
+            matches!(&err, Error::SqlExec(m) if m == "division by zero"),
+            "{err:?}"
+        );
+        for view in ["m", "d"] {
+            assert_eq!(
+                rows(&mut s, &format!("SELECT * FROM {view}")),
+                rows(&mut s, query)
+            );
+        }
+    }
+    assert_eq!(s.db().stats().in_memory_views.evictions, 0);
+    s.execute("DROP MATERIALIZED VIEW d").unwrap();
+    s.execute(insert).unwrap();
+    assert_eq!(s.db().stats().in_memory_views.evicted_failed, 1);
+    close(s);
+    let mut s = open(&dir);
+    assert_eq!(rows(&mut s, "SELECT id FROM t WHERE g = 5").len(), 1);
+    close(s);
+}
+
+#[test]
+fn a_failing_async_view_is_evicted_with_the_reason() {
+    let dir = TestDir::new("async_error");
+    let mut s = setup(&dir);
+    s.execute(
+        "CREATE MATERIALIZED VIEW a IN MEMORY REFRESH ASYNC AS
+         SELECT id, 10 / (g - 5) AS q FROM t",
+    )
+    .unwrap();
+    let mut reader = s.db().open_view_cdc_reader("a").unwrap();
+    s.execute("INSERT INTO t VALUES (9, 5)").unwrap();
+    let ts = s.db().latest_commit_ts();
+    let limit = Some(Duration::from_secs(60));
+    let errors = [
+        s.db().wait_for_view_commit_ts("a", ts, limit).unwrap_err(),
+        error(&mut s, "SELECT * FROM a"),
+        reader.next_batch().err().unwrap(),
+    ];
+    for err in errors {
+        assert!(
+            matches!(&err, Error::ViewEvicted { cause, reason: EvictionReason::Failed(text), .. }
+                if cause == "a" && text.contains("division by zero")),
+            "{err:?}"
+        );
+    }
+    let stats = s.db().stats().in_memory_views;
+    assert_eq!((stats.evictions, stats.evicted_failed), (1, 1));
+    drop(reader);
     close(s);
 }

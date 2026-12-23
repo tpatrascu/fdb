@@ -591,10 +591,11 @@ the view with a generous limit first, run a normal load, then read both.
 A reader that holds an old snapshot of the view keeps that memory charged to the view. Finish long
 scans of in-memory views soon.
 
-`db.stats().in_memory_views.evictions` counts views that ran out of memory. To bring one back:
+`db.stats().in_memory_views` counts evicted views, in `evicted_out_of_memory` if they ran out of memory
+and in `evicted_failed` if their query failed. To bring one back:
 
-1. Read `full_view` in the `Error::ViewEvicted` error. That view needs the larger limit, not always
-   the one you read.
+1. Read `cause` and `reason` in the `Error::ViewEvicted` error. The view named by `cause` needs the
+   larger limit or another query, not always the one you read.
 2. Drop the evicted views, those that read others first.
 3. Create them again. If `claimed_bytes` is close to `budget_bytes`, raise
    `exec.in_memory_view_budget_bytes` and reopen the database.
@@ -611,7 +612,7 @@ See [Users and Rights](SQL.md#users-and-rights) and [A host with two users](RUST
 
 - **Create your own tables before you grant `CREATE TABLE` or `CREATE VIEW`.** Relations of all users share one namespace. Otherwise an app can take a name first, and your `CREATE TABLE IF NOT EXISTS` then finds its table.
 - **Let keys begin with what the condition checks,** such as `(space, id)`. Otherwise an app can find out by inserting which keys are taken.
-- **`GRANT CREATE VIEW` lets an app take part in every commit** to what it reads. A `REFRESH SYNC` view whose expression fails makes the commits of everybody fail. If commits suddenly fail with an error such as `division by zero`, look for the view with `SHOW TABLES` and drop it.
+- **`GRANT CREATE VIEW` lets an app take part in every commit** to what it reads. A durable `REFRESH SYNC` view whose expression fails makes the commits of everybody fail. An [in-memory view](SQL.md#in-memory-views) is evicted instead, but the right allows both kinds. To rule out durable ones, create the views of apps yourself. If commits suddenly fail with an error such as `division by zero`, look for the durable view with `SHOW TABLES` and drop it.
 - **In-memory views of all users share `exec.in_memory_view_budget_bytes`,** and each app chooses its own `limit_bytes`. The default budget has room for four views with the default limit. Later ones fail for the app with `Withheld`.
 - **There are no limits for time or memory per user.** Set `statement_memory_limit_bytes` and `worker_threads` for each session, and stop queries that take too long with a `CancelToken`.
 - **A failed call of an app** is explained by `SqlSession::last_original_error`. Keep it out of the reach of the app.

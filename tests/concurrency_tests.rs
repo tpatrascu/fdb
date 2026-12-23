@@ -2116,6 +2116,139 @@ fn private_temp_trees_and_recursive_scans_share_a_database_with_writers() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// A view whose query fails now and then is created again and again while writers commit in
+/// groups. No commit may fail, and a read gives whole commits or the reason.
+#[test]
+fn failing_in_memory_views_never_fail_concurrent_commits() {
+    use fdb::{Error, EvictionReason};
+    const BATCH: i64 = 20;
+    let dir = test_dir("failing_views");
+    let cfg = DbConfig {
+        sync_on_commit: false,
+        ..Default::default()
+    };
+    let db = Arc::new(Database::open(&dir, cfg).unwrap());
+    let columns = ["d", "n"].map(|c| ColumnDef::new(c, DataType::Int64, false));
+    let tid = db.create_table("t", columns.to_vec()).unwrap();
+    let create = |name: &str, sql: &str| {
+        db.create_in_memory_view(name, sql, ViewRefreshMode::Sync, None)
+            .map(|_| ())
+    };
+    let kept = [
+        ("linear", "SELECT n FROM t WHERE d > 0"),
+        ("counted", "SELECT d, COUNT(*) AS c FROM t GROUP BY d"),
+    ];
+    for (name, sql) in kept {
+        create(name, sql).unwrap();
+    }
+    let bad = "SELECT n, 10 / d AS q FROM t";
+    create("bad", bad).unwrap();
+    let commit = |rows: &[[i64; 2]], delete: Option<RowId>| loop {
+        let mut tx = db.begin_txn();
+        let mut last = None;
+        for row in rows {
+            last = Some(tx.insert(tid, row.map(Value::Int64).to_vec()).unwrap());
+        }
+        if let Some(id) = delete {
+            tx.delete(tid, id).unwrap();
+        }
+        match tx.commit() {
+            Ok(_) => return last,
+            // A view was created between begin and commit.
+            Err(Error::CdcConsumerRaced { .. }) => {}
+            Err(err) => panic!("commit: {err:?}"),
+        }
+    };
+    let is_zero = |text: &str| text == "SQL execution error: division by zero";
+
+    let stop = AtomicBool::new(false);
+    let failed_reads = AtomicUsize::new(0);
+    let mut rounds = 0;
+    thread::scope(|scope| {
+        let writers: Vec<_> = (1..=4)
+            .map(|w| {
+                let commit = &commit;
+                scope.spawn(move || {
+                    for i in 0..400 {
+                        let rows: Vec<_> = (0..BATCH).map(|n| [w, i * BATCH + n]).collect();
+                        commit(&rows, None);
+                        if i % 8 == w {
+                            // Gone again at once, so that the view can be created again.
+                            let zero = commit(&[[0, -1]], None);
+                            commit(&[], zero);
+                        }
+                    }
+                })
+            })
+            .collect();
+        scope.spawn(|| {
+            while !stop.load(Ordering::Acquire) {
+                let Some(view) = db.get_view("bad") else {
+                    continue;
+                };
+                match view.materialize_rows() {
+                    Ok(rows) => assert_eq!(rows.len() as i64 % BATCH, 0),
+                    Err(Error::ViewEvicted { cause, reason, .. }) => {
+                        assert!(
+                            matches!(&reason, EvictionReason::Failed(text) if is_zero(text))
+                                && cause == "bad",
+                            "{cause}: {reason:?}"
+                        );
+                        failed_reads.fetch_add(1, Ordering::Relaxed);
+                    }
+                    Err(err) => panic!("read: {err:?}"),
+                }
+            }
+        });
+        while !writers.iter().all(|w| w.is_finished()) {
+            if db.view_memory_stats("bad").unwrap().evicted_at.is_none() {
+                thread::yield_now();
+                continue;
+            }
+            rounds += 1;
+            if db.get_view("top").is_some() {
+                db.drop_view("top").unwrap();
+            }
+            db.drop_view("bad").unwrap();
+            while let Err(err) = create("bad", bad) {
+                assert!(is_zero(&err.to_string()), "create: {err:?}");
+            }
+            // Alone the view takes the fast path, and with another one on top the exact path.
+            if rounds % 2 == 1 {
+                match create("top", "SELECT q, COUNT(*) AS c FROM bad GROUP BY q") {
+                    Ok(()) | Err(Error::ViewEvicted { .. }) => {}
+                    Err(err) => panic!("create: {err:?}"),
+                }
+            }
+        }
+        for w in writers {
+            w.join().unwrap();
+        }
+        stop.store(true, Ordering::Release);
+    });
+    assert!(rounds > 5, "{rounds}");
+    assert!(failed_reads.load(Ordering::Relaxed) > 0);
+    let stats = db.stats().in_memory_views;
+    assert!(stats.evicted_failed >= rounds, "{stats:?}");
+    assert_eq!(stats.evicted_out_of_memory, 0);
+    let mut session = fdb::SqlSession::new(Arc::clone(&db));
+    let mut rows = |sql: &str| match session.execute(sql).unwrap() {
+        fdb::SqlResult::Query { rows, .. } => {
+            let mut rows: Vec<_> = rows.iter().map(|r| format!("{r:?}")).collect();
+            rows.sort();
+            rows
+        }
+        other => panic!("{other:?}"),
+    };
+    for (name, sql) in kept {
+        assert_eq!(rows(&format!("SELECT * FROM {name}")), rows(sql), "{name}");
+    }
+    assert_eq!(rows("SELECT n FROM t").len() as i64, 4 * 400 * BATCH);
+    drop(session);
+    drop(Arc::into_inner(db).unwrap());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Two views that fill up, are evicted, dropped and created again, under concurrent commits,
 /// checkpoints and reads. No commit may fail, and a read gives whole commits or an error.
 #[test]

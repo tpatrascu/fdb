@@ -134,7 +134,7 @@ Logical CDC settings (`CdcConfig`) are stored internally in `CatalogData` rather
 | `view_recovery` | `ViewRecoveryStats` | What this open did for the views: `restored`, `replayed_frames`, `replayed_bytes`, `replay_steps`, `reseeded_no_checkpoint`, `reseeded_missing_history`, `reseeded_unprojected_wal`, `reseeded_upstream`, `base_scans`, `base_rows` ([view_recovery.rs](../src/db/view_recovery.rs)). |
 | `view_checkpoints` | `ViewCheckpointStats` | Since open: `attempts`, `published`, `failures`, `bytes_written`, `runs_written`, `runs_reused`, `last_background_error`, `deferred_unlinks` ([view_checkpoint.rs](../src/db/view_checkpoint.rs)). |
 | `view_ttl` | `ViewTtlStats` | Views dropped because nobody used them, since open: `expired`, `failures`, `last_expired`, `last_error` ([view_ttl.rs](../src/db/view_ttl.rs)). |
-| `in_memory_views` | `InMemoryViewStats` | `views`, `budget_bytes`, `claimed_bytes` (sum of the limits) and `evictions` since open ([db.rs](../src/db/mod.rs)). |
+| `in_memory_views` | `InMemoryViewStats` | `views`, `budget_bytes`, `claimed_bytes` (sum of the limits), and since open `evictions`, of which `evicted_out_of_memory` and `evicted_failed` ([db.rs](../src/db/mod.rs)). |
 
 #### Maintenance APIs ([db.rs](../src/db/mod.rs))
 

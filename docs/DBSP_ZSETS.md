@@ -185,8 +185,9 @@ A view created with `IN MEMORY` takes no part in any of this. Its spines keep th
 that only this view uses, and merge them there instead of writing `.spine` files. No checkpoint is
 written, and `REFRESH SYNC` views need no CDC history: a transaction keeps its changes until the
 commit has applied them. If a commit cannot prepare its change to such a view within the limit, the
-view's runs are merged and the change is prepared once more. If that fails too, the view is evicted
-as part of the commit, together with the in-memory views that read it. See
+view's runs are merged and the change is prepared once more. If that fails too, or if the query of
+the view fails, the view is evicted as part of the commit, together with the in-memory views that
+read it. Errors of storage, such as reading the changes of a durable view, still fail the commit. See
 [In-memory views](SQL.md#in-memory-views).
 
 ### Replicate a view

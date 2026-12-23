@@ -4135,3 +4135,45 @@ impl ViewRegistry {
         *self.test_after_fallback_locks_hook.lock().unwrap() = Some(hook);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn errors_of_queries_evict_and_errors_of_storage_do_not() {
+        let text = || "x".to_string();
+        let io = || std::io::Error::other("x");
+        for err in [
+            Error::SqlExec(text()),
+            Error::Unsupported(text()),
+            Error::Arrow(arrow_schema::ArrowError::ComputeError(text())),
+            Error::DuplicateRecursiveKey {
+                cte: text(),
+                round: 1,
+            },
+            Error::MemoryLimitExceeded {
+                requested: 2,
+                limit: 1,
+            },
+        ] {
+            assert!(evicts(&err), "{err:?}");
+        }
+        for err in [
+            Error::Io(io()),
+            Error::Arrow(arrow_schema::ArrowError::IoError(text(), io())),
+            Error::SpillCorrupt {
+                path: "x".into(),
+                reason: text(),
+            },
+            Error::SpillLimitExceeded {
+                requested: 1,
+                active: 1,
+                limit: 1,
+            },
+            Error::Cancelled,
+        ] {
+            assert!(!evicts(&err), "{err:?}");
+        }
+    }
+}

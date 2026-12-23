@@ -3,7 +3,8 @@
 use super::*;
 use crate::exec::MemoryReservation;
 use crate::exec::spill::memory::refuse_nth_admission;
-use crate::{SqlResult, SqlSession};
+use crate::exec::spill::run_file::fail_run_reads_after;
+use crate::{EvictionReason, SqlResult, SqlSession};
 
 struct Fixture {
     dir: PathBuf,
@@ -72,11 +73,11 @@ impl Fixture {
         }
     }
 
-    fn assert_evicted(&self, name: &str, full: &str, ts: u64) {
+    fn assert_evicted(&self, name: &str, started: &str, ts: u64) {
         let evicted = |err: Error| {
             assert!(
-                matches!(&err, Error::ViewEvicted { view, at_commit_ts, full_view, .. }
-                    if view == name && *at_commit_ts == ts && full_view == full),
+                matches!(&err, Error::ViewEvicted { view, at_commit_ts, cause, .. }
+                    if view == name && *at_commit_ts == ts && cause == started),
                 "{err:?}"
             )
         };
@@ -216,7 +217,8 @@ fn a_full_view_is_evicted_with_its_dependents_and_the_commit_succeeds() {
     let ts = fx.db.latest_commit_ts();
     fx.assert_evicted("agg", "agg", ts);
     fx.assert_evicted("over_agg", "agg", ts);
-    assert_eq!(fx.db.stats().in_memory_views.evictions, 2);
+    let stats = fx.db.stats().in_memory_views;
+    assert_eq!((stats.evictions, stats.evicted_out_of_memory), (2, 2));
     fx.check();
     assert_eq!(fx.rows("SELECT * FROM kept").len(), 4);
     // The subscriber gets what was queued, then the reason.
@@ -332,18 +334,130 @@ fn a_commit_waiting_behind_an_eviction_skips_the_view() {
     fx.close();
 }
 
-/// Nothing but running out of memory costs the view. Errors of the query fail the commit.
+/// Somebody relies on a durable view, so there the commit fails instead.
 #[test]
-fn an_overflowing_sum_still_fails_the_commit() {
+fn an_overflowing_sum_fails_the_commit_only_for_a_durable_view() {
     let mut fx = Fixture::new("overflow");
-    fx.view("agg", "SELECT SUM(id) AS n FROM t");
+    let sum = "SELECT SUM(id) AS n FROM t";
+    fx.view("agg", sum);
+    fx.sql(&format!("CREATE MATERIALIZED VIEW durable AS {sum}"));
     fx.sql(&format!(
         "INSERT INTO t VALUES ({}, 1, NULL)",
         i64::MAX - 10
     ));
-    assert!(fx.run("INSERT INTO t VALUES (100, 1, NULL)").is_err());
+    // The in-memory view is prepared first, and its eviction is discarded with the commit.
+    let insert = "INSERT INTO t VALUES (100, 1, NULL)";
+    let err = fx.run(insert).unwrap_err();
+    assert!(
+        matches!(&err, Error::SqlExec(m) if m.contains("overflow")),
+        "{err:?}"
+    );
     assert_eq!(fx.db.stats().in_memory_views.evictions, 0);
     fx.check();
+    fx.sql("DROP MATERIALIZED VIEW durable");
+    fx.sql(insert);
+    fx.assert_evicted("agg", "agg", fx.db.latest_commit_ts());
+    let stats = fx.db.stats().in_memory_views;
+    assert_eq!((stats.evictions, stats.evicted_failed), (1, 1));
+    fx.close();
+}
+
+/// Both commit paths: `halves` alone takes the fast one until its query fails.
+#[test]
+fn a_failed_commit_keeps_a_view_whose_query_failed() {
+    let mut fx = Fixture::with_config(
+        "failed_query",
+        DbConfig {
+            sync_on_commit: true,
+            ..Default::default()
+        },
+    );
+    fx.view("halves", "SELECT id, 10 / (g - 9) AS q FROM t");
+    let table = fx.db.table_id("t").unwrap();
+    for step in 0..2 {
+        let mut txn = fx.db.begin_txn();
+        txn.insert(table, vec![Value::Int64(9), Value::Int64(9), Value::Null])
+            .unwrap();
+        *fx.db.wal.test_sync_hook.lock().unwrap() =
+            Some(Box::new(|| panic!("injected sync panic")));
+        assert!(catch_unwind(AssertUnwindSafe(|| txn.commit())).is_err());
+        assert!(!fx.db.get_view("halves").unwrap().exact_in_progress());
+        assert_eq!(fx.db.stats().in_memory_views.evictions, 0);
+        fx.check();
+        fx.sql(&format!("INSERT INTO t VALUES ({}, 7, NULL)", 50 + step));
+        fx.check();
+        if step == 0 {
+            fx.view("over", "SELECT q, COUNT(*) AS n FROM halves GROUP BY q");
+        }
+    }
+    reset_stage3_alloc_probe(&fx.db);
+    fx.sql("INSERT INTO t VALUES (9, 9, NULL)");
+    assert_eq!(stage3_alloc_probe(&fx.db), (0, 1));
+    let ts = fx.db.latest_commit_ts();
+    fx.assert_evicted("halves", "halves", ts);
+    fx.assert_evicted("over", "halves", ts);
+    let err = fx.run("SELECT * FROM over").unwrap_err().to_string();
+    assert!(
+        err.contains("view 'halves' failed (SQL execution error: division by zero)"),
+        "{err}"
+    );
+    fx.close();
+}
+
+/// The in-memory view reads the changes of the durable one, which are on disk. If that fails, its
+/// query is not to blame.
+#[test]
+fn a_failed_read_of_a_durable_view_fails_the_commit() {
+    let mut fx = Fixture::with_config(
+        "read_error",
+        DbConfig {
+            exec: ExecutionConfig {
+                spine_mem_budget_bytes: 1024,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    );
+    fx.sql("CREATE MATERIALIZED VIEW up AS SELECT id, g, s FROM t");
+    let table = fx.db.table_id("t").unwrap();
+    // One commit of 200 rows, of which only the first `reads` reads work.
+    let commit = |first: i64, reads: usize| {
+        let mut txn = fx.db.begin_txn();
+        for id in first..first + 200 {
+            let text = Value::VarChar(format!("{id:050}"));
+            txn.insert(table, vec![Value::Int64(id), Value::Int64(id % 7), text])
+                .unwrap();
+        }
+        fail_run_reads_after(reads, || txn.commit())
+    };
+    let (committed, of_durable) = commit(1000, usize::MAX);
+    committed.unwrap();
+    fx.db
+        .create_in_memory_view(
+            "copy",
+            "SELECT id, s FROM up",
+            ViewRefreshMode::Sync,
+            Some(4 << 20),
+        )
+        .unwrap();
+    let mut failed = 0;
+    loop {
+        let (committed, _) = commit(2000, failed);
+        match committed {
+            Ok(_) => break,
+            Err(Error::Io(err)) => assert!(err.to_string().contains("injected"), "{err}"),
+            Err(err) => panic!("read {failed}: {err:?}"),
+        }
+        assert_eq!(fx.db.stats().in_memory_views.evictions, 0, "read {failed}");
+        failed += 1;
+    }
+    assert!(failed > of_durable, "{failed} reads, {of_durable} before");
+    fx.views
+        .push(("copy".into(), "SELECT id, s FROM up".into()));
+    fx.views
+        .push(("up".into(), "SELECT id, g, s FROM t".into()));
+    fx.check();
+    assert_eq!(fx.rows("SELECT id FROM copy").len(), 403);
     fx.close();
 }
 
@@ -386,6 +500,16 @@ fn a_full_async_view_is_evicted_and_gives_up_its_history() {
         limit: 1,
     });
     fx.assert_evicted("a", "a", ts + 1);
+    assert!(matches!(
+        fx.run("SELECT * FROM a").unwrap_err(),
+        Error::ViewEvicted {
+            reason: EvictionReason::OutOfMemory {
+                requested: 2,
+                limit: 1
+            },
+            ..
+        }
+    ));
     fx.sql("INSERT INTO t VALUES (10, 9, NULL)");
     drop(view);
     fx.sql("DROP MATERIALIZED VIEW a");

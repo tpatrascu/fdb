@@ -4,14 +4,14 @@
 - **Specification** — [Improvements for FRT](../specs/frt_improvements.md)
 - **Plan** — [Phases F1–F12](frt_improvements_plan.md)
 
-**Current status.** F1 is implemented but not committed. Decisions D1 to D5 wait for confirmation.
+**Current status.** F1 and F2 are implemented. The rest of F2 after `a5a2b7c` (tests, documentation) is not committed. Decisions D2 to D5 wait for confirmation.
 
 ## 1. Progress
 
 | Phase | Items | State | Commit | Section |
 | --- | --- | --- | --- | --- |
-| F1 — Benchmark, private files, no wakeups | FI-8, FI-12 | Done | Not committed | [5](#5-f1--benchmark-private-files-no-wakeups) |
-| F2 — Failing views | FI-1 | Not started | | |
+| F1 — Benchmark, private files, no wakeups | FI-8, FI-12 | Done | `a5a2b7c` | [5](#5-f1--benchmark-private-files-no-wakeups) |
+| F2 — Failing views | FI-1 | Done | `a5a2b7c`, rest not committed | [6](#6-f2--failing-views) |
 | F3 — `LIMIT` views, merging | FI-9, FI-10 | Not started | | |
 | F4 — Time limit for views | FI-2 | Not started | | |
 | F5 — Cancelling statements | FI-3 | Not started | | |
@@ -31,7 +31,7 @@ They are explained in [section 2 of the plan](frt_improvements_plan.md#2-decisio
 
 | # | Decision | State |
 | --- | --- | --- |
-| D1 | All errors of a step evict an in-memory view, except those on a list | Proposed |
+| D1 | All errors of a step evict an in-memory view, except those on a list | Implemented in F2 |
 | D2 | The time limit applies to `REFRESH SYNC` only, once for all attempts of a commit | Proposed |
 | D3 | A sixth kind of statement, `Admin` | Proposed |
 | D4 | `VACUUM` frees empty pages of user tables | Proposed |
@@ -44,7 +44,7 @@ The targets are from the specification. "Before" is what it measured at `7017bb2
 
 | Item | Target | Before | After |
 | --- | --- | --- | --- |
-| FI-1 | The commit succeeds for each kind of expression error | Fails | |
+| FI-1 | The commit succeeds for each kind of expression error | Fails | Succeeds in 22 cases, on both paths if the query is linear |
 | FI-2 | Commit of 200 rows ends within the limit plus 10 ms | 1.2 s, no limit | |
 | FI-3 | Every statement ends within 50 ms after `cancel()` | Creating a view: 132 s | |
 | FI-4 | Nothing is delivered to an app after its rights were revoked | Delivery goes on | |
@@ -174,5 +174,77 @@ The first version of the sweeper tests did not notice the full queue. The second
 - **Missing directories above a new database** are created with `0700` as well.
 - **Two other timers remain.** The thread for views with `ttl` wakes up every 1 to 60 s, depending on the `ttl`. A reader that waits for a durable view slot without a time limit looks again every second.
 - **A thread that waits has to be woken.** Whoever adds work for one of these threads must also call `poke`, `note_published` or `note_commit`. `idle_tests.rs` is the place to test it.
-- **A copy of `7017bb2` with the benchmark** is in `/var/tmp/fdb-frt/base`, built in `target-base` next to it.
+- **To compare with the state before F1,** unpack `git archive b350cac` on a local disk and copy `Cargo.toml` and `live-view-bench.rs` into it. The code is that of `7017bb2`. The copy made for F1 no longer exists.
 - **`spill_tests` can fail on a very busy machine.** `external_sort_and_large_topk_match_in_memory_byte_for_byte` then exceeds its limit of 256 KiB by 1,004 bytes. With 28 copies at once, this happened in 1 of 121 runs at `7017bb2` and in 2 of 120 with F1.
+
+## 6. F2 — Failing views
+
+### Where it is
+
+| Step | Code |
+| --- | --- |
+| Reason | `EvictionReason` and `Error::ViewEvicted { view, at_commit_ts, cause, reason }` in [`error.rs`](../src/error.rs) |
+| Which errors evict | `evicts` in [`dbsp/view.rs`](../src/dbsp/view.rs), without a wildcard |
+| Exact path | `prepare_or_evict` in the same file. It merges and tries again only if memory ran out |
+| Fast path | `prepare_for_group_commit` in the same file |
+| `ASYNC` views | `record_async_error` in the same file |
+| Counters | `evicted_out_of_memory` and `evicted_failed` in `InMemoryViewStats`. `evictions` is their sum |
+| Tests | [`in_memory_view_tests.rs`](../tests/in_memory_view_tests.rs), [`db/tests/in_memory_views.rs`](../src/db/tests/in_memory_views.rs), `failing_in_memory_views_never_fail_concurrent_commits` in [`concurrency_tests.rs`](../tests/concurrency_tests.rs) |
+
+### Differences from the plan
+
+- **`EvictionReason::TooSlow` does not exist yet.** Nothing could return it before F4.
+- **The caller of `try_reserve_optimistic` falls back,** not the function itself. One place then covers every error of that function.
+- **The text of a reason ends after 1,000 bytes.** Errors such as `cannot cast '...' to INT64` quote the whole value. An app could otherwise keep long texts in memory that no limit counts.
+- **A view that was given up because of another one** counts under the reason of that one.
+- **No view can report a duplicate recursive key,** because `USING KEY` is refused when a view is created. Only the unit test of `evicts` covers this error.
+- **`differential_matrix_tests` expected the old rule,** that an in-memory view makes the commit fail. It now expects the eviction.
+
+### Measurements
+
+`live-view-bench views`, two runs of each version in turns, release build with LTO off. Commits in ms, as median / p99 / slowest. F2 was not meant to change them. "F2" includes F1:
+
+| Case | `7017bb2` | F2 |
+| --- | --- | --- |
+| No view | 0.009 / 0.018 / 0.034 and 0.010 / 0.016 / 0.042 | 0.009 / 0.017 / 0.036 and 0.008 / 0.016 / 0.038 |
+| 1 view, all 20,000 rows match | 0.024 / 0.907 / 1.073 and 0.024 / 0.898 / 1.018 | 0.026 / 0.960 / 1.025 and 0.025 / 0.951 / 0.990 |
+| 10 views | 0.105 / 10.684 / 12.187 and 0.095 / 9.808 / 11.894 | 0.095 / 9.618 / 12.171 and 0.099 / 9.954 / 12.327 |
+| 100 views | 0.832 / 96.924 / 114.743 and 0.813 / 98.201 / 113.120 | 0.813 / 98.646 / 126.758 and 0.824 / 98.852 / 123.936 |
+| 100 views with 200 rows each | 0.389 / 0.855 / 0.892 and 0.390 / 0.842 / 0.869 | 0.395 / 0.859 / 0.886 and 0.391 / 0.838 / 0.858 |
+
+### Checks
+
+| Check | Result |
+| --- | --- |
+| `cargo fmt --all -- --check`, `cargo clippy --locked --all-targets` | Clean |
+| All test binaries of `cargo test --locked --all-targets`, four at a time | 1,630 passed, 2 failed, 7 ignored, see below |
+| `cargo test --locked --release --test concurrency_tests`, LTO off | 29 passed |
+
+The two that failed:
+
+- `overflow_class_matches_at_commit_and_async_barrier` expected the old rule. Its suite passes after the change named above.
+- `a_worker_ends_soon_while_it_waits_to_try_again` exceeded its limit of one second while clippy ran at the same time. Alone, it passed 5 of 5 times.
+
+The whole suite did not run again afterwards, only the suites that changed.
+
+**Protections removed.** Each was switched off in a separate copy, and a test failed for that reason:
+
+| Removed | Test that failed |
+| --- | --- |
+| Fallback of the fast path | `failing_queries_only_cost_their_views_with_group_commit` |
+| Eviction on the exact path | The same, and `..._without_group_commit` |
+| Storage errors do not evict | `a_failed_read_of_a_durable_view_fails_the_commit` |
+| The name of the view where it started | Both `failing_queries...` |
+| Eviction of `ASYNC` views | `a_failing_async_view_is_evicted_with_the_reason` |
+| Counters | Both `failing_queries...` |
+| The limit for the text | `the_reason_of_an_eviction_does_not_quote_a_long_value` |
+
+The first version of `failing_queries...` did not notice the missing fallback. It had a grouped view on the same table, and one such view sends the whole commit to the exact path.
+
+### For the next phases
+
+- **F4** adds `TooSlow` to `EvictionReason`, a counter for it, and a way to tell a step that was too slow from a cancelled one. `Error::Cancelled` does not evict.
+- **F6:** a user still gets `Withheld` for `ViewEvicted`. The text of `Failed` can quote a value from a row, also from a view that the user does not know. Decide this before readers of users get the reason.
+- **A panic while a view is evaluated** still fails the commit. The plan leaves it out in section 14.
+- **`GRANT CREATE VIEW` also allows durable views,** which still make commits fail. The store has to create the views of apps itself.
+- **`in_memory_views_come_and_go_under_concurrent_commits_and_reads` takes between 2 s and more than 2 minutes,** also at `7017bb2` (2 to 65 s). It writes checkpoints without a pause, and commits wait for them.

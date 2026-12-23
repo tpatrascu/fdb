@@ -2,7 +2,10 @@ use super::*;
 
 pub(super) fn read_exact_at(file: &File, path: &Path, offset: u64, len: usize) -> Result<Vec<u8>> {
     let mut buf = vec![0u8; len];
-    file.read_exact_at(&mut buf, offset).map_err(|error| {
+    let read = file.read_exact_at(&mut buf, offset);
+    #[cfg(test)]
+    let read = read.and_then(|()| injected_run_read());
+    read.map_err(|error| {
         map_spill_read_error(
             path,
             format_args!("reading {len} bytes at offset {offset}"),
