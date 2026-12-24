@@ -949,3 +949,31 @@ fn check_rows(session: &mut SqlSession, rows: &BTreeMap<i64, String>) {
         .collect();
     assert!(found == expected, "{} and {}", found.len(), expected.len());
 }
+
+/// Statistics of the database include the size of its files, which takes longer than a small
+/// statement.
+#[test]
+fn a_statement_does_not_look_at_the_files() {
+    let dir = std::env::temp_dir().join(format!("fdb_no_scan_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let db = Arc::new(Database::open(&dir, config(false)).unwrap());
+    let mut session = SqlSession::new(Arc::clone(&db));
+    session
+        .execute("CREATE TABLE t (k BIGINT PRIMARY KEY, v BIGINT)")
+        .unwrap();
+    db.stats();
+    let before = db.usage.last_scan();
+    assert!(before.is_some());
+    for sql in [
+        "INSERT INTO t VALUES (1, 2)",
+        "SELECT v FROM t WHERE k = 1",
+        "SELECT a.v FROM t AS a JOIN t AS b ON a.k = b.v",
+        "UPDATE t SET v = 3 WHERE k = 1",
+        "DELETE FROM t WHERE k = 1",
+    ] {
+        session.execute(sql).unwrap();
+        assert_eq!(db.usage.last_scan(), before, "{sql}");
+    }
+    drop((session, db));
+    std::fs::remove_dir_all(&dir).unwrap();
+}

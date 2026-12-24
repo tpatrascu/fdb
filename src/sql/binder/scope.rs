@@ -791,6 +791,9 @@ pub(super) fn bind_table_factor_query(
                         &mut ctx.expansion,
                     )
                     .map_err(|e| {
+                        if matches!(e, Error::Cancelled) {
+                            return e;
+                        }
                         if access.is_some() && matches!(e, Error::RightsChanged(_)) {
                             // The view that lost its right can be a hidden one below this one.
                             return rights_changed(&tname);

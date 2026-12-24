@@ -231,8 +231,9 @@ impl Database {
                     .map(|c| ColumnDef::new(c.name, c.data_type, c.nullable))
                     .collect(),
             };
-            let invalid =
-                |what: &str, e| Error::CdcInvalidSubscription(format!("{what} for '{name}': {e}"));
+            let invalid = |what: &str, e: Error| {
+                e.explained(|e| Error::CdcInvalidSubscription(format!("{what} for '{name}': {e}")))
+            };
             if let Some(requested) = requested {
                 check_predicate(self, &schema, requested)
                     .map_err(|e| invalid("the predicate", e))?;

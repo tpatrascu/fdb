@@ -64,6 +64,7 @@ pub(super) fn is_temporary(error: &Error, of_source: bool) -> bool {
         | Error::UnsupportedFormatVersion { .. }
         | Error::CorruptWal { .. }
         | Error::ViewMemoryExceeded { .. }
+        | Error::ViewTooSlow { .. }
         | Error::ViewEvicted { .. }
         | Error::SpillCorrupt { .. }
         | Error::CdcCorrupt { .. }

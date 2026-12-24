@@ -733,15 +733,19 @@ pub(super) fn validate_check_option(
         return Ok(());
     }
     let mapping = ViewMapping::new(db, entry, TriggerGenerations::default(), query, plain)
-        .map_err(|e| Error::SqlPlan(format!("WITH CHECK OPTION: {}", message(e))))?;
+        .map_err(check_option_error)?;
     for event in [TriggerEvent::Insert, TriggerEvent::Update] {
         mapping
             .reject_lower_trigger(event)
-            .map_err(|e| Error::SqlPlan(format!("WITH CHECK OPTION: {}", message(e))))?;
+            .map_err(check_option_error)?;
     }
     // Their expansion must fit the expression limits too.
     mapping.checks()?;
     Ok(())
+}
+
+fn check_option_error(error: Error) -> Error {
+    error.explained(|e| Error::SqlPlan(format!("WITH CHECK OPTION: {}", message(e))))
 }
 
 fn message(error: Error) -> String {

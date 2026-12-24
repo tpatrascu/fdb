@@ -437,6 +437,8 @@ impl SpineFactory {
             in_memory_view_user_budget_bytes: 0,
             in_memory_view_default_limit_bytes: crate::exec::DEFAULT_IN_MEMORY_VIEW_LIMIT_BYTES,
             in_memory_view_default_limit_step_ms: 0,
+            in_memory_view_user_limit_step_ms: 0,
+            user_views_in_memory_only: false,
             max_recursion_rounds: self.max_recursion_rounds,
             max_recursion_rows: 0,
             recursive_lazy_build_threshold:

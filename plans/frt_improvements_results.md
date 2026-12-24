@@ -4,7 +4,7 @@
 - **Specification** — [Improvements for FRT](../specs/frt_improvements.md)
 - **Plan** — [Phases F1–F12](frt_improvements_plan.md)
 
-**Current status.** F1 to F10 are implemented. Of F7, some checks are still open, see [section 11](#11-f7--memory-per-user). The target of 10 ms for F8 and F9 is not met reliably on the disk of the test computer, see [section 12](#12-f8--checkpoint-and-vacuum-in-steps) and [section 13](#13-f9--create-index-without-blocking). D2, D3, D4 and D5 are implemented as proposed and wait for confirmation.
+**Current status.** F1 to F11 are implemented, F12 is left. The target of 10 ms for F8 and F9 is not met reliably on the disk of the test computer, see [section 12](#12-f8--checkpoint-and-vacuum-in-steps) and [section 13](#13-f9--create-index-without-blocking). D2, D3, D4 and D5 are implemented as proposed and wait for confirmation.
 
 ## 1. Progress
 
@@ -16,11 +16,11 @@
 | F4 — Time limit for views | FI-2 | Done | `791ab95` | [8](#8-f4--time-limit-for-views) |
 | F5 — Cancelling statements | FI-3 | Done | `e4b1a3a` | [9](#9-f5--cancelling-statements) |
 | F6 — Kinds of statements, readers of a user | FI-5, FI-4 | Done | `b592fe3` | [10](#10-f6--kinds-of-statements-readers-of-a-user) |
-| F7 — Memory per user | FI-6 | In progress, checks open | `89a066d` | [11](#11-f7--memory-per-user) |
+| F7 — Memory per user | FI-6 | Done | `89a066d` | [11](#11-f7--memory-per-user) |
 | F8 — Checkpoint and `VACUUM` in steps | FI-11 | Done, 10 ms not reliable | `f57e88f` | [12](#12-f8--checkpoint-and-vacuum-in-steps) |
 | F9 — `CREATE INDEX` without blocking | FI-11 | Done, 10 ms not reliable | `7a3d0ca`, `a6b8264` | [13](#13-f9--create-index-without-blocking) |
-| F10 — Size limit | FI-7 | Done | Not committed yet | [14](#14-f10--size-limit) |
-| F11 — Release checks | all | Not started | | |
+| F10 — Size limit | FI-7 | Done | `d5ae192` | [14](#14-f10--size-limit) |
+| F11 — Release checks | all | Done | Not committed yet | [15](#15-f11--release-checks) |
 | F12 — Specification for crates | FI-13 | Not started | | |
 
 States: not started, in progress, done, or blocked with the reason.
@@ -675,9 +675,28 @@ The two versions do not differ more than two runs of the same one. The specifica
 - **Creating a view uses the pool.** While a large one is being created, a commit can evict others of the same user.
 - **Readers of other apps use the pool of the creator** of a shared view. Their queues are bounded, but not how many readers there are.
 
-### Open checks
+### Checks
 
-PENDING
+These ran in F11, with its changes.
+
+| Check of the plan | Test |
+| --- | --- |
+| 100 views of 200 rows fit into 64 MiB, with random changes and open readers | `a_hundred_small_views_of_a_user_fit_into_one_pool`, `stalled_readers_of_many_views_do_not_fill_the_pool` |
+| A user who fills the pool loses only own views | `a_user_who_fills_the_pool_loses_only_own_views`, `views_that_share_a_pool_come_and_go_under_concurrent_commits` |
+| Nothing is claimed after all views were dropped, or if one could not be created | `a_pool_is_claimed_with_the_first_view_and_given_back_with_the_last`, `a_view_that_finds_no_room_is_not_created` |
+
+All of them passed, in debug mode, and the concurrent one also in release mode.
+
+**Protections removed.** Each was switched off in a separate copy:
+
+| Removed | Test that failed |
+| --- | --- |
+| Views of a user share a pool | `a_hundred_small_views_of_a_user_fit_into_one_pool` and ten others |
+| The buffer of a reader depends on the pool | `stalled_readers_of_many_views_do_not_fill_the_pool` |
+| A queue gets only a part of what is left | The same |
+| Merging depends on what is left | The same, and `a_spine_may_waste_a_part_of_what_is_left` |
+| The worker of an `ASYNC` view looks at the pool | `an_async_view_is_evicted_if_others_fill_the_pool` and one unit test |
+| A new pool takes over the claim of an old one | `a_pool_that_is_given_back_can_be_claimed_at_the_same_time` |
 
 ### For the next phases
 
@@ -819,7 +838,7 @@ This section was written after the commit, from the code, its tests and new meas
 | `CREATE INDEX` | 300,000 | 1.5, 10.8, 11.3, 17.9, 35.0, 86.2 | 1 of 6 |
 
 - **The target of 10 ms is not met reliably.** In all runs but one, at most 3 of about 850 to 2,500 commits took longer than that. The median commit took 0.2 ms or less.
-- **In the run with 7,062 ms, the build took 29 s** instead of 1.7 to 2.0 s, and 44 commits took longer than 10 ms. F8 saw stalls of the disk like this. The cause of this one, and of the other slow commits, was not traced.
+- **In the run with 7,062 ms, the build took 29 s** instead of 1.7 to 2.0 s, and 44 commits took longer than 10 ms. F8 saw stalls of the disk like this. F11 found [the cause](#slow-commits-during-maintenance).
 - **The log grows by about 190 bytes per row** for an index on one `BIGINT`: 182 MiB for 1,000,000 rows and 54 MiB for 300,000. That includes the commits meanwhile. It cannot be truncated before the build ends.
 
 ### Checks
@@ -846,9 +865,23 @@ This section was written after the commit, from the code, its tests and new meas
 - **`ddl_crossed_with_seed_pressure_completes_without_deadlock` seemed to hang.** Nothing woke it when `CREATE INDEX` was done, so it slept for 10 s each time. It now takes 9 s.
 - **`indexes_are_built_under_writers_vacuum_and_checkpoints` failed in 5 of 16 release runs.** It ran `pax-inspect` without a checkpoint after `VACUUM`. All 6 databases that were kept passed `pax-inspect verify` after they had been opened once.
 
-### Open
+### Protections that were removed
 
-- **No record says that the protections of F9 were removed one by one** to see a test fail, as in F8.
+F11 did this. Each was switched off in a separate copy:
+
+| Switched off | Test that fails |
+| --- | --- |
+| Writers maintain the unfinished index | `a_key_that_moves_to_another_row_is_no_duplicate` |
+| Adding the rows that were there before | 13 tests |
+| Writers check the index before the build looks for duplicates | `an_insert_that_ignores_conflicts_also_ignores_those_with_an_unfinished_index` |
+| Looking for duplicates | `no_order_of_two_writers_and_the_build_lets_a_key_in_twice` and six others |
+| Waiting for a transaction that decides about a duplicate | The same and two others |
+| Older transactions do not rely on a unique index | `a_transaction_that_began_before_the_index_still_sees_all_duplicates` |
+| Checkpoints keep the log | `a_crash_at_any_moment_of_a_build_leaves_a_whole_index_or_none_and_loses_no_page` |
+| Changes of the table are refused | `schema_changes_that_a_build_cannot_survive_are_refused` |
+| Giving back the pages of a build that failed | `a_build_that_is_cancelled_at_any_step_leaves_no_trace` and four others |
+
+Some of these runs were stopped by a time limit after the test had failed.
 
 ### Remaining risks
 
@@ -858,7 +891,7 @@ This section was written after the commit, from the code, its tests and new meas
 ### For the next phases
 
 - **F10:** the log cannot shrink while an index is being built, so a build needs room for it within the limit.
-- **F11:** trace the slow commits, for F8 and F9 together.
+- **F11** traced the slow commits, see [section 15](#slow-commits-during-maintenance).
 
 ## 14. F10 — Size limit
 
@@ -971,7 +1004,7 @@ At first no test noticed four of them: the room for undoing, the later owner, lo
 | `cargo test --locked --release --test concurrency_tests`, LTO off | 36 passed |
 | `a_full_database_stays_within_its_limit_under_concurrent_work` in it, alone, four at a time | 20 of 20 passed. About half of 1,000 statements were refused. At most 8,275,840 of 8,388,608 bytes |
 
-**One test is fragile on a busy computer:** `no_subscription_delivers_a_row_after_its_right_was_revoked` failed in two debug runs of all tests. It wants to see at least 11 changed rows, and saw 7 and 3. No wrong row was delivered. F10 is not the cause: in 14 runs each, side by side, it saw 11 to 64 rows without F10 and 13 to 47 with it, and all passed. The test was not changed.
+**One test is fragile on a busy computer:** `no_subscription_delivers_a_row_after_its_right_was_revoked` failed in two debug runs of all tests. It wants to see at least 11 changed rows, and saw 7 and 3. No wrong row was delivered. F10 is not the cause: in 14 runs each, side by side, it saw 11 to 64 rows without F10 and 13 to 47 with it, and all passed. F11 changed the test.
 
 `pax-inspect verify` now also compares the number of free pages, but only if the log has nothing newer than the last checkpoint.
 
@@ -986,3 +1019,180 @@ At first no test noticed four of them: the room for undoing, the later owner, lo
 
 - **F11:** the test above needs a lower threshold or more time, so that a busy computer does not make it fail.
 - **F12:** one database per app gives each app its own limit. In a shared one, the host has to count itself.
+
+## 15. F11 — Release checks
+
+### Where it is
+
+| Step | Code |
+| --- | --- |
+| The hostile app | [`hostile_app_tests.rs`](../tests/hostile_app_tests.rs). `cargo test` runs a short version. The minute is `--release -- --ignored --nocapture`, with `FDB_SECS` and `FDB_SEED` |
+| Longest `limit_step_ms` of a user, only views in memory | `resolve_storage` in [`db/views.rs`](../src/db/views.rs) |
+| Limit for all views of a user | `CommitSteps` and `UserWatch` in [`dbsp/step.rs`](../src/dbsp/step.rs) |
+| Limit for the end of `CREATE MATERIALIZED VIEW` | `run_gated` in `db/views.rs`, `VIEW_SEED_TIMED_OUT_ROUNDS` in [`db/mod.rs`](../src/db/mod.rs) |
+| Cancelling while a definition is checked | `Error::explained` in [`error.rs`](../src/error.rs) |
+| Planning without the statistics of the database | `buffer_pool_pages` in `db/mod.rs`, used in [`opt/stats.rs`](../src/sql/opt/stats.rs) |
+| Regression tests | [`view_step_limit_tests.rs`](../tests/view_step_limit_tests.rs), `a_new_view_holds_up_commits_no_longer_than_its_limit` in [`in_memory_views.rs`](../src/db/tests/in_memory_views.rs), `a_cancelled_check_of_a_view_or_trigger_says_so` in [`db/tests.rs`](../src/db/tests.rs) |
+| Comparison of two databases | `compare_allowed` and `maintain_copy` in [`permission_comparison_tests.rs`](../tests/permission_comparison_tests.rs) |
+| Documentation | [Time for the views of a user](../docs/CONFIGURATION.md#time-for-the-views-of-a-user), [Run the SQL of several apps](../docs/OPERATIONS.md#run-the-sql-of-several-apps) |
+
+### What the security review found
+
+All changes since `7017bb2` were read, and the hostile app ran against `d5ae192`. There, the other user made 164 commits in 20 s, and the slowest took 1,098 ms. In another run, the commits of that user began to fail after 13 s.
+
+| Finding | Change |
+| --- | --- |
+| An app could turn its time limit off with `limit_step_ms = 0`, or set a huge one | For views of users, the configured default is also the maximum |
+| An app could create a durable `REFRESH SYNC` view. It has no time limit, and if it fails, so do the commits of everybody | New setting `exec.user_views_in_memory_only`, **off by default** |
+| Many views that each stay below their limit add up | New setting `exec.in_memory_view_user_limit_step_ms`, **off by default** |
+| At its end, `CREATE MATERIALIZED VIEW` applies the last commits while all others wait, up to 494 ms. This showed only in runs of a full minute | This work has the limits of the view. After three attempts, the creation fails with the new error `ViewTooSlow` |
+
+**Two of the four need settings.** A host that runs several apps has to set them. [Operations](../docs/OPERATIONS.md#run-the-sql-of-several-apps) says so.
+
+**One more defect, not found by the review:** a statement that was cancelled while the definition of a view or trigger was being checked could fail with `InvalidSchema` or `SqlExec` instead of `Cancelled`. F5 missed that. It changed nothing in the database. `a_cancelled_statement_has_changed_nothing` found it with the seed 1798124891800970067.
+
+### The hostile app
+
+It creates failing, slow, large and many views, reads with long statements and writes many rows, for 60 s. The settings are 20 ms per view, 30 ms per user and only views in memory. Release build with LTO off, nothing else running. The commits are those of the other user:
+
+| Seed | Commits | Median ms | p99 ms | Slowest ms |
+| --- | --- | --- | --- | --- |
+| 1 | 12,304 | 1.9 | 17.7 | 78.3 |
+| 3 | 10,151 | 2.5 | 22.1 | 63.1 |
+| 5 | 14,059 | 1.5 | 15.6 | 67.7 |
+
+Before the fourth finding was fixed, the slowest was 495 ms with seed 1 and 509 ms with seed 3.
+
+The final code with seed 7: 11,350 commits, median 2.0 ms, p99 18.9 ms, slowest 82.6 ms.
+
+### Benchmark against `7017bb2`
+
+Release builds with LTO off, on an idle computer, both versions in turns. **None of the new options was set.** Median of four rounds each, in ms, except for the last column, which has the slowest commit of all rounds. The numbers of `d5ae192` and of single rounds are in the sections of the phases.
+
+| Case | Median, `7017bb2` | Median, F11 | Slowest, `7017bb2` | Slowest, F11 |
+| --- | --- | --- | --- | --- |
+| No view | 0.013 | 0.011 | 0.08 | 0.07 |
+| 1 view, all rows match | 0.036 | 0.034 | 2.2 | 0.2 |
+| 10 views, all rows match | 0.124 | 0.135 | 14.2 | 3.3 |
+| 100 views, all rows match | 1.01 | 1.12 | 221 | 7.3 |
+| 100 views, 200 rows each | 0.61 | 0.43 | 2.1 | 0.9 |
+| 100 views, no row matches | 0.40 | 0.44 | 0.9 | 1.0 |
+| Merging, 1 view with 100,000 rows | 0.026 | 0.029 | 8.4 | 0.8 |
+| Merging, 10 views with 100,000 rows | 0.105 | 0.122 | 77.8 | 1.9 |
+| Merging, 50 views with 20,000 rows | 0.52 | 0.57 | 95.8 | 4.9 |
+| 1 view with 100,000 rows, all rewritten | 0.028 | 0.031 | 11.2 | 10.6 |
+| 10 views with 20,000 rows, all rewritten | 0.120 | 0.125 | 19.4 | 11.5 |
+| Reading one of 50 views after 10 commits | 3.7 | 3.9 | 7.1 | 7.1 |
+
+These ran twice each before the last fixes, median in ms:
+
+| Case | `7017bb2` | F11 |
+| --- | --- | --- |
+| `LIMIT 10`, change outside | 1.12 to 1.13 | 0.03 to 0.04 |
+| `LIMIT 10`, change inside | 1.05 to 1.11 | 0.13 to 0.16 |
+| `LIMIT 1000`, change outside | 1.36 to 1.49 | 0.04 |
+| `LIMIT 1000`, change inside | 1.80 to 1.88 | 0.85 to 0.90 |
+
+And these too, in ms. They have 300,000 rows, and the wait is the longest one of a commit:
+
+| Work | Wait, `7017bb2` | Wait, F11 | Whole, `7017bb2` | Whole, F11 |
+| --- | --- | --- | --- | --- |
+| `CHECKPOINT` | 298, 311 | 7, 6 | | |
+| `VACUUM` | 238, 234 | 1, 19 | 498, 517 | 741, 848 |
+| `VACUUM` of deleted rows | 153, 213 | 3, 13 | About 950 | 1,426, 1,529 |
+| `CREATE INDEX` | 306, 471 | 17, 32 | 306, 471 | 633, 619 |
+| Creating a view | 13, 11 | 12, 14 | | |
+
+Wakeups per second while idle for 60 s: 4 to 34 with the sweeper, a durable view slot or a maximum age of the log, and none with F11.
+
+Sessions and users (`rights-bench`), in µs, three rounds each in turns, host and user with a condition:
+
+| Call | `7017bb2` | F11 |
+| --- | --- | --- |
+| `SELECT` by primary key, prepared | 8.0 to 8.9, 11.2 to 12.2 | 8.5 to 9.4, 11.9 to 13.0 |
+| The same as text | 118 to 132, 177 to 199 | 117 to 128, 180 to 193 |
+| Join of 100 rows, prepared | 752 to 784, 906 to 928 | 743 to 827, 944 to 985 |
+| `UPDATE` by primary key, prepared | 25 to 32, 30 to 38 | 25 to 42, 29 to 48 |
+
+**What is slower:**
+
+- **Commits with in-memory views, by up to 16% in the median.** The differences are a few µs per view, hardly more than those between two rounds. The likely reason is that views merge less often (FI-10), which makes the slowest commits up to 40 times faster.
+- **`VACUUM` and `CREATE INDEX` as a whole,** because they let commits go on.
+- **A `SELECT` as text took about 35 µs longer since F10, which is fixed.** For every statement, the planner asked for all statistics of the database to learn the size of the buffer pool. Since F10, these include the size of the files, so each statement listed directories. `a_statement_does_not_look_at_the_files` checks this.
+
+`ingest-bench` and `view-cdc-bench` ran twice each and show no difference that repeats. Commits of 10,000 rows seemed to take 13 to 17 ms instead of 6. But that depends on the disk, which becomes slow after some minutes of writing: in another order, `7017bb2` needed 14.7 ms and F11 5.9 ms for the same case.
+
+### Slow commits during maintenance
+
+F8 traced [its slow commits](#12-f8--checkpoint-and-vacuum-in-steps), F9 did not. To look at both together, a temporary program looked every millisecond at what the committing thread was doing, as soon as a commit took longer than 5 ms, in three runs with 1,000,000 rows. **It waits for the disk or the file system:**
+
+| Where the 166 slow commits spent most of their time | Commits | Longest |
+| --- | --- | --- |
+| In `write` or `pwrite`, mostly while ext4 waits for its journal | 111 | 1,076 ms |
+| Waiting for a lock of fdb, mostly while the maintenance syncs a file | 42 | 48 ms |
+| In `fdatasync` or `fsync` | 12 | 818 ms |
+| Elsewhere in the kernel | 1 | 7 ms |
+
+So a commit can wait even if it does not sync, because writing to a file also needs the journal while another thread syncs. To avoid that, a commit would have to leave all writing to another thread. In the first run, no commit waited longer than 13 ms for `CHECKPOINT`, `VACUUM` or `CREATE INDEX`. In the others the disk was slower, up to 1,192 ms.
+
+### Differences from the plan
+
+- **Two new settings and an error.** The plan only says to fix what the hostile app finds.
+- **`limit_step_ms` of a user is lowered without an error.** The app cannot know the setting of the host.
+- **Creating a view with a time limit can now fail** where it succeeded before and the view was evicted right away. This also applies to views of the host.
+- **Two old tests changed.** `no_subscription_delivers_a_row_after_its_right_was_revoked` is content with fewer rows if the computer is busy. `time_limits_race_drops_and_failing_commits` accepts `ViewTooSlow`. When it did not yet, it failed, and then ran forever because nobody stopped its writers. They now stop.
+
+### Comparison of two databases
+
+New are the kinds of statements that a session allows, cancelled statements, the limits for views of users, refused and cancelled Z-sets, and `CHECKPOINT`, `VACUUM`, `vacuum_step` and `CREATE INDEX` in only one of the two databases.
+
+| Test | Seeds | Result |
+| --- | --- | --- |
+| Statements | 1 to 12 | 3,000 statements, 1,830 refused, 448 views, 714 followed changes |
+| Statements, release | 3000 to 3039 | 10,000 statements, 6,417 refused, 1,652 views, 2,118 followed changes |
+| Writes | 1 to 20 | Passed |
+| Writes, release | 2000 to 2059 | 6,000 pairs, 1,402 with changes |
+| Z-sets, release | 3000 to 3059 | 6,000 pairs, 1,733 applied |
+| SQL and the same Z-set, release | 3000 to 3059 | 6,000 Z-sets, 1,094 applied |
+
+No user could tell the two databases apart. **The first run with the seeds 3005 and 3015 failed, because of the test.** It changed hidden rows while two temporary rows were there, and deleting these made a group visible that differed. Such changes are now left out. The test had this gap since F6.
+
+### Protections that were removed
+
+| Switched off | Test that fails |
+| --- | --- |
+| Longest `limit_step_ms` of a user | `a_user_gets_no_more_time_than_the_default` |
+| Only views in memory | `a_host_can_keep_users_from_creating_durable_views` |
+| Limit for all views of a user | `the_views_of_a_user_share_their_time_with_group_commit` and `…_without_group_commit` |
+| The exact path begins with the whole time | `the_views_of_a_user_share_their_time_with_group_commit` |
+| Limit for the end of the creation | `a_new_view_holds_up_commits_no_longer_than_its_limit` |
+| `Cancelled` stays `Cancelled` | `a_cancelled_check_of_a_view_or_trigger_says_so` |
+| The planner reads only the size of the buffer pool | `a_statement_does_not_look_at_the_files` |
+
+F11 also did this for [F7](#11-f7--memory-per-user) and [F9](#13-f9--create-index-without-blocking).
+
+### Runs
+
+| Run | Result |
+| --- | --- |
+| `cargo fmt --all -- --check`, `cargo clippy --locked --all-targets` | Clean |
+| All debug test binaries, four at a time | 1,759 passed, 10 ignored |
+| The same before the last fixes | 1,720 passed, 1 failed, 1 hung. These were `a_cancelled_statement_has_changed_nothing` and `time_limits_race_drops_and_failing_commits`, see above |
+| `cargo test --locked --release --test concurrency_tests`, LTO off | 36 passed |
+| `time_limits_race_drops_and_failing_commits`, release, seeds 1 to 4 and 244 | Passed, 3 to 6 views refused in each |
+| `a_cancelled_statement_ends_within_50_ms`, release, alone | Passed |
+| `the_limit_is_kept_to_a_few_milliseconds`, release, alone | Passed, at most 8.7 ms over a limit of 50 ms |
+
+### Remaining risks
+
+- **Without the two settings, an app can still hold up or fail the commits of others.** They are off by default, like all limits of this plan.
+- **The limits of several users add up,** and a commit that evicts a view can take twice the limit of a user.
+- **All apps share `memory_limit_bytes`, the spill space and the size limit.** One app can use them up, so that statements of others fail.
+- **The number of readers per user is not limited.** A host that opens them for its apps has to count them.
+- **`a_snapshot_and_large_commits_of_a_database_arrive_complete` can still fail on a busy computer,** see [section 10](#10-f6--kinds-of-statements-readers-of-a-user).
+- **Not examined,** as the plan says: random input for the parser, a panic during a commit, and a full disk.
+
+### For the next phase
+
+- **F12:** a host that runs apps needs `in_memory_view_default_limit_step_ms`, `in_memory_view_user_limit_step_ms`, `in_memory_view_user_budget_bytes`, `user_views_in_memory_only`, `max_database_bytes` and `set_allowed`. The specification should name them as a set.
+- **D2, D3, D4 and D5** still wait for confirmation.

@@ -172,7 +172,9 @@ impl ViewMemoryBudget {
         match reason {
             EvictionReason::OutOfMemory { .. } => &self.evicted_out_of_memory,
             EvictionReason::Failed(_) => &self.evicted_failed,
-            EvictionReason::TooSlow { .. } => &self.evicted_too_slow,
+            EvictionReason::TooSlow { .. } | EvictionReason::UserTooSlow { .. } => {
+                &self.evicted_too_slow
+            }
         }
         .fetch_add(1, Ordering::AcqRel);
     }

@@ -173,10 +173,12 @@ impl Predicates {
                     }
                     let (expr, operands) = crate::sql::binder::bind_cdc_predicate(schema, sql)
                         .map_err(|e| {
-                            Error::CdcInvalidSubscription(format!(
-                                "table {:?}: {e}",
-                                schema.table_id
-                            ))
+                            e.explained(|e| {
+                                Error::CdcInvalidSubscription(format!(
+                                    "table {:?}: {e}",
+                                    schema.table_id
+                                ))
+                            })
                         })?;
                     map.insert(
                         table.table_id,

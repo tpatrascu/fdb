@@ -686,15 +686,16 @@ fn a_build_waits_only_for_transactions_that_decide_about_a_duplicate() {
         });
         assert_eq!(waited, 1);
         assert_eq!(result.is_ok(), commit == frees, "{commit} {frees}");
-        if result.is_err() {
-            assert!(matches!(result, Err(Error::UniqueViolation { .. })));
-            let mut cleanup = db.begin_txn();
-            assert!(cleanup.delete(t, id).unwrap());
-            cleanup.commit().unwrap();
-            index = db.create_index("new", t, vec![0], true).unwrap();
-        } else {
-            index = result.unwrap();
-        }
+        index = match result {
+            Ok(index) => index,
+            Err(err) => {
+                assert!(matches!(err, Error::UniqueViolation { .. }), "{err:?}");
+                let mut cleanup = db.begin_txn();
+                assert!(cleanup.delete(t, id).unwrap());
+                cleanup.commit().unwrap();
+                db.create_index("new", t, vec![0], true).unwrap()
+            }
+        };
         check_entries(db, t, index);
     }
     fx.close();

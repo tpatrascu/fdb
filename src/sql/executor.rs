@@ -2311,7 +2311,6 @@ fn taken_name_error(db: &Database, name: &str, err: Error) -> Error {
     }
 }
 
-/// Create a table that belongs to the user, or to the host without one.
 /// Drop the table of a `CREATE TABLE AS` that failed. That needs a moment without transactions, so
 /// short ones get the time to end.
 fn drop_unfinished_table(db: &Database, name: &str, table: TableId) {
@@ -2326,6 +2325,7 @@ fn drop_unfinished_table(db: &Database, name: &str, table: TableId) {
     }
 }
 
+/// Create a table that belongs to the user, or to the host without one.
 fn create_permanent_table(
     db: &Database,
     caller: Option<Caller<'_>>,

@@ -1,11 +1,13 @@
 use super::*;
 use crate::dbsp::checkpoint::{ViewCapture, ViewStore};
-use crate::dbsp::step::{StepLimit, check_time_limits_supported};
+use crate::dbsp::step::{CommitSteps, StepFlag, StepLimit, check_time_limits_supported};
 use crate::dbsp::usage::ViewUsage;
 use crate::dbsp::view::{InMemoryPool, ParkedAsyncWorker};
+use crate::error::EvictionReason;
 use crate::exec::IN_MEMORY_VIEW_LIMIT_RANGE;
 use crate::page::meta::{RequestedStorage, ViewCreator, ViewStorage, ViewTableBinding};
 use crate::rights::ViewSources;
+use crate::types::UserId;
 
 /// The store of a view that is not registered yet. Its files go with it unless it is kept.
 struct DraftStore {
@@ -190,13 +192,24 @@ impl Database {
             .ok_or_else(|| Error::SqlPlan(format!("view '{name}' is not an in-memory view")))
     }
 
-    /// Apply the configured default and check the range.
-    pub(crate) fn resolve_storage(&self, options: ViewOptions) -> Result<ViewStorage> {
+    /// Apply the configured default and check the range. For a view that `user` creates, the default
+    /// time limit is also the longest one: a view of an app must not hold up the commits of others.
+    pub(crate) fn resolve_storage(
+        &self,
+        options: ViewOptions,
+        user: Option<UserId>,
+    ) -> Result<ViewStorage> {
         let RequestedStorage::InMemory {
             limit_bytes,
             limit_step_ms,
         } = options.storage
         else {
+            if user.is_some() && self.config.exec.user_views_in_memory_only {
+                return Err(Error::AccessDenied {
+                    action: "CREATE MATERIALIZED VIEW without IN MEMORY".into(),
+                    relation: None,
+                });
+            }
             return Ok(ViewStorage::Durable);
         };
         let limit_bytes =
@@ -208,10 +221,14 @@ impl Database {
                 IN_MEMORY_VIEW_LIMIT_RANGE.end()
             )));
         }
+        let default = self.config.exec.in_memory_view_default_limit_step_ms;
         let limit_step_ms = match options.refresh_mode {
-            ViewRefreshMode::Sync => {
-                limit_step_ms.unwrap_or(self.config.exec.in_memory_view_default_limit_step_ms)
-            }
+            // 0 stands for no limit in both.
+            ViewRefreshMode::Sync => match limit_step_ms {
+                Some(ms) if user.is_some() && default > 0 && (ms == 0 || ms > default) => default,
+                Some(ms) => ms,
+                None => default,
+            },
             ViewRefreshMode::Async if limit_step_ms.is_some_and(|ms| ms > 0) => {
                 return Err(Error::SqlPlan(
                     "limit_step_ms needs REFRESH SYNC, because no commit waits for an ASYNC view"
@@ -443,6 +460,9 @@ impl Database {
     ///
     /// Chained Sync inputs enroll snapshot-plus-delta readers at the same cut.
     ///
+    /// If the view has a time limit, it also bounds each piece of work under the gate, see
+    /// [`Self::run_gated`].
+    ///
     /// A cancelled statement stops the circuit until [`SeedLink::disconnect`], which comes right
     /// before the view exists. From there on the statement goes to its end.
     pub(crate) fn create_materialized_view_from_graph(
@@ -483,20 +503,27 @@ impl Database {
         let table_bindings = self.view_table_bindings(&table_stamps)?;
         let meta = compute_meta(&effective_graph, &CatalogStats(self))?;
         validate_dbsp_plan(&effective_graph, &meta, self, refresh_mode)?;
-        let (pool, step_limit) = match self.resolve_storage(options)? {
+        let user = creator.map(|creator| creator.user);
+        let (pool, step_limit) = match self.resolve_storage(options, user)? {
             ViewStorage::Durable => (None, None),
             ViewStorage::InMemory {
                 limit_bytes,
                 limit_step,
             } => {
-                let pool = (self.view_memory)
-                    .memory_for_view(creator.map(|creator| creator.user), limit_bytes)?;
-                let step_limit = limit_step
-                    .map(|limit| {
-                        let watcher = self.view_steps.start()?;
-                        Ok::<_, Error>(StepLimit { limit, watcher })
+                let pool = self.view_memory.memory_for_view(user, limit_bytes)?;
+                let of_user = self.config.exec.in_memory_view_user_limit_step_ms;
+                let of_user = user
+                    .filter(|_| of_user > 0 && refresh_mode == ViewRefreshMode::Sync)
+                    .map(|user| (user, Duration::from_millis(of_user.into())));
+                let step_limit = if limit_step.is_some() || of_user.is_some() {
+                    Some(StepLimit {
+                        own: limit_step,
+                        user: of_user,
+                        watcher: self.view_steps.start()?,
                     })
-                    .transpose()?;
+                } else {
+                    None
+                };
                 (Some(Arc::new(pool)), step_limit)
             }
         };
@@ -564,7 +591,9 @@ impl Database {
                         drop((upstream, subscriptions));
                         self.view_seeds.lock().unwrap().gated_enrollment_failures += 1;
                         let seed_ts = self
-                            .seed_view_circuit_locked(&mut circuit, false)
+                            .run_gated(name, view_id, &mut circuit, step_limit.as_ref(), |c| {
+                                self.seed_view_circuit_locked(c, false)
+                            })
                             .map_err(out_of_memory)?;
                         let store = draft.as_mut().map(|d| d.store(self, seed_ts));
                         let _shield = link.disconnect(&circuit)?;
@@ -652,7 +681,7 @@ impl Database {
                 }
             }
             let mut complete = true;
-            let (mut rounds, mut stalled, mut pressure_rounds) = (0, 0, 0);
+            let (mut rounds, mut stalled, mut pressure_rounds, mut timed_out) = (0, 0, 0, 0);
             let mut last_lag = u64::MAX;
             let mut applied_ts = seed_ts;
             let mut previous_pressure = None;
@@ -799,17 +828,31 @@ impl Database {
                     // under the gate in bounded bursts: it holds only the commits of the last
                     // round, while the fallback rescans whole tables. Nothing waits for memory
                     // here, and a refusal leaves the private circuit to the paths below.
-                    match self.replay_view_seed_tail(
-                        name,
-                        &mut circuit,
-                        &mut reader,
-                        &table_stamps,
-                        latest,
-                        &mut subscriptions,
-                    ) {
+                    match self.run_gated(name, view_id, &mut circuit, step_limit.as_ref(), |c| {
+                        self.replay_view_seed_tail(
+                            name,
+                            c,
+                            &mut reader,
+                            &table_stamps,
+                            latest,
+                            &mut subscriptions,
+                        )
+                    }) {
                         Ok(_) => {
                             applied_ts = latest;
                             self.view_seeds.lock().unwrap().gated_tail_replays += 1;
+                        }
+                        // The step that was stopped has changed nothing. Let commits go on, and
+                        // catch up without them.
+                        Err(Error::ViewTooSlow { .. })
+                            if timed_out + 1 < VIEW_SEED_TIMED_OUT_ROUNDS =>
+                        {
+                            timed_out += 1;
+                            drop(_commit_lock);
+                            drop(_checkpoint);
+                            drop(registration);
+                            work = timer(false);
+                            continue;
                         }
                         Err(Error::CdcSlotExpired { .. }) => complete = false,
                         Err(Error::MemoryLimitExceeded { .. }) => {}
@@ -851,7 +894,9 @@ impl Database {
                     }
                     (circuit, link) = lower()?;
                     let seed_ts = self
-                        .seed_view_circuit_locked(&mut circuit, false)
+                        .run_gated(name, view_id, &mut circuit, step_limit.as_ref(), |c| {
+                            self.seed_view_circuit_locked(c, false)
+                        })
                         .map_err(out_of_memory)?;
                     (seed_ts, draft.as_mut().map(|d| d.store(self, seed_ts)))
                 };
@@ -1168,6 +1213,40 @@ impl Database {
             })
             .map(ViewId)
             .map_err(|_| Error::InvalidSchema("in-memory view IDs have been exhausted".into()))
+    }
+
+    /// Run `work` on the circuit of a new view while commits wait. It gets no more time than the
+    /// view may use in a commit, or an app could hold up everybody by creating a slow view. If it
+    /// needs more, it ends with [`Error::ViewTooSlow`].
+    fn run_gated<T>(
+        &self,
+        name: &str,
+        id: ViewId,
+        circuit: &mut DbspCircuit,
+        limits: Option<&StepLimit>,
+        work: impl FnOnce(&mut DbspCircuit) -> Result<T>,
+    ) -> Result<T> {
+        if limits.is_none() {
+            return work(circuit);
+        }
+        let mut timer = CommitSteps::default().timer(id, limits);
+        let flag = StepFlag::new(Arc::clone(circuit.cancellation()));
+        let result = timer.run(&flag, || work(circuit));
+        // The end of the work also takes back that the statement was cancelled.
+        stop::check_statement()?;
+        match (result, timer.exceeded()) {
+            (
+                Err(Error::Cancelled),
+                Some(EvictionReason::TooSlow { limit } | EvictionReason::UserTooSlow { limit }),
+            ) => {
+                self.view_seeds.lock().unwrap().gated_timeouts += 1;
+                Err(Error::ViewTooSlow {
+                    view: name.to_string(),
+                    limit,
+                })
+            }
+            (result, _) => result,
+        }
     }
 
     /// Seed `circuit` at the latest commit with `commit_ddl_gate.write()` held by the caller,

@@ -135,7 +135,9 @@ Defined in [`exec/mod.rs`](../src/exec/mod.rs) and re-exported as `fdb::Executio
 | `in_memory_view_budget_bytes` | `usize` | `268_435_456` (`DEFAULT_IN_MEMORY_VIEW_BUDGET_BYTES`, 256 MiB) | Any value. `0` turns in-memory views off. Bounds the sum of the limits of all in-memory views. It is not part of `memory_limit_bytes`, so plan for both. | Per-open |
 | `in_memory_view_user_budget_bytes` | `usize` | `0` | `0`, or from 1 MiB to `u32::MAX` and at most `in_memory_view_budget_bytes`. Otherwise `Error::InvalidConfig`. Size of the pool that all in-memory views of one user share. `0` gives each view a pool of its own. See [below](#memory-for-the-views-of-a-user). | Per-open |
 | `in_memory_view_default_limit_bytes` | `usize` | `67_108_864` (`DEFAULT_IN_MEMORY_VIEW_LIMIT_BYTES`, 64 MiB) | Must be from 1 MiB to `u32::MAX`. Otherwise `Error::InvalidConfig`. Limit of an in-memory view created without `limit_bytes`. See [sizing](OPERATIONS.md#size-in-memory-views). | Per-open |
-| `in_memory_view_default_limit_step_ms` | `u32` | `0` | Computing time in milliseconds that an in-memory `REFRESH SYNC` view created without `limit_step_ms` may use in one commit. `0` means no limit. Other values need Linux or Android, otherwise `Error::Unsupported`. See [time limits](SQL.md#limit-the-time-of-a-view). | Per-open |
+| `in_memory_view_default_limit_step_ms` | `u32` | `0` | Computing time in milliseconds that an in-memory `REFRESH SYNC` view created without `limit_step_ms` may use in one commit. `0` means no limit. Other values need Linux or Android, otherwise `Error::Unsupported`. For views that a user creates, it is also the most that `limit_step_ms` can give them. See [time limits](SQL.md#limit-the-time-of-a-view). | Per-open |
+| `in_memory_view_user_limit_step_ms` | `u32` | `0` | Computing time in milliseconds that all in-memory `REFRESH SYNC` views of one user together may use in one commit. `0` means no limit. Other values need Linux or Android, otherwise `Error::Unsupported`. See [below](#time-for-the-views-of-a-user). | Per-open |
+| `user_views_in_memory_only` | `bool` | `false` | If set, a user can create materialized views only `IN MEMORY`. Another one fails with `Error::AccessDenied`. Views that exist stay, and the host is not affected. | Per-open |
 
 ### Behavioral Details and Tuning
 
@@ -179,6 +181,16 @@ By default, each [in-memory view](SQL.md#in-memory-views) claims its whole `limi
 - **`limit_bytes` claims nothing.** It is the most that one view may use, and at most the size of the pool.
 - **If the pool is full, the view that needs more is evicted,** after it has merged its own state. That need not be the largest one. Views of other users and of the host are not affected.
 - **Views of the host,** created without a user, keep a pool of their own each.
+
+### Time for the Views of a User
+
+A commit computes all `REFRESH SYNC` views of its tables, one after the other. `limit_step_ms` bounds each of them, but 100 views that each take 10 ms still make every commit take a second. `in_memory_view_user_limit_step_ms` bounds what the in-memory views of one [user](SQL.md#users-and-rights) take together:
+
+- **Once the time is used up, the view that is being computed is evicted,** and so is each view of the user that the commit has not reached yet. A commit computes older views first, so usually these stay. The reason is `EvictionReason::UserTooSlow`.
+- **Every commit has the whole time again.** Views of other users and of the host are not affected.
+- **The commit that evicts can take up to twice the limit.** The fast path of a commit stops when the time is used up, and the exact path begins again.
+- **Users still add up.** Three users with 30 ms each can make a commit take 90 ms longer.
+- `Transaction::set_view_step_limit` turns it off for one transaction.
 
 ## `CdcConfig` (Internal Persisted CDC Configuration)
 
@@ -322,7 +334,9 @@ fn build_custom_config(spill_root: PathBuf) -> DbConfig {
             in_memory_view_budget_bytes: 128 * 1024 * 1024, // On top of memory_limit_bytes
             in_memory_view_user_budget_bytes: 32 * 1024 * 1024, // Room for four users
             in_memory_view_default_limit_bytes: 32 * 1024 * 1024,
-            in_memory_view_default_limit_step_ms: 100,
+            in_memory_view_default_limit_step_ms: 20,
+            in_memory_view_user_limit_step_ms: 30, // All views of a user in one commit
+            user_views_in_memory_only: true,
         },
         max_database_bytes: Some(64 * 1024 * 1024 * 1024), // All files together
         ..DbConfig::default()

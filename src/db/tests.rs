@@ -5867,3 +5867,50 @@ fn permanent_table_and_index_ids_stop_below_the_reserved_ones() {
     drop(db);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Checking a definition can be cancelled at any time. That must not look like a wrong schema.
+#[test]
+fn a_cancelled_check_of_a_view_or_trigger_says_so() {
+    use crate::exec::stop::{Cancellation, cancellable};
+    let dir = std::env::temp_dir().join(format!("fdb_cancelled_check_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let db = Arc::new(Database::open(&dir, DbConfig::default()).unwrap());
+    let mut session = crate::SqlSession::new(Arc::clone(&db));
+    for sql in [
+        "CREATE TABLE t (id BIGINT PRIMARY KEY, n BIGINT)",
+        "CREATE VIEW low AS SELECT id, n FROM t WHERE n IN (SELECT id FROM t)",
+        "CREATE VIEW checked AS SELECT id, n FROM t WHERE n > 1 WITH CHECK OPTION",
+        "CREATE VIEW fired AS SELECT l.id, c.n FROM low l JOIN checked c ON l.id = c.id",
+        "CREATE TRIGGER g INSTEAD OF DELETE ON fired FOR EACH ROW
+         BEGIN DELETE FROM t WHERE id = OLD.id; END",
+    ] {
+        session
+            .execute(sql)
+            .unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+    let statement = Arc::new(Cancellation::default());
+    statement.cancel();
+    let entries = db.catalog.read().unwrap().ordinary_views.clone();
+    let mut cancelled = 0;
+    for entry in &entries {
+        let mut results = vec![cancellable(Some(&statement), || {
+            crate::sql::binder::validate_ordinary_view(&db, entry)
+        })];
+        for trigger in &entry.triggers {
+            results.push(cancellable(Some(&statement), || {
+                crate::sql::binder::validate_trigger(&db, entry, trigger)
+            }));
+        }
+        for result in results {
+            match result {
+                // It did not look.
+                Ok(()) => {}
+                Err(Error::Cancelled) => cancelled += 1,
+                Err(err) => panic!("{}: {err:?}", entry.name),
+            }
+        }
+    }
+    assert!(cancelled > 0);
+    drop((session, db));
+    std::fs::remove_dir_all(dir).unwrap();
+}

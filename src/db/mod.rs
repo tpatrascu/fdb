@@ -172,6 +172,8 @@ pub struct ViewSeedStats {
     pub gated_enrollment_failures: u64,
     pub gated_history_gaps: u64,
     pub gated_long_tails: u64,
+    /// Work under the gate that ended early because of the time limit of its view.
+    pub gated_timeouts: u64,
 }
 
 struct SeedTimer<'a> {
@@ -503,6 +505,9 @@ const VIEW_SEED_PRESSURE_ROUNDS: usize = 8;
 const VIEW_SEED_STALLED_ROUNDS: usize = 2;
 /// Every unlocked catch-up round of one snapshot, shrinking or not.
 const VIEW_SEED_CATCH_UP_ROUNDS: usize = 64;
+/// How often a view with a time limit may use it up under the gate, before it is too slow to be
+/// created. In between, it catches up without the gate.
+const VIEW_SEED_TIMED_OUT_ROUNDS: usize = 3;
 /// Frames coalesced into one seeding replay step.
 const VIEW_SEED_STEP_FRAMES: usize = 256;
 
@@ -1139,6 +1144,13 @@ impl Database {
         &self.positions
     }
 
+    /// Number of frames in the buffer pool. The planner asks for it for every statement.
+    pub(crate) fn buffer_pool_pages(&self) -> usize {
+        self.bp.capacity_pages()
+    }
+
+    /// Statistics of all parts of the database. This looks at its files, so it can take much longer
+    /// than a small statement. Do not call it for every one.
     pub fn stats(&self) -> DatabaseStats {
         let (next_page_id, ..) = self.disk.alloc_state();
         let table_count = self.catalog.read().unwrap().table_ids_by_name.len();

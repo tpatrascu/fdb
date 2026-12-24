@@ -17,9 +17,9 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use crate::error::{Error, Result};
+use crate::error::{Error, EvictionReason, Result};
 use crate::exec::stop;
-use crate::types::ViewId;
+use crate::types::{UserId, ViewId};
 
 /// The shortest sleep between two looks at the same clock.
 const MIN_SLEEP: Duration = Duration::from_micros(200);
@@ -115,7 +115,7 @@ struct FlagState {
 }
 
 impl StepFlag {
-    fn new(polled: Arc<AtomicBool>) -> Arc<Self> {
+    pub(crate) fn new(polled: Arc<AtomicBool>) -> Arc<Self> {
         Arc::new(Self {
             polled,
             state: Mutex::default(),
@@ -252,10 +252,13 @@ impl Drop for FastStep<'_> {
 // Watching steps
 // ============================================================================
 
-/// The time limit of a view, and who enforces it.
+/// The time limits of a view, and who enforces them.
 #[derive(Clone)]
 pub(crate) struct StepLimit {
-    pub(crate) limit: Duration,
+    /// What the view may use in a commit.
+    pub(crate) own: Option<Duration>,
+    /// Its creator, and what all views of this user together may use in a commit.
+    pub(crate) user: Option<(UserId, Duration)>,
     pub(crate) watcher: Arc<WatchShared>,
 }
 
@@ -389,52 +392,107 @@ impl WatchShared {
 
 /// The time that the views of one commit have used. The fast path, the exact path and a second
 /// attempt share the limit of a view, or a step could take three times as long.
+///
+/// The limit for all views of a user begins again with the exact path. If the fast path has used it
+/// up, there would be no time left for any of them, and all would be evicted instead of those that do
+/// not fit. So a commit can need twice this limit, but only once for the same views.
 #[derive(Default)]
 pub(crate) struct CommitSteps {
-    /// `Some` if the transaction replaces the limits of its views, with `None` for no limit.
+    /// `Some` if the transaction replaces the limits of its views, with `None` for no limit. Then
+    /// there is none for the views of a user together.
     limit: Option<Option<Duration>>,
     used: Vec<(ViewId, Duration)>,
+    /// The sums for the users whose views share a limit, on the current path.
+    used_by_user: Vec<(UserId, Duration)>,
+}
+
+fn used_by<K: Copy + PartialEq>(used: &[(K, Duration)], key: K) -> Duration {
+    let entry = used.iter().find(|(k, _)| *k == key);
+    entry.map_or(Duration::ZERO, |(_, used)| *used)
+}
+
+fn set_used<K: Copy + PartialEq>(used: &mut Vec<(K, Duration)>, key: K, time: Duration) {
+    match used.iter_mut().find(|(k, _)| *k == key) {
+        Some((_, used)) => *used = time,
+        None => used.push((key, time)),
+    }
 }
 
 impl CommitSteps {
     pub(crate) fn new(limit: Option<Option<Duration>>) -> Self {
         Self {
             limit,
-            used: Vec::new(),
+            ..Self::default()
         }
     }
 
-    /// The time of `view`, which has the limit `own`. A view without one is not measured either,
+    /// The time of `view`, which has the limits `limits`. A view without one is not measured either,
     /// so it costs nothing.
-    pub(crate) fn timer(&self, view: ViewId, own: Option<&StepLimit>) -> StepTimer {
+    pub(crate) fn timer(&self, view: ViewId, limits: Option<&StepLimit>) -> StepTimer {
+        let used = used_by(&self.used, view);
         StepTimer {
-            watch: own.map(|own| StepWatch {
-                limit: self.limit.unwrap_or(Some(own.limit)),
-                watcher: Arc::clone(&own.watcher),
+            watch: limits.map(|limits| StepWatch {
+                limit: self.limit.unwrap_or(limits.own),
+                user: (limits.user.filter(|_| self.limit.is_none())).map(|(user, limit)| {
+                    UserWatch {
+                        user,
+                        limit,
+                        before: used_by(&self.used_by_user, user),
+                        view_before: used,
+                    }
+                }),
+                watcher: Arc::clone(&limits.watcher),
             }),
-            used: self
-                .used
-                .iter()
-                .find(|(id, _)| *id == view)
-                .map_or(Duration::ZERO, |(_, used)| *used),
+            used,
         }
     }
 
-    /// Keep the time for another attempt of this commit.
+    /// Keep the time for another attempt of this commit, and for the other views of the same user.
     pub(crate) fn keep(&mut self, view: ViewId, timer: &StepTimer) {
-        if timer.watch.is_none() {
+        let Some(watch) = &timer.watch else {
             return;
+        };
+        set_used(&mut self.used, view, timer.used);
+        if let Some(of) = &watch.user {
+            set_used(&mut self.used_by_user, of.user, of.used(timer.used));
         }
-        match self.used.iter_mut().find(|(id, _)| *id == view) {
-            Some((_, used)) => *used = timer.used,
-            None => self.used.push((view, timer.used)),
-        }
+    }
+
+    /// The exact path begins.
+    pub(crate) fn begin_exact(&mut self) {
+        self.used_by_user.clear();
     }
 }
 
 struct StepWatch {
     limit: Option<Duration>,
+    user: Option<UserWatch>,
     watcher: Arc<WatchShared>,
+}
+
+impl StepWatch {
+    /// How long the view may still work after it has used `used`. `None` without a limit.
+    fn left(&self, used: Duration) -> Option<Duration> {
+        let own = self.limit.map(|limit| limit.saturating_sub(used));
+        let of_user = (self.user.as_ref()).map(|of| of.limit.saturating_sub(of.used(used)));
+        own.into_iter().chain(of_user).min()
+    }
+}
+
+/// The limit that a view shares with the other views of its creator.
+struct UserWatch {
+    user: UserId,
+    limit: Duration,
+    /// What all of them had used on this path when the timer started, and the view on both.
+    before: Duration,
+    view_before: Duration,
+}
+
+impl UserWatch {
+    /// What all views of the user have used on this path, if this one has used `view` on both.
+    fn used(&self, view: Duration) -> Duration {
+        self.before + view.saturating_sub(self.view_before)
+    }
 }
 
 /// Measures and limits the work of one view in one commit.
@@ -452,10 +510,14 @@ impl StepTimer {
         }
     }
 
-    /// The limit, if it is used up.
-    pub(crate) fn exceeded(&self) -> Option<Duration> {
-        let limit = self.watch.as_ref()?.limit?;
-        (self.used >= limit).then_some(limit)
+    /// The limit that is used up, if there is one.
+    pub(crate) fn exceeded(&self) -> Option<EvictionReason> {
+        let watch = self.watch.as_ref()?;
+        if let Some(limit) = watch.limit.filter(|limit| self.used >= *limit) {
+            return Some(EvictionReason::TooSlow { limit });
+        }
+        let of = watch.user.as_ref()?;
+        (of.used(self.used) >= of.limit).then_some(EvictionReason::UserTooSlow { limit: of.limit })
     }
 
     /// Run a part of the step that polls `flag`. The caller makes sure that nothing else polls the
@@ -476,7 +538,7 @@ impl StepTimer {
             .as_ref()
             .zip(clock)
             .and_then(|(watch, (clock, start))| {
-                let left = watch.limit?.saturating_sub(self.used);
+                let left = watch.left(self.used)?;
                 let id = watch.watcher.add(clock, start, left, flag);
                 Some((&*watch.watcher, id))
             });
@@ -550,9 +612,14 @@ mod tests {
 
     fn limited(watcher: &StepWatcher, millis: u64) -> StepLimit {
         StepLimit {
-            limit: Duration::from_millis(millis),
+            own: Some(Duration::from_millis(millis)),
+            user: None,
             watcher: watcher.start().unwrap(),
         }
+    }
+
+    fn too_slow(limits: &StepLimit) -> Option<EvictionReason> {
+        limits.own.map(|limit| EvictionReason::TooSlow { limit })
     }
 
     #[test]
@@ -589,7 +656,7 @@ mod tests {
             // Loops that know no flag notice it as well.
             assert!(matches!(stop::check(), Err(Error::Cancelled)));
         });
-        assert_eq!(timer.exceeded(), Some(own.limit));
+        assert_eq!(timer.exceeded(), too_slow(&own));
         assert!(!is_set(quick.flag()) && !is_set(slow.flag()) && !control.is_stopped_for_good());
         assert!(stop::check().is_ok());
         let state = lock(&watcher.shared.state);
@@ -637,7 +704,7 @@ mod tests {
         assert_eq!(second.used, first.used);
         let before = second.used;
         second.run(flag, || work(|| is_set(flag)));
-        assert_eq!(second.exceeded(), Some(own.limit));
+        assert_eq!(second.exceeded(), too_slow(&own));
         assert!(
             second.used - before < Duration::from_millis(50),
             "{:?}",
@@ -655,9 +722,75 @@ mod tests {
             timer.watch.map(|watch| watch.limit)
         };
         let other = Duration::from_secs(9);
-        assert_eq!(limit(None, Some(&own)), Some(Some(own.limit)));
+        assert_eq!(limit(None, Some(&own)), Some(own.own));
         assert_eq!(limit(Some(Some(other)), Some(&own)), Some(Some(other)));
         assert_eq!(limit(Some(None), Some(&own)), Some(None));
         assert_eq!(limit(Some(Some(other)), None), None);
+    }
+
+    #[test]
+    fn the_views_of_a_user_share_a_limit_in_each_commit() {
+        let watcher = StepWatcher::default();
+        let ms = Duration::from_millis;
+        let limits = |user| StepLimit {
+            user: Some((UserId(user), ms(50))),
+            ..limited(&watcher, 30)
+        };
+        let (first, second) = (limits(1), limits(2));
+        let mut steps = CommitSteps::default();
+        let mut use_time = |view, limits: &StepLimit, time| {
+            let mut timer = steps.timer(ViewId(view), Some(limits));
+            timer.used += time;
+            steps.keep(ViewId(view), &timer);
+            let left = timer.watch.as_ref().unwrap().left(timer.used).unwrap();
+            (timer.exceeded(), left)
+        };
+        assert_eq!(use_time(1, &first, ms(20)), (None, ms(10)));
+        assert_eq!(use_time(2, &first, ms(20)), (None, ms(10)));
+        // Another attempt of the first view counts its time once.
+        assert_eq!(use_time(1, &first, ms(5)), (None, ms(5)));
+        // The view has not used up its own time, but there is none left for the user.
+        let shared = Some(EvictionReason::UserTooSlow { limit: ms(50) });
+        assert_eq!(use_time(3, &first, ms(5)), (shared.clone(), ms(0)));
+        assert_eq!(use_time(4, &first, ms(0)), (shared, ms(0)));
+        assert_eq!(use_time(5, &second, ms(20)), (None, ms(10)));
+
+        // The exact path has time for them again, but each view keeps what it has used.
+        steps.begin_exact();
+        let mut timer = steps.timer(ViewId(1), Some(&first));
+        assert_eq!(timer.watch.as_ref().unwrap().left(timer.used), Some(ms(5)));
+        timer.used += ms(4);
+        steps.keep(ViewId(1), &timer);
+        let timer = steps.timer(ViewId(4), Some(&first));
+        assert_eq!(timer.exceeded(), None);
+        assert_eq!(timer.watch.unwrap().left(ms(20)), Some(ms(10)));
+        assert_eq!(steps.used_by_user, [(UserId(1), ms(4))]);
+
+        // The next commit starts again. One that replaces the limits has none for the user.
+        let left = |limit| {
+            let timer = CommitSteps::new(limit).timer(ViewId(1), Some(&first));
+            timer.watch.unwrap().left(Duration::ZERO)
+        };
+        assert_eq!(left(None), Some(ms(30)));
+        assert_eq!(left(Some(Some(ms(80)))), Some(ms(80)));
+        assert_eq!(left(Some(None)), None);
+    }
+
+    #[test]
+    fn a_step_ends_when_its_user_has_no_time_left() {
+        let watcher = StepWatcher::default();
+        let control = StepControl::new(Arc::default());
+        let limits = StepLimit {
+            own: None,
+            user: Some((UserId(1), Duration::from_millis(20))),
+            watcher: watcher.start().unwrap(),
+        };
+        let mut timer = CommitSteps::default().timer(ViewId(1), Some(&limits));
+        timer.run(control.exact(), || work(|| is_set(control.exact())));
+        assert!(matches!(
+            timer.exceeded(),
+            Some(EvictionReason::UserTooSlow { .. })
+        ));
+        assert!(!is_set(control.exact()));
     }
 }

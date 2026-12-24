@@ -150,6 +150,9 @@ pub struct ViewMemoryStats {
 | `in_memory_view_budget_bytes` | 256 MiB | Upper bound for the sum of all view limits. `0` disables the feature |
 | `in_memory_view_user_budget_bytes` | 0 | *Added by [FI-6](frt_improvements.md#fi-6-memory-for-views-per-user).* One pool for all views of a user, see IMV-10. `0` gives each view its own |
 | `in_memory_view_default_limit_bytes` | 64 MiB | Limit of a view created without `limit_bytes` |
+| `in_memory_view_default_limit_step_ms` | 0 | *Added by [FI-2](frt_improvements.md#fi-2-a-time-limit-for-views).* Computing time per commit of a view created without `limit_step_ms`, and the most that a view of a user can get. `0` means no limit |
+| `in_memory_view_user_limit_step_ms` | 0 | *Added by FI-2.* The same for all views of a user together |
+| `user_views_in_memory_only` | `false` | *Added by [FI-1](frt_improvements.md#fi-1-a-failing-view-must-not-stop-commits).* Whether users can create only in-memory views |
 
 This budget comes **on top of** `exec.memory_limit_bytes` (512 MiB by default). `docs/CONFIGURATION.md` must say so where it covers sizing a process.
 

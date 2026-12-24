@@ -209,9 +209,10 @@ impl TableStatsProvider for SessionCatalog<'_> {
             })
             .unwrap_or((100.0, 1.0));
         let pool_pages = if table_id.is_temp() {
-            self.temp?.bp.stats().capacity_pages
+            self.temp?.bp.capacity_pages()
         } else {
-            self.stats().buffer_pool.capacity_pages
+            // Not all statistics of the database: these also look at its files.
+            self.buffer_pool_pages()
         } as f64;
         let avg_row_bytes: usize = schema
             .columns

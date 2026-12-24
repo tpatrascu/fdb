@@ -146,7 +146,11 @@ Key behavioral details verified in [`db.rs`](../src/db/mod.rs) and [`view.rs`](.
 
 A synchronous seed samples the publication frontier after all synchronous swaps, including commits with no matching upstream delta. It merges base and upstream changes at the same commit timestamp. The private circuit admits frame decoding, retained data, table bookkeeping and concatenation through prepare. Under pressure it can prepare a smaller prefix of complete commits and rewind to the first unapplied frame. An oversized commit fails before registration. A tail found at registration is replayed at once under the gate when it fits one burst: at most 256 commits and an eighth of the memory limit, capped at 4 MiB. A longer tail sends the seed back outside the gates for as long as each round shrinks the lag by a quarter. If writers keep pace for two rounds, the rest of the tail is replayed under the gate in bounded bursts. `ViewSeedStats` reports the lag in commits and log bytes, and `max_gate_time`, the longest single hold of the write gate.
 
-If an upstream queue expires, history is lost or the gated replay is refused memory, a healthy log allows one fresh off-gate snapshot. Persistent discontinuity, repeated refusal, degraded recording or insufficient space for upstream enrollment can still force a **full scan under the write gate**. Writers can stall for that scan. The seed retains direct dependencies and rechecks registration identities before publication.
+If an upstream queue expires, history is lost or the gated replay is refused memory, a healthy log allows one fresh off-gate snapshot. Persistent discontinuity, repeated refusal, degraded recording or insufficient space for upstream enrollment can still force a **full scan under the write gate**. Writers can stall for that scan.
+
+If the view has a [time limit](SQL.md#limit-the-time-of-a-view), each piece of work under the gate has the same limit. A replay of the tail that is stopped goes on outside the gate and is tried again. The third time, and for a stopped scan at once, the creation fails with `ViewTooSlow`. `ViewSeedStats::gated_timeouts` counts them.
+
+The seed retains direct dependencies and rechecks registration identities before publication.
 
 A flush queues with exact writers before waiting for existing reservations. New optimistic writers cannot overtake the queue. DROP binds removal intent to a single registration after checking dependents. Commit preparation may skip that registration. Other cancellation errors propagate before WAL.
 
@@ -192,7 +196,7 @@ commit has applied them.
 Everything that computes the changes of a view polls a flag. [`dbsp/step.rs`](../src/dbsp/step.rs) is the only place that sets and clears it, for one of three reasons:
 
 - **The view is dropped or the database closes.** The flag stays set.
-- **The view has used up its [time limit](SQL.md#limit-the-time-of-a-view).** The end of the step clears the flag, so a view whose commit fails can go on.
+- **The view has used up its [time limit](SQL.md#limit-the-time-of-a-view).** The end of the step clears the flag, so a view whose commit fails can go on. The end of a creation, for which commits wait, counts as a step.
 - **The statement was [cancelled](RUST_API.md#cancel-a-statement).** The commit fails, no view is evicted, and the end of the step clears the flag.
 
 The exact path uses one flag per view, which all its operators and spines share, because only one exact step runs at a time. Several commits can be on the fast path at once, so each has its own flag, and `DROP` sets all of them.

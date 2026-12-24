@@ -517,7 +517,7 @@ With the right `CREATE VIEW`, a user can create ordinary and materialized views 
 - **Several users can follow one view.** A host can [hand out the changes](RUST_API.md#follow-a-view-with-the-rights-of-a-user) of a materialized view to every user who reads the same of its sources as its creator. No right to the view is needed for this.
 - **`DROP USER` drops the views of the user.** If somebody else has a view that reads one of them, it fails, names both views and changes nothing. Several users can be dropped in [one change](RUST_API.md#users-and-rights-rightsstorers).
 - **Error messages do not name hidden relations.** If a view cannot be dropped because others read it, only those are named that the user can read. **A name that is taken by a hidden relation cannot be hidden:** creating a view of that name fails.
-- **A view with `REFRESH SYNC` is part of every commit to its sources.** If its expression fails for a new row, such as `1 / (n - 5)`, the commit fails, **also one of the host or of another user**. Only an [in-memory view](#in-memory-views) is given up instead. Both kinds make these commits slower. Grant `CREATE VIEW` only to users that may do that.
+- **A view with `REFRESH SYNC` is part of every commit to its sources.** If its expression fails for a new row, such as `1 / (n - 5)`, the commit fails, **also one of the host or of another user**. Only an [in-memory view](#in-memory-views) is given up instead. Both kinds make these commits slower. The host can allow [only in-memory views](CONFIGURATION.md#executionconfig-vectorized-execution-and-spilling) and [limit their time](#limit-the-time-of-a-view). Without that, grant `CREATE VIEW` only to users that may do this.
 - **Users cannot create triggers or use `ALTER MATERIALIZED VIEW`.**
 
 #### Introspection, Session Settings & Maintenance
@@ -1253,10 +1253,11 @@ A commit computes the changes of every `REFRESH SYNC` view of its tables. Until 
 
 - **A view that needs more is evicted,** like one that outgrows its memory. The commit succeeds, usually a few milliseconds after the limit. `Error::ViewEvicted` has the reason `EvictionReason::TooSlow`.
 - **It counts the computing time of the committing thread.** A busy or suspended computer does not make a view slow. If a commit tries a view more than once, all attempts share the limit.
-- **It is per view.** A commit that changes the tables of ten views can take ten times as long.
-- **`0` means no limit.** That is also the default, which `exec.in_memory_view_default_limit_step_ms` changes.
+- **It is per view.** A commit that changes the tables of ten views can take ten times as long. The host can also limit [all views of a user together](CONFIGURATION.md#time-for-the-views-of-a-user).
+- **`0` means no limit.** That is also the default, which `exec.in_memory_view_default_limit_step_ms` changes. If it does, a view that a [user](#users-and-rights) creates gets at most that much time: a larger `limit_step_ms`, or `0`, is lowered to it without an error.
 - **One transaction can use another limit,** for example for a large import: `Transaction::set_view_step_limit`.
-- **Creating the view is not limited.** `REFRESH ASYNC` views have no such limit either, because no commit waits for them. Setting one is an error, and the default does not apply to them.
+- **Creating the view is limited only at its end.** Commits go on while it reads its input. Then it catches up with the last commits, and others wait for that. If this takes longer than the limit, it lets them go on and tries again. After three times, `CREATE` fails with `Error::ViewTooSlow`.
+- **`REFRESH ASYNC` views have no such limit,** because no commit waits for them. Setting one is an error, and the default does not apply to them.
 - **Time limits need Linux or Android.** On other systems, a limit fails with `Error::Unsupported`.
 
 ### Delete unused views

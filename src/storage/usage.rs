@@ -453,6 +453,13 @@ impl DiskUsage {
         Ok(())
     }
 
+    /// When the files were last looked at, for tests.
+    #[cfg(test)]
+    pub(crate) fn last_scan(&self) -> Option<Instant> {
+        lock(&self.last_scan).ended
+    }
+
+    /// Looks at the files, so it takes much longer than most statements.
     pub(crate) fn size(&self) -> DatabaseSize {
         // What was found before is good enough if a directory cannot be read.
         let _ = self.rescan();

@@ -184,6 +184,7 @@ fn evicts(err: &Error) -> bool {
 
         // Not from a step.
         Error::ViewMemoryExceeded { .. }
+        | Error::ViewTooSlow { .. }
         | Error::ViewEvicted { .. }
         | Error::CdcSlotExpired { .. }
         | Error::CdcSlotNotFound(_)
@@ -1179,7 +1180,8 @@ pub struct MaterializedView {
     /// too long; every operator, spine scan, compaction and window replay of this view then returns
     /// [`Error::Cancelled`].
     control: StepControl,
-    /// Set for a `Sync` in-memory view that may use only so much computing time in a commit.
+    /// Set for a `Sync` in-memory view that may use only so much computing time in a commit, alone
+    /// or together with the others of its creator.
     step_limit: Option<StepLimit>,
     /// Irreversible intent for this registration alone, set under the registry lock.
     dropping: AtomicBool,
@@ -1568,7 +1570,7 @@ impl MaterializedView {
         match self.memory_budget {
             Some(_) => ViewStorage::InMemory {
                 limit_bytes: self.memory.limit_bytes(),
-                limit_step: self.step_limit.as_ref().map(|limit| limit.limit),
+                limit_step: self.step_limit.as_ref().and_then(|limit| limit.own),
             },
             None => ViewStorage::Durable,
         }
@@ -2483,7 +2485,7 @@ impl MaterializedView {
             // The commit skips it.
             (Err(Error::Cancelled), _) if self.is_cancelled() => return Err(Error::Cancelled),
             // Also if the step is ready. The next one like it would take as long.
-            (Ok(_) | Err(Error::Cancelled), Some(limit)) => EvictionReason::TooSlow { limit },
+            (Ok(_) | Err(Error::Cancelled), Some(too_slow)) => too_slow,
             (Err(err), _) if evicts(err) => EvictionReason::of(err),
             _ => return attempt.map(PreparedView::Step),
         };
@@ -4140,6 +4142,7 @@ impl ViewRegistry {
         if deltas.is_empty() {
             return commit(Box::new(|_, _| RetiredViewResources::default()));
         }
+        steps.begin_exact();
         let ordered_sync_views = self.affected_sync_views(deltas);
         let mut lock_order: Vec<&Arc<MaterializedView>> = ordered_sync_views.iter().collect();
         lock_order.sort_unstable_by_key(|v| v.view_id());
@@ -4201,6 +4204,7 @@ impl ViewRegistry {
                 let mut timer = steps.timer(view.view_id(), view.step_limit.as_ref());
                 let attempt = view.prepare_or_evict(deltas, &propagated_view_deltas, &mut timer);
                 timer.note_in(&view.control);
+                steps.keep(view.view_id(), &timer);
                 attempt
             } else {
                 view.prepare_exact(deltas, &propagated_view_deltas, &mut StepTimer::off())

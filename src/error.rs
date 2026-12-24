@@ -29,6 +29,12 @@ pub enum EvictionReason {
     TooSlow {
         limit: Duration,
     },
+    /// All in-memory views of the user that created it needed at least this much computing time
+    /// together in one commit, before this one was done. See
+    /// [`ExecutionConfig::in_memory_view_user_limit_step_ms`](crate::ExecutionConfig::in_memory_view_user_limit_step_ms).
+    UserTooSlow {
+        limit: Duration,
+    },
 }
 
 impl EvictionReason {
@@ -61,6 +67,11 @@ impl fmt::Display for EvictionReason {
             Self::TooSlow { limit } => write!(
                 f,
                 "was too slow (limit_step_ms {})",
+                limit.as_secs_f64() * 1000.0
+            ),
+            Self::UserTooSlow { limit } => write!(
+                f,
+                "had no time left, because the views of its creator are too slow together (limit {} ms)",
                 limit.as_secs_f64() * 1000.0
             ),
         }
@@ -101,6 +112,12 @@ pub enum Error {
         view: String,
         requested: usize,
         limit: usize,
+    },
+    /// A new in-memory view could not catch up with the commits during its creation, because it needs
+    /// more computing time than its limit. Nothing was created.
+    ViewTooSlow {
+        view: String,
+        limit: Duration,
     },
     /// An in-memory view could not follow the commit at `at_commit_ts` and gave up its contents, or
     /// did so because a view it reads from could not. It has to be dropped and created again.
@@ -347,6 +364,17 @@ impl fmt::Display for HexBytes<'_> {
     }
 }
 
+impl Error {
+    /// `explain` this error, unless it tells nothing about what was checked: the statement was
+    /// cancelled, or got no memory. The caller has to see that.
+    pub(crate) fn explained(self, explain: impl FnOnce(Self) -> Self) -> Self {
+        match self {
+            Self::Cancelled | Self::MemoryLimitExceeded { .. } => self,
+            error => explain(error),
+        }
+    }
+}
+
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -370,6 +398,11 @@ impl fmt::Display for Error {
             } => write!(
                 f,
                 "in-memory view '{view}' does not fit into its memory (requested {requested} bytes, limit {limit} bytes)"
+            ),
+            Error::ViewTooSlow { view, limit } => write!(
+                f,
+                "in-memory view '{view}' is too slow to be created: it could not catch up with the commits within its time limit ({} ms)",
+                limit.as_secs_f64() * 1000.0
             ),
             Error::ViewEvicted {
                 view,

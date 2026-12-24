@@ -1,6 +1,6 @@
 # Improvements for FRT: performance and security
 
-**Status:** proposed, 2026-12-23. FI-1 to FI-12 are implemented ([results](../plans/frt_improvements_results.md)). The text below describes the state before that.
+**Status:** FI-1 to FI-12 are implemented and were checked together on 2026-12-24 ([results](../plans/frt_improvements_results.md#15-f11--release-checks)). FI-11 does not reliably keep its target of 10 ms on a slow disk. FI-13 is open. The text below describes the state before that, and notes in italics say where the result differs.
 **Based on:** commit `7017bb2`, its code and documentation, and measurements ([appendix A](#appendix-a-measurements)).
 
 The [FRT runtime](../../frt/specs/frt_design_v1.md) uses fdb inside a **store**: one process per database that runs the queries, live queries and changes of several apps. The apps may be hostile. A live query is a materialized view `REFRESH SYNC IN MEMORY`, which the store creates with the rights of the app.
@@ -47,7 +47,7 @@ INSERT INTO tasks VALUES (100, 1, 5000, FALSE, 't');   -- division by zero, the 
 - Only errors of expressions count. Errors of storage, the log or the commit itself still fail the commit. fdb uses `Error::SqlExec` with a text for many different problems, so expressions need an error of their own.
 - `Error::ViewEvicted` gets a reason: out of memory, failed with this error, or too slow ([FI-2](#fi-2-a-time-limit-for-views)).
 - **This reverses a decision.** [IMV-25](inmemory.md#61-handling-a-refused-step) says that only a lack of memory evicts a view and that other errors fail the commit. That was written before apps could create views. As with memory (IMV-27), the fast path never evicts.
-- Durable views stay as they are, because somebody relies on their contents. A host should create only in-memory views for apps.
+- Durable views stay as they are, because somebody relies on their contents. A host should create only in-memory views for apps. *Since 2026-12-24, `exec.user_views_in_memory_only` keeps users from creating others.*
 
 **Trial.** With a change on both paths, all commits succeeded. The failing view and the view that read from it were evicted, a second one later when it failed itself, and an unaffected view still equalled its query. With a change in `prepare_or_evict` alone, the commit still failed.
 
@@ -78,6 +78,8 @@ So a host can already free a stuck commit, but it has to guess which view is to 
 - **`view_memory_stats` also reports the time** of the last and the slowest step. The store can then warn the developer of an app early.
 
 **Done when** the commit above ends within the limit plus 10 ms, and no view is evicted while other processes use all processor cores.
+
+*Added on 2026-12-24, because a hostile app could get around the limit:* a view of a user never gets more than the configured default, all views of a user can share a second limit (`exec.in_memory_view_user_limit_step_ms`), and the end of `CREATE MATERIALIZED VIEW`, for which commits wait, has the same limits.
 
 ### FI-3: Every statement can be cancelled
 

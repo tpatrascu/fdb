@@ -29,7 +29,7 @@ The SQL CLI (`fdb-sql`) accepts `--page-size <8192|16384|32768|65536>` when crea
 | `sync_on_commit` | `true` | Boolean | Calls `fdatasync` on `wal.log` before publishing a commit. Setting `false` writes to the OS page cache only and weakens crash durability. [Replicated commits](RUST_API.md#following-the-source-ingestfollowrs) never wait for a sync. |
 | `group_commit` | Enabled, `max_delay_us = 0`, `max_batch_size = 64`, `auto_flush_bytes = 1 MiB` | [`GroupCommitConfig`](../src/wal/manager.rs) | Shares one `fdatasync` epoch among concurrent durable commits. `max_delay_us = 0` adds zero wait for a single writer while still batching concurrent arrivals during an active sync. |
 | `hint_sweeper` | Background + quiet-read enabled, `sweep_interval_ms = 100`, `max_queue_len = 4096`, `batch_pages_per_tick = 32` | [`HintSweeperConfig`](../src/mvcc/hint_sweeper.rs) | Stamps `xmin_committed_hint` and `max_commit_ts` onto resident PAX leaves with zero WAL writes and zero CoW clones. |
-| `exec` | `memory_limit_bytes = 512 MiB`, `spill_trigger_ratio = 0.75`, `spill_dir = None`, `worker_threads = available_parallelism` (1..=256), `target_batch_size = 4096`, `cursor_chunk_leaves = 64`, `spine_mem_budget_bytes = 32 MiB`, `in_memory_view_budget_bytes = 256 MiB`, `in_memory_view_user_budget_bytes = 0`, `in_memory_view_default_limit_bytes = 64 MiB`, `in_memory_view_default_limit_step_ms = 0` | Validated by `ExecutionConfig::validate` in [`exec/mod.rs`](../src/exec/mod.rs) | Tracked execution memory budget, spill location (`<db_dir>/tmp_spill` by default), morsel parallelism, and batch sizing. |
+| `exec` | `memory_limit_bytes = 512 MiB`, `spill_trigger_ratio = 0.75`, `spill_dir = None`, `worker_threads = available_parallelism` (1..=256), `target_batch_size = 4096`, `cursor_chunk_leaves = 64`, `spine_mem_budget_bytes = 32 MiB`, `in_memory_view_budget_bytes = 256 MiB`, `in_memory_view_user_budget_bytes = 0`, `in_memory_view_default_limit_bytes = 64 MiB`, `in_memory_view_default_limit_step_ms = 0`, `in_memory_view_user_limit_step_ms = 0`, `user_views_in_memory_only = false` | Validated by `ExecutionConfig::validate` in [`exec/mod.rs`](../src/exec/mod.rs) | Tracked execution memory budget, spill location (`<db_dir>/tmp_spill` by default), morsel parallelism, and batch sizing. |
 | `max_database_bytes` | None | At least 512 pages | Size of all files together, see [A full database](#a-full-database). |
 
 Persisted logical CDC settings live inside `CatalogData` (`CdcConfig`, default `CdcCaptureMode::Auto`) rather than `DbConfig` — inspect via `SHOW CDC CONFIG` / `SHOW CDC OBJECTS` or `Database::cdc_config()` and tune live via `ALTER DATABASE SET CDC` / `ALTER TABLE ... SET CDC RETENTION` / `ALTER MATERIALIZED VIEW ... SET CDC RETENTION` (see [CDC configuration](CDC.md)).
@@ -216,7 +216,8 @@ An `fdb` database directory contains five storage areas with distinct growth and
 
 `DbConfig::max_database_bytes` limits the size of all files of a database together: `data.pax`,
 `wal.log`, `cdc/`, `views/` and temporary files, also those in `exec.spill_dir`. It is off by default.
-`DatabaseStats::size` always has the size of each of them, and how much of `data.pax` is free.
+`DatabaseStats::size` always has the size of each of them, and how much of `data.pax` is free. For that,
+`Database::stats()` looks at the files, so call it from time to time and not for every statement.
 
 A part of the limit is the **reserve**: a tenth, but at least 128 pages. It keeps the database usable
 once it is full:
@@ -688,7 +689,7 @@ measured. The largest commits count, so include imports, or lift the limit for t
 
 `db.stats().in_memory_views` counts evicted views, in `evicted_out_of_memory` if they ran out of
 memory, in `evicted_failed` if their query failed, and in `evicted_too_slow` if they exceeded their
-time limit. To bring one back:
+time limit or that of their user. To bring one back:
 
 1. Read `cause` and `reason` in the `Error::ViewEvicted` error. The view named by `cause` needs the
    larger limit or another query, not always the one you read.
@@ -713,10 +714,10 @@ See [Users and Rights](SQL.md#users-and-rights) and [A host with two users](RUST
 - **Pass on only the statements that an app needs,** with [`SqlSession::set_allowed`](RUST_API.md#allow-only-some-statements). Without `Transaction`, an app cannot end a transaction that you have begun.
 - **Let apps with the same rights share a view.** Each app that [follows](RUST_API.md#follow-a-view-with-the-rights-of-a-user) it costs a queue instead of a view of its own that every commit has to update. If the creator of the view is removed or its rights change, the view is dropped for all of them, so create it with a user that stays, and that has exactly the rights of the apps.
 - **Let keys begin with what the condition checks,** such as `(space, id)`. Otherwise an app can find out by inserting which keys are taken.
-- **`GRANT CREATE VIEW` lets an app take part in every commit** to what it reads. A durable `REFRESH SYNC` view whose expression fails makes the commits of everybody fail. An [in-memory view](SQL.md#in-memory-views) is evicted instead, but the right allows both kinds. To rule out durable ones, create the views of apps yourself. If commits suddenly fail with an error such as `division by zero`, look for the durable view with `SHOW TABLES` and drop it.
+- **`GRANT CREATE VIEW` lets an app take part in every commit** to what it reads. A durable `REFRESH SYNC` view whose expression fails makes the commits of everybody fail, and no time limit applies to it. An [in-memory view](SQL.md#in-memory-views) is evicted instead. Set [`exec.user_views_in_memory_only`](CONFIGURATION.md#executionconfig-vectorized-execution-and-spilling) so that apps can create only those. If commits suddenly fail with an error such as `division by zero`, look for the durable view with `SHOW TABLES` and drop it.
 - **Give each app its own memory for in-memory views,** with [`exec.in_memory_view_user_budget_bytes`](CONFIGURATION.md#memory-for-the-views-of-a-user). An app that fills its pool then loses only its own views. Without the setting, all users share `exec.in_memory_view_budget_bytes`, where the default has room for four views with the default limit. If there is no room, creating a view fails for the app with `Withheld`.
 - **Readers of a shared view use the memory of its creator,** also those of other apps. One that falls behind is cut off before its queue fills the pool, but each open reader costs up to 1/512 of it. So limit how many readers an app can open.
-- **A view of an app can slow down the commits of others.** Set `exec.in_memory_view_default_limit_step_ms`, and refuse or lower a `limit_step_ms` of the app: `0` turns the limit off. Creating a view has no time limit, but can be [cancelled](RUST_API.md#cancel-a-statement).
+- **Views of an app can slow down the commits of others.** Set `exec.in_memory_view_default_limit_step_ms`, which an app cannot exceed, for each view, and [`exec.in_memory_view_user_limit_step_ms`](CONFIGURATION.md#time-for-the-views-of-a-user) for all views of an app together. Without the second one, many views that each stay below their limit add up. Creating a view can take long, but others wait only at its end, and no longer than these limits. It can also be [cancelled](RUST_API.md#cancel-a-statement).
 - **There are no limits for time or memory per user,** except for in-memory views. Set `statement_memory_limit_bytes` and `worker_threads` for each session, and stop statements that take too long with [`SqlSession::set_cancel_token`](RUST_API.md#cancel-a-statement).
 - **A failed call of an app** is explained by `SqlSession::last_original_error`. Keep it out of the reach of the app.
 - **Check `SHOW GRANTS` after renaming or repairing something.** A right with a `problem` grants nothing.

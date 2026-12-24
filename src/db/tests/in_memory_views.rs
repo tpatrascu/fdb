@@ -4,7 +4,7 @@ use super::*;
 use crate::exec::MemoryReservation;
 use crate::exec::spill::memory::refuse_nth_admission;
 use crate::exec::spill::run_file::fail_run_reads_after;
-use crate::{EvictionReason, SqlResult, SqlSession};
+use crate::{CancelToken, EvictionReason, SqlResult, SqlSession};
 
 struct Fixture {
     dir: PathBuf,
@@ -661,5 +661,81 @@ fn views_take_turns_with_large_merges() {
     assert!(most < 24, "{most} runs");
     fx.check();
     assert_eq!(fx.db.stats().in_memory_views.evictions, 0);
+    fx.close();
+}
+
+/// A new view catches up with the last commits while others wait. Without a limit, an app could stop
+/// everybody with a slow one.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+#[test]
+fn a_new_view_holds_up_commits_no_longer_than_its_limit() {
+    // It compares every changed row with many numbers. So many rows take over 100 ms.
+    const SLOW: usize = if cfg!(debug_assertions) { 2 } else { 200 };
+    let slow = "SELECT t.id FROM t, generate_series(1, 50000) AS x(i) WHERE x.i + t.g = 2";
+    // Insert that many rows before each of the first `rounds` times that the view keeps others out.
+    let insert_before = |db: &Arc<Database>,
+                         rounds: usize,
+                         rows: usize,
+                         cancel: Option<CancelToken>| {
+        let weak = Arc::downgrade(db);
+        *db.test_seed_register_hook.lock().unwrap() = Some(Box::new(move |call| {
+            if call < rounds {
+                let db = weak.upgrade().unwrap();
+                let sql = format!(
+                    "INSERT INTO t SELECT {} + i, 1, 'slow' FROM generate_series(1, {rows}) AS x(i)",
+                    10_000 * (call + 1)
+                );
+                SqlSession::new(db).execute(&sql).unwrap();
+                if let Some(cancel) = cancel.clone() {
+                    std::thread::spawn(move || {
+                        std::thread::sleep(Duration::from_millis(100));
+                        cancel.cancel();
+                    });
+                }
+            }
+        }));
+    };
+    for (rounds, limit, created) in [(1, 20, true), (3, 20, false), (3, 0, true)] {
+        let mut fx = Fixture::new("slow_creation");
+        insert_before(&fx.db, rounds, SLOW, None);
+        let sql = format!(
+            "CREATE MATERIALIZED VIEW v IN MEMORY (limit_step_ms = {limit})
+             AS {slow}"
+        );
+        let result = fx.run(&sql);
+        *fx.db.test_seed_register_hook.lock().unwrap() = None;
+        let stats = fx.db.stats();
+        if created {
+            result.unwrap();
+            fx.views.push(("v".into(), slow.into()));
+            assert_eq!(stats.view_seeds.gated_timeouts, u64::from(limit > 0));
+        } else {
+            let limit = Duration::from_millis(limit);
+            assert!(
+                matches!(&result, Err(Error::ViewTooSlow { view, limit: found })
+                    if view == "v" && *found == limit),
+                "{result:?}"
+            );
+            assert_eq!(stats.view_seeds.gated_timeouts, 3);
+            assert_eq!(stats.in_memory_views.claimed_bytes, 0);
+            // Nothing is left of it.
+            fx.view("v", "SELECT id, g FROM t");
+        }
+        fx.sql("INSERT INTO t VALUES (200, 1, 'after')");
+        fx.check();
+        fx.close();
+    }
+
+    let fx = Fixture::new("cancelled_creation");
+    let token = CancelToken::new();
+    insert_before(&fx.db, 1, 100 * SLOW, Some(token.clone()));
+    let mut session = SqlSession::new(Arc::clone(&fx.db));
+    session.set_cancel_token(Some(token));
+    let sql = format!("CREATE MATERIALIZED VIEW v IN MEMORY (limit_step_ms = 60000) AS {slow}");
+    let result = session.execute(&sql);
+    assert!(matches!(result, Err(Error::Cancelled)), "{result:?}");
+    assert_eq!(fx.db.stats().view_seeds.gated_timeouts, 0);
+    drop(session);
+    fx.sql("DELETE FROM t WHERE id >= 10000");
     fx.close();
 }

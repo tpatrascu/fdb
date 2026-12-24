@@ -4,7 +4,9 @@
 //! which only things differ that this user cannot read. Every random statement of the user must
 //! then return the same rows or the same error in both, with and without the optimizer. So must
 //! creating, reading and dropping a view of the statement. So must following such a view, for the user
-//! and for another one with the same rights, while visible and hidden rows change.
+//! and for another one with the same rights, while visible and hidden rows change. A host that allows
+//! only some kinds of statements, or cancels one, must not change that either, nor may it matter
+//! that the host maintains only the copy.
 //!
 //! The same holds for random writes with SQL and with Z-sets, for which the user also has rights to
 //! write. Both databases must then have the same changes, whoever can read them. A last test
@@ -22,7 +24,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use fdb::sql::types::format_value;
-use fdb::{SqlResult, SqlSession, Value, ViewRows};
+use fdb::{CancelToken, SqlResult, SqlSession, StatementKind, Value, ViewRows};
 use support::*;
 
 const STATEMENTS_PER_WORLD: u64 = 250;
@@ -437,7 +439,11 @@ impl World {
         let twin: String = twin.map(|sql| format!("{sql};")).collect();
         write!(setup, "CREATE USER twin; {twin}").unwrap();
         let dbs = ["a", "b"].map(|side| {
-            let db = TestDb::new(&format!("compare_{kind}_{seed}_{side}"));
+            // With the limits for the views of users, which nothing here comes close to.
+            let mut config = config();
+            config.exec.in_memory_view_user_budget_bytes = 64 << 20;
+            config.exec.in_memory_view_default_limit_step_ms = 60_000;
+            let db = TestDb::with_config(&format!("compare_{kind}_{seed}_{side}"), config);
             db.sql(&setup);
             db
         });
@@ -540,11 +546,35 @@ impl World {
         ))
     }
 
-    /// Try random changes of the copy and keep those that the user cannot notice. New rows have IDs
-    /// from `new_ids`.
-    fn change_hidden_rows(&self, rng: &mut Rng, tries: usize, new_ids: usize) -> u64 {
+    /// What the user sees after the first of `changes`, after the second, and so on. They are rolled
+    /// back. Also returns whether the first one changed something.
+    fn visible_after(&self, side: usize, changes: &[&str]) -> (bool, Vec<Vec<Vec<String>>>) {
+        let mut host = SqlSession::new(Arc::clone(&self.dbs[side]));
+        host.execute("BEGIN").unwrap();
+        let mut changed = None;
+        let states = changes.iter().map(|sql| {
+            let results = host.execute_batch(sql).unwrap();
+            let nothing = SqlResult::Mutation { rows_affected: 0 };
+            changed.get_or_insert(results.iter().any(|result| *result != nothing));
+            self.visible(&mut host)
+        });
+        let states = states.collect();
+        host.execute("ROLLBACK").unwrap();
+        (changed.unwrap_or_default(), states)
+    }
+
+    /// Try random changes of the copy and keep those that the user cannot notice, now or after
+    /// `later`. New rows have IDs from `new_ids`.
+    fn change_hidden_rows(
+        &self,
+        rng: &mut Rng,
+        tries: usize,
+        new_ids: usize,
+        later: &[&str],
+    ) -> u64 {
         let mut host = SqlSession::new(Arc::clone(&self.dbs[1]));
-        let expected = self.visible(&mut host);
+        let nothing = "DELETE FROM t0 WHERE id = -1";
+        let (_, expected) = self.visible_after(1, &[&[nothing], later].concat());
         let mut kept = 0;
         for i in 0..tries {
             let table = format!("t{}", rng.below(3));
@@ -558,20 +588,17 @@ impl World {
                     format!("UPDATE {table} SET {name} = {value} WHERE id = {id}")
                 }
             };
-            host.execute("BEGIN").unwrap();
-            let changed = host.execute(&sql).unwrap() != SqlResult::Mutation { rows_affected: 0 };
-            if changed && self.visible(&mut host) == expected {
-                host.execute("COMMIT").unwrap();
+            let (changed, found) = self.visible_after(1, &[&[sql.as_str()], later].concat());
+            if changed && found == expected {
+                host.execute(&sql).unwrap();
                 kept += 1;
-            } else {
-                host.execute("ROLLBACK").unwrap();
             }
         }
         kept
     }
 
     fn change_what_is_hidden(&self, rng: &mut Rng) -> u64 {
-        let kept = self.change_hidden_rows(rng, 60, 100);
+        let kept = self.change_hidden_rows(rng, 60, 100, &[]);
         // Relations and indexes that the user does not see.
         let mut host = SqlSession::new(Arc::clone(&self.dbs[1]));
         host.execute_batch(
@@ -592,6 +619,20 @@ impl World {
             }
         }
         kept
+    }
+
+    /// What a host does from time to time, only for the copy.
+    fn maintain_copy(&self, rng: &mut Rng) {
+        let db = &self.dbs[1];
+        let table = *rng.pick(&["t0", "t1", "t2"]);
+        match rng.below(4) {
+            0 => db.sql("CHECKPOINT"),
+            1 => db.sql(&format!("VACUUM {table}")),
+            2 => _ = db.vacuum_step(db.table_id(table).unwrap(), 1).unwrap(),
+            _ => db.sql(&format!(
+                "CREATE INDEX x_again ON {table} (h, s); DROP INDEX x_again"
+            )),
+        }
     }
 
     fn find_invisible(&mut self) {
@@ -1540,6 +1581,8 @@ struct Totals {
     views: AtomicU64,
     /// Changes of such views that its readers got.
     followed: AtomicU64,
+    /// Statements that the host did not allow.
+    refused: AtomicU64,
 }
 
 /// Random changes of rows that the user reads, claims about others, and new rows.
@@ -1642,6 +1685,33 @@ fn compare_deltas(seed: u64, deltas: u64, totals: &Totals) {
         for session in &mut sessions {
             session.execute("BEGIN").unwrap();
         }
+        if i % 10 == 0 {
+            // Neither call may have an effect on those that follow.
+            let kinds = StatementKind::ALL.map(|kind| match kind {
+                StatementKind::Write => StatementKind::Query,
+                kind => kind,
+            });
+            let token = CancelToken::new();
+            token.cancel();
+            for (session, target) in sessions.iter_mut().zip(target) {
+                let row = columns.iter().map(|(name, _)| match name.as_str() {
+                    "id" => Value::Int64(1),
+                    _ => Value::Null,
+                });
+                let delta = [delta_for(target, &[(row.collect(), 1)])];
+                for (kinds, token, expected) in [
+                    (&kinds, None, "this session does not allow write statements"),
+                    (&StatementKind::ALL, Some(&token), "query cancelled"),
+                ] {
+                    session.set_allowed(kinds);
+                    session.set_cancel_token(token.cloned());
+                    for result in [session.check_zset(&delta), session.apply_zset(&delta)] {
+                        assert_eq!(result.unwrap_err().to_string(), expected, "seed {seed}");
+                    }
+                }
+                session.set_cancel_token(None);
+            }
+        }
         // The second delta finds the changes of the first one.
         for part in 0..2 {
             let Ok(SqlResult::Query { rows, .. }) = sessions[0].execute(&read) else {
@@ -1741,6 +1811,17 @@ fn compare(seed: u64, statements: u64, totals: &Totals) {
             let what = format!("seed {seed}, statement {i}");
             compare_views(&mut sessions, &sql, expected.as_ref().ok(), &what, totals);
         }
+        if i % 10 == 0 {
+            let what = format!("seed {seed}, statement {i}");
+            // Of its own, so that a seed gives the same statements as before.
+            let rng = &mut Rng::new(seed << 32 ^ i);
+            compare_allowed(&world, &mut sessions, rng, &sql, &what, totals);
+            assert!(
+                run(&mut sessions[1], &sql, true, false) == expected,
+                "{what}: a call that was refused or cancelled changed {sql}"
+            );
+            world.maintain_copy(rng);
+        }
         if i % 20 == 0 {
             let what = format!("seed {seed}, statement {i}");
             let rng = &mut Rng::new(seed << 20 ^ i);
@@ -1752,6 +1833,93 @@ fn compare(seed: u64, statements: u64, totals: &Totals) {
             compare_readers(&world, &mut sessions, rng, &query, &what, totals);
             world.find_invisible();
         }
+    }
+}
+
+/// The host allows only some kinds of statements. Whether a relation exists or is hidden must not
+/// decide which error the user gets, and the kind of a statement must not depend on hidden data.
+fn compare_allowed(
+    world: &World,
+    sessions: &mut [SqlSession; 2],
+    rng: &mut Rng,
+    query: &str,
+    what: &str,
+    totals: &Totals,
+) {
+    use StatementKind::*;
+    let allowed: Vec<_> = (StatementKind::ALL.into_iter())
+        .filter(|_| rng.percent(50))
+        .collect();
+    for session in sessions.iter_mut() {
+        session.set_allowed(&allowed);
+    }
+    let names = world.relations.iter().map(|r| r.name.as_str());
+    let names: Vec<_> = names.chain(["secret", "v_secret", "nothing"]).collect();
+    let mut prepare = |sql: &str| {
+        let [a, b] = (sessions.each_mut()).map(|s| match s.prepare(sql) {
+            Ok(statement) => Ok(statement.kind()),
+            Err(error) => Err(error.to_string()),
+        });
+        assert!(
+            a == b,
+            "{what}: {sql}, allowed {allowed:?}\none   {a:?}\nother {b:?}"
+        );
+        a
+    };
+    // This one may be wrong in itself.
+    if let Ok(kind) = prepare(query) {
+        assert!(
+            allowed.contains(&kind) && matches!(kind, Query | Show),
+            "{what}: {query} is {kind:?}, allowed {allowed:?}"
+        );
+    }
+    for (kind, sql) in [
+        (Query, "SELECT * FROM $r"),
+        (Query, "EXPLAIN SELECT * FROM $r"),
+        (Write, "INSERT INTO $r (id) VALUES (1)"),
+        (Write, "UPDATE $r SET a = 1"),
+        (Write, "DELETE FROM $r"),
+        (Write, "TRUNCATE $r"),
+        (Transaction, "COMMIT"),
+        (Show, "DESCRIBE $r"),
+        (Show, "SHOW INDEXES FROM $r"),
+        (Schema, "DROP TABLE $r"),
+        (Schema, "CREATE INDEX i ON $r (a)"),
+        (Schema, "CREATE VIEW mine AS SELECT * FROM $r"),
+        (Admin, "VACUUM $r"),
+    ] {
+        let sql = sql.replace("$r", rng.pick(&names));
+        match prepare(&sql) {
+            Ok(found) => assert!(
+                found == kind && allowed.contains(&kind),
+                "{what}: {sql} is {found:?}, allowed {allowed:?}"
+            ),
+            Err(error) if !allowed.contains(&kind) => {
+                assert!(
+                    // Some are refused for users whatever the host allows.
+                    error.starts_with("this session does not allow")
+                        || error.starts_with("access denied: a user cannot run"),
+                    "{what}: {sql}: {error}"
+                );
+                totals.refused.fetch_add(1, Ordering::Relaxed);
+            }
+            Err(_) => {}
+        }
+    }
+    let token = CancelToken::new();
+    token.cancel();
+    for session in sessions.iter_mut() {
+        session.set_allowed(&StatementKind::ALL);
+        session.set_cancel_token(Some(token.clone()));
+        let sql = format!("DELETE FROM {}", rng.pick(&names));
+        for sql in [query, &sql] {
+            let cancelled = session.execute(sql);
+            assert!(
+                matches!(cancelled, Err(fdb::Error::Cancelled)),
+                "{what}: {sql}: {cancelled:?}"
+            );
+        }
+        session.set_cancel_token(None);
     }
 }
 
@@ -1855,38 +2023,59 @@ fn compare_readers(
             readers.push((name, open, rows.into_iter().next().unwrap()));
         }
     }
-    // The same in both databases, or a change of what is hidden in the copy.
-    let mut each = |id: usize| {
-        let new = ["t0", "t1", "t2"].map(|table| insert(rng, table, id, false));
-        Some(format!("BEGIN; {}; COMMIT", new.join("; ")))
-    };
+    // The same in both databases, or a change of what is hidden in the copy. Each can uncover what was
+    // hidden before: if a condition is `n < 5`, one row decides whether a group shows. Then the
+    // databases may differ, so such changes are left out.
+    enum Step {
+        Insert(usize),
+        Hidden,
+        Delete(usize),
+    }
     let delete = |id: usize| {
         let old = ["t0", "t1", "t2"].map(|table| format!("DELETE FROM {table} WHERE id = {id}"));
-        Some(format!("BEGIN; {}; COMMIT", old.join("; ")))
+        old.join("; ")
     };
     let steps = [
-        each(7000),
-        each(7001),
-        None,
-        delete(7000),
-        None,
-        delete(7001),
+        Step::Insert(7000),
+        Step::Insert(7001),
+        Step::Hidden,
+        Step::Delete(7000),
+        Step::Hidden,
+        Step::Delete(7001),
     ];
-    for (step, sql) in steps.iter().enumerate() {
+    let later = [delete(7000), delete(7001)];
+    let later = later.each_ref().map(String::as_str);
+    for (step, change) in steps.iter().enumerate() {
         if readers.is_empty() {
             break;
         }
-        match sql {
+        let sql = match change {
+            Step::Insert(id) => {
+                let found = (0..20).find_map(|_| {
+                    let new = ["t0", "t1", "t2"].map(|table| insert(rng, table, *id, false));
+                    let sql = new.join("; ");
+                    let changes = [&[sql.as_str()], &later[..]].concat();
+                    let [a, b] = [0, 1].map(|side| world.visible_after(side, &changes));
+                    (a == b).then_some(sql)
+                });
+                let Some(sql) = found else { continue };
+                Some(sql)
+            }
+            Step::Hidden => None,
+            Step::Delete(id) => Some(delete(*id)),
+        };
+        match &sql {
             Some(sql) => {
+                let sql = format!("BEGIN; {sql}; COMMIT");
                 let [a, b] = (world.dbs.each_ref())
-                    .map(|db| SqlSession::new(Arc::clone(db)).execute_batch(sql))
+                    .map(|db| SqlSession::new(Arc::clone(db)).execute_batch(&sql))
                     .map(|result| result.map(drop).map_err(|e| e.to_string()));
                 assert!(a == b, "{what}: {sql}\none   {a:?}\nother {b:?}");
             }
             None => {
                 // Every round needs other IDs.
                 let ids = 10_000 + rng.below(1 << 40);
-                world.change_hidden_rows(rng, 5, ids);
+                world.change_hidden_rows(rng, 5, ids, &later);
             }
         }
         readers.retain_mut(|(name, open, sum)| {
@@ -1968,7 +2157,16 @@ fn a_user_cannot_tell_a_database_from_one_with_other_hidden_data() {
     let totals = in_worlds(statements, STATEMENTS_PER_WORLD, |world, count, totals| {
         compare(first + world, count, totals)
     });
-    let [count, rows, empty, errors, changes, views, followed] = [
+    let [
+        count,
+        rows,
+        empty,
+        errors,
+        changes,
+        views,
+        followed,
+        refused,
+    ] = [
         &totals.statements,
         &totals.rows,
         &totals.empty,
@@ -1976,16 +2174,19 @@ fn a_user_cannot_tell_a_database_from_one_with_other_hidden_data() {
         &totals.changes,
         &totals.views,
         &totals.followed,
+        &totals.refused,
     ]
     .map(|total| total.load(Ordering::Relaxed));
     println!(
         "seeds {first} to {}: {count} statements, {rows} with rows, {empty} without, {errors} \
-         errors, {views} views, {followed} followed changes, {changes} hidden changes",
+         errors, {views} views, {followed} followed changes, {refused} refused, {changes} hidden \
+         changes",
         first + worlds - 1
     );
     assert_eq!(count, statements);
     assert!(views * 10 > count, "too few views");
     assert!(followed * 10 > count, "too few changes of views");
+    assert!(refused * 4 > count, "too few refused statements");
     // The comparison is worth nothing if there is nothing to find.
     assert!(rows * 3 > count, "too few statements return rows");
     assert!(changes > 5 * worlds, "too few hidden changes");

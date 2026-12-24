@@ -104,6 +104,10 @@ impl ErrorScope<'_> {
                 requested: *requested,
                 limit: *limit,
             },
+            Error::ViewTooSlow { view, limit } => Error::ViewTooSlow {
+                view: view.clone(),
+                limit: *limit,
+            },
             Error::Cancelled => Error::Cancelled,
             Error::StatementNotAllowed(kind) => Error::StatementNotAllowed(*kind),
             Error::Withheld => Error::Withheld,
@@ -432,6 +436,8 @@ mod tests {
             Error::MemoryLimitExceeded { requested: 1, limit: 2 };
         Error::ViewMemoryExceeded { .. } => Kept,
             Error::ViewMemoryExceeded { view: "new".into(), requested: 1, limit: 2 };
+        Error::ViewTooSlow { .. } => Kept,
+            Error::ViewTooSlow { view: "new".into(), limit: std::time::Duration::from_millis(1) };
         // `a_reader_learns_why_its_view_was_evicted` covers a reason that is about the view itself.
         Error::ViewEvicted { .. } => CleanedForReaders,
             Error::ViewEvicted {

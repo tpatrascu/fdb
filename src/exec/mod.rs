@@ -145,8 +145,18 @@ pub struct ExecutionConfig {
     pub in_memory_view_default_limit_bytes: usize,
     /// Computing time that a `REFRESH SYNC` in-memory view created without `limit_step_ms` may use
     /// in one commit, in milliseconds (default: 0, no limit). A view that needs more is evicted.
-    /// Needs Linux or Android.
+    /// Needs Linux or Android. A view that a user creates never gets more than this, whatever its
+    /// `limit_step_ms` says.
     pub in_memory_view_default_limit_step_ms: u32,
+    /// Computing time that all `REFRESH SYNC` in-memory views of one user together may use in one
+    /// commit, in milliseconds (default: 0, no limit). Once it is used up, the view that is being
+    /// computed is evicted, and so is each one of the user that the commit has not reached yet. Needs
+    /// Linux or Android.
+    pub in_memory_view_user_limit_step_ms: u32,
+    /// Users may only create materialized views `IN MEMORY` (default: false). A durable `REFRESH
+    /// SYNC` view whose query fails or is slow makes the commits of everybody fail or wait, and no
+    /// limit applies to it. Existing views stay.
+    pub user_views_in_memory_only: bool,
 }
 
 impl Default for ExecutionConfig {
@@ -173,6 +183,8 @@ impl Default for ExecutionConfig {
             in_memory_view_user_budget_bytes: 0,
             in_memory_view_default_limit_bytes: DEFAULT_IN_MEMORY_VIEW_LIMIT_BYTES,
             in_memory_view_default_limit_step_ms: 0,
+            in_memory_view_user_limit_step_ms: 0,
+            user_views_in_memory_only: false,
         }
     }
 }
@@ -254,7 +266,9 @@ impl ExecutionConfig {
                 IN_MEMORY_VIEW_LIMIT_RANGE.end(),
             )));
         }
-        if self.in_memory_view_default_limit_step_ms > 0 {
+        if self.in_memory_view_default_limit_step_ms > 0
+            || self.in_memory_view_user_limit_step_ms > 0
+        {
             crate::dbsp::step::check_time_limits_supported()?;
         }
         if self.worker_threads > MAX_WORKER_THREADS {

@@ -287,7 +287,9 @@ pub(crate) fn validate_trigger(
 ) -> Result<()> {
     bind_stored_trigger(db, entry, trigger)
         .map(|_| ())
-        .map_err(|e| Error::InvalidSchema(format!("trigger '{}': {e}", trigger.name)))
+        .map_err(|e| {
+            e.explained(|e| Error::InvalidSchema(format!("trigger '{}': {e}", trigger.name)))
+        })
 }
 
 /// Bind the definition of a view with the current rights of its creator. `boundaries` applies to

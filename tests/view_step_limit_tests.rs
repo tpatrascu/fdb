@@ -784,3 +784,175 @@ fn a_busy_computer_does_not_make_a_view_slow() {
     db.check("v", query);
     assert_eq!(db.s.db().stats().in_memory_views.evictions, 0);
 }
+
+/// A database with the user `app`, and a session of it.
+fn with_user(name: &str, change: impl FnOnce(&mut DbConfig)) -> (TestDb, SqlSession) {
+    let mut db = TestDb::with_tables(name, change);
+    for sql in [
+        "CREATE USER app",
+        "GRANT CREATE VIEW ON DATABASE TO app",
+        "GRANT SELECT ON t TO app",
+    ] {
+        db.sql(sql);
+    }
+    let mut app = SqlSession::new(Arc::clone(db.s.db()));
+    app.set_user(Some("app")).unwrap();
+    (db, app)
+}
+
+/// Otherwise an app could write `limit_step_ms = 0` and hold up everybody.
+#[test]
+fn a_user_gets_no_more_time_than_the_default() {
+    for default in [0, 50] {
+        let (mut db, mut app) = with_user("user_limit", |config| {
+            config.exec.in_memory_view_default_limit_step_ms = default;
+        });
+        for (i, (options, of_host, of_user)) in [
+            ("", 50, 50),
+            ("(limit_step_ms = 20)", 20, 20),
+            ("(limit_step_ms = 0)", 0, 50),
+            ("(limit_step_ms = 4000000000)", 4_000_000_000, 50),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let limit = |session: &mut SqlSession, name: String| {
+                let sql = format!("CREATE MATERIALIZED VIEW {name} IN MEMORY {options}");
+                session.execute(&format!("{sql} AS {TOTALS}")).unwrap();
+                let storage = session.db().get_view(&name).unwrap().storage();
+                let ViewStorage::InMemory { limit_step, .. } = storage else {
+                    panic!("{name} is durable");
+                };
+                session
+                    .execute(&format!("DROP MATERIALIZED VIEW {name}"))
+                    .unwrap();
+                limit_step.map_or(0, |limit| limit.as_millis())
+            };
+            let found = (
+                limit(&mut db.s, format!("h{i}")),
+                limit(&mut app, format!("u{i}")),
+            );
+            let expected = match (default, options) {
+                // Without a default, everybody gets what they ask for.
+                (0, "") => (0, 0),
+                (0, _) => (of_host, of_host),
+                _ => (of_host, of_user),
+            };
+            assert_eq!(found, expected, "{options:?}, default {default}");
+        }
+    }
+}
+
+/// Many views that each stay below their limit could otherwise hold up a commit for long.
+fn the_views_of_a_user_share_their_time(group: bool) {
+    const VIEWS: usize = 12;
+    let query = format!("{} OR id > 0", slow_patterns(20));
+    let fill = "INSERT INTO t (id, g, n, s) SELECT i, 1, i, l.l
+                FROM generate_series(1, 200) AS x(i), long l";
+    let create = |session: &mut SqlSession, name: &str, options: &str| {
+        let sql = format!("CREATE MATERIALIZED VIEW {name} IN MEMORY {options} AS {query}");
+        session
+            .execute(&sql)
+            .unwrap_or_else(|e| panic!("{sql}: {e}"));
+    };
+    let one = {
+        let (mut db, mut app) = with_user("user_one", |config| TestDb::grouping(config, group));
+        create(
+            &mut app,
+            "v",
+            "(limit_bytes = 16777216, limit_step_ms = 60000)",
+        );
+        db.sql(fill);
+        db.slowest("v").unwrap()
+    };
+    // Views before the limit is reached stay. The others would need three times as much.
+    let limit = (one * 4).as_millis().max(4) as u32;
+    let (mut db, mut app) = with_user("user_shared", |config| {
+        TestDb::grouping(config, group);
+        config.exec.in_memory_view_default_limit_bytes = 16 << 20;
+        config.exec.in_memory_view_user_limit_step_ms = limit;
+    });
+    for sql in [
+        "CREATE USER second",
+        "GRANT CREATE VIEW ON DATABASE TO second",
+        "GRANT SELECT ON t TO second",
+    ] {
+        db.sql(sql);
+    }
+    let mut second = SqlSession::new(Arc::clone(db.s.db()));
+    second.set_user(Some("second")).unwrap();
+    for i in 0..VIEWS {
+        create(&mut app, &format!("v{i}"), "");
+        create(&mut db.s, &format!("h{i}"), "");
+    }
+    create(&mut second, "other", "");
+    db.sql(fill);
+
+    let mut evicted = 0;
+    for i in 0..VIEWS {
+        match db.s.execute(&format!("SELECT COUNT(*) FROM v{i}")) {
+            Ok(_) => {
+                assert_eq!(evicted, 0, "v{i} came after the time was used up");
+                db.check(&format!("v{i}"), "SELECT id FROM t");
+            }
+            Err(Error::ViewEvicted {
+                reason: EvictionReason::UserTooSlow { limit: found },
+                ..
+            }) => {
+                assert_eq!(found, Duration::from_millis(limit.into()));
+                evicted += 1;
+            }
+            Err(err) => panic!("v{i}: {err:?}"),
+        }
+        db.check(&format!("h{i}"), "SELECT id FROM t");
+    }
+    println!("one view {one:?}, limit {limit} ms, {evicted} of {VIEWS} evicted");
+    assert!((1..VIEWS).contains(&evicted), "{evicted}");
+    db.check("other", "SELECT id FROM t");
+    let stats = db.s.db().stats().in_memory_views;
+    assert_eq!(stats.evicted_too_slow, evicted as u64);
+    // The next commit has all of the time again, and can turn it off.
+    db.sql("INSERT INTO t (id, g, n, s) VALUES (9001, 1, 1, 'a')");
+    db.check("v0", "SELECT id FROM t");
+}
+
+#[test]
+fn the_views_of_a_user_share_their_time_with_group_commit() {
+    the_views_of_a_user_share_their_time(true);
+}
+
+#[test]
+fn the_views_of_a_user_share_their_time_without_group_commit() {
+    the_views_of_a_user_share_their_time(false);
+}
+
+/// No limit applies to a durable view, and a failing one makes commits fail.
+#[test]
+fn a_host_can_keep_users_from_creating_durable_views() {
+    let failing = "SELECT id, 10 / n AS q FROM t";
+    for only in [false, true] {
+        let (mut db, mut app) = with_user("durable", |config| {
+            config.exec.user_views_in_memory_only = only;
+        });
+        for (i, refresh) in ["", "REFRESH SYNC", "REFRESH ASYNC"]
+            .into_iter()
+            .enumerate()
+        {
+            let sql = format!("CREATE MATERIALIZED VIEW d{i} {refresh} AS {TOTALS}");
+            match app.execute(&sql) {
+                Ok(_) => assert!(!only, "{sql}"),
+                Err(Error::AccessDenied { .. }) => assert!(only, "{sql}"),
+                Err(err) => panic!("{sql}: {err:?}"),
+            }
+        }
+        app.execute(&format!("CREATE VIEW ordinary AS {TOTALS}"))
+            .unwrap();
+        app.execute(&format!(
+            "CREATE MATERIALIZED VIEW m IN MEMORY AS {failing}"
+        ))
+        .unwrap();
+        db.sql(&format!("CREATE MATERIALIZED VIEW h AS {TOTALS}"));
+        db.sql("INSERT INTO t (id, g, n) VALUES (1, 1, 0)");
+        db.check("h", TOTALS);
+    }
+}

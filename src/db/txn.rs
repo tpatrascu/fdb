@@ -1574,7 +1574,7 @@ impl<D: std::ops::Deref<Target = Database>> TxnOps<D> {
 
     /// Replace the time limit (`limit_step_ms`) of every view that has one while this transaction
     /// commits, for example for a large import. `None` turns the limits off. A view without a limit
-    /// does not get one.
+    /// does not get one. The limit for all views of a user together does not apply then.
     pub fn set_view_step_limit(&mut self, limit: Option<Duration>) {
         self.inner.view_step_limit = Some(limit);
     }
