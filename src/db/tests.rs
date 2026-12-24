@@ -4428,17 +4428,13 @@ fn ddl_crossed_with_seed_pressure_completes_without_deadlock() {
                 2 => queued.drop_table("b"),
                 _ => queued.create_index("idx", a, vec![0], false).map(|_| ()),
             });
-            let (guard, timeout) = other
-                .seed_changed
-                .wait_timeout_while(
-                    other.seed_admission.lock().unwrap(),
-                    Duration::from_secs(10),
-                    // `CREATE INDEX` does not wait for the seed.
-                    |s| s.waiting_ddl == 0 && !handle.is_finished(),
-                )
-                .unwrap();
-            assert!(!timeout.timed_out());
-            drop(guard);
+            // `CREATE INDEX` does not wait for the seed, and nothing signals `seed_changed`
+            // when its thread ends, so this polls.
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while other.seed_admission.lock().unwrap().waiting_ddl == 0 && !handle.is_finished() {
+                assert!(Instant::now() < deadline, "DDL neither waited nor finished");
+                std::thread::sleep(Duration::from_millis(1));
+            }
             let writer = Arc::clone(&other);
             std::thread::spawn(move || commit_pair(&writer, a, 8, 1))
                 .join()

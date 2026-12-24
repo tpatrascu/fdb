@@ -4835,6 +4835,9 @@ fn indexes_are_built_under_writers_vacuum_and_checkpoints() {
         db.vacuum(table).unwrap();
         check(&db.begin_txn(), k, g, unique);
     }
+    // `pax-inspect` does not replay the log, and the vacuum may have left a page on disk without
+    // its parent.
+    db.checkpoint().unwrap();
     drop(db);
     let output = std::process::Command::new(env!("CARGO_BIN_EXE_pax-inspect"))
         .args([dir.as_os_str(), "verify".as_ref()])
