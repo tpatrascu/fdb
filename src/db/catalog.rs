@@ -1,3 +1,6 @@
+use arrow_array::cast::AsArray;
+use arrow_array::types::UInt64Type;
+
 use super::*;
 use crate::page::meta::ViewTrigger;
 use crate::rights::Action;
@@ -1099,17 +1102,22 @@ impl Database {
     ) -> Result<Vec<RowId>> {
         let handle = self.get_table_handle(table_id)?;
         let snap = &txn.inner.snapshot;
-        let leaves = collect_leaves_in_range(&self.bp, &handle, RowId(0)..RowId(u64::MAX))?;
+        // Leaves can split, or be freed, while this reads.
+        let mut cursor = PaxRangeCursor::new(
+            &self.bp,
+            &self.txn_mgr,
+            &handle,
+            RowId(0)..RowId(u64::MAX),
+            Some(&[]),
+            true,
+            snap,
+            PaxScanConfig::default(),
+        );
         let mut row_ids = Vec::new();
-        for leaf_pid in leaves {
+        while let Some(batch) = cursor.next_batch()? {
             stop::check()?;
-            let guard = self.bp.fetch_read(leaf_pid)?;
-            let leaf = PaxLeafRef::new(&guard)?;
-            let vis = self.txn_mgr.build_visibility(&leaf, snap);
-            let rids = leaf.row_ids();
-            for &slot in &vis.selection {
-                row_ids.push(RowId(rids[slot as usize]));
-            }
+            let ids = batch.column(0).as_primitive::<UInt64Type>();
+            row_ids.extend(ids.values().iter().map(|&id| RowId(id)));
         }
         Ok(row_ids)
     }

@@ -4,6 +4,7 @@ use super::view_log::Writers;
 use super::view_log::fault::{Step, reached};
 use std::cell::Cell;
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock};
@@ -1712,6 +1713,19 @@ impl CdcLog {
         let plan = self.plan_gc_locked(&guard);
         self.commit_gc_plan_locked(&mut guard, plan)?;
         Ok(guard.last_commit_ts)
+    }
+
+    /// Make the frames up to now durable without keeping commits from appending more. See
+    /// [`WalManager::sync_without_blocking`](crate::wal::manager::WalManager) for why it opens the
+    /// file again.
+    pub(crate) fn sync_without_blocking(&self) -> Result<()> {
+        // Opened under the lock, because the segment can be deleted as soon as it is sealed.
+        let active = match &self.lock_inner().active_writer {
+            Some(writer) => File::open(writer.path())?,
+            None => return Ok(()),
+        };
+        active.sync_data()?;
+        Ok(())
     }
 
     pub(crate) fn create_slot_acked(&self, mut slot: CdcSlot, latest: u64) -> Result<CdcSlot> {

@@ -380,6 +380,10 @@ impl SegmentWriter {
         Ok(self.write_offset)
     }
 
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
     /// `fdatasync` the segment. Takes `&mut self` so a failure can poison the writer: an
     /// unreported durability failure must not be followed by appends at a trusted offset.
     pub fn sync_data(&mut self) -> Result<()> {

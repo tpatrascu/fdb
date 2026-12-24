@@ -4,7 +4,7 @@
 - **Specification** — [Improvements for FRT](../specs/frt_improvements.md)
 - **Plan** — [Phases F1–F12](frt_improvements_plan.md)
 
-**Current status.** F1 to F7 are implemented. Of F7, some checks are still open, see [section 11](#11-f7--memory-per-user). Decisions D4 and D5 wait for confirmation, and D2 and D3 are implemented as proposed.
+**Current status.** F1 to F8 are implemented. Of F7, some checks are still open, see [section 11](#11-f7--memory-per-user). The target of 10 ms for F8 is not met reliably on the disk of the test computer, see [section 12](#12-f8--checkpoint-and-vacuum-in-steps). Decision D5 waits for confirmation, and D2, D3 and D4 are implemented as proposed.
 
 ## 1. Progress
 
@@ -16,8 +16,8 @@
 | F4 — Time limit for views | FI-2 | Done | `791ab95` | [8](#8-f4--time-limit-for-views) |
 | F5 — Cancelling statements | FI-3 | Done | `e4b1a3a` | [9](#9-f5--cancelling-statements) |
 | F6 — Kinds of statements, readers of a user | FI-5, FI-4 | Done | `b592fe3` | [10](#10-f6--kinds-of-statements-readers-of-a-user) |
-| F7 — Memory per user | FI-6 | In progress, checks open | Not committed | [11](#11-f7--memory-per-user) |
-| F8 — Checkpoint and `VACUUM` in steps | FI-11 | Not started | | |
+| F7 — Memory per user | FI-6 | In progress, checks open | `89a066d` | [11](#11-f7--memory-per-user) |
+| F8 — Checkpoint and `VACUUM` in steps | FI-11 | Done, 10 ms not reliable | Not committed | [12](#12-f8--checkpoint-and-vacuum-in-steps) |
 | F9 — `CREATE INDEX` without blocking | FI-11 | Not started | | |
 | F10 — Size limit | FI-7 | Not started | | |
 | F11 — Release checks | all | Not started | | |
@@ -34,7 +34,7 @@ They are explained in [section 2 of the plan](frt_improvements_plan.md#2-decisio
 | D1 | All errors of a step evict an in-memory view, except those on a list | Implemented in F2 |
 | D2 | The time limit applies to `REFRESH SYNC` only, once for all attempts of a commit | Implemented in F4 as proposed, not confirmed |
 | D3 | A sixth kind of statement, `Admin` | Implemented in F6 as proposed, not confirmed |
-| D4 | `VACUUM` frees empty pages of user tables | Proposed |
+| D4 | `VACUUM` frees empty pages of user tables | Implemented in F8 as proposed, not confirmed |
 | D5 | Writers maintain an index while it is being built | Proposed |
 | D6 | The other two threads that poll are changed too | Implemented in F1, with a third one |
 
@@ -56,8 +56,8 @@ The targets are from the specification. "Before" is what it measured at `7017bb2
 | FI-10 | Slowest commit up to 5 ms, 1 view with 100,000 rows | 8 to 9 ms | 0.6 to 0.8 ms |
 | FI-10 | The same, 10 views with 100,000 rows | 81 to 85 ms | 1.1 to 1.7 ms |
 | FI-10 | The same, 50 views with 20,000 rows | 65 to 93 ms | 3.8 to 4.9 ms |
-| FI-11 | Longest wait up to 10 ms at 1,000,000 rows, `CHECKPOINT` | 328 ms at 300,000 rows | |
-| FI-11 | The same, `VACUUM` | 236 ms at 300,000 rows | |
+| FI-11 | Longest wait up to 10 ms at 1,000,000 rows, `CHECKPOINT` | 328 ms at 300,000 rows | 6 to 9 ms in 9 of 17 runs. In the others the disk stalled, 149 ms and more ([12](#12-f8--checkpoint-and-vacuum-in-steps)) |
+| FI-11 | The same, `VACUUM` | 236 ms at 300,000 rows | 7 to 48 ms, up to 10 ms in 5 of 24 runs, and once 240 ms. Commits wait for the disk, not for `VACUUM` |
 | FI-11 | The same, `CREATE INDEX` | 264 ms at 300,000 rows | |
 | FI-12 | Less than one wakeup per minute | 10.0 per second, up to 33.9 with an `ASYNC` view | None in 60 s |
 | FI-13 | A specification | None | |
@@ -683,3 +683,102 @@ PENDING
 
 - **F11:** the hostile app should also create many views and leave their readers behind.
 - **New code that reports refused memory** should use `MemoryManager::refusal`. The limit of the view alone is misleading in a pool.
+
+## 12. F8 — Checkpoint and `VACUUM` in steps
+
+### Where it is
+
+| Step | Code |
+| --- | --- |
+| Checkpoint: most of the writing before `checkpoint_gate` | `write_before_checkpoint` in [`db/checkpoint.rs`](../src/db/checkpoint.rs), `sync_without_blocking` in [`wal/manager.rs`](../src/wal/manager.rs) and [`cdc/log.rs`](../src/cdc/log.rs) |
+| `VACUUM` in batches, `vacuum_step` | `vacuum_pages` and `vacuum_batch` in `db/checkpoint.rs`, `vacuum_leaves` in [`btree/mod.rs`](../src/btree/mod.rs) |
+| Freeing empty leaves | `unlink_empty_leaves` and `unlink_run` in `btree/mod.rs`, `TreeUnlink` in [`wal/record.rs`](../src/wal/record.rs) and [`wal/recovery.rs`](../src/wal/recovery.rs) |
+| Tests | [`db/tests/maintenance.rs`](../src/db/tests/maintenance.rs), `leaves_are_freed_and_used_again_under_scans_writers_and_checkpoints` in [`concurrency_tests.rs`](../tests/concurrency_tests.rs), `pages_that_are_being_evicted_can_be_freed` in [`buffer_pool.rs`](../src/storage/buffer_pool.rs), `pax_inspect_verify_knows_free_pages_that_were_used_since_the_checkpoint` in [`recovery_tests.rs`](../tests/recovery_tests.rs) |
+| Benchmark | Part `maintenance` of [`live-view-bench`](../src/bin/live-view-bench.rs), with a new case for deleted rows |
+| Documentation | [Run maintenance](../docs/OPERATIONS.md#run-maintenance-checkpoint-vacuum-and-hint-sweeps), [Checkpointing, vacuum, and garbage collection horizons](../docs/TRANSACTIONS.md#checkpointing-vacuum-and-garbage-collection-horizons) |
+
+### Differences from the plan
+
+- **`checkpoint_gate` is released between batches too,** not only `smo_lock`. Whoever waits for the gate to write keeps out all commits, so one checkpoint during a long `VACUUM` would have stopped them until its end.
+- **A freed page needs no delay for earlier scans.** They find the next leaf by its ID only as long as `smo_epoch` is unchanged, and from the root otherwise. Only `TRUNCATE` of a table with views remembered page IDs. It now uses a cursor. Before, it could also miss rows if a leaf was split meanwhile.
+- **The left neighbour takes over the keys of a freed leaf.** So the first leaf below an inner page stays, unless it is the only one. The next `VACUUM` can free it.
+- **The meta page is written after commits go on again.** Recovery has a copy of it in the log.
+- **The old log is closed after commits go on again.** Giving its space back took 45 ms.
+- **`VACUUM` syncs the log whenever more than 1 MiB is waiting,** without a lock. Otherwise the next one who has to sync it does so while others wait: 84 ms with updated rows, and 353 ms if `VACUUM` was the first to sync after a large change.
+
+**Two older defects** that F8 would have made frequent are fixed:
+
+- **Freeing a page failed with `PagePinned` while another thread was writing it back to evict it.** Nobody used the page. In `VACUUM`, it had already left the tree and would have been lost. Freeing now waits for the other thread.
+- **`pax-inspect verify` reported damage that did not exist,** if free pages were used again after the last checkpoint. `89a066d` does this after a `DROP TABLE`. It now accepts such a page if it is newer than the checkpoint.
+
+### Measurements
+
+`live-view-bench maintenance`, release build with LTO off. Longest wait of a commit in ms:
+
+| Work, 300,000 rows | `7017bb2`, specification | `7017bb2`, benchmark of F1 | F8, 3 runs |
+| --- | --- | --- | --- |
+| `CHECKPOINT` | 328 | 289 | Below 1 |
+| `VACUUM` | 236 | 192 to 197 | 1 to 5 |
+| `VACUUM`, all but 1 in 10,000 rows deleted | Not measured | Not measured | 1 |
+
+| Work, 1,000,000 rows | `b592fe3` | F8 | F8, runs up to 10 ms |
+| --- | --- | --- | --- |
+| `CHECKPOINT` | 273 to 853 | 6 to 9, or 149 to 4,614 if the disk stalls | 9 of 17 |
+| `VACUUM` | 924 to 2,734 | 7 to 48, median 18.5, once 240 | 5 of 24 |
+| `VACUUM`, all but 1 in 10,000 rows deleted | 481, one run | 4 to 71 | 3 of 6 |
+
+- **The target of 10 ms is not met reliably.** Commits no longer wait for the work of a checkpoint or `VACUUM`, but still for the disk. The trace shows two causes:
+  - **One sync of the log,** which keeps out everybody who wants to write to it. In the slow cases, it had to write 40 to 260 KiB. Syncing after 256 or 512 KiB instead of 1 MiB did not help.
+  - **A plain write to the log while the file is being synced.** The file system holds it up, although `VACUUM` holds no lock during this sync.
+- **The disk of the test computer is slow at times.** 1 MiB then took 18 to 24 ms to sync instead of 3 to 5 ms. 7,600 syncs of 32 KiB each, with nothing else running, took 0.8 ms in the median and up to 29 ms.
+- **During the worst stalls,** a commit waited up to 4.6 s for a sync of its own. A checkpoint also syncs `data.pax` under the gate, which took 104 to 228 ms then, and about 1 ms otherwise.
+- **At 300,000 rows,** all runs stayed below 10 ms.
+- **`VACUUM` as a whole takes as long as before,** 2.1 s instead of 2.0 s.
+
+### Checks
+
+| Check | Result |
+| --- | --- |
+| `cargo fmt --all -- --check`, `cargo clippy --locked --all-targets` | Clean |
+| All test binaries of `cargo test --locked --all-targets`, on top of `89a066d`, four at a time | 1,714 passed, 9 ignored |
+| Again after the change of `pax-inspect`: all suites that use it, and `docs_tests` | Passed, with one new test |
+| `cargo test --locked --release --test concurrency_tests`, LTO off | 34 passed |
+| The new test in it, alone, two or three at a time | 80 of 80 passed |
+| Crash after every write and every sync of `VACUUM` and `CHECKPOINT` | All rows, index entries and pages there after each of about 125 different states |
+| `pax-inspect verify` for each of these states, once by hand | 125 of 125 passed |
+
+- **Seeds:** 1 to 6 in `random_steps_keep_every_row_that_someone_can_see`, and 7, 100 to 102, 200 and 201 in the concurrency test.
+- **The crash test** gives each of `data.pax` and `wal.log` either everything that was written or only what was synced. It does not tear single pages.
+- **`a_snapshot_and_large_commits_of_a_database_arrive_complete` failed in the first full run,** as described in [section 10](#10-f6--kinds-of-statements-readers-of-a-user). It failed in 10 of 603 runs of its binary at `b592fe3` and in 3 of 320 with F8. It was not changed.
+
+**Protections removed.** Each was switched off in a separate copy:
+
+| Removed | Test that failed |
+| --- | --- |
+| `smo_epoch` changes when a leaf is freed | `a_scan_does_not_follow_a_link_to_a_freed_leaf` |
+| The leaf for new rows stays | `a_crash_at_any_moment_of_maintenance_loses_no_row_and_no_page` and two others |
+| The left leaf takes over the keys | The same and four others |
+| The right leaf gets a new link | The same and four others |
+| Inner pages on the left take over the keys | `empty_leaves_and_the_pages_above_them_are_used_again` |
+| Recovery frees the pages of the record | The same, and the crash test |
+| A new horizon for each batch | `steps_go_on_where_the_last_one_stopped_and_use_a_new_horizon` |
+| `VACUUM` holds `checkpoint_gate` during a batch, and releases it after | `a_long_vacuum_lets_others_in_and_ends_when_its_table_is_dropped`, for each of the two |
+| Writing before the gate, and the meta page after it | `commits_go_on_while_a_checkpoint_writes_the_changed_pages`, for each of the two |
+| Syncing the log before the first batch | `commits_go_on_while_a_vacuum_syncs_what_others_have_written` |
+| Waiting for an eviction | `pages_that_are_being_evicted_can_be_freed`, and the concurrency test in 6 of 6 runs |
+| `TRUNCATE` uses a cursor | The concurrency test, in 8 of 20 runs |
+
+**No test noticed one of them:** recovery skips the freed pages of records from before the checkpoint. It also compares the LSN of each page, which protects the ones that were used again.
+
+### Remaining risks
+
+- **If a write fails while pages are being freed,** and a checkpoint succeeds before the next recovery, these pages stay unused. No rows are lost.
+- **Leaves that retire overflow values** still sync the log under `smo_lock`, one leaf at a time. The measurements have no such rows.
+- **`VACUUM` can wait for a long time to finish** under constant commits, because it lets them in after each batch.
+
+### For the next phases
+
+- **F9:** `backfill_index` remembers page IDs. That is safe only because it holds `checkpoint_gate` for writing. Without the gate it must use a cursor, because `VACUUM` can free the pages.
+- **F9 and F11:** to stay below 10 ms on such a disk, commits must not wait for a sync that they do not need. The log would have to accept records in memory while its file is being synced. This is a larger change of `WalManager` and was not started.
+- **F10:** pages of indexes are not freed, and leaves with a few rows left are not merged. An empty first leaf can stay below each inner page until the next `VACUUM`. So deleting most rows does not give back everything.
+- **F10:** `VacuumStats::pages_freed` counts what goes to the free list.

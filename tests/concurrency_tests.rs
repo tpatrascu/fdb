@@ -4421,3 +4421,220 @@ fn no_view_reader_gets_a_row_after_its_right_was_revoked() {
     drop(Arc::into_inner(db).unwrap());
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+/// Queues that grow at one end and are deleted at the other, so that leaves become empty all the
+/// time and their pages move between the tables. Every commit deletes as much as it inserts, so a
+/// scan that misses a row, or reads one twice or from another table, finds a wrong sum.
+#[test]
+fn leaves_are_freed_and_used_again_under_scans_writers_and_checkpoints() {
+    use fdb::SqlSession;
+    use std::collections::VecDeque;
+    use support::Rng;
+    const QUEUES: usize = 3;
+    const ROWS: i64 = 1500;
+    const COMMITS: usize = 250;
+    /// Counts a writer as done even if it panics, so that the others end too.
+    struct Done<'a>(&'a AtomicUsize);
+    impl Drop for Done<'_> {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+
+    let dir = test_dir("leaf_reuse");
+    let config = || DbConfig {
+        page_size: 8192,
+        // Less than the tables need, so pages are also evicted and read again.
+        buffer_pool_pages: 192,
+        sync_on_commit: false,
+        ..DbConfig::default()
+    };
+    let db = Arc::new(Database::open(&dir, config()).unwrap());
+    let mut sql = SqlSession::new(Arc::clone(&db));
+    for q in 0..QUEUES {
+        sql.execute_batch(&format!(
+            "CREATE TABLE q{q} (n BIGINT NOT NULL, owner BIGINT NOT NULL, pad TEXT NOT NULL);
+             CREATE INDEX q{q}_n ON q{q} (n)"
+        ))
+        .unwrap();
+    }
+    // `TRUNCATE` deletes the rows of a table one by one if a view reads it.
+    sql.execute_batch(
+        "CREATE TABLE watched (n BIGINT NOT NULL, pad TEXT NOT NULL);
+         CREATE MATERIALIZED VIEW watched_sum REFRESH SYNC AS
+             SELECT COUNT(*) AS c FROM watched",
+    )
+    .unwrap();
+    let tables: Vec<_> = (0..QUEUES)
+        .map(|q| db.table_id(&format!("q{q}")).unwrap())
+        .collect();
+    let row = |n: i64, owner: usize, rng: &mut Rng| {
+        let pad = "x".repeat(20 + rng.below(200));
+        vec![
+            Value::Int64(n),
+            Value::Int64(owner as i64),
+            Value::VarChar(pad),
+        ]
+    };
+    let mut rng = Rng(7);
+    let queues: Vec<_> = (0..QUEUES)
+        .map(|q| {
+            let mut txn = db.begin_txn();
+            let rows: VecDeque<_> = (0..ROWS)
+                .map(|n| (txn.insert(tables[q], row(n, q, &mut rng)).unwrap(), n))
+                .collect();
+            txn.commit().unwrap();
+            rows
+        })
+        .collect();
+    let sum = ROWS * (ROWS - 1) / 2;
+    let check = move |sql: &mut SqlSession, q: usize| {
+        let found = query(
+            sql,
+            &format!("SELECT COUNT(*), SUM(n), MIN(owner), MAX(owner) FROM q{q}"),
+        );
+        let owner = Value::Int64(q as i64);
+        let [count, total, min, max] = &found[0][..] else {
+            panic!("{found:?}")
+        };
+        assert_eq!(count, &Value::Int64(ROWS), "q{q}");
+        assert_eq!(total, &Value::Int64(sum), "q{q}");
+        assert_eq!((min, max), (&owner, &owner));
+    };
+
+    let writing = AtomicUsize::new(QUEUES + 1);
+    let freed = AtomicUsize::new(0);
+    let scans = AtomicUsize::new(0);
+    thread::scope(|scope| {
+        let (db, tables, writing, freed, scans) = (&db, &tables, &writing, &freed, &scans);
+        for (q, mut rows) in queues.into_iter().enumerate() {
+            scope.spawn(move || {
+                let _done = Done(writing);
+                let mut rng = Rng(100 + q as u64);
+                for commit in 0..COMMITS {
+                    let mut txn = db.begin_txn();
+                    // Mostly from the front, and sometimes from the middle.
+                    let from = match commit % 5 {
+                        0 => rng.below(rows.len() / 2),
+                        _ => 0,
+                    };
+                    let count = 1 + rng.below(120);
+                    let old: Vec<_> = rows.drain(from..from + count).collect();
+                    for &(id, n) in &old {
+                        assert!(txn.delete(tables[q], id).unwrap());
+                        rows.push_back((txn.insert(tables[q], row(n, q, &mut rng)).unwrap(), n));
+                    }
+                    if commit % 17 == 0 {
+                        txn.abort().unwrap();
+                        rows.truncate(rows.len() - count);
+                        for (i, row) in old.into_iter().enumerate() {
+                            rows.insert(from + i, row);
+                        }
+                    } else {
+                        txn.commit().unwrap();
+                    }
+                }
+            });
+        }
+        scope.spawn(move || {
+            let _done = Done(writing);
+            let mut sql = SqlSession::new(Arc::clone(db));
+            for round in 0..40 {
+                sql.execute(&format!(
+                    "INSERT INTO watched SELECT n, '{}' FROM generate_series(1, 400) AS g(n)",
+                    "y".repeat(900)
+                ))
+                .unwrap();
+                sql.execute("TRUNCATE TABLE watched").unwrap();
+                let left = query(
+                    &mut sql,
+                    "SELECT c, (SELECT COUNT(*) FROM watched) FROM watched_sum",
+                );
+                assert_eq!(left, [[Value::Int64(0), Value::Int64(0)]], "round {round}");
+            }
+        });
+        for scanner in 0..2 {
+            scope.spawn(move || {
+                let mut sql = SqlSession::new(Arc::clone(db));
+                while writing.load(Ordering::Acquire) > 0 {
+                    for q in 0..QUEUES {
+                        check(&mut sql, (q + scanner) % QUEUES);
+                        scans.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            });
+        }
+        // Reads a snapshot slowly.
+        scope.spawn(move || {
+            while writing.load(Ordering::Acquire) > 0 {
+                for &table in tables {
+                    let txn = db.begin_txn();
+                    let mut count = 0;
+                    for batch in txn.scan_all_arrow(table, None).unwrap() {
+                        count += batch.batch().num_rows() as i64;
+                        thread::yield_now();
+                    }
+                    assert_eq!(count, ROWS);
+                }
+            }
+        });
+        for vacuum in 0..2 {
+            scope.spawn(move || {
+                let mut rng = Rng(200 + vacuum);
+                let watched = db.table_id("watched").unwrap();
+                while writing.load(Ordering::Acquire) > 0 {
+                    let q = rng.below(QUEUES + 1);
+                    let table = *tables.get(q).unwrap_or(&watched);
+                    let stats = match rng.below(6) {
+                        0 => db.vacuum(table).unwrap(),
+                        _ => {
+                            let pages = 1 + rng.below(60);
+                            db.vacuum_step(table, pages).unwrap().stats
+                        }
+                    };
+                    freed.fetch_add(stats.pages_freed, Ordering::Relaxed);
+                }
+            });
+        }
+        scope.spawn(move || {
+            while writing.load(Ordering::Acquire) > 0 {
+                db.checkpoint().unwrap();
+                thread::sleep(std::time::Duration::from_millis(3));
+            }
+        });
+    });
+    let (freed, scans) = (freed.into_inner(), scans.into_inner());
+    println!("{freed} pages freed, {scans} scans");
+    assert!(freed > 200 && scans > 20);
+
+    let verify = |when: &str| {
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_pax-inspect"))
+            .args([dir.as_os_str(), "verify".as_ref()])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{when}: {output:?}");
+    };
+    // Without a checkpoint, so that the log is replayed.
+    drop(sql);
+    drop(db);
+    let db = Arc::new(Database::open(&dir, config()).unwrap());
+    let mut sql = SqlSession::new(Arc::clone(&db));
+    for (q, &table) in tables.iter().enumerate() {
+        check(&mut sql, q);
+        db.vacuum(table).unwrap();
+        check(&mut sql, q);
+        // By the index.
+        for n in (0..ROWS).step_by(97) {
+            let found = query(&mut sql, &format!("SELECT owner FROM q{q} WHERE n = {n}"));
+            assert_eq!(found, [[Value::Int64(q as i64)]], "q{q}, {n}");
+        }
+    }
+    drop(sql);
+    drop(db);
+    let db = Database::open(&dir, config()).unwrap();
+    verify("after recovery");
+    db.checkpoint().unwrap();
+    drop(db);
+    verify("after a checkpoint");
+    std::fs::remove_dir_all(dir).unwrap();
+}

@@ -507,10 +507,11 @@ Sequential stream of CRC32C-checksummed frames:
 | 17 | `TxnAbort` | `txn_id: u64` |
 | 18 | `Checkpoint` | `checkpoint_lsn: u64`, `next_txn_id: u64`, `next_commit_ts: u64`, `committed_head: u64`, `cdc_flushed_commit_ts: u64`, `committed_count: u32`, `[(txn_id: u64, commit_ts: u64); committed_count]`, `aborted_count: u32`, `[txn_id: u64; aborted_count]` |
 | 19 | `TruncateTable` | `table_id: u32`, `catalog_image_len: u32`, catalog image (with fresh empty root pages and `next_row_id = 1`), and a retired-page list (`page_encoding: u8`, `0` = list, `1` = bitmap) of retired pre-truncate table, overflow, and index pages |
+| 20 | `TreeUnlink` | `table_id: u32`, `page_count: u32` (at least 2), then `(page_id: u32, image_len: u32, image)` for each changed page, and a retired-page list of the empty leaves and internal pages that left the tree |
 
 Catalog, WAL and CDC type descriptors use two bytes for a list, `[9 + depth, scalar_tag]`. WAL row values and catalog defaults use the tagged `Value` format. A list value starts with that descriptor, followed by a little-endian `u32` element count and recursively tagged values including `0` for NULL. Page images retain the packed slot payload in section 3.7.
 
-Records 6, 8, 12, and 19 share one **retired-page list** encoding (`encode_drop_page_list` /
+Records 6, 8, 12, 19, and 20 share one **retired-page list** encoding (`encode_drop_page_list` /
 `decode_drop_page_list` in [`wal/record.rs`](../src/wal/record.rs)). A leading `page_encoding: u8`
 selects between two shapes:
 

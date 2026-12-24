@@ -16,6 +16,8 @@ use std::time::{Duration, Instant};
 
 use crate::error::{Error, Result};
 use crate::private_fs;
+#[cfg(test)]
+use crate::storage::disk::IoEvent;
 use crate::types::{Lsn, PageId, TxnId};
 use crate::wal::record::{
     WAL_FRAME_HEADER_SIZE, WalFrame, WalRecord, decode_wal_frame_body, decode_wal_frame_header,
@@ -133,6 +135,8 @@ pub struct WalManager {
     dir_sync_pending: AtomicBool,
     records_appended: AtomicU64,
     bytes_written: AtomicU64,
+    /// `bytes_written` when the last sync began.
+    bytes_synced: AtomicU64,
     write_flushes: AtomicU64,
     sync_epochs: AtomicU64,
     sync_epoch_errors: AtomicU64,
@@ -146,6 +150,8 @@ pub struct WalManager {
     pub(crate) test_write_hook: Mutex<Option<SyncHook>>,
     #[cfg(test)]
     pub(crate) test_sync_hook: Mutex<Option<SyncHook>>,
+    #[cfg(test)]
+    pub(crate) test_observer: Mutex<Option<crate::storage::disk::IoObserver>>,
     #[cfg(test)]
     test_directory_sync_hook: Mutex<Option<SyncHook>>,
 }
@@ -251,6 +257,7 @@ impl WalManager {
             dir_sync_pending: AtomicBool::new(false),
             records_appended: AtomicU64::new(0),
             bytes_written: AtomicU64::new(0),
+            bytes_synced: AtomicU64::new(0),
             write_flushes: AtomicU64::new(0),
             sync_epochs: AtomicU64::new(0),
             sync_epoch_errors: AtomicU64::new(0),
@@ -264,6 +271,8 @@ impl WalManager {
             test_write_hook: Mutex::new(None),
             #[cfg(test)]
             test_sync_hook: Mutex::new(None),
+            #[cfg(test)]
+            test_observer: Mutex::new(None),
             #[cfg(test)]
             test_directory_sync_hook: Mutex::new(None),
         })
@@ -672,6 +681,11 @@ impl WalManager {
                 }
             }
             file_state.file.sync_data()?;
+            #[cfg(test)]
+            self.observe(IoEvent::LogSynced);
+            // Nobody else writes while this holds the file.
+            let written = self.bytes_written.load(Ordering::Relaxed);
+            self.bytes_synced.fetch_max(written, Ordering::Relaxed);
             let synced = file_state.written_lsn;
             let commits = file_state.written_unsynced_commits;
             file_state.synced_lsn = synced;
@@ -787,7 +801,15 @@ impl WalManager {
                 hook()?;
             }
         }
-        file.write_all(buf)
+        file.write_all(buf)?;
+        #[cfg(test)]
+        self.observe(IoEvent::LogWritten);
+        Ok(())
+    }
+
+    #[cfg(test)]
+    fn observe(&self, event: IoEvent) {
+        crate::storage::disk::observe(&self.test_observer, event);
     }
 
     /// Force flush and fsync of all currently buffered WAL records.
@@ -798,6 +820,30 @@ impl WalManager {
             return Ok(target);
         }
         Ok(Lsn::ZERO)
+    }
+
+    /// Make the log durable up to now without keeping others from writing to it meanwhile. Records
+    /// written since the last sync can take long, and a sync in [`Self::flush_sync`] blocks even
+    /// commits that do not wait for theirs.
+    ///
+    /// `durable_lsn` stays as it is, so whoever needs it syncs again, which is then short. That
+    /// also makes it harmless if a checkpoint replaces the file meanwhile. The file is opened once
+    /// more for this, because the kernel reports a failed sync once for each time that a file was
+    /// opened. The other syncs still have to see it.
+    pub(crate) fn sync_without_blocking(&self) -> Result<()> {
+        self.flush_write_only(self.current_lsn())?;
+        let written = self.bytes_written.load(Ordering::Relaxed);
+        File::open(&self.path)?.sync_data()?;
+        #[cfg(test)]
+        self.observe(IoEvent::LogSynced);
+        self.bytes_synced.fetch_max(written, Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// About how much a sync would have to write to disk now.
+    pub(crate) fn unsynced_bytes(&self) -> u64 {
+        let written = self.bytes_written.load(Ordering::Relaxed);
+        written.saturating_sub(self.bytes_synced.load(Ordering::Relaxed))
     }
 
     /// Stream the valid frames of `wal.log` one at a time. See [`WalFrameIter`].
@@ -828,11 +874,14 @@ impl WalManager {
     }
 
     /// Atomically replace the fully flushed WAL with the checkpoint and its meta page backup.
+    ///
+    /// Also returns the old file. Closing it gives its space back to the file system, which takes
+    /// long for a large one, so the caller should let commits go on first.
     pub(crate) fn reset_with_checkpoint(
         &self,
         checkpoint_record: WalRecord,
         meta_image: Vec<u8>,
-    ) -> Result<Lsn> {
+    ) -> Result<(Lsn, File)> {
         let mut file_state = self.io_file.lock().unwrap();
         let mut app = self.append_buf.lock().unwrap();
         if !app.pending.is_empty() || !self.is_durable(Lsn(file_state.written_lsn)) {
@@ -891,7 +940,9 @@ impl WalManager {
             let _ = std::fs::remove_file(&temp_path);
             return Err(err.into());
         }
-        file_state.file = replacement;
+        #[cfg(test)]
+        self.observe(IoEvent::LogReplaced);
+        let old = std::mem::replace(&mut file_state.file, replacement);
         file_state.pending_dir_sync = Some(directory);
         self.records_appended.fetch_add(2, Ordering::Relaxed);
         self.bytes_written
@@ -904,7 +955,7 @@ impl WalManager {
         self.flushed_lsn.fetch_max(meta_lsn.0, Ordering::Release);
         drop(app);
         self.publish_durable_lsn(&mut file_state)?;
-        Ok(lsn)
+        Ok((lsn, old))
     }
 
     /// Read WAL file frames from a path without modifying it (used by `pax-inspect`).

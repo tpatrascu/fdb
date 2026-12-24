@@ -332,7 +332,7 @@ Append-only, CRC32C-checksummed CDC log file (`SEGMENT_MAGIC = b"FDBC"`, `SEGMEN
 - **Docs:** [CDC.md](CDC.md), [STORAGE_FORMAT.md](STORAGE_FORMAT.md)
 
 ### SMO (Structure Modification Operation)
-Any B+ tree mutation that alters page structure, sibling links, or parent routing—specifically `PaxLeaf` compaction, leaf splits, internal-node splits, and secondary-index splits or page collection. SMOs run under `TableHandle::smo_lock.write()` (or `IndexHandle::smo_lock.write()`), increment `TableHandle::smo_epoch` so chunked `PaxRangeCursor`s detect structural changes in $O(1)$, and log atomic `WalRecord::LeafCompaction`, `TreeSplit`, or `IndexTreeSplit` records.
+Any B+ tree mutation that alters page structure, sibling links, or parent routing—specifically `PaxLeaf` compaction, leaf splits, internal-node splits, unlinking of empty leaves, and secondary-index splits or page collection. SMOs run under `TableHandle::smo_lock.write()` (or `IndexHandle::smo_lock.write()`), increment `TableHandle::smo_epoch` so chunked `PaxRangeCursor`s detect structural changes in $O(1)$, and log atomic `WalRecord::LeafCompaction`, `TreeSplit`, `TreeUnlink`, or `IndexTreeSplit` records.
 - **Code:** [src/btree/mod.rs](../src/btree/mod.rs) (`TableHandle::smo_lock`, `smo_epoch`), [src/index/mod.rs](../src/index/mod.rs) (`IndexHandle::smo_lock`)
 - **Docs:** [ARCHITECTURE.md](ARCHITECTURE.md), [INDEXES.md](INDEXES.md)
 
@@ -375,8 +375,8 @@ Monotonically allocated `u64` transaction identifier (`TxnId(0)` is `TxnId::NONE
 ## V
 
 ### Vacuum (`VacuumStats`)
-Table maintenance pass (`Database::vacuum`, `Database::vacuum_all`, or SQL `VACUUM [<table>]`) that scans a table's `PaxLeaf` pages to reclaim dead MVCC slots whose creator aborted or whose deletion committed before `oldest_active_read_ts()`, clears aborted `xmax` markers, compacts fragmented leaf heaps and frees abandoned overflow chains, stamps `xmin_committed_hint` bits, and prunes stale secondary-index entries under `index_maintenance_lock.write()`. Reports work done in `VacuumStats`.
-- **Code:** [src/btree/mod.rs](../src/btree/mod.rs) (`VacuumStats`), [src/db/mod.rs](../src/db/mod.rs) (`Database::vacuum`, `Database::vacuum_all`), [src/mvcc/txn.rs](../src/mvcc/txn.rs) (`VacuumLeafPlan`)
+Table maintenance pass (`Database::vacuum`, `Database::vacuum_all`, or SQL `VACUUM [<table>]`) that scans a table's `PaxLeaf` pages to reclaim dead MVCC slots whose creator aborted or whose deletion committed before `oldest_active_read_ts()`, clears aborted `xmax` markers, compacts fragmented leaf heaps and frees abandoned overflow chains, stamps `xmin_committed_hint` bits, frees empty leaves, and prunes stale secondary-index entries under `index_maintenance_lock.write()`. It works in small batches, and `Database::vacuum_step` lets the host decide when to go on. Reports work done in `VacuumStats`.
+- **Code:** [src/btree/mod.rs](../src/btree/mod.rs) (`VacuumStats`), [src/db/checkpoint.rs](../src/db/checkpoint.rs) (`Database::vacuum`, `Database::vacuum_step`, `Database::vacuum_all`), [src/mvcc/txn.rs](../src/mvcc/txn.rs) (`VacuumLeafPlan`)
 - **Docs:** [OPERATIONS.md](OPERATIONS.md), [TRANSACTIONS.md](TRANSACTIONS.md)
 
 ### `VarSlot`

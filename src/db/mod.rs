@@ -14,10 +14,11 @@ use std::time::{Duration, Instant};
 use arrow_array::RecordBatch;
 
 use crate::btree::{
-    TableHandle, TableMorselPlan, UniqueCheckOutcome, VacuumStats, check_row_unique_conflict,
-    collapse_tree, collect_leaves_in_range, collect_table_pages, delete_row, init_empty_table_root,
-    insert_row, point_get, point_get_with_sweeper, row_has_live_key, split_table_morsels,
-    sweep_table_hints, undo_rows, update_row, vacuum_table_with_sweeper,
+    LeafVacuum, TableHandle, TableMorselPlan, UniqueCheckOutcome, VacuumStats,
+    check_row_unique_conflict, collapse_tree, collect_leaves_in_range, collect_table_pages,
+    delete_row, init_empty_table_root, insert_row, let_others_in, point_get,
+    point_get_with_sweeper, row_has_live_key, split_table_morsels, sweep_table_hints, undo_rows,
+    update_row, vacuum_leaves, vacuum_table_with_sweeper,
 };
 use crate::cdc::codec::{encode_cdc_entry, frame_table_bytes, pack_frame_entries};
 use crate::cdc::log::CdcAppendTicket;
@@ -50,10 +51,9 @@ use crate::index::key::{
     encode_row_key_prefix, row_key_has_null, strip_row_id,
 };
 use crate::index::{
-    IndexHandle, IndexRangeCursor, begin_index_build, collect_index_leaf_pages,
-    collect_index_pages, estimate_prefix_ndv, estimate_range_entries, index_delete,
-    index_delete_all, index_insert, index_lookup_prefix, index_scan_range, init_empty_index_root,
-    prune_index_entries, snapshot_index_leaf_entries,
+    IndexHandle, IndexRangeCursor, begin_index_build, collect_index_pages, estimate_prefix_ndv,
+    estimate_range_entries, index_delete, index_delete_all, index_insert, index_lookup_prefix,
+    index_scan_range, init_empty_index_root, prune_index_entries,
 };
 use crate::ingest::IngestConfig;
 use crate::ingest::follow::Attachments;
@@ -1307,6 +1307,8 @@ pub(crate) use txn::TxnOps;
 use txn::TxnState;
 pub use txn::{OwnedTransaction, Transaction};
 mod checkpoint;
+pub(crate) use checkpoint::VacuumPosition;
+pub use checkpoint::VacuumStep;
 mod subscriptions;
 use crate::sql::ir::inline::inline_single_view_scan;
 #[cfg(test)]

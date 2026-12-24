@@ -3,11 +3,14 @@
 //! Concurrency protocol:
 //! - Optimistic latch coupling: reads and non-splitting writes acquire `smo_lock.read()` +
 //!   page-level `RwLock` latches, allowing concurrent readers/writers across distinct leaves.
-//! - Structural modifications (compaction, leaf split, internal node split) acquire
-//!   `smo_lock.write()`, completely eliminating B+ tree latch deadlocks.
+//! - Structural modifications (compaction, leaf split, internal node split, unlinking empty leaves)
+//!   acquire `smo_lock.write()`, completely eliminating B+ tree latch deadlocks.
+//! - A page ID is only valid while `smo_lock` is held, or until `smo_epoch` changes. Afterwards the
+//!   page may be free or belong to another object. Remember a `RowId` instead and descend again.
 //!
 //! Lock order, outermost first (never acquire these in any other order):
-//! `Database::checkpoint_gate` -> [`TableHandle::index_maintenance_lock`] ->
+//! `TableHandle::vacuum_position` -> `Database::checkpoint_gate` ->
+//! [`TableHandle::index_maintenance_lock`] ->
 //! [`TableHandle::unique_lock`] -> `TableHandle::smo_lock` -> `IndexHandle::smo_lock` ->
 //! page latches.
 //!
@@ -25,7 +28,9 @@ use std::collections::HashSet;
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Mutex, RwLock};
+use std::time::{Duration, Instant};
 
+use crate::db::VacuumPosition;
 use crate::error::{Error, Result};
 use crate::exec::stop;
 use crate::index::key::encode_key_prefix;
@@ -79,6 +84,8 @@ pub struct TableHandle {
     /// Fixed-point average live rows per leaf plus one. Zero indicates no observation.
     est_rows_per_leaf: AtomicU64,
     structure_failed: AtomicBool,
+    /// Where `Database::vacuum_step` goes on. Taken before `Database::checkpoint_gate`.
+    pub(crate) vacuum_position: Mutex<VacuumPosition>,
     #[cfg(test)]
     pub(crate) test_split_snapshot_hook: Mutex<Option<SplitSnapshotHook>>,
 }
@@ -114,6 +121,7 @@ impl TableHandle {
             smo_epoch: AtomicU64::new(0),
             est_rows_per_leaf: AtomicU64::new(0),
             structure_failed: AtomicBool::new(false),
+            vacuum_position: Mutex::default(),
             #[cfg(test)]
             test_split_snapshot_hook: Mutex::new(None),
         }
@@ -252,6 +260,8 @@ pub struct VacuumStats {
     pub slots_reclaimed: usize,
     pub pages_compacted: usize,
     pub overflow_chains_freed: usize,
+    /// Pages of the table's tree that were empty and can be used again, for any table or index.
+    pub pages_freed: usize,
     pub index_entries_reclaimed: usize,
     pub pages_hinted: usize,
     pub hints_stamped: usize,
@@ -1473,8 +1483,45 @@ pub(crate) fn undo_rows(
     Ok(undone)
 }
 
-/// Vacuum all dead MVCC versions below `gc_horizon`, reclaim overflow chains, compact
-/// fragmented or older-schema-version PAX leaf pages, and stamp committed `xmin` hint bits.
+/// The most leaves that [`vacuum_leaves`] cleans at a time.
+pub(crate) const VACUUM_BATCH_LEAVES: usize = 16;
+/// It also stops at the first leaf after this time, because writers wait for it.
+const VACUUM_BATCH_TIME: Duration = Duration::from_millis(1);
+
+/// How far a vacuum has got in the leaves of a table. It remembers a key and no page, because the
+/// tree changes between two batches.
+#[derive(Debug, Clone)]
+pub(crate) struct LeafVacuum {
+    /// Where to go on, `None` after the last leaf.
+    next: Option<RowId>,
+    leaves: u64,
+    live_rows: u64,
+}
+
+impl Default for LeafVacuum {
+    fn default() -> Self {
+        Self {
+            next: Some(RowId(0)),
+            leaves: 0,
+            live_rows: 0,
+        }
+    }
+}
+
+impl LeafVacuum {
+    pub(crate) fn is_done(&self) -> bool {
+        self.next.is_none()
+    }
+}
+
+/// Give threads that wait for a lock the chance to take it before this one takes it again. Waking
+/// up takes them longer than a `yield_now` here, so they would lose the race for many batches.
+pub(crate) fn let_others_in() {
+    std::thread::sleep(Duration::from_micros(50));
+}
+
+/// Vacuum all dead MVCC versions, reclaim overflow chains, compact fragmented or
+/// older-schema-version PAX leaf pages, free empty ones, and stamp committed `xmin` hint bits.
 pub fn vacuum_table(
     bp: &BufferPool,
     txn_mgr: &TxnManager,
@@ -1489,118 +1536,381 @@ pub(crate) fn vacuum_table_with_sweeper(
     table: &TableHandle,
     hint_sweeper: Option<&HintSweeper>,
 ) -> Result<VacuumStats> {
-    let _smo = table.smo_lock.write().unwrap();
-    let schema = table.schema_snapshot();
-    let gc_horizon = txn_mgr.oldest_active_read_ts();
-
-    let (mut cur, _) = descend_to_leaf(bp, table, RowId(0))?;
     let mut stats = VacuumStats::default();
-    let mut estimated_live_rows = 0u64;
+    let mut progress = LeafVacuum::default();
+    loop {
+        vacuum_leaves(
+            bp,
+            txn_mgr,
+            table,
+            hint_sweeper,
+            VACUUM_BATCH_LEAVES,
+            &mut progress,
+            &mut stats,
+        )?;
+        if progress.is_done() {
+            return Ok(stats);
+        }
+        let_others_in();
+    }
+}
 
-    while !cur.is_none() {
-        stop::check()?;
-        stats.pages_scanned += 1;
-        let mut guard = bp.fetch_write(cur)?;
-        let next_leaf = PaxLeafRef::new(&guard)?.next_leaf();
+/// An empty leaf and the keys that it is responsible for, `min..max`.
+#[derive(Clone, Copy)]
+struct EmptyLeaf {
+    page: PageId,
+    min: RowId,
+    max: RowId,
+}
 
-        let vplan = txn_mgr.classify_vacuum_slots(&PaxLeafRef::new(&guard)?, gc_horizon);
-        let reclaimed = vplan.dead_slots.len();
-        let aborted_xmax_cleared = vplan.aborted_xmax_slots.len();
-        let mut freed_ovfs = Vec::new();
-        let (dead_bytes, widen) = {
-            let r = PaxLeafRef::new(&guard)?;
-            (r.heap_dead_bytes(), can_widen(&r, table, &schema)?)
-        };
-
-        if reclaimed > 0 || aborted_xmax_cleared > 0 || dead_bytes >= bp.page_size() / 8 || widen {
-            // Stage reclamation and hints; errors must leave the live frame untouched.
-            let mut staged = PageBuf::from_bytes(&guard);
-            staged.with_mut(|b| -> Result<()> {
-                let mut leaf = PaxLeafMut::open(b)?;
-                for slot in vplan.dead_slots {
-                    leaf.clear_slot(&schema, slot, &mut freed_ovfs)?;
-                }
-                for slot in vplan.aborted_xmax_slots {
-                    leaf.clear_xmax(slot);
-                }
-                Ok(())
-            })?;
-            let hint_plan = txn_mgr.plan_hint_stamps_exact(&PaxLeafRef::new(&staged)?);
-            if hint_plan.needs_update {
-                staged.with_mut(|b| -> Result<()> {
-                    let mut leaf = PaxLeafMut::open(b)?;
-                    if hint_plan.slots_hinted > 0 {
-                        leaf.apply_xmin_hints(&hint_plan.hint_words, hint_plan.max_commit_ts);
-                    } else {
-                        leaf.bump_max_commit_ts(hint_plan.max_commit_ts);
-                    }
-                    Ok(())
-                })?;
+/// Vacuum the next few leaves, at most `max_leaves`, and free the empty ones. The caller keeps
+/// checkpoints out: one between unlinking a leaf and freeing it would lose the page.
+pub(crate) fn vacuum_leaves(
+    bp: &BufferPool,
+    txn_mgr: &TxnManager,
+    table: &TableHandle,
+    hint_sweeper: Option<&HintSweeper>,
+    max_leaves: usize,
+    progress: &mut LeafVacuum,
+    stats: &mut VacuumStats,
+) -> Result<()> {
+    let Some(from) = progress.next else {
+        return Ok(());
+    };
+    let before = *stats;
+    let mut unlinked = Unlinked::default();
+    let result = {
+        let _smo = table.smo_lock.write().unwrap();
+        let started = Instant::now();
+        let schema = table.schema_snapshot();
+        // Transactions may have ended since the last batch.
+        let gc_horizon = txn_mgr.oldest_active_read_ts();
+        let (mut cur, _) = descend_to_leaf(bp, table, from)?;
+        let mut empty = Vec::new();
+        for cleaned in 1.. {
+            stop::check()?;
+            let guard = vacuum_leaf(bp, txn_mgr, table, &schema, gc_horizon, cur, stats)?;
+            let leaf = PaxLeafRef::new(&guard)?;
+            progress.leaves += 1;
+            progress.live_rows += leaf.estimated_live_rows() as u64;
+            if leaf.occupied_count() == 0 {
+                empty.push(EmptyLeaf {
+                    page: cur,
+                    min: leaf.min_key(),
+                    max: leaf.max_key(),
+                });
             }
-            let mut compacted = PaxLeafRef::new(&staged)?.build_compacted(
-                &schema,
-                table.avg_varlen_budget,
-                true,
-                Lsn::ZERO,
-            )?;
-            if let Some(exact_max_commit_ts) = hint_plan.exact_max_commit_ts {
-                compacted.with_mut(|b| -> Result<()> {
-                    PaxLeafMut::open(b)?.set_max_commit_ts(exact_max_commit_ts);
-                    stamp_page_checksum(b);
-                    Ok(())
-                })?;
-            }
-            if hint_plan.needs_update {
-                stats.pages_hinted += 1;
-                stats.hints_stamped += hint_plan.slots_hinted;
-            }
-            publish_compacted_leaf(bp, &mut guard, table.table_id, cur, compacted, &freed_ovfs)?;
-            table.bump_smo_epoch();
-            stats.slots_reclaimed += reclaimed;
-            stats.overflow_chains_freed += freed_ovfs.len();
-            stats.pages_compacted += 1;
-        } else {
-            let hint_plan = txn_mgr.plan_hint_stamps(&PaxLeafRef::new(&guard)?);
-            if hint_plan.needs_update {
-                guard.with_mut(|b| -> Result<()> {
-                    PaxLeafMut::open(b)?
-                        .apply_xmin_hints(&hint_plan.hint_words, hint_plan.max_commit_ts);
-                    Ok(())
-                })?;
-                guard.bump_wal_lsn(hint_plan.max_commit_lsn);
-                stats.pages_hinted += 1;
-                stats.hints_stamped += hint_plan.slots_hinted;
+            cur = leaf.next_leaf();
+            progress.next = (!cur.is_none()).then(|| leaf.max_key());
+            if cur.is_none()
+                || cleaned >= max_leaves.min(VACUUM_BATCH_LEAVES)
+                || started.elapsed() >= VACUUM_BATCH_TIME
+            {
+                break;
             }
         }
-
-        estimated_live_rows += PaxLeafRef::new(&guard)?.estimated_live_rows() as u64;
-        cur = next_leaf;
+        let _shield = stop::shield();
+        unlink_empty_leaves(bp, table, &empty, &mut unlinked)
+    };
+    // Nobody can reach these pages anymore: every reader finds a leaf from the root, or from a
+    // neighbour that it knows only as long as `smo_epoch` stays the same. So others need not wait
+    // for the log and the disk. If this fails, the next recovery frees them, unless a
+    // checkpoint comes first. Then they stay unused.
+    let _shield = stop::shield();
+    if !unlinked.pages.is_empty() {
+        unlinked.pages.sort_unstable();
+        bp.sync_wal_up_to(unlinked.lsn)?;
+        bp.free_pages(&unlinked.pages, unlinked.lsn)?;
+        stats.pages_freed += unlinked.pages.len();
+        progress.leaves -= unlinked.leaves;
     }
+    result?;
 
-    if stats.pages_scanned > 0 {
-        table.record_leaf_occupancy(estimated_live_rows, stats.pages_scanned as u64);
+    if progress.is_done() {
+        table.record_leaf_occupancy(progress.live_rows, progress.leaves);
     }
     if let Some(sweeper) = hint_sweeper {
         sweeper.record_vacuum_stamps(
-            stats.pages_scanned as u64,
-            stats.pages_hinted as u64,
-            stats.hints_stamped as u64,
+            (stats.pages_scanned - before.pages_scanned) as u64,
+            (stats.pages_hinted - before.pages_hinted) as u64,
+            (stats.hints_stamped - before.hints_stamped) as u64,
         );
     }
+    Ok(())
+}
 
-    Ok(stats)
+/// Clean one leaf and return it. The caller holds `smo_lock` for writing.
+fn vacuum_leaf<'a>(
+    bp: &'a BufferPool,
+    txn_mgr: &TxnManager,
+    table: &TableHandle,
+    schema: &TableSchema,
+    gc_horizon: u64,
+    page_id: PageId,
+    stats: &mut VacuumStats,
+) -> Result<PageWriteGuard<'a>> {
+    stats.pages_scanned += 1;
+    let mut guard = bp.fetch_write(page_id)?;
+    let vplan = txn_mgr.classify_vacuum_slots(&PaxLeafRef::new(&guard)?, gc_horizon);
+    let reclaimed = vplan.dead_slots.len();
+    let aborted_xmax_cleared = vplan.aborted_xmax_slots.len();
+    let mut freed_ovfs = Vec::new();
+    let (dead_bytes, widen) = {
+        let r = PaxLeafRef::new(&guard)?;
+        (r.heap_dead_bytes(), can_widen(&r, table, schema)?)
+    };
+
+    if reclaimed > 0 || aborted_xmax_cleared > 0 || dead_bytes >= bp.page_size() / 8 || widen {
+        // Stage reclamation and hints; errors must leave the live frame untouched.
+        let mut staged = PageBuf::from_bytes(&guard);
+        staged.with_mut(|b| -> Result<()> {
+            let mut leaf = PaxLeafMut::open(b)?;
+            for slot in vplan.dead_slots {
+                leaf.clear_slot(schema, slot, &mut freed_ovfs)?;
+            }
+            for slot in vplan.aborted_xmax_slots {
+                leaf.clear_xmax(slot);
+            }
+            Ok(())
+        })?;
+        let hint_plan = txn_mgr.plan_hint_stamps_exact(&PaxLeafRef::new(&staged)?);
+        if hint_plan.needs_update {
+            staged.with_mut(|b| -> Result<()> {
+                let mut leaf = PaxLeafMut::open(b)?;
+                if hint_plan.slots_hinted > 0 {
+                    leaf.apply_xmin_hints(&hint_plan.hint_words, hint_plan.max_commit_ts);
+                } else {
+                    leaf.bump_max_commit_ts(hint_plan.max_commit_ts);
+                }
+                Ok(())
+            })?;
+        }
+        let mut compacted = PaxLeafRef::new(&staged)?.build_compacted(
+            schema,
+            table.avg_varlen_budget,
+            true,
+            Lsn::ZERO,
+        )?;
+        if let Some(exact_max_commit_ts) = hint_plan.exact_max_commit_ts {
+            compacted.with_mut(|b| -> Result<()> {
+                PaxLeafMut::open(b)?.set_max_commit_ts(exact_max_commit_ts);
+                stamp_page_checksum(b);
+                Ok(())
+            })?;
+        }
+        if hint_plan.needs_update {
+            stats.pages_hinted += 1;
+            stats.hints_stamped += hint_plan.slots_hinted;
+        }
+        publish_compacted_leaf(
+            bp,
+            &mut guard,
+            table.table_id,
+            page_id,
+            compacted,
+            &freed_ovfs,
+        )?;
+        table.bump_smo_epoch();
+        stats.slots_reclaimed += reclaimed;
+        stats.overflow_chains_freed += freed_ovfs.len();
+        stats.pages_compacted += 1;
+    } else {
+        let hint_plan = txn_mgr.plan_hint_stamps(&PaxLeafRef::new(&guard)?);
+        if hint_plan.needs_update {
+            guard.with_mut(|b| -> Result<()> {
+                PaxLeafMut::open(b)?
+                    .apply_xmin_hints(&hint_plan.hint_words, hint_plan.max_commit_ts);
+                Ok(())
+            })?;
+            guard.bump_wal_lsn(hint_plan.max_commit_lsn);
+            stats.pages_hinted += 1;
+            stats.hints_stamped += hint_plan.slots_hinted;
+        }
+    }
+    Ok(guard)
+}
+
+/// Pages that no longer belong to a tree and are not free yet.
+#[derive(Default)]
+struct Unlinked {
+    pages: Vec<PageId>,
+    /// How many of them are leaves.
+    leaves: u64,
+    /// The last record that names some of them.
+    lsn: Lsn,
+}
+
+/// Take `empty` leaves out of the tree, except those that have to stay. They are in key order.
+/// The caller holds `smo_lock` for writing, so they are still empty.
+fn unlink_empty_leaves(
+    bp: &BufferPool,
+    table: &TableHandle,
+    mut empty: &[EmptyLeaf],
+    unlinked: &mut Unlinked,
+) -> Result<()> {
+    // The leaf for new rows would only be needed again. It is also the last one, whose lower
+    // fence keeps `find_max_row_id_in_tree` from handing out the IDs of deleted rows once more.
+    let new_rows = table.next_row_id.load(Ordering::Acquire);
+    while let Some(first) = empty.first()
+        && first.max.0 <= new_rows
+    {
+        let run = 1 + empty
+            .windows(2)
+            .take_while(|pair| pair[1].min == pair[0].max && pair[1].max.0 <= new_rows)
+            .count();
+        let done = unlink_run(bp, table, &empty[..run], unlinked)?;
+        // The first child of a node has to stay, but not those after it.
+        empty = &empty[done.max(1)..];
+    }
+    Ok(())
+}
+
+/// Unlink as many of the adjacent leaves `run` as one parent has, and return their number. The leaf
+/// before them takes over their keys. So the first child of a node stays, unless it is the only
+/// one. Then the node goes too, and so on upwards.
+fn unlink_run(
+    bp: &BufferPool,
+    table: &TableHandle,
+    run: &[EmptyLeaf],
+    unlinked: &mut Unlinked,
+) -> Result<usize> {
+    let corrupt = |page_id, reason: &str| Error::CorruptPage {
+        page_id,
+        reason: reason.into(),
+    };
+    let first = run[0];
+    let (leaf, mut path) = descend_to_leaf(bp, table, first.min)?;
+    if leaf != first.page {
+        return Err(corrupt(leaf, "an empty leaf is not where its keys are"));
+    }
+    let mut retired = vec![leaf];
+    let (node_id, entry, count, before) = loop {
+        let Some(node_id) = path.pop() else {
+            return Ok(0);
+        };
+        let guard = bp.fetch_read(node_id)?;
+        let node = BTreeInternalRef::new(&guard)?;
+        let entries = node.entries();
+        if entries.is_empty() {
+            retired.push(node_id);
+            continue;
+        }
+        let Some(entry) = entries
+            .partition_point(|e| e.key <= first.min.0)
+            .checked_sub(1)
+        else {
+            return Ok(0);
+        };
+        if entries[entry].key != first.min.0 || entries[entry].child != retired.last().unwrap().0 {
+            return Err(corrupt(node_id, "a separator does not match its child"));
+        }
+        let count = if retired.len() > 1 {
+            1
+        } else {
+            let children = entries[entry..].iter().map(|e| PageId(e.child));
+            let count = (children.zip(run))
+                .take_while(|(child, leaf)| *child == leaf.page)
+                .count();
+            retired.extend(run[1..count].iter().map(|leaf| leaf.page));
+            count
+        };
+        let before = match entry {
+            0 => node.leftmost_child(),
+            _ => PageId(entries[entry - 1].child),
+        };
+        break (node_id, entry, count, before);
+    };
+    let last = run[count - 1];
+
+    let mut pages = Vec::new();
+    let mut parent = PageBuf::from_bytes(&bp.fetch_read(node_id)?);
+    parent.with_mut(|buf| -> Result<()> {
+        BTreeInternalMut::open(buf)?.remove_entries(entry, count);
+        Ok(())
+    })?;
+    pages.push((node_id, parent));
+
+    // Everything on the right edge below `before` now reaches up to the end of the gap.
+    let mut left_id = before;
+    loop {
+        let guard = bp.fetch_read(left_id)?;
+        if PageHeader::read_from(&guard, Some(left_id))?.page_type == PageType::PaxLeaf {
+            break;
+        }
+        let next = BTreeInternalRef::new(&guard)?.find_child(RowId(u64::MAX));
+        let mut node = PageBuf::from_bytes(&guard);
+        node.with_mut(|buf| -> Result<()> {
+            BTreeInternalMut::open(buf)?.set_max_key(last.max);
+            Ok(())
+        })?;
+        pages.push((left_id, node));
+        left_id = next;
+    }
+
+    let right_id = PaxLeafRef::new(&bp.fetch_read(last.page)?)?.next_leaf();
+    if right_id.is_none() {
+        return Err(corrupt(last.page, "the last leaf must stay"));
+    }
+    // As in a split, the hint sweeper must not stamp these between the copy and its installation.
+    let mut left_guard = bp.fetch_write(left_id)?;
+    let mut right_guard = bp.fetch_write(right_id)?;
+    if PaxLeafRef::new(&left_guard)?.next_leaf() != first.page
+        || PaxLeafRef::new(&right_guard)?.prev_leaf() != last.page
+    {
+        return Err(corrupt(first.page, "an empty leaf is not linked"));
+    }
+    let mut left = PageBuf::from_bytes(&left_guard);
+    left.with_mut(|buf| -> Result<()> {
+        let mut leaf = PaxLeafMut::open(buf)?;
+        leaf.set_max_key(last.max);
+        leaf.set_next_leaf(right_id);
+        Ok(())
+    })?;
+    let mut right = PageBuf::from_bytes(&right_guard);
+    right.with_mut(|buf| -> Result<()> {
+        PaxLeafMut::open(buf)?.set_prev_leaf(left_id);
+        Ok(())
+    })?;
+    pages.extend([(left_id, left), (right_id, right)]);
+
+    retired.sort_unstable();
+    // Buffered, so that an error means that the record is not in the log, see
+    // `publish_compacted_leaf`.
+    let lsn = bp.append_wal_buffered(TxnId::NONE, || WalRecord::TreeUnlink {
+        table_id: table.table_id,
+        pages: pages.iter().map(|(id, buf)| (*id, buf.to_vec())).collect(),
+        retired: retired.clone(),
+    })?;
+    // Scans may remember the leaf after one that they have read.
+    table.bump_smo_epoch();
+    for (page_id, mut buf) in pages {
+        buf.with_mut(|bytes| {
+            PageHeader::write_lsn(bytes, lsn);
+            stamp_page_checksum(bytes);
+        });
+        if page_id == left_id {
+            left_guard.replace_buf(buf, lsn);
+        } else if page_id == right_id {
+            right_guard.replace_buf(buf, lsn);
+        } else if let Err(err) = bp.replace_page(page_id, buf, lsn) {
+            table.structure_failed.store(true, Ordering::Release);
+            return Err(err);
+        }
+    }
+    unlinked.pages.append(&mut retired);
+    unlinked.leaves += count as u64;
+    unlinked.lsn = lsn;
+    Ok(count)
 }
 
 /// Turn a tree whose remaining row versions fit in one page into a single leaf and free all other
 /// pages. Returns `false` if they do not fit, or if there is nothing to free.
 ///
-/// `RowId`s only grow, so the leaves that a vacuum emptied are never filled again. This gives them
-/// back. The new leaf takes the place of the root page, and one `LeafCompaction` record holds both
-/// its image and the retired pages, so the catalog does not change.
+/// A vacuum frees empty leaves, but does not merge those with a few rows left. The new leaf takes
+/// the place of the root page, and one `LeafCompaction` record holds both its image and the retired
+/// pages, so the catalog does not change.
 ///
-/// Only for tables without overflow values that no other code reads by remembered page IDs. That
-/// is true for system tables, but not for user tables: scans collect the IDs of leaves first and
-/// read them without `smo_lock`.
+/// Only for tables without overflow values. System tables have none.
 pub(crate) fn collapse_tree(bp: &BufferPool, table: &TableHandle) -> Result<bool> {
     let _smo = table.smo_lock.write().unwrap();
     table.ensure_structure_ready()?;

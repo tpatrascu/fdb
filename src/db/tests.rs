@@ -5,6 +5,7 @@ mod cdc_phase6d;
 mod crash_copy;
 mod in_memory_views;
 mod ingest_streams;
+mod maintenance;
 mod rights;
 mod subscriptions;
 mod unsynced_commits;

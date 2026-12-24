@@ -457,12 +457,14 @@ pub(crate) fn index_delete_all(
     Ok(())
 }
 
+#[derive(Debug, Clone)]
 enum IndexScanPosition {
     At(Vec<u8>),
     After(Vec<u8>),
 }
 
 /// Resumes from the current root using byte keys, including across splits and pruning.
+#[derive(Debug, Clone)]
 pub(crate) struct IndexRangeCursor {
     next: Option<IndexScanPosition>,
 }
@@ -700,48 +702,6 @@ pub fn index_lookup_prefix(
         Ok(true)
     })?;
     Ok(out)
-}
-
-/// Collect all entries on each leaf page (used by index vacuum without holding nested locks).
-pub(crate) fn collect_index_leaf_pages(
-    bp: &BufferPool,
-    index: &IndexHandle,
-) -> Result<Vec<PageId>> {
-    let _smo = index.smo_lock.read().unwrap();
-    let (mut cur, _) = descend_to_leaf(bp, index, &[])?;
-    let mut leaves = Vec::new();
-    let mut hops = 0usize;
-    while !cur.is_none() {
-        stop::check()?;
-        hops += 1;
-        if hops > 10_000_000 {
-            return Err(Error::CorruptPage {
-                page_id: cur,
-                reason: "cycle detected in secondary index leaf sibling chain".into(),
-            });
-        }
-        leaves.push(cur);
-        let guard = bp.fetch_read(cur)?;
-        let leaf = IndexLeafRef::new(&guard)?;
-        cur = leaf.next_leaf();
-    }
-    Ok(leaves)
-}
-
-/// Snapshot all raw entry keys on a single index leaf page.
-pub(crate) fn snapshot_index_leaf_entries(
-    bp: &BufferPool,
-    index: &IndexHandle,
-    leaf_id: PageId,
-) -> Result<Vec<Vec<u8>>> {
-    let _smo = index.smo_lock.read().unwrap();
-    let guard = bp.fetch_read(leaf_id)?;
-    let leaf = IndexLeafRef::new(&guard)?;
-    let mut entries = Vec::with_capacity(leaf.entry_count());
-    for i in 0..leaf.entry_count() {
-        entries.push(leaf.key_at(i).to_vec());
-    }
-    Ok(entries)
 }
 
 /// Delete dead entries from `index` and compact any leaf page whose `dead_bytes >= page_size / 8`.

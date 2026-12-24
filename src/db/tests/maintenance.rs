@@ -1,0 +1,768 @@
+//! `VACUUM` in steps, freeing empty leaves, and checkpoints that let commits go on.
+
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
+use std::sync::mpsc;
+
+use arrow_array::cast::AsArray;
+use arrow_array::types::{Int64Type, UInt64Type};
+
+use super::crash_copy::{copy_all_but_log, crash_copy};
+use super::*;
+use crate::storage::disk::IoEvent;
+use crate::{CancelToken, PaxRangeCursor, SqlSession};
+
+/// The rows of a table by `RowId`.
+type Rows = BTreeMap<u64, (i64, String)>;
+
+struct Rng(u64);
+
+impl Rng {
+    fn below(&mut self, n: u64) -> u64 {
+        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        (z ^ (z >> 31)) % n
+    }
+}
+
+fn config(sync_on_commit: bool) -> DbConfig {
+    let mut config = DbConfig {
+        page_size: 8192,
+        sync_on_commit,
+        ..DbConfig::default()
+    };
+    config.hint_sweeper.enabled = false;
+    config
+}
+
+struct Fixture {
+    dir: PathBuf,
+    db: Arc<Database>,
+}
+
+impl Fixture {
+    fn new(name: &str) -> Self {
+        Self::with(name, config(false))
+    }
+
+    fn with(name: &str, config: DbConfig) -> Self {
+        let dir = stage3_test_dir(&format!("maintenance_{name}"));
+        let db = Arc::new(Database::open(&dir, config).unwrap());
+        Self { dir, db }
+    }
+
+    /// A table with an index on its first column.
+    fn table(&self, name: &str) -> TableId {
+        let id = (self.db)
+            .create_table(
+                name,
+                vec![
+                    ColumnDef::new("k", DataType::Int64, false),
+                    ColumnDef::new("v", DataType::VarChar, false),
+                ],
+            )
+            .unwrap();
+        self.db
+            .create_index(format!("{name}_k"), id, vec![0], false)
+            .unwrap();
+        id
+    }
+
+    fn insert(&self, table: TableId, rows: &mut Rows, count: i64, width: usize) {
+        let mut txn = self.db.begin_txn();
+        for k in 0..count {
+            let v = format!("{k:0width$}");
+            let values = vec![Value::Int64(k), Value::VarChar(v.clone())];
+            let id = txn.insert(table, values).unwrap();
+            assert!(rows.insert(id.0, (k, v)).is_none(), "{id:?} was used twice");
+        }
+        txn.commit().unwrap();
+    }
+
+    fn delete(&self, table: TableId, rows: &mut Rows, mut which: impl FnMut(u64) -> bool) {
+        let mut txn = self.db.begin_txn();
+        rows.retain(|&id, _| {
+            let delete = which(id);
+            if delete {
+                assert!(txn.delete(table, RowId(id)).unwrap());
+            }
+            !delete
+        });
+        txn.commit().unwrap();
+    }
+
+    fn close(self) {
+        drop(self.db);
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn read(db: &Database, table: TableId) -> Rows {
+    let handle = db.get_table_handle(table).unwrap();
+    let txn = db.begin_txn();
+    let mut cursor = PaxRangeCursor::new(
+        &db.bp,
+        &db.txn_mgr,
+        &handle,
+        RowId(0)..RowId(u64::MAX),
+        None,
+        true,
+        &txn.inner.snapshot,
+        PaxScanConfig::default(),
+    );
+    let mut rows = Rows::new();
+    while let Some(batch) = cursor.next_batch().unwrap() {
+        add_batch(&batch, &mut rows);
+    }
+    rows
+}
+
+fn add_batch(batch: &RecordBatch, rows: &mut Rows) {
+    let ids = batch.column(0).as_primitive::<UInt64Type>();
+    let keys = batch.column(1).as_primitive::<Int64Type>();
+    for i in 0..batch.num_rows() {
+        let row = (
+            keys.value(i),
+            batch.column(2).as_string_view().value(i).into(),
+        );
+        assert!(rows.insert(ids.value(i), row).is_none(), "a row came twice");
+    }
+}
+
+/// Leaves of the tree below `page`, whose keys are `min..max`, in order.
+fn walk(db: &Database, page: PageId, min: u64, max: u64, leaves: &mut Vec<PageId>) {
+    let guard = db.bp.fetch_read(page).unwrap();
+    if let Ok(node) = BTreeInternalRef::new(&guard) {
+        assert_eq!((node.min_key().0, node.max_key().0), (min, max), "{page:?}");
+        let mut children = vec![(min, node.leftmost_child())];
+        children.extend(node.entries().iter().map(|e| (e.key, PageId(e.child))));
+        for (i, &(from, child)) in children.iter().enumerate() {
+            let to = children.get(i + 1).map_or(max, |next| next.0);
+            assert!(from < to, "{page:?}");
+            walk(db, child, from, to, leaves);
+        }
+    } else {
+        let leaf = PaxLeafRef::new(&guard).unwrap();
+        assert_eq!((leaf.min_key().0, leaf.max_key().0), (min, max), "{page:?}");
+        assert_eq!(leaf.prev_leaf(), *leaves.last().unwrap_or(&PageId::NONE));
+        for slot in (0..leaf.slot_capacity()).filter(|&slot| leaf.is_occupied(slot)) {
+            assert!((min..max).contains(&leaf.row_ids()[slot]));
+        }
+        leaves.push(page);
+    }
+}
+
+/// Check all trees and that no page is used twice. Returns the leaves of each table, and how many
+/// pages are neither used nor free.
+fn check_pages(db: &Database) -> (Vec<Vec<PageId>>, usize) {
+    let tables: Vec<_> = {
+        let catalog = db.catalog.read().unwrap();
+        catalog.tables_by_id.values().cloned().collect()
+    };
+    let mut used = HashSet::from([PageId::META, PageId::CATALOG]);
+    let mut all = Vec::new();
+    for table in tables {
+        let mut leaves = Vec::new();
+        walk(db, table.root_page(), 0, u64::MAX, &mut leaves);
+        for (i, &leaf) in leaves.iter().enumerate() {
+            let guard = db.bp.fetch_read(leaf).unwrap();
+            let next = PaxLeafRef::new(&guard).unwrap().next_leaf();
+            assert_eq!(next, *leaves.get(i + 1).unwrap_or(&PageId::NONE));
+        }
+        all.push(leaves);
+        let mut pages = collect_table_pages(&db.bp, &table).unwrap();
+        for index in db.table_index_handles(table.table_id) {
+            pages.extend(collect_index_pages(&db.bp, &index).unwrap());
+        }
+        for page in pages {
+            assert!(used.insert(page), "{page:?} is used twice");
+        }
+    }
+    let (next_page, mut free) = db.disk.alloc_state();
+    while !free.is_none() {
+        assert!(used.insert(free), "{free:?} is free and used");
+        free = crate::page::read_free_page_next(&db.disk.read_page(free).unwrap());
+    }
+    (all, next_page as usize - used.len())
+}
+
+fn check_index(db: &Database, table: TableId, rows: &Rows) {
+    let index = db.table_index_handles(table)[0].index_id();
+    let txn = db.begin_txn();
+    let mut by_key = BTreeMap::<i64, Vec<RowId>>::new();
+    for (&id, (k, _)) in rows {
+        by_key.entry(*k).or_default().push(RowId(id));
+    }
+    for (k, ids) in by_key {
+        // It may also find rows that were deleted since.
+        let found = txn.index_get(index, &[Value::Int64(k)]).unwrap();
+        let missing: Vec<_> = ids.iter().filter(|id| !found.contains(id)).collect();
+        assert!(missing.is_empty(), "key {k}: {missing:?}");
+    }
+}
+
+/// What the disk has at some moment.
+struct Moment {
+    data: Arc<Vec<u8>>,
+    log: Arc<Vec<u8>>,
+    /// Commits that had returned.
+    commits: usize,
+    event: IoEvent,
+}
+
+/// Vacuum, checkpoint and write, and crash after every write and every sync. Each file either has
+/// all that was written to it or only what was synced.
+#[test]
+fn a_crash_at_any_moment_of_maintenance_loses_no_row_and_no_page() {
+    let fx = Fixture::with("crash", config(true));
+    let (a, b) = (fx.table("a"), fx.table("b"));
+    let mut rows = [Rows::new(), Rows::new()];
+    fx.insert(a, &mut rows[0], 1500, 90);
+    fx.insert(b, &mut rows[1], 100, 90);
+    fx.db.checkpoint().unwrap();
+    // Whole leaves, single rows, and the last leaf.
+    fx.delete(a, &mut rows[0], |id| {
+        matches!(id, 200..700 | 800..1100 | 1300..) || id % 7 == 0
+    });
+    let history = Mutex::new(vec![rows.clone()]);
+    let moments = Arc::new(Mutex::new(Vec::<Moment>::new()));
+    let commits = Arc::new(AtomicU64::new(0));
+    let files = [fx.dir.join("data.pax"), fx.dir.join("wal.log")];
+    let synced = files
+        .each_ref()
+        .map(|f| Arc::new(std::fs::read(f).unwrap()));
+    let synced = Arc::new(Mutex::new(synced));
+    let observer: crate::storage::disk::IoObserver = {
+        let (moments, commits) = (Arc::clone(&moments), Arc::clone(&commits));
+        Arc::new(move |event| {
+            let now = files
+                .each_ref()
+                .map(|f| Arc::new(std::fs::read(f).unwrap()));
+            let mut synced = synced.lock().unwrap();
+            match event {
+                IoEvent::DataSynced => synced[0] = Arc::clone(&now[0]),
+                IoEvent::LogSynced | IoEvent::LogReplaced => synced[1] = Arc::clone(&now[1]),
+                IoEvent::DataWritten | IoEvent::LogWritten => {}
+            }
+            let commits = commits.load(AtomicOrdering::SeqCst) as usize;
+            let mut moments = moments.lock().unwrap();
+            for data in [&now[0], &synced[0]] {
+                for log in [&now[1], &synced[1]] {
+                    moments.push(Moment {
+                        data: Arc::clone(data),
+                        log: Arc::clone(log),
+                        commits,
+                        event,
+                    });
+                }
+            }
+        })
+    };
+    *fx.db.disk.test_observer.lock().unwrap() = Some(Arc::clone(&observer));
+    *fx.db.wal.test_observer.lock().unwrap() = Some(observer);
+
+    let vacuum = |table, pages| {
+        let mut freed = 0;
+        loop {
+            let step = fx.db.vacuum_step(table, pages).unwrap();
+            freed += step.stats.pages_freed;
+            if step.done {
+                break freed;
+            }
+        }
+    };
+    let committed = |rows: &[Rows; 2]| {
+        history.lock().unwrap().push(rows.clone());
+        commits.fetch_add(1, AtomicOrdering::SeqCst);
+    };
+    assert!(vacuum(a, 3) > 5);
+    fx.db.checkpoint().unwrap();
+    // These take the pages of `a`.
+    let pages = fx.db.disk.alloc_state().0;
+    fx.insert(b, &mut rows[1], 300, 90);
+    committed(&rows);
+    assert_eq!(fx.db.disk.alloc_state().0, pages);
+    fx.delete(b, &mut rows[1], |id| id < 250);
+    committed(&rows);
+    fx.insert(b, &mut rows[1], 1, 90);
+    committed(&rows);
+    // It sees none of the deleted rows, but keeps the checkpoint from replacing the log. So that
+    // names pages as free that belong to `a` by the time of the checkpoint.
+    let reader = fx.db.begin_txn();
+    assert!(vacuum(b, 100) > 0);
+    fx.insert(a, &mut rows[0], 300, 90);
+    committed(&rows);
+    fx.db.checkpoint().unwrap();
+    drop(reader);
+    fx.delete(b, &mut rows[1], |id| id < 350);
+    committed(&rows);
+    vacuum(b, 100);
+    fx.insert(a, &mut rows[0], 200, 90);
+    committed(&rows);
+    fx.db.checkpoint().unwrap();
+    *fx.db.disk.test_observer.lock().unwrap() = None;
+    *fx.db.wal.test_observer.lock().unwrap() = None;
+
+    let moments = std::mem::take(&mut *moments.lock().unwrap());
+    let mut seen = HashSet::new();
+    let different: Vec<_> = (moments.iter())
+        .filter(|m| {
+            let mut hasher = DefaultHasher::new();
+            (&m.data, &m.log).hash(&mut hasher);
+            seen.insert(hasher.finish())
+        })
+        .collect();
+    println!("{} moments, {} different", moments.len(), different.len());
+    assert!(different.len() > 80);
+    for event in [
+        IoEvent::DataWritten,
+        IoEvent::DataSynced,
+        IoEvent::LogWritten,
+        IoEvent::LogSynced,
+        IoEvent::LogReplaced,
+    ] {
+        assert!(moments.iter().any(|m| m.event == event), "{event:?}");
+    }
+    let history = history.into_inner().unwrap();
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let lost_pages = AtomicU64::new(0);
+    std::thread::scope(|scope| {
+        for worker in 0..4 {
+            let (fx, next, different, history, lost_pages) =
+                (&fx, &next, &different, &history, &lost_pages);
+            scope.spawn(move || {
+                let dir = fx.dir.with_extension(format!("crash{worker}"));
+                while let Some(moment) = different.get(next.fetch_add(1, AtomicOrdering::Relaxed)) {
+                    let _ = std::fs::remove_dir_all(&dir);
+                    copy_all_but_log(&fx.dir, &dir, &mut || {});
+                    std::fs::write(dir.join("data.pax"), &*moment.data).unwrap();
+                    std::fs::write(dir.join("wal.log"), &*moment.log).unwrap();
+                    let db = Database::open(&dir, config(false)).unwrap();
+                    let (_, lost) = check_pages(&db);
+                    lost_pages.fetch_max(lost as u64, AtomicOrdering::Relaxed);
+                    let found = [read(&db, a), read(&db, b)];
+                    let expected = &history[moment.commits..];
+                    let version = (expected.iter().take(2))
+                        .position(|rows| *rows == found)
+                        .unwrap_or_else(|| panic!("wrong rows after {:?}", moment.event));
+                    let ever = history[..=moment.commits + version].iter();
+                    let highest = ever.filter_map(|r| r[0].keys().next_back()).max();
+                    check_index(&db, a, &found[0]);
+                    check_index(&db, b, &found[1]);
+                    let mut txn = db.begin_txn();
+                    let row = vec![Value::Int64(1), Value::VarChar("new".into())];
+                    assert!(txn.insert(a, row).unwrap().0 > *highest.unwrap());
+                    drop(txn);
+                    drop(db);
+                }
+                let _ = std::fs::remove_dir_all(&dir);
+            });
+        }
+    });
+    assert_eq!(lost_pages.into_inner(), 0, "pages were lost");
+    fx.close();
+}
+
+/// A table with three levels, so that whole inner pages become empty too.
+#[test]
+fn empty_leaves_and_the_pages_above_them_are_used_again() {
+    let fx = Fixture::new("reuse");
+    let a = fx.table("a");
+    let mut rows = Rows::new();
+    fx.insert(a, &mut rows, 6000, 1000);
+    let handle = fx.db.get_table_handle(a).unwrap();
+    let height = || {
+        let all = RowId(0)..RowId(u64::MAX);
+        (fx.db.split_table_morsels(a, all, 1).unwrap()).tree_height
+    };
+    assert_eq!(height(), 3);
+    let leaves = check_pages(&fx.db).0.concat().len();
+    fx.delete(a, &mut rows, |id| id > 3 && id != 3000);
+    fx.db.checkpoint().unwrap();
+
+    let first = fx.db.vacuum(a).unwrap();
+    let second = fx.db.vacuum(a).unwrap();
+    println!("{leaves} leaves, then {first:?} and {second:?}");
+    assert!(first.pages_freed + 10 > leaves);
+    // The second one frees the first leaf below an inner page, which then is the only one.
+    assert!(second.pages_freed > 0);
+    let (left, lost) = check_pages(&fx.db);
+    assert_eq!(lost, 0);
+    assert!(left.concat().len() <= 6, "{left:?}");
+    assert_eq!(fx.db.vacuum(a).unwrap().pages_freed, 0);
+    assert_eq!(read(&fx.db, a), rows);
+
+    // The log has all the records, since the last checkpoint was before.
+    fx.db.wal.flush_sync().unwrap();
+    let copy = fx.dir.with_extension("copy");
+    let _ = std::fs::remove_dir_all(&copy);
+    crash_copy(&fx.dir, &copy);
+    let crashed = Database::open(&copy, config(false)).unwrap();
+    assert_eq!(check_pages(&crashed), (left, 0));
+    assert_eq!(read(&crashed, a), rows);
+    drop(crashed);
+    std::fs::remove_dir_all(&copy).unwrap();
+
+    let pages = fx.db.disk.alloc_state().0;
+    for _ in 0..3 {
+        fx.insert(a, &mut rows, 5000, 1000);
+        assert_eq!(read(&fx.db, a), rows);
+        fx.delete(a, &mut rows, |_| true);
+        fx.db.vacuum(a).unwrap();
+        assert_eq!(check_pages(&fx.db).1, 0);
+    }
+    assert!(fx.db.disk.alloc_state().0 <= pages + 2);
+    drop(handle);
+    fx.close();
+}
+
+/// Random changes, steps of all sizes and scans that are open meanwhile, compared with a model.
+#[test]
+fn random_steps_keep_every_row_that_someone_can_see() {
+    for seed in 1..=6 {
+        println!("seed {seed}");
+        let mut rng = Rng(seed);
+        let fx = Fixture::new(&format!("random_{seed}"));
+        let a = fx.table("a");
+        let mut rows = Rows::new();
+        let handle = fx.db.get_table_handle(a).unwrap();
+        let mut scans = Vec::new();
+        let mut freed = 0;
+        for _ in 0..120 {
+            match rng.below(8) {
+                0..=1 => {
+                    let (count, width) = (rng.below(300) as i64, 20 + rng.below(700) as usize);
+                    fx.insert(a, &mut rows, count, width);
+                }
+                2..=3 if !rows.is_empty() => {
+                    let last = rows.keys().next_back().unwrap() + 1;
+                    let from = rng.below(last);
+                    let to = from + rng.below(last - from + 1);
+                    let keep = 1 + rng.below(40);
+                    let mut left = Rng(rng.below(u64::MAX));
+                    fx.delete(a, &mut rows, |id| {
+                        (from..to).contains(&id) && left.below(keep * 5) != 0
+                    });
+                }
+                4 if scans.len() < 3 => {
+                    // Chunks of one or two leaves, so that much is still unread.
+                    let txn = fx.db.begin_owned_txn();
+                    let snap = Box::leak(Box::new(txn.inner.snapshot.clone()));
+                    let config = PaxScanConfig {
+                        cursor_chunk_leaves: 1 + rng.below(2) as usize,
+                        target_batch_size: 16,
+                        ..PaxScanConfig::default()
+                    };
+                    let cursor = PaxRangeCursor::new(
+                        &fx.db.bp,
+                        &fx.db.txn_mgr,
+                        &handle,
+                        RowId(0)..RowId(u64::MAX),
+                        None,
+                        true,
+                        snap,
+                        config,
+                    );
+                    scans.push((txn, cursor, Rows::new(), rows.clone()));
+                }
+                5 if !scans.is_empty() => {
+                    let at = rng.below(scans.len() as u64) as usize;
+                    let mut ended = false;
+                    for _ in 0..rng.below(30) {
+                        let (_, cursor, seen, expected) = &mut scans[at];
+                        match cursor.next_batch().unwrap() {
+                            Some(batch) => add_batch(&batch, seen),
+                            None => {
+                                assert_eq!(seen, expected);
+                                ended = true;
+                                break;
+                            }
+                        }
+                    }
+                    if ended {
+                        scans.swap_remove(at);
+                    }
+                }
+                _ => {
+                    let pages = 1 + rng.below(40) as usize;
+                    freed += fx.db.vacuum_step(a, pages).unwrap().stats.pages_freed;
+                    assert_eq!(check_pages(&fx.db).1, 0);
+                }
+            }
+        }
+        for (_txn, mut cursor, mut seen, expected) in scans {
+            while let Some(batch) = cursor.next_batch().unwrap() {
+                add_batch(&batch, &mut seen);
+            }
+            assert_eq!(seen, expected);
+        }
+        assert!(freed > 0);
+        assert_eq!(read(&fx.db, a), rows);
+        check_index(&fx.db, a, &rows);
+        // Twice, because the first one may start in the middle.
+        for _ in 0..2 {
+            while !fx.db.vacuum_step(a, 7).unwrap().done {}
+        }
+        let index = &fx.db.table_index_handles(a)[0];
+        let entries = crate::index::index_lookup_prefix(&fx.db.bp, index, &[]).unwrap();
+        assert_eq!(entries.len(), rows.len());
+        drop(handle);
+        fx.close();
+    }
+}
+
+#[test]
+fn steps_go_on_where_the_last_one_stopped_and_use_a_new_horizon() {
+    let fx = Fixture::new("steps");
+    let a = fx.table("a");
+    let mut rows = Rows::new();
+    fx.insert(a, &mut rows, 2000, 90);
+    let total = fx.db.vacuum(a).unwrap().pages_scanned;
+    let reader = fx.db.begin_txn();
+    fx.delete(a, &mut rows, |_| true);
+
+    let first = fx.db.vacuum_step(a, 5).unwrap();
+    assert!(!first.done);
+    assert_eq!(first.stats.pages_scanned, 5);
+    assert_eq!(first.stats.slots_reclaimed, 0);
+    drop(reader);
+    let mut stats = fx.db.vacuum_step(a, 0).unwrap().stats;
+    assert_eq!(stats.pages_scanned, 1);
+    assert!(stats.slots_reclaimed > 0, "the reader has ended");
+    while stats.index_entries_reclaimed == 0 {
+        let step = fx.db.vacuum_step(a, 5).unwrap();
+        assert!(!step.done);
+        stats.pages_scanned += step.stats.pages_scanned;
+        stats.index_entries_reclaimed += step.stats.index_entries_reclaimed;
+    }
+    assert_eq!(stats.pages_scanned + 5, total);
+    while !fx.db.vacuum_step(a, 5).unwrap().done {}
+    // From the beginning again, for what the first step had to leave.
+    assert!(fx.db.vacuum_step(a, 5).unwrap().stats.slots_reclaimed > 0);
+    // `vacuum` is not affected by where a step stopped.
+    fx.db.vacuum(a).unwrap();
+    let handle = fx.db.get_table_handle(a).unwrap();
+    let occupied = collect_leaves_in_range(&fx.db.bp, &handle, RowId(0)..RowId(u64::MAX))
+        .unwrap()
+        .into_iter()
+        .map(|leaf| {
+            let guard = fx.db.bp.fetch_read(leaf).unwrap();
+            PaxLeafRef::new(&guard).unwrap().occupied_count()
+        });
+    assert_eq!(occupied.sum::<usize>(), 0);
+    drop(handle);
+
+    let _ = fx.db.vacuum_step(a, 1).unwrap();
+    fx.db.drop_table("a").unwrap();
+    assert!(matches!(
+        fx.db.vacuum_step(a, 1),
+        Err(Error::TableIdNotFound(id)) if id == a
+    ));
+    fx.close();
+}
+
+/// DDL and checkpoints wait for `checkpoint_gate`, and then nobody else gets in. So a vacuum must
+/// not hold it until it is done, but it must hold it while it changes anything.
+#[test]
+fn a_long_vacuum_lets_others_in_and_ends_when_its_table_is_dropped() {
+    let fx = Fixture::new("gate");
+    let a = fx.table("a");
+    let mut rows = Rows::new();
+    fx.insert(a, &mut rows, 20_000, 90);
+    let visited = || fx.db.stats().hint_sweeper.pages_inspected;
+    let total = fx.db.vacuum(a).unwrap().pages_scanned as u64;
+    // On a busy machine a vacuum may be over before this thread gets the gate.
+    let stopped_in_the_middle = (0..50).any(|_| {
+        let before = visited();
+        std::thread::scope(|scope| {
+            let vacuum = scope.spawn(|| fx.db.vacuum(a));
+            let middle = loop {
+                let gate = fx.db.checkpoint_gate.write().unwrap();
+                let now = visited() - before;
+                if (1..total).contains(&now) {
+                    std::thread::sleep(Duration::from_millis(30));
+                    assert_eq!(visited() - before, now, "it went on without the gate");
+                    break true;
+                }
+                drop(gate);
+                if vacuum.is_finished() {
+                    break false;
+                }
+                std::thread::yield_now();
+            };
+            if middle {
+                fx.db.drop_table("a").unwrap();
+            }
+            vacuum.join().unwrap().unwrap();
+            middle
+        })
+    });
+    assert!(stopped_in_the_middle, "nobody got in");
+    assert_eq!(check_pages(&fx.db).1, 0);
+    fx.close();
+}
+
+/// A scan remembers which leaf comes next. That leaf may be freed without being changed first, if
+/// it was empty already, and then belong to another table.
+#[test]
+fn a_scan_does_not_follow_a_link_to_a_freed_leaf() {
+    let fx = Fixture::new("link");
+    let (a, b) = (fx.table("a"), fx.table("b"));
+    let mut rows = Rows::new();
+    fx.insert(a, &mut rows, 6000, 1000);
+    fx.delete(a, &mut rows, |id| id > 3 && id < 5900);
+    // Only the first leaf below each inner page stays, and the first of them has rows.
+    fx.db.vacuum(a).unwrap();
+    let handle = fx.db.get_table_handle(a).unwrap();
+    let txn = fx.db.begin_txn();
+    let config = PaxScanConfig {
+        cursor_chunk_leaves: 1,
+        target_batch_size: 1,
+        ..PaxScanConfig::default()
+    };
+    let mut cursor = PaxRangeCursor::new(
+        &fx.db.bp,
+        &fx.db.txn_mgr,
+        &handle,
+        RowId(0)..RowId(u64::MAX),
+        None,
+        true,
+        &txn.inner.snapshot,
+        config,
+    );
+    let mut seen = Rows::new();
+    // The next leaf after these rows is one that the second vacuum frees.
+    for _ in 0..3 {
+        add_batch(&cursor.next_batch().unwrap().unwrap(), &mut seen);
+    }
+    let stats = fx.db.vacuum(a).unwrap();
+    assert!(stats.pages_freed > 0);
+    assert_eq!(stats.pages_compacted, 0);
+    let pages = fx.db.disk.alloc_state().0;
+    while fx.db.disk.alloc_state().0 == pages {
+        fx.insert(b, &mut Rows::new(), 100, 1000);
+    }
+    while let Some(batch) = cursor.next_batch().unwrap() {
+        add_batch(&batch, &mut seen);
+    }
+    assert_eq!(seen, rows);
+    drop(cursor);
+    drop(txn);
+    drop(handle);
+    fx.close();
+}
+
+/// Run a commit on another thread, which must not wait for this one.
+fn commit_now(db: &Arc<Database>, table: TableId, k: i64) -> bool {
+    let (done, wait) = mpsc::channel();
+    let db = Arc::clone(db);
+    std::thread::spawn(move || {
+        let mut txn = db.begin_txn();
+        let row = vec![Value::Int64(k), Value::VarChar("new".into())];
+        txn.insert(table, row).unwrap();
+        txn.commit().unwrap();
+        let _ = done.send(());
+    });
+    wait.recv_timeout(Duration::from_secs(10)).is_ok()
+}
+
+/// Commits go on during the long part of a checkpoint, and during the last write.
+#[test]
+fn commits_go_on_while_a_checkpoint_writes_the_changed_pages() {
+    let fx = Fixture::new("checkpoint");
+    let a = fx.table("a");
+    let mut rows = Rows::new();
+    fx.insert(a, &mut rows, 5000, 90);
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let observer: crate::storage::disk::IoObserver = {
+        let (db, events) = (Arc::downgrade(&fx.db), Arc::clone(&events));
+        Arc::new(move |event| {
+            let Some(db) = db.upgrade() else { return };
+            if event != IoEvent::DataSynced {
+                return;
+            }
+            let blocked = db.checkpoint_gate.try_read().is_err();
+            let mut events = events.lock().unwrap();
+            events.push(blocked);
+            let k = events.len() as i64;
+            drop(events);
+            assert!(blocked || commit_now(&db, a, k), "a commit had to wait");
+        })
+    };
+    *fx.db.disk.test_observer.lock().unwrap() = Some(observer);
+    let dirty = fx.db.bp.dirty_pages();
+    assert!(dirty > 64, "{dirty}");
+    fx.db.checkpoint().unwrap();
+    *fx.db.disk.test_observer.lock().unwrap() = None;
+    assert_eq!(*events.lock().unwrap(), [false, true, false]);
+
+    let copy = fx.dir.with_extension("copy");
+    let _ = std::fs::remove_dir_all(&copy);
+    crash_copy(&fx.dir, &copy);
+    let crashed = Database::open(&copy, config(false)).unwrap();
+    assert_eq!(read(&crashed, a).len(), 5002);
+    assert_eq!(check_pages(&crashed).1, 0);
+    drop(crashed);
+    std::fs::remove_dir_all(&copy).unwrap();
+    fx.close();
+}
+
+/// A vacuum syncs the log before it frees pages. Everybody else waits for that, so what was
+/// written before must be synced first, without a lock.
+#[test]
+fn commits_go_on_while_a_vacuum_syncs_what_others_have_written() {
+    let fx = Fixture::new("backlog");
+    let a = fx.table("a");
+    let b = fx.table("b");
+    let mut rows = Rows::new();
+    fx.insert(a, &mut rows, 10_000, 200);
+    fx.delete(a, &mut rows, |_| true);
+    assert!(fx.db.wal.unsynced_bytes() > 2 << 20);
+    let result = Arc::new(Mutex::new(None));
+    let observer: crate::storage::disk::IoObserver = {
+        let (db, result) = (Arc::downgrade(&fx.db), Arc::clone(&result));
+        let first = AtomicBool::new(true);
+        Arc::new(move |event| {
+            if event == IoEvent::LogSynced && first.swap(false, AtomicOrdering::SeqCst) {
+                let committed = commit_now(&db.upgrade().unwrap(), b, 1);
+                *result.lock().unwrap() = Some(committed);
+            }
+        })
+    };
+    *fx.db.wal.test_observer.lock().unwrap() = Some(observer);
+    assert!(fx.db.vacuum(a).unwrap().pages_freed > 0);
+    *fx.db.wal.test_observer.lock().unwrap() = None;
+    assert_eq!(*result.lock().unwrap(), Some(true), "a commit had to wait");
+    fx.close();
+}
+
+#[test]
+fn a_cancelled_vacuum_leaves_a_table_that_the_next_one_can_finish() {
+    let fx = Fixture::new("cancel");
+    let a = fx.table("a");
+    let mut rows = Rows::new();
+    fx.insert(a, &mut rows, 20_000, 90);
+    fx.delete(a, &mut rows, |id| id % 500 != 0);
+    let mut sql = SqlSession::new(Arc::clone(&fx.db));
+    let token = CancelToken::new();
+    sql.set_cancel_token(Some(token.clone()));
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            while fx.db.stats().hint_sweeper.pages_inspected == 0 {
+                std::thread::yield_now();
+            }
+            token.cancel();
+        });
+        assert!(matches!(sql.execute("VACUUM a"), Err(Error::Cancelled)));
+    });
+    assert_eq!(check_pages(&fx.db).1, 0);
+    assert_eq!(read(&fx.db, a), rows);
+    fx.db.vacuum(a).unwrap();
+    assert_eq!(check_pages(&fx.db).1, 0);
+    assert_eq!(read(&fx.db, a), rows);
+    check_index(&fx.db, a, &rows);
+    drop(sql);
+    fx.close();
+}

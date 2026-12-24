@@ -1149,6 +1149,72 @@ fn free_page_count(dir: &std::path::Path) -> usize {
         .unwrap_or_else(|| panic!("could not parse free pages from {line}"))
 }
 
+/// The meta page has the free list of the last checkpoint. That pages of it are in use since is
+/// no damage, but a page that was in use before is.
+#[test]
+fn pax_inspect_verify_knows_free_pages_that_were_used_since_the_checkpoint() {
+    use fdb::page::meta::MetaPageData;
+    let dir = test_dir("inspect_reused_pages");
+    let config = || DbConfig {
+        page_size: 8192,
+        ..DbConfig::default()
+    };
+    let db = Database::open(&dir, config()).unwrap();
+    let columns = vec![ColumnDef::new("v", DataType::VarChar, false)];
+    let t = db.create_table("t", columns).unwrap();
+    let fill = |db: &Database| {
+        let mut txn = db.begin_txn();
+        let rows: Vec<_> = (0..200)
+            .map(|_| {
+                txn.insert(t, vec![Value::VarChar("x".repeat(500))])
+                    .unwrap()
+            })
+            .collect();
+        txn.commit().unwrap();
+        rows
+    };
+    let rows = fill(&db);
+    let mut txn = db.begin_txn();
+    for row in rows {
+        assert!(txn.delete(t, row).unwrap());
+    }
+    txn.commit().unwrap();
+    assert!(db.vacuum(t).unwrap().pages_freed > 5);
+    db.checkpoint().unwrap();
+    let freed = free_page_count(&dir);
+    assert!(freed > 5);
+    fill(&db);
+    drop(db);
+    // Recovery writes the pages to the data file, but not the meta page.
+    drop(Database::open(&dir, config()).unwrap());
+    assert!(free_page_count(&dir) < freed);
+
+    let db = Database::open(&dir, config()).unwrap();
+    db.checkpoint().unwrap();
+    drop(db);
+    run_pax_inspect_verify(&dir);
+    let path = dir.join("data.pax");
+    let mut data = std::fs::read(&path).unwrap();
+    let mut meta = MetaPageData::read_from(&data[..8192]).unwrap();
+    let leaf = (2..data.len() / 8192)
+        .find(|&page| {
+            let bytes = &data[page * 8192..][..8192];
+            fdb::page::pax_leaf::PaxLeafRef::new(bytes).is_ok()
+        })
+        .unwrap();
+    meta.free_list_head = PageId(leaf as u32);
+    meta.write_to(&mut data[..8192]);
+    std::fs::write(&path, data).unwrap();
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_pax-inspect"))
+        .args([dir.as_os_str(), "verify".as_ref()])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let error = String::from_utf8_lossy(&out.stderr);
+    assert!(error.contains("in free list"), "{error}");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 /// Run `pax-inspect verify`, which also accounts for every secondary index page's owner.
 fn run_pax_inspect_verify(dir: &std::path::Path) {
     let out = std::process::Command::new(env!("CARGO_BIN_EXE_pax-inspect"))

@@ -505,6 +505,9 @@ fn create(dir: &Path, rows: usize) -> Result<()> {
     Ok(())
 }
 
+/// The case of `maintenance` where few rows are left.
+const DELETED: &str = "VACUUM, all but 1 in 10,000 rows deleted";
+
 fn maintenance(dir: &Path, rows: usize) -> Result<()> {
     title(&format!(
         "Longest wait of a commit during maintenance, {rows} rows, all changed before"
@@ -514,6 +517,7 @@ fn maintenance(dir: &Path, rows: usize) -> Result<()> {
     for (name, work) in [
         ("CHECKPOINT", "CHECKPOINT"),
         ("VACUUM", "VACUUM tasks"),
+        (DELETED, "VACUUM tasks"),
         ("CREATE INDEX", "CREATE INDEX tasks_n ON tasks (n)"),
         ("creating a view", ""),
     ] {
@@ -521,14 +525,24 @@ fn maintenance(dir: &Path, rows: usize) -> Result<()> {
         for from in (0..rows).step_by(20_000) {
             let mut txn = tasks.db.begin_txn();
             for id in from..rows.min(from + 20_000) {
-                txn.update(tasks.table, tasks.rows[id], &[new_title(1)])?;
+                match name {
+                    DELETED if id % 10_000 != 0 => {
+                        txn.delete(tasks.table, tasks.rows[id])?;
+                    }
+                    _ => {
+                        txn.update(tasks.table, tasks.rows[id], &[new_title(1)])?;
+                    }
+                }
             }
             txn.commit()?;
         }
         let stop = Arc::new(AtomicBool::new(false));
         let writer = thread::spawn({
             let (db, table, stop) = (Arc::clone(&tasks.db), tasks.table, Arc::clone(&stop));
-            let rows = tasks.rows.clone();
+            let mut rows = tasks.rows.clone();
+            if name == DELETED {
+                rows = rows.into_iter().step_by(10_000).collect();
+            }
             move || -> Result<Vec<(Instant, Duration)>> {
                 let mut times = Vec::new();
                 while !stop.load(Ordering::Relaxed) {

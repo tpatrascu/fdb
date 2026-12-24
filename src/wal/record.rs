@@ -32,6 +32,7 @@ pub enum WalRecordType {
     TxnAbort = 17,
     Checkpoint = 18,
     TruncateTable = 19,
+    TreeUnlink = 20,
 }
 
 impl WalRecordType {
@@ -56,6 +57,7 @@ impl WalRecordType {
             17 => Ok(WalRecordType::TxnAbort),
             18 => Ok(WalRecordType::Checkpoint),
             19 => Ok(WalRecordType::TruncateTable),
+            20 => Ok(WalRecordType::TreeUnlink),
             _ => Err(Error::CorruptWal {
                 offset,
                 reason: format!("unknown WAL record type {v}"),
@@ -108,6 +110,15 @@ pub enum WalRecord {
         table_id: TableId,
         new_root: PageId,
         pages: Vec<(PageId, Vec<u8>)>,
+    },
+    /// Empty leaves taken out of a tree: the pages that led to them as they are without them, and
+    /// the leaves themselves, together with internal pages that led nowhere else. One record,
+    /// because a page that is free must not be reachable, and one that is neither is lost.
+    TreeUnlink {
+        table_id: TableId,
+        pages: Vec<(PageId, Vec<u8>)>,
+        /// Ascending and unique.
+        retired: Vec<PageId>,
     },
     UpdateColumns {
         table_id: TableId,
@@ -218,6 +229,7 @@ impl WalRecord {
             WalRecord::PageImage { .. } => WalRecordType::PageImage,
             WalRecord::LeafCompaction { .. } => WalRecordType::LeafCompaction,
             WalRecord::TreeSplit { .. } => WalRecordType::TreeSplit,
+            WalRecord::TreeUnlink { .. } => WalRecordType::TreeUnlink,
             WalRecord::DropTable { .. } => WalRecordType::DropTable,
             WalRecord::TruncateTable { .. } => WalRecordType::TruncateTable,
             WalRecord::IndexInsert { .. } => WalRecordType::IndexInsert,
@@ -242,6 +254,7 @@ impl WalRecord {
             WalRecord::PageImage { .. } => "PageImage",
             WalRecord::LeafCompaction { .. } => "LeafCompaction",
             WalRecord::TreeSplit { .. } => "TreeSplit",
+            WalRecord::TreeUnlink { .. } => "TreeUnlink",
             WalRecord::DropTable { .. } => "DropTable",
             WalRecord::TruncateTable { .. } => "TruncateTable",
             WalRecord::IndexInsert { .. } => "IndexInsert",
@@ -319,6 +332,19 @@ impl WalRecord {
                     out.extend_from_slice(&page_id.0.to_le_bytes());
                     encode_bytes(image, out);
                 }
+            }
+            WalRecord::TreeUnlink {
+                table_id,
+                pages,
+                retired,
+            } => {
+                out.extend_from_slice(&table_id.0.to_le_bytes());
+                out.extend_from_slice(&(pages.len() as u32).to_le_bytes());
+                for (page_id, image) in pages {
+                    out.extend_from_slice(&page_id.0.to_le_bytes());
+                    encode_bytes(image, out);
+                }
+                encode_drop_page_list(retired, out);
             }
             WalRecord::UpdateColumns {
                 table_id,
@@ -533,6 +559,29 @@ impl WalRecord {
                     table_id,
                     new_root,
                     pages,
+                })
+            }
+            WalRecordType::TreeUnlink => {
+                let table_id = TableId(read_u32(&mut input).map_err(map_err)?);
+                let count = read_u32(&mut input).map_err(map_err)? as usize;
+                // At least the parent and the neighbour that takes over the keys.
+                if count < 2 || count > input.len() / 8 {
+                    return Err(Error::CorruptWal {
+                        offset,
+                        reason: "invalid unlink page count".into(),
+                    });
+                }
+                let mut pages = Vec::new();
+                for _ in 0..count {
+                    let page_id = PageId(read_u32(&mut input).map_err(map_err)?);
+                    let image = decode_bytes(&mut input).map_err(map_err)?;
+                    pages.push((page_id, image));
+                }
+                let retired = decode_drop_page_list(input, offset)?;
+                Ok(WalRecord::TreeUnlink {
+                    table_id,
+                    pages,
+                    retired,
                 })
             }
             WalRecordType::UpdateColumns => {
@@ -1116,6 +1165,31 @@ mod tests {
             let (decoded, end) = decode_wal_frame(&bytes, 0).unwrap().unwrap();
             assert_eq!(decoded.record, record);
             assert_eq!(end, bytes.len());
+        }
+    }
+
+    #[test]
+    fn tree_unlink_round_trips_and_needs_two_images() {
+        let image = |id: u32| (PageId(id), vec![id as u8; 64]);
+        for (pages, valid) in [
+            (vec![image(3), image(4)], true),
+            (vec![image(3), image(4), image(9)], true),
+            (vec![image(3)], false),
+        ] {
+            let record = WalRecord::TreeUnlink {
+                table_id: TableId(3),
+                pages,
+                retired: vec![PageId(5), PageId(6), PageId(1000)],
+            };
+            let mut bytes = Vec::new();
+            encode_wal_frame(Lsn(9), TxnId::NONE, &record, &mut bytes).unwrap();
+            match decode_wal_frame(&bytes, 0) {
+                Ok(Some((decoded, end))) => {
+                    assert!(valid);
+                    assert_eq!((decoded.record, end), (record, bytes.len()));
+                }
+                other => assert!(!valid, "{other:?}"),
+            }
         }
     }
 

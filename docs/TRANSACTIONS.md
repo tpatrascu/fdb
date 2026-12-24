@@ -547,7 +547,7 @@ flowchart TD
     Identity --> WalRead["WalManager::read_all_frames: stop at corrupt CRC32C, truncate tail"]
     WalRead --> MetaCheck["Restore newer checkpoint PageImage(META) from WAL if disk Meta is older"]
     MetaCheck --> P1["Phase 1 — Analysis: rebuild txn_statuses, watermarks, bounded CDC tail"]
-    P1 --> P2a["Phase 2a — Redo Images: PageImage, LeafCompaction, TreeSplit, IndexTreeSplit, Drop*, IndexBuildBegin + catalog roots"]
+    P1 --> P2a["Phase 2a — Redo Images: PageImage, LeafCompaction, TreeSplit, TreeUnlink, IndexTreeSplit, Drop*, IndexBuildBegin + catalog roots"]
     P2a --> P2b["Phase 2b — Redo Slots: InsertSlot, UpdateColumns, MarkDeleted, ClearSlot, IndexInsert, IndexDelete (skip frame.lsn <= page.lsn)"]
     P2b --> P3["Phase 3 — Logical Undo: aborted/uncommitted txns stay Aborted in TxnManager"]
     P3 --> P4["Phase 4 — Write dirty pages, rebuild free list, disk.sync()"]
@@ -576,7 +576,7 @@ Scans all valid WAL frames once to reconstruct:
 Redo uses a local `page_cache: HashMap<PageId, PageBuf>` and runs in **two passes** so physiological slot records always replay against the exact page layout that originally received them:
 
 - **Pass 2a (Full page images and structural records):**
-  - Replays `PageImage` (skipping `PageId::META`), `LeafCompaction` (recording `retired_overflow` when `frame.lsn > meta.lsn`), `DropTable`, `DropIndex`, `TreeSplit`, and `IndexTreeSplit` whenever `PageHeader::read_lsn(existing) < frame.lsn`.
+  - Replays `PageImage` (skipping `PageId::META`), `LeafCompaction` (recording `retired_overflow` when `frame.lsn > meta.lsn`), `DropTable`, `DropIndex`, `TreeSplit`, `TreeUnlink` (recording `retired` in the same way), and `IndexTreeSplit` whenever `PageHeader::read_lsn(existing) < frame.lsn`.
   - Records `IndexBuildBegin` and per-page ownership (`IndexBuildTrace`, including bare `PageImage`s via `index_page_owner`) so `next_index_id` never reuses an identity and abandoned builds can be reclaimed.
   - Reloads `PageId::CATALOG`, installs latest `root_changes` for tables and owner-verified `index_root_changes` for surviving indexes, and writes the updated `CatalogPage` if needed.
 - **Pass 2b (Physiological slot and index records):**
@@ -603,7 +603,7 @@ Redo uses a local `page_cache: HashMap<PageId, PageBuf>` and runs in **two passe
 
 ### Checkpoint semantics (`Database::checkpoint`)
 
-`Database::checkpoint()` ([db.rs](../src/db/mod.rs)) runs under `checkpoint_gate.write()`, excluding new transactions, writes, commits, aborts, vacuum, hint sweeps, and DDL:
+`Database::checkpoint()` ([checkpoint.rs](../src/db/checkpoint.rs)) first does most of the writing while everything else goes on (`write_before_checkpoint`): it syncs `wal.log` and the active CDC segment without their locks, and calls `bp.flush_all()` up to three times while more than 64 pages are dirty. Nothing relies on this part. Everything up to step 5 then runs under `checkpoint_gate.write()`, excluding new transactions, writes, commits, aborts, vacuum, hint sweeps, and DDL:
 
 1. Verifies no table has `incomplete_drop` or `structure_failed` (returns `Error::RecoveryRequired` otherwise).
 2. **CDC-first flush:** Calls `self.cdc.flush_and_sync()?` to obtain `cdc_flushed_commit_ts` so logical frames are durable in `<db_dir>/cdc/` before any WAL truncation.
@@ -612,7 +612,7 @@ Redo uses a local `page_cache: HashMap<PageId, PageBuf>` and runs in **two passe
 5. **WAL persistence branch:**
    - **Truncating replacement (`oldest_active_read_ts() >= next_commit_ts && !cdc_retryably_degraded`):** Calls `WalManager::reset_with_checkpoint` ([manager.rs](../src/wal/manager.rs)), which writes `Checkpoint` + `PageImage(META)` to a temporary file `wal.checkpoint.<pid>.<id>`, calls `sync_all()` on the temp file, sets `dir_sync_pending = true`, atomically renames it over `wal.log`, and calls `sync_all()` on the parent directory (`publish_durable_lsn`) before clearing `dir_sync_pending`. If the directory sync fails, `dir_sync_pending` stays `true` so even a subsequent sync for an older LSN retries the directory barrier before reporting durability.
    - **Non-truncating append (active transaction/historical scan OR retryable CDC degradation):** Appends `Checkpoint` + `PageImage(META)` to the existing `wal.log` and calls `wal.flush_sync()`. Truncating while retryably degraded would turn a transient CDC I/O failure into a permanent stream gap.
-6. Writes `PageId::META` to `data.pax` and calls `disk.sync()`.
+6. Releases `checkpoint_gate`, closes the replaced log, writes `PageId::META` to `data.pax` and calls `disk.sync()`. Commits need not wait for this, because recovery prefers the copy of the page in `wal.log` as long as it is newer.
 
 > [!NOTE]
 > `TxnManagerState::statuses` currently retains all historical `Committed` and `Aborted` entries in memory and serializes them into each `WalRecord::Checkpoint` frame; neither `checkpoint()` nor `vacuum()` prunes old transaction statuses yet.
@@ -641,17 +641,19 @@ Note that CDC slot lag is governed separately by CDC segment retention ([CDC.md]
 
 ### Vacuum execution (`Database::vacuum`)
 
-`Database::vacuum(table_id)` ([db.rs](../src/db/mod.rs)) runs under `checkpoint_gate.read()` in two phases:
+`Database::vacuum(table_id)` ([checkpoint.rs](../src/db/checkpoint.rs)) has two phases. Both work in small batches, and `checkpoint_gate.read()` is held for one batch only. Otherwise a checkpoint or DDL statement that waits for the gate would keep out all commits until the vacuum is done. `Database::vacuum_step` runs a limited number of batches and remembers the position. If more than 1 MiB of the log is not synced, it is synced before a batch, without a lock.
 
 1. **Clustered PAX table vacuum (`vacuum_table_with_sweeper`, [btree/mod.rs](../src/btree/mod.rs)):**
-   - Acquires `table.smo_lock.write()`, computes `gc_horizon = txn_mgr.oldest_active_read_ts()`, and walks every leaf via `next_leaf`.
+   - For each batch (`vacuum_leaves`, up to 16 leaves or about 1 ms), acquires `table.smo_lock.write()`, computes `gc_horizon = txn_mgr.oldest_active_read_ts()`, descends to the `RowId` where the last batch stopped, and follows `next_leaf`.
    - If a leaf has `reclaimed > 0 || aborted_xmax_cleared > 0 || heap_dead_bytes >= page_size / 8 || num_columns < schema.columns.len()`:
      - Stages a copy of the page, clears dead slots (collecting abandoned overflow chain heads) and aborted `xmax` marks, runs `plan_hint_stamps_exact` (tightening `max_commit_ts`), rebuilds with adaptive `slot_capacity` (`build_compacted`), and publishes via `publish_compacted_leaf` (`WalRecord::LeafCompaction`).
      - When `retired_overflow` is non-empty, `publish_compacted_leaf` calls `wal.sync_up_to(lsn)` before installing the image and calling `bp.free_pages(&retired_overflow, lsn)`. When no overflow chains are retired, it avoids forcing an `fdatasync`.
    - Otherwise, stamps any missing `xmin` hints in place (`plan_hint_stamps` + `bump_wal_lsn`) with zero WAL writes.
+   - At the end of a batch, `unlink_empty_leaves` takes empty leaves out of the tree. The leaf on the left takes over their `RowId` range. One `WalRecord::TreeUnlink` has the images of all changed pages and the list of freed ones. `smo_epoch` changes, so a scan that remembers a freed leaf as its next one descends from the root instead. The leaf for new rows stays, because recovery finds `next_row_id` there.
+   - The pages go to the free list after `smo_lock` was released and the record was synced, but before `checkpoint_gate` is released. A checkpoint in between would forget them.
 2. **Secondary index pruning (per index on the table):**
-   - **Unlocked survey:** Walks index leaves and checks `btree::row_has_live_key` (which ignores `xmin`/`xmax` visibility: any occupied slot carrying the encoded key prefix keeps the entry alive).
-   - **Batched re-check & prune (`PRUNE_BATCH = 256`):** For each batch of dead candidates, acquires `table.index_maintenance_lock.write()`, re-checks `row_has_live_key` (catching any key revived by a concurrent writer during the survey), calls `prune_index_entries`, drops the lock, and calls `std::thread::yield_now()` so indexed writers are not starved.
+   - **Unlocked survey:** Reads up to 256 index entries and checks `btree::row_has_live_key` (which ignores `xmin`/`xmax` visibility: any occupied slot carrying the encoded key prefix keeps the entry alive).
+   - **Re-check & prune:** For the dead candidates among them, acquires `table.index_maintenance_lock.write()`, re-checks `row_has_live_key` (catching any key revived by a concurrent writer during the survey), calls `prune_index_entries`, drops the lock, and sleeps for a moment so indexed writers are not starved.
 
 ### Active-transaction checks in DDL
 

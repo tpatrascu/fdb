@@ -29,10 +29,35 @@ pub struct DiskManager {
     pub(crate) test_write_hook: Mutex<Option<IoHook>>,
     #[cfg(test)]
     pub(crate) test_sync_hook: Mutex<Option<IoHook>>,
+    #[cfg(test)]
+    pub(crate) test_observer: Mutex<Option<IoObserver>>,
 }
 
 #[cfg(test)]
 type IoHook = Box<dyn FnOnce() -> std::io::Result<()> + Send>;
+
+/// Called after every write to `data.pax` or `wal.log` and after every sync, on the same thread.
+#[cfg(test)]
+pub(crate) type IoObserver = std::sync::Arc<dyn Fn(IoEvent) + Send + Sync>;
+
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum IoEvent {
+    DataWritten,
+    DataSynced,
+    LogWritten,
+    LogSynced,
+    /// A checkpoint put a new log in place of the old one.
+    LogReplaced,
+}
+
+#[cfg(test)]
+pub(crate) fn observe(observer: &Mutex<Option<IoObserver>>, event: IoEvent) {
+    let observer = observer.lock().unwrap().clone();
+    if let Some(observer) = observer {
+        observer(event);
+    }
+}
 
 /// New pages staged during a split are unreachable until the split is published.
 /// Return them to the free list if a later sibling or root cannot be allocated.
@@ -99,6 +124,8 @@ impl DiskManager {
                 test_write_hook: Mutex::new(None),
                 #[cfg(test)]
                 test_sync_hook: Mutex::new(None),
+                #[cfg(test)]
+                test_observer: Mutex::new(None),
             },
             !exists,
         ))
@@ -122,6 +149,8 @@ impl DiskManager {
             test_write_hook: Mutex::new(None),
             #[cfg(test)]
             test_sync_hook: Mutex::new(None),
+            #[cfg(test)]
+            test_observer: Mutex::new(None),
         }
     }
 
@@ -143,6 +172,8 @@ impl DiskManager {
             test_write_hook: Mutex::new(None),
             #[cfg(test)]
             test_sync_hook: Mutex::new(None),
+            #[cfg(test)]
+            test_observer: Mutex::new(None),
         })
     }
 
@@ -245,6 +276,8 @@ impl DiskManager {
         }
         let offset = self.page_offset(page_id);
         self.file.write_all_at(buf, offset)?;
+        #[cfg(test)]
+        observe(&self.test_observer, IoEvent::DataWritten);
         Ok(())
     }
 
@@ -294,6 +327,8 @@ impl DiskManager {
             hook()?;
         }
         self.file.sync_data()?;
+        #[cfg(test)]
+        observe(&self.test_observer, IoEvent::DataSynced);
         Ok(())
     }
 }

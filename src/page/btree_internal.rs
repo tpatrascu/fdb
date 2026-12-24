@@ -228,6 +228,19 @@ impl<'a> BTreeInternalMut<'a> {
         self.buf[32..34].copy_from_slice(&(count as u16).to_le_bytes());
     }
 
+    pub fn set_max_key(&mut self, key: RowId) {
+        self.buf[48..56].copy_from_slice(&key.0.to_le_bytes());
+    }
+
+    /// Remove `count` entries from `first` on, each a separator with the child to its right. The
+    /// child before them is then responsible for their keys.
+    pub fn remove_entries(&mut self, first: usize, count: usize) {
+        let old = self.as_ref().key_count();
+        let entries = aligned_slice_mut::<InternalEntry>(self.buf, INTERNAL_ENTRIES_OFFSET, old);
+        entries.copy_within(first + count.., first);
+        self.set_key_count(old - count);
+    }
+
     /// Insert a sorted `(separator_key, right_child)` entry. Returns `Err(PageFull)` if full.
     pub fn insert_separator(&mut self, key: RowId, right_child: PageId) -> Result<()> {
         let count = self.as_ref().key_count();

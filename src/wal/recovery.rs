@@ -560,6 +560,19 @@ pub fn recover(
                 }
                 pages
             }
+            WalRecord::TreeUnlink {
+                table_id,
+                pages,
+                retired,
+            } => {
+                if frame.lsn > meta.lsn {
+                    for &page_id in retired {
+                        retired_pages.insert(page_id, (*table_id, frame.lsn));
+                        max_page_id_seen = max_page_id_seen.max(page_id.0.saturating_add(1));
+                    }
+                }
+                pages
+            }
             WalRecord::IndexBuildBegin {
                 table_id,
                 index_id,
@@ -774,7 +787,7 @@ pub fn recover(
         {
             continue;
         }
-        // The same holds for the leaves of a collapsed tree.
+        // The same holds for the leaves of a collapsed tree and for unlinked ones.
         if retired_pages
             .get(&page_id)
             .is_some_and(|&(_, retired_lsn)| frame.lsn < retired_lsn)

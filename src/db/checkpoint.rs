@@ -1,69 +1,196 @@
 use super::*;
 
+/// Dirty pages that a checkpoint may leave to the time when it blocks commits. Writing them takes
+/// about a millisecond.
+const CHECKPOINT_DIRTY_PAGES: usize = 64;
+/// How often it writes pages before that, while commits keep changing more.
+const CHECKPOINT_ROUNDS: usize = 3;
+
+/// How much a vacuum writes to the log before it syncs it. That takes about two milliseconds.
+const VACUUM_UNSYNCED_BYTES: u64 = 1 << 20;
+
+/// How far a vacuum of a table has got. It is only kept in memory.
+#[derive(Debug)]
+pub(crate) enum VacuumPosition {
+    Leaves(LeafVacuum),
+    /// In this index, or the next one if it was dropped.
+    Index(IndexId, IndexRangeCursor),
+    Done,
+}
+
+impl Default for VacuumPosition {
+    fn default() -> Self {
+        Self::Leaves(LeafVacuum::default())
+    }
+}
+
+/// What [`Database::vacuum_step`] did.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct VacuumStep {
+    /// The table and its indexes are done. The next step starts from the beginning.
+    pub done: bool,
+    /// Of this step only.
+    pub stats: VacuumStats,
+}
+
 impl Database {
-    /// Vacuum dead MVCC versions, compact fragmented PAX leaf pages, stamp committed hint bits,
-    /// and prune dead secondary index entries for a table.
+    /// Vacuum dead MVCC versions, compact fragmented PAX leaf pages, free empty ones, stamp
+    /// committed hint bits, and prune dead secondary index entries for a table.
+    ///
+    /// Works in short steps, so commits, DDL and checkpoints go on meanwhile. If the table is
+    /// dropped, it ends early.
     pub fn vacuum(&self, table_id: TableId) -> Result<VacuumStats> {
-        let _checkpoint = self.checkpoint_gate.read().unwrap();
+        self.get_table_handle(table_id)?;
+        let mut position = VacuumPosition::default();
+        let mut stats = VacuumStats::default();
+        self.vacuum_pages(table_id, &mut position, usize::MAX, &mut stats)?;
+        Ok(stats)
+    }
+
+    /// Do a part of [`Self::vacuum`], for a host that wants to decide when to go on. Visits about
+    /// `max_pages` leaves of the table and of its indexes, at least one, and remembers where it
+    /// stopped until the database closes. For an index, 256 entries count as a page.
+    ///
+    /// A step never blocks commits for longer than `vacuum` does, however large `max_pages` is.
+    /// Each step reclaims what no transaction can see at that time.
+    pub fn vacuum_step(&self, table_id: TableId, max_pages: usize) -> Result<VacuumStep> {
         let handle = self.get_table_handle(table_id)?;
-        let mut stats =
-            vacuum_table_with_sweeper(&self.bp, &self.txn_mgr, &handle, Some(&self.hint_sweeper))?;
+        // A panic leaves a position from which it can go on.
+        let mut position = (handle.vacuum_position.lock()).unwrap_or_else(|e| e.into_inner());
+        let mut stats = VacuumStats::default();
+        self.vacuum_pages(table_id, &mut position, max_pages.max(1), &mut stats)?;
+        let done = matches!(*position, VacuumPosition::Done);
+        if done {
+            *position = VacuumPosition::default();
+        }
+        Ok(VacuumStep { done, stats })
+    }
 
-        for index in self.table_index_handles(table_id) {
-            // Survey the whole index without excluding writers: one clustered point lookup per
-            // physical entry is far too much work to hold an exclusive lock for (measured at
-            // ~880 ms over 300k entries, which stalled an indexed INSERT for 601 ms when the
-            // exclusion covered the survey).
-            let leaves = collect_index_leaf_pages(&self.bp, &index)?;
-            let mut candidates = Vec::new();
-            for leaf_id in leaves {
-                stop::check()?;
-                let entries = snapshot_index_leaf_entries(&self.bp, &index, leaf_id)?;
-                for entry in entries {
-                    let rid = decode_entry_row_id(&entry)?;
-                    let prefix = strip_row_id(&entry);
-                    if !row_has_live_key(&self.bp, &handle, rid, &index.def.column_indices, prefix)?
-                    {
-                        candidates.push(entry);
-                    }
-                }
+    /// Go on from `position` until it is `Done` or `max_pages` were visited.
+    fn vacuum_pages(
+        &self,
+        table_id: TableId,
+        position: &mut VacuumPosition,
+        max_pages: usize,
+        stats: &mut VacuumStats,
+    ) -> Result<()> {
+        let mut left = max_pages;
+        loop {
+            // Compacted pages go to the log. Freeing or evicting a page syncs it while others wait
+            // for a lock, so keep what is left to sync short. Before the first batch, that is what
+            // others have written.
+            if self.wal.unsynced_bytes() > VACUUM_UNSYNCED_BYTES {
+                self.wal.sync_without_blocking()?;
             }
-
-            // The survey's answers are only hints: a writer may have revived any of these keys
-            // while it ran. Re-decide and prune inside the exclusion, in bounded batches so a
-            // large vacuum cannot stall indexed writers for the whole prune either. Each batch
-            // re-checks and prunes under one acquisition, which is what makes the decision and
-            // the deletion atomic with respect to indexed base mutation.
-            const PRUNE_BATCH: usize = 256;
-            for batch in candidates.chunks(PRUNE_BATCH) {
-                stop::check()?;
-                let _shield = stop::shield();
-                let mut dead_keys = Vec::with_capacity(batch.len());
-                let maintenance = handle.index_maintenance_lock.write().unwrap();
-                for entry in batch {
-                    let rid = decode_entry_row_id(entry)?;
-                    let prefix = strip_row_id(entry);
-                    if !row_has_live_key(&self.bp, &handle, rid, &index.def.column_indices, prefix)?
-                    {
-                        dead_keys.push(entry.clone());
-                    }
+            let (visited, blocked_others) = match self.vacuum_batch(table_id, position, left, stats)
+            {
+                // Dropped since the last batch. Its pages are free.
+                Err(Error::TableIdNotFound(id)) if id == table_id => {
+                    *position = VacuumPosition::Done;
+                    (0, false)
                 }
-                #[cfg(test)]
-                {
-                    let hook = self.test_vacuum_prune_hook.lock().unwrap().take();
-                    if let Some(hook) = hook {
-                        hook();
-                    }
-                }
-                stats.index_entries_reclaimed += prune_index_entries(&self.bp, &index, &dead_keys)?;
-                drop(maintenance);
-                // `RwLock` favours queued writers, so without an explicit hand-off a long run
-                // of batches can keep an indexed writer waiting across many of them.
-                std::thread::yield_now();
+                result => result?,
+            };
+            left = left.saturating_sub(visited);
+            if left == 0 || matches!(position, VacuumPosition::Done) {
+                return Ok(());
+            }
+            if blocked_others {
+                let_others_in();
             }
         }
+    }
 
-        Ok(stats)
+    /// Visit a few pages. Returns their number and whether writers had to wait.
+    ///
+    /// Holds `checkpoint_gate` only for this long: whoever waits for it to write keeps out all
+    /// commits. So the table and its indexes can change between two batches, and nothing but
+    /// `position` is remembered.
+    fn vacuum_batch(
+        &self,
+        table_id: TableId,
+        position: &mut VacuumPosition,
+        max_pages: usize,
+        stats: &mut VacuumStats,
+    ) -> Result<(usize, bool)> {
+        stop::check()?;
+        let _checkpoint = self.checkpoint_gate.read().unwrap();
+        let handle = self.get_table_handle(table_id)?;
+        let (index_id, cursor) = match position {
+            VacuumPosition::Leaves(progress) => {
+                let before = stats.pages_scanned;
+                vacuum_leaves(
+                    &self.bp,
+                    &self.txn_mgr,
+                    &handle,
+                    Some(&self.hint_sweeper),
+                    max_pages,
+                    progress,
+                    stats,
+                )?;
+                if progress.is_done() {
+                    *position = VacuumPosition::Index(IndexId(0), IndexRangeCursor::new(&[]));
+                }
+                return Ok((stats.pages_scanned - before, true));
+            }
+            VacuumPosition::Index(index_id, cursor) => (index_id, cursor),
+            VacuumPosition::Done => return Ok((0, false)),
+        };
+        let indexes = self.table_index_handles(table_id);
+        let rest = indexes.iter().filter(|index| index.index_id() >= *index_id);
+        let Some(index) = rest.min_by_key(|index| index.index_id()) else {
+            *position = VacuumPosition::Done;
+            return Ok((0, false));
+        };
+        if index.index_id() != *index_id {
+            *index_id = index.index_id();
+            *cursor = IndexRangeCursor::new(&[]);
+        }
+
+        // Look for candidates without excluding writers, because each entry takes a point lookup.
+        // An error must not move the position, so advance a copy.
+        let mut next = cursor.clone();
+        let Some(entries) = next.next_keys(&self.bp, index, None, usize::MAX)? else {
+            *position = VacuumPosition::Index(IndexId(index_id.0 + 1), IndexRangeCursor::new(&[]));
+            return Ok((0, false));
+        };
+        let columns = &index.def.column_indices;
+        let is_live = |entry: &[u8]| {
+            let row_id = decode_entry_row_id(entry)?;
+            row_has_live_key(&self.bp, &handle, row_id, columns, strip_row_id(entry))
+        };
+        let mut candidates = Vec::new();
+        for entry in entries {
+            stop::check()?;
+            if !is_live(&entry)? {
+                candidates.push(entry);
+            }
+        }
+        let blocks = !candidates.is_empty();
+        if blocks {
+            // A writer may have revived any of these keys meanwhile. Decide again and prune under
+            // one acquisition, which is what makes the two atomic with respect to indexed base
+            // mutation. There are at most as many as `next_keys` returns, so writers do not wait
+            // long.
+            let _shield = stop::shield();
+            let _maintenance = handle.index_maintenance_lock.write().unwrap();
+            let mut dead_keys = Vec::with_capacity(candidates.len());
+            for entry in candidates {
+                if !is_live(&entry)? {
+                    dead_keys.push(entry);
+                }
+            }
+            #[cfg(test)]
+            {
+                let hook = self.test_vacuum_prune_hook.lock().unwrap().take();
+                if let Some(hook) = hook {
+                    hook();
+                }
+            }
+            stats.index_entries_reclaimed += prune_index_entries(&self.bp, index, &dead_keys)?;
+        }
+        *cursor = next;
+        Ok((1, blocks))
     }
 
     /// Vacuum a system table and give back the pages it no longer needs, see [`collapse_tree`].
@@ -111,11 +238,15 @@ impl Database {
     /// Checkpoints every materialized view first, while commits continue. If that fails, the
     /// WAL is left alone and the error is returned. The same if it is cancelled, which it can be
     /// until the record is written. Views and pages that were already saved stay saved.
+    ///
+    /// Commits wait only while the pages are written that have changed since a first pass, and
+    /// until the log is replaced.
     pub fn checkpoint(&self) -> Result<Lsn> {
         // Held to the end, so that view checkpoints and this one take turns at the WAL.
         let pass = self.view_checkpoints.lock_pass();
         self.view_checkpoints.checkpoint_all(&pass)?;
-        let _checkpoint = self.checkpoint_gate.write().unwrap();
+        self.write_before_checkpoint()?;
+        let gate = self.checkpoint_gate.write().unwrap();
         {
             let catalog = self.catalog.read().unwrap();
             if let Some(table_id) = catalog.incomplete_drop {
@@ -187,8 +318,9 @@ impl Database {
         // `CdcStats::degraded` / `CdcStats::degraded_retryable`. A permanent (non-retryable)
         // degradation is an already-acknowledged gap, so it must not block truncation.
         let cdc_retryably_degraded = self.cdc.requires_wal_repair();
-        let ck_lsn = if no_active_txns && !cdc_retryably_degraded {
-            self.wal.reset_with_checkpoint(ck_record, image)?
+        let (ck_lsn, old_log) = if no_active_txns && !cdc_retryably_degraded {
+            let (lsn, old) = self.wal.reset_with_checkpoint(ck_record, image)?;
+            (lsn, Some(old))
         } else {
             let lsn = self.wal.append(TxnId::NONE, ck_record)?;
             self.wal.append(
@@ -199,13 +331,33 @@ impl Database {
                 },
             )?;
             self.wal.flush_sync()?;
-            lsn
+            (lsn, None)
         };
 
+        // The log has a copy of this page, which recovery prefers as long as it is newer. So
+        // commits need not wait for it. `pass` keeps the next checkpoint out.
+        drop(gate);
+        drop(old_log);
         self.disk
             .write_page_prechecksummed(PageId::META, &meta_buf)?;
         self.disk.sync()?;
 
         Ok(ck_lsn)
+    }
+
+    /// Do most of the work of a checkpoint while commits go on: write the log, the CDC log and
+    /// the changed pages to disk. Evicting a page writes it in the same way. Nothing relies on
+    /// this, the checkpoint does all of it again for what has changed since.
+    fn write_before_checkpoint(&self) -> Result<()> {
+        self.wal.sync_without_blocking()?;
+        self.cdc.sync_without_blocking()?;
+        for _ in 0..CHECKPOINT_ROUNDS {
+            if self.bp.dirty_pages() <= CHECKPOINT_DIRTY_PAGES {
+                break;
+            }
+            self.bp.flush_all()?;
+            self.wal.sync_without_blocking()?;
+        }
+        Ok(())
     }
 }

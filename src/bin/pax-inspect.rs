@@ -875,9 +875,9 @@ fn cmd_verify(db_dir: &Path) -> fdb::Result<()> {
     // 3. Verify free list chain has no cycles.
     let mut cur = meta.free_list_head;
     let mut free_count = 0usize;
+    let mut reused = "";
     while !cur.is_none() {
-        free_count += 1;
-        if free_count > num_pages as usize {
+        if free_count >= num_pages as usize {
             return Err(fdb::Error::CorruptPage {
                 page_id: cur,
                 reason: "cycle detected in free list".into(),
@@ -885,15 +885,23 @@ fn cmd_verify(db_dir: &Path) -> fdb::Result<()> {
         }
         let buf = disk.read_page(cur)?;
         let hdr = PageHeader::read_from(&buf, Some(cur))?;
+        // The meta page has the list as of the last checkpoint. A page that was taken from it since
+        // has a newer LSN, and what follows it is no longer known. Opening the database rebuilds
+        // the list.
+        if hdr.page_type != PageType::Free && hdr.lsn > meta.lsn {
+            reused = ", up to one that is in use since the last checkpoint";
+            break;
+        }
         if hdr.page_type != PageType::Free {
             return Err(fdb::Error::CorruptPage {
                 page_id: cur,
                 reason: format!("non-Free page {:?} in free list", hdr.page_type),
             });
         }
+        free_count += 1;
         cur = read_free_page_next(&buf);
     }
-    println!("  [OK] Free list verified ({} free pages).", free_count);
+    println!("  [OK] Free list verified ({free_count} free pages{reused}).");
 
     // 4. Verify WAL frames. Read before the ownership accounting below, which needs to know
     // whether the on-disk catalog is authoritative.

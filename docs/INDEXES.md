@@ -520,26 +520,25 @@ Because `UPDATE`, `DELETE`, and aborted `UPDATE`s do not remove old entries from
 
 ```mermaid
 flowchart TD
-    V["Database::vacuum(table_id)"] --> P1["Phase 1: vacuum_table_with_sweeper\nReclaim dead PAX slots below oldest_active_read_ts()"]
+    V["Database::vacuum(table_id)"] --> P1["Phase 1: vacuum_leaves, in batches\nReclaim dead PAX slots below oldest_active_read_ts()"]
     P1 --> LOOP["For each secondary index on table"]
-    LOOP --> S1["Phase 2a (lock-free survey):\ncollect_index_leaf_pages + snapshot_index_leaf_entries"]
+    LOOP --> S1["Phase 2a (survey without index_maintenance_lock):\nIndexRangeCursor::next_keys, up to 256 entries"]
     S1 --> S2["For each entry (prefix || row_id):\ncheck row_has_live_key(row_id, prefix)"]
     S2 -- "false (no occupied PAX slot has prefix)" --> CAND["Add to candidates list"]
     S2 -- "true" --> KEEP["Keep entry"]
-    CAND --> BATCH["Phase 2b: Chunk candidates into batches of PRUNE_BATCH = 256"]
-    BATCH --> EXCL["Acquire TableHandle::index_maintenance_lock.write()"]
+    CAND --> EXCL["Phase 2b: Acquire TableHandle::index_maintenance_lock.write()"]
     EXCL --> RECHECK["Re-verify row_has_live_key for each entry in batch"]
     RECHECK --> PRUNE["prune_index_entries(dead_keys):\n1. index.smo_lock.write()\n2. delete_key + log WalRecord::IndexDelete\n3. Compact touched leaves with dead_bytes >= page_size / 8"]
     PRUNE --> DROP["Release index_maintenance_lock.write()"]
-    DROP --> YIELD["std::thread::yield_now() (hand off to waiting writers)"]
-    YIELD --> NEXT{"More batches?"}
-    NEXT -- "Yes" --> BATCH
+    DROP --> YIELD["Release checkpoint_gate and sleep for a moment\n(hand off to waiting writers)"]
+    YIELD --> NEXT{"More entries?"}
+    NEXT -- "Yes" --> S1
     NEXT -- "No" --> DONE["Add count to VacuumStats.index_entries_reclaimed"]
 ```
 
 ### 7.1 Why `row_has_live_key` ignores MVCC visibility
 
-`row_has_live_key` ([`src/btree/mod.rs`](../src/btree/mod.rs)) checks whether `row_id` currently has **any occupied slot** on its PAX leaf whose projected indexed columns encode to `target_prefix` — deliberately ignoring `xmin` and `xmax`. As long as an older snapshot can still see a version (so Phase 1's `vacuum_table_with_sweeper` did not clear its PAX slot), or an uncommitted writer holds an occupied slot with that key, `row_has_live_key` returns `true` and the index entry is preserved. Once Phase 1 clears the dead PAX slot (because all active snapshots are newer than its deletion `commit_ts`), `row_has_live_key` returns `false` and the index entry becomes eligible for pruning.
+`row_has_live_key` ([`src/btree/mod.rs`](../src/btree/mod.rs)) checks whether `row_id` currently has **any occupied slot** on its PAX leaf whose projected indexed columns encode to `target_prefix` — deliberately ignoring `xmin` and `xmax`. As long as an older snapshot can still see a version (so Phase 1 did not clear its PAX slot), or an uncommitted writer holds an occupied slot with that key, `row_has_live_key` returns `true` and the index entry is preserved. Once Phase 1 clears the dead PAX slot (because all active snapshots are newer than its deletion `commit_ts`), `row_has_live_key` returns `false` and the index entry becomes eligible for pruning.
 
 ### 7.2 Preventing the writer-revival race
 
@@ -549,8 +548,8 @@ Without coordination between writers and `VACUUM`, a subtle data-loss race can h
 3. `VACUUM` then deletes `(K, rid)`, permanently losing a live index entry (which MVCC recheck cannot recover and which can even break `UNIQUE` enforcement).
 
 `Database::vacuum` eliminates this race without stalling writers across a full index scan:
-- **Phase 2a (Survey):** Scans all index leaves and probes `row_has_live_key` **without** holding `index_maintenance_lock`, producing only a hint list of candidate dead keys.
-- **Phase 2b (Bounded atomic prune):** Processes candidates in batches of **`PRUNE_BATCH = 256`**, acquiring `TableHandle::index_maintenance_lock.write()` per batch, **re-checking** `row_has_live_key` under the exclusive lock, calling `prune_index_entries`, releasing the lock, and yielding (`std::thread::yield_now()`) so queued writers can proceed between batches.
+- **Phase 2a (Survey):** Reads up to 256 entries and probes `row_has_live_key` **without** holding `index_maintenance_lock`, producing only a hint list of candidate dead keys.
+- **Phase 2b (Bounded atomic prune):** Processes these candidates, acquiring `TableHandle::index_maintenance_lock.write()`, **re-checking** `row_has_live_key` under the exclusive lock, calling `prune_index_entries`, and releasing the lock. Then it sleeps for a moment, so queued writers can proceed, and goes on after the last entry it read. The position is a key, so splits in between do not matter.
 - **Invariant:** Only `INSERT` and `UPDATE` can flip `row_has_live_key` from `false` to `true`, and both hold `index_maintenance_lock.read()`. `DELETE` (stamps `xmax`), `undo_rows` (clears slots or `xmax`), and base-table `vacuum_table` (clears dead slots or aborted `xmax`) can never introduce a new `(row_id, prefix)` pair, so they need not acquire `index_maintenance_lock`.
 - **Leaf compaction threshold:** Inside `prune_index_entries` ([`src/index/mod.rs`](../src/index/mod.rs)), any touched leaf whose `dead_bytes >= page_size / 8` (4,096 B on a 32 KiB page) is immediately compacted via `build_compacted` and logged as a `WalRecord::PageImage`. Smaller amounts of `dead_bytes` remain until either a future vacuum crosses the threshold or an insert hits `PageFull`.
 

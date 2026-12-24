@@ -90,19 +90,23 @@ checkpoints explicitly via:
 - REPL: `.checkpoint`
 - Rust: `Database::checkpoint()` (returns the `Checkpoint` record's `Lsn`)
 
-`Database::checkpoint()` acquires `checkpoint_gate.write()`, which drains active mutations and
-pauses new transactions, DDL, vacuums, and hint sweeps for the duration of the flush:
+`Database::checkpoint()` works in two parts. First it syncs `wal.log` and the CDC log, and writes the
+changed pages, while commits go on. It repeats this, at most three times, as long as more than 64
+pages have changed meanwhile. Then it acquires `checkpoint_gate.write()`, which drains active
+mutations and pauses new transactions, DDL, vacuums, and hint sweeps. Only what has changed since is
+left to write. The last write of the meta page happens after commits go on again:
 
 ```mermaid
 flowchart TD
-    START["Database::checkpoint()"] --> GATE["Acquire checkpoint_gate.write()\nCheck no incomplete_drop / broken tree"]
+    START["Database::checkpoint()"] --> PRE["Sync wal.log and the active .clog,\nup to 3 times bp.flush_all()\n(commits go on)"]
+    PRE --> GATE["Acquire checkpoint_gate.write()\nCheck no incomplete_drop / broken tree"]
     GATE --> CDC["cdc.flush_and_sync()\n(fdatasync active .clog + atomic manifest.current)"]
     CDC --> CAT["persist_catalog() + wal.flush_sync()"]
     CAT --> FLUSH["bp.flush_all()\n(write & fsync all dirty pages to data.pax)"]
     FLUSH --> CHECK{"no_active_txns AND\n!cdc_retryably_degraded?"}
     CHECK -- "Yes" --> RESET["wal.reset_with_checkpoint()\nwrite temp checkpoint WAL with\nCheckpoint + PageImage(META), fsync, atomic rename"]
     CHECK -- "No" --> APPEND["Append Checkpoint + PageImage(META)\nto existing wal.log and wal.flush_sync()\n(WAL is NOT truncated)"]
-    RESET --> META["Write PageId(0) MetaPage to data.pax\nand disk.sync()"]
+    RESET --> META["Release checkpoint_gate, then\nwrite PageId(0) MetaPage to data.pax\nand disk.sync()"]
     APPEND --> META
 ```
 
@@ -132,27 +136,31 @@ CHECKPOINT (lsn=34)
 ```
 
 What `Database::vacuum` actually does ([`db.rs`](../src/db/mod.rs), [`btree/mod.rs`](../src/btree/mod.rs)):
-1. Computes `gc_horizon = txn_mgr.oldest_active_read_ts()`. Any long-lived read transaction or
+1. Works in batches of at most 16 leaves or about 1 ms. After each it releases all locks, so commits,
+   DDL and checkpoints get in between. `DROP TABLE` ends a vacuum of that table.
+2. Computes `gc_horizon = txn_mgr.oldest_active_read_ts()` for each batch. Any long-lived read transaction or
    unconsumed `SqlBatchStream` holds `gc_horizon` back; dead versions deleted at `commit_ts >=
    gc_horizon` are not yet reclaimable.
-2. Walks every `PaxLeaf` under `table.smo_lock.write()`. A leaf is compacted and logged as a single
+3. Visits every `PaxLeaf` under `table.smo_lock.write()`. A leaf is compacted and logged as a single
    `WalRecord::LeafCompaction` if **any** of the following holds:
    - At least one dead slot is reclaimable (`reclaimed > 0`),
    - At least one aborted `xmax` can be cleared (`aborted_xmax_cleared > 0`),
    - Reclaimable varlen heap bytes reach `page_size / 8` (`heap_dead_bytes >= page_size / 8`), or
    - The leaf has an older schema (`leaf.num_columns() < schema.columns.len()` after `ALTER TABLE ADD COLUMN`) and its rows fit in one page with the added columns.
-3. Compaction frees abandoned overflow chains (enumerating every page of each chain in the
+4. Compaction frees abandoned overflow chains (enumerating every page of each chain in the
    `LeafCompaction` WAL record and pushing them onto the `data.pax` free list), adaptively resizes
    `slot_capacity` (`N`) to observed average varlen size, and stamps exact `xmin_committed_hint`
    bits and `max_commit_ts`. Leaves that do not need compaction still receive in-place hint stamps.
-4. For each secondary index on the table, vacuum surveys index leaf entries without holding an
-   exclusive lock, then re-verifies and prunes dead entries in batches of `256` (`PRUNE_BATCH`)
-   under `table.index_maintenance_lock.write()`, yielding between batches so indexed OLTP writers
-   are not starved.
-5. **What `VACUUM` does not do:**
-   - It does **not** unlink or merge empty `PaxLeaf` pages or shrink `data.pax` on disk. Empty leaves
-     remain in the B+ tree and reuse their slots for future inserts in their `RowId` fence range.
-     The internal table that stores the positions of ingest streams is an exception. The engine
+5. Takes empty leaves out of the tree and puts them on the free list, where every table can use them
+   (`pages_freed`). One `WalRecord::TreeUnlink` describes this for all adjacent leaves with the same
+   parent. The leaf for new rows always stays. The first leaf below an internal page stays too, unless
+   it is the only one. Then the internal page is freed with it, which may take a second `VACUUM`.
+6. For each secondary index on the table, vacuum reads up to 256 entries at a time without holding an
+   exclusive lock, then re-verifies and prunes the dead ones under
+   `table.index_maintenance_lock.write()`, and lets indexed OLTP writers in before it goes on.
+7. **What `VACUUM` does not do:**
+   - It does **not** merge leaves that have a few rows left, free empty pages of indexes, or shrink
+     `data.pax` on disk. The internal table that stores the positions of ingest streams is an exception. The engine
      vacuums it on first use and after every 100,000 changes, and frees all pages but one if the
      remaining rows fit in it. They do for a few hundred streams with short names. The table of users
      and rights is vacuumed when the database opens.
@@ -160,6 +168,16 @@ What `Database::vacuum` actually does ([`db.rs`](../src/db/mod.rs), [`btree/mod.
      to `IndexLeaf::dead_bytes`, which is reclaimed when that index leaf next compacts or splits).
    - It is **completely decoupled from CDC retention**: lagging CDC slots never block `VACUUM`, and
      `VACUUM` never truncates `<db_dir>/cdc/`.
+
+**In steps.** `Database::vacuum_step(table_id, max_pages)` cleans at most `max_pages` leaves, or a few
+groups of index entries, and remembers where it stopped. The next call goes on from there, until
+`VacuumStep::done`. So an application can vacuum while it is idle and stop at any time. The position
+is kept in memory only. After a reopen, the next step starts from the beginning.
+
+**How long commits wait.** Checkpoints and vacuums sync `wal.log`, and a commit that wants to write to
+it can have to wait for that. So the longest wait depends on the disk. With 1,000,000 changed rows, it
+was often below 10 ms for a checkpoint and mostly 7 to 50 ms for a vacuum on the test computer. If the
+disk stalls, commits wait for as long as it does.
 
 ### Explicit hint sweeping
 
@@ -176,7 +194,7 @@ An `fdb` database directory contains five storage areas with distinct growth and
 
 | Path | Durable? | Growth driver | Reclamation / Shrink behavior |
 | --- | --- | --- | --- |
-| `data.pax` | Yes | Allocated pages (`MetaPage`, `CatalogPage`, `PaxLeaf`, `BTreeInternal`, `IndexLeaf`, `IndexInternal`, `Overflow`). File size is `next_page_id * page_size`. | **Never shrinks on disk.** [`DiskManager`](../src/storage/disk.rs) never truncates `data.pax`. Freed pages (`DROP TABLE`, `DROP INDEX`, and abandoned `Overflow` chains freed by `LeafCompaction` / `VACUUM`) are linked onto `free_list_head` (`PageType::Free`) and reused by future `allocate_page()` calls. |
+| `data.pax` | Yes | Allocated pages (`MetaPage`, `CatalogPage`, `PaxLeaf`, `BTreeInternal`, `IndexLeaf`, `IndexInternal`, `Overflow`). File size is `next_page_id * page_size`. | **Never shrinks on disk.** [`DiskManager`](../src/storage/disk.rs) never truncates `data.pax`. Freed pages (`DROP TABLE`, `DROP INDEX`, empty leaves freed by `VACUUM`, and abandoned `Overflow` chains freed by `LeafCompaction` / `VACUUM`) are linked onto `free_list_head` (`PageType::Free`) and reused by future `allocate_page()` calls. |
 | `wal.log` | Yes | Every write mutation, full `PageImage` on splits/compactions/catalog updates, `LogicalDeltaChunk`s when CDC recording is armed, and `TxnCommit`/`TxnAbort`/`Checkpoint` frames. | Replaced (shrunk to 2 frames: `Checkpoint` + `PageImage(META)`) **only** when `Database::checkpoint()` runs with no active transactions and `!cdc_retryably_degraded`. While replacing, `wal.checkpoint.<pid>.<id>` briefly exists alongside `wal.log` before atomic rename. |
 | `cdc/` (`seg_*.clog`, `manifest.current`) | Yes | Committed logical Z-set deltas + selective DDL events only for tables enabled by persisted `CatalogData::cdc_config`, active durable base slots, or non-constant materialized views (default `CdcCaptureMode::Auto` records nothing when unused). Segments rotate at `segment_size_bytes` (default 64 MiB). | 4-tier per-table retention (`max_retention_bytes` > `max_retention_secs` > active consumer pins > `min_retention_secs` for enabled tables). Newly disabled tables (such as after `DROP MATERIALIZED VIEW`) reclaim sealed segments immediately via O(1) whole-segment unlink or off-lock mixed-segment compaction. |
 | `views/` | Yes | One checkpoint per materialized view: its output and all operator state, about the size of that state after compaction. | The files of the previous checkpoint are deleted once a new one is current, so both exist for a moment. `DROP MATERIALIZED VIEW` deletes the directory and automatically disables unshared base-table CDC. Files still being read go when the reader closes. With [durable view subscriptions](CDC.md#durable-view-subscriptions) also `v_<id>/cdc/`, governed independently per view by `min_retention_secs`, `max_retention_secs`, and `max_retention_bytes` (default 4 GiB). |

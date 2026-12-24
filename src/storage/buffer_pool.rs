@@ -851,6 +851,12 @@ impl BufferPool {
         }
     }
 
+    /// Pages that [`Self::flush_all`] would write now.
+    pub(crate) fn dirty_pages(&self) -> usize {
+        let dirty = |frame: &&Frame| frame.dirty.load(Ordering::Relaxed);
+        self.frames.iter().filter(dirty).count()
+    }
+
     /// Flush all dirty pages in the buffer pool to `data.pax` (enforcing WAL-before-data) and fsync.
     /// If the statement of this thread is cancelled, some pages stay dirty.
     pub fn flush_all(&self) -> Result<()> {
@@ -1004,12 +1010,27 @@ impl BufferPool {
     ) -> Result<Lsn> {
         let _shield = stop::shield();
         let mut state = self.state.lock().unwrap();
+        while pages.iter().any(|&page| Self::in_transit(&state, page)) {
+            state = self.io_cv.wait(state).unwrap();
+        }
         for &page_id in pages {
             self.ensure_unpinned(&state, page_id)?;
         }
         let lsn = log_retirement()?;
         self.reclaim_pages_locked(&mut state, pages, lsn)?;
         Ok(lsn)
+    }
+
+    /// Whether a thread is writing `page_id` back to evict it, or reading it. Its frame counts as
+    /// pinned meanwhile, although maybe nobody uses the page. That thread needs no latch except
+    /// the one of this frame, so one can wait for it while holding others.
+    fn in_transit(state: &PoolState, page_id: PageId) -> bool {
+        state.page_table.get(&page_id).is_some_and(|&fid| {
+            matches!(
+                state.frame_states[fid],
+                FrameState::Loading | FrameState::Evicting { .. }
+            )
+        })
     }
 
     fn ensure_unpinned(&self, state: &PoolState, page_id: PageId) -> Result<()> {
@@ -1065,7 +1086,7 @@ impl BufferPool {
         first_page: PageId,
         out: &mut Vec<PageId>,
     ) -> Result<()> {
-        let state = self.state.lock().unwrap();
+        let mut state = self.state.lock().unwrap();
         let mut seen = HashSet::new();
         let mut cur = first_page;
         while !cur.is_none() {
@@ -1074,6 +1095,9 @@ impl BufferPool {
                     page_id: cur,
                     reason: "cycle detected in overflow page chain".into(),
                 });
+            }
+            while Self::in_transit(&state, cur) {
+                state = self.io_cv.wait(state).unwrap();
             }
             // A pinned page cannot be retired, so reject the chain before latching it: the
             // pin holder may be the one blocking on this page's data latch.
@@ -1283,6 +1307,51 @@ mod tests {
         let (disk, _) = DiskManager::open_or_create(dir.join("data.pax"), 8192).unwrap();
         let wal = WalManager::open_or_create(dir.join("wal.log"), true).unwrap();
         (dir, BufferPool::new(16, Arc::new(disk), Arc::new(wal)))
+    }
+
+    /// The thread that evicts a page pins its frame. Nobody uses the page, so freeing it must
+    /// neither fail nor lose what the other thread does.
+    #[test]
+    fn pages_that_are_being_evicted_can_be_freed() {
+        let (dir, pool) = test_pool("free_evicted");
+        for chain in [false, true] {
+            let head = pool.write_overflow_chain(TableId(1), b"value").unwrap();
+            let others: Vec<_> = (0..16)
+                .map(|_| pool.write_overflow_chain(TableId(1), b"other").unwrap())
+                .collect();
+            // Only the frame of `head` can be evicted.
+            pool.flush_all().unwrap();
+            drop(pool.fetch_write(head).map(|mut page| page.with_mut(|_| ())));
+            let pins: Vec<_> = (others.iter())
+                .take(15)
+                .map(|&page| pool.fetch_read(page).unwrap())
+                .collect();
+            let (evicting, wait) = std::sync::mpsc::channel();
+            let (go_on, blocked) = std::sync::mpsc::channel::<()>();
+            *pool.disk.test_write_hook.lock().unwrap() = Some(Box::new(move || {
+                evicting.send(()).unwrap();
+                blocked.recv().unwrap();
+                Ok(())
+            }));
+            std::thread::scope(|scope| {
+                scope.spawn(|| drop(pool.fetch_read(others[15]).unwrap()));
+                wait.recv().unwrap();
+                let free = scope.spawn(|| match chain {
+                    true => pool.free_overflow_chain(head, Lsn::ZERO),
+                    false => pool.free_page(head, Lsn::ZERO),
+                });
+                std::thread::sleep(std::time::Duration::from_millis(50));
+                let waits = !free.is_finished();
+                go_on.send(()).unwrap();
+                free.join().unwrap().unwrap();
+                assert!(waits);
+            });
+            assert_eq!(pool.disk.alloc_state().1, head);
+            assert_eq!(pool.disk.allocate_page().unwrap(), head);
+            drop(pins);
+        }
+        drop(pool);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
