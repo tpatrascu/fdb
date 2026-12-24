@@ -32,12 +32,12 @@ pub(super) fn command_kind(sig: &[&Token]) -> Option<StatementKind> {
     let first = |word| sig.first().is_some_and(|token| is_unquoted_kw(token, word));
     if first("show") {
         Some(StatementKind::Show)
-    } else if is_create_trigger(sig) || super::preprocess::is_trigger_command(sig) {
+    } else if is_create_trigger(sig) || super::parse::is_trigger_command(sig) {
         Some(StatementKind::Schema)
     } else if super::rights::is_rights_command(sig)
         || first("checkpoint")
         // `CREATE MATERIALIZED VIEW` is one of the custom statements as well.
-        || first("alter") && super::preprocess::starts_with_custom_statement(sig)
+        || first("alter") && super::parse::starts_with_custom_statement(sig)
     {
         Some(StatementKind::Admin)
     } else {

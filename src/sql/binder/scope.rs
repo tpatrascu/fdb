@@ -17,13 +17,21 @@ pub(super) enum CteEntry {
     Reserved { is_self: bool },
 }
 
-pub(super) struct BinderCtx<'db> {
+#[derive(Clone, Copy, Default)]
+pub(crate) struct ViewExpansion {
+    pub(crate) depth: usize,
+    pub(crate) count: usize,
+    /// Set if a limit is the reason why the statement cannot be bound.
+    pub(crate) exceeded: bool,
+}
+
+pub(crate) struct BinderCtx<'db> {
     db: &'db dyn RelationCatalog,
     pub(super) exts: &'db CteExtensions,
     pub(super) cte_scopes: Vec<HashMap<String, CteEntry>>,
-    pub(super) next_cte_id: u32,
-    pub(super) bindings: QueryBindings,
-    pub(super) expansion: ViewExpansion,
+    pub(crate) next_cte_id: u32,
+    pub(crate) bindings: QueryBindings,
+    pub(crate) expansion: ViewExpansion,
     /// Expression levels open on the current path, see [`MAX_PATH_EXPR_DEPTH`].
     expr_depth: usize,
     /// Active when probing whether a `WITH RECURSIVE` CTE actually references its group.
@@ -34,7 +42,7 @@ pub(super) struct BinderCtx<'db> {
 }
 
 impl<'db> BinderCtx<'db> {
-    pub(super) fn new(db: &'db dyn RelationCatalog, exts: &'db CteExtensions) -> Self {
+    pub(crate) fn new(db: &'db dyn RelationCatalog, exts: &'db CteExtensions) -> Self {
         Self {
             db,
             exts,
@@ -102,7 +110,7 @@ fn apply_column_aliases(
     Ok(())
 }
 
-pub(super) fn bind_relation(
+pub(crate) fn bind_relation(
     db: &dyn RelationCatalog,
     name: &str,
     alias: Option<&ast::Ident>,
@@ -239,7 +247,7 @@ fn reject_unsupported_table_modifiers(
 }
 
 /// Name and alias of the target of a write.
-pub(super) fn dml_table_factor(
+pub(crate) fn dml_table_factor(
     factor: ast::TableFactor,
 ) -> Result<(String, Option<ast::TableAlias>)> {
     match factor {
@@ -583,7 +591,7 @@ fn bind_unnest_factor(
     })
 }
 
-pub(super) fn bind_table_factor_query(
+pub(crate) fn bind_table_factor_query(
     ctx: &mut BinderCtx<'_>,
     factor: &ast::TableFactor,
     offset: usize,
@@ -904,7 +912,7 @@ pub(super) fn bind_table_factor_query(
     }
 }
 
-pub(super) fn derived_relation(
+pub(crate) fn derived_relation(
     query: BoundQuery,
     name: String,
     alias: String,
@@ -983,8 +991,8 @@ fn restricted_relation(
     })
 }
 
-pub(super) struct Scope<'a> {
-    pub(super) relations: Vec<&'a BoundRelation>,
+pub(crate) struct Scope<'a> {
+    pub(crate) relations: Vec<&'a BoundRelation>,
     /// When `true` (used in `ON CONFLICT DO UPDATE`), unqualified column names resolve
     /// exclusively against `relations[0]` (the target table) rather than `excluded`.
     pub(super) unqualified_primary_only: bool,
@@ -1024,7 +1032,7 @@ impl<'a> Scope<'a> {
     }
 
     /// Unqualified names only reach the first relation.
-    pub(super) fn primary_only(relations: Vec<&'a BoundRelation>) -> Self {
+    pub(crate) fn primary_only(relations: Vec<&'a BoundRelation>) -> Self {
         Self {
             unqualified_primary_only: true,
             ..Self::new(relations)
@@ -1035,11 +1043,11 @@ impl<'a> Scope<'a> {
         Self::new(Vec::new())
     }
 
-    pub(super) fn from_single(rel: &'a BoundRelation) -> Self {
+    pub(crate) fn from_single(rel: &'a BoundRelation) -> Self {
         Self::new(vec![rel])
     }
 
-    pub(super) fn of_from(from: &'a BoundFrom) -> Self {
+    pub(crate) fn of_from(from: &'a BoundFrom) -> Self {
         Self {
             relations: from.relations().collect(),
             unqualified_primary_only: false,
@@ -1055,7 +1063,7 @@ impl<'a> Scope<'a> {
         scope
     }
 
-    pub(super) fn for_on_conflict_update(
+    pub(crate) fn for_on_conflict_update(
         target: &'a BoundRelation,
         excluded: &'a BoundRelation,
     ) -> Self {
@@ -1066,7 +1074,7 @@ impl<'a> Scope<'a> {
     }
 
     /// The columns of `SELECT *`, leaving out the relation at offset `except`.
-    pub(super) fn star_columns(&self, except: Option<usize>) -> Vec<(ColumnMeta, HirExpr)> {
+    pub(crate) fn star_columns(&self, except: Option<usize>) -> Vec<(ColumnMeta, HirExpr)> {
         let slot = |index: usize, c: &ScopeColumn| {
             (
                 ColumnMeta::new(&c.name, c.data_type, c.nullable),
@@ -1108,7 +1116,7 @@ impl<'a> Scope<'a> {
             .expect("star item names a scope column")
     }
 
-    pub(super) fn hir_expr_is_nullable(&self, expr: &HirExpr) -> bool {
+    pub(crate) fn hir_expr_is_nullable(&self, expr: &HirExpr) -> bool {
         match expr {
             HirExpr::ColumnRef {
                 depth: 0, index, ..

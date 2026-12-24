@@ -1,46 +1,12 @@
 //! Expand a stored query like a derived table, in an isolated name scope.
 use super::trigger::bind_stored_trigger;
-use super::view_dml::{ExpandedView, is_plain_select, validate_check_option};
+use super::view_dml::validate_check_option;
 use super::*;
 use crate::rights::{Creator, ReadAccess, unbound};
 use crate::sql::ir::lower::{collect_subtree_col_refs, lower_query};
 use crate::sql::ir::{NodeId, RelNode, TableColRef};
 use crate::sql::opt::stats::node_has_non_deterministic_expr;
-use std::collections::{BTreeMap, BTreeSet, HashSet};
-
-/// Only names resolved in the caller's scope can be shadowed by a temporary
-/// table. Capture them before a rewrite can remove a join or an unused CTE.
-#[derive(Debug, Clone, Default, PartialEq)]
-pub(crate) struct QueryBindings {
-    pub tables: BTreeMap<TableId, ViewTableBinding>,
-    pub views: BTreeMap<String, ViewId>,
-    materialized: bool,
-}
-
-impl QueryBindings {
-    pub(super) fn record(&mut self, rel: &BoundRelation) {
-        match rel.source {
-            BoundSource::Table(table_id) => {
-                self.tables.insert(
-                    table_id,
-                    ViewTableBinding {
-                        table_id,
-                        schema_version: rel.schema_version.expect("table schema version"),
-                        visible_columns: rel.user_col_count as u32,
-                    },
-                );
-            }
-            BoundSource::View { .. } => self.materialized = true,
-            _ => {}
-        }
-    }
-
-    fn view_ids(&self) -> Vec<ViewId> {
-        let mut ids: Vec<_> = self.views.values().copied().collect();
-        ids.sort_unstable();
-        ids
-    }
-}
+use std::collections::{BTreeSet, HashSet};
 
 pub(super) fn reject_view_target(db: &SessionCatalog<'_>, name: &str) -> Result<()> {
     if !db.table_exists(name) && db.ordinary_view_id(name).is_some() {
@@ -171,17 +137,6 @@ fn validate_definition(query: &BoundQuery) -> Result<()> {
     Ok(())
 }
 
-/// The parser drops `LIMIT ALL`, which still makes a view read-only.
-pub(super) fn has_limit_all(tokens: &[sqlparser::tokenizer::TokenWithSpan]) -> bool {
-    let sig: Vec<&Token> = tokens
-        .iter()
-        .map(|t| &t.token)
-        .filter(|t| !matches!(t, Token::Whitespace(_)))
-        .collect();
-    sig.windows(2)
-        .any(|w| is_unquoted_kw(w[0], "limit") && is_unquoted_kw(w[1], "all"))
-}
-
 /// Tokens of SQL that the catalog stores. `owner` says whose, for errors.
 pub(super) fn definition_tokens(
     sql: &str,
@@ -260,14 +215,6 @@ pub(super) fn is_schema_prefix(version: u32, columns: u32, schema: &TableSchema)
             .is_some_and(|added| schema.columns.len() == columns as usize + added as usize)
 }
 
-#[derive(Clone, Copy, Default)]
-pub(super) struct ViewExpansion {
-    pub(super) depth: usize,
-    pub(super) count: usize,
-    /// Set if a limit is the reason why the statement cannot be bound.
-    pub(super) exceeded: bool,
-}
-
 /// Bind everything the catalog stores about a view: its query, check option and triggers.
 pub(crate) fn validate_ordinary_view(db: &Database, entry: &OrdinaryViewEntry) -> Result<()> {
     let bound = expand_view(db, entry, false, &mut 0, &mut ViewExpansion::default())?;
@@ -298,7 +245,7 @@ pub(crate) fn validate_trigger(
 /// If a user created the view and the definition no longer binds, this is
 /// [`Error::RightsChanged`]: with the same rights, nothing that a view depends on can change so
 /// that it stops to bind.
-pub(super) fn expand_view(
+pub(crate) fn expand_view(
     db: &Database,
     entry: &OrdinaryViewEntry,
     boundaries: bool,
@@ -421,13 +368,11 @@ impl BoundStatement {
     }
 }
 
-impl BoundQuery {
-    pub(crate) fn reject_ordinary_sources(&self) -> Result<()> {
-        if self.bindings.as_ref().is_some_and(|b| !b.views.is_empty()) {
-            return Err(Error::ViewNotIncremental(
-                "materialized views cannot reference ordinary views".into(),
-            ));
-        }
-        Ok(())
+pub(crate) fn reject_ordinary_sources(query: &BoundQuery) -> Result<()> {
+    if query.bindings.as_ref().is_some_and(|b| !b.views.is_empty()) {
+        return Err(Error::ViewNotIncremental(
+            "materialized views cannot reference ordinary views".into(),
+        ));
     }
+    Ok(())
 }

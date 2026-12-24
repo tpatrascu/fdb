@@ -23,32 +23,6 @@ use crate::rights::{
 use crate::sql::expr::combine_conjuncts;
 use crate::types::UserId;
 
-/// What the binder has to know about a view reference that it expanded.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct ExpandedView {
-    pub id: ViewId,
-    /// See [`is_plain_select`].
-    pub plain: bool,
-}
-
-/// Whether `query` has no clause that the bound query no longer shows.
-pub(super) fn is_plain_select(query: &ast::Query, limit_all: bool) -> bool {
-    let ast::SetExpr::Select(select) = &*query.body else {
-        return false;
-    };
-    query.with.is_none()
-        && query.order_by.is_none()
-        && query.limit_clause.is_none()
-        && query.fetch.is_none()
-        && query.locks.is_empty()
-        && !limit_all
-        && select.distinct.is_none()
-        && select.having.is_none()
-        && select.named_window.is_empty()
-        && matches!(&select.group_by, ast::GroupByExpr::Expressions(e, m)
-            if e.is_empty() && m.is_empty())
-}
-
 /// One view between the target and the table, or what the creator of a view reads of the relation
 /// below it.
 #[derive(Default)]

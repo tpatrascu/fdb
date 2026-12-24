@@ -35,7 +35,7 @@ use crate::sql::binder::{
     BoundInsertSource, BoundMerge, BoundOnConflict, BoundQuery, BoundRelation,
     BoundRetentionAction, BoundReturning, BoundStatement, BoundTableIndexSpec, BoundTriggerInput,
     BoundUpdate, BoundViewRoute, BoundViewWrite, CteId, ExplainMode, JoinKind, StatementKind,
-    TriggerStamp, ViewCheck,
+    TriggerStamp, ViewCheck, reject_ordinary_sources,
 };
 use crate::sql::expr::{BinaryOp, BoundExpr, combine_conjuncts, split_conjuncts};
 use crate::sql::ir::lower::lower_query;
@@ -803,7 +803,7 @@ fn plan_stmt_inner(
             options,
             if_not_exists,
         } => {
-            query.reject_ordinary_sources()?;
+            reject_ordinary_sources(&query)?;
             // Collect stamps by lowering the view query (validating references).
             let raw = lower_query(&query)?;
             collect_graph_stamps(&raw, stamps, view_stamps);

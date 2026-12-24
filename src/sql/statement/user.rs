@@ -34,7 +34,7 @@ pub(super) fn check_user_command(sig: &[&Token]) -> Result<()> {
         }
         // `ALTER TABLE ... CDC` looks up the table before the statement is bound.
         Some(_) if word(0, &["alter"]) => {
-            word(1, &["table"]) && !super::preprocess::starts_with_custom_statement(sig)
+            word(1, &["table"]) && !super::parse::starts_with_custom_statement(sig)
         }
         Some(_) => {
             word(0, &QUERY)

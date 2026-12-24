@@ -205,7 +205,7 @@ fn is_flat(token: &Token, after_operand: bool) -> bool {
 ///
 /// Also limits `a JOIN b JOIN c ON .. ON ..`. The parser nests those joins without
 /// counting them against its own recursion limit.
-pub(super) fn check_token_budget<'a>(
+pub(crate) fn check_token_budget<'a>(
     tokens: impl Iterator<Item = &'a Token>,
 ) -> Result<SyntaxDepth> {
     let mut groups = vec![Group::default()];
@@ -290,7 +290,7 @@ enum RelRef<'a> {
 ///
 /// Counters accumulate across derived tables and CTEs on the same path.
 /// Expression subqueries also pass through the parser recursion counter.
-pub(super) fn check_ast_query_budget(root: &ast::Query) -> Result<()> {
+pub(crate) fn check_ast_query_budget(root: &ast::Query) -> Result<()> {
     // (node, relational nesting depth, set-operation branches seen on this path)
     let mut stack: Vec<(RelRef<'_>, usize, usize)> = vec![(RelRef::Query(root), 0, 1)];
 
@@ -394,7 +394,7 @@ pub(super) fn check_ast_query_budget(root: &ast::Query) -> Result<()> {
 /// Flat chains of the same `AND` / `OR` operator do not increment nesting depth (they are
 /// unwound iteratively and folded into balanced trees), while all other nesting increments depth.
 /// The limits of [`check_ast_expr_budget`] for an expression put together by the binder.
-pub(super) fn check_expr_size(nodes: usize, depth: usize) -> Result<()> {
+pub(crate) fn check_expr_size(nodes: usize, depth: usize) -> Result<()> {
     if nodes > MAX_EXPR_NODES {
         return Err(Error::SqlPlan(
             "expression complexity limit exceeded".into(),
@@ -406,7 +406,7 @@ pub(super) fn check_expr_size(nodes: usize, depth: usize) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn check_ast_expr_budget(root: &AstExpr) -> Result<()> {
+pub(crate) fn check_ast_expr_budget(root: &AstExpr) -> Result<()> {
     let mut stack: Vec<(&AstExpr, usize)> = vec![(root, 0)];
     let mut node_count: usize = 0;
 

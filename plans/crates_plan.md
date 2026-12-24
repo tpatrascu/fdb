@@ -33,7 +33,7 @@ If FRT wants to begin earlier, Q8 and Q9 can come before Q7, inside `fdb`. The p
 
 C1 to C5 are determined in the specification. The code raises seven more questions that it leaves open or
 answers differently. The plan follows the "Plan" column. **All seven are determined, as proposed,** since
-2026-12-24. None is implemented yet.
+2026-12-24. [The results](crates_results.md#2-decisions) say which are implemented.
 
 | # | Specification | Plan | Reason |
 | --- | --- | --- | --- |

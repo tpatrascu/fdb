@@ -4,14 +4,14 @@
 - **Specification** — [A crate for SQL, execution and views without storage](../specs/crates.md)
 - **Plan** — [Phases Q1–Q10](crates_plan.md)
 
-**Current status.** Q1 is done. Q2 can begin. C1 to C5 of the specification and P1 to P7 of the plan are determined.
+**Current status.** Q1 and Q2 are done. Q3 can begin. C1 to C5 of the specification and P1 to P7 of the plan are determined.
 
 ## 1. Progress
 
 | Phase | Step of the specification | State | Commit | Section |
 | --- | --- | --- | --- | --- |
-| Q1 — Baseline, layers, small things | 1 | Done, two rounds of the baseline are missing | `implement plans/crates_plan.md Phase Q1` | [5](#5-q1--baseline-layers-small-things) |
-| Q2 — Queries and other statements | 2 | Not started | | |
+| Q1 — Baseline, layers, small things | 1 | Done, two rounds of the baseline are missing | `d093fac` | [5](#5-q1--baseline-layers-small-things) |
+| Q2 — Queries and other statements | 2 | Done | This commit | [6](#6-q2--queries-and-other-statements) |
 | Q3 — Rights and ordinary views in the binder | 2 | Not started | | |
 | Q4 — Planning | 3 | Not started | | |
 | Q5 — Running | 4 | Not started | | |
@@ -31,7 +31,7 @@ They are explained in [section 2 of the plan](crates_plan.md#2-decisions).
 | --- | --- | --- |
 | P1 | The probes of `profile.rs` move behind `test-hooks`, its tests stay | Determined, not implemented |
 | P2 | Sources find the transaction through the context, `TableAccess: Any` | Determined, not implemented |
-| P3 | Statements that are not queries get their own folder before the move | Determined, not implemented |
+| P3 | Statements that are not queries get their own folder before the move | [Implemented in Q2](#6-q2--queries-and-other-statements) |
 | P4 | Parameters keep their type until the circuit is checked | Determined, not implemented |
 | P5 | `apply` merges and tries again before it refuses a change | Determined, not implemented |
 | P6 | Changes of a declared table that a view does not read are ignored | Determined, not implemented |
@@ -58,11 +58,11 @@ Files that move and still name something that stays, as counted by `layer_tests.
 
 | | Start | Q1 | Q2 | Q3 | Q4 | Q5 | Q6 |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| Files, without the probes of `profile.rs` | 53 | 16 | | | | | 0 |
-| Names in these files | 168 | 101 | | | | | 0 |
-| Files whose tests do | 15 | 10 | | | | | 0 |
-| Files that use the probes, with tests | 38 | 38 | | | | | 0 |
-| Files that stay with an `impl` that must not | 4 | 3 | | | | | 0 |
+| Files, without the probes of `profile.rs` | 53 | 16 | 12 | | | | 0 |
+| Names in these files | 168 | 101 | 58 | | | | 0 |
+| Files whose tests do | 15 | 10 | 10 | | | | 0 |
+| Files that use the probes, with tests | 38 | 38 | 38 | | | | 0 |
+| Files that stay with an `impl` that must not | 4 | 3 | 0 | | | | 0 |
 
 "Start" is the test of Q1 on the code of `5025b4a`. The plan says 36 files, because the script for it did not follow `use super::*` and `pub use`.
 
@@ -168,3 +168,77 @@ The test of the layers failed for each of these in a copy of `src/`: a path to `
 - **Q2** can work through the lists `USES`, `JOINTS` and `IMPLS` of `sql/binder/`. A name disappears from them when its last use does, and the test then says that the exception is no longer needed.
 - `layer_tests.rs` does not know types. If a method returns something of the storage, only the place that names the type is found. The compiler finds the others in the rehearsal of Q6.
 - The unit tests are one program and take longest. Give them most of the threads, or split them by name.
+
+## 6. Q2 — Queries and other statements
+
+Only code moved. Nothing changes for a user of fdb, and `fdb::sql::binder` still has all its public names.
+
+### Where it is
+
+| Step | Code |
+| --- | --- |
+| Queries and their expressions | [`sql/binder/`](../src/sql/binder/mod.rs) |
+| All other statements, `bind_statement` | [`sql/statement/`](../src/sql/statement/mod.rs) |
+| `BoundStatement` and the types for writing | [`statement/hir.rs`](../src/sql/statement/hir.rs) |
+| Own commands, options, splitting scripts | [`statement/parse.rs`](../src/sql/statement/parse.rs) |
+| `parse_single_statement`, extensions of CTEs | [`binder/preprocess.rs`](../src/sql/binder/preprocess.rs) |
+| `SavedCatalog`, `RelationCatalog` for the database and a session | [`statement/catalog.rs`](../src/sql/statement/catalog.rs) |
+| `QueryBindings`, `ExpandedView` | [`binder/hir.rs`](../src/sql/binder/hir.rs), next to `BoundQuery` |
+| `is_plain_select`, `has_limit_all` | [`binder/query.rs`](../src/sql/binder/query.rs) |
+| `ViewExpansion` | [`binder/scope.rs`](../src/sql/binder/scope.rs) |
+| `reject_ordinary_sources` as a function | [`statement/ordinary.rs`](../src/sql/statement/ordinary.rs) |
+
+### Differences from the plan
+
+- **Conditions for CDC and rights** have a file of their own, [`statement/predicate.rs`](../src/sql/statement/predicate.rs). The plan did not say where they go. Only fdb needs them.
+- **`expand_view` and `rights_changed` are exceptions too.** The plan names only `ordinary_database`, `registered_view` and `ReadAccess` for Q3, but `scope.rs` also calls these two. Q3 removes them with `view_error`.
+- **`planner.rs` has more exceptions than before,** 34 names instead of 14, since `BoundStatement` and its types now count as staying. They were there before, but in a file that moves. Q4 separates them.
+
+### Exceptions left
+
+| File | Names |
+| --- | --- |
+| `binder/catalog.rs` | `Database`, `ReadAccess` |
+| `binder/scope.rs` | `ReadAccess`, `expand_view`, `rights_changed` |
+
+These are 5 names in 2 files, after 68 names in 6 files. No `impl` is left that another crate does not allow. The only connection between both parts is `pub use super::statement::*` in `binder/mod.rs`.
+
+The binder makes 47 names available to `statement/`, in one list at the top of [`statement/mod.rs`](../src/sql/statement/mod.rs). In Q7 they have to be public in `fdb-query`.
+
+### Checks
+
+| Check | Result |
+| --- | --- |
+| `cargo fmt --all -- --check`, `cargo clippy --locked --all-targets` | Clean |
+| All 61 test programs, debug build | 1,763 passed, 1 failed, 10 ignored |
+| `concurrency_tests` again, while other programs ran | 35 passed, 1 failed, a different test |
+| `concurrency_tests` again, alone | 36 passed |
+| Names of the tests against `5025b4a` | None of the 1,768 is lost. One more moved with its code, from `binder::user` to `statement::user` |
+
+- **First failure:** `no_reader_sees_a_row_after_its_right_was_revoked` had not read a single snapshot of a slot. Nobody saw a hidden row. Three runs each with the old and the new code, at the same time, passed.
+- **Second failure:** `time_limits_race_drops_and_failing_commits` found wrong contents in a view. **This is a bug of fdb that is older than Q1,** see below. The code of `5025b4a` failed in the same way in 1 of 144 runs. Q2 does not touch this code.
+
+- **Only moved.** A comparison of all added and removed lines, without order, finds only imports, visibility, module comments, the path `super::parse`, and `reject_ordinary_sources`.
+- **Links in comments and documents** all lead somewhere, except for two in `GLOSSARY.md` and `SQL.md` that were wrong before. The documents name the files where things are now. Two of them named a function that no longer exists.
+
+There are no measurements, because no code that runs has changed.
+
+### A bug found: a new view in memory can lack commits
+
+**A view with `limit_step_ms` can be created without some of the commits that came meanwhile. It stays wrong, without an error.** Q2 did not cause this and does not fix it.
+
+- **Cause.** `replay_view_seed_tail` in [`db/views.rs`](../src/db/views.rs) first reads a burst of commits and then applies it. If the time limit ends while it reads, it returns `Cancelled` without setting the reader back. Since F11, `create` then tries again and goes on after the commits that it never applied. If applying them is what fails, the reader is set back, so that case is correct.
+- **Proof.** A test that adds 200 commits right before the end of the creation fails in 20 of 20 runs. With `reader.rewind_to(start)` before that `return`, it passes in 20 of 20.
+- **Who is affected.** Only views in memory with a limit for the time of a step, created while others write. Without a limit, nothing tries again after `Cancelled`.
+- **To do.** The [bug report](../review/d093fac/VIEW_SEED_TIMEOUT_LOSES_COMMITS_BUG.md) has the test and the fix.
+
+### Protections removed
+
+In copies of `src/`, the test of the layers failed for each of these: `BoundStatement` and `SessionCatalog` through `use super::*` in the binder, a path to a type of `rights/`, `SavedCatalog` in `binder/catalog.rs`, an `impl BoundQuery` in `statement/`, and an exception that is no longer needed. A type of the binder in `statement/` is allowed.
+
+The first attempt found none of them. The test had been compiled for the original folder, whose path is fixed when it is compiled. Compile it again for each copy.
+
+### For the next phases
+
+- **`no_reader_sees_a_row_after_its_right_was_revoked` can fail by chance.** It requires that at least one snapshot of a slot was read, but this succeeds only 3 to 6 times per run. The number of attempts is limited by the 159 changes of rights, not by a goal. Q3 relies on this test, so it should first run until each case has occurred.
+- The tests ran in 13 minutes, next to other work on the computer, six programs at a time with the slowest first and the unit tests in four parts.

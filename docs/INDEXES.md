@@ -15,7 +15,7 @@ See also: [On-disk storage format](STORAGE_FORMAT.md), [SQL reference](SQL.md), 
 
 ### 1.1 SQL syntax and auto-naming
 
-Secondary B+ tree indexes are created either inline with `CREATE TABLE` (`PRIMARY KEY` / `UNIQUE`) or on an existing table with `CREATE [UNIQUE] INDEX` ([`src/sql/binder/mod.rs`](../src/sql/binder/mod.rs)):
+Secondary B+ tree indexes are created either inline with `CREATE TABLE` (`PRIMARY KEY` / `UNIQUE`) or on an existing table with `CREATE [UNIQUE] INDEX` ([`src/sql/statement/ddl.rs`](../src/sql/statement/ddl.rs)):
 
 ```sql
 CREATE TABLE users (
@@ -73,7 +73,7 @@ Example output from `SHOW INDEXES` on the schema above:
 
 ### 1.2 Supported vs. rejected index clauses
 
-`fdb` rejects clauses it cannot honor rather than silently ignoring them ([`src/sql/binder/mod.rs`](../src/sql/binder/mod.rs), [`IndexDef::validate`](../src/types.rs)):
+`fdb` rejects clauses it cannot honor rather than silently ignoring them ([`src/sql/statement/ddl.rs`](../src/sql/statement/ddl.rs), [`IndexDef::validate`](../src/types.rs)):
 
 | Feature / clause | Status | Behavior / error |
 | :--- | :--- | :--- |

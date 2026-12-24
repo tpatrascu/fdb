@@ -280,7 +280,7 @@ Layer 7 ([`src/sql/`](../src/sql/) and [`src/bin/fdb-sql.rs`](../src/bin/fdb-sql
 ```mermaid
 flowchart LR
     SQL["SQL text"] --> P["sqlparser\nAST"]
-    P --> B["Binder (sql/binder/)\nTyped HIR"]
+    P --> B["Binder (sql/statement/, sql/binder/)\nTyped HIR"]
     B --> L["Lower & Validate\nPlanGraph IR (src/sql/ir/)"]
     L --> O["Stratified Optimizer (src/sql/opt/)\n1. Simplify & Decorrelate\n2. Fixed-point Rewrites\n3. DPccp / Greedy Join Order\n4. Access Path Selection"]
     O --> PL["Physical Planner (planner.rs)"]
@@ -356,7 +356,7 @@ See [EXECUTION.md](EXECUTION.md) for every operator, Grace/skew join mechanics, 
 
 ### Ordered query through scan, sort, and spill
 
-1. The binder resolves names into typed HIR, lowering builds a logical `PlanGraph`, and the stratified optimizer simplifies expressions, decorrelates subqueries, pushes filters, prunes columns, orders joins, and selects secondary access paths. `EXPLAIN LOGICAL` prints the optimized graph. ([`src/sql/binder/mod.rs`](../src/sql/binder/mod.rs), [`src/sql/ir/lower.rs`](../src/sql/ir/lower.rs), [`src/sql/opt/mod.rs`](../src/sql/opt/mod.rs))
+1. The binder resolves names into typed HIR, lowering builds a logical `PlanGraph`, and the stratified optimizer simplifies expressions, decorrelates subqueries, pushes filters, prunes columns, orders joins, and selects secondary access paths. `EXPLAIN LOGICAL` prints the optimized graph. ([`src/sql/binder/`](../src/sql/binder/mod.rs), [`src/sql/ir/lower.rs`](../src/sql/ir/lower.rs), [`src/sql/opt/mod.rs`](../src/sql/opt/mod.rs))
 2. The physical planner builds a `PipelinePlan` choosing `PaxMorselSource` or `IndexScanSource` feeding a `SortSink` (or `TopKSink` when `LIMIT` is present). Index scans fetch candidate `RowId`s and recheck MVCC visibility and residual predicates; both emit columnar `ExecBatch`es. ([`src/sql/planner.rs`](../src/sql/planner.rs), [`src/exec/pipeline/scan.rs`](../src/exec/pipeline/scan.rs))
 3. The scheduler drives batches into `SortSink`. Under memory pressure, `SortSink` writes sorted `.run` files, drops in-memory reservations, and finishes via k-way `MergeCursor` into the output stream (`SqlBatchStream` or collected `SqlResult`). ([`src/exec/pipeline/scheduler/mod.rs`](../src/exec/pipeline/scheduler/mod.rs), [`src/exec/pipeline/sort/mod.rs`](../src/exec/pipeline/sort/mod.rs), [`src/exec/spill/merge/mod.rs`](../src/exec/spill/merge/mod.rs), [`src/sql/executor.rs`](../src/sql/executor.rs))
 

@@ -1,17 +1,17 @@
 use super::*;
 
-pub(super) fn bind_expr_no_scope(expr: &AstExpr) -> Result<BoundExpr> {
+pub(crate) fn bind_expr_no_scope(expr: &AstExpr) -> Result<BoundExpr> {
     bind_scalar_expr(expr, &Scope::empty())
 }
 
-pub(super) fn bind_scalar_expr(expr: &AstExpr, scope: &Scope<'_>) -> Result<BoundExpr> {
+pub(crate) fn bind_scalar_expr(expr: &AstExpr, scope: &Scope<'_>) -> Result<BoundExpr> {
     check_ast_expr_budget(expr)?;
     let mut no_ctx = None;
     let hir = bind_hir_expr_inner(&mut no_ctx, expr, scope, &[], ExprFlags::SCALAR_ONLY)?;
     hir.to_bound_expr()
 }
 
-pub(super) fn bind_hir_expr(
+pub(crate) fn bind_hir_expr(
     ctx: &mut BinderCtx<'_>,
     expr: &AstExpr,
     scope: &Scope<'_>,
@@ -1654,7 +1654,7 @@ pub(super) fn apply_access_expr_hir(
     }
 }
 
-pub(super) fn default_expr_name(expr: &AstExpr) -> String {
+pub(crate) fn default_expr_name(expr: &AstExpr) -> String {
     match expr {
         AstExpr::Identifier(i) => normalize_ident(i),
         AstExpr::CompoundIdentifier(parts) => parts

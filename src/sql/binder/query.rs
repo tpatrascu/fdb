@@ -1,14 +1,14 @@
 use super::*;
 
 #[derive(Clone, Copy)]
-pub(super) struct ExprFlags {
+pub(crate) struct ExprFlags {
     pub(super) allow_subqueries: bool,
     pub(super) allow_windows: bool,
     pub(super) subquery_context: &'static str,
 }
 
 impl ExprFlags {
-    pub(super) const SCALAR_ONLY: Self = Self {
+    pub(crate) const SCALAR_ONLY: Self = Self {
         allow_subqueries: false,
         allow_windows: false,
         subquery_context: "this clause",
@@ -18,7 +18,7 @@ impl ExprFlags {
         allow_windows: false,
         subquery_context: "VALUES expressions",
     };
-    pub(super) const FILTER: Self = Self {
+    pub(crate) const FILTER: Self = Self {
         allow_subqueries: true,
         allow_windows: false,
         subquery_context: "this clause",
@@ -30,7 +30,7 @@ impl ExprFlags {
     };
 }
 
-pub(super) fn bind_query(
+pub(crate) fn bind_query(
     db: &dyn RelationCatalog,
     query: &ast::Query,
     exts: &CteExtensions,
@@ -39,7 +39,7 @@ pub(super) fn bind_query(
 }
 
 /// [`bind_query`] for a statement that has already expanded the views in `expansion`.
-pub(super) fn bind_query_after(
+pub(crate) fn bind_query_after(
     db: &dyn RelationCatalog,
     query: &ast::Query,
     exts: &CteExtensions,
@@ -53,7 +53,7 @@ pub(super) fn bind_query_after(
     Ok(result)
 }
 
-pub(super) fn bind_query_ctx(
+pub(crate) fn bind_query_ctx(
     ctx: &mut BinderCtx<'_>,
     query: &ast::Query,
     outer_scopes: &[&Scope<'_>],
@@ -1766,7 +1766,7 @@ fn bind_set_expr_inner(
     }
 }
 
-pub(super) fn set_expr_untyped_nulls(expr: &BoundSetExpr) -> Vec<bool> {
+pub(crate) fn set_expr_untyped_nulls(expr: &BoundSetExpr) -> Vec<bool> {
     match expr {
         BoundSetExpr::Select(s) => s
             .select_exprs
@@ -2228,7 +2228,7 @@ fn bind_select_expr_item(
     Ok(())
 }
 
-pub(super) fn bind_from_clauses(
+pub(crate) fn bind_from_clauses(
     ctx: &mut BinderCtx<'_>,
     from: &[ast::TableWithJoins],
     outer_scopes: &[&Scope<'_>],
@@ -2944,7 +2944,7 @@ fn push_ast_function_children<'a>(f: &'a ast::Function, stack: &mut Vec<&'a AstE
     }
 }
 
-pub(super) fn expr_contains_aggregate(root: &AstExpr) -> bool {
+pub(crate) fn expr_contains_aggregate(root: &AstExpr) -> bool {
     let mut stack = vec![root];
     while let Some(expr) = stack.pop() {
         match expr {
@@ -2971,7 +2971,7 @@ pub(super) fn expr_contains_aggregate(root: &AstExpr) -> bool {
     false
 }
 
-pub(super) fn expr_contains_window(root: &AstExpr) -> bool {
+pub(crate) fn expr_contains_window(root: &AstExpr) -> bool {
     let mut stack = vec![root];
     while let Some(expr) = stack.pop() {
         match expr {
@@ -3056,6 +3056,35 @@ fn combine_branches(
         right: Box::new(bound_right),
         output_columns,
     })
+}
+
+/// Whether `query` has no clause that the bound query no longer shows.
+pub(crate) fn is_plain_select(query: &ast::Query, limit_all: bool) -> bool {
+    let ast::SetExpr::Select(select) = &*query.body else {
+        return false;
+    };
+    query.with.is_none()
+        && query.order_by.is_none()
+        && query.limit_clause.is_none()
+        && query.fetch.is_none()
+        && query.locks.is_empty()
+        && !limit_all
+        && select.distinct.is_none()
+        && select.having.is_none()
+        && select.named_window.is_empty()
+        && matches!(&select.group_by, ast::GroupByExpr::Expressions(e, m)
+            if e.is_empty() && m.is_empty())
+}
+
+/// The parser drops `LIMIT ALL`, which still makes a view read-only.
+pub(crate) fn has_limit_all(tokens: &[sqlparser::tokenizer::TokenWithSpan]) -> bool {
+    let sig: Vec<&Token> = tokens
+        .iter()
+        .map(|t| &t.token)
+        .filter(|t| !matches!(t, Token::Whitespace(_)))
+        .collect();
+    sig.windows(2)
+        .any(|w| is_unquoted_kw(w[0], "limit") && is_unquoted_kw(w[1], "all"))
 }
 
 #[cfg(test)]

@@ -20,11 +20,11 @@ Using `sqlparser` alone keeps the dependency footprint small while retaining ful
 
 ## 2. Compilation & Execution Pipeline
 
-A SQL statement passes through four stages: **parsing & binding** ([`binder.rs`](../src/sql/binder/mod.rs)) to a typed HIR, **logical IR lowering** ([`lower.rs`](../src/sql/ir/lower.rs)) to a `PlanGraph`, **stratified optimization** ([`src/sql/opt/`](../src/sql/opt/)), and **target lowering** ([`planner.rs`](../src/sql/planner.rs)) into either an OLTP fast path or a vectorized `PipelinePlan` executed by [`executor.rs`](../src/sql/executor.rs) and [`src/exec/pipeline/`](../src/exec/pipeline/).
+A SQL statement passes through four stages: **parsing & binding** ([`statement/`](../src/sql/statement/mod.rs), [`binder/`](../src/sql/binder/mod.rs)) to a typed HIR, **logical IR lowering** ([`lower.rs`](../src/sql/ir/lower.rs)) to a `PlanGraph`, **stratified optimization** ([`src/sql/opt/`](../src/sql/opt/)), and **target lowering** ([`planner.rs`](../src/sql/planner.rs)) into either an OLTP fast path or a vectorized `PipelinePlan` executed by [`executor.rs`](../src/sql/executor.rs) and [`src/exec/pipeline/`](../src/exec/pipeline/).
 
 ```mermaid
 flowchart TB
-    SQL["SQL String + Optional Positional Params ($1, $2, ...)"] --> PARSE["Parse & Bind (src/sql/binder/mod.rs)\nsqlparser 0.64 PostgreSqlDialect -> HIR"]
+    SQL["SQL String + Optional Positional Params ($1, $2, ...)"] --> PARSE["Parse & Bind (src/sql/statement/, src/sql/binder/)\nsqlparser 0.64 PostgreSqlDialect -> HIR"]
     PARSE --> IR["Logical IR Lowering (src/sql/ir/lower.rs)\nPlanGraph + Apply nodes + validation"]
     IR --> OPT["Stratified Optimizer (src/sql/opt/)\nDecorrelate -> Rewrites -> Join Order -> Access Paths"]
     OPT --> PLAN["Target Lowering (src/sql/planner.rs)\nOLTP fast path or PipelinePlan"]
@@ -63,7 +63,7 @@ Type mapping is implemented in `sql_data_type_to_fdb` ([`src/sql/types.rs`](../s
 
 ### 3.2 Literals & Positional Parameters
 
-Literal binding is implemented in `bind_literal_value_hir` and `bind_hir_expr_inner` ([`src/sql/binder/mod.rs`](../src/sql/binder/mod.rs)):
+Literal binding is implemented in `bind_literal_value_hir` and `bind_hir_expr_inner` ([`src/sql/binder/expr.rs`](../src/sql/binder/expr.rs)):
 
 | Syntax | Bound `fdb::Value` / `DataType` | Notes |
 | :--- | :--- | :--- |
@@ -83,12 +83,12 @@ Literal binding is implemented in `bind_literal_value_hir` and `bind_hir_expr_in
 ### 3.3 Identifiers, Case Folding & System Columns
 
 - **Case folding (`normalize_ident`, [`src/sql/types.rs`](../src/sql/types.rs)):** Follows PostgreSQL rules. Unquoted identifiers fold to ASCII lowercase (`SELECT Name` → `name`); double-quoted identifiers preserve exact case (`"MixedCase"`).
-- **Table aliases (`BoundRelation::matches_qualifier`, [`src/sql/binder/mod.rs`](../src/sql/binder/mod.rs)):** An explicit table alias hides the underlying table/CTE/view name within that query block (`FROM items AS i` requires `i.price`, not `items.price`). Unaliased derived tables (`FROM (SELECT 1 AS x)`) have no qualifier.
+- **Table aliases (`BoundRelation::matches_qualifier`, [`src/sql/binder/hir.rs`](../src/sql/binder/hir.rs)):** An explicit table alias hides the underlying table/CTE/view name within that query block (`FROM items AS i` requires `i.price`, not `items.price`). Unaliased derived tables (`FROM (SELECT 1 AS x)`) have no qualifier.
 - **Virtual system column (`_row_id`):** Every base table exposes a read-only virtual column `_row_id: UINT64` holding the stable clustered B+ tree `RowId`.
   - Excluded from `SELECT *`, `SELECT t.*`, and `RETURNING *`.
   - Rejected as a column name in `CREATE TABLE`, `ALTER TABLE ADD COLUMN`, `CREATE INDEX`, `INSERT`, `UPDATE`, `ON CONFLICT DO UPDATE`, `CREATE VIEW`, and `CREATE MATERIALIZED VIEW` (`WHERE`, `GROUP BY`, `SELECT`, or `JOIN ON`).
   - Readable everywhere else: `SELECT _row_id`, `WHERE _row_id = 42`, `JOIN ... ON o.user_id = u._row_id`, `ORDER BY _row_id`, and `RETURNING _row_id, *`.
-- **Reserved column name (`_weight`):** `RESERVED_COLUMN_NAMES` ([`src/sql/binder/mod.rs`](../src/sql/binder/mod.rs)) reserves both `_row_id` and `_weight` against being created as user columns in `CREATE TABLE` or `ALTER TABLE ADD COLUMN`. Unlike `_row_id`, `_weight` is not a readable column (`SELECT _weight` fails with `unknown column '_weight'`); Z-set weights travel out-of-band in the CDC log (see [CDC.md](CDC.md)).
+- **Reserved column name (`_weight`):** `RESERVED_COLUMN_NAMES` ([`src/sql/statement/ddl.rs`](../src/sql/statement/ddl.rs)) reserves both `_row_id` and `_weight` against being created as user columns in `CREATE TABLE` or `ALTER TABLE ADD COLUMN`. Unlike `_row_id`, `_weight` is not a readable column (`SELECT _weight` fails with `unknown column '_weight'`); Z-set weights travel out-of-band in the CDC log (see [CDC.md](CDC.md)).
 
 ---
 
@@ -187,7 +187,7 @@ SELECT
 
 ### 4.4 Set Operation, `VALUES`, `CASE` & `COALESCE` Type Unification
 
-- **`UNION` / `INTERSECT` / `EXCEPT` and `VALUES` (`unify_column_types`, [`src/sql/binder/mod.rs`](../src/sql/binder/mod.rs)):**
+- **`UNION` / `INTERSECT` / `EXCEPT` and `VALUES` (`unify_column_types`, [`src/sql/binder/query.rs`](../src/sql/binder/query.rs)):**
   - Untyped `NULL` or parameter positions adopt the other branch's type.
   - Equal types stay as-is; distinct numeric types promote via `promote_numeric_type`; `TIMESTAMP` + `VARCHAR` unifies to `TIMESTAMP`; matching-depth `List` types unify their element types recursively (e.g., `INT32[]` + `INT64[]` → `INT64[]`).
   - Any other pair fails at bind time with `Error::SqlPlan`. If all rows in a `VALUES` column are untyped `NULL`, its column type defaults to `VARCHAR`.
@@ -233,7 +233,7 @@ SELECT
 
 ## 5. SQL Statement Reference
 
-Multiple statements in one script (via `SqlSession::execute_batch` or `fdb-sql`) are split on `;` by `parse_sql_statements` ([`src/sql/binder/mod.rs`](../src/sql/binder/mod.rs)). `SqlSession::execute` and `SqlSession::prepare` accept a single statement.
+Multiple statements in one script (via `SqlSession::execute_batch` or `fdb-sql`) are split on `;` by `parse_sql_statements` ([`src/sql/statement/parse.rs`](../src/sql/statement/parse.rs)). `SqlSession::execute` and `SqlSession::prepare` accept a single statement.
 
 ### 5.1 DDL & Maintenance
 
@@ -568,7 +568,7 @@ INSERT INTO table_name [AS alias] [(col_name [, ...])]
 
 - Omitted columns receive their `DEFAULT` value if defined, or `NULL` if nullable; omitting a `NOT NULL` column with no default raises `Error::NotNullViolation`.
 - `INSERT ... SELECT` materializes the source query before mutating so self-inserts (`INSERT INTO t SELECT * FROM t`) terminate safely.
-- **`ON CONFLICT` rules (`bind_on_conflict`, [`src/sql/binder/mod.rs`](../src/sql/binder/mod.rs)):**
+- **`ON CONFLICT` rules (`bind_on_conflict`, [`src/sql/statement/dml.rs`](../src/sql/statement/dml.rs)):**
   - `DO NOTHING` may omit the conflict target (matches any unique or primary-key index) or name specific columns / `ON CONSTRAINT name`.
   - `DO UPDATE` **requires** a conflict target matching an existing `UNIQUE` or `PRIMARY KEY` index (column order in `(c1, c2)` may differ from the index definition as long as the column set matches).
   - Inside `DO UPDATE SET` and its optional `WHERE` clause, unqualified column names and `table.col` (or `alias.col`) refer to the existing conflicting row; `EXCLUDED.col` refers to the proposed inserted row.
@@ -700,7 +700,7 @@ Key query semantics:
 - **`SELECT ... INTO name`:** Creates a table from the result, as `CREATE TABLE name AS` does. It is allowed only in a top-level `SELECT`. `INTO TEMP name` creates a [session temporary table](#session-temporary-tables).
 - **`ORDER BY`:** Supports 1-based select-list ordinals (`ORDER BY 1`), output aliases (`ORDER BY total DESC`), and arbitrary expressions (appended as hidden sort keys unless `SELECT DISTINCT`, where every `ORDER BY` expression must appear in the `SELECT` list). Defaults: `ASC` → `NULLS LAST`, `DESC` → `NULLS FIRST`.
 - **`LIMIT` and `OFFSET`:** Accept constant expressions or positional parameters (`$1`). Values are coerced to `INT64`; negative values and `NULL` raise `Error::SqlExec` (`eval_usize_limit`, [`src/exec/pipeline/scan.rs`](../src/exec/pipeline/scan.rs)).
-- **Query and expression safety budgets ([`src/sql/binder/mod.rs`](../src/sql/binder/mod.rs)):** To prevent stack overflow on pathological queries, the binder enforces upfront limits returning `Error::SqlPlan`:
+- **Query and expression safety budgets ([`src/sql/binder/budget.rs`](../src/sql/binder/budget.rs)):** To prevent stack overflow on pathological queries, the binder enforces upfront limits returning `Error::SqlPlan`:
   - `MAX_EXPR_DEPTH = 128` (flat chains of the same `AND` or `OR` operator are unwound iteratively and do not count toward depth).
   - `MAX_EXPR_NODES = 8192` per expression.
   - `MAX_RELATION_NESTING_DEPTH = 64` (CTEs, derived tables, parenthesized queries along one path).
@@ -725,7 +725,7 @@ ROLLBACK [TRANSACTION | WORK];
 
 ## 6. Function & Operator Reference
 
-All scalar expressions are bound in [`src/sql/binder/mod.rs`](../src/sql/binder/mod.rs) and evaluated identically by the row evaluator ([`src/sql/expr.rs`](../src/sql/expr.rs)) and the vectorized evaluator ([`src/exec/vec_expr/mod.rs`](../src/exec/vec_expr/mod.rs)).
+All scalar expressions are bound in [`src/sql/binder/expr.rs`](../src/sql/binder/expr.rs) and evaluated identically by the row evaluator ([`src/sql/expr.rs`](../src/sql/expr.rs)) and the vectorized evaluator ([`src/exec/vec_expr/mod.rs`](../src/exec/vec_expr/mod.rs)).
 
 ### 6.1 Arithmetic, Logical, Comparison & Pattern Operators
 
@@ -970,7 +970,7 @@ ORDER BY spend_rank;
 
 ### 6.6 Window Functions & Frames
 
-Window functions are bound by `bind_window_function` / `resolve_window_kind_and_type` ([`src/sql/binder/mod.rs`](../src/sql/binder/mod.rs)) and executed by `WindowSink` ([`src/exec/pipeline/window/mod.rs`](../src/exec/pipeline/window/mod.rs)).
+Window functions are bound by `bind_window_call` / `resolve_window_kind_and_type` ([`src/sql/binder/window.rs`](../src/sql/binder/window.rs)) and executed by `WindowSink` ([`src/exec/pipeline/window/mod.rs`](../src/exec/pipeline/window/mod.rs)).
 
 ```sql
 window_func(...) [FILTER (WHERE predicate)] OVER { name | (
@@ -1000,7 +1000,7 @@ window_func(...) [FILTER (WHERE predicate)] OVER { name | (
 | `AVG` | `AVG(expr)` | `FLOAT64` | Yes | Yes | Average of non-`NULL` values in frame (`NULL` if empty/all-`NULL`); `i128` exact integer accumulation |
 | `MIN` / `MAX` | `MIN(expr)`, `MAX(expr)` | Type of `expr` | Yes | Yes | Extremum of non-`NULL` values in frame (`NULL` if empty/all-`NULL`); `total_cmp` for floats |
 
-**Window frame rules (`bind_window_frame`, [`src/sql/binder/mod.rs`](../src/sql/binder/mod.rs)):**
+**Window frame rules (`bind_window_frame`, [`src/sql/binder/window.rs`](../src/sql/binder/window.rs)):**
 
 - **Named windows:** `WINDOW w AS (...)` defines a window for `OVER w`. `OVER (w ...)` extends it: the copy keeps the partitioning, may add an `ORDER BY` if `w` has none, and cannot copy a `w` that has a frame.
 - **`FILTER`:** Is allowed on aggregates used as window functions and leaves out the rows of the frame that fail the predicate. Other window functions reject it.
@@ -1281,7 +1281,7 @@ A view with a TTL is dropped once nobody has used it for `ttl_secs` seconds. Wit
 
 ## 10. Not Supported
 
-The SQL binder ([`src/sql/binder/mod.rs`](../src/sql/binder/mod.rs)), IR lowering ([`src/sql/ir/lower.rs`](../src/sql/ir/lower.rs)), materialized view compiler ([`src/sql/views.rs`](../src/sql/views.rs)), and executor ([`src/sql/executor.rs`](../src/sql/executor.rs)) explicitly reject the following features (returning `Error::SqlPlan` or `Error::SqlExec`):
+The SQL binder ([`src/sql/statement/`](../src/sql/statement/mod.rs), [`src/sql/binder/`](../src/sql/binder/mod.rs)), IR lowering ([`src/sql/ir/lower.rs`](../src/sql/ir/lower.rs)), materialized view compiler ([`src/sql/views.rs`](../src/sql/views.rs)), and executor ([`src/sql/executor.rs`](../src/sql/executor.rs)) explicitly reject the following features (returning `Error::SqlPlan` or `Error::SqlExec`):
 
 | Category | Unsupported Features |
 | :--- | :--- |

@@ -11,7 +11,7 @@ use crate::error::{Error, Result};
 use crate::exec::AtomicExecutionStats;
 use crate::page::meta::{ViewCreator, ViewOptions, ViewRefreshMode};
 use crate::rights::{Caller, ViewSources};
-use crate::sql::binder::BoundQuery;
+use crate::sql::binder::{BoundQuery, reject_ordinary_sources};
 use crate::sql::ir::lower::lower_query;
 use crate::sql::ir::{PlanGraph, RelNode};
 use crate::sql::opt::stats::CatalogStats;
@@ -36,7 +36,7 @@ pub(crate) struct BoundViewPlan {
 
 impl BoundViewPlan {
     pub fn bind(db: &Database, query: &BoundQuery, options: ViewOptions) -> Result<Self> {
-        query.reject_ordinary_sources()?;
+        reject_ordinary_sources(query)?;
         let mode = options.refresh_mode;
         let unsorted;
         let query = if query.sorts_only_for_distinct_on() {

@@ -64,17 +64,7 @@ const MOVES: &[&str] = &[
     "exec/xxh3.rs",
     "index/key.rs",
     "private_fs.rs",
-    "sql/binder/aggregate.rs",
-    "sql/binder/budget.rs",
-    "sql/binder/catalog.rs",
-    "sql/binder/expr.rs",
-    "sql/binder/hir.rs",
-    "sql/binder/mod.rs",
-    "sql/binder/preprocess.rs",
-    "sql/binder/query.rs",
-    "sql/binder/row.rs",
-    "sql/binder/scope.rs",
-    "sql/binder/window.rs",
+    "sql/binder/",
     "sql/expr.rs",
     "sql/expr/",
     "sql/ir/",
@@ -106,18 +96,9 @@ const STAYS: &[&str] = &[
     "mvcc/",
     "page/",
     "rights/",
-    "sql/binder/ddl.rs",
-    "sql/binder/dml.rs",
-    "sql/binder/kind.rs",
-    "sql/binder/merge.rs",
-    "sql/binder/ordinary.rs",
-    "sql/binder/rights.rs",
-    "sql/binder/trigger.rs",
-    "sql/binder/user.rs",
-    "sql/binder/user_dml.rs",
-    "sql/binder/view_dml.rs",
     "sql/executor.rs",
     "sql/mod.rs",
+    "sql/statement/",
     "sql/stats.rs",
     "sql/temp_store.rs",
     "sql/view_reader.rs",
@@ -144,41 +125,21 @@ const USES: &[(&str, &str)] = &[
     ("exec/spill/memory.rs", "AllocScope thread_alloc_count"),
     ("exec/spill/run_file/fd_pool.rs", "DiskUsage Growth Kind"),
     ("exec/spill/run_file/mod.rs", "DiskUsage Growth Kind"),
-    (
-        "sql/binder/catalog.rs",
-        "Caller Creator Database MaterializedView ReadAccess SessionCatalog \
-         ViewCatalogEntry has_limit_all is_plain_select view_columns",
-    ),
-    (
-        "sql/binder/hir.rs",
-        "ExpandedView OrdinaryViewEntry QueryBindings RightsStatement TriggerEvent \
-         ViewOptions ViewTrigger WritePolicies WritePolicy Written",
-    ),
-    (
-        "sql/binder/mod.rs",
-        "Database OrdinaryViewEntry RequestedStorage RightsStatement SessionCatalog \
-         TriggerEvent ViewCatalogEntry ViewCheckOption ViewDefinition ViewOptions \
-         ViewTrigger bind_alter_table bind_create_index bind_create_table bind_create_view \
-         bind_delete bind_insert bind_merge bind_select_into bind_truncate bind_update \
-         check_user_statement factor_view_target take_select_into view_columns view_target",
-    ),
-    (
-        "sql/binder/preprocess.rs",
-        "Database RequestedStorage SessionCatalog StatementScanner ViewCheckOption \
-         ViewDefinition ViewOptions ast_kind bind_create_trigger check_user_command \
-         command_kind is_create_trigger is_rights_command parse_create_trigger \
-         parse_rights_command refused_statement",
-    ),
-    ("sql/binder/query.rs", "ViewExpansion"),
+    ("sql/binder/catalog.rs", "Database ReadAccess"),
     (
         "sql/binder/scope.rs",
-        "QueryBindings ReadAccess ViewExpansion expand_view rights_changed",
+        "ReadAccess expand_view rights_changed",
     ),
     (
         "sql/planner.rs",
-        "Database OrdinaryViewEntry RequestedStorage RightsStamp RightsStatement \
-         SessionCatalog TriggerEvent ViewOptions ViewTrigger WritePolicies WritePolicy \
-         Written explain_dbsp_query view_columns",
+        "BoundAlterDatabaseCdc BoundConflictTarget BoundDelete BoundInsert \
+         BoundInsertSource BoundMerge BoundOnConflict BoundRetentionAction \
+         BoundReturning BoundSetValue BoundStatement BoundTableIndexSpec \
+         BoundTriggerInput BoundUpdate BoundViewRoute BoundViewWrite Database \
+         ExplainMode OrdinaryViewEntry RequestedStorage RightsStamp RightsStatement \
+         SessionCatalog TriggerEvent TriggerStamp ViewCheck ViewOptions ViewTrigger \
+         WritePolicies WritePolicy Written explain_dbsp_query reject_ordinary_sources \
+         view_columns",
     ),
 ];
 
@@ -202,7 +163,10 @@ const TEST_USES: &[(&str, &str)] = &[
     ("exec/pipeline/scan.rs", "Database DbConfig"),
     ("exec/pipeline/sort/tests.rs", "AllocScope"),
     ("exec/spill/spine/tests.rs", "AllocScope"),
-    ("sql/opt/stats.rs", "Database DbConfig SqlSession"),
+    (
+        "sql/opt/stats.rs",
+        "BoundStatement Database DbConfig SqlSession parse_and_bind",
+    ),
 ];
 
 /// Files with probes for tests, which are in `exec/profile.rs`.
@@ -257,23 +221,12 @@ const JOINTS: &[(&str, &str)] = &[
     ),
     ("exec/pipeline/join/mod.rs", "inlj::* mod::inlj"),
     ("exec/pipeline/mod.rs", "IndexNestedLoopJoinOp"),
-    (
-        "sql/binder/mod.rs",
-        "AllowedKinds ViewChain ViewIdentity ddl::* dml::* kind::* merge::* mod::ddl \
-         mod::dml mod::kind mod::merge mod::ordinary mod::rights mod::trigger mod::user \
-         mod::user_dml mod::view_dml ordinary::* parse_rights_statement resolve_view_chain \
-         rights::* trigger::* user::* user_dml::* validate_ordinary_view validate_trigger \
-         view_dml::*",
-    ),
+    ("sql/binder/mod.rs", "statement::*"),
     ("sql/opt/stats.rs", "CatalogStats"),
 ];
 
 /// `impl` blocks of files that stay which the compiler does not allow for a type of another crate.
-const IMPLS: &[(&str, &str)] = &[
-    ("sql/binder/kind.rs", "BoundStatement"),
-    ("sql/binder/ordinary.rs", "BoundQuery BoundStatement"),
-    ("sql/binder/user.rs", "BoundStatement"),
-];
+const IMPLS: &[(&str, &str)] = &[];
 
 #[test]
 fn query_code_does_not_use_storage() {

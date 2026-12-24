@@ -160,7 +160,7 @@ Subcomponent (`HintSweeper`, configured by `HintSweeperConfig`) that lazily stam
 
 ### HIR (High-level Intermediate Representation)
 Typed semantic AST (`BoundStatement`, `BoundQuery`, `BoundSelect`, `HirExpr`, `BoundExpr`) produced by the SQL binder from `sqlparser::ast::Statement` using `PostgreSqlDialect`. Binding resolves table, column, index, view, and CTE names, performs type promotion and coercion, and enforces relational recursion budgets (`MAX_RELATION_NESTING_DEPTH = 64`, `MAX_SET_OP_BRANCHES = 65`) before lowering queries into `PlanGraph`.
-- **Code:** [src/sql/binder/mod.rs](../src/sql/binder/mod.rs) (`parse_and_bind`, `BoundStatement`, `BoundQuery`, `HirExpr`)
+- **Code:** [src/sql/statement/](../src/sql/statement/mod.rs) (`parse_and_bind`, `BoundStatement`), [src/sql/binder/](../src/sql/binder/mod.rs) (`BoundQuery`, `HirExpr`)
 - **Docs:** [SQL_INTERNALS.md](SQL_INTERNALS.md)
 
 ### Horizon (GC / reclamation horizon)
