@@ -26,7 +26,7 @@ The crate root [lib.rs](../src/lib.rs) re-exports the engine surface by function
 | Schema & values | `TableId`, `IndexId`, `ViewId`, `UserId`, `RowId`, `TxnId`, `PageId`, `Lsn`, `Weight`, `DataType`, `ColumnDef`, `TableSchema`, `IndexDef`, `Value`, `OrdValue`, `Row`, `RowTuple`, `values_to_tuple` | [types.rs](../src/types.rs) |
 | Errors | `Error`, `Result` | [error.rs](../src/error.rs) |
 | Storage, WAL & hints | `DEFAULT_PAGE_SIZE`, `BufferPoolStats`, `FetchHint`, `GroupCommitConfig`, `WalStats`, `HintSweeperConfig`, `HintSweeperStats`, `HintSweepResult`, `VacuumStats`, `VacuumStep`, `TableMorselPlan`, `ViewRefreshMode` | [page/mod.rs](../src/page/mod.rs), [buffer_pool.rs](../src/storage/buffer_pool.rs), [manager.rs](../src/wal/manager.rs), [hint_sweeper.rs](../src/mvcc/hint_sweeper.rs), [btree/mod.rs](../src/btree/mod.rs), [meta.rs](../src/page/meta.rs) |
-| Arrow scans & predicates | `ArrowPaxBatch`, `PaxRangeCursor`, `PaxScanConfig`, `ColumnPredicate`, `NumericAggSummary`, `aggregate_i64_batches`, `aggregate_f64_batches`, `DEFAULT_CURSOR_CHUNK_LEAVES`, `DEFAULT_TARGET_BATCH_SIZE` | [exec/mod.rs](../src/exec/mod.rs) |
+| Arrow scans & predicates | `ArrowPaxBatch`, `PaxRangeCursor`, `PaxScanConfig`, `ColumnPredicate`, `NumericAggSummary`, `aggregate_i64_batches`, `aggregate_f64_batches`, `DEFAULT_CURSOR_CHUNK_LEAVES`, `DEFAULT_TARGET_BATCH_SIZE` | [exec/mod.rs](../src/exec/mod.rs), [cursor.rs](../src/exec/cursor.rs) |
 | Vectorized pipelines & spill | `ExecBatch`, `ExecBatchCoalescer`, `ExecContext`, `ExecutionConfig`, `ExecutionStats`, `AtomicExecutionStats`, `Pipeline`, `PipelineBatchIter`, `PipelineSource`, `VectorizedOp`, `PipelineSink`, `BoxedSource`, `BoxedOp`, `BoxedSink`, `execute_pipeline`, `execute_pipelines`, `VecExpr`, `ColumnarValue`, `MemoryManager`, `MemoryReservation`, `SpillManager`, `MergeCursor`, `MergeMode`, `DEFAULT_MEMORY_LIMIT_BYTES`, `DEFAULT_SPILL_TRIGGER_RATIO`, `DEFAULT_SPINE_MEM_BUDGET_BYTES`, `MAX_WORKER_THREADS` | [exec/mod.rs](../src/exec/mod.rs), [batch.rs](../src/exec/batch.rs), [pipeline/mod.rs](../src/exec/pipeline/mod.rs), [spill/mod.rs](../src/exec/spill/mod.rs) |
 | Execution telemetry | `RecursionProgress`, `ExecutionProgress`, `RecursiveTelemetry`, `RecursionTermination`, `StageTelemetry`, `StageKey`, `AnalyzeTelemetry` | [exec/telemetry.rs](../src/exec/telemetry.rs) |
 | SQL engine | `SqlSession`, `SqlResult`, `SqlBatchStream`, `PreparedStatement`, `ColumnMeta`, `CancelToken`, `ReadOnlyGuard`, `StatementKind`, `ViewReader`, `ViewRows`, `ViewChange` | [sql/mod.rs](../src/sql/mod.rs), [executor.rs](../src/sql/executor.rs), [planner.rs](../src/sql/planner.rs), [sql/types.rs](../src/sql/types.rs) |
@@ -712,7 +712,7 @@ still be in their buffers, for example the one that `NULLIF` in a view has remov
 
 A subscription of the host itself, with `DatabaseSource::new`, has no limits.
 
-### `PaxRangeCursor<'a>` and `ArrowPaxBatch` ([exec/mod.rs](../src/exec/mod.rs))
+### `PaxRangeCursor<'a>` and `ArrowPaxBatch` ([exec/cursor.rs](../src/exec/cursor.rs), [exec/mod.rs](../src/exec/mod.rs))
 
 `PaxRangeCursor<'a>` snapshots bounded chunks of leaves (`config.exec.cursor_chunk_leaves`,
 ramping from 4 up to the configured max) under a brief `smo_lock.read()` and releases the lock
@@ -1510,7 +1510,7 @@ unnecessary recovery work:
 | `ReadOnlyGuard` ([executor.rs](../src/sql/executor.rs)) | Releases its `OwnedTransaction` via `finish_readonly()` (discarding any error). | Call `guard.finish()?` on normal exit paths to propagate errors; rely on `Drop` for unwind/early-return cleanup. |
 | `SqlSession` ([sql/mod.rs](../src/sql/mod.rs)) | Drops `active_txn: Option<OwnedTransaction>`, rolling back any uncommitted explicit `BEGIN` transaction. | Issue explicit `COMMIT` or `ROLLBACK` before dropping a session in a transaction. |
 | `SqlBatchStream<'a>` ([executor.rs](../src/sql/executor.rs)) | Drops its `StreamInner` (releasing PAX cursors and buffers) **before** dropping `StreamTxn`, which drops any owned `ReadOnlyGuard` and unpins the autocommit snapshot. | Drain, `cancel()`, or drop streams promptly so GC and DDL are not blocked. |
-| `PaxRangeCursor<'a>` ([exec/mod.rs](../src/exec/mod.rs)) | Drops buffered leaf `Buffer` handles and releases any internal historical read guard. | Drop promptly when stopping a scan early. |
+| `PaxRangeCursor<'a>` ([exec/cursor.rs](../src/exec/cursor.rs)) | Drops buffered leaf `Buffer` handles and releases any internal historical read guard. | Drop promptly when stopping a scan early. |
 | `CdcReader` ([cdc/reader.rs](../src/cdc/reader.rs)) | Closes its open segment file handle. Does **not** acknowledge or drop any CDC slot. | For durable delivery use `CdcSlotReader::ack` after destination commit. |
 | `MemoryReservation` ([memory.rs](../src/exec/spill/memory.rs)) | Atomically returns all reserved bytes to `MemoryManager` and the query's `QueryMemoryAccount`. | Let RAII release memory automatically on scope exit or error. |
 

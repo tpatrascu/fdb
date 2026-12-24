@@ -133,6 +133,89 @@ impl ViewId {
     }
 }
 
+/// A table or a materialized view of a database.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum RelationId {
+    Table(TableId),
+    View(ViewId),
+}
+
+/// Maintenance mode for a durable DBSP materialized view.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[repr(u8)]
+pub enum ViewRefreshMode {
+    /// Updated synchronously in Stage 3 commit order (default; read-your-writes consistent).
+    #[default]
+    Sync = 0,
+    /// Updated asynchronously by a background worker tailing `CdcReader`.
+    Async = 1,
+}
+
+impl ViewRefreshMode {
+    pub fn from_u8(v: u8) -> Result<Self> {
+        match v {
+            0 => Ok(Self::Sync),
+            1 => Ok(Self::Async),
+            _ => Err(Error::InvalidSchema(format!(
+                "unknown ViewRefreshMode tag {v}"
+            ))),
+        }
+    }
+}
+
+/// The part of a base table a view definition was bound against.
+///
+/// `ALTER TABLE ... ADD COLUMN` only appends columns, so the first `visible_columns` columns of
+/// the current schema are exactly the ones the definition saw.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ViewTableBinding {
+    pub table_id: TableId,
+    pub schema_version: u32,
+    pub visible_columns: u32,
+}
+
+/// What a statement does, see [`SqlSession::set_allowed`](crate::SqlSession::set_allowed).
+/// `EXPLAIN` has the kind of the statement that it explains.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum StatementKind {
+    /// `SELECT`, `VALUES` and `TABLE`.
+    Query,
+    /// `INSERT`, `UPDATE`, `DELETE`, `MERGE` and `TRUNCATE`.
+    Write,
+    /// `BEGIN`, `COMMIT` and `ROLLBACK`.
+    Transaction,
+    /// `SHOW` and `DESCRIBE`.
+    Show,
+    /// Creates, changes or drops a table, a view, an index or a trigger, also with the result of a
+    /// query.
+    Schema,
+    /// Everything about the operation of the database: settings, users and rights, what the CDC log
+    /// keeps, how long a view lives, `VACUUM` and `CHECKPOINT`.
+    Admin,
+}
+
+impl StatementKind {
+    pub const ALL: [Self; 6] = [
+        Self::Query,
+        Self::Write,
+        Self::Transaction,
+        Self::Show,
+        Self::Schema,
+        Self::Admin,
+    ];
+
+    pub(crate) const fn name(self) -> &'static str {
+        match self {
+            Self::Query => "query",
+            Self::Write => "write",
+            Self::Transaction => "transaction",
+            Self::Show => "show",
+            Self::Schema => "schema",
+            Self::Admin => "admin",
+        }
+    }
+}
+
 /// Secondary index identifier in the catalog. `IndexId(0)` denotes "no index".
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
 pub struct IndexId(pub u32);

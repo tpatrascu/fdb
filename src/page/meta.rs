@@ -11,6 +11,7 @@ use crate::types::{
     DataType, DatabaseId, IndexDef, Lsn, PageId, RowId, SubscriptionId, TableId, TableSchema,
     TxnId, UserId, ViewId, decode_str, encode_str, read_u8, read_u32, read_u64,
 };
+pub use crate::types::{ViewRefreshMode, ViewTableBinding};
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
@@ -193,40 +194,6 @@ pub struct TableCatalogEntry {
 pub struct IndexCatalogEntry {
     pub def: IndexDef,
     pub root_page_id: PageId,
-}
-
-/// Maintenance mode for a durable DBSP materialized view.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-#[repr(u8)]
-pub enum ViewRefreshMode {
-    /// Updated synchronously in Stage 3 commit order (default; read-your-writes consistent).
-    #[default]
-    Sync = 0,
-    /// Updated asynchronously by a background worker tailing `CdcReader`.
-    Async = 1,
-}
-
-impl ViewRefreshMode {
-    pub fn from_u8(v: u8) -> Result<Self> {
-        match v {
-            0 => Ok(Self::Sync),
-            1 => Ok(Self::Async),
-            _ => Err(Error::InvalidSchema(format!(
-                "unknown ViewRefreshMode tag {v}"
-            ))),
-        }
-    }
-}
-
-/// The part of a base table a view definition was bound against.
-///
-/// `ALTER TABLE ... ADD COLUMN` only appends columns, so the first `visible_columns` columns of
-/// the current schema are exactly the ones the definition saw.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ViewTableBinding {
-    pub table_id: TableId,
-    pub schema_version: u32,
-    pub visible_columns: u32,
 }
 
 /// Where a materialized view keeps its state.

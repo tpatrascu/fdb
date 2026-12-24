@@ -8,7 +8,7 @@ use arrow_array::{
 use arrow_schema::{DataType as ArrowDataType, TimeUnit};
 
 use super::*;
-use crate::cdc::codec::{decode_exec_batch, decode_exec_batch_with_names};
+use crate::exec::block::{decode_exec_batch, decode_exec_batch_with_names};
 use crate::index::key::encode_sort_key_column;
 
 #[test]

@@ -14,11 +14,11 @@ use arrow_schema::{Schema, SchemaRef};
 use arrow_select::concat::concat_batches;
 
 use super::{build_combined_batch, finalize_derived_join_batch, join_byte_budget, lock_staged};
-use crate::cdc::codec::EncodedKeys;
 use crate::error::{Error, Result};
 use crate::exec::batch::{
     BatchRowSizer, ExecBatch, compact_owned_byte_view_record_batch, zero_col_record_batch,
 };
+use crate::exec::block::EncodedKeys;
 use crate::exec::join_core::fallback_keys_equal;
 use crate::exec::keys::{
     EncodedKeyRange, JoinLayout, encode_temporal_bounds, encode_temporal_join_keys,

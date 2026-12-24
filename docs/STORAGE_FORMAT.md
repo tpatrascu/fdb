@@ -78,7 +78,7 @@ Every checksum in `fdb` uses **CRC32C (Castagnoli)** implemented in pure Rust in
 | CDC `.clog` frame | `cdc/seg_*.clog` | `[4..8]` | `[8..28 + payload_len]` (`commit_ts \|\| txn_id \|\| payload_len \|\| payload`) | `frame_magic` (`[0..4]`) and `frame_crc32c` (`[4..8]`) | `SegmentWriter::append_frame` in [`cdc/segment.rs`](../src/cdc/segment.rs) |
 | CDC `.clog` sparse index | `cdc/seg_*.clog` | — | **Not checksummed** (magic `"CIDX"` and bounds checked on read) | Entire sparse index section | `SegmentWriter::seal_and_sync` in [`cdc/segment.rs`](../src/cdc/segment.rs) |
 | CDC `.clog` sealed footer | `cdc/seg_*.clog` | `[32..36]` (EOF − 4) | `[0..32]` (`index_offset \|\| min_commit_ts \|\| max_commit_ts \|\| frame_count \|\| magic`) | `footer_crc32c` (`[32..36]`) | `SegmentWriter::seal_and_sync` in [`cdc/segment.rs`](../src/cdc/segment.rs) |
-| `ColumnarBlock` | `.clog`, `wal.log`, `.run`, `.spine` | `[20..24]` | `[4..20] \|\| [24..24 + payload_len]` (`row_count \|\| col_count \|\| flags \|\| payload_len \|\| payload`) | `magic` (`[0..4]`) and `crc32c` (`[20..24]`) | `block_crc` in [`cdc/codec.rs`](../src/cdc/codec.rs) |
+| `ColumnarBlock` | `.clog`, `wal.log`, `.run`, `.spine` | `[20..24]` | `[4..20] \|\| [24..24 + payload_len]` (`row_count \|\| col_count \|\| flags \|\| payload_len \|\| payload`) | `magic` (`[0..4]`) and `crc32c` (`[20..24]`) | `block_crc` in [`exec/block.rs`](../src/exec/block.rs) |
 | CDC manifest | `cdc/manifest.current` | `[8..12]` | `[12..EOF]` (entire manifest body) | `magic` (`[0..4]`), `format_version` (`[4..8]`), and `body_crc32c` (`[8..12]`) | `CdcManifest::encode` / `decode` in [`cdc/manifest.rs`](../src/cdc/manifest.rs) |
 | View output commit header | `seg_*.vclog` | `[48..52]` | `[0..48]` | Only the checksum itself | `Sink::commit` in [`view_log/codec.rs`](../src/cdc/view_log/codec.rs) |
 | View output commit body | `seg_*.vclog` | Trailing 4 B | All blocks with their length prefixes, the trailer's count and length, then the header | — | `Sink::commit` in [`view_log/codec.rs`](../src/cdc/view_log/codec.rs) |
@@ -592,7 +592,7 @@ Persisted in `<db_dir>/cdc/` as append-only CRC32C-checksummed `.clog` segment f
 #### `ColumnarBlock` (24 B header + payload)
 
 The shared self-describing columnar encoding (`append_keyed_exec_batch` / `decode_exec_batch_inner`
-in [`cdc/codec.rs`](../src/cdc/codec.rs)), reused by the Phase 4B-5 spill `.run` and `ColumnarSpine`
+in [`exec/block.rs`](../src/exec/block.rs)), reused by the Phase 4B-5 spill `.run` and `ColumnarSpine`
 `.spine` files:
 
 | Range | Field |

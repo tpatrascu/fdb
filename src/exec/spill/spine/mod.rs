@@ -20,13 +20,13 @@ use arrow_array::{Int64Array, RecordBatch, UInt32Array};
 use arrow_schema::{DataType as ArrowDataType, SchemaRef};
 use arrow_select::take::take_record_batch;
 
-use crate::cdc::codec::EncodedKeys;
 use crate::error::{Error, Result};
 use crate::exec::AtomicExecutionStats;
 use crate::exec::batch::{
     BatchRowSizer, ExecBatch, PrepareStage, StagedBatch, arrow_type_to_fdb,
     compact_owned_byte_view_record_batch, zero_col_record_batch,
 };
+use crate::exec::block::EncodedKeys;
 use crate::exec::spill::manager::SpillManager;
 use crate::exec::spill::memory::{
     MemoryManager, MemoryPressure, MemoryReservation, OwnedEncodedKeys, QueryMemoryAccount,

@@ -12,15 +12,15 @@ use crate::dbsp::ops::{PositiveWeightExpander, align_batch_schema};
 use crate::error::{Error, Result};
 #[cfg(test)]
 use crate::exec::ArrowPaxBatch;
+use crate::exec::ColumnPredicate;
 use crate::exec::batch::{ExecBatch, rows_to_record_batch};
+use crate::exec::cursor::OwnedPaxCursor;
 use crate::exec::pipeline::{BoxedSource, ExecContext, LocalStateBox, PipelineSource};
 use crate::exec::spill::spine::OwnedSpineScanCursor;
 use crate::exec::vec_expr::VecExpr;
-use crate::exec::{ColumnPredicate, OwnedPaxCursor};
 use crate::index::key::encode_scan_bounds;
 use crate::sql::executor::prepared_view;
 use crate::sql::expr::{BoundExpr, eval_expr, fold_balanced_col_pred, try_to_column_predicate};
-use crate::sql::planner::RowIdBounds;
 use crate::sql::types::{
     coerce_value, numeric_comparison_pivot, row_id_comparison_pivot, value_data_type,
 };
@@ -29,6 +29,13 @@ use crate::types::{DataType, IndexId, RowId, TableId, Value};
 // =========================================================================
 // Shared Bound / Limit / Index-Key Coercion Helpers
 // =========================================================================
+
+/// Optional `RowId` range constraint extracted from `WHERE _row_id >= / > / <= / < ...`.
+#[derive(Debug, Clone, Default)]
+pub struct RowIdBounds {
+    pub lower: Option<(BoundExpr, bool)>,
+    pub upper: Option<(BoundExpr, bool)>,
+}
 
 pub(crate) fn eval_row_id_range(
     bounds: &RowIdBounds,
@@ -203,7 +210,7 @@ pub struct PaxMorselSource {
     projection: Vec<usize>,
     include_row_id: bool,
     pushed_pred: Option<ColumnPredicate>,
-    leaf_filter: Option<crate::exec::LeafFilter>,
+    leaf_filter: Option<crate::exec::cursor::LeafFilter>,
     output: Option<(Vec<usize>, SchemaRef)>,
     residual_filters: Vec<VecExpr>,
     morsels: Vec<Range<RowId>>,
@@ -346,7 +353,12 @@ impl PaxMorselSource {
             .as_ref()
             .filter(|_| residual_filters.is_empty() && limit_hint.is_none())
             .and_then(|p| {
-                crate::exec::LeafFilter::bind(p, &projection, include_row_id, batch_col_types)
+                crate::exec::cursor::LeafFilter::bind(
+                    p,
+                    &projection,
+                    include_row_id,
+                    batch_col_types,
+                )
             });
         Ok(Self {
             leaf_filter,

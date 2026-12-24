@@ -539,7 +539,7 @@ impl MergeCursor {
         let batch_bytes = exec_batch_memory_bytes(&batch);
         let keys_bytes = out_keys.as_deref().map_or(0, EncodedKeys::memory_bytes);
         if out_keys.as_deref().is_some_and(|k| !k.is_empty()) {
-            crate::cdc::codec::note_scan_output_key_built();
+            crate::exec::block::note_scan_output_key_built();
         }
         output_memory.resize(batch_bytes.saturating_add(keys_bytes))?;
         let keys_res = out_keys
@@ -730,7 +730,7 @@ impl MergeCursor {
         let batch_bytes = exec_batch_memory_bytes(&batch);
         let keys_bytes = out_keys.as_deref().map_or(0, EncodedKeys::memory_bytes);
         if out_keys.as_deref().is_some_and(|k| !k.is_empty()) {
-            crate::cdc::codec::note_scan_output_key_built();
+            crate::exec::block::note_scan_output_key_built();
         }
         output_memory.resize(batch_bytes.saturating_add(keys_bytes))?;
         let keys_res = out_keys

@@ -13,10 +13,10 @@ use arrow_array::types::ByteViewType;
 use arrow_array::{Array, GenericByteViewArray, RecordBatch};
 use arrow_schema::DataType as ArrowDataType;
 
-use crate::cdc::codec::EncodedKeys;
 use crate::error::{Error, EvictionReason, Result};
 use crate::exec::ExecutionConfig;
 use crate::exec::batch::ExecBatch;
+use crate::exec::block::EncodedKeys;
 use crate::exec::spill::workspace::{
     AdmissionOutcome, AdmissionTrace, RefusalCause, borrow_from_active_loans,
 };

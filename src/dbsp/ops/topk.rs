@@ -9,10 +9,10 @@ use std::sync::Arc;
 
 use arrow_schema::SchemaRef;
 
-use crate::cdc::codec::EncodedKeys;
 use crate::dbsp::ops::{SlotRole, SpineFactory, StateSlots};
 use crate::error::{Error, Result};
 use crate::exec::batch::ExecBatch;
+use crate::exec::block::EncodedKeys;
 use crate::exec::pipeline::sort::{SortKeySpec, encode_order_keys};
 use crate::exec::spill::{
     BloomKeyExtractor, ColumnarSpine, OwnedEncodedKeys, PreparedSpineUpdate, ReservationKind,

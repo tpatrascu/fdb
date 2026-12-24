@@ -19,16 +19,16 @@ use std::sync::Arc;
 use arrow_array::Int64Array;
 
 use super::IngestDelta;
-use super::subscription::RelationId;
+use super::subscription::{RELATION_ID_LEN, RelationId, decode_relation_id, encode_relation_id};
 use crate::cdc::codec::{
     ENTRY_TAG_DDL, ENTRY_TAG_VIEW_ROWS, ENTRY_TAG_ZSET_DELTA, MIN_CDC_ENTRY_ENCODED_LEN,
-    check_weights, decode_cdc_ddl, decode_zset_block, encode_cdc_ddl, encode_exec_batch,
-    keyed_exec_batch_len, untrusted_zset_block_bound,
+    check_weights, decode_cdc_ddl, decode_zset_block, encode_cdc_ddl, untrusted_zset_block_bound,
 };
 use crate::cdc::{CdcBatch, CdcDdlEvent, CdcEntry, MAX_FRAME_PAYLOAD_LEN};
 use crate::checksum::{crc32c, crc32c_update};
 use crate::db::Database;
 use crate::error::{Error, Result};
+use crate::exec::block::{encode_exec_batch, keyed_exec_batch_len};
 use crate::exec::spill::run_file::{batch_reservation_overhead, retain_shared_batch_reservation};
 use crate::exec::spill::{
     MemoryManager, MemoryReservation, ReservationKind, exec_batch_memory_bytes,
@@ -132,7 +132,7 @@ pub struct RelationShape {
 
 impl RelationShape {
     /// Bytes of a shape without name, columns and key.
-    const MIN_ENCODED_LEN: usize = RelationId::ENCODED_LEN + 4 + 4 + 2 + 2;
+    const MIN_ENCODED_LEN: usize = RELATION_ID_LEN + 4 + 4 + 2 + 2;
 
     pub fn of_table(schema: &TableSchema, primary_key: &[usize]) -> Self {
         Self {
@@ -145,7 +145,7 @@ impl RelationShape {
     }
 
     fn encode(&self, out: &mut Vec<u8>) -> Result<()> {
-        self.relation.encode(out);
+        encode_relation_id(self.relation, out);
         encode_str(&self.name, out);
         out.extend_from_slice(&self.version.to_le_bytes());
         out.extend_from_slice(&column_count(self.columns.len())?.to_le_bytes());
@@ -157,7 +157,7 @@ impl RelationShape {
     }
 
     fn decode(input: &mut &[u8]) -> Result<Self> {
-        let relation = RelationId::decode(input)?;
+        let relation = decode_relation_id(input)?;
         let name = decode_str(input)?;
         let version = read_u32(input)?;
         let count = read_u16(input)? as usize;
@@ -354,7 +354,7 @@ impl Frame {
                 KIND_SNAPSHOT_BEGIN
             }
             Self::SnapshotRows { relation, rows } => {
-                relation.encode(&mut out);
+                encode_relation_id(*relation, &mut out);
                 check_weights(rows)?;
                 check_snapshot_weights(rows)?;
                 encode_exec_batch(rows, &mut out)?;
@@ -363,7 +363,7 @@ impl Frame {
             Self::SnapshotEnd { rows } => {
                 out.extend_from_slice(&(rows.len() as u32).to_le_bytes());
                 for (relation, count) in rows {
-                    relation.encode(&mut out);
+                    encode_relation_id(*relation, &mut out);
                     out.extend_from_slice(&count.to_le_bytes());
                 }
                 check_schema_len(out.len() - FRAME_HEADER_LEN)?;
@@ -531,8 +531,7 @@ pub fn encode_snapshot_rows(
     max_bytes: usize,
     mut emit: impl FnMut(Vec<u8>) -> Result<()>,
 ) -> Result<()> {
-    let room =
-        clamp_frame_len(max_bytes).saturating_sub(FRAME_HEADER_LEN + RelationId::ENCODED_LEN);
+    let room = clamp_frame_len(max_bytes).saturating_sub(FRAME_HEADER_LEN + RELATION_ID_LEN);
     split_rows(weighted(rows)?.as_ref(), room, &mut |rows| {
         let rows = rows.clone();
         emit(Frame::SnapshotRows { relation, rows }.encode()?)
@@ -693,17 +692,17 @@ impl FrameDecoder {
                 })
             })?,
             KIND_SNAPSHOT_ROWS => {
-                let relation = RelationId::decode(input)?;
+                let relation = decode_relation_id(input)?;
                 let rows = self.decode_rows(input, None)?;
                 check_snapshot_weights(&rows)?;
                 Frame::SnapshotRows { relation, rows }
             }
             KIND_SNAPSHOT_END => with_schemas(input, true, &mut scratch, |input| {
                 let count = read_u32(input)? as usize;
-                let count = bounded(count, RelationId::ENCODED_LEN + 8, input, "relations")?;
+                let count = bounded(count, RELATION_ID_LEN + 8, input, "relations")?;
                 let mut rows = Vec::with_capacity(count);
                 for _ in 0..count {
-                    rows.push((RelationId::decode(input)?, read_u64(input)?));
+                    rows.push((decode_relation_id(input)?, read_u64(input)?));
                 }
                 Ok(Frame::SnapshotEnd { rows })
             })?,

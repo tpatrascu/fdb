@@ -4,40 +4,32 @@ use std::collections::BTreeSet;
 
 use crate::error::{Error, Result};
 use crate::page::meta::{check_ascending, read_bounded_count};
+pub use crate::types::RelationId;
 use crate::types::{
     DatabaseId, SubscriptionId, TableId, ViewId, decode_str, encode_str, read_u8, read_u32,
     read_u64,
 };
 
-/// A table or materialized view of a source database.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum RelationId {
-    Table(TableId),
-    View(ViewId),
+/// Bytes that [`encode_relation_id`] writes.
+pub(crate) const RELATION_ID_LEN: usize = 1 + 4;
+
+pub(crate) fn encode_relation_id(relation: RelationId, out: &mut Vec<u8>) {
+    let (tag, id) = match relation {
+        RelationId::Table(id) => (0, id.0),
+        RelationId::View(id) => (1, id.0),
+    };
+    out.push(tag);
+    out.extend_from_slice(&id.to_le_bytes());
 }
 
-impl RelationId {
-    /// Bytes [`Self::encode`] writes.
-    pub(crate) const ENCODED_LEN: usize = 1 + 4;
-
-    pub(crate) fn encode(self, out: &mut Vec<u8>) {
-        let (tag, id) = match self {
-            Self::Table(id) => (0, id.0),
-            Self::View(id) => (1, id.0),
-        };
-        out.push(tag);
-        out.extend_from_slice(&id.to_le_bytes());
-    }
-
-    pub(crate) fn decode(input: &mut &[u8]) -> Result<Self> {
-        let tag = read_u8(input)?;
-        let id = read_u32(input)?;
-        match tag {
-            _ if id == 0 => Err(invalid("relation ID 0")),
-            0 => Ok(Self::Table(TableId(id))),
-            1 => Ok(Self::View(ViewId(id))),
-            _ => Err(invalid(&format!("relation tag {tag}"))),
-        }
+pub(crate) fn decode_relation_id(input: &mut &[u8]) -> Result<RelationId> {
+    let tag = read_u8(input)?;
+    let id = read_u32(input)?;
+    match tag {
+        _ if id == 0 => Err(invalid("relation ID 0")),
+        0 => Ok(RelationId::Table(TableId(id))),
+        1 => Ok(RelationId::View(ViewId(id))),
+        _ => Err(invalid(&format!("relation tag {tag}"))),
     }
 }
 
@@ -231,7 +223,7 @@ impl SubscriptionEntry {
         out.extend_from_slice(&self.ddl_applied_ts.to_le_bytes());
         out.extend_from_slice(&(self.relations.len() as u32).to_le_bytes());
         for relation in &self.relations {
-            relation.source.encode(out);
+            encode_relation_id(relation.source, out);
             out.extend_from_slice(&relation.source_version.to_le_bytes());
             out.extend_from_slice(&relation.local_table.0.to_le_bytes());
         }
@@ -269,12 +261,12 @@ impl SubscriptionEntry {
             return Err(invalid("slot generation does not match the state"));
         }
         let ddl_applied_ts = read_u64(input)?;
-        const MIN_RELATION_LEN: usize = RelationId::ENCODED_LEN + 4 + 4;
+        const MIN_RELATION_LEN: usize = RELATION_ID_LEN + 4 + 4;
         let count = read_bounded_count(input, MIN_RELATION_LEN, "subscription relations")?;
         let mut relations: Vec<RelationMapping> = Vec::with_capacity(count);
         for _ in 0..count {
             let relation = RelationMapping {
-                source: RelationId::decode(input)?,
+                source: decode_relation_id(input)?,
                 source_version: read_u32(input)?,
                 local_table: TableId(read_u32(input)?),
             };

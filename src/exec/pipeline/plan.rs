@@ -23,6 +23,7 @@ use crate::exec::pipeline::recursive::{
     RecursiveGroupDriverDesc, RowStopLimit, SchemaAlignOp, StepExternalSpool, StepVariantDesc,
     execute_recursive_group_stage,
 };
+use crate::exec::pipeline::scan::RowIdBounds;
 use crate::exec::pipeline::scan::{
     ConcatSource, EmptySource, IndexScanSource, PaxMorselSource, SpineScanSource, ValuesSource,
     eval_usize_limit,
@@ -47,7 +48,6 @@ use crate::sql::binder::{JoinKind, TableFuncKind};
 use crate::sql::expr::BoundExpr;
 use crate::sql::opt::access_path::AccessCost;
 use crate::sql::opt::stats::{TableStatsProvider, estimate_type_bytes};
-use crate::sql::planner::RowIdBounds;
 use crate::sql::temp_store::SessionCatalog;
 use crate::types::{DataType, IndexId, TableId, Value};
 

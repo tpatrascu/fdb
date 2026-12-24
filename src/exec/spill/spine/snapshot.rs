@@ -904,7 +904,7 @@ impl SpineScanIter<'_> {
                     let sliced = run.keys.slice(*offset, len);
                     key_res.resize(sliced.memory_bytes())?;
                     if !sliced.is_empty() {
-                        crate::cdc::codec::note_scan_output_key_built();
+                        crate::exec::block::note_scan_output_key_built();
                     }
                     (
                         run.batch.slice(*offset, len),
@@ -1073,7 +1073,7 @@ impl SpinePositiveRangeIter<'_> {
                 let taken = keys.take(&indices)?;
                 key_res.resize(taken.memory_bytes())?;
                 if !taken.is_empty() {
-                    crate::cdc::codec::note_scan_output_key_built();
+                    crate::exec::block::note_scan_output_key_built();
                 }
                 OwnedEncodedKeys::with_reservation(taken, key_res)
             };

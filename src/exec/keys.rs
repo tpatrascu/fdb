@@ -125,8 +125,8 @@ impl JoinKeys {
     }
 }
 
-use crate::cdc::codec::EncodedKeys;
 use crate::error::{Error, Result};
+use crate::exec::block::EncodedKeys;
 use crate::exec::spill::{BloomKeyExtractor, JOIN_NULL_SENTINEL, SortKeyDir, SpineKeySpec};
 use crate::exec::vec_expr::{ColumnarValue, SortKeyType};
 use crate::index::key::{

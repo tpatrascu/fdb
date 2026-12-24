@@ -17,11 +17,11 @@ use arrow_array::{ArrayRef, Int64Array, RecordBatch, UInt32Array, new_null_array
 use arrow_schema::{DataType as ArrowDataType, Field, Schema, SchemaRef};
 use arrow_select::take::take_record_batch;
 
-use crate::cdc::codec::EncodedKeys;
 use crate::dbsp::ops::{DeltaConsolidator, SlotRole, SpineFactory, StateSlots, take_rows_compact};
 use crate::dbsp::retire::RetireSlots;
 use crate::error::{Error, Result};
 use crate::exec::batch::{ExecBatch, compact_owned_byte_view_record_batch, zero_col_record_batch};
+use crate::exec::block::EncodedKeys;
 use crate::exec::join_core::conjuncts;
 use crate::exec::keys::JoinLayout;
 use crate::exec::spill::run_file::spill_gather_row_bytes;

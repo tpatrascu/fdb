@@ -10,6 +10,7 @@ pub mod ir;
 pub mod opt;
 pub mod planner;
 pub mod settings;
+pub(crate) mod stats;
 pub(crate) mod temp_store;
 pub mod types;
 mod view_reader;

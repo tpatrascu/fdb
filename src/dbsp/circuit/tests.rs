@@ -1433,7 +1433,7 @@ fn stateless_snapshot_eval_scans_payload_without_building_keys() {
 
     // The payload scan the stateless evaluators use slices no keys, while a keyed scan of
     // the same sliced run does (positive control). Output consolidation builds its own keys.
-    crate::cdc::codec::reset_scan_output_keys_built();
+    crate::exec::block::reset_scan_output_keys_built();
     let mut payload = snap.scan_all(&cancelled).unwrap();
     let mut scanned = 0;
     while let Some(eb) = payload.next_payload_batch().unwrap() {
@@ -1441,11 +1441,11 @@ fn stateless_snapshot_eval_scans_payload_without_building_keys() {
     }
     drop(payload);
     assert_eq!(scanned, 200);
-    assert_eq!(crate::cdc::codec::scan_output_keys_built(), 0);
+    assert_eq!(crate::exec::block::scan_output_keys_built(), 0);
     let mut keyed = snap.scan_all(&cancelled).unwrap();
     while keyed.next_batch().unwrap().is_some() {}
     drop(keyed);
-    assert!(crate::cdc::codec::scan_output_keys_built() > 0);
+    assert!(crate::exec::block::scan_output_keys_built() > 0);
 
     let negated = eval_stateless_op_snapshot(
         StatelessStep::Negate,

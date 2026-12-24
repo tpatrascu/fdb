@@ -799,7 +799,7 @@ open, `SHOW SUBSCRIPTIONS` shows the position and the last error.
 | `Error::PageVersionChainFull { page_id, row_id }` | All slots on a `PaxLeaf` belong to a single `row_id`'s MVCC version chain, so the leaf cannot split into two distinct `RowId` ranges ([`pax_leaf.rs`](../src/page/pax_leaf.rs)). | End any long-lived snapshot holding back `gc_horizon` and run `VACUUM <table>;` to reclaim superseded versions of that row. |
 | `Error::IndexKeyTooLarge { len, max }` | Encoded secondary index entry `(col_0 || ... || row_id)` exceeded `(page_size - 128) / 4` (2016 B on 8 KiB pages, 8160 B on 32 KiB pages; [`index/key.rs`](../src/index/key.rs)). | Shorten the indexed column value, avoid indexing very long `VarChar`/`VarBytes` columns, or recreate the database with a larger `page_size` (up to 64 KiB -> max key 16,352 B). |
 | `Error::WriteConflict { row_id, holder }` / `Error::TxnNeedsAbort(txn)` | First-Updater-Wins MVCC conflict on `row_id`, or a previous failed write marked the transaction abort-only. | Issue `ROLLBACK` / `txn.abort()`, start a fresh snapshot, and retry if application logic permits. |
-| `Error::ScanCursorFailed` | Caller polled a `PaxRangeCursor` or scan pipeline again after it already returned an error ([`exec/mod.rs`](../src/exec/mod.rs)). | Treat the cursor as terminated; drop it and open a new scan if needed. |
+| `Error::ScanCursorFailed` | Caller polled a `PaxRangeCursor` or scan pipeline again after it already returned an error ([`exec/cursor.rs`](../src/exec/cursor.rs)). | Treat the cursor as terminated; drop it and open a new scan if needed. |
 
 ### Query execution, spill, and visibility signals
 

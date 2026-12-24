@@ -1,7 +1,6 @@
 use super::*;
-use crate::cdc::codec::{
-    decode_exec_batch, decoded_columnar_block_bound, encode_exec_batch, keyed_exec_batch_len,
-};
+use crate::cdc::codec::decoded_columnar_block_bound;
+use crate::exec::block::{decode_exec_batch, encode_exec_batch, keyed_exec_batch_len};
 
 const MAX_BLOCK: usize = 256 * 1024 * 1024;
 /// Identity, commit timestamp, transaction, wall time, total length and a checksum of those.

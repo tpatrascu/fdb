@@ -238,7 +238,7 @@ Snapshot {
 }
 ```
 
-Calling `snapshot_at` alone does not register anything in `TxnManager`—versions already reclaimed by vacuum before the scan begins cannot be recovered. However, when `PaxRangeCursor::with_sweeper` ([exec/mod.rs](../src/exec/mod.rs)) opens a cursor using a snapshot with `own_txn_id == TxnId::NONE`, it acquires `table.smo_lock.read()` and calls `TxnManager::retain_history(snap.read_ts)`, inserting `read_ts` into `TxnManagerState::retained_history` until the cursor finishes or drops. That `HistoryRead` RAII guard prevents vacuum or inline compaction from reclaiming versions or overflow chains *between chunks* of the historical scan.
+Calling `snapshot_at` alone does not register anything in `TxnManager`—versions already reclaimed by vacuum before the scan begins cannot be recovered. However, when `PaxRangeCursor::with_sweeper` ([exec/cursor.rs](../src/exec/cursor.rs)) opens a cursor using a snapshot with `own_txn_id == TxnId::NONE`, it acquires `table.smo_lock.read()` and calls `TxnManager::retain_history(snap.read_ts)`, inserting `read_ts` into `TxnManagerState::retained_history` until the cursor finishes or drops. That `HistoryRead` RAII guard prevents vacuum or inline compaction from reclaiming versions or overflow chains *between chunks* of the historical scan.
 
 ---
 

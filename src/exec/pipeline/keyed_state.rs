@@ -79,7 +79,7 @@ impl KeyedStateStore {
 
     fn lookup_encoded(
         &self,
-        encoded: &crate::cdc::codec::EncodedKeys,
+        encoded: &crate::exec::block::EncodedKeys,
         n: usize,
         ctx: &ExecContext<'_>,
         mut hit: impl FnMut(usize, &ExecBatch, usize) -> Result<bool>,

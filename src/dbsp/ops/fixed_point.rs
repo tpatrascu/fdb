@@ -41,7 +41,6 @@ use arrow_array::{ArrayRef, Int64Array, RecordBatch};
 use arrow_schema::{DataType as ArrowDataType, Field, Schema, SchemaRef};
 use arrow_select::concat::concat_batches;
 
-use crate::cdc::codec::EncodedKeys;
 use crate::dbsp::circuit::{
     eval_align_snapshot, eval_filter_snapshot, eval_project_snapshot, filter_into,
 };
@@ -55,6 +54,7 @@ use crate::error::{Error, Result};
 use crate::exec::batch::{
     ExecBatch, arrow_type_to_fdb, compact_owned_byte_view_record_batch, zero_col_record_batch,
 };
+use crate::exec::block::EncodedKeys;
 use crate::exec::join_core::conjuncts;
 
 use super::join::{emit_feedback_matches, prepare_right_count_update, right_count_schema};

@@ -1805,7 +1805,10 @@ impl OwnedTransaction {
         &self,
         cursor: &mut OwnedPaxCursor,
         leaf_only: bool,
-        filter: Option<(&crate::exec::LeafFilter, &crate::exec::ExecContext<'_>)>,
+        filter: Option<(
+            &crate::exec::cursor::LeafFilter,
+            &crate::exec::ExecContext<'_>,
+        )>,
     ) -> Result<Option<RecordBatch>> {
         let (state, db) = self.rows(cursor.table_id().is_temp());
         cursor.poll_batch(

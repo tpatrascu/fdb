@@ -22,6 +22,7 @@ use crate::exec::pipeline::recursive::{
     AdaptiveInnerTable, AdaptiveStepDesc, MultiRowIndexSpec, RecMemberDriverDesc,
     RecursiveGroupDriverDesc, RowStopLimit, StepExternalSpool, StepVariantDesc,
 };
+pub use crate::exec::pipeline::scan::RowIdBounds;
 use crate::exec::pipeline::sort::SortKeySpec;
 use crate::exec::pipeline::window::VecWindowFunc;
 use crate::exec::vec_expr::VecExpr;
@@ -459,13 +460,6 @@ pub enum PhysicalPlan {
     ExplainAnalyze(Box<PhysicalPlan>),
     /// Pre-formatted `EXPLAIN LOGICAL` output.
     ExplainText(String),
-}
-
-/// Optional `RowId` range constraint extracted from `WHERE _row_id >= / > / <= / < ...`.
-#[derive(Debug, Clone, Default)]
-pub struct RowIdBounds {
-    pub lower: Option<(BoundExpr, bool)>,
-    pub upper: Option<(BoundExpr, bool)>,
 }
 
 /// Optimize and plan a bound SQL statement into a cached `PreparedStatement`.

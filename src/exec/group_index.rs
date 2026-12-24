@@ -14,8 +14,8 @@ use std::hash::{BuildHasher, Hash, Hasher, RandomState};
 use arrow_array::types::{ArrowPrimitiveType, Int32Type, Int64Type, UInt64Type};
 use arrow_array::{Array, ArrayRef, Int32Array, Int64Array, UInt64Array};
 
-use crate::cdc::codec::EncodedKeys;
 use crate::error::{Error, Result};
+use crate::exec::block::EncodedKeys;
 use crate::exec::spill::run_file::{hash_bytes_seeded, splitmix64};
 use crate::index::key::{encode_sort_key_columns_flat, encode_value_ordered};
 use crate::types::{DataType, Value};

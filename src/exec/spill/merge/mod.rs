@@ -15,10 +15,10 @@ use arrow_array::{
 use arrow_schema::SchemaRef;
 use arrow_select::interleave::interleave;
 
-use crate::cdc::codec::EncodedKeys;
 use crate::error::{Error, Result};
 use crate::exec::AtomicExecutionStats;
 use crate::exec::batch::{ExecBatch, compact_owned_byte_view_record_batch, zero_col_record_batch};
+use crate::exec::block::EncodedKeys;
 use crate::exec::spill::manager::SpillManager;
 use crate::exec::spill::memory::{
     MemoryManager, MemoryReservation, OwnedEncodedKeys, exec_batch_memory_bytes,
@@ -799,7 +799,7 @@ impl MergeCursor {
         let batch_bytes = exec_batch_memory_bytes(&eb);
         let keys_bytes = out_keys.as_deref().map_or(0, EncodedKeys::memory_bytes);
         if out_keys.as_deref().is_some_and(|k| !k.is_empty()) {
-            crate::cdc::codec::note_scan_output_key_built();
+            crate::exec::block::note_scan_output_key_built();
         }
         output_memory.resize(batch_bytes.saturating_add(keys_bytes))?;
         let keys_res = out_keys

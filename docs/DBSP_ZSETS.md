@@ -18,7 +18,7 @@ A **Z-set** over a tuple domain $A$ is a finite-support function $f: A \to \math
 - `weight == 0` represents absence (**zero-weight elimination**: keys whose weight sums to `0` are deleted immediately from maps),
 - an `UPDATE` `old_row -> new_row` is simply `(-1, old_row) + (+1, new_row)`.
 
-Z-sets form an **Abelian group** (`AbelianGroup` in [`mod.rs`](../src/dbsp/mod.rs)) under pointwise addition: $(A + B) + C = A + (B + C)$, $A + B = B + A$, $A + 0 = A$, and $A + (-A) = 0$.
+Z-sets form an **Abelian group** (`AbelianGroup` in [`zset.rs`](../src/dbsp/zset.rs)) under pointwise addition: $(A + B) + C = A + (B + C)$, $A + B = B + A$, $A + 0 = A$, and $A + (-A) = 0$.
 
 ### Concrete representations ([`zset.rs`](../src/dbsp/zset.rs))
 
@@ -94,7 +94,7 @@ Live materialized views are backed by **out-of-core `ColumnarSpine`s** ([`src/ex
 | Component | Location | Current status in `fdb` |
 | --- | --- | --- |
 | `ColumnarSpine`, `SpineSnapshot`, `ExecutionConfig::spine_mem_budget_bytes` & `DatabaseStats::spine_compactions` | [`spine.rs`](../src/exec/spill/spine/mod.rs), [`db.rs`](../src/db/mod.rs) | Active for all materialized views: L0–Lk size-tiered compaction, prefix-bounded `MergeMode::SpineConsolidate`, Bloom prefix pruning, and orphan `.spine` sweeping on open. |
-| `ColumnarBlock` (`FLAG_HAS_WEIGHTS`, `FLAG_HAS_KEYS`) & `"FDBR"` Format v1 `RunFileWriter` / `RunFileReader` | [`codec.rs`](../src/cdc/codec.rs), [`run_file.rs`](../src/exec/spill/run_file/mod.rs) | Active for both `.run` spills and `.spine` runs with mandatory `RUN_FLAG_HAS_DESCRIPTOR_CRC` and persisted `BloomKeyExtractor` policies. |
+| `ColumnarBlock` (`FLAG_HAS_WEIGHTS`, `FLAG_HAS_KEYS`) & `"FDBR"` Format v1 `RunFileWriter` / `RunFileReader` | [`block.rs`](../src/exec/block.rs), [`run_file.rs`](../src/exec/spill/run_file/mod.rs) | Active for both `.run` spills and `.spine` runs with mandatory `RUN_FLAG_HAS_DESCRIPTOR_CRC` and persisted `BloomKeyExtractor` policies. |
 | `ViewRefreshMode::{Sync, Async}` & `CdcLog::update_view_watermark` | [`view.rs`](../src/dbsp/view.rs), [`log.rs`](../src/cdc/log.rs) | Active: `REFRESH ASYNC` spawns a background worker tailing `CdcReader` and pinning its transitive source tables in the `CdcLog` automatically under default `CdcCaptureMode::Auto`. |
 | Durable `CatalogData::views` & `views/v_<id>/manifest.current` checkpoints | [`meta.rs`](../src/page/meta.rs), [`checkpoint.rs`](../src/dbsp/checkpoint.rs), [`view_recovery.rs`](../src/db/view_recovery.rs) | Active: see [Keep views across restarts](#keep-views-across-restarts). |
 

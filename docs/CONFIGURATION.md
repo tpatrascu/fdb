@@ -255,7 +255,7 @@ Defined in [`src/sql/settings.rs`](../src/sql/settings.rs) (`SessionSettings`, `
 
 ### `PaxScanConfig` ([`exec/mod.rs`](../src/exec/mod.rs))
 
-Re-exported as `fdb::PaxScanConfig`. Used when constructing a low-level [`PaxRangeCursor`](../src/exec/mod.rs) directly, or derived automatically via `ExecutionConfig::pax_scan_config()`.
+Re-exported as `fdb::PaxScanConfig`. Used when constructing a low-level [`PaxRangeCursor`](../src/exec/cursor.rs) directly, or derived automatically via `ExecutionConfig::pax_scan_config()`.
 
 | Field | Type | Default | Clamping |
 | --- | --- | --- | --- |

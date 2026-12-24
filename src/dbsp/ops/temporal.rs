@@ -4,9 +4,9 @@ use super::{
     DeltaConsolidator, SpineFactory,
     join::{JoinKeySpec, flush_join_tile},
 };
-use crate::cdc::codec::EncodedKeys;
 use crate::error::Result;
 use crate::exec::batch::ExecBatch;
+use crate::exec::block::EncodedKeys;
 use crate::exec::keys::{
     JoinLayout, decode_ordered_timestamp_at, encode_temporal_bounds, encode_temporal_join_keys,
     encode_temporal_predecessor_bounds,

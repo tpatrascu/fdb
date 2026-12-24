@@ -31,7 +31,7 @@ use crate::dbsp::circuit::{
     CircuitCatalog, DbspCircuit, ViewLookupInfo, lower_plan_graph_to_circuit, validate_dbsp_plan,
 };
 use crate::dbsp::ops::SpineFactory;
-use crate::dbsp::step::StepWatcher;
+use crate::dbsp::step::{StepWatcher, check_time_limits_supported};
 use crate::dbsp::view::{
     MaterializedView, RetiredViewResources, ViewCdcSubscription, ViewMemoryStats, ViewRegistry,
     build_burst_table_deltas, cdc_burst_byte_cap, count_cdc_batch_rows,
@@ -39,12 +39,15 @@ use crate::dbsp::view::{
 };
 use crate::error::{Error, Result};
 use crate::exec::batch::ExecBatch;
+use crate::exec::cursor::{
+    OwnedPaxCursor, PaxCursorTable, scan_arrow_batches_streaming_with_sweeper,
+    scan_arrow_batches_with_sweeper,
+};
 use crate::exec::pipeline::ExecThreadPool;
 use crate::exec::spill::{ReservationKind, RunFdPool, SpineSnapshot, ViewMemoryBudget};
 use crate::exec::{
-    ArrowPaxBatch, AtomicExecutionStats, ExecutionConfig, MemoryManager, OwnedPaxCursor,
-    PaxCursorTable, PaxRangeCursor, PaxScanConfig, SpillManager,
-    scan_arrow_batches_streaming_with_sweeper, scan_arrow_batches_with_sweeper, stop,
+    ArrowPaxBatch, AtomicExecutionStats, ExecutionConfig, MemoryManager, PaxRangeCursor,
+    PaxScanConfig, SpillManager, stop,
 };
 use crate::index::key::{
     decode_entry_row_id, encode_key_prefix, encode_row_index_entry, encode_row_key_prefix,
@@ -556,6 +559,11 @@ impl Database {
     pub fn open(dir: impl AsRef<Path>, mut config: DbConfig) -> Result<Self> {
         validate_page_size(config.page_size)?;
         config.exec.validate()?;
+        if config.exec.in_memory_view_default_limit_step_ms > 0
+            || config.exec.in_memory_view_user_limit_step_ms > 0
+        {
+            check_time_limits_supported()?;
+        }
         let dir = dir.as_ref().to_path_buf();
         private_fs::create_dir_all(&dir)?;
         let directory_lock = private_fs::open_or_create(dir.join("fdb.lock"))?;

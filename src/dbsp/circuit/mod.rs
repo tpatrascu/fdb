@@ -43,13 +43,13 @@ use crate::exec::spill::{
     exec_batch_memory_bytes, logical_exec_batch_bytes, logical_record_batch_bytes,
 };
 use crate::exec::vec_expr::VecExpr;
-use crate::page::meta::ViewRefreshMode;
 use crate::sql::binder::{CteId, JoinKind, WindowFrameBoundSpec, WindowFrameUnits};
 use crate::sql::expr::eval_expr;
 use crate::sql::ir::{
     ColId, DbspCompat, MirExpr, NodeId, PlanGraph, PlanMeta, RelNode, TableColRef,
 };
 use crate::sql::types::ColumnMeta;
+use crate::types::ViewRefreshMode;
 use crate::types::{DataType, TableId, TableSchema, Value, ViewId};
 
 /// Identifier of one stream (node) inside a compiled [`DbspCircuit`].

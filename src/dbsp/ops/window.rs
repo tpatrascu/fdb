@@ -13,13 +13,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use arrow_array::Int64Array;
 use arrow_schema::SchemaRef;
 
-use crate::cdc::codec::EncodedKeys;
 use crate::dbsp::ops::{
     PositiveWeightExpander, SlotRole, SpineFactory, StateSlots, with_uniform_weight,
 };
 use crate::error::{Error, Result};
 use crate::exec::AtomicExecutionStats;
 use crate::exec::batch::{ExecBatch, PrepareStage, StagedBatch};
+use crate::exec::block::EncodedKeys;
 use crate::exec::keys::{
     EncodedKeyRange, OrderedPrefix, encode_temporal_bounds, encode_temporal_null_range,
 };

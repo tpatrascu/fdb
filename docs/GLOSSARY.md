@@ -10,7 +10,7 @@ Alphabetical reference of storage, concurrency, execution, SQL optimizer, CDC, a
 
 ### `AbelianGroup`
 Algebraic trait (`zero`, `is_zero`, `add_assign`, `neg`, `add`, `sub`) required by DBSP stream operators such as `Delay`, `Integrate`, and `Differentiate`. In `fdb`, `ZSet<K>` and `IndexedZSet<K, V>` implement `AbelianGroup`, allowing insertions, updates, and retractions to compose associatively and commutatively with exact inverses.
-- **Code:** [src/dbsp/mod.rs](../src/dbsp/mod.rs) (`AbelianGroup`), [src/dbsp/zset.rs](../src/dbsp/zset.rs)
+- **Code:** [src/dbsp/zset.rs](../src/dbsp/zset.rs)
 - **Docs:** [DBSP_ZSETS.md](DBSP_ZSETS.md)
 
 ### Access path
@@ -68,7 +68,7 @@ Coordinated durability barrier (`Database::checkpoint`, SQL `CHECKPOINT`, or `.c
 
 ### `ColumnarBlock`
 Self-describing, CRC32C-checksummed columnar wire frame (`BLOCK_MAGIC = b"FDBB"`, 24-byte header) used to serialize `ExecBatch` payloads across Layer 2 CDC frames (`wal.log` / `.clog`) and Layer 4B out-of-core spill `.run` files. It embeds column data types and nullability bits so CDC entries stay decodable even after `DROP TABLE`, and uses `FLAG_HAS_WEIGHTS` (bit 0) for signed `i64` Z-set weights and `FLAG_HAS_KEYS` (bit 1) for packed order-preserving sort keys (`EncodedKeys`) in `.run` blocks.
-- **Code:** [src/cdc/codec.rs](../src/cdc/codec.rs) (`BLOCK_MAGIC`, `FLAG_HAS_WEIGHTS`, `FLAG_HAS_KEYS`, `EncodedKeys`)
+- **Code:** [src/exec/block.rs](../src/exec/block.rs) (`BLOCK_MAGIC`, `FLAG_HAS_WEIGHTS`, `FLAG_HAS_KEYS`, `EncodedKeys`)
 - **Docs:** [STORAGE_FORMAT.md](STORAGE_FORMAT.md), [CDC.md](CDC.md)
 
 ### `commit_ts`
@@ -270,7 +270,7 @@ Read-only (`PaxLeafRef`) and mutable (`PaxLeafMut`) zero-copy views over a `Page
 
 ### `PaxRangeCursor`
 Streaming low-level scan iterator (`Transaction::pax_cursor`) over a `RowId` range on a single table. It snapshots leaves in chunks (`PaxScanConfig::cursor_chunk_leaves`, default 64) under brief `smo_lock.read()` acquisitions, validates sibling pointers in $O(1)$ using `TableHandle::smo_epoch`, and yields zero-copy `ArrowPaxBatch`es one at a time while borrowing its transaction.
-- **Code:** [src/exec/mod.rs](../src/exec/mod.rs) (`PaxRangeCursor`, `PaxScanConfig`, `DEFAULT_CURSOR_CHUNK_LEAVES`)
+- **Code:** [src/exec/cursor.rs](../src/exec/cursor.rs) (`PaxRangeCursor`), [src/exec/mod.rs](../src/exec/mod.rs) (`PaxScanConfig`, `DEFAULT_CURSOR_CHUNK_LEAVES`)
 - **Docs:** [RUST_API.md](RUST_API.md), [EXECUTION.md](EXECUTION.md)
 
 ### Pipeline breaker

@@ -392,7 +392,7 @@ impl Database {
         for original in slot.schemas.iter().filter(|_| slot.view_epoch.is_none()) {
             // A dropped ID can still be decoded from its saved binding.
             if let Ok(current) = self.table_schema(original.table_id) {
-                original.check_prefix(&current)?;
+                crate::cdc::subscription::check_prefix(original, &current)?;
             }
         }
         CdcSlotReader::open(

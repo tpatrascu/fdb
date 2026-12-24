@@ -17,8 +17,7 @@ pub(super) fn integer_as_float(n: i256) -> f64 {
     }
 }
 
-use crate::dbsp::AbelianGroup;
-use crate::dbsp::zset::{IndexedZSet, ZSet};
+use crate::dbsp::zset::{AbelianGroup, IndexedZSet, ZSet};
 use crate::error::{Error, Result};
 use crate::types::{OrdValue, RowTuple, Value};
 

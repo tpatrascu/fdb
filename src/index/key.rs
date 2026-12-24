@@ -777,9 +777,9 @@ pub(crate) fn encode_sort_key_columns_flat(
     cols: &[(&dyn Array, bool, bool)],
     offset: usize,
     len: usize,
-) -> Result<crate::cdc::codec::EncodedKeys> {
+) -> Result<crate::exec::block::EncodedKeys> {
     if len == 0 {
-        return Ok(crate::cdc::codec::EncodedKeys::new());
+        return Ok(crate::exec::block::EncodedKeys::new());
     }
     // Rows between two looks at whether to stop.
     const CHUNK: usize = 4096;
@@ -826,7 +826,7 @@ pub(crate) fn encode_sort_key_columns_flat(
             .all(|(i, &pos)| pos == offsets[i + 1] as usize),
         "flat key encoder cursor mismatch"
     );
-    Ok(crate::cdc::codec::EncodedKeys { bytes, offsets })
+    Ok(crate::exec::block::EncodedKeys { bytes, offsets })
 }
 
 /// Prefix-free order-preserving byte encoding: escape `0x00 -> 0x00 0xFF`, terminate with `0x00 0x00`.

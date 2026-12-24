@@ -86,32 +86,31 @@ fn compatible_width(schema: &TableSchema, version: u32, width: usize) -> bool {
     }
 }
 
-impl TableSchema {
-    pub(crate) fn check_prefix(&self, current: &TableSchema) -> Result<()> {
-        // A table rename increments the schema version without adding a column.
-        // Slots bind immutable IDs and the column prefix, never the relation name.
-        if self.table_id != current.table_id
-            || current.columns.len() < self.columns.len()
-            || !compatible_width(self, current.version, current.columns.len())
-            || current.version < self.version
-            || (current.name != self.name
-                && (current.version - self.version) as usize
-                    == current.columns.len() - self.columns.len())
-            || self.columns.iter().zip(&current.columns).any(|(a, b)| {
-                let mut left = Vec::new();
-                let mut right = Vec::new();
-                a.encode(&mut left);
-                b.encode(&mut right);
-                left != right
-            })
-        {
-            return Err(Error::CdcInvalidSubscription(format!(
-                "incompatible binding for {:?}",
-                self.table_id
-            )));
-        }
-        Ok(())
+/// Fails if a slot bound to `bound` cannot read the table with its schema of today.
+pub(crate) fn check_prefix(bound: &TableSchema, current: &TableSchema) -> Result<()> {
+    // A table rename increments the schema version without adding a column.
+    // Slots bind immutable IDs and the column prefix, never the relation name.
+    if bound.table_id != current.table_id
+        || current.columns.len() < bound.columns.len()
+        || !compatible_width(bound, current.version, current.columns.len())
+        || current.version < bound.version
+        || (current.name != bound.name
+            && (current.version - bound.version) as usize
+                == current.columns.len() - bound.columns.len())
+        || bound.columns.iter().zip(&current.columns).any(|(a, b)| {
+            let mut left = Vec::new();
+            let mut right = Vec::new();
+            a.encode(&mut left);
+            b.encode(&mut right);
+            left != right
+        })
+    {
+        return Err(Error::CdcInvalidSubscription(format!(
+            "incompatible binding for {:?}",
+            bound.table_id
+        )));
     }
+    Ok(())
 }
 
 impl CdcSlot {

@@ -15,10 +15,27 @@ use arrow_array::{
 use arrow_schema::DataType as ArrowDataType;
 use arrow_select::filter;
 
-use crate::dbsp::AbelianGroup;
 use crate::error::{Error, Result};
 use crate::exec::ColumnPredicate;
 use crate::types::{DataType, OrdValue, RowTuple, TableSchema, Value, Weight};
+
+/// Abelian group interface required by DBSP stream operators (`Delay`, `Integrate`, `Differentiate`).
+pub trait AbelianGroup: Clone + PartialEq {
+    fn zero() -> Self;
+    fn is_zero(&self) -> bool;
+    fn add_assign(&mut self, rhs: &Self);
+    fn neg(&self) -> Self;
+
+    fn add(&self, rhs: &Self) -> Self {
+        let mut out = self.clone();
+        out.add_assign(rhs);
+        out
+    }
+
+    fn sub(&self, rhs: &Self) -> Self {
+        self.add(&rhs.neg())
+    }
+}
 
 /// Finite-support function `K -> i64` forming an Abelian group under pointwise addition.
 /// Maintains the strict invariant that zero-weight entries are never stored.

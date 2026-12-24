@@ -303,7 +303,7 @@ All pipeline sources implement `PipelineSource` ([pipeline/mod.rs](../src/exec/p
 2. **Morsel splitting (`Database::split_table_morsels` -> `btree::split_table_morsels`)**:
    - When parallel (`!leaf_only && !selective_limit_hint && worker_threads > 1`), requests `target_morsels = worker_threads * 4` disjoint half-open `Range<RowId>` morsels.
    - For trees of height 1 (single leaf root), returns the single range. For height `>= 2`, walks **internal B+ tree nodes only** (zero leaf page I/O) under `smo_lock.read()` until the frontier has at least `target_morsels` pointers or reaches level 1 (leaf pointers), then groups the frontier into `min(target, frontier.len())` contiguous `Range<RowId>` buckets.
-3. **Chunked leaf scanning (`PaxLeafChunkState` & `OwnedPaxCursor` in [exec/mod.rs](../src/exec/mod.rs))**:
+3. **Chunked leaf scanning (`PaxLeafChunkState` & `OwnedPaxCursor` in [exec/cursor.rs](../src/exec/cursor.rs))**:
    - Workers atomically claim morsel indices via `next_morsel.fetch_add(1, Relaxed)`.
    - Each `OwnedPaxCursor` snapshots a bounded chunk of PAX leaf `Buffer`s under a brief `smo_lock.read()` using `FetchHint::BulkScan`. The chunk size starts at `min(4, cursor_chunk_leaves)` and doubles each refill up to `cursor_chunk_leaves` (default `64`).
    - `smo_lock.read()` is released before MVCC visibility mask generation, range trimming, Arrow extraction, detachment, and quiet hint-bit sweeper notification (`on_quiet_scan_leaf`).

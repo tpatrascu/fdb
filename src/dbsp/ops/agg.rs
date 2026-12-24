@@ -20,11 +20,11 @@ use arrow_array::builder::BinaryViewBuilder;
 use arrow_array::{Array, ArrayRef, BinaryViewArray, Int64Array, RecordBatch};
 use arrow_schema::{DataType as ArrowDataType, Field, Schema, SchemaRef};
 
-use crate::cdc::codec::EncodedKeys;
 use crate::dbsp::ops::{DeltaConsolidator, SlotRole, SpineFactory, StateSlots};
 use crate::dbsp::retire::RetireSlots;
 use crate::error::{Error, Result};
 use crate::exec::batch::{ExecBatch, extract_value_at, rows_to_record_batch};
+use crate::exec::block::EncodedKeys;
 use crate::exec::keys::OrderedPrefix;
 use crate::exec::pipeline::agg::{
     CANONICAL_NAN_BITS, RetractableFloatSum, RetractableMoments, VecAggSpec,

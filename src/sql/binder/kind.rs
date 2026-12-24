@@ -7,48 +7,6 @@
 
 use super::*;
 
-/// What a statement does, see [`SqlSession::set_allowed`](crate::SqlSession::set_allowed).
-/// `EXPLAIN` has the kind of the statement that it explains.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum StatementKind {
-    /// `SELECT`, `VALUES` and `TABLE`.
-    Query,
-    /// `INSERT`, `UPDATE`, `DELETE`, `MERGE` and `TRUNCATE`.
-    Write,
-    /// `BEGIN`, `COMMIT` and `ROLLBACK`.
-    Transaction,
-    /// `SHOW` and `DESCRIBE`.
-    Show,
-    /// Creates, changes or drops a table, a view, an index or a trigger, also with the result of a
-    /// query.
-    Schema,
-    /// Everything about the operation of the database: settings, users and rights, what the CDC log
-    /// keeps, how long a view lives, `VACUUM` and `CHECKPOINT`.
-    Admin,
-}
-
-impl StatementKind {
-    pub const ALL: [Self; 6] = [
-        Self::Query,
-        Self::Write,
-        Self::Transaction,
-        Self::Show,
-        Self::Schema,
-        Self::Admin,
-    ];
-
-    pub(crate) const fn name(self) -> &'static str {
-        match self {
-            Self::Query => "query",
-            Self::Write => "write",
-            Self::Transaction => "transaction",
-            Self::Show => "show",
-            Self::Schema => "schema",
-            Self::Admin => "admin",
-        }
-    }
-}
-
 /// A set of kinds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct AllowedKinds(u8);

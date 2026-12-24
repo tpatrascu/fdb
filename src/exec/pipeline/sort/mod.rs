@@ -11,12 +11,12 @@ use arrow_array::{Array, BinaryViewArray, Int64Array, RecordBatch, StringViewArr
 use arrow_schema::{DataType as ArrowDataType, SchemaRef};
 use arrow_select::interleave::interleave;
 
-use crate::cdc::codec::EncodedKeys;
 use crate::error::{Error, Result};
 use crate::exec::batch::{
     BatchRowSizer, ExecBatch, PrepareStage, StagedBatch, compact_owned_byte_view_record_batch,
     zero_col_record_batch,
 };
+use crate::exec::block::EncodedKeys;
 use crate::exec::pipeline::agg::encode_columnar_sort_key;
 use crate::exec::pipeline::join::{checked_row_count_u32, concat_exec_batches};
 use crate::exec::pipeline::pressure::{

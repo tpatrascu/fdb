@@ -3,9 +3,7 @@ use std::io;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use crate::ingest::RowConflict;
-use crate::sql::binder::StatementKind;
-use crate::types::{IndexId, PageId, TableId, TxnId};
+use crate::types::{IndexId, PageId, RowTuple, StatementKind, TableId, TxnId};
 
 pub type Result<T> = std::result::Result<T, Error>;
 
@@ -740,6 +738,54 @@ impl std::error::Error for Error {
             _ => None,
         }
     }
+}
+
+/// Why a row of a delta does not fit the current contents of its target.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConflictKind {
+    /// The key of a retracted row exists with other values.
+    RowChanged,
+    /// The retracted row does not exist, or the filter of the view excludes it now.
+    RowMissing,
+    /// Fewer equal rows exist than the delta retracts.
+    TooFewCopies,
+    /// The primary key of an inserted row is taken.
+    KeyExists,
+    /// The named unique index already contains the key of an inserted row. The name is empty if a
+    /// user must not know it.
+    UniqueTaken(String),
+}
+
+impl fmt::Display for ConflictKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::RowChanged => write!(f, "a retracted row has other values now"),
+            Self::RowMissing => write!(f, "a retracted row does not exist"),
+            Self::TooFewCopies => write!(f, "fewer copies of a row exist than were retracted"),
+            Self::KeyExists => write!(f, "the primary key of an inserted row is taken"),
+            Self::UniqueTaken(index) if index.is_empty() => {
+                write!(f, "a unique index contains the key of an inserted row")
+            }
+            Self::UniqueTaken(index) => {
+                write!(
+                    f,
+                    "unique index '{index}' contains the key of an inserted row"
+                )
+            }
+        }
+    }
+}
+
+/// One conflict of an [`Error::IngestConflict`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RowConflict {
+    pub relation: String,
+    pub kind: ConflictKind,
+    /// The retracted row. `None` if an inserted row caused the conflict.
+    pub expected: Option<RowTuple>,
+    /// The row that exists instead, or that holds the key of the inserted row. Contains only what
+    /// the relation shows, and is `None` if a view does not show the row at all.
+    pub current: Option<RowTuple>,
 }
 
 impl From<io::Error> for Error {

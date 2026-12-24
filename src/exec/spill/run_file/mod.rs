@@ -42,13 +42,13 @@ use arrow_array::{Array, BinaryViewArray, Int64Array, RecordBatch, StringViewArr
 use arrow_buffer::{BooleanBuffer, Buffer, NullBuffer};
 use arrow_schema::{DataType as ArrowDataType, Field, Schema, SchemaRef};
 
-use crate::cdc::codec::{
-    BLOCK_HEADER_LEN, EncodedKeys, decode_keyed_exec_batch, encode_keyed_exec_batch,
-    keyed_exec_batch_len,
-};
 use crate::checksum::{crc32c, crc32c_update};
 use crate::error::{Error, Result};
 use crate::exec::batch::{ExecBatch, arrow_type_to_fdb};
+use crate::exec::block::{
+    BLOCK_HEADER_LEN, EncodedKeys, decode_keyed_exec_batch, encode_keyed_exec_batch,
+    keyed_exec_batch_len,
+};
 use crate::exec::spill::manager::{SpillFile, SpillManager};
 use crate::exec::spill::memory::{
     MemoryManager, MemoryReservation, ReservationKind, exec_batch_memory_bytes,
@@ -371,7 +371,7 @@ pub(crate) fn spill_gather_row_bytes(batch: &RecordBatch, row: usize) -> usize {
 /// includes the payload and per-column bytes. A slice and the codec may coexist.
 pub(crate) fn spill_write_row_headroom(columns: usize, row_bound: usize) -> usize {
     row_bound
-        .saturating_add(crate::cdc::codec::BLOCK_HEADER_LEN)
+        .saturating_add(crate::exec::block::BLOCK_HEADER_LEN)
         .saturating_add(columns.saturating_mul(256))
         .saturating_add(size_of::<BlockIndexEntry>())
 }

@@ -18,11 +18,11 @@ use arrow_array::{ArrayRef, Int64Array, RecordBatch, UInt32Array, UInt64Array};
 use arrow_schema::{DataType as ArrowDataType, Field, Schema, SchemaRef};
 use arrow_select::take::take_record_batch;
 
-use crate::cdc::codec::EncodedKeys;
 use crate::error::{Error, Result};
 use crate::exec::batch::{
     ExecBatch, arrow_type_to_fdb, compact_owned_byte_view_record_batch, zero_col_record_batch,
 };
+use crate::exec::block::EncodedKeys;
 use crate::exec::spill::run_file::{spill_gather_max_row_bytes, spill_gather_row_bytes};
 use crate::exec::spill::workspace::{SpillWorkspace, admission_scope};
 use crate::exec::spill::{
