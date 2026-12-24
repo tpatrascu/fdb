@@ -181,7 +181,8 @@ disk stalls, commits wait for as long as it does.
 
 **While an index is built.** `CREATE INDEX` lets commits go on. Until it ends, checkpoints write the
 changed pages but do not truncate `wal.log`, which also holds every entry of the new index. So plan
-disk space for it: MEASURED_LOG.
+disk space for it: an index on one `BIGINT` column added about 190 bytes per row, or 182 MiB for
+1,000,000 rows. Longer keys need more, and so do the commits that go on meanwhile.
 
 ### Explicit hint sweeping
 

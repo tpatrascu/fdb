@@ -4,7 +4,7 @@
 - **Specification** — [Improvements for FRT](../specs/frt_improvements.md)
 - **Plan** — [Phases F1–F12](frt_improvements_plan.md)
 
-**Current status.** F1 to F8 are implemented. Of F7, some checks are still open, see [section 11](#11-f7--memory-per-user). The target of 10 ms for F8 is not met reliably on the disk of the test computer, see [section 12](#12-f8--checkpoint-and-vacuum-in-steps). Decision D5 waits for confirmation, and D2, D3 and D4 are implemented as proposed.
+**Current status.** F1 to F9 are implemented. Of F7, some checks are still open, see [section 11](#11-f7--memory-per-user). The target of 10 ms for F8 and F9 is not met reliably on the disk of the test computer, see [section 12](#12-f8--checkpoint-and-vacuum-in-steps) and [section 13](#13-f9--create-index-without-blocking). D2, D3, D4 and D5 are implemented as proposed and wait for confirmation.
 
 ## 1. Progress
 
@@ -17,8 +17,8 @@
 | F5 — Cancelling statements | FI-3 | Done | `e4b1a3a` | [9](#9-f5--cancelling-statements) |
 | F6 — Kinds of statements, readers of a user | FI-5, FI-4 | Done | `b592fe3` | [10](#10-f6--kinds-of-statements-readers-of-a-user) |
 | F7 — Memory per user | FI-6 | In progress, checks open | `89a066d` | [11](#11-f7--memory-per-user) |
-| F8 — Checkpoint and `VACUUM` in steps | FI-11 | Done, 10 ms not reliable | Not committed | [12](#12-f8--checkpoint-and-vacuum-in-steps) |
-| F9 — `CREATE INDEX` without blocking | FI-11 | Not started | | |
+| F8 — Checkpoint and `VACUUM` in steps | FI-11 | Done, 10 ms not reliable | `f57e88f` | [12](#12-f8--checkpoint-and-vacuum-in-steps) |
+| F9 — `CREATE INDEX` without blocking | FI-11 | Done, 10 ms not reliable | `7a3d0ca`, `a6b8264` | [13](#13-f9--create-index-without-blocking) |
 | F10 — Size limit | FI-7 | Not started | | |
 | F11 — Release checks | all | Not started | | |
 | F12 — Specification for crates | FI-13 | Not started | | |
@@ -35,7 +35,7 @@ They are explained in [section 2 of the plan](frt_improvements_plan.md#2-decisio
 | D2 | The time limit applies to `REFRESH SYNC` only, once for all attempts of a commit | Implemented in F4 as proposed, not confirmed |
 | D3 | A sixth kind of statement, `Admin` | Implemented in F6 as proposed, not confirmed |
 | D4 | `VACUUM` frees empty pages of user tables | Implemented in F8 as proposed, not confirmed |
-| D5 | Writers maintain an index while it is being built | Proposed |
+| D5 | Writers maintain an index while it is being built | Implemented in F9 as proposed, not confirmed |
 | D6 | The other two threads that poll are changed too | Implemented in F1, with a third one |
 
 ## 3. Done when
@@ -58,7 +58,7 @@ The targets are from the specification. "Before" is what it measured at `7017bb2
 | FI-10 | The same, 50 views with 20,000 rows | 65 to 93 ms | 3.8 to 4.9 ms |
 | FI-11 | Longest wait up to 10 ms at 1,000,000 rows, `CHECKPOINT` | 328 ms at 300,000 rows | 6 to 9 ms in 9 of 17 runs. In the others the disk stalled, 149 ms and more ([12](#12-f8--checkpoint-and-vacuum-in-steps)) |
 | FI-11 | The same, `VACUUM` | 236 ms at 300,000 rows | 7 to 48 ms, up to 10 ms in 5 of 24 runs, and once 240 ms. Commits wait for the disk, not for `VACUUM` |
-| FI-11 | The same, `CREATE INDEX` | 264 ms at 300,000 rows | |
+| FI-11 | The same, `CREATE INDEX` | 264 ms at 300,000 rows | 2 to 48 ms, up to 10 ms in 8 of 15 runs, and once 7,062 ms ([13](#13-f9--create-index-without-blocking)) |
 | FI-12 | Less than one wakeup per minute | 10.0 per second, up to 33.9 with an `ASYNC` view | None in 60 s |
 | FI-13 | A specification | None | |
 
@@ -782,3 +782,80 @@ PENDING
 - **F9 and F11:** to stay below 10 ms on such a disk, commits must not wait for a sync that they do not need. The log would have to accept records in memory while its file is being synced. This is a larger change of `WalManager` and was not started.
 - **F10:** pages of indexes are not freed, and leaves with a few rows left are not merged. An empty first leaf can stay below each inner page until the next `VACUUM`. So deleting most rows does not give back everything.
 - **F10:** `VacuumStats::pages_freed` counts what goes to the free list.
+
+## 13. F9 — `CREATE INDEX` without blocking
+
+This section was written after the commit, from the code, its tests and new measurements at `a6b8264`.
+
+### Where it is
+
+| Step | Code |
+| --- | --- |
+| Register, fill, check, publish, and giving the pages back | `IndexBuild` in [`db/index_build.rs`](../src/db/index_build.rs) |
+| Reading the rows by row ID, and which rows hold a key | `leaf_index_entries` and `row_key_claim` in [`btree/mod.rs`](../src/btree/mod.rs), `key_claim` in [`mvcc/txn.rs`](../src/mvcc/txn.rs) |
+| Writers maintain the unfinished index | `CatalogState::building` in [`db/mod.rs`](../src/db/mod.rs), `maintained_index` in [`db/txn.rs`](../src/db/txn.rs), `checks_unique` in [`index/mod.rs`](../src/index/mod.rs) |
+| Checkpoints keep the log | `unfinished_index_builds`, used in [`db/checkpoint.rs`](../src/db/checkpoint.rs) |
+| Transactions older than a unique index | `unique_from` in `index/mod.rs` and [`sql/planner.rs`](../src/sql/planner.rs) |
+| Refused changes of the table | `Error::IndexBeingBuilt` |
+| Tests | [`db/tests/index_build.rs`](../src/db/tests/index_build.rs), `indexes_are_built_under_writers_vacuum_and_checkpoints` in [`concurrency_tests.rs`](../tests/concurrency_tests.rs) |
+| Documentation | [How an index is built](../docs/INDEXES.md#14-how-an-index-is-built) |
+
+### Differences from the plan
+
+- **Versions that no snapshot can see get no entry.** The plan says every row version. `VACUUM` would remove these entries, and their keys can be too large for the index.
+- **Older transactions can still see two rows with the same key** of a new unique index. For them, the planner treats it as not unique, and a prepared statement that relies on it fails with `StatementInvalidated`.
+- **`TRUNCATE` is not refused.** It deletes the rows one by one while an index is being built.
+- **`drop_subscription` with `OnDrop::Drop` is refused too,** like `DROP TABLE`.
+- **A build of a unique index can wait for a transaction without a time limit,** if that has written one of two equal keys. So `create_index` must not run on the thread that has to end it. The wait can be cancelled.
+
+### Measurements
+
+`live-view-bench maintenance`, release build with LTO off, one run at a time. All rows were changed before. A temporary change, which is not in the repository, ran only these cases, added the unique index and printed the size of the files.
+
+| Work | Rows | Longest wait of a commit in ms, each run | Up to 10 ms |
+| --- | --- | --- | --- |
+| `CREATE INDEX` | 1,000,000 | 1.8, 2.0, 2.5, 2.6, 3.4, 9.2, 16.3, 21.9, 30.7, 7,062 | 6 of 10 |
+| `CREATE UNIQUE INDEX` | 1,000,000 | 1.8, 8.4, 12.4, 40.6, 47.6 | 2 of 5 |
+| `CREATE INDEX` | 300,000 | 1.5, 10.8, 11.3, 17.9, 35.0, 86.2 | 1 of 6 |
+
+- **The target of 10 ms is not met reliably.** In all runs but one, at most 3 of about 850 to 2,500 commits took longer than that. The median commit took 0.2 ms or less.
+- **In the run with 7,062 ms, the build took 29 s** instead of 1.7 to 2.0 s, and 44 commits took longer than 10 ms. F8 saw stalls of the disk like this. The cause of this one, and of the other slow commits, was not traced.
+- **The log grows by about 190 bytes per row** for an index on one `BIGINT`: 182 MiB for 1,000,000 rows and 54 MiB for 300,000. That includes the commits meanwhile. It cannot be truncated before the build ends.
+
+### Checks
+
+| Check of the plan | Test |
+| --- | --- |
+| Equals an index that was built alone, under random writes, open transactions and `VACUUM` | `an_index_built_under_random_writes_equals_one_built_alone`, 24 seeds |
+| Finds a duplicate that appears at any step | `no_order_of_two_writers_and_the_build_lets_a_key_in_twice` |
+| Crash at every step | `a_crash_at_any_moment_of_a_build_leaves_a_whole_index_or_none_and_loses_no_page` |
+| Cancel at every step | `a_build_that_is_cancelled_at_any_step_leaves_no_trace` |
+| `DROP TABLE`, `ALTER TABLE` and the same name are refused | `schema_changes_that_a_build_cannot_survive_are_refused` |
+| No commit waits longer than 10 ms with 1,000,000 rows | **Not met reliably,** see above |
+
+| Run | Result |
+| --- | --- |
+| `cargo fmt --all -- --check` | Clean |
+| `cargo clippy --locked --all-targets` | One warning, `unnecessary_unwrap` in `db/tests/index_build.rs` |
+| All debug test binaries, four at a time | 1,728 passed, 9 ignored |
+| `cargo test --locked --release --test concurrency_tests`, LTO off | 35 passed |
+| The new test in it, alone, four at a time | 40 of 40 passed |
+
+**`a6b8264` fixes two tests,** no other code:
+
+- **`ddl_crossed_with_seed_pressure_completes_without_deadlock` seemed to hang.** Nothing woke it when `CREATE INDEX` was done, so it slept for 10 s each time. It now takes 9 s.
+- **`indexes_are_built_under_writers_vacuum_and_checkpoints` failed in 5 of 16 release runs.** It ran `pax-inspect` without a checkpoint after `VACUUM`. All 6 databases that were kept passed `pax-inspect verify` after they had been opened once.
+
+### Open
+
+- **No record says that the protections of F9 were removed one by one** to see a test fail, as in F8.
+
+### Remaining risks
+
+- **`pax-inspect verify` can report damage that does not exist,** if a database was closed without a checkpoint after `VACUUM` had freed leaves. A leaf can then be on disk without its parent. Opening the database repairs that.
+- **Constant transactions can delay a unique index,** because the build waits for each one that has written one of two equal keys.
+
+### For the next phases
+
+- **F10:** the log cannot shrink while an index is being built, so a build needs room for it within the limit.
+- **F11:** trace the slow commits, for F8 and F9 together.
