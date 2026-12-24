@@ -9,16 +9,17 @@ use arrow_array::types::{Int64Type, UInt64Type};
 
 use super::crash_copy::{copy_all_but_log, crash_copy};
 use super::*;
+use crate::btree::collect_leaves_in_range;
 use crate::storage::disk::IoEvent;
 use crate::{CancelToken, PaxRangeCursor, SqlSession};
 
 /// The rows of a table by `RowId`.
-type Rows = BTreeMap<u64, (i64, String)>;
+pub(super) type Rows = BTreeMap<u64, (i64, String)>;
 
-struct Rng(u64);
+pub(super) struct Rng(pub(super) u64);
 
 impl Rng {
-    fn below(&mut self, n: u64) -> u64 {
+    pub(super) fn below(&mut self, n: u64) -> u64 {
         self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
         let mut z = self.0;
         z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
@@ -27,7 +28,7 @@ impl Rng {
     }
 }
 
-fn config(sync_on_commit: bool) -> DbConfig {
+pub(super) fn config(sync_on_commit: bool) -> DbConfig {
     let mut config = DbConfig {
         page_size: 8192,
         sync_on_commit,
@@ -37,24 +38,24 @@ fn config(sync_on_commit: bool) -> DbConfig {
     config
 }
 
-struct Fixture {
-    dir: PathBuf,
-    db: Arc<Database>,
+pub(super) struct Fixture {
+    pub(super) dir: PathBuf,
+    pub(super) db: Arc<Database>,
 }
 
 impl Fixture {
-    fn new(name: &str) -> Self {
+    pub(super) fn new(name: &str) -> Self {
         Self::with(name, config(false))
     }
 
-    fn with(name: &str, config: DbConfig) -> Self {
+    pub(super) fn with(name: &str, config: DbConfig) -> Self {
         let dir = stage3_test_dir(&format!("maintenance_{name}"));
         let db = Arc::new(Database::open(&dir, config).unwrap());
         Self { dir, db }
     }
 
     /// A table with an index on its first column.
-    fn table(&self, name: &str) -> TableId {
+    pub(super) fn table(&self, name: &str) -> TableId {
         let id = (self.db)
             .create_table(
                 name,
@@ -70,7 +71,7 @@ impl Fixture {
         id
     }
 
-    fn insert(&self, table: TableId, rows: &mut Rows, count: i64, width: usize) {
+    pub(super) fn insert(&self, table: TableId, rows: &mut Rows, count: i64, width: usize) {
         let mut txn = self.db.begin_txn();
         for k in 0..count {
             let v = format!("{k:0width$}");
@@ -81,7 +82,12 @@ impl Fixture {
         txn.commit().unwrap();
     }
 
-    fn delete(&self, table: TableId, rows: &mut Rows, mut which: impl FnMut(u64) -> bool) {
+    pub(super) fn delete(
+        &self,
+        table: TableId,
+        rows: &mut Rows,
+        mut which: impl FnMut(u64) -> bool,
+    ) {
         let mut txn = self.db.begin_txn();
         rows.retain(|&id, _| {
             let delete = which(id);
@@ -93,13 +99,13 @@ impl Fixture {
         txn.commit().unwrap();
     }
 
-    fn close(self) {
+    pub(super) fn close(self) {
         drop(self.db);
         let _ = std::fs::remove_dir_all(&self.dir);
     }
 }
 
-fn read(db: &Database, table: TableId) -> Rows {
+pub(super) fn read(db: &Database, table: TableId) -> Rows {
     let handle = db.get_table_handle(table).unwrap();
     let txn = db.begin_txn();
     let mut cursor = PaxRangeCursor::new(
@@ -156,7 +162,7 @@ fn walk(db: &Database, page: PageId, min: u64, max: u64, leaves: &mut Vec<PageId
 
 /// Check all trees and that no page is used twice. Returns the leaves of each table, and how many
 /// pages are neither used nor free.
-fn check_pages(db: &Database) -> (Vec<Vec<PageId>>, usize) {
+pub(super) fn check_pages(db: &Database) -> (Vec<Vec<PageId>>, usize) {
     let tables: Vec<_> = {
         let catalog = db.catalog.read().unwrap();
         catalog.tables_by_id.values().cloned().collect()
@@ -188,7 +194,7 @@ fn check_pages(db: &Database) -> (Vec<Vec<PageId>>, usize) {
     (all, next_page as usize - used.len())
 }
 
-fn check_index(db: &Database, table: TableId, rows: &Rows) {
+pub(super) fn check_index(db: &Database, table: TableId, rows: &Rows) {
     let index = db.table_index_handles(table)[0].index_id();
     let txn = db.begin_txn();
     let mut by_key = BTreeMap::<i64, Vec<RowId>>::new();
@@ -212,8 +218,122 @@ struct Moment {
     event: IoEvent,
 }
 
-/// Vacuum, checkpoint and write, and crash after every write and every sync. Each file either has
-/// all that was written to it or only what was synced.
+/// Remembers the files after every write and every sync. Each file either has all that was written
+/// to it or only what was synced.
+pub(super) struct Recorder<S> {
+    moments: Arc<Mutex<Vec<Moment>>>,
+    commits: Arc<AtomicU64>,
+    /// The state after each commit.
+    history: Mutex<Vec<S>>,
+}
+
+impl<S: Sync> Recorder<S> {
+    /// Everything so far must be on disk.
+    pub(super) fn start(fx: &Fixture, state: S) -> Self {
+        let moments = Arc::new(Mutex::new(Vec::<Moment>::new()));
+        let commits = Arc::new(AtomicU64::new(0));
+        let files = [fx.dir.join("data.pax"), fx.dir.join("wal.log")];
+        let synced = files
+            .each_ref()
+            .map(|f| Arc::new(std::fs::read(f).unwrap()));
+        let synced = Mutex::new(synced);
+        let observer: crate::storage::disk::IoObserver = {
+            let (moments, commits) = (Arc::clone(&moments), Arc::clone(&commits));
+            Arc::new(move |event| {
+                let now = files
+                    .each_ref()
+                    .map(|f| Arc::new(std::fs::read(f).unwrap()));
+                let mut synced = synced.lock().unwrap();
+                match event {
+                    IoEvent::DataSynced => synced[0] = Arc::clone(&now[0]),
+                    IoEvent::LogSynced | IoEvent::LogReplaced => synced[1] = Arc::clone(&now[1]),
+                    IoEvent::DataWritten | IoEvent::LogWritten => {}
+                }
+                let commits = commits.load(AtomicOrdering::SeqCst) as usize;
+                let mut moments = moments.lock().unwrap();
+                for data in [&now[0], &synced[0]] {
+                    for log in [&now[1], &synced[1]] {
+                        moments.push(Moment {
+                            data: Arc::clone(data),
+                            log: Arc::clone(log),
+                            commits,
+                            event,
+                        });
+                    }
+                }
+            })
+        };
+        *fx.db.disk.test_observer.lock().unwrap() = Some(Arc::clone(&observer));
+        *fx.db.wal.test_observer.lock().unwrap() = Some(observer);
+        Self {
+            moments,
+            commits,
+            history: Mutex::new(vec![state]),
+        }
+    }
+
+    pub(super) fn committed(&self, state: S) {
+        self.history.lock().unwrap().push(state);
+        self.commits.fetch_add(1, AtomicOrdering::SeqCst);
+    }
+
+    /// Open the files of every moment and check that no page is lost. `check` gets the state that
+    /// was committed at least and all later ones, and then all earlier ones. Returns how many
+    /// different moments there were.
+    pub(super) fn crash_everywhere(
+        self,
+        fx: &Fixture,
+        check: impl Fn(&Arc<Database>, &[S], &[S]) + Sync,
+    ) -> usize {
+        *fx.db.disk.test_observer.lock().unwrap() = None;
+        *fx.db.wal.test_observer.lock().unwrap() = None;
+        let moments = std::mem::take(&mut *self.moments.lock().unwrap());
+        let mut seen = HashSet::new();
+        let different: Vec<_> = (moments.iter())
+            .filter(|m| {
+                let mut hasher = DefaultHasher::new();
+                (&m.data, &m.log).hash(&mut hasher);
+                seen.insert(hasher.finish())
+            })
+            .collect();
+        println!("{} moments, {} different", moments.len(), different.len());
+        for event in [
+            IoEvent::DataWritten,
+            IoEvent::DataSynced,
+            IoEvent::LogWritten,
+            IoEvent::LogSynced,
+            IoEvent::LogReplaced,
+        ] {
+            assert!(moments.iter().any(|m| m.event == event), "{event:?}");
+        }
+        let history = self.history.into_inner().unwrap();
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            for worker in 0..4 {
+                let (next, different, history, check) = (&next, &different, &history, &check);
+                scope.spawn(move || {
+                    let dir = fx.dir.with_extension(format!("crash{worker}"));
+                    while let Some(moment) =
+                        different.get(next.fetch_add(1, AtomicOrdering::Relaxed))
+                    {
+                        let _ = std::fs::remove_dir_all(&dir);
+                        copy_all_but_log(&fx.dir, &dir, &mut || {});
+                        std::fs::write(dir.join("data.pax"), &*moment.data).unwrap();
+                        std::fs::write(dir.join("wal.log"), &*moment.log).unwrap();
+                        let db = Arc::new(Database::open(&dir, config(false)).unwrap());
+                        assert_eq!(check_pages(&db).1, 0, "lost pages, {:?}", moment.event);
+                        let (before, after) = history.split_at(moment.commits);
+                        check(&db, after, before);
+                    }
+                    let _ = std::fs::remove_dir_all(&dir);
+                });
+            }
+        });
+        different.len()
+    }
+}
+
+/// Vacuum, checkpoint and write, and crash after every write and every sync.
 #[test]
 fn a_crash_at_any_moment_of_maintenance_loses_no_row_and_no_page() {
     let fx = Fixture::with("crash", config(true));
@@ -226,42 +346,7 @@ fn a_crash_at_any_moment_of_maintenance_loses_no_row_and_no_page() {
     fx.delete(a, &mut rows[0], |id| {
         matches!(id, 200..700 | 800..1100 | 1300..) || id % 7 == 0
     });
-    let history = Mutex::new(vec![rows.clone()]);
-    let moments = Arc::new(Mutex::new(Vec::<Moment>::new()));
-    let commits = Arc::new(AtomicU64::new(0));
-    let files = [fx.dir.join("data.pax"), fx.dir.join("wal.log")];
-    let synced = files
-        .each_ref()
-        .map(|f| Arc::new(std::fs::read(f).unwrap()));
-    let synced = Arc::new(Mutex::new(synced));
-    let observer: crate::storage::disk::IoObserver = {
-        let (moments, commits) = (Arc::clone(&moments), Arc::clone(&commits));
-        Arc::new(move |event| {
-            let now = files
-                .each_ref()
-                .map(|f| Arc::new(std::fs::read(f).unwrap()));
-            let mut synced = synced.lock().unwrap();
-            match event {
-                IoEvent::DataSynced => synced[0] = Arc::clone(&now[0]),
-                IoEvent::LogSynced | IoEvent::LogReplaced => synced[1] = Arc::clone(&now[1]),
-                IoEvent::DataWritten | IoEvent::LogWritten => {}
-            }
-            let commits = commits.load(AtomicOrdering::SeqCst) as usize;
-            let mut moments = moments.lock().unwrap();
-            for data in [&now[0], &synced[0]] {
-                for log in [&now[1], &synced[1]] {
-                    moments.push(Moment {
-                        data: Arc::clone(data),
-                        log: Arc::clone(log),
-                        commits,
-                        event,
-                    });
-                }
-            }
-        })
-    };
-    *fx.db.disk.test_observer.lock().unwrap() = Some(Arc::clone(&observer));
-    *fx.db.wal.test_observer.lock().unwrap() = Some(observer);
+    let recorder = Recorder::start(&fx, rows.clone());
 
     let vacuum = |table, pages| {
         let mut freed = 0;
@@ -273,10 +358,7 @@ fn a_crash_at_any_moment_of_maintenance_loses_no_row_and_no_page() {
             }
         }
     };
-    let committed = |rows: &[Rows; 2]| {
-        history.lock().unwrap().push(rows.clone());
-        commits.fetch_add(1, AtomicOrdering::SeqCst);
-    };
+    let committed = |rows: &[Rows; 2]| recorder.committed(rows.clone());
     assert!(vacuum(a, 3) > 5);
     fx.db.checkpoint().unwrap();
     // These take the pages of `a`.
@@ -302,66 +384,20 @@ fn a_crash_at_any_moment_of_maintenance_loses_no_row_and_no_page() {
     fx.insert(a, &mut rows[0], 200, 90);
     committed(&rows);
     fx.db.checkpoint().unwrap();
-    *fx.db.disk.test_observer.lock().unwrap() = None;
-    *fx.db.wal.test_observer.lock().unwrap() = None;
-
-    let moments = std::mem::take(&mut *moments.lock().unwrap());
-    let mut seen = HashSet::new();
-    let different: Vec<_> = (moments.iter())
-        .filter(|m| {
-            let mut hasher = DefaultHasher::new();
-            (&m.data, &m.log).hash(&mut hasher);
-            seen.insert(hasher.finish())
-        })
-        .collect();
-    println!("{} moments, {} different", moments.len(), different.len());
-    assert!(different.len() > 80);
-    for event in [
-        IoEvent::DataWritten,
-        IoEvent::DataSynced,
-        IoEvent::LogWritten,
-        IoEvent::LogSynced,
-        IoEvent::LogReplaced,
-    ] {
-        assert!(moments.iter().any(|m| m.event == event), "{event:?}");
-    }
-    let history = history.into_inner().unwrap();
-    let next = std::sync::atomic::AtomicUsize::new(0);
-    let lost_pages = AtomicU64::new(0);
-    std::thread::scope(|scope| {
-        for worker in 0..4 {
-            let (fx, next, different, history, lost_pages) =
-                (&fx, &next, &different, &history, &lost_pages);
-            scope.spawn(move || {
-                let dir = fx.dir.with_extension(format!("crash{worker}"));
-                while let Some(moment) = different.get(next.fetch_add(1, AtomicOrdering::Relaxed)) {
-                    let _ = std::fs::remove_dir_all(&dir);
-                    copy_all_but_log(&fx.dir, &dir, &mut || {});
-                    std::fs::write(dir.join("data.pax"), &*moment.data).unwrap();
-                    std::fs::write(dir.join("wal.log"), &*moment.log).unwrap();
-                    let db = Database::open(&dir, config(false)).unwrap();
-                    let (_, lost) = check_pages(&db);
-                    lost_pages.fetch_max(lost as u64, AtomicOrdering::Relaxed);
-                    let found = [read(&db, a), read(&db, b)];
-                    let expected = &history[moment.commits..];
-                    let version = (expected.iter().take(2))
-                        .position(|rows| *rows == found)
-                        .unwrap_or_else(|| panic!("wrong rows after {:?}", moment.event));
-                    let ever = history[..=moment.commits + version].iter();
-                    let highest = ever.filter_map(|r| r[0].keys().next_back()).max();
-                    check_index(&db, a, &found[0]);
-                    check_index(&db, b, &found[1]);
-                    let mut txn = db.begin_txn();
-                    let row = vec![Value::Int64(1), Value::VarChar("new".into())];
-                    assert!(txn.insert(a, row).unwrap().0 > *highest.unwrap());
-                    drop(txn);
-                    drop(db);
-                }
-                let _ = std::fs::remove_dir_all(&dir);
-            });
-        }
+    let count = recorder.crash_everywhere(&fx, |db, expected, before| {
+        let found = [read(db, a), read(db, b)];
+        let version = (expected.iter().take(2))
+            .position(|rows| *rows == found)
+            .expect("wrong rows");
+        let ever = before.iter().chain(&expected[..=version]);
+        let highest = ever.filter_map(|r| r[0].keys().next_back()).max();
+        check_index(db, a, &found[0]);
+        check_index(db, b, &found[1]);
+        let mut txn = db.begin_txn();
+        let row = vec![Value::Int64(1), Value::VarChar("new".into())];
+        assert!(txn.insert(a, row).unwrap().0 > *highest.unwrap());
     });
-    assert_eq!(lost_pages.into_inner(), 0, "pages were lost");
+    assert!(count > 80);
     fx.close();
 }
 

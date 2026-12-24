@@ -555,7 +555,6 @@ fn maintenance(dir: &Path, rows: usize) -> Result<()> {
                         }
                     }
                     times.push((start, start.elapsed()));
-                    // `CREATE INDEX` fails as long as any transaction is active.
                     thread::sleep(Duration::from_micros(500));
                 }
                 Ok(times)

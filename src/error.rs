@@ -207,6 +207,12 @@ pub enum Error {
     /// A schema change needs a moment without active transactions. Holds what was refused, for
     /// example `drop table 't'`. Nothing was changed.
     TransactionsActive(String),
+    /// A schema change has to wait until `CREATE INDEX` has finished `index`. `action` is what was
+    /// refused, for example `drop table 't'`. Nothing was changed.
+    IndexBeingBuilt {
+        index: String,
+        action: String,
+    },
     DuplicateRecursiveKey {
         cte: String,
         round: usize,
@@ -531,6 +537,10 @@ impl fmt::Display for Error {
             Error::TransactionsActive(action) => write!(
                 f,
                 "SQL execution error: cannot {action} while transactions are active"
+            ),
+            Error::IndexBeingBuilt { index, action } => write!(
+                f,
+                "SQL execution error: cannot {action} while index '{index}' is being built"
             ),
             Error::DuplicateRecursiveKey { cte, round } => write!(
                 f,

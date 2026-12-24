@@ -210,7 +210,7 @@ Every table is a **clustered B+ tree keyed by monotonic `RowId(u64)`** (`TableHa
 Tables support primary-key, `UNIQUE`, and non-unique secondary B+ tree indexes (`IndexInternal` / `IndexLeaf` slotted pages) mapping order-preserving `(indexed_cols || RowId)` keys to stable `RowId`s:
 
 - **Zero maintenance on physical movement**: Secondary indexes need no updates during PAX leaf splits, compactions, lazy schema upgrades, or updates to non-indexed columns. Readers deduplicate candidate `RowId`s and recheck predicates against the MVCC-visible PAX version.
-- **Concurrency & durability**: `TableHandle::index_maintenance_lock` coordinates indexed writers (shared) against `Database::vacuum` pruning (exclusive) so a revived `(key, RowId)` entry can never be pruned concurrently. `IndexId`s are durably reserved via `WalRecord::IndexBuildBegin` before page allocation and never reused, letting crash recovery reclaim incomplete builds cleanly.
+- **Concurrency & durability**: `TableHandle::index_maintenance_lock` coordinates indexed writers (shared) against `Database::vacuum` pruning (exclusive) so a revived `(key, RowId)` entry can never be pruned concurrently. `IndexId`s are durably reserved via `WalRecord::IndexBuildBegin` before page allocation and never reused, letting crash recovery reclaim incomplete builds cleanly. `CREATE INDEX` fills the index while others write ([details](INDEXES.md#14-how-an-index-is-built)).
 - **Storage lock hierarchy**: `checkpoint_gate -> index_maintenance_lock -> unique_lock -> table smo_lock -> index smo_lock -> page latches`.
 
 See [INDEXES.md](INDEXES.md) for key encoding per type, unique enforcement under MVCC, vacuum pruning, and optimizer selection rules.

@@ -80,6 +80,8 @@ pub struct PreparedStatement {
     /// which runs with the rights of this user. Materialized views are not included: they are
     /// dropped if rights that they depend on change.
     pub(crate) creators: Option<u64>,
+    /// The first snapshot in which every index is unique that the plan relies on.
+    pub(crate) unique_from: u64,
     pub(crate) kind: StatementKind,
 }
 
@@ -518,6 +520,8 @@ pub(crate) fn plan_statement_with_mode(
         &mut view_stamps,
         &mut index_stamps,
     )?;
+    // After planning, so that it covers every index that the plan may rely on.
+    let unique_from = db.unique_from().min(db.read_ts.unwrap_or(u64::MAX));
     Ok(PreparedStatement {
         plan,
         schema_stamps: stamps,
@@ -530,6 +534,7 @@ pub(crate) fn plan_statement_with_mode(
         database: None,
         rights: None,
         creators: None,
+        unique_from,
         kind,
         session_id: None,
         temp_schema_stamps: vec![],

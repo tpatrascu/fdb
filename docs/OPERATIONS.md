@@ -179,6 +179,10 @@ it can have to wait for that. So the longest wait depends on the disk. With 1,00
 was often below 10 ms for a checkpoint and mostly 7 to 50 ms for a vacuum on the test computer. If the
 disk stalls, commits wait for as long as it does.
 
+**While an index is built.** `CREATE INDEX` lets commits go on. Until it ends, checkpoints write the
+changed pages but do not truncate `wal.log`, which also holds every entry of the new index. So plan
+disk space for it: MEASURED_LOG.
+
 ### Explicit hint sweeping
 
 The background hint sweeper (`HintSweeper` in [`hint_sweeper.rs`](../src/mvcc/hint_sweeper.rs)) and

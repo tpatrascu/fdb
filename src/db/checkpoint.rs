@@ -6,8 +6,8 @@ const CHECKPOINT_DIRTY_PAGES: usize = 64;
 /// How often it writes pages before that, while commits keep changing more.
 const CHECKPOINT_ROUNDS: usize = 3;
 
-/// How much a vacuum writes to the log before it syncs it. That takes about two milliseconds.
-const VACUUM_UNSYNCED_BYTES: u64 = 1 << 20;
+/// How much long work writes to the log before it syncs it. That takes about two milliseconds.
+pub(super) const UNSYNCED_BYTES: u64 = 1 << 20;
 
 /// How far a vacuum of a table has got. It is only kept in memory.
 #[derive(Debug)]
@@ -79,9 +79,7 @@ impl Database {
             // Compacted pages go to the log. Freeing or evicting a page syncs it while others wait
             // for a lock, so keep what is left to sync short. Before the first batch, that is what
             // others have written.
-            if self.wal.unsynced_bytes() > VACUUM_UNSYNCED_BYTES {
-                self.wal.sync_without_blocking()?;
-            }
+            self.sync_backlog()?;
             let (visited, blocked_others) = match self.vacuum_batch(table_id, position, left, stats)
             {
                 // Dropped since the last batch. Its pages are free.
@@ -233,7 +231,8 @@ impl Database {
     }
 
     /// Flush dirty pages to `data.pax`, record a durable WAL `Checkpoint`, update `MetaPage`,
-    /// and truncate old WAL frames when no active transactions are in-flight.
+    /// and truncate old WAL frames when no active transactions are in-flight and no index is
+    /// being built.
     ///
     /// Checkpoints every materialized view first, while commits continue. If that fails, the
     /// WAL is left alone and the error is returned. The same if it is cancelled, which it can be
@@ -318,7 +317,10 @@ impl Database {
         // `CdcStats::degraded` / `CdcStats::degraded_retryable`. A permanent (non-retryable)
         // degradation is an already-acknowledged gap, so it must not block truncation.
         let cdc_retryably_degraded = self.cdc.requires_wal_repair();
-        let (ck_lsn, old_log) = if no_active_txns && !cdc_retryably_degraded {
+        // Only the log knows which pages an index has that is still being built.
+        let builds_index = self.catalog.read().unwrap().unfinished_index_builds > 0;
+        let keep_log = !no_active_txns || cdc_retryably_degraded || builds_index;
+        let (ck_lsn, old_log) = if !keep_log {
             let (lsn, old) = self.wal.reset_with_checkpoint(ck_record, image)?;
             (lsn, Some(old))
         } else {

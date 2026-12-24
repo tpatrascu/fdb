@@ -1169,6 +1169,21 @@ pub(crate) fn encoded_prefix_len(key: &[u8], types: &[DataType]) -> Option<usize
     (at <= key.len()).then_some(at)
 }
 
+/// Whether one of the encoded columns of `key` is `NULL`.
+pub(crate) fn encoded_key_has_null(key: &[u8], types: &[DataType]) -> bool {
+    let mut rest = key;
+    for ty in types {
+        if rest.first() == Some(&TAG_NULL) {
+            return true;
+        }
+        match encoded_prefix_len(rest, &[*ty]) {
+            Some(len) => rest = &rest[len..],
+            None => return false,
+        }
+    }
+    false
+}
+
 /// Encode a full physical secondary index leaf entry `(values..., RowId)`.
 pub fn encode_index_entry(values: &[Value], row_id: RowId, page_size: usize) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(values.len() * 10 + ROW_ID_SUFFIX_LEN);
@@ -1353,6 +1368,8 @@ mod tests {
             let expected = encode_key_prefix(&row[..n]).len();
             assert_eq!(encoded_prefix_len(&key, &types[..n]), Some(expected));
         }
+        assert!(encoded_key_has_null(&key, &types));
+        assert!(!encoded_key_has_null(&key, &types[..3]));
         assert_eq!(encoded_prefix_len(&key[..3], &types), None);
         assert_eq!(encoded_prefix_len(&[], &types), None);
     }

@@ -149,8 +149,9 @@ Logical CDC settings (`CdcConfig`) are stored internally in `CatalogData` rather
 #### Table and index DDL APIs ([db.rs](../src/db/mod.rs))
 
 All DDL operations take `commit_ddl_gate.write()` and `catalog_persist_lock` to serialize catalog
-updates with commits. Operations that rebuild or reclaim trees (`create_index`, `drop_index`,
-`drop_table`) also take `checkpoint_gate.write()` and reject if any transaction is currently active.
+updates with commits. Operations that reclaim trees (`drop_index`, `drop_table`) also take
+`checkpoint_gate.write()` and reject if any transaction is currently active. `create_index` holds
+these locks only for a moment and lets others write while it works.
 
 | Method | Signature | Notes & constraints |
 | --- | --- | --- |
@@ -165,7 +166,7 @@ updates with commits. Operations that rebuild or reclaim trees (`create_index`, 
 | `table_schema_version` | `(&self, table_id: TableId) -> Result<u32>` | Lightweight read of `schema.version` without cloning `TableSchema`. |
 | `list_tables` | `(&self) -> Vec<String>` | Sorted list of all table names. |
 | `table_exists` | `(&self, name: &str) -> bool` | Checks whether a table with `name` exists. |
-| `create_index` | `(&self, name: impl Into<String>, table_id: TableId, column_indices: Vec<usize>, unique: bool) -> Result<IndexId>` | Backfills all currently visible rows into a secondary B+ tree index. Rejects if any transaction is active (`Error::SqlExec`) or if duplicate non-null keys exist when `unique == true` (`Error::UniqueViolation`). |
+| `create_index` | `(&self, name: impl Into<String>, table_id: TableId, column_indices: Vec<usize>, unique: bool) -> Result<IndexId>` | Builds a secondary B+ tree index for all rows [while others read and write](INDEXES.md#14-how-an-index-is-built). With `unique == true`, fails if two rows have the same non-null key (`Error::UniqueViolation`), and waits for open transactions that decide about that. So do not call it on the thread that has to end them. `drop_table` and `alter_table_add_column` fail meanwhile (`Error::IndexBeingBuilt`). |
 | `drop_index` | `(&self, name: &str) -> Result<()>` | Removes a secondary index and reclaims its pages. Rejects if any transaction is active or if `IndexDef::is_primary` is `true`. |
 | `index_exists` | `(&self, name: &str) -> bool` | Checks whether an index with `name` exists. |
 | `index_by_name` | `(&self, name: &str) -> Result<IndexDef>` | Returns the `IndexDef` for `name` (`Error::IndexNotFound` if missing). |
@@ -329,8 +330,8 @@ fn main() -> fdb::Result<()> {
 ```
 
 End read snapshots promptly so `oldest_active_read_ts()` advances, allowing `vacuum()` to reclaim
-dead versions, `checkpoint()` to truncate `wal.log`, and DDL (`create_index`, `drop_index`,
-`drop_table`) to succeed.
+dead versions, `checkpoint()` to truncate `wal.log`, and DDL (`drop_index`, `drop_table`) to
+succeed.
 
 ### Applying Z-set deltas ([ingest/mod.rs](../src/ingest/mod.rs))
 

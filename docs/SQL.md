@@ -333,7 +333,7 @@ CREATE [UNIQUE] INDEX [IF NOT EXISTS] [index_name]
 DROP INDEX [IF EXISTS] index_name;
 ```
 
-- Builds a secondary B+ tree index mapping `(indexed_cols -> RowId)` and backfills all visible rows. If `index_name` is omitted, defaults to `<table>_<col1>_<col2>_idx`.
+- Builds a secondary B+ tree index mapping `(indexed_cols -> RowId)` for all rows of the table. Other sessions can read and write meanwhile, and their transactions can stay open ([how it works](INDEXES.md#14-how-an-index-is-built)). If `index_name` is omitted, defaults to `<table>_<col1>_<col2>_idx`.
 - Every index in `fdb` is an ascending `NULLS LAST` B+ tree. `USING` methods other than `BTREE`, `DESC`, `NULLS FIRST`, expression keys, operator classes, partial `WHERE` predicates, `INCLUDE (...)`, `NULLS NOT DISTINCT`, `CONCURRENTLY`, and indexing `_row_id` are all rejected at bind time.
 - Primary-key indexes cannot be dropped independently via `DROP INDEX`; they are removed with `DROP TABLE`.
 - See [INDEXES.md](INDEXES.md) for index layout, leftmost-prefix lookup rules, and maintenance details.

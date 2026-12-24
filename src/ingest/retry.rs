@@ -47,11 +47,12 @@ pub(super) fn is_temporary(error: &Error, of_source: bool) -> bool {
             requested, limit, ..
         } => requested <= limit,
         Error::BufferPoolFull | Error::PagePinned(_) => true,
-        // Other transactions are in the way. A long query keeps old versions of a row, which fill
+        // Other transactions, or a new index, are in the way. A long query keeps old versions of a row, which fill
         // its page.
         Error::WriteConflict { .. }
         | Error::CdcConsumerRaced { .. }
         | Error::TransactionsActive(_)
+        | Error::IndexBeingBuilt { .. }
         | Error::PageVersionChainFull { .. } => true,
 
         Error::Arrow(_)

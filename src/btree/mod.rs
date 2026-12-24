@@ -33,9 +33,9 @@ use std::time::{Duration, Instant};
 use crate::db::VacuumPosition;
 use crate::error::{Error, Result};
 use crate::exec::stop;
-use crate::index::key::encode_key_prefix;
+use crate::index::key::{encode_index_entry, encode_key_prefix};
 use crate::mvcc::hint_sweeper::{HintSweepResult, HintSweeper};
-use crate::mvcc::txn::{Snapshot, TxnManager, UniqueSlotState};
+use crate::mvcc::txn::{KeyClaim, Snapshot, TxnManager, UniqueSlotState};
 use crate::page::btree_internal::{BTreeInternalMut, BTreeInternalRef};
 use crate::page::pax_leaf::{
     NoOverflowReader, NoOverflowWriter, PaxLayout, PaxLeafMut, PaxLeafRef, bitmap_get,
@@ -704,6 +704,79 @@ pub(crate) fn check_row_unique_conflict(
     } else {
         Ok(UniqueCheckOutcome::NoConflict)
     }
+}
+
+/// Whether a row has the key `prefix` in `column_indices`, see [`TxnManager::key_claim`].
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn row_key_claim(
+    bp: &BufferPool,
+    txn_mgr: &TxnManager,
+    table: &TableHandle,
+    row_id: RowId,
+    column_indices: &[usize],
+    prefix: &[u8],
+    read_ts: u64,
+    first_checked: TxnId,
+) -> Result<KeyClaim> {
+    let _smo = table.smo_lock.read().unwrap();
+    let schema = table.schema_snapshot();
+    let (leaf_id, _) = descend_to_leaf(bp, table, row_id)?;
+    let guard = bp.fetch_read(leaf_id)?;
+    let leaf = PaxLeafRef::new(&guard)?;
+    let mut slots = Vec::new();
+    leaf.find_slots_for_row_id(row_id, &mut slots);
+    let mut result = KeyClaim::None;
+    for slot in slots.into_iter().map(usize::from) {
+        let (xmin, xmax) = (TxnId(leaf.xmins()[slot]), TxnId(leaf.xmaxs()[slot]));
+        let claim = txn_mgr.key_claim(xmin, xmax, read_ts, first_checked);
+        if claim == KeyClaim::None {
+            continue;
+        }
+        let key = leaf.read_row(&schema, slot, Some(column_indices), &bp.overflow_store())?;
+        if encode_key_prefix(&key) == prefix {
+            result = claim;
+            if claim == KeyClaim::Held {
+                break;
+            }
+        }
+    }
+    Ok(result)
+}
+
+/// The index entries of the leaf that is responsible for `from`, sorted, and the first row ID after
+/// it. Only of rows from `from` until `end`. Versions that no snapshot can see are left out: vacuum
+/// would remove their entries, and their keys can be too large for the index.
+pub(crate) fn leaf_index_entries(
+    bp: &BufferPool,
+    txn_mgr: &TxnManager,
+    table: &TableHandle,
+    column_indices: &[usize],
+    from: RowId,
+    end: RowId,
+) -> Result<(Vec<Vec<u8>>, RowId)> {
+    let _smo = table.smo_lock.read().unwrap();
+    let schema = table.schema_snapshot();
+    let horizon = txn_mgr.oldest_active_read_ts();
+    let (leaf_id, _) = descend_to_leaf(bp, table, from)?;
+    let guard = bp.fetch_read(leaf_id)?;
+    let leaf = PaxLeafRef::new(&guard)?;
+    let dead = txn_mgr.classify_vacuum_slots(&leaf, horizon).dead_slots;
+    let mut entries = Vec::with_capacity(leaf.occupied_count());
+    for slot in 0..leaf.slot_capacity() {
+        let row_id = RowId(leaf.row_ids()[slot]);
+        if !leaf.is_occupied(slot)
+            || !(from..end).contains(&row_id)
+            || dead.binary_search(&(slot as u16)).is_ok()
+        {
+            continue;
+        }
+        stop::check()?;
+        let key = leaf.read_row(&schema, slot, Some(column_indices), &bp.overflow_store())?;
+        entries.push(encode_index_entry(&key, row_id, bp.page_size())?);
+    }
+    entries.sort_unstable();
+    entries.dedup();
+    Ok((entries, leaf.max_key()))
 }
 
 /// Return `true` iff `row_id` currently has at least one occupied slot on its PAX leaf

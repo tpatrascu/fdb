@@ -9,17 +9,19 @@ use std::sync::{
 };
 
 use super::binder::{AllowedKinds, BoundTableIndexSpec};
-use crate::btree::{self, TableHandle, TableMorselPlan};
-use crate::db::{Database, backfill_index};
+use crate::btree::{self, TableHandle, TableMorselPlan, collect_leaves_in_range};
+use crate::db::Database;
 use crate::error::{Error, Result};
 use crate::exec::stop;
-use crate::index::{self, IndexHandle};
+use crate::index::key::{encode_index_entry, strip_row_id};
+use crate::index::{self, IndexHandle, index_insert, index_lookup_prefix};
 use crate::mvcc::txn::{Snapshot, TxnManager};
+use crate::page::pax_leaf::PaxLeafRef;
 use crate::rights::Caller;
 use crate::storage::{buffer_pool::BufferPool, disk::DiskManager};
 use crate::types::{
     ColumnDef, DataType, IndexDef, IndexId, Lsn, PageId, RowId, TEMP_ID_BIT, TableId, TableSchema,
-    TxnId,
+    TxnId, Value,
 };
 
 /// Temporary table and index IDs of one session.
@@ -525,6 +527,55 @@ impl TempTxnJournal {
     }
 }
 
+/// Add the entries of all rows that `snap` sees to a new index.
+fn backfill_index(
+    bp: &BufferPool,
+    txn_mgr: &TxnManager,
+    snap: &Snapshot,
+    table_handle: &TableHandle,
+    index_handle: &IndexHandle,
+) -> Result<()> {
+    let schema = table_handle.schema_snapshot();
+    let column_indices = &index_handle.def.column_indices;
+    let leaves = collect_leaves_in_range(bp, table_handle, RowId(0)..RowId(u64::MAX))?;
+    let ovf_reader = bp.overflow_store();
+    let page_size = bp.page_size();
+
+    for leaf_pid in leaves {
+        stop::check()?;
+        let guard = bp.fetch_read(leaf_pid)?;
+        let leaf = PaxLeafRef::new(&guard)?;
+        let vis = txn_mgr.build_visibility(&leaf, snap);
+        let rids = leaf.row_ids();
+        let mut batch_entries = Vec::with_capacity(vis.selection.len());
+        for &slot in &vis.selection {
+            let s = slot as usize;
+            let rid = RowId(rids[s]);
+            let vals = leaf.read_row(&schema, s, Some(column_indices), &ovf_reader)?;
+            let has_null = vals.iter().any(|v| matches!(v, Value::Null));
+            let entry = encode_index_entry(&vals, rid, page_size)?;
+            batch_entries.push((entry, has_null));
+        }
+        drop(guard);
+
+        for (entry, has_null) in batch_entries {
+            stop::check()?;
+            if index_handle.def.unique && !has_null {
+                let prefix = strip_row_id(&entry);
+                let existing = index_lookup_prefix(bp, index_handle, prefix)?;
+                if !existing.is_empty() {
+                    return Err(Error::UniqueViolation {
+                        index: index_handle.def.name.clone(),
+                        table: schema.name.clone(),
+                    });
+                }
+            }
+            index_insert(bp, index_handle, &entry)?;
+        }
+    }
+    Ok(())
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct SessionCatalog<'a> {
     pub db: &'a Database,
@@ -539,6 +590,8 @@ pub(crate) struct SessionCatalog<'a> {
     /// The kinds of statements that the session may bind. Definitions of views and triggers are not
     /// statements.
     pub allowed: AllowedKinds,
+    /// The snapshot that the statement will read, if its transaction has already begun.
+    pub read_ts: Option<u64>,
 }
 impl Deref for SessionCatalog<'_> {
     type Target = Database;
@@ -555,6 +608,7 @@ impl<'a> SessionCatalog<'a> {
             view_boundaries: false,
             caller: None,
             allowed: AllowedKinds::ALL,
+            read_ts: None,
         }
     }
     pub fn table_id(&self, name: &str) -> Result<TableId> {
@@ -586,7 +640,8 @@ impl<'a> SessionCatalog<'a> {
         {
             return Ok(t.indexes(id)?.iter().map(|i| i.def.clone()).collect());
         }
-        self.db.list_indexes(id)
+        self.db
+            .list_indexes_at(id, self.read_ts.unwrap_or(u64::MAX))
     }
     pub fn all_indexes(&self) -> Vec<IndexDef> {
         let mut defs = self.db.all_indexes();

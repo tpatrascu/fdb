@@ -235,6 +235,11 @@ impl ErrorScope<'_> {
 
             // What was refused is in the statement of the user.
             Error::TransactionsActive(_) => Error::TransactionsActive("run this statement".into()),
+            // Whoever is told about an index by its name knows only this name.
+            Error::IndexBeingBuilt { .. } => Error::IndexBeingBuilt {
+                index: String::new(),
+                action: "run this statement".into(),
+            },
             // Can name anything, or show how much hidden data there is. Subscriptions are created
             // by the host, also those of a user.
             Error::ViewEvicted { .. }
@@ -491,6 +496,8 @@ mod tests {
         Error::SqlExec(_) => KeptOutsideViews, Error::SqlExec(secret());
         Error::StatementInvalidated(_) => Cleaned, Error::StatementInvalidated(secret());
         Error::TransactionsActive(_) => Cleaned, Error::TransactionsActive(secret());
+        Error::IndexBeingBuilt { .. } => Cleaned,
+            Error::IndexBeingBuilt { index: secret(), action: secret() };
         Error::DuplicateRecursiveKey { .. } => KeptOutsideViews,
             Error::DuplicateRecursiveKey { cte: secret(), round: 1 };
         Error::RecursionLimitExceeded { .. } => KeptOutsideViews,

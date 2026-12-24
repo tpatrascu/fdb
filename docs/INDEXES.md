@@ -87,7 +87,7 @@ Example output from `SHOW INDEXES` on the schema above:
 | Partial indexes (`WHERE ...`) | Rejected | `Error::SqlPlan` |
 | Covering columns (`INCLUDE (...)`) on `CREATE INDEX`, `PRIMARY KEY`, or `UNIQUE` | Rejected | `Error::SqlPlan` |
 | `UNIQUE NULLS NOT DISTINCT` / `CREATE UNIQUE INDEX ... NULLS NOT DISTINCT` | Rejected | `Error::SqlPlan` (SQL `NULL`s are always distinct) |
-| `CREATE INDEX CONCURRENTLY` | Rejected | `Error::SqlPlan` (index builds require no active transactions) |
+| `CREATE INDEX CONCURRENTLY` | Rejected | `Error::SqlPlan` (`CREATE INDEX` never blocks writers, so leave the word out) |
 | `DEFERRABLE`, `INITIALLY DEFERRED`, `NOT ENFORCED` on `PRIMARY KEY`/`UNIQUE` | Rejected | `Error::SqlPlan` (`NOT DEFERRABLE` and `INITIALLY IMMEDIATE` are accepted) |
 | Indexing system column `_row_id` | Rejected | `Error::SqlPlan` (`_row_id` is already the clustered B+ tree key) |
 | `PRIMARY KEY` on nullable column | Coerced / Rejected | SQL `CREATE TABLE` forces `NOT NULL` on PK columns; Rust `IndexDef::validate` rejects nullable PK columns |
@@ -97,11 +97,29 @@ Example output from `SHOW INDEXES` on the schema above:
 ### 1.3 Operational and concurrency rules for index DDL
 
 - **No open explicit transaction:** `CREATE INDEX` and `DROP INDEX` write directly to the catalog page and commit immediately, so the SQL executor rejects them inside `BEGIN ... COMMIT` ([`src/sql/executor.rs`](../src/sql/executor.rs)).
-- **Quiesced database required:** Both `Database::create_index` and `Database::drop_index` acquire `checkpoint_gate.write()`, `commit_ddl_gate.write()`, and `catalog_persist_lock`, and fail with `Error::SqlExec` if `txn_mgr.has_active_txns()` is true ([`src/db/mod.rs`](../src/db/mod.rs)).
+- **`CREATE INDEX` lets others go on:** Transactions can stay open and commit while `Database::create_index` runs. It takes `checkpoint_gate.write()` only for a moment, at most four times: to register the index, to let writers check a unique index, and to publish it or take it back. See [how an index is built](#14-how-an-index-is-built).
+- **Refused meanwhile:** `DROP TABLE`, `ALTER TABLE`, and a second index with the same name fail with `Error::IndexBeingBuilt`. `TRUNCATE` deletes the rows one by one, as if a view read the table. `DROP INDEX` does not find the new index yet.
+- **`DROP INDEX` needs a quiesced database:** `Database::drop_index` acquires `checkpoint_gate.write()`, `commit_ddl_gate.write()`, and `catalog_persist_lock`, and fails with `Error::TransactionsActive` if `txn_mgr.has_active_txns()` is true ([`src/db/catalog.rs`](../src/db/catalog.rs)).
 - **Backfill on `CREATE INDEX`:** `create_index_with_kind` takes a snapshot at `txn_mgr.latest_commit_ts()`, scans all visible rows across all PAX leaves (filling defaults for any lazily added columns), checks uniqueness if `unique`, and inserts every encoded entry. If any row violates `UNIQUE` (`Error::UniqueViolation`) or exceeds the key size limit (`Error::IndexKeyTooLarge`), the build is abandoned, all allocated index pages are returned to the free list via `abandon_index_build`, and the catalog is never updated.
 - **Prepared statement invalidation:** Every `PreparedStatement` records `(IndexId, TableId)` stamps for indexes referenced by `IndexScan`, `IndexNestedLoopJoin`, and `ON CONFLICT` ([`src/sql/planner.rs`](../src/sql/planner.rs), [`src/sql/executor.rs`](../src/sql/executor.rs)). Dropping a referenced index causes `execute_prepared` to return `Error::StatementInvalidated` rather than reading stale metadata.
 
-### 1.4 Rust API
+### 1.4 How an index is built
+
+`Database::create_index` ([`src/db/index_build.rs`](../src/db/index_build.rs)) works in steps:
+
+1. **Register.** Reserve the `IndexId`, log `IndexBuildBegin`, and add the index to `CatalogState::building`. From now on, writers and `VACUUM` maintain it. The planner, `SHOW INDEXES`, and the stored catalog do not know it.
+2. **Fill.** Read the table leaf by leaf and add an entry for every row version that a snapshot can see, also for those of open transactions. This takes `checkpoint_gate.read()` for at most 256 entries at a time.
+3. **Check, only for a unique index.** Writers begin to check the index. Then go through it once and look for two rows with the same key. Where that depends on a transaction that wrote before writers began to check, wait for it to end, without a lock. Other open transactions do not matter.
+4. **Publish.** Log the catalog with the index and install it.
+
+After an error or a cancel, the index is first taken from the writers, and then its pages are freed.
+
+- **Do not call `create_index(.., unique = true)` on the thread that has to end an open transaction** which wrote to the table. If it has written a duplicate, the build waits for it forever, or until it is cancelled.
+- **Writers can fail because of an unfinished index:** with `IndexKeyTooLarge` from the start, and with `UniqueViolation` or `WriteConflict` from step 3 on.
+- **Older transactions:** a transaction that began before a unique index was published can still see two rows with the same key. For it, the planner treats the index as not unique. A prepared statement that relies on the index fails with `StatementInvalidated` in such a transaction.
+- **The log grows during a build:** a checkpoint still writes the changed pages, but it does not truncate `wal.log`. Only the log knows the pages of the unfinished index.
+
+### 1.5 Rust API
 
 Embedders can manage and query secondary indexes directly via `Database`, `Transaction`, and `OwnedTransaction` ([`src/db/mod.rs`](../src/db/mod.rs), [`src/lib.rs`](../src/lib.rs)):
 
@@ -480,7 +498,7 @@ DDL chain:
           -> TableHandle::schema
 ```
 
-A writer holding `index_maintenance_lock` descends into `catalog_persist_lock` when a root split triggers `persist_catalog()`, while DDL (`create_index`, `drop_index`, `drop_table`) holds `catalog_persist_lock` and descends into SMO locks. This does not form a cycle because every DDL path that touches an SMO lock holds `checkpoint_gate.write()`, excluding all writers and `VACUUM`; `alter_table_add_column` is the only DDL path that takes `checkpoint_gate.read()` and never acquires `index_maintenance_lock`, `unique_lock`, or any SMO lock.
+A writer holding `index_maintenance_lock` descends into `catalog_persist_lock` when a root split triggers `persist_catalog()`, while DDL (`create_index`, `drop_index`, `drop_table`) holds `catalog_persist_lock` and descends into SMO locks. This does not form a cycle because every DDL path that touches an SMO lock while it holds `catalog_persist_lock` also holds `checkpoint_gate.write()`, excluding all writers and `VACUUM`. `create_index` fills and checks the index without `catalog_persist_lock`; `alter_table_add_column` is the only DDL path that takes `checkpoint_gate.read()` and never acquires `index_maintenance_lock`, `unique_lock`, or any SMO lock.
 
 ---
 
@@ -769,8 +787,8 @@ flowchart TD
 ```
 
 Key crash-safety invariants:
-1. **Never-reused `IndexId` identities:** `create_index_with_kind` and `create_table_with_indexes` reserve monotonic `IndexId`s and log `IndexBuildBegin` **before** any index page image is written, and never roll back the reservation on failure. Recovery raises `next_index_id` past every `IndexBuildBegin`, `IndexTreeSplit`, `IndexInsert`, `IndexDelete`, `DropIndex`, and surviving catalog entry. Combined with verifying `index_page_owner(root) == (table_id, index_id)` before applying `index_root_changes`, a split record from an abandoned build or dropped index can never redirect a newer index's root pointer.
-2. **Automatic reclamation of interrupted builds:** If a crash occurs mid-backfill during `CREATE INDEX` (before the new `CATALOG` page image is logged), `IndexBuildTrace` has attributed every page touched by that build via `IndexBuildBegin`, `PageImage` (`index_page_owner`), `IndexTreeSplit`, and `IndexInsert`/`IndexDelete`. Because that `IndexId` is absent from `surviving_indexes`, recovery retires every page in the trace through `recover_free_list` — preventing permanent page leaks.
+1. **Never-reused `IndexId` identities:** `create_index` and `create_table_with_indexes` reserve monotonic `IndexId`s and log `IndexBuildBegin` **before** any index page image is written, and never roll back the reservation on failure. Recovery raises `next_index_id` past every `IndexBuildBegin`, `IndexTreeSplit`, `IndexInsert`, `IndexDelete`, `DropIndex`, and surviving catalog entry. Combined with verifying `index_page_owner(root) == (table_id, index_id)` before applying `index_root_changes`, a split record from an abandoned build or dropped index can never redirect a newer index's root pointer.
+2. **Automatic reclamation of interrupted builds:** If a crash occurs mid-backfill during `CREATE INDEX` (before the new `CATALOG` page image is logged), `IndexBuildTrace` has attributed every page touched by that build via `IndexBuildBegin`, `PageImage` (`index_page_owner`), `IndexTreeSplit`, and `IndexInsert`/`IndexDelete`. Because that `IndexId` is absent from `surviving_indexes`, recovery retires every page in the trace through `recover_free_list` — preventing permanent page leaks. This needs all records of the build, so checkpoints do not truncate the log while `CatalogState::unfinished_index_builds` is above zero.
 3. **Logical undo (no physical index undo on crash):** Uncommitted transactions that crashed in flight are marked `Aborted` in `txn_statuses`. Their `IndexInsert` records are still redone physically during Pass 2 (keeping page LSNs consistent), while their PAX rows are invisible to every reader because `xmin` is aborted. Subsequent `VACUUM` prunes those dead index entries cleanly.
-4. **Prospective catalog validation:** Before allocating or backfilling pages in `create_index_with_kind` or `create_table_with_indexes`, `Database` calls `prospective_catalog_page` to verify the serialized `CatalogData` fits within `PageId::CATALOG` (`page_size`), failing deterministically with `Error::PageFull` without publishing partial state.
+4. **Prospective catalog validation:** Before allocating or backfilling pages in `create_index` or `create_table_with_indexes`, `Database` calls `prospective_catalog_page` to verify the serialized `CatalogData` fits within `PageId::CATALOG` (`page_size`), failing deterministically with `Error::PageFull` without publishing partial state.
 5. **Failed drop guard (`incomplete_drop`):** If `drop_index` (or `drop_table`) fails after removing the entry from the in-memory catalog and appending the WAL drop record, `catalog.incomplete_drop` remains set and blocks further DDL with `Error::RecoveryRequired` until the database is reopened and recovery finishes free-list reconstruction.

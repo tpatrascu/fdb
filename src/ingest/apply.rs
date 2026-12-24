@@ -375,7 +375,11 @@ fn checked<T>(
                 | Error::IndexIdNotFound(_)
         );
         let stale = may_be_stale
-            .then(|| delta.iter().find_map(|d| d.target.check(db).err()))
+            .then(|| {
+                delta
+                    .iter()
+                    .find_map(|d| d.target.check(db, u64::MAX).err())
+            })
             .flatten();
         stale.unwrap_or(err)
     })
@@ -414,7 +418,7 @@ fn plan(
     delta: &[TargetRows<'_>],
     memory: &mut MemoryReservation,
 ) -> Result<Planned> {
-    let mut tables = fold_input(txn.db(), delta, memory)?;
+    let mut tables = fold_input(txn.db(), txn.read_ts(), delta, memory)?;
     let uses = delta
         .iter()
         .filter_map(|delta| delta.target.view.as_ref())
@@ -455,6 +459,7 @@ fn plan(
 /// Fold and check the input without reading any row from storage.
 fn fold_input(
     db: &Database,
+    read_ts: u64,
     delta: &[TargetRows<'_>],
     memory: &mut MemoryReservation,
 ) -> Result<Vec<TableDelta>> {
@@ -466,7 +471,7 @@ fn fold_input(
     let mut seen = HashSet::new();
     let mut tables = Vec::with_capacity(delta.len());
     for TargetRows { target, batches } in delta {
-        let (schema, indexes) = target.check(db)?;
+        let (schema, indexes) = target.check(db, read_ts)?;
         let relation = target.relation();
         if !seen.insert(target.table_id) {
             return Err(rejected(
@@ -705,7 +710,7 @@ pub(super) fn table_delta(
     memory: &mut MemoryReservation,
 ) -> TableDelta {
     let target = db.ingest_target(relation).unwrap();
-    let (schema, _) = target.check(db).unwrap();
+    let (schema, _) = target.check(db, u64::MAX).unwrap();
     let (rows, weights): (Vec<_>, Vec<_>) = rows.into_iter().unzip();
     let schema = schema.to_arrow_schema(None, false);
     let batch = crate::exec::batch::rows_to_record_batch(&schema, &rows).unwrap();
@@ -714,5 +719,5 @@ pub(super) fn table_delta(
         target: &target,
         batches: &[rows],
     }];
-    fold_input(db, &delta, memory).unwrap().remove(0)
+    fold_input(db, u64::MAX, &delta, memory).unwrap().remove(0)
 }

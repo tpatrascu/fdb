@@ -520,6 +520,7 @@ fn execute_plan_inner(
         view_boundaries: false,
         caller,
         allowed: AllowedKinds::ALL,
+        read_ts: active_txn.as_ref().map(|txn| txn.read_ts()),
     };
     *last_stats = ExecutionStats::default();
     if !matches!(plan, PhysicalPlan::RollbackTxn)
@@ -2317,7 +2318,7 @@ fn drop_unfinished_table(db: &Database, name: &str, table: TableId) {
     let _shield = stop::shield();
     for _ in 0..50 {
         match db.drop_table_as(name, DdlCaller::Local, Some(table)) {
-            Err(Error::TransactionsActive(_)) => {
+            Err(Error::TransactionsActive(_) | Error::IndexBeingBuilt { .. }) => {
                 std::thread::sleep(std::time::Duration::from_millis(1));
             }
             _ => return,
@@ -3127,10 +3128,7 @@ fn execute_insert_or_upsert_row(
         }
         BoundConflictTarget::AnyUnique => {
             let mut found = None;
-            for idx in txn.catalog().list_indexes(table_id)? {
-                if !idx.unique {
-                    continue;
-                }
+            for idx in txn.enforced_unique_indexes(table_id) {
                 let key_vals: Vec<Value> = idx
                     .column_indices
                     .iter()
@@ -3160,7 +3158,7 @@ fn execute_insert_or_upsert_row(
             row.is_some_and(|row| eval_predicate(visible, &row.values, &[]).unwrap_or(false));
         if !visible {
             return Err(Error::UniqueViolation {
-                index: txn.catalog().index_def(conflict_index)?.name,
+                index: txn.index_name(conflict_index)?,
                 table: schema.name.clone(),
             });
         }

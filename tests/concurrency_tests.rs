@@ -4638,3 +4638,208 @@ fn leaves_are_freed_and_used_again_under_scans_writers_and_checkpoints() {
     verify("after a checkpoint");
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+/// Indexes are built and dropped all the time while others write, vacuum, make checkpoints and read.
+/// Now and then two rows get the same key, which a unique index must not survive.
+#[test]
+fn indexes_are_built_under_writers_vacuum_and_checkpoints() {
+    use support::Rng;
+    const WRITERS: usize = 3;
+    const BUILDS: usize = 60;
+    let dir = test_dir("index_builds");
+    let config = || DbConfig {
+        page_size: 8192,
+        // Less than the table and the indexes need.
+        buffer_pool_pages: 192,
+        sync_on_commit: false,
+        ..DbConfig::default()
+    };
+    let db = Arc::new(Database::open(&dir, config()).unwrap());
+    let column = |name: &str, data_type| ColumnDef::new(name, data_type, false);
+    let table = db
+        .create_table(
+            "t",
+            vec![
+                column("k", DataType::Int64),
+                column("g", DataType::Int64),
+                column("pad", DataType::VarChar),
+            ],
+        )
+        .unwrap();
+    let row = |rng: &mut Rng| {
+        vec![
+            Value::Int64(rng.below(8_000_000) as i64),
+            Value::Int64(rng.below(20) as i64),
+            Value::VarChar("x".repeat(rng.below(150))),
+        ]
+    };
+    let scan = |txn: &fdb::Transaction<'_>| -> Vec<(i64, i64)> {
+        let mut rows = Vec::new();
+        for batch in txn.scan_all_arrow(table, None).unwrap() {
+            let batch = batch.batch();
+            let column = |name: &str| {
+                let column = batch.column_by_name(name).unwrap();
+                column
+                    .as_any()
+                    .downcast_ref::<arrow_array::Int64Array>()
+                    .unwrap()
+            };
+            let (k, g) = (column("k"), column("g"));
+            rows.extend((0..batch.num_rows()).map(|i| (k.value(i), g.value(i))));
+        }
+        rows
+    };
+    // What a snapshot sees through an index is what it sees in the table.
+    let check = |txn: &fdb::Transaction<'_>, k: fdb::IndexId, g: fdb::IndexId, unique: bool| {
+        let rows = scan(txn);
+        let get = |index, key: i64, column: usize| {
+            let ids = txn.index_get(index, &[Value::Int64(key)]).unwrap();
+            let rows = ids.iter().filter_map(|&id| txn.get(table, id).unwrap());
+            rows.filter(|row| row.values[column] == Value::Int64(key))
+                .count()
+        };
+        for group in 0..20 {
+            let expected = rows.iter().filter(|row| row.1 == group).count();
+            assert_eq!(get(g, group, 1), expected, "g = {group}");
+        }
+        for &(key, _) in rows.iter().step_by(37) {
+            let expected = rows.iter().filter(|row| row.0 == key).count();
+            assert_eq!(get(k, key, 0), expected, "k = {key}");
+        }
+        let different: std::collections::HashSet<_> = rows.iter().map(|row| row.0).collect();
+        assert!(!unique || different.len() == rows.len());
+    };
+
+    let done = std::sync::atomic::AtomicBool::new(false);
+    /// Also if the thread with the builds panics, so that the others end.
+    struct Done<'a>(&'a std::sync::atomic::AtomicBool);
+    impl Drop for Done<'_> {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+    let counts: [AtomicUsize; 4] = Default::default();
+    let count = |i: usize| counts[i].fetch_add(1, Ordering::Relaxed);
+    let writing = std::sync::RwLock::new(());
+    let last = thread::scope(|scope| {
+        let (db, done, count, row, check) = (&db, &done, &count, &row, &check);
+        let writing = &writing;
+        for writer in 0..WRITERS {
+            scope.spawn(move || {
+                let mut rng = Rng(300 + writer as u64);
+                let mut ids: Vec<fdb::RowId> = Vec::new();
+                while !done.load(Ordering::Acquire) {
+                    let _writing = writing.read().unwrap();
+                    let mut txn = db.begin_txn();
+                    let mut new = ids.clone();
+                    let mut write = || -> fdb::Result<()> {
+                        for _ in 0..1 + rng.below(8) {
+                            let at = rng.below(new.len().max(1));
+                            match rng.below(5) {
+                                0 | 1 if new.len() < 700 => {
+                                    new.push(txn.insert(table, row(&mut rng))?);
+                                }
+                                2 if !new.is_empty() => {
+                                    let key = row(&mut rng).swap_remove(0);
+                                    txn.update(table, new[at], &[(0, key)])?;
+                                }
+                                3 if !new.is_empty() => {
+                                    let group = row(&mut rng).swap_remove(1);
+                                    txn.update(table, new[at], &[(1, group)])?;
+                                }
+                                4 if new.len() > 300 => {
+                                    assert!(txn.delete(table, new.swap_remove(at))?);
+                                }
+                                _ => {}
+                            }
+                        }
+                        Ok(())
+                    };
+                    match write() {
+                        Ok(()) if rng.below(9) == 0 => txn.abort().unwrap(),
+                        Ok(()) => {
+                            txn.commit().unwrap();
+                            ids = new;
+                            count(0);
+                        }
+                        Err(
+                            fdb::Error::UniqueViolation { .. } | fdb::Error::WriteConflict { .. },
+                        ) => {
+                            txn.abort().unwrap();
+                            count(1);
+                        }
+                        Err(e) => panic!("{e}"),
+                    }
+                }
+            });
+        }
+        scope.spawn(move || {
+            let mut rng = Rng(400);
+            while !done.load(Ordering::Acquire) {
+                db.vacuum_step(table, 1 + rng.below(40)).unwrap();
+                thread::yield_now();
+            }
+        });
+        scope.spawn(move || {
+            while !done.load(Ordering::Acquire) {
+                db.checkpoint().unwrap();
+                thread::sleep(std::time::Duration::from_millis(3));
+            }
+        });
+        scope
+            .spawn(move || {
+                let _done = Done(done);
+                while db.latest_commit_ts() < 500 {
+                    thread::yield_now();
+                }
+                let g = db.create_index("g", table, vec![1], false).unwrap();
+                let mut last = None;
+                for build in 0..BUILDS {
+                    let unique = build % 4 != 0;
+                    match db.create_index("k", table, vec![0], unique) {
+                        Ok(k) => {
+                            count(2);
+                            for _ in 0..3 {
+                                check(&db.begin_txn(), k, g, unique);
+                            }
+                            last = Some((k, g, unique));
+                        }
+                        Err(fdb::Error::UniqueViolation { .. }) if unique => {
+                            count(3);
+                        }
+                        Err(e) => panic!("{e}"),
+                    }
+                    if last.is_some() && build + 1 < BUILDS {
+                        // `DROP INDEX` fails as long as any transaction is active.
+                        let _no_writes = writing.write().unwrap();
+                        db.drop_index("k").unwrap();
+                        last = None;
+                    }
+                }
+                last
+            })
+            .join()
+            .unwrap()
+    });
+    println!(
+        "commits, refused writes, builds, refused builds: {:?}",
+        counts.each_ref().map(|n| n.load(Ordering::Relaxed))
+    );
+    assert!(counts[2].load(Ordering::Relaxed) > 20);
+
+    // Without a checkpoint, so that the log is replayed.
+    drop(db);
+    let db = Database::open(&dir, config()).unwrap();
+    if let Some((k, g, unique)) = last {
+        check(&db.begin_txn(), k, g, unique);
+        db.vacuum(table).unwrap();
+        check(&db.begin_txn(), k, g, unique);
+    }
+    drop(db);
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_pax-inspect"))
+        .args([dir.as_os_str(), "verify".as_ref()])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    std::fs::remove_dir_all(dir).unwrap();
+}

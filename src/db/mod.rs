@@ -15,10 +15,10 @@ use arrow_array::RecordBatch;
 
 use crate::btree::{
     LeafVacuum, TableHandle, TableMorselPlan, UniqueCheckOutcome, VacuumStats,
-    check_row_unique_conflict, collapse_tree, collect_leaves_in_range, collect_table_pages,
-    delete_row, init_empty_table_root, insert_row, let_others_in, point_get,
-    point_get_with_sweeper, row_has_live_key, split_table_morsels, sweep_table_hints, undo_rows,
-    update_row, vacuum_leaves, vacuum_table_with_sweeper,
+    check_row_unique_conflict, collapse_tree, collect_table_pages, delete_row,
+    init_empty_table_root, insert_row, let_others_in, point_get, point_get_with_sweeper,
+    row_has_live_key, split_table_morsels, sweep_table_hints, undo_rows, update_row, vacuum_leaves,
+    vacuum_table_with_sweeper,
 };
 use crate::cdc::codec::{encode_cdc_entry, frame_table_bytes, pack_frame_entries};
 use crate::cdc::log::CdcAppendTicket;
@@ -47,8 +47,8 @@ use crate::exec::{
     scan_arrow_batches_streaming_with_sweeper, scan_arrow_batches_with_sweeper, stop,
 };
 use crate::index::key::{
-    decode_entry_row_id, encode_index_entry, encode_key_prefix, encode_row_index_entry,
-    encode_row_key_prefix, row_key_has_null, strip_row_id,
+    decode_entry_row_id, encode_key_prefix, encode_row_index_entry, encode_row_key_prefix,
+    row_key_has_null, strip_row_id,
 };
 use crate::index::{
     IndexHandle, IndexRangeCursor, begin_index_build, collect_index_pages, estimate_prefix_ndv,
@@ -233,6 +233,12 @@ struct CatalogState {
     next_index_id: u32,
     next_view_id: u32,
     incomplete_drop: Option<TableId>,
+    /// Indexes that `CREATE INDEX` has not finished. Writers maintain them, but nobody else knows
+    /// them. Changes only while `checkpoint_gate` is held for writing. See [`index_build`].
+    building: BTreeMap<IndexId, Arc<IndexHandle>>,
+    /// How many indexes have pages that neither the stored catalog nor the free list has. They
+    /// include those in `building`. Only the log knows these pages, so a checkpoint must keep it.
+    unfinished_index_builds: usize,
     tables_by_id: HashMap<TableId, Arc<TableHandle>>,
     table_ids_by_name: HashMap<String, TableId>,
     indexes_by_id: HashMap<IndexId, Arc<IndexHandle>>,
@@ -258,6 +264,20 @@ impl CatalogState {
     /// Whether a table exists that users can refer to.
     fn has_table(&self, table_id: TableId) -> bool {
         !table_id.is_system() && self.tables_by_id.contains_key(&table_id)
+    }
+
+    /// Fail if an index has this name, or will have it.
+    fn check_index_name(&self, name: &str) -> Result<()> {
+        if self.index_ids_by_name.contains_key(name) {
+            return Err(Error::IndexAlreadyExists(name.into()));
+        }
+        if self.building.values().any(|index| index.def.name == name) {
+            return Err(Error::IndexBeingBuilt {
+                index: name.into(),
+                action: "create another index with this name".into(),
+            });
+        }
+        Ok(())
     }
 }
 
@@ -327,6 +347,9 @@ pub struct Database {
     /// Sampled column statistics per table (ENG-6), keyed by schema version, structure
     /// epoch and estimated rows. Temporary tables share it: their IDs are never reused.
     column_stats_cache: ColumnStatsCache,
+    /// The latest commit from which on an index is unique that was built since the database was
+    /// opened. A plan that relies on it must not run in an older snapshot.
+    unique_from: AtomicU64,
     last_recovery: Option<RecoveryResult>,
     /// One-shot test hook fired inside `vacuum`'s index maintenance exclusion, between the
     /// liveness decision for an index and the prune that acts on it. Mirrors
@@ -334,6 +357,9 @@ pub struct Database {
     /// window lives in this module's `tests` submodule, and compiled out of release builds.
     #[cfg(test)]
     test_vacuum_prune_hook: Mutex<Option<VacuumPruneHook>>,
+    /// Runs at every step of `CREATE INDEX`.
+    #[cfg(test)]
+    test_index_build_hook: Mutex<Option<index_build::BuildHook>>,
     #[cfg(test)]
     test_apply_views_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     /// One-shot test hook handed to the next async materialized view created, which its worker
@@ -773,6 +799,8 @@ impl Database {
             next_index_id: max_iid.max(1),
             next_view_id: max_vid.max(1),
             incomplete_drop: None,
+            building: BTreeMap::new(),
+            unfinished_index_builds: 0,
             tables_by_id,
             table_ids_by_name,
             indexes_by_id,
@@ -847,9 +875,12 @@ impl Database {
             attachments: Attachments::default(),
             spine_compactions: Arc::new(AtomicU64::new(0)),
             column_stats_cache: Mutex::default(),
+            unique_from: AtomicU64::new(0),
             last_recovery: recovery_opt,
             #[cfg(test)]
             test_vacuum_prune_hook: Mutex::new(None),
+            #[cfg(test)]
+            test_index_build_hook: Mutex::new(None),
             #[cfg(test)]
             test_apply_views_hook: Mutex::new(None),
             #[cfg(test)]
@@ -1281,7 +1312,7 @@ use cdc::*;
 mod catalog;
 mod ordinary_views;
 mod rights;
-pub(crate) use catalog::{DdlCaller, backfill_index};
+pub(crate) use catalog::DdlCaller;
 pub(crate) use ordinary_views::TriggerGenerations;
 mod commit;
 mod view_checkpoint;
@@ -1307,6 +1338,7 @@ pub(crate) use txn::TxnOps;
 use txn::TxnState;
 pub use txn::{OwnedTransaction, Transaction};
 mod checkpoint;
+mod index_build;
 pub(crate) use checkpoint::VacuumPosition;
 pub use checkpoint::VacuumStep;
 mod subscriptions;

@@ -346,6 +346,7 @@ impl SqlSession {
             view_boundaries: self.view_boundaries || caller.is_some(),
             caller,
             allowed: self.allowed,
+            read_ts: self.active_txn.as_ref().map(|txn| txn.read_ts()),
         };
         let mut statement = crate::stack::preparing(self.db.memory_manager(), || {
             let bound = binder::parse_session(&catalog, sql);
@@ -440,6 +441,11 @@ impl SqlSession {
         {
             return Err(Error::SqlExec(
                 "prepared statement belongs to a different database handle".into(),
+            ));
+        }
+        if (self.active_txn.as_ref()).is_some_and(|txn| txn.read_ts() < stmt.unique_from) {
+            return Err(Error::StatementInvalidated(
+                "a unique index was created after the transaction began".into(),
             ));
         }
         if stmt.plan_settings_stamp != self.settings.plan_settings_stamp() {

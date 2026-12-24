@@ -4,6 +4,7 @@ mod cdc_phase6d;
 #[path = "../../tests/support/crash_copy.rs"]
 mod crash_copy;
 mod in_memory_views;
+mod index_build;
 mod ingest_streams;
 mod maintenance;
 mod rights;
@@ -3893,11 +3894,9 @@ fn chained_sync_seed_merges_mixed_commit_once_and_recovers_from_eviction() {
 
 #[test]
 fn ddl_waits_for_internal_seed_without_holding_commit_gates() {
-    for op in 0..3 {
+    for op in 0..2 {
         let (dir, db, a, b) = a4_db(&format!("seed_ddl_{op}"));
-        if op == 1 {
-            db.create_index("idx", b, vec![0], false).unwrap();
-        }
+        db.create_index("idx", b, vec![0], false).unwrap();
         let (start, ready) = std::sync::mpsc::channel();
         let (release, resume) = std::sync::mpsc::channel();
         *db.test_view_seed_hook.lock().unwrap() = Some(Box::new(move || {
@@ -3910,8 +3909,7 @@ fn ddl_waits_for_internal_seed_without_holding_commit_gates() {
             });
             ready.recv_timeout(Duration::from_secs(10)).unwrap();
             let ddl = scope.spawn(|| match op {
-                0 => db.create_index("idx", b, vec![0], false).map(|_| ()),
-                1 => db.drop_index("idx"),
+                0 => db.drop_index("idx"),
                 _ => db.drop_table("b"),
             });
             let (guard, _) = db
@@ -4417,13 +4415,17 @@ fn ddl_crossed_with_seed_pressure_completes_without_deadlock() {
     use crate::exec::spill::memory::{record_admission_labels, refuse_nth_admission};
     let attempt = |op: usize, inject: Option<usize>| {
         let (dir, db, a, b) = a4_db("seed_ddl_pressure");
+        if op == 1 {
+            db.create_index("idx", b, vec![0], false).unwrap();
+        }
         let (sent, ddl) = std::sync::mpsc::channel();
         let other = Arc::clone(&db);
         *db.test_view_seed_hook.lock().unwrap() = Some(Box::new(move || {
             let queued = Arc::clone(&other);
             let handle = std::thread::spawn(move || match op {
                 0 => queued.create_index("idx", b, vec![0], false).map(|_| ()),
-                1 => queued.drop_table("b"),
+                1 => queued.drop_index("idx"),
+                2 => queued.drop_table("b"),
                 _ => queued.create_index("idx", a, vec![0], false).map(|_| ()),
             });
             let (guard, timeout) = other
@@ -4431,7 +4433,8 @@ fn ddl_crossed_with_seed_pressure_completes_without_deadlock() {
                 .wait_timeout_while(
                     other.seed_admission.lock().unwrap(),
                     Duration::from_secs(10),
-                    |s| s.waiting_ddl == 0,
+                    // `CREATE INDEX` does not wait for the seed.
+                    |s| s.waiting_ddl == 0 && !handle.is_finished(),
                 )
                 .unwrap();
             assert!(!timeout.timed_out());
@@ -4481,7 +4484,7 @@ fn ddl_crossed_with_seed_pressure_completes_without_deadlock() {
         a4_cleanup(dir, db);
         (labels, refused)
     };
-    for op in 0..3 {
+    for op in 0..4 {
         let (labels, _) = attempt(op, None);
         let refused = (0..labels.len())
             .filter(|&n| attempt(op, Some(n)).1)

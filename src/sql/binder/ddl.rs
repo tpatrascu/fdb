@@ -529,7 +529,8 @@ pub(super) fn bind_create_index(
     check_index_type(ci.using.as_ref(), &ci.index_options)?;
     if ci.concurrently {
         return Err(Error::SqlPlan(
-            "CREATE INDEX CONCURRENTLY is not supported: index builds take the table's DDL lock"
+            "CREATE INDEX CONCURRENTLY is not supported: CREATE INDEX never blocks writers, so \
+             leave out CONCURRENTLY"
                 .into(),
         ));
     }

@@ -247,7 +247,8 @@ impl Database {
             }
             let mut seen_names = HashSet::new();
             for (idx_name, _, _, _) in &index_specs {
-                if cat.index_ids_by_name.contains_key(idx_name) || !seen_names.insert(idx_name) {
+                cat.check_index_name(idx_name)?;
+                if !seen_names.insert(idx_name) {
                     return Err(Error::IndexAlreadyExists(idx_name.clone()));
                 }
             }
@@ -255,7 +256,7 @@ impl Database {
         self.check_no_view_named(&name)?;
 
         // Reserve the table and index identities before any page of the build is allocated or
-        // logged, and keep the reservations even if creation fails (see `create_index_with_kind`).
+        // logged, and keep the reservations even if creation fails (see `IndexBuild::register`).
         let (table_id, index_ids) = {
             let mut cat = self.catalog.write().unwrap();
             // Allocate from copies so that a failure reserves nothing.
@@ -398,134 +399,6 @@ impl Database {
         Ok((table_id, index_ids))
     }
 
-    /// Create a secondary B+ tree index on an existing table and backfill all visible rows.
-    /// Rejects while any transaction is active.
-    pub fn create_index(
-        &self,
-        name: impl Into<String>,
-        table_id: TableId,
-        column_indices: Vec<usize>,
-        unique: bool,
-    ) -> Result<IndexId> {
-        self.create_index_with_kind(name, table_id, column_indices, unique, false)
-    }
-
-    pub(crate) fn create_index_with_kind(
-        &self,
-        name: impl Into<String>,
-        table_id: TableId,
-        column_indices: Vec<usize>,
-        unique: bool,
-        is_primary: bool,
-    ) -> Result<IndexId> {
-        let (_checkpoint, _commit_order) = self.ddl_after_seeds();
-        let _persist = self.catalog_persist_lock.lock().unwrap();
-        let name = name.into();
-        // First, because waiting for the transactions would not help.
-        if unique || is_primary {
-            // A valid commit of the source could violate it.
-            self.check_local_write(table_id)?;
-        }
-        self.check_complete_table(table_id)?;
-        if self.txn_mgr.has_active_txns() {
-            return Err(Error::TransactionsActive(format!("create index '{name}'")));
-        }
-        if let Some(tid) = self.catalog.read().unwrap().incomplete_drop {
-            return Err(Error::RecoveryRequired(tid));
-        }
-
-        let table_handle = self.get_table_handle(table_id)?;
-        let schema = table_handle.schema_snapshot();
-        {
-            let cat = self.catalog.read().unwrap();
-            if cat.index_ids_by_name.contains_key(&name) {
-                return Err(Error::IndexAlreadyExists(name));
-            }
-            if is_primary
-                && cat.table_indexes.get(&table_id).is_some_and(|ids| {
-                    ids.iter()
-                        .filter_map(|id| cat.indexes_by_id.get(id))
-                        .any(|ih| ih.def.is_primary)
-                })
-            {
-                return Err(Error::InvalidSchema(format!(
-                    "table '{}' already has a primary key",
-                    schema.name
-                )));
-            }
-        }
-
-        // Reserve the identity before any page of the build is allocated or logged, and keep
-        // the reservation even if this build fails: a later index must never inherit this
-        // incarnation's `IndexTreeSplit` records. `begin_index_build` makes the same
-        // reservation durable so recovery raises its watermark identically.
-        let index_id = {
-            let mut cat = self.catalog.write().unwrap();
-            IndexId(take_permanent_id(&mut cat.next_index_id, "index")?)
-        };
-
-        let def = IndexDef {
-            index_id,
-            table_id,
-            name: name.clone(),
-            column_indices: column_indices.clone(),
-            unique: unique || is_primary,
-            is_primary,
-        };
-        def.validate(&schema)?;
-
-        // Reject a catalog that cannot hold the new entry before allocating or backfilling
-        // anything. An entry's encoded size does not depend on its root page, so a provisional
-        // handle validates exactly the image the successful publication will write.
-        let provisional = Arc::new(IndexHandle::new(def.clone(), PageId::NONE));
-        self.prospective_catalog_page(&[], std::slice::from_ref(&provisional), None)?;
-        drop(provisional);
-
-        let root_page_id = begin_index_build(&self.bp, table_id, index_id)?;
-        let index_handle = Arc::new(IndexHandle::new(def, root_page_id));
-
-        // Backfill all visible rows at latest committed timestamp.
-        let snap = self.txn_mgr.snapshot_at(self.txn_mgr.latest_commit_ts());
-        let backfill_res =
-            backfill_index(&self.bp, &self.txn_mgr, &snap, &table_handle, &index_handle);
-
-        if let Err(err) = backfill_res {
-            // Reclaim any pages allocated during the failed index build so nothing leaks.
-            self.abandon_index_build(&index_handle);
-            return Err(err);
-        }
-
-        // Determinate stage: validate and log the prospective catalog before the index becomes
-        // visible to planning or constraint enforcement. A catalog that cannot hold the new
-        // entry leaves the index published nowhere and
-        // returns its whole backfilled tree to the free list.
-        let logged = self
-            .prospective_catalog_page(&[], std::slice::from_ref(&index_handle), None)
-            .and_then(|image| {
-                let lsn = self.log_catalog_image(&image)?;
-                Ok((image, lsn))
-            });
-        let (image, lsn) = match logged {
-            Ok(pair) => pair,
-            Err(err) => {
-                self.abandon_index_build(&index_handle);
-                return Err(err);
-            }
-        };
-
-        {
-            let mut cat = self.catalog.write().unwrap();
-            cat.index_ids_by_name.insert(name, index_id);
-            cat.indexes_by_id.insert(index_id, index_handle);
-            let list = cat.table_indexes.entry(table_id).or_default();
-            list.push(index_id);
-            list.sort_unstable();
-        }
-
-        self.install_logged_catalog_image(image, lsn)?;
-        Ok(index_id)
-    }
-
     /// Drop a secondary index, persist the updated catalog, and reclaim all its B+ tree pages.
     /// Rejects dropping while any transaction is active or if the index backs a PRIMARY KEY.
     pub fn drop_index(&self, name: &str) -> Result<()> {
@@ -609,6 +482,12 @@ impl Database {
     }
 
     pub fn list_indexes(&self, table_id: TableId) -> Result<Vec<IndexDef>> {
+        self.list_indexes_at(table_id, u64::MAX)
+    }
+
+    /// The indexes for a transaction that reads the state at `read_ts`. One that was built later is
+    /// not `unique` for it: it finds the rows, but two of them may have the same key.
+    pub(crate) fn list_indexes_at(&self, table_id: TableId, read_ts: u64) -> Result<Vec<IndexDef>> {
         let cat = self.catalog.read().unwrap();
         if !cat.has_table(table_id) {
             return Err(Error::TableIdNotFound(table_id));
@@ -617,7 +496,9 @@ impl Database {
         if let Some(ids) = cat.table_indexes.get(&table_id) {
             for id in ids {
                 if let Some(h) = cat.indexes_by_id.get(id) {
-                    out.push(h.def.clone());
+                    let mut def = h.def.clone();
+                    def.unique &= h.unique_from() <= read_ts;
+                    out.push(def);
                 }
             }
         }
@@ -654,6 +535,9 @@ impl Database {
         self.txn_mgr.ensure_commit_slots_drained()?;
         let handle = self.get_table_handle(table_id)?;
         self.check_ownership(&handle, caller.applier())?;
+        self.check_no_index_build(table_id, || {
+            format!("alter table '{}'", handle.schema.read().unwrap().name)
+        })?;
         let subscriptions = self.subscriptions_after(caller, table_id)?;
         let (new_version, updated_schema, added_col) = {
             let mut schema = handle.schema.write().unwrap();
@@ -736,6 +620,7 @@ impl Database {
         self.check_ownership(&handle, caller.applier())?;
         let subscriptions = self.subscriptions_after(caller, table_id)?;
         let mut candidate = handle.schema_snapshot();
+        self.check_no_index_build(table_id, || format!("rename table '{}'", candidate.name))?;
         self.check_no_views_read(table_id, "rename", &candidate.name)?;
         let old_name = std::mem::replace(&mut candidate.name, new_name.clone());
         candidate.version = candidate
@@ -927,6 +812,7 @@ impl Database {
         }
         let table_id = self.table_id(name)?;
         let handle = self.get_table_handle(table_id)?;
+        self.check_no_index_build(table_id, || format!("drop table '{name}'"))?;
         self.check_no_views_read(table_id, "drop", name)?;
         let mut subscriptions = self.subscriptions_after(caller, table_id)?;
         let index_handles = self.table_index_handles(table_id);
@@ -1125,12 +1011,14 @@ impl Database {
     /// Attempt unwatched atomic page-reclamation truncate.
     ///
     /// Returns `Ok(true)` if truncated via page swap/reclaim, or `Ok(false)` if the table became
-    /// watched by CDC or a materialized view before the DDL locks were acquired.
-    fn truncate_unwatched_table(&self, name: &str, table_id: TableId) -> Result<bool> {
+    /// watched by CDC or a materialized view before the DDL locks were acquired, or if one of its
+    /// indexes is being built.
+    pub(super) fn truncate_unwatched_table(&self, name: &str, table_id: TableId) -> Result<bool> {
         let (_checkpoint, _commit_order) = self.ddl_after_seeds();
         let _persist = self.catalog_persist_lock.lock().unwrap();
         if self.cdc.recording_policy().includes(table_id)
             || self.views.has_views_for_table(table_id)
+            || self.check_no_index_build(table_id, String::new).is_err()
         {
             return Ok(false);
         }
@@ -1239,13 +1127,24 @@ impl Database {
             .ok_or(Error::IndexIdNotFound(index_id))
     }
 
+    /// Like [`Self::get_index_handle`], but also finds an index that is being built. Only for
+    /// writers and unique checks: it may lack entries.
+    pub(super) fn maintained_index(&self, index_id: IndexId) -> Result<Arc<IndexHandle>> {
+        let cat = self.catalog.read().unwrap();
+        (cat.indexes_by_id.get(&index_id))
+            .or_else(|| cat.building.get(&index_id))
+            .cloned()
+            .ok_or(Error::IndexIdNotFound(index_id))
+    }
+
+    /// The indexes that a writer has to maintain, also those that are being built.
     pub(super) fn table_index_handles(&self, table_id: TableId) -> Vec<Arc<IndexHandle>> {
         let cat = self.catalog.read().unwrap();
-        let Some(ids) = cat.table_indexes.get(&table_id) else {
-            return Vec::new();
-        };
-        ids.iter()
-            .filter_map(|id| cat.indexes_by_id.get(id).cloned())
+        let ids = cat.table_indexes.get(&table_id).into_iter().flatten();
+        let building = cat.building.values();
+        ids.filter_map(|id| cat.indexes_by_id.get(id))
+            .chain(building.filter(|index| index.table_id() == table_id))
+            .cloned()
             .collect()
     }
 
@@ -1273,7 +1172,7 @@ impl Database {
     /// A determinate capacity failure (`PageFull`) is reported here, before any live map,
     /// query plan or constraint can observe the new object. See `persist_catalog_image_locked`
     /// for the publication half of the protocol.
-    fn prospective_catalog_page(
+    pub(super) fn prospective_catalog_page(
         &self,
         extra_tables: &[Arc<TableHandle>],
         extra_indexes: &[Arc<IndexHandle>],
@@ -1339,14 +1238,6 @@ impl Database {
         let _ = self.bp.free_pages(staged_pages, self.wal.current_lsn());
         err
     }
-
-    /// Return every page of an abandoned index build to the free list.
-    fn abandon_index_build(&self, index: &IndexHandle) {
-        let _shield = stop::shield();
-        if let Ok(pages) = collect_index_pages(&self.bp, index) {
-            let _ = self.bp.free_pages(&pages, self.wal.current_lsn());
-        }
-    }
 }
 
 impl Database {
@@ -1358,54 +1249,6 @@ impl Database {
     fn install_catalog_page(&self, buf: PageBuf, lsn: Lsn) -> Result<()> {
         self.view_dropper.writer.install_page(buf, lsn)
     }
-}
-
-pub(crate) fn backfill_index(
-    bp: &BufferPool,
-    txn_mgr: &TxnManager,
-    snap: &Snapshot,
-    table_handle: &TableHandle,
-    index_handle: &IndexHandle,
-) -> Result<()> {
-    let schema = table_handle.schema_snapshot();
-    let column_indices = &index_handle.def.column_indices;
-    let leaves = collect_leaves_in_range(bp, table_handle, RowId(0)..RowId(u64::MAX))?;
-    let ovf_reader = bp.overflow_store();
-    let page_size = bp.page_size();
-
-    for leaf_pid in leaves {
-        stop::check()?;
-        let guard = bp.fetch_read(leaf_pid)?;
-        let leaf = PaxLeafRef::new(&guard)?;
-        let vis = txn_mgr.build_visibility(&leaf, snap);
-        let rids = leaf.row_ids();
-        let mut batch_entries = Vec::with_capacity(vis.selection.len());
-        for &slot in &vis.selection {
-            let s = slot as usize;
-            let rid = RowId(rids[s]);
-            let vals = leaf.read_row(&schema, s, Some(column_indices), &ovf_reader)?;
-            let has_null = vals.iter().any(|v| matches!(v, Value::Null));
-            let entry = encode_index_entry(&vals, rid, page_size)?;
-            batch_entries.push((entry, has_null));
-        }
-        drop(guard);
-
-        for (entry, has_null) in batch_entries {
-            stop::check()?;
-            if index_handle.def.unique && !has_null {
-                let prefix = strip_row_id(&entry);
-                let existing = index_lookup_prefix(bp, index_handle, prefix)?;
-                if !existing.is_empty() {
-                    return Err(Error::UniqueViolation {
-                        index: index_handle.def.name.clone(),
-                        table: schema.name.clone(),
-                    });
-                }
-            }
-            index_insert(bp, index_handle, &entry)?;
-        }
-    }
-    Ok(())
 }
 
 /// Hand out the permanent table or index ID in `next` and advance it.

@@ -4,6 +4,7 @@ use std::sync::atomic::Ordering;
 
 use super::crash_copy::crash_copy;
 use super::*;
+use crate::btree::collect_leaves_in_range;
 use crate::exec::batch::rows_to_record_batch;
 use crate::{CdcSubscription, IngestDelta, IngestPosition, IngestStream, PushOutcome, SqlSession};
 

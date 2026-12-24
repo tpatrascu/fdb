@@ -186,6 +186,10 @@ impl Database {
     /// Fail for the reasons that would now keep [`Self::drop_table`] from dropping a table.
     pub(crate) fn check_droppable(&self, table_id: TableId) -> Result<()> {
         let name = self.table_schema(table_id)?.name;
+        {
+            let _checkpoint = self.checkpoint_gate.read().unwrap();
+            self.check_no_index_build(table_id, || format!("drop table '{name}'"))?;
+        }
         self.check_no_views_read(table_id, "drop", &name)?;
         let seeds = self.seed_admission.lock().unwrap();
         if self.txn_mgr.has_active_except(&seeds.pins) {

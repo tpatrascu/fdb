@@ -9,7 +9,7 @@ pub mod key;
 
 use std::collections::HashSet;
 use std::sync::RwLock;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use crate::error::{Error, Result};
 use crate::exec::stop;
@@ -26,6 +26,13 @@ pub struct IndexHandle {
     pub root_page_id: AtomicU32,
     pub smo_lock: RwLock<()>,
     structure_failed: AtomicBool,
+    /// Whether writers check the index if it is unique. Not while `CREATE INDEX` fills it, because
+    /// they cannot see all entries yet. Changes only while `Database::checkpoint_gate` is held for
+    /// writing, so it stays the same during a write.
+    enforced: AtomicBool,
+    /// Snapshots before this commit can contain two rows with the same key of a unique index,
+    /// because it was built later.
+    unique_from: AtomicU64,
 }
 
 impl IndexHandle {
@@ -35,7 +42,35 @@ impl IndexHandle {
             root_page_id: AtomicU32::new(root_page_id.0),
             smo_lock: RwLock::new(()),
             structure_failed: AtomicBool::new(false),
+            enforced: AtomicBool::new(true),
+            unique_from: AtomicU64::new(0),
         }
+    }
+
+    /// The handle of a new index that has no entries for the rows of its table yet.
+    pub(crate) fn unfilled(def: IndexDef, root_page_id: PageId) -> Self {
+        let handle = Self::new(def, root_page_id);
+        handle.enforced.store(false, Ordering::Release);
+        handle
+    }
+
+    /// Whether a writer must check that a key is free.
+    #[inline]
+    pub(crate) fn checks_unique(&self) -> bool {
+        self.def.unique && self.enforced.load(Ordering::Acquire)
+    }
+
+    /// The caller holds `Database::checkpoint_gate` for writing.
+    pub(crate) fn enforce(&self) {
+        self.enforced.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn unique_from(&self) -> u64 {
+        self.unique_from.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn set_unique_from(&self, commit_ts: u64) {
+        self.unique_from.store(commit_ts, Ordering::Release);
     }
 
     #[inline]

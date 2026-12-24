@@ -81,6 +81,15 @@ pub struct HintStampPlan {
     pub needs_update: bool,
 }
 
+/// What [`TxnManager::key_claim`] knows about a row version, or about all versions of a row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum KeyClaim {
+    None,
+    Held,
+    /// It depends on how this transaction ends, or it has just ended.
+    Undecided(TxnId),
+}
+
 /// Batch vacuum classification for a single PAX leaf page.
 #[derive(Debug, Clone, Default)]
 pub struct VacuumLeafPlan {
@@ -533,6 +542,44 @@ impl TxnManager {
             }
             _ => UniqueSlotState::Ignored,
         }
+    }
+
+    /// Whether the version `(xmin, xmax)` holds its key in the state at `read_ts`, the latest commit.
+    ///
+    /// For a unique index that only some transactions have checked: from `first_checked` on, all of
+    /// them did. What older ones have written or deleted counts only once they have ended.
+    pub(crate) fn key_claim(
+        &self,
+        xmin: TxnId,
+        xmax: TxnId,
+        read_ts: u64,
+        first_checked: TxnId,
+    ) -> KeyClaim {
+        let st = self.state.read().unwrap();
+        match st.statuses.get(&xmin) {
+            // It has undone this itself, or has checked the index before it wrote the key.
+            Some(TxnStatus::Active) if xmin == xmax || xmin >= first_checked => {
+                return KeyClaim::None;
+            }
+            Some(TxnStatus::Active) => return KeyClaim::Undecided(xmin),
+            // Also if it has checked the index: an update that keeps the key does not look at it.
+            Some(TxnStatus::Committed { commit_ts, .. }) if *commit_ts > read_ts => {
+                return KeyClaim::Undecided(xmin);
+            }
+            Some(TxnStatus::Committed { .. }) => {}
+            Some(TxnStatus::Aborted) | None => return KeyClaim::None,
+        }
+        match st.statuses.get(&xmax) {
+            Some(TxnStatus::Committed { commit_ts, .. }) if *commit_ts <= read_ts => KeyClaim::None,
+            Some(TxnStatus::Committed { .. } | TxnStatus::Active) if xmax < first_checked => {
+                KeyClaim::Undecided(xmax)
+            }
+            _ => KeyClaim::Held,
+        }
+    }
+
+    pub(crate) fn is_active(&self, txn_id: TxnId) -> bool {
+        self.state.read().unwrap().active.contains_key(&txn_id)
     }
 
     #[inline]

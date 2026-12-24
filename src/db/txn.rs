@@ -113,6 +113,13 @@ impl<'a> RowStorage<'a> {
             None => self.db.get_index_handle(id),
         }
     }
+    /// The index, also if it is still being built.
+    fn maintained_index(&self, id: IndexId) -> Result<Arc<IndexHandle>> {
+        match self.temp {
+            Some(t) => t.index(id),
+            None => self.db.maintained_index(id),
+        }
+    }
     fn persist_catalog(&self) -> Result<()> {
         if self.temp.is_none() {
             self.db.persist_catalog()?;
@@ -447,7 +454,7 @@ impl TxnState {
         let mut prepared_entries = Vec::with_capacity(indexes.len());
         let mut has_unique = false;
         for idx in &indexes {
-            if idx.def.unique {
+            if idx.checks_unique() {
                 has_unique = true;
             }
             let entry =
@@ -464,7 +471,7 @@ impl TxnState {
         let _unique_guard = has_unique.then(|| handle.unique_lock.lock().unwrap());
         if has_unique {
             for (idx, entry, has_null) in &prepared_entries {
-                if idx.def.unique && !*has_null {
+                if idx.checks_unique() && !*has_null {
                     let prefix = strip_row_id(entry);
                     if self
                         .check_unique_prefix(db, &handle, idx, prefix, |_| false)?
@@ -593,7 +600,7 @@ impl TxnState {
         // See `Self::insert`: the exclusion spans the old-key read, uniqueness validation,
         // the base update and the secondary insertions for the new key.
         let _maintenance = handle.index_maintenance_lock.read().unwrap();
-        let has_unique = indexes.iter().any(|idx| idx.def.unique);
+        let has_unique = indexes.iter().any(|idx| idx.checks_unique());
         let _unique_guard = has_unique.then(|| handle.unique_lock.lock().unwrap());
 
         let Some(existing) = point_get(db.bp, db.txn_mgr, &handle, row_id, None, &self.snapshot)?
@@ -620,7 +627,7 @@ impl TxnState {
         }
 
         for (idx, entry, has_null) in &changed_indexes {
-            if idx.def.unique && !*has_null {
+            if idx.checks_unique() && !*has_null {
                 let prefix = strip_row_id(entry);
                 if self
                     .check_unique_prefix(db, &handle, idx, prefix, |rid| rid == row_id)?
@@ -853,7 +860,7 @@ impl TxnState {
         if key_values.iter().any(|v| matches!(v, Value::Null)) {
             return Ok(None);
         }
-        let index = db.get_index_handle(index_id)?;
+        let index = db.maintained_index(index_id)?;
         let table = db.readable_table(index.table_id(), self)?;
         let prefix = encode_key_prefix(key_values);
         self.check_unique_prefix(db, &table, &index, &prefix, |_| false)
@@ -1166,7 +1173,8 @@ impl TxnState {
             }
         }
         for (index_id, keys) in entries {
-            if let Ok(index) = db.get_index_handle(index_id) {
+            // An index whose build has failed is gone.
+            if let Ok(index) = db.maintained_index(index_id) {
                 // A vacuum removes what is left after an error.
                 let _ = index_delete_all(&db.bp, &index, keys);
             }
@@ -1210,6 +1218,7 @@ impl<D: std::ops::Deref<Target = Database>> TxnOps<D> {
             view_boundaries: false,
             caller: None,
             allowed: AllowedKinds::ALL,
+            read_ts: Some(self.read_ts()),
         }
     }
 
@@ -1370,6 +1379,22 @@ impl<D: std::ops::Deref<Target = Database>> TxnOps<D> {
     pub(crate) fn check_insert(&self, table_id: TableId, values: &[Value]) -> Result<()> {
         let (state, storage) = self.rows(table_id.is_temp());
         state.check_insert(&storage, table_id, values)
+    }
+
+    /// The unique indexes that keep this transaction from writing a row to the table, also one that
+    /// is not finished. See [`Self::find_unique_conflict`].
+    pub(crate) fn enforced_unique_indexes(&self, table_id: TableId) -> Vec<IndexDef> {
+        let (_, storage) = self.rows(table_id.is_temp());
+        (storage.table_index_handles(table_id).iter())
+            .filter(|index| index.checks_unique())
+            .map(|index| index.def.clone())
+            .collect()
+    }
+
+    /// The name of an index, also if it is not finished.
+    pub(crate) fn index_name(&self, index_id: IndexId) -> Result<String> {
+        let (_, storage) = self.rows(index_id.is_temp());
+        Ok(storage.maintained_index(index_id)?.def.name.clone())
     }
 
     /// Find the visible row that keeps the encoded key `prefix` out of a unique index of a

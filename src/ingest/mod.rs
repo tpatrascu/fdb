@@ -118,8 +118,8 @@ impl IngestTarget {
     }
 
     /// The current schema and indexes of the table, if they are still those the target was
-    /// resolved with.
-    fn check(&self, db: &Database) -> Result<(TableSchema, Vec<IndexDef>)> {
+    /// resolved with. A transaction that reads the state at `read_ts` gets the indexes for it.
+    fn check(&self, db: &Database, read_ts: u64) -> Result<(TableSchema, Vec<IndexDef>)> {
         if let Some(view) = &self.view {
             view.check(db)?;
         }
@@ -141,7 +141,16 @@ impl IngestTarget {
         {
             return Err(stale("has other indexes"));
         }
-        Ok((schema, indexes))
+        let at_snapshot = db
+            .list_indexes_at(self.table_id, read_ts)
+            .map_err(missing)?;
+        // A view may identify its rows by this index.
+        if self.view.is_some() && at_snapshot != indexes {
+            return Err(stale(
+                "has a unique index that is newer than the transaction",
+            ));
+        }
+        Ok((schema, at_snapshot))
     }
 }
 

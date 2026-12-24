@@ -203,6 +203,7 @@ fn evicts(err: &Error) -> bool {
         | Error::TxnNeedsAbort(_)
         | Error::StatementInvalidated(_)
         | Error::TransactionsActive(_)
+        | Error::IndexBeingBuilt { .. }
         | Error::CommitOutcomeUnknown { .. }
         | Error::CommittedWithDegradedCdc { .. }
         | Error::CdcConsumerRaced { .. }

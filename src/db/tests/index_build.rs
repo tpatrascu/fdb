@@ -1,0 +1,782 @@
+//! `CREATE INDEX` while others write.
+//!
+//! Most tests write from the hook of the build, so on its thread. That is deterministic, and it
+//! proves that the build holds no lock at these steps.
+
+use super::maintenance::{Fixture, Recorder, Rng, Rows, check_index, check_pages, config, read};
+use super::*;
+use crate::db::index_build::BuildStep::{self, *};
+use crate::index::index_lookup_prefix;
+use crate::{CancelToken, SqlResult, SqlSession};
+
+type Step<'a> = &'a mut (dyn FnMut(BuildStep) + Send);
+
+/// Create an index and call `step` at every step.
+fn build(
+    db: &Database,
+    name: &str,
+    table: TableId,
+    columns: &[usize],
+    unique: bool,
+    step: Step<'_>,
+) -> Result<IndexId> {
+    let _hook = hook(db, step);
+    db.create_index(name, table, columns.to_vec(), unique)
+}
+
+struct Unhook<'a>(&'a Database);
+
+impl Drop for Unhook<'_> {
+    fn drop(&mut self) {
+        *self.0.test_index_build_hook.lock().unwrap() = None;
+    }
+}
+
+/// Call `step` at every step of a build until the result is dropped.
+fn hook<'a>(db: &'a Database, step: Step<'a>) -> Unhook<'a> {
+    // SAFETY: the hook is removed before `'a` ends, and it is only cloned during a call of
+    // `create_index`, which all tests here make on the thread that holds `Unhook` or join before.
+    let step: Step<'static> = unsafe { std::mem::transmute(step) };
+    let step = Mutex::new(step);
+    *db.test_index_build_hook.lock().unwrap() =
+        Some(Arc::new(move |at| (step.lock().unwrap())(at)));
+    Unhook(db)
+}
+
+fn row(k: i64, v: impl ToString) -> Vec<Value> {
+    vec![Value::Int64(k), Value::VarChar(v.to_string())]
+}
+
+/// Check that an index has exactly the entries of the rows, once `VACUUM` has removed all others.
+/// No transaction may be open.
+fn check_entries(db: &Database, table: TableId, index: IndexId) {
+    // Twice, because the first one may start in the middle.
+    for _ in 0..2 {
+        while !db.vacuum_step(table, 100).unwrap().done {}
+    }
+    let handle = db.get_index_handle(index).unwrap();
+    let mut expected: Vec<_> = (read(db, table).into_iter())
+        .map(|(id, (k, v))| {
+            let values = row(k, v);
+            let columns = &handle.def.column_indices;
+            encode_row_index_entry(&values, columns, RowId(id), 8192).unwrap()
+        })
+        .collect();
+    expected.sort();
+    let mut found = Vec::new();
+    let mut cursor = IndexRangeCursor::new(&[]);
+    while let Some(entries) = cursor.next_keys(&db.bp, &handle, None, 256).unwrap() {
+        found.extend(entries);
+    }
+    assert!(found == expected, "{} != {}", found.len(), expected.len());
+}
+
+fn duplicates(rows: &Rows) -> usize {
+    let keys: HashSet<_> = rows.values().map(|(k, _)| k).collect();
+    rows.len() - keys.len()
+}
+
+fn no_trace(db: &Database, name: &str) {
+    assert_eq!(check_pages(db).1, 0);
+    let catalog = db.catalog.read().unwrap();
+    assert!(catalog.building.is_empty());
+    assert_eq!(catalog.unfinished_index_builds, 0);
+    assert!(!catalog.index_ids_by_name.contains_key(name));
+}
+
+#[test]
+fn an_index_built_under_random_writes_equals_one_built_alone() {
+    let mut results = [0, 0];
+    for seed in 1..=24 {
+        println!("seed {seed}");
+        let unique = seed % 2 == 0;
+        let mut rng = Rng(seed);
+        let fx = Fixture::new(&format!("index_random_{seed}"));
+        let (db, t) = (&fx.db, fx.table("t"));
+        // Now and then a key is written twice.
+        let keys = if unique { 60_000 } else { 200 };
+        let mut txns: Vec<OwnedTransaction> = Vec::new();
+        let mut last = 0;
+        let mut now = None;
+        let mut writes = |steps: u64, ends: Option<TxnId>, rng: &mut Rng| {
+            if let Some(id) = ends {
+                let at = txns.iter().position(|txn| txn.txn_id() == id).unwrap();
+                let txn = txns.swap_remove(at);
+                match rng.below(2) {
+                    0 => drop(txn.commit().unwrap()),
+                    _ => txn.abort().unwrap(),
+                }
+            }
+            for _ in 0..steps {
+                if txns.len() < 4 {
+                    txns.push(db.begin_owned_txn());
+                }
+                let at = rng.below(txns.len() as u64) as usize;
+                let id = RowId(rng.below(last + 1));
+                let k = rng.below(keys) as i64;
+                let v = "v".repeat(rng.below(300) as usize);
+                let txn = &mut txns[at];
+                let done = match rng.below(24) {
+                    0..=8 => txn.insert(t, row(k, v)).map(|id| last = last.max(id.0)),
+                    9..=12 => txn.update(t, id, &[(0, Value::Int64(k))]).map(drop),
+                    13..=15 => txn.update(t, id, &[(1, Value::VarChar(v))]).map(drop),
+                    16..=18 => txn.delete(t, id).map(drop),
+                    19 => txns.swap_remove(at).commit().map(drop),
+                    20 => txns.swap_remove(at).abort(),
+                    21 => db.checkpoint().map(drop),
+                    _ => db.vacuum_step(t, 1 + rng.below(9) as usize).map(drop),
+                };
+                match done {
+                    Ok(()) | Err(Error::UniqueViolation { .. }) => {}
+                    Err(Error::WriteConflict { .. }) => txns.swap_remove(at).abort().unwrap(),
+                    Err(e) => panic!("{e}"),
+                }
+            }
+        };
+        writes(700, None, &mut rng);
+        let mut steps = 0;
+        let built = build(db, "new", t, &[0], unique, &mut |step| {
+            steps += 1;
+            match step {
+                Waiting(txn) => writes(0, Some(txn), &mut rng),
+                Unregistered => now = Some(read(db, t)),
+                _ => {
+                    let count = rng.below(12);
+                    writes(count, None, &mut rng);
+                }
+            }
+        });
+        assert!(steps >= 4);
+        writes(100, None, &mut rng);
+        for txn in txns {
+            txn.commit().unwrap();
+        }
+        match built {
+            Ok(index) => {
+                results[0] += 1;
+                if unique {
+                    assert_eq!(duplicates(&read(db, t)), 0);
+                }
+                check_entries(db, t, index);
+                let again = db.create_index("again", t, vec![0], unique).unwrap();
+                check_entries(db, t, again);
+                assert_eq!(check_pages(db).1, 0);
+            }
+            Err(Error::UniqueViolation { .. }) => {
+                results[1] += 1;
+                assert!(duplicates(&now.unwrap()) > 0);
+                no_trace(db, "new");
+            }
+            Err(e) => panic!("{e}"),
+        }
+        fx.close();
+    }
+    println!("{results:?} built and refused");
+    assert!(results[0] > 12 && results[1] > 0, "{results:?}");
+}
+
+/// Two transactions want the key 7 in every order of their writes, their ends and the steps of the
+/// build.
+#[test]
+fn no_order_of_two_writers_and_the_build_lets_a_key_in_twice() {
+    #[derive(Debug, Clone, Copy)]
+    enum Write {
+        Insert,
+        /// Change its own row to the key.
+        Take,
+        /// Delete the row that has the key.
+        Delete,
+        /// Give the row that has the key another one.
+        Give,
+        /// Change another column of the row that has the key.
+        Keep,
+    }
+    use Write::*;
+    /// The first step is before the build, and the last one after it.
+    const STEPS: [BuildStep; 4] = [Registered, Filled, Enforced, Checked];
+    const LAST: usize = STEPS.len() + 1;
+    #[derive(Debug, Clone, Copy)]
+    struct Plan {
+        write: Write,
+        at: usize,
+        end: usize,
+        commit: bool,
+    }
+    /// What happens now.
+    enum Now {
+        Step(usize),
+        /// The build waits for this one.
+        End(TxnId),
+    }
+
+    let mut plans = Vec::new();
+    for write in [Insert, Take, Delete, Give, Keep] {
+        for at in 0..=LAST {
+            for end in at..=LAST {
+                for commit in [true, false] {
+                    plans.push(Plan {
+                        write,
+                        at,
+                        end,
+                        commit,
+                    });
+                }
+            }
+        }
+    }
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let counts: [AtomicU64; 4] = Default::default();
+    let count = |i: usize| counts[i].fetch_add(1, AtomicOrdering::Relaxed);
+    std::thread::scope(|scope| {
+        for worker in 0..4 {
+            let (plans, next, count) = (&plans, &next, &count);
+            scope.spawn(move || {
+                let fx = Fixture::new(&format!("index_orders_{worker}"));
+                let (db, t) = (&fx.db, fx.table("t"));
+                while let Some(first) = plans.get(next.fetch_add(1, AtomicOrdering::Relaxed)) {
+                    for second in plans {
+                        // Who is first matters only if both do something at the same step.
+                        let same_step = [first.at, first.end]
+                            .iter()
+                            .any(|step| [second.at, second.end].contains(step));
+                        if !same_step && std::ptr::from_ref(second) < std::ptr::from_ref(first) {
+                            continue;
+                        }
+                        let context = format!("{first:?}, {second:?}");
+                        let mut txn = db.begin_txn();
+                        let ids = [1, 7, 20, 30].map(|k| txn.insert(t, row(k, "")).unwrap());
+                        txn.commit().unwrap();
+                        let mut open = [0, 1].map(|_| Some(db.begin_owned_txn()));
+                        let mut act = |now: Now| {
+                            for (i, plan) in [first, second].into_iter().enumerate() {
+                                let Some(txn) = &mut open[i] else { continue };
+                                let set = |k| [(0, Value::Int64(k))];
+                                let write = matches!(now, Now::Step(step) if step == plan.at);
+                                let done = match plan.write {
+                                    _ if !write => Ok(()),
+                                    Insert => txn.insert(t, row(7, "")).map(drop),
+                                    Take => txn.update(t, ids[2 + i], &set(7)).map(drop),
+                                    Delete => txn.delete(t, ids[1]).map(drop),
+                                    Give => txn.update(t, ids[1], &set(100 + i as i64)).map(drop),
+                                    Keep => {
+                                        let set = [(1, Value::VarChar("w".into()))];
+                                        txn.update(t, ids[1], &set).map(drop)
+                                    }
+                                };
+                                let ends = match now {
+                                    Now::Step(step) => step == plan.end,
+                                    Now::End(id) => txn.txn_id() == id,
+                                };
+                                match done {
+                                    Ok(()) if !ends => {}
+                                    Ok(()) if plan.commit => {
+                                        open[i].take().unwrap().commit().unwrap();
+                                    }
+                                    Ok(()) => open[i].take().unwrap().abort().unwrap(),
+                                    Err(
+                                        Error::UniqueViolation { .. } | Error::WriteConflict { .. },
+                                    ) => {
+                                        count(0);
+                                        open[i].take().unwrap().abort().unwrap();
+                                    }
+                                    Err(e) => panic!("{context}: {e}"),
+                                }
+                            }
+                        };
+                        act(Now::Step(0));
+                        let mut at_failure = None;
+                        let built = build(db, "new", t, &[0], true, &mut |step| match step {
+                            Waiting(txn) => {
+                                count(1);
+                                act(Now::End(txn));
+                            }
+                            Unregistered => at_failure = Some(duplicates(&read(db, t))),
+                            step => {
+                                if let Some(at) = STEPS.iter().position(|s| *s == step) {
+                                    act(Now::Step(at + 1));
+                                }
+                            }
+                        });
+                        // After a failure, the writers have not done all steps.
+                        for step in 0..=LAST {
+                            if built.is_ok() == (step == LAST) {
+                                act(Now::Step(step));
+                            }
+                        }
+                        act(Now::Step(LAST));
+                        let rows = read(db, t);
+                        match built {
+                            Ok(index) => {
+                                count(2);
+                                assert_eq!(duplicates(&rows), 0, "{context}");
+                                let handle = db.get_index_handle(index).unwrap();
+                                for (&id, (k, _)) in &rows {
+                                    let key = encode_key_prefix(&[Value::Int64(*k)]);
+                                    let found = index_lookup_prefix(&db.bp, &handle, &key).unwrap();
+                                    assert!(found.contains(&RowId(id)), "{context}: {k}");
+                                }
+                                db.drop_index("new").unwrap();
+                            }
+                            Err(Error::UniqueViolation { .. }) => {
+                                count(3);
+                                assert!(at_failure.unwrap() > 0, "{context}");
+                            }
+                            Err(e) => panic!("{context}: {e}"),
+                        }
+                        let mut txn = db.begin_txn();
+                        for id in rows.into_keys() {
+                            txn.delete(t, RowId(id)).unwrap();
+                        }
+                        txn.commit().unwrap();
+                        while !db.vacuum_step(t, 100).unwrap().done {}
+                    }
+                    db.checkpoint().unwrap();
+                }
+                no_trace(db, "new");
+                fx.close();
+            });
+        }
+    });
+    let counts = counts.map(AtomicU64::into_inner);
+    println!("writers refused, waits, built, refused: {counts:?}");
+    assert!(counts.iter().all(|&n| n > 100), "{counts:?}");
+}
+
+/// Crash during a build that fails, and during one that uses its pages again, with checkpoints and
+/// commits in between.
+#[test]
+fn a_crash_at_any_moment_of_a_build_leaves_a_whole_index_or_none_and_loses_no_page() {
+    let fx = Fixture::with("index_crash", config(true));
+    let (db, t) = (&fx.db, fx.table("t"));
+    let mut rows = Rows::new();
+    fx.insert(t, &mut rows, 900, 60);
+    db.checkpoint().unwrap();
+    // The rows, and whether the index exists.
+    let recorder = Recorder::start(&fx, (rows.clone(), false));
+    let commit = |rows: &mut Rows, k: i64| {
+        let mut txn = db.begin_txn();
+        let id = txn.insert(t, row(k, "x")).unwrap();
+        rows.insert(id.0, (k, "x".into()));
+        txn.commit().unwrap();
+        recorder.committed((rows.clone(), false));
+    };
+
+    // Two rows get the key 5.
+    commit(&mut rows, 5);
+    let mut batches = 0;
+    let failed = build(db, "new", t, &[0], true, &mut |step| match step {
+        BatchFilled => {
+            batches += 1;
+            if batches == 3 {
+                db.checkpoint().unwrap();
+                commit(&mut rows, 1_000);
+            }
+        }
+        Unregistered => {
+            db.checkpoint().unwrap();
+            commit(&mut rows, 1_001);
+        }
+        _ => {}
+    });
+    assert!(matches!(failed, Err(Error::UniqueViolation { .. })));
+    no_trace(db, "new");
+    db.checkpoint().unwrap();
+
+    let pages = db.disk.alloc_state().0;
+    batches = 0;
+    build(db, "new", t, &[1, 0], false, &mut |step| match step {
+        BatchFilled => {
+            batches += 1;
+            if batches % 4 == 2 {
+                commit(&mut rows, 1_010 + batches);
+                db.checkpoint().unwrap();
+            }
+        }
+        Filled => commit(&mut rows, 1_100),
+        _ => {}
+    })
+    .unwrap();
+    assert!(db.disk.alloc_state().0 < pages + 20, "pages are not reused");
+    recorder.committed((rows.clone(), true));
+    db.checkpoint().unwrap();
+
+    let with_index = AtomicU64::new(0);
+    let count = recorder.crash_everywhere(&fx, |db, expected, _| {
+        let found = read(db, t);
+        let index = db.index_by_name("new").ok();
+        // One more commit may be on disk, or the finished index.
+        assert!(
+            (expected.iter().take(2))
+                .any(|(rows, built)| *rows == found && (*built == index.is_some())),
+            "{} rows, {index:?}",
+            found.len()
+        );
+        check_index(db, t, &found);
+        if let Some(index) = index {
+            with_index.fetch_add(1, AtomicOrdering::Relaxed);
+            check_entries(db, t, index.index_id);
+        } else {
+            let index = db.create_index("new", t, vec![1, 0], false).unwrap();
+            check_entries(db, t, index);
+        }
+        assert_eq!(check_pages(db).1, 0);
+    });
+    let with_index = with_index.into_inner() as usize;
+    println!("{with_index} of {count} with the index");
+    assert!(with_index > 2 && count > with_index + 40);
+    fx.close();
+}
+
+#[test]
+fn a_build_that_is_cancelled_at_any_step_leaves_no_trace() {
+    let fx = Fixture::new("index_cancel");
+    let (db, t) = (&fx.db, fx.table("t"));
+    let mut rows = Rows::new();
+    fx.insert(t, &mut rows, 1_000, 60);
+    let mut sql = SqlSession::new(Arc::clone(db));
+    let mut cancelled = Vec::new();
+    for at in 0.. {
+        let token = CancelToken::new();
+        sql.set_cancel_token(Some(token.clone()));
+        let mut steps = 0;
+        let mut cancelled_at = None;
+        // It waits for this one in the end.
+        let mut writer = db.begin_owned_txn();
+        writer.insert(t, row(5, "x")).unwrap();
+        let mut writer = Some(writer);
+        let done = {
+            let mut step = |step| {
+                if step == Unregistered {
+                    return;
+                }
+                if steps == at {
+                    cancelled_at = Some(step);
+                    token.cancel();
+                } else if matches!(step, Waiting(_)) {
+                    writer.take().unwrap().abort().unwrap();
+                }
+                steps += 1;
+            };
+            let _hook = hook(db, &mut step);
+            sql.execute("CREATE UNIQUE INDEX new ON t (k)")
+        };
+        if let Some(writer) = writer {
+            // It has written to an index that is gone.
+            writer.abort().unwrap();
+        }
+        let Some(step) = cancelled_at else {
+            done.unwrap();
+            break;
+        };
+        assert!(matches!(done, Err(Error::Cancelled)), "{step:?}: {done:?}");
+        no_trace(db, "new");
+        db.checkpoint().unwrap();
+        cancelled.push(step);
+    }
+    let waiting = |step: &BuildStep| matches!(step, Waiting(_));
+    assert!(cancelled.iter().any(waiting), "{cancelled:?}");
+    for step in [Registered, LeafRead, BatchFilled, Filled, Enforced, Checked] {
+        assert!(cancelled.contains(&step), "{step:?}");
+    }
+    check_entries(db, t, db.index_by_name("new").unwrap().index_id);
+    drop(sql);
+    fx.close();
+}
+
+#[test]
+fn a_panic_in_a_build_leaves_no_trace() {
+    let fx = Fixture::new("index_panic");
+    let (db, t) = (&fx.db, fx.table("t"));
+    fx.insert(t, &mut Rows::new(), 100, 60);
+    *db.test_index_build_hook.lock().unwrap() =
+        Some(Arc::new(|step| assert_ne!(step, Filled, "on purpose")));
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        db.create_index("new", t, vec![0], false)
+    }));
+    assert!(result.is_err());
+    *db.test_index_build_hook.lock().unwrap() = None;
+    no_trace(db, "new");
+    let index = db.create_index("new", t, vec![0], false).unwrap();
+    check_entries(db, t, index);
+    fx.close();
+}
+
+#[test]
+fn schema_changes_that_a_build_cannot_survive_are_refused() {
+    let fx = Fixture::new("index_refused");
+    let (db, t) = (&fx.db, fx.table("t"));
+    let mut rows = Rows::new();
+    fx.insert(t, &mut rows, 300, 60);
+    let mut sql = SqlSession::new(Arc::clone(db));
+    let mut refused = |sql_text: &str| {
+        let error = sql.execute(sql_text).unwrap_err();
+        assert!(
+            matches!(&error, Error::IndexBeingBuilt { index, .. } if index == "new"),
+            "{sql_text}: {error}"
+        );
+    };
+    let mut other = SqlSession::new(Arc::clone(db));
+    let index = build(db, "new", t, &[0], true, &mut |step| {
+        if matches!(step, Registered | Filled | Enforced | Checked) {
+            for sql_text in [
+                "DROP TABLE t",
+                "ALTER TABLE t ADD COLUMN c BIGINT",
+                "ALTER TABLE t RENAME TO u",
+                "CREATE INDEX new ON t (v)",
+                "CREATE TABLE w (a BIGINT NOT NULL, CONSTRAINT new UNIQUE (a))",
+            ] {
+                refused(sql_text);
+            }
+            // Nobody knows the index yet.
+            assert!(matches!(
+                db.index_by_name("new"),
+                Err(Error::IndexNotFound(_))
+            ));
+            assert!(matches!(db.drop_index("new"), Err(Error::IndexNotFound(_))));
+            assert_eq!(db.list_indexes(t).unwrap().len(), 1);
+            // Others can be created and dropped.
+            db.create_table("other", vec![ColumnDef::new("a", DataType::Int64, false)])
+                .unwrap();
+            db.drop_table("other").unwrap();
+        }
+        if step == Filled {
+            // Row by row, as if a view read the table.
+            assert!(!db.truncate_unwatched_table("t", t).unwrap());
+            other.execute("TRUNCATE TABLE t").unwrap();
+        }
+    })
+    .unwrap();
+    assert!(read(db, t).is_empty());
+    check_entries(db, t, index);
+    db.drop_table("t").unwrap();
+    drop((sql, other));
+    fx.close();
+}
+
+#[test]
+fn a_transaction_that_began_before_the_index_still_sees_all_duplicates() {
+    let fx = Fixture::new("index_old_snapshot");
+    let (db, t) = (&fx.db, fx.table("t"));
+    let mut rows = Rows::new();
+    fx.insert(t, &mut rows, 300, 20);
+    fx.insert(t, &mut rows, 10, 20);
+    let queries = [
+        "SELECT COUNT(*) FROM (SELECT DISTINCT k FROM t) AS d",
+        "SELECT COUNT(*) FROM (SELECT k, COUNT(*) AS c FROM t GROUP BY k) AS d WHERE c = 2",
+        "SELECT COUNT(*) FROM t WHERE k = 5",
+        "SELECT COUNT(*) FROM t AS a JOIN t AS b ON a.k = b.k",
+    ];
+    let run = |sql: &mut SqlSession| {
+        queries.map(|q| match sql.execute(q).unwrap() {
+            SqlResult::Query { rows, .. } => match rows[0][0] {
+                Value::Int64(n) => n,
+                _ => panic!("{rows:?}"),
+            },
+            other => panic!("{other:?}"),
+        })
+    };
+    let mut old = SqlSession::new(Arc::clone(db));
+    old.execute("BEGIN").unwrap();
+    let expected = [300, 10, 2, 330];
+    assert_eq!(run(&mut old), expected);
+    fx.delete(t, &mut rows, |id| id > 300);
+    db.create_index("new", t, vec![0], true).unwrap();
+    let mut new = SqlSession::new(Arc::clone(db));
+    assert_eq!(run(&mut new), [300, 0, 1, 300]);
+    assert_eq!(run(&mut old), expected);
+
+    // A plan from outside the transaction may rely on the index.
+    let text = "SELECT DISTINCT k FROM t WHERE k = 5";
+    let prepared = new.prepare(text).unwrap();
+    let session = SqlSession::new(Arc::clone(db));
+    let own = session.prepare(text).unwrap();
+    assert!(own.unique_from > 0 && prepared.unique_from > 0);
+    let result = old.execute_prepared(&prepared, &[]);
+    assert!(
+        matches!(result, Err(Error::StatementInvalidated(_))),
+        "{result:?}"
+    );
+    old.execute("COMMIT").unwrap();
+    old.execute_prepared(&prepared, &[]).unwrap();
+    assert_eq!(run(&mut old), [300, 0, 1, 300]);
+    drop((old, new, session));
+    fx.close();
+}
+
+#[test]
+fn a_build_waits_only_for_transactions_that_decide_about_a_duplicate() {
+    let fx = Fixture::new("index_wait");
+    let (db, t) = (&fx.db, fx.table("t"));
+    let mut rows = Rows::new();
+    fx.insert(t, &mut rows, 300, 20);
+    let reader = db.begin_owned_txn();
+    let mut others = db.begin_owned_txn();
+    others.insert(t, row(1_000, "")).unwrap();
+    others
+        .update(t, RowId(3), &[(1, Value::VarChar("w".into()))])
+        .unwrap();
+    let mut index = build(db, "new", t, &[0], true, &mut |step| {
+        assert!(!matches!(step, Waiting(_)));
+    })
+    .unwrap();
+    others.commit().unwrap();
+    drop(reader);
+    check_entries(db, t, index);
+
+    // It frees the key, or takes it.
+    for (commit, frees) in [(true, true), (false, true), (true, false), (false, false)] {
+        db.drop_index("new").unwrap();
+        let mut setup = db.begin_txn();
+        let extra = frees.then(|| setup.insert(t, row(5, "extra")).unwrap());
+        setup.commit().unwrap();
+        let mut writer = db.begin_owned_txn();
+        let id = match extra {
+            Some(id) => {
+                writer.delete(t, id).unwrap();
+                id
+            }
+            None => writer.insert(t, row(5, "extra")).unwrap(),
+        };
+        let writer_id = writer.txn_id();
+        let mut writer = Some(writer);
+        let mut waited = 0;
+        let result = build(db, "new", t, &[0], true, &mut |step| {
+            if let Waiting(txn) = step {
+                assert_eq!(txn, writer_id);
+                waited += 1;
+                match commit {
+                    true => drop(writer.take().unwrap().commit().unwrap()),
+                    false => writer.take().unwrap().abort().unwrap(),
+                }
+            }
+        });
+        assert_eq!(waited, 1);
+        assert_eq!(result.is_ok(), commit == frees, "{commit} {frees}");
+        if result.is_err() {
+            assert!(matches!(result, Err(Error::UniqueViolation { .. })));
+            let mut cleanup = db.begin_txn();
+            assert!(cleanup.delete(t, id).unwrap());
+            cleanup.commit().unwrap();
+            index = db.create_index("new", t, vec![0], true).unwrap();
+        } else {
+            index = result.unwrap();
+        }
+        check_entries(db, t, index);
+    }
+    fx.close();
+}
+
+/// The check looks at the two rows one after the other, and a commit in between moves the key.
+#[test]
+fn a_key_that_moves_to_another_row_is_no_duplicate() {
+    let fx = Fixture::new("index_moved_key");
+    let (db, t) = (&fx.db, fx.table("t"));
+    fx.insert(t, &mut Rows::new(), 20, 20);
+    let mut writer = None;
+    let mut compared = 0;
+    let index = build(db, "new", t, &[0], true, &mut |step| match step {
+        Enforced => {
+            let mut txn = db.begin_owned_txn();
+            for (id, k) in [(8, 100), (15, 7)] {
+                // The first row has the ID 1.
+                let set = [(0, Value::Int64(k))];
+                assert!(txn.update(t, RowId(id), &set).unwrap());
+            }
+            writer = Some(txn);
+        }
+        Compared => {
+            compared += 1;
+            if let Some(txn) = writer.take() {
+                txn.commit().unwrap();
+            }
+        }
+        _ => {}
+    })
+    .unwrap();
+    assert!(compared >= 2);
+    assert_eq!(duplicates(&read(db, t)), 0);
+    check_entries(db, t, index);
+    fx.close();
+}
+
+#[test]
+fn an_insert_that_ignores_conflicts_also_ignores_those_with_an_unfinished_index() {
+    let fx = Fixture::new("index_on_conflict");
+    let (db, t) = (&fx.db, fx.table("t"));
+    fx.insert(t, &mut Rows::new(), 300, 20);
+    let mut sql = SqlSession::new(Arc::clone(db));
+    let index = build(db, "new", t, &[0], true, &mut |step| {
+        if matches!(step, Enforced | Checked) {
+            sql.execute("INSERT INTO t VALUES (5, 'again') ON CONFLICT DO NOTHING")
+                .unwrap();
+            let refused = sql.execute("INSERT INTO t VALUES (5, 'again')");
+            assert!(matches!(refused, Err(Error::UniqueViolation { .. })));
+        }
+    })
+    .unwrap();
+    assert_eq!(read(db, t).len(), 300);
+    check_entries(db, t, index);
+    drop(sql);
+    fx.close();
+}
+
+#[test]
+fn null_keys_are_never_duplicates() {
+    let fx = Fixture::new("index_null");
+    let db = &fx.db;
+    let mut sql = SqlSession::new(Arc::clone(db));
+    sql.execute_batch(
+        "CREATE TABLE n (a BIGINT, b TEXT);
+         INSERT INTO n VALUES (NULL, 'x'), (NULL, 'x'), (1, NULL), (1, NULL), (1, 'x');
+         CREATE UNIQUE INDEX n_ab ON n (a, b)",
+    )
+    .unwrap();
+    assert!(sql.execute("INSERT INTO n VALUES (1, 'x')").is_err());
+    sql.execute("INSERT INTO n VALUES (1, NULL)").unwrap();
+    drop(sql);
+    fx.close();
+}
+
+/// A version that nobody sees anymore can have a key that is too large for the index.
+#[test]
+fn a_dead_version_with_a_large_key_does_not_fail_the_build() {
+    let fx = Fixture::new("index_dead_key");
+    let (db, t) = (&fx.db, fx.table("t"));
+    let mut txn = db.begin_txn();
+    let id = txn.insert(t, row(1, "x".repeat(6_000))).unwrap();
+    txn.commit().unwrap();
+    assert!(matches!(
+        db.create_index("new", t, vec![1], false),
+        Err(Error::IndexKeyTooLarge { .. })
+    ));
+    no_trace(db, "new");
+    let mut txn = db.begin_txn();
+    txn.update(t, id, &[(1, Value::VarChar("short".into()))])
+        .unwrap();
+    txn.commit().unwrap();
+    let index = db.create_index("new", t, vec![1], false).unwrap();
+    check_entries(db, t, index);
+    fx.close();
+}
+
+/// The seed of a view reads its sources for a long time, and `CREATE INDEX` waits for no readers.
+#[test]
+fn a_build_does_not_wait_for_the_seed_of_a_view() {
+    let fx = Fixture::new("index_seed");
+    let (db, t) = (&fx.db, fx.table("t"));
+    fx.insert(t, &mut Rows::new(), 300, 20);
+    let other = Arc::clone(db);
+    *db.test_view_seed_hook.lock().unwrap() = Some(Box::new(move || {
+        std::thread::spawn(move || other.create_index("new", t, vec![0], true))
+            .join()
+            .unwrap()
+            .unwrap();
+    }));
+    let view = db
+        .create_materialized_view("v", "SELECT k FROM t", ViewRefreshMode::Sync)
+        .unwrap();
+    assert_eq!(snapshot_weight_total(&view.snapshot_output().unwrap()), 300);
+    drop(view);
+    check_entries(db, t, db.index_by_name("new").unwrap().index_id);
+    fx.close();
+}
