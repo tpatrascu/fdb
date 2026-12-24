@@ -602,6 +602,11 @@ fn an_async_view_catches_up_after_there_is_room_again() {
          CREATE MATERIALIZED VIEW m REFRESH ASYNC AS SELECT v, COUNT(*) AS n FROM u GROUP BY v")(
         &mut session,
     );
+    let caught_up = || {
+        let now = fx.db.latest_commit_ts();
+        let wait = Some(std::time::Duration::from_secs(60));
+        assert!(fx.db.wait_for_view_commit_ts("m", now, wait).unwrap());
+    };
     let mut expected = 0;
     for round in 0..3 {
         fill(&mut session, |session, n| insert(session, n, 100, 200));
@@ -614,12 +619,16 @@ fn an_async_view_catches_up_after_there_is_room_again() {
         way_out(&mut session);
         for i in 0..20 {
             let sql = format!("INSERT INTO u VALUES (1, '{round}_{i}_new')");
-            session.execute(&sql).unwrap();
+            // `data.pax` stays as large as it is, so there is little room for other files. The view
+            // needs some of it while it works, but not after that.
+            if is_full(session.execute(&sql)) {
+                caught_up();
+                session.execute("CHECKPOINT").unwrap();
+                session.execute(&sql).unwrap();
+            }
         }
         expected += added + 20;
-        let now = fx.db.latest_commit_ts();
-        let wait = Some(std::time::Duration::from_secs(60));
-        assert!(fx.db.wait_for_view_commit_ts("m", now, wait).unwrap());
+        caught_up();
         assert_eq!(count(&mut session, "m"), expected);
     }
     watch.check(LIMIT);

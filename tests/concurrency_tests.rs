@@ -3559,11 +3559,14 @@ fn no_reader_sees_a_row_after_its_right_was_revoked() {
     use fdb::{CdcEntry, CdcReadEvent, CdcSubscription, Error, ExecBatch, IngestDelta};
     use fdb::{SqlResult, SqlSession};
     use std::sync::atomic::AtomicU64;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     /// What `app` may read: nothing, or the rows of one space. Each differs from the one before.
     const SPACES: [Option<i64>; 3] = [Some(1), None, Some(2)];
     const CHANGES: usize = 159;
+    /// How often each case should occur. On a busy machine, this takes more changes. If it takes too
+    /// long, once is enough: a wrong row fails the test anyway.
+    const ENOUGH: usize = 11;
     /// Changes that have begun and that have returned. The number of the last one says what is
     /// allowed as long as no other one has begun.
     struct Phase {
@@ -3656,10 +3659,13 @@ fn no_reader_sees_a_row_after_its_right_was_revoked() {
     let count = |counter: &AtomicUsize, seen: bool| {
         counter.fetch_add(usize::from(seen), Ordering::Relaxed);
     };
-    thread::scope(|scope| {
+    let changes = thread::scope(|scope| {
         let (db, phase, stop, as_app) = (&db, &phase, &stop, &as_app);
+        let counts = &counts;
         let changer = scope.spawn(move || {
-            for i in 1..=CHANGES {
+            let enough = || counts.iter().all(|c| c.load(Ordering::Relaxed) >= ENOUGH);
+            let deadline = Instant::now() + Duration::from_secs(120);
+            for i in 1.. {
                 let change = match SPACES[i % SPACES.len()] {
                     None => "REVOKE SELECT, INSERT ON t FROM app".to_string(),
                     Some(space) => {
@@ -3670,8 +3676,16 @@ fn no_reader_sees_a_row_after_its_right_was_revoked() {
                 db.change_rights(&[change.as_str()]).unwrap();
                 phase.returned.store(i as u64, Ordering::SeqCst);
                 // Every view with other rights is gone or unreadable.
-                thread::sleep(Duration::from_millis([0, 10, 10, 60][i % 4]));
+                let pause = Duration::from_millis([0, 10, 10, 60][i % 4]);
+                // On a busy machine, a slot needs longer to be created and read.
+                thread::sleep(pause * if i > CHANGES { 5 } else { 1 });
+                // The last change lets `app` read something.
+                let last = i >= CHANGES && SPACES[i % SPACES.len()].is_some();
+                if last && (enough() || Instant::now() > deadline) {
+                    return i;
+                }
             }
+            unreachable!()
         });
         // Views of the user, and one of the host above them.
         for (name, mode) in [
@@ -3857,15 +3871,16 @@ fn no_reader_sees_a_row_after_its_right_was_revoked() {
         });
         let changed = changer.join();
         stop.store(true, Ordering::Release);
-        changed.unwrap();
+        changed.unwrap()
     });
     let counts = counts.each_ref().map(|c| c.load(Ordering::Relaxed));
+    println!("{changes} changes of rights");
     println!("created, reads, streams, changes, slots, above, writes: {counts:?}");
     assert!(counts.iter().all(|&count| count > 0), "{counts:?}");
 
     // What is left has the rights of now, and so it has after a restart.
     let mut host = SqlSession::new(Arc::clone(&db));
-    let allowed = SPACES[CHANGES % SPACES.len()].unwrap();
+    let allowed = SPACES[changes % SPACES.len()].unwrap();
     let truth = format!("SELECT id FROM t WHERE space = {allowed} ORDER BY id");
     let truth = query(&mut host, &truth);
     let check = |db: &Arc<Database>| {

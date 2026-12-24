@@ -240,6 +240,9 @@ The first attempt found none of them. The test had been compiled for the origina
 
 ### For the next phases
 
-- **`no_reader_sees_a_row_after_its_right_was_revoked` can fail by chance.** It requires that at least one snapshot of a slot was read, but this succeeds only 3 to 6 times per run. The number of attempts is limited by the 159 changes of rights, not by a goal. Q3 relies on this test, so it should first run until each case has occurred.
-- **`an_async_view_catches_up_after_there_is_room_again` can fail as well,** with `DatabaseFull` at `src/db/tests/size_limit.rs:617`, right after the test has made room. Under load, 3 of 50 runs failed with the code from before Q1, and 4 of 50 with Q2. The reason is not known yet.
+- **`no_reader_sees_a_row_after_its_right_was_revoked` failed by chance. Corrected after Q2.** It needs at least one snapshot of a slot, but made a fixed 159 changes of rights. In 20 runs, ten at a time, it read as few as 2. Now it goes on until each case has occurred 11 times, for at most two minutes. What it checks is the same. Under load it needs 183 to 257 changes. 24 of 24 runs passed, twelve at a time.
+- **`an_async_view_catches_up_after_there_is_room_again` failed by chance as well. Corrected after Q2.** It was the test, not fdb:
+  - **Cause.** `data.pax` never shrinks, so only about 200 KB are left for all other files. While the view merges its state, it needs room for the old and the new files, and a write at that moment is refused. This is the documented behavior of a limit that all share. The same write worked 0.1 s later in all 13 failures of 100 runs.
+  - **Correction.** After a refusal, the view has to catch up, and after a `CHECKPOINT` the same write has to work. 60 of 60 runs passed under the same load. A write was refused in 5 of them, and at least 60 KB were free afterwards.
+  - **What did not help.** Emptying the table of the view after each round: 5 of 300 runs still failed.
 - The tests ran in 13 minutes, next to other work on the computer, six programs at a time with the slowest first and the unit tests in four parts.
