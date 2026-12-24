@@ -269,6 +269,7 @@ impl Database {
 
     /// Returns whether the trigger existed.
     pub(crate) fn drop_view_trigger(&self, view: &str, name: &str) -> Result<bool> {
+        let _reserve = may_use_reserve();
         let _checkpoint = self.checkpoint_gate.read().unwrap();
         let _order = self.commit_ddl_gate.write().unwrap();
         let _persist = self.catalog_persist_lock.lock().unwrap();
@@ -302,6 +303,7 @@ impl Database {
         expected: Option<ViewId>,
         if_exists: bool,
     ) -> Result<()> {
+        let _reserve = may_use_reserve();
         let _checkpoint = self.checkpoint_gate.read().unwrap();
         let _order = self.commit_ddl_gate.write().unwrap();
         let _persist = self.catalog_persist_lock.lock().unwrap();

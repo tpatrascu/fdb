@@ -689,6 +689,7 @@ Format Version   : 1
 Page Size        : 32768 bytes
 Pages on Disk    : 7 (next_page_id=7)
 Free List Head   : 0
+Free Pages       : 0
 Checkpoint LSN   : <checkpoint_lsn>
 Next TxnId       : <next_txn_id>
 Next Commit TS   : <next_commit_ts>

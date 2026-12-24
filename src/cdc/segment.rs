@@ -400,6 +400,11 @@ impl SegmentWriter {
     /// Takes `&mut self` rather than consuming the writer: sealing can fail after the segment's
     /// manifest meta still says `sealed = false`, and losing the writer there would make the
     /// next append push a *second* unsealed segment, permanently stalling retention GC.
+    /// How much sealing adds to the file.
+    pub(crate) fn seal_bytes(&self) -> u64 {
+        8 + 16 * self.sparse_index.len() as u64 + FOOTER_LEN
+    }
+
     pub fn seal_and_sync(&mut self) -> Result<(u64, u64)> {
         if self.poisoned {
             return Err(self.refuse_write(

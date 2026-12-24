@@ -151,7 +151,15 @@ impl CatalogWriter {
     /// fail after queuing its record, so reclaiming staged pages on that error would leave a
     /// future flush able to publish a catalog referencing those freed pages. Publish first and
     /// report any I/O failure from [`Self::install_logged`] as an uncertain outcome.
+    ///
+    /// If the database is full, this fails before anything is queued.
     pub(super) fn log(&self, buf: &PageBuf) -> Result<Lsn> {
+        let _room = self.bp.admit(0, 1, 0)?;
+        self.log_admitted(buf)
+    }
+
+    /// [`Self::log`] for a caller that has set aside the room.
+    pub(super) fn log_admitted(&self, buf: &PageBuf) -> Result<Lsn> {
         self.wal.append_buffered(
             TxnId::NONE,
             WalRecord::PageImage {
@@ -219,6 +227,7 @@ impl ViewDropper {
         name: &str,
         expected: Option<ViewId>,
     ) -> Result<Option<PendingViewDrop>> {
+        let _reserve = may_use_reserve();
         let _checkpoint = self.checkpoint_gate.read().unwrap();
         let _persist = self.writer.persist_lock.lock().unwrap();
         let logged = self.views.begin_drop(name, |view| {
@@ -238,6 +247,7 @@ impl ViewDropper {
         &self,
         view: &Arc<MaterializedView>,
     ) -> Result<Option<PendingViewDrop>> {
+        let _reserve = may_use_reserve();
         let _checkpoint = self.checkpoint_gate.read().unwrap();
         let _persist = self.writer.persist_lock.lock().unwrap();
         let logged = self.views.begin_expiry(

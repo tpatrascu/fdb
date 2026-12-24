@@ -162,9 +162,9 @@ impl Locations {
         bytes[8..12].copy_from_slice(&entry.loc.block_len.to_le_bytes());
         bytes[12..16].copy_from_slice(&entry.loc.row_count.to_le_bytes());
         bytes[16..].copy_from_slice(&entry.entry_offset.to_le_bytes());
-        if let Some(handle) = &spool.spill_file {
-            handle.try_reserve_spill_bytes(LOCATION_BYTES as u64)?;
-        }
+        let _growth = spool
+            .fd_pool
+            .grow_run(spool.spill_file.as_ref(), LOCATION_BYTES as u64)?;
         spool
             .file
             .lease(&spool.path)?
@@ -353,6 +353,7 @@ pub(crate) struct IndexSpool {
     file: WritableRun,
     path: PathBuf,
     spill_file: Option<Arc<SpillFile>>,
+    fd_pool: Arc<RunFdPool>,
     unmanaged: bool,
     len: u64,
 }
@@ -380,6 +381,7 @@ impl IndexSpool {
                     path: handle.path().to_path_buf(),
                     file: WritableRun::new(pool, file)?,
                     spill_file: Some(handle),
+                    fd_pool: Arc::clone(pool),
                     unmanaged: false,
                     len: 0,
                 })
@@ -400,6 +402,7 @@ impl IndexSpool {
                     file,
                     path,
                     spill_file: None,
+                    fd_pool: Arc::clone(pool),
                     unmanaged: true,
                     len: 0,
                 })
@@ -430,11 +433,10 @@ impl IndexSpool {
         prefix[8..12].copy_from_slice(&block_len.to_le_bytes());
         prefix[12..16].copy_from_slice(&row_count.to_le_bytes());
         prefix[16..20].copy_from_slice(&min_len.to_le_bytes());
-        if let Some(handle) = &self.spill_file {
-            handle.try_reserve_spill_bytes(
-                (ENTRY_PREFIX_LEN + 4) as u64 + u64::from(min_len) + u64::from(max_len),
-            )?;
-        }
+        let _growth = self.fd_pool.grow_run(
+            self.spill_file.as_ref(),
+            (ENTRY_PREFIX_LEN + 4) as u64 + u64::from(min_len) + u64::from(max_len),
+        )?;
         let start = self.len;
         let mut at = start;
         #[cfg(test)]

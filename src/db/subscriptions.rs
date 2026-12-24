@@ -111,6 +111,7 @@ impl Database {
         released: Option<SubscriptionId>,
         change: impl FnOnce(&mut Vec<SubscriptionEntry>) -> Result<()>,
     ) -> Result<()> {
+        let _reserve = may_use_reserve();
         let _checkpoint = self.checkpoint_gate.read().unwrap();
         let _persist = self.catalog_persist_lock.lock().unwrap();
         self.check_no_incomplete_drop()?;

@@ -9,6 +9,7 @@ use crate::cdc::{CdcSlot, CdcSubscription, CdcTableSubscription};
 use crate::checksum::crc32c;
 use crate::error::{Error, Result};
 use crate::private_fs;
+use crate::storage::usage::Growth;
 use crate::types::{
     TableId, TableSchema, decode_str, encode_str, read_slice, read_u8, read_u32, read_u64,
 };
@@ -718,8 +719,19 @@ pub(super) fn generation_floor(dir: &Path) -> Result<u64> {
 
 /// Atomically persist `manifest.current` via temp file + `sync_all` + `rename` + directory `fsync`.
 pub fn write_manifest_atomic(cdc_dir: &Path, manifest: &mut CdcManifest) -> Result<()> {
+    write_manifest_counted(cdc_dir, manifest, |_| None)
+}
+
+/// `count` learns the length of the new manifest, which is next to the old one for a moment. Its
+/// result is held until the file is written.
+pub(super) fn write_manifest_counted(
+    cdc_dir: &Path,
+    manifest: &mut CdcManifest,
+    count: impl FnOnce(u64) -> Option<Growth>,
+) -> Result<()> {
     manifest.seq = manifest.seq.saturating_add(1);
     let bytes = manifest.encode();
+    let _growth = count(bytes.len() as u64);
     let tmp_path = cdc_dir.join(format!("manifest.{}.tmp", manifest.seq));
     let current_path = cdc_dir.join(MANIFEST_CURRENT_FILE);
 

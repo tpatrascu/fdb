@@ -186,6 +186,59 @@ impl TempTxn {
     }
 }
 
+/// The rows that a transaction has changed in a recorded table.
+#[derive(Default)]
+struct DeltaSize {
+    rows: u64,
+    bytes: u64,
+    largest_row: u64,
+    columns: u64,
+}
+
+impl DeltaSize {
+    fn add(&mut self, values: &[Value]) {
+        let bytes = estimate_delta_row_bytes(values) as u64 + size_of::<Weight>() as u64;
+        self.rows += 1;
+        self.bytes += bytes;
+        self.largest_row = self.largest_row.max(bytes);
+        self.columns = values.len() as u64;
+    }
+
+    /// At most what `prepare_commit_deltas` makes of the rows, with the headers of the records. In
+    /// memory a value takes at least as much as when it is encoded.
+    fn bound(&self, config: &CdcConfig) -> u64 {
+        // It halves a chunk only as long as that is larger than `wal_chunk_bytes`.
+        let split_to = (config.wal_chunk_bytes.max(1) as u64 / (2 * self.largest_row)).max(1);
+        let chunk_rows = split_to.min(config.wal_chunk_rows.max(1) as u64);
+        let chunks = self.rows / chunk_rows + 1;
+        self.bytes + chunks * (2 * RECORD_BYTES + 16 * self.columns)
+    }
+}
+
+/// What the end of a transaction needs if its deltas take `deltas` bytes: once in the log and once
+/// in the CDC log.
+fn commit_need(deltas: u64) -> Need {
+    Need {
+        // Also a `TxnCommit`, and a `TxnAbort` after a failed sync.
+        log: deltas + 4 * RECORD_BYTES,
+        pages: 0,
+        files: match deltas {
+            0 => 0,
+            _ => deltas + 2 * RECORD_BYTES,
+        },
+    }
+}
+
+/// What index entries with keys of these lengths need in the log.
+fn index_log_bytes(keys: impl Iterator<Item = usize>) -> u64 {
+    keys.map(|len| len as u64 + RECORD_BYTES).sum()
+}
+
+/// What the columns of an update need in the log besides the row.
+fn update_log_bytes(updates: &[(usize, Value)]) -> u64 {
+    16 * updates.len() as u64
+}
+
 /// Take the rows out, for [`undo_rows`].
 fn by_table(rows: &mut HashSet<(TableId, RowId)>) -> HashMap<TableId, Vec<RowId>> {
     let mut tables: HashMap<_, Vec<_>> = HashMap::new();
@@ -224,6 +277,11 @@ pub(super) struct TxnState {
     /// `cdc.max_txn_delta_bytes`. Only accumulated for watched tables.
     pub(super) delta_bytes: usize,
     abort_only: bool,
+    /// Room in the files for the end of the transaction, from its first write on. So a commit does
+    /// not fail because the database is full. `None` without a limit.
+    room: Option<Room>,
+    /// What the commit will write for each recorded table, while there is a `room`.
+    delta_sizes: HashMap<TableId, DeltaSize>,
     /// Set if the applier of this subscription runs the transaction. Its commit does not wait for
     /// a WAL sync, also if `sync_on_commit` is set.
     pub(super) applier: Option<SubscriptionId>,
@@ -250,6 +308,8 @@ impl TxnState {
             buffered_delta_rows: 0,
             delta_bytes: 0,
             abort_only: false,
+            room: None,
+            delta_sizes: HashMap::new(),
             applier: None,
             policies: None,
             view_step_limit: None,
@@ -320,12 +380,44 @@ impl TxnState {
                  the transaction into smaller commits"
             )));
         }
+        if self.room.is_some() && self.recording_policy.includes(table_id) {
+            let size = self.delta_sizes.entry(table_id).or_default();
+            size.add(&values);
+            if let Err(full) = self.reserve_deltas() {
+                self.abort_only = true;
+                return Err(full);
+            }
+        }
         self.delta_bytes = bytes;
         self.pending_deltas
             .entry(table_id)
             .or_default()
             .push((values, weight));
         Ok(())
+    }
+
+    /// Set aside room for what the commit writes to the log and the CDC log.
+    fn reserve_deltas(&mut self) -> Result<()> {
+        let Some(room) = &mut self.room else {
+            return Ok(());
+        };
+        let config = &self.recording_policy.config;
+        let bytes: u64 = self.delta_sizes.values().map(|s| s.bound(config)).sum();
+        // In steps, so that not every row has to ask.
+        room.grow_to(commit_need(bytes.next_multiple_of(4096)))
+    }
+
+    /// Set aside room for writing one row, before anything of it is written: `log` bytes, and up to
+    /// three page images. Splitting pages and long values ask for more themselves.
+    fn admit_row(&mut self, db: &RowStorage<'_>, images: usize, log: u64) -> Result<Option<Room>> {
+        if db.temp.is_some() || !db.db.usage.is_limited() {
+            return Ok(None);
+        }
+        if self.room.is_none() {
+            self.room = db.db.disk.admit(commit_need(0))?;
+            db.db.usage.transactions_added(1);
+        }
+        db.bp.admit(0, images, log)
     }
 
     fn ensure_active(&self) -> Result<()> {
@@ -463,6 +555,10 @@ impl TxnState {
             prepared_entries.push((Arc::clone(idx), entry, has_null));
         }
 
+        // The row itself, its anchor if values are outside of the page, and the catalog.
+        let keys = prepared_entries.iter().map(|(_, entry, _)| entry.len());
+        let _room = self.admit_row(db, 3, index_log_bytes(keys))?;
+
         // Hold the table's index maintenance exclusion across uniqueness validation, the base
         // write and the secondary insertions, so `VACUUM` cannot decide an entry is dead and
         // then prune it after this row has made it live again.
@@ -571,6 +667,7 @@ impl TxnState {
         let indexes = db.table_index_handles(table_id);
 
         if indexes.is_empty() {
+            let _room = self.admit_row(db, 3, update_log_bytes(updates))?;
             let outcome = self.write_row(db, &handle, row_id, |db, snap| {
                 let result = update_row(db.bp, db.txn_mgr, &handle, row_id, updates, snap)?;
                 if result.as_ref().is_some_and(|update| update.root_changed) {
@@ -640,6 +737,10 @@ impl TxnState {
                 }
             }
         }
+
+        let keys = changed_indexes.iter().map(|(_, entry, _)| entry.len());
+        let bytes = index_log_bytes(keys) + update_log_bytes(updates);
+        let _room = self.admit_row(db, 3, bytes)?;
 
         // Keep successful index writes journaled even when a later index split
         // is refused by the spill limit.
@@ -723,11 +824,18 @@ impl TxnState {
         row_id: RowId,
     ) -> Result<bool> {
         self.ensure_active()?;
+        // Without it, a full database would stay full.
+        let _reserve = if table_id.is_system() {
+            may_use_reserve()
+        } else {
+            Reserve::Delete.enter()
+        };
         let _checkpoint = db
             .temp
             .is_none()
             .then(|| db.db.checkpoint_gate.read().unwrap());
         let handle = db.writable_table(table_id, self)?;
+        let _room = self.admit_row(db, 0, RECORD_BYTES)?;
         let capture_old_values = !table_id.is_temp() && self.recording_policy.buffers(table_id);
         let outcome = self.write_row(db, &handle, row_id, |db, snap| {
             delete_row(db.bp, db.txn_mgr, &handle, row_id, snap, capture_old_values)
@@ -1018,6 +1126,7 @@ impl TxnState {
         stats: Option<&AtomicExecutionStats>,
     ) -> Result<u64> {
         self.ensure_active()?;
+        let _reserve = may_use_reserve();
         let _checkpoint = db.checkpoint_gate.read().unwrap();
         let _ddl_gate = db.commit_ddl_gate.read().unwrap();
         let txn_id = self.snapshot.own_txn_id;
@@ -1048,6 +1157,15 @@ impl TxnState {
             wal_chunks,
             cdc_frame,
         } = self.prepare_commit_deltas(db, &live_policy)?;
+        if let Some(room) = &mut self.room {
+            // Usually it has more already. This is the last time that the limit can stop the commit.
+            let chunks = wal_chunks.iter().map(|record| match record {
+                WalRecord::LogicalDeltaChunk { payload, .. } => payload.len() as u64 + RECORD_BYTES,
+                _ => 0,
+            });
+            let frame = cdc_frame.as_ref().map_or(0, |frame| frame.len() as u64);
+            room.grow_to(commit_need(chunks.sum::<u64>().max(frame)))?;
+        }
 
         // Pre-pay the `.clog` segment rotation this frame would otherwise force while holding
         // the commit sequencer (F-017). Only `commit_ddl_gate.read()` and
@@ -1122,6 +1240,7 @@ impl TxnState {
         // It is committed, and nothing below belongs to the statement alone.
         let _shield = stop::shield();
         if self.finished {
+            self.room = None;
             self.pending_deltas.clear();
             if !self.written_leaf_pages.is_empty() {
                 db.hint_sweeper
@@ -1153,6 +1272,7 @@ impl TxnState {
         }
         self.finished = true;
         let _shield = stop::shield();
+        let _reserve = may_use_reserve();
         self.written_leaf_pages.clear();
         let _checkpoint = db.checkpoint_gate.read().unwrap();
         let txn_id = self.snapshot.own_txn_id;
@@ -1160,7 +1280,12 @@ impl TxnState {
         let mut undone_pages = HashSet::new();
         for (table_id, rows) in by_table(&mut self.written_rows) {
             let handle = db.any_table_handle(table_id)?;
-            undone_pages.extend(undo_rows(&db.bp, &handle, rows, txn_id)?);
+            match undo_rows(&db.bp, &handle, rows, txn_id) {
+                Ok(pages) => undone_pages.extend(pages),
+                // Nobody sees the rest anyway, as after a crash. A vacuum removes it.
+                Err(Error::DatabaseFull { .. }) => {}
+                Err(err) => return Err(err),
+            }
         }
         // Undo only removes slots and index entries, never introduces a prefix, so it needs no
         // `index_maintenance_lock` (see the invariant on `btree::row_has_live_key`). A vacuum
@@ -1183,6 +1308,7 @@ impl TxnState {
         // A delete that was undone may have been all that kept a page from getting its hints.
         db.hint_sweeper.enqueue_pages(undone_pages);
         self.pending_deltas.clear();
+        self.room = None;
         Ok(())
     }
 }
@@ -1416,6 +1542,8 @@ impl<D: std::ops::Deref<Target = Database>> TxnOps<D> {
 
     /// [`Self::insert`] for a system table.
     pub(crate) fn insert_system(&mut self, id: TableId, values: Vec<Value>) -> Result<RowId> {
+        // Little, and needed also to make room.
+        let _reserve = may_use_reserve();
         let storage = RowStorage::system(&self.db);
         self.inner.insert(&storage, id, values)
     }

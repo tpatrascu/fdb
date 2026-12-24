@@ -11,12 +11,14 @@ use std::collections::HashSet;
 use std::sync::RwLock;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
+use crate::btree::{admit_split, page_list_bytes};
 use crate::error::{Error, Result};
 use crate::exec::stop;
 use crate::index::key::{decode_entry_row_id, max_index_key_len, prefix_successor};
 use crate::page::index_page::{IndexInternalMut, IndexInternalRef, IndexLeafMut, IndexLeafRef};
 use crate::page::{PageBuf, PageHeader, PageType, stamp_page_checksum};
 use crate::storage::buffer_pool::BufferPool;
+use crate::storage::usage::RECORD_BYTES;
 use crate::types::{DataType, IndexDef, IndexId, Lsn, PageId, RowId, TableId, TxnId};
 use crate::wal::record::WalRecord;
 
@@ -290,6 +292,7 @@ fn insert_under_smo_write(
 
         let dead = IndexLeafRef::new(&guard)?.dead_bytes();
         if dead > 0 {
+            let _room = bp.admit(0, 1, 0)?;
             let mut compacted = IndexLeafRef::new(&guard)?.build_compacted(Lsn::ZERO)?;
             let compact_lsn = bp.append_wal(TxnId::NONE, || WalRecord::PageImage {
                 page_id: leaf_id,
@@ -329,6 +332,7 @@ fn insert_under_smo_write(
     }
 
     // Leaf is still full after compaction -> split the leaf (including `entry_key` directly!).
+    let _room = admit_split(bp, path.len())?;
     let mut allocations = bp.disk().split_pages();
     let right_page_id = allocations.allocate()?;
     let (split_key, left_buf, right_buf, old_next_leaf) = {
@@ -477,6 +481,7 @@ pub(crate) fn index_delete_all(
         // The descent led here for the first key, whatever the high key is.
         let mut next = keys.next();
         while let Some(key) = next {
+            let _room = bp.admit(0, 0, key.len() as u64)?;
             if guard.with_mut(|b| IndexLeafMut::open(b)?.delete_key(&key))? {
                 let lsn = bp.append_wal(TxnId::NONE, || WalRecord::IndexDelete {
                     table_id: index.table_id(),
@@ -509,6 +514,19 @@ impl IndexRangeCursor {
         Self {
             next: Some(IndexScanPosition::At(lower.to_vec())),
         }
+    }
+
+    /// The first key of the leaf that comes next, if none of it was read yet.
+    pub(crate) fn leaf_start(&self) -> Option<&[u8]> {
+        match &self.next {
+            Some(IndexScanPosition::At(key)) => Some(key),
+            _ => None,
+        }
+    }
+
+    /// Some keys of the last leaf are still to come.
+    pub(crate) fn is_inside_leaf(&self) -> bool {
+        matches!(self.next, Some(IndexScanPosition::After(_)))
     }
 
     /// Copy at most one leaf's worth of keys, capped at 256 entries, per SMO acquisition.
@@ -751,6 +769,13 @@ pub(crate) fn prune_index_entries(
     let _smo = index.smo_lock.write().unwrap();
     let mut reclaimed = 0usize;
     let mut touched_leaves = HashSet::new();
+    let _room = bp.admit(
+        0,
+        0,
+        (dead_keys.iter())
+            .map(|key| key.len() as u64 + RECORD_BYTES)
+            .sum(),
+    )?;
     for key in dead_keys {
         let (leaf_id, _) = descend_to_leaf(bp, index, key)?;
         let mut guard = bp.fetch_write(leaf_id)?;
@@ -773,6 +798,11 @@ pub(crate) fn prune_index_entries(
         let mut guard = bp.fetch_write(leaf_id)?;
         let dead = IndexLeafRef::new(&guard)?.dead_bytes();
         if dead >= threshold {
+            let _room = match bp.admit(0, 1, 0) {
+                // The next insert that needs the space takes it.
+                Err(Error::DatabaseFull { .. }) => break,
+                room => room?,
+            };
             let mut compacted = IndexLeafRef::new(&guard)?.build_compacted(Lsn::ZERO)?;
             let lsn = bp.append_wal(TxnId::NONE, || WalRecord::PageImage {
                 page_id: leaf_id,
@@ -786,6 +816,202 @@ pub(crate) fn prune_index_entries(
         }
     }
     Ok(reclaimed)
+}
+
+/// Free the empty ones of `leaves` leaves, beginning with that of the key `from`. Returns the
+/// number of freed pages.
+///
+/// The leaf after them takes over their keys. So the last child of an internal page stays, unless
+/// all are empty. Then the page goes too, in the same way.
+pub(crate) fn free_empty_index_leaves(
+    bp: &BufferPool,
+    index: &IndexHandle,
+    from: &[u8],
+    leaves: usize,
+) -> Result<usize> {
+    let mut freed = Vec::new();
+    let mut lsn = Lsn::ZERO;
+    let result = {
+        let _smo = index.smo_lock.write().unwrap();
+        let _shield = stop::shield();
+        unlink_empty_leaves(bp, index, from, leaves, &mut freed, &mut lsn)
+    };
+    // Every reader descends from the root while it holds `smo_lock`, so nobody can reach these
+    // pages anymore. If this fails, they are lost like those of a table, see `vacuum_leaves`.
+    let _shield = stop::shield();
+    if !freed.is_empty() {
+        freed.sort_unstable();
+        bp.sync_wal_up_to(lsn)?;
+        bp.free_pages(&freed, lsn)?;
+    }
+    result?;
+    Ok(freed.len())
+}
+
+/// The caller holds `smo_lock` for writing, so a leaf that is empty stays so.
+fn unlink_empty_leaves(
+    bp: &BufferPool,
+    index: &IndexHandle,
+    from: &[u8],
+    mut leaves: usize,
+    freed: &mut Vec<PageId>,
+    lsn: &mut Lsn,
+) -> Result<()> {
+    let mut key = from.to_vec();
+    while leaves > 0 {
+        let (_, path) = descend_to_leaf(bp, index, &key)?;
+        let Some(&parent_id) = path.last() else {
+            return Ok(());
+        };
+        let (first, children) = {
+            let guard = bp.fetch_read(parent_id)?;
+            let parent = IndexInternalRef::new(&guard)?;
+            (parent.child_index(&key), children(&parent))
+        };
+        let mut run = Vec::new();
+        let mut end = None;
+        for &child in children[first..].iter().take(leaves) {
+            let guard = bp.fetch_read(child)?;
+            let leaf = IndexLeafRef::new(&guard)?;
+            end = leaf.high_key().map(<[u8]>::to_vec);
+            if leaf.entry_count() > 0 {
+                // Go on after it.
+                leaves -= 1;
+                break;
+            }
+            run.push(child);
+        }
+        leaves -= run.len();
+        if !run.is_empty() {
+            unlink_leaves(bp, index, &path, first, run, freed, lsn)?;
+        }
+        let Some(end) = end else {
+            return Ok(());
+        };
+        key = end;
+    }
+    Ok(())
+}
+
+fn children(node: &IndexInternalRef<'_>) -> Vec<PageId> {
+    (0..=node.entry_count())
+        .map(|i| node.nth_child(i))
+        .collect()
+}
+
+/// Unlink the adjacent empty leaves `run`. The first one is child `first` of the last page in
+/// `path`.
+fn unlink_leaves(
+    bp: &BufferPool,
+    index: &IndexHandle,
+    path: &[PageId],
+    first: usize,
+    mut run: Vec<PageId>,
+    freed: &mut Vec<PageId>,
+    lsn: &mut Lsn,
+) -> Result<()> {
+    let corrupt = |page_id, reason: &str| Error::CorruptPage {
+        page_id,
+        reason: reason.into(),
+    };
+    let children_of = |page_id| -> Result<Vec<PageId>> {
+        Ok(children(&IndexInternalRef::new(&bp.fetch_read(page_id)?)?))
+    };
+
+    // The page that loses children, which ones, and the pages between it and the leaves.
+    let (&parent_id, above) = path.split_last().unwrap();
+    let mut change = (parent_id, first..first + run.len());
+    let mut inner = Vec::new();
+    let count = children_of(parent_id)?.len();
+    if change.1.end == count {
+        // Without a leaf after them. If they are all that is left, look for a page above that has
+        // something after this one.
+        let mut heir = None;
+        if run.len() == count {
+            let mut child = parent_id;
+            for &node_id in above.iter().rev() {
+                inner.push(child);
+                let siblings = children_of(node_id)?;
+                let Some(at) = siblings.iter().position(|&id| id == child) else {
+                    return Err(corrupt(node_id, "an index page is not where its keys are"));
+                };
+                if at + 1 < siblings.len() {
+                    heir = Some((node_id, at..at + 1));
+                }
+                if siblings.len() > 1 {
+                    break;
+                }
+                child = node_id;
+            }
+        }
+        if let Some(heir) = heir {
+            change = heir;
+        } else {
+            inner.clear();
+            run.pop();
+            change.1.end -= 1;
+            if run.is_empty() {
+                return Ok(());
+            }
+        }
+    }
+    let (node_id, gone) = change;
+    let node = IndexInternalRef::new(&bp.fetch_read(node_id)?)?.without_children(gone)?;
+
+    let (first, last) = (run[0], *run.last().unwrap());
+    let left_id = IndexLeafRef::new(&bp.fetch_read(first)?)?.prev_leaf();
+    let right_id = IndexLeafRef::new(&bp.fetch_read(last)?)?.next_leaf();
+    let mut pages = vec![(node_id, node)];
+    if right_id.is_none() {
+        return Err(corrupt(last, "the last leaf of an index must stay"));
+    }
+    let mut right = PageBuf::from_bytes(&bp.fetch_read(right_id)?);
+    right.with_mut(|buf| -> Result<()> {
+        let mut leaf = IndexLeafMut::open(buf)?;
+        if leaf.as_ref().prev_leaf() != last {
+            return Err(corrupt(last, "an empty index leaf is not linked"));
+        }
+        leaf.set_prev_leaf(left_id);
+        Ok(())
+    })?;
+    pages.push((right_id, right));
+    if !left_id.is_none() {
+        let mut left = PageBuf::from_bytes(&bp.fetch_read(left_id)?);
+        left.with_mut(|buf| -> Result<()> {
+            let mut leaf = IndexLeafMut::open(buf)?;
+            if leaf.as_ref().next_leaf() != first {
+                return Err(corrupt(first, "an empty index leaf is not linked"));
+            }
+            leaf.set_next_leaf(right_id);
+            Ok(())
+        })?;
+        pages.push((left_id, left));
+    }
+
+    let mut retired = run;
+    retired.append(&mut inner);
+    retired.sort_unstable();
+    let _room = bp.admit(0, pages.len(), page_list_bytes(&retired))?;
+    // Buffered, so that an error means that the record is not in the log.
+    let unlink_lsn = bp.append_wal_buffered(TxnId::NONE, || WalRecord::IndexTreeUnlink {
+        table_id: index.table_id(),
+        index_id: index.index_id(),
+        pages: pages.iter().map(|(id, buf)| (*id, buf.to_vec())).collect(),
+        retired: retired.clone(),
+    })?;
+    for (page_id, mut buf) in pages {
+        buf.with_mut(|bytes| {
+            PageHeader::write_lsn(bytes, unlink_lsn);
+            stamp_page_checksum(bytes);
+        });
+        if let Err(err) = bp.replace_page(page_id, buf, unlink_lsn) {
+            index.structure_failed.store(true, Ordering::Release);
+            return Err(err);
+        }
+    }
+    freed.append(&mut retired);
+    *lsn = unlink_lsn;
+    Ok(())
 }
 
 /// Collect all internal and leaf `PageId`s belonging to `index` in ascending order.

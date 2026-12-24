@@ -50,6 +50,8 @@ pub struct MetaPageData {
     pub page_size: u32,
     pub next_page_id: u32,
     pub free_list_head: PageId,
+    /// The length of the free list.
+    pub free_pages: u32,
     pub catalog_page_id: PageId,
     pub next_table_id: u32,
     pub next_index_id: u32,
@@ -69,6 +71,7 @@ impl MetaPageData {
             page_size: page_size as u32,
             next_page_id: 2, // Page 0 = Meta, Page 1 = Catalog
             free_list_head: PageId::NONE,
+            free_pages: 0,
             catalog_page_id: PageId::CATALOG,
             next_table_id: 1,
             next_index_id: 1,
@@ -110,6 +113,7 @@ impl MetaPageData {
         buf[104..112].copy_from_slice(&self.committed_head.to_le_bytes());
         buf[96..104].copy_from_slice(&self.cdc_flushed_commit_ts.to_le_bytes());
         buf[112..128].copy_from_slice(&self.database_id.0);
+        buf[128..132].copy_from_slice(&self.free_pages.to_le_bytes());
         stamp_page_checksum(buf);
     }
 
@@ -155,6 +159,7 @@ impl MetaPageData {
             page_size: u32::from_le_bytes(buf[44..48].try_into().unwrap()),
             next_page_id: u32::from_le_bytes(buf[48..52].try_into().unwrap()),
             free_list_head: PageId(u32::from_le_bytes(buf[52..56].try_into().unwrap())),
+            free_pages: u32::from_le_bytes(buf[128..132].try_into().unwrap()),
             catalog_page_id: PageId(u32::from_le_bytes(buf[56..60].try_into().unwrap())),
             next_table_id: u32::from_le_bytes(buf[60..64].try_into().unwrap()),
             next_index_id: u32::from_le_bytes(buf[88..92].try_into().unwrap()),

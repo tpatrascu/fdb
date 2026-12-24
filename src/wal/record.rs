@@ -33,6 +33,8 @@ pub enum WalRecordType {
     Checkpoint = 18,
     TruncateTable = 19,
     TreeUnlink = 20,
+    FreePages = 21,
+    IndexTreeUnlink = 22,
 }
 
 impl WalRecordType {
@@ -58,6 +60,8 @@ impl WalRecordType {
             18 => Ok(WalRecordType::Checkpoint),
             19 => Ok(WalRecordType::TruncateTable),
             20 => Ok(WalRecordType::TreeUnlink),
+            21 => Ok(WalRecordType::FreePages),
+            22 => Ok(WalRecordType::IndexTreeUnlink),
             _ => Err(Error::CorruptWal {
                 offset,
                 reason: format!("unknown WAL record type {v}"),
@@ -120,6 +124,12 @@ pub enum WalRecord {
         /// Ascending and unique.
         retired: Vec<PageId>,
     },
+    /// Pages that were free at the last checkpoint and still are. Recovery is about to link them
+    /// anew, and a crash can tear them.
+    FreePages {
+        /// Ascending and unique.
+        pages: Vec<PageId>,
+    },
     UpdateColumns {
         table_id: TableId,
         page_id: PageId,
@@ -157,6 +167,14 @@ pub enum WalRecord {
         index_id: IndexId,
         new_root: PageId,
         pages: Vec<(PageId, Vec<u8>)>,
+    },
+    /// Like `TreeUnlink`, for an index.
+    IndexTreeUnlink {
+        table_id: TableId,
+        index_id: IndexId,
+        pages: Vec<(PageId, Vec<u8>)>,
+        /// Ascending and unique.
+        retired: Vec<PageId>,
     },
     DropIndex {
         table_id: TableId,
@@ -230,11 +248,13 @@ impl WalRecord {
             WalRecord::LeafCompaction { .. } => WalRecordType::LeafCompaction,
             WalRecord::TreeSplit { .. } => WalRecordType::TreeSplit,
             WalRecord::TreeUnlink { .. } => WalRecordType::TreeUnlink,
+            WalRecord::FreePages { .. } => WalRecordType::FreePages,
             WalRecord::DropTable { .. } => WalRecordType::DropTable,
             WalRecord::TruncateTable { .. } => WalRecordType::TruncateTable,
             WalRecord::IndexInsert { .. } => WalRecordType::IndexInsert,
             WalRecord::IndexDelete { .. } => WalRecordType::IndexDelete,
             WalRecord::IndexTreeSplit { .. } => WalRecordType::IndexTreeSplit,
+            WalRecord::IndexTreeUnlink { .. } => WalRecordType::IndexTreeUnlink,
             WalRecord::DropIndex { .. } => WalRecordType::DropIndex,
             WalRecord::IndexBuildBegin { .. } => WalRecordType::IndexBuildBegin,
             WalRecord::LogicalDeltaChunk { .. } => WalRecordType::LogicalDeltaChunk,
@@ -255,11 +275,13 @@ impl WalRecord {
             WalRecord::LeafCompaction { .. } => "LeafCompaction",
             WalRecord::TreeSplit { .. } => "TreeSplit",
             WalRecord::TreeUnlink { .. } => "TreeUnlink",
+            WalRecord::FreePages { .. } => "FreePages",
             WalRecord::DropTable { .. } => "DropTable",
             WalRecord::TruncateTable { .. } => "TruncateTable",
             WalRecord::IndexInsert { .. } => "IndexInsert",
             WalRecord::IndexDelete { .. } => "IndexDelete",
             WalRecord::IndexTreeSplit { .. } => "IndexTreeSplit",
+            WalRecord::IndexTreeUnlink { .. } => "IndexTreeUnlink",
             WalRecord::DropIndex { .. } => "DropIndex",
             WalRecord::IndexBuildBegin { .. } => "IndexBuildBegin",
             WalRecord::LogicalDeltaChunk { .. } => "LogicalDeltaChunk",
@@ -346,6 +368,7 @@ impl WalRecord {
                 }
                 encode_drop_page_list(retired, out);
             }
+            WalRecord::FreePages { pages } => encode_drop_page_list(pages, out),
             WalRecord::UpdateColumns {
                 table_id,
                 page_id,
@@ -406,6 +429,21 @@ impl WalRecord {
                     out.extend_from_slice(&page_id.0.to_le_bytes());
                     encode_bytes(image, out);
                 }
+            }
+            WalRecord::IndexTreeUnlink {
+                table_id,
+                index_id,
+                pages,
+                retired,
+            } => {
+                out.extend_from_slice(&table_id.0.to_le_bytes());
+                out.extend_from_slice(&index_id.0.to_le_bytes());
+                out.extend_from_slice(&(pages.len() as u32).to_le_bytes());
+                for (page_id, image) in pages {
+                    out.extend_from_slice(&page_id.0.to_le_bytes());
+                    encode_bytes(image, out);
+                }
+                encode_drop_page_list(retired, out);
             }
             WalRecord::DropIndex {
                 table_id,
@@ -584,6 +622,9 @@ impl WalRecord {
                     retired,
                 })
             }
+            WalRecordType::FreePages => Ok(WalRecord::FreePages {
+                pages: decode_drop_page_list(input, offset)?,
+            }),
             WalRecordType::UpdateColumns => {
                 let table_id = TableId(read_u32(&mut input).map_err(map_err)?);
                 let page_id = PageId(read_u32(&mut input).map_err(map_err)?);
@@ -686,6 +727,31 @@ impl WalRecord {
                     index_id,
                     new_root,
                     pages,
+                })
+            }
+            WalRecordType::IndexTreeUnlink => {
+                let table_id = TableId(read_u32(&mut input).map_err(map_err)?);
+                let index_id = IndexId(read_u32(&mut input).map_err(map_err)?);
+                let count = read_u32(&mut input).map_err(map_err)? as usize;
+                // At least the parent and the neighbour that takes over the keys.
+                if count < 2 || count > input.len() / 8 {
+                    return Err(Error::CorruptWal {
+                        offset,
+                        reason: "invalid index unlink page count".into(),
+                    });
+                }
+                let mut pages = Vec::new();
+                for _ in 0..count {
+                    let page_id = PageId(read_u32(&mut input).map_err(map_err)?);
+                    let image = decode_bytes(&mut input).map_err(map_err)?;
+                    pages.push((page_id, image));
+                }
+                let retired = decode_drop_page_list(input, offset)?;
+                Ok(WalRecord::IndexTreeUnlink {
+                    table_id,
+                    index_id,
+                    pages,
+                    retired,
                 })
             }
             WalRecordType::DropIndex => {
@@ -1213,6 +1279,15 @@ mod tests {
                 index_id: IndexId(5),
                 new_root: PageId(14),
                 pages: vec![(PageId(11), vec![0xAA; 64]), (PageId(14), vec![0xBB; 64])],
+            },
+            WalRecord::IndexTreeUnlink {
+                table_id: TableId(2),
+                index_id: IndexId(5),
+                pages: vec![(PageId(11), vec![0xAA; 64]), (PageId(14), vec![0xBB; 64])],
+                retired: vec![PageId(12), PageId(13)],
+            },
+            WalRecord::FreePages {
+                pages: vec![PageId(3), PageId(9)],
             },
             WalRecord::DropIndex {
                 table_id: TableId(2),

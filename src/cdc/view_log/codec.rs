@@ -67,6 +67,8 @@ impl<'a> Sink<'a> {
 
     fn write_at(&self, at: u64, bytes: &[u8]) -> Result<()> {
         reached(&self.path, Step::Write)?;
+        // Also what overwrites the rest of a failed attempt.
+        let _growth = self.binding.pool.grow_view_file(bytes.len() as u64)?;
         self.binding.pool.with_permit(|| {
             let mut f = crate::private_fs::open_or_create(&self.path)?;
             f.seek(SeekFrom::Start(at))?;

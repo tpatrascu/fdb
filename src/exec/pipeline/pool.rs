@@ -13,6 +13,8 @@ use std::collections::VecDeque;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 
+use crate::storage::usage::Reserve;
+
 type Job = Box<dyn FnOnce() + Send + 'static>;
 pub(crate) type JobResult<R> = std::result::Result<R, Box<dyn Any + Send>>;
 
@@ -176,6 +178,7 @@ impl ExecThreadPool {
     {
         let account = crate::stack::account();
         let stop = crate::exec::stop::current();
+        let reserve = Reserve::current();
         for (helper, slot) in helpers.zip(slots) {
             // Held until the job is queued, so a concurrent shutdown cannot retire the claimed
             // thread in between.
@@ -189,6 +192,7 @@ impl ExecThreadPool {
             let job: Box<dyn FnOnce() + Send + '_> = Box::new(move || {
                 // `helper` is consumed here: its captures drop before the latch is released.
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let _reserve = reserve.enter();
                     crate::exec::stop::helping(stop, || crate::stack::charging(account, helper))
                 }));
                 *slot.lock().unwrap_or_else(|p| p.into_inner()) = Some(result);

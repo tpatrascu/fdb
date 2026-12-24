@@ -187,6 +187,7 @@ impl<'a> IndexBuild<'a> {
             let provisional = Arc::new(IndexHandle::new(def.clone(), PageId::NONE));
             db.prospective_catalog_page(&[], std::slice::from_ref(&provisional), None)?;
 
+            let _room = db.bp.admit(1, 2, 0)?;
             let root = begin_index_build(&db.bp, table_id, index_id)?;
             let index = Arc::new(IndexHandle::unfilled(def, root));
             let mut catalog = db.catalog.write().unwrap();
@@ -221,6 +222,8 @@ impl<'a> IndexBuild<'a> {
             db.index_build_step(BuildStep::LeafRead);
             for batch in entries.chunks(FILL_BATCH) {
                 db.sync_backlog()?;
+                let bytes = batch.iter().map(|entry| entry.len() as u64 + RECORD_BYTES);
+                let _room = db.bp.admit(0, 0, bytes.sum())?;
                 {
                     // Like every change of a page. A checkpoint must not miss one.
                     let _checkpoint = db.checkpoint_gate.read().unwrap();

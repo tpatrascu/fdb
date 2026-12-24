@@ -570,6 +570,7 @@ Without coordination between writers and `VACUUM`, a subtle data-loss race can h
 - **Phase 2b (Bounded atomic prune):** Processes these candidates, acquiring `TableHandle::index_maintenance_lock.write()`, **re-checking** `row_has_live_key` under the exclusive lock, calling `prune_index_entries`, and releasing the lock. Then it sleeps for a moment, so queued writers can proceed, and goes on after the last entry it read. The position is a key, so splits in between do not matter.
 - **Invariant:** Only `INSERT` and `UPDATE` can flip `row_has_live_key` from `false` to `true`, and both hold `index_maintenance_lock.read()`. `DELETE` (stamps `xmax`), `undo_rows` (clears slots or `xmax`), and base-table `vacuum_table` (clears dead slots or aborted `xmax`) can never introduce a new `(row_id, prefix)` pair, so they need not acquire `index_maintenance_lock`.
 - **Leaf compaction threshold:** Inside `prune_index_entries` ([`src/index/mod.rs`](../src/index/mod.rs)), any touched leaf whose `dead_bytes >= page_size / 8` (4,096 B on a 32 KiB page) is immediately compacted via `build_compacted` and logged as a `WalRecord::PageImage`. Smaller amounts of `dead_bytes` remain until either a future vacuum crosses the threshold or an insert hits `PageFull`.
+- **Empty leaves** are taken out of the tree, up to 16 adjacent ones with one `WalRecord::IndexTreeUnlink`, and can be used again by any table or index. The leaf after them takes over their keys. The last leaf below an internal page stays, unless all of them are empty. Then the internal page goes too.
 
 ---
 
@@ -770,6 +771,7 @@ Every secondary index WAL record is logged under **`TxnId::NONE`** (structural /
 | `PageImage` | `5` | New index root page (`begin_index_build`), leaf compaction (`insert_under_smo_write`, `prune_index_entries`), catalog publication | Installed in pass 1 if `page.lsn < frame.lsn`; attributed to owning `(TableId, IndexId)` via `index_page_owner` |
 | `IndexInsert` | `9` | Non-splitting `index_insert` on a leaf | Replayed idempotently via `IndexLeafMut::insert_key` in pass 2 if `page.lsn < frame.lsn` |
 | `IndexDelete` | `10` | `index_delete` (rollback of inserted row) or `prune_index_entries` (`VACUUM`) | Replayed idempotently via `IndexLeafMut::delete_key` in pass 2 if `page.lsn < frame.lsn` |
+| `IndexTreeUnlink` | `22` | `free_empty_index_leaves` (`VACUUM`) | Page images are replayed in pass 1, and the freed pages go to the free list |
 | `IndexTreeSplit` | `11` | Multi-level split in `insert_under_smo_write` | Installs all page images atomically in pass 1; records `(TableId, IndexId) -> new_root` |
 | `DropIndex` | `12` | `Database::drop_index` | Installs post-drop `CATALOG` image; retires all index pages; skips pre-drop leaf deltas |
 | `DropTable` | `8` | `Database::drop_table` | Installs post-drop `CATALOG` image; retires all table + overflow + index pages atomically |

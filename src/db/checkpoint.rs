@@ -13,9 +13,37 @@ pub(super) const UNSYNCED_BYTES: u64 = 1 << 20;
 #[derive(Debug)]
 pub(crate) enum VacuumPosition {
     Leaves(LeafVacuum),
-    /// In this index, or the next one if it was dropped.
-    Index(IndexId, IndexRangeCursor),
+    Index(IndexVacuum),
     Done,
+}
+
+/// How many adjacent empty leaves of an index are freed at a time.
+const INDEX_BATCH_LEAVES: usize = 16;
+
+/// How far a vacuum has got in an index.
+#[derive(Debug)]
+pub(crate) struct IndexVacuum {
+    /// This index, or the next one if it was dropped.
+    index_id: IndexId,
+    cursor: IndexRangeCursor,
+    /// Where the current leaf starts, unless one of its entries is still needed.
+    dead_leaf: Option<Vec<u8>>,
+    /// Where the empty leaves before the current one start, and how many they are.
+    empty: Option<(Vec<u8>, usize)>,
+    /// The next step frees them.
+    unlink: bool,
+}
+
+impl IndexVacuum {
+    fn new(index_id: IndexId) -> Self {
+        Self {
+            index_id,
+            cursor: IndexRangeCursor::new(&[]),
+            dead_leaf: None,
+            empty: None,
+            unlink: false,
+        }
+    }
 }
 
 impl Default for VacuumPosition {
@@ -75,13 +103,24 @@ impl Database {
         stats: &mut VacuumStats,
     ) -> Result<()> {
         let mut left = max_pages;
+        let mut checkpointed = false;
         loop {
             // Compacted pages go to the log. Freeing or evicting a page syncs it while others wait
             // for a lock, so keep what is left to sync short. Before the first batch, that is what
             // others have written.
             self.sync_backlog()?;
-            let (visited, blocked_others) = match self.vacuum_batch(table_id, position, left, stats)
-            {
+            let batch = {
+                let _reserve = may_use_reserve();
+                self.vacuum_batch(table_id, position, left, stats)
+            };
+            let (visited, blocked_others) = match batch {
+                // The log takes the room that is left. Usually it is empty after a checkpoint. If
+                // not, or if there still is too little, only the caller can help.
+                Err(Error::DatabaseFull { .. }) if !checkpointed => {
+                    self.checkpoint()?;
+                    checkpointed = true;
+                    continue;
+                }
                 // Dropped since the last batch. Its pages are free.
                 Err(Error::TableIdNotFound(id)) if id == table_id => {
                     *position = VacuumPosition::Done;
@@ -89,6 +128,7 @@ impl Database {
                 }
                 result => result?,
             };
+            checkpointed = false;
             left = left.saturating_sub(visited);
             if left == 0 || matches!(position, VacuumPosition::Done) {
                 return Ok(());
@@ -114,7 +154,7 @@ impl Database {
         stop::check()?;
         let _checkpoint = self.checkpoint_gate.read().unwrap();
         let handle = self.get_table_handle(table_id)?;
-        let (index_id, cursor) = match position {
+        let progress = match position {
             VacuumPosition::Leaves(progress) => {
                 let before = stats.pages_scanned;
                 vacuum_leaves(
@@ -127,31 +167,45 @@ impl Database {
                     stats,
                 )?;
                 if progress.is_done() {
-                    *position = VacuumPosition::Index(IndexId(0), IndexRangeCursor::new(&[]));
+                    *position = VacuumPosition::Index(IndexVacuum::new(IndexId(0)));
                 }
                 return Ok((stats.pages_scanned - before, true));
             }
-            VacuumPosition::Index(index_id, cursor) => (index_id, cursor),
+            VacuumPosition::Index(progress) => progress,
             VacuumPosition::Done => return Ok((0, false)),
         };
         let indexes = self.table_index_handles(table_id);
-        let rest = indexes.iter().filter(|index| index.index_id() >= *index_id);
+        let rest = indexes
+            .iter()
+            .filter(|index| index.index_id() >= progress.index_id);
         let Some(index) = rest.min_by_key(|index| index.index_id()) else {
             *position = VacuumPosition::Done;
             return Ok((0, false));
         };
-        if index.index_id() != *index_id {
-            *index_id = index.index_id();
-            *cursor = IndexRangeCursor::new(&[]);
+        if index.index_id() != progress.index_id {
+            *progress = IndexVacuum::new(index.index_id());
+        }
+        if progress.unlink {
+            if let Some((from, leaves)) = &progress.empty {
+                stats.pages_freed += free_empty_index_leaves(&self.bp, index, from, *leaves)?;
+            }
+            progress.empty = None;
+            progress.unlink = false;
+            return Ok((1, true));
         }
 
         // Look for candidates without excluding writers, because each entry takes a point lookup.
         // An error must not move the position, so advance a copy.
-        let mut next = cursor.clone();
+        let mut next = progress.cursor.clone();
         let Some(entries) = next.next_keys(&self.bp, index, None, usize::MAX)? else {
-            *position = VacuumPosition::Index(IndexId(index_id.0 + 1), IndexRangeCursor::new(&[]));
+            if progress.empty.is_some() {
+                progress.unlink = true;
+            } else {
+                *progress = IndexVacuum::new(IndexId(progress.index_id.0 + 1));
+            }
             return Ok((0, false));
         };
+        let mut needed = entries.len();
         let columns = &index.def.column_indices;
         let is_live = |entry: &[u8]| {
             let row_id = decode_entry_row_id(entry)?;
@@ -186,13 +240,32 @@ impl Database {
                 }
             }
             stats.index_entries_reclaimed += prune_index_entries(&self.bp, index, &dead_keys)?;
+            needed -= dead_keys.len();
         }
-        *cursor = next;
+
+        // Others may insert into an empty leaf at any time, so all this is only a guess.
+        if let Some(start) = progress.cursor.leaf_start() {
+            progress.dead_leaf = Some(start.to_vec());
+        }
+        if needed > 0 {
+            progress.dead_leaf = None;
+        }
+        if !next.is_inside_leaf() {
+            if let Some(start) = progress.dead_leaf.take() {
+                let (_, leaves) = progress.empty.get_or_insert((start, 0));
+                *leaves += 1;
+                progress.unlink = *leaves == INDEX_BATCH_LEAVES;
+            } else {
+                progress.unlink = progress.empty.is_some();
+            }
+        }
+        progress.cursor = next;
         Ok((1, blocks))
     }
 
     /// Vacuum a system table and give back the pages it no longer needs, see [`collapse_tree`].
     pub(crate) fn vacuum_system_table(&self, table_id: TableId) -> Result<()> {
+        let _reserve = may_use_reserve();
         let _checkpoint = self.checkpoint_gate.read().unwrap();
         let handle = self.any_table_handle(table_id)?;
         vacuum_table_with_sweeper(&self.bp, &self.txn_mgr, &handle, Some(&self.hint_sweeper))?;
@@ -240,10 +313,18 @@ impl Database {
     ///
     /// Commits wait only while the pages are written that have changed since a first pass, and
     /// until the log is replaced.
+    ///
+    /// If the database is full, views may keep their last checkpoint, and the history after it stays
+    /// in `cdc/`. [`ViewCheckpointStats`](crate::ViewCheckpointStats) tells. Otherwise this fails
+    /// with [`Error::DatabaseFull`] only if the log cannot be truncated.
     pub fn checkpoint(&self) -> Result<Lsn> {
         // Held to the end, so that view checkpoints and this one take turns at the WAL.
         let pass = self.view_checkpoints.lock_pass();
-        self.view_checkpoints.checkpoint_all(&pass)?;
+        match self.view_checkpoints.checkpoint_all(&pass) {
+            // Like views that have failed. This is what makes room for them.
+            Err(Error::DatabaseFull { .. }) => {}
+            result => result?,
+        }
         self.write_before_checkpoint()?;
         let gate = self.checkpoint_gate.write().unwrap();
         {
@@ -258,6 +339,17 @@ impl Database {
                 index.ensure_structure_ready()?;
             }
         }
+        // A new log always has room. One that goes on grows, and so does its next copy.
+        let _room = if self.keeps_log() {
+            let _reserve = may_use_reserve();
+            self.disk.admit(Need {
+                log: 3 * (self.config.page_size as u64 + RECORD_BYTES)
+                    + self.usage.checkpoint_record(),
+                ..Need::default()
+            })?
+        } else {
+            None
+        };
         // Flush & fsync logical CDC segments + manifest BEFORE truncating `wal.log` so
         // crash recovery never loses logical frames covered by a truncated WAL prefix.
         let cdc_flushed_commit_ts = self.cdc.flush_and_sync()?;
@@ -269,9 +361,6 @@ impl Database {
 
         let (next_txn_id, next_commit_ts, committed_txns, aborted_txns) =
             self.txn_mgr.checkpoint_snapshot();
-        let oldest_active = self.txn_mgr.oldest_active_read_ts();
-        let no_active_txns = oldest_active >= next_commit_ts;
-
         let committed_head = self.latest_commit_ts();
         let approx_lsn = Lsn(self.wal.current_lsn().0 + 1);
         let ck_record = WalRecord::Checkpoint {
@@ -284,7 +373,7 @@ impl Database {
             aborted_txns,
         };
 
-        let (next_page_id, free_list_head) = self.disk.alloc_state();
+        let (next_page_id, free_list_head, free_pages) = self.disk.alloc_state();
         let (next_table_id, next_index_id, next_view_id) = {
             let cat = self.catalog.read().unwrap();
             (cat.next_table_id, cat.next_index_id, cat.next_view_id)
@@ -293,6 +382,7 @@ impl Database {
             page_size: self.config.page_size as u32,
             next_page_id,
             free_list_head,
+            free_pages,
             catalog_page_id: PageId::CATALOG,
             next_table_id,
             next_index_id,
@@ -309,18 +399,7 @@ impl Database {
         meta_buf.with_mut(|b| meta.write_to(b));
         let image = meta_buf.to_vec();
 
-        // A *retryable* CDC degradation means part of the WAL logical tail was not projected
-        // into `<db_dir>/cdc/` and is still recoverable only from `wal.log`. Truncating the WAL
-        // here would turn that transient failure into a permanent CDC gap, so take the
-        // non-truncating checkpoint branch until a reopen heals it. The trade-off is that
-        // `wal.log` keeps growing while retryably degraded; the condition is observable through
-        // `CdcStats::degraded` / `CdcStats::degraded_retryable`. A permanent (non-retryable)
-        // degradation is an already-acknowledged gap, so it must not block truncation.
-        let cdc_retryably_degraded = self.cdc.requires_wal_repair();
-        // Only the log knows which pages an index has that is still being built.
-        let builds_index = self.catalog.read().unwrap().unfinished_index_builds > 0;
-        let keep_log = !no_active_txns || cdc_retryably_degraded || builds_index;
-        let (ck_lsn, old_log) = if !keep_log {
+        let (ck_lsn, old_log) = if !self.keeps_log() {
             let (lsn, old) = self.wal.reset_with_checkpoint(ck_record, image)?;
             (lsn, Some(old))
         } else {
@@ -345,6 +424,24 @@ impl Database {
         self.disk.sync()?;
 
         Ok(ck_lsn)
+    }
+
+    /// Whether a checkpoint now has to append to the log instead of starting a new one. Call with
+    /// `checkpoint_gate` held for writing.
+    fn keeps_log(&self) -> bool {
+        let (_, next_commit_ts) = self.txn_mgr.watermarks();
+        let no_active_txns = self.txn_mgr.oldest_active_read_ts() >= next_commit_ts;
+        // A *retryable* CDC degradation means part of the WAL logical tail was not projected
+        // into `<db_dir>/cdc/` and is still recoverable only from `wal.log`. Truncating the WAL
+        // here would turn that transient failure into a permanent CDC gap, so take the
+        // non-truncating checkpoint branch until a reopen heals it. The trade-off is that
+        // `wal.log` keeps growing while retryably degraded; the condition is observable through
+        // `CdcStats::degraded` / `CdcStats::degraded_retryable`. A permanent (non-retryable)
+        // degradation is an already-acknowledged gap, so it must not block truncation.
+        let cdc_retryably_degraded = self.cdc.requires_wal_repair();
+        // Only the log knows which pages an index has that is still being built.
+        let builds_index = self.catalog.read().unwrap().unfinished_index_builds > 0;
+        !no_active_txns || cdc_retryably_degraded || builds_index
     }
 
     /// Do most of the work of a checkpoint while commits go on: write the log, the CDC log and

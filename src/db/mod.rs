@@ -16,9 +16,9 @@ use arrow_array::RecordBatch;
 use crate::btree::{
     LeafVacuum, TableHandle, TableMorselPlan, UniqueCheckOutcome, VacuumStats,
     check_row_unique_conflict, collapse_tree, collect_table_pages, delete_row,
-    init_empty_table_root, insert_row, let_others_in, point_get, point_get_with_sweeper,
-    row_has_live_key, split_table_morsels, sweep_table_hints, undo_rows, update_row, vacuum_leaves,
-    vacuum_table_with_sweeper,
+    init_empty_table_root, insert_row, let_others_in, page_list_bytes, point_get,
+    point_get_with_sweeper, row_has_live_key, split_table_morsels, sweep_table_hints, undo_rows,
+    update_row, vacuum_leaves, vacuum_table_with_sweeper,
 };
 use crate::cdc::codec::{encode_cdc_entry, frame_table_bytes, pack_frame_entries};
 use crate::cdc::log::CdcAppendTicket;
@@ -52,8 +52,8 @@ use crate::index::key::{
 };
 use crate::index::{
     IndexHandle, IndexRangeCursor, begin_index_build, collect_index_pages, estimate_prefix_ndv,
-    estimate_range_entries, index_delete, index_delete_all, index_insert, index_lookup_prefix,
-    index_scan_range, init_empty_index_root, prune_index_entries,
+    estimate_range_entries, free_empty_index_leaves, index_delete, index_delete_all, index_insert,
+    index_lookup_prefix, index_scan_range, init_empty_index_root, prune_index_entries,
 };
 use crate::ingest::IngestConfig;
 use crate::ingest::follow::Attachments;
@@ -79,6 +79,9 @@ use crate::sql::opt::stats::{CatalogStats, compute_meta};
 use crate::sql::views::BoundViewPlan;
 use crate::storage::buffer_pool::{BufferPool, BufferPoolStats};
 use crate::storage::disk::DiskManager;
+use crate::storage::usage::{
+    DatabaseSize, DiskUsage, Need, RECORD_BYTES, Reserve, Room, may_use_reserve,
+};
 use crate::types::{
     ColumnDef, DataType, DatabaseId, IndexDef, IndexId, Lsn, PageId, Row, RowId, SubscriptionId,
     TableId, TableSchema, TxnId, Value, ViewId, Weight,
@@ -118,6 +121,18 @@ pub struct DbConfig {
     pub exec: ExecutionConfig,
     /// Limits of [`OwnedTransaction::apply_zset`].
     pub ingest: IngestConfig,
+    /// The most that all files of the database may take on disk, `None` for no limit. At least 512
+    /// pages.
+    ///
+    /// A tenth of it, but at least 128 pages, is a reserve. In the first half of the reserve, only
+    /// writes go on that find room in free pages. In the rest, only deleting, dropping, `VACUUM`,
+    /// checkpoints and rolling back. Everything else fails with [`Error::DatabaseFull`]. See "A full
+    /// database" in `docs/OPERATIONS.md` for how to make room.
+    ///
+    /// Files of temporary tables and spilled queries count, also those in
+    /// [`ExecutionConfig::spill_dir`]. Opening a database never fails because of the limit, also if
+    /// it is larger already.
+    pub max_database_bytes: Option<u64>,
 }
 
 impl Default for DbConfig {
@@ -131,6 +146,7 @@ impl Default for DbConfig {
             group_commit: GroupCommitConfig::default(),
             exec: ExecutionConfig::default(),
             ingest: IngestConfig::default(),
+            max_database_bytes: None,
         }
     }
 }
@@ -196,6 +212,8 @@ pub struct DatabaseStats {
     pub view_checkpoints: ViewCheckpointStats,
     pub view_ttl: ViewTtlStats,
     pub in_memory_views: InMemoryViewStats,
+    /// How large the files are, and the limit.
+    pub size: DatabaseSize,
 }
 
 /// All in-memory views of a database.
@@ -306,6 +324,8 @@ pub struct Database {
     bp: Arc<BufferPool>,
     memory_mgr: Arc<MemoryManager>,
     spill_mgr: Arc<SpillManager>,
+    /// How large the files are, and whether they may grow.
+    usage: Arc<DiskUsage>,
     /// Helper threads shared by every query's parallel stages. Joined by `Drop`.
     exec_pool: Arc<ExecThreadPool>,
     txn_mgr: Arc<TxnManager>,
@@ -553,10 +573,14 @@ impl Database {
         if data_path.exists() && std::fs::metadata(&data_path)?.len() > 0 {
             config.page_size = stored_page_size(&data_path, &wal_path)?;
         }
+        // Counts from the start, but refuses nothing before the database is open.
+        let usage = DiskUsage::new(&dir, config.page_size, config.max_database_bytes)?;
+        spill_mgr.count_in(&usage);
 
         // Phase 1: open and sanitize `<db_dir>/cdc/` without catalog config so any torn `.clog`
         // tail is truncated cleanly before WAL recovery and before GC or coverage reconciliation.
         let cdc = Arc::new(CdcLog::open_sanitized(dir.join("cdc"))?);
+        cdc.count_in(&usage);
         let cdc_last_ts = cdc.last_commit_ts();
 
         let (disk_raw, created) = DiskManager::open_or_create(&data_path, config.page_size)?;
@@ -566,6 +590,8 @@ impl Database {
             config.sync_on_commit,
             config.group_commit,
         )?);
+        disk.count_in(&usage);
+        wal.count_in(&usage)?;
 
         let (recovery_opt, meta, catalog_data) = if created {
             let meta = MetaPageData::new(config.page_size, DatabaseId::random()?);
@@ -847,6 +873,7 @@ impl Database {
             bp,
             memory_mgr,
             spill_mgr,
+            usage,
             exec_pool,
             txn_mgr,
             catalog,
@@ -941,6 +968,9 @@ impl Database {
         if !db.cdc.is_degraded() {
             let _ = db.cdc.collect_retention_and_disabled();
         }
+        let (_, _, committed, aborted) = db.txn_mgr.checkpoint_snapshot();
+        (db.usage).transactions_added((committed.len() + aborted.len()) as u64);
+        db.usage.enforce()?;
         Ok(db)
     }
 
@@ -1110,7 +1140,7 @@ impl Database {
     }
 
     pub fn stats(&self) -> DatabaseStats {
-        let (next_page_id, _) = self.disk.alloc_state();
+        let (next_page_id, ..) = self.disk.alloc_state();
         let table_count = self.catalog.read().unwrap().table_ids_by_name.len();
         let (visibility_fast_path_hits, visibility_slow_path_scans) =
             self.txn_mgr.visibility_stats();
@@ -1132,6 +1162,7 @@ impl Database {
             view_checkpoints: self.view_checkpoints.stats(),
             view_ttl: self.view_ttl.stats(),
             in_memory_views: self.in_memory_view_stats(),
+            size: self.usage.size(),
         }
     }
 

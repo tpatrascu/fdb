@@ -234,6 +234,8 @@ impl ErrorScope<'_> {
             },
 
             // What was refused is in the statement of the user.
+            // The numbers would tell how much others store.
+            Error::DatabaseFull { .. } => Error::DatabaseFull { used: 0, limit: 0 },
             Error::TransactionsActive(_) => Error::TransactionsActive("run this statement".into()),
             // Whoever is told about an index by its name knows only this name.
             Error::IndexBeingBuilt { .. } => Error::IndexBeingBuilt {
@@ -440,6 +442,8 @@ mod tests {
             };
         Error::SpillLimitExceeded { .. } => Kept,
             Error::SpillLimitExceeded { requested: 1, active: 2, limit: 3 };
+        Error::DatabaseFull { .. } => Cleaned,
+            Error::DatabaseFull { used: NUMBER, limit: NUMBER };
         Error::SpillCorrupt { .. } => Withheld,
             Error::SpillCorrupt { path: "secret".into(), reason: secret() };
         Error::CdcCorrupt { .. } => Withheld,

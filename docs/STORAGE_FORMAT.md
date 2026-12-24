@@ -140,8 +140,9 @@ Implemented by `MetaPageData` in [`page/meta.rs`](../src/page/meta.rs). Starts i
 | 96     | 8    | `cdc_flushed_commit_ts` | Highest `commit_ts` durably flushed in `<db_dir>/cdc/` at checkpoint |
 | 104 | 8 | `committed_head` | Highest committed timestamp including paired logical DDL |
 | 112 | 16 | `database_id` | Random ID, drawn from the operating system when the database is created. It never changes, and a copy of the files has the same one. Zero is refused with `Error::CorruptPage` |
+| 128 | 4 | `free_pages` | Length of the free list |
 
-Bytes `128..page_size` are zero-filled.
+Bytes `132..page_size` are zero-filled.
 
 ### Annotated Hex Dump: Meta Page (`data.pax`, offset `0x0000..0x0080`)
 
@@ -183,6 +184,7 @@ Captured with `xxd -l 128 data.pax` after the checkpoint.
 | `96..104` | `03 00 00 00 00 00 00 00` | `cdc_flushed_commit_ts` | `3` |
 | `104..112` | `03 00 00 00 00 00 00 00` | `committed_head` | `3` |
 | `112..128` | `4f 0c dd 32 fd d4 87 2e 82 fa 0a 54 ee 54 77 6c` | `database_id` | `4f0cdd32fdd4872e82fa0a54ee54776c`, random |
+| `128..132` | `00 00 00 00` | `free_pages` | `0` |
 
 ### Catalog Page (`PageId(1)`, `PageType::Catalog`)
 
@@ -508,10 +510,12 @@ Sequential stream of CRC32C-checksummed frames:
 | 18 | `Checkpoint` | `checkpoint_lsn: u64`, `next_txn_id: u64`, `next_commit_ts: u64`, `committed_head: u64`, `cdc_flushed_commit_ts: u64`, `committed_count: u32`, `[(txn_id: u64, commit_ts: u64); committed_count]`, `aborted_count: u32`, `[txn_id: u64; aborted_count]` |
 | 19 | `TruncateTable` | `table_id: u32`, `catalog_image_len: u32`, catalog image (with fresh empty root pages and `next_row_id = 1`), and a retired-page list (`page_encoding: u8`, `0` = list, `1` = bitmap) of retired pre-truncate table, overflow, and index pages |
 | 20 | `TreeUnlink` | `table_id: u32`, `page_count: u32` (at least 2), then `(page_id: u32, image_len: u32, image)` for each changed page, and a retired-page list of the empty leaves and internal pages that left the tree |
+| 21 | `FreePages` | A retired-page list of pages that were free at the last checkpoint and still are. Recovery writes it before it links them anew, so that a torn one is known to be free |
+| 22 | `IndexTreeUnlink` | `table_id: u32`, `index_id: u32`, and the rest as in `TreeUnlink`, for empty leaves of an index |
 
 Catalog, WAL and CDC type descriptors use two bytes for a list, `[9 + depth, scalar_tag]`. WAL row values and catalog defaults use the tagged `Value` format. A list value starts with that descriptor, followed by a little-endian `u32` element count and recursively tagged values including `0` for NULL. Page images retain the packed slot payload in section 3.7.
 
-Records 6, 8, 12, 19, and 20 share one **retired-page list** encoding (`encode_drop_page_list` /
+Records 6, 8, 12, 19, 20, 21, and 22 share one **retired-page list** encoding (`encode_drop_page_list` /
 `decode_drop_page_list` in [`wal/record.rs`](../src/wal/record.rs)). A leading `page_encoding: u8`
 selects between two shapes:
 

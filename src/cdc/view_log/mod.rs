@@ -128,6 +128,8 @@ struct State {
     attempts: u64,
     /// The last finished step failed. Cleared by the next success.
     failure: Option<(u64, String)>,
+    /// The numbers of [`Error::DatabaseFull`], if that is the failure.
+    database_full: Option<(u64, u64)>,
     /// Consecutive failures have reached the maximum retry delay.
     stalled: bool,
     terminal: Option<crate::dbsp::view::ViewTerminalError>,

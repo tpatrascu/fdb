@@ -120,6 +120,16 @@ pub enum Error {
         active: u64,
         limit: u64,
     },
+    /// The files of the database may not grow any further, see
+    /// [`DbConfig::max_database_bytes`](crate::DbConfig::max_database_bytes). A transaction with
+    /// changes has to be rolled back. Deleting rows, `VACUUM` and `CHECKPOINT` make room.
+    ///
+    /// Both numbers are 0 in a session with a user.
+    DatabaseFull {
+        /// Bytes in the files, and bytes set aside for running transactions and a checkpoint.
+        used: u64,
+        limit: u64,
+    },
     SpillCorrupt {
         path: PathBuf,
         reason: String,
@@ -384,6 +394,11 @@ impl fmt::Display for Error {
             } => write!(
                 f,
                 "spill limit exceeded: requested {requested} bytes with {active} active (limit {limit})"
+            ),
+            Error::DatabaseFull { limit: 0, .. } => write!(f, "the database is full"),
+            Error::DatabaseFull { used, limit } => write!(
+                f,
+                "the database is full: {used} of {limit} bytes are in use or set aside; delete rows, then run VACUUM and CHECKPOINT"
             ),
             Error::SpillCorrupt { path, reason } => {
                 write!(f, "corrupt spill file '{}': {reason}", path.display())

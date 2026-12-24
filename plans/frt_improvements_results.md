@@ -4,7 +4,7 @@
 - **Specification** — [Improvements for FRT](../specs/frt_improvements.md)
 - **Plan** — [Phases F1–F12](frt_improvements_plan.md)
 
-**Current status.** F1 to F9 are implemented. Of F7, some checks are still open, see [section 11](#11-f7--memory-per-user). The target of 10 ms for F8 and F9 is not met reliably on the disk of the test computer, see [section 12](#12-f8--checkpoint-and-vacuum-in-steps) and [section 13](#13-f9--create-index-without-blocking). D2, D3, D4 and D5 are implemented as proposed and wait for confirmation.
+**Current status.** F1 to F10 are implemented. Of F7, some checks are still open, see [section 11](#11-f7--memory-per-user). The target of 10 ms for F8 and F9 is not met reliably on the disk of the test computer, see [section 12](#12-f8--checkpoint-and-vacuum-in-steps) and [section 13](#13-f9--create-index-without-blocking). D2, D3, D4 and D5 are implemented as proposed and wait for confirmation.
 
 ## 1. Progress
 
@@ -19,7 +19,7 @@
 | F7 — Memory per user | FI-6 | In progress, checks open | `89a066d` | [11](#11-f7--memory-per-user) |
 | F8 — Checkpoint and `VACUUM` in steps | FI-11 | Done, 10 ms not reliable | `f57e88f` | [12](#12-f8--checkpoint-and-vacuum-in-steps) |
 | F9 — `CREATE INDEX` without blocking | FI-11 | Done, 10 ms not reliable | `7a3d0ca`, `a6b8264` | [13](#13-f9--create-index-without-blocking) |
-| F10 — Size limit | FI-7 | Not started | | |
+| F10 — Size limit | FI-7 | Done | Not committed yet | [14](#14-f10--size-limit) |
 | F11 — Release checks | all | Not started | | |
 | F12 — Specification for crates | FI-13 | Not started | | |
 
@@ -50,7 +50,7 @@ The targets are from the specification. "Before" is what it measured at `7017bb2
 | FI-4 | Nothing is delivered to an app after its rights were revoked | Delivery goes on | Its reader ends, those of other apps go on |
 | FI-5 | Each kind of statement is tested against each set | No such setting | 6 kinds with all 64 sets, as text, prepared, in a batch and as a stream |
 | FI-6 | 100 small views of one user fit into 64 MiB | 4 views with default settings | 100 views with a reader each use 15 MiB |
-| FI-7 | A full database is usable again after deleting rows | No limit | |
+| FI-7 | A full database is usable again after deleting rows | No limit | Usable again, also after a restart and after a crash, in 6 cases ([14](#14-f10--size-limit)) |
 | FI-8 | Files `0600`, directories `0700` | `664`, `775` | `600`, `700` |
 | FI-9 | Change outside the window below 0.15 ms | 1.32 to 1.46 ms with `LIMIT 10` | 0.03 ms with every limit |
 | FI-10 | Slowest commit up to 5 ms, 1 view with 100,000 rows | 8 to 9 ms | 0.6 to 0.8 ms |
@@ -859,3 +859,130 @@ This section was written after the commit, from the code, its tests and new meas
 
 - **F10:** the log cannot shrink while an index is being built, so a build needs room for it within the limit.
 - **F11:** trace the slow commits, for F8 and F9 together.
+
+## 14. F10 — Size limit
+
+### Where it is
+
+| Step | Code |
+| --- | --- |
+| Counting, the reserve, and who may use how much of it | `DiskUsage`, `Limits` and `Reserve` in [`storage/usage.rs`](../src/storage/usage.rs) |
+| Setting and statistics | `DbConfig::max_database_bytes`, `DatabaseStats::size` |
+| Number of free pages, also after opening | `free_pages` in the meta page ([`page/meta.rs`](../src/page/meta.rs)), `AllocState` in [`storage/disk.rs`](../src/storage/disk.rs), `recover_free_list` in [`wal/recovery.rs`](../src/wal/recovery.rs) |
+| Room for a row and for its commit | `admit_row`, `reserve_deltas` and `DeltaSize` in [`db/txn.rs`](../src/db/txn.rs) |
+| Room for new pages, splits and compaction | `BufferPool::admit`, `admit_split` in [`btree/mod.rs`](../src/btree/mod.rs) |
+| Room for DDL | `admit_ddl` in [`db/catalog.rs`](../src/db/catalog.rs) |
+| `VACUUM` and `CHECKPOINT` in a full database | `vacuum_pages`, `keeps_log` in [`db/checkpoint.rs`](../src/db/checkpoint.rs) |
+| Freeing empty leaves of indexes | `free_empty_index_leaves` in [`index/mod.rs`](../src/index/mod.rs), record `IndexTreeUnlink` |
+| Giving back the last CDC segment | `seal_unneeded_active_segment_locked` in [`cdc/log.rs`](../src/cdc/log.rs), `gives_back_last` in [`cdc/view_log/writer.rs`](../src/cdc/view_log/writer.rs) |
+| Error for users without numbers | [`rights/errors.rs`](../src/rights/errors.rs) |
+| Tests | [`db/tests/size_limit.rs`](../src/db/tests/size_limit.rs), `a_vacuum_frees_the_empty_leaves_of_an_index`, `a_crash_loses_no_page_that_was_freed_before_the_build`, `a_full_database_stays_within_its_limit_under_concurrent_work` |
+| Documentation | [A full database](../docs/OPERATIONS.md#a-full-database), [Room in a limited database](../docs/TRANSACTIONS.md#room-in-a-limited-database) |
+
+**How it works.** Whatever makes a file grow first sets aside the most that it can need, and gives the rest back afterwards. A transaction does this for each row, also for what the row adds to the commit. So a commit never finds out halfway that there is no room.
+
+### Differences from the plan
+
+- **`VACUUM` now frees empty leaves of indexes.** F8 left them. New entries often have other keys, so the leaves stayed empty: in a database that was filled with indexed rows, 90 inserts fitted at first, then 68, then 54. Now it is 90 or 91 each time.
+- **There is no check before a statement.** Each row is checked before it is written, which is stricter.
+- **The reserve is a tenth of the limit, but at least 128 pages.** So the limit has to be at least 512 pages. The last 16 pages are only for checkpoints.
+- **Views and `DELETE` get only parts of the reserve.** A deleted row also goes to the CDC log, if a slot or a view needs it. In a first version, `DELETE` filled the reserve with that. The view then had no room to apply it, and the CDC log could never shrink.
+- **`CHECKPOINT` goes on if a view cannot be saved for lack of room.** Otherwise the log could not shrink either.
+- **A `REFRESH ASYNC` view does not fail** but waits for room, and so does the output of views for slots.
+- **A commit can still fail for one reason:** a `REFRESH SYNC` view needs temporary files and even the reserve is used up. It fails before anything is published.
+- **Undoing a transaction can stop early** if there is no room for the log. The rest is invisible, as after a crash, and `VACUUM` removes it.
+- **`GRANT` and the like go on working** in the reserve. They are small, and the host may need them.
+- **Two new log records and four bytes in the meta page.** All formats stay V1.
+
+### A defect that was found on the way
+
+After a crash during `CREATE INDEX`, recovery gives back the pages of the unfinished index. It lost those that the same log had already freed before the build took them. This was so before F10. Now the later of the two counts.
+
+### Checks
+
+| Check of the plan | Test |
+| --- | --- |
+| Rows, indexes, long texts, slots, versions of one row, each also after a restart and a crash | `a_database_full_of_…_becomes_usable_again`, and one for output of a view. Each fills the database three times and compares how much fits |
+| The files never exceed the limit | These and the random test add up the files at every write and sync of `data.pax` and `wal.log`. The concurrent test does it all the time |
+| Rolling back at the limit | `a_transaction_that_hits_the_limit_can_be_rolled_back` |
+| Statements of all kinds, with crashes | `random_statements_at_the_limit_change_all_or_nothing`, seeds 1 to 8 |
+| A commit has enough room | `a_commit_never_writes_more_than_was_set_aside_for_it`, seeds 1 to 24 |
+
+The limits in the tests are 4 to 64 MiB, so no disk was filled.
+
+**One row cannot fill a database with short versions,** because one page has to hold all of them. The write then fails with `PageVersionChainFull`. The test uses long texts, which are in other pages.
+
+### Measurements
+
+A temporary program, which is not in the repository, wrote rows with one index, `sync_on_commit: false`, release build with LTO off. Median and range of 7 runs each, in µs per row.
+
+| Work | Before F10 | Without a limit | With a limit |
+| --- | --- | --- | --- |
+| 100,000 inserts, each with its own commit | 8.8 (7.9 to 10.7) | 10.3 (8.1 to 13.0) | 9.7 (8.1 to 13.4) |
+| 300,000 inserts, 1,000 in a commit | 4.5 (4.4 to 5.4) | 5.0 (4.4 to 5.9) | 4.8 (4.5 to 5.8) |
+| 100,000 updates, each with its own commit | 13.8 (10.7 to 17.9) | 13.4 (11.1 to 17.8) | 12.8 (10.9 to 19.0) |
+
+The spread is larger than the differences, so a small cost cannot be ruled out.
+
+How often a write fitted into a database of 6 MiB, first and after making room the last time:
+
+| Filled with | First | Last |
+| --- | --- | --- |
+| Rows | 150 | 150 |
+| Index entries | 91 | 90 |
+| Long texts | 47 | 47 |
+| Versions of one row | 42 | 41 |
+| Changes for a slot | 65 | 64 |
+| Changes of a view | 61 | 56 to 63 |
+
+### Protections that were removed
+
+Each was switched off in a separate copy, and then these tests failed. With all of them on, the same copy passed.
+
+| Switched off | Test that fails |
+| --- | --- |
+| Rows ask for room | `a_database_can_be_opened_with_a_limit_that_it_exceeds` |
+| Room for the commit beforehand | `a_commit_never_writes_more_than_was_set_aside_for_it` |
+| Reserve for `DELETE` | `an_async_view_catches_up_after_there_is_room_again` and one more |
+| The later owner of a freed page counts in recovery | `a_crash_loses_no_page_that_was_freed_before_the_build` |
+| Looking for deleted files before refusing | `a_write_finds_the_room_that_deleted_files_have_left` |
+| Giving back the last CDC segment | `a_database_full_of_changes_for_a_slot_becomes_usable_again` and two more |
+| Reserve for views | `a_database_full_of_changes_of_a_view_becomes_usable_again` |
+| Freeing empty index leaves | `a_vacuum_frees_the_empty_leaves_of_an_index` and two more |
+| `VACUUM` runs a checkpoint and goes on | 8 tests |
+| Undoing may stop early | `a_transaction_ends_even_if_there_is_no_room_to_undo_it` |
+| Splits ask for room | `a_database_full_of_rows_becomes_usable_again` and two more |
+| Number of free pages after opening | `a_full_database_stays_within_its_limit_under_concurrent_work` |
+| Temporary files are refused | `random_statements_at_the_limit_change_all_or_nothing` |
+| Last pages only for checkpoints | `a_database_full_of_rows_becomes_usable_again` and others |
+| Giving back the last segment of the output of a view | `a_database_full_of_changes_of_a_view_becomes_usable_again` |
+| Link to the leaf before the freed ones | `a_vacuum_frees_the_empty_leaves_of_an_index` and others |
+| Limit for what `DELETE` adds to the CDC log | `deletes_leave_room_for_those_who_follow_them` |
+
+At first no test noticed four of them: the room for undoing, the later owner, looking for deleted files, and the limit for `DELETE`. The tests in these rows were added for that.
+
+### Runs
+
+| Run | Result |
+| --- | --- |
+| `cargo fmt --all -- --check` | Clean |
+| `cargo clippy --locked --all-targets` | One warning, the same as in F9 |
+| All debug test binaries, four at a time, while other builds ran | 1,748 passed, 9 ignored, 1 failed, see below |
+| `cargo test --locked --release --test concurrency_tests`, LTO off | 36 passed |
+| `a_full_database_stays_within_its_limit_under_concurrent_work` in it, alone, four at a time | 20 of 20 passed. About half of 1,000 statements were refused. At most 8,275,840 of 8,388,608 bytes |
+
+**One test is fragile on a busy computer:** `no_subscription_delivers_a_row_after_its_right_was_revoked` failed in two debug runs of all tests. It wants to see at least 11 changed rows, and saw 7 and 3. No wrong row was delivered. F10 is not the cause: in 14 runs each, side by side, it saw 11 to 64 rows without F10 and 13 to 47 with it, and all passed. The test was not changed.
+
+`pax-inspect verify` now also compares the number of free pages, but only if the log has nothing newer than the last checkpoint.
+
+### Remaining risks
+
+- **A large view may have to be dropped.** Saving a view writes its whole contents once more, and following a `DELETE` needs room too. If a view fills the database, there may not be enough. `DROP MATERIALIZED VIEW` always has room. `dropping_a_view_makes_room` checks that.
+- **A `DELETE` of very many rows does not fit into the reserve.** The rows have to be deleted in parts, with `CHECKPOINT` in between.
+- **Every transaction that wrote something takes 16 bytes in each checkpoint record, forever.** That was so before. With a small limit and very many commits, it uses up the room.
+- **The limit is for all users together.** One can use up the room of the others.
+
+### For the next phases
+
+- **F11:** the test above needs a lower threshold or more time, so that a busy computer does not make it fail.
+- **F12:** one database per app gives each app its own limit. In a shared one, the host has to count itself.

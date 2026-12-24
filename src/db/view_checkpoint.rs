@@ -200,6 +200,7 @@ impl ViewCheckpointer {
         _pass: &MutexGuard<'_, ()>,
         wanted: &[Arc<MaterializedView>],
     ) -> Result<()> {
+        let _reserve = Reserve::Views.enter();
         for v in wanted {
             stop::check()?;
             let _ = v.try_reclaim();
@@ -217,7 +218,7 @@ impl ViewCheckpointer {
             stop::check()?;
             let result = self.checkpoint_async(view);
             if let Err(err) = result {
-                first_error.get_or_insert(err);
+                keep_first(&mut first_error, err);
             }
         }
         // History that only the replaced checkpoints needed. A failure keeps it until the next
@@ -262,7 +263,7 @@ impl ViewCheckpointer {
                     }
                     Err(err) => {
                         failed.insert(view.view_id());
-                        first_error.get_or_insert(err);
+                        keep_first(&mut first_error, err);
                     }
                 }
             }
@@ -554,6 +555,17 @@ impl ViewCheckpointer {
         }
         self.stats.lock().unwrap().last_background_error = None;
         Ok(())
+    }
+}
+
+/// Keep the first error, unless it only says that the database is full. A checkpoint of the database
+/// goes on after that one.
+fn keep_first(first: &mut Option<Error>, err: Error) {
+    if first
+        .as_ref()
+        .is_none_or(|e| matches!(e, Error::DatabaseFull { .. }))
+    {
+        *first = Some(err);
     }
 }
 

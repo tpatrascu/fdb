@@ -573,6 +573,16 @@ pub fn recover(
                 }
                 pages
             }
+            WalRecord::FreePages { pages } => {
+                if frame.lsn > meta.lsn {
+                    for &page_id in pages {
+                        // They belong to no table.
+                        retired_pages.insert(page_id, (TableId(0), frame.lsn));
+                        max_page_id_seen = max_page_id_seen.max(page_id.0.saturating_add(1));
+                    }
+                }
+                continue;
+            }
             WalRecord::IndexBuildBegin {
                 table_id,
                 index_id,
@@ -611,6 +621,26 @@ pub fn recover(
                         });
                     }
                     index_root_changes.insert((*table_id, *index_id), (*new_root, frame.lsn));
+                }
+                pages
+            }
+            WalRecord::IndexTreeUnlink {
+                table_id,
+                index_id,
+                pages,
+                retired,
+            } => {
+                let trace = index_builds
+                    .entry(*index_id)
+                    .or_insert_with(|| IndexBuildTrace::new(*table_id));
+                for (page_id, _) in pages {
+                    trace.touch(*page_id, frame.lsn);
+                }
+                if frame.lsn > meta.lsn {
+                    for &page_id in retired {
+                        retired_pages.insert(page_id, (*table_id, frame.lsn));
+                        max_page_id_seen = max_page_id_seen.max(page_id.0.saturating_add(1));
+                    }
                 }
                 pages
             }
@@ -868,22 +898,25 @@ pub fn recover(
     //
     // That attribution has to be *complete*, or `recover_free_list` skips a page the build
     // really does own and strands it permanently. It is complete because an index page is only
-    // ever written by one of three record types, and all three are attributed above:
-    // `IndexTreeSplit` and `IndexInsert`/`IndexDelete` name their index directly, and a bare
-    // `PageImage` (a build root or a leaf compaction) is attributed from the owner stored in
-    // the image itself.
+    // ever written by the following record types, and all of them are attributed above:
+    // `IndexTreeSplit`, `IndexTreeUnlink`, `IndexInsert` and `IndexDelete` name their index, and a
+    // bare `PageImage` (a build root or a leaf compaction) is attributed from the owner stored
+    // in the image itself.
     for (index_id, trace) in index_builds {
         // A live index owns its pages; nothing else may retire them. A *dropped* index is not
         // skipped: its drop record retires only the pages the catalog knew about, so a build
         // that was abandoned before publication and whose table or index was later dropped
-        // still needs its own pages accounted for. Per-page `or_insert` keeps a drop record's
-        // retirement when both describe the same page.
+        // still needs its own pages accounted for. If a page was also retired by a record, the
+        // later of the two counts: a build may have taken a page that was freed before it.
         if surviving_indexes.contains(&index_id) {
             continue;
         }
         let table_id = trace.table_id;
         for (page_id, lsn) in trace.pages {
-            retired_pages.entry(page_id).or_insert((table_id, lsn));
+            let retired = retired_pages.entry(page_id).or_insert((table_id, lsn));
+            if retired.1 < lsn {
+                *retired = (table_id, lsn);
+            }
         }
     }
 
@@ -914,7 +947,7 @@ pub fn recover(
             retired_pages,
         )?;
     } else {
-        disk.set_alloc_state(final_next_page_id, meta.free_list_head);
+        disk.set_alloc_state(final_next_page_id, meta.free_list_head, meta.free_pages);
     }
     disk.sync()?;
 
@@ -1000,10 +1033,10 @@ fn recover_free_list(
         free_pages.push((page_id, free_lsn));
     }
     free_pages.sort_unstable_by_key(|&(page_id, _)| page_id);
+    let free_count = free_pages.len() as u32;
     let mut free_list_head = PageId::NONE;
     let mut rewrites = Vec::new();
-    let mut image = PageBuf::new(disk.page_size());
-    for (page_id, mut lsn) in free_pages {
+    for (page_id, lsn) in free_pages {
         let link_matches = disk.read_page(page_id).is_ok_and(|page| {
             PageHeader::read_from(&page, Some(page_id)).is_ok_and(|header| {
                 header.page_type == PageType::Free
@@ -1012,33 +1045,39 @@ fn recover_free_list(
             })
         });
         if !link_matches {
-            // A DropTable record already protects its retired pages, and an abandoned index
-            // build's retirement is recomputed from its (still intact) build records on every
-            // recovery, so both are idempotent without an extra redo source. A checkpointed
-            // free page has no such source if recovery tears while relinking it.
-            if !retired_pages.contains_key(&page_id) {
-                image.with_mut(|buf| init_free_page(buf, page_id, free_list_head, lsn));
-                lsn = wal.append(
-                    TxnId::NONE,
-                    WalRecord::PageImage {
-                        page_id,
-                        image: image.to_vec(),
-                    },
-                )?;
-            }
             rewrites.push((page_id, free_list_head, lsn));
         }
         free_list_head = page_id;
     }
 
     if !rewrites.is_empty() {
+        // A DropTable record already protects its retired pages, and an abandoned index
+        // build's retirement is recomputed from its (still intact) build records on every
+        // recovery, so both are idempotent without an extra redo source. A checkpointed
+        // free page has no such source if recovery tears while relinking it. One record names all
+        // of them. Their images would make the log larger than the database may be.
+        let pages: Vec<PageId> = rewrites
+            .iter()
+            .map(|&(page_id, ..)| page_id)
+            .filter(|page_id| !retired_pages.contains_key(page_id))
+            .collect();
+        let mut relinked = None;
+        if !pages.is_empty() {
+            relinked = Some(wal.append(TxnId::NONE, WalRecord::FreePages { pages })?);
+        }
         wal.flush_sync()?;
-        for (page_id, next, lsn) in rewrites {
+        let mut image = PageBuf::new(disk.page_size());
+        for (page_id, next, mut lsn) in rewrites {
+            if let Some(relinked) = relinked
+                && !retired_pages.contains_key(&page_id)
+            {
+                lsn = relinked;
+            }
             image.with_mut(|buf| init_free_page(buf, page_id, next, lsn));
             disk.write_page_prechecksummed(page_id, &image)?;
         }
     }
-    disk.set_alloc_state(next_page_id, free_list_head);
+    disk.set_alloc_state(next_page_id, free_list_head, free_count);
     Ok(())
 }
 

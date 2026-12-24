@@ -22,6 +22,7 @@ use crate::page::pax_leaf::{OverflowReader, OverflowWriter, PaxLeafMut};
 use crate::page::varlen::{overflow_page_capacity, read_overflow_page, write_overflow_page};
 use crate::page::{PageBuf, PageHeader, PageType, stamp_page_checksum};
 use crate::storage::disk::DiskManager;
+use crate::storage::usage::{Need, RECORD_BYTES, Room};
 use crate::types::{Lsn, PageId, TableId};
 use crate::wal::manager::WalManager;
 use crate::wal::record::WalRecord;
@@ -209,6 +210,20 @@ impl BufferPool {
         self.wal
             .as_ref()
             .map_or(Ok(Lsn::ZERO), |wal| wal.append_buffered(txn, make()))
+    }
+
+    /// Set aside room before some work adds up to `pages` pages and writes `images` page images and
+    /// `log` more bytes to the log. Fails if the database is full. `None` without a limit, and for
+    /// temporary tables, whose pages count on their own.
+    pub(crate) fn admit(&self, pages: usize, images: usize, log: u64) -> Result<Option<Room>> {
+        if self.wal.is_none() || !self.disk.is_limited() {
+            return Ok(None);
+        }
+        self.disk.admit(Need {
+            log: images as u64 * (self.page_size() as u64 + RECORD_BYTES) + log + RECORD_BYTES,
+            pages: pages as u64,
+            files: 0,
+        })
     }
 
     #[inline]
@@ -924,6 +939,7 @@ impl BufferPool {
     pub fn write_overflow_chain(&self, table_id: TableId, data: &[u8]) -> Result<PageId> {
         let cap = overflow_page_capacity(self.page_size());
         let chunks: Vec<&[u8]> = data.chunks(cap).collect();
+        let _room = self.admit(chunks.len(), chunks.len(), 0)?;
         let mut page_ids = Vec::with_capacity(chunks.len());
         for _ in 0..chunks.len() {
             match self.disk.allocate_page() {

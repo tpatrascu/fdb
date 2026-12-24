@@ -674,6 +674,7 @@ impl ViewStore {
             .join(format!("manifest.{}.tmp", capture.checkpoint_ts));
         // Only this store writes here, so a file of that name is what an earlier failure left.
         remove_regular_file(&tmp)?;
+        let _growth = spill.fd_pool().grow_view_file(bytes.len() as u64)?;
         let mut file = private_fs::create_new(&tmp)?;
         staged.0.push(tmp.clone());
         private_fs::keep_mode(&file, self.dir.join(MANIFEST_CURRENT))?;

@@ -29,6 +29,7 @@ impl Database {
 
     fn advance_event_time_of(&self, view: &Arc<MaterializedView>, micros: i64) -> Result<()> {
         {
+            let _reserve = may_use_reserve();
             let _checkpoint = self.checkpoint_gate.read().unwrap();
             let _commit = self.commit_ddl_gate.write().unwrap();
             let _persist = self.catalog_persist_lock.lock().unwrap();

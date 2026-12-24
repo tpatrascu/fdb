@@ -1,6 +1,7 @@
 use super::codec::{Buffer, Window};
 use super::*;
 use crate::private_fs;
+use crate::storage::usage::may_use_reserve;
 use crate::types::{read_u32, read_u64};
 
 const MAX_MANIFEST: usize = 64 * 1024 * 1024;
@@ -190,6 +191,9 @@ impl Binding {
         v.extend(crc32c(&v).to_le_bytes());
         let tmp = self.dir.join("manifest.tmp");
         reached(&self.dir, Step::ManifestWrite)?;
+        // It is small, and after an acknowledgement it makes room.
+        let _reserve = may_use_reserve();
+        let _growth = self.pool.grow_view_file(v.len() as u64)?;
         self.pool.with_permit(|| {
             let mut f = private_fs::create(&tmp)?;
             private_fs::keep_mode(&f, self.current())?;

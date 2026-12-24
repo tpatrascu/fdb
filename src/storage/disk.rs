@@ -4,19 +4,22 @@
 use std::fs::{File, OpenOptions};
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::error::{Error, Result};
 use crate::page::{
     PAGE_HEADER_SIZE, PageBuf, PageHeader, PageType, init_free_page, read_free_page_next,
     stamp_page_checksum, verify_page_checksum,
 };
+use crate::storage::usage::{DiskUsage, Need, Room};
 use crate::types::{Lsn, PageId, TableId};
 
 #[derive(Debug, Clone, Copy)]
 struct AllocState {
     next_page_id: u32,
     free_list_head: PageId,
+    /// The length of the free list.
+    free_pages: u32,
 }
 
 pub struct DiskManager {
@@ -25,6 +28,8 @@ pub struct DiskManager {
     spill: Option<std::sync::Arc<crate::exec::spill::SpillFile>>,
     page_size: usize,
     alloc: Mutex<AllocState>,
+    /// Learns how many pages there are. Set for `data.pax` of an open database.
+    usage: OnceLock<Arc<DiskUsage>>,
     #[cfg(test)]
     pub(crate) test_write_hook: Mutex<Option<IoHook>>,
     #[cfg(test)]
@@ -119,7 +124,9 @@ impl DiskManager {
                 alloc: Mutex::new(AllocState {
                     next_page_id,
                     free_list_head: PageId::NONE,
+                    free_pages: 0,
                 }),
+                usage: OnceLock::new(),
                 #[cfg(test)]
                 test_write_hook: Mutex::new(None),
                 #[cfg(test)]
@@ -144,7 +151,9 @@ impl DiskManager {
             alloc: Mutex::new(AllocState {
                 next_page_id: 2,
                 free_list_head: PageId::NONE,
+                free_pages: 0,
             }),
+            usage: OnceLock::new(),
             #[cfg(test)]
             test_write_hook: Mutex::new(None),
             #[cfg(test)]
@@ -167,7 +176,9 @@ impl DiskManager {
             alloc: Mutex::new(AllocState {
                 next_page_id,
                 free_list_head: PageId::NONE,
+                free_pages: 0,
             }),
+            usage: OnceLock::new(),
             #[cfg(test)]
             test_write_hook: Mutex::new(None),
             #[cfg(test)]
@@ -192,21 +203,50 @@ impl DiskManager {
         (u64::from(id.0) - if self.spill.is_some() { 2 } else { 0 }) * self.page_size as u64
     }
 
-    pub fn alloc_state(&self) -> (u32, PageId) {
+    /// The next new page, the first free page and the number of free pages.
+    pub fn alloc_state(&self) -> (u32, PageId, u32) {
         let guard = self.alloc.lock().unwrap();
-        (guard.next_page_id, guard.free_list_head)
+        (guard.next_page_id, guard.free_list_head, guard.free_pages)
     }
 
-    pub fn set_alloc_state(&self, next_page_id: u32, free_list_head: PageId) {
+    pub fn set_alloc_state(&self, next_page_id: u32, free_list_head: PageId, free_pages: u32) {
         let mut guard = self.alloc.lock().unwrap();
         guard.next_page_id = next_page_id;
         guard.free_list_head = free_list_head;
+        guard.free_pages = free_pages;
+        self.count(&guard);
+    }
+
+    /// Count `data.pax` as a file of a database.
+    pub(crate) fn count_in(&self, usage: &Arc<DiskUsage>) {
+        let _ = self.usage.set(Arc::clone(usage));
+        self.count(&self.alloc.lock().unwrap());
+    }
+
+    fn count(&self, alloc: &AllocState) {
+        if let Some(usage) = self.usage.get() {
+            usage.set_pages(alloc.next_page_id, alloc.free_pages);
+        }
+    }
+
+    /// Set aside room before a write to the database that adds pages or log records. `None` if
+    /// there is no limit. See [`DiskUsage::admit`].
+    pub(crate) fn admit(&self, need: Need) -> Result<Option<Room>> {
+        match self.usage.get() {
+            Some(usage) => usage.admit(need),
+            None => Ok(None),
+        }
+    }
+
+    pub(crate) fn is_limited(&self) -> bool {
+        self.usage.get().is_some_and(|usage| usage.is_limited())
     }
 
     pub fn ensure_next_page_id_at_least(&self, min_next: u32) {
         let mut guard = self.alloc.lock().unwrap();
         if guard.next_page_id < min_next {
             guard.next_page_id = min_next;
+            self.count(&guard);
         }
     }
 
@@ -296,14 +336,22 @@ impl DiskManager {
                 if next != recycled {
                     guard.free_list_head = next;
                 }
+                guard.free_pages = match guard.free_list_head {
+                    PageId::NONE => 0,
+                    _ => guard.free_pages.saturating_sub(1),
+                };
+                self.count(&guard);
                 return Ok(recycled);
             }
+            // The rest of the list cannot be reached.
+            guard.free_pages = 0;
         }
         let pid = PageId(guard.next_page_id);
         if let Some(spill) = &self.spill {
             spill.try_reserve_spill_bytes(self.page_size as u64)?;
         }
         guard.next_page_id += 1;
+        self.count(&guard);
         Ok(pid)
     }
 
@@ -318,6 +366,8 @@ impl DiskManager {
         buf.with_mut(|b| init_free_page(b, page_id, next, lsn));
         self.write_page_prechecksummed(page_id, &buf)?;
         guard.free_list_head = page_id;
+        guard.free_pages += 1;
+        self.count(&guard);
         Ok(())
     }
 

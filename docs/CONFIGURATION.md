@@ -60,6 +60,7 @@ Re-exported at the crate root as `fdb::DbConfig` ([`lib.rs`](../src/lib.rs)).
 | `group_commit` | `GroupCommitConfig` | `GroupCommitConfig::default()` | See [`GroupCommitConfig`](#groupcommitconfig-wal-sync-batching). | **Per-open**. |
 | `exec` | `ExecutionConfig` | `ExecutionConfig::default()` | Validated via `ExecutionConfig::validate()`. See [`ExecutionConfig`](#executionconfig-vectorized-execution-and-spilling). | **Per-open**. |
 | `ingest` | `IngestConfig` | `IngestConfig::default()` | `max_rows_per_txn` (default `8_388_608`, `0` = unlimited) limits one [`OwnedTransaction::apply_zset`](RUST_API.md#applying-z-set-deltas-ingestmodrs) call, counted as the sum of absolute weights after folding. A larger delta fails with `Error::IngestRejected` before any write. No validation error. | **Per-open**. |
+| `max_database_bytes` | `Option<u64>` | `None` (unlimited) | At least 512 pages (4 MiB with 8 KiB pages, 16 MiB with 32 KiB pages). Otherwise `Error::InvalidConfig`. Limits all files of the database together, also the temporary ones. A write that does not fit fails with `Error::DatabaseFull`. See [A full database](OPERATIONS.md#a-full-database). | **Per-open**. |
 
 ### Tuning Notes for `DbConfig`
 
@@ -323,6 +324,8 @@ fn build_custom_config(spill_root: PathBuf) -> DbConfig {
             in_memory_view_default_limit_bytes: 32 * 1024 * 1024,
             in_memory_view_default_limit_step_ms: 100,
         },
+        max_database_bytes: Some(64 * 1024 * 1024 * 1024), // All files together
+        ..DbConfig::default()
     }
 }
 

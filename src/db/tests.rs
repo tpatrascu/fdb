@@ -8,6 +8,7 @@ mod index_build;
 mod ingest_streams;
 mod maintenance;
 mod rights;
+mod size_limit;
 mod subscriptions;
 mod unsynced_commits;
 mod view_checkpoint;

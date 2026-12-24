@@ -272,6 +272,7 @@ pub use sql::{
     ViewReader, ViewRows,
 };
 pub use storage::buffer_pool::{BufferPoolStats, FetchHint};
+pub use storage::usage::DatabaseSize;
 pub use types::{
     ColumnDef, DataType, DatabaseId, IndexDef, IndexId, Lsn, MAX_ARRAY_ELEMENTS, MAX_LIST_DEPTH,
     OrdValue, PageId, Row, RowId, RowTuple, ScalarType, SubscriptionId, TableId, TableSchema,

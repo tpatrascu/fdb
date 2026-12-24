@@ -43,6 +43,7 @@ use crate::page::pax_leaf::{
 use crate::page::varlen::{VarKind, overflow_threshold, read_overflow_page};
 use crate::page::{PageBuf, PageHeader, PageType, stamp_page_checksum};
 use crate::storage::buffer_pool::{BufferPool, PageWriteGuard};
+use crate::storage::usage::Room;
 use crate::types::{
     Lsn, PageId, Row, RowId, SubscriptionId, TableId, TableSchema, TxnId, UserId, Value,
 };
@@ -260,7 +261,8 @@ pub struct VacuumStats {
     pub slots_reclaimed: usize,
     pub pages_compacted: usize,
     pub overflow_chains_freed: usize,
-    /// Pages of the table's tree that were empty and can be used again, for any table or index.
+    /// Pages of the table and its indexes that were empty and can be used again, for any table or
+    /// index.
     pub pages_freed: usize,
     pub index_entries_reclaimed: usize,
     pub pages_hinted: usize,
@@ -875,6 +877,7 @@ fn publish_leaf_image(
     // Ascending and unique is the record encoding's contract.
     retired.sort_unstable();
     retired.dedup();
+    let _room = bp.admit(0, 1, page_list_bytes(&retired))?;
     let lsn = bp.append_wal_buffered(TxnId::NONE, || WalRecord::LeafCompaction {
         table_id,
         page_id,
@@ -897,6 +900,11 @@ fn publish_leaf_image(
         bp.free_pages(&retired, lsn)?;
     }
     Ok(lsn)
+}
+
+/// At most what a list of pages needs in the log.
+pub(crate) fn page_list_bytes(pages: &[PageId]) -> u64 {
+    4 * pages.len() as u64
 }
 
 fn row_has_overflow(page_size: usize, schema: &TableSchema, values: &[Value]) -> bool {
@@ -1163,6 +1171,7 @@ fn insert_row_under_smo_write(
         }
 
         // Step 2: Leaf is still full after vacuum/compaction -> split the PAX leaf page!
+        let _room = admit_split(bp, path.len())?;
         let mut allocations = bp.disk().split_pages();
         let right_page_id = allocations.allocate()?;
         // The hint sweeper does not take the SMO lock. Keep these leaf latches from snapshot
@@ -1241,6 +1250,12 @@ fn insert_row_under_smo_write(
     Err(Error::PageFull {
         page_id: table.root_page(),
     })
+}
+
+/// Room for splitting a leaf with `levels` internal pages above it: a new page on each level and a
+/// new root, and in the log all of them, those that they split from, and the next leaf.
+pub(crate) fn admit_split(bp: &BufferPool, levels: usize) -> Result<Option<Room>> {
+    bp.admit(levels + 2, 2 * levels + 4, 0)
 }
 
 /// Stage the routing changes for the split before writing any of them to the WAL.
@@ -1651,6 +1666,7 @@ pub(crate) fn vacuum_leaves(
         return Ok(());
     };
     let before = *stats;
+    let progress_before = progress.clone();
     let mut unlinked = Unlinked::default();
     let result = {
         let _smo = table.smo_lock.write().unwrap();
@@ -1662,7 +1678,11 @@ pub(crate) fn vacuum_leaves(
         let mut empty = Vec::new();
         for cleaned in 1.. {
             stop::check()?;
-            let guard = vacuum_leaf(bp, txn_mgr, table, &schema, gc_horizon, cur, stats)?;
+            let guard = match vacuum_leaf(bp, txn_mgr, table, &schema, gc_horizon, cur, stats) {
+                // Unlink those before it. The next batch begins with this one.
+                Err(Error::DatabaseFull { .. }) if cleaned > 1 => break,
+                result => result?,
+            };
             let leaf = PaxLeafRef::new(&guard)?;
             progress.leaves += 1;
             progress.live_rows += leaf.estimated_live_rows() as u64;
@@ -1696,6 +1716,10 @@ pub(crate) fn vacuum_leaves(
         bp.free_pages(&unlinked.pages, unlinked.lsn)?;
         stats.pages_freed += unlinked.pages.len();
         progress.leaves -= unlinked.leaves;
+    }
+    if matches!(result, Err(Error::DatabaseFull { .. })) {
+        // Come back for the empty leaves that are still linked. The others are clean now.
+        *progress = progress_before;
     }
     result?;
 
@@ -1947,6 +1971,7 @@ fn unlink_run(
     pages.extend([(left_id, left), (right_id, right)]);
 
     retired.sort_unstable();
+    let _room = bp.admit(0, pages.len(), page_list_bytes(&retired))?;
     // Buffered, so that an error means that the record is not in the log, see
     // `publish_compacted_leaf`.
     let lsn = bp.append_wal_buffered(TxnId::NONE, || WalRecord::TreeUnlink {

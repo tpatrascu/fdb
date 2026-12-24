@@ -4846,3 +4846,199 @@ fn indexes_are_built_under_writers_vacuum_and_checkpoints() {
     assert!(output.status.success(), "{output:?}");
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+/// Writers, readers, `VACUUM`, `CHECKPOINT` and DDL in a database that is full most of the time. Only
+/// statements that need room are refused, the files never exceed the limit, and in the end there is
+/// room again.
+#[test]
+fn a_full_database_stays_within_its_limit_under_concurrent_work() {
+    use fdb::{Error, SqlResult, SqlSession};
+    use std::sync::atomic::AtomicU64;
+    use std::time::Duration;
+    use support::Rng;
+    const LIMIT: u64 = 8 << 20;
+    const WRITERS: u64 = 4;
+    const STEPS: usize = 250;
+
+    /// Also counts a writer that panics.
+    struct Done<'a>(&'a AtomicUsize);
+    impl Drop for Done<'_> {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, Ordering::Release);
+        }
+    }
+
+    fn bytes_below(dir: &std::path::Path) -> u64 {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return 0;
+        };
+        // A file may be gone by now.
+        (entries.filter_map(|e| Some((e.as_ref().ok()?.path(), e.as_ref().ok()?.metadata().ok()?))))
+            .map(|(path, meta)| {
+                if meta.is_dir() {
+                    bytes_below(&path)
+                } else {
+                    meta.len()
+                }
+            })
+            .sum()
+    }
+
+    let dir = test_dir("size_limit");
+    let config = || DbConfig {
+        page_size: 8192,
+        sync_on_commit: false,
+        max_database_bytes: Some(LIMIT),
+        ..DbConfig::default()
+    };
+    let db = Arc::new(Database::open(&dir, config()).unwrap());
+    let mut sql = SqlSession::new(Arc::clone(&db));
+    for w in 0..WRITERS {
+        sql.execute(&format!("CREATE TABLE t{w} (k BIGINT NOT NULL, v VARCHAR)"))
+            .unwrap();
+        sql.execute(&format!("CREATE INDEX t{w}_v ON t{w} (v)"))
+            .unwrap();
+    }
+    let watched = [db.table_id("t0").unwrap()];
+    db.create_cdc_slot(
+        "s",
+        db.latest_commit_ts(),
+        fdb::CdcSubscription::tables(watched),
+    )
+    .unwrap();
+    // Its index comes and goes. A plan of the writers must not depend on that.
+    sql.execute("CREATE TABLE x (k BIGINT NOT NULL, v VARCHAR)")
+        .unwrap();
+    let rows: Vec<_> = (0..1000).map(|k| format!("({k}, 'some text')")).collect();
+    sql.execute(&format!("INSERT INTO x VALUES {}", rows.join(", ")))
+        .unwrap();
+    let writing = AtomicUsize::new(WRITERS as usize);
+    let (refused, done) = (AtomicUsize::new(0), AtomicUsize::new(0));
+    let most = AtomicU64::new(0);
+    let full = |result: fdb::Result<SqlResult>, sql: &str| match result {
+        Ok(_) => false,
+        Err(Error::DatabaseFull { .. }) => true,
+        Err(err) => panic!("{sql}: {err}"),
+    };
+    let expected: Vec<i64> = thread::scope(|scope| {
+        let (db, writing, dir, most) = (&db, &writing, &dir, &most);
+        let (refused, done, full) = (&refused, &done, &full);
+        let writers: Vec<_> = (0..WRITERS)
+            .map(|w| {
+                scope.spawn(move || {
+                    let _done = Done(writing);
+                    let mut rng = Rng(w + 1);
+                    let mut sql = SqlSession::new(Arc::clone(db));
+                    let (mut next, mut first) = (0, 0);
+                    for step in 0..STEPS {
+                        let v = format!("{:0200}", rng.below(1_000_000));
+                        let rows = 1 + rng.below(100) as i64;
+                        let (statement, deletes) = if rng.below(5) == 0 {
+                            let to = first + (next - first) / 2;
+                            (format!("DELETE FROM t{w} WHERE k < {to}"), Some(to))
+                        } else {
+                            let rows: Vec<_> = (next..next + rows)
+                                .map(|k| format!("({k}, '{v}')"))
+                                .collect();
+                            (format!("INSERT INTO t{w} VALUES {}", rows.join(", ")), None)
+                        };
+                        if full(sql.execute(&statement), &statement) {
+                            refused.fetch_add(1, Ordering::Relaxed);
+                            thread::sleep(Duration::from_millis(5));
+                        } else {
+                            done.fetch_add(1, Ordering::Relaxed);
+                            match deletes {
+                                Some(to) => first = to,
+                                None => next += rows,
+                            }
+                        }
+                        if step % 25 == 0 {
+                            let found = query(&mut sql, &format!("SELECT COUNT(*) FROM t{w}"));
+                            assert_eq!(found, [[Value::Int64(next - first)]]);
+                        }
+                    }
+                    next - first
+                })
+            })
+            .collect();
+        scope.spawn(move || {
+            let mut sql = SqlSession::new(Arc::clone(db));
+            while writing.load(Ordering::Acquire) > 0 {
+                for statement in ["VACUUM", "CHECKPOINT"] {
+                    // Others take the room that it needs for the log.
+                    full(sql.execute(statement), statement);
+                    thread::sleep(Duration::from_millis(10));
+                }
+            }
+        });
+        scope.spawn(move || {
+            while writing.load(Ordering::Acquire) > 0 {
+                let mut reader = db.open_cdc_slot("s").unwrap();
+                while reader.next_event().unwrap().is_some() {}
+                reader.ack(reader.position()).unwrap();
+                thread::sleep(Duration::from_millis(20));
+            }
+        });
+        scope.spawn(move || {
+            let mut sql = SqlSession::new(Arc::clone(db));
+            while writing.load(Ordering::Acquire) > 0 {
+                let create = "CREATE INDEX extra ON x (k, v)";
+                if !full(sql.execute(create), create) {
+                    // It waits for no transaction, and others may have used up the log's room.
+                    while let Err(err) = sql.execute("DROP INDEX extra") {
+                        let later = matches!(
+                            err,
+                            Error::TransactionsActive(_) | Error::DatabaseFull { .. }
+                        );
+                        assert!(later, "{err}");
+                        thread::yield_now();
+                    }
+                }
+            }
+        });
+        scope.spawn(move || {
+            while writing.load(Ordering::Acquire) > 0 {
+                // Something may shrink and something else grow while this looks at one file after
+                // the other. It cannot happen every time.
+                let seen = (0..5).map(|_| bytes_below(dir)).min().unwrap();
+                most.fetch_max(seen, Ordering::Relaxed);
+                assert!(db.stats().size.total_bytes() <= LIMIT);
+                thread::sleep(Duration::from_millis(1));
+            }
+        });
+        writers.into_iter().map(|w| w.join().unwrap()).collect()
+    });
+    let (refused, done, most) = (refused.into_inner(), done.into_inner(), most.into_inner());
+    println!("{done} statements done, {refused} refused, at most {most} bytes");
+    assert!(refused > 20 && done > 200);
+    assert!(most > LIMIT / 2 && most <= LIMIT, "{most}");
+
+    drop(sql);
+    drop(db);
+    let db = Arc::new(Database::open(&dir, config()).unwrap());
+    let mut sql = SqlSession::new(Arc::clone(&db));
+    for (w, rows) in expected.into_iter().enumerate() {
+        let found = query(&mut sql, &format!("SELECT COUNT(*) FROM t{w}"));
+        assert_eq!(found, [[Value::Int64(rows)]]);
+    }
+    db.drop_cdc_slot("s", db.list_cdc_slots()[0].generation)
+        .unwrap();
+    for w in 0..WRITERS {
+        for statement in [&format!("DELETE FROM t{w}"), "VACUUM", "CHECKPOINT"] {
+            sql.execute(statement).unwrap();
+        }
+    }
+    let size = db.stats().size;
+    assert!(
+        size.data_bytes - size.free_data_bytes < 50 * 8192,
+        "{size:?}"
+    );
+    drop(sql);
+    drop(db);
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_pax-inspect"))
+        .args([dir.as_os_str(), "verify".as_ref()])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    std::fs::remove_dir_all(dir).unwrap();
+}

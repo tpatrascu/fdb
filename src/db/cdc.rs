@@ -146,6 +146,8 @@ impl Database {
         mutate: impl FnOnce(&mut CdcConfig, &CatalogState) -> Result<()>,
     ) -> Result<CdcConfig> {
         let (new_config, reconcile_res) = {
+            // It can shorten what is retained.
+            let _reserve = may_use_reserve();
             let _checkpoint = self.checkpoint_gate.read().unwrap();
             let _commit_order = self.commit_ddl_gate.write().unwrap();
             let _persist = self.catalog_persist_lock.lock().unwrap();
@@ -513,7 +515,7 @@ impl Database {
     }
 
     /// Queue a serialized catalog image (and optional `LogicalDdl` record) without auto-spilling
-    /// the WAL.
+    /// the WAL. The caller has [admitted](Database::admit_ddl) both.
     pub(super) fn log_catalog_image_with_ddl(
         &self,
         buf: &PageBuf,

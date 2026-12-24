@@ -14,13 +14,14 @@ use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::error::Result;
 use crate::exec::AtomicExecutionStats;
 use crate::exec::spill::memory::MemoryManager;
 use crate::exec::spill::run_file::RunFdPool;
 use crate::private_fs;
+use crate::storage::usage::DiskUsage;
 
 const LOCK_NAME: &str = ".fdb-spill.lock";
 
@@ -40,7 +41,8 @@ impl SpillFile {
     /// Reserve growth before issuing I/O. The namespace lives as long as its last file.
     pub(crate) fn try_reserve_spill_bytes(&self, requested: u64) -> Result<()> {
         let limit = self.directory.limit.unwrap_or(u64::MAX);
-        self.directory
+        let directory = &self.directory;
+        directory
             .active_bytes
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |active| {
                 active.checked_add(requested).filter(|n| *n <= limit)
@@ -50,6 +52,14 @@ impl SpillFile {
                 active,
                 limit,
             })?;
+        if let Some(usage) = directory.usage.get()
+            && let Err(full) = usage.grow_temporary(requested)
+        {
+            directory
+                .active_bytes
+                .fetch_sub(requested, Ordering::Relaxed);
+            return Err(full);
+        }
         self.tracked_bytes.fetch_add(requested, Ordering::Relaxed);
         Ok(())
     }
@@ -63,9 +73,13 @@ impl SpillFile {
 impl Drop for SpillFile {
     fn drop(&mut self) {
         let _ = fs::remove_file(&self.path);
+        let bytes = *self.tracked_bytes.get_mut();
         self.directory
             .active_bytes
-            .fetch_sub(*self.tracked_bytes.get_mut(), Ordering::Relaxed);
+            .fetch_sub(bytes, Ordering::Relaxed);
+        if let Some(usage) = self.directory.usage.get() {
+            usage.temporary_shrank(bytes);
+        }
         self.directory.active_files.fetch_sub(1, Ordering::Relaxed);
     }
 }
@@ -80,6 +94,8 @@ struct SpillDirectory {
     active_files: AtomicUsize,
     active_bytes: AtomicU64,
     limit: Option<u64>,
+    /// Set once, before the first file, if the files count for the size of a database.
+    usage: OnceLock<Arc<DiskUsage>>,
     #[cfg(test)]
     ephemeral: bool,
 }
@@ -95,6 +111,7 @@ impl SpillDirectory {
             active_files: AtomicUsize::new(0),
             active_bytes: AtomicU64::new(0),
             limit: None,
+            usage: OnceLock::new(),
             #[cfg(test)]
             ephemeral: false,
         }
@@ -223,6 +240,12 @@ impl SpillManager {
         directory.limit = limit;
         directory.repair_legacy_permissions = true;
         Self::open_namespace(directory, Arc::new(RunFdPool::default()))
+    }
+
+    /// Count all files that are written from now on as those of a database.
+    pub(crate) fn count_in(&self, usage: &Arc<DiskUsage>) {
+        let _ = self.directory.usage.set(Arc::clone(usage));
+        self.fd_pool.count_in(usage);
     }
 
     fn open_namespace(directory: SpillDirectory, fd_pool: Arc<RunFdPool>) -> Result<Self> {

@@ -10,6 +10,7 @@
 | Look up every `DbConfig` and sub-config field, default, and validation rule | [Configuration reference](CONFIGURATION.md) |
 | Handle or retry a specific `fdb::Error` variant | [Error reference](ERRORS.md) |
 | Configure, inspect (`pax-inspect`), tune, back up, or troubleshoot a database | [Operations guide](OPERATIONS.md) |
+| Limit the size of a database, or make room in a full one | [A full database](OPERATIONS.md#a-full-database) |
 
 ## Streaming & Incremental Views
 

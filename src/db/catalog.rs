@@ -111,6 +111,9 @@ impl Database {
             None,
         )?;
 
+        // The engine needs its own tables also if the database is full.
+        let _reserve = table_id.is_system().then(may_use_reserve);
+        let _room = self.admit_ddl(1, 0)?;
         let root_page_id = init_empty_table_root(&self.bp, &schema, self.config.avg_varlen_budget)?;
         let handle = Arc::new(TableHandle::new(
             schema.clone(),
@@ -325,6 +328,7 @@ impl Database {
             subscriptions.as_deref(),
         )?;
 
+        let _room = self.admit_ddl(1 + index_defs.len(), 0)?;
         let root_page_id = init_empty_table_root(&self.bp, &schema, self.config.avg_varlen_budget)?;
         let handle = Arc::new(TableHandle::new(
             schema.clone(),
@@ -407,6 +411,7 @@ impl Database {
 
     /// Drop the index only if it still is `expected`. Otherwise it is missing.
     pub(crate) fn drop_index_if(&self, name: &str, expected: Option<IndexId>) -> Result<()> {
+        let _reserve = may_use_reserve();
         let (_checkpoint, _commit_order) = self.ddl_after_seeds();
         let _persist = self.catalog_persist_lock.lock().unwrap();
         if self.txn_mgr.has_active_txns() {
@@ -435,6 +440,7 @@ impl Database {
         let table_id = handle.table_id();
         let pages = collect_index_pages(&self.bp, &handle)?;
         let catalog_page = self.catalog_page(Some(index_id))?;
+        let _room = self.admit_ddl(0, page_list_bytes(&pages))?;
         let lsn = self.bp.free_pages_with_wal(&pages, || {
             {
                 let mut cat = self.catalog.write().unwrap();
@@ -539,6 +545,7 @@ impl Database {
             format!("alter table '{}'", handle.schema.read().unwrap().name)
         })?;
         let subscriptions = self.subscriptions_after(caller, table_id)?;
+        let _room = self.admit_ddl(0, 0)?;
         let (new_version, updated_schema, added_col) = {
             let mut schema = handle.schema.write().unwrap();
             if !col.nullable && col.default.is_none() {
@@ -650,6 +657,7 @@ impl Database {
                     old_name: old_name.clone(),
                     new_name: new_name.clone(),
                 });
+        let _room = self.admit_ddl(0, 0)?;
         let (lsn, pending) = self.log_catalog_image_with_ddl(&image, ddl)?;
         {
             let mut catalog = self.catalog.write().unwrap();
@@ -786,6 +794,7 @@ impl Database {
         caller: DdlCaller<'_>,
         expected: Option<TableId>,
     ) -> Result<()> {
+        let _reserve = may_use_reserve();
         // Exclude transaction admission, commits and abort cleanup, as well as
         // standalone scans and maintenance, through physical reclamation.
         let (_checkpoint, _commit_order) = self.ddl_after_seeds();
@@ -827,6 +836,7 @@ impl Database {
             subscriptions: subscriptions.as_deref(),
             ..CatalogChange::default()
         })?;
+        let _room = self.admit_ddl(0, page_list_bytes(&pages))?;
         let emit_ddl = self.cdc.recording_policy().includes(table_id);
         let mut pending_ddl: Option<PendingDdlFrame<'_>> = None;
         let mut updated_cdc_cfg: Option<CdcConfig> = None;
@@ -1014,6 +1024,7 @@ impl Database {
     /// watched by CDC or a materialized view before the DDL locks were acquired, or if one of its
     /// indexes is being built.
     pub(super) fn truncate_unwatched_table(&self, name: &str, table_id: TableId) -> Result<bool> {
+        let _reserve = may_use_reserve();
         let (_checkpoint, _commit_order) = self.ddl_after_seeds();
         let _persist = self.catalog_persist_lock.lock().unwrap();
         if self.cdc.recording_policy().includes(table_id)
@@ -1044,6 +1055,7 @@ impl Database {
         old_pages.dedup();
 
         // Stage fresh empty roots for the table and all its secondary/PK/unique indexes.
+        let _room = self.admit_ddl(1 + index_handles.len(), page_list_bytes(&old_pages))?;
         let new_root = init_empty_table_root(&self.bp, &schema, handle.avg_varlen_budget)?;
         let new_table_handle = Arc::new(TableHandle::new(
             schema,
@@ -1148,6 +1160,20 @@ impl Database {
             .collect()
     }
 
+    /// Set aside room for a DDL statement that adds `pages` pages and writes `log` bytes to the log
+    /// besides them, the catalog and the event for the CDC log.
+    fn admit_ddl(&self, pages: usize, log: u64) -> Result<Option<Room>> {
+        let page = self.config.page_size as u64 + RECORD_BYTES;
+        self.disk.admit(Need {
+            log: (pages as u64 + 3) * page + log,
+            pages: pages as u64,
+            files: match self.cdc.should_record() {
+                true => page,
+                false => 0,
+            },
+        })
+    }
+
     pub(super) fn persist_catalog(&self) -> Result<()> {
         let _guard = self.catalog_persist_lock.lock().unwrap();
         self.persist_catalog_locked()?;
@@ -1212,7 +1238,8 @@ impl Database {
     /// recovery will install it, so a later `install_catalog_page` / `flush_up_to` error leaves
     /// the outcome uncertain: the publication must be kept and the error surfaced.
     fn persist_catalog_image_locked(&self, buf: PageBuf) -> Result<Lsn> {
-        let lsn = self.log_catalog_image(&buf)?;
+        // A row write or a checkpoint has admitted it with the rest that it logs.
+        let lsn = self.view_dropper.writer.log_admitted(&buf)?;
         self.install_logged_catalog_image(buf, lsn)?;
         Ok(lsn)
     }

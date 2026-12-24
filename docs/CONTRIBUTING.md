@@ -139,7 +139,7 @@ Two integration test files carry the `zz_` prefix so they sort last in directory
 
 ## Unit test locations under `src/`
 
-Small unit test modules sit in an inline `#[cfg(test)] mod tests` block at the bottom of their file. Large ones live in a sibling `tests.rs`, so production modules stay readable. [src/db/tests/adversarial.rs](../src/db/tests/adversarial.rs) holds the failure cases that need internal hooks: publication at a full memory limit, a failed spine write before the WAL, vacuum ahead of a lagging async view, and commits reordered during an active spill.
+Small unit test modules sit in an inline `#[cfg(test)] mod tests` block at the bottom of their file. Large ones live in a sibling `tests.rs`, so production modules stay readable. [src/db/tests/adversarial.rs](../src/db/tests/adversarial.rs) holds the failure cases that need internal hooks: publication at a full memory limit, a failed spine write before the WAL, vacuum ahead of a lagging async view, and commits reordered during an active spill. [src/db/tests/size_limit.rs](../src/db/tests/size_limit.rs) fills databases with a small `max_database_bytes`, and adds up the real sizes of their files at every write.
 
 `#[cfg(test)]` fault-injection hooks live in [src/storage/disk.rs](../src/storage/disk.rs), [src/storage/buffer_pool.rs](../src/storage/buffer_pool.rs), [src/wal/manager.rs](../src/wal/manager.rs) and [src/btree/mod.rs](../src/btree/mod.rs).
 

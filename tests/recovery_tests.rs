@@ -854,9 +854,7 @@ fn interrupted_free_list_relink_replays_from_wal() {
     assert!(torn_tail.is_none());
     assert!(frames.iter().any(|frame| matches!(
         &frame.record,
-        fdb::wal::record::WalRecord::PageImage { page_id: fdb::PageId(3), image }
-            if fdb::page::PageHeader::read_from(image, Some(fdb::PageId(3)))
-                .is_ok_and(|header| header.page_type == fdb::page::PageType::Free)
+        fdb::wal::record::WalRecord::FreePages { pages } if pages.contains(&fdb::PageId(3))
     )));
     for name in ["reused_first", "reused_second"] {
         recovered.create_table(name, schema.clone()).unwrap();

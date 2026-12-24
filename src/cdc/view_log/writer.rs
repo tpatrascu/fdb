@@ -1,6 +1,7 @@
 use super::codec::Sink;
 use super::*;
 use crate::cdc::CdcConfig;
+use crate::storage::usage::{Reserve, UNNEEDED_SEGMENT_BYTES};
 
 /// Commits a queue can hold, whatever their size.
 pub(crate) const RING: usize = 256;
@@ -95,6 +96,7 @@ impl Epoch {
                 last_wall_time_ms,
                 attempts: 0,
                 failure: None,
+                database_full: None,
                 stalled: false,
                 terminal: None,
                 ended: false,
@@ -132,7 +134,13 @@ impl Epoch {
         self.poke();
     }
 
+    /// If the size of the database is limited, also the last segment can go once all slots have it.
+    fn gives_back_last(&self, seg: &Segment) -> bool {
+        self.binding.pool.is_limited() && seg.bytes >= UNNEEDED_SEGMENT_BYTES
+    }
+
     fn has_reclaimable_segment(
+        &self,
         m: &Manifest,
         pin: u64,
         retention: &CdcEffectiveRetention,
@@ -146,7 +154,8 @@ impl Epoch {
         let max_ms = retention.max_retention_secs.saturating_mul(1000);
         let age_ms = now_ms.saturating_sub(seg0.max_wall_time_ms);
         let age_expired = retention.max_retention_secs > 0 && age_ms >= max_ms;
-        let acked_reclaimable = seg0.last <= pin && m.segments.len() >= 2 && age_ms >= min_ms;
+        let replaced = m.segments.len() >= 2 || self.gives_back_last(seg0);
+        let acked_reclaimable = seg0.last <= pin && replaced && age_ms >= min_ms;
         m.bytes() > cap || age_expired || acked_reclaimable
     }
 
@@ -317,6 +326,9 @@ impl Epoch {
             if let Some((attempt, reason)) = &st.failure
                 && *attempt > before
             {
+                if let Some((used, limit)) = st.database_full {
+                    break Err(Error::DatabaseFull { used, limit });
+                }
                 break Err(Error::CdcRepairRequired {
                     at_commit_ts: st.current.durable + 1,
                     reason: reason.clone(),
@@ -406,7 +418,8 @@ impl Epoch {
             let age_ms = now_ms.saturating_sub(seg.max_wall_time_ms);
             let age_expired = st.retention.max_retention_secs > 0 && age_ms >= max_ms;
             let byte_exceeded = retained > cap;
-            let acknowledged = seg.last <= pin && i + 1 < m.segments.len() && age_ms >= min_ms;
+            let replaced = i + 1 < m.segments.len() || self.gives_back_last(seg);
+            let acknowledged = seg.last <= pin && replaced && age_ms >= min_ms;
             if !age_expired && !byte_exceeded && !acknowledged {
                 break;
             }
@@ -444,7 +457,7 @@ impl Epoch {
         self.settle(&mut st)?;
         let pin = st.provisional.map_or(slots, |p| p.min(slots));
         let now_ms = self.log.now_ms();
-        if !Self::has_reclaimable_segment(&st.current, pin, &st.retention, now_ms) {
+        if !self.has_reclaimable_segment(&st.current, pin, &st.retention, now_ms) {
             return Ok(());
         }
         let m = st.current.clone();
@@ -702,6 +715,7 @@ impl Epoch {
             .name("fdb-view-output".into())
             .spawn(move || {
                 let this = &running.0;
+                let _reserve = Reserve::Views.enter();
                 let mut backoff = FIRST_BACKOFF;
                 while !this.stopped() && !this.log.is_closed() {
                     let attempt = {
@@ -731,6 +745,10 @@ impl Epoch {
                         Err(Error::SqlExec(format!("view output panicked: {reason}")))
                     });
                     let ended = matches!(result, Ok(Some(_)));
+                    let database_full = match result {
+                        Err(Error::DatabaseFull { used, limit }) => Some((used, limit)),
+                        _ => None,
+                    };
                     let error = match result {
                         Ok(reason) => reason,
                         Err(e) => Some(e.to_string()),
@@ -748,6 +766,7 @@ impl Epoch {
                             this.changed.notify_all();
                         }
                         st.failure = error;
+                        st.database_full = database_full;
                         st.stalled = backoff == MAX_BACKOFF;
                         st.ended = ended;
                     }

@@ -336,9 +336,8 @@ impl RunFileWriter {
             )?;
             debug_assert_eq!(schema_prefix.len() + RUN_STATS_TRAILER_LEN, schema_bytes);
             let schema_prefix_crc = crc32c(&schema_prefix);
-            if let Some(handle) = &spill_file {
-                handle.try_reserve_spill_bytes((RUN_HEADER_LEN + schema_bytes) as u64)?;
-            }
+            let _growth =
+                fd_pool.grow_run(spill_file.as_ref(), (RUN_HEADER_LEN + schema_bytes) as u64)?;
             file.write_all(&[0u8; RUN_HEADER_LEN])?;
             file.write_all(&schema_prefix)?;
             file.write_all(&[0u8; RUN_STATS_TRAILER_LEN])?;
@@ -1072,9 +1071,9 @@ impl RunFileWriter {
         } else {
             self.index.reserve_exact(extra_entries);
         }
-        if let Some(handle) = &self.spill_file {
-            handle.try_reserve_spill_bytes(u64::from(block_len))?;
-        }
+        let growth = self
+            .fd_pool
+            .grow_run(self.spill_file.as_ref(), u64::from(block_len))?;
         let write = || match &self.file {
             Some(file) => file.write_all_at(&scratch, file_offset),
             None => (if self.pending_guard.is_some() {
@@ -1105,6 +1104,7 @@ impl RunFileWriter {
         } else {
             injected_run_write().and_then(|()| write())
         };
+        drop(growth);
         if let Err(error) = write {
             self.poisoned = true;
             if !paged && let Some(reservation) = self.reservation.as_mut() {
@@ -1290,7 +1290,7 @@ impl RunFileWriter {
         }
         // Index count + CRC, fixed entry fields, key fences, optional Bloom and footer.
         // Paged entries coexist with their copied bytes until the spool drops.
-        if let Some(handle) = &self.spill_file {
+        let _growth = {
             let entries = if let Some(paged) = &self.paged {
                 paged.spool.len()
             } else {
@@ -1302,8 +1302,9 @@ impl RunFileWriter {
                         .sum::<u64>()
             };
             let bloom = self.bloom.as_ref().map_or(0, |b| b.encoded_len());
-            handle.try_reserve_spill_bytes(8 + entries + bloom + RUN_FOOTER_LEN as u64)?;
-        }
+            let bytes = 8 + entries + bloom + RUN_FOOTER_LEN as u64;
+            self.fd_pool.grow_run(self.spill_file.as_ref(), bytes)?
+        };
         let index_offset = self.write_offset;
         let writable = self.writable.take();
         let write_path = self.write_path.clone();

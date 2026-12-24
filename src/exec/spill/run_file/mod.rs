@@ -60,6 +60,7 @@ use crate::exec::spill::run_index::{
 use crate::exec::spill::{map_spill_read_error, spill_corrupt as corrupt};
 use crate::exec::{AtomicExecutionStats, stop};
 use crate::index::key::{TAG_NON_NULL, TAG_NULL, TAG_NULL_FIRST, prefix_successor};
+use crate::storage::usage::{DiskUsage, Growth, Kind};
 use crate::types::{DataType, read_slice, read_u8, read_u32, read_u64};
 
 pub const RUN_MAGIC: [u8; 4] = *b"FDBR";

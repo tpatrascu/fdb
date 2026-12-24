@@ -18,6 +18,7 @@ use crate::error::{Error, Result};
 use crate::private_fs;
 #[cfg(test)]
 use crate::storage::disk::IoEvent;
+use crate::storage::usage::DiskUsage;
 use crate::types::{Lsn, PageId, TxnId};
 use crate::wal::record::{
     WAL_FRAME_HEADER_SIZE, WalFrame, WalRecord, decode_wal_frame_body, decode_wal_frame_header,
@@ -133,6 +134,8 @@ pub struct WalManager {
     /// set, see [`Self::flush_commit_unsynced`]. `0` if there was none.
     unsynced_commit: AtomicU64,
     dir_sync_pending: AtomicBool,
+    /// Learns the length of the log, with what is still pending. Set by a database.
+    usage: OnceLock<Arc<DiskUsage>>,
     records_appended: AtomicU64,
     bytes_written: AtomicU64,
     /// `bytes_written` when the last sync began.
@@ -255,6 +258,7 @@ impl WalManager {
             durable_lsn: AtomicU64::new(0),
             unsynced_commit: AtomicU64::new(0),
             dir_sync_pending: AtomicBool::new(false),
+            usage: OnceLock::new(),
             records_appended: AtomicU64::new(0),
             bytes_written: AtomicU64::new(0),
             bytes_synced: AtomicU64::new(0),
@@ -276,6 +280,20 @@ impl WalManager {
             #[cfg(test)]
             test_directory_sync_hook: Mutex::new(None),
         })
+    }
+
+    /// Count the log as a file of a database. Called before anything is appended.
+    pub(crate) fn count_in(&self, usage: &Arc<DiskUsage>) -> Result<()> {
+        usage.set_log(self.io_file.lock().unwrap().file.metadata()?.len());
+        let _ = self.usage.set(Arc::clone(usage));
+        Ok(())
+    }
+
+    /// `append_buf` is locked, so that no checkpoint replaces the log meanwhile.
+    fn count(&self, bytes: usize) {
+        if let Some(usage) = self.usage.get() {
+            usage.log_grew(bytes as u64);
+        }
     }
 
     pub fn path(&self) -> &Path {
@@ -397,6 +415,7 @@ impl WalManager {
         if matches!(record, WalRecord::TxnCommit { .. }) {
             app.pending_commits += 1;
         }
+        self.count(app.pending.len() - entry_pending_len);
         self.records_appended.fetch_add(1, Ordering::Relaxed);
         let threshold = self.group_commit.auto_flush_bytes.max(4096);
         let target = (app.pending.len() >= threshold).then_some(lsn);
@@ -439,6 +458,7 @@ impl WalManager {
             }
             last_lsn = lsn;
         }
+        self.count(app.pending.len() - entry_pending_len);
         self.records_appended
             .fetch_add(records.len() as u64, Ordering::Relaxed);
         let threshold = self.group_commit.auto_flush_bytes.max(4096);
@@ -484,6 +504,7 @@ impl WalManager {
             }
             last_lsn = lsn;
         }
+        self.count(app.pending.len() - entry_pending_len);
         self.records_appended
             .fetch_add(records.len() as u64 + 1, Ordering::Relaxed);
         let threshold = self.group_commit.auto_flush_bytes.max(4096);
@@ -870,6 +891,10 @@ impl WalManager {
         file_state.file.set_len(valid_len)?;
         file_state.file.seek(SeekFrom::End(0))?;
         file_state.file.sync_data()?;
+        if let Some(usage) = self.usage.get() {
+            let pending = self.append_buf.lock().unwrap().pending.len();
+            usage.set_log(valid_len + pending as u64);
+        }
         Ok(())
     }
 
@@ -952,6 +977,10 @@ impl WalManager {
         file_state.synced_lsn = meta_lsn.0;
         file_state.written_unsynced_commits = 0;
         app.next_lsn = meta_lsn.0 + 1;
+        if let Some(usage) = self.usage.get() {
+            // Nothing is pending.
+            usage.set_log(frame_bytes.len() as u64);
+        }
         self.flushed_lsn.fetch_max(meta_lsn.0, Ordering::Release);
         drop(app);
         self.publish_durable_lsn(&mut file_state)?;

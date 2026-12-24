@@ -7,13 +7,13 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
 use crate::cdc::codec::{filter_frame_payload, frame_table_bytes, merge_table_bytes};
 use crate::cdc::manifest::{
     CdcManifest, CdcSegmentMeta, MANIFEST_CURRENT_FILE, ManifestLoad, load_manifest, sync_dir,
-    write_manifest_atomic,
+    write_manifest_atomic, write_manifest_counted,
 };
 use crate::cdc::segment::{
     FRAME_HEADER_LEN, SEGMENT_HEADER_LEN, SanitizedSegment, SegmentReader, SegmentWriter,
@@ -25,6 +25,7 @@ use crate::cdc::{
     CdcSubscription, system_wall_time_ms,
 };
 use crate::error::{Error, Result};
+use crate::storage::usage::{DiskUsage, Growth, Kind, UNNEEDED_SEGMENT_BYTES};
 use crate::types::{TableId, TableSchema, TxnId, ViewId};
 
 /// Immutable snapshot of the effective base-table recording scope and active [`CdcConfig`],
@@ -287,6 +288,8 @@ pub struct CdcLog {
     closed: AtomicBool,
     /// Changed under `inner`, but every commit reads it.
     bytes_appended: AtomicU64,
+    /// Learns what is added to the files. Set by a database.
+    usage: OnceLock<Arc<DiskUsage>>,
     /// Whether the config limits how old anything gets, from or up to some age.
     has_age_retention: AtomicBool,
     /// Writers of durable view output, which follow the published commits.
@@ -659,6 +662,7 @@ impl CdcLog {
             compact_lock: Mutex::new(()),
             closed: AtomicBool::new(false),
             bytes_appended: AtomicU64::new(0),
+            usage: OnceLock::new(),
             has_age_retention: AtomicBool::new(has_age_retention),
             view_writers: Writers::default(),
             clock_override_ms: AtomicU64::new(0),
@@ -1550,7 +1554,9 @@ impl CdcLog {
             .active_writer
             .as_mut()
             .expect("active segment writer must exist");
+        let growth = self.count(frame_bytes);
         let new_end = writer.append_frame(commit_ts, txn_id, wall_time_ms, payload)?;
+        drop(growth);
         if sync_on_append {
             writer.sync_data()?;
         }
@@ -1592,7 +1598,9 @@ impl CdcLog {
     ) -> Result<()> {
         let seg_id = guard.manifest.next_seg_id;
         let path = self.cdc_dir.join(segment_filename(seg_id));
+        let growth = self.count(SEGMENT_HEADER_LEN);
         let writer = SegmentWriter::create(path, seg_id, first_commit_ts)?;
+        drop(growth);
         sync_dir(&self.cdc_dir)?;
         guard.manifest.next_seg_id = seg_id + 1;
         guard.manifest.segments.push(CdcSegmentMeta {
@@ -1618,7 +1626,9 @@ impl CdcLog {
         next_first_commit_ts: u64,
     ) -> Result<()> {
         if let Some(old_writer) = guard.active_writer.as_mut() {
+            let growth = self.count(old_writer.seal_bytes());
             let (data_end, total_len) = old_writer.seal_and_sync()?;
+            drop(growth);
             if let Some(meta) = guard.manifest.segments.last_mut() {
                 meta.data_end_offset = data_end;
                 meta.byte_len = total_len;
@@ -1628,7 +1638,9 @@ impl CdcLog {
         }
         let new_seg_id = guard.manifest.next_seg_id;
         let new_path = self.cdc_dir.join(segment_filename(new_seg_id));
+        let growth = self.count(SEGMENT_HEADER_LEN);
         let new_writer = SegmentWriter::create(new_path, new_seg_id, next_first_commit_ts)?;
+        drop(growth);
         sync_dir(&self.cdc_dir)?;
         guard.manifest.next_seg_id = new_seg_id + 1;
         guard.manifest.segments.push(CdcSegmentMeta {
@@ -1686,7 +1698,44 @@ impl CdcLog {
         if !expired {
             return Ok(false);
         }
+        self.seal_active_segment_locked(guard)
+    }
+
+    /// If the size of the database is limited, seal the active segment once nobody needs it
+    /// anymore, so that it can be deleted. Otherwise it stays until it has its full size, which can
+    /// be more than the limit.
+    fn seal_unneeded_active_segment_locked(&self, guard: &mut CdcLogInner) -> Result<bool> {
+        let limited = self.usage.get().is_some_and(|usage| usage.is_limited());
+        let large = guard.active_writer.as_ref().is_some_and(|writer| {
+            writer.frame_count() > 0 && writer.write_offset() >= UNNEEDED_SEGMENT_BYTES
+        });
+        if !limited || !large || guard.reserved_bytes > 0 {
+            return Ok(false);
+        }
+        let mut candidate = guard.manifest.clone();
+        candidate.flushed_commit_ts = guard.last_commit_ts;
+        let Some(active) = candidate.segments.last_mut() else {
+            return Ok(false);
+        };
+        active.sealed = true;
+        let id = active.seg_id;
+        let head = guard.last_commit_ts.max(guard.observed_commit_ts);
+        let plan = self.plan_gc(
+            candidate,
+            &guard.config,
+            &guard.view_pins,
+            self.now_ms(),
+            head,
+        );
+        if !plan.to_unlink.contains(&id) {
+            return Ok(false);
+        }
+        self.seal_active_segment_locked(guard)
+    }
+
+    fn seal_active_segment_locked(&self, guard: &mut CdcLogInner) -> Result<bool> {
         if let Some(writer) = guard.active_writer.as_mut() {
+            let _growth = self.count(writer.seal_bytes());
             let (data_end, total_len) = writer.seal_and_sync()?;
             if let Some(meta) = guard.manifest.segments.last_mut() {
                 meta.data_end_offset = data_end;
@@ -1706,6 +1755,7 @@ impl CdcLog {
         let mut guard = self.lock_inner();
         let now_ms = self.now_ms();
         let _ = self.seal_expired_active_segment_locked(&mut guard, now_ms)?;
+        let _ = self.seal_unneeded_active_segment_locked(&mut guard)?;
         if let Some(writer) = guard.active_writer.as_mut() {
             writer.sync_data()?;
         }
@@ -2434,6 +2484,17 @@ impl CdcLog {
             .min()
     }
 
+    /// Count the files as those of a database.
+    pub(crate) fn count_in(&self, usage: &Arc<DiskUsage>) {
+        let _ = self.usage.set(Arc::clone(usage));
+    }
+
+    /// Before a file grows. Never refuses: the commit has room for its frame, and the rest is small.
+    /// The result is held until the bytes are written.
+    fn count(&self, bytes: u64) -> Option<Growth> {
+        (self.usage.get()).map(|usage| usage.count(Kind::Cdc, bytes))
+    }
+
     /// Persist `manifest` as `manifest.current`.
     ///
     /// Wraps `write_manifest_atomic` solely to give tests a one-shot fault injection point for
@@ -2446,7 +2507,7 @@ impl CdcLog {
                 hook()?;
             }
         }
-        write_manifest_atomic(&self.cdc_dir, manifest)
+        write_manifest_counted(&self.cdc_dir, manifest, |bytes| self.count(bytes))
     }
 
     /// Poison `inner` by panicking while it is held, so [`CdcLog::lock_inner`]'s recovery path
@@ -2841,6 +2902,15 @@ impl CdcLog {
             let old_path = self.cdc_dir.join(segment_filename(old_seg.seg_id));
             let new_path = self.cdc_dir.join(segment_filename(new_seg_id));
 
+            // Never more than the old segment, except for the footer.
+            let growth = match self.usage.get() {
+                None => None,
+                Some(usage) => match usage.grow(Kind::Cdc, old_seg.byte_len + 4096) {
+                    // It is only an optimization, and needs room for both segments.
+                    Err(Error::DatabaseFull { .. }) => return Ok(()),
+                    growth => Some(growth?),
+                },
+            };
             let build_res: Result<CdcSegmentMeta> = (|| {
                 let mut reader = SegmentReader::open(
                     old_path.clone(),
@@ -2880,6 +2950,7 @@ impl CdcLog {
                 })
             })();
 
+            drop(growth);
             let new_meta = match build_res {
                 Ok(meta) => meta,
                 Err(err) => {

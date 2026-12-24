@@ -635,6 +635,42 @@ impl<'a> IndexInternalRef<'a> {
         }
     }
 
+    /// This page without some of its children. The one after them takes over their keys, so it has
+    /// to exist.
+    pub(crate) fn without_children(&self, gone: std::ops::Range<usize>) -> Result<PageBuf> {
+        debug_assert!(gone.end <= self.entry_count());
+        let heir = self.nth_child(gone.end);
+        let leftmost = if gone.start == 0 {
+            heir
+        } else {
+            self.leftmost_child()
+        };
+        let mut out = PageBuf::new(self.buf.len());
+        out.with_mut(|b| -> Result<()> {
+            let mut page = IndexInternalMut::init(
+                b,
+                self.page_id(),
+                self.table_id(),
+                self.index_id(),
+                self.level(),
+                leftmost,
+                self.high_key(),
+                Lsn::ZERO,
+            )?;
+            // The key in slot `i` stands before child `i + 1`.
+            for slot in (0..gone.start).chain(gone.end..self.entry_count()) {
+                let child = if slot + 1 == gone.start {
+                    heir
+                } else {
+                    self.child_at(slot)
+                };
+                page.insert_separator(self.key_at(slot), child)?;
+            }
+            Ok(())
+        })?;
+        Ok(out)
+    }
+
     #[inline]
     pub fn can_insert(&self, sep_key_len: usize) -> bool {
         self.free_bytes() >= std::mem::size_of::<IndexInternalSlot>() + sep_key_len

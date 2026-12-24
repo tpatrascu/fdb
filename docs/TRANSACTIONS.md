@@ -547,7 +547,7 @@ flowchart TD
     Identity --> WalRead["WalManager::read_all_frames: stop at corrupt CRC32C, truncate tail"]
     WalRead --> MetaCheck["Restore newer checkpoint PageImage(META) from WAL if disk Meta is older"]
     MetaCheck --> P1["Phase 1 — Analysis: rebuild txn_statuses, watermarks, bounded CDC tail"]
-    P1 --> P2a["Phase 2a — Redo Images: PageImage, LeafCompaction, TreeSplit, TreeUnlink, IndexTreeSplit, Drop*, IndexBuildBegin + catalog roots"]
+    P1 --> P2a["Phase 2a — Redo Images: PageImage, LeafCompaction, TreeSplit, TreeUnlink, IndexTreeSplit, IndexTreeUnlink, Drop*, IndexBuildBegin + catalog roots"]
     P2a --> P2b["Phase 2b — Redo Slots: InsertSlot, UpdateColumns, MarkDeleted, ClearSlot, IndexInsert, IndexDelete (skip frame.lsn <= page.lsn)"]
     P2b --> P3["Phase 3 — Logical Undo: aborted/uncommitted txns stay Aborted in TxnManager"]
     P3 --> P4["Phase 4 — Write dirty pages, rebuild free list, disk.sync()"]
@@ -576,7 +576,7 @@ Scans all valid WAL frames once to reconstruct:
 Redo uses a local `page_cache: HashMap<PageId, PageBuf>` and runs in **two passes** so physiological slot records always replay against the exact page layout that originally received them:
 
 - **Pass 2a (Full page images and structural records):**
-  - Replays `PageImage` (skipping `PageId::META`), `LeafCompaction` (recording `retired_overflow` when `frame.lsn > meta.lsn`), `DropTable`, `DropIndex`, `TreeSplit`, `TreeUnlink` (recording `retired` in the same way), and `IndexTreeSplit` whenever `PageHeader::read_lsn(existing) < frame.lsn`.
+  - Replays `PageImage` (skipping `PageId::META`), `LeafCompaction` (recording `retired_overflow` when `frame.lsn > meta.lsn`), `DropTable`, `DropIndex`, `TreeSplit`, `TreeUnlink` and `IndexTreeUnlink` (recording `retired` in the same way), and `IndexTreeSplit` whenever `PageHeader::read_lsn(existing) < frame.lsn`.
   - Records `IndexBuildBegin` and per-page ownership (`IndexBuildTrace`, including bare `PageImage`s via `index_page_owner`) so `next_index_id` never reuses an identity and abandoned builds can be reclaimed.
   - Reloads `PageId::CATALOG`, installs latest `root_changes` for tables and owner-verified `index_root_changes` for surviving indexes, and writes the updated `CatalogPage` if needed.
 - **Pass 2b (Physiological slot and index records):**
@@ -592,7 +592,7 @@ Redo uses a local `page_cache: HashMap<PageId, PageBuf>` and runs in **two passe
 ### Phase 4: Finalization and post-recovery (`Database::open`)
 
 1. Writes all `dirty_pages` from `page_cache` to `data.pax`, restores `PageId::META` if a newer WAL backup was adopted, and sets `wal.set_next_lsn(Lsn(max_lsn + 1))`.
-2. **Free-list reconstruction (`recover_free_list`):** Runs if `retired_pages` is non-empty or if `meta.free_list_head != PageId::NONE && max_lsn > meta.lsn`. Scans surviving free pages and verified retired pages (skipping any page whose on-disk LSN is newer than `drop_lsn`), relinks them in ascending `PageId` order (logging `PageImage` to WAL before rewriting checkpointed free pages that have no `Drop*`/build-trace redo source), syncs WAL, writes free-page headers, and updates `DiskManager` allocation state.
+2. **Free-list reconstruction (`recover_free_list`):** Runs if `retired_pages` is non-empty or if `meta.free_list_head != PageId::NONE && max_lsn > meta.lsn`. Scans surviving free pages and verified retired pages (skipping any page whose on-disk LSN is newer than `drop_lsn`), relinks them in ascending `PageId` order (logging `FreePages` before rewriting checkpointed free pages that no other record names), syncs WAL, writes free-page headers, and updates `DiskManager` allocation state.
 3. Calls `disk.sync()`.
 4. Back in `Database::open`: projects `rec.recovered_cdc_frames` with `commit_ts > cdc_last_ts` into `CdcLog` via `append_recovered` and calls `cdc.flush_and_sync()`. A projection failure never blocks `Database::open`: `Error::Io` marks CDC retryably degraded and stops projection (preserving the tail in `wal.log` for a later reopen); non-I/O errors mark a non-blocking permanent degradation and skip the single defective frame.
 5. Descends to each table's rightmost leaf (`find_max_row_id_in_tree`) and initializes `next_row_id = max(catalog_next_row_id, max_existing + 1, 1)`.
@@ -654,6 +654,15 @@ Note that CDC slot lag is governed separately by CDC segment retention ([CDC.md]
 2. **Secondary index pruning (per index on the table):**
    - **Unlocked survey:** Reads up to 256 index entries and checks `btree::row_has_live_key` (which ignores `xmin`/`xmax` visibility: any occupied slot carrying the encoded key prefix keeps the entry alive).
    - **Re-check & prune:** For the dead candidates among them, acquires `table.index_maintenance_lock.write()`, re-checks `row_has_live_key` (catching any key revived by a concurrent writer during the survey), calls `prune_index_entries`, drops the lock, and sleeps for a moment so indexed writers are not starved.
+   - **Empty leaves:** After up to 16 adjacent leaves without entries, the next batch takes them out of the tree (`free_empty_index_leaves`, [index/mod.rs](../src/index/mod.rs)) under `IndexHandle::smo_lock.write()`, with one `WalRecord::IndexTreeUnlink`. Under the lock it looks again which of them are empty. The leaf on the right takes over their keys, so no page needs a longer high key. Readers keep no page IDs without the lock, so nobody finds the freed pages.
+
+### Room in a limited database
+
+With `DbConfig::max_database_bytes`, everything that makes a file grow first asks `DiskUsage::admit` ([usage.rs](../src/storage/usage.rs)) for the most that it can need. It holds the `Room` until the files have grown.
+
+- **A row.** Before a row is written, the transaction gets room for the record and the page images, and for what the row adds to the commit: its delta in the log and in the CDC log. Splits, overflow chains and index entries ask before they change a page.
+- **The commit** uses the room that the rows got, so it cannot be refused halfway. `ROLLBACK`, `CHECKPOINT` and `VACUUM` use the [reserve](OPERATIONS.md#a-full-database). If there is no room to undo everything, the rest of an aborted transaction stays invisible until a vacuum removes it, as after a crash.
+- **Counting.** `data.pax`, `wal.log` and temporary files are counted exactly. Files in `cdc/` and `views/` are counted when they grow. That some are gone is noticed by looking at the directories, at the latest before something is refused.
 
 ### Active-transaction checks in DDL
 

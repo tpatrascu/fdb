@@ -30,6 +30,7 @@ The SQL CLI (`fdb-sql`) accepts `--page-size <8192|16384|32768|65536>` when crea
 | `group_commit` | Enabled, `max_delay_us = 0`, `max_batch_size = 64`, `auto_flush_bytes = 1 MiB` | [`GroupCommitConfig`](../src/wal/manager.rs) | Shares one `fdatasync` epoch among concurrent durable commits. `max_delay_us = 0` adds zero wait for a single writer while still batching concurrent arrivals during an active sync. |
 | `hint_sweeper` | Background + quiet-read enabled, `sweep_interval_ms = 100`, `max_queue_len = 4096`, `batch_pages_per_tick = 32` | [`HintSweeperConfig`](../src/mvcc/hint_sweeper.rs) | Stamps `xmin_committed_hint` and `max_commit_ts` onto resident PAX leaves with zero WAL writes and zero CoW clones. |
 | `exec` | `memory_limit_bytes = 512 MiB`, `spill_trigger_ratio = 0.75`, `spill_dir = None`, `worker_threads = available_parallelism` (1..=256), `target_batch_size = 4096`, `cursor_chunk_leaves = 64`, `spine_mem_budget_bytes = 32 MiB`, `in_memory_view_budget_bytes = 256 MiB`, `in_memory_view_user_budget_bytes = 0`, `in_memory_view_default_limit_bytes = 64 MiB`, `in_memory_view_default_limit_step_ms = 0` | Validated by `ExecutionConfig::validate` in [`exec/mod.rs`](../src/exec/mod.rs) | Tracked execution memory budget, spill location (`<db_dir>/tmp_spill` by default), morsel parallelism, and batch sizing. |
+| `max_database_bytes` | None | At least 512 pages | Size of all files together, see [A full database](#a-full-database). |
 
 Persisted logical CDC settings live inside `CatalogData` (`CdcConfig`, default `CdcCaptureMode::Auto`) rather than `DbConfig` — inspect via `SHOW CDC CONFIG` / `SHOW CDC OBJECTS` or `Database::cdc_config()` and tune live via `ALTER DATABASE SET CDC` / `ALTER TABLE ... SET CDC RETENTION` / `ALTER MATERIALIZED VIEW ... SET CDC RETENTION` (see [CDC configuration](CDC.md)).
 
@@ -158,8 +159,11 @@ What `Database::vacuum` actually does ([`db.rs`](../src/db/mod.rs), [`btree/mod.
 6. For each secondary index on the table, vacuum reads up to 256 entries at a time without holding an
    exclusive lock, then re-verifies and prunes the dead ones under
    `table.index_maintenance_lock.write()`, and lets indexed OLTP writers in before it goes on.
+   It frees empty leaves too, up to 16 adjacent ones with one `WalRecord::IndexTreeUnlink`, together
+   with internal pages that lead nowhere else. The leaf after them takes over their keys. So the last
+   leaf below an internal page stays, unless all of them are empty.
 7. **What `VACUUM` does not do:**
-   - It does **not** merge leaves that have a few rows left, free empty pages of indexes, or shrink
+   - It does **not** merge leaves that have a few rows or index entries left, or shrink
      `data.pax` on disk. The internal table that stores the positions of ingest streams is an exception. The engine
      vacuums it on first use and after every 100,000 changes, and frees all pages but one if the
      remaining rows fit in it. They do for a few hundred streams with short names. The table of users
@@ -207,6 +211,59 @@ An `fdb` database directory contains five storage areas with distinct growth and
 | `fdb.lock` | No | 0-byte advisory exclusive lock file. | Remains on disk (0 bytes) after clean close. Never delete it while a process may hold it. |
 
 **File modes.** On Unix, `fdb` creates files with mode `0600` and directories with `0700`, whatever the umask is, including missing directories above the database. Existing files and directories keep their modes. If you share a database with a group, the files that a checkpoint or a new manifest replaces (`wal.log`, `manifest.current`, `generation.floor`) take over the mode of the old file, but **new files, such as the next segment of the log, are private again**.
+
+### A full database
+
+`DbConfig::max_database_bytes` limits the size of all files of a database together: `data.pax`,
+`wal.log`, `cdc/`, `views/` and temporary files, also those in `exec.spill_dir`. It is off by default.
+`DatabaseStats::size` always has the size of each of them, and how much of `data.pax` is free.
+
+A part of the limit is the **reserve**: a tenth, but at least 128 pages. It keeps the database usable
+once it is full:
+
+| Used | What still works |
+| --- | --- |
+| Up to the limit less the reserve | Everything |
+| Up to half of the reserve more | Only `wal.log` grows. Writes work if they find room in free pages, and are not recorded for a slot or a view |
+| The rest, except for the last 16 pages | `DELETE`, `DROP`, `TRUNCATE`, `VACUUM`, `CHECKPOINT`, `ROLLBACK`, and changes of users and rights |
+| The last 16 pages | `CHECKPOINT` |
+
+Everything else fails with `Error::DatabaseFull`. Reading always works, unless a query needs temporary
+files. `UPDATE` is a write like `INSERT`, because it adds a row version. A transaction that was refused
+can only be rolled back. One that wrote all its rows can commit: it has set aside the room for that.
+Only a `REFRESH SYNC` view that has to write temporary files can still make the commit fail.
+
+**The way out.** Do this until there is enough room:
+
+1. **Delete rows**, or drop or truncate tables. The log has to hold what a `DELETE` does. If one is
+   refused, delete fewer rows at a time, and run `CHECKPOINT` in between.
+2. **Run `VACUUM`.** It turns deleted rows into free pages. `data.pax` never shrinks, so the database is
+   as large as before, but `size.free_data_bytes` grows. End old transactions first, because they still
+   see the deleted rows.
+3. **Run `CHECKPOINT`.** It empties `wal.log`, but only if no transaction is active and no index is
+   being built.
+
+Not everything goes away like this:
+
+| What is large | What helps |
+| --- | --- |
+| `size.cdc_bytes`, because of a slot | Read and acknowledge its changes, or drop the slot. Then run `CHECKPOINT`. A deleted row is a change too: with a slot, `DELETE` works only up to half of the reserve |
+| `size.cdc_bytes`, because of a view | Run `CHECKPOINT`, which saves the view. This writes its whole contents once more before the old files go |
+| `size.view_bytes`, because of a slot of a view | As for other slots |
+| `size.view_bytes` and `size.temporary_bytes`, because of a view | Delete rows that it reads. If it has no room to follow, use `DROP MATERIALIZED VIEW`, and create it again later. There is always room for that |
+| `size.temporary_bytes`, otherwise | End queries, and sessions with temporary tables |
+
+- **`CHECKPOINT` succeeds even if a view cannot be saved** for lack of room. The view keeps its last
+  checkpoint, and `cdc/` what came after it. `DatabaseStats::view_checkpoints` has the error.
+- **A `REFRESH ASYNC` view waits** and goes on by itself when there is room. The same holds for the
+  output of a view for its slots, and for [subscriptions](RUST_API.md#copying-tables-of-another-database-ingestsubscriberrs) to other databases.
+- **Opening is never refused.** A limit below the current size is allowed. If only the reserve is left,
+  or not even that, open the database with a higher limit, make room, and lower it again.
+- **Choose the limit so that the disk has at least that much.** It does not reserve disk space. Leave
+  room for more transactions: every one that ever wrote something takes 16 bytes in each checkpoint
+  record, and so in `wal.log`.
+- **It is one limit for all users.** One user can use up the room of the others. To them the error only
+  says that the database is full, not how full.
 
 ### Sizing notes to watch
 
@@ -336,6 +393,7 @@ Database ID      : 4f0cdd32fdd4872e82fa0a54ee54776c
 Page Size        : 8192 bytes
 Pages on Disk    : 5 (next_page_id=5)
 Free List Head   : 0
+Free Pages       : 0
 Checkpoint LSN   : 30
 Next TxnId       : 3
 Next Commit TS   : 4
@@ -530,7 +588,7 @@ checksum failures fail with a non-zero exit code.
 | 1. Page CRC32C | Reads every page `0..num_pages` in `data.pax` via `DiskManager::read_page` (verifies magic `0x50`, `page_id`, and CRC32C). | Any mismatch fails immediately (`Error::CorruptPage`). |
 | 2. Clustered B+ trees | For every cataloged table: sorted `BTreeInternal` separators, `PaxLeaf` fences `[min_key, max_key)`, all occupied `row_id`s inside fence, and doubly-linked `prev_leaf`/`next_leaf` chain continuity up to `u64::MAX`. | Any violation fails. |
 | 2b. Secondary index B+ trees | For every cataloged index: cycle detection (`visited` set), `table_id` and `index_id` ownership, disjoint page ownership across indexes, sorted keys/separators, exact `high_key` match against parent bounds, and leaf sibling chain. | Any violation fails. |
-| 3. Free list | Follows `meta.free_list_head` to `0`, checking for cycles (`free_count <= num_pages`) and verifying every linked page has `PageType::Free`. | Any violation fails (`Error::CorruptPage`). |
+| 3. Free list | Follows `meta.free_list_head` to `0`, checking for cycles (`free_count <= num_pages`) and verifying every linked page has `PageType::Free`. Without newer WAL frames, their number must be `meta.free_pages`. | Any violation fails (`Error::CorruptPage`). |
 | 4. WAL frames | Calls `WalManager::inspect_file` on `wal.log` if present; verifies magic, payload bounds, CRC32C, and counts unreplayed frames (`frame.lsn > meta.lsn`). | Corrupt/torn WAL tail prints `[WARN]` (recoverable on open); I/O failure fails. |
 | 5. Orphan index pages | Scans every page in `data.pax` whose `index_page_owner` is `Some((table_id, index_id))` and ensures it belongs to a cataloged index. | `[WARN]` if `unreplayed_frames > 0` (catalog may not yet be flushed after crash); **hard error** (`Error::CorruptPage`) if `unreplayed_frames == 0`. |
 | 6. Logical CDC log | Strictly read-only check of `cdc/manifest.current` (CRC32C, segment `seg_id` & `commit_ts` ordering, `min_available_commit_ts`), every `.clog` segment header, every frame CRC32C & strict `commit_ts` monotonicity, sealed segment exact `byte_len` & footer CRC32C, and cross-check against directory entries. | `[WARN]` for crash-recoverable states: missing `manifest.current` with `.clog` files on disk, `flushed_commit_ts > newest_ts`, expired slots, missing referenced segment, bytes past active `data_end_offset`, or unreferenced `.clog` files. **Hard failure** for bad CRC32C, truncated active segment below `data_end_offset`, wrong sealed `byte_len`, or ordering/count mismatch. |
@@ -731,6 +789,7 @@ open, `SHOW SUBSCRIPTIONS` shows the position and the last error.
 
 | Symptom / Error | Root cause (verified in `src/`) | Resolution |
 | --- | --- | --- |
+| `Error::DatabaseFull { used, limit }` | The files have reached `DbConfig::max_database_bytes`, less the reserve that is kept for making room. | Delete rows, `VACUUM`, `CHECKPOINT`, or a higher limit. See [A full database](#a-full-database). |
 | `Error::BufferPoolFull` | Every frame in the buffer pool is currently pinned and cannot be evicted ([`buffer_pool.rs`](../src/storage/buffer_pool.rs)). | Increase `DbConfig::buffer_pool_pages` (default 512, min 16) and reduce concurrent pinned operations. |
 | High `buffer_pool.misses` & `evictions` while `resident_pages == capacity_pages` | Hot working set exceeds `buffer_pool_pages * page_size`. | Increase `buffer_pool_pages` (or choose a smaller `page_size` on a new DB if point lookups dominate and rows are narrow). |
 | High `buffer_pool.cow_clones` relative to `inplace_mutations` | Heavy OLTP writes hitting the exact same leaf pages held by long-running Arrow scans. | Drain streaming Arrow scans (`PaxRangeCursor`, `SqlBatchStream`) promptly so shared `arrow_buffer::Buffer` refcounts drop back to 1. Consider smaller `exec.cursor_chunk_leaves` if scans hold too many leaf snapshots at once. |

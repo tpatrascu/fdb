@@ -42,6 +42,7 @@ use crate::page::meta::{ViewRefreshMode, ViewStorage, ViewTableBinding};
 use crate::rights::rights_changed;
 use crate::sql::ir::PlanGraph;
 use crate::sql::types::ColumnMeta;
+use crate::storage::usage::Reserve;
 use crate::types::{TableId, TxnId, UserId, Value, ViewId};
 
 // Globally unique per-registration identifier so prepared statements detect drop/recreate.
@@ -162,7 +163,7 @@ fn evicts(err: &Error) -> bool {
         | Error::RecursionLimitExceeded { .. }
         | Error::ViewNotIncremental(_) => true,
 
-        // Storage, and a full disk or spill limit.
+        // Storage, and a full disk, database or spill limit.
         Error::Io(_)
         | Error::CorruptPage { .. }
         | Error::CorruptWal { .. }
@@ -170,6 +171,7 @@ fn evicts(err: &Error) -> bool {
         | Error::ViewCheckpointCorrupt { .. }
         | Error::SpillCorrupt { .. }
         | Error::SpillLimitExceeded { .. }
+        | Error::DatabaseFull { .. }
         | Error::UnsupportedFileFormat { .. }
         | Error::UnsupportedFormatVersion { .. }
         | Error::RecoveryRequired(_)
@@ -2834,6 +2836,7 @@ pub(crate) fn park_async_view_worker(
         .name(thread_name)
         .spawn(move || {
             if started.recv().is_ok() {
+                let _reserve = Reserve::Views.enter();
                 let view = Arc::clone(&view_worker);
                 async_view_worker_loop(
                     view_worker,
@@ -3299,6 +3302,18 @@ fn async_view_worker_loop(
                 step = None;
                 wait_for_spill_release(spill, active, &stop);
             }
+            Err(Error::DatabaseFull { .. }) => {
+                // The same, but there is no telling who makes room, or when.
+                pending_frames.clear();
+                reader.rewind_to(burst_first_ts);
+                #[cfg(test)]
+                view.notify_pressure("database");
+                step = None;
+                let started = Instant::now();
+                while !stop.load(Ordering::Acquire) && started.elapsed() < FULL_PAUSE {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+            }
             Err(err) => {
                 view.record_async_error(&err);
                 break;
@@ -3306,6 +3321,9 @@ fn async_view_worker_loop(
         }
     }
 }
+
+/// How long the worker of a view waits before it tries again in a full database.
+const FULL_PAUSE: Duration = Duration::from_millis(200);
 
 /// Wait until spill drops below `active` bytes, or until `stop` is set.
 fn wait_for_spill_release(spill: &SpillManager, active: u64, stop: &AtomicBool) {

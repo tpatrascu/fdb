@@ -92,6 +92,7 @@ Key behaviors of `Database::open`:
 | `group_commit` | `GroupCommitConfig` | `enabled: true`, `max_delay_us: 0`, `max_batch_size: 64`, `auto_flush_bytes: 1 MiB` | Epoch-based WAL `fdatasync` coalescing when `sync_on_commit` is `true`. |
 | `exec` | `ExecutionConfig` | `memory_limit_bytes: 512 MiB`, `spill_trigger_ratio: 0.75`, `spill_dir: None`, `worker_threads: available_parallelism`, `target_batch_size: 4096`, `cursor_chunk_leaves: 64`, `spine_mem_budget_bytes: 32 MiB`, `view_checkpoint_delta_bytes: 64 MiB`, `in_memory_view_budget_bytes: 256 MiB`, `in_memory_view_user_budget_bytes: 0`, `in_memory_view_default_limit_bytes: 64 MiB`, `in_memory_view_default_limit_step_ms: 0` | Parallel pipeline workers, scan batching, memory limits, and spill configuration. |
 | `ingest` | `IngestConfig` | `max_rows_per_txn: 8 Mi` | Limit for one `OwnedTransaction::apply_zset` call. |
+| `max_database_bytes` | `Option<u64>` | `None` | Limit for all files of the database together, see [A full database](OPERATIONS.md#a-full-database). |
 
 Logical CDC settings (`CdcConfig`) are stored internally in `CatalogData` rather than `DbConfig` — inspect and mutate them via `Database::cdc_config()`, `Database::set_cdc_config(...)`, `Database::update_cdc_config(...)`, `Database::set_table_cdc_retention(...)`, `Database::set_view_cdc_retention(...)`, or SQL DDL (`ALTER DATABASE SET CDC`, `ALTER TABLE ... ENABLE/DISABLE CDC`, `ALTER TABLE/MATERIALIZED VIEW ... SET CDC RETENTION`). See [CONFIGURATION.md](CONFIGURATION.md) for validation rules and workload tuning guidance.
 
@@ -122,6 +123,7 @@ Logical CDC settings (`CdcConfig`) are stored internally in `CatalogData` rather
 | --- | --- | --- |
 | `page_size` | `usize` | Effective database page size in bytes. |
 | `total_pages_allocated` | `u32` | Next page ID allocator high-water mark (`data.pax` page count). |
+| `size` | `DatabaseSize` | How large the files are: `data_bytes`, `free_data_bytes` (the part of it that can be used again), `wal_bytes`, `cdc_bytes`, `view_bytes`, `temporary_bytes`, and `limit_bytes`, which is `max_database_bytes`. `total_bytes()` is the sum ([usage.rs](../src/storage/usage.rs)). |
 | `table_count` | `usize` | Number of tables currently in the catalog. |
 | `latest_commit_ts` | `u64` | Latest published MVCC commit timestamp. |
 | `current_lsn` | `Lsn` | Most recently allocated WAL LSN. |
@@ -1551,6 +1553,7 @@ flowchart TD
 | `CdcSlotExpired { slot, requested_ts, min_available_ts }` | N/A | Consumer fell behind `cdc.max_retention_bytes` (or used an unpinned ad-hoc reader). Re-bootstrap via `create_cdc_slot_with_snapshot`. |
 | `ScanCursorFailed` | Active | Discard the failed `PaxRangeCursor` and open a new cursor if appropriate. |
 | `Cancelled` | Active, unless the statement had already changed rows (then only `ROLLBACK` is left) or was `COMMIT` (then rolled back) | [Set a new token](#cancel-a-statement) and go on. |
+| `DatabaseFull { used, limit }` | Abort-only if during a write, otherwise active | [Make room](OPERATIONS.md#a-full-database), then try again. |
 | `MemoryLimitExceeded { requested, limit }` / `BufferPoolFull` | Active (or abort-only if during a write) | Reduce concurrency or increase `DbConfig::exec.memory_limit_bytes` / `buffer_pool_pages`. |
 
 ### Retry loop helper for `WriteConflict` and `CdcConsumerRaced`

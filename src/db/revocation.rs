@@ -175,6 +175,7 @@ impl Database {
     /// Returns whether there was one. A view that somebody else still uses stays, which only a
     /// damaged catalog can contain.
     pub(super) fn drop_ordinary_views_without_creator(&self) -> Result<bool> {
+        let _reserve = may_use_reserve();
         let _checkpoint = self.checkpoint_gate.read().unwrap();
         let _order = self.commit_ddl_gate.write().unwrap();
         let _persist = self.catalog_persist_lock.lock().unwrap();

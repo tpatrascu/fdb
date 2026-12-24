@@ -198,6 +198,7 @@ impl Database {
     }
 
     fn log_view_ttl(&self, view: &MaterializedView, secs: Option<u32>) -> Result<()> {
+        let _reserve = may_use_reserve();
         let id = view.view_id();
         let _checkpoint = self.checkpoint_gate.read().unwrap();
         let _persist = self.catalog_persist_lock.lock().unwrap();

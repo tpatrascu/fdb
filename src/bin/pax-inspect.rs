@@ -97,6 +97,7 @@ fn cmd_summary(db_dir: &Path) -> fdb::Result<()> {
         total_pages, meta.next_page_id
     );
     println!("Free List Head   : {}", meta.free_list_head.0);
+    println!("Free Pages       : {}", meta.free_pages);
     println!("Checkpoint LSN   : {}", meta.checkpoint_lsn.0);
     println!("Next TxnId       : {}", meta.next_txn_id.0);
     println!("Next Commit TS   : {}", meta.next_commit_ts);
@@ -923,6 +924,17 @@ fn cmd_verify(db_dir: &Path) -> fdb::Result<()> {
                 frames.len()
             );
         }
+    }
+
+    // Without newer frames, the meta page also knows how many pages are free.
+    if unreplayed_frames == 0 && free_count != meta.free_pages as usize {
+        return Err(fdb::Error::CorruptPage {
+            page_id: PageId::META,
+            reason: format!(
+                "the free list has {free_count} pages, not {}",
+                meta.free_pages
+            ),
+        });
     }
 
     // 5. Account for every secondary index page on disk. A page that is structurally valid

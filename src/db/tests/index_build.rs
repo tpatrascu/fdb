@@ -3,6 +3,7 @@
 //! Most tests write from the hook of the build, so on its thread. That is deterministic, and it
 //! proves that the build holds no lock at these steps.
 
+use super::crash_copy::crash_copy;
 use super::maintenance::{Fixture, Recorder, Rng, Rows, check_index, check_pages, config, read};
 use super::*;
 use crate::db::index_build::BuildStep::{self, *};
@@ -340,6 +341,39 @@ fn no_order_of_two_writers_and_the_build_lets_a_key_in_twice() {
     let counts = counts.map(AtomicU64::into_inner);
     println!("writers refused, waits, built, refused: {counts:?}");
     assert!(counts.iter().all(|&n| n > 100), "{counts:?}");
+}
+
+/// The log names a page twice: as free, and then as one of the build. Only the later one counts.
+#[test]
+fn a_crash_loses_no_page_that_was_freed_before_the_build() {
+    let fx = Fixture::with("index_crash_reuse", config(true));
+    let (db, t, other) = (&fx.db, fx.table("t"), fx.table("other"));
+    let mut rows = Rows::new();
+    fx.insert(t, &mut rows, 900, 60);
+    fx.insert(other, &mut Rows::new(), 900, 60);
+    db.checkpoint().unwrap();
+    db.drop_table("other").unwrap();
+    let pages = db.disk.alloc_state().0;
+    let copy = fx.dir.with_extension("crash");
+    let mut batches = 0;
+    build(db, "new", t, &[1, 0], false, &mut |step| {
+        if matches!(step, BatchFilled) {
+            batches += 1;
+            if batches == 3 {
+                db.wal.flush_sync().unwrap();
+                crash_copy(&fx.dir, &copy);
+            }
+        }
+    })
+    .unwrap();
+    assert_eq!(db.disk.alloc_state().0, pages, "pages are not reused");
+    let crashed = Database::open(&copy, config(false)).unwrap();
+    assert!(crashed.index_by_name("new").is_err());
+    assert_eq!(read(&crashed, t), rows);
+    assert_eq!(check_pages(&crashed).1, 0, "lost pages");
+    drop(crashed);
+    std::fs::remove_dir_all(&copy).unwrap();
+    fx.close();
 }
 
 /// Crash during a build that fails, and during one that uses its pages again, with checkpoints and

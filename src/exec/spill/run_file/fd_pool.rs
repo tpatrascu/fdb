@@ -245,6 +245,8 @@ pub struct RunFdPool {
     evictions: AtomicU64,
     reopens: AtomicU64,
     blocks_decoded: AtomicU64,
+    /// Set for the pool of a database, whose durable files count for its size.
+    usage: OnceLock<Arc<DiskUsage>>,
 }
 
 impl Default for RunFdPool {
@@ -264,6 +266,38 @@ impl RunFdPool {
             evictions: AtomicU64::new(0),
             reopens: AtomicU64::new(0),
             blocks_decoded: AtomicU64::new(0),
+            usage: OnceLock::new(),
+        }
+    }
+
+    /// Count the durable files that are written with this pool as those of a database.
+    pub(crate) fn count_in(&self, usage: &Arc<DiskUsage>) {
+        let _ = self.usage.set(Arc::clone(usage));
+    }
+
+    /// Whether the size of the database is limited.
+    pub(crate) fn is_limited(&self) -> bool {
+        self.usage.get().is_some_and(|usage| usage.is_limited())
+    }
+
+    /// Before a durable file of a view grows by `bytes`. The result is held until they are written.
+    pub(crate) fn grow_view_file(&self, bytes: u64) -> Result<Option<Growth>> {
+        self.usage
+            .get()
+            .map(|usage| usage.grow(Kind::Views, bytes))
+            .transpose()
+    }
+
+    /// Before a run grows by `bytes`, which is a temporary file if it has a handle. The result is
+    /// held until they are written.
+    pub(in crate::exec::spill) fn grow_run(
+        &self,
+        spill_file: Option<&Arc<SpillFile>>,
+        bytes: u64,
+    ) -> Result<Option<Growth>> {
+        match spill_file {
+            Some(handle) => handle.try_reserve_spill_bytes(bytes).map(|()| None),
+            None => self.grow_view_file(bytes),
         }
     }
 

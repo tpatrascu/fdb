@@ -47,6 +47,8 @@ pub(super) fn is_temporary(error: &Error, of_source: bool) -> bool {
             requested, limit, ..
         } => requested <= limit,
         Error::BufferPoolFull | Error::PagePinned(_) => true,
+        // The host makes room without touching the subscription.
+        Error::DatabaseFull { .. } => true,
         // Other transactions, or a new index, are in the way. A long query keeps old versions of a row, which fill
         // its page.
         Error::WriteConflict { .. }

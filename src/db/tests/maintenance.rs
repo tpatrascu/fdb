@@ -10,6 +10,7 @@ use arrow_array::types::{Int64Type, UInt64Type};
 use super::crash_copy::{copy_all_but_log, crash_copy};
 use super::*;
 use crate::btree::collect_leaves_in_range;
+use crate::page::index_page::{IndexInternalRef, IndexLeafRef};
 use crate::storage::disk::IoEvent;
 use crate::{CancelToken, PaxRangeCursor, SqlSession};
 
@@ -186,7 +187,7 @@ pub(super) fn check_pages(db: &Database) -> (Vec<Vec<PageId>>, usize) {
             assert!(used.insert(page), "{page:?} is used twice");
         }
     }
-    let (next_page, mut free) = db.disk.alloc_state();
+    let (next_page, mut free, _) = db.disk.alloc_state();
     while !free.is_none() {
         assert!(used.insert(free), "{free:?} is free and used");
         free = crate::page::read_free_page_next(&db.disk.read_page(free).unwrap());
@@ -801,4 +802,137 @@ fn a_cancelled_vacuum_leaves_a_table_that_the_next_one_can_finish() {
     check_index(&fx.db, a, &rows);
     drop(sql);
     fx.close();
+}
+
+/// The leaves of an index from left to right. Checks the whole tree: every key is where a search
+/// looks for it, and the leaves are linked.
+fn index_leaves(db: &Database, index: &IndexHandle) -> Vec<PageId> {
+    fn walk(
+        db: &Database,
+        page_id: PageId,
+        low: &[u8],
+        high: Option<&[u8]>,
+        leaves: &mut Vec<PageId>,
+    ) -> u16 {
+        let page = db.bp.fetch_read(page_id).unwrap();
+        let in_range = |key: &[u8]| key >= low && high.is_none_or(|high| key < high);
+        if let Ok(leaf) = IndexLeafRef::new(&page) {
+            assert_eq!(leaf.high_key(), high, "{page_id:?}");
+            assert!((0..leaf.entry_count()).all(|i| in_range(leaf.key_at(i))));
+            leaves.push(page_id);
+            return 0;
+        }
+        let node = IndexInternalRef::new(&page).unwrap();
+        assert_eq!(node.high_key(), high, "{page_id:?}");
+        let keys: Vec<_> = (0..node.entry_count()).map(|i| node.key_at(i)).collect();
+        assert!(keys.is_sorted_by(|a, b| a < b) && keys.iter().all(|key| in_range(key)));
+        for child in 0..=keys.len() {
+            let low = if child == 0 { low } else { keys[child - 1] };
+            let high = keys.get(child).copied().or(high);
+            let level = walk(db, node.nth_child(child), low, high, leaves);
+            assert_eq!(level + 1, node.level());
+        }
+        node.level()
+    }
+    let mut leaves = Vec::new();
+    walk(db, index.root_page(), &[], None, &mut leaves);
+    for (i, &leaf) in leaves.iter().enumerate() {
+        let page = db.bp.fetch_read(leaf).unwrap();
+        let leaf = IndexLeafRef::new(&page).unwrap();
+        let before = i.checked_sub(1).map_or(PageId::NONE, |i| leaves[i]);
+        assert_eq!(leaf.prev_leaf(), before);
+        assert_eq!(
+            leaf.next_leaf(),
+            *leaves.get(i + 1).unwrap_or(&PageId::NONE)
+        );
+    }
+    leaves
+}
+
+#[test]
+fn a_vacuum_frees_the_empty_leaves_of_an_index() {
+    for seed in 1..=8 {
+        println!("seed {seed}");
+        let mut rng = Rng(seed);
+        let mut fx = Fixture::new(&format!("index_leaves_{seed}"));
+        let mut session = SqlSession::new(Arc::clone(&fx.db));
+        session
+            .execute_batch(
+                "CREATE TABLE t (k BIGINT NOT NULL, v VARCHAR); CREATE INDEX t_v ON t (v)",
+            )
+            .unwrap();
+        // Long keys make a high tree, and keys of different lengths uneven pages.
+        let widest = 1 + rng.below(1500);
+        let mut rows = BTreeMap::new();
+        for step in 0..8 {
+            let table = fx.db.table_id("t").unwrap();
+            let mut txn = fx.db.begin_txn();
+            for _ in 0..rng.below(600) {
+                let key = rng.below(1000) as i64;
+                let v = format!("{key:04}{}", "x".repeat(rng.below(widest) as usize));
+                let id = txn
+                    .insert(table, vec![Value::Int64(key), Value::VarChar(v.clone())])
+                    .unwrap();
+                rows.insert(id, (key, v));
+            }
+            let (from, to) = (rng.below(1200) as i64 - 100, rng.below(1200) as i64);
+            let everything = step == 7 || rng.below(6) == 0;
+            rows.retain(|&id, (key, _)| {
+                let delete = everything || (from..to).contains(key);
+                assert!(!delete || txn.delete(table, id).unwrap());
+                !delete
+            });
+            txn.commit().unwrap();
+            fx.db.vacuum(table).unwrap();
+
+            let index = fx.db.table_index_handles(table).remove(0);
+            let leaves = index_leaves(&fx.db, &index);
+            let empty = (leaves.iter())
+                .filter(|&&leaf| {
+                    let page = fx.db.bp.fetch_read(leaf).unwrap();
+                    IndexLeafRef::new(&page).unwrap().entry_count() == 0
+                })
+                .count();
+            let pages = crate::index::collect_index_pages(&fx.db.bp, &index).unwrap();
+            // One for each page above, at most.
+            assert!(empty <= (pages.len() - leaves.len()).max(1));
+            if rows.is_empty() {
+                assert_eq!((leaves.len(), empty), (1, 1));
+            }
+            let mut entries = Vec::new();
+            crate::index::index_scan_range(&fx.db.bp, &index, &[], None, |id| {
+                entries.push(id);
+                Ok(true)
+            })
+            .unwrap();
+            let mut expected: Vec<_> = rows.iter().map(|(id, (_, v))| (v, *id)).collect();
+            expected.sort();
+            let expected: Vec<_> = expected.into_iter().map(|(_, id)| id).collect();
+            assert_eq!(entries, expected);
+            assert_eq!(check_pages(&fx.db).1, 0, "lost pages");
+
+            if rng.below(3) == 0 {
+                // What a crash leaves has the same tree.
+                if rng.below(2) == 0 {
+                    fx.db.checkpoint().unwrap();
+                }
+                fx.db.wal.flush_sync().unwrap();
+                let copy = fx.dir.with_extension("crash");
+                crash_copy(&fx.dir, &copy);
+                let db = Database::open(&copy, config(false)).unwrap();
+                let index = db.table_index_handles(table).remove(0);
+                assert_eq!(index_leaves(&db, &index), leaves);
+                assert_eq!(check_pages(&db).1, 0, "lost pages");
+                drop(session);
+                drop(fx.db);
+                std::fs::remove_dir_all(&fx.dir).unwrap();
+                std::fs::rename(&copy, &fx.dir).unwrap();
+                drop(db);
+                fx.db = Arc::new(Database::open(&fx.dir, config(false)).unwrap());
+                session = SqlSession::new(Arc::clone(&fx.db));
+            }
+        }
+        drop(session);
+        fx.close();
+    }
 }

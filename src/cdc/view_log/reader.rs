@@ -115,6 +115,9 @@ impl Epoch {
             if next > m.durable {
                 return match (st.reader_failure(), &st.terminal) {
                     (Some(_), Some(err)) if st.ended => Err(err.to_error(name)),
+                    (Some(_), _) if let Some((used, limit)) = st.database_full => {
+                        Err(Error::DatabaseFull { used, limit })
+                    }
                     (Some(reason), _) => Err(Error::CdcRepairRequired {
                         at_commit_ts: next,
                         reason: reason.to_owned(),
