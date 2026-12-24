@@ -3943,3 +3943,126 @@ fn the_first_views_can_be_created_at_the_same_time() {
         std::fs::remove_dir_all(dir).unwrap();
     }
 }
+
+/// Sessions commit to the same views and are cancelled at random moments, while the database
+/// writes checkpoints of those views. A cancelled commit has changed nothing, gives up no view, and
+/// leaves no view stopped. `FDB_CANCEL_SEED` selects the seed.
+#[test]
+fn cancelled_commits_race_others_and_checkpoints() {
+    use fdb::{CancelToken, Error, SqlResult, SqlSession};
+    use std::time::Duration;
+    const WRITERS: i64 = 4;
+    const ROUNDS: i64 = 60;
+    let seed: u64 = std::env::var("FDB_CANCEL_SEED").map_or(0xF5, |seed| seed.parse().unwrap());
+    println!("seed {seed}");
+    let dir = test_dir("cancelled_commits");
+    let cfg = DbConfig {
+        sync_on_commit: false,
+        ..Default::default()
+    };
+    let db = Arc::new(Database::open(&dir, cfg).unwrap());
+    let mut session = SqlSession::new(Arc::clone(&db));
+    session
+        .execute("CREATE TABLE t (id BIGINT PRIMARY KEY, w BIGINT, n BIGINT)")
+        .unwrap();
+    let joined = "SELECT t.id, x.i FROM t, generate_series(1, t.n) AS x(i)";
+    let counted = "SELECT t.w, COUNT(*) AS c FROM t, generate_series(1, t.n) AS x(i) GROUP BY t.w";
+    let views = [
+        ("durable", "", joined),
+        ("durable_counted", "", counted),
+        ("memory", "IN MEMORY", joined),
+        ("limited", "IN MEMORY (limit_step_ms = 600000)", counted),
+    ];
+    for (name, storage, query) in views {
+        let sql = format!("CREATE MATERIALIZED VIEW {name} {storage} AS {query}");
+        session.execute(&sql).unwrap();
+    }
+    let (cancelled, committed) = (AtomicUsize::new(0), AtomicUsize::new(0));
+    let done = AtomicUsize::new(0);
+    let kept: Vec<i64> = thread::scope(|scope| {
+        let writers: Vec<_> = (0..WRITERS)
+            .map(|writer| {
+                let (db, cancelled, committed, done) = (&db, &cancelled, &committed, &done);
+                scope.spawn(move || {
+                    let mut random = (seed ^ writer as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+                    let mut session = SqlSession::new(Arc::clone(db));
+                    let mut kept = Vec::new();
+                    // Settles where about half of the commits are cancelled, however fast they are.
+                    let mut longest = 20_000;
+                    for round in 0..ROUNDS {
+                        random ^= random << 13;
+                        random ^= random >> 7;
+                        random ^= random << 17;
+                        let id = round * WRITERS + writer;
+                        let token = CancelToken::new();
+                        session.set_cancel_token(Some(token.clone()));
+                        let delay = Duration::from_micros(random % longest);
+                        let cancel = scope.spawn(move || {
+                            thread::sleep(delay);
+                            token.cancel();
+                        });
+                        let sql = format!("INSERT INTO t VALUES ({id}, {writer}, 400)");
+                        match session.execute(&sql) {
+                            Ok(_) => {
+                                committed.fetch_add(1, Ordering::Relaxed);
+                                kept.push(id);
+                                longest = (longest * 2 / 3).max(100);
+                            }
+                            Err(Error::Cancelled) => {
+                                cancelled.fetch_add(1, Ordering::Relaxed);
+                                longest = longest * 3 / 2;
+                            }
+                            Err(err) => panic!("{err:?}"),
+                        }
+                        cancel.join().unwrap();
+                    }
+                    done.fetch_add(1, Ordering::Release);
+                    kept
+                })
+            })
+            .collect();
+        while done.load(Ordering::Acquire) < WRITERS as usize
+            && !writers.iter().any(|w| w.is_finished())
+        {
+            db.checkpoint().unwrap();
+        }
+        writers
+            .into_iter()
+            .flat_map(|w| w.join().unwrap())
+            .collect()
+    });
+    println!("{cancelled:?} cancelled, {committed:?} committed");
+    assert!(cancelled.into_inner() > 10 && committed.into_inner() > 10);
+    assert_eq!(db.stats().in_memory_views.evictions, 0);
+
+    // One more commit to each view.
+    session
+        .execute("INSERT INTO t VALUES (1000000, 0, 3)")
+        .unwrap();
+    let rows = |session: &mut SqlSession, sql: &str| match session.execute(sql).unwrap() {
+        SqlResult::Query { rows, .. } => {
+            let mut rows: Vec<_> = rows.iter().map(|r| format!("{r:?}")).collect();
+            rows.sort();
+            rows
+        }
+        other => panic!("{other:?}"),
+    };
+    let count = |session: &mut SqlSession| rows(session, "SELECT id FROM t").len();
+    assert_eq!(count(&mut session), kept.len() + 1);
+    for (name, _, query) in views {
+        let found = rows(&mut session, &format!("SELECT * FROM {name}"));
+        assert!(found == rows(&mut session, query), "{name}");
+    }
+    drop(session);
+    let cfg = db.config().clone();
+    drop(Arc::into_inner(db).unwrap());
+    let db = Arc::new(Database::open(&dir, cfg).unwrap());
+    let mut session = SqlSession::new(Arc::clone(&db));
+    assert_eq!(count(&mut session), kept.len() + 1);
+    for (name, _, query) in &views[..2] {
+        let found = rows(&mut session, &format!("SELECT * FROM {name}"));
+        assert!(found == rows(&mut session, query), "{name} reopened");
+    }
+    drop((session, db));
+    let _ = std::fs::remove_dir_all(&dir);
+}

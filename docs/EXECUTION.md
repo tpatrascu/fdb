@@ -667,10 +667,16 @@ Contributors implementing custom sources, operators, or sinks must satisfy this 
 
 ### Cancellation vs Pipeline-Local Early Stop
 
-`CancelToken` ([sql/executor.rs](../src/sql/executor.rs)) wraps `Arc<AtomicBool>` (`Send + Sync`, cloneable across threads) and feeds `ExecContext::cancelled`:
+`CancelToken` ([sql/executor.rs](../src/sql/executor.rs)) is `Send + Sync`, can be cloned across threads, and feeds `ExecContext::cancelled`:
 
 - **Query-wide cancellation (`ctx.is_cancelled() == true`)**: Workers exit promptly, and `execute_pipeline` returns `Err(Error::Cancelled)` **without** calling `combine` or `finalize` (releasing all RAII `MemoryReservation`s and `SpillFile`s on drop).
 - **Pipeline-local early stop (`Ok(false)` from an operator or sink, e.g. `LIMIT` satisfied)**: Stops pulling upstream batches, drains downstream flushers, and **cleanly runs `combine` and `finalize`** so collected rows are preserved.
+
+Everything outside of the pipelines finds the token of the session through the thread, in [`exec/stop.rs`](../src/exec/stop.rs):
+
+- **`stop::check()` belongs into every loop** over rows, pages or batches. It fails once the statement was cancelled. The threads of the pool take the token over from the one that gives them work.
+- **`stop::shield()` hides the token** for work that has to be finished: undoing a write, freeing pages, and a commit from its log record on. Take a last look at the token right before it.
+- **`stop::link()` calls a function when the token is cancelled,** for work that polls a flag of its own, such as the step of a view, or that sleeps.
 
 ### Lazy Result Streaming (`PipelineBatchIter`, `StageStepperState`, `SqlBatchStream`)
 

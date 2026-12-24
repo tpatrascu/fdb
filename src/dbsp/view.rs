@@ -30,7 +30,6 @@ use crate::dbsp::retire::RetireSlots;
 use crate::dbsp::step::{CommitSteps, StepControl, StepLimit, StepTimer};
 use crate::dbsp::usage::{UsageClock, ViewUsage};
 use crate::error::{Error, EvictionReason, Result};
-use crate::exec::AtomicExecutionStats;
 use crate::exec::batch::{ExecBatch, compact_owned_byte_view_record_batch, zero_col_record_batch};
 use crate::exec::spill::spine::runs_key_weight_bound;
 use crate::exec::spill::{
@@ -38,6 +37,7 @@ use crate::exec::spill::{
     ReservationKind, RetiredSpineResources, SpillManager, SpineRun, SpineRunList, SpineRuns,
     SpineSnapshot, ViewMemoryBudget, exec_batch_memory_bytes,
 };
+use crate::exec::{AtomicExecutionStats, stop};
 use crate::page::meta::{ViewRefreshMode, ViewStorage, ViewTableBinding};
 use crate::rights::rights_changed;
 use crate::sql::ir::PlanGraph;
@@ -1970,10 +1970,15 @@ impl MaterializedView {
         };
         // An evicted view has a `last_error`.
         let circuit = st.reserved();
+        // Written while commits go on. One that is cancelled must not end that.
+        let mut slots = circuit.capture_slots()?;
+        for (_, slot) in &mut slots {
+            slot.set_cancellation(Arc::clone(self.control.dropped()));
+        }
         Ok((
             ViewCapture {
                 checkpoint_ts,
-                slots: circuit.capture_slots()?,
+                slots,
             },
             circuit.snapshot_output(),
         ))
@@ -2399,6 +2404,9 @@ impl MaterializedView {
                 None => self.prepare_exact(table_deltas, view_deltas, timer),
             };
         }
+        // Whatever it failed with, or how long it took: the commit fails, and nothing happens to
+        // the view.
+        stop::check_statement()?;
         let reason = match (&attempt, timer.exceeded()) {
             // The commit skips it.
             (Err(Error::Cancelled), _) if self.is_cancelled() => return Err(Error::Cancelled),

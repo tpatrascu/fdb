@@ -11,6 +11,7 @@ use sqlparser::tokenizer::{Location, Token, Tokenizer};
 use super::temp_store::SessionCatalog;
 use crate::db::Database;
 use crate::error::{Error, Result};
+use crate::exec::stop;
 use crate::ingest::RelationId;
 use crate::page::meta::{
     OrdinaryViewEntry, RequestedStorage, TriggerEvent, ViewCatalogEntry, ViewCheckOption,

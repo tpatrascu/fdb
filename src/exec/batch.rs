@@ -3200,6 +3200,7 @@ pub fn rows_to_record_batch(schema: &SchemaRef, rows: &[Vec<Value>]) -> Result<R
 
     let mut columns: Vec<ArrayRef> = Vec::with_capacity(n_cols);
     for (col_idx, field) in schema.fields().iter().enumerate() {
+        super::stop::check()?;
         let target_type = arrow_type_to_fdb(field.data_type())?;
         let arr: ArrayRef = match target_type {
             DataType::Bool => {

@@ -320,3 +320,76 @@ fn vacuum_reclaims_versions_with_missing_transaction_statuses() {
     drop(db);
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+/// Undoing goes page by page. Rows of another transaction on the same pages stay, and nothing is
+/// left for a vacuum, neither in the table nor in its indexes, which queries would not show.
+#[test]
+fn aborting_many_rows_leaves_nothing_behind() {
+    const ROWS: i64 = 6_000;
+    let dir = test_dir("mvcc_abort_many");
+    let config = DbConfig {
+        sync_on_commit: false,
+        ..Default::default()
+    };
+    let db = Database::open(&dir, config.clone()).unwrap();
+    let columns = vec![
+        ColumnDef::new("k", DataType::Int64, false),
+        ColumnDef::new("s", DataType::VarChar, false),
+    ];
+    let tid = db.create_table("t", columns).unwrap();
+    db.create_index("t_k", tid, vec![0], false).unwrap();
+    db.create_index("t_s", tid, vec![1, 0], false).unwrap();
+    // The second index is not filled in the order of the rows.
+    let row = |i: i64, name: &str| {
+        let k = i * 7_919 % ROWS;
+        vec![Value::Int64(k), Value::VarChar(format!("{name} {k}"))]
+    };
+    let mut first = db.begin_txn();
+    let old: Vec<_> = (0..ROWS)
+        .map(|i| first.insert(tid, row(i, "old")).unwrap())
+        .collect();
+    first.commit().unwrap();
+
+    let mut other = db.begin_txn();
+    let mut aborted = db.begin_txn();
+    let mut kept = Vec::new();
+    for i in 0..ROWS {
+        aborted.insert(tid, row(i, "aborted")).unwrap();
+        if i % 3 == 0 {
+            kept.push(other.insert(tid, row(i, "other")).unwrap());
+        }
+        if i % 2 == 0 {
+            assert!(aborted.delete(tid, old[i as usize]).unwrap());
+        }
+    }
+    aborted.abort().unwrap();
+    other.commit().unwrap();
+
+    let check = |db: &Database| {
+        let txn = db.begin_txn();
+        for (i, id) in old.iter().enumerate() {
+            let found = txn.get(tid, *id).unwrap().unwrap();
+            assert_eq!(found.values, row(i as i64, "old"));
+        }
+        for (i, id) in kept.iter().enumerate() {
+            let found = txn.get(tid, *id).unwrap().unwrap();
+            assert_eq!(found.values, row(i as i64 * 3, "other"));
+        }
+        txn.commit().unwrap();
+    };
+    check(&db);
+    let stats = db.vacuum(tid).unwrap();
+    assert_eq!(stats.slots_reclaimed, 0, "{stats:?}");
+    assert_eq!(stats.index_entries_reclaimed, 0, "{stats:?}");
+
+    drop(db);
+    let db = Database::open(&dir, config).unwrap();
+    check(&db);
+    let stats = db.vacuum(tid).unwrap();
+    assert_eq!(
+        (stats.slots_reclaimed, stats.index_entries_reclaimed),
+        (0, 0)
+    );
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}

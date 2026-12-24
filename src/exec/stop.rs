@@ -2,13 +2,23 @@
 //!
 //! Most loops get a flag passed and look at it between batches. That is often enough as long as a
 //! batch is small, but a few long texts make a batch take many milliseconds, and encoding keys,
-//! sorting, copying and evaluating expressions know no flag. A step of a view has to end soon after
-//! its time is up, so it runs [`polling`] its flag, and these functions look at it through the
-//! thread. Outside of [`polling`] a look costs next to nothing and finds nothing.
+//! sorting, copying and evaluating expressions know no flag. Reading and writing pages and rows
+//! does not know one either. These functions look at a flag through the thread. Without one, a look
+//! costs next to nothing and finds nothing.
+//!
+//! There are two kinds of work with a flag:
+//! - A step of a view runs [`polling`] its own flag. It has to end soon after its time is up.
+//! - A statement that the host can cancel runs [`cancellable`]. What has a flag of its own, such as
+//!   a view, is linked to its [`Cancellation`], see [`link`].
+//!
+//! Whatever must not stop halfway holds a [`shield`]: a commit once its record may be written,
+//! undoing, and giving back pages after an error. **New code that changes something in several steps
+//! needs one too,** because everything it calls may look at the flag, now or later.
 
 use std::cell::RefCell;
-use std::sync::Arc;
+use std::marker::PhantomData;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use arrow_array::{Array, ArrayRef, RecordBatch, UInt32Array, make_array};
 use arrow_data::transform::{Capacities, MutableArrayData};
@@ -20,37 +30,196 @@ use crate::error::{Error, Result};
 const INTERVAL: usize = 64 * 1024;
 
 thread_local! {
-    static FLAG: RefCell<Option<Arc<AtomicBool>>> = const { RefCell::new(None) };
+    static CURRENT: RefCell<Option<Current>> = const { RefCell::new(None) };
 }
 
-/// Run `work` on this thread so that [`check`] looks at `flag`.
-pub(crate) fn polling<T>(flag: &Arc<AtomicBool>, work: impl FnOnce() -> T) -> T {
-    struct Restore(Option<Arc<AtomicBool>>);
-    impl Drop for Restore {
-        fn drop(&mut self) {
-            FLAG.set(self.0.take());
-        }
+/// What the work of a thread looks at.
+#[derive(Clone)]
+pub(crate) struct Current {
+    flag: Arc<AtomicBool>,
+    /// The statement that the work belongs to, if it can be cancelled.
+    statement: Option<Arc<Cancellation>>,
+}
+
+/// Restores what the thread looked at before, also on a panic.
+#[must_use]
+pub(crate) struct Restore {
+    before: Option<Current>,
+    /// It belongs to this thread.
+    _thread: PhantomData<*const ()>,
+}
+
+impl Drop for Restore {
+    fn drop(&mut self) {
+        CURRENT.set(self.before.take());
     }
-    let _restore = Restore(FLAG.replace(Some(Arc::clone(flag))));
+}
+
+fn enter(current: Option<Current>) -> Restore {
+    Restore {
+        before: CURRENT.replace(current),
+        _thread: PhantomData,
+    }
+}
+
+/// Run `work` on this thread so that [`check`] looks at `flag`. It still belongs to the same
+/// statement, which should be [linked](link) to the flag.
+pub(crate) fn polling<T>(flag: &Arc<AtomicBool>, work: impl FnOnce() -> T) -> T {
+    let _restore = enter(Some(Current {
+        flag: Arc::clone(flag),
+        statement: statement(),
+    }));
     work()
 }
 
-/// Whether this thread is inside of [`polling`].
+/// Run `work` on this thread so that `statement` can cancel it. Without one, `work` keeps what the
+/// thread looks at.
+pub(crate) fn cancellable<T>(statement: Option<&Arc<Cancellation>>, work: impl FnOnce() -> T) -> T {
+    let _restore = statement.map(|statement| {
+        enter(Some(Current {
+            flag: Arc::clone(&statement.flag),
+            statement: Some(Arc::clone(statement)),
+        }))
+    });
+    work()
+}
+
+/// Until the result is dropped, nothing on this thread stops.
+pub(crate) fn shield() -> Restore {
+    enter(None)
+}
+
+/// What this thread looks at, to hand to a helper thread.
+pub(crate) fn current() -> Option<Current> {
+    CURRENT.with_borrow(Clone::clone)
+}
+
+/// Run `work` on a helper thread with the [`current`] of the thread that it helps.
+pub(crate) fn helping<T>(current: Option<Current>, work: impl FnOnce() -> T) -> T {
+    let _restore = enter(current);
+    work()
+}
+
+/// The flag that [`check`] looks at, to pass to work that polls one. Without one, a flag that nobody
+/// sets.
+pub(crate) fn flag() -> Arc<AtomicBool> {
+    CURRENT.with_borrow(|current| match current {
+        Some(current) => Arc::clone(&current.flag),
+        None => Arc::default(),
+    })
+}
+
+/// Whether [`check`] looks at a flag.
 pub(crate) fn is_polling() -> bool {
-    FLAG.with_borrow(Option::is_some)
+    CURRENT.with_borrow(Option::is_some)
+}
+
+/// The statement that this thread works for, if it can be cancelled.
+pub(crate) fn statement() -> Option<Arc<Cancellation>> {
+    CURRENT.with_borrow(|current| current.as_ref()?.statement.clone())
+}
+
+/// Call `stop` if the statement of this thread is cancelled before the result is dropped, or if it
+/// already was. `None` if it cannot be cancelled.
+pub(crate) fn link(stop: impl Fn() + Send + 'static) -> Option<Link> {
+    statement().map(|statement| statement.link(stop))
 }
 
 /// [`Error::Cancelled`] if the work of this thread was stopped.
 #[inline]
 pub(crate) fn check() -> Result<()> {
-    let stopped = FLAG.with_borrow(|flag| {
-        flag.as_ref()
-            .is_some_and(|flag| flag.load(Ordering::Relaxed))
+    let stopped = CURRENT.with_borrow(|current| {
+        current
+            .as_ref()
+            .is_some_and(|current| current.flag.load(Ordering::Relaxed))
     });
     if stopped {
         Err(Error::Cancelled)
     } else {
         Ok(())
+    }
+}
+
+/// [`Error::Cancelled`] if the statement of this thread was cancelled. Other than [`check`], it does
+/// not count that a view was stopped.
+pub(crate) fn check_statement() -> Result<()> {
+    match statement() {
+        Some(statement) if statement.is_cancelled() => Err(Error::Cancelled),
+        _ => Ok(()),
+    }
+}
+
+/// Cancels statements, and with them everything that has a flag of its own.
+///
+/// Lock order: `links`, then whatever a link locks.
+#[derive(Default)]
+pub(crate) struct Cancellation {
+    flag: Arc<AtomicBool>,
+    links: Mutex<Links>,
+}
+
+#[derive(Default)]
+struct Links {
+    next_id: u64,
+    stops: Vec<(u64, Box<dyn Fn() + Send>)>,
+}
+
+impl Cancellation {
+    pub(crate) fn flag(&self) -> &AtomicBool {
+        &self.flag
+    }
+
+    pub(crate) fn is_cancelled(&self) -> bool {
+        self.flag.load(Ordering::Acquire)
+    }
+
+    /// Cannot be undone.
+    pub(crate) fn cancel(&self) {
+        self.flag.store(true, Ordering::Release);
+        for (_, stop) in &self.lock_links().stops {
+            stop();
+        }
+    }
+
+    /// Call `stop` when this is cancelled, or now if it already is, but not once the result was
+    /// dropped. The oldest link comes first. It must not block for long, or drop a link of the same `Cancellation`.
+    pub(crate) fn link(self: &Arc<Self>, stop: impl Fn() + Send + 'static) -> Link {
+        let mut links = self.lock_links();
+        // Under the lock: either `cancel` finds the link, or this finds the flag.
+        if self.is_cancelled() {
+            stop();
+        }
+        let id = links.next_id;
+        links.next_id += 1;
+        links.stops.push((id, Box::new(stop)));
+        Link {
+            cancellation: Arc::clone(self),
+            id,
+        }
+    }
+
+    fn lock_links(&self) -> MutexGuard<'_, Links> {
+        self.links.lock().unwrap_or_else(|p| p.into_inner())
+    }
+}
+
+/// See [`Cancellation::link`].
+#[must_use]
+pub(crate) struct Link {
+    cancellation: Arc<Cancellation>,
+    id: u64,
+}
+
+impl Drop for Link {
+    fn drop(&mut self) {
+        let stop = {
+            // Waits for a `cancel` that is calling it.
+            let mut links = self.cancellation.lock_links();
+            let at = links.stops.iter().position(|(id, _)| *id == self.id);
+            // Keeps the order: what sets a flag was linked before what wakes up its waiters.
+            at.map(|at| links.stops.remove(at))
+        };
+        drop(stop);
     }
 }
 
@@ -179,6 +348,66 @@ mod tests {
             polling(&flag, || std::panic::resume_unwind(Box::new(())))
         }));
         assert!(unwound.is_err() && !is_polling());
+    }
+
+    #[test]
+    fn a_shield_and_a_helper_thread_see_what_they_should() {
+        let statement: Arc<Cancellation> = Arc::default();
+        cancellable(Some(&statement), || {
+            assert!(check().is_ok());
+            statement.cancel();
+            assert!(check().is_err() && check_statement().is_err());
+            {
+                let _shield = shield();
+                assert!(check().is_ok() && check_statement().is_ok() && link(|| ()).is_none());
+            }
+            assert!(check().is_err());
+            // Another flag does not hide which statement it is.
+            polling(&Arc::default(), || {
+                assert!(check().is_ok() && check_statement().is_err());
+            });
+            // Nothing to replace it with.
+            cancellable(None, || assert!(check().is_err()));
+
+            let current = current();
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    assert!(check().is_ok());
+                    helping(current, || assert!(check().is_err()));
+                    assert!(!is_polling());
+                });
+            });
+        });
+        assert!(!is_polling());
+        // A step that ran out of time is not a cancelled statement.
+        let stopped = Arc::new(AtomicBool::new(true));
+        cancellable(Some(&Arc::default()), || {
+            polling(&stopped, || {
+                assert!(check().is_err() && check_statement().is_ok());
+            });
+        });
+    }
+
+    #[test]
+    fn a_link_is_called_unless_it_was_dropped() {
+        let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let add = |n: usize| {
+            let count = Arc::clone(&count);
+            move || {
+                count.fetch_add(n, Ordering::Relaxed);
+            }
+        };
+        let statement: Arc<Cancellation> = Arc::default();
+        let kept = statement.link(add(1));
+        drop(statement.link(add(10)));
+        assert_eq!(count.load(Ordering::Relaxed), 0);
+        statement.cancel();
+        assert_eq!(count.load(Ordering::Relaxed), 1);
+        // Too late for `cancel` to find it.
+        let late = statement.link(add(100));
+        assert_eq!(count.load(Ordering::Relaxed), 101);
+        drop((kept, late));
+        assert!(statement.lock_links().stops.is_empty());
     }
 
     #[test]

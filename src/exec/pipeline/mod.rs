@@ -74,6 +74,8 @@ pub struct ExecContext<'a> {
     session_settings: SessionExecSettings,
     stmt_state: Arc<crate::exec::xxh3::StatementExecState>,
     relief: OnceLock<Arc<pressure::ReliefRegistry>>,
+    /// Wakes up `relief` if the statement is cancelled.
+    relief_link: OnceLock<super::stop::Link>,
 }
 
 impl<'a> ExecContext<'a> {
@@ -144,6 +146,7 @@ impl<'a> ExecContext<'a> {
                 session_settings.random_seed,
             ),
             relief: OnceLock::new(),
+            relief_link: OnceLock::new(),
         }
     }
 
@@ -171,6 +174,7 @@ impl<'a> ExecContext<'a> {
             session_settings: SessionExecSettings::from_config(config),
             stmt_state: crate::exec::xxh3::StatementExecState::current_or_new(None),
             relief: OnceLock::new(),
+            relief_link: OnceLock::new(),
         }
     }
 
@@ -199,6 +203,7 @@ impl<'a> ExecContext<'a> {
             session_settings: SessionExecSettings::from_config(config),
             stmt_state: crate::exec::xxh3::StatementExecState::current_or_new(None),
             relief: OnceLock::new(),
+            relief_link: OnceLock::new(),
         }
     }
 
@@ -227,6 +232,7 @@ impl<'a> ExecContext<'a> {
             session_settings: SessionExecSettings::from_config(config),
             stmt_state: crate::exec::xxh3::StatementExecState::current_or_new(None),
             relief: OnceLock::new(),
+            relief_link: OnceLock::new(),
         }
     }
 
@@ -313,8 +319,20 @@ impl<'a> ExecContext<'a> {
     }
 
     pub(crate) fn relief_registry(&self) -> &Arc<pressure::ReliefRegistry> {
-        self.relief
-            .get_or_init(|| Arc::new(pressure::ReliefRegistry::new(self.worker_threads())))
+        self.relief.get_or_init(|| {
+            let relief = Arc::new(pressure::ReliefRegistry::new(self.worker_threads()));
+            // Whoever waits there looks at the flag only when it is woken up.
+            let waiting = Arc::downgrade(&relief);
+            let wake = move || {
+                if let Some(relief) = waiting.upgrade() {
+                    relief.wake();
+                }
+            };
+            if let Some(link) = super::stop::link(wake) {
+                _ = self.relief_link.set(link);
+            }
+            relief
+        })
     }
 
     pub(crate) fn active_relief_registry(&self) -> Option<&pressure::ReliefRegistry> {

@@ -32,6 +32,7 @@ use arrow_array::Int64Array;
 
 use crate::error::{Error, Result};
 use crate::exec::batch::{ExecBatch, rows_to_record_batch};
+use crate::exec::stop;
 use crate::types::{
     ColumnDef, OrdValue, RowTuple, TableId, TableSchema, TxnId, Value, ViewId, Weight, read_u8,
     read_u32, read_u64,
@@ -838,6 +839,7 @@ pub(crate) fn fold_weighted_rows(
     use std::collections::btree_map::Entry;
     let mut folded = BTreeMap::new();
     for row in rows {
+        stop::check()?;
         let (row, weight) = row?;
         if weight == 0 {
             continue;
@@ -894,6 +896,7 @@ pub fn consolidate_pending_deltas(
     let mut rows: Vec<Vec<Value>> = Vec::with_capacity(folded.len());
     let mut weights: Vec<i64> = Vec::with_capacity(folded.len());
     for (tuple, w) in folded {
+        stop::check()?;
         rows.push(tuple.into_iter().map(|ov| ov.0).collect());
         weights.push(w);
     }

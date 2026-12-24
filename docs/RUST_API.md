@@ -855,6 +855,7 @@ See [EXECUTION.md](EXECUTION.md) for the full push-pipeline lifecycle and spill 
 | `in_transaction` | `(&self) -> bool` | `true` when an explicit `BEGIN` transaction is open. |
 | `set_user` | `(&mut self, user: Option<&str>) -> Result<()>` | Run the following calls with the rights of a user, or without limits for `None`. See [below](#sessions-with-a-user). |
 | `user` | `(&self) -> Option<&str>` | The user that calls run as. |
+| `set_cancel_token` | `(&mut self, token: Option<CancelToken>)` | Lets another thread [cancel](#cancel-a-statement) the following calls. |
 | `last_original_error` | `(&self) -> Option<Arc<Error>>` | The full error behind the last one that a call or stream with a user returned. |
 | `ingest_target` | `(&self, relation: &str) -> Result<IngestTarget>` | Like `Database::ingest_target`, but with a user only for [what it reads](#z-sets-of-a-user). |
 | `apply_zset` | `(&mut self, delta: &[IngestDelta]) -> Result<IngestCounts>` | Like `OwnedTransaction::apply_zset`, in the open transaction or in one of its own. With a user, checks every row. |
@@ -1076,6 +1077,46 @@ pub enum SqlResult {
   `CHECKPOINT`.
 - `SqlResult::format_pretty(&self) -> String` formats any variant as an ASCII table or status line.
 
+### Cancel a statement
+
+Give the session a token and cancel it from any thread. The running call then fails with
+`Error::Cancelled` and has changed nothing:
+
+```rust
+let token = fdb::CancelToken::new();
+session.set_cancel_token(Some(token.clone()));
+std::thread::spawn(move || {
+    std::thread::sleep(std::time::Duration::from_secs(5));
+    token.cancel();
+});
+let result = session.execute(sql);
+session.set_cancel_token(None);
+```
+
+- **The token applies to every later call,** also `prepare`, `ingest_target`, `apply_zset`,
+  `check_zset` and the streams that the session opens. It stays cancelled, so set a new one for the
+  next statement.
+- **An open transaction goes on as after any other error.** If the statement had already changed
+  rows, only `ROLLBACK` is left. Otherwise you can go on.
+- **`ROLLBACK` ignores the token.**
+- **A cancelled `COMMIT` rolls everything back** and ends the transaction. Views that it was
+  computing stay as they were, and no in-memory view is evicted. Once the commit is being written to
+  the log it can no longer be cancelled, and succeeds.
+- **A stream** returns `Some(Err(Error::Cancelled))` once, then `None`. Its own token ends it
+  without an error.
+
+A statement notices the token within a few milliseconds. Some work is always finished, so the call
+can return later:
+
+| Work | What bounds it |
+| --- | --- |
+| Undoing rows that the statement wrote | Their number: about 30 ms for 20,000 inserted rows with one index |
+| Parsing the SQL text | Its length: about 7 ms per 100 KB. For large imports use parameters or [Z-sets](#z-sets-of-a-user) |
+| Waiting for a lock | Whoever holds it: a commit that is being written, a `CHECKPOINT` or `VACUUM` of a page or batch, or a view that is being registered. A `CREATE MATERIALIZED VIEW` holds up other DDL while it reads its tables, but it can be cancelled itself |
+| Waiting for the disk, also to delete temporary files | The disk. While another program kept a virtual disk busy, cancelling the creation of a large view took up to 1 s instead of 20 ms |
+| `CREATE TABLE AS` while another transaction is active | The rest of its rows. The new table could not be dropped then, so the statement succeeds |
+| Freeing the pages of `DROP`, `TRUNCATE` and indexes | Their number, once the change is in the log |
+
 ### Streaming queries, `CancelToken`, and `ReadOnlyGuard` ([executor.rs](../src/sql/executor.rs))
 
 `SqlBatchStream<'a>` implements `Iterator<Item = Result<ExecBatch>>` and also exposes:
@@ -1089,7 +1130,8 @@ pub enum SqlResult {
 - `cancel(&self)` and `cancel_token(&self) -> CancelToken`
 
 `CancelToken` is a shared handle (`new()`, `cancel()`, `is_cancelled()`, `flag()`,
-`progress()`). Calling `cancel()` from any thread stops a running stream cleanly.
+`progress()`). Calling `cancel()` from any thread stops a running stream cleanly. The token
+of the session ends its streams [with an error](#cancel-a-statement).
 
 A stream evaluates its recursive CTEs while `execute_stream_params_with_token` or
 `execute_prepared_stream_with_token` is opening it, before the stream value exists. To watch a
@@ -1455,7 +1497,7 @@ flowchart TD
 | `RecoveryRequired(table_id)` | N/A (table/catalog left in incomplete drop or structural failure, or an ingest stream whose last commit has an unknown outcome) | Drop all handles to `Database` and reopen for recovery. |
 | `CdcSlotExpired { slot, requested_ts, min_available_ts }` | N/A | Consumer fell behind `cdc.max_retention_bytes` (or used an unpinned ad-hoc reader). Re-bootstrap via `create_cdc_slot_with_snapshot`. |
 | `ScanCursorFailed` | Active | Discard the failed `PaxRangeCursor` and open a new cursor if appropriate. |
-| `Cancelled` | Active (query aborted via `CancelToken`) | Handle cancellation cleanly; the session/transaction remains usable. |
+| `Cancelled` | Active, unless the statement had already changed rows (then only `ROLLBACK` is left) or was `COMMIT` (then rolled back) | [Set a new token](#cancel-a-statement) and go on. |
 | `MemoryLimitExceeded { requested, limit }` / `BufferPoolFull` | Active (or abort-only if during a write) | Reduce concurrency or increase `DbConfig::exec.memory_limit_bytes` / `buffer_pool_pages`. |
 
 ### Retry loop helper for `WriteConflict` and `CdcConsumerRaced`

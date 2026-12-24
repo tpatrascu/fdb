@@ -407,8 +407,8 @@ The SQL engine enforces exact MVCC semantics in two ways:
 
 When a transaction aborts ([`src/db/mod.rs`](../src/db/mod.rs)):
 1. `txn_mgr.abort` logs `TxnAbort` and marks the transaction aborted.
-2. `undo_row` clears slots created by this transaction and clears `xmax` on rows it deleted.
-3. For each entry recorded in `self.written_index_entries`, `abort_internal` calls `index_delete` **only if `self.inserted_rows.contains(&(table_id, row_id))`**.
+2. `undo_rows` clears slots created by this transaction and clears `xmax` on rows it deleted.
+3. For each entry recorded in `self.written_index_entries`, `abort_internal` calls `index_delete_all` **only if `self.inserted_rows.contains(&(table_id, row_id))`**.
    - **Why only inserted rows?** An `INSERT` allocates a brand-new `RowId` that no prior committed version ever owned, so deleting its secondary entries on abort cannot harm any other snapshot. An `UPDATE` modifies a pre-existing `RowId` that might already have owned the same `(key, RowId)` entry from an earlier committed version (e.g., `A -> B -> A` where the second update rolls back); deleting it blindly could break completeness for an older snapshot. Stale entries from aborted `UPDATE`s are therefore left to MVCC recheck and `VACUUM`.
 
 ---
@@ -551,7 +551,7 @@ Without coordination between writers and `VACUUM`, a subtle data-loss race can h
 `Database::vacuum` eliminates this race without stalling writers across a full index scan:
 - **Phase 2a (Survey):** Scans all index leaves and probes `row_has_live_key` **without** holding `index_maintenance_lock`, producing only a hint list of candidate dead keys.
 - **Phase 2b (Bounded atomic prune):** Processes candidates in batches of **`PRUNE_BATCH = 256`**, acquiring `TableHandle::index_maintenance_lock.write()` per batch, **re-checking** `row_has_live_key` under the exclusive lock, calling `prune_index_entries`, releasing the lock, and yielding (`std::thread::yield_now()`) so queued writers can proceed between batches.
-- **Invariant:** Only `INSERT` and `UPDATE` can flip `row_has_live_key` from `false` to `true`, and both hold `index_maintenance_lock.read()`. `DELETE` (stamps `xmax`), `undo_row` (clears slots or `xmax`), and base-table `vacuum_table` (clears dead slots or aborted `xmax`) can never introduce a new `(row_id, prefix)` pair, so they need not acquire `index_maintenance_lock`.
+- **Invariant:** Only `INSERT` and `UPDATE` can flip `row_has_live_key` from `false` to `true`, and both hold `index_maintenance_lock.read()`. `DELETE` (stamps `xmax`), `undo_rows` (clears slots or `xmax`), and base-table `vacuum_table` (clears dead slots or aborted `xmax`) can never introduce a new `(row_id, prefix)` pair, so they need not acquire `index_maintenance_lock`.
 - **Leaf compaction threshold:** Inside `prune_index_entries` ([`src/index/mod.rs`](../src/index/mod.rs)), any touched leaf whose `dead_bytes >= page_size / 8` (4,096 B on a 32 KiB page) is immediately compacted via `build_compacted` and logged as a `WalRecord::PageImage`. Smaller amounts of `dead_bytes` remain until either a future vacuum crosses the threshold or an insert hits `PageFull`.
 
 ---

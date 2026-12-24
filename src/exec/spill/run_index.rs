@@ -27,6 +27,7 @@ use crate::error::{Error, Result};
 use crate::exec::spill::manager::{SpillFile, SpillManager};
 use crate::exec::spill::memory::MemoryReservation;
 use crate::exec::spill::{map_spill_read_error, spill_corrupt as corrupt};
+use crate::exec::stop;
 
 /// Serialized prefix of one entry: `file_offset`, `block_len`, `row_count`, `min_len`.
 pub(crate) const ENTRY_PREFIX_LEN: usize = 20;
@@ -453,6 +454,7 @@ impl IndexSpool {
         let mut buf = [0u8; 8192];
         let mut pos = 0u64;
         while pos < self.len {
+            stop::check()?;
             let n = (self.len - pos).min(buf.len() as u64) as usize;
             let file = self.file.lease(&self.path)?;
             file.read_exact_at(&mut buf[..n], pos).map_err(|error| {

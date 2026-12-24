@@ -132,6 +132,7 @@ pub(super) fn bind_values_rows(
 ) -> Result<Vec<Vec<BoundExpr>>> {
     let mut rows = Vec::with_capacity(values.rows.len());
     for row in values.rows {
+        stop::check()?;
         if row.content.len() != arity {
             return Err(Error::SqlPlan(format!(
                 "INSERT VALUES row has {} expressions, expected {arity}",

@@ -15,6 +15,13 @@ pub(crate) fn parse_session(db: &SessionCatalog<'_>, sql: &str) -> Result<BoundS
         .map(|token| &token.token)
         .filter(|token| !matches!(token, Token::Whitespace(_) | Token::SemiColon))
         .collect();
+    // A transaction can always be ended.
+    let ends = ["commit", "end", "rollback", "abort"];
+    let ends = |token: &&Token| ends.iter().any(|kw| is_unquoted_kw(token, kw));
+    let _shield = significant.first().is_some_and(ends).then(stop::shield);
+    // The parser cannot be interrupted, so a statement with a long text is cancelled between the
+    // passes over it.
+    stop::check()?;
 
     if db.caller.is_some() {
         check_user_command(&significant)?;
@@ -1349,6 +1356,7 @@ fn parse_and_bind_tokens(
     if let Some(custom) = try_parse_custom_statement(db, &tokens, multi_msg)? {
         return Ok(custom);
     }
+    stop::check()?;
     let (clean_tokens, view_meta) = preprocess_create_view_tokens(sql, tokens)?;
     let (clean_tokens, ctas_aliases) = preprocess_ctas_tokens(clean_tokens)?;
     let mut bound = parse_single_statement(clean_tokens, empty_msg, multi_msg, |stmt, keys| {
@@ -1388,12 +1396,15 @@ pub(super) fn parse_single_statement<T>(
     // it keeps free. Reserve the stack up front, and bind inside so that the AST
     // is dropped there as well.
     crate::stack::with_syntax_headroom(depth.recursive, depth.levels, || {
+        stop::check()?;
         let (tokens, exts) = preprocess_cte_extensions(tokens)?;
+        stop::check()?;
         let mut stmts = Parser::new(&PostgreSqlDialect {})
             .with_recursion_limit(384)
             .with_tokens_with_locations(tokens)
             .parse_statements()
             .map_err(|e| Error::SqlParse(e.to_string()))?;
+        stop::check()?;
         if stmts.is_empty() {
             return Err(Error::SqlParse(empty_msg.into()));
         }

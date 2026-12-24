@@ -188,10 +188,11 @@ commit has applied them.
 
 ### Stop a view that takes too long
 
-Everything that computes the changes of a view polls a flag. [`dbsp/step.rs`](../src/dbsp/step.rs) is the only place that sets and clears it, for one of two reasons:
+Everything that computes the changes of a view polls a flag. [`dbsp/step.rs`](../src/dbsp/step.rs) is the only place that sets and clears it, for one of three reasons:
 
 - **The view is dropped or the database closes.** The flag stays set.
 - **The view has used up its [time limit](SQL.md#limit-the-time-of-a-view).** The end of the step clears the flag, so a view whose commit fails can go on.
+- **The statement was [cancelled](RUST_API.md#cancel-a-statement).** The commit fails, no view is evicted, and the end of the step clears the flag.
 
 The exact path uses one flag per view, which all its operators and spines share, because only one exact step runs at a time. Several commits can be on the fast path at once, so each has its own flag, and `DROP` sets all of them.
 

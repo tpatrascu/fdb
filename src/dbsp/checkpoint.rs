@@ -613,6 +613,7 @@ impl ViewStore {
         let mut staged = StagedRuns::default();
         let mut slots = Vec::with_capacity(capture.slots.len());
         for (id, spine) in capture.slots {
+            crate::exec::stop::check()?;
             let version = spine.version();
             let kept = st
                 .published

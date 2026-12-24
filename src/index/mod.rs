@@ -12,6 +12,7 @@ use std::sync::RwLock;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use crate::error::{Error, Result};
+use crate::exec::stop;
 use crate::index::key::{decode_entry_row_id, max_index_key_len, prefix_successor};
 use crate::page::index_page::{IndexInternalMut, IndexInternalRef, IndexLeafMut, IndexLeafRef};
 use crate::page::{PageBuf, PageHeader, PageType, stamp_page_checksum};
@@ -424,6 +425,38 @@ pub fn index_delete(bp: &BufferPool, index: &IndexHandle, entry_key: &[u8]) -> R
     Ok(true)
 }
 
+/// [`index_delete`] for many entries, which visits each leaf once.
+pub(crate) fn index_delete_all(
+    bp: &BufferPool,
+    index: &IndexHandle,
+    mut entry_keys: Vec<Vec<u8>>,
+) -> Result<()> {
+    entry_keys.sort_unstable();
+    let mut keys = entry_keys.into_iter().peekable();
+    while let Some(first) = keys.peek() {
+        // Taken for each leaf, so that others get their turn.
+        let _smo = index.smo_lock.read().unwrap();
+        let (leaf_id, _) = descend_to_leaf(bp, index, first)?;
+        let mut guard = bp.fetch_write(leaf_id)?;
+        let end = IndexLeafRef::new(&guard)?.high_key().map(<[u8]>::to_vec);
+        // The descent led here for the first key, whatever the high key is.
+        let mut next = keys.next();
+        while let Some(key) = next {
+            if guard.with_mut(|b| IndexLeafMut::open(b)?.delete_key(&key))? {
+                let lsn = bp.append_wal(TxnId::NONE, || WalRecord::IndexDelete {
+                    table_id: index.table_id(),
+                    index_id: index.index_id(),
+                    page_id: leaf_id,
+                    key,
+                })?;
+                guard.set_lsn(lsn);
+            }
+            next = keys.next_if(|key| end.as_ref().is_none_or(|end| key < end));
+        }
+    }
+    Ok(())
+}
+
 enum IndexScanPosition {
     At(Vec<u8>),
     After(Vec<u8>),
@@ -679,6 +712,7 @@ pub(crate) fn collect_index_leaf_pages(
     let mut leaves = Vec::new();
     let mut hops = 0usize;
     while !cur.is_none() {
+        stop::check()?;
         hops += 1;
         if hops > 10_000_000 {
             return Err(Error::CorruptPage {
@@ -767,6 +801,7 @@ pub(crate) fn collect_index_pages(bp: &BufferPool, index: &IndexHandle) -> Resul
     let mut pages = HashSet::new();
 
     while let Some(pid) = stack.pop() {
+        stop::check()?;
         if pid.0 < 2 || !pages.insert(pid) {
             return Err(Error::CorruptPage {
                 page_id: pid,

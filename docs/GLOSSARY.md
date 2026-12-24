@@ -47,7 +47,7 @@ Fixed-capacity in-memory page cache (`BufferPool`, configured via `DbConfig::buf
 ## C
 
 ### `CancelToken`
-Cloneable, thread-safe cooperative cancellation handle (`Arc<AtomicBool>`) for interrupting streaming SQL queries and pipeline execution. Obtain one from `SqlBatchStream::cancel_token()`, or create one up front and pass it to `SqlSession::execute_stream_params_with_token()` so cancellation can also interrupt eager upstream pipeline breakers (such as sorts or hash builds) before the first batch is yielded. Cancellation takes effect at operator and batch boundaries.
+Cloneable, thread-safe handle that cancels SQL statements. `SqlSession::set_cancel_token()` applies one to every later call of a session. For a single stream, obtain one from `SqlBatchStream::cancel_token()`, or create one up front and pass it to `SqlSession::execute_stream_params_with_token()` so cancellation can also interrupt eager upstream pipeline breakers (such as sorts or hash builds) before the first batch is yielded. Cancellation takes effect at operator and batch boundaries.
 - **Code:** [src/sql/executor.rs](../src/sql/executor.rs) (`CancelToken`)
 - **Docs:** [RUST_API.md](RUST_API.md), [EXECUTION.md](EXECUTION.md)
 

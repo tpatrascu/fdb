@@ -55,6 +55,31 @@ fn entry_sources(entry: &ViewCatalogEntry) -> ViewSources {
     ViewSources::new(&entry.table_bindings, &entry.source_view_ids)
 }
 
+/// Lets a cancelled `CREATE MATERIALIZED VIEW` stop the circuit that it seeds.
+struct SeedLink(Option<stop::Link>);
+
+impl SeedLink {
+    fn connect(circuit: &DbspCircuit, memory: &Arc<MemoryManager>) -> Self {
+        let (token, memory) = (Arc::clone(circuit.cancellation()), Arc::clone(memory));
+        Self(stop::link(move || {
+            token.store(true, AtomicOrdering::Release);
+            // It may wait there.
+            memory.notify_waiters();
+        }))
+    }
+
+    /// The circuit belongs to a view from now on, which works for others. So nothing may stop it,
+    /// and neither the caller as long as it holds the result. Fails if it is already cancelled.
+    fn disconnect(self, circuit: &DbspCircuit) -> Result<stop::Restore> {
+        drop(self.0);
+        // Nobody else knows the token yet.
+        if circuit.cancellation().load(AtomicOrdering::Acquire) {
+            return Err(Error::Cancelled);
+        }
+        Ok(stop::shield())
+    }
+}
+
 impl Database {
     pub fn get_view(&self, name: &str) -> Option<Arc<MaterializedView>> {
         self.views.get_view(name)
@@ -417,6 +442,9 @@ impl Database {
     /// [`Error::ViewMemoryExceeded`]: neither waiting nor another scan could help.
     ///
     /// Chained Sync inputs enroll snapshot-plus-delta readers at the same cut.
+    ///
+    /// A cancelled statement stops the circuit until [`SeedLink::disconnect`], which comes right
+    /// before the view exists. From there on the statement goes to its end.
     pub(crate) fn create_materialized_view_from_graph(
         &self,
         name: &str,
@@ -473,13 +501,15 @@ impl Database {
         };
         // Every circuit of this creation keeps its state in the same pool.
         let lower = || {
-            self.lower_view_circuit(
+            let circuit = self.lower_view_circuit(
                 &effective_graph,
                 &meta,
                 refresh_mode,
                 &table_stamps,
                 pool.as_ref(),
-            )
+            )?;
+            let link = SeedLink::connect(&circuit, &self.memory_mgr);
+            Ok::<_, Error>((circuit, link))
         };
         // The shared limit can be refused as well while the view reads its input.
         let out_of_memory = |err| match (err, &pool) {
@@ -494,7 +524,7 @@ impl Database {
             }
             (err, _) => err,
         };
-        let mut circuit = lower()?;
+        let (mut circuit, mut link) = lower()?;
         let (view_id, mut draft) = if pool.is_some() {
             (self.allocate_in_memory_view_id()?, None)
         } else {
@@ -536,6 +566,7 @@ impl Database {
                             .seed_view_circuit_locked(&mut circuit, false)
                             .map_err(out_of_memory)?;
                         let store = draft.as_mut().map(|d| d.store(self, seed_ts));
+                        let _shield = link.disconnect(&circuit)?;
                         let view = self.new_materialized_view(
                             view_id,
                             name,
@@ -706,6 +737,7 @@ impl Database {
                 self.validate_view_plan_stamps(&table_stamps, &view_stamps)?;
 
                 if refresh_mode == ViewRefreshMode::Async {
+                    let _shield = link.disconnect(&circuit)?;
                     let view = self.new_materialized_view(
                         view_id,
                         name,
@@ -808,7 +840,7 @@ impl Database {
                             return Ok(existing);
                         }
                         self.validate_view_plan_stamps(&table_stamps, &view_stamps)?;
-                        circuit = lower()?;
+                        (circuit, link) = lower()?;
                         continue 'snapshot;
                     }
                     if long_tail {
@@ -816,12 +848,13 @@ impl Database {
                     } else {
                         self.view_seeds.lock().unwrap().gated_history_gaps += 1;
                     }
-                    circuit = lower()?;
+                    (circuit, link) = lower()?;
                     let seed_ts = self
                         .seed_view_circuit_locked(&mut circuit, false)
                         .map_err(out_of_memory)?;
                     (seed_ts, draft.as_mut().map(|d| d.store(self, seed_ts)))
                 };
+                let _shield = link.disconnect(&circuit)?;
                 let view = self.new_materialized_view(
                     view_id,
                     name,

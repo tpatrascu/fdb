@@ -21,9 +21,10 @@ use std::sync::{Arc, Mutex};
 use crate::db::{Database, OwnedTransaction};
 use crate::dbsp::usage::ViewUses;
 use crate::error::{Error, Result};
-use crate::exec::ExecutionStats;
+use crate::exec::{ExecutionStats, stop};
 use crate::ingest::{ApplyContext, IngestCounts, IngestDelta, IngestTarget};
 use crate::rights::{Call, Caller, NamedUser, Rights, UserErrors};
+use crate::sql::binder::BoundStatement;
 pub use crate::sql::executor::{CancelToken, ReadOnlyGuard, SqlBatchStream};
 use crate::sql::executor::{
     PreparedStamps, execute_session_plan, execute_session_stream, validate_stamps,
@@ -71,6 +72,7 @@ pub struct SqlSession {
     view_boundaries: bool,
     user: Option<NamedUser>,
     last_original_error: Arc<Mutex<Option<Arc<Error>>>>,
+    cancel: Option<CancelToken>,
 }
 
 impl SqlSession {
@@ -88,6 +90,7 @@ impl SqlSession {
             view_boundaries: false,
             user: None,
             last_original_error: Arc::default(),
+            cancel: None,
         }
     }
 
@@ -155,6 +158,31 @@ impl SqlSession {
             Some(errors) if result.is_err() => errors.convert(&self.db, result),
             _ => result,
         }
+    }
+
+    /// Make all following calls of this session end soon after [`CancelToken::cancel`], also
+    /// [`Self::prepare`], [`Self::apply_zset`] and the streams that they open. `None` takes the
+    /// token away.
+    ///
+    /// A call that ends for this reason fails with [`Error::Cancelled`] and has changed nothing. A
+    /// token stays cancelled, so every later call fails as well until the session gets a new one.
+    ///
+    /// An open transaction goes on as after any other error: if the statement had already changed
+    /// rows, only `ROLLBACK` is left, otherwise the transaction can be used further. Two statements
+    /// are different:
+    /// - `ROLLBACK` ignores the token.
+    /// - `COMMIT` ends the transaction in any case. If it is cancelled, everything is rolled back.
+    ///   Once the commit is being written to the log it can no longer be cancelled, and succeeds.
+    ///
+    /// Waiting for a lock or for the disk is not cut short, nor is undoing the rows that a statement
+    /// has already written. See `docs/RUST_API.md` for what bounds them.
+    pub fn set_cancel_token(&mut self, token: Option<CancelToken>) {
+        self.cancel = token;
+    }
+
+    /// Run a call of this session, or a part of one, so that its token can cancel it.
+    fn cancellable<T>(token: Option<&CancelToken>, work: impl FnOnce() -> Result<T>) -> Result<T> {
+        stop::cancellable(token.map(CancelToken::cancellation), work)
     }
 
     /// Set a session-level runtime configuration setting by name.
@@ -229,9 +257,10 @@ impl SqlSession {
 
     /// Execute one or more semicolon-separated SQL statements sequentially, returning all results.
     pub fn execute_batch(&mut self, sql: &str) -> Result<Vec<SqlResult>> {
-        let stmts = self
-            .rights()
-            .and_then(|_| crate::sql::binder::parse_sql_statements(sql));
+        let stmts = Self::cancellable(self.cancel.as_ref(), || {
+            self.rights()?;
+            crate::sql::binder::parse_sql_statements(sql)
+        });
         let stmts = self.returned(stmts, Call::Statement)?;
         let mut results = Vec::with_capacity(stmts.len());
         for s in stmts {
@@ -262,7 +291,9 @@ impl SqlSession {
 
     fn prepare_mode(&self, sql: &str, optimize: bool) -> Result<PreparedStatement> {
         let reads_views = Cell::new(false);
-        let statement = self.prepare_inner(sql, optimize, &reads_views);
+        let statement = Self::cancellable(self.cancel.as_ref(), || {
+            self.prepare_inner(sql, optimize, &reads_views)
+        });
         // Planning only starts once `reads_views` is set.
         let call = match reads_views.get() {
             true => Call::StatementWithViews,
@@ -296,7 +327,14 @@ impl SqlSession {
             caller,
         };
         let mut statement = crate::stack::preparing(self.db.memory_manager(), || {
-            let bound = binder::parse_session(&catalog, sql)?;
+            let bound = binder::parse_session(&catalog, sql);
+            if !matches!(
+                bound,
+                Ok(BoundStatement::CommitTxn | BoundStatement::RollbackTxn)
+            ) {
+                stop::check()?;
+            }
+            let bound = bound?;
             reads_views.set(bound.query_bindings().is_some_and(|b| !b.views.is_empty()));
             plan_statement_with_mode(&catalog, bound, optimize)
         })?;
@@ -469,7 +507,16 @@ impl SqlSession {
         params: &[Value],
     ) -> Result<SqlResult> {
         let committing = Cell::new(false);
-        let result = self.execute_prepared_inner(stmt, params, &committing);
+        let token = self.cancel.clone();
+        let result = Self::cancellable(token.as_ref(), || {
+            if !matches!(
+                stmt.plan,
+                PhysicalPlan::CommitTxn | PhysicalPlan::RollbackTxn
+            ) {
+                stop::check()?;
+            }
+            self.execute_prepared_inner(stmt, params, &committing)
+        });
         // A commit updates the views of everybody, so its errors can come from any of them.
         let call = Call::statement(stmt.reads_ordinary_views() || committing.get());
         match self.errors(call) {
@@ -572,7 +619,10 @@ impl SqlSession {
         params: &[Value],
         cancel: CancelToken,
     ) -> Result<SqlBatchStream<'_>> {
-        let stream = self.open_stream(stmt, params, cancel);
+        let stream = Self::cancellable(self.cancel.as_ref(), || {
+            stop::check()?;
+            self.open_stream(stmt, params, cancel)
+        });
         self.returned(stream, Call::statement(stmt.reads_ordinary_views()))
     }
 
@@ -626,6 +676,7 @@ impl SqlSession {
         // Until the rights are checked, an error can only be about the relation itself.
         let call = Cell::new(Call::Statement);
         let resolve = || {
+            stop::check()?;
             let Some(rights) = self.rights()? else {
                 return self.db.ingest_target(relation);
             };
@@ -633,7 +684,8 @@ impl SqlSession {
             call.set(Call::Zset);
             self.db.ingest_target_for(relation, &access)
         };
-        self.returned(resolve(), call.get())
+        let target = Self::cancellable(self.cancel.as_ref(), resolve);
+        self.returned(target, call.get())
     }
 
     /// [`OwnedTransaction::apply_zset`] in the open transaction of the session, or in one of its
@@ -649,7 +701,11 @@ impl SqlSession {
     /// If one row is not allowed, nothing is written and the call fails with
     /// [`Error::AccessDenied`].
     pub fn apply_zset(&mut self, delta: &[IngestDelta]) -> Result<IngestCounts> {
-        let result = self.apply_zset_inner(delta);
+        let token = self.cancel.clone();
+        let result = Self::cancellable(token.as_ref(), || {
+            stop::check()?;
+            self.apply_zset_inner(delta)
+        });
         self.returned(result, Call::Zset)
     }
 
@@ -671,7 +727,10 @@ impl SqlSession {
     /// It does not notice what only fails while writing or committing, such as a conflict with a
     /// transaction that is still open.
     pub fn check_zset(&mut self, delta: &[IngestDelta]) -> Result<IngestCounts> {
-        let result = self.check_zset_inner(delta);
+        let result = Self::cancellable(self.cancel.as_ref(), || {
+            stop::check()?;
+            self.check_zset_inner(delta)
+        });
         self.returned(result, Call::Zset)
     }
 

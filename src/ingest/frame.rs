@@ -15,7 +15,6 @@
 
 use std::borrow::Cow;
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
 
 use arrow_array::Int64Array;
 
@@ -30,11 +29,11 @@ use crate::cdc::{CdcBatch, CdcDdlEvent, CdcEntry, MAX_FRAME_PAYLOAD_LEN};
 use crate::checksum::{crc32c, crc32c_update};
 use crate::db::Database;
 use crate::error::{Error, Result};
-use crate::exec::ExecBatch;
 use crate::exec::spill::run_file::{batch_reservation_overhead, retain_shared_batch_reservation};
 use crate::exec::spill::{
     MemoryManager, MemoryReservation, ReservationKind, exec_batch_memory_bytes,
 };
+use crate::exec::{ExecBatch, stop};
 use crate::types::{
     ColumnDef, DatabaseId, TableId, TableSchema, TxnId, Value, ViewId, decode_key_columns,
     decode_str, encode_key_columns, encode_str, read_u8, read_u16, read_u32, read_u64,
@@ -510,7 +509,7 @@ pub fn encode_commit(
             })?,
             CdcEntry::Ddl(event) => writer.add(&FrameEntry::Ddl(event.clone()))?,
             CdcEntry::ViewZSetDelta { view_id, delta, .. } => {
-                let cancelled = AtomicBool::new(false);
+                let cancelled = stop::flag();
                 let mut scan = delta.scan_all(&cancelled)?;
                 while let Some(rows) = scan.next_payload_batch()? {
                     writer.add_rows(weighted(&rows)?.as_ref(), |delta| FrameEntry::View {

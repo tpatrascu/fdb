@@ -1073,6 +1073,7 @@ impl Database {
                 for (_, tid) in &watched {
                     let rids = self.collect_visible_row_ids(&txn, *tid)?;
                     for rid in rids {
+                        stop::check()?;
                         txn.delete(*tid, rid)?;
                     }
                 }
@@ -1101,6 +1102,7 @@ impl Database {
         let leaves = collect_leaves_in_range(&self.bp, &handle, RowId(0)..RowId(u64::MAX))?;
         let mut row_ids = Vec::new();
         for leaf_pid in leaves {
+            stop::check()?;
             let guard = self.bp.fetch_read(leaf_pid)?;
             let leaf = PaxLeafRef::new(&guard)?;
             let vis = self.txn_mgr.build_visibility(&leaf, snap);
@@ -1325,12 +1327,14 @@ impl Database {
     /// Return the pages of an abandoned creation to the free list, preserving the original
     /// error: that is the failure worth reporting, and recovery reclaims anything left behind.
     fn abandon_staged_pages(&self, staged_pages: &[PageId], err: Error) -> Error {
+        let _shield = stop::shield();
         let _ = self.bp.free_pages(staged_pages, self.wal.current_lsn());
         err
     }
 
     /// Return every page of an abandoned index build to the free list.
     fn abandon_index_build(&self, index: &IndexHandle) {
+        let _shield = stop::shield();
         if let Ok(pages) = collect_index_pages(&self.bp, index) {
             let _ = self.bp.free_pages(&pages, self.wal.current_lsn());
         }
@@ -1362,6 +1366,7 @@ pub(crate) fn backfill_index(
     let page_size = bp.page_size();
 
     for leaf_pid in leaves {
+        stop::check()?;
         let guard = bp.fetch_read(leaf_pid)?;
         let leaf = PaxLeafRef::new(&guard)?;
         let vis = txn_mgr.build_visibility(&leaf, snap);
@@ -1378,6 +1383,7 @@ pub(crate) fn backfill_index(
         drop(guard);
 
         for (entry, has_null) in batch_entries {
+            stop::check()?;
             if index_handle.def.unique && !has_null {
                 let prefix = strip_row_id(&entry);
                 let existing = index_lookup_prefix(bp, index_handle, prefix)?;

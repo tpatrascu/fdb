@@ -17,7 +17,7 @@ use crate::btree::{
     TableHandle, TableMorselPlan, UniqueCheckOutcome, VacuumStats, check_row_unique_conflict,
     collapse_tree, collect_leaves_in_range, collect_table_pages, delete_row, init_empty_table_root,
     insert_row, point_get, point_get_with_sweeper, row_has_live_key, split_table_morsels,
-    sweep_table_hints, undo_row, update_row, vacuum_table_with_sweeper,
+    sweep_table_hints, undo_rows, update_row, vacuum_table_with_sweeper,
 };
 use crate::cdc::codec::{encode_cdc_entry, frame_table_bytes, pack_frame_entries};
 use crate::cdc::log::CdcAppendTicket;
@@ -43,7 +43,7 @@ use crate::exec::spill::{ReservationKind, RunFdPool, SpineSnapshot, ViewMemoryBu
 use crate::exec::{
     ArrowPaxBatch, AtomicExecutionStats, ExecutionConfig, MemoryManager, OwnedPaxCursor,
     PaxCursorTable, PaxRangeCursor, PaxScanConfig, SpillManager,
-    scan_arrow_batches_streaming_with_sweeper, scan_arrow_batches_with_sweeper,
+    scan_arrow_batches_streaming_with_sweeper, scan_arrow_batches_with_sweeper, stop,
 };
 use crate::index::key::{
     decode_entry_row_id, encode_index_entry, encode_key_prefix, encode_row_index_entry,
@@ -51,9 +51,9 @@ use crate::index::key::{
 };
 use crate::index::{
     IndexHandle, IndexRangeCursor, begin_index_build, collect_index_leaf_pages,
-    collect_index_pages, estimate_prefix_ndv, estimate_range_entries, index_delete, index_insert,
-    index_lookup_prefix, index_scan_range, init_empty_index_root, prune_index_entries,
-    snapshot_index_leaf_entries,
+    collect_index_pages, estimate_prefix_ndv, estimate_range_entries, index_delete,
+    index_delete_all, index_insert, index_lookup_prefix, index_scan_range, init_empty_index_root,
+    prune_index_entries, snapshot_index_leaf_entries,
 };
 use crate::ingest::IngestConfig;
 use crate::ingest::follow::Attachments;

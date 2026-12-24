@@ -4,8 +4,8 @@
 use std::cell::Cell;
 use std::cmp::Ordering;
 use std::collections::HashSet;
-use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
 use arrow_array::RecordBatch;
 use arrow_schema::{Field, Schema, SchemaRef};
@@ -23,6 +23,7 @@ use crate::exec::pipeline::plan::{
 };
 use crate::exec::pipeline::{ExecContext, PipelineBatchIter};
 use crate::exec::spill::{MemoryManager, MemoryReservation};
+use crate::exec::stop::{self, Cancellation};
 use crate::exec::telemetry::{ExecutionProgress, RecursionProgress};
 use crate::exec::{AtomicExecutionStats, ExecutionConfig, ExecutionStats};
 use crate::ingest::RelationId;
@@ -43,21 +44,20 @@ use crate::types::{ColumnDef, DataType, IndexId, RowId, TableId, TableSchema, Va
 
 #[derive(Default)]
 struct CancelState {
-    flag: AtomicBool,
-    registries: Mutex<Vec<Weak<crate::exec::pipeline::pressure::ReliefRegistry>>>,
+    cancellation: Arc<Cancellation>,
     /// Recursion progress of the stream this token was last handed to.
     progress: Arc<ExecutionProgress>,
 }
 
-/// Cloneable cancellation handle for a running query.
+/// Cloneable cancellation handle for the statements of a session or for one query.
 ///
 /// A token owns one shared flag; cloning hands out another handle to the *same* flag, so a
-/// clone can be moved to another thread (the type is `Send + Sync`) and used to stop a query
-/// that a different thread is driving. Cancellation is cooperative: it takes effect at the next
-/// operator / batch boundary, so the batch or breaker stage already in flight is abandoned
-/// rather than interrupted mid-step.
+/// clone can be moved to another thread (the type is `Send + Sync`) and used to stop a statement
+/// that a different thread is driving. Cancellation is cooperative: the statement looks at the flag
+/// between batches, rows and pages, and drops what it has begun. A token stays cancelled.
 ///
-/// Obtain one from [`SqlBatchStream::cancel_token`], or create it up front and pass it to
+/// Give it to a session with [`crate::sql::SqlSession::set_cancel_token`]. For a single stream,
+/// obtain one from [`SqlBatchStream::cancel_token`], or create it up front and pass it to
 /// [`crate::sql::SqlSession::execute_stream_params_with_token`] to also cover the eager
 /// upstream-breaker phase that runs before the stream value exists.
 #[derive(Clone, Default)]
@@ -71,31 +71,21 @@ impl CancelToken {
 
     /// Request cancellation. Idempotent, and callable from any thread.
     pub fn cancel(&self) {
-        self.0.flag.store(true, AtomicOrdering::Release);
-        self.0.registries.lock().unwrap().retain(|registry| {
-            if let Some(registry) = registry.upgrade() {
-                registry.wake();
-                true
-            } else {
-                false
-            }
-        });
+        self.0.cancellation.cancel();
     }
 
-    fn watch_relief(&self, ctx: &ExecContext<'_>) {
-        let mut registries = self.0.registries.lock().unwrap();
-        registries.retain(|registry| registry.strong_count() > 0);
-        registries.push(Arc::downgrade(ctx.relief_registry()));
+    pub(crate) fn cancellation(&self) -> &Arc<Cancellation> {
+        &self.0.cancellation
     }
 
     /// Whether cancellation was requested through this token or any clone of it.
     pub fn is_cancelled(&self) -> bool {
-        self.0.flag.load(AtomicOrdering::Acquire)
+        self.0.cancellation.is_cancelled()
     }
 
     /// Borrow the shared flag so it can be handed to [`ExecContext::new`].
     pub fn flag(&self) -> &AtomicBool {
-        &self.0.flag
+        self.0.cancellation.flag()
     }
 
     /// Recursion progress of the stream this token was last handed to: rounds completed and
@@ -195,6 +185,46 @@ impl<'a> StreamTxn<'a> {
     }
 }
 
+/// What stops a stream.
+struct StreamCancel {
+    /// The one of the stream itself.
+    own: CancelToken,
+    /// The one of the session, if it has one.
+    session: Option<Arc<Cancellation>>,
+    /// What the work polls: cancelled with each of them.
+    either: Arc<Cancellation>,
+    _links: Option<[stop::Link; 2]>,
+}
+
+impl StreamCancel {
+    /// Uses the token of the session that this thread works for.
+    fn new(own: CancelToken) -> Self {
+        let Some(session) = stop::statement() else {
+            return Self {
+                either: Arc::clone(own.cancellation()),
+                own,
+                session: None,
+                _links: None,
+            };
+        };
+        let either = Arc::<Cancellation>::default();
+        let links = [&session, own.cancellation()].map(|cancellation| {
+            let either = Arc::clone(&either);
+            cancellation.link(move || either.cancel())
+        });
+        Self {
+            own,
+            session: Some(session),
+            either,
+            _links: Some(links),
+        }
+    }
+
+    fn is_cancelled_by_session(&self) -> bool {
+        self.session.as_ref().is_some_and(|s| s.is_cancelled())
+    }
+}
+
 enum StreamInner {
     Pipeline {
         iter: Box<PipelineBatchIter>,
@@ -232,7 +262,7 @@ pub struct SqlBatchStream<'a> {
     columns: Vec<ColumnMeta>,
     schema: SchemaRef,
     stats: AtomicExecutionStats,
-    cancelled: CancelToken,
+    cancelled: StreamCancel,
     /// Keeps the views of the statement from expiring until the stream is dropped.
     pub(crate) view_uses: ViewUses,
     /// Set if the stream belongs to a session with a user.
@@ -242,10 +272,14 @@ pub struct SqlBatchStream<'a> {
 impl<'a> SqlBatchStream<'a> {
     /// Pull the next non-empty [`ExecBatch`], returning `None` when exhausted or cancelled.
     ///
+    /// Cancelling the token of the [session](crate::sql::SqlSession::set_cancel_token) that opened
+    /// the stream is an error instead, [`Error::Cancelled`].
+    ///
     /// If the session has a user, the buffers of the batch contain nothing that the user cannot
     /// read. Without a user, they can also hold values of rows that are not in the batch.
     pub fn next_batch(&mut self) -> Option<Result<ExecBatch>> {
-        let batch = self.next_batch_inner()?;
+        let either = Arc::clone(&self.cancelled.either);
+        let batch = stop::cancellable(Some(&either), || self.next_batch_inner())?;
         Some(match &self.user {
             Some(user) => user.convert(&self.db, batch.and_then(|batch| batch.detached())),
             None => batch,
@@ -253,7 +287,10 @@ impl<'a> SqlBatchStream<'a> {
     }
 
     fn next_batch_inner(&mut self) -> Option<Result<ExecBatch>> {
-        if self.cancelled.is_cancelled() {
+        if self.cancelled.is_cancelled_by_session() && !matches!(self.inner, StreamInner::Done) {
+            return self.finish(Some(Error::Cancelled));
+        }
+        if self.cancelled.own.is_cancelled() {
             return self.finish(None);
         }
         // Also for batches that already exist: no row reaches a user after its right is gone.
@@ -293,7 +330,7 @@ impl<'a> SqlBatchStream<'a> {
                     &self.params,
                     &self.exec_config,
                     &self.stats,
-                    self.cancelled.flag(),
+                    self.cancelled.either.flag(),
                     *query_id,
                     Arc::clone(&self.memory),
                     self.session_settings,
@@ -350,13 +387,13 @@ impl<'a> SqlBatchStream<'a> {
     /// may be moved to another thread, and cancelling it stops this stream at the next batch
     /// boundary even while the owning thread is blocked inside [`Self::next_batch`].
     pub fn cancel_token(&self) -> CancelToken {
-        self.cancelled.clone()
+        self.cancelled.own.clone()
     }
 
     /// Cancel this stream, so the next [`Self::next_batch`] call releases the MVCC snapshot and
     /// returns `None`. Equivalent to `self.cancel_token().cancel()`.
     pub fn cancel(&self) {
-        self.cancelled.cancel();
+        self.cancelled.own.cancel();
     }
 }
 
@@ -744,7 +781,7 @@ fn execute_plan_inner(
                     // The source is already bound to distinct IDs. Pull one batch at a time
                     // so materializing a temporary relation need not keep its rows in RAM.
                     let stats = AtomicExecutionStats::default();
-                    let cancelled = AtomicBool::new(false);
+                    let cancelled = stop::flag();
                     let config = settings.effective_exec_config(&db.config().exec);
                     let memory =
                         settings.effective_memory_manager(db.memory_manager(), &db.config().exec);
@@ -889,6 +926,7 @@ fn execute_plan_inner(
             // Validate & coerce all rows before creating the table.
             let mut coerced_rows = Vec::with_capacity(raw_rows.len());
             for row in raw_rows {
+                stop::check()?;
                 if row.len() != columns.len() {
                     return Err(Error::SqlExec(format!(
                         "CREATE TABLE ... AS query returned {} columns, expected {}",
@@ -908,17 +946,30 @@ fn execute_plan_inner(
             let tid = create_permanent_table(db, caller, name, columns, Vec::new())?;
             if !coerced_rows.is_empty() {
                 let mut txn = begin_session_txn(db, temp);
+                let own = txn.txn_id();
+                // The table exists by now, and it can only be dropped again while no other
+                // transaction is active. As long as one is, the statement is not cancelled.
+                let check = || match stop::check() {
+                    Err(err) if !db.has_txns_besides(own) => Err(err),
+                    _ => Ok(()),
+                };
                 let insert_res: Result<()> = (|| {
                     for row in coerced_rows {
+                        check()?;
+                        let _shield = stop::shield();
                         txn.insert(tid, row)?;
                     }
-                    Ok(())
+                    check()
                 })();
                 match insert_res {
                     Ok(()) => {
                         let commit_stats = AtomicExecutionStats::default();
-                        if let Err(err) = txn.commit_with_stats(&commit_stats) {
-                            let _ = db.drop_table_as(name, DdlCaller::Local, Some(tid));
+                        let committed = {
+                            let _shield = stop::shield();
+                            txn.commit_with_stats(&commit_stats)
+                        };
+                        if let Err(err) = committed {
+                            drop_unfinished_table(db, name, tid);
                             return Err(err);
                         }
                         last_stats.spine_compactions = last_stats
@@ -927,7 +978,7 @@ fn execute_plan_inner(
                     }
                     Err(err) => {
                         let _ = txn.abort();
-                        let _ = db.drop_table_as(name, DdlCaller::Local, Some(tid));
+                        drop_unfinished_table(db, name, tid);
                         return Err(err);
                     }
                 }
@@ -1494,6 +1545,8 @@ fn execute_plan_inner(
         PhysicalPlan::ChangeRights(statement) => {
             let tag = statement.tag();
             ensure_no_open_txn(active_txn, tag)?;
+            // Several steps, of which none takes long.
+            let _shield = stop::shield();
             db.apply_rights_statements(std::slice::from_ref(statement))?;
             Ok(SqlResult::CommandOk { tag: tag.into() })
         }
@@ -1873,8 +1926,9 @@ pub(crate) fn execute_session_stream<'a>(
         session_settings.random_seed,
     ));
     let _stmt_guard = crate::exec::xxh3::StatementExecGuard::enter(&stmt_state);
-
-    match plan {
+    let cancel = StreamCancel::new(cancel);
+    let either = Arc::clone(&cancel.either);
+    let open = || match plan {
         PhysicalPlan::Query {
             plan: pipe_plan,
             output_columns,
@@ -1884,7 +1938,7 @@ pub(crate) fn execute_session_stream<'a>(
                 None => StreamTxn::Owned(Box::new(ReadOnlyGuard::new(begin_session_txn(db, temp)))),
             };
             let stats =
-                AtomicExecutionStats::default().with_progress(Arc::clone(&cancel.0.progress));
+                AtomicExecutionStats::default().with_progress(Arc::clone(&cancel.own.0.progress));
             let inner = {
                 let query_id = db.spill_manager().alloc_query_id();
                 let ctx = ExecContext::new_with_session(
@@ -1893,12 +1947,11 @@ pub(crate) fn execute_session_stream<'a>(
                     params,
                     &exec_config,
                     &stats,
-                    cancel.flag(),
+                    cancel.either.flag(),
                     query_id,
                     Arc::clone(&memory),
                     session_settings,
                 );
-                cancel.watch_relief(&ctx);
                 StreamInner::Pipeline {
                     iter: Box::new(open_pipeline_plan_stream(pipe_plan, &ctx)?),
                     query_id,
@@ -2051,7 +2104,8 @@ pub(crate) fn execute_session_stream<'a>(
         _ => Err(Error::SqlExec(
             "execute_stream only supports read queries (SELECT / EXPLAIN / SHOW / DESCRIBE)".into(),
         )),
-    }
+    };
+    stop::cancellable(Some(&either), open)
 }
 
 fn nullable_schema_from_metas(columns: &[ColumnMeta]) -> SchemaRef {
@@ -2073,7 +2127,7 @@ fn explain_analyze(
 ) -> Result<String> {
     let telemetry = Arc::new(crate::exec::telemetry::AnalyzeTelemetry::default());
     let stats = AtomicExecutionStats::default().with_analyze(Arc::clone(&telemetry));
-    let cancelled = AtomicBool::new(false);
+    let cancelled = stop::flag();
     let exec_config = settings.effective_exec_config(&db.config().exec);
     let memory = settings.effective_memory_manager(db.memory_manager(), &db.config().exec);
     let query_id = db.spill_manager().alloc_query_id();
@@ -2136,7 +2190,7 @@ pub(super) fn run_pipeline_to_rows(
     rows_memory: Option<&mut MemoryReservation>,
 ) -> Result<(Vec<Vec<Value>>, ExecutionStats)> {
     let stats = AtomicExecutionStats::default();
-    let cancelled = AtomicBool::new(false);
+    let cancelled = stop::flag();
     let exec_config = settings.effective_exec_config(&db.config().exec);
     let memory = rows_memory.as_ref().map_or_else(
         || settings.effective_memory_manager(db.memory_manager(), &db.config().exec),
@@ -2256,6 +2310,20 @@ fn taken_name_error(db: &Database, name: &str, err: Error) -> Error {
 }
 
 /// Create a table that belongs to the user, or to the host without one.
+/// Drop the table of a `CREATE TABLE AS` that failed. That needs a moment without transactions, so
+/// short ones get the time to end.
+fn drop_unfinished_table(db: &Database, name: &str, table: TableId) {
+    let _shield = stop::shield();
+    for _ in 0..50 {
+        match db.drop_table_as(name, DdlCaller::Local, Some(table)) {
+            Err(Error::TransactionsActive(_)) => {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            _ => return,
+        }
+    }
+}
+
 fn create_permanent_table(
     db: &Database,
     caller: Option<Caller<'_>>,
@@ -2657,6 +2725,7 @@ pub(super) fn execute_write_plan(
             fix_write_order(txn, &mut matched, cols.len());
             let mut planned_updates = Vec::with_capacity(matched.len());
             for mut row in matched {
+                stop::check()?;
                 let row_id = dml_scan_row_id(&row, cols.len())?;
                 let updates = eval_assignments(schema, assignments, &row, params)?;
                 // RETURNING reads the new image of every column it names.
@@ -2706,6 +2775,7 @@ pub(super) fn execute_write_plan(
             let mut seen_rids = HashSet::with_capacity(matched.len());
             let mut planned = Vec::with_capacity(matched.len());
             for row in matched {
+                stop::check()?;
                 if row.len() != expected_width {
                     return Err(Error::SqlExec(format!(
                         "UPDATE ... FROM row has {} columns, expected {expected_width}",
@@ -2912,6 +2982,7 @@ fn execute_merge(
     let mut changed = HashSet::new();
     let mut writes = Vec::with_capacity(rows.len());
     for row in rows {
+        stop::check()?;
         if row.len() != 1 + merge.ref_cols.len() {
             return Err(Error::SqlExec(format!(
                 "MERGE row has {} columns, expected {}",

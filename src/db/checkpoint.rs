@@ -17,6 +17,7 @@ impl Database {
             let leaves = collect_index_leaf_pages(&self.bp, &index)?;
             let mut candidates = Vec::new();
             for leaf_id in leaves {
+                stop::check()?;
                 let entries = snapshot_index_leaf_entries(&self.bp, &index, leaf_id)?;
                 for entry in entries {
                     let rid = decode_entry_row_id(&entry)?;
@@ -35,6 +36,8 @@ impl Database {
             // the deletion atomic with respect to indexed base mutation.
             const PRUNE_BATCH: usize = 256;
             for batch in candidates.chunks(PRUNE_BATCH) {
+                stop::check()?;
+                let _shield = stop::shield();
                 let mut dead_keys = Vec::with_capacity(batch.len());
                 let maintenance = handle.index_maintenance_lock.write().unwrap();
                 for entry in batch {
@@ -106,7 +109,8 @@ impl Database {
     /// and truncate old WAL frames when no active transactions are in-flight.
     ///
     /// Checkpoints every materialized view first, while commits continue. If that fails, the
-    /// WAL is left alone and the error is returned.
+    /// WAL is left alone and the error is returned. The same if it is cancelled, which it can be
+    /// until the record is written. Views and pages that were already saved stay saved.
     pub fn checkpoint(&self) -> Result<Lsn> {
         // Held to the end, so that view checkpoints and this one take turns at the WAL.
         let pass = self.view_checkpoints.lock_pass();
@@ -130,6 +134,8 @@ impl Database {
         self.persist_catalog()?;
         self.wal.flush_sync()?;
         self.bp.flush_all()?;
+        stop::check()?;
+        let _shield = stop::shield();
 
         let (next_txn_id, next_commit_ts, committed_txns, aborted_txns) =
             self.txn_mgr.checkpoint_snapshot();

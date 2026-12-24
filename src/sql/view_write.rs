@@ -11,8 +11,8 @@ use super::executor::{
 };
 use crate::db::{Database, OwnedTransaction};
 use crate::error::{Error, Result};
-use crate::exec::ExecutionStats;
 use crate::exec::spill::MemoryReservation;
+use crate::exec::{ExecutionStats, stop};
 use crate::page::meta::TriggerEvent;
 use crate::sql::SqlResult;
 use crate::sql::binder::{BoundReturning, ViewCheck};
@@ -111,6 +111,7 @@ pub(super) fn insert_checked_rows(
 ) -> Result<SqlResult> {
     let mut rows = Vec::new();
     for source in sources {
+        stop::check()?;
         let row = build_insert_row(schema, col_mapping, &source?)?;
         guard.check(&row)?;
         guard.charge(&row)?;
@@ -167,6 +168,7 @@ fn fire_trigger(
 
     let mut images = Vec::new();
     let mut keep = |image: Vec<Value>| -> Result<()> {
+        stop::check()?;
         charge(&mut memory, &image)?;
         images.push(image);
         Ok(())
@@ -213,6 +215,7 @@ fn fire_trigger(
     // All of them before the first action, so that a refused row changes nothing.
     if let Some(policy) = &trigger.policy {
         for image in &images {
+            stop::check()?;
             match &trigger.input {
                 TriggerInputPlan::Values { .. } | TriggerInputPlan::Query { .. } => {
                     policy.check_insert_image(image)?;
@@ -229,6 +232,7 @@ fn fire_trigger(
     let mut fired = 0;
     let mut returned = Vec::new();
     for image in images {
+        stop::check()?;
         if let Some(condition) = &trigger.condition
             && !eval_predicate(condition, &[], &image)?
         {

@@ -14,7 +14,7 @@ use crate::db::{Database, OwnedTransaction};
 use crate::dbsp::usage::ViewUses;
 use crate::error::{Error, Result};
 use crate::exec::spill::MemoryManager;
-use crate::exec::{ExecBatch, MemoryReservation};
+use crate::exec::{ExecBatch, MemoryReservation, stop};
 use crate::index::key::{
     encode_row_index_entry, encode_row_key_prefix, row_key_has_null, strip_row_id,
 };
@@ -139,6 +139,7 @@ impl TableDelta {
         for index in &self.indexes {
             let mut keys = BTreeMap::new();
             for (position, (row, copies)) in self.new.iter().enumerate() {
+                stop::check()?;
                 // The same limit applies to every row ID, so this fails before the first write.
                 let entry = encode_row_index_entry(row, &index.column_indices, RowId(0), page_size)
                     .map_err(|err| self.key_too_large(index, err))?;
@@ -167,6 +168,7 @@ impl TableDelta {
         let mut pairs = HashMap::new();
         let mut updates = HashMap::new();
         for (old_position, (old, _)) in self.old.iter().enumerate() {
+            stop::check()?;
             let old_key = encode_row_key_prefix(old, &key.column_indices);
             let Some(&new_position) = new_keys.get(&old_key) else {
                 continue;
@@ -506,6 +508,7 @@ fn fold_input(
         let keyed_view = table.view.as_ref().is_some_and(|view| view.has_key());
         let view_is_table = table.view.as_ref().is_some_and(|view| view.is_table());
         for (row, weight) in folded {
+            stop::check()?;
             let copies = weight.unsigned_abs();
             if keyed_view && copies > 1 {
                 let what = if view_is_table { "table" } else { "view" };
@@ -620,6 +623,7 @@ fn probe_new_keys(
     let mut concurrent = None;
     for (index_id, keys) in &table.new_keys {
         for (key, position) in keys {
+            stop::check()?;
             // An update in place keeps all its unique keys.
             if updated.contains(position) {
                 continue;

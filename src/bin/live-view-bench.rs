@@ -7,7 +7,7 @@
 //! | `limit` | Commits with one `ORDER BY ... LIMIT` view (FI-9) |
 //! | `merge` | The slowest of many commits, when views merge their runs, and reads in between (FI-10) |
 //! | `step` | A commit that makes one view compute much (FI-2) |
-//! | `create` | How long creating an expensive view takes (FI-3) |
+//! | `create` | How long creating an expensive view takes, and cancelling that (FI-3) |
 //! | `maintenance` | Commits during `CHECKPOINT`, `VACUUM`, `CREATE INDEX` and creating a view (FI-11) |
 //! | `idle` | Wakeups per second of an open database that nobody uses (FI-12, Linux only) |
 //!
@@ -22,7 +22,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use fdb::{Database, DbConfig, Error, Result, RowId, SqlSession, TableId, Value};
+use fdb::{CancelToken, Database, DbConfig, Error, Result, RowId, SqlSession, TableId, Value};
 
 /// Lists of table `tasks`, which take turns.
 const LISTS: i64 = 100;
@@ -406,15 +406,33 @@ fn step(dir: &Path) -> Result<()> {
 }
 
 fn create(dir: &Path, rows: usize) -> Result<()> {
-    title("Creating a view of all pairs of rows, which nothing can cancel today");
+    title("Creating a view of all pairs of rows, also cancelled after 0.2 s");
     let mut config = config();
     config.exec.in_memory_view_default_limit_bytes = 1 << 30;
     let mut tasks = Tasks::new(dir, rows, config)?;
+    let sql = "CREATE MATERIALIZED VIEW pairs REFRESH SYNC IN MEMORY AS
+               SELECT a.id AS x, b.id AS y FROM tasks a, tasks b";
+    let token = CancelToken::new();
+    tasks.session.set_cancel_token(Some(token.clone()));
+    let cancel = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(200));
+        let at = Instant::now();
+        token.cancel();
+        at
+    });
+    let cancelled = tasks.sql(sql);
+    let end = Instant::now();
+    let at = cancel.join().expect("canceller panicked");
+    tasks.session.set_cancel_token(None);
+    match cancelled {
+        Err(Error::Cancelled) => {
+            println!("{rows} rows: ended {:.1} ms after cancel()", ms(end - at))
+        }
+        Ok(()) => tasks.sql("DROP MATERIALIZED VIEW pairs")?,
+        Err(_) => return cancelled,
+    }
     let start = Instant::now();
-    let created = tasks.sql(
-        "CREATE MATERIALIZED VIEW pairs REFRESH SYNC IN MEMORY AS
-         SELECT a.id AS x, b.id AS y FROM tasks a, tasks b",
-    );
+    let created = tasks.sql(sql);
     match &created {
         Ok(()) | Err(Error::MemoryLimitExceeded { .. } | Error::ViewMemoryExceeded { .. }) => {}
         Err(_) => return created,

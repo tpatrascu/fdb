@@ -196,7 +196,7 @@ Assume `row 1` exists at `val = 10` (`xmin = T1`, committed at `ts = 1`).
 | 5 | `T3` | `commit()` -> `ts = 2` | `s0: (1, T1, T3, 10)`, `s1: (1, T3, 0, 20)` | 2 | `row 1 = 10` (`ts 2 > read_ts 1`) | `row 1 = 10` (`T3` in `active_txns` and `ts 2 > 1`) |
 | 6 | `T5` | `begin()` (`read_ts=2`, `active={T2,T4}`) | `s0: (1, T1, T3, 10)`, `s1: (1, T3, 0, 20)` | 2 | `row 1 = 10` | `row 1 = 10` (`T5` sees `row 1 = 20`) |
 | 7 | `T2` | `insert(row 2 = 99)` | `+ s2: (2, T2, 0, 99)` | 2 | `row 1 = 10`, `row 2 = 99` (own write) | `row 1 = 10` (`T2` active) |
-| 8 | `T2` | `abort()` | `s2` cleared by `undo_row` | 2 | ended | `row 1 = 10` |
+| 8 | `T2` | `abort()` | `s2` cleared by `undo_rows` | 2 | ended | `row 1 = 10` |
 
 #### Example 2: First-Updater-Wins conflict vs. Snapshot Isolation write skew
 
@@ -333,8 +333,8 @@ Note that `NULL` key components do not conflict under SQL unique semantics (`row
 - **Explicit rollback (`abort()`, SQL `ROLLBACK`, or `Drop` when `!finished`):**
   1. `TxnState::abort_internal` acquires `checkpoint_gate.read()`.
   2. Calls `TxnManager::abort(txn_id, &db.wal)`, marking `TxnStatus::Aborted` in memory and buffering `WalRecord::TxnAbort` (note: not fsynced immediately unless auto-spill or a later flush runs).
-  3. Iterates `written_rows` and calls `btree::undo_row` ([btree/mod.rs](../src/btree/mod.rs)), which takes `table.smo_lock.write()`, locates the row's current leaf by `RowId` (safe even if splits/compactions moved the slot!), stages a copy of the page, calls `clear_slot` for slots with `xmin == txn_id` and `clear_xmax` for slots with `xmax == txn_id`, and publishes via `publish_compacted_leaf` (`WalRecord::LeafCompaction`, retiring any freed overflow chains and bumping `smo_epoch`).
-  4. Iterates `written_index_entries` and calls `index_delete` for entries belonging to `inserted_rows` (entries from updated existing rows are left for vacuum because another version may still share the key).
+  3. Calls `btree::undo_rows` ([btree/mod.rs](../src/btree/mod.rs)) with the `written_rows` of each table. For each leaf that has some of them, it takes `table.smo_lock.write()`, locates the leaf by `RowId` (safe even if splits/compactions moved the slot!), stages a copy of the page, calls `clear_slot` for slots with `xmin == txn_id` and `clear_xmax` for slots with `xmax == txn_id`, and publishes via `publish_compacted_leaf` (`WalRecord::LeafCompaction`, retiring any freed overflow chains and bumping `smo_epoch`).
+  4. Iterates `written_index_entries` and calls `index_delete_all`, which visits each index leaf once, for entries belonging to `inserted_rows` (entries from updated existing rows are left for vacuum because another version may still share the key).
 - **Crash recovery undo:** Logical only—aborted transactions remain `RecoveredTxnStatus::Aborted` in `TxnManager` so their inserts are invisible and their deletes are ignored until vacuum/compaction reclaims the slots.
 
 ---

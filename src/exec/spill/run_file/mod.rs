@@ -48,7 +48,6 @@ use crate::cdc::codec::{
 };
 use crate::checksum::{crc32c, crc32c_update};
 use crate::error::{Error, Result};
-use crate::exec::AtomicExecutionStats;
 use crate::exec::batch::{ExecBatch, arrow_type_to_fdb};
 use crate::exec::spill::manager::{SpillFile, SpillManager};
 use crate::exec::spill::memory::{
@@ -59,6 +58,7 @@ use crate::exec::spill::run_index::{
     anchor_budget, compare_fence, paged_index_bytes, resident_index_budget,
 };
 use crate::exec::spill::{map_spill_read_error, spill_corrupt as corrupt};
+use crate::exec::{AtomicExecutionStats, stop};
 use crate::index::key::{TAG_NON_NULL, TAG_NULL, TAG_NULL_FIRST, prefix_successor};
 use crate::types::{DataType, read_slice, read_u8, read_u32, read_u64};
 

@@ -201,6 +201,7 @@ impl ViewCheckpointer {
         wanted: &[Arc<MaterializedView>],
     ) -> Result<()> {
         for v in wanted {
+            stop::check()?;
             let _ = v.try_reclaim();
         }
         let (sync, independent): (Vec<_>, Vec<_>) = wanted
@@ -211,7 +212,9 @@ impl ViewCheckpointer {
             let ids = sync.iter().map(|v| v.view_id()).collect();
             first_error = self.checkpoint_sync(&ids).err();
         }
+        stop::check()?;
         for view in independent {
+            stop::check()?;
             let result = self.checkpoint_async(view);
             if let Err(err) = result {
                 first_error.get_or_insert(err);
@@ -233,8 +236,7 @@ impl ViewCheckpointer {
                 for view in self.views.sync_closure(wanted) {
                     match view.capture(cut) {
                         Ok(capture) => captures.push((view, capture)),
-                        // Being dropped.
-                        Err(Error::Cancelled) => {}
+                        Err(Error::Cancelled) => dropped()?,
                         Err(err) => return Err(err),
                     }
                 }
@@ -252,7 +254,8 @@ impl ViewCheckpointer {
                     continue;
                 }
                 match self.write_view(&view, capture, cut) {
-                    Ok(Published::Done) | Err(Error::Cancelled) => {}
+                    Ok(Published::Done) => {}
+                    Err(Error::Cancelled) => dropped()?,
                     Ok(Published::DependentsChanged) => {
                         retry = true;
                         break;
@@ -276,13 +279,13 @@ impl ViewCheckpointer {
 
     fn checkpoint_async(&self, view: &Arc<MaterializedView>) -> Result<()> {
         let capture = match view.capture(0) {
-            Err(Error::Cancelled) => return Ok(()),
+            Err(Error::Cancelled) => return dropped(),
             capture => capture?,
         };
         self.wal.flush_sync()?;
         let cut = capture.checkpoint_ts;
         match self.write_view(view, capture, cut) {
-            Err(Error::Cancelled) => Ok(()),
+            Err(Error::Cancelled) => dropped(),
             result => result.map(|_| ()),
         }
     }
@@ -347,6 +350,7 @@ impl ViewCheckpointer {
         let _replace = self.replay.write().unwrap();
         let published = self.write(store, capture, |staged| {
             let _publish = self.lock_publish();
+            let _shield = stop::shield();
             if !self.views.is_registered(view) {
                 return Err(Error::Cancelled);
             }
@@ -551,6 +555,12 @@ impl ViewCheckpointer {
         self.stats.lock().unwrap().last_background_error = None;
         Ok(())
     }
+}
+
+/// The view that was [`Error::Cancelled`] is being dropped and needs no checkpoint, unless it was
+/// the statement that asks for one.
+fn dropped() -> Result<()> {
+    stop::check()
 }
 
 impl Database {

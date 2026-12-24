@@ -17,6 +17,7 @@ use std::sync::{Arc, Condvar, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard, 
 use arrow_buffer::Buffer;
 
 use crate::error::{Error, Result};
+use crate::exec::stop;
 use crate::page::pax_leaf::{OverflowReader, OverflowWriter, PaxLeafMut};
 use crate::page::varlen::{overflow_page_capacity, read_overflow_page, write_overflow_page};
 use crate::page::{PageBuf, PageHeader, PageType, stamp_page_checksum};
@@ -851,6 +852,7 @@ impl BufferPool {
     }
 
     /// Flush all dirty pages in the buffer pool to `data.pax` (enforcing WAL-before-data) and fsync.
+    /// If the statement of this thread is cancelled, some pages stay dirty.
     pub fn flush_all(&self) -> Result<()> {
         let (entries, target_evict_seq): (Vec<(PageId, usize)>, u64) = {
             let st = self.state.lock().unwrap();
@@ -878,6 +880,7 @@ impl BufferPool {
         }
 
         for (pid, fid) in entries {
+            stop::check()?;
             if self.frames[fid].page_id.load(Ordering::Acquire) != pid.0 {
                 continue;
             }
@@ -999,6 +1002,7 @@ impl BufferPool {
         pages: &[PageId],
         log_retirement: impl FnOnce() -> Result<Lsn>,
     ) -> Result<Lsn> {
+        let _shield = stop::shield();
         let mut state = self.state.lock().unwrap();
         for &page_id in pages {
             self.ensure_unpinned(&state, page_id)?;

@@ -1,15 +1,16 @@
-//! Stopping the work of a view in a commit: because the view is dropped, or because the work needs
-//! more computing time than the view may use.
+//! Stopping the work of a view in a commit: because the view is dropped, because the work needs more
+//! computing time than the view may use, or because the statement that commits is cancelled.
 //!
 //! Everything that a step does polls one flag. Only this module changes it, so a step that was
-//! stopped for its time leaves nothing behind, and a dropped view stays stopped.
+//! stopped for its time or its statement leaves nothing behind, and a dropped view stays stopped.
 //!
 //! # Threads
 //! The committing thread does all the work of a step, so its CPU time is the time of the step. A
 //! view that waits, or a computer that is busy or was suspended, uses none. A thread cannot look at
 //! its own clock everywhere, so a [`StepWatcher`] does.
 //!
-//! Lock order: `WatchShared::state` or `StepControl::fast`, then `StepFlag::state`.
+//! Lock order: `WatchShared::state`, `StepControl::fast` or the links of a statement, then
+//! `StepFlag::state`.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
@@ -149,7 +150,7 @@ impl StepFlag {
 
 /// Stops the work of one view.
 pub(crate) struct StepControl {
-    dropped: AtomicBool,
+    dropped: Arc<AtomicBool>,
     /// Wraps the token of the circuit, which all its operators and spines share. Only one exact
     /// step runs at a time.
     exact: Arc<StepFlag>,
@@ -165,7 +166,7 @@ impl StepControl {
     /// `token` is the cancellation token of the circuit.
     pub(crate) fn new(token: Arc<AtomicBool>) -> Self {
         Self {
-            dropped: AtomicBool::new(false),
+            dropped: Arc::default(),
             exact: StepFlag::new(token),
             fast: Mutex::default(),
             last: AtomicU64::new(0),
@@ -187,6 +188,12 @@ impl StepControl {
     #[inline]
     pub(crate) fn is_stopped_for_good(&self) -> bool {
         self.dropped.load(Ordering::Acquire)
+    }
+
+    /// The flag behind [`Self::is_stopped_for_good`], for work that goes on next to the steps, such
+    /// as a checkpoint. A step that is stopped must not end it.
+    pub(crate) fn dropped(&self) -> &Arc<AtomicBool> {
+        &self.dropped
     }
 
     pub(crate) fn exact(&self) -> &Arc<StepFlag> {
@@ -453,29 +460,36 @@ impl StepTimer {
 
     /// Run a part of the step that polls `flag`. The caller makes sure that nothing else polls the
     /// flag meanwhile. If the time is used up, the part stops early or its result is not used, see
-    /// [`Self::exceeded`].
+    /// [`Self::exceeded`]. It also stops if the [statement](stop::link) of this thread is cancelled,
+    /// which [`stop::check_statement`] tells apart.
     pub(crate) fn run<T>(&mut self, flag: &Arc<StepFlag>, part: impl FnOnce() -> T) -> T {
-        let Some(watch) = &self.watch else {
-            return part();
-        };
-        let Some((clock, start)) =
-            ThreadClock::current().and_then(|clock| Some((clock, clock.read()?)))
-        else {
-            return part();
-        };
-        let id = watch.limit.map(|limit| {
-            let left = limit.saturating_sub(self.used);
-            watch.watcher.add(clock, start, left, flag)
+        // The statement that commits stops the step when it is cancelled.
+        let link = stop::link({
+            let flag = Arc::clone(flag);
+            move || flag.stop_step()
         });
+        let clock = (self.watch.as_ref())
+            .and_then(|_| ThreadClock::current())
+            .and_then(|clock| Some((clock, clock.read()?)));
+        let watched = self
+            .watch
+            .as_ref()
+            .zip(clock)
+            .and_then(|(watch, (clock, start))| {
+                let left = watch.limit?.saturating_sub(self.used);
+                let id = watch.watcher.add(clock, start, left, flag);
+                Some((&*watch.watcher, id))
+            });
+        let stoppable = link.is_some() || watched.is_some();
         // Dropped on a panic as well.
         let _running = Running {
             clock,
-            start,
-            watched: id.map(|id| (&*watch.watcher, id)),
+            watched,
+            link,
             flag,
             used: &mut self.used,
         };
-        if watch.limit.is_some() {
+        if stoppable {
             stop::polling(&flag.polled, part)
         } else {
             part()
@@ -490,21 +504,29 @@ impl StepTimer {
 }
 
 struct Running<'a> {
-    clock: ThreadClock,
-    start: Duration,
+    /// And where it was at the start. `None` if the step is not measured.
+    clock: Option<(ThreadClock, Duration)>,
     watched: Option<(&'a WatchShared, u64)>,
+    link: Option<stop::Link>,
     flag: &'a StepFlag,
     used: &'a mut Duration,
 }
 
 impl Drop for Running<'_> {
     fn drop(&mut self) {
+        let stoppable = self.link.is_some() || self.watched.is_some();
+        // After these two, nobody stops the step any more.
         if let Some((watcher, id)) = self.watched {
             watcher.remove(id);
+        }
+        drop(self.link.take());
+        if stoppable {
             self.flag.end_step();
         }
-        if let Some(end) = self.clock.read() {
-            *self.used += end.saturating_sub(self.start);
+        if let Some((clock, start)) = self.clock
+            && let Some(end) = clock.read()
+        {
+            *self.used += end.saturating_sub(start);
         }
     }
 }

@@ -2,7 +2,6 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
 use super::frame::{CommitPart, FrameEntry, RelationShape, weighted};
@@ -12,9 +11,9 @@ use crate::cdc::{
 };
 use crate::db::Database;
 use crate::error::{Error, Result};
-use crate::exec::ExecBatch;
 use crate::exec::spill::ReservationKind;
 use crate::exec::spill::spine::OwnedSpineScanCursor;
+use crate::exec::{ExecBatch, stop};
 use crate::rights::{NamedUser, RestrictedScope, SlotRights};
 use crate::types::{DatabaseId, TxnId, ViewId};
 
@@ -354,7 +353,7 @@ impl Rest {
         loop {
             if let Some((view_id, cursor)) = &mut self.view {
                 let view_id = *view_id;
-                if let Some(rows) = cursor.next_payload_batch(&AtomicBool::new(false))? {
+                if let Some(rows) = cursor.next_payload_batch(&stop::flag())? {
                     let delta = weighted(&rows)?.into_owned();
                     entries.push(FrameEntry::View { view_id, delta });
                     return Ok(self.part(entries, false));

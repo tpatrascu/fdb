@@ -523,6 +523,7 @@ impl ColumnarSpine {
         }
         let _scope = crate::exec::spill::workspace::admission_scope("spine", "merge");
         loop {
+            crate::exec::stop::check()?;
             let step = refill_workspace.drain_for(MERGE_REFILL_LABELS, || {
                 // Refill any exhausted run block BEFORE sizing writer headroom so the
                 // positional read never overlaps with `write_headroom` or the prior output.

@@ -632,7 +632,7 @@ fn run_prepared_example(db: Arc<Database>) -> fdb::Result<()> {
   - For `PhysicalPlan::Query`, `open_pipeline_plan_stream` eagerly executes all upstream breaker stages (`HashJoinBuild`, `HashAggregate`, `Sort`, `TopK`, `Window`, `CteSpool`) under the supplied `CancelToken`, then returns a lazy `PipelineBatchIter` for `final_stage`. Every yielded batch is zero-copy aligned to `SqlBatchStream::schema()` via `align_batch_schema`.
   - Field declaration order in `SqlBatchStream` puts `inner` before `txn` so Rust drops PAX cursors and buffered leaf `Buffer`s *before* `ReadOnlyGuard` removes the transaction from the active set.
   - `PointGet`, `EXPLAIN`, `SHOW`, and `DESCRIBE` materialize into `StreamInner::Static` and eagerly release any owned autocommit snapshot before returning the stream.
-  - `CancelToken` wraps `Arc<AtomicBool>` (`Send + Sync`, cooperative at batch and breaker boundaries).
+  - A stream has a token of its own, and also ends with that of the session (`SqlSession::set_cancel_token`), which applies to [every statement](EXECUTION.md#cancellation-vs-pipeline-local-early-stop).
 
 ---
 

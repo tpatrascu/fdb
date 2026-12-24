@@ -12,6 +12,7 @@ use super::binder::BoundTableIndexSpec;
 use crate::btree::{self, TableHandle, TableMorselPlan};
 use crate::db::{Database, backfill_index};
 use crate::error::{Error, Result};
+use crate::exec::stop;
 use crate::index::{self, IndexHandle};
 use crate::mvcc::txn::{Snapshot, TxnManager};
 use crate::rights::Caller;
@@ -141,6 +142,7 @@ impl SessionTempStore {
     /// kept for [`Self::retry_deferred`]. Any later failure may have freed part of the tree, so
     /// its remaining pages stay allocated until the session file is closed.
     fn free_retired(&self, items: impl IntoIterator<Item = Retired>) -> Result<()> {
+        let _shield = stop::shield();
         let mut first = Ok(());
         for item in items {
             let result = match item.pages(&self.bp) {
@@ -404,6 +406,7 @@ impl TempTxnJournal {
         let root = index::init_empty_index_root(&store.bp, id, index_id)?;
         let idx = Arc::new(IndexHandle::new(def, root));
         if let Err(e) = backfill_index(&store.bp, &store.txn_mgr, snap, &table, &idx) {
+            let _shield = stop::shield();
             store
                 .bp
                 .free_pages(&index::collect_index_pages(&store.bp, &idx)?, Lsn::ZERO)?;

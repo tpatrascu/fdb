@@ -23,7 +23,7 @@ use crate::dbsp::usage::ViewUses;
 use crate::error::{Error, Result};
 use crate::exec::batch::rows_to_record_batch;
 use crate::exec::vec_expr::VecExpr;
-use crate::exec::{ExecBatch, MemoryReservation};
+use crate::exec::{ExecBatch, MemoryReservation, stop};
 use crate::index::key::encode_row_key_prefix;
 use crate::rights::{Action, RightsStamp, WriteAccess, WritePolicy};
 use crate::sql::binder::{ViewChain, ViewIdentity, resolve_view_chain};
@@ -368,6 +368,7 @@ pub(super) fn translate(
     if let Some(key) = &view.key {
         let mut new_keys = HashMap::with_capacity(new.len());
         for (position, (row, _)) in new.iter().enumerate() {
+            stop::check()?;
             let contents = encode_row_key_prefix(row, &key.outputs);
             memory.try_grow(ENTRY_BYTES + contents.capacity())?;
             if new_keys.insert(contents, position).is_some() {
@@ -376,6 +377,7 @@ pub(super) fn translate(
         }
         let mut old_keys: BTreeMap<Vec<u8>, Vec<usize>> = BTreeMap::new();
         for (position, (row, _)) in old.iter().enumerate() {
+            stop::check()?;
             let contents = encode_row_key_prefix(row, &key.outputs);
             memory.try_grow(ENTRY_BYTES + contents.capacity())?;
             old_keys.entry(contents).or_default().push(position);
@@ -394,6 +396,7 @@ pub(super) fn translate(
             let mut holders = Vec::new();
             let mut stored = Vec::new();
             for (contents, positions) in old_keys.by_ref().take(CHUNK_ROWS) {
+                stop::check()?;
                 let mut holder = None;
                 if let Some(row) = key_holder(txn, table, key.index_id, &contents)? {
                     memory.try_grow(ENTRY_BYTES + row_bytes(&row.values))?;
@@ -458,6 +461,7 @@ pub(super) fn translate(
         }
         // Every column is shown, so the row of the view contains the whole stored row.
         for chunk in old.chunks(CHUNK_ROWS) {
+            stop::check()?;
             let mut stored = Vec::with_capacity(chunk.len());
             for (row, _) in chunk {
                 let mut whole = vec![Value::Null; table.schema.columns.len()];
@@ -480,6 +484,7 @@ pub(super) fn translate(
         located = locate(txn, table, conflicts, memory)?;
         if let Some(policy) = policy {
             for (position, _) in &located.rows {
+                stop::check()?;
                 policy.check_delete(&table.old[*position].0)?;
             }
         }
@@ -495,6 +500,7 @@ pub(super) fn translate(
         let mut pushed = Vec::new();
         let mut rows = Vec::new();
         for ((row, copies), change) in inserted.by_ref().take(CHUNK_ROWS) {
+            stop::check()?;
             let mut whole = match change {
                 Some(position) => table.old[*position].0.clone(),
                 None => defaults.clone(),
@@ -520,6 +526,7 @@ pub(super) fn translate(
             check_image(table, action, expected, image)?;
         }
         for (row, (_, copies, change)) in rows.into_iter().zip(pushed) {
+            stop::check()?;
             match (policy, change) {
                 (Some(policy), Some(old)) => policy.check_update(&table.old[old].0, &row)?,
                 (Some(policy), None) => policy.check_insert(&table.schema, &row)?,

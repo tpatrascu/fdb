@@ -1027,6 +1027,8 @@ impl RunFileWriter {
         n: usize,
         stats: Option<&AtomicExecutionStats>,
     ) -> Result<()> {
+        // On a busy disk the system can hold up each write, so not only once per merged batch.
+        stop::check()?;
         let (min_key, max_key) = if let Some(k) = keys {
             let min = k.key_at(0);
             if !keys_are_sorted(k) || self.last_max_key().is_some_and(|prev| prev > min) {

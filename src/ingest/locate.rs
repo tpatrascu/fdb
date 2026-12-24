@@ -8,7 +8,7 @@ use super::ConflictKind;
 use super::apply::{Conflicts, TableDelta};
 use crate::db::OwnedTransaction;
 use crate::error::{Error, Result};
-use crate::exec::MemoryReservation;
+use crate::exec::{MemoryReservation, stop};
 use crate::index::key::{
     encode_key_prefix, encode_row_key_prefix, encode_sort_key_columns_flat, prefix_successor,
     row_key_has_null,
@@ -57,6 +57,7 @@ impl Wanted {
             bytes: 0,
         };
         for &position in old {
+            stop::check()?;
             let (row, copies) = &table.old[position];
             let contents = encode_key_prefix(row);
             let bytes = WANTED_ROW_BYTES + contents.capacity();
@@ -98,6 +99,7 @@ impl Wanted {
         memory: &mut MemoryReservation,
     ) -> Result<()> {
         for &(position, missing) in &self.rows {
+            stop::check()?;
             let (row, copies) = &table.old[position];
             if missing == *copies {
                 conflicts.add_old(table, ConflictKind::RowMissing, row, None)?;
@@ -133,6 +135,7 @@ pub(super) fn locate(
     let mut scan = Vec::new();
     let mut key_bytes = 0;
     for (position, (row, _)) in table.old.iter().enumerate() {
+        stop::check()?;
         let (groups, index) = if let Some(index) = unique_index(table, row) {
             (&mut unique, index)
         } else if let Some(index) = narrowest_index(txn, table, row)? {
@@ -152,6 +155,7 @@ pub(super) fn locate(
     }
 
     for ((index_id, key), old) in unique {
+        stop::check()?;
         let holder = key_holder(txn, table, index_id, &key)?;
         for position in old {
             let (row, copies) = &table.old[position];
@@ -176,6 +180,7 @@ pub(super) fn locate(
     let mut table_rows = None;
     let mut too_many = false;
     for ((index_id, key), old) in other {
+        stop::check()?;
         if too_many {
             scan.extend(old);
             continue;
@@ -183,6 +188,7 @@ pub(super) fn locate(
         let mut wanted = Wanted::new(table, &old, memory)?;
         let upper = prefix_successor(&key);
         txn.index_scan_range(index_id, &key, upper.as_deref(), |row_id| {
+            stop::check()?;
             visited += 1;
             if visited > FREE_CANDIDATES {
                 let rows = match table_rows {
@@ -291,6 +297,7 @@ fn scan_table(
     while wanted.open > 0
         && let Some(batch) = cursor.next_batch()?
     {
+        stop::check()?;
         let (row_ids, columns) = batch.columns().split_first().expect("row ID column");
         let row_ids = row_ids
             .as_any()

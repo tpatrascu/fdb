@@ -6,6 +6,11 @@ use arrow_array::cast::AsArray;
 use arrow_array::types::UInt64Type;
 
 impl Database {
+    /// Whether a transaction other than `own` is active.
+    pub(crate) fn has_txns_besides(&self, own: TxnId) -> bool {
+        self.txn_mgr.has_active_except(&HashSet::from([own]))
+    }
+
     /// Begin a Snapshot Isolation read/write transaction borrowed from `&self`.
     pub fn begin_txn(&self) -> Transaction<'_> {
         let _checkpoint = self.checkpoint_gate.read().unwrap();
@@ -149,9 +154,9 @@ impl TempTxn {
             if commit {
                 return first;
             }
-            for (tid, rid) in state.written_rows.drain() {
+            for (tid, rows) in by_table(&mut state.written_rows) {
                 if let Ok(table) = s.table(tid) {
-                    first = first.and(undo_row(&s.bp, &table, rid, id).map(drop));
+                    first = first.and(undo_rows(&s.bp, &table, rows, id).map(drop));
                 }
             }
             for (iid, tid, rid, key) in state.written_index_entries.drain(..) {
@@ -171,6 +176,15 @@ impl TempTxn {
         });
         first.and(ddl)
     }
+}
+
+/// Take the rows out, for [`undo_rows`].
+fn by_table(rows: &mut HashSet<(TableId, RowId)>) -> HashMap<TableId, Vec<RowId>> {
+    let mut tables: HashMap<_, Vec<_>> = HashMap::new();
+    for (table_id, row_id) in rows.drain() {
+        tables.entry(table_id).or_default().push(row_id);
+    }
+    tables
 }
 
 pub(super) struct TxnState {
@@ -323,8 +337,13 @@ impl TxnState {
         row_id: RowId,
         write: impl FnOnce(&RowStorage<'_>, &Snapshot) -> Result<T>,
     ) -> Result<T> {
+        stop::check()?;
         self.written_rows.insert((table.table_id, row_id));
-        let result = write(db, &self.snapshot);
+        // One row is quick. Stopping halfway would cost the transaction.
+        let result = {
+            let _shield = stop::shield();
+            write(db, &self.snapshot)
+        };
         if matches!(&result, Err(err) if !matches!(
             err, Error::WriteConflict { .. }
                 | Error::InvalidSchema(_)
@@ -890,6 +909,7 @@ impl TxnState {
                         .ok_or_else(|| {
                             Error::InvalidSchema("event-time source changed type".into())
                         })?;
+                    stop::check()?;
                     for t in times.iter() {
                         let event =
                             t.ok_or_else(|| Error::InvalidSchema("NULL event time".into()))?;
@@ -922,6 +942,7 @@ impl TxnState {
                 while offset < total {
                     let mut len = (total - offset).min(rows_per_chunk);
                     let payload = loop {
+                        stop::check()?;
                         let slice = if offset == 0 && len == total {
                             consolidated.clone()
                         } else {
@@ -1090,6 +1111,8 @@ impl TxnState {
                 })?
         };
 
+        // It is committed, and nothing below belongs to the statement alone.
+        let _shield = stop::shield();
         if self.finished {
             self.pending_deltas.clear();
             if !self.written_leaf_pages.is_empty() {
@@ -1121,24 +1144,30 @@ impl TxnState {
             return Ok(());
         }
         self.finished = true;
+        let _shield = stop::shield();
         self.written_leaf_pages.clear();
         let _checkpoint = db.checkpoint_gate.read().unwrap();
         let txn_id = self.snapshot.own_txn_id;
         db.txn_mgr.abort(txn_id, &db.wal)?;
         let mut undone_pages = HashSet::new();
-        for (table_id, row_id) in self.written_rows.drain() {
+        for (table_id, rows) in by_table(&mut self.written_rows) {
             let handle = db.any_table_handle(table_id)?;
-            undone_pages.extend(undo_row(&db.bp, &handle, row_id, txn_id)?);
+            undone_pages.extend(undo_rows(&db.bp, &handle, rows, txn_id)?);
         }
         // Undo only removes slots and index entries, never introduces a prefix, so it needs no
         // `index_maintenance_lock` (see the invariant on `btree::row_has_live_key`). A vacuum
         // racing here either still sees the slot and keeps the entry, or sees it gone and
         // prunes the same entry this loop would have deleted.
+        let mut entries: HashMap<IndexId, Vec<Vec<u8>>> = HashMap::new();
         for (index_id, table_id, row_id, key) in self.written_index_entries.drain(..) {
-            if self.inserted_rows.contains(&(table_id, row_id))
-                && let Ok(index) = db.get_index_handle(index_id)
-            {
-                let _ = index_delete(&db.bp, &index, &key);
+            if self.inserted_rows.contains(&(table_id, row_id)) {
+                entries.entry(index_id).or_default().push(key);
+            }
+        }
+        for (index_id, keys) in entries {
+            if let Ok(index) = db.get_index_handle(index_id) {
+                // A vacuum removes what is left after an error.
+                let _ = index_delete_all(&db.bp, &index, keys);
             }
         }
         self.inserted_rows.clear();
@@ -1408,6 +1437,7 @@ impl<D: std::ops::Deref<Target = Database>> TxnOps<D> {
     }
 
     fn finish_commit(&mut self, stats: Option<&AtomicExecutionStats>) -> Result<u64> {
+        stop::check()?;
         if let Some(t) = &mut self.temp {
             self.inner.ensure_active()?;
             t.state.ensure_active()?;
@@ -1430,12 +1460,14 @@ impl<D: std::ops::Deref<Target = Database>> TxnOps<D> {
             // commit it can only leave pages unfreed, which the store retries when a later
             // transaction ends or reclaims when the session file closes. A caller that saw
             // an error here would retry a transaction that already committed.
+            let _shield = stop::shield();
             let _ = t.finish(committed);
         }
         result
     }
 
     fn rollback(&mut self) -> Result<()> {
+        let _shield = stop::shield();
         let mut temp = Ok(());
         if let Some(t) = &mut self.temp {
             if !self.inner.finished && self.inner.written_rows.is_empty() {

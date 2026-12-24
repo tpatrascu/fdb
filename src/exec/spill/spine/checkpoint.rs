@@ -15,6 +15,12 @@ pub(crate) struct SpineCapture {
 }
 
 impl SpineCapture {
+    /// Look at `cancel` while exporting, instead of the flag of the live spine, which also stops
+    /// single steps.
+    pub(crate) fn set_cancellation(&mut self, cancel: Arc<AtomicBool>) {
+        self.cancel = cancel;
+    }
+
     /// Differs between two captures of one spine if its contents may have changed in between.
     /// Compactions and flushes alone leave it as it was.
     pub(crate) fn version(&self) -> u64 {

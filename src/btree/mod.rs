@@ -27,6 +27,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Mutex, RwLock};
 
 use crate::error::{Error, Result};
+use crate::exec::stop;
 use crate::index::key::encode_key_prefix;
 use crate::mvcc::hint_sweeper::{HintSweepResult, HintSweeper};
 use crate::mvcc::txn::{Snapshot, TxnManager, UniqueSlotState};
@@ -376,6 +377,7 @@ fn collect_leaf_chain_locked(
     let mut cur = start_leaf;
     let mut boundary = start;
     while !cur.is_none() && end.is_none_or(|end| boundary < end) {
+        stop::check()?;
         let guard = bp.fetch_read(cur)?;
         let leaf = PaxLeafRef::new(&guard)?;
         if end.is_some_and(|end| leaf.min_key() >= end) {
@@ -708,7 +710,7 @@ pub(crate) fn check_row_unique_conflict(
 /// * `delete` ([`delete_row`]) only calls `PaxLeafMut::mark_deleted`, which stamps `xmax`. The
 ///   slot stays occupied carrying exactly the values it already had, so the prefix set is
 ///   unchanged (and, since this function ignores visibility, so is its answer).
-/// * transaction undo ([`undo_row`]) calls `clear_slot` for slots this txn created — which
+/// * transaction undo ([`undo_rows`]) calls `clear_slot` for slots this txn created — which
 ///   *removes* prefixes — or `clear_xmax` for slots it merely deleted, which rewrites only the
 ///   visibility word and leaves the values in place.
 /// * base-table `VACUUM` ([`vacuum_table`], and the in-line reclamation on `insert`'s
@@ -1410,52 +1412,65 @@ pub fn delete_row(
     }))
 }
 
-/// Immediately undo an aborted transaction's in-page modifications (in reverse order).
-/// Returns the page that had some.
-pub(crate) fn undo_row(
+/// Immediately undo an aborted transaction's in-page modifications of `rows`. Each leaf is written
+/// once, however many of the rows it has. Returns the pages that had some.
+pub(crate) fn undo_rows(
     bp: &BufferPool,
     table: &TableHandle,
-    row_id: RowId,
+    mut rows: Vec<RowId>,
     txn_id: TxnId,
-) -> Result<Option<PageId>> {
-    let _smo = table.smo_lock.write().unwrap();
-    let schema = table.schema_snapshot();
-    let (page_id, _) = descend_to_leaf(bp, table, row_id)?;
-    let mut guard = bp.fetch_write(page_id)?;
-    let page = PaxLeafRef::new(&guard)?;
-    let mut matches = Vec::new();
-    page.find_slots_for_row_id(row_id, &mut matches);
-    matches.retain(|&slot| {
-        let slot = usize::from(slot);
-        page.xmins()[slot] == txn_id.0 || page.xmaxs()[slot] == txn_id.0
-    });
-    if matches.is_empty() {
-        return Ok(None);
-    }
-
-    let mut image = PageBuf::from_bytes(&guard);
-    let mut freed_overflows = Vec::new();
-    image.with_mut(|buf| -> Result<()> {
-        let mut leaf = PaxLeafMut::open(buf)?;
-        for slot in matches {
-            if leaf.as_ref().xmins()[usize::from(slot)] == txn_id.0 {
-                leaf.clear_slot(&schema, slot, &mut freed_overflows)?;
-            } else {
-                leaf.clear_xmax(slot);
-            }
+) -> Result<Vec<PageId>> {
+    rows.sort_unstable();
+    rows.dedup();
+    let mut undone = Vec::new();
+    let mut rest = rows.as_slice();
+    while let Some(&first) = rest.first() {
+        // Taken for each leaf, so that others get their turn.
+        let _smo = table.smo_lock.write().unwrap();
+        let schema = table.schema_snapshot();
+        let (page_id, _) = descend_to_leaf(bp, table, first)?;
+        let mut guard = bp.fetch_write(page_id)?;
+        let page = PaxLeafRef::new(&guard)?;
+        let occupied = || (0..page.slot_capacity()).filter(|&slot| page.is_occupied(slot));
+        // A leaf has a contiguous range of row IDs, so all rows up to its last one are here or
+        // nowhere. Later ones may be here too, but then they have no slot.
+        let last = occupied().map(|slot| page.row_ids()[slot]).max();
+        let here = rest.partition_point(|row| Some(row.0) <= last).max(1);
+        let (batch, later) = rest.split_at(here);
+        rest = later;
+        let slots: Vec<usize> = occupied()
+            .filter(|&slot| page.xmins()[slot] == txn_id.0 || page.xmaxs()[slot] == txn_id.0)
+            .filter(|&slot| batch.binary_search(&RowId(page.row_ids()[slot])).is_ok())
+            .collect();
+        if slots.is_empty() {
+            continue;
         }
-        Ok(())
-    })?;
-    publish_compacted_leaf(
-        bp,
-        &mut guard,
-        table.table_id,
-        page_id,
-        image,
-        &freed_overflows,
-    )?;
-    table.bump_smo_epoch();
-    Ok(Some(page_id))
+
+        let mut image = PageBuf::from_bytes(&guard);
+        let mut freed_overflows = Vec::new();
+        image.with_mut(|buf| -> Result<()> {
+            let mut leaf = PaxLeafMut::open(buf)?;
+            for slot in slots {
+                if leaf.as_ref().xmins()[slot] == txn_id.0 {
+                    leaf.clear_slot(&schema, slot as u16, &mut freed_overflows)?;
+                } else {
+                    leaf.clear_xmax(slot as u16);
+                }
+            }
+            Ok(())
+        })?;
+        publish_compacted_leaf(
+            bp,
+            &mut guard,
+            table.table_id,
+            page_id,
+            image,
+            &freed_overflows,
+        )?;
+        table.bump_smo_epoch();
+        undone.push(page_id);
+    }
+    Ok(undone)
 }
 
 /// Vacuum all dead MVCC versions below `gc_horizon`, reclaim overflow chains, compact
@@ -1483,6 +1498,7 @@ pub(crate) fn vacuum_table_with_sweeper(
     let mut estimated_live_rows = 0u64;
 
     while !cur.is_none() {
+        stop::check()?;
         stats.pages_scanned += 1;
         let mut guard = bp.fetch_write(cur)?;
         let next_leaf = PaxLeafRef::new(&guard)?.next_leaf();
@@ -1692,6 +1708,7 @@ pub fn sweep_table_hints(
 /// Reclaim all B+ tree internal pages, PAX leaf pages, and overflow chains belonging to `table`.
 /// Caller must ensure the table is already removed from the catalog and no readers/writers remain.
 pub fn free_table_pages(bp: &BufferPool, table: &TableHandle, lsn: Lsn) -> Result<()> {
+    let _shield = stop::shield();
     bp.free_pages(&collect_table_pages(bp, table)?, lsn)
 }
 
@@ -1710,6 +1727,7 @@ fn collect_table_pages_locked(bp: &BufferPool, table: &TableHandle) -> Result<Ve
     let mut overflow_heads = Vec::new();
 
     while let Some(pid) = stack.pop() {
+        stop::check()?;
         if pid.0 < 2 || !pages.insert(pid) {
             return Err(Error::CorruptPage {
                 page_id: pid,
@@ -1769,6 +1787,7 @@ fn collect_table_pages_locked(bp: &BufferPool, table: &TableHandle) -> Result<Ve
             });
         }
         while !pid.is_none() {
+            stop::check()?;
             if pid.0 < 2 || !pages.insert(pid) {
                 return Err(Error::CorruptPage {
                     page_id: pid,
