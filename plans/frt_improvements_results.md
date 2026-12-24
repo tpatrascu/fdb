@@ -4,7 +4,7 @@
 - **Specification** — [Improvements for FRT](../specs/frt_improvements.md)
 - **Plan** — [Phases F1–F12](frt_improvements_plan.md)
 
-**Current status.** F1 to F11 are implemented, F12 is left. The target of 10 ms for F8 and F9 is not met reliably on the disk of the test computer, see [section 12](#12-f8--checkpoint-and-vacuum-in-steps) and [section 13](#13-f9--create-index-without-blocking). D2, D3, D4 and D5 are implemented as proposed and wait for confirmation.
+**Current status.** F1 to F12 are done. F12 is a specification only: the [split into crates](../specs/crates.md) has no code yet. The target of 10 ms for F8 and F9 is not met reliably on the disk of the test computer, see [section 12](#12-f8--checkpoint-and-vacuum-in-steps) and [section 13](#13-f9--create-index-without-blocking). D2, D3, D4 and D5 are implemented as proposed and wait for confirmation, and so do C1 to C5 of the new specification.
 
 ## 1. Progress
 
@@ -20,8 +20,8 @@
 | F8 — Checkpoint and `VACUUM` in steps | FI-11 | Done, 10 ms not reliable | `f57e88f` | [12](#12-f8--checkpoint-and-vacuum-in-steps) |
 | F9 — `CREATE INDEX` without blocking | FI-11 | Done, 10 ms not reliable | `7a3d0ca`, `a6b8264` | [13](#13-f9--create-index-without-blocking) |
 | F10 — Size limit | FI-7 | Done | `d5ae192` | [14](#14-f10--size-limit) |
-| F11 — Release checks | all | Done | Not committed yet | [15](#15-f11--release-checks) |
-| F12 — Specification for crates | FI-13 | Not started | | |
+| F11 — Release checks | all | Done | `0958c5a` | [15](#15-f11--release-checks) |
+| F12 — Specification for crates | FI-13 | Done | Not committed yet | [16](#16-f12--specification-for-crates) |
 
 States: not started, in progress, done, or blocked with the reason.
 
@@ -60,7 +60,7 @@ The targets are from the specification. "Before" is what it measured at `7017bb2
 | FI-11 | The same, `VACUUM` | 236 ms at 300,000 rows | 7 to 48 ms, up to 10 ms in 5 of 24 runs, and once 240 ms. Commits wait for the disk, not for `VACUUM` |
 | FI-11 | The same, `CREATE INDEX` | 264 ms at 300,000 rows | 2 to 48 ms, up to 10 ms in 8 of 15 runs, and once 7,062 ms ([13](#13-f9--create-index-without-blocking)) |
 | FI-12 | Less than one wakeup per minute | 10.0 per second, up to 33.9 with an `ASYNC` view | None in 60 s |
-| FI-13 | A specification | None | |
+| FI-13 | A specification | None | [specs/crates.md](../specs/crates.md) |
 
 ## 4. Findings while planning
 
@@ -1196,3 +1196,48 @@ F11 also did this for [F7](#11-f7--memory-per-user) and [F9](#13-f9--create-inde
 
 - **F12:** a host that runs apps needs `in_memory_view_default_limit_step_ms`, `in_memory_view_user_limit_step_ms`, `in_memory_view_user_budget_bytes`, `user_views_in_memory_only`, `max_database_bytes` and `set_allowed`. The specification should name them as a set.
 - **D2, D3, D4 and D5** still wait for confirmation.
+
+## 16. F12 — Specification for crates
+
+The result is [specs/crates.md](../specs/crates.md). As planned, no code of fdb has changed.
+
+### What it answers
+
+| Question of the plan | Answer | Section |
+| --- | --- | --- |
+| Which crates exist? | One new one, `fdb-query`, below `fdb` | [3](../specs/crates.md#3-crates) |
+| Which trait provides tables? | `RelationCatalog` for binding, `PlanCatalog` for planning, and a new `TableAccess` for running | [4](../specs/crates.md#4-how-queries-get-their-tables) |
+| How does a view run without a database? | With `LocalView` | [5](../specs/crates.md#5-a-view-without-a-database) |
+| What happens with spilling? | A view in the app never writes files. A change that needs too much memory is refused | [6](../specs/crates.md#6-memory-and-files) |
+| In which order does the code move? | Five steps remove dependencies, one moves the files, one adds `LocalView` | [8](../specs/crates.md#8-order-of-the-work) |
+
+### Differences from the plan
+
+- **A trial was made,** although the plan asks only for a specification. A copy outside the repository was cut until it compiled without storage, so that the specification does not rest on guesses.
+- **The example without storage compiles already,** but only in that copy.
+- **Encoding is a smaller part of the problem than the plan expected.** Moving keys and the codec is enough for the operators of views. Most of the work is in the binder, the planner and the scans, because one crate contains all of `src/sql` and `src/exec`.
+
+### Measurements
+
+They are in [appendix A of the specification](../specs/crates.md#appendix-a-the-trial). For 10,000 rows, a search is created in 1.5 to 1.7 ms, and a change of one row takes 4 to 62 µs.
+
+### Runs
+
+| Run | Result |
+| --- | --- |
+| `cargo fmt --all -- --check`, `cargo clippy --locked --all-targets` | Clean |
+| All debug test binaries, four at a time | 1,759 passed, 10 ignored, as in F11 |
+| Links and anchors in the changed documents | All resolve |
+| The example of the specification and a view over a view, in the trial | Ran with the expected results |
+
+No protection was removed to see a test fail, because there is no new code. The release concurrency test is not required for F12 and was not run.
+
+### Remaining risks
+
+See [section 11 of the specification](../specs/crates.md#11-risks). The largest is that rights reach the binder in a different way.
+
+### For the work that follows
+
+- **C1 to C5** in [section 10 of the specification](../specs/crates.md#10-decisions-to-confirm) need a decision before the code moves. D2 to D5 still wait too.
+- **Begin with step 1 of the specification.** Its test of the layers keeps new dependencies out.
+- **The settings for a host that runs apps** are listed together in [section 7](../specs/crates.md#7-settings-for-a-host-that-runs-apps).

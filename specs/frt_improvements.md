@@ -1,6 +1,6 @@
 # Improvements for FRT: performance and security
 
-**Status:** FI-1 to FI-12 are implemented and were checked together on 2026-12-24 ([results](../plans/frt_improvements_results.md#15-f11--release-checks)). FI-11 does not reliably keep its target of 10 ms on a slow disk. FI-13 is open. The text below describes the state before that, and notes in italics say where the result differs.
+**Status:** FI-1 to FI-12 are implemented and were checked together on 2026-12-24 ([results](../plans/frt_improvements_results.md#15-f11--release-checks)). FI-11 does not reliably keep its target of 10 ms on a slow disk. FI-13 has a [specification](crates.md), and its code is open. The text below describes the state before that, and notes in italics say where the result differs.
 **Based on:** commit `7017bb2`, its code and documentation, and measurements ([appendix A](#appendix-a-measurements)).
 
 The [FRT runtime](../../frt/specs/frt_design_v1.md) uses fdb inside a **store**: one process per database that runs the queries, live queries and changes of several apps. The apps may be hostile. A live query is a materialized view `REFRESH SYNC IN MEMORY`, which the store creates with the rights of the app.
@@ -228,7 +228,9 @@ FRT runs maintenance while the user is idle, but the user can return at any mome
 
 FRT wants to run views inside an app, on data it already has, without a database ([design](../../frt/specs/frt_design_v1.md#94-where-dbsp-runs)). For that, DBSP, SQL and execution must become crates that do not depend on storage, transactions, indexes or CDC. At `7017bb2`, 10 of 21 files in `src/dbsp`, 18 of 90 in `src/exec` and 11 of 42 in `src/sql` name one of these directly. This also helps security: the app then needs none of the code that opens files.
 
-It is the largest item here and needs its own specification.
+It is the largest item here and has its own specification: [A crate for SQL, execution and views without storage](crates.md).
+
+*Differs: the specification proposes one new crate instead of several. The code that opens files stays in it, but a view in an app never runs it.*
 
 ## 4. Later, if a measurement shows the need
 
