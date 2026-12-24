@@ -1,6 +1,6 @@
 # A new view with a time limit can lack commits
 
-**Status:** Open. Found on 2026-12-24, line numbers refer to `d093fac`.
+**Status:** Fixed on 2026-12-24, see [Fix](#fix). Found on 2026-12-24, line numbers refer to `d093fac`.
 
 | | |
 | --- | --- |
@@ -45,7 +45,8 @@ if circuit.cancellation().load(AtomicOrdering::Acquire) {
 
 `create_materialized_view_from_graph` then lets the other commits go on and tries again, with up to
 three attempts in total (line 847). It continues from the position of the reader, which is already past the
-commits that were never applied. The check before the view is published compares only positions, so it finds nothing wrong.
+commits that were never applied. The check before the view is published compares only positions, so it finds
+nothing wrong.
 
 Before F11, this early return was correct. `Cancelled` always ended the creation, so nobody used the reader
 again.
@@ -63,12 +64,12 @@ again.
 | | Failed | Rows in the view |
 | --- | --- | --- |
 | `d093fac` | 20 of 20 | 65 to 175 of 203 |
-| With the proposed fix | 0 of 20 | 203 of 203 |
+| With only the reader set back at line 1366 | 0 of 20 | 203 of 203 |
 
 ## Reproduce
 
-Add this to `src/db/tests/in_memory_views.rs`. It commits 200 rows right before the view keeps others out
-for the first time. Reading them takes longer than 1 ms.
+Add this to `src/db/tests/in_memory_views.rs` of `d093fac`. It commits 200 rows right
+before the view keeps others out for the first time. In a debug build, reading them takes longer than 1 ms.
 
 ```rust
 /// The time can also end while the last commits are read, not only while they are applied.
@@ -104,34 +105,32 @@ fn a_new_view_that_runs_out_of_time_while_reading_loses_no_commits() {
 cargo test --locked --lib a_new_view_that_runs_out_of_time_while_reading
 ```
 
-A release build may read 200 commits within 1 ms. The assertion on `gated_timeouts` then fails, and the
-test needs more commits.
-
 **Why the tests did not cover it.** `a_new_view_holds_up_commits_no_longer_than_its_limit` checks this
 limit, but inserts all rows in one commit that is slow to apply. Its time always ends in step 2.
 
-## Proposed fix
+## Fix
 
-Set the reader back before the early return:
+`replay_view_seed_tail` now sets the reader back to the start of the burst after every error while it
+reads, in one place. Before, it did so only after an error while it applies the burst. This covers the
+time limit, and also a commit that is too large for the memory limit (line 1384), a changed schema
+(line 1398) and a log that cannot be read (line 1370).
 
-```rust
-if circuit.cancellation().load(AtomicOrdering::Acquire) {
-    reader.rewind_to(start);
-    return Err(Error::Cancelled);
-}
-```
+From reading the code, those three did not lose commits. The creation fails, or starts again from a new
+snapshot. After a commit that is too large, the caller does try again (line 722), but the same commit is
+refused every time. The function no longer relies on this.
 
-With it, the tests in `in_memory_views` and all tests with `seed` in their name pass as well. The
-whole test suite has not run with it.
+The test in `src/db/tests/in_memory_views.rs` has the same name as the one above, but does not depend on the
+speed of the computer. A hook, `test_seed_read_hook`, waits after the first of three commits is read until
+the time has ended. The test also checks a commit that comes after the creation. Both versions
+have the same hook:
 
-**The other early returns should do the same.** The function can also return while it reads because a
-commit is too large for the memory limit (line 1384), the schema has changed (line 1398) or the log cannot
-be read (line 1370). From reading the code, none of them loses commits today. The creation fails, or
-starts again from a new snapshot. After a commit that is too large, the caller does try again (line 722),
-but the same commit is refused every time, so the creation still fails. The function could set the reader
-back in one place, for every error, instead of relying on this.
+| | Failed |
+| --- | --- |
+| `f66e555`, without the fix | 40 of 40 |
+| With the fix | 0 of 100 |
+| With the fix, release build | 0 of 60 |
 
-## Until it is fixed
+## Without the fix
 
 - Create such views while nobody writes to their tables, or without a limit.
 - To check a view, compare it with its query. If they differ, drop it and create it again.

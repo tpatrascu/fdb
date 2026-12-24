@@ -1358,72 +1358,85 @@ impl Database {
             let mut burst = Vec::new();
             let mut rows = 0usize;
             let mut bytes = 0usize;
-            while reader.position() < boundary
-                && burst.len() < frame_cap
-                && rows < row_cap
-                && bytes < byte_cap
-            {
-                if circuit.cancellation().load(AtomicOrdering::Acquire) {
-                    return Err(Error::Cancelled);
-                }
-                let next = reader.position().saturating_add(1);
-                let frame = match reader.next_batch_through(memory, boundary)? {
-                    AdmittedReadOutcome::Batch(frame) => frame,
-                    AdmittedReadOutcome::Empty => break,
-                    AdmittedReadOutcome::TemporaryPressure { .. } if !burst.is_empty() => break,
-                    AdmittedReadOutcome::TemporaryPressure {
-                        needed,
-                        observed_used,
-                    } => {
-                        return Err(Error::MemoryLimitExceeded {
-                            requested: observed_used.saturating_add(needed),
-                            limit: memory.limit_bytes(),
-                        });
+            let read = (|| {
+                while reader.position() < boundary
+                    && burst.len() < frame_cap
+                    && rows < row_cap
+                    && bytes < byte_cap
+                {
+                    if circuit.cancellation().load(AtomicOrdering::Acquire) {
+                        return Err(Error::Cancelled);
                     }
-                    AdmittedReadOutcome::PermanentlyOversized { needed, limit } => {
-                        return Err(Error::MemoryLimitExceeded {
-                            requested: needed,
-                            limit,
-                        });
+                    let next = reader.position().saturating_add(1);
+                    let frame = match reader.next_batch_through(memory, boundary)? {
+                        AdmittedReadOutcome::Batch(frame) => frame,
+                        AdmittedReadOutcome::Empty => break,
+                        AdmittedReadOutcome::TemporaryPressure { .. } if !burst.is_empty() => break,
+                        AdmittedReadOutcome::TemporaryPressure {
+                            needed,
+                            observed_used,
+                        } => {
+                            return Err(Error::MemoryLimitExceeded {
+                                requested: observed_used.saturating_add(needed),
+                                limit: memory.limit_bytes(),
+                            });
+                        }
+                        AdmittedReadOutcome::PermanentlyOversized { needed, limit } => {
+                            return Err(Error::MemoryLimitExceeded {
+                                requested: needed,
+                                limit,
+                            });
+                        }
+                    };
+                    for entry in &frame.batch.entries {
+                        if let CdcEntry::ZSetDelta {
+                            table_id,
+                            schema_version,
+                            ..
+                        } = entry
+                            && tables.get(table_id) != Some(schema_version)
+                        {
+                            return Err(Error::SqlPlan(
+                                "stale materialized view table schema".into(),
+                            ));
+                        }
                     }
-                };
-                for entry in &frame.batch.entries {
-                    if let CdcEntry::ZSetDelta {
-                        table_id,
-                        schema_version,
-                        ..
-                    } = entry
-                        && tables.get(table_id) != Some(schema_version)
-                    {
-                        return Err(Error::SqlPlan(
-                            "stale materialized view table schema".into(),
-                        ));
+                    let retained = frame.reservation.reserved();
+                    // Allow for Vec growth, entry storage, per-table input lists, the
+                    // estimator and output maps, and temporary RecordBatch descriptors.
+                    let overhead = (4 * size_of::<AdmittedCdcBatch>()).saturating_add(
+                        frame
+                            .batch
+                            .entries
+                            .capacity()
+                            .saturating_mul(8 * size_of::<ExecBatch>() + 256),
+                    );
+                    if !burst.is_empty() && bytes.saturating_add(retained) > byte_cap {
+                        reader.rewind_to(next);
+                        break;
+                    }
+                    if let Err(err) = metadata.try_grow(overhead) {
+                        reader.rewind_to(next);
+                        if burst.is_empty() || !matches!(err, Error::MemoryLimitExceeded { .. }) {
+                            return Err(err);
+                        }
+                        break;
+                    }
+                    bytes = bytes.saturating_add(retained).saturating_add(overhead);
+                    rows = rows.saturating_add(count_cdc_batch_rows(&frame.batch));
+                    burst.push(frame);
+                    #[cfg(test)]
+                    if let Some(hook) = self.test_seed_read_hook.lock().unwrap().take() {
+                        hook(circuit.cancellation());
                     }
                 }
-                let retained = frame.reservation.reserved();
-                // Allow for Vec growth, entry storage, per-table input lists, the
-                // estimator and output maps, and temporary RecordBatch descriptors.
-                let overhead = (4 * size_of::<AdmittedCdcBatch>()).saturating_add(
-                    frame
-                        .batch
-                        .entries
-                        .capacity()
-                        .saturating_mul(8 * size_of::<ExecBatch>() + 256),
-                );
-                if !burst.is_empty() && bytes.saturating_add(retained) > byte_cap {
-                    reader.rewind_to(next);
-                    break;
-                }
-                if let Err(err) = metadata.try_grow(overhead) {
-                    reader.rewind_to(next);
-                    if burst.is_empty() || !matches!(err, Error::MemoryLimitExceeded { .. }) {
-                        return Err(err);
-                    }
-                    break;
-                }
-                bytes = bytes.saturating_add(retained).saturating_add(overhead);
-                rows = rows.saturating_add(count_cdc_batch_rows(&frame.batch));
-                burst.push(frame);
+                Ok(())
+            })();
+            if let Err(err) = read {
+                // The burst is lost. The caller may go on with this reader, so it must not
+                // skip these commits.
+                reader.rewind_to(start);
+                return Err(err);
             }
             if burst.is_empty() && deltas_by_view.is_empty() {
                 if prefix {

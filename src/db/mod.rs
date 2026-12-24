@@ -402,6 +402,11 @@ pub struct Database {
     test_seed_register_hook: Mutex<Option<Box<dyn FnMut(usize) + Send>>>,
     #[cfg(test)]
     test_seed_register_calls: std::sync::atomic::AtomicUsize,
+    /// Runs once after a new view has read one of the commits that it has to catch up with, and
+    /// before it applies any of them. Gets the cancellation flag of its circuit.
+    #[cfg(test)]
+    #[allow(clippy::type_complexity)]
+    test_seed_read_hook: Mutex<Option<Box<dyn FnOnce(&std::sync::atomic::AtomicBool) + Send>>>,
     /// Cancellation flag of the last circuit lowered for a view.
     #[cfg(test)]
     test_seed_cancel: Mutex<Option<Arc<std::sync::atomic::AtomicBool>>>,
@@ -931,6 +936,8 @@ impl Database {
             test_seed_register_hook: Mutex::new(None),
             #[cfg(test)]
             test_seed_register_calls: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(test)]
+            test_seed_read_hook: Mutex::new(None),
             #[cfg(test)]
             test_seed_cancel: Mutex::new(None),
             #[cfg(test)]

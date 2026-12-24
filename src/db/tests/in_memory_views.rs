@@ -739,3 +739,45 @@ fn a_new_view_holds_up_commits_no_longer_than_its_limit() {
     fx.sql("DELETE FROM t WHERE id >= 10000");
     fx.close();
 }
+
+/// The time can also end while the last commits are read, not only while they are applied. The view
+/// must not skip those that it had read already.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+#[test]
+fn a_new_view_that_runs_out_of_time_while_reading_loses_no_commits() {
+    let mut fx = Fixture::new("timeout_while_reading");
+    let weak = Arc::downgrade(&fx.db);
+    // Right before the view keeps others out for the first time.
+    *fx.db.test_seed_register_hook.lock().unwrap() = Some(Box::new(move |call| {
+        if call == 0 {
+            let db = weak.upgrade().unwrap();
+            let mut session = SqlSession::new(Arc::clone(&db));
+            for sql in [
+                "INSERT INTO t VALUES (100, 1, 'late')",
+                "DELETE FROM t WHERE id = 1",
+                "INSERT INTO t VALUES (101, 1, 'late')",
+            ] {
+                session.execute(sql).unwrap();
+            }
+            // Use up the time after the first of them.
+            *db.test_seed_read_hook.lock().unwrap() = Some(Box::new(|stopped| {
+                let start = std::time::Instant::now();
+                while !stopped.load(AtomicOrdering::Acquire) {
+                    assert!(start.elapsed() < Duration::from_secs(60));
+                    std::hint::spin_loop();
+                }
+            }));
+        }
+    }));
+    let query = "SELECT id FROM t";
+    fx.sql(&format!(
+        "CREATE MATERIALIZED VIEW v IN MEMORY (limit_step_ms = 50) AS {query}"
+    ));
+    *fx.db.test_seed_register_hook.lock().unwrap() = None;
+    fx.views.push(("v".into(), query.into()));
+    assert_eq!(fx.db.stats().view_seeds.gated_timeouts, 1);
+    fx.check();
+    fx.sql("INSERT INTO t VALUES (200, 1, 'after')");
+    fx.check();
+    fx.close();
+}

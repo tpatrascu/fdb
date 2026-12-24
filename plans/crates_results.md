@@ -11,7 +11,7 @@
 | Phase | Step of the specification | State | Commit | Section |
 | --- | --- | --- | --- | --- |
 | Q1 — Baseline, layers, small things | 1 | Done, two rounds of the baseline are missing | `d093fac` | [5](#5-q1--baseline-layers-small-things) |
-| Q2 — Queries and other statements | 2 | Done | This commit | [6](#6-q2--queries-and-other-statements) |
+| Q2 — Queries and other statements | 2 | Done | `f66e555` | [6](#6-q2--queries-and-other-statements) |
 | Q3 — Rights and ordinary views in the binder | 2 | Not started | | |
 | Q4 — Planning | 3 | Not started | | |
 | Q5 — Running | 4 | Not started | | |
@@ -225,12 +225,12 @@ There are no measurements, because no code that runs has changed.
 
 ### A bug found: a new view in memory can lack commits
 
-**A view with `limit_step_ms` can be created without some of the commits that came meanwhile. It stays wrong, without an error.** Q2 did not cause this and does not fix it.
+**A view with `limit_step_ms` can be created without some of the commits that came meanwhile. It stays wrong, without an error.** Q2 did not cause this. It was fixed after Q2, in a commit of its own.
 
 - **Cause.** `replay_view_seed_tail` in [`db/views.rs`](../src/db/views.rs) first reads a burst of commits and then applies it. If the time limit ends while it reads, it returns `Cancelled` without setting the reader back. Since F11, `create` then tries again and goes on after the commits that it never applied. If applying them is what fails, the reader is set back, so that case is correct.
 - **Proof.** A test that adds 200 commits right before the end of the creation fails in 20 of 20 runs. With `reader.rewind_to(start)` before that `return`, it passes in 20 of 20.
 - **Who is affected.** Only views in memory with a limit for the time of a step, created while others write. Without a limit, nothing tries again after `Cancelled`.
-- **To do.** The [bug report](../review/d093fac/VIEW_SEED_TIMEOUT_LOSES_COMMITS_BUG.md) has the test and the fix.
+- **Fix.** The reader is now set back after every error while it reads, and the test is part of the suite. See the [bug report](../review/d093fac/VIEW_SEED_TIMEOUT_LOSES_COMMITS_BUG.md).
 
 ### Protections removed
 
@@ -241,4 +241,5 @@ The first attempt found none of them. The test had been compiled for the origina
 ### For the next phases
 
 - **`no_reader_sees_a_row_after_its_right_was_revoked` can fail by chance.** It requires that at least one snapshot of a slot was read, but this succeeds only 3 to 6 times per run. The number of attempts is limited by the 159 changes of rights, not by a goal. Q3 relies on this test, so it should first run until each case has occurred.
+- **`an_async_view_catches_up_after_there_is_room_again` can fail as well,** with `DatabaseFull` at `src/db/tests/size_limit.rs:617`, right after the test has made room. Under load, 3 of 50 runs failed with the code from before Q1, and 4 of 50 with Q2. The reason is not known yet.
 - The tests ran in 13 minutes, next to other work on the computer, six programs at a time with the slowest first and the unit tests in four parts.
