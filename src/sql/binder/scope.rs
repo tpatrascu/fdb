@@ -1,6 +1,5 @@
 use super::*;
-use crate::ingest::RelationId;
-use crate::rights::{ReadAccess, rights_changed};
+use crate::types::RelationId;
 
 #[derive(Debug, Clone)]
 pub(super) enum CteEntry {
@@ -15,14 +14,6 @@ pub(super) enum CteEntry {
     /// Name reserved in the current `WITH RECURSIVE` list before it is defined.
     /// Prevents self or forward references from accidentally binding a catalog table or outer CTE.
     Reserved { is_self: bool },
-}
-
-#[derive(Clone, Copy, Default)]
-pub(crate) struct ViewExpansion {
-    pub(crate) depth: usize,
-    pub(crate) count: usize,
-    /// Set if a limit is the reason why the statement cannot be bound.
-    pub(crate) exceeded: bool,
 }
 
 pub(crate) struct BinderCtx<'db> {
@@ -776,50 +767,35 @@ pub(crate) fn bind_table_factor_query(
                     rel
                 }
                 Err(Error::TableNotFound(_)) => {
-                    let db = ctx
+                    let views = ctx
                         .db
-                        .ordinary_database()
+                        .ordinary_views()
                         .ok_or_else(|| Error::TableNotFound(tname.clone()))?;
-                    let entry = db
-                        .ordinary_view(&tname)
+                    let view = views
+                        .view(&tname)
                         .ok_or_else(|| Error::TableNotFound(tname.clone()))?;
-                    if let Some(previous) = ctx.bindings.views.insert(tname.clone(), entry.view_id)
-                        && previous != entry.view_id
+                    if let Some(previous) = ctx.bindings.views.insert(tname.clone(), view.id)
+                        && previous != view.id
                     {
                         return Err(Error::SqlPlan(format!(
                             "view '{tname}' changed during binding"
                         )));
                     }
                     let boundary = ctx.db.view_boundaries();
-                    let query = expand_view(
-                        db,
-                        &entry,
+                    let query = expand_definition(
+                        views,
+                        &view,
                         boundary,
                         &mut ctx.next_cte_id,
                         &mut ctx.expansion,
                     )
-                    .map_err(|e| {
-                        if matches!(e, Error::Cancelled) {
-                            return e;
-                        }
-                        if access.is_some() && matches!(e, Error::RightsChanged(_)) {
-                            // The view that lost its right can be a hidden one below this one.
-                            return rights_changed(&tname);
-                        }
-                        if access.is_some()
-                            && !ctx.expansion.exceeded
-                            && !matches!(e, Error::MemoryLimitExceeded { .. })
-                        {
-                            // It can name what the user does not see. Users only get to know
-                            // that something is wrong with the schema.
-                            return Error::InvalidSchema(format!("view '{tname}': {e}"));
-                        }
-                        // Nothing protects the sources once the view itself is dropped.
-                        if db.ordinary_view_id(&tname) == Some(entry.view_id) {
-                            e
-                        } else {
-                            Error::SqlPlan(format!("view '{tname}' changed during binding"))
-                        }
+                    .map_err(|error| {
+                        let failure = ViewFailure {
+                            error,
+                            exceeded: ctx.expansion.exceeded,
+                            restricted: access.is_some(),
+                        };
+                        views.error(&view, failure)
                     })?;
                     let qualifier = ident.map(normalize_ident).unwrap_or_else(|| tname.clone());
                     BoundRelation {
@@ -986,7 +962,7 @@ fn restricted_relation(
         source: BoundSource::Restricted(Box::new(RestrictedRelation {
             relation,
             columns: positions,
-            condition: access.condition()?,
+            condition: access.condition.clone(),
         })),
     })
 }

@@ -4,7 +4,7 @@
 - **Specification** — [A crate for SQL, execution and views without storage](../specs/crates.md)
 - **Plan** — [Phases Q1–Q10](crates_plan.md)
 
-**Current status.** Q1 and Q2 are done. Q3 can begin. C1 to C5 of the specification and P1 to P7 of the plan are determined.
+**Current status.** Q1 to Q3 are done. Q4 can begin. C1 to C5 of the specification and P1 to P7 of the plan are determined.
 
 ## 1. Progress
 
@@ -12,7 +12,7 @@
 | --- | --- | --- | --- | --- |
 | Q1 — Baseline, layers, small things | 1 | Done, two rounds of the baseline are missing | `d093fac` | [5](#5-q1--baseline-layers-small-things) |
 | Q2 — Queries and other statements | 2 | Done | `f66e555` | [6](#6-q2--queries-and-other-statements) |
-| Q3 — Rights and ordinary views in the binder | 2 | Not started | | |
+| Q3 — Rights and ordinary views in the binder | 2 | Done | This commit | [7](#7-q3--rights-and-ordinary-views-in-the-binder) |
 | Q4 — Planning | 3 | Not started | | |
 | Q5 — Running | 4 | Not started | | |
 | Q6 — Spilling, helper threads, test hooks | 5 | Not started | | |
@@ -246,3 +246,63 @@ The first attempt found none of them. The test had been compiled for the origina
   - **Correction.** After a refusal, the view has to catch up, and after a `CHECKPOINT` the same write has to work. 60 of 60 runs passed under the same load. A write was refused in 5 of them, and at least 60 KB were free afterwards.
   - **What did not help.** Emptying the table of the view after each round: 5 of 300 runs still failed.
 - The tests ran in 13 minutes, next to other work on the computer, six programs at a time with the slowest first and the unit tests in four parts.
+
+## 7. Q3 — Rights and ordinary views in the binder
+
+The binder knows neither the database nor the rights anymore. Nothing changes for a user of fdb, and every error has the same text as before.
+
+### Where it is
+
+| Step | Code |
+| --- | --- |
+| `ReadAccess` as plain data: relation, columns, condition | [`binder/catalog.rs`](../src/sql/binder/catalog.rs) |
+| `ReadRight`, the right behind it, for `policy.rs` and lists | [`rights/mod.rs`](../src/rights/mod.rs) |
+| `OrdinaryView`, `OrdinaryViews`, `ViewFailure`, `expand_definition` | [`binder/ordinary.rs`](../src/sql/binder/ordinary.rs) |
+| `OrdinaryViews` for the database, `OrdinaryCatalog`, `expand_view` | [`statement/ordinary.rs`](../src/sql/statement/ordinary.rs) |
+| The texts of all errors | [`db/tests/view_errors.rs`](../src/db/tests/view_errors.rs) and [`view_errors.txt`](../src/db/tests/view_errors.txt) |
+
+### Differences from the plan
+
+- **The three methods for ordinary views are a trait of their own,** `OrdinaryViews`. `RelationCatalog::ordinary_views` returns it, or `None`. A catalog without ordinary views, such as `SavedCatalog` and later that of a `LocalView`, then has no methods that are never called.
+- **`view()` returns an `OrdinaryView`, not an `Arc`.** The entry of the catalog is copied once, as before.
+- **`OrdinaryView` has the ID of the creator.** The binder does not use it, but gives it back when it asks for the catalog. Looking the view up again could find another one.
+- **`read_access` has no default either.** The plan says this only of `registered_view`. A catalog that forgot it would have shown all rows.
+
+### Exceptions left
+
+None in `sql/binder/`, after 5 names in 2 files. Its only connection to `sql/statement/` is still `pub use super::statement::*`. The binder makes 50 names available there.
+
+### Checks
+
+| Check | Result |
+| --- | --- |
+| `cargo fmt --all -- --check`, `cargo clippy --locked --all-targets` | Clean |
+| Files of `permission_*_tests.rs`, `db/tests/rights.rs`, tests in `rights/` | Not changed, all pass |
+| Errors for the host and two users, 242 lines | The same with the code of `5025b4a` and with Q3 |
+| All 61 test programs, debug build | 1,767 passed, 1 failed, 10 ignored |
+| `concurrency_tests`, release build | 36 passed |
+| Names of the tests against Q2 | None is lost. Two are new, both in `view_errors.rs` |
+
+- **The failure is older than Q1.** `a_snapshot_and_large_commits_of_a_database_arrive_complete` in `ingest_frame_tests.rs` asks for the output of a view once, without waiting for the thread that writes it. With 32 at a time, 23 of 200 runs failed with the code of `5025b4a` and 22 of 200 with Q3. With `next_event_blocking` instead of `next_event`, 200 of 200 passed. This is not corrected yet.
+- **Dropped and replaced views.** A catalog that wraps the real one runs statements at two points: after the rights were looked up, and after a view was found but before it is bound. So these cases need no luck.
+
+### Protections removed
+
+Each was switched off in a copy, and at least one test failed:
+
+| Without | Failed |
+| --- | --- |
+| The check that a name meant the same twice | Only `view_errors.rs` |
+| The condition | 9 in `permission_read_tests.rs`, 5 in `permission_view_tests.rs` |
+| The list of columns | 6 and 3 there, and `view_errors.rs` |
+| Hiding `_row_id` | Only `view_errors.rs` |
+| `OrdinaryViews::error` | `view_errors.rs`, 1 in `permission_view_tests.rs` |
+| Its part for the views of a user | The same |
+| The rights of the creator of an ordinary view | `view_errors.rs`, 5 in `permission_view_tests.rs` |
+| The rights of the creator of a materialized view | `view_errors.rs`, 9 in `permission_view_tests.rs` |
+
+**No test noticed the first and the fourth before Q3.**
+
+### Review
+
+`/security-review` could not start, since the repository has no `origin/HEAD`. Instead, the author of the change read the whole difference once more and found nothing. The function that binds a definition is the same except for names, and the errors are converted in the same order. **Nobody else has reviewed it.** `git remote set-head origin main` would make the command work. It then compares everything since `origin/main`, not only Q3.

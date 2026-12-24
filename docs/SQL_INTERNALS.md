@@ -49,7 +49,9 @@ As a query moves through the compiler, column references change representation t
 
 ## 2. Parsing and Semantic Binding (`src/sql/statement/`, `src/sql/binder/`)
 
-[`sql/binder/`](../src/sql/binder/mod.rs) binds queries and the expressions in them. Everything else is in [`sql/statement/`](../src/sql/statement/mod.rs): the syntax that `sqlparser` does not know, DDL, writes, rights, ordinary views and triggers. It uses the binder, but not the other way around. The one exception is `expand_view`, which replaces an ordinary view by its definition. `fdb::sql::binder` exports the names of both.
+[`sql/binder/`](../src/sql/binder/mod.rs) binds queries and the expressions in them. Everything else is in [`sql/statement/`](../src/sql/statement/mod.rs): the syntax that `sqlparser` does not know, DDL, writes, rights, ordinary views and triggers. It uses the binder, but not the other way around. `fdb::sql::binder` exports the names of both.
+
+The binder knows neither the database nor the rights. It asks a [`RelationCatalog`](../src/sql/binder/catalog.rs) what a name means and what may be read of it. `ReadAccess` has the answer as plain data: the columns and the condition. To replace an [ordinary view](../src/sql/binder/ordinary.rs) by its definition, it gets the definition and a catalog to bind it with from `OrdinaryViews`. This also decides what a statement gets to see if that fails.
 
 ### Tokenization, Multi-Statement Splitting, and Pre-Parser Interception
 
@@ -615,7 +617,7 @@ fn run_prepared_example(db: Arc<Database>) -> fdb::Result<()> {
 
 [`view_dml.rs`](../src/sql/statement/view_dml.rs) binds an `INSERT`, `UPDATE` or `DELETE` whose target is an ordinary view into `BoundStatement::ViewWrite`. The statement is bound against the published columns of the view and then takes one of two routes, which the plan fixes.
 
-- **Automatic.** `ViewMapping` walks the expanded definition from the view to its table. `expand_view` marks each derived relation with the view it came from, so a view reference differs from an equivalent subquery. Clauses that the bound query no longer shows, such as `LIMIT ALL`, are found in the stored text. Assignments, predicates and `RETURNING` are composed through the projections into expressions over table columns, within the usual expression limits. The result is an ordinary table statement, so index selection works as for direct DML. `ViewCheck` predicates hold the filters of the check options, innermost first.
+- **Automatic.** `ViewMapping` walks the expanded definition from the view to its table. `expand_definition` marks each derived relation with the view it came from, so a view reference differs from an equivalent subquery. Clauses that the bound query no longer shows, such as `LIMIT ALL`, are found in the stored text. Assignments, predicates and `RETURNING` are composed through the projections into expressions over table columns, within the usual expression limits. The result is an ordinary table statement, so index selection works as for direct DML. `ViewCheck` predicates hold the filters of the check options, innermost first.
 - **Trigger.** [`trigger.rs`](../src/sql/statement/trigger.rs) binds the stored condition and actions. `OLD` and `NEW` fields become `BoundExpr::Transition` slots, which read the row image that the executor passes in place of the statement parameters. Each action is planned once per statement.
 
 [`view_write.rs`](../src/sql/view_write.rs) runs both. It collects all source rows, evaluates checks or builds the images, and only then writes. One reservation tree pays for candidates, images, actions and results, and is released on every exit.

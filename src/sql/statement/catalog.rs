@@ -2,12 +2,20 @@
 
 use super::*;
 use crate::dbsp::view::MaterializedView;
-use crate::rights::{Caller, Creator, ReadAccess};
+use crate::rights::{Caller, Creator};
 use crate::types::UserId;
 
+/// For the host.
 impl RelationCatalog for Database {
-    fn ordinary_database(&self) -> Option<&Database> {
+    fn ordinary_views(&self) -> Option<&dyn OrdinaryViews> {
         Some(self)
+    }
+    fn registered_view(&self, id: ViewId) -> Option<u64> {
+        let view = self.view_by_id(id)?;
+        Some(view.registration_id())
+    }
+    fn read_access(&self, _name: &str) -> Result<Option<ReadAccess>> {
+        Ok(None)
     }
     fn relation_table(&self, name: &str) -> Result<Option<RelationTable>> {
         SessionCatalog::permanent(self).relation_table(name)
@@ -18,8 +26,11 @@ impl RelationCatalog for Database {
 }
 
 impl RelationCatalog for SessionCatalog<'_> {
-    fn ordinary_database(&self) -> Option<&Database> {
+    fn ordinary_views(&self) -> Option<&dyn OrdinaryViews> {
         Some(self.db)
+    }
+    fn registered_view(&self, id: ViewId) -> Option<u64> {
+        self.db.registered_view(id)
     }
     fn view_boundaries(&self) -> bool {
         self.view_boundaries
@@ -90,8 +101,7 @@ impl<'a> SavedCatalog<'a> {
 
 impl RelationCatalog for SavedCatalog<'_> {
     fn registered_view(&self, id: ViewId) -> Option<u64> {
-        let view = self.db.view_by_id(id)?;
-        Some(view.registration_id())
+        self.db.registered_view(id)
     }
 
     fn read_access(&self, name: &str) -> Result<Option<ReadAccess>> {

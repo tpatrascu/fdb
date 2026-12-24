@@ -25,6 +25,7 @@ pub use store::{TABLE_NAME, describe_row};
 use crate::db::Database;
 use crate::error::{Error, Result};
 use crate::ingest::RelationId;
+use crate::sql::binder::{ReadAccess, has_column};
 use crate::sql::ir::MirExpr;
 use crate::types::{IndexDef, UserId};
 
@@ -83,9 +84,7 @@ pub(crate) struct Right {
 impl Right {
     /// Whether the right covers the column at `position` of the relation.
     fn has_column(&self, position: usize) -> bool {
-        self.columns.as_ref().is_none_or(|columns| {
-            u32::try_from(position).is_ok_and(|p| columns.binary_search(&p).is_ok())
-        })
+        has_column(self.columns.as_deref(), position)
     }
 
     /// The bound condition. The right covers the rows for which it is `TRUE`.
@@ -225,14 +224,22 @@ pub(crate) struct RightsStamp {
     pub(crate) version: u64,
 }
 
-/// What a user reads of one relation (UP-9).
-pub(crate) struct ReadAccess {
+/// The right of a user to read one relation. The binder gets a [`ReadAccess`].
+pub(crate) struct ReadRight {
     pub(crate) relation: RelationId,
     /// `None` if the user may read everything.
     right: Option<Arc<Right>>,
 }
 
-impl ReadAccess {
+impl ReadRight {
+    fn access(&self) -> Result<ReadAccess> {
+        Ok(ReadAccess {
+            relation: self.relation,
+            columns: self.right.as_ref().and_then(|right| right.columns.clone()),
+            condition: self.condition()?,
+        })
+    }
+
     pub(crate) fn shows_column(&self, position: usize) -> bool {
         let right = self.right.as_ref();
         right.is_none_or(|right| right.has_column(position))
@@ -260,10 +267,14 @@ impl Caller<'_> {
     /// How the user reads the permanent relation `name`. A hidden relation fails like a missing
     /// one.
     pub(crate) fn read(&self, db: &Database, name: &str) -> Result<ReadAccess> {
+        self.read_right(db, name)?.access()
+    }
+
+    fn read_right(&self, db: &Database, name: &str) -> Result<ReadRight> {
         let relation = db.relation_id(name)?;
         let creator = db.relation_creator(relation);
         match (self.rights).access(self.user, relation, creator, Action::Select) {
-            Access::Granted(right) => Ok(ReadAccess { relation, right }),
+            Access::Granted(right) => Ok(ReadRight { relation, right }),
             Access::Denied => Err(Error::AccessDenied {
                 action: Action::Select.name().into(),
                 relation: Some(name.into()),
@@ -273,12 +284,12 @@ impl Caller<'_> {
     }
 
     pub(crate) fn can_read(&self, db: &Database, name: &str) -> bool {
-        self.read(db, name).is_ok()
+        self.read_right(db, name).is_ok()
     }
 
     /// Whether the user reads all columns of an index on `table`.
     pub(crate) fn can_read_index(&self, db: &Database, table: &str, def: &IndexDef) -> bool {
-        self.read(db, table).is_ok_and(|access| {
+        self.read_right(db, table).is_ok_and(|access| {
             access.relation == RelationId::Table(def.table_id)
                 && def.column_indices.iter().all(|&c| access.shows_column(c))
         })

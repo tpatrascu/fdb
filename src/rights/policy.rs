@@ -6,7 +6,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
-use super::{Access, Action, Caller, ReadAccess, Right, RightsStamp};
+use super::{Access, Action, Caller, ReadRight, Right, RightsStamp};
 use crate::db::Database;
 use crate::error::{Error, Result};
 use crate::ingest::RelationId;
@@ -22,7 +22,7 @@ pub(crate) type WritePolicies = HashMap<TableId, Arc<WritePolicy>>;
 pub(crate) struct WriteAccess {
     pub(crate) relation: RelationId,
     /// `None` if the user may not read the relation, but only insert into it.
-    read: Option<ReadAccess>,
+    read: Option<ReadRight>,
     pub(crate) stamp: RightsStamp,
     /// The granted actions. Without a right, there is no limit.
     actions: Vec<(Action, Option<Arc<Right>>)>,
@@ -33,7 +33,7 @@ impl Caller<'_> {
     /// the view reads. This needs `SELECT` (UP-14). Whether there is any right to write is decided
     /// when it is used.
     pub(crate) fn write(&self, db: &Database, name: &str) -> Result<WriteAccess> {
-        let read = self.read(db, name)?;
+        let read = self.read_right(db, name)?;
         Ok(self.write_access(db, read.relation, Some(read)))
     }
 
@@ -58,7 +58,7 @@ impl Caller<'_> {
         }
         let select = (self.rights).access(self.user, relation, creator, Action::Select);
         let read = match select {
-            Access::Granted(right) => Some(ReadAccess { relation, right }),
+            Access::Granted(right) => Some(ReadRight { relation, right }),
             Access::Hidden => return Err(Error::TableNotFound(name.into())),
             Access::Denied if reads || actions != [Action::Insert] => {
                 return Err(denied(Action::Select, name));
@@ -72,7 +72,7 @@ impl Caller<'_> {
         &self,
         db: &Database,
         relation: RelationId,
-        read: Option<ReadAccess>,
+        read: Option<ReadRight>,
     ) -> WriteAccess {
         let creator = db.relation_creator(relation);
         let granted = |action| match (self.rights).access(self.user, relation, creator, action) {

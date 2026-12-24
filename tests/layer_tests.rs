@@ -125,11 +125,6 @@ const USES: &[(&str, &str)] = &[
     ("exec/spill/memory.rs", "AllocScope thread_alloc_count"),
     ("exec/spill/run_file/fd_pool.rs", "DiskUsage Growth Kind"),
     ("exec/spill/run_file/mod.rs", "DiskUsage Growth Kind"),
-    ("sql/binder/catalog.rs", "Database ReadAccess"),
-    (
-        "sql/binder/scope.rs",
-        "ReadAccess expand_view rights_changed",
-    ),
     (
         "sql/planner.rs",
         "BoundAlterDatabaseCdc BoundConflictTarget BoundDelete BoundInsert \

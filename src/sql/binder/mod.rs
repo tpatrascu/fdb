@@ -20,13 +20,17 @@ use crate::sql::types::{
     normalize_object_name, promote_numeric_type, sql_data_type_to_fdb, unify_branch_types,
     unify_expr_types, value_data_type,
 };
-use crate::types::{DataType, IndexDef, TableId, TableSchema, Value, ViewId, ViewTableBinding};
+use crate::types::{
+    DataType, IndexDef, TableId, TableSchema, UserId, Value, ViewId, ViewTableBinding,
+};
 
 pub use super::statement::*;
 pub use crate::types::StatementKind;
 
 mod catalog;
 pub(crate) use catalog::*;
+mod ordinary;
+pub(crate) use ordinary::*;
 mod hir;
 pub use hir::*;
 mod preprocess;

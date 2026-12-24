@@ -10,14 +10,15 @@ use sqlparser::tokenizer::{Location, Token, Tokenizer};
 
 use super::binder::{
     BinderCtx, BoundFrom, BoundJoin, BoundQuery, BoundRelation, BoundSelect, BoundSetExpr,
-    BoundSource, CteExtensions, CteId, ExpandedView, ExprFlags, HirExpr, JoinKind, QueryBindings,
-    RelationCatalog, RelationTable, RelationView, RestrictedRelation, Scope, ScopeColumn,
-    ViewExpansion, bind_classified_definition, bind_expr_no_scope, bind_from_clauses,
-    bind_hir_expr, bind_query, bind_query_after, bind_query_ctx, bind_relation, bind_scalar_expr,
-    bind_table_factor_query, check_ast_expr_budget, check_ast_query_budget, check_expr_size,
-    check_token_budget, default_expr_name, derived_relation, dml_table_factor,
-    expr_contains_aggregate, expr_contains_window, has_limit_all, is_plain_select, is_unquoted_kw,
-    parse_pg_ident, parse_single_statement, set_expr_untyped_nulls,
+    BoundSource, CteExtensions, CteId, ExprFlags, HirExpr, JoinKind, OrdinaryView, OrdinaryViews,
+    QueryBindings, ReadAccess, RelationCatalog, RelationTable, RelationView, RestrictedRelation,
+    Scope, ScopeColumn, ViewExpansion, ViewFailure, bind_classified_definition, bind_expr_no_scope,
+    bind_from_clauses, bind_hir_expr, bind_query, bind_query_after, bind_relation,
+    bind_scalar_expr, bind_table_factor_query, check_ast_expr_budget, check_expr_size,
+    check_token_budget, default_expr_name, definition_tokens, derived_relation, dml_table_factor,
+    expand_definition, expr_contains_aggregate, expr_contains_window, has_limit_all,
+    is_plain_select, is_unquoted_kw, parse_pg_ident, parse_single_statement,
+    set_expr_untyped_nulls,
 };
 use super::temp_store::SessionCatalog;
 use crate::db::Database;

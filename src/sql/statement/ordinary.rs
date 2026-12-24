@@ -1,8 +1,8 @@
-//! Expand a stored query like a derived table, in an isolated name scope.
+//! Ordinary views: how they are created and checked, and what their definitions mean.
 use super::trigger::bind_stored_trigger;
 use super::view_dml::validate_check_option;
 use super::*;
-use crate::rights::{Creator, ReadAccess, unbound};
+use crate::rights::{Creator, rights_changed, unbound};
 use crate::sql::ir::lower::{collect_subtree_col_refs, lower_query};
 use crate::sql::ir::{NodeId, RelNode, TableColRef};
 use crate::sql::opt::stats::node_has_non_deterministic_expr;
@@ -137,28 +137,9 @@ fn validate_definition(query: &BoundQuery) -> Result<()> {
     Ok(())
 }
 
-/// Tokens of SQL that the catalog stores. `owner` says whose, for errors.
-pub(super) fn definition_tokens(
-    sql: &str,
-    owner: &str,
-) -> Result<Vec<sqlparser::tokenizer::TokenWithSpan>> {
-    let tokens = Tokenizer::new(&PostgreSqlDialect {}, sql)
-        .tokenize_with_location()
-        .map_err(|e| Error::SqlParse(e.to_string()))?;
-    if tokens
-        .iter()
-        .any(|t| matches!(t.token, Token::Placeholder(_)))
-    {
-        return Err(Error::SqlPlan(format!(
-            "parameters are not allowed in {owner}"
-        )));
-    }
-    Ok(tokens)
-}
-
 struct OrdinaryCatalog<'a> {
     db: &'a Database,
-    entry: &'a OrdinaryViewEntry,
+    tables: &'a [ViewTableBinding],
     creator: Option<Creator>,
     boundaries: bool,
 }
@@ -168,8 +149,11 @@ impl RelationCatalog for OrdinaryCatalog<'_> {
         let read = |creator: &Creator| creator.read(self.db, name);
         self.creator.as_ref().map(read).transpose()
     }
-    fn ordinary_database(&self) -> Option<&Database> {
+    fn ordinary_views(&self) -> Option<&dyn OrdinaryViews> {
         Some(self.db)
+    }
+    fn registered_view(&self, id: ViewId) -> Option<u64> {
+        self.db.registered_view(id)
     }
     fn view_boundaries(&self) -> bool {
         self.boundaries
@@ -183,8 +167,7 @@ impl RelationCatalog for OrdinaryCatalog<'_> {
             return Ok(None);
         };
         let binding = self
-            .entry
-            .table_bindings
+            .tables
             .iter()
             .find(|b| b.table_id == table.table_id)
             .ok_or_else(|| Error::InvalidSchema(format!("unknown view dependency '{name}'")))?;
@@ -252,91 +235,79 @@ pub(crate) fn expand_view(
     next_cte_id: &mut u32,
     expansion: &mut ViewExpansion,
 ) -> Result<BoundQuery> {
-    expand_definition(db, entry, boundaries, next_cte_id, expansion).map_err(|err| {
-        if entry.creator.is_none() || expansion.exceeded {
-            err
-        } else {
-            unbound(&entry.name, err)
-        }
-    })
+    let view = OrdinaryView::from(entry.clone());
+    expand_definition(db, &view, boundaries, next_cte_id, expansion)
+        .map_err(|error| definition_error(&view, error, expansion.exceeded))
 }
 
-fn expand_definition(
-    db: &Database,
-    entry: &OrdinaryViewEntry,
-    boundaries: bool,
-    next_cte_id: &mut u32,
-    expansion: &mut ViewExpansion,
-) -> Result<BoundQuery> {
-    // Limit both chains and exponentially branching graphs before building HIR.
-    if expansion.depth >= 32 || expansion.count >= 256 {
-        expansion.exceeded = true;
-        return Err(Error::SqlPlan(
-            "ordinary view expansion limit exceeded".into(),
-        ));
+/// The error of a definition that does not bind. `exceeded` as in [`ViewFailure`].
+fn definition_error(view: &OrdinaryView, error: Error, exceeded: bool) -> Error {
+    if view.creator.is_none() || exceeded {
+        error
+    } else {
+        unbound(&view.name, error)
     }
-    let catalog = OrdinaryCatalog {
-        db,
-        entry,
-        creator: Creator::of(db, entry.creator, &entry.name)?,
-        boundaries,
-    };
-    let tokens = definition_tokens(&entry.sql_definition, "views")?;
-    let limit_all = has_limit_all(&tokens);
-    parse_single_statement(
-        tokens,
-        "empty view definition",
-        "expected a single view query",
-        |stmt, keys| {
-            let AstStmt::Query(query) = stmt else {
-                return Err(Error::SqlPlan("a view definition must be a query".into()));
-            };
-            check_ast_query_budget(&query)?;
-            let plain = is_plain_select(&query, limit_all);
-            let mut ctx = BinderCtx::new(&catalog, keys);
-            ctx.next_cte_id = *next_cte_id;
-            ctx.expansion = ViewExpansion {
-                depth: expansion.depth + 1,
-                count: expansion.count + 1,
-                ..*expansion
-            };
-            let bound = bind_query_ctx(&mut ctx, &query, &[]);
-            *next_cte_id = ctx.next_cte_id;
-            *expansion = ViewExpansion {
-                depth: expansion.depth,
-                ..ctx.expansion
-            };
-            let mut bound = bound?;
-            if ctx.bindings.view_ids() != entry.source_view_ids
-                || !ctx
-                    .bindings
-                    .tables
-                    .keys()
-                    .copied()
-                    .eq(entry.table_bindings.iter().map(|b| b.table_id))
-                || bound.output_columns.len() != entry.columns.len()
-            {
-                return Err(Error::InvalidSchema(format!(
-                    "view '{}' bindings changed",
-                    entry.name
-                )));
-            }
-            for (col, saved) in bound.output_columns.iter_mut().zip(&entry.columns) {
-                col.name.clone_from(&saved.name);
-                if col != saved {
-                    return Err(Error::InvalidSchema(format!(
-                        "view '{}' output changed",
-                        entry.name
-                    )));
-                }
-            }
-            bound.expanded_view = Some(ExpandedView {
-                id: entry.view_id,
-                plain,
-            });
-            Ok(bound)
-        },
-    )
+}
+
+impl From<OrdinaryViewEntry> for OrdinaryView {
+    fn from(entry: OrdinaryViewEntry) -> Self {
+        Self {
+            id: entry.view_id,
+            name: entry.name,
+            sql: entry.sql_definition,
+            columns: entry.columns,
+            source_views: entry.source_view_ids,
+            tables: entry.table_bindings,
+            creator: entry.creator,
+        }
+    }
+}
+
+impl OrdinaryViews for Database {
+    fn view(&self, name: &str) -> Option<OrdinaryView> {
+        self.ordinary_view(name).map(OrdinaryView::from)
+    }
+
+    fn catalog<'a>(
+        &'a self,
+        view: &'a OrdinaryView,
+        boundaries: bool,
+    ) -> Result<Box<dyn RelationCatalog + 'a>> {
+        Ok(Box::new(OrdinaryCatalog {
+            db: self,
+            tables: &view.tables,
+            creator: Creator::of(self, view.creator, &view.name)?,
+            boundaries,
+        }))
+    }
+
+    fn error(&self, view: &OrdinaryView, failure: ViewFailure) -> Error {
+        let ViewFailure {
+            error,
+            exceeded,
+            restricted,
+        } = failure;
+        let name = &view.name;
+        let error = definition_error(view, error, exceeded);
+        if matches!(error, Error::Cancelled) {
+            return error;
+        }
+        if restricted && matches!(error, Error::RightsChanged(_)) {
+            // The view that lost its right can be a hidden one below this one.
+            return rights_changed(name);
+        }
+        if restricted && !exceeded && !matches!(error, Error::MemoryLimitExceeded { .. }) {
+            // It can name what the user does not see. Users only get to know that something is
+            // wrong with the schema.
+            return Error::InvalidSchema(format!("view '{name}': {error}"));
+        }
+        // Nothing protects the sources once the view itself is dropped.
+        if self.ordinary_view_id(name) == Some(view.id) {
+            error
+        } else {
+            Error::SqlPlan(format!("view '{name}' changed during binding"))
+        }
+    }
 }
 
 impl BoundStatement {

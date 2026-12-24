@@ -8,13 +8,14 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use super::{Access, Action, Caller, ReadAccess, Right, Rights, WriteAccess};
+use super::{Access, Action, Caller, Right, Rights, WriteAccess};
 use crate::db::Database;
 use crate::dbsp::view::MaterializedView;
 use crate::error::{Error, Result};
 use crate::exec::xxh3::xxh3_64;
 use crate::ingest::RelationId;
 use crate::page::meta::{ViewCreator, ViewTableBinding};
+use crate::sql::binder::ReadAccess;
 use crate::types::{IndexId, TableId, UserId, ViewId};
 
 /// The creator of a view and its current rights.

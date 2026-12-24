@@ -205,7 +205,7 @@ impl Database {
                 user: user.id,
                 rights: &rights,
             };
-            let relation = caller.read(self, name)?.relation;
+            let relation = caller.read_right(self, name)?.relation;
             match relation {
                 RelationId::Table(_) if !is_view => {}
                 RelationId::View(id) if is_view && self.view_by_id(id).is_some() => {}
