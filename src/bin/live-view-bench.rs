@@ -4,6 +4,7 @@
 //! | Part | Measures |
 //! | --- | --- |
 //! | `views` | Commits with 0 to 100 views on one table |
+//! | `pool` | 100 small views of a user that share their memory, and that have a pool each (FI-6) |
 //! | `limit` | Commits with one `ORDER BY ... LIMIT` view (FI-9) |
 //! | `merge` | The slowest of many commits, when views merge their runs, and reads in between (FI-10) |
 //! | `step` | A commit that makes one view compute much (FI-2) |
@@ -28,8 +29,9 @@ use fdb::{CancelToken, Database, DbConfig, Error, Result, RowId, SqlSession, Tab
 const LISTS: i64 = 100;
 /// Has no common factor with any table size used here, so its multiples visit every row.
 const STRIDE: usize = 61_803;
-const PARTS: [&str; 7] = [
+const PARTS: [&str; 8] = [
     "views",
+    "pool",
     "limit",
     "merge",
     "step",
@@ -73,6 +75,9 @@ fn run(dir: &Path) -> Result<()> {
     let wanted = |part: &str| parts.is_empty() || parts.iter().any(|p| p == part);
     if wanted("views") {
         views(dir)?;
+    }
+    if wanted("pool") {
+        pool(dir)?;
     }
     if wanted("limit") {
         limit(dir)?;
@@ -258,6 +263,57 @@ fn views(dir: &Path) -> Result<()> {
         tasks
             .commits(300, |i| i * STRIDE % ROWS)?
             .print(&format!("{count} views with a time limit, all rows match"));
+    }
+    Ok(())
+}
+
+fn pool(dir: &Path) -> Result<()> {
+    const ROWS: usize = 20_000;
+    const VIEWS: usize = 100;
+    title("100 views of one user with 200 rows each, a commit changes one row");
+    let mut memory = Vec::new();
+    times_header();
+    for (case, condition, changed) in [
+        ("different rows", "list = $k", ROWS),
+        ("the same rows", "id < 200", 200),
+    ] {
+        for (name, shared) in [("a pool each", 0), ("one pool of 64 MiB", 64 << 20)] {
+            let mut config = config();
+            config.exec.in_memory_view_user_budget_bytes = shared;
+            let mut tasks = Tasks::new(dir, ROWS, config)?;
+            for sql in [
+                "CREATE USER app",
+                "GRANT CREATE VIEW ON DATABASE TO app",
+                "GRANT SELECT ON tasks TO app",
+            ] {
+                tasks.sql(sql)?;
+            }
+            tasks.session.set_user(Some("app"))?;
+            for k in 0..VIEWS {
+                let condition = condition.replace("$k", &k.to_string());
+                tasks.sql(&live(&format!("v{k}"), &condition))?;
+            }
+            let name = format!("{case}, {name}");
+            tasks.commits(5000, |i| i * STRIDE % changed)?.print(&name);
+            let (mut used, mut peak) = (0, 0);
+            for k in 0..VIEWS {
+                let stats = tasks.db.view_memory_stats(&format!("v{k}"))?;
+                used += stats.used_bytes;
+                // Of the pool, or the sum of the peaks of the views, which is not less.
+                peak = stats
+                    .user_pool
+                    .map_or(peak + stats.peak_bytes, |pool| pool.peak_bytes);
+            }
+            let stats = tasks.db.stats().in_memory_views;
+            memory.push((name, stats.claimed_bytes, used, peak, stats.evictions));
+        }
+    }
+    println!("\n| Case | Claimed MiB | Used MiB | Peak MiB | Evictions |");
+    println!("| --- | --- | --- | --- | --- |");
+    let mib = |bytes: usize| bytes as f64 / f64::from(1 << 20);
+    for (name, claimed, used, peak, evictions) in memory {
+        let (claimed, used, peak) = (mib(claimed), mib(used), mib(peak));
+        println!("| {name} | {claimed:.0} | {used:.1} | {peak:.1} | {evictions} |");
     }
     Ok(())
 }

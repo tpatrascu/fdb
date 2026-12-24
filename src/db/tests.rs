@@ -9,6 +9,7 @@ mod rights;
 mod subscriptions;
 mod unsynced_commits;
 mod view_checkpoint;
+mod view_pools;
 mod view_replication;
 mod view_ttl;
 

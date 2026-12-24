@@ -29,7 +29,7 @@ The SQL CLI (`fdb-sql`) accepts `--page-size <8192|16384|32768|65536>` when crea
 | `sync_on_commit` | `true` | Boolean | Calls `fdatasync` on `wal.log` before publishing a commit. Setting `false` writes to the OS page cache only and weakens crash durability. [Replicated commits](RUST_API.md#following-the-source-ingestfollowrs) never wait for a sync. |
 | `group_commit` | Enabled, `max_delay_us = 0`, `max_batch_size = 64`, `auto_flush_bytes = 1 MiB` | [`GroupCommitConfig`](../src/wal/manager.rs) | Shares one `fdatasync` epoch among concurrent durable commits. `max_delay_us = 0` adds zero wait for a single writer while still batching concurrent arrivals during an active sync. |
 | `hint_sweeper` | Background + quiet-read enabled, `sweep_interval_ms = 100`, `max_queue_len = 4096`, `batch_pages_per_tick = 32` | [`HintSweeperConfig`](../src/mvcc/hint_sweeper.rs) | Stamps `xmin_committed_hint` and `max_commit_ts` onto resident PAX leaves with zero WAL writes and zero CoW clones. |
-| `exec` | `memory_limit_bytes = 512 MiB`, `spill_trigger_ratio = 0.75`, `spill_dir = None`, `worker_threads = available_parallelism` (1..=256), `target_batch_size = 4096`, `cursor_chunk_leaves = 64`, `spine_mem_budget_bytes = 32 MiB`, `in_memory_view_budget_bytes = 256 MiB`, `in_memory_view_default_limit_bytes = 64 MiB`, `in_memory_view_default_limit_step_ms = 0` | Validated by `ExecutionConfig::validate` in [`exec/mod.rs`](../src/exec/mod.rs) | Tracked execution memory budget, spill location (`<db_dir>/tmp_spill` by default), morsel parallelism, and batch sizing. |
+| `exec` | `memory_limit_bytes = 512 MiB`, `spill_trigger_ratio = 0.75`, `spill_dir = None`, `worker_threads = available_parallelism` (1..=256), `target_batch_size = 4096`, `cursor_chunk_leaves = 64`, `spine_mem_budget_bytes = 32 MiB`, `in_memory_view_budget_bytes = 256 MiB`, `in_memory_view_user_budget_bytes = 0`, `in_memory_view_default_limit_bytes = 64 MiB`, `in_memory_view_default_limit_step_ms = 0` | Validated by `ExecutionConfig::validate` in [`exec/mod.rs`](../src/exec/mod.rs) | Tracked execution memory budget, spill location (`<db_dir>/tmp_spill` by default), morsel parallelism, and batch sizing. |
 
 Persisted logical CDC settings live inside `CatalogData` (`CdcConfig`, default `CdcCaptureMode::Auto`) rather than `DbConfig` — inspect via `SHOW CDC CONFIG` / `SHOW CDC OBJECTS` or `Database::cdc_config()` and tune live via `ALTER DATABASE SET CDC` / `ALTER TABLE ... SET CDC RETENTION` / `ALTER MATERIALIZED VIEW ... SET CDC RETENTION` (see [CDC configuration](CDC.md)).
 
@@ -591,6 +591,14 @@ the view with a generous limit first, run a normal load, then read both.
 A reader that holds an old snapshot of the view keeps that memory charged to the view. Finish long
 scans of in-memory views soon.
 
+**Many small views of users.** Each view claims its whole limit from
+`exec.in_memory_view_budget_bytes`, however small it is. With
+[`exec.in_memory_view_user_budget_bytes`](CONFIGURATION.md#memory-for-the-views-of-a-user), the views
+that a user creates share one pool instead, and their `limit_bytes` claims nothing. 100 views with
+200 rows each and a reader each use about 15 MiB of a pool of 64 MiB. For these views,
+`db.view_memory_stats(name)` also shows the `user_pool`. `db.stats().in_memory_views` shows how many
+pools there are and how full the fullest one is.
+
 To find a good [`limit_step_ms`](SQL.md#limit-the-time-of-a-view), create the view with a generous one
 and run a normal load. `db.view_memory_stats(name)` then shows `last_step` and `slowest_step`, the
 computing time of the view in one commit. They are `None` for a view without a time limit, which is not
@@ -604,7 +612,10 @@ time limit. To bring one back:
 1. Read `cause` and `reason` in the `Error::ViewEvicted` error. The view named by `cause` needs the
    larger limit or another query, not always the one you read.
 2. Drop the evicted views, those that read others first.
-3. Create them again. If `claimed_bytes` is close to `budget_bytes`, raise
+3. If the `limit` in the reason is the size of the pool that the views of a user share, the view need
+   not be large. Drop views of this user that nobody needs, or raise
+   `exec.in_memory_view_user_budget_bytes`.
+4. Create them again. If `claimed_bytes` is close to `budget_bytes`, raise
    `exec.in_memory_view_budget_bytes` and reopen the database.
 
 ### Find out why a materialized view is gone
@@ -622,9 +633,10 @@ See [Users and Rights](SQL.md#users-and-rights) and [A host with two users](RUST
 - **Let apps with the same rights share a view.** Each app that [follows](RUST_API.md#follow-a-view-with-the-rights-of-a-user) it costs a queue instead of a view of its own that every commit has to update. If the creator of the view is removed or its rights change, the view is dropped for all of them, so create it with a user that stays, and that has exactly the rights of the apps.
 - **Let keys begin with what the condition checks,** such as `(space, id)`. Otherwise an app can find out by inserting which keys are taken.
 - **`GRANT CREATE VIEW` lets an app take part in every commit** to what it reads. A durable `REFRESH SYNC` view whose expression fails makes the commits of everybody fail. An [in-memory view](SQL.md#in-memory-views) is evicted instead, but the right allows both kinds. To rule out durable ones, create the views of apps yourself. If commits suddenly fail with an error such as `division by zero`, look for the durable view with `SHOW TABLES` and drop it.
-- **In-memory views of all users share `exec.in_memory_view_budget_bytes`,** and each app chooses its own `limit_bytes`. The default budget has room for four views with the default limit. Later ones fail for the app with `Withheld`.
+- **Give each app its own memory for in-memory views,** with [`exec.in_memory_view_user_budget_bytes`](CONFIGURATION.md#memory-for-the-views-of-a-user). An app that fills its pool then loses only its own views. Without the setting, all users share `exec.in_memory_view_budget_bytes`, where the default has room for four views with the default limit. If there is no room, creating a view fails for the app with `Withheld`.
+- **Readers of a shared view use the memory of its creator,** also those of other apps. One that falls behind is cut off before its queue fills the pool, but each open reader costs up to 1/512 of it. So limit how many readers an app can open.
 - **A view of an app can slow down the commits of others.** Set `exec.in_memory_view_default_limit_step_ms`, and refuse or lower a `limit_step_ms` of the app: `0` turns the limit off. Creating a view has no time limit, but can be [cancelled](RUST_API.md#cancel-a-statement).
-- **There are no limits for time or memory per user.** Set `statement_memory_limit_bytes` and `worker_threads` for each session, and stop statements that take too long with [`SqlSession::set_cancel_token`](RUST_API.md#cancel-a-statement).
+- **There are no limits for time or memory per user,** except for in-memory views. Set `statement_memory_limit_bytes` and `worker_threads` for each session, and stop statements that take too long with [`SqlSession::set_cancel_token`](RUST_API.md#cancel-a-statement).
 - **A failed call of an app** is explained by `SqlSession::last_original_error`. Keep it out of the reach of the app.
 - **Check `SHOW GRANTS` after renaming or repairing something.** A right with a `problem` grants nothing.
 - **Every change of rights invalidates the prepared statements of all users.** Change them only when apps are installed, updated or removed, and use one `change_rights` for all rights of an app.
@@ -672,7 +684,7 @@ open, `SHOW SUBSCRIPTIONS` shows the position and the last error.
 | `Error::Io` (`WouldBlock`) on `Database::open` | Another process or an un-dropped `Arc<Database>` (including a `SqlSession`, `OwnedTransaction`, or `SqlBatchStream`) holds `fdb.lock`, or another `SpillManager`/`SpillFile` holds `.fdb-spill.lock`. Note: `acquire_directory_lock` ([`db.rs`](../src/db/mod.rs)) already retries 50 × 10 ms (500 ms) to ride out unrelated `fork`/`exec` fd inheritance. | Identify and stop the holding process or release all `Arc<Database>` / `SpillFile` handles, then retry. Do **not** delete `fdb.lock` while a holder is alive. |
 | `Error::UnsupportedFileFormat { found, expected }` | `MetaPage` carries a legacy magic (e.g., `"PAXDB001"` instead of `"PAXDB002"`). Checked before `wal.log` is touched, so files remain untouched ([`recovery.rs`](../src/wal/recovery.rs)). | There is no in-place migration. Export data with a build supporting the legacy format and reload into a fresh directory. See [STORAGE_FORMAT.md](STORAGE_FORMAT.md). |
 | `Error::UnsupportedFormatVersion { found, expected }` | `MetaPage::format_version`, `CatalogPage::schema_version`, `cdc/manifest.current` version, or `.clog` segment version differs from `1`. | Use a build matching the stored format version. Check `pax-inspect <db_dir> summary` to inspect the version. |
-| `Error::InvalidConfig` on `Database::open` or `set_cdc_config` | Invalid `page_size`, `exec.*` (`memory_limit_bytes == 0`, `spill_trigger_ratio` outside `(0.0, 1.0]`, `worker_threads` outside `1..=256`, zero batch/chunk/spine sizes), or persisted `CdcConfig` bounds (`segment_size_bytes < 512`, `max_retention_bytes < segment_size_bytes`, `min_retention_secs > max_retention_secs`, invalid per-object override, `wal_chunk_bytes` or `max_txn_frame_bytes` out of range). | Fix the offending `DbConfig` or `CdcConfig` field per the validation message and retry. |
+| `Error::InvalidConfig` on `Database::open` or `set_cdc_config` | Invalid `page_size`, `exec.*` (`memory_limit_bytes == 0`, `spill_trigger_ratio` outside `(0.0, 1.0]`, `worker_threads` outside `1..=256`, zero batch/chunk/spine sizes, `in_memory_view_user_budget_bytes` larger than `in_memory_view_budget_bytes`), or persisted `CdcConfig` bounds (`segment_size_bytes < 512`, `max_retention_bytes < segment_size_bytes`, `min_retention_secs > max_retention_secs`, invalid per-object override, `wal_chunk_bytes` or `max_txn_frame_bytes` out of range). | Fix the offending `DbConfig` or `CdcConfig` field per the validation message and retry. |
 
 ### Durability, WAL, and CDC errors
 

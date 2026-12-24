@@ -136,6 +136,11 @@ pub struct ExecutionConfig {
     /// Bound on the sum of the limits of all in-memory views (default: 256 MiB). It comes on
     /// top of `memory_limit_bytes`. Zero turns in-memory views off.
     pub in_memory_view_budget_bytes: usize,
+    /// If set, all in-memory views that a user creates share one pool of this size, which the first
+    /// of them claims from `in_memory_view_budget_bytes`. Their `limit_bytes` then claims nothing and
+    /// is only the most that one of them may use. If the pool is full, the view that needs more is
+    /// evicted. Zero (default) gives each view a pool of its own, as for views of the host.
+    pub in_memory_view_user_budget_bytes: usize,
     /// Limit of an in-memory view created without `limit_bytes` (default: 64 MiB).
     pub in_memory_view_default_limit_bytes: usize,
     /// Computing time that a `REFRESH SYNC` in-memory view created without `limit_step_ms` may use
@@ -165,6 +170,7 @@ impl Default for ExecutionConfig {
             spine_mem_budget_bytes: DEFAULT_SPINE_MEM_BUDGET_BYTES,
             view_checkpoint_delta_bytes: DEFAULT_VIEW_CHECKPOINT_DELTA_BYTES,
             in_memory_view_budget_bytes: DEFAULT_IN_MEMORY_VIEW_BUDGET_BYTES,
+            in_memory_view_user_budget_bytes: 0,
             in_memory_view_default_limit_bytes: DEFAULT_IN_MEMORY_VIEW_LIMIT_BYTES,
             in_memory_view_default_limit_step_ms: 0,
         }
@@ -232,6 +238,20 @@ impl ExecutionConfig {
                 IN_MEMORY_VIEW_LIMIT_RANGE.start(),
                 IN_MEMORY_VIEW_LIMIT_RANGE.end(),
                 self.in_memory_view_default_limit_bytes
+            )));
+        }
+        // Without room for one user, no user could create a view. With a budget of zero there are no
+        // in-memory views at all.
+        let of_user = self.in_memory_view_user_budget_bytes;
+        let budget = self.in_memory_view_budget_bytes;
+        if of_user > 0
+            && (!IN_MEMORY_VIEW_LIMIT_RANGE.contains(&of_user) || budget > 0 && of_user > budget)
+        {
+            return Err(Error::InvalidConfig(format!(
+                "exec.in_memory_view_user_budget_bytes must be 0, or from {} to {} and at most \
+                 exec.in_memory_view_budget_bytes, got {of_user}",
+                IN_MEMORY_VIEW_LIMIT_RANGE.start(),
+                IN_MEMORY_VIEW_LIMIT_RANGE.end(),
             )));
         }
         if self.in_memory_view_default_limit_step_ms > 0 {

@@ -35,7 +35,7 @@ use crate::exec::spill::spine::runs_key_weight_bound;
 use crate::exec::spill::{
     ColumnarSpine, CommitMergeBudget, MemSpineRun, MemoryManager, MemoryReservation,
     ReservationKind, RetiredSpineResources, SpillManager, SpineRun, SpineRunList, SpineRuns,
-    SpineSnapshot, ViewMemoryBudget, exec_batch_memory_bytes,
+    SpineSnapshot, ViewMemoryBudget, ViewPoolStats, exec_batch_memory_bytes,
 };
 use crate::exec::{AtomicExecutionStats, stop};
 use crate::page::meta::{ViewRefreshMode, ViewStorage, ViewTableBinding};
@@ -456,8 +456,12 @@ pub(crate) struct ViewCdcHub {
 impl ViewCdcHub {
     pub(crate) fn new(view_id: ViewId, view_name: String, memory: Arc<MemoryManager>) -> Self {
         let item_bytes = size_of::<QueuedViewCdcItem>().max(1);
-        let default_batches =
-            DEFAULT_VIEW_CDC_MAX_BATCHES.min((memory.limit_bytes() / 8 / item_bytes).max(16));
+        // The ring is allocated at once. Many views with a reader each share the pool of a user.
+        let ring_bytes = match memory.shared_pool() {
+            Some(pool) => (memory.limit_bytes() / 8).min(pool.limit_bytes() / 512),
+            None => memory.limit_bytes() / 8,
+        };
+        let default_batches = DEFAULT_VIEW_CDC_MAX_BATCHES.min((ring_bytes / item_bytes).max(16));
         let max_bytes = if view_id.is_in_memory() {
             // Queued deltas are charged to the view. Give up a slow subscriber before it costs
             // the view its room.
@@ -629,6 +633,12 @@ impl ViewCdcHub {
             return;
         }
         let delta_bytes = delta.total_bytes_estimate();
+        // Slow subscribers of several views must not fill the pool of a user together. All views of a
+        // commit are prepared before the first one gets here, and need room for that.
+        let room = match self.memory.shared_pool() {
+            Some(_) => self.memory.available_bytes() / 8,
+            None => usize::MAX,
+        };
         let mut guard = self.inner.lock().unwrap();
         if let Some(epoch) = &guard.epoch {
             epoch.enqueue(commit_ts, txn_id, delta);
@@ -643,7 +653,7 @@ impl ViewCdcHub {
                 continue;
             }
             if sub.queue.len() >= sub.max_batches
-                || sub.queued_bytes.saturating_add(delta_bytes) > sub.max_bytes
+                || sub.queued_bytes.saturating_add(delta_bytes) > sub.max_bytes.min(room)
             {
                 sub.expired = true;
                 sub.expired_requested_ts = sub.last_delivered_ts.saturating_add(1);
@@ -1106,7 +1116,11 @@ pub(crate) struct InMemoryPool {
 /// Memory of one in-memory view.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ViewMemoryStats {
+    /// The most that the view may use. What it gets can be less if it shares a pool.
     pub limit_bytes: usize,
+    /// The pool that it shares with the other views of its creator, if
+    /// `exec.in_memory_view_user_budget_bytes` is set.
+    pub user_pool: Option<ViewPoolStats>,
     /// Everything charged to the view. What exceeds `state_bytes` is work in progress and old
     /// contents that readers still hold.
     pub used_bytes: usize,
@@ -1595,6 +1609,7 @@ impl MaterializedView {
         let (last_step, slowest_step) = self.control.times();
         Some(ViewMemoryStats {
             limit_bytes: self.memory.limit_bytes(),
+            user_pool: self.memory.shared_pool().map(|pool| pool.pool_stats()),
             used_bytes: self.memory.used_bytes(),
             peak_bytes: self.memory.peak_bytes(),
             state_bytes: spines.total_mem_bytes,
@@ -2965,11 +2980,12 @@ fn async_view_worker_loop(
                         // A competitor may have released its reservation after the
                         // availability check. Recheck the total before declaring
                         // a permanent failure, using the same sample for the error.
-                        let requested = view.memory.used_bytes().saturating_add(needed);
-                        let limit = view.memory.limit_bytes();
-                        if requested <= limit {
+                        //
+                        // Other views may fill a shared pool. Like in a commit, the view that
+                        // needs more is evicted.
+                        let Some((requested, limit)) = view.memory.shortfall(needed) else {
                             continue;
-                        }
+                        };
                         view.record_async_error(&Error::MemoryLimitExceeded { requested, limit });
                         break;
                     }

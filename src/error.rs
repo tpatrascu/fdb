@@ -55,7 +55,7 @@ impl fmt::Display for EvictionReason {
         match self {
             Self::OutOfMemory { requested, limit } => write!(
                 f,
-                "outgrew its limit (requested {requested} bytes, limit_bytes {limit})"
+                "ran out of memory (requested {requested} bytes, limit {limit} bytes)"
             ),
             Self::Failed(text) => write!(f, "failed ({text})"),
             Self::TooSlow { limit } => write!(
@@ -353,7 +353,7 @@ impl fmt::Display for Error {
                 limit,
             } => write!(
                 f,
-                "in-memory view '{view}' does not fit its limit (requested {requested} bytes, limit_bytes {limit})"
+                "in-memory view '{view}' does not fit into its memory (requested {requested} bytes, limit {limit} bytes)"
             ),
             Error::ViewEvicted {
                 view,

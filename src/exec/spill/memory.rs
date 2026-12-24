@@ -1,10 +1,11 @@
 //! Lock-free execution memory manager (`MemoryManager`), per-query telemetry tracker
 //! (`QueryMemoryAccount`), RAII reservations (`MemoryReservation`), and Arrow batch sizing.
 
+use std::collections::HashMap;
 use std::mem::size_of;
 use std::ops::Deref;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use arrow_array::cast::AsArray;
@@ -19,6 +20,7 @@ use crate::exec::batch::ExecBatch;
 use crate::exec::spill::workspace::{
     AdmissionOutcome, AdmissionTrace, RefusalCause, borrow_from_active_loans,
 };
+use crate::types::UserId;
 
 /// Subsystem classification for a [`MemoryReservation`] under the shared [`MemoryManager`] cap.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -116,11 +118,18 @@ impl QueryMemoryAccount {
     }
 }
 
-/// Bounds the sum of the limits of all in-memory views of a database.
+/// Bounds the memory of all in-memory views of a database: the limits of the views of the host, and
+/// one pool for each user that has views, if there are such pools.
 #[derive(Debug)]
 pub(crate) struct ViewMemoryBudget {
     total: usize,
     claimed: AtomicUsize,
+    /// Size of the pool that the views of one user share. Zero if each view claims its own limit.
+    user_pool_bytes: usize,
+    /// A leaf lock. Dropping the last handle of a pool takes it, so no handle may be dropped while
+    /// holding it.
+    user_pools: Mutex<HashMap<UserId, UserPool>>,
+    next_user_pool: AtomicU64,
     /// Views evicted since the database was opened, by [`EvictionReason`]. A view that was given up
     /// because of another one counts under the reason of that one.
     evicted_out_of_memory: AtomicU64,
@@ -128,11 +137,31 @@ pub(crate) struct ViewMemoryBudget {
     evicted_too_slow: AtomicU64,
 }
 
+/// The pool of a user, which its views keep alive.
+#[derive(Debug)]
+struct UserPool {
+    /// Tells the pool from an earlier one of the same user.
+    number: u64,
+    memory: Weak<MemoryManager>,
+}
+
+/// Memory that the in-memory views of one user share.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ViewPoolStats {
+    /// `exec.in_memory_view_user_budget_bytes`.
+    pub limit_bytes: usize,
+    pub used_bytes: usize,
+    pub peak_bytes: usize,
+}
+
 impl ViewMemoryBudget {
-    pub(crate) fn new(total: usize) -> Self {
+    pub(crate) fn new(total: usize, user_pool_bytes: usize) -> Self {
         Self {
             total,
             claimed: AtomicUsize::new(0),
+            user_pool_bytes,
+            user_pools: Mutex::new(HashMap::new()),
+            next_user_pool: AtomicU64::new(0),
             evicted_out_of_memory: AtomicU64::new(0),
             evicted_failed: AtomicU64::new(0),
             evicted_too_slow: AtomicU64::new(0),
@@ -173,7 +202,75 @@ impl ViewMemoryBudget {
         self.claimed.load(Ordering::Acquire)
     }
 
-    pub(crate) fn claim(self: &Arc<Self>, bytes: usize) -> Result<BudgetClaim> {
+    pub(crate) fn user_pool_bytes(&self) -> usize {
+        self.user_pool_bytes
+    }
+
+    /// The pools of all users that have views.
+    pub(crate) fn user_pools(&self) -> Vec<ViewPoolStats> {
+        // Dropped after the lock.
+        let pools: Vec<_> = {
+            let pools = self.user_pools.lock().unwrap();
+            pools.values().filter_map(|p| p.memory.upgrade()).collect()
+        };
+        pools.iter().map(|pool| pool.pool_stats()).collect()
+    }
+
+    /// Memory for a new view of `user`, or of the host if there is none, that may use up to
+    /// `limit_bytes`. Everything that is charged to it keeps what it claims.
+    pub(crate) fn memory_for_view(
+        self: &Arc<Self>,
+        user: Option<UserId>,
+        limit_bytes: usize,
+    ) -> Result<MemoryManager> {
+        match user {
+            Some(user) if self.user_pool_bytes > 0 => {
+                let pool = self.user_pool(user)?;
+                Ok(MemoryManager::child(pool, limit_bytes, 1.0))
+            }
+            _ => {
+                self.claim(limit_bytes, "an in-memory view with limit_bytes")?;
+                Ok(MemoryManager::for_claim(BudgetClaim {
+                    budget: Arc::clone(self),
+                    bytes: limit_bytes,
+                    user: None,
+                }))
+            }
+        }
+    }
+
+    /// The pool of `user`. The first view claims it, and it is given back with the last one.
+    fn user_pool(self: &Arc<Self>, user: UserId) -> Result<Arc<MemoryManager>> {
+        let mut pools = self.user_pools.lock().unwrap();
+        match pools.get(&user) {
+            Some(entry) => {
+                if let Some(memory) = entry.memory.upgrade() {
+                    return Ok(memory);
+                }
+                // Nothing uses it anymore, but its claim is not given back yet. The new pool takes
+                // the claim over.
+            }
+            None => self.claim(
+                self.user_pool_bytes,
+                "the in-memory views of a user, who get",
+            )?,
+        }
+        let number = self.next_user_pool.fetch_add(1, Ordering::Relaxed);
+        let memory = Arc::new(MemoryManager::for_claim(BudgetClaim {
+            budget: Arc::clone(self),
+            bytes: self.user_pool_bytes,
+            user: Some((user, number)),
+        }));
+        let entry = UserPool {
+            number,
+            memory: Arc::downgrade(&memory),
+        };
+        pools.insert(user, entry);
+        Ok(memory)
+    }
+
+    /// Count `bytes` as claimed. `what` says for whom, followed by the number.
+    fn claim(&self, bytes: usize, what: &str) -> Result<()> {
         if self.total == 0 {
             return Err(Error::InvalidConfig(
                 "in-memory views are turned off: exec.in_memory_view_budget_bytes is 0".into(),
@@ -185,14 +282,11 @@ impl ViewMemoryBudget {
             })
             .map_err(|claimed| {
                 Error::InvalidConfig(format!(
-                    "no room for an in-memory view with limit_bytes {bytes}: exec.in_memory_view_budget_bytes is {} and other views claim {claimed}",
+                    "no room for {what} {bytes}: exec.in_memory_view_budget_bytes is {} and other views claim {claimed}",
                     self.total
                 ))
             })?;
-        Ok(BudgetClaim {
-            budget: Arc::clone(self),
-            bytes,
-        })
+        Ok(())
     }
 }
 
@@ -201,11 +295,27 @@ impl ViewMemoryBudget {
 pub(crate) struct BudgetClaim {
     budget: Arc<ViewMemoryBudget>,
     bytes: usize,
+    /// Set for the pool of a user, with its number.
+    user: Option<(UserId, u64)>,
 }
 
 impl Drop for BudgetClaim {
     fn drop(&mut self) {
-        self.budget.claimed.fetch_sub(self.bytes, Ordering::AcqRel);
+        if let Some((user, number)) = self.user {
+            let mut pools = match self.budget.user_pools.lock() {
+                Ok(pools) => pools,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            if pools.get(&user).is_none_or(|pool| pool.number != number) {
+                // A newer pool of the user has the claim.
+                return;
+            }
+            // Whoever finds no pool of the user afterwards has to claim one, so the room is there.
+            self.budget.claimed.fetch_sub(self.bytes, Ordering::AcqRel);
+            pools.remove(&user);
+        } else {
+            self.budget.claimed.fetch_sub(self.bytes, Ordering::AcqRel);
+        }
     }
 }
 
@@ -287,9 +397,9 @@ impl MemoryManager {
         }
     }
 
-    /// The pool of one in-memory view. It never signals spill pressure, because nothing in it
-    /// may spill.
-    pub(crate) fn for_view(claim: BudgetClaim) -> Self {
+    /// The pool of one in-memory view, or of all those of a user. It never signals spill pressure,
+    /// because nothing in it may spill.
+    fn for_claim(claim: BudgetClaim) -> Self {
         let mut this = Self::new(claim.bytes, 1.0);
         this._claim = Some(claim);
         this
@@ -372,6 +482,62 @@ impl MemoryManager {
         match &self.parent {
             Some(parent) => local.min(parent.available_bytes()),
             None => local,
+        }
+    }
+
+    /// Whether `delta` more bytes do not fit, and if so, the usage that they would lead to and the
+    /// limit that this exceeds: the one of this manager or of one that it belongs to.
+    pub(crate) fn shortfall(&self, delta: usize) -> Option<(usize, usize)> {
+        let requested = self.used_bytes().saturating_add(delta);
+        if requested > self.limit_bytes {
+            return Some((requested, self.limit_bytes));
+        }
+        self.parent.as_ref()?.shortfall(delta)
+    }
+
+    /// The error for `needed` more bytes that were refused, with the limit that is closest: the one
+    /// of this manager or of one that it belongs to. Some operators give up before it is reached.
+    pub(crate) fn refusal(&self, needed: usize) -> Error {
+        let room = |m: &Self| m.limit_bytes.saturating_sub(m.used_bytes());
+        let mut closest = self;
+        let mut next = self.parent.as_deref();
+        while let Some(manager) = next {
+            if room(manager) < room(closest) {
+                closest = manager;
+            }
+            next = manager.parent.as_deref();
+        }
+        Error::MemoryLimitExceeded {
+            requested: closest.used_bytes().saturating_add(needed),
+            limit: closest.limit_bytes,
+        }
+    }
+
+    /// Whether an admission that `limit` refused can have been one of this manager.
+    pub(crate) fn has_limit(&self, limit: usize) -> bool {
+        self.limit_bytes == limit || self.parent.as_ref().is_some_and(|p| p.has_limit(limit))
+    }
+
+    /// What decides how much a spine of an in-memory view may waste before it should merge. That is
+    /// the limit of the view, or what is left of the pool if it shares one: many views that each waste
+    /// little would fill it otherwise.
+    pub(crate) fn room_for_waste(&self) -> usize {
+        match &self.parent {
+            Some(_) => self.available_bytes(),
+            None => self.limit_bytes,
+        }
+    }
+
+    /// The pool that this manager shares with others.
+    pub(crate) fn shared_pool(&self) -> Option<&Arc<MemoryManager>> {
+        self.parent.as_ref()
+    }
+
+    pub(crate) fn pool_stats(&self) -> ViewPoolStats {
+        ViewPoolStats {
+            limit_bytes: self.limit_bytes,
+            used_bytes: self.used_bytes(),
+            peak_bytes: self.peak_bytes(),
         }
     }
 
@@ -1863,6 +2029,81 @@ mod tests {
         assert_eq!(res.try_grow(1).unwrap(), MemoryPressure::ShouldSpill);
         assert!(mgr.should_spill());
         assert_eq!(res.resize(1000).unwrap(), MemoryPressure::Ok);
+    }
+
+    #[test]
+    fn the_views_of_a_user_share_a_claim_and_a_limit() {
+        let budget = Arc::new(ViewMemoryBudget::new(250, 100));
+        let of = |user: u32, limit| budget.memory_for_view(Some(UserId(user)), limit);
+        let first = Arc::new(of(1, 60).unwrap());
+        let second = Arc::new(of(1, 1000).unwrap());
+        assert_eq!((first.limit_bytes(), second.limit_bytes()), (60, 100));
+        assert_eq!(budget.claimed(), 100);
+        let mut a = first.reserve("a", None);
+        let mut b = second.reserve("b", None);
+        a.try_grow(50).unwrap();
+        b.try_grow(40).unwrap();
+        assert_eq!(first.shortfall(10), None);
+        assert_eq!(first.shortfall(11), Some((61, 60)));
+        assert_eq!(second.shortfall(11), Some((101, 100)));
+        assert!(second.has_limit(100) && first.has_limit(60) && !first.has_limit(70));
+        // The error has the limit that refused. Nothing in the pool spills.
+        let refused = |res: &mut MemoryReservation, n| match res.try_grow(n) {
+            Err(Error::MemoryLimitExceeded { requested, limit }) => (requested, limit),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(refused(&mut a, 11), (61, 60));
+        assert_eq!(refused(&mut b, 11), (101, 100));
+        // Also if there would be room.
+        for (memory, expected) in [(&first, (51, 60)), (&second, (91, 100))] {
+            let error = memory.refusal(1);
+            assert!(
+                matches!(error, Error::MemoryLimitExceeded { requested, limit }
+                    if (requested, limit) == expected),
+                "{error:?}"
+            );
+        }
+        assert_eq!(b.try_grow(10).unwrap(), MemoryPressure::Ok);
+        let full = ViewPoolStats {
+            limit_bytes: 100,
+            used_bytes: 100,
+            peak_bytes: 100,
+        };
+        assert_eq!(budget.user_pools(), [full]);
+
+        // Other users and the host have their own.
+        let other = of(2, 50).unwrap();
+        let host = budget.memory_for_view(None, 50).unwrap();
+        assert_eq!(budget.claimed(), 250);
+        assert!(of(3, 1).is_err() && budget.memory_for_view(None, 1).is_err());
+        drop((other, host, first, second, a));
+        assert_eq!(budget.claimed(), 100, "a reservation is left");
+        drop(b);
+        assert_eq!(budget.claimed(), 0);
+        assert!(budget.user_pools().is_empty());
+    }
+
+    /// Between the last use of a pool and the return of its claim, a new view may ask for one. There
+    /// is room for a single pool, so counting it twice would refuse the view.
+    #[test]
+    fn a_pool_that_is_given_back_can_be_claimed_at_the_same_time() {
+        let budget = Arc::new(ViewMemoryBudget::new(100, 100));
+        let start = Barrier::new(4);
+        thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    start.wait();
+                    for _ in 0..20_000 {
+                        let view = budget.memory_for_view(Some(UserId(1)), 100).unwrap();
+                        assert_eq!(budget.claimed(), 100);
+                        budget.user_pools();
+                        drop(view);
+                    }
+                });
+            }
+        });
+        assert_eq!(budget.claimed(), 0);
+        assert!(budget.user_pools().is_empty());
     }
 
     #[test]

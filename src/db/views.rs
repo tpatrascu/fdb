@@ -489,7 +489,8 @@ impl Database {
                 limit_bytes,
                 limit_step,
             } => {
-                let pool = MemoryManager::for_view(self.view_memory.claim(limit_bytes)?);
+                let pool = (self.view_memory)
+                    .memory_for_view(creator.map(|creator| creator.user), limit_bytes)?;
                 let step_limit = limit_step
                     .map(|limit| {
                         let watcher = self.view_steps.start()?;
@@ -514,7 +515,7 @@ impl Database {
         // The shared limit can be refused as well while the view reads its input.
         let out_of_memory = |err| match (err, &pool) {
             (Error::MemoryLimitExceeded { requested, limit }, Some(pool))
-                if limit == pool.limit_bytes() =>
+                if pool.has_limit(limit) =>
             {
                 Error::ViewMemoryExceeded {
                     view: name.to_string(),

@@ -434,6 +434,7 @@ impl SpineFactory {
             spine_mem_budget_bytes: self.mem_budget_bytes,
             view_checkpoint_delta_bytes: 0,
             in_memory_view_budget_bytes: 0,
+            in_memory_view_user_budget_bytes: 0,
             in_memory_view_default_limit_bytes: crate::exec::DEFAULT_IN_MEMORY_VIEW_LIMIT_BYTES,
             in_memory_view_default_limit_step_ms: 0,
             max_recursion_rounds: self.max_recursion_rounds,
@@ -872,13 +873,7 @@ impl DeltaConsolidator {
                     rows = count.div_ceil(2);
                     continue;
                 }
-                return Err(Error::MemoryLimitExceeded {
-                    requested: self
-                        .memory
-                        .used_bytes()
-                        .saturating_add(workspace.shortfall(required)),
-                    limit: self.memory.limit_bytes(),
-                });
+                return Err(self.memory.refusal(workspace.shortfall(required)));
             }
             workspace.drain(|| {
                 let mut conversion = template.sibling("consolidator_wide_conversion");

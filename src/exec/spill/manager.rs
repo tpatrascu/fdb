@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-use crate::error::{Error, Result};
+use crate::error::Result;
 use crate::exec::AtomicExecutionStats;
 use crate::exec::spill::memory::MemoryManager;
 use crate::exec::spill::run_file::RunFdPool;
@@ -177,10 +177,7 @@ impl SpillManager {
     fn admit_file(&self) -> Result<()> {
         if let Some(pool) = &self.refuses_for {
             self.files_refused.fetch_add(1, Ordering::Relaxed);
-            return Err(Error::MemoryLimitExceeded {
-                requested: pool.used_bytes().saturating_add(1),
-                limit: pool.limit_bytes(),
-            });
+            return Err(pool.refusal(1));
         }
         self.directory.acquire(true)?;
         Ok(())

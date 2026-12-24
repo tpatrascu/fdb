@@ -426,7 +426,7 @@ TMPDIR=/var/tmp cargo run --release --bin ingest-bench -- apply streams
 TMPDIR=/var/tmp cargo run --release --bin rights-bench
 ```
 
-[src/bin/live-view-bench.rs](../src/bin/live-view-bench.rs) measures how long the commits of an application take that changes one row at a time: with many in-memory views, with `LIMIT` views, while views merge and are read in between, with a view that computes much, and during `CHECKPOINT`, `VACUUM` and `CREATE INDEX`. It also counts how often the threads of an idle database wake up. All parts take about five minutes. Name any of `views`, `limit`, `merge`, `step`, `create`, `maintenance` and `idle` to run only those. `rows=N` sets the size of the table for `create` and `maintenance`, `secs=N` how long `idle` counts:
+[src/bin/live-view-bench.rs](../src/bin/live-view-bench.rs) measures how long the commits of an application take that changes one row at a time: with many in-memory views, with 100 views that share the pool of a user, with `LIMIT` views, while views merge and are read in between, with a view that computes much, and during `CHECKPOINT`, `VACUUM` and `CREATE INDEX`. It also counts how often the threads of an idle database wake up. All parts take about five minutes. Name any of `views`, `pool`, `limit`, `merge`, `step`, `create`, `maintenance` and `idle` to run only those. `rows=N` sets the size of the table for `create` and `maintenance`, `secs=N` how long `idle` counts:
 
 ```bash
 TMPDIR=/var/tmp cargo run --release --bin live-view-bench -- idle secs=60

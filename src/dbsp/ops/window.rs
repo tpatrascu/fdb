@@ -433,10 +433,7 @@ impl SpineWindowOp {
                     consolidator,
                 )?;
                 if !ensure_weights()? {
-                    return Err(Error::MemoryLimitExceeded {
-                        requested: factory.memory.used_bytes().saturating_add(needed),
-                        limit: factory.memory.limit_bytes(),
-                    });
+                    return Err(factory.memory.refusal(needed));
                 }
             }
             let compacted = out_eb.compact_sparse_views()?;

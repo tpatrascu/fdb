@@ -4,7 +4,7 @@
 - **Specification** — [Improvements for FRT](../specs/frt_improvements.md)
 - **Plan** — [Phases F1–F12](frt_improvements_plan.md)
 
-**Current status.** F1 to F6 are implemented. F6 is not committed. Decisions D4 and D5 wait for confirmation, and D2 and D3 are implemented as proposed.
+**Current status.** F1 to F7 are implemented. Of F7, some checks are still open, see [section 11](#11-f7--memory-per-user). Decisions D4 and D5 wait for confirmation, and D2 and D3 are implemented as proposed.
 
 ## 1. Progress
 
@@ -15,8 +15,8 @@
 | F3 — `LIMIT` views, merging | FI-9, FI-10 | Done | `4a1a9c1` | [7](#7-f3--limit-views-and-merging) |
 | F4 — Time limit for views | FI-2 | Done | `791ab95` | [8](#8-f4--time-limit-for-views) |
 | F5 — Cancelling statements | FI-3 | Done | `e4b1a3a` | [9](#9-f5--cancelling-statements) |
-| F6 — Kinds of statements, readers of a user | FI-5, FI-4 | Done | Not committed | [10](#10-f6--kinds-of-statements-readers-of-a-user) |
-| F7 — Memory per user | FI-6 | Not started | | |
+| F6 — Kinds of statements, readers of a user | FI-5, FI-4 | Done | `b592fe3` | [10](#10-f6--kinds-of-statements-readers-of-a-user) |
+| F7 — Memory per user | FI-6 | In progress, checks open | Not committed | [11](#11-f7--memory-per-user) |
 | F8 — Checkpoint and `VACUUM` in steps | FI-11 | Not started | | |
 | F9 — `CREATE INDEX` without blocking | FI-11 | Not started | | |
 | F10 — Size limit | FI-7 | Not started | | |
@@ -49,7 +49,7 @@ The targets are from the specification. "Before" is what it measured at `7017bb2
 | FI-3 | Every statement ends within 50 ms after `cancel()` | Creating a view: 132 s | At most 31 ms for tables of 20,000 rows, creating a view: 21 ms. Longer on a busy disk, or after more rows ([9](#9-f5--cancelling-statements)) |
 | FI-4 | Nothing is delivered to an app after its rights were revoked | Delivery goes on | Its reader ends, those of other apps go on |
 | FI-5 | Each kind of statement is tested against each set | No such setting | 6 kinds with all 64 sets, as text, prepared, in a batch and as a stream |
-| FI-6 | 100 small views of one user fit into 64 MiB | 4 views with default settings | |
+| FI-6 | 100 small views of one user fit into 64 MiB | 4 views with default settings | 100 views with a reader each use 15 MiB |
 | FI-7 | A full database is usable again after deleting rows | No limit | |
 | FI-8 | Files `0600`, directories `0700` | `664`, `775` | `600`, `700` |
 | FI-9 | Change outside the window below 0.15 ms | 1.32 to 1.46 ms with `LIMIT 10` | 0.03 ms with every limit |
@@ -646,3 +646,40 @@ The two versions do not differ more than two runs of the same one. The specifica
 - **A new kind of statement** does not compile until `BoundStatement::kind` has it. It also belongs in `ast_kind` or `command_kind`, if it looks up a name, and in the list of `statement_kind_tests.rs`.
 - **F7:** the queue of a reader is still charged to the view, and reading its rows to the memory of the database, not to the user.
 - **The materialized views of users are dropped once** when a database from before F6 is opened, if their creator reads a source without limits by a grant. The hash of such a right has changed. Policy allows this, and the format stays V1.
+
+## 11. F7 — Memory per user
+
+### Where it is
+
+| Step | Code |
+| --- | --- |
+| Pools and their claims | `memory_for_view`, `user_pool` and `BudgetClaim` in [`memory.rs`](../src/exec/spill/memory.rs). The memory of a view is a child of the pool of its user |
+| Setting | `in_memory_view_user_budget_bytes` in [`exec/mod.rs`](../src/exec/mod.rs) |
+| Merging depends on what is left | `room_for_waste`, used by `is_ram_merge_due` in [`ram.rs`](../src/exec/spill/spine/ram.rs) |
+| Queues of readers | `ViewCdcHub::new` and `publish` in [`dbsp/view.rs`](../src/dbsp/view.rs) |
+| Statistics | `ViewMemoryStats::user_pool`, `ViewPoolStats`, and four fields of `InMemoryViewStats` |
+| Tests | [`view_pool_tests.rs`](../tests/view_pool_tests.rs), [`db/tests/view_pools.rs`](../src/db/tests/view_pools.rs), two unit tests in `memory.rs`, `views_that_share_a_pool_come_and_go_under_concurrent_commits` in [`concurrency_tests.rs`](../tests/concurrency_tests.rs) |
+| Benchmark | Part `pool` of [`live-view-bench`](../src/bin/live-view-bench.rs) |
+| Documentation | [Memory for the views of a user](../docs/CONFIGURATION.md#memory-for-the-views-of-a-user) |
+
+### Differences from the plan
+
+- **The queues of readers needed limits too.** The buffer of a reader depended on the limit of the view, so 100 readers could have filled the pool alone. It now takes at most 1/512 of the pool. A queue may hold at most an eighth of what is left of the pool. All views of a commit need room before the first one publishes, so allowing all of what is left was too much.
+- **A full pool would have kept the worker of an `ASYNC` view busy forever.** It compared only the memory of its own view with the limit. It now evicts the view.
+- **Errors name the limit that is closest,** the one of the view or the one of the pool. Their texts changed, because a view that ran out of memory need not have outgrown its limit.
+- **`InMemoryViewStats` shows sums and the fullest pool,** not one entry for each user. `view_memory_stats` shows the pool of one view.
+
+### Remaining risks
+
+- **A small view can be evicted because of a large one of the same user.** The one that needs more goes, not the largest.
+- **Creating a view uses the pool.** While a large one is being created, a commit can evict others of the same user.
+- **Readers of other apps use the pool of the creator** of a shared view. Their queues are bounded, but not how many readers there are.
+
+### Open checks
+
+PENDING
+
+### For the next phases
+
+- **F11:** the hostile app should also create many views and leave their readers behind.
+- **New code that reports refused memory** should use `MemoryManager::refusal`. The limit of the view alone is misleading in a pool.

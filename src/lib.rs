@@ -236,6 +236,7 @@ pub use dbsp::operator::{
 pub use dbsp::view::{MaterializedView, ViewMemoryStats};
 pub use dbsp::zset::{ArrowZSetBatch, IndexedZSet, ZSet};
 pub use error::{Error, EvictionReason, RecursionLimitKind, Result};
+pub use exec::spill::ViewPoolStats;
 pub use exec::telemetry::{
     AnalyzeTelemetry, ExecutionProgress, RecursionProgress, RecursionTermination,
     RecursiveTelemetry, StageKey, StageTelemetry,

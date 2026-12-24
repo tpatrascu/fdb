@@ -27,7 +27,7 @@ pub use hash_part::{PartitionHasher, RadixPartitionWriter};
 pub use manager::{SpillFile, SpillManager, sweep_orphan_spill_files};
 pub use memory::{
     MemoryManager, MemoryPressure, MemoryReservation, OwnedEncodedKeys, QueryMemoryAccount,
-    ReservationKind, exec_batch_memory_bytes, record_batch_memory_bytes,
+    ReservationKind, ViewPoolStats, exec_batch_memory_bytes, record_batch_memory_bytes,
 };
 pub(crate) use memory::{ViewMemoryBudget, logical_exec_batch_bytes, logical_record_batch_bytes};
 pub use merge::{

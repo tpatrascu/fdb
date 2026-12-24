@@ -489,10 +489,7 @@ impl StagedBatch {
     ) -> Result<(StagedBatch, MemoryPressure)> {
         match Self::prepare(batch, template, 0, None)? {
             PrepareStage::Ready { staged, pressure } => Ok((staged, pressure)),
-            PrepareStage::NeedCapacity { needed, .. } => Err(Error::MemoryLimitExceeded {
-                requested: template.manager().used_bytes().saturating_add(needed),
-                limit: template.limit_bytes(),
-            }),
+            PrepareStage::NeedCapacity { needed, .. } => Err(template.manager().refusal(needed)),
         }
     }
 

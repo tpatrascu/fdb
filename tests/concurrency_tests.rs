@@ -2421,6 +2421,139 @@ fn time_limits_race_drops_and_failing_commits() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Two users with a small pool each, whose views come and go while others commit. One of them often
+/// fills its pool. No commit may fail, no view of the other user is lost, and no claim is left.
+#[test]
+fn views_that_share_a_pool_come_and_go_under_concurrent_commits() {
+    use fdb::{Error, SqlSession};
+    const POOL: usize = 2 << 20;
+    const TEXTS: &str = "SELECT id, s FROM t WHERE id % 8 <> ";
+    const COUNTS: &str = "SELECT g, COUNT(*) AS c, SUM(id) AS n FROM t GROUP BY g";
+    let dir = test_dir("view_pools");
+    let mut cfg = DbConfig {
+        sync_on_commit: false,
+        ..Default::default()
+    };
+    // Room for exactly these two.
+    cfg.exec.in_memory_view_budget_bytes = 2 * POOL;
+    cfg.exec.in_memory_view_user_budget_bytes = POOL;
+    let db = Arc::new(Database::open(&dir, cfg).unwrap());
+    let host = |sql: &str| {
+        let result = SqlSession::new(Arc::clone(&db)).execute(sql);
+        result.unwrap_or_else(|e| panic!("{sql}: {e}"))
+    };
+    host("CREATE TABLE t (id BIGINT PRIMARY KEY, g BIGINT NOT NULL, s VARCHAR NOT NULL)");
+    for user in ["greedy", "modest"] {
+        host(&format!("CREATE USER {user}"));
+        host(&format!("GRANT CREATE VIEW ON DATABASE TO {user}"));
+        host(&format!("GRANT SELECT ON t TO {user}"));
+    }
+    let run = |user: &str, sql: &str| {
+        let mut session = SqlSession::new(Arc::clone(&db));
+        session.set_user(Some(user)).unwrap();
+        session.execute(sql).map(drop)
+    };
+    let create = |user: &str, name: &str, mode: &str, query: &str| {
+        let sql = format!("CREATE MATERIALIZED VIEW {name} {mode} IN MEMORY AS {query}");
+        run(user, &sql)
+    };
+    create("modest", "kept", "", COUNTS).unwrap();
+    let tid = db.table_id("t").unwrap();
+    let evictions = AtomicUsize::new(0);
+    /// One writer less, also after a panic, so that the others end.
+    struct Done<'a>(&'a AtomicUsize);
+    impl Drop for Done<'_> {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, Ordering::Release);
+        }
+    }
+    let writers = AtomicUsize::new(3);
+    let writing = || writers.load(Ordering::Acquire) > 0;
+    thread::scope(|scope| {
+        for w in 0..3i64 {
+            let (db, writers) = (&db, &writers);
+            scope.spawn(move || {
+                let _done = Done(writers);
+                let mut own: std::collections::VecDeque<RowId> = Default::default();
+                for i in 0..400 {
+                    // The change of a policy between begin and commit asks for a retry.
+                    let added = loop {
+                        let mut tx = db.begin_txn();
+                        let mut added = Vec::new();
+                        for n in 0..20 {
+                            let id = (i * 20 + n) * 3 + w;
+                            let text = Value::VarChar(format!("{id:0100}"));
+                            let row = vec![Value::Int64(id), Value::Int64(id % 9), text];
+                            added.push(tx.insert(tid, row).unwrap());
+                        }
+                        for row in own.iter().take(own.len().saturating_sub(1200)) {
+                            tx.delete(tid, *row).unwrap();
+                        }
+                        match tx.commit() {
+                            Ok(_) => break added,
+                            Err(Error::CdcConsumerRaced { .. }) => {}
+                            Err(err) => panic!("commit: {err}"),
+                        }
+                    };
+                    own.drain(..own.len().saturating_sub(1200));
+                    own.extend(added);
+                }
+            });
+        }
+        // Three views with most of the rows are more than the pool can hold.
+        for (worker, mode) in ["", "", "REFRESH ASYNC"].into_iter().enumerate() {
+            let (db, create, run, writing, evictions) = (&db, &create, &run, &writing, &evictions);
+            scope.spawn(move || {
+                let name = format!("texts{worker}");
+                while writing() {
+                    match create("greedy", &name, mode, &format!("{TEXTS}{worker}")) {
+                        Ok(()) => {}
+                        Err(Error::ViewMemoryExceeded { .. }) => continue,
+                        Err(err) => panic!("create: {err:?}"),
+                    }
+                    for _ in 0..20 {
+                        match db.get_view(&name).unwrap().materialize_rows() {
+                            Ok(_) => thread::yield_now(),
+                            Err(Error::ViewEvicted { .. }) => {
+                                evictions.fetch_add(1, Ordering::Relaxed);
+                                break;
+                            }
+                            Err(err) => panic!("read: {err:?}"),
+                        }
+                    }
+                    run("greedy", &format!("DROP MATERIALIZED VIEW {name}")).unwrap();
+                }
+            });
+        }
+        scope.spawn(|| {
+            while writing() {
+                create("modest", "brief", "", COUNTS).unwrap();
+                db.get_view("brief").unwrap().materialize_rows().unwrap();
+                run("modest", "DROP MATERIALIZED VIEW brief").unwrap();
+            }
+        });
+    });
+    println!(
+        "{} evictions, {:?}",
+        evictions.into_inner(),
+        db.stats().in_memory_views
+    );
+    let rows = |sql: &str| {
+        let fdb::SqlResult::Query { mut rows, .. } = host(sql) else {
+            panic!()
+        };
+        rows.sort_by_key(|row| format!("{row:?}"));
+        rows
+    };
+    assert_eq!(rows("SELECT * FROM kept"), rows(COUNTS));
+    assert_eq!(db.stats().in_memory_views.claimed_bytes, POOL);
+    run("modest", "DROP MATERIALIZED VIEW kept").unwrap();
+    let stats = db.stats().in_memory_views;
+    assert_eq!((stats.claimed_bytes, stats.user_pools), (0, 0));
+    drop(Arc::into_inner(db).unwrap());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Two views that fill up, are evicted, dropped and created again, under concurrent commits,
 /// checkpoints and reads. No commit may fail, and a read gives whole commits or an error.
 #[test]

@@ -18,7 +18,8 @@ use crate::exec::spill::merge::gather_interleaved;
 /// the space of rows that later runs changed or removed.
 const RAM_FULL_MERGE_RATIO: f64 = 0.5;
 
-/// Spines below this fraction of the pool take optimistic commits without looking at the ratio.
+/// Spines below this fraction of [`MemoryManager::room_for_waste`] take optimistic commits without
+/// looking at the ratio.
 const RAM_MERGE_FLOOR: usize = 16;
 
 /// Whether the runs beside the largest one hold enough bytes to be worth a full merge.
@@ -239,7 +240,7 @@ impl ColumnarSpine {
                 .push(base);
         }
         if runs > RAM_MAX_RUNS {
-            return Err(self.ram_refusal(total));
+            return Err(self.memory.refusal(total));
         }
         Ok(merges)
     }
@@ -255,7 +256,7 @@ impl ColumnarSpine {
             .max()
             .unwrap_or(0)
             .max(more_bytes);
-        total > self.memory.limit_bytes() / RAM_MERGE_FLOOR && is_wasteful(total, largest)
+        total > self.memory.room_for_waste() / RAM_MERGE_FLOOR && is_wasteful(total, largest)
     }
 
     /// `None` if the pool has no room for the merged run.
@@ -264,13 +265,6 @@ impl ColumnarSpine {
             Ok(merged) => Ok(Some(merged.map(SpineRun::InMemory))),
             Err(Error::MemoryLimitExceeded { .. }) => Ok(None),
             Err(err) => Err(err),
-        }
-    }
-
-    fn ram_refusal(&self, needed: usize) -> Error {
-        Error::MemoryLimitExceeded {
-            requested: self.memory.used_bytes().saturating_add(needed),
-            limit: self.memory.limit_bytes(),
         }
     }
 

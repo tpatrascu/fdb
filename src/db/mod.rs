@@ -204,8 +204,16 @@ pub struct InMemoryViewStats {
     pub views: usize,
     /// `exec.in_memory_view_budget_bytes`.
     pub budget_bytes: usize,
-    /// Sum of the limits of the views, including dropped ones that a reader still holds.
+    /// Sum of the limits of the views, including dropped ones that a reader still holds. If
+    /// `user_budget_bytes` is set, it counts once for each user instead of the limits of its views.
     pub claimed_bytes: usize,
+    /// `exec.in_memory_view_user_budget_bytes`: what the views of one user share, or zero.
+    pub user_budget_bytes: usize,
+    /// Users that have such a pool, what these use together, and the fullest of them.
+    /// [`ViewMemoryStats::user_pool`](crate::ViewMemoryStats::user_pool) tells which one it is.
+    pub user_pools: usize,
+    pub user_pools_used_bytes: usize,
+    pub fullest_user_pool_bytes: usize,
     /// Views evicted since the database was opened: the sum of the fields below. A view that was
     /// given up because of one that it reads counts under the reason of that one.
     pub evictions: u64,
@@ -505,6 +513,7 @@ impl Database {
         let memory_mgr = Arc::new(MemoryManager::from_config(&config.exec));
         let view_memory = Arc::new(ViewMemoryBudget::new(
             config.exec.in_memory_view_budget_bytes,
+            config.exec.in_memory_view_user_budget_bytes,
         ));
         let spill_mgr = Arc::new(SpillManager::open_for_database(
             &dir,
@@ -1099,6 +1108,9 @@ impl Database {
         let evicted_out_of_memory = self.view_memory.evicted_out_of_memory();
         let evicted_failed = self.view_memory.evicted_failed();
         let evicted_too_slow = self.view_memory.evicted_too_slow();
+        let used: Vec<usize> = (self.view_memory.user_pools().iter())
+            .map(|pool| pool.used_bytes)
+            .collect();
         InMemoryViewStats {
             views: self
                 .views
@@ -1108,6 +1120,10 @@ impl Database {
                 .count(),
             budget_bytes: self.view_memory.total(),
             claimed_bytes: self.view_memory.claimed(),
+            user_budget_bytes: self.view_memory.user_pool_bytes(),
+            user_pools: used.len(),
+            user_pools_used_bytes: used.iter().sum(),
+            fullest_user_pool_bytes: used.iter().copied().max().unwrap_or(0),
             evictions: evicted_out_of_memory + evicted_failed + evicted_too_slow,
             evicted_out_of_memory,
             evicted_failed,

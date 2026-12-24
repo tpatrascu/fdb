@@ -80,7 +80,7 @@ Live state is already temporary today: spines keep recent runs in RAM and overfl
 
 **Reason for D3.** View state does not shrink because a commit was refused. If the commit failed, every later commit on those tables would fail as well, until someone dropped the view. A cache must not be able to stop writes.
 
-**Reason for D4.** In the shared pool, a large query could take the memory a view needs for its next step and so evict it. Separate pools mean a view is evicted only because of its own size.
+**Reason for D4.** In the shared pool, a large query could take the memory a view needs for its next step and so evict it. Separate pools mean a view is evicted only because of its own size. For the views of one user, [FI-6](frt_improvements.md#fi-6-memory-for-views-per-user) chose a common pool: a user can still harm only itself.
 
 ---
 
@@ -148,6 +148,7 @@ pub struct ViewMemoryStats {
 | Field | Proposed default | Meaning |
 | :--- | :--- | :--- |
 | `in_memory_view_budget_bytes` | 256 MiB | Upper bound for the sum of all view limits. `0` disables the feature |
+| `in_memory_view_user_budget_bytes` | 0 | *Added by [FI-6](frt_improvements.md#fi-6-memory-for-views-per-user).* One pool for all views of a user, see IMV-10. `0` gives each view its own |
 | `in_memory_view_default_limit_bytes` | 64 MiB | Limit of a view created without `limit_bytes` |
 
 This budget comes **on top of** `exec.memory_limit_bytes` (512 MiB by default). `docs/CONFIGURATION.md` must say so where it covers sizing a process.
@@ -201,11 +202,11 @@ Creation still ends under `checkpoint_gate.read()` and `commit_ddl_gate.write()`
 
 ### 5.1 One pool per view
 
-**IMV-10.** Each view owns a `MemoryManager::new(limit_bytes, 1.0)` without a parent. With ratio 1.0, `should_spill()` can never be true, so the pressure branches in the spine and consolidator code stay inactive without extra conditions.
+**IMV-10.** Each view owns a `MemoryManager::new(limit_bytes, 1.0)` without a parent. With ratio 1.0, `should_spill()` can never be true, so the pressure branches in the spine and consolidator code stay inactive without extra conditions. *Changed on 2026-12-24 by [FI-6](frt_improvements.md#fi-6-memory-for-views-per-user):* if `in_memory_view_user_budget_bytes` is set, the manager of a view that a user created is a child of the pool of this user, also with ratio 1.0. `limit_bytes` is then only an upper bound. Views of the host have no parent.
 
-**IMV-11.** `CREATE` first claims `limit_bytes` from the budget and fails if the sum of claims would exceed it. The claim lives inside the `MemoryManager`, so it is returned when the last reservation holder is gone. A reader that outlasts `DROP` therefore still counts, and the budget stays an upper bound on tracked bytes.
+**IMV-11.** `CREATE` first claims `limit_bytes` from the budget and fails if the sum of claims would exceed it. The claim lives inside the `MemoryManager`, so it is returned when the last reservation holder is gone. A reader that outlasts `DROP` therefore still counts, and the budget stays an upper bound on tracked bytes. *Changed by FI-6:* with a pool per user, the first view of the user claims the size of the pool, and later ones claim nothing. The claim lives inside the pool, which every view and reservation in it keeps alive. If the pool is full, the view that needs more is evicted, although another one may be the reason.
 
-**IMV-12.** The pool is charged for all operator and output spines, the workspace of each step, the async worker's CDC frames, subscriber queues, and old runs held by readers. By default a subscriber may queue at most a quarter of the limit, and is cut off beyond that, so that a stalled one does not cost the view.
+**IMV-12.** The pool is charged for all operator and output spines, the workspace of each step, the async worker's CDC frames, subscriber queues, and old runs held by readers. By default a subscriber may queue at most a quarter of the limit, and is cut off beyond that, so that a stalled one does not cost the view. In the pool of a user, it may also queue at most an eighth of what is left, because many views can have a stalled one.
 
 "Hard limit" refers to **tracked** bytes, with the same accuracy as `exec.memory_limit_bytes` today. Allocator overhead and circuit metadata are not tracked.
 
@@ -234,7 +235,7 @@ Creation still ends under `checkpoint_gate.read()` and `commit_ddl_gate.write()`
 Today L0 and L1 are in RAM and L2 and above are on disk. A RAM-only spine keeps all levels in RAM.
 
 - **IMV-16.** When a level reaches `LEVEL_FANOUT` runs, merge it into the next one. *Changed on 2026-12-23 by [FI-10](frt_improvements.md#fi-10-do-not-rewrite-the-whole-view-for-a-few-changes):* a run larger than all others together belongs to no level. The views of a commit share a budget for these merges, and a merge beyond it waits for a later commit. A spine with 24 runs or more does not wait.
-- **IMV-17.** When the runs above the largest run exceed half its size, merge everything. Size-tiered levels alone let a small but frequently updated view hold several times its live size in retractions. On disk that is cheap. Under a hard limit it causes eviction. The ratio is a constant to be confirmed by benchmark. The optimistic commit path, which only adds runs, hands over to the exact path when this ratio is exceeded and the spine holds more than 1/16 of the limit. Otherwise runs of changed rows pile up until no merge fits any more.
+- **IMV-17.** When the runs above the largest run exceed half its size, merge everything. Size-tiered levels alone let a small but frequently updated view hold several times its live size in retractions. On disk that is cheap. Under a hard limit it causes eviction. The ratio is a constant to be confirmed by benchmark. The optimistic commit path, which only adds runs, hands over to the exact path when this ratio is exceeded and the spine holds more than 1/16 of the limit. Otherwise runs of changed rows pile up until no merge fits any more. In the pool of a user, 1/16 of what is left counts instead of the limit.
 - **IMV-18.** Compaction is optional work. If a merge is refused memory, install the runs unmerged and try again at the next step. A spine with more than 32 runs counts as out of memory, which bounds the cost of reads.
 - **IMV-19.** A merge may need at most its inputs plus one copy of its output. `compact_runs_to_mem` currently also holds a second copy of the output while it concatenates, so it must build into pre-sized buffers. The surviving rows are chosen first, and only their size is admitted: a nearly full pool is often full of rows that cancel out.
 

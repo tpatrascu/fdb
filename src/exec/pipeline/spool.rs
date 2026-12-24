@@ -210,10 +210,7 @@ impl SequentialSpillRuns {
             AdmissionOutcome::Terminal,
             RefusalCause::HardLimit,
         );
-        Error::MemoryLimitExceeded {
-            requested: mgr.used_bytes().saturating_add(missing),
-            limit: mgr.limit_bytes(),
-        }
+        mgr.refusal(missing)
     }
 
     /// Append `batch` to the open run (starting a new run on a schema or weight-mode change) in
