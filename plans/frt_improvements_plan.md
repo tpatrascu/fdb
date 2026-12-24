@@ -29,19 +29,20 @@ same files.
 Each phase leaves the full test suite passing and can be one commit. F1 and F3 are better as
 one commit per item.
 
-## 2. Decisions to confirm
+## 2. Decisions
 
 The code differs from what the specification assumes in several places. The plan follows the
-right column. **D1, D4 and D5 are the ones worth checking before the work starts.**
+"Plan" column. **All six are determined and implemented.** The last column says where, and what
+differs from the plan.
 
-| # | Specification | Plan | Reason |
-| --- | --- | --- | --- |
-| D1 | FI-1: expression errors need an error type of their own, and only they evict | Everything that `prepare_step` reports evicts, **except** a list of errors about storage and cancellation | `Error::SqlExec` is built in several hundred places, for many kinds of problems. Each one that is missed would let an app block commits again. A list of exceptions fails on the safe side. The reason keeps the original text |
-| D2 | FI-2: `limit_step_ms` for a view | Only for `REFRESH SYNC`. The fast path, a retry and the exact path share one limit | Commits do not wait for an `ASYNC` view. Without a shared limit, a step could take three times as long |
-| D3 | FI-5: five kinds of statements | A sixth, `Admin`, for `SET`, `GRANT`, `VACUUM`, `CHECKPOINT` and similar. `EXPLAIN` has the kind of the statement that it explains | They fit none of the five, and `EXPLAIN ANALYZE` runs its statement |
-| D4 | FI-7: deleting rows makes a full database usable again | `VACUUM` must first learn to free empty pages of user tables | Today it frees only overflow pages. New rows get higher `RowId`s, so [emptied leaves are never filled again](../docs/OPERATIONS.md) |
-| D5 | FI-11: `CREATE INDEX` reads a snapshot and then applies what was committed meanwhile | Writers maintain the new index from the start, and the build reads **all** row versions | Index entries have no versions and inserting one twice does nothing. So nothing has to be recorded or replayed, and active transactions matter only for unique indexes |
-| D6 | FI-12: the sweeper is what wakes up | Also the writer of durable view output (every 100 ms) and the checkpoint worker (every 250 ms) | Both poll if a database uses durable view slots or a maximum age for the CDC log |
+| # | Specification | Plan | Reason | State |
+| --- | --- | --- | --- | --- |
+| D1 | FI-1: expression errors need an error type of their own, and only they evict | Everything that `prepare_step` reports evicts, **except** a list of errors about storage and cancellation | `Error::SqlExec` is built in several hundred places, for many kinds of problems. Each one that is missed would let an app block commits again. A list of exceptions fails on the safe side. The reason keeps the original text | **Determined.** F2, `evicts` in [`dbsp/view.rs`](../src/dbsp/view.rs) |
+| D2 | FI-2: `limit_step_ms` for a view | Only for `REFRESH SYNC`. The fast path, a retry and the exact path share one limit | Commits do not wait for an `ASYNC` view. Without a shared limit, a step could take three times as long | **Determined.** F4, [`dbsp/step.rs`](../src/dbsp/step.rs). An explicit limit on an `ASYNC` view is an error |
+| D3 | FI-5: five kinds of statements | A sixth, `Admin`, for `SET`, `GRANT`, `VACUUM`, `CHECKPOINT` and similar. `EXPLAIN` has the kind of the statement that it explains | They fit none of the five, and `EXPLAIN ANALYZE` runs its statement | **Determined.** F6, [`sql/binder/kind.rs`](../src/sql/binder/kind.rs) |
+| D4 | FI-7: deleting rows makes a full database usable again | `VACUUM` must first learn to free empty pages of user tables | Today it frees only overflow pages. New rows get higher `RowId`s, so [emptied leaves are never filled again](../docs/OPERATIONS.md) | **Determined.** F8, [`btree/mod.rs`](../src/btree/mod.rs). Since F10 also for empty leaves of indexes |
+| D5 | FI-11: `CREATE INDEX` reads a snapshot and then applies what was committed meanwhile | Writers maintain the new index from the start, and the build reads **all** row versions | Index entries have no versions and inserting one twice does nothing. So nothing has to be recorded or replayed, and active transactions matter only for unique indexes | **Determined.** F9, [`db/index_build.rs`](../src/db/index_build.rs). Row versions that no snapshot can see get no entry |
+| D6 | FI-12: the sweeper is what wakes up | Also the writer of durable view output (every 100 ms) and the checkpoint worker (every 250 ms) | Both poll if a database uses durable view slots or a maximum age for the CDC log | **Determined.** F1. The worker of `ASYNC` views polled as well and is changed too |
 
 ## 3. What the code imposes
 
@@ -308,7 +309,8 @@ before.
    rolled back.
 5. Document the way out: delete, `VACUUM`, `CHECKPOINT`. The log only shrinks when no transaction is active
    and no index is being built.
-6. Decide how the error treats users. It must not show how much others store.
+6. How the error treats users. It must not show how much others store. **Determined:** a user gets
+   `DatabaseFull` without the numbers, see [`for_user`](../src/rights/errors.rs).
 
 `data.pax` never shrinks. After deleting, the database is as large as before but has free pages again.
 

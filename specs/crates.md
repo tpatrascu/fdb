@@ -1,6 +1,6 @@
 # A crate for SQL, execution and views without storage
 
-**Status:** proposal. No code has moved. A throwaway copy of the code was cut along the lines below, compiled and measured ([appendix A](#appendix-a-the-trial)).
+**Status:** decided on 2026-12-24, see [section 10](#10-decisions). No code has moved. A throwaway copy of the code was cut along the lines below, compiled and measured ([appendix A](#appendix-a-the-trial)).
 **Based on:** commit `0958c5a`.
 **For:** [FI-13](frt_improvements.md#fi-13-dbsp-sql-and-execution-without-storage), step 1 of [FRT](../../frt/specs/frt_design_v1.md#94-where-dbsp-runs).
 
@@ -334,9 +334,11 @@ Steps 1 to 5 change dependencies inside the present crate. After each, all tests
 8. `pax-bench`, `live-view-bench` and `rights-bench` are within 3% of the state before, or within their own variation if that is larger.
 9. All tests that existed before still exist and pass.
 
-## 10. Decisions to confirm
+## 10. Decisions
 
-| # | Decision | Recommendation | Alternative |
+All five are determined, as recommended. None is implemented yet.
+
+| # | Decision | Determined | Rejected alternative |
 | --- | --- | --- | --- |
 | C1 | Number of crates | One new crate | Three, for SQL, execution and DBSP. Needs the cycles removed first and gives FRT nothing |
 | C2 | Ordinary queries in `fdb-query` | Yes. The scan has to be separated from storage anyway, and they are up to 20 times faster than creating a view | Only views. Then about 7,000 lines less, but the planner must be separated from recursion |

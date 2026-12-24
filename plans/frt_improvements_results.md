@@ -4,7 +4,7 @@
 - **Specification** — [Improvements for FRT](../specs/frt_improvements.md)
 - **Plan** — [Phases F1–F12](frt_improvements_plan.md)
 
-**Current status.** F1 to F12 are done. F12 is a specification only: the [split into crates](../specs/crates.md) has no code yet. The target of 10 ms for F8 and F9 is not met reliably on the disk of the test computer, see [section 12](#12-f8--checkpoint-and-vacuum-in-steps) and [section 13](#13-f9--create-index-without-blocking). D2, D3, D4 and D5 are implemented as proposed and wait for confirmation, and so do C1 to C5 of the new specification.
+**Current status.** F1 to F12 are done. F12 is a specification only: the [split into crates](../specs/crates.md) has no code yet. The target of 10 ms for F8 and F9 is not met reliably on the disk of the test computer, see [section 12](#12-f8--checkpoint-and-vacuum-in-steps) and [section 13](#13-f9--create-index-without-blocking). D1 to D6 are determined and implemented. C1 to C5 of the new specification are determined as recommended, but not implemented.
 
 ## 1. Progress
 
@@ -27,16 +27,16 @@ States: not started, in progress, done, or blocked with the reason.
 
 ## 2. Decisions
 
-They are explained in [section 2 of the plan](frt_improvements_plan.md#2-decisions-to-confirm).
+They are explained in [section 2 of the plan](frt_improvements_plan.md#2-decisions).
 
 | # | Decision | State |
 | --- | --- | --- |
-| D1 | All errors of a step evict an in-memory view, except those on a list | Implemented in F2 |
-| D2 | The time limit applies to `REFRESH SYNC` only, once for all attempts of a commit | Implemented in F4 as proposed, not confirmed |
-| D3 | A sixth kind of statement, `Admin` | Implemented in F6 as proposed, not confirmed |
-| D4 | `VACUUM` frees empty pages of user tables | Implemented in F8 as proposed, not confirmed |
-| D5 | Writers maintain an index while it is being built | Implemented in F9 as proposed, not confirmed |
-| D6 | The other two threads that poll are changed too | Implemented in F1, with a third one |
+| D1 | All errors of a step evict an in-memory view, except those on a list | Implemented in F2, determined |
+| D2 | The time limit applies to `REFRESH SYNC` only, once for all attempts of a commit | Implemented in F4 as proposed, determined |
+| D3 | A sixth kind of statement, `Admin` | Implemented in F6 as proposed, determined |
+| D4 | `VACUUM` frees empty pages of user tables | Implemented in F8 as proposed, determined |
+| D5 | Writers maintain an index while it is being built | Implemented in F9 as proposed, determined |
+| D6 | The other two threads that poll are changed too | Implemented in F1, determined, with a third one |
 
 ## 3. Done when
 
@@ -1195,7 +1195,7 @@ F11 also did this for [F7](#11-f7--memory-per-user) and [F9](#13-f9--create-inde
 ### For the next phase
 
 - **F12:** a host that runs apps needs `in_memory_view_default_limit_step_ms`, `in_memory_view_user_limit_step_ms`, `in_memory_view_user_budget_bytes`, `user_views_in_memory_only`, `max_database_bytes` and `set_allowed`. The specification should name them as a set.
-- **D2, D3, D4 and D5** still wait for confirmation.
+- **D2, D3, D4 and D5** still waited for confirmation at this point. They are determined now.
 
 ## 16. F12 — Specification for crates
 
@@ -1238,6 +1238,6 @@ See [section 11 of the specification](../specs/crates.md#11-risks). The largest 
 
 ### For the work that follows
 
-- **C1 to C5** in [section 10 of the specification](../specs/crates.md#10-decisions-to-confirm) need a decision before the code moves. D2 to D5 still wait too.
+- **C1 to C5** in [section 10 of the specification](../specs/crates.md#10-decisions) are determined, all as recommended. So the work can begin.
 - **Begin with step 1 of the specification.** Its test of the layers keeps new dependencies out.
 - **The settings for a host that runs apps** are listed together in [section 7](../specs/crates.md#7-settings-for-a-host-that-runs-apps).
