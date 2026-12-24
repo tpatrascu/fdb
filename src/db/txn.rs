@@ -34,6 +34,7 @@ impl Database {
     }
 }
 
+use crate::sql::binder::AllowedKinds;
 use crate::sql::temp_store::{SessionCatalog, SessionTempStore, TempTxnJournal};
 
 /// Select once per row operation. Temp roots are published only in their live handles.
@@ -1208,6 +1209,7 @@ impl<D: std::ops::Deref<Target = Database>> TxnOps<D> {
             multiway_join: Default::default(),
             view_boundaries: false,
             caller: None,
+            allowed: AllowedKinds::ALL,
         }
     }
 

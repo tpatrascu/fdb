@@ -3,7 +3,7 @@
 use super::crash_copy::crash_copy;
 use super::*;
 use crate::btree::init_empty_table_root;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::types::UserId;
 use crate::{SqlResult, SqlSession};
@@ -877,5 +877,115 @@ fn a_grant_that_races_with_a_drop_leaves_no_right() {
         assert_eq!(fx.rows().len(), 7, "round {round}");
         assert_eq!(fx.db.rights().len(), 4, "round {round}");
     }
+    fx.close();
+}
+
+/// The right of a user changes at any moment while it opens a reader for the view of another.
+#[test]
+fn a_reader_that_is_being_opened_fails_if_its_rights_change() {
+    for (mode, change) in [
+        ("", "REVOKE SELECT ON t FROM two"),
+        (" REFRESH ASYNC", "GRANT SELECT ON t TO two"),
+        (" IN MEMORY", "DROP USER two"),
+        ("", "REVOKE SELECT ON t FROM one"),
+        (" IN MEMORY", "DROP USER one"),
+    ] {
+        let fx = with_dependent_views("opening");
+        fx.change(&["GRANT SELECT (a) ON t TO two WHERE a > 1"]);
+        let sql = format!("CREATE MATERIALIZED VIEW x{mode} AS SELECT a FROM t");
+        fx.sql_as("one", &sql).unwrap();
+        let mut session = SqlSession::new(Arc::clone(&fx.db));
+        session.set_user(Some("two")).unwrap();
+        let view = fx.db.get_view("x").unwrap();
+        // After the rights were checked, and before there is a subscription that could be ended.
+        let db = Arc::downgrade(&fx.db);
+        view.set_test_enrollment_hook(Box::new(move || {
+            db.upgrade().unwrap().change_rights(&[change]).unwrap();
+        }));
+        let failed = session.open_view_cdc_reader_with_snapshot("x").map(drop);
+        assert!(
+            matches!(&failed, Err(Error::RightsChanged(what)) if what == "view 'x'"),
+            "{change}: {failed:?}"
+        );
+        assert!(view.cdc_hub.reading_users().is_empty(), "{change}");
+        drop((view, session));
+        assert_eq!(fx.db.get_view("x").is_some(), change.contains("two"));
+        fx.reopen().close();
+    }
+}
+
+/// The new rights are in effect before the change ends the readers that they affect.
+#[test]
+fn a_reader_checks_the_rights_before_the_change_reaches_it() {
+    let fx = with_dependent_views("before");
+    fx.change(&["GRANT SELECT (a) ON t TO two WHERE a > 1"]);
+    let mut session = SqlSession::new(Arc::clone(&fx.db));
+    session.set_user(Some("two")).unwrap();
+    let (reader, rows) = session.open_view_cdc_reader_with_snapshot("mine").unwrap();
+    fx.sql("INSERT INTO t VALUES (9, 'new')");
+    let checked = Arc::<AtomicBool>::default();
+    *fx.db.test_rights_hook.lock().unwrap() = Some(Box::new({
+        let checked = Arc::clone(&checked);
+        let mut left = Some((reader, rows, session));
+        move |what| {
+            if what != "rights replaced" {
+                return;
+            }
+            let (mut reader, mut rows, session) = left.take().unwrap();
+            let changed = |what: Result<()>| {
+                assert!(matches!(what, Err(Error::RightsChanged(_))), "{what:?}");
+            };
+            changed(rows.next_batch().map(drop));
+            changed(reader.next_batch().map(drop));
+            let again = session.open_view_cdc_reader_with_snapshot("mine");
+            assert!(matches!(again.map(drop), Err(Error::TableNotFound(_))));
+            checked.store(true, Ordering::SeqCst);
+        }
+    }));
+    fx.change(&["REVOKE SELECT ON t FROM two"]);
+    *fx.db.test_rights_hook.lock().unwrap() = None;
+    assert!(checked.load(Ordering::SeqCst));
+    fx.close();
+}
+
+/// Ending a reader frees what it has not read, also if nobody asks it for more.
+#[test]
+fn a_revoked_reader_holds_no_changes() {
+    // Without an asynchronous view or a slot, which reserve such memory in the background.
+    let fx = Fixture::new("unread");
+    fx.change(&[
+        "CREATE USER one",
+        "CREATE USER two",
+        "GRANT CREATE VIEW ON DATABASE TO one",
+        "GRANT SELECT (a) ON t TO one WHERE a > 1",
+        "GRANT SELECT (a) ON t TO two WHERE a > 1",
+    ]);
+    fx.sql_as("one", "CREATE MATERIALIZED VIEW mine AS SELECT a FROM t")
+        .unwrap();
+    let open = |user: &str| {
+        let mut session = SqlSession::new(Arc::clone(&fx.db));
+        session.set_user(Some(user)).unwrap();
+        session
+            .open_view_cdc_reader_with_snapshot("mine")
+            .unwrap()
+            .0
+    };
+    let (mut one, mut two) = (open("one"), open("two"));
+    fx.sql("INSERT INTO t VALUES (9, 'new')");
+    let view = fx.db.get_view("mine").unwrap();
+    let users = || view.cdc_hub.reading_users();
+    assert_eq!(users(), [UserId(1), UserId(2)]);
+    let used = || fx.db.memory_manager().view_cdc_used_bytes();
+    let both = used();
+    fx.change(&["REVOKE SELECT ON t FROM two"]);
+    assert_eq!(users(), [UserId(1)]);
+    assert!(both > 0 && used() == both / 2, "{} {both}", used());
+    // Nothing is queued for it anymore, and the other reader goes on.
+    fx.sql("INSERT INTO t VALUES (10, 'new')");
+    assert!(matches!(two.next_batch(), Err(Error::RightsChanged(_))));
+    for _ in 0..2 {
+        assert!(one.next_batch().unwrap().is_some());
+    }
+    drop((one, two, view));
     fx.close();
 }

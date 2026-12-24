@@ -6,9 +6,11 @@
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
-use super::{Access, Action, Caller, ReadAccess, Rights, WriteAccess};
+use super::{Access, Action, Caller, ReadAccess, Right, Rights, WriteAccess};
 use crate::db::Database;
+use crate::dbsp::view::MaterializedView;
 use crate::error::{Error, Result};
 use crate::exec::xxh3::xxh3_64;
 use crate::ingest::RelationId;
@@ -91,7 +93,11 @@ impl ViewSources {
 impl Rights {
     /// The stored entry for a view over `sources` that `user` creates with these rights.
     ///
-    /// The hash covers the columns and the texts of the conditions that apply to each source.
+    /// The hash covers the columns and the texts of the conditions that apply to each source. It does
+    /// not cover why the user has the right: a source that it created counts like one that it may
+    /// read without limits. So the views of two users with equal hashes have the same contents if
+    /// both read all sources, see [`Self::reads_like`].
+    ///
     /// **If it is computed differently, the next open drops all materialized views of users.**
     pub(crate) fn view_creator(
         &self,
@@ -113,11 +119,12 @@ impl Rights {
                     bytes.push(0);
                     continue;
                 }
-                Access::Granted(None) => {
-                    bytes.push(1);
-                    continue;
-                }
-                Access::Granted(Some(right)) => right,
+                Access::Granted(right) => right,
+            };
+            let limited = |right: &Arc<Right>| right.columns.is_some() || right.condition.is_some();
+            let Some(right) = right.filter(limited) else {
+                bytes.push(1);
+                continue;
             };
             bytes.push(2);
             // Without a list, the number of columns is 0, which no list has.
@@ -137,6 +144,27 @@ impl Rights {
         }
     }
 
+    /// Whether `user` reads all `sources` of a view, and of each the same columns and rows as
+    /// `creator` did when it created the view.
+    pub(crate) fn reads_like(
+        &self,
+        db: &Database,
+        user: UserId,
+        sources: &ViewSources,
+        creator: &ViewCreator,
+    ) -> bool {
+        let reads = |source: &RelationId| {
+            let of = db.relation_creator(*source);
+            matches!(
+                self.access(user, *source, of, Action::Select),
+                Access::Granted(_)
+            )
+        };
+        self.users.contains_key(&user)
+            && sources.0.iter().all(reads)
+            && self.view_creator(db, user, sources).rights_hash == creator.rights_hash
+    }
+
     /// Whether `user` may create views.
     pub(crate) fn creates_views(&self, user: UserId) -> bool {
         self.creates(user, Action::CreateView)
@@ -149,7 +177,63 @@ impl Rights {
     }
 }
 
+/// A user that reads the same as the creator of a view, see [`Rights::reads_like`].
+pub(crate) struct SameReads {
+    user: UserId,
+    sources: ViewSources,
+    creator: ViewCreator,
+    /// The version of the last rights for which this was true.
+    checked: AtomicU64,
+}
+
+impl SameReads {
+    /// Fail if it is not true anymore. `view` is the name of the view.
+    pub(crate) fn check(&self, db: &Database, view: &str) -> Result<()> {
+        let rights = db.rights().current();
+        if self.checked.load(Ordering::Relaxed) == rights.version {
+            return Ok(());
+        }
+        if !rights.reads_like(db, self.user, &self.sources, &self.creator) {
+            return Err(rights_changed(view));
+        }
+        self.checked.store(rights.version, Ordering::Relaxed);
+        Ok(())
+    }
+}
+
 impl Caller<'_> {
+    /// Fail unless the user reads the same as the creator of `view`. If it has no right to the view
+    /// either, this fails as if there were no such view. A view of the host has no creator, so it is
+    /// refused.
+    pub(crate) fn reads_like_creator(
+        &self,
+        db: &Database,
+        view: &MaterializedView,
+    ) -> Result<SameReads> {
+        let id = view.view_id();
+        let sources = ViewSources::new(view.table_bindings(), view.source_view_ids());
+        let creator = db.view_creator(id);
+        if let Some(creator) = creator
+            && (self.rights).reads_like(db, self.user, &sources, &creator)
+        {
+            return Ok(SameReads {
+                user: self.user,
+                sources,
+                creator,
+                checked: AtomicU64::new(self.rights.version),
+            });
+        }
+        let creator = creator.map(|creator| creator.user);
+        let relation = RelationId::View(id);
+        match (self.rights).access(self.user, relation, creator, Action::Select) {
+            Access::Hidden => Err(Error::TableNotFound(view.name().into())),
+            Access::Granted(_) | Access::Denied => Err(Error::AccessDenied {
+                action: "view reader".into(),
+                relation: Some(view.name().into()),
+            }),
+        }
+    }
+
     /// Fail unless the user may create views.
     pub(crate) fn check_create_view(&self) -> Result<()> {
         self.check_creates(Action::CreateView)

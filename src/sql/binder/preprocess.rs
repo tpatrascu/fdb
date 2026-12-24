@@ -180,7 +180,7 @@ pub(super) fn starts_with_custom_statement(sig: &[&Token]) -> bool {
 }
 
 /// `DROP TRIGGER` or `SHOW TRIGGERS`.
-fn is_trigger_command(sig: &[&Token]) -> bool {
+pub(super) fn is_trigger_command(sig: &[&Token]) -> bool {
     matches!(sig, [verb, object, ..]
         if (is_unquoted_kw(verb, "drop") && is_unquoted_kw(object, "trigger"))
             || (is_unquoted_kw(verb, "show") && is_unquoted_kw(object, "triggers")))
@@ -1345,8 +1345,11 @@ fn parse_and_bind_tokens(
         .map(|t| &t.token)
         .filter(|t| !matches!(t, Token::Whitespace(_)))
         .skip_while(|t| matches!(t, Token::SemiColon))
-        .take(2)
+        .take_while(|t| !matches!(t, Token::SemiColon))
         .collect();
+    if let Some(kind) = command_kind(&start) {
+        db.allowed.check(kind)?;
+    }
     if is_create_trigger(&start) {
         return bind_create_trigger(db, parse_create_trigger(sql, &tokens)?);
     }
@@ -1360,6 +1363,9 @@ fn parse_and_bind_tokens(
     let (clean_tokens, view_meta) = preprocess_create_view_tokens(sql, tokens)?;
     let (clean_tokens, ctas_aliases) = preprocess_ctas_tokens(clean_tokens)?;
     let mut bound = parse_single_statement(clean_tokens, empty_msg, multi_msg, |stmt, keys| {
+        if let Some(kind) = ast_kind(&stmt) {
+            db.allowed.check(kind)?;
+        }
         bind_statement_with_ctas(
             db,
             stmt,

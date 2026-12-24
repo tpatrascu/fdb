@@ -112,6 +112,7 @@ pub(super) fn is_temporary(error: &Error, of_source: bool) -> bool {
         | Error::SubscriptionNotFound(_)
         | Error::UserNotFound(_)
         | Error::AccessDenied { .. }
+        | Error::StatementNotAllowed(_)
         | Error::RightsChanged(_)
         | Error::Withheld
         | Error::SubscriptionAlreadyExists(_)

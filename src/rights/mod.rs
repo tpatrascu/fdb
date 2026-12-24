@@ -15,7 +15,7 @@ mod store;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-pub(crate) use creator::{Creator, ViewSources, rights_changed, unbound};
+pub(crate) use creator::{Creator, SameReads, ViewSources, rights_changed, unbound};
 pub(crate) use errors::{Call, UserErrors, Written};
 pub(crate) use policy::{WriteAccess, WritePolicies, WritePolicy, row_condition};
 pub use scope::{RestrictedScope, SlotRights};

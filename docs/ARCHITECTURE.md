@@ -319,6 +319,7 @@ flowchart LR
 - **Reading** is limited while a statement is bound. A relation gets only the readable columns and a filter below a [boundary](SQL_INTERNALS.md#boundaries), so nothing above it runs on a hidden row. The pipelines know nothing of rights.
 - **Writing** is checked in `TxnState`, which every row of SQL, a trigger or a Z-set passes. In a session with a user, writing to a table without a policy fails.
 - **Statements are refused unless they are on a list,** also those that are added later.
+- **A materialized view can serve several users** who read the same of its sources. `sql/view_reader.rs` compares the hashes of their rights, and a change of rights ends the readers for which they differ.
 - **Results leave through few places.** `rights/errors.rs` decides what an error may say, and `ExecBatch::detached` copies batches, because Arrow arrays can share buffers with rows that a filter has removed.
 - **A change of rights replaces them as a whole** under a new version. Prepared statements, streams and ingest targets carry the version that they were made with. Materialized views store a hash of the rights that they were built with and are dropped if it changes, also while the database opens.
 - **Rights are rows** of the internal table [`fdb_rights`](STORAGE_FORMAT.md), so recovery treats them like other data.

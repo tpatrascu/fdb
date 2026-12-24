@@ -3,7 +3,8 @@
 //! Every world has random tables, views and rights for a user. Its second database is a copy in
 //! which only things differ that this user cannot read. Every random statement of the user must
 //! then return the same rows or the same error in both, with and without the optimizer. So must
-//! creating, reading and dropping a view of the statement.
+//! creating, reading and dropping a view of the statement. So must following such a view, for the user
+//! and for another one with the same rights, while visible and hidden rows change.
 //!
 //! The same holds for random writes with SQL and with Z-sets, for which the user also has rights to
 //! write. Both databases must then have the same changes, whoever can read them. A last test
@@ -21,7 +22,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use fdb::sql::types::format_value;
-use fdb::{SqlResult, SqlSession, Value};
+use fdb::{SqlResult, SqlSession, Value, ViewRows};
 use support::*;
 
 const STATEMENTS_PER_WORLD: u64 = 250;
@@ -430,6 +431,11 @@ impl World {
                 write!(setup, "GRANT {right};").unwrap();
             }
         }
+        // Somebody who reads the same.
+        let twin = setup.replace(" TO u", " TO twin");
+        let twin = twin.split(';').filter(|sql| sql.contains(" TO twin"));
+        let twin: String = twin.map(|sql| format!("{sql};")).collect();
+        write!(setup, "CREATE USER twin; {twin}").unwrap();
         let dbs = ["a", "b"].map(|side| {
             let db = TestDb::new(&format!("compare_{kind}_{seed}_{side}"));
             db.sql(&setup);
@@ -455,6 +461,23 @@ impl World {
 
     fn relation(&self, name: &str) -> &Relation {
         self.relations.iter().find(|r| r.name == name).unwrap()
+    }
+
+    /// A query for a materialized view that shows most changes of a table.
+    fn simple_query(&self, rng: &mut Rng) -> String {
+        let readable = self.relations.iter().filter(|r| {
+            matches!(r.access, Access::Read { .. }) && (r.definition.is_none() || r.materialized)
+        });
+        let readable: Vec<_> = readable.collect();
+        if readable.is_empty() {
+            return "SELECT 1 AS one".into();
+        }
+        let relation = &rng.pick(&readable).name;
+        match rng.below(4) {
+            0 => format!("SELECT COUNT(*) AS n FROM {relation}"),
+            1 => format!("SELECT DISTINCT * FROM {relation}"),
+            _ => format!("SELECT * FROM {relation}"),
+        }
     }
 
     /// The number of the table that a target reads.
@@ -517,16 +540,17 @@ impl World {
         ))
     }
 
-    /// Try random changes of the copy and keep those that the user cannot notice.
-    fn change_what_is_hidden(&self, rng: &mut Rng) -> u64 {
+    /// Try random changes of the copy and keep those that the user cannot notice. New rows have IDs
+    /// from `new_ids`.
+    fn change_hidden_rows(&self, rng: &mut Rng, tries: usize, new_ids: usize) -> u64 {
         let mut host = SqlSession::new(Arc::clone(&self.dbs[1]));
         let expected = self.visible(&mut host);
         let mut kept = 0;
-        for i in 0..60 {
+        for i in 0..tries {
             let table = format!("t{}", rng.below(3));
             let sql = match rng.below(6) {
                 0 => format!("DELETE FROM {table} WHERE id = {}", rng.below(30)),
-                1 | 2 => insert(rng, &table, 100 + i, true),
+                1 | 2 => insert(rng, &table, new_ids + i, true),
                 _ => {
                     let (name, ty) = *rng.pick(&TABLE[1..]);
                     let value = literal(rng, name, ty, true);
@@ -543,7 +567,13 @@ impl World {
                 host.execute("ROLLBACK").unwrap();
             }
         }
+        kept
+    }
+
+    fn change_what_is_hidden(&self, rng: &mut Rng) -> u64 {
+        let kept = self.change_hidden_rows(rng, 60, 100);
         // Relations and indexes that the user does not see.
+        let mut host = SqlSession::new(Arc::clone(&self.dbs[1]));
         host.execute_batch(
             "CREATE TABLE secret (x BIGINT); CREATE VIEW v_secret AS SELECT x FROM secret",
         )
@@ -1508,6 +1538,8 @@ struct Totals {
     shown: AtomicU64,
     /// Views of the user that were read.
     views: AtomicU64,
+    /// Changes of such views that its readers got.
+    followed: AtomicU64,
 }
 
 /// Random changes of rows that the user reads, claims about others, and new rows.
@@ -1654,7 +1686,7 @@ fn compare_deltas(seed: u64, deltas: u64, totals: &Totals) {
 }
 
 fn compare(seed: u64, statements: u64, totals: &Totals) {
-    let (world, changes) = World::new(seed, "statements");
+    let (mut world, changes) = World::new(seed, "statements");
     totals.changes.fetch_add(changes, Ordering::Relaxed);
     let mut sessions = world.dbs.each_ref().map(|db| {
         let mut session = SqlSession::new(Arc::clone(db));
@@ -1709,6 +1741,17 @@ fn compare(seed: u64, statements: u64, totals: &Totals) {
             let what = format!("seed {seed}, statement {i}");
             compare_views(&mut sessions, &sql, expected.as_ref().ok(), &what, totals);
         }
+        if i % 20 == 0 {
+            let what = format!("seed {seed}, statement {i}");
+            let rng = &mut Rng::new(seed << 20 ^ i);
+            // Many statements cannot be materialized, and most changes do not matter to them.
+            let query = match rng.percent(30) {
+                true => sql,
+                false => world.simple_query(rng),
+            };
+            compare_readers(&world, &mut sessions, rng, &query, &what, totals);
+            world.find_invisible();
+        }
     }
 }
 
@@ -1747,6 +1790,152 @@ fn compare_views(
     }
 }
 
+/// The rows of a snapshot or a change with their weights, by their text.
+fn weighted(rows: &mut ViewRows) -> Result<BTreeMap<String, i64>, String> {
+    let mut sum = BTreeMap::new();
+    while let Some(batch) = rows.next_batch().map_err(|e| e.to_string())? {
+        let mut values = Vec::new();
+        batch.append_rows(&mut values).unwrap();
+        for (i, row) in values.iter().enumerate() {
+            let row: Vec<_> = row.iter().map(format_value).collect();
+            let weight = batch.weights.as_ref().map_or(1, |w| w.value(i));
+            *sum.entry(row.join("|")).or_default() += weight;
+        }
+    }
+    sum.retain(|_, weight| *weight != 0);
+    Ok(sum)
+}
+
+/// The user and its twin follow views of a query in both databases. All four readers must get the
+/// same, and nothing if only hidden rows change.
+fn compare_readers(
+    world: &World,
+    sessions: &mut [SqlSession; 2],
+    rng: &mut Rng,
+    query: &str,
+    what: &str,
+    totals: &Totals,
+) {
+    let mut views = Vec::new();
+    for (name, options) in [
+        ("r_m", ""),
+        ("r_a", " IN MEMORY"),
+        ("r_l", " REFRESH ASYNC"),
+    ] {
+        let sql = format!("CREATE MATERIALIZED VIEW {name}{options} AS {query}");
+        let [a, b] = sessions.each_mut().map(|s| text(s.execute(&sql)));
+        assert!(a == b, "{what}: {sql}\none   {a:?}\nother {b:?}");
+        if a.is_ok() {
+            views.push(name);
+        }
+    }
+    let same = |found: Vec<Result<Vec<BTreeMap<String, i64>>, String>>, when: &str| {
+        let equal = found.iter().all(|f| f == &found[0]);
+        assert!(equal, "{what}: {when} of {query}\n{found:#?}");
+        found.into_iter().next().unwrap()
+    };
+    let mut readers = Vec::new();
+    for name in &views {
+        let mut open = Vec::new();
+        let mut rows = Vec::new();
+        for db in &world.dbs {
+            for user in ["u", "twin"] {
+                let mut session = SqlSession::new(Arc::clone(db));
+                session.set_user(Some(user)).unwrap();
+                match session.open_view_cdc_reader_with_snapshot(name) {
+                    Ok((reader, mut snapshot)) => {
+                        open.push((db, reader));
+                        rows.push(weighted(&mut snapshot).map(|rows| vec![rows]));
+                    }
+                    Err(error) => rows.push(Err(error.to_string())),
+                }
+            }
+        }
+        if let Ok(rows) = same(rows, "the snapshot") {
+            readers.push((name, open, rows.into_iter().next().unwrap()));
+        }
+    }
+    // The same in both databases, or a change of what is hidden in the copy.
+    let mut each = |id: usize| {
+        let new = ["t0", "t1", "t2"].map(|table| insert(rng, table, id, false));
+        Some(format!("BEGIN; {}; COMMIT", new.join("; ")))
+    };
+    let delete = |id: usize| {
+        let old = ["t0", "t1", "t2"].map(|table| format!("DELETE FROM {table} WHERE id = {id}"));
+        Some(format!("BEGIN; {}; COMMIT", old.join("; ")))
+    };
+    let steps = [
+        each(7000),
+        each(7001),
+        None,
+        delete(7000),
+        None,
+        delete(7001),
+    ];
+    for (step, sql) in steps.iter().enumerate() {
+        if readers.is_empty() {
+            break;
+        }
+        match sql {
+            Some(sql) => {
+                let [a, b] = (world.dbs.each_ref())
+                    .map(|db| SqlSession::new(Arc::clone(db)).execute_batch(sql))
+                    .map(|result| result.map(drop).map_err(|e| e.to_string()));
+                assert!(a == b, "{what}: {sql}\none   {a:?}\nother {b:?}");
+            }
+            None => {
+                // Every round needs other IDs.
+                let ids = 10_000 + rng.below(1 << 40);
+                world.change_hidden_rows(rng, 5, ids);
+            }
+        }
+        readers.retain_mut(|(name, open, sum)| {
+            let changes = open.iter_mut().map(|(db, reader)| {
+                let minute = Some(std::time::Duration::from_secs(60));
+                // A view that has failed says so to its reader.
+                let _ = db.wait_for_view_commit_ts(name, db.latest_commit_ts(), minute);
+                let mut changes = Vec::new();
+                while let Some(mut change) = reader.next_batch().map_err(|e| e.to_string())? {
+                    changes.push(weighted(&mut change.rows)?);
+                }
+                Ok(changes)
+            });
+            let when = format!("step {step} for {name}");
+            let Ok(changes) = same(changes.collect(), &when) else {
+                return false;
+            };
+            assert!(
+                sql.is_some() || changes.is_empty(),
+                "{what}: {when}: {changes:?}"
+            );
+            totals
+                .followed
+                .fetch_add(changes.len() as u64, Ordering::Relaxed);
+            for (row, weight) in changes.into_iter().flatten() {
+                *sum.entry(row).or_default() += weight;
+            }
+            sum.retain(|_, weight| *weight != 0);
+            true
+        });
+    }
+    for (name, _, sum) in readers {
+        let rows = rows_only(sessions[1].execute(&format!("SELECT * FROM {name}")));
+        let sum = sum.into_iter();
+        let mut sum: Vec<_> = sum
+            .flat_map(|(row, weight)| std::iter::repeat_n(row, weight.try_into().unwrap()))
+            .collect();
+        sum.sort_unstable();
+        assert_eq!(sum, rows, "{what}: {name} of {query}");
+    }
+    for name in views {
+        for session in &mut *sessions {
+            session
+                .execute(&format!("DROP MATERIALIZED VIEW {name}"))
+                .unwrap();
+        }
+    }
+}
+
 fn from_env(name: &str, default: u64) -> u64 {
     std::env::var(name).map_or(default, |value| value.parse().unwrap())
 }
@@ -1779,22 +1968,24 @@ fn a_user_cannot_tell_a_database_from_one_with_other_hidden_data() {
     let totals = in_worlds(statements, STATEMENTS_PER_WORLD, |world, count, totals| {
         compare(first + world, count, totals)
     });
-    let [count, rows, empty, errors, changes, views] = [
+    let [count, rows, empty, errors, changes, views, followed] = [
         &totals.statements,
         &totals.rows,
         &totals.empty,
         &totals.errors,
         &totals.changes,
         &totals.views,
+        &totals.followed,
     ]
     .map(|total| total.load(Ordering::Relaxed));
     println!(
         "seeds {first} to {}: {count} statements, {rows} with rows, {empty} without, {errors} \
-         errors, {views} views, {changes} hidden changes",
+         errors, {views} views, {followed} followed changes, {changes} hidden changes",
         first + worlds - 1
     );
     assert_eq!(count, statements);
     assert!(views * 10 > count, "too few views");
+    assert!(followed * 10 > count, "too few changes of views");
     // The comparison is worth nothing if there is nothing to find.
     assert!(rows * 3 > count, "too few statements return rows");
     assert!(changes > 5 * worlds, "too few hidden changes");

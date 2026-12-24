@@ -4066,3 +4066,225 @@ fn cancelled_commits_race_others_and_checkpoints() {
     drop((session, db));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// The right of one user changes while it opens and follows the views of another user. It gets no
+/// row after a change has returned that hides it, and the other user misses nothing.
+#[test]
+fn no_view_reader_gets_a_row_after_its_right_was_revoked() {
+    use fdb::{Error, SqlSession, ViewReader, ViewRows};
+    use std::collections::BTreeMap;
+    use std::sync::atomic::AtomicU64;
+    use std::time::{Duration, Instant};
+
+    /// How often each case has to occur. On a busy machine, this takes more changes.
+    const ENOUGH: usize = 30;
+    const MIN_CHANGES: u64 = 300;
+
+    /// The IDs of the rows, or `None` if the right was gone.
+    fn read(mut rows: ViewRows, sum: &mut BTreeMap<i64, i64>) -> Option<usize> {
+        let mut count = 0;
+        loop {
+            match rows.next_batch() {
+                Ok(None) => return Some(count),
+                Ok(Some(batch)) => {
+                    let mut values = Vec::new();
+                    batch.append_rows(&mut values).unwrap();
+                    for (i, row) in values.iter().enumerate() {
+                        let Value::Int64(id) = row[0] else {
+                            panic!("{row:?}")
+                        };
+                        let weight = batch.weights.as_ref().map_or(1, |w| w.value(i));
+                        *sum.entry(id).or_default() += weight;
+                    }
+                    count += values.len();
+                }
+                Err(Error::RightsChanged(_)) => return None,
+                Err(error) => panic!("{error:?}"),
+            }
+        }
+    }
+
+    let dir = test_dir("reader_race");
+    let cfg = DbConfig {
+        sync_on_commit: false,
+        ..Default::default()
+    };
+    let db = Arc::new(Database::open(&dir, cfg).unwrap());
+    let mut host = SqlSession::new(Arc::clone(&db));
+    host.execute_batch(
+        "CREATE TABLE t (id BIGINT PRIMARY KEY, space BIGINT NOT NULL);
+         INSERT INTO t VALUES (1, 1), (2, 2);
+         CREATE USER app; CREATE USER twin; GRANT CREATE VIEW ON DATABASE TO app;
+         GRANT SELECT ON t TO app WHERE space = 1; GRANT SELECT ON t TO twin WHERE space = 1",
+    )
+    .unwrap();
+    let session = |user: &str| {
+        let mut session = SqlSession::new(Arc::clone(&db));
+        session.set_user(Some(user)).unwrap();
+        session
+    };
+    let views = [
+        ("m", ""),
+        ("lazy", " REFRESH ASYNC"),
+        ("memory", " IN MEMORY"),
+    ];
+    for (name, mode) in views {
+        let sql = format!("CREATE MATERIALIZED VIEW {name}{mode} AS SELECT id FROM t");
+        session("app").execute(&sql).unwrap();
+    }
+    // Changes that have begun and that have returned. The right is there after an even number.
+    let (begun, returned) = (AtomicU64::new(0), AtomicU64::new(0));
+    let (stop, quiet) = (AtomicBool::new(false), AtomicBool::new(false));
+    let counts = [const { AtomicUsize::new(0) }; 5];
+    let [snapshots, changes, refused, ended_rows, ended] = &counts;
+    let add = |counter: &AtomicUsize| counter.fetch_add(1, Ordering::Relaxed);
+    // Whether the right was gone during all of a call that began and ended with these numbers.
+    let gone = |before: u64| before == begun.load(Ordering::SeqCst) && before % 2 == 1;
+    // Whether it was there.
+    let there = |before: u64| before == begun.load(Ordering::SeqCst) && before.is_multiple_of(2);
+    let now = || returned.load(Ordering::SeqCst);
+    thread::scope(|scope| {
+        let (db, begun, returned, stop, session) = (&db, &begun, &returned, &stop, &session);
+        let (counts, now, gone, there, add) = (&counts, &now, &gone, &there, &add);
+        let quiet = &quiet;
+        let changer = scope.spawn(move || {
+            let start = Instant::now();
+            let mut i = 0;
+            let missing = || counts.iter().any(|c| c.load(Ordering::Relaxed) < ENOUGH);
+            while i < MIN_CHANGES || missing() {
+                assert!(start.elapsed() < Duration::from_secs(120), "{counts:?}");
+                i += 1;
+                let change = match i % 4 {
+                    1 => "REVOKE SELECT ON t FROM twin",
+                    3 => "GRANT SELECT ON t TO twin WHERE space = 2",
+                    _ => "GRANT SELECT ON t TO twin WHERE space = 1",
+                };
+                begun.store(i, Ordering::SeqCst);
+                db.change_rights(&[change]).unwrap();
+                returned.store(i, Ordering::SeqCst);
+                thread::sleep(Duration::from_millis([4, 0, 1, 2, 8][i as usize % 5]));
+            }
+        });
+        for (name, _) in views {
+            // Two threads, so that a change also meets a reader that another one opens.
+            for blocking in [true, false] {
+                scope.spawn(move || {
+                    let twin = session("twin");
+                    let mut opened = 0;
+                    while !stop.load(Ordering::Acquire) {
+                        let before = now();
+                        let (mut reader, rows): (ViewReader, ViewRows) =
+                            match twin.open_view_cdc_reader_with_snapshot(name) {
+                                Ok(both) => {
+                                    assert!(!gone(before), "{name} opened");
+                                    both
+                                }
+                                Err(Error::TableNotFound(_) | Error::RightsChanged(_)) => {
+                                    assert!(!there(before), "{name} did not open");
+                                    add(refused);
+                                    thread::sleep(Duration::from_micros(200));
+                                    continue;
+                                }
+                                Err(error) => panic!("{error:?}"),
+                            };
+                        if !blocking {
+                            // A change of rights takes several milliseconds.
+                            opened += 1;
+                            thread::sleep(Duration::from_millis(opened % 4 * 5));
+                        }
+                        let before = now();
+                        let read_rows = read(rows, &mut BTreeMap::new());
+                        assert!(!gone(before) || read_rows.is_none(), "rows of {name}");
+                        add(if read_rows.is_some() {
+                            snapshots
+                        } else {
+                            ended_rows
+                        });
+                        loop {
+                            let before = now();
+                            let change = match blocking {
+                                true => reader.next_batch_blocking(Some(Duration::from_millis(5))),
+                                false => reader.next_batch(),
+                            };
+                            match change {
+                                Ok(None) if stop.load(Ordering::Acquire) => break,
+                                Ok(None) => assert!(!gone(before), "{name} goes on"),
+                                Ok(Some(change)) => {
+                                    assert!(!gone(before), "a change of {name}");
+                                    let before = now();
+                                    let read_rows = read(change.rows, &mut BTreeMap::new());
+                                    assert!(!gone(before) || read_rows.is_none());
+                                    add(if read_rows.is_some() {
+                                        changes
+                                    } else {
+                                        ended_rows
+                                    });
+                                }
+                                Err(Error::RightsChanged(_)) => {
+                                    add(ended);
+                                    break;
+                                }
+                                Err(error) => panic!("{error:?}"),
+                            }
+                        }
+                    }
+                });
+            }
+            // The creator sees every change.
+            scope.spawn(move || {
+                let app = session("app");
+                let (mut reader, rows) = app.open_view_cdc_reader_with_snapshot(name).unwrap();
+                let mut sum = BTreeMap::new();
+                read(rows, &mut sum).unwrap();
+                loop {
+                    let last = quiet.load(Ordering::Acquire);
+                    if last {
+                        let latest = db.latest_commit_ts();
+                        assert!(db.wait_for_view_commit_ts(name, latest, None).unwrap());
+                    }
+                    let wait = Some(Duration::from_millis(5));
+                    while let Some(change) = reader.next_batch_blocking(wait).unwrap() {
+                        read(change.rows, &mut sum).unwrap();
+                    }
+                    if last {
+                        break;
+                    }
+                }
+                sum.retain(|_, weight| *weight != 0);
+                let mut host = SqlSession::new(Arc::clone(db));
+                let rows = query(&mut host, "SELECT id FROM t WHERE space = 1 ORDER BY id");
+                let sum: Vec<_> = sum.into_keys().map(|id| vec![Value::Int64(id)]).collect();
+                assert_eq!(sum, rows, "{name}");
+            });
+        }
+        let writer = scope.spawn(move || {
+            let mut host = SqlSession::new(Arc::clone(db));
+            let mut id = 100;
+            while !stop.load(Ordering::Acquire) {
+                id += 1;
+                let sql = format!(
+                    "INSERT INTO t VALUES ({id}, {}); DELETE FROM t WHERE id = {}",
+                    1 + id % 2,
+                    id - 50
+                );
+                host.execute_batch(&sql).unwrap();
+                thread::sleep(Duration::from_millis(1));
+            }
+        });
+        let changed = changer.join();
+        stop.store(true, Ordering::Release);
+        // The creators compare their rows with the table once there are no more writes.
+        let written = writer.join();
+        quiet.store(true, Ordering::Release);
+        changed.unwrap();
+        written.unwrap();
+    });
+    let counts = counts.each_ref().map(|c| c.load(Ordering::Relaxed));
+    println!(
+        "snapshots, changes, refused, ended rows, ended: {counts:?}, {} changes",
+        now()
+    );
+    drop(host);
+    drop(Arc::into_inner(db).unwrap());
+    std::fs::remove_dir_all(dir).unwrap();
+}

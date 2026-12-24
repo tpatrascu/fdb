@@ -12,6 +12,7 @@ pub mod planner;
 pub mod settings;
 pub(crate) mod temp_store;
 pub mod types;
+mod view_reader;
 mod view_write;
 pub mod views;
 
@@ -24,7 +25,8 @@ use crate::error::{Error, Result};
 use crate::exec::{ExecutionStats, stop};
 use crate::ingest::{ApplyContext, IngestCounts, IngestDelta, IngestTarget};
 use crate::rights::{Call, Caller, NamedUser, Rights, UserErrors};
-use crate::sql::binder::BoundStatement;
+pub use crate::sql::binder::StatementKind;
+use crate::sql::binder::{AllowedKinds, BoundStatement};
 pub use crate::sql::executor::{CancelToken, ReadOnlyGuard, SqlBatchStream};
 use crate::sql::executor::{
     PreparedStamps, execute_session_plan, execute_session_stream, validate_stamps,
@@ -32,6 +34,7 @@ use crate::sql::executor::{
 use crate::sql::planner::{NameStamp, PhysicalPlan, PreparedStatement, plan_statement_with_mode};
 pub use crate::sql::settings::{SessionSettings, SettingKey};
 use crate::sql::types::{ColumnMeta, format_value};
+pub use crate::sql::view_reader::{ViewChange, ViewReader, ViewRows};
 use crate::types::{UserId, Value};
 
 /// Result of executing a single SQL statement through [`SqlSession`].
@@ -73,6 +76,7 @@ pub struct SqlSession {
     user: Option<NamedUser>,
     last_original_error: Arc<Mutex<Option<Arc<Error>>>>,
     cancel: Option<CancelToken>,
+    allowed: AllowedKinds,
 }
 
 impl SqlSession {
@@ -91,6 +95,7 @@ impl SqlSession {
             user: None,
             last_original_error: Arc::default(),
             cancel: None,
+            allowed: AllowedKinds::ALL,
         }
     }
 
@@ -120,6 +125,21 @@ impl SqlSession {
         let find = |name| NamedUser::find(&self.db, name);
         self.user = user.map(find).transpose()?;
         Ok(())
+    }
+
+    /// Allow only these kinds of statements from now on, for example those that an app may use
+    /// itself. A new session allows [all of them](StatementKind::ALL).
+    ///
+    /// Another statement fails with [`Error::StatementNotAllowed`] before it does anything, and an
+    /// open transaction goes on. This applies to [`Self::prepare`], to every statement of
+    /// [`Self::execute_batch`] when its turn comes, and again when a prepared statement or a stream
+    /// starts. [`Self::apply_zset`] and [`Self::check_zset`] need [`StatementKind::Write`], and
+    /// [`Self::open_view_cdc_reader_with_snapshot`] needs [`StatementKind::Query`]. A stream or a
+    /// reader that is already open goes on.
+    ///
+    /// Within the allowed kinds, a [user](Self::set_user) still needs the rights.
+    pub fn set_allowed(&mut self, kinds: &[StatementKind]) {
+        self.allowed = AllowedKinds::new(kinds);
     }
 
     /// The user that calls run as, if they are restricted.
@@ -325,6 +345,7 @@ impl SqlSession {
             multiway_join: self.settings.multiway_join(),
             view_boundaries: self.view_boundaries || caller.is_some(),
             caller,
+            allowed: self.allowed,
         };
         let mut statement = crate::stack::preparing(self.db.memory_manager(), || {
             let bound = binder::parse_session(&catalog, sql);
@@ -335,6 +356,8 @@ impl SqlSession {
                 stop::check()?;
             }
             let bound = bound?;
+            // The binder has already looked at the syntax.
+            self.allowed.check(bound.kind())?;
             reads_views.set(bound.query_bindings().is_some_and(|b| !b.views.is_empty()));
             plan_statement_with_mode(&catalog, bound, optimize)
         })?;
@@ -534,6 +557,7 @@ impl SqlSession {
         params: &[Value],
         committing: &Cell<bool>,
     ) -> Result<SqlResult> {
+        self.allowed.check(stmt.kind)?;
         let rights = self.rights()?;
         let caller = rights.as_ref().map(caller);
         self.validate_prepared(stmt, caller)?;
@@ -632,6 +656,7 @@ impl SqlSession {
         params: &[Value],
         cancel: CancelToken,
     ) -> Result<SqlBatchStream<'_>> {
+        self.allowed.check(stmt.kind)?;
         let rights = self.rights()?;
         let caller = rights.as_ref().map(caller);
         self.validate_prepared(stmt, caller)?;
@@ -663,6 +688,29 @@ impl SqlSession {
                 Err(err)
             }
         }
+    }
+
+    /// Follow the materialized view `view`: its rows at one commit, and a reader for the changes of
+    /// all commits after it.
+    ///
+    /// Without a user, this is like [`Database::open_view_cdc_reader_with_snapshot`]. A user may
+    /// follow every view that another user created if it would have the same contents had it created
+    /// the view itself. For this, it needs a `SELECT` right to each table and view that the view
+    /// names, with **the same columns and the same text of the condition** as the creator. A right to
+    /// the view itself is neither needed nor enough, and a view of the host is always refused.
+    ///
+    /// Once a change of rights has returned after which this is no longer true, the reader and all
+    /// rows that were not read yet fail with [`Error::RightsChanged`]. The readers of others go on.
+    /// If the rights of the creator change, the view is dropped and all of its readers fail.
+    pub fn open_view_cdc_reader_with_snapshot(&self, view: &str) -> Result<(ViewReader, ViewRows)> {
+        let opened = Self::cancellable(self.cancel.as_ref(), || {
+            stop::check()?;
+            self.allowed.check(StatementKind::Query)?;
+            let rights = self.rights()?;
+            let errors = self.errors(Call::ViewReader);
+            view_reader::open(&self.db, view, rights.as_ref().map(caller), errors)
+        });
+        self.returned(opened, Call::ViewReader)
     }
 
     /// Resolve a permanent table or a view as a target for [`Self::apply_zset`].
@@ -704,6 +752,7 @@ impl SqlSession {
         let token = self.cancel.clone();
         let result = Self::cancellable(token.as_ref(), || {
             stop::check()?;
+            self.allowed.check(StatementKind::Write)?;
             self.apply_zset_inner(delta)
         });
         self.returned(result, Call::Zset)
@@ -729,6 +778,7 @@ impl SqlSession {
     pub fn check_zset(&mut self, delta: &[IngestDelta]) -> Result<IngestCounts> {
         let result = Self::cancellable(self.cancel.as_ref(), || {
             stop::check()?;
+            self.allowed.check(StatementKind::Write)?;
             self.check_zset_inner(delta)
         });
         self.returned(result, Call::Zset)

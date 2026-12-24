@@ -265,7 +265,10 @@ pub use page::meta::{ViewRefreshMode, ViewStorage};
 pub use rights::{RestrictedScope, SlotRights};
 pub use sql::planner::PreparedStatement;
 pub use sql::types::ColumnMeta;
-pub use sql::{CancelToken, ReadOnlyGuard, SqlBatchStream, SqlResult, SqlSession};
+pub use sql::{
+    CancelToken, ReadOnlyGuard, SqlBatchStream, SqlResult, SqlSession, StatementKind, ViewChange,
+    ViewReader, ViewRows,
+};
 pub use storage::buffer_pool::{BufferPoolStats, FetchHint};
 pub use types::{
     ColumnDef, DataType, DatabaseId, IndexDef, IndexId, Lsn, MAX_ARRAY_ELEMENTS, MAX_LIST_DEPTH,

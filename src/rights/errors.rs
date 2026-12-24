@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex};
 
 use super::{Action, Caller};
 use crate::db::Database;
-use crate::error::{Error, Result};
+use crate::error::{Error, EvictionReason, Result};
 use crate::types::{TableId, TxnId, UserId};
 
 /// What failed. It decides which texts can only name what the user knows.
@@ -16,6 +16,9 @@ pub(crate) enum Call {
     /// The statement was bound and contains the definition of an ordinary view. That names hidden
     /// relations, and its expressions see hidden rows, so an error may quote a value from one.
     StatementWithViews,
+    /// A reader of a view that contains only what the user may read, see
+    /// [`SqlSession::open_view_cdc_reader_with_snapshot`](crate::sql::SqlSession::open_view_cdc_reader_with_snapshot).
+    ViewReader,
     /// `src/ingest/` words the errors about a delta for what the user sees of the target. Anything
     /// else can come from a view or from the table below it.
     Zset,
@@ -61,6 +64,7 @@ impl ErrorScope<'_> {
     fn for_user(&self, error: &Error) -> Error {
         let plain = matches!(self.call, Call::Statement | Call::Binding);
         let zset = self.call == Call::Zset;
+        let reader = self.call == Call::ViewReader;
         match error {
             // These name only what the statement itself names, or limits that the host chose.
             Error::SqlParse(message) => Error::SqlParse(message.clone()),
@@ -101,10 +105,11 @@ impl ErrorScope<'_> {
                 limit: *limit,
             },
             Error::Cancelled => Error::Cancelled,
+            Error::StatementNotAllowed(kind) => Error::StatementNotAllowed(*kind),
             Error::Withheld => Error::Withheld,
 
             // Outside of views, these are about names in the statement and rows of the user.
-            Error::TableNotFound(name) if plain => Error::TableNotFound(name.clone()),
+            Error::TableNotFound(name) if plain || reader => Error::TableNotFound(name.clone()),
             Error::TableAlreadyExists(name) if plain => Error::TableAlreadyExists(name.clone()),
             Error::IndexNotFound(name) if plain => Error::IndexNotFound(name.clone()),
             Error::IndexAlreadyExists(name) if plain => Error::IndexAlreadyExists(name.clone()),
@@ -205,6 +210,28 @@ impl ErrorScope<'_> {
                  depends on was changed since the target was resolved"
                     .into(),
             ),
+
+            // The view that the user follows. It computes only with rows that the user reads, but a
+            // view below it can have failed at others. The timestamps count the commits of everybody.
+            Error::ViewEvicted {
+                view,
+                cause,
+                reason,
+                ..
+            } if reader => Error::ViewEvicted {
+                view: view.clone(),
+                at_commit_ts: 0,
+                cause: view.clone(),
+                reason: match cause == view {
+                    true => reason.clone(),
+                    false => EvictionReason::Failed("a view that it reads from was evicted".into()),
+                },
+            },
+            Error::CdcSlotExpired { slot, .. } if reader => Error::CdcSlotExpired {
+                slot: slot.clone(),
+                requested_ts: 0,
+                min_available_ts: 0,
+            },
 
             // What was refused is in the statement of the user.
             Error::TransactionsActive(_) => Error::TransactionsActive("run this statement".into()),
@@ -331,7 +358,7 @@ impl UserErrors {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::error::{EvictionReason, RecursionLimitKind};
+    use crate::error::RecursionLimitKind;
     use crate::ingest::{ConflictKind, RowConflict};
     use crate::types::{IndexId, PageId, TableId};
 
@@ -343,6 +370,8 @@ mod tests {
         KeptOutsideViews,
         /// The user sees it if a delta caused it, except for a timestamp. Otherwise withheld.
         KeptForZsets,
+        /// A reader of the view sees it, without what it does not know. Otherwise withheld.
+        CleanedForReaders,
         /// The same error without names, numbers and texts.
         Cleaned,
         Withheld,
@@ -396,9 +425,10 @@ mod tests {
             Error::MemoryLimitExceeded { requested: 1, limit: 2 };
         Error::ViewMemoryExceeded { .. } => Kept,
             Error::ViewMemoryExceeded { view: "new".into(), requested: 1, limit: 2 };
-        Error::ViewEvicted { .. } => Withheld,
+        // `a_reader_learns_why_its_view_was_evicted` covers a reason that is about the view itself.
+        Error::ViewEvicted { .. } => CleanedForReaders,
             Error::ViewEvicted {
-                view: secret(),
+                view: "the view".into(),
                 at_commit_ts: NUMBER,
                 cause: secret(),
                 reason: EvictionReason::Failed(secret()),
@@ -415,8 +445,12 @@ mod tests {
                 path: "secret".into(),
                 reason: secret(),
             };
-        Error::CdcSlotExpired { .. } => Withheld,
-            Error::CdcSlotExpired { slot: secret(), requested_ts: 1, min_available_ts: NUMBER };
+        Error::CdcSlotExpired { .. } => CleanedForReaders,
+            Error::CdcSlotExpired {
+                slot: "view:the view".into(),
+                requested_ts: NUMBER,
+                min_available_ts: NUMBER,
+            };
         Error::CdcSlotNotFound(_) => Withheld, Error::CdcSlotNotFound(secret());
         Error::CdcSlotAlreadyExists(_) => Withheld, Error::CdcSlotAlreadyExists(secret());
         Error::CdcInvalidSubscription(_) => Withheld, Error::CdcInvalidSubscription(secret());
@@ -508,6 +542,8 @@ mod tests {
         Error::UserNotFound(_) => Kept, Error::UserNotFound("the user".into());
         Error::AccessDenied { .. } => Kept,
             Error::AccessDenied { action: "SELECT".into(), relation: Some("t".into()) };
+        Error::StatementNotAllowed(_) => Kept,
+            Error::StatementNotAllowed(crate::StatementKind::Transaction);
         Error::RightsChanged(_) => Kept, Error::RightsChanged("the stream".into());
         Error::Withheld => Withheld, Error::Withheld;
         Error::SubscriptionAlreadyExists(_) => Withheld,
@@ -552,7 +588,12 @@ mod tests {
         db.change_rights(&["CREATE USER u"]).unwrap();
         for (name, treatment, error) in examples() {
             let original = error.to_string();
-            for call in [Call::Statement, Call::StatementWithViews, Call::Zset] {
+            for call in [
+                Call::Statement,
+                Call::StatementWithViews,
+                Call::Zset,
+                Call::ViewReader,
+            ] {
                 let shown = shown(&db, &error, call);
                 let text = shown.to_string();
                 let same = std::mem::discriminant(&shown) == std::mem::discriminant(&error);
@@ -561,6 +602,16 @@ mod tests {
                     Kept => assert!(same && text == original, "{name}: {text}"),
                     KeptOutsideViews if call == Call::Statement => {
                         assert!(same && text == original, "{name}: {text}");
+                    }
+                    // The view that the user itself has named.
+                    KeptOutsideViews
+                        if call == Call::ViewReader && matches!(error, Error::TableNotFound(_)) =>
+                    {
+                        assert!(same && text == original, "{name}: {text}");
+                        continue;
+                    }
+                    CleanedForReaders if call == Call::ViewReader => {
+                        assert!(same && text.contains("the view"), "{name}: {text}");
                     }
                     KeptForZsets if call == Call::Zset => {
                         assert!(same && !text.contains("4711"), "{name}: {text}");
@@ -572,7 +623,7 @@ mod tests {
                             "{name}"
                         );
                     }
-                    KeptOutsideViews | KeptForZsets | Withheld => {
+                    KeptOutsideViews | KeptForZsets | CleanedForReaders | Withheld => {
                         assert!(withheld, "{name}: {text}")
                     }
                 }
@@ -583,6 +634,33 @@ mod tests {
                 }
             }
         }
+        drop(db);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_reader_learns_why_its_view_was_evicted() {
+        let (dir, db) = database("evicted");
+        db.change_rights(&["CREATE USER u"]).unwrap();
+        let text = |cause: &str| {
+            let error = Error::ViewEvicted {
+                view: "mine".into(),
+                at_commit_ts: NUMBER,
+                cause: cause.into(),
+                reason: EvictionReason::Failed("division by zero".into()),
+            };
+            shown(&db, &error, Call::ViewReader).to_string()
+        };
+        assert_eq!(
+            text("mine"),
+            "in-memory view 'mine' was evicted because view 'mine' failed (division by zero); drop \
+             it and create it again"
+        );
+        assert_eq!(
+            text("below"),
+            "in-memory view 'mine' was evicted because view 'mine' failed (a view that it reads \
+             from was evicted); drop it and create it again"
+        );
         drop(db);
         std::fs::remove_dir_all(dir).unwrap();
     }

@@ -42,7 +42,7 @@ use crate::page::meta::{ViewRefreshMode, ViewStorage, ViewTableBinding};
 use crate::rights::rights_changed;
 use crate::sql::ir::PlanGraph;
 use crate::sql::types::ColumnMeta;
-use crate::types::{TableId, TxnId, Value, ViewId};
+use crate::types::{TableId, TxnId, UserId, Value, ViewId};
 
 // Globally unique per-registration identifier so prepared statements detect drop/recreate.
 static NEXT_VIEW_REGISTRATION_ID: AtomicU64 = AtomicU64::new(1);
@@ -220,6 +220,7 @@ fn evicts(err: &Error) -> bool {
         | Error::SubscriptionInvalid(_)
         | Error::UserNotFound(_)
         | Error::AccessDenied { .. }
+        | Error::StatementNotAllowed(_)
         | Error::RightsChanged(_)
         | Error::Withheld => false,
     }
@@ -394,6 +395,21 @@ struct ViewCdcSubscriberState {
     expired: bool,
     expired_requested_ts: u64,
     expired_min_avail_ts: u64,
+    /// Whose rights the reader needs, `None` for one of the host.
+    user: Option<UserId>,
+    /// The user lost a right that the reader needs. Like [`ViewCdcHubInner::revoked`], but only for
+    /// this subscriber.
+    revoked: bool,
+}
+
+/// What a subscriber has not read, with the memory reserved for it. The queue is dropped first.
+type UnreadChanges = (VecDeque<QueuedViewCdcItem>, Option<MemoryReservation>);
+
+impl ViewCdcSubscriberState {
+    fn take_unread(&mut self) -> UnreadChanges {
+        self.queued_bytes = 0;
+        (std::mem::take(&mut self.queue), self.ring_res.take())
+    }
 }
 
 /// Pre-admitted subscriber ring buffer allocated outside all view/hub locks.
@@ -527,6 +543,7 @@ impl ViewCdcHub {
         self: &Arc<Self>,
         start_position: u64,
         ring: PreparedViewCdcRing,
+        user: Option<UserId>,
     ) -> ViewCdcSubscription {
         let mut guard = self.inner.lock().unwrap();
         guard.pending_enrollments = guard.pending_enrollments.saturating_sub(1);
@@ -545,6 +562,8 @@ impl ViewCdcHub {
                 expired: false,
                 expired_requested_ts: 0,
                 expired_min_avail_ts: 0,
+                user,
+                revoked: false,
             },
         );
         self.subscriber_count.fetch_add(1, Ordering::Release);
@@ -620,7 +639,7 @@ impl ViewCdcHub {
         for sub in guard.subscribers.values_mut() {
             // A subscriber whose start position already covers this commit holds it in its
             // starting snapshot.
-            if sub.expired || commit_ts <= sub.last_delivered_ts {
+            if sub.expired || sub.revoked || commit_ts <= sub.last_delivered_ts {
                 continue;
             }
             if sub.queue.len() >= sub.max_batches
@@ -669,17 +688,44 @@ impl ViewCdcHub {
 
     /// Fail all subscribers from now on, without what they have not read yet. Returns that, to be
     /// dropped outside of all locks. A durable epoch goes on until its slots are dropped.
-    fn revoke(&self) -> Vec<(VecDeque<QueuedViewCdcItem>, Option<MemoryReservation>)> {
+    fn revoke(&self) -> Vec<UnreadChanges> {
         let mut guard = self.inner.lock().unwrap();
         guard.revoked = true;
         let subscribers = guard.subscribers.values_mut();
-        let queued = subscribers.map(|sub| {
-            sub.queued_bytes = 0;
-            (std::mem::take(&mut sub.queue), sub.ring_res.take())
-        });
+        let queued = subscribers.map(ViewCdcSubscriberState::take_unread);
         let queued = queued.collect();
         self.cv.notify_all();
         queued
+    }
+
+    /// The users that have a reader which can still deliver something, each once.
+    ///
+    /// Always takes the lock: a subscriber that this misses is installed later, so that it finds the
+    /// rights which were put into effect before this call.
+    pub(crate) fn reading_users(&self) -> Vec<UserId> {
+        let guard = self.inner.lock().unwrap();
+        let subscribers = guard.subscribers.values().filter(|sub| !sub.revoked);
+        let mut users: Vec<_> = subscribers.filter_map(|sub| sub.user).collect();
+        drop(guard);
+        users.sort_unstable();
+        users.dedup();
+        users
+    }
+
+    /// [`Self::revoke`] for the subscribers of one user. The others go on.
+    pub(crate) fn revoke_user(&self, user: UserId) {
+        let mut guard = self.inner.lock().unwrap();
+        let subscribers = guard.subscribers.values_mut();
+        let theirs = subscribers.filter(|sub| sub.user == Some(user));
+        let queued: Vec<_> = theirs
+            .map(|sub| {
+                sub.revoked = true;
+                sub.take_unread()
+            })
+            .collect();
+        self.cv.notify_all();
+        drop(guard);
+        drop(queued);
     }
 
     /// Total `ViewCdc` reservation bytes held by active subscriber rings on this view.
@@ -729,9 +775,14 @@ pub(crate) struct EnrollmentGuard<'a> {
 
 impl EnrollmentGuard<'_> {
     /// Subscribe at `start_position`, consuming the announcement.
-    fn subscribe(mut self, start_position: u64, ring: PreparedViewCdcRing) -> ViewCdcSubscription {
+    fn subscribe(
+        mut self,
+        start_position: u64,
+        ring: PreparedViewCdcRing,
+        user: Option<UserId>,
+    ) -> ViewCdcSubscription {
         self.active = false;
-        self.hub.subscribe_prepared(start_position, ring)
+        self.hub.subscribe_prepared(start_position, ring, user)
     }
 }
 
@@ -819,7 +870,7 @@ impl ViewCdcSubscription {
         let Some(sub) = inner.subscribers.get_mut(&self.sub_id) else {
             return Some(Ok(None));
         };
-        if inner.revoked {
+        if inner.revoked || sub.revoked {
             return Some(Err(rights_changed(&self.view_name)));
         }
         if let Some(item) = sub.queue.pop_front() {
@@ -1834,11 +1885,14 @@ impl MaterializedView {
         let out = self.output_snapshot.read().unwrap();
         self.live(&out)?;
         let pos = self.progress.lock().unwrap().applied_commit_ts;
-        Ok(enrollment.subscribe(pos, ring))
+        Ok(enrollment.subscribe(pos, ring, None))
     }
 
+    /// With a `user`, [`ViewCdcHub::revoke_user`] ends the subscription. The caller has to check the
+    /// rights of the user, also after this returns.
     pub(crate) fn open_cdc_subscription_with_snapshot(
         &self,
+        user: Option<UserId>,
     ) -> Result<(ViewCdcSubscription, SpineSnapshot)> {
         self.check_live()?;
         let ring = self.cdc_hub.prepare_subscriber_ring()?;
@@ -1851,7 +1905,7 @@ impl MaterializedView {
         let snap_guard = self.output_snapshot.read().unwrap();
         let snap = self.live(&snap_guard)?.clone();
         let pos = self.progress.lock().unwrap().applied_commit_ts;
-        let sub = enrollment.subscribe(pos, ring);
+        let sub = enrollment.subscribe(pos, ring, user);
         Ok((sub, snap))
     }
 

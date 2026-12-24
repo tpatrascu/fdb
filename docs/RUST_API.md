@@ -29,7 +29,7 @@ The crate root [lib.rs](../src/lib.rs) re-exports the engine surface by function
 | Arrow scans & predicates | `ArrowPaxBatch`, `PaxRangeCursor`, `PaxScanConfig`, `ColumnPredicate`, `NumericAggSummary`, `aggregate_i64_batches`, `aggregate_f64_batches`, `DEFAULT_CURSOR_CHUNK_LEAVES`, `DEFAULT_TARGET_BATCH_SIZE` | [exec/mod.rs](../src/exec/mod.rs) |
 | Vectorized pipelines & spill | `ExecBatch`, `ExecBatchCoalescer`, `ExecContext`, `ExecutionConfig`, `ExecutionStats`, `AtomicExecutionStats`, `Pipeline`, `PipelineBatchIter`, `PipelineSource`, `VectorizedOp`, `PipelineSink`, `BoxedSource`, `BoxedOp`, `BoxedSink`, `execute_pipeline`, `execute_pipelines`, `VecExpr`, `ColumnarValue`, `MemoryManager`, `MemoryReservation`, `SpillManager`, `MergeCursor`, `MergeMode`, `DEFAULT_MEMORY_LIMIT_BYTES`, `DEFAULT_SPILL_TRIGGER_RATIO`, `DEFAULT_SPINE_MEM_BUDGET_BYTES`, `MAX_WORKER_THREADS` | [exec/mod.rs](../src/exec/mod.rs), [batch.rs](../src/exec/batch.rs), [pipeline/mod.rs](../src/exec/pipeline/mod.rs), [spill/mod.rs](../src/exec/spill/mod.rs) |
 | Execution telemetry | `RecursionProgress`, `ExecutionProgress`, `RecursiveTelemetry`, `RecursionTermination`, `StageTelemetry`, `StageKey`, `AnalyzeTelemetry` | [exec/telemetry.rs](../src/exec/telemetry.rs) |
-| SQL engine | `SqlSession`, `SqlResult`, `SqlBatchStream`, `PreparedStatement`, `ColumnMeta`, `CancelToken`, `ReadOnlyGuard` | [sql/mod.rs](../src/sql/mod.rs), [executor.rs](../src/sql/executor.rs), [planner.rs](../src/sql/planner.rs), [sql/types.rs](../src/sql/types.rs) |
+| SQL engine | `SqlSession`, `SqlResult`, `SqlBatchStream`, `PreparedStatement`, `ColumnMeta`, `CancelToken`, `ReadOnlyGuard`, `StatementKind`, `ViewReader`, `ViewRows`, `ViewChange` | [sql/mod.rs](../src/sql/mod.rs), [executor.rs](../src/sql/executor.rs), [planner.rs](../src/sql/planner.rs), [sql/types.rs](../src/sql/types.rs) |
 | Logical CDC | `CdcConfig`, `CdcCaptureMode`, `CdcRecordingScope`, `CdcRetentionOverride`, `CdcEffectiveRetention`, `CdcLog`, `CdcReader`, `CdcBatch`, `CdcEntry`, `CdcDdlEvent`, `CdcSlot`, `CdcViewSnapshot`, `CdcStats`, `ViewCdcStats`, `CdcDegradation`, `DEFAULT_CDC_SEGMENT_SIZE_BYTES`, `DEFAULT_CDC_MAX_RETENTION_BYTES`, `DEFAULT_CDC_WAL_CHUNK_ROWS`, `DEFAULT_CDC_WAL_CHUNK_BYTES`, `MIN_CDC_WAL_CHUNK_BYTES`, `DEFAULT_CDC_MAX_TXN_DELTA_ROWS`, `DEFAULT_CDC_MAX_TXN_DELTA_BYTES`, `MAX_FRAME_PAYLOAD_LEN` | [cdc/mod.rs](../src/cdc/mod.rs), [cdc/log.rs](../src/cdc/log.rs), [cdc/reader.rs](../src/cdc/reader.rs) |
 | Z-set ingestion | `IngestTarget`, `IngestDelta`, `IngestCounts`, `IngestConfig`, `RowConflict`, `ConflictKind`, `IngestStream`, `IngestPosition`, `IngestStreamInfo`, `PushOutcome` | [ingest/mod.rs](../src/ingest/mod.rs) |
 | Copies of other databases | `Subscription`, `StepOutcome`, `SubscriptionWorker`, `SubscriptionStatus`, `SubscriptionActivity`, `SubscriptionOptions`, `ReplicationScope`, `SubscriptionEntry`, `SubscriptionState`, `OnDrop`, `AbandonedSlot`, `ReplicationSource`, `DatabaseSource`, `SnapshotEvent`, `SourceEvent`, `SourceIdentity`, `SourceSlotState`, `RestrictedScope`, `SlotRights` | [ingest/subscriber.rs](../src/ingest/subscriber.rs), [ingest/source.rs](../src/ingest/source.rs), [rights/scope.rs](../src/rights/scope.rs) |
@@ -856,10 +856,12 @@ See [EXECUTION.md](EXECUTION.md) for the full push-pipeline lifecycle and spill 
 | `set_user` | `(&mut self, user: Option<&str>) -> Result<()>` | Run the following calls with the rights of a user, or without limits for `None`. See [below](#sessions-with-a-user). |
 | `user` | `(&self) -> Option<&str>` | The user that calls run as. |
 | `set_cancel_token` | `(&mut self, token: Option<CancelToken>)` | Lets another thread [cancel](#cancel-a-statement) the following calls. |
+| `set_allowed` | `(&mut self, kinds: &[StatementKind])` | Allows only these [kinds of statements](#allow-only-some-statements) from now on. |
 | `last_original_error` | `(&self) -> Option<Arc<Error>>` | The full error behind the last one that a call or stream with a user returned. |
 | `ingest_target` | `(&self, relation: &str) -> Result<IngestTarget>` | Like `Database::ingest_target`, but with a user only for [what it reads](#z-sets-of-a-user). |
 | `apply_zset` | `(&mut self, delta: &[IngestDelta]) -> Result<IngestCounts>` | Like `OwnedTransaction::apply_zset`, in the open transaction or in one of its own. With a user, checks every row. |
 | `check_zset` | `(&mut self, delta: &[IngestDelta]) -> Result<IngestCounts>` | The counts or the error of `apply_zset`, without writing. |
+| `open_view_cdc_reader_with_snapshot` | `(&self, view: &str) -> Result<(ViewReader, ViewRows)>` | The rows of a materialized view and all later changes, with a user only as long as it [reads the same as the creator](#follow-a-view-with-the-rights-of-a-user). |
 | `set_setting` | `(&mut self, name: &str, value: Value) -> Result<()>` | Validate and set a session-scoped setting (`max_recursion_rounds`, `max_recursion_rows`, `random_seed`, `recursive_lazy_build_threshold`, `statement_memory_limit_bytes`, `worker_threads`). |
 | `setting` | `(&self, name: &str) -> Result<Value>` | Read the current typed `Value` of a session setting (including active `SET LOCAL` transaction overrides). |
 | `settings` | `(&self) -> &SessionSettings` | Borrow the full `SessionSettings` state for this session. |
@@ -892,11 +894,60 @@ session.set_user(None)?;
 - **The user belongs to each call, not to the transaction.** A host can begin a transaction, let a user read and write in it and commit it afterwards. The user also sees what the host changed in it, as far as its rights go.
 - **An unknown user** fails with `UserNotFound` and the session keeps its user. If the user is dropped later, every further call fails, also after a new user got the same name.
 - **A change of rights applies to the next call.** Statements that a user prepared before and open streams then fail with `RightsChanged`. This also happens if the rights of another user changed. A prepared statement only runs for whoever prepared it.
+- **An app can follow a materialized view,** see [below](#follow-a-view-with-the-rights-of-a-user).
 - **A user can create tables and views.** `CdcReader`s, slots and `MaterializedView` handles of such a view fail with `RightsChanged` once its creator lost a right that it was built with. Prepared statements and streams of the host that use an ordinary view of a user fail after any change of rights.
 - **An app can end a transaction.** `COMMIT` and `ROLLBACK` of a user also end one that the host has begun. Check `in_transaction` after each call if yours must stay open, or do not pass such statements on.
 - **Batches contain nothing else.** The buffers of a batch from a stream of a user hold only the values of its rows, so they can be written into shared memory or sent as Arrow IPC. Batches of the host can share buffers with rows that a filter has removed. `ExecBatch::detached` makes such a copy of any batch.
 - **Only SQL and Z-sets are restricted.** Never let the app reach the `SqlSession` or the `Database` itself, see [What an app may reach](#what-an-app-may-reach).
 - **Time is not hidden.** How long a statement takes can depend on hidden rows.
+
+#### Allow only some statements
+
+`SqlSession::set_allowed` limits a session, with or without a user, to some kinds of statements. A host can pass on queries and writes of an app, for example, and create its views itself:
+
+```rust
+session.set_allowed(&[StatementKind::Query, StatementKind::Write, StatementKind::Show]);
+```
+
+| `StatementKind` | Statements |
+| --- | --- |
+| `Query` | `SELECT`, `VALUES`, also `open_view_cdc_reader_with_snapshot` |
+| `Write` | `INSERT`, `UPDATE`, `DELETE`, `MERGE`, `TRUNCATE`, also `apply_zset` and `check_zset` |
+| `Transaction` | `BEGIN`, `COMMIT`, `ROLLBACK` |
+| `Show` | `SHOW`, `DESCRIBE` |
+| `Schema` | `CREATE`, `ALTER TABLE` and `DROP` for tables, views, indexes and triggers, also `CREATE TABLE ... AS` and `SELECT ... INTO` |
+| `Admin` | `SET`, `RESET`, `GRANT`, `REVOKE`, `CREATE USER`, `DROP USER`, everything that configures the CDC log or the life of a view, `VACUUM`, `CHECKPOINT` |
+
+- **`EXPLAIN` has the kind of the statement that it explains.** `PreparedStatement::kind` returns the kind.
+- **Everything else fails with `StatementNotAllowed`** before a name in it is looked up. An open transaction goes on.
+- **`execute_batch` runs the statements before the refused one,** because each is checked when its turn comes. Those after it do not run.
+- **The set counts when a statement starts.** A statement that was prepared earlier is checked again. A stream or a reader that is already open goes on.
+- **It does not replace rights.** `Query` allows every query, and a `SELECT` of the host reads everything.
+
+#### Follow a view with the rights of a user
+
+`SqlSession::open_view_cdc_reader_with_snapshot` returns the rows of a materialized view at one commit and a reader for the changes of all later ones. Several apps with the same rights can share one view:
+
+```rust
+let (mut reader, mut rows) = session.open_view_cdc_reader_with_snapshot("open_tasks")?;
+while let Some(batch) = rows.next_batch()? {
+    show(batch); // Rows with weights
+}
+while let Some(mut change) = reader.next_batch_blocking(None)? {
+    while let Some(batch) = change.rows.next_batch()? {
+        update(change.commit_ts, batch);
+    }
+}
+```
+
+- **A user may follow a view that would have the same contents if it had created the view.** It needs a `SELECT` right to each table and view that the view names, with the same columns and the same text of the condition as the creator. A relation that the creator owns counts like one without limits. If it reads more, less or something else, there is no such view for it (`TableNotFound`).
+- **A right to the view itself does not help.** Then the error is `AccessDenied` instead. A right with a condition cannot be applied to changes that were computed for somebody else.
+- **A view of the host is always refused.** Create a view that apps follow in a session with one of the users.
+- **Once `GRANT`, `REVOKE` or `DROP USER` has returned, nothing arrives that the user may not read anymore.** The reader, also one that waits, and all rows that were not read yet fail with `RightsChanged`. Other readers go on. If the rights of the creator change, the view is dropped and all of its readers fail.
+- **A reader that is too slow** fails with `CdcSlotExpired`, and a reader of an evicted [in-memory view](SQL.md#in-memory-views) with `ViewEvicted`. For a user, both leave out the commits, and an eviction does not name another view. After any error, open a new reader.
+- **`next_batch_blocking` returns `None`** after its timeout or if the view was dropped.
+- **Batches contain nothing else,** like those of a stream. Without a user, they are not copied.
+- **The reader does not need the session.** It keeps the database open and the view from expiring. The [token](#cancel-a-statement) and the [allowed kinds](#allow-only-some-statements) of the session only count while it is opened.
 
 #### A host with two users
 
@@ -1020,8 +1071,8 @@ Every method that takes SQL, a name or an ID either checks the user of its sessi
 
 | With the rights of the user | Only for the host |
 | --- | --- |
-| `SqlSession`: `execute`, `execute_params`, `execute_batch`, `prepare`, all `execute_prepared*` and `execute_stream*` | `SqlSession`: `set_user`, `db`, `set_setting`, `setting`, `settings`, `last_exec_stats`, `last_original_error` |
-| `SqlSession`: `ingest_target`, `apply_zset`, `check_zset` | `SqlBatchStream`: `stats` and `progress`, whose counters include hidden rows |
+| `SqlSession`: `execute`, `execute_params`, `execute_batch`, `prepare`, all `execute_prepared*` and `execute_stream*` | `SqlSession`: `set_user`, `set_allowed`, `db`, `set_setting`, `setting`, `settings`, `last_exec_stats`, `last_original_error` |
+| `SqlSession`: `ingest_target`, `apply_zset`, `check_zset`, `open_view_cdc_reader_with_snapshot` | `SqlBatchStream`: `stats` and `progress`, whose counters include hidden rows |
 | `DatabaseSource::with_user`, [as a source of copies](#copies-with-the-rights-of-a-user-rightsscopers) | `DatabaseSource::new` |
 | | All of `Database`, also `get_view`, `ingest_target`, CDC readers and slots. `restrict_scope` and `slot_rights` check a user that the host names. |
 | | All of `OwnedTransaction`, `Transaction`, `IngestStream`, `Subscription` and `MaterializedView` |

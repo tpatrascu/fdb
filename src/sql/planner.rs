@@ -33,8 +33,8 @@ use crate::sql::binder::{
     AggKind, BoundAlterDatabaseCdc, BoundConflictTarget, BoundDelete, BoundInsert,
     BoundInsertSource, BoundMerge, BoundOnConflict, BoundQuery, BoundRelation,
     BoundRetentionAction, BoundReturning, BoundStatement, BoundTableIndexSpec, BoundTriggerInput,
-    BoundUpdate, BoundViewRoute, BoundViewWrite, CteId, ExplainMode, JoinKind, TriggerStamp,
-    ViewCheck,
+    BoundUpdate, BoundViewRoute, BoundViewWrite, CteId, ExplainMode, JoinKind, StatementKind,
+    TriggerStamp, ViewCheck,
 };
 use crate::sql::expr::{BinaryOp, BoundExpr, combine_conjuncts, split_conjuncts};
 use crate::sql::ir::lower::lower_query;
@@ -80,9 +80,15 @@ pub struct PreparedStatement {
     /// which runs with the rights of this user. Materialized views are not included: they are
     /// dropped if rights that they depend on change.
     pub(crate) creators: Option<u64>,
+    pub(crate) kind: StatementKind,
 }
 
 impl PreparedStatement {
+    /// What the statement does. `EXPLAIN` has the kind of the statement that it explains.
+    pub fn kind(&self) -> StatementKind {
+        self.kind
+    }
+
     /// Whether the definition of an ordinary view is part of the statement.
     pub(crate) fn reads_ordinary_views(&self) -> bool {
         !self.ordinary_stamps.is_empty()
@@ -479,6 +485,7 @@ pub(crate) fn plan_statement_with_mode(
     stmt: BoundStatement,
     optimize_enabled: bool,
 ) -> Result<PreparedStatement> {
+    let kind = stmt.kind();
     let mut ordinary_stamps = Vec::new();
     let mut direct_tables = Vec::new();
     if let BoundStatement::CreateView { sources, entry, .. } = &stmt {
@@ -523,6 +530,7 @@ pub(crate) fn plan_statement_with_mode(
         database: None,
         rights: None,
         creators: None,
+        kind,
         session_id: None,
         temp_schema_stamps: vec![],
         temp_index_stamps: vec![],

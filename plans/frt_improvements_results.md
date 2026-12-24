@@ -4,7 +4,7 @@
 - **Specification** — [Improvements for FRT](../specs/frt_improvements.md)
 - **Plan** — [Phases F1–F12](frt_improvements_plan.md)
 
-**Current status.** F1 to F5 are implemented. F5 is not committed. Decisions D3 to D5 wait for confirmation, and D2 is implemented as proposed.
+**Current status.** F1 to F6 are implemented. F6 is not committed. Decisions D4 and D5 wait for confirmation, and D2 and D3 are implemented as proposed.
 
 ## 1. Progress
 
@@ -14,8 +14,8 @@
 | F2 — Failing views | FI-1 | Done | `a5a2b7c`, `b3ff810` | [6](#6-f2--failing-views) |
 | F3 — `LIMIT` views, merging | FI-9, FI-10 | Done | `4a1a9c1` | [7](#7-f3--limit-views-and-merging) |
 | F4 — Time limit for views | FI-2 | Done | `791ab95` | [8](#8-f4--time-limit-for-views) |
-| F5 — Cancelling statements | FI-3 | Done | Not committed | [9](#9-f5--cancelling-statements) |
-| F6 — Kinds of statements, readers of a user | FI-5, FI-4 | Not started | | |
+| F5 — Cancelling statements | FI-3 | Done | `e4b1a3a` | [9](#9-f5--cancelling-statements) |
+| F6 — Kinds of statements, readers of a user | FI-5, FI-4 | Done | Not committed | [10](#10-f6--kinds-of-statements-readers-of-a-user) |
 | F7 — Memory per user | FI-6 | Not started | | |
 | F8 — Checkpoint and `VACUUM` in steps | FI-11 | Not started | | |
 | F9 — `CREATE INDEX` without blocking | FI-11 | Not started | | |
@@ -33,7 +33,7 @@ They are explained in [section 2 of the plan](frt_improvements_plan.md#2-decisio
 | --- | --- | --- |
 | D1 | All errors of a step evict an in-memory view, except those on a list | Implemented in F2 |
 | D2 | The time limit applies to `REFRESH SYNC` only, once for all attempts of a commit | Implemented in F4 as proposed, not confirmed |
-| D3 | A sixth kind of statement, `Admin` | Proposed |
+| D3 | A sixth kind of statement, `Admin` | Implemented in F6 as proposed, not confirmed |
 | D4 | `VACUUM` frees empty pages of user tables | Proposed |
 | D5 | Writers maintain an index while it is being built | Proposed |
 | D6 | The other two threads that poll are changed too | Implemented in F1, with a third one |
@@ -47,8 +47,8 @@ The targets are from the specification. "Before" is what it measured at `7017bb2
 | FI-1 | The commit succeeds for each kind of expression error | Fails | Succeeds in 22 cases, on both paths if the query is linear |
 | FI-2 | Commit of 200 rows ends within the limit plus 10 ms | 1.2 s, no limit | 54 ms with a limit of 50 ms |
 | FI-3 | Every statement ends within 50 ms after `cancel()` | Creating a view: 132 s | At most 31 ms for tables of 20,000 rows, creating a view: 21 ms. Longer on a busy disk, or after more rows ([9](#9-f5--cancelling-statements)) |
-| FI-4 | Nothing is delivered to an app after its rights were revoked | Delivery goes on | |
-| FI-5 | Each kind of statement is tested against each set | No such setting | |
+| FI-4 | Nothing is delivered to an app after its rights were revoked | Delivery goes on | Its reader ends, those of other apps go on |
+| FI-5 | Each kind of statement is tested against each set | No such setting | 6 kinds with all 64 sets, as text, prepared, in a batch and as a stream |
 | FI-6 | 100 small views of one user fit into 64 MiB | 4 views with default settings | |
 | FI-7 | A full database is usable again after deleting rows | No limit | |
 | FI-8 | Files `0600`, directories `0700` | `664`, `775` | `600`, `700` |
@@ -557,3 +557,92 @@ Nothing in F5 aims at creating it faster. The 132 s come from the measurements f
 - **New loops over rows, pages or batches need `stop::check()?`,** and work that must be finished needs `stop::shield()`.
 - **A new kind of statement** does not compile in `cancel_tests.rs` until it is listed there, and then needs an example.
 - **F8 and F9:** `CHECKPOINT`, `VACUUM` and `CREATE INDEX` already look at the token per page or batch. Their new steps have to keep that. The timing test copies gigabytes of files, so it runs `sync` before the large views.
+
+## 10. F6 — Kinds of statements, readers of a user
+
+### Where it is
+
+| Step | Code |
+| --- | --- |
+| Kinds, `BoundStatement::kind` and the check of the syntax | [`sql/binder/kind.rs`](../src/sql/binder/kind.rs), called in [`preprocess.rs`](../src/sql/binder/preprocess.rs) |
+| `set_allowed`, the check after binding and before running | [`sql/mod.rs`](../src/sql/mod.rs). `PreparedStatement::kind` in [`planner.rs`](../src/sql/planner.rs) |
+| Equal hashes for equal contents | `view_creator`, `reads_like` and `SameReads` in [`rights/creator.rs`](../src/rights/creator.rs) |
+| `open_view_cdc_reader_with_snapshot`, `ViewReader`, `ViewRows` | [`sql/view_reader.rs`](../src/sql/view_reader.rs) |
+| Ending the readers of one user | `revoke_views` in [`db/revocation.rs`](../src/db/revocation.rs), `revoke_user` in [`dbsp/view.rs`](../src/dbsp/view.rs) |
+| What a user learns about an eviction | `Call::ViewReader` in [`rights/errors.rs`](../src/rights/errors.rs) |
+| Tests | [`statement_kind_tests.rs`](../tests/statement_kind_tests.rs), [`permission_reader_tests.rs`](../tests/permission_reader_tests.rs), `compare_readers` in [`permission_comparison_tests.rs`](../tests/permission_comparison_tests.rs), `no_view_reader_gets_a_row_after_its_right_was_revoked` in [`concurrency_tests.rs`](../tests/concurrency_tests.rs), races while opening in [`db/tests/rights.rs`](../src/db/tests/rights.rs) |
+| Documentation | [Allow only some statements](../docs/RUST_API.md#allow-only-some-statements), [Follow a view with the rights of a user](../docs/RUST_API.md#follow-a-view-with-the-rights-of-a-user) |
+
+### Differences from the plan
+
+- **The rights are checked after subscribing, without the lock of `change_rights`.** Subscribing can wait for a commit, and a change of rights would then wait too. The new rights are in effect before `revoke_views` looks for readers, so it either finds the new reader, or the reader fails its own check.
+- **Every call checks the rights again,** after reading and before returning. The plan only ends the subscription. But a host can read the rows of a snapshot or a change much later, and they do not come from the subscription.
+- **The reader has types of its own,** `ViewReader` and `ViewRows`. `CdcReader` and `SpineSnapshot` give access to more than a user may have.
+- **Opening a reader needs the kind `Query`.** The plan does not say it. Without this, a session that allows nothing could still read views.
+- **A refused statement has its own error,** `StatementNotAllowed`. `AccessDenied` says "a user cannot run", but the host can also limit a session without a user.
+- **`TRUNCATE` is a `Write`,** and everything that configures the CDC log or the life of a view is `Admin`. The specification does not name them.
+- **A reader that is too slow** learns it, without the commits. Before, users got `Withheld` for this and could not know that they have to start again.
+
+### Measurements
+
+Nothing in F6 aims at speed. `live-view-bench views` checks that commits did not become slower, `e4b1a3a` and F6 in turns, two runs each. Release build with LTO off, median in ms:
+
+| Case | `e4b1a3a` | F6 |
+| --- | --- | --- |
+| 1 view, all rows match | 0.028, 0.044 | 0.034, 0.028 |
+| 10 views, all rows match | 0.115, 0.135 | 0.109, 0.120 |
+| 100 views, all rows match | 0.905, 1.240 | 1.191, 1.193 |
+| 100 views, 200 rows each | 0.413, 0.474 | 0.408, 0.558 |
+| 100 views, no row matches | 0.409, 0.524 | 0.491, 0.494 |
+
+The two versions do not differ more than two runs of the same one. The specification did not measure these cases at `7017bb2` for FI-4 and FI-5. What a reader itself costs was not measured.
+
+### Checks
+
+| Check | Result |
+| --- | --- |
+| `cargo fmt --all -- --check`, `cargo clippy --locked --all-targets` | Clean |
+| All test binaries of `cargo test --locked --all-targets`, five at a time | 1,689 passed, 9 ignored |
+| `cargo test --locked --release --test concurrency_tests`, LTO off | 32 passed |
+| `permission_comparison_tests`, release, seeds from 1000, 10,000 statements | 2,139 followed changes, no difference. One of four tests failed, see below |
+| The same, writes only, seeds from 2000, 6,000 pairs | Passed, 1,402 pairs with changes |
+
+- **`a_user_cannot_tell_them_apart_with_writes_either` fails with the seeds from 1000,** because only 367 of 2,000 writes change something, and it demands 400. It found no difference. `e4b1a3a` gives the same numbers.
+- **In the first full run, `a_snapshot_and_large_commits_of_a_database_arrive_complete` failed.** See the remaining risks. It passed in the last one.
+
+**Protections removed.** Each was switched off in a separate copy:
+
+| Removed | Test that failed |
+| --- | --- |
+| Check of the syntax, for the statements of `sqlparser` and for the others | `every_statement_has_its_kind`, for each of the two |
+| Check when a prepared statement runs, and when a stream starts | `a_session_runs_only_what_its_set_allows`, for each of the two |
+| Check for Z-sets, and for view readers | `deltas_are_writes_and_view_readers_are_queries`, for each of the two |
+| Every call checks the rights | `nothing_arrives_after_a_right_was_revoked_between_two_calls` and three others |
+| `revoke_views` ends the readers | `a_waiting_reader_ends_with_its_right_and_no_other` and two others |
+| An ended reader stays ended | `two_apps_follow_one_view_until_one_loses_its_right` and three others |
+| Ending a reader frees its queue | `a_revoked_reader_holds_no_changes` |
+| Check after subscribing | `a_reader_that_is_being_opened_fails_if_its_rights_change` |
+| Equal hashes for an owner and a user without limits | `an_owner_and_a_user_without_limits_read_the_same` |
+| Views of the host are refused | `a_view_opens_only_for_a_user_who_reads_the_same` |
+| Rows fail if the view was revoked, and stay failed | `two_apps_follow_one_view_until_one_loses_its_right`, for each of the two |
+| An eviction does not name another view | `a_reader_learns_that_its_view_was_evicted_but_not_why_one_below_was` |
+
+**No test noticed four of them:**
+
+- **The check after binding.** The check of the syntax has refused the same statements before. The second one is for statements that are added later.
+- **The user needs a right to every source.** Its hash differs anyway without one, because the creator had them all.
+- **Copying the batches.** The buffers of such a view contained nothing hidden in the test, because its rows are filtered before they are stored. The copy protects against changes in how views store rows.
+- **Checking after reading instead of before.** The difference only matters if the right goes while a call is running.
+
+### Remaining risks
+
+- **Equal contents are recognized by the text of the condition.** `space = 1` and `1 = space` are different. Such an app needs a view of its own.
+- **An app with a view of its own can end it for others.** If its rights change or it is removed, the view is dropped and all readers fail. [Operations](../docs/OPERATIONS.md#run-the-sql-of-several-apps) recommends a user for shared views.
+- **The time of a commit shows.** `ViewChange::commit_ts` counts the commits of everybody, as for all other changes that users get.
+- **`a_snapshot_and_large_commits_of_a_database_arrive_complete` can fail on a busy computer.** It reads a view slot without waiting for the thread that writes it. With 16 tests at a time, it failed 6 of 80 times at `e4b1a3a` and 8 of 80 with F6. It was not changed.
+
+### For the next phases
+
+- **A new kind of statement** does not compile until `BoundStatement::kind` has it. It also belongs in `ast_kind` or `command_kind`, if it looks up a name, and in the list of `statement_kind_tests.rs`.
+- **F7:** the queue of a reader is still charged to the view, and reading its rows to the memory of the database, not to the user.
+- **The materialized views of users are dropped once** when a database from before F6 is opened, if their creator reads a source without limits by a grant. The hash of such a right has changed. Policy allows this, and the format stays V1.

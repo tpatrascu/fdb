@@ -8,7 +8,7 @@ use std::sync::{
     atomic::{AtomicU32, Ordering},
 };
 
-use super::binder::BoundTableIndexSpec;
+use super::binder::{AllowedKinds, BoundTableIndexSpec};
 use crate::btree::{self, TableHandle, TableMorselPlan};
 use crate::db::{Database, backfill_index};
 use crate::error::{Error, Result};
@@ -536,6 +536,9 @@ pub(crate) struct SessionCatalog<'a> {
     /// The user that the statement runs as. Then `temp` is `None`, because the temporary tables of
     /// the host do not exist for users.
     pub caller: Option<Caller<'a>>,
+    /// The kinds of statements that the session may bind. Definitions of views and triggers are not
+    /// statements.
+    pub allowed: AllowedKinds,
 }
 impl Deref for SessionCatalog<'_> {
     type Target = Database;
@@ -551,6 +554,7 @@ impl<'a> SessionCatalog<'a> {
             multiway_join: Default::default(),
             view_boundaries: false,
             caller: None,
+            allowed: AllowedKinds::ALL,
         }
     }
     pub fn table_id(&self, name: &str) -> Result<TableId> {

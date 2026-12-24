@@ -47,7 +47,7 @@ impl Drop for DraftStore {
 }
 
 /// The tables and views that a materialized view names.
-fn view_sources(view: &MaterializedView) -> ViewSources {
+pub(super) fn view_sources(view: &MaterializedView) -> ViewSources {
     ViewSources::new(view.table_bindings(), view.source_view_ids())
 }
 
@@ -336,7 +336,7 @@ impl Database {
         name: &str,
     ) -> Result<(CdcReader, SpineSnapshot)> {
         let (view, one) = self.use_view(name)?;
-        match view.open_cdc_subscription_with_snapshot() {
+        match view.open_cdc_subscription_with_snapshot(None) {
             Ok((sub, snap)) => Ok((CdcReader::from_view_subscription(sub, one), snap)),
             Err(err) => {
                 one.discard();
@@ -557,7 +557,7 @@ impl Database {
                     .views
                     .get_view_by_id(*id)
                     .ok_or_else(|| Error::SqlPlan("stale upstream materialized view".into()))?;
-                let (sub, snap) = match view.open_cdc_subscription_with_snapshot() {
+                let (sub, snap) = match view.open_cdc_subscription_with_snapshot(None) {
                     Ok(pair) => pair,
                     Err(Error::MemoryLimitExceeded { .. }) => {
                         drop((upstream, subscriptions));

@@ -5,9 +5,13 @@
 //! its slots. This runs after the new rights are in effect, so a crash can come before it. Then
 //! [`Database::open`] makes the same comparison before it accepts calls.
 //!
+//! Other users may follow a view that shows them the same as its creator. If their rights change,
+//! only their readers end, see [`crate::sql::ViewReader`].
+//!
 //! An ordinary view contains nothing. It is dropped only with the user that created it.
 
 use super::view_drop::LoggedImage;
+use super::views::view_sources;
 use super::*;
 use crate::ingest::RelationId;
 use crate::rights::{Rights, ViewSources, rights_changed};
@@ -103,7 +107,8 @@ impl Database {
         }
     }
 
-    /// Make materialized views unreadable. Returns them, each before those above it.
+    /// Make materialized views unreadable. Returns them, each before those above it. Of the others,
+    /// end the readers of users who do not read the same as the creator anymore.
     fn revoke_views(&self) -> Vec<Arc<MaterializedView>> {
         let _persist = self.catalog_persist_lock.lock().unwrap();
         let rights = self.rights().current();
@@ -111,14 +116,20 @@ impl Database {
         let mut ids = HashSet::new();
         let mut views = self.views.views_in_order();
         views.retain(|view| {
-            let sources = || ViewSources::new(view.table_bindings(), view.source_view_ids());
+            let sources = || view_sources(view);
             let creator = creators.get(&view.view_id());
             let affected = view.source_view_ids().iter().any(|id| ids.contains(id))
                 || creator.is_some_and(|c| self.differs(&rights, c, &sources()));
             if affected {
                 ids.insert(view.view_id());
+                return true;
             }
-            affected
+            for user in view.cdc_hub.reading_users() {
+                if !creator.is_some_and(|c| rights.reads_like(self, user, &sources(), c)) {
+                    view.cdc_hub.revoke_user(user);
+                }
+            }
+            false
         });
         for view in &views {
             self.cdc.revoke_view(view.view_id(), view.name());

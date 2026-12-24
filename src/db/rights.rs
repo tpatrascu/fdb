@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::ingest::RelationId;
+use crate::page::meta::ViewCreator;
 use crate::rights::{RightsStore, rights_changed};
 use crate::types::UserId;
 
@@ -54,6 +55,12 @@ impl Database {
             Some(view) => view.creator,
             None => catalog.view_creators.get(&id).map(|creator| creator.user),
         }
+    }
+
+    /// Who created a materialized view, with which rights. `None` for one of the host, or if it is
+    /// gone.
+    pub(crate) fn view_creator(&self, id: ViewId) -> Option<ViewCreator> {
+        self.catalog.read().unwrap().view_creators.get(&id).copied()
     }
 
     /// Fail if a revoked right ended this registration of a materialized view.

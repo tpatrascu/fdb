@@ -4,6 +4,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use crate::ingest::RowConflict;
+use crate::sql::binder::StatementKind;
 use crate::types::{IndexId, PageId, TableId, TxnId};
 
 pub type Result<T> = std::result::Result<T, Error>;
@@ -103,6 +104,9 @@ pub enum Error {
     },
     /// An in-memory view could not follow the commit at `at_commit_ts` and gave up its contents, or
     /// did so because a view it reads from could not. It has to be dropped and created again.
+    ///
+    /// A reader of a [user](crate::sql::SqlSession::open_view_cdc_reader_with_snapshot) gets 0 as
+    /// `at_commit_ts`, and `view` as `cause` in either case.
     ViewEvicted {
         view: String,
         at_commit_ts: u64,
@@ -287,6 +291,9 @@ pub enum Error {
         action: String,
         relation: Option<String>,
     },
+    /// The host allows this session only other kinds of statements, see
+    /// [`SqlSession::set_allowed`](crate::sql::SqlSession::set_allowed).
+    StatementNotAllowed(StatementKind),
     /// The named thing, such as a prepared statement, was made with other rights than those that
     /// apply now, or by somebody else. Make it again, which may then be refused.
     RightsChanged(String),
@@ -353,10 +360,17 @@ impl fmt::Display for Error {
                 at_commit_ts,
                 cause,
                 reason,
-            } => write!(
-                f,
-                "in-memory view '{view}' was evicted at commit_ts {at_commit_ts} because view '{cause}' {reason}; drop it and create it again"
-            ),
+            } => {
+                write!(f, "in-memory view '{view}' was evicted ")?;
+                // A user does not learn it.
+                if *at_commit_ts != 0 {
+                    write!(f, "at commit_ts {at_commit_ts} ")?;
+                }
+                write!(
+                    f,
+                    "because view '{cause}' {reason}; drop it and create it again"
+                )
+            }
             Error::SpillLimitExceeded {
                 requested,
                 active,
@@ -381,6 +395,14 @@ impl fmt::Display for Error {
                 f,
                 "corrupt checkpoint of materialized view '{view}' in '{}': {reason}",
                 path.display()
+            ),
+            Error::CdcSlotExpired {
+                slot,
+                requested_ts: 0,
+                min_available_ts: 0,
+            } => write!(
+                f,
+                "the changes for '{slot}' were given up before they were read"
             ),
             Error::CdcSlotExpired {
                 slot,
@@ -625,6 +647,9 @@ impl fmt::Display for Error {
                 action,
                 relation: None,
             } => write!(f, "access denied: a user cannot run {action}"),
+            Error::StatementNotAllowed(kind) => {
+                write!(f, "this session does not allow {} statements", kind.name())
+            }
             Error::RightsChanged(what) => write!(
                 f,
                 "{what} was made with other rights than those that apply now, make it again"

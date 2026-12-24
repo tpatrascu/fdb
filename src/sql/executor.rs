@@ -29,7 +29,7 @@ use crate::exec::{AtomicExecutionStats, ExecutionConfig, ExecutionStats};
 use crate::ingest::RelationId;
 use crate::rights::{Caller, RightsStamp, UserErrors};
 use crate::sql::SqlResult;
-use crate::sql::binder::RelationCatalog;
+use crate::sql::binder::{AllowedKinds, RelationCatalog};
 use crate::sql::binder::{
     BoundAlterDatabaseCdc, BoundCdcDbOption, BoundConflictAction, BoundConflictTarget, BoundMerge,
     BoundMergeAction, BoundOnConflict, BoundRetentionAction, BoundRetentionFieldUpdate,
@@ -519,6 +519,7 @@ fn execute_plan_inner(
         multiway_join: settings.multiway_join(),
         view_boundaries: false,
         caller,
+        allowed: AllowedKinds::ALL,
     };
     *last_stats = ExecutionStats::default();
     if !matches!(plan, PhysicalPlan::RollbackTxn)

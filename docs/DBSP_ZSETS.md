@@ -277,7 +277,7 @@ Key `Database` methods ([`db.rs`](../src/db/mod.rs)):
 - `create_materialized_view(name, sql_query, refresh_mode) -> Result<Arc<MaterializedView>>`
 - `get_view(name) -> Option<Arc<MaterializedView>>`, `list_views() -> Vec<String>`, `drop_view(name) -> Result<bool>`
 - `view_applied_commit_ts(name) -> Result<u64>`, `wait_for_view_commit_ts(name, target_ts, timeout) -> Result<bool>`
-- `open_view_cdc_reader(name) -> Result<CdcReader>`, `open_view_cdc_reader_with_snapshot(name) -> Result<(CdcReader, SpineSnapshot)>` for changes while the process runs
+- `open_view_cdc_reader(name) -> Result<CdcReader>`, `open_view_cdc_reader_with_snapshot(name) -> Result<(CdcReader, SpineSnapshot)>` for changes while the process runs. [`SqlSession`](RUST_API.md#follow-a-view-with-the-rights-of-a-user) has the same for a user
 - `create_view_cdc_slot_with_snapshot(slot, name)` and [others](CDC.md#durable-view-subscriptions) for changes across restarts
 
 ### Accepted and rejected SQL shapes ([`views.rs`](../src/sql/views.rs), [`circuit.rs`](../src/dbsp/circuit/mod.rs))
