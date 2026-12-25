@@ -99,6 +99,7 @@ const STAYS: &[&str] = &[
     "sql/executor.rs",
     "sql/mod.rs",
     "sql/statement/",
+    "sql/statement_plan.rs",
     "sql/stats.rs",
     "sql/temp_store.rs",
     "sql/view_reader.rs",
@@ -125,17 +126,6 @@ const USES: &[(&str, &str)] = &[
     ("exec/spill/memory.rs", "AllocScope thread_alloc_count"),
     ("exec/spill/run_file/fd_pool.rs", "DiskUsage Growth Kind"),
     ("exec/spill/run_file/mod.rs", "DiskUsage Growth Kind"),
-    (
-        "sql/planner.rs",
-        "BoundAlterDatabaseCdc BoundConflictTarget BoundDelete BoundInsert \
-         BoundInsertSource BoundMerge BoundOnConflict BoundRetentionAction \
-         BoundReturning BoundSetValue BoundStatement BoundTableIndexSpec \
-         BoundTriggerInput BoundUpdate BoundViewRoute BoundViewWrite Database \
-         ExplainMode OrdinaryViewEntry RequestedStorage RightsStamp RightsStatement \
-         SessionCatalog TriggerEvent TriggerStamp ViewCheck ViewOptions ViewTrigger \
-         WritePolicies WritePolicy Written explain_dbsp_query reject_ordinary_sources \
-         view_columns",
-    ),
 ];
 
 /// The same in tests.
@@ -218,6 +208,7 @@ const JOINTS: &[(&str, &str)] = &[
     ("exec/pipeline/mod.rs", "IndexNestedLoopJoinOp"),
     ("sql/binder/mod.rs", "statement::*"),
     ("sql/opt/stats.rs", "CatalogStats"),
+    ("sql/planner.rs", "statement_plan::*"),
 ];
 
 /// `impl` blocks of files that stay which the compiler does not allow for a type of another crate.

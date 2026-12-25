@@ -115,9 +115,9 @@ Universal columnar data unit flowing through vectorized push pipelines, spill ru
 
 ### Fast path
 `fdb` has two distinct fast paths in different layers:
-1. **SQL OLTP fast paths** ([src/sql/planner.rs](../src/sql/planner.rs)): `PhysicalPlan::PointGet`, `ValuesInsert`, `PointUpdate`, and `PointDelete` bypass the general push-pipeline executor and call `Transaction::get_projected`, `insert`, `update`, or `delete` directly when a query targets an exact `_row_id` or literal `VALUES` insert.
+1. **SQL OLTP fast paths** ([src/sql/statement_plan.rs](../src/sql/statement_plan.rs)): `PhysicalPlan::PointGet`, `ValuesInsert`, `PointUpdate`, and `PointDelete` bypass the general push-pipeline executor and call `Transaction::get_projected`, `insert`, `update`, or `delete` directly when a query targets an exact `_row_id` or literal `VALUES` insert.
 2. **MVCC all-visible hint-bit fast path** ([src/mvcc/txn.rs](../src/mvcc/txn.rs)): in `TxnManager::build_visibility`, when a `PaxLeaf` has `active_delete_count() == 0`, `max_commit_ts() > 0`, `max_commit_ts() <= snap.all_visible_ts`, and `all_occupied_xmin_hinted()`, visibility copies the occupancy bitmap directly in $O(N/64)$ bitwise word operations instead of checking per-slot transaction statuses.
-- **Code:** [src/sql/planner.rs](../src/sql/planner.rs) (`PhysicalPlan`), [src/mvcc/txn.rs](../src/mvcc/txn.rs) (`TxnManager::build_visibility`)
+- **Code:** [src/sql/statement_plan.rs](../src/sql/statement_plan.rs) (`PhysicalPlan`), [src/mvcc/txn.rs](../src/mvcc/txn.rs) (`TxnManager::build_visibility`)
 - **Docs:** [SQL_INTERNALS.md](SQL_INTERNALS.md), [TRANSACTIONS.md](TRANSACTIONS.md), [ARCHITECTURE.md](ARCHITECTURE.md)
 
 ### First-Updater-Wins
@@ -318,7 +318,7 @@ Ephemeral columnar spill file (`RUN_MAGIC = b"FDBR"`, `RUN_VERSION = 1`) written
 
 ### Schema evolution (`schema_version`)
 Lazy, non-rewriting `ALTER TABLE ADD COLUMN` mechanism tracked by `TableSchema::version` (`u32`) and stamped onto every `PaxLeaf` page header (`PageHeader::schema_version`). Newly initialized leaves store the added columns directly, while older leaves with a lower `schema_version` are read seamlessly by padding missing trailing columns with their column default (or `NULL`); `PreparedStatement::schema_stamps` invalidates cached SQL plans whenever a referenced table's version changes.
-- **Code:** [src/page/pax_leaf.rs](../src/page/pax_leaf.rs), [src/db/mod.rs](../src/db/mod.rs) (`Database::alter_table_add_column`), [src/sql/planner.rs](../src/sql/planner.rs) (`PreparedStatement`)
+- **Code:** [src/page/pax_leaf.rs](../src/page/pax_leaf.rs), [src/db/mod.rs](../src/db/mod.rs) (`Database::alter_table_add_column`), [src/sql/statement_plan.rs](../src/sql/statement_plan.rs) (`PreparedStatement`)
 - **Docs:** [STORAGE_FORMAT.md](STORAGE_FORMAT.md), [SQL.md](SQL.md)
 
 ### Secondary index

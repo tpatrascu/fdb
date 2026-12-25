@@ -1,6 +1,7 @@
 //! Synchronous OLTP-first SQL engine for `fdb` built on `sqlparser`.
 //!
-//! Pipeline: `sqlparser` AST -> [`binder`] -> [`planner`] (OLTP fast paths & vectorized push pipelines)
+//! Pipeline: `sqlparser` AST -> [`binder`] -> [`statement_plan`] (OLTP fast paths) and [`planner`]
+//! (vectorized push pipelines)
 //! -> [`executor`] (direct `OwnedTransaction` & parallel vectorized Arrow PAX pipelines).
 
 pub mod binder;
@@ -11,6 +12,7 @@ pub mod opt;
 pub mod planner;
 pub mod settings;
 mod statement;
+pub mod statement_plan;
 pub(crate) mod stats;
 pub(crate) mod temp_store;
 pub mod types;
@@ -33,8 +35,10 @@ pub use crate::sql::executor::{CancelToken, ReadOnlyGuard, SqlBatchStream};
 use crate::sql::executor::{
     PreparedStamps, execute_session_plan, execute_session_stream, validate_stamps,
 };
-use crate::sql::planner::{NameStamp, PhysicalPlan, PreparedStatement, plan_statement_with_mode};
 pub use crate::sql::settings::{SessionSettings, SettingKey};
+use crate::sql::statement_plan::{
+    NameStamp, PhysicalPlan, PreparedStatement, plan_statement_with_mode,
+};
 use crate::sql::types::{ColumnMeta, format_value};
 pub use crate::sql::view_reader::{ViewChange, ViewReader, ViewRows};
 use crate::types::{UserId, Value};

@@ -17,8 +17,8 @@ use crate::page::meta::TriggerEvent;
 use crate::sql::SqlResult;
 use crate::sql::binder::{BoundReturning, ViewCheck};
 use crate::sql::expr::{eval_expr, eval_predicate};
-use crate::sql::planner::{TriggerInputPlan, TriggerPlan, ViewRoutePlan, ViewWritePlan};
 use crate::sql::settings::SessionSettings;
+use crate::sql::statement_plan::{TriggerInputPlan, TriggerPlan, ViewRoutePlan, ViewWritePlan};
 use crate::sql::types::coerce_value;
 use crate::types::{TableId, TableSchema, Value, row_bytes};
 

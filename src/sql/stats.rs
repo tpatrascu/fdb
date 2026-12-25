@@ -1,15 +1,19 @@
-//! What the optimizer learns about the tables of a database.
+//! What the optimizer and the planner learn about the tables of a database.
 
 use std::sync::Arc;
 
 use crate::db::Database;
+use crate::error::Result;
 use crate::exec::pipeline::scan::index_key_bounds;
 use crate::sql::expr::BoundExpr;
 use crate::sql::opt::stats::{
     ColumnStats, IndexProbe, STATS_SAMPLE_LEAVES, TableStats, TableStatsProvider,
     column_stats_from_sample, estimate_type_bytes,
 };
+use crate::sql::planner::PlanCatalog;
 use crate::sql::temp_store::SessionCatalog;
+use crate::sql::types::ColumnMeta;
+use crate::sql::views::view_columns;
 use crate::types::{IndexDef, RowId, TableId, TableSchema};
 
 /// Share of the key range assumed for a range over statement parameters, whose values are not
@@ -148,6 +152,22 @@ impl TableStatsProvider for SessionCatalog<'_> {
             _ => CLOSED_RANGE_SHARE,
         };
         Some(entries / distinct * share)
+    }
+}
+
+impl PlanCatalog for SessionCatalog<'_> {
+    fn table_schema(&self, id: TableId) -> Result<TableSchema> {
+        self.table_schema(id)
+    }
+
+    fn list_indexes(&self, id: TableId) -> Result<Vec<IndexDef>> {
+        self.list_indexes(id)
+    }
+
+    fn view_columns(&self, name: &str, registration_id: u64) -> Option<Vec<ColumnMeta>> {
+        self.get_view(name)
+            .filter(|v| v.registration_id() == registration_id)
+            .map(|v| view_columns(&v))
     }
 }
 

@@ -4,7 +4,7 @@
 - **Specification** — [A crate for SQL, execution and views without storage](../specs/crates.md)
 - **Plan** — [Phases Q1–Q10](crates_plan.md)
 
-**Current status.** Q1 to Q3 are done. Q4 can begin. C1 to C5 of the specification and P1 to P7 of the plan are determined.
+**Current status.** Q1 to Q4 are done. Q5 can begin. C1 to C5 of the specification and P1 to P7 of the plan are determined.
 
 ## 1. Progress
 
@@ -12,8 +12,8 @@
 | --- | --- | --- | --- | --- |
 | Q1 — Baseline, layers, small things | 1 | Done, two rounds of the baseline are missing | `d093fac` | [5](#5-q1--baseline-layers-small-things) |
 | Q2 — Queries and other statements | 2 | Done | `f66e555` | [6](#6-q2--queries-and-other-statements) |
-| Q3 — Rights and ordinary views in the binder | 2 | Done | This commit | [7](#7-q3--rights-and-ordinary-views-in-the-binder) |
-| Q4 — Planning | 3 | Not started | | |
+| Q3 — Rights and ordinary views in the binder | 2 | Done | `2affbf7` | [7](#7-q3--rights-and-ordinary-views-in-the-binder) |
+| Q4 — Planning | 3 | Done | This commit | [8](#8-q4--planning) |
 | Q5 — Running | 4 | Not started | | |
 | Q6 — Spilling, helper threads, test hooks | 5 | Not started | | |
 | Q7 — Move the files | 6 | Not started | | |
@@ -58,11 +58,11 @@ Files that move and still name something that stays, as counted by `layer_tests.
 
 | | Start | Q1 | Q2 | Q3 | Q4 | Q5 | Q6 |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| Files, without the probes of `profile.rs` | 53 | 16 | 12 | | | | 0 |
-| Names in these files | 168 | 101 | 58 | | | | 0 |
-| Files whose tests do | 15 | 10 | 10 | | | | 0 |
-| Files that use the probes, with tests | 38 | 38 | 38 | | | | 0 |
-| Files that stay with an `impl` that must not | 4 | 3 | 0 | | | | 0 |
+| Files, without the probes of `profile.rs` | 53 | 16 | 12 | 10 | 9 | | 0 |
+| Names in these files | 168 | 101 | 58 | 53 | 19 | | 0 |
+| Files whose tests do | 15 | 10 | 10 | 10 | 10 | | 0 |
+| Files that use the probes, with tests | 38 | 38 | 38 | 38 | 38 | | 0 |
+| Files that stay with an `impl` that must not | 4 | 3 | 0 | 0 | 0 | | 0 |
 
 "Start" is the test of Q1 on the code of `5025b4a`. The plan says 36 files, because the script for it did not follow `use super::*` and `pub use`.
 
@@ -306,3 +306,41 @@ Each was switched off in a copy, and at least one test failed:
 ### Review
 
 `/security-review` could not start, since the repository has no `origin/HEAD`. Instead, the author of the change read the whole difference once more and found nothing. The function that binds a definition is the same except for names, and the errors are converted in the same order. **Nobody else has reviewed it.** `git remote set-head origin main` would make the command work. It then compares everything since `origin/main`, not only Q3.
+
+## 8. Q4 — Planning
+
+The planner of queries knows no database anymore. Nothing changes for a user of fdb, and every plan is the same as before.
+
+### Where it is
+
+| Step | Code |
+| --- | --- |
+| From a bound query to a `PipelinePlan`: `plan_query`, `PlanCatalog`, `PlanStamps`, `PhysicalLowerer` | [`sql/planner.rs`](../src/sql/planner.rs), 3,066 lines with tests |
+| Statements, `PreparedStatement`, `PhysicalPlan`, `PointGet`, plans of `UPDATE` and `DELETE`, `EXPLAIN` | [`sql/statement_plan.rs`](../src/sql/statement_plan.rs), 2,076 lines |
+| `PlanCatalog` for a session of fdb | [`sql/stats.rs`](../src/sql/stats.rs) |
+
+The old paths are still valid, for example `fdb::sql::planner::PhysicalPlan`.
+
+### Differences from the plan
+
+- **All three methods of `PlanCatalog` are used, not two.** A scan of a materialized view asks for its columns. The plan had missed that.
+- **`plan_query` has two halves,** `optimize_query` and `OptimizedQuery::plan`. A plain `SELECT` needs the graph in between, because reading one row by its key never becomes a pipeline. `EXPLAIN LOGICAL` needs only the first half. Everything else that contains a query calls `plan_query`: `INSERT ... SELECT`, `CREATE TABLE AS`, `MERGE`, `UPDATE` and `DELETE` with a join, and triggers. Before, each had its own copy of these steps.
+- **`plan_query` also returns the tables and views that it depends on,** not only the indexes. They have to be collected before the optimizer removes a table, so the caller could not do it. `PlanStamps` replaces three lists that every function passed on.
+
+### Exceptions left
+
+None in `sql`, after 34 names in `planner.rs`. Its only connection to `statement_plan.rs` is `pub use`, for the old paths.
+
+### Checks
+
+| Check | Result |
+| --- | --- |
+| `cargo fmt --all -- --check`, `cargo clippy --locked --all-targets` | Clean |
+| All 61 test programs, debug build | 1,771 passed, 0 failed, 10 ignored |
+| Names of the tests against Q3 | None is lost. Three are new, all in `planner.rs` |
+| Plans of 372 tests against `5025b4a`, about 64,000 | The same |
+| Planning in `rights-bench` | Not measured, benchmarks were skipped for this phase |
+
+- **How the plans were compared.** Copies of both versions wrote down every plan they made: the text of `EXPLAIN`, the tables, views and indexes that it depends on, and the names and types of the columns. Then 18 test programs ran with both, among them the three that the plan names.
+- **What was not the same.** Registrations of views get other numbers in every run. Three tests in `size_limit.rs` repeat the same statements until the disk is full, so their number varies. Threads without a name choose random ranges.
+- **The planner without a database.** The new tests plan queries with a catalog that has no database, statistics or indexes. They also check that a plan still depends on a table that the optimizer removed, and that a view that was created again is refused.

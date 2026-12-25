@@ -36,8 +36,8 @@ use crate::sql::binder::{
     BoundReturning, BoundSetValue, MergeWhen,
 };
 use crate::sql::expr::{BoundExpr, eval_expr, eval_predicate};
-use crate::sql::planner::PhysicalPlan;
 use crate::sql::settings::{SessionExecSettings, SessionSettings, SettingKey};
+use crate::sql::statement_plan::PhysicalPlan;
 use crate::sql::types::{ColumnMeta, coerce_value, format_value, row_id_comparison_pivot};
 use crate::sql::views::{create_dbsp_materialized_view, view_columns};
 use crate::types::{ColumnDef, DataType, IndexId, RowId, TableId, TableSchema, Value, ViewId};
@@ -2363,7 +2363,7 @@ fn create_permanent_table(
 pub struct PreparedStamps {
     /// The user and the version of the rights.
     pub(crate) rights: Option<RightsStamp>,
-    /// See [`PreparedStatement::creators`](crate::sql::planner::PreparedStatement).
+    /// See [`PreparedStatement::creators`](crate::sql::statement_plan::PreparedStatement).
     pub(crate) creators: Option<u64>,
     schema: Vec<(TableId, u32)>,
     views: Vec<(String, u64)>,

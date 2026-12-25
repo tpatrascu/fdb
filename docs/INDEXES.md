@@ -101,7 +101,7 @@ Example output from `SHOW INDEXES` on the schema above:
 - **Refused meanwhile:** `DROP TABLE`, `ALTER TABLE`, and a second index with the same name fail with `Error::IndexBeingBuilt`. `TRUNCATE` deletes the rows one by one, as if a view read the table. `DROP INDEX` does not find the new index yet.
 - **`DROP INDEX` needs a quiesced database:** `Database::drop_index` acquires `checkpoint_gate.write()`, `commit_ddl_gate.write()`, and `catalog_persist_lock`, and fails with `Error::TransactionsActive` if `txn_mgr.has_active_txns()` is true ([`src/db/catalog.rs`](../src/db/catalog.rs)).
 - **If `CREATE INDEX` fails:** Two rows with the same non-NULL key (`Error::UniqueViolation`), a key above the size limit (`Error::IndexKeyTooLarge`), or a cancel end the build. The index is taken from the writers, all its pages go back to the free list, and the stored catalog never contains it. Columns that were added later count with their default in rows that do not store them yet.
-- **Prepared statement invalidation:** Every `PreparedStatement` records `(IndexId, TableId)` stamps for indexes referenced by `IndexScan`, `IndexNestedLoopJoin`, and `ON CONFLICT` ([`src/sql/planner.rs`](../src/sql/planner.rs), [`src/sql/executor.rs`](../src/sql/executor.rs)). Dropping a referenced index causes `execute_prepared` to return `Error::StatementInvalidated` rather than reading stale metadata.
+- **Prepared statement invalidation:** Every `PreparedStatement` records `(IndexId, TableId)` stamps for indexes referenced by `IndexScan`, `IndexNestedLoopJoin`, and `ON CONFLICT` ([`src/sql/statement_plan.rs`](../src/sql/statement_plan.rs), [`src/sql/executor.rs`](../src/sql/executor.rs)). Dropping a referenced index causes `execute_prepared` to return `Error::StatementInvalidated` rather than reading stale metadata.
 
 ### 1.4 How an index is built
 
@@ -578,7 +578,7 @@ Without coordination between writers and `VACUUM`, a subtle data-loss race can h
 
 ### 8.1 How the optimizer chooses an `IndexScan`
 
-Access-path extraction runs in Phase 4a of the stratified optimizer (`extract_access_paths` in [`src/sql/opt/access_path.rs`](../src/sql/opt/access_path.rs)) for `SELECT` queries, and via `dml_index_candidates` ([`src/sql/planner.rs`](../src/sql/planner.rs)) for `UPDATE` and `DELETE`.
+Access-path extraction runs in Phase 4a of the stratified optimizer (`extract_access_paths` in [`src/sql/opt/access_path.rs`](../src/sql/opt/access_path.rs)) for `SELECT` queries, and via `dml_index_candidates` ([`src/sql/statement_plan.rs`](../src/sql/statement_plan.rs)) for `UPDATE` and `DELETE`.
 
 1. **Exact `_row_id` lookup takes precedence:** If `pushed_filters` contains `_row_id = <const/param>`, `extract_access_paths` suppresses secondary index hints (`index_hint = None`) so target lowering can use the zero-Arrow `PointGet` / `PointUpdate` / `PointDelete` OLTP fast path directly against the clustered B+ tree.
 2. **Predicate extraction:** The extractor inspects top-level CNF conjuncts for comparisons between a bare indexed column and a column-free expression (literal, constant expression, or `$n` parameter) whose inferred type is compatible (`mir_expr_compatible_with_index_col`: same type, any numeric-to-numeric pair, or `VarChar` against `Timestamp`).

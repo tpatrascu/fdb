@@ -26,7 +26,7 @@ flowchart TB
     OPT2 --> OPT3["Phase 3: DPccp / greedy join ordering\nsrc/sql/opt/join_order.rs + opt/stats.rs"]
     OPT3 --> OPT3C["Phase 3c: Cyclic core selection\nsrc/sql/opt/wcoj.rs"]
     OPT3C --> OPT4["Phase 4: Access-path extraction\nsrc/sql/opt/access_path.rs"]
-    OPT4 --> PLAN["Target Lowering\nsrc/sql/planner.rs (PhysicalPlan / PipelinePlan)"]
+    OPT4 --> PLAN["Target Lowering\nsrc/sql/planner.rs (PipelinePlan)\nsrc/sql/statement_plan.rs (PhysicalPlan)"]
 
     PLAN -- "PreparedStatement\n(schema / view / index stamps)" --> EXEC["Synchronous Executor\nsrc/sql/executor.rs (execute_plan / execute_plan_stream)"]
     EXEC --> OLTP["OLTP Fast Paths\nPointGet / ValuesInsert / PointUpdate / PointDelete"]
@@ -43,7 +43,7 @@ As a query moves through the compiler, column references change representation t
 | Parse | `sqlparser::ast::Statement` | `sqlparser::ast::Expr` | Unresolved `Ident` / `CompoundIdentifier` | [`parse.rs`](../src/sql/statement/parse.rs) |
 | Bind (HIR) | `BoundStatement`, `BoundQuery`, `BoundSelect` | `HirExpr` (queries), `BoundExpr` (DML/limits) | `(depth, index)` positional slots in `Scope` (`0` = current, `>= 1` = outer) | [`statement/`](../src/sql/statement/mod.rs), [`binder/`](../src/sql/binder/mod.rs), [`expr.rs`](../src/sql/expr.rs) |
 | Logical IR & Optimizer | `PlanGraph` (DAG of `RelNode` indexed by `NodeId`) | `MirExpr` | Globally unique SSA `ColId` (`c0`, `c1`, ...) | [`ir/mod.rs`](../src/sql/ir/mod.rs), [`ir/lower.rs`](../src/sql/ir/lower.rs) |
-| Physical Plan | `PhysicalPlan`, `PipelinePlan` (`SourceDesc` / `OpDesc` / `SinkDesc`) | `BoundExpr` (OLTP/scan/bounds), `VecExpr` (vectorized ops) | Dense 0-based positional batch/row slot index | [`planner.rs`](../src/sql/planner.rs), [`vec_expr.rs`](../src/exec/vec_expr/mod.rs) |
+| Physical Plan | `PhysicalPlan`, `PipelinePlan` (`SourceDesc` / `OpDesc` / `SinkDesc`) | `BoundExpr` (OLTP/scan/bounds), `VecExpr` (vectorized ops) | Dense 0-based positional batch/row slot index | [`statement_plan.rs`](../src/sql/statement_plan.rs), [`planner.rs`](../src/sql/planner.rs), [`vec_expr.rs`](../src/exec/vec_expr/mod.rs) |
 
 ---
 
@@ -524,15 +524,17 @@ Without statistics the best-ranked index is used and no cost is printed, so plan
 
 ---
 
-## 6. Target Lowering, OLTP Fast Paths, and `PipelinePlan` Construction (`src/sql/planner.rs`)
+## 6. Target Lowering, OLTP Fast Paths, and `PipelinePlan` Construction (`src/sql/planner.rs`, `src/sql/statement_plan.rs`)
 
-[`plan_statement`](../src/sql/planner.rs) converts a `BoundStatement` into a `PreparedStatement` wrapping a `PhysicalPlan`. For queries, [`plan_query_top`](../src/sql/planner.rs) lowers HIR -> `PlanGraph`, runs `opt::optimize` (or `opt::decorrelate_only`), tries the `PointGet` fast path, and otherwise lowers the graph into a `PipelinePlan`. Finally, [`reconcile_output_columns`](../src/sql/planner.rs) overwrites each bind-time `ColumnMeta::data_type` with the post-optimizer `PlanGraph` column type (keeping bind-time names and nullability) so `SqlResult::Query::columns` matches the actual types emitted by `ProjectOp`.
+[`plan_statement`](../src/sql/statement_plan.rs) converts a `BoundStatement` into a `PreparedStatement` wrapping a `PhysicalPlan`. A query in it is planned by [`plan_query`](../src/sql/planner.rs), which lowers HIR -> `PlanGraph`, runs `opt::optimize` (or `opt::decorrelate_only`), and lowers the graph into a `PipelinePlan`. Finally, [`reconcile_output_columns`](../src/sql/planner.rs) overwrites each bind-time `ColumnMeta::data_type` with the post-optimizer `PlanGraph` column type (keeping bind-time names and nullability) so `SqlResult::Query::columns` matches the actual types emitted by `ProjectOp`.
+
+For a plain `SELECT`, `plan_select` looks at the optimized graph before it is lowered, since a read of one row by its key becomes a `PointGet` instead. The planner of queries knows no database. It asks a [`PlanCatalog`](../src/sql/planner.rs) for statistics, schemas, indexes and the columns of materialized views, and returns what the plan depends on as `PlanStamps`.
 
 ### OLTP Fast-Path Criteria
 
 Four statements bypass the vectorized Arrow pipeline completely and invoke `OwnedTransaction` point primitives directly:
 
-| Fast Path (`PhysicalPlan`) | Statement | Exact Selection Criteria (`src/sql/planner.rs`) | Fallback When Not Met |
+| Fast Path (`PhysicalPlan`) | Statement | Exact Selection Criteria (`src/sql/statement_plan.rs`) | Fallback When Not Met |
 | :--- | :--- | :--- | :--- |
 | **`PointGet`** | `SELECT` | `optimize_enabled == true`; post-optimizer `graph.root` is `RelNode::Scan` or `RelNode::Project(RelNode::Scan)` (so no `Join`, `Aggregate`, `Distinct`, `Window`, `TopK`/`ORDER BY`/`LIMIT`/`OFFSET`, or `UnionAll` remains); `_row_id` is in `Scan::cols`; `pushed_filters` contains `_row_id = <no-col-expr>`. Minimal column projection (`projection` + optional `include_row_id`) is computed from `residual_filter` + `output_exprs`. | `PhysicalPlan::Query` (`PipelinePlan`) |
 | **`ValuesInsert`** | `INSERT ... VALUES` | Any `BoundInsertSource::Values` (with or without `ON CONFLICT` / `RETURNING`). Never constructs a `PlanGraph`. | `PhysicalPlan::InsertSelect` (for `INSERT ... SELECT`, pinned `serial = true`) |
@@ -540,7 +542,7 @@ Four statements bypass the vectorized Arrow pipeline completely and invoke `Owne
 | **`PointUpdate`** | `UPDATE` | `WHERE` conjuncts (`split_conjuncts`) contain `_row_id = <no-col-expr>` (matched directly on `BoundExpr` via `extract_row_id_point_lookup`). Any other conjuncts become `residual_filter`. | `PhysicalPlan::ScanUpdate` (`build_mapped_scan_for_dml`, pinned `serial = true`) |
 | **`PointDelete`** | `DELETE` | Same `_row_id = <no-col-expr>` check on `BoundExpr`. Only fetches the row if `residual_filter.is_some()` or `returning.is_some()`. | `PhysicalPlan::ScanDelete` (`build_mapped_scan_for_dml`, pinned `serial = true`) |
 
-Note that `ScanUpdate` and `ScanDelete` do not run through `PlanGraph` or `opt::optimize`. Instead, `build_mapped_scan_for_dml` emits a single-stage `PipelinePlan` with `serial = true` (so mutations and `RETURNING` follow deterministic `RowId` / index scan order), choosing `SourceDesc::IndexScan` via [`dml_index_candidates`](../src/sql/planner.rs) and the same `pick_index` costing as queries or `SourceDesc::PaxScan` with `RowIdBounds`. The scan reads only the columns that the predicate, the assignments and `RETURNING` need, followed by `_row_id`. The transaction reads the complete old row itself when it writes, so indexes, constraints and CDC still see full old and new images.
+Note that `ScanUpdate` and `ScanDelete` do not run through `PlanGraph` or `opt::optimize`. Instead, `build_mapped_scan_for_dml` emits a single-stage `PipelinePlan` with `serial = true` (so mutations and `RETURNING` follow deterministic `RowId` / index scan order), choosing `SourceDesc::IndexScan` via [`dml_index_candidates`](../src/sql/statement_plan.rs) and the same `pick_index` costing as queries or `SourceDesc::PaxScan` with `RowIdBounds`. The scan reads only the columns that the predicate, the assignments and `RETURNING` need, followed by `_row_id`. The transaction reads the complete old row itself when it writes, so indexes, constraints and CDC still see full old and new images.
 
 ### Lowering `PlanGraph` to `PipelinePlan` (`lower_graph_to_pipeline_plan`)
 
@@ -571,16 +573,16 @@ Note that `ScanUpdate` and `ScanDelete` do not run through `PlanGraph` or `opt::
 
 `SqlSession` does **not** maintain an implicit SQL-string cache: `execute` and `execute_params` call `self.prepare(sql)?` on every invocation. Callers reuse compiled plans explicitly via `SqlSession::prepare` -> `PreparedStatement` + `SqlSession::execute_prepared` (or `execute_prepared_stream` / `execute_prepared_stream_with_token`).
 
-Every `PreparedStatement` ([`planner.rs`](../src/sql/planner.rs)) records the following invalidation guards.
+Every `PreparedStatement` ([`statement_plan.rs`](../src/sql/statement_plan.rs)) records the following invalidation guards.
 
 | Field | Populated By | Invalidated When |
 | :--- | :--- | :--- |
 | `database: Option<Weak<Database>>` | `SqlSession::prepare` | Executed on a different `Database` handle (including one reopened at the same directory). |
 | `plan_settings_stamp: u64` | `SqlSession::prepare` snapshots the session's planner settings stamp | Changing the effective `multiway_join` setting advances the stamp. |
-| `schema_stamps: Vec<(TableId, u32)>` | `collect_graph_stamps` (on **both** raw and optimized `PlanGraph`s so even constant-folded/eliminated scans stay guarded) and DML/DDL planners | Table is dropped or altered (`ALTER TABLE ADD COLUMN` increments `schema.version`). |
+| `schema_stamps: Vec<(TableId, u32)>` | `PlanStamps::add_graph` (on **both** raw and optimized `PlanGraph`s so even constant-folded/eliminated scans stay guarded) and DML/DDL planners | Table is dropped or altered (`ALTER TABLE ADD COLUMN` increments `schema.version`). |
 | `ordinary_stamps: Vec<(String, ViewId)>` | Direct ordinary view references captured during binding | Dropping or recreating a named view invalidates the plan. Dependency checks prevent replacing a nested view while its parent exists. |
 | `trigger_stamps: Vec<TriggerStamp>` | A write to an ordinary view: every view on an automatic path, or the view whose trigger runs | A trigger for the same event was created or dropped on one of those views, even if the state is the same again. The catalog counts these changes per view and event in memory. |
-| `view_stamps: Vec<(String, u64)>` | `collect_graph_stamps` (`RelNode::ViewScan`) | Referenced materialized view is dropped or replaced with a new `registration_id`. |
+| `view_stamps: Vec<(String, u64)>` | `PlanStamps::add_graph` (`RelNode::ViewScan`) | Referenced materialized view is dropped or replaced with a new `registration_id`. |
 | `index_stamps: Vec<(IndexId, TableId)>` | `IndexScan`, `IndexNestedLoopJoin`, `dml_index_candidates`, `ON CONFLICT` index target | Referenced secondary index is dropped (or its `table_id` mismatches). |
 
 - **Materialized execution (`SqlSession::execute_prepared`):** Calls [`validate_prepared`](../src/sql/mod.rs) -> [`validate_stamps`](../src/sql/executor.rs) in place (zero allocations on the fast path) before invoking `execute_plan`.

@@ -27,7 +27,7 @@ flowchart TB
     SQL["SQL String + Optional Positional Params ($1, $2, ...)"] --> PARSE["Parse & Bind (src/sql/statement/, src/sql/binder/)\nsqlparser 0.64 PostgreSqlDialect -> HIR"]
     PARSE --> IR["Logical IR Lowering (src/sql/ir/lower.rs)\nPlanGraph + Apply nodes + validation"]
     IR --> OPT["Stratified Optimizer (src/sql/opt/)\nDecorrelate -> Rewrites -> Join Order -> Access Paths"]
-    OPT --> PLAN["Target Lowering (src/sql/planner.rs)\nOLTP fast path or PipelinePlan"]
+    OPT --> PLAN["Target Lowering (src/sql/planner.rs, statement_plan.rs)\nOLTP fast path or PipelinePlan"]
 
     PLAN -- "PreparedStatement\n(cached PhysicalPlan + catalog stamps)" --> EXEC["Synchronous Executor (src/sql/executor.rs)\nAutocommit or explicit BEGIN..COMMIT"]
 
@@ -1140,7 +1140,7 @@ Statistics are measured per pipeline, not per operator, and times cover executio
 
 ### Prepared Statements (`SqlSession::prepare`)
 
-`prepare()` parses, binds, optimizes, and plans once, recording catalog and session guards on the `PreparedStatement` ([`src/sql/mod.rs`](../src/sql/mod.rs), [`src/sql/planner.rs`](../src/sql/planner.rs)):
+`prepare()` parses, binds, optimizes, and plans once, recording catalog and session guards on the `PreparedStatement` ([`src/sql/mod.rs`](../src/sql/mod.rs), [`src/sql/statement_plan.rs`](../src/sql/statement_plan.rs)):
 
 - a session stamp for changes to `multiway_join`,
 - `(TableId, schema_version)` for every referenced base table,
