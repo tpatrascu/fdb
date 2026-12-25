@@ -6,4 +6,5 @@ pub(crate) mod step;
 pub(crate) mod usage;
 pub mod view;
 
+pub(crate) use fdb_query::dbsp::view_plan;
 pub use fdb_query::dbsp::{AbelianGroup, circuit, operator, ops, retire, zset};

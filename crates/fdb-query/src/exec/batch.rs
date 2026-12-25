@@ -2738,7 +2738,9 @@ pub(crate) fn has_byte_view_columns(batch: &RecordBatch) -> bool {
 }
 
 fn compact_byte_views(batch: RecordBatch, force_payload: bool) -> Result<RecordBatch> {
-    if !has_byte_view_columns(&batch) {
+    let is_list = |f: &Arc<Field>| matches!(f.data_type(), ArrowDataType::List(_));
+    let has_lists = force_payload && batch.schema_ref().fields().iter().any(is_list);
+    if !has_lists && !has_byte_view_columns(&batch) {
         return Ok(batch);
     }
     let (schema, mut columns, row_count) = batch.into_parts();
@@ -2759,6 +2761,7 @@ fn compact_byte_views(batch: RecordBatch, force_payload: bool) -> Result<RecordB
                 column.as_any().downcast_ref::<BinaryViewArray>().unwrap(),
                 force_payload,
             )?,
+            ArrowDataType::List(_) if force_payload => compact_list_texts(column)?,
             _ => None,
         };
         if let Some(compacted) = compacted {
@@ -2770,6 +2773,39 @@ fn compact_byte_views(batch: RecordBatch, force_payload: bool) -> Result<RecordB
     Ok(RecordBatch::try_new_with_options(
         schema, columns, &options,
     )?)
+}
+
+/// Compact the texts and blobs inside of arrays, which `take` shares with its input like others.
+/// `None` for arrays of anything else.
+fn compact_list_texts(array: &ArrayRef) -> Result<Option<ArrayRef>> {
+    let lists = array.as_any().downcast_ref::<ListArray>();
+    let lists = lists.expect("the type says so");
+    let ArrowDataType::List(field) = lists.data_type() else {
+        unreachable!("the type of a list")
+    };
+    // A slice shares all values.
+    let offsets = lists.value_offsets();
+    let (first, last) = (offsets[0], offsets[lists.len()]);
+    let values = (lists.values()).slice(first as usize, (last - first) as usize);
+    let values = match values.data_type() {
+        ArrowDataType::Utf8View => {
+            let views = values.as_any().downcast_ref::<StringViewArray>();
+            compact_byte_view_array(views.expect("the type says so"), true)?
+        }
+        ArrowDataType::BinaryView => {
+            let views = values.as_any().downcast_ref::<BinaryViewArray>();
+            compact_byte_view_array(views.expect("the type says so"), true)?
+        }
+        ArrowDataType::List(_) => compact_list_texts(&values)?,
+        _ => None,
+    };
+    let Some(values) = values else {
+        return Ok(None);
+    };
+    let offsets = OffsetBuffer::new(offsets.iter().map(|offset| offset - first).collect());
+    let nulls = lists.nulls().cloned();
+    let lists = ListArray::try_new(Arc::clone(field), offsets, values, nulls)?;
+    Ok(Some(Arc::new(lists)))
 }
 
 /// [`GenericByteViewArray::gc`], which ends early if the work of this thread is stopped.

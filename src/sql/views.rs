@@ -4,18 +4,16 @@
 use std::sync::Arc;
 
 use crate::db::Database;
-use crate::dbsp::circuit::lower_plan_graph_to_circuit;
 use crate::dbsp::ops::SpineFactory;
 use crate::dbsp::view::{MaterializedView, storage_line};
+use crate::dbsp::view_plan::{check_view_graph, view_circuit, view_graph};
 use crate::error::{Error, Result};
 use crate::exec::AtomicExecutionStats;
 use crate::page::meta::{ViewCreator, ViewOptions, ViewRefreshMode};
 use crate::rights::{Caller, ViewSources};
 use crate::sql::binder::{BoundQuery, reject_ordinary_sources};
-use crate::sql::ir::lower::lower_query;
 use crate::sql::ir::{PlanGraph, RelNode};
 use crate::sql::opt::stats::CatalogStats;
-use crate::sql::opt::{self, OptimizeConfig, stats};
 use crate::sql::types::ColumnMeta;
 use crate::types::{TableId, ViewId};
 use std::collections::BTreeMap;
@@ -38,32 +36,10 @@ impl BoundViewPlan {
     pub fn bind(db: &Database, query: &BoundQuery, options: ViewOptions) -> Result<Self> {
         reject_ordinary_sources(query)?;
         let mode = options.refresh_mode;
-        let unsorted;
-        let query = if query.sorts_only_for_distinct_on() {
-            unsorted = BoundQuery {
-                order_by: Vec::new(),
-                ..query.clone()
-            };
-            &unsorted
-        } else {
-            query
-        };
-        let raw = lower_query(query)?;
-        // Reject before simplification, including dead steps and unused CTEs.
-        if raw.nodes.iter().any(|node| {
-            matches!(
-                node,
-                RelNode::RecursiveGroup { members } if members.iter().any(|m| m.mode.is_keyed())
-            )
-        }) {
-            return Err(Error::ViewNotIncremental(
-                "USING KEY requires batch execution".into(),
-            ));
-        }
         let mut tables = BTreeMap::new();
         let mut views = BTreeMap::new();
-        for id in raw.topological_order()? {
-            match raw.node(id) {
+        let graph = view_graph(query, &CatalogStats(db), |source| {
+            match source {
                 RelNode::Scan {
                     table_id,
                     schema_version,
@@ -103,21 +79,8 @@ impl BoundViewPlan {
                 }
                 _ => {}
             }
-        }
-        let mut graph = opt::optimize_with_config(
-            raw,
-            &CatalogStats(db),
-            &OptimizeConfig {
-                enable_access_paths: false,
-                enable_multiway_join: false,
-                ..Default::default()
-            },
-        )?;
-        for (c, meta) in graph.output_cols.iter().zip(&query.output_columns) {
-            graph.cols[c.0 as usize].name.clone_from(&meta.name);
-        }
-        // The circuit evaluates one anchor per recursive member.
-        graph.merge_recursive_anchors()?;
+            Ok(())
+        })?;
         Ok(Self {
             graph,
             tables,
@@ -172,7 +135,7 @@ pub fn explain_dbsp_query(
     } else {
         graph
     };
-    let meta = stats::compute_meta(&graph, &CatalogStats(db))?;
+    let meta = check_view_graph(&graph, &CatalogStats(db), db, refresh_mode)?;
     let cfg = &db.config().exec;
     let factory = SpineFactory::ephemeral(
         Arc::clone(db.memory_manager()),
@@ -182,6 +145,7 @@ pub fn explain_dbsp_query(
         None,
     )
     .with_target_batch_bytes(cfg.target_batch_bytes);
-    let circuit = lower_plan_graph_to_circuit(&graph, &meta, db, refresh_mode, factory)?;
+    let tables = plan.tables.into_keys();
+    let circuit = view_circuit(&graph, &meta, db, refresh_mode, tables, factory)?;
     Ok(circuit.explain_dbsp(refresh_mode) + &storage_line(storage))
 }

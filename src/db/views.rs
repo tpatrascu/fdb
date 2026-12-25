@@ -501,8 +501,7 @@ impl Database {
             graph
         };
         let table_bindings = self.view_table_bindings(&table_stamps)?;
-        let meta = compute_meta(&effective_graph, &CatalogStats(self))?;
-        validate_dbsp_plan(&effective_graph, &meta, self, refresh_mode)?;
+        let meta = check_view_graph(&effective_graph, &CatalogStats(self), self, refresh_mode)?;
         let user = creator.map(|creator| creator.user);
         let (pool, step_limit) = match self.resolve_storage(options, user)? {
             ViewStorage::Durable => (None, None),
@@ -1191,8 +1190,8 @@ impl Database {
             factory.test_op_hooks = self.test_op_hooks.lock().unwrap().clone();
             factory
         };
-        let mut circuit = lower_plan_graph_to_circuit(graph, meta, self, refresh_mode, factory)?;
-        circuit.retain_dependencies(tables.keys().copied());
+        let tables = tables.keys().copied();
+        let circuit = view_circuit(graph, meta, self, refresh_mode, tables, factory)?;
         #[cfg(test)]
         {
             *self.test_seed_cancel.lock().unwrap() = Some(Arc::clone(circuit.cancellation()));

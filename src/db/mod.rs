@@ -28,7 +28,7 @@ use crate::cdc::{
     MAX_FRAME_PAYLOAD_LEN, consolidate_pending_deltas,
 };
 use crate::dbsp::circuit::{
-    CircuitCatalog, DbspCircuit, ViewLookupInfo, lower_plan_graph_to_circuit, validate_dbsp_plan,
+    CircuitCatalog, DbspCircuit, ViewLookupInfo, lower_plan_graph_to_circuit,
 };
 use crate::dbsp::ops::SpineFactory;
 use crate::dbsp::step::{StepWatcher, check_time_limits_supported};
@@ -37,6 +37,7 @@ use crate::dbsp::view::{
     build_burst_table_deltas, cdc_burst_byte_cap, count_cdc_batch_rows,
     estimate_burst_concat_bytes, park_async_view_worker,
 };
+use crate::dbsp::view_plan::{check_view_graph, view_circuit};
 use crate::error::{Error, Result};
 use crate::exec::batch::ExecBatch;
 use crate::exec::cursor::{

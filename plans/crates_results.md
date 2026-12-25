@@ -4,7 +4,7 @@
 - **Specification** — [A crate for SQL, execution and views without storage](../specs/crates.md)
 - **Plan** — [Phases Q1–Q10](crates_plan.md)
 
-**Current status.** Q1 to Q7 are done: the files are in two crates. Q8 can begin. C1 to C5 of the specification and P1 to P7 of the plan are determined.
+**Current status.** Q1 to Q8 are done: the files are in two crates, and an app can keep a view without a database. Q9 can begin. C1 to C5 of the specification and P1 to P7 of the plan are determined.
 
 ## 1. Progress
 
@@ -16,8 +16,8 @@
 | Q4 — Planning | 3 | Done | `95cd50c` | [8](#8-q4--planning) |
 | Q5 — Running | 4 | Done | `6419ffd` | [9](#9-q5--running) |
 | Q6 — Spilling, helper threads, test hooks | 5 | Done | `cf0911f` | [10](#10-q6--spilling-helper-threads-test-hooks) |
-| Q7 — Move the files | 6 | Done | This commit | [11](#11-q7--move-the-files) |
-| Q8 — `LocalView` | 7 | Not started | | |
+| Q7 — Move the files | 6 | Done | `a8cb808` | [11](#11-q7--move-the-files) |
+| Q8 — `LocalView` | 7 | Done | This commit | [12](#12-q8--localview) |
 | Q9 — Parameters | 7 | Not started | | |
 | Q10 — Release checks | 7 | Not started | | |
 
@@ -33,8 +33,8 @@ They are explained in [section 2 of the plan](crates_plan.md#2-decisions).
 | P2 | Sources find the transaction through the context, `TableAccess: Any` | [Implemented in Q5](#9-q5--running) |
 | P3 | Statements that are not queries get their own folder before the move | [Implemented in Q2](#6-q2--queries-and-other-statements) |
 | P4 | Parameters keep their type until the circuit is checked | Determined, not implemented |
-| P5 | `apply` merges and tries again before it refuses a change | Determined, not implemented |
-| P6 | Changes of a declared table that a view does not read are ignored | Determined, not implemented |
+| P5 | `apply` merges and tries again before it refuses a change | [Implemented in Q8](#12-q8--localview) |
+| P6 | Changes of a declared table that a view does not read are ignored | [Implemented in Q8](#12-q8--localview) |
 | P7 | A small trait `ExecResources` keeps calls of `ExecContext::new` valid | [Implemented in Q5](#9-q5--running) |
 
 ## 3. Done when
@@ -43,12 +43,12 @@ The targets are from [section 9 of the specification](../specs/crates.md#9-done-
 
 | # | Target | Before | After |
 | --- | --- | --- | --- |
-| 1 | The example runs, `cargo tree -p fdb-query` does not contain `fdb` | No such crate | The second half is [true since Q7](#11-q7--move-the-files), the example is part of Q8 |
-| 2 | A view in the app equals the view in fdb and the query, after every step | Trial: 14 queries, at the end only | |
+| 1 | The example runs, `cargo tree -p fdb-query` does not contain `fdb` | No such crate | [Yes since Q8](#12-q8--localview) |
+| 2 | A view in the app equals the view in fdb and the query, after every step | Trial: 14 queries, at the end only | [Against the query since Q8](#12-q8--localview), against the view in fdb in Q10 |
 | 3 | A value as `$1` gives the same as in fdb, for each type | Not tried | |
-| 4 | Contents and next step are correct after a refusal at every point | Trial: a full pool and a division by zero | |
+| 4 | Contents and next step are correct after a refusal at every point | Trial: a full pool and a division by zero | [Yes since Q8](#12-q8--localview) |
 | 5 | Runs in a process that may not open files or start threads | Trial: with `bwrap` | |
-| 6 | A wrong column is an error of `LocalQuery::new`, without rows | Trial: yes | |
+| 6 | A wrong column is an error of `LocalQuery::new`, without rows | Trial: yes | [Yes since Q8](#12-q8--localview) |
 | 7 | Step of one row on 10,000 rows below 1 ms | Trial: median 4 to 62 µs, slowest 0.7 ms | |
 | 7 | Creating a search on 10,000 rows below 5 ms | Trial: 1.5 to 1.7 ms | |
 | 8 | `pax-bench`, `live-view-bench`, `rights-bench` within 3% or their variation | [Baseline](#baseline), two rounds so far | |
@@ -551,3 +551,83 @@ Both versions were built with the release profile, the old one from `15f00cc`. *
 - **New code for queries belongs in `fdb-query`,** also if it compiles in `fdb`. A file at the wrong place needs an entry in `layer_tests.rs`, which is the moment to notice it.
 - **Q8 has its catalog and tables for tests already:** [`memory_tables.rs`](../crates/fdb-query/src/exec/pipeline/memory_tables.rs), behind `test-hooks`.
 - **`fdb-query` names `fdb_query::local` in its documentation once it exists.** Until then, `types`, `error` and `ExecBatch` are what others may use.
+
+## 12. Q8 — `LocalView`
+
+An app can keep the result of a query over its own rows up to date with [`fdb_query::local`](../crates/fdb-query/src/local.rs), without a database, files or threads. There are no parameters yet.
+
+### Where it is
+
+| Step | Code |
+| --- | --- |
+| 1. From a bound query to a circuit, for fdb and `LocalView` | [`dbsp/view_plan.rs`](../crates/fdb-query/src/dbsp/view_plan.rs). fdb uses it in [`sql/views.rs`](../src/sql/views.rs), [`db/views.rs`](../src/db/views.rs), [`db/view_recovery.rs`](../src/db/view_recovery.rs) and [`sql/stats.rs`](../src/sql/stats.rs) |
+| 2. to 6. Tables, query, limits, view and changes | [`local.rs`](../crates/fdb-query/src/local.rs) |
+| 4. Several batches of one table in a step | `DbspCircuit::prepare_step_from` in [`dbsp/circuit/mod.rs`](../crates/fdb-query/src/dbsp/circuit/mod.rs) |
+| 5. Texts inside of arrays do not keep the buffers of the caller | `compact_list_texts` in [`exec/batch.rs`](../crates/fdb-query/src/exec/batch.rs) |
+| 7. Stack, cancelling and its cost to the pool | `working` in [`local.rs`](../crates/fdb-query/src/local.rs) |
+| 8. Example | [`examples/local_view.rs`](../crates/fdb-query/examples/local_view.rs) |
+| Tests | [`local/tests.rs`](../crates/fdb-query/src/local/tests.rs) |
+
+### Differences from the plan
+
+- **An overflow of weights is found while the step is computed,** not before. That is still before anything is installed, and only there are the weights of equal rows known together.
+- **The checks of `apply` also cover tables that the view does not read.** Otherwise it would depend on the view whether a wrong change is an error.
+- **Reading has a memory limit of its own,** as large as that of the view. So a view whose memory is used up can still be shown, as with in-memory views of fdb.
+- **`_row_id` and `_weight` are refused as names of columns,** as in fdb. The list moved to `types.rs`.
+- **Names of columns in a batch do not matter,** only their number, order and types. The names in the result of one view need not be those that another view declares.
+- **An ignored error of `add` still fails `create`.** Otherwise a view could exist that lacks rows.
+
+### A mistake that was found
+
+`take` copies rows, but texts inside of an array still pointed into the buffers of their source. A view with a column such as `VARCHAR[]` kept the whole batch of the caller in memory and did not count it. Views of fdb use the same code, so they kept such buffers too. Both now copy the texts.
+
+### Measurements
+
+Release build, 1,000 rows, a change of one row, best of 15 rounds with 500 steps each:
+
+| View | Stack of 8 MiB, with / without a segment for the step | Stack of 256 KiB, with / without |
+| --- | --- | --- |
+| Filter | 9.2 / 8.2 µs | 21.2 / 23.0 µs |
+| Sums | 36.2 / 37.4 µs | 47.9 / 111.0 µs |
+| `LIMIT` | 42.2 / 43.5 µs | 49.8 / 72.6 µs |
+
+**The segment stays.** With enough free stack nothing is mapped, and the differences in the first column go both ways. On a small stack it saves up to 57%. Without it, the test on threads with a small stack ends in a stack overflow.
+
+**Creating a view needs about 3.4 times the memory of its state** if the view keeps the rows that it reads, with 20,000 and 100,000 rows. It is more for sums, whose state is tiny: 7.4 MB for 100,000 rows. The documentation of `LocalLimits` says so.
+
+### Checks
+
+| Check | Result |
+| --- | --- |
+| `cargo fmt --all -- --check` | Clean |
+| `cargo clippy --locked` with `-D warnings`: with `--all-targets`, without, and for `fdb-query` alone | Clean |
+| All test programs, debug build | 1,800 passed, 0 failed, 10 ignored |
+| New tests | 17 unit tests in `fdb-query`, and the example. The tests of fdb are unchanged, except for the list of files in `layer_tests.rs` |
+| `cargo tree -p fdb-query` | Does not contain `fdb` |
+| `Cargo.lock` | Unchanged |
+
+- **The complete run came before the last changes.** In it, 1,797 tests passed and one failed: `merging_makes_room_for_a_change`, because its merge needed more memory than its change. After it, only tests, comments and documents changed. All tests of `fdb-query`, the example, `docs_tests`, `layer_tests` and `file_mode_tests` then ran again and passed.
+- **19 kinds of views** go through each of these: 60 random changes with a comparison to the ordinary query after each, no memory from any admission of a step on, a single refusal at each, cancelling at each, and buffers that belong to the caller. While a view is created, every third admission is tried. The random numbers have fixed seeds, which are in the tests.
+- **`concurrency_tests` did not run in a release build,** because nothing changed about concurrency. They are part of the run above.
+
+### Protections removed
+
+In a copy of the code, one at a time. Each made at least one test fail:
+
+| Removed | Test that fails |
+| --- | --- |
+| Second attempt after `MemoryLimitExceeded` | `a_step_is_tried_again_after_merging`, `merging_makes_room_for_a_change` |
+| Merging before the second attempt | `merging_makes_room_for_a_change` |
+| Checks of the columns and weights of a change | `a_failed_change_changes_nothing`, `a_view_ignores_tables_that_it_does_not_read` |
+| Remembering an error of `add` | `rows_that_were_refused_are_an_error_even_if_the_caller_goes_on` |
+| Error for negative weights | `a_removed_row_that_did_not_exist_is_found_when_reading` |
+| Adding up several batches of a table | 7 tests |
+| Copying texts inside of arrays | `a_view_does_not_keep_the_buffers_of_the_caller`, `a_few_rows_of_a_large_batch_need_little_memory`, `removed_rows_give_their_memory_back` |
+| Cancelling inside of long loops | `deep_loops_of_a_step_see_that_it_was_cancelled`. No test noticed it at first, so this one is new |
+| Stack segment | `a_view_works_on_a_thread_with_a_small_stack` |
+
+### For the next phases
+
+- **Q9:** `LocalQuery::new` binds through `bind_view_definition` and keeps only the graph. For `$1` it also has to keep the parsed query.
+- **Q10 compares with views of fdb.** The tests of Q8 compare with the ordinary query after every step, over the same 19 kinds of views, which are in `KINDS`.
+- **Merging a state with a column of arrays reserves as much as its whole input,** because the size of the output is not computed for them. Such a view is refused a little earlier than necessary. This was so before.

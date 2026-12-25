@@ -5,6 +5,8 @@ pub mod circuit;
 pub mod operator;
 pub mod ops;
 pub mod retire;
+#[doc(hidden)]
+pub mod view_plan;
 pub mod zset;
 
 pub use zset::AbelianGroup;

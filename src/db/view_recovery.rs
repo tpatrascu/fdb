@@ -270,8 +270,7 @@ impl Database {
             ViewRefreshMode::Async => self.inline_async_view_scans(plan.graph)?,
             ViewRefreshMode::Sync => plan.graph,
         };
-        let meta = compute_meta(&graph, &CatalogStats(self))?;
-        validate_dbsp_plan(&graph, &meta, self, entry.refresh_mode)?;
+        let meta = check_view_graph(&graph, &CatalogStats(self), self, entry.refresh_mode)?;
         let circuit =
             self.lower_view_circuit(&graph, &meta, entry.refresh_mode, &plan.tables, None)?;
         let layout = circuit.describe_layout(&graph)?;

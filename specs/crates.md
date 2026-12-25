@@ -1,6 +1,6 @@
 # A crate for SQL, execution and views without storage
 
-**Status:** decided on 2026-12-24, see [section 10](#10-decisions). Steps 1 to 6 are implemented, see [the results](../plans/crates_results.md). `LocalView` is missing. A throwaway copy of the code was cut along the lines below, compiled and measured ([appendix A](#appendix-a-the-trial)).
+**Status:** decided on 2026-12-24, see [section 10](#10-decisions). Steps 1 to 6 and `LocalView` without parameters are implemented, see [the results](../plans/crates_results.md). A throwaway copy of the code was cut along the lines below, compiled and measured ([appendix A](#appendix-a-the-trial)).
 **Based on:** commit `0958c5a`.
 **For:** [FI-13](frt_improvements.md#fi-13-dbsp-sql-and-execution-without-storage), step 1 of [FRT](../../frt/specs/frt_design_v1.md#94-where-dbsp-runs).
 

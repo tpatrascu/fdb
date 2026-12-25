@@ -18,10 +18,10 @@ The code is in two crates, which always have the same version:
 
 | Crate | Folder | Contains |
 | --- | --- | --- |
-| `fdb-query` | [`crates/fdb-query/`](../crates/fdb-query/) | Types, errors, SQL queries with their optimizer, execution and spilling, Z-sets, incremental operators and the circuits of views |
+| `fdb-query` | [`crates/fdb-query/`](../crates/fdb-query/) | Types, errors, SQL queries with their optimizer, execution and spilling, Z-sets, incremental operators and the circuits of views, views without a database |
 | `fdb` | [the root](../src/lib.rs) | Pages, transactions, the log, CDC, indexes, rights, ingestion, sessions, all other statements, the views of a database, and the programs |
 
-`fdb` uses `fdb-query`, never the other way round. A query gets its tables through the traits `RelationCatalog`, `TableStatsProvider`, `PlanCatalog` and [`TableAccess`](../crates/fdb-query/src/exec/pipeline/access.rs). `fdb` exports the modules of `fdb-query` under its own paths, so users only need `fdb`. [The specification](../specs/crates.md) has the reasons.
+`fdb` uses `fdb-query`, never the other way round. A query gets its tables through the traits `RelationCatalog`, `TableStatsProvider`, `PlanCatalog` and [`TableAccess`](../crates/fdb-query/src/exec/pipeline/access.rs). `fdb` exports the modules of `fdb-query` under its own paths, so users only need `fdb`. An app without a database can use `fdb-query` alone: [`fdb_query::local`](../crates/fdb-query/src/local.rs) keeps the result of a query over the app's own rows up to date, with the same circuits as the views of `fdb`. [The specification](../specs/crates.md) has the reasons.
 
 ```mermaid
 flowchart TB

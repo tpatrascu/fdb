@@ -37,7 +37,8 @@ use crate::sql::types::{
 };
 use crate::sql::views::view_columns;
 use crate::types::{
-    ColumnDef, DataType, IndexId, StatementKind, TableId, TableSchema, Value, ViewId,
+    ColumnDef, DataType, IndexId, RESERVED_COLUMN_NAMES, StatementKind, TableId, TableSchema,
+    Value, ViewId,
 };
 
 mod catalog;

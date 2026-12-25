@@ -5,15 +5,18 @@
 //! [`sql::opt::stats::TableStatsProvider`] and [`sql::planner::PlanCatalog`] to plan it, and
 //! [`exec::pipeline::TableAccess`] to run it.
 //!
-//! **Only [`types`], [`error`] and [`exec::batch::ExecBatch`] are meant for others.** Everything else
-//! is public because `fdb` needs it, and changes with it. What was internal before the crates were
-//! separated is hidden in this documentation.
+//! An app that has no database runs a view with [`local`], on rows that it passes.
+//!
+//! **Only [`local`], [`types`], [`error`] and [`exec::batch::ExecBatch`] are meant for others.**
+//! Everything else is public because `fdb` needs it, and changes with it. What was internal before the
+//! crates were separated is hidden in this documentation.
 
 pub mod checksum;
 pub mod dbsp;
 pub mod error;
 pub mod exec;
 pub mod index;
+pub mod local;
 #[doc(hidden)]
 pub mod private_fs;
 pub mod sql;

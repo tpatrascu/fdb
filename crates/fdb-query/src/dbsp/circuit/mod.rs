@@ -467,6 +467,16 @@ impl DbspCircuit {
         table_deltas: &HashMap<TableId, ExecBatch>,
         view_deltas: &HashMap<ViewId, SpineSnapshot>,
     ) -> Result<PreparedCircuitStep> {
+        let batches = |id: &TableId| table_deltas.get(id).map_or(&[][..], std::slice::from_ref);
+        self.prepare_step_from(&batches, view_deltas)
+    }
+
+    /// [`Self::prepare_step`] with any number of batches for a table, which are added up.
+    pub(crate) fn prepare_step_from<'b>(
+        &self,
+        table_deltas: &dyn Fn(&TableId) -> &'b [ExecBatch],
+        view_deltas: &HashMap<ViewId, SpineSnapshot>,
+    ) -> Result<PreparedCircuitStep> {
         if !self.bootstrapped {
             return Err(Error::InvalidSchema(
                 "DBSP circuit requires snapshot bootstrap before its first delta".into(),
@@ -483,9 +493,9 @@ impl DbspCircuit {
         self.factory.cancellation()
     }
 
-    fn prepare_inputs(
+    fn prepare_inputs<'b>(
         &self,
-        table_deltas: &HashMap<TableId, ExecBatch>,
+        table_deltas: &dyn Fn(&TableId) -> &'b [ExecBatch],
         view_deltas: &HashMap<ViewId, SpineSnapshot>,
         cancelled: &AtomicBool,
         mut bootstrap: Option<HashMap<usize, SpineSnapshot>>,
@@ -513,23 +523,27 @@ impl DbspCircuit {
                     output_schema,
                     pushed_filter,
                     ..
-                } => match table_deltas.get(table_id) {
-                    Some(td) if !td.is_empty() => {
+                } => {
+                    let batches = table_deltas(table_id);
+                    if batches.iter().all(ExecBatch::is_empty) {
+                        self.factory.empty_snapshot(Arc::clone(output_schema))
+                    } else {
                         let mut cons = self
                             .factory
                             .create_temp_consolidator(Arc::clone(output_schema));
-                        push_scan_batch_chunked(
-                            td,
-                            cols,
-                            output_schema,
-                            pushed_filter.as_ref(),
-                            &self.factory.op_context(cancelled),
-                            &mut cons,
-                        )?;
+                        for td in batches {
+                            push_scan_batch_chunked(
+                                td,
+                                cols,
+                                output_schema,
+                                pushed_filter.as_ref(),
+                                &self.factory.op_context(cancelled),
+                                &mut cons,
+                            )?;
+                        }
                         cons.finish()?
                     }
-                    _ => self.factory.empty_snapshot(Arc::clone(output_schema)),
-                },
+                }
                 CircuitOp::ViewScan {
                     view_id,
                     projection,
@@ -899,7 +913,7 @@ impl DbspCircuit {
             }
         }
         let step = crate::stack::charging(Some(Arc::clone(&self.factory.memory)), || {
-            self.prepare_inputs(&HashMap::new(), views, &cancelled, Some(inputs))
+            self.prepare_inputs(&|_| &[], views, &cancelled, Some(inputs))
         })?;
         self.apply_prepared(step);
         self.finish_bootstrap();
