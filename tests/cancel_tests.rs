@@ -3,6 +3,7 @@
 //! How soon a statement ends is measured by a test that needs an idle computer and disk:
 //! `cargo test --release --test cancel_tests -- --ignored --nocapture`
 //! `FDB_CANCEL_ONLY` selects the statements that contain a text, or `all pairs`, and `FDB_CANCEL_SEED` the moments.
+//! Large sorts are measured by a test of their own, with several memory limits.
 
 use std::collections::BTreeSet;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -1057,4 +1058,178 @@ fn a_late_cancel_does_not_reach_what_was_finished() {
     db.check_views();
     std::fs::remove_dir_all(db.close()).unwrap();
     std::fs::remove_dir_all(template).unwrap();
+}
+
+// ============================================================================
+// Large sorts
+// ============================================================================
+
+/// Queries that keep many rows in memory to order them. `{rows}` has the numbers from 1 as `n`.
+const SORTS: &[(&str, &str)] = &[
+    ("numbers", "SELECT n FROM {rows} ORDER BY n * 7919 % 1009"),
+    (
+        "texts",
+        "SELECT 'some text that is not inline ' || CAST(n * 7919 % 1009 AS VARCHAR) AS t, n
+         FROM {rows} ORDER BY t DESC",
+    ),
+    (
+        "mixed types",
+        "SELECT n FROM {rows} ORDER BY CASE WHEN n % 2 = 0 THEN n * 7919 % 1009
+         ELSE CAST(n * 7919 % 1009 AS DOUBLE) END",
+    ),
+    ("sorted", "SELECT n / 8 AS k, n FROM {rows} ORDER BY k DESC"),
+    (
+        "large limit",
+        "SELECT n FROM {rows} ORDER BY n * 7919 % 1009 LIMIT 1000000",
+    ),
+    (
+        "row number",
+        "SELECT n, ROW_NUMBER() OVER (ORDER BY n * 7919 % 1009) FROM {rows}",
+    ),
+    (
+        "partitions",
+        "SELECT n, SUM(n) OVER (PARTITION BY n % 10 ORDER BY n * 7919 % 1000003),
+            LAG(n) OVER (PARTITION BY n % 10 ORDER BY n * 7919 % 1000003) FROM {rows}",
+    ),
+    (
+        "many partitions",
+        "SELECT n, RANK() OVER (PARTITION BY n % 9973 ORDER BY n * 7919 % 1000003) FROM {rows}",
+    ),
+    (
+        "frame",
+        "SELECT n, MAX(n * 31 % 1009) OVER (ORDER BY n * 7919 % 1000003
+            ROWS BETWEEN 50 PRECEDING AND 50 FOLLOWING) FROM {rows}",
+    ),
+    (
+        "first text",
+        "SELECT n, FIRST_VALUE('some text that is not inline ' || CAST(n AS VARCHAR))
+            OVER (PARTITION BY n % 100 ORDER BY n * 7919 % 1000003) FROM {rows}",
+    ),
+    (
+        "array",
+        "SELECT n % 10, ARRAY_AGG(n ORDER BY n * 7919 % 1009) FROM {rows} GROUP BY n % 10 ORDER BY 1",
+    ),
+    (
+        "distinct text",
+        "SELECT n % 7, STRING_AGG(DISTINCT CAST(n % 10007 AS VARCHAR), ','
+            ORDER BY CAST(n % 10007 AS VARCHAR)) FROM {rows} GROUP BY n % 7 ORDER BY 1",
+    ),
+];
+
+/// A session with this memory limit and one worker, as an app has.
+fn sorting(limit: usize) -> TestDb {
+    let dir = new_dir("sort");
+    let mut config = DbConfig::default();
+    config.exec.memory_limit_bytes = limit;
+    config.exec.worker_threads = 1;
+    let db = Arc::new(Database::open(&dir, config).unwrap());
+    let s = SqlSession::new(Arc::clone(&db));
+    TestDb { dir, db, s }
+}
+
+fn over(sql: &str, rows: u64) -> String {
+    let rows = format!("generate_series(1, {rows}) AS s (n)");
+    sql.replace("{rows}", &rows)
+}
+
+/// The rows in their order, or the error.
+fn stream(s: &SqlSession, sql: &str, token: CancelToken) -> fdb::Result<Vec<Vec<fdb::Value>>> {
+    let mut stream = s.execute_stream_params_with_token(sql, &[], token)?;
+    let mut rows = Vec::new();
+    while let Some(batch) = stream.next_batch() {
+        batch?.append_rows(&mut rows)?;
+    }
+    Ok(rows)
+}
+
+/// How long after a cancellation each query of [`SORTS`] runs at most.
+fn time_sorts(limit: usize, rounds: usize) -> Vec<(&'static str, Duration)> {
+    let db = sorting(limit);
+    // Until then, most of them have reached their memory limit a few times.
+    let longest = Duration::from_millis((limit as u64 >> 20) * 20).min(Duration::from_secs(1));
+    let mut random = Random::new("sorts");
+    let sorts = SORTS.iter().map(|&(name, sql)| {
+        let sql = over(sql, 1_000_000_000);
+        let mut late = Duration::ZERO;
+        for _ in 0..rounds {
+            let token = CancelToken::new();
+            let delay = longest.mul_f64(0.05 + 0.95 * random.next());
+            let other = token.clone();
+            let cancel = std::thread::spawn(move || {
+                std::thread::sleep(delay);
+                other.cancel();
+                Instant::now()
+            });
+            let result = stream(&db.s, &sql, token);
+            let end = Instant::now();
+            let cancelled = cancel.join().unwrap();
+            match result {
+                Err(Error::Cancelled) => late = late.max(end - cancelled),
+                // Aggregates keep all their values in memory.
+                Err(Error::MemoryLimitExceeded { .. }) => {}
+                other => panic!("{name}: {other:?}"),
+            }
+        }
+        println!("{:4} MiB {name:16} {late:?}", limit >> 20);
+        (name, late)
+    });
+    let times = sorts.collect();
+    std::fs::remove_dir_all(db.close()).unwrap();
+    times
+}
+
+#[test]
+fn a_cancelled_sort_ends_before_it_is_complete() {
+    // In a debug build, sorting this many rows takes seconds.
+    for (name, late) in time_sorts(32 << 20, 1) {
+        assert!(late < Duration::from_secs(1), "{name}: {late:?}");
+    }
+}
+
+#[test]
+#[ignore = "measures time, run it alone and in release mode"]
+fn a_cancelled_sort_ends_within_50_ms() {
+    let mut late = Vec::new();
+    for limit in [8, 16, 64, 256] {
+        let times = time_sorts(limit << 20, 5).into_iter();
+        late.extend(
+            times
+                .filter(|(_, time)| *time > Duration::from_millis(50))
+                .map(|(name, time)| (limit, name, time)),
+        );
+    }
+    assert!(late.is_empty(), "{late:?}");
+}
+
+/// If somebody can cancel the thread, it uses another sort than the one of the standard library.
+#[test]
+fn equal_rows_have_the_same_order_whether_or_not_a_query_can_be_cancelled() {
+    // In memory, and with several runs on disk.
+    std::thread::scope(|scope| {
+        for limit in [256 << 20, 8 << 20] {
+            scope.spawn(move || {
+                let mut db = sorting(limit);
+                for (name, sql) in SORTS {
+                    let sql = over(sql, 150_000);
+                    let expected = match db.s.execute(&sql).unwrap() {
+                        SqlResult::Query { rows, .. } => rows,
+                        other => panic!("{name}: {other:?}"),
+                    };
+                    let rows = stream(&db.s, &sql, CancelToken::new()).unwrap();
+                    assert!(rows == expected, "{name} with {} MiB", limit >> 20);
+                    if *name == "numbers" {
+                        let keys: Vec<_> = (0..rows.len())
+                            .map(|i| match rows[i][0] {
+                                fdb::Value::Int64(n) => (n * 7919 % 1009, n),
+                                ref other => panic!("{other:?}"),
+                            })
+                            .collect();
+                        // One worker reads the rows in their order.
+                        assert!(keys.is_sorted());
+                    }
+                }
+                std::fs::remove_dir_all(db.close()).unwrap();
+            });
+        }
+    });
 }

@@ -231,7 +231,7 @@ impl WindowSink {
                 None
             };
             if let Some(validator) = key_validator.as_mut() {
-                validator.validate(&eb.batch, &self.order_by, fallback.as_deref(), ctx)?;
+                validator.validate(&eb.batch, &self.order_by, fallback.as_ref(), ctx)?;
             }
             if self.partition_by.is_empty() {
                 partition.push(eb, ctx)?;
@@ -242,7 +242,7 @@ impl WindowSink {
                 let part_key = if let Some(keys) = &encoded {
                     prefix.extract(keys.key_at(i))?
                 } else {
-                    fallback.as_ref().unwrap()[i].as_slice()
+                    fallback.as_ref().unwrap().key_at(i)
                 };
                 let changed = cur_part_key.as_deref().is_some_and(|pk| pk != part_key);
                 if changed {

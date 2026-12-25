@@ -157,16 +157,9 @@ fn topk_gather_copies_only_the_surviving_rows() {
         })
         .collect();
     let picks = [(0u32, 3u32), (0, 7), (2, 0), (2, 49), (3, 12)];
-    let entries: Vec<TopKEntry> = picks
-        .iter()
-        .map(|&(batch_idx, row_idx)| TopKEntry {
-            key: Vec::new(),
-            batch_idx,
-            row_idx,
-        })
-        .collect();
+    let survivors = picks.map(|(batch, row)| (batch, row, 0));
     let (gathered, profile) = measure(false, || {
-        gather_entries_into_batch(&schema, &batches, &entries).unwrap()
+        gather_survivors_into_batch(&schema, &batches, &survivors).unwrap()
     });
     let payload: usize = [(0, 3), (2, 0), (2, 49), (3, 12)]
         .iter()
@@ -490,12 +483,12 @@ fn numeric_sort_key_bytes_match_sql_comparison() {
                 asc,
                 nulls_first,
             };
-            let mut keys = empty_row_keys(values.len(), None).unwrap();
-            append_order_column(&cv, &spec, SortKeyType::Numeric, &mut keys).unwrap();
+            let column = KeyColumn::order(&cv, &spec, SortKeyType::Numeric);
+            let keys = encode_keys(&[column], None, values.len(), None).unwrap();
             for (a, va) in values.iter().enumerate() {
                 for (b, vb) in values.iter().enumerate() {
                     assert_eq!(
-                        keys[a].cmp(&keys[b]),
+                        keys.key_at(a).cmp(keys.key_at(b)),
                         compare_sort_values(va, vb, asc, nulls_first).unwrap(),
                         "mismatch for {va:?} and {vb:?}"
                     );
@@ -2007,7 +2000,7 @@ fn cancellation_wakes_sort_admission_waiting_for_a_charged_flush() {
 }
 
 #[test]
-fn refused_candidate_key_column_allocates_nothing() {
+fn refused_candidate_keys_allocate_nothing() {
     let config = ExecutionConfig {
         memory_limit_bytes: 4096,
         ..ExecutionConfig::default()
@@ -2016,19 +2009,23 @@ fn refused_candidate_key_column_allocates_nothing() {
     let cancelled = AtomicBool::new(false);
     let ctx = ExecContext::for_test(&[], &config, &stats, &cancelled);
     let values = ColumnarValue::Scalar(Value::VarChar("x".repeat(128)));
-    let mut keys = vec![Vec::new(); 2];
+    let spec = SortKeySpec {
+        expr: VecExpr::Literal(Value::Null),
+        asc: true,
+        nulls_first: true,
+    };
+    let columns = [KeyColumn::plain(&values, &spec)];
     let mut budget = ctx.reserve_memory("topk_candidate_keys");
     let mut competitor = ctx.memory_manager().reserve("competitor", None);
     competitor.try_grow(competitor.available_bytes()).unwrap();
 
     let allocations = crate::test_alloc::AllocScope::start();
-    let result = prepare_key_column(&values, &mut keys, Some(&mut budget));
+    let result = encode_keys(&columns, None, 2, Some(&mut budget));
     let metrics = allocations.snapshot();
     drop(allocations);
 
     assert!(matches!(result, Err(Error::MemoryLimitExceeded { .. })));
     assert_eq!(metrics.alloc_count, 0, "{metrics:?}");
-    assert!(keys.iter().all(Vec::is_empty));
     drop((competitor, budget));
     assert_eq!(ctx.memory_manager().used_bytes(), 0);
 }
@@ -2184,11 +2181,7 @@ fn topk_charges_owned_long_keys_for_retained_rows() {
     let mut local = sink.init_local(&ctx).unwrap();
     sink.consume(batch, &mut local, &ctx).unwrap();
     assert_eq!(local.heap.len(), 2);
-    let key_bytes = local
-        .heap
-        .iter()
-        .map(|entry| entry.key.capacity())
-        .sum::<usize>();
+    let key_bytes = local.key_bytes;
     assert!(key_bytes >= 8192);
     let actual_retained_bytes = staged_total_bytes(&local.sort.batches);
     assert!(actual_retained_bytes <= retained_bytes);
@@ -3702,5 +3695,67 @@ fn sort_gate_held_through_long_physical_io_keeps_relief_and_cancellation_live() 
         drop(output);
         assert_eq!(manager.used_bytes(), 0);
         assert_eq!(ctx.spill_manager().active_file_count(), 0);
+    }
+}
+
+#[test]
+fn keys_in_one_buffer_equal_those_of_each_row() {
+    // Short and long values in turn, so that rows are encoded alone and together.
+    let schema = arrow_schema_from_types(&[
+        ("n", DataType::Int64, true),
+        ("text", DataType::VarChar, true),
+    ]);
+    let rows: Vec<Vec<Value>> = (0..1000i64)
+        .map(|i| {
+            let text = match i % 97 {
+                0 => Value::Null,
+                1 => Value::VarChar("long\0".repeat(5000)),
+                2 => Value::VarChar("x".repeat(9000)),
+                n => Value::VarChar("s".repeat(n as usize % 20)),
+            };
+            let n = if i % 7 == 0 {
+                Value::Null
+            } else {
+                Value::Int64(i % 13 - 6)
+            };
+            vec![n, text]
+        })
+        .collect();
+    let batch = rows_to_record_batch(&schema, &rows).unwrap();
+    let array = |i: usize| ColumnarValue::Array(Arc::clone(batch.column(i)));
+    let dynamic = |i: usize| ColumnarValue::Dynamic(rows.iter().map(|r| r[i].clone()).collect());
+    let scalar = Value::VarChar("scalar".into());
+    let spec = |asc, nulls_first| SortKeySpec {
+        expr: VecExpr::Literal(Value::Null),
+        asc,
+        nulls_first,
+    };
+    let specs = [spec(true, false), spec(false, false), spec(false, true)];
+    let values = ColumnarValue::Scalar(scalar.clone());
+    let expected: Vec<Vec<u8>> = rows
+        .iter()
+        .map(|row| {
+            let mut key = Vec::new();
+            for (value, spec) in [&row[0], &row[1], &scalar].into_iter().zip(&specs) {
+                encode_value_ordered(value, spec.asc, spec.nulls_first, &mut key);
+            }
+            for value in row {
+                encode_value_ordered(value, true, false, &mut key);
+            }
+            key
+        })
+        .collect();
+    for columns in [[array(0), array(1)], [dynamic(0), dynamic(1)]] {
+        let columns: Vec<_> = columns
+            .iter()
+            .chain([&values])
+            .zip(&specs)
+            .map(|(column, spec)| KeyColumn::plain(column, spec))
+            .collect();
+        let keys = encode_keys(&columns, Some(&batch), rows.len(), None).unwrap();
+        keys.validate_for_rows(rows.len()).unwrap();
+        for (row, expected) in expected.iter().enumerate() {
+            assert_eq!(keys.key_at(row), expected, "row {row}");
+        }
     }
 }

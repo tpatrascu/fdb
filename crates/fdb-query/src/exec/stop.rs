@@ -16,8 +16,9 @@
 //! needs one too,** because everything it calls may look at the flag, now or later.
 
 use std::cell::RefCell;
+use std::cmp::Ordering;
 use std::marker::PhantomData;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use arrow_array::{Array, ArrayRef, RecordBatch, UInt32Array, make_array};
@@ -139,7 +140,7 @@ pub fn check() -> Result<()> {
     let stopped = CURRENT.with_borrow(|current| {
         current
             .as_ref()
-            .is_some_and(|current| current.flag.load(Ordering::Relaxed))
+            .is_some_and(|current| current.flag.load(AtomicOrdering::Relaxed))
     });
     if stopped {
         Err(Error::Cancelled)
@@ -182,13 +183,13 @@ impl Cancellation {
 
     #[doc(hidden)]
     pub fn is_cancelled(&self) -> bool {
-        self.flag.load(Ordering::Acquire)
+        self.flag.load(AtomicOrdering::Acquire)
     }
 
     /// Cannot be undone.
     #[doc(hidden)]
     pub fn cancel(&self) {
-        self.flag.store(true, Ordering::Release);
+        self.flag.store(true, AtomicOrdering::Release);
         for (_, stop) in &self.lock_links().stops {
             stop();
         }
@@ -255,31 +256,47 @@ impl Poller {
     }
 }
 
-/// Sort `items` by `cmp`, a total order without equal items. `bytes` is the size of what they stand
-/// for. The sort of the standard library cannot be stopped, so inside of [`polling`] it only gets
-/// inputs that are quick to sort.
-pub(crate) fn sort(
-    items: &mut Vec<u32>,
+/// Sort `items` by `cmp`, a total order. Equal items keep their order. `bytes` is the size of what
+/// they stand for. Needs memory for a copy of `items`.
+///
+/// The sort of the standard library cannot be stopped, so if somebody can stop this thread, it only
+/// gets inputs that are quick to sort.
+pub(crate) fn sort<T: Copy>(
+    items: &mut Vec<T>,
     bytes: usize,
-    mut cmp: impl FnMut(&u32, &u32) -> std::cmp::Ordering,
+    mut cmp: impl FnMut(&T, &T) -> Ordering,
 ) -> Result<()> {
     const QUICK_ITEMS: usize = 4096;
     let average = bytes / items.len().max(1);
     if !is_polling() || (items.len() <= QUICK_ITEMS && bytes <= INTERVAL * 4) {
-        items.sort_unstable_by(cmp);
+        items.sort_by(cmp);
         return Ok(());
     }
-    let mut poller = Poller::default();
     let mut width = (INTERVAL / (average + 1)).clamp(1, QUICK_ITEMS);
     for run in items.chunks_mut(width) {
-        run.sort_unstable_by(&mut cmp);
+        run.sort_by(&mut cmp);
         check()?;
     }
-    let mut merged: Vec<u32> = Vec::with_capacity(items.len());
+    let mut poller = Poller::default();
+    let mut merged: Vec<T> = Vec::with_capacity(items.len());
     while width < items.len() {
         merged.clear();
         for pair in items.chunks(width.saturating_mul(2)) {
             let (mut a, mut b) = pair.split_at(width.min(pair.len()));
+            if let ([first_a, .., last_a], [first_b, .., last_b]) = (a, b) {
+                // Often the input is in order already, or in the opposite one.
+                if cmp(last_a, first_b).is_le() {
+                    merged.extend_from_slice(pair);
+                    check()?;
+                    continue;
+                }
+                if cmp(last_b, first_a).is_lt() {
+                    merged.extend_from_slice(b);
+                    merged.extend_from_slice(a);
+                    check()?;
+                    continue;
+                }
+            }
             while let ([x, rest_a @ ..], [y, rest_b @ ..]) = (a, b) {
                 poller.spend(average)?;
                 if cmp(x, y).is_le() {
@@ -299,32 +316,39 @@ pub(crate) fn sort(
     Ok(())
 }
 
+/// Rows of a column that are quick to copy.
+const QUICK_ROWS: usize = 64 * 1024;
+
+/// [`arrow_select::concat::concat`] for at least one array.
+pub(crate) fn concat(arrays: &[ArrayRef]) -> Result<ArrayRef> {
+    let rows: usize = arrays.iter().map(|array| array.len()).sum();
+    if !is_polling() || rows <= QUICK_ROWS {
+        check()?;
+        let arrays: Vec<&dyn Array> = arrays.iter().map(ArrayRef::as_ref).collect();
+        return Ok(arrow_select::concat::concat(&arrays)?);
+    }
+    let parts: Vec<_> = arrays.iter().map(|array| array.to_data()).collect();
+    let capacity = Capacities::Array(rows);
+    let mut out = MutableArrayData::with_capacities(parts.iter().collect(), false, capacity);
+    for (i, part) in parts.iter().enumerate() {
+        for start in (0..part.len()).step_by(QUICK_ROWS) {
+            check()?;
+            out.try_extend(i, start, part.len().min(start + QUICK_ROWS))?;
+        }
+    }
+    Ok(make_array(out.freeze()))
+}
+
 /// [`arrow_select::concat::concat_batches`] for a schema with columns.
 pub(crate) fn concat_batches(schema: &SchemaRef, batches: &[RecordBatch]) -> Result<RecordBatch> {
-    /// Rows that are quick to copy.
-    const QUICK_ROWS: usize = 64 * 1024;
     let rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
     if !is_polling() || rows <= QUICK_ROWS {
         check()?;
         return Ok(arrow_select::concat::concat_batches(schema, batches)?);
     }
-    let concat = |column: usize| -> Result<ArrayRef> {
-        let parts: Vec<_> = batches
-            .iter()
-            .map(|batch| batch.column(column).to_data())
-            .collect();
-        let mut out = MutableArrayData::with_capacities(
-            parts.iter().collect(),
-            false,
-            Capacities::Array(rows),
-        );
-        for (i, part) in parts.iter().enumerate() {
-            for start in (0..part.len()).step_by(QUICK_ROWS) {
-                check()?;
-                out.try_extend(i, start, part.len().min(start + QUICK_ROWS))?;
-            }
-        }
-        Ok(make_array(out.freeze()))
+    let concat = |column: usize| {
+        let parts = batches.iter().map(|batch| Arc::clone(batch.column(column)));
+        concat(&parts.collect::<Vec<_>>())
     };
     let columns = (0..schema.fields().len())
         .map(concat)
@@ -332,13 +356,39 @@ pub(crate) fn concat_batches(schema: &SchemaRef, batches: &[RecordBatch]) -> Res
     Ok(RecordBatch::try_new(Arc::clone(schema), columns)?)
 }
 
-/// [`arrow_select::take::take_record_batch`] for a batch with columns.
-pub(crate) fn take_batch(batch: &RecordBatch, rows: &UInt32Array) -> Result<RecordBatch> {
-    let take = |column: &ArrayRef| -> Result<ArrayRef> {
+/// Whether [`take`] needs memory for a second copy of as many rows.
+pub(crate) fn copies_twice(rows: usize) -> bool {
+    is_polling() && rows > QUICK_ROWS
+}
+
+/// [`arrow_select::take::take`], see [`copies_twice`].
+pub(crate) fn take(array: &dyn Array, rows: &UInt32Array) -> Result<ArrayRef> {
+    check()?;
+    if !copies_twice(rows.len()) {
+        return Ok(arrow_select::take::take(array, rows, None)?);
+    }
+    let mut parts = Vec::with_capacity(rows.len().div_ceil(QUICK_ROWS));
+    for start in (0..rows.len()).step_by(QUICK_ROWS) {
         check()?;
-        Ok(arrow_select::take::take(column.as_ref(), rows, None)?)
-    };
-    let columns = batch.columns().iter().map(take).collect::<Result<_>>()?;
+        let rows = rows.slice(start, QUICK_ROWS.min(rows.len() - start));
+        parts.push(arrow_select::take::take(array, &rows, None)?);
+    }
+    concat(&parts)
+}
+
+/// [`arrow_select::take::take_record_batch`], which copies one column after the other. See
+/// [`copies_twice`].
+pub(crate) fn take_batch(batch: &RecordBatch, rows: &UInt32Array) -> Result<RecordBatch> {
+    if batch.num_columns() == 0 || !copies_twice(rows.len()) {
+        check()?;
+        return Ok(arrow_select::take::take_record_batch(batch, rows)?);
+    }
+    // Without columns, this only checks that the rows exist.
+    arrow_select::take::take_record_batch(&batch.project(&[])?, rows)?;
+    let columns = batch.columns().iter();
+    let columns = columns
+        .map(|column| take(column.as_ref(), rows))
+        .collect::<Result<_>>()?;
     Ok(RecordBatch::try_new(batch.schema(), columns)?)
 }
 
@@ -409,18 +459,18 @@ mod tests {
         let add = |n: usize| {
             let count = Arc::clone(&count);
             move || {
-                count.fetch_add(n, Ordering::Relaxed);
+                count.fetch_add(n, AtomicOrdering::Relaxed);
             }
         };
         let statement: Arc<Cancellation> = Arc::default();
         let kept = statement.link(add(1));
         drop(statement.link(add(10)));
-        assert_eq!(count.load(Ordering::Relaxed), 0);
+        assert_eq!(count.load(AtomicOrdering::Relaxed), 0);
         statement.cancel();
-        assert_eq!(count.load(Ordering::Relaxed), 1);
+        assert_eq!(count.load(AtomicOrdering::Relaxed), 1);
         // Too late for `cancel` to find it.
         let late = statement.link(add(100));
-        assert_eq!(count.load(Ordering::Relaxed), 101);
+        assert_eq!(count.load(AtomicOrdering::Relaxed), 101);
         drop((kept, late));
         assert!(statement.lock_links().stops.is_empty());
     }
@@ -430,18 +480,58 @@ mod tests {
         let flag: Arc<AtomicBool> = Arc::default();
         for n in [0u32, 1, 2, 4095, 4096, 4097, 30_000] {
             for bytes in [0, 1 << 20, 1 << 30] {
-                let key = |i: u32| (i.wrapping_mul(2_654_435_761) >> 20, i);
-                let by_key = |a: &u32, b: &u32| key(*a).cmp(&key(*b));
-                let mut expected: Vec<u32> = (0..n).collect();
-                expected.sort_by_key(|&i| key(i));
-                let mut items: Vec<u32> = (0..n).collect();
-                polling(&flag, || sort(&mut items, bytes, by_key)).unwrap();
-                assert!(items == expected, "{n} items, {bytes} bytes");
+                // Few and many different keys, and keys that are in order or in the opposite one.
+                let keys: [fn(u32) -> u32; 5] = [
+                    |i| i.wrapping_mul(2_654_435_761) >> 20,
+                    |i| i.wrapping_mul(2_654_435_761) >> 30,
+                    |i| i / 5,
+                    |i| !(i / 5),
+                    |_| 0,
+                ];
+                for (k, key) in keys.iter().enumerate() {
+                    let mut expected: Vec<u32> = (0..n).collect();
+                    expected.sort_by_key(|&i| (key(i), i));
+                    let mut items: Vec<u32> = (0..n).collect();
+                    let by_key = |a: &u32, b: &u32| key(*a).cmp(&key(*b));
+                    polling(&flag, || sort(&mut items, bytes, by_key)).unwrap();
+                    assert!(items == expected, "{n} items, {bytes} bytes, key {k}");
+                }
             }
         }
-        flag.store(true, Ordering::Relaxed);
+        flag.store(true, AtomicOrdering::Relaxed);
         let mut items: Vec<u32> = (0..30_000).collect();
         let stopped = polling(&flag, || sort(&mut items, 0, |a, b| b.cmp(a)));
         assert!(matches!(stopped, Err(Error::Cancelled)));
+    }
+
+    #[test]
+    fn copying_that_can_be_stopped_gives_the_same_rows() {
+        let n = 3 * QUICK_ROWS + 5;
+        let numbers = (0..n as i64).map(|i| (i % 7 != 0).then_some(i));
+        let texts = (0..n).map(|i| (i % 5 != 0).then(|| "x".repeat(i % 30)));
+        let columns: [ArrayRef; 2] = [
+            Arc::new(arrow_array::Int64Array::from_iter(numbers)),
+            Arc::new(arrow_array::StringViewArray::from_iter(texts)),
+        ];
+        let rows = (0..n).map(|i| (i % 11 != 0).then_some((i * 7919 % n) as u32));
+        let rows = UInt32Array::from_iter(rows);
+        let flag: Arc<AtomicBool> = Arc::default();
+        for column in &columns {
+            let taken = polling(&flag, || take(column, &rows)).unwrap();
+            assert_eq!(&taken, &take(column, &rows).unwrap());
+            let parts = [Arc::clone(column), taken];
+            let joined = polling(&flag, || concat(&parts)).unwrap();
+            assert_eq!(&joined, &concat(&parts).unwrap());
+        }
+        let batch = RecordBatch::try_from_iter([("n", Arc::clone(&columns[0]))]).unwrap();
+        let taken = polling(&flag, || take_batch(&batch, &rows)).unwrap();
+        assert_eq!(taken, take_batch(&batch, &rows).unwrap());
+        let missing = UInt32Array::from(vec![n as u32; n]);
+        assert!(polling(&flag, || take_batch(&batch, &missing)).is_err());
+        flag.store(true, AtomicOrdering::Relaxed);
+        polling(&flag, || {
+            assert!(matches!(take(&columns[0], &rows), Err(Error::Cancelled)));
+            assert!(matches!(concat(&columns[..1]), Err(Error::Cancelled)));
+        });
     }
 }

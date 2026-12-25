@@ -152,8 +152,10 @@ pub(super) fn compute_single_partition_peers(
     let ord_keys = encode_order_keys(sorted_batch, order_by, ctx.params, Some(&mut keys_memory))?;
     let mut g_start = 0usize;
     let mut d_rank = 1i64;
+    let mut poller = Poller::default();
     for pos in 0..n {
-        if pos > 0 && ord_keys[pos - 1] != ord_keys[pos] {
+        poller.spend(16)?;
+        if pos > 0 && ord_keys.key_at(pos - 1) != ord_keys.key_at(pos) {
             peer_end[g_start..pos].fill(pos - 1);
             g_start = pos;
             d_rank += 1;

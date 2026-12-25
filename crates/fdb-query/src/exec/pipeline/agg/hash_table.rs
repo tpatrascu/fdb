@@ -133,7 +133,7 @@ impl HashAggTable {
                 cols.push(gcol.into_arrow_array());
             }
             for acc in accs {
-                acc.append_partial_arrays(&mut cols);
+                acc.append_partial_arrays(&mut cols)?;
             }
             RecordBatch::try_new(Arc::clone(partial_schema), cols)?
         };
@@ -278,7 +278,7 @@ impl HashAggTable {
                             Err(_) => columnar_payload_bytes(arg, row),
                         };
                         let mut ord_bytes = 0usize;
-                        if !state.order_specs.is_empty() {
+                        if state.bags.has_order() {
                             for ov in &eval.order_vals {
                                 ord_bytes = ord_bytes
                                     .saturating_add(
@@ -291,7 +291,7 @@ impl HashAggTable {
                                 .saturating_add(24);
                         }
                         payload = payload
-                            .saturating_add(size_of::<ArrayAggEntry>())
+                            .saturating_add(ArrayAggState::VALUE_BYTES)
                             .saturating_add(v_bytes)
                             .saturating_add(ord_bytes);
                     }
@@ -301,7 +301,7 @@ impl HashAggTable {
                         let v_bytes = columnar_payload_bytes(arg, row);
                         let s_bytes = columnar_payload_bytes(sep, row);
                         let mut ord_bytes = 0usize;
-                        if !state.order_specs.is_empty() {
+                        if state.bags.has_order() {
                             for ov in &eval.order_vals {
                                 ord_bytes = ord_bytes
                                     .saturating_add(
@@ -314,7 +314,7 @@ impl HashAggTable {
                                 .saturating_add(24);
                         }
                         payload = payload
-                            .saturating_add(size_of::<StringAggEntry>())
+                            .saturating_add(StringAggState::VALUE_BYTES)
                             .saturating_add(v_bytes)
                             .saturating_add(s_bytes)
                             .saturating_add(ord_bytes);
@@ -583,7 +583,7 @@ impl HashAggTable {
                 cols.push(gcol.arrow_array_range(start, end));
             }
             for acc in &self.accs {
-                acc.append_partial_arrays_range(start, end, &mut cols);
+                acc.append_partial_arrays_range(start, end, &mut cols)?;
             }
             RecordBatch::try_new(Arc::clone(partial_schema), cols)?
         };

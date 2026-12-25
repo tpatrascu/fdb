@@ -84,13 +84,15 @@ impl WindowPartitionEvaluator<'_> {
             };
             let mut bytes = n.saturating_mul(row_bytes).saturating_add(384);
             if matches!(wf.output_type, DataType::VarChar | DataType::VarBytes) {
-                let max_payload = (0..n)
-                    .map(|row| {
-                        crate::exec::spill::run_file::spill_gather_row_bytes(&sorted.batch, row)
-                    })
-                    .chain(ctx.params.iter().map(value_payload_bytes))
-                    .max()
-                    .unwrap_or_default();
+                let params = ctx.params.iter().map(value_payload_bytes);
+                let mut max_payload = params.max().unwrap_or_default();
+                let mut poller = Poller::default();
+                for row in 0..n {
+                    poller.spend(16)?;
+                    let bytes =
+                        crate::exec::spill::run_file::spill_gather_row_bytes(&sorted.batch, row);
+                    max_payload = max_payload.max(bytes);
+                }
                 bytes =
                     bytes.saturating_add(window_view_output_bound(n.saturating_mul(max_payload)));
             }
@@ -323,23 +325,23 @@ impl WindowPartitionEvaluator<'_> {
             }
 
             let mut key_memory = ctx.reserve_memory("window_peer_keys");
-            let mut keys = if self.order_by.is_empty() {
-                Vec::new()
+            let keys = if self.order_by.is_empty() {
+                None
             } else {
-                encode_order_keys(
+                Some(encode_order_keys(
                     &batch.batch,
                     self.order_by,
                     ctx.params,
                     Some(&mut key_memory),
-                )?
+                )?)
             };
             let same_peer = |row: usize| {
-                if keys.is_empty() {
-                    block_start + row > 0
-                } else if row == 0 {
-                    previous_key.as_ref() == Some(&keys[0])
-                } else {
-                    keys[row - 1] == keys[row]
+                let Some(keys) = &keys else {
+                    return block_start + row > 0;
+                };
+                match row {
+                    0 => previous_key.as_deref() == Some(keys.key_at(0)),
+                    _ => keys.key_at(row - 1) == keys.key_at(row),
                 }
             };
             if needs_peer_group_buffering {
@@ -398,7 +400,7 @@ impl WindowPartitionEvaluator<'_> {
                     emit,
                 )?;
             }
-            previous_key = keys.pop();
+            previous_key = keys.as_ref().map(|keys| keys.key_at(rows - 1).to_vec());
             drop(keys);
             previous_key_memory.release_all();
             if let Some(key) = &previous_key {

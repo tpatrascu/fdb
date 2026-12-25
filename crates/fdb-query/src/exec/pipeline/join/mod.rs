@@ -204,7 +204,8 @@ pub(crate) fn concat_exec_batches(schema: &SchemaRef, batches: &[ExecBatch]) -> 
     let batch = if schema.fields().is_empty() {
         zero_col_record_batch(Arc::clone(schema), total_rows)?
     } else {
-        concat::concat_batches(schema, batches.iter().map(|b| &b.batch))?
+        let batches: Vec<_> = batches.iter().map(|b| b.batch.clone()).collect();
+        crate::exec::stop::concat_batches(schema, &batches)?
     };
     let weights = if batches.iter().any(|b| b.weights.is_some()) {
         let mut merged = Vec::new();

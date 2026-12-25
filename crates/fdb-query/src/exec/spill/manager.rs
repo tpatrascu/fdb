@@ -73,7 +73,7 @@ impl SpillFile {
 
 impl Drop for SpillFile {
     fn drop(&mut self) {
-        let _ = fs::remove_file(&self.path);
+        super::closer::remove_file(&self.path);
         let bytes = *self.tracked_bytes.get_mut();
         self.directory
             .active_bytes

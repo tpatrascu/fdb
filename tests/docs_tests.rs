@@ -232,6 +232,25 @@ const FORBIDDEN_IDENTIFIERS: &[(&str, &str)] = &[
         "DataType::from_u8",
         "removed in Phase G3.1: DataType now encodes as 1 byte (scalars 1..=9) or 2 bytes (List tags 10..=13 + elem); use DataType::decode",
     ),
+    (
+        "is_dead_slot",
+        "classify_vacuum_slots, which looks at all readers",
+    ),
+    (
+        "is_dead_locked",
+        "classify_vacuum_slots, which looks at all readers",
+    ),
+    (
+        "dead_slot_predicate",
+        "classify_vacuum_slots, which looks at all readers",
+    ),
+    (
+        "encode_columnar_sort_key",
+        "EncodedKeys from sort/row_keys.rs",
+    ),
+    ("prepare_key_column", "EncodedKeys from sort/row_keys.rs"),
+    ("ArrayAggEntry", "the bags of agg/bag.rs"),
+    ("StringAggEntry", "the bags of agg/bag.rs"),
 ];
 
 /// Repo-root Markdown files that are part of the gate alongside `docs/*.md`.

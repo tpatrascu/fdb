@@ -69,39 +69,19 @@ pub(super) fn partition_and_sort(
         .iter()
         .any(|cv| matches!(cv, ColumnarValue::Dynamic(_)));
     let mut perm: Vec<u32> = (0..n_u32).collect();
-    let mut ord_keys = Vec::new();
+    let mut ord_keys = EncodedKeys::new();
     if !has_dynamic {
-        if let Some(memory) = memory.as_mut() {
-            memory.try_grow(n.saturating_mul(size_of::<Vec<u8>>()))?;
-        }
-        ord_keys = vec![Vec::new(); n];
-        for (cv, spec) in ord_evals.iter().zip(order_by) {
-            let scratch = crate::exec::pipeline::sort::prepare_key_column(
-                cv,
-                &mut ord_keys,
-                memory.as_mut(),
-            )?;
-            encode_columnar_sort_key(cv, spec.asc, spec.nulls_first, &mut ord_keys)?;
-            if let Some(memory) = memory.as_mut() {
-                memory.shrink(scratch);
-            }
-        }
+        let columns = ord_evals.iter().zip(order_by);
+        let columns: Vec<_> = columns.map(|(cv, o)| KeyColumn::plain(cv, o)).collect();
+        ord_keys = encode_keys(&columns, None, n, memory.as_mut())?;
     } else if let Some(memory) = memory.as_mut() {
-        let max_payload = ord_evals
-            .iter()
-            .flat_map(|column| {
-                (0..n).map(move |row| {
-                    crate::exec::pipeline::sort::cloned_value_heap_bytes(column, row)
-                })
-            })
-            .max()
-            .unwrap_or_default();
+        let max_payload = crate::exec::pipeline::sort::max_value_heap_bytes(&ord_evals, n)?;
         memory.try_grow(max_payload.saturating_mul(2))?;
     }
 
     let compare_order = |a: usize, b: usize| -> Result<Ordering> {
         if !has_dynamic {
-            return Ok(ord_keys[a].cmp(&ord_keys[b]));
+            return Ok(ord_keys.key_at(a).cmp(ord_keys.key_at(b)));
         }
         for (cv, spec) in ord_evals.iter().zip(order_by) {
             let lhs = cv.value_at(a)?;
@@ -114,25 +94,25 @@ pub(super) fn partition_and_sort(
         Ok(Ordering::Equal)
     };
 
-    let ties = if tie_rows {
-        if let Some(memory) = memory.as_mut() {
-            memory.try_grow(
-                exec_batch_memory_bytes(input_batch)
-                    .saturating_mul(3)
-                    .saturating_add(n * 48),
-            )?;
-        }
-        Some(crate::index::key::encode_row_key_columns(
-            &input_batch.batch,
-        )?)
-    } else {
-        None
+    let ties = match tie_rows {
+        true => Some(encode_keys(
+            &[],
+            Some(&input_batch.batch),
+            n,
+            memory.as_mut(),
+        )?),
+        false => None,
     };
     let tie = |a: u32, b: u32| {
-        ties.as_ref()
-            .map_or(Ordering::Equal, |t| t[a as usize].cmp(&t[b as usize]))
+        ties.as_ref().map_or(Ordering::Equal, |t| {
+            t.key_at(a as usize).cmp(t.key_at(b as usize))
+        })
     };
-    let compare_part = |a: u32, b: u32| part_keys[a as usize].cmp(&part_keys[b as usize]);
+    let compare_part = |a: u32, b: u32| {
+        part_keys
+            .key_at(a as usize)
+            .cmp(part_keys.key_at(b as usize))
+    };
     if has_dynamic {
         try_sort_by(&mut perm, |a, b| {
             let part_order = compare_part(a, b);
@@ -143,18 +123,34 @@ pub(super) fn partition_and_sort(
             }
         })?;
     } else {
-        perm.sort_by(|&a, &b| {
+        let tie_bytes = ties.as_ref().map_or(0, |ties| ties.bytes.len());
+        let key_bytes = part_keys.bytes.len() + ord_keys.bytes.len() + tie_bytes;
+        stop::sort(&mut perm, key_bytes, |&a, &b| {
             compare_part(a, b)
-                .then_with(|| ord_keys[a as usize].cmp(&ord_keys[b as usize]))
+                .then_with(|| ord_keys.key_at(a as usize).cmp(ord_keys.key_at(b as usize)))
                 .then_with(|| tie(a, b))
-        });
+        })?;
     }
 
+    let mut copies = 0;
+    if stop::copies_twice(n) {
+        let columns = input_batch.batch.columns().iter();
+        let largest = columns.map(|column| column.get_array_memory_size()).max();
+        copies = largest.unwrap_or_default();
+    }
+    if let Some(memory) = memory.as_mut() {
+        memory.try_grow(copies)?;
+    }
     let sorted_batch = reorder_batch(input_batch, &perm)?;
+    if let Some(memory) = memory.as_mut() {
+        memory.shrink(copies);
+    }
 
     let mut partitions = Vec::new();
     let mut p_start = 0usize;
+    let mut poller = Poller::default();
     for i in 1..n {
+        poller.spend(16)?;
         if !partition_by.is_empty() && compare_part(perm[i - 1], perm[i]) != Ordering::Equal {
             partitions.push(PartitionSpan {
                 start: p_start,
@@ -184,6 +180,7 @@ pub(super) fn partition_and_sort(
             let mut g_start = 0usize;
             let mut d_rank = 1i64;
             for pos in 0..part_len {
+                poller.spend(16)?;
                 let g = span.start + pos;
                 if pos > 0
                     && compare_order(perm[g - 1] as usize, perm[g] as usize)? != Ordering::Equal
@@ -223,7 +220,7 @@ fn take_sub_batch(batch: &RecordBatch, indices: &[u32]) -> Result<RecordBatch> {
         return zero_col_record_batch(batch.schema(), indices.len());
     }
     let idx = UInt32Array::from(indices.to_vec());
-    Ok(take::take_record_batch(batch, &idx)?)
+    stop::take_batch(batch, &idx)
 }
 
 #[inline]
@@ -252,11 +249,13 @@ fn frame_active_rows(
     partitions: &[PartitionSpan],
     peer_start: &[usize],
     peer_end: &[usize],
-) -> Vec<bool> {
+) -> Result<Vec<bool>> {
+    let mut poller = Poller::default();
     let mut diff = vec![0i64; n + 1];
     for span in partitions {
         let part_len = span.end - span.start;
         for pos in 0..part_len {
+            poller.spend(0)?;
             let g = span.start + pos;
             if let Some((lo_u, hi_u)) =
                 resolve_frame_bounds(frame, pos, part_len, peer_start[g], peer_end[g])
@@ -272,7 +271,7 @@ fn frame_active_rows(
         running += diff[i];
         active[i] = running > 0;
     }
-    active
+    Ok(active)
 }
 
 /// Evaluate `expr` as a typed array only on `active` rows, placing NULLs at inactive rows.
@@ -306,7 +305,7 @@ fn eval_array_active_mask(
     let sub_batch = take_sub_batch(sorted_batch, &active_indices)?;
     let sub_arr = expr.eval_array(&sub_batch, params, target_type)?;
     let scatter = UInt32Array::from(scatter_idx);
-    Ok(take::take(sub_arr.as_ref(), &scatter, None)?)
+    stop::take(sub_arr.as_ref(), &scatter)
 }
 
 /// Evaluate `expr` as a [`ColumnarValue`] only on `active` rows, placing NULLs at inactive rows.
@@ -345,10 +344,9 @@ fn eval_cv_active_mask(
                 return Ok(ColumnarValue::Scalar(Value::Null));
             }
             let scatter = UInt32Array::from(scatter_idx);
-            Ok(ColumnarValue::Array(take::take(
+            Ok(ColumnarValue::Array(stop::take(
                 sub_arr.as_ref(),
                 &scatter,
-                None,
             )?))
         }
         ColumnarValue::Scalar(Value::Null) => Ok(ColumnarValue::Scalar(Value::Null)),
@@ -468,9 +466,11 @@ pub(super) fn eval_window_column(
         }
         WindowFuncKind::CountStar => {
             let mut vals = Vec::with_capacity(n);
+            let mut poller = Poller::default();
             for span in partitions {
                 let part_len = span.end - span.start;
                 for pos in 0..part_len {
+                    poller.spend(0)?;
                     let g = span.start + pos;
                     if let Some((lo_u, hi_u)) =
                         resolve_frame_bounds(wf.frame, pos, part_len, peer_start[g], peer_end[g])
@@ -512,7 +512,9 @@ fn eval_lag_lead(
     let offsets: Vec<Option<usize>> = if wf.args.len() >= 2 {
         let off_cv = wf.args[1].eval(sorted_batch, params)?;
         let mut out = Vec::with_capacity(n);
+        let mut poller = Poller::default();
         for i in 0..n {
+            poller.spend(64)?;
             out.push(window_offset(off_cv.value_at(i)?)?);
         }
         out
@@ -523,9 +525,11 @@ fn eval_lag_lead(
     // Determine target row index for each row (`None` => use default / NULL).
     let mut target_idx: Vec<Option<u32>> = vec![None; n];
     let mut offset_is_null: Vec<bool> = vec![false; n];
+    let mut poller = Poller::default();
     for span in partitions {
         let part_len = span.end - span.start;
         for pos in 0..part_len {
+            poller.spend(0)?;
             let g = span.start + pos;
             let Some(off) = offsets[g] else {
                 offset_is_null[g] = true;
@@ -585,13 +589,14 @@ fn eval_lag_lead(
     // Fast path when no default argument is needed: single Arrow `take` with nullable UInt32Array!
     let Some(default_arr) = default_arr else {
         let idx = UInt32Array::from(target_idx);
-        return Ok(take::take(val_arr.as_ref(), &idx, None)?);
+        return stop::take(val_arr.as_ref(), &idx);
     };
 
     let values = ColumnReader::from_array(val_arr.as_ref())?;
     let defaults = ColumnReader::from_array(default_arr.as_ref())?;
     let mut vals = Vec::with_capacity(n);
     for i in 0..n {
+        poller.spend(64)?;
         if offset_is_null[i] {
             vals.push(Value::Null);
         } else if let Some(tp) = target_idx[i] {
@@ -654,9 +659,11 @@ fn eval_first_last_value(
     };
 
     let mut pick_idx: Vec<Option<u32>> = Vec::with_capacity(n);
+    let mut poller = Poller::default();
     for span in partitions {
         let part_len = span.end - span.start;
         for pos in 0..part_len {
+            poller.spend(16)?;
             let g = span.start + pos;
             if let Some((lo_u, hi_u)) =
                 resolve_frame_bounds(wf.frame, pos, part_len, peer_start[g], peer_end[g])
@@ -696,7 +703,7 @@ fn eval_first_last_value(
     };
 
     let idx = UInt32Array::from(pick_idx);
-    Ok(take::take(val_arr.as_ref(), &idx, None)?)
+    stop::take(val_arr.as_ref(), &idx)
 }
 
 fn eval_window_count(
@@ -709,7 +716,7 @@ fn eval_window_count(
 ) -> Result<ArrayRef> {
     let n = sorted_batch.num_rows();
     let cv = if wf.args[0].is_fallible() {
-        let active = frame_active_rows(wf.frame, n, partitions, peer_start, peer_end);
+        let active = frame_active_rows(wf.frame, n, partitions, peer_start, peer_end)?;
         eval_cv_active_mask(&wf.args[0], sorted_batch, &active, params)?
     } else {
         wf.args[0].eval(sorted_batch, params)?
@@ -727,6 +734,7 @@ fn eval_window_count(
     // O(N) prefix-sum per partition answers ANY frame [lo..=hi] in O(1)!
     let mut vals = Vec::with_capacity(n);
     let mut prefix = Vec::new();
+    let mut poller = Poller::default();
     for span in partitions {
         let part_len = span.end - span.start;
         prefix.clear();
@@ -738,6 +746,7 @@ fn eval_window_count(
             prefix.push(acc);
         }
         for pos in 0..part_len {
+            poller.spend(16)?;
             let g = span.start + pos;
             if let Some((lo_u, hi_u)) =
                 resolve_frame_bounds(wf.frame, pos, part_len, peer_start[g], peer_end[g])
@@ -767,7 +776,7 @@ fn eval_window_sum(
         _ => return Err(Error::InvalidSchema("non-numeric SUM window".into())),
     };
     let arr = if expr_array_may_fail(&wf.args[0], target) {
-        let active = frame_active_rows(wf.frame, n, partitions, peer_start, peer_end);
+        let active = frame_active_rows(wf.frame, n, partitions, peer_start, peer_end)?;
         eval_array_active_mask(&wf.args[0], sorted_batch, &active, params, target)?
     } else {
         wf.args[0].eval_array(sorted_batch, params, target)?
@@ -814,7 +823,7 @@ fn eval_window_avg(
                 )
             ));
     let cv = if avg_may_fail {
-        let active = frame_active_rows(wf.frame, n, partitions, peer_start, peer_end);
+        let active = frame_active_rows(wf.frame, n, partitions, peer_start, peer_end)?;
         eval_cv_active_mask(&wf.args[0], sorted_batch, &active, params)?
     } else {
         wf.args[0].eval(sorted_batch, params)?
@@ -842,6 +851,7 @@ fn rolling_numeric(
         value: impl Fn(usize) -> Result<Value>,
         mut emit: impl FnMut(Value),
     ) -> Result<()> {
+        let mut poller = Poller::default();
         for span in partitions {
             let len = span.end - span.start;
             let mut acc = StreamAggAcc::new(wf.func, wf.output_type)
@@ -855,10 +865,13 @@ fn rolling_numeric(
                     emit(Value::Null);
                     continue;
                 };
+                poller.spend(64)?;
                 for i in start..lo.min(end) {
+                    poller.spend(64)?;
                     acc.apply(value(span.start + i)?, wf.output_type, -1)?;
                 }
                 for i in end.max(lo)..=hi {
+                    poller.spend(64)?;
                     acc.update(value(span.start + i)?, wf.output_type)?;
                 }
                 (start, end) = (lo, hi + 1);
@@ -902,7 +915,7 @@ fn eval_window_min_max(
         Ordering::Greater
     };
     let arr = if expr_array_may_fail(&wf.args[0], wf.output_type) {
-        let active = frame_active_rows(wf.frame, n, partitions, peer_start, peer_end);
+        let active = frame_active_rows(wf.frame, n, partitions, peer_start, peer_end)?;
         eval_array_active_mask(&wf.args[0], sorted_batch, &active, params, wf.output_type)?
     } else {
         wf.args[0].eval_array(sorted_batch, params, wf.output_type)?
@@ -959,11 +972,13 @@ fn eval_window_min_max(
         }
     };
 
+    let mut poller = Poller::default();
     for span in partitions {
         let part_len = span.end - span.start;
         let mut queue = VecDeque::new();
         let mut next = 0;
         for pos in 0..part_len {
+            poller.spend(16)?;
             let g = span.start + pos;
             let Some((lo, hi)) =
                 resolve_frame_bounds(wf.frame, pos, part_len, peer_start[g], peer_end[g])
@@ -975,6 +990,7 @@ fn eval_window_min_max(
             }
             next = next.max(lo);
             while next <= hi {
+                poller.spend(16)?;
                 let i = span.start + next;
                 if !arr.is_null(i) {
                     while queue.back().is_some_and(|&j| cmp_at(i, j) == want) {
@@ -989,7 +1005,7 @@ fn eval_window_min_max(
     }
 
     let idx = UInt32Array::from(pick_idx);
-    Ok(take::take(arr.as_ref(), &idx, None)?)
+    stop::take(arr.as_ref(), &idx)
 }
 
 fn values_to_typed_array(vals: &[Value], target: DataType) -> Result<ArrayRef> {

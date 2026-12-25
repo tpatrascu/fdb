@@ -2,7 +2,6 @@ use super::*;
 
 /// Sequential writer producing a checksummed Format v1 `.run` or `.spine` file.
 pub struct RunFileWriter {
-    spill_file: Option<Arc<SpillFile>>,
     spill_mgr: Option<Arc<SpillManager>>,
     fd_pool: Arc<RunFdPool>,
     /// Final published path of this run (equals `write_path` for ephemeral/standalone runs).
@@ -14,6 +13,8 @@ pub struct RunFileWriter {
     /// Managed writable leases can be evicted between positional appends.
     writable: Option<WritableRun>,
     pub(super) file: Option<File>,
+    /// After the open files, so that they are closed before it is deleted.
+    spill_file: Option<Arc<SpillFile>>,
     identity: FileIdentity,
     standalone_handle: bool,
     poisoned: bool,

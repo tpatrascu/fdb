@@ -11,7 +11,8 @@
 //! the current `RowId` of every name.
 //!
 //! A change deletes the row and inserts a new one. An update in place would keep all versions on
-//! one leaf, which a long-running query fills until writes fail with `PageVersionChainFull`.
+//! one leaf. Queries that began at many different commits can fill it, and then writes fail with
+//! `PageVersionChainFull`.
 
 use std::collections::BTreeMap;
 use std::ops::Deref;

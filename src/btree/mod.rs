@@ -807,11 +807,10 @@ pub(crate) fn leaf_index_entries(
 ) -> Result<(Vec<Vec<u8>>, RowId)> {
     let _smo = table.smo_lock.read().unwrap();
     let schema = table.schema_snapshot();
-    let horizon = txn_mgr.oldest_active_read_ts();
     let (leaf_id, _) = descend_to_leaf(bp, table, from)?;
     let guard = bp.fetch_read(leaf_id)?;
     let leaf = PaxLeafRef::new(&guard)?;
-    let dead = txn_mgr.classify_vacuum_slots(&leaf, horizon).dead_slots;
+    let dead = txn_mgr.classify_vacuum_slots(&leaf).dead_slots;
     let mut entries = Vec::with_capacity(leaf.occupied_count());
     for slot in 0..leaf.slot_capacity() {
         let row_id = RowId(leaf.row_ids()[slot]);
@@ -1134,8 +1133,7 @@ fn insert_row_under_smo_write(
             }
 
             // Step 1: Vacuum dead MVCC versions + compact heap & upgrade schema if needed.
-            let gc_horizon = txn_mgr.oldest_active_read_ts();
-            let vplan = txn_mgr.classify_vacuum_slots(&PaxLeafRef::new(&guard)?, gc_horizon);
+            let vplan = txn_mgr.classify_vacuum_slots(&PaxLeafRef::new(&guard)?);
             let mut freed_ovfs = Vec::new();
             let reclaimed = vplan.dead_slots.len();
             let aborted_xmax_cleared = vplan.aborted_xmax_slots.len();
@@ -1721,13 +1719,11 @@ pub(crate) fn vacuum_leaves(
         let _smo = table.smo_lock.write().unwrap();
         let started = Instant::now();
         let schema = table.schema_snapshot();
-        // Transactions may have ended since the last batch.
-        let gc_horizon = txn_mgr.oldest_active_read_ts();
         let (mut cur, _) = descend_to_leaf(bp, table, from)?;
         let mut empty = Vec::new();
         for cleaned in 1.. {
             stop::check()?;
-            let guard = match vacuum_leaf(bp, txn_mgr, table, &schema, gc_horizon, cur, stats) {
+            let guard = match vacuum_leaf(bp, txn_mgr, table, &schema, cur, stats) {
                 // Unlink those before it. The next batch begins with this one.
                 Err(Error::DatabaseFull { .. }) if cleaned > 1 => break,
                 result => result?,
@@ -1791,13 +1787,12 @@ fn vacuum_leaf<'a>(
     txn_mgr: &TxnManager,
     table: &TableHandle,
     schema: &TableSchema,
-    gc_horizon: u64,
     page_id: PageId,
     stats: &mut VacuumStats,
 ) -> Result<PageWriteGuard<'a>> {
     stats.pages_scanned += 1;
     let mut guard = bp.fetch_write(page_id)?;
-    let vplan = txn_mgr.classify_vacuum_slots(&PaxLeafRef::new(&guard)?, gc_horizon);
+    let vplan = txn_mgr.classify_vacuum_slots(&PaxLeafRef::new(&guard)?);
     let reclaimed = vplan.dead_slots.len();
     let aborted_xmax_cleared = vplan.aborted_xmax_slots.len();
     let mut freed_ovfs = Vec::new();

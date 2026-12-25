@@ -208,8 +208,8 @@ impl ColAggAcc {
                 .keys
                 .replay_payload_bytes()
                 .saturating_add(s.args.replay_payload_bytes()),
-            Self::ArrayAgg(s) => s.total_bytes,
-            Self::StringAgg(s) => s.total_bytes,
+            Self::ArrayAgg(s) => s.bags.total_bytes(),
+            Self::StringAgg(s) => s.bags.total_bytes(),
             Self::Variance(s) => s.payload_bytes_range(0, s.groups.len()),
             Self::Mode(s) => s.total_bytes,
             _ => 0,
@@ -321,18 +321,8 @@ impl ColAggAcc {
                 .keys
                 .estimated_memory_bytes()
                 .saturating_add(s.args.estimated_memory_bytes()),
-            Self::ArrayAgg(s) => s
-                .groups
-                .capacity()
-                .saturating_mul(size_of::<Option<Vec<ArrayAggEntry>>>())
-                .saturating_add(s.group_bytes.capacity().saturating_mul(size_of::<usize>()))
-                .saturating_add(s.total_bytes),
-            Self::StringAgg(s) => s
-                .groups
-                .capacity()
-                .saturating_mul(size_of::<Option<Vec<StringAggEntry>>>())
-                .saturating_add(s.group_bytes.capacity().saturating_mul(size_of::<usize>()))
-                .saturating_add(s.total_bytes),
+            Self::ArrayAgg(s) => s.bags.estimated_memory_bytes(),
+            Self::StringAgg(s) => s.bags.estimated_memory_bytes(),
             Self::Bits(s) => s.estimated_memory_bytes(),
             Self::Variance(s) => s.estimated_memory_bytes(),
             Self::Mode(s) => s
@@ -352,7 +342,7 @@ impl ColAggAcc {
         start: usize,
         end: usize,
         out: &mut Vec<ArrayRef>,
-    ) {
+    ) -> Result<()> {
         let split_i128 = |sums: &[i128]| {
             let mut his = Vec::with_capacity(sums.len());
             let mut los = Vec::with_capacity(sums.len());
@@ -406,12 +396,13 @@ impl ColAggAcc {
                 out.push(s.keys.arrow_array_range(start, end));
                 out.push(s.args.arrow_array_range(start, end));
             }
-            Self::ArrayAgg(s) => out.push(s.partial_array_range(start, end)),
-            Self::StringAgg(s) => out.push(s.partial_array_range(start, end)),
+            Self::ArrayAgg(s) => out.push(s.bags.partial_array_range(start, end)?),
+            Self::StringAgg(s) => out.push(s.bags.partial_array_range(start, end)?),
             Self::Bits(s) => out.push(s.arrow_array_range(start, end)),
             Self::Variance(s) => out.push(s.partial_array_range(start, end)),
             Self::Mode(s) => out.push(s.partial_array_range(start, end)),
         }
+        Ok(())
     }
 
     /// Heap payload bytes of groups `[start..end)` (see [`Self::replay_payload_bytes`]).
@@ -430,14 +421,8 @@ impl ColAggAcc {
                 .keys
                 .payload_bytes_range(start, end)
                 .saturating_add(s.args.payload_bytes_range(start, end)),
-            Self::ArrayAgg(s) => s.group_bytes[start..end]
-                .iter()
-                .copied()
-                .fold(0usize, usize::saturating_add),
-            Self::StringAgg(s) => s.group_bytes[start..end]
-                .iter()
-                .copied()
-                .fold(0usize, usize::saturating_add),
+            Self::ArrayAgg(s) => s.bags.payload_bytes_range(start, end),
+            Self::StringAgg(s) => s.bags.payload_bytes_range(start, end),
             Self::Variance(s) => s.payload_bytes_range(start, end),
             Self::Mode(s) => s.group_bytes[start..end]
                 .iter()
@@ -447,7 +432,7 @@ impl ColAggAcc {
         }
     }
 
-    pub(super) fn append_partial_arrays(self, out: &mut Vec<ArrayRef>) {
+    pub(super) fn append_partial_arrays(self, out: &mut Vec<ArrayRef>) -> Result<()> {
         match self {
             Self::CountStar(v) | Self::Count(v) => {
                 out.push(Arc::new(Int64Array::new(ScalarBuffer::from(v), None)));
@@ -497,12 +482,13 @@ impl ColAggAcc {
                 out.push(s.keys.into_arrow_array());
                 out.push(s.args.into_arrow_array());
             }
-            Self::ArrayAgg(s) => out.push(s.partial_array_range(0, s.groups.len())),
-            Self::StringAgg(s) => out.push(s.partial_array_range(0, s.groups.len())),
+            Self::ArrayAgg(s) => out.push(s.bags.partial_array_range(0, s.bags.len())?),
+            Self::StringAgg(s) => out.push(s.bags.partial_array_range(0, s.bags.len())?),
             Self::Bits(s) => out.push(s.into_arrow_array()),
             Self::Variance(s) => out.push(s.partial_array_range(0, s.groups.len())),
             Self::Mode(s) => out.push(s.partial_array_range(0, s.groups.len())),
         }
+        Ok(())
     }
 
     pub(super) fn merge_partial_columns(

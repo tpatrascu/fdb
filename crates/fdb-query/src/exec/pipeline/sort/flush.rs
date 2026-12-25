@@ -55,7 +55,7 @@ pub(super) fn flush_sorted_run(
     let n_u32 = checked_row_count_u32(n, "external sort flush")?;
     workspace.try_grow(n.saturating_mul(2 * size_of::<u32>()))?;
     let mut indices: Vec<u32> = (0..n_u32).collect();
-    indices.sort_by(|&a, &b| row_keys[a as usize].cmp(&row_keys[b as usize]));
+    sort_by_keys(&mut indices, &row_keys)?;
     if ctx.is_cancelled() {
         return Err(Error::Cancelled);
     }
@@ -82,7 +82,7 @@ pub(super) fn flush_sorted_run(
         let mut block_bytes = 0usize;
         for &idx in indices[offset..].iter().take(chunk) {
             let row_bytes = spill_gather_row_bytes(&full.batch, idx as usize)
-                .saturating_add(row_keys[idx as usize].len())
+                .saturating_add(row_keys.key_at(idx as usize).len())
                 .saturating_add(size_of::<u32>());
             if len > 0 && block_bytes.saturating_add(row_bytes) > block_target {
                 break;
@@ -95,7 +95,7 @@ pub(super) fn flush_sorted_run(
             let result = (|| {
                 let mut gather = ctx.reserve_memory("sort_run_gather");
                 let key_bytes = slice.iter().fold(0usize, |total, &idx| {
-                    total.saturating_add(row_keys[idx as usize].len())
+                    total.saturating_add(row_keys.key_at(idx as usize).len())
                 });
                 gather.try_grow(
                     gather_bytes(&full, slice.iter().copied())
@@ -114,7 +114,7 @@ pub(super) fn flush_sorted_run(
                 };
                 let mut packed_keys = EncodedKeys::with_capacity(slice.len(), key_bytes);
                 for &idx in slice {
-                    packed_keys.push_key(&row_keys[idx as usize])?;
+                    packed_keys.push_key(row_keys.key_at(idx as usize))?;
                 }
                 writer.append_block(&batch, Some(&packed_keys), Some(ctx.stats))
             })();

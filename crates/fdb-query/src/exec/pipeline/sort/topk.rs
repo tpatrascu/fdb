@@ -1,8 +1,13 @@
+use arrow_array::ArrayRef;
+use arrow_buffer::Buffer;
+
 use super::*;
 
 #[derive(Clone, Eq, PartialEq)]
 pub(super) struct TopKEntry {
-    pub(super) key: Vec<u8>,
+    /// Shares its memory with the other keys of the batch. With an allocation for each key, freeing
+    /// a million of them would take tens of milliseconds, and nothing can cancel that.
+    pub(super) key: Buffer,
     pub(super) batch_idx: u32,
     pub(super) row_idx: u32,
 }
@@ -12,7 +17,8 @@ impl Ord for TopKEntry {
     fn cmp(&self, other: &Self) -> Ordering {
         // Max-heap on `key`: worst (largest) entry sits at `heap.peek()` for O(1) rejection.
         self.key
-            .cmp(&other.key)
+            .as_slice()
+            .cmp(other.key.as_slice())
             .then_with(|| self.batch_idx.cmp(&other.batch_idx))
             .then_with(|| self.row_idx.cmp(&other.row_idx))
     }
@@ -29,6 +35,8 @@ pub struct TopKLocal {
     pub(super) sort: SortLocal,
     retained_rows: usize,
     pub(super) heap: BinaryHeap<TopKEntry>,
+    /// The buffers of the keys of all retained rows, whether or not they are in the heap.
+    pub(super) key_bytes: usize,
     /// Full sorted runs are used when the heap exceeds the budget, or when
     /// pruning would require comparing potentially incompatible key families.
     pub(super) full_sort: bool,
@@ -40,15 +48,14 @@ impl TopKLocal {
             sort: SortLocal::new(reservation),
             retained_rows: 0,
             heap: BinaryHeap::new(),
+            key_bytes: 0,
             full_sort,
         }
     }
 
     fn heap_bytes(&self) -> usize {
-        self.heap.iter().fold(
-            self.heap.capacity().saturating_mul(size_of::<TopKEntry>()),
-            |bytes, entry| bytes.saturating_add(entry.key.capacity()),
-        )
+        let entries = self.heap.capacity().saturating_mul(size_of::<TopKEntry>());
+        entries.saturating_add(self.key_bytes)
     }
 
     fn estimated_bytes(&self) -> usize {
@@ -57,13 +64,16 @@ impl TopKLocal {
 
     fn admit_gather(&self, ctx: &ExecContext<'_>) -> Result<MemoryReservation> {
         let mut memory = ctx.reserve_memory("topk_gather");
-        let selected = self.heap.iter().fold(0usize, |total, entry| {
+        let mut selected = 0usize;
+        let mut poller = Poller::default();
+        for entry in &self.heap {
+            poller.spend(16)?;
             let batch = self.sort.batches[entry.batch_idx as usize].batch();
-            total.saturating_add(
-                spill_gather_row_bytes(&batch.batch, entry.row_idx as usize)
-                    .saturating_add(size_of::<i64>()),
-            )
-        });
+            selected = selected
+                .saturating_add(spill_gather_row_bytes(&batch.batch, entry.row_idx as usize))
+                // Its weight, and its key while it is copied.
+                .saturating_add(size_of::<i64>() + entry.key.len());
+        }
         let metadata = self.sort.batches.first().map_or(0, |staged| {
             let batch = staged.batch();
             batch
@@ -77,20 +87,52 @@ impl TopKLocal {
             selected.saturating_add(metadata).saturating_add(
                 self.heap
                     .len()
-                    .saturating_mul(size_of::<TopKEntry>() + size_of::<(usize, usize)>()),
+                    .saturating_mul(size_of::<TopKEntry>() + 2 * size_of::<[usize; 2]>()),
             ),
         )?;
         Ok(memory)
     }
 
+    /// The rows of the heap in input order, each with the index of its entry.
+    fn survivors(&self) -> Result<Vec<Survivor>> {
+        let count = checked_row_count_u32(self.heap.len(), "top-k compact")?;
+        let entries = self.heap.as_slice().iter().zip(0..count);
+        let mut survivors: Vec<_> = entries
+            .map(|(entry, index)| (entry.batch_idx, entry.row_idx, index))
+            .collect();
+        stop::sort(&mut survivors, 0, |a, b| a.cmp(b))?;
+        Ok(survivors)
+    }
+
     /// Compact dead rows out of `self.sort.batches` so retained memory stays strictly O(k).
     fn compact(&mut self, schema: &SchemaRef, ctx: &ExecContext<'_>) -> Result<()> {
         let mut workspace = self.admit_gather(ctx)?;
-        let mut entries: Vec<TopKEntry> = self.heap.drain().collect();
-        // Keep equal-key entries in input order after renumbering their row indices.
-        entries.sort_unstable_by_key(|entry| (entry.batch_idx, entry.row_idx));
-        checked_row_count_u32(entries.len(), "top-k compact")?;
-        let compacted = gather_entries_into_batch(schema, &self.sort.batches, &entries)?;
+        let survivors = self.survivors()?;
+        let compacted = gather_survivors_into_batch(schema, &self.sort.batches, &survivors)?;
+        let mut poller = Poller::default();
+        let entries = self.heap.as_slice();
+        let mut keys = Vec::with_capacity(entries.iter().map(|entry| entry.key.len()).sum());
+        for &(_, _, index) in &survivors {
+            let key = entries[index as usize].key.as_slice();
+            poller.spend(key.len())?;
+            keys.extend_from_slice(key);
+        }
+        self.key_bytes = keys.capacity();
+        let keys = Buffer::from_vec(keys);
+        let mut heap = std::mem::take(&mut self.heap).into_vec();
+        let mut start = 0;
+        // Equal keys stay in input order.
+        for (row, &(_, _, index)) in (0u32..).zip(&survivors) {
+            let entry = &mut heap[index as usize];
+            let length = entry.key.len();
+            *entry = TopKEntry {
+                key: keys.slice_with_length(start, length),
+                batch_idx: 0,
+                row_idx: row,
+            };
+            start += length;
+        }
+        self.heap = heap.into();
         self.sort.batches.clear();
         self.sort.staged_bytes = 0;
         self.retained_rows = compacted.num_rows();
@@ -103,11 +145,6 @@ impl TopKLocal {
         } else {
             drop(workspace);
         }
-        for (new_row, mut entry) in entries.into_iter().enumerate() {
-            entry.batch_idx = 0;
-            entry.row_idx = checked_row_count_u32(new_row, "top-k compact")?;
-            self.heap.push(entry);
-        }
         self.sort.reservation.resize(self.heap_bytes())?;
         Ok(())
     }
@@ -117,14 +154,13 @@ impl TopKLocal {
             return Ok(());
         }
         let mut workspace = self.admit_gather(ctx)?;
-        let mut entries: Vec<TopKEntry> = self.heap.drain().collect();
-        entries.sort_unstable_by_key(|entry| (entry.batch_idx, entry.row_idx));
-        let gathered = gather_entries_into_batch(schema, &self.sort.batches, &entries)?;
+        let survivors = self.survivors()?;
+        let gathered = gather_survivors_into_batch(schema, &self.sort.batches, &survivors)?;
         self.sort.batches.clear();
         self.sort.staged_bytes = 0;
         self.retained_rows = 0;
-        drop(entries);
         self.heap = BinaryHeap::new();
+        self.key_bytes = 0;
         self.sort.reservation.release_all();
         if !gathered.is_empty() {
             let live = exec_batch_memory_bytes(&gathered);
@@ -150,6 +186,7 @@ impl TopKLocal {
         // Previously discarded rows already had at least K better rows. Dead rows
         // still present in retained batches can safely re-enter the external sort.
         self.heap = BinaryHeap::new();
+        self.key_bytes = 0;
         self.sort.reservation.release_all();
         let staged = std::mem::take(&mut self.sort.batches);
         self.sort.staged_bytes = 0;
@@ -162,22 +199,25 @@ impl TopKLocal {
     }
 }
 
-pub(super) fn gather_entries_into_batch(
+/// A row of a batch, and something else.
+type Survivor = (u32, u32, u32);
+
+pub(super) fn gather_survivors_into_batch(
     schema: &SchemaRef,
     batches: &[StagedBatch],
-    entries: &[TopKEntry],
+    rows: &[Survivor],
 ) -> Result<ExecBatch> {
-    if entries.is_empty() {
+    if rows.is_empty() {
         return Ok(ExecBatch::empty(Arc::clone(schema)));
     }
     if schema.fields().is_empty() && batches.iter().all(|b| b.batch().weights.is_none()) {
         return Ok(ExecBatch::new(zero_col_record_batch(
             Arc::clone(schema),
-            entries.len(),
+            rows.len(),
         )?));
     }
     if batches.len() == 1 {
-        let idx = UInt32Array::from(entries.iter().map(|e| e.row_idx).collect::<Vec<_>>());
+        let idx = UInt32Array::from_iter_values(rows.iter().map(|&(_, row, _)| row));
         let taken = batches[0].batch().take(&idx)?;
         let rb = if taken.batch.schema_ref() == schema {
             taken.batch
@@ -189,11 +229,14 @@ pub(super) fn gather_entries_into_batch(
         return ExecBatch::from_parts(rb, taken.weights, taken.ownership).compact_sparse_views();
     }
     // Copy only the survivors. Concatenating first would copy every dead row as well.
-    let picks = entries
+    let picks = rows
         .iter()
-        .map(|entry| (entry.batch_idx as usize, entry.row_idx as usize))
+        .map(|&(batch, row, _)| (batch as usize, row as usize))
         .collect::<Vec<_>>();
-    let gather = |arrays: Vec<&dyn Array>| interleave(&arrays, &picks);
+    let gather = |arrays: Vec<&dyn Array>| -> Result<ArrayRef> {
+        stop::check()?;
+        Ok(interleave(&arrays, &picks)?)
+    };
     let columns = (0..schema.fields().len())
         .map(|column| {
             gather(
@@ -203,7 +246,8 @@ pub(super) fn gather_entries_into_batch(
                     .collect(),
             )
         })
-        .collect::<std::result::Result<Vec<_>, _>>()?;
+        .collect::<Result<Vec<_>>>()?;
+    stop::check()?;
     let rb = if columns.is_empty() {
         zero_col_record_batch(Arc::clone(schema), picks.len())?
     } else {
@@ -361,7 +405,7 @@ impl PipelineSink for TopKSink {
         };
         if local.heap.len() == self.heap_cap
             && let Some(worst) = local.heap.peek()
-            && row_keys.iter().all(|key| key >= &worst.key)
+            && (0..n).all(|row| row_keys.key_at(row) >= worst.key.as_slice())
         {
             return Ok(true);
         }
@@ -428,25 +472,32 @@ impl PipelineSink for TopKSink {
                 .reservation
                 .shrink(old_capacity.saturating_mul(size_of::<TopKEntry>()));
         }
-        for (row_idx, key) in (0..n_u32).zip(row_keys) {
+        let EncodedKeys { offsets, bytes } = row_keys;
+        local.key_bytes = local.key_bytes.saturating_add(bytes.capacity());
+        let bytes = Buffer::from_vec(bytes);
+        for row_idx in 0..n_u32 {
+            let (start, end) = (offsets[row_idx as usize], offsets[row_idx as usize + 1]);
+            let (start, length) = (start as usize, (end - start) as usize);
+            let key = || bytes.slice_with_length(start, length);
             if local.heap.len() < self.heap_cap {
                 local.heap.push(TopKEntry {
-                    key,
+                    key: key(),
                     batch_idx,
                     row_idx,
                 });
             } else if let Some(worst) = local.heap.peek()
-                && key < worst.key
+                && bytes.as_slice()[start..start + length] < *worst.key.as_slice()
             {
                 local.heap.pop();
                 local.heap.push(TopKEntry {
-                    key,
+                    key: key(),
                     batch_idx,
                     row_idx,
                 });
             }
         }
 
+        drop((offsets, bytes));
         local.sort.staged_bytes = local
             .sort
             .staged_bytes

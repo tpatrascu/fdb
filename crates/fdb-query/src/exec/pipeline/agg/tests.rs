@@ -1377,7 +1377,7 @@ fn avg_keeps_integer_only_groups_compact_and_rounds_mixed_subtotals_separately()
     .unwrap();
     assert_eq!(acc.replay_payload_bytes(), size_of::<ExactFloatSum>());
     let mut partials = Vec::new();
-    acc.append_partial_arrays(&mut partials);
+    acc.append_partial_arrays(&mut partials).unwrap();
     let schema = build_partial_agg_schema(&[], std::slice::from_ref(&spec));
     let batch = RecordBatch::try_new(schema, partials).unwrap();
     let mut merged = ColAggAcc::new(&spec);
@@ -3076,16 +3076,6 @@ fn unified_zset_distinct_handles_select_distinct_and_except() {
         b.append_rows(&mut rows).unwrap();
     }
     assert_eq!(rows, vec![vec![Value::Int64(1)], vec![Value::Int64(3)]]);
-}
-
-#[test]
-fn encode_columnar_sort_key_rejects_dynamic_values() {
-    let dyn_cv = ColumnarValue::Dynamic(vec![Value::Int64(-100), Value::UInt64(5)]);
-    let mut row_keys = vec![Vec::new(); 2];
-    assert!(matches!(
-        encode_columnar_sort_key(&dyn_cv, true, false, &mut row_keys),
-        Err(Error::Unsupported(_))
-    ));
 }
 
 #[test]

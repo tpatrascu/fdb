@@ -1,6 +1,7 @@
 //! Append-only in-page MVCC Transaction Manager, Snapshot Isolation visibility checks,
 //! and Arrow `BooleanArray` visibility mask builder.
 
+use std::cell::OnceCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -93,7 +94,7 @@ pub(crate) enum KeyClaim {
 /// Batch vacuum classification for a single PAX leaf page.
 #[derive(Debug, Clone, Default)]
 pub struct VacuumLeafPlan {
-    /// Slots whose creator is aborted or absent, or whose delete committed before `gc_horizon`.
+    /// Versions that no transaction sees, now or later.
     pub dead_slots: Vec<u16>,
     /// Retained slots whose nonzero `xmax` is aborted or absent from the status table.
     pub aborted_xmax_slots: Vec<u16>,
@@ -108,6 +109,7 @@ struct TxnManagerState {
     published_commit_ts: u64,
     /// Active transactions mapped to their snapshot `read_ts`.
     active: HashMap<TxnId, u64>,
+    /// Timestamps that are read without a transaction, and by how many scans.
     retained_history: BTreeMap<u64, usize>,
     /// Transactions currently flushing `TxnCommit` to WAL, mapped to their assigned `commit_ts`.
     committing: HashMap<TxnId, u64>,
@@ -119,6 +121,26 @@ pub struct TxnManager {
     standalone_commit_lock: Option<Mutex<()>>,
     visibility_fast_path_hits: AtomicU64,
     visibility_slow_path_scans: AtomicU64,
+}
+
+/// Timestamps that somebody reads, sorted. Those of the transactions that begin later are missing:
+/// they see every commit so far.
+struct Readers(Vec<u64>);
+
+impl Readers {
+    fn new(st: &TxnManagerState) -> Self {
+        let history = st.retained_history.keys();
+        let mut all: Vec<_> = st.active.values().chain(history).copied().collect();
+        all.sort_unstable();
+        all.dedup();
+        Self(all)
+    }
+
+    /// Whether one of them sees a version that was created and deleted by these commits.
+    fn see(&self, created: u64, deleted: u64) -> bool {
+        let first = self.0.partition_point(|&read_ts| read_ts < created);
+        self.0.get(first).is_some_and(|&read_ts| read_ts < deleted)
+    }
 }
 
 /// Prevents GC from reclaiming history still in use by a non-transactional scan.
@@ -453,9 +475,8 @@ impl TxnManager {
         }
     }
 
-    /// Garbage collection horizon: the smallest timestamp among active transactions and
-    /// historical reads (or `next_commit_ts` when neither is active).
-    /// Any version whose `xmax` committed with `commit_ts < oldest_active_read_ts()` is dead.
+    /// The smallest timestamp among active transactions and historical reads, or `next_commit_ts`
+    /// when neither is active. See [`Self::classify_vacuum_slots`] for which versions they need.
     pub fn oldest_active_read_ts(&self) -> u64 {
         let st = self.state.read().unwrap();
         st.active
@@ -653,43 +674,24 @@ impl TxnManager {
         }
     }
 
-    /// Check if a slot `(xmin, xmax)` is permanently dead and safe to vacuum given `gc_horizon`.
-    pub fn is_dead_slot(&self, xmin: TxnId, xmax: TxnId, gc_horizon: u64) -> bool {
-        let st = self.state.read().unwrap();
-        Self::is_dead_locked(&st, xmin, xmax, gc_horizon)
-    }
-
-    #[inline]
-    fn is_dead_locked(st: &TxnManagerState, xmin: TxnId, xmax: TxnId, gc_horizon: u64) -> bool {
-        // Recovery restores statuses for logged writers. An absent creator is
-        // invisible under every live snapshot, just as an aborted creator is.
-        if matches!(st.statuses.get(&xmin), Some(TxnStatus::Aborted) | None) {
-            return true;
-        }
-        // Deleter committed strictly before the oldest active snapshot's read_ts -> dead.
-        if !xmax.is_none()
-            && matches!(
-                st.statuses.get(&xmax),
-                Some(TxnStatus::Committed { commit_ts, .. }) if *commit_ts < gc_horizon
-            )
-        {
-            return true;
-        }
-        false
-    }
-
-    /// Batch helper for vacuuming a PAX leaf page under a single read lock.
-    pub fn dead_slot_predicate(&self, gc_horizon: u64) -> impl Fn(TxnId, TxnId) -> bool + '_ {
-        move |xmin, xmax| self.is_dead_slot(xmin, xmax, gc_horizon)
-    }
-
-    /// Classify all dead slots and aborted-`xmax` slots on `leaf` under a single `TxnManager` read lock.
-    pub fn classify_vacuum_slots(&self, leaf: &PaxLeafRef<'_>, gc_horizon: u64) -> VacuumLeafPlan {
+    /// Find the versions on `leaf` that nobody can see, and the deletions that were aborted.
+    ///
+    /// A version is needed only by readers between its creation and its deletion. An old reader
+    /// keeps the version that it sees, but not those that came and went after it. So the number of
+    /// versions of a row depends on how many different timestamps are read, and not on how often
+    /// the row changes.
+    ///
+    /// The caller has to hold off [`Self::retain_history`] for the table until the versions are
+    /// gone, which needs `smo_lock`. Transactions may begin meanwhile. They see all commits that
+    /// this function has seen.
+    pub fn classify_vacuum_slots(&self, leaf: &PaxLeafRef<'_>) -> VacuumLeafPlan {
         let mut plan = VacuumLeafPlan::default();
         if leaf.occupied_count() == 0 {
             return plan;
         }
         let st = self.state.read().unwrap();
+        // Most leaves have no deleted version, and do not need them.
+        let readers = OnceCell::new();
         let occ = leaf.occupancy_bitmap();
         let cap = leaf.slot_capacity();
         let xmins = leaf.xmins();
@@ -699,18 +701,34 @@ impl TxnManager {
             let base = word_idx * 64;
             while word != 0 {
                 let slot = base + word.trailing_zeros() as usize;
-                if slot < cap {
-                    let xmin = TxnId(xmins[slot]);
-                    let xmax = TxnId(xmaxs[slot]);
-                    if Self::is_dead_locked(&st, xmin, xmax, gc_horizon) {
-                        plan.dead_slots.push(slot as u16);
-                    } else if !xmax.is_none()
-                        && matches!(st.statuses.get(&xmax), Some(TxnStatus::Aborted) | None)
-                    {
-                        plan.aborted_xmax_slots.push(slot as u16);
-                    }
-                }
                 word &= word - 1;
+                if slot >= cap {
+                    continue;
+                }
+                let created = match st.statuses.get(&TxnId(xmins[slot])) {
+                    Some(TxnStatus::Committed { commit_ts, .. }) => Some(*commit_ts),
+                    Some(TxnStatus::Active) => None,
+                    // Recovery restores statuses for logged writers. An absent creator is
+                    // invisible under every live snapshot, just as an aborted creator is.
+                    Some(TxnStatus::Aborted) | None => {
+                        plan.dead_slots.push(slot as u16);
+                        continue;
+                    }
+                };
+                let xmax = TxnId(xmaxs[slot]);
+                if xmax.is_none() {
+                    continue;
+                }
+                match st.statuses.get(&xmax) {
+                    Some(TxnStatus::Committed { commit_ts, .. }) => {
+                        let readers = readers.get_or_init(|| Readers::new(&st));
+                        if created.is_some_and(|created| !readers.see(created, *commit_ts)) {
+                            plan.dead_slots.push(slot as u16);
+                        }
+                    }
+                    Some(TxnStatus::Active) => {}
+                    Some(TxnStatus::Aborted) | None => plan.aborted_xmax_slots.push(slot as u16),
+                }
             }
         }
         plan

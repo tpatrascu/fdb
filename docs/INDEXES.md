@@ -539,7 +539,7 @@ Because `UPDATE`, `DELETE`, and aborted `UPDATE`s do not remove old entries from
 
 ```mermaid
 flowchart TD
-    V["Database::vacuum(table_id)"] --> P1["Phase 1: vacuum_leaves, in batches\nReclaim dead PAX slots below oldest_active_read_ts()"]
+    V["Database::vacuum(table_id)"] --> P1["Phase 1: vacuum_leaves, in batches\nReclaim PAX slots that no reader sees"]
     P1 --> LOOP["For each secondary index on table"]
     LOOP --> S1["Phase 2a (survey without index_maintenance_lock):\nIndexRangeCursor::next_keys, up to 256 entries"]
     S1 --> S2["For each entry (prefix || row_id):\ncheck row_has_live_key(row_id, prefix)"]

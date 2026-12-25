@@ -17,7 +17,6 @@ use crate::exec::batch::{
     zero_col_record_batch,
 };
 use crate::exec::block::EncodedKeys;
-use crate::exec::pipeline::agg::encode_columnar_sort_key;
 use crate::exec::pipeline::join::{checked_row_count_u32, concat_exec_batches};
 use crate::exec::pipeline::pressure::{
     ReliefRegistry, admit_with_relief, wait_for_independent_release,
@@ -36,6 +35,7 @@ use crate::exec::spill::{
     RunWriteOptions, SortKeyDir, exec_batch_memory_bytes, logical_exec_batch_bytes,
     reduce_sorted_runs,
 };
+use crate::exec::stop::{self, Poller};
 use crate::exec::vec_expr::{ColumnarValue, SortKeyType, VecExpr};
 use crate::index::key::{TAG_NON_NULL, encode_value_ordered};
 use crate::sql::expr::sql_compare;
@@ -43,7 +43,7 @@ use crate::sql::types::{SqlNumber, value_data_type};
 use crate::types::{DataType, Value};
 
 /// Stable, fallible merge sort that propagates the first comparator error immediately without
-/// violating `Ord` or invoking `slice::sort_by`.
+/// violating `Ord` or invoking `slice::sort_by`. It ends soon after this thread is stopped.
 pub(crate) fn try_sort_by<T: Copy, F>(slice: &mut [T], mut cmp: F) -> Result<()>
 where
     F: FnMut(T, T) -> Result<Ordering>,
@@ -52,7 +52,12 @@ where
         return Ok(());
     }
     let mut scratch = slice.to_vec();
-    merge_sort_rec(&mut scratch, slice, &mut cmp)
+    let mut poller = Poller::default();
+    merge_sort_rec(&mut scratch, slice, &mut |a, b| {
+        // Comparing values of mixed types is slow.
+        poller.spend(64)?;
+        cmp(a, b)
+    })
 }
 
 fn merge_sort_rec<T: Copy, F>(src: &mut [T], dst: &mut [T], cmp: &mut F) -> Result<()>
@@ -138,26 +143,16 @@ pub(crate) fn sort_batch_indices(
     }
 
     if !has_dynamic {
-        let mut row_keys = empty_row_keys(n, memory.as_deref_mut())?;
-        for (cv, ob) in evaled.iter().zip(order_by.iter()) {
-            let scratch = prepare_key_column(cv, &mut row_keys, memory.as_deref_mut())?;
-            encode_columnar_sort_key(cv, ob.asc, ob.nulls_first, &mut row_keys)?;
-            if let Some(memory) = memory.as_deref_mut() {
-                memory.shrink(scratch);
-            }
-        }
-        indices.sort_by(|&a, &b| row_keys[a as usize].cmp(&row_keys[b as usize]));
+        let columns = evaled.iter().zip(order_by);
+        let columns: Vec<_> = columns.map(|(cv, ob)| KeyColumn::plain(cv, ob)).collect();
+        let row_keys = encode_keys(&columns, None, n, memory)?;
+        sort_by_keys(&mut indices, &row_keys)?;
         return Ok(indices);
     }
 
     // Rare fallback when a sort key is `ColumnarValue::Dynamic` (mixed-type CASE).
     if let Some(memory) = memory {
-        let max_payload = evaled
-            .iter()
-            .flat_map(|column| (0..n).map(move |row| cloned_value_heap_bytes(column, row)))
-            .max()
-            .unwrap_or_default();
-        memory.try_grow(max_payload.saturating_mul(2))?;
+        memory.try_grow(max_value_heap_bytes(&evaled, n)?.saturating_mul(2))?;
     }
     try_sort_by(&mut indices, |a, b| {
         for (cv, ob) in evaled.iter().zip(order_by.iter()) {
@@ -171,6 +166,26 @@ pub(crate) fn sort_batch_indices(
         Ok(Ordering::Equal)
     })?;
     Ok(indices)
+}
+
+/// Sort `rows` by their keys. Equal ones keep their order.
+fn sort_by_keys(rows: &mut Vec<u32>, keys: &EncodedKeys) -> Result<()> {
+    stop::sort(rows, keys.bytes.len(), |&a, &b| {
+        keys.key_at(a as usize).cmp(keys.key_at(b as usize))
+    })
+}
+
+/// The most memory that a clone of one value of `columns` needs.
+pub(crate) fn max_value_heap_bytes(columns: &[ColumnarValue], rows: usize) -> Result<usize> {
+    let mut poller = Poller::default();
+    let mut most = 0;
+    for column in columns {
+        for row in 0..rows {
+            poller.spend(0)?;
+            most = most.max(cloned_value_heap_bytes(column, row));
+        }
+    }
+    Ok(most)
 }
 
 #[inline]
@@ -237,6 +252,7 @@ fn prepare_ram_sort(
     let byte_budget = ctx.op_context().chunk_budget_bytes(4);
     let sizer = BatchRowSizer::from_exec_batch(&full);
 
+    let mut poller = Poller::default();
     // Partition `selected` by both row count and actual per-row byte width.
     let mut spans: Vec<(usize, usize)> = Vec::new();
     let mut pos = 0usize;
@@ -244,6 +260,7 @@ fn prepare_ram_sort(
         let mut len = 0usize;
         let mut acc = 0usize;
         while pos + len < selected.len() && len < chunk_rows {
+            poller.spend(0)?;
             let rb = sizer.row_bytes(selected[pos + len] as usize);
             if len > 0 && acc.saturating_add(rb) > byte_budget {
                 break;
@@ -255,14 +272,18 @@ fn prepare_ram_sort(
         pos += len.max(1);
     }
 
-    let gather_total = spans.iter().fold(0usize, |total, &(s, e)| {
-        total.saturating_add(gather_bytes(&full, selected[s..e].iter().copied()))
-    });
+    let mut gather_total = 0usize;
+    for &(s, e) in &spans {
+        stop::check()?;
+        gather_total =
+            gather_total.saturating_add(gather_bytes(&full, selected[s..e].iter().copied()));
+    }
     memory.try_grow(gather_total)?;
 
     let multi_chunk = spans.len() > 1;
     let mut raw_batches = Vec::with_capacity(spans.len());
     for &(s, e) in &spans {
+        stop::check()?;
         let slice = &selected[s..e];
         let batch = if schema.fields().is_empty() && full.weights.is_none() {
             ExecBatch::new(zero_col_record_batch(Arc::clone(schema), slice.len())?)
@@ -323,40 +344,6 @@ fn encode_number(number: SqlNumber, asc: bool, out: &mut Vec<u8>) {
     out.extend_from_slice(&(if asc { ordered } else { !ordered }).to_be_bytes());
 }
 
-fn append_value_keys(
-    values: &ColumnarValue,
-    row_keys: &mut [Vec<u8>],
-    mut append: impl FnMut(&Value, &mut Vec<u8>),
-) -> Result<()> {
-    match values {
-        ColumnarValue::Scalar(value) => {
-            let mut key = Vec::new();
-            append(value, &mut key);
-            for row_key in row_keys {
-                row_key.extend_from_slice(&key);
-            }
-        }
-        ColumnarValue::Dynamic(values) => {
-            if values.len() != row_keys.len() {
-                return Err(Error::SqlExec(format!(
-                    "sort expression returned {} keys for {} rows",
-                    values.len(),
-                    row_keys.len(),
-                )));
-            }
-            for (value, key) in values.iter().zip(row_keys) {
-                append(value, key);
-            }
-        }
-        ColumnarValue::Array(_) => {
-            for (idx, key) in row_keys.iter_mut().enumerate() {
-                append(&values.value_at(idx)?, key);
-            }
-        }
-    }
-    Ok(())
-}
-
 fn is_numeric(ty: DataType) -> bool {
     matches!(
         ty,
@@ -377,181 +364,6 @@ fn order_family(ty: DataType) -> DataType {
         },
         ty => ty,
     }
-}
-
-fn append_order_column(
-    values: &ColumnarValue,
-    spec: &SortKeySpec,
-    key_type: SortKeyType,
-    row_keys: &mut [Vec<u8>],
-) -> Result<()> {
-    let unknown = matches!(key_type, SortKeyType::Unknown);
-    let fixed = matches!(key_type, SortKeyType::Fixed(_) | SortKeyType::Null);
-    if !unknown
-        && !matches!(values, ColumnarValue::Dynamic(_))
-        && (fixed || !values.data_type().is_some_and(is_numeric))
-    {
-        return encode_columnar_sort_key(values, spec.asc, spec.nulls_first, row_keys);
-    }
-    append_value_keys(values, row_keys, |value, key| {
-        if unknown && let Some(ty) = value_data_type(value) {
-            // Family order is used only to cluster otherwise incomparable
-            // values for validation after merging all runs.
-            key.push(TAG_NON_NULL);
-            order_family(ty).encode(key);
-        }
-        if !fixed && let Some(number) = SqlNumber::from_value(value) {
-            encode_number(number, spec.asc, key);
-        } else {
-            encode_value_ordered(value, spec.asc, spec.nulls_first, key);
-        }
-    })
-}
-
-fn append_partition_columns(
-    batch: &RecordBatch,
-    partition_by: &[VecExpr],
-    params: &[Value],
-    row_keys: &mut [Vec<u8>],
-    mut memory: Option<&mut MemoryReservation>,
-) -> Result<()> {
-    for expr in partition_by {
-        let values = expr.eval_non_empty(batch, params)?;
-        let eval_bytes = owned_column_bytes(&values, batch);
-        if let Some(memory) = memory.as_deref_mut() {
-            memory.try_grow(eval_bytes)?;
-        }
-        let scratch = prepare_key_column(&values, row_keys, memory.as_deref_mut())?;
-        match expr.sort_key_type(params) {
-            SortKeyType::Fixed(_) | SortKeyType::Null => {
-                if matches!(values, ColumnarValue::Dynamic(_)) {
-                    append_value_keys(&values, row_keys, |value, key| {
-                        encode_value_ordered(value, true, true, key);
-                    })?;
-                } else {
-                    encode_columnar_sort_key(&values, true, true, row_keys)?;
-                }
-            }
-            SortKeyType::LosslessNumeric(_) => {
-                append_value_keys(&values, row_keys, |value, key| {
-                    if let Some(number) = SqlNumber::from_value(value) {
-                        encode_number(number, true, key);
-                    } else {
-                        encode_value_ordered(value, true, true, key);
-                    }
-                })?;
-            }
-            SortKeyType::Numeric | SortKeyType::Unknown => {
-                // Preserve OrdValue's type-sensitive partition identity, including
-                // when this expression is concrete in the current batch.
-                append_value_keys(&values, row_keys, |value, key| {
-                    if let Some(ty) = value_data_type(value) {
-                        key.push(TAG_NON_NULL);
-                        ty.encode(key);
-                    }
-                    encode_value_ordered(value, true, true, key);
-                })?;
-            }
-        }
-        drop(values);
-        if let Some(memory) = memory.as_deref_mut() {
-            memory.shrink(eval_bytes.saturating_add(scratch));
-        }
-    }
-    Ok(())
-}
-
-pub(crate) fn encode_partition_keys(
-    batch: &RecordBatch,
-    partition_by: &[VecExpr],
-    params: &[Value],
-    mut memory: Option<&mut MemoryReservation>,
-) -> Result<Vec<Vec<u8>>> {
-    let mut keys = empty_row_keys(batch.num_rows(), memory.as_deref_mut())?;
-    append_partition_columns(batch, partition_by, params, &mut keys, memory)?;
-    Ok(keys)
-}
-
-fn empty_row_keys(rows: usize, memory: Option<&mut MemoryReservation>) -> Result<Vec<Vec<u8>>> {
-    if let Some(memory) = memory {
-        memory.try_grow(rows.saturating_mul(size_of::<Vec<u8>>()))?;
-    }
-    Ok(vec![Vec::new(); rows])
-}
-
-pub(crate) fn prepare_key_column(
-    column: &ColumnarValue,
-    keys: &mut [Vec<u8>],
-    memory: Option<&mut MemoryReservation>,
-) -> Result<usize> {
-    let Some(memory) = memory else { return Ok(0) };
-    let mut scratch = 0usize;
-    let mut retained_growth = 0usize;
-    let mut peak_growth = 0usize;
-    // Admit the whole column once. While growing a key its old allocation can coexist
-    // with its replacement, but there is only one reallocation in flight.
-    for (row, key) in keys.iter().enumerate() {
-        let payload = cloned_value_heap_bytes(column, row);
-        let component = payload.saturating_mul(2).saturating_add(13);
-        scratch = scratch.max(component.saturating_add(payload));
-        let needed = key.len().saturating_add(component);
-        let old_capacity = key.capacity();
-        if needed > old_capacity {
-            peak_growth = peak_growth.max(retained_growth.saturating_add(needed));
-            retained_growth = retained_growth.saturating_add(needed - old_capacity);
-        }
-    }
-    let peak = peak_growth.max(retained_growth.saturating_add(scratch));
-    memory.try_grow(peak)?;
-    for (row, key) in keys.iter_mut().enumerate() {
-        let component = cloned_value_heap_bytes(column, row)
-            .saturating_mul(2)
-            .saturating_add(13);
-        key.reserve_exact(component);
-    }
-    memory.shrink(peak.saturating_sub(retained_growth.saturating_add(scratch)));
-    Ok(scratch)
-}
-
-pub(crate) fn encode_order_keys(
-    batch: &RecordBatch,
-    order_by: &[SortKeySpec],
-    params: &[Value],
-    mut memory: Option<&mut MemoryReservation>,
-) -> Result<Vec<Vec<u8>>> {
-    let mut keys = empty_row_keys(batch.num_rows(), memory.as_deref_mut())?;
-    for ob in order_by {
-        append_budgeted_order_column(ob, batch, params, &mut keys, memory.as_deref_mut(), None)?;
-    }
-    Ok(keys)
-}
-
-fn append_budgeted_order_column(
-    spec: &SortKeySpec,
-    batch: &RecordBatch,
-    params: &[Value],
-    keys: &mut [Vec<u8>],
-    mut memory: Option<&mut MemoryReservation>,
-    families: Option<(&Mutex<SpillKeyFamilies>, usize)>,
-) -> Result<()> {
-    let values = spec.expr.eval_non_empty(batch, params)?;
-    let eval_bytes = owned_column_bytes(&values, batch);
-    if let Some(memory) = memory.as_deref_mut() {
-        memory.try_grow(eval_bytes)?;
-    }
-    let scratch = prepare_key_column(&values, keys, memory.as_deref_mut())?;
-    let key_type = spec.expr.sort_key_type(params);
-    if matches!(key_type, SortKeyType::Unknown)
-        && let Some((families, idx)) = families
-    {
-        families.lock().unwrap().observe(&values, idx);
-    }
-    append_order_column(&values, spec, key_type, keys)?;
-    drop(values);
-    if let Some(memory) = memory {
-        memory.shrink(eval_bytes.saturating_add(scratch));
-    }
-    Ok(())
 }
 
 /// Observe successful runtime families across all workers and runs. A mixed
@@ -625,32 +437,16 @@ impl SortRunKeys<'_> {
         batch: &RecordBatch,
         params: &[Value],
         memory: &mut MemoryReservation,
-    ) -> Result<Vec<Vec<u8>>> {
-        let mut keys = empty_row_keys(batch.num_rows(), Some(memory))?;
-        append_partition_columns(batch, self.partition_by, params, &mut keys, Some(memory))?;
-        for (idx, spec) in self.order_by.iter().enumerate() {
-            append_budgeted_order_column(
-                spec,
-                batch,
-                params,
-                &mut keys,
-                Some(memory),
-                Some((self.order_families, idx)),
-            )?;
-        }
-        if self.tie_rows {
-            let bytes = crate::exec::spill::record_batch_memory_bytes(batch)
-                .saturating_mul(3)
-                .saturating_add(batch.num_rows() * 48);
-            memory.try_grow(bytes)?;
-            for (key, tie) in keys
-                .iter_mut()
-                .zip(crate::index::key::encode_row_key_columns(batch)?)
-            {
-                key.extend(tie);
-            }
-        }
-        Ok(keys)
+    ) -> Result<EncodedKeys> {
+        encode_expr_keys(
+            batch,
+            self.partition_by,
+            self.order_by,
+            Some(self.order_families),
+            self.tie_rows,
+            params,
+            Some(memory),
+        )
     }
 
     pub(crate) fn validator(&self, ctx: &ExecContext<'_>) -> Result<Option<SortKeyValidator>> {
@@ -713,7 +509,7 @@ impl SortKeyValidator {
         &mut self,
         batch: &RecordBatch,
         order_by: &[SortKeySpec],
-        partition_keys: Option<&[Vec<u8>]>,
+        partition_keys: Option<&EncodedKeys>,
         ctx: &ExecContext<'_>,
     ) -> Result<()> {
         let mut evaled = Vec::with_capacity(order_by.len());
@@ -727,7 +523,7 @@ impl SortKeyValidator {
             if ctx.is_cancelled() {
                 return Err(Error::Cancelled);
             }
-            let partition_key = partition_keys.map_or(&[][..], |keys| keys[idx].as_slice());
+            let partition_key = partition_keys.map_or(&[][..], |keys| keys.key_at(idx));
             let value_bytes = evaled.iter().fold(0usize, |total, col| {
                 total.saturating_add(cloned_value_heap_bytes(col, idx))
             });
@@ -1240,6 +1036,8 @@ impl PipelineSink for SortSink {
 
 mod flush;
 pub(crate) use flush::*;
+mod row_keys;
+pub(crate) use row_keys::*;
 mod topk;
 pub use topk::*;
 #[cfg(test)]

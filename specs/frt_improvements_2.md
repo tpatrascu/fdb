@@ -1,6 +1,6 @@
 # Improvements for FRT, part 2: what the first step of the store found
 
-**Status:** proposed on 2026-12-25, nothing is implemented. The numbers continue those of [part 1](frt_improvements.md).
+**Status:** FI-15 to FI-17 are implemented since 2026-12-25 ([results and differences](../plans/frt_improvements_results.md#18-fi-15-to-fi-17--what-the-first-step-of-the-store-found)). The text describes the state before that. The numbers continue those of [part 1](frt_improvements.md).
 **Based on:** commit `e2eed3d`, its code and documentation, measurements and trial patches ([appendix A](#appendix-a-measurements)).
 
 The [store of FRT](../../frt/specs/frt_store.md) runs the SQL of several apps in one process, and some of them may be hostile. Its first step is built and measured ([results](../../frt/plans/store_s1_results.md)). Three of the problems found can only be solved in fdb. FRT has no workarounds for them, but tests that wait.

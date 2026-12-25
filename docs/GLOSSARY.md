@@ -164,7 +164,7 @@ Typed semantic AST (`BoundStatement`, `BoundQuery`, `BoundSelect`, `HirExpr`, `B
 - **Docs:** [SQL_INTERNALS.md](SQL_INTERNALS.md)
 
 ### Horizon (GC / reclamation horizon)
-Oldest timestamp still needed by any live transaction snapshot or non-transactional `HistoryRead` guard, computed by `TxnManager::oldest_active_read_ts()`. `VACUUM` (`VacuumLeafPlan`) may only reclaim a deleted row version (or prune its secondary-index entry) once its deleting transaction committed strictly before this horizon; a long-lived transaction or unconsumed `SqlBatchStream` holds the horizon back. Base-table vacuuming is completely decoupled from CDC consumer lag.
+Oldest timestamp still needed by any live transaction snapshot or non-transactional `HistoryRead` guard, computed by `TxnManager::oldest_active_read_ts()`. A long-lived transaction or unconsumed `SqlBatchStream` holds it back, so that a checkpoint cannot truncate the log and some DDL has to wait. `VACUUM` (`VacuumLeafPlan`) looks at all these timestamps and reclaims every row version that [none of them sees](TRANSACTIONS.md#which-versions-are-dead). It is completely decoupled from CDC consumer lag.
 - **Code:** [src/mvcc/txn.rs](../src/mvcc/txn.rs) (`TxnManager::oldest_active_read_ts`, `HistoryRead`, `VacuumLeafPlan`), [src/btree/mod.rs](../src/btree/mod.rs)
 - **Docs:** [TRANSACTIONS.md](TRANSACTIONS.md), [OPERATIONS.md](OPERATIONS.md), [CDC.md](CDC.md)
 
@@ -298,7 +298,7 @@ Hash-based out-of-core partitioning (`RadixPartitionWriter`, `PartitionHasher`) 
 - **Docs:** [EXECUTION.md](EXECUTION.md)
 
 ### `ReadOnlyGuard`
-RAII wrapper around an autocommit read-only `OwnedTransaction` used by streaming SQL queries (`SqlBatchStream`). It guarantees `OwnedTransaction::finish_readonly()` runs on normal completion, error, cancellation, or early drop so a forgotten stream cannot permanently pin `TxnManager::oldest_active_read_ts()` and block `VACUUM` or `DROP TABLE`.
+RAII wrapper around an autocommit read-only `OwnedTransaction` used by streaming SQL queries (`SqlBatchStream`). It guarantees `OwnedTransaction::finish_readonly()` runs on normal completion, error, cancellation, or early drop so a forgotten stream cannot permanently pin `TxnManager::oldest_active_read_ts()`, keep old row versions and block `DROP TABLE`.
 - **Code:** [src/sql/executor.rs](../src/sql/executor.rs) (`ReadOnlyGuard`)
 - **Docs:** [RUST_API.md](RUST_API.md), [EXECUTION.md](EXECUTION.md)
 
@@ -375,7 +375,7 @@ Monotonically allocated `u64` transaction identifier (`TxnId(0)` is `TxnId::NONE
 ## V
 
 ### Vacuum (`VacuumStats`)
-Table maintenance pass (`Database::vacuum`, `Database::vacuum_all`, or SQL `VACUUM [<table>]`) that scans a table's `PaxLeaf` pages to reclaim dead MVCC slots whose creator aborted or whose deletion committed before `oldest_active_read_ts()`, clears aborted `xmax` markers, compacts fragmented leaf heaps and frees abandoned overflow chains, stamps `xmin_committed_hint` bits, frees empty leaves, and prunes stale secondary-index entries under `index_maintenance_lock.write()`, with the index leaves that get empty. It works in small batches, and `Database::vacuum_step` lets the host decide when to go on. Reports work done in `VacuumStats`.
+Table maintenance pass (`Database::vacuum`, `Database::vacuum_all`, or SQL `VACUUM [<table>]`) that scans a table's `PaxLeaf` pages to reclaim dead MVCC slots whose creator aborted or which [no reader sees](TRANSACTIONS.md#which-versions-are-dead), clears aborted `xmax` markers, compacts fragmented leaf heaps and frees abandoned overflow chains, stamps `xmin_committed_hint` bits, frees empty leaves, and prunes stale secondary-index entries under `index_maintenance_lock.write()`, with the index leaves that get empty. It works in small batches, and `Database::vacuum_step` lets the host decide when to go on. Reports work done in `VacuumStats`.
 - **Code:** [src/btree/mod.rs](../src/btree/mod.rs) (`VacuumStats`), [src/db/checkpoint.rs](../src/db/checkpoint.rs) (`Database::vacuum`, `Database::vacuum_step`, `Database::vacuum_all`), [src/mvcc/txn.rs](../src/mvcc/txn.rs) (`VacuumLeafPlan`)
 - **Docs:** [OPERATIONS.md](OPERATIONS.md), [TRANSACTIONS.md](TRANSACTIONS.md)
 

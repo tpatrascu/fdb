@@ -146,6 +146,25 @@ pub fn encode_sort_key_column(
             row_keys.len()
         )));
     }
+    /// Rows between two looks at whether to stop.
+    const CHUNK: usize = 4096;
+    if array.len() <= CHUNK {
+        return encode_sort_key_rows(array, asc, nulls_first, row_keys);
+    }
+    for (i, row_keys) in row_keys.chunks_mut(CHUNK).enumerate() {
+        stop::check()?;
+        let rows = array.slice(i * CHUNK, row_keys.len());
+        encode_sort_key_rows(rows.as_ref(), asc, nulls_first, row_keys)?;
+    }
+    Ok(())
+}
+
+fn encode_sort_key_rows(
+    array: &dyn Array,
+    asc: bool,
+    nulls_first: bool,
+    row_keys: &mut [Vec<u8>],
+) -> Result<()> {
     let null_tag = if nulls_first {
         TAG_NULL_FIRST
     } else {
@@ -161,6 +180,7 @@ pub fn encode_sort_key_column(
         }
     }
 
+    let mut poller = stop::Poller::default();
     match array.data_type() {
         ArrowDataType::Null => {
             for k in row_keys.iter_mut() {
@@ -299,6 +319,7 @@ pub fn encode_sort_key_column(
                 } else {
                     k.push(TAG_NON_NULL);
                     let start = k.len();
+                    poller.spend(a.value(i).len())?;
                     encode_ordered_bytes(a.value(i).as_bytes(), k);
                     maybe_invert(&mut k[start..], asc);
                 }
@@ -312,6 +333,7 @@ pub fn encode_sort_key_column(
                 } else {
                     k.push(TAG_NON_NULL);
                     let start = k.len();
+                    poller.spend(a.value(i).len())?;
                     encode_ordered_bytes(a.value(i), k);
                     maybe_invert(&mut k[start..], asc);
                 }
@@ -325,6 +347,7 @@ pub fn encode_sort_key_column(
                 } else {
                     k.push(TAG_NON_NULL);
                     let start = k.len();
+                    poller.spend(a.value_length(i) as usize * 8)?;
                     encode_arrow_list_payload_asc(a, i, k)?;
                     maybe_invert(&mut k[start..], asc);
                 }
@@ -368,28 +391,20 @@ pub(crate) fn encoded_sort_key_column_total_bytes(
         )));
     }
     let mut total = 0usize;
+    let mut poller = stop::Poller::default();
+    // A NULL needs one byte.
+    let fixed = |width: usize| {
+        let nulls = array.slice(offset, len).null_count();
+        len.saturating_mul(width) - nulls * (width - 1)
+    };
     match array.data_type() {
-        ArrowDataType::Null => {
-            total = len;
-        }
-        ArrowDataType::Boolean => {
-            for r in offset..end {
-                total = total.saturating_add(if array.is_null(r) { 1 } else { 2 });
-            }
-        }
-        ArrowDataType::Int32 | ArrowDataType::Float32 => {
-            for r in offset..end {
-                total = total.saturating_add(if array.is_null(r) { 1 } else { 5 });
-            }
-        }
+        ArrowDataType::Null => total = len,
+        ArrowDataType::Boolean => total = fixed(2),
+        ArrowDataType::Int32 | ArrowDataType::Float32 => total = fixed(5),
         ArrowDataType::Int64
         | ArrowDataType::Float64
         | ArrowDataType::UInt64
-        | ArrowDataType::Timestamp(TimeUnit::Microsecond, None) => {
-            for r in offset..end {
-                total = total.saturating_add(if array.is_null(r) { 1 } else { 9 });
-            }
-        }
+        | ArrowDataType::Timestamp(TimeUnit::Microsecond, None) => total = fixed(9),
         ArrowDataType::Utf8View => {
             let a = array.as_any().downcast_ref::<StringViewArray>().unwrap();
             for r in offset..end {
@@ -397,6 +412,7 @@ pub(crate) fn encoded_sort_key_column_total_bytes(
                     total = total.saturating_add(1);
                 } else {
                     let b = a.value(r).as_bytes();
+                    poller.spend(b.len())?;
                     let zeros = b.iter().filter(|&&x| x == 0).count();
                     total = total.saturating_add(3 + b.len() + zeros);
                 }
@@ -409,6 +425,7 @@ pub(crate) fn encoded_sort_key_column_total_bytes(
                     total = total.saturating_add(1);
                 } else {
                     let b = a.value(r);
+                    poller.spend(b.len())?;
                     let zeros = b.iter().filter(|&&x| x == 0).count();
                     total = total.saturating_add(3 + b.len() + zeros);
                 }
@@ -417,6 +434,7 @@ pub(crate) fn encoded_sort_key_column_total_bytes(
         ArrowDataType::List(_) => {
             let a = array.as_any().downcast_ref::<ListArray>().unwrap();
             for r in offset..end {
+                poller.spend(a.value_length(r) as usize * 8)?;
                 total = total.saturating_add(encoded_arrow_value_len(a, r)?);
             }
         }

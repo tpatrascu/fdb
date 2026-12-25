@@ -11,10 +11,12 @@ use std::sync::Arc;
 
 pub use inlj::IndexNestedLoopJoinOp;
 pub(crate) use scan::index_key_bounds;
-pub use scan::{IndexScanSource, PaxMorselSource};
+pub use scan::{IndexScanSource, KeyRange, PaxMorselSource};
 
 use crate::db::{Database, OwnedTransaction};
 use crate::error::{Error, Result};
+use crate::exec::batch::arrow_type_to_fdb;
+use crate::exec::pipeline::scan::RowIdBounds;
 use crate::exec::pipeline::{
     BoxedOp, BoxedSource, ExecContext, ExecResources, ExecThreadPool, IndexJoin, IndexScan,
     TableAccess, TableScan,
@@ -24,7 +26,7 @@ use crate::sql::executor::prepared_view;
 use crate::sql::opt::access_path::AccessCost;
 use crate::sql::opt::stats::{IndexProbe, TableStats, TableStatsProvider, estimate_type_bytes};
 use crate::sql::settings::MultiwayJoinMode;
-use crate::types::{IndexDef, TableId};
+use crate::types::{DataType, IndexDef, TableId};
 
 /// The transaction whose snapshot a statement reads.
 ///
@@ -87,12 +89,11 @@ impl TableAccess for OwnedTransaction {
         prepared_view(self.catalog().db, name, registration_id)?.snapshot_uncounted()
     }
 
-    /// Reads the table instead if that is cheaper for these parameters.
+    /// Reads the table instead if that is cheaper for these parameters, or if the key cannot be
+    /// computed from them.
     fn index_scan(&self, scan: &IndexScan<'_>, ctx: &ExecContext<'_>) -> Result<BoxedSource> {
-        if let Some((types, bounds)) = scan.range_scan
-            && (self.index_cost(scan, ctx).or(scan.cost)).is_some_and(|c| !c.prefers_index())
-        {
-            return Ok(BoxedSource::new(PaxMorselSource::new(
+        let table = |types: &[DataType], bounds: &RowIdBounds| {
+            let source = PaxMorselSource::new(
                 scan.table_id,
                 scan.projection.to_vec(),
                 scan.include_row_id,
@@ -101,16 +102,34 @@ impl TableAccess for OwnedTransaction {
                 scan.filters,
                 scan.limit_hint,
                 ctx,
-            )?));
+            )?;
+            Ok(BoxedSource::new(source))
+        };
+        let keys = index_key_bounds(
+            scan.key_col_types,
+            scan.eq_prefix,
+            scan.range_lower,
+            scan.range_upper,
+            ctx.params,
+        );
+        let Ok(keys) = keys else {
+            let fields = scan.output_schema.fields().iter();
+            let types: Vec<_> = fields
+                .map(|field| arrow_type_to_fdb(field.data_type()))
+                .collect::<Result<_>>()?;
+            return table(&types, &RowIdBounds::default());
+        };
+        if let Some((types, bounds)) = scan.range_scan
+            && (self.index_cost(scan, keys.as_ref()).or(scan.cost))
+                .is_some_and(|c| !c.prefers_index())
+        {
+            return table(types, bounds);
         }
         Ok(BoxedSource::new(IndexScanSource::new(
             scan.table_id,
             scan.index_id,
             Arc::clone(scan.output_schema),
-            scan.key_col_types,
-            scan.eq_prefix,
-            scan.range_lower,
-            scan.range_upper,
+            keys,
             scan.projection.to_vec(),
             scan.include_row_id,
             scan.filters,
@@ -141,23 +160,16 @@ impl TableAccess for OwnedTransaction {
 }
 
 impl OwnedTransaction {
-    /// What an index scan costs with the parameters of this run. `None` without an estimate, or if a
-    /// parameter does not fit the key. Then the plan stays as it is, and so does its error.
-    fn index_cost(&self, scan: &IndexScan<'_>, ctx: &ExecContext<'_>) -> Option<AccessCost> {
+    /// What it costs to read `keys`, which depend on the parameters of this run. `None` without an
+    /// estimate. Then the plan stays as it is.
+    fn index_cost(&self, scan: &IndexScan<'_>, keys: Option<&KeyRange>) -> Option<AccessCost> {
         let (types, bounds) = scan.range_scan?;
         // The session catalog also resolves temporary tables and indexes.
         let db = self.catalog();
-        let range = index_key_bounds(
-            scan.key_col_types,
-            scan.eq_prefix,
-            scan.range_lower,
-            scan.range_upper,
-            ctx.params,
-        );
-        let matches = match range.ok()? {
+        let matches = match keys {
             None => 0.0,
             Some((lower, upper)) => {
-                (db.estimate_index_range(scan.index_id, &lower, upper.as_deref())).ok()?
+                (db.estimate_index_range(scan.index_id, lower, upper.as_deref())).ok()?
             }
         };
         let stats = db.table_stats(scan.table_id)?;
@@ -227,10 +239,7 @@ mod tests {
             table,
             index,
             Arc::clone(&schema),
-            &types,
-            &[],
-            None,
-            None,
+            Some((Vec::new(), None)),
             vec![0],
             false,
             &[],

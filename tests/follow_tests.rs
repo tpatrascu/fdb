@@ -669,7 +669,7 @@ fn a_subscription_that_cannot_continue_halts_until_the_cause_is_gone() {
 }
 
 #[test]
-fn a_long_query_on_the_copy_can_delay_it_until_the_query_ends() {
+fn many_long_queries_on_the_copy_can_delay_it_until_they_end() {
     let source = TestDb::new("hot_source");
     source.sql(TABLES);
     let config = DbConfig {
@@ -680,8 +680,8 @@ fn a_long_query_on_the_copy_can_delay_it_until_the_query_ends() {
     let mut sub = replica
         .create_subscription("sub", framed(&source), all())
         .unwrap();
-    let reader = replica.begin_owned_txn();
-    let before = rows(&reader, "a");
+    let mut readers = vec![replica.begin_owned_txn()];
+    let before = rows(&readers[0], "a");
     let mut session = SqlSession::new(Arc::clone(&source));
     let mut updates = 0;
     loop {
@@ -693,15 +693,20 @@ fn a_long_query_on_the_copy_can_delay_it_until_the_query_ends() {
         if let Some(StepOutcome::Retrying) = drain(&mut sub).unwrap().last() {
             break;
         }
+        // A single query needs one old version, however often the row changes. After that, each
+        // new one needs another.
+        if updates > 1000 {
+            readers.push(replica.begin_owned_txn());
+        }
     }
+    assert!(readers.len() > 50);
     let retrying = status(&replica);
     assert_eq!(retrying.activity, SubscriptionActivity::Retrying);
     assert_eq!(retrying.failed_commit_ts, Some(source.latest_commit_ts()));
     let error = retrying.last_error.unwrap();
     assert!(error.contains("version chain"), "{error}");
-    assert_eq!(rows(&reader, "a"), before);
-    drop(reader);
-    replica.vacuum(replica.table_id("a").unwrap()).unwrap();
+    assert_eq!(rows(&readers[0], "a"), before);
+    drop(readers);
     let outcome = sub.step(Duration::from_secs(20)).unwrap();
     assert!(
         matches!(

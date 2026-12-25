@@ -48,12 +48,11 @@ use crate::exec::spill::{
     MemoryPressure, MemoryReservation, PartitionHasher, RadixPartitionWriter,
     choose_partition_count, exec_batch_memory_bytes, record_batch_memory_bytes,
 };
+use crate::exec::stop::{self, Poller};
 use crate::exec::vec_expr::{ColumnarValue, VecExpr};
 #[cfg(test)]
 use crate::index::key::encode_row_key_columns;
-use crate::index::key::{
-    encode_sort_key_column, encode_value_ordered, encoded_sort_key_column_total_bytes,
-};
+use crate::index::key::{encode_value_ordered, encoded_sort_key_column_total_bytes};
 use crate::sql::binder::AggKind;
 use crate::sql::types::{ColumnReader, coerce_value};
 use crate::types::{DataType, Value, read_slice, read_u32};
@@ -170,34 +169,10 @@ macro_rules! range_payload_bytes {
     }};
 }
 
-/// Encode a `ColumnarValue` into `row_keys` (used by `Sort`, `TopK`, and `Window`).
-pub(crate) fn encode_columnar_sort_key(
-    cv: &ColumnarValue,
-    asc: bool,
-    nulls_first: bool,
-    row_keys: &mut [Vec<u8>],
-) -> Result<()> {
-    match cv {
-        ColumnarValue::Array(arr) => {
-            encode_sort_key_column(arr.as_ref(), asc, nulls_first, row_keys)
-        }
-        ColumnarValue::Scalar(v) => {
-            let mut single = Vec::new();
-            encode_value_ordered(v, asc, nulls_first, &mut single);
-            for k in row_keys.iter_mut() {
-                k.extend_from_slice(&single);
-            }
-            Ok(())
-        }
-        ColumnarValue::Dynamic(_) => Err(Error::Unsupported(
-            "encode_columnar_sort_key does not support Dynamic values; use comparison fallback"
-                .into(),
-        )),
-    }
-}
-
 mod acc;
 use acc::*;
+mod bag;
+use bag::*;
 mod spill;
 use spill::*;
 mod partials;

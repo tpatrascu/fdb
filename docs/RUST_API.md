@@ -145,7 +145,7 @@ Logical CDC settings (`CdcConfig`) are stored internally in `CatalogData` rather
 | Method | Signature | Behavior |
 | --- | --- | --- |
 | `checkpoint` | `(&self) -> Result<Lsn>` | Saves all materialized views, and fails if one cannot be saved. Then acquires `checkpoint_gate.write()`, flushes and fsyncs `<dir>/cdc/`, persists the catalog, flushes WAL and all dirty buffer pool pages, writes `WalRecord::Checkpoint` + `MetaPage`. **Truncates `wal.log` only when no transactions are active and CDC is not retryably degraded**; otherwise appends a non-truncating checkpoint so active transactions and unprojected WAL CDC frames remain safe. |
-| `vacuum` | `(&self, table_id: TableId) -> Result<VacuumStats>` | Reclaims dead MVCC row versions older than `oldest_active_read_ts()`, compacts fragmented PAX leaves, stamps hint bits, and prunes dead entries from all secondary indexes on `table_id` in bounded batches of 256. Returns `VacuumStats` (`pages_scanned`, `slots_reclaimed`, `pages_compacted`, `overflow_chains_freed`, `pages_freed`, `index_entries_reclaimed`, `pages_hinted`, `hints_stamped`). Frees empty leaves, and lets commits in between small batches. |
+| `vacuum` | `(&self, table_id: TableId) -> Result<VacuumStats>` | Reclaims MVCC row versions that [no reader sees](TRANSACTIONS.md#which-versions-are-dead), compacts fragmented PAX leaves, stamps hint bits, and prunes dead entries from all secondary indexes on `table_id` in bounded batches of 256. Returns `VacuumStats` (`pages_scanned`, `slots_reclaimed`, `pages_compacted`, `overflow_chains_freed`, `pages_freed`, `index_entries_reclaimed`, `pages_hinted`, `hints_stamped`). Frees empty leaves, and lets commits in between small batches. |
 | `vacuum_step` | `(&self, table_id: TableId, max_pages: usize) -> Result<VacuumStep>` | Does a part of `vacuum`: about `max_pages` leaves or groups of index entries, at least one. Goes on where the last step stopped. `VacuumStep` has the `VacuumStats` of this step and `done`, after which the next step starts from the beginning. The position is lost on reopen. |
 | `sweep_hints` | `(&self, table_id: TableId) -> Result<HintSweepResult>` | Synchronously stamps `xmin_committed_hint` and leaf `max_commit_ts` on all PAX leaves of `table_id` without writing WAL records. Returns `HintSweepResult` (`pages_scanned`, `pages_hinted`, `slots_hinted`). |
 | `sweep_all_hints` | `(&self) -> Result<HintSweepResult>` | Runs `sweep_hints` across every table currently in the catalog and sums the results. |
@@ -334,7 +334,7 @@ fn main() -> fdb::Result<()> {
 ```
 
 End read snapshots promptly so `oldest_active_read_ts()` advances, allowing `vacuum()` to reclaim
-dead versions, `checkpoint()` to truncate `wal.log`, and DDL (`drop_index`, `drop_table`) to
+the versions that only they see, `checkpoint()` to truncate `wal.log`, and DDL (`drop_index`, `drop_table`) to
 succeed.
 
 ### Applying Z-set deltas ([ingest/mod.rs](../src/ingest/mod.rs))
@@ -633,8 +633,9 @@ worker.stop()?;
   kept up. When catching up it applied 25,812 commits per second.
 - **Temporary failures** are tried again after 10 ms, and after up to 5 seconds if they continue: I/O
   errors of the source, too little memory, a full buffer pool, and transactions that are in the way. The
-  subscription is `Retrying` meanwhile, and `last_error` has the reason. A long query on a row that
-  changes often belongs here too, but may also need a `VACUUM`.
+  subscription is `Retrying` meanwhile, and `last_error` has the reason. Hundreds of long
+  queries that began [at different times](TRANSACTIONS.md#version-co-location-and-errorpageversionchainfull)
+  while the same row kept changing belong here too.
 - **Other errors** halt the subscription. Nothing of the failed commit is applied. Remove the cause,
   then attach the source or call `step` again. This tries the same commit again. Commits cannot be
   skipped. Typical causes are a local view that reads a table to be dropped or renamed, a local table
@@ -1163,15 +1164,16 @@ session.set_cancel_token(None);
   while it computed a batch. If it ends without the error, no row is missing. Its own token ends it
   without an error.
 
-A statement notices the token within a few milliseconds. Some work is always finished, so the call
-can return later:
+A statement notices the token within a few milliseconds. A query that sorts, or has window functions
+or ordered aggregates, has to free what it collected, which takes up to 30 ms with a memory limit of
+256 MiB. Some work is always finished, so the call can return later:
 
 | Work | What bounds it |
 | --- | --- |
 | Undoing rows that the statement wrote | Their number: about 30 ms for 20,000 inserted rows with one index |
 | Parsing the SQL text | Its length: about 7 ms per 100 KB. For large imports use parameters or [Z-sets](#z-sets-of-a-user) |
 | Waiting for a lock | Whoever holds it: a commit that is being written, a `CHECKPOINT` or `VACUUM` of a page or batch, or a view that is being registered. A `CREATE MATERIALIZED VIEW` holds up other DDL while it reads its tables, but it can be cancelled itself |
-| Waiting for the disk, also to delete temporary files | The disk. While another program kept a virtual disk busy, cancelling the creation of a large view took up to 1 s instead of 20 ms |
+| Waiting for the disk while a temporary file is written or deleted | The disk. While another program kept a virtual disk busy, cancelling the creation of a large view took up to 1 s instead of 20 ms. Another thread closes the deleted files of a cancelled statement, which takes longest |
 | `CREATE TABLE AS` while another transaction is active | The rest of its rows. The new table could not be dropped then, so the statement succeeds |
 | Freeing the pages of `DROP`, `TRUNCATE` and indexes | Their number, once the change is in the log |
 

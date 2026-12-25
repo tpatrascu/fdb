@@ -5,10 +5,12 @@ use super::join::sip::FrontierKeys;
 use super::spool::SpoolBuffer;
 use crate::error::{Error, Result};
 use crate::exec::batch::{ExecBatch, arrow_type_to_fdb};
+use crate::exec::pipeline::join::checked_row_count_u32;
 use crate::exec::spill::{
     ColumnarSpine, MemoryPressure, MemoryReservation, SortKeyDir, SpineBacking, SpineKeySpec,
     record_batch_memory_bytes,
 };
+use crate::exec::stop;
 use crate::types::DataType;
 use arrow_array::{BooleanArray, RecordBatch};
 use arrow_schema::SchemaRef;
@@ -71,7 +73,8 @@ impl KeyedStateStore {
             SpineKeySpec::FullRow
                 .estimate_encoded_keys_bytes(keys, 0, n)?
                 .peak_encode_bytes
-                + n * size_of::<usize>(),
+                // The order of the rows, and a copy to sort it.
+                + 2 * n * size_of::<u32>(),
         )?;
         let encoded = SpineKeySpec::FullRow.encode_keys(keys)?;
         self.lookup_encoded(&encoded, n, ctx, hit)
@@ -89,9 +92,11 @@ impl KeyedStateStore {
                 1,
                 Some(ctx.stats.query_memory_account().clone()),
             )?;
-            let mut order: Vec<_> = (0..n).collect();
-            order.sort_unstable_by(|&a, &b| encoded.key_at(a).cmp(encoded.key_at(b)));
-            for i in order {
+            let mut order: Vec<_> = (0..checked_row_count_u32(n, "keyed state")?).collect();
+            stop::sort(&mut order, encoded.bytes.len(), |&a, &b| {
+                encoded.key_at(a as usize).cmp(encoded.key_at(b as usize))
+            })?;
+            for i in order.into_iter().map(|row| row as usize) {
                 if let (Some((batch, row, _)), _) =
                     cursor.first_positive_under_prefix(encoded.key_at(i), ctx.cancelled)?
                     && !hit(i, &batch, row)?
@@ -216,17 +221,20 @@ impl KeyedStateStore {
         let keys = spec.encode_keys(&projected)?;
         let mut keep = vec![true; n];
         if n > 1 {
-            let mut order: Vec<_> = (0..n).collect();
-            order.sort_unstable_by(|&a, &b| keys.key_at(a).cmp(keys.key_at(b)));
+            let mut order: Vec<_> = (0..checked_row_count_u32(n, "keyed state")?).collect();
+            stop::sort(&mut order, keys.bytes.len(), |&a, &b| {
+                keys.key_at(a as usize).cmp(keys.key_at(b as usize))
+            })?;
             for w in order.windows(2) {
-                if keys.key_at(w[0]) == keys.key_at(w[1]) {
+                let (row, next) = (w[0] as usize, w[1] as usize);
+                if keys.key_at(row) == keys.key_at(next) {
                     if let Some((cte, round)) = duplicate {
                         return Err(Error::DuplicateRecursiveKey {
                             cte: cte.into(),
                             round,
                         });
                     }
-                    keep[w[1]] = false;
+                    keep[next] = false;
                 }
             }
         }
@@ -520,7 +528,8 @@ impl MultiRowKeyedStore {
             SpineKeySpec::FullRow
                 .estimate_encoded_keys_bytes(keys, 0, n)?
                 .peak_encode_bytes
-                + n * size_of::<usize>(),
+                // The order of the rows, and a copy to sort it.
+                + 2 * n * size_of::<u32>(),
         )?;
         let encoded = SpineKeySpec::FullRow.encode_keys(keys)?;
         if let Some(spine) = &self.spine {
@@ -528,9 +537,11 @@ impl MultiRowKeyedStore {
                 ctx.target_batch_size(),
                 Some(ctx.stats.query_memory_account().clone()),
             )?;
-            let mut order: Vec<_> = (0..n).collect();
-            order.sort_unstable_by(|&a, &b| encoded.key_at(a).cmp(encoded.key_at(b)));
-            for i in order {
+            let mut order: Vec<_> = (0..checked_row_count_u32(n, "keyed state")?).collect();
+            stop::sort(&mut order, encoded.bytes.len(), |&a, &b| {
+                encoded.key_at(a as usize).cmp(encoded.key_at(b as usize))
+            })?;
+            for i in order.into_iter().map(|row| row as usize) {
                 let prefix = encoded.key_at(i);
                 let upper = crate::index::key::prefix_successor(prefix);
                 cursor.seek_range(prefix, upper.as_deref(), Some(prefix), ctx.cancelled)?;

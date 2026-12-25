@@ -40,6 +40,7 @@ use crate::exec::pipeline::spool::{SpoolBuffer, SpoolSource};
 use crate::exec::pipeline::{ExecContext, PipelineSource};
 use crate::exec::spill::run_file::{RunFileReader, hash_bytes_seeded, splitmix64};
 use crate::exec::spill::{MemoryReservation, RadixPartitionWriter};
+use crate::exec::stop;
 
 /// Order-preserving map of `i64` onto `u64`.
 const SIGN: u64 = 1 << 63;
@@ -343,7 +344,9 @@ impl Partition {
             )?;
             let mut raw: Vec<Vec<u64>> = vec![Vec::with_capacity(n); vars.len()];
             let mut keep: Vec<u32> = Vec::with_capacity(n);
+            let mut poller = stop::Poller::default();
             'row: for row in 0..n {
+                poller.spend(raw_bytes / n)?;
                 let mut keys = [0u64; 16];
                 for (j, (var, cols)) in rel_desc.var_cols.iter().enumerate() {
                     let domain = desc.domains[*var];
@@ -372,7 +375,7 @@ impl Partition {
             }
             // Sort kept rows by their keys, variable by variable.
             let mut order: Vec<u32> = (0..keep.len() as u32).collect();
-            order.sort_unstable_by(|&a, &b| {
+            stop::sort(&mut order, raw_bytes, |&a, &b| {
                 for col in &raw {
                     let ord = col[a as usize].cmp(&col[b as usize]);
                     if ord.is_ne() {
@@ -380,7 +383,7 @@ impl Partition {
                     }
                 }
                 std::cmp::Ordering::Equal
-            });
+            })?;
             let keys: Vec<Vec<u64>> = raw
                 .iter()
                 .map(|col| order.iter().map(|&i| col[i as usize]).collect())

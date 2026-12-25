@@ -1,10 +1,10 @@
 # FRT improvements — implementation results
 
 - **Snapshot** — 2026-12-24, plan written at `7017bb2`
-- **Specification** — [Improvements for FRT](../specs/frt_improvements.md)
+- **Specification** — [Improvements for FRT](../specs/frt_improvements.md) and [part 2](../specs/frt_improvements_2.md)
 - **Plan** — [Phases F1–F12](frt_improvements_plan.md)
 
-**Current status.** F1 to F12 are done. F12 is a specification only: the [split into crates](../specs/crates.md) has no code yet. The target of 10 ms for F8 and F9 is not met reliably on the disk of the test computer, see [section 12](#12-f8--checkpoint-and-vacuum-in-steps) and [section 13](#13-f9--create-index-without-blocking). D1 to D6 are determined and implemented. C1 to C5 of the new specification are determined as recommended, but not implemented.
+**Current status.** F1 to F12 are done, and so are [FI-14](#17-fi-14--long-values-and-the-memory-limit) and [FI-15 to FI-17](#18-fi-15-to-fi-17--what-the-first-step-of-the-store-found). F12 is a specification only: the [split into crates](../specs/crates.md) has no code yet. The target of 10 ms for F8 and F9 is not met reliably on the disk of the test computer, see [section 12](#12-f8--checkpoint-and-vacuum-in-steps) and [section 13](#13-f9--create-index-without-blocking). D1 to D6 are determined and implemented. C1 to C5 of the new specification are determined as recommended, but not implemented.
 
 ## 1. Progress
 
@@ -1289,3 +1289,78 @@ The release concurrency test was not run, because locks and latches have not cha
 - **The number of distinct values is too high for columns in which long values repeat.** This can lead to a worse plan, but not to a wrong result.
 - **A single row can still be longer than the limit.** It is read, and the query then fails with `MemoryLimitExceeded`.
 - **Lists count with the most that they can need in Arrow,** 65 times their stored length, as in table scans. Batches with long lists therefore have few rows.
+
+## 18. FI-15 to FI-17 — What the first step of the store found
+
+[Part 2 of the specification](../specs/frt_improvements_2.md) has these three. They have no phase in the plan either.
+
+### Done when
+
+| Item | Target | Before | After |
+| --- | --- | --- | --- |
+| FI-15 | The same rows or the same error in two databases that differ only in hidden rows | 2,660 runs of statements differ | None |
+| FI-15 | A visible row for which the expression fails still causes the error | Yes | Yes |
+| FI-15 | Queries with valid keys are as fast | 6 µs by primary key, 32 µs by index | The same, eight statements differ by −11 to +2 % |
+| FI-16 | 100,000 changes of a row while a query is open | 230 to 803 | 100,000, in a release build |
+| FI-16 | Random histories agree with a model | – | 20 histories |
+| FI-16 | Commits with 100 open readers are not slower | 9.7 to 26.6 µs of CPU | 9.6 to 24.3 µs |
+| FI-17 | Each query ends within 50 ms after it is cancelled, 8 to 256 MiB | Up to 0.5 s with 64 MiB, 2.2 s with 256 MiB | At most 15 ms (12 queries, 5 rounds each) |
+| FI-17 | Equal rows keep their order | – | Yes, compared with the sort of the standard library |
+| FI-17 | Whole sorts are at most 5 % slower | – | None is slower, most are 15 to 60 % faster |
+
+### Differences from the proposal
+
+- **FI-15: the order of the filters was a second leak.** An index that answers a condition keeps rows away from the filters after it, and the choice of the index depends on hidden rows. Comparisons that an index could apply therefore run first in every scan. With only the proposed change, 400 runs still differed.
+- **FI-15: an index join had the same gap.** A value of the left row that cannot be a key failed the join. Now the join condition decides.
+- **FI-15: without a key, the scan reads the table** instead of the whole index. No plan relies on the order of an index.
+- **FI-17: freeing memory was a large part of the delay.** Each key had its own allocation, and freeing 3 million of them takes 66 ms. Keys are now in one buffer for each batch. The same is true for a top-k and for `ARRAY_AGG` and `STRING_AGG`. This is also why whole sorts are faster.
+- **FI-17: evaluating expressions and copying rows** work in parts too.
+- **FI-17: closing a deleted temporary file waited for the disk,** up to 5 s while it was busy, without using any CPU. After a cancellation, a thread that lives only as long as there are such files does it now.
+- **FI-17: queries need no `ExecContext` for this,** as `stop.rs` finds the token through the thread.
+
+### Measurements
+
+Time from the cancellation to the end, one worker, with random moments. "Before" is commit `313b49e`:
+
+| Query, 64 MiB | Before: median | Before: longest | After: median | After: longest |
+| --- | --- | --- | --- | --- |
+| `ORDER BY` a number | 251 ms | 479 ms | 0.4 ms | 4 ms |
+| `ORDER BY` a text | 17 ms | 152 ms | 5 ms | 10 ms |
+| `ROW_NUMBER()` | 357 ms | 468 ms | 0.2 ms | 3 ms |
+| `SUM` over partitions | 465 ms | 537 ms | 0.4 ms | 3 ms |
+
+CPU time of whole queries over 300,000 rows, 5 pairs of runs in turn, smallest value:
+
+| Query | 8 MiB | 256 MiB |
+| --- | --- | --- |
+| `ORDER BY` a number | −22 % | −37 % |
+| `ORDER BY` a text | 0 % | −17 % |
+| `ORDER BY` three keys | −24 % | −6 % |
+| `ORDER BY` mixed types | −5 % | −17 % |
+| `ROW_NUMBER()` | −26 % | −42 % |
+| `SUM` over partitions | −19 % | −47 % |
+| `ARRAY_AGG` with groups | −10 % | −25 % |
+| `STRING_AGG(DISTINCT)` | −45 % | −60 % |
+| `ORDER BY … LIMIT 200000` | −28 % | −44 % |
+
+The computer was also used by other programs. A first comparison without fixed CPUs varied by more than 50 % between equal queries and was discarded.
+
+### Runs
+
+| Run | Result |
+| --- | --- |
+| All tests of both crates, debug build | 1,830 passed, 11 ignored |
+| `concurrency_tests`, release build | 36 passed |
+| `mvcc_tests`, release build, with 100,000 changes of a row | 8 passed |
+| `cancel_tests`, release build | 11 passed |
+| `a_cancelled_sort_ends_within_50_ms`, release build, alone on the computer | Passed. It is ignored by default, because it depends on the load |
+| `cargo clippy`, with and without `--all-targets`, and `cargo fmt --check` | No warnings |
+
+One test expected the old limit: a single long query on a copy could stop its subscription. It now needs many queries that began at different times, and the test does that.
+
+### Remaining risks
+
+- **The plan still depends on hidden rows,** and so do the time of a query, the order of rows without `ORDER BY` and which of several errors comes first. See [Boundaries](../docs/SQL_INTERNALS.md#boundaries). Estimates without hidden rows are not planned.
+- **Hundreds of queries that began at different times can still fill a page** with versions of one row that each of them sees. FRT should limit how many queries an app may keep open.
+- **Writing and deleting temporary files can still wait for a busy disk.** The kernel slows down whoever writes much. Such waits of 25 to 75 ms were seen.
+- **After a cancellation, the disk space of temporary files becomes free a little later** than the limits count. This concerns 65 files at most.

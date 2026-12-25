@@ -11,15 +11,102 @@ use crate::error::{Error, Result};
 #[cfg(test)]
 use crate::exec::ArrowPaxBatch;
 use crate::exec::ColumnPredicate;
-use crate::exec::batch::{ExecBatch, rows_to_record_batch};
+use crate::exec::batch::{ExecBatch, arrow_type_to_fdb, rows_to_record_batch};
 use crate::exec::cursor::OwnedPaxCursor;
 use crate::exec::pipeline::scan::{RowIdBounds, eval_row_id_range, eval_usize_limit};
 use crate::exec::pipeline::{ExecContext, PipelineSource};
 use crate::exec::vec_expr::VecExpr;
 use crate::index::key::encode_scan_bounds;
-use crate::sql::expr::{BoundExpr, eval_expr, fold_balanced_col_pred, try_to_column_predicate};
+use crate::sql::expr::{
+    BinaryOp, BoundExpr, eval_constant_expr, eval_expr, fold_balanced_col_pred,
+    try_to_column_predicate,
+};
 use crate::sql::types::{coerce_value, numeric_comparison_pivot, value_data_type};
 use crate::types::{DataType, IndexId, RowId, TableId, Value};
+
+// =========================================================================
+// Filters of a scan
+// =========================================================================
+
+/// The filters of a scan in the order in which they run.
+///
+/// Whether a filter fails depends on the rows that it sees. The way to the rows must not change
+/// that, because the choice of an index depends on all rows, and an error would then tell a user
+/// something about rows that it cannot see. So the comparisons that an index can apply run before
+/// all other filters, also if the scan uses another index or none. They cannot fail.
+struct ScanFilters {
+    /// Comparisons of a column with a value that could be computed.
+    pushed: Option<ColumnPredicate>,
+    /// All others, in their original order.
+    rest: Vec<VecExpr>,
+    /// A comparison with `NULL` lets no row pass.
+    never: bool,
+}
+
+impl ScanFilters {
+    fn new(filters: &[BoundExpr], types: &[DataType], params: &[Value]) -> Self {
+        let mut pushed = Vec::new();
+        let mut rest = Vec::new();
+        let mut never = false;
+        for filter in filters {
+            if let Some(predicate) = try_to_column_predicate(filter, types, params) {
+                pushed.push(predicate);
+            } else if let Some([low, high]) = split_between(filter) {
+                never |= compares_with_null(&low, params) || compares_with_null(&high, params);
+                match [low, high].map(|f| try_to_column_predicate(&f, types, params)) {
+                    [Some(low), Some(high)] => pushed.extend([low, high]),
+                    _ => rest.push(VecExpr::from_bound(filter)),
+                }
+            } else {
+                never |= compares_with_null(filter, params);
+                rest.push(VecExpr::from_bound(filter));
+            }
+        }
+        Self {
+            pushed: (!pushed.is_empty()).then(|| fold_balanced_col_pred(pushed, true)),
+            rest,
+            never,
+        }
+    }
+}
+
+/// The two comparisons of `column BETWEEN low AND high`.
+fn split_between(filter: &BoundExpr) -> Option<[BoundExpr; 2]> {
+    let BoundExpr::Between {
+        expr,
+        low,
+        high,
+        negated: false,
+    } = filter
+    else {
+        return None;
+    };
+    matches!(**expr, BoundExpr::ColumnRef { .. }).then(|| {
+        [(BinaryOp::Ge, low), (BinaryOp::Le, high)].map(|(op, bound)| BoundExpr::Binary {
+            left: expr.clone(),
+            op,
+            right: bound.clone(),
+        })
+    })
+}
+
+/// Whether `filter` compares a column with a value that turns out to be `NULL`.
+fn compares_with_null(filter: &BoundExpr, params: &[Value]) -> bool {
+    use BinaryOp::{Eq, Ge, Gt, Le, Lt, Ne};
+    let BoundExpr::Binary {
+        left,
+        op: Eq | Ne | Lt | Le | Gt | Ge,
+        right,
+    } = filter
+    else {
+        return false;
+    };
+    let value = match (&**left, &**right) {
+        (BoundExpr::ColumnRef { .. }, value) | (value, BoundExpr::ColumnRef { .. }) => value,
+        _ => return false,
+    };
+    matches!(eval_constant_expr(value, params), Some(Value::Null))
+}
 
 // =========================================================================
 // PaxMorselSource
@@ -129,23 +216,19 @@ impl PaxMorselSource {
         let limit_hint = limit_hint_expr
             .map(|e| eval_usize_limit(e, ctx.params, "LIMIT"))
             .transpose()?;
+        // The range can fail before any row is read. That tells a user nothing, since it cannot
+        // name `_row_id`.
         let range = if limit_hint == Some(0) {
             None
         } else {
             eval_row_id_range(row_id_bounds, ctx.params)?
         };
-
-        let mut pushed_preds = Vec::new();
-        let mut residual_filters = Vec::new();
-        for f in filters {
-            if let Some(cp) = try_to_column_predicate(f, batch_col_types, ctx.params) {
-                pushed_preds.push(cp);
-            } else {
-                residual_filters.push(VecExpr::from_bound(f));
-            }
-        }
-        let pushed_pred =
-            (!pushed_preds.is_empty()).then(|| fold_balanced_col_pred(pushed_preds, true));
+        let ScanFilters {
+            pushed: pushed_pred,
+            rest: residual_filters,
+            never,
+        } = ScanFilters::new(filters, batch_col_types, ctx.params);
+        let range = range.filter(|_| !never);
 
         let target_batch = ctx.target_batch_size();
         let leaf_only = limit_hint.is_some_and(|l| l < target_batch);
@@ -336,15 +419,20 @@ impl PipelineSource for PaxMorselSource {
     }
 }
 
-/// Encoded `[lower, upper)` key range of an index scan, or `None` when no key can match.
-#[allow(clippy::type_complexity)]
+/// Encoded `[lower, upper)` range of the keys of an index.
+pub type KeyRange = (Vec<u8>, Option<Vec<u8>>);
+
+/// The keys that an index scan reads, or `None` when no key can match.
+///
+/// It fails if a value of the key cannot be computed or does not fit the column. The scan must not
+/// fail then, see [`IndexScanSource::new`].
 pub(crate) fn index_key_bounds(
     key_col_types: &[DataType],
     eq_prefix: &[BoundExpr],
     range_lower: Option<&(BoundExpr, bool)>,
     range_upper: Option<&(BoundExpr, bool)>,
     params: &[Value],
-) -> Result<Option<(Vec<u8>, Option<Vec<u8>>)>> {
+) -> Result<Option<KeyRange>> {
     let mut eq_vals = Vec::with_capacity(eq_prefix.len());
     for (expr, &col_type) in eq_prefix.iter().zip(key_col_types) {
         match coerce_index_eq_value(eval_expr(expr, &[], params)?, col_type)? {
@@ -377,10 +465,10 @@ pub struct IndexScanSource {
     table_id: TableId,
     index_id: IndexId,
     output_schema: SchemaRef,
-    bounds: Option<(Vec<u8>, Option<Vec<u8>>)>,
+    keys: Option<KeyRange>,
     projection: Vec<usize>,
     include_row_id: bool,
-    filters: Vec<VecExpr>,
+    filters: ScanFilters,
     limit_hint: Option<usize>,
 }
 
@@ -399,15 +487,18 @@ enum IndexScanState {
 }
 
 impl IndexScanSource {
+    /// Reads `keys`, or nothing if they are `None`. `filters` are all conditions, also those that
+    /// the keys come from.
+    ///
+    /// If the keys cannot be computed, read the table instead. The error then comes from
+    /// the filter, and only if a row gets that far. An error before that would tell a user which
+    /// index was chosen, and so something about rows that it cannot see.
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         table_id: TableId,
         index_id: IndexId,
         output_schema: SchemaRef,
-        key_col_types: &[DataType],
-        eq_prefix: &[BoundExpr],
-        range_lower: Option<&(BoundExpr, bool)>,
-        range_upper: Option<&(BoundExpr, bool)>,
+        keys: Option<KeyRange>,
         projection: Vec<usize>,
         include_row_id: bool,
         filters: &[BoundExpr],
@@ -425,21 +516,19 @@ impl IndexScanSource {
             .map(|e| eval_usize_limit(e, params, "LIMIT"))
             .transpose()?;
 
-        let bounds = if limit_hint == Some(0) {
-            None
-        } else {
-            index_key_bounds(key_col_types, eq_prefix, range_lower, range_upper, params)?
-        };
-
-        let vec_filters = filters.iter().map(VecExpr::from_bound).collect();
+        let types = (output_schema.fields().iter())
+            .map(|field| arrow_type_to_fdb(field.data_type()))
+            .collect::<Result<Vec<_>>>()?;
+        let filters = ScanFilters::new(filters, &types, params);
+        let keys = keys.filter(|_| limit_hint != Some(0) && !filters.never);
         Ok(Self {
             table_id,
             index_id,
             output_schema,
-            bounds,
+            keys,
             projection,
             include_row_id,
-            filters: vec_filters,
+            filters,
             limit_hint,
         })
     }
@@ -449,7 +538,7 @@ impl IndexScanSource {
         local: &mut IndexScanLocal,
         ctx: &ExecContext<'_>,
     ) -> Result<Option<ExecBatch>> {
-        let Some((lower, upper)) = &self.bounds else {
+        let Some((lower, upper)) = &self.keys else {
             return Ok(None);
         };
         let txn = super::transaction(ctx)?;
@@ -510,9 +599,15 @@ impl IndexScanSource {
             ctx.stats.add_rows_scanned(rows.len() as u64);
             let mut batch = ExecBatch::new(rows_to_record_batch(&self.output_schema, &rows)?);
             rows.clear();
-            if !self.filters.is_empty() {
-                batch =
-                    crate::exec::selection::sql_filter_project(&batch, &self.filters, None, ctx)?;
+            let ScanFilters { pushed, rest, .. } = &self.filters;
+            if pushed.is_some() || !rest.is_empty() {
+                batch = crate::exec::selection::sql_scan_filter_project(
+                    &batch,
+                    pushed.as_ref(),
+                    rest,
+                    None,
+                    ctx,
+                )?;
             }
             if batch.is_empty() {
                 continue;
@@ -1098,10 +1193,14 @@ mod tests {
             tid,
             iid,
             schema,
-            &[DataType::VarChar, DataType::Int64],
-            &eq_prefix,
-            Some(&lo),
-            Some(&hi),
+            index_key_bounds(
+                &[DataType::VarChar, DataType::Int64],
+                &eq_prefix,
+                Some(&lo),
+                Some(&hi),
+                &[],
+            )
+            .unwrap(),
             vec![1],
             false,
             &[],
@@ -1149,10 +1248,14 @@ mod tests {
                 ("cat", DataType::VarChar, false),
                 ("price", DataType::Int64, false),
             ]),
-            &[DataType::VarChar, DataType::Int64],
-            &eq_prefix,
-            Some(&lo),
-            Some(&hi),
+            index_key_bounds(
+                &[DataType::VarChar, DataType::Int64],
+                &eq_prefix,
+                Some(&lo),
+                Some(&hi),
+                &[],
+            )
+            .unwrap(),
             vec![0, 1],
             false,
             &[],
@@ -1224,10 +1327,7 @@ mod tests {
             tid,
             iid,
             schema.clone(),
-            &[DataType::VarChar],
-            &[],
-            None,
-            None,
+            index_key_bounds(&[DataType::VarChar], &[], None, None, &[]).unwrap(),
             vec![],
             true,
             &[],
@@ -1333,10 +1433,7 @@ mod tests {
             tid,
             iid,
             schema.clone(),
-            &[DataType::Int64],
-            &[],
-            None,
-            None,
+            index_key_bounds(&[DataType::Int64], &[], None, None, &[]).unwrap(),
             vec![1, 0, 1],
             false,
             &filters,
@@ -1367,10 +1464,7 @@ mod tests {
             tid,
             iid,
             empty_schema.clone(),
-            &[DataType::Int64],
-            &[key],
-            None,
-            None,
+            index_key_bounds(&[DataType::Int64], &[key], None, None, &[]).unwrap(),
             vec![],
             false,
             &[],
@@ -1433,10 +1527,7 @@ mod tests {
             tid,
             iid,
             schema.clone(),
-            &[DataType::Int64],
-            &[],
-            None,
-            None,
+            index_key_bounds(&[DataType::Int64], &[], None, None, &[]).unwrap(),
             vec![0],
             false,
             &filters,
@@ -1462,10 +1553,7 @@ mod tests {
             tid,
             iid,
             schema,
-            &[DataType::Int64],
-            &[],
-            None,
-            None,
+            index_key_bounds(&[DataType::Int64], &[], None, None, &[]).unwrap(),
             vec![1],
             false,
             &[],

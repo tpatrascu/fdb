@@ -25,6 +25,12 @@ use crate::sql::binder::JoinKind;
 use crate::types::{DataType, IndexId, RowId, TableId, Value};
 
 /// Streaming vectorized operator probing a right-side secondary B+ tree index per outer row.
+///
+/// The index only finds the rows faster. A value of the key that cannot be computed or does not
+/// fit its column does not fail the join by itself: the lookup then uses only the values before
+/// it. The error comes from `right_filters` or `residual_on`, which contain all conditions, and
+/// only if a row gets that far. An error before that would tell a user that the planner chose the
+/// index, which depends on rows that the user cannot see.
 pub struct IndexNestedLoopJoinOp {
     kind: JoinKind,
     right_table_id: TableId,
@@ -518,7 +524,12 @@ impl VectorizedOp for IndexNestedLoopJoinOp {
 
             probe_cols.clear();
             for pe in &self.probe_exprs {
-                probe_cols.push(pe.eval(&sub_left.batch, ctx.params)?);
+                match pe.eval(&sub_left.batch, ctx.params) {
+                    Ok(col) => probe_cols.push(col),
+                    // Every join evaluates the expressions over the left row for each of them.
+                    Err(e) if pe.reads_columns(sub_left.batch.num_columns()) => return Err(e),
+                    Err(_) => break,
+                }
             }
 
             let mut state = InljTileState::new(self.kind, take_l)?;
@@ -531,12 +542,13 @@ impl VectorizedOp for IndexNestedLoopJoinOp {
                 let mut satisfiable = true;
                 for (&col_type, pcol) in self.key_col_types.iter().zip(probe_cols.iter()) {
                     let raw = pcol.value_at(l_idx)?;
-                    match coerce_index_eq_value(raw, col_type)? {
-                        Some(v) => probe_vals.push(v),
-                        None => {
+                    match coerce_index_eq_value(raw, col_type) {
+                        Ok(Some(v)) => probe_vals.push(v),
+                        Ok(None) => {
                             satisfiable = false;
                             break;
                         }
+                        Err(_) => break,
                     }
                 }
                 if !satisfiable {
@@ -545,6 +557,7 @@ impl VectorizedOp for IndexNestedLoopJoinOp {
                 let Some((lower, upper)) = encode_scan_bounds(&probe_vals, None, None) else {
                     continue;
                 };
+                let complete = probe_vals.len() == self.probe_exprs.len();
                 seen_rids.clear();
                 let mut stopped = false;
 
@@ -563,7 +576,7 @@ impl VectorizedOp for IndexNestedLoopJoinOp {
                     else {
                         return Ok(true);
                     };
-                    if fast_short_circuit {
+                    if fast_short_circuit && complete {
                         ctx.stats.add_rows_scanned(1);
                         state.mark_direct_match(l_idx);
                         return Ok(false);

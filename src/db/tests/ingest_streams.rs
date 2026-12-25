@@ -294,6 +294,21 @@ fn push_empty(stream: &mut IngestStream, count: u64) {
     }
 }
 
+/// Push `count` empty batches and open a query after each. Every query keeps the versions that it
+/// sees, so the table of positions grows.
+fn push_and_query<'a>(
+    fx: &'a Fixture,
+    stream: &mut IngestStream,
+    count: u64,
+) -> Vec<Transaction<'a>> {
+    (0..count)
+        .map(|_| {
+            push_empty(stream, 1);
+            fx.db.begin_txn()
+        })
+        .collect()
+}
+
 fn no_sync(name: &str) -> Fixture {
     let fx = Fixture::new(name);
     let dir = fx.dir.clone();
@@ -308,7 +323,7 @@ fn no_sync(name: &str) -> Fixture {
 }
 
 #[test]
-fn the_table_of_positions_shrinks_after_a_long_running_query() {
+fn the_table_of_positions_shrinks_after_many_long_running_queries() {
     let fx = no_sync("shrink");
     let mut idle: Vec<_> = (0..20).map(|n| fx.stream(&format!("idle-{n}"))).collect();
     for (n, stream) in idle.iter_mut().enumerate() {
@@ -317,16 +332,23 @@ fn the_table_of_positions_shrinks_after_a_long_running_query() {
     let mut busy = fx.stream("busy");
     push_empty(&mut busy, 500);
     assert_eq!(fx.pages(), 1, "full leaves reuse the space of old versions");
+    let query = fx.db.begin_txn();
+    push_empty(&mut busy, 500);
+    assert_eq!(
+        fx.pages(),
+        1,
+        "one query needs one version of each position"
+    );
+    drop(query);
 
     let mut allocated = 0;
     for round in 1..=3 {
-        let query = fx.db.begin_txn();
-        push_empty(&mut busy, 1500);
+        let queries = push_and_query(&fx, &mut busy, 1500);
         assert!(fx.pages() > 10);
-        // Versions that the query can see stay.
+        // Versions that the queries can see stay.
         fx.vacuum();
         assert!(fx.pages() > 10);
-        drop(query);
+        drop(queries);
         fx.vacuum();
         assert_eq!(fx.pages(), 1);
 
@@ -344,7 +366,7 @@ fn the_table_of_positions_shrinks_after_a_long_running_query() {
         for stream in streams {
             let expected = match stream.name.strip_prefix("idle-") {
                 Some(n) => n.parse().unwrap(),
-                None => 500 + 3 * 1500 + 10,
+                None => 1000 + 3 * 1500 + 10,
             };
             assert_eq!(stream.position.last_seq, expected, "{}", stream.name);
         }
@@ -355,7 +377,7 @@ fn the_table_of_positions_shrinks_after_a_long_running_query() {
     let replayed = fx.crash("replayed");
     let busy_now = replayed.db.list_ingest_streams().unwrap()[0].clone();
     assert_eq!(busy_now.name, "busy");
-    assert!(busy_now.position.last_seq >= 500 + 3 * 1500 + 10);
+    assert!(busy_now.position.last_seq >= 1000 + 3 * 1500 + 10);
     replayed.close();
     drop((idle, busy));
     fx.close();
@@ -367,9 +389,7 @@ fn the_table_of_positions_shrinks_after_a_long_running_query() {
 fn recovery_ignores_torn_pages_of_a_collapsed_tree() {
     let fx = no_sync("torn");
     let mut stream = fx.stream("s");
-    let query = fx.db.begin_txn();
-    push_empty(&mut stream, 600);
-    drop(query);
+    drop(push_and_query(&fx, &mut stream, 600));
     // After this, the last leaf only gets new rows, so the next vacuum does not log an image of
     // it, only the retirement.
     let handle = fx.db.any_table_handle(TableId::POSITIONS).unwrap();
@@ -444,12 +464,15 @@ fn vacuum_runs_next_to_pushes_and_long_queries() {
         let (fx, done, collapsed) = (&fx, &done, &collapsed);
         scope.spawn(move || {
             while !done.load(Ordering::Acquire) {
-                let query = fx.db.begin_txn();
-                let enough = query.read_ts() + 1000;
+                let mut queries = vec![fx.db.begin_txn()];
+                let enough = queries[0].read_ts() + 1000;
                 while fx.db.latest_commit_ts() < enough && !done.load(Ordering::Acquire) {
-                    std::thread::sleep(Duration::from_millis(1));
+                    match fx.db.latest_commit_ts() > queries.last().unwrap().read_ts() {
+                        true => queries.push(fx.db.begin_txn()),
+                        false => std::thread::sleep(Duration::from_micros(20)),
+                    }
                 }
-                drop(query);
+                drop(queries);
                 let before = fx.pages();
                 fx.vacuum();
                 if before > 1 && fx.pages() < before {

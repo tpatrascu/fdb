@@ -13,12 +13,11 @@ use crate::dbsp::ops::{SlotRole, SpineFactory, StateSlots};
 use crate::error::{Error, Result};
 use crate::exec::batch::ExecBatch;
 use crate::exec::block::EncodedKeys;
-use crate::exec::pipeline::sort::{SortKeySpec, encode_order_keys};
+use crate::exec::pipeline::sort::{SortKeySpec, encode_view_keys};
 use crate::exec::spill::{
     BloomKeyExtractor, ColumnarSpine, OwnedEncodedKeys, PreparedSpineUpdate, ReservationKind,
     RetiredSpineResources, SortKeyDir, SpineKeySpec, SpineRun, SpineSnapshot, SpineStats,
 };
-use crate::index::key::encode_row_key_columns;
 
 pub struct PreparedTopKStep {
     spine_update: PreparedSpineUpdate,
@@ -118,20 +117,7 @@ impl SpineTopKOp {
         if n == 0 {
             return Ok(None);
         }
-        let row_ties = encode_row_key_columns(&eb.batch)?;
-        if self.order_by.is_empty() {
-            let enc = EncodedKeys::from_row_keys(&row_ties)?;
-            return Ok(Some((eb.clone(), enc)));
-        }
-        let ord_keys = encode_order_keys(&eb.batch, &self.order_by, &[], None)?;
-        let mut full_keys = Vec::with_capacity(n);
-        for (ord, tie) in ord_keys.into_iter().zip(row_ties) {
-            let mut buf = Vec::with_capacity(ord.len() + tie.len());
-            buf.extend_from_slice(&ord);
-            buf.extend_from_slice(&tie);
-            full_keys.push(buf);
-        }
-        let enc = EncodedKeys::from_row_keys(&full_keys)?;
+        let enc = encode_view_keys(&eb.batch, &[], &self.order_by)?;
         Ok(Some((eb.clone(), enc)))
     }
 

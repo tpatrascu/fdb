@@ -20,18 +20,17 @@ use arrow_array::{
 };
 use arrow_buffer::ScalarBuffer;
 use arrow_schema::{DataType as ArrowDataType, SchemaRef};
-use arrow_select::take;
 
 use crate::error::{Error, Result};
 use crate::exec::batch::{
     BatchRowSizer, ExecBatch, PrepareStage, StagedBatch, value_to_array, zero_col_record_batch,
 };
-use crate::exec::pipeline::agg::encode_columnar_sort_key;
+use crate::exec::block::EncodedKeys;
 use crate::exec::pipeline::join::checked_row_count_u32;
 use crate::exec::pipeline::sort::{
-    SortKeySpec, SortLocal, SortRunKeys, SortShared, SpillGate, SpillKeyFamilies,
-    compare_sort_values, concat_staged_batches, encode_order_keys, encode_partition_keys,
-    staged_total_bytes, try_sort_by,
+    KeyColumn, SortKeySpec, SortLocal, SortRunKeys, SortShared, SpillGate, SpillKeyFamilies,
+    compare_sort_values, concat_staged_batches, encode_keys, encode_order_keys,
+    encode_partition_keys, staged_total_bytes, try_sort_by,
 };
 use crate::exec::pipeline::spool::{SequentialSpillRuns, SpoolBuffer};
 use crate::exec::pipeline::{ExecContext, PipelineSink};
@@ -40,6 +39,7 @@ use crate::exec::spill::{
     MemoryPressure, MemoryReservation, MergeCursor, MergeMode, MergeRunSource, RunFileReader,
     exec_batch_memory_bytes, reduce_sorted_runs,
 };
+use crate::exec::stop::{self, Poller};
 use crate::exec::vec_expr::{ColumnarValue, VecExpr};
 use crate::sql::binder::{WindowFrameBoundSpec, WindowFrameSpec, WindowFrameUnits, WindowFuncKind};
 use crate::sql::types::{ColumnReader, coerce_value};

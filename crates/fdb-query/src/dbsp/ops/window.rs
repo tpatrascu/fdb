@@ -67,7 +67,7 @@ impl ReplaySpan {
     }
 }
 use crate::exec::pipeline::ExecContext;
-use crate::exec::pipeline::sort::{SortKeySpec, encode_order_keys, encode_partition_keys};
+use crate::exec::pipeline::sort::{SortKeySpec, encode_view_keys};
 use crate::exec::pipeline::window::{
     VecWindowFunc, WindowPartition, WindowPartitionEvaluator, validate_window_funcs,
 };
@@ -76,7 +76,6 @@ use crate::exec::spill::{
     RetiredSpineResources, SortKeyDir, SpineSnapshot, SpineStats,
 };
 use crate::exec::vec_expr::VecExpr;
-use crate::index::key::encode_row_key_columns;
 
 pub struct PreparedWindowStep {
     spine_update: PreparedSpineUpdate,
@@ -160,36 +159,7 @@ impl SpineWindowOp {
         if n == 0 {
             return Ok(None);
         }
-        let part_keys = if self.partition_by.is_empty() {
-            None
-        } else {
-            Some(encode_partition_keys(
-                &eb.batch,
-                &self.partition_by,
-                &[],
-                None,
-            )?)
-        };
-        let order_keys = if self.order_by.is_empty() {
-            None
-        } else {
-            Some(encode_order_keys(&eb.batch, &self.order_by, &[], None)?)
-        };
-        let row_ties = encode_row_key_columns(&eb.batch)?;
-
-        let mut full_keys = Vec::with_capacity(n);
-        for (row, tie) in row_ties.iter().enumerate().take(n) {
-            let mut buf = Vec::with_capacity(tie.len() + 32);
-            if let Some(ref pks) = part_keys {
-                buf.extend_from_slice(&pks[row]);
-            }
-            if let Some(ref oks) = order_keys {
-                buf.extend_from_slice(&oks[row]);
-            }
-            buf.extend_from_slice(tie);
-            full_keys.push(buf);
-        }
-        let enc = EncodedKeys::from_row_keys(&full_keys)?;
+        let enc = encode_view_keys(&eb.batch, &self.partition_by, &self.order_by)?;
         Ok(Some((eb.clone(), enc)))
     }
 

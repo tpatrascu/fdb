@@ -276,7 +276,9 @@ Because slots inside a PAX leaf are unsorted, inserting a row avoids shifting `K
 
 Every PAX leaf carries half-open `RowId` fence keys `[min_key, max_key)`. When a leaf splits (`PaxLeafRef::split` in [pax_leaf.rs](../src/page/pax_leaf.rs)), occupied slots are grouped by `RowId` in a `BTreeMap<RowId, Vec<u16>>` before choosing a split point (80/20 right-biased for sequential inserts when `insert_hint >= last_key && groups.len() >= 4`, or 50/50 byte-weighted otherwise). Consequently, **all MVCC versions of a `RowId` always stay together on the same leaf page**—point lookups never need to chase versions across sibling pages.
 
-This invariant has one hard boundary: if a single `RowId` accumulates so many unvacuumable MVCC versions (typically because a long-running snapshot pins `oldest_active_read_ts()`) that `by_row_id.len() < 2` when the leaf fills up, `PaxLeafRef::split` cannot partition a single `RowId` across two leaves and returns `Error::PageVersionChainFull { page_id, row_id }`. Ending old snapshots and allowing inline vacuum/compaction to reclaim superseded versions resolves the condition.
+This invariant has one hard boundary: if a leaf is full of versions of a single `RowId` that somebody can still see, `PaxLeafRef::split` cannot partition them across two leaves and returns `Error::PageVersionChainFull { page_id, row_id }`.
+
+How often the row changes does not matter. Each open transaction or query needs one version of the row at most, and those that began between the same two changes need the same one. All others are [dead](#which-versions-are-dead) and make room for the next change. So the limit is **the number of open queries that each see a different version of the same row**, and the length of the versions. A page of 32 KiB holds about 800 versions of a row with two numbers, and 230 with a text of 50 bytes added. Ending some of the queries resolves the condition. A transaction that itself changes the row again and again needs no further versions, unless the row has overflow values or no longer fits its slot.
 
 ### Secondary indexes and MVCC
 
@@ -623,15 +625,19 @@ Redo uses a local `page_cache: HashMap<PageId, PageBuf>` and runs in **two passe
 
 $$\text{gc\_horizon} = \min\big(\{\text{read\_ts} \mid t \in \text{active}\} \cup \{\text{ts} \mid \text{ts} \in \text{retained\_history}\}\big)$$
 
-or `next_commit_ts` when both sets are empty.
+or `next_commit_ts` when both sets are empty. It decides whether a checkpoint can truncate the log and whether DDL has to wait.
 
-A slot `(xmin, xmax)` is classified as **permanently dead** (`is_dead_locked`) iff:
+### Which versions are dead
+
+`TxnManager::classify_vacuum_slots` looks at all readers, not only at the oldest. These are the timestamps in `active` and `retained_history`. A slot `(xmin, xmax)` is **dead** iff:
 - `status(xmin)` is `Aborted` or absent, **OR**
-- `xmax != TxnId::NONE` and `status(xmax) == Committed { commit_ts }` with `commit_ts < gc_horizon` (strictly less than).
+- both are committed, and **no reader is between them**: none has `commit_ts(xmin) <= read_ts < commit_ts(xmax)`. Transactions that begin later see both commits, so they do not need the version either.
+
+An old query therefore keeps the version that it sees, but not those that came and went after it began. Whoever reads history without a transaction has to register its timestamp with `retain_history`, because an older reader does not protect it.
 
 A retained slot whose `xmax` is `Aborted` or absent is classified in `VacuumLeafPlan::aborted_xmax_slots` so its `xmax` can be cleared to `0` (`clear_xmax`), decrementing `active_delete_count` and re-enabling the all-visible fast path.
 
-**What pins the GC horizon:**
+**What pins the horizon, and keeps the versions of its time:**
 - Any open `Transaction` or `OwnedTransaction` (including an explicit SQL `BEGIN` block),
 - Any unconsumed, uncancelled `SqlBatchStream` (holds a `ReadOnlyGuard`),
 - Any active historical `PaxRangeCursor` (holds a `HistoryRead` entry in `retained_history`),
@@ -644,7 +650,7 @@ Note that CDC slot lag is governed separately by CDC segment retention ([CDC.md]
 `Database::vacuum(table_id)` ([checkpoint.rs](../src/db/checkpoint.rs)) has two phases. Both work in small batches, and `checkpoint_gate.read()` is held for one batch only. Otherwise a checkpoint or DDL statement that waits for the gate would keep out all commits until the vacuum is done. `Database::vacuum_step` runs a limited number of batches and remembers the position. If more than 1 MiB of the log is not synced, it is synced before a batch, without a lock.
 
 1. **Clustered PAX table vacuum (`vacuum_table_with_sweeper`, [btree/mod.rs](../src/btree/mod.rs)):**
-   - For each batch (`vacuum_leaves`, up to 16 leaves or about 1 ms), acquires `table.smo_lock.write()`, computes `gc_horizon = txn_mgr.oldest_active_read_ts()`, descends to the `RowId` where the last batch stopped, and follows `next_leaf`.
+   - For each batch (`vacuum_leaves`, up to 16 leaves or about 1 ms), acquires `table.smo_lock.write()`, descends to the `RowId` where the last batch stopped, and follows `next_leaf`.
    - If a leaf has `reclaimed > 0 || aborted_xmax_cleared > 0 || heap_dead_bytes >= page_size / 8 || num_columns < schema.columns.len()`:
      - Stages a copy of the page, clears dead slots (collecting abandoned overflow chain heads) and aborted `xmax` marks, runs `plan_hint_stamps_exact` (tightening `max_commit_ts`), rebuilds with adaptive `slot_capacity` (`build_compacted`), and publishes via `publish_compacted_leaf` (`WalRecord::LeafCompaction`).
      - When `retired_overflow` is non-empty, `publish_compacted_leaf` calls `wal.sync_up_to(lsn)` before installing the image and calling `bp.free_pages(&retired_overflow, lsn)`. When no overflow chains are retired, it avoids forcing an `fdatasync`.

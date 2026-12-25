@@ -2,7 +2,12 @@
 //! prevention, First-Updater-Wins write-write conflicts, same-txn in-place updates,
 //! and GC horizon vacuuming.
 
-use fdb::{ColumnDef, DataType, Database, DbConfig, Error, Value};
+use std::collections::BTreeMap;
+
+use fdb::{
+    ColumnDef, DataType, Database, DbConfig, Error, ExecBatch, IndexId, RowId, TableId,
+    Transaction, Value,
+};
 
 fn test_dir(name: &str) -> std::path::PathBuf {
     let dir = std::env::temp_dir().join(format!("fdb_test_{name}_{}", std::process::id()));
@@ -205,6 +210,8 @@ fn failed_version_append_cannot_commit_a_deletion() {
     seed.commit().unwrap();
     let oldest_snapshot = db.begin_txn();
 
+    // Each of them needs another version, so none can be removed.
+    let mut readers = Vec::new();
     let mut last_value = 0;
     for value in 1..8192 {
         let mut writer = db.begin_txn();
@@ -212,6 +219,7 @@ fn failed_version_append_cannot_commit_a_deletion() {
             Ok(true) => {
                 writer.commit().unwrap();
                 last_value = value;
+                readers.push(db.begin_txn());
             }
             Err(Error::PageVersionChainFull { .. }) => {
                 assert!(matches!(writer.commit(), Err(Error::TxnNeedsAbort(_))));
@@ -236,6 +244,16 @@ fn failed_version_append_cannot_commit_a_deletion() {
         oldest_snapshot.get(tid, rid).unwrap().unwrap().values,
         vec![Value::Int64(0)]
     );
+    for (value, reader) in (1..).zip(&readers) {
+        let row = reader.get(tid, rid).unwrap().unwrap();
+        assert_eq!(row.values, [Value::Int64(value)]);
+    }
+    // Without some of the readers, there is room again.
+    drop(readers.split_off(readers.len() / 2));
+    let mut writer = db.begin_txn();
+    assert!(writer.update(tid, rid, &[(0, Value::Int64(-1))]).unwrap());
+    writer.commit().unwrap();
+    drop(readers);
     drop(reader);
     drop(oldest_snapshot);
     drop(db);
@@ -392,4 +410,228 @@ fn aborting_many_rows_leaves_nothing_behind() {
     );
     drop(db);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_row_can_change_any_number_of_times_during_a_query() {
+    let changes = if cfg!(debug_assertions) {
+        5_000
+    } else {
+        100_000
+    };
+    let dir = test_dir("many_changes");
+    let config = DbConfig {
+        sync_on_commit: false,
+        ..Default::default()
+    };
+    let db = Database::open(&dir, config).unwrap();
+    // The number of versions that fit on a leaf depends on the width of the row.
+    let tables = [0, 3, 50].map(|text| {
+        let columns = vec![
+            ColumnDef::new("n", DataType::Int64, false),
+            ColumnDef::new("text", DataType::VarChar, false),
+        ];
+        let table = db.create_table(format!("t{text}"), columns).unwrap();
+        let row = |n| vec![Value::Int64(n), Value::VarChar(format!("{n:0>text$}"))];
+        let mut txn = db.begin_txn();
+        let row_id = txn.insert(table, row(0)).unwrap();
+        txn.commit().unwrap();
+        let mut queries = vec![(db.begin_txn(), 0)];
+        for n in 1..=changes {
+            let mut txn = db.begin_txn();
+            let new: Vec<_> = row(n).into_iter().enumerate().collect();
+            assert!(txn.update(table, row_id, &new).unwrap());
+            txn.commit().unwrap();
+            if n == changes / 2 {
+                queries.push((db.begin_txn(), n));
+            }
+        }
+        for (query, n) in queries {
+            assert_eq!(query.get(table, row_id).unwrap().unwrap().values, row(n));
+        }
+        (table, row_id, row(changes))
+    });
+    // Three versions are left at most, on one page.
+    for (table, row_id, row) in tables {
+        assert_eq!(db.vacuum(table).unwrap().pages_scanned, 1);
+        assert_eq!(
+            db.begin_txn().get(table, row_id).unwrap().unwrap().values,
+            row
+        );
+    }
+    drop(db);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+struct Rng(u64);
+
+impl Rng {
+    /// xorshift64*
+    fn below(&mut self, n: u64) -> u64 {
+        self.0 ^= self.0 >> 12;
+        self.0 ^= self.0 << 25;
+        self.0 ^= self.0 >> 27;
+        (self.0.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 33) % n
+    }
+}
+
+type Rows = BTreeMap<RowId, Vec<Value>>;
+
+/// What `txn` finds: by reading the table, by the ID of each row that ever existed, and with an
+/// index on the first column.
+fn check_reader(
+    txn: &Transaction<'_>,
+    table: TableId,
+    index: Option<IndexId>,
+    all: &[RowId],
+    expected: &Rows,
+) {
+    let mut scanned = Vec::new();
+    let batches = txn.scan_arrow(table, RowId(0)..RowId(u64::MAX), None, true);
+    for batch in batches.unwrap() {
+        let batch = ExecBatch::new(batch.batch().clone());
+        batch.append_rows(&mut scanned).unwrap();
+    }
+    // A leaf returns its rows in the order of their slots.
+    scanned.sort_by_key(|row: &Vec<Value>| match row[0] {
+        Value::UInt64(row_id) => row_id,
+        ref other => panic!("{other:?}"),
+    });
+    let rows = expected.iter().map(|(row_id, row)| {
+        let row_id = Value::UInt64(row_id.0);
+        std::iter::once(row_id).chain(row.iter().cloned()).collect()
+    });
+    let rows: Vec<Vec<_>> = rows.collect();
+    assert_eq!(scanned, rows, "scan at {}", txn.read_ts());
+    for &row_id in all {
+        let row = txn.get(table, row_id).unwrap().map(|row| row.values);
+        assert_eq!(
+            row.as_ref(),
+            expected.get(&row_id),
+            "{row_id:?} at {}",
+            txn.read_ts()
+        );
+    }
+    let Some(index) = index else { return };
+    for key in 0..KEYS {
+        let key = Value::Int64(key as i64);
+        // The index can also return rows whose version does not have the key.
+        let mut found = txn.index_get(index, std::slice::from_ref(&key)).unwrap();
+        found.sort_unstable();
+        found.dedup();
+        found.retain(|row_id| {
+            let row = txn.get(table, *row_id).unwrap();
+            row.is_some_and(|row| row.values[0] == key)
+        });
+        let rows = expected.iter().filter(|(_, row)| row[0] == key);
+        let rows: Vec<_> = rows.map(|(row_id, _)| *row_id).collect();
+        assert_eq!(found, rows, "{key:?} at {}", txn.read_ts());
+    }
+}
+
+const KEYS: u64 = 5;
+
+/// Readers of many ages find what a model says, whatever was removed for the others.
+fn compare_with_model(seed: u64) {
+    let dir = test_dir(&format!("model_{seed}"));
+    let config = DbConfig {
+        page_size: 8192,
+        sync_on_commit: false,
+        ..Default::default()
+    };
+    let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+    let mut db = Database::open(&dir, config.clone()).unwrap();
+    let columns = vec![
+        ColumnDef::new("k", DataType::Int64, false),
+        ColumnDef::new("text", DataType::VarChar, false),
+    ];
+    let table = db.create_table("t", columns).unwrap();
+    let mut committed = Rows::new();
+    let mut all = Vec::new();
+    let mut index = None;
+    for life in 0..4 {
+        let mut readers: Vec<(Transaction<'_>, Rows)> = Vec::new();
+        for step in 0..400 {
+            match rng.below(100) {
+                0..12 if readers.len() < 12 => readers.push((db.begin_txn(), committed.clone())),
+                12..22 if !readers.is_empty() => {
+                    let (reader, expected) =
+                        readers.swap_remove(rng.below(readers.len() as u64) as usize);
+                    check_reader(&reader, table, index, &all, &expected);
+                }
+                22..26 => {
+                    db.vacuum(table).unwrap();
+                }
+                26 if index.is_none() && life > 0 => {
+                    index = Some(db.create_index("i", table, vec![0], false).unwrap());
+                }
+                _ => {
+                    let mut txn = db.begin_txn();
+                    let mut rows = committed.clone();
+                    for _ in 0..=rng.below(3) {
+                        let n = rng.below(1 << 30);
+                        // Some values are too long for the page.
+                        let len = match rng.below(50) {
+                            0 => 9000,
+                            1..6 => 300,
+                            6..20 => 40,
+                            _ => 5,
+                        };
+                        let row = vec![
+                            Value::Int64(rng.below(KEYS) as i64),
+                            Value::VarChar(format!("{n:0>len$}")),
+                        ];
+                        // A few rows change all the time.
+                        let picked = rows.keys().nth(rng.below(6) as usize).copied();
+                        match (picked, rng.below(20)) {
+                            (Some(row_id), 0) => {
+                                assert!(txn.delete(table, row_id).unwrap());
+                                rows.remove(&row_id);
+                            }
+                            (Some(row_id), 1..) => {
+                                let new: Vec<_> = row.iter().cloned().enumerate().collect();
+                                assert!(txn.update(table, row_id, &new).unwrap());
+                                rows.insert(row_id, row);
+                            }
+                            (None, _) => {
+                                let row_id = txn.insert(table, row.clone()).unwrap();
+                                all.push(row_id);
+                                rows.insert(row_id, row);
+                            }
+                        }
+                    }
+                    if rng.below(5) == 0 {
+                        txn.abort().unwrap();
+                    } else {
+                        txn.commit().unwrap();
+                        committed = rows;
+                    }
+                }
+            }
+            if step % 100 == 99 {
+                for (reader, expected) in &readers {
+                    check_reader(reader, table, index, &all, expected);
+                }
+            }
+        }
+        drop(readers);
+        // Without the clean end, recovery has to replay the log.
+        if rng.below(2) == 0 {
+            db.checkpoint().unwrap();
+        }
+        drop(db);
+        db = Database::open(&dir, config.clone()).unwrap();
+        check_reader(&db.begin_txn(), table, index, &all, &committed);
+    }
+    drop(db);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn readers_of_many_ages_agree_with_a_model() {
+    std::thread::scope(|scope| {
+        for thread in 0..4 {
+            scope.spawn(move || (0..5).for_each(|n| compare_with_model(1 + thread * 5 + n)));
+        }
+    });
 }

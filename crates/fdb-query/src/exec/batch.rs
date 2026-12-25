@@ -1363,10 +1363,10 @@ impl ExecBatch {
             });
         }
         // Arrow checks all non-null indices against the row count, including zero-column batches.
-        let batch = take::take_record_batch(&self.batch, indices)?;
+        let batch = super::stop::take_batch(&self.batch, indices)?;
         let weights = match &self.weights {
             Some(w) => {
-                let taken = take::take(w, indices, None)?;
+                let taken = super::stop::take(w, indices)?;
                 let arr = taken.as_any().downcast_ref::<Int64Array>().unwrap().clone();
                 Some(arr)
             }
@@ -2935,20 +2935,22 @@ pub(crate) fn has_long_columns(batch: &RecordBatch) -> bool {
 
 /// About how many bytes the texts, blobs and arrays of a row have.
 pub(crate) fn row_long_bytes(batch: &RecordBatch, row: usize) -> usize {
-    fn value_bytes(column: &dyn Array, row: usize) -> usize {
-        if let Some(texts) = column.as_any().downcast_ref::<StringViewArray>() {
-            // The length is in the low 32 bits.
-            texts.views()[row] as u32 as usize
-        } else if let Some(blobs) = column.as_any().downcast_ref::<BinaryViewArray>() {
-            blobs.views()[row] as u32 as usize
-        } else if let Some(lists) = column.as_any().downcast_ref::<ListArray>() {
-            lists.value_length(row) as usize * 16
-        } else {
-            0
-        }
-    }
     let columns = batch.columns().iter();
-    columns.map(|c| value_bytes(c.as_ref(), row)).sum()
+    columns.map(|c| array_long_bytes(c.as_ref(), row)).sum()
+}
+
+/// About how many bytes the text, blob or array in `row` of `column` has.
+pub(crate) fn array_long_bytes(column: &dyn Array, row: usize) -> usize {
+    if let Some(texts) = column.as_any().downcast_ref::<StringViewArray>() {
+        // The length is in the low 32 bits.
+        texts.views()[row] as u32 as usize
+    } else if let Some(blobs) = column.as_any().downcast_ref::<BinaryViewArray>() {
+        blobs.views()[row] as u32 as usize
+    } else if let Some(lists) = column.as_any().downcast_ref::<ListArray>() {
+        lists.value_length(row) as usize * 16
+    } else {
+        0
+    }
 }
 
 /// Build an Arrow `SchemaRef` from `(name, DataType, nullable)` triples.

@@ -15,6 +15,7 @@ use crate::exec::{
 };
 
 mod accounting;
+mod closer;
 pub mod hash_part;
 pub mod manager;
 pub mod memory;

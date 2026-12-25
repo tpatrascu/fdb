@@ -238,6 +238,13 @@ Without a boundary, `pushdown_predicates` can evaluate a condition on rows that 
 
 The circuit of a materialized view evaluates all filters of a scan as one `AND`. `lower_plan_graph_to_circuit` therefore turns `NULL` into `FALSE` for each filter that comes before one that can fail.
 
+**The way to the rows must not tell either.** The planner chooses an index by looking at all rows, also at hidden ones. So an error must not depend on which index it chose ([`scan.rs`](../src/exec/storage/scan.rs)):
+
+- **The key of an index never fails a query.** If it cannot be computed, for example because of a cast, the scan reads the table instead. The conditions of the key are also filters, so the error still comes if a row gets there. An index join then looks up only the columns before that value, and checks the join condition as usual.
+- **Comparisons that an index could apply run before all other filters,** also if the scan uses another index or none (`ScanFilters`). They cannot fail once their value is computed. Otherwise, a filter that can fail would see more or fewer rows, depending on the index.
+
+**What can still depend on hidden rows,** because the plan does: the time of a query, the order of rows without `ORDER BY` and with it which of them a `LIMIT` returns, and which error is reported if several rows fail. A join condition that fails for visible rows can also fail with one plan and not with another.
+
 In a [session with a user](SQL.md#users-and-rights), every ordinary view is a boundary, also inside other views, and so is every relation that the statement names. The internal test switch `SqlSession::set_view_boundaries` does the first without a user.
 
 ### Relations Read by a User
