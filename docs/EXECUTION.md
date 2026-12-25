@@ -641,7 +641,7 @@ else                                                   -> min(ctx.worker_threads
 
 - **Zero-input shortcut**: If any operator reports `requires_input() == false` (such as `LimitOffsetOp` with `LIMIT 0`), the scheduler skips source/operator initialization and runs `init_local` -> `combine` -> `finalize` on the sink on 1 thread.
 - **Single-worker fast path (`workers <= 1`)**: Runs `run_worker` inline on the calling thread with zero thread-spawn overhead, then calls `sink.combine` and `sink.finalize`.
-- **Parallel fan-out (`workers > 1`)**: Runs worker `0` inline on the calling thread inside `catch_unwind` and up to `workers - 1` helpers on the database's [`ExecThreadPool`](../src/exec/pipeline/pool.rs). The pool spawns its threads (`fdb-pipe-1` ..) on first use, at most `ExecutionConfig::worker_threads - 1` for all queries together, and parks them between stages. A helper is never queued behind another one: a stage claims threads that are parked or can be spawned right now and runs with as many as it got. Dropping the `Database` joins every pool thread.
+- **Parallel fan-out (`workers > 1`)**: Runs worker `0` inline on the calling thread inside `catch_unwind` and up to `workers - 1` helpers on the database's [`ExecThreadPool`](../src/exec/pipeline/pool.rs). The pool spawns its threads (`fdb-pipe-1` ..) on first use, at most `ExecutionConfig::worker_threads - 1` for all queries together, and parks them between stages. A helper is never queued behind another one: a stage claims threads that are parked or can be spawned right now and runs with as many as it got. Helpers take over the cancellation and the stack budget of the calling thread, and whatever the owner of the pool adds with `passing_on`. In `fdb`, that is how much of the [reserve](OPERATIONS.md#a-full-database) the thread may use. Dropping the `Database` joins every pool thread.
 - **Worker loop (`run_worker`)**:
   1. Initializes `src_local`, each `op_locals[i]`, and `sink_local`.
   2. Pulls batches from `source.next_batch`, increments `stats.batches_processed`, strips zero-weight rows via `into_nonzero_weights()`, and pushes each batch recursively through `ops[0..k]` into `sink.consume`.
@@ -805,6 +805,7 @@ A retained read admits the serialized and decoded block together. On denial, the
   - Wrapped in `Arc<SpillFile>` shared across all `RunFileReader` clones; dropping the last `Arc` immediately unlinks the file and decrements `active_file_count()`.
   - A run writer whose sparse index outgrows its resident budget streams index entries to a temporary `x_<seq>.idx` file in the same directory. Sealing the run copies it into the run file, and dropping the writer unlinks it.
   - On `Database::open()`, `SpillManager` locks an existing spill directory and sweeps any crash-orphaned regular files matching `q_<u64>_<u64>.run`, `x_<u64>.idx` or `l_<u64>_<u64>.loc` (`sweep_orphan_spill_files`).
+- **Counting**: before a file grows, a [`SpillAccounting`](../src/exec/spill/accounting.rs) is asked, if there is one. In `fdb` it is `DiskUsage`, which counts the bytes for `DbConfig::max_database_bytes`. A run that is kept, such as the saved state of a view, counts as a file of `views/`.
 
 ### Seeded Radix Hash Partitioning ([hash_part.rs](../src/exec/spill/hash_part.rs))
 
@@ -930,6 +931,6 @@ See [CONFIGURATION.md](CONFIGURATION.md) for full `DbConfig` tuning guidance and
 
 ## Measuring Arrow reuse
 
-[Test-only execution probes](../src/exec/profile.rs) observe one thread at a time. Run `cargo test --locked --lib vector_profile -- --nocapture --test-threads=1` for the inline SQL fixtures. They compare live allocation addresses, offsets and lengths for values, validity, view payloads and weights. The reference control disables selected SQL chains, leaf pushdown and typed lookups on that thread.
+[Test-only execution probes](../src/exec/profile.rs) observe one thread at a time. The tests that use them on queries are in [database_tests/profile.rs](../src/exec/database_tests/profile.rs). Run `cargo test --locked --lib vector_profile -- --nocapture --test-threads=1` for the inline SQL fixtures. They compare live allocation addresses, offsets and lengths for values, validity, view payloads and weights. The reference control disables selected SQL chains, leaf pushdown and typed lookups on that thread.
 
 The probes distinguish predicate dispatch, selection storage, operand and output gathers, sparse compaction, page detachment, staging, build concatenation, join gathers, key encoding and conversion to public rows. Reused allocations, logical coalescer volume, copied bytes and charged peak memory measure different things. Do not sum them. See the [implementation results](../plans/vectorized_optimizer_dbsp_spine/vectorization_drift_results.md) for controlled comparisons. Release timings exclude the probes.

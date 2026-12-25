@@ -1027,7 +1027,7 @@ impl VecExpr {
             cols.push((batch.schema_ref().field(i).name(), arr));
         }
         let output = RecordBatch::try_from_iter(cols)?;
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         super::profile::transfer("operand_gather", batch, None, &output, None);
         Ok(output)
     }

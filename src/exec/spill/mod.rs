@@ -14,6 +14,7 @@ use crate::exec::{
     MIN_TARGET_BATCH_BYTES,
 };
 
+mod accounting;
 pub mod hash_part;
 pub mod manager;
 pub mod memory;
@@ -23,6 +24,7 @@ pub(crate) mod run_index;
 pub mod spine;
 pub mod workspace;
 
+pub use accounting::SpillAccounting;
 pub use hash_part::{PartitionHasher, RadixPartitionWriter};
 pub use manager::{SpillFile, SpillManager, sweep_orphan_spill_files};
 pub use memory::{

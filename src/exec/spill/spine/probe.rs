@@ -343,7 +343,7 @@ impl SpineRangeCursor {
         bloom_prefix: Option<&[u8]>,
         cancelled: &AtomicBool,
     ) -> Result<()> {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         crate::exec::profile::count("range_seek", 1);
 
         if cancelled.load(Ordering::Relaxed) {
@@ -549,7 +549,7 @@ impl SpinePredecessorCursor {
             return Err(Error::Cancelled);
         }
 
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         crate::exec::profile::count("predecessor_seek", 1);
         match self {
             SpinePredecessorCursor::Empty => Ok(None),

@@ -243,7 +243,7 @@ pub(super) fn emit_asof(
                 continue;
             };
 
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-hooks"))]
             crate::exec::profile::count("asof_spans", 1);
             let mut rows = left.seek_range_iter_with_bloom(
                 &span.lo,
@@ -252,7 +252,7 @@ pub(super) fn emit_asof(
                 cancel,
             )?;
             while let Some(l) = rows.next_payload_batch()? {
-                #[cfg(test)]
+                #[cfg(any(test, feature = "test-hooks"))]
                 crate::exec::profile::count("asof_affected_rows", l.num_rows());
 
                 emit(&l, 0..l.num_rows(), a.as_ref().map(|h| &h.batch), -1)?;

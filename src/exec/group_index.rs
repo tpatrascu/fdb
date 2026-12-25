@@ -35,7 +35,7 @@ pub(crate) enum KeyKind {
 
 impl KeyKind {
     pub(crate) fn for_types(types: &[DataType]) -> Self {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         if super::profile::reference() {
             return Self::Bytes;
         }
@@ -158,7 +158,7 @@ impl BatchKeys {
             .map(|column| (column.as_ref(), true, false))
             .collect();
         let keys = encode_sort_key_columns_flat(&columns, 0, rows)?;
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         super::profile::observe(|p| p.encoded_rows += rows);
         Ok(Self::Bytes(keys))
     }
@@ -638,7 +638,7 @@ impl GroupIndex {
             }
             _ => rows!(|row| keys.key(row)),
         }
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         if matches!(self.keys, Keys::Fixed { .. }) {
             super::profile::observe(|p| p.typed_rows += keys.len());
         }

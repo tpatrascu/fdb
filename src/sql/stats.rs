@@ -195,3 +195,152 @@ impl TableStatsProvider for CatalogStats<'_> {
         })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::DbConfig;
+    use crate::sql::SqlSession;
+    use crate::sql::binder::BoundStatement;
+    use crate::sql::ir::{DbspCompat, RelNode, TableColRef};
+    use crate::sql::opt::stats::compute_meta;
+    use crate::types::DataType;
+
+    /// Regression for F-030: a base-table scan was marked `BatchOnly` whenever a `RowId` entry
+    /// appeared in its `cols`, but `lower_relation` appends one to *every* base-table scan and
+    /// column pruning only runs inside `optimize()`. With the optimizer off, every base scan
+    /// was therefore `BatchOnly` and `merge_compat` propagated that to the whole tree, making
+    /// the marker meaningless. It must now track whether `_row_id` is actually consumed.
+    #[test]
+    fn only_a_genuinely_consumed_row_id_marks_a_scan_batch_only() {
+        let dir = std::env::temp_dir().join(format!(
+            "fdb_compat_{}_{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let db = Arc::new(Database::open(&dir, DbConfig::default()).unwrap());
+        {
+            let mut s = SqlSession::new(Arc::clone(&db));
+            s.execute("CREATE TABLE compat_t (id BIGINT NOT NULL, score INT)")
+                .unwrap();
+            s.execute("INSERT INTO compat_t VALUES (1, 10)").unwrap();
+        }
+
+        // Lower without the optimizer, which is exactly the configuration the over-trigger hid
+        // behind: `decorrelate_only` runs no column pruning, so the scan still carries `_row_id`.
+        let compat_of = |sql: &str| -> (DbspCompat, DbspCompat, bool) {
+            let BoundStatement::Query(q) = crate::sql::binder::parse_and_bind(&db, sql).unwrap()
+            else {
+                panic!("expected a query: {sql}");
+            };
+            let graph =
+                crate::sql::opt::decorrelate_only(crate::sql::ir::lower::lower_query(&q).unwrap())
+                    .unwrap();
+            let scan_idx = graph
+                .nodes
+                .iter()
+                .position(|nd| matches!(nd, RelNode::Scan { .. }))
+                .expect("a base-table scan");
+            // The premise of the bug: `_row_id` is present in the scan's `cols` either way.
+            let row_id_declared = match &graph.nodes[scan_idx] {
+                RelNode::Scan { cols, .. } => {
+                    cols.iter().any(|&(tcr, _)| tcr == TableColRef::RowId)
+                }
+                _ => unreachable!(),
+            };
+            let meta = compute_meta(&graph, &*db).unwrap();
+            (
+                meta.dbsp_compat[scan_idx].clone(),
+                meta.dbsp_compat[graph.root.0 as usize].clone(),
+                row_id_declared,
+            )
+        };
+
+        for sql in [
+            "SELECT id FROM compat_t",
+            "SELECT id, score FROM compat_t WHERE score > 5",
+            "SELECT * FROM compat_t",
+        ] {
+            let (scan, root, declared) = compat_of(sql);
+            assert!(declared, "the unpruned scan should still declare _row_id");
+            assert_eq!(scan, DbspCompat::Linear, "{sql} scan");
+            assert_ne!(
+                root,
+                DbspCompat::BatchOnly("_row_id is not supported in materialized views".into()),
+                "{sql} root"
+            );
+        }
+
+        // Projected, filtered on, grouped by or ordered by: each genuinely consumes `_row_id`.
+        for sql in [
+            "SELECT _row_id FROM compat_t",
+            "SELECT id FROM compat_t WHERE _row_id = 1",
+            "SELECT _row_id, COUNT(*) FROM compat_t GROUP BY _row_id",
+            "SELECT id FROM compat_t ORDER BY _row_id",
+        ] {
+            let (scan, root, declared) = compat_of(sql);
+            assert!(declared);
+            assert!(
+                matches!(scan, DbspCompat::BatchOnly(_)),
+                "{sql} scan was {scan:?}"
+            );
+            assert!(
+                matches!(root, DbspCompat::BatchOnly(_)),
+                "{sql} root was {root:?}"
+            );
+        }
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn database_table_stats_provider_returns_morsel_est_rows_and_indexes() {
+        let dir = std::env::temp_dir().join(format!(
+            "fdb_stats_provider_{}_{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        {
+            let db = Arc::new(Database::open(&dir, DbConfig::default()).unwrap());
+            let mut s = SqlSession::new(Arc::clone(&db));
+            s.execute(
+                "CREATE TABLE stats_t (id BIGINT PRIMARY KEY, name VARCHAR NOT NULL, score INT)",
+            )
+            .unwrap();
+            s.execute("CREATE INDEX idx_stats_score ON stats_t (score)")
+                .unwrap();
+            for i in 1..=25i64 {
+                s.execute(&format!(
+                    "INSERT INTO stats_t VALUES ({i}, 'user_{i}', {})",
+                    i * 10
+                ))
+                .unwrap();
+            }
+
+            let tid = db.table_id("stats_t").unwrap();
+            let ts = db
+                .table_stats(tid)
+                .expect("table_stats should succeed for existing table");
+            assert_eq!(ts.est_rows, 25.0);
+            assert_eq!(
+                ts.col_types,
+                vec![DataType::Int64, DataType::VarChar, DataType::Int32]
+            );
+            assert_eq!(ts.col_nullable, vec![false, false, true]);
+            assert_eq!(ts.avg_row_bytes, 8 + 24 + 4);
+            assert_eq!(ts.indexes.len(), 2);
+            assert!(ts.indexes.iter().any(|idx| idx.is_primary && idx.unique));
+            assert!(
+                ts.indexes
+                    .iter()
+                    .any(|idx| idx.name == "idx_stats_score" && !idx.unique)
+            );
+
+            assert!(db.table_stats(TableId(999_999)).is_none());
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

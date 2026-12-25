@@ -1,0 +1,1043 @@
+use std::sync::atomic::AtomicBool;
+
+use arrow_array::Int64Array;
+use arrow_select::concat;
+
+use super::*;
+use crate::exec::batch::arrow_schema_from_types;
+use crate::exec::pipeline::spool::{ResultBuffer, ResultSink, SpoolSource};
+use crate::exec::pipeline::{Pipeline, execute_pipelines};
+use crate::exec::{AtomicExecutionStats, ExecutionConfig};
+use crate::sql::expr::{BinaryOp, BoundExpr};
+
+fn temp_db_dir(label: &str) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "fdb_join_test_{label}_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    dir
+}
+
+struct BatchSpyStats {
+    batches: std::sync::atomic::AtomicUsize,
+    max_rows: std::sync::atomic::AtomicUsize,
+}
+
+impl BatchSpyStats {
+    fn new() -> Self {
+        Self {
+            batches: std::sync::atomic::AtomicUsize::new(0),
+            max_rows: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+
+    fn batches(&self) -> usize {
+        self.batches.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    fn max_rows(&self) -> usize {
+        self.max_rows.load(std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
+struct BatchSpyOp {
+    stats: Arc<BatchSpyStats>,
+}
+
+impl VectorizedOp for BatchSpyOp {
+    type LocalState = ();
+
+    fn init_local(&self, _ctx: &ExecContext<'_>) -> Result<()> {
+        Ok(())
+    }
+
+    fn process(
+        &self,
+        batch: ExecBatch,
+        _local: &mut (),
+        _ctx: &ExecContext<'_>,
+        emit: &mut dyn FnMut(ExecBatch) -> Result<bool>,
+    ) -> Result<bool> {
+        self.stats
+            .batches
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.stats
+            .max_rows
+            .fetch_max(batch.num_rows(), std::sync::atomic::Ordering::Relaxed);
+        emit(batch)
+    }
+}
+
+#[test]
+fn single_and_left_index_join_preserve_nullable_output_schema_for_non_nullable_right() {
+    use crate::{ColumnDef, Database, DbConfig};
+
+    let l_schema = arrow_schema_from_types(&[("lk", DataType::Int64, false)]);
+    let r_schema_non_null = arrow_schema_from_types(&[("rk", DataType::Int64, false)]);
+    let combined_non_null = arrow_schema_from_types(&[
+        ("lk", DataType::Int64, false),
+        ("rk", DataType::Int64, false),
+    ]);
+    let output_nullable = arrow_schema_from_types(&[
+        ("lk", DataType::Int64, false),
+        ("rk", DataType::Int64, true),
+    ]);
+    let left_batch = ExecBatch::new(
+        rows_to_record_batch(
+            &l_schema,
+            &[
+                vec![Value::Int64(1)],
+                vec![Value::Int64(2)],
+                vec![Value::Int64(3)],
+            ],
+        )
+        .unwrap(),
+    );
+    let lk = vec![VecExpr::from_bound(&BoundExpr::ColumnRef {
+        index: 0,
+        name: "lk".into(),
+        data_type: DataType::Int64,
+    })];
+
+    let dir = temp_db_dir("single_left_non_null");
+    let db = Arc::new(
+        Database::open(
+            &dir,
+            DbConfig {
+                sync_on_commit: false,
+                ..DbConfig::default()
+            },
+        )
+        .unwrap(),
+    );
+    let tid = db
+        .create_table("r", vec![ColumnDef::new("rk", DataType::Int64, false)])
+        .unwrap();
+    let iid = db.create_index("idx_rk", tid, vec![0], false).unwrap();
+    let mut w = db.begin_txn();
+    w.insert(tid, vec![Value::Int64(1)]).unwrap();
+    w.insert(tid, vec![Value::Int64(3)]).unwrap();
+    w.commit().unwrap();
+
+    let txn = db.begin_owned_txn();
+    let cfg = ExecutionConfig::default();
+    let stats = AtomicExecutionStats::default();
+    let cancelled = AtomicBool::new(false);
+    let ctx = ExecContext::new(&db, &txn, &[], &cfg, &stats, &cancelled);
+
+    for kind in [JoinKind::Single, JoinKind::Left] {
+        let out_buf = Arc::new(ResultBuffer::new());
+        let p = Pipeline::new(
+            "inlj_probe",
+            crate::exec::pipeline::BoxedSource::new(SpoolSource::from_batches(vec![
+                left_batch.clone(),
+            ])),
+            vec![crate::exec::pipeline::BoxedOp::new(
+                IndexNestedLoopJoinOp::new(
+                    kind,
+                    tid,
+                    iid,
+                    vec![DataType::Int64],
+                    lk.clone(),
+                    vec![0],
+                    false,
+                    Arc::clone(&r_schema_non_null),
+                    vec![VecExpr::from_bound(&BoundExpr::ColumnRef {
+                        index: 0,
+                        name: "rk".into(),
+                        data_type: DataType::Int64,
+                    })],
+                    vec![DataType::Int64],
+                    Arc::clone(&r_schema_non_null),
+                    vec![],
+                    None,
+                    Arc::clone(&combined_non_null),
+                    Arc::clone(&output_nullable),
+                ),
+            )],
+            crate::exec::pipeline::BoxedSink::new(ResultSink::new(Arc::clone(&out_buf))),
+        );
+        execute_pipelines(&[p], &ctx).unwrap();
+
+        let rbs: Vec<RecordBatch> = out_buf
+            .take_batches()
+            .into_iter()
+            .map(|b| {
+                assert_eq!(b.batch.schema(), output_nullable);
+                b.batch
+            })
+            .collect();
+        let glued = concat::concat_batches(&output_nullable, &rbs).unwrap();
+        let mut rows = Vec::new();
+        ExecBatch::new(glued).append_rows(&mut rows).unwrap();
+        rows.sort_by_key(|r| match r[0] {
+            Value::Int64(v) => v,
+            _ => i64::MIN,
+        });
+        assert_eq!(
+            rows,
+            vec![
+                vec![Value::Int64(1), Value::Int64(1)],
+                vec![Value::Int64(2), Value::Null],
+                vec![Value::Int64(3), Value::Int64(3)],
+            ]
+        );
+    }
+
+    txn.finish_readonly().unwrap();
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn index_nested_loop_join_streams_chunks_short_circuits_and_checks_single_across_chunks() {
+    use crate::exec::pipeline::LimitOffsetOp;
+    use crate::{ColumnDef, Database, DbConfig};
+
+    let dir = temp_db_dir("inlj_streaming");
+    let db = Arc::new(
+        Database::open(
+            &dir,
+            DbConfig {
+                sync_on_commit: false,
+                ..DbConfig::default()
+            },
+        )
+        .unwrap(),
+    );
+    let tid = db
+        .create_table(
+            "r",
+            vec![
+                ColumnDef::new("rk", DataType::Int64, false),
+                ColumnDef::new("val", DataType::Int64, false),
+            ],
+        )
+        .unwrap();
+    let iid = db.create_index("idx_rk", tid, vec![0], false).unwrap();
+    let mut w = db.begin_txn();
+    for v in 0..50i64 {
+        w.insert(tid, vec![Value::Int64(1), Value::Int64(v)])
+            .unwrap();
+    }
+    w.commit().unwrap();
+
+    let l_schema = arrow_schema_from_types(&[("lk", DataType::Int64, false)]);
+    let r_schema = arrow_schema_from_types(&[
+        ("rk", DataType::Int64, false),
+        ("val", DataType::Int64, false),
+    ]);
+    let combined_non_null = arrow_schema_from_types(&[
+        ("lk", DataType::Int64, false),
+        ("rk", DataType::Int64, false),
+        ("val", DataType::Int64, false),
+    ]);
+    let output_nullable = arrow_schema_from_types(&[
+        ("lk", DataType::Int64, false),
+        ("rk", DataType::Int64, true),
+        ("val", DataType::Int64, true),
+    ]);
+
+    let left_batch =
+        ExecBatch::new(rows_to_record_batch(&l_schema, &[vec![Value::Int64(1)]]).unwrap());
+    let lk = vec![VecExpr::from_bound(&BoundExpr::ColumnRef {
+        index: 0,
+        name: "lk".into(),
+        data_type: DataType::Int64,
+    })];
+    let widen_exprs = vec![
+        VecExpr::from_bound(&BoundExpr::ColumnRef {
+            index: 0,
+            name: "rk".into(),
+            data_type: DataType::Int64,
+        }),
+        VecExpr::from_bound(&BoundExpr::ColumnRef {
+            index: 1,
+            name: "val".into(),
+            data_type: DataType::Int64,
+        }),
+    ];
+
+    let txn = db.begin_owned_txn();
+    let cfg = ExecutionConfig {
+        target_batch_size: 8,
+        worker_threads: 1,
+        ..ExecutionConfig::default()
+    };
+
+    let make_inlj = |kind: JoinKind, right_filters: Vec<VecExpr>, out_schema: SchemaRef| {
+        IndexNestedLoopJoinOp::new(
+            kind,
+            tid,
+            iid,
+            vec![DataType::Int64],
+            lk.clone(),
+            vec![0, 1],
+            false,
+            Arc::clone(&r_schema),
+            widen_exprs.clone(),
+            vec![DataType::Int64, DataType::Int64],
+            Arc::clone(&r_schema),
+            right_filters,
+            None,
+            Arc::clone(&combined_non_null),
+            out_schema,
+        )
+    };
+
+    // 1. Inner + LimitOffsetOp(Some(3), 0): fetches/emits at most 1 chunk (8 rows < 50).
+    {
+        let stats = AtomicExecutionStats::default();
+        let cancelled = AtomicBool::new(false);
+        let ctx = ExecContext::new(&db, &txn, &[], &cfg, &stats, &cancelled);
+        let spy = Arc::new(BatchSpyStats::new());
+        let out_buf = Arc::new(ResultBuffer::new());
+        let p = Pipeline::new(
+            "inlj_inner_limit",
+            crate::exec::pipeline::BoxedSource::new(SpoolSource::from_batches(vec![
+                left_batch.clone(),
+            ])),
+            vec![
+                crate::exec::pipeline::BoxedOp::new(make_inlj(
+                    JoinKind::Inner,
+                    vec![],
+                    Arc::clone(&combined_non_null),
+                )),
+                crate::exec::pipeline::BoxedOp::new(BatchSpyOp {
+                    stats: Arc::clone(&spy),
+                }),
+                crate::exec::pipeline::BoxedOp::new(LimitOffsetOp::new(Some(3), 0)),
+            ],
+            crate::exec::pipeline::BoxedSink::new(ResultSink::new(Arc::clone(&out_buf))),
+        );
+        execute_pipelines(&[p], &ctx).unwrap();
+        let mut rows = Vec::new();
+        for b in out_buf.take_batches() {
+            b.append_rows(&mut rows).unwrap();
+        }
+        assert_eq!(rows.len(), 3);
+        assert_eq!(spy.batches(), 1);
+        assert!(spy.max_rows() <= 8);
+        assert!(
+            stats.snapshot().rows_scanned <= 8,
+            "expected <= 8 rows scanned under LIMIT 3, got {}",
+            stats.snapshot().rows_scanned
+        );
+    }
+
+    // 2. Semi & Anti short-circuit on the first matching row (rows_scanned < 50).
+    for (kind, expected_rows) in [(JoinKind::Semi, 1usize), (JoinKind::Anti, 0usize)] {
+        let stats = AtomicExecutionStats::default();
+        let cancelled = AtomicBool::new(false);
+        let ctx = ExecContext::new(&db, &txn, &[], &cfg, &stats, &cancelled);
+        let out_buf = Arc::new(ResultBuffer::new());
+        let p = Pipeline::new(
+            "inlj_semi_anti",
+            crate::exec::pipeline::BoxedSource::new(SpoolSource::from_batches(vec![
+                left_batch.clone(),
+            ])),
+            vec![crate::exec::pipeline::BoxedOp::new(make_inlj(
+                kind,
+                vec![],
+                Arc::clone(&l_schema),
+            ))],
+            crate::exec::pipeline::BoxedSink::new(ResultSink::new(Arc::clone(&out_buf))),
+        );
+        execute_pipelines(&[p], &ctx).unwrap();
+        let total: usize = out_buf.take_batches().iter().map(ExecBatch::num_rows).sum();
+        assert_eq!(total, expected_rows);
+        assert!(
+            stats.snapshot().rows_scanned < 50,
+            "INLJ {kind:?} must short-circuit, scanned {}",
+            stats.snapshot().rows_scanned
+        );
+        assert_eq!(stats.snapshot().rows_scanned, 1);
+    }
+
+    // 2b. Semi with a right_filter still short-circuits after the first matching chunk.
+    {
+        let filter_ge_10 = VecExpr::from_bound(&BoundExpr::Binary {
+            left: Box::new(BoundExpr::ColumnRef {
+                index: 1,
+                name: "val".into(),
+                data_type: DataType::Int64,
+            }),
+            op: BinaryOp::Ge,
+            right: Box::new(BoundExpr::Literal(Value::Int64(10))),
+        });
+        let stats = AtomicExecutionStats::default();
+        let cancelled = AtomicBool::new(false);
+        let ctx = ExecContext::new(&db, &txn, &[], &cfg, &stats, &cancelled);
+        let out_buf = Arc::new(ResultBuffer::new());
+        let p = Pipeline::new(
+            "inlj_semi_filtered",
+            crate::exec::pipeline::BoxedSource::new(SpoolSource::from_batches(vec![
+                left_batch.clone(),
+            ])),
+            vec![crate::exec::pipeline::BoxedOp::new(make_inlj(
+                JoinKind::Semi,
+                vec![filter_ge_10],
+                Arc::clone(&l_schema),
+            ))],
+            crate::exec::pipeline::BoxedSink::new(ResultSink::new(Arc::clone(&out_buf))),
+        );
+        execute_pipelines(&[p], &ctx).unwrap();
+        let total: usize = out_buf.take_batches().iter().map(ExecBatch::num_rows).sum();
+        assert_eq!(total, 1);
+        assert!(
+            stats.snapshot().rows_scanned <= 16 && stats.snapshot().rows_scanned < 50,
+            "filtered Semi must short-circuit after matching chunk, scanned {}",
+            stats.snapshot().rows_scanned
+        );
+    }
+
+    // 3. Single detects >1 match across chunk boundary (match at val=2 in chunk 1 and val=20 in chunk 3).
+    {
+        let filter_two_chunks = VecExpr::from_bound(&BoundExpr::Binary {
+            left: Box::new(BoundExpr::Binary {
+                left: Box::new(BoundExpr::ColumnRef {
+                    index: 1,
+                    name: "val".into(),
+                    data_type: DataType::Int64,
+                }),
+                op: BinaryOp::Eq,
+                right: Box::new(BoundExpr::Literal(Value::Int64(2))),
+            }),
+            op: BinaryOp::Or,
+            right: Box::new(BoundExpr::Binary {
+                left: Box::new(BoundExpr::ColumnRef {
+                    index: 1,
+                    name: "val".into(),
+                    data_type: DataType::Int64,
+                }),
+                op: BinaryOp::Eq,
+                right: Box::new(BoundExpr::Literal(Value::Int64(20))),
+            }),
+        });
+        let stats = AtomicExecutionStats::default();
+        let cancelled = AtomicBool::new(false);
+        let ctx = ExecContext::new(&db, &txn, &[], &cfg, &stats, &cancelled);
+        let out_buf = Arc::new(ResultBuffer::new());
+        let p = Pipeline::new(
+            "inlj_single_multi_chunk_err",
+            crate::exec::pipeline::BoxedSource::new(SpoolSource::from_batches(vec![
+                left_batch.clone(),
+            ])),
+            vec![crate::exec::pipeline::BoxedOp::new(make_inlj(
+                JoinKind::Single,
+                vec![filter_two_chunks],
+                Arc::clone(&output_nullable),
+            ))],
+            crate::exec::pipeline::BoxedSink::new(ResultSink::new(Arc::clone(&out_buf))),
+        );
+        let err = execute_pipelines(&[p], &ctx).unwrap_err();
+        assert!(
+            matches!(err, Error::SqlExec(ref msg) if msg.contains("more than one row")),
+            "expected Single >1 match SqlExec error, got {err:?}"
+        );
+        assert!(
+            stats.snapshot().rows_scanned < 50,
+            "Single error must stop immediately upon 2nd match, scanned {}",
+            stats.snapshot().rows_scanned
+        );
+    }
+
+    // 4. Single succeeds when exactly 1 row survives right_filters across multiple chunks.
+    {
+        let filter_only_20 = VecExpr::from_bound(&BoundExpr::Binary {
+            left: Box::new(BoundExpr::ColumnRef {
+                index: 1,
+                name: "val".into(),
+                data_type: DataType::Int64,
+            }),
+            op: BinaryOp::Eq,
+            right: Box::new(BoundExpr::Literal(Value::Int64(20))),
+        });
+        let stats = AtomicExecutionStats::default();
+        let cancelled = AtomicBool::new(false);
+        let ctx = ExecContext::new(&db, &txn, &[], &cfg, &stats, &cancelled);
+        let out_buf = Arc::new(ResultBuffer::new());
+        let p = Pipeline::new(
+            "inlj_single_ok",
+            crate::exec::pipeline::BoxedSource::new(SpoolSource::from_batches(vec![left_batch])),
+            vec![crate::exec::pipeline::BoxedOp::new(make_inlj(
+                JoinKind::Single,
+                vec![filter_only_20],
+                Arc::clone(&output_nullable),
+            ))],
+            crate::exec::pipeline::BoxedSink::new(ResultSink::new(Arc::clone(&out_buf))),
+        );
+        execute_pipelines(&[p], &ctx).unwrap();
+        let mut rows = Vec::new();
+        for b in out_buf.take_batches() {
+            assert_eq!(b.batch.schema(), output_nullable);
+            b.append_rows(&mut rows).unwrap();
+        }
+        assert_eq!(
+            rows,
+            vec![vec![Value::Int64(1), Value::Int64(1), Value::Int64(20)]]
+        );
+    }
+
+    txn.finish_readonly().unwrap();
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn index_join_rejects_weighted_zset_batches() {
+    let schema = arrow_schema_from_types(&[("k", DataType::Int64, false)]);
+    let combined_schema = arrow_schema_from_types(&[
+        ("lk", DataType::Int64, false),
+        ("rk", DataType::Int64, false),
+    ]);
+    let col0 = VecExpr::from_bound(&BoundExpr::ColumnRef {
+        index: 0,
+        name: "k".into(),
+        data_type: DataType::Int64,
+    });
+    let weighted = ExecBatch::with_weights(
+        rows_to_record_batch(&schema, &[vec![Value::Int64(1)]]).unwrap(),
+        Int64Array::from(vec![-1i64]),
+    )
+    .unwrap();
+    let empty_weighted = ExecBatch::with_weights(
+        RecordBatch::new_empty(Arc::clone(&schema)),
+        Int64Array::from(Vec::<i64>::new()),
+    )
+    .unwrap();
+
+    let cfg = ExecutionConfig::default();
+    let stats = AtomicExecutionStats::default();
+    let cancelled = AtomicBool::new(false);
+    let ctx = ExecContext::for_test(&[], &cfg, &stats, &cancelled);
+
+    let inlj_op = IndexNestedLoopJoinOp::new(
+        JoinKind::Inner,
+        TableId(1),
+        IndexId(1),
+        vec![DataType::Int64],
+        vec![col0.clone()],
+        vec![0],
+        false,
+        Arc::clone(&schema),
+        vec![col0],
+        vec![DataType::Int64],
+        Arc::clone(&schema),
+        vec![],
+        None,
+        Arc::clone(&combined_schema),
+        Arc::clone(&combined_schema),
+    );
+    for wb in [&weighted, &empty_weighted] {
+        assert!(matches!(
+            inlj_op.process(wb.clone(), &mut (), &ctx, &mut |_| Ok(true)),
+            Err(Error::Unsupported(_))
+        ));
+    }
+}
+
+#[test]
+fn index_join_validates_its_invariants() {
+    let schema = arrow_schema_from_types(&[("k", DataType::Int64, false)]);
+    let combined_schema = arrow_schema_from_types(&[
+        ("lk", DataType::Int64, false),
+        ("rk", DataType::Int64, false),
+    ]);
+    let col0 = VecExpr::from_bound(&BoundExpr::ColumnRef {
+        index: 0,
+        name: "k".into(),
+        data_type: DataType::Int64,
+    });
+    let batch = ExecBatch::new(rows_to_record_batch(&schema, &[vec![Value::Int64(1)]]).unwrap());
+
+    let cfg = ExecutionConfig::default();
+    let stats = AtomicExecutionStats::default();
+    let cancelled = AtomicBool::new(false);
+    let ctx = ExecContext::for_test(&[], &cfg, &stats, &cancelled);
+
+    // IndexNestedLoopJoinOp rejects JoinKind::Mark { is_in: true } with Unsupported.
+    let mark_in_op = IndexNestedLoopJoinOp::new(
+        JoinKind::Mark { is_in: true },
+        TableId(1),
+        IndexId(1),
+        vec![DataType::Int64],
+        vec![col0.clone()],
+        vec![0],
+        false,
+        Arc::clone(&schema),
+        vec![col0.clone()],
+        vec![DataType::Int64],
+        Arc::clone(&schema),
+        vec![],
+        None,
+        Arc::clone(&combined_schema),
+        Arc::clone(&combined_schema),
+    );
+    assert!(matches!(
+        mark_in_op.init_local(&ctx),
+        Err(Error::Unsupported(_))
+    ));
+    assert!(matches!(
+        mark_in_op.process(batch.clone(), &mut (), &ctx, &mut |_| Ok(true)),
+        Err(Error::Unsupported(_))
+    ));
+
+    // IndexNestedLoopJoinOp rejects empty key_col_types with InvalidSchema.
+    let empty_keys_op = IndexNestedLoopJoinOp::new(
+        JoinKind::Inner,
+        TableId(1),
+        IndexId(1),
+        vec![],
+        vec![],
+        vec![0],
+        false,
+        Arc::clone(&schema),
+        vec![col0.clone()],
+        vec![DataType::Int64],
+        Arc::clone(&schema),
+        vec![],
+        None,
+        Arc::clone(&combined_schema),
+        Arc::clone(&combined_schema),
+    );
+    assert!(matches!(
+        empty_keys_op.init_local(&ctx),
+        Err(Error::InvalidSchema(_))
+    ));
+    assert!(matches!(
+        empty_keys_op.process(batch.clone(), &mut (), &ctx, &mut |_| Ok(true)),
+        Err(Error::InvalidSchema(_))
+    ));
+
+    // IndexNestedLoopJoinOp rejects mismatched key_col_types / probe_exprs with InvalidSchema.
+    let mismatched_probe_op = IndexNestedLoopJoinOp::new(
+        JoinKind::Inner,
+        TableId(1),
+        IndexId(1),
+        vec![DataType::Int64, DataType::Int64],
+        vec![col0.clone()],
+        vec![0],
+        false,
+        Arc::clone(&schema),
+        vec![col0.clone()],
+        vec![DataType::Int64],
+        Arc::clone(&schema),
+        vec![],
+        None,
+        Arc::clone(&combined_schema),
+        Arc::clone(&combined_schema),
+    );
+    assert!(matches!(
+        mismatched_probe_op.init_local(&ctx),
+        Err(Error::InvalidSchema(_))
+    ));
+    assert!(matches!(
+        mismatched_probe_op.process(batch.clone(), &mut (), &ctx, &mut |_| Ok(true)),
+        Err(Error::InvalidSchema(_))
+    ));
+
+    // IndexNestedLoopJoinOp rejects mismatched right_widen_exprs / right_output_types with InvalidSchema.
+    let mismatched_widen_op = IndexNestedLoopJoinOp::new(
+        JoinKind::Inner,
+        TableId(1),
+        IndexId(1),
+        vec![DataType::Int64],
+        vec![col0.clone()],
+        vec![0],
+        false,
+        Arc::clone(&schema),
+        vec![col0],
+        vec![DataType::Int64, DataType::Int64],
+        Arc::clone(&schema),
+        vec![],
+        None,
+        Arc::clone(&combined_schema),
+        Arc::clone(&combined_schema),
+    );
+    assert!(matches!(
+        mismatched_widen_op.init_local(&ctx),
+        Err(Error::InvalidSchema(_))
+    ));
+    assert!(matches!(
+        mismatched_widen_op.process(batch, &mut (), &ctx, &mut |_| Ok(true)),
+        Err(Error::InvalidSchema(_))
+    ));
+}
+
+#[test]
+fn index_nested_loop_join_mvcc_visibility_widen_filters_and_residual_end_to_end() {
+    use crate::{ColumnDef, Database, DbConfig};
+
+    let dir = temp_db_dir("inlj_mvcc_e2e");
+    let db = Arc::new(
+        Database::open(
+            &dir,
+            DbConfig {
+                sync_on_commit: false,
+                ..DbConfig::default()
+            },
+        )
+        .unwrap(),
+    );
+    let tid = db
+        .create_table(
+            "r",
+            vec![
+                ColumnDef::new("rk", DataType::Int64, false),
+                ColumnDef::new("val", DataType::Int64, false),
+                ColumnDef::new("tag", DataType::VarChar, false),
+            ],
+        )
+        .unwrap();
+    let iid = db.create_index("idx_rk", tid, vec![0], false).unwrap();
+
+    // 1. Committed baseline rows (some will be deleted before the read snapshot).
+    let (rid_del_10, rid_del_20) = {
+        let mut w = db.begin_txn();
+        // Live match: rk=10, val=5 -> scaled = 51, passes right_filters (scaled >= 30) & residual (51 > 45).
+        w.insert(
+            tid,
+            vec![
+                Value::Int64(10),
+                Value::Int64(5),
+                Value::VarChar("live_match".into()),
+            ],
+        )
+        .unwrap();
+        // Live but rejected by right_filters (val=1 -> scaled=11 < 30).
+        w.insert(
+            tid,
+            vec![
+                Value::Int64(10),
+                Value::Int64(1),
+                Value::VarChar("filtered_by_right".into()),
+            ],
+        )
+        .unwrap();
+        // Live & passes right_filters (val=4 -> scaled=41 >= 30), rejected by residual_on (41 <= 45).
+        w.insert(
+            tid,
+            vec![
+                Value::Int64(10),
+                Value::Int64(4),
+                Value::VarChar("filtered_by_residual".into()),
+            ],
+        )
+        .unwrap();
+        // Rows to delete before snapshot (index entries exist, MVCC versions are deleted).
+        let rid_del_10 = w
+            .insert(
+                tid,
+                vec![
+                    Value::Int64(10),
+                    Value::Int64(9),
+                    Value::VarChar("deleted_10".into()),
+                ],
+            )
+            .unwrap();
+        let rid_del_20 = w
+            .insert(
+                tid,
+                vec![
+                    Value::Int64(20),
+                    Value::Int64(9),
+                    Value::VarChar("deleted_20".into()),
+                ],
+            )
+            .unwrap();
+        w.commit().unwrap();
+        (rid_del_10, rid_del_20)
+    };
+
+    // 2. Delete both deleted_* rows and commit before snapshot.
+    {
+        let mut w_del = db.begin_txn();
+        assert!(w_del.delete(tid, rid_del_10).unwrap());
+        assert!(w_del.delete(tid, rid_del_20).unwrap());
+        w_del.commit().unwrap();
+    }
+
+    // 3. Aborted insert before snapshot (must be invisible).
+    {
+        let mut w_abort = db.begin_txn();
+        w_abort
+            .insert(
+                tid,
+                vec![
+                    Value::Int64(10),
+                    Value::Int64(99),
+                    Value::VarChar("aborted_10".into()),
+                ],
+            )
+            .unwrap();
+        w_abort
+            .insert(
+                tid,
+                vec![
+                    Value::Int64(20),
+                    Value::Int64(99),
+                    Value::VarChar("aborted_20".into()),
+                ],
+            )
+            .unwrap();
+        w_abort.abort().unwrap();
+    }
+
+    // 4. Uncommitted in-flight write txn held open across the read snapshot.
+    let mut w_uncommitted = db.begin_txn();
+    w_uncommitted
+        .insert(
+            tid,
+            vec![
+                Value::Int64(10),
+                Value::Int64(88),
+                Value::VarChar("uncommitted_10".into()),
+            ],
+        )
+        .unwrap();
+    w_uncommitted
+        .insert(
+            tid,
+            vec![
+                Value::Int64(20),
+                Value::Int64(88),
+                Value::VarChar("uncommitted_20".into()),
+            ],
+        )
+        .unwrap();
+
+    // 5. Open read snapshot BEFORE future committed writes.
+    let txn = db.begin_owned_txn();
+
+    // 6. Future committed insert AFTER read snapshot opened (must be invisible to `txn`).
+    {
+        let mut w_future = db.begin_txn();
+        w_future
+            .insert(
+                tid,
+                vec![
+                    Value::Int64(10),
+                    Value::Int64(77),
+                    Value::VarChar("future_10".into()),
+                ],
+            )
+            .unwrap();
+        w_future
+            .insert(
+                tid,
+                vec![
+                    Value::Int64(20),
+                    Value::Int64(77),
+                    Value::VarChar("future_20".into()),
+                ],
+            )
+            .unwrap();
+        w_future.commit().unwrap();
+    }
+
+    let l_schema = arrow_schema_from_types(&[
+        ("lk", DataType::Int64, true),
+        ("min_scaled", DataType::Int64, false),
+    ]);
+    let r_compact_schema = arrow_schema_from_types(&[
+        ("rk", DataType::Int64, false),
+        ("val", DataType::Int64, false),
+        ("tag", DataType::VarChar, false),
+    ]);
+    // Widened right schema computes `scaled = val * 10 + 1` and reorders `(tag, scaled)`.
+    let r_widened_schema = arrow_schema_from_types(&[
+        ("tag", DataType::VarChar, false),
+        ("scaled", DataType::Int64, false),
+    ]);
+    let combined_non_null = arrow_schema_from_types(&[
+        ("lk", DataType::Int64, true),
+        ("min_scaled", DataType::Int64, false),
+        ("tag", DataType::VarChar, false),
+        ("scaled", DataType::Int64, false),
+    ]);
+    let combined_nullable = arrow_schema_from_types(&[
+        ("lk", DataType::Int64, true),
+        ("min_scaled", DataType::Int64, false),
+        ("tag", DataType::VarChar, true),
+        ("scaled", DataType::Int64, true),
+    ]);
+    let mark_schema = arrow_schema_from_types(&[
+        ("lk", DataType::Int64, true),
+        ("min_scaled", DataType::Int64, false),
+        ("mark", DataType::Bool, false),
+    ]);
+
+    let left_batch = ExecBatch::new(
+        rows_to_record_batch(
+            &l_schema,
+            &[
+                vec![Value::Int64(10), Value::Int64(45)],
+                vec![Value::Int64(20), Value::Int64(10)],
+                vec![Value::Null, Value::Int64(10)],
+            ],
+        )
+        .unwrap(),
+    );
+    let probe_exprs = vec![VecExpr::Column {
+        index: 0,
+        name: "lk".into(),
+        data_type: DataType::Int64,
+    }];
+    let scaled_expr = VecExpr::Binary {
+        left: Box::new(VecExpr::Binary {
+            left: Box::new(VecExpr::Column {
+                index: 1,
+                name: "val".into(),
+                data_type: DataType::Int64,
+            }),
+            op: BinaryOp::Mul,
+            right: Box::new(VecExpr::Literal(Value::Int64(10))),
+        }),
+        op: BinaryOp::Add,
+        right: Box::new(VecExpr::Literal(Value::Int64(1))),
+    };
+    let widen_exprs = vec![
+        VecExpr::Column {
+            index: 2,
+            name: "tag".into(),
+            data_type: DataType::VarChar,
+        },
+        scaled_expr,
+    ];
+    // `right_filters` evaluates on `r_widened_schema`: `scaled >= 30` (drops val=1 => 11).
+    let right_filter = VecExpr::Binary {
+        left: Box::new(VecExpr::Column {
+            index: 1,
+            name: "scaled".into(),
+            data_type: DataType::Int64,
+        }),
+        op: BinaryOp::Ge,
+        right: Box::new(VecExpr::Literal(Value::Int64(30))),
+    };
+    // `residual_on` evaluates on `combined`: `scaled > min_scaled` (col 3 > col 1; drops val=4 => 41).
+    let residual_on = VecExpr::Binary {
+        left: Box::new(VecExpr::Column {
+            index: 3,
+            name: "scaled".into(),
+            data_type: DataType::Int64,
+        }),
+        op: BinaryOp::Gt,
+        right: Box::new(VecExpr::Column {
+            index: 1,
+            name: "min_scaled".into(),
+            data_type: DataType::Int64,
+        }),
+    };
+
+    let cfg = ExecutionConfig {
+        target_batch_size: 4,
+        worker_threads: 1,
+        ..ExecutionConfig::default()
+    };
+
+    let run_inlj = |kind: JoinKind, out_schema: SchemaRef| -> Vec<Vec<Value>> {
+        let stats = AtomicExecutionStats::default();
+        let cancelled = AtomicBool::new(false);
+        let ctx = ExecContext::new(&db, &txn, &[], &cfg, &stats, &cancelled);
+        let out_buf = Arc::new(ResultBuffer::new());
+        let op = IndexNestedLoopJoinOp::new(
+            kind,
+            tid,
+            iid,
+            vec![DataType::Int64],
+            probe_exprs.clone(),
+            vec![0, 1, 2],
+            false,
+            Arc::clone(&r_compact_schema),
+            widen_exprs.clone(),
+            vec![DataType::VarChar, DataType::Int64],
+            Arc::clone(&r_widened_schema),
+            vec![right_filter.clone()],
+            Some(residual_on.clone()),
+            Arc::clone(&combined_non_null),
+            out_schema,
+        );
+        let p = Pipeline::new(
+            "inlj_mvcc",
+            crate::exec::pipeline::BoxedSource::new(SpoolSource::from_batches(vec![
+                left_batch.clone(),
+            ])),
+            vec![crate::exec::pipeline::BoxedOp::new(op)],
+            crate::exec::pipeline::BoxedSink::new(ResultSink::new(Arc::clone(&out_buf))),
+        );
+        execute_pipelines(&[p], &ctx).unwrap();
+        let mut rows = Vec::new();
+        for b in out_buf.take_batches() {
+            b.append_rows(&mut rows).unwrap();
+        }
+        rows
+    };
+
+    // Only `(10, 45) -> ("live_match", 51)` survives MVCC + right_filters + residual_on.
+    assert_eq!(
+        run_inlj(JoinKind::Inner, Arc::clone(&combined_non_null)),
+        vec![vec![
+            Value::Int64(10),
+            Value::Int64(45),
+            Value::VarChar("live_match".into()),
+            Value::Int64(51),
+        ]]
+    );
+    assert_eq!(
+        run_inlj(JoinKind::Left, Arc::clone(&combined_nullable)),
+        vec![
+            vec![
+                Value::Int64(10),
+                Value::Int64(45),
+                Value::VarChar("live_match".into()),
+                Value::Int64(51),
+            ],
+            vec![Value::Int64(20), Value::Int64(10), Value::Null, Value::Null],
+            vec![Value::Null, Value::Int64(10), Value::Null, Value::Null],
+        ]
+    );
+    // Single succeeds because all invisible/filtered rows are excluded, leaving exactly 1 match for lk=10!
+    assert_eq!(
+        run_inlj(JoinKind::Single, Arc::clone(&combined_nullable)),
+        vec![
+            vec![
+                Value::Int64(10),
+                Value::Int64(45),
+                Value::VarChar("live_match".into()),
+                Value::Int64(51),
+            ],
+            vec![Value::Int64(20), Value::Int64(10), Value::Null, Value::Null],
+            vec![Value::Null, Value::Int64(10), Value::Null, Value::Null],
+        ]
+    );
+    assert_eq!(
+        run_inlj(JoinKind::Semi, Arc::clone(&l_schema)),
+        vec![vec![Value::Int64(10), Value::Int64(45)]]
+    );
+    assert_eq!(
+        run_inlj(JoinKind::Anti, Arc::clone(&l_schema)),
+        vec![
+            vec![Value::Int64(20), Value::Int64(10)],
+            vec![Value::Null, Value::Int64(10)],
+        ]
+    );
+    assert_eq!(
+        run_inlj(JoinKind::Mark { is_in: false }, Arc::clone(&mark_schema)),
+        vec![
+            vec![Value::Int64(10), Value::Int64(45), Value::Bool(true)],
+            vec![Value::Int64(20), Value::Int64(10), Value::Bool(false)],
+            vec![Value::Null, Value::Int64(10), Value::Bool(false)],
+        ]
+    );
+
+    w_uncommitted.abort().unwrap();
+    txn.finish_readonly().unwrap();
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}

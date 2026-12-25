@@ -170,7 +170,7 @@ impl HashJoinProbeOp {
                     ctx,
                 )?
                 .with_matched_right(matched_right.as_deref_mut());
-                #[cfg(test)]
+                #[cfg(any(test, feature = "test-hooks"))]
                 {
                     crate::exec::profile::event("typed_probe", 0);
                     crate::exec::profile::observe(|p| p.typed_rows += len);
@@ -321,7 +321,7 @@ impl VectorizedOp for HashJoinProbeOp {
         self.validate_keys()?;
         let mode = self.state.mode()?;
         let n_left = batch.num_rows();
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         if self.state.recursive_build {
             crate::exec::profile::count("recursive_probe_rows", n_left);
         }

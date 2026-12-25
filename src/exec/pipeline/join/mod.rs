@@ -293,7 +293,7 @@ pub(crate) fn build_combined_batch_raw(
                     <= crate::exec::spill::logical_record_batch_bytes(&slice).saturating_mul(2)
             {
                 cols.extend_from_slice(slice.columns());
-                #[cfg(test)]
+                #[cfg(any(test, feature = "test-hooks"))]
                 crate::exec::profile::event("join_slice", 0);
                 continue;
             }
@@ -301,7 +301,7 @@ pub(crate) fn build_combined_batch_raw(
         {
             let idx = UInt32Array::from(indices.to_vec());
             let taken = take::take_record_batch(batch, &idx)?;
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-hooks"))]
             crate::exec::profile::transfer("join_gather", batch, None, &taken, None);
             cols.extend_from_slice(taken.columns());
         }

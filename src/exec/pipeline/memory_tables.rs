@@ -201,6 +201,7 @@ impl TableAccess for MemoryTables {
     }
 }
 
+#[cfg(test)]
 mod tests {
     use std::sync::atomic::AtomicBool;
 

@@ -19,6 +19,10 @@ stacker = "0.1"
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
+[features]
+# Lets tests of `fdb` use hooks of the query code. Nobody else switches it on.
+test-hooks = []
+
 [lib]
 name = "fdb"
 path = "src/lib.rs"

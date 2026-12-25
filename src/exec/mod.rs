@@ -4,11 +4,13 @@
 pub mod batch;
 pub(crate) mod block;
 pub(crate) mod cursor;
+#[cfg(test)]
+mod database_tests;
 pub(crate) mod group_index;
 pub(crate) mod join_core;
 pub(crate) mod keys;
 pub mod pipeline;
-#[cfg(test)]
+#[cfg(any(test, feature = "test-hooks"))]
 pub(crate) mod profile;
 pub(crate) mod selection;
 pub mod spill;
@@ -514,7 +516,7 @@ impl AtomicExecutionStats {
     #[inline]
     pub fn add_bytes_spilled(&self, bytes: u64) {
         self.bytes_spilled.fetch_add(bytes, Ordering::Relaxed);
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         profile::observe(|p| p.spilled += bytes);
     }
 
@@ -623,7 +625,7 @@ impl ArrowPaxBatch {
     pub fn filter_with_predicate(&self, pred: &ColumnPredicate) -> Result<RecordBatch> {
         let mask = pred.eval(&self.batch)?;
         let out = filter::filter_record_batch(&self.batch, &mask)?;
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         {
             profile::transfer("scan_filter", &self.batch, None, &out, None);
             profile::observe(|p| {
@@ -699,7 +701,7 @@ enum CmpOp {
 fn eval_cmp(col: &Arc<dyn Array>, val: &Value, op: CmpOp) -> Result<BooleanArray> {
     let apply =
         |lhs: &dyn arrow_array::Datum, rhs: &dyn arrow_array::Datum| -> Result<BooleanArray> {
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-hooks"))]
             profile::event("arrow_cmp", col.len().div_ceil(8));
             let res = match op {
                 CmpOp::Eq => cmp::eq(lhs, rhs)?,

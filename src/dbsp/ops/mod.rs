@@ -128,7 +128,7 @@ pub struct SpineFactory {
     /// prefix or block boundary.
     cancel: Arc<AtomicBool>,
     /// Per-operator test hooks of the circuit this factory belongs to.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     pub(crate) test_op_hooks: Option<Arc<TestOpHooks>>,
 }
 
@@ -141,7 +141,7 @@ struct StatePlacement {
 
 /// A one-shot hook run at the start of the next step of a stateful operator kind, and the
 /// outcome of that step (cfg(test)).
-#[cfg(test)]
+#[cfg(any(test, feature = "test-hooks"))]
 #[derive(Default)]
 pub(crate) struct TestOpHooks {
     armed: std::sync::Mutex<Option<(&'static str, TestOpHook)>>,
@@ -151,10 +151,10 @@ pub(crate) struct TestOpHooks {
 }
 
 /// Receives the circuit's cancellation token.
-#[cfg(test)]
+#[cfg(any(test, feature = "test-hooks"))]
 pub(crate) type TestOpHook = Box<dyn FnOnce(&AtomicBool) + Send>;
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-hooks"))]
 impl TestOpHooks {
     /// Run `hook` at the start of the next step of an operator labelled `label`: `"distinct"`,
     /// `"join"`, `"group_by"`, `"window"` or `"top_k"`.
@@ -226,7 +226,7 @@ impl SpineFactory {
             next_dir_spine_idx: Arc::new(AtomicU64::new(0)),
             consolidator_staged_rows: Arc::new(AtomicU64::new(0)),
             cancel: Arc::new(AtomicBool::new(false)),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-hooks"))]
             test_op_hooks: None,
         }
     }
@@ -265,15 +265,15 @@ impl SpineFactory {
         label: &'static str,
         step: impl FnOnce() -> Result<T>,
     ) -> Result<T> {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         let hooked = self
             .test_op_hooks
             .as_ref()
             .is_some_and(|h| h.run(label, &self.cancel));
-        #[cfg(not(test))]
+        #[cfg(not(any(test, feature = "test-hooks")))]
         let _ = label;
         let out = step();
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         if hooked {
             self.test_op_hooks
                 .as_ref()

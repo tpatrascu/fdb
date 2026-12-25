@@ -7,7 +7,7 @@ mod access;
 pub mod agg;
 pub mod join;
 mod keyed_state;
-#[cfg(test)]
+#[cfg(any(test, feature = "test-hooks"))]
 pub(crate) mod memory_tables;
 pub mod multiway_join;
 pub mod plan;
@@ -47,7 +47,7 @@ pub use plan::{
     OpDesc, PipelinePlan, PipelineStageDesc, RecursiveLookupTarget, SinkDesc, SourceDesc,
     StreamingStageDesc, execute_pipeline_plan, open_pipeline_plan_stream,
 };
-pub use pool::ExecThreadPool;
+pub use pool::{EnterHelper, ExecThreadPool};
 pub use recursive::{
     DEFAULT_MAX_RECURSION_ROUNDS, DEFAULT_RECURSIVE_LAZY_BUILD_THRESHOLD, MultiRowIndexSpec,
     RecMemberDriverDesc, RecursiveGroupDriverDesc, StepExternalSpool, StepVariantDesc,
@@ -180,7 +180,7 @@ impl<'a> ExecContext<'a> {
     }
 
     /// Construct a lightweight context without tables (for pure in-memory operator tests).
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     pub(crate) fn for_test(
         params: &'a [Value],
         config: &'a ExecutionConfig,
@@ -715,9 +715,6 @@ impl<T: PipelineSink> DynPipelineSink for T {
         self.relieve_pressure(state, ctx)
     }
 }
-
-#[cfg(test)]
-mod read_sweep_tests;
 
 #[cfg(test)]
 mod tests {

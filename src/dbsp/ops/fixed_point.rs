@@ -863,7 +863,7 @@ impl RecMemberState {
                 factory,
             )?
         };
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         crate::exec::profile::count(
             "fixed_point_delta_rows",
             frontier.runs().iter().map(|r| r.row_count() as usize).sum(),

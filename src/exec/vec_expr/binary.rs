@@ -185,7 +185,7 @@ pub(super) fn eval_bool_chain<'a>(
 
         if resolved == 0 || !term.eval_properties().needs_predicate_selection() {
             let rhs = term.eval_non_empty(batch, params)?.into_bool_3vl(len)?;
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-hooks"))]
             crate::exec::profile::event("arrow_kleene", len.div_ceil(8));
             acc = if stop_value {
                 or_kleene(&acc, &rhs)?
@@ -339,7 +339,7 @@ pub(super) fn eval_binary_ts_arith(
         _ => unreachable!(),
     };
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     if let Ok(arr) = &raw_result {
         crate::exec::profile::event(
             "arrow_arith",
@@ -478,7 +478,7 @@ fn eval_arith_datums(
         },
         _ => unreachable!(),
     };
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     if let Ok(arr) = &result {
         crate::exec::profile::event(
             if matches!(op, BinaryOp::Div | BinaryOp::Mod) {
@@ -719,7 +719,7 @@ fn eval_cmp_typed(
 
     // 3. Cross-numeric exact SqlNumber slice comparison
     if is_numeric(lt) && is_numeric(rt) {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         crate::exec::profile::event("exact_numeric", len.div_ceil(8));
         return eval_cmp_cross_numeric(lhs, lt, op, rhs, rt, len);
     }
@@ -780,7 +780,7 @@ fn apply_arrow_cmp(lhs: &dyn Datum, rhs: &dyn Datum, op: BinaryOp) -> Result<Boo
         BinaryOp::IsNotDistinctFrom => cmp::not_distinct(lhs, rhs)?,
         _ => unreachable!(),
     };
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     crate::exec::profile::event("arrow_cmp", res.len().div_ceil(8));
     Ok(res)
 }

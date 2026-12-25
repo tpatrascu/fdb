@@ -546,11 +546,11 @@ pub fn execute_pipeline(pipeline: &Pipeline, ctx: &ExecContext<'_>) -> Result<()
         .collect::<Vec<_>>()
         .into_iter();
     let inline_ticket = tickets.next().expect("a parallel stage has workers");
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     let profiles = crate::exec::profile::HelperProfiles::capture();
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     let run_helper = |ticket| profiles.run(|| run(ticket));
-    #[cfg(not(test))]
+    #[cfg(not(any(test, feature = "test-hooks")))]
     let run_helper = run;
     let run_helper = &run_helper;
     let (inline, helpers) = ctx
@@ -558,7 +558,7 @@ pub fn execute_pipeline(pipeline: &Pipeline, ctx: &ExecContext<'_>) -> Result<()
         .scope(tickets.map(|ticket| move || run_helper(ticket)), || {
             run(inline_ticket)
         });
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     profiles.finish();
     let mut results = Vec::with_capacity(helpers.len() + 1);
     let mut panicked = None;

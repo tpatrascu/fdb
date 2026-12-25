@@ -29,7 +29,7 @@ use crate::types::{DataType, Value};
 
 #[cfg(test)]
 static TEST_STAGE_DETACH_COUNT: AtomicUsize = AtomicUsize::new(0);
-#[cfg(test)]
+#[cfg(any(test, feature = "test-hooks"))]
 thread_local! {
     /// Batch copies made on this thread (per-thread so parallel tests cannot perturb a probe).
     static TEST_TOTAL_COPY_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -58,7 +58,7 @@ pub(crate) fn total_batch_copied_bytes() -> usize {
     TEST_COPIED_BYTES.with(std::cell::Cell::get)
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-hooks"))]
 #[inline]
 fn record_batch_copy(bytes: usize) {
     TEST_TOTAL_COPY_COUNT.with(|c| c.set(c.get() + 1));
@@ -447,7 +447,7 @@ impl StagedBatch {
         #[cfg(test)]
         TEST_STAGE_DETACH_COUNT.fetch_add(1, Ordering::Relaxed);
         let detached = batch.detach_rows_direct(0, batch.num_rows())?;
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         super::profile::transfer(
             "staging",
             &batch.batch,
@@ -844,7 +844,7 @@ impl ExecBatch {
                 ownership: BatchOwnership::Uncharged,
             };
         }
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         super::profile::transfer(
             "project",
             &self.batch,
@@ -1165,7 +1165,7 @@ impl ExecBatch {
             weights,
             ownership: BatchOwnership::Uncharged,
         };
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         record_batch_copy(exec_batch_memory_bytes(&out));
         Ok(out)
     }
@@ -1244,7 +1244,7 @@ impl ExecBatch {
             }
             None => None,
         };
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         super::profile::transfer(
             "output_filter",
             &self.batch,
@@ -1306,7 +1306,7 @@ impl ExecBatch {
             }
             None => None,
         };
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         super::profile::transfer(
             "output_filter",
             &self.batch,
@@ -1380,7 +1380,7 @@ impl ExecBatch {
             weights: taken.weights,
             ownership: BatchOwnership::Uncharged,
         };
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         record_batch_copy(exec_batch_memory_bytes(&out));
         Ok(out)
     }
@@ -1779,7 +1779,7 @@ impl ExecBatchCoalescer {
                         s
                     }
                 };
-                #[cfg(test)]
+                #[cfg(any(test, feature = "test-hooks"))]
                 super::profile::event("coalescer_input", take_bytes);
                 ac.push_batch(slice_rb)?;
                 let mut drained = false;
@@ -1928,7 +1928,7 @@ impl ExecBatchCoalescer {
         if matches!(self.state, CoalescerState::Failed(_)) {
             return None;
         }
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         if let Some(out) = self.completed.front() {
             super::profile::observe(|p| {
                 *p.bytes.entry("coalesced_output").or_default() += logical_exec_batch_bytes(out)
@@ -2828,7 +2828,7 @@ fn compact_byte_view_array<T: ByteViewType>(
 
     let compacted = if compact_payload {
         let gc_arr = copy_byte_views(array)?;
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         {
             record_batch_copy(gc_arr.get_array_memory_size());
             super::profile::event(

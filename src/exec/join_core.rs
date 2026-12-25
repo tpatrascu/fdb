@@ -135,7 +135,7 @@ impl JoinLayout<'_> {
                 fams.push(key_family(&v));
             }
         }
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         crate::exec::profile::observe(|p| {
             p.encoded_rows += 1;
             *p.bytes.entry("encoded").or_default() += buf.len();
@@ -153,7 +153,7 @@ enum FixedJoinKeys<'a> {
 
 impl<'a> FixedJoinKeys<'a> {
     fn new(key_cols: &'a [ColumnarValue]) -> Option<Self> {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         if crate::exec::profile::reference() {
             return None;
         }

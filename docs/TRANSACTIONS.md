@@ -662,7 +662,7 @@ With `DbConfig::max_database_bytes`, everything that makes a file grow first ask
 
 - **A row.** Before a row is written, the transaction gets room for the record and the page images, and for what the row adds to the commit: its delta in the log and in the CDC log. Splits, overflow chains and index entries ask before they change a page.
 - **The commit** uses the room that the rows got, so it cannot be refused halfway. `ROLLBACK`, `CHECKPOINT` and `VACUUM` use the [reserve](OPERATIONS.md#a-full-database). If there is no room to undo everything, the rest of an aborted transaction stays invisible until a vacuum removes it, as after a crash.
-- **Counting.** `data.pax`, `wal.log` and temporary files are counted exactly. Files in `cdc/` and `views/` are counted when they grow. That some are gone is noticed by looking at the directories, at the latest before something is refused.
+- **Counting.** `data.pax`, `wal.log` and temporary files are counted exactly. For temporary files and saved views, the spill layer asks through the trait [`SpillAccounting`](../src/exec/spill/accounting.rs). Files in `cdc/` and `views/` are counted when they grow. That some are gone is noticed by looking at the directories, at the latest before something is refused.
 
 ### Active-transaction checks in DDL
 

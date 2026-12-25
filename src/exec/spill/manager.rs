@@ -18,10 +18,10 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::error::Result;
 use crate::exec::AtomicExecutionStats;
+use crate::exec::spill::SpillAccounting;
 use crate::exec::spill::memory::MemoryManager;
 use crate::exec::spill::run_file::RunFdPool;
 use crate::private_fs;
-use crate::storage::usage::DiskUsage;
 
 const LOCK_NAME: &str = ".fdb-spill.lock";
 
@@ -78,7 +78,7 @@ impl Drop for SpillFile {
             .active_bytes
             .fetch_sub(bytes, Ordering::Relaxed);
         if let Some(usage) = self.directory.usage.get() {
-            usage.temporary_shrank(bytes);
+            usage.shrink_temporary(bytes);
         }
         self.directory.active_files.fetch_sub(1, Ordering::Relaxed);
     }
@@ -95,8 +95,8 @@ struct SpillDirectory {
     active_bytes: AtomicU64,
     limit: Option<u64>,
     /// Set once, before the first file, if the files count for the size of a database.
-    usage: OnceLock<Arc<DiskUsage>>,
-    #[cfg(test)]
+    usage: OnceLock<Arc<dyn SpillAccounting>>,
+    #[cfg(any(test, feature = "test-hooks"))]
     ephemeral: bool,
 }
 
@@ -112,7 +112,7 @@ impl SpillDirectory {
             active_bytes: AtomicU64::new(0),
             limit: None,
             usage: OnceLock::new(),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-hooks"))]
             ephemeral: false,
         }
     }
@@ -145,7 +145,7 @@ impl SpillDirectory {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-hooks"))]
 impl Drop for SpillDirectory {
     fn drop(&mut self) {
         if self.ephemeral && self.lock.get_mut().is_ok_and(|lock| lock.take().is_some()) {
@@ -186,7 +186,7 @@ impl SpillManager {
     }
 
     /// Files somebody tried to create. A test with ample memory must not see any.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     pub(crate) fn files_refused(&self) -> u64 {
         self.files_refused.load(Ordering::Relaxed)
     }
@@ -243,8 +243,8 @@ impl SpillManager {
     }
 
     /// Count all files that are written from now on as those of a database.
-    pub(crate) fn count_in(&self, usage: &Arc<DiskUsage>) {
-        let _ = self.directory.usage.set(Arc::clone(usage));
+    pub(crate) fn count_in(&self, usage: Arc<dyn SpillAccounting>) {
+        let _ = self.directory.usage.set(Arc::clone(&usage));
         self.fd_pool.count_in(usage);
     }
 
@@ -272,12 +272,12 @@ impl SpillManager {
     /// Create a lazy ephemeral spill manager rooted in a unique temp directory (for unit tests
     /// running without a `Database` handle). The directory is only created if a spill occurs,
     /// and removed when the last manager or spill file handle drops.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     pub(crate) fn ephemeral() -> Self {
         Self::ephemeral_with_fd_pool(Arc::new(RunFdPool::default()))
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     pub(crate) fn ephemeral_with_fd_pool(fd_pool: Arc<RunFdPool>) -> Self {
         static TEST_SEQ: AtomicU64 = AtomicU64::new(1);
         let seq = TEST_SEQ.fetch_add(1, Ordering::Relaxed);

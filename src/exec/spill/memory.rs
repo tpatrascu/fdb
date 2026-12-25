@@ -671,7 +671,7 @@ impl MemoryManager {
         }
         let limit = self.limit_bytes.min(ceiling);
         let mut cur = self.used_bytes.load(Ordering::Acquire);
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         if injected_refusal(label) {
             self.trace.record(
                 label,
@@ -741,7 +741,7 @@ impl MemoryManager {
                         }
                     }
                     self.peak_bytes.fetch_max(next, Ordering::Relaxed);
-                    #[cfg(test)]
+                    #[cfg(any(test, feature = "test-hooks"))]
                     crate::exec::profile::observe(|p| {
                         p.reservations += 1;
                         p.peak = p.peak.max(next);
@@ -1637,7 +1637,7 @@ pub fn exec_batch_memory_bytes(batch: &ExecBatch) -> usize {
     total
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-hooks"))]
 #[derive(Default)]
 struct AdmissionInjection {
     /// Nonzero admissions on this thread still to pass before the injected refusal.
@@ -1658,13 +1658,13 @@ struct AdmissionInjection {
     act_at: Option<(usize, Box<dyn FnOnce()>)>,
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-hooks"))]
 thread_local! {
     static ADMISSION_INJECTION: std::cell::RefCell<AdmissionInjection> =
         std::cell::RefCell::new(AdmissionInjection::default());
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-hooks"))]
 fn injected_refusal(label: &'static str) -> bool {
     let action = ADMISSION_INJECTION.with(|slot| {
         let mut state = slot.borrow_mut();
@@ -1717,7 +1717,7 @@ fn injected_refusal(label: &'static str) -> bool {
     })
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-hooks"))]
 fn with_admission_injection<T>(
     injection: AdmissionInjection,
     run: impl FnOnce() -> T,
@@ -1744,7 +1744,7 @@ fn with_admission_injection<T>(
 /// Run `run` with the `nth` (zero-based) nonzero admission on this thread refused, as if
 /// another reservation held every free byte at that instant. Returns the label it refused,
 /// or `None` when `run` made fewer admissions. Workspace loans still apply to the refusal.
-#[cfg(test)]
+#[cfg(any(test, feature = "test-hooks"))]
 pub(crate) fn refuse_nth_admission<T>(
     nth: usize,
     run: impl FnOnce() -> T,
@@ -1759,7 +1759,7 @@ pub(crate) fn refuse_nth_admission<T>(
 
 /// Like [`refuse_nth_admission`], counting only admissions labelled `label`. Returns whether
 /// the refusal fired. Partition seeds can move other admissions between runs of one query.
-#[cfg(test)]
+#[cfg(any(test, feature = "test-hooks"))]
 pub(crate) fn refuse_nth_labelled<T>(
     label: &'static str,
     nth: usize,
@@ -1810,7 +1810,7 @@ pub(crate) fn deny_from_label<T>(
 /// Run `run`, calling `action` just before its `nth` (zero-based) nonzero admission on this
 /// thread. The admission itself proceeds. Returns the label of that admission, or `None`
 /// when `run` made fewer admissions.
-#[cfg(test)]
+#[cfg(any(test, feature = "test-hooks"))]
 pub(crate) fn act_at_nth_admission<T>(
     nth: usize,
     action: impl FnOnce() + 'static,
@@ -1825,7 +1825,7 @@ pub(crate) fn act_at_nth_admission<T>(
 }
 
 /// One recorded admission: its reservation label and the scope it ran in.
-#[cfg(test)]
+#[cfg(any(test, feature = "test-hooks"))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct AdmissionSite {
     pub(crate) label: &'static str,
@@ -1834,7 +1834,7 @@ pub(crate) struct AdmissionSite {
 }
 
 /// Run `run` and return its nonzero admissions on this thread, in order.
-#[cfg(test)]
+#[cfg(any(test, feature = "test-hooks"))]
 pub(crate) fn record_admission_sites<T>(run: impl FnOnce() -> T) -> (T, Vec<AdmissionSite>) {
     let injection = AdmissionInjection {
         sites: Some(Vec::new()),
@@ -1845,7 +1845,7 @@ pub(crate) fn record_admission_sites<T>(run: impl FnOnce() -> T) -> (T, Vec<Admi
 }
 
 /// Run `run` and return the labels of its nonzero admissions on this thread, in order.
-#[cfg(test)]
+#[cfg(any(test, feature = "test-hooks"))]
 pub(crate) fn record_admission_labels<T>(run: impl FnOnce() -> T) -> (T, Vec<&'static str>) {
     let (value, sites) = record_admission_sites(run);
     (value, sites.into_iter().map(|site| site.label).collect())

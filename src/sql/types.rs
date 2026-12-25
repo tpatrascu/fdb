@@ -1259,7 +1259,7 @@ impl<'a> ColumnReader<'a> {
 
 /// Extract all rows from an Arrow `RecordBatch` into `out` (appending).
 pub fn append_record_batch_rows(batch: &RecordBatch, out: &mut Vec<Vec<Value>>) -> Result<()> {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     crate::exec::profile::observe(|p| {
         *p.bytes.entry("row_conversion").or_default() +=
             crate::exec::spill::logical_record_batch_bytes(batch)

@@ -13,9 +13,9 @@ use std::collections::VecDeque;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 
-use crate::storage::usage::Reserve;
-
 type Job = Box<dyn FnOnce() + Send + 'static>;
+/// Called on each helper before its job. The result is dropped there after it.
+pub type EnterHelper = Arc<dyn Fn() -> Box<dyn Any> + Send + Sync>;
 pub(crate) type JobResult<R> = std::result::Result<R, Box<dyn Any + Send>>;
 
 #[derive(Default)]
@@ -102,6 +102,9 @@ impl Drop for WaitOnDrop<'_> {
 pub struct ExecThreadPool {
     shared: Arc<PoolShared>,
     max_threads: usize,
+    /// Called on the thread that starts a stage, for state of threads that this module does not
+    /// know. The cancellation and the budget of the stack are always passed on.
+    pass_on: Option<fn() -> EnterHelper>,
 }
 
 impl std::fmt::Debug for ExecThreadPool {
@@ -122,7 +125,14 @@ impl ExecThreadPool {
                 work: Condvar::new(),
             }),
             max_threads: worker_threads.saturating_sub(1),
+            pass_on: None,
         }
+    }
+
+    /// Whatever `pass_on` finds on the thread that starts a stage also applies to its helpers.
+    pub(crate) fn passing_on(mut self, pass_on: fn() -> EnterHelper) -> Self {
+        self.pass_on = Some(pass_on);
+        self
     }
 
     /// Helper threads spawned so far. They stay parked until the pool shuts down.
@@ -178,7 +188,7 @@ impl ExecThreadPool {
     {
         let account = crate::stack::account();
         let stop = crate::exec::stop::current();
-        let reserve = Reserve::current();
+        let enter = self.pass_on.map(|pass_on| pass_on());
         for (helper, slot) in helpers.zip(slots) {
             // Held until the job is queued, so a concurrent shutdown cannot retire the claimed
             // thread in between.
@@ -188,11 +198,11 @@ impl ExecThreadPool {
             }
             let done = Arc::clone(latch);
             let shared = Arc::clone(&self.shared);
-            let (account, stop) = (account.clone(), stop.clone());
+            let (account, stop, enter) = (account.clone(), stop.clone(), enter.clone());
             let job: Box<dyn FnOnce() + Send + '_> = Box::new(move || {
                 // `helper` is consumed here: its captures drop before the latch is released.
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    let _reserve = reserve.enter();
+                    let _entered = enter.map(|enter| enter());
                     crate::exec::stop::helping(stop, || crate::stack::charging(account, helper))
                 }));
                 *slot.lock().unwrap_or_else(|p| p.into_inner()) = Some(result);

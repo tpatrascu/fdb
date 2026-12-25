@@ -1084,15 +1084,15 @@ impl RunFileWriter {
             .and_then(|_| self.writable.as_ref().unwrap().lease(&self.write_path))
             .and_then(|file| file.write_all_at(&scratch, file_offset)),
         };
-        #[cfg(not(test))]
+        #[cfg(not(any(test, feature = "test-hooks")))]
         let write = write();
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         RUN_WRITE_PAUSE.with(|pause| {
             if let Some(pause) = &*pause.borrow() {
                 pause();
             }
         });
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         let write = if self
             .final_path
             .extension()

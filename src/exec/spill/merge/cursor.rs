@@ -426,7 +426,7 @@ impl RunCursor {
             while *next_block_idx < reader.block_count()
                 && reader.skip_block(*next_block_idx, reservation, expired.as_ref())?
             {
-                #[cfg(test)]
+                #[cfg(any(test, feature = "test-hooks"))]
                 crate::exec::profile::count("expired_blocks", 1);
                 *next_block_idx += 1;
             }
@@ -450,7 +450,7 @@ impl RunCursor {
             path: reader.path().to_path_buf(),
             reason: format!("sorted merge block {idx} missing encoded keys"),
         })?;
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         crate::exec::profile::event("merge_block_load", charge.reserved());
         let charge = Arc::new(charge);
         self.current_batch = Some(batch.attach_shared_reservation(Arc::clone(&charge), false));

@@ -704,7 +704,7 @@ impl SpoolBuffer {
         if batch.is_empty() {
             return Ok(());
         }
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         crate::exec::profile::count("spool_rows_written", batch.num_rows());
         let mut batch = batch.compact_sparse_views()?;
         let mut st = self.staged.lock().unwrap();
@@ -759,7 +759,7 @@ impl SpoolBuffer {
             if batch.is_empty() {
                 continue;
             }
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-hooks"))]
             crate::exec::profile::count("spool_rows_written", batch.num_rows());
             st.fund_for(&batch, ctx)?;
             st.flush_staged(ctx)?;
@@ -1434,7 +1434,7 @@ impl VectorizedOp for FilterOp {
         if batch.is_empty() {
             return Ok(true);
         }
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         if crate::exec::profile::reference() {
             let mut dense = batch;
             for pred in &self.predicates {

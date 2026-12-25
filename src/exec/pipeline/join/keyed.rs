@@ -78,9 +78,9 @@ impl VectorizedOp for KeyedLookup {
         else {
             unreachable!()
         };
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         crate::exec::profile::count("keyed_lookup_probe_batches", 1);
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         let emit = &mut |b: ExecBatch| {
             crate::exec::profile::count("keyed_lookup_output_batches", 1);
             emit(b)

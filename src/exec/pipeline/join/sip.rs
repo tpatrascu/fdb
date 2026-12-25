@@ -13,7 +13,7 @@ pub(in crate::exec::pipeline) fn candidate<'a>(
     ops: &'a [OpDesc],
     external: &[StepExternalSpool],
 ) -> Option<(usize, &'a OpDesc)> {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     if crate::exec::profile::reference() {
         return None;
     }
@@ -196,7 +196,7 @@ impl VectorizedOp for ScanPushdownFilter {
     ) -> Result<bool> {
         match self.filter(&batch, ctx) {
             Ok(Some(filtered)) => {
-                #[cfg(test)]
+                #[cfg(any(test, feature = "test-hooks"))]
                 crate::exec::profile::count(
                     "sip_rows_skipped",
                     batch.num_rows() - filtered.num_rows(),

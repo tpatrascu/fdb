@@ -593,7 +593,7 @@ impl Database {
         }
         // Counts from the start, but refuses nothing before the database is open.
         let usage = DiskUsage::new(&dir, config.page_size, config.max_database_bytes)?;
-        spill_mgr.count_in(&usage);
+        spill_mgr.count_in(Arc::clone(&usage) as _);
 
         // Phase 1: open and sanitize `<db_dir>/cdc/` without catalog config so any torn `.clog`
         // tail is truncated cleanly before WAL recovery and before GC or coverage reconciliation.
@@ -834,7 +834,8 @@ impl Database {
             Arc::clone(&commit_ddl_gate),
             config.exec.view_checkpoint_delta_bytes,
         ));
-        let exec_pool = Arc::new(ExecThreadPool::new(config.exec.worker_threads));
+        let exec_pool =
+            Arc::new(ExecThreadPool::new(config.exec.worker_threads).passing_on(Reserve::pass_on));
 
         let has_age_retention = catalog_data.cdc_config.has_age_retention();
         let has_view_ttl = !catalog_data.view_ttl.is_empty();

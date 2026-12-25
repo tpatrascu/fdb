@@ -1064,7 +1064,7 @@ impl RunFileReader {
         mut reservation: MemoryReservation,
     ) -> Result<DecodedRunBlock> {
         let (batch, keys) = self.read_block_loc(block_idx, loc)?;
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         crate::exec::profile::count("decoded_blocks", 1);
 
         let live = exec_batch_memory_bytes(&batch)

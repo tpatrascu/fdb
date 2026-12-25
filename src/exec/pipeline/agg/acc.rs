@@ -1657,7 +1657,7 @@ impl ColAggAcc {
         args: &[ColumnarValue],
         n_rows: usize,
     ) -> Result<bool> {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         if crate::exec::profile::reference() {
             return Ok(false);
         }

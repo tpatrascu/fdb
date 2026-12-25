@@ -246,7 +246,7 @@ pub struct RunFdPool {
     reopens: AtomicU64,
     blocks_decoded: AtomicU64,
     /// Set for the pool of a database, whose durable files count for its size.
-    usage: OnceLock<Arc<DiskUsage>>,
+    usage: OnceLock<Arc<dyn SpillAccounting>>,
 }
 
 impl Default for RunFdPool {
@@ -271,8 +271,8 @@ impl RunFdPool {
     }
 
     /// Count the durable files that are written with this pool as those of a database.
-    pub(crate) fn count_in(&self, usage: &Arc<DiskUsage>) {
-        let _ = self.usage.set(Arc::clone(usage));
+    pub(crate) fn count_in(&self, usage: Arc<dyn SpillAccounting>) {
+        let _ = self.usage.set(usage);
     }
 
     /// Whether the size of the database is limited.
@@ -281,10 +281,10 @@ impl RunFdPool {
     }
 
     /// Before a durable file of a view grows by `bytes`. The result is held until they are written.
-    pub(crate) fn grow_view_file(&self, bytes: u64) -> Result<Option<Growth>> {
+    pub(crate) fn grow_view_file(&self, bytes: u64) -> Result<Option<Box<dyn Any + Send>>> {
         self.usage
             .get()
-            .map(|usage| usage.grow(Kind::Views, bytes))
+            .map(|usage| Arc::clone(usage).grow_kept(bytes))
             .transpose()
     }
 
@@ -294,7 +294,7 @@ impl RunFdPool {
         &self,
         spill_file: Option<&Arc<SpillFile>>,
         bytes: u64,
-    ) -> Result<Option<Growth>> {
+    ) -> Result<Option<Box<dyn Any + Send>>> {
         match spill_file {
             Some(handle) => handle.try_reserve_spill_bytes(bytes).map(|()| None),
             None => self.grow_view_file(bytes),
@@ -353,7 +353,7 @@ impl RunFdPool {
         &self,
         open: impl FnOnce() -> Result<(T, File)>,
     ) -> Result<(T, PermittedFile)> {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         MANAGED_RUN_ACCESSES.set(MANAGED_RUN_ACCESSES.get() + 1);
         let permit = self.permit();
         let (value, file) = open()?;
@@ -443,7 +443,7 @@ impl RunFdPool {
         identity: FileIdentity,
         write: bool,
     ) -> std::io::Result<Arc<LeasedFile>> {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         MANAGED_RUN_ACCESSES.set(MANAGED_RUN_ACCESSES.get() + 1);
         // Fast path: O(1) hit in LRU cache; clone Arc<LeasedFile> and perform pread lock-free.
         let evicted_before_open = {

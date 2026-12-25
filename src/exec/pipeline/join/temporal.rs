@@ -989,7 +989,7 @@ impl TemporalJoinProbeOp {
         } else {
             RecordBatch::try_new(Arc::clone(&self.output_schema), out_cols)?
         };
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         crate::exec::profile::transfer("asof_output", &left_slice, None, &combined, None);
         let mut parents: Vec<&ExecBatch> = Vec::with_capacity(1 + winners.len());
         parents.push(left_eb);

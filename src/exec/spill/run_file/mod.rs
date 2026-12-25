@@ -30,6 +30,7 @@
 //! `RunFileReader` uses positional `pread` (`FileExt::read_exact_at`) for lock-free concurrent
 //! block reads.
 
+use std::any::Any;
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::io::{Seek, Write};
@@ -57,10 +58,9 @@ use crate::exec::spill::run_index::{
     self, AnchorSampler, BlockLocation, Fence, IndexSpool, IndexStream, Locations, PagedLoc,
     anchor_budget, compare_fence, paged_index_bytes, resident_index_budget,
 };
-use crate::exec::spill::{map_spill_read_error, spill_corrupt as corrupt};
+use crate::exec::spill::{SpillAccounting, map_spill_read_error, spill_corrupt as corrupt};
 use crate::exec::{AtomicExecutionStats, stop};
 use crate::index::key::{TAG_NON_NULL, TAG_NULL, TAG_NULL_FIRST, prefix_successor};
-use crate::storage::usage::{DiskUsage, Growth, Kind};
 use crate::types::{DataType, read_slice, read_u8, read_u32, read_u64};
 
 pub const RUN_MAGIC: [u8; 4] = *b"FDBR";
@@ -92,7 +92,7 @@ const META_FLAG_HAS_SPLIT_PIECES: u8 = 1 << 0;
 const META_FLAG_HAS_DISTINCT_PREFIXES: u8 = 1 << 1;
 const KNOWN_META_FLAGS: u8 = META_FLAG_HAS_SPLIT_PIECES | META_FLAG_HAS_DISTINCT_PREFIXES;
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-hooks"))]
 thread_local! {
     // Per-thread so a concurrent OLAP reader cannot contaminate the publisher's probe.
     pub(crate) static MANAGED_RUN_ACCESSES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
@@ -102,7 +102,7 @@ thread_local! {
     };
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-hooks"))]
 thread_local! {
     static RUN_WRITE_PAUSE: std::cell::RefCell<Option<Box<dyn Fn()>>> = const {
         std::cell::RefCell::new(None)
@@ -111,7 +111,7 @@ thread_local! {
 
 /// Run `run` with `pause` called before each run-file block write on this thread, standing in
 /// for slow physical I/O.
-#[cfg(test)]
+#[cfg(any(test, feature = "test-hooks"))]
 pub(crate) fn pause_run_writes<T>(pause: impl Fn() + 'static, run: impl FnOnce() -> T) -> T {
     struct Restore(Option<Box<dyn Fn()>>);
 
@@ -127,7 +127,7 @@ pub(crate) fn pause_run_writes<T>(pause: impl Fn() + 'static, run: impl FnOnce()
 }
 
 /// Count one write to a run, its temporary index or its location file, failing it when due.
-#[cfg(test)]
+#[cfg(any(test, feature = "test-hooks"))]
 pub(super) fn injected_run_write() -> std::io::Result<()> {
     let due = RUN_WRITES_BEFORE_FAILURE.with(|counter| {
         let Some(left) = counter.get() else {
@@ -142,7 +142,7 @@ pub(super) fn injected_run_write() -> std::io::Result<()> {
     Ok(())
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-hooks"))]
 pub(crate) fn fail_run_write_after<T>(writes: usize, run: impl FnOnce() -> T) -> T {
     struct Restore(Option<usize>);
 
@@ -156,7 +156,7 @@ pub(crate) fn fail_run_write_after<T>(writes: usize, run: impl FnOnce() -> T) ->
     run()
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-hooks"))]
 thread_local! {
     static RUN_READS_BEFORE_FAILURE: std::cell::Cell<Option<usize>> = const {
         std::cell::Cell::new(None)
@@ -164,7 +164,7 @@ thread_local! {
 }
 
 /// Count one read of a run file, failing it when due.
-#[cfg(test)]
+#[cfg(any(test, feature = "test-hooks"))]
 fn injected_run_read() -> std::io::Result<()> {
     match RUN_READS_BEFORE_FAILURE.get() {
         Some(0) => Err(std::io::Error::other("injected run read failure")),
@@ -177,7 +177,7 @@ fn injected_run_read() -> std::io::Result<()> {
 
 /// Run `run` with all reads of run files on this thread failing after the first `reads`. Also
 /// returns how many reads there were before the first failure.
-#[cfg(test)]
+#[cfg(any(test, feature = "test-hooks"))]
 pub(crate) fn fail_run_reads_after<T>(reads: usize, run: impl FnOnce() -> T) -> (T, usize) {
     struct Restore(Option<usize>);
 

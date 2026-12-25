@@ -4,7 +4,7 @@
 - **Specification** — [A crate for SQL, execution and views without storage](../specs/crates.md)
 - **Plan** — [Phases Q1–Q10](crates_plan.md)
 
-**Current status.** Q1 to Q5 are done. Q6 can begin. C1 to C5 of the specification and P1 to P7 of the plan are determined.
+**Current status.** Q1 to Q6 are done. Q7 can begin, best right after `crates` is merged into `main`. C1 to C5 of the specification and P1 to P7 of the plan are determined.
 
 ## 1. Progress
 
@@ -14,8 +14,8 @@
 | Q2 — Queries and other statements | 2 | Done | `f66e555` | [6](#6-q2--queries-and-other-statements) |
 | Q3 — Rights and ordinary views in the binder | 2 | Done | `2affbf7` | [7](#7-q3--rights-and-ordinary-views-in-the-binder) |
 | Q4 — Planning | 3 | Done | `f78d33a` | [8](#8-q4--planning) |
-| Q5 — Running | 4 | Done | This commit | [9](#9-q5--running) |
-| Q6 — Spilling, helper threads, test hooks | 5 | Not started | | |
+| Q5 — Running | 4 | Done | `a9d353b` | [9](#9-q5--running) |
+| Q6 — Spilling, helper threads, test hooks | 5 | Done | This commit | [10](#10-q6--spilling-helper-threads-test-hooks) |
 | Q7 — Move the files | 6 | Not started | | |
 | Q8 — `LocalView` | 7 | Not started | | |
 | Q9 — Parameters | 7 | Not started | | |
@@ -29,7 +29,7 @@ They are explained in [section 2 of the plan](crates_plan.md#2-decisions).
 
 | # | Decision | State |
 | --- | --- | --- |
-| P1 | The probes of `profile.rs` move behind `test-hooks`, its tests stay | Determined, not implemented |
+| P1 | The probes of `profile.rs` move behind `test-hooks`, its tests stay | [Implemented in Q6](#10-q6--spilling-helper-threads-test-hooks) |
 | P2 | Sources find the transaction through the context, `TableAccess: Any` | [Implemented in Q5](#9-q5--running) |
 | P3 | Statements that are not queries get their own folder before the move | [Implemented in Q2](#6-q2--queries-and-other-statements) |
 | P4 | Parameters keep their type until the circuit is checked | Determined, not implemented |
@@ -408,3 +408,68 @@ In the first full runs, one test failed in each build. Neither failure comes fro
 - **`clients_of_views_converge_while_others_write` stopped reading too early.** The clients without a durable slot finish their steps at about commit 700, the others much later. Meanwhile nobody read the feeds of the first ones. A feed holds 4,096 changes, and if the computer is so busy that more arrive, it expires with `CdcSlotExpired`, as it should. Clients that are done now keep reading until all are done.
 - **Proof.** With room for only 300 changes, the test failed in 2 of 2 runs with the code of `5025b4a` and in 2 of 2 with Q5, always for the same feed. With the correction, all 4 such runs passed.
 - **`a_snapshot_and_large_commits_of_a_database_arrive_complete`** did not wait for the thread that writes the output of a view, see [section 7](#7-q3--rights-and-ordinary-views-in-the-binder). It failed in 10 of 60 runs with the old code and in 15 of 60 with Q5. Now it waits, and 200 of 200 runs passed, 32 at a time.
+
+## 10. Q6 — Spilling, helper threads, test hooks
+
+Nothing that moves names something that stays anymore, also not in tests. A copy in which the files have moved compiles, and its unit tests pass.
+
+### Where it is
+
+| Step | Code |
+| --- | --- |
+| `SpillAccounting` | [`exec/spill/accounting.rs`](../src/exec/spill/accounting.rs), implemented by `DiskUsage` in [`storage/usage.rs`](../src/storage/usage.rs) |
+| What helpers take over from the thread that they help | `ExecThreadPool::passing_on` in [`exec/pipeline/pool.rs`](../src/exec/pipeline/pool.rs), used by `Database::open` with `Reserve::pass_on` |
+| Feature `test-hooks` | [`Cargo.toml`](../Cargo.toml). Nobody switches it on yet |
+| Counting allocator | [`test_alloc.rs`](../src/test_alloc.rs) |
+| Tests of queries that need a database | [`exec/database_tests/`](../src/exec/database_tests/mod.rs), from `profile.rs`, `pipeline/recursive.rs` and `pipeline/read_sweep_tests.rs` |
+| Tests of the index join | [`exec/storage/inlj_tests.rs`](../src/exec/storage/inlj_tests.rs) |
+| Two tests of the statistics | [`sql/stats.rs`](../src/sql/stats.rs) |
+
+### Differences from the plan
+
+- **`grow_kept` takes `self: Arc<Self>`.** What it returns has to keep the counter alive.
+- **There is one counting allocator, not one per crate.** `test_alloc.rs` moves and is behind `test-hooks`. After Q7, fdb uses it from `fdb-query` and only declares it as its own global allocator. With two copies, hooks of `fdb-query` would read counters that nobody increments while tests of fdb run.
+- **`profile.rs` moves completely.** Three of its 11 tests need no database and stay with it. The other eight are in `database_tests/`.
+- **Three tests of joins were split,** since only their last part was about the index join: nullable output, batches with weights, and invalid arguments. `join_operators_validate_key_and_inlj_invariants` is now called `join_operators_validate_key_invariants`.
+- **`pipeline/scan.rs` had no test with a database left.** They moved in Q5.
+- **The pool of `for_spill_eval` passes nothing on,** as planned. This changes nothing: only stages of pipelines start helpers, and those contexts never run one.
+
+### Exceptions left
+
+None. `USES`, `TEST_USES` and `IMPLS` are empty, and the list of files with probes is gone. `JOINTS` has the lines that hold both parts of a module together. They disappear in Q7.
+
+### Rehearsal of Q7
+
+A script makes a copy of the repository in which 159 files are in `crates/fdb-query`, writes the `mod.rs` files that both crates need, and compiles both.
+
+| Check in the copy | Result |
+| --- | --- |
+| Both crates with all their tests | Compile. No dependency was missing, only hooks for tests |
+| Unit tests | 568 in `fdb-query` and 451 in `fdb` passed, 1 ignored. Together the same names as in the repository |
+| Names that must become `pub` | 377 of about 1,030 items with `pub(crate)`, in 71 files. 32 of them are fields |
+
+- **Compiling was not enough.** `HashJoinState::recursive_build` was only set in `#[cfg(test)]`, but read behind `test-hooks`. That compiled, and a test of fdb then counted nothing. Only running the tests of the copy showed it.
+- **How the names were counted.** Starting with the present visibility, a name became `pub` whenever an error of the compiler mentioned it, until none was left. Two items with the same name both count, so the number is slightly too high.
+- **The integration tests** were compiled in the copy, but not run.
+
+### Checks
+
+| Check | Result |
+| --- | --- |
+| `cargo fmt --all -- --check`, `cargo clippy --locked --all-targets` | Clean |
+| All 61 test programs, debug build | 1,780 passed, 0 failed, 10 ignored |
+| Names of the tests against Q5 | None is lost. 27 moved, one was renamed, four are new |
+| `concurrency_tests`, release build, LTO off | 36 passed |
+| Lines removed from `src/` that appear nowhere else in it | Only `use`, attributes, headings, and the code that was replaced |
+
+`cargo clippy --features test-hooks` reports hooks that nobody uses, because they are `pub(crate)` and only tests call them. In Q7 they become `pub`.
+
+### Protections removed
+
+Without `passing_on` in `Database::open`, `helpers_may_use_as_much_of_the_reserve_as_the_thread_that_they_help` fails: the thread that starts the stage may write, its three helpers may not. No other test of the size limit noticed it. The same test checks that the helpers do not keep the permission.
+
+### For the next phases
+
+- **The scripts are in `/var/tmp/fdb-crates`:** `rehearse.py <repository> <copy>` moves the files, `minpub.py <copy> <repository>` finds the names that must become `pub`. The first one makes every `pub(crate)` public, which is only good enough for a rehearsal.
+- **Run the unit tests of both crates after moving,** not only the compiler, for the reason above.
+- **A new hook that tests of fdb use** needs `test-hooks` wherever it is set, called or read.

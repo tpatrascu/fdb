@@ -291,7 +291,7 @@ pub(crate) fn admission_scope(operator: &'static str, phase: &'static str) -> Tr
 }
 
 /// The operator and phase admissions on this thread are currently attributed to.
-#[cfg(test)]
+#[cfg(any(test, feature = "test-hooks"))]
 pub(crate) fn current_scope() -> (&'static str, &'static str) {
     CONTEXT.with(|c| {
         let context = c.get();
@@ -483,7 +483,7 @@ impl SpillWorkspace {
             }
         }
         self.pool.raise_target(required);
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         crate::exec::profile::observe(|p| p.protected = p.protected.max(self.protected_bytes()));
         Ok(true)
     }

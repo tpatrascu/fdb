@@ -200,7 +200,7 @@ impl RevRunCursor {
                 reason: format!("reverse sorted merge block {block_idx} has zero keys"),
             });
         }
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         crate::exec::profile::event("merge_rev_block_load", charge.reserved());
         let charge = Arc::new(charge);
         self.current_batch = Some(batch.attach_shared_reservation(Arc::clone(&charge), false));

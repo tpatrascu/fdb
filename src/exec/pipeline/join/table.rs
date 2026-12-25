@@ -68,7 +68,7 @@ impl HashJoinTable {
             )));
         }
         let right_batch = concat_record_batches(right_schema, &staged)?;
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         if staged.len() > 1 {
             crate::exec::profile::event("build_concat", record_batch_memory_bytes(&right_batch));
         }
@@ -106,7 +106,7 @@ impl HashJoinTable {
             if let Some(res) = workspace {
                 res.shrink(bucket_cap * size_of::<u32>());
             }
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-hooks"))]
             {
                 crate::exec::profile::event("typed_build", 0);
                 crate::exec::profile::observe(|p| p.typed_rows += n);

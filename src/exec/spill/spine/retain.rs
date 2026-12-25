@@ -45,7 +45,7 @@ impl ColumnarSpine {
             if let (Some(expired), Some(a), Some(b)) = (&skip, run.min_key(), run.max_key())
                 && expired(a, b)?
             {
-                #[cfg(test)]
+                #[cfg(any(test, feature = "test-hooks"))]
                 crate::exec::profile::count("expired_runs", 1);
                 continue;
             }

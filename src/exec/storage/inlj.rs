@@ -639,3 +639,7 @@ fn compact_row_bytes(values: &[Value]) -> usize {
         total.saturating_add(16).saturating_add(heap)
     })
 }
+
+#[cfg(test)]
+#[path = "inlj_tests.rs"]
+mod tests;

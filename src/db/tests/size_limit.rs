@@ -5,6 +5,7 @@ use super::maintenance::{Fixture, Rng, check_pages, config};
 use super::*;
 use std::cell::Cell;
 
+use crate::exec::spill::SpillAccounting;
 use crate::storage::disk::IoEvent;
 use crate::storage::usage::bytes_below;
 use crate::{CdcSubscription, DatabaseSize, SqlResult, SqlSession};
@@ -957,6 +958,44 @@ fn check_rows(session: &mut SqlSession, rows: &BTreeMap<i64, String>) {
         .map(|(k, v)| vec![Value::Int64(*k), Value::VarChar(v.clone())])
         .collect();
     assert!(found == expected, "{} and {}", found.len(), expected.len());
+}
+
+/// A query that must not fail because the database is full also has helpers that write temporary
+/// files.
+#[test]
+fn helpers_may_use_as_much_of_the_reserve_as_the_thread_that_they_help() {
+    let mut config = limited(LIMIT);
+    config.exec.worker_threads = 4;
+    let fx = Fixture::with("helpers", config);
+    let usage = &fx.db.usage;
+    let (mut taken, part) = (0, 16 << 10);
+    while !is_full(usage.grow_temporary(part)) {
+        taken += part;
+    }
+    let mut stage = |expected: bool| {
+        // Opens only if all four run at once.
+        let barrier = std::sync::Barrier::new(4);
+        let work = || {
+            barrier.wait();
+            !is_full(usage.grow_temporary(part))
+        };
+        let (inline, helpers) = fx.db.exec_pool().scope([work; 3].into_iter(), work);
+        let grown: Vec<_> = (helpers.into_iter().chain([inline]))
+            .map(|grown| grown.unwrap())
+            .collect();
+        assert_eq!(grown, [expected; 4]);
+        taken += part * grown.iter().filter(|grown| **grown).count() as u64;
+    };
+    {
+        let _reserve = may_use_reserve();
+        stage(true);
+    }
+    // The same threads, which must not keep it.
+    stage(false);
+    assert_eq!(fx.db.exec_pool().thread_count(), 3);
+    usage.shrink_temporary(taken);
+    assert_eq!(fx.db.stats().size.temporary_bytes, 0);
+    std::fs::remove_dir_all(&fx.dir).unwrap();
 }
 
 /// Statistics of the database include the size of its files, which takes longer than a small

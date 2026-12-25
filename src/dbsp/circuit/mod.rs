@@ -441,7 +441,7 @@ impl DbspCircuit {
     }
 
     /// Install a one-shot replay hook on the first `Window` operator; returns `false` if none.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     pub(crate) fn set_test_window_replay_hook(&self, hook: Box<dyn FnOnce() + Send>) -> bool {
         for op in &self.ops {
             if let CircuitOp::Window { op, .. } = op {
@@ -923,7 +923,7 @@ impl DbspCircuit {
     }
 
     /// Files that steps of a sealed circuit tried to create.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     pub(crate) fn files_refused(&self) -> u64 {
         self.factory.spill.files_refused()
     }

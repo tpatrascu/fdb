@@ -90,7 +90,7 @@ pub(in crate::exec::pipeline) fn grace_write_bytes(
 
 /// Shared state connecting `HashJoinBuildSink` (build pipeline) and `HashJoinProbeOp` (probe pipeline).
 pub struct HashJoinState {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     pub(in crate::exec::pipeline) recursive_build: bool,
     pub(in crate::exec::pipeline) strategy: JoinKeys,
     pub(super) right_schema: SchemaRef,
@@ -191,7 +191,7 @@ impl HashJoinState {
     }
     pub fn new(right_schema: SchemaRef, right_keys: Vec<VecExpr>, null_safe: Vec<bool>) -> Self {
         Self {
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-hooks"))]
             recursive_build: false,
             strategy: JoinKeys::Encoded,
             right_schema,
@@ -595,7 +595,7 @@ impl PipelineSink for HashJoinBuildSink {
         if ctx.is_cancelled() {
             return Err(Error::Cancelled);
         }
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         if self.state.recursive_build {
             crate::exec::profile::count("recursive_build_rows", batch.num_rows());
         }

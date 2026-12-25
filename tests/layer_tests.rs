@@ -6,8 +6,7 @@
 //! files get their names from their parent. It does not know types. A method that returns something
 //! of the storage is only found where its type is named.
 //!
-//! The exceptions are what is left to do. One that is no longer needed fails the test as well, so
-//! the lists only get shorter.
+//! No exceptions are left. What `JOINTS` lists disappears when the files move.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
@@ -49,7 +48,6 @@ const MOVES: &[&str] = &[
     "exec/pipeline/plan.rs",
     "exec/pipeline/pool.rs",
     "exec/pipeline/pressure.rs",
-    "exec/pipeline/read_sweep_tests.rs",
     "exec/pipeline/recursive.rs",
     "exec/pipeline/recursive_group.rs",
     "exec/pipeline/scan.rs",
@@ -58,6 +56,7 @@ const MOVES: &[&str] = &[
     "exec/pipeline/spool.rs",
     "exec/pipeline/table_func.rs",
     "exec/pipeline/window/",
+    "exec/profile.rs",
     "exec/selection.rs",
     "exec/spill/",
     "exec/stop.rs",
@@ -75,6 +74,7 @@ const MOVES: &[&str] = &[
     "sql/settings.rs",
     "sql/types.rs",
     "stack.rs",
+    "test_alloc.rs",
     "types.rs",
 ];
 
@@ -90,7 +90,7 @@ const STAYS: &[&str] = &[
     "dbsp/usage.rs",
     "dbsp/view.rs",
     "exec/cursor.rs",
-    "exec/profile.rs",
+    "exec/database_tests/",
     "exec/storage/",
     "index/mod.rs",
     "ingest/",
@@ -111,87 +111,18 @@ const STAYS: &[&str] = &[
     "wal/",
 ];
 
-/// `file: names` that the file uses although they stay.
-const USES: &[(&str, &str)] = &[
-    ("exec/pipeline/pool.rs", "Reserve"),
-    ("exec/spill/manager.rs", "DiskUsage"),
-    ("exec/spill/memory.rs", "AllocScope thread_alloc_count"),
-    ("exec/spill/run_file/fd_pool.rs", "DiskUsage Growth Kind"),
-    ("exec/spill/run_file/mod.rs", "DiskUsage Growth Kind"),
-];
+/// `file: names` that the file uses although they stay. None are left.
+const USES: &[(&str, &str)] = &[];
 
 /// The same in tests.
-const TEST_USES: &[(&str, &str)] = &[
-    ("dbsp/ops/join.rs", "AllocScope"),
-    ("dbsp/ops/mod.rs", "AllocScope"),
-    ("dbsp/retire.rs", "Probe"),
-    (
-        "exec/pipeline/join/tests.rs",
-        "Database DbConfig IndexNestedLoopJoinOp",
-    ),
-    (
-        "exec/pipeline/read_sweep_tests.rs",
-        "Database DbConfig SqlResult SqlSession",
-    ),
-    (
-        "exec/pipeline/recursive.rs",
-        "Database DbConfig SqlResult SqlSession",
-    ),
-    ("exec/pipeline/sort/tests.rs", "AllocScope"),
-    ("exec/spill/spine/tests.rs", "AllocScope"),
-    (
-        "sql/opt/stats.rs",
-        "BoundStatement Database DbConfig SqlSession parse_and_bind",
-    ),
-];
-
-/// Files with probes for tests, which are in `exec/profile.rs`.
-const PROBED: &[&str] = &[
-    "dbsp/circuit/linear.rs",
-    "dbsp/circuit/tests.rs",
-    "dbsp/ops/fixed_point.rs",
-    "dbsp/ops/temporal.rs",
-    "dbsp/ops/window.rs",
-    "exec/batch.rs",
-    "exec/group_index.rs",
-    "exec/join_core.rs",
-    "exec/keys.rs",
-    "exec/mod.rs",
-    "exec/pipeline/agg/acc.rs",
-    "exec/pipeline/join/build.rs",
-    "exec/pipeline/join/keyed.rs",
-    "exec/pipeline/join/mod.rs",
-    "exec/pipeline/join/probe.rs",
-    "exec/pipeline/join/sip.rs",
-    "exec/pipeline/join/table.rs",
-    "exec/pipeline/join/temporal.rs",
-    "exec/pipeline/plan.rs",
-    "exec/pipeline/recursive.rs",
-    "exec/pipeline/scheduler/mod.rs",
-    "exec/pipeline/sort/tests.rs",
-    "exec/pipeline/spool.rs",
-    "exec/pipeline/window/range.rs",
-    "exec/selection.rs",
-    "exec/spill/memory.rs",
-    "exec/spill/merge/cursor.rs",
-    "exec/spill/merge/reverse.rs",
-    "exec/spill/merge/tests.rs",
-    "exec/spill/run_file/reader.rs",
-    "exec/spill/spine/probe.rs",
-    "exec/spill/spine/retain.rs",
-    "exec/spill/workspace.rs",
-    "exec/vec_expr/binary.rs",
-    "exec/vec_expr/mod.rs",
-    "exec/vec_expr/tests/differential.rs",
-    "sql/types.rs",
-];
+const TEST_USES: &[(&str, &str)] = &[];
 
 /// Lines that hold both parts of a module together: `mod` and `pub use` of something that stays, and
 /// `use` of all its names. They only disappear when the files move.
 const JOINTS: &[(&str, &str)] = &[
     (
         "exec/mod.rs",
-        "PaxRangeCursor mod::cursor mod::profile mod::storage scan_arrow_batches \
+        "PaxRangeCursor mod::cursor mod::database_tests mod::storage scan_arrow_batches \
          scan_arrow_batches_streaming",
     ),
     (
@@ -224,10 +155,8 @@ fn query_code_does_not_use_storage() {
         };
         list.iter().flat_map(names).collect::<Set>()
     };
-    let probed = PROBED.iter().map(|f| (f.to_string(), "probe".to_string()));
     compare("USES", &found.uses, &of(USES), &mut errors);
     compare("TEST_USES", &found.test_uses, &of(TEST_USES), &mut errors);
-    compare("PROBED", &found.probed, &probed.collect(), &mut errors);
     compare("JOINTS", &found.joints, &of(JOINTS), &mut errors);
     compare("IMPLS", &found.impls, &of(IMPLS), &mut errors);
     assert!(errors.is_empty(), "{}", errors.join("\n"));
@@ -273,7 +202,6 @@ type Set = BTreeSet<(String, String)>;
 struct Found {
     uses: Set,
     test_uses: Set,
-    probed: Set,
     joints: Set,
     impls: Set,
     /// Files that the lists do not cover.
@@ -347,8 +275,6 @@ impl Tree {
                     let entry = (file.clone(), name.clone());
                     if used.glob {
                         found.joints.insert((file.clone(), format!("{name}::*")));
-                    } else if of_target == "exec/profile.rs" {
-                        found.probed.insert((file.clone(), "probe".to_string()));
                     } else if used.exported {
                         found.joints.insert(entry);
                     } else if module.test {

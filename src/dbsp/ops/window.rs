@@ -105,7 +105,7 @@ pub struct SpineWindowOp {
     spine: ColumnarSpine,
     /// Runs once at the start of the next partition replay (`eval_partition_snapshot`), before
     /// the replay's first cancellation check.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     test_replay_hook: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
@@ -145,12 +145,12 @@ impl SpineWindowOp {
             funcs,
             prefix,
             spine,
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-hooks"))]
             test_replay_hook: std::sync::Mutex::new(None),
         })
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     pub(crate) fn set_test_replay_hook(&self, hook: Box<dyn FnOnce() + Send>) {
         *self.test_replay_hook.lock().unwrap() = Some(hook);
     }
@@ -226,7 +226,7 @@ impl SpineWindowOp {
         consolidator: &mut crate::dbsp::ops::DeltaConsolidator,
         cancelled: &AtomicBool,
     ) -> Result<()> {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         {
             let hook = self.test_replay_hook.lock().unwrap().take();
             if let Some(hook) = hook {
@@ -321,7 +321,7 @@ impl SpineWindowOp {
                         }
                         has_rows = true;
 
-                        #[cfg(test)]
+                        #[cfg(any(test, feature = "test-hooks"))]
                         crate::exec::profile::count("window_replayed_rows", chunk.num_rows());
                         win_part.push(chunk, &ctx)?;
                     }

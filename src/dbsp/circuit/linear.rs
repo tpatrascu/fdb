@@ -157,7 +157,7 @@ impl LinearCircuitEval {
             {
                 projected = Some((cols, output_schema));
             }
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-hooks"))]
             if crate::exec::profile::reference() {
                 projected = None;
             }

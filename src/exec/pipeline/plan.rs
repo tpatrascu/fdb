@@ -1180,7 +1180,7 @@ impl<'a> StepRunner<'a> {
                     rt.hash_joins[join_id] = Some(Arc::clone(&existing.state));
                     continue;
                 }
-                #[cfg(test)]
+                #[cfg(any(test, feature = "test-hooks"))]
                 {
                     Arc::get_mut(rt.hash_joins[join_id].as_mut().unwrap())
                         .unwrap()
@@ -1188,7 +1188,7 @@ impl<'a> StepRunner<'a> {
                 }
                 rt.run_upstream_stage(st, plan.serial, &required, ctx)?;
                 ctx.stats.record_invariant_build();
-                #[cfg(test)]
+                #[cfg(any(test, feature = "test-hooks"))]
                 {
                     crate::exec::profile::count("recursive_invariant_builds", 1);
                 }
@@ -1205,7 +1205,7 @@ impl<'a> StepRunner<'a> {
             }
             rt.run_upstream_stage(st, plan.serial, &required, ctx)?;
             ctx.stats.record_invariant_build();
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-hooks"))]
             {
                 crate::exec::profile::count("recursive_invariant_builds", 1);
             }
@@ -1870,9 +1870,9 @@ impl RuntimeState {
             let op: BoxedOp = match d {
                 OpDesc::Filter { predicate } => {
                     let mut predicates = vec![predicate.clone()];
-                    #[cfg(test)]
+                    #[cfg(any(test, feature = "test-hooks"))]
                     let fuse = !crate::exec::profile::reference();
-                    #[cfg(not(test))]
+                    #[cfg(not(any(test, feature = "test-hooks")))]
                     let fuse = true;
                     let mut projection = None;
                     if fuse {

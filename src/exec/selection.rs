@@ -358,7 +358,7 @@ impl<'a> BatchView<'a> {
             .map(|w| gather(w))
             .transpose()?
             .map(|a| a.as_any().downcast_ref::<Int64Array>().unwrap().clone());
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         super::profile::transfer(
             "selected_output",
             &input.batch,
@@ -473,7 +473,7 @@ pub(crate) fn filter_view<'a>(
         } else {
             arrow_select::filter::prep_null_mask_filter(&mask)
         })?;
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         super::profile::observe(|p| {
             p.input += n;
             p.active += view.len();
@@ -512,7 +512,7 @@ pub(crate) fn filter_view<'a>(
         } else {
             view.intersect(pred.eval_bool_mask(&input.batch, params)?)?;
         }
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         super::profile::observe(|p| {
             p.input += logical;
             p.active += view.len();

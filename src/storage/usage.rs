@@ -17,6 +17,7 @@
 //! | all but the last pages | what makes room, see [`Reserve`] |
 //! | the limit | checkpoints |
 
+use std::any::Any;
 use std::cell::Cell;
 use std::marker::PhantomData;
 use std::path::{Path, PathBuf};
@@ -25,6 +26,8 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use crate::error::{Error, Result};
+use crate::exec::pipeline::EnterHelper;
+use crate::exec::spill::SpillAccounting;
 
 /// What is kept free for a checkpoint, which writes the catalog, two records and a new log.
 const CHECKPOINT_PAGES: u64 = 16;
@@ -199,9 +202,16 @@ thread_local! {
 }
 
 impl Reserve {
-    /// What this thread may use. For threads that help it.
-    pub(crate) fn current() -> Self {
+    /// What this thread may use.
+    fn current() -> Self {
         RESERVE.get()
+    }
+
+    /// Lets the threads that help this one use as much, see
+    /// [`ExecThreadPool::passing_on`](crate::exec::pipeline::ExecThreadPool::passing_on).
+    pub(crate) fn pass_on() -> EnterHelper {
+        let reserve = Self::current();
+        Arc::new(move || Box::new(reserve.enter()))
     }
 
     /// Until the result is dropped, this thread may use so much of the reserve.
@@ -302,21 +312,6 @@ impl DiskUsage {
         self.log.store(bytes, Ordering::Release);
     }
 
-    pub(crate) fn temporary_shrank(&self, bytes: u64) {
-        self.temporary.fetch_sub(bytes, Ordering::AcqRel);
-    }
-
-    /// Count `bytes` of a temporary file that is about to grow, or refuse.
-    pub(crate) fn grow_temporary(&self, bytes: u64) -> Result<()> {
-        let need = Need {
-            files: bytes,
-            ..Need::default()
-        };
-        self.admitted(need, |_| {
-            self.temporary.fetch_add(bytes, Ordering::AcqRel);
-        })
-    }
-
     /// Count `bytes` of a file of `kind` that is about to grow, or refuse. The result is held
     /// until they are written.
     pub(crate) fn grow(self: &Arc<Self>, kind: Kind, bytes: u64) -> Result<Growth> {
@@ -347,7 +342,7 @@ impl DiskUsage {
     /// Set aside what some work may need, or fail with [`Error::DatabaseFull`]. `None` without a
     /// limit.
     pub(crate) fn admit(self: &Arc<Self>, need: Need) -> Result<Option<Room>> {
-        if !self.is_limited() {
+        if self.limits().is_none() {
             return Ok(None);
         }
         let mut room = Room {
@@ -480,6 +475,30 @@ impl DiskUsage {
     pub(crate) fn set_aside(&self) -> (u64, u64, u64) {
         let state = lock(&self.state);
         (state.log, state.files, state.pages)
+    }
+}
+
+impl SpillAccounting for DiskUsage {
+    fn is_limited(&self) -> bool {
+        self.limits().is_some()
+    }
+
+    fn grow_temporary(&self, bytes: u64) -> Result<()> {
+        let need = Need {
+            files: bytes,
+            ..Need::default()
+        };
+        self.admitted(need, |_| {
+            self.temporary.fetch_add(bytes, Ordering::AcqRel);
+        })
+    }
+
+    fn shrink_temporary(&self, bytes: u64) {
+        self.temporary.fetch_sub(bytes, Ordering::AcqRel);
+    }
+
+    fn grow_kept(self: Arc<Self>, bytes: u64) -> Result<Box<dyn Any + Send>> {
+        Ok(Box::new(self.grow(Kind::Views, bytes)?))
     }
 }
 

@@ -44,7 +44,7 @@ impl JoinKeys {
         keys: &[VecExpr],
         null_safe: &[bool],
     ) -> Self {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         if super::profile::reference() {
             return Self::Encoded;
         }

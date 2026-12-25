@@ -29,10 +29,10 @@ impl RangeCursor {
         len: usize,
         mut get: impl FnMut(usize) -> Result<Value>,
     ) -> Result<()> {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         let old = self.low + self.high;
         let center = coordinate(get(peer.start)?, order.asc)?;
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         crate::exec::profile::count("range_peer_groups", 1);
 
         let mut at = |i| -> Result<i128> {
@@ -69,7 +69,7 @@ impl RangeCursor {
                 len
             };
         }
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         crate::exec::profile::count("window_cursor_advances", self.low + self.high - old);
         self.bounds = (self.low < self.high).then(|| (self.low, self.high - 1));
         Ok(())

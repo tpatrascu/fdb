@@ -155,7 +155,7 @@ impl Locations {
     }
 
     fn append(spool: &mut IndexSpool, entry: PagedLoc) -> Result<()> {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         super::run_file::injected_run_write()?;
         let mut bytes = [0; LOCATION_BYTES];
         bytes[..8].copy_from_slice(&entry.loc.file_offset.to_le_bytes());
@@ -439,7 +439,7 @@ impl IndexSpool {
         )?;
         let start = self.len;
         let mut at = start;
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         super::run_file::injected_run_write()?;
         let file = self.file.lease(&self.path)?;
         for bytes in [&prefix[..], min_key, &max_len.to_le_bytes(), max_key] {
