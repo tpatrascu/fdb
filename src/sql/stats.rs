@@ -9,7 +9,7 @@ use crate::exec::storage::index_key_bounds;
 use crate::sql::expr::BoundExpr;
 use crate::sql::opt::stats::{
     ColumnStats, IndexProbe, STATS_SAMPLE_LEAVES, TableStats, TableStatsProvider,
-    column_stats_from_sample, estimate_type_bytes,
+    estimate_type_bytes,
 };
 use crate::sql::planner::PlanCatalog;
 use crate::sql::temp_store::SessionCatalog;
@@ -48,9 +48,11 @@ impl SessionCatalog<'_> {
         if let Some(cached) = self.db.cached_column_stats(table_id, key) {
             return Some(cached);
         }
-        let rows = self.sample_table_rows(table_id, STATS_SAMPLE_LEAVES).ok()?;
-        let mut stats = column_stats_from_sample(&rows, schema.columns.len(), est_rows);
-        if (rows.len() as f64) < est_rows {
+        let sample = self.sample_table(table_id, STATS_SAMPLE_LEAVES).ok()?;
+        let mut stats = sample.column_stats(est_rows);
+        // `ALTER TABLE` may have added a column since `schema` was read, but never removes one.
+        stats.truncate(schema.columns.len());
+        if (sample.rows() as f64) < est_rows {
             for index in indexes {
                 let Some(&c) = index.column_indices.first() else {
                     continue;
@@ -192,6 +194,55 @@ mod tests {
     use crate::sql::ir::{DbspCompat, RelNode, TableColRef};
     use crate::sql::opt::stats::compute_meta;
     use crate::types::DataType;
+
+    /// FI-14: every value on overflow pages counts as a value of its own, also if it repeats. Short
+    /// values, NULL and defaults of columns added later are counted as they are.
+    #[test]
+    fn long_values_count_as_distinct_in_column_statistics() {
+        let dir = std::env::temp_dir().join(format!("fdb_long_stats_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let db = Arc::new(Database::open(&dir, DbConfig::default()).unwrap());
+        let mut s = SqlSession::new(Arc::clone(&db));
+        s.execute("CREATE TABLE t (id BIGINT NOT NULL, body TEXT, list BIGINT[])")
+            .unwrap();
+        // Four times the same long text, twice the same short one, and two NULL.
+        let long = "x".repeat(100_000);
+        let list = vec!["7"; 600].join(",");
+        for id in 0..8 {
+            let (body, list) = match id {
+                0..4 => (format!("'{long}'"), format!("ARRAY[{list}]")),
+                4..6 => ("'short'".into(), "ARRAY[1, 2]".into()),
+                _ => ("NULL".into(), "NULL".into()),
+            };
+            s.execute(&format!("INSERT INTO t VALUES ({id}, {body}, {list})"))
+                .unwrap();
+        }
+        let short_default = "d".repeat(100);
+        s.execute(&format!(
+            "ALTER TABLE t ADD COLUMN short TEXT DEFAULT '{short_default}'"
+        ))
+        .unwrap();
+        s.execute(&format!(
+            "ALTER TABLE t ADD COLUMN long TEXT DEFAULT '{}'",
+            "d".repeat(5000)
+        ))
+        .unwrap();
+        let id = db.table_id("t").unwrap();
+        let stats = db.table_stats(id).unwrap().col_stats;
+        let of = |ndv, max_freq, null_frac| ColumnStats {
+            ndv: Some(ndv),
+            max_freq: Some(max_freq),
+            null_frac,
+        };
+        assert_eq!(stats[0], of(8.0, 0.125, 0.0));
+        assert_eq!(stats[1], of(5.0, 0.25, 0.25));
+        assert_eq!(stats[2], of(5.0, 0.25, 0.25));
+        assert_eq!(stats[3], of(1.0, 1.0, 0.0));
+        assert_eq!(stats[4], of(1.0, 1.0, 0.0));
+        drop(s);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     /// Regression for F-030: a base-table scan was marked `BatchOnly` whenever a `RowId` entry
     /// appeared in its `cols`, but `lower_relation` appends one to *every* base-table scan and

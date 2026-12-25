@@ -1,6 +1,8 @@
 use super::*;
+use crate::btree::{PointRead, point_get_within};
 use crate::cdc::log::RecordingPolicy;
 use crate::dbsp::step::CommitSteps;
+use crate::exec::pipeline::scan::estimate_values_row_bytes;
 use crate::rights::{WritePolicies, WritePolicy};
 use arrow_array::cast::AsArray;
 use arrow_array::types::UInt64Type;
@@ -1662,6 +1664,39 @@ pub(crate) struct OwnedIndexScan {
     key_slots: Vec<usize>,
 }
 
+/// Bytes that a batch of an index scan can still take.
+pub(crate) struct IndexBatchBudget {
+    left: usize,
+    empty: bool,
+}
+
+impl IndexBatchBudget {
+    pub(crate) fn new(bytes: usize) -> Self {
+        Self {
+            left: bytes.max(1),
+            empty: true,
+        }
+    }
+
+    pub(crate) fn is_used_up(&self) -> bool {
+        self.left == 0
+    }
+
+    /// The most that the next row may take. The first one always fits, however long it is.
+    fn row_limit(&self) -> Option<usize> {
+        (!self.empty).then_some(self.left)
+    }
+
+    fn take(&mut self, bytes: usize) {
+        self.left = self.left.saturating_sub(bytes);
+        self.empty = false;
+    }
+
+    fn close(&mut self) {
+        self.left = 0;
+    }
+}
+
 impl OwnedTransaction {
     pub(crate) fn attach_temp(&mut self, store: Option<&Arc<SessionTempStore>>) {
         if let Some(store) = store
@@ -1878,11 +1913,15 @@ impl OwnedTransaction {
         })
     }
 
+    /// Read the visible rows of up to `max_entries` entries, and stop earlier once `budget` is
+    /// used up. The scan then continues with the first entry whose row is not returned. `None`
+    /// means that there are no entries left.
     pub(crate) fn next_owned_index_rows(
         &self,
         scan: &mut OwnedIndexScan,
         upper: Option<&[u8]>,
         max_entries: usize,
+        budget: &mut IndexBatchBudget,
         is_cancelled: impl Fn() -> bool,
     ) -> Result<Option<Vec<Row>>> {
         self.ensure_active()?;
@@ -1900,12 +1939,13 @@ impl OwnedTransaction {
         };
 
         let mut rows = Vec::with_capacity(keys.len());
-        for key in keys {
+        let mut keys = keys.into_iter();
+        while let Some(key) = keys.next() {
             if is_cancelled() {
                 break;
             }
             let row_id = decode_entry_row_id(&key)?;
-            let Some(mut row) = point_get_with_sweeper(
+            let read = point_get_within(
                 db.bp,
                 db.txn_mgr,
                 &scan.table,
@@ -1913,13 +1953,27 @@ impl OwnedTransaction {
                 Some(&scan.projection),
                 &state.snapshot,
                 db.sweeper,
-            )?
-            else {
-                continue;
+                budget.row_limit(),
+            )?;
+            let mut row = match read {
+                PointRead::Row(row) => row,
+                PointRead::Missing => continue,
+                PointRead::TooLong => {
+                    budget.close();
+                    scan.cursor.resume_at(key);
+                    break;
+                }
             };
             if encode_row_key_prefix(&row.values, &scan.key_slots) == strip_row_id(&key) {
                 row.values.truncate(scan.output_width);
+                budget.take(estimate_values_row_bytes(&row.values, true));
                 rows.push(row);
+                if budget.is_used_up() {
+                    if let Some(next) = keys.next() {
+                        scan.cursor.resume_at(next);
+                    }
+                    break;
+                }
             }
         }
         Ok(Some(rows))

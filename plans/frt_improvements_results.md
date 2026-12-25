@@ -1241,3 +1241,51 @@ See [section 11 of the specification](../specs/crates.md#11-risks). The largest 
 - **C1 to C5** in [section 10 of the specification](../specs/crates.md#10-decisions) are determined, all as recommended. So the work can begin.
 - **Begin with step 1 of the specification.** Its test of the layers keeps new dependencies out.
 - **The settings for a host that runs apps** are listed together in [section 7](../specs/crates.md#7-settings-for-a-host-that-runs-apps).
+
+## 17. FI-14 — Long values and the memory limit
+
+[FI-14](../specs/frt_improvements.md#fi-14-long-values-count-toward-the-memory-limit) was added after the plan, so it has no phase there.
+
+### What changed
+
+- **Statistics read no overflow pages.** `btree::sample_table` counts the values on the 8 leaves directly, and keeps each distinct value once. The number of its first page stands for a long value. A default as long as the values on overflow pages gets one number for all rows from before `ADD COLUMN`.
+- **An index scan has a budget of bytes for each batch.** `next_owned_index_rows` stops when it is used up, and the cursor continues with the first entry that was not used.
+
+### Differences from the proposal
+
+- **The length is checked before a row is read,** not only afterwards. The leaf has it, as for a table scan. Otherwise a batch could contain one long row too many.
+- **Defaults were a third gap.** The sample copied the default of an added column for every row: 40 MB for 2,000 rows and 20 kB. The size of a default is limited by the catalog page.
+
+### Measurements
+
+Peak of all allocations from planning to the last batch, right after opening, limit 16 MiB, one worker thread:
+
+| Query | Before | After |
+| --- | --- | --- |
+| `SELECT id`, 1,000 rows of 100 KB | 200 MB, 361 ms | 0.3 MB, 3 ms |
+| `SELECT id`, 4,000 rows of 100 KB | 624 MB, 1,258 ms | 0.5 MB, 7 ms |
+| `SELECT id`, 400 rows of 1 MB | 801 MB, 1,052 ms | 0.1 MB, 1 ms |
+| `SELECT *`, 1,000 rows of 100 KB | 200 MB | 12.6 MB |
+| `SELECT *`, 50 rows of 4 MB | 404 MB | 12.2 MB |
+| `SELECT *`, 200 rows of 1 MB through the index | `MemoryLimitExceeded` | 8.2 MB, all rows |
+| `SELECT *`, 50 rows of 4 MB through the index | `MemoryLimitExceeded` | 8.2 MB, all rows |
+
+The times are single runs on a busy computer. For the same reason, times of index scans over short rows varied too much to compare. Counted instead were the instructions of a benchmark that fills a table, builds an index and reads 3 million short rows through it: 42.69 before and 42.91 billion after, 0.5 % more.
+
+### Runs
+
+| Run | Result |
+| --- | --- |
+| `cargo fmt --all -- --check`, `cargo clippy --locked` with and without `--all-targets` | Clean |
+| All debug test binaries, five at a time | 1,806 passed, 1 failed, 10 ignored |
+| All 1,828 tests again, together with the unfinished phase Q9 of the crates | All passed, except those that are ignored |
+| The failed test, `async_view_recovers_from_first_frame_lookahead_and_concat_pressure`, alone | 8 of 8 passed. `drop_view` had taken 10 s instead of at most 2 s at a load of 32 |
+| The 6 tests of `long_value_tests.rs` with the old code | All fail |
+
+The release concurrency test was not run, because locks and latches have not changed.
+
+### Remaining risks
+
+- **The number of distinct values is too high for columns in which long values repeat.** This can lead to a worse plan, but not to a wrong result.
+- **A single row can still be longer than the limit.** It is read, and the query then fails with `MemoryLimitExceeded`.
+- **Lists count with the most that they can need in Arrow,** 65 times their stored length, as in table scans. Batches with long lists therefore have few rows.

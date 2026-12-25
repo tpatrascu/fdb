@@ -6,16 +6,14 @@ use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 
 use arrow_schema::SchemaRef;
 
-use crate::db::OwnedIndexScan;
+use crate::db::{IndexBatchBudget, OwnedIndexScan};
 use crate::error::{Error, Result};
 #[cfg(test)]
 use crate::exec::ArrowPaxBatch;
 use crate::exec::ColumnPredicate;
 use crate::exec::batch::{ExecBatch, rows_to_record_batch};
 use crate::exec::cursor::OwnedPaxCursor;
-use crate::exec::pipeline::scan::{
-    RowIdBounds, estimate_values_row_bytes, eval_row_id_range, eval_usize_limit,
-};
+use crate::exec::pipeline::scan::{RowIdBounds, eval_row_id_range, eval_usize_limit};
 use crate::exec::pipeline::{ExecContext, PipelineSource};
 use crate::exec::vec_expr::VecExpr;
 use crate::index::key::encode_scan_bounds;
@@ -474,30 +472,26 @@ impl IndexScanSource {
             .min(self.limit_hint.unwrap_or(usize::MAX));
         let byte_budget = ctx.op_context().chunk_budget_bytes(4);
         let mut rows = Vec::with_capacity(batch_cap.min(4096));
-        let mut acc_bytes = 0usize;
 
         loop {
-            while rows.len() < batch_cap
-                && (rows.is_empty() || acc_bytes < byte_budget)
-                && !ctx.is_cancelled()
-            {
+            let mut budget = IndexBatchBudget::new(byte_budget);
+            while rows.len() < batch_cap && !budget.is_used_up() && !ctx.is_cancelled() {
                 let pull_cap = if rows.is_empty() {
                     batch_cap.min(64)
                 } else {
                     (batch_cap - rows.len()).min(64)
                 };
-                let Some(chunk) =
-                    txn.next_owned_index_rows(scan, upper.as_deref(), pull_cap, || {
-                        ctx.is_cancelled()
-                    })?
+                let Some(chunk) = txn.next_owned_index_rows(
+                    scan,
+                    upper.as_deref(),
+                    pull_cap,
+                    &mut budget,
+                    || ctx.is_cancelled(),
+                )?
                 else {
                     break;
                 };
                 for row in chunk {
-                    acc_bytes = acc_bytes.saturating_add(estimate_values_row_bytes(
-                        &row.values,
-                        self.include_row_id,
-                    ));
                     if !self.include_row_id {
                         rows.push(row.values);
                         continue;
@@ -516,7 +510,6 @@ impl IndexScanSource {
             ctx.stats.add_rows_scanned(rows.len() as u64);
             let mut batch = ExecBatch::new(rows_to_record_batch(&self.output_schema, &rows)?);
             rows.clear();
-            acc_bytes = 0;
             if !self.filters.is_empty() {
                 batch =
                     crate::exec::selection::sql_filter_project(&batch, &self.filters, None, ctx)?;

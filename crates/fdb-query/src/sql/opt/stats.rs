@@ -49,61 +49,93 @@ pub const RECURSION_ESTIMATE_DEPTH: i32 = 8;
 /// Rows assumed for each recursive self-reference while estimating a step's fanout.
 const SELF_REF_EST_ROWS: f64 = 100.0;
 
-/// Column distributions of a sample of `est_rows` rows.
-///
-/// Distinct values scale with the Guaranteed-Error Estimator of Charikar et al.:
-/// `sqrt(N / n) · f1 + (d − f1)`, where `d` values were seen and `f1` of them once. A sample
-/// covering the whole table is exact.
-pub fn column_stats_from_sample(
-    rows: &[Vec<Value>],
-    columns: usize,
-    est_rows: f64,
-) -> Vec<ColumnStats> {
-    let n = rows.len();
-    let mut out = Vec::with_capacity(columns);
-    let mut buf = Vec::new();
-    for c in 0..columns {
-        if n == 0 {
-            out.push(ColumnStats::default());
-            continue;
+/// How often each value occurs in each column of a sample of rows. Keeps every distinct value
+/// once, so the caller can drop a value as soon as it is counted.
+#[derive(Debug, Default)]
+pub struct TableSample {
+    rows: usize,
+    columns: Vec<ColumnSample>,
+    key: Vec<u8>,
+}
+
+#[derive(Debug, Default, Clone)]
+struct ColumnSample {
+    counts: HashMap<Vec<u8>, u64>,
+    non_null: usize,
+}
+
+impl TableSample {
+    pub fn new(columns: usize) -> Self {
+        Self {
+            rows: 0,
+            columns: vec![ColumnSample::default(); columns],
+            key: Vec::new(),
         }
-        let mut counts: HashMap<Vec<u8>, u64> = HashMap::new();
-        let mut nulls = 0usize;
-        for row in rows {
-            let v = row.get(c).unwrap_or(&Value::Null);
-            buf.clear();
-            if !crate::exec::join_core::encode_join_key_value(v, false, &mut buf, true) {
-                nulls += 1;
-                continue;
-            }
-            *counts.entry(buf.clone()).or_default() += 1;
-        }
-        let non_null = n - nulls;
-        let null_frac = nulls as f64 / n as f64;
-        if non_null == 0 {
-            out.push(ColumnStats {
-                ndv: Some(0.0),
-                max_freq: None,
-                null_frac,
-            });
-            continue;
-        }
-        let d = counts.len() as f64;
-        let f1 = counts.values().filter(|&&k| k == 1).count() as f64;
-        let max_count = counts.values().copied().max().unwrap_or(0) as f64;
-        let total = (est_rows * (1.0 - null_frac)).max(non_null as f64);
-        let ndv = if total <= non_null as f64 {
-            d
-        } else {
-            ((total / non_null as f64).sqrt() * f1 + (d - f1)).clamp(d, total)
-        };
-        out.push(ColumnStats {
-            ndv: Some(ndv),
-            max_freq: Some(max_count / n as f64),
-            null_frac,
-        });
     }
-    out
+
+    /// Sampled rows.
+    pub fn rows(&self) -> usize {
+        self.rows
+    }
+
+    /// Begin a row. A column that gets no value in it counts as NULL.
+    pub fn add_row(&mut self) {
+        self.rows += 1;
+    }
+
+    /// Count the value of `column` in the current row.
+    pub fn add_value(&mut self, column: usize, value: &Value) {
+        self.key.clear();
+        if !crate::exec::join_core::encode_join_key_value(value, false, &mut self.key, true) {
+            return;
+        }
+        let column = &mut self.columns[column];
+        column.non_null += 1;
+        match column.counts.get_mut(self.key.as_slice()) {
+            Some(count) => *count += 1,
+            None => {
+                column.counts.insert(self.key.clone(), 1);
+            }
+        }
+    }
+
+    /// Column distributions of a table of `est_rows` rows.
+    ///
+    /// Distinct values scale with the Guaranteed-Error Estimator of Charikar et al.:
+    /// `sqrt(N / n) · f1 + (d − f1)`, where `d` values were seen and `f1` of them once. A sample
+    /// covering the whole table is exact.
+    pub fn column_stats(&self, est_rows: f64) -> Vec<ColumnStats> {
+        let n = self.rows;
+        let stats = |column: &ColumnSample| {
+            if n == 0 {
+                return ColumnStats::default();
+            }
+            let non_null = column.non_null;
+            let null_frac = (n - non_null) as f64 / n as f64;
+            if non_null == 0 {
+                return ColumnStats {
+                    ndv: Some(0.0),
+                    max_freq: None,
+                    null_frac,
+                };
+            }
+            let d = column.counts.len() as f64;
+            let f1 = column.counts.values().filter(|&&k| k == 1).count() as f64;
+            let max_count = column.counts.values().copied().max().unwrap_or(0) as f64;
+            let total = (est_rows * (1.0 - null_frac)).max(non_null as f64);
+            let ndv = if total <= non_null as f64 {
+                d
+            } else {
+                ((total / non_null as f64).sqrt() * f1 + (d - f1)).clamp(d, total)
+            };
+            ColumnStats {
+                ndv: Some(ndv),
+                max_freq: Some(max_count / n as f64),
+                null_frac,
+            }
+        };
+        self.columns.iter().map(stats).collect()
+    }
 }
 
 /// Source of table statistics and index metadata for the optimizer (mockable in unit tests).
@@ -1337,6 +1369,21 @@ mod tests {
             (floored_large - 0.000165).abs() < 1e-9,
             "got {floored_large}"
         );
+    }
+
+    fn column_stats_from_sample(
+        rows: &[Vec<Value>],
+        columns: usize,
+        est_rows: f64,
+    ) -> Vec<ColumnStats> {
+        let mut sample = TableSample::new(columns);
+        for row in rows {
+            sample.add_row();
+            for (column, value) in row.iter().enumerate() {
+                sample.add_value(column, value);
+            }
+        }
+        sample.column_stats(est_rows)
     }
 
     #[test]

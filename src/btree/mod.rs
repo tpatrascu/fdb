@@ -42,6 +42,7 @@ use crate::page::pax_leaf::{
 };
 use crate::page::varlen::{VarKind, overflow_threshold, read_overflow_page};
 use crate::page::{PageBuf, PageHeader, PageType, stamp_page_checksum};
+use crate::sql::opt::stats::TableSample;
 use crate::storage::buffer_pool::{BufferPool, PageWriteGuard};
 use crate::storage::usage::Room;
 use crate::types::{
@@ -560,21 +561,22 @@ pub fn split_table_morsels(
     }
 }
 
-/// Rows of up to `max_leaves` PAX leaves spread over the table's `RowId` range, for optimizer
-/// statistics (ENG-6). Slots whose version was deleted or superseded are skipped. The rows are
-/// not checked against any snapshot, so they may include uncommitted inserts: statistics are
-/// estimates, never results.
-pub(crate) fn sample_table_rows(
+/// Count the values on up to `max_leaves` PAX leaves spread over the table's `RowId` range, for
+/// optimizer statistics (ENG-6). Slots whose version was deleted or superseded are skipped. The
+/// rows are not checked against any snapshot, so they may include uncommitted inserts: statistics
+/// are estimates, never results.
+///
+/// Reads no overflow pages, however long the values are. See [`PaxLeafRef::sample_value`].
+pub(crate) fn sample_table(
     bp: &BufferPool,
     table: &TableHandle,
     max_leaves: usize,
-) -> Result<Vec<Vec<Value>>> {
+) -> Result<TableSample> {
     let plan = split_table_morsels(bp, table, RowId(0)..RowId(u64::MAX), max_leaves)?;
     let _smo = table.smo_lock.read().unwrap();
     let schema = table.schema_snapshot();
-    let overflow = bp.overflow_store();
     let mut leaves = HashSet::new();
-    let mut rows = Vec::new();
+    let mut sample = TableSample::new(schema.columns.len());
     for morsel in plan.morsels.iter().take(max_leaves.max(1)) {
         let (leaf_id, _) = descend_to_leaf(bp, table, morsel.start)?;
         if !leaves.insert(leaf_id) {
@@ -585,11 +587,14 @@ pub(crate) fn sample_table_rows(
         let xmaxs = leaf.xmaxs();
         for slot in 0..leaf.slot_capacity() {
             if leaf.is_occupied(slot) && xmaxs.get(slot).is_some_and(|&x| x == 0) {
-                rows.push(leaf.read_row(&schema, slot, None, &overflow)?);
+                sample.add_row();
+                for column in 0..schema.columns.len() {
+                    sample.add_value(column, &*leaf.sample_value(&schema, column, slot)?);
+                }
             }
         }
     }
-    Ok(rows)
+    Ok(sample)
 }
 
 /// Point read by `RowId` with optional column projection.
@@ -613,6 +618,44 @@ pub(crate) fn point_get_with_sweeper(
     snap: &Snapshot,
     hint_sweeper: Option<&HintSweeper>,
 ) -> Result<Option<Row>> {
+    let read = point_get_within(
+        bp,
+        txn_mgr,
+        table,
+        row_id,
+        projection,
+        snap,
+        hint_sweeper,
+        None,
+    )?;
+    match read {
+        PointRead::Row(row) => Ok(Some(row)),
+        PointRead::Missing | PointRead::TooLong => Ok(None),
+    }
+}
+
+/// Result of [`point_get_within`].
+pub(crate) enum PointRead {
+    Row(Row),
+    /// The snapshot sees no such row.
+    Missing,
+    /// The long values of the row need more bytes than allowed. They were not read.
+    TooLong,
+}
+
+/// [`point_get_with_sweeper`], but leaves a row alone if its projected values outside the leaf need
+/// more than `max_bytes_elsewhere`. See [`PaxLeafRef::bytes_elsewhere`].
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn point_get_within(
+    bp: &BufferPool,
+    txn_mgr: &TxnManager,
+    table: &TableHandle,
+    row_id: RowId,
+    projection: Option<&[usize]>,
+    snap: &Snapshot,
+    hint_sweeper: Option<&HintSweeper>,
+    max_bytes_elsewhere: Option<usize>,
+) -> Result<PointRead> {
     let _smo = table.smo_lock.read().unwrap();
     let schema = table.schema_snapshot();
     let (leaf_id, _) = descend_to_leaf(bp, table, row_id)?;
@@ -624,7 +667,7 @@ pub(crate) fn point_get_with_sweeper(
         leaf.find_slots_for_row_id(row_id, &mut matches);
 
         let ovf_reader = bp.overflow_store();
-        let mut out = None;
+        let mut out = PointRead::Missing;
         let mut unhinted_committed = false;
         for slot in matches {
             let s = slot as usize;
@@ -638,8 +681,14 @@ pub(crate) fn point_get_with_sweeper(
                 {
                     unhinted_committed = true;
                 }
+                if let Some(max) = max_bytes_elsewhere
+                    && leaf.bytes_elsewhere(&schema, s, projection)? > max
+                {
+                    out = PointRead::TooLong;
+                    break;
+                }
                 let values = leaf.read_row(&schema, s, projection, &ovf_reader)?;
-                out = Some(Row { row_id, values });
+                out = PointRead::Row(Row { row_id, values });
                 break;
             }
         }

@@ -516,6 +516,11 @@ impl IndexRangeCursor {
         }
     }
 
+    /// Continue with `key`, which [`Self::next_keys`] has returned but the caller did not use.
+    pub(crate) fn resume_at(&mut self, key: Vec<u8>) {
+        self.next = Some(IndexScanPosition::At(key));
+    }
+
     /// The first key of the leaf that comes next, if none of it was read yet.
     pub(crate) fn leaf_start(&self) -> Option<&[u8]> {
         match &self.next {

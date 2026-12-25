@@ -684,17 +684,17 @@ impl<'a> SessionCatalog<'a> {
         }
         self.db.estimate_index_range(id, lower, upper)
     }
-    pub fn sample_table_rows(
+    pub fn sample_table(
         &self,
         id: TableId,
         max_leaves: usize,
-    ) -> Result<Vec<Vec<crate::types::Value>>> {
+    ) -> Result<crate::sql::opt::stats::TableSample> {
         if id.is_temp()
             && let Some(t) = self.temp
         {
-            return btree::sample_table_rows(&t.bp, t.table(id)?.as_ref(), max_leaves);
+            return btree::sample_table(&t.bp, t.table(id)?.as_ref(), max_leaves);
         }
-        self.db.sample_table_rows(id, max_leaves)
+        self.db.sample_table(id, max_leaves)
     }
     pub fn table_stats_epoch(&self, id: TableId) -> Result<(u32, u64)> {
         if id.is_temp()

@@ -1,6 +1,6 @@
 # Improvements for FRT: performance and security
 
-**Status:** FI-1 to FI-12 are implemented and were checked together on 2026-12-24 ([results](../plans/frt_improvements_results.md#15-f11--release-checks)). FI-11 does not reliably keep its target of 10 ms on a slow disk. FI-13 has a [specification](crates.md), and its code is open. [FI-14](#fi-14-long-values-count-toward-the-memory-limit) was added on 2026-12-25 and is open. The text about FI-1 to FI-13 describes the state before that, and notes in italics say where the result differs.
+**Status:** FI-1 to FI-12 are implemented and were checked together on 2026-12-24 ([results](../plans/frt_improvements_results.md#15-f11--release-checks)). FI-11 does not reliably keep its target of 10 ms on a slow disk. FI-13 has a [specification](crates.md), and its code is open. [FI-14](#fi-14-long-values-count-toward-the-memory-limit) was added and implemented on 2026-12-25 ([results](../plans/frt_improvements_results.md#17-fi-14--long-values-and-the-memory-limit)). The text about FI-1 to FI-13 describes the state before that, and notes in italics say where the result differs.
 **Based on:** commit `7017bb2`, its code and documentation, and measurements ([appendix A](#appendix-a-measurements)).
 
 The [FRT runtime](../../frt/specs/frt_design_v1.md) uses fdb inside a **store**: one process per database that runs the queries, live queries and changes of several apps. The apps may be hostile. A live query is a materialized view `REFRESH SYNC IN MEMORY`, which the store creates with the rights of the app.
@@ -176,6 +176,8 @@ The first gap has no fixed upper bound, because it grows with the length of the 
 **Trial.** In a temporary copy, the statistics used the length and the first four bytes of a long value instead of its contents. This saves the same memory, but values that begin alike count as equal, so the proposal is better. The index scan first read one row and then as many as fit on average. I did not run fdb's own tests with these changes, nor measure whether short rows get slower.
 
 **Done when** none of the queries above needs more than 32 MB with a limit of 16 MiB, also right after opening and with values of 4 MB. An index scan returns the same rows as a table scan, and queries on short rows do not get slower.
+
+*Implemented as proposed. All queries of the table stay below 13 MB, also with values of 4 MB. An index scan also looks at the length of a row before it reads it, so that it ends its batches where a table scan does. See the [results](../plans/frt_improvements_results.md#17-fi-14--long-values-and-the-memory-limit).*
 
 ## 3. Performance
 

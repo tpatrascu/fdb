@@ -412,11 +412,12 @@ Because older snapshots may still need to see a row's previous indexed values wh
 The SQL engine enforces exact MVCC semantics in two ways:
 1. **`IndexScanSource` -> `OwnedTransaction::next_owned_index_rows`** ([`src/db/mod.rs`](../src/db/mod.rs), [`src/exec/storage/scan.rs`](../src/exec/storage/scan.rs)):
    - `open_owned_index_scan` appends any unprojected indexed columns to `fetch_projection` strictly for recheck.
-   - For each candidate `(key_prefix || row_id)` returned by `IndexRangeCursor`, `next_owned_index_rows` calls `point_get_with_sweeper` under the transaction's `Snapshot` and checks:
+   - For each candidate `(key_prefix || row_id)` returned by `IndexRangeCursor`, `next_owned_index_rows` calls `point_get_within` under the transaction's `Snapshot` and checks:
      ```rust
      encode_row_key_prefix(&row.values, &scan.key_slots) == strip_row_id(&key)
      ```
    - Because each visible row has **at most one** visible version in a snapshot, its current visible indexed columns match **at most one** key prefix in the index. Stale entries (pointing to deleted rows or old versions with a different key prefix) are discarded immediately, and a range scan covering both old and new keys emits the row **at most once** without needing a `HashSet<RowId>`.
+   - The scan stops before a row whose long values no longer fit into the batch, and `IndexRangeCursor::resume_at` keeps the entries that are not used yet.
    - After truncating recheck-only columns, `IndexScanSource` still evaluates the full `filters` list vectorially on the resulting `ExecBatch`.
 2. **`IndexNestedLoopJoinOp`** ([`src/exec/storage/inlj.rs`](../src/exec/storage/inlj.rs)):
    - Probes via `txn.index_scan_range`, deduplicates candidate `RowId`s per outer row with a local `seen_rids: HashSet<RowId>`, fetches the visible right row via `txn.get_projected`, and evaluates `right_filters` plus `residual_on` (which `try_build_inlj` populates with **all** join equality predicates `eq_keys` specifically for MVCC key recheck).

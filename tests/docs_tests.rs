@@ -25,6 +25,14 @@ use std::path::{Path, PathBuf};
 /// Describe a removed design in prose instead (see the banner in `docs/IMPLEMENTATION_PLAN.md`).
 const FORBIDDEN_IDENTIFIERS: &[(&str, &str)] = &[
     (
+        "column_stats_from_sample",
+        "TableSample::column_stats, the sample keeps no rows",
+    ),
+    (
+        "sample_table_rows",
+        "btree::sample_table, which reads no overflow pages",
+    ),
+    (
         "full_view",
         "Error::ViewEvicted has `cause`, the view where it started, and `reason`",
     ),

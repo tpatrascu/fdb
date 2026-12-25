@@ -817,6 +817,74 @@ impl<'a> PaxLeafRef<'a> {
         }
     }
 
+    /// The value of a column at `slot` for statistics, without reading overflow pages. The number
+    /// of its first page stands for a value on these. It is unlike all values of the column and
+    /// those of other rows, so a long value that repeats counts as several.
+    pub(crate) fn sample_value<'s>(
+        &self,
+        schema: &'s TableSchema,
+        col_idx: usize,
+        slot: usize,
+    ) -> Result<Cow<'s, Value>> {
+        let long = |page: PageId| Ok(Cow::Owned(Value::UInt64(page.0.into())));
+        let col = &schema.columns[col_idx];
+        if col_idx >= self.num_columns() {
+            // The rows from before `ADD COLUMN` share the default. One number stands for it in all of
+            // them if it is as long as the values on overflow pages.
+            return match &col.default {
+                Some(default) if varlen_bytes(default) > overflow_threshold(self.buf.len()) => {
+                    long(PageId::NONE)
+                }
+                Some(default) => Ok(Cow::Borrowed(default)),
+                None => Ok(Cow::Owned(Value::Null)),
+            };
+        }
+        if col.data_type.is_varlen() && !self.is_null(col_idx, slot) {
+            let stored = self.try_var_slots(col_idx)?[slot];
+            if stored.kind() == VarKind::Overflow {
+                return long(stored.overflow_page());
+            }
+        }
+        self.read_value(schema, col_idx, slot, &NoOverflowReader)
+            .map(Cow::Owned)
+    }
+
+    /// Bytes that those projected values at `slot` need that are not in this leaf: values on overflow
+    /// pages, and defaults of columns added later. Reads only the lengths.
+    pub(crate) fn bytes_elsewhere(
+        &self,
+        schema: &TableSchema,
+        slot: usize,
+        projection: Option<&[usize]>,
+    ) -> Result<usize> {
+        if self.overflow_ref_count() == 0 && self.num_columns() >= schema.columns.len() {
+            return Ok(0);
+        }
+        let column = |c: usize| {
+            let col = &schema.columns[c];
+            if !col.data_type.is_varlen() {
+                return Ok(0);
+            }
+            if c >= self.num_columns() {
+                let len = col.default.as_ref().map_or(0, varlen_bytes);
+                return Ok(arrow_payload_bytes(col.data_type, len));
+            }
+            if self.is_null(c, slot) {
+                return Ok(0);
+            }
+            let stored = self.try_var_slots(c)?[slot];
+            Ok(match stored.kind() {
+                VarKind::Overflow => arrow_payload_bytes(col.data_type, stored.len()),
+                VarKind::Inline | VarKind::Heap => 0,
+            })
+        };
+        let add = |sum: usize, bytes: Result<usize>| Ok(sum.saturating_add(bytes?));
+        match projection {
+            Some(columns) => columns.iter().map(|&c| column(c)).try_fold(0, add),
+            None => (0..schema.columns.len()).map(column).try_fold(0, add),
+        }
+    }
+
     /// Project this PAX leaf page **zero-copy** into an Apache Arrow `RecordBatch` of length
     /// `slot_capacity` backed directly by `page_buf`.
     ///
@@ -1112,13 +1180,8 @@ impl<'a> PaxLeafRef<'a> {
             for &c in &var_cols {
                 if !self.is_null(c, slot) {
                     let len = self.var_slots(c)[slot].len();
-                    if schema.columns[c].data_type.is_list() {
-                        // Sparse fixed-width lists can expand from one validity bit to
-                        // eight data bytes plus validity per element in Arrow.
-                        row_bytes = row_bytes.saturating_add(len.saturating_mul(65));
-                    } else if len > 12 {
-                        row_bytes = row_bytes.saturating_add(len);
-                    }
+                    let payload = arrow_payload_bytes(schema.columns[c].data_type, len);
+                    row_bytes = row_bytes.saturating_add(payload);
                 }
             }
             if count > 0 && acc.saturating_add(row_bytes) > max_bytes {
@@ -2170,14 +2233,32 @@ fn fitting_layout(
     Ok(fits(&tight).then_some(tight))
 }
 
-/// Bytes that `value` takes in the heap of a leaf, besides its slot.
-fn value_heap_bytes(value: &Value, page_size: usize) -> usize {
-    let len = match value {
+/// The most bytes that a stored value of `len` bytes takes in Arrow, besides its view.
+fn arrow_payload_bytes(data_type: DataType, len: usize) -> usize {
+    if data_type.is_list() {
+        // Sparse fixed-width lists can expand from one validity bit to
+        // eight data bytes plus validity per element in Arrow.
+        len.saturating_mul(65)
+    } else if len > INLINE_MAX_LEN {
+        len
+    } else {
+        0
+    }
+}
+
+/// Stored length of a value of variable length, `0` for all others.
+fn varlen_bytes(value: &Value) -> usize {
+    match value {
         Value::VarChar(s) => s.len(),
         Value::VarBytes(b) => b.len(),
         Value::List { values, .. } => super::list::packed_len(values),
         _ => 0,
-    };
+    }
+}
+
+/// Bytes that `value` takes in the heap of a leaf, besides its slot.
+fn value_heap_bytes(value: &Value, page_size: usize) -> usize {
+    let len = varlen_bytes(value);
     if len > INLINE_MAX_LEN && len <= overflow_threshold(page_size) {
         len
     } else {

@@ -1096,15 +1096,15 @@ impl Database {
         estimate_range_entries(&self.bp, &index, lower, upper)
     }
 
-    /// Sample rows of a table for column statistics. See [`crate::btree::sample_table_rows`].
-    pub(crate) fn sample_table_rows(
+    /// Sample a table for column statistics. See [`crate::btree::sample_table`].
+    pub(crate) fn sample_table(
         &self,
         table_id: TableId,
         max_leaves: usize,
-    ) -> Result<Vec<Vec<Value>>> {
+    ) -> Result<crate::sql::opt::stats::TableSample> {
         let _checkpoint = self.checkpoint_gate.read().unwrap();
         let handle = self.get_table_handle(table_id)?;
-        crate::btree::sample_table_rows(&self.bp, &handle, max_leaves)
+        crate::btree::sample_table(&self.bp, &handle, max_leaves)
     }
 
     /// `(schema version, structure epoch)` of a table: column statistics sampled under an
@@ -1393,9 +1393,9 @@ use view_drop::{CatalogChange, CatalogWriter, ViewDropper};
 use view_ttl::ViewTtlSweeper;
 pub use view_ttl::{ViewTtl, ViewTtlStats};
 mod txn;
-pub(crate) use txn::OwnedIndexScan;
 pub(crate) use txn::TxnOps;
 use txn::TxnState;
+pub(crate) use txn::{IndexBatchBudget, OwnedIndexScan};
 pub use txn::{OwnedTransaction, Transaction};
 mod checkpoint;
 mod index_build;
