@@ -3,9 +3,12 @@
 //! Zero `tokio` or async runtime: pipelines run inline on the caller's thread when single-threaded
 //! or single-morsel, and fan out across the database's [`ExecThreadPool`] when multiple morsels exist.
 
+mod access;
 pub mod agg;
 pub mod join;
 mod keyed_state;
+#[cfg(test)]
+pub(crate) mod memory_tables;
 pub mod multiway_join;
 pub mod plan;
 pub mod pool;
@@ -23,7 +26,6 @@ use std::any::Any;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 
-use crate::db::{Database, OwnedTransaction};
 use crate::error::{Error, Result};
 use crate::exec::batch::ExecBatch;
 use crate::exec::spill::{MemoryManager, MemoryReservation, OpContext, SpillManager};
@@ -33,11 +35,13 @@ use crate::exec::{
 use crate::sql::settings::SessionExecSettings;
 use crate::types::Value;
 
+pub use crate::exec::storage::{IndexNestedLoopJoinOp, IndexScanSource, PaxMorselSource};
+pub use access::{ExecResources, IndexJoin, IndexScan, TableAccess, TableScan};
 pub use agg::{DistinctSink, HashAggregateSink, VecAggSpec};
 pub use join::{
-    BandBounds, HashJoinBuildSink, HashJoinProbeOp, HashJoinState, IndexNestedLoopJoinOp,
-    NestedLoopJoinBuildSink, NestedLoopJoinProbeOp, NestedLoopJoinState, TemporalJoinBuildSink,
-    TemporalJoinMode, TemporalJoinProbeOp, TemporalJoinState,
+    BandBounds, HashJoinBuildSink, HashJoinProbeOp, HashJoinState, NestedLoopJoinBuildSink,
+    NestedLoopJoinProbeOp, NestedLoopJoinState, TemporalJoinBuildSink, TemporalJoinMode,
+    TemporalJoinProbeOp, TemporalJoinState,
 };
 pub use plan::{
     OpDesc, PipelinePlan, PipelineStageDesc, RecursiveLookupTarget, SinkDesc, SourceDesc,
@@ -48,9 +52,7 @@ pub use recursive::{
     DEFAULT_MAX_RECURSION_ROUNDS, DEFAULT_RECURSIVE_LAZY_BUILD_THRESHOLD, MultiRowIndexSpec,
     RecMemberDriverDesc, RecursiveGroupDriverDesc, StepExternalSpool, StepVariantDesc,
 };
-pub use scan::{
-    ConcatSource, EmptySource, IndexScanSource, PaxMorselSource, SpineScanSource, ValuesSource,
-};
+pub use scan::{ConcatSource, EmptySource, SpineScanSource, ValuesSource};
 pub use scheduler::{Pipeline, PipelineBatchIter, execute_pipeline, execute_pipelines};
 pub use sort::{SortKeySpec, SortSink, TopKSink};
 pub use spool::{
@@ -61,8 +63,7 @@ pub use window::{VecWindowFunc, WindowSink};
 
 /// Shared read-only execution context borrowed by all pipeline workers inside a query invocation.
 pub struct ExecContext<'a> {
-    db: Option<&'a Database>,
-    txn: Option<&'a OwnedTransaction>,
+    tables: Option<&'a dyn TableAccess>,
     pub params: &'a [Value],
     pub config: &'a ExecutionConfig,
     pub stats: &'a AtomicExecutionStats,
@@ -79,23 +80,25 @@ pub struct ExecContext<'a> {
 }
 
 impl<'a> ExecContext<'a> {
-    /// Construct a full database execution context backed by an active MVCC transaction snapshot.
+    /// The context of a query over `tables`. In `fdb`, these are its database and its transaction.
     pub fn new(
-        db: &'a Database,
-        txn: &'a OwnedTransaction,
+        resources: &impl ExecResources,
+        tables: &'a dyn TableAccess,
         params: &'a [Value],
         config: &'a ExecutionConfig,
         stats: &'a AtomicExecutionStats,
         cancelled: &'a AtomicBool,
     ) -> Self {
-        let query_id = db.spill_manager().alloc_query_id();
-        Self::new_with_query_id(db, txn, params, config, stats, cancelled, query_id)
+        let query_id = resources.spill_manager().alloc_query_id();
+        Self::new_with_query_id(
+            resources, tables, params, config, stats, cancelled, query_id,
+        )
     }
 
     /// Rebuild the context for a query whose ID was allocated by an earlier execution phase.
     pub(crate) fn new_with_query_id(
-        db: &'a Database,
-        txn: &'a OwnedTransaction,
+        resources: &impl ExecResources,
+        tables: &'a dyn TableAccess,
         params: &'a [Value],
         config: &'a ExecutionConfig,
         stats: &'a AtomicExecutionStats,
@@ -103,14 +106,14 @@ impl<'a> ExecContext<'a> {
         query_id: u64,
     ) -> Self {
         Self::new_with_session(
-            db,
-            txn,
+            resources,
+            tables,
             params,
             config,
             stats,
             cancelled,
             query_id,
-            Arc::clone(db.memory_manager()),
+            Arc::clone(resources.memory_manager()),
             SessionExecSettings::from_config(config),
         )
     }
@@ -118,8 +121,8 @@ impl<'a> ExecContext<'a> {
     /// Rebuild the context with explicit session memory manager and execution-time settings.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new_with_session(
-        db: &'a Database,
-        txn: &'a OwnedTransaction,
+        resources: &impl ExecResources,
+        tables: &'a dyn TableAccess,
         params: &'a [Value],
         config: &'a ExecutionConfig,
         stats: &'a AtomicExecutionStats,
@@ -128,11 +131,10 @@ impl<'a> ExecContext<'a> {
         memory: Arc<MemoryManager>,
         session_settings: SessionExecSettings,
     ) -> Self {
-        let spill = Arc::clone(db.spill_manager());
-        let pool = Arc::clone(db.exec_pool());
+        let spill = Arc::clone(resources.spill_manager());
+        let pool = Arc::clone(resources.exec_pool());
         Self {
-            db: Some(db),
-            txn: Some(txn),
+            tables: Some(tables),
             params,
             config,
             stats,
@@ -161,8 +163,7 @@ impl<'a> ExecContext<'a> {
     ) -> Self {
         let query_id = spill.alloc_query_id();
         Self {
-            db: None,
-            txn: None,
+            tables: None,
             params: &[],
             config,
             stats,
@@ -178,7 +179,7 @@ impl<'a> ExecContext<'a> {
         }
     }
 
-    /// Construct a lightweight context without a database handle (for pure in-memory operator tests).
+    /// Construct a lightweight context without tables (for pure in-memory operator tests).
     #[cfg(test)]
     pub(crate) fn for_test(
         params: &'a [Value],
@@ -190,8 +191,7 @@ impl<'a> ExecContext<'a> {
         let spill = Arc::new(SpillManager::ephemeral());
         let query_id = spill.alloc_query_id();
         Self {
-            db: None,
-            txn: None,
+            tables: None,
             params,
             config,
             stats,
@@ -219,8 +219,7 @@ impl<'a> ExecContext<'a> {
     ) -> Self {
         let query_id = spill.alloc_query_id();
         Self {
-            db: None,
-            txn: None,
+            tables: None,
             params,
             config,
             stats,
@@ -291,18 +290,11 @@ impl<'a> ExecContext<'a> {
             .reserve(label, Some(Arc::clone(self.stats.query_memory_account())))
     }
 
+    /// The tables of the statement. An operator that is used on its own has none.
     #[inline]
-    pub fn db(&self) -> Result<&'a Database> {
-        self.db.ok_or_else(|| {
-            Error::SqlExec("execution context has no database handle attached".into())
-        })
-    }
-
-    #[inline]
-    pub fn txn(&self) -> Result<&'a OwnedTransaction> {
-        self.txn.ok_or_else(|| {
-            Error::SqlExec("execution context has no active transaction attached".into())
-        })
+    pub fn tables(&self) -> Result<&'a dyn TableAccess> {
+        self.tables
+            .ok_or_else(|| Error::SqlExec("execution context has no tables attached".into()))
     }
 
     #[inline]
@@ -739,7 +731,7 @@ mod tests {
     use crate::exec::pipeline::spool::{NegateOp, ResultBuffer, ResultSink};
 
     #[test]
-    fn exec_context_for_test_guards_db_txn_and_clamps_config() {
+    fn exec_context_for_test_has_no_tables_and_clamps_config() {
         let zero_cfg = ExecutionConfig {
             worker_threads: 0,
             target_batch_size: 0,
@@ -749,8 +741,7 @@ mod tests {
         let cancelled = AtomicBool::new(false);
         let ctx = ExecContext::for_test(&[], &zero_cfg, &stats, &cancelled);
 
-        assert!(matches!(ctx.db(), Err(Error::SqlExec(_))));
-        assert!(matches!(ctx.txn(), Err(Error::SqlExec(_))));
+        assert!(matches!(ctx.tables(), Err(Error::SqlExec(_))));
         assert_eq!(ctx.worker_threads(), 1);
         assert_eq!(ctx.target_batch_size(), 1);
         assert!(!ctx.is_cancelled());

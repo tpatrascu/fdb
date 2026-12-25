@@ -489,23 +489,16 @@ pub(crate) fn index_probe_round(
 /// statistics, at least 1; without statistics it is 1, so the rule compares frontier rows
 /// with `θ · |E|`. An unavailable row count counts as zero, which hashes.
 fn estimate_inner(tables: &[AdaptiveInnerTable], ctx: &ExecContext<'_>) -> InnerEstimate {
-    use crate::sql::opt::stats::TableStatsProvider;
-    let catalog = match ctx.txn() {
-        Ok(txn) => txn.catalog(),
-        Err(_) => match ctx.db() {
-            Ok(db) => crate::sql::temp_store::SessionCatalog::permanent(db),
-            Err(_) => {
-                return InnerEstimate {
-                    rows: 0.0,
-                    rows_per_probe: 1.0,
-                };
-            }
-        },
+    let Ok(tables_read) = ctx.tables() else {
+        return InnerEstimate {
+            rows: 0.0,
+            rows_per_probe: 1.0,
+        };
     };
     let mut rows = 0.0;
     let mut rows_per_probe = 0.0;
     for t in tables {
-        let Some(stats) = catalog.table_stats(t.table_id) else {
+        let Some(stats) = tables_read.table_stats(t.table_id) else {
             continue;
         };
         rows += stats.est_rows;

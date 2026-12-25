@@ -652,7 +652,7 @@ impl<'a, 'c> JoinStreamEvaluator<'a, 'c> {
 /// Per-chunk byte budget for join outputs (`F-014`): bounded by both `target_batch_bytes` and
 /// a quarter of the hard memory cap.
 #[inline]
-pub(super) fn join_byte_budget(ctx: &ExecContext<'_>) -> usize {
+pub(crate) fn join_byte_budget(ctx: &ExecContext<'_>) -> usize {
     ctx.op_context().chunk_budget_bytes(4)
 }
 
@@ -718,7 +718,7 @@ fn for_each_left_slice(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn emit_left_unmatched_chunks(
+pub(crate) fn emit_left_unmatched_chunks(
     left_batch: &ExecBatch,
     n_left_u32: u32,
     matched: &[bool],
@@ -735,7 +735,7 @@ pub(super) fn emit_left_unmatched_chunks(
     })
 }
 
-pub(super) fn emit_semi_anti_chunks(
+pub(crate) fn emit_semi_anti_chunks(
     left_batch: &ExecBatch,
     n_left_u32: u32,
     matched: &[bool],
@@ -752,7 +752,7 @@ pub(super) fn emit_semi_anti_chunks(
     })
 }
 
-pub(super) fn emit_single_chunks(
+pub(crate) fn emit_single_chunks(
     left_batch: &ExecBatch,
     right_batch: &ExecBatch,
     first_match: &[Option<u32>],
@@ -789,7 +789,7 @@ fn build_mark_batch(
     finalize_derived_join_batch(out, &[&left_slice], ctx, "join_mark_output")
 }
 
-pub(super) fn emit_mark_exists_chunks(
+pub(crate) fn emit_mark_exists_chunks(
     left_batch: &ExecBatch,
     matched: &[bool],
     output_schema: &SchemaRef,

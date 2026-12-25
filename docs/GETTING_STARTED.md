@@ -260,7 +260,7 @@ Notice three details:
 1. Declaring `order_id INT PRIMARY KEY` automatically created the unique primary-key B+ tree index
    `orders_pkey` ([executor.rs](../src/sql/executor.rs)).
 2. Before `idx_orders_customer` existed, filtering on `customer = 'alice'` used `PaxMorselSource`
-   ([scan.rs](../src/exec/pipeline/scan.rs)), which scans PAX leaves in morsels with vectorized
+   ([scan.rs](../src/exec/storage/scan.rs)), which scans PAX leaves in morsels with vectorized
    predicate pushdown.
 3. After `CREATE INDEX idx_orders_customer ON orders (customer)`, `CREATE INDEX` backfilled the
    five existing rows into the secondary B+ tree and access-path extraction

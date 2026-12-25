@@ -13,6 +13,7 @@ pub(crate) mod profile;
 pub(crate) mod selection;
 pub mod spill;
 pub(crate) mod stop;
+pub(crate) mod storage;
 pub mod telemetry;
 pub mod vec_expr;
 pub mod xxh3;

@@ -21,11 +21,12 @@ fn typed_slot_checks_equality_when_hash_buckets_collide() {
 use std::sync::atomic::AtomicBool;
 
 use super::*;
-use crate::exec::batch::arrow_schema_from_types;
+use crate::exec::batch::{arrow_schema_from_types, rows_to_record_batch};
 use crate::exec::pipeline::spool::{ResultBuffer, ResultSink, SpoolSource};
-use crate::exec::pipeline::{Pipeline, execute_pipelines};
+use crate::exec::pipeline::{IndexNestedLoopJoinOp, Pipeline, execute_pipelines};
 use crate::exec::{AtomicExecutionStats, ExecutionConfig};
 use crate::sql::expr::{BinaryOp, BoundExpr};
+use crate::types::{IndexId, TableId};
 
 #[test]
 fn grace_skew_splits_decoded_block_under_competing_memory() {

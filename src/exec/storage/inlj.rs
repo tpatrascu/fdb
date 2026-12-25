@@ -1,4 +1,28 @@
-use super::*;
+//! The join that looks up the rows of its right side through an index.
+
+use std::collections::HashSet;
+use std::sync::Arc;
+
+use arrow_array::{RecordBatch, UInt32Array};
+use arrow_schema::SchemaRef;
+use arrow_select::take;
+
+use super::scan::coerce_index_eq_value;
+use crate::error::{Error, Result};
+use crate::exec::batch::{
+    BatchRowSizer, ExecBatch, compact_sparse_byte_view_record_batch, rows_to_record_batch,
+    zero_col_record_batch,
+};
+use crate::exec::pipeline::join::{
+    build_combined_batch, build_combined_batch_raw, checked_row_count_u32, concat_record_batches,
+    emit_left_unmatched_chunks, emit_mark_exists_chunks, emit_semi_anti_chunks, emit_single_chunks,
+    join_byte_budget,
+};
+use crate::exec::pipeline::{ExecContext, VectorizedOp};
+use crate::exec::vec_expr::VecExpr;
+use crate::index::key::encode_scan_bounds;
+use crate::sql::binder::JoinKind;
+use crate::types::{DataType, IndexId, RowId, TableId, Value};
 
 /// Streaming vectorized operator probing a right-side secondary B+ tree index per outer row.
 pub struct IndexNestedLoopJoinOp {
@@ -469,7 +493,7 @@ impl VectorizedOp for IndexNestedLoopJoinOp {
             return Ok(true);
         }
         checked_row_count_u32(n_left, "index nested loop join probe")?;
-        let txn = ctx.txn()?;
+        let txn = super::transaction(ctx)?;
         let chunk_size = ctx.target_batch_size().max(1);
         let fast_short_circuit = self.can_short_circuit_first_live_row();
         let byte_budget = join_byte_budget(ctx);
@@ -604,6 +628,14 @@ impl VectorizedOp for IndexNestedLoopJoinOp {
     }
 }
 
-// =========================================================================
-// Columnar RecordBatch Gathering Helpers
-// =========================================================================
+/// Estimated output bytes of one compact index-probe row (fixed slot plus string payload).
+fn compact_row_bytes(values: &[Value]) -> usize {
+    values.iter().fold(0usize, |total, value| {
+        let heap = match value {
+            Value::VarChar(s) => s.len(),
+            Value::VarBytes(b) => b.len(),
+            _ => 0,
+        };
+        total.saturating_add(16).saturating_add(heap)
+    })
+}

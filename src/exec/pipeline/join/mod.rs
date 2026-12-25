@@ -2,9 +2,9 @@
 //! `Cross`, `Single`, `Mark { is_in }`, `Asof`):
 //! - `HashJoinBuildSink` + `HashJoinProbeOp` (flat-chain hash table, canonical numeric & `null_safe` keys)
 //! - `NestedLoopJoinBuildSink` + `NestedLoopJoinProbeOp` (tiled vectorized non-equi / cross joins)
-//! - `IndexNestedLoopJoinOp` (streaming secondary-index probe fast path)
+//!
+//! The join that probes an index is in [`TableAccess::index_join`](super::TableAccess::index_join).
 
-use std::collections::HashSet;
 use std::hash::BuildHasher;
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
@@ -22,12 +22,11 @@ use arrow_select::{concat, take};
 use crate::error::{Error, Result};
 use crate::exec::batch::{
     BatchRowSizer, ExecBatch, PrepareStage, StagedBatch, compact_sparse_byte_view_record_batch,
-    rows_to_record_batch, uncovered_batch_bytes, zero_col_record_batch,
+    uncovered_batch_bytes, zero_col_record_batch,
 };
 use crate::exec::group_index::{FixedKey, KeyHash};
 use crate::exec::keys::{JoinKeys, direct_fixed};
 use crate::exec::pipeline::pressure::read_block_with_relief;
-use crate::exec::pipeline::scan::coerce_index_eq_value;
 use crate::exec::pipeline::sort::{cloned_value_heap_bytes, owned_column_bytes};
 use crate::exec::pipeline::spool::SequentialSpillRuns;
 use crate::exec::pipeline::{ExecContext, FlushStatus, PipelineSink, VectorizedOp};
@@ -42,10 +41,9 @@ use crate::exec::spill::{
     record_batch_memory_bytes,
 };
 use crate::exec::vec_expr::{ColumnarValue, VecExpr};
-use crate::index::key::encode_scan_bounds;
 use crate::sql::binder::JoinKind;
 
-use crate::types::{DataType, IndexId, RowId, TableId, Value};
+use crate::types::{DataType, Value};
 
 const EMPTY_SLOT: u32 = u32::MAX;
 const MAX_GRACE_DEPTH: u32 = 4;
@@ -136,18 +134,6 @@ fn grace_workspace_refusal(bytes: usize, ctx: &ExecContext<'_>) -> Error {
         requested: mem.used_bytes().saturating_add(bytes),
         limit: mem.limit_bytes(),
     }
-}
-
-/// Estimated output bytes of one compact index-probe row (fixed slot plus string payload).
-fn compact_row_bytes(values: &[Value]) -> usize {
-    values.iter().fold(0usize, |total, value| {
-        let heap = match value {
-            Value::VarChar(s) => s.len(),
-            Value::VarBytes(b) => b.len(),
-            _ => 0,
-        };
-        total.saturating_add(16).saturating_add(heap)
-    })
 }
 
 pub(crate) fn concat_record_batches(
@@ -274,7 +260,7 @@ fn finalize_derived_join_batch(
 
 /// Gather `left[left_indices] ++ right[right_indices]` into a temporary, non-escaping batch
 /// (residual evaluation only).
-fn build_combined_batch_raw(
+pub(crate) fn build_combined_batch_raw(
     left_batch: &RecordBatch,
     right_batch: &RecordBatch,
     left_indices: &[u32],
@@ -324,7 +310,7 @@ fn build_combined_batch_raw(
 }
 
 /// Escaping `Inner` / `Cross` / `Left` output keeping both sides' owners (`F-003`).
-fn build_combined_batch(
+pub(crate) fn build_combined_batch(
     left_batch: &ExecBatch,
     right_batch: &ExecBatch,
     left_indices: &[u32],
@@ -504,9 +490,11 @@ mod evaluator;
 mod keyed;
 pub(super) mod sip;
 use evaluator::*;
+pub(crate) use evaluator::{
+    emit_left_unmatched_chunks, emit_mark_exists_chunks, emit_semi_anti_chunks, emit_single_chunks,
+    join_byte_budget,
+};
 pub(super) use keyed::{KeyedLookup, KeyedLookupBacking};
-mod inlj;
-pub use inlj::*;
 pub mod temporal;
 pub use temporal::*;
 #[cfg(test)]

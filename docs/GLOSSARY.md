@@ -179,7 +179,7 @@ A named sequence of numbered Z-set deltas. The number of the last applied batch 
 
 ### Index Nested-Loop Join (INLJ)
 Streaming join operator (`IndexNestedLoopJoinOp`) selected when a join can probe a secondary B+ tree index on the inner table using keys from each outer `ExecBatch`. Unlike `HashJoin`, INLJ requires no build-side pipeline breaker and streams matching inner rows via secondary-index lookups followed by MVCC snapshot recheck and residual predicate evaluation.
-- **Code:** [src/exec/pipeline/join/mod.rs](../src/exec/pipeline/join/mod.rs) (`IndexNestedLoopJoinOp`), [src/sql/planner.rs](../src/sql/planner.rs)
+- **Code:** [src/exec/storage/inlj.rs](../src/exec/storage/inlj.rs) (`IndexNestedLoopJoinOp`), [src/sql/planner.rs](../src/sql/planner.rs)
 - **Docs:** [INDEXES.md](INDEXES.md), [EXECUTION.md](EXECUTION.md), [SQL_INTERNALS.md](SQL_INTERNALS.md)
 
 ---
@@ -232,7 +232,7 @@ Bootstrap page at `PageId::META` (`PageId(0)`) storing file identity (`FILE_MAGI
 
 ### Morsel (`TableMorselPlan`)
 Disjoint, contiguous half-open `Range<RowId>` work partition scheduled across worker threads in `fdb`'s morsel-driven push pipelines. `TableMorselPlan` partitions a table's `RowId` range using internal B+ tree separator keys (also returning lightweight `est_leaf_count`, `est_row_count`, and `tree_height` estimates without leaf I/O for trees of height $\ge 2$), allowing `PaxMorselSource` and the pipeline scheduler to fan out across `ExecThreadPool` workers with no async runtime.
-- **Code:** [src/btree/mod.rs](../src/btree/mod.rs) (`TableMorselPlan`), [src/exec/pipeline/scan.rs](../src/exec/pipeline/scan.rs) (`PaxMorselSource`), [src/exec/pipeline/scheduler/mod.rs](../src/exec/pipeline/scheduler/mod.rs)
+- **Code:** [src/btree/mod.rs](../src/btree/mod.rs) (`TableMorselPlan`), [src/exec/storage/scan.rs](../src/exec/storage/scan.rs) (`PaxMorselSource`), [src/exec/pipeline/scheduler/mod.rs](../src/exec/pipeline/scheduler/mod.rs)
 - **Docs:** [EXECUTION.md](EXECUTION.md), [ARCHITECTURE.md](ARCHITECTURE.md)
 
 ### MVCC (Multi-Version Concurrency Control)

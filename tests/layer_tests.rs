@@ -27,6 +27,7 @@ const MOVES: &[&str] = &[
     "exec/join_core.rs",
     "exec/keys.rs",
     "exec/mod.rs",
+    "exec/pipeline/access.rs",
     "exec/pipeline/agg/",
     "exec/pipeline/join/build.rs",
     "exec/pipeline/join/evaluator.rs",
@@ -42,6 +43,7 @@ const MOVES: &[&str] = &[
     "exec/pipeline/join/temporal.rs",
     "exec/pipeline/join/tests.rs",
     "exec/pipeline/keyed_state.rs",
+    "exec/pipeline/memory_tables.rs",
     "exec/pipeline/mod.rs",
     "exec/pipeline/multiway_join.rs",
     "exec/pipeline/plan.rs",
@@ -88,8 +90,8 @@ const STAYS: &[&str] = &[
     "dbsp/usage.rs",
     "dbsp/view.rs",
     "exec/cursor.rs",
-    "exec/pipeline/join/inlj.rs",
     "exec/profile.rs",
+    "exec/storage/",
     "index/mod.rs",
     "ingest/",
     "lib.rs",
@@ -111,17 +113,7 @@ const STAYS: &[&str] = &[
 
 /// `file: names` that the file uses although they stay.
 const USES: &[(&str, &str)] = &[
-    ("exec/pipeline/mod.rs", "Database OwnedTransaction"),
-    (
-        "exec/pipeline/plan.rs",
-        "IndexNestedLoopJoinOp SessionCatalog",
-    ),
     ("exec/pipeline/pool.rs", "Reserve"),
-    ("exec/pipeline/recursive.rs", "SessionCatalog"),
-    (
-        "exec/pipeline/scan.rs",
-        "LeafFilter OwnedIndexScan OwnedPaxCursor prepared_view",
-    ),
     ("exec/spill/manager.rs", "DiskUsage"),
     ("exec/spill/memory.rs", "AllocScope thread_alloc_count"),
     ("exec/spill/run_file/fd_pool.rs", "DiskUsage Growth Kind"),
@@ -145,7 +137,6 @@ const TEST_USES: &[(&str, &str)] = &[
         "exec/pipeline/recursive.rs",
         "Database DbConfig SqlResult SqlSession",
     ),
-    ("exec/pipeline/scan.rs", "Database DbConfig"),
     ("exec/pipeline/sort/tests.rs", "AllocScope"),
     ("exec/spill/spine/tests.rs", "AllocScope"),
     (
@@ -176,7 +167,6 @@ const PROBED: &[&str] = &[
     "exec/pipeline/join/temporal.rs",
     "exec/pipeline/plan.rs",
     "exec/pipeline/recursive.rs",
-    "exec/pipeline/scan.rs",
     "exec/pipeline/scheduler/mod.rs",
     "exec/pipeline/sort/tests.rs",
     "exec/pipeline/spool.rs",
@@ -201,11 +191,13 @@ const PROBED: &[&str] = &[
 const JOINTS: &[(&str, &str)] = &[
     (
         "exec/mod.rs",
-        "PaxRangeCursor mod::cursor mod::profile scan_arrow_batches \
+        "PaxRangeCursor mod::cursor mod::profile mod::storage scan_arrow_batches \
          scan_arrow_batches_streaming",
     ),
-    ("exec/pipeline/join/mod.rs", "inlj::* mod::inlj"),
-    ("exec/pipeline/mod.rs", "IndexNestedLoopJoinOp"),
+    (
+        "exec/pipeline/mod.rs",
+        "IndexNestedLoopJoinOp IndexScanSource PaxMorselSource",
+    ),
     ("sql/binder/mod.rs", "statement::*"),
     ("sql/opt/stats.rs", "CatalogStats"),
     ("sql/planner.rs", "statement_plan::*"),
@@ -512,7 +504,7 @@ impl Tree {
             return;
         };
         let mut targets = BTreeSet::new();
-        self.resolve_name(module, first, seen, &mut targets);
+        self.resolve_name(module, first, more, seen, &mut targets);
         for target in targets {
             match target {
                 Target::Module(m) if !more.is_empty() => {
@@ -524,14 +516,19 @@ impl Tree {
         }
     }
 
+    /// `more` is what follows the name. The search ends where the same path is looked up in the same
+    /// module again. The name alone does not say that: `crate::a::b::X` can be an export of
+    /// `crate::a::c::X`, and then `a` is needed twice.
     fn resolve_name(
         &self,
         module: usize,
         name: &str,
+        more: &[String],
         seen: &mut BTreeSet<(usize, String)>,
         found: &mut BTreeSet<Target>,
     ) {
-        if !seen.insert((module, name.to_string())) {
+        let path = [&[name.to_string()], more].concat().join("::");
+        if !seen.insert((module, path)) {
             return;
         }
         let m = &self.modules[module];
@@ -553,7 +550,7 @@ impl Tree {
             self.resolve_path(module, glob, &mut seen.clone(), &mut from);
             for target in from {
                 if let Target::Module(from) = target {
-                    self.resolve_name(from, name, seen, found);
+                    self.resolve_name(from, name, more, seen, found);
                 }
             }
         }
@@ -963,6 +960,16 @@ fn a_dependency_is_found_however_it_is_written() {
             "{text}: {uses:?}"
         );
     }
+    // An export that begins with the same module as the path that leads to it.
+    let found = check(&[
+        LIB,
+        STORE,
+        PAGE,
+        ("query/mod.rs", "mod a; mod b; mod page;"),
+        ("query/a.rs", "use crate::query::b::Page;"),
+        ("query/b.rs", "pub use crate::query::page::Page;"),
+    ]);
+    assert_eq!(names(&found.uses), ["query/a.rs Page"]);
     for text in [
         "// use crate::store::Db;\n/* crate::Db /* nested */ crate::Db */",
         r##"const A: &str = "crate::Db \" crate::Db"; const B: &str = r#"crate::Db " crate::Db"#;"##,

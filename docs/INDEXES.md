@@ -410,7 +410,7 @@ Because older snapshots may still need to see a row's previous indexed values wh
 ### 4.2 Candidate recheck and deduplication on reads
 
 The SQL engine enforces exact MVCC semantics in two ways:
-1. **`IndexScanSource` -> `OwnedTransaction::next_owned_index_rows`** ([`src/db/mod.rs`](../src/db/mod.rs), [`src/exec/pipeline/scan.rs`](../src/exec/pipeline/scan.rs)):
+1. **`IndexScanSource` -> `OwnedTransaction::next_owned_index_rows`** ([`src/db/mod.rs`](../src/db/mod.rs), [`src/exec/storage/scan.rs`](../src/exec/storage/scan.rs)):
    - `open_owned_index_scan` appends any unprojected indexed columns to `fetch_projection` strictly for recheck.
    - For each candidate `(key_prefix || row_id)` returned by `IndexRangeCursor`, `next_owned_index_rows` calls `point_get_with_sweeper` under the transaction's `Snapshot` and checks:
      ```rust
@@ -418,7 +418,7 @@ The SQL engine enforces exact MVCC semantics in two ways:
      ```
    - Because each visible row has **at most one** visible version in a snapshot, its current visible indexed columns match **at most one** key prefix in the index. Stale entries (pointing to deleted rows or old versions with a different key prefix) are discarded immediately, and a range scan covering both old and new keys emits the row **at most once** without needing a `HashSet<RowId>`.
    - After truncating recheck-only columns, `IndexScanSource` still evaluates the full `filters` list vectorially on the resulting `ExecBatch`.
-2. **`IndexNestedLoopJoinOp`** ([`src/exec/pipeline/join/mod.rs`](../src/exec/pipeline/join/mod.rs)):
+2. **`IndexNestedLoopJoinOp`** ([`src/exec/storage/inlj.rs`](../src/exec/storage/inlj.rs)):
    - Probes via `txn.index_scan_range`, deduplicates candidate `RowId`s per outer row with a local `seen_rids: HashSet<RowId>`, fetches the visible right row via `txn.get_projected`, and evaluates `right_filters` plus `residual_on` (which `try_build_inlj` populates with **all** join equality predicates `eq_keys` specifically for MVCC key recheck).
 
 ### 4.3 Rollback (`abort_internal`)
@@ -612,7 +612,7 @@ Access-path extraction runs in Phase 4a of the stratified optimizer (`extract_ac
 
 ### 8.3 Runtime execution of `IndexScanSource`
 
-When lowered to `SourceDesc::IndexScan`, `IndexScanSource` ([`src/exec/pipeline/scan.rs`](../src/exec/pipeline/scan.rs)) executes as follows:
+When lowered to `SourceDesc::IndexScan`, `IndexScanSource` ([`src/exec/storage/scan.rs`](../src/exec/storage/scan.rs)) executes as follows:
 - **Type coercion of bounds:** `coerce_index_eq_value` and `coerce_index_range_bound` evaluate bound expressions (including `$1` parameters) and map cross-type numeric comparisons onto the column's exact domain via `numeric_comparison_pivot` ([`src/sql/types.rs`](../src/sql/types.rs)) — for example, `int32_col = 1.5` short-circuits to empty (`Ok(None)`), while `int32_col > 1.5` adjusts the pivot to `> 1` (`Int32(1)`, exclusive). `VarChar` bounds on `Timestamp` columns parse ISO-8601 strings.
 - **Single-threaded streaming:** `IndexScanSource` inherits `PipelineSource::max_parallelism() == 1` ([`src/exec/pipeline/mod.rs`](../src/exec/pipeline/mod.rs)) and pulls coalesced `ExecBatch`es in ascending index key order via `OwnedTransaction::next_owned_index_rows`.
 - **Early stop & cancellation:** Respects `limit_hint` (stopping once enough rows survive residual filters) and `CancelToken`.
@@ -629,7 +629,7 @@ During join lowering (`lower_join` and `try_build_inlj` in [`src/sql/planner.rs`
 - **Probe prefix & gating:** `try_build_inlj` combines outer join keys (`eq_keys`) and constant equality predicates from the inner scan's `pushed_filters` into a leading equality prefix on an inner index (requiring at least one column from `eq_keys`).
   - **Selectivity gate:** An index is accepted only if `exact_unique` (full equality match on a `PRIMARY KEY` or `UNIQUE` index) **or** `outer_selective` (`node_is_filtered_or_selective`: filtered scan, `Values`, `Empty`, `Aggregate`, `Distinct`, `TopK` with `LIMIT`, `Semi`/`Anti` join, or `UnionAll` where every branch is selective). Otherwise the planner falls back to `HashJoin`.
   - **Scoring (`JoinScore`):** `(exact_unique, probe_exprs.len(), idx.unique, usize::MAX - idx.column_indices.len(), u32::MAX - idx.index_id.0)`.
-- **Execution (`IndexNestedLoopJoinOp` in [`src/exec/pipeline/join/mod.rs`](../src/exec/pipeline/join/mod.rs)):**
+- **Execution (`IndexNestedLoopJoinOp` in [`src/exec/storage/inlj.rs`](../src/exec/storage/inlj.rs)):**
   - Processes outer batches in tiles of `target_batch_size`, coerces each outer row's probe expressions with `coerce_index_eq_value`, probes `txn.index_scan_range` with exact prefix bounds, deduplicates candidate `RowId`s in `seen_rids`, fetches minimal projected right columns with `txn.get_projected`, and applies `right_filters` plus full `residual_on` (rechecking all `eq_keys` against the MVCC-visible right row).
   - Handles `Inner`, `Left` (NULL-padding unmatched outer rows), `Semi`, and `Anti` (and at the operator level also `Single` and `Mark { is_in: false }`, rejecting `Mark { is_in: true }` and weighted Z-set batches).
 

@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use crate::db::Database;
 use crate::error::Result;
-use crate::exec::pipeline::scan::index_key_bounds;
+use crate::exec::storage::index_key_bounds;
 use crate::sql::expr::BoundExpr;
 use crate::sql::opt::stats::{
     ColumnStats, IndexProbe, STATS_SAMPLE_LEAVES, TableStats, TableStatsProvider,

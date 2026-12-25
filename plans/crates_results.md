@@ -4,7 +4,7 @@
 - **Specification** — [A crate for SQL, execution and views without storage](../specs/crates.md)
 - **Plan** — [Phases Q1–Q10](crates_plan.md)
 
-**Current status.** Q1 to Q4 are done. Q5 can begin. C1 to C5 of the specification and P1 to P7 of the plan are determined.
+**Current status.** Q1 to Q5 are done. Q6 can begin. C1 to C5 of the specification and P1 to P7 of the plan are determined.
 
 ## 1. Progress
 
@@ -13,8 +13,8 @@
 | Q1 — Baseline, layers, small things | 1 | Done, two rounds of the baseline are missing | `d093fac` | [5](#5-q1--baseline-layers-small-things) |
 | Q2 — Queries and other statements | 2 | Done | `f66e555` | [6](#6-q2--queries-and-other-statements) |
 | Q3 — Rights and ordinary views in the binder | 2 | Done | `2affbf7` | [7](#7-q3--rights-and-ordinary-views-in-the-binder) |
-| Q4 — Planning | 3 | Done | This commit | [8](#8-q4--planning) |
-| Q5 — Running | 4 | Not started | | |
+| Q4 — Planning | 3 | Done | `f78d33a` | [8](#8-q4--planning) |
+| Q5 — Running | 4 | Done | This commit | [9](#9-q5--running) |
 | Q6 — Spilling, helper threads, test hooks | 5 | Not started | | |
 | Q7 — Move the files | 6 | Not started | | |
 | Q8 — `LocalView` | 7 | Not started | | |
@@ -30,12 +30,12 @@ They are explained in [section 2 of the plan](crates_plan.md#2-decisions).
 | # | Decision | State |
 | --- | --- | --- |
 | P1 | The probes of `profile.rs` move behind `test-hooks`, its tests stay | Determined, not implemented |
-| P2 | Sources find the transaction through the context, `TableAccess: Any` | Determined, not implemented |
+| P2 | Sources find the transaction through the context, `TableAccess: Any` | [Implemented in Q5](#9-q5--running) |
 | P3 | Statements that are not queries get their own folder before the move | [Implemented in Q2](#6-q2--queries-and-other-statements) |
 | P4 | Parameters keep their type until the circuit is checked | Determined, not implemented |
 | P5 | `apply` merges and tries again before it refuses a change | Determined, not implemented |
 | P6 | Changes of a declared table that a view does not read are ignored | Determined, not implemented |
-| P7 | A small trait `ExecResources` keeps calls of `ExecContext::new` valid | Determined, not implemented |
+| P7 | A small trait `ExecResources` keeps calls of `ExecContext::new` valid | [Implemented in Q5](#9-q5--running) |
 
 ## 3. Done when
 
@@ -58,11 +58,11 @@ Files that move and still name something that stays, as counted by `layer_tests.
 
 | | Start | Q1 | Q2 | Q3 | Q4 | Q5 | Q6 |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| Files, without the probes of `profile.rs` | 53 | 16 | 12 | 10 | 9 | | 0 |
-| Names in these files | 168 | 101 | 58 | 53 | 19 | | 0 |
-| Files whose tests do | 15 | 10 | 10 | 10 | 10 | | 0 |
-| Files that use the probes, with tests | 38 | 38 | 38 | 38 | 38 | | 0 |
-| Files that stay with an `impl` that must not | 4 | 3 | 0 | 0 | 0 | | 0 |
+| Files, without the probes of `profile.rs` | 53 | 16 | 12 | 10 | 9 | 5 | 0 |
+| Names in these files | 168 | 101 | 58 | 53 | 19 | 10 | 0 |
+| Files whose tests do | 15 | 10 | 10 | 10 | 10 | 9 | 0 |
+| Files that use the probes, with tests | 38 | 38 | 38 | 38 | 38 | 37 | 0 |
+| Files that stay with an `impl` that must not | 4 | 3 | 0 | 0 | 0 | 0 | 0 |
 
 "Start" is the test of Q1 on the code of `5025b4a`. The plan says 36 files, because the script for it did not follow `use super::*` and `pub use`.
 
@@ -283,7 +283,7 @@ None in `sql/binder/`, after 5 names in 2 files. Its only connection to `sql/sta
 | `concurrency_tests`, release build | 36 passed |
 | Names of the tests against Q2 | None is lost. Two are new, both in `view_errors.rs` |
 
-- **The failure is older than Q1.** `a_snapshot_and_large_commits_of_a_database_arrive_complete` in `ingest_frame_tests.rs` asks for the output of a view once, without waiting for the thread that writes it. With 32 at a time, 23 of 200 runs failed with the code of `5025b4a` and 22 of 200 with Q3. With `next_event_blocking` instead of `next_event`, 200 of 200 passed. This is not corrected yet.
+- **The failure is older than Q1.** `a_snapshot_and_large_commits_of_a_database_arrive_complete` in `ingest_frame_tests.rs` asks for the output of a view once, without waiting for the thread that writes it. With 32 at a time, 23 of 200 runs failed with the code of `5025b4a` and 22 of 200 with Q3. With `next_event_blocking` instead of `next_event`, 200 of 200 passed. It was corrected with [Q5](#9-q5--running).
 - **Dropped and replaced views.** A catalog that wraps the real one runs statements at two points: after the rights were looked up, and after a view was found but before it is bound. So these cases need no luck.
 
 ### Protections removed
@@ -344,3 +344,67 @@ None in `sql`, after 34 names in `planner.rs`. Its only connection to `statement
 - **How the plans were compared.** Copies of both versions wrote down every plan they made: the text of `EXPLAIN`, the tables, views and indexes that it depends on, and the names and types of the columns. Then 18 test programs ran with both, among them the three that the plan names.
 - **What was not the same.** Registrations of views get other numbers in every run. Three tests in `size_limit.rs` repeat the same statements until the disk is full, so their number varies. Threads without a name choose random ranges.
 - **The planner without a database.** The new tests plan queries with a catalog that has no database, statistics or indexes. They also check that a plan still depends on a table that the optimizer removed, and that a view that was created again is refused.
+
+## 9. Q5 — Running
+
+A running query knows no database anymore. It asks a `TableAccess` for its tables, and in fdb that is the transaction of the statement.
+
+### Where it is
+
+| Step | Code |
+| --- | --- |
+| `TableAccess` with `TableScan`, `IndexScan` and `IndexJoin`, and `ExecResources` | [`exec/pipeline/access.rs`](../src/exec/pipeline/access.rs) |
+| Their implementation for fdb, and the choice between index and table when a query starts | [`exec/storage/mod.rs`](../src/exec/storage/mod.rs) |
+| `PaxMorselSource`, `IndexScanSource` and the bounds of index keys, with their tests | [`exec/storage/scan.rs`](../src/exec/storage/scan.rs) |
+| `IndexNestedLoopJoinOp` | [`exec/storage/inlj.rs`](../src/exec/storage/inlj.rs) |
+| Tables and views in memory, for tests | [`exec/pipeline/memory_tables.rs`](../src/exec/pipeline/memory_tables.rs) |
+
+`fdb::exec::pipeline` still exports the three types. Their longer paths, such as `fdb::exec::pipeline::scan::PaxMorselSource`, are gone, and so are `ExecContext::db()` and `txn()`. Nothing in the tests, the programs or FRT used them.
+
+### Differences from the plan
+
+- **The bounds of index keys moved too.** `index_key_bounds` and what it needs are only used by fdb. They are now next to the source that reads the index.
+- **The tables in memory are also a catalog,** so that a test can bind, plan and run a query with them. For now they are only compiled for tests. Q6 puts them behind `test-hooks`, as it does with the other helpers.
+- **The tests of `IndexNestedLoopJoinOp` are still in `join/tests.rs`.** They open a database and move in Q6 with the others that do.
+
+### A gap in the layer test
+
+`layer_tests.rs` did not follow an export that begins with the same module as the path that led to it. For example, `crate::exec::pipeline::X` was not found if `pipeline` contains `pub use crate::exec::storage::X`. This is fixed and has a test. It had not hidden another dependency.
+
+### Exceptions left
+
+`exec/pipeline` has only `Reserve` in `pool.rs`, the probes, and tests that open a database. The other nine names are in the spill layer. All are for Q6. `pub use` of the three types in `pipeline/mod.rs` stays until the files move.
+
+### Checks
+
+| Check | Result |
+| --- | --- |
+| `cargo fmt --all -- --check`, `cargo clippy --locked --all-targets` | Clean |
+| All 61 test programs, debug build | 1,776 passed, 0 failed, 10 ignored |
+| Names of the tests against Q4 | None is lost. Eight moved, one was renamed, five are new |
+| `concurrency_tests`, release build, LTO off | 36 passed |
+| `EXPLAIN ANALYZE` and results of 25 queries against `5025b4a` | The same plans, rows, scanned rows and spill files |
+| Instructions per query against `5025b4a` | Within 3% |
+| `pax-bench`, `live-view-bench` | Not run, see below |
+
+- **The 25 queries** read tables with and without filters, by an index, by a join over an index, from a view, from temporary tables and in recursions. One prepared statement reads the index or the table, depending on its parameters.
+- **Why not the two benchmarks.** The scans of `pax-bench` use the cursors directly, and what `live-view-bench` measures are mostly circuits of views. Neither runs much of what Q5 changed. A program of its own did instead, built from both versions with the release profile.
+- **Time was not precise enough.** The same program differed by up to a factor of 2 between two runs. Over four alternating pairs, no case was clearly slower. So instructions were counted on one thread, which does not depend on the load:
+
+| Query | Old | New |
+| --- | --- | --- |
+| Table with 5 rows | 32,687 | 32,656 |
+| One row by an index | 40,439 | 41,394 |
+| Join of 5 rows over an index | 669,158 | 676,233 |
+| View with 5 rows | 15,044 | 15,038 |
+| 5,000 rows with a filter | 875,936 | 876,960 |
+
+The first two are averages of five runs, which differ by about 4%. The others were counted once.
+
+### Two unreliable tests corrected
+
+In the first full runs, one test failed in each build. Neither failure comes from Q5. Both tests are corrected in a commit of their own, and the runs in the table are from after that.
+
+- **`clients_of_views_converge_while_others_write` stopped reading too early.** The clients without a durable slot finish their steps at about commit 700, the others much later. Meanwhile nobody read the feeds of the first ones. A feed holds 4,096 changes, and if the computer is so busy that more arrive, it expires with `CdcSlotExpired`, as it should. Clients that are done now keep reading until all are done.
+- **Proof.** With room for only 300 changes, the test failed in 2 of 2 runs with the code of `5025b4a` and in 2 of 2 with Q5, always for the same feed. With the correction, all 4 such runs passed.
+- **`a_snapshot_and_large_commits_of_a_database_arrive_complete`** did not wait for the thread that writes the output of a view, see [section 7](#7-q3--rights-and-ordinary-views-in-the-binder). It failed in 10 of 60 runs with the old code and in 15 of 60 with Q5. Now it waits, and 200 of 200 runs passed, 32 at a time.

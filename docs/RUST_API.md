@@ -833,7 +833,7 @@ execution runtime, `src/lib.rs` re-exports the core primitives from [exec/mod.rs
 | Symbol(s) | Role |
 | --- | --- |
 | `ExecBatch`, `ExecBatchCoalescer` | Universal Arrow `RecordBatch` + optional non-null `Int64Array` Z-set weights (`slice`, `filter`, `take`, `negate`, `drop_zero_weights`, batch coalescing). |
-| `ExecContext<'a>` | Shared read-only query context carrying `&Database`, `&OwnedTransaction`, `params`, `ExecutionConfig`, `AtomicExecutionStats`, cancellation `&AtomicBool`, `MemoryManager`, and `SpillManager`. |
+| `ExecContext<'a>` | Shared read-only query context carrying the tables of the statement (`&dyn TableAccess`, in `fdb` its `OwnedTransaction`), `params`, `ExecutionConfig`, `AtomicExecutionStats`, cancellation `&AtomicBool`, `MemoryManager`, and `SpillManager`. |
 | `Pipeline`, `PipelineBatchIter`, `execute_pipeline`, `execute_pipelines` | Synchronous morsel-driven push-pipeline scheduler (`Source -> VectorizedOp* -> Sink`) and lazy pull iterator. |
 | `PipelineSource`, `VectorizedOp`, `PipelineSink`, `BoxedSource`, `BoxedOp`, `BoxedSink` | Extensible operator traits and type-erased wrappers. |
 | `VecExpr`, `ColumnarValue` | Vectorized Arrow expression tree and array/scalar evaluation result. |

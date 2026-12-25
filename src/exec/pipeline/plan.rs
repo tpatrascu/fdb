@@ -14,9 +14,9 @@ use crate::exec::batch::ExecBatch;
 use crate::exec::pipeline::agg::{DistinctSink, HashAggregateSink, VecAggSpec};
 use crate::exec::pipeline::join::sip;
 use crate::exec::pipeline::join::{
-    HashJoinBuildSink, HashJoinProbeOp, HashJoinState, IndexNestedLoopJoinOp,
-    NestedLoopJoinBuildSink, NestedLoopJoinProbeOp, NestedLoopJoinState, TemporalJoinBuildSink,
-    TemporalJoinMode, TemporalJoinProbeOp, TemporalJoinState,
+    HashJoinBuildSink, HashJoinProbeOp, HashJoinState, NestedLoopJoinBuildSink,
+    NestedLoopJoinProbeOp, NestedLoopJoinState, TemporalJoinBuildSink, TemporalJoinMode,
+    TemporalJoinProbeOp, TemporalJoinState,
 };
 use crate::exec::pipeline::multiway_join::{MultiwayJoinDesc, MultiwayJoinSource};
 use crate::exec::pipeline::recursive::{
@@ -25,8 +25,7 @@ use crate::exec::pipeline::recursive::{
 };
 use crate::exec::pipeline::scan::RowIdBounds;
 use crate::exec::pipeline::scan::{
-    ConcatSource, EmptySource, IndexScanSource, PaxMorselSource, SpineScanSource, ValuesSource,
-    eval_usize_limit,
+    ConcatSource, EmptySource, SpineScanSource, ValuesSource, eval_usize_limit,
 };
 use crate::exec::pipeline::scheduler::{
     Pipeline, PipelineBatchIter, QueueGrant, StageStepperState, execute_pipeline,
@@ -39,7 +38,8 @@ use crate::exec::pipeline::spool::{
 use crate::exec::pipeline::table_func::{TableFuncOp, TableFuncSource};
 use crate::exec::pipeline::window::{VecWindowFunc, WindowSink};
 use crate::exec::pipeline::{
-    BoxedOp, BoxedSink, BoxedSource, ExecContext, PipelineSink, PipelineSource, VectorizedOp,
+    BoxedOp, BoxedSink, BoxedSource, ExecContext, IndexJoin, IndexScan, PipelineSink,
+    PipelineSource, TableScan, VectorizedOp,
 };
 use crate::exec::spill::MemoryReservation;
 use crate::exec::telemetry::{AnalyzeTelemetry, RecursiveTelemetry, StageKey, StageTelemetry};
@@ -47,8 +47,6 @@ use crate::exec::vec_expr::VecExpr;
 use crate::sql::binder::{JoinKind, TableFuncKind};
 use crate::sql::expr::BoundExpr;
 use crate::sql::opt::access_path::AccessCost;
-use crate::sql::opt::stats::{TableStatsProvider, estimate_type_bytes};
-use crate::sql::temp_store::SessionCatalog;
 use crate::types::{DataType, IndexId, TableId, Value};
 
 /// Reusable immutable vectorized push-pipeline DAG stored in `PreparedStatement`.
@@ -1735,27 +1733,30 @@ impl RuntimeState {
                 limit_hint,
                 ..
             } => {
-                let mut source = PaxMorselSource::new(
-                    *table_id,
-                    projection.clone(),
-                    *include_row_id,
+                let output = match remaining.first() {
+                    Some(OpDesc::Project {
+                        exprs,
+                        output_types,
+                        output_schema,
+                    }) => crate::exec::selection::passthrough(exprs, output_types)
+                        .map(|cols| (cols, output_schema)),
+                    _ => None,
+                };
+                let scan = TableScan {
+                    table_id: *table_id,
+                    projection,
+                    include_row_id: *include_row_id,
                     batch_col_types,
                     row_id_bounds,
                     filters,
-                    limit_hint.as_ref(),
-                    ctx,
-                )?;
-                if let Some(OpDesc::Project {
-                    exprs,
-                    output_types,
-                    output_schema,
-                }) = remaining.first()
-                    && let Some(cols) = crate::exec::selection::passthrough(exprs, output_types)
-                    && source.project_output(&cols, output_schema)
-                {
+                    limit_hint: limit_hint.as_ref(),
+                    output: (output.as_ref()).map(|(cols, schema)| (cols.as_slice(), *schema)),
+                };
+                let (source, projected) = ctx.tables()?.scan(&scan, ctx)?;
+                if output.is_some() && projected {
                     *remaining = &remaining[1..];
                 }
-                BoxedSource::new(source)
+                source
             }
             SourceDesc::IndexScan {
                 table_id,
@@ -1773,63 +1774,23 @@ impl RuntimeState {
                 cost,
                 ..
             } => {
-                if let Some(alternative) = range_scan {
-                    let (types, bounds) = alternative.as_ref();
-                    // The session catalog also resolves temporary tables and indexes.
-                    let db = match ctx.txn() {
-                        Ok(txn) => txn.catalog(),
-                        Err(_) => SessionCatalog::permanent(ctx.db()?),
-                    };
-                    // An unavailable estimate or a non-coercible binding leaves
-                    // the original plan (and its error behavior) in place.
-                    let concrete = super::scan::index_key_bounds(
-                        key_col_types,
-                        eq_prefix,
-                        range_lower.as_ref(),
-                        range_upper.as_ref(),
-                        ctx.params,
-                    )
-                    .ok()
-                    .and_then(|range| {
-                        let matches = match range {
-                            None => 0.0,
-                            Some((lower, upper)) => db
-                                .estimate_index_range(*index_id, &lower, upper.as_deref())
-                                .ok()?,
-                        };
-                        let stats = db.table_stats(*table_id)?;
-                        let projected = types.iter().map(|&ty| estimate_type_bytes(ty)).sum();
-                        let count = usize::from(bounds.lower.is_some())
-                            + usize::from(bounds.upper.is_some());
-                        Some(AccessCost::new(matches, &stats, projected, count))
-                    });
-                    if concrete.or(*cost).is_some_and(|c| !c.prefers_index()) {
-                        return Ok(BoxedSource::new(PaxMorselSource::new(
-                            *table_id,
-                            projection.clone(),
-                            *include_row_id,
-                            types,
-                            bounds,
-                            filters,
-                            limit_hint.as_ref(),
-                            ctx,
-                        )?));
-                    }
-                }
-                BoxedSource::new(IndexScanSource::new(
-                    *table_id,
-                    *index_id,
-                    Arc::clone(output_schema),
+                let scan = IndexScan {
+                    table_id: *table_id,
+                    index_id: *index_id,
                     key_col_types,
                     eq_prefix,
-                    range_lower.as_ref(),
-                    range_upper.as_ref(),
-                    projection.clone(),
-                    *include_row_id,
+                    range_lower: range_lower.as_ref(),
+                    range_upper: range_upper.as_ref(),
+                    projection,
+                    include_row_id: *include_row_id,
+                    output_schema,
                     filters,
-                    limit_hint.as_ref(),
-                    ctx.params,
-                )?)
+                    limit_hint: limit_hint.as_ref(),
+                    range_scan: (range_scan.as_deref())
+                        .map(|(types, bounds)| (types.as_slice(), bounds)),
+                    cost: *cost,
+                };
+                ctx.tables()?.index_scan(&scan, ctx)?
             }
             SourceDesc::ViewScan {
                 view_name,
@@ -2026,23 +1987,26 @@ impl RuntimeState {
                     combined_schema,
                     output_schema,
                     ..
-                } => BoxedOp::new(IndexNestedLoopJoinOp::new(
-                    *kind,
-                    *right_table_id,
-                    *right_index_id,
-                    key_col_types.clone(),
-                    probe_exprs.clone(),
-                    right_projection.clone(),
-                    *right_include_row_id,
-                    Arc::clone(right_compact_schema),
-                    right_widen_exprs.clone(),
-                    right_output_types.clone(),
-                    Arc::clone(right_schema),
-                    right_filters.clone(),
-                    residual_on.clone(),
-                    Arc::clone(combined_schema),
-                    Arc::clone(output_schema),
-                )),
+                } => {
+                    let join = IndexJoin {
+                        kind: *kind,
+                        right_table_id: *right_table_id,
+                        right_index_id: *right_index_id,
+                        key_col_types,
+                        probe_exprs,
+                        right_projection,
+                        right_include_row_id: *right_include_row_id,
+                        right_compact_schema,
+                        right_widen_exprs,
+                        right_output_types,
+                        right_schema,
+                        right_filters,
+                        residual_on: residual_on.as_ref(),
+                        combined_schema,
+                        output_schema,
+                    };
+                    ctx.tables()?.index_join(&join, ctx)?
+                }
                 OpDesc::TemporalJoinProbe {
                     temporal_id,
                     left_keys,

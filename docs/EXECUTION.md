@@ -278,7 +278,7 @@ Notice how `SpoolBuffer #1` materializes the shared CTE once and feeds both `Pip
 
 ## Sources and Morsel Splitting
 
-All pipeline sources implement `PipelineSource` ([pipeline/mod.rs](../src/exec/pipeline/mod.rs)) and live in [scan.rs](../src/exec/pipeline/scan.rs) and [spool.rs](../src/exec/pipeline/spool.rs):
+All pipeline sources implement `PipelineSource` ([pipeline/mod.rs](../src/exec/pipeline/mod.rs)) and live in [pipeline/scan.rs](../src/exec/pipeline/scan.rs), [spool.rs](../src/exec/pipeline/spool.rs) and, if they read pages, [storage/scan.rs](../src/exec/storage/scan.rs). A pipeline knows no storage: it asks the `TableAccess` ([access.rs](../src/exec/pipeline/access.rs)) in its `ExecContext` for the source of a table, view or index, and for the join that probes an index. In `fdb`, that is the statement's `OwnedTransaction` ([storage/mod.rs](../src/exec/storage/mod.rs)):
 
 | `SourceDesc` | Runtime Struct | `max_parallelism` | Key Behaviour |
 | :--- | :--- | :--- | :--- |
@@ -292,7 +292,7 @@ All pipeline sources implement `PipelineSource` ([pipeline/mod.rs](../src/exec/p
 | `Concat` | `ConcatSource` | `min` across branches (at least `1`) | Streams multiple branches sequentially per worker (`UNION ALL`, `EXCEPT` inputs) without intermediate materialization |
 | `Spool` | `SpoolSource` | `1` if `ordered` or `SortedMerge` or tiny spool; otherwise batch count (in-memory) or memory-capped block count (spilled) | Lock-free reader over a finalized `SpoolBuffer` (`InMemory`, `SpilledRuns` via `pread`, or lazy `SortedMerge`) |
 
-### `PaxMorselSource` and Internal-Node Morsel Splitting ([scan.rs](../src/exec/pipeline/scan.rs), [btree/mod.rs](../src/btree/mod.rs))
+### `PaxMorselSource` and Internal-Node Morsel Splitting ([scan.rs](../src/exec/storage/scan.rs), [btree/mod.rs](../src/btree/mod.rs))
 
 1. **Range & predicate preparation (`PaxMorselSource::new`)**:
    - Evaluates optional `limit_hint` and `row_id_bounds` (`eval_row_id_range`) against `ctx.params`. `limit_hint == Some(0)` or an empty/contradictory `RowId` range yields zero morsels.
@@ -318,7 +318,7 @@ All pipeline sources implement `PipelineSource` ([pipeline/mod.rs](../src/exec/p
 ### `IndexScanSource`, `SpineScanSource`, `ValuesSource`, and `ConcatSource`
 
 - **`IndexScanSource`**: Evaluates `eq_prefix`, `range_lower`, and `range_upper` once at construction using `coerce_index_eq_value` and `coerce_index_range_bound` (preserving cross-numeric inequality semantics) and encodes byte bounds via `encode_scan_bounds`. Pulls up to `min(target_batch_size, limit_hint)` visible projected rows per poll via `OwnedTransaction::next_owned_index_rows` (which handles index traversal, `RowId` lookup, and MVCC recheck), converts to `RecordBatch` (`rows_to_record_batch`), applies residual `VecExpr` filters, enforces `limit_hint`, and compacts sparse views. On error, transitions to `IndexScanState::Failed` and returns `Error::ScanCursorFailed` on any subsequent call.
-- **`SpineScanSource`**: Validates the materialized view's `registration_id` via `prepared_view`, clones an immutable `SpineSnapshot` lock-free in $O(1)$ without holding any view lock during scanning, streams positive-weight output rows in bounded `target_batch_size` chunks (expanding multiplicities via `PositiveWeightExpander`), re-checks the `registration_id` stamp on every batch to detect concurrent `DROP MATERIALIZED VIEW`, records `rows_scanned`, and applies its optional `VecExpr` filter.
+- **`SpineScanSource`**: Asks `TableAccess::view`, which validates the materialized view's `registration_id` via `prepared_view`, clones an immutable `SpineSnapshot` lock-free in $O(1)$ without holding any view lock during scanning, streams positive-weight output rows in bounded `target_batch_size` chunks (expanding multiplicities via `PositiveWeightExpander`), re-checks the `registration_id` stamp on every batch to detect concurrent `DROP MATERIALIZED VIEW`, records `rows_scanned`, and applies its optional `VecExpr` filter.
 - **`ValuesSource`**: Eagerly evaluates all row-independent `BoundExpr` cells once at construction (`ValuesSource::build`), moving parameter/fold errors out of the hot loop and reporting `max_parallelism = 1`.
 - **`ConcatSource`**: Wraps each branch that has operators in `StageAsSource` ([plan.rs](../src/exec/pipeline/plan.rs), backed by `StageStepperState`). Each worker maintains its own `ConcatLocal { cur_idx, cur_local }` starting at branch 0 and pulling from the shared branch source objects. Because a single non-concurrency-safe branch (such as `ValuesSource` or a `StageAsSource` containing a serial `LimitOffsetOp`) would duplicate rows if pulled by multiple workers, `ConcatSource::max_parallelism` returns the **minimum** `max_parallelism` across all branches (clamped to `>= 1`).
 
@@ -359,7 +359,7 @@ Streaming operators implement `VectorizedOp` ([pipeline/mod.rs](../src/exec/pipe
 
 ## Join Execution (Hash, Grace, Nested-Loop, and Index Nested-Loop)
 
-All three join implementations live in [join/mod.rs](../src/exec/pipeline/join/mod.rs) and support `fdb`'s 8 `JoinKind` variants (except `IndexNestedLoopJoinOp`, which rejects `Full` and `Mark { is_in: true }`). None of the join operators accept weighted Z-set batches (`weights.is_some()` returns `Error::Unsupported`).
+The hash and nested-loop joins live in [join/mod.rs](../src/exec/pipeline/join/mod.rs), the index join in [storage/inlj.rs](../src/exec/storage/inlj.rs). They support `fdb`'s 8 `JoinKind` variants (except `IndexNestedLoopJoinOp`, which rejects `Full` and `Mark { is_in: true }`). None of the join operators accept weighted Z-set batches (`weights.is_some()` returns `Error::Unsupported`).
 
 ### Join Kinds and Bounded-Chunk Candidate Evaluation (`JoinStreamEvaluator`)
 
