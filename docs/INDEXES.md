@@ -73,7 +73,7 @@ Example output from `SHOW INDEXES` on the schema above:
 
 ### 1.2 Supported vs. rejected index clauses
 
-`fdb` rejects clauses it cannot honor rather than silently ignoring them ([`src/sql/statement/ddl.rs`](../src/sql/statement/ddl.rs), [`IndexDef::validate`](../src/types.rs)):
+`fdb` rejects clauses it cannot honor rather than silently ignoring them ([`src/sql/statement/ddl.rs`](../src/sql/statement/ddl.rs), [`IndexDef::validate`](../crates/fdb-query/src/types.rs)):
 
 | Feature / clause | Status | Behavior / error |
 | :--- | :--- | :--- |
@@ -196,7 +196,7 @@ fn main() -> fdb::Result<()> {
 
 ## 2. Order-preserving key encoding and size limits
 
-All secondary index key encoding lives in [`src/index/key.rs`](../src/index/key.rs). A physical leaf entry concatenates the self-delimiting encodings of each indexed column in definition order followed by the 8-byte big-endian `RowId`:
+All secondary index key encoding lives in [`crates/fdb-query/src/index/key.rs`](../crates/fdb-query/src/index/key.rs). A physical leaf entry concatenates the self-delimiting encodings of each indexed column in definition order followed by the 8-byte big-endian `RowId`:
 
 ```text
 physical_entry = encode_value(col_0) || encode_value(col_1) || ... || encode_value(col_{k-1}) || row_id.to_be_bytes()
@@ -252,7 +252,7 @@ Because every fixed-width type has a constant length and every variable-length t
 
 ### 2.4 Half-open scan bounds (`encode_scan_bounds`)
 
-Secondary index scans operate on half-open byte ranges `[lower, upper)` computed by `encode_scan_bounds(eq_prefix, range_lower, range_upper)` and `prefix_successor(prefix)` ([`src/index/key.rs`](../src/index/key.rs)):
+Secondary index scans operate on half-open byte ranges `[lower, upper)` computed by `encode_scan_bounds(eq_prefix, range_lower, range_upper)` and `prefix_successor(prefix)` ([`crates/fdb-query/src/index/key.rs`](../crates/fdb-query/src/index/key.rs)):
 
 - **`prefix_successor(prefix)`** finds the rightmost byte `< 0xFF`, increments it by 1, and truncates trailing bytes (returning `None` for `+inf` if empty or all `0xFF`). It yields the smallest byte string strictly greater than every key starting with `prefix`.
 - **Equality prefix only (`a = 5`):** `lower = enc(5)`, `upper = prefix_successor(enc(5))`. Matches `(5, 10)`, `(5, 20)`, and `(5, NULL)`, stopping before `(6, ...)`.
@@ -274,7 +274,7 @@ Every physical entry (all encoded columns **plus** the 8-byte `RowId` suffix) mu
 entry.len() <= max_index_key_len(page_size) = (page_size - 128) / 4
 ```
 
-where `INDEX_KEY_HEADROOM = 128` reserves space for the 64-byte headers and minimum slot directory ([`src/index/key.rs`](../src/index/key.rs)). This bound guarantees that every `IndexLeaf` and `IndexInternal` page fits at least **3 max-sized entries plus a max-sized `high_key`**, ensuring non-degenerate splits even in the worst case (`all.len() >= 4` on overflow).
+where `INDEX_KEY_HEADROOM = 128` reserves space for the 64-byte headers and minimum slot directory ([`crates/fdb-query/src/index/key.rs`](../crates/fdb-query/src/index/key.rs)). This bound guarantees that every `IndexLeaf` and `IndexInternal` page fits at least **3 max-sized entries plus a max-sized `high_key`**, ensuring non-degenerate splits even in the worst case (`all.len() >= 4` on overflow).
 
 | Configured `page_size` | `max_index_key_len` (incl. 8 B `RowId`) | Max encoded column bytes |
 | ---: | ---: | ---: |
@@ -578,7 +578,7 @@ Without coordination between writers and `VACUUM`, a subtle data-loss race can h
 
 ### 8.1 How the optimizer chooses an `IndexScan`
 
-Access-path extraction runs in Phase 4a of the stratified optimizer (`extract_access_paths` in [`src/sql/opt/access_path.rs`](../src/sql/opt/access_path.rs)) for `SELECT` queries, and via `dml_index_candidates` ([`src/sql/statement_plan.rs`](../src/sql/statement_plan.rs)) for `UPDATE` and `DELETE`.
+Access-path extraction runs in Phase 4a of the stratified optimizer (`extract_access_paths` in [`crates/fdb-query/src/sql/opt/access_path.rs`](../crates/fdb-query/src/sql/opt/access_path.rs)) for `SELECT` queries, and via `dml_index_candidates` ([`src/sql/statement_plan.rs`](../src/sql/statement_plan.rs)) for `UPDATE` and `DELETE`.
 
 1. **Exact `_row_id` lookup takes precedence:** If `pushed_filters` contains `_row_id = <const/param>`, `extract_access_paths` suppresses secondary index hints (`index_hint = None`) so target lowering can use the zero-Arrow `PointGet` / `PointUpdate` / `PointDelete` OLTP fast path directly against the clustered B+ tree.
 2. **Predicate extraction:** The extractor inspects top-level CNF conjuncts for comparisons between a bare indexed column and a column-free expression (literal, constant expression, or `$n` parameter) whose inferred type is compatible (`mir_expr_compatible_with_index_col`: same type, any numeric-to-numeric pair, or `VarChar` against `Timestamp`).
@@ -613,14 +613,14 @@ Access-path extraction runs in Phase 4a of the stratified optimizer (`extract_ac
 ### 8.3 Runtime execution of `IndexScanSource`
 
 When lowered to `SourceDesc::IndexScan`, `IndexScanSource` ([`src/exec/storage/scan.rs`](../src/exec/storage/scan.rs)) executes as follows:
-- **Type coercion of bounds:** `coerce_index_eq_value` and `coerce_index_range_bound` evaluate bound expressions (including `$1` parameters) and map cross-type numeric comparisons onto the column's exact domain via `numeric_comparison_pivot` ([`src/sql/types.rs`](../src/sql/types.rs)) — for example, `int32_col = 1.5` short-circuits to empty (`Ok(None)`), while `int32_col > 1.5` adjusts the pivot to `> 1` (`Int32(1)`, exclusive). `VarChar` bounds on `Timestamp` columns parse ISO-8601 strings.
-- **Single-threaded streaming:** `IndexScanSource` inherits `PipelineSource::max_parallelism() == 1` ([`src/exec/pipeline/mod.rs`](../src/exec/pipeline/mod.rs)) and pulls coalesced `ExecBatch`es in ascending index key order via `OwnedTransaction::next_owned_index_rows`.
+- **Type coercion of bounds:** `coerce_index_eq_value` and `coerce_index_range_bound` evaluate bound expressions (including `$1` parameters) and map cross-type numeric comparisons onto the column's exact domain via `numeric_comparison_pivot` ([`crates/fdb-query/src/sql/types.rs`](../crates/fdb-query/src/sql/types.rs)) — for example, `int32_col = 1.5` short-circuits to empty (`Ok(None)`), while `int32_col > 1.5` adjusts the pivot to `> 1` (`Int32(1)`, exclusive). `VarChar` bounds on `Timestamp` columns parse ISO-8601 strings.
+- **Single-threaded streaming:** `IndexScanSource` inherits `PipelineSource::max_parallelism() == 1` ([`crates/fdb-query/src/exec/pipeline/mod.rs`](../crates/fdb-query/src/exec/pipeline/mod.rs)) and pulls coalesced `ExecBatch`es in ascending index key order via `OwnedTransaction::next_owned_index_rows`.
 - **Early stop & cancellation:** Respects `limit_hint` (stopping once enough rows survive residual filters) and `CancelToken`.
 - **DML scans:** `ScanUpdate` and `ScanDelete` reuse `SourceDesc::IndexScan` with `serial: true` and `include_row_id: true`, emitting `RETURNING` rows in deterministic index key order.
 
 ### 8.4 Index-Nested-Loop Join (`IndexNestedLoopJoin`)
 
-During join lowering (`lower_join` and `try_build_inlj` in [`src/sql/planner.rs`](../src/sql/planner.rs)), the planner can fuse an equi-join directly into an `OpDesc::IndexNestedLoopJoin` on the outer pipeline instead of building a hash table:
+During join lowering (`lower_join` and `try_build_inlj` in [`crates/fdb-query/src/sql/planner.rs`](../crates/fdb-query/src/sql/planner.rs)), the planner can fuse an equi-join directly into an `OpDesc::IndexNestedLoopJoin` on the outer pipeline instead of building a hash table:
 
 - **Eligibility:**
   - Optimizer enabled (`optimize_enabled`), at least one non-null-safe equality join key (`!eq_keys.is_empty()` and all `!k.null_safe`), and `kind` in `{Inner, Left, Semi, Anti}`.
@@ -635,7 +635,7 @@ During join lowering (`lower_join` and `try_build_inlj` in [`src/sql/planner.rs`
 
 ### 8.5 Unique keys in optimizer statistics
 
-In [`src/sql/opt/stats.rs`](../src/sql/opt/stats.rs) (`compute_meta`), every `PRIMARY KEY` index and every `UNIQUE` index whose columns are all `NOT NULL` seeds `unique_keys` on `RelNode::Scan` (alongside `_row_id`). These unique keys propagate through `Filter`, `Project`, and joins to improve filter selectivity and join cardinality estimates (`estimate_filter_selectivity`, `estimate_join_rows`).
+In [`crates/fdb-query/src/sql/opt/stats.rs`](../crates/fdb-query/src/sql/opt/stats.rs) (`compute_meta`), every `PRIMARY KEY` index and every `UNIQUE` index whose columns are all `NOT NULL` seeds `unique_keys` on `RelNode::Scan` (alongside `_row_id`). These unique keys propagate through `Filter`, `Project`, and joins to improve filter selectivity and join cardinality estimates (`estimate_filter_selectivity`, `estimate_join_rows`).
 
 ### 8.6 Real `EXPLAIN` examples
 

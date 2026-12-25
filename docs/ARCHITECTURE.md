@@ -14,10 +14,19 @@ This document is the high-level architectural map across all seven layers. For s
 
 ## 1. Layered Architecture
 
+The code is in two crates, which always have the same version:
+
+| Crate | Folder | Contains |
+| --- | --- | --- |
+| `fdb-query` | [`crates/fdb-query/`](../crates/fdb-query/) | Types, errors, SQL queries with their optimizer, execution and spilling, Z-sets, incremental operators and the circuits of views |
+| `fdb` | [the root](../src/lib.rs) | Pages, transactions, the log, CDC, indexes, rights, ingestion, sessions, all other statements, the views of a database, and the programs |
+
+`fdb` uses `fdb-query`, never the other way round. A query gets its tables through the traits `RelationCatalog`, `TableStatsProvider`, `PlanCatalog` and [`TableAccess`](../crates/fdb-query/src/exec/pipeline/access.rs). `fdb` exports the modules of `fdb-query` under its own paths, so users only need `fdb`. [The specification](../specs/crates.md) has the reasons.
+
 ```mermaid
 flowchart TB
     subgraph SQLInterface["Layer 7 — Synchronous OLTP-First SQL Engine & REPL"]
-        SQL["SQL Engine (src/sql/)\nsqlparser -> Binder (HIR) -> PlanGraph IR (src/sql/ir/)\n-> Stratified Optimizer (src/sql/opt/) -> OLTP Fast Path or PipelinePlan -> Executor"]
+        SQL["SQL Engine (src/sql/, crates/fdb-query/src/sql/)\nsqlparser -> Binder (HIR) -> PlanGraph IR (crates/fdb-query/src/sql/ir/)\n-> Stratified Optimizer (crates/fdb-query/src/sql/opt/) -> OLTP Fast Path or PipelinePlan -> Executor"]
         REPL["fdb-sql Interactive CLI REPL & Script Runner (src/bin/fdb-sql.rs)"]
     end
 
@@ -28,10 +37,10 @@ flowchart TB
     end
 
     subgraph Execution["Layer 4–5 — Vectorized Arrow & DBSP Engines"]
-        EXEC["Arrow Vectorized Engine (src/exec/mod.rs)\nExecBatch, ArrowPaxBatch, PaxRangeCursor, ColumnPredicate, arrow-select/arith/ord"]
-        PIPE["Morsel-Driven Push Pipelines (src/exec/pipeline/)\nSource -> Op* -> Sink; scan, join, agg, sort, window, spool, scheduler"]
-        SPILL["Bounded Memory & Spill (src/exec/spill/)\nMemoryManager, SpillManager, .run files, MergeCursor, radix partitioning"]
-        DBSP["DBSP Z-Sets & IVM (src/dbsp/)\nZSet, IndexedZSet, ArrowZSetBatch, Distinct, Join, GroupBy, Views"]
+        EXEC["Arrow Vectorized Engine (crates/fdb-query/src/exec/mod.rs)\nExecBatch, ArrowPaxBatch, PaxRangeCursor, ColumnPredicate, arrow-select/arith/ord"]
+        PIPE["Morsel-Driven Push Pipelines (crates/fdb-query/src/exec/pipeline/)\nSource -> Op* -> Sink; scan, join, agg, sort, window, spool, scheduler"]
+        SPILL["Bounded Memory & Spill (crates/fdb-query/src/exec/spill/)\nMemoryManager, SpillManager, .run files, MergeCursor, radix partitioning"]
+        DBSP["DBSP Z-Sets & IVM (crates/fdb-query/src/dbsp/, src/dbsp/)\nZSet, IndexedZSet, ArrowZSetBatch, Distinct, Join, GroupBy, Views"]
     end
 
     subgraph StorageCore["Layer 2–4 — Transactional PAX B+ Tree Core"]
@@ -183,7 +192,7 @@ Two eviction strategies prevent sequential scans from thrashing the OLTP working
 - **`FetchHint::BulkScan`** (sequential leaf scans): Loads frames with `ref_bit = false` and prefers a bounded reuse ring (`bulk_ring_cap = (cap / 8).max(2)`). It consumes genuinely free frames first, then recycles unpinned cold frames in `bulk_ring` without advancing `clock_hand` across hot OLTP pages. If an OLTP access promotes a ring frame (`ref_bit == true`), that frame graduates out of `bulk_ring`. Only when the ring is below `bulk_ring_cap` or every ring frame is pinned does `BulkScan` fall back to Clock-Sweep.
 - **WAL-Before-Data**: Before `flush_victim` or `flush_all` writes any dirty page to `data.pax`, it calls `wal.sync_up_to(Lsn(frame.lsn))` under the frame latch. This holds even when `DbConfig::sync_on_commit` is `false` and even for unlogged hint-bit stamps (which advance `Frame::lsn` via `bump_wal_lsn` without mutating `PageHeader::lsn`).
 
-### Chunked Arrow Scans ([`src/exec/mod.rs`](../src/exec/mod.rs))
+### Chunked Arrow Scans ([`crates/fdb-query/src/exec/mod.rs`](../crates/fdb-query/src/exec/mod.rs))
 
 `Transaction::pax_cursor` and `OwnedTransaction::pax_cursor` create a `PaxRangeCursor` that snapshots a bounded chunk of leaf buffers (`FetchHint::BulkScan`) while holding the table's `smo_lock.read()`, then drops the lock before MVCC filtering, ByteView detachment, quiet hint stamping, and delivery:
 
@@ -275,17 +284,17 @@ Benchmarking 20,000 rows (6 columns: `i64`, `i32`, `f64`, `bool`, inline `VarCha
 
 ## 8. Synchronous OLTP-First SQL Layer & `fdb-sql` CLI
 
-Layer 7 ([`src/sql/`](../src/sql/) and [`src/bin/fdb-sql.rs`](../src/bin/fdb-sql.rs)) is a 100% synchronous SQL engine built on `sqlparser` (`PostgreSqlDialect`) with zero async runtime:
+Layer 7 ([`src/sql/`](../src/sql/), [`crates/fdb-query/src/sql/`](../crates/fdb-query/src/sql/) and [`src/bin/fdb-sql.rs`](../src/bin/fdb-sql.rs)) is a 100% synchronous SQL engine built on `sqlparser` (`PostgreSqlDialect`) with zero async runtime:
 
 ```mermaid
 flowchart LR
     SQL["SQL text"] --> P["sqlparser\nAST"]
     P --> B["Binder (sql/statement/, sql/binder/)\nTyped HIR"]
-    B --> L["Lower & Validate\nPlanGraph IR (src/sql/ir/)"]
-    L --> O["Stratified Optimizer (src/sql/opt/)\n1. Simplify & Decorrelate\n2. Fixed-point Rewrites\n3. DPccp / Greedy Join Order\n4. Access Path Selection"]
+    B --> L["Lower & Validate\nPlanGraph IR (crates/fdb-query/src/sql/ir/)"]
+    L --> O["Stratified Optimizer (crates/fdb-query/src/sql/opt/)\n1. Simplify & Decorrelate\n2. Fixed-point Rewrites\n3. DPccp / Greedy Join Order\n4. Access Path Selection"]
     O --> PL["Physical Planner (planner.rs)"]
     PL -- "Single-row _row_id / VALUES" --> FP["OLTP Fast Paths\nPointGet / PointUpdate / PointDelete / ValuesInsert"]
-    PL -- "General queries & bulk DML" --> PP["PipelinePlan (src/exec/pipeline/)\nMorsel-driven push stages + spill"]
+    PL -- "General queries & bulk DML" --> PP["PipelinePlan (crates/fdb-query/src/exec/pipeline/)\nMorsel-driven push stages + spill"]
     FP --> EX["Executor & SqlBatchStream"]
     PP --> EX
 ```
@@ -334,11 +343,11 @@ The session catalog resolves temporary names first. The high bit of a table or i
 
 ## 9. Vectorized Execution Pipeline & Out-of-Core Spill
 
-Everything outside the OLTP fast paths runs as a **morsel-driven push pipeline** ([`src/exec/pipeline/`](../src/exec/pipeline/)) over `ExecBatch` (Arrow column arrays plus an optional `Int64Array` of Z-set weights):
+Everything outside the OLTP fast paths runs as a **morsel-driven push pipeline** ([`crates/fdb-query/src/exec/pipeline/`](../crates/fdb-query/src/exec/pipeline/)) over `ExecBatch` (Arrow column arrays plus an optional `Int64Array` of Z-set weights):
 
 - **Stages (`Source -> Op* -> Sink`)**: Sources (`PaxMorselSource`, `IndexScanSource`, `SpineScanSource`, `ValuesSource`, `SpoolSource`, `ConcatSource`, `EmptySource`) feed streaming operators (`FilterOp`, `ProjectOp`, `LimitOffsetOp`, `NegateOp`, and join probe operators) into pipeline-breaking sinks (`HashJoinBuildSink`, `HashAggregateSink`, `DistinctSink`, `SortSink`, `TopKSink`, `WindowSink`, `CteSpoolSink`, `ResultSink`).
-- **Scheduling & streaming ([`scheduler.rs`](../src/exec/pipeline/scheduler/mod.rs))**: Parallel-safe stages fan out over the database's `ExecThreadPool` ([`pool.rs`](../src/exec/pipeline/pool.rs)), bounded by `ExecutionConfig::worker_threads`. Its threads start on first use, park between stages and are joined when the `Database` is dropped; serial stages run on the coordinator thread. Results stream lazily through `PipelineBatchIter` / `SqlBatchStream` with cooperative `CancelToken` checks. Unordered `SELECT` row order is unspecified; DML scans run serially so `RETURNING` and `INSERT ... SELECT` are deterministic.
-- **Bounded memory & spilling ([`src/exec/spill/`](../src/exec/spill/))**: A lock-free `MemoryManager` enforces `memory_limit_bytes` with a soft `spill_trigger_ratio` via RAII `MemoryReservation` guards. Under pressure, `SortSink`/`TopKSink`/`WindowSink` spill sorted `.run` files and k-way merge (with streaming for oversized window partitions); `HashAggregateSink` and `DistinctSink` radix-partition to disk; `HashJoin` degrades to Grace hash join with recursive re-partitioning and a chunked skew fallback; `CteSpoolSink` spills sealed spools; and DBSP `ColumnarSpine`s tier into `.spine` runs bounded by `spine_mem_budget_bytes`.
+- **Scheduling & streaming ([`scheduler.rs`](../crates/fdb-query/src/exec/pipeline/scheduler/mod.rs))**: Parallel-safe stages fan out over the database's `ExecThreadPool` ([`pool.rs`](../crates/fdb-query/src/exec/pipeline/pool.rs)), bounded by `ExecutionConfig::worker_threads`. Its threads start on first use, park between stages and are joined when the `Database` is dropped; serial stages run on the coordinator thread. Results stream lazily through `PipelineBatchIter` / `SqlBatchStream` with cooperative `CancelToken` checks. Unordered `SELECT` row order is unspecified; DML scans run serially so `RETURNING` and `INSERT ... SELECT` are deterministic.
+- **Bounded memory & spilling ([`crates/fdb-query/src/exec/spill/`](../crates/fdb-query/src/exec/spill/))**: A lock-free `MemoryManager` enforces `memory_limit_bytes` with a soft `spill_trigger_ratio` via RAII `MemoryReservation` guards. Under pressure, `SortSink`/`TopKSink`/`WindowSink` spill sorted `.run` files and k-way merge (with streaming for oversized window partitions); `HashAggregateSink` and `DistinctSink` radix-partition to disk; `HashJoin` degrades to Grace hash join with recursive re-partitioning and a chunked skew fallback; `CteSpoolSink` spills sealed spools; and DBSP `ColumnarSpine`s tier into `.spine` runs bounded by `spine_mem_budget_bytes`.
 - **Run files & spill isolation**: Ephemeral `.run` and `.spine` files live under `<db_dir>/tmp_spill/` (or a database-specific child of `ExecutionConfig::spill_dir`), protected by a namespace lock with orphan cleanup on `Database::open`. Checksummed `"FDBR"` Format v1 run files (see [STORAGE_FORMAT.md §8.5](STORAGE_FORMAT.md#85-columnar-run-files-run--spine-fdbr-format-v1)) carry mandatory descriptor CRCs and persisted Bloom policies, are written without `fsync` in ephemeral mode, and unlink on last handle drop.
 
 See [EXECUTION.md](EXECUTION.md) for every operator, Grace/skew join mechanics, memory reservation transitions, and `ExecutionStats`.
@@ -356,9 +365,9 @@ See [EXECUTION.md](EXECUTION.md) for every operator, Grace/skew join mechanics, 
 
 ### Ordered query through scan, sort, and spill
 
-1. The binder resolves names into typed HIR, lowering builds a logical `PlanGraph`, and the stratified optimizer simplifies expressions, decorrelates subqueries, pushes filters, prunes columns, orders joins, and selects secondary access paths. `EXPLAIN LOGICAL` prints the optimized graph. ([`src/sql/binder/`](../src/sql/binder/mod.rs), [`src/sql/ir/lower.rs`](../src/sql/ir/lower.rs), [`src/sql/opt/mod.rs`](../src/sql/opt/mod.rs))
-2. The physical planner builds a `PipelinePlan` choosing `PaxMorselSource` or `IndexScanSource` feeding a `SortSink` (or `TopKSink` when `LIMIT` is present). Index scans fetch candidate `RowId`s and recheck MVCC visibility and residual predicates; both emit columnar `ExecBatch`es. ([`src/sql/planner.rs`](../src/sql/planner.rs), [`src/exec/pipeline/scan.rs`](../src/exec/pipeline/scan.rs))
-3. The scheduler drives batches into `SortSink`. Under memory pressure, `SortSink` writes sorted `.run` files, drops in-memory reservations, and finishes via k-way `MergeCursor` into the output stream (`SqlBatchStream` or collected `SqlResult`). ([`src/exec/pipeline/scheduler/mod.rs`](../src/exec/pipeline/scheduler/mod.rs), [`src/exec/pipeline/sort/mod.rs`](../src/exec/pipeline/sort/mod.rs), [`src/exec/spill/merge/mod.rs`](../src/exec/spill/merge/mod.rs), [`src/sql/executor.rs`](../src/sql/executor.rs))
+1. The binder resolves names into typed HIR, lowering builds a logical `PlanGraph`, and the stratified optimizer simplifies expressions, decorrelates subqueries, pushes filters, prunes columns, orders joins, and selects secondary access paths. `EXPLAIN LOGICAL` prints the optimized graph. ([`crates/fdb-query/src/sql/binder/`](../crates/fdb-query/src/sql/binder/mod.rs), [`crates/fdb-query/src/sql/ir/lower.rs`](../crates/fdb-query/src/sql/ir/lower.rs), [`crates/fdb-query/src/sql/opt/mod.rs`](../crates/fdb-query/src/sql/opt/mod.rs))
+2. The physical planner builds a `PipelinePlan` choosing `PaxMorselSource` or `IndexScanSource` feeding a `SortSink` (or `TopKSink` when `LIMIT` is present). Index scans fetch candidate `RowId`s and recheck MVCC visibility and residual predicates; both emit columnar `ExecBatch`es. ([`crates/fdb-query/src/sql/planner.rs`](../crates/fdb-query/src/sql/planner.rs), [`crates/fdb-query/src/exec/pipeline/scan.rs`](../crates/fdb-query/src/exec/pipeline/scan.rs))
+3. The scheduler drives batches into `SortSink`. Under memory pressure, `SortSink` writes sorted `.run` files, drops in-memory reservations, and finishes via k-way `MergeCursor` into the output stream (`SqlBatchStream` or collected `SqlResult`). ([`crates/fdb-query/src/exec/pipeline/scheduler/mod.rs`](../crates/fdb-query/src/exec/pipeline/scheduler/mod.rs), [`crates/fdb-query/src/exec/pipeline/sort/mod.rs`](../crates/fdb-query/src/exec/pipeline/sort/mod.rs), [`crates/fdb-query/src/exec/spill/merge/mod.rs`](../crates/fdb-query/src/exec/spill/merge/mod.rs), [`src/sql/executor.rs`](../src/sql/executor.rs))
 
 ---
 

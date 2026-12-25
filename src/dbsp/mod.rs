@@ -1,14 +1,9 @@
-//! DBSP (Database Stream Processor) Z-sets, Arrow columnar Z-set batches,
-//! incremental algebraic operators, and live materialized views.
+//! Live materialized views of a database, with their checkpoints. Z-sets, incremental operators and
+//! circuits are in `fdb-query`, and their names are public here too.
 
 pub(crate) mod checkpoint;
-pub mod circuit;
-pub mod operator;
-pub mod ops;
-pub mod retire;
 pub(crate) mod step;
 pub(crate) mod usage;
 pub mod view;
-pub mod zset;
 
-pub use zset::AbelianGroup;
+pub use fdb_query::dbsp::{AbelianGroup, circuit, operator, ops, retire, zset};

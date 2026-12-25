@@ -1,4 +1,5 @@
-//! Guards the repository's Markdown against identifiers that no longer exist anywhere in `src/`.
+//! Guards the repository's Markdown against identifiers that no longer exist anywhere in the code,
+//! and against links to files that do not exist.
 //!
 //! Scope is `docs/*.md` plus the repo-root `README.md` and `AGENTS.md`. The root files matter as
 //! much as `docs/`: they are the first thing a reader sees, and when this gate covered `docs/`
@@ -17,7 +18,7 @@
 //! only when the identifier is genuinely reintroduced into `src/`.
 
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// Identifiers deleted from `src/` that must not reappear in `docs/*.md` — not even as a
 /// historical aside, because a greppable name reads as a live API to both humans and tooling.
@@ -220,9 +221,8 @@ const FORBIDDEN_IDENTIFIERS: &[(&str, &str)] = &[
 /// Repo-root Markdown files that are part of the gate alongside `docs/*.md`.
 const ROOT_MARKDOWN_FILES: &[&str] = &["README.md", "AGENTS.md"];
 
-#[test]
-fn docs_do_not_mention_identifiers_removed_from_src() {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+/// `docs/*.md` and the files in the root.
+fn markdown_files(root: &Path) -> Vec<PathBuf> {
     let docs_dir = root.join("docs");
     let entries = fs::read_dir(&docs_dir)
         .unwrap_or_else(|err| panic!("cannot read {}: {err}", docs_dir.display()));
@@ -256,9 +256,14 @@ fn docs_do_not_mention_identifiers_removed_from_src() {
         );
         markdown_files.push(path);
     }
+    markdown_files
+}
 
+#[test]
+fn docs_do_not_mention_identifiers_removed_from_src() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let mut violations = Vec::new();
-    for path in &markdown_files {
+    for path in &markdown_files(root) {
         let label = path
             .strip_prefix(root)
             .unwrap_or(path)
@@ -283,4 +288,53 @@ fn docs_do_not_mention_identifiers_removed_from_src() {
         violations.len(),
         violations.join("\n")
     );
+}
+
+/// Targets of `[text](target)`, outside of code. Code can contain `](` too, such as `v[i](x)`.
+fn links(text: &str) -> Vec<(usize, String)> {
+    let mut found = Vec::new();
+    let mut fenced = false;
+    for (index, line) in text.lines().enumerate() {
+        if line.trim_start().starts_with("```") {
+            fenced = !fenced;
+        }
+        if fenced {
+            continue;
+        }
+        let mut rest = line;
+        while let Some(at) = rest.find("](") {
+            rest = &rest[at + 2..];
+            let Some(end) = rest.find(')') else { break };
+            found.push((index + 1, rest[..end].to_string()));
+        }
+    }
+    found
+}
+
+/// Files move between the crates, and nothing else would notice a link that stayed behind.
+#[test]
+fn links_in_the_docs_lead_to_a_file() {
+    let text = "a [b](c.md#d), [`e`](../f/)\n```\n[x](y)\n```\n[g](https://h)";
+    let targets = links(text);
+    assert_eq!(
+        targets,
+        [(1, "c.md#d"), (1, "../f/"), (5, "https://h")].map(|(l, t)| (l, t.to_string()))
+    );
+
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let (mut checked, mut broken) = (0, Vec::new());
+    for path in &markdown_files(root) {
+        for (line, target) in links(&fs::read_to_string(path).unwrap()) {
+            let file = target.split('#').next().unwrap();
+            if file.is_empty() || target.contains("://") {
+                continue;
+            }
+            checked += 1;
+            if !path.parent().unwrap().join(file).exists() {
+                broken.push(format!("{}:{line}: {target}", path.display()));
+            }
+        }
+    }
+    assert!(checked > 500, "only {checked} links");
+    assert!(broken.is_empty(), "{}", broken.join("\n"));
 }

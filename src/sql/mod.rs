@@ -4,21 +4,32 @@
 //! (vectorized push pipelines)
 //! -> [`executor`] (direct `OwnedTransaction` & parallel vectorized Arrow PAX pipelines).
 
-pub mod binder;
 pub mod executor;
-pub mod expr;
-pub mod ir;
-pub mod opt;
-pub mod planner;
-pub mod settings;
 mod statement;
 pub mod statement_plan;
 pub(crate) mod stats;
 pub(crate) mod temp_store;
-pub mod types;
 mod view_reader;
 mod view_write;
 pub mod views;
+
+// Queries are in `fdb-query`. Three modules have contents in both crates.
+pub use fdb_query::sql::{expr, ir, settings, types};
+pub mod binder {
+    pub use super::statement::*;
+    pub use fdb_query::sql::binder::*;
+}
+pub mod opt {
+    pub use fdb_query::sql::opt::*;
+    pub mod stats {
+        pub use crate::sql::stats::CatalogStats;
+        pub use fdb_query::sql::opt::stats::*;
+    }
+}
+pub mod planner {
+    pub use super::statement_plan::*;
+    pub use fdb_query::sql::planner::*;
+}
 
 use std::cell::Cell;
 use std::sync::{Arc, Mutex};

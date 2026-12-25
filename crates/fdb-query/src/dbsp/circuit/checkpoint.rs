@@ -1,0 +1,1082 @@
+//! The persistent shape of a circuit: which spines it has, what each one holds, and a byte
+//! description of the plan that gives their contents a meaning.
+//!
+//! A saved circuit is only valid for a circuit that computes the same thing in the same way, so
+//! [`DbspCircuit::describe_layout`] covers everything that decides how a spine is keyed or what
+//! its rows stand for. Two descriptions are compared byte for byte. They hold no estimate,
+//! registration ID or process-local number, and spell every enum as an explicit tag, so a
+//! rebuild of the same definition yields the same bytes.
+
+use super::*;
+use crate::dbsp::ops::{SlotRole, StateSlots};
+use crate::exec::batch::arrow_type_to_fdb;
+use crate::exec::spill::{BloomKeyExtractor, RunFileReader, SortKeyDir, SpineCapture};
+use crate::sql::binder::{AggKind, WindowFrameSpec, WindowFuncKind};
+use crate::sql::expr::{BinaryOp, ScalarFunc, UnaryOp};
+use crate::sql::ir::OrderKey;
+use crate::types::encode_str;
+
+/// Raise when an operator changes what it keeps in its spines while the plan stays the same.
+const CIRCUIT_STATE_VERSION: u32 = 1;
+
+/// Address of one spine: the operator's position in topological order, the role of the spine in
+/// it, and the aggregate it serves. The output spine sits one past the last operator.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[doc(hidden)]
+pub struct SlotId {
+    pub op: u32,
+    pub role: SlotRole,
+    pub agg: Option<u32>,
+}
+
+impl std::fmt::Display for SlotId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "operator {} {:?}", self.op, self.role)?;
+        match self.agg {
+            Some(agg) => write!(f, " of aggregate {agg}"),
+            None => Ok(()),
+        }
+    }
+}
+
+impl CircuitOp {
+    fn state(&self) -> Option<&dyn StateSlots> {
+        match self {
+            CircuitOp::Distinct { op, .. } => Some(op),
+            CircuitOp::BilinearJoin { op, .. } => Some(&**op),
+            CircuitOp::OuterJoin { op, .. } => Some(&**op),
+            CircuitOp::SemiJoin { op, .. } => Some(&**op),
+            CircuitOp::GroupBy { op, .. } => Some(op),
+            CircuitOp::Window { op, .. } => Some(op),
+            CircuitOp::TopK { op, .. } => Some(op),
+            CircuitOp::FixedPoint { op, .. } => Some(op),
+            CircuitOp::Scan { .. }
+            | CircuitOp::ViewScan { .. }
+            | CircuitOp::Values { .. }
+            | CircuitOp::RecursiveOutput { .. }
+            | CircuitOp::TableFunc { .. }
+            | CircuitOp::Empty { .. }
+            | CircuitOp::Filter { .. }
+            | CircuitOp::Project { .. }
+            | CircuitOp::UnionAll { .. }
+            | CircuitOp::Negate { .. } => None,
+        }
+    }
+
+    fn state_mut(&mut self) -> Option<&mut dyn StateSlots> {
+        match self {
+            CircuitOp::Distinct { op, .. } => Some(op),
+            CircuitOp::BilinearJoin { op, .. } => Some(&mut **op),
+            CircuitOp::OuterJoin { op, .. } => Some(&mut **op),
+            CircuitOp::SemiJoin { op, .. } => Some(&mut **op),
+            CircuitOp::GroupBy { op, .. } => Some(op),
+            CircuitOp::Window { op, .. } => Some(op),
+            CircuitOp::TopK { op, .. } => Some(op),
+            CircuitOp::FixedPoint { op, .. } => Some(op),
+            CircuitOp::Scan { .. }
+            | CircuitOp::ViewScan { .. }
+            | CircuitOp::Values { .. }
+            | CircuitOp::RecursiveOutput { .. }
+            | CircuitOp::TableFunc { .. }
+            | CircuitOp::Empty { .. }
+            | CircuitOp::Filter { .. }
+            | CircuitOp::Project { .. }
+            | CircuitOp::UnionAll { .. }
+            | CircuitOp::Negate { .. } => None,
+        }
+    }
+}
+
+impl DbspCircuit {
+    /// Every spine of this circuit in address order, the output spine last.
+    #[doc(hidden)]
+    pub fn slots(&self) -> Vec<(SlotId, &ColumnarSpine)> {
+        let mut out = Vec::new();
+        for (op, node) in (0u32..).zip(&self.ops) {
+            if let Some(state) = node.state() {
+                out.extend(
+                    state
+                        .slots()
+                        .into_iter()
+                        .map(|(role, agg, spine)| (SlotId { op, role, agg }, spine)),
+                );
+            }
+        }
+        out.push((self.output_slot(), &self.output_spine));
+        out
+    }
+
+    fn output_slot(&self) -> SlotId {
+        SlotId {
+            op: self.ops.len() as u32,
+            role: SlotRole::Output,
+            agg: None,
+        }
+    }
+
+    /// Immutable contents of every slot, all at the circuit's current cut.
+    #[doc(hidden)]
+    pub fn capture_slots(&self) -> Result<Vec<(SlotId, SpineCapture)>> {
+        if !self.bootstrapped {
+            return Err(Error::InvalidSchema(
+                "cannot checkpoint a DBSP circuit that was never seeded".into(),
+            ));
+        }
+        Ok(self
+            .slots()
+            .into_iter()
+            .map(|(id, spine)| (id, spine.capture()))
+            .collect())
+    }
+
+    /// Activate a freshly lowered circuit from saved runs instead of a snapshot scan.
+    ///
+    /// `runs` holds at most one run per slot; a slot without one was empty. Every run is checked
+    /// against its slot before any is installed, so an error leaves the circuit unseeded.
+    #[doc(hidden)]
+    pub fn restore_slots(&mut self, mut runs: HashMap<SlotId, Arc<RunFileReader>>) -> Result<()> {
+        if self.bootstrapped {
+            return Err(Error::InvalidSchema(
+                "DBSP circuit already bootstrapped".into(),
+            ));
+        }
+        let mut known = 0;
+        for (id, spine) in self.slots() {
+            if let Some(run) = runs.get(&id) {
+                known += 1;
+                if let Some(reason) = spine.restored_run_mismatch(run) {
+                    return Err(crate::exec::spill::spill_corrupt(
+                        run.path(),
+                        format!("cannot restore {id}: {reason}"),
+                    ));
+                }
+            }
+        }
+        if known != runs.len() {
+            return Err(Error::InvalidSchema(
+                "saved state has a slot that the circuit does not".into(),
+            ));
+        }
+        let output = self.output_slot();
+        for (op, node) in (0u32..).zip(&mut self.ops) {
+            if let Some(state) = node.state_mut() {
+                for (role, agg, spine) in state.slots_mut() {
+                    if let Some(run) = runs.remove(&SlotId { op, role, agg }) {
+                        spine.install_restored_run(run)?;
+                    }
+                }
+            }
+        }
+        if let Some(run) = runs.remove(&output) {
+            self.output_spine.install_restored_run(run)?;
+        }
+        self.finish_bootstrap();
+        Ok(())
+    }
+
+    /// Describe what the state of this circuit, lowered from `graph`, means. See the module
+    /// documentation.
+    #[doc(hidden)]
+    pub fn describe_layout(&self, graph: &PlanGraph) -> Result<Vec<u8>> {
+        let mut enc = LayoutEncoder {
+            graph,
+            out: Vec::new(),
+            cols: HashMap::new(),
+            nodes: HashMap::new(),
+            cte_owners: HashMap::new(),
+        };
+        enc.u32(CIRCUIT_STATE_VERSION);
+        let order = graph.topological_order()?;
+        if self.logical_op_map.len() != order.len() {
+            return Err(Error::InvalidSchema(
+                "circuit does not match the plan it was lowered from".into(),
+            ));
+        }
+        enc.len(order.len());
+        for (i, &id) in order.iter().enumerate() {
+            let &loc = self.logical_op_map.get(&id).ok_or_else(|| {
+                Error::InvalidSchema("circuit does not match the plan it was lowered from".into())
+            })?;
+            enc.location(loc);
+            enc.node(graph.node(id), loc, &self.ops)?;
+            enc.nodes.insert(id, i as u32);
+        }
+        enc.len(graph.output_cols.len());
+        for &col in &graph.output_cols {
+            enc.col(col);
+        }
+        let slots = self.slots();
+        enc.len(slots.len());
+        for (id, spine) in slots {
+            enc.slot(id, spine)?;
+        }
+        Ok(enc.out)
+    }
+}
+
+struct LayoutEncoder<'a> {
+    graph: &'a PlanGraph,
+    out: Vec<u8>,
+    /// Columns, nodes and recursive CTE owners by order of first appearance.
+    cols: HashMap<ColId, u32>,
+    nodes: HashMap<NodeId, u32>,
+    cte_owners: HashMap<CteId, u32>,
+}
+
+/// The byte that opens a node's layout. Each kind has its own, so the bytes after it are read
+/// for one kind only. `None` for a node that has no layout.
+fn node_tag(node: &RelNode) -> Option<u8> {
+    Some(match node {
+        RelNode::Scan { .. } => 0,
+        RelNode::ViewScan { .. } => 1,
+        RelNode::Values { .. } => 2,
+        RelNode::Empty { .. } => 3,
+        RelNode::Filter { .. } => 4,
+        RelNode::Project { .. } => 5,
+        RelNode::UnionAll { .. } => 6,
+        RelNode::Negate { .. } => 7,
+        RelNode::Join { .. } => 8,
+        RelNode::Aggregate { .. } => 9,
+        RelNode::Distinct { .. } => 10,
+        RelNode::Window { .. } => 11,
+        RelNode::TopK { .. } => 12,
+        RelNode::RecursiveGroup { .. } => 13,
+        RelNode::RecursiveSelfRef { .. } => 14,
+        RelNode::TableFunc { .. } => 15,
+        RelNode::RecursiveOutput { .. } => 16,
+        RelNode::Boundary { .. } => 17,
+        RelNode::Apply { .. } | RelNode::MultiwayJoin { .. } => return None,
+    })
+}
+
+impl LayoutEncoder<'_> {
+    fn u8(&mut self, v: u8) {
+        self.out.push(v);
+    }
+
+    fn u32(&mut self, v: u32) {
+        self.out.extend_from_slice(&v.to_le_bytes());
+    }
+
+    fn u64(&mut self, v: u64) {
+        self.out.extend_from_slice(&v.to_le_bytes());
+    }
+
+    fn i64(&mut self, v: i64) {
+        self.out.extend_from_slice(&v.to_le_bytes());
+    }
+
+    fn len(&mut self, n: usize) {
+        self.u64(n as u64);
+    }
+
+    fn bool(&mut self, v: bool) {
+        self.u8(u8::from(v));
+    }
+
+    fn ty(&mut self, ty: DataType) {
+        ty.encode(&mut self.out);
+    }
+
+    fn input(&mut self, id: NodeId) {
+        // Inputs precede their consumers in topological order.
+        let ordinal = self.nodes[&id];
+        self.u32(ordinal);
+    }
+
+    fn cte_owner(&mut self, id: CteId) {
+        let next = self.cte_owners.len() as u32;
+        let ordinal = *self.cte_owners.entry(id).or_insert(next);
+        self.u32(ordinal);
+    }
+
+    fn location(&mut self, loc: LogicalOpLocation) {
+        match loc {
+            LogicalOpLocation::Outer(sid) => {
+                self.u8(0);
+                self.u32(sid.0 as u32);
+            }
+            LogicalOpLocation::InnerSelfLeaf { owner } => {
+                self.u8(1);
+                self.u32(owner.0 as u32);
+            }
+            LogicalOpLocation::InnerStep { owner, inner_idx } => {
+                self.u8(2);
+                self.u32(owner.0 as u32);
+                self.u32(inner_idx);
+            }
+        }
+    }
+
+    fn join_kind(&mut self, kind: JoinKind) {
+        self.u8(match kind {
+            JoinKind::Inner => 0,
+            JoinKind::Left => 1,
+            JoinKind::Semi => 2,
+            JoinKind::Anti => 3,
+            JoinKind::Cross => 4,
+            JoinKind::Single => 5,
+            JoinKind::Mark { is_in: false } => 6,
+            JoinKind::Mark { is_in: true } => 7,
+            JoinKind::Asof => 8,
+            JoinKind::Full => 9,
+        });
+    }
+
+    fn col(&mut self, id: ColId) {
+        let next = self.cols.len() as u32;
+        let ordinal = *self.cols.entry(id).or_insert(next);
+        self.u32(ordinal);
+        if ordinal == next {
+            let ty = self.graph.col_info(id).data_type;
+            self.ty(ty);
+        }
+    }
+
+    fn cols(&mut self, ids: &[ColId]) {
+        self.len(ids.len());
+        for &id in ids {
+            self.col(id);
+        }
+    }
+
+    fn exprs(&mut self, exprs: &[MirExpr]) {
+        self.len(exprs.len());
+        for e in exprs {
+            self.expr(e);
+        }
+    }
+
+    fn opt_expr(&mut self, e: Option<&MirExpr>) {
+        self.bool(e.is_some());
+        if let Some(e) = e {
+            self.expr(e);
+        }
+    }
+
+    fn order(&mut self, keys: &[OrderKey]) {
+        self.len(keys.len());
+        for k in keys {
+            self.expr(&k.expr);
+            self.bool(k.asc);
+            self.bool(k.nulls_first);
+        }
+    }
+
+    fn binary_op_tag(op: BinaryOp) -> u8 {
+        match op {
+            BinaryOp::Add => 0,
+            BinaryOp::Sub => 1,
+            BinaryOp::Mul => 2,
+            BinaryOp::Div => 3,
+            BinaryOp::Mod => 4,
+            BinaryOp::Eq => 5,
+            BinaryOp::Ne => 6,
+            BinaryOp::Lt => 7,
+            BinaryOp::Le => 8,
+            BinaryOp::Gt => 9,
+            BinaryOp::Ge => 10,
+            BinaryOp::IsDistinctFrom => 11,
+            BinaryOp::IsNotDistinctFrom => 12,
+            BinaryOp::And => 13,
+            BinaryOp::Or => 14,
+            BinaryOp::Concat => 15,
+            BinaryOp::TsAdd => 16,
+            BinaryOp::TsSub => 17,
+            BinaryOp::TsDiff => 18,
+            BinaryOp::BitwiseAnd => 19,
+            BinaryOp::BitwiseOr => 20,
+            BinaryOp::BitwiseXor => 21,
+            BinaryOp::ShiftLeft => 22,
+            BinaryOp::ShiftRight => 23,
+        }
+    }
+
+    fn expr(&mut self, e: &MirExpr) {
+        crate::stack::guarded(|| self.expr_node(e));
+    }
+
+    fn expr_node(&mut self, e: &MirExpr) {
+        match e {
+            MirExpr::Col(c) => {
+                self.u8(0);
+                self.col(*c);
+            }
+            MirExpr::Param { index } => {
+                self.u8(1);
+                self.len(*index);
+            }
+            MirExpr::Literal(v) => {
+                self.u8(2);
+                // Floats are encoded by their bits, so -0.0 and NaN payloads stay distinct.
+                v.encode(&mut self.out);
+            }
+            MirExpr::Duration(us) => {
+                self.u8(13);
+                self.i64(*us);
+            }
+            MirExpr::Unary { op, expr } => {
+                self.u8(3);
+                self.u8(match op {
+                    UnaryOp::Neg => 0,
+                    UnaryOp::Pos => 1,
+                    UnaryOp::Not => 2,
+                    UnaryOp::BitwiseNot => 3,
+                });
+                self.expr(expr);
+            }
+            MirExpr::Binary { left, op, right } => {
+                self.u8(4);
+                self.u8(Self::binary_op_tag(*op));
+                self.expr(left);
+                self.expr(right);
+            }
+            MirExpr::IsNull(e) => {
+                self.u8(5);
+                self.expr(e);
+            }
+            MirExpr::IsNotNull(e) => {
+                self.u8(6);
+                self.expr(e);
+            }
+            MirExpr::Between {
+                expr,
+                low,
+                high,
+                negated,
+            } => {
+                self.u8(7);
+                self.bool(*negated);
+                self.expr(expr);
+                self.expr(low);
+                self.expr(high);
+            }
+            MirExpr::InList {
+                expr,
+                list,
+                negated,
+            } => {
+                self.u8(8);
+                self.bool(*negated);
+                self.expr(expr);
+                self.exprs(list);
+            }
+            MirExpr::Like {
+                expr,
+                pattern,
+                negated,
+                case_insensitive,
+            } => {
+                self.u8(9);
+                self.bool(*negated);
+                self.bool(*case_insensitive);
+                self.expr(expr);
+                self.expr(pattern);
+            }
+            MirExpr::Case {
+                operand,
+                when_then,
+                else_expr,
+            } => {
+                self.u8(10);
+                self.opt_expr(operand.as_deref());
+                self.len(when_then.len());
+                for (w, t) in when_then {
+                    self.expr(w);
+                    self.expr(t);
+                }
+                self.opt_expr(else_expr.as_deref());
+            }
+            MirExpr::Cast { expr, target } => {
+                self.u8(11);
+                self.ty(*target);
+                self.expr(expr);
+            }
+            MirExpr::ScalarFunc { func, args } => {
+                self.u8(12);
+                match func {
+                    ScalarFunc::Lower => self.u8(0),
+                    ScalarFunc::Upper => self.u8(1),
+                    ScalarFunc::Length => self.u8(2),
+                    ScalarFunc::Substring => self.u8(3),
+                    ScalarFunc::Trim => self.u8(4),
+                    ScalarFunc::Concat => self.u8(5),
+                    ScalarFunc::Coalesce => self.u8(6),
+                    ScalarFunc::NullIf => self.u8(7),
+                    ScalarFunc::Abs => self.u8(8),
+                    ScalarFunc::Power => self.u8(9),
+                    ScalarFunc::Sqrt => self.u8(10),
+                    ScalarFunc::Cbrt => self.u8(11),
+                    ScalarFunc::Exp => self.u8(12),
+                    ScalarFunc::Ln => self.u8(13),
+                    ScalarFunc::Log10 => self.u8(14),
+                    ScalarFunc::Log2 => self.u8(15),
+                    ScalarFunc::LogBase => self.u8(16),
+                    ScalarFunc::Floor => self.u8(17),
+                    ScalarFunc::Ceil => self.u8(18),
+                    ScalarFunc::Round => self.u8(19),
+                    ScalarFunc::Trunc => self.u8(20),
+                    ScalarFunc::Sign => self.u8(21),
+                    ScalarFunc::Mod => self.u8(22),
+                    ScalarFunc::Pi => self.u8(23),
+                    ScalarFunc::Degrees => self.u8(24),
+                    ScalarFunc::Radians => self.u8(25),
+                    ScalarFunc::Greatest => self.u8(26),
+                    ScalarFunc::Least => self.u8(27),
+                    ScalarFunc::MakeArray(dt) => {
+                        self.u8(28);
+                        self.ty(*dt);
+                    }
+                    ScalarFunc::ArrayCat => self.u8(29),
+                    ScalarFunc::ArrayAppend => self.u8(30),
+                    ScalarFunc::ArrayPrepend => self.u8(31),
+                    ScalarFunc::ArrayIndex => self.u8(32),
+                    ScalarFunc::ArraySlice => self.u8(33),
+                    ScalarFunc::Cardinality => self.u8(34),
+                    ScalarFunc::ArrayLength => self.u8(35),
+                    ScalarFunc::ArrayPosition => self.u8(36),
+                    ScalarFunc::ArrayContains => self.u8(37),
+                    ScalarFunc::ArrayContainsAll => self.u8(38),
+                    ScalarFunc::ArrayContainedBy => self.u8(39),
+                    ScalarFunc::ArrayOverlap => self.u8(40),
+                    ScalarFunc::ArrayAny(op) => {
+                        self.u8(41);
+                        self.u8(Self::binary_op_tag(*op));
+                    }
+                    ScalarFunc::ArrayAll(op) => {
+                        self.u8(42);
+                        self.u8(Self::binary_op_tag(*op));
+                    }
+                    ScalarFunc::Hash64 => self.u8(43),
+                    ScalarFunc::Random => self.u8(44),
+                    ScalarFunc::SetSeed => self.u8(45),
+                    ScalarFunc::BitCount => self.u8(46),
+                    ScalarFunc::ArrayDistinct => self.u8(47),
+                    ScalarFunc::ArraySort => self.u8(48),
+                    ScalarFunc::Ntile => self.u8(49),
+                    ScalarFunc::RowKey => self.u8(50),
+                    ScalarFunc::RowText => self.u8(51),
+                }
+                self.exprs(args);
+            }
+        }
+    }
+
+    fn frame(&mut self, frame: &WindowFrameSpec) {
+        self.u8(match frame.units {
+            WindowFrameUnits::Rows => 0,
+            WindowFrameUnits::Range => 1,
+            WindowFrameUnits::RangeMicros => 2,
+        });
+        for bound in [frame.start, frame.end] {
+            let (tag, n) = match bound {
+                WindowFrameBoundSpec::UnboundedPreceding => (0, 0),
+                WindowFrameBoundSpec::Preceding(n) => (1, n),
+                WindowFrameBoundSpec::CurrentRow => (2, 0),
+                WindowFrameBoundSpec::Following(n) => (3, n),
+                WindowFrameBoundSpec::UnboundedFollowing => (4, 0),
+            };
+            self.u8(tag);
+            self.u64(n);
+        }
+    }
+
+    fn node(&mut self, node: &RelNode, loc: LogicalOpLocation, ops: &[CircuitOp]) -> Result<()> {
+        if let Some(tag) = node_tag(node) {
+            self.u8(tag);
+        }
+        match node {
+            RelNode::Scan {
+                table_id,
+                cols,
+                pushed_filters,
+                ..
+            } => {
+                self.u32(table_id.0);
+                self.len(cols.len());
+                for &(source, col) in cols {
+                    match source {
+                        TableColRef::User(i) => {
+                            self.u8(0);
+                            self.len(i);
+                        }
+                        TableColRef::RowId => self.u8(1),
+                    }
+                    self.col(col);
+                }
+                self.exprs(pushed_filters);
+            }
+            RelNode::ViewScan { cols, .. } => {
+                let LogicalOpLocation::Outer(sid) = loc else {
+                    return Err(Error::InvalidSchema(
+                        "circuit does not match the plan it was lowered from".into(),
+                    ));
+                };
+                let Some(CircuitOp::ViewScan { view_id, .. }) = ops.get(sid.0) else {
+                    return Err(Error::InvalidSchema(
+                        "circuit does not match the plan it was lowered from".into(),
+                    ));
+                };
+                self.u32(view_id.0);
+                self.len(cols.len());
+                for &(source, col) in cols {
+                    self.len(source);
+                    self.col(col);
+                }
+            }
+            RelNode::Values { cols, rows } => {
+                self.cols(cols);
+                self.len(rows.len());
+                for row in rows {
+                    self.exprs(row);
+                }
+            }
+            RelNode::Empty { cols } => {
+                self.cols(cols);
+            }
+            RelNode::TableFunc {
+                input,
+                kind,
+                args,
+                output_cols,
+            } => {
+                self.u8(u8::from(input.is_some()));
+                if let Some(inp) = input {
+                    self.input(*inp);
+                }
+                match kind {
+                    crate::sql::binder::TableFuncKind::GenerateSeries {
+                        elem_type,
+                        with_ordinality,
+                    } => {
+                        self.u8(0);
+                        self.ty(*elem_type);
+                        self.bool(*with_ordinality);
+                    }
+                    crate::sql::binder::TableFuncKind::Unnest { with_ordinality } => {
+                        self.u8(1);
+                        self.bool(*with_ordinality);
+                    }
+                }
+                self.exprs(args);
+                self.cols(output_cols);
+            }
+            RelNode::Filter { input, predicates } => {
+                self.input(*input);
+                self.exprs(predicates);
+            }
+            RelNode::Project { input, exprs } => {
+                self.input(*input);
+                self.len(exprs.len());
+                for (col, e) in exprs {
+                    self.expr(e);
+                    self.col(*col);
+                }
+            }
+            RelNode::UnionAll {
+                inputs,
+                output_cols,
+            } => {
+                self.len(inputs.len());
+                for &id in inputs {
+                    self.input(id);
+                }
+                self.cols(output_cols);
+            }
+            RelNode::Negate { input } | RelNode::Boundary { input } => {
+                self.input(*input);
+            }
+            RelNode::Join {
+                left,
+                right,
+                kind,
+                mark_col,
+                eq_keys,
+                residual,
+                range_pred,
+            } => {
+                self.input(*left);
+                self.input(*right);
+                self.join_kind(*kind);
+                self.bool(mark_col.is_some());
+                if let Some(col) = mark_col {
+                    self.col(*col);
+                }
+                self.len(eq_keys.len());
+                for k in eq_keys {
+                    self.expr(&k.left);
+                    self.expr(&k.right);
+                    self.bool(k.null_safe);
+                }
+                self.exprs(residual);
+                self.bool(range_pred.is_some());
+                if let Some(rp) = range_pred {
+                    self.expr(&rp.left_ts);
+                    self.expr(&rp.right_ts);
+                    match &rp.mode {
+                        crate::sql::ir::RangeJoinMode::Band {
+                            lower_offset,
+                            lower_inclusive,
+                            upper_offset,
+                            upper_inclusive,
+                            left_min_safe,
+                            left_max_safe,
+                            right_min_safe,
+                            right_max_safe,
+                            has_ts_diff,
+                        } => {
+                            self.u8(0);
+                            self.out.extend_from_slice(&lower_offset.to_le_bytes());
+                            self.bool(*lower_inclusive);
+                            self.out.extend_from_slice(&upper_offset.to_le_bytes());
+                            self.bool(*upper_inclusive);
+                            self.i64(*left_min_safe);
+                            self.i64(*left_max_safe);
+                            self.i64(*right_min_safe);
+                            self.i64(*right_max_safe);
+                            self.bool(*has_ts_diff);
+                        }
+                        crate::sql::ir::RangeJoinMode::AsofPredecessor => {
+                            self.u8(1);
+                        }
+                    }
+                    self.cols(&rp.asof_tie_cols);
+                }
+            }
+            RelNode::Aggregate {
+                input,
+                group_by,
+                aggs,
+            } => {
+                self.input(*input);
+                self.cols(group_by);
+                self.len(aggs.len());
+                for (col, agg) in aggs {
+                    self.u8(match agg.kind {
+                        AggKind::CountStar => 0,
+                        AggKind::Count => 1,
+                        AggKind::Sum => 2,
+                        AggKind::Avg => 3,
+                        AggKind::Min => 4,
+                        AggKind::Max => 5,
+                        AggKind::ArgMin => 6,
+                        AggKind::ArgMax => 7,
+                        AggKind::ArrayAgg => 8,
+                        AggKind::StringAgg => 9,
+                        AggKind::BitAnd => 10,
+                        AggKind::BitOr => 11,
+                        AggKind::BitXor => 12,
+                        AggKind::Variance { sample, sqrt } => {
+                            13 + u8::from(sample) + 2 * u8::from(sqrt)
+                        }
+                        AggKind::Mode => 17,
+                    });
+                    self.exprs(&agg.args);
+                    self.opt_expr(agg.filter.as_ref());
+                    self.bool(agg.distinct);
+                    self.order(&agg.order_by);
+                    self.ty(agg.output_type);
+                    self.col(*col);
+                }
+            }
+            RelNode::Distinct { input } => {
+                self.input(*input);
+            }
+            RelNode::Window {
+                input,
+                partition_by,
+                order_by,
+                funcs,
+            } => {
+                self.input(*input);
+                self.exprs(partition_by);
+                self.order(order_by);
+                self.len(funcs.len());
+                for (col, f) in funcs {
+                    self.u8(match f.func {
+                        WindowFuncKind::RowNumber => 0,
+                        WindowFuncKind::Rank => 1,
+                        WindowFuncKind::DenseRank => 2,
+                        WindowFuncKind::Lag => 3,
+                        WindowFuncKind::Lead => 4,
+                        WindowFuncKind::FirstValue => 5,
+                        WindowFuncKind::LastValue => 6,
+                        WindowFuncKind::CountStar => 7,
+                        WindowFuncKind::Count => 8,
+                        WindowFuncKind::Sum => 9,
+                        WindowFuncKind::Avg => 10,
+                        WindowFuncKind::Min => 11,
+                        WindowFuncKind::Max => 12,
+                        WindowFuncKind::NthValue => 13,
+                    });
+                    self.exprs(&f.args);
+                    self.frame(&f.frame);
+                    self.ty(f.output_type);
+                    self.col(*col);
+                }
+            }
+            RelNode::TopK {
+                input,
+                order_by,
+                limit,
+                offset,
+            } => {
+                self.input(*input);
+                self.order(order_by);
+                self.opt_expr(limit.as_ref());
+                self.opt_expr(offset.as_ref());
+            }
+            RelNode::RecursiveGroup { members } => {
+                let LogicalOpLocation::Outer(sid) = loc else {
+                    return Err(Error::InvalidSchema(
+                        "circuit does not match the plan it was lowered from".into(),
+                    ));
+                };
+                let Some(CircuitOp::FixedPoint {
+                    bases,
+                    captured,
+                    op,
+                }) = ops.get(sid.0)
+                else {
+                    return Err(Error::InvalidSchema(
+                        "circuit does not match the plan it was lowered from".into(),
+                    ));
+                };
+                self.len(members.len());
+                for (m, base) in members.iter().zip(bases) {
+                    self.cte_owner(m.cte_id);
+                    self.bool(m.mode.distinct());
+                    self.cols(&m.output_cols);
+                    self.len(m.anchors.len());
+                    for &anchor in &m.anchors {
+                        self.input(anchor);
+                    }
+                    self.len(m.steps.len());
+                    for &step in &m.steps {
+                        self.input(step);
+                    }
+                    if let Some(base) = base {
+                        self.u32(base.0 as u32);
+                    }
+                }
+                self.len(captured.len());
+                for cap in captured {
+                    self.u32(cap.0 as u32);
+                }
+                self.bool(op.always_empty_step());
+                // Nodes encode expressions and join kinds. Also bind each
+                // physical trace ordinal to its variant and input positions.
+                for word in op.feedback_layout() {
+                    self.u32(word);
+                }
+            }
+            RelNode::RecursiveOutput {
+                group,
+                cte_id,
+                cols,
+            } => {
+                self.input(*group);
+                self.cte_owner(*cte_id);
+                self.cols(cols);
+            }
+            RelNode::RecursiveSelfRef { cte_id, cols, .. } => {
+                let LogicalOpLocation::InnerSelfLeaf { owner } = loc else {
+                    return Err(Error::InvalidSchema(
+                        "circuit does not match the plan it was lowered from".into(),
+                    ));
+                };
+                self.cte_owner(*cte_id);
+                self.cols(cols);
+                self.u32(owner.0 as u32);
+            }
+            RelNode::MultiwayJoin { .. } => {
+                return Err(Error::ViewNotIncremental(
+                    "multiway joins are not supported in materialized views".into(),
+                ));
+            }
+            RelNode::Apply { .. } => {
+                return Err(Error::ViewNotIncremental(
+                    "correlated subquery (Apply) could not be decorrelated".into(),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn dir(&mut self, dir: SortKeyDir) {
+        self.bool(dir.asc);
+        self.bool(dir.nulls_first);
+    }
+
+    fn slot(&mut self, id: SlotId, spine: &ColumnarSpine) -> Result<()> {
+        self.u32(id.op);
+        self.u8(id.role as u8);
+        self.bool(id.agg.is_some());
+        self.u32(id.agg.unwrap_or(0));
+        let schema = spine.schema();
+        self.len(schema.fields().len());
+        for field in schema.fields() {
+            encode_str(field.name(), &mut self.out);
+            let ty = arrow_type_to_fdb(field.data_type())?;
+            self.ty(ty);
+            self.bool(field.is_nullable());
+        }
+        let dirs = spine.key_spec().sort_dirs(schema);
+        self.u8(match spine.key_spec() {
+            SpineKeySpec::FullRow => 0,
+            SpineKeySpec::SortPrefix { .. } => 1,
+            SpineKeySpec::External { .. } => 2,
+        });
+        if let SpineKeySpec::SortPrefix {
+            prefix_cols,
+            append_row_tiebreaker,
+            ..
+        } = spine.key_spec()
+        {
+            self.len(prefix_cols.len());
+            for &(col, _) in prefix_cols {
+                self.len(col);
+            }
+            self.bool(*append_row_tiebreaker);
+        }
+        self.len(dirs.len());
+        for dir in dirs {
+            self.dir(dir);
+        }
+        match spine.key_spec().bloom_extractor() {
+            BloomKeyExtractor::FullKey => self.u8(0),
+            BloomKeyExtractor::SortPrefix(cols) => {
+                self.u8(1);
+                self.len(cols.len());
+                for (ty, dir) in cols {
+                    self.ty(ty);
+                    self.dir(dir);
+                }
+            }
+            BloomKeyExtractor::JoinPrefix(types) => {
+                self.u8(2);
+                self.len(types.len());
+                for ty in types {
+                    self.ty(ty);
+                }
+            }
+        }
+        self.bool(spine.bloom_enabled());
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::node_tag;
+    use crate::sql::binder::{CteId, JoinKind, TableFuncKind};
+    use crate::sql::ir::{ApplyKind, NodeId, RecursiveSelfRole, RelNode};
+    use crate::types::{DataType, TableId};
+
+    #[test]
+    fn every_plan_node_kind_has_its_own_layout_tag() {
+        // F-03: RecursiveOutput reused TableFunc's tag. `node_tag` matches exhaustively, so a
+        // new kind must be added here and to the list below.
+        let n = NodeId(0);
+        let nodes = [
+            RelNode::Scan {
+                table_id: TableId(1),
+                table_name: String::new(),
+                schema_version: 0,
+                cols: Vec::new(),
+                row_id_range: None,
+                pushed_filters: Vec::new(),
+                index_hint: None,
+            },
+            RelNode::ViewScan {
+                view_name: String::new(),
+                registration_id: 0,
+                cols: Vec::new(),
+            },
+            RelNode::Values {
+                cols: Vec::new(),
+                rows: Vec::new(),
+            },
+            RelNode::Empty { cols: Vec::new() },
+            RelNode::TableFunc {
+                input: None,
+                kind: TableFuncKind::GenerateSeries {
+                    elem_type: DataType::Int64,
+                    with_ordinality: false,
+                },
+                args: Vec::new(),
+                output_cols: Vec::new(),
+            },
+            RelNode::Filter {
+                input: n,
+                predicates: Vec::new(),
+            },
+            RelNode::Project {
+                input: n,
+                exprs: Vec::new(),
+            },
+            RelNode::UnionAll {
+                inputs: Vec::new(),
+                output_cols: Vec::new(),
+            },
+            RelNode::Negate { input: n },
+            RelNode::Boundary { input: n },
+            RelNode::Join {
+                left: n,
+                right: n,
+                kind: JoinKind::Inner,
+                mark_col: None,
+                eq_keys: Vec::new(),
+                residual: Vec::new(),
+                range_pred: None,
+            },
+            RelNode::Aggregate {
+                input: n,
+                group_by: Vec::new(),
+                aggs: Vec::new(),
+            },
+            RelNode::Distinct { input: n },
+            RelNode::Window {
+                input: n,
+                partition_by: Vec::new(),
+                order_by: Vec::new(),
+                funcs: Vec::new(),
+            },
+            RelNode::TopK {
+                input: n,
+                order_by: Vec::new(),
+                limit: None,
+                offset: None,
+            },
+            RelNode::RecursiveGroup {
+                members: Vec::new(),
+            },
+            RelNode::RecursiveOutput {
+                group: n,
+                cte_id: CteId(0),
+                cols: Vec::new(),
+            },
+            RelNode::RecursiveSelfRef {
+                role: RecursiveSelfRole::Working,
+                cte_id: CteId(0),
+                cols: Vec::new(),
+            },
+        ];
+        let mut tags: Vec<u8> = nodes
+            .iter()
+            .map(|node| node_tag(node).expect("node kind has a layout"))
+            .collect();
+        tags.sort_unstable();
+        let before = tags.len();
+        tags.dedup();
+        assert_eq!(tags.len(), before, "two plan node kinds share a layout tag");
+
+        let apply = RelNode::Apply {
+            outer: n,
+            inner: n,
+            kind: ApplyKind::Inner,
+            correlated_cols: Vec::new(),
+        };
+        assert_eq!(node_tag(&apply), None);
+    }
+}

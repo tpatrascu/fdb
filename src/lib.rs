@@ -11,24 +11,24 @@
 
 pub mod btree;
 pub mod cdc;
-pub mod checksum;
 pub mod db;
 pub mod dbsp;
-pub mod error;
 pub mod exec;
 pub mod index;
 pub mod ingest;
 pub mod mvcc;
 pub mod page;
-mod private_fs;
 pub mod rights;
 pub mod sql;
-mod stack;
 pub mod storage;
-#[cfg(any(test, feature = "test-hooks"))]
-pub(crate) mod test_alloc;
-pub mod types;
 pub mod wal;
+
+pub use fdb_query::{checksum, error, types};
+pub(crate) use fdb_query::{private_fs, stack};
+
+/// Counts for the hooks of both crates.
+#[cfg(test)]
+pub(crate) use fdb_query::test_alloc;
 
 #[cfg(test)]
 #[global_allocator]

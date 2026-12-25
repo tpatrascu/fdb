@@ -52,7 +52,7 @@ table, index, and four rows are durable as soon as `fdb-sql` exits.
 ## Inspect how the query runs
 
 Use `EXPLAIN` to inspect the physical execution pipelines and `EXPLAIN LOGICAL` to inspect the
-optimized logical `PlanGraph` IR before target lowering ([planner.rs](../src/sql/planner.rs)).
+optimized logical `PlanGraph` IR before target lowering ([planner.rs](../crates/fdb-query/src/sql/planner.rs)).
 
 ```bash
 cargo run --locked --bin fdb-sql -- "$db_dir" -c "
@@ -111,8 +111,8 @@ Captured output:
 (4 row(s))
 ```
 
-In the logical IR ([ir/mod.rs](../src/sql/ir/mod.rs)), `RelNode::TopK` represents any `ORDER BY`
-with an optional `LIMIT`/`OFFSET`; target lowering in [planner.rs](../src/sql/planner.rs) turns it
+In the logical IR ([ir/mod.rs](../crates/fdb-query/src/sql/ir/mod.rs)), `RelNode::TopK` represents any `ORDER BY`
+with an optional `LIMIT`/`OFFSET`; target lowering in [planner.rs](../crates/fdb-query/src/sql/planner.rs) turns it
 into a full `Sort` sink when there is no `LIMIT`, and into a bounded `TopK` sink when `LIMIT` is
 present. See [SQL.md](SQL.md#reading-explain-output) and [SQL_INTERNALS.md](SQL_INTERNALS.md) for
 more on reading plans.
@@ -264,7 +264,7 @@ Notice three details:
    predicate pushdown.
 3. After `CREATE INDEX idx_orders_customer ON orders (customer)`, `CREATE INDEX` backfilled the
    five existing rows into the secondary B+ tree and access-path extraction
-   ([access_path.rs](../src/sql/opt/access_path.rs)) immediately chose `IndexScan` with
+   ([access_path.rs](../crates/fdb-query/src/sql/opt/access_path.rs)) immediately chose `IndexScan` with
    `eq_prefix=['alice']`.
 
 ---
@@ -333,7 +333,7 @@ out by `HAVING SUM(o.qty * i.price) >= 50`.
 
 In the `EXPLAIN` output, notice how column pruning keeps projections narrow (`items` reads only
 columns `[0, 2]` — `id` and `price`, skipping `category` — and `orders` reads only `[1, 2, 3]`,
-skipping `order_id`), and how the scheduler ([scheduler.rs](../src/exec/pipeline/scheduler/mod.rs))
+skipping `order_id`), and how the scheduler ([scheduler.rs](../crates/fdb-query/src/exec/pipeline/scheduler/mod.rs))
 splits the query at pipeline breakers (`HashJoinBuildSink`, `HashAggregate`, `Sort`):
 
 ```mermaid
@@ -346,7 +346,7 @@ flowchart LR
     S --> F["FinalPipeline (SpoolSource #1)"]
 ```
 
-Every pipeline breaker reserves memory from `MemoryManager` ([mod.rs](../src/exec/spill/mod.rs))
+Every pipeline breaker reserves memory from `MemoryManager` ([mod.rs](../crates/fdb-query/src/exec/spill/mod.rs))
 and spills temporary `.run` files under `<db_dir>/tmp_spill` if a large query crosses the spill
 threshold. See [EXECUTION.md](EXECUTION.md) for the vectorized pipeline internals.
 
@@ -407,8 +407,8 @@ Captured output:
 ```
 
 Compare this plan with the earlier unbounded `ORDER BY id`: instead of sorting the entire table
-with `Sort`, target lowering ([planner.rs](../src/sql/planner.rs)) emits `TopK` (`TopKSink` in
-[sort.rs](../src/exec/pipeline/sort/mod.rs)), which maintains only the top `limit + offset` rows rather
+with `Sort`, target lowering ([planner.rs](../crates/fdb-query/src/sql/planner.rs)) emits `TopK` (`TopKSink` in
+[sort.rs](../crates/fdb-query/src/exec/pipeline/sort/mod.rs)), which maintains only the top `limit + offset` rows rather
 than buffering every row in the input.
 
 ---
@@ -527,7 +527,7 @@ Keep two rules in mind when using explicit transactions in `fdb`:
 
 `CREATE MATERIALIZED VIEW [IF NOT EXISTS] <name> [REFRESH SYNC | ASYNC] AS <select>` compiles any
 incrementalizable SQL query through the optimizer into a live spine-backed DBSP `MaterializedView`
-([view.rs](../src/dbsp/view.rs), [circuit.rs](../src/dbsp/circuit/mod.rs), and [views.rs](../src/sql/views.rs)).
+([view.rs](../src/dbsp/view.rs), [circuit.rs](../crates/fdb-query/src/dbsp/circuit/mod.rs), and [views.rs](../src/sql/views.rs)).
 When the view is created, `fdb` seeds it from the current table state; after that, every committed
 `INSERT`, `UPDATE`, and `DELETE` pushes consolidated Z-set deltas into the view in commit-timestamp
 order (`REFRESH SYNC`, default) or through a background worker tailing CDC (`REFRESH ASYNC`).
@@ -623,11 +623,11 @@ Look closely at what happened to `category_summary` without any `REFRESH` comman
 - Inserting `(6, 'book', 35)` raised `book` from `(3, 60, 30)` to `(4, 95, 35)`.
 - Updating item `4` (`game`, `45 -> 50`) and deleting item `5` (`game`, `60` — the previous
   maximum!) updated `game` from `(2, 105, 60)` to `(1, 50, 50)`: DBSP's `IncrementalGroupBy`
-  ([operator.rs](../src/dbsp/operator.rs)) maintains an ordered multiset per group for `MIN`/`MAX`
+  ([operator.rs](../crates/fdb-query/src/dbsp/operator.rs)) maintains an ordered multiset per group for `MIN`/`MAX`
   so deleting the current maximum exposes `50` immediately without rescanning `items`.
 - The rolled-back `INSERT INTO items VALUES (99, 'toy', 500)` never emitted a committed delta, so
   no `toy` group appeared.
-- Reading `category_summary` uses `MaterializedViewScan` ([plan.rs](../src/exec/pipeline/plan.rs)),
+- Reading `category_summary` uses `MaterializedViewScan` ([plan.rs](../crates/fdb-query/src/exec/pipeline/plan.rs)),
   which reads directly from the maintained view state rather than rescanning `items`.
 
 ```mermaid
@@ -673,7 +673,7 @@ Inside `$db_dir`, `fdb` maintains a small, self-contained set of files:
 | `cdc/manifest.current` | Present once CDC recording is active: atomic manifest listing sealed/active `.clog` segments and durable CDC slots ([cdc/manifest.rs](../src/cdc/manifest.rs)) |
 | `cdc/seg_*.clog` | Present once CDC frames are written: commit-ordered logical Z-set delta segments ([cdc/segment.rs](../src/cdc/segment.rs)) |
 | `fdb.lock` | Exclusive advisory lock file preventing concurrent writable opens (may remain on disk after close; [db.rs](../src/db/mod.rs)) |
-| `tmp_spill/` | Created on demand for bounded-memory spill runs when a query exceeds its spill threshold ([exec/spill/mod.rs](../src/exec/spill/mod.rs)) |
+| `tmp_spill/` | Created on demand for bounded-memory spill runs when a query exceeds its spill threshold ([exec/spill/mod.rs](../crates/fdb-query/src/exec/spill/mod.rs)) |
 
 ### Database summary
 

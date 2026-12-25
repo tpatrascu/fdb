@@ -220,12 +220,25 @@ dependencies = [
  "arrow-arith",
  "arrow-array",
  "arrow-buffer",
+ "arrow-schema",
+ "arrow-select",
+ "fdb-query",
+ "libc",
+ "sqlparser",
+]
+
+[[package]]
+name = "fdb-query"
+version = "0.1.0"
+dependencies = [
+ "arrow-arith",
+ "arrow-array",
+ "arrow-buffer",
  "arrow-data",
  "arrow-ord",
  "arrow-schema",
  "arrow-select",
  "getrandom",
- "libc",
  "sqlparser",
  "stacker",
 ]

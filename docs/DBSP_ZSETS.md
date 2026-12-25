@@ -1,6 +1,6 @@
-# DBSP Z-Sets and Incremental Materialized Views (`src/dbsp/`)
+# DBSP Z-Sets and Incremental Materialized Views (`crates/fdb-query/src/dbsp/`, `src/dbsp/`)
 
-`fdb` implements **DBSP (Database Stream Processor)** Z-sets ([Budiu et al., VLDB 2023](https://www.vldb.org/pvldb/vol16/p1601-budiu.pdf)) in [`src/dbsp/`](../src/dbsp/) as **Layer 3** on top of purely relational PAX storage (Layer 1) and the commit-ordered logical Z-set CDC stream (Layer 2). Base-table leaves carry no per-slot weight column; instead, each commit consolidates row mutations into pure Z-set deltas (`ExecBatch` with signed `i64` weights) and feeds them to unified out-of-core spine-backed materialized views (`MaterializedView`, backed by `DbspCircuit` and size-tiered `ColumnarSpine`s) — either inline at commit Stage 3 (`ViewRefreshMode::Sync`) or via a background worker tailing `CdcReader` (`ViewRefreshMode::Async`).
+`fdb` implements **DBSP (Database Stream Processor)** Z-sets ([Budiu et al., VLDB 2023](https://www.vldb.org/pvldb/vol16/p1601-budiu.pdf)) in [`crates/fdb-query/src/dbsp/`](../crates/fdb-query/src/dbsp/) (operators and circuits) and [`src/dbsp/`](../src/dbsp/) (the views of a database) as **Layer 3** on top of purely relational PAX storage (Layer 1) and the commit-ordered logical Z-set CDC stream (Layer 2). Base-table leaves carry no per-slot weight column; instead, each commit consolidates row mutations into pure Z-set deltas (`ExecBatch` with signed `i64` weights) and feeds them to unified out-of-core spine-backed materialized views (`MaterializedView`, backed by `DbspCircuit` and size-tiered `ColumnarSpine`s) — either inline at commit Stage 3 (`ViewRefreshMode::Sync`) or via a background worker tailing `CdcReader` (`ViewRefreshMode::Async`).
 
 - Logical CDC stream, durable slots, and commit-time delta consolidation: [CDC.md](CDC.md).
 - Full SQL dialect, planner, and CLI reference: [SQL.md](SQL.md), [SQL_INTERNALS.md](SQL_INTERNALS.md).
@@ -18,9 +18,9 @@ A **Z-set** over a tuple domain $A$ is a finite-support function $f: A \to \math
 - `weight == 0` represents absence (**zero-weight elimination**: keys whose weight sums to `0` are deleted immediately from maps),
 - an `UPDATE` `old_row -> new_row` is simply `(-1, old_row) + (+1, new_row)`.
 
-Z-sets form an **Abelian group** (`AbelianGroup` in [`zset.rs`](../src/dbsp/zset.rs)) under pointwise addition: $(A + B) + C = A + (B + C)$, $A + B = B + A$, $A + 0 = A$, and $A + (-A) = 0$.
+Z-sets form an **Abelian group** (`AbelianGroup` in [`zset.rs`](../crates/fdb-query/src/dbsp/zset.rs)) under pointwise addition: $(A + B) + C = A + (B + C)$, $A + B = B + A$, $A + 0 = A$, and $A + (-A) = 0$.
 
-### Concrete representations ([`zset.rs`](../src/dbsp/zset.rs))
+### Concrete representations ([`zset.rs`](../crates/fdb-query/src/dbsp/zset.rs))
 
 | Type | Backing structure | Zero-weight invariant | Primary role |
 | --- | --- | --- | --- |
@@ -28,13 +28,13 @@ Z-sets form an **Abelian group** (`AbelianGroup` in [`zset.rs`](../src/dbsp/zset
 | `IndexedZSet<K, V>` | `BTreeMap<K, ZSet<V>>` | Enforced by `IndexedZSet::insert` (removes inner group when empty) | Key-partitioned Z-set powering $O(\min(|A|, |B|) \log \max)$ `equi_join` in `IncrementalJoin`. Implements `AbelianGroup`. |
 | `ArrowZSetBatch` | `{ batch: RecordBatch, weights: Int64Array }` | Not enforced structurally; `to_zset` / `collect_indexed_weights` skip `0` and cancel opposing weights | Columnar Arrow representation for commit deltas and snapshot seeding (`from_unweighted`, `from_weighted_rows`), zero-copy `project`, vectorized `filter_by_predicate` (`arrow_select::filter`), and `scale` / `neg`. |
 
-**Total ordering of values (`OrdValue` in [`types.rs`](../src/types.rs)):** `RowTuple` is `Vec<OrdValue>`. `OrdValue` defines a total order across all `Value` variants using IEEE-754 `f32::total_cmp` / `f64::total_cmp` (so `-0.0 < +0.0` and `NaN` values order deterministically by bit pattern) and exact `Value::Null == Value::Null` equality.
+**Total ordering of values (`OrdValue` in [`types.rs`](../crates/fdb-query/src/types.rs)):** `RowTuple` is `Vec<OrdValue>`. `OrdValue` defines a total order across all `Value` variants using IEEE-754 `f32::total_cmp` / `f64::total_cmp` (so `-0.0 < +0.0` and `NaN` values order deterministically by bit pattern) and exact `Value::Null == Value::Null` equality.
 
 ---
 
 ## Compare per-operator state and complexity
 
-Every operator in [`operator.rs`](../src/dbsp/operator.rs) and live view wrapper in [`view.rs`](../src/dbsp/view.rs) stores its state in memory. Let:
+Every operator in [`operator.rs`](../crates/fdb-query/src/dbsp/operator.rs) and live view wrapper in [`view.rs`](../src/dbsp/view.rs) stores its state in memory. Let:
 
 - $|\Delta|$ = number of rows/entries in the input delta batch,
 - $|U|$ = number of distinct non-zero keys in an operator's integrated state,
@@ -43,7 +43,7 @@ Every operator in [`operator.rs`](../src/dbsp/operator.rs) and live view wrapper
 - $|L|, |R|$ = total entries in the left and right `IndexedZSet` states of `IncrementalJoin` (with $|L_K|, |R_K|$ distinct join keys and $|L_k|, |R_k|$ rows matching key $k$),
 - $|O|$ = number of distinct output rows emitted in the current step.
 
-### Stream and relational operators ([`operator.rs`](../src/dbsp/operator.rs))
+### Stream and relational operators ([`operator.rs`](../crates/fdb-query/src/dbsp/operator.rs))
 
 | Operator | Internal state representation | Memory complexity | `step()` time complexity | Notes |
 | --- | --- | --- | --- | --- |
@@ -56,7 +56,7 @@ Every operator in [`operator.rs`](../src/dbsp/operator.rs) and live view wrapper
 | `IncrementalJoin<K, V1, V2>` | `left_integral: IndexedZSet<K, V1>`, `right_integral: IndexedZSet<K, V2>` | $O(\|L\| + \|R\|)$ | $O\big(\|\Delta A\| \log \|L\| + \|\Delta B\| \log \|R\| + \sum_{k} (\log \|R_K\| + \|\Delta A_k\| \cdot \|R_k\| \log \|O\|) + \sum_{k} (\log \|L_K\| + \|\Delta B_k\| \cdot \|L_k\| \log \|O\|)\big)$ | Evaluates the bilinear derivative $(\Delta A \bowtie \Delta B) + (I(A)_{t-1} \bowtie \Delta B) + (\Delta A \bowtie I(B)_{t-1})$; `equi_join` iterates the smaller map's key set. |
 | `IncrementalGroupBy` | `groups: BTreeMap<RowTuple, GroupEntry>` where `GroupEntry { total_weight: i128, accs: Vec<AggAcc> }` | $O\big(\|G\| + \sum_{g \in G} \sum_{\text{min/max}} \|U_g\|\big)$ | $O\big(\|\Delta\| (\log \|G\| + \sum_{\text{min/max}} \log \|U_g\|)\big)$ | Touches only groups present in $\Delta$. Emits `(-1, (k, old))` and/or `(+1, (k, new))` only when `old != new`. Prunes groups when `total_weight == 0`. `snapshot()` is $O(\|G\| \log \|G\|)$ (plus `Min`/`Max` scans if negative weights exist). |
 
-### Per-aggregate accumulator state in `IncrementalGroupBy` (`AggAcc` in [`operator.rs`](../src/dbsp/operator.rs))
+### Per-aggregate accumulator state in `IncrementalGroupBy` (`AggAcc` in [`operator.rs`](../crates/fdb-query/src/dbsp/operator.rs))
 
 | `AggSpec` | Backing accumulator (`AggAcc`) | Space per group | Per-row update | Output `AggValue` & edge-case behavior |
 | --- | --- | --- | --- | --- |
@@ -68,9 +68,9 @@ Every operator in [`operator.rs`](../src/dbsp/operator.rs) and live view wrapper
 | `Min { col }` | `multiset: BTreeMap<OrdValue, i128>` | $O(\|U_g\|)$ | $O(\log \|U_g\|)$ (ignores `NULL`; removes entry at `0`) | `AggValue::Min(Option<OrdValue>)` — first entry with `weight > 0` ($O(1)$ amortized when all weights $> 0$, $O(\|U_g\|)$ worst case if negative weights exist); `None` (`NULL`) if none. |
 | `Max { col }` | `multiset: BTreeMap<OrdValue, i128>` | $O(\|U_g\|)$ | $O(\log \|U_g\|)$ (ignores `NULL`; removes entry at `0`) | `AggValue::Max(Option<OrdValue>)` — last entry with `weight > 0` (`iter().rev().find(...)`); `None` (`NULL`) if none. |
 
-### Live spine-backed operators and `MaterializedView` ([`src/dbsp/ops/`](../src/dbsp/ops/), [`circuit.rs`](../src/dbsp/circuit/mod.rs), [`view.rs`](../src/dbsp/view.rs))
+### Live spine-backed operators and `MaterializedView` ([`crates/fdb-query/src/dbsp/ops/`](../crates/fdb-query/src/dbsp/ops/), [`circuit.rs`](../crates/fdb-query/src/dbsp/circuit/mod.rs), [`view.rs`](../src/dbsp/view.rs))
 
-Live materialized views compile any incrementalizable optimizer `PlanGraph` into a topological `DbspCircuit` whose stateful operators store integrated state in out-of-core size-tiered `ColumnarSpine`s ([`spine.rs`](../src/exec/spill/spine/mod.rs)) bounded by `ExecutionConfig::spine_mem_budget_bytes` (default 32 MiB) and the shared `MemoryManager`:
+Live materialized views compile any incrementalizable optimizer `PlanGraph` into a topological `DbspCircuit` whose stateful operators store integrated state in out-of-core size-tiered `ColumnarSpine`s ([`spine.rs`](../crates/fdb-query/src/exec/spill/spine/mod.rs)) bounded by `ExecutionConfig::spine_mem_budget_bytes` (default 32 MiB) and the shared `MemoryManager`:
 
 | Component | Spine key layout | Role & out-of-core behavior |
 | --- | --- | --- |
@@ -83,18 +83,18 @@ Live materialized views compile any incrementalizable optimizer `PlanGraph` into
 
 `EXPLAIN DBSP` inspects the lowered graph without evaluating it. View creation calls `bootstrap_from_snapshot` once. Each table supplies the union of required columns to all its scans. Each scan maps those slots to its own schema, including the zero-column case, and stages spillable input. Aggregates finalize only after the full snapshot has been staged. Live deltas and async CDC replay use the original table slots. Bound table versions and view registrations survive optimization, even if `LIMIT 0` removes the scan.
 
-Join keys use the [shared comparison rules](../src/exec/join_core.rs). Ordinary NULL components exclude candidates before timestamp parsing. The two bilinear terms consolidate simultaneous changes before a fallible residual runs. An empty TopK limit skips key evaluation and staging.
+Join keys use the [shared comparison rules](../crates/fdb-query/src/exec/join_core.rs). Ordinary NULL components exclude candidates before timestamp parsing. The two bilinear terms consolidate simultaneous changes before a fallible residual runs. An empty TopK limit skips key evaluation and staging.
 
 ---
 
 ## Check spine and durable run status
 
-Live materialized views are backed by **out-of-core `ColumnarSpine`s** ([`src/exec/spill/spine/mod.rs`](../src/exec/spill/spine/mod.rs)) writing checksummed `"FDBR"` Format v1 `.spine` runs (with mandatory `RUN_FLAG_HAS_DESCRIPTOR_CRC`, `schema_crc32c`, persisted Bloom policies, and bounded FD caching) under `<db_dir>/tmp_spill/`. Checkpoints copy that state to `<db_dir>/views/`.
+Live materialized views are backed by **out-of-core `ColumnarSpine`s** ([`crates/fdb-query/src/exec/spill/spine/mod.rs`](../crates/fdb-query/src/exec/spill/spine/mod.rs)) writing checksummed `"FDBR"` Format v1 `.spine` runs (with mandatory `RUN_FLAG_HAS_DESCRIPTOR_CRC`, `schema_crc32c`, persisted Bloom policies, and bounded FD caching) under `<db_dir>/tmp_spill/`. Checkpoints copy that state to `<db_dir>/views/`.
 
 | Component | Location | Current status in `fdb` |
 | --- | --- | --- |
-| `ColumnarSpine`, `SpineSnapshot`, `ExecutionConfig::spine_mem_budget_bytes` & `DatabaseStats::spine_compactions` | [`spine.rs`](../src/exec/spill/spine/mod.rs), [`db.rs`](../src/db/mod.rs) | Active for all materialized views: L0–Lk size-tiered compaction, prefix-bounded `MergeMode::SpineConsolidate`, Bloom prefix pruning, and orphan `.spine` sweeping on open. |
-| `ColumnarBlock` (`FLAG_HAS_WEIGHTS`, `FLAG_HAS_KEYS`) & `"FDBR"` Format v1 `RunFileWriter` / `RunFileReader` | [`block.rs`](../src/exec/block.rs), [`run_file.rs`](../src/exec/spill/run_file/mod.rs) | Active for both `.run` spills and `.spine` runs with mandatory `RUN_FLAG_HAS_DESCRIPTOR_CRC` and persisted `BloomKeyExtractor` policies. |
+| `ColumnarSpine`, `SpineSnapshot`, `ExecutionConfig::spine_mem_budget_bytes` & `DatabaseStats::spine_compactions` | [`spine.rs`](../crates/fdb-query/src/exec/spill/spine/mod.rs), [`db.rs`](../src/db/mod.rs) | Active for all materialized views: L0–Lk size-tiered compaction, prefix-bounded `MergeMode::SpineConsolidate`, Bloom prefix pruning, and orphan `.spine` sweeping on open. |
+| `ColumnarBlock` (`FLAG_HAS_WEIGHTS`, `FLAG_HAS_KEYS`) & `"FDBR"` Format v1 `RunFileWriter` / `RunFileReader` | [`block.rs`](../crates/fdb-query/src/exec/block.rs), [`run_file.rs`](../crates/fdb-query/src/exec/spill/run_file/mod.rs) | Active for both `.run` spills and `.spine` runs with mandatory `RUN_FLAG_HAS_DESCRIPTOR_CRC` and persisted `BloomKeyExtractor` policies. |
 | `ViewRefreshMode::{Sync, Async}` & `CdcLog::update_view_watermark` | [`view.rs`](../src/dbsp/view.rs), [`log.rs`](../src/cdc/log.rs) | Active: `REFRESH ASYNC` spawns a background worker tailing `CdcReader` and pinning its transitive source tables in the `CdcLog` automatically under default `CdcCaptureMode::Auto`. |
 | Durable `CatalogData::views` & `views/v_<id>/manifest.current` checkpoints | [`meta.rs`](../src/page/meta.rs), [`checkpoint.rs`](../src/dbsp/checkpoint.rs), [`view_recovery.rs`](../src/db/view_recovery.rs) | Active: see [Keep views across restarts](#keep-views-across-restarts). |
 
@@ -203,7 +203,7 @@ The exact path uses one flag per view, which all its operators and spines share,
 
 The thread `fdb-view-steps` measures the steps. It starts with the first view that has a time limit, reads the CPU clock of the committing thread, and sleeps until the limit could be reached. Without a running step it does not wake up. Commits of views without a limit do none of this.
 
-A loop that can run for more than a few milliseconds has to look at the flag. Encoding keys, sorting, copying batches and evaluating expressions get no flag passed. They use [`exec/stop.rs`](../src/exec/stop.rs), which finds the flag of the current step through the thread.
+A loop that can run for more than a few milliseconds has to look at the flag. Encoding keys, sorting, copying batches and evaluating expressions get no flag passed. They use [`exec/stop.rs`](../crates/fdb-query/src/exec/stop.rs), which finds the flag of the current step through the thread.
 
 The runs are merged in levels, like those on disk. The largest run is left out as long as it is larger
 than all others together, so a few changes never rewrite the contents of a view. Once the others hold
@@ -285,7 +285,7 @@ Key `Database` methods ([`db.rs`](../src/db/mod.rs)):
 - `open_view_cdc_reader(name) -> Result<CdcReader>`, `open_view_cdc_reader_with_snapshot(name) -> Result<(CdcReader, SpineSnapshot)>` for changes while the process runs. [`SqlSession`](RUST_API.md#follow-a-view-with-the-rights-of-a-user) has the same for a user
 - `create_view_cdc_slot_with_snapshot(slot, name)` and [others](CDC.md#durable-view-subscriptions) for changes across restarts
 
-### Accepted and rejected SQL shapes ([`views.rs`](../src/sql/views.rs), [`circuit.rs`](../src/dbsp/circuit/mod.rs))
+### Accepted and rejected SQL shapes ([`views.rs`](../src/sql/views.rs), [`circuit.rs`](../crates/fdb-query/src/dbsp/circuit/mod.rs))
 
 `CREATE MATERIALIZED VIEW [IF NOT EXISTS] <name> [(column, ...)] [REFRESH SYNC | ASYNC] AS <query>` must run outside an explicit `BEGIN` transaction block. Any query whose optimized `PlanGraph` contains no `DbspCompat::BatchOnly` nodes is accepted (including projections, filters, expressions, `DISTINCT`, multi-way `INNER`/`CROSS`/`LEFT`/`RIGHT`/`FULL`/`SEMI`/`ANTI` joins, `LATERAL` table functions, `GROUP BY` + `HAVING` + aggregates including `DISTINCT`, `FILTER` and `SUM(UINT64)`, `WINDOW` functions, `ORDER BY ... LIMIT K [OFFSET M]`, `UNION`/`INTERSECT`/`EXCEPT` with or without `ALL`, `WITH` CTEs, recursion without `USING KEY`, and views over views).
 
@@ -305,7 +305,7 @@ Use `EXPLAIN DBSP <sql>` to inspect the compiled `DbspCircuit` topology or verif
 
 ## Walk through a worked numeric retraction in `GroupBy`
 
-This walkthrough traces every internal `GroupEntry` mutation and output Z-set delta produced by `IncrementalGroupBy` ([`operator.rs`](../src/dbsp/operator.rs)) for the following table and materialized view:
+This walkthrough traces every internal `GroupEntry` mutation and output Z-set delta produced by `IncrementalGroupBy` ([`operator.rs`](../crates/fdb-query/src/dbsp/operator.rs)) for the following table and materialized view:
 
 ```sql
 CREATE TABLE sales (
@@ -433,7 +433,7 @@ DELETE FROM sales WHERE id = 2;
 
 Incremental views support recursive CTEs with any number of anchors and steps, steps that read the CTE more than once (non-linear recursion), and mutually recursive groups. A step may keep the CTE on the preserved side of a `LEFT JOIN` or test it with `EXISTS` and `NOT EXISTS`. The anchors are evaluated as one union. Keyed iteration (`USING KEY`) raises `Error::ViewNotIncremental`, including for `EXPLAIN DBSP`. A keyed replacement can invalidate earlier derivations. The batch state index does not track those dependencies. A recursion that depends on an outer row through `LATERAL` is maintained as one recursion over all outer rows. Maintenance uses the database round limit and preserves its error kind, count and limit when reporting a terminal failure.
 
-The [fixed point](../src/dbsp/ops/fixed_point.rs) keeps, for each member of the group, round-keyed candidate counts, including suppressed discoveries. UNION also indexes discovery rounds. Removing a bridge revisits exclusions at later rounds so unsupported cycles disappear. Only the consolidated outer change reaches readers.
+The [fixed point](../crates/fdb-query/src/dbsp/ops/fixed_point.rs) keeps, for each member of the group, round-keyed candidate counts, including suppressed discoveries. UNION also indexes discovery rounds. Removing a bridge revisits exclusions at later rounds so unsupported cycles disappear. Only the consolidated outer change reaches readers.
 
 For a band, probe the left delta against old right state and the right delta against new left state. Consolidate transient pairs before checking fallible predicates. For ASOF, evaluate the left delta against old winners and apply winner changes to new left rows. The earlier next live timestamp from the two timelines ends each changed interval. The two traces use the ordinary join checkpoint slots.
 

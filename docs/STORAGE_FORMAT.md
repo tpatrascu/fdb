@@ -60,7 +60,7 @@ ran before these statements.
 ## 0.5 Checksum Algorithm and Coverage
 
 Every checksum in `fdb` uses **CRC32C (Castagnoli)** implemented in pure Rust in
-[`checksum.rs`](../src/checksum.rs) (`crc32c` and `crc32c_update`):
+[`checksum.rs`](../crates/fdb-query/src/checksum.rs) (`crc32c` and `crc32c_update`):
 
 - **Polynomial (reflected / bit-reversed):** `0x82F6_3B78` (standard Castagnoli polynomial `0x1EDC6F41` reflected).
 - **Initialization & finalization:** initial accumulator `0xFFFF_FFFF` (`!prev` with `prev = 0`), final XOR `0xFFFF_FFFF` (`!crc`).
@@ -78,16 +78,16 @@ Every checksum in `fdb` uses **CRC32C (Castagnoli)** implemented in pure Rust in
 | CDC `.clog` frame | `cdc/seg_*.clog` | `[4..8]` | `[8..28 + payload_len]` (`commit_ts \|\| txn_id \|\| payload_len \|\| payload`) | `frame_magic` (`[0..4]`) and `frame_crc32c` (`[4..8]`) | `SegmentWriter::append_frame` in [`cdc/segment.rs`](../src/cdc/segment.rs) |
 | CDC `.clog` sparse index | `cdc/seg_*.clog` | — | **Not checksummed** (magic `"CIDX"` and bounds checked on read) | Entire sparse index section | `SegmentWriter::seal_and_sync` in [`cdc/segment.rs`](../src/cdc/segment.rs) |
 | CDC `.clog` sealed footer | `cdc/seg_*.clog` | `[32..36]` (EOF − 4) | `[0..32]` (`index_offset \|\| min_commit_ts \|\| max_commit_ts \|\| frame_count \|\| magic`) | `footer_crc32c` (`[32..36]`) | `SegmentWriter::seal_and_sync` in [`cdc/segment.rs`](../src/cdc/segment.rs) |
-| `ColumnarBlock` | `.clog`, `wal.log`, `.run`, `.spine` | `[20..24]` | `[4..20] \|\| [24..24 + payload_len]` (`row_count \|\| col_count \|\| flags \|\| payload_len \|\| payload`) | `magic` (`[0..4]`) and `crc32c` (`[20..24]`) | `block_crc` in [`exec/block.rs`](../src/exec/block.rs) |
+| `ColumnarBlock` | `.clog`, `wal.log`, `.run`, `.spine` | `[20..24]` | `[4..20] \|\| [24..24 + payload_len]` (`row_count \|\| col_count \|\| flags \|\| payload_len \|\| payload`) | `magic` (`[0..4]`) and `crc32c` (`[20..24]`) | `block_crc` in [`exec/block.rs`](../crates/fdb-query/src/exec/block.rs) |
 | CDC manifest | `cdc/manifest.current` | `[8..12]` | `[12..EOF]` (entire manifest body) | `magic` (`[0..4]`), `format_version` (`[4..8]`), and `body_crc32c` (`[8..12]`) | `CdcManifest::encode` / `decode` in [`cdc/manifest.rs`](../src/cdc/manifest.rs) |
 | View output commit header | `seg_*.vclog` | `[48..52]` | `[0..48]` | Only the checksum itself | `Sink::commit` in [`view_log/codec.rs`](../src/cdc/view_log/codec.rs) |
 | View output commit body | `seg_*.vclog` | Trailing 4 B | All blocks with their length prefixes, the trailer's count and length, then the header | — | `Sink::commit` in [`view_log/codec.rs`](../src/cdc/view_log/codec.rs) |
 | View output manifest | `views/v_*/cdc/e_*/manifest.current` | Trailing 4 B | Everything before it | — | `Binding::publish` in [`view_log/manifest.rs`](../src/cdc/view_log/manifest.rs) |
-| Run file header | `*.run` / `*.spine` | `[60..64]` | `[4..60]` (`version..reserved`, including `schema_crc32c` at `[52..56]`) | `magic` (`[0..4]`) and `header_crc32c` (`[60..64]`) | `RunFileWriter::finish` in [`run_file.rs`](../src/exec/spill/run_file/mod.rs) |
-| Run file schema descriptor | `*.run` / `*.spine` | Header `[52..56]` (`schema_crc32c`) | `[64..64 + schema_len]` (schema, sort keys, and Bloom key policy) | Checked before use when `RUN_FLAG_HAS_DESCRIPTOR_CRC` (mandatory in v1) is set | `encode_schema_descriptor` / `RunFileWriter::finish` in [`run_file.rs`](../src/exec/spill/run_file/mod.rs) |
-| Run file sparse block index | `*.run` / `*.spine` | Trailing 4 B | `entry_count \|\| entries...` up to trailing CRC | Trailing `index_crc32c` | `RunFileWriter::finish` in [`run_file.rs`](../src/exec/spill/run_file/mod.rs) |
-| Run file Bloom filter | `*.run` / `*.spine` | Trailing 4 B | `num_blocks \|\| hash_seed \|\| data` | Trailing `bloom_crc32c` | `BlockedBloomFilter::write_to` in [`run_file.rs`](../src/exec/spill/run_file/mod.rs) |
-| Run file footer | `*.run` / `*.spine` | `[12..16]` (EOF − 4) | `[0..12]` (`index_offset \|\| magic`) | `footer_crc32c` (`[12..16]`) | `RunFileWriter::finish` in [`run_file.rs`](../src/exec/spill/run_file/mod.rs) |
+| Run file header | `*.run` / `*.spine` | `[60..64]` | `[4..60]` (`version..reserved`, including `schema_crc32c` at `[52..56]`) | `magic` (`[0..4]`) and `header_crc32c` (`[60..64]`) | `RunFileWriter::finish` in [`run_file.rs`](../crates/fdb-query/src/exec/spill/run_file/mod.rs) |
+| Run file schema descriptor | `*.run` / `*.spine` | Header `[52..56]` (`schema_crc32c`) | `[64..64 + schema_len]` (schema, sort keys, and Bloom key policy) | Checked before use when `RUN_FLAG_HAS_DESCRIPTOR_CRC` (mandatory in v1) is set | `encode_schema_descriptor` / `RunFileWriter::finish` in [`run_file.rs`](../crates/fdb-query/src/exec/spill/run_file/mod.rs) |
+| Run file sparse block index | `*.run` / `*.spine` | Trailing 4 B | `entry_count \|\| entries...` up to trailing CRC | Trailing `index_crc32c` | `RunFileWriter::finish` in [`run_file.rs`](../crates/fdb-query/src/exec/spill/run_file/mod.rs) |
+| Run file Bloom filter | `*.run` / `*.spine` | Trailing 4 B | `num_blocks \|\| hash_seed \|\| data` | Trailing `bloom_crc32c` | `BlockedBloomFilter::write_to` in [`run_file.rs`](../crates/fdb-query/src/exec/spill/run_file/mod.rs) |
+| Run file footer | `*.run` / `*.spine` | `[12..16]` (EOF − 4) | `[0..12]` (`index_offset \|\| magic`) | `footer_crc32c` (`[12..16]`) | `RunFileWriter::finish` in [`run_file.rs`](../crates/fdb-query/src/exec/spill/run_file/mod.rs) |
 
 ---
 
@@ -189,7 +189,7 @@ Captured with `xxd -l 128 data.pax` after the checkpoint.
 ### Catalog Page (`PageId(1)`, `PageType::Catalog`)
 
 Implemented by `CatalogData` in [`page/meta.rs`](../src/page/meta.rs) using `TableSchema::encode`
-and `IndexDef::encode` in [`types.rs`](../src/types.rs):
+and `IndexDef::encode` in [`types.rs`](../crates/fdb-query/src/types.rs):
 - Bytes `32..36`: `payload_len: u32`
 - Bytes `36..36 + payload_len`:
   1. `table_count: u32`, followed by `TableCatalogEntry` records (`TableSchema`, `root_page_id: u32`, `next_row_id: u64`, `avg_varlen_budget: u32`, `owner: u32`, `creator: u32`)
@@ -351,7 +351,7 @@ Note how the remaining layout offsets follow directly from `N = 62` (`W = ceil(6
 1. `row_ids: [u64; N]` -> zero-copy Arrow `UInt64Array`
 2. `xmin: [u64; N]` (creating `TxnId`)
 3. `xmax: [u64; N]` (deleting/updating `TxnId`, or `0` if live)
-4. User columns `0..num_columns` (scalar tags `1..=9` and list tags `10..=13` in [`types.rs`](../src/types.rs)):
+4. User columns `0..num_columns` (scalar tags `1..=9` and list tags `10..=13` in [`types.rs`](../crates/fdb-query/src/types.rs)):
    - `Bool` (`1`): `[u64; W]` LSB-first 1-bit packed -> zero-copy Arrow `BooleanArray`
    - `Int32` (`2`): `[i32; N]` -> zero-copy Arrow `Int32Array`
    - `Int64` (`3`): `[i64; N]` -> zero-copy Arrow `Int64Array`
@@ -441,7 +441,7 @@ Implemented by `BTreeInternalRef` / `BTreeInternalMut` in [`page/btree_internal.
 
 ## 6. Secondary Index B+ Tree Pages (`PageType::IndexInternal = 6`, `PageType::IndexLeaf = 7`)
 
-Implemented in [`page/index_page.rs`](../src/page/index_page.rs) and [`index/key.rs`](../src/index/key.rs).
+Implemented in [`page/index_page.rs`](../src/page/index_page.rs) and [`index/key.rs`](../crates/fdb-query/src/index/key.rs).
 Both secondary index page types share a 32-byte index header at offset `32..64` (with
 `PageHeader::table_id` set to the owning table's `TableId`), a sorted slot directory starting at
 offset `64`, and a downward-growing variable-length key heap from `page_size`:
@@ -592,7 +592,7 @@ Persisted in `<db_dir>/cdc/` as append-only CRC32C-checksummed `.clog` segment f
 #### `ColumnarBlock` (24 B header + payload)
 
 The shared self-describing columnar encoding (`append_keyed_exec_batch` / `decode_exec_batch_inner`
-in [`exec/block.rs`](../src/exec/block.rs)), reused by the Phase 4B-5 spill `.run` and `ColumnarSpine`
+in [`exec/block.rs`](../crates/fdb-query/src/exec/block.rs)), reused by the Phase 4B-5 spill `.run` and `ColumnarSpine`
 `.spine` files:
 
 | Range | Field |
@@ -735,9 +735,9 @@ Slot names are limited to 1024 bytes and predicates to 1 MiB. Before publishing 
 
 ## 8.5 Columnar Run Files (`.run` / `.spine`, `"FDBR"` Format v1)
 
-Implemented in [`exec/spill/run_file.rs`](../src/exec/spill/run_file/mod.rs),
-[`exec/spill/manager.rs`](../src/exec/spill/manager.rs), and
-[`exec/spill/spine.rs`](../src/exec/spill/spine/mod.rs). Both ephemeral OLAP query spills (`.run`) and
+Implemented in [`exec/spill/run_file.rs`](../crates/fdb-query/src/exec/spill/run_file/mod.rs),
+[`exec/spill/manager.rs`](../crates/fdb-query/src/exec/spill/manager.rs), and
+[`exec/spill/spine.rs`](../crates/fdb-query/src/exec/spill/spine/mod.rs). Both ephemeral OLAP query spills (`.run`) and
 out-of-core DBSP `ColumnarSpine` LSM runs (`.spine`) use `"FDBR"` Format v1 with mandatory
 descriptor checksums and persisted Bloom key policies.
 

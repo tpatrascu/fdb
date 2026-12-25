@@ -5,7 +5,7 @@
 //! - Structural modifications (compaction, leaf/internal splits, page collection) acquire
 //!   `smo_lock.write()`, making secondary B+ tree latching deadlock-free.
 
-pub mod key;
+pub use fdb_query::index::key;
 
 use std::collections::HashSet;
 use std::sync::RwLock;

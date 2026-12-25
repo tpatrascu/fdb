@@ -1,6 +1,6 @@
 # Vectorized Execution Engine
 
-Every SQL query that does not take an OLTP point fast path (`PointGet`, `PointUpdate`, `PointDelete`, `ValuesInsert`) executes inside `fdb`'s synchronous, bounded-memory, morsel-driven vectorized execution engine ([src/exec/](../src/exec/mod.rs)). The engine operates column-at-a-time over Apache Arrow `RecordBatch`es wrapped in `ExecBatch`, fans out across the database's own worker threads (`ExecThreadPool`, no async runtime), and enforces a shared database-wide RAM budget with out-of-core spill for every pipeline breaker.
+Every SQL query that does not take an OLTP point fast path (`PointGet`, `PointUpdate`, `PointDelete`, `ValuesInsert`) executes inside `fdb`'s synchronous, bounded-memory, morsel-driven vectorized execution engine ([crates/fdb-query/src/exec/](../crates/fdb-query/src/exec/mod.rs)). The engine operates column-at-a-time over Apache Arrow `RecordBatch`es wrapped in `ExecBatch`, fans out across the database's own worker threads (`ExecThreadPool`, no async runtime), and enforces a shared database-wide RAM budget with out-of-core spill for every pipeline breaker.
 
 | Audience | What to read first |
 | :--- | :--- |
@@ -15,7 +15,7 @@ For SQL parsing, logical IR, and cost-based optimization upstream of the executi
 
 ## Understand the Columnar Data Model (`ExecBatch` and Coalescing)
 
-### `ExecBatch` and Z-Set Weight Columns ([batch.rs](../src/exec/batch.rs))
+### `ExecBatch` and Z-Set Weight Columns ([batch.rs](../crates/fdb-query/src/exec/batch.rs))
 
 `ExecBatch` is the universal batch passed between every `PipelineSource`, `VectorizedOp`, and `PipelineSink`:
 
@@ -48,14 +48,14 @@ Core batch transformations keep `batch` and `weights` in lockstep:
 
 Without compaction, slicing or filtering a batch (or scanning a PAX leaf page) would keep whole 32 KiB page frames or megabyte buffers alive for a handful of surviving rows:
 
-- **PAX scan detachment** ([exec/mod.rs](../src/exec/mod.rs), `extract_selected_rows`, `detach_full_batch`, `compact_byte_view_columns`):
+- **PAX scan detachment** ([exec/mod.rs](../crates/fdb-query/src/exec/mod.rs), `extract_selected_rows`, `detach_full_batch`, `compact_byte_view_columns`):
   - When 100% of a leaf's slots are visible, `detach_full_batch` bulk-copies fixed-width arrays and runs `.gc()` on view columns (skipping Arrow's zero-copy `IterationStrategy::All` filter path) so the buffer pool's `Arc` reference count drops back to `1` immediately.
   - Dense selections (`>= 25%` of leaf slots with a `BooleanArray` mask) use `arrow_select::filter::filter_record_batch`; selective or range-trimmed scans use `arrow_select::take::take_record_batch` with a `UInt16Array`. Both then call `compact_owned_byte_view_record_batch` (forced `.gc()`) so no output `RecordBatch` retains `page_buf`.
-- **Pipeline sparse compaction** ([batch.rs](../src/exec/batch.rs), `ExecBatch::compact_views`, `compact_sparse_views`, `compact_byte_view_array`):
+- **Pipeline sparse compaction** ([batch.rs](../crates/fdb-query/src/exec/batch.rs), `ExecBatch::compact_views`, `compact_sparse_views`, `compact_byte_view_array`):
   - `compact_views` always compacts payload buffers when `payload_bytes > 0` (`force_payload = true`).
   - `compact_sparse_views` uses Arrow's 2:1 cost threshold (`payload_bytes > total_buffer_bytes_used * 2`) and also detaches oversized view descriptor buffers (`> max(len * 32, 64)`) and validity bitmaps (`> max(ceil(len / 8) * 2, 64)`).
 
-### `ExecBatchCoalescer` ([batch.rs](../src/exec/batch.rs))
+### `ExecBatchCoalescer` ([batch.rs](../crates/fdb-query/src/exec/batch.rs))
 
 `ExecBatchCoalescer` accumulates irregular batches (for example per-leaf PAX scans) into `target_batch_size`-row chunks:
 
@@ -67,7 +67,7 @@ Without compaction, slicing or filtering a batch (or scanning a PAX leaf page) w
 
 Every operator that splits a batch by size uses `BatchRowSizer::next_chunk(offset, max_rows, max_bytes)`. It takes the first row, then every following row while the total fits, so one oversized row forms its own chunk. Fixed-width batches divide. Batches with text or binary columns add view lengths column by column over blocks of 64 rows and place the cut row by row inside the first block that does not fit.
 
-### Low-Level Scan Primitives ([exec/mod.rs](../src/exec/mod.rs))
+### Low-Level Scan Primitives ([exec/mod.rs](../crates/fdb-query/src/exec/mod.rs))
 
 Embedders using the storage layer directly can scan PAX tables outside the SQL pipeline:
 
@@ -81,7 +81,7 @@ Embedders using the storage layer directly can scan PAX tables outside the SQL p
 
 ## Compile and Evaluate Vectorized Expressions (`VecExpr`)
 
-`VecExpr` ([vec_expr.rs](../src/exec/vec_expr/mod.rs)) evaluates SQL scalar expressions column-at-a-time over Arrow `RecordBatch`es while preserving 1-for-1 parity with `fdb`'s row-oriented SQL evaluator ([expr.rs](../src/sql/expr.rs)).
+`VecExpr` ([vec_expr.rs](../crates/fdb-query/src/exec/vec_expr/mod.rs)) evaluates SQL scalar expressions column-at-a-time over Arrow `RecordBatch`es while preserving 1-for-1 parity with `fdb`'s row-oriented SQL evaluator ([expr.rs](../crates/fdb-query/src/sql/expr.rs)).
 
 ### Lowering and Static Property Analysis
 
@@ -137,15 +137,15 @@ Uncompiled composite `VecExpr` trees remain valid; `eval_properties()` conservat
 - **`CAST` (`eval_cast`, `cast_array`)**: Mirrors `sql::types::coerce_value` across all 9 `DataType`s, including checked integer narrowing, `float_to_integer`, ISO-8601 timestamp parsing, UTF-8 validation for `VarBytes -> VarChar`, and `format_value` for `-> VarChar`.
 - **Scalar functions (`eval_scalar_func`)**: `COALESCE`, `NULLIF` (zero-copy `replace_null_buffer` on Arrow arrays), `GREATEST`, `LEAST` (`CASE`/`COALESCE` lossless branch unification with `NULL` ignoring), `LOWER`, `UPPER`, `TRIM`, `LENGTH` (character count for `VarChar`, byte count for `VarBytes`), `CONCAT` (skips `NULL`s), `SUBSTRING` (1-based character offset with `i128` arithmetic), `ABS` (checked on signed ints), and math functions (`POWER`/`POW`, `SQRT`, `CBRT`, `EXP`, `LN`, `LOG`/`LOG10`/`LOG2`, `FLOOR`, `CEIL`/`CEILING`, `ROUND`, `TRUNC`, `SIGN`, `MOD`, `PI`, `DEGREES`, `RADIANS`) matching `eval_expr` bit-for-bit.
 
-### Differential Verification ([differential.rs](../src/exec/vec_expr/tests/differential.rs))
+### Differential Verification ([differential.rs](../crates/fdb-query/src/exec/vec_expr/tests/differential.rs))
 
-`src/exec/vec_expr/tests/differential.rs` cross-checks `VecExpr` against the row-by-row `eval_expr` reference across all 9 `DataType`s, all binary/unary/cast/scalar operators, NaN payloads, boundary integers (`i64::MIN`, `u64::MAX`, `1 << 63`), `NULL` combinations, and short-circuiting error cases.
+`crates/fdb-query/src/exec/vec_expr/tests/differential.rs` cross-checks `VecExpr` against the row-by-row `eval_expr` reference across all 9 `DataType`s, all binary/unary/cast/scalar operators, NaN payloads, boundary integers (`i64::MIN`, `u64::MAX`, `1 << 63`), `NULL` combinations, and short-circuiting error cases.
 
 ---
 
 ## Structure and Run a Multi-Stage `PipelinePlan`
 
-### Plan Descriptors ([plan.rs](../src/exec/pipeline/plan.rs))
+### Plan Descriptors ([plan.rs](../crates/fdb-query/src/exec/pipeline/plan.rs))
 
 A `PipelinePlan` is an immutable, reusable execution DAG stored inside `PreparedStatement`. Every execution instantiates fresh runtime buffers and hash tables in `RuntimeState`, so a prepared plan can run repeatedly with different parameter bindings:
 
@@ -278,7 +278,7 @@ Notice how `SpoolBuffer #1` materializes the shared CTE once and feeds both `Pip
 
 ## Sources and Morsel Splitting
 
-All pipeline sources implement `PipelineSource` ([pipeline/mod.rs](../src/exec/pipeline/mod.rs)) and live in [pipeline/scan.rs](../src/exec/pipeline/scan.rs), [spool.rs](../src/exec/pipeline/spool.rs) and, if they read pages, [storage/scan.rs](../src/exec/storage/scan.rs). A pipeline knows no storage: it asks the `TableAccess` ([access.rs](../src/exec/pipeline/access.rs)) in its `ExecContext` for the source of a table, view or index, and for the join that probes an index. In `fdb`, that is the statement's `OwnedTransaction` ([storage/mod.rs](../src/exec/storage/mod.rs)):
+All pipeline sources implement `PipelineSource` ([pipeline/mod.rs](../crates/fdb-query/src/exec/pipeline/mod.rs)) and live in [pipeline/scan.rs](../crates/fdb-query/src/exec/pipeline/scan.rs), [spool.rs](../crates/fdb-query/src/exec/pipeline/spool.rs) and, if they read pages, [storage/scan.rs](../src/exec/storage/scan.rs). A pipeline knows no storage: it asks the `TableAccess` ([access.rs](../crates/fdb-query/src/exec/pipeline/access.rs)) in its `ExecContext` for the source of a table, view or index, and for the join that probes an index. In `fdb`, that is the statement's `OwnedTransaction` ([storage/mod.rs](../src/exec/storage/mod.rs)):
 
 | `SourceDesc` | Runtime Struct | `max_parallelism` | Key Behaviour |
 | :--- | :--- | :--- | :--- |
@@ -287,7 +287,7 @@ All pipeline sources implement `PipelineSource` ([pipeline/mod.rs](../src/exec/p
 | `IndexScan` | `IndexScanSource` | `1` | Secondary B+ tree range scan + projected PAX point lookups + MVCC recheck + residual filters |
 | `ViewScan` | `SpineScanSource` | `1` | Clones an immutable `SpineSnapshot` lock-free, streams `PositiveWeightExpander` batches from memory/disk runs, checks drop/recreate registration stamp, optional `VecExpr` filter |
 | `Values` | `ValuesSource` | `1` | Eagerly folds every `VALUES` cell once at construction (`eval_expr`), streams pre-built `target_batch_size` chunks |
-| `TableFunc` | `TableFuncSource` | `1` | Streams bounded `target_batch_size` chunks from standalone `generate_series` or `unnest` ([table_func.rs](../src/exec/pipeline/table_func.rs)) |
+| `TableFunc` | `TableFuncSource` | `1` | Streams bounded `target_batch_size` chunks from standalone `generate_series` or `unnest` ([table_func.rs](../crates/fdb-query/src/exec/pipeline/table_func.rs)) |
 | `Empty` | `EmptySource` | `1` | Immediately yields `Ok(None)` (used for `WHERE FALSE` and `LIMIT 0` short-circuits) |
 | `Concat` | `ConcatSource` | `min` across branches (at least `1`) | Streams multiple branches sequentially per worker (`UNION ALL`, `EXCEPT` inputs) without intermediate materialization |
 | `Spool` | `SpoolSource` | `1` if `ordered` or `SortedMerge` or tiny spool; otherwise batch count (in-memory) or memory-capped block count (spilled) | Lock-free reader over a finalized `SpoolBuffer` (`InMemory`, `SpilledRuns` via `pread`, or lazy `SortedMerge`) |
@@ -320,13 +320,13 @@ All pipeline sources implement `PipelineSource` ([pipeline/mod.rs](../src/exec/p
 - **`IndexScanSource`**: Evaluates `eq_prefix`, `range_lower`, and `range_upper` once at construction using `coerce_index_eq_value` and `coerce_index_range_bound` (preserving cross-numeric inequality semantics) and encodes byte bounds via `encode_scan_bounds`. Pulls up to `min(target_batch_size, limit_hint)` visible projected rows per poll via `OwnedTransaction::next_owned_index_rows` (which handles index traversal, `RowId` lookup, and MVCC recheck), converts to `RecordBatch` (`rows_to_record_batch`), applies residual `VecExpr` filters, enforces `limit_hint`, and compacts sparse views. On error, transitions to `IndexScanState::Failed` and returns `Error::ScanCursorFailed` on any subsequent call.
 - **`SpineScanSource`**: Asks `TableAccess::view`, which validates the materialized view's `registration_id` via `prepared_view`, clones an immutable `SpineSnapshot` lock-free in $O(1)$ without holding any view lock during scanning, streams positive-weight output rows in bounded `target_batch_size` chunks (expanding multiplicities via `PositiveWeightExpander`), re-checks the `registration_id` stamp on every batch to detect concurrent `DROP MATERIALIZED VIEW`, records `rows_scanned`, and applies its optional `VecExpr` filter.
 - **`ValuesSource`**: Eagerly evaluates all row-independent `BoundExpr` cells once at construction (`ValuesSource::build`), moving parameter/fold errors out of the hot loop and reporting `max_parallelism = 1`.
-- **`ConcatSource`**: Wraps each branch that has operators in `StageAsSource` ([plan.rs](../src/exec/pipeline/plan.rs), backed by `StageStepperState`). Each worker maintains its own `ConcatLocal { cur_idx, cur_local }` starting at branch 0 and pulling from the shared branch source objects. Because a single non-concurrency-safe branch (such as `ValuesSource` or a `StageAsSource` containing a serial `LimitOffsetOp`) would duplicate rows if pulled by multiple workers, `ConcatSource::max_parallelism` returns the **minimum** `max_parallelism` across all branches (clamped to `>= 1`).
+- **`ConcatSource`**: Wraps each branch that has operators in `StageAsSource` ([plan.rs](../crates/fdb-query/src/exec/pipeline/plan.rs), backed by `StageStepperState`). Each worker maintains its own `ConcatLocal { cur_idx, cur_local }` starting at branch 0 and pulling from the shared branch source objects. Because a single non-concurrency-safe branch (such as `ValuesSource` or a `StageAsSource` containing a serial `LimitOffsetOp`) would duplicate rows if pulled by multiple workers, `ConcatSource::max_parallelism` returns the **minimum** `max_parallelism` across all branches (clamped to `>= 1`).
 
 ---
 
 ## Streaming Operators
 
-Streaming operators implement `VectorizedOp` ([pipeline/mod.rs](../src/exec/pipeline/mod.rs)), transforming each input `ExecBatch` into `0..N` output batches via an `emit` callback (returning `Ok(false)` to request early stop) and optionally flushing buffered/spilled state at EOF via incremental `flush_next`:
+Streaming operators implement `VectorizedOp` ([pipeline/mod.rs](../crates/fdb-query/src/exec/pipeline/mod.rs)), transforming each input `ExecBatch` into `0..N` output batches via an `emit` callback (returning `Ok(false)` to request early stop) and optionally flushing buffered/spilled state at EOF via incremental `flush_next`:
 
 | `OpDesc` | Runtime Struct | `supports_parallel` | `can_amplify` | Weighted Z-Set Batches |
 | :--- | :--- | :--- | :--- | :--- |
@@ -339,12 +339,12 @@ Streaming operators implement `VectorizedOp` ([pipeline/mod.rs](../src/exec/pipe
 | `IndexNestedLoopJoin` | `IndexNestedLoopJoinOp` | `true` | `true` | Rejected (`Error::Unsupported`) |
 | `TableFunc` | `TableFuncOp` | `true` | `true` | Rejected (`Error::Unsupported`) |
 
-- **`TableFuncOp` ([table_func.rs](../src/exec/pipeline/table_func.rs))**: Evaluates correlated `generate_series` / `unnest` (with optional `WITH ORDINALITY`) over each input batch in bounded `target_batch_size` output chunks, repeating surviving outer columns via Arrow `take` and reading `ListArray` child buffers directly for `unnest`. Marks `can_amplify() == true` so lazy streaming (`StageStepperState`) slices input batches adaptively.
-- **Vectorized array kernels & XXH3-64 ([vec_expr/array.rs](../src/exec/vec_expr/array.rs), [xxh3.rs](../src/exec/xxh3.rs))**: Array construction, concatenation/append/prepend, indexing/slicing, containment/overlap, and quantified `ANY`/`ALL` run vectorially over Arrow `ListArray` offsets and child buffers (with direct primitive fast paths for 1-D `Int64[]`), and recursive `List` buffer sizing/ownership/detachment feeds `MemoryManager` and `.run`/`.spine` spilling. `hash64` runs pure-Rust XXH3-64 with zero-allocation integer fast lanes; `random()` / `setseed()` share a lock-free `StatementExecState` propagated via RAII `StatementExecGuard` across both serial and parallel worker threads.
+- **`TableFuncOp` ([table_func.rs](../crates/fdb-query/src/exec/pipeline/table_func.rs))**: Evaluates correlated `generate_series` / `unnest` (with optional `WITH ORDINALITY`) over each input batch in bounded `target_batch_size` output chunks, repeating surviving outer columns via Arrow `take` and reading `ListArray` child buffers directly for `unnest`. Marks `can_amplify() == true` so lazy streaming (`StageStepperState`) slices input batches adaptively.
+- **Vectorized array kernels & XXH3-64 ([vec_expr/array.rs](../crates/fdb-query/src/exec/vec_expr/array.rs), [xxh3.rs](../crates/fdb-query/src/exec/xxh3.rs))**: Array construction, concatenation/append/prepend, indexing/slicing, containment/overlap, and quantified `ANY`/`ALL` run vectorially over Arrow `ListArray` offsets and child buffers (with direct primitive fast paths for 1-D `Int64[]`), and recursive `List` buffer sizing/ownership/detachment feeds `MemoryManager` and `.run`/`.spine` spilling. `hash64` runs pure-Rust XXH3-64 with zero-allocation integer fast lanes; `random()` / `setseed()` share a lock-free `StatementExecState` propagated via RAII `StatementExecGuard` across both serial and parallel worker threads.
 
-### `FilterOp`, `ProjectOp`, `NegateOp`, and `LimitOffsetOp` ([spool.rs](../src/exec/pipeline/spool.rs))
+### `FilterOp`, `ProjectOp`, `NegateOp`, and `LimitOffsetOp` ([spool.rs](../crates/fdb-query/src/exec/pipeline/spool.rs))
 
-- **`FilterOp`** uses [the shared selection evaluator](../src/exec/selection.rs). `RuntimeState::build_ops` combines adjacent filters and an optional passthrough project. Computed projects, limits, joins, fan-out and flush points end the chain. Both push and lazy execution receive a dense `ExecBatch` at emission.
+- **`FilterOp`** uses [the shared selection evaluator](../crates/fdb-query/src/exec/selection.rs). `RuntimeState::build_ops` combines adjacent filters and an optional passthrough project. Computed projects, limits, joins, fan-out and flush points end the chain. Both push and lazy execution receive a dense `ExecBatch` at emission.
 - A synchronous `BatchView` borrows the input. Identity and contiguous intervals use ranges. Other selections use physical bitmaps or increasing u32 positions. A total predicate may intersect its result with the physical mask. Fallible or batch-dependent expressions run on active rows only. A guarded gather leaves unused slots bufferless. UNKNOWN stays active within Kleene chains and drops at the completed predicate.
 - At emission, reuse ranges or apply an Arrow filter or take to each distinct demanded column and the optional signed weights. Keep aliased owner groups and compact sparse views at this boundary. A range slice keeps repeated projections aliased, so compaction copies each payload once. The gather reservation covers only the out-of-line payload of the selected rows. A bounded chunk of a large DBSP delta still shares the delta's whole data buffers, and charging those would refuse any update larger than the limit. Charged and pinned inputs always charge their output. For a fresh uncharged input the caller decides (`FreshOutput`). DBSP charges every derived delta, as its filter always has. SQL leaves a fresh source batch's filtered output uncharged, as `FilterOp` and scan residuals did, because the sink charges those rows when it stages them. Charging both would count the same rows twice and starve a 256 KiB DISTINCT/EXCEPT. Queues and breakers still stage independently. A SQL admission retry releases temporary selections first.
 - DBSP uses the same filter in linear evaluation, exact snapshots and initialization. Only an adjacent private passthrough project in a linear stream can fuse. Consolidation, shared streams, retained state and publication keep their existing boundaries.
@@ -359,7 +359,7 @@ Streaming operators implement `VectorizedOp` ([pipeline/mod.rs](../src/exec/pipe
 
 ## Join Execution (Hash, Grace, Nested-Loop, and Index Nested-Loop)
 
-The hash and nested-loop joins live in [join/mod.rs](../src/exec/pipeline/join/mod.rs), the index join in [storage/inlj.rs](../src/exec/storage/inlj.rs). They support `fdb`'s 8 `JoinKind` variants (except `IndexNestedLoopJoinOp`, which rejects `Full` and `Mark { is_in: true }`). None of the join operators accept weighted Z-set batches (`weights.is_some()` returns `Error::Unsupported`).
+The hash and nested-loop joins live in [join/mod.rs](../crates/fdb-query/src/exec/pipeline/join/mod.rs), the index join in [storage/inlj.rs](../src/exec/storage/inlj.rs). They support `fdb`'s 8 `JoinKind` variants (except `IndexNestedLoopJoinOp`, which rejects `Full` and `Mark { is_in: true }`). None of the join operators accept weighted Z-set batches (`weights.is_some()` returns `Error::Unsupported`).
 
 ### Join Kinds and Bounded-Chunk Candidate Evaluation (`JoinStreamEvaluator`)
 
@@ -389,7 +389,7 @@ Each key column also records its `KeyFamily` (`Numeric` or `Other(DataType)`). I
 
 ### In-Memory Hash Join (`HashJoinBuildSink`, `HashJoinTable`, `HashJoinProbeOp`)
 
-[Join key selection](../src/exec/keys.rs) checks the build and every probe, including nested concat branches. A single plain Int32, Int64 or UInt64 column on both sides of an ordinary equijoin of any kind uses Arrow values and validity directly. Int32 and Int64 sides can be mixed, signed and unsigned sides cannot. NULL rows are skipped. Randomized hashing finds a bucket and typed equality resolves collisions. A forward chain preserves duplicate order. The owning batch keeps the array live. The table estimate includes buckets, temporary tails and links. Multiple build chunks also need concatenation space. A single batch reuses its columns. Contiguous dense matches can use slices and other matches use Arrow take.
+[Join key selection](../crates/fdb-query/src/exec/keys.rs) checks the build and every probe, including nested concat branches. A single plain Int32, Int64 or UInt64 column on both sides of an ordinary equijoin of any kind uses Arrow values and validity directly. Int32 and Int64 sides can be mixed, signed and unsigned sides cannot. NULL rows are skipped. Randomized hashing finds a bucket and typed equality resolves collisions. A forward chain preserves duplicate order. The owning batch keeps the array live. The table estimate includes buckets, temporary tails and links. Multiple build chunks also need concatenation space. A single batch reuses its columns. Contiguous dense matches can use slices and other matches use Arrow take.
 
 A spill switches the entire build and all probes to canonical encoded keys. The protected Grace drain stays funded during staging and table construction. Mixed, composite, computed and null-safe keys use the generic path throughout.
 
@@ -454,7 +454,7 @@ Streaming probe operator (no build stage) that probes a secondary B+ tree index 
 - Otherwise buffers matched `(cand_l, compact_rows)` up to `chunk_size`, converts to `RecordBatch`, applies `right_widen_exprs` and `right_filters` vectorially, evaluates `residual_on`, and emits chunks.
 - Supports `Inner`, `Cross`, `Left`, `Semi`, `Anti`, `Single`, and `Mark { is_in: false }`; rejects `Full` and `Mark { is_in: true }` with `Error::Unsupported`. Parallel-safe (`supports_parallel() == true`).
 
-### Cyclic joins with [`MultiwayJoinSource`](../src/exec/pipeline/multiway_join.rs)
+### Cyclic joins with [`MultiwayJoinSource`](../crates/fdb-query/src/exec/pipeline/multiway_join.rs)
 
 A multiway join reads its inputs from sealed spools. It drops rows with null join keys, maps signed integers to order-preserving 64-bit keys, keeps unsigned keys unchanged and interns canonical bytes for other supported domains. Each input sorts by its subset of the chosen variable order. A trie node is a range of rows with the same prefix.
 
@@ -466,7 +466,7 @@ In memory, workers claim chunks of runs of the first variable. Under pressure, H
 
 ## Pipeline Breakers (Aggregates, Distinct, Sort, TopK, Window, and CTE Spools)
 
-Every breaker sink implements `PipelineSink` ([pipeline/mod.rs](../src/exec/pipeline/mod.rs)) with `supports_parallel() == true` (default): workers accumulate into thread-local `LocalState`, the coordinator merges them sequentially in `combine()`, and `finalize()` seals the output into a shared `SpoolBuffer` or join state.
+Every breaker sink implements `PipelineSink` ([pipeline/mod.rs](../crates/fdb-query/src/exec/pipeline/mod.rs)) with `supports_parallel() == true` (default): workers accumulate into thread-local `LocalState`, the coordinator merges them sequentially in `combine()`, and `finalize()` seals the output into a shared `SpoolBuffer` or join state.
 
 | `SinkDesc` | Runtime Struct | Weighted Input | Spill Strategy |
 | :--- | :--- | :--- | :--- |
@@ -480,9 +480,9 @@ Every breaker sink implements `PipelineSink` ([pipeline/mod.rs](../src/exec/pipe
 | `CteSpool` | `CteSpoolSink` | Preserved | Sequential `.run` file in `SpoolBuffer` (`SealedSpool::SpilledRuns`) |
 | *(final)* | `ResultSink` / `RowResultSink` | Preserved / dropped on row conversion | In-memory final collection (`execute_pipeline_plan` / `execute_pipeline_plan_to_rows`) |
 
-### `HashAggregateSink` ([agg.rs](../src/exec/pipeline/agg/mod.rs))
+### `HashAggregateSink` ([agg.rs](../crates/fdb-query/src/exec/pipeline/agg/mod.rs))
 
-- **Key index ([`GroupIndex`](../src/exec/group_index.rs))**: Maps group keys to dense group IDs `0..num_groups`, in first-seen order. `DISTINCT` aggregate arguments use the same index.
+- **Key index ([`GroupIndex`](../crates/fdb-query/src/exec/group_index.rs))**: Maps group keys to dense group IDs `0..num_groups`, in first-seen order. `DISTINCT` aggregate arguments use the same index.
   - A single Int32, Int64 or UInt64 key keeps its native values. Lookups hash the value with a per-table seed and compare integers.
   - Any other key is order-encoded (`encode_sort_key_column` with `asc = true, nulls_first = false`) and stored once, in an arena of append-only chunks with checked 32-bit offsets. Every growth is admitted before it is allocated.
 - **Structure-of-Arrays (SoA) storage (`HashAggTable`)**: Group keys live in typed `GroupKeyCol` vectors and accumulators live in `ColAggAcc` vectors (zero `Value` boxing for primitive accumulators).
@@ -497,14 +497,14 @@ Every breaker sink implements `PipelineSink` ([pipeline/mod.rs](../src/exec/pipe
 | `Sum` (`Float64`) | Optional exact floating subtotal per group | Deduplicates coerced `Float64` bit patterns | `Float64`; rounds the exact subtotal to nearest with ties to even |
 | `Avg` | `int_sums: Vec<i128>`, optional exact floating subtotal per group, `counts: Vec<u64>` | Deduplicates typed arguments | `Float64`; converts each subtotal to `f64`, adds them, then divides by the count as `f64`; `NULL` if `count == 0` |
 | `Min` / `Max` | `ExtremeCol` (typed per `DataType`) | Same as non-distinct | Same as input; floats compared via `f32::total_cmp` / `f64::total_cmp` |
-| `BitAnd` / `BitOr` / `BitXor` | [`BitAggState`](../src/exec/pipeline/agg/bits.rs) holds a 64-bit pattern and a seen flag per group | Only XOR needs deduplication | One nullable partial of the original integer type. Replay applies the same fold. |
+| `BitAnd` / `BitOr` / `BitXor` | [`BitAggState`](../crates/fdb-query/src/exec/pipeline/agg/bits.rs) holds a 64-bit pattern and a seen flag per group | Only XOR needs deduplication | One nullable partial of the original integer type. Replay applies the same fold. |
 | `ArgMin` / `ArgMax` | `ArgExtremeState` (`best_key: ExtremeCol`, `best_arg: ExtremeCol`) | Rejected | Output type of `arg`; ignores `NULL` keys; ties on equal `key` break deterministically by smallest `arg` (`NULL` last); spills and merges via 2-column `(best_key, best_arg)` partials |
 | `ArrayAgg` | `ArrayAggState` (per-group `(Value, sort_key)` bags + tracked byte sizes) | Deduplicates finalized elements via canonical join key | `List` of `arg` type (depth `<= 4`); retains `NULL` elements; `ORDER BY` appends ENG-11 value tie-breaker; spills/combines via `BinaryViewArray` partial bags prefixed by a 12-byte `[count: u32 LE, payload_bytes: u64 LE]` header sized with exact single-block `with_fixed_block_size` for O(1) replay admission |
 | `StringAgg` | `StringAggState` (per-group `(val, sep, sort_key)` bags + tracked byte sizes) | Deduplicates finalized values | `VarChar`; ignores rows with `NULL` value or separator; `ORDER BY` appends ENG-11 value tie-breaker; spills/combines via the same 12-byte-header `BinaryViewArray` partial bag layout |
 
 `BOOL_AND` and `EVERY` use Boolean minimum. `BOOL_OR` uses Boolean maximum. The ordinary extremum partials handle parallel merges and spilling. Both Boolean and bitwise aggregates ignore null inputs and return null when no value was seen.
 
-`VAR_*` and `STDDEV_*` ([stat.rs](../src/exec/pipeline/agg/stat.rs)) keep a count and the exact sums of `x` and `x²`, about 0.6 KiB per group. Exact sums merge in any order, so threads and spilling do not change the result. The final step also subtracts exactly, so values close together with a large mean keep their digits. Materialized views use a form of this state from which rows can be removed. `MODE` keeps a sorted map of value counts per group. Partial maps merge by adding counts and spill as `BinaryView` values.
+`VAR_*` and `STDDEV_*` ([stat.rs](../crates/fdb-query/src/exec/pipeline/agg/stat.rs)) keep a count and the exact sums of `x` and `x²`, about 0.6 KiB per group. Exact sums merge in any order, so threads and spilling do not change the result. The final step also subtracts exactly, so values close together with a large mean keep their digits. Materialized views use a form of this state from which rows can be removed. `MODE` keeps a sorted map of value counts per group. Partial maps merge by adding counts and spill as `BinaryView` values.
 
 - **Per-aggregate `FILTER (WHERE ...)`**: Each `VecAggSpec` carries an optional `filter: Option<VecExpr>`. Before evaluating an aggregate's argument expressions, the sink evaluates `filter` into an active-row mask and runs the argument expressions only on rows where `filter` is `TRUE`, while preserving empty-filter groups via group-presence tracking.
 
@@ -519,7 +519,7 @@ Every breaker sink implements `PipelineSink` ([pipeline/mod.rs](../src/exec/pipe
   - Unsorted aggregate spill streams retain a 16-byte location per block in memory. Their files use the same Format v1 index layout as other runs.
   - Oversized replay partitions use up to `MAX_AGG_SPILL_DEPTH` (4) radix splits, then isolate keys if needed to fit the budget. The replay table's charge funds each split: it moves into the split's workspace when the table is dropped, before the partition is read, so a competing query cannot take it in between.
 
-### `DistinctSink` in Z-Set Mode ([agg.rs](../src/exec/pipeline/agg/mod.rs))
+### `DistinctSink` in Z-Set Mode ([agg.rs](../crates/fdb-query/src/exec/pipeline/agg/mod.rs))
 
 `DistinctSink` unifies `SELECT DISTINCT` and set difference (`EXCEPT`) using `ExecBatch.weights`:
 
@@ -548,7 +548,7 @@ FinalPipeline:
   SpoolSource [spool=#2, ordered=false]
 ```
 
-### `SortSink` and `TopKSink` ([sort.rs](../src/exec/pipeline/sort/mod.rs))
+### `SortSink` and `TopKSink` ([sort.rs](../crates/fdb-query/src/exec/pipeline/sort/mod.rs))
 
 Both sinks sort using order-preserving byte keys (`encode_columnar_sort_key`, respecting each `SortKeySpec { expr, asc, nulls_first }`) and fall back to a stable, fallible merge sort (`try_sort_by` + `compare_sort_values` / `sql_compare`) if any sort key evaluates to `ColumnarValue::Dynamic`.
 
@@ -564,7 +564,7 @@ Both sinks sort using order-preserving byte keys (`encode_columnar_sort_key`, re
     - If the compacted heap still faces global spill pressure or needs more hard-limit headroom, `switch_to_spilled_mode` flushes it as a sorted `.run` file and switches the worker to external merge sort. `finalize()` calls `reduce_sorted_runs` and seals `SealedSpool::SortedMerge` with `(offset, Some(limit))`.
     - If a key yields `ColumnarValue::Dynamic` or changes concrete non-null `DataType` across batches, `switch_to_fallback` compacts prior heap survivors and falls back to full sort in `finalize()`.
 
-### `WindowSink` ([window.rs](../src/exec/pipeline/window/mod.rs))
+### `WindowSink` ([window.rs](../crates/fdb-query/src/exec/pipeline/window/mod.rs))
 
 `WindowSink` appends `[window_cols...]` to `[input_cols...]` for all 14 `WindowFuncKind`s: `RowNumber`, `Rank`, `DenseRank`, `Lag`, `Lead`, `FirstValue`, `LastValue`, `NthValue`, `CountStar`, `Count`, `Sum`, `Avg`, `Min`, and `Max`.
 
@@ -594,7 +594,7 @@ Both sinks sort using order-preserving byte keys (`encode_columnar_sort_key`, re
 | Frames ending at `UNBOUNDED FOLLOWING` | Reduce the first active suffix and retract outgoing rows for counts, sums and averages. For extrema, sweep backwards, retaining a winner position per block and local positions for one block. Value functions read the selected endpoint. |
 | `RANGE BETWEEN CURRENT ROW AND CURRENT ROW` | Reduce each peer group once, including peers that span runs. |
 
-### `CteSpoolSink`, `SpoolBuffer`, and Recursive CTE Status ([spool.rs](../src/exec/pipeline/spool.rs))
+### `CteSpoolSink`, `SpoolBuffer`, and Recursive CTE Status ([spool.rs](../crates/fdb-query/src/exec/pipeline/spool.rs))
 
 `CteSpoolSink` materializes shared CTEs (referenced more than once) and decorrelation domains into a `SpoolBuffer`. Once sealed (`OnceLock<SealedSpool>`), a `SpoolBuffer` holds one of four immutable representations:
 
@@ -609,17 +609,17 @@ Both sinks sort using order-preserving byte keys (`encode_columnar_sort_key`, re
 
 **Row limit (REC-9).** With `row_stop_limit` (`stop_after` in `EXPLAIN`), a `UNION ALL` recursion ends as soon as its frontiers hold `offset + limit` rows. `EXPLAIN ANALYZE` then reports `termination=row limit`.
 
-The [recursive driver](../src/exec/pipeline/recursive.rs) reuses one step plan. `StepRunner` executes invariant producers once, keeping their RAM tables or reusable Grace readers. `EXPLAIN` labels them `[hoisted]`. Each round replaces the working input and resets dependent producers. Frontiers of at most one target batch run on the calling thread. Stateless RAM pipelines can reuse worker locals. The frontier promotes to a spill spool under pressure. A step that scans `R_old` or `R_new` without an index reads a chain of the earlier frontiers, so a round adds its frontier without copying the rows before it. Under memory pressure the driver moves the parts still in memory to one spilled part, writing each row at most once. A lookup into the `R_old` or `Δ` index gathers the matches of a probe batch into one right-hand batch per chunk.
+The [recursive driver](../crates/fdb-query/src/exec/pipeline/recursive.rs) reuses one step plan. `StepRunner` executes invariant producers once, keeping their RAM tables or reusable Grace readers. `EXPLAIN` labels them `[hoisted]`. Each round replaces the working input and resets dependent producers. Frontiers of at most one target batch run on the calling thread. Stateless RAM pipelines can reuse worker locals. The frontier promotes to a spill spool under pressure. A step that scans `R_old` or `R_new` without an index reads a chain of the earlier frontiers, so a round adds its frontier without copying the rows before it. Under memory pressure the driver moves the parts still in memory to one spilled part, writing each row at most once. A lookup into the `R_old` or `Δ` index gathers the matches of a probe batch into one right-hand batch per chunk.
 
 **Adaptive frontier expansion (ENG-4).** A step input that is a plain scan of a base table with a secondary index is not materialized into an outer spool before the recursion. The planner lowers such a step variant twice. The hash template reads the table directly in a hoisted `HashJoinBuild` stage. The index template (`AdaptiveIndexVariant` in `EXPLAIN`) probes the table's index with `IndexNestedLoopJoin` under the statement snapshot. Both templates turn an inner equi-join so the table is on the inner side, unless the other side is a recursive index lookup. The pair is kept only when the index template uses at least one index join and neither template reads a table in a stage that runs every round. Otherwise the variant falls back to the materialized spool. At each round the driver adds the variant's exact delta rows to its cumulative frontier `F`. It probes the index while the rows those probes are expected to fetch stay within the build size: `F · Σ(|E| / NDV(key)) ≤ θ · Σ|E|`, where θ is `recursive_lazy_build_threshold`, `|E|` is each probed table's estimated rows and `NDV(key)` the product of the ENG-6 distinct counts of the index prefix columns the probe binds, all read once from the statement's catalog. Without column statistics the per-probe fanout is 1, which compares `F` itself with `θ · Σ|E|`. Measured on an RMAT graph (4,096 vertices, 65,536 edges), an index probe costs about 2.5 µs per fetched row and the hash build about 0.15 µs per row, so the default θ = 0.05 sits near the break-even point. On the first round above the bound it creates the hash runner, which builds the table once and shares it with other variants and templates hashing the same input. Every later round hashes. `θ = 1.0` never builds and `θ = 0.0` always hashes. `ExecutionStats::recursive_inlj_rounds` and `recursive_hash_rounds` count each mode's rounds. Dropping a probed index invalidates prepared plans through the index stamp.
 
-`UNION ALL` preserves multiplicity. The `UNION` sink tests incoming rows against a shared full-row index and feeds only new rows back. [Keyed state](../src/exec/pipeline/keyed_state.rs) indexes Arrow rows by ordered key bytes. Under pressure it promotes to an ephemeral spine with a key prefix and full-row tiebreaker. Replacement retracts the previous row and adds the new one. All step readers finish before updates begin. `KeyedStateLookupJoin` probes matching keys directly. Plans labeled `[recurring scan O(|S|)/round]` materialize the current state once per round for general readers. Cancellation or an error drops the private state and temporary files.
+`UNION ALL` preserves multiplicity. The `UNION` sink tests incoming rows against a shared full-row index and feeds only new rows back. [Keyed state](../crates/fdb-query/src/exec/pipeline/keyed_state.rs) indexes Arrow rows by ordered key bytes. Under pressure it promotes to an ephemeral spine with a key prefix and full-row tiebreaker. Replacement retracts the previous row and adds the new one. All step readers finish before updates begin. `KeyedStateLookupJoin` probes matching keys directly. Plans labeled `[recurring scan O(|S|)/round]` materialize the current state once per round for general readers. Cancellation or an error drops the private state and temporary files.
 
-[Temporal joins](../src/exec/pipeline/join/temporal.rs) build a sorted right spine. Each key contains an equality prefix, time and row tie. Band probes widen search fences to retain possible arithmetic errors and recheck the ordered condition. ASOF seeks backwards through consolidated runs. Disk seeks use exact or paged fences, and a Bloom rejection requires an exact compatible prefix.
+[Temporal joins](../crates/fdb-query/src/exec/pipeline/join/temporal.rs) build a sorted right spine. Each key contains an equality prefix, time and row tie. Band probes widen search fences to retain possible arithmetic errors and recheck the ordered condition. ASOF seeks backwards through consolidated runs. Disk seeks use exact or paged fences, and a Bloom rejection requires an exact compatible prefix.
 
 ### Sideways information passing
 
-[`ScanPushdownFilter`](../src/exec/pipeline/join/sip.rs) runs on batches leaving a PAX or captured spool scan before an inner or semi join on one integer column. It can look through plain column projections. It rejects keys outside the build range or missing from a memory-accounted `BlockedBloomFilter`. The exact join still checks survivors, including nulls. This saves probes and can discard whole batches after reading them. The test profiler counts discarded rows in `sip_rows_skipped`.
+[`ScanPushdownFilter`](../crates/fdb-query/src/exec/pipeline/join/sip.rs) runs on batches leaving a PAX or captured spool scan before an inner or semi join on one integer column. It can look through plain column projections. It rejects keys outside the build range or missing from a memory-accounted `BlockedBloomFilter`. The exact join still checks survivors, including nulls. This saves probes and can discard whole batches after reading them. The test profiler counts discarded rows in `sip_rows_skipped`.
 
 A round-local in-memory hash build supplies its current keys. For indexed recursion the driver extends the summary as each frontier enters the index, including when the index spills. A keyed lookup needs all keys admitted so far. The old index excludes the current delta, while the new index covers all deltas through the current round. Retaining those earlier keys prevents false negatives. The filter leaves hoisted builds, outer joins and anti joins alone. If optional memory is scarce, the scan can use just the range or forward the original batch.
 
@@ -627,7 +627,7 @@ A round-local in-memory hash build supplies its current keys. For indexed recurs
 
 ## Scheduling, Parallelism, Cancellation, and Result Streaming
 
-### Threading Model and Worker Fan-Out ([scheduler.rs](../src/exec/pipeline/scheduler/mod.rs))
+### Threading Model and Worker Fan-Out ([scheduler.rs](../crates/fdb-query/src/exec/pipeline/scheduler/mod.rs))
 
 `fdb` uses no async runtime. `execute_pipeline(pipeline, ctx)` computes the worker count via `Pipeline::effective_workers(ctx)`:
 
@@ -641,7 +641,7 @@ else                                                   -> min(ctx.worker_threads
 
 - **Zero-input shortcut**: If any operator reports `requires_input() == false` (such as `LimitOffsetOp` with `LIMIT 0`), the scheduler skips source/operator initialization and runs `init_local` -> `combine` -> `finalize` on the sink on 1 thread.
 - **Single-worker fast path (`workers <= 1`)**: Runs `run_worker` inline on the calling thread with zero thread-spawn overhead, then calls `sink.combine` and `sink.finalize`.
-- **Parallel fan-out (`workers > 1`)**: Runs worker `0` inline on the calling thread inside `catch_unwind` and up to `workers - 1` helpers on the database's [`ExecThreadPool`](../src/exec/pipeline/pool.rs). The pool spawns its threads (`fdb-pipe-1` ..) on first use, at most `ExecutionConfig::worker_threads - 1` for all queries together, and parks them between stages. A helper is never queued behind another one: a stage claims threads that are parked or can be spawned right now and runs with as many as it got. Helpers take over the cancellation and the stack budget of the calling thread, and whatever the owner of the pool adds with `passing_on`. In `fdb`, that is how much of the [reserve](OPERATIONS.md#a-full-database) the thread may use. Dropping the `Database` joins every pool thread.
+- **Parallel fan-out (`workers > 1`)**: Runs worker `0` inline on the calling thread inside `catch_unwind` and up to `workers - 1` helpers on the database's [`ExecThreadPool`](../crates/fdb-query/src/exec/pipeline/pool.rs). The pool spawns its threads (`fdb-pipe-1` ..) on first use, at most `ExecutionConfig::worker_threads - 1` for all queries together, and parks them between stages. A helper is never queued behind another one: a stage claims threads that are parked or can be spawned right now and runs with as many as it got. Helpers take over the cancellation and the stack budget of the calling thread, and whatever the owner of the pool adds with `passing_on`. In `fdb`, that is how much of the [reserve](OPERATIONS.md#a-full-database) the thread may use. Dropping the `Database` joins every pool thread.
 - **Worker loop (`run_worker`)**:
   1. Initializes `src_local`, each `op_locals[i]`, and `sink_local`.
   2. Pulls batches from `source.next_batch`, increments `stats.batches_processed`, strips zero-weight rows via `into_nonzero_weights()`, and pushes each batch recursively through `ops[0..k]` into `sink.consume`.
@@ -652,7 +652,7 @@ else                                                   -> min(ctx.worker_threads
   - After all helpers finish, any panic is re-panicked with `"pipeline '<name>' worker thread panicked: <msg>"`; otherwise the first worker `Err` in deterministic worker order (`0, 1, ...`) propagates before `combine`.
   - On success, the coordinator calls `sink.combine(local, ctx)` sequentially in worker order (`0, 1, ...`), then `sink.finalize(ctx)`.
 
-### Parallel-Safety Contract ([pipeline/mod.rs](../src/exec/pipeline/mod.rs))
+### Parallel-Safety Contract ([pipeline/mod.rs](../crates/fdb-query/src/exec/pipeline/mod.rs))
 
 Contributors implementing custom sources, operators, or sinks must satisfy this contract:
 
@@ -673,7 +673,7 @@ Contributors implementing custom sources, operators, or sinks must satisfy this 
 - **Pipeline-local early stop (`Ok(false)` from an operator or sink, e.g. `LIMIT` satisfied)**: Stops pulling upstream batches, drains downstream flushers, and **cleanly runs `combine` and `finalize`** so collected rows are preserved.
 - **Lazy final stage**: Sources and operators that notice the token may stop as if there were no more rows. `PipelineBatchIter::next_batch` then returns `Err(Error::Cancelled)`, so `Ok(None)` always means that all rows were read. `SqlBatchStream` turns the error into `None` if only its own token was cancelled.
 
-Everything outside of the pipelines finds the token of the session through the thread, in [`exec/stop.rs`](../src/exec/stop.rs):
+Everything outside of the pipelines finds the token of the session through the thread, in [`exec/stop.rs`](../crates/fdb-query/src/exec/stop.rs):
 
 - **`stop::check()` belongs into every loop** over rows, pages or batches. It fails once the statement was cancelled. The threads of the pool take the token over from the one that gives them work.
 - **`stop::shield()` hides the token** for work that has to be finished: undoing a write, freeing pages, and a commit from its log record on. Take a last look at the token right before it.
@@ -681,7 +681,7 @@ Everything outside of the pipelines finds the token of the session through the t
 
 ### Lazy Result Streaming (`PipelineBatchIter`, `StageStepperState`, `SqlBatchStream`)
 
-Materializing an entire result set is avoided by `SqlSession::execute_stream*` ([sql/mod.rs](../src/sql/mod.rs), [sql/executor.rs](../src/sql/executor.rs)), backed by `PipelineBatchIter` and `StageStepperState` ([scheduler.rs](../src/exec/pipeline/scheduler/mod.rs)):
+Materializing an entire result set is avoided by `SqlSession::execute_stream*` ([sql/mod.rs](../src/sql/mod.rs), [sql/executor.rs](../src/sql/executor.rs)), backed by `PipelineBatchIter` and `StageStepperState` ([scheduler.rs](../crates/fdb-query/src/exec/pipeline/scheduler/mod.rs)):
 
 1. **Eager upstream breakers, lazy final stage**: `open_pipeline_plan_stream` executes all required upstream breaker stages first (honoring a caller-supplied `CancelToken` during that phase), then returns a single-threaded `PipelineBatchIter` over `final_stage`.
 2. **Adaptive input sub-slicing for amplifying operators**: If any operator in the streaming stage reports `can_amplify() == true`, `StageStepperState` initializes `input_chunk_rows = INITIAL_AMPLIFYING_CHUNK_ROWS` (`16`). Incoming batches larger than `input_chunk_rows` are sliced and held in `pending_input`:
@@ -724,9 +724,9 @@ fn stream_orders(db: Arc<Database>, min_amount: i64) -> fdb::Result<()> {
 
 ## Manage Memory and Out-of-Core Spill
 
-All bounded-memory primitives live in [src/exec/spill/](../src/exec/spill/mod.rs) and are shared by every pipeline breaker and live DBSP spine.
+All bounded-memory primitives live in [crates/fdb-query/src/exec/spill/](../crates/fdb-query/src/exec/spill/mod.rs) and are shared by every pipeline breaker and live DBSP spine.
 
-### Lock-Free `MemoryManager` and RAII `MemoryReservation` ([memory.rs](../src/exec/spill/memory.rs))
+### Lock-Free `MemoryManager` and RAII `MemoryReservation` ([memory.rs](../crates/fdb-query/src/exec/spill/memory.rs))
 
 `Database` owns a single `Arc<MemoryManager>` configured from `ExecutionConfig`:
 
@@ -761,9 +761,9 @@ flowchart LR
 **Batch sizing and buffer-attached reservations**:
 
 - `record_batch_memory_bytes` / `exec_batch_memory_bytes` sum `Array::get_array_memory_size()` across payload columns (and optional `weights`), applying a small floor (`max(num_rows * 8, 64)`) for non-empty 0-column batches.
-- `retain_batch_reservation` / `retain_shared_batch_reservation` ([run_file.rs](../src/exec/spill/run_file/mod.rs)) wrap Arrow `Buffer`s via `Buffer::from_custom_allocation` holding an `Arc<MemoryReservation>`. This ensures blocks read back from spilled spools or `MergeCursor` stay charged against the memory budget for as long as downstream slices or projections retain their buffers.
+- `retain_batch_reservation` / `retain_shared_batch_reservation` ([run_file.rs](../crates/fdb-query/src/exec/spill/run_file/mod.rs)) wrap Arrow `Buffer`s via `Buffer::from_custom_allocation` holding an `Arc<MemoryReservation>`. This ensures blocks read back from spilled spools or `MergeCursor` stay charged against the memory budget for as long as downstream slices or projections retain their buffers.
 
-### Protected Drain Workspaces, Loans, and the Admission Trace ([workspace.rs](../src/exec/spill/workspace.rs))
+### Protected Drain Workspaces, Loans, and the Admission Trace ([workspace.rs](../crates/fdb-query/src/exec/spill/workspace.rs))
 
 A spilling stage must be able to drain what it retained even after other reservations have claimed every free byte. Each such stage therefore funds a **protected workspace** (`SpillWorkspace`) *before* it retains spillable state, and runs every drain inside it:
 
@@ -793,7 +793,7 @@ A retained read admits the serialized and decoded block together. On denial, the
 | `hash_join_fallback_build_block`, `hash_join_fallback_probe_block`, `nlj_build_block`, `spilled_single_build_block` | Retain the opposite input or the current match state. Retry the same block before consuming its pairs. |
 | `topk_run_read`, `window_run_read` | Replay against retained candidates or a sealed partition. Finalization runs without a worker relief hook. A refusal without a releaser terminates the operation. |
 
-### `SpillManager` and Ephemeral `SpillFile` Lifecycle ([manager.rs](../src/exec/spill/manager.rs))
+### `SpillManager` and Ephemeral `SpillFile` Lifecycle ([manager.rs](../crates/fdb-query/src/exec/spill/manager.rs))
 
 - **Location & namespacing**:
   - When `ExecutionConfig::spill_dir` is `None` (default), spills live in `<db_dir>/tmp_spill/`.
@@ -806,20 +806,20 @@ A retained read admits the serialized and decoded block together. On denial, the
   - Wrapped in `Arc<SpillFile>` shared across all `RunFileReader` clones; dropping the last `Arc` immediately unlinks the file and decrements `active_file_count()`.
   - A run writer whose sparse index outgrows its resident budget streams index entries to a temporary `x_<seq>.idx` file in the same directory. Sealing the run copies it into the run file, and dropping the writer unlinks it.
   - On `Database::open()`, `SpillManager` locks an existing spill directory and sweeps any crash-orphaned regular files matching `q_<u64>_<u64>.run`, `x_<u64>.idx` or `l_<u64>_<u64>.loc` (`sweep_orphan_spill_files`).
-- **Counting**: before a file grows, a [`SpillAccounting`](../src/exec/spill/accounting.rs) is asked, if there is one. In `fdb` it is `DiskUsage`, which counts the bytes for `DbConfig::max_database_bytes`. A run that is kept, such as the saved state of a view, counts as a file of `views/`.
+- **Counting**: before a file grows, a [`SpillAccounting`](../crates/fdb-query/src/exec/spill/accounting.rs) is asked, if there is one. In `fdb` it is `DiskUsage`, which counts the bytes for `DbConfig::max_database_bytes`. A run that is kept, such as the saved state of a view, counts as a file of `views/`.
 
-### Seeded Radix Hash Partitioning ([hash_part.rs](../src/exec/spill/hash_part.rs))
+### Seeded Radix Hash Partitioning ([hash_part.rs](../crates/fdb-query/src/exec/spill/hash_part.rs))
 
 Shared by Grace `HashJoin`, spilled `HashAggregate`, and spilled `Distinct`:
 
 - **`PartitionHasher`**: Initialized once per operator via `PartitionHasher::random()` (seeded from `RandomState`) and hashes canonical key bytes with `hash_bytes_seeded` (`splitmix64` mixing). `next_depth(depth)` derives an independent deterministic seed (`splitmix64(seed ^ (depth * 0x9E37_79B9_7F4A_7C15))`) so recursive re-partitioning stays deterministic between build and probe sides.
-- **`choose_partition_count(budget_bytes)`** ([spill/mod.rs](../src/exec/spill/mod.rs)): Selects a power-of-2 fan-out scaled to memory budget: `64` (`>= 8 MiB`), `32` (`>= 2 MiB`), `16` (`>= 512 KiB`), or `8` (`< 512 KiB`).
+- **`choose_partition_count(budget_bytes)`** ([spill/mod.rs](../crates/fdb-query/src/exec/spill/mod.rs)): Selects a power-of-2 fan-out scaled to memory budget: `64` (`>= 8 MiB`), `32` (`>= 2 MiB`), `16` (`>= 512 KiB`), or `8` (`< 512 KiB`).
 - **`RadixPartitionWriter`**:
   - Clamps partition count to power-of-2 in `2..=256`, caps total staging at `min(budget_bytes, limit_bytes / 4)`, and sets per-partition flush size to `(total_stage_cap / P).clamp(1, 128 KiB)`.
   - `write_batch_by_partitions` processes rows in chunks of up to 4,096 rows (halving chunk size or flushing the largest partition on memory pressure), skipping rows tagged `u16::MAX`, compacting gathered views, and lazily creating `.run` files only for non-empty partitions.
   - `finish(stats)` flushes all non-empty partitions and returns `Vec<Option<Arc<RunFileReader>>>` (`None` for empty partitions).
 
-### Columnar Run Files and K-Way Merging ([run_file.rs](../src/exec/spill/run_file/mod.rs), [merge.rs](../src/exec/spill/merge/mod.rs))
+### Columnar Run Files and K-Way Merging ([run_file.rs](../crates/fdb-query/src/exec/spill/run_file/mod.rs), [merge.rs](../crates/fdb-query/src/exec/spill/merge/mod.rs))
 
 For the exact `"FDBR"` Format v1 binary specification (64-byte header, checksummed schema, sort, Bloom policy and run statistics descriptor, `ColumnarBlock` data blocks, sparse block index, optional blocked Bloom filter, and 16-byte footer), see [STORAGE_FORMAT.md](STORAGE_FORMAT.md). At the behavioural level:
 
@@ -863,7 +863,7 @@ For the exact `"FDBR"` Format v1 binary specification (64-byte header, checksumm
 
 ### Runtime Telemetry (`ExecutionStats` & `AtomicExecutionStats`)
 
-Every query updates a thread-safe `AtomicExecutionStats` ([exec/mod.rs](../src/exec/mod.rs)) and exposes a point-in-time `ExecutionStats` snapshot:
+Every query updates a thread-safe `AtomicExecutionStats` ([exec/mod.rs](../crates/fdb-query/src/exec/mod.rs)) and exposes a point-in-time `ExecutionStats` snapshot:
 
 - For materialized SQL execution (`SqlSession::execute`, `execute_params`, `execute_prepared`, `execute_batch`): call `session.last_exec_stats()`.
 - For streaming SQL execution (`SqlSession::execute_stream*`): call `stream.stats()`.
@@ -888,13 +888,13 @@ Every query updates a thread-safe `AtomicExecutionStats` ([exec/mod.rs](../src/e
 
 `AtomicExecutionStats::snapshot()` reads each atomic counter with `Ordering::Relaxed`; for exact totals, read after the query completes or the stream reaches `None`.
 
-### Recursion progress and `EXPLAIN ANALYZE` ([telemetry.rs](../src/exec/telemetry.rs))
+### Recursion progress and `EXPLAIN ANALYZE` ([telemetry.rs](../crates/fdb-query/src/exec/telemetry.rs))
 
 `AtomicExecutionStats` also carries an `ExecutionProgress`. The recursive driver names the group at its start (members joined by `,`) and publishes `RecursionProgress { cte_name, rounds_completed, current_frontier_rows, cumulative_rows }` after the anchor and after each round, with relaxed atomics, so readers never block the driver. A streaming SQL query shares its progress with its `CancelToken`, which lets another thread watch a recursion that runs while the stream is opening. Nested step pipelines use the same stats object, so every counter above includes them.
 
 For `EXPLAIN ANALYZE`, the executor attaches an `AnalyzeTelemetry` and runs the plan through `execute_pipeline_plan_analyzed`. Each top-level upstream stage and the final stage gets a `StageTelemetry`: rows reaching its sink (a pass-through `RowCountOp` counts weight-expanded rows; a recursive stage reports its total output), wall time, spill bytes written, and peak memory. Peak memory comes from a window over the query's `QueryMemoryAccount`, reopened at the start of each stage. Stages that a recursion runs per round are not measured separately; their work is part of the recursive stage. A recursive stage adds `RecursiveTelemetry`: step rounds, termination reason (`fixpoint` when deduplication or keyed state stops changing, `empty frontier` for `UNION ALL` and `KEEP UNCHANGED`), invariant builds, first/last/max/total frontier rows, a log-scale frontier histogram with bucket bounds `[1, 8, 64, 512, 4096]`, and the adaptive index and hash rounds with the switch round. `fmt_explain_with_telemetry` prints these beside the plan; see [Reading `EXPLAIN ANALYZE` output](SQL.md#reading-explain-analyze-output).
 
-### `ExecutionConfig` Reference ([exec/mod.rs](../src/exec/mod.rs))
+### `ExecutionConfig` Reference ([exec/mod.rs](../crates/fdb-query/src/exec/mod.rs))
 
 Embedded in `DbConfig::exec` and validated on `Database::open()` (`ExecutionConfig::validate()` rejects any zero size, non-finite or out-of-`(0.0, 1.0]` `spill_trigger_ratio`, or `worker_threads > MAX_WORKER_THREADS`):
 
@@ -932,6 +932,6 @@ See [CONFIGURATION.md](CONFIGURATION.md) for full `DbConfig` tuning guidance and
 
 ## Measuring Arrow reuse
 
-[Test-only execution probes](../src/exec/profile.rs) observe one thread at a time. The tests that use them on queries are in [database_tests/profile.rs](../src/exec/database_tests/profile.rs). Run `cargo test --locked --lib vector_profile -- --nocapture --test-threads=1` for the inline SQL fixtures. They compare live allocation addresses, offsets and lengths for values, validity, view payloads and weights. The reference control disables selected SQL chains, leaf pushdown and typed lookups on that thread.
+[Test-only execution probes](../crates/fdb-query/src/exec/profile.rs) observe one thread at a time. The tests that use them on queries are in [database_tests/profile.rs](../src/exec/database_tests/profile.rs). Run `cargo test --locked --lib vector_profile -- --nocapture --test-threads=1` for the inline SQL fixtures. They compare live allocation addresses, offsets and lengths for values, validity, view payloads and weights. The reference control disables selected SQL chains, leaf pushdown and typed lookups on that thread.
 
 The probes distinguish predicate dispatch, selection storage, operand and output gathers, sparse compaction, page detachment, staging, build concatenation, join gathers, key encoding and conversion to public rows. Reused allocations, logical coalescer volume, copied bytes and charged peak memory measure different things. Do not sum them. See the [implementation results](../plans/vectorized_optimizer_dbsp_spine/vectorization_drift_results.md) for controlled comparisons. Release timings exclude the probes.

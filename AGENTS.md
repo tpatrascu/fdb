@@ -2,11 +2,13 @@
 
 ## Project Structure
 
-`fdb` is a Rust 2024 storage engine. `src/lib.rs` exposes the library API, and `src/db/mod.rs` coordinates databases and transactions. `src/page/`, `src/storage/`, and `src/btree/` implement the PAX page layout, disk and buffer pool, and clustered index, with secondary indexes in `src/index/`. Transaction visibility lives in `src/mvcc/`, logging and recovery in `src/wal/`, and the logical Z-set CDC log in `src/cdc/`. `src/ingest/` applies Z-set deltas to tables, once per numbered batch if they come through an ingest stream. `src/rights/` stores users and their rights and decides what a user sees. Arrow scans are in `src/exec/`, the morsel-driven pipeline operators in `src/exec/pipeline/`, the out-of-core spill layer in `src/exec/spill/`, and incremental views in `src/dbsp/`. The synchronous SQL engine is in `src/sql/`, with its logical IR in `src/sql/ir/` and the cost-based optimizer in `src/sql/opt/`.
+`fdb` is a Rust 2024 storage engine of two crates. `fdb` in the repository root has everything about stored data, and `fdb-query` in `crates/fdb-query/` has types, SQL queries, execution and the circuits of views, without storage. `src/lib.rs` exposes the library API, and `src/db/mod.rs` coordinates databases and transactions. `src/page/`, `src/storage/`, and `src/btree/` implement the PAX page layout, disk and buffer pool, and clustered index, with secondary indexes in `src/index/`. Transaction visibility lives in `src/mvcc/`, logging and recovery in `src/wal/`, and the logical Z-set CDC log in `src/cdc/`. `src/ingest/` applies Z-set deltas to tables, once per numbered batch if they come through an ingest stream. `src/rights/` stores users and their rights and decides what a user sees. Scans over pages and what queries read from the database are in `src/exec/`, the morsel-driven pipeline operators in `crates/fdb-query/src/exec/pipeline/`, the out-of-core spill layer in `crates/fdb-query/src/exec/spill/`, the incremental operators and circuits in `crates/fdb-query/src/dbsp/`, and the views that a database keeps in `src/dbsp/`. Sessions and all statements that are not queries are in `src/sql/`. Queries are bound in `crates/fdb-query/src/sql/binder/`, with their logical IR in `crates/fdb-query/src/sql/ir/` and the cost-based optimizer in `crates/fdb-query/src/sql/opt/`.
+
+`fdb` exports the modules of `fdb-query` under their old paths, such as `fdb::exec::ExecBatch`. `fdb-query` must not use `fdb`. If `fdb` needs something internal of it, make that `pub` with `#[doc(hidden)]`. `tests/layer_tests.rs` lists which file belongs to which crate, and a new file next to them needs an entry.
 
 Integration tests live in `tests/`. The `pax-inspect`, `pax-bench`, `view-cdc-bench`, `ingest-bench`, `rights-bench`, `live-view-bench`, and `fdb-sql` binaries are in `src/bin/`. See `docs/ARCHITECTURE.md` for design context, `docs/SQL.md` for the SQL engine and CLI reference, `docs/CDC.md` for the logical Z-set CDC log, and `docs/STORAGE_FORMAT.md` before changing persisted page, WAL, or CDC layouts.
 
-`tests/docs_tests.rs` gates `README.md`, `AGENTS.md`, and `docs/*.md` against identifiers that have been deleted from `src/`. When you remove a public name, add it to `FORBIDDEN_IDENTIFIERS` there and fix the prose the failure names.
+`tests/docs_tests.rs` gates `README.md`, `AGENTS.md`, and `docs/*.md` against identifiers that have been deleted from the code, and against links that lead nowhere. When you remove a public name, add it to `FORBIDDEN_IDENTIFIERS` there and fix the prose the failure names.
 
 ## Backwards compatibility policy
 
@@ -15,8 +17,8 @@ This project is in the research and development state, do not preserve backwards
 ## Build and Development Commands
 
 - `cargo build --locked` builds the library and binaries using `Cargo.lock`.
-- `cargo test --locked --all-targets` runs unit and integration tests.
-- `cargo clippy --locked --all-targets` lints the library, binaries, and tests.
+- `cargo test --locked --all-targets` runs unit and integration tests of both crates. Add `-p fdb-query` or `-p fdb` for one of them.
+- `cargo clippy --locked --all-targets` lints both libraries, binaries, and tests. Run it without `--all-targets` too: only that build leaves out the hooks for tests (`test-hooks`), as users of the library do.
 - `cargo run --locked --bin fdb-sql -- /path/to/db` opens the interactive SQL REPL (or pass `-c "<sql>"` for one-off commands).
 - `cargo run --bin pax-inspect -- /path/to/db verify` checks an existing database’s on-disk pages.
 - `cargo run --release --bin pax-bench` compares 16, 32, and 64 KiB pages. It replaces its fixed `/tmp/fdb_bench_*` directories.

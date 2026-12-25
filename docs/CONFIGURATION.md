@@ -12,12 +12,12 @@ Embedded callers pass a [`DbConfig`](../src/db/mod.rs) to `Database::open(dir, c
 
 - [`GroupCommitConfig`](../src/wal/manager.rs) (`DbConfig::group_commit`) — WAL sync coalescing and write-only auto-spill thresholds.
 - [`HintSweeperConfig`](../src/mvcc/hint_sweeper.rs) (`DbConfig::hint_sweeper`) — quiet-read and background MVCC visibility hint stamping.
-- [`ExecutionConfig`](../src/exec/mod.rs) (`DbConfig::exec`) — execution RAM budget, spill policy, parallel workers, batch sizing, and scan chunking.
+- [`ExecutionConfig`](../crates/fdb-query/src/exec/mod.rs) (`DbConfig::exec`) — execution RAM budget, spill policy, parallel workers, batch sizing, and scan chunking.
 - [`IngestConfig`](../src/ingest/mod.rs) (`DbConfig::ingest`) — size limit for Z-set deltas applied to tables.
 
 Logical CDC settings ([`CdcConfig`](../src/cdc/mod.rs)) are **not** part of `DbConfig` — `CdcConfig` is an internal database catalog object persisted in WAL-backed `CatalogData` (`PageId(1)`) and configured live via `Database::set_cdc_config` / `update_cdc_config` / `set_table_cdc_retention` / `set_view_cdc_retention` or SQL (`ALTER DATABASE SET CDC`, `ALTER TABLE ... ENABLE/DISABLE CDC`, `ALTER TABLE/MATERIALIZED VIEW ... SET CDC RETENTION`).
 
-Two additional lower-level config structs exist for direct API and contributor use: [`PaxScanConfig`](../src/exec/mod.rs) (derived from `ExecutionConfig` or passed to direct PAX cursors) and [`OptimizeConfig`](../src/sql/opt/mod.rs) (passed to `sql::opt::optimize_with_config`).
+Two additional lower-level config structs exist for direct API and contributor use: [`PaxScanConfig`](../crates/fdb-query/src/exec/mod.rs) (derived from `ExecutionConfig` or passed to direct PAX cursors) and [`OptimizeConfig`](../crates/fdb-query/src/sql/opt/mod.rs) (passed to `sql::opt::optimize_with_config`).
 
 ### Validation, Persistence Override, and Clamping Order
 
@@ -41,8 +41,8 @@ flowchart TD
 > [!IMPORTANT]
 > **Unclamped vs. effective values:** `Database::config()` returns the `DbConfig` stored on `Database`. On reopen, `db.config().page_size` reflects the persisted on-disk page size, but fields clamped inside subsystems (`buffer_pool_pages`, `group_commit.max_batch_size`, `group_commit.auto_flush_bytes`, and `hint_sweeper.*`) keep the caller's original values in `db.config()`. Read effective runtime values from subsystem accessors instead:
 > - Effective buffer pool frames: `db.stats().buffer_pool.capacity_pages` ([`buffer_pool.rs`](../src/storage/buffer_pool.rs))
-> - Effective execution memory cap and spill trigger: `db.memory_manager().limit_bytes()` and `db.memory_manager().spill_trigger_bytes()` ([`memory.rs`](../src/exec/spill/memory.rs))
-> - Effective spill directory path: `db.spill_manager().dir()` ([`manager.rs`](../src/exec/spill/manager.rs))
+> - Effective execution memory cap and spill trigger: `db.memory_manager().limit_bytes()` and `db.memory_manager().spill_trigger_bytes()` ([`memory.rs`](../crates/fdb-query/src/exec/spill/memory.rs))
+> - Effective spill directory path: `db.spill_manager().dir()` ([`manager.rs`](../crates/fdb-query/src/exec/spill/manager.rs))
 
 ---
 
@@ -119,14 +119,14 @@ Defined in [`mvcc/hint_sweeper.rs`](../src/mvcc/hint_sweeper.rs) and re-exported
 
 ## `ExecutionConfig` (Vectorized Execution and Spilling)
 
-Defined in [`exec/mod.rs`](../src/exec/mod.rs) and re-exported as `fdb::ExecutionConfig` along with its default constants ([`lib.rs`](../src/lib.rs)). Governs the morsel-driven vectorized pipeline scheduler, PAX range scans, bounded-memory reservations, and out-of-core spill files. See [`EXECUTION.md`](EXECUTION.md) for pipeline and spill mechanics.
+Defined in [`exec/mod.rs`](../crates/fdb-query/src/exec/mod.rs) and re-exported as `fdb::ExecutionConfig` along with its default constants ([`lib.rs`](../src/lib.rs)). Governs the morsel-driven vectorized pipeline scheduler, PAX range scans, bounded-memory reservations, and out-of-core spill files. See [`EXECUTION.md`](EXECUTION.md) for pipeline and spill mechanics.
 
 | Field | Type | Default (Constant) | Exact Validation (`ExecutionConfig::validate`) & Clamping | Scope |
 | --- | --- | --- | --- | --- |
 | `memory_limit_bytes` | `usize` | `536_870_912` (`DEFAULT_MEMORY_LIMIT_BYTES`, 512 MiB) | Must be `> 0`. Otherwise `Error::InvalidConfig("exec.memory_limit_bytes must be > 0")`. (`MemoryManager::new` also clamps `.max(1)` for direct callers.) | Per-open |
 | `spill_trigger_ratio` | `f64` | `0.75` (`DEFAULT_SPILL_TRIGGER_RATIO`) | Must be finite and in `(0.0, 1.0]`. Otherwise `Error::InvalidConfig("exec.spill_trigger_ratio must be finite in (0.0, 1.0], got <v>")`. | Per-open |
 | `max_spill_bytes` | `Option<u64>` | `None` (unlimited) | Live bytes across managed spill files. `Some(0)` prevents any growth. | Per-open |
-| `spill_dir` | `Option<PathBuf>` | `None` (uses `<db_dir>/tmp_spill`) | Not checked in `validate()`; validated lazily/at open in `SpillManager::open_for_database` ([`manager.rs`](../src/exec/spill/manager.rs)). If the path exists and is not a directory, returns `Error::Io` (`NotADirectory`); if locked by another handle, returns `Error::Io` (`WouldBlock`). | Per-open |
+| `spill_dir` | `Option<PathBuf>` | `None` (uses `<db_dir>/tmp_spill`) | Not checked in `validate()`; validated lazily/at open in `SpillManager::open_for_database` ([`manager.rs`](../crates/fdb-query/src/exec/spill/manager.rs)). If the path exists and is not a directory, returns `Error::Io` (`NotADirectory`); if locked by another handle, returns `Error::Io` (`WouldBlock`). | Per-open |
 | `worker_threads` | `usize` | `available_parallelism().unwrap_or(1).clamp(1, 256)` | Must be in `1..=256` (`MAX_WORKER_THREADS`). `0` returns `Error::InvalidConfig("exec.worker_threads must be > 0")`; `> 256` returns `Error::InvalidConfig("exec.worker_threads must be <= 256, got <n>")`. | Per-open |
 | `target_batch_size` | `usize` | `4096` (`DEFAULT_TARGET_BATCH_SIZE`) | Must be `> 0`. Otherwise `Error::InvalidConfig("exec.target_batch_size must be > 0")`. | Per-open |
 | `cursor_chunk_leaves` | `usize` | `64` (`DEFAULT_CURSOR_CHUNK_LEAVES`) | Must be `> 0`. Otherwise `Error::InvalidConfig("exec.cursor_chunk_leaves must be > 0")`. | Per-open |
@@ -142,7 +142,7 @@ Defined in [`exec/mod.rs`](../src/exec/mod.rs) and re-exported as `fdb::Executio
 ### Behavioral Details and Tuning
 
 - **`memory_limit_bytes` and `spill_trigger_ratio`**:
-  - Shared **database-wide** across all concurrent queries through a single `MemoryManager` ([`memory.rs`](../src/exec/spill/memory.rs)).
+  - Shared **database-wide** across all concurrent queries through a single `MemoryManager` ([`memory.rs`](../crates/fdb-query/src/exec/spill/memory.rs)).
   - `spill_trigger_bytes = ((memory_limit_bytes as f64) * ratio).floor().clamp(1.0, memory_limit_bytes as f64) as usize`.
   - Global reservation pressure starts when tracked bytes exceed `spill_trigger_bytes`. Operators can also spill when the remaining capacity under `memory_limit_bytes` cannot accommodate their working set. If a reservation cannot fit even after spilling, execution fails with `Error::MemoryLimitExceeded { requested, limit }`.
   - Deeply nested statements continue on temporary stack segments, which count against `memory_limit_bytes` while they are mapped, beyond a free 4 MiB per thread. In release builds one statement maps at most about 33 MiB for parsing and binding. Ordinary statements map none on threads with the usual 2 MiB stack.
@@ -234,7 +234,7 @@ Base-table recording is selective by default (`CdcCaptureMode::Auto`): only tabl
 
 ## Session Settings (`SET` / `SHOW` / `RESET`)
 
-Defined in [`src/sql/settings.rs`](../src/sql/settings.rs) (`SessionSettings`, `SettingKey`, `SettingValue`). Each `SqlSession` maintains its own in-memory, non-persistent session settings initialized from `Database::config().exec`. Settings may be read and modified via SQL (`SET [SESSION | LOCAL] name {= | TO} val`, `SET name = DEFAULT`, `RESET name`, `RESET ALL`, `SHOW name`, `SHOW ALL`) or the Rust API (`SqlSession::set_setting`, `SqlSession::setting`, `SqlSession::settings`).
+Defined in [`crates/fdb-query/src/sql/settings.rs`](../crates/fdb-query/src/sql/settings.rs) (`SessionSettings`, `SettingKey`, `SettingValue`). Each `SqlSession` maintains its own in-memory, non-persistent session settings initialized from `Database::config().exec`. Settings may be read and modified via SQL (`SET [SESSION | LOCAL] name {= | TO} val`, `SET name = DEFAULT`, `RESET name`, `RESET ALL`, `SHOW name`, `SHOW ALL`) or the Rust API (`SqlSession::set_setting`, `SqlSession::setting`, `SqlSession::settings`).
 
 | Setting | Rust Type | Default | Valid Range | Execution Effect |
 | --- | --- | --- | --- | --- |
@@ -253,7 +253,7 @@ Defined in [`src/sql/settings.rs`](../src/sql/settings.rs) (`SessionSettings`, `
 
 ## Lower-Level Configuration Structs
 
-### `PaxScanConfig` ([`exec/mod.rs`](../src/exec/mod.rs))
+### `PaxScanConfig` ([`exec/mod.rs`](../crates/fdb-query/src/exec/mod.rs))
 
 Re-exported as `fdb::PaxScanConfig`. Used when constructing a low-level [`PaxRangeCursor`](../src/exec/cursor.rs) directly, or derived automatically via `ExecutionConfig::pax_scan_config()`.
 
@@ -262,7 +262,7 @@ Re-exported as `fdb::PaxScanConfig`. Used when constructing a low-level [`PaxRan
 | `cursor_chunk_leaves` | `usize` | `64` (`DEFAULT_CURSOR_CHUNK_LEAVES`) | Clamped to `.max(1)` in `ExecutionConfig::pax_scan_config()` and `PaxRangeCursor::new`. |
 | `target_batch_size` | `usize` | `4096` (`DEFAULT_TARGET_BATCH_SIZE`) | Clamped to `.max(1)` in `ExecutionConfig::pax_scan_config()` and `ExecBatchCoalescer::new`. |
 
-### `OptimizeConfig` ([`sql/opt/mod.rs`](../src/sql/opt/mod.rs))
+### `OptimizeConfig` ([`sql/opt/mod.rs`](../crates/fdb-query/src/sql/opt/mod.rs))
 
 Public inside `fdb::sql::opt::OptimizeConfig` (not re-exported at the crate root; primarily for engine contributors and optimizer testing via `optimize_with_config`). `SqlSession::prepare` always uses `OptimizeConfig::default()`.
 

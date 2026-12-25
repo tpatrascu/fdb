@@ -10,7 +10,7 @@
 | Conflicts, `TxnNeedsAbort`, and rollback | Embedders & contributors | [txn.rs](../src/mvcc/txn.rs), [db.rs](../src/db/mod.rs), [btree/mod.rs](../src/btree/mod.rs) |
 | Visibility hint bits & background sweeper | Operators & contributors | [hint_sweeper.rs](../src/mvcc/hint_sweeper.rs), [txn.rs](../src/mvcc/txn.rs) |
 | Three-stage commit & group commit WAL | Operators & contributors | [db.rs](../src/db/mod.rs), [manager.rs](../src/wal/manager.rs) |
-| Ambiguous & degraded commit outcomes | Embedders & operators | [db.rs](../src/db/mod.rs), [error.rs](../src/error.rs) |
+| Ambiguous & degraded commit outcomes | Embedders & operators | [db.rs](../src/db/mod.rs), [error.rs](../crates/fdb-query/src/error.rs) |
 | Crash recovery phases | Operators & contributors | [recovery.rs](../src/wal/recovery.rs), [db.rs](../src/db/mod.rs) |
 | Checkpoints, vacuum, and GC horizons | Operators & contributors | [db.rs](../src/db/mod.rs), [btree/mod.rs](../src/btree/mod.rs), [txn.rs](../src/mvcc/txn.rs) |
 | Buffer pool CoW, pinning, and WAL-before-data | Contributors | [buffer_pool.rs](../src/storage/buffer_pool.rs), [page/mod.rs](../src/page/mod.rs) |
@@ -497,7 +497,7 @@ sequenceDiagram
 
 ## Handle ambiguous and degraded commit outcomes
 
-Three specialized errors report partial or ambiguous commit states ([error.rs](../src/error.rs), [db.rs](../src/db/mod.rs)):
+Three specialized errors report partial or ambiguous commit states ([error.rs](../crates/fdb-query/src/error.rs), [db.rs](../src/db/mod.rs)):
 
 ### `Error::CommitOutcomeUnknown`
 
@@ -662,7 +662,7 @@ With `DbConfig::max_database_bytes`, everything that makes a file grow first ask
 
 - **A row.** Before a row is written, the transaction gets room for the record and the page images, and for what the row adds to the commit: its delta in the log and in the CDC log. Splits, overflow chains and index entries ask before they change a page.
 - **The commit** uses the room that the rows got, so it cannot be refused halfway. `ROLLBACK`, `CHECKPOINT` and `VACUUM` use the [reserve](OPERATIONS.md#a-full-database). If there is no room to undo everything, the rest of an aborted transaction stays invisible until a vacuum removes it, as after a crash.
-- **Counting.** `data.pax`, `wal.log` and temporary files are counted exactly. For temporary files and saved views, the spill layer asks through the trait [`SpillAccounting`](../src/exec/spill/accounting.rs). Files in `cdc/` and `views/` are counted when they grow. That some are gone is noticed by looking at the directories, at the latest before something is refused.
+- **Counting.** `data.pax`, `wal.log` and temporary files are counted exactly. For temporary files and saved views, the spill layer asks through the trait [`SpillAccounting`](../crates/fdb-query/src/exec/spill/accounting.rs). Files in `cdc/` and `views/` are counted when they grow. That some are gone is noticed by looking at the directories, at the latest before something is refused.
 
 ### Active-transaction checks in DDL
 

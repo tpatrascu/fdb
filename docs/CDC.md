@@ -13,7 +13,7 @@ flowchart LR
     L2 --> L3B
 ```
 
-**Why weights do not live in base-table storage.** Layer 1 PAX leaf pages store purely relational row versions (`row_ids`, `xmin`, `xmax`, user columns) with zero per-slot multiplicity overhead. `VACUUM` reclaims dead MVCC row versions whenever the active snapshot horizon allows, independent of CDC consumer lag. Z-set multiplicities exist only in the CDC stream (where retention is pinned explicitly by durable slots or materialized views) and in snapshot readers that wrap relational `RecordBatch`es with unit `+1` weights via `ArrowZSetBatch::from_unweighted` ([`zset.rs`](../src/dbsp/zset.rs)).
+**Why weights do not live in base-table storage.** Layer 1 PAX leaf pages store purely relational row versions (`row_ids`, `xmin`, `xmax`, user columns) with zero per-slot multiplicity overhead. `VACUUM` reclaims dead MVCC row versions whenever the active snapshot horizon allows, independent of CDC consumer lag. Z-set multiplicities exist only in the CDC stream (where retention is pinned explicitly by durable slots or materialized views) and in snapshot readers that wrap relational `RecordBatch`es with unit `+1` weights via `ArrowZSetBatch::from_unweighted` ([`zset.rs`](../crates/fdb-query/src/dbsp/zset.rs)).
 
 - Algebraic Z-sets, operators, and materialized views: [DBSP_ZSETS.md](DBSP_ZSETS.md).
 - Exact `.clog` segment, frame, trailer, `manifest.current`, and WAL byte layouts: [STORAGE_FORMAT.md](STORAGE_FORMAT.md).
@@ -110,7 +110,7 @@ pub struct CdcSlot {
 | Element | Semantics verified in source |
 | --- | --- |
 | `CdcBatch` | Represents **one atomic committed transaction** (`txn_id != TxnId::NONE`, `commit_ts >= 1`) or **one DDL event** (`txn_id == TxnId::NONE`, allocated a system `commit_ts` via `Database::reserve_ddl_commit_ts_locked` in [`db.rs`](../src/db/mod.rs)). Delivered in strictly increasing `commit_ts` order. |
-| `CdcEntry::ZSetDelta` | Pure Feldera-style Z-set delta: `delta` is an [`ExecBatch`](../src/exec/batch.rs) containing **only user columns** (no `_row_id`, no before/after envelope) plus an explicit `Int64Array` of **strictly non-zero weights** (`delta.weights_slice()`). Zero-weight rows are rejected on both encode (`encode_cdc_entry`) and decode (`decode_cdc_entry`) in [`codec.rs`](../src/cdc/codec.rs). |
+| `CdcEntry::ZSetDelta` | Pure Feldera-style Z-set delta: `delta` is an [`ExecBatch`](../crates/fdb-query/src/exec/batch.rs) containing **only user columns** (no `_row_id`, no before/after envelope) plus an explicit `Int64Array` of **strictly non-zero weights** (`delta.weights_slice()`). Zero-weight rows are rejected on both encode (`encode_cdc_entry`) and decode (`decode_cdc_entry`) in [`codec.rs`](../src/cdc/codec.rs). |
 | Chunk coalescing | A large transaction may be split into multiple `LogicalDeltaChunk`s in `wal.log` and in the `.clog` frame payload, but `unpack_frame_entries` ([`codec.rs`](../src/cdc/codec.rs)) coalesces consecutive `ZSetDelta` chunks with the same `(table_id, schema_version)` back into a **single** `CdcEntry::ZSetDelta` per table per `CdcBatch`, ordered by ascending `TableId`. |
 | Column name resolution | Because `ColumnarBlock` embeds column types and nullability (but not names), `CdcReader` ([`reader.rs`](../src/cdc/reader.rs)) resolves Arrow field names in priority order: (1) `local_col_names` tracked from `CreateTable` / `AddColumn` events seen by that reader, (2) `CdcLog::table_column_names(table_id)` populated from the live catalog on `Database::open` / DDL, (3) synthetic fallback names `c0`, `c1`, ... (for example, when replaying history of a table dropped before reopen without having read its `CreateTable` event). |
 | `CdcDdlEvent::CreateTable` | Carries the initial `table_id`, the full `TableSchema` (`version == 1`) and the ordinals of the primary key columns in key order, none for a table without a primary key. Other indexes are not reported. Logged on both `Database::create_table` and `Database::create_table_with_indexes`. |
@@ -669,7 +669,7 @@ Internally, `CdcLogInner` tracks two orthogonal flags:
 
 ## Handle CDC errors and inspect on-disk files
 
-### Error reference ([`error.rs`](../src/error.rs))
+### Error reference ([`error.rs`](../crates/fdb-query/src/error.rs))
 
 | Error variant | Committed? | Required caller action |
 | --- | --- | --- |

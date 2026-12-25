@@ -1,6 +1,6 @@
 # SQL Engine & Interactive CLI (`fdb-sql`)
 
-`fdb` includes a **100% synchronous, OLTP-first SQL engine** ([`src/sql/`](../src/sql/)) built on [`sqlparser`](https://crates.io/crates/sqlparser) (`0.64`, `PostgreSqlDialect`) with zero async runtime overhead (`no tokio`), microsecond OLTP fast paths, prepared statement plan caching, vectorized Apache Arrow PAX scan pushdown, MVCC transactions, and native SQL compilation into live DBSP materialized views.
+`fdb` includes a **100% synchronous, OLTP-first SQL engine** ([`src/sql/`](../src/sql/), and [`crates/fdb-query/src/sql/`](../crates/fdb-query/src/sql/) for queries) built on [`sqlparser`](https://crates.io/crates/sqlparser) (`0.64`, `PostgreSqlDialect`) with zero async runtime overhead (`no tokio`), microsecond OLTP fast paths, prepared statement plan caching, vectorized Apache Arrow PAX scan pushdown, MVCC transactions, and native SQL compilation into live DBSP materialized views.
 
 This document is the user-facing SQL language, operator/function, type-system, and `fdb-sql` CLI reference. For compiler IR, decorrelation, and cost-based optimizer internals, see [SQL_INTERNALS.md](SQL_INTERNALS.md). For the morsel-driven vectorized pipeline, spilling, and memory limits, see [EXECUTION.md](EXECUTION.md).
 
@@ -20,19 +20,19 @@ Using `sqlparser` alone keeps the dependency footprint small while retaining ful
 
 ## 2. Compilation & Execution Pipeline
 
-A SQL statement passes through four stages: **parsing & binding** ([`statement/`](../src/sql/statement/mod.rs), [`binder/`](../src/sql/binder/mod.rs)) to a typed HIR, **logical IR lowering** ([`lower.rs`](../src/sql/ir/lower.rs)) to a `PlanGraph`, **stratified optimization** ([`src/sql/opt/`](../src/sql/opt/)), and **target lowering** ([`planner.rs`](../src/sql/planner.rs)) into either an OLTP fast path or a vectorized `PipelinePlan` executed by [`executor.rs`](../src/sql/executor.rs) and [`src/exec/pipeline/`](../src/exec/pipeline/).
+A SQL statement passes through four stages: **parsing & binding** ([`statement/`](../src/sql/statement/mod.rs), [`binder/`](../crates/fdb-query/src/sql/binder/mod.rs)) to a typed HIR, **logical IR lowering** ([`lower.rs`](../crates/fdb-query/src/sql/ir/lower.rs)) to a `PlanGraph`, **stratified optimization** ([`crates/fdb-query/src/sql/opt/`](../crates/fdb-query/src/sql/opt/)), and **target lowering** ([`planner.rs`](../crates/fdb-query/src/sql/planner.rs)) into either an OLTP fast path or a vectorized `PipelinePlan` executed by [`executor.rs`](../src/sql/executor.rs) and [`crates/fdb-query/src/exec/pipeline/`](../crates/fdb-query/src/exec/pipeline/).
 
 ```mermaid
 flowchart TB
-    SQL["SQL String + Optional Positional Params ($1, $2, ...)"] --> PARSE["Parse & Bind (src/sql/statement/, src/sql/binder/)\nsqlparser 0.64 PostgreSqlDialect -> HIR"]
-    PARSE --> IR["Logical IR Lowering (src/sql/ir/lower.rs)\nPlanGraph + Apply nodes + validation"]
-    IR --> OPT["Stratified Optimizer (src/sql/opt/)\nDecorrelate -> Rewrites -> Join Order -> Access Paths"]
-    OPT --> PLAN["Target Lowering (src/sql/planner.rs, statement_plan.rs)\nOLTP fast path or PipelinePlan"]
+    SQL["SQL String + Optional Positional Params ($1, $2, ...)"] --> PARSE["Parse & Bind (src/sql/statement/, crates/fdb-query/src/sql/binder/)\nsqlparser 0.64 PostgreSqlDialect -> HIR"]
+    PARSE --> IR["Logical IR Lowering (crates/fdb-query/src/sql/ir/lower.rs)\nPlanGraph + Apply nodes + validation"]
+    IR --> OPT["Stratified Optimizer (crates/fdb-query/src/sql/opt/)\nDecorrelate -> Rewrites -> Join Order -> Access Paths"]
+    OPT --> PLAN["Target Lowering (crates/fdb-query/src/sql/planner.rs, statement_plan.rs)\nOLTP fast path or PipelinePlan"]
 
     PLAN -- "PreparedStatement\n(cached PhysicalPlan + catalog stamps)" --> EXEC["Synchronous Executor (src/sql/executor.rs)\nAutocommit or explicit BEGIN..COMMIT"]
 
     EXEC --> FastPaths["OLTP Fast Paths\nPointGet / PointUpdate / PointDelete / ValuesInsert"]
-    EXEC --> Pipe["Vectorized Pipeline (src/exec/pipeline/)\nPaxScan / IndexScan / Joins / Agg / Sort / Window"]
+    EXEC --> Pipe["Vectorized Pipeline (crates/fdb-query/src/exec/pipeline/)\nPaxScan / IndexScan / Joins / Agg / Sort / Window"]
     EXEC --> DDLViews["DDL, Transactions & DBSP Views\nCatalog DDL, BEGIN/COMMIT/ROLLBACK, Materialized Views"]
 ```
 
@@ -44,7 +44,7 @@ For the full IR specification, rewrite rules, DPccp join enumeration, and access
 
 ### 3.1 Data Types & SQL Aliases
 
-Type mapping is implemented in `sql_data_type_to_fdb` ([`src/sql/types.rs`](../src/sql/types.rs)) over the nine scalar types (`ScalarType`) and bounded-depth typed arrays (`DataType::List { elem: ScalarType, depth: NonZeroU8 }`) defined in [`src/types.rs`](../src/types.rs).
+Type mapping is implemented in `sql_data_type_to_fdb` ([`crates/fdb-query/src/sql/types.rs`](../crates/fdb-query/src/sql/types.rs)) over the nine scalar types (`ScalarType`) and bounded-depth typed arrays (`DataType::List { elem: ScalarType, depth: NonZeroU8 }`) defined in [`crates/fdb-query/src/types.rs`](../crates/fdb-query/src/types.rs).
 
 | `fdb::DataType` | Accepted SQL Type Names | Arrow Representation | PAX Slot Width | Notes |
 | :--- | :--- | :--- | :--- | :--- |
@@ -63,7 +63,7 @@ Type mapping is implemented in `sql_data_type_to_fdb` ([`src/sql/types.rs`](../s
 
 ### 3.2 Literals & Positional Parameters
 
-Literal binding is implemented in `bind_literal_value_hir` and `bind_hir_expr_inner` ([`src/sql/binder/expr.rs`](../src/sql/binder/expr.rs)):
+Literal binding is implemented in `bind_literal_value_hir` and `bind_hir_expr_inner` ([`crates/fdb-query/src/sql/binder/expr.rs`](../crates/fdb-query/src/sql/binder/expr.rs)):
 
 | Syntax | Bound `fdb::Value` / `DataType` | Notes |
 | :--- | :--- | :--- |
@@ -82,8 +82,8 @@ Literal binding is implemented in `bind_literal_value_hir` and `bind_hir_expr_in
 
 ### 3.3 Identifiers, Case Folding & System Columns
 
-- **Case folding (`normalize_ident`, [`src/sql/types.rs`](../src/sql/types.rs)):** Follows PostgreSQL rules. Unquoted identifiers fold to ASCII lowercase (`SELECT Name` → `name`); double-quoted identifiers preserve exact case (`"MixedCase"`).
-- **Table aliases (`BoundRelation::matches_qualifier`, [`src/sql/binder/hir.rs`](../src/sql/binder/hir.rs)):** An explicit table alias hides the underlying table/CTE/view name within that query block (`FROM items AS i` requires `i.price`, not `items.price`). Unaliased derived tables (`FROM (SELECT 1 AS x)`) have no qualifier.
+- **Case folding (`normalize_ident`, [`crates/fdb-query/src/sql/types.rs`](../crates/fdb-query/src/sql/types.rs)):** Follows PostgreSQL rules. Unquoted identifiers fold to ASCII lowercase (`SELECT Name` → `name`); double-quoted identifiers preserve exact case (`"MixedCase"`).
+- **Table aliases (`BoundRelation::matches_qualifier`, [`crates/fdb-query/src/sql/binder/hir.rs`](../crates/fdb-query/src/sql/binder/hir.rs)):** An explicit table alias hides the underlying table/CTE/view name within that query block (`FROM items AS i` requires `i.price`, not `items.price`). Unaliased derived tables (`FROM (SELECT 1 AS x)`) have no qualifier.
 - **Virtual system column (`_row_id`):** Every base table exposes a read-only virtual column `_row_id: UINT64` holding the stable clustered B+ tree `RowId`.
   - Excluded from `SELECT *`, `SELECT t.*`, and `RETURNING *`.
   - Rejected as a column name in `CREATE TABLE`, `ALTER TABLE ADD COLUMN`, `CREATE INDEX`, `INSERT`, `UPDATE`, `ON CONFLICT DO UPDATE`, `CREATE VIEW`, and `CREATE MATERIALIZED VIEW` (`WHERE`, `GROUP BY`, `SELECT`, or `JOIN ON`).
@@ -96,7 +96,7 @@ Literal binding is implemented in `bind_literal_value_hir` and `bind_hir_expr_in
 
 ### 4.1 Numeric Arithmetic Promotion & Overflow
 
-Binary arithmetic operators (`+`, `-`, `*`, `/`, `%`) promote their operands using `promote_numeric_type` ([`src/sql/types.rs`](../src/sql/types.rs)), then coerce both operands to the common type via `coerce_value` and evaluate in `eval_arith_scalar` ([`src/sql/expr.rs`](../src/sql/expr.rs)) or `eval_binary_arith` ([`src/exec/vec_expr/mod.rs`](../src/exec/vec_expr/mod.rs)).
+Binary arithmetic operators (`+`, `-`, `*`, `/`, `%`) promote their operands using `promote_numeric_type` ([`crates/fdb-query/src/sql/types.rs`](../crates/fdb-query/src/sql/types.rs)), then coerce both operands to the common type via `coerce_value` and evaluate in `eval_arith_scalar` ([`crates/fdb-query/src/sql/expr.rs`](../crates/fdb-query/src/sql/expr.rs)) or `eval_binary_arith` ([`crates/fdb-query/src/exec/vec_expr/mod.rs`](../crates/fdb-query/src/exec/vec_expr/mod.rs)).
 
 | Left \ Right | `INT32` | `INT64` | `UINT64` | `FLOAT32` | `FLOAT64` |
 | :--- | :--- | :--- | :--- | :--- | :--- |
@@ -117,7 +117,7 @@ Key arithmetic rules:
 
 ### 4.2 Exact Numeric Comparisons & IEEE-754 Total Ordering
 
-Comparison semantics (`sql_compare` in [`src/sql/expr.rs`](../src/sql/expr.rs), `SqlNumber` in [`src/sql/types.rs`](../src/sql/types.rs), and `OrdValue` in [`src/types.rs`](../src/types.rs)) are shared consistently across scalar evaluation, vectorized filters, PAX scan pushdown (`numeric_comparison_pivot`), secondary index probes, `_row_id` point fast paths (`row_id_comparison_pivot`), hash joins, `ORDER BY`, `GROUP BY`, `DISTINCT`, and DBSP views:
+Comparison semantics (`sql_compare` in [`crates/fdb-query/src/sql/expr.rs`](../crates/fdb-query/src/sql/expr.rs), `SqlNumber` in [`crates/fdb-query/src/sql/types.rs`](../crates/fdb-query/src/sql/types.rs), and `OrdValue` in [`crates/fdb-query/src/types.rs`](../crates/fdb-query/src/types.rs)) are shared consistently across scalar evaluation, vectorized filters, PAX scan pushdown (`numeric_comparison_pivot`), secondary index probes, `_row_id` point fast paths (`row_id_comparison_pivot`), hash joins, `ORDER BY`, `GROUP BY`, `DISTINCT`, and DBSP views:
 
 1. **Exact cross-type numeric comparisons (`SqlNumber`):**
    - `INT32`, `INT64`, and `UINT64` are compared exactly in `i128` (`u64::MAX > -1` is `true`, never wraps).
@@ -130,7 +130,7 @@ Comparison semantics (`sql_compare` in [`src/sql/expr.rs`](../src/sql/expr.rs), 
      - **`-0.0 = +0.0` is `false`**, **`-0.0 = 0` is `false`**, and **`-0.0 < +0.0` is `true`**.
      - **`NaN = NaN` is `true`** (for identical bit patterns), **`+NaN > +Infinity` is `true`**, and **`-NaN < -Infinity` is `true`**.
      - A `UNIQUE` index accepts both `-0.0` and `+0.0` as distinct keys.
-     - Widening `FLOAT32` NaNs to `FLOAT64` preserves the sign bit and payload (`widen_float` in [`src/sql/types.rs`](../src/sql/types.rs)), and CLI/`CAST(... AS VARCHAR)` renders negative NaN explicitly as `-NaN`.
+     - Widening `FLOAT32` NaNs to `FLOAT64` preserves the sign bit and payload (`widen_float` in [`crates/fdb-query/src/sql/types.rs`](../crates/fdb-query/src/sql/types.rs)), and CLI/`CAST(... AS VARCHAR)` renders negative NaN explicitly as `-NaN`.
 3. **Timestamp vs. string comparisons:** Comparing `TIMESTAMP` with `VARCHAR` parses the string with `parse_timestamp_micros` and compares microsecond values (`TIMESTAMP '2026-05-01 12:30:00' = '2026-05-01T12:30:00Z'` is `true`). Comparing `TIMESTAMP` with an integer requires an explicit `CAST`.
 4. **Incompatible types:** Comparing unrelated non-NULL types (such as `INT64` and `VARCHAR`, or `BOOL` and `INT32`) raises `Error::SqlExec("cannot compare <T1> and <T2>")`.
 
@@ -146,7 +146,7 @@ SELECT
 
 ### 4.3 Explicit Casting & Coercion Matrix
 
-`CAST(expr AS type)`, PostgreSQL shorthand `expr::type`, typed string literals (`TYPE '...'`), `INSERT`/`UPDATE` column assignment, and `DEFAULT` values all use `coerce_value` ([`src/sql/types.rs`](../src/sql/types.rs)) (and its vectorized mirror `eval_cast` in [`src/exec/vec_expr/mod.rs`](../src/exec/vec_expr/mod.rs)). `NULL` casts to `NULL` for every target type.
+`CAST(expr AS type)`, PostgreSQL shorthand `expr::type`, typed string literals (`TYPE '...'`), `INSERT`/`UPDATE` column assignment, and `DEFAULT` values all use `coerce_value` ([`crates/fdb-query/src/sql/types.rs`](../crates/fdb-query/src/sql/types.rs)) (and its vectorized mirror `eval_cast` in [`crates/fdb-query/src/exec/vec_expr/mod.rs`](../crates/fdb-query/src/exec/vec_expr/mod.rs)). `NULL` casts to `NULL` for every target type.
 
 | Source \ Target | `BOOL` | `INT32` | `INT64` | `UINT64` | `FLOAT32` | `FLOAT64` | `TIMESTAMP` | `VARCHAR` | `VARBYTES` |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
@@ -162,9 +162,9 @@ SELECT
 
 Specific conversion rules:
 
-- **Float to integer (`float_to_integer`, [`src/sql/types.rs`](../src/sql/types.rs)):** Truncates toward zero (`2147483647.9 → 2147483647`, `-1.9 → -1`). Rejects `NaN`, `±Infinity`, and out-of-range values with `Error::SqlExec`. For `UINT64`, any negative float (even `-0.5`) is rejected (`0.0 <= value < 2^64`).
+- **Float to integer (`float_to_integer`, [`crates/fdb-query/src/sql/types.rs`](../crates/fdb-query/src/sql/types.rs)):** Truncates toward zero (`2147483647.9 → 2147483647`, `-1.9 → -1`). Rejects `NaN`, `±Infinity`, and out-of-range values with `Error::SqlExec`. For `UINT64`, any negative float (even `-0.5`) is rejected (`0.0 <= value < 2^64`).
 - **String to `BOOL`:** Trims whitespace and matches ASCII case-insensitively: `'true'`, `'t'`, `'1'`, `'yes'` → `true`; `'false'`, `'f'`, `'0'`, `'no'` → `false`; anything else fails with `Error::SqlExec`.
-- **String to `TIMESTAMP` (`parse_timestamp_micros`, [`src/sql/types.rs`](../src/sql/types.rs)):**
+- **String to `TIMESTAMP` (`parse_timestamp_micros`, [`crates/fdb-query/src/sql/types.rs`](../crates/fdb-query/src/sql/types.rs)):**
   - Trims whitespace. If the whole string parses as a signed 64-bit integer, interprets it as raw microseconds since Unix epoch.
   - Otherwise parses proleptic Gregorian ISO-8601: `YYYY-MM-DD[ (T|t| ) HH:MM[:SS][.ffffff] ][Z|z]`.
   - Validates calendar leap years and days in month (e.g., rejects `2025-02-29`, `1900-02-29`, `2026-04-31`; accepts `2000-02-29`), hours `0..24`, minutes/seconds `0..60`, and `i64` microsecond overflow.
@@ -187,18 +187,18 @@ SELECT
 
 ### 4.4 Set Operation, `VALUES`, `CASE` & `COALESCE` Type Unification
 
-- **`UNION` / `INTERSECT` / `EXCEPT` and `VALUES` (`unify_column_types`, [`src/sql/binder/query.rs`](../src/sql/binder/query.rs)):**
+- **`UNION` / `INTERSECT` / `EXCEPT` and `VALUES` (`unify_column_types`, [`crates/fdb-query/src/sql/binder/query.rs`](../crates/fdb-query/src/sql/binder/query.rs)):**
   - Untyped `NULL` or parameter positions adopt the other branch's type.
   - Equal types stay as-is; distinct numeric types promote via `promote_numeric_type`; `TIMESTAMP` + `VARCHAR` unifies to `TIMESTAMP`; matching-depth `List` types unify their element types recursively (e.g., `INT32[]` + `INT64[]` → `INT64[]`).
   - Any other pair fails at bind time with `Error::SqlPlan`. If all rows in a `VALUES` column are untyped `NULL`, its column type defaults to `VARCHAR`.
 - **`CASE` and `COALESCE`:**
-  - Binding, logical planning and vector evaluation share the [branch rules](../src/sql/types.rs). Untyped NULLs do not constrain the result. Equal types stay unchanged. `INT32` and `INT64` widen to `INT64`. A float paired with `INT32` or a different float type widens to `FLOAT64`.
+  - Binding, logical planning and vector evaluation share the [branch rules](../crates/fdb-query/src/sql/types.rs). Untyped NULLs do not constrain the result. Equal types stay unchanged. `INT32` and `INT64` widen to `INT64`. A float paired with `INT32` or a different float type widens to `FLOAT64`.
   - A lossy pair such as `INT64` and `FLOAT64`, or a mix of text and numbers, has no single static type. Runtime values keep their original types until an explicit output conversion. Only active arms are evaluated.
   - Unary negation of `UINT64` has checked `INT64` output.
 
 ### 4.5 NULL Semantics & Three-Valued Logic (3VL)
 
-`fdb` implements strict SQL three-valued logic (`TRUE`, `FALSE`, `NULL` / unknown) in both the scalar evaluator ([`src/sql/expr.rs`](../src/sql/expr.rs)) and the vectorized evaluator ([`src/exec/vec_expr/mod.rs`](../src/exec/vec_expr/mod.rs)):
+`fdb` implements strict SQL three-valued logic (`TRUE`, `FALSE`, `NULL` / unknown) in both the scalar evaluator ([`crates/fdb-query/src/sql/expr.rs`](../crates/fdb-query/src/sql/expr.rs)) and the vectorized evaluator ([`crates/fdb-query/src/exec/vec_expr/mod.rs`](../crates/fdb-query/src/exec/vec_expr/mod.rs)):
 
 #### Boolean Truth Tables (`AND`, `OR`, `NOT`)
 
@@ -696,11 +696,11 @@ Key query semantics:
   - `expr [NOT] IN (SELECT ...)` (subquery must return 1 column; follows SQL 3VL `NULL` semantics).
   - `expr <op> ANY (SELECT ...)`, `SOME`, and `ALL` with `=`, `<>`, `<`, `<=`, `>`, `>=`. `ANY` over no rows is `FALSE` and `ALL` is `TRUE`. Otherwise a `NULL` comparison that could decide the result makes it `NULL`.
   - `(a, b) [NOT] IN (SELECT x, y ...)` and `(a, b) <op> ANY | ALL (SELECT x, y ...)` compare rows.
-  - Correlated subqueries and `LATERAL` joins (including correlated `LIMIT`/`OFFSET`, window subqueries, recursive CTEs, and table functions) are decorrelated into set-oriented joins or streaming `TableFunc` operators by [`src/sql/opt/decorrelate.rs`](../src/sql/opt/decorrelate.rs).
+  - Correlated subqueries and `LATERAL` joins (including correlated `LIMIT`/`OFFSET`, window subqueries, recursive CTEs, and table functions) are decorrelated into set-oriented joins or streaming `TableFunc` operators by [`crates/fdb-query/src/sql/opt/decorrelate.rs`](../crates/fdb-query/src/sql/opt/decorrelate.rs).
 - **`SELECT ... INTO name`:** Creates a table from the result, as `CREATE TABLE name AS` does. It is allowed only in a top-level `SELECT`. `INTO TEMP name` creates a [session temporary table](#session-temporary-tables).
 - **`ORDER BY`:** Supports 1-based select-list ordinals (`ORDER BY 1`), output aliases (`ORDER BY total DESC`), and arbitrary expressions (appended as hidden sort keys unless `SELECT DISTINCT`, where every `ORDER BY` expression must appear in the `SELECT` list). Defaults: `ASC` → `NULLS LAST`, `DESC` → `NULLS FIRST`.
-- **`LIMIT` and `OFFSET`:** Accept constant expressions or positional parameters (`$1`). Values are coerced to `INT64`; negative values and `NULL` raise `Error::SqlExec` (`eval_usize_limit`, [`src/exec/pipeline/scan.rs`](../src/exec/pipeline/scan.rs)).
-- **Query and expression safety budgets ([`src/sql/binder/budget.rs`](../src/sql/binder/budget.rs)):** To prevent stack overflow on pathological queries, the binder enforces upfront limits returning `Error::SqlPlan`:
+- **`LIMIT` and `OFFSET`:** Accept constant expressions or positional parameters (`$1`). Values are coerced to `INT64`; negative values and `NULL` raise `Error::SqlExec` (`eval_usize_limit`, [`crates/fdb-query/src/exec/pipeline/scan.rs`](../crates/fdb-query/src/exec/pipeline/scan.rs)).
+- **Query and expression safety budgets ([`crates/fdb-query/src/sql/binder/budget.rs`](../crates/fdb-query/src/sql/binder/budget.rs)):** To prevent stack overflow on pathological queries, the binder enforces upfront limits returning `Error::SqlPlan`:
   - `MAX_EXPR_DEPTH = 128` (flat chains of the same `AND` or `OR` operator are unwound iteratively and do not count toward depth).
   - `MAX_EXPR_NODES = 8192` per expression.
   - `MAX_RELATION_NESTING_DEPTH = 64` (CTEs, derived tables, parenthesized queries along one path).
@@ -725,7 +725,7 @@ ROLLBACK [TRANSACTION | WORK];
 
 ## 6. Function & Operator Reference
 
-All scalar expressions are bound in [`src/sql/binder/expr.rs`](../src/sql/binder/expr.rs) and evaluated identically by the row evaluator ([`src/sql/expr.rs`](../src/sql/expr.rs)) and the vectorized evaluator ([`src/exec/vec_expr/mod.rs`](../src/exec/vec_expr/mod.rs)).
+All scalar expressions are bound in [`crates/fdb-query/src/sql/binder/expr.rs`](../crates/fdb-query/src/sql/binder/expr.rs) and evaluated identically by the row evaluator ([`crates/fdb-query/src/sql/expr.rs`](../crates/fdb-query/src/sql/expr.rs)) and the vectorized evaluator ([`crates/fdb-query/src/exec/vec_expr/mod.rs`](../crates/fdb-query/src/exec/vec_expr/mod.rs)).
 
 ### 6.1 Arithmetic, Logical, Comparison & Pattern Operators
 
@@ -749,7 +749,7 @@ All scalar expressions are bound in [`src/sql/binder/expr.rs`](../src/sql/binder
 | Null tests | `a IS [NOT] NULL` | Any | `BOOL` | Never `NULL` | |
 | Range check | `x [NOT] BETWEEN lo AND hi` | Comparable types | `BOOL` | 3VL (`(x >= lo) AND (x <= hi)`) | Inclusive endpoints |
 | Membership list | `x [NOT] IN (v1, v2, ...)` | Comparable types | `BOOL` | 3VL (see [§4.5](#45-null-semantics--three-valued-logic-3vl)) | Vectorized `ConstInSet` hash/set probe for constant lists |
-| Pattern match | `s [NOT] LIKE pat`, `s [NOT] ILIKE pat` | `VARCHAR`, `VARCHAR` | `BOOL` | `NULL` if either side is `NULL` | `%` = 0+ chars, `_` = 1 Unicode scalar value, `\` escapes next char (trailing `\` is literal). `ILIKE` uses full Unicode lowercasing for non-ASCII strings. Precompiled linear/KMP matcher in [`src/sql/expr/like.rs`](../src/sql/expr/like.rs). |
+| Pattern match | `s [NOT] LIKE pat`, `s [NOT] ILIKE pat` | `VARCHAR`, `VARCHAR` | `BOOL` | `NULL` if either side is `NULL` | `%` = 0+ chars, `_` = 1 Unicode scalar value, `\` escapes next char (trailing `\` is literal). `ILIKE` uses full Unicode lowercasing for non-ASCII strings. Precompiled linear/KMP matcher in [`crates/fdb-query/src/sql/expr/like.rs`](../crates/fdb-query/src/sql/expr/like.rs). |
 | Concatenation | `a \|\| b` | `List \|\| List`, `List \|\| elem`, `elem \|\| List`, or any scalars | Unified `List` or `VARCHAR` | For `List \|\| List` / scalars: `NULL` if either side is `NULL`; for `List \|\| elem` / `elem \|\| List`: appending/prepending `NULL` element to a non-null array produces an array containing `NULL`, while a `NULL` array propagates `NULL` | Overloaded: dispatches to `array_cat`, `array_append`, or `array_prepend` when either operand is a `List`, else formats scalars as `VARCHAR` (`\x...` for `VARBYTES`) |
 | Array subscript & slice | `a[i]`, `a[i][j]`, `a[i:j]` | `List`, integer indices | Element type (`a[i]`) or same `List` (`a[i:j]`) | `NULL` if array or index is `NULL`; out-of-bounds `a[i]` returns `NULL` | 1-based indexing. Slices are inclusive (`[i..=j]`), clamped to array bounds, and return `[]` when `i > j`. Subscripts chain up to the array's depth. |
 | Array containment & overlap | `a @> b`, `a <@ b`, `a && b` | Compatible `List` pair | `BOOL` | `NULL` if either top-level array is `NULL` | Set semantics over top-level elements (`@>` = `a` contains all of `b`, `<@` = `a` contained by `b`, `&&` = non-empty intersection); element `NULL` matches element `NULL` |
@@ -782,7 +782,7 @@ All scalar expressions are bound in [`src/sql/binder/expr.rs`](../src/sql/binder
 | `ARRAY_POSITION` / `ARRAY_CONTAINS` | `ARRAY_POSITION(a, e)`, `ARRAY_CONTAINS(a, e)` | `List`, comparable `e` | `INT64` / `BOOL` | `NULL` array → `NULL`; searching for `NULL` matches `NULL` elements | `ARRAY_POSITION` returns 1-based first match index (or `NULL` if absent); `ARRAY_CONTAINS` returns `BOOL` |
 | `ARRAY_SORT` | `ARRAY_SORT(a)` | `List` | Same as `a` | `NULL` array → `NULL` | Ascending elements in SQL total order, `NULL` elements last |
 | `ARRAY_DISTINCT` | `ARRAY_DISTINCT(a)` | `List` | Same as `a` | `NULL` array → `NULL`; keeps one `NULL` element | The first occurrence of each element, in the original order |
-| `HASH64` | `HASH64(e1 [, e2, ...])` (≥ 1 arg) | Any | `UINT64` (non-null) | Never `NULL`; `NULL` encodes distinctly as `0x00` | Pure-Rust **XXH3-64** (default secret, seed `0`, [`src/exec/xxh3.rs`](../src/exec/xxh3.rs)) over `[arity: u32 LE]` + canonical tagged argument encodings (`SqlNumber` cross-numeric parity: `hash64(3) = hash64(3.0)`, type-tagged non-numeric separation: `hash64(1) <> hash64('1')`, arity-separated tuples). Deterministic across threads and allowed in materialized views. |
+| `HASH64` | `HASH64(e1 [, e2, ...])` (≥ 1 arg) | Any | `UINT64` (non-null) | Never `NULL`; `NULL` encodes distinctly as `0x00` | Pure-Rust **XXH3-64** (default secret, seed `0`, [`crates/fdb-query/src/exec/xxh3.rs`](../crates/fdb-query/src/exec/xxh3.rs)) over `[arity: u32 LE]` + canonical tagged argument encodings (`SqlNumber` cross-numeric parity: `hash64(3) = hash64(3.0)`, type-tagged non-numeric separation: `hash64(1) <> hash64('1')`, arity-separated tuples). Deterministic across threads and allowed in materialized views. |
 | `RANDOM` | `RANDOM()` | None | `FLOAT64` (non-null) | Never `NULL` | Uniform `f64` in `[0.0, 1.0)` from a statement-scoped SplitMix64 PRNG seeded by session `random_seed` (or entropy when unset). Reproducible with `SET worker_threads = 1` + `setseed(x)` / `SET random_seed = x`; under `worker_threads > 1`, parallel worker draw order is unspecified (prefer `hash64(seed, ...)` for parallel-reproducible sampling). Rejected in materialized views (`Error::ViewNotIncremental`). |
 | `SETSEED` | `SETSEED(x)` | Numeric `x` in `[-1.0, 1.0]` | `NULL` (`INT32`) | `NULL` → `NULL` (no-op) | Validates finite `x ∈ [-1.0, 1.0]`, updates the statement PRNG, and persists `random_seed` in the session upon statement completion. Rejected in materialized views (`Error::ViewNotIncremental`). |
 
@@ -926,7 +926,7 @@ ASOF preserves each left occurrence. The greatest non-NULL right timestamp at or
 
 ### 6.5 Aggregate Functions
 
-Aggregate binding is implemented in `try_bind_aggregate` ([`src/sql/binder/aggregate.rs`](../src/sql/binder/aggregate.rs)) and executed by `HashAggregateSink` / `ColAggAcc` ([`src/exec/pipeline/agg/mod.rs`](../src/exec/pipeline/agg/mod.rs)). Standard single-argument aggregates accept an optional `DISTINCT` modifier (except `COUNT(*)` and `ARG_MIN`/`ARG_MAX`), and **every aggregate accepts an optional `FILTER (WHERE predicate)` clause** in both grouped and ungrouped queries.
+Aggregate binding is implemented in `try_bind_aggregate` ([`crates/fdb-query/src/sql/binder/aggregate.rs`](../crates/fdb-query/src/sql/binder/aggregate.rs)) and executed by `HashAggregateSink` / `ColAggAcc` ([`crates/fdb-query/src/exec/pipeline/agg/mod.rs`](../crates/fdb-query/src/exec/pipeline/agg/mod.rs)). Standard single-argument aggregates accept an optional `DISTINCT` modifier (except `COUNT(*)` and `ARG_MIN`/`ARG_MAX`), and **every aggregate accepts an optional `FILTER (WHERE predicate)` clause** in both grouped and ungrouped queries.
 
 | Function | Signature | Return Type | NULL Input Handling | Empty Input / All-NULL Group | Overflow & Notes |
 | :--- | :--- | :--- | :--- | :--- | :--- |
@@ -970,7 +970,7 @@ ORDER BY spend_rank;
 
 ### 6.6 Window Functions & Frames
 
-Window functions are bound by `bind_window_call` / `resolve_window_kind_and_type` ([`src/sql/binder/window.rs`](../src/sql/binder/window.rs)) and executed by `WindowSink` ([`src/exec/pipeline/window/mod.rs`](../src/exec/pipeline/window/mod.rs)).
+Window functions are bound by `bind_window_call` / `resolve_window_kind_and_type` ([`crates/fdb-query/src/sql/binder/window.rs`](../crates/fdb-query/src/sql/binder/window.rs)) and executed by `WindowSink` ([`crates/fdb-query/src/exec/pipeline/window/mod.rs`](../crates/fdb-query/src/exec/pipeline/window/mod.rs)).
 
 ```sql
 window_func(...) [FILTER (WHERE predicate)] OVER { name | (
@@ -1000,7 +1000,7 @@ window_func(...) [FILTER (WHERE predicate)] OVER { name | (
 | `AVG` | `AVG(expr)` | `FLOAT64` | Yes | Yes | Average of non-`NULL` values in frame (`NULL` if empty/all-`NULL`); `i128` exact integer accumulation |
 | `MIN` / `MAX` | `MIN(expr)`, `MAX(expr)` | Type of `expr` | Yes | Yes | Extremum of non-`NULL` values in frame (`NULL` if empty/all-`NULL`); `total_cmp` for floats |
 
-**Window frame rules (`bind_window_frame`, [`src/sql/binder/window.rs`](../src/sql/binder/window.rs)):**
+**Window frame rules (`bind_window_frame`, [`crates/fdb-query/src/sql/binder/window.rs`](../crates/fdb-query/src/sql/binder/window.rs)):**
 
 - **Named windows:** `WINDOW w AS (...)` defines a window for `OVER w`. `OVER (w ...)` extends it: the copy keeps the partitioning, may add an `ORDER BY` if `w` has none, and cannot copy a `w` that has a frame.
 - **`FILTER`:** Is allowed on aggregates used as window functions and leaves out the rows of the frame that fail the predicate. Other window functions reject it.
@@ -1030,7 +1030,7 @@ ORDER BY price;
 
 ## 7. Query Planning, `EXPLAIN` & Prepared Statements
 
-The stratified optimizer ([`src/sql/opt/`](../src/sql/opt/)) decorrelates subqueries, pushes predicates and prunes columns to a fixed point, chooses join orders (DPccp up to 10 relations, greedy beyond), and extracts `_row_id` range bounds and secondary-index access paths. Target lowering ([`src/sql/planner.rs`](../src/sql/planner.rs)) then selects either an OLTP fast path or a vectorized `PipelinePlan`:
+The stratified optimizer ([`crates/fdb-query/src/sql/opt/`](../crates/fdb-query/src/sql/opt/)) decorrelates subqueries, pushes predicates and prunes columns to a fixed point, chooses join orders (DPccp up to 10 relations, greedy beyond), and extracts `_row_id` range bounds and secondary-index access paths. Target lowering ([`crates/fdb-query/src/sql/planner.rs`](../crates/fdb-query/src/sql/planner.rs)) then selects either an OLTP fast path or a vectorized `PipelinePlan`:
 
 | Query Pattern | Physical Operator | Execution Behavior |
 | :--- | :--- | :--- |
@@ -1202,7 +1202,7 @@ See [TRANSACTIONS.md](TRANSACTIONS.md) and [ERRORS.md](ERRORS.md) for isolation 
 
 ## 9. SQL ↔ Live DBSP Materialized Views
 
-`CREATE MATERIALIZED VIEW [IF NOT EXISTS] <name> [REFRESH SYNC | ASYNC] AS <query>` lowers the query through the full SQL binder and stratified optimizer (`PlanGraph -> DbspCircuit`, [`src/sql/views.rs`](../src/sql/views.rs), [`src/dbsp/circuit/mod.rs`](../src/dbsp/circuit/mod.rs)) into a unified, out-of-core spine-backed `MaterializedView`:
+`CREATE MATERIALIZED VIEW [IF NOT EXISTS] <name> [REFRESH SYNC | ASYNC] AS <query>` lowers the query through the full SQL binder and stratified optimizer (`PlanGraph -> DbspCircuit`, [`src/sql/views.rs`](../src/sql/views.rs), [`crates/fdb-query/src/dbsp/circuit/mod.rs`](../crates/fdb-query/src/dbsp/circuit/mod.rs)) into a unified, out-of-core spine-backed `MaterializedView`:
 
 - **Stateless linear operators:** `SELECT *` / expressions / `WHERE` (arbitrary SQL predicates) / `PROJECT` / `UNION ALL` / `VALUES`.
 - **Set operations & deduplication:** `SELECT DISTINCT`, `UNION`, `INTERSECT [ALL]`, `EXCEPT [ALL]`.
@@ -1281,7 +1281,7 @@ A view with a TTL is dropped once nobody has used it for `ttl_secs` seconds. Wit
 
 ## 10. Not Supported
 
-The SQL binder ([`src/sql/statement/`](../src/sql/statement/mod.rs), [`src/sql/binder/`](../src/sql/binder/mod.rs)), IR lowering ([`src/sql/ir/lower.rs`](../src/sql/ir/lower.rs)), materialized view compiler ([`src/sql/views.rs`](../src/sql/views.rs)), and executor ([`src/sql/executor.rs`](../src/sql/executor.rs)) explicitly reject the following features (returning `Error::SqlPlan` or `Error::SqlExec`):
+The SQL binder ([`src/sql/statement/`](../src/sql/statement/mod.rs), [`crates/fdb-query/src/sql/binder/`](../crates/fdb-query/src/sql/binder/mod.rs)), IR lowering ([`crates/fdb-query/src/sql/ir/lower.rs`](../crates/fdb-query/src/sql/ir/lower.rs)), materialized view compiler ([`src/sql/views.rs`](../src/sql/views.rs)), and executor ([`src/sql/executor.rs`](../src/sql/executor.rs)) explicitly reject the following features (returning `Error::SqlPlan` or `Error::SqlExec`):
 
 | Category | Unsupported Features |
 | :--- | :--- |

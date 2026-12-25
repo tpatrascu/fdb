@@ -1,7 +1,7 @@
 //! Every statement that is not only a query: how it is parsed, bound and checked.
 //!
-//! The binder in `sql/binder/` binds the queries and expressions in it. That one will be a crate
-//! without storage, so the names that it has to make public are listed below.
+//! The binder of `fdb-query` binds the queries and expressions in it. The names that it has to make
+//! public for that are listed below.
 
 use sqlparser::ast::{self, Expr as AstExpr, Statement as AstStmt};
 use sqlparser::dialect::PostgreSqlDialect;

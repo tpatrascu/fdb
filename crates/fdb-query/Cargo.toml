@@ -1,0 +1,21 @@
+[package]
+name = "fdb-query"
+version = "0.1.0"
+edition = "2024"
+description = "SQL queries, vectorized execution and incremental views of fdb, without storage"
+
+[dependencies]
+arrow-array.workspace = true
+arrow-arith.workspace = true
+arrow-buffer.workspace = true
+arrow-data.workspace = true
+arrow-ord.workspace = true
+arrow-schema.workspace = true
+arrow-select.workspace = true
+sqlparser.workspace = true
+getrandom = "0.4"
+stacker = "0.1"
+
+[features]
+# Lets tests of `fdb` use hooks of the query code. Nobody else switches it on.
+test-hooks = []

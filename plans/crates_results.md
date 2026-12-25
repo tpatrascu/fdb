@@ -4,7 +4,7 @@
 - **Specification** — [A crate for SQL, execution and views without storage](../specs/crates.md)
 - **Plan** — [Phases Q1–Q10](crates_plan.md)
 
-**Current status.** Q1 to Q6 are done. Q7 can begin, best right after `crates` is merged into `main`. C1 to C5 of the specification and P1 to P7 of the plan are determined.
+**Current status.** Q1 to Q7 are done: the files are in two crates. Q8 can begin. C1 to C5 of the specification and P1 to P7 of the plan are determined.
 
 ## 1. Progress
 
@@ -16,7 +16,7 @@
 | Q4 — Planning | 3 | Done | `95cd50c` | [8](#8-q4--planning) |
 | Q5 — Running | 4 | Done | `6419ffd` | [9](#9-q5--running) |
 | Q6 — Spilling, helper threads, test hooks | 5 | Done | `cf0911f` | [10](#10-q6--spilling-helper-threads-test-hooks) |
-| Q7 — Move the files | 6 | Not started | | |
+| Q7 — Move the files | 6 | Done | This commit | [11](#11-q7--move-the-files) |
 | Q8 — `LocalView` | 7 | Not started | | |
 | Q9 — Parameters | 7 | Not started | | |
 | Q10 — Release checks | 7 | Not started | | |
@@ -43,7 +43,7 @@ The targets are from [section 9 of the specification](../specs/crates.md#9-done-
 
 | # | Target | Before | After |
 | --- | --- | --- | --- |
-| 1 | The example runs, `cargo tree -p fdb-query` does not contain `fdb` | No such crate | |
+| 1 | The example runs, `cargo tree -p fdb-query` does not contain `fdb` | No such crate | The second half is [true since Q7](#11-q7--move-the-files), the example is part of Q8 |
 | 2 | A view in the app equals the view in fdb and the query, after every step | Trial: 14 queries, at the end only | |
 | 3 | A value as `$1` gives the same as in fdb, for each type | Not tried | |
 | 4 | Contents and next step are correct after a refusal at every point | Trial: a full pool and a division by zero | |
@@ -64,7 +64,7 @@ Files that move and still name something that stays, as counted by `layer_tests.
 | Files that use the probes, with tests | 38 | 38 | 38 | 38 | 38 | 37 | 0 |
 | Files that stay with an `impl` that must not | 4 | 3 | 0 | 0 | 0 | 0 | 0 |
 
-"Start" is the test of Q1 on the code of `5025b4a`. The plan says 36 files, because the script for it did not follow `use super::*` and `pub use`.
+Since Q7 the compiler checks this. "Start" is the test of Q1 on the code of `5025b4a`. The plan says 36 files, because the script for it did not follow `use super::*` and `pub use`.
 
 ## 4. Findings while planning
 
@@ -97,10 +97,10 @@ Nothing changes for a user of fdb. No stored byte changes.
 | Step | Code |
 | --- | --- |
 | Test of the layers | [`tests/layer_tests.rs`](../tests/layer_tests.rs) |
-| Columnar block, `EncodedKeys` | [`exec/block.rs`](../src/exec/block.rs). CDC entries and frames stay in [`cdc/codec.rs`](../src/cdc/codec.rs) |
-| `RowConflict`, `ConflictKind` | [`error.rs`](../src/error.rs) |
-| `StatementKind`, `RelationId`, `ViewRefreshMode`, `ViewTableBinding` | [`types.rs`](../src/types.rs) |
-| `RowIdBounds` | [`exec/pipeline/scan.rs`](../src/exec/pipeline/scan.rs) |
+| Columnar block, `EncodedKeys` | [`exec/block.rs`](../crates/fdb-query/src/exec/block.rs). CDC entries and frames stay in [`cdc/codec.rs`](../src/cdc/codec.rs) |
+| `RowConflict`, `ConflictKind` | [`error.rs`](../crates/fdb-query/src/error.rs) |
+| `StatementKind`, `RelationId`, `ViewRefreshMode`, `ViewTableBinding` | [`types.rs`](../crates/fdb-query/src/types.rs) |
+| `RowIdBounds` | [`exec/pipeline/scan.rs`](../crates/fdb-query/src/exec/pipeline/scan.rs) |
 | Encoding of `RelationId` | `encode_relation_id` and `decode_relation_id` in [`ingest/subscription.rs`](../src/ingest/subscription.rs) |
 | Cursors over pages, `LeafFilter` | [`exec/cursor.rs`](../src/exec/cursor.rs) |
 | Statistics of a database, `CatalogStats` | [`sql/stats.rs`](../src/sql/stats.rs) |
@@ -177,15 +177,15 @@ Only code moved. Nothing changes for a user of fdb, and `fdb::sql::binder` still
 
 | Step | Code |
 | --- | --- |
-| Queries and their expressions | [`sql/binder/`](../src/sql/binder/mod.rs) |
+| Queries and their expressions | [`sql/binder/`](../crates/fdb-query/src/sql/binder/mod.rs) |
 | All other statements, `bind_statement` | [`sql/statement/`](../src/sql/statement/mod.rs) |
 | `BoundStatement` and the types for writing | [`statement/hir.rs`](../src/sql/statement/hir.rs) |
 | Own commands, options, splitting scripts | [`statement/parse.rs`](../src/sql/statement/parse.rs) |
-| `parse_single_statement`, extensions of CTEs | [`binder/preprocess.rs`](../src/sql/binder/preprocess.rs) |
+| `parse_single_statement`, extensions of CTEs | [`binder/preprocess.rs`](../crates/fdb-query/src/sql/binder/preprocess.rs) |
 | `SavedCatalog`, `RelationCatalog` for the database and a session | [`statement/catalog.rs`](../src/sql/statement/catalog.rs) |
-| `QueryBindings`, `ExpandedView` | [`binder/hir.rs`](../src/sql/binder/hir.rs), next to `BoundQuery` |
-| `is_plain_select`, `has_limit_all` | [`binder/query.rs`](../src/sql/binder/query.rs) |
-| `ViewExpansion` | [`binder/scope.rs`](../src/sql/binder/scope.rs) |
+| `QueryBindings`, `ExpandedView` | [`binder/hir.rs`](../crates/fdb-query/src/sql/binder/hir.rs), next to `BoundQuery` |
+| `is_plain_select`, `has_limit_all` | [`binder/query.rs`](../crates/fdb-query/src/sql/binder/query.rs) |
+| `ViewExpansion` | [`binder/scope.rs`](../crates/fdb-query/src/sql/binder/scope.rs) |
 | `reject_ordinary_sources` as a function | [`statement/ordinary.rs`](../src/sql/statement/ordinary.rs) |
 
 ### Differences from the plan
@@ -255,9 +255,9 @@ The binder knows neither the database nor the rights anymore. Nothing changes fo
 
 | Step | Code |
 | --- | --- |
-| `ReadAccess` as plain data: relation, columns, condition | [`binder/catalog.rs`](../src/sql/binder/catalog.rs) |
+| `ReadAccess` as plain data: relation, columns, condition | [`binder/catalog.rs`](../crates/fdb-query/src/sql/binder/catalog.rs) |
 | `ReadRight`, the right behind it, for `policy.rs` and lists | [`rights/mod.rs`](../src/rights/mod.rs) |
-| `OrdinaryView`, `OrdinaryViews`, `ViewFailure`, `expand_definition` | [`binder/ordinary.rs`](../src/sql/binder/ordinary.rs) |
+| `OrdinaryView`, `OrdinaryViews`, `ViewFailure`, `expand_definition` | [`binder/ordinary.rs`](../crates/fdb-query/src/sql/binder/ordinary.rs) |
 | `OrdinaryViews` for the database, `OrdinaryCatalog`, `expand_view` | [`statement/ordinary.rs`](../src/sql/statement/ordinary.rs) |
 | The texts of all errors | [`db/tests/view_errors.rs`](../src/db/tests/view_errors.rs) and [`view_errors.txt`](../src/db/tests/view_errors.txt) |
 
@@ -315,7 +315,7 @@ The planner of queries knows no database anymore. Nothing changes for a user of 
 
 | Step | Code |
 | --- | --- |
-| From a bound query to a `PipelinePlan`: `plan_query`, `PlanCatalog`, `PlanStamps`, `PhysicalLowerer` | [`sql/planner.rs`](../src/sql/planner.rs), 3,066 lines with tests |
+| From a bound query to a `PipelinePlan`: `plan_query`, `PlanCatalog`, `PlanStamps`, `PhysicalLowerer` | [`sql/planner.rs`](../crates/fdb-query/src/sql/planner.rs), 3,066 lines with tests |
 | Statements, `PreparedStatement`, `PhysicalPlan`, `PointGet`, plans of `UPDATE` and `DELETE`, `EXPLAIN` | [`sql/statement_plan.rs`](../src/sql/statement_plan.rs), 2,076 lines |
 | `PlanCatalog` for a session of fdb | [`sql/stats.rs`](../src/sql/stats.rs) |
 
@@ -353,11 +353,11 @@ A running query knows no database anymore. It asks a `TableAccess` for its table
 
 | Step | Code |
 | --- | --- |
-| `TableAccess` with `TableScan`, `IndexScan` and `IndexJoin`, and `ExecResources` | [`exec/pipeline/access.rs`](../src/exec/pipeline/access.rs) |
+| `TableAccess` with `TableScan`, `IndexScan` and `IndexJoin`, and `ExecResources` | [`exec/pipeline/access.rs`](../crates/fdb-query/src/exec/pipeline/access.rs) |
 | Their implementation for fdb, and the choice between index and table when a query starts | [`exec/storage/mod.rs`](../src/exec/storage/mod.rs) |
 | `PaxMorselSource`, `IndexScanSource` and the bounds of index keys, with their tests | [`exec/storage/scan.rs`](../src/exec/storage/scan.rs) |
 | `IndexNestedLoopJoinOp` | [`exec/storage/inlj.rs`](../src/exec/storage/inlj.rs) |
-| Tables and views in memory, for tests | [`exec/pipeline/memory_tables.rs`](../src/exec/pipeline/memory_tables.rs) |
+| Tables and views in memory, for tests | [`exec/pipeline/memory_tables.rs`](../crates/fdb-query/src/exec/pipeline/memory_tables.rs) |
 
 `fdb::exec::pipeline` still exports the three types. Their longer paths, such as `fdb::exec::pipeline::scan::PaxMorselSource`, are gone, and so are `ExecContext::db()` and `txn()`. Nothing in the tests, the programs or FRT used them.
 
@@ -417,10 +417,10 @@ Nothing that moves names something that stays anymore, also not in tests. A copy
 
 | Step | Code |
 | --- | --- |
-| `SpillAccounting` | [`exec/spill/accounting.rs`](../src/exec/spill/accounting.rs), implemented by `DiskUsage` in [`storage/usage.rs`](../src/storage/usage.rs) |
-| What helpers take over from the thread that they help | `ExecThreadPool::passing_on` in [`exec/pipeline/pool.rs`](../src/exec/pipeline/pool.rs), used by `Database::open` with `Reserve::pass_on` |
+| `SpillAccounting` | [`exec/spill/accounting.rs`](../crates/fdb-query/src/exec/spill/accounting.rs), implemented by `DiskUsage` in [`storage/usage.rs`](../src/storage/usage.rs) |
+| What helpers take over from the thread that they help | `ExecThreadPool::passing_on` in [`exec/pipeline/pool.rs`](../crates/fdb-query/src/exec/pipeline/pool.rs), used by `Database::open` with `Reserve::pass_on` |
 | Feature `test-hooks` | [`Cargo.toml`](../Cargo.toml). Nobody switches it on yet |
-| Counting allocator | [`test_alloc.rs`](../src/test_alloc.rs) |
+| Counting allocator | [`test_alloc.rs`](../crates/fdb-query/src/test_alloc.rs) |
 | Tests of queries that need a database | [`exec/database_tests/`](../src/exec/database_tests/mod.rs), from `profile.rs`, `pipeline/recursive.rs` and `pipeline/read_sweep_tests.rs` |
 | Tests of the index join | [`exec/storage/inlj_tests.rs`](../src/exec/storage/inlj_tests.rs) |
 | Two tests of the statistics | [`sql/stats.rs`](../src/sql/stats.rs) |
@@ -473,3 +473,81 @@ Without `passing_on` in `Database::open`, `helpers_may_use_as_much_of_the_reserv
 - **The scripts are in `/var/tmp/fdb-crates`:** `rehearse.py <repository> <copy>` moves the files, `minpub.py <copy> <repository>` finds the names that must become `pub`. The first one makes every `pub(crate)` public, which is only good enough for a rehearsal.
 - **Run the unit tests of both crates after moving,** not only the compiler, for the reason above.
 - **A new hook that tests of fdb use** needs `test-hooks` wherever it is set, called or read.
+
+## 11. Q7 — Move the files
+
+Types, SQL queries, execution and circuits are in [`crates/fdb-query`](../crates/fdb-query/src/lib.rs). The compiler now makes sure that they do not use storage. Nothing changes for users of `fdb`.
+
+### Where it is
+
+| Step | Code |
+| --- | --- |
+| Workspace with both crates as `default-members`, versions of Arrow and `sqlparser` in one place | [`Cargo.toml`](../Cargo.toml), [`crates/fdb-query/Cargo.toml`](../crates/fdb-query/Cargo.toml) |
+| Modules with contents in both crates | [`src/exec/mod.rs`](../src/exec/mod.rs), [`src/sql/mod.rs`](../src/sql/mod.rs), [`src/dbsp/mod.rs`](../src/dbsp/mod.rs), [`src/index/mod.rs`](../src/index/mod.rs), [`src/lib.rs`](../src/lib.rs) |
+| Which file belongs to which crate, allowed dependencies, who switches on `test-hooks` | [`tests/layer_tests.rs`](../tests/layer_tests.rs) |
+| Search for code that creates files, in both crates | [`tests/file_mode_tests.rs`](../tests/file_mode_tests.rs) |
+| Every relative link in the documents leads to a file | [`tests/docs_tests.rs`](../tests/docs_tests.rs) |
+
+### What changed in the moved files
+
+159 files moved. 134 of them are the same apart from visibility. The other 25 differ in this:
+
+- paths of names that were at the root of `fdb`, such as `crate::RecursionLimitKind`
+- the lines that held both parts of a module together, which are now in `fdb`
+- lists of exports, split where only a part became public
+- line breaks, where `pub` is shorter than `pub(crate)`
+
+After that, links in comments that would lead from `fdb-query` to `fdb` became plain names. No function body changed.
+
+**332 lines became `pub`,** in 53 files: 231 functions, 47 types, traits and constants, 30 fields, 15 exports, 7 modules and 2 thread locals. All have `#[doc(hidden)]`. The rehearsal counted 377, because it went by name. This time, the place that the error of the compiler points at decided. Eight of them are not named in `fdb`: they are types in the signatures of others.
+
+### Differences from the plan
+
+- **`layer_tests.rs` also checks the dependencies of `fdb-query`,** because an app gets each of them, and that only `dev-dependencies` switch on `test-hooks`.
+- **`cargo clippy` runs a second time without `--all-targets`.** Cargo switches on `test-hooks` for the whole build as soon as tests are part of it. Only the build without them shows code that needs a hook by mistake. `AGENTS.md` and `CONTRIBUTING.md` say so.
+- **Integration tests now run with the hooks compiled in,** for the same reason. Programs from `cargo build` and `cargo run` do not have them.
+- **Git shows `exec/mod.rs` as a new file,** because `fdb` still has one at the old path. The other 158 are renames. `git log --follow` finds the history of all of them, and `git blame -C -C` that of the lines.
+- **The scripts are not in this document.** They are `q7_*.py` and `q7_*.sh` in `/var/tmp/fdb-crates`.
+
+### Checks
+
+| Check | Result |
+| --- | --- |
+| `cargo fmt --all -- --check` | Clean |
+| `cargo clippy --locked` with `-D warnings`: with `--all-targets`, without, and for `fdb-query` alone | Clean |
+| All 62 test programs, debug build | 1,782 passed, 0 failed, 10 ignored |
+| Names of the tests against `15f00cc` | Six are gone, all from `layer_tests.rs`: they tested the rules that the compiler has now. Five are new. 568 unit tests are in `fdb-query`, 452 in `fdb` |
+| `concurrency_tests`, release build, LTO off | 36 passed |
+| `cargo tree -p fdb-query` | Does not contain `fdb` |
+| `test-hooks` without `dev-dependencies` | Off in both crates |
+| FRT at `6cc6b18` with this state as its Git dependency | Compiles without a change. 170 passed, 3 ignored |
+| Links and anchors in the documents | All lead somewhere |
+
+### Protections removed
+
+A file with `File::create` in `crates/fdb-query/src/exec/` makes `file_mode_tests.rs` and `layer_tests.rs` fail. So does a new file in `src/exec/` for `layer_tests.rs`, and a link to the old place of a file for `docs_tests.rs`.
+
+### Speed
+
+Both versions were built with the release profile, the old one from `15f00cc`. **Neither is slower.** Instructions in user mode:
+
+| Case | Old | New |
+| --- | --- | --- |
+| Table with 5 rows, per query | 32,432 | 32,475 |
+| One row by an index | 42,102 | 42,109 |
+| Join of 5 rows over an index | 705,813 | 705,660 |
+| View with 5 rows | 15,029 | 15,071 |
+| 5,000 rows with a filter | 875,543 | 876,059 |
+| `pax-bench`, main thread, median of 4 | 1,937 M | 1,936 M |
+| `rights-bench`, one run | 213.6 G | 213.4 G |
+| `live-view-bench views limit step`, one run | 454.5 G | 454.5 G |
+
+- **Only the main thread of `pax-bench` counts.** It inserts, reads and scans a fixed amount. The other threads work for a fixed time, so their number depends on the load.
+- **Time could not be compared.** Another project was being built on the computer, with a load of up to 24, and the same program varied by a factor of up to 3. Instructions do not show effects of caches or branch prediction. Q10 compares the times against `5025b4a`.
+- **Programs are about 5% larger,** for example `pax-bench` with 22.7 instead of 21.6 MB.
+
+### For the next phases
+
+- **New code for queries belongs in `fdb-query`,** also if it compiles in `fdb`. A file at the wrong place needs an entry in `layer_tests.rs`, which is the moment to notice it.
+- **Q8 has its catalog and tables for tests already:** [`memory_tables.rs`](../crates/fdb-query/src/exec/pipeline/memory_tables.rs), behind `test-hooks`.
+- **`fdb-query` names `fdb_query::local` in its documentation once it exists.** Until then, `types`, `error` and `ExecBatch` are what others may use.

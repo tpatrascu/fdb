@@ -29,7 +29,7 @@ The SQL CLI (`fdb-sql`) accepts `--page-size <8192|16384|32768|65536>` when crea
 | `sync_on_commit` | `true` | Boolean | Calls `fdatasync` on `wal.log` before publishing a commit. Setting `false` writes to the OS page cache only and weakens crash durability. [Replicated commits](RUST_API.md#following-the-source-ingestfollowrs) never wait for a sync. |
 | `group_commit` | Enabled, `max_delay_us = 0`, `max_batch_size = 64`, `auto_flush_bytes = 1 MiB` | [`GroupCommitConfig`](../src/wal/manager.rs) | Shares one `fdatasync` epoch among concurrent durable commits. `max_delay_us = 0` adds zero wait for a single writer while still batching concurrent arrivals during an active sync. |
 | `hint_sweeper` | Background + quiet-read enabled, `sweep_interval_ms = 100`, `max_queue_len = 4096`, `batch_pages_per_tick = 32` | [`HintSweeperConfig`](../src/mvcc/hint_sweeper.rs) | Stamps `xmin_committed_hint` and `max_commit_ts` onto resident PAX leaves with zero WAL writes and zero CoW clones. |
-| `exec` | `memory_limit_bytes = 512 MiB`, `spill_trigger_ratio = 0.75`, `spill_dir = None`, `worker_threads = available_parallelism` (1..=256), `target_batch_size = 4096`, `cursor_chunk_leaves = 64`, `spine_mem_budget_bytes = 32 MiB`, `in_memory_view_budget_bytes = 256 MiB`, `in_memory_view_user_budget_bytes = 0`, `in_memory_view_default_limit_bytes = 64 MiB`, `in_memory_view_default_limit_step_ms = 0`, `in_memory_view_user_limit_step_ms = 0`, `user_views_in_memory_only = false` | Validated by `ExecutionConfig::validate` in [`exec/mod.rs`](../src/exec/mod.rs) | Tracked execution memory budget, spill location (`<db_dir>/tmp_spill` by default), morsel parallelism, and batch sizing. |
+| `exec` | `memory_limit_bytes = 512 MiB`, `spill_trigger_ratio = 0.75`, `spill_dir = None`, `worker_threads = available_parallelism` (1..=256), `target_batch_size = 4096`, `cursor_chunk_leaves = 64`, `spine_mem_budget_bytes = 32 MiB`, `in_memory_view_budget_bytes = 256 MiB`, `in_memory_view_user_budget_bytes = 0`, `in_memory_view_default_limit_bytes = 64 MiB`, `in_memory_view_default_limit_step_ms = 0`, `in_memory_view_user_limit_step_ms = 0`, `user_views_in_memory_only = false` | Validated by `ExecutionConfig::validate` in [`exec/mod.rs`](../crates/fdb-query/src/exec/mod.rs) | Tracked execution memory budget, spill location (`<db_dir>/tmp_spill` by default), morsel parallelism, and batch sizing. |
 | `max_database_bytes` | None | At least 512 pages | Size of all files together, see [A full database](#a-full-database). |
 
 Persisted logical CDC settings live inside `CatalogData` (`CdcConfig`, default `CdcCaptureMode::Auto`) rather than `DbConfig` — inspect via `SHOW CDC CONFIG` / `SHOW CDC OBJECTS` or `Database::cdc_config()` and tune live via `ALTER DATABASE SET CDC` / `ALTER TABLE ... SET CDC RETENTION` / `ALTER MATERIALIZED VIEW ... SET CDC RETENTION` (see [CDC configuration](CDC.md)).
@@ -49,7 +49,7 @@ buffer_pool: resident=1/512 hits=0 misses=1 inplace_mutations=0 cow_clones=0 evi
 ```
 
 Embedded Rust applications inspect the full telemetry surface through [`Database`](../src/db/mod.rs),
-[`SqlSession`](../src/sql/mod.rs), and [`SpillManager`](../src/exec/spill/manager.rs):
+[`SqlSession`](../src/sql/mod.rs), and [`SpillManager`](../crates/fdb-query/src/exec/spill/manager.rs):
 
 | Entry point | Return type | Scope |
 | --- | --- | --- |
@@ -61,9 +61,9 @@ Embedded Rust applications inspect the full telemetry surface through [`Database
 | `Database::cdc_degradation()` | `Option<CdcDegradation>` ([`cdc/mod.rs`](../src/cdc/mod.rs)) | First degradation reason, `at_commit_ts`, and whether it is `retryable`. |
 | `Database::hint_sweeper_stats()` | [`HintSweeperStats`](../src/mvcc/hint_sweeper.rs) | Pages inspected/hinted by source (quiet read, vacuum, background, explicit) and skipped busy pages. |
 | `Database::last_recovery()` | `Option<&RecoveryResult>` ([`recovery.rs`](../src/wal/recovery.rs)) | Crash-recovery summary from `Database::open` (`replayed_records`, `undone_txns`, `truncated_corrupt_tail`, recovered watermarks). `None` for a newly created database. |
-| `Database::spill_manager()` | `&Arc<SpillManager>` ([`manager.rs`](../src/exec/spill/manager.rs)) | Process-lifetime spill telemetry: `active_file_count()`, `total_files_created()`, `total_bytes_spilled()`, and `dir()`. |
-| `SqlSession::last_exec_stats()` | `ExecutionStats` ([`exec/mod.rs`](../src/exec/mod.rs)) | Per-query `rows_scanned`, `batches_processed`, `pipelines_executed`, `peak_memory_bytes`, `bytes_spilled`, `spill_files_created`, and the recursion counters (`recursive_rounds`, `recursive_frontier_rows`, `recursive_max_frontier_rows`, `recursive_invariant_builds`, `recursive_inlj_rounds`, `recursive_hash_rounds`). `EXPLAIN ANALYZE` prints them with per-pipeline rows, time, spill and peak memory. |
-| `SqlBatchStream::progress()`, `CancelToken::progress()` | `Option<RecursionProgress>` ([`exec/telemetry.rs`](../src/exec/telemetry.rs)) | The running recursion's CTE name, completed rounds, current frontier rows and cumulative rows, updated after every round. |
+| `Database::spill_manager()` | `&Arc<SpillManager>` ([`manager.rs`](../crates/fdb-query/src/exec/spill/manager.rs)) | Process-lifetime spill telemetry: `active_file_count()`, `total_files_created()`, `total_bytes_spilled()`, and `dir()`. |
+| `SqlSession::last_exec_stats()` | `ExecutionStats` ([`exec/mod.rs`](../crates/fdb-query/src/exec/mod.rs)) | Per-query `rows_scanned`, `batches_processed`, `pipelines_executed`, `peak_memory_bytes`, `bytes_spilled`, `spill_files_created`, and the recursion counters (`recursive_rounds`, `recursive_frontier_rows`, `recursive_max_frontier_rows`, `recursive_invariant_builds`, `recursive_inlj_rounds`, `recursive_hash_rounds`). `EXPLAIN ANALYZE` prints them with per-pipeline rows, time, spill and peak memory. |
+| `SqlBatchStream::progress()`, `CancelToken::progress()` | `Option<RecursionProgress>` ([`exec/telemetry.rs`](../crates/fdb-query/src/exec/telemetry.rs)) | The running recursion's CTE name, completed rounds, current frontier rows and cumulative rows, updated after every round. |
 
 ### Interpreting key operational signals
 
@@ -282,7 +282,7 @@ Not everything goes away like this:
   Those `.clog` files remain on disk until cleaned up or reopened.
 - **Relocating a database with custom `exec.spill_dir`:** When `exec.spill_dir` is set, the child
   namespace name `fdb-spill-<16-hex-fnv1a>` is derived from the **canonical path** of `<db_dir>`
-  ([`manager.rs`](../src/exec/spill/manager.rs)). Moving `<db_dir>` creates a new namespace under
+  ([`manager.rs`](../crates/fdb-query/src/exec/spill/manager.rs)). Moving `<db_dir>` creates a new namespace under
   `exec.spill_dir` on the next spill and leaves the old `fdb-spill-<hash>` directory behind.
 
 ---
@@ -761,7 +761,7 @@ open, `SHOW SUBSCRIPTIONS` shows the position and the last error.
 
 ### Opening and lock errors
 
-| Symptom / Error | Root cause (verified in `src/`) | Resolution |
+| Symptom / Error | Root cause (verified in the code) | Resolution |
 | --- | --- | --- |
 | `Error::Io` (`WouldBlock`) on `Database::open` | Another process or an un-dropped `Arc<Database>` (including a `SqlSession`, `OwnedTransaction`, or `SqlBatchStream`) holds `fdb.lock`, or another `SpillManager`/`SpillFile` holds `.fdb-spill.lock`. Note: `acquire_directory_lock` ([`db.rs`](../src/db/mod.rs)) already retries 50 × 10 ms (500 ms) to ride out unrelated `fork`/`exec` fd inheritance. | Identify and stop the holding process or release all `Arc<Database>` / `SpillFile` handles, then retry. Do **not** delete `fdb.lock` while a holder is alive. |
 | `Error::UnsupportedFileFormat { found, expected }` | `MetaPage` carries a legacy magic (e.g., `"PAXDB001"` instead of `"PAXDB002"`). Checked before `wal.log` is touched, so files remain untouched ([`recovery.rs`](../src/wal/recovery.rs)). | There is no in-place migration. Export data with a build supporting the legacy format and reload into a fresh directory. See [STORAGE_FORMAT.md](STORAGE_FORMAT.md). |
@@ -770,7 +770,7 @@ open, `SHOW SUBSCRIPTIONS` shows the position and the last error.
 
 ### Durability, WAL, and CDC errors
 
-| Symptom / Error | Root cause (verified in `src/`) | Resolution |
+| Symptom / Error | Root cause (verified in the code) | Resolution |
 | --- | --- | --- |
 | `Error::CommitOutcomeUnknown { txn_id, commit_error, abort_error }` and/or rising `wal.sync_epoch_errors` | Stage 2 WAL durability failed (e.g., `ENOSPC`, `EIO`, or leader panic) **and** logging `TxnAbort` also failed, so whether the commit reached disk is unknown ([`db.rs`](../src/db/mod.rs)). | Check disk space and OS I/O logs (`dmesg`). Drop the `Database` handle, reopen to run WAL recovery, and verify application state before deciding whether to retry (use an application-level idempotency key). |
 | `Error::CommittedWithDegradedCdc { txn_id, commit_ts, source }` | The transaction **is durably committed** in `wal.log` and published at `commit_ts`, but Stage 3 failed to append its frame to `cdc/seg_*.clog` (e.g., `ENOSPC` or poisoned `SegmentWriter`). The CDC log marks itself degraded and refuses further live frames to prevent silent mid-stream gaps ([`db.rs`](../src/db/mod.rs), [`cdc/log.rs`](../src/cdc/log.rs)). | **Do NOT retry the transaction.** Fix the underlying disk/filesystem issue, then close and reopen the database: `Database::open` re-projects the unprojected WAL tail into `cdc/` and clears a retryable degradation. |
@@ -788,7 +788,7 @@ open, `SHOW SUBSCRIPTIONS` shows the position and the last error.
 
 ### Page, buffer pool, and transaction errors
 
-| Symptom / Error | Root cause (verified in `src/`) | Resolution |
+| Symptom / Error | Root cause (verified in the code) | Resolution |
 | --- | --- | --- |
 | `Error::DatabaseFull { used, limit }` | The files have reached `DbConfig::max_database_bytes`, less the reserve that is kept for making room. | Delete rows, `VACUUM`, `CHECKPOINT`, or a higher limit. See [A full database](#a-full-database). |
 | `Error::BufferPoolFull` | Every frame in the buffer pool is currently pinned and cannot be evicted ([`buffer_pool.rs`](../src/storage/buffer_pool.rs)). | Increase `DbConfig::buffer_pool_pages` (default 512, min 16) and reduce concurrent pinned operations. |
@@ -797,13 +797,13 @@ open, `SHOW SUBSCRIPTIONS` shows the position and the last error.
 | `Error::PagePinned(page_id)` on `DROP TABLE` / `DROP INDEX` | A page being retired is still pinned by a concurrent reader or operation ([`buffer_pool.rs`](../src/storage/buffer_pool.rs)). | Drain active scans/transactions on that table or index and retry the drop. |
 | `Error::RecoveryRequired(table_id)` | An earlier structural modification (split/drop) left an in-memory tree or drop state requiring recovery ([`db.rs`](../src/db/mod.rs), [`btree/mod.rs`](../src/btree/mod.rs), [`index/mod.rs`](../src/index/mod.rs)). | Stop writing, close all `Arc<Database>` handles, and reopen the database so WAL recovery restores consistent structure. |
 | `Error::PageVersionChainFull { page_id, row_id }` | All slots on a `PaxLeaf` belong to a single `row_id`'s MVCC version chain, so the leaf cannot split into two distinct `RowId` ranges ([`pax_leaf.rs`](../src/page/pax_leaf.rs)). | End any long-lived snapshot holding back `gc_horizon` and run `VACUUM <table>;` to reclaim superseded versions of that row. |
-| `Error::IndexKeyTooLarge { len, max }` | Encoded secondary index entry `(col_0 || ... || row_id)` exceeded `(page_size - 128) / 4` (2016 B on 8 KiB pages, 8160 B on 32 KiB pages; [`index/key.rs`](../src/index/key.rs)). | Shorten the indexed column value, avoid indexing very long `VarChar`/`VarBytes` columns, or recreate the database with a larger `page_size` (up to 64 KiB -> max key 16,352 B). |
+| `Error::IndexKeyTooLarge { len, max }` | Encoded secondary index entry `(col_0 || ... || row_id)` exceeded `(page_size - 128) / 4` (2016 B on 8 KiB pages, 8160 B on 32 KiB pages; [`index/key.rs`](../crates/fdb-query/src/index/key.rs)). | Shorten the indexed column value, avoid indexing very long `VarChar`/`VarBytes` columns, or recreate the database with a larger `page_size` (up to 64 KiB -> max key 16,352 B). |
 | `Error::WriteConflict { row_id, holder }` / `Error::TxnNeedsAbort(txn)` | First-Updater-Wins MVCC conflict on `row_id`, or a previous failed write marked the transaction abort-only. | Issue `ROLLBACK` / `txn.abort()`, start a fresh snapshot, and retry if application logic permits. |
 | `Error::ScanCursorFailed` | Caller polled a `PaxRangeCursor` or scan pipeline again after it already returned an error ([`exec/cursor.rs`](../src/exec/cursor.rs)). | Treat the cursor as terminated; drop it and open a new scan if needed. |
 
 ### Query execution, spill, and visibility signals
 
-| Symptom / Error | Root cause (verified in `src/`) | Resolution |
+| Symptom / Error | Root cause (verified in the code) | Resolution |
 | --- | --- | --- |
 | `Error::MemoryLimitExceeded { requested, limit }` | A query's memory reservation exceeded `exec.memory_limit_bytes` even after spilling (e.g., single-row width or merge fan-in cannot fit under the budget), or a deeply nested statement needed more stack than the budget had left. | Raise `exec.memory_limit_bytes`, reduce concurrent heavy analytical queries, or lower `exec.worker_threads` / `exec.target_batch_size` to reduce per-worker buffering. |
 | High `bytes_spilled` / `spill_files_created` in `SqlSession::last_exec_stats()` | Buffering operators (sort, hash join, hash aggregate, window) exceeded `memory_limit_bytes * spill_trigger_ratio`. | Inspect `EXPLAIN` for avoidable full sorts/hash builds (adding a matching index can replace a sort or full scan). Otherwise raise `exec.memory_limit_bytes` or point `exec.spill_dir` at fast local SSD storage. |
@@ -834,7 +834,7 @@ budgets:
   scans). Default: `512 * 32 KiB = 16 MiB`. Size this to hold your hot B+ tree internal nodes,
   active index leaves, and hot PAX leaves.
 - **Execution RAM** = `exec.memory_limit_bytes` (default `512 MiB`), shared across concurrent OLAP
-  queries via [`MemoryManager`](../src/exec/spill/memory.rs). Spilling begins at
+  queries via [`MemoryManager`](../crates/fdb-query/src/exec/spill/memory.rs). Spilling begins at
   `memory_limit_bytes * spill_trigger_ratio` (default `0.75`, i.e., `384 MiB`).
 - **Spill storage:** If queries spill regularly, set `exec.spill_dir` to a fast local SSD directory
   on a trusted filesystem supporting advisory locks (`flock`).

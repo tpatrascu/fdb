@@ -1,6 +1,6 @@
 # SQL Compiler & Optimizer Internals
 
-This document traces how `fdb`'s synchronous SQL engine ([`src/sql/`](../src/sql/)) turns a SQL string into either a zero-Arrow OLTP fast path or a vectorized morsel-driven pipeline. It is intended for engine contributors working inside `src/sql/` and for operators or embedders diagnosing query plans, `EXPLAIN` output, and prepared statement invalidation.
+This document traces how `fdb`'s synchronous SQL engine ([`src/sql/`](../src/sql/), and [`crates/fdb-query/src/sql/`](../crates/fdb-query/src/sql/) for queries) turns a SQL string into either a zero-Arrow OLTP fast path or a vectorized morsel-driven pipeline. It is intended for engine contributors working inside these two folders and for operators or embedders diagnosing query plans, `EXPLAIN` output, and prepared statement invalidation.
 
 For user-facing SQL syntax, CLI usage, and high-level feature coverage, see [SQL.md](SQL.md). For the push-based vectorized pipeline runtime, see [EXECUTION.md](EXECUTION.md). For secondary B+ tree internals, MVCC visibility, runtime configuration, error types, and incremental views, see [INDEXES.md](INDEXES.md), [TRANSACTIONS.md](TRANSACTIONS.md), [CONFIGURATION.md](CONFIGURATION.md), [ERRORS.md](ERRORS.md), and [DBSP_ZSETS.md](DBSP_ZSETS.md).
 
@@ -41,17 +41,17 @@ As a query moves through the compiler, column references change representation t
 | Stage | Plan Type | Expression Type | Column Addressing | Source Module |
 | :--- | :--- | :--- | :--- | :--- |
 | Parse | `sqlparser::ast::Statement` | `sqlparser::ast::Expr` | Unresolved `Ident` / `CompoundIdentifier` | [`parse.rs`](../src/sql/statement/parse.rs) |
-| Bind (HIR) | `BoundStatement`, `BoundQuery`, `BoundSelect` | `HirExpr` (queries), `BoundExpr` (DML/limits) | `(depth, index)` positional slots in `Scope` (`0` = current, `>= 1` = outer) | [`statement/`](../src/sql/statement/mod.rs), [`binder/`](../src/sql/binder/mod.rs), [`expr.rs`](../src/sql/expr.rs) |
-| Logical IR & Optimizer | `PlanGraph` (DAG of `RelNode` indexed by `NodeId`) | `MirExpr` | Globally unique SSA `ColId` (`c0`, `c1`, ...) | [`ir/mod.rs`](../src/sql/ir/mod.rs), [`ir/lower.rs`](../src/sql/ir/lower.rs) |
-| Physical Plan | `PhysicalPlan`, `PipelinePlan` (`SourceDesc` / `OpDesc` / `SinkDesc`) | `BoundExpr` (OLTP/scan/bounds), `VecExpr` (vectorized ops) | Dense 0-based positional batch/row slot index | [`statement_plan.rs`](../src/sql/statement_plan.rs), [`planner.rs`](../src/sql/planner.rs), [`vec_expr.rs`](../src/exec/vec_expr/mod.rs) |
+| Bind (HIR) | `BoundStatement`, `BoundQuery`, `BoundSelect` | `HirExpr` (queries), `BoundExpr` (DML/limits) | `(depth, index)` positional slots in `Scope` (`0` = current, `>= 1` = outer) | [`statement/`](../src/sql/statement/mod.rs), [`binder/`](../crates/fdb-query/src/sql/binder/mod.rs), [`expr.rs`](../crates/fdb-query/src/sql/expr.rs) |
+| Logical IR & Optimizer | `PlanGraph` (DAG of `RelNode` indexed by `NodeId`) | `MirExpr` | Globally unique SSA `ColId` (`c0`, `c1`, ...) | [`ir/mod.rs`](../crates/fdb-query/src/sql/ir/mod.rs), [`ir/lower.rs`](../crates/fdb-query/src/sql/ir/lower.rs) |
+| Physical Plan | `PhysicalPlan`, `PipelinePlan` (`SourceDesc` / `OpDesc` / `SinkDesc`) | `BoundExpr` (OLTP/scan/bounds), `VecExpr` (vectorized ops) | Dense 0-based positional batch/row slot index | [`statement_plan.rs`](../src/sql/statement_plan.rs), [`planner.rs`](../crates/fdb-query/src/sql/planner.rs), [`vec_expr.rs`](../crates/fdb-query/src/exec/vec_expr/mod.rs) |
 
 ---
 
-## 2. Parsing and Semantic Binding (`src/sql/statement/`, `src/sql/binder/`)
+## 2. Parsing and Semantic Binding (`src/sql/statement/`, `crates/fdb-query/src/sql/binder/`)
 
-[`sql/binder/`](../src/sql/binder/mod.rs) binds queries and the expressions in them. Everything else is in [`sql/statement/`](../src/sql/statement/mod.rs): the syntax that `sqlparser` does not know, DDL, writes, rights, ordinary views and triggers. It uses the binder, but not the other way around. `fdb::sql::binder` exports the names of both.
+[`sql/binder/`](../crates/fdb-query/src/sql/binder/mod.rs) binds queries and the expressions in them. Everything else is in [`sql/statement/`](../src/sql/statement/mod.rs): the syntax that `sqlparser` does not know, DDL, writes, rights, ordinary views and triggers. It uses the binder, but not the other way around. `fdb::sql::binder` exports the names of both.
 
-The binder knows neither the database nor the rights. It asks a [`RelationCatalog`](../src/sql/binder/catalog.rs) what a name means and what may be read of it. `ReadAccess` has the answer as plain data: the columns and the condition. To replace an [ordinary view](../src/sql/binder/ordinary.rs) by its definition, it gets the definition and a catalog to bind it with from `OrdinaryViews`. This also decides what a statement gets to see if that fails.
+The binder knows neither the database nor the rights. It asks a [`RelationCatalog`](../crates/fdb-query/src/sql/binder/catalog.rs) what a name means and what may be read of it. `ReadAccess` has the answer as plain data: the columns and the condition. To replace an [ordinary view](../crates/fdb-query/src/sql/binder/ordinary.rs) by its definition, it gets the definition and a catalog to bind it with from `OrdinaryViews`. This also decides what a statement gets to see if that fails.
 
 ### Tokenization, Multi-Statement Splitting, and Pre-Parser Interception
 
@@ -65,7 +65,7 @@ The binder knows neither the database nor the rights. It asks a [`RelationCatalo
 
 Everything else passes to `Parser::new(&dialect).with_recursion_limit(384).with_tokens_with_locations(tokens).parse_statements()`, requiring exactly one statement per `SqlSession::execute` or `prepare` call. Multi-statement scripts (`SqlSession::execute_batch` and `fdb-sql`) split text via [`parse_sql_statements`](../src/sql/statement/parse.rs), which maps `Token::SemiColon` locations back to UTF-8 byte offsets without reserializing literals or identifiers and leaves any trailing lexical error in the final slice so earlier complete statements still execute in order. The REPL uses [`statement_buffer_complete`](../src/sql/statement/parse.rs) to detect complete semicolon-terminated input.
 
-`EXPLAIN` modifiers that `fdb` does not execute (`ANALYZE`, `VERBOSE`, `QUERY PLAN`, `ESTIMATE`, `FORMAT ...`, and parenthesized `EXPLAIN (...)` options) are rejected in [`bind_statement`](../src/sql/statement/mod.rs) rather than ignored. Likewise, table modifiers (`TABLESAMPLE`, `WITH` hints, `PARTITION`, time-travel `version`, `WITH ORDINALITY`, `ONLY`/`*`, index directives, JSON path, table-valued function args) are rejected by [`reject_unsupported_table_modifiers`](../src/sql/binder/scope.rs), and `LATERAL` derived tables are rejected in [`bind_table_factor_query`](../src/sql/binder/scope.rs).
+`EXPLAIN` modifiers that `fdb` does not execute (`ANALYZE`, `VERBOSE`, `QUERY PLAN`, `ESTIMATE`, `FORMAT ...`, and parenthesized `EXPLAIN (...)` options) are rejected in [`bind_statement`](../src/sql/statement/mod.rs) rather than ignored. Likewise, table modifiers (`TABLESAMPLE`, `WITH` hints, `PARTITION`, time-travel `version`, `WITH ORDINALITY`, `ONLY`/`*`, index directives, JSON path, table-valued function args) are rejected by [`reject_unsupported_table_modifiers`](../crates/fdb-query/src/sql/binder/scope.rs), and `LATERAL` derived tables are rejected in [`bind_table_factor_query`](../crates/fdb-query/src/sql/binder/scope.rs).
 
 ### Adversarial AST Complexity Budgets
 
@@ -73,27 +73,27 @@ Deeply nested or pathological queries fail with `Error::SqlPlan` instead of over
 
 | Guard Function | Constant | Limit | Behavior |
 | :--- | :--- | :--- | :--- |
-| [`check_token_budget`](../src/sql/binder/budget.rs) | `MAX_SYNTAX_LEVELS` | `65536` | Bounds the AST depth from the token stream. Commas start a new expression, so bulk `VALUES` and long lists are unaffected. Also applies `MAX_RELATION_NESTING_DEPTH` to joins still waiting for their `ON`, which the parser nests without a limit of its own. |
-| [`check_ast_query_budget`](../src/sql/binder/budget.rs) | `MAX_RELATION_NESTING_DEPTH` | `64` | Counts CTEs, parenthesized subqueries, derived tables, and nested joins per path (never reset across query-block boundaries). |
-| [`check_ast_query_budget`](../src/sql/binder/budget.rs) | `MAX_SET_OP_BRANCHES` | `65` | Counts set-operation branches (`UNION`/`INTERSECT`/`EXCEPT`) accumulated along any path. |
-| [`check_ast_expr_budget`](../src/sql/binder/budget.rs) | `MAX_EXPR_DEPTH` | `128` | Counts expression nesting depth. Contiguous flat chains of the same `AND` or `OR` operator do **not** increment depth because [`collect_ast_chain`](../src/sql/binder/budget.rs) + [`fold_balanced_hir`](../src/sql/binder/hir.rs) fold them iteratively into balanced binary trees of height `ceil(log2(N))`. |
-| [`check_ast_expr_budget`](../src/sql/binder/budget.rs) | `MAX_EXPR_NODES` | `8192` | Caps total AST expression nodes per expression root. |
-| [`BinderCtx::enter_expr`](../src/sql/binder/scope.rs) | `MAX_PATH_EXPR_DEPTH` | `512` | Sums expression depth over all expressions that enclose a subquery. `MAX_EXPR_DEPTH` restarts in each subquery. |
+| [`check_token_budget`](../crates/fdb-query/src/sql/binder/budget.rs) | `MAX_SYNTAX_LEVELS` | `65536` | Bounds the AST depth from the token stream. Commas start a new expression, so bulk `VALUES` and long lists are unaffected. Also applies `MAX_RELATION_NESTING_DEPTH` to joins still waiting for their `ON`, which the parser nests without a limit of its own. |
+| [`check_ast_query_budget`](../crates/fdb-query/src/sql/binder/budget.rs) | `MAX_RELATION_NESTING_DEPTH` | `64` | Counts CTEs, parenthesized subqueries, derived tables, and nested joins per path (never reset across query-block boundaries). |
+| [`check_ast_query_budget`](../crates/fdb-query/src/sql/binder/budget.rs) | `MAX_SET_OP_BRANCHES` | `65` | Counts set-operation branches (`UNION`/`INTERSECT`/`EXCEPT`) accumulated along any path. |
+| [`check_ast_expr_budget`](../crates/fdb-query/src/sql/binder/budget.rs) | `MAX_EXPR_DEPTH` | `128` | Counts expression nesting depth. Contiguous flat chains of the same `AND` or `OR` operator do **not** increment depth because [`collect_ast_chain`](../crates/fdb-query/src/sql/binder/budget.rs) + [`fold_balanced_hir`](../crates/fdb-query/src/sql/binder/hir.rs) fold them iteratively into balanced binary trees of height `ceil(log2(N))`. |
+| [`check_ast_expr_budget`](../crates/fdb-query/src/sql/binder/budget.rs) | `MAX_EXPR_NODES` | `8192` | Caps total AST expression nodes per expression root. |
+| [`BinderCtx::enter_expr`](../crates/fdb-query/src/sql/binder/scope.rs) | `MAX_PATH_EXPR_DEPTH` | `512` | Sums expression depth over all expressions that enclose a subquery. `MAX_EXPR_DEPTH` restarts in each subquery. |
 
 The budgets do not fit every caller's stack, so two mechanisms cover the recursion that remains:
 
 - **Work lists.** Lowering schedules CTEs, derived tables, set operations and expression subqueries on an explicit stack, resolving correlations against the input or grouped columns as appropriate. Topological ordering, validation and dependent join expansion do the same.
-- **Stack segments ([src/stack.rs](../src/stack.rs)).** Parsing and binding run with headroom sized from the token bound, which counts nesting syntax separately from flat operator chains. Recursive walks over expressions, subqueries in `JOIN ON` and `ORDER BY`, physical planning and the operator push loop check the remaining stack at every level, and continue on a temporary 2 MiB segment when less than 512 KiB is left. Segments are charged to `memory_limit_bytes` while they are mapped, except for the first 4 MiB on each thread, which ordinary statements stay within. If the budget refuses a segment, the statement fails with `Error::MemoryLimitExceeded`. Walks that cannot return an error finish on an uncharged segment: during planning the statement then fails, during execution it continues, so a committed write is never reported as failed.
+- **Stack segments ([crates/fdb-query/src/stack.rs](../crates/fdb-query/src/stack.rs)).** Parsing and binding run with headroom sized from the token bound, which counts nesting syntax separately from flat operator chains. Recursive walks over expressions, subqueries in `JOIN ON` and `ORDER BY`, physical planning and the operator push loop check the remaining stack at every level, and continue on a temporary 2 MiB segment when less than 512 KiB is left. Segments are charged to `memory_limit_bytes` while they are mapped, except for the first 4 MiB on each thread, which ordinary statements stay within. If the budget refuses a segment, the statement fails with `Error::MemoryLimitExceeded`. Walks that cannot return an error finish on an uncharged segment: during planning the statement then fails, during execution it continues, so a committed write is never reported as failed.
 
 ### Lexical Scopes, Relations, and `_row_id`
 
-`BinderCtx` tracks a stack of CTE scopes (`cte_scopes: Vec<HashMap<String, CteEntry>>`) and monotonically allocates `CteId` values. When binding a table reference in `FROM`, [`bind_table_factor_query`](../src/sql/binder/scope.rs) checks `ctx.lookup_cte` from innermost to outermost scope before calling [`bind_relation`](../src/sql/binder/scope.rs), which checks base tables (`db.table_id`) and then live materialized views (`db.get_view`). [Ordinary views](../src/sql/statement/ordinary.rs) expand as `BoundSource::Derived` with a fresh scope and the caller’s CTE ID allocator. Each expansion resolves permanent source IDs and the original column prefixes while retaining live table versions for plan validation. The caller’s temporary namespace applies only to names written in the caller’s query.
+`BinderCtx` tracks a stack of CTE scopes (`cte_scopes: Vec<HashMap<String, CteEntry>>`) and monotonically allocates `CteId` values. When binding a table reference in `FROM`, [`bind_table_factor_query`](../crates/fdb-query/src/sql/binder/scope.rs) checks `ctx.lookup_cte` from innermost to outermost scope before calling [`bind_relation`](../crates/fdb-query/src/sql/binder/scope.rs), which checks base tables (`db.table_id`) and then live materialized views (`db.get_view`). [Ordinary views](../src/sql/statement/ordinary.rs) expand as `BoundSource::Derived` with a fresh scope and the caller’s CTE ID allocator. Each expansion resolves permanent source IDs and the original column prefixes while retaining live table versions for plan validation. The caller’s temporary namespace applies only to names written in the caller’s query.
 
 For each base table, `bind_relation` constructs a `BoundRelation` of width `user_col_count + 1`, appending a virtual system column `_row_id` (`DataType::UInt64`, `nullable: false`, `is_system: true`) at local index `user_col_count`. Views, CTEs, and derived tables do not carry `_row_id`. Wildcards (`SELECT *` and `SELECT alias.*`) skip `is_system` columns, and DDL/DML target column lists reject `_row_id`.
 
-Within a `FROM` clause, [`bind_select`](../src/sql/binder/query.rs) assigns each relation a contiguous `offset` in the combined row. Explicit aliases shadow the underlying table name (`BoundRelation::matches_qualifier` matches only `self.alias`). For `LEFT [OUTER] JOIN`, after binding the `ON` predicate, every column on the right relation is marked `nullable = true` in the scope so downstream clauses and the optimizer know right-side columns can be `NULL`. Comma-separated `FROM` items become `JoinKind::Cross`; mixing comma-joins with explicit `JOIN` clauses on subsequent items is rejected.
+Within a `FROM` clause, [`bind_select`](../crates/fdb-query/src/sql/binder/query.rs) assigns each relation a contiguous `offset` in the combined row. Explicit aliases shadow the underlying table name (`BoundRelation::matches_qualifier` matches only `self.alias`). For `LEFT [OUTER] JOIN`, after binding the `ON` predicate, every column on the right relation is marked `nullable = true` in the scope so downstream clauses and the optimizer know right-side columns can be `NULL`. Comma-separated `FROM` items become `JoinKind::Cross`; mixing comma-joins with explicit `JOIN` clauses on subsequent items is rejected.
 
-Column lookups walk lexical scopes via [`resolve_unqualified_chain`](../src/sql/binder/scope.rs) and [`resolve_qualified_chain`](../src/sql/binder/scope.rs):
+Column lookups walk lexical scopes via [`resolve_unqualified_chain`](../crates/fdb-query/src/sql/binder/scope.rs) and [`resolve_qualified_chain`](../crates/fdb-query/src/sql/binder/scope.rs):
 
 - Depth `0` searches the current `Scope`; depth `1..=outers.len()` searches enclosing query scopes from innermost outward, producing `HirExpr::ColumnRef { depth, index, name, data_type }`.
 - An ambiguity at any scope level immediately returns an error rather than falling through to an outer scope. A matched table qualifier with a missing column also errors immediately.
@@ -101,27 +101,27 @@ Column lookups walk lexical scopes via [`resolve_unqualified_chain`](../src/sql/
 
 ### Aggregates, Windows, `HAVING`, `ORDER BY`, and Set Operations
 
-`bind_select` determines `is_grouped = has_aggregates || !group_by.is_empty()`, where `has_aggregates` is true if `HAVING` is present or any non-windowed aggregate call appears in `SELECT` or `ORDER BY` (detected by [`expr_contains_aggregate`](../src/sql/binder/query.rs), which ignores `OVER (...)` functions).
+`bind_select` determines `is_grouped = has_aggregates || !group_by.is_empty()`, where `has_aggregates` is true if `HAVING` is present or any non-windowed aggregate call appears in `SELECT` or `ORDER BY` (detected by [`expr_contains_aggregate`](../crates/fdb-query/src/sql/binder/query.rs), which ignores `OVER (...)` functions).
 
-- **Post-aggregate binding ([`bind_post_agg_expr`](../src/sql/binder/aggregate.rs)):** When `is_grouped` is true, `SELECT`, `HAVING`, and `ORDER BY` expressions are bound against the synthetic post-aggregate slot layout `[group_by_0, ..., group_by_{g-1}, __agg_0, ..., __agg_{a-1}]`. Identical `HirAggregate` calls are deduplicated via [`push_or_find_agg`](../src/sql/binder/aggregate.rs) (so `SELECT SUM(x)` and `HAVING SUM(x) >= 100` share a single aggregate slot). Subqueries inside post-aggregate expressions are bound against the `FROM` scope and then rewritten by [`remap_post_agg_subquery_depth1`](../src/sql/binder/aggregate.rs) so depth-1 outer references point to matching `group_by` slots (non-grouped outer column references are rejected).
-- **Window functions:** `NTILE`, `PERCENT_RANK` and `CUME_DIST` bind to expressions over `ROW_NUMBER`, `RANK` and `COUNT(*)` windows. Window `FILTER` binds to a `CASE` around the argument. `DISTINCT ON` lowers to `ROW_NUMBER() OVER (PARTITION BY keys ORDER BY ...) = 1`. Window functions are allowed only when `ExprFlags::allow_windows` is true (`SELECT` and `ORDER BY`, never `WHERE`, `GROUP BY`, `HAVING`, or nested inside another window). Post-aggregate windows such as `RANK() OVER (ORDER BY SUM(amount) DESC)` are bound by [`bind_window_call`](../src/sql/binder/window.rs).
-- **`ORDER BY` resolution:** On `SELECT`, each item tries a 1-based output ordinal ([`try_order_by_ordinal`](../src/sql/binder/query.rs)), then an output column alias ([`try_order_by_alias`](../src/sql/binder/query.rs)), and otherwise binds as an expression against the post-aggregate or `FROM` scope. If the expression is not already in `select_exprs[..output_columns.len()]`, it is rejected on `SELECT DISTINCT` and otherwise appended as a hidden sort column at the tail of `select_exprs` (trimmed later in `ir/lower.rs`). Default null ordering follows PostgreSQL: `ASC` defaults to `NULLS LAST` (`nulls_first = false`), `DESC` defaults to `NULLS FIRST` (`nulls_first = true`).
-- **Set operations ([`bind_set_expr`](../src/sql/binder/query.rs)):** Supports `UNION`, `INTERSECT`, and `EXCEPT`/`MINUS`, each with or without `ALL`. Both branches must have equal column counts; column types are unified pairwise via [`unify_column_types`](../src/sql/binder/query.rs) (resolving untyped `NULL`s against the typed branch, promoting numeric pairs, and unifying `Timestamp` + `VarChar` -> `Timestamp`), while output column names come from the left branch.
+- **Post-aggregate binding ([`bind_post_agg_expr`](../crates/fdb-query/src/sql/binder/aggregate.rs)):** When `is_grouped` is true, `SELECT`, `HAVING`, and `ORDER BY` expressions are bound against the synthetic post-aggregate slot layout `[group_by_0, ..., group_by_{g-1}, __agg_0, ..., __agg_{a-1}]`. Identical `HirAggregate` calls are deduplicated via [`push_or_find_agg`](../crates/fdb-query/src/sql/binder/aggregate.rs) (so `SELECT SUM(x)` and `HAVING SUM(x) >= 100` share a single aggregate slot). Subqueries inside post-aggregate expressions are bound against the `FROM` scope and then rewritten by [`remap_post_agg_subquery_depth1`](../crates/fdb-query/src/sql/binder/aggregate.rs) so depth-1 outer references point to matching `group_by` slots (non-grouped outer column references are rejected).
+- **Window functions:** `NTILE`, `PERCENT_RANK` and `CUME_DIST` bind to expressions over `ROW_NUMBER`, `RANK` and `COUNT(*)` windows. Window `FILTER` binds to a `CASE` around the argument. `DISTINCT ON` lowers to `ROW_NUMBER() OVER (PARTITION BY keys ORDER BY ...) = 1`. Window functions are allowed only when `ExprFlags::allow_windows` is true (`SELECT` and `ORDER BY`, never `WHERE`, `GROUP BY`, `HAVING`, or nested inside another window). Post-aggregate windows such as `RANK() OVER (ORDER BY SUM(amount) DESC)` are bound by [`bind_window_call`](../crates/fdb-query/src/sql/binder/window.rs).
+- **`ORDER BY` resolution:** On `SELECT`, each item tries a 1-based output ordinal ([`try_order_by_ordinal`](../crates/fdb-query/src/sql/binder/query.rs)), then an output column alias ([`try_order_by_alias`](../crates/fdb-query/src/sql/binder/query.rs)), and otherwise binds as an expression against the post-aggregate or `FROM` scope. If the expression is not already in `select_exprs[..output_columns.len()]`, it is rejected on `SELECT DISTINCT` and otherwise appended as a hidden sort column at the tail of `select_exprs` (trimmed later in `ir/lower.rs`). Default null ordering follows PostgreSQL: `ASC` defaults to `NULLS LAST` (`nulls_first = false`), `DESC` defaults to `NULLS FIRST` (`nulls_first = true`).
+- **Set operations ([`bind_set_expr`](../crates/fdb-query/src/sql/binder/query.rs)):** Supports `UNION`, `INTERSECT`, and `EXCEPT`/`MINUS`, each with or without `ALL`. Both branches must have equal column counts; column types are unified pairwise via [`unify_column_types`](../crates/fdb-query/src/sql/binder/query.rs) (resolving untyped `NULL`s against the typed branch, promoting numeric pairs, and unifying `Timestamp` + `VarChar` -> `Timestamp`), while output column names come from the left branch.
 - **Materialized views ([`src/sql/views.rs`](../src/sql/views.rs)):** `CREATE MATERIALIZED VIEW [IF NOT EXISTS] <name> [REFRESH SYNC | ASYNC] AS <query>` binds its query to `BoundQuery` (HIR), lowers it into `PlanGraph`, optimizes it through the stratified optimizer (with `enable_access_paths = false`), validates DBSP incrementalizability (`validate_dbsp_plan`), and compiles it via `lower_plan_graph_to_circuit` into a live spine-backed `MaterializedView` (`DbspCircuit`). `EXPLAIN DBSP <query>` runs the same lowering and prints the compiled `DbspCircuit` topology without registering a view.
 
 ---
 
-## 3. Type System and Expression Semantics (`src/sql/types.rs`, `src/sql/expr.rs`)
+## 3. Type System and Expression Semantics (`crates/fdb-query/src/sql/types.rs`, `crates/fdb-query/src/sql/expr.rs`)
 
 ### SQL Type Mapping and Literal Typing
 
-[`sql_data_type_to_fdb`](../src/sql/types.rs) maps parsed SQL types (including `Custom` type names) into the nine `fdb::DataType` variants (`Bool`, `Int32`, `Int64`, `UInt64`, `Float32`, `Float64`, `Timestamp`, `VarChar`, `VarBytes`). Identifiers are folded with [`normalize_ident`](../src/sql/types.rs) (unquoted -> ASCII lowercase; quoted -> exact case).
+[`sql_data_type_to_fdb`](../crates/fdb-query/src/sql/types.rs) maps parsed SQL types (including `Custom` type names) into the nine `fdb::DataType` variants (`Bool`, `Int32`, `Int64`, `UInt64`, `Float32`, `Float64`, `Timestamp`, `VarChar`, `VarBytes`). Identifiers are folded with [`normalize_ident`](../crates/fdb-query/src/sql/types.rs) (unquoted -> ASCII lowercase; quoted -> exact case).
 
-Numeric literals in [`bind_literal_value_hir`](../src/sql/binder/expr.rs) are typed by trying `i64::parse`, then `u64::parse`, then `f64::parse`. Hex literals (`X'...'`) decode to `Value::VarBytes`. Typed string literals (`TIMESTAMP '...'`, `INT '...'`, etc.) are coerced at bind time via [`coerce_value`](../src/sql/types.rs). Positional parameters `$1`, `$2`, ... bind to 0-based `Param { index: n - 1 }` with `inferred_type() == None` (resolved dynamically at runtime).
+Numeric literals in [`bind_literal_value_hir`](../crates/fdb-query/src/sql/binder/expr.rs) are typed by trying `i64::parse`, then `u64::parse`, then `f64::parse`. Hex literals (`X'...'`) decode to `Value::VarBytes`. Typed string literals (`TIMESTAMP '...'`, `INT '...'`, etc.) are coerced at bind time via [`coerce_value`](../crates/fdb-query/src/sql/types.rs). Positional parameters `$1`, `$2`, ... bind to 0-based `Param { index: n - 1 }` with `inferred_type() == None` (resolved dynamically at runtime).
 
 ### Numeric Promotion (`promote_numeric_type`)
 
-Arithmetic (`+`, `-`, `*`, `/`, `%`) and set-operation/VALUES type unification promote pairs of numeric types via [`promote_numeric_type`](../src/sql/types.rs):
+Arithmetic (`+`, `-`, `*`, `/`, `%`) and set-operation/VALUES type unification promote pairs of numeric types via [`promote_numeric_type`](../crates/fdb-query/src/sql/types.rs):
 
 | Left \ Right | `Int32` | `Int64` | `UInt64` | `Float32` | `Float64` |
 | :--- | :--- | :--- | :--- | :--- | :--- |
@@ -135,11 +135,11 @@ Note two key properties:
 1. Mixing `UInt64` with signed integers (`Int32` or `Int64`) promotes to `Int64` (checked at runtime via `coerce_value`; values `> i64::MAX` raise `Error::SqlExec`).
 2. Mixing any integer type with `Float32` promotes to `Float64`, preserving integer precision better than `Float32`.
 
-Integer arithmetic (`eval_arith_scalar`, `eval_unary_scalar`, `eval_abs_scalar` in [`expr.rs`](../src/sql/expr.rs)) uses checked operations and raises `Error::SqlExec` on overflow or division/modulo by zero (floating-point division/modulo by `0.0` also raises `Error::SqlExec`).
+Integer arithmetic (`eval_arith_scalar`, `eval_unary_scalar`, `eval_abs_scalar` in [`expr.rs`](../crates/fdb-query/src/sql/expr.rs)) uses checked operations and raises `Error::SqlExec` on overflow or division/modulo by zero (floating-point division/modulo by `0.0` also raises `Error::SqlExec`).
 
 ### Exact Cross-Type Numeric Comparisons (`SqlNumber`) and Total Float Order
 
-Scalar comparisons ([`sql_compare`](../src/sql/expr.rs)) and hash joins share [`SqlNumber`](../src/sql/types.rs) so cross-type numeric comparisons (`Int64` vs `UInt64`, `Int64` vs `Float64`, `Float32` vs `Float64`) are exact and agree with hashing:
+Scalar comparisons ([`sql_compare`](../crates/fdb-query/src/sql/expr.rs)) and hash joins share [`SqlNumber`](../crates/fdb-query/src/sql/types.rs) so cross-type numeric comparisons (`Int64` vs `UInt64`, `Int64` vs `Float64`, `Float32` vs `Float64`) are exact and agree with hashing:
 
 - Every `Int32`, `Int64`, and `UInt64` maps to `SqlNumber::Integer(i128)`.
 - A finite `Float32` or `Float64` in `[i64::MIN as f64, 2^64)` with zero fractional part and bit pattern `!= -0.0` also maps to `SqlNumber::Integer(n as i128)` so integral floats compare equal and hash identically to the corresponding integer.
@@ -150,7 +150,7 @@ Scalar comparisons ([`sql_compare`](../src/sql/expr.rs)) and hash joins share [`
 
 ### Boundary Pivoting for Pushdown and Point Lookups
 
-When pushing a typed comparison `col <op> const` into `ColumnPredicate` ([`try_to_column_predicate`](../src/sql/expr.rs)) or evaluating a `_row_id` point/range bound ([`eval_row_id`](../src/sql/executor.rs)), the constant may have a different numeric type from the column (for example, `i32_col < 10.5` or `u64_col = -5`). [`numeric_comparison_pivot`](../src/sql/types.rs) (and [`row_id_comparison_pivot`](../src/sql/types.rs) for `_row_id`) clamps/truncates the constant to an adjacent representable boundary `pivot` of the target type and returns `(pivot, pivot.cmp(original))`:
+When pushing a typed comparison `col <op> const` into `ColumnPredicate` ([`try_to_column_predicate`](../crates/fdb-query/src/sql/expr.rs)) or evaluating a `_row_id` point/range bound ([`eval_row_id`](../src/sql/executor.rs)), the constant may have a different numeric type from the column (for example, `i32_col < 10.5` or `u64_col = -5`). [`numeric_comparison_pivot`](../crates/fdb-query/src/sql/types.rs) (and [`row_id_comparison_pivot`](../crates/fdb-query/src/sql/types.rs) for `_row_id`) clamps/truncates the constant to an adjacent representable boundary `pivot` of the target type and returns `(pivot, pivot.cmp(original))`:
 
 - If `order == Ordering::Equal`, the original operator is kept verbatim.
 - If `order == Ordering::Less` (pivot rounded down, e.g., `10.5 -> 10` for `Int32`), `<` and `<=` both become `<= 10`, while `>` and `>=` both become `> 10`.
@@ -159,16 +159,16 @@ When pushing a typed comparison `col <op> const` into `ColumnPredicate` ([`try_t
 
 ### Runtime Coercions, Timestamps, Arrow Extraction, and 3-Valued Logic
 
-- **[`coerce_value`](../src/sql/types.rs):** Converts non-null values for `INSERT`, `UPDATE`, `CAST`, and `PointGet` output alignment. Narrowing integer casts and `float_to_integer` validate range strictly and return `Error::SqlExec` on overflow. `VarChar -> Bool` accepts `true`/`t`/`1`/`yes` and `false`/`f`/`0`/`no` (case-insensitive, trimmed). Any value casts to `VarChar` via [`format_value`](../src/sql/types.rs) (`VarBytes` validates UTF-8 when cast to `VarChar`, otherwise formats as `\x...`).
-- **Timestamps ([`parse_timestamp_micros`](../src/sql/types.rs), [`format_timestamp_micros`](../src/sql/types.rs)):** Pure-Rust proleptic Gregorian calendar math (Howard Hinnant's `days_from_civil` / `civil_from_days`) storing microseconds since Unix epoch (`i64`). Accepts raw microsecond integers or `YYYY-MM-DD[T| ]HH:MM[:SS][.ffffff][Z]`. Comparisons between `Timestamp` and `VarChar` parse the string on the fly in `sql_compare`.
-- **Arrow batch extraction ([`ColumnReader`](../src/sql/types.rs), [`append_record_batch_rows`](../src/sql/types.rs)):** Downcasts each Arrow array once per `RecordBatch` before looping over rows.
-- **3-valued evaluation ([`eval_expr`](../src/sql/expr.rs)):** Implements SQL 3-valued `AND`/`OR`/`NOT`, short-circuiting `FALSE AND ... -> FALSE` and `TRUE OR ... -> TRUE` iteratively over flattened chains without stack recursion. `IS [NOT] DISTINCT FROM` always returns a non-null `Bool`. `LIKE` / `ILIKE` delegates to the linear-time matcher in [`src/sql/expr/like.rs`](../src/sql/expr/like.rs) (`%`, `_`, `\` escape).
+- **[`coerce_value`](../crates/fdb-query/src/sql/types.rs):** Converts non-null values for `INSERT`, `UPDATE`, `CAST`, and `PointGet` output alignment. Narrowing integer casts and `float_to_integer` validate range strictly and return `Error::SqlExec` on overflow. `VarChar -> Bool` accepts `true`/`t`/`1`/`yes` and `false`/`f`/`0`/`no` (case-insensitive, trimmed). Any value casts to `VarChar` via [`format_value`](../crates/fdb-query/src/sql/types.rs) (`VarBytes` validates UTF-8 when cast to `VarChar`, otherwise formats as `\x...`).
+- **Timestamps ([`parse_timestamp_micros`](../crates/fdb-query/src/sql/types.rs), [`format_timestamp_micros`](../crates/fdb-query/src/sql/types.rs)):** Pure-Rust proleptic Gregorian calendar math (Howard Hinnant's `days_from_civil` / `civil_from_days`) storing microseconds since Unix epoch (`i64`). Accepts raw microsecond integers or `YYYY-MM-DD[T| ]HH:MM[:SS][.ffffff][Z]`. Comparisons between `Timestamp` and `VarChar` parse the string on the fly in `sql_compare`.
+- **Arrow batch extraction ([`ColumnReader`](../crates/fdb-query/src/sql/types.rs), [`append_record_batch_rows`](../crates/fdb-query/src/sql/types.rs)):** Downcasts each Arrow array once per `RecordBatch` before looping over rows.
+- **3-valued evaluation ([`eval_expr`](../crates/fdb-query/src/sql/expr.rs)):** Implements SQL 3-valued `AND`/`OR`/`NOT`, short-circuiting `FALSE AND ... -> FALSE` and `TRUE OR ... -> TRUE` iteratively over flattened chains without stack recursion. `IS [NOT] DISTINCT FROM` always returns a non-null `Bool`. `LIKE` / `ILIKE` delegates to the linear-time matcher in [`crates/fdb-query/src/sql/expr/like.rs`](../crates/fdb-query/src/sql/expr/like.rs) (`%`, `_`, `\` escape).
 
 ---
 
-## 4. Logical IR, HIR Lowering, and Validation (`src/sql/ir/`)
+## 4. Logical IR, HIR Lowering, and Validation (`crates/fdb-query/src/sql/ir/`)
 
-### `PlanGraph` Structure (`src/sql/ir/mod.rs`)
+### `PlanGraph` Structure (`crates/fdb-query/src/sql/ir/mod.rs`)
 
 A `PlanGraph` is an arena-allocated DAG:
 
@@ -208,9 +208,9 @@ pub struct PlanGraph {
 | Stateful | `TopK { input, order_by, limit, offset }` | Same as `input` | Represents `ORDER BY`, `LIMIT`, and/or `OFFSET` (any subset may be present). |
 | Transient | `Apply { outer, inner, kind, correlated_cols }` | `Semi`/`Anti`: `outer`; `Inner`/`Left`: `outer ++ inner`; `Single`/`Mark`: `outer ++ [out_col]` | Represents subqueries and `LATERAL` joins before Phase 1 decorrelation; forbidden after Phase 1. |
 
-### HIR to Logical IR Lowering (`src/sql/ir/lower.rs`)
+### HIR to Logical IR Lowering (`crates/fdb-query/src/sql/ir/lower.rs`)
 
-[`lower_query`](../src/sql/ir/lower.rs) converts a `BoundQuery` into a `PlanGraph`:
+[`lower_query`](../crates/fdb-query/src/sql/ir/lower.rs) converts a `BoundQuery` into a `PlanGraph`:
 
 1. **CTEs:** Each `BoundCte` is lowered once and registered in `cte_map: HashMap<CteId, (NodeId, Vec<ColId>)>`. Every `BoundSource::Cte` reference wraps the shared `NodeId` in a fresh renaming `RelNode::Project` minting new `ColId`s so every consumer preserves SSA single-definition uniqueness. `NOT MATERIALIZED` copies the CTE's plan for each further reference (`duplicate_subplan`). `MATERIALIZED` puts the node into `PlanGraph::materialized`, which counts as one more reference, so that rewrites treat it as shared and the planner spools it.
 2. **Set operations (`lower_set_expr`):** Inserts coercing `Project(Cast)` nodes (`coerce_branch`) if branch types differ from the unified schema, then lowers:
@@ -219,8 +219,8 @@ pub struct PlanGraph {
    - `EXCEPT` -> Z-set algebra `Distinct(UnionAll([Distinct(A), Negate(Distinct(B))]))`
    - `INTERSECT` -> `Project(Distinct(Join(Semi, A, B, eq_keys = all cols with null_safe = true)))`
    - `INTERSECT ALL` / `EXCEPT ALL` -> count each distinct row per branch in one `Aggregate`, then repeat it `LEAST(l, r)` or `l - r` times with a `generate_series` `TableFunc`
-3. **`SELECT` pipeline ([`lower/work.rs`](../src/sql/ir/lower/work.rs)):**
-   - `FROM` / `JOIN` (`lower_from`): Lowers base tables with all user columns plus `_row_id` (dead columns are pruned in Phase 2). Extracts immediate equi-join keys via [`try_extract_join_eq_key`](../src/sql/ir/lower.rs). Subqueries inside `INNER`/`CROSS JOIN ... ON` split pure conjuncts into `Join` and run subquery conjuncts on top via `lower_where_filter` + a trimming `Project`; subqueries inside `LEFT JOIN ... ON` rewrite `A LEFT JOIN B ON P(a, b)` into `Apply(Left, A, Filter(P'(a, b), B))` using [`shift_on_hir_for_left_apply`](../src/sql/ir/lower.rs).
+3. **`SELECT` pipeline ([`lower/work.rs`](../crates/fdb-query/src/sql/ir/lower/work.rs)):**
+   - `FROM` / `JOIN` (`lower_from`): Lowers base tables with all user columns plus `_row_id` (dead columns are pruned in Phase 2). Extracts immediate equi-join keys via [`try_extract_join_eq_key`](../crates/fdb-query/src/sql/ir/lower.rs). Subqueries inside `INNER`/`CROSS JOIN ... ON` split pure conjuncts into `Join` and run subquery conjuncts on top via `lower_where_filter` + a trimming `Project`; subqueries inside `LEFT JOIN ... ON` rewrite `A LEFT JOIN B ON P(a, b)` into `Apply(Left, A, Filter(P'(a, b), B))` using [`shift_on_hir_for_left_apply`](../crates/fdb-query/src/sql/ir/lower.rs).
    - `WHERE` / `HAVING` (`lower_where_filter`): Splits top-level `AND` conjuncts. Top-level `[NOT] EXISTS` becomes `Apply(Semi)` / `Apply(Anti)`. Top-level `lhs [NOT] IN (subq)` becomes `Apply(Semi)` / `Apply(Anti)` with a filter on `inner`: for `IN`, `lhs = rhs`; for `NOT IN`, null-aware `lhs = rhs OR lhs IS NULL OR rhs IS NULL` (omitting `IS NULL` disjuncts when the respective side is statically non-nullable). Subqueries inside arbitrary expressions (`OR`, `CASE`, `SELECT`, `ORDER BY`, aggregate args) are extracted by `lower_expr_with_subqueries` into `Apply(Single { out_col })` (scalar subquery) or `Apply(Mark { out_col, is_in, predicate })` (`EXISTS`/`IN` in expression position), replacing the subquery expression with `MirExpr::Col(out_col)`.
    - `GROUP BY` & `Aggregate` (`lower_group_by_and_agg`): Non-column `GROUP BY` expressions are computed in a pre-Aggregate `Project` so `Aggregate::group_by` contains only `ColId`s.
    - `Window` (`lower_select_expr_with_windows`): Deduplicates identical window calls and groups windows sharing `(partition_by, order_by)` into stacked `RelNode::Window` nodes.
@@ -284,9 +284,9 @@ The rows of [Z-sets](RUST_API.md#z-sets-of-a-user) are checked twice:
 - **While planning,** in [`ingest/view.rs`](../src/ingest/view.rs), before the first write and before anything tells whether a key is taken. For this, `resolve_view_chain` adds the right as the highest level of the chain of views.
 - **In `TxnState`,** which does not rely on the first check. While a call with policies runs, `insert`, `update`, `delete` and `replace` check each row before they change it. **A table without a policy is refused.** `OwnedTransaction::with_policies` removes them at the end, also after an error or a panic.
 
-### Structural and Semantic Validation (`src/sql/ir/validate.rs`)
+### Structural and Semantic Validation (`crates/fdb-query/src/sql/ir/validate.rs`)
 
-[`validate(graph, allow_apply)`](../src/sql/ir/validate.rs) enforces five invariants and runs after **every** individual optimizer sub-pass by default (`OptimizeConfig::validate_each_pass = true`):
+[`validate(graph, allow_apply)`](../crates/fdb-query/src/sql/ir/validate.rs) enforces five invariants and runs after **every** individual optimizer sub-pass by default (`OptimizeConfig::validate_each_pass = true`):
 
 1. **Acyclicity & bounds:** `graph.topological_order()` succeeds (no cycles, all `NodeId`s in bounds) and every `ColId` in every node schema and `graph.output_cols` is in bounds and produced by `graph.root`.
 2. **Lexical scope check (`validate_scope`):** Walks top-down, propagating enclosing `Apply::correlated_cols` into inner subtrees. Every `ColId` referenced in any expression must be in the node's child schema(s) or in `enclosing_corr`; for `Join`, `eq_keys[i].left` may reference only `left` (or `enclosing_corr`) and `eq_keys[i].right` only `right` (or `enclosing_corr`).
@@ -296,9 +296,9 @@ The rows of [Z-sets](RUST_API.md#z-sets-of-a-user) are checked twice:
 
 ---
 
-## 5. Stratified Optimizer (`src/sql/opt/`)
+## 5. Stratified Optimizer (`crates/fdb-query/src/sql/opt/`)
 
-[`opt::optimize`](../src/sql/opt/mod.rs) runs four strictly ordered phases over `PlanGraph` without re-entering earlier phases (except one post-reorder cleanup sweep after Phase 3). Behavior is controlled by `OptimizeConfig`:
+[`opt::optimize`](../crates/fdb-query/src/sql/opt/mod.rs) runs four strictly ordered phases over `PlanGraph` without re-entering earlier phases (except one post-reorder cleanup sweep after Phase 3). Behavior is controlled by `OptimizeConfig`:
 
 | `OptimizeConfig` Field | Default | Effect |
 | :--- | :--- | :--- |
@@ -308,7 +308,7 @@ The rows of [Z-sets](RUST_API.md#z-sets-of-a-user) are checked twice:
 | `enable_access_paths` | `true` | Enables Phase 4 `_row_id` bound and secondary-index hint extraction. |
 | `validate_each_pass` | `true` | Calls `ir::validate::validate` before Phase 1 and after every pass that mutates the graph. |
 
-For differential equivalence tests, [`opt::decorrelate_only`](../src/sql/opt/mod.rs) (exposed internally via `SqlSession::prepare_unoptimized`) runs only Phase 1 decorrelation and skips rewrites, join ordering, and access-path extraction.
+For differential equivalence tests, [`opt::decorrelate_only`](../crates/fdb-query/src/sql/opt/mod.rs) (exposed internally via `SqlSession::prepare_unoptimized`) runs only Phase 1 decorrelation and skips rewrites, join ordering, and access-path extraction.
 
 ```mermaid
 flowchart LR
@@ -320,19 +320,19 @@ flowchart LR
     P4 --> OUT["Optimized PlanGraph\n(zero Apply nodes)"]
 ```
 
-### 5.1 Subquery Decorrelation (`src/sql/opt/decorrelate.rs`)
+### 5.1 Subquery Decorrelation (`crates/fdb-query/src/sql/opt/decorrelate.rs`)
 
-[`decorrelate`](../src/sql/opt/decorrelate.rs) collects all `RelNode::Apply` nodes in bottom-up topological order so nested subqueries are unnested inside-out. Each `Apply(outer, inner, kind, correlated_cols)` is eliminated by [`unnest_apply`](../src/sql/opt/decorrelate.rs) through a three-tier strategy:
+[`decorrelate`](../crates/fdb-query/src/sql/opt/decorrelate.rs) collects all `RelNode::Apply` nodes in bottom-up topological order so nested subqueries are unnested inside-out. Each `Apply(outer, inner, kind, correlated_cols)` is eliminated by [`unnest_apply`](../crates/fdb-query/src/sql/opt/decorrelate.rs) through a three-tier strategy:
 
 1. **Case 1 — Uncorrelated `Apply` (`correlated_cols.is_empty()`):** Replaced directly with a `RelNode::Join` of matching kind (`Inner`/`Cross`, `Semi`, `Anti`, `Left`, `Single` with a renaming `Project` for `out_col`, or `Mark`), requiring zero domain deduplication. For `Mark { is_in: false }` (`EXISTS`), predicates are split into `eq_keys`/`residual`; for `Mark { is_in: true }` (`IN`), the predicate stays in `residual` so 3-valued `NULL` semantics are preserved.
-2. **Case 2 — Direct fast-path unnesting ([`try_direct_fast_unnest`](../src/sql/opt/decorrelate.rs)):** Avoids materializing a deduplicated domain `Distinct` when `inner` has a simple shape over an uncorrelated base subtree:
+2. **Case 2 — Direct fast-path unnesting ([`try_direct_fast_unnest`](../crates/fdb-query/src/sql/opt/decorrelate.rs)):** Avoids materializing a deduplicated domain `Distinct` when `inner` has a simple shape over an uncorrelated base subtree:
    - `ApplyKind::Inner` where `inner` is a bare `RelNode::TableFunc { input: None, .. }` -> rewrites directly to streaming `RelNode::TableFunc { input: Some(outer), .. }` with zero join or domain deduplication; when `inner` is `Filter(P, base)` over an uncorrelated `base`, rewrites directly to `Join(Inner, outer, base)` with `P` split into `eq_keys`/`residual`.
    - `ApplyKind::Semi`, `ApplyKind::Anti`, or `ApplyKind::Mark { is_in: false }` where `inner` is an optional top `Project` above one or more `Filter`s over a non-correlated base -> pulls all filter predicates straight into `Join { eq_keys, residual }`. Explicitly skipped for `Mark { is_in: true }` because excluding a `NULL`-filtered row from a subquery differs from `NULL` in an `IN` list.
    - `ApplyKind::Single { out_col }` where `inner` is `Filter(P, base)` or `Project([(c, expr)], Filter(P, base))` with no outer refs in `expr` or `base` -> rewrites directly to `Project(Join(Single, outer, Project(base ++ [out_col])))`.
-3. **Case 3 — General Neumann & Kemper unnesting ([`push_dependent_join`](../src/sql/opt/decorrelate.rs)):**
+3. **Case 3 — General Neumann & Kemper unnesting ([`push_dependent_join`](../crates/fdb-query/src/sql/opt/decorrelate.rs)):**
    - Constructs the deduplicated correlation domain `D = Distinct(Project(outer, correlated_cols))`.
    - Recursively pushes the dependent join `D ⋈ inner` down through `inner` while maintaining the output schema invariant `current_domain_cols ++ node_output_cols`.
-   - Uses `DependentJoinMemo` to memoize shared DAG nodes (such as a correlated CTE referenced multiple times), cloning memoized outputs through a single renaming `Project` via [`clone_domain_ref`](../src/sql/opt/decorrelate.rs) to keep SSA `ColId`s disjoint.
+   - Uses `DependentJoinMemo` to memoize shared DAG nodes (such as a correlated CTE referenced multiple times), cloning memoized outputs through a single renaming `Project` via [`clone_domain_ref`](../crates/fdb-query/src/sql/opt/decorrelate.rs) to keep SSA `ColId`s disjoint.
    - Rejoins `outer` to the unnested result using null-safe equality keys (`IS NOT DISTINCT FROM`) on `correlated_cols == cur_d_cols` so `NULL` correlation values match their domain group cleanly.
 
 #### Subquery Patterns Handled vs. Rejected
@@ -351,13 +351,13 @@ flowchart LR
 | Recursive CTE that reads the outer row | Handled (Case 3) | Copies the `RecursiveGroup` with `D` in front of the columns of every anchor, step and self-reference, and of the `USING KEY` key columns. All outer rows then share one recursion. A keyed step that can return rows for an empty frontier is semi-joined to the frontier's `D`, so that each outer row stops on its own. |
 | `LATERAL` derived tables & table functions (`INNER`, `CROSS`, `LEFT`, comma joins) | Handled (Case 1 / 2 / 3) | Lowers to `ApplyKind::Inner` or `ApplyKind::Left`. Bare lateral `TableFunc` streams directly as `TableFunc { input: Some(outer) }`; general lateral subqueries (including `ORDER BY ... LIMIT k` and `TableFunc` inside subqueries) decorrelate through `push_dependent_join`. `RIGHT`/`FULL`/`ASOF JOIN LATERAL` are rejected at bind time. |
 | `ARRAY(SELECT ...)` subqueries (correlated or uncorrelated) | Handled via binder lowering | Rewrites in `wrap_array_subquery_hir` to `COALESCE((SELECT ARRAY_AGG(col [ORDER BY ...]) FROM subq), ARRAY[]::T[])`, then unnested as a normal scalar subquery. |
-| Subqueries in `VALUES`, `GROUP BY`, `LIMIT`/`OFFSET`, DML scalar targets, or set-op `ORDER BY` | Rejected at bind time | Disallowed by `ExprFlags::VALUES` / `ExprFlags::SCALAR_ONLY` / `bind_expr_no_scope` ([`expr.rs`](../src/sql/binder/expr.rs)). |
-| Scalar or `IN (SELECT ...)` subqueries whose column count does not match the left side | Rejected at bind time | One column for a scalar, `n` for a row of `n` values ([`expr.rs`](../src/sql/binder/expr.rs)). |
-| Correlated reference inside a node with no pushdown rule (e.g., `Scan` carrying an outer ref directly, `ViewScan`, `Empty`, or residual `Apply`) | Rejected in decorrelator | `Error::SqlPlan("cannot decorrelate subquery containing ...")` ([`decorrelate.rs`](../src/sql/opt/decorrelate.rs)). Under normal lowering, `Scan` filters start in a parent `Filter` node so this catch-all is defensive. |
+| Subqueries in `VALUES`, `GROUP BY`, `LIMIT`/`OFFSET`, DML scalar targets, or set-op `ORDER BY` | Rejected at bind time | Disallowed by `ExprFlags::VALUES` / `ExprFlags::SCALAR_ONLY` / `bind_expr_no_scope` ([`expr.rs`](../crates/fdb-query/src/sql/binder/expr.rs)). |
+| Scalar or `IN (SELECT ...)` subqueries whose column count does not match the left side | Rejected at bind time | One column for a scalar, `n` for a row of `n` values ([`expr.rs`](../crates/fdb-query/src/sql/binder/expr.rs)). |
+| Correlated reference inside a node with no pushdown rule (e.g., `Scan` carrying an outer ref directly, `ViewScan`, `Empty`, or residual `Apply`) | Rejected in decorrelator | `Error::SqlPlan("cannot decorrelate subquery containing ...")` ([`decorrelate.rs`](../crates/fdb-query/src/sql/opt/decorrelate.rs)). Under normal lowering, `Scan` filters start in a parent `Filter` node so this catch-all is defensive. |
 
 ---
 
-### 5.2 Fixed-Point Logical Rewrites (`src/sql/opt/rewrite.rs`)
+### 5.2 Fixed-Point Logical Rewrites (`crates/fdb-query/src/sql/opt/rewrite.rs`)
 
 Phase 2 iterates up to `max_rewrite_rounds` (default `16`) until a full pass makes zero changes. Each round executes four sub-passes in order:
 
@@ -385,13 +385,13 @@ Phase 2 iterates up to `max_rewrite_rounds` (default `16`) until a full pass mak
 | 2b | `Filter` into `Scan` | `Filter(Scan)` | Merges CNF conjuncts into `Scan::pushed_filters` (deduplicated, after the existing ones), removes `Filter`. | `ref_count(Scan) == 1`. |
 | 2b | `Filter` fusion | `Filter(Filter(x))` | Single `Filter(x)` with deduplicated union of predicates. | `ref_count(inner Filter) == 1`. |
 | 2b | `Filter` through `Project` | `Filter(Project(x))` | Substitutes output `ColId`s with projected `MirExpr`s and pushes into `Project(Filter(x))`; keeps non-substitutable predicates above. | `ref_count(Project) == 1` and every referenced `ColId` maps to an `is_cheap_substitutable` expr (`Col`, `Literal`, or `Param`). |
-| 2b | Outer-join weakening (`LEFT`/`FULL` -> `LEFT`/`INNER`) | `Filter(Join(Left \| Full, L, R))` | Rewrites `Left` -> `Inner` when any conjunct rejects `NULL` right columns; rewrites `Full` -> `Inner` when both sides reject `NULL`, `Full` -> `Left(L, R)` when left rejects `NULL`, or `Full` -> `Project(L.*, R.*)(Left(R, L))` when right rejects `NULL`. | `ref_count(Join) == 1`; [`is_null_rejecting`](../src/sql/opt/rewrite.rs) handles `GREATEST`/`LEAST` conservatively (rejecting `NULL` only when *every* argument rejects `NULL`). |
+| 2b | Outer-join weakening (`LEFT`/`FULL` -> `LEFT`/`INNER`) | `Filter(Join(Left \| Full, L, R))` | Rewrites `Left` -> `Inner` when any conjunct rejects `NULL` right columns; rewrites `Full` -> `Inner` when both sides reject `NULL`, `Full` -> `Left(L, R)` when left rejects `NULL`, or `Full` -> `Project(L.*, R.*)(Left(R, L))` when right rejects `NULL`. | `ref_count(Join) == 1`; [`is_null_rejecting`](../crates/fdb-query/src/sql/opt/rewrite.rs) handles `GREATEST`/`LEAST` conservatively (rejecting `NULL` only when *every* argument rejects `NULL`). |
 | 2b | `Filter` through `Join` | `Filter(Join(L, R))` | On `Inner`/`Cross`: pushes left-only to `L`, right-only to `R`, cross-side equalities to `eq_keys`, other cross-side to `residual`, column-free kept above. On `Left`/`Semi`/`Anti`/`Single`/`Mark`: pushes left-only to `L`, keeps all others above. On `Full`: keeps all non-converting predicates above. | `ref_count(Join) == 1`. |
 | 2b | `Filter` through `Distinct` / `Negate` | `Filter(Distinct(x))` or `Filter(Negate(x))` | `Distinct(Filter(x))` / `Negate(Filter(x))` | `ref_count(child) == 1`. |
 | 2b | `Filter` (`HAVING`) through `Aggregate` | `Filter(Aggregate(x))` | Pushes conjuncts referencing only `group_by` columns into `Aggregate(Filter(x))`; keeps aggregate-referencing or column-free predicates above. | `ref_count(Aggregate) == 1` AND `!group_by.is_empty()` (never pushes past ungrouped aggregates because empty input still emits 1 row). |
 | 2b | `Filter` through `Window` | `Filter(Window(x))` | Pushes conjuncts referencing only plain-column `partition_by` `ColId`s below `Window`. | `ref_count(Window) == 1` and `!part_cols.is_empty()`. |
 | 2b | `Filter` through `UnionAll` | `Filter(UnionAll([b_0, ...]))` | Remaps `output_cols -> branch_cols` and pushes `Filter` into every branch. | `ref_count(UnionAll) == 1`. |
-| 2b | `Filter` into `Boundary` | `Filter(Boundary(x))` | Pushes conjuncts that cannot fail into `Boundary(Filter(x))`, keeps the others above. | `ref_count(Boundary) == 1` and [`is_infallible_pred`](../src/sql/opt/rewrite.rs). |
+| 2b | `Filter` into `Boundary` | `Filter(Boundary(x))` | Pushes conjuncts that cannot fail into `Boundary(Filter(x))`, keeps the others above. | `ref_count(Boundary) == 1` and [`is_infallible_pred`](../crates/fdb-query/src/sql/opt/rewrite.rs). |
 | **2c. `prune_columns`** | Top-down dead-column elimination | Every `RelNode` in reverse topological order | Unions live `ColId`s from all parents (handling shared DAG nodes safely); retains only live columns on `Scan` (plus cols used by `pushed_filters` and `row_id_range`), `ViewScan`, `Project`, `Aggregate::aggs`, `Window::funcs`, `Values`, `Empty`, and `UnionAll` (inserting alignment `Project`s on branches whose post-pruning schema differs). Drops any `Window` whose `funcs` becomes empty. | `Distinct` and `Negate` mark all input columns live; `Aggregate` keeps all `group_by` keys live; `Apply` keeps full `outer` and `inner` schemas live. |
 | **2d. `eliminate_redundant`** | Empty-predicate `Filter` removal | `Filter { predicates: [] }` | Replaced by `input`. | Always. |
 | 2d | Constant-false / `Empty` propagation | `Filter` (with `FALSE`/`NULL` or `Empty` input), `Scan` (with `FALSE`/`NULL` in `pushed_filters`), `Project(Empty)`, `Distinct(Empty or Negate or Project(Negate))`, `Negate(Empty)`, `Window(Empty)`, grouped `Aggregate(Empty)`, `Join` with empty annihilating side (`Inner`/`Cross`/`Semi` if either empty; `Left`/`Anti`/`Single`/`Mark` if left empty; `Full` becomes `Project(L, NULLs)` if right empty or `Project(NULLs, R)` if left empty), `UnionAll` with all empty inputs | Replaced by `RelNode::Empty { cols }` (or null-padded `Project` for one-sided empty `Full`). On `Anti` join with empty right, replaced by `left`. On `UnionAll`, drops empty branches (if 1 remains, becomes a renaming `Project`). | Never turns ungrouped `Aggregate(Empty)` into `Empty` (preserves 1-row `COUNT(*) = 0` semantics). |
@@ -404,9 +404,9 @@ Phase 2 iterates up to `max_rewrite_rounds` (default `16`) until a full pass mak
 
 ---
 
-### 5.3 Statistics, Cardinality, and Unique-Key Propagation (`src/sql/opt/stats.rs`)
+### 5.3 Statistics, Cardinality, and Unique-Key Propagation (`crates/fdb-query/src/sql/opt/stats.rs`)
 
-[`compute_meta`](../src/sql/opt/stats.rs) computes `PlanMeta` (`output_schema`, `ref_counts`, `unique_keys`, `stats`, and `dbsp_compat`) in a single bottom-up topological pass over `PlanGraph`.
+[`compute_meta`](../crates/fdb-query/src/sql/opt/stats.rs) computes `PlanMeta` (`output_schema`, `ref_counts`, `unique_keys`, `stats`, and `dbsp_compat`) in a single bottom-up topological pass over `PlanGraph`.
 
 #### Base Table Row Estimates (`TableStatsProvider`)
 
@@ -420,7 +420,7 @@ Phase 2 iterates up to `max_rewrite_rounds` (default `16`) until a full pass mak
 
 #### Column Statistics (ENG-6)
 
-`TableStats::col_stats` holds one `ColumnStats { ndv, max_freq, null_frac }` per column. `SessionCatalog::column_stats` ([`sql/stats.rs`](../src/sql/stats.rs)) reads every live row of up to `STATS_SAMPLE_LEAVES = 8` PAX leaves, one at the start of each of 8 evenly spread morsels (`btree::sample_table_rows`, under the checkpoint gate and the SMO read lock). [`column_stats_from_sample`](../src/sql/opt/stats.rs) compares values by their canonical join-key encoding, so `3` and `3.0` are one value. When the sample covers the table, the counts are exact. Otherwise NDV uses the GEE estimator, `sqrt(N/n)·f1 + Σ_{j≥2} f_j` (values seen once scale up; repeated values do not), and `max_freq` is the sample frequency of the most common value. A secondary index whose first key column is the column replaces a sampled NDV through `estimate_index_ndv` when the sample is partial. Results are cached in `Database` per table, keyed by schema version, SMO epoch and the estimated row count, so a split, merge, `ALTER TABLE` or growth past the estimate resamples. Temporary tables sample their session store. `CatalogStats` (no catalog) and `StaticStatsProvider` have no column statistics, and every formula below falls back to its heuristic.
+`TableStats::col_stats` holds one `ColumnStats { ndv, max_freq, null_frac }` per column. `SessionCatalog::column_stats` ([`sql/stats.rs`](../src/sql/stats.rs)) reads every live row of up to `STATS_SAMPLE_LEAVES = 8` PAX leaves, one at the start of each of 8 evenly spread morsels (`btree::sample_table_rows`, under the checkpoint gate and the SMO read lock). [`column_stats_from_sample`](../crates/fdb-query/src/sql/opt/stats.rs) compares values by their canonical join-key encoding, so `3` and `3.0` are one value. When the sample covers the table, the counts are exact. Otherwise NDV uses the GEE estimator, `sqrt(N/n)·f1 + Σ_{j≥2} f_j` (values seen once scale up; repeated values do not), and `max_freq` is the sample frequency of the most common value. A secondary index whose first key column is the column replaces a sampled NDV through `estimate_index_ndv` when the sample is partial. Results are cached in `Database` per table, keyed by schema version, SMO epoch and the estimated row count, so a split, merge, `ALTER TABLE` or growth past the estimate resamples. Temporary tables sample their session store. `CatalogStats` (no catalog) and `StaticStatsProvider` have no column statistics, and every formula below falls back to its heuristic.
 
 `compute_meta` propagates a `ColumnEstimate { ndv, max_freq, origin, recursive }` per `ColId` in `PlanMeta::col_stats`:
 
@@ -433,13 +433,13 @@ Phase 2 iterates up to `max_rewrite_rounds` (default `16`) until a full pass mak
 
 #### Recursive Cardinality
 
-[`recursive_member_estimate`](../src/sql/opt/stats.rs) estimates each member of a recursive group. Each self-reference counts as `SELF_REF_EST_ROWS = 100` rows, so the step's fanout is its estimate divided by 100. The member then produces `anchor · Σ_{i=0..8} fanout^i` rows over `RECURSION_ESTIMATE_DEPTH = 8` rounds. That is capped by its domain: the product of its columns' domains for `UNION` and of its key columns' domains for `USING KEY`. A column's domain is the sum of the NDVs feeding it from anchors and steps. A value read back from the recursion adds nothing, and a computed column (such as `depth + 1`) is unbounded. A reachability query `r(v)` over edges with `NDV(dst) = 200` is therefore estimated at most 201 rows (the anchor value plus the destinations), and a `UNION ALL` walk with a depth column follows the fanout. A member whose group has no anchor rows estimates 0. `RecursiveOutput` copies the member's estimate, with each column's NDV set to its domain.
+[`recursive_member_estimate`](../crates/fdb-query/src/sql/opt/stats.rs) estimates each member of a recursive group. Each self-reference counts as `SELF_REF_EST_ROWS = 100` rows, so the step's fanout is its estimate divided by 100. The member then produces `anchor · Σ_{i=0..8} fanout^i` rows over `RECURSION_ESTIMATE_DEPTH = 8` rounds. That is capped by its domain: the product of its columns' domains for `UNION` and of its key columns' domains for `USING KEY`. A column's domain is the sum of the NDVs feeding it from anchors and steps. A value read back from the recursion adds nothing, and a computed column (such as `depth + 1`) is unbounded. A reachability query `r(v)` over edges with `NDV(dst) = 200` is therefore estimated at most 201 rows (the anchor value plus the destinations), and a `UNION ALL` walk with a depth column follows the fanout. A member whose group has no anchor rows estimates 0. `RecursiveOutput` copies the member's estimate, with each column's NDV set to its domain.
 
 #### Selectivity and Cardinality Formulas
 
 Filter selectivity uses deterministic heuristics; joins, groups and distinct use column statistics when both sides have them:
 
-| Expression / Operator | Formula (`src/sql/opt/stats.rs`) |
+| Expression / Operator | Formula (`crates/fdb-query/src/sql/opt/stats.rs`) |
 | :--- | :--- |
 | Empty predicate list / `Literal(true)` | `1.0` |
 | `Literal(false)` or `Literal(Null)` | `0.0` (short-circuits entire conjunct list) |
@@ -451,7 +451,7 @@ Filter selectivity uses deterministic heuristics; joins, groups and distinct use
 | `A OR B` | `clamp(s1 + s2 - s1 * s2, 0.0, 1.0)` |
 | Any other predicate (`!=`, `LIKE`, `NOT IN`, etc.) | `0.5` |
 | Full unique-key equality override | If every `ColId` of any `unique_key` is equality-constrained against column-free expressions: `min(1.0 / max(base_rows, 1.0), sel)`. Otherwise clamped to `[1.0 / max(base_rows, 1000.0), 1.0]`. |
-| `Join` (inner base, [`estimate_join_rows`](../src/sql/opt/stats.rs)) | `0.0` if either side is `0.0`; else if `eq_keys == 0`: `l_rows * r_rows`; else if both keys unique: `min(l_rows, r_rows)`; else if right unique: `l_rows`; else if left unique: `r_rows`; else non-unique many-to-many: with statistics for the first key pair (ENG-6), `max(l_rows * r_rows / max(ndv_l, ndv_r), heavy)`, where `heavy = f_l * l_rows * f_r * r_rows` when both keys share an origin column (a self-join on a skewed column) and `0` otherwise; without them, `l_rows * r_rows / max(l_rows, r_rows)^0.75`. Either is multiplied by `0.5^(eq_keys - 1)` and clamped to `[1.0, l_rows * r_rows]`. The result is multiplied by `estimate_filter_selectivity(residual)` and floored at `1.0`. Join ordering (DPccp and greedy) passes the same key statistics. |
+| `Join` (inner base, [`estimate_join_rows`](../crates/fdb-query/src/sql/opt/stats.rs)) | `0.0` if either side is `0.0`; else if `eq_keys == 0`: `l_rows * r_rows`; else if both keys unique: `min(l_rows, r_rows)`; else if right unique: `l_rows`; else if left unique: `r_rows`; else non-unique many-to-many: with statistics for the first key pair (ENG-6), `max(l_rows * r_rows / max(ndv_l, ndv_r), heavy)`, where `heavy = f_l * l_rows * f_r * r_rows` when both keys share an origin column (a self-join on a skewed column) and `0` otherwise; without them, `l_rows * r_rows / max(l_rows, r_rows)^0.75`. Either is multiplied by `0.5^(eq_keys - 1)` and clamped to `[1.0, l_rows * r_rows]`. The result is multiplied by `estimate_filter_selectivity(residual)` and floored at `1.0`. Join ordering (DPccp and greedy) passes the same key statistics. |
 | `Join` outer/semi/anti/single/mark | `Left`: `max(inner_est, l_rows)`; `Full`: `max(inner_est, l_rows + r_rows)`; `Semi`/`Anti`: `max(0.5 * l_rows, 1.0)` (or `0.0` if `l_rows == 0.0`); `Single`/`Mark`: `l_rows`. |
 | `Aggregate` | Ungrouped: `1.0`. Grouped on a superset of an input unique key: `in_rows`. With statistics for every grouping column: `min(Π ndv, in_rows)`. Otherwise: `max(0.2 * in_rows, 1.0)` (or `0.0` if `in_rows == 0.0`). |
 | `Distinct` | If input has any unique key: `in_rows`. With statistics for every column: `min(Π ndv, in_rows)`. Otherwise: `max(0.5 * in_rows, 1.0)` (or `0.0` if `in_rows == 0.0`). |
@@ -461,17 +461,17 @@ Filter selectivity uses deterministic heuristics; joins, groups and distinct use
 #### Unique Keys and Advisory `dbsp_compat`
 
 - **`unique_keys`:** Seeded on `Scan` from `_row_id`, any `PRIMARY KEY` index, and any `UNIQUE` index whose columns are all `NOT NULL` (when all key columns are present in `Scan::cols`). Preserved through `Filter`, `Negate`, `Window`, `TopK`, and `Project` (when all key columns are projected directly); propagated through `Join` (preserving left keys on `Semi`/`Anti`/`Single`/`Mark` or when right key is unique, right keys on `Inner` when left key is unique, or combining `left_pk ++ right_pk` otherwise); reset to `[group_by]` on `Aggregate` and augmented with full output schema on `Distinct`. Used by `eliminate_redundant` (dropping no-op `Distinct`), `estimate_filter_selectivity` (unique point lookup), `estimate_join_rows` (PK/FK cardinality), and `join_order.rs`.
-- **`PlanMeta::dbsp_compat`:** Classifies nodes as `Linear`, `Bilinear`, `Stateful`, or `BatchOnly(reason)` (noting that `_row_id` only marks a `Scan` `BatchOnly` if that `ColId` is actually consumed elsewhere in the plan). As documented on `DbspCompat` in [`ir/mod.rs`](../src/sql/ir/mod.rs), this metadata is currently **advisory with no consumer in `src/`**; actual materialized-view admissibility checks live on HIR in [`src/sql/views.rs`](../src/sql/views.rs).
+- **`PlanMeta::dbsp_compat`:** Classifies nodes as `Linear`, `Bilinear`, `Stateful`, or `BatchOnly(reason)` (noting that `_row_id` only marks a `Scan` `BatchOnly` if that `ColId` is actually consumed elsewhere in the plan). As documented on `DbspCompat` in [`ir/mod.rs`](../crates/fdb-query/src/sql/ir/mod.rs), this metadata is currently **advisory with no consumer in the code**; actual materialized-view admissibility checks live on HIR in [`src/sql/views.rs`](../src/sql/views.rs).
 
 ---
 
-### 5.4 Join Ordering and Build-Side Orientation (`src/sql/opt/join_order.rs`)
+### 5.4 Join Ordering and Build-Side Orientation (`crates/fdb-query/src/sql/opt/join_order.rs`)
 
-[`reorder_joins`](../src/sql/opt/join_order.rs) walks reachable nodes top-down to locate maximal connected subtrees of `JoinKind::Inner` and `JoinKind::Cross` nodes via `collect_inner_hypergraph`:
+[`reorder_joins`](../crates/fdb-query/src/sql/opt/join_order.rs) walks reachable nodes top-down to locate maximal connected subtrees of `JoinKind::Inner` and `JoinKind::Cross` nodes via `collect_inner_hypergraph`:
 
 - **Reordering barriers:** Non-inner/cross joins (`Left`, `Semi`, `Anti`, `Single`, `Mark`), non-join operators, and shared join nodes (`ref_count > 1`, unless the shared node is the hypergraph root itself) act as opaque leaves and are never reordered across.
-- **Exact DPccp (`n <= DPCCP_MAX_RELATIONS = 10`):** [`solve_dpccp`](../src/sql/opt/join_order.rs) builds leaf adjacency masks from predicates touching >= 2 leaves, partitions leaves into connected components, and enumerates connected subgraphs (`enumerate_csg`) and their connected complements (`enumerate_cmp`) over `u32` bitmasks in increasing subset size. Disconnected components (if any) are merged greedily at the end by lowest `est_rows`.
-- **Greedy fallback (`n > 10`):** [`solve_greedy`](../src/sql/opt/join_order.rs) repeatedly merges the pair of active subtrees minimizing `combine_dp_entries(...).cost`. Predicate bitmasks (`IndexedPred::mask`) are `u64`, so leaves at index `>= 64` receive mask `0` during greedy cost scoring (though `materialize_join_tree` still attaches all predicates accurately by `ColId` sets).
+- **Exact DPccp (`n <= DPCCP_MAX_RELATIONS = 10`):** [`solve_dpccp`](../crates/fdb-query/src/sql/opt/join_order.rs) builds leaf adjacency masks from predicates touching >= 2 leaves, partitions leaves into connected components, and enumerates connected subgraphs (`enumerate_csg`) and their connected complements (`enumerate_cmp`) over `u32` bitmasks in increasing subset size. Disconnected components (if any) are merged greedily at the end by lowest `est_rows`.
+- **Greedy fallback (`n > 10`):** [`solve_greedy`](../crates/fdb-query/src/sql/opt/join_order.rs) repeatedly merges the pair of active subtrees minimizing `combine_dp_entries(...).cost`. Predicate bitmasks (`IndexedPred::mask`) are `u64`, so leaves at index `>= 64` receive mask `0` during greedy cost scoring (though `materialize_join_tree` still attaches all predicates accurately by `ColId` sets).
 - **Build-side orientation & cost model (`combine_dp_entries`):** For every candidate join `(e1, e2)`, the optimizer orients the **smaller estimated input on the right** (the `HashJoinBuild` side): if `e1.est_rows >= e2.est_rows`, `left = e1, right = e2`, else swapped. The step cost is:
   ```text
   step_cost  = 2.0 * right.est_rows + 1.0 * left.est_rows + est_rows + cross_penalty
@@ -482,24 +482,24 @@ Filter selectivity uses deterministic heuristics; joins, groups and distinct use
 
 #### Phase 3c · Cyclic inner joins
 
-After binary ordering, [`select_multiway_joins`](../src/sql/opt/wcoj.rs) collects the maximal inner-join trees again. It groups ordinary column equalities into variables, then repeatedly removes variables held by only one input and inputs whose variable sets are contained in another input. This GYO reduction leaves the cyclic core. For example, `R(a,b), S(b,c), T(a,c)` survives intact, while an attached `U(c,d)` drops out. Eligible cores have 3–12 distinct inputs and 2–16 shared variables. Recursive inputs stay outside the rewrite.
+After binary ordering, [`select_multiway_joins`](../crates/fdb-query/src/sql/opt/wcoj.rs) collects the maximal inner-join trees again. It groups ordinary column equalities into variables, then repeatedly removes variables held by only one input and inputs whose variable sets are contained in another input. This GYO reduction leaves the cyclic core. For example, `R(a,b), S(b,c), T(a,c)` survives intact, while an attached `U(c,d)` drops out. Eligible cores have 3–12 distinct inputs and 2–16 shared variables. Recursive inputs stay outside the rewrite.
 
 With `multiway_join = auto` the two candidate costs both include the sum of input sizes. The multiway cost adds an Atserias–Grohe–Marx (AGM) bound, taking the best integral edge cover or a uniform fractional cover of weight `1/k`, where every variable occurs in at least `k` inputs. For a triangle with `N` rows per input the fractional cover gives `N^1.5`. The binary cost adds bounds for non-final joins in the selected binary tree. The degree estimate uses the key's maximum frequency times the input size and falls back to the full input size when statistics are missing. Only a strictly lower multiway cost triggers the rewrite. The `on` and `off` modes bypass the cost decision.
 
-The optimizer greedily chooses the smallest prefix bound, breaking ties by variable coverage and then by applicable predicates. Comparisons such as `a < b` within one ordered integer domain become `var_predicates`. Other core conditions remain residual filters. The optimizer orders any remaining inputs around the new `RelNode::MultiwayJoin` and prunes columns again. Physical lowering reuses spools across pure column renames and feeds their IDs to [`MultiwayJoinSource`](../src/exec/pipeline/multiway_join.rs).
+The optimizer greedily chooses the smallest prefix bound, breaking ties by variable coverage and then by applicable predicates. Comparisons such as `a < b` within one ordered integer domain become `var_predicates`. Other core conditions remain residual filters. The optimizer orders any remaining inputs around the new `RelNode::MultiwayJoin` and prunes columns again. Physical lowering reuses spools across pure column renames and feeds their IDs to [`MultiwayJoinSource`](../crates/fdb-query/src/exec/pipeline/multiway_join.rs).
 
 ---
 
-### 5.5 Access Path Selection (`src/sql/opt/access_path.rs`)
+### 5.5 Access Path Selection (`crates/fdb-query/src/sql/opt/access_path.rs`)
 
-Phase 4 ([`extract_access_paths`](../src/sql/opt/access_path.rs)) inspects each `RelNode::Scan`'s `pushed_filters` and populates two optional hint fields without removing any conjunct from `pushed_filters` (so `pushed_filters` remains the authoritative predicate list for residual filtering and MVCC recheck):
+Phase 4 ([`extract_access_paths`](../crates/fdb-query/src/sql/opt/access_path.rs)) inspects each `RelNode::Scan`'s `pushed_filters` and populates two optional hint fields without removing any conjunct from `pushed_filters` (so `pushed_filters` remains the authoritative predicate list for residual filtering and MVCC recheck):
 
 1. **`_row_id` range bounds (`row_id_range: Option<Box<MirRowIdBounds>>`):** If `_row_id` is in `Scan::cols`, scans `pushed_filters` for `_row_id <op> <no-col-expr>` (or flipped `<no-col-expr> <op> _row_id`) for `=`, `>=`, `>`, `<=`, `<` (`=` sets both inclusive lower and inclusive upper bounds).
 2. **Exact `_row_id` suppression:** If `has_exact_row_id_lookup` finds `_row_id = <no-col-expr>`, secondary index selection is skipped (`index_hint = None`) so the clustered B+ tree lookup or `PointGet` fast path wins.
 3. **Secondary index selection (`choose_best_index_path`):**
-   - Collects column-free equality (`=`) and range (`>=`, `>`, `<=`, `<`, non-negated `BETWEEN`) predicates on scanned user columns whose inferred expression type passes [`mir_expr_compatible_with_index_col`](../src/sql/opt/access_path.rs) (untyped parameter, identical type, any numeric-to-numeric pair, or `VarChar` against `Timestamp`). `IS NULL` is deliberately excluded because `IndexScan` uses non-null SQL equality semantics.
+   - Collects column-free equality (`=`) and range (`>=`, `>`, `<=`, `<`, non-negated `BETWEEN`) predicates on scanned user columns whose inferred expression type passes [`mir_expr_compatible_with_index_col`](../crates/fdb-query/src/sql/opt/access_path.rs) (untyped parameter, identical type, any numeric-to-numeric pair, or `VarChar` against `Timestamp`). `IS NULL` is deliberately excluded because `IndexScan` uses non-null SQL equality semantics.
    - For each `IndexDef` on the table, matches the longest contiguous leading equality prefix (`eq_prefix`) across `idx.column_indices`, and if another key column follows, attaches any `range_lower` / `range_upper` on that next column.
-   - **Cost model (`AccessCost`):** [`pick_index`](../src/sql/opt/access_path.rs) estimates the entries each candidate would visit and takes the cheapest index, then compares it with a PAX scan (see below).
+   - **Cost model (`AccessCost`):** [`pick_index`](../crates/fdb-query/src/sql/opt/access_path.rs) estimates the entries each candidate would visit and takes the cheapest index, then compares it with a PAX scan (see below).
    - **Fixed ranking (`ScanScore`):** Breaks cost ties, and decides alone when any candidate has no estimate. Indexes compare lexicographically by the 7-tuple (higher wins):
      1. `exact_unique` (`u8`: `1` if `idx.unique && eq_prefix.len() == idx.column_indices.len()`)
      2. `eq_prefix.len()` (`usize`: longer equality prefix preferred)
@@ -524,11 +524,11 @@ Without statistics the best-ranked index is used and no cost is printed, so plan
 
 ---
 
-## 6. Target Lowering, OLTP Fast Paths, and `PipelinePlan` Construction (`src/sql/planner.rs`, `src/sql/statement_plan.rs`)
+## 6. Target Lowering, OLTP Fast Paths, and `PipelinePlan` Construction (`crates/fdb-query/src/sql/planner.rs`, `src/sql/statement_plan.rs`)
 
-[`plan_statement`](../src/sql/statement_plan.rs) converts a `BoundStatement` into a `PreparedStatement` wrapping a `PhysicalPlan`. A query in it is planned by [`plan_query`](../src/sql/planner.rs), which lowers HIR -> `PlanGraph`, runs `opt::optimize` (or `opt::decorrelate_only`), and lowers the graph into a `PipelinePlan`. Finally, [`reconcile_output_columns`](../src/sql/planner.rs) overwrites each bind-time `ColumnMeta::data_type` with the post-optimizer `PlanGraph` column type (keeping bind-time names and nullability) so `SqlResult::Query::columns` matches the actual types emitted by `ProjectOp`.
+[`plan_statement`](../src/sql/statement_plan.rs) converts a `BoundStatement` into a `PreparedStatement` wrapping a `PhysicalPlan`. A query in it is planned by [`plan_query`](../crates/fdb-query/src/sql/planner.rs), which lowers HIR -> `PlanGraph`, runs `opt::optimize` (or `opt::decorrelate_only`), and lowers the graph into a `PipelinePlan`. Finally, [`reconcile_output_columns`](../crates/fdb-query/src/sql/planner.rs) overwrites each bind-time `ColumnMeta::data_type` with the post-optimizer `PlanGraph` column type (keeping bind-time names and nullability) so `SqlResult::Query::columns` matches the actual types emitted by `ProjectOp`.
 
-For a plain `SELECT`, `plan_select` looks at the optimized graph before it is lowered, since a read of one row by its key becomes a `PointGet` instead. The planner of queries knows no database. It asks a [`PlanCatalog`](../src/sql/planner.rs) for statistics, schemas, indexes and the columns of materialized views, and returns what the plan depends on as `PlanStamps`.
+For a plain `SELECT`, `plan_select` looks at the optimized graph before it is lowered, since a read of one row by its key becomes a `PointGet` instead. The planner of queries knows no database. It asks a [`PlanCatalog`](../crates/fdb-query/src/sql/planner.rs) for statistics, schemas, indexes and the columns of materialized views, and returns what the plan depends on as `PlanStamps`.
 
 ### OLTP Fast-Path Criteria
 
@@ -560,7 +560,7 @@ Note that `ScanUpdate` and `ScanDelete` do not run through `PlanGraph` or `opt::
   1. **`OpDesc::IndexNestedLoopJoin` (INLJ):** Considered when `optimize_enabled`, `!eq_keys.is_empty()`, all `eq_keys` have `!null_safe`, and `kind` is `Inner | Left | Semi | Anti`:
      - *Inner-join flip:* If `kind == Inner`, `left` is an unshared `RelNode::Scan`, and `node_is_filtered_or_selective(right) && !node_is_filtered_or_selective(left)`, speculatively tries probing `left`'s index using `right` as the outer stream (parking any index stamps pushed while lowering `right` until that stage is kept).
      - *Standard direction:* If `right` is an unshared `RelNode::Scan`, tries probing `right`'s index using `left` as the outer stream.
-     - *Eligibility (`try_build_inlj`):* Maps right user columns to outer join-key expressions and constant equalities from `right_pushed_filters`, builds the longest leading index prefix that uses at least one join key, and requires **either** `exact_unique` (`idx.unique && probe_exprs.len() == idx.column_indices.len()`) **or** `outer_selective == true` (as classified by [`node_is_filtered_or_selective`](../src/sql/planner.rs): `Empty`, `Values`, `Filter`, filtered/ranged/indexed `Scan`, `Aggregate`, `Distinct`, limited `TopK`, `Semi`/`Anti` join, or `Project`/`Window`/`Negate` over a selective input). Candidate indexes are ranked by the 5-tuple `JoinScore = (exact_unique, probe_prefix_len, idx.unique, usize::MAX - num_index_cols, u32::MAX - index_id.0)`. On success, records the index stamp and replays both `right_pushed_filters` (`right_filters`) and all `eq_keys` + `residual` (`residual_on`) for MVCC recheck.
+     - *Eligibility (`try_build_inlj`):* Maps right user columns to outer join-key expressions and constant equalities from `right_pushed_filters`, builds the longest leading index prefix that uses at least one join key, and requires **either** `exact_unique` (`idx.unique && probe_exprs.len() == idx.column_indices.len()`) **or** `outer_selective == true` (as classified by [`node_is_filtered_or_selective`](../crates/fdb-query/src/sql/planner.rs): `Empty`, `Values`, `Filter`, filtered/ranged/indexed `Scan`, `Aggregate`, `Distinct`, limited `TopK`, `Semi`/`Anti` join, or `Project`/`Window`/`Negate` over a selective input). Candidate indexes are ranked by the 5-tuple `JoinScore = (exact_unique, probe_prefix_len, idx.unique, usize::MAX - num_index_cols, u32::MAX - index_id.0)`. On success, records the index stamp and replays both `right_pushed_filters` (`right_filters`) and all `eq_keys` + `residual` (`residual_on`) for MVCC recheck.
   2. **`HashJoin` (`SinkDesc::HashJoinBuild` + `OpDesc::HashJoinProbe`):** Chosen whenever `!eq_keys.is_empty()` and INLJ was not selected. Right side builds in an upstream breaker stage; left side streams through the probe operator.
   3. **`NestedLoopJoin` (`SinkDesc::NestedLoopJoinBuild` + `OpDesc::NestedLoopJoinProbe`):** Chosen when `eq_keys.is_empty()` (cross joins, non-equi joins, or `Mark { is_in: true }`).
 - **Final column alignment:** If `root_cols != graph.output_cols`, appends a final `OpDesc::Project` to match the exact SQL output column order.
@@ -681,7 +681,7 @@ ORDER BY total_spend DESC;
 
 ### Stage-by-Stage Trace
 
-1. **Parse & Bind ([`statement/`](../src/sql/statement/mod.rs), [`binder/`](../src/sql/binder/mod.rs)):**
+1. **Parse & Bind ([`statement/`](../src/sql/statement/mod.rs), [`binder/`](../crates/fdb-query/src/sql/binder/mod.rs)):**
    - `parse_and_bind` parses a single `ast::Statement::Query` under `PostgreSqlDialect`.
    - `bind_select` binds `customers` (alias `c`, offset `0`, width `4`: `[id, region, tier, _row_id]`) joined (`JoinKind::Inner`) to `orders` (alias `o`, offset `4`, width `5`: `[order_id, customer_id, status, amount, _row_id]`).
    - `ON c.id = o.customer_id` binds to `ColumnRef(0, 0) = ColumnRef(0, 5)`.
@@ -689,7 +689,7 @@ ORDER BY total_spend DESC;
    - `is_grouped = true`. `group_by = [ColumnRef(0, 2, "tier")]`. Post-aggregate slots become `[__grp_0(tier), __agg_0(CountStar), __agg_1(Sum(o.amount))]`.
    - `HAVING SUM(o.amount) >= 1000` calls `push_or_find_agg`, deduplicating `SUM(o.amount)` with `SELECT`'s aggregate and binding to `ColumnRef(0, 2, "__agg_1") >= 1000`.
    - `ORDER BY total_spend DESC` matches output alias `total_spend` at output index `2`, producing `HirOrderBy { expr: ColumnRef(0, 2), asc: false, nulls_first: true }`.
-2. **HIR -> Logical IR ([`ir/lower.rs`](../src/sql/ir/lower.rs)) & Validate ([`ir/validate.rs`](../src/sql/ir/validate.rs)):**
+2. **HIR -> Logical IR ([`ir/lower.rs`](../crates/fdb-query/src/sql/ir/lower.rs)) & Validate ([`ir/validate.rs`](../crates/fdb-query/src/sql/ir/validate.rs)):**
    - Mints SSA `ColId`s: `customers` -> `c0(id), c1(region), c2(tier), c3(_row_id)`; `orders` -> `c4(order_id), c5(customer_id), c6(status), c7(amount), c8(_row_id)`.
    - `lower_from` builds `Join(Inner, customers, orders, eq=[c0 = c5])`.
    - `WHERE` emits a `Filter` above `Join` with the 3 conjuncts.
@@ -698,17 +698,17 @@ ORDER BY total_spend DESC;
    - `SELECT` emits `Project [c2 := c2, c11(order_cnt) := c9, c12(total_spend) := c10]` (reusing `c2` directly since name and type match).
    - `ORDER BY` emits `TopK [order=[c12 DESC], limit=None, offset=None]`.
    - `validate(&graph, true)` verifies acyclicity, scoping, SSA uniqueness, and disjoint join schemas.
-3. **Phase 1 — Simplify & Decorrelate ([`opt/decorrelate.rs`](../src/sql/opt/decorrelate.rs)):**
+3. **Phase 1 — Simplify & Decorrelate ([`opt/decorrelate.rs`](../crates/fdb-query/src/sql/opt/decorrelate.rs)):**
    - No `Apply` nodes exist; `decorrelate` returns immediately. `validate(&graph, false)` confirms zero `Apply` nodes remain.
-4. **Phase 2 — Fixed-Point Rewrites ([`opt/rewrite.rs`](../src/sql/opt/rewrite.rs)):**
+4. **Phase 2 — Fixed-Point Rewrites ([`opt/rewrite.rs`](../crates/fdb-query/src/sql/opt/rewrite.rs)):**
    - `pushdown_predicates` pushes `c1(region) = 'eu'` through `Join` into `Scan(customers)` and pushes `c6(status) = 'paid'` and `c7(amount) >= 200` into `Scan(orders)`, eliminating the `Filter` above `Join`. The `HAVING` filter `(c10 >= 1000)` references an aggregate output (`c10`), not a `group_by` key, so it stays above `Aggregate`.
    - `prune_columns` drops unused `c3(_row_id)`, `c4(order_id)`, and `c8(_row_id)` from the two `Scan` nodes.
-5. **Phase 3 — Statistics ([`opt/stats.rs`](../src/sql/opt/stats.rs)) & Join Ordering ([`opt/join_order.rs`](../src/sql/opt/join_order.rs)):**
+5. **Phase 3 — Statistics ([`opt/stats.rs`](../crates/fdb-query/src/sql/opt/stats.rs)) & Join Ordering ([`opt/join_order.rs`](../crates/fdb-query/src/sql/opt/join_order.rs)):**
    - `customers` fits in a single PAX leaf (`20` live rows); `region = 'eu'` selectivity is `0.1`, giving `est_rows = 2.0`.
    - `orders` (400 rows) spans a height-2 B+ tree whose internal-only `estimate_rows` estimates ~`527` rows; `status = 'paid' AND amount >= 200` has selectivity `0.1 * 0.33 = 0.033`, giving `est_rows = 17.4`.
    - **DPccp flips the join:** Even though the SQL wrote `customers JOIN orders`, `17.4 > 2.0`, so `combine_dp_entries` puts `orders` on the left (`n0`) and the smaller `customers` on the right (`n1`), rewriting `eq=[c5(customer_id) = c0(id)]`.
    - Because `c0(id)` is `customers_pkey` (`right_key_unique = true`), `estimate_join_rows` estimates the FK-to-PK join at `l_rows = 17.4`. `Aggregate` estimates `17.4 * 0.2 = 3.5`; `HAVING` (`>= 1000`) estimates `3.5 * 0.33 = 1.1`.
-6. **Phase 4 — Access Path Selection ([`opt/access_path.rs`](../src/sql/opt/access_path.rs)):**
+6. **Phase 4 — Access Path Selection ([`opt/access_path.rs`](../crates/fdb-query/src/sql/opt/access_path.rs)):**
    - On `orders`, `idx_orders_status_amt (status, amount)` matches `eq_prefix = ['paid']` (`eq=1`) and `range_lower = (200, true)` (`range=(true,false)`).
    - On `customers`, `region = 'eu'` has no matching index, so `index_hint = None`.
 
@@ -730,7 +730,7 @@ ORDER BY total_spend DESC;
 (8 row(s))
 ```
 
-7. **Target Lowering ([`planner.rs`](../src/sql/planner.rs)):**
+7. **Target Lowering ([`planner.rs`](../crates/fdb-query/src/sql/planner.rs)):**
    - Not a `PointGet` (root is `n6: TopK`).
    - `lower_join` examines `n2: Join(orders, customers)`: `orders` is selective (`index_hint.is_some()`), `customers` is an unshared `RelNode::Scan`, and `customers_pkey (id)` gives an `exact_unique` probe on `customer_id`. `try_build_inlj` therefore selects **`IndexNestedLoopJoin`** instead of a `HashJoin`, eliminating an extra build pipeline stage and recording index stamps for both `idx_orders_status_amt` and `customers_pkey`.
    - `n3: Aggregate` closes `Pipeline #0 [hash_agg_0]` into `spool #0`.
@@ -776,11 +776,11 @@ ORDER BY total_spend DESC;
 
 ## Recursion and temporal planning
 
-The CTE token pre-pass recognizes `USING KEY` and `KEEP UNCHANGED` at each alias location and the `CYCLE ... SET ... [TO ... DEFAULT ...] USING ...` and `SEARCH ... SET` clauses after a CTE body. Ordinary and stored-view SQL use the same pass. The binder builds the dependency graph of a `WITH RECURSIVE` list, including forward references, and splits it into strongly connected components with Tarjan's algorithm ([`tarjan_scc`](../src/sql/binder/query.rs)), in dependency order. A component with a cycle or a self-reference is one recursive group (`BoundCte` with several members); other CTEs bind as ordinary CTEs. Within a group the binder classifies union branches in lexical scope (a branch reading no group member is an anchor), unifies each member's anchor types, then checks step coercions. It rejects a group without anchors, mixed quantifiers, `USING KEY` members in a multi-member group, non-linear `UNION ALL` steps, `SEARCH` or `CYCLE` on a non-linear or mutually recursive CTE, and group references inside subqueries. A `WITH RECURSIVE` inside a step may read the enclosing recursion only if that is keyed. Correlation domains introduced by decorrelation remain physical dependencies without counting as additional SQL self-references.
+The CTE token pre-pass recognizes `USING KEY` and `KEEP UNCHANGED` at each alias location and the `CYCLE ... SET ... [TO ... DEFAULT ...] USING ...` and `SEARCH ... SET` clauses after a CTE body. Ordinary and stored-view SQL use the same pass. The binder builds the dependency graph of a `WITH RECURSIVE` list, including forward references, and splits it into strongly connected components with Tarjan's algorithm ([`tarjan_scc`](../crates/fdb-query/src/sql/binder/query.rs)), in dependency order. A component with a cycle or a self-reference is one recursive group (`BoundCte` with several members); other CTEs bind as ordinary CTEs. Within a group the binder classifies union branches in lexical scope (a branch reading no group member is an anchor), unifies each member's anchor types, then checks step coercions. It rejects a group without anchors, mixed quantifiers, `USING KEY` members in a multi-member group, non-linear `UNION ALL` steps, `SEARCH` or `CYCLE` on a non-linear or mutually recursive CTE, and group references inside subqueries. A `WITH RECURSIVE` inside a step may read the enclosing recursion only if that is keyed. Correlation domains introduced by decorrelation remain physical dependencies without counting as additional SQL self-references.
 
 `CYCLE` is lowered with arrays. Each anchor appends `mark = default` and `path = [c]`. Each step reads the working table with its two extra columns, filters `mark = default` so flagged rows stop expanding, and appends `mark = CASE WHEN array_contains(path, c) THEN to ELSE default END` (plain `array_contains` for a boolean mark) and `path = array_append(path, c)`. For several columns, `c` is the text of the row. `SEARCH` adds its column the same way: the array of the search columns for `DEPTH FIRST`, or a counter for `BREADTH FIRST`.
 
-`ROW` values exist only in the binder ([`row.rs`](../src/sql/binder/row.rs)). Comparisons expand into comparisons of the columns. `IN`, `ANY` and `ALL` over subqueries become a mark join, semi join or anti join with the expanded predicate. The key of `ARG_MIN(x, ROW(a, b))` is encoded as one order-preserving binary value.
+`ROW` values exist only in the binder ([`row.rs`](../crates/fdb-query/src/sql/binder/row.rs)). Comparisons expand into comparisons of the columns. `IN`, `ANY` and `ALL` over subqueries become a mark join, semi join or anti join with the expanded predicate. The key of `ARG_MIN(x, ROW(a, b))` is encoded as one order-preserving binary value.
 
 A recursive group may be nested in the step of a keyed one. `PlanGraph::split_recursive_group` treats the nested group as part of the outer step if it reads the outer recursion. For the nested group, those reads are captured inputs. `StepRunner` clears its result before every outer round and runs it again.
 

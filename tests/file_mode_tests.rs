@@ -248,15 +248,31 @@ const CREATES: &[&str] = &[
 
 #[test]
 fn only_private_fs_creates_files() {
-    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-    let mut open = vec![src.clone()];
-    let (mut files, mut wrong) = (0, Vec::new());
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut wrong = Vec::new();
+    // The spill layer is in the second one.
+    for src in ["src", "crates/fdb-query/src"] {
+        let files = find_creates(root, src, &mut wrong);
+        assert!(files > 100, "looked at {files} files in {src} only");
+    }
+    assert!(
+        wrong.is_empty(),
+        "use `private_fs`, so that only the owner can read them:\n{}",
+        wrong.join("\n")
+    );
+}
+
+/// Adds the lines in `src` that create something themselves, and returns the number of files.
+fn find_creates(root: &Path, src: &str, wrong: &mut Vec<String>) -> usize {
+    let dir = root.join(src);
+    let mut open = vec![dir.clone()];
+    let mut files = 0;
     while let Some(path) = open.pop() {
         if path.is_dir() {
             open.extend(std::fs::read_dir(&path).unwrap().map(|e| e.unwrap().path()));
             continue;
         }
-        let name = path.strip_prefix(&src).unwrap().to_str().unwrap();
+        let name = path.strip_prefix(&dir).unwrap().to_str().unwrap();
         let is_test = name.contains("/tests/") || name.ends_with("tests.rs");
         // Programs create no files of a database.
         if !name.ends_with(".rs") || is_test || name.starts_with("bin/") || name == "private_fs.rs"
@@ -277,14 +293,9 @@ fn only_private_fs_creates_files() {
                 && !line.contains("private_fs::")
                 && CREATES.iter().any(|creates| line.contains(creates))
             {
-                wrong.push(format!("src/{name}:{}: {line}", i + 1));
+                wrong.push(format!("{src}/{name}:{}: {line}", i + 1));
             }
         }
     }
-    assert!(files > 100, "looked at {files} files only");
-    assert!(
-        wrong.is_empty(),
-        "use `private_fs`, so that only the owner can read them:\n{}",
-        wrong.join("\n")
-    );
+    files
 }

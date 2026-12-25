@@ -6,14 +6,15 @@ This guide covers setting up a development environment, navigating the codebase 
 
 ## Development environment
 
-`fdb` is a synchronous Rust 2024 storage engine (`edition = "2024"` in [Cargo.toml](../Cargo.toml), requiring Rust 1.88 or newer). There is no `rust-toolchain.toml`, no custom `rustfmt.toml`, no `clippy.toml`, and no external CI workflow configuration: all checks run locally through Cargo, including the documentation gate in [docs_tests.rs](../tests/docs_tests.rs).
+`fdb` is a synchronous Rust 2024 storage engine (`edition = "2024"` in [Cargo.toml](../Cargo.toml)) of two crates, `fdb` and [`fdb-query`](../crates/fdb-query/Cargo.toml), requiring Rust 1.88 or newer). There is no `rust-toolchain.toml`, no custom `rustfmt.toml`, no `clippy.toml`, and no external CI workflow configuration: all checks run locally through Cargo, including the documentation gate in [docs_tests.rs](../tests/docs_tests.rs).
 
-Direct runtime dependencies in [Cargo.toml](../Cargo.toml) are intentionally small:
+Direct runtime dependencies are intentionally small. `fdb-query` is part of apps, and `layer_tests.rs` refuses a new one there:
 
 - Apache Arrow 60 (`arrow-array`, `arrow-arith`, `arrow-buffer`, `arrow-data`, `arrow-ord`, `arrow-schema`, `arrow-select`)
 - `sqlparser = "0.64"`
+- `getrandom = "0.4"`, used by [crates/fdb-query/src/types.rs](../crates/fdb-query/src/types.rs) for the IDs of databases
 - `libc = "0.2"`, on Unix only, used by [src/dbsp/step.rs](../src/dbsp/step.rs) to read the CPU time of another thread
-- `stacker = "0.1"`, used by [src/stack.rs](../src/stack.rs) to continue deep statement recursion on a temporary stack segment
+- `stacker = "0.1"`, used by [crates/fdb-query/src/stack.rs](../crates/fdb-query/src/stack.rs) to continue deep statement recursion on a temporary stack segment
 - No async runtime (`tokio`, `async-std`, etc.) anywhere in the engine; concurrency uses `std::thread`, the database-owned `ExecThreadPool` for pipeline stages, and `std::sync` primitives.
 
 ### Repository map
@@ -22,19 +23,19 @@ Direct runtime dependencies in [Cargo.toml](../Cargo.toml) are intentionally sma
 | --- | --- | --- |
 | [src/lib.rs](../src/lib.rs) | Crate root and public library re-exports | [RUST_API.md](RUST_API.md) |
 | [src/db/mod.rs](../src/db/mod.rs) | `Database`, `DbConfig`, catalog lifecycle, `Transaction`, `OwnedTransaction`, commit/checkpoint coordination | [ARCHITECTURE.md](ARCHITECTURE.md), [CONFIGURATION.md](CONFIGURATION.md), [TRANSACTIONS.md](TRANSACTIONS.md) |
-| [src/types.rs](../src/types.rs), [src/error.rs](../src/error.rs), [src/checksum.rs](../src/checksum.rs) | Core IDs (`PageId`, `Lsn`, `TxnId`, `RowId`, `TableId`, `IndexId`, `ViewId`), `Value`/`OrdValue`, `Error`, CRC32C | [ERRORS.md](ERRORS.md), [GLOSSARY.md](GLOSSARY.md) |
+| [crates/fdb-query/src/types.rs](../crates/fdb-query/src/types.rs), [crates/fdb-query/src/error.rs](../crates/fdb-query/src/error.rs), [crates/fdb-query/src/checksum.rs](../crates/fdb-query/src/checksum.rs) | Core IDs (`PageId`, `Lsn`, `TxnId`, `RowId`, `TableId`, `IndexId`, `ViewId`), `Value`/`OrdValue`, `Error`, CRC32C | [ERRORS.md](ERRORS.md), [GLOSSARY.md](GLOSSARY.md) |
 | [src/page/](../src/page/) | 64B-aligned `PageBuf`, `MetaPage`, `CatalogPage`, `PaxLeafRef`/`PaxLeafMut`, `BTreeInternal`, `IndexLeaf`/`IndexInternal`, 16B `VarSlot` (`ByteView`), `OverflowPage` | [STORAGE_FORMAT.md](STORAGE_FORMAT.md) |
 | [src/storage/](../src/storage/) | `DiskManager` positional I/O + free-page list, Arrow CoW `BufferPool` with clock-sweep + bulk reuse ring | [ARCHITECTURE.md](ARCHITECTURE.md), [CONFIGURATION.md](CONFIGURATION.md) |
 | [src/btree/](../src/btree/) | `RowId`-clustered B+ tree, optimistic latch coupling, splits, compaction, `VACUUM`, `TableMorselPlan` | [ARCHITECTURE.md](ARCHITECTURE.md), [OPERATIONS.md](OPERATIONS.md) |
-| [src/index/](../src/index/) | Order-preserving secondary B+ tree indexes (`(indexed_cols \|\| RowId)`), unique checks, own SMO protocol | [INDEXES.md](INDEXES.md) |
+| [src/index/](../src/index/), [crates/fdb-query/src/index/key.rs](../crates/fdb-query/src/index/key.rs) | Order-preserving secondary B+ tree indexes (`(indexed_cols \|\| RowId)`), unique checks, own SMO protocol | [INDEXES.md](INDEXES.md) |
 | [src/mvcc/](../src/mvcc/) | `TxnManager`, `Snapshot`, `VisibilityMask`, First-Updater-Wins conflict checks, background & quiet-read `HintSweeper` | [TRANSACTIONS.md](TRANSACTIONS.md) |
 | [src/wal/](../src/wal/) | `WalManager` group-commit `fdatasync`, `WalRecord` framing, ARIES-inspired Analysis/Redo/Undo recovery | [STORAGE_FORMAT.md](STORAGE_FORMAT.md), [TRANSACTIONS.md](TRANSACTIONS.md) |
 | [src/cdc/](../src/cdc/) | Layer 2 logical Z-set CDC log (`.clog` segments, `manifest.current`, durable `CdcSlot`s, `CdcReader`, `ColumnarBlock` codec) | [CDC.md](CDC.md), [STORAGE_FORMAT.md](STORAGE_FORMAT.md) |
 | [src/ingest/](../src/ingest/) | `OwnedTransaction::apply_zset`: folds signed deltas, locates retracted rows by contents, reports conflicts and writes through `TxnState`. `IngestStream` applies numbered deltas once, with positions stored by `positions.rs`. `view.rs` translates rows of a view into rows of its table. `frame.rs` encodes deltas, snapshots and commits for other processes. `source.rs` is what a subscription needs from another database, `subscriber.rs` copies its tables, `follow.rs` applies its later commits, `ddl.rs` those that change the schema, `retry.rs` decides which failures are tried again, and `subscription.rs` is the catalog entry | [RUST_API.md](RUST_API.md#applying-z-set-deltas-ingestmodrs) |
 | [src/rights/](../src/rights/) | Users and their rights. `mod.rs` has the immutable `Rights` in memory, `store.rs` loads and changes them, `condition.rs` refuses conditions that could fail, `policy.rs` checks rows that a user writes, `creator.rs` has the rights of the creators of views and tables, `scope.rs` adds the rights of a user to a subscription, and `errors.rs` decides which errors a user sees. | [SQL.md](SQL.md#users-and-rights) |
-| [src/dbsp/](../src/dbsp/) | `AbelianGroup`, `ZSet`, `IndexedZSet`, `ArrowZSetBatch`, out-of-core spine operators (`ops/`), `DbspCircuit`, unified `MaterializedView` (`Sync` / `Async`), `ViewRegistry` | [DBSP_ZSETS.md](DBSP_ZSETS.md) |
-| [src/exec/](../src/exec/) | `ExecBatch`, `ArrowPaxBatch`, `PaxRangeCursor`, `VecExpr`, morsel-driven push pipelines (`pipeline/`), bounded-memory spill layer (`spill/`) | [EXECUTION.md](EXECUTION.md), [CONFIGURATION.md](CONFIGURATION.md) |
-| [src/sql/](../src/sql/) | Queries and HIR (`binder/`), other statements (`statement/`), `PlanGraph` logical IR (`ir/`), 4-phase stratified optimizer (`opt/`), physical planner, `SqlSession`, `SqlBatchStream`, SQL views | [SQL.md](SQL.md), [SQL_INTERNALS.md](SQL_INTERNALS.md) |
+| [crates/fdb-query/src/dbsp/](../crates/fdb-query/src/dbsp/), [src/dbsp/](../src/dbsp/) for the views of a database | `AbelianGroup`, `ZSet`, `IndexedZSet`, `ArrowZSetBatch`, out-of-core spine operators (`ops/`), `DbspCircuit`, unified `MaterializedView` (`Sync` / `Async`), `ViewRegistry` | [DBSP_ZSETS.md](DBSP_ZSETS.md) |
+| [crates/fdb-query/src/exec/](../crates/fdb-query/src/exec/), [src/exec/](../src/exec/) for what reads pages | `ExecBatch`, `ArrowPaxBatch`, `PaxRangeCursor`, `VecExpr`, morsel-driven push pipelines (`pipeline/`), bounded-memory spill layer (`spill/`) | [EXECUTION.md](EXECUTION.md), [CONFIGURATION.md](CONFIGURATION.md) |
+| [crates/fdb-query/src/sql/](../crates/fdb-query/src/sql/) for queries, [src/sql/](../src/sql/) for sessions and all other statements | Queries and HIR (`binder/`), other statements (`statement/`), `PlanGraph` logical IR (`ir/`), 4-phase stratified optimizer (`opt/`), physical planner, `SqlSession`, `SqlBatchStream`, SQL views | [SQL.md](SQL.md), [SQL_INTERNALS.md](SQL_INTERNALS.md) |
 | [src/bin/](../src/bin/) | `fdb-sql` REPL/script CLI, `pax-inspect` on-disk verifier/inspector, `pax-bench` benchmark suite, `view-cdc-bench` for durable view subscriptions, `ingest-bench` for Z-set ingestion and replication, `rights-bench` for users and rights, `live-view-bench` for commits with in-memory views and during maintenance | [SQL.md](SQL.md), [OPERATIONS.md](OPERATIONS.md) |
 | [tests/](../tests/) | End-to-end integration, recovery, concurrency, optimizer, spill, CDC, and docs-gate test suites | See [Integration test suites](#integration-test-suites) |
 
@@ -47,12 +48,13 @@ Always pass `--locked` so Cargo builds against the pinned [Cargo.lock](../Cargo.
 | Task | Command | Notes |
 | --- | --- | --- |
 | Build library and all binaries | `cargo build --locked` | Builds `fdb`, `fdb-sql`, `pax-inspect`, `pax-bench`, `view-cdc-bench`, `ingest-bench`, `rights-bench`, and `live-view-bench`. |
-| Run all unit and integration tests | `cargo test --locked --all-targets` | Runs the unit tests under `src/` and every integration suite under `tests/`. |
-| Run unit tests only | `cargo test --locked --lib` | Add a path filter such as `cargo test --locked --lib wal::manager` to scope to one module. |
+| Run all unit and integration tests | `cargo test --locked --all-targets` | Runs the unit tests of both crates and every integration suite under `tests/`. |
+| Run unit tests only | `cargo test --locked --lib` | Add a path filter such as `cargo test --locked --lib wal::manager` to scope to one module, and `-p fdb-query` or `-p fdb` for one crate. |
 | Run one integration suite | `cargo test --locked --test recovery_tests` | Replace `recovery_tests` with any file stem under `tests/`. |
 | Run concurrency stress in release mode | `cargo test --locked --release --test concurrency_tests` | Required for concurrency, latch, buffer-pool, or MVCC changes. |
-| Run the documentation identifier gate | `cargo test --locked --test docs_tests` | Checks `docs/*.md`, `README.md`, and `AGENTS.md` against removed identifiers. |
-| Lint everything with Clippy | `cargo clippy --locked --all-targets -- -D warnings` | Lints the library, all binaries, and every test target. Any warning fails the check. |
+| Run the documentation identifier gate | `cargo test --locked --test docs_tests` | Checks `docs/*.md`, `README.md`, and `AGENTS.md` against removed identifiers and links that lead nowhere. |
+| Lint everything with Clippy | `cargo clippy --locked --all-targets -- -D warnings` | Lints both libraries, all binaries, and every test target. Any warning fails the check. |
+| Lint what users of the library get | `cargo clippy --locked -- -D warnings` | The only build in which `test-hooks` is off. It finds code that needs a hook without being a test. |
 | Check formatting | `cargo fmt --all -- --check` | Standard `rustfmt` (4-space indentation); the whole repository is formatted, so any diff comes from your patch. |
 | Open interactive SQL REPL or run SQL | `cargo run --locked --bin fdb-sql -- /path/to/db` | Supports `--page-size <8192\|16384\|32768\|65536>` and `-c "<sql>"`. |
 | Verify on-disk database integrity | `cargo run --bin pax-inspect -- /path/to/db verify` | Subcommands: `summary`, `verify`, `tree <table>`, `page <id>`, `wal`. |
@@ -62,7 +64,7 @@ Always pass `--locked` so Cargo builds against the pinned [Cargo.lock](../Cargo.
 
 - Follow standard `rustfmt` formatting with four-space indentation, and keep formatting edits strictly scoped to lines touched by your change.
 - Use `snake_case` for modules and functions, `UpperCamelCase` for types and traits, and `SCREAMING_SNAKE_CASE` for constants.
-- Every `unsafe` block or `unsafe impl` must carry an explicit `// SAFETY:` comment explaining the invariants that make it sound (see `unsafe impl Pod` and `aligned_slice` in [src/page/mod.rs](../src/page/mod.rs), `Buffer::from_custom_allocation` in [src/exec/spill/run_file/mod.rs](../src/exec/spill/run_file/mod.rs), and `GenericByteViewArray::new_unchecked` in [src/exec/mod.rs](../src/exec/mod.rs)).
+- Every `unsafe` block or `unsafe impl` must carry an explicit `// SAFETY:` comment explaining the invariants that make it sound (see `unsafe impl Pod` and `aligned_slice` in [src/page/mod.rs](../src/page/mod.rs), `Buffer::from_custom_allocation` in [crates/fdb-query/src/exec/spill/run_file/mod.rs](../crates/fdb-query/src/exec/spill/run_file/mod.rs), and `GenericByteViewArray::new_unchecked` in [crates/fdb-query/src/exec/mod.rs](../crates/fdb-query/src/exec/mod.rs)).
 
 ---
 
@@ -80,7 +82,7 @@ Every file in [tests/](../tests/) compiles as its own Cargo integration test tar
 | [differential_tests.rs](../tests/differential_tests.rs) | Seeded random transactions, checked after every commit in SQL with ample memory, SQL that must spill, sync and async views, and plain Rust over tables rebuilt from the signed change log. |
 | [docs_tests.rs](../tests/docs_tests.rs) | Documentation gate checking `docs/*.md`, `README.md`, and `AGENTS.md` against `FORBIDDEN_IDENTIFIERS`. See [Maintaining the documentation gate](#maintaining-the-documentation-gate). |
 | [exec_pool_tests.rs](../tests/exec_pool_tests.rs) | Dropping a `Database` joins every pipeline worker. Counts the threads of the whole process, so this binary holds one test. |
-| [file_mode_tests.rs](../tests/file_mode_tests.rs) | Files `0600` and directories `0700` for every kind of file with a umask of 0, an existing database that keeps its modes, and a search of `src/` for code that creates files without `private_fs`. |
+| [file_mode_tests.rs](../tests/file_mode_tests.rs) | Files `0600` and directories `0700` for every kind of file with a umask of 0, an existing database that keeps its modes, and a search of both crates for code that creates files without `private_fs`. |
 | [group_commit_tests.rs](../tests/group_commit_tests.rs) | Concurrent durable `Transaction::commit()` surviving reopen without checkpoint; serial (`group_commit.enabled = false`) vs grouped syncs; prefix-consistent MVCC snapshots under group commit; live DBSP views and pre-commit `SUM` overflow rejection; checkpoint WAL replacement between commit waves; DDL + view registration + checkpoint concurrency; durable concurrent `SqlSession`s. |
 | [hint_sweeper_tests.rs](../tests/hint_sweeper_tests.rs) | Background and quiet-read MVCC hint-bit stamping and `TxnManager::build_visibility` $O(N/64)$ all-visible fast path: zero-CoW quiet stamping, `all_visible_ts` under concurrent writers, deletes disabling and vacuum restoring the fast path, hint persistence across checkpoint/reopen, `DROP TABLE` during active background sweeping, aborted `xmax` cleanup, explicit vs background stats, and view-seeding isolation. |
 | [idle_tests.rs](../tests/idle_tests.rs) | Threads of an idle database do not wake up, and each notices what it is there for: commits with and without output, rollbacks, busy pages, enough new changes for a checkpoint, and changes that get too old. Counts the wakeups of its own process, so its tests take turns. |
@@ -89,7 +91,7 @@ Every file in [tests/](../tests/) compiles as its own Cargo integration test tar
 | [hostile_app_tests.rs](../tests/hostile_app_tests.rs) | An app that uses all of its rights to stop another one: failing, slow, large and many views, unread readers, long statements and many rows. The other app must go on, and its view and reader stay complete. An ignored test runs it for a minute and allows no commit to take 100 ms, in release mode on an idle computer. `FDB_SEED` and `FDB_SECS` select the seed and the time. |
 | [cancel_tests.rs](../tests/cancel_tests.rs) | Every kind of statement, in a list that does not compile without a new one: cancelled at random moments, inside and outside of a transaction, then compared with the state before it, also after reopening, and checked with `pax-inspect verify`. Tokens of sessions and streams, also cancelled during a batch: no stream or temporary table may lack rows without an error. How soon a statement ends is measured by an ignored test, in release mode on an idle computer. `FDB_CANCEL_SEED` and `FDB_CANCEL_ONLY=<text>` repeat and select its cases. |
 | [index_tests.rs](../tests/index_tests.rs) | Secondary B+ tree indexes: multi-level splits, composite keys, `pax-inspect verify`, immunity to PAX compaction/splits/`ALTER TABLE`, MVCC snapshot recheck/abort/vacuum, crash recovery without checkpoint, drop page reclamation, unique `NULL`s and cross-txn conflicts, failed/dropped index identity retention, and full-catalog atomic failure handling. |
-| [layer_tests.rs](../tests/layer_tests.rs) | SQL, execution and DBSP do not use storage, so that they [can become a crate of their own](../specs/crates.md). Lists which file belongs to which side. No exceptions are left. |
+| [layer_tests.rs](../tests/layer_tests.rs) | Every file is in the crate where it belongs, `fdb` or [`fdb-query`](../specs/crates.md), `fdb-query` has no new dependency, and only tests switch on `test-hooks`. |
 | [ingest_tests.rs](../tests/ingest_tests.rs) | `apply_zset` on tables: seeded random deltas against a `ZSet` model and the CDC feed on every access path, conflict kinds, swapped unique values, limits, stale targets, a race with `ADD COLUMN`. Ingest streams: numbers, rejected batches, fencing, retries, `SHOW INGEST STREAMS`. Their crash tests are in [src/db/tests/ingest_streams.rs](../src/db/tests/ingest_streams.rs), which also has an ignored test that times 100,000 pushes |
 | [ingest_frame_tests.rs](../tests/ingest_frame_tests.rs) | `FDBZ` frames: round trips, every truncation and bit flip with and without corrected checksums, extreme counts, the size of allocations, order of commit parts, memory reservations. A snapshot and commits of a real database through frames. |
 | [ingest_view_tests.rs](../tests/ingest_view_tests.rs) | `apply_zset` on ordinary, sync, async and in-memory views and on chains of two: hidden columns, conflicts, rejected rows, refused views, stale targets, seeded random deltas against a model and the view's feed. Several reference clients ([tests/support/view_client.rs](../tests/support/view_client.rs)) edit one view until all copies are equal. |
@@ -139,26 +141,26 @@ Two integration test files carry the `zz_` prefix so they sort last in directory
 
 ---
 
-## Unit test locations under `src/`
+## Unit test locations
 
 Small unit test modules sit in an inline `#[cfg(test)] mod tests` block at the bottom of their file. Large ones live in a sibling `tests.rs`, so production modules stay readable. [src/db/tests/adversarial.rs](../src/db/tests/adversarial.rs) holds the failure cases that need internal hooks: publication at a full memory limit, a failed spine write before the WAL, vacuum ahead of a lagging async view, and commits reordered during an active spill. [src/db/tests/size_limit.rs](../src/db/tests/size_limit.rs) fills databases with a small `max_database_bytes`, and adds up the real sizes of their files at every write.
 
 `#[cfg(test)]` fault-injection hooks live in [src/storage/disk.rs](../src/storage/disk.rs), [src/storage/buffer_pool.rs](../src/storage/buffer_pool.rs), [src/wal/manager.rs](../src/wal/manager.rs) and [src/btree/mod.rs](../src/btree/mod.rs).
 
-The code for queries and circuits [will be a crate of its own](../specs/crates.md), and `#[cfg(test)]` does not reach into another crate. So hooks in it that tests of the storage use are behind `#[cfg(any(test, feature = "test-hooks"))]`: the probes in [profile.rs](../src/exec/profile.rs), the counting allocator in [test_alloc.rs](../src/test_alloc.rs), refused admissions, failing writes of runs, and tables in memory. Never switch the feature on in a normal build. Hooks that only tests of the same code use stay `#[cfg(test)]`.
+`#[cfg(test)]` does not reach into another crate. So hooks in `fdb-query` that tests of `fdb` use are behind `#[cfg(any(test, feature = "test-hooks"))]`: the probes in [profile.rs](../crates/fdb-query/src/exec/profile.rs), the counting allocator in [test_alloc.rs](../crates/fdb-query/src/test_alloc.rs), refused admissions, failing writes of runs, and tables in memory. Wherever such a hook is set, called or read, it needs the same condition, or a test counts nothing without failing to compile. Only the `dev-dependencies` of `fdb` switch the feature on, and never a normal build. This includes `cargo build --all-targets`, so build programs for measurements without it. Hooks that only tests of the same crate use stay `#[cfg(test)]`.
 
 | Subsystem | Files with unit tests |
 | --- | --- |
-| **Core & database** | [src/checksum.rs](../src/checksum.rs), [src/db/tests.rs](../src/db/tests.rs), [src/db/tests/adversarial.rs](../src/db/tests/adversarial.rs) |
+| **Core & database** | [crates/fdb-query/src/checksum.rs](../crates/fdb-query/src/checksum.rs), [src/db/tests.rs](../src/db/tests.rs), [src/db/tests/adversarial.rs](../src/db/tests/adversarial.rs) |
 | **Pages & storage** | [src/page/index_page.rs](../src/page/index_page.rs), [src/page/meta.rs](../src/page/meta.rs), [src/page/mod.rs](../src/page/mod.rs), [src/storage/buffer_pool.rs](../src/storage/buffer_pool.rs) |
-| **B+ tree & indexes** | [src/btree/mod.rs](../src/btree/mod.rs), [src/index/key.rs](../src/index/key.rs) |
+| **B+ tree & indexes** | [src/btree/mod.rs](../src/btree/mod.rs), [crates/fdb-query/src/index/key.rs](../crates/fdb-query/src/index/key.rs) |
 | **MVCC & WAL** | [src/mvcc/hint_sweeper.rs](../src/mvcc/hint_sweeper.rs), [src/mvcc/txn.rs](../src/mvcc/txn.rs), [src/wal/manager.rs](../src/wal/manager.rs), [src/wal/record.rs](../src/wal/record.rs) |
-| **CDC & DBSP** | [src/cdc/codec.rs](../src/cdc/codec.rs), [src/exec/block.rs](../src/exec/block.rs), [src/cdc/log.rs](../src/cdc/log.rs), [src/cdc/manifest.rs](../src/cdc/manifest.rs), [src/cdc/mod.rs](../src/cdc/mod.rs), [src/cdc/segment.rs](../src/cdc/segment.rs), [src/dbsp/circuit/tests.rs](../src/dbsp/circuit/tests.rs), [src/dbsp/operator.rs](../src/dbsp/operator.rs), [src/dbsp/ops/join.rs](../src/dbsp/ops/join.rs), [src/dbsp/ops/mod.rs](../src/dbsp/ops/mod.rs), [src/dbsp/retire.rs](../src/dbsp/retire.rs), [src/dbsp/step.rs](../src/dbsp/step.rs) |
-| **Push pipelines** | [src/exec/pipeline/agg/exact_float_sum.rs](../src/exec/pipeline/agg/exact_float_sum.rs), [src/exec/pipeline/agg/tests.rs](../src/exec/pipeline/agg/tests.rs), [src/exec/pipeline/agg/wide_sum.rs](../src/exec/pipeline/agg/wide_sum.rs), [src/exec/pipeline/join/tests.rs](../src/exec/pipeline/join/tests.rs), [src/exec/pipeline/memory_tables.rs](../src/exec/pipeline/memory_tables.rs), [src/exec/pipeline/mod.rs](../src/exec/pipeline/mod.rs), [src/exec/pipeline/plan.rs](../src/exec/pipeline/plan.rs), [src/exec/pipeline/pool.rs](../src/exec/pipeline/pool.rs), [src/exec/pipeline/pressure.rs](../src/exec/pipeline/pressure.rs), [src/exec/pipeline/scan.rs](../src/exec/pipeline/scan.rs), [src/exec/pipeline/scheduler/tests.rs](../src/exec/pipeline/scheduler/tests.rs), [src/exec/pipeline/sort/tests.rs](../src/exec/pipeline/sort/tests.rs), [src/exec/pipeline/spool.rs](../src/exec/pipeline/spool.rs), [src/exec/pipeline/window/tests.rs](../src/exec/pipeline/window/tests.rs), [src/exec/storage/inlj_tests.rs](../src/exec/storage/inlj_tests.rs), [src/exec/storage/mod.rs](../src/exec/storage/mod.rs), [src/exec/storage/scan.rs](../src/exec/storage/scan.rs) |
-| **Out-of-core spill** | [src/exec/spill/hash_part.rs](../src/exec/spill/hash_part.rs), [src/exec/spill/manager.rs](../src/exec/spill/manager.rs), [src/exec/spill/memory.rs](../src/exec/spill/memory.rs), [src/exec/spill/merge/tests.rs](../src/exec/spill/merge/tests.rs), [src/exec/spill/mod.rs](../src/exec/spill/mod.rs), [src/exec/spill/run_file/paged_index_tests.rs](../src/exec/spill/run_file/paged_index_tests.rs), [src/exec/spill/run_file/tests.rs](../src/exec/spill/run_file/tests.rs), [src/exec/spill/spine/tests.rs](../src/exec/spill/spine/tests.rs), [src/exec/spill/workspace.rs](../src/exec/spill/workspace.rs) |
+| **CDC & DBSP** | [src/cdc/codec.rs](../src/cdc/codec.rs), [crates/fdb-query/src/exec/block.rs](../crates/fdb-query/src/exec/block.rs), [src/cdc/log.rs](../src/cdc/log.rs), [src/cdc/manifest.rs](../src/cdc/manifest.rs), [src/cdc/mod.rs](../src/cdc/mod.rs), [src/cdc/segment.rs](../src/cdc/segment.rs), [crates/fdb-query/src/dbsp/circuit/tests.rs](../crates/fdb-query/src/dbsp/circuit/tests.rs), [crates/fdb-query/src/dbsp/operator.rs](../crates/fdb-query/src/dbsp/operator.rs), [crates/fdb-query/src/dbsp/ops/join.rs](../crates/fdb-query/src/dbsp/ops/join.rs), [crates/fdb-query/src/dbsp/ops/mod.rs](../crates/fdb-query/src/dbsp/ops/mod.rs), [crates/fdb-query/src/dbsp/retire.rs](../crates/fdb-query/src/dbsp/retire.rs), [src/dbsp/step.rs](../src/dbsp/step.rs) |
+| **Push pipelines** | [crates/fdb-query/src/exec/pipeline/agg/exact_float_sum.rs](../crates/fdb-query/src/exec/pipeline/agg/exact_float_sum.rs), [crates/fdb-query/src/exec/pipeline/agg/tests.rs](../crates/fdb-query/src/exec/pipeline/agg/tests.rs), [crates/fdb-query/src/exec/pipeline/agg/wide_sum.rs](../crates/fdb-query/src/exec/pipeline/agg/wide_sum.rs), [crates/fdb-query/src/exec/pipeline/join/tests.rs](../crates/fdb-query/src/exec/pipeline/join/tests.rs), [crates/fdb-query/src/exec/pipeline/memory_tables.rs](../crates/fdb-query/src/exec/pipeline/memory_tables.rs), [crates/fdb-query/src/exec/pipeline/mod.rs](../crates/fdb-query/src/exec/pipeline/mod.rs), [crates/fdb-query/src/exec/pipeline/plan.rs](../crates/fdb-query/src/exec/pipeline/plan.rs), [crates/fdb-query/src/exec/pipeline/pool.rs](../crates/fdb-query/src/exec/pipeline/pool.rs), [crates/fdb-query/src/exec/pipeline/pressure.rs](../crates/fdb-query/src/exec/pipeline/pressure.rs), [crates/fdb-query/src/exec/pipeline/scan.rs](../crates/fdb-query/src/exec/pipeline/scan.rs), [crates/fdb-query/src/exec/pipeline/scheduler/tests.rs](../crates/fdb-query/src/exec/pipeline/scheduler/tests.rs), [crates/fdb-query/src/exec/pipeline/sort/tests.rs](../crates/fdb-query/src/exec/pipeline/sort/tests.rs), [crates/fdb-query/src/exec/pipeline/spool.rs](../crates/fdb-query/src/exec/pipeline/spool.rs), [crates/fdb-query/src/exec/pipeline/window/tests.rs](../crates/fdb-query/src/exec/pipeline/window/tests.rs), [src/exec/storage/inlj_tests.rs](../src/exec/storage/inlj_tests.rs), [src/exec/storage/mod.rs](../src/exec/storage/mod.rs), [src/exec/storage/scan.rs](../src/exec/storage/scan.rs) |
+| **Out-of-core spill** | [crates/fdb-query/src/exec/spill/hash_part.rs](../crates/fdb-query/src/exec/spill/hash_part.rs), [crates/fdb-query/src/exec/spill/manager.rs](../crates/fdb-query/src/exec/spill/manager.rs), [crates/fdb-query/src/exec/spill/memory.rs](../crates/fdb-query/src/exec/spill/memory.rs), [crates/fdb-query/src/exec/spill/merge/tests.rs](../crates/fdb-query/src/exec/spill/merge/tests.rs), [crates/fdb-query/src/exec/spill/mod.rs](../crates/fdb-query/src/exec/spill/mod.rs), [crates/fdb-query/src/exec/spill/run_file/paged_index_tests.rs](../crates/fdb-query/src/exec/spill/run_file/paged_index_tests.rs), [crates/fdb-query/src/exec/spill/run_file/tests.rs](../crates/fdb-query/src/exec/spill/run_file/tests.rs), [crates/fdb-query/src/exec/spill/spine/tests.rs](../crates/fdb-query/src/exec/spill/spine/tests.rs), [crates/fdb-query/src/exec/spill/workspace.rs](../crates/fdb-query/src/exec/spill/workspace.rs) |
 | **Queries that need a database** | [src/exec/database_tests/profile.rs](../src/exec/database_tests/profile.rs), [src/exec/database_tests/read_sweep.rs](../src/exec/database_tests/read_sweep.rs), [src/exec/database_tests/recursive.rs](../src/exec/database_tests/recursive.rs) |
-| **Vectorized execution & expressions** | [src/exec/batch.rs](../src/exec/batch.rs), [src/exec/group_index.rs](../src/exec/group_index.rs), [src/exec/join_core.rs](../src/exec/join_core.rs), [src/exec/keys.rs](../src/exec/keys.rs), [src/exec/mod.rs](../src/exec/mod.rs), [src/exec/profile.rs](../src/exec/profile.rs), [src/exec/selection.rs](../src/exec/selection.rs), [src/exec/vec_expr/tests.rs](../src/exec/vec_expr/tests.rs), [src/exec/vec_expr/tests/differential.rs](../src/exec/vec_expr/tests/differential.rs) |
-| **SQL compiler & executor** | [src/stack.rs](../src/stack.rs), [src/sql/binder/budget.rs](../src/sql/binder/budget.rs), [src/sql/executor.rs](../src/sql/executor.rs), [src/sql/expr/like.rs](../src/sql/expr/like.rs), [src/sql/ir/validate.rs](../src/sql/ir/validate.rs), [src/sql/opt/access_path.rs](../src/sql/opt/access_path.rs), [src/sql/opt/decorrelate.rs](../src/sql/opt/decorrelate.rs), [src/sql/opt/join_order.rs](../src/sql/opt/join_order.rs), [src/sql/opt/mod.rs](../src/sql/opt/mod.rs), [src/sql/opt/rewrite.rs](../src/sql/opt/rewrite.rs), [src/sql/opt/stats.rs](../src/sql/opt/stats.rs), [src/sql/stats.rs](../src/sql/stats.rs), [src/sql/types.rs](../src/sql/types.rs) |
+| **Vectorized execution & expressions** | [crates/fdb-query/src/exec/batch.rs](../crates/fdb-query/src/exec/batch.rs), [crates/fdb-query/src/exec/group_index.rs](../crates/fdb-query/src/exec/group_index.rs), [crates/fdb-query/src/exec/join_core.rs](../crates/fdb-query/src/exec/join_core.rs), [crates/fdb-query/src/exec/keys.rs](../crates/fdb-query/src/exec/keys.rs), [crates/fdb-query/src/exec/mod.rs](../crates/fdb-query/src/exec/mod.rs), [crates/fdb-query/src/exec/profile.rs](../crates/fdb-query/src/exec/profile.rs), [crates/fdb-query/src/exec/selection.rs](../crates/fdb-query/src/exec/selection.rs), [crates/fdb-query/src/exec/vec_expr/tests.rs](../crates/fdb-query/src/exec/vec_expr/tests.rs), [crates/fdb-query/src/exec/vec_expr/tests/differential.rs](../crates/fdb-query/src/exec/vec_expr/tests/differential.rs) |
+| **SQL compiler & executor** | [crates/fdb-query/src/stack.rs](../crates/fdb-query/src/stack.rs), [crates/fdb-query/src/sql/binder/budget.rs](../crates/fdb-query/src/sql/binder/budget.rs), [src/sql/executor.rs](../src/sql/executor.rs), [crates/fdb-query/src/sql/expr/like.rs](../crates/fdb-query/src/sql/expr/like.rs), [crates/fdb-query/src/sql/ir/validate.rs](../crates/fdb-query/src/sql/ir/validate.rs), [crates/fdb-query/src/sql/opt/access_path.rs](../crates/fdb-query/src/sql/opt/access_path.rs), [crates/fdb-query/src/sql/opt/decorrelate.rs](../crates/fdb-query/src/sql/opt/decorrelate.rs), [crates/fdb-query/src/sql/opt/join_order.rs](../crates/fdb-query/src/sql/opt/join_order.rs), [crates/fdb-query/src/sql/opt/mod.rs](../crates/fdb-query/src/sql/opt/mod.rs), [crates/fdb-query/src/sql/opt/rewrite.rs](../crates/fdb-query/src/sql/opt/rewrite.rs), [crates/fdb-query/src/sql/opt/stats.rs](../crates/fdb-query/src/sql/opt/stats.rs), [src/sql/stats.rs](../src/sql/stats.rs), [crates/fdb-query/src/sql/types.rs](../crates/fdb-query/src/sql/types.rs) |
 
 ---
 
@@ -169,7 +171,7 @@ Choose the test layer and verification commands based on what your change touche
 ```mermaid
 flowchart TD
     CHG["Your change"] --> KIND{"What kind of behavior?"}
-    KIND -- "Internal invariant or codec" --> UNIT["Add unit test in the src/ module"]
+    KIND -- "Internal invariant or codec" --> UNIT["Add unit test in the module"]
     KIND -- "Public behavior / SQL / MVCC / CDC" --> REG["Add regression test in matching tests/*_tests.rs"]
     KIND -- "Durability, WAL, or format change" --> REOPEN["Add drop-and-reopen test in tests/recovery_tests.rs or cdc_tests.rs"]
     KIND -- "Latches, CoW pool, group commit, or MT execution" --> CONC["Add threaded test in tests/concurrency_tests.rs or group_commit_tests.rs"]
@@ -372,7 +374,7 @@ cargo test --locked --release --test concurrency_tests
 
 ## Maintaining the documentation gate
 
-[tests/docs_tests.rs](../tests/docs_tests.rs) (`docs_do_not_mention_identifiers_removed_from_src`) guards all Markdown files in `docs/*.md` plus the repo-root `ROOT_MARKDOWN_FILES` (`README.md` and `AGENTS.md`) against mentioning identifiers that have been deleted from `src/`.
+[tests/docs_tests.rs](../tests/docs_tests.rs) guards all Markdown files in `docs/*.md` plus the repo-root `ROOT_MARKDOWN_FILES` (`README.md` and `AGENTS.md`) against mentioning identifiers that have been deleted from the code (`docs_do_not_mention_identifiers_removed_from_src`), and against relative links without a file (`links_in_the_docs_lead_to_a_file`).
 
 Because this repository has no CI workflow file, this test acts as the in-repo grep gate during `cargo test --locked --all-targets`:
 
@@ -380,7 +382,7 @@ Because this repository has no CI workflow file, this test acts as the in-repo g
 - Matching is a plain line-by-line substring check (`line.contains(identifier)`), so **never** write a forbidden identifier anywhere in `docs/*.md`, `README.md`, or `AGENTS.md`—not even as a historical aside. Describe removed designs in prose instead.
 - `docs_tests.rs` also asserts that `docs/*.md` is non-empty and that every file in `ROOT_MARKDOWN_FILES` exists, preventing the gate from passing vacuously if a file is moved or renamed.
 
-### When you remove a public identifier from `src/`
+### When you remove a public identifier
 
 1. Add a new `(exact_spelling, why_it_is_forbidden)` tuple to `FORBIDDEN_IDENTIFIERS` in [tests/docs_tests.rs](../tests/docs_tests.rs):
 
@@ -401,7 +403,7 @@ Because this repository has no CI workflow file, this test acts as the in-repo g
    ```
 
 3. Update every `file:line` site reported in the failure message until the gate passes.
-4. Remove an entry from `FORBIDDEN_IDENTIFIERS` only if an identifier with that exact spelling is genuinely reintroduced into `src/`.
+4. Remove an entry from `FORBIDDEN_IDENTIFIERS` only if an identifier with that exact spelling is genuinely reintroduced.
 
 ---
 
@@ -464,7 +466,7 @@ Second, `run_group_commit_benchmark` runs 8 concurrent writer threads × 40 sing
 
 Before changing any persisted page, catalog, WAL, CDC, or spill run layout, read [docs/STORAGE_FORMAT.md](STORAGE_FORMAT.md) (especially §9, *Format versions and compatibility*).
 
-### Authoritative magic numbers and versions in `src/`
+### Authoritative magic numbers and versions
 
 `fdb` checks file identity and format versions for **exact equality** on open in both directions—there is **no in-place migration and no downgrade**, and `checkpoint()` never converts between versions.
 
@@ -475,13 +477,13 @@ Before changing any persisted page, catalog, WAL, CDC, or spill run layout, read
 | `wal.log` frames | `WAL_MAGIC = 0x5741_4C32` (`"WAL2"`) | `WalRecordType` tags `1..=18` | [src/wal/record.rs](../src/wal/record.rs) |
 | `cdc/seg_*.clog` | `SEGMENT_MAGIC = b"FDBC"`, `FRAME_MAGIC = b"CFRM"`, `INDEX_MAGIC = b"CIDX"` | `SEGMENT_VERSION = 1` | [src/cdc/segment.rs](../src/cdc/segment.rs) |
 | `cdc/manifest.current` | `MANIFEST_MAGIC = b"FDSM"` | `MANIFEST_FORMAT_VERSION = 1` | [src/cdc/manifest.rs](../src/cdc/manifest.rs) |
-| `ColumnarBlock` (CDC & `.run`) | `BLOCK_MAGIC = b"FDBB"` | Flags bit 0 `FLAG_HAS_WEIGHTS`, bit 1 `FLAG_HAS_KEYS` | [src/exec/block.rs](../src/exec/block.rs) |
-| Ephemeral `.run` and `.spine` files | `RUN_MAGIC = b"FDBR"` | `RUN_VERSION = 1` | [src/exec/spill/run_file/mod.rs](../src/exec/spill/run_file/mod.rs) |
+| `ColumnarBlock` (CDC & `.run`) | `BLOCK_MAGIC = b"FDBB"` | Flags bit 0 `FLAG_HAS_WEIGHTS`, bit 1 `FLAG_HAS_KEYS` | [crates/fdb-query/src/exec/block.rs](../crates/fdb-query/src/exec/block.rs) |
+| Ephemeral `.run` and `.spine` files | `RUN_MAGIC = b"FDBR"` | `RUN_VERSION = 1` | [crates/fdb-query/src/exec/spill/run_file/mod.rs](../crates/fdb-query/src/exec/spill/run_file/mod.rs) |
 
 ### Checklist for any persisted layout change
 
 - [ ] **Bump the version (and file magic if reusing version numbers or breaking pre-version framing)**:
-  - Update `FORMAT_VERSION` (and `FILE_MAGIC` / `LEGACY_FILE_MAGICS` if changing file identity) in [src/page/meta.rs](../src/page/meta.rs), `WAL_MAGIC` / `WalRecordType` in [src/wal/record.rs](../src/wal/record.rs), `SEGMENT_VERSION` in [src/cdc/segment.rs](../src/cdc/segment.rs), `MANIFEST_FORMAT_VERSION` in [src/cdc/manifest.rs](../src/cdc/manifest.rs), or `RUN_VERSION` in [src/exec/spill/run_file/mod.rs](../src/exec/spill/run_file/mod.rs) as applicable.
+  - Update `FORMAT_VERSION` (and `FILE_MAGIC` / `LEGACY_FILE_MAGICS` if changing file identity) in [src/page/meta.rs](../src/page/meta.rs), `WAL_MAGIC` / `WalRecordType` in [src/wal/record.rs](../src/wal/record.rs), `SEGMENT_VERSION` in [src/cdc/segment.rs](../src/cdc/segment.rs), `MANIFEST_FORMAT_VERSION` in [src/cdc/manifest.rs](../src/cdc/manifest.rs), or `RUN_VERSION` in [crates/fdb-query/src/exec/spill/run_file/mod.rs](../crates/fdb-query/src/exec/spill/run_file/mod.rs) as applicable.
 - [ ] **Fail closed before mutating anything on disk**:
   - Verify that `Database::open` rejects unknown magics (`Error::UnsupportedFileFormat`) and foreign versions (`Error::UnsupportedFormatVersion`) *before* recovery reads or truncates `wal.log`, leaving `data.pax` and `wal.log` byte-identical.
 - [ ] **Bound all untrusted lengths and counts before allocation**:

@@ -18,29 +18,29 @@ thread safety, `Drop` semantics, and conflict-retry patterns.
 
 ## Public API map
 
-The crate root [lib.rs](../src/lib.rs) re-exports the engine surface by functional area:
+The crate root [lib.rs](../src/lib.rs) re-exports the engine surface by functional area. What comes from the crate `fdb-query` is available under `fdb` too, for example as `fdb::exec::ExecBatch`:
 
 | Area | Root re-exports (`fdb::*`) | Source module |
 | --- | --- | --- |
 | Database & transactions | `Database`, `DbConfig`, `DatabaseStats`, `ViewCheckpointStats`, `ViewRecoveryStats`, `Transaction`, `OwnedTransaction` | [db.rs](../src/db/mod.rs) |
-| Schema & values | `TableId`, `IndexId`, `ViewId`, `UserId`, `RowId`, `TxnId`, `PageId`, `Lsn`, `Weight`, `DataType`, `ColumnDef`, `TableSchema`, `IndexDef`, `Value`, `OrdValue`, `Row`, `RowTuple`, `values_to_tuple` | [types.rs](../src/types.rs) |
-| Errors | `Error`, `Result` | [error.rs](../src/error.rs) |
+| Schema & values | `TableId`, `IndexId`, `ViewId`, `UserId`, `RowId`, `TxnId`, `PageId`, `Lsn`, `Weight`, `DataType`, `ColumnDef`, `TableSchema`, `IndexDef`, `Value`, `OrdValue`, `Row`, `RowTuple`, `values_to_tuple` | [types.rs](../crates/fdb-query/src/types.rs) |
+| Errors | `Error`, `Result` | [error.rs](../crates/fdb-query/src/error.rs) |
 | Storage, WAL & hints | `DEFAULT_PAGE_SIZE`, `BufferPoolStats`, `FetchHint`, `GroupCommitConfig`, `WalStats`, `HintSweeperConfig`, `HintSweeperStats`, `HintSweepResult`, `VacuumStats`, `VacuumStep`, `TableMorselPlan`, `ViewRefreshMode` | [page/mod.rs](../src/page/mod.rs), [buffer_pool.rs](../src/storage/buffer_pool.rs), [manager.rs](../src/wal/manager.rs), [hint_sweeper.rs](../src/mvcc/hint_sweeper.rs), [btree/mod.rs](../src/btree/mod.rs), [meta.rs](../src/page/meta.rs) |
-| Arrow scans & predicates | `ArrowPaxBatch`, `PaxRangeCursor`, `PaxScanConfig`, `ColumnPredicate`, `NumericAggSummary`, `aggregate_i64_batches`, `aggregate_f64_batches`, `DEFAULT_CURSOR_CHUNK_LEAVES`, `DEFAULT_TARGET_BATCH_SIZE` | [exec/mod.rs](../src/exec/mod.rs), [cursor.rs](../src/exec/cursor.rs) |
-| Vectorized pipelines & spill | `ExecBatch`, `ExecBatchCoalescer`, `ExecContext`, `ExecutionConfig`, `ExecutionStats`, `AtomicExecutionStats`, `Pipeline`, `PipelineBatchIter`, `PipelineSource`, `VectorizedOp`, `PipelineSink`, `BoxedSource`, `BoxedOp`, `BoxedSink`, `execute_pipeline`, `execute_pipelines`, `VecExpr`, `ColumnarValue`, `MemoryManager`, `MemoryReservation`, `SpillManager`, `MergeCursor`, `MergeMode`, `DEFAULT_MEMORY_LIMIT_BYTES`, `DEFAULT_SPILL_TRIGGER_RATIO`, `DEFAULT_SPINE_MEM_BUDGET_BYTES`, `MAX_WORKER_THREADS` | [exec/mod.rs](../src/exec/mod.rs), [batch.rs](../src/exec/batch.rs), [pipeline/mod.rs](../src/exec/pipeline/mod.rs), [spill/mod.rs](../src/exec/spill/mod.rs) |
-| Execution telemetry | `RecursionProgress`, `ExecutionProgress`, `RecursiveTelemetry`, `RecursionTermination`, `StageTelemetry`, `StageKey`, `AnalyzeTelemetry` | [exec/telemetry.rs](../src/exec/telemetry.rs) |
-| SQL engine | `SqlSession`, `SqlResult`, `SqlBatchStream`, `PreparedStatement`, `ColumnMeta`, `CancelToken`, `ReadOnlyGuard`, `StatementKind`, `ViewReader`, `ViewRows`, `ViewChange` | [sql/mod.rs](../src/sql/mod.rs), [executor.rs](../src/sql/executor.rs), [statement_plan.rs](../src/sql/statement_plan.rs), [sql/types.rs](../src/sql/types.rs) |
+| Arrow scans & predicates | `ArrowPaxBatch`, `PaxRangeCursor`, `PaxScanConfig`, `ColumnPredicate`, `NumericAggSummary`, `aggregate_i64_batches`, `aggregate_f64_batches`, `DEFAULT_CURSOR_CHUNK_LEAVES`, `DEFAULT_TARGET_BATCH_SIZE` | [exec/mod.rs](../crates/fdb-query/src/exec/mod.rs), [cursor.rs](../src/exec/cursor.rs) |
+| Vectorized pipelines & spill | `ExecBatch`, `ExecBatchCoalescer`, `ExecContext`, `ExecutionConfig`, `ExecutionStats`, `AtomicExecutionStats`, `Pipeline`, `PipelineBatchIter`, `PipelineSource`, `VectorizedOp`, `PipelineSink`, `BoxedSource`, `BoxedOp`, `BoxedSink`, `execute_pipeline`, `execute_pipelines`, `VecExpr`, `ColumnarValue`, `MemoryManager`, `MemoryReservation`, `SpillManager`, `MergeCursor`, `MergeMode`, `DEFAULT_MEMORY_LIMIT_BYTES`, `DEFAULT_SPILL_TRIGGER_RATIO`, `DEFAULT_SPINE_MEM_BUDGET_BYTES`, `MAX_WORKER_THREADS` | [exec/mod.rs](../crates/fdb-query/src/exec/mod.rs), [batch.rs](../crates/fdb-query/src/exec/batch.rs), [pipeline/mod.rs](../crates/fdb-query/src/exec/pipeline/mod.rs), [spill/mod.rs](../crates/fdb-query/src/exec/spill/mod.rs) |
+| Execution telemetry | `RecursionProgress`, `ExecutionProgress`, `RecursiveTelemetry`, `RecursionTermination`, `StageTelemetry`, `StageKey`, `AnalyzeTelemetry` | [exec/telemetry.rs](../crates/fdb-query/src/exec/telemetry.rs) |
+| SQL engine | `SqlSession`, `SqlResult`, `SqlBatchStream`, `PreparedStatement`, `ColumnMeta`, `CancelToken`, `ReadOnlyGuard`, `StatementKind`, `ViewReader`, `ViewRows`, `ViewChange` | [sql/mod.rs](../src/sql/mod.rs), [executor.rs](../src/sql/executor.rs), [statement_plan.rs](../src/sql/statement_plan.rs), [sql/types.rs](../crates/fdb-query/src/sql/types.rs) |
 | Logical CDC | `CdcConfig`, `CdcCaptureMode`, `CdcRecordingScope`, `CdcRetentionOverride`, `CdcEffectiveRetention`, `CdcLog`, `CdcReader`, `CdcBatch`, `CdcEntry`, `CdcDdlEvent`, `CdcSlot`, `CdcViewSnapshot`, `CdcStats`, `ViewCdcStats`, `CdcDegradation`, `DEFAULT_CDC_SEGMENT_SIZE_BYTES`, `DEFAULT_CDC_MAX_RETENTION_BYTES`, `DEFAULT_CDC_WAL_CHUNK_ROWS`, `DEFAULT_CDC_WAL_CHUNK_BYTES`, `MIN_CDC_WAL_CHUNK_BYTES`, `DEFAULT_CDC_MAX_TXN_DELTA_ROWS`, `DEFAULT_CDC_MAX_TXN_DELTA_BYTES`, `MAX_FRAME_PAYLOAD_LEN` | [cdc/mod.rs](../src/cdc/mod.rs), [cdc/log.rs](../src/cdc/log.rs), [cdc/reader.rs](../src/cdc/reader.rs) |
 | Z-set ingestion | `IngestTarget`, `IngestDelta`, `IngestCounts`, `IngestConfig`, `RowConflict`, `ConflictKind`, `IngestStream`, `IngestPosition`, `IngestStreamInfo`, `PushOutcome` | [ingest/mod.rs](../src/ingest/mod.rs) |
 | Copies of other databases | `Subscription`, `StepOutcome`, `SubscriptionWorker`, `SubscriptionStatus`, `SubscriptionActivity`, `SubscriptionOptions`, `ReplicationScope`, `SubscriptionEntry`, `SubscriptionState`, `OnDrop`, `AbandonedSlot`, `ReplicationSource`, `DatabaseSource`, `SnapshotEvent`, `SourceEvent`, `SourceIdentity`, `SourceSlotState`, `RestrictedScope`, `SlotRights` | [ingest/subscriber.rs](../src/ingest/subscriber.rs), [ingest/source.rs](../src/ingest/source.rs), [rights/scope.rs](../src/rights/scope.rs) |
-| DBSP, spines & live views | `AbelianGroup`, `ZSet`, `IndexedZSet`, `ArrowZSetBatch`, `Delay`, `Integrate`, `Differentiate`, `IncrementalFilter`, `IncrementalMap`, `IncrementalDistinct`, `IncrementalGroupBy`, `IncrementalJoin`, `AggSpec`, `AggValue`, `ColumnarSpine`, `SpineKeySpec`, `SpineSnapshot`, `SpineStats`, `DbspCircuit`, `MaterializedView`, `ViewSpineStats` | [dbsp/mod.rs](../src/dbsp/mod.rs), [zset.rs](../src/dbsp/zset.rs), [operator.rs](../src/dbsp/operator.rs), [circuit.rs](../src/dbsp/circuit/mod.rs), [view.rs](../src/dbsp/view.rs), [spine.rs](../src/exec/spill/spine/mod.rs) |
+| DBSP, spines & live views | `AbelianGroup`, `ZSet`, `IndexedZSet`, `ArrowZSetBatch`, `Delay`, `Integrate`, `Differentiate`, `IncrementalFilter`, `IncrementalMap`, `IncrementalDistinct`, `IncrementalGroupBy`, `IncrementalJoin`, `AggSpec`, `AggValue`, `ColumnarSpine`, `SpineKeySpec`, `SpineSnapshot`, `SpineStats`, `DbspCircuit`, `MaterializedView`, `ViewSpineStats` | [dbsp/mod.rs](../src/dbsp/mod.rs), [zset.rs](../crates/fdb-query/src/dbsp/zset.rs), [operator.rs](../crates/fdb-query/src/dbsp/operator.rs), [circuit.rs](../crates/fdb-query/src/dbsp/circuit/mod.rs), [view.rs](../src/dbsp/view.rs), [spine.rs](../crates/fdb-query/src/exec/spill/spine/mod.rs) |
 
 Two useful types are public in submodules rather than re-exported at the crate root:
 
 - `fdb::wal::recovery::RecoveryResult` ([recovery.rs](../src/wal/recovery.rs)), returned by
   `Database::last_recovery()`.
 - `fdb::index::key::{encode_key_prefix, encode_scan_bounds, prefix_successor}`
-  ([key.rs](../src/index/key.rs)), used to build byte bounds for `index_scan_range()`.
+  ([key.rs](../crates/fdb-query/src/index/key.rs)), used to build byte bounds for `index_scan_range()`.
 
 ## Opening and configuring a `Database`
 
@@ -192,7 +192,7 @@ The change is durable when the call returns, also if `sync_on_commit` is off. Af
 
 A change can also drop [views that users created](SQL.md#views-of-a-user). They are unreadable when the call returns. If removing one from disk fails, the call still succeeds, and the next change or the next open removes it.
 
-### Data types and `Value` mapping ([types.rs](../src/types.rs))
+### Data types and `Value` mapping ([types.rs](../crates/fdb-query/src/types.rs))
 
 Every `ColumnDef` pairs a column name, `DataType`, `nullable: bool`, and optional `default: Option<Value>`
 (set via `ColumnDef::new(name, data_type, nullable).with_default(val)`).
@@ -651,7 +651,7 @@ worker.stop()?;
 ## Arrow batch scans, cursors, and morsel parallelism
 
 Both `Transaction<'db>` and `OwnedTransaction` expose four Arrow-native scan methods over
-half-open `Range<RowId>` ranges ([db.rs](../src/db/mod.rs), [exec/mod.rs](../src/exec/mod.rs)):
+half-open `Range<RowId>` ranges ([db.rs](../src/db/mod.rs), [exec/mod.rs](../crates/fdb-query/src/exec/mod.rs)):
 
 | Method | Return type | When to use |
 | --- | --- | --- |
@@ -712,7 +712,7 @@ still be in their buffers, for example the one that `NULLIF` in a view has remov
 
 A subscription of the host itself, with `DatabaseSource::new`, has no limits.
 
-### `PaxRangeCursor<'a>` and `ArrowPaxBatch` ([exec/cursor.rs](../src/exec/cursor.rs), [exec/mod.rs](../src/exec/mod.rs))
+### `PaxRangeCursor<'a>` and `ArrowPaxBatch` ([exec/cursor.rs](../src/exec/cursor.rs), [exec/mod.rs](../crates/fdb-query/src/exec/mod.rs))
 
 `PaxRangeCursor<'a>` snapshots bounded chunks of leaves (`config.exec.cursor_chunk_leaves`,
 ramping from 4 up to the configured max) under a brief `smo_lock.read()` and releases the lock
@@ -826,9 +826,9 @@ fn main() -> fdb::Result<()> {
 ### Vectorized pipeline and out-of-core execution building blocks
 
 For contributors and advanced embedders constructing custom push pipelines directly on top of the
-execution runtime, `src/lib.rs` re-exports the core primitives from [exec/mod.rs](../src/exec/mod.rs),
-[batch.rs](../src/exec/batch.rs), [pipeline/mod.rs](../src/exec/pipeline/mod.rs), and
-[spill/mod.rs](../src/exec/spill/mod.rs):
+execution runtime, `src/lib.rs` re-exports the core primitives from [exec/mod.rs](../crates/fdb-query/src/exec/mod.rs),
+[batch.rs](../crates/fdb-query/src/exec/batch.rs), [pipeline/mod.rs](../crates/fdb-query/src/exec/pipeline/mod.rs), and
+[spill/mod.rs](../crates/fdb-query/src/exec/spill/mod.rs):
 
 | Symbol(s) | Role |
 | --- | --- |
@@ -1513,11 +1513,11 @@ unnecessary recovery work:
 | `SqlBatchStream<'a>` ([executor.rs](../src/sql/executor.rs)) | Drops its `StreamInner` (releasing PAX cursors and buffers) **before** dropping `StreamTxn`, which drops any owned `ReadOnlyGuard` and unpins the autocommit snapshot. | Drain, `cancel()`, or drop streams promptly so GC and DDL are not blocked. |
 | `PaxRangeCursor<'a>` ([exec/cursor.rs](../src/exec/cursor.rs)) | Drops buffered leaf `Buffer` handles and releases any internal historical read guard. | Drop promptly when stopping a scan early. |
 | `CdcReader` ([cdc/reader.rs](../src/cdc/reader.rs)) | Closes its open segment file handle. Does **not** acknowledge or drop any CDC slot. | For durable delivery use `CdcSlotReader::ack` after destination commit. |
-| `MemoryReservation` ([memory.rs](../src/exec/spill/memory.rs)) | Atomically returns all reserved bytes to `MemoryManager` and the query's `QueryMemoryAccount`. | Let RAII release memory automatically on scope exit or error. |
+| `MemoryReservation` ([memory.rs](../crates/fdb-query/src/exec/spill/memory.rs)) | Atomically returns all reserved bytes to `MemoryManager` and the query's `QueryMemoryAccount`. | Let RAII release memory automatically on scope exit or error. |
 
 ## Error handling and retry patterns
 
-`fdb::Result<T>` is `std::result::Result<T, fdb::Error>` ([error.rs](../src/error.rs)). Every error
+`fdb::Result<T>` is `std::result::Result<T, fdb::Error>` ([error.rs](../crates/fdb-query/src/error.rs)). Every error
 falls into a clear operational action class (see [ERRORS.md](ERRORS.md) for the complete variant
 catalog):
 
