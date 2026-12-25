@@ -1,6 +1,6 @@
 # A new view with a time limit can lack commits
 
-**Status:** Fixed on 2026-12-24, see [Fix](#fix). Found on 2026-12-24, line numbers refer to `d093fac`.
+**Status:** Fixed on 2026-12-24, see [Fix](#fix). Found on 2026-12-24, line numbers refer to `ca5c05c`.
 
 | | |
 | --- | --- |
@@ -63,12 +63,12 @@ again.
 
 | | Failed | Rows in the view |
 | --- | --- | --- |
-| `d093fac` | 20 of 20 | 65 to 175 of 203 |
+| `ca5c05c` | 20 of 20 | 65 to 175 of 203 |
 | With only the reader set back at line 1366 | 0 of 20 | 203 of 203 |
 
 ## Reproduce
 
-Add this to `src/db/tests/in_memory_views.rs` of `d093fac`. It commits 200 rows right
+Add this to `src/db/tests/in_memory_views.rs` of `ca5c05c`. It commits 200 rows right
 before the view keeps others out for the first time. In a debug build, reading them takes longer than 1 ms.
 
 ```rust
@@ -126,7 +126,7 @@ have the same hook:
 
 | | Failed |
 | --- | --- |
-| `f66e555`, without the fix | 40 of 40 |
+| `30292d8`, without the fix | 40 of 40 |
 | With the fix | 0 of 100 |
 | With the fix, release build | 0 of 60 |
 

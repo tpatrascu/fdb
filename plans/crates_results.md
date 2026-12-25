@@ -10,12 +10,12 @@
 
 | Phase | Step of the specification | State | Commit | Section |
 | --- | --- | --- | --- | --- |
-| Q1 — Baseline, layers, small things | 1 | Done, two rounds of the baseline are missing | `d093fac` | [5](#5-q1--baseline-layers-small-things) |
-| Q2 — Queries and other statements | 2 | Done | `f66e555` | [6](#6-q2--queries-and-other-statements) |
-| Q3 — Rights and ordinary views in the binder | 2 | Done | `2affbf7` | [7](#7-q3--rights-and-ordinary-views-in-the-binder) |
-| Q4 — Planning | 3 | Done | `f78d33a` | [8](#8-q4--planning) |
-| Q5 — Running | 4 | Done | `a9d353b` | [9](#9-q5--running) |
-| Q6 — Spilling, helper threads, test hooks | 5 | Done | This commit | [10](#10-q6--spilling-helper-threads-test-hooks) |
+| Q1 — Baseline, layers, small things | 1 | Done, two rounds of the baseline are missing | `ca5c05c` | [5](#5-q1--baseline-layers-small-things) |
+| Q2 — Queries and other statements | 2 | Done | `30292d8` | [6](#6-q2--queries-and-other-statements) |
+| Q3 — Rights and ordinary views in the binder | 2 | Done | `b402629` | [7](#7-q3--rights-and-ordinary-views-in-the-binder) |
+| Q4 — Planning | 3 | Done | `95cd50c` | [8](#8-q4--planning) |
+| Q5 — Running | 4 | Done | `6419ffd` | [9](#9-q5--running) |
+| Q6 — Spilling, helper threads, test hooks | 5 | Done | `cf0911f` | [10](#10-q6--spilling-helper-threads-test-hooks) |
 | Q7 — Move the files | 6 | Not started | | |
 | Q8 — `LocalView` | 7 | Not started | | |
 | Q9 — Parameters | 7 | Not started | | |
@@ -230,7 +230,7 @@ There are no measurements, because no code that runs has changed.
 - **Cause.** `replay_view_seed_tail` in [`db/views.rs`](../src/db/views.rs) first reads a burst of commits and then applies it. If the time limit ends while it reads, it returns `Cancelled` without setting the reader back. Since F11, `create` then tries again and goes on after the commits that it never applied. If applying them is what fails, the reader is set back, so that case is correct.
 - **Proof.** A test that adds 200 commits right before the end of the creation fails in 20 of 20 runs. With `reader.rewind_to(start)` before that `return`, it passes in 20 of 20.
 - **Who is affected.** Only views in memory with a limit for the time of a step, created while others write. Without a limit, nothing tries again after `Cancelled`.
-- **Fix.** The reader is now set back after every error while it reads, and the test is part of the suite. See the [bug report](../review/d093fac/VIEW_SEED_TIMEOUT_LOSES_COMMITS_BUG.md).
+- **Fix.** The reader is now set back after every error while it reads, and the test is part of the suite. See the [bug report](../review/ca5c05c/VIEW_SEED_TIMEOUT_LOSES_COMMITS_BUG.md).
 
 ### Protections removed
 
