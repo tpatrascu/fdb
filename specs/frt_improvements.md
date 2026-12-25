@@ -1,6 +1,6 @@
 # Improvements for FRT: performance and security
 
-**Status:** FI-1 to FI-12 are implemented and were checked together on 2026-12-24 ([results](../plans/frt_improvements_results.md#15-f11--release-checks)). FI-11 does not reliably keep its target of 10 ms on a slow disk. FI-13 has a [specification](crates.md), and its code is open. The text below describes the state before that, and notes in italics say where the result differs.
+**Status:** FI-1 to FI-12 are implemented and were checked together on 2026-12-24 ([results](../plans/frt_improvements_results.md#15-f11--release-checks)). FI-11 does not reliably keep its target of 10 ms on a slow disk. FI-13 has a [specification](crates.md), and its code is open. [FI-14](#fi-14-long-values-count-toward-the-memory-limit) was added on 2026-12-25 and is open. The text about FI-1 to FI-13 describes the state before that, and notes in italics say where the result differs.
 **Based on:** commit `7017bb2`, its code and documentation, and measurements ([appendix A](#appendix-a-measurements)).
 
 The [FRT runtime](../../frt/specs/frt_design_v1.md) uses fdb inside a **store**: one process per database that runs the queries, live queries and changes of several apps. The apps may be hostile. A live query is a materialized view `REFRESH SYNC IN MEMORY`, which the store creates with the rights of the app.
@@ -24,6 +24,7 @@ fdb already keeps hidden data hidden. What is missing is protection against **on
 | [FI-11](#fi-11-maintenance-in-short-steps) | Checkpoint, `VACUUM` and `CREATE INDEX` in short steps | Performance | Writes wait 0.24 to 0.33 s at 300,000 rows | Before large databases |
 | [FI-12](#fi-12-no-wakeups-while-idle) | No wakeups while idle | Energy | 10 per second and database | Soon, small change |
 | [FI-13](#fi-13-dbsp-sql-and-execution-without-storage) | DBSP, SQL and execution as crates without storage | Both | One crate | FRT step 1 |
+| [FI-14](#fi-14-long-values-count-toward-the-memory-limit) | Long values count toward the memory limit | Security | `SELECT id` used 801 MB with a limit of 16 MiB | Before the first step of the store is finished, small change |
 
 **Recommended order:** FI-1, FI-8, FI-9, FI-10 and FI-12 first, because they are small. Then FI-2 to FI-5, which the store needs before it runs apps that nobody has checked.
 
@@ -150,6 +151,32 @@ This also changes a decision, IMV-10 and IMV-11 of [in-memory views](inmemory.md
 
 **Proposal.** Create all files with `0600` and directories with `0700`. The modes of existing files stay.
 
+### FI-14: Long values count toward the memory limit
+
+**Problem.** With `statement_memory_limit_bytes` at 16 MiB, a query can use many times as much if the table has long values, which are those on overflow pages. Joins, sorts, groups and table scans are not the reason: once the query is planned, they needed 12 to 22 MB, and a scan ends its batches at 4 MB. There are two gaps:
+
+1. **Planning reads long values for statistics.** `btree::sample_table_rows` reads all columns of every live row on up to 8 leaves, and nothing counts this memory. `column_stats_from_sample` then copies each value once more as a key. As a leaf holds only 16 bytes of a long value, it can have hundreds of such rows. It makes no difference which columns the query uses.
+2. **An index scan reads up to 64 rows before it looks at their size.** `IndexScanSource::pull_batch` checks its budget only after each call of `next_owned_index_rows`. With long rows, the query can then even fail, although a table scan would return the same rows.
+
+| Query, limit 16 MiB | Memory today | Trial |
+| --- | --- | --- |
+| `SELECT id`, 1,000 rows of 100 KB | 200 MB, 0.45 s | below 1 MB, 2 ms |
+| `SELECT id`, 4,000 rows of 100 KB | 623 MB, 1.1 to 1.6 s | below 1 MB, 5 ms |
+| `SELECT id`, 400 rows of 1 MB | 801 MB, 1.5 to 1.6 s | below 1 MB, 1 ms |
+| `SELECT *`, 1,000 rows of 100 KB | 200 MB | 12 MB |
+| `SELECT *`, 200 rows of 1 MB through the index | 132 MB, then `MemoryLimitExceeded` | 10 MB, all rows |
+
+The first gap has no fixed upper bound, because it grows with the length of the values. An app that may write to a table can therefore use up the memory of the store, and with it stop all other apps. The statistics are cached, but only until the table has a new structure or another estimated number of rows. According to the code, the sample also holds `checkpoint_gate` and `smo_lock` for reading, so splits of leaves have to wait. I did not measure that.
+
+**Proposal.**
+
+1. **Never read overflow pages for statistics.** Each long value counts as a value of its own, for example by the number of its first page, which is in the leaf. Then the sample reads at most 8 leaves. The number of distinct values is too high for a column in which long values repeat. That only affects estimates, never results.
+2. **Give `next_owned_index_rows` the remaining number of bytes.** It stops when they are used up, but returns at least one row. The cursor keeps the keys that it has not used yet.
+
+**Trial.** In a temporary copy, the statistics used the length and the first four bytes of a long value instead of its contents. This saves the same memory, but values that begin alike count as equal, so the proposal is better. The index scan first read one row and then as many as fit on average. I did not run fdb's own tests with these changes, nor measure whether short rows get slower.
+
+**Done when** none of the queries above needs more than 32 MB with a limit of 16 MiB, also right after opening and with values of 4 MB. An index scan returns the same rows as a table scan, and queries on short rows do not get slower.
+
 ## 3. Performance
 
 ### FI-9: `LIMIT` views read only what they need
@@ -271,4 +298,6 @@ The high p99 in the first column is the effect described in [FI-10](#fi-10-do-no
 | `LIMIT 100` | 1.29 ms | 1.29 ms |
 | `LIMIT 1000` | 1.57 ms | 1.52 ms |
 
-**Trial patches.** They were made in a temporary copy, only to see whether the ideas work, and are not in this repository. With them, 240 comparisons of four views with their queries were equal during 3,000 random changes. I did not run fdb's own tests with them.
+**Long values ([FI-14](#fi-14-long-values-count-toward-the-memory-limit)),** measured on 2026-12-25 at `8366dba`. A program counted all bytes that were allocated while a query ran, from planning to the last batch. Default settings, database in memory-backed files, one worker thread, single runs. The tables have a `BIGINT` key, a number and one text. In the last row of the table, 200 long rows are among 60,000 short ones, and the statistics were cached before. With cached statistics, scan, filter, join, sort and grouping of 1,000 rows of 100 KB needed 12 to 22 MB.
+
+**Trial patches of 2026-12-23.** They were made in a temporary copy, only to see whether the ideas work, and are not in this repository. With them, 240 comparisons of four views with their queries were equal during 3,000 random changes. I did not run fdb's own tests with them.
