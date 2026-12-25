@@ -1157,7 +1157,8 @@ session.set_cancel_token(None);
 - **A cancelled `COMMIT` rolls everything back** and ends the transaction. Views that it was
   computing stay as they were, and no in-memory view is evicted. Once the commit is being written to
   the log it can no longer be cancelled, and succeeds.
-- **A stream** returns `Some(Err(Error::Cancelled))` once, then `None`. Its own token ends it
+- **A stream** returns `Some(Err(Error::Cancelled))` once, then `None`, also if it was cancelled
+  while it computed a batch. If it ends without the error, no row is missing. Its own token ends it
   without an error.
 
 A statement notices the token within a few milliseconds. Some work is always finished, so the call

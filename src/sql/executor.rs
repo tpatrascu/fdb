@@ -342,6 +342,13 @@ impl<'a> SqlBatchStream<'a> {
                         Err(e) => self.finish(Some(e)),
                     },
                     Ok(None) => self.finish(None),
+                    // Only its own token ends a stream without an error.
+                    Err(Error::Cancelled)
+                        if self.cancelled.own.is_cancelled()
+                            && !self.cancelled.is_cancelled_by_session() =>
+                    {
+                        self.finish(None)
+                    }
                     Err(e) => self.finish(Some(e)),
                 }
             }

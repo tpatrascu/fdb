@@ -671,6 +671,7 @@ Contributors implementing custom sources, operators, or sinks must satisfy this 
 
 - **Query-wide cancellation (`ctx.is_cancelled() == true`)**: Workers exit promptly, and `execute_pipeline` returns `Err(Error::Cancelled)` **without** calling `combine` or `finalize` (releasing all RAII `MemoryReservation`s and `SpillFile`s on drop).
 - **Pipeline-local early stop (`Ok(false)` from an operator or sink, e.g. `LIMIT` satisfied)**: Stops pulling upstream batches, drains downstream flushers, and **cleanly runs `combine` and `finalize`** so collected rows are preserved.
+- **Lazy final stage**: Sources and operators that notice the token may stop as if there were no more rows. `PipelineBatchIter::next_batch` then returns `Err(Error::Cancelled)`, so `Ok(None)` always means that all rows were read. `SqlBatchStream` turns the error into `None` if only its own token was cancelled.
 
 Everything outside of the pipelines finds the token of the session through the thread, in [`exec/stop.rs`](../src/exec/stop.rs):
 

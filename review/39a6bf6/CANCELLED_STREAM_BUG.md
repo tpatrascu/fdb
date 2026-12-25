@@ -1,6 +1,6 @@
 # A cancelled stream can end without an error
 
-**Status:** Open. Found on 2026-12-25, line numbers refer to `39a6bf6`.
+**Status:** Fixed on 2026-12-25, see [Fix](#fix). Found on 2026-12-25, line numbers refer to `39a6bf6`.
 
 ## Summary
 
@@ -69,6 +69,31 @@ Whether the error appears therefore depends on which place notices the token fir
 
 The existing test, `a_stream_ends_with_its_own_token_and_fails_with_that_of_the_session` in
 `tests/cancel_tests.rs`, only cancels between two batches. There the first check finds it.
+
+## Fix
+
+The fix is not the one [proposed below](#proposed-fix), but in `PipelineBatchIter::next_batch`, which
+produces the batches. It now returns `Err(Cancelled)` if the work ends without a batch after a cancel.
+`None` therefore always means that all rows were read. This also fixed two faults that were not known
+when this report was written:
+
+| Fault | Before the fix |
+| --- | --- |
+| `CREATE TEMP TABLE ... AS` in a transaction reads its query with the same iterator. When cancelled, it could report success and keep a table with rows missing. Outside of a transaction, the commit noticed the token | An endless query, cancelled within 5 ms, reported success |
+| A stream whose own token was cancelled during a batch could end with `Error::Cancelled` instead of `None` | 37 of 40 attempts with a join, 1 of 40 with `generate_series` |
+
+For the second one, `SqlBatchStream` now turns the error into `None` if only its own token was
+cancelled.
+
+`tests/cancel_tests.rs` has three new tests. Without the fix all of them fail, the second one in 10 of
+10 runs. With it, they passed in 20 of 20.
+
+- `a_stream_cancelled_during_a_batch_ends_like_one_cancelled_before_it`
+- `a_cancelled_stream_never_ends_as_if_it_were_complete`
+- `a_cancelled_temporary_table_is_not_created_with_a_part_of_its_rows`
+
+Three unit tests in `src/exec/pipeline/scheduler/tests.rs` expected `None` from the iterator after a
+cancel. They now expect the error, and still check that everything is released.
 
 ## Proposed fix
 

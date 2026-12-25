@@ -864,6 +864,135 @@ fn a_stream_ends_with_its_own_token_and_fails_with_that_of_the_session() {
     std::fs::remove_dir_all(template).unwrap();
 }
 
+/// Never returns a row, so only a cancel ends it.
+const ENDLESS: &str = "SELECT n FROM generate_series(1, 1000000000000) AS g (n) WHERE n < 0";
+
+/// Cancel `token` from another thread `delay` after `work` begins.
+fn cancel_during<T>(token: &CancelToken, delay: Duration, work: impl FnOnce() -> T) -> T {
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            std::thread::sleep(delay);
+            token.cancel();
+        });
+        work()
+    })
+}
+
+/// Other than above, the token is cancelled while the stream looks for its next batch.
+#[test]
+fn a_stream_cancelled_during_a_batch_ends_like_one_cancelled_before_it() {
+    let template = TestDb::template(5_000);
+    let mut db = TestDb::copy_of(&template, true);
+    let mut random = Random::new("during_a_batch");
+    // The first one is cancelled in its source, the other one mostly in its join.
+    let join = "SELECT a.id FROM t a JOIN t b ON a.g = b.g WHERE a.n + b.n < 0";
+    for workers in [1, 4] {
+        db.sql(&format!("SET worker_threads = {workers}"));
+        for (query, endless) in [(ENDLESS, true), (join, false)] {
+            for attempt in 0..20 {
+                let what = format!("{query}, {workers} workers, attempt {attempt}");
+                let delay = Duration::from_millis(5).mul_f64(random.next());
+
+                let session = CancelToken::new();
+                db.s.set_cancel_token(Some(session.clone()));
+                let mut stream = db.s.execute_stream(query).unwrap();
+                let end = cancel_during(&session, delay, || stream.next_batch());
+                match end {
+                    Some(Err(Error::Cancelled)) => {}
+                    None if !endless => {}
+                    end => panic!("{what}: {:?}", end.map(|b| b.map(|b| b.num_rows()))),
+                }
+                assert!(stream.next_batch().is_none(), "{what}");
+                drop(stream);
+
+                db.s.set_cancel_token(Some(CancelToken::new()));
+                let mut stream = db.s.execute_stream(query).unwrap();
+                let own = stream.cancel_token();
+                let end = cancel_during(&own, delay, || stream.next_batch());
+                assert!(end.is_none(), "{what}, own token: {:?}", end.unwrap().err());
+                assert!(stream.next_batch().is_none(), "{what}, own token");
+            }
+        }
+    }
+    std::fs::remove_dir_all(db.close()).unwrap();
+    std::fs::remove_dir_all(template).unwrap();
+}
+
+#[test]
+fn a_cancelled_stream_never_ends_as_if_it_were_complete() {
+    const ROWS: usize = 60_000;
+    let template = TestDb::template(10);
+    let mut db = TestDb::copy_of(&template, true);
+    db.sql(&format!(
+        "CREATE TABLE many (id BIGINT PRIMARY KEY, s VARCHAR);
+         INSERT INTO many SELECT i, 'some text ' || CAST(i AS VARCHAR) FROM generate_series(1, {ROWS}) AS x(i)"
+    ));
+    let mut random = Random::new("as_if_complete");
+    for workers in [1, 4] {
+        db.sql(&format!("SET worker_threads = {workers}"));
+        let read = |s: &SqlSession| -> Result<usize, Error> {
+            let mut rows = 0;
+            for batch in s.execute_stream("SELECT id, s || 'x' FROM many")? {
+                rows += batch?.num_rows();
+            }
+            Ok(rows)
+        };
+        // The first time, its pages are not in memory yet.
+        assert_eq!(read(&db.s).unwrap(), ROWS);
+        let start = Instant::now();
+        assert_eq!(read(&db.s).unwrap(), ROWS);
+        let time = start.elapsed();
+        let (mut cancelled, mut complete) = (0, 0);
+        for _ in 0..30 {
+            let delay = time.mul_f64(random.next());
+            match cancelled_after(&mut db.s, delay, |s| read(s)).0 {
+                Ok(rows) => {
+                    assert_eq!(rows, ROWS, "{workers} workers");
+                    complete += 1;
+                }
+                Err(Error::Cancelled) => cancelled += 1,
+                Err(err) => panic!("{err:?}"),
+            }
+        }
+        println!("{workers} workers: {cancelled} cancelled, {complete} complete");
+        assert!(cancelled > 0);
+    }
+    std::fs::remove_dir_all(db.close()).unwrap();
+    std::fs::remove_dir_all(template).unwrap();
+}
+
+/// It reads its query batch by batch, like a stream.
+#[test]
+fn a_cancelled_temporary_table_is_not_created_with_a_part_of_its_rows() {
+    let template = TestDb::template(10);
+    let mut db = TestDb::copy_of(&template, true);
+    let mut random = Random::new("temporary_table");
+    let sql = format!("CREATE TEMP TABLE own AS {ENDLESS}");
+    for workers in [1, 4] {
+        db.sql(&format!("SET worker_threads = {workers}"));
+        for in_txn in [false, true] {
+            for _ in 0..10 {
+                if in_txn {
+                    db.sql("BEGIN");
+                }
+                let delay = Duration::from_millis(5).mul_f64(random.next());
+                let (result, _) = cancelled_after(&mut db.s, delay, |s| s.execute(&sql));
+                let what = format!("{workers} workers, in_txn {in_txn}");
+                assert!(
+                    matches!(result, Err(Error::Cancelled)),
+                    "{what}: {result:?}"
+                );
+                if in_txn {
+                    db.sql("ROLLBACK");
+                }
+                assert!(db.s.execute("SELECT * FROM own").is_err(), "{what}");
+            }
+        }
+    }
+    std::fs::remove_dir_all(db.close()).unwrap();
+    std::fs::remove_dir_all(template).unwrap();
+}
+
 /// A table that exists cannot be dropped while another transaction is active.
 #[test]
 fn create_table_as_leaves_no_empty_table_behind() {

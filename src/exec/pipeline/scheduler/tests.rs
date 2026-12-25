@@ -464,7 +464,7 @@ fn cancelled_pull_releases_resources_and_discards_queued_output() {
     assert!(source.is_file() && op.is_file());
 
     cancelled.store(true, Ordering::Relaxed);
-    assert!(iter.next_batch(&ctx).unwrap().is_none());
+    assert!(matches!(iter.next_batch(&ctx), Err(Error::Cancelled)));
     assert_eq!(ctx.memory_manager().used_bytes(), 0);
     assert_eq!(ctx.spill_manager().active_file_count(), 0);
     assert!(!source.exists() && !op.exists());
@@ -1096,12 +1096,12 @@ fn pipeline_batch_iter_buffering_early_stop_cancellation_and_amplification_bound
     assert_eq!(stats.snapshot().batches_processed, 1);
     assert_eq!(iter.buffered_len(), 1);
 
-    // Cancel while 1 buffered batch remains -> must discard buffered and return Ok(None).
+    // Cancel while 1 buffered batch remains -> must discard buffered and fail.
     ctx.cancel();
-    assert!(iter.next_batch(&ctx).unwrap().is_none());
+    assert!(matches!(iter.next_batch(&ctx), Err(Error::Cancelled)));
     assert_eq!(iter.buffered_len(), 0);
 
-    // 2. Pre-cancelled PipelineBatchIter returns Ok(None) with 0 pipelines_executed.
+    // 2. Pre-cancelled PipelineBatchIter fails with 0 pipelines_executed.
     let pre_stats = AtomicExecutionStats::default();
     let pre_cancel = AtomicBool::new(true);
     let pre_ctx = ExecContext::for_test(&[], &cfg, &pre_stats, &pre_cancel);
@@ -1109,7 +1109,10 @@ fn pipeline_batch_iter_buffering_early_stop_cancellation_and_amplification_bound
         BoxedSource::new(VecMorselSource::new(make_batches(&schema, 2, 2))),
         vec![],
     );
-    assert!(pre_iter.next_batch(&pre_ctx).unwrap().is_none());
+    assert!(matches!(
+        pre_iter.next_batch(&pre_ctx),
+        Err(Error::Cancelled)
+    ));
     assert_eq!(pre_stats.snapshot().pipelines_executed, 0);
 
     // 3. LIMIT 0 terminates before pulling any source batch.
@@ -1990,7 +1993,7 @@ fn cancellation_inside_flush_stops_push_and_discards_queued_pull_output() {
             assert_eq!(rows, [vec![Value::Int64(10)]]);
             assert_eq!(flush_calls.load(Ordering::Relaxed), 1);
             assert!(!ctx.is_cancelled());
-            assert!(iter.next_batch(&ctx).unwrap().is_none());
+            assert!(matches!(iter.next_batch(&ctx), Err(Error::Cancelled)));
             assert_eq!(iter.buffered_len(), 0);
             assert!(iter.ops.is_empty());
             assert!(ctx.is_cancelled());

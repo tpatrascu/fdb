@@ -1163,15 +1163,22 @@ impl PipelineBatchIter {
     }
 
     /// Pull the next output `ExecBatch`, lazily advancing the underlying source and operators.
+    ///
+    /// `None` means that there are no more rows. If `ctx` is cancelled, the end is
+    /// [`Error::Cancelled`] instead, because sources and operators just stop then.
     pub fn next_batch(&mut self, ctx: &ExecContext<'_>) -> Result<Option<ExecBatch>> {
-        self.state.next_batch_with_resources(
+        let batch = self.state.next_batch_with_resources(
             StageResources::Owned {
                 source: &mut self.source,
                 ops: &mut self.ops,
             },
             ctx,
             true,
-        )
+        )?;
+        if batch.is_none() && ctx.is_cancelled() {
+            return Err(Error::Cancelled);
+        }
+        Ok(batch)
     }
 
     #[cfg(test)]
