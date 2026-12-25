@@ -4,7 +4,7 @@
 - **Specification** — [A crate for SQL, execution and views without storage](../specs/crates.md)
 - **Plan** — [Phases Q1–Q10](crates_plan.md)
 
-**Current status.** Q1 to Q8 are done: the files are in two crates, and an app can keep a view without a database. Q9 can begin. C1 to C5 of the specification and P1 to P7 of the plan are determined.
+**Current status.** Q1 to Q9 are done: the files are in two crates, and an app can keep a view without a database, with parameters. Q10 can begin. C1 to C5 of the specification and P1 to P7 of the plan are determined.
 
 ## 1. Progress
 
@@ -17,8 +17,8 @@
 | Q5 — Running | 4 | Done | `6419ffd` | [9](#9-q5--running) |
 | Q6 — Spilling, helper threads, test hooks | 5 | Done | `cf0911f` | [10](#10-q6--spilling-helper-threads-test-hooks) |
 | Q7 — Move the files | 6 | Done | `a8cb808` | [11](#11-q7--move-the-files) |
-| Q8 — `LocalView` | 7 | Done | This commit | [12](#12-q8--localview) |
-| Q9 — Parameters | 7 | Not started | | |
+| Q8 — `LocalView` | 7 | Done | `256ed6a` | [12](#12-q8--localview) |
+| Q9 — Parameters | 7 | Done | This commit | [13](#13-q9--parameters) |
 | Q10 — Release checks | 7 | Not started | | |
 
 States: not started, in progress, done, or blocked with the reason.
@@ -32,7 +32,7 @@ They are explained in [section 2 of the plan](crates_plan.md#2-decisions).
 | P1 | The probes of `profile.rs` move behind `test-hooks`, its tests stay | [Implemented in Q6](#10-q6--spilling-helper-threads-test-hooks) |
 | P2 | Sources find the transaction through the context, `TableAccess: Any` | [Implemented in Q5](#9-q5--running) |
 | P3 | Statements that are not queries get their own folder before the move | [Implemented in Q2](#6-q2--queries-and-other-statements) |
-| P4 | Parameters keep their type until the circuit is checked | Determined, not implemented |
+| P4 | Parameters keep their type until the circuit is checked | [Implemented in Q9](#13-q9--parameters) |
 | P5 | `apply` merges and tries again before it refuses a change | [Implemented in Q8](#12-q8--localview) |
 | P6 | Changes of a declared table that a view does not read are ignored | [Implemented in Q8](#12-q8--localview) |
 | P7 | A small trait `ExecResources` keeps calls of `ExecContext::new` valid | [Implemented in Q5](#9-q5--running) |
@@ -45,7 +45,7 @@ The targets are from [section 9 of the specification](../specs/crates.md#9-done-
 | --- | --- | --- | --- |
 | 1 | The example runs, `cargo tree -p fdb-query` does not contain `fdb` | No such crate | [Yes since Q8](#12-q8--localview) |
 | 2 | A view in the app equals the view in fdb and the query, after every step | Trial: 14 queries, at the end only | [Against the query since Q8](#12-q8--localview), against the view in fdb in Q10 |
-| 3 | A value as `$1` gives the same as in fdb, for each type | Not tried | |
+| 3 | A value as `$1` gives the same as in fdb, for each type | Not tried | [Yes since Q9](#13-q9--parameters), with documented differences where fdb knows no type |
 | 4 | Contents and next step are correct after a refusal at every point | Trial: a full pool and a division by zero | [Yes since Q8](#12-q8--localview) |
 | 5 | Runs in a process that may not open files or start threads | Trial: with `bwrap` | |
 | 6 | A wrong column is an error of `LocalQuery::new`, without rows | Trial: yes | [Yes since Q8](#12-q8--localview) |
@@ -631,3 +631,52 @@ In a copy of the code, one at a time. Each made at least one test fail:
 - **Q9:** `LocalQuery::new` binds through `bind_view_definition` and keeps only the graph. For `$1` it also has to keep the parsed query.
 - **Q10 compares with views of fdb.** The tests of Q8 compare with the ordinary query after every step, over the same 19 kinds of views, which are in `KINDS`.
 - **Merging a state with a column of arrays reserves as much as its whole input,** because the size of the output is not computed for them. Such a view is refused a little earlier than necessary. This was so before.
+
+## 13. Q9 — Parameters
+
+`LocalQuery::new` gets the types of `$1`, `$2` and so on, and `LocalView::create` their values. The example of the specification runs unchanged.
+
+### Where it is
+
+| Step | Code |
+| --- | --- |
+| 1. Optional type of a parameter | `Param` of `HirExpr` in [`binder/hir.rs`](../crates/fdb-query/src/sql/binder/hir.rs) and of `MirExpr` in [`ir/mod.rs`](../crates/fdb-query/src/sql/ir/mod.rs), `bind_parameter` in [`binder/expr.rs`](../crates/fdb-query/src/sql/binder/expr.rs) |
+| 2. Values | `check_values` and `plan_with` in [`local.rs`](../crates/fdb-query/src/local.rs), `lower_query_with` in [`ir/lower.rs`](../crates/fdb-query/src/sql/ir/lower.rs) |
+| 3. Checking without values | `check_parameterized_graph` in [`dbsp/view_plan.rs`](../crates/fdb-query/src/dbsp/view_plan.rs), `validate_parameterized_plan` in [`circuit/validate.rs`](../crates/fdb-query/src/dbsp/circuit/validate.rs) |
+| 3. Types that cannot fit | [`ir/types_fit.rs`](../crates/fdb-query/src/sql/ir/types_fit.rs) |
+| Differences to fdb | [SQL.md, section 3.2](../docs/SQL.md#32-literals--positional-parameters), and the documentation of [`local.rs`](../crates/fdb-query/src/local.rs) |
+| Tests | [`local/tests/parameters.rs`](../crates/fdb-query/src/local/tests/parameters.rs), [`local/tests/types.rs`](../crates/fdb-query/src/local/tests/types.rs), [`local_view_tests.rs`](../tests/local_view_tests.rs) |
+
+### Differences from the plan
+
+- **The bound query is kept, not the parsed one,** and values are put in after binding, but before the optimizer. Binding is then the same for `new` and `create` by construction: a value cannot become the position of a column, and no value can change names, types or whether a column can be NULL. `create` still compares the columns.
+- **Every value becomes a cast to its type,** not only `NULL`. The optimizer turns it into a constant.
+- **`new` also finds types that cannot fit,** such as `name = $1` with a number. fdb finds most of them only when it compares the first row, so without more work, `new` would have accepted them. Each operator now runs once on values that stand for their types. This also covers columns, for example `LENGTH(id)`. Only `LocalQuery` does this, fdb accepts the same views as before.
+- **Bounds of a window frame, `INTERVAL` and `CYCLE ... TO ... DEFAULT` refuse parameters,** because they need a constant while binding.
+
+### Changes that fdb sees, too
+
+- **`ORDER BY CAST(NULL AS BIGINT) RANGE 1 PRECEDING` works.** It was an error, because the type got lost. With a parameter, `NULL` would have failed where every other value works.
+- **`NULLIF` with arrays works.** It ended in a panic, also in an ordinary query of fdb. The comparison for all types found it.
+- **Expressions in `LIMIT`, `OFFSET` and in `ORDER BY` of a `UNION`** count towards the allowed depth of the query around them.
+
+### Found, but not changed
+
+A scan of fdb cannot compare arrays: `SELECT id FROM t WHERE x = ARRAY['a']` is an error, "predicate comparison unsupported", with and without parameters. A view and a `LocalView` can do it. The test avoids it with a CTE.
+
+### Measurements
+
+@MEASURE@
+
+### Checks
+
+@CHECKS@
+
+### Protections removed
+
+@MUTS@
+
+### For the next phase
+
+- **Q10 can use the random queries** in `local/tests/parameters.rs`. They have joins, sums, windows, set operations and subqueries, and take their random numbers from a seed.
+- **`tests/local_view_tests.rs` compares with views of fdb after creating them,** not after changes. Changes are for Q10.

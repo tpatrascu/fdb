@@ -147,7 +147,7 @@ fn hir_expr_eq_at_depth(inner: &HirExpr, outer_group: &HirExpr, target_depth: us
                 ..
             },
         ) => id.checked_sub(target_depth) == Some(*od) && ii == oi && it == ot,
-        (HirExpr::Param { index: a }, HirExpr::Param { index: b }) => a == b,
+        (HirExpr::Param { index: a, .. }, HirExpr::Param { index: b, .. }) => a == b,
         (HirExpr::Literal(a), HirExpr::Literal(b)) => a == b,
         (HirExpr::Duration(a), HirExpr::Duration(b)) => a == b,
         (HirExpr::Unary { op: op1, expr: e1 }, HirExpr::Unary { op: op2, expr: e2 }) => {

@@ -1,7 +1,23 @@
+use super::lower::cols_to_slot_map;
 use super::*;
+use crate::sql::ir::types_fit::{
+    check_aggregate, check_comparison, check_condition, check_types, check_window_func,
+};
 
-fn mir_expr_reject_params(expr: &MirExpr) -> Result<()> {
-    if expr.has_params() {
+/// Which parameters a plan may have.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Parameters {
+    /// None, since it will run.
+    Refused,
+    /// Those with a type. Their values take their places before the plan runs.
+    Typed,
+}
+
+fn check_expr(expr: &MirExpr, parameters: Parameters) -> Result<()> {
+    if match parameters {
+        Parameters::Refused => expr.has_params(),
+        Parameters::Typed => expr.has_untyped_params(),
+    } {
         return Err(Error::ViewNotIncremental(
             "materialized view queries cannot contain query parameters".into(),
         ));
@@ -29,7 +45,7 @@ pub(super) fn eval_const_nonneg_usize(
     cols: &[crate::sql::ir::ColInfo],
     label: &str,
 ) -> Result<usize> {
-    mir_expr_reject_params(expr)?;
+    check_expr(expr, Parameters::Refused)?;
     if expr.has_cols() {
         return Err(Error::ViewNotIncremental(format!(
             "{label} in materialized view must be a constant expression"
@@ -71,6 +87,52 @@ pub fn validate_dbsp_plan<C: CircuitCatalog + ?Sized>(
     catalog: &C,
     refresh_mode: ViewRefreshMode,
 ) -> Result<()> {
+    validate_plan(graph, meta, catalog, refresh_mode, Parameters::Refused)
+}
+
+/// [`validate_dbsp_plan`] for a plan that still has parameters with a type instead of their values. It
+/// also fails if types cannot fit, which otherwise only the first rows show.
+#[doc(hidden)]
+pub fn validate_parameterized_plan<C: CircuitCatalog + ?Sized>(
+    graph: &PlanGraph,
+    meta: &PlanMeta,
+    catalog: &C,
+    refresh_mode: ViewRefreshMode,
+) -> Result<()> {
+    validate_plan(graph, meta, catalog, refresh_mode, Parameters::Typed)
+}
+
+fn validate_plan<C: CircuitCatalog + ?Sized>(
+    graph: &PlanGraph,
+    meta: &PlanMeta,
+    catalog: &C,
+    refresh_mode: ViewRefreshMode,
+    parameters: Parameters,
+) -> Result<()> {
+    // A view of `fdb` finds types that do not fit in its rows. Here there are none yet.
+    let without_rows = parameters == Parameters::Typed;
+    let check = |expr: &MirExpr| {
+        check_expr(expr, parameters)?;
+        if without_rows {
+            check_types(expr, &graph.cols)?;
+        }
+        Ok::<_, Error>(())
+    };
+    let check_filter = |expr: &MirExpr| {
+        check_expr(expr, parameters)?;
+        if without_rows {
+            check_condition(expr, &graph.cols)?;
+        }
+        Ok::<_, Error>(())
+    };
+    let check_row_count = |count: &MirExpr, label: &str| {
+        check(count)?;
+        // The binder has checked the type. The value is checked once it is known.
+        if !count.has_params() {
+            eval_const_nonneg_usize(count, &graph.cols, label)?;
+        }
+        Ok::<_, Error>(())
+    };
     let topo = graph.topological_order()?;
     for id in topo {
         let idx = id.0 as usize;
@@ -154,7 +216,7 @@ pub fn validate_dbsp_plan<C: CircuitCatalog + ?Sized>(
                     ));
                 }
                 for f in pushed_filters {
-                    mir_expr_reject_params(f)?;
+                    check_filter(f)?;
                 }
             }
             RelNode::ViewScan { view_name, .. } => {
@@ -174,7 +236,7 @@ pub fn validate_dbsp_plan<C: CircuitCatalog + ?Sized>(
             RelNode::Values { rows, .. } => {
                 for row in rows {
                     for e in row {
-                        mir_expr_reject_params(e)?;
+                        check(e)?;
                     }
                 }
             }
@@ -184,17 +246,17 @@ pub fn validate_dbsp_plan<C: CircuitCatalog + ?Sized>(
             | RelNode::Distinct { .. } => {}
             RelNode::TableFunc { args, .. } => {
                 for arg in args {
-                    mir_expr_reject_params(arg)?;
+                    check(arg)?;
                 }
             }
             RelNode::Filter { predicates, .. } => {
                 for p in predicates {
-                    mir_expr_reject_params(p)?;
+                    check_filter(p)?;
                 }
             }
             RelNode::Project { exprs, .. } => {
                 for (_, e) in exprs {
-                    mir_expr_reject_params(e)?;
+                    check(e)?;
                 }
             }
             RelNode::UnionAll { .. } => {}
@@ -218,15 +280,18 @@ pub fn validate_dbsp_plan<C: CircuitCatalog + ?Sized>(
                     return Err(Error::ViewNotIncremental(format!("Join({kind:?})")));
                 }
                 for k in eq_keys {
-                    mir_expr_reject_params(&k.left)?;
-                    mir_expr_reject_params(&k.right)?;
+                    check(&k.left)?;
+                    check(&k.right)?;
+                    if without_rows {
+                        check_comparison(&k.left, &k.right, &graph.cols)?;
+                    }
                 }
                 for r in residual {
-                    mir_expr_reject_params(r)?;
+                    check_filter(r)?;
                 }
                 if let Some(rp) = range_pred {
-                    mir_expr_reject_params(&rp.left_ts)?;
-                    mir_expr_reject_params(&rp.right_ts)?;
+                    check(&rp.left_ts)?;
+                    check(&rp.right_ts)?;
                 }
             }
             RelNode::Aggregate { aggs, .. } => {
@@ -237,31 +302,38 @@ pub fn validate_dbsp_plan<C: CircuitCatalog + ?Sized>(
                         )));
                     }
                     for key in &a.order_by {
-                        mir_expr_reject_params(&key.expr)?;
+                        check(&key.expr)?;
                     }
                     for arg in &a.args {
-                        mir_expr_reject_params(arg)?;
+                        check(arg)?;
                     }
                     if let Some(ref flt) = a.filter {
-                        mir_expr_reject_params(flt)?;
+                        check_filter(flt)?;
+                    }
+                    if without_rows {
+                        check_aggregate(a, &graph.cols)?;
                     }
                 }
             }
             RelNode::Window {
+                input,
                 partition_by,
                 order_by,
                 funcs,
                 ..
             } => {
                 for p in partition_by {
-                    mir_expr_reject_params(p)?;
+                    check(p)?;
                 }
                 for o in order_by {
-                    mir_expr_reject_params(&o.expr)?;
+                    check(&o.expr)?;
                 }
                 for (_, wf) in funcs {
                     for a in &wf.args {
-                        mir_expr_reject_params(a)?;
+                        check(a)?;
+                    }
+                    if without_rows {
+                        check_window_func(wf, &graph.cols)?;
                     }
                     wf.frame.validate_order(
                         order_by.len(),
@@ -269,6 +341,16 @@ pub fn validate_dbsp_plan<C: CircuitCatalog + ?Sized>(
                             .first()
                             .and_then(|o| o.expr.inferred_type(&graph.cols)),
                     )?;
+                    if without_rows
+                        && wf.frame.has_range_offset()
+                        && let Some(key) = order_by.first()
+                    {
+                        // The operator is stricter, see `validate_window_funcs`.
+                        let slots = cols_to_slot_map(&meta.output_schema[input.0 as usize]);
+                        let key = VecExpr::from_mir(&key.expr, &slots, &graph.cols)?;
+                        wf.frame
+                            .validate_order(order_by.len(), key.range_key_type())?;
+                    }
                 }
             }
             RelNode::TopK {
@@ -278,7 +360,7 @@ pub fn validate_dbsp_plan<C: CircuitCatalog + ?Sized>(
                 ..
             } => {
                 for o in order_by {
-                    mir_expr_reject_params(&o.expr)?;
+                    check(&o.expr)?;
                 }
                 match limit {
                     None => {
@@ -292,11 +374,11 @@ pub fn validate_dbsp_plan<C: CircuitCatalog + ?Sized>(
                         return Err(Error::ViewNotIncremental(reason.into()));
                     }
                     Some(lim_expr) => {
-                        let _ = eval_const_nonneg_usize(lim_expr, &graph.cols, "LIMIT")?;
+                        check_row_count(lim_expr, "LIMIT")?;
                     }
                 }
                 if let Some(off_expr) = offset {
-                    let _ = eval_const_nonneg_usize(off_expr, &graph.cols, "OFFSET")?;
+                    check_row_count(off_expr, "OFFSET")?;
                 }
             }
         }

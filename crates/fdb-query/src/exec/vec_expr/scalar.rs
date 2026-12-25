@@ -978,6 +978,18 @@ pub(super) fn replace_null_buffer(arr: &dyn Array, nulls: Option<NullBuffer>) ->
                 ))
             }
         }
+        ArrowDataType::List(field) => {
+            let a = arr
+                .as_any()
+                .downcast_ref::<arrow_array::ListArray>()
+                .unwrap();
+            Arc::new(arrow_array::ListArray::new(
+                Arc::clone(field),
+                a.offsets().clone(),
+                Arc::clone(a.values()),
+                nulls,
+            ))
+        }
         _ => unreachable!(),
     }
 }

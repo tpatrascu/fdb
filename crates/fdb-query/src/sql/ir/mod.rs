@@ -3,6 +3,7 @@
 #[doc(hidden)]
 pub mod inline;
 pub mod lower;
+pub(crate) mod types_fit;
 pub mod validate;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -118,6 +119,10 @@ pub enum MirExpr {
     Col(ColId),
     Param {
         index: usize,
+        /// Only known if it was declared, like that of a [`HirExpr::Param`].
+        ///
+        /// [`HirExpr::Param`]: crate::sql::binder::HirExpr::Param
+        data_type: Option<DataType>,
     },
     Literal(Value),
     /// Fixed duration literal in microseconds, distinct from ordinary `Int64` until execution lowering.
@@ -224,10 +229,24 @@ impl MirExpr {
         self.any(|e| matches!(e, Self::Param { .. }))
     }
 
+    /// Whether a parameter was not declared with a type.
+    pub(crate) fn has_untyped_params(&self) -> bool {
+        self.any(|e| {
+            matches!(
+                e,
+                Self::Param {
+                    data_type: None,
+                    ..
+                }
+            )
+        })
+    }
+
     pub fn is_non_deterministic(&self) -> bool {
         self.any(|e| matches!(e, Self::ScalarFunc { func, .. } if func.is_non_deterministic()))
     }
 
+    /// Whether `test` is true for this expression or one inside of it. It stops at the first.
     fn any(&self, mut test: impl FnMut(&Self) -> bool) -> bool {
         let mut stack = vec![self];
         while let Some(e) = stack.pop() {
@@ -273,7 +292,7 @@ impl MirExpr {
     pub fn inferred_type(&self, cols: &[ColInfo]) -> Option<DataType> {
         match self {
             MirExpr::Col(c) => cols.get(c.0 as usize).map(|ci| ci.data_type),
-            MirExpr::Param { .. } => None,
+            MirExpr::Param { data_type, .. } => *data_type,
             MirExpr::Literal(v) => value_data_type(v),
             MirExpr::Duration(_) => Some(DataType::Int64),
             MirExpr::Unary { op, expr } => infer_unary_type(*op, || expr.inferred_type(cols)),
@@ -370,7 +389,7 @@ impl MirExpr {
     fn remap_cols_node(&self, map: &BTreeMap<ColId, ColId>) -> MirExpr {
         match self {
             MirExpr::Col(c) => MirExpr::Col(map.get(c).copied().unwrap_or(*c)),
-            MirExpr::Param { index } => MirExpr::Param { index: *index },
+            MirExpr::Param { .. } => self.clone(),
             MirExpr::Literal(v) => MirExpr::Literal(v.clone()),
             MirExpr::Duration(us) => MirExpr::Duration(*us),
             MirExpr::Unary { op, expr } => MirExpr::Unary {
@@ -456,7 +475,7 @@ impl MirExpr {
     fn substitute_node(&self, map: &BTreeMap<ColId, MirExpr>) -> MirExpr {
         match self {
             MirExpr::Col(c) => map.get(c).cloned().unwrap_or(MirExpr::Col(*c)),
-            MirExpr::Param { index } => MirExpr::Param { index: *index },
+            MirExpr::Param { .. } => self.clone(),
             MirExpr::Literal(v) => MirExpr::Literal(v.clone()),
             MirExpr::Duration(us) => MirExpr::Duration(*us),
             MirExpr::Unary { op, expr } => MirExpr::Unary {
@@ -563,7 +582,7 @@ impl MirExpr {
                     data_type: info.data_type,
                 }
             }
-            MirExpr::Param { index } => BoundExpr::Param { index: *index },
+            MirExpr::Param { index, .. } => BoundExpr::Param { index: *index },
             MirExpr::Literal(v) => BoundExpr::Literal(v.clone()),
             MirExpr::Duration(us) => BoundExpr::Literal(Value::Int64(*us)),
             MirExpr::Unary { op, expr } => BoundExpr::Unary {
@@ -698,7 +717,10 @@ impl MirExpr {
                     "trigger row field '{name}' is not allowed in a query"
                 )));
             }
-            BoundExpr::Param { index } => MirExpr::Param { index: *index },
+            BoundExpr::Param { index } => MirExpr::Param {
+                index: *index,
+                data_type: None,
+            },
             BoundExpr::Literal(v) => MirExpr::Literal(v.clone()),
             BoundExpr::Unary { op, expr } => MirExpr::Unary {
                 op: *op,
@@ -839,7 +861,7 @@ impl MirExpr {
                     c.to_string()
                 }
             }
-            MirExpr::Param { index } => format!("${}", index + 1),
+            MirExpr::Param { index, .. } => format!("${}", index + 1),
             MirExpr::Literal(v) => match v {
                 Value::VarChar(s) => format!("'{s}'"),
                 _ => format_value(v),

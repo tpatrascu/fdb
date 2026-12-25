@@ -3,15 +3,16 @@
 
 use crate::dbsp::circuit::{
     CircuitCatalog, DbspCircuit, lower_plan_graph_to_circuit, validate_dbsp_plan,
+    validate_parameterized_plan,
 };
 use crate::dbsp::ops::SpineFactory;
 use crate::error::{Error, Result};
 use crate::sql::binder::BoundQuery;
-use crate::sql::ir::lower::lower_query;
+use crate::sql::ir::lower::lower_query_with;
 use crate::sql::ir::{PlanGraph, PlanMeta, RelNode};
 use crate::sql::opt::stats::{TableStats, TableStatsProvider, compute_meta};
 use crate::sql::opt::{OptimizeConfig, optimize_with_config};
-use crate::types::{TableId, TableSchema, ViewRefreshMode};
+use crate::types::{TableId, TableSchema, Value, ViewRefreshMode};
 
 /// Statistics of a table for the plan of a view.
 ///
@@ -36,8 +37,12 @@ pub fn view_table_stats(schema: &TableSchema) -> TableStats {
 ///
 /// `check_source` sees every table and view that the query names, also those that the optimizer
 /// removes, for example because of `LIMIT 0`.
+///
+/// `values` take the places of the declared parameters. Without them, the parameters stay, and only
+/// [`check_parameterized_graph`] accepts the graph.
 pub fn view_graph(
     query: &BoundQuery,
+    values: Option<&[Value]>,
     stats: &dyn TableStatsProvider,
     mut check_source: impl FnMut(&RelNode) -> Result<()>,
 ) -> Result<PlanGraph> {
@@ -51,7 +56,7 @@ pub fn view_graph(
     } else {
         query
     };
-    let raw = lower_query(query)?;
+    let raw = lower_query_with(query, values)?;
     // Reject before simplification, including dead steps and unused CTEs.
     if raw.nodes.iter().any(|node| {
         matches!(
@@ -95,6 +100,18 @@ pub fn check_view_graph<C: CircuitCatalog + ?Sized>(
 ) -> Result<PlanMeta> {
     let meta = compute_meta(graph, stats)?;
     validate_dbsp_plan(graph, &meta, catalog, refresh_mode)?;
+    Ok(meta)
+}
+
+/// Like [`check_view_graph`], for a graph whose parameters have types but no values yet.
+pub fn check_parameterized_graph<C: CircuitCatalog + ?Sized>(
+    graph: &PlanGraph,
+    stats: &dyn TableStatsProvider,
+    catalog: &C,
+    refresh_mode: ViewRefreshMode,
+) -> Result<PlanMeta> {
+    let meta = compute_meta(graph, stats)?;
+    validate_parameterized_plan(graph, &meta, catalog, refresh_mode)?;
     Ok(meta)
 }
 

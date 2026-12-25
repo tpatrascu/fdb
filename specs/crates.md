@@ -1,6 +1,6 @@
 # A crate for SQL, execution and views without storage
 
-**Status:** decided on 2026-12-24, see [section 10](#10-decisions). Steps 1 to 6 and `LocalView` without parameters are implemented, see [the results](../plans/crates_results.md). A throwaway copy of the code was cut along the lines below, compiled and measured ([appendix A](#appendix-a-the-trial)).
+**Status:** decided on 2026-12-24, see [section 10](#10-decisions). All steps are implemented, only the release checks are missing, see [the results](../plans/crates_results.md). A throwaway copy of the code was cut along the lines below, compiled and measured ([appendix A](#appendix-a-the-trial)).
 **Based on:** commit `0958c5a`.
 **For:** [FI-13](frt_improvements.md#fi-13-dbsp-sql-and-execution-without-storage), step 1 of [FRT](../../frt/specs/frt_design_v1.md#94-where-dbsp-runs).
 
@@ -231,8 +231,8 @@ fn main() -> Result<()> {
 
 Views accept no `$1`. `LocalQuery` therefore handles parameters itself:
 
-- **`create` puts the values into the query while it is bound,** as if they had been written there. The parsed query is kept.
-- **`new` checks the query with the declared types only.** For this, a bound parameter gets an optional type. This part has not been tried.
+- **`create` puts the values into the bound query,** as if they had been written there with a `CAST` to the declared type. The bound query is kept, so nothing is parsed again, and a value cannot change what the query means.
+- **`new` checks the query with the declared types only.** For this, a bound parameter has an optional type. It also finds types that cannot fit, such as `name = $1` with a number, which fdb only finds in the first row.
 - **A new value means a new view.** The app keeps drawing the old one until the new one is ready.
 
 For 10,000 rows, a new value costs this much:
@@ -344,7 +344,7 @@ All five are determined, as recommended. None is implemented yet.
 | C2 | Ordinary queries in `fdb-query` | Yes. The scan has to be separated from storage anyway, and they are up to 20 times faster than creating a view | Only views. Then about 7,000 lines less, but the planner must be separated from recursion |
 | C3 | Code for files in the app | Stays in, never runs | A Cargo feature, see [section 6](#6-memory-and-files) |
 | C4 | Internal names | `pub` and `#[doc(hidden)]` | A designed API between the crates. More work, and nobody else uses it |
-| C5 | Parameters | Put in as values while binding | Parameters inside circuits. Would allow changing a value without a new view, but touches every operator |
+| C5 | Parameters | Put in as values after binding | Parameters inside circuits. Would allow changing a value without a new view, but touches every operator |
 
 ## 11. Risks
 

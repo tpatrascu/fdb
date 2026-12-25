@@ -20,6 +20,9 @@ pub(super) enum CteEntry {
 pub struct BinderCtx<'db> {
     db: &'db dyn RelationCatalog,
     pub(super) exts: &'db CteExtensions,
+    /// Types of `$1`, `$2` and so on. `None` if they are not declared, as in the statements of
+    /// `fdb`, which take any parameter and learn its type from the value.
+    pub(super) parameters: Option<&'db [DataType]>,
     pub(super) cte_scopes: Vec<HashMap<String, CteEntry>>,
     #[doc(hidden)]
     pub next_cte_id: u32,
@@ -41,6 +44,7 @@ impl<'db> BinderCtx<'db> {
         Self {
             db,
             exts,
+            parameters: None,
             cte_scopes: Vec::new(),
             next_cte_id: 0,
             bindings: Default::default(),

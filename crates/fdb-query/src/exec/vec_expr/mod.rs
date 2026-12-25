@@ -560,7 +560,7 @@ macro_rules! lower_vec_expr {
         let lower = $recurse;
         let mut compiled = match $expr {
             $($extra => $extra_res,)+
-            $source::Param { index } => Self::Param { index: *index },
+            $source::Param { index, .. } => Self::Param { index: *index },
             $source::Literal(v) => Self::Literal(v.clone()),
             $source::Unary { op, expr } => Self::Unary {
                 op: *op,
@@ -704,6 +704,11 @@ impl VecExpr {
                 }
             },
             MirExpr::Duration(us) => Self::Literal(Value::Int64(*us)),
+            // The value has the type already, but only the cast says so.
+            MirExpr::Param { index, data_type: Some(target) } => Self::Cast {
+                expr: Box::new(Self::Param { index: *index }),
+                target: *target,
+            },
         )
     }
 
@@ -812,6 +817,17 @@ impl VecExpr {
         match self.properties().runtime_type {
             RuntimeType::Fixed(dt) => Some(dt),
             _ => None,
+        }
+    }
+
+    /// The type that the offsets of a `RANGE` need. If the key is always NULL, no offset is ever added
+    /// to it, and the declared type is enough.
+    pub(crate) fn range_key_type(&self) -> Option<DataType> {
+        let properties = self.properties();
+        match properties.runtime_type {
+            RuntimeType::Fixed(dt) => Some(dt),
+            RuntimeType::Null => properties.inferred_type,
+            RuntimeType::Unknown => None,
         }
     }
 

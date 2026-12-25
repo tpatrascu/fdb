@@ -402,7 +402,7 @@ impl LayoutEncoder<'_> {
                 self.u8(0);
                 self.col(*c);
             }
-            MirExpr::Param { index } => {
+            MirExpr::Param { index, .. } => {
                 self.u8(1);
                 self.len(*index);
             }

@@ -77,7 +77,7 @@ pub(crate) fn validate_window_funcs(
     for (idx, wf) in funcs.iter().enumerate() {
         wf.frame.validate_order(
             order_by.len(),
-            order_by.first().and_then(|o| o.expr.runtime_type()),
+            order_by.first().and_then(|o| o.expr.range_key_type()),
         )?;
         let valid_arity = match wf.func {
             WindowFuncKind::RowNumber

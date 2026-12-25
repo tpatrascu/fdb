@@ -366,6 +366,8 @@ pub enum HirExpr {
     },
     Param {
         index: usize,
+        /// Only known if it was declared, see [`bind_parameterized_definition`].
+        data_type: Option<DataType>,
     },
     Literal(Value),
     /// Fixed duration literal in microseconds (distinct from plain `BIGINT` until lowered).
@@ -476,7 +478,7 @@ impl HirExpr {
     pub fn inferred_type(&self) -> Option<DataType> {
         match self {
             HirExpr::ColumnRef { data_type, .. } => Some(*data_type),
-            HirExpr::Param { .. } => None,
+            HirExpr::Param { data_type, .. } => *data_type,
             HirExpr::Literal(v) => value_data_type(v),
             HirExpr::Duration(_) => Some(DataType::Int64),
             HirExpr::Unary { op, expr } => infer_unary_type(*op, || expr.inferred_type()),
@@ -534,7 +536,7 @@ impl HirExpr {
     pub(crate) fn inferred_expr_type(&self) -> Option<ExprType> {
         match self {
             HirExpr::ColumnRef { data_type, .. } => Some(ExprType::Value(*data_type)),
-            HirExpr::Param { .. } => None,
+            HirExpr::Param { data_type, .. } => data_type.map(ExprType::Value),
             HirExpr::Literal(v) => value_data_type(v).map(ExprType::Value),
             HirExpr::Duration(_) => Some(ExprType::Duration),
             HirExpr::Unary { op, expr } => match op {
@@ -952,7 +954,7 @@ impl HirExpr {
                     "correlated outer column reference (depth {depth}) is not allowed in this context"
                 )));
             }
-            HirExpr::Param { index } => BoundExpr::Param { index: *index },
+            HirExpr::Param { index, .. } => BoundExpr::Param { index: *index },
             HirExpr::Literal(v) => BoundExpr::Literal(v.clone()),
             HirExpr::Duration(us) => BoundExpr::Literal(Value::Int64(*us)),
             HirExpr::Unary { op, expr } => BoundExpr::Unary {
@@ -1365,8 +1367,9 @@ pub struct BoundQuery {
     /// Always bound against the body's projected slots (`0..select_exprs.len()` for `Select`,
     /// or `0..output_columns.len()` for set operations / values / nested query).
     pub order_by: Vec<HirOrderBy>,
-    pub limit: Option<BoundExpr>,
-    pub offset: Option<BoundExpr>,
+    /// Without columns, like the offset.
+    pub limit: Option<HirExpr>,
+    pub offset: Option<HirExpr>,
     pub output_columns: Vec<ColumnMeta>,
 }
 

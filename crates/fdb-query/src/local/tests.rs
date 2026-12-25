@@ -13,8 +13,12 @@ use crate::exec::spill::memory::{
 };
 use crate::exec::spill::run_file::retain_shared_batch_reservation;
 use crate::exec::{AtomicExecutionStats, ExecutionConfig};
+use crate::sql::binder::bind_view_definition;
 use crate::sql::planner::plan_query;
 use crate::types::DataType;
+
+mod parameters;
+mod types;
 
 type Row = Vec<Value>;
 type Change = Vec<(&'static str, ExecBatch)>;
@@ -112,7 +116,7 @@ fn text(value: impl Into<String>) -> Value {
 }
 
 fn query(sql: &str) -> LocalQuery {
-    LocalQuery::new(&[t(), u()], sql).unwrap_or_else(|e| panic!("{sql}: {e}"))
+    LocalQuery::new(&[t(), u()], &[], sql).unwrap_or_else(|e| panic!("{sql}: {e}"))
 }
 
 fn sorted(rows: &LocalChanges) -> Vec<String> {
@@ -230,7 +234,16 @@ impl Tables2 {
     }
 
     fn load(&self, sql: &str, limits: LocalLimits) -> Result<LocalView> {
-        LocalView::create(&query(sql), limits, |name, add| {
+        self.load_query(&query(sql), &[], limits)
+    }
+
+    fn load_query(
+        &self,
+        query: &LocalQuery,
+        params: &[Value],
+        limits: LocalLimits,
+    ) -> Result<LocalView> {
+        LocalView::create(query, params, limits, |name, add| {
             let (table, rows) = match name {
                 "t" => (t(), &self.t),
                 _ => (u(), &self.u),
@@ -251,43 +264,52 @@ impl Tables2 {
 
     /// The result of `sql` as an ordinary query, which shares no operator state with a view.
     fn run(&self, sql: &str) -> Vec<String> {
-        struct Resources(Arc<MemoryManager>, Arc<SpillManager>, Arc<ExecThreadPool>);
-        impl ExecResources for Resources {
-            fn memory_manager(&self) -> &Arc<MemoryManager> {
-                &self.0
-            }
-            fn spill_manager(&self) -> &Arc<SpillManager> {
-                &self.1
-            }
-            fn exec_pool(&self) -> &Arc<ExecThreadPool> {
-                &self.2
-            }
-        }
+        self.try_run(sql).unwrap_or_else(|e| panic!("{sql}: {e}"))
+    }
+
+    fn try_run(&self, sql: &str) -> Result<Vec<String>> {
         let mut tables = MemoryTables::default();
         tables.add_table("t", t().columns, &self.t);
         tables.add_table("u", u().columns, &self.u);
-        let query = bind_view_definition(&tables, sql).unwrap();
-        let plan = plan_query(&tables, &query, true).unwrap().plan;
-        let config = ExecutionConfig {
-            worker_threads: 1,
-            ..ExecutionConfig::default()
-        };
-        let resources = Resources(
-            Arc::new(MemoryManager::from_config(&config)),
-            Arc::new(SpillManager::ephemeral()),
-            Arc::new(ExecThreadPool::new(1)),
-        );
-        let stats = AtomicExecutionStats::default();
-        let cancelled = AtomicBool::new(false);
-        let ctx = ExecContext::new(&resources, &tables, &[], &config, &stats, &cancelled);
-        let mut counts = std::collections::BTreeMap::<String, i64>::new();
-        for row in execute_pipeline_plan_to_rows(&plan, &ctx, None).unwrap() {
-            *counts.entry(format!("{row:?}")).or_default() += 1;
-        }
-        let mut rows: Vec<_> = counts.iter().map(|(r, w)| format!("{w} {r}")).collect();
-        rows.sort();
-        rows
+        run_over(&tables, sql)
     }
+}
+
+/// The rows of an ordinary query and how often each occurs.
+fn run_over(tables: &MemoryTables, sql: &str) -> Result<Vec<String>> {
+    struct Resources(Arc<MemoryManager>, Arc<SpillManager>, Arc<ExecThreadPool>);
+    impl ExecResources for Resources {
+        fn memory_manager(&self) -> &Arc<MemoryManager> {
+            &self.0
+        }
+        fn spill_manager(&self) -> &Arc<SpillManager> {
+            &self.1
+        }
+        fn exec_pool(&self) -> &Arc<ExecThreadPool> {
+            &self.2
+        }
+    }
+    let query = bind_view_definition(tables, sql)?;
+    let plan = plan_query(tables, &query, true)?.plan;
+    let config = ExecutionConfig {
+        worker_threads: 1,
+        ..ExecutionConfig::default()
+    };
+    let resources = Resources(
+        Arc::new(MemoryManager::from_config(&config)),
+        Arc::new(SpillManager::ephemeral()),
+        Arc::new(ExecThreadPool::new(1)),
+    );
+    let stats = AtomicExecutionStats::default();
+    let cancelled = AtomicBool::new(false);
+    let ctx = ExecContext::new(&resources, tables, &[], &config, &stats, &cancelled);
+    let mut counts = std::collections::BTreeMap::<String, i64>::new();
+    for row in execute_pipeline_plan_to_rows(&plan, &ctx, None)? {
+        *counts.entry(format!("{row:?}")).or_default() += 1;
+    }
+    let mut rows: Vec<_> = counts.iter().map(|(r, w)| format!("{w} {r}")).collect();
+    rows.sort();
+    Ok(rows)
 }
 
 #[test]
@@ -577,7 +599,7 @@ fn a_failed_change_changes_nothing() {
         ),
     ];
     for (what, sql, bad) in cases {
-        let mut view = LocalView::create(&query(sql), LocalLimits::memory(MIB), |_, add| {
+        let mut view = LocalView::create(&query(sql), &[], LocalLimits::memory(MIB), |_, add| {
             add(t().batch([row(1, int(1)), row(2, int(2))])?)
         })
         .unwrap();
@@ -593,7 +615,7 @@ fn a_failed_change_changes_nothing() {
         assert_eq!(sorted(&view.rows()), before, "{what}: {error}");
         assert_eq!(view.state_bytes(), used, "{what}");
         view.apply(std::slice::from_ref(&good)).unwrap();
-        let mut fresh = LocalView::create(&query(sql), LocalLimits::memory(MIB), |_, add| {
+        let mut fresh = LocalView::create(&query(sql), &[], LocalLimits::memory(MIB), |_, add| {
             add(t().batch([row(1, int(1)), row(2, int(2)), row(8, int(5))])?)
         })
         .unwrap();
@@ -622,14 +644,19 @@ fn a_view_does_not_keep_the_buffers_of_the_caller() {
     for (kind, sql) in KINDS {
         let owner = Arc::new(manager.reserve("caller", None));
         let mut tables = Tables2::new(11, 30);
-        let mut view = LocalView::create(&query(sql), LocalLimits::memory(8 * MIB), |name, add| {
-            let (table, rows) = match name {
-                "t" => (t(), &tables.t),
-                _ => (u(), &tables.u),
-            };
-            let batch = ExecBatch::new(table.batch(rows.iter().cloned())?);
-            add(owned(&batch, &owner).batch)
-        })
+        let mut view = LocalView::create(
+            &query(sql),
+            &[],
+            LocalLimits::memory(8 * MIB),
+            |name, add| {
+                let (table, rows) = match name {
+                    "t" => (t(), &tables.t),
+                    _ => (u(), &tables.u),
+                };
+                let batch = ExecBatch::new(table.batch(rows.iter().cloned())?);
+                add(owned(&batch, &owner).batch)
+            },
+        )
         .unwrap();
         assert_eq!(Arc::strong_count(&owner), 1, "{kind}, created");
         for _ in 0..3 {
@@ -658,7 +685,9 @@ fn a_few_rows_of_a_large_batch_need_little_memory() {
     let rows = (0..4000).map(|i| vec![int(i), int(i), Value::Null, long(i), list(i)]);
     let batch = ExecBatch::new(t().batch(rows).unwrap());
     let sql = "SELECT s, tags FROM t WHERE id < 10";
-    let mut view = LocalView::create(&query(sql), LocalLimits::memory(16 * MIB), |_, _| Ok(()));
+    let mut view = LocalView::create(&query(sql), &[], LocalLimits::memory(16 * MIB), |_, _| {
+        Ok(())
+    });
     let view = view.as_mut().unwrap();
     view.apply(&[("t", batch)]).unwrap();
     assert_eq!(view.rows().to_vec().unwrap().len(), 10);
@@ -675,8 +704,9 @@ fn the_changes_of_a_view_are_the_input_of_another() {
     let columns = (first.columns().iter())
         .map(|c| ColumnDef::new(&c.name, c.data_type, c.nullable))
         .collect();
-    let query = LocalQuery::new(&[LocalTable::new("sums", columns)], over).unwrap();
-    let mut second = LocalView::create(&query, LocalLimits::memory(MIB), |_, _| Ok(())).unwrap();
+    let query = LocalQuery::new(&[LocalTable::new("sums", columns)], &[], over).unwrap();
+    let mut second =
+        LocalView::create(&query, &[], LocalLimits::memory(MIB), |_, _| Ok(())).unwrap();
     let mut pass_on = |changes: LocalChanges| {
         let batches = changes.batches().unwrap();
         let batches: Vec<_> = batches.map(|batch| ("sums", batch.unwrap())).collect();
@@ -718,9 +748,9 @@ fn a_view_ignores_tables_that_it_does_not_read() {
     let wrong = weighted(&t(), &[(tables.new_t(), 1)]);
     assert!(view.apply(&[("u", wrong)]).is_err());
     // The optimizer removes the table.
-    let none = LocalQuery::new(&[t(), u()], "SELECT id FROM t LIMIT 0").unwrap();
+    let none = LocalQuery::new(&[t(), u()], &[], "SELECT id FROM t LIMIT 0").unwrap();
     assert_eq!(none.inputs().count(), 0);
-    let mut view = LocalView::create(&none, LocalLimits::memory(MIB), |name, _| {
+    let mut view = LocalView::create(&none, &[], LocalLimits::memory(MIB), |name, _| {
         panic!("nobody needs {name}")
     })
     .unwrap();
@@ -736,6 +766,7 @@ fn rows_that_were_refused_are_an_error_even_if_the_caller_goes_on() {
     };
     let result = LocalView::create(
         &query("SELECT g FROM u"),
+        &[],
         LocalLimits::memory(MIB),
         |_, add| {
             add(rows(int(1)))?;
@@ -748,6 +779,7 @@ fn rows_that_were_refused_are_an_error_even_if_the_caller_goes_on() {
     // An error of the caller is returned as it is.
     let result = LocalView::create(
         &query("SELECT g FROM u"),
+        &[],
         LocalLimits::memory(MIB),
         |_, _| Err(Error::TableNotFound("mine".into())),
     );
@@ -767,7 +799,7 @@ fn wrong_queries_tables_and_limits_are_errors() {
         "SELECT 1; SELECT 2",
         "",
     ] {
-        assert!(LocalQuery::new(&[t()], sql).is_err(), "{sql}");
+        assert!(LocalQuery::new(&[t()], &[], sql).is_err(), "{sql}");
     }
     let column = |name: &str| ColumnDef::new(name, DataType::Int64, false);
     let table = |columns| LocalTable::new("x", columns);
@@ -778,15 +810,18 @@ fn wrong_queries_tables_and_limits_are_errors() {
         vec![table(vec![column("_row_id")])],
         vec![LocalTable::new("", vec![column("a")])],
     ] {
-        assert!(LocalQuery::new(&tables, "SELECT 1").is_err(), "{tables:?}");
+        assert!(
+            LocalQuery::new(&tables, &[], "SELECT 1").is_err(),
+            "{tables:?}"
+        );
     }
     for bytes in [0, MIB - 1, u32::MAX as usize + 1] {
-        let result =
-            LocalView::create(
-                &query("SELECT 1"),
-                LocalLimits::memory(bytes),
-                |_, _| Ok(()),
-            );
+        let result = LocalView::create(
+            &query("SELECT 1"),
+            &[],
+            LocalLimits::memory(bytes),
+            |_, _| Ok(()),
+        );
         assert!(matches!(result.err(), Some(Error::InvalidConfig(_))));
     }
     assert!(t().batch([vec![int(1)]]).is_err());

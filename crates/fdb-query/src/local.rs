@@ -16,6 +16,25 @@
 //! - **Results have no order.** `ORDER BY` is only allowed together with `LIMIT` or `DISTINCT ON`, to
 //!   choose the rows.
 //!
+//! # Parameters
+//!
+//! A query can contain `$1`, `$2` and so on. [`LocalQuery::new`] gets their types and
+//! [`LocalView::create`] their values. A view keeps its values, so a new value needs a new view.
+//!
+//! - **A parameter has exactly its declared type,** also if the value is NULL, like
+//!   `CAST(value AS type)`. In the statements of `fdb`, a parameter has no type while a query is
+//!   checked. There, `SELECT $1` is a `VARCHAR`, and in `SELECT $1 UNION ALL SELECT 'a'` the value of
+//!   `$1` becomes a `VARCHAR`. Here, the first has the declared type, and the second is an error
+//!   unless that is `VARCHAR`.
+//! - **A parameter is a value, never a position.** `ORDER BY $1` and `GROUP BY $1` do not refer to a
+//!   column of the result, as a number written there does.
+//! - **Some places need a constant** and refuse parameters: the bounds of a window frame, an
+//!   `INTERVAL`, and `CYCLE ... TO ... DEFAULT`.
+//! - **What `new` accepts, `create` accepts,** except for errors that depend on the value, such as
+//!   `LIMIT -1`.
+//!
+//! # Views over views
+//!
 //! A view can be the input of another: declare its result as a table, and apply the batches of its
 //! changes to the other view.
 //!
@@ -29,7 +48,9 @@ use arrow_array::{Array, RecordBatch};
 
 use crate::dbsp::circuit::{CircuitCatalog, DbspCircuit, PreparedCircuitStep, ViewLookupInfo};
 use crate::dbsp::ops::{SpineFactory, extract_row_values};
-use crate::dbsp::view_plan::{check_view_graph, view_circuit, view_graph, view_table_stats};
+use crate::dbsp::view_plan::{
+    check_parameterized_graph, check_view_graph, view_circuit, view_graph, view_table_stats,
+};
 use crate::error::{Error, Result};
 use crate::exec::batch::{ExecBatch, rows_to_record_batch};
 use crate::exec::spill::{
@@ -37,14 +58,16 @@ use crate::exec::spill::{
 };
 use crate::exec::{DEFAULT_TARGET_BATCH_SIZE, IN_MEMORY_VIEW_LIMIT_RANGE, stop};
 use crate::sql::binder::{
-    ReadAccess, RelationCatalog, RelationTable, RelationView, bind_view_definition,
+    BoundQuery, ReadAccess, RelationCatalog, RelationTable, RelationView,
+    bind_parameterized_definition,
 };
 use crate::sql::ir::{PlanGraph, PlanMeta, RelNode};
 use crate::sql::opt::stats::{TableStats, TableStatsProvider};
-use crate::sql::types::ColumnMeta;
+use crate::sql::types::{ColumnMeta, value_data_type};
 use crate::stack;
 use crate::types::{
-    ColumnDef, RESERVED_COLUMN_NAMES, TableId, TableSchema, Value, ViewId, ViewRefreshMode,
+    ColumnDef, DataType, RESERVED_COLUMN_NAMES, TableId, TableSchema, Value, ViewId,
+    ViewRefreshMode,
 };
 
 /// A table that queries can name. As in SQL, a name without quotes is looked up in lower case.
@@ -217,53 +240,115 @@ fn check_change(table: &TableSchema, rows: &ExecBatch) -> Result<()> {
 #[derive(Debug)]
 pub struct LocalQuery {
     tables: Arc<Tables>,
-    graph: PlanGraph,
-    meta: PlanMeta,
+    parameters: Vec<DataType>,
+    /// To plan it again with values. `None` if there are no parameters.
+    query: Option<BoundQuery>,
+    /// With parameters in the places of the values.
+    plan: Plan,
     columns: Vec<ColumnMeta>,
     inputs: Vec<TableId>,
 }
 
+#[derive(Debug)]
+struct Plan {
+    graph: PlanGraph,
+    meta: PlanMeta,
+}
+
+impl Plan {
+    fn columns(&self) -> Vec<ColumnMeta> {
+        let columns = self.graph.output_cols.iter().map(|&id| {
+            let column = self.graph.col_info(id);
+            ColumnMeta::new(column.name.clone(), column.data_type, column.nullable)
+        });
+        columns.collect()
+    }
+}
+
 impl LocalQuery {
-    /// Check a query over `tables`. It fails for whatever a materialized view of `fdb` does not
-    /// support, too.
-    pub fn new(tables: &[LocalTable], sql: &str) -> Result<Self> {
+    /// Check a query over `tables`, where `params` are the types of `$1`, `$2` and so on. It fails
+    /// for whatever a materialized view of `fdb` does not support, too.
+    pub fn new(tables: &[LocalTable], params: &[DataType], sql: &str) -> Result<Self> {
         let tables = Arc::new(Tables::declare(tables)?);
         stack::try_guarded(|| {
-            let query = bind_view_definition(&*tables, sql)?;
-            let graph = view_graph(&query, &*tables, |_| Ok(()))?;
-            let meta = check_view_graph(&graph, &*tables, &*tables, ViewRefreshMode::Sync)?;
-            let columns = (graph.output_cols.iter())
-                .map(|&id| {
-                    let column = graph.col_info(id);
-                    ColumnMeta::new(column.name.clone(), column.data_type, column.nullable)
-                })
-                .collect();
+            let query = bind_parameterized_definition(&*tables, sql, params)?;
+            let graph = view_graph(&query, None, &*tables, |_| Ok(()))?;
+            let mode = ViewRefreshMode::Sync;
+            let meta = check_parameterized_graph(&graph, &*tables, &*tables, mode)?;
             let mut inputs = BTreeSet::new();
             for id in graph.topological_order()? {
                 if let RelNode::Scan { table_id, .. } = graph.node(id) {
                     inputs.insert(*table_id);
                 }
             }
+            let plan = Plan { graph, meta };
             Ok(Self {
                 tables: Arc::clone(&tables),
-                graph,
-                meta,
-                columns,
+                parameters: params.to_vec(),
+                query: (!params.is_empty()).then_some(query),
+                columns: plan.columns(),
+                plan,
                 inputs: inputs.into_iter().collect(),
             })
         })
     }
 
-    /// The columns of the result.
+    fn check_values(&self, values: &[Value]) -> Result<()> {
+        if values.len() != self.parameters.len() {
+            return Err(Error::SqlPlan(format!(
+                "the query has {} parameters, got {} values",
+                self.parameters.len(),
+                values.len()
+            )));
+        }
+        for (number, (value, &expected)) in (1..).zip(values.iter().zip(&self.parameters)) {
+            if value_data_type(value).is_some_and(|actual| actual != expected) {
+                return Err(Error::SqlPlan(format!(
+                    "parameter ${number} has type {} instead of {}",
+                    value.type_name(),
+                    expected.name()
+                )));
+            }
+            // The elements of an array.
+            value.validate_for_column(&ColumnDef::new(format!("${number}"), expected, true))?;
+        }
+        Ok(())
+    }
+
+    /// The plan with values in the places of the parameters. They come after binding, so they cannot
+    /// change what the query means, but before the optimizer, which uses them like constants.
+    fn plan_with(&self, query: &BoundQuery, values: &[Value]) -> Result<Plan> {
+        let tables = &*self.tables;
+        let graph = view_graph(query, Some(values), tables, |_| Ok(()))?;
+        let meta = check_view_graph(&graph, tables, tables, ViewRefreshMode::Sync)?;
+        let plan = Plan { graph, meta };
+        if plan.columns() != self.columns {
+            return Err(Error::InvalidSchema(
+                "the values of the parameters changed the columns of a local query".into(),
+            ));
+        }
+        Ok(plan)
+    }
+
+    /// The columns of the result. They do not depend on the values of parameters.
     pub fn columns(&self) -> &[ColumnMeta] {
         &self.columns
     }
 
-    /// Names of the tables that a view reads. A table whose rows cannot change the result is not
-    /// among them, even if the query names it.
+    /// Names of the tables that a view can read. A table whose rows cannot change the result is not
+    /// among them, even if the query names it. With some values of parameters, a view reads fewer.
     pub fn inputs(&self) -> impl Iterator<Item = &str> {
         let tables = self.inputs.iter().filter_map(|&id| self.tables.get(id));
         tables.map(|table| table.name.as_str())
+    }
+}
+
+impl Drop for LocalQuery {
+    fn drop(&mut self) {
+        // Subqueries can be nested deeper than the stack of a small thread allows.
+        if let Some(query) = self.query.take() {
+            stack::guarded(|| drop(query));
+        }
     }
 }
 
@@ -313,11 +398,13 @@ const _: () = {
 };
 
 impl LocalView {
-    /// Create a view over the present rows of its tables. For each of its
-    /// [inputs](LocalQuery::inputs), `rows` gets the name and passes all rows to the given function,
-    /// in any number of batches with all columns of the table.
+    /// Create a view over the present rows of its tables. `params` are the values of `$1`, `$2` and so
+    /// on, each of its declared type or NULL. For each of the [inputs](LocalQuery::inputs) that the
+    /// view needs, `rows` gets the name and passes all rows to the given function, in any number of
+    /// batches with all columns of the table.
     pub fn create(
         query: &LocalQuery,
+        params: &[Value],
         limits: LocalLimits,
         mut rows: impl FnMut(&str, &mut dyn FnMut(RecordBatch) -> Result<()>) -> Result<()>,
     ) -> Result<Self> {
@@ -329,6 +416,7 @@ impl LocalView {
                 limits.memory_bytes
             )));
         }
+        query.check_values(params)?;
         // Nothing may spill, so there is no reason to signal that it should.
         let pool = || Arc::new(MemoryManager::new(limits.memory_bytes, 1.0));
         let (pool, readers) = (pool(), pool());
@@ -343,9 +431,13 @@ impl LocalView {
         .with_cancellation(Arc::clone(&cancel));
         let tables = &query.tables;
         let circuit = working(&pool, &cancel, || {
+            let with_values = (query.query.as_ref())
+                .map(|bound| query.plan_with(bound, params))
+                .transpose()?;
+            let plan = with_values.as_ref().unwrap_or(&query.plan);
             let mut circuit = view_circuit(
-                &query.graph,
-                &query.meta,
+                &plan.graph,
+                &plan.meta,
                 &**tables,
                 ViewRefreshMode::Sync,
                 std::iter::empty(),

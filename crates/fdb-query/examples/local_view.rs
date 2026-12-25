@@ -1,5 +1,5 @@
-//! A view over rows that the program has, without a database: the open tasks with "fdb" in their
-//! title.
+//! A view over rows that the program has, without a database: the open tasks with a
+//! text in their title.
 
 use arrow_array::RecordBatch;
 use fdb_query::error::Result;
@@ -22,13 +22,16 @@ fn main() -> Result<()> {
         )
     };
 
-    let sql = "SELECT id, title FROM tasks WHERE title ILIKE '%fdb%'";
-    let query = LocalQuery::new(std::slice::from_ref(&tasks), sql)?;
+    let sql = "SELECT id, title FROM tasks WHERE title ILIKE '%' || $1 || '%'";
+    let query = LocalQuery::new(std::slice::from_ref(&tasks), &[DataType::VarChar], sql)?;
 
     let first = rows(&[(1, "split fdb"), (2, "lunch")])?;
-    let mut found = LocalView::create(&query, LocalLimits::memory(1 << 20), |_table, add| {
-        add(first.clone())
-    })?;
+    let mut found = LocalView::create(
+        &query,
+        &[Value::VarChar("fdb".into())],
+        LocalLimits::memory(1 << 20),
+        |_table, add| add(first.clone()),
+    )?;
     assert_eq!(
         found.rows().to_vec()?,
         [(vec![Value::Int64(1), Value::VarChar("split fdb".into())], 1)]

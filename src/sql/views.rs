@@ -38,7 +38,7 @@ impl BoundViewPlan {
         let mode = options.refresh_mode;
         let mut tables = BTreeMap::new();
         let mut views = BTreeMap::new();
-        let graph = view_graph(query, &CatalogStats(db), |source| {
+        let graph = view_graph(query, None, &CatalogStats(db), |source| {
             match source {
                 RelNode::Scan {
                     table_id,

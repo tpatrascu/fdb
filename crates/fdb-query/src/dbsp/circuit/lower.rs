@@ -29,7 +29,7 @@ pub(super) fn project_view_batch(
 // Lowering (`PlanGraph -> DbspCircuit`)
 // ============================================================================
 
-fn cols_to_slot_map(cols: &[ColId]) -> BTreeMap<ColId, usize> {
+pub(super) fn cols_to_slot_map(cols: &[ColId]) -> BTreeMap<ColId, usize> {
     cols.iter().enumerate().map(|(i, &c)| (c, i)).collect()
 }
 

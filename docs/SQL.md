@@ -80,6 +80,18 @@ Literal binding is implemented in `bind_literal_value_hir` and `bind_hir_expr_in
 | `ARRAY(SELECT expr ...)` | `Value::List` (`List { elem, depth }`) | Single-column array subquery (correlated or uncorrelated); preserves `ORDER BY` and yields an empty array `[]` when the subquery returns 0 rows |
 | `$1`, `$2`, ... | `BoundExpr::Param { index }` | 1-based PostgreSQL positional parameters for `execute_params` / `execute_prepared`. `?`, `$0`, and named parameters (`:name`) are rejected with `Error::SqlParse`. |
 
+**A parameter has no type while its query is checked.** It takes one from what is next to it, for example the other branch of a `UNION`, and `SELECT $1` is a `VARCHAR`. If the type matters, write `CAST($1 AS BIGINT)`.
+
+In a [`LocalQuery`](../crates/fdb-query/src/local.rs), the app declares the types of the parameters, so they differ there:
+
+| Query with the number `1` as `$1` | `execute_params` | `LocalQuery`, `$1` declared as `BIGINT` |
+| :--- | :--- | :--- |
+| `SELECT $1` | `VARCHAR` | `BIGINT` |
+| `SELECT $1 UNION ALL SELECT 'a'` | `VARCHAR`, the number becomes `'1'` | Error, as with `CAST(1 AS BIGINT)` |
+| `SELECT id FROM t WHERE name = $1` | Error when the first row is compared | Error of `LocalQuery::new`, without rows |
+
+In both, `ORDER BY $1` and `GROUP BY $1` never refer to a column by its position.
+
 ### 3.3 Identifiers, Case Folding & System Columns
 
 - **Case folding (`normalize_ident`, [`crates/fdb-query/src/sql/types.rs`](../crates/fdb-query/src/sql/types.rs)):** Follows PostgreSQL rules. Unquoted identifiers fold to ASCII lowercase (`SELECT Name` → `name`); double-quoted identifiers preserve exact case (`"MixedCase"`).

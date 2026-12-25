@@ -27,7 +27,7 @@ enum Task<'a> {
     PopScope,
 }
 
-impl Lowerer {
+impl Lowerer<'_> {
     pub(super) fn lower_query_inner(
         &mut self,
         query: &BoundQuery,

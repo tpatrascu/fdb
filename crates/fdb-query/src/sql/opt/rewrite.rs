@@ -126,7 +126,20 @@ pub fn simplify_exprs(graph: &mut PlanGraph) -> bool {
                     changed |= simplify_expr_in_place(p, &cols);
                 }
                 for o in order_by {
-                    changed |= simplify_expr_in_place(&mut o.expr, &cols);
+                    // The offsets of a RANGE need the type, which a bare NULL does not have.
+                    let typed_null = matches!(&o.expr, MirExpr::Cast { expr, .. }
+                        if matches!(**expr, MirExpr::Literal(Value::Null)));
+                    if !typed_null {
+                        let data_type = o.expr.inferred_type(&cols);
+                        changed |= simplify_expr_in_place(&mut o.expr, &cols);
+                        if let (MirExpr::Literal(Value::Null), Some(target)) = (&o.expr, data_type)
+                        {
+                            o.expr = MirExpr::Cast {
+                                expr: Box::new(MirExpr::Literal(Value::Null)),
+                                target,
+                            };
+                        }
+                    }
                 }
                 for (_, f) in funcs {
                     for a in &mut f.args {
@@ -3666,7 +3679,10 @@ mod tests {
             lit(Value::Null),
             lit(Value::VarChar("a".into())),
         ];
-        let param = MirExpr::Param { index: 1 };
+        let param = MirExpr::Param {
+            index: 1,
+            data_type: None,
+        };
         let division = bin(&one, BinaryOp::Div, &int);
 
         for safe in [

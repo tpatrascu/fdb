@@ -78,11 +78,30 @@ pub fn bind_view_definition(catalog: &dyn RelationCatalog, sql: &str) -> Result<
     bind_classified_definition(catalog, sql).map(|(query, _)| query)
 }
 
+/// Like [`bind_view_definition`], where `parameters` are the types of `$1`, `$2` and so on. In the
+/// definitions of `fdb`, parameters have no type, and checking the view refuses them.
+#[doc(hidden)]
+pub fn bind_parameterized_definition(
+    catalog: &dyn RelationCatalog,
+    sql: &str,
+    parameters: &[DataType],
+) -> Result<BoundQuery> {
+    bind_definition(catalog, sql, Some(parameters)).map(|(query, _)| query)
+}
+
 /// Like [`bind_view_definition`], and tell whether the query [is plain](is_plain_select).
 #[doc(hidden)]
 pub fn bind_classified_definition(
     catalog: &dyn RelationCatalog,
     sql: &str,
+) -> Result<(BoundQuery, bool)> {
+    bind_definition(catalog, sql, None)
+}
+
+fn bind_definition(
+    catalog: &dyn RelationCatalog,
+    sql: &str,
+    parameters: Option<&[DataType]>,
 ) -> Result<(BoundQuery, bool)> {
     let tokens = Tokenizer::new(&PostgreSqlDialect {}, sql)
         .tokenize_with_location()
@@ -92,10 +111,12 @@ pub fn bind_classified_definition(
         tokens,
         "empty materialized view definition",
         "a materialized view definition must be a single query",
-        |stmt, keys| match stmt {
+        |stmt, exts| match stmt {
             AstStmt::Query(query) => {
                 let plain = is_plain_select(&query, limit_all);
-                Ok((bind_query(catalog, &query, keys)?, plain))
+                let mut ctx = BinderCtx::new(catalog, exts);
+                ctx.parameters = parameters;
+                Ok((bind_root_query(ctx, &query)?, plain))
             }
             _ => Err(Error::SqlPlan(
                 "a materialized view definition must be a query".into(),

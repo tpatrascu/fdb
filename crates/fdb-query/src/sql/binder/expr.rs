@@ -107,7 +107,12 @@ fn bind_hir_expr_node(
                 data_type: col.data_type,
             })
         }
-        AstExpr::Value(vs) => bind_literal_value_hir(&vs.value),
+        AstExpr::Value(vs) => match &vs.value {
+            AstValue::Placeholder(name) => {
+                bind_parameter(name, ctx.as_deref().and_then(|ctx| ctx.parameters))
+            }
+            value => bind_literal_value_hir(value),
+        },
         AstExpr::Interval(iv) => Ok(HirExpr::Duration(parse_interval_micros(iv)?)),
         AstExpr::TypedString(ts) => {
             let target = sql_data_type_to_fdb(&ts.data_type)?;
@@ -464,23 +469,30 @@ fn bind_literal_value_hir(v: &AstValue) -> Result<HirExpr> {
                 Err(Error::SqlParse(format!("invalid numeric literal '{s}'")))
             }
         }
-        AstValue::Placeholder(p) => {
-            let idx = if let Some(num) = p.strip_prefix('$') {
-                num.parse::<usize>()
-                    .ok()
-                    .and_then(|n| n.checked_sub(1))
-                    .ok_or_else(|| {
-                        Error::SqlParse(format!("invalid parameter placeholder '{p}'"))
-                    })?
-            } else {
-                return Err(Error::SqlParse(format!(
-                    "use PostgreSQL positional parameters ($1, $2, ...), got '{p}'"
-                )));
-            };
-            Ok(HirExpr::Param { index: idx })
-        }
         other => Err(Error::SqlPlan(format!("unsupported SQL literal: {other}"))),
     }
+}
+
+/// `declared` has the types of all parameters, if they are known.
+fn bind_parameter(name: &str, declared: Option<&[DataType]>) -> Result<HirExpr> {
+    let number = name.strip_prefix('$').ok_or_else(|| {
+        Error::SqlParse(format!(
+            "use PostgreSQL positional parameters ($1, $2, ...), got '{name}'"
+        ))
+    })?;
+    let index = (number.parse::<usize>().ok())
+        .and_then(|n| n.checked_sub(1))
+        .ok_or_else(|| Error::SqlParse(format!("invalid parameter placeholder '{name}'")))?;
+    let data_type = match declared {
+        None => None,
+        Some(types) => Some(*types.get(index).ok_or_else(|| {
+            Error::SqlPlan(format!(
+                "parameter {name} is not declared, the number of declared ones is {}",
+                types.len()
+            ))
+        })?),
+    };
+    Ok(HirExpr::Param { index, data_type })
 }
 
 fn decode_hex_bytes(hex: &str) -> Result<Vec<u8>> {

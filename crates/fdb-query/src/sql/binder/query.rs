@@ -50,9 +50,13 @@ pub fn bind_query_after(
     exts: &CteExtensions,
     expansion: ViewExpansion,
 ) -> Result<BoundQuery> {
-    check_ast_query_budget(query)?;
     let mut ctx = BinderCtx::new(db, exts);
     ctx.expansion = expansion;
+    bind_root_query(ctx, query)
+}
+
+pub(super) fn bind_root_query(mut ctx: BinderCtx<'_>, query: &ast::Query) -> Result<BoundQuery> {
+    check_ast_query_budget(query)?;
     let mut result = bind_query_ctx(&mut ctx, query, &[])?;
     result.bindings = Some(Box::new(ctx.bindings));
     Ok(result)
@@ -1557,7 +1561,7 @@ fn bind_query_body_and_tail(
         other => {
             let bound_body = bind_set_expr(ctx, other, outer_scopes)?;
             let out_cols = bound_body.output_columns().to_vec();
-            let bound_ob = bind_output_only_order_by(order_by_asts, &out_cols)?;
+            let bound_ob = bind_output_only_order_by(ctx, order_by_asts, &out_cols)?;
             (bound_body, bound_ob, out_cols)
         }
     };
@@ -1565,16 +1569,16 @@ fn bind_query_body_and_tail(
     let (limit, offset) = match &query.limit_clause {
         None => (None, None),
         Some(ast::LimitClause::LimitOffset { limit, offset, .. }) => {
-            let lim = limit.as_ref().map(bind_expr_no_scope).transpose()?;
-            let off = offset
-                .as_ref()
-                .map(|o| bind_expr_no_scope(&o.value))
+            let mut bind = |count, label| bind_row_count(ctx, count, label);
+            let lim = limit.as_ref().map(|l| bind(l, "LIMIT")).transpose()?;
+            let off = (offset.as_ref())
+                .map(|o| bind(&o.value, "OFFSET"))
                 .transpose()?;
             (lim, off)
         }
         Some(ast::LimitClause::OffsetCommaLimit { offset, limit }) => (
-            Some(bind_expr_no_scope(limit)?),
-            Some(bind_expr_no_scope(offset)?),
+            Some(bind_row_count(ctx, limit, "LIMIT")?),
+            Some(bind_row_count(ctx, offset, "OFFSET")?),
         ),
     };
 
@@ -1590,7 +1594,24 @@ fn bind_query_body_and_tail(
     })
 }
 
+/// Bind the expression of a `LIMIT` or `OFFSET`. Its value is checked when the query runs, but if it
+/// depends on a declared parameter, its type is known already.
+fn bind_row_count(ctx: &mut BinderCtx<'_>, count: &AstExpr, label: &str) -> Result<HirExpr> {
+    let bound = bind_hir_expr(ctx, count, &Scope::empty(), &[], ExprFlags::SCALAR_ONLY)?;
+    if ctx.parameters.is_some() && bound.to_bound_expr()?.has_params() {
+        let data_type = bound.inferred_type();
+        if !data_type.is_some_and(is_bitwise_integer) {
+            return Err(Error::SqlPlan(format!(
+                "{label} must be an integer, got {}",
+                data_type.map_or("an unknown type".into(), |ty| ty.name())
+            )));
+        }
+    }
+    Ok(bound)
+}
+
 fn bind_output_only_order_by(
+    ctx: &mut BinderCtx<'_>,
     order_by_asts: &[ast::OrderByExpr],
     output_columns: &[ColumnMeta],
 ) -> Result<Vec<HirOrderBy>> {
@@ -1621,7 +1642,6 @@ fn bind_output_only_order_by(
     let out_scope = Scope::from_single(&synthetic_rel);
     let mut order_by = Vec::with_capacity(order_by_asts.len());
     for oe in order_by_asts {
-        check_ast_expr_budget(&oe.expr)?;
         let asc = !matches!(oe.options.sort, Some(ast::OrderBySort::Desc));
         let nulls_first = oe.options.nulls_first.unwrap_or(!asc);
         let output_pos = match try_order_by_ordinal(&oe.expr, output_columns.len())? {
@@ -1637,14 +1657,7 @@ fn bind_output_only_order_by(
             }
         } else {
             // Allow expressions over the set-op output columns (no subqueries/windows).
-            let mut dummy_ctx = None;
-            bind_hir_expr_inner(
-                &mut dummy_ctx,
-                &oe.expr,
-                &out_scope,
-                &[],
-                ExprFlags::SCALAR_ONLY,
-            )?
+            bind_hir_expr(ctx, &oe.expr, &out_scope, &[], ExprFlags::SCALAR_ONLY)?
         };
         order_by.push(HirOrderBy {
             expr: bound_expr,

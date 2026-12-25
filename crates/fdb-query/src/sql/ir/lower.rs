@@ -24,7 +24,18 @@ use crate::types::{DataType, Value};
 /// Lower a bound HIR query into a normalized `PlanGraph` (may contain `RelNode::Apply`
 /// until Phase 1 decorrelation runs).
 pub fn lower_query(query: &BoundQuery) -> Result<PlanGraph> {
+    lower_query_with(query, None)
+}
+
+/// [`lower_query`], with `values` in the places of the parameters with a declared type. Each value
+/// has its type or is NULL.
+///
+/// A value becomes `CAST(value AS type)`, which the optimizer simplifies. So a NULL keeps its type,
+/// and the columns of the graph do not depend on the values.
+#[doc(hidden)]
+pub fn lower_query_with(query: &BoundQuery, values: Option<&[Value]>) -> Result<PlanGraph> {
     let mut lowerer = Lowerer {
+        values,
         graph: PlanGraph::new(),
         cte_map: HashMap::new(),
         ready: HashMap::new(),
@@ -51,7 +62,8 @@ enum CteTarget {
     },
 }
 
-struct Lowerer {
+struct Lowerer<'a> {
+    values: Option<&'a [Value]>,
     ready: HashMap<*const BoundQuery, Lowered>,
     graph: PlanGraph,
     cte_map: HashMap<CteId, CteTarget>,
@@ -61,7 +73,19 @@ struct Lowerer {
     path_refs: HashMap<CteId, (NodeId, Vec<ColId>)>,
 }
 
-impl Lowerer {
+impl Lowerer<'_> {
+    fn lower_param(&self, index: usize, data_type: Option<DataType>) -> Result<MirExpr> {
+        let (Some(values), Some(target)) = (self.values, data_type) else {
+            return Ok(MirExpr::Param { index, data_type });
+        };
+        let value = (values.get(index))
+            .ok_or_else(|| Error::SqlPlan(format!("missing SQL parameter ${}", index + 1)))?;
+        Ok(MirExpr::Cast {
+            expr: Box::new(MirExpr::Literal(value.clone())),
+            target,
+        })
+    }
+
     fn lower_tail(
         &mut self,
         query: &BoundQuery,
@@ -80,16 +104,9 @@ impl Lowerer {
                     nulls_first: ob.nulls_first,
                 });
             }
-            let limit = query
-                .limit
-                .as_ref()
-                .map(MirExpr::from_bound_expr_no_cols)
-                .transpose()?;
-            let offset = query
-                .offset
-                .as_ref()
-                .map(MirExpr::from_bound_expr_no_cols)
-                .transpose()?;
+            let row_count = |count: &HirExpr| self.lower_pure_expr(count, &[], &[]);
+            let limit = query.limit.as_ref().map(row_count).transpose()?;
+            let offset = query.offset.as_ref().map(row_count).transpose()?;
             node = self.graph.add_node(RelNode::TopK {
                 input: node,
                 order_by: order_keys,
@@ -1532,7 +1549,7 @@ impl Lowerer {
                 cur_cols,
                 outer_scopes,
             )?)),
-            HirExpr::Param { index } => Ok(MirExpr::Param { index: *index }),
+            HirExpr::Param { index, data_type } => self.lower_param(*index, *data_type),
             HirExpr::Literal(v) => Ok(MirExpr::Literal(v.clone())),
             HirExpr::Duration(us) => Ok(MirExpr::Duration(*us)),
             HirExpr::Unary { op, expr } => Ok(MirExpr::Unary {
@@ -1830,7 +1847,7 @@ impl Lowerer {
                 cur_cols,
                 outer_scopes,
             )?)),
-            HirExpr::Param { index } => Ok(MirExpr::Param { index: *index }),
+            HirExpr::Param { index, data_type } => self.lower_param(*index, *data_type),
             HirExpr::Literal(v) => Ok(MirExpr::Literal(v.clone())),
             HirExpr::Duration(us) => Ok(MirExpr::Duration(*us)),
             HirExpr::Unary { op, expr } => Ok(MirExpr::Unary {
@@ -2346,7 +2363,7 @@ fn shift_hir_node(expr: &HirExpr, left_len: usize, cur_depth: usize) -> HirExpr 
                 data_type: *data_type,
             }
         }
-        HirExpr::Param { index } => HirExpr::Param { index: *index },
+        HirExpr::Param { .. } => expr.clone(),
         HirExpr::Literal(v) => HirExpr::Literal(v.clone()),
         HirExpr::Duration(us) => HirExpr::Duration(*us),
         HirExpr::Unary { op, expr } => HirExpr::Unary {

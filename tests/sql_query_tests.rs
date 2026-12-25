@@ -3614,3 +3614,20 @@ fn g7_merge_applies_the_first_matching_clause() {
         &[(all, after), ("SELECT q FROM total", "115")],
     );
 }
+
+#[test]
+fn nullif_works_with_arrays() {
+    let dir = TestDir::new();
+    let mut s = dir.session();
+    s.execute_batch(
+        "CREATE TABLE t (id BIGINT PRIMARY KEY, x VARCHAR[]); \
+         INSERT INTO t VALUES (1, ARRAY['a']), (2, NULL), (3, ARRAY['b', NULL]), (4, ARRAY['a'])",
+    )
+    .unwrap();
+    let sql = "SELECT id FROM (SELECT id, NULLIF(x, ARRAY['a']) AS y FROM t) q \
+               WHERE y IS NULL ORDER BY id";
+    let id = |id| vec![Value::Int64(id)];
+    assert_eq!(query_rows(s.execute(sql).unwrap()), [id(1), id(2), id(4)]);
+    let sql = "SELECT CARDINALITY(NULLIF(x, ARRAY['a'])) FROM t WHERE id = 3";
+    assert_eq!(query_rows(s.execute(sql).unwrap()), [id(2)]);
+}
