@@ -3210,8 +3210,10 @@ fn clients_of_views_converge_while_others_write() {
                 thread::sleep(std::time::Duration::from_millis(5));
             }
         });
+        let running = Arc::new(());
         let workers: Vec<_> = (shapes.into_iter().enumerate())
             .map(|(i, (view, durable))| {
+                let running = Arc::clone(&running);
                 scope.spawn(move || {
                     let mut rng = Rng(72 + i as u64);
                     let mut client = ViewClient::new(db, &format!("client-{i}"), view, durable);
@@ -3225,10 +3227,19 @@ fn clients_of_views_converge_while_others_write() {
                         }
                         client.check();
                     }
+                    // The others may need much longer, and a feed that nobody reads expires.
+                    let others = Arc::downgrade(&running);
+                    drop(running);
+                    while others.strong_count() > 0 {
+                        client.receive();
+                        client.check();
+                        thread::sleep(std::time::Duration::from_micros(100));
+                    }
                     client
                 })
             })
             .collect();
+        drop(running);
         let results: Vec<_> = workers.into_iter().map(|h| h.join()).collect();
         stop.store(true, Ordering::Release);
         results.into_iter().map(|r| r.unwrap()).collect()

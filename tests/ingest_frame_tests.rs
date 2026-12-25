@@ -6,6 +6,7 @@ mod support;
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use std::sync::Arc;
+use std::time::Duration;
 
 use arrow_array::Int64Array;
 use fdb::cdc::codec::{BLOCK_HEADER_LEN, BLOCK_MAGIC, FLAG_HAS_WEIGHTS};
@@ -645,7 +646,10 @@ fn a_snapshot_and_large_commits_of_a_database_arrive_complete() {
 
     let mut deleted = ZSet::new();
     let mut parts = 0;
-    while let Some(event) = views.next_event().unwrap() {
+    while deleted.len() < 400 {
+        // Another thread writes the output of the view, possibly after the commit.
+        let event = views.next_event_blocking(Some(Duration::from_secs(30)));
+        let event = event.unwrap().expect("the output of the view is missing");
         if let CdcReadEvent::Batch(commit) = event {
             let (entries, count) = sent(&commit, 500);
             assert!(entries.iter().all(|e| matches!(e, FrameEntry::View { .. })));
