@@ -20,7 +20,7 @@
 | Apply signed row changes to tables or views, each batch once | [Applying Z-set deltas](RUST_API.md#applying-z-set-deltas-ingestmodrs) |
 | Copy tables or a view of another database and keep them up to date | [Copying tables of another database](RUST_API.md#copying-tables-of-another-database-ingestsubscriberrs) |
 | Understand DBSP Z-sets, incremental operators, and materialized views | [DBSP Z-sets and incremental views](DBSP_ZSETS.md) |
-| Keep a query over rows of your own app up to date, without a database | [The example of `fdb_query::local`](../crates/fdb-query/examples/local_view.rs) and [its documentation](../crates/fdb-query/src/local.rs) |
+| Keep a query over rows of your own app up to date, without a database | [Views without a database](RUST_API.md#views-without-a-database-localrs) and [an example](../crates/fdb-query/examples/local_view.rs) |
 
 ## Engine Internals & On-Disk Format
 

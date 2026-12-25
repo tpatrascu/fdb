@@ -1,7 +1,8 @@
-//! Shared by the ingestion tests. Each of them uses only a part.
+//! Shared by the tests of ingestion and of views without a database. Each uses only a part.
 #![allow(dead_code)]
 
 pub mod crash_copy;
+pub mod local_views;
 pub mod source;
 pub mod view_client;
 

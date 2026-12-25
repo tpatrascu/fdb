@@ -1,6 +1,6 @@
 # A crate for SQL, execution and views without storage
 
-**Status:** decided on 2026-12-24, see [section 10](#10-decisions). All steps are implemented, only the release checks are missing, see [the results](../plans/crates_results.md). A throwaway copy of the code was cut along the lines below, compiled and measured ([appendix A](#appendix-a-the-trial)).
+**Status:** decided on 2026-12-24, see [section 10](#10-decisions). All steps are implemented and checked, see [the results](../plans/crates_results.md). Where the code turned out differently, the text below was corrected on 2026-12-25. A throwaway copy of the code was cut along the lines below, compiled and measured ([appendix A](#appendix-a-the-trial)).
 **Based on:** commit `0958c5a`.
 **For:** [FI-13](frt_improvements.md#fi-13-dbsp-sql-and-execution-without-storage), step 1 of [FRT](../../frt/specs/frt_design_v1.md#94-where-dbsp-runs).
 
@@ -9,7 +9,7 @@
 FRT wants to run views inside an app, on rows that the app already has. The app has no database, may not open files, and has little memory.
 
 - **One new crate, `fdb-query`.** It contains the types, the error, SQL queries with their optimizer, execution, and the circuits of views. `fdb` keeps everything about stored data and uses `fdb-query`.
-- **Five traits connect them.** Three exist already. `PlanCatalog` is a small addition for the planner. The important new one is `TableAccess`, which gives a running query its tables.
+- **Six traits connect them.** Three existed already. `PlanCatalog` and `ExecResources` are small additions. The important new one is `TableAccess`, which gives a running query its tables.
 - **A new type, `LocalView`,** runs a view without a database: create it from SQL and rows, apply Z-sets, read the changes.
 - **Such a view never writes files.** If its memory is used up, the change is refused and the view stays as it was.
 - **The code moves last.** First the dependencies are removed inside the present crate, step by step, with all tests running. Then one commit moves the files.
@@ -46,10 +46,10 @@ SQL, execution and circuits use each other in both directions. Expressions are d
 
 | Today | To `fdb-query` | Stays in `fdb` |
 | --- | --- | --- |
-| `types.rs`, `error.rs`, `checksum.rs`, `stack.rs`, `private_fs.rs` | All. `error.rs` takes `RowConflict`, `ConflictKind` and `StatementKind` along | |
+| `types.rs`, `error.rs`, `checksum.rs`, `stack.rs`, `private_fs.rs` | All. `error.rs` takes `RowConflict` and `ConflictKind` along, `types.rs` takes `StatementKind` | |
 | `index/` | `key.rs`, the order-preserving encoding of keys | The trees |
 | `cdc/` | From `codec.rs`: `EncodedKeys` and the columnar block, which run files use too | Log, slots, subscriptions |
-| `exec/` | Batches, expressions, the spill layer, all operators, pool, scheduler | From `mod.rs`: the cursors over PAX pages. From `pipeline/`: `PaxMorselSource`, `IndexScanSource`, `join/inlj.rs`. `profile.rs`, which only tests use |
+| `exec/` | Batches, expressions, the spill layer, all operators, pool, scheduler | From `mod.rs`: the cursors over PAX pages. From `pipeline/`: `PaxMorselSource`, `IndexScanSource`, `join/inlj.rs`. The tests of `profile.rs`. Its probes move, because tests of the operators use them |
 | `dbsp/` | `circuit/`, `ops/`, `zset.rs`, `operator.rs`, `retire.rs` | `view.rs`, `checkpoint.rs`, `step.rs`, `usage.rs` |
 | `sql/binder/` | Queries: `query`, `scope`, `expr`, `aggregate`, `window`, `row`, `budget`, and parts of `hir`, `preprocess` and `catalog` | Everything that binds other statements, `ordinary.rs`, `rights.rs` |
 | `sql/ir/`, `sql/opt/`, `sql/expr.rs`, `sql/types.rs`, `sql/settings.rs` | All, except the statistics that read a database | From `opt/stats.rs`: the implementations for `Database` and `SessionCatalog` |
@@ -90,12 +90,13 @@ Two types have inherent methods in files that stay: `TableSchema` in `cdc/subscr
 | `PlanCatalog` | Planning | Which indexes and columns are there? | New, small |
 | `CircuitCatalog` | Building circuits | Which columns does a table or view have? | Exists |
 | `TableAccess` | Running a query | The rows | New |
+| `ExecResources` | Running a query | Which memory, spill manager and helper threads? | New, small |
 
 ### Binding: `RelationCatalog`
 
 Binding a query uses only this trait today. Two methods let the database through, and both change:
 
-- **`ordinary_database()` goes away.** It is used to replace an ordinary view by its definition, and by `registered_view`. Instead, the catalog returns the definition and a catalog to bind it with. In fdb that is `SavedCatalog`, which knows the rights of the creator. The limits for nested views stay in the binder. The conversion of errors to `RightsChanged` stays in fdb.
+- **`ordinary_database()` goes away.** It is used to replace an ordinary view by its definition, and by `registered_view`. Instead, the catalog returns the definition and a catalog to bind it with. In fdb that is `OrdinaryCatalog`, which knows the rights of the creator. The limits for nested views stay in the binder, which checks them before it asks for that catalog. The conversion of errors to `RightsChanged` stays in fdb, as a method of the catalog.
 - **`ReadAccess` becomes plain data:** the visible columns and the condition as `Arc<MirExpr>`. Today it holds an `Arc<Right>`. fdb creates it from the right and collects the stamps for prepared statements itself.
 
 **A mistake here would show hidden rows.** The test suites for permissions must therefore pass without changes.
@@ -114,10 +115,10 @@ pub trait PlanCatalog: TableStatsProvider {
 
 ### Running: `TableAccess`
 
-`ExecContext` contains `Option<&Database>` and `Option<&OwnedTransaction>` today. One field, `Option<&dyn TableAccess>`, replaces both. An implementation stands for one statement at one snapshot.
+`ExecContext` contains `Option<&Database>` and `Option<&OwnedTransaction>` today. One field, `Option<&dyn TableAccess>`, replaces both, and its methods `db()` and `txn()` go away. An implementation stands for one statement at one snapshot. The other things that the context takes from a database come through `ExecResources`, so `ExecContext::new(&db, &txn, …)` still compiles.
 
 ```rust
-pub trait TableAccess: TableStatsProvider + Send + Sync {
+pub trait TableAccess: TableStatsProvider + Any + Send + Sync {
     /// Rows of a table. `true` if the source has also applied `scan.output`.
     fn scan(&self, scan: &TableScan<'_>, ctx: &ExecContext<'_>) -> Result<(BoxedSource, bool)>;
     /// Contents of a materialized view.
@@ -129,6 +130,7 @@ pub trait TableAccess: TableStatsProvider + Send + Sync {
 
 `TableScan` has the table, columns, `RowId` range, filters, `LIMIT` hint, and the projection that follows. fdb needs that projection to copy fewer columns, as today.
 
+- **A source cannot borrow the transaction,** because a stream lives longer than one context. It gets the tables again from the context of each call. `Any` lets it find its own type there.
 - **Large steps, not small ones.** The trait returns a whole source or operator, never single rows or batches. So there is one virtual call per scan. `BoxedSource` and `BoxedOp` are used today already.
 - **The source applies the filters.** fdb evaluates them on the pages. A source in memory can use `VecExpr` for it.
 - **Only four places change:** the construction of sources and operators in `pipeline/plan.rs`, `SpineScanSource`, and the estimate in `pipeline/recursive.rs`.
@@ -267,7 +269,7 @@ Typing in a search field is no problem at 60 frames per second. For joins and `L
 
 | Dependency | Solution |
 | --- | --- |
-| `DiskUsage` counts temporary files against `max_database_bytes` | A trait `SpillAccounting` with `grow` and `shrink`. fdb implements it. Without one, nothing is counted |
+| `DiskUsage` counts temporary files against `max_database_bytes` | A trait `SpillAccounting`, which is asked before files grow, separately for temporary files and for those that are kept, such as checkpoints of views. fdb implements it. Without one, nothing is counted |
 | `Reserve` is handed to helper threads, so that they may use the reserve too | The pool gets a function from fdb that carries such state over to its threads |
 | `private_fs` creates files that only the owner can read | Moves to `fdb-query`, and fdb uses it from there |
 
@@ -277,7 +279,7 @@ Typing in a search field is no problem at 60 frames per second. For joins and `L
 
 The trial ran with `bwrap`, without `/proc`, network or writable folders, and gave the same results. It starts no threads and opens no files of its own.
 
-There is one exception: on the main thread, the C library reads `/proc/self/maps` to find the end of the stack. If that fails, `stack.rs` allocates a new stack segment more often. **In the trial, creating a view became 0.1 to 0.5 ms slower.** Asking once per thread and keeping one segment avoids most of it. On other threads the C library knows the answer without the file, which was not measured.
+There is one exception: on the main thread, the C library reads `/proc/self/maps` to find the end of the stack. If that fails, `stack.rs` allocates a new stack segment more often. **In the trial, creating a view became 0.1 to 0.5 ms slower.** `LocalView` therefore continues on one segment for a whole `create` or `apply` if the free stack is unknown or small. On other threads the C library knows the answer without the file, which was not measured.
 
 ## 7. Settings for a host that runs apps
 
@@ -336,7 +338,7 @@ Steps 1 to 5 change dependencies inside the present crate. After each, all tests
 
 ## 10. Decisions
 
-All five are determined, as recommended. None is implemented yet.
+All five are determined, as recommended, and implemented. [The plan](../plans/crates_plan.md#2-decisions) has seven more, P1 to P7.
 
 | # | Decision | Determined | Rejected alternative |
 | --- | --- | --- | --- |

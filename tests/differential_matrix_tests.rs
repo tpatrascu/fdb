@@ -1,24 +1,19 @@
 //! Every committed mutation is observed independently through both OLAP
-//! plans, both incremental plans, and the two snapshot-plus-tail readers.
+//! plans, both incremental plans, a view without a database that gets the same
+//! changes, and the two snapshot-plus-tail readers.
+mod support;
+
 use fdb::sql::types::append_record_batch_rows;
 use fdb::{
-    CdcEntry, CdcReader, Database, DbConfig, ExecutionConfig, RowTuple, SpineSnapshot, SqlResult,
-    SqlSession, Value, ViewRefreshMode, values_to_tuple,
+    CdcEntry, CdcReader, Database, DbConfig, Error, ExecutionConfig, SpineSnapshot, SqlResult,
+    SqlSession, Value, ViewRefreshMode,
 };
-use std::collections::BTreeMap;
+use fdb_query::local::LocalLimits;
 use std::path::PathBuf;
-use std::sync::{Arc, atomic::AtomicBool};
-
-type Bag = BTreeMap<RowTuple, i64>;
-
-fn add(bag: &mut Bag, row: &[Value], weight: i64) {
-    let key = values_to_tuple(row);
-    let count = bag.entry(key.clone()).or_default();
-    *count = count.checked_add(weight).unwrap();
-    if *count == 0 {
-        bag.remove(&key);
-    }
-}
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use support::TestDb;
+use support::local_views::{Bag, Commits, Follower, Query, Random, SCHEMA, add, kinds};
 
 fn rows(result: SqlResult) -> Bag {
     let SqlResult::Query { rows, .. } = result else {
@@ -61,6 +56,7 @@ struct Tail {
 struct Case {
     sql: String,
     tails: Vec<Tail>,
+    local: Follower,
     spilled: bool,
 }
 struct Matrix {
@@ -68,6 +64,7 @@ struct Matrix {
     spill: SqlSession,
     dbs: [Arc<Database>; 2],
     cases: Vec<Case>,
+    commits: Commits,
     changes: usize,
     temp: Temp,
 }
@@ -142,15 +139,20 @@ impl Matrix {
                     through: dbs[0].latest_commit_ts(),
                 });
             }
+            let query = Query::plain(sql, sql);
+            let local = Follower::create(&dbs[0], &query, LocalLimits::memory(256 << 20))
+                .unwrap_or_else(|e| panic!("local {sql}: {e}"));
             cases.push(Case {
                 sql: sql.into(),
                 tails,
+                local,
                 spilled: false,
             });
         }
         let mut m = Self {
             ram: SqlSession::new(dbs[0].clone()),
             spill: SqlSession::new(dbs[1].clone()),
+            commits: Commits::new(&dbs[0]),
             dbs,
             cases,
             changes: 0,
@@ -175,6 +177,12 @@ impl Matrix {
         self.changes += 1;
         for db in &self.dbs {
             change(db);
+        }
+        for commit in self.commits.next() {
+            for case in &mut self.cases {
+                let followed = case.local.follow(&commit);
+                followed.unwrap_or_else(|e| panic!("local {}: {e}", case.sql));
+            }
         }
         self.check();
         self.reopen();
@@ -217,6 +225,7 @@ impl Matrix {
             }
         }
         self.ram = SqlSession::new(db.clone());
+        self.commits = Commits::new(&db);
         self.dbs[0] = db;
     }
 
@@ -240,6 +249,7 @@ impl Matrix {
             case.spilled |= self.spill.last_exec_stats().bytes_spilled > 0;
             assert!(actual == expected, "spill mismatch at {ts}, {sql}");
             assert_eq!(self.dbs[1].memory_manager().used_bytes(), 0);
+            case.local.check(&expected, &format!("at {ts}, {sql}"));
             for suffix in ["s", "a"] {
                 let name = format!("mem{i}_{suffix}");
                 assert!(db.wait_for_view_commit_ts(&name, ts, None).unwrap());
@@ -507,6 +517,14 @@ fn overflow_class_matches_at_commit_and_async_barrier() {
         )
     };
     check_evicted(m.ram.execute("SELECT * FROM mem0_s").unwrap_err());
+    // The view without a database reports it, too, and stays as it was.
+    let [commit] = &m.commits.next()[..] else {
+        panic!("one commit")
+    };
+    check(m.cases[0].local.follow(commit).unwrap_err());
+    let mut before = Bag::new();
+    add(&mut before, &[Value::Int64(i64::MAX)], 1);
+    m.cases[0].local.check(&before, "after an overflow");
     m.spill.execute(insert).unwrap();
     let plan = m.ram.prepare_unoptimized(sql).unwrap();
     check(m.ram.execute_prepared(&plan, &[]).unwrap_err());
@@ -736,4 +754,195 @@ fn disconnected_view_slots_replay_every_commit() {
         assert!(got.len() > 2, "{name}");
     }
     drop(sql);
+}
+
+/// A database with the tables of [`kinds`] that logs every change of them.
+fn database_of_kinds(name: &str) -> TestDb {
+    let db = TestDb::with_config(
+        name,
+        DbConfig {
+            sync_on_commit: false,
+            exec: ExecutionConfig {
+                worker_threads: 1,
+                in_memory_view_budget_bytes: 4 << 30,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    );
+    db.sql(SCHEMA);
+    db.sql("ALTER DATABASE SET CDC CAPTURE ALL TABLES");
+    db
+}
+
+/// Statements of one commit.
+fn random_commit(random: &mut Random, next_id: &mut u64) -> String {
+    let mut rows_of_t = |random: &mut Random, count: u64| {
+        let rows = (0..count).map(|_| {
+            *next_id += 1;
+            random.row_of_t(*next_id)
+        });
+        let rows = rows.collect::<Vec<_>>().join(", ");
+        format!("INSERT INTO t VALUES {rows};")
+    };
+    let mut commit = "BEGIN;".to_owned();
+    for _ in 0..=random.below(3) {
+        let g = random.below(6);
+        commit += &match random.below(14) {
+            0..=3 => {
+                let count = 1 + random.below(5);
+                rows_of_t(random, count)
+            }
+            4 => rows_of_t(random, 40),
+            5..=6 => {
+                let (one, two) = (random.row_of_u(), random.row_of_u());
+                format!("INSERT INTO u VALUES {one}, {two};")
+            }
+            7 => format!("UPDATE t SET g = {g} WHERE id % 7 = {};", random.below(7)),
+            8 => format!(
+                "UPDATE t SET n = n + 1, s = {}, x = -x WHERE g = {g} AND id % 3 = 0;",
+                random.text()
+            ),
+            9 => format!("UPDATE u SET name = {} WHERE g = {g};", random.text()),
+            10 => format!("DELETE FROM t WHERE id % 5 = {};", random.below(5)),
+            11 => format!("DELETE FROM t WHERE g = {g};"),
+            12 => format!("DELETE FROM u WHERE g = {g};"),
+            _ => ["DELETE FROM t;", "DELETE FROM u;", "", ""][random.below(4) as usize].into(),
+        };
+    }
+    commit + "COMMIT;"
+}
+
+fn views_equal_their_queries(seed: u64) {
+    const COMMITS: usize = 60;
+    let mut random = Random(seed);
+    let mut next_id = 0;
+    let db = database_of_kinds(&format!("local_{seed:x}"));
+    for _ in 0..3 {
+        db.sql(&random_commit(&mut random, &mut next_id));
+    }
+    let queries = kinds();
+    let mut commits = Commits::new(&db);
+    let mut followers = Vec::new();
+    for (i, query) in queries.iter().enumerate() {
+        let mode = ViewRefreshMode::Sync;
+        db.create_in_memory_view(&format!("v{i}"), &query.written(), mode, Some(64 << 20))
+            .unwrap_or_else(|e| panic!("{}: {e}", query.name));
+        let local = Follower::create(&db, query, LocalLimits::memory(64 << 20));
+        followers.push((local.unwrap_or_else(|e| panic!("{}: {e}", query.name)), 0));
+    }
+    let mut session = SqlSession::new(Arc::clone(&db));
+    for step in 0..=COMMITS {
+        if step > 0 {
+            db.sql(&random_commit(&mut random, &mut next_id));
+        }
+        for commit in commits.next() {
+            for (query, (local, changes)) in queries.iter().zip(&mut followers) {
+                let changed = local.follow(&commit);
+                let changed = changed.unwrap_or_else(|e| panic!("{}: {e}", query.name));
+                *changes += usize::from(changed);
+            }
+        }
+        for (i, (query, (local, _))) in queries.iter().zip(&followers).enumerate() {
+            let what = format!("{}, seed {seed:#x}, commit {step}", query.name);
+            let expected = session.execute(&query.written());
+            let expected = rows(expected.unwrap_or_else(|e| panic!("{what}: {e}")));
+            let view = rows(session.execute(&format!("SELECT * FROM v{i}")).unwrap());
+            assert!(view == expected, "view of the database, {what}");
+            local.check(&expected, &what);
+        }
+    }
+    for (query, (_, changes)) in queries.iter().zip(&followers) {
+        assert!(
+            *changes > COMMITS / 10,
+            "{} changed {changes} times",
+            query.name
+        );
+    }
+}
+
+/// After every commit, a view without a database, the same view in the database and the ordinary
+/// query have the same rows, and the changes add up to them.
+#[test]
+fn views_without_a_database_equal_views_and_queries_after_every_commit() {
+    std::thread::scope(|scope| {
+        for seed in [0xf00d, 0xbeef, 0xcafe, 0x5eed] {
+            scope.spawn(move || views_equal_their_queries(seed));
+        }
+    });
+}
+
+/// After how many commits a view with a memory limit has no more room: in a database, and without one.
+/// Nothing else is in the database, because all of its views share what a commit may merge.
+fn commits_until_full(query: &Query, limit: usize, seed: u64, most: usize) -> (usize, usize) {
+    let db = database_of_kinds(&format!(
+        "limit_{}_{limit}_{seed:x}",
+        query.name.replace(' ', "_")
+    ));
+    let mode = ViewRefreshMode::Sync;
+    db.create_in_memory_view("v", &query.written(), mode, Some(limit))
+        .unwrap_or_else(|e| panic!("{}: {e}", query.name));
+    let mut local = Some(Follower::create(&db, query, LocalLimits::memory(limit)).unwrap());
+    let mut commits = Commits::new(&db);
+    let mut random = Random(seed);
+    let (mut in_database, mut without) = (None, None);
+    for step in 0..most as u64 {
+        let rows: Vec<_> = (0..80).map(|i| random.row_of_t(step * 80 + i)).collect();
+        // Removed rows need memory until the state is merged.
+        let old = random.below(step * 80 + 1);
+        db.sql(&format!(
+            "BEGIN; INSERT INTO t VALUES {}; INSERT INTO u VALUES {}; \
+             DELETE FROM t WHERE id > {old} AND id <= {old} + 20; COMMIT;",
+            rows.join(", "),
+            random.row_of_u()
+        ));
+        for commit in commits.next() {
+            match local.as_mut().map(|local| local.follow(&commit)) {
+                Some(Err(Error::MemoryLimitExceeded { .. })) => {
+                    without = Some(step as usize);
+                    local = None;
+                }
+                Some(Err(e)) => panic!("{}: {e}", query.name),
+                _ => {}
+            }
+        }
+        if in_database.is_none() && db.get_view("v").unwrap().last_error().is_some() {
+            in_database = Some(step as usize);
+        }
+        if in_database.is_some() && without.is_some() {
+            break;
+        }
+    }
+    (in_database.unwrap_or(most), without.unwrap_or(most))
+}
+
+/// With the same limit, a view without a database has room for as many commits as one in the memory
+/// of a database, give or take some. Both do the same work, but a view of a database also keeps its
+/// last change. So close to the limit, an optional merge can fit into one and not into the other, and
+/// then their states differ. Over many seeds, neither is ahead.
+#[test]
+fn views_without_a_database_do_not_run_out_of_memory_much_earlier() {
+    const COMMITS: usize = 80;
+    let queries = kinds();
+    let next = AtomicUsize::new(0);
+    let full = AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        for _ in 0..4 {
+            scope.spawn(|| {
+                while let Some(query) = queries.get(next.fetch_add(1, Ordering::Relaxed)) {
+                    let (in_database, without) =
+                        commits_until_full(query, 1 << 20, 0x11_417, COMMITS);
+                    let what = format!(
+                        "{}: {in_database} commits in a database, {without} without",
+                        query.name
+                    );
+                    println!("{what}");
+                    assert!(10 * without >= 9 * in_database, "{what}");
+                    full.fetch_add(usize::from(in_database < COMMITS), Ordering::Relaxed);
+                }
+            });
+        }
+    });
+    let full = full.into_inner();
+    assert!(full >= 10, "only {full} views reached the limit");
 }

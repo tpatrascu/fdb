@@ -1603,7 +1603,7 @@ fn bind_row_count(ctx: &mut BinderCtx<'_>, count: &AstExpr, label: &str) -> Resu
         if !data_type.is_some_and(is_bitwise_integer) {
             return Err(Error::SqlPlan(format!(
                 "{label} must be an integer, got {}",
-                data_type.map_or("an unknown type".into(), |ty| ty.name())
+                data_type.map_or("an unknown type", |ty| ty.name())
             )));
         }
     }

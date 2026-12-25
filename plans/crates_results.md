@@ -4,13 +4,13 @@
 - **Specification** — [A crate for SQL, execution and views without storage](../specs/crates.md)
 - **Plan** — [Phases Q1–Q10](crates_plan.md)
 
-**Current status.** Q1 to Q9 are done: the files are in two crates, and an app can keep a view without a database, with parameters. Q10 can begin. C1 to C5 of the specification and P1 to P7 of the plan are determined.
+**Current status.** All phases are done: the files are in two crates, and an app can keep a view without a database, with parameters. All nine points of the specification are met. One target of the plan is not: in a sandbox, checking a join takes 0.12 to 0.16 ms instead of 0.1 ms ([Q10](#14-q10--release-checks)). C1 to C5 of the specification and P1 to P7 of the plan are determined.
 
 ## 1. Progress
 
 | Phase | Step of the specification | State | Commit | Section |
 | --- | --- | --- | --- | --- |
-| Q1 — Baseline, layers, small things | 1 | Done, two rounds of the baseline are missing | `ca5c05c` | [5](#5-q1--baseline-layers-small-things) |
+| Q1 — Baseline, layers, small things | 1 | Done, Q10 made the missing rounds of the baseline | `ca5c05c` | [5](#5-q1--baseline-layers-small-things) |
 | Q2 — Queries and other statements | 2 | Done | `30292d8` | [6](#6-q2--queries-and-other-statements) |
 | Q3 — Rights and ordinary views in the binder | 2 | Done | `b402629` | [7](#7-q3--rights-and-ordinary-views-in-the-binder) |
 | Q4 — Planning | 3 | Done | `95cd50c` | [8](#8-q4--planning) |
@@ -18,8 +18,8 @@
 | Q6 — Spilling, helper threads, test hooks | 5 | Done | `cf0911f` | [10](#10-q6--spilling-helper-threads-test-hooks) |
 | Q7 — Move the files | 6 | Done | `a8cb808` | [11](#11-q7--move-the-files) |
 | Q8 — `LocalView` | 7 | Done | `256ed6a` | [12](#12-q8--localview) |
-| Q9 — Parameters | 7 | Done | This commit | [13](#13-q9--parameters) |
-| Q10 — Release checks | 7 | Not started | | |
+| Q9 — Parameters | 7 | Done | `e2eed3d` | [13](#13-q9--parameters) |
+| Q10 — Release checks | 7 | Done | This commit | [14](#14-q10--release-checks) |
 
 States: not started, in progress, done, or blocked with the reason.
 
@@ -44,15 +44,15 @@ The targets are from [section 9 of the specification](../specs/crates.md#9-done-
 | # | Target | Before | After |
 | --- | --- | --- | --- |
 | 1 | The example runs, `cargo tree -p fdb-query` does not contain `fdb` | No such crate | [Yes since Q8](#12-q8--localview) |
-| 2 | A view in the app equals the view in fdb and the query, after every step | Trial: 14 queries, at the end only | [Against the query since Q8](#12-q8--localview), against the view in fdb in Q10 |
+| 2 | A view in the app equals the view in fdb and the query, after every step | Trial: 14 queries, at the end only | Yes, 31 queries after each of 240 random commits, [Q10](#14-q10--release-checks) |
 | 3 | A value as `$1` gives the same as in fdb, for each type | Not tried | [Yes since Q9](#13-q9--parameters), with documented differences where fdb knows no type |
 | 4 | Contents and next step are correct after a refusal at every point | Trial: a full pool and a division by zero | [Yes since Q8](#12-q8--localview) |
-| 5 | Runs in a process that may not open files or start threads | Trial: with `bwrap` | |
+| 5 | Runs in a process that may not open files or start threads | Trial: with `bwrap` | Yes, as a test and with `bwrap`, [Q10](#14-q10--release-checks) |
 | 6 | A wrong column is an error of `LocalQuery::new`, without rows | Trial: yes | [Yes since Q8](#12-q8--localview) |
-| 7 | Step of one row on 10,000 rows below 1 ms | Trial: median 4 to 62 µs, slowest 0.7 ms | |
-| 7 | Creating a search on 10,000 rows below 5 ms | Trial: 1.5 to 1.7 ms | |
-| 8 | `pax-bench`, `live-view-bench`, `rights-bench` within 3% or their variation | [Baseline](#baseline), two rounds so far | |
-| 9 | All tests still exist and pass | 1,759 passed, 10 ignored, [recorded in F12](frt_improvements_results.md#16-f12--specification-for-crates). 1,768 names in 60 programs | |
+| 7 | Step of one row on 10,000 rows below 1 ms | Trial: median 4 to 62 µs, slowest 0.7 ms | Median 3 to 54 µs, slowest 0.68 ms, [Q10](#14-q10--release-checks) |
+| 7 | Creating a search on 10,000 rows below 5 ms | Trial: 1.5 to 1.7 ms | 1.1 to 1.4 ms, [Q10](#14-q10--release-checks) |
+| 8 | `pax-bench`, `live-view-bench`, `rights-bench` within 3% or their variation | [Baseline](#baseline) | Within their variation, which is larger than 3%, [Q10](#14-q10--release-checks) |
+| 9 | All tests still exist and pass | 1,759 passed, 10 ignored, [recorded in F12](frt_improvements_results.md#16-f12--specification-for-crates). 1,768 names in 60 programs | 1,822 passed, 10 ignored. 1,831 names, two of the old tests have a new name, [Q10](#14-q10--release-checks) |
 
 Files that move and still name something that stays, as counted by `layer_tests.rs`:
 
@@ -666,17 +666,150 @@ A scan of fdb cannot compare arrays: `SELECT id FROM t WHERE x = ARRAY['a']` is 
 
 ### Measurements
 
-@MEASURE@
+Nothing was measured in this phase. [Q10](#measurements-2) measures `new`, `create` and steps, also with parameters.
 
 ### Checks
 
-@CHECKS@
+| Check | Result |
+| --- | --- |
+| `cargo fmt --all -- --check` | Clean |
+| `cargo clippy --locked --all-targets` | One warning, an unnecessary `.into()` in `binder/query.rs`. Removed in Q10 |
+| All test programs, debug build, before the commit | 1,812 passed, 0 failed, 10 ignored |
+| A clean copy of the commit | All targets compile. All 594 unit tests of `fdb-query` and 50 tests in 5 programs of `fdb` pass, and the example runs |
+
+`concurrency_tests` did not run in a release build, because nothing changed about concurrency.
 
 ### Protections removed
 
-@MUTS@
+Checked during Q10, in a copy of the code, one at a time:
+
+| Removed | Test that fails |
+| --- | --- |
+| Comparing the number of values with the number of parameters | `wrong_values_are_errors_and_do_not_harm_the_query` |
+| Cast of each value to the type of its parameter | `a_parameter_acts_like_its_value_at_every_place`, `creating_accepts_what_checking_accepted` |
+| Finding types that cannot fit in `new` | `a_query_with_wrong_parameters_is_an_error_without_rows`, `types_that_cannot_fit_are_errors_without_rows` |
+| Refusing parameters as bounds of a window frame | `a_query_with_wrong_parameters_is_an_error_without_rows` |
+
+**No test notices three others:**
+
+- **Comparing the type of a value.** The check after it, `validate_for_column`, refuses the same values. Only the message is clearer.
+- **Comparing the columns in `create` with those of `new`.** They cannot differ, because the query is bound only once. The check is there for mistakes in later changes.
+- **The stack segment for dropping a `LocalQuery`.** The limits of the parser and the binder already end earlier: 150 nested subqueries and 2,000 conditions with `AND` were dropped on a stack of 128 KiB without it. It costs almost nothing, so it stays.
 
 ### For the next phase
 
 - **Q10 can use the random queries** in `local/tests/parameters.rs`. They have joins, sums, windows, set operations and subqueries, and take their random numbers from a seed.
 - **`tests/local_view_tests.rs` compares with views of fdb after creating them,** not after changes. Changes are for Q10.
+
+## 14. Q10 — Release checks
+
+Only tests, a benchmark, documents and one line without effect changed in this phase.
+
+### Where it is
+
+| Step | Code |
+| --- | --- |
+| 1. Comparison with fdb | [`differential_matrix_tests.rs`](../tests/differential_matrix_tests.rs), with [`support/local_views.rs`](../tests/support/local_views.rs) |
+| 2. Without files and threads | [`local_view_sandbox_tests.rs`](../tests/local_view_sandbox_tests.rs) |
+| 3. Speed of a `LocalView` | [`examples/local_view_bench.rs`](../crates/fdb-query/examples/local_view_bench.rs) |
+| 4. Speed of fdb | [Below](#speed-of-fdb) |
+| 5. Documentation | [`RUST_API.md`](../docs/RUST_API.md#views-without-a-database-localrs), [`ERRORS.md`](../docs/ERRORS.md#views-without-a-database), [`DBSP_ZSETS.md`](../docs/DBSP_ZSETS.md#run-a-view-without-a-database), `ARCHITECTURE.md`, `CONTRIBUTING.md`, `README.md` |
+| 6. Status | [Specification](../specs/crates.md), [FI-13](../specs/frt_improvements.md#fi-13-dbsp-sql-and-execution-without-storage), FRT's design |
+
+### Done when
+
+| # | Shown by |
+| --- | --- |
+| 1 | `cargo run -p fdb-query --example local_view` runs. `cargo tree -p fdb-query` does not contain `fdb` |
+| 2 | `views_without_a_database_equal_views_and_queries_after_every_commit`, and the other tests of `differential_matrix_tests.rs`, which now have a `LocalView` too |
+| 3 | `a_parameter_acts_like_its_value_at_every_place` and `tests/local_view_tests.rs`. The comparison of point 2 has parameters as well |
+| 4 | `a_step_without_memory_changes_nothing`, `a_failed_change_changes_nothing`, `a_cancelled_step_changes_nothing` |
+| 5 | `every_kind_of_view_works_without_files_and_threads` |
+| 6 | `wrong_queries_tables_and_limits_are_errors`, `a_query_with_wrong_parameters_is_an_error_without_rows`, `types_that_cannot_fit_are_errors_without_rows` |
+| 7 | `local_view_bench`, [below](#measurements-2). It is not a test, because times depend on the computer |
+| 8 | [Below](#speed-of-fdb) |
+| 9 | All test programs, [below](#checks-9) |
+
+### Differences from the plan
+
+- **A `LocalView` can give up a little before a view in fdb.** The plan wanted it never to be earlier with the same limit. Both need the same memory to the byte, until an optional merge fits into one and not into the other, because a view in fdb also keeps its last change. In 80 runs with joins, 45 ended at the same commit, the `LocalView` was earlier in 20 and later in 15, by up to 6 commits. Together it had room for 3,826 commits and fdb for 3,833. So the test allows 10%.
+- **Each view of that test has a database of its own.** All views of a database share what one commit may merge, so with 31 of them, the comparison was unfair to fdb.
+- **`new` misses 0.1 ms in a sandbox,** see below.
+
+### Measurements
+
+`local_view_bench`, 10,000 rows, three rounds each on an idle computer, release build. A step replaces one row. Medians in ms, with the range of the three rounds:
+
+| View | `new` | `new` in `bwrap` | `create` | Step | Step in `bwrap` | Slowest step, both |
+| --- | --- | --- | --- | --- | --- | --- |
+| Search with `$1` | 0.042–0.057 | **0.090–0.136** | 1.06–1.35 | 0.003 | 0.017–0.021 | 0.32 |
+| One list with `$1` | 0.031–0.049 | 0.074–0.081 | 0.37–0.45 | 0.004 | 0.016–0.018 | 0.28 |
+| Copy | 0.017–0.020 | 0.047–0.051 | 4.3–5.3 | 0.014–0.016 | 0.028–0.036 | 0.30 |
+| Sums | 0.037–0.040 | 0.072–0.086 | 5.2–5.7 | 0.043–0.046 | 0.070–0.077 | 0.22 |
+| Join | **0.080–0.115** | **0.121–0.164** | 9.6–10.0 | 0.045–0.054 | 0.075–0.085 | 0.68 |
+| `LIMIT 50` | 0.034–0.052 | 0.069–0.072 | 7.2–9.5 | 0.012–0.014 | 0.030–0.033 | 0.46 |
+
+- **Steps and creating a search keep their targets,** 1 and 5 ms, also in the sandbox, where creating a search takes 1.2 to 1.9 ms.
+- **`new` keeps 0.1 ms outside of a sandbox, except for one of three rounds of the join.** In `bwrap`, the join is always above it, and the search in two of three rounds. This is a target of the plan, not of the specification. FRT calls `new` once per query, not per letter in a search field.
+- **A sandbox adds about 15 to 30 µs to each step and 30 to 70 µs to `new`.** Without `/proc`, the C library cannot tell where the stack of the main thread ends, so each call maps a new segment. On other threads it knows. A segment kept per thread would avoid this.
+- **With 100,000 rows,** creating a view takes 4 to 18 ms for a search or a list and 68 to 135 ms for the others. Steps take about as long as with 10,000.
+
+### Speed of fdb
+
+`5025b4a` against this state, release builds in turns, four rounds, on an idle computer except for the first minutes of round 1. Medians of 144 values:
+
+| Program | Median of all ratios, new / old | Instructions, old → new |
+| --- | --- | --- |
+| `pax-bench` | 0.988 | Part of it runs for a fixed time, so they cannot be compared |
+| `rights-bench` | 0.994 | 214.4 → 214.9 G |
+| `live-view-bench` | 1.000 | 849.8 → 862.4 G, +1.5% |
+
+**Single values vary by much more than 3%,** also between runs of the same program. So a slowdown of less than about 10% in one case would not show in the times.
+
+**`SUM` over 50,000 rows looked slower at first,** by 21 to 25% and in each of the four rounds. `UPDATE` by primary key was 9 to 13% slower. So the calls of `rights-bench` ran again, 12 times each in turns:
+
+| Call | Old, median / fastest | New, median / fastest |
+| --- | --- | --- |
+| `SUM` over 50,000 rows, µs | 820 / 553 | 733 / 558 |
+| `UPDATE` by primary key, µs | 25.4 / 22.1 | 23.4 / 21.9 |
+| Z-set that updates one row, µs | 25.7 / 23.6 | 27.5 / 22.3 |
+
+It did not happen again, and the new version needs 0.1% fewer instructions for these calls. The Z-set was 7% slower here, but 19% faster in another part of the four rounds. I found no slowdown that repeats.
+
+The 1.5% more instructions of `live-view-bench` were not examined. Q7 compared three parts of it with `15f00cc` and found no difference, so they come from commits before or after that, or from the other parts.
+
+### Checks
+
+| Check | Result |
+| --- | --- |
+| `cargo fmt --all -- --check` | Clean |
+| `cargo clippy --locked` with `-D warnings`: with `--all-targets`, without, and for `fdb-query` alone | Clean, after removing the `.into()` left from Q9 |
+| All 72 parts of the test run, debug build | 1,822 passed, 0 failed, 10 ignored |
+| `concurrency_tests`, release build | 36 passed |
+| `local_view_sandbox_tests`, release build | Passed |
+| Names of tests against the baseline | 1,768 before, 1,831 now. Two were renamed: `exec_context_for_test_guards_db_txn_and_clamps_config` in Q5 and `join_operators_validate_key_and_inlj_invariants` in Q6 |
+| `cargo tree -p fdb-query` | Does not contain `fdb` |
+| `Cargo.lock` | Unchanged |
+
+- **Random commits** have the seeds `0xf00d`, `0xbeef`, `0xcafe` and `0x5eed`, 60 commits each. The comparison of limits has `0x11417`.
+- **By hand with `bwrap`:** no `/proc`, no network, and nothing writable except an empty `/dev`. All 31 kinds of views gave the same 403 lines of rows and changes as outside, byte for byte. The example and the benchmark ran there too.
+- **The only file that a `LocalView` opens** is `/proc/self/maps`, by the C library, as `strace` shows. It works without it.
+
+### Protections removed
+
+In a copy of the code, one at a time:
+
+| Removed | Test that fails |
+| --- | --- |
+| Second attempt after `MemoryLimitExceeded` | `views_without_a_database_do_not_run_out_of_memory_much_earlier`, and 2 unit tests |
+| Merging before the second attempt | The same, and `merging_makes_room_for_a_change` |
+| Changes of a second table in one step | Both new tests of `differential_matrix_tests.rs`, and 7 unit tests |
+| Opening no file: `create` opens `/dev/null` | `every_kind_of_view_works_without_files_and_threads` |
+| Starting no thread: `create` starts one | The same |
+
+### What is left
+
+- **FRT can begin with step 1.** Its documents say so now.
+- **Three findings of FRT's first step need changes in fdb:** FI-15 to FI-17, which have their own document.
+- **A stack segment kept per thread** would make small steps in a sandbox faster, if FRT needs it.
+- **Scans of fdb cannot compare arrays,** see [Q9](#found-but-not-changed).

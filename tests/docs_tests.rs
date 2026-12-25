@@ -25,6 +25,14 @@ use std::path::{Path, PathBuf};
 /// Describe a removed design in prose instead (see the banner in `docs/IMPLEMENTATION_PLAN.md`).
 const FORBIDDEN_IDENTIFIERS: &[(&str, &str)] = &[
     (
+        "ExecContext::db",
+        "a context has only its tables, through TableAccess",
+    ),
+    (
+        "ExecContext::txn",
+        "a context has only its tables, through TableAccess",
+    ),
+    (
         "column_stats_from_sample",
         "TableSample::column_stats, the sample keeps no rows",
     ),

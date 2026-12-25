@@ -220,6 +220,23 @@ Raised by `OwnedTransaction::apply_zset`, `Database::ingest_target`, the methods
 
 ---
 
+## Views Without a Database
+
+[`fdb_query::local`](../crates/fdb-query/src/local.rs) returns the same `Error`, as `fdb_query::error::Error`. A failed `apply` leaves the view as it was before.
+
+| Call | Error | Meaning |
+| --- | --- | --- |
+| `LocalQuery::new` | `SqlParse`, `SqlPlan`, `TableNotFound`, `ViewNotIncremental` | The SQL is wrong, or a view cannot have it. A missing table or column and types that cannot fit are found here, without any rows. |
+| `LocalQuery::new` | `InvalidSchema` | A declared table is wrong: two with the same name, no columns, a reserved name. |
+| `LocalView::create` | `SqlPlan` | Too few or too many values, or one of another type. |
+| `create` | `InvalidConfig` | `memory_bytes` is not from 1 MiB to 4 GiB. |
+| `create`, `apply` | `MemoryLimitExceeded` | It does not fit into `memory_bytes`. `apply` has merged the state and tried again before. Create the view with a larger limit, or show fewer rows. |
+| `create`, `apply` | `InvalidSchema`, `NotNullViolation` | The rows do not have the columns of the table, or no weight. |
+| `apply` | `TableNotFound` | The changed table was not declared. |
+| `create`, `apply` | `SqlExec` | The query failed for these rows, for example with a division by zero or an overflow. |
+| `create`, `apply` | `Cancelled` | The flag of the caller is set. |
+| `LocalChanges::batches`, `to_vec` | `SqlExec` | `a row of a local view occurs {weight} times`: a change removed a row that did not exist. |
+
 ## How SQL Errors Surface
 
 ### Through `SqlSession` ([`sql/mod.rs`](../src/sql/mod.rs), [`sql/executor.rs`](../src/sql/executor.rs))

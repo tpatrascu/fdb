@@ -21,7 +21,20 @@ The code is in two crates, which always have the same version:
 | `fdb-query` | [`crates/fdb-query/`](../crates/fdb-query/) | Types, errors, SQL queries with their optimizer, execution and spilling, Z-sets, incremental operators and the circuits of views, views without a database |
 | `fdb` | [the root](../src/lib.rs) | Pages, transactions, the log, CDC, indexes, rights, ingestion, sessions, all other statements, the views of a database, and the programs |
 
-`fdb` uses `fdb-query`, never the other way round. A query gets its tables through the traits `RelationCatalog`, `TableStatsProvider`, `PlanCatalog` and [`TableAccess`](../crates/fdb-query/src/exec/pipeline/access.rs). `fdb` exports the modules of `fdb-query` under its own paths, so users only need `fdb`. An app without a database can use `fdb-query` alone: [`fdb_query::local`](../crates/fdb-query/src/local.rs) keeps the result of a query over the app's own rows up to date, with the same circuits as the views of `fdb`. [The specification](../specs/crates.md) has the reasons.
+`fdb` uses `fdb-query`, never the other way round. What a query needs from a database, it gets through traits of `fdb-query`:
+
+| Trait | Gives a query | In `fdb` | In a `LocalView` |
+| --- | --- | --- | --- |
+| [`RelationCatalog`](../crates/fdb-query/src/sql/binder/catalog.rs) | Names, columns and rights, while it is bound | `Database`, `SessionCatalog` for temporary tables, `SavedCatalog` and `OrdinaryCatalog` inside of views | The declared tables |
+| [`TableStatsProvider`](../crates/fdb-query/src/sql/opt/stats.rs) and [`PlanCatalog`](../crates/fdb-query/src/sql/planner.rs) | Sizes, statistics and indexes, for its plan | `SessionCatalog`, `CatalogStats` for views | Fixed sizes, no `PlanCatalog` |
+| [`TableAccess`](../crates/fdb-query/src/exec/pipeline/access.rs) | Scans, index scans and joins, contents of views | `OwnedTransaction` | Not needed |
+| [`ExecResources`](../crates/fdb-query/src/exec/pipeline/access.rs) | Memory, space for spilling, helper threads | `Database` | Not needed |
+| [`SpillAccounting`](../crates/fdb-query/src/exec/spill/accounting.rs) | Permission to let a temporary file grow | `DiskUsage`, for `max_database_bytes` | Never asked, there are no files |
+| [`CircuitCatalog`](../crates/fdb-query/src/dbsp/circuit/mod.rs) | Tables and views that a circuit reads | `Database` | The declared tables |
+
+A query over tables that are neither in `fdb` nor in a `LocalView` needs the first four. [`memory_tables.rs`](../crates/fdb-query/src/exec/pipeline/memory_tables.rs), which the tests of `fdb-query` use, is a short example.
+
+`fdb` exports the modules of `fdb-query` under its own paths, so users only need `fdb`. An app without a database can use `fdb-query` alone: [`fdb_query::local`](../crates/fdb-query/src/local.rs) keeps the result of a query over the app's own rows up to date, with the same circuits as the views of `fdb`, see [Views without a database](RUST_API.md#views-without-a-database-localrs). [The specification](../specs/crates.md) has the reasons.
 
 ```mermaid
 flowchart TB

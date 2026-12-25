@@ -419,6 +419,20 @@ DELETE FROM sales WHERE id = 2;
 
 ---
 
+## Run a view without a database
+
+[`LocalView`](../crates/fdb-query/src/local.rs) runs the same `DbspCircuit` over rows that an app passes. Both kinds of views get their circuit from [`view_plan.rs`](../crates/fdb-query/src/dbsp/view_plan.rs), so they accept the same SQL and their plans are the same.
+
+| | `MaterializedView` | `LocalView` |
+| --- | --- | --- |
+| Changes come from | Commits | `apply` |
+| State | In memory and in files, or only in memory | Only in memory, in a pool of its own |
+| A step does not fit into memory | The state is merged, then the commit fails or an in-memory view is evicted | The state is merged, then `apply` fails and the view stays as it was |
+| Parameters | None | `$1` and so on, as values that a view keeps |
+| Merging | All views share what one commit may merge | Each view has as much for each `apply` |
+
+With the same limit, both have room for about the same number of changes. [RUST_API.md](RUST_API.md#views-without-a-database-localrs) shows how to use it.
+
 ## Related documentation
 
 - [CDC.md](CDC.md) — Commit-time Z-set delta consolidation, `.clog` segments, durable slots, and crash-safe consumers.

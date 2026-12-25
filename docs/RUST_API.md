@@ -35,6 +35,8 @@ The crate root [lib.rs](../src/lib.rs) re-exports the engine surface by function
 | Copies of other databases | `Subscription`, `StepOutcome`, `SubscriptionWorker`, `SubscriptionStatus`, `SubscriptionActivity`, `SubscriptionOptions`, `ReplicationScope`, `SubscriptionEntry`, `SubscriptionState`, `OnDrop`, `AbandonedSlot`, `ReplicationSource`, `DatabaseSource`, `SnapshotEvent`, `SourceEvent`, `SourceIdentity`, `SourceSlotState`, `RestrictedScope`, `SlotRights` | [ingest/subscriber.rs](../src/ingest/subscriber.rs), [ingest/source.rs](../src/ingest/source.rs), [rights/scope.rs](../src/rights/scope.rs) |
 | DBSP, spines & live views | `AbelianGroup`, `ZSet`, `IndexedZSet`, `ArrowZSetBatch`, `Delay`, `Integrate`, `Differentiate`, `IncrementalFilter`, `IncrementalMap`, `IncrementalDistinct`, `IncrementalGroupBy`, `IncrementalJoin`, `AggSpec`, `AggValue`, `ColumnarSpine`, `SpineKeySpec`, `SpineSnapshot`, `SpineStats`, `DbspCircuit`, `MaterializedView`, `ViewSpineStats` | [dbsp/mod.rs](../src/dbsp/mod.rs), [zset.rs](../crates/fdb-query/src/dbsp/zset.rs), [operator.rs](../crates/fdb-query/src/dbsp/operator.rs), [circuit.rs](../crates/fdb-query/src/dbsp/circuit/mod.rs), [view.rs](../src/dbsp/view.rs), [spine.rs](../crates/fdb-query/src/exec/spill/spine/mod.rs) |
 
+`fdb-query` has more public names than these, because `fdb` needs them. **What is not in the table, and what is hidden in the generated documentation, can change at any time.** Meant for others are only [`fdb_query::local`](#views-without-a-database-localrs), `types`, `error` and `exec::batch::ExecBatch`.
+
 Two useful types are public in submodules rather than re-exported at the crate root:
 
 - `fdb::wal::recovery::RecoveryResult` ([recovery.rs](../src/wal/recovery.rs)), returned by
@@ -833,7 +835,7 @@ execution runtime, `src/lib.rs` re-exports the core primitives from [exec/mod.rs
 | Symbol(s) | Role |
 | --- | --- |
 | `ExecBatch`, `ExecBatchCoalescer` | Universal Arrow `RecordBatch` + optional non-null `Int64Array` Z-set weights (`slice`, `filter`, `take`, `negate`, `drop_zero_weights`, batch coalescing). |
-| `ExecContext<'a>` | Shared read-only query context carrying the tables of the statement (`&dyn TableAccess`, in `fdb` its `OwnedTransaction`), `params`, `ExecutionConfig`, `AtomicExecutionStats`, cancellation `&AtomicBool`, `MemoryManager`, and `SpillManager`. |
+| `ExecContext<'a>` | Shared read-only query context carrying the tables of the statement (`&dyn TableAccess`, in `fdb` its `OwnedTransaction`), `params`, `ExecutionConfig`, `AtomicExecutionStats`, cancellation `&AtomicBool`, `MemoryManager`, and `SpillManager`. Made with `ExecContext::new(&db, &txn, &params, &config, &stats, &cancelled)`: the first argument is anything that implements `ExecResources`, the second `TableAccess`. The context does not lead back to the database or the transaction. |
 | `Pipeline`, `PipelineBatchIter`, `execute_pipeline`, `execute_pipelines` | Synchronous morsel-driven push-pipeline scheduler (`Source -> VectorizedOp* -> Sink`) and lazy pull iterator. |
 | `PipelineSource`, `VectorizedOp`, `PipelineSink`, `BoxedSource`, `BoxedOp`, `BoxedSink` | Extensible operator traits and type-erased wrappers. |
 | `VecExpr`, `ColumnarValue` | Vectorized Arrow expression tree and array/scalar evaluation result. |
@@ -1473,6 +1475,45 @@ fn main() -> fdb::Result<()> {
 }
 ```
 
+## Views without a database ([local.rs](../crates/fdb-query/src/local.rs))
+
+An app can keep the result of a query over its own rows up to date, for example a search in what it shows. It only
+needs the crate `fdb-query`: no database, no files and no threads. The SQL, the circuits and so the rows are those of
+a materialized view.
+
+| Type | Purpose |
+| --- | --- |
+| `LocalTable` | Name and columns of a table. `batch` makes a `RecordBatch` of rows |
+| `LocalQuery::new(tables, types, sql)` | Checks SQL without rows. Wrong columns and types are found here. `types` are those of `$1`, `$2` and so on. `columns` has the columns of the result, `inputs` the tables that it reads |
+| `LocalLimits` | `memory_bytes`, from 1 MiB to 4 GiB, and a flag to cancel |
+| `LocalView::create(query, values, limits, rows)` | Reads the present rows. A new value of a parameter needs a new view |
+| `LocalView::apply(changes)` | Applies rows with weights, `1` for added and `-1` for removed, and returns the changes of the result |
+| `LocalView::rows` | All rows of the result at this moment |
+
+```rust
+let query = LocalQuery::new(
+    std::slice::from_ref(&tasks),
+    &[DataType::VarChar],
+    "SELECT id, title FROM tasks WHERE title ILIKE '%' || $1 || '%'",
+)?;
+let limits = LocalLimits::memory(16 << 20);
+let search = [Value::VarChar("fdb".into())];
+let mut found = LocalView::create(&query, &search, limits, |_table, add| add(first_rows.clone()))?;
+let changes = found.apply(&[("tasks", delta)])?;
+```
+
+[The example](../crates/fdb-query/examples/local_view.rs) has the rest of it and runs with
+`cargo run -p fdb-query --example local_view`.
+
+- **After an error, the view is as it was before.** It lacks the change that failed, so apply it again or create the view
+  again. The [errors](ERRORS.md#views-without-a-database) are those of `fdb`.
+- **Creating needs about three times the memory** of the rows that the view reads. Choose the limit for that.
+- **Changes from the CDC log of `fdb` have the right form.** The `delta` of a `CdcEntry::ZSetDelta` can be passed to
+  `apply` as it is.
+- **It works in a sandbox** that allows neither to open files nor to start threads.
+- **How long it takes:** see the [measurements](../plans/crates_results.md#14-q10--release-checks), or run
+  `cargo run --release -p fdb-query --example local_view_bench` on your computer.
+
 ## Thread safety (`Send` and `Sync`)
 
 Every major public type in `fdb` has been verified against the Rust compiler's `Send` and `Sync`
@@ -1495,6 +1536,7 @@ auto-traits:
 | `CdcReader` | Yes | Yes | Single-consumer cursor (`next_batch*` require `&mut self`); safe to move to a dedicated tailer thread. |
 | `MaterializedView`, `SpineSnapshot` | Yes | Yes | Lock-free `snapshot_output()` / `materialize_rows()` reads acquire only an immutable snapshot clone; share `Arc<MaterializedView>` freely across reader threads and concurrent commits. |
 | `ZSet`, `IndexedZSet`, `ArrowZSetBatch` | Yes | Yes | Value types (when `K`/`V` are `Send`/`Sync`). |
+| `LocalView`, `LocalQuery`, `LocalChanges` | Yes | Not promised | A view can be created on one thread and used on another. |
 | `MemoryManager`, `SpillManager`, `MemoryReservation`, `Pipeline`, `ExecContext<'a>` | Yes | Yes | Designed for shared parallel pipeline execution. |
 | `Error`, `DbConfig`, `DatabaseStats` | Yes | Yes | Standard error and telemetry value types. |
 
