@@ -34,6 +34,7 @@ How often it happens with a real disk is not known. The disk of the test compute
 | `index` | One entry of an index | **Fails** with 1 to 3 new blocks |
 | `page_with_an_image` | Many rows, then `VACUUM`, which logs the whole page | Works, all rows are right |
 | `only_hints` | Only the [hint bits](../../docs/TRANSACTIONS.md#visibility-hint-bits-and-the-hint-sweeper), which are not logged | Works: only the first block differs |
+| `other_damage_is_found` | One row, and one more byte is damaged | Fails, as it should, also with the fix |
 | `failed_opening_destroys_nothing` | As the first, then the damaged page is replaced by the whole old one | Works, all rows are right |
 
 - **If the page is completely old or completely new,** every case works. With more new blocks than listed, all that differ are new, so the page is whole.
@@ -57,37 +58,63 @@ TMPDIR=/path/on/a/local/disk cargo test --locked --test torn_page
 
 ## Proposed fix
 
-**At the first change of a leaf since the log began, also write a copy of the whole leaf to the log,** as a `PageImage` record. Recovery then takes the leaf from there and does not need the damaged one in `data.pax`. PostgreSQL does the same with [`full_page_writes`](https://www.postgresql.org/docs/current/wal-reliability.html).
+**Log only the changed bytes: with every change of a leaf, also log what those bytes were before.** A partly written leaf is a mix of old and new blocks, so it can only be wrong where something has changed. Recovery puts the old bytes back, which gives the leaf as it was when the log began, and then applies the records as usual.
 
-1. The log remembers its first LSN. `reset_with_checkpoint` sets it, and opening reads it from the first record.
-2. If the page had an older LSN before the change, a `PageImage` of the changed page follows the record. Rows with overflow are logged in this order already.
-3. The room that `admit` sets aside has to include these images. Otherwise a commit could exceed `max_database_bytes`.
+For example, the checkpoint has written leaf 2 with 300 rows. Then row 7 is updated. The log gets the record of the change and about 270 bytes for the old values, not the 32 KB of the leaf. If the leaf is then partly written, only these bytes are in doubt, and the log has them. The other 299 rows are the same in the old and the new blocks.
 
-Recovery needs no change, and neither does the file format.
+1. **Old bytes.** `InsertSlot`, `UpdateColumns`, `MarkDeleted`, `IndexInsert` and `IndexDelete` also get the old values of all bytes that they change, as a list of `offset, length, bytes`. This has to be **part of the same record**. In the first trial it was a record of its own after the change. When the log ended between the two, a later power failure left a leaf that could not be repaired: 3 of 240 random histories failed.
+2. **A checksum at the first change.** If the leaf has an older LSN than the first one of the log, the record also gets the old LSN and a checksum of the whole old leaf. The log has to remember its first LSN for that: `reset_with_checkpoint` sets it, and opening reads it from the first record.
+3. **Recovery.** If `load_page` finds a wrong checksum, it takes the raw leaf and puts the old bytes back. If a byte is logged several times, the first value counts. The leaf is only used if the checksum from number 2 is then right. Otherwise opening still fails with `CorruptPage`, so other damage is not hidden.
+4. **Hint bits** change without a record. The checksum leaves out both hint bitmaps, `max_commit_ts` and the checksum field of the leaf, and the repair clears them. They are only a cache, and `max_commit_ts` 0 means unknown.
+5. **Room.** `admit` has to set aside room for the old bytes. Otherwise a commit could exceed `max_database_bytes`.
 
-**Tried** in a copy, without number 3: all tests of `torn_page.rs` passed, as did 160 of 160 random histories with blocks of 4 KB, `recovery_tests` and `failed_sync_tests`. The other suites were not run.
+Splits, compactions and rows with overflow stay as they are, because they log the whole leaf already. The format of `wal.log` changes, that of `data.pax` does not.
 
-**The price is a larger log.** Measured with single-row updates in a table of 100,000 rows without other indexes:
+**Tried** in a copy, without number 5, and with the old bytes as a separate record *before* the change, which is safe for the same reason. All tests of `torn_page.rs` passed, as did `recovery_tests`, `failed_sync_tests`, and 240 of 240 random histories: 60 each with blocks of 4 KB and 512 bytes, with and without failed syncs. The other suites were not run.
 
-| Rows | Checkpoint after | Log for each commit today | With images |
+### Cost
+
+Single-row updates in a table of 100,000 rows, in random order unless noted. "Whole leaf" is the first proposal: a `PageImage` at the first change of each leaf, like [`full_page_writes`](https://www.postgresql.org/docs/current/wal-reliability.html) in PostgreSQL.
+
+Log for each commit:
+
+| Case | Checkpoint after | Today | Changed bytes | Whole leaf |
+| --- | --- | --- | --- | --- |
+| No other index | 100 commits | 0.28 KB | **0.56 KB** | 29.96 KB |
+| No other index | 1,000 commits | 0.28 KB | **0.55 KB** | 16.41 KB |
+| No other index | 4,000 commits | 0.28 KB | **0.55 KB** | 5.38 KB |
+| The same ten rows | 1,000 commits | 0.56 KB | **0.83 KB** | 0.60 KB |
+| Two indexes, both changed | 1,000 commits | 0.40 KB | **5.87 KB** | 21.73 KB |
+
+Time for each commit, median of three runs:
+
+| Case | Today | Changed bytes | Whole leaf |
 | --- | --- | --- | --- |
-| Random | 100 commits | 0.9 KB | 30.7 KB |
-| Random | 1,000 commits | 0.3 KB | 16.1 KB |
-| Random | 4,000 commits | 0.3 KB | 5.1 KB |
-| The same ten | 1,000 commits | 0.8 KB | 0.8 KB |
+| With sync, one thread | 4.65 ms | 4.87 ms | 4.87 ms |
+| With sync, 8 threads | 1.09 ms | 1.10 ms | 1.14 ms |
+| Without sync, one thread, 1,000 commits | 148 µs | 170 µs | 167 µs |
+| Without sync, 8 threads | 98 µs | 118 µs | 103 µs |
+| Without sync, two indexes | 158 µs | 215 µs | 178 µs |
 
-A commit took between 4.4 and 5.0 ms in the undisturbed runs, with and without images. The sync takes most of that. Commits without a sync and many threads were not measured.
+- **The log does not depend on the checkpoints any more.** It grows by about 0.27 KB for each commit without other indexes, however often a checkpoint is made.
+- **Indexes cost more,** because an entry in the middle of a leaf moves the offsets of those after it. All of them count as changed. Logging "moved by one" instead of the old offsets would avoid most of that. This was not tried.
+- **With sync,** the differences are within the noise of 4.6 to 5.5 ms.
+- **Without sync,** commits took 9 to 36 % longer. The trial copies the whole leaf before each change and compares it afterwards. The functions that change a leaf know what they change, so a real implementation can avoid both.
 
-**Alternative: write each page twice,** first to a separate file, as InnoDB does with its [doublewrite buffer](https://dev.mysql.com/doc/refman/8.4/en/innodb-doublewrite-buffer.html). The log stays small, and hint bits are covered for every block size. But every group of pages needs another sync before it is written in place, also when the pool only makes room for one page, and recovery has to learn about the new file. I recommend the images, because recovery handles them already.
+### Alternatives
+
+- **The whole leaf at its first change.** Recovery needs no change for it, but the log grew up to about a hundred times as fast.
+- **Write each page twice,** first to a separate file, as InnoDB does with its [doublewrite buffer](https://dev.mysql.com/doc/refman/8.4/en/innodb-doublewrite-buffer.html). The log stays as it is, and changes of hint bits alone are covered for every block size. But every group of pages needs another sync before it is written in place, also when the pool only makes room for one page.
 
 ## Done when
 
 - the tests of `torn_page.rs` pass and are part of `tests/`;
 - the random test in `failed_sync_tests.rs` uses blocks of 4 KB for `data.pax` (`DATA_PAGE`), together with failed syncs;
 - a power failure during recovery is covered too;
+- a leaf with a damaged byte that the log does not explain is still refused (`other_damage_is_found`);
 - `full_disk_tests` cover the additional room in the log;
 - commit time and log size are measured with `ingest-bench` and `live-view-bench`;
-- `docs/TRANSACTIONS.md`, `docs/STORAGE_FORMAT.md` and `docs/OPERATIONS.md` say when a page is logged as a whole.
+- `docs/TRANSACTIONS.md`, `docs/STORAGE_FORMAT.md` and `docs/OPERATIONS.md` describe the old bytes and the repair.
 
 ## Until it is fixed
 
@@ -99,6 +126,6 @@ A commit took between 4.4 and 5.0 ms in the undisturbed runs, with and without i
 ## Not checked
 
 - **A real power failure.**
-- **Disks that only guarantee 512 bytes.** Then a page of which only hint bits have changed can be damaged too. No record names it, so opening could succeed and reading the table fail later. The images would not cover this. fdb would have to log an image for the first hint too, or write pages twice.
+- **Disks that only guarantee 512 bytes.** Then a page of which only hint bits have changed can be damaged too. No record names it, so opening could succeed and reading the table fail later. The proposed fix does not cover this, and neither would whole leaves. The first hint of a leaf would need a record too, or pages would have to be written twice.
 - **Pages on the free list.** The random histories include dropped indexes, but no test aims at them. `find_free_pages` also returns the error if such a page is damaged.
 - **File systems that never overwrite in place,** such as Btrfs and ZFS. They may not have this problem.

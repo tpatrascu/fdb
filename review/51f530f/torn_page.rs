@@ -243,3 +243,32 @@ fn failed_opening_destroys_nothing() {
     let rows = read(&mut open(&dir).unwrap(), "SELECT id, n FROM t").unwrap();
     assert_eq!(rows, crash.rows);
 }
+
+/// A byte that the log does not explain is still an error.
+#[test]
+fn other_damage_is_found() {
+    let crash = crash("damage", |session| {
+        session
+            .execute("UPDATE t SET pad = 'new' WHERE id = 7")
+            .unwrap();
+    });
+    let no = crash.changed(2)[0];
+    let _ = crash.open(no, 1);
+    let dir = crash.base.0.join("damaged");
+    let (old, new) = (
+        &crash.old[no * PAGE..(no + 1) * PAGE],
+        &crash.new[no * PAGE..(no + 1) * PAGE],
+    );
+    let mut wrong = 0;
+    for at in (4096..PAGE).step_by(1500).filter(|&at| old[at] == new[at]) {
+        copy(&crash.base.0.join("before"), &dir);
+        let mut data = crash.old.clone();
+        data[no * PAGE..no * PAGE + BLOCK].copy_from_slice(&new[..BLOCK]);
+        data[no * PAGE + at] ^= 1;
+        std::fs::write(dir.join("data.pax"), &data).unwrap();
+        assert!(open(&dir).is_err(), "{at}");
+        wrong += 1;
+    }
+    println!("{wrong} damaged bytes found");
+    assert!(wrong > 5);
+}
