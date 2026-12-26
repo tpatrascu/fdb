@@ -366,7 +366,7 @@ Single leader-driven `write_all` + `fdatasync` cycle executed by `WalManager`'s 
 ## T
 
 ### `TxnId`
-Monotonically allocated `u64` transaction identifier (`TxnId(0)` is `TxnId::NONE`, denoting no transaction or system-generated metadata records). Stored in every `PaxLeaf` slot's `xmin` and `xmax` arrays and in every WAL frame header, and mapped by `TxnManager` to `TxnStatus::{Active, Committed { commit_ts, commit_lsn }, Aborted}`.
+Monotonically allocated `u64` transaction identifier (`TxnId(0)` is `TxnId::NONE`, denoting no transaction or system-generated metadata records). Stored in every `PaxLeaf` slot's `xmin` and `xmax` arrays and in every WAL frame header, and mapped by `TxnManager` to `TxnStatus::{Active, Committed { commit_ts, commit_lsn }, Settled, Aborted}`.
 - **Code:** [crates/fdb-query/src/types.rs](../crates/fdb-query/src/types.rs) (`TxnId`), [src/mvcc/txn.rs](../src/mvcc/txn.rs) (`TxnStatus`)
 - **Docs:** [TRANSACTIONS.md](TRANSACTIONS.md), [STORAGE_FORMAT.md](STORAGE_FORMAT.md)
 

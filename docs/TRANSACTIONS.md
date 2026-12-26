@@ -33,7 +33,7 @@
 
 `fdb` does not distinguish read-only and read-write transactions at `begin()` time—every transaction registers in `TxnManagerState::active` to pin the garbage-collection horizon while it reads. The difference happens at transaction end:
 
-- **Zero-WAL read-only completion:** Call `OwnedTransaction::finish_readonly()` when a transaction performed no mutations. It calls `TxnManager::finish_readonly()` ([txn.rs](../src/mvcc/txn.rs)), which removes the `TxnId` from both `active` and `statuses` without appending a WAL record. If any row write was attempted (`!written_rows.is_empty()`), `finish_readonly()` automatically falls back to `abort_internal()`.
+- **Zero-WAL read-only completion:** Call `OwnedTransaction::finish_readonly()` when a transaction performed no mutations. It calls `TxnManager::finish_readonly()` ([txn.rs](../src/mvcc/txn.rs)), which forgets the `TxnId` without appending a WAL record. If any row write was attempted (`!written_rows.is_empty()`), `finish_readonly()` automatically falls back to `abort_internal()`.
 - **SQL autocommit reads:** `SqlSession` wraps autocommit queries and `SqlBatchStream` in `ReadOnlyGuard` ([executor.rs](../src/sql/executor.rs)), an RAII guard that guarantees `finish_readonly()` runs on normal completion, error, cancellation, or early drop.
 - **Read-write commits:** Calling `commit()` always runs the commit pipeline (`WalRecord::TxnCommit` + monotonic `commit_ts` reservation), even if zero rows were modified.
 - **Explicit SQL transactions:** `BEGIN` starts an `OwnedTransaction`; `COMMIT` calls `commit()`; `ROLLBACK` calls `abort()`. Nested `BEGIN` is rejected with `Error::SqlExec`.
@@ -138,7 +138,7 @@ A `SqlSession` uses a local MVCC snapshot and a DDL undo journal alongside its o
 
 ## Snapshot Isolation and visibility rules
 
-`TxnManager` ([txn.rs](../src/mvcc/txn.rs)) tracks transaction lifecycle states (`TxnStatus::Active`, `TxnStatus::Committed { commit_ts, commit_lsn }`, `TxnStatus::Aborted`) and issues a `Snapshot` at `TxnManager::begin()`:
+`TxnManager` ([txn.rs](../src/mvcc/txn.rs)) tracks transaction lifecycle states (`TxnStatus::Active`, `TxnStatus::Committed { commit_ts, commit_lsn }`, `TxnStatus::Aborted`, and `TxnStatus::Settled` for those that everybody sees) and issues a `Snapshot` at `TxnManager::begin()`:
 
 ```rust
 pub struct Snapshot {
@@ -162,15 +162,36 @@ An occupied PAX slot carrying `(xmin, xmax)` is visible to `snap` if and only if
 
 1. **Visibly created (`xmin`):**
    - `snap.own_txn_id != TxnId::NONE && xmin == snap.own_txn_id` (own insert is immediately visible), **OR**
-   - `xmin` is **not** in `snap.active_txns` **AND** `status(xmin) == Committed { commit_ts, .. }` with `commit_ts <= snap.read_ts`.
+   - `xmin` is **not** in `snap.active_txns` **AND** `status(xmin)` is `Settled`, or `Committed { commit_ts, .. }` with `commit_ts <= snap.read_ts`.
 2. **Not visibly deleted (`xmax`):**
    - `xmax == TxnId::NONE` (never deleted), **OR**
    - `xmax != snap.own_txn_id` (own delete immediately hides the version) **AND** one of:
      - `xmax` is in `snap.active_txns`,
-     - `status(xmax)` is `Active`, `Aborted`, or absent from `statuses`,
+     - `status(xmax)` is `Active` or `Aborted`,
      - `status(xmax) == Committed { commit_ts, .. }` with `commit_ts > snap.read_ts`.
 
 Because `read_ts` is anchored to `published_commit_ts` and commits publish in strict `commit_ts` order, every transaction in `snap.active_txns` either aborts or eventually commits with `commit_ts > snap.read_ts`.
+
+### How transactions are forgotten
+
+A database can have had millions of transactions, and almost all of them committed long ago. One number stands for them, `settled_before`: **every transaction before it has committed and is visible to everybody, unless it is listed.** `TxnManager` asks [outcomes.rs](../src/mvcc/outcomes.rs), which keeps the list to itself, so no other code can take a missing entry for something else.
+
+A checkpoint moves `settled_before` forward and removes the entries of committed transactions before it. It stops at the first transaction that
+
+- is active, or whose [outcome is unknown](#errorcommitoutcomeunknown),
+- was committed after the oldest state that is still being read.
+
+Opening the database does the same. Afterwards usually nothing is left, so neither the log nor the memory nor the time to open a database depends on how many transactions there were.
+
+**A transaction that was rolled back stays listed as long as somebody could find one of its row versions.** Otherwise they would count as committed.
+
+| How it ended | When it is forgotten |
+| --- | --- |
+| The rollback has removed all its versions | At the first checkpoint without a transaction that is older than the end of the rollback. Until then, a reader can have a copy of a page |
+| A crash, or a rollback that failed halfway | After a vacuum of every table that began later, without a restart in between, and then as above. Checkpoints take care of the system tables, and new tables need no vacuum |
+
+- **When a settled transaction has committed** is forgotten, but not later than `settled_ts`, which no reader precedes. Where a page needs a limit, such as `max_commit_ts`, it gets this one or keeps a lower one of its own.
+- **Debug builds check this.** They remember all transactions that did not commit, and panic if one of them is taken for settled.
 
 ### Prefix-consistent visibility under group commit
 
@@ -337,13 +358,14 @@ Note that `NULL` key components do not conflict under SQL unique semantics (`row
   2. Calls `TxnManager::abort(txn_id, &db.wal)`, marking `TxnStatus::Aborted` in memory and buffering `WalRecord::TxnAbort` (note: not fsynced immediately unless auto-spill or a later flush runs).
   3. Calls `btree::undo_rows` ([btree/mod.rs](../src/btree/mod.rs)) with the `written_rows` of each table. For each leaf that has some of them, it takes `table.smo_lock.write()`, locates the leaf by `RowId` (safe even if splits/compactions moved the slot!), stages a copy of the page, calls `clear_slot` for slots with `xmin == txn_id` and `clear_xmax` for slots with `xmax == txn_id`, and publishes via `publish_compacted_leaf` (`WalRecord::LeafCompaction`, retiring any freed overflow chains and bumping `smo_epoch`).
   4. Iterates `written_index_entries` and calls `index_delete_all`, which visits each index leaf once, for entries belonging to `inserted_rows` (entries from updated existing rows are left for vacuum because another version may still share the key).
-- **Crash recovery undo:** Logical only—aborted transactions remain `RecoveredTxnStatus::Aborted` in `TxnManager` so their inserts are invisible and their deletes are ignored until vacuum/compaction reclaims the slots.
+  5. If all versions are gone, the next checkpoint can [forget](#how-transactions-are-forgotten) the transaction.
+- **Crash recovery undo:** Logical only—aborted transactions remain `RecoveredTxnStatus::Aborted` in `TxnManager` so their inserts are invisible and their deletes are ignored until vacuum/compaction reclaims the slots. They stay listed until [every table was vacuumed](#how-transactions-are-forgotten).
 
 ---
 
 ## Visibility hint bits and the hint sweeper
 
-Checking `TxnManagerState::statuses` for every slot on every scanned page acquires `TxnManager::state.read()` and performs a `HashMap` lookup per occupied slot. Hint bits eliminate that work on stable leaves.
+Asking for the status of the creator of every slot on every scanned page acquires `TxnManager::state.read()` and performs a `HashMap` lookup per occupied slot. Hint bits eliminate that work on stable leaves.
 
 ### The `O(N/64)` all-visible fast path
 
@@ -569,7 +591,7 @@ flowchart TD
 
 Scans all valid WAL frames once to reconstruct:
 
-- **Transaction outcomes (`txn_statuses`):** Seeds from any `WalRecord::Checkpoint` (`committed_txns`, `aborted_txns`), then applies every `TxnCommit { txn_id, commit_ts }` and `TxnAbort { txn_id }` in log order. Any `txn_id` observed in WAL frames (`seen_txns`) without a terminal commit or abort record crashed in flight and is marked `RecoveredTxnStatus::Aborted` (counted in `RecoveryResult::undone_txns`).
+- **Transaction outcomes (`txn_statuses`):** Seeds from any `WalRecord::Checkpoint` (`settled_before`, `committed_txns`, `aborted_txns`), then applies every `TxnCommit { txn_id, commit_ts }` and `TxnAbort { txn_id }` in log order. Any `txn_id` observed in WAL frames (`seen_txns`) without a terminal commit or abort record crashed in flight and is marked `RecoveredTxnStatus::Aborted` (counted in `RecoveryResult::undone_txns`).
 - **Watermarks:** Tracks `max_lsn`, `next_txn_id`, `next_commit_ts`, `next_table_id`, `next_index_id`, `next_view_id`, and `cdc_flushed_commit_ts`.
 - **Bounded CDC tail assembly:** Records frame indices for `LogicalDeltaChunk` and `LogicalDdl` (a `LogicalDdl` is accepted only if the immediately following frame is `PageImage(CATALOG)` or `DropTable`, matching `append_batch` atomicity). For every committed transaction, validates contiguous `seq = 0, 1, ...` ending in `is_last = true` (returning `Error::CorruptWal` with the exact frame `byte_offset` on corruption), but only **moves** payloads into `recovered_cdc_frames` when `commit_ts > cdc_projected_through`, bounding recovery memory to the unprojected tail rather than total WAL size. Sorts `recovered_cdc_frames` by `commit_ts`.
 
@@ -610,14 +632,11 @@ Redo uses a local `page_cache: HashMap<PageId, PageBuf>` and runs in **two passe
 1. Verifies no table has `incomplete_drop` or `structure_failed` (returns `Error::RecoveryRequired` otherwise).
 2. **CDC-first flush:** Calls `self.cdc.flush_and_sync()?` to obtain `cdc_flushed_commit_ts` so logical frames are durable in `<db_dir>/cdc/` before any WAL truncation.
 3. Persists `CatalogPage` (`persist_catalog()`), syncs WAL (`wal.flush_sync()`), and flushes + fsyncs every dirty buffer-pool frame (`bp.flush_all()`).
-4. Captures `txn_mgr.checkpoint_snapshot()` (all `Committed` and `Aborted` statuses plus `next_txn_id` and `next_commit_ts`), builds `WalRecord::Checkpoint` at `approx_lsn = current_lsn + 1`, and formats `MetaPageData` at `lsn = approx_lsn + 1`.
+4. [Forgets settled transactions](#how-transactions-are-forgotten) and captures `txn_mgr.checkpoint_snapshot()` (`settled_before`, the transactions that are still listed, `next_txn_id` and `next_commit_ts`), builds `WalRecord::Checkpoint` at `approx_lsn = current_lsn + 1`, and formats `MetaPageData` at `lsn = approx_lsn + 1`.
 5. **WAL persistence branch:**
    - **Truncating replacement (`oldest_active_read_ts() >= next_commit_ts && !cdc_retryably_degraded`):** Calls `WalManager::reset_with_checkpoint` ([manager.rs](../src/wal/manager.rs)), which writes `Checkpoint` + `PageImage(META)` to a temporary file `wal.checkpoint.<pid>.<id>`, calls `sync_all()` on the temp file, sets `dir_sync_pending = true`, atomically renames it over `wal.log`, and calls `sync_all()` on the parent directory (`publish_durable_lsn`) before clearing `dir_sync_pending`. If the directory sync fails, `dir_sync_pending` stays `true` so even a subsequent sync for an older LSN retries the directory barrier before reporting durability.
    - **Non-truncating append (active transaction/historical scan OR retryable CDC degradation):** Appends `Checkpoint` + `PageImage(META)` to the existing `wal.log` and calls `wal.flush_sync()`. Truncating while retryably degraded would turn a transient CDC I/O failure into a permanent stream gap.
 6. Releases `checkpoint_gate`, closes the replaced log, writes `PageId::META` to `data.pax` and calls `disk.sync()`. Commits need not wait for this, because recovery prefers the copy of the page in `wal.log` as long as it is newer.
-
-> [!NOTE]
-> `TxnManagerState::statuses` currently retains all historical `Committed` and `Aborted` entries in memory and serializes them into each `WalRecord::Checkpoint` frame; neither `checkpoint()` nor `vacuum()` prunes old transaction statuses yet.
 
 ### Garbage collection horizon (`oldest_active_read_ts`)
 

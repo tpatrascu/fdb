@@ -86,6 +86,9 @@ pub struct TableHandle {
     /// Fixed-point average live rows per leaf plus one. Zero indicates no observation.
     est_rows_per_leaf: AtomicU64,
     structure_failed: AtomicBool,
+    /// The last vacuum that has cleaned every leaf since the database was opened. No version is left
+    /// of transactions that were rolled back before it began.
+    vacuumed: AtomicU64,
     /// Where `Database::vacuum_step` goes on. Taken before `Database::checkpoint_gate`.
     pub(crate) vacuum_position: Mutex<VacuumPosition>,
     #[cfg(test)]
@@ -123,6 +126,7 @@ impl TableHandle {
             smo_epoch: AtomicU64::new(0),
             est_rows_per_leaf: AtomicU64::new(0),
             structure_failed: AtomicBool::new(false),
+            vacuumed: AtomicU64::new(0),
             vacuum_position: Mutex::default(),
             #[cfg(test)]
             test_split_snapshot_hook: Mutex::new(None),
@@ -136,6 +140,15 @@ impl TableHandle {
             0 => None,
             id => Some(SubscriptionId(id)),
         }
+    }
+
+    /// The last vacuum that has cleaned the whole table, see [`TxnManager::begin_vacuum`].
+    pub(crate) fn vacuumed(&self) -> u64 {
+        self.vacuumed.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn set_vacuumed(&self, vacuum: u64) {
+        self.vacuumed.fetch_max(vacuum, Ordering::AcqRel);
     }
 
     /// The user who created the table, `None` for the host.
@@ -1617,6 +1630,8 @@ const VACUUM_BATCH_TIME: Duration = Duration::from_millis(1);
 pub(crate) struct LeafVacuum {
     /// Where to go on, `None` after the last leaf.
     next: Option<RowId>,
+    /// The number of this vacuum, once it has begun.
+    vacuum: Option<u64>,
     leaves: u64,
     live_rows: u64,
 }
@@ -1625,6 +1640,7 @@ impl Default for LeafVacuum {
     fn default() -> Self {
         Self {
             next: Some(RowId(0)),
+            vacuum: None,
             leaves: 0,
             live_rows: 0,
         }
@@ -1700,6 +1716,9 @@ pub(crate) fn vacuum_leaves(
     let Some(from) = progress.next else {
         return Ok(());
     };
+    let vacuum = *progress
+        .vacuum
+        .get_or_insert_with(|| txn_mgr.begin_vacuum());
     let before = *stats;
     let progress_before = progress.clone();
     let mut unlinked = Unlinked::default();
@@ -1758,6 +1777,7 @@ pub(crate) fn vacuum_leaves(
 
     if progress.is_done() {
         table.record_leaf_occupancy(progress.live_rows, progress.leaves);
+        table.set_vacuumed(vacuum);
     }
     if let Some(sweeper) = hint_sweeper {
         sweeper.record_vacuum_stamps(

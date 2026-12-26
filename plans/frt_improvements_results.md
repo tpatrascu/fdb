@@ -4,7 +4,7 @@
 - **Specification** — [Improvements for FRT](../specs/frt_improvements.md), [part 2](../specs/frt_improvements_2.md), [part 3](../specs/frt_improvements_3.md), [part 4](../specs/frt_improvements_4.md) and [part 5](../specs/frt_improvements_5.md)
 - **Plan** — [Phases F1–F12](frt_improvements_plan.md)
 
-**Current status.** F1 to F12 are done, and so are [FI-14](#17-fi-14--long-values-and-the-memory-limit), [FI-15 to FI-17](#18-fi-15-to-fi-17--what-the-first-step-of-the-store-found), [FI-18](#19-fi-18--create-index-adds-its-entries-in-order), [FI-19](#20-fi-19--a-view-without-contents), [FI-20](#21-fi-20--what-could-not-be-logged-is-not-in-the-log), [FI-21](#22-fi-21--a-panic-in-a-view-ends-only-this-view) and [FI-22](#23-fi-22--random-sql-as-a-permanent-test), except that builds with ordered keys can take 10 % longer. F12 was only a specification. The [split into crates](../specs/crates.md) was done afterwards, see [its results](crates_results.md). The target of 10 ms for F8 and F9 is not met reliably on the disk of the test computer, see [section 12](#12-f8--checkpoint-and-vacuum-in-steps) and [section 13](#13-f9--create-index-without-blocking). D1 to D6 are determined and implemented. C1 to C5 of that specification are determined as recommended.
+**Current status.** F1 to F12 are done, and so are [FI-14](#17-fi-14--long-values-and-the-memory-limit), [FI-15 to FI-17](#18-fi-15-to-fi-17--what-the-first-step-of-the-store-found), [FI-18](#19-fi-18--create-index-adds-its-entries-in-order), [FI-19](#20-fi-19--a-view-without-contents), [FI-20](#21-fi-20--what-could-not-be-logged-is-not-in-the-log), [FI-21](#22-fi-21--a-panic-in-a-view-ends-only-this-view), [FI-22](#23-fi-22--random-sql-as-a-permanent-test) and [FI-23](#24-fi-23--finished-transactions-are-forgotten), except that builds with ordered keys can take 10 % longer. F12 was only a specification. The [split into crates](../specs/crates.md) was done afterwards, see [its results](crates_results.md). The target of 10 ms for F8 and F9 is not met reliably on the disk of the test computer, see [section 12](#12-f8--checkpoint-and-vacuum-in-steps) and [section 13](#13-f9--create-index-without-blocking). D1 to D6 are determined and implemented. C1 to C5 of that specification are determined as recommended.
 
 ## 1. Progress
 
@@ -1621,3 +1621,45 @@ The tests use 4 threads and take 10 to 12 seconds on a busy computer. The long r
 
 - **The comparison only finds what differs between two ways to run a query.** A mistake that both have stays hidden.
 - **The queries only have the tables, types and functions that the test knows.** A new function has to be added there.
+
+## 24. FI-23 — Finished transactions are forgotten
+
+A checkpoint forgets every transaction that everybody sees as committed. Of all of them, only one number is left: **whoever is below it and not in the list has committed.** What stays in the list, and why, is in [the documentation](../docs/TRANSACTIONS.md#how-transactions-are-forgotten).
+
+| Still in the list | Until |
+| --- | --- |
+| A transaction that is running, or that committed after the oldest reader began | It has ended, or the reader has |
+| One that was rolled back, but whose rows may still be in a page | Every table was vacuumed after that. Checkpoints do this for the tables of fdb itself |
+| One that was rolled back and has no rows left | No reader is left that could have an old copy of a page |
+
+### Measurements
+
+Transactions with one row each, then a checkpoint, and the database is opened again. Release build, median, on a computer with other work:
+
+| Transactions | Log before | Log after | Checkpoint before | Checkpoint after | Opening before | Opening after |
+| --- | --- | --- | --- | --- | --- | --- |
+| 1,000 | 0.05 MB | 0.03 MB | 46 ms | 78 ms | 12 ms | 24 ms |
+| 100,000 | 1.6 MB | 0.03 MB | 82 ms | 50 ms | 85 ms | 11 ms |
+| 1,000,000 | 16 MB | 0.03 MB | 125 ms | 54 ms | 681 ms | 15 ms |
+| 3,000,000 | 48 MB | 0.03 MB | 279 ms | 62 ms | **2,200 ms** | **17 ms** |
+
+The log has exactly the same size in all four cases. The differences between the times after the change are noise.
+
+### Tests
+
+- **`src/db/tests/settled.rs`** compares random histories with a model, with crashes, rollbacks that fail halfway, commits with an unknown outcome, readers of old states, and checkpoints next to all of this.
+- **Debug builds remember every transaction that did not commit,** and stop if one of them would count as committed. So all other tests check this too.
+- **Nine mistakes were built in on purpose,** such as ignoring a reader or forgetting a rollback too early. Each makes a test fail, four of them only after more tests were added.
+
+### Runs
+
+| Run | Result |
+| --- | --- |
+| All tests of both crates | 1,895 passed, 11 ignored. One failed, `a_new_view_holds_up_commits_no_longer_than_its_limit`: its number of rows is meant for a build without optimisation, and there it passes |
+| `concurrency_tests`, release build | 36 passed |
+| `cargo clippy`, with and without `--all-targets`, and `cargo fmt --check` | No warnings |
+
+### Remaining risks
+
+- **A rollback that a crash cut off stays in the list until all tables were vacuumed.** It takes 16 bytes in each checkpoint.
+- **The list of temporary tables in a session is not shortened.** It ends with the session.

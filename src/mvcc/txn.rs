@@ -10,6 +10,7 @@ use std::sync::{Mutex, RwLock};
 use arrow_array::BooleanArray;
 use arrow_buffer::{BooleanBuffer, Buffer};
 
+use super::outcomes::{self, Outcomes};
 use crate::error::{Error, Result};
 use crate::page::pax_leaf::{PaxLeafRef, bitmap_get, bitmap_set};
 use crate::types::{Lsn, TxnId};
@@ -17,12 +18,7 @@ use crate::wal::manager::WalManager;
 use crate::wal::record::WalRecord;
 use crate::wal::recovery::RecoveredTxnStatus;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TxnStatus {
-    Active,
-    Committed { commit_ts: u64, commit_lsn: Lsn },
-    Aborted,
-}
+pub use super::outcomes::TxnStatus;
 
 /// Classification of a candidate PAX slot `(xmin, xmax)` during MVCC unique-constraint checking.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -96,7 +92,7 @@ pub(crate) enum KeyClaim {
 pub struct VacuumLeafPlan {
     /// Versions that no transaction sees, now or later.
     pub dead_slots: Vec<u16>,
-    /// Retained slots whose nonzero `xmax` is aborted or absent from the status table.
+    /// Retained slots whose nonzero `xmax` is aborted.
     pub aborted_xmax_slots: Vec<u16>,
 }
 
@@ -109,11 +105,46 @@ struct TxnManagerState {
     published_commit_ts: u64,
     /// Active transactions mapped to their snapshot `read_ts`.
     active: HashMap<TxnId, u64>,
-    /// Timestamps that are read without a transaction, and by how many scans.
-    retained_history: BTreeMap<u64, usize>,
+    /// Timestamps that are read without a transaction.
+    retained_history: BTreeMap<u64, Retained>,
     /// Transactions currently flushing `TxnCommit` to WAL, mapped to their assigned `commit_ts`.
     committing: HashMap<TxnId, u64>,
-    statuses: HashMap<TxnId, TxnStatus>,
+    outcomes: Outcomes,
+}
+
+struct Retained {
+    scans: usize,
+    /// The oldest transaction that was active when one of them began, or the next one.
+    oldest_txn: TxnId,
+}
+
+impl TxnManagerState {
+    fn oldest_txn(&self) -> TxnId {
+        let next = TxnId(self.next_txn_id);
+        self.active.keys().copied().min().unwrap_or(next)
+    }
+
+    /// Forget how transactions have ended if this is the same for everybody.
+    fn settle(&mut self, vacuumed: u64) {
+        let history = self.retained_history.values().map(|r| r.oldest_txn);
+        let oldest_ts = (self.active.values())
+            .chain(self.retained_history.keys())
+            .min();
+        let readers = outcomes::Readers {
+            oldest_txn: history.fold(self.oldest_txn(), TxnId::min),
+            oldest_ts: oldest_ts.copied().unwrap_or(self.published_commit_ts),
+        };
+        (self.outcomes).settle(&readers, vacuumed, TxnId(self.next_txn_id));
+    }
+}
+
+/// See [`TxnManager::checkpoint_snapshot`].
+pub(crate) struct CheckpointTxns {
+    pub next_txn_id: TxnId,
+    pub next_commit_ts: u64,
+    pub settled_before: TxnId,
+    pub committed: Vec<(TxnId, u64)>,
+    pub aborted: Vec<TxnId>,
 }
 
 pub struct TxnManager {
@@ -152,9 +183,9 @@ pub(crate) struct HistoryRead<'a> {
 impl Drop for HistoryRead<'_> {
     fn drop(&mut self) {
         let mut st = self.manager.state.write().unwrap();
-        let count = st.retained_history.get_mut(&self.read_ts).unwrap();
-        *count -= 1;
-        if *count == 0 {
+        let retained = st.retained_history.get_mut(&self.read_ts).unwrap();
+        retained.scans -= 1;
+        if retained.scans == 0 {
             st.retained_history.remove(&self.read_ts);
         }
     }
@@ -169,47 +200,46 @@ impl TxnManager {
         Self::with_commit_lock(
             next_txn_id,
             next_commit_ts,
+            TxnId(1),
             recovered,
             Some(Mutex::new(())),
             0,
         )
     }
 
+    /// Transactions before `settled_before` have committed if they are not in `recovered`.
     pub(crate) fn new_for_database(
         committed_head: u64,
         next_txn_id: TxnId,
         next_commit_ts: u64,
+        settled_before: TxnId,
         recovered: HashMap<TxnId, RecoveredTxnStatus>,
     ) -> Self {
-        Self::with_commit_lock(next_txn_id, next_commit_ts, recovered, None, committed_head)
+        let manager = Self::with_commit_lock(
+            next_txn_id,
+            next_commit_ts,
+            settled_before,
+            recovered,
+            None,
+            committed_head,
+        );
+        manager.settle(0);
+        manager
     }
 
     fn with_commit_lock(
         next_txn_id: TxnId,
         next_commit_ts: u64,
+        settled_before: TxnId,
         recovered: HashMap<TxnId, RecoveredTxnStatus>,
         standalone_commit_lock: Option<Mutex<()>>,
         committed_head: u64,
     ) -> Self {
-        let mut statuses = HashMap::with_capacity(recovered.len());
-        let mut published_commit_ts = committed_head;
-        for (tid, st) in recovered {
-            match st {
-                RecoveredTxnStatus::Committed(ts) => {
-                    published_commit_ts = published_commit_ts.max(ts);
-                    statuses.insert(
-                        tid,
-                        TxnStatus::Committed {
-                            commit_ts: ts,
-                            commit_lsn: Lsn::ZERO,
-                        },
-                    );
-                }
-                RecoveredTxnStatus::Aborted => {
-                    statuses.insert(tid, TxnStatus::Aborted);
-                }
-            }
-        }
+        let commits = recovered.values().filter_map(|status| match status {
+            RecoveredTxnStatus::Committed(ts) => Some(*ts),
+            RecoveredTxnStatus::Aborted => None,
+        });
+        let published_commit_ts = commits.fold(committed_head, u64::max);
         let next_commit_ts = next_commit_ts.max(1);
         Self {
             state: RwLock::new(TxnManagerState {
@@ -220,7 +250,7 @@ impl TxnManager {
                 active: HashMap::new(),
                 retained_history: BTreeMap::new(),
                 committing: HashMap::new(),
-                statuses,
+                outcomes: Outcomes::new(settled_before, published_commit_ts, recovered),
             }),
             standalone_commit_lock,
             visibility_fast_path_hits: AtomicU64::new(0),
@@ -252,7 +282,7 @@ impl TxnManager {
             .map_or(read_ts, |min_c| read_ts.min(min_c.saturating_sub(1)));
         let active_txns: HashSet<TxnId> = st.active.keys().copied().collect();
         st.active.insert(txn_id, read_ts);
-        st.statuses.insert(txn_id, TxnStatus::Active);
+        st.outcomes.begin(txn_id);
         Snapshot {
             own_txn_id: txn_id,
             read_ts,
@@ -328,9 +358,7 @@ impl TxnManager {
     /// as committing before appending `WalRecord::TxnCommit` and syncing WAL.
     pub(crate) fn reserve_commit_ts(&self, txn_id: TxnId) -> Result<u64> {
         let mut st = self.state.write().unwrap();
-        if st.statuses.get(&txn_id) != Some(&TxnStatus::Active)
-            || st.committing.contains_key(&txn_id)
-        {
+        if st.outcomes.get(txn_id) != TxnStatus::Active || st.committing.contains_key(&txn_id) {
             return Err(Error::TxnNotActive(txn_id));
         }
         let ts = st.next_commit_ts;
@@ -345,13 +373,7 @@ impl TxnManager {
         let mut st = self.state.write().unwrap();
         Self::resolve_commit_slot(&mut st, txn_id, commit_ts);
         st.active.remove(&txn_id);
-        st.statuses.insert(
-            txn_id,
-            TxnStatus::Committed {
-                commit_ts,
-                commit_lsn,
-            },
-        );
+        st.outcomes.commit(txn_id, commit_ts, commit_lsn);
         st.published_commit_ts = commit_ts;
     }
 
@@ -382,9 +404,7 @@ impl TxnManager {
         })?;
         {
             let st = self.state.read().unwrap();
-            if st.statuses.get(&txn_id) != Some(&TxnStatus::Active)
-                || st.committing.contains_key(&txn_id)
-            {
+            if st.outcomes.get(txn_id) != TxnStatus::Active || st.committing.contains_key(&txn_id) {
                 return Err(Error::TxnNotActive(txn_id));
             }
         }
@@ -445,13 +465,11 @@ impl TxnManager {
     /// Record the abortion of a transaction whose outcome is already in WAL.
     pub(crate) fn mark_aborted(&self, txn_id: TxnId) -> bool {
         let mut st = self.state.write().unwrap();
-        if st.statuses.get(&txn_id) != Some(&TxnStatus::Active)
-            || st.committing.contains_key(&txn_id)
-        {
+        if st.outcomes.get(txn_id) != TxnStatus::Active || st.committing.contains_key(&txn_id) {
             return false;
         }
         st.active.remove(&txn_id);
-        st.statuses.insert(txn_id, TxnStatus::Aborted);
+        st.outcomes.abort(txn_id);
         true
     }
 
@@ -462,14 +480,54 @@ impl TxnManager {
             return;
         }
         st.active.remove(&txn_id);
-        st.statuses.remove(&txn_id);
+        st.outcomes.end_without_writes(txn_id);
+    }
+
+    /// Its rollback has removed all row versions that it had written, and undone all deletions.
+    pub(crate) fn versions_removed(&self, txn_id: TxnId) {
+        let mut st = self.state.write().unwrap();
+        let next = TxnId(st.next_txn_id);
+        st.outcomes.versions_removed(txn_id, next);
+    }
+
+    /// A vacuum of a whole table begins, see [`TableHandle::vacuumed`]. Returns its number.
+    ///
+    /// [`TableHandle::vacuumed`]: crate::btree::TableHandle::vacuumed
+    pub(crate) fn begin_vacuum(&self) -> u64 {
+        self.state.write().unwrap().outcomes.begin_vacuum()
+    }
+
+    /// The vacuum that every table still needs, because rolled back transactions have left versions.
+    pub(crate) fn needed_vacuum(&self) -> Option<u64> {
+        self.state.read().unwrap().outcomes.needed_vacuum()
+    }
+
+    /// Forget how transactions have ended if this is the same for everybody, now and later. All
+    /// tables were cleaned by vacuum `vacuumed` or a later one, `0` for none.
+    pub(crate) fn settle(&self, vacuumed: u64) {
+        self.state.write().unwrap().settle(vacuumed);
+    }
+
+    /// How many transactions a checkpoint may have to list, with those that are active.
+    pub(crate) fn listed_txns(&self) -> usize {
+        self.state.read().unwrap().outcomes.len()
     }
 
     /// Protect history that is still physically present. Call under the table structure
     /// lock so reclamation cannot already be acting on an older horizon for this table.
     pub(crate) fn retain_history(&self, read_ts: u64) -> HistoryRead<'_> {
         let mut st = self.state.write().unwrap();
-        *st.retained_history.entry(read_ts).or_default() += 1;
+        assert!(
+            read_ts >= st.outcomes.settled_ts(),
+            "this state can no longer be read"
+        );
+        let oldest_txn = st.oldest_txn();
+        let retained = st.retained_history.entry(read_ts).or_insert(Retained {
+            scans: 0,
+            oldest_txn,
+        });
+        retained.scans += 1;
+        retained.oldest_txn = retained.oldest_txn.min(oldest_txn);
         HistoryRead {
             manager: self,
             read_ts,
@@ -506,19 +564,17 @@ impl TxnManager {
         (TxnId(st.next_txn_id), st.next_commit_ts)
     }
 
-    /// Snapshot committed and aborted statuses for inclusion in a WAL `Checkpoint` record.
-    pub fn checkpoint_snapshot(&self) -> (TxnId, u64, Vec<(TxnId, u64)>, Vec<TxnId>) {
+    /// What a `Checkpoint` record says about transactions.
+    pub(crate) fn checkpoint_snapshot(&self) -> CheckpointTxns {
         let st = self.state.read().unwrap();
-        let mut committed = Vec::new();
-        let mut aborted = Vec::new();
-        for (&tid, &status) in &st.statuses {
-            match status {
-                TxnStatus::Committed { commit_ts, .. } => committed.push((tid, commit_ts)),
-                TxnStatus::Aborted => aborted.push(tid),
-                TxnStatus::Active => {}
-            }
+        let (committed, aborted) = st.outcomes.ended();
+        CheckpointTxns {
+            next_txn_id: TxnId(st.next_txn_id),
+            next_commit_ts: st.next_commit_ts,
+            settled_before: st.outcomes.settled_before(),
+            committed,
+            aborted,
         }
-        (TxnId(st.next_txn_id), st.next_commit_ts, committed, aborted)
     }
 
     /// Check if a version `(xmin, xmax)` is visible under `snap`.
@@ -539,8 +595,8 @@ impl TxnManager {
             return UniqueSlotState::Visible;
         }
         // Not visible in `snap`: check if it is live in another active txn or committed after `snap.read_ts`.
-        match st.statuses.get(&xmin) {
-            Some(TxnStatus::Active) => {
+        match st.outcomes.get(xmin) {
+            TxnStatus::Active => {
                 // If the same active txn also deleted its own slot, ignore it.
                 if xmax == xmin {
                     UniqueSlotState::Ignored
@@ -548,21 +604,24 @@ impl TxnManager {
                     UniqueSlotState::Concurrent(xmin)
                 }
             }
-            Some(TxnStatus::Committed { commit_ts, .. })
-                if *commit_ts > snap.read_ts || snap.active_txns.contains(&xmin) =>
+            TxnStatus::Committed { commit_ts, .. }
+                if commit_ts > snap.read_ts || snap.active_txns.contains(&xmin) =>
             {
                 if xmax.is_none() {
                     UniqueSlotState::Concurrent(xmin)
                 } else {
-                    match st.statuses.get(&xmax) {
-                        Some(TxnStatus::Committed { .. }) => UniqueSlotState::Ignored,
-                        Some(TxnStatus::Active) | Some(TxnStatus::Aborted) | None => {
-                            UniqueSlotState::Concurrent(xmin)
+                    match st.outcomes.get(xmax) {
+                        TxnStatus::Committed { .. } | TxnStatus::Settled => {
+                            UniqueSlotState::Ignored
                         }
+                        TxnStatus::Active | TxnStatus::Aborted => UniqueSlotState::Concurrent(xmin),
                     }
                 }
             }
-            _ => UniqueSlotState::Ignored,
+            // If it is settled and yet not visible, the version is deleted.
+            TxnStatus::Committed { .. } | TxnStatus::Settled | TxnStatus::Aborted => {
+                UniqueSlotState::Ignored
+            }
         }
     }
 
@@ -578,25 +637,31 @@ impl TxnManager {
         first_checked: TxnId,
     ) -> KeyClaim {
         let st = self.state.read().unwrap();
-        match st.statuses.get(&xmin) {
+        // Since the caller has asked for the latest commit, later ones can have settled. Then it has
+        // to ask again.
+        let settled_later = st.outcomes.settled_ts() > read_ts;
+        match st.outcomes.get(xmin) {
             // It has undone this itself, or has checked the index before it wrote the key.
-            Some(TxnStatus::Active) if xmin == xmax || xmin >= first_checked => {
+            TxnStatus::Active if xmin == xmax || xmin >= first_checked => {
                 return KeyClaim::None;
             }
-            Some(TxnStatus::Active) => return KeyClaim::Undecided(xmin),
+            TxnStatus::Active => return KeyClaim::Undecided(xmin),
             // Also if it has checked the index: an update that keeps the key does not look at it.
-            Some(TxnStatus::Committed { commit_ts, .. }) if *commit_ts > read_ts => {
+            TxnStatus::Committed { commit_ts, .. } if commit_ts > read_ts => {
                 return KeyClaim::Undecided(xmin);
             }
-            Some(TxnStatus::Committed { .. }) => {}
-            Some(TxnStatus::Aborted) | None => return KeyClaim::None,
+            TxnStatus::Settled if settled_later => return KeyClaim::Undecided(xmin),
+            TxnStatus::Committed { .. } | TxnStatus::Settled => {}
+            TxnStatus::Aborted => return KeyClaim::None,
         }
-        match st.statuses.get(&xmax) {
-            Some(TxnStatus::Committed { commit_ts, .. }) if *commit_ts <= read_ts => KeyClaim::None,
-            Some(TxnStatus::Committed { .. } | TxnStatus::Active) if xmax < first_checked => {
+        match st.outcomes.get(xmax) {
+            TxnStatus::Committed { commit_ts, .. } if commit_ts <= read_ts => KeyClaim::None,
+            TxnStatus::Settled if !settled_later => KeyClaim::None,
+            TxnStatus::Settled => KeyClaim::Undecided(xmax),
+            TxnStatus::Committed { .. } | TxnStatus::Active if xmax < first_checked => {
                 KeyClaim::Undecided(xmax)
             }
-            _ => KeyClaim::Held,
+            TxnStatus::Committed { .. } | TxnStatus::Active | TxnStatus::Aborted => KeyClaim::Held,
         }
     }
 
@@ -612,10 +677,11 @@ impl TxnManager {
         } else if snap.active_txns.contains(&xmin) {
             false
         } else {
-            matches!(
-                st.statuses.get(&xmin),
-                Some(TxnStatus::Committed { commit_ts, .. }) if *commit_ts <= snap.read_ts
-            )
+            match st.outcomes.get(xmin) {
+                TxnStatus::Committed { commit_ts, .. } => commit_ts <= snap.read_ts,
+                TxnStatus::Settled => true,
+                TxnStatus::Active | TxnStatus::Aborted => false,
+            }
         };
         if !created {
             return false;
@@ -631,9 +697,10 @@ impl TxnManager {
         if snap.active_txns.contains(&xmax) {
             return true;
         }
-        match st.statuses.get(&xmax) {
-            Some(TxnStatus::Committed { commit_ts, .. }) => *commit_ts > snap.read_ts,
-            Some(TxnStatus::Active) | Some(TxnStatus::Aborted) | None => true,
+        match st.outcomes.get(xmax) {
+            TxnStatus::Committed { commit_ts, .. } => commit_ts > snap.read_ts,
+            TxnStatus::Settled => false,
+            TxnStatus::Active | TxnStatus::Aborted => true,
         }
     }
 
@@ -659,19 +726,19 @@ impl TxnManager {
         if xmax == snap.own_txn_id {
             return Ok(false);
         }
-        match st.statuses.get(&xmax) {
-            Some(TxnStatus::Aborted) | None => Ok(true),
-            Some(TxnStatus::Active) => Err(Error::WriteConflict {
+        match st.outcomes.get(xmax) {
+            TxnStatus::Aborted => Ok(true),
+            TxnStatus::Active => Err(Error::WriteConflict {
                 row_id,
                 holder: xmax,
             }),
-            Some(TxnStatus::Committed { commit_ts, .. }) if *commit_ts > snap.read_ts => {
+            TxnStatus::Committed { commit_ts, .. } if commit_ts > snap.read_ts => {
                 Err(Error::WriteConflict {
                     row_id,
                     holder: xmax,
                 })
             }
-            Some(TxnStatus::Committed { .. }) => Ok(false),
+            TxnStatus::Committed { .. } | TxnStatus::Settled => Ok(false),
         }
     }
 
@@ -706,12 +773,12 @@ impl TxnManager {
                 if slot >= cap {
                     continue;
                 }
-                let created = match st.statuses.get(&TxnId(xmins[slot])) {
-                    Some(TxnStatus::Committed { commit_ts, .. }) => Some(*commit_ts),
-                    Some(TxnStatus::Active) => None,
-                    // Recovery restores statuses for logged writers. An absent creator is
-                    // invisible under every live snapshot, just as an aborted creator is.
-                    Some(TxnStatus::Aborted) | None => {
+                let created = match st.outcomes.get(TxnId(xmins[slot])) {
+                    TxnStatus::Committed { commit_ts, .. } => Some(commit_ts),
+                    // Before everything that is read.
+                    TxnStatus::Settled => Some(0),
+                    TxnStatus::Active => None,
+                    TxnStatus::Aborted => {
                         plan.dead_slots.push(slot as u16);
                         continue;
                     }
@@ -720,15 +787,16 @@ impl TxnManager {
                 if xmax.is_none() {
                     continue;
                 }
-                match st.statuses.get(&xmax) {
-                    Some(TxnStatus::Committed { commit_ts, .. }) => {
+                match st.outcomes.get(xmax) {
+                    TxnStatus::Settled => plan.dead_slots.push(slot as u16),
+                    TxnStatus::Committed { commit_ts, .. } => {
                         let readers = readers.get_or_init(|| Readers::new(&st));
-                        if created.is_some_and(|created| !readers.see(created, *commit_ts)) {
+                        if created.is_some_and(|created| !readers.see(created, commit_ts)) {
                             plan.dead_slots.push(slot as u16);
                         }
                     }
-                    Some(TxnStatus::Active) => {}
-                    Some(TxnStatus::Aborted) | None => plan.aborted_xmax_slots.push(slot as u16),
+                    TxnStatus::Active => {}
+                    TxnStatus::Aborted => plan.aborted_xmax_slots.push(slot as u16),
                 }
             }
         }
@@ -777,23 +845,35 @@ impl TxnManager {
             while word != 0 {
                 let slot = base + word.trailing_zeros() as usize;
                 if slot < cap {
-                    match st.statuses.get(&TxnId(xmins[slot])) {
-                        Some(TxnStatus::Committed {
+                    let hinted = bitmap_get(existing_hints, slot);
+                    let committed = match st.outcomes.get(TxnId(xmins[slot])) {
+                        TxnStatus::Committed {
                             commit_ts,
                             commit_lsn,
-                        }) => {
-                            if !bitmap_get(existing_hints, slot) {
+                        } => Some((commit_ts, commit_lsn)),
+                        TxnStatus::Settled => {
+                            let latest = st.outcomes.settled_ts();
+                            // The page knows a limit of its own for the versions with a hint.
+                            let known = hinted && cur_max_ts > 0;
+                            let limit = if known {
+                                latest.min(cur_max_ts)
+                            } else {
+                                latest
+                            };
+                            Some((limit, Lsn::ZERO))
+                        }
+                        TxnStatus::Active | TxnStatus::Aborted => None,
+                    };
+                    match committed {
+                        Some((commit_ts, commit_lsn)) => {
+                            if !hinted {
                                 bitmap_set(&mut hint_words, slot);
                                 slots_hinted += 1;
                             }
-                            if *commit_ts > max_commit_ts {
-                                max_commit_ts = *commit_ts;
-                            }
-                            if *commit_lsn > max_commit_lsn {
-                                max_commit_lsn = *commit_lsn;
-                            }
+                            max_commit_ts = max_commit_ts.max(commit_ts);
+                            max_commit_lsn = max_commit_lsn.max(commit_lsn);
                         }
-                        _ => {
+                        None => {
                             all_unhinted_committed = false;
                         }
                     }
@@ -846,23 +926,35 @@ impl TxnManager {
             while word != 0 {
                 let slot = base + word.trailing_zeros() as usize;
                 if slot < cap {
-                    match st.statuses.get(&TxnId(xmins[slot])) {
-                        Some(TxnStatus::Committed {
+                    let hinted = bitmap_get(existing_hints, slot);
+                    let committed = match st.outcomes.get(TxnId(xmins[slot])) {
+                        TxnStatus::Committed {
                             commit_ts,
                             commit_lsn,
-                        }) => {
-                            if !bitmap_get(existing_hints, slot) {
+                        } => Some((commit_ts, commit_lsn)),
+                        TxnStatus::Settled => {
+                            let latest = st.outcomes.settled_ts();
+                            // The page knows a limit of its own for the versions with a hint.
+                            let known = hinted && cur_max_ts > 0;
+                            let limit = if known {
+                                latest.min(cur_max_ts)
+                            } else {
+                                latest
+                            };
+                            Some((limit, Lsn::ZERO))
+                        }
+                        TxnStatus::Active | TxnStatus::Aborted => None,
+                    };
+                    match committed {
+                        Some((commit_ts, commit_lsn)) => {
+                            if !hinted {
                                 bitmap_set(&mut hint_words, slot);
                                 slots_hinted += 1;
                             }
-                            if *commit_ts > max_commit_ts {
-                                max_commit_ts = *commit_ts;
-                            }
-                            if *commit_lsn > max_commit_lsn {
-                                max_commit_lsn = *commit_lsn;
-                            }
+                            max_commit_ts = max_commit_ts.max(commit_ts);
+                            max_commit_lsn = max_commit_lsn.max(commit_lsn);
                         }
-                        _ => {
+                        None => {
                             all_slots_committed = false;
                         }
                     }
@@ -958,7 +1050,10 @@ impl TxnManager {
                         if check_hints
                             && !has_unhinted_committed
                             && (cur_max_ts == 0 || !bitmap_get(hints, slot))
-                            && matches!(st.statuses.get(&xmin), Some(TxnStatus::Committed { .. }))
+                            && matches!(
+                                st.outcomes.get(xmin),
+                                TxnStatus::Committed { .. } | TxnStatus::Settled
+                            )
                         {
                             has_unhinted_committed = true;
                         }
@@ -1184,7 +1279,57 @@ mod tests {
             let pending = manager.plan_hint_stamps_exact(&leaf.as_ref());
             assert!(!pending.all_slots_committed);
             assert_eq!(pending.exact_max_commit_ts, None);
+
+            // Once the commit times are forgotten, the page's own bound is all that is known of a
+            // hinted version, and the latest settled commit of any other.
+            manager.abort_local(writer.own_txn_id);
+            leaf.clear_slot(&schema, new_slot, &mut Vec::new()).unwrap();
+            leaf.set_max_commit_ts(3);
+            manager.settle(0);
+            assert_eq!(manager.listed_txns(), 1);
+            let known = manager.plan_hint_stamps_exact(&leaf.as_ref());
+            assert_eq!(known.exact_max_commit_ts, Some(3));
+            leaf.insert_row(
+                &schema,
+                RowId(2),
+                newer,
+                &[Value::Int64(7)],
+                &mut NoOverflowWriter,
+            )
+            .unwrap();
+            for plan in [
+                manager.plan_hint_stamps(&leaf.as_ref()),
+                manager.plan_hint_stamps_exact(&leaf.as_ref()),
+            ] {
+                assert!(plan.all_slots_committed && plan.needs_update);
+                assert_eq!(plan.max_commit_ts, 14);
+            }
         });
+    }
+
+    /// The caller asks for the latest commit first. More can be committed and settled before it asks
+    /// about a key, and that is too new for it, whichever way it changes the answer.
+    #[test]
+    fn a_key_that_has_settled_since_is_undecided() {
+        let manager = TxnManager::new(TxnId(1), 1, HashMap::new());
+        let old = manager.begin().own_txn_id;
+        manager.commit_local(old).unwrap();
+        let read_ts = manager.latest_commit_ts();
+        let new = manager.begin().own_txn_id;
+        manager.commit_local(new).unwrap();
+        let next = TxnId(100);
+        let claim = |xmin, xmax, read_ts| manager.key_claim(xmin, xmax, read_ts, next);
+        for settled in [false, true] {
+            if settled {
+                manager.settle(0);
+                assert_eq!(manager.listed_txns(), 0);
+            }
+            assert_eq!(claim(new, TxnId::NONE, read_ts), KeyClaim::Undecided(new));
+            assert!(matches!(claim(old, new, read_ts), KeyClaim::Undecided(_)));
+            let read_ts = manager.latest_commit_ts();
+            assert_eq!(claim(new, TxnId::NONE, read_ts), KeyClaim::Held);
+            assert_eq!(claim(old, new, read_ts), KeyClaim::None);
+        }
     }
 
     #[test]

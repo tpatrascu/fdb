@@ -13,7 +13,7 @@ use crate::SqlSession;
 
 /// Let the write of the log after the next `skip` ones fail, unless [`FailWrite::came`] was called
 /// before it.
-fn fail_write(wal: &Arc<WalManager>, skip: usize) -> FailWrite<'_> {
+pub(super) fn fail_write(wal: &Arc<WalManager>, skip: usize) -> FailWrite<'_> {
     let failed = Arc::new(AtomicBool::new(false));
     set_hook(Arc::downgrade(wal), skip, Arc::clone(&failed));
     FailWrite { wal, failed }
@@ -32,14 +32,14 @@ fn set_hook(wal: Weak<WalManager>, skip: usize, failed: Arc<AtomicBool>) {
     }));
 }
 
-struct FailWrite<'a> {
+pub(super) struct FailWrite<'a> {
     wal: &'a WalManager,
     failed: Arc<AtomicBool>,
 }
 
 impl FailWrite<'_> {
     /// Whether the write came. It does not come later either.
-    fn came(&self) -> bool {
+    pub(super) fn came(&self) -> bool {
         *self.wal.test_write_hook.lock().unwrap() = None;
         self.failed.load(SeqCst)
     }

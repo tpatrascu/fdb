@@ -412,7 +412,12 @@ impl DiskUsage {
         self.transactions.load(Ordering::Acquire) * TRANSACTION_BYTES
     }
 
-    /// `count` more transactions have an outcome that checkpoints will list.
+    /// The next checkpoint lists the outcome of `count` transactions, and of those added later.
+    pub(crate) fn set_transactions(&self, count: u64) {
+        self.transactions.store(count, Ordering::Release);
+    }
+
+    /// `count` more transactions have an outcome that the next checkpoint lists.
     pub(crate) fn transactions_added(&self, count: u64) {
         self.transactions.fetch_add(count, Ordering::AcqRel);
     }

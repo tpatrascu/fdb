@@ -123,6 +123,7 @@ impl Database {
             None,
             None,
         ));
+        handle.set_vacuumed(self.txn_mgr.begin_vacuum());
 
         // Determinate stage: log the prospective catalog before any live map can observe the
         // table. Serialization failures reclaim the staged root before anything is queued.
@@ -338,6 +339,7 @@ impl Database {
             owner,
             creator,
         ));
+        handle.set_vacuumed(self.txn_mgr.begin_vacuum());
         let mut entries = subscriptions.iter().flatten();
         if entries.any(|s| Some(s.id) == owner && s.is_loading()) {
             handle.set_complete_from(u64::MAX);
@@ -1069,6 +1071,7 @@ impl Database {
             None,
             handle.creator(),
         ));
+        new_table_handle.set_vacuumed(self.txn_mgr.begin_vacuum());
         let mut staged = vec![new_root];
         let mut new_index_handles = Vec::with_capacity(index_handles.len());
         for ih in &index_handles {

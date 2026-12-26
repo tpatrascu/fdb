@@ -507,7 +507,7 @@ Sequential stream of CRC32C-checksummed frames:
 | 15 | `LogicalDdl` | `commit_ts: u64`, `payload_len: u32`, encoded `CdcEntry::Ddl` bytes (appended atomically immediately before its committing `PageImage(CATALOG)` or `DropTable` record) |
 | 16 | `TxnCommit` | `txn_id: u64`, `commit_ts: u64` |
 | 17 | `TxnAbort` | `txn_id: u64` |
-| 18 | `Checkpoint` | `checkpoint_lsn: u64`, `next_txn_id: u64`, `next_commit_ts: u64`, `committed_head: u64`, `cdc_flushed_commit_ts: u64`, `committed_count: u32`, `[(txn_id: u64, commit_ts: u64); committed_count]`, `aborted_count: u32`, `[txn_id: u64; aborted_count]` |
+| 18 | `Checkpoint` | `checkpoint_lsn: u64`, `next_txn_id: u64`, `next_commit_ts: u64`, `committed_head: u64`, `cdc_flushed_commit_ts: u64`, `settled_before: u64`, `committed_count: u32`, `[(txn_id: u64, commit_ts: u64); committed_count]`, `aborted_count: u32`, `[txn_id: u64; aborted_count]` |
 | 19 | `TruncateTable` | `table_id: u32`, `catalog_image_len: u32`, catalog image (with fresh empty root pages and `next_row_id = 1`), and a retired-page list (`page_encoding: u8`, `0` = list, `1` = bitmap) of retired pre-truncate table, overflow, and index pages |
 | 20 | `TreeUnlink` | `table_id: u32`, `page_count: u32` (at least 2), then `(page_id: u32, image_len: u32, image)` for each changed page, and a retired-page list of the empty leaves and internal pages that left the tree |
 | 21 | `FreePages` | A retired-page list of pages that were free at the last checkpoint and still are. Recovery writes it before it links them anew, so that a torn one is known to be free |
@@ -537,38 +537,40 @@ A `DropTable` frame atomically records catalog removal and retired tree/overflow
 interrupted builds reclaim cleanly. Checkpoint WALs also retain a checksummed `PageImage` for
 `PageId(0)` so recovery can restore the meta page.
 
-### Annotated Hex Dump: WAL Frame (`wal.log`, offset `0x0000..0x0070`)
+Every transaction below `settled_before` of a checkpoint has committed, unless `aborted_txns` lists it.
+`committed_txns` has only the later ones, so usually none.
+See [How transactions are forgotten](TRANSACTIONS.md#how-transactions-are-forgotten).
 
-Example checkpoint frame with a 32-byte header and an 80-byte payload. The meta image follows at `0x0070`.
+### Annotated Hex Dump: WAL Frame (`wal.log`, offset `0x0000..0x0058`)
+
+Example checkpoint frame with a 32-byte header and a 56-byte payload. The meta image follows at `0x0058`.
 
 ```text
-00000000: 324c 4157 755b 9579 1e00 0000 0000 0000  2LAWu[.y........
-00000010: 0000 0000 0000 0000 1200 0000 5000 0000  ............P...
+00000000: 324c 4157 c570 2ca5 1e00 0000 0000 0000  2LAW.p,.........
+00000010: 0000 0000 0000 0000 1200 0000 3800 0000  ............8...
 00000020: 1e00 0000 0000 0000 0300 0000 0000 0000  ................
 00000030: 0400 0000 0000 0000 0300 0000 0000 0000  ................
-00000040: 0300 0000 0000 0000 0200 0000 0200 0000  ................
-00000050: 0000 0000 0300 0000 0000 0000 0100 0000  ................
-00000060: 0000 0000 0200 0000 0000 0000 0000 0000  ................
+00000040: 0300 0000 0000 0000 0300 0000 0000 0000  ................
+00000050: 0000 0000 0000 0000                      ........
 ```
 
 | Offset | Hex bytes (LE) | Field | Decoded value |
 | ---: | --- | --- | --- |
 | `0..4` | `32 4c 41 57` | `magic` | `0x57414C32` (`"WAL2"` stored LE -> raw ASCII `"2LAW"`) |
-| `4..8` | `75 5b 95 79` | `crc32c` | `0x79955b75` (verified CRC32C over bytes `8..112`) |
+| `4..8` | `c5 70 2c a5` | `crc32c` | `0xa52c70c5` (CRC32C over bytes `8..88`) |
 | `8..16` | `1e 00 00 00 00 00 00 00` | `lsn` | `Lsn(30)` |
 | `16..24` | `00 00 00 00 00 00 00 00` | `txn_id` | `TxnId(0)` (`TxnId::NONE`) |
 | `24` | `12` | `record_type` | `18` (`WalRecordType::Checkpoint`) |
 | `25..28` | `00 00 00` | `reserved` | `0` |
-| `28..32` | `50 00 00 00` | `payload_len` | `80` (`0x50`) |
+| `28..32` | `38 00 00 00` | `payload_len` | `56` (`0x38`) |
 | `32..40` | `1e 00 00 00 00 00 00 00` | `checkpoint_lsn` | `Lsn(30)` |
 | `40..48` | `03 00 00 00 00 00 00 00` | `next_txn_id` | `TxnId(3)` |
 | `48..56` | `04 00 00 00 00 00 00 00` | `next_commit_ts` | `4` |
 | `56..64` | `03 00 00 00 00 00 00 00` | `committed_head` | `3` |
 | `64..72` | `03 00 00 00 00 00 00 00` | `cdc_flushed_commit_ts` | `3` |
-| `72..76` | `02 00 00 00` | `committed_count` | `2` |
-| `76..92` | `02 00 00 00 00 00 00 00 03 00 00 00 00 00 00 00` | `committed_txns[0]` | `(TxnId(2), commit_ts = 3)` |
-| `92..108` | `01 00 00 00 00 00 00 00 02 00 00 00 00 00 00 00` | `committed_txns[1]` | `(TxnId(1), commit_ts = 2)` |
-| `108..112` | `00 00 00 00` | `aborted_count` | `0` |
+| `72..80` | `03 00 00 00 00 00 00 00` | `settled_before` | `TxnId(3)`: transactions 1 and 2 have committed |
+| `80..84` | `00 00 00 00` | `committed_count` | `0` |
+| `84..88` | `00 00 00 00` | `aborted_count` | `0` |
 
 ---
 

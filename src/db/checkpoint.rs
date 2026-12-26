@@ -1,4 +1,5 @@
 use super::*;
+use crate::mvcc::txn::CheckpointTxns;
 
 /// Dirty pages that a checkpoint may leave to the time when it blocks commits. Writing them takes
 /// about a millisecond.
@@ -327,6 +328,7 @@ impl Database {
             Err(Error::DatabaseFull { .. }) => {}
             result => result?,
         }
+        self.vacuum_system_tables_for_rollbacks()?;
         self.write_before_checkpoint()?;
         let gate = self.checkpoint_gate.write().unwrap();
         {
@@ -361,8 +363,15 @@ impl Database {
         stop::check()?;
         let _shield = stop::shield();
 
-        let (next_txn_id, next_commit_ts, committed_txns, aborted_txns) =
-            self.txn_mgr.checkpoint_snapshot();
+        // Nobody writes now, so the record says the same.
+        self.forget_ended_txns();
+        let CheckpointTxns {
+            next_txn_id,
+            next_commit_ts,
+            settled_before,
+            committed: committed_txns,
+            aborted: aborted_txns,
+        } = self.txn_mgr.checkpoint_snapshot();
         let committed_head = self.committed_ts();
         let approx_lsn = Lsn(self.wal.current_lsn().0 + 1);
         let ck_record = WalRecord::Checkpoint {
@@ -371,6 +380,7 @@ impl Database {
             next_commit_ts,
             committed_head,
             cdc_flushed_commit_ts,
+            settled_before,
             committed_txns,
             aborted_txns,
         };
@@ -426,6 +436,44 @@ impl Database {
         self.disk.sync()?;
 
         Ok(ck_lsn)
+    }
+
+    /// Forget how transactions have ended where this is the same for everybody. A transaction that
+    /// was rolled back without removing all its row versions, as after a crash, stays until a vacuum
+    /// has cleaned every table. Call with `checkpoint_gate` held for writing.
+    fn forget_ended_txns(&self) {
+        let vacuumed = {
+            let catalog = self.catalog.read().unwrap();
+            let tables = catalog.tables_by_id.values();
+            tables.map(|table| table.vacuumed()).min()
+        };
+        self.txn_mgr.settle(vacuumed.unwrap_or(u64::MAX));
+        self.usage
+            .set_transactions(self.txn_mgr.listed_txns() as u64);
+    }
+
+    /// Clean the system tables if [`Self::forget_ended_txns`] needs it. No user can do that. They are
+    /// small.
+    fn vacuum_system_tables_for_rollbacks(&self) -> Result<()> {
+        let Some(needed) = self.txn_mgr.needed_vacuum() else {
+            return Ok(());
+        };
+        let tables: Vec<TableId> = {
+            let catalog = self.catalog.read().unwrap();
+            let tables = catalog.tables_by_id.values();
+            tables
+                .filter(|table| table.table_id.is_system() && table.vacuumed() < needed)
+                .map(|table| table.table_id)
+                .collect()
+        };
+        for table in tables {
+            match self.vacuum_system_table(table) {
+                // Then these transactions stay listed until the next checkpoint.
+                Ok(()) | Err(Error::DatabaseFull { .. } | Error::TableIdNotFound(_)) => {}
+                Err(err) => return Err(err),
+            }
+        }
+        Ok(())
     }
 
     /// Whether a checkpoint now has to append to the log instead of starting a new one. Call with

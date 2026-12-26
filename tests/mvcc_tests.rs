@@ -2,12 +2,15 @@
 //! prevention, First-Updater-Wins write-write conflicts, same-txn in-place updates,
 //! and GC horizon vacuuming.
 
+mod support;
+
 use std::collections::BTreeMap;
 
 use fdb::{
     ColumnDef, DataType, Database, DbConfig, Error, ExecBatch, IndexId, RowId, TableId,
     Transaction, Value,
 };
+use support::crash_copy::crash_copy;
 
 fn test_dir(name: &str) -> std::path::PathBuf {
     let dir = std::env::temp_dir().join(format!("fdb_test_{name}_{}", std::process::id()));
@@ -260,63 +263,35 @@ fn failed_version_append_cannot_commit_a_deletion() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// The crash leaves a version and a deletion that nobody has undone.
 #[test]
-fn vacuum_reclaims_versions_with_missing_transaction_statuses() {
-    use fdb::page::meta::CatalogData;
-    use fdb::page::pax_leaf::{NoOverflowWriter, PaxLeafMut};
-    use fdb::storage::disk::DiskManager;
-    use fdb::{HintSweeperConfig, PageId, RowId};
-    use std::sync::Arc;
-
-    let dir = test_dir("vacuum_missing_txn_status");
-    let config = DbConfig {
-        hint_sweeper: HintSweeperConfig {
-            enabled: false,
-            quiet_read_stamping: false,
-            ..Default::default()
-        },
-        ..Default::default()
-    };
-    let db = Arc::new(Database::open(&dir, config.clone()).unwrap());
+fn vacuum_reclaims_versions_of_a_transaction_that_a_crash_has_ended() {
+    let dir = test_dir("vacuum_after_crash");
+    let copy = test_dir("vacuum_after_crash_copy");
+    let mut config = DbConfig::default();
+    config.hint_sweeper.enabled = false;
+    config.hint_sweeper.quiet_read_stamping = false;
+    let db = Database::open(&dir, config.clone()).unwrap();
     let tid = db
         .create_table("t", vec![ColumnDef::new("v", DataType::Int64, false)])
         .unwrap();
     let mut writer = db.begin_txn();
     let live_rid = writer.insert(tid, vec![Value::Int64(7)]).unwrap();
     writer.commit().unwrap();
-    let readonly = db.begin_owned_txn();
-    let missing = readonly.txn_id();
-    readonly.finish_readonly().unwrap();
+    let mut open = db.begin_txn();
+    assert!(open.delete(tid, live_rid).unwrap());
+    let orphan_rid = open.insert(tid, vec![Value::Int64(9)]).unwrap();
+    // This writes its pages, too.
     db.checkpoint().unwrap();
+    crash_copy(&dir, &copy);
+    drop(open);
     drop(db);
 
-    // Model a retained version and delete marker for a transaction without an outcome.
-    // The ID has already been issued, so later snapshots cannot alias those references.
-    let (disk, _) = DiskManager::open_or_create(dir.join("data.pax"), config.page_size).unwrap();
-    let catalog = CatalogData::read_from(&disk.read_page(PageId::CATALOG).unwrap()).unwrap();
-    let table = &catalog.tables[0];
-    let orphan_rid = RowId(live_rid.0 + 1);
-    let mut leaf_page = disk.read_page(table.root_page_id).unwrap();
-    leaf_page.with_mut(|bytes| {
-        let mut leaf = PaxLeafMut::open(bytes).unwrap();
-        leaf.mark_deleted(0, missing);
-        leaf.insert_row(
-            &table.schema,
-            orphan_rid,
-            missing,
-            &[Value::Int64(9)],
-            &mut NoOverflowWriter,
-        )
-        .unwrap();
-    });
-    disk.write_page(table.root_page_id, &mut leaf_page).unwrap();
-    disk.sync().unwrap();
-    drop(disk);
-
-    let db = Database::open(&dir, config.clone()).unwrap();
+    let db = Database::open(&copy, config.clone()).unwrap();
+    // It is not forgotten, although its versions are older than the checkpoint.
+    db.checkpoint().unwrap();
     {
         let reader = db.begin_txn();
-        assert!(reader.txn_id() > missing);
         assert!(reader.get(tid, live_rid).unwrap().is_some());
         assert!(reader.get(tid, orphan_rid).unwrap().is_none());
     }
@@ -326,7 +301,7 @@ fn vacuum_reclaims_versions_with_missing_transaction_statuses() {
     db.checkpoint().unwrap();
     drop(db);
 
-    let db = Database::open(&dir, config).unwrap();
+    let db = Database::open(&copy, config).unwrap();
     let reader = db.begin_txn();
     let fast_path_hits = db.stats().visibility_fast_path_hits;
     let batches = reader.scan_all_arrow(tid, None).unwrap();
@@ -337,6 +312,7 @@ fn vacuum_reclaims_versions_with_missing_transaction_statuses() {
     drop(reader);
     drop(db);
     std::fs::remove_dir_all(dir).unwrap();
+    std::fs::remove_dir_all(copy).unwrap();
 }
 
 /// Undoing goes page by page. Rows of another transaction on the same pages stay, and nothing is
@@ -561,6 +537,9 @@ fn compare_with_model(seed: u64) {
                 }
                 22..26 => {
                     db.vacuum(table).unwrap();
+                }
+                27..30 => {
+                    db.checkpoint().unwrap();
                 }
                 26 if index.is_none() && life > 0 => {
                     index = Some(db.create_index("i", table, vec![0], false).unwrap());

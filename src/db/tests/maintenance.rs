@@ -126,7 +126,7 @@ pub(super) fn read(db: &Database, table: TableId) -> Rows {
     rows
 }
 
-fn add_batch(batch: &RecordBatch, rows: &mut Rows) {
+pub(super) fn add_batch(batch: &RecordBatch, rows: &mut Rows) {
     let ids = batch.column(0).as_primitive::<UInt64Type>();
     let keys = batch.column(1).as_primitive::<Int64Type>();
     for i in 0..batch.num_rows() {

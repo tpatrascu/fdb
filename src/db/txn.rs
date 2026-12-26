@@ -1280,6 +1280,7 @@ impl TxnState {
         let txn_id = self.snapshot.own_txn_id;
         db.txn_mgr.abort(txn_id, &db.wal)?;
         let mut undone_pages = HashSet::new();
+        let mut undone_all = true;
         let mut result = Ok(());
         for (table_id, rows) in by_table(&mut self.written_rows) {
             let undone = (db.any_table_handle(table_id))
@@ -1287,10 +1288,16 @@ impl TxnState {
             match undone {
                 Ok(pages) => undone_pages.extend(pages),
                 // Nobody sees the rest anyway, as after a crash. A vacuum removes it.
-                Err(Error::DatabaseFull { .. }) => {}
+                Err(Error::DatabaseFull { .. }) => undone_all = false,
                 // Go on, because the entries of the rows that are gone have to go too.
-                Err(err) => result = result.and(Err(err)),
+                Err(err) => {
+                    undone_all = false;
+                    result = result.and(Err(err));
+                }
             }
+        }
+        if undone_all {
+            db.txn_mgr.versions_removed(txn_id);
         }
         // Undo only removes slots and index entries, never introduces a prefix, so it needs no
         // `index_maintenance_lock` (see the invariant on `btree::row_has_live_key`). A vacuum

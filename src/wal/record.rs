@@ -221,6 +221,9 @@ pub enum WalRecord {
         next_commit_ts: u64,
         committed_head: u64,
         cdc_flushed_commit_ts: u64,
+        /// Every transaction before this one has committed, unless it is in `aborted_txns`.
+        settled_before: TxnId,
+        /// Those that have committed since.
         committed_txns: Vec<(TxnId, u64)>,
         aborted_txns: Vec<TxnId>,
     },
@@ -491,6 +494,7 @@ impl WalRecord {
                 next_commit_ts,
                 committed_head,
                 cdc_flushed_commit_ts,
+                settled_before,
                 committed_txns,
                 aborted_txns,
             } => {
@@ -499,6 +503,7 @@ impl WalRecord {
                 out.extend_from_slice(&next_commit_ts.to_le_bytes());
                 out.extend_from_slice(&committed_head.to_le_bytes());
                 out.extend_from_slice(&cdc_flushed_commit_ts.to_le_bytes());
+                out.extend_from_slice(&settled_before.0.to_le_bytes());
                 out.extend_from_slice(&(committed_txns.len() as u32).to_le_bytes());
                 for &(tid, ts) in committed_txns {
                     out.extend_from_slice(&tid.0.to_le_bytes());
@@ -824,6 +829,7 @@ impl WalRecord {
                 let next_commit_ts = read_u64(&mut input).map_err(map_err)?;
                 let committed_head = read_u64(&mut input).map_err(map_err)?;
                 let cdc_flushed_commit_ts = read_u64(&mut input).map_err(map_err)?;
+                let settled_before = TxnId(read_u64(&mut input).map_err(map_err)?);
                 let c_len = read_u32(&mut input).map_err(map_err)? as usize;
                 let mut committed_txns = Vec::with_capacity(c_len);
                 for _ in 0..c_len {
@@ -842,6 +848,7 @@ impl WalRecord {
                     next_commit_ts,
                     committed_head,
                     cdc_flushed_commit_ts,
+                    settled_before,
                     committed_txns,
                     aborted_txns,
                 })

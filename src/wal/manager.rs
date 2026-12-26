@@ -1588,6 +1588,7 @@ mod tests {
                 next_commit_ts: 1,
                 committed_head: 0,
                 cdc_flushed_commit_ts: 0,
+                settled_before: TxnId(1),
                 committed_txns: vec![],
                 aborted_txns: vec![TxnId(1)],
             };

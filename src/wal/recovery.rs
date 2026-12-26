@@ -63,6 +63,8 @@ pub struct RecoveryResult {
     /// authority is `CdcLog::last_commit_ts()`, which `Database::open` passes to
     /// [`recover`] as `cdc_projected_through` and reuses for the projection loop itself.
     pub cdc_flushed_commit_ts: u64,
+    /// Transactions before this one have committed if they are not in `txn_statuses`.
+    pub settled_before: TxnId,
     pub txn_statuses: HashMap<TxnId, RecoveredTxnStatus>,
     /// Committed logical CDC frames above `cdc_projected_through`, in strict `commit_ts` order —
     /// i.e. exactly the frames `Database::open` must project into `CdcLog`. Frames at or below
@@ -126,6 +128,7 @@ pub fn recover(
     // --- Phase 1: Analysis ---
     // Locate the latest Checkpoint record (if any) and reconstruct transaction outcomes.
     let mut txn_statuses: HashMap<TxnId, RecoveredTxnStatus> = HashMap::new();
+    let mut settled_before = TxnId(1);
     let mut seen_txns: HashSet<TxnId> = HashSet::new();
     // Where each committed transaction's logical chunks live, *not* their payloads: the owning
     // `commit_ts` is only known once this scan reaches the `TxnCommit` record, and
@@ -175,12 +178,21 @@ pub fn recover(
                 next_commit_ts: ck_ts,
                 committed_head: ck_head,
                 cdc_flushed_commit_ts: ck_cdc_ts,
+                settled_before: ck_settled,
                 committed_txns,
                 aborted_txns,
             } => {
                 if checkpoint_lsn.0 > max_lsn {
                     max_lsn = checkpoint_lsn.0;
                 }
+                if ck_settled > ck_txn {
+                    return Err(Error::CorruptWal {
+                        offset: frame.byte_offset,
+                        reason: "the checkpoint calls transactions committed that had not begun"
+                            .into(),
+                    });
+                }
+                settled_before = settled_before.max(ck_settled);
                 next_txn_id = next_txn_id.max(ck_txn.0);
                 next_commit_ts = next_commit_ts.max(ck_ts);
                 committed_head = committed_head.max(ck_head);
@@ -962,6 +974,7 @@ pub fn recover(
         next_index_id,
         next_view_id,
         cdc_flushed_commit_ts,
+        settled_before,
         txn_statuses,
         recovered_cdc_frames,
         replayed_records: replayed,

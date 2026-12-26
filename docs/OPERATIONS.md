@@ -276,9 +276,8 @@ Not everything goes away like this:
   output of a view for its slots, and for [subscriptions](RUST_API.md#copying-tables-of-another-database-ingestsubscriberrs) to other databases.
 - **Opening is never refused.** A limit below the current size is allowed. If only the reserve is left,
   or not even that, open the database with a higher limit, make room, and lower it again.
-- **Choose the limit so that the disk has at least that much.** It does not reserve disk space. Leave
-  room for more transactions: every one that ever wrote something takes 16 bytes in each checkpoint
-  record, and so in `wal.log`.
+- **Choose the limit so that the disk has at least that much.** It does not reserve disk space. Past
+  transactions take no room: a checkpoint [forgets](TRANSACTIONS.md#how-transactions-are-forgotten) them.
 - **It is one limit for all users.** One user can use up the room of the others. To them the error only
   says that the database is full, not how full.
 

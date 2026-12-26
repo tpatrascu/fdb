@@ -744,12 +744,14 @@ impl Database {
                 rec.committed_head,
                 rec.next_txn_id,
                 rec.next_commit_ts,
+                rec.settled_before,
                 rec.txn_statuses.clone(),
             )),
             None => Arc::new(TxnManager::new_for_database(
                 meta.committed_head,
                 meta.next_txn_id,
                 meta.next_commit_ts,
+                TxnId(1),
                 HashMap::new(),
             )),
         };
@@ -1001,8 +1003,7 @@ impl Database {
         if !db.cdc.is_degraded() {
             let _ = db.cdc.collect_retention_and_disabled();
         }
-        let (_, _, committed, aborted) = db.txn_mgr.checkpoint_snapshot();
-        (db.usage).transactions_added((committed.len() + aborted.len()) as u64);
+        db.usage.set_transactions(db.txn_mgr.listed_txns() as u64);
         db.usage.enforce()?;
         Ok(db)
     }
