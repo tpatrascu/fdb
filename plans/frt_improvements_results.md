@@ -1,10 +1,10 @@
 # FRT improvements — implementation results
 
 - **Snapshot** — 2026-12-24, plan written at `7017bb2`
-- **Specification** — [Improvements for FRT](../specs/frt_improvements.md), [part 2](../specs/frt_improvements_2.md) and [part 3](../specs/frt_improvements_3.md)
+- **Specification** — [Improvements for FRT](../specs/frt_improvements.md), [part 2](../specs/frt_improvements_2.md), [part 3](../specs/frt_improvements_3.md) and [part 4](../specs/frt_improvements_4.md)
 - **Plan** — [Phases F1–F12](frt_improvements_plan.md)
 
-**Current status.** F1 to F12 are done, and so are [FI-14](#17-fi-14--long-values-and-the-memory-limit), [FI-15 to FI-17](#18-fi-15-to-fi-17--what-the-first-step-of-the-store-found) and [FI-18](#19-fi-18--create-index-adds-its-entries-in-order), except that builds with ordered keys can take 10 % longer. F12 is a specification only: the [split into crates](../specs/crates.md) has no code yet. The target of 10 ms for F8 and F9 is not met reliably on the disk of the test computer, see [section 12](#12-f8--checkpoint-and-vacuum-in-steps) and [section 13](#13-f9--create-index-without-blocking). D1 to D6 are determined and implemented. C1 to C5 of the new specification are determined as recommended, but not implemented.
+**Current status.** F1 to F12 are done, and so are [FI-14](#17-fi-14--long-values-and-the-memory-limit), [FI-15 to FI-17](#18-fi-15-to-fi-17--what-the-first-step-of-the-store-found), [FI-18](#19-fi-18--create-index-adds-its-entries-in-order) and [FI-19](#20-fi-19--a-view-without-contents), except that builds with ordered keys can take 10 % longer. F12 is a specification only: the [split into crates](../specs/crates.md) has no code yet. The target of 10 ms for F8 and F9 is not met reliably on the disk of the test computer, see [section 12](#12-f8--checkpoint-and-vacuum-in-steps) and [section 13](#13-f9--create-index-without-blocking). D1 to D6 are determined and implemented. C1 to C5 of the new specification are determined as recommended, but not implemented.
 
 ## 1. Progress
 
@@ -1427,3 +1427,64 @@ Keys in the order of the rows, a million rows, both versions in turn, six runs e
 - **Commits can still wait for longer than the 0.5 s of FRT,** at the checkpoint after a large build and whenever the disk is busy. FRT should still create large indexes while the user is idle. `store_times` in FRT was not run.
 - **What is written still grows faster than the table,** because each portion goes through the whole index.
 - **After a cancellation, a host that never calls `CHECKPOINT`** keeps the pages and the log until it does, creates an index, or opens the database again.
+
+## 20. FI-19 — A view without contents
+
+[Part 4 of the specification](../specs/frt_improvements_4.md) has this one. It has no phase in the plan either.
+
+### Done when
+
+| Target | Result |
+| --- | --- |
+| Creating on ten million rows takes less than 1 ms, and as long as on an empty table | 0.10 ms, at most 0.27 ms in 1,000 times, with opening a reader. On an empty table 0.18 ms |
+| Memory does not depend on the table, and returns after an import of 100,000 rows | Yes. Zero without a reader, and with one the same before and after |
+| Commits are not slower than with ordinary views | Yes, in all six cases, see below |
+| Random runs give the same changes as an ordinary view | Yes, with 7 seeds, 15 views and three writers, with and without group commit |
+| A query plus the changes after it equals every later query | Yes, about 290 comparisons per mode, while two writers commit |
+| Tests for every way to read, and for every way to fail | [view_without_contents_tests.rs](../tests/view_without_contents_tests.rs), and one with refused memory in [in_memory_views.rs](../src/db/tests/in_memory_views.rs) |
+| Benchmark and documentation | `live-view-bench changes`, and [Views without contents](../docs/SQL.md#views-without-contents) |
+
+### The two assumptions
+
+The specification had not checked these:
+
+- **S is never smaller than the `position()` of a reader that was opened before.** This was true. A commit becomes visible to transactions before the views apply it.
+- **Once `latest_commit_ts()` returns V, `next_batch` finds all changes up to V.** This was false, for the same reason. `latest_commit_ts()` could return V while the changes of V were not in the queues yet. Now it waits until they are, usually for much less than a millisecond, and at most as long as the last step of one commit or DDL statement. It does not simply return an older commit, because the store calls it before and after `BEGIN` to learn S. With an older one, S could be one commit later than the store believes, and it would add this commit twice.
+
+### Differences from the proposal
+
+- **The error is new:** `Error::ViewWithoutContents`. Queries fail with it while they are bound, not only when they read. Otherwise `LIMIT 0` or `WHERE 1 = 2` would give an empty result, because the optimizer removes the view.
+- **In the pool of a user, unread changes do not end the view.** The slow reader gets `CdcSlotExpired` first, as with every in-memory view. Without a pool, the view can end if readers keep many rows that they have received.
+- **`SqlSession` still does not tell at which commit its transaction reads.** The store has the workaround above, and [the documentation](../docs/RUST_API.md#follow-a-view-without-contents) shows it.
+
+### Measurements
+
+`live-view-bench changes rows=10000000`, one run on an idle computer. The table has 20,000 rows, and all match. The kinds of views took turns:
+
+| Views | Rows per commit | With contents, median and p99 | Without, median and p99 |
+| --- | --- | --- | --- |
+| 1 | 1 | 0.043 and 0.14 ms | 0.032 and 0.07 ms |
+| 10 | 1 | 0.15 and 0.61 ms | 0.13 and 0.18 ms |
+| 100 | 1 | 1.6 and 8.0 ms | 1.2 and 2.2 ms |
+| 1 | 2,000 | 5.7 and 13 ms | 4.9 and 11 ms |
+| 10 | 2,000 | 10 and 58 ms | 9.7 and 11 ms |
+| 100 | 2,000 | 54 and 397 ms | 47 and 54 ms |
+
+- **The slowest commits gain most,** because there are no runs to merge.
+- **With a reader for each view,** the times are the same within the noise.
+- **For 2,000 rows, only `COMMIT` is timed,** and there are 30 commits for each case, so p99 is almost the slowest one.
+
+### Runs
+
+| Run | Result |
+| --- | --- |
+| All tests of both crates, debug build | 1,858 passed, 11 ignored |
+| `concurrency_tests`, release build | 36 passed |
+| `cargo clippy`, with and without `--all-targets`, and `cargo fmt --check` | No warnings |
+| `cargo check --all-targets` in FRT | No errors |
+
+### Remaining risks
+
+- **100 of these views still cost each commit about 1 ms,** because each one looks at every changed row. The store plans one view per query instead of one per list.
+- **`latest_commit_ts()` can wait now.** Nothing in fdb calls it from within a commit. A host that calls it very often while large commits run will notice.
+- **The tests of FRT were not run.** It compiles without changes.

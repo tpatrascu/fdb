@@ -57,6 +57,13 @@ impl BoundViewPlan {
                     registration_id,
                     ..
                 } => {
+                    // Even if the optimizer removes this source, so that the circuit is linear.
+                    if !options.storage.has_contents() {
+                        return Err(Error::ViewNotIncremental(format!(
+                            "contents = none allows only tables as sources, and '{view_name}' is a \
+                             materialized view"
+                        )));
+                    }
                     let v = db
                         .get_view(view_name)
                         .filter(|v| v.registration_id() == *registration_id)
@@ -74,7 +81,7 @@ impl BoundViewPlan {
                              '{view_name}', which is gone after a restart"
                         )));
                     }
-                    v.check_live()?;
+                    v.check_readable()?;
                     views.insert(v.view_id(), *registration_id);
                 }
                 _ => {}
@@ -146,6 +153,9 @@ pub fn explain_dbsp_query(
     )
     .with_target_batch_bytes(cfg.target_batch_bytes);
     let tables = plan.tables.into_keys();
-    let circuit = view_circuit(&graph, &meta, db, refresh_mode, tables, factory)?;
+    let mut circuit = view_circuit(&graph, &meta, db, refresh_mode, tables, factory)?;
+    if !storage.has_contents() {
+        circuit = circuit.without_contents()?;
+    }
     Ok(circuit.explain_dbsp(refresh_mode) + &storage_line(storage))
 }

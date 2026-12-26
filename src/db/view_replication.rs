@@ -129,7 +129,7 @@ impl Database {
                     ViewRefreshMode::Sync => {
                         let _gate = self.commit_ddl_gate.write().unwrap();
                         (
-                            self.published_view_frontier().min(self.latest_commit_ts()),
+                            self.published_view_frontier().min(self.committed_ts()),
                             view.snapshot_uncounted()?,
                         )
                     }

@@ -363,7 +363,7 @@ impl Database {
         }
         // A view can only name views that existed before it, so IDs order the dependencies.
         entries.sort_by_key(|e| e.view_id);
-        let head = self.latest_commit_ts();
+        let head = self.committed_ts();
         self.check_view_entries(&entries, head)?;
 
         let mut views = Vec::with_capacity(entries.len());

@@ -121,7 +121,8 @@ fn clauses_come_in_any_order_and_the_storage_is_shown() {
             view.storage(),
             ViewStorage::InMemory {
                 limit_bytes: limit,
-                limit_step: None
+                limit_step: None,
+                contents: true
             }
         );
         assert!(view.view_id().is_in_memory());

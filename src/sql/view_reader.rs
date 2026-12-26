@@ -20,13 +20,16 @@ use arrow_schema::SchemaRef;
 
 use crate::cdc::{CdcBatch, CdcEntry, CdcReader};
 use crate::db::Database;
+use crate::dbsp::view::{MaterializedView, ViewCdcSubscription};
 use crate::error::{Error, Result};
 use crate::exec::batch::ExecBatch;
 use crate::exec::spill::spine::OwnedSpineScanCursor;
 use crate::exec::spill::{ReservationKind, SpineSnapshot};
 use crate::rights::{Caller, SameReads, UserErrors};
+use crate::types::UserId;
 
 /// The changes of a materialized view, see
+/// [`SqlSession::open_view_cdc_reader`](crate::SqlSession::open_view_cdc_reader) and
 /// [`SqlSession::open_view_cdc_reader_with_snapshot`](crate::SqlSession::open_view_cdc_reader_with_snapshot).
 ///
 /// It does not depend on the session: it keeps the user that the session had, and goes on after the
@@ -83,12 +86,38 @@ impl Access {
 }
 
 /// Subscribe to `view` and take its contents at the same commit. With a user, `errors` is set.
-pub(super) fn open(
+pub(super) fn open_with_rows(
     db: &Arc<Database>,
     view: &str,
     caller: Option<Caller<'_>>,
     errors: Option<UserErrors>,
 ) -> Result<(ViewReader, ViewRows)> {
+    let (reader, snapshot) = open_as(db, view, caller, errors, |view, user| {
+        view.open_cdc_subscription_with_snapshot(user)
+    })?;
+    let rows = ViewRows::new(snapshot, &reader.access);
+    Ok((reader, rows))
+}
+
+/// Subscribe to `view` without its contents. With a user, `errors` is set.
+pub(super) fn open(
+    db: &Arc<Database>,
+    view: &str,
+    caller: Option<Caller<'_>>,
+    errors: Option<UserErrors>,
+) -> Result<ViewReader> {
+    let subscribe = |view: &MaterializedView, user| Ok((view.open_cdc_subscription(user)?, ()));
+    open_as(db, view, caller, errors, subscribe).map(|(reader, ())| reader)
+}
+
+/// Check the rights around `subscribe`, which returns the subscription and what comes with it.
+fn open_as<T>(
+    db: &Arc<Database>,
+    view: &str,
+    caller: Option<Caller<'_>>,
+    errors: Option<UserErrors>,
+    subscribe: impl FnOnce(&MaterializedView, Option<UserId>) -> Result<(ViewCdcSubscription, T)>,
+) -> Result<(ViewReader, T)> {
     let (found, one) = match db.use_view(view) {
         Ok(found) => found,
         Err(_) if caller.is_some() => return Err(Error::TableNotFound(view.into())),
@@ -105,26 +134,29 @@ pub(super) fn open(
         };
         found.check_not_revoked()?;
         let user = caller.map(|caller| caller.user);
-        let (changes, snapshot) = found.open_cdc_subscription_with_snapshot(user)?;
+        let (changes, rest) = subscribe(&found, user)?;
         // A change of rights meanwhile may have come too early to find the subscription.
         access.check()?;
-        Ok((access, changes, snapshot))
+        Ok((access, changes, rest))
     })();
-    let (access, changes, snapshot) = match opened {
+    let (access, changes, rest) = match opened {
         Ok(opened) => opened,
         Err(err) => {
             one.discard();
             return Err(err);
         }
     };
-    let access = Arc::new(access);
-    let rows = ViewRows::new(snapshot, &access);
-    let changes = CdcReader::from_view_subscription(changes, one);
-    Ok((ViewReader { changes, access }, rows))
+    let reader = ViewReader {
+        changes: CdcReader::from_view_subscription(changes, one),
+        access: Arc::new(access),
+    };
+    Ok((reader, rest))
 }
 
 impl ViewReader {
-    /// The commit of the snapshot or of the last change that was returned.
+    /// The commit of the last change that was returned. Before the first one, every change with a
+    /// higher `commit_ts` is still to come, and nothing up to it. A transaction that begins after
+    /// the reader was opened reads at this commit or later.
     pub fn position(&self) -> u64 {
         self.changes.position()
     }

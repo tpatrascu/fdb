@@ -55,6 +55,7 @@ impl RelationCatalog for SessionCatalog<'_> {
         self.get_view(name).map(|view| RelationView {
             registration_id: view.registration_id(),
             columns: view_columns(&view),
+            has_contents: view.has_contents(),
         })
     }
 }
@@ -141,6 +142,7 @@ impl RelationCatalog for SavedCatalog<'_> {
             .map(|view| RelationView {
                 registration_id: view.registration_id(),
                 columns: view_columns(&view),
+                has_contents: view.has_contents(),
             })
     }
 }

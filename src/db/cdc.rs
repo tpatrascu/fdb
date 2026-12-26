@@ -24,7 +24,7 @@ impl Database {
 
     /// Inspect a base table's CDC provenance, enablement, and coverage floors.
     pub(crate) fn cdc_table_status(&self, table_id: TableId) -> CdcTableStatus {
-        self.cdc.table_status(table_id, self.latest_commit_ts())
+        self.cdc.table_status(table_id, self.committed_ts())
     }
 
     /// Atomically replace the persisted internal [`CdcConfig`] in `CatalogData` (WAL-backed),
@@ -192,7 +192,7 @@ impl Database {
             self.wal.sync_up_to(lsn)?;
             let reconcile_res = self
                 .cdc
-                .apply_config_and_reconcile(candidate.clone(), self.latest_commit_ts());
+                .apply_config_and_reconcile(candidate.clone(), self.committed_ts());
             (candidate, reconcile_res)
         };
 
@@ -242,7 +242,7 @@ impl Database {
         let _checkpoint = self.checkpoint_gate.read().unwrap();
         let _commit_order = self.commit_ddl_gate.write().unwrap();
         slot.verify_schema(self)?;
-        let latest = self.latest_commit_ts();
+        let latest = self.committed_ts();
         let floor = self
             .cdc
             .history_available_from_subscription(&slot.subscription, latest);

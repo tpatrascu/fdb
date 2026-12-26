@@ -117,6 +117,7 @@ impl RelationCatalog for MemoryTables {
         self.view_named(name).map(|v| RelationView {
             registration_id: v.registration_id,
             columns: v.columns.clone(),
+            has_contents: true,
         })
     }
 

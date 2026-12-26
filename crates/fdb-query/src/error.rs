@@ -131,6 +131,9 @@ pub enum Error {
         /// What happened to `cause`.
         reason: EvictionReason,
     },
+    /// The named view was created with `contents = none`, so it can only be followed. Its rows have
+    /// to come from an ordinary query.
+    ViewWithoutContents(String),
     SpillLimitExceeded {
         requested: u64,
         active: u64,
@@ -420,6 +423,10 @@ impl fmt::Display for Error {
                     "because view '{cause}' {reason}; drop it and create it again"
                 )
             }
+            Error::ViewWithoutContents(view) => write!(
+                f,
+                "materialized view '{view}' was created with contents = none: it delivers changes, but its rows cannot be read"
+            ),
             Error::SpillLimitExceeded {
                 requested,
                 active,

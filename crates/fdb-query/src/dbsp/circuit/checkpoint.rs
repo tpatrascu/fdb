@@ -88,7 +88,7 @@ impl CircuitOp {
 }
 
 impl DbspCircuit {
-    /// Every spine of this circuit in address order, the output spine last.
+    /// Every spine of this circuit in address order, the output spine last, if there is one.
     #[doc(hidden)]
     pub fn slots(&self) -> Vec<(SlotId, &ColumnarSpine)> {
         let mut out = Vec::new();
@@ -102,7 +102,9 @@ impl DbspCircuit {
                 );
             }
         }
-        out.push((self.output_slot(), &self.output_spine));
+        if let Some(spine) = &self.output_spine {
+            out.push((self.output_slot(), spine));
+        }
         out
     }
 
@@ -167,8 +169,10 @@ impl DbspCircuit {
                 }
             }
         }
-        if let Some(run) = runs.remove(&output) {
-            self.output_spine.install_restored_run(run)?;
+        if let Some(spine) = &mut self.output_spine
+            && let Some(run) = runs.remove(&output)
+        {
+            spine.install_restored_run(run)?;
         }
         self.finish_bootstrap();
         Ok(())

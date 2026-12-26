@@ -177,7 +177,7 @@ impl ViewLevel {
 /// created, and tell whether it [is plain](is_plain_select).
 fn bind_materialized(db: &Database, view: &MaterializedView) -> Result<(BoundQuery, bool)> {
     // Its rows are gone or about to be if its creator lost a right.
-    view.check_live()?;
+    view.check_readable()?;
     let catalog = SavedCatalog::of_view(db, view)?;
     bind_classified_definition(&catalog, view.sql_definition())
 }

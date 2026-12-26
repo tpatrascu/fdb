@@ -296,7 +296,8 @@ enum PreparedOpStep {
 /// reads, zero spill writes, and zero compactions.
 pub struct PreparedCircuitStep {
     op_steps: Vec<PreparedOpStep>,
-    output_update: PreparedSpineUpdate,
+    /// `None` if the circuit keeps no result.
+    output_update: Option<PreparedSpineUpdate>,
     out_delta: SpineSnapshot,
     /// Retirement storage sized pre-WAL for every spine this step installs, so
     /// [`DbspCircuit::apply_prepared`] never allocates at Stage 3.
@@ -309,14 +310,18 @@ impl PreparedCircuitStep {
         &self.out_delta
     }
 
+    /// The result after this step, `None` if the circuit keeps none.
     #[inline]
-    pub fn output_snapshot(&self) -> SpineSnapshot {
-        self.output_update.snapshot()
+    pub fn output_snapshot(&self) -> Option<SpineSnapshot> {
+        self.output_update
+            .as_ref()
+            .map(PreparedSpineUpdate::snapshot)
     }
 
     #[inline]
     pub fn is_empty(&self) -> bool {
-        self.out_delta.is_physically_empty() && self.output_update.is_noop()
+        self.out_delta.is_physically_empty()
+            && (self.output_update.as_ref()).is_none_or(PreparedSpineUpdate::is_noop)
     }
 
     #[inline]
@@ -327,7 +332,8 @@ impl PreparedCircuitStep {
             .map(PreparedOpStep::added_compactions)
             .fold(0u64, u64::saturating_add);
         self.output_update
-            .added_compactions()
+            .as_ref()
+            .map_or(0, PreparedSpineUpdate::added_compactions)
             .saturating_add(ops_compactions)
     }
 }
@@ -386,7 +392,8 @@ pub struct DbspCircuit {
     commit_mode: CircuitCommitMode,
     linear_eval: Option<Arc<LinearCircuitEval>>,
     factory: SpineFactory,
-    output_spine: ColumnarSpine,
+    /// The result. `None` after [`Self::without_contents`].
+    output_spine: Option<ColumnarSpine>,
 }
 
 impl DbspCircuit {
@@ -427,19 +434,49 @@ impl DbspCircuit {
         self.linear_eval.as_ref()
     }
 
+    /// The result, `None` if the circuit keeps none.
     #[inline]
-    pub fn output_spine(&self) -> &ColumnarSpine {
-        &self.output_spine
+    pub fn output_spine(&self) -> Option<&ColumnarSpine> {
+        self.output_spine.as_ref()
     }
 
     #[inline]
-    pub fn output_spine_mut(&mut self) -> &mut ColumnarSpine {
-        &mut self.output_spine
+    pub fn output_spine_mut(&mut self) -> Option<&mut ColumnarSpine> {
+        self.output_spine.as_mut()
     }
 
+    /// The current result.
+    ///
+    /// # Panics
+    ///
+    /// If the circuit keeps none. An empty snapshot would look like a result without rows.
     #[inline]
     pub fn snapshot_output(&self) -> SpineSnapshot {
-        self.output_spine.snapshot()
+        self.output_spine
+            .as_ref()
+            .expect("the circuit keeps its result")
+            .snapshot()
+    }
+
+    /// Give up the result of a circuit that was just lowered. It only turns changes of its tables
+    /// into changes of the result from now on. For that it needs no snapshot of the tables, so it
+    /// accepts deltas at once.
+    ///
+    /// Fails if the changes cannot be computed from the changed rows alone.
+    #[doc(hidden)]
+    pub fn without_contents(mut self) -> Result<Self> {
+        if self.commit_mode != CircuitCommitMode::OptimisticLinear {
+            return Err(Error::ViewNotIncremental(
+                "contents = none allows only columns, expressions, WHERE and UNION ALL over \
+                 tables; this query needs a view with contents"
+                    .into(),
+            ));
+        }
+        debug_assert!(!self.bootstrapped && self.linear_eval.is_some());
+        self.output_spine = None;
+        self.finish_bootstrap();
+        self.seal_ram_only();
+        Ok(self)
     }
 
     /// Install a one-shot replay hook on the first `Window` operator; returns `false` if none.
@@ -744,7 +781,9 @@ impl DbspCircuit {
         drop(stream_deltas);
         let output_update = self
             .output_spine
-            .prepare_delta_snapshot(&root_delta, true)?;
+            .as_ref()
+            .map(|spine| spine.prepare_delta_snapshot(&root_delta, true))
+            .transpose()?;
         // One slot per operator spine plus the output spine, admitted before WAL.
         let retired_cap = op_steps
             .iter()
@@ -814,7 +853,9 @@ impl DbspCircuit {
                 }
             }
         }
-        retired.push(self.output_spine.apply_prepared(step.output_update));
+        if let (Some(spine), Some(update)) = (&mut self.output_spine, step.output_update) {
+            retired.push(spine.apply_prepared(update));
+        }
         (
             step.out_delta,
             RetiredCircuitResources { _retired: retired },
@@ -964,7 +1005,9 @@ impl DbspCircuit {
         for op in &self.ops {
             op.add_stats(&mut stats);
         }
-        stats.add_spine(self.output_spine.stats());
+        if let Some(spine) = &self.output_spine {
+            stats.add_spine(spine.stats());
+        }
         stats
     }
 
@@ -979,12 +1022,18 @@ impl DbspCircuit {
                 (stats.total_mem_bytes, i)
             })
             .collect();
-        order.push((self.output_spine.stats().total_mem_bytes, self.ops.len()));
+        if let Some(spine) = &self.output_spine {
+            order.push((spine.stats().total_mem_bytes, self.ops.len()));
+        }
         order.sort_unstable();
         for (_, i) in order {
             match self.ops.get_mut(i) {
                 Some(op) => op.flush_to_disk(sync_data)?,
-                None => _ = self.output_spine.flush_all_to_disk(sync_data)?,
+                None => {
+                    if let Some(spine) = &mut self.output_spine {
+                        spine.flush_all_to_disk(sync_data)?;
+                    }
+                }
             }
         }
         Ok(())
@@ -1128,11 +1177,14 @@ impl DbspCircuit {
             };
             let _ = writeln!(out, "  s{idx}: {desc} [refs={refs}]");
         }
-        let _ = write!(
-            out,
-            "  OutputSpine [in=s{}] -> ColumnarSpine(1 spine, key=FullRow)",
-            self.root.0
-        );
+        let _ = match self.output_spine {
+            Some(_) => write!(
+                out,
+                "  OutputSpine [in=s{}] -> ColumnarSpine(1 spine, key=FullRow)",
+                self.root.0
+            ),
+            None => write!(out, "  Output [in=s{}] -> Stateless", self.root.0),
+        };
         out
     }
 }

@@ -906,7 +906,7 @@ impl Database {
         let needs_gc = if let Some(new_cfg) = updated_cdc_cfg {
             let _ = self
                 .cdc
-                .apply_config_and_reconcile(new_cfg, self.latest_commit_ts());
+                .apply_config_and_reconcile(new_cfg, self.committed_ts());
             true
         } else {
             false

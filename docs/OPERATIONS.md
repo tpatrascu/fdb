@@ -697,6 +697,11 @@ that a user creates share one pool instead, and their `limit_bytes` claims nothi
 `db.view_memory_stats(name)` also shows the `user_pool`. `db.stats().in_memory_views` shows how many
 pools there are and how full the fullest one is.
 
+**Views without contents.** One with [`contents = none`](SQL.md#views-without-contents) has zero
+`state_bytes` and `runs`, however large its tables are. `used_bytes` is what its readers have
+reserved or not read yet. Its limit has to be enough for the changes of the largest commit, for
+example an import. Otherwise it is evicted like any other view.
+
 To find a good [`limit_step_ms`](SQL.md#limit-the-time-of-a-view), create the view with a generous one
 and run a normal load. `db.view_memory_stats(name)` then shows `last_step` and `slowest_step`, the
 computing time of the view in one commit. They are `None` for a view without a time limit, which is not

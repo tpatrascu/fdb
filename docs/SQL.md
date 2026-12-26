@@ -447,7 +447,7 @@ INSERT INTO contacts VALUES (7, 'Ada', '123');  -- 1 row
 ```sql
 CREATE MATERIALIZED VIEW [IF NOT EXISTS] view_name
     [REFRESH SYNC | REFRESH ASYNC]
-    [IN MEMORY [(limit_bytes = N, limit_step_ms = N)]]
+    [IN MEMORY [(limit_bytes = N, limit_step_ms = N, contents = none)]]
     [WITH (ttl_secs = N)]
     AS select_query;
 
@@ -457,10 +457,10 @@ ALTER MATERIALIZED VIEW view_name RESET (ttl_secs);
 DROP MATERIALIZED VIEW [IF EXISTS] view_name;
 ```
 
-The options may come in any order, each at most once. So may the limits, and either can be left out.
+The options may come in any order, each at most once. So may those of `IN MEMORY`, and each can be left out.
 
 - Compiles any incrementalizable SQL query through the optimizer (`PlanGraph -> DbspCircuit`) into a unified out-of-core spine-backed `MaterializedView` (`REFRESH SYNC` by default; `REFRESH ASYNC` spawns a background worker tailing CDC). See [§9](#9-sql--live-dbsp-materialized-views) for the exact supported constructs and `Error::ViewNotIncremental` rules.
-- `IN MEMORY` keeps the view in RAM only and deletes it when the database closes. See [In-memory views](#in-memory-views).
+- `IN MEMORY` keeps the view in RAM only and deletes it when the database closes. See [In-memory views](#in-memory-views). With `contents = none`, it does not keep its rows either. See [Views without contents](#views-without-contents).
 - `ttl_secs` deletes the view after it has not been used for that long. See [Delete unused views](#delete-unused-views).
 - For views without `IN MEMORY`, these statements are durable when they return. The view's text is stored in the catalog page, which all tables, indexes and views share. If it does not fit, the statement fails with `Error::PageFull`.
 - Dropping a view referenced by another view, or named by a [durable subscription](CDC.md#durable-view-subscriptions), fails with `Error::SqlExec`.
@@ -1253,6 +1253,24 @@ An in-memory view accepts the same queries as any other view and is read the sam
 - Checkpoints of the view, durable CDC slots, view CDC retention and event-time floors are not supported.
 
 `SHOW TABLES` lists these views as `IN MEMORY MATERIALIZED VIEW`, and `EXPLAIN DBSP` shows their storage and limits. For sizing, see [OPERATIONS.md](OPERATIONS.md#size-in-memory-views).
+
+#### Views without contents
+
+```sql
+CREATE MATERIALIZED VIEW open_tasks IN MEMORY (contents = none) AS
+    SELECT list, id, title FROM tasks WHERE NOT done;
+```
+
+Such a view only tells its readers which rows each commit adds to the result or removes from it. An application that shows a part of a large table reads the rows with an ordinary query, and [follows the view](RUST_API.md#follow-a-view-without-contents) for the changes.
+
+- **Creating it reads no table,** so it takes as long for ten million rows as for none. It still waits for commits that are running.
+- **It needs memory only for the work of a commit and for changes that its readers have not read.** These count towards `limit_bytes` or the pool of the user, as for every in-memory view. Each open reader also reserves its queue at once, up to 128 KiB.
+- **The query may only have columns, expressions, `WHERE` and `UNION ALL` over tables.** Everything else needs contents, such as joins, `GROUP BY`, `DISTINCT`, `LIMIT` and other materialized views as sources. `CREATE` then fails with `Error::ViewNotIncremental`. Conditions of [rights](#users-and-rights) are fine.
+- **Reading it is an error,** `Error::ViewWithoutContents`, and never an empty result. This also holds for a query that uses it somewhere inside, for another view over it, and for writing deltas to it.
+- **Rows that are already there are not checked.** If the query fails for one of them, for example with a division by zero, creating the view still works. The view is evicted once a commit changes such a row.
+- **It needs `REFRESH SYNC`,** which is the default.
+
+Everything else is as for other in-memory views: eviction, time limits, TTL and rights.
 
 #### Limit the time of a view
 

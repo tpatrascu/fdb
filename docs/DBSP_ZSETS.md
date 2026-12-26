@@ -83,6 +83,8 @@ Live materialized views compile any incrementalizable optimizer `PlanGraph` into
 
 `EXPLAIN DBSP` inspects the lowered graph without evaluating it. View creation calls `bootstrap_from_snapshot` once. Each table supplies the union of required columns to all its scans. Each scan maps those slots to its own schema, including the zero-column case, and stages spillable input. Aggregates finalize only after the full snapshot has been staged. Live deltas and async CDC replay use the original table slots. Bound table versions and view registrations survive optimization, even if `LIMIT 0` removes the scan.
 
+A view with [`contents = none`](SQL.md#views-without-contents) has a circuit without the output spine, and only `OptimisticLinear` circuits allow that. It uses both tiers in the same way, skips the L0 and weight limits of the output, and hands its delta to `ViewCdcHub`. The locks are the same, because they also keep the changes in commit order.
+
 Join keys use the [shared comparison rules](../crates/fdb-query/src/exec/join_core.rs). Ordinary NULL components exclude candidates before timestamp parsing. The two bilinear terms consolidate simultaneous changes before a fallible residual runs. An empty TopK limit skips key evaluation and staging.
 
 ---

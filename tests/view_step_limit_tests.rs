@@ -471,6 +471,7 @@ fn the_options_are_checked_and_shown() {
         let expected = ViewStorage::InMemory {
             limit_bytes: bytes,
             limit_step: (step > 0).then(|| Duration::from_millis(step)),
+            contents: true,
         };
         assert_eq!(
             db.s.db().get_view(&format!("v{i}")).unwrap().storage(),

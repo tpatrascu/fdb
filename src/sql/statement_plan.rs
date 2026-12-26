@@ -1987,6 +1987,7 @@ impl PhysicalPlan {
                 if let RequestedStorage::InMemory {
                     limit_bytes,
                     limit_step_ms,
+                    contents,
                 } = options.storage
                 {
                     out.push_str(", in_memory");
@@ -1995,6 +1996,9 @@ impl PhysicalPlan {
                     }
                     if let Some(ms) = limit_step_ms {
                         let _ = write!(out, ", limit_step_ms={ms}");
+                    }
+                    if !contents {
+                        out.push_str(", contents=none");
                     }
                 }
                 if let Some(ttl) = options.ttl_secs {

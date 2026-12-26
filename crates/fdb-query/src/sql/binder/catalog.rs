@@ -17,6 +17,8 @@ pub struct RelationTable {
 pub struct RelationView {
     pub registration_id: u64,
     pub columns: Vec<ColumnMeta>,
+    /// Whether it has rows to read. A query over any other view fails.
+    pub has_contents: bool,
 }
 
 /// What the user of a statement or the creator of a definition reads of one relation (UP-9).

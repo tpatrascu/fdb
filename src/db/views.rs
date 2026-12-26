@@ -151,6 +151,7 @@ impl Database {
             storage: RequestedStorage::InMemory {
                 limit_bytes,
                 limit_step_ms: None,
+                contents: true,
             },
             ..refresh_mode.into()
         };
@@ -202,6 +203,7 @@ impl Database {
         let RequestedStorage::InMemory {
             limit_bytes,
             limit_step_ms,
+            contents,
         } = options.storage
         else {
             if user.is_some() && self.config.exec.user_views_in_memory_only {
@@ -212,6 +214,12 @@ impl Database {
             }
             return Ok(ViewStorage::Durable);
         };
+        if !contents && options.refresh_mode == ViewRefreshMode::Async {
+            return Err(Error::SqlPlan(
+                "contents = none needs REFRESH SYNC, because commits hand their changes to the view"
+                    .into(),
+            ));
+        }
         let limit_bytes =
             limit_bytes.unwrap_or(self.config.exec.in_memory_view_default_limit_bytes);
         if !IN_MEMORY_VIEW_LIMIT_RANGE.contains(&limit_bytes) {
@@ -244,6 +252,7 @@ impl Database {
             limit_bytes,
             limit_step: (limit_step_ms > 0)
                 .then(|| Duration::from_millis(u64::from(limit_step_ms))),
+            contents,
         })
     }
 
@@ -333,11 +342,16 @@ impl Database {
         }
     }
 
-    /// Open a live [`CdcReader`] streaming future [`CdcEntry::ViewZSetDelta`] changes emitted by
-    /// materialized view `name`.
+    /// Open a live [`CdcReader`] for the [`CdcEntry::ViewZSetDelta`] changes of materialized view
+    /// `name` by every commit after its [position](CdcReader::position).
+    ///
+    /// For a view created with `contents = none`, the rows come from a query. A transaction that
+    /// begins after this returns reads at the position or later. The rows at its
+    /// [`read_ts`](crate::Transaction::read_ts) plus all changes with a higher `commit_ts` are those of
+    /// every later commit.
     pub fn open_view_cdc_reader(&self, name: &str) -> Result<CdcReader> {
         let (view, one) = self.use_view(name)?;
-        match view.open_cdc_subscription() {
+        match view.open_cdc_subscription(None) {
             Ok(sub) => Ok(CdcReader::from_view_subscription(sub, one)),
             Err(err) => {
                 one.discard();
@@ -463,6 +477,9 @@ impl Database {
     /// If the view has a time limit, it also bounds each piece of work under the gate, see
     /// [`Self::run_gated`].
     ///
+    /// A view without contents needs neither its tables nor the later phases. It is registered at
+    /// the end of phase A, and follows the commits from then on.
+    ///
     /// A cancelled statement stops the circuit until [`SeedLink::disconnect`], which comes right
     /// before the view exists. From there on the statement goes to its end.
     pub(crate) fn create_materialized_view_from_graph(
@@ -503,11 +520,13 @@ impl Database {
         let table_bindings = self.view_table_bindings(&table_stamps)?;
         let meta = check_view_graph(&effective_graph, &CatalogStats(self), self, refresh_mode)?;
         let user = creator.map(|creator| creator.user);
-        let (pool, step_limit) = match self.resolve_storage(options, user)? {
+        let storage = self.resolve_storage(options, user)?;
+        let (pool, step_limit) = match storage {
             ViewStorage::Durable => (None, None),
             ViewStorage::InMemory {
                 limit_bytes,
                 limit_step,
+                contents: _,
             } => {
                 let pool = self.view_memory.memory_for_view(user, limit_bytes)?;
                 let of_user = self.config.exec.in_memory_view_user_limit_step_ms;
@@ -552,6 +571,29 @@ impl Database {
             (err, _) => err,
         };
         let (mut circuit, mut link) = lower()?;
+        if !storage.has_contents() {
+            let circuit = circuit.without_contents()?;
+            let view_id = self.allocate_in_memory_view_id()?;
+            // No commit is running, so the view gets the changes of every one after this.
+            let seed_ts = self.committed_ts();
+            let _shield = link.disconnect(&circuit)?;
+            let view = self.new_materialized_view(
+                view_id,
+                name,
+                sql_definition,
+                options,
+                direct_source_view_ids,
+                table_bindings,
+                effective_graph,
+                circuit,
+                pool,
+                step_limit,
+                seed_ts,
+                stats,
+            );
+            self.publish_view(&view, creator, None, None)?;
+            return Ok(view);
+        }
         let (view_id, mut draft) = if pool.is_some() {
             (self.allocate_in_memory_view_id()?, None)
         } else {
@@ -797,7 +839,7 @@ impl Database {
                     return Ok(view);
                 }
 
-                let latest = self.latest_commit_ts();
+                let latest = self.committed_ts();
                 if complete && latest > applied_ts {
                     let lag = latest - applied_ts;
                     let lag_bytes = self.cdc.bytes_appended().saturating_sub(applied_bytes);
@@ -1255,7 +1297,7 @@ impl Database {
         circuit: &mut DbspCircuit,
         recovering: bool,
     ) -> Result<u64> {
-        let seed_ts = self.latest_commit_ts();
+        let seed_ts = self.committed_ts();
         let mut upstream = HashMap::new();
         for id in circuit.source_view_ids() {
             let v = self

@@ -44,7 +44,7 @@ impl Database {
                 return Err(Error::SqlPlan("view is not active".into()));
             }
             let sources = view.event_sources(micros)?;
-            let cut = self.latest_commit_ts();
+            let cut = self.committed_ts();
             let floor = EventTimeFloor {
                 micros,
                 cut,

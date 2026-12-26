@@ -8,14 +8,15 @@
 //! | `limit` | Commits with one `ORDER BY ... LIMIT` view (FI-9) |
 //! | `merge` | The slowest of many commits, when views merge their runs, and reads in between (FI-10) |
 //! | `step` | A commit that makes one view compute much (FI-2) |
+//! | `changes` | Creating views with `contents = none`, and commits with 1 to 100 of them (FI-19) |
 //! | `create` | How long creating an expensive view takes, and cancelling that (FI-3) |
 //! | `maintenance` | Commits during `CHECKPOINT`, `VACUUM`, `CREATE INDEX` and creating a view (FI-11) |
 //! | `index` | Building an index that is larger than the buffer pool, and the checkpoint after it (FI-18) |
 //! | `idle` | Wakeups per second of an open database that nobody uses (FI-12, Linux only) |
 //!
 //! Name parts as arguments to run only those. `rows=N` sets the size of the table for
-//! `maintenance`, `index` and `create`, and `secs=N` how long `idle` counts. All parts take about
-//! six minutes. Uses up to about 1 GiB of memory and of disk space, more with many `rows`, in a
+//! `maintenance`, `index`, `create` and `changes`, and `secs=N` how long `idle` counts. All parts take
+//! about seven minutes. Uses up to about 1 GiB of memory and of disk space, more with many `rows`, in a
 //! directory of its own under `$TMPDIR`, which has to be on a local disk.
 
 use std::path::{Path, PathBuf};
@@ -39,12 +40,13 @@ const RAM: u64 = 1 << 30;
 /// and used 0.5 GiB of memory.
 const DISK_PER_ROW: u64 = 2 << 10;
 const RAM_PER_ROW: u64 = 1 << 10;
-const PARTS: [&str; 9] = [
+const PARTS: [&str; 10] = [
     "views",
     "pool",
     "limit",
     "merge",
     "step",
+    "changes",
     "create",
     "maintenance",
     "index",
@@ -113,6 +115,9 @@ fn run(dir: &Path, args: &Args) -> Result<()> {
     }
     if wanted("step") {
         step(dir)?;
+    }
+    if wanted("changes") {
+        changes(dir, rows.unwrap_or(1_000_000) as usize)?;
     }
     if wanted("create") {
         create(dir, rows.unwrap_or(1_000) as usize)?;
@@ -490,6 +495,91 @@ fn step(dir: &Path) -> Result<()> {
         let took = writer.join().expect("writer panicked")?;
         if !name.is_empty() {
             println!("| {name} | {:.1} |", ms(took));
+        }
+    }
+    Ok(())
+}
+
+/// The view that [`live`] returns, without contents.
+fn without_contents(sql: &str) -> String {
+    sql.replace("IN MEMORY", "IN MEMORY (contents = none)")
+}
+
+fn changes(dir: &Path, rows: usize) -> Result<()> {
+    title("Creating a view with contents = none and opening a reader for it");
+    println!("| Rows in the table | Times | Median ms | p99 ms | Slowest ms |");
+    println!("| --- | --- | --- | --- | --- |");
+    let sql = without_contents(&live("v", "n >= 0"));
+    for rows in [0, rows] {
+        let mut tasks = Tasks::new(dir, rows, config())?;
+        let mut times = Vec::new();
+        for _ in 0..1000 {
+            let start = Instant::now();
+            tasks.sql(&sql)?;
+            let reader = tasks.session.open_view_cdc_reader("v")?;
+            times.push(start.elapsed());
+            drop(reader);
+            tasks.sql("DROP MATERIALIZED VIEW v")?;
+        }
+        times
+            .into_iter()
+            .collect::<Times>()
+            .print(&rows.to_string());
+    }
+
+    const ROWS: usize = 20_000;
+    /// The kinds take turns, so that whatever else the computer does hits all of them.
+    const ROUNDS: usize = 10;
+    title("Views on one table with 20,000 rows, all rows match");
+    times_header();
+    for changed in [1, 2000] {
+        for count in [1, 10, 100] {
+            let mut kinds = Vec::new();
+            for kind in [
+                "with contents",
+                "without contents",
+                "without, each followed",
+            ] {
+                let mut tasks = Tasks::new(&dir.join(kind), ROWS, config())?;
+                let mut readers = Vec::new();
+                for k in 0..count {
+                    let mut sql = live(&format!("v{k}"), "n >= 0");
+                    if kind != "with contents" {
+                        sql = without_contents(&sql);
+                    }
+                    tasks.sql(&sql)?;
+                    if kind.ends_with("followed") {
+                        readers.push(tasks.session.open_view_cdc_reader(&format!("v{k}"))?);
+                    }
+                }
+                kinds.push((kind, tasks, readers, Vec::new()));
+            }
+            let commits = if changed == 1 { 30 } else { 3 };
+            for round in 0..ROUNDS {
+                for (_, tasks, readers, times) in &mut kinds {
+                    for i in 0..commits {
+                        let first = (round * commits + i) * changed;
+                        let start = Instant::now();
+                        let mut txn = tasks.db.begin_txn();
+                        for i in first..first + changed {
+                            tasks.changes += 1;
+                            let row = tasks.rows[i * STRIDE % ROWS];
+                            txn.update(tasks.table, row, &[new_title(tasks.changes)])?;
+                        }
+                        // The updates are the same for all kinds.
+                        let start = if changed == 1 { start } else { Instant::now() };
+                        txn.commit()?;
+                        times.push(start.elapsed());
+                        for reader in readers.iter_mut() {
+                            assert!(reader.next_batch()?.is_some(), "a change is missing");
+                        }
+                    }
+                }
+            }
+            for (kind, _, _, times) in kinds {
+                let name = format!("{count} views {kind}, {changed} rows per commit");
+                times.into_iter().collect::<Times>().print(&name);
+            }
         }
     }
     Ok(())

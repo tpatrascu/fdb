@@ -1014,7 +1014,7 @@ pub fn lower_plan_graph_to_circuit<C: CircuitCatalog + ?Sized>(
         commit_mode,
         linear_eval,
         factory: spine_factory,
-        output_spine,
+        output_spine: Some(output_spine),
     };
 
     Ok(circuit)

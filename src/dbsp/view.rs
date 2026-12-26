@@ -186,6 +186,7 @@ fn evicts(err: &Error) -> bool {
         Error::ViewMemoryExceeded { .. }
         | Error::ViewTooSlow { .. }
         | Error::ViewEvicted { .. }
+        | Error::ViewWithoutContents(_)
         | Error::CdcSlotExpired { .. }
         | Error::CdcSlotNotFound(_)
         | Error::CdcSlotAlreadyExists(_)
@@ -1085,19 +1086,39 @@ impl CircuitState {
             .as_mut()
             .expect("a view with a reservation is live")
     }
+
+    /// The current value for `max_abs_weight_upper_bound`. Without contents, no weights add up.
+    fn output_weight_bound(&self) -> u128 {
+        self.reserved()
+            .output_spine()
+            .map_or(0, ColumnarSpine::key_weight_bound)
+    }
 }
 
 /// What readers of a view get.
 enum OutputState {
     Live(SpineSnapshot),
+    /// The view was created with `contents = none`. It has no rows to give, which must never look
+    /// like having zero rows.
+    NotKept,
     /// An in-memory view that gave up its contents.
     Gone(Arc<ViewTerminalError>),
 }
 
 impl OutputState {
+    /// The rows of the view.
     fn live(&self, view_name: &str) -> Result<&SpineSnapshot> {
         match self {
             OutputState::Live(snap) => Ok(snap),
+            OutputState::NotKept => Err(Error::ViewWithoutContents(view_name.to_string())),
+            OutputState::Gone(err) => Err(err.to_error(view_name)),
+        }
+    }
+
+    /// Fail if the view has ended, so that it does not even deliver changes.
+    fn check_maintained(&self, view_name: &str) -> Result<()> {
+        match self {
+            OutputState::Live(_) | OutputState::NotKept => Ok(()),
             OutputState::Gone(err) => Err(err.to_error(view_name)),
         }
     }
@@ -1105,7 +1126,7 @@ impl OutputState {
     fn into_live(self) -> Option<SpineSnapshot> {
         match self {
             OutputState::Live(snap) => Some(snap),
-            OutputState::Gone(_) => None,
+            OutputState::NotKept | OutputState::Gone(_) => None,
         }
     }
 }
@@ -1167,6 +1188,8 @@ pub struct MaterializedView {
     optimized_graph: Arc<PlanGraph>,
     commit_mode: CircuitCommitMode,
     linear_eval: Option<Arc<LinearCircuitEval>>,
+    /// Whether the view keeps its rows. Without them it only hands its changes to subscribers.
+    contents: bool,
     /// Charged for the state, the steps and the subscribers of this view. An in-memory view has
     /// its own.
     memory: Arc<MemoryManager>,
@@ -1272,10 +1295,18 @@ impl MaterializedView {
         let source_table_ids = circuit.source_table_ids().to_vec();
         let commit_mode = circuit.commit_mode();
         let linear_eval = circuit.linear_eval().cloned();
-        let init_snap = circuit.snapshot_output().with_memory(&shared_memory);
-        // Per-run weight bounds, not row counts: one consolidated row (e.g. a shared constant
-        // `UNION ALL` subgraph) can already carry a near-`i64::MAX` multiplicity (F-016).
-        let init_weight_bound = runs_key_weight_bound(init_snap.runs());
+        let contents = circuit.output_spine().is_some();
+        let (output, init_weight_bound) = match circuit.output_spine() {
+            Some(spine) => {
+                let snap = spine.snapshot().with_memory(&shared_memory);
+                // Per-run weight bounds, not row counts: one consolidated row (e.g. a shared
+                // constant `UNION ALL` subgraph) can already carry a near-`i64::MAX` multiplicity
+                // (F-016).
+                let bound = runs_key_weight_bound(snap.runs());
+                (OutputState::Live(snap), bound)
+            }
+            None => (OutputState::NotKept, 0),
+        };
         let cdc_hub = Arc::new(ViewCdcHub::new(view_id, name.clone(), Arc::clone(&memory)));
         let control = StepControl::new(Arc::clone(circuit.cancellation()));
 
@@ -1293,6 +1324,7 @@ impl MaterializedView {
             optimized_graph,
             commit_mode,
             linear_eval,
+            contents,
             memory,
             reader_memory: shared_memory,
             memory_budget,
@@ -1312,7 +1344,7 @@ impl MaterializedView {
                 steps: 0,
                 max_abs_weight_upper_bound: init_weight_bound,
             }),
-            output_snapshot: RwLock::new(OutputState::Live(init_snap)),
+            output_snapshot: RwLock::new(output),
             gone: AtomicBool::new(false),
             revoked: AtomicBool::new(false),
             progress: Mutex::new(ViewProgress {
@@ -1571,9 +1603,17 @@ impl MaterializedView {
             Some(_) => ViewStorage::InMemory {
                 limit_bytes: self.memory.limit_bytes(),
                 limit_step: self.step_limit.as_ref().and_then(|limit| limit.own),
+                contents: self.contents,
             },
             None => ViewStorage::Durable,
         }
+    }
+
+    /// Whether the view keeps its rows. If not, everything that reads them fails with
+    /// [`Error::ViewWithoutContents`], and `last_delta` is always `None`.
+    #[inline]
+    pub fn has_contents(&self) -> bool {
+        self.contents
     }
 
     #[inline]
@@ -1594,7 +1634,16 @@ impl MaterializedView {
             return Ok(());
         }
         let out = self.output_snapshot.read().unwrap();
-        out.live(&self.name).map(|_| ())
+        out.check_maintained(&self.name)
+    }
+
+    /// [`Self::check_live`] for somebody who needs the rows of the view.
+    pub(crate) fn check_readable(&self) -> Result<()> {
+        self.check_live()?;
+        if !self.contents {
+            return Err(Error::ViewWithoutContents(self.name.clone()));
+        }
+        Ok(())
     }
 
     pub(crate) fn memory_stats(&self) -> Option<ViewMemoryStats> {
@@ -1609,7 +1658,7 @@ impl MaterializedView {
                 }
                 _ => None,
             },
-            OutputState::Live(_) => None,
+            OutputState::Live(_) | OutputState::NotKept => None,
         };
         let (last_step, slowest_step) = self.control.times();
         Some(ViewMemoryStats {
@@ -1678,7 +1727,8 @@ impl MaterializedView {
         Ok(rows)
     }
 
-    /// Replayable snapshot of the last non-initial delta emitted by this view, if any.
+    /// Replayable snapshot of the last non-initial delta emitted by this view, if any. A view
+    /// without contents does not keep it.
     pub fn last_delta(&self) -> Option<SpineSnapshot> {
         self.circuit.lock().unwrap().last_delta.clone()
     }
@@ -1773,6 +1823,10 @@ impl MaterializedView {
 
     /// [`Self::flush_all_spines_to_disk`] as a part of the step that `timer` limits.
     fn flush_all_spines(&self, sync_data: bool, timer: &mut StepTimer) -> Result<()> {
+        if !self.contents {
+            // Its circuit is stateless too.
+            return Ok(());
+        }
         let _flush = self.begin_flush();
         let (result, _old) = {
             let mut st = self.circuit.lock().unwrap();
@@ -1790,8 +1844,8 @@ impl MaterializedView {
                 circuit.flush_all_spines_to_disk(sync_data)
             });
             // Republish even after a partial failure: the spines may already reference new runs.
-            let bound = circuit.output_spine().key_weight_bound();
             let new_snap = self.readable(circuit.snapshot_output());
+            let bound = runs_key_weight_bound(new_snap.runs());
             st.max_abs_weight_upper_bound = bound;
             let old = std::mem::replace(
                 &mut *self.output_snapshot.write().unwrap(),
@@ -1893,7 +1947,12 @@ impl MaterializedView {
         }
     }
 
-    pub(crate) fn open_cdc_subscription(&self) -> Result<ViewCdcSubscription> {
+    /// The changes of every commit after the position of the subscription. With a `user`, see
+    /// [`Self::open_cdc_subscription_with_snapshot`].
+    pub(crate) fn open_cdc_subscription(
+        &self,
+        user: Option<UserId>,
+    ) -> Result<ViewCdcSubscription> {
         self.check_live()?;
         let ring = self.cdc_hub.prepare_subscriber_ring()?;
         let enrollment = self.cdc_hub.begin_enrollment();
@@ -1903,9 +1962,11 @@ impl MaterializedView {
         // `output_snapshot`. Publishers hold `output_snapshot.write()` across swap, CDC enqueue,
         // and progress advance, so the position read here and subscription share one boundary.
         let out = self.output_snapshot.read().unwrap();
-        self.live(&out)?;
+        self.check_not_revoked()?;
+        out.check_maintained(&self.name)?;
+        // Of a commit that transactions already see: it is applied here after that.
         let pos = self.progress.lock().unwrap().applied_commit_ts;
-        Ok(enrollment.subscribe(pos, ring, None))
+        Ok(enrollment.subscribe(pos, ring, user))
     }
 
     /// With a `user`, [`ViewCdcHub::revoke_user`] ends the subscription. The caller has to check the
@@ -1914,7 +1975,7 @@ impl MaterializedView {
         &self,
         user: Option<UserId>,
     ) -> Result<(ViewCdcSubscription, SpineSnapshot)> {
-        self.check_live()?;
+        self.check_readable()?;
         let ring = self.cdc_hub.prepare_subscriber_ring()?;
         let enrollment = self.cdc_hub.begin_enrollment();
         #[cfg(test)]
@@ -2068,9 +2129,11 @@ impl MaterializedView {
             let mut st = self.circuit.lock().unwrap();
             st.steps = 0;
             st.last_delta = None;
-            st.max_abs_weight_upper_bound = st.reserved().output_spine().key_weight_bound();
-            let snap = self.readable(st.reserved().snapshot_output());
-            *self.output_snapshot.write().unwrap() = OutputState::Live(snap);
+            if self.contents {
+                let snap = self.readable(st.reserved().snapshot_output());
+                st.max_abs_weight_upper_bound = runs_key_weight_bound(snap.runs());
+                *self.output_snapshot.write().unwrap() = OutputState::Live(snap);
+            }
         }
         let mut prog = self.progress.lock().unwrap();
         prog.applied_commit_ts = seed_ts;
@@ -2257,7 +2320,7 @@ impl MaterializedView {
         let (out_delta, retired_circuit) = st.reserved_mut().apply_prepared(step);
         // Recompute from the installed runs rather than accumulating a delta bound, so one
         // spilled exact step does not pin the view on the fallback path forever (F-016).
-        st.max_abs_weight_upper_bound = st.reserved().output_spine().key_weight_bound();
+        st.max_abs_weight_upper_bound = st.output_weight_bound();
         let mut rec = self.publish_locked(st, out_delta, commit_ts, txn_id);
         rec._circuit = Some(retired_circuit);
         retired.push(rec);
@@ -2265,6 +2328,9 @@ impl MaterializedView {
 
     /// One publication boundary: snapshot swap, progress and CDC enqueue under
     /// `output_snapshot.write()`. Allocation-free; returns what it retires.
+    ///
+    /// Without contents there is nothing to swap. The lock is needed all the same, so that a
+    /// subscriber gets every change after its position.
     fn publish_locked(
         &self,
         st: &mut CircuitState,
@@ -2273,11 +2339,15 @@ impl MaterializedView {
         txn_id: TxnId,
     ) -> RetiredViewPublication {
         st.steps += 1;
-        let new_snap = self.readable(st.reserved().snapshot_output());
+        let new_snap = (self.contents)
+            .then(|| OutputState::Live(self.readable(st.reserved().snapshot_output())));
         let out_delta = self.readable(out_delta);
-        let old_last = st.last_delta.replace(out_delta.clone());
+        let mut old_last = None;
+        if self.contents {
+            old_last = st.last_delta.replace(out_delta.clone());
+        }
         let mut out_guard = self.output_snapshot.write().unwrap();
-        let old_snap = std::mem::replace(&mut *out_guard, OutputState::Live(new_snap));
+        let old_snap = new_snap.map(|new| std::mem::replace(&mut *out_guard, new));
         self.run_test_publication_hook();
         // Enqueue the delta into subscriber queues before advancing `applied_commit_ts` and waking
         // `wait_for_commit_ts`, so callers returning from the barrier observe the delta via
@@ -2295,8 +2365,12 @@ impl MaterializedView {
             self.cdc_hub.note_progress();
         }
         drop(out_guard);
+        if !self.contents {
+            // Only subscribers keep the change. Without any, this is what frees it.
+            old_last = Some(out_delta);
+        }
         RetiredViewPublication {
-            _old_output: old_snap.into_live(),
+            _old_output: old_snap.and_then(OutputState::into_live),
             _old_last_delta: old_last,
             ..RetiredViewPublication::default()
         }
@@ -2356,46 +2430,17 @@ impl MaterializedView {
             // view's fallback lock.
             return Ok(OptimisticReserveOutcome::NeedsExactFallback);
         }
-        let st = self.circuit.lock().unwrap();
         // Evicted since the caller looked. The exact path will skip it.
-        let Some(circuit) = &st.circuit else {
-            return Ok(OptimisticReserveOutcome::NeedsExactFallback);
-        };
-        let spine = circuit.output_spine();
-        if !spine.can_accept_optimistic_l0(
-            res.pending_l0_slots,
-            res.pending_mem_bytes,
-            run_mem_bytes,
-        ) {
+        if self.circuit.lock().unwrap().circuit.is_none() {
             return Ok(OptimisticReserveOutcome::NeedsExactFallback);
         }
-        let worst_weight = st
-            .max_abs_weight_upper_bound
-            .saturating_add(res.pending_abs_weight)
-            .saturating_add(run_max_abs);
-        if worst_weight > i64::MAX as u128 {
-            return Ok(OptimisticReserveOutcome::NeedsExactFallback);
+        let mut contents = None;
+        if self.contents {
+            contents = self.stage_contents(&res, &mem_run);
+            if contents.is_none() {
+                return Ok(OptimisticReserveOutcome::NeedsExactFallback);
+            }
         }
-
-        // Pre-allocate and charge the Stage-3 published-run buffer so Stage 3 never allocates.
-        // The bound holds for every order in which concurrent reservations publish (see
-        // `ColumnarSpine::optimistic_published_run_bound`).
-        let future_run_cap = spine.optimistic_published_run_bound();
-        drop(st);
-        let mut next_runs_res =
-            self.memory
-                .reserve_with_kind("spine_opt_published_runs", ReservationKind::Spine, None);
-        if next_runs_res
-            .try_grow(
-                future_run_cap
-                    .saturating_mul(size_of::<SpineRun>())
-                    .saturating_add(size_of::<Vec<SpineRun>>()),
-            )
-            .is_err()
-        {
-            return Ok(OptimisticReserveOutcome::NeedsExactFallback);
-        }
-        let next_runs: SpineRunList = Arc::new(SpineRuns::from(Vec::with_capacity(future_run_cap)));
         // The published delta is exactly this run: build its snapshot now, not at Stage 3.
         let delta_snap = SpineSnapshot::from_runs(
             Arc::clone(&self.output_schema),
@@ -2415,14 +2460,57 @@ impl MaterializedView {
 
         Ok(OptimisticReserveOutcome::Reserved(ReservedLinearDelta {
             view: Arc::clone(self),
-            run: Some(mem_run),
             delta_snap: Some(delta_snap),
+            contents,
             run_mem_bytes,
             run_max_abs,
-            next_runs: Some(next_runs),
-            next_runs_res: Some(next_runs_res),
             released: false,
         }))
+    }
+
+    /// Prepare to add `run` to the contents. `None` if only the exact path can do it.
+    fn stage_contents(
+        &self,
+        res: &ViewReservationState,
+        run: &Arc<MemSpineRun>,
+    ) -> Option<StagedContents> {
+        let st = self.circuit.lock().unwrap();
+        let spine = st.circuit.as_ref()?.output_spine()?;
+        if !spine.can_accept_optimistic_l0(
+            res.pending_l0_slots,
+            res.pending_mem_bytes,
+            run.mem_bytes(),
+        ) {
+            return None;
+        }
+        let worst_weight = st
+            .max_abs_weight_upper_bound
+            .saturating_add(res.pending_abs_weight)
+            .saturating_add(run.key_weight_bound());
+        if worst_weight > i64::MAX as u128 {
+            return None;
+        }
+
+        // Pre-allocate and charge the Stage-3 published-run buffer so Stage 3 never allocates.
+        // The bound holds for every order in which concurrent reservations publish (see
+        // `ColumnarSpine::optimistic_published_run_bound`).
+        let future_run_cap = spine.optimistic_published_run_bound();
+        drop(st);
+        let mut next_runs_res =
+            self.memory
+                .reserve_with_kind("spine_opt_published_runs", ReservationKind::Spine, None);
+        next_runs_res
+            .try_grow(
+                future_run_cap
+                    .saturating_mul(size_of::<SpineRun>())
+                    .saturating_add(size_of::<Vec<SpineRun>>()),
+            )
+            .ok()?;
+        Some(StagedContents {
+            run: Arc::clone(run),
+            next_runs: Arc::new(SpineRuns::from(Vec::with_capacity(future_run_cap))),
+            next_runs_res,
+        })
     }
 
     // --- Tier-2 Exact Preparation (for all stateful, cascading, or fallback views) ---
@@ -2564,15 +2652,21 @@ enum OptimisticReserveOutcome {
 
 struct ReservedLinearDelta {
     view: Arc<MaterializedView>,
-    run: Option<Arc<MemSpineRun>>,
     /// Pre-built single-run delta snapshot published at Stage 3.
     delta_snap: Option<SpineSnapshot>,
+    /// `None` for a view without contents.
+    contents: Option<StagedContents>,
     run_mem_bytes: usize,
     run_max_abs: u128,
-    /// Uniquely owned published-run buffer, sized and charged pre-WAL.
-    next_runs: Option<SpineRunList>,
-    next_runs_res: Option<MemoryReservation>,
     released: bool,
+}
+
+/// What a [`ReservedLinearDelta`] adds to the contents of its view.
+struct StagedContents {
+    run: Arc<MemSpineRun>,
+    /// Uniquely owned published-run buffer, sized and charged pre-WAL.
+    next_runs: SpineRunList,
+    next_runs_res: MemoryReservation,
 }
 
 impl ReservedLinearDelta {
@@ -2592,32 +2686,30 @@ impl ReservedLinearDelta {
     }
 
     fn apply(mut self, commit_ts: u64, txn_id: TxnId, retired: &mut RetiredViewResources) {
-        let run = self.run.take().expect("ReservedLinearDelta run present");
         let delta_snap = self
             .delta_snap
             .take()
             .expect("ReservedLinearDelta delta_snap present");
-        let next_runs = self
-            .next_runs
-            .take()
-            .expect("ReservedLinearDelta next_runs present");
-        let next_runs_res = self
-            .next_runs_res
-            .take()
-            .expect("ReservedLinearDelta next_runs_res present");
+        let contents = self.contents.take();
 
         let mut res = self.view.reservations.lock().unwrap();
         {
             let mut st = self.view.circuit.lock().unwrap();
-            let ret_spine = st
-                .reserved_mut()
-                .output_spine_mut()
-                .apply_optimistic_l0_run(run, next_runs, next_runs_res);
-            st.max_abs_weight_upper_bound = st.reserved().output_spine().key_weight_bound();
+            let mut ret_spine = None;
+            if let Some(staged) = contents
+                && let Some(spine) = st.reserved_mut().output_spine_mut()
+            {
+                ret_spine = Some(spine.apply_optimistic_l0_run(
+                    staged.run,
+                    staged.next_runs,
+                    staged.next_runs_res,
+                ));
+                st.max_abs_weight_upper_bound = st.output_weight_bound();
+            }
             let mut rec = self
                 .view
                 .publish_locked(&mut st, delta_snap, commit_ts, txn_id);
-            rec._spine = Some(ret_spine);
+            rec._spine = ret_spine;
             retired.push(rec);
         }
         Self::release_locked(
@@ -2700,11 +2792,13 @@ pub(crate) fn storage_line(storage: ViewStorage) -> String {
         ViewStorage::InMemory {
             limit_bytes,
             limit_step,
+            contents,
         } => {
             let time = limit_step
                 .map(|limit| format!(", limit_step_ms={}", limit.as_millis()))
                 .unwrap_or_default();
-            format!("  Storage: InMemory(limit_bytes={limit_bytes}{time})\n")
+            let contents = if contents { "" } else { ", contents=none" };
+            format!("  Storage: InMemory(limit_bytes={limit_bytes}{time}{contents})\n")
         }
     }
 }
@@ -3688,7 +3782,7 @@ impl ViewRegistry {
         }
         for upstream in view.source_view_ids() {
             if let Some(u) = guard.views_by_id.get(upstream) {
-                u.check_live()?;
+                u.check_readable()?;
             }
         }
         if guard.views.contains_key(view.name()) {

@@ -2327,7 +2327,20 @@ fn sync_view_barrier_waits_for_view_publication() {
                 txn.commit().unwrap()
             });
             paused_rx.recv_timeout(Duration::from_secs(10)).unwrap();
-            assert!(db.latest_commit_ts() >= target, "MVCC already published");
+            assert!(db.committed_ts() >= target, "MVCC already published");
+            // A transaction reads the commit before the readers have it, never after.
+            let mut reader = db.open_view_cdc_reader("v").unwrap();
+            assert!(reader.position() < target);
+            assert_eq!(db.begin_txn().read_ts(), target);
+            // This is why the commit must not be reported yet.
+            assert!(reader.next_batch().unwrap().is_none());
+            let db = &db;
+            let latest = scope.spawn(move || {
+                let latest = db.latest_commit_ts();
+                (latest, reader.next_batch().unwrap().map(|b| b.commit_ts))
+            });
+            std::thread::sleep(Duration::from_millis(50));
+            assert!(!latest.is_finished(), "waits for the views");
             assert!(db.view_applied_commit_ts("v").unwrap() < target);
             assert!(
                 !db.wait_for_view_commit_ts("v", target, Some(Duration::from_millis(100)))
@@ -2339,6 +2352,7 @@ fn sync_view_barrier_waits_for_view_publication() {
             );
             release_tx.send(()).unwrap();
             assert_eq!(writer.join().unwrap(), target);
+            assert_eq!(latest.join().unwrap(), (target, Some(target)));
         });
         assert!(db.wait_for_view_commit_ts("v", target, None).unwrap());
         assert!(db.view_applied_commit_ts("v").unwrap() >= target);
@@ -4779,7 +4793,7 @@ fn panicking_cdc_enrollment_releases_its_pending_count() {
         .unwrap();
     view.set_test_enrollment_hook(Box::new(|| panic!("injected enrollment panic")));
     let unwound = std::panic::catch_unwind(AssertUnwindSafe(|| {
-        let _ = view.open_cdc_subscription();
+        let _ = view.open_cdc_subscription(None);
     }));
     assert!(unwound.is_err());
     assert_eq!(view.test_pending_enrollments(), 0);

@@ -110,7 +110,7 @@ Logical CDC settings (`CdcConfig`) are stored internally in `CatalogData` rather
 | `memory_manager` | `(&self) -> &Arc<MemoryManager>` | Shared execution memory tracker. |
 | `spill_manager` | `(&self) -> &Arc<SpillManager>` | Shared temporary spill file manager. |
 | `last_recovery` | `(&self) -> Option<&RecoveryResult>` | Recovery report from `Database::open` (`None` for a freshly created database). |
-| `latest_commit_ts` | `(&self) -> u64` | Latest published commit timestamp. |
+| `latest_commit_ts` | `(&self) -> u64` | The latest commit. All readers of `REFRESH SYNC` views have its changes by then: if a commit is just handing them out, this waits for it. |
 | `hint_sweeper_stats` | `(&self) -> HintSweeperStats` | Cumulative hint-bit stamping counters. |
 | `wal_stats` | `(&self) -> WalStats` | Cumulative WAL and group-commit counters. |
 | `cdc_stats` | `(&self) -> CdcStats` | Logical CDC log telemetry snapshot. |
@@ -869,6 +869,7 @@ See [EXECUTION.md](EXECUTION.md) for the full push-pipeline lifecycle and spill 
 | `ingest_target` | `(&self, relation: &str) -> Result<IngestTarget>` | Like `Database::ingest_target`, but with a user only for [what it reads](#z-sets-of-a-user). |
 | `apply_zset` | `(&mut self, delta: &[IngestDelta]) -> Result<IngestCounts>` | Like `OwnedTransaction::apply_zset`, in the open transaction or in one of its own. With a user, checks every row. |
 | `check_zset` | `(&mut self, delta: &[IngestDelta]) -> Result<IngestCounts>` | The counts or the error of `apply_zset`, without writing. |
+| `open_view_cdc_reader` | `(&self, view: &str) -> Result<ViewReader>` | The changes of a materialized view after the `position()` of the reader, without its rows. Needs the same rights as the next one. Also for a view [without contents](#follow-a-view-without-contents). |
 | `open_view_cdc_reader_with_snapshot` | `(&self, view: &str) -> Result<(ViewReader, ViewRows)>` | The rows of a materialized view and all later changes, with a user only as long as it [reads the same as the creator](#follow-a-view-with-the-rights-of-a-user). |
 | `set_setting` | `(&mut self, name: &str, value: Value) -> Result<()>` | Validate and set a session-scoped setting (`max_recursion_rounds`, `max_recursion_rows`, `random_seed`, `recursive_lazy_build_threshold`, `statement_memory_limit_bytes`, `worker_threads`). |
 | `setting` | `(&self, name: &str) -> Result<Value>` | Read the current typed `Value` of a session setting (including active `SET LOCAL` transaction overrides). |
@@ -919,7 +920,7 @@ session.set_allowed(&[StatementKind::Query, StatementKind::Write, StatementKind:
 
 | `StatementKind` | Statements |
 | --- | --- |
-| `Query` | `SELECT`, `VALUES`, also `open_view_cdc_reader_with_snapshot` |
+| `Query` | `SELECT`, `VALUES`, also `open_view_cdc_reader` and `open_view_cdc_reader_with_snapshot` |
 | `Write` | `INSERT`, `UPDATE`, `DELETE`, `MERGE`, `TRUNCATE`, also `apply_zset` and `check_zset` |
 | `Transaction` | `BEGIN`, `COMMIT`, `ROLLBACK` |
 | `Show` | `SHOW`, `DESCRIBE` |
@@ -956,6 +957,39 @@ while let Some(mut change) = reader.next_batch_blocking(None)? {
 - **`next_batch_blocking` returns `None`** after its timeout or if the view was dropped.
 - **Batches contain nothing else,** like those of a stream. Without a user, they are not copied.
 - **The reader does not need the session.** It keeps the database open and the view from expiring. The [token](#cancel-a-statement) and the [allowed kinds](#allow-only-some-statements) of the session only count while it is opened.
+
+#### Follow a view without contents
+
+A view with [`contents = none`](SQL.md#views-without-contents) has no snapshot. Combine its changes with an ordinary query, which can also read just a part of the rows through an index:
+
+```rust
+let mut reader = session.open_view_cdc_reader("open_tasks")?;
+// Read at a known commit.
+let read_ts = loop {
+    let before = db.latest_commit_ts();
+    session.execute("BEGIN")?;
+    if db.latest_commit_ts() == before {
+        break before;
+    }
+    session.execute("ROLLBACK")?;
+};
+show(session.execute("SELECT id, title FROM tasks WHERE list = 3 AND NOT done")?);
+session.execute("COMMIT")?;
+
+while let Some(mut change) = reader.next_batch_blocking(None)? {
+    if change.commit_ts <= read_ts {
+        continue; // The query has seen it.
+    }
+    while let Some(batch) = change.rows.next_batch()? {
+        update(change.commit_ts, batch); // All lists. Keep the rows of list 3.
+    }
+}
+```
+
+- **Open the reader before the transaction.** The transaction then never reads at a commit before `position()`, so no change is missing between the two.
+- **Once `latest_commit_ts()` has returned a commit, `next_batch` finds all changes up to it.** So the shown rows are complete up to this commit when `next_batch` returns `None`.
+- **After any error of the reader, start again** with a new reader and a new query. After `ViewEvicted`, also drop the view and create it again.
+- **It works for every `REFRESH SYNC` view,** and the rights are the same as [above](#follow-a-view-with-the-rights-of-a-user).
 
 #### A host with two users
 
@@ -1396,13 +1430,13 @@ committed snapshot, and arms logical delta recording.
 | `checkpoint_view` | `(&self, name: &str) -> Result<u64>` | Save `name` and the `Sync` views that read from it. Returns the commit its checkpoint covers. Never resets the WAL. Fails with the worker's error if an `Async` view has stopped. |
 | `view_checkpoint_commit_ts` | `(&self, name: &str) -> Result<Option<u64>>` | Commit that the durable checkpoint of `name` covers, or `None` before the first one. |
 | `wait_for_view_commit_ts` | `(&self, name: &str, target_ts: u64, timeout: Option<Duration>) -> Result<bool>` | Block until `name` catches up to `target_ts` (or propagate async worker failure). |
-| `open_view_cdc_reader` | `(&self, name: &str) -> Result<CdcReader>` | Stream future `CdcEntry::ViewZSetDelta` changes emitted by `name`, until the process ends. For a subscription that survives it, use `create_view_cdc_slot_with_snapshot`. |
+| `open_view_cdc_reader` | `(&self, name: &str) -> Result<CdcReader>` | Stream the `CdcEntry::ViewZSetDelta` changes of `name` after the reader's `position()`, until the process ends. For a subscription that survives it, use `create_view_cdc_slot_with_snapshot`. |
 | `open_view_cdc_reader_with_snapshot` | `(&self, name: &str) -> Result<(CdcReader, SpineSnapshot)>` | Atomically capture `name`'s current `SpineSnapshot` and subscribe a `CdcReader` at the exact same published commit boundary. |
 
 ### `MaterializedView` handle API ([view.rs](../src/dbsp/view.rs))
 
-- **Metadata:** `name()`, `view_id()`, `registration_id()`, `refresh_mode()`, `sql_definition()`, `storage() -> ViewStorage`, `output_columns()`, `output_schema()`, `source_table_ids()`, `source_view_ids()`, `commit_mode()`, `explain_dbsp()`.
-- **Lock-free reads & telemetry:** `snapshot_output() -> Result<SpineSnapshot>` (fails only for an evicted in-memory view), `materialize_rows() -> Result<Vec<Vec<Value>>>`, `last_delta() -> Option<SpineSnapshot>`, `steps() -> u64`, `applied_commit_ts() -> u64`, `last_error() -> Option<String>`, `spine_stats() -> ViewSpineStats`, `wait_for_commit_ts(target_ts, timeout)`, `set_cdc_buffer_limits(max_batches, max_bytes)`.
+- **Metadata:** `name()`, `view_id()`, `registration_id()`, `refresh_mode()`, `sql_definition()`, `storage() -> ViewStorage`, `has_contents()`, `output_columns()`, `output_schema()`, `source_table_ids()`, `source_view_ids()`, `commit_mode()`, `explain_dbsp()`.
+- **Lock-free reads & telemetry:** `snapshot_output() -> Result<SpineSnapshot>` (fails only for an in-memory view that was evicted or has no contents), `materialize_rows() -> Result<Vec<Vec<Value>>>`, `last_delta() -> Option<SpineSnapshot>`, `steps() -> u64`, `applied_commit_ts() -> u64`, `last_error() -> Option<String>`, `spine_stats() -> ViewSpineStats`, `wait_for_commit_ts(target_ts, timeout)`, `set_cdc_buffer_limits(max_batches, max_bytes)`.
 
 Important lifecycle notes verified in [db.rs](../src/db/mod.rs) and [view.rs](../src/dbsp/view.rs):
 

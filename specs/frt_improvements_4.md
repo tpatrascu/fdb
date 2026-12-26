@@ -1,6 +1,6 @@
 # Improvements for FRT, part 4: follow a query without storing its result
 
-**Status:** proposed on 2026-12-26, not implemented. The number continues those of [part 3](frt_improvements_3.md).
+**Status:** proposed and implemented on 2026-12-26, see [the results](../plans/frt_improvements_results.md#20-fi-19--a-view-without-contents). The number continues those of [part 3](frt_improvements_3.md).
 **Based on:** commit `c29dba3`, its code and documentation, and measurements ([appendix A](#appendix-a-measurements)). There is no trial patch.
 
 The [store of FRT](../../frt/specs/frt_store.md) keeps the lists on the screen of an app up to date. For this it only needs to know which rows a commit adds or removes. Today it can only get that from a materialized view, which also stores the whole result and reads the whole table when it is created. For large tables, this is too slow or does not fit into memory.

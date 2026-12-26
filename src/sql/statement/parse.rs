@@ -899,13 +899,10 @@ fn parse_single_option<'t>(sig: &[&'t Token], idx: usize, key: &str) -> Result<(
     }
 }
 
-/// Parse `(limit_bytes = N, limit_step_ms = N)` at `idx`, with one or both of them in any order.
-/// Returns them and the position after the closing parenthesis.
-fn parse_in_memory_limits(
-    sig: &[&Token],
-    mut idx: usize,
-) -> Result<(Option<usize>, Option<u32>, usize)> {
-    let (mut limit_bytes, mut limit_step_ms) = (None, None);
+/// Parse `(limit_bytes = N, limit_step_ms = N, contents = none)` at `idx`, with at least one of them
+/// in any order. Returns the storage and the position after the closing parenthesis.
+fn parse_in_memory_options(sig: &[&Token], mut idx: usize) -> Result<(RequestedStorage, usize)> {
+    let (mut limit_bytes, mut limit_step_ms, mut contents) = (None, None, None);
     // After `(` or `,`, which the caller and the end of this loop have checked.
     while let Some([name, Token::Eq, value, end]) = sig.get(idx + 1..idx + 5) {
         let repeated = match parse_pg_ident(name)?.as_str() {
@@ -921,6 +918,14 @@ fn parse_in_memory_limits(
                 })?;
                 limit_step_ms.replace(ms).is_some()
             }
+            "contents" => {
+                if !is_unquoted_kw(value, "none") {
+                    return Err(Error::SqlParse(format!(
+                        "contents can only be none in CREATE MATERIALIZED VIEW, not {value}"
+                    )));
+                }
+                contents.replace(false).is_some()
+            }
             _ => break,
         };
         if repeated {
@@ -931,12 +936,21 @@ fn parse_in_memory_limits(
         idx += 4;
         match end {
             Token::Comma => {}
-            Token::RParen => return Ok((limit_bytes, limit_step_ms, idx + 1)),
+            Token::RParen => {
+                let storage = RequestedStorage::InMemory {
+                    limit_bytes,
+                    limit_step_ms,
+                    contents: contents.unwrap_or(true),
+                };
+                return Ok((storage, idx + 1));
+            }
             _ => break,
         }
     }
     Err(Error::SqlParse(
-        "expected (limit_bytes = <integer>, limit_step_ms = <integer>), or one of them".into(),
+        "expected (limit_bytes = <integer>, limit_step_ms = <integer>, contents = none), or some \
+         of them"
+            .into(),
     ))
 }
 
@@ -961,9 +975,9 @@ type PreprocessedCreateViewTokens = (
 );
 
 /// Preprocess `CREATE [MATERIALIZED] VIEW [IF NOT EXISTS] <name> [REFRESH SYNC | ASYNC]
-/// [IN MEMORY [(limit_bytes = N, limit_step_ms = N)]] [WITH (ttl_secs = N)] AS <query>` to extract
-/// the options and the raw SQL query slice after `AS`. The clauses, and the limits, may come in any
-/// order.
+/// [IN MEMORY [(limit_bytes = N, limit_step_ms = N, contents = none)]] [WITH (ttl_secs = N)] AS
+/// <query>` to extract the options and the raw SQL query slice after `AS`. The clauses, and the
+/// options of `IN MEMORY`, may come in any order.
 fn preprocess_create_view_tokens(
     sql: &str,
     tokens: Vec<sqlparser::tokenizer::TokenWithSpan>,
@@ -1058,18 +1072,19 @@ fn preprocess_create_view_tokens(
                 ));
             }
             k += 2;
-            let (mut limit_bytes, mut limit_step_ms) = (None, None);
+            let mut requested = RequestedStorage::InMemory {
+                limit_bytes: None,
+                limit_step_ms: None,
+                contents: true,
+            };
             if sig_indices
                 .get(k)
                 .is_some_and(|&i| matches!(tokens[i].token, Token::LParen))
             {
                 let sig: Vec<&Token> = sig_indices.iter().map(|&i| &tokens[i].token).collect();
-                (limit_bytes, limit_step_ms, k) = parse_in_memory_limits(&sig, k)?;
+                (requested, k) = parse_in_memory_options(&sig, k)?;
             }
-            storage = Some(RequestedStorage::InMemory {
-                limit_bytes,
-                limit_step_ms,
-            });
+            storage = Some(requested);
         } else if is_unquoted_kw(tok, "with") {
             if ttl_secs.is_some() {
                 return Err(repeated("WITH"));

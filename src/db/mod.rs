@@ -1041,7 +1041,30 @@ impl Database {
         self.last_recovery.as_ref()
     }
 
+    /// The latest commit. A transaction that begins now reads at it or at a later one, and every
+    /// reader of a `REFRESH SYNC` view already has its changes.
+    ///
+    /// If a commit is just handing its changes to the views, this waits until it is done. If two
+    /// calls return the same, a transaction that began in between reads at exactly this commit.
     pub fn latest_commit_ts(&self) -> u64 {
+        let committed = self.committed_ts();
+        let mut frontier = self
+            .published_frontier
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        // Whoever publishes a commit always moves the frontier past it, also after a panic.
+        while *frontier < committed {
+            frontier = self
+                .published_frontier_cv
+                .wait(frontier)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+        }
+        committed
+    }
+
+    /// [`Self::latest_commit_ts`] without waiting, for callers that are part of what it waits for.
+    /// Synchronous views may still be behind, unless the caller holds `commit_ddl_gate.write()`.
+    fn committed_ts(&self) -> u64 {
         self.txn_mgr.latest_commit_ts()
     }
 

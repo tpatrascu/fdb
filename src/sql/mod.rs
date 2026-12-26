@@ -726,12 +726,39 @@ impl SqlSession {
     /// rows that were not read yet fail with [`Error::RightsChanged`]. The readers of others go on.
     /// If the rights of the creator change, the view is dropped and all of its readers fail.
     pub fn open_view_cdc_reader_with_snapshot(&self, view: &str) -> Result<(ViewReader, ViewRows)> {
+        self.open_view_reader(|caller, errors| {
+            view_reader::open_with_rows(&self.db, view, caller, errors)
+        })
+    }
+
+    /// Follow the changes of the materialized view `view` by all commits after the
+    /// [position](ViewReader::position) of the reader. The rights are those of
+    /// [`Self::open_view_cdc_reader_with_snapshot`].
+    ///
+    /// This is the way to follow a view that was created with `contents = none`. Its rows come from
+    /// an ordinary query:
+    /// 1. Open the reader.
+    /// 2. Begin a transaction and run the query of the view, or a part of it. The transaction never
+    ///    reads at a commit before the position. It reads at the one that
+    ///    [`Database::latest_commit_ts`] returns, if this is the same before and after `BEGIN`.
+    ///    Otherwise, begin again.
+    /// 3. Ignore all changes with a `commit_ts` up to that. The later ones belong on top of the rows.
+    ///
+    /// Once `latest_commit_ts` has returned a commit, [`ViewReader::next_batch`] finds all changes
+    /// up to it. This needs a `REFRESH SYNC` view.
+    pub fn open_view_cdc_reader(&self, view: &str) -> Result<ViewReader> {
+        self.open_view_reader(|caller, errors| view_reader::open(&self.db, view, caller, errors))
+    }
+
+    fn open_view_reader<T>(
+        &self,
+        open: impl FnOnce(Option<Caller<'_>>, Option<UserErrors>) -> Result<T>,
+    ) -> Result<T> {
         let opened = Self::cancellable(self.cancel.as_ref(), || {
             stop::check()?;
             self.allowed.check(StatementKind::Query)?;
             let rights = self.rights()?;
-            let errors = self.errors(Call::ViewReader);
-            view_reader::open(&self.db, view, rights.as_ref().map(caller), errors)
+            open(rights.as_ref().map(caller), self.errors(Call::ViewReader))
         });
         self.returned(opened, Call::ViewReader)
     }
@@ -753,7 +780,12 @@ impl SqlSession {
             };
             let access = caller(&rights).write(&self.db, relation)?;
             call.set(Call::Zset);
-            self.db.ingest_target_for(relation, &access)
+            let target = self.db.ingest_target_for(relation, &access);
+            // About the relation that the user has named, so there is nothing to hide.
+            if matches!(&target, Err(Error::ViewWithoutContents(view)) if view == relation) {
+                call.set(Call::Statement);
+            }
+            target
         };
         let target = Self::cancellable(self.cancel.as_ref(), resolve);
         self.returned(target, call.get())

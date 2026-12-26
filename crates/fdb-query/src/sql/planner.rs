@@ -3002,6 +3002,7 @@ mod tests {
             (name == "v").then(|| RelationView {
                 registration_id: 5,
                 columns: view_columns(),
+                has_contents: true,
             })
         }
 

@@ -201,6 +201,61 @@ fn one_refused_allocation_neither_fails_the_commit_nor_evicts() {
     fx.close();
 }
 
+/// Nothing but its readers would notice that a view without contents missed a change.
+#[test]
+fn one_refused_allocation_loses_no_change_of_a_view_without_contents() {
+    for group in [true, false] {
+        let mut config = DbConfig::default();
+        config.group_commit.enabled = group;
+        let fx = Fixture::with_config(&format!("refuse_changes_{group}"), config);
+        fx.sql(
+            "CREATE MATERIALIZED VIEW v IN MEMORY (contents = none) AS
+             SELECT id, s FROM t WHERE g > 0",
+        );
+        let view = fx.db.get_view("v").unwrap();
+        let mut reader = fx.db.open_view_cdc_reader("v").unwrap();
+        let table = fx.db.table_id("t").unwrap();
+        for nth in 0.. {
+            assert!(nth < 1000);
+            let mut txn = fx.db.begin_txn();
+            let id = 100 + nth as i64;
+            txn.insert(table, vec![Value::Int64(id), Value::Int64(1), Value::Null])
+                .unwrap();
+            let (committed, refused) = refuse_nth_admission(nth, || txn.commit());
+            let ts = committed.unwrap_or_else(|e| panic!("admission {nth} ({refused:?}): {e}"));
+            assert_eq!(reader.next_batch().unwrap().unwrap().commit_ts, ts);
+            assert!(reader.next_batch().unwrap().is_none());
+            assert!(!view.exact_in_progress() && view.in_flight_reservations() == 0);
+            if refused.is_none() {
+                assert!(nth > 1, "{nth}");
+                break;
+            }
+        }
+        // Nothing else fits, so it is given up like every other view.
+        let hogged = hog(&view, 64);
+        fx.sql("INSERT INTO t VALUES (10, 5, 'x')");
+        let ts = fx.db.latest_commit_ts();
+        for error in [
+            reader.next_batch().err(),
+            fx.db.view_applied_commit_ts("v").err(),
+            fx.db.open_view_cdc_reader("v").err(),
+        ] {
+            assert!(
+                matches!(&error, Some(Error::ViewEvicted {
+                    at_commit_ts,
+                    reason: EvictionReason::OutOfMemory { .. },
+                    ..
+                }) if *at_commit_ts == ts),
+                "{error:?}"
+            );
+        }
+        drop((hogged, reader));
+        assert_eq!(fx.db.view_memory_stats("v").unwrap().used_bytes, 0);
+        drop(view);
+        fx.close();
+    }
+}
+
 #[test]
 fn a_full_view_is_evicted_with_its_dependents_and_the_commit_succeeds() {
     let mut fx = Fixture::new("evict");

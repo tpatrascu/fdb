@@ -206,7 +206,22 @@ pub enum ViewStorage {
         limit_bytes: usize,
         /// Computing time that the view may use in one commit.
         limit_step: Option<Duration>,
+        /// Whether the view keeps its rows. Without them it can only be followed.
+        contents: bool,
     },
+}
+
+impl ViewStorage {
+    /// Whether the view keeps its rows, see [`Self::InMemory`].
+    pub fn has_contents(self) -> bool {
+        !matches!(
+            self,
+            Self::InMemory {
+                contents: false,
+                ..
+            }
+        )
+    }
 }
 
 /// The storage a statement asks for.
@@ -219,12 +234,25 @@ pub enum RequestedStorage {
         limit_bytes: Option<usize>,
         /// `None` takes `exec.in_memory_view_default_limit_step_ms`, and zero is no limit.
         limit_step_ms: Option<u32>,
+        /// `false` for `contents = none`.
+        contents: bool,
     },
 }
 
 impl RequestedStorage {
     pub fn is_in_memory(self) -> bool {
         matches!(self, Self::InMemory { .. })
+    }
+
+    /// See [`ViewStorage::has_contents`].
+    pub fn has_contents(self) -> bool {
+        !matches!(
+            self,
+            Self::InMemory {
+                contents: false,
+                ..
+            }
+        )
     }
 }
 

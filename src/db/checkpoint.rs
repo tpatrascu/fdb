@@ -363,7 +363,7 @@ impl Database {
 
         let (next_txn_id, next_commit_ts, committed_txns, aborted_txns) =
             self.txn_mgr.checkpoint_snapshot();
-        let committed_head = self.latest_commit_ts();
+        let committed_head = self.committed_ts();
         let approx_lsn = Lsn(self.wal.current_lsn().0 + 1);
         let ck_record = WalRecord::Checkpoint {
             checkpoint_lsn: approx_lsn,

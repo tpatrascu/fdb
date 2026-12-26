@@ -66,6 +66,7 @@ pub(super) fn is_temporary(error: &Error, of_source: bool) -> bool {
         | Error::ViewMemoryExceeded { .. }
         | Error::ViewTooSlow { .. }
         | Error::ViewEvicted { .. }
+        | Error::ViewWithoutContents(_)
         | Error::SpillCorrupt { .. }
         | Error::CdcCorrupt { .. }
         | Error::ViewCheckpointCorrupt { .. }

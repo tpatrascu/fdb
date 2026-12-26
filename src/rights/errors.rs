@@ -114,6 +114,9 @@ impl ErrorScope<'_> {
 
             // Outside of views, these are about names in the statement and rows of the user.
             Error::TableNotFound(name) if plain || reader => Error::TableNotFound(name.clone()),
+            Error::ViewWithoutContents(name) if plain || reader => {
+                Error::ViewWithoutContents(name.clone())
+            }
             Error::TableAlreadyExists(name) if plain => Error::TableAlreadyExists(name.clone()),
             Error::IndexNotFound(name) if plain => Error::IndexNotFound(name.clone()),
             Error::IndexAlreadyExists(name) if plain => Error::IndexAlreadyExists(name.clone()),
@@ -136,6 +139,7 @@ impl ErrorScope<'_> {
                 limit: *limit,
             },
             Error::TableNotFound(_)
+            | Error::ViewWithoutContents(_)
             | Error::TableAlreadyExists(_)
             | Error::IndexNotFound(_)
             | Error::IndexAlreadyExists(_)
@@ -480,6 +484,7 @@ mod tests {
             Error::TypeMismatch { column: secret(), expected: "a", actual: "b" };
         Error::NotNullViolation { .. } => KeptForZsets, Error::NotNullViolation { column: secret() };
         Error::TableNotFound(_) => KeptOutsideViews, Error::TableNotFound(secret());
+        Error::ViewWithoutContents(_) => KeptOutsideViews, Error::ViewWithoutContents(secret());
         Error::TableIdNotFound(_) => Withheld, Error::TableIdNotFound(TableId(NUMBER as _));
         Error::TableAlreadyExists(_) => KeptOutsideViews, Error::TableAlreadyExists(secret());
         Error::IndexNotFound(_) => KeptOutsideViews, Error::IndexNotFound(secret());
@@ -622,7 +627,11 @@ mod tests {
                     }
                     // The view that the user itself has named.
                     KeptOutsideViews
-                        if call == Call::ViewReader && matches!(error, Error::TableNotFound(_)) =>
+                        if call == Call::ViewReader
+                            && matches!(
+                                error,
+                                Error::TableNotFound(_) | Error::ViewWithoutContents(_)
+                            ) =>
                     {
                         assert!(same && text == original, "{name}: {text}");
                         continue;

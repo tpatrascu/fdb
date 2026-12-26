@@ -160,6 +160,10 @@ pub fn bind_relation(
     }
 
     if let Some(view) = db.relation_view(name) {
+        // Here and not only while reading, because a plan can do without the rows of a view.
+        if !view.has_contents {
+            return Err(Error::ViewWithoutContents(name.to_string()));
+        }
         let cols = view.columns;
         let user_col_count = cols.len();
         let columns: Vec<ScopeColumn> = cols
