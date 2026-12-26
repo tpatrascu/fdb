@@ -25,7 +25,7 @@ This project is in the research and development state, do not preserve backwards
 - `cargo run --release --bin view-cdc-bench` measures durable view subscriptions in a temporary directory. Set `TMPDIR` to a local disk.
 - `cargo run --release --bin ingest-bench` measures Z-set ingestion and replication in the same way.
 - `cargo run --release --bin rights-bench` measures the cost of users and rights in the same way.
-- `cargo run --release --bin live-view-bench` measures commits with in-memory views and during maintenance in the same way.
+- `cargo run --release --bin live-view-bench` measures commits with in-memory views and during maintenance, and large index builds, in the same way.
 
 No benchmark starts if `TMPDIR` is in memory or on NFS, or if it would need more than half of the free memory or disk space. A new benchmark must get its directory from `bench_tmp::local_tmp` in `src/bin/bench_tmp/` and be listed in `tests/bench_tmp_tests.rs`.
 

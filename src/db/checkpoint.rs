@@ -307,9 +307,10 @@ impl Database {
     /// and truncate old WAL frames when no active transactions are in-flight and no index is
     /// being built.
     ///
-    /// Checkpoints every materialized view first, while commits continue. If that fails, the
-    /// WAL is left alone and the error is returned. The same if it is cancelled, which it can be
-    /// until the record is written. Views and pages that were already saved stay saved.
+    /// Gives back the pages of large indexes whose creation was cancelled, and checkpoints every
+    /// materialized view first, while commits continue. If that fails, the WAL is left alone and the
+    /// error is returned. The same if it is cancelled, which it can be until the record is written.
+    /// Views and pages that were already saved stay saved.
     ///
     /// Commits wait only while the pages are written that have changed since a first pass, and
     /// until the log is replaced.
@@ -320,6 +321,7 @@ impl Database {
     pub fn checkpoint(&self) -> Result<Lsn> {
         // Held to the end, so that view checkpoints and this one take turns at the WAL.
         let pass = self.view_checkpoints.lock_pass();
+        self.free_abandoned_index_builds()?;
         match self.view_checkpoints.checkpoint_all(&pass) {
             // Like views that have failed. This is what makes room for them.
             Err(Error::DatabaseFull { .. }) => {}

@@ -1,10 +1,10 @@
 # FRT improvements — implementation results
 
 - **Snapshot** — 2026-12-24, plan written at `7017bb2`
-- **Specification** — [Improvements for FRT](../specs/frt_improvements.md) and [part 2](../specs/frt_improvements_2.md)
+- **Specification** — [Improvements for FRT](../specs/frt_improvements.md), [part 2](../specs/frt_improvements_2.md) and [part 3](../specs/frt_improvements_3.md)
 - **Plan** — [Phases F1–F12](frt_improvements_plan.md)
 
-**Current status.** F1 to F12 are done, and so are [FI-14](#17-fi-14--long-values-and-the-memory-limit) and [FI-15 to FI-17](#18-fi-15-to-fi-17--what-the-first-step-of-the-store-found). F12 is a specification only: the [split into crates](../specs/crates.md) has no code yet. The target of 10 ms for F8 and F9 is not met reliably on the disk of the test computer, see [section 12](#12-f8--checkpoint-and-vacuum-in-steps) and [section 13](#13-f9--create-index-without-blocking). D1 to D6 are determined and implemented. C1 to C5 of the new specification are determined as recommended, but not implemented.
+**Current status.** F1 to F12 are done, and so are [FI-14](#17-fi-14--long-values-and-the-memory-limit), [FI-15 to FI-17](#18-fi-15-to-fi-17--what-the-first-step-of-the-store-found) and [FI-18](#19-fi-18--create-index-adds-its-entries-in-order), except that builds with ordered keys can take 10 % longer. F12 is a specification only: the [split into crates](../specs/crates.md) has no code yet. The target of 10 ms for F8 and F9 is not met reliably on the disk of the test computer, see [section 12](#12-f8--checkpoint-and-vacuum-in-steps) and [section 13](#13-f9--create-index-without-blocking). D1 to D6 are determined and implemented. C1 to C5 of the new specification are determined as recommended, but not implemented.
 
 ## 1. Progress
 
@@ -1364,3 +1364,66 @@ One test expected the old limit: a single long query on a copy could stop its su
 - **Hundreds of queries that began at different times can still fill a page** with versions of one row that each of them sees. FRT should limit how many queries an app may keep open.
 - **Writing and deleting temporary files can still wait for a busy disk.** The kernel slows down whoever writes much. Such waits of 25 to 75 ms were seen.
 - **After a cancellation, the disk space of temporary files becomes free a little later** than the limits count. This concerns 65 files at most.
+
+## 19. FI-18 — `CREATE INDEX` adds its entries in order
+
+[Part 3 of the specification](../specs/frt_improvements_3.md) has this one. It has no phase in the plan either.
+
+### Done when
+
+| Target | Before | After |
+| --- | --- | --- |
+| At most 3 GB written to `data.pax` for ten million rows with random keys | 283 GiB | 1.2 GiB in each of four runs |
+| Memory for entries stays below 64 MiB, also with long keys | – | Yes, with everything around them and the copy that sorting needs |
+| A build ends within 50 ms after it is cancelled | Up to 169 ms | At most 16 ms in 12 cancellations of 3 to 85 % of a build of ten million rows |
+| The tests pass with several portions | – | Yes, with new ones for `VACUUM` in between, long keys and large cancelled builds |
+| Keys in the order of the rows: at most 5 % slower | – | **Only in CPU time,** which did not grow. With a million rows, builds took 10 % longer |
+| The longest waits are measured and described | – | [Operations](../docs/OPERATIONS.md) |
+
+### Differences from the proposal
+
+- **Entries are not in a `Vec` each,** but in shared blocks of 1 MiB. This needs about half the memory for short keys, and nothing has to free a million allocations after a cancellation.
+- **64 MiB is no setting.** Only tests change it.
+- **Cancelled builds free their pages later.** Sorting alone did not reach the 50 ms, because each page of the index was written again to free it. If the index has more than 256 leaves, the next `CHECKPOINT` or `CREATE INDEX` does that now, or recovery. Until then, `wal.log` is not truncated.
+- **`data.pax` is not synced more often.** After the build, the longest wait was 0.6 s, about what the trial had with more frequent syncs (0.3 to 0.7 s). Those also made commits wait during the build.
+- **A test expected the old behaviour,** that an index larger than the buffer pool is written several times. It now checks the opposite.
+
+### Measurements
+
+`live-view-bench index rows=10000000`, default settings, 50 commits per second. "Before" is commit `c29dba3`. Its one run shared the computer with compilers. The two runs after the change had it to themselves:
+
+| Random keys, ten million rows | Before | After |
+| --- | --- | --- |
+| Time | 737 s | 35 and 36 s |
+| CPU time | 316 s | 22 and 23 s |
+| Written to `data.pax` | 283 GiB | 1.2 GiB |
+| Longest wait of a commit during the build | 2.4 s | 0.3 s |
+| Commits that waited for more than 0.1 s | 193 of 30,618 | 5 of 1,652 and 9 of 1,679 |
+| `wal.log` at the end | 1.6 GiB | 1.7 GiB |
+| Checkpoint after it, and its longest wait | 1.1 s, 0.5 s | 0.8 to 0.9 s, 0.6 s |
+
+The specification measured 42 GB before the change. Its keys were `(list, votes)`, and the ones here are different for every row and in no order at all.
+
+Keys in the order of the rows, a million rows, both versions in turn, six runs each:
+
+| | Before | After |
+| --- | --- | --- |
+| Time, median | 1.77 s | 1.95 s |
+| CPU time, median | 1.20 s | 1.17 s |
+
+- **The difference is in waiting for the disk.** Both versions sync `wal.log` about 100 times during the build, which is about half of the time. Single syncs took longer after the change. I did not find out why.
+- **With ten million rows, it cannot be decided.** Three runs in turn took 25, 32 and 39 s before, and 20, 33 and 72 s after. In the last one, a commit waited for 3 s.
+
+### Runs
+
+| Run | Result |
+| --- | --- |
+| All tests of both crates, debug build | 1,840 passed, 11 ignored |
+| `concurrency_tests`, release build | 36 passed |
+| `cargo clippy`, with and without `--all-targets`, and `cargo fmt --check` | No warnings |
+
+### Remaining risks
+
+- **Commits can still wait for longer than the 0.5 s of FRT,** at the checkpoint after a large build and whenever the disk is busy. FRT should still create large indexes while the user is idle. `store_times` in FRT was not run.
+- **What is written still grows faster than the table,** because each portion goes through the whole index.
+- **After a cancellation, a host that never calls `CHECKPOINT`** keeps the pages and the log until it does, creates an index, or opens the database again.

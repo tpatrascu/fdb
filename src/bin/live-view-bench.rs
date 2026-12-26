@@ -10,12 +10,13 @@
 //! | `step` | A commit that makes one view compute much (FI-2) |
 //! | `create` | How long creating an expensive view takes, and cancelling that (FI-3) |
 //! | `maintenance` | Commits during `CHECKPOINT`, `VACUUM`, `CREATE INDEX` and creating a view (FI-11) |
+//! | `index` | Building an index that is larger than the buffer pool, and the checkpoint after it (FI-18) |
 //! | `idle` | Wakeups per second of an open database that nobody uses (FI-12, Linux only) |
 //!
 //! Name parts as arguments to run only those. `rows=N` sets the size of the table for
-//! `maintenance` and for `create`, and `secs=N` how long `idle` counts. All parts take about five
-//! minutes. Uses up to about 1 GiB of memory and of disk space, more with many `rows`, in a directory
-//! of its own under `$TMPDIR`, which has to be on a local disk.
+//! `maintenance`, `index` and `create`, and `secs=N` how long `idle` counts. All parts take about
+//! six minutes. Uses up to about 1 GiB of memory and of disk space, more with many `rows`, in a
+//! directory of its own under `$TMPDIR`, which has to be on a local disk.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -38,7 +39,7 @@ const RAM: u64 = 1 << 30;
 /// and used 0.5 GiB of memory.
 const DISK_PER_ROW: u64 = 2 << 10;
 const RAM_PER_ROW: u64 = 1 << 10;
-const PARTS: [&str; 8] = [
+const PARTS: [&str; 9] = [
     "views",
     "pool",
     "limit",
@@ -46,6 +47,7 @@ const PARTS: [&str; 8] = [
     "step",
     "create",
     "maintenance",
+    "index",
     "idle",
 ];
 
@@ -118,6 +120,9 @@ fn run(dir: &Path, args: &Args) -> Result<()> {
     if wanted("maintenance") {
         maintenance(dir, rows.unwrap_or(300_000) as usize)?;
     }
+    if wanted("index") {
+        index(dir, rows.unwrap_or(1_000_000) as usize)?;
+    }
     if wanted("idle") {
         idle(dir, Duration::from_secs((*secs).into()))?;
     }
@@ -171,6 +176,11 @@ fn new_title(title: i64) -> (usize, Value) {
 
 impl Tasks {
     fn new(dir: &Path, count: usize, config: DbConfig) -> Result<Self> {
+        Self::with(dir, count, config, |id| id as i64)
+    }
+
+    /// `n` gives the value of column `n` for each row.
+    fn with(dir: &Path, count: usize, config: DbConfig, n: fn(usize) -> i64) -> Result<Self> {
         let dir = dir.join("db");
         let _ = std::fs::remove_dir_all(&dir);
         let db = Arc::new(Database::open(&dir, config)?);
@@ -184,7 +194,7 @@ impl Tasks {
         while rows.len() < count {
             let mut txn = db.begin_txn();
             for id in rows.len()..count.min(rows.len() + 20_000) {
-                rows.push(txn.insert(table, task(id, id as i64, 0))?);
+                rows.push(txn.insert(table, task(id, n(id), 0))?);
             }
             txn.commit()?;
         }
@@ -620,6 +630,103 @@ fn maintenance(dir: &Path, rows: usize) -> Result<()> {
     Ok(())
 }
 
+/// With the buffer pool and the synced commits that a database has by default.
+fn index(dir: &Path, rows: usize) -> Result<()> {
+    title(&format!(
+        "Building an index on {rows} rows while an app changes 50 rows per second"
+    ));
+    let mut config = DbConfig::default();
+    config.hint_sweeper.enabled = false;
+    // The multiplier is odd, so all numbers differ, and neighbours are far from each other.
+    let random = |id: usize| (id as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) as i64;
+    let mut tasks = Tasks::with(dir, rows, config, random)?;
+    tasks.sql("CHECKPOINT")?;
+    println!(
+        "| Work | Took ms | CPU ms | Longest commit ms | Commits | Above 100 ms | MiB written to data.pax | MiB in wal.log |"
+    );
+    println!("| --- | --- | --- | --- | --- | --- | --- | --- |");
+    let mut build_time = Duration::ZERO;
+    for (name, sql) in [
+        ("CREATE INDEX, random keys", "CREATE INDEX i ON tasks (n)"),
+        ("CHECKPOINT after it", "CHECKPOINT"),
+        ("", "DROP INDEX i"),
+        (
+            "CREATE INDEX, keys in the order of the rows",
+            "CREATE INDEX i ON tasks (id)",
+        ),
+        ("CHECKPOINT after it", "CHECKPOINT"),
+    ] {
+        if name.is_empty() {
+            tasks.sql(sql)?;
+            continue;
+        }
+        let stop = Arc::new(AtomicBool::new(false));
+        let writer = thread::spawn({
+            let (db, table, stop) = (Arc::clone(&tasks.db), tasks.table, Arc::clone(&stop));
+            let rows = tasks.rows.clone();
+            move || -> Result<Vec<Duration>> {
+                let mut times = Vec::new();
+                while !stop.load(Ordering::Relaxed) {
+                    let row = rows[times.len() * STRIDE % rows.len()];
+                    let took = change(&db, table, row, 1)?;
+                    times.push(took);
+                    thread::sleep(Duration::from_millis(20).saturating_sub(took));
+                }
+                Ok(times)
+            }
+        });
+        let written = tasks.db.stats().data_bytes_written;
+        let (start, cpu) = (Instant::now(), cpu_time());
+        let result = tasks.sql(sql);
+        let (took, cpu) = (start.elapsed(), cpu_time() - cpu);
+        let stats = tasks.db.stats();
+        stop.store(true, Ordering::Relaxed);
+        let times = writer.join().expect("writer panicked")?;
+        result?;
+        println!(
+            "| {name} | {:.0} | {:.0} | {:.0} | {} | {} | {} | {} |",
+            ms(took),
+            ms(cpu),
+            ms(times.iter().max().copied().unwrap_or_default()),
+            times.len(),
+            times.iter().filter(|t| t.as_millis() >= 100).count(),
+            (stats.data_bytes_written - written) >> 20,
+            stats.size.wal_bytes >> 20
+        );
+        if name.contains("random") {
+            build_time = took;
+        }
+    }
+    tasks.sql("DROP INDEX i")?;
+    println!("\n| Cancelled after ms | Ended ms later |\n| --- | --- |");
+    for percent in [3, 10, 25, 45, 65, 85] {
+        let token = CancelToken::new();
+        tasks.session.set_cancel_token(Some(token.clone()));
+        let after = build_time * percent / 100;
+        let cancel = thread::spawn(move || {
+            thread::sleep(after);
+            token.cancel();
+            Instant::now()
+        });
+        let result = tasks.sql("CREATE INDEX i ON tasks (n)");
+        let end = Instant::now();
+        let at = cancel.join().expect("canceller panicked");
+        tasks.session.set_cancel_token(None);
+        match result {
+            Err(Error::Cancelled) => {}
+            // It was faster than the first time.
+            Ok(()) => return tasks.sql("DROP INDEX i"),
+            Err(_) => return result,
+        }
+        println!(
+            "| {:.0} | {:.1} |",
+            ms(after),
+            ms(end.saturating_duration_since(at))
+        );
+    }
+    Ok(())
+}
+
 fn idle(dir: &Path, time: Duration) -> Result<()> {
     title(&format!(
         "Wakeups per second while idle, counted for {} s, 1,000 rows",
@@ -681,6 +788,13 @@ fn idle(dir: &Path, time: Duration) -> Result<()> {
         );
     }
     Ok(())
+}
+
+/// How long this thread has used a processor. 0 where there is no `/proc`.
+fn cpu_time() -> Duration {
+    let text = std::fs::read_to_string("/proc/thread-self/schedstat").unwrap_or_default();
+    let nanos = text.split_whitespace().next().and_then(|n| n.parse().ok());
+    Duration::from_nanos(nanos.unwrap_or(0))
 }
 
 /// ID, name and context switches of every thread of this process. A thread that waits gives up

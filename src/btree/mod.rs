@@ -794,9 +794,10 @@ pub(crate) fn row_key_claim(
     Ok(result)
 }
 
-/// The index entries of the leaf that is responsible for `from`, sorted, and the first row ID after
-/// it. Only of rows from `from` until `end`. Versions that no snapshot can see are left out: vacuum
-/// would remove their entries, and their keys can be too large for the index.
+/// Pass the index entries of the leaf that is responsible for `from` to `add`, in no order, and
+/// return the first row ID after the leaf. Only of rows from `from` until `end`. Versions that no
+/// snapshot can see are left out: vacuum would remove their entries, and their keys can be too large
+/// for the index. If `add` returns `false`, this stops and returns `None`.
 pub(crate) fn leaf_index_entries(
     bp: &BufferPool,
     txn_mgr: &TxnManager,
@@ -804,14 +805,14 @@ pub(crate) fn leaf_index_entries(
     column_indices: &[usize],
     from: RowId,
     end: RowId,
-) -> Result<(Vec<Vec<u8>>, RowId)> {
+    mut add: impl FnMut(&[u8]) -> bool,
+) -> Result<Option<RowId>> {
     let _smo = table.smo_lock.read().unwrap();
     let schema = table.schema_snapshot();
     let (leaf_id, _) = descend_to_leaf(bp, table, from)?;
     let guard = bp.fetch_read(leaf_id)?;
     let leaf = PaxLeafRef::new(&guard)?;
     let dead = txn_mgr.classify_vacuum_slots(&leaf).dead_slots;
-    let mut entries = Vec::with_capacity(leaf.occupied_count());
     for slot in 0..leaf.slot_capacity() {
         let row_id = RowId(leaf.row_ids()[slot]);
         if !leaf.is_occupied(slot)
@@ -822,11 +823,11 @@ pub(crate) fn leaf_index_entries(
         }
         stop::check()?;
         let key = leaf.read_row(&schema, slot, Some(column_indices), &bp.overflow_store())?;
-        entries.push(encode_index_entry(&key, row_id, bp.page_size())?);
+        if !add(&encode_index_entry(&key, row_id, bp.page_size())?) {
+            return Ok(None);
+        }
     }
-    entries.sort_unstable();
-    entries.dedup();
-    Ok((entries, leaf.max_key()))
+    Ok(Some(leaf.max_key()))
 }
 
 /// Return `true` iff `row_id` currently has at least one occupied slot on its PAX leaf

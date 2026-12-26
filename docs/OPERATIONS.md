@@ -70,7 +70,7 @@ Embedded Rust applications inspect the full telemetry surface through [`Database
 | Subsystem | Signal(s) | How to read it |
 | --- | --- | --- |
 | **Buffer pool** (`BufferPoolStats`) | `resident_pages` / `capacity_pages`, `hits`, `misses`, `evictions` | Compare deltas across fixed intervals. Rising `misses` and `evictions` while `resident_pages == capacity_pages` indicates working-set thrashing. Sequential OLAP scans use the `BulkScan` reuse ring (`max(capacity_pages / 8, 2)` frames) to avoid evicting hot OLTP pages. |
-| **Writes to `data.pax`** (`DatabaseStats`) | `data_bytes_written` | Counts a page each time it is written. If it grows far faster than `size.data_bytes`, the same pages are evicted and written again and again, as when `CREATE INDEX` builds an index that is larger than the buffer pool. A larger `buffer_pool_pages` helps. |
+| **Writes to `data.pax`** (`DatabaseStats`) | `data_bytes_written` | Counts a page each time it is written. If it grows far faster than `size.data_bytes`, the same pages are evicted and written again and again, as when many rows with random keys are inserted one by one into a table whose index is larger than the buffer pool. A larger `buffer_pool_pages` helps. `CREATE INDEX` sorts its entries, so it writes only a few times the size of the index. |
 | **Buffer pool CoW** (`BufferPoolStats`) | `inplace_mutations`, `cow_clones`, `arrow_snapshots` | `inplace_mutations` are zero-copy writes on uniquely held frames; `cow_clones` occur when a writer mutates a frame currently pinned by an active Arrow scan snapshot. Compare the ratio `cow_clones / (inplace_mutations + cow_clones)` during HTAP overlap. |
 | **MVCC visibility** (`DatabaseStats`) | `visibility_fast_path_hits`, `visibility_slow_path_scans` | Fast-path hits take the $O(N/64)$ bitmap shortcut when all occupied slots have `xmin_committed_hint` set, `active_delete_cnt == 0`, and `max_commit_ts <= snapshot.read_ts`. Persistently high slow-path scans mean pages either have unhinted writes or unvacuumed `active_delete_cnt > 0`. |
 | **Hint sweeper** (`HintSweeperStats`) | `pages_hinted`, `slots_hinted`, `bg_pages_hinted`, `quiet_read_pages_hinted`, `vacuum_pages_hinted`, `skipped_busy_pages` | Rising `skipped_busy_pages` means pages are under active write contention or shared with Arrow snapshots (the sweeper skips them rather than forcing a CoW clone). |
@@ -186,8 +186,23 @@ disk stalls, commits wait for as long as it does.
 
 **While an index is built.** `CREATE INDEX` lets commits go on. Until it ends, checkpoints write the
 changed pages but do not truncate `wal.log`, which also holds every entry of the new index. So plan
-disk space for it: an index on one `BIGINT` column added about 190 bytes per row, or 182 MiB for
-1,000,000 rows. Longer keys need more, and so do the commits that go on meanwhile.
+disk space for it: an index on one `BIGINT` column added 144 to 184 bytes per row, or 137 MiB for
+1,000,000 rows and 1.7 GiB for 10,000,000. Longer keys need more, and so do the commits that go on
+meanwhile.
+
+The build sorts its entries in portions and uses up to 64 MiB of memory for them, in addition to the
+buffer pool. A larger index needs more portions, and each goes through the whole index. With random
+keys, 10,000,000 rows and the default buffer pool, 1.2 GiB were written to `data.pax` in about 36 s.
+
+Commits that wait for `wal.log` compete with these writes. On the test computer, the longest of the 50
+commits per second waited for 0.3 to 0.5 s during this build, and 5 to 9 of 1,700 for more than
+0.1 s. The first checkpoint after it syncs `data.pax` in one go. That took 0.8 to 0.9 s, and one commit
+waited for 0.6 s. With 1,000,000 rows, no commit waited for more than 60 ms. A slower or busier disk
+makes all of this longer, so create large indexes while the application is idle if it cannot wait.
+
+**If a build is cancelled,** it ends within a few milliseconds. The pages of a large index are then
+still in use and `wal.log` is not truncated, until the next `CHECKPOINT` or `CREATE INDEX` gives them
+back.
 
 ### Explicit hint sweeping
 

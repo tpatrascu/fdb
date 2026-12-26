@@ -10,9 +10,12 @@ use crate::db::index_build::BuildStep::{self, *};
 use crate::index::index_lookup_prefix;
 use crate::{CancelToken, SqlResult, SqlSession};
 
+/// Memory for the entries of a leaf or a few, so that small tables need several portions.
+const SMALL: usize = 8 << 10;
+
 type Step<'a> = &'a mut (dyn FnMut(BuildStep) + Send);
 
-/// Create an index and call `step` at every step.
+/// Create an index and call `step` at every step. Has only [`SMALL`] memory if nothing else was set.
 fn build(
     db: &Database,
     name: &str,
@@ -22,6 +25,7 @@ fn build(
     step: Step<'_>,
 ) -> Result<IndexId> {
     let _hook = hook(db, step);
+    (db.test_index_build_memory.lock().unwrap()).get_or_insert(SMALL);
     db.create_index(name, table, columns.to_vec(), unique)
 }
 
@@ -55,6 +59,11 @@ fn check_entries(db: &Database, table: TableId, index: IndexId) {
     for _ in 0..2 {
         while !db.vacuum_step(table, 100).unwrap().done {}
     }
+    check_exact_entries(db, table, index);
+}
+
+/// Check that an index has exactly the entries of the rows. No transaction may be open.
+fn check_exact_entries(db: &Database, table: TableId, index: IndexId) {
     let handle = db.get_index_handle(index).unwrap();
     let mut expected: Vec<_> = (read(db, table).into_iter())
         .map(|(id, (k, v))| {
@@ -64,12 +73,18 @@ fn check_entries(db: &Database, table: TableId, index: IndexId) {
         })
         .collect();
     expected.sort();
+    let found = entries(db, index);
+    assert!(found == expected, "{} != {}", found.len(), expected.len());
+}
+
+fn entries(db: &Database, index: IndexId) -> Vec<Vec<u8>> {
+    let handle = db.get_index_handle(index).unwrap();
     let mut found = Vec::new();
     let mut cursor = IndexRangeCursor::new(&[]);
     while let Some(entries) = cursor.next_keys(&db.bp, &handle, None, 256).unwrap() {
         found.extend(entries);
     }
-    assert!(found == expected, "{} != {}", found.len(), expected.len());
+    found
 }
 
 fn duplicates(rows: &Rows) -> usize {
@@ -94,6 +109,8 @@ fn an_index_built_under_random_writes_equals_one_built_alone() {
         let mut rng = Rng(seed);
         let fx = Fixture::new(&format!("index_random_{seed}"));
         let (db, t) = (&fx.db, fx.table("t"));
+        // A portion for each leaf, for a few leaves, or for all.
+        *db.test_index_build_memory.lock().unwrap() = Some([1, SMALL, 1 << 20][seed as usize % 3]);
         // Now and then a key is written twice.
         let keys = if unique { 60_000 } else { 200 };
         let mut txns: Vec<OwnedTransaction> = Vec::new();
@@ -234,6 +251,16 @@ fn no_order_of_two_writers_and_the_build_lets_a_key_in_twice() {
             scope.spawn(move || {
                 let fx = Fixture::new(&format!("index_orders_{worker}"));
                 let (db, t) = (&fx.db, fx.table("t"));
+                // Rows in leaves of their own before those that the writers change.
+                let mut others = HashSet::new();
+                *db.test_index_build_memory.lock().unwrap() = Some(1);
+                let mut txn = db.begin_txn();
+                for k in 1_000..1_060 {
+                    let id = txn.insert(t, row(k, "v".repeat(200))).unwrap();
+                    others.insert(id.0);
+                }
+                txn.commit().unwrap();
+                let mut portions = 0;
                 while let Some(first) = plans.get(next.fetch_add(1, AtomicOrdering::Relaxed)) {
                     for second in plans {
                         // Who is first matters only if both do something at the same step.
@@ -292,6 +319,7 @@ fn no_order_of_two_writers_and_the_build_lets_a_key_in_twice() {
                                 act(Now::End(txn));
                             }
                             Unregistered => at_failure = Some(duplicates(&read(db, t))),
+                            Sorted => portions += 1,
                             step => {
                                 if let Some(at) = STEPS.iter().position(|s| *s == step) {
                                     act(Now::Step(at + 1));
@@ -325,11 +353,12 @@ fn no_order_of_two_writers_and_the_build_lets_a_key_in_twice() {
                             Err(e) => panic!("{context}: {e}"),
                         }
                         let mut txn = db.begin_txn();
-                        for id in rows.into_keys() {
+                        for id in rows.into_keys().filter(|id| !others.contains(id)) {
                             txn.delete(t, RowId(id)).unwrap();
                         }
                         txn.commit().unwrap();
                         while !db.vacuum_step(t, 100).unwrap().done {}
+                        assert!(std::mem::take(&mut portions) > 1);
                     }
                     db.checkpoint().unwrap();
                 }
@@ -474,6 +503,7 @@ fn a_build_that_is_cancelled_at_any_step_leaves_no_trace() {
         sql.set_cancel_token(Some(token.clone()));
         let mut steps = 0;
         let mut cancelled_at = None;
+        *db.test_index_build_memory.lock().unwrap() = Some(SMALL);
         // It waits for this one in the end.
         let mut writer = db.begin_owned_txn();
         writer.insert(t, row(5, "x")).unwrap();
@@ -509,9 +539,19 @@ fn a_build_that_is_cancelled_at_any_step_leaves_no_trace() {
     }
     let waiting = |step: &BuildStep| matches!(step, Waiting(_));
     assert!(cancelled.iter().any(waiting), "{cancelled:?}");
-    for step in [Registered, LeafRead, BatchFilled, Filled, Enforced, Checked] {
+    for step in [
+        Registered,
+        LeafRead,
+        Sorted,
+        BatchFilled,
+        Filled,
+        Enforced,
+        Checked,
+    ] {
         assert!(cancelled.contains(&step), "{step:?}");
     }
+    let portions = cancelled.iter().filter(|step| **step == Sorted).count();
+    assert!(portions > 2, "{portions}");
     check_entries(db, t, db.index_by_name("new").unwrap().index_id);
     drop(sql);
     fx.close();
@@ -813,5 +853,178 @@ fn a_build_does_not_wait_for_the_seed_of_a_view() {
     assert_eq!(snapshot_weight_total(&view.snapshot_output().unwrap()), 300);
     drop(view);
     check_entries(db, t, db.index_by_name("new").unwrap().index_id);
+    fx.close();
+}
+
+/// Rows are deleted and changed after a portion was read, and `VACUUM` removes the old versions and
+/// their entries. The build then adds entries without a row.
+#[test]
+fn the_next_vacuum_removes_entries_whose_rows_went_away_while_they_were_sorted() {
+    for (memory, unique) in [
+        (SMALL, false),
+        (SMALL, true),
+        (1 << 20, false),
+        (1 << 20, true),
+    ] {
+        let fx = Fixture::new("index_vacuum");
+        let (db, t) = (&fx.db, fx.table("t"));
+        let mut rows = Rows::new();
+        fx.insert(t, &mut rows, 1_000, 60);
+        *db.test_index_build_memory.lock().unwrap() = Some(memory);
+        let mut portions = 0;
+        let index = build(db, "new", t, &[0], unique, &mut |step| {
+            if step != Sorted {
+                return;
+            }
+            portions += 1;
+            if portions > 2 {
+                return;
+            }
+            // The key of every fifth row moves to another one, which a unique index must allow.
+            fx.delete(t, &mut rows, |id| id % 5 == portions);
+            let mut txn = db.begin_txn();
+            for (&id, (k, _)) in rows.iter_mut().filter(|(id, _)| *id % 5 == portions + 2) {
+                *k += 10_000 * portions as i64;
+                txn.update(t, RowId(id), &[(0, Value::Int64(*k))]).unwrap();
+            }
+            for id in 0..20 {
+                let k = (id * 5 + portions - 1) as i64;
+                let id = txn.insert(t, row(k, "again")).unwrap();
+                rows.insert(id.0, (k, "again".into()));
+            }
+            txn.commit().unwrap();
+            db.vacuum(t).unwrap();
+        })
+        .unwrap();
+        assert_eq!(portions > 2, memory == SMALL, "{portions}");
+        assert_eq!(read(db, t), rows);
+        let found = entries(db, index).len();
+        assert!(found > rows.len(), "{found} entries, {} rows", rows.len());
+        // Queries find no row twice and none that is gone.
+        db.drop_index("t_k").unwrap();
+        let mut sql = SqlSession::new(Arc::clone(db));
+        let mut by_key = BTreeMap::<i64, usize>::new();
+        for (k, _) in rows.values() {
+            *by_key.entry(*k).or_default() += 1;
+        }
+        for k in 0..1_000 {
+            let result = sql.execute(&format!("SELECT v FROM t WHERE k = {k}"));
+            let SqlResult::Query { rows: found, .. } = result.unwrap() else {
+                panic!("not a query");
+            };
+            assert_eq!(found.len(), by_key.get(&k).copied().unwrap_or(0), "{k}");
+        }
+        drop(sql);
+        db.vacuum(t).unwrap();
+        check_exact_entries(db, t, index);
+        assert_eq!(check_pages(db).1, 0);
+        fx.close();
+    }
+}
+
+/// The entries of a leaf often do not fit in the rest of a portion, and then it is read twice.
+#[test]
+fn long_keys_need_several_portions() {
+    let fx = Fixture::new("index_long_keys");
+    let (db, t) = (&fx.db, fx.table("t"));
+    let mut rows = Rows::new();
+    let mut rng = Rng(7);
+    let mut txn = db.begin_txn();
+    for k in 0..400 {
+        let v = format!(
+            "{:x}{}",
+            rng.below(1 << 40),
+            "v".repeat(rng.below(1_900) as usize)
+        );
+        let id = txn.insert(t, row(k, &v)).unwrap();
+        rows.insert(id.0, (k, v));
+    }
+    txn.commit().unwrap();
+    *db.test_index_build_memory.lock().unwrap() = Some(100 << 10);
+    let (mut leaves, mut portions) = (0, 0);
+    let index = build(db, "new", t, &[1], true, &mut |step| match step {
+        LeafRead => leaves += 1,
+        Sorted => portions += 1,
+        _ => {}
+    })
+    .unwrap();
+    assert!(
+        portions > 3 && leaves > portions,
+        "{leaves} leaves, {portions} portions"
+    );
+    check_exact_entries(db, t, index);
+    fx.close();
+}
+
+/// Freeing many pages takes a while, so the next checkpoint or build does it, or recovery.
+#[test]
+fn a_large_build_that_was_cancelled_gives_back_its_pages_later() {
+    let fx = Fixture::new("index_cancel_large");
+    let (db, t) = (&fx.db, fx.table("t"));
+    let mut rows = Rows::new();
+    fx.insert(t, &mut rows, 1_500, 1_900);
+    db.checkpoint().unwrap();
+    let mut sql = SqlSession::new(Arc::clone(db));
+    let copy = fx.dir.with_extension("crash");
+    let recovers = || {
+        db.wal.flush_sync().unwrap();
+        crash_copy(&fx.dir, &copy);
+        let crashed = Database::open(&copy, config(false)).unwrap();
+        assert_eq!(read(&crashed, t), rows);
+        assert_eq!(check_pages(&crashed).1, 0, "lost pages");
+        drop(crashed);
+        std::fs::remove_dir_all(&copy).unwrap();
+    };
+    let mut cancel_at = |sql_text: &str, at: BuildStep| {
+        let token = CancelToken::new();
+        sql.set_cancel_token(Some(token.clone()));
+        let mut freed = 0;
+        let mut step = |step| {
+            freed += usize::from(step == BatchFreed);
+            if step == at {
+                token.cancel();
+            }
+        };
+        let result = {
+            let _hook = hook(db, &mut step);
+            sql.execute(sql_text)
+        };
+        sql.set_cancel_token(None);
+        assert!(matches!(result, Err(Error::Cancelled)), "{result:?}");
+        freed
+    };
+    let left = || {
+        let catalog = db.catalog.read().unwrap();
+        assert!(catalog.building.is_empty());
+        let builds = db.abandoned_index_builds.lock().unwrap().len();
+        assert_eq!(catalog.unfinished_index_builds, builds);
+        builds
+    };
+
+    let create = "CREATE INDEX new ON t (v)";
+    assert_eq!(cancel_at(create, Filled), 0);
+    let lost = check_pages(db).1;
+    assert!(left() == 1 && lost > 256, "{lost}");
+    recovers();
+    // The next build is cancelled while it frees the pages of the first one, and so is a checkpoint.
+    assert_eq!(cancel_at(create, BatchFreed), 1);
+    assert_eq!(cancel_at("CHECKPOINT", BatchFreed), 1);
+    assert_eq!((left(), check_pages(db).1), (1, lost - 128));
+    recovers();
+    // Every build uses the pages of the one before.
+    let pages = db.disk.alloc_state().0;
+    for _ in 0..3 {
+        assert!(cancel_at(create, Filled) > 1);
+        assert_eq!(left(), 1);
+    }
+    assert!(db.disk.alloc_state().0 < pages + 20, "pages are not reused");
+    db.checkpoint().unwrap();
+    no_trace(db, "new");
+    let log = std::fs::metadata(fx.dir.join("wal.log")).unwrap().len();
+    assert!(log < 100_000, "{log}");
+    recovers();
+    let index = db.create_index("new", t, vec![1], false).unwrap();
+    check_entries(db, t, index);
+    drop(sql);
     fx.close();
 }

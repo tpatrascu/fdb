@@ -100,7 +100,7 @@ Example output from `SHOW INDEXES` on the schema above:
 - **`CREATE INDEX` lets others go on:** Transactions can stay open and commit while `Database::create_index` runs. It takes `checkpoint_gate.write()` only for a moment, at most four times: to register the index, to let writers check a unique index, and to publish it or take it back. See [how an index is built](#14-how-an-index-is-built).
 - **Refused meanwhile:** `DROP TABLE`, `ALTER TABLE`, and a second index with the same name fail with `Error::IndexBeingBuilt`. `TRUNCATE` deletes the rows one by one, as if a view read the table. `DROP INDEX` does not find the new index yet.
 - **`DROP INDEX` needs a quiesced database:** `Database::drop_index` acquires `checkpoint_gate.write()`, `commit_ddl_gate.write()`, and `catalog_persist_lock`, and fails with `Error::TransactionsActive` if `txn_mgr.has_active_txns()` is true ([`src/db/catalog.rs`](../src/db/catalog.rs)).
-- **If `CREATE INDEX` fails:** Two rows with the same non-NULL key (`Error::UniqueViolation`), a key above the size limit (`Error::IndexKeyTooLarge`), or a cancel end the build. The index is taken from the writers, all its pages go back to the free list, and the stored catalog never contains it. Columns that were added later count with their default in rows that do not store them yet.
+- **If `CREATE INDEX` fails:** Two rows with the same non-NULL key (`Error::UniqueViolation`), a key above the size limit (`Error::IndexKeyTooLarge`), or a cancel end the build. The index is taken from the writers, all its pages go back to the free list ([for a large index that was cancelled, a little later](#14-how-an-index-is-built)), and the stored catalog never contains it. Columns that were added later count with their default in rows that do not store them yet.
 - **Prepared statement invalidation:** Every `PreparedStatement` records `(IndexId, TableId)` stamps for indexes referenced by `IndexScan`, `IndexNestedLoopJoin`, and `ON CONFLICT` ([`src/sql/statement_plan.rs`](../src/sql/statement_plan.rs), [`src/sql/executor.rs`](../src/sql/executor.rs)). Dropping a referenced index causes `execute_prepared` to return `Error::StatementInvalidated` rather than reading stale metadata.
 
 ### 1.4 How an index is built
@@ -108,15 +108,17 @@ Example output from `SHOW INDEXES` on the schema above:
 `Database::create_index` ([`src/db/index_build.rs`](../src/db/index_build.rs)) works in steps:
 
 1. **Register.** Reserve the `IndexId`, log `IndexBuildBegin`, and add the index to `CatalogState::building`. From now on, writers and `VACUUM` maintain it. The planner, `SHOW INDEXES`, and the stored catalog do not know it.
-2. **Fill.** Read the table leaf by leaf and add an entry for every row version that a snapshot can see, also for those of open transactions. This takes `checkpoint_gate.read()` for at most 256 entries at a time.
+2. **Fill.** Read the table leaf by leaf and collect an entry for every row version that a snapshot can see, also for those of open transactions. When the entries need 64 MiB of memory, sort them, add them in their order, and go on with the next portion. Adding takes `checkpoint_gate.read()` for at most 256 entries at a time, and reading and sorting do not take it.
 3. **Check, only for a unique index.** Writers begin to check the index. Then go through it once and look for two rows with the same key. Where that depends on a transaction that wrote before writers began to check, wait for it to end, without a lock. Other open transactions do not matter.
 4. **Publish.** Log the catalog with the index and install it.
 
-After an error or a cancel, the index is first taken from the writers, and then its pages are freed.
+After an error or a cancel, the index is first taken from the writers, and then its pages are freed. If it was cancelled and has more than 256 leaves, the statement ends first, and the next `CHECKPOINT` or `CREATE INDEX` frees the pages. Until then, `wal.log` is not truncated. After a crash or a reopen, recovery frees them.
 
 - **Do not call `create_index(.., unique = true)` on the thread that has to end an open transaction** which wrote to the table. If it has written a duplicate, the build waits for it forever, or until it is cancelled.
 - **Writers can fail because of an unfinished index:** with `IndexKeyTooLarge` from the start, and with `UniqueViolation` or `WriteConflict` from step 3 on.
 - **Older transactions:** a transaction that began before a unique index was published can still see two rows with the same key. For it, the planner treats the index as not unique. A prepared statement that relies on the index fails with `StatementInvalidated` in such a transaction.
+- **Why entries are sorted:** the keys of neighbouring rows usually lie anywhere in the index. Without sorting, nearly every entry belongs to another page, and once the index is larger than the buffer pool, its pages are written again and again. Each portion goes through the whole index once, so what is written still grows faster than the table.
+- **Entries without a row:** rows can be deleted and vacuumed after they were read and before their entries are added. Queries check every row that an index finds, and the next `VACUUM` removes these entries.
 - **The log grows during a build:** a checkpoint still writes the changed pages, but it does not truncate `wal.log`. Only the log knows the pages of the unfinished index.
 
 ### 1.5 Rust API

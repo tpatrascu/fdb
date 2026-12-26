@@ -6,7 +6,11 @@
 //! 2. **Fill.** Add an entry for every row version that a snapshot can see. Entries have no version,
 //!    and adding one twice does nothing, so it does not matter who comes first. An entry may
 //!    belong to a version that was removed after it was read. Readers check every row that an index
-//!    finds, and `VACUUM` removes the entry.
+//!    finds, and the next `VACUUM` removes the entry.
+//!
+//!    Entries are collected, sorted and added in portions of [`PORTION_BYTES`]. Otherwise nearly
+//!    every one belongs to another page than the one before, and once the index is larger than the
+//!    buffer pool, each page is written again and again.
 //! 3. **Check,** if the index is unique. Under `checkpoint_gate` again, writers begin to check it,
 //!    which only makes sense once it is complete. Then look for two rows that got the same key
 //!    before that.
@@ -19,16 +23,24 @@
 //! **The log keeps all records of an unfinished index,** see
 //! [`CatalogState::unfinished_index_builds`]: they are how recovery finds its pages.
 
+use super::index_entries::IndexEntries;
 use super::*;
 use crate::btree::{leaf_index_entries, row_key_claim};
 use crate::index::key::encoded_key_has_null;
 use crate::mvcc::txn::KeyClaim;
+use crate::page::index_page::IndexInternalRef;
 
 /// How many entries are added at a time. Whoever waits for `checkpoint_gate` to write keeps out all
 /// commits, so this must be over quickly.
 const FILL_BATCH: usize = 256;
+/// Memory for the entries that are sorted together. Every portion goes through the whole index, so
+/// with half as much, twice as much is written to `data.pax`.
+const PORTION_BYTES: usize = 64 << 20;
 /// How many pages of an abandoned index are freed at a time.
 const FREE_BATCH: usize = 64;
+/// How many leaves an index has at most whose pages are freed before a cancelled statement ends.
+/// That takes a few milliseconds.
+const FREE_AT_ONCE: usize = 256;
 /// How long to wait before looking again whether a transaction has ended.
 const WAIT: Range<Duration> = Duration::from_micros(50)..Duration::from_millis(5);
 
@@ -39,6 +51,8 @@ pub(super) enum BuildStep {
     Registered,
     /// The rows of a leaf were read, and their entries are not in the index yet.
     LeafRead,
+    /// A portion is in order, and none of it is in the index yet.
+    Sorted,
     BatchFilled,
     Filled,
     /// Writers check the index.
@@ -50,12 +64,24 @@ pub(super) enum BuildStep {
     Checked,
     /// After an error. No writer knows the index anymore, and its pages are still allocated.
     Unregistered,
+    /// Some of its pages were given back.
+    BatchFreed,
 }
 
 #[cfg(test)]
 pub(super) type BuildHook = Arc<dyn Fn(BuildStep) + Send + Sync>;
 
-/// An index that is being built. Dropping it before [`Self::publish`] gives back all pages.
+/// An index that no writer knows anymore, and whose pages were not all given back yet. As long as
+/// there is one, [`CatalogState::unfinished_index_builds`] counts it, so after a crash or a reopen,
+/// recovery frees the pages.
+pub(super) struct AbandonedBuild {
+    index: Arc<IndexHandle>,
+    /// What is left, once the pages were looked up, and the end of the log at that time.
+    pages: Option<(Vec<PageId>, Lsn)>,
+}
+
+/// An index that is being built. Dropping it before [`Self::publish`] gives back all pages. If the
+/// statement was cancelled and the index is large, the next checkpoint or build does that.
 struct IndexBuild<'a> {
     db: &'a Database,
     table: Arc<TableHandle>,
@@ -84,6 +110,8 @@ impl Database {
         column_indices: Vec<usize>,
         unique: bool,
     ) -> Result<IndexId> {
+        // Otherwise builds that are cancelled again and again would take more and more pages.
+        self.free_abandoned_index_builds()?;
         let build = IndexBuild::register(self, name.into(), table_id, column_indices, unique)?;
         build.fill()?;
         if unique {
@@ -111,6 +139,49 @@ impl Database {
             }),
             None => Ok(()),
         }
+    }
+
+    /// Give back the pages of builds that were cancelled. If this is cancelled too, the next call
+    /// goes on.
+    pub(super) fn free_abandoned_index_builds(&self) -> Result<()> {
+        loop {
+            let next = self.abandoned_index_builds.lock().unwrap().pop();
+            let Some(mut build) = next else {
+                return Ok(());
+            };
+            if let Err(Error::Cancelled) = self.free_abandoned(&mut build) {
+                self.abandoned_index_builds.lock().unwrap().push(build);
+                return Err(Error::Cancelled);
+            }
+        }
+    }
+
+    /// Give back the pages of an index, or go on with that. After any error but
+    /// [`Error::Cancelled`], some may be free and others not. Then checkpoints keep the log until the
+    /// database is opened again, and recovery frees them.
+    fn free_abandoned(&self, build: &mut AbandonedBuild) -> Result<()> {
+        let (pages, lsn) = match &mut build.pages {
+            Some(pages) => pages,
+            None => {
+                let pages = collect_index_pages(&self.bp, &build.index)?;
+                // Nothing changes these pages anymore, so this is after all their records.
+                build.pages.insert((pages, self.wal.current_lsn()))
+            }
+        };
+        self.sync_backlog()?;
+        while !pages.is_empty() {
+            stop::check()?;
+            let left = pages.len().saturating_sub(FREE_BATCH);
+            {
+                let _checkpoint = self.checkpoint_gate.read().unwrap();
+                self.bp.free_pages(&pages[left..], *lsn)?;
+            }
+            pages.truncate(left);
+            #[cfg(test)]
+            self.index_build_step(BuildStep::BatchFreed);
+        }
+        self.catalog.write().unwrap().unfinished_index_builds -= 1;
+        Ok(())
     }
 
     /// Sync the log without a lock if much of it is not on disk yet. Otherwise the next one who has
@@ -211,34 +282,77 @@ impl<'a> IndexBuild<'a> {
     /// Leaves split and are freed meanwhile, so this remembers a row ID and no page. The table
     /// itself stays: nobody can drop or truncate it.
     fn fill(&self) -> Result<()> {
-        let db = self.db;
+        let memory = PORTION_BYTES;
+        #[cfg(test)]
+        let memory = (*self.db.test_index_build_memory.lock().unwrap()).unwrap_or(memory);
+        let mut entries = IndexEntries::new(memory);
         let mut next = RowId(0);
         while next < self.end {
-            stop::check()?;
-            let columns = &self.index.def.column_indices;
-            let (entries, after) =
-                leaf_index_entries(&db.bp, &db.txn_mgr, &self.table, columns, next, self.end)?;
+            next = self.read_portion(&mut entries, next)?;
+            entries.sort()?;
             #[cfg(test)]
-            db.index_build_step(BuildStep::LeafRead);
-            for batch in entries.chunks(FILL_BATCH) {
-                db.sync_backlog()?;
-                let bytes = batch.iter().map(|entry| entry.len() as u64 + RECORD_BYTES);
-                let _room = db.bp.admit(0, 0, bytes.sum())?;
-                {
-                    // Like every change of a page. A checkpoint must not miss one.
-                    let _checkpoint = db.checkpoint_gate.read().unwrap();
-                    for entry in batch {
-                        stop::check()?;
-                        index_insert(&db.bp, &self.index, entry)?;
-                    }
-                }
-                #[cfg(test)]
-                db.index_build_step(BuildStep::BatchFilled);
-            }
-            next = after;
+            self.db.index_build_step(BuildStep::Sorted);
+            self.add_portion(&entries)?;
+            entries.clear();
         }
         #[cfg(test)]
-        db.index_build_step(BuildStep::Filled);
+        self.db.index_build_step(BuildStep::Filled);
+        Ok(())
+    }
+
+    /// Collect the entries of whole leaves from the row `next` on, until `entries` is full. Returns
+    /// the first row ID after them.
+    fn read_portion(&self, entries: &mut IndexEntries, mut next: RowId) -> Result<RowId> {
+        let db = self.db;
+        while next < self.end {
+            stop::check()?;
+            let before = entries.len();
+            let after = leaf_index_entries(
+                &db.bp,
+                &db.txn_mgr,
+                &self.table,
+                &self.index.def.column_indices,
+                next,
+                self.end,
+                // A leaf has at most a few thousand rows, and its entries always fit in the usual
+                // memory. Only tests have less.
+                |entry| entries.push(entry, before == 0),
+            )?;
+            let Some(after) = after else {
+                // The next portion reads this leaf again.
+                entries.truncate(before);
+                break;
+            };
+            next = after;
+            #[cfg(test)]
+            db.index_build_step(BuildStep::LeafRead);
+        }
+        Ok(next)
+    }
+
+    fn add_portion(&self, entries: &IndexEntries) -> Result<()> {
+        let db = self.db;
+        for batch in entries.batches(FILL_BATCH) {
+            db.sync_backlog()?;
+            let bytes = batch.clone().map(|entry| entry.len() as u64 + RECORD_BYTES);
+            let _room = db.bp.admit(0, 0, bytes.sum())?;
+            {
+                // Like every change of a page. A checkpoint must not miss one.
+                let _checkpoint = db.checkpoint_gate.read().unwrap();
+                let mut last: &[u8] = &[];
+                for entry in batch {
+                    // Versions of a row often have the same key.
+                    if entry == last {
+                        continue;
+                    }
+                    stop::check()?;
+                    index_insert(&db.bp, &self.index, entry)?;
+                    last = entry;
+                }
+            }
+            #[cfg(test)]
+            db.index_build_step(BuildStep::BatchFilled);
+        }
         Ok(())
     }
 
@@ -387,18 +501,13 @@ impl<'a> IndexBuild<'a> {
         Ok(index_id)
     }
 
-    /// Give back the pages of an index that no writer knows anymore.
-    fn free_pages(&self) -> Result<()> {
-        let db = self.db;
-        let pages = collect_index_pages(&db.bp, &self.index)?;
-        // Nothing changes these pages anymore, so this is after all their records.
-        let lsn = db.wal.current_lsn();
-        db.sync_backlog()?;
-        for batch in pages.chunks(FREE_BATCH) {
-            let _checkpoint = db.checkpoint_gate.read().unwrap();
-            db.bp.free_pages(batch, lsn)?;
-        }
-        Ok(())
+    /// Whether the index has at most [`FREE_AT_ONCE`] leaves.
+    fn is_small(&self) -> Result<bool> {
+        let guard = self.db.bp.fetch_read(self.index.root_page())?;
+        let Ok(root) = IndexInternalRef::new(&guard) else {
+            return Ok(true);
+        };
+        Ok(root.level() == 1 && root.entry_count() < FREE_AT_ONCE)
     }
 }
 
@@ -407,6 +516,7 @@ impl Drop for IndexBuild<'_> {
         if self.published {
             return;
         }
+        let cancelled = stop::check().is_err();
         let _shield = stop::shield();
         let db = self.db;
         {
@@ -417,10 +527,15 @@ impl Drop for IndexBuild<'_> {
         }
         #[cfg(test)]
         db.index_build_step(BuildStep::Unregistered);
-        // If this fails, checkpoints keep the log until the database is opened again. Then recovery
-        // frees the pages.
-        if self.free_pages().is_ok() {
-            db.catalog.write().unwrap().unfinished_index_builds -= 1;
+        let mut build = AbandonedBuild {
+            index: Arc::clone(&self.index),
+            pages: None,
+        };
+        // Whoever cancels does not want to wait. After another error, the pages may be needed.
+        if cancelled && !self.is_small().unwrap_or(false) {
+            db.abandoned_index_builds.lock().unwrap().push(build);
+        } else {
+            let _ = db.free_abandoned(&mut build);
         }
     }
 }

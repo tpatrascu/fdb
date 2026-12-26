@@ -386,9 +386,14 @@ pub struct Database {
     /// window lives in this module's `tests` submodule, and compiled out of release builds.
     #[cfg(test)]
     test_vacuum_prune_hook: Mutex<Option<VacuumPruneHook>>,
+    /// Indexes whose pages have to be given back, see [`index_build`].
+    abandoned_index_builds: Mutex<Vec<index_build::AbandonedBuild>>,
     /// Runs at every step of `CREATE INDEX`.
     #[cfg(test)]
     test_index_build_hook: Mutex<Option<index_build::BuildHook>>,
+    /// The memory for the entries of a build, if it is not the usual one.
+    #[cfg(test)]
+    test_index_build_memory: Mutex<Option<usize>>,
     #[cfg(test)]
     test_apply_views_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     /// One-shot test hook handed to the next async materialized view created, which its worker
@@ -929,8 +934,11 @@ impl Database {
             last_recovery: recovery_opt,
             #[cfg(test)]
             test_vacuum_prune_hook: Mutex::new(None),
+            abandoned_index_builds: Mutex::default(),
             #[cfg(test)]
             test_index_build_hook: Mutex::new(None),
+            #[cfg(test)]
+            test_index_build_memory: Mutex::new(None),
             #[cfg(test)]
             test_apply_views_hook: Mutex::new(None),
             #[cfg(test)]
@@ -1403,6 +1411,7 @@ pub(crate) use txn::{IndexBatchBudget, OwnedIndexScan};
 pub use txn::{OwnedTransaction, Transaction};
 mod checkpoint;
 mod index_build;
+mod index_entries;
 pub(crate) use checkpoint::VacuumPosition;
 pub use checkpoint::VacuumStep;
 mod subscriptions;

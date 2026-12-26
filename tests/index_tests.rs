@@ -1020,9 +1020,10 @@ fn catalog_full_create_table_with_indexes_publishes_nothing() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// Specification FI-18 limits what `CREATE INDEX` may write, so this has to be measurable.
+/// Specification FI-18: entries are added in their order, so the pages of an index that does not fit
+/// into the pool are not written again and again.
 #[test]
-fn stats_count_every_write_of_a_page_of_the_data_file() {
+fn building_a_large_index_writes_its_pages_about_once_and_stats_count_every_write() {
     const ROWS: i64 = 20_000;
     let dir = temp_dir("bytes_written");
     let mut cfg = DbConfig {
@@ -1053,8 +1054,23 @@ fn stats_count_every_write_of_a_page_of_the_data_file() {
     let written = db.stats().data_bytes_written - before;
     let grown = size() - size_before;
     assert_eq!(written % 8192, 0);
-    // The index does not fit into the pool, so its pages are written again and again.
-    assert!(written > 2 * grown, "{written} written for {grown}");
+    assert!(grown > 3 * 16 * 8192, "{grown} fits into the pool");
+    assert!(
+        (grown..2 * grown).contains(&written),
+        "{written} written for {grown}"
+    );
+
+    // A page counts each time.
+    let (size_before, before) = (size(), db.stats().data_bytes_written);
+    for k in 0..10 {
+        let mut txn = db.begin_txn();
+        txn.update(t, RowId(1), &[(0, Value::Int64(-k))]).unwrap();
+        txn.commit().unwrap();
+        db.checkpoint().unwrap();
+    }
+    let again = db.stats().data_bytes_written - before;
+    let grown = size() - size_before;
+    assert!(again >= 10 * 8192 && grown < 10 * 8192, "{again}, {grown}");
 
     // Only what this open writes counts, and nothing has changed since the checkpoint.
     drop(db);

@@ -261,7 +261,8 @@ impl Poller {
 ///
 /// The sort of the standard library cannot be stopped, so if somebody can stop this thread, it only
 /// gets inputs that are quick to sort.
-pub(crate) fn sort<T: Copy>(
+#[doc(hidden)]
+pub fn sort<T: Copy>(
     items: &mut Vec<T>,
     bytes: usize,
     mut cmp: impl FnMut(&T, &T) -> Ordering,

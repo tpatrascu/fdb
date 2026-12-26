@@ -1,6 +1,6 @@
 # Improvements for FRT, part 3: large indexes
 
-**Status:** proposed on 2026-12-25, not implemented. The number continues those of [part 2](frt_improvements_2.md).
+**Status:** FI-18 is implemented since 2026-12-26 ([results and differences](../plans/frt_improvements_results.md#19-fi-18--create-index-adds-its-entries-in-order)). The text describes the state before that. The number continues those of [part 2](frt_improvements_2.md).
 **Based on:** commit `e2eed3d`, its code and documentation, measurements and a trial patch ([appendix A](#appendix-a-measurements)).
 
 The [store of FRT](../../frt/specs/frt_store.md) creates indexes that apps ask for while other apps write. With a large table, single writes then waited for seconds, and some ran into their time limit of 0.5 s. The [cause](../../frt/plans/store_s1_results.md#7--creating-a-large-index) can only be removed in fdb.
