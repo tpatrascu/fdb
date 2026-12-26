@@ -2368,10 +2368,10 @@ fn create_permanent_table(
 /// after the schema it was planned against is gone.
 #[derive(Debug, Clone, Default)]
 pub struct PreparedStamps {
-    /// The user and the version of the rights.
+    /// The user that the statement was prepared for.
     pub(crate) rights: Option<RightsStamp>,
     /// See [`PreparedStatement::creators`](crate::sql::statement_plan::PreparedStatement).
-    pub(crate) creators: Option<u64>,
+    pub(crate) creators: Vec<RightsStamp>,
     schema: Vec<(TableId, u32)>,
     views: Vec<(String, u64)>,
     ordinary: Vec<(String, ViewId)>,
@@ -2389,7 +2389,7 @@ impl PreparedStamps {
     ) -> Self {
         Self {
             rights: None,
-            creators: None,
+            creators: Vec::new(),
             schema,
             views,
             ordinary,
@@ -2406,8 +2406,8 @@ impl PreparedStamps {
 
 impl PreparedStamps {
     fn validate_rights(&self, db: &Database) -> Result<()> {
-        let version = self.rights.map(|stamp| stamp.version).or(self.creators);
-        if version.is_some_and(|version| version != db.rights().version()) {
+        let stamps = self.rights.iter().chain(&self.creators);
+        if !db.rights().are_unchanged(stamps) {
             return Err(Error::RightsChanged("the stream".into()));
         }
         Ok(())

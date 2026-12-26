@@ -4,11 +4,12 @@
 //! bound at every use. A materialized view holds rows that were computed with these rights, so
 //! its catalog entry says which they were. If they change, the view is dropped.
 
+use std::cell::RefCell;
 use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use super::{Access, Action, Caller, Right, Rights, WriteAccess};
+use super::{Access, Action, Caller, Right, Rights, RightsStamp, WriteAccess};
 use crate::db::Database;
 use crate::dbsp::view::MaterializedView;
 use crate::error::{Error, Result};
@@ -17,6 +18,34 @@ use crate::ingest::RelationId;
 use crate::page::meta::{ViewCreator, ViewTableBinding};
 use crate::sql::binder::ReadAccess;
 use crate::types::{IndexId, TableId, UserId, ViewId};
+
+thread_local! {
+    /// The creators whose rights the current [`recording_creators`] has used.
+    static USED: RefCell<Option<Vec<RightsStamp>>> = const { RefCell::new(None) };
+}
+
+/// Run `bind` and also return the creators of all views that were bound with their rights, also of
+/// those below other views. The result of `bind` is only valid
+/// [as long as they are unchanged](super::RightsStore::are_unchanged).
+///
+/// [`Creator::of`] is the only way to these rights, so none can be missing. If they change
+/// meanwhile, the result has both versions, and is never valid.
+pub(crate) fn recording_creators<R>(bind: impl FnOnce() -> R) -> (R, Vec<RightsStamp>) {
+    /// Restores what an enclosing call has recorded, also after a panic.
+    struct Enclosing(Option<Vec<RightsStamp>>);
+    impl Drop for Enclosing {
+        fn drop(&mut self) {
+            USED.set(self.0.take());
+        }
+    }
+    let mut enclosing = Enclosing(USED.replace(Some(Vec::new())));
+    let result = bind();
+    let used = USED.take().unwrap_or_default();
+    if let Some(outer) = &mut enclosing.0 {
+        outer.extend(&used);
+    }
+    (result, used)
+}
 
 /// The creator of a view and its current rights.
 pub(crate) struct Creator {
@@ -31,9 +60,14 @@ impl Creator {
             return Ok(None);
         };
         let rights = db.rights().current();
-        if !rights.users.contains_key(&user) {
-            return Err(rights_changed(view));
-        }
+        let stamp = rights.stamp(user).ok_or_else(|| rights_changed(view))?;
+        USED.with_borrow_mut(|used| {
+            if let Some(used) = used
+                && !used.contains(&stamp)
+            {
+                used.push(stamp);
+            }
+        });
         Ok(Some(Self { user, rights }))
     }
 

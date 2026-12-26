@@ -87,8 +87,8 @@ impl Default for IngestConfig {
 ///
 /// A target from [`SqlSession::ingest_target`](crate::SqlSession::ingest_target) belongs to the
 /// user of the session. It contains only what this user reads, fails the same way for anybody else
-/// and becomes stale with every change of rights. So does a target through a view that a user
-/// created, because the view writes with the rights of its creator.
+/// and becomes stale once the rights of this user change. A target through a view that a user
+/// created also does if the rights of the creator change, because the view writes with them.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IngestTarget {
     relation: String,

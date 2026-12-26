@@ -228,6 +228,61 @@ fn a_failed_commit_changes_nothing() {
     fx.close();
 }
 
+#[test]
+fn every_user_has_a_version_of_its_own() {
+    let fx = Fixture::new("versions");
+    fx.change(BEFORE);
+    let mut seen = HashSet::new();
+    let mut last = HashMap::new();
+    // Returns the users with another version than before.
+    let mut changed = |db: &Database| {
+        let rights = db.rights().current();
+        let mut changed = Vec::new();
+        for (user, name) in &rights.users {
+            let stamp = rights.stamp(*user).unwrap();
+            assert!(db.rights().are_unchanged([&stamp]));
+            if last.insert(*user, stamp) != Some(stamp) {
+                // Not even one of a dropped user, or of the time before the database was opened again.
+                assert!(!seen.contains(&stamp.version));
+                changed.push(name.clone());
+            }
+        }
+        seen.extend(last.values().map(|stamp| stamp.version));
+        changed
+    };
+    assert_eq!(changed(&fx.db), ["one", "two"]);
+    let one = fx.db.rights().current().stamp(UserId(1)).unwrap();
+    let two = fx.db.rights().current().stamp(UserId(2)).unwrap();
+    for (change, users) in [
+        ("GRANT DELETE ON v TO two", &[][..]),
+        ("REVOKE UPDATE ON t FROM one", &[]),
+        ("GRANT SELECT ON t TO one WHERE a > 1", &[]),
+        ("GRANT SELECT ON t TO one WHERE a > 2", &["one"]),
+        ("GRANT SELECT ON t TO one WHERE a > 1", &["one"]),
+        ("GRANT CREATE VIEW ON DATABASE TO two", &["two"]),
+        ("CREATE USER three", &["three"]),
+        ("DROP USER two", &[]),
+        ("CREATE USER two", &["two"]),
+        ("REVOKE ALL ON t FROM one", &["one"]),
+    ] {
+        fx.change(&[change]);
+        assert_eq!(changed(&fx.db), users, "{change}");
+    }
+    // The new user with the name of an old one is somebody else, and the rights of `one` were the
+    // same again for a while.
+    for old in [one, two] {
+        assert!(!fx.db.rights().are_unchanged([&old]));
+    }
+    // It loses the right to the view, which nobody can read anymore.
+    fx.change(&["GRANT SELECT ON m TO three"]);
+    assert_eq!(changed(&fx.db), ["three"]);
+    fx.sql("DROP MATERIALIZED VIEW m");
+    assert!(changed(&fx.db).is_empty());
+    let fx = fx.reopen();
+    assert_eq!(changed(&fx.db).len(), 3);
+    fx.close();
+}
+
 /// Nobody knows whether the change will survive, so the old rights stay until a reopen.
 #[test]
 fn an_unsynced_change_is_not_put_into_effect() {

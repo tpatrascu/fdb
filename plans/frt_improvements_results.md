@@ -4,7 +4,7 @@
 - **Specification** — [Improvements for FRT](../specs/frt_improvements.md), [part 2](../specs/frt_improvements_2.md), [part 3](../specs/frt_improvements_3.md), [part 4](../specs/frt_improvements_4.md) and [part 5](../specs/frt_improvements_5.md)
 - **Plan** — [Phases F1–F12](frt_improvements_plan.md)
 
-**Current status.** F1 to F12 are done, and so are [FI-14](#17-fi-14--long-values-and-the-memory-limit), [FI-15 to FI-17](#18-fi-15-to-fi-17--what-the-first-step-of-the-store-found), [FI-18](#19-fi-18--create-index-adds-its-entries-in-order), [FI-19](#20-fi-19--a-view-without-contents), [FI-20](#21-fi-20--what-could-not-be-logged-is-not-in-the-log), [FI-21](#22-fi-21--a-panic-in-a-view-ends-only-this-view), [FI-22](#23-fi-22--random-sql-as-a-permanent-test) and [FI-23](#24-fi-23--finished-transactions-are-forgotten), except that builds with ordered keys can take 10 % longer. F12 was only a specification. The [split into crates](../specs/crates.md) was done afterwards, see [its results](crates_results.md). The target of 10 ms for F8 and F9 is not met reliably on the disk of the test computer, see [section 12](#12-f8--checkpoint-and-vacuum-in-steps) and [section 13](#13-f9--create-index-without-blocking). D1 to D6 are determined and implemented. C1 to C5 of that specification are determined as recommended.
+**Current status.** F1 to F12 are done, and so are [FI-14](#17-fi-14--long-values-and-the-memory-limit), [FI-15 to FI-17](#18-fi-15-to-fi-17--what-the-first-step-of-the-store-found), [FI-18](#19-fi-18--create-index-adds-its-entries-in-order), [FI-19](#20-fi-19--a-view-without-contents), [FI-20](#21-fi-20--what-could-not-be-logged-is-not-in-the-log), [FI-21](#22-fi-21--a-panic-in-a-view-ends-only-this-view), [FI-22](#23-fi-22--random-sql-as-a-permanent-test), [FI-23](#24-fi-23--finished-transactions-are-forgotten) and [FI-24](#25-fi-24--rights-have-a-version-for-each-user), except that builds with ordered keys can take 10 % longer. F12 was only a specification. The [split into crates](../specs/crates.md) was done afterwards, see [its results](crates_results.md). The target of 10 ms for F8 and F9 is not met reliably on the disk of the test computer, see [section 12](#12-f8--checkpoint-and-vacuum-in-steps) and [section 13](#13-f9--create-index-without-blocking). D1 to D6 are determined and implemented. C1 to C5 of that specification are determined as recommended.
 
 ## 1. Progress
 
@@ -1663,3 +1663,36 @@ The log has exactly the same size in all four cases. The differences between the
 
 - **A rollback that a crash cut off stays in the list until all tables were vacuumed.** It takes 16 bytes in each checkpoint.
 - **The list of temporary tables in a session is not shortened.** It ends with the session.
+
+## 25. FI-24 — Rights have a version for each user
+
+A change of rights now ends only what depends on them. Before, it ended the prepared statements, open streams and running queries of all users.
+
+| Who changes | Ends |
+| --- | --- |
+| The user of a statement, stream or ingest target | Yes |
+| The creator of a view that it uses, also through other views | Yes |
+| Anybody else | No |
+| A user that is dropped | Counts as a change for all of the above |
+
+**No dependency can be forgotten when a new kind of query is added.** There is only one way to the rights of a creator, and it notes the creator for the statement that is being prepared.
+
+A view that is dropped takes the rights to it along. That does not count as a change: whoever used the view fails because it is gone, and nobody else notices.
+
+### Tests
+
+- **`only_changes_that_concern_a_statement_end_it`** goes through each kind of dependency: tables, views, views on views, the host, for statements, streams and targets.
+- **`a_change_of_rights_ends_what_depends_on_them_and_nothing_else`** changes rights at random and compares with a model. In one run with 400 changes, 1,310 statements, streams and targets ended, as they should, and 4,244 went on.
+- **Eleven mistakes were built in on purpose,** one for each dependency. Ten make a test fail. The other one is that an ingest target does not compare its own user while it is applied. The session has compared it right before, so only a change in between would show it, and no test makes one there.
+
+### Runs
+
+| Run | Result |
+| --- | --- |
+| All tests of both crates | 1,898 passed, 11 ignored. One failed, the same as for FI-23, and passes in a build without optimisation |
+| `concurrency_tests`, release build | 36 passed |
+| `cargo clippy`, with and without `--all-targets`, and `cargo fmt --check` | No warnings |
+
+### Difference from the proposal
+
+Readers of views, slots and subscriptions still look at the common version first. If it has changed, they compare what their user reads, as before. So a change for somebody else never ended them.

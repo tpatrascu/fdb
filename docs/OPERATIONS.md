@@ -742,7 +742,7 @@ See [Users and Rights](SQL.md#users-and-rights) and [A host with two users](RUST
 - **There are no limits for time or memory per user,** except for in-memory views. Set `statement_memory_limit_bytes` and `worker_threads` for each session, and stop statements that take too long with [`SqlSession::set_cancel_token`](RUST_API.md#cancel-a-statement).
 - **A failed call of an app** is explained by `SqlSession::last_original_error`. Keep it out of the reach of the app.
 - **Check `SHOW GRANTS` after renaming or repairing something.** A right with a `problem` grants nothing.
-- **Every change of rights invalidates the prepared statements of all users.** Change them only when apps are installed, updated or removed, and use one `change_rights` for all rights of an app.
+- **A change of rights ends the prepared statements and open streams of this user,** and of all who use a view that it created. Those of others go on. Use one `change_rights` for all rights of an app.
 - **What rights cost.** With 100 users and 2,000 rights, opening the database takes about 20 ms longer and a `GRANT` takes about 2 ms ([measured](../plans/user_permissions_results.md) on a virtual disk). Reading by primary key becomes about 3 µs slower with a condition, and writing a row 2 to 10 µs. Measure your case with [`rights-bench`](CONTRIBUTING.md#benchmarks).
 
 ### Replicate a materialized view

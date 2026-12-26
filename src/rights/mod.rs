@@ -12,10 +12,12 @@ mod policy;
 mod scope;
 mod store;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-pub(crate) use creator::{Creator, SameReads, ViewSources, rights_changed, unbound};
+pub(crate) use creator::{
+    Creator, SameReads, ViewSources, recording_creators, rights_changed, unbound,
+};
 pub(crate) use errors::{Call, UserErrors, Written};
 pub(crate) use policy::{WriteAccess, WritePolicies, WritePolicy, row_condition};
 pub use scope::{RestrictedScope, SlotRights};
@@ -125,6 +127,9 @@ pub(crate) struct Rights {
     /// there have never been any users.
     pub(crate) version: u64,
     pub(crate) users: BTreeMap<UserId, String>,
+    /// For each user, the version of the first rights with exactly these rights of the user. What was
+    /// made for a user stays valid until this changes, see [`RightsStamp`].
+    versions: BTreeMap<UserId, u64>,
     pub(crate) rights: BTreeMap<RightKey, Arc<Right>>,
     /// The ID of the next user. The IDs of dropped users are below it.
     next_user: u32,
@@ -135,6 +140,7 @@ impl Default for Rights {
         Self {
             version: 0,
             users: BTreeMap::new(),
+            versions: BTreeMap::new(),
             rights: BTreeMap::new(),
             next_user: 1,
         }
@@ -146,6 +152,37 @@ impl Rights {
         let mut users = self.users.iter();
         let user = users.find(|(_, n)| *n == name).map(|(id, _)| *id);
         user.ok_or_else(|| Error::UserNotFound(name.into()))
+    }
+
+    /// The rights of `user`. Those for the same relation are next to each other.
+    fn of(&self, user: UserId) -> impl Iterator<Item = (&RightKey, &Arc<Right>)> {
+        let first = (user, None, Action::ALL[0]);
+        let rights = self.rights.range(first..);
+        rights.take_while(move |((owner, _, _), _)| *owner == user)
+    }
+
+    /// `None` if there is no such user (anymore).
+    pub(crate) fn stamp(&self, user: UserId) -> Option<RightsStamp> {
+        let version = *self.versions.get(&user)?;
+        Some(RightsStamp { user, version })
+    }
+
+    /// Give a new version to the users that `before` does not have with the same rights. Those to the
+    /// relations in `gone`, which no longer exist, do not count: whatever read one ends with the
+    /// relation, and its ID is never used again.
+    fn set_versions(&mut self, before: &Self, gone: &BTreeSet<RelationId>) {
+        let version = |(user, name): (&UserId, &String)| {
+            let known = before.versions.get(user);
+            let left = before.of(*user).filter(|((_, relation, _), _)| {
+                relation.is_none_or(|relation| !gone.contains(&relation))
+            });
+            let same = before.users.get(user) == Some(name) && left.eq(self.of(*user));
+            (
+                *user,
+                known.copied().filter(|_| same).unwrap_or(self.version),
+            )
+        };
+        self.versions = self.users.iter().map(version).collect();
     }
 
     /// What `user` may do to `relation`. Its creator may do everything (UP-6).
@@ -217,7 +254,9 @@ pub(crate) struct Caller<'a> {
     pub(crate) rights: &'a Rights,
 }
 
-/// The user that something was made for, and the version of the rights it was made with.
+/// A user that something was made for or with whose rights a view was bound, and the version of the
+/// rights of this user. It stays valid if only the rights of others change, and no stamp is valid
+/// for two different states.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct RightsStamp {
     pub(crate) user: UserId,
@@ -258,10 +297,12 @@ impl ReadRight {
 
 impl Caller<'_> {
     pub(crate) fn stamp(&self) -> RightsStamp {
-        RightsStamp {
+        let stamp = self.rights.stamp(self.user);
+        // Without the user, it never matches.
+        stamp.unwrap_or(RightsStamp {
             user: self.user,
-            version: self.rights.version,
-        }
+            version: 0,
+        })
     }
 
     /// How the user reads the permanent relation `name`. A hidden relation fails like a missing

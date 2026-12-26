@@ -9,12 +9,16 @@
 //! that the host maintains only the copy.
 //!
 //! The same holds for random writes with SQL and with Z-sets, for which the user also has rights to
-//! write. Both databases must then have the same changes, whoever can read them. A last test
+//! write. Both databases must then have the same changes, whoever can read them. Another test
 //! compares SQL with the Z-set that says the same.
 //!
+//! The last one has a single database, and views of several users over each other. While statements
+//! are prepared and streams are open, it changes the rights. Whatever depended on them must end, and
+//! everything else must go on and return the rows that a model expects.
+//!
 //! `FDB_PERMISSION_STATEMENTS` sets the number of queries, `FDB_PERMISSION_WRITES` that of the
-//! pairs of writes, `FDB_PERMISSION_DELTAS` that of the Z-sets and `FDB_PERMISSION_SEED` the first
-//! seed. A failure names the seed of its world.
+//! pairs of writes, `FDB_PERMISSION_DELTAS` that of the Z-sets, `FDB_PERMISSION_CHANGES` that of the
+//! changes of rights and `FDB_PERMISSION_SEED` the first seed. A failure names the seed of its world.
 
 mod support;
 
@@ -2261,4 +2265,346 @@ fn sql_and_the_same_delta_agree() {
     );
     assert!(count * 10 > deltas * 8, "too few worlds with a target");
     assert!(applied * 8 > count, "too few deltas are applied");
+}
+
+/// The columns that every relation of [`Shared`] has.
+const SHARED: [(&str, Ty); 4] = [
+    ("id", Ty::Int),
+    ("a", Ty::Int),
+    ("b", Ty::Int),
+    ("c", Ty::Text),
+];
+
+/// Users with views over the views of others, and a model of who reads what.
+struct Shared {
+    db: TestDb,
+    relations: Vec<SharedRelation>,
+    /// The condition of each `SELECT` right, by user and relation.
+    rights: BTreeMap<(&'static str, String), String>,
+}
+
+struct SharedRelation {
+    name: String,
+    materialized: bool,
+    /// For a view: its creator, `None` for the host, what it reads, and its filter.
+    view: Option<(Option<&'static str>, String, String)>,
+}
+
+/// The last one never creates anything, and the one before is dropped in the end.
+const USERS: [&str; 4] = ["u", "maker", "deep", "guest"];
+
+impl Shared {
+    fn new(seed: u64, rng: &mut Rng) -> Self {
+        let db = TestDb::new(&format!("compare_changes_{seed}"));
+        for user in USERS {
+            db.sql(&format!("CREATE USER {user}"));
+        }
+        let mut relations = Vec::new();
+        for table in ["t0", "t1"] {
+            db.sql(&format!(
+                "CREATE TABLE {table} (id BIGINT PRIMARY KEY, a BIGINT, b BIGINT, c VARCHAR)"
+            ));
+            for id in 0..20 {
+                let row = SHARED[1..].iter().map(|c| literal(rng, c.0, c.1, false));
+                let row: Vec<_> = row.collect();
+                db.sql(&format!(
+                    "INSERT INTO {table} VALUES ({id}, {})",
+                    row.join(", ")
+                ));
+            }
+            relations.push(SharedRelation {
+                name: table.into(),
+                materialized: false,
+                view: None,
+            });
+        }
+        for user in ["maker", "deep"] {
+            db.sql(&format!("GRANT CREATE VIEW ON DATABASE TO {user}"));
+        }
+        let mut shared = Self {
+            db,
+            relations,
+            rights: BTreeMap::new(),
+        };
+        for user in USERS {
+            for table in ["t0", "t1"] {
+                shared.grant(rng, user, table);
+            }
+        }
+        for i in 0..7 {
+            // Rather above the last ones, so that chains get long.
+            let materialized = i == 6;
+            // A materialized view cannot read an ordinary one.
+            let usable = |r: &&SharedRelation| !materialized || r.view.is_none();
+            let ordinary = shared.relations.iter().filter(usable);
+            let sources: Vec<_> = ordinary.map(|r| r.name.clone()).collect();
+            let from = rng.below(sources.len()).max(rng.below(sources.len()));
+            let source = sources[from].clone();
+            let creator = *rng.pick(&[None, Some("maker"), Some("deep")]);
+            let filter = condition(rng, &SHARED, "");
+            let name = format!("{}{i}", if materialized { "m" } else { "v" });
+            if let Some(creator) = creator
+                && !shared.rights.contains_key(&(creator, source.clone()))
+            {
+                shared.grant(rng, creator, &source);
+            }
+            let kind = if materialized {
+                "MATERIALIZED VIEW"
+            } else {
+                "VIEW"
+            };
+            let mut session = shared.session(creator);
+            let sql =
+                format!("CREATE {kind} {name} AS SELECT id, a, b, c FROM {source} WHERE {filter}");
+            session
+                .execute(&sql)
+                .unwrap_or_else(|e| panic!("{sql}: {e}"));
+            shared.relations.push(SharedRelation {
+                name: name.clone(),
+                materialized,
+                view: Some((creator, source, filter)),
+            });
+            for user in USERS {
+                if rng.percent(70) {
+                    shared.grant(rng, user, &name);
+                }
+            }
+        }
+        shared
+    }
+
+    fn session(&self, user: Option<&str>) -> SqlSession {
+        let mut session = SqlSession::new(Arc::clone(&self.db));
+        session.set_user(user).unwrap();
+        session
+    }
+
+    fn grant(&mut self, rng: &mut Rng, user: &'static str, relation: &str) {
+        let condition = condition(rng, &SHARED, "");
+        self.db.sql(&format!(
+            "GRANT SELECT ON {relation} TO {user} WHERE {condition}"
+        ));
+        self.rights.insert((user, relation.into()), condition);
+    }
+
+    fn relation(&self, name: &str) -> &SharedRelation {
+        self.relations.iter().find(|r| r.name == name).unwrap()
+    }
+
+    /// What `user` reads of a relation, as a query of the host over the tables. `None` if it or the
+    /// creator of a view below has no right anymore.
+    fn truth(&self, user: Option<&'static str>, name: &str) -> Option<String> {
+        let relation = self.relation(name);
+        let rows = match &relation.view {
+            None => format!("SELECT id, a, b, c FROM {name}"),
+            Some((creator, source, filter)) => {
+                let below = self.truth(*creator, source)?;
+                format!("SELECT id, a, b, c FROM ({below}) AS x WHERE {filter}")
+            }
+        };
+        let creator = relation.view.as_ref().and_then(|view| view.0);
+        match user {
+            Some(user) if creator != Some(user) => {
+                let right = self.rights.get(&(user, name.into()))?;
+                Some(format!(
+                    "SELECT id, a, b, c FROM ({rows}) AS y WHERE {right}"
+                ))
+            }
+            _ => Some(rows),
+        }
+    }
+
+    /// The users whose rights decide what `user` reads of a relation. A materialized view does not
+    /// depend on those of its creator: if they change what it contains, it is dropped.
+    fn users_of(&self, user: Option<&'static str>, name: &str) -> BTreeSet<&'static str> {
+        let mut users = BTreeSet::from_iter(user);
+        let relation = self.relation(name);
+        if let Some((creator, source, _)) = &relation.view
+            && !relation.materialized
+        {
+            users.extend(self.users_of(*creator, source));
+        }
+        users
+    }
+
+    /// Change the rights of one user to one relation, which are returned if something has really
+    /// changed.
+    fn change(&mut self, rng: &mut Rng) -> (String, Option<(&'static str, String)>) {
+        let user = *rng.pick(&USERS);
+        let relation = self.relations[rng.below(self.relations.len())].name.clone();
+        let key = (user, relation.clone());
+        let held = self.rights.get(&key).cloned();
+        match (rng.below(6), held) {
+            (0, Some(condition)) => {
+                let same = format!("GRANT SELECT ON {relation} TO {user} WHERE {condition}");
+                self.db.sql(&same);
+                (same, None)
+            }
+            (1, Some(_)) => {
+                self.db
+                    .sql(&format!("REVOKE SELECT ON {relation} FROM {user}"));
+                self.rights.remove(&key);
+                (format!("REVOKE {relation} FROM {user}"), Some(key))
+            }
+            (2, _) => {
+                self.db
+                    .sql("CREATE USER new; GRANT SELECT ON t0 TO new; DROP USER new");
+                ("a new user came and went".into(), None)
+            }
+            (_, held) => {
+                self.grant(rng, user, &relation);
+                let changed = held.as_ref() != self.rights.get(&key);
+                (
+                    format!("GRANT {relation} TO {user}"),
+                    changed.then_some(key),
+                )
+            }
+        }
+    }
+
+    /// Forget the materialized views that `changed` must have dropped.
+    fn forget_dropped(&mut self, what: &str, changed: Option<&(&'static str, String)>) {
+        let db = &self.db;
+        self.relations.retain(|r| {
+            let Some((creator, source, _)) = r.view.as_ref().filter(|_| r.materialized) else {
+                return true;
+            };
+            let gone = changed
+                .is_some_and(|(user, relation)| *creator == Some(*user) && relation == source);
+            assert_eq!(gone, db.get_view(&r.name).is_none(), "{what}: {}", r.name);
+            !gone
+        });
+        let left: BTreeSet<_> = self.relations.iter().map(|r| r.name.clone()).collect();
+        self.rights
+            .retain(|(_, relation), _| left.contains(relation));
+    }
+}
+
+/// Returns how many statements and streams went on after a change, and how many ended.
+fn compare_changes(seed: u64, changes: u64) -> [u64; 2] {
+    let rng = &mut Rng::new(seed);
+    let mut shared = Shared::new(seed, rng);
+    let mut host = shared.session(None);
+    let mut counts = [0; 2];
+    // The last change drops a user.
+    for i in 0..=changes {
+        let mut open = Vec::new();
+        for _ in 0..8 {
+            let user = *rng.pick(&[None, Some("u"), Some("maker"), Some("deep"), Some("guest")]);
+            let relation = shared.relations[rng.below(shared.relations.len())]
+                .name
+                .clone();
+            let Some(truth) = shared.truth(user, &relation) else {
+                let mut session = shared.session(user);
+                let sql = format!("SELECT * FROM {relation}");
+                assert!(
+                    session.execute(&sql).is_err(),
+                    "seed {seed}: {user:?}: {sql}"
+                );
+                continue;
+            };
+            let session = shared.session(user);
+            let sql =
+                format!("SELECT id, a, b, c, g FROM {relation}, generate_series(1, 200) AS g");
+            let statement = session.prepare(&sql).unwrap();
+            let rows = rows_only(host.execute(&truth)).len() * 200;
+            let users = shared.users_of(user, &relation);
+            open.push((session, statement, sql, rows, users, relation));
+        }
+        let mut streams = Vec::new();
+        for (session, statement, _, _, _, _) in &open {
+            let mut stream = session.execute_prepared_stream(statement, &[]).unwrap();
+            let mut rows = 0;
+            // Some have started.
+            if rng.percent(50) {
+                rows += stream.next().map_or(0, |b| b.unwrap().batch.num_rows());
+            }
+            streams.push((stream, rows));
+        }
+        let (what, changed) = match i == changes {
+            false => shared.change(rng),
+            true => {
+                shared.db.sql("DROP USER guest");
+                ("DROP USER guest".into(), Some(("guest", String::new())))
+            }
+        };
+        let what = format!("seed {seed}, change {i}: {what}");
+        shared.forget_dropped(&what, changed.as_ref());
+        // Whether something for these users ends, which reads this relation.
+        let ends = |users: &BTreeSet<&str>, relation: &str| {
+            (changed.as_ref()).is_some_and(|(user, _)| users.contains(user))
+                || !shared.relations.iter().any(|r| r.name == relation)
+        };
+        for ((stream, mut rows), (_, _, sql, all, users, relation)) in
+            streams.into_iter().zip(&open)
+        {
+            let ends = ends(users, relation);
+            let mut failed = false;
+            for batch in stream {
+                match batch {
+                    // Whoever got everything before may still see the end.
+                    Ok(batch) => {
+                        assert!(!ends, "{what}: rows of {sql} after it");
+                        rows += batch.batch.num_rows();
+                    }
+                    Err(error) => {
+                        assert!(ends, "{what}: {sql}: {error}");
+                        failed = true;
+                    }
+                }
+            }
+            assert!(
+                failed || rows == *all,
+                "{what}: {rows} of {all} rows of {sql}"
+            );
+            counts[usize::from(ends)] += 1;
+        }
+        for (session, statement, sql, all, users, relation) in &mut open {
+            let ends = ends(users, relation);
+            match session.execute_prepared(statement, &[]) {
+                Ok(SqlResult::Query { rows, .. }) => {
+                    assert!(!ends, "{what}: {sql} still runs");
+                    assert_eq!(rows.len(), *all, "{what}: {sql}");
+                }
+                Ok(other) => panic!("{what}: {other:?}"),
+                Err(error) => assert!(ends, "{what}: {sql}: {error}"),
+            }
+            counts[usize::from(ends)] += 1;
+            // Prepared again, it shows exactly what the new rights say.
+            if !shared.relations.iter().any(|r| r.name == *relation) {
+                continue;
+            }
+            let user = USERS.into_iter().find(|user| session.user() == Some(user));
+            let user = user.filter(|_| i < changes || session.user() != Some("guest"));
+            if user.is_none() && session.user().is_some() {
+                continue;
+            }
+            let found = text(session.execute(&format!("SELECT * FROM {relation}")));
+            match shared.truth(user, relation) {
+                Some(truth) => assert_eq!(
+                    found.map(|mut lines| lines.split_off(1)),
+                    Ok(rows_only(host.execute(&truth))),
+                    "{what}: {user:?} reads {relation} as {truth}"
+                ),
+                None => assert!(found.is_err(), "{what}: {user:?} still reads {relation}"),
+            }
+        }
+    }
+    counts
+}
+
+#[test]
+fn a_change_of_rights_ends_what_depends_on_them_and_nothing_else() {
+    const PER_WORLD: u64 = 20;
+    let changes = from_env("FDB_PERMISSION_CHANGES", 400);
+    let first = from_env("FDB_PERMISSION_SEED", 1);
+    let (went_on, ended) = (AtomicU64::new(0), AtomicU64::new(0));
+    in_worlds(changes, PER_WORLD, |world, count, _| {
+        let [on, end] = compare_changes(first + world, count);
+        went_on.fetch_add(on, Ordering::Relaxed);
+        ended.fetch_add(end, Ordering::Relaxed);
+    });
+    let (went_on, ended) = (went_on.into_inner(), ended.into_inner());
+    println!("{changes} changes: {ended} statements and streams ended, {went_on} went on");
+    assert!(ended > changes && went_on > changes, "too few statements");
 }

@@ -431,6 +431,212 @@ fn a_change_of_rights_ends_prepared_statements_and_streams_of_users() {
     ));
 }
 
+/// What is prepared or open ends if the rights of a user change that it depends on, and only then.
+/// Such users are the one it was made for and the creators of all views below it.
+#[test]
+fn only_changes_that_concern_a_statement_end_it() {
+    let db = TestDb::new("read_dependencies");
+    db.sql(
+        "CREATE TABLE t (id BIGINT PRIMARY KEY, kind BIGINT); INSERT INTO t VALUES (1, 1), (2, 2);
+         CREATE TABLE log (id BIGINT); CREATE TABLE extra (x BIGINT);
+         CREATE USER reader; CREATE USER maker; CREATE USER below; CREATE USER other;
+         GRANT CREATE VIEW ON DATABASE TO maker; GRANT CREATE VIEW ON DATABASE TO below;
+         GRANT SELECT, INSERT, DELETE ON t TO below; GRANT SELECT, INSERT ON t TO reader",
+    );
+    let as_user = |user: &str, sql: &str| {
+        let mut session = session(&db, Some(user));
+        session
+            .execute(sql)
+            .unwrap_or_else(|e| panic!("{sql}: {e}"));
+    };
+    as_user("below", "CREATE VIEW low AS SELECT id, kind FROM t");
+    db.sql("GRANT SELECT, INSERT, DELETE ON low TO maker");
+    as_user("maker", "CREATE VIEW mid AS SELECT id, kind FROM low");
+    db.sql(
+        "CREATE VIEW top AS SELECT id, kind FROM mid;
+         GRANT SELECT, INSERT, DELETE ON mid TO reader; GRANT SELECT, INSERT, DELETE ON top TO reader;
+         CREATE VIEW handled AS SELECT id FROM log;
+         CREATE TRIGGER handle INSTEAD OF INSERT ON handled FOR EACH ROW
+             BEGIN DELETE FROM log WHERE id = NEW.id; END;
+         GRANT SELECT, INSERT ON handled TO reader",
+    );
+    let all = ["reader", "maker", "below"];
+    db.sql(
+        "CREATE VIEW brief AS SELECT x FROM extra;
+         CREATE MATERIALIZED VIEW brief_view AS SELECT COUNT(*) AS n FROM extra",
+    );
+    for user in all {
+        db.sql(&format!(
+            "GRANT SELECT ON brief TO {user}; GRANT SELECT ON brief_view TO {user}"
+        ));
+    }
+    let cases: &[(Option<&str>, &str, &[&str])] = &[
+        (None, "SELECT id FROM t", &[]),
+        (None, "SELECT id FROM low", &["below"]),
+        (None, "SELECT id FROM mid", &["maker", "below"]),
+        (None, "SELECT id FROM top", &["maker", "below"]),
+        (
+            None,
+            "SELECT id FROM t WHERE EXISTS (SELECT 1 FROM mid WHERE mid.id = t.id)",
+            &["maker", "below"],
+        ),
+        (
+            None,
+            "WITH x AS (SELECT id FROM low) SELECT * FROM x",
+            &["below"],
+        ),
+        (None, "EXPLAIN SELECT id FROM low", &["below"]),
+        (None, "INSERT INTO mid VALUES (8, 1)", &["maker", "below"]),
+        (None, "DELETE FROM top WHERE id = 8", &["maker", "below"]),
+        (None, "INSERT INTO log SELECT id FROM low", &["below"]),
+        // The actions of a trigger cannot read a view.
+        (None, "INSERT INTO handled VALUES (1)", &[]),
+        (Some("reader"), "SELECT id FROM t", &["reader"]),
+        (Some("reader"), "SELECT id FROM mid", &all),
+        (Some("reader"), "SELECT id FROM top", &all),
+        (Some("reader"), "INSERT INTO t VALUES (8, 1)", &["reader"]),
+        (Some("reader"), "INSERT INTO top VALUES (8, 1)", &all),
+        (Some("reader"), "DELETE FROM mid WHERE id = 8", &all),
+        (
+            Some("reader"),
+            "INSERT INTO handled VALUES (1)",
+            &["reader"],
+        ),
+        (Some("maker"), "SELECT id FROM mid", &["maker", "below"]),
+        (Some("below"), "SELECT id FROM low", &["below"]),
+    ];
+    let targets: &[(Option<&str>, &str, &[&str])] = &[
+        (None, "t", &[]),
+        (None, "low", &["below"]),
+        (None, "top", &["maker", "below"]),
+        (Some("reader"), "t", &["reader"]),
+        (Some("reader"), "top", &all),
+        (Some("maker"), "mid", &["maker", "below"]),
+    ];
+    let ended = |error: Error, what: &str| {
+        assert!(
+            matches!(error, Error::RightsChanged(_)),
+            "{what}: {error:?}"
+        );
+    };
+    // Each change goes back and forth, and does not matter to any statement in itself.
+    for (user, changes) in [
+        (
+            "reader",
+            [
+                "GRANT SELECT ON extra TO reader",
+                "REVOKE SELECT ON extra FROM reader",
+            ],
+        ),
+        (
+            "maker",
+            [
+                "GRANT SELECT ON extra TO maker WHERE x = 1",
+                "REVOKE ALL ON extra FROM maker",
+            ],
+        ),
+        (
+            "below",
+            [
+                "GRANT CREATE TABLE ON DATABASE TO below",
+                "REVOKE CREATE TABLE ON DATABASE FROM below",
+            ],
+        ),
+        (
+            "other",
+            [
+                "GRANT SELECT, INSERT ON t TO other",
+                "REVOKE ALL ON t FROM other",
+            ],
+        ),
+        // Users that come and go.
+        (
+            "new",
+            [
+                "CREATE USER new; GRANT SELECT ON mid TO new",
+                "DROP USER new",
+            ],
+        ),
+        // All of them had a right to these, but no statement reads them.
+        (
+            "nobody",
+            ["DROP VIEW brief", "DROP MATERIALIZED VIEW brief_view"],
+        ),
+        // Nothing changes.
+        (
+            "nobody",
+            [
+                "GRANT SELECT, INSERT ON t TO reader",
+                "GRANT SELECT ON low TO maker",
+            ],
+        ),
+    ] {
+        for change in changes {
+            let mut open: Vec<_> = cases
+                .iter()
+                .map(|(caller, sql, users)| {
+                    let session = session(&db, *caller);
+                    let statement = session
+                        .prepare(sql)
+                        .unwrap_or_else(|e| panic!("{sql}: {e}"));
+                    (session, statement, sql, users.contains(&user))
+                })
+                .collect();
+            let readers: Vec<_> = (cases.iter())
+                .filter(|(_, sql, _)| sql.starts_with("SELECT") || sql.starts_with("WITH"))
+                .map(|(caller, sql, users)| (session(&db, *caller), sql, users.contains(&user)))
+                .collect();
+            let streams: Vec<_> = (readers.iter())
+                .map(|(session, sql, ends)| (session.execute_stream(sql).unwrap(), sql, *ends))
+                .collect();
+            let targets: Vec<_> = (targets.iter())
+                .map(|(caller, name, users)| {
+                    let session = session(&db, *caller);
+                    let target = session.ingest_target(name).unwrap();
+                    (session, target, name, users.contains(&user))
+                })
+                .collect();
+            db.sql(change);
+            for (stream, sql, ends) in streams {
+                let what = format!("stream of {sql} after {change}");
+                match stream.collect::<Result<Vec<_>>>() {
+                    Ok(batches) => assert!(!ends && !batches.is_empty(), "{what}"),
+                    Err(error) => {
+                        assert!(ends, "{what}: {error}");
+                        ended(error, &what);
+                    }
+                }
+            }
+            for (session, statement, sql, ends) in &mut open {
+                let what = format!("{sql} for {:?} after {change}", session.user());
+                session.execute("BEGIN").unwrap();
+                match session.execute_prepared(statement, &[]) {
+                    Ok(_) => assert!(!*ends, "{what}"),
+                    Err(error) => {
+                        assert!(*ends, "{what}: {error}");
+                        ended(error, &what);
+                    }
+                }
+                session.execute("ROLLBACK").unwrap();
+            }
+            for (mut session, target, name, ends) in targets {
+                let what = format!("target {name} for {:?} after {change}", session.user());
+                let delta = [delta_for(
+                    &target,
+                    &[(vec![Value::Int64(9), Value::Int64(1)], 1)],
+                )];
+                match session.check_zset(&delta) {
+                    Ok(_) => assert!(!ends, "{what}"),
+                    Err(error) => assert!(
+                        ends && matches!(error, Error::IngestTargetInvalid(_)),
+                        "{what}: {error:?}"
+                    ),
+                }
+            }
+        }
+    }
+}
+
 #[test]
 fn every_method_of_a_session_runs_as_its_user() {
     let db = TestDb::new("read_methods");

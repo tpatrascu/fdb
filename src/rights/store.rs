@@ -6,11 +6,11 @@
 //!
 //! A row that makes no sense grants nothing. It never keeps a database from opening.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 
-use super::{Action, Condition, Right, RightKey, Rights, RightsStatement, condition};
+use super::{Action, Condition, Right, RightKey, Rights, RightsStamp, RightsStatement, condition};
 use crate::db::Database;
 use crate::error::{Error, Result};
 use crate::ingest::RelationId;
@@ -77,11 +77,23 @@ impl RightsStore {
         Arc::clone(&self.current.read().unwrap_or_else(|e| e.into_inner()))
     }
 
+    #[cfg(test)]
     pub(crate) fn version(&self) -> u64 {
-        self.current
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .version
+        self.current().version
+    }
+
+    /// Whether these users still exist and still have the same rights.
+    pub(crate) fn are_unchanged<'a>(
+        &self,
+        stamps: impl IntoIterator<Item = &'a RightsStamp>,
+    ) -> bool {
+        let mut stamps = stamps.into_iter().peekable();
+        // Most statements depend on nobody's.
+        if stamps.peek().is_none() {
+            return true;
+        }
+        let current = self.current.read().unwrap_or_else(|e| e.into_inner());
+        stamps.all(|stamp| current.stamp(stamp.user) == Some(*stamp))
     }
 
     /// Whether a change is about to drop this user. `None` is the host.
@@ -105,8 +117,9 @@ impl RightsStore {
         self.current().rights.len()
     }
 
-    /// Put `rights` into effect unless nothing changed.
-    fn replace(&self, mut rights: Rights) -> Arc<Rights> {
+    /// Put `rights` into effect unless nothing changed. They have no rights to `gone`, the relations
+    /// that no longer exist.
+    fn replace(&self, mut rights: Rights, gone: &BTreeSet<RelationId>) -> Arc<Rights> {
         let mut current = self.current.write().unwrap_or_else(|e| e.into_inner());
         if current.next_user != rights.next_user
             || current.users != rights.users
@@ -114,6 +127,7 @@ impl RightsStore {
         {
             static LAST: AtomicU64 = AtomicU64::new(0);
             rights.version = LAST.fetch_add(1, Ordering::Relaxed) + 1;
+            rights.set_versions(&current, gone);
             *current = Arc::new(rights);
         }
         Arc::clone(&current)
@@ -340,7 +354,7 @@ impl Database {
         stored.check_known()?;
         let before = self.rights().current();
         let mut rights = Rights::clone(&before);
-        self.forget_dropped(&mut rights);
+        let gone = self.forget_dropped(&mut rights);
         crate::stack::preparing(self.memory_manager(), || {
             let mut statements = statements.iter();
             statements.try_for_each(|statement| self.apply(&mut rights, statement))
@@ -367,7 +381,7 @@ impl Database {
         #[cfg(test)]
         self.run_test_rights_hook("users checked");
         self.store_rights(&mut stored, &rights)?;
-        self.rights().replace(rights);
+        self.rights().replace(rights, &gone);
         #[cfg(test)]
         self.run_test_rights_hook("rights replaced");
         if self.drop_views_without_rights() {
@@ -532,24 +546,28 @@ impl Database {
 
     fn forget_rights_to_dropped(&self, stored: &mut Stored) {
         let mut rights = Rights::clone(&self.rights().current());
-        self.forget_dropped(&mut rights);
-        let rights = self.rights().replace(rights);
+        let gone = self.forget_dropped(&mut rights);
+        let rights = self.rights().replace(rights, &gone);
         if stored.check_known().is_ok() {
             let _ = self.store_rights(stored, &rights);
         }
     }
 
-    fn forget_dropped(&self, rights: &mut Rights) {
+    /// Returns the relations.
+    fn forget_dropped(&self, rights: &mut Rights) -> BTreeSet<RelationId> {
         let mut last = (None, true);
+        let mut gone = BTreeSet::new();
         rights.rights.retain(|(_, relation, _), _| {
             if last.0 != *relation {
                 last = (
                     *relation,
                     relation.is_none_or(|id| self.relation_name(id).is_some()),
                 );
+                gone.extend(relation.filter(|_| !last.1));
             }
             last.1
         });
+        gone
     }
 
     /// Read users and rights. Those to materialized views, and to relations that no longer exist,
@@ -614,7 +632,7 @@ impl Database {
             .retain(|(user, ..), _| users.contains_key(user));
         self.check_loaded(&mut rights, |_, _| true);
         stored.rights = Arc::new(rights.clone());
-        self.rights().replace(rights);
+        self.rights().replace(rights, &BTreeSet::new());
         Ok(())
     }
 
@@ -632,7 +650,7 @@ impl Database {
         self.check_loaded(&mut rights, |relation, right| {
             relation == RelationId::View(view) && right.problem.as_deref() == Some(VIEW_NOT_LOADED)
         });
-        stored.rights = self.rights().replace(rights);
+        stored.rights = self.rights().replace(rights, &BTreeSet::new());
     }
 
     /// The part of [`Self::load_rights`] that needs the materialized views.
@@ -642,7 +660,7 @@ impl Database {
         self.check_loaded(&mut rights, |_, right| {
             right.problem.as_deref() == Some(VIEW_NOT_LOADED)
         });
-        stored.rights = self.rights().replace(rights);
+        stored.rights = self.rights().replace(rights, &BTreeSet::new());
         if self.system_table_exists(TableId::RIGHTS) && stored.check_known().is_ok() {
             // Later changes reuse the space of deleted rows once a page is full.
             let _ = self.vacuum_system_table(TableId::RIGHTS);

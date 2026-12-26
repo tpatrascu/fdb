@@ -113,24 +113,6 @@ impl Database {
         names
     }
 
-    /// Whether one of these views, or one that they read, was created by a user. Then what they show
-    /// depends on the rights.
-    pub(crate) fn views_have_creators(&self, ids: impl Iterator<Item = ViewId>) -> bool {
-        let catalog = self.catalog.read().unwrap();
-        let mut pending: Vec<_> = ids.collect();
-        let mut seen = HashSet::new();
-        while let Some(id) = pending.pop() {
-            let view = catalog.ordinary_views.iter().find(|v| v.view_id == id);
-            if let Some(view) = view.filter(|_| seen.insert(id)) {
-                if view.creator.is_some() {
-                    return true;
-                }
-                pending.extend(&view.source_view_ids);
-            }
-        }
-        false
-    }
-
     pub(super) fn check_no_ordinary_view(&self, name: &str) -> Result<()> {
         if self.ordinary_view_id(name).is_some() {
             return Err(Error::SqlPlan(format!("view '{name}' already exists")));

@@ -1167,7 +1167,7 @@ For a costed parameterized index range, `EXPLAIN` marks the provisional choice w
 
 ### Diagnosing prepared statement invalidation
 
-`execute_prepared` returns `Error::StatementInvalidated` for a stale table, index, or view binding, `Error::RightsChanged` if the statement was prepared for another user or before a change of rights, and `Error::SqlExec` with `prepared statement belongs to a different database handle` for another handle (including a database reopened at the same path). Re-prepare the SQL against the current catalog and adjust the query if the schema changed.
+`execute_prepared` returns `Error::StatementInvalidated` for a stale table, index, or view binding, `Error::RightsChanged` if the statement was prepared for another user or before a change of the rights that it depends on, and `Error::SqlExec` with `prepared statement belongs to a different database handle` for another handle (including a database reopened at the same path). Re-prepare the SQL against the current catalog and adjust the query if the schema changed.
 
 ```rust
 use fdb::{Error, SqlSession, Value};

@@ -61,10 +61,10 @@ pub struct PreparedStatement {
     pub(crate) database: Option<Weak<Database>>,
     /// The user that the statement was prepared for, `None` for the host.
     pub(crate) rights: Option<RightsStamp>,
-    /// The version of the rights if the statement of the host uses a view that a user created,
-    /// which runs with the rights of this user. Materialized views are not included: they are
-    /// dropped if rights that they depend on change.
-    pub(crate) creators: Option<u64>,
+    /// The creators of the ordinary views that the statement uses, also below other views, because
+    /// they were bound with their rights. Materialized views are not included: they are dropped if
+    /// rights that they depend on change.
+    pub(crate) creators: Vec<RightsStamp>,
     /// The first snapshot in which every index is unique that the plan relies on.
     pub(crate) unique_from: u64,
     pub(crate) kind: StatementKind,
@@ -502,7 +502,7 @@ pub(crate) fn plan_statement_with_mode(
         plan_settings_stamp: 0,
         database: None,
         rights: None,
-        creators: None,
+        creators: Vec::new(),
         unique_from,
         kind,
         session_id: None,

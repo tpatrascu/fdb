@@ -25,7 +25,7 @@ use crate::exec::batch::rows_to_record_batch;
 use crate::exec::vec_expr::VecExpr;
 use crate::exec::{ExecBatch, MemoryReservation, stop};
 use crate::index::key::encode_row_key_prefix;
-use crate::rights::{Action, RightsStamp, WriteAccess, WritePolicy};
+use crate::rights::{Action, RightsStamp, WriteAccess, WritePolicy, recording_creators};
 use crate::sql::binder::{ViewChain, ViewIdentity, resolve_view_chain};
 use crate::types::{
     ColumnDef, DataType, IndexDef, IndexId, TableSchema, Value, row_bytes, same_values,
@@ -50,8 +50,8 @@ pub(super) struct ViewTarget {
     pub(super) user: Option<RightsStamp>,
     /// What the user and the creators of the views may write. `None` without either.
     pub(super) policy: Option<Arc<WritePolicy>>,
-    /// The version of the rights in `policy`.
-    rights: u64,
+    /// The creators of the views, whose rights are in `policy`.
+    creators: Vec<RightsStamp>,
 }
 
 /// A unique index that identifies the stored row behind a row of the view.
@@ -79,10 +79,9 @@ impl PartialEq for ViewTarget {
             let levels = target.levels.iter();
             levels.map(|level| level.identity.clone()).collect()
         };
-        let rights = |target: &Self| target.policy.as_ref().map(|_| target.rights);
         identities(self) == identities(other)
             && self.user == other.user
-            && rights(self) == rights(other)
+            && self.creators == other.creators
     }
 }
 
@@ -103,13 +102,9 @@ impl ViewTarget {
         name: &str,
         access: Option<&WriteAccess>,
     ) -> Result<Option<ResolvedView>> {
-        // Before the rights are used, so that a change in between is noticed.
-        let rights = match access {
-            Some(access) => access.stamp.version,
-            None => db.rights().version(),
-        };
         let resolve = || resolve_view_chain(db, name, access);
-        let chain = crate::stack::preparing(db.memory_manager(), resolve);
+        let (chain, creators) =
+            recording_creators(|| crate::stack::preparing(db.memory_manager(), resolve));
         let chain = chain.map_err(|err| match err {
             Error::SqlPlan(reason) => Error::IngestTargetInvalid(reason),
             err => err,
@@ -186,7 +181,7 @@ impl ViewTarget {
                 key,
                 user: access.map(|access| access.stamp),
                 policy: policy.map(Arc::new),
-                rights,
+                creators,
             },
             columns: Arc::new(ArrowSchema::new(shown)),
             table,
@@ -197,7 +192,7 @@ impl ViewTarget {
     /// Fail if a view of the chain is not the one the target was resolved from, or if rights that
     /// it depends on may have changed.
     pub(super) fn check(&self, db: &Database) -> Result<()> {
-        if self.policy.is_some() && self.rights != db.rights().version() {
+        if !(db.rights()).are_unchanged(self.user.iter().chain(&self.creators)) {
             return Err(Error::IngestTargetInvalid("the rights changed".into()));
         }
         for level in &self.levels {

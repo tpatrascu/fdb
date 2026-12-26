@@ -39,7 +39,7 @@ use crate::dbsp::usage::ViewUses;
 use crate::error::{Error, Result};
 use crate::exec::{ExecutionStats, stop};
 use crate::ingest::{ApplyContext, IngestCounts, IngestDelta, IngestTarget};
-use crate::rights::{Call, Caller, NamedUser, Rights, UserErrors};
+use crate::rights::{Call, Caller, NamedUser, Rights, UserErrors, recording_creators};
 pub use crate::sql::binder::StatementKind;
 use crate::sql::binder::{AllowedKinds, BoundStatement};
 pub use crate::sql::executor::{CancelToken, ReadOnlyGuard, SqlBatchStream};
@@ -354,8 +354,6 @@ impl SqlSession {
     ) -> Result<PreparedStatement> {
         let rights = self.rights()?;
         let caller = rights.as_ref().map(caller);
-        // Before views are bound with them, so that a change in between is noticed.
-        let version = self.db.rights().version();
         let catalog = temp_store::SessionCatalog {
             db: &self.db,
             temp: self.visible_temp().map(Arc::as_ref),
@@ -365,7 +363,7 @@ impl SqlSession {
             allowed: self.allowed,
             read_ts: self.active_txn.as_ref().map(|txn| txn.read_ts()),
         };
-        let mut statement = crate::stack::preparing(self.db.memory_manager(), || {
+        let prepare = || {
             let bound = binder::parse_session(&catalog, sql);
             if !matches!(
                 bound,
@@ -378,7 +376,10 @@ impl SqlSession {
             self.allowed.check(bound.kind())?;
             reads_views.set(bound.query_bindings().is_some_and(|b| !b.views.is_empty()));
             plan_statement_with_mode(&catalog, bound, optimize)
-        })?;
+        };
+        let (statement, creators) =
+            recording_creators(|| crate::stack::preparing(self.db.memory_manager(), prepare));
+        let mut statement = statement?;
         // Streams borrow the session, so only permanent stamps can change mid-stream.
         statement.temp_schema_stamps = statement
             .schema_stamps
@@ -406,9 +407,7 @@ impl SqlSession {
         }
         statement.database = Some(Arc::downgrade(&self.db));
         statement.rights = caller.map(|caller| caller.stamp());
-        let mut views = statement.ordinary_stamps.iter().map(|(_, id)| *id);
-        statement.creators =
-            (caller.is_none() && self.db.views_have_creators(&mut views)).then_some(version);
+        statement.creators = creators;
         statement.plan_settings_stamp = self.settings.plan_settings_stamp();
         Ok(statement)
     }
@@ -433,7 +432,7 @@ impl SqlSession {
             stmt.index_stamps.clone(),
         );
         stamps.rights = stmt.rights;
-        stamps.creators = stmt.creators;
+        stamps.creators.clone_from(&stmt.creators);
         stamps
     }
 
@@ -446,7 +445,7 @@ impl SqlSession {
         if stmt.rights != caller.map(|caller| caller.stamp()) {
             return Err(Error::RightsChanged("the prepared statement".into()));
         }
-        if (stmt.creators).is_some_and(|version| version != self.db.rights().version()) {
+        if !self.db.rights().are_unchanged(&stmt.creators) {
             return Err(Error::RightsChanged(
                 "a view in the prepared statement".into(),
             ));
@@ -637,8 +636,8 @@ impl SqlSession {
     }
 
     fn check_still_readable(&self, stmt: &PreparedStatement) -> Result<()> {
-        let version = stmt.rights.map(|stamp| stamp.version).or(stmt.creators);
-        if version.is_some_and(|version| version != self.db.rights().version()) {
+        let stamps = stmt.rights.iter().chain(&stmt.creators);
+        if !self.db.rights().are_unchanged(stamps) {
             return Err(Error::RightsChanged("the statement".into()));
         }
         let mut views = stmt.view_stamps.iter();
@@ -769,7 +768,7 @@ impl SqlSession {
     /// the target has only the columns and rows that it reads. They must include the primary key, or
     /// all columns of a unique index over `NOT NULL` columns, or else every column.
     ///
-    /// The target belongs to the user. After a change of rights, resolve it again.
+    /// The target belongs to the user. After a change of its rights, resolve it again.
     pub fn ingest_target(&self, relation: &str) -> Result<IngestTarget> {
         // Until the rights are checked, an error can only be about the relation itself.
         let call = Cell::new(Call::Statement);

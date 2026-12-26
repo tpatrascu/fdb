@@ -237,8 +237,11 @@ fn a_target_ends_with_the_rights_and_the_user_it_was_made_for() {
     assert_ne!(delta[0].target, of_host.target);
     assert_eq!(delta[0].target, user.ingest_target("tasks").unwrap());
 
-    // Any change of rights, also of somebody else.
+    // Not when somebody else gets other rights, but with any change of its own.
     db.sql("GRANT DELETE ON tasks TO other");
+    user.check_zset(&delta).unwrap();
+    assert_eq!(delta[0].target, user.ingest_target("tasks").unwrap());
+    db.sql("GRANT SELECT ON members TO reports");
     assert!(is_stale(apply(&mut user, &delta)));
     assert_ne!(delta[0].target, user.ingest_target("tasks").unwrap());
     let delta = [delta_of(&user, "tasks", &edit)];

@@ -343,7 +343,7 @@ flowchart LR
 - **Statements are refused unless they are on a list,** also those that are added later.
 - **A materialized view can serve several users** who read the same of its sources. `sql/view_reader.rs` compares the hashes of their rights, and a change of rights ends the readers for which they differ.
 - **Results leave through few places.** `rights/errors.rs` decides what an error may say, and `ExecBatch::detached` copies batches, because Arrow arrays can share buffers with rows that a filter has removed.
-- **A change of rights replaces them as a whole** under a new version. Prepared statements, streams and ingest targets carry the version that they were made with. Materialized views store a hash of the rights that they were built with and are dropped if it changes, also while the database opens.
+- **A change of rights replaces them as a whole.** Every user for whom something changed gets a new version, which is never used again. Prepared statements, streams and ingest targets carry the version of their user and those of the creators of all ordinary views that they were bound with. `Creator::of` in [`rights/creator.rs`](../src/rights/creator.rs) is the only way to the rights of a creator, and notes whose were used. Materialized views store a hash of the rights that they were built with and are dropped if it changes, also while the database opens.
 - **Rights are rows** of the internal table [`fdb_rights`](STORAGE_FORMAT.md), so recovery treats them like other data.
 
 See [SQL_INTERNALS.md](SQL_INTERNALS.md#relations-read-by-a-user) for the steps in the binder.
